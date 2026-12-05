@@ -8,6 +8,11 @@ Use this guide if you write Atomic extensions or embed Atomic through the TypeSc
 
 If you only need to add chat or compactor models for an API Atomic already supports without writing TypeScript, configure `~/.atomic/agent/models.json` instead (see [Configure custom models](/models)). SDK hosts can register extension providers inline through `extensionFactories` ([SDK extensions](/sdk/reference#extensions)).
 
+## Before you begin
+
+- Install Atomic (see [Installation](/getting-started/installation)).
+- Create an extension file under `~/.atomic/agent/extensions/EXTENSION_NAME/` or `.atomic/extensions/`, or prepare an inline SDK `extensionFactories` function (see [Author extensions](/extensions/authoring)).
+
 ## Choose the right approach
 
 The following table maps common goals to the right guide:
@@ -17,7 +22,7 @@ The following table maps common goals to the right guide:
 | Add a local server, proxy, or custom model on a supported API without writing TypeScript | [Configure custom models](/models) (`models.json`) |
 | Route a built-in provider through a proxy or attach dynamic headers while keeping its models | [Override a built-in provider](/custom-provider/override) |
 | Register static or dynamically discovered models, or add multi-account aliases | [Register a custom provider](/custom-provider/registration) |
-| Add interactive OAuth or SSO sign-in and dynamic catalog refresh | [Add OAuth login to a provider](/custom-provider/oauth) |
+| Add interactive OAuth or single sign-on (SSO) login and dynamic catalog refresh | [Add OAuth login to a provider](/custom-provider/oauth) |
 | Connect a non-standard chat streaming protocol | [Implement provider streaming](/custom-provider/streaming) |
 | Control auth, credential-scoped filtering, and persisted catalog state directly | [Native `Provider` registration](/custom-provider/api-reference#native-provider-registration) |
 
@@ -53,13 +58,13 @@ import type { ExtensionAPI } from "@bastani/atomic";
 export default async function (atomic: ExtensionAPI) {
   // Override baseUrl for an existing built-in provider.
   await atomic.registerProvider("anthropic", {
-    baseUrl: "https://proxy.example.com",
+    baseUrl: "https://PROXY_HOST",
   });
 
-  // Register a new provider with a chat model.
+  // Register a custom provider with a chat model.
   await atomic.registerProvider("acme-llm", {
     name: "Acme LLM",
-    baseUrl: "https://api.example.com/v1",
+    baseUrl: "https://API_HOST/v1",
     apiKey: "$ACME_API_KEY",
     api: "openai-completions",
     models: [
@@ -77,7 +82,11 @@ export default async function (atomic: ExtensionAPI) {
 }
 ```
 
-Replace `https://proxy.example.com` and `https://api.example.com/v1` with your endpoints, and export `ACME_API_KEY` (or save a key with `/login acme-llm`).
+Replace the following:
+
+- `PROXY_HOST`: the hostname of your Anthropic proxy, for example `proxy.example.com`.
+- `API_HOST`: the hostname of your custom provider API, for example `api.example.com`.
+- `$ACME_API_KEY`: an environment variable set to your provider API key (or omit `apiKey` to sign in with `/login acme-llm`).
 
 ### Registration and merge rules
 
@@ -117,7 +126,7 @@ await atomic.registerProvider("media-tools", {
       id: "image-v1",
       name: "Image V1",
       api: "media-images",
-      baseUrl: "https://media.example.com/v1",
+      baseUrl: "https://MEDIA_HOST/v1",
       input: ["text"],
       output: ["image"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -127,22 +136,29 @@ await atomic.registerProvider("media-tools", {
       id: "classifier-v1",
       name: "Classifier V1",
       api: "media-classifier",
-      baseUrl: "https://media.example.com/v1",
+      baseUrl: "https://MEDIA_HOST/v1",
       input: ["text"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: 64000,
     },
   ],
   images: {
-    "media-images": { generateImages: async (model, context, options) => result },
+    "media-images": {
+      generateImages: async (model, context, options) => result,
+    },
   },
   classifiers: {
-    "media-classifier": { classify: async (model, context, options) => result },
+    "media-classifier": {
+      classify: async (model, context, options) => result,
+    },
   },
 });
 ```
 
-Export `MEDIA_TOOLS_API_KEY` and replace `https://media.example.com/v1` with your service URL.
+Replace the following:
+
+- `MEDIA_HOST`: the hostname of your media service, for example `media.example.com`.
+- `$MEDIA_TOOLS_API_KEY`: an environment variable set to your service API key.
 
 Model-level `baseUrl` overrides the provider endpoint. Equal model IDs across different operations (chat, image, classifier, compactor) stay distinct, including model-specific headers.
 
@@ -160,7 +176,7 @@ Test each provider and model pair against the scenarios in the following table b
 | Context overflow | Context-window limit errors surface as error events so Atomic can compact and retry. |
 | Image inputs and limits | Image attachments serialize cleanly and respect `inputLimits` resizing constraints. |
 | Unicode surrogate pairs | Multi-byte UTF-8 characters and surrogate pairs survive chunk boundaries intact. |
-| Tool calls without results | Incomplete or interrupted tool-call turns serialize without upstream 400 errors. |
+| Tool calls without results | Incomplete or interrupted tool-call turns serialize without upstream `HTTP 400` errors. |
 | Images in tool results | Image blocks returned inside tool results reach the model cleanly. |
 | Cross-provider handoff | Conversations started on another provider continue cleanly when switched to yours. |
 

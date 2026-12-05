@@ -28,37 +28,55 @@ interface ExtensionAPI {
 }
 ```
 
-Method behavior:
+The following table summarizes each method's parameters, return value, and error conditions:
 
-- Calling `registerProvider(name, config)` again for the same `name` merges defined fields over the previous registration, except when setting or replacing `aliasOf`, which resets it.
-- Calls made after initial extension loading take effect immediately without running `/reload`.
+| Method | Description |
+| --- | --- |
+| `registerProvider(name, config)` | Registers or updates a provider from a `ProviderConfig` object. `name` is the non-empty provider ID; `config` is the provider configuration. Calling again for the same `name` merges defined fields over the previous registration, except when setting or replacing `aliasOf`, which resets it. Returns a `Promise<void>`. Thrown when `name` is empty, `aliasOf` targets another alias or an unavailable source, or config validation fails. |
+| `registerProvider(provider)` | Registers a native `Provider` instance from `@bastani/atomic-ai`. Returns a `Promise<void>`. Thrown when `provider.id` is empty. |
+| `registerProviderAlias(config)` | Creates an account alias for an existing provider from `ProviderAliasConfig`. Returns a `Promise<void>`. Thrown when `config.id` is empty or matches an existing non-alias provider, or when `config.provider` is unavailable or itself an alias. |
+| `unregisterProvider(name)` | Removes the extension-registered provider or alias matching `name` and restores any overridden built-in provider. Calling with an unknown `name` is a no-op. Returns a `Promise<void>`. |
+
+Calls made after initial extension loading take effect immediately without running `/reload`.
 
 ## ProviderConfig
 
-`ProviderConfig` defines a provider override, a new provider, an alias, or an OAuth integration passed to `atomic.registerProvider(name, config)`:
+`ProviderConfig` defines a provider override, a custom provider, an alias, or an OAuth integration passed to `atomic.registerProvider(name, config)`:
 
 ```typescript
 interface ProviderConfig {
   /** Display name for the provider in UI such as /login. */
   name?: string;
 
-  /** Source provider ID to alias (equivalent to registerProviderAlias). Only `name` can be set alongside `aliasOf`. */
+  /**
+   * Source provider ID to alias (equivalent to registerProviderAlias).
+   * Only `name` can be set alongside `aliasOf`.
+   */
   aliasOf?: string;
 
-  /** API endpoint URL. Required at provider or model level when defining models (unless overriding a built-in provider). */
+  /**
+   * API endpoint URL. Required at provider or model level when defining
+   * models, unless overriding a built-in provider.
+   */
   baseUrl?: string;
 
-  /** Optional API key literal or config value ("$ENV_VAR", "${ENV_VAR}", or "!command"). Omitting it lets callers authenticate with /login PROVIDER. */
+  /**
+   * Optional API key literal or config value ("$ENV_VAR", "${ENV_VAR}",
+   * or "!command"). Omit to let callers authenticate with /login PROVIDER.
+   */
   apiKey?: string;
 
-  /** Default API for chat and compactor models. Required at provider level when supplying `streamSimple`, and at provider or model level when defining chat or compactor models. */
+  /**
+   * Default API for chat and compactor models. Required at provider level
+   * with `streamSimple`, and at provider or model level with `models`.
+   */
   api?: Api;
 
   /** Custom streaming implementation for non-standard chat APIs. */
   streamSimple?: (
     model: Model<Api>,
     context: Context,
-    options?: SimpleStreamOptions
+    options?: SimpleStreamOptions,
   ) => AssistantMessageEventStream;
 
   /** Image API implementations keyed by each image model's `api`. */
@@ -67,28 +85,55 @@ interface ProviderConfig {
   /** Classifier API implementations keyed by each classifier model's `api`. */
   classifiers?: Partial<Record<ClassifierApi, ProviderClassifier>>;
 
-  /** Custom headers sent with every request. Values use the same config-value syntax as `apiKey`. */
+  /**
+   * Custom headers sent with every request. Values use the same
+   * config-value syntax as `apiKey`.
+   */
   headers?: Record<string, string>;
 
-  /** If true, sends `Authorization: Bearer API_KEY` from the resolved `apiKey`. Fails if no API key resolves. */
+  /**
+   * If true, sends `Authorization: Bearer API_KEY` from the resolved `apiKey`.
+   * If false, sends no bearer header automatically. Fails if no key resolves.
+   */
   authHeader?: boolean;
 
-  /** Models to register. Replaces all existing chat, image, classifier, and compactor models for this provider. */
+  /**
+   * Models to register. Replaces all existing chat, image, classifier,
+   * and compactor models for this provider.
+   */
   models?: ProviderModelConfig[];
 
-  /** Refreshes this provider's catalog. Returned definitions replace extension-provided models. */
+  /**
+   * Refreshes this provider's catalog. Returned definitions replace
+   * extension-provided models.
+   */
   refreshModels?(context: RefreshModelsContext): Promise<ProviderModelConfig[]>;
 
-  /** OAuth provider configuration for /login support. See OAuthLoginCallbacks and OAuthCredentials. */
+  /**
+   * OAuth provider configuration for /login support.
+   * See OAuthLoginCallbacks and OAuthCredentials.
+   */
   oauth?: {
     name: string;
     loginLabel?: string;
     usesCallbackServer?: boolean;
-    login(callbacks: OAuthLoginCallbacks, signal: AbortSignal): Promise<OAuthCredentials>;
-    refreshToken(credentials: OAuthCredentials, signal: AbortSignal): Promise<OAuthCredentials>;
+    login(
+      callbacks: OAuthLoginCallbacks,
+      signal: AbortSignal,
+    ): Promise<OAuthCredentials>;
+    refreshToken(
+      credentials: OAuthCredentials,
+      signal: AbortSignal,
+    ): Promise<OAuthCredentials>;
     getApiKey(credentials: OAuthCredentials): string;
-    /** Adjusts chat models based on credentials (image, classifier, and compactor models pass through unchanged). */
-    modifyModels?(models: Model<Api>[], credentials: OAuthCredentials): Model<Api>[];
+    /**
+     * Adjusts chat models from credentials. Image, classifier, and
+     * compactor models pass through unchanged.
+     */
+    modifyModels?(
+      models: Model<Api>[],
+      credentials: OAuthCredentials,
+    ): Model<Api>[];
   };
 }
 ```
@@ -98,6 +143,15 @@ interface ProviderConfig {
 `ProviderModelConfig` is a discriminated union of chat (`type?: "chat"`), image (`type: "image"`), classifier (`type: "classifier"`), and compactor (`type: "compactor"`) definitions:
 
 ```typescript
+type ThinkingLevelKey =
+  | "off"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
+
 interface ProviderModelConfigBase {
   /** Model ID (for example "claude-sonnet-4-5"). */
   id: string;
@@ -117,14 +171,17 @@ interface ProviderModelConfigBase {
   /** Optional request size and image preprocessing limits. */
   inputLimits?: ModelInputLimits;
 
-  /** Base cost per million tokens plus optional request-wide long-context tiers. */
+  /** Base cost per million tokens plus optional long-context tiers. */
   cost: {
     input: number;
     output: number;
     cacheRead: number;
     cacheWrite: number;
     tiers?: Array<{
-      /** Tier applies only when `input + cacheRead + cacheWrite` strictly exceeds this value. */
+      /**
+       * Threshold in tokens. Tier applies when
+       * `input + cacheRead + cacheWrite` strictly exceeds this value.
+       */
       inputTokensAbove: number;
       input: number;
       output: number;
@@ -142,19 +199,23 @@ interface ProviderChatModelConfig extends ProviderModelConfigBase {
   type?: "chat";
   api?: Api;
   reasoning: boolean;
-  thinkingLevelMap?: Partial<
-    Record<"off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max", string | null>
-  >;
+  thinkingLevelMap?: Partial<Record<ThinkingLevelKey, string | null>>;
   contextWindow: number;
   maxTokens: number;
-  /** Best-effort prompt cache lifetimes in seconds for short and long retention tiers. */
+  /** Prompt cache lifetimes in seconds for short and long retention tiers. */
   promptCache?: { short?: number; long?: number };
   samplingParams?: Record<string, unknown>;
-  /** Sampling parameter overrides applied per Atomic thinking level on top of `samplingParams`. */
+  /**
+   * Sampling parameter overrides applied per Atomic thinking level
+   * on top of `samplingParams`.
+   */
   samplingParamsByThinkingLevel?: Partial<
-    Record<"off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max", Record<string, unknown>>
+    Record<ThinkingLevelKey, Record<string, unknown>>
   >;
-  /** API-specific compatibility overrides (including Atomic's `supportsGrammarTools` alias). */
+  /**
+   * API-specific compatibility overrides (including Atomic's
+   * `supportsGrammarTools` alias).
+   */
   compat?: AtomicProviderCompat;
 }
 
@@ -169,21 +230,36 @@ interface ProviderClassifierModelConfig extends ProviderModelConfigBase {
   type: "classifier";
   api?: ClassifierApi;
   contextWindow: number;
-  /** Compatibility overrides for System One classifier APIs (`typesafe-system-one`, `cloudflare-workers-ai-system-one`). */
+  /**
+   * Compatibility overrides for System One classifier APIs
+   * (`typesafe-system-one`, `cloudflare-workers-ai-system-one`).
+   */
   compat?: SystemOneCompat;
 }
 
 interface ProviderCompactorModelConfig extends ProviderModelConfigBase {
   type: "compactor";
-  /** Compactor API identifier. Required at model or provider level unless overriding an existing compactor model. */
+  /**
+   * Compactor API identifier. Required at model or provider level
+   * unless overriding an existing compactor model.
+   */
   api?: CompactorApi;
-  /** Endpoint path appended to `baseUrl` (default `"/compact"`). Set `""` to POST directly to `baseUrl`. */
+  /**
+   * Endpoint path appended to `baseUrl` (default `"/compact"`).
+   * Set `""` to POST directly to `baseUrl`.
+   */
   endpointPath?: string;
-  /** API-specific request-body parameters merged into `{ messages, query, model }`. Omitted by default so the remote API uses its own defaults. */
+  /**
+   * API-specific request-body parameters merged into
+   * `{ messages, query, model }`. Omit to use remote API defaults.
+   */
   compactionParams?: Record<string, unknown>;
   /** Wall-clock request timeout in milliseconds (default `120000`). */
   timeoutMs?: number;
-  /** Optional upper bound on compacted output in estimated tokens; longer output clears the context instead. Omitted means no limit. */
+  /**
+   * Optional upper bound on compacted output in estimated tokens;
+   * longer output clears the context instead. Omit for no limit.
+   */
   maxTokens?: number;
 }
 
@@ -206,7 +282,7 @@ For the complete list of per-API `compat` fields, see [`models.json` compatibili
 
 - **Capability flags are enforcement claims, not preferences.** `supportsStrictMode` enables strict JSON-schema tools for OpenAI-compatible APIs and Amazon Bedrock Converse (`bedrock-converse-stream`); `supportsStrictTools` applies to Anthropic Messages (`anthropic-messages`) only; `supportsOpenAIGrammarTools` (or Atomic's alias `supportsGrammarTools`, where the canonical field wins on conflict) enables OpenAI Lark or regex custom tools. Leave these unset or `false` unless the endpoint actually enforces them ([Constrained sampling](/extensions/authoring#constrained-sampling)).
 - **Session affinity headers differ by OpenAI API.** With `compat.sessionAffinityFormat: "openai"`, `openai-responses` sends `session-id` (with `-`), and `openai-completions` sends `session_id` (with `_`) and `x-session-affinity`. `"openai-nosession"` omits the `session-id` or `session_id` header; `"openrouter"` uses `x-session-id`. Compatible endpoints explicitly using either OpenAI format can still receive `x-client-request-id` as an affinity header. Direct `api.openai.com` requests instead use that header for [per-attempt tracing](/models#request-tracing-and-duplicate-charges).
-- **Responses gateway options.** Set `supportsToolSearch: true` only on `openai-responses` providers that support deferred tool loading. `supportsMaxOutputTokens` defaults to `true`; set it to `false` for Responses-compatible gateways that reject `max_output_tokens` with HTTP 400.
+- **Responses gateway options.** Set `supportsToolSearch: true` only on `openai-responses` providers that support deferred tool loading. `supportsMaxOutputTokens` defaults to `true`; set it to `false` for Responses-compatible gateways that reject `max_output_tokens` with `HTTP 400`.
 
 ## OAuthLoginCallbacks
 
@@ -221,8 +297,10 @@ interface OAuthLoginCallbacks {
   onDeviceCode(info: {
     userCode: string;
     verificationUri: string;
-    openBrowserOnConfirm?: boolean; // default true
-    copyCodeOnConfirm?: boolean; // default true
+    /** If true, opens the browser on confirm. Defaults to true. */
+    openBrowserOnConfirm?: boolean;
+    /** If true, copies `userCode` on confirm. Defaults to true. */
+    copyCodeOnConfirm?: boolean;
     intervalSeconds?: number;
     expiresInSeconds?: number;
   }): void;
@@ -240,7 +318,10 @@ interface OAuthLoginCallbacks {
   /** Reads a manually pasted redirect URL or authorization code. */
   onManualCodeInput?(): Promise<string>;
 
-  /** Presents a list of options (for example tenant or workspace) and returns the selected ID. */
+  /**
+   * Presents a list of options (for example tenant or workspace)
+   * and returns the selected ID.
+   */
   onSelect(prompt: {
     message: string;
     options: Array<{ id: string; label: string }>;
@@ -268,7 +349,7 @@ interface OAuthCredentials {
   /** Expiration timestamp in Unix milliseconds. */
   expires: number;
 
-  /** Optional provider-specific metadata persisted alongside the tokens. */
+  /** Optional provider-specific metadata persisted with the tokens. */
   [key: string]: unknown;
 }
 ```
@@ -279,13 +360,16 @@ Passed to `atomic.registerProviderAlias(config)` to create an account alias for 
 
 ```typescript
 interface ProviderAliasConfig {
-  /** Unique alias ID (cannot match an existing built-in, models.json, or non-alias extension provider). */
+  /**
+   * Unique alias ID. Can't match an existing built-in, models.json,
+   * or non-alias extension provider.
+   */
   id: string;
 
   /** Optional display name shown in /login and /model. */
   name?: string;
 
-  /** Registered source provider ID (cannot be another alias). */
+  /** Registered source provider ID (can't be another alias). */
   provider: string;
 }
 ```
@@ -307,26 +391,35 @@ interface ModelsStoreEntry {
 }
 
 interface ModelsPublication {
-  /** Persisted catalog entry for models-store.json. Omit to leave storage unchanged; null deletes it. */
+  /**
+   * Persisted catalog entry for models-store.json.
+   * Omit to leave storage unchanged; null deletes it.
+   */
   persist?: ModelsStoreEntry | null;
-  /** Optional synchronous callback to update provider-private in-memory catalog state. */
+  /** Optional synchronous callback to update provider-private catalog state. */
   update?: () => void;
 }
 
 interface RefreshModelsContext {
-  /** Effective configured credential (`ApiKeyCredential | OAuthCredential`). OAuth tokens are refreshed before network access. */
+  /**
+   * Effective configured credential (`ApiKeyCredential | OAuthCredential`).
+   * OAuth tokens are refreshed before network access.
+   */
   credential?: Credential;
 
-  /** Immutable provider-scoped catalog snapshot read from models-store.json before this refresh. */
+  /**
+   * Immutable provider-scoped catalog snapshot read from
+   * models-store.json before this refresh.
+   */
   stored?: Readonly<ModelsStoreEntry>;
 
-  /** Generation-checked catalog publication used by native Provider registrations. */
+  /** Generation-checked catalog publication for native Provider registrations. */
   publish(publication: ModelsPublication): Promise<boolean>;
 
   /** False during offline or cache-only startup restoration. */
   allowNetwork: boolean;
 
-  /** True when the caller asked to bypass freshness checks and fetch immediately. */
+  /** True if the caller asked to bypass freshness checks; false otherwise. */
   force?: boolean;
 
   /** Cancellation signal (always provided). */
@@ -335,8 +428,13 @@ interface RefreshModelsContext {
   /** Effective base URL of the provider, including overrides. */
   baseUrl?: string;
 
-  /** Persists account metadata alongside a stored OAuth login or saved API key during network refresh. */
-  updateCredential?(update: (current: Credential) => Credential | undefined): Promise<void>;
+  /**
+   * Persists account metadata alongside a stored OAuth login or saved
+   * API key during network refresh.
+   */
+  updateCredential?(
+    update: (current: Credential) => Credential | undefined,
+  ): Promise<void>;
 }
 ```
 
@@ -346,18 +444,20 @@ Implement these interfaces for `ProviderConfig.images` and `ProviderConfig.class
 
 ```typescript
 interface ProviderImages {
+  /** Generates or edits images for the given model and context. */
   generateImages(
     model: ImageModel<ImageApi>,
     context: ImagesContext,
-    options?: ImagesOptions
+    options?: ImagesOptions,
   ): Promise<AssistantImages>;
 }
 
 interface ProviderClassifier {
+  /** Evaluates typed classification questions for the given model and state. */
   classify(
     model: ClassifierModel<ClassifierApi>,
     context: ClassifierContext,
-    options?: ClassifierOptions
+    options?: ClassifierOptions,
   ): Promise<ClassifierResult>;
 }
 ```
@@ -379,18 +479,70 @@ interface Provider<TApi extends Api = Api> {
   readonly baseUrl?: string;
   readonly headers?: ProviderHeaders;
   readonly auth: ProviderAuth;
+
+  /** Gets the current synchronous chat model list. */
   getModels(): readonly Model<TApi>[];
+
+  /** Gets all models across chat, image, classifier, and compactor types. */
   getAllModels?(): readonly AnyModel[];
+
+  /** Restores stored catalogs and optionally refreshes from the network. */
   refreshModels?(context: RefreshModelsContext): Promise<void>;
   readonly refreshModelsAuth?: "credential" | "configured";
-  filterModels?(models: readonly Model<TApi>[], credential: Credential | undefined): readonly Model<TApi>[];
-  filterAllModels?(models: readonly AnyModel[], credential: Credential | undefined): readonly AnyModel[];
-  stream<T extends TApi>(model: Model<T>, context: TranscriptContext, options?: ApiStreamOptions<T>): AssistantMessageEventStream;
-  streamSimple(model: Model<TApi>, context: TranscriptContext, options?: SimpleStreamOptions): AssistantMessageEventStream;
-  fetchDeferred?(model: Model<TApi>, handle: DeferredHandle, options?: DeferredFetchOptions): AssistantMessageEventStream;
-  cancelDeferred?(model: Model<TApi>, handle: DeferredHandle, options?: DeferredCancelOptions): Promise<void>;
-  generateImages?(model: ImageModel<ImageApi>, context: ImagesContext, options?: ImagesOptions): Promise<AssistantImages>;
-  classify?(model: ClassifierModel<ClassifierApi>, context: ClassifierContext, options?: ClassifierOptions): Promise<ClassifierResult>;
+
+  /** Filters chat models for the active credential. */
+  filterModels?(
+    models: readonly Model<TApi>[],
+    credential: Credential | undefined,
+  ): readonly Model<TApi>[];
+
+  /** Filters all model types for the active credential. */
+  filterAllModels?(
+    models: readonly AnyModel[],
+    credential: Credential | undefined,
+  ): readonly AnyModel[];
+
+  /** Streams a normalized transcript using API-specific options. */
+  stream<T extends TApi>(
+    model: Model<T>,
+    context: TranscriptContext,
+    options?: ApiStreamOptions<T>,
+  ): AssistantMessageEventStream;
+
+  /** Streams a normalized transcript using provider-neutral options. */
+  streamSimple(
+    model: Model<TApi>,
+    context: TranscriptContext,
+    options?: SimpleStreamOptions,
+  ): AssistantMessageEventStream;
+
+  /** Fetches results for an asynchronous deferred batch request. */
+  fetchDeferred?(
+    model: Model<TApi>,
+    handle: DeferredHandle,
+    options?: DeferredFetchOptions,
+  ): AssistantMessageEventStream;
+
+  /** Cancels an in-progress deferred batch request. */
+  cancelDeferred?(
+    model: Model<TApi>,
+    handle: DeferredHandle,
+    options?: DeferredCancelOptions,
+  ): Promise<void>;
+
+  /** Generates or edits images for image models owned by this provider. */
+  generateImages?(
+    model: ImageModel<ImageApi>,
+    context: ImagesContext,
+    options?: ImagesOptions,
+  ): Promise<AssistantImages>;
+
+  /** Evaluates classifier questions for classifier models owned by this provider. */
+  classify?(
+    model: ClassifierModel<ClassifierApi>,
+    context: ClassifierContext,
+    options?: ClassifierOptions,
+  ): Promise<ClassifierResult>;
 }
 ```
 

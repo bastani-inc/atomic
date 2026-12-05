@@ -4,93 +4,107 @@ sidebarTitle: "Add OAuth Login"
 description: "Implement OAuth login callbacks, token refresh, rejected-login errors, and dynamic model catalog refresh."
 ---
 
-Use this guide to add interactive browser sign-in, device-code flows, or manual token entry to a custom provider extension so people can authenticate with `/login`. Atomic handles credential storage in `auth.json`, cross-session refresh locking, and automatic retries after token refresh.
+Use this guide to add interactive browser sign-in, device-code flows, or manual token entry to a custom provider extension so you and your team can authenticate with `/login`. Atomic handles credential storage in `auth.json`, cross-session refresh locking, and automatic retries after token refresh.
 
 ## Before you begin
 
-- A custom provider registered with `atomic.registerProvider()` (see [Register a custom provider](/custom-provider/registration)).
-- Your identity provider's OAuth authorization and token-refresh endpoints.
+- Register a custom provider with `atomic.registerProvider()` (see [Register a custom provider](/custom-provider/registration)).
+- Have your identity provider's OAuth or single sign-on (SSO) authorization and token-refresh endpoints ready.
 
 ## Implement OAuth login
 
-Supply `name`, `login`, `refreshToken`, and `getApiKey` under `oauth`, alongside the provider's `models`:
+To add OAuth sign-in to a custom provider:
 
-```typescript
-import type { ExtensionAPI } from "@bastani/atomic";
-import type { OAuthCredentials, OAuthLoginCallbacks } from "@bastani/atomic-ai";
+1. Supply `name`, `login`, `refreshToken`, and `getApiKey` under `oauth`, alongside the provider's `models`:
 
-export default async function (atomic: ExtensionAPI) {
-  await atomic.registerProvider("corporate-ai", {
-    baseUrl: "https://ai.example.com/v1",
-    api: "openai-responses",
-    models: [
-      {
-        id: "corp-chat-1",
-        name: "Corporate Chat 1",
-        reasoning: true,
-        input: ["text", "image"],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 200000,
-        maxTokens: 16384,
-      },
-    ],
-    oauth: {
-      name: "Corporate AI (SSO)",
+   ```typescript
+   import type { ExtensionAPI } from "@bastani/atomic";
+   import type { OAuthCredentials, OAuthLoginCallbacks } from "@bastani/atomic-ai";
 
-      async login(callbacks: OAuthLoginCallbacks, signal: AbortSignal): Promise<OAuthCredentials> {
-        // Choose the interaction matching your identity provider:
-        // 1. Browser-based OAuth redirect:
-        callbacks.onAuth({ url: "https://sso.example.com/authorize?..." });
+   export default async function (atomic: ExtensionAPI) {
+     await atomic.registerProvider("corporate-ai", {
+       baseUrl: "https://API_HOST/v1",
+       api: "openai-responses",
+       models: [
+         {
+           id: "corp-chat-1",
+           name: "Corporate Chat 1",
+           reasoning: true,
+           input: ["text", "image"],
+           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+           contextWindow: 200000,
+           maxTokens: 16384,
+         },
+       ],
+       oauth: {
+         name: "Corporate AI (SSO)",
 
-        // 2. Or device authorization code flow:
-        // callbacks.onDeviceCode({
-        //   userCode: "ABCD-1234",
-        //   verificationUri: "https://sso.example.com/device",
-        // });
+         async login(
+           callbacks: OAuthLoginCallbacks,
+           signal: AbortSignal,
+         ): Promise<OAuthCredentials> {
+           // Choose the interaction matching your identity provider:
+           // 1. Browser-based OAuth redirect:
+           callbacks.onAuth({ url: "https://SSO_HOST/authorize?..." });
 
-        // 3. Prompt for a manual authorization code or token:
-        const code = await callbacks.onPrompt({ message: "Enter SSO code:" });
+           // 2. Or device authorization code flow:
+           // callbacks.onDeviceCode({
+           //   userCode: "ABCD-1234",
+           //   verificationUri: "https://SSO_HOST/device",
+           // });
 
-        // Forward `signal` so cancelling /login aborts the network request.
-        const tokens = await exchangeCodeForTokens(code, { signal });
+           // 3. Prompt for a manual authorization code or token:
+           const code = await callbacks.onPrompt({ message: "Enter SSO code:" });
 
-        return {
-          refresh: tokens.refreshToken,
-          access: tokens.accessToken,
-          expires: Date.now() + tokens.expiresIn * 1000,
-        };
-      },
+           // Forward `signal` so cancelling /login stops the network request.
+           const tokens = await exchangeCodeForTokens(code, { signal });
 
-      async refreshToken(
-        credentials: OAuthCredentials,
-        signal: AbortSignal
-      ): Promise<OAuthCredentials> {
-        const tokens = await refreshAccessToken(credentials.refresh, { signal });
-        return {
-          refresh: tokens.refreshToken ?? credentials.refresh,
-          access: tokens.accessToken,
-          expires: Date.now() + tokens.expiresIn * 1000,
-        };
-      },
+           return {
+             refresh: tokens.refreshToken,
+             access: tokens.accessToken,
+             expires: Date.now() + tokens.expiresIn * 1000,
+           };
+         },
 
-      getApiKey(credentials: OAuthCredentials): string {
-        return credentials.access;
-      },
+         async refreshToken(
+           credentials: OAuthCredentials,
+           signal: AbortSignal,
+         ): Promise<OAuthCredentials> {
+           const tokens = await refreshAccessToken(credentials.refresh, { signal });
+           return {
+             refresh: tokens.refreshToken ?? credentials.refresh,
+             access: tokens.accessToken,
+             expires: Date.now() + tokens.expiresIn * 1000,
+           };
+         },
 
-      // Optional: adjust chat models from the token (image, classifier, and compactor models pass through unchanged).
-      modifyModels(models, credentials) {
-        const region = decodeRegionFromToken(credentials.access);
-        return models.map((model) => ({
-          ...model,
-          baseUrl: `https://${region}.ai.example.com/v1`,
-        }));
-      },
-    },
-  });
-}
-```
+         getApiKey(credentials: OAuthCredentials): string {
+           return credentials.access;
+         },
 
-Replace the example URLs and helper functions (`exchangeCodeForTokens`, `refreshAccessToken`, `decodeRegionFromToken`) with your identity provider's endpoints. Confirm your implementation by starting Atomic, running `/login corporate-ai`, and selecting `corporate-ai/corp-chat-1` in `/model`.
+         // Optional: adjust chat models from the token.
+         // Image, classifier, and compactor models pass through unchanged.
+         modifyModels(models, credentials) {
+           const region = decodeRegionFromToken(credentials.access);
+           return models.map((model) => ({
+             ...model,
+             baseUrl: `https://${region}.API_HOST/v1`,
+           }));
+         },
+       },
+     });
+   }
+   ```
+
+   Replace the following:
+
+   - `API_HOST`: the hostname of your corporate model API, for example `ai.example.com`.
+   - `SSO_HOST`: the hostname of your identity provider, for example `sso.example.com`.
+
+   Implement `exchangeCodeForTokens()`, `refreshAccessToken()`, and `decodeRegionFromToken()` for your identity provider's endpoints.
+
+2. Start Atomic and run `/login corporate-ai`.
+3. Complete the sign-in flow, open `/model`, and select `corporate-ai/corp-chat-1` to confirm that credentials saved and requests succeed.
 
 For full callback and credential definitions, see [`OAuthLoginCallbacks`](/custom-provider/api-reference#oauthlogincallbacks) and [`OAuthCredentials`](/custom-provider/api-reference#oauthcredentials).
 
@@ -120,7 +134,7 @@ Follow these rules when implementing interactive sign-in flows:
 
 - **Use callbacks, never stdin or stdout.** Always prompt and notify callers through `callbacks`, because sign-in flows might run in an isolated background process.
 - **Dialog customization.** Set `loginLabel` to customize the sign-in dialog title. Set `usesCallbackServer: true` when your sign-in flow listens on a local callback server and also accepts a pasted redirect URL as fallback.
-- **Device-code confirmation.** In `/login`, pressing **Enter** on a device-code prompt opens the verification URL and copies the user code by default. Pass `openBrowserOnConfirm: false` or `copyCodeOnConfirm: false` in `onDeviceCode()` to disable either behavior.
+- **Device-code confirmation.** In `/login`, pressing **Enter** on a device-code prompt opens the verification URL and copies `userCode` by default. Pass `openBrowserOnConfirm: false` or `copyCodeOnConfirm: false` in `onDeviceCode()` to disable either behavior.
 - **Save and cancellation behavior.** Successful sign-in persists credentials before refreshing the model catalog; catalog-refresh errors appear in `/model` without rolling back the saved sign-in. `/logout` deletes stored credentials without calling `refreshModels()`. Pressing `Escape` or `Ctrl+C` cancels quietly (`AbortError` or an aborted `signal` stays quiet) and leaves prior credentials untouched, while provider denials, timeouts, network failures, malformed responses, and storage errors appear in the UI. Later registrations override earlier ones with the same provider ID.
 
 <Note>
@@ -135,7 +149,7 @@ When your identity provider permanently rejects a stored refresh token (revoked 
 import { OAuthRefreshRejectedError } from "@bastani/atomic";
 
 async refreshToken(credentials, signal) {
-  const response = await fetch("https://sso.example.com/token", {
+  const response = await fetch("https://SSO_HOST/token", {
     method: "POST",
     body: refreshBody(credentials),
     signal,
@@ -146,7 +160,11 @@ async refreshToken(credentials, signal) {
     if (response.status === 401 || body.error === "invalid_grant") {
       throw new OAuthRefreshRejectedError(
         `Corporate AI token refresh failed (${response.status})`,
-        { status: response.status, code: body.error, description: body.error_description },
+        {
+          status: response.status,
+          code: body.error,
+          description: body.error_description,
+        },
         [credentials.refresh, credentials.access],
       );
     }
@@ -157,22 +175,27 @@ async refreshToken(credentials, signal) {
 }
 ```
 
-Atomic first checks whether another session already saved a newer sign-in. If not, the request fails with a re-authentication prompt:
+Replace the following:
+
+- `SSO_HOST`: the hostname of your identity provider's token endpoint, for example `sso.example.com`.
+
+Atomic first checks whether another session already saved a newer sign-in. If not, the request fails with a re-authentication prompt (wrapped for readability):
 
 ```text
-OAuth refresh failed for corporate-ai: invalid_grant (Refresh token expired). The provider rejected the stored login; run /login corporate-ai to sign in again.
+OAuth refresh failed for corporate-ai: invalid_grant (Refresh token expired).
+The provider rejected the stored login; run /login corporate-ai to sign in again.
 ```
 
 The message includes only the provider ID, error code (or `HTTP STATUS`), and safe description. Pass stored secrets as the third argument so Atomic strips any description that echoes a token, contains a URL, or exceeds length limits.
 
-Atomic also recognizes rejected sign-ins thrown as ordinary errors (or wrapped in `cause`) when they carry HTTP `401` or any standard rejection code (`invalid_grant`, `refresh_token_expired`, `refresh_token_reused`, `refresh_token_invalidated`):
+Atomic also recognizes rejected sign-ins thrown as ordinary errors (or wrapped in `cause`) when they carry `HTTP 401` or any standard rejection code (`invalid_grant`, `refresh_token_expired`, `refresh_token_reused`, `refresh_token_invalidated`):
 
 - Errors with `error` or `code` set to a rejected-login code (`error_description` supplies the description).
 - Errors whose `body`, `data`, `response.data`, or `response.body` carries a rejected-login code in `error`, `error.code`, or `code` (object or JSON string).
 - Errors with `status`, `statusCode`, `response.status`, or `response.statusCode` equal to `401`.
 - Error messages containing one of the rejected-login codes.
 
-Other failures (HTTP 5xx, network errors, or OAuth errors like `invalid_client`, `invalid_request`, or `server_error`) report `OAuth refresh failed for PROVIDER: MESSAGE` without asking you to sign in again.
+Other failures (`HTTP 5xx`, network errors, or OAuth errors like `invalid_client`, `invalid_request`, or `server_error`) report `OAuth refresh failed for PROVIDER: MESSAGE` without prompting you to sign in again.
 
 ## Dynamic model catalog refresh
 
@@ -180,7 +203,7 @@ If a provider's available models change over time or depend on the signed-in acc
 
 ```typescript
 await atomic.registerProvider("corporate-ai", {
-  baseUrl: "https://ai.example.com/v1",
+  baseUrl: "https://API_HOST/v1",
   api: "openai-responses",
   apiKey: "$CORPORATE_AI_KEY",
   models: cachedModels,
@@ -191,12 +214,25 @@ await atomic.registerProvider("corporate-ai", {
 });
 ```
 
+Replace the following:
+
+- `API_HOST`: the hostname of your corporate model API, for example `ai.example.com`.
+- `$CORPORATE_AI_KEY`: an environment variable holding your provider API key.
+
 Refresh behavior depends on how you registered the provider:
 
 - **Config-object registration (`registerProvider(id, config)`):** Return `ProviderModelConfig[]` (chat, image, classifier, or compactor) to replace the registration's live models. When `allowNetwork` is `false` (offline or cache-only startup restore), return cached models without making network requests.
 - **Native `Provider` registration (`registerProvider(provider)`):** Call `await context.publish({ persist, update })` to update `models-store.json` and provider-owned state, then expose the refreshed models from `getModels()` (or `getAllModels()` for mixed-operation providers).
 
 The existing catalog remains selectable while a refresh runs. Each provider settles independently; if a refresh fails, times out, or encounters an aborted `signal`, Atomic keeps the previous list. See [`RefreshModelsContext`](/custom-provider/api-reference#refreshmodelscontext) for every field on `context`.
+
+## Troubleshooting
+
+Use these checks when a custom OAuth flow doesn't behave as expected:
+
+- **`atomic auth login` reports provider not found:** Shell `atomic auth login` doesn't load extensions. Start an interactive session and sign in with `/login PROVIDER`.
+- **Refresh tokens rotate on the server but aren't saved:** Remove any custom short timeout inside `refreshToken()` and pass Atomic's `signal` directly to `fetch()`.
+- **Rejected refresh doesn't prompt for `/login`:** Throw `OAuthRefreshRejectedError` with the provider error code (`invalid_grant`, `refresh_token_expired`, `refresh_token_reused`, or `refresh_token_invalidated`) or `HTTP 401`.
 
 ## Next steps
 
