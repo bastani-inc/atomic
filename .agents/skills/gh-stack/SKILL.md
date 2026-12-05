@@ -7,6 +7,7 @@ metadata:
     github-ref: refs/tags/v0.3.0
     github-repo: https://github.com/github/gh-stack
     github-tree-sha: 1f58c48379bc9fcab68e8a37cb41aad3ad937419
+    internal: true
     version: 0.2.0
 name: gh-stack
 ---
