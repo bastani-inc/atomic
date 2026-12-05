@@ -61,7 +61,11 @@ function redactDiagnostic(diagnostic: AssistantMessageDiagnostic, redact: Redact
 	};
 }
 
-function redactReply(message: AgentMessage, redact: RedactErrorText): void {
+/**
+ * Redact, in place, the error text of `message` when it is an assistant reply: its `errorMessage` and each
+ * diagnostic's error name, message, stack, code and detail keys and text. Text `redact` already wrote is left as is.
+ */
+export function redactReplyErrorText(message: AgentMessage, redact: RedactErrorText): void {
 	if (message.role !== "assistant") return;
 	const reply = message as AssistantMessage;
 	const state = written(redact);
@@ -82,9 +86,9 @@ function redactReply(message: AgentMessage, redact: RedactErrorText): void {
 
 /** The provider stream event a `message_update` carries holds the reply as the provider last wrote it. */
 function redactStreamEvent(event: AssistantMessageEvent, redact: RedactErrorText): void {
-	if ("partial" in event) redactReply(event.partial, redact);
-	if (event.type === "done") redactReply(event.message, redact);
-	if (event.type === "error") redactReply(event.error, redact);
+	if ("partial" in event) redactReplyErrorText(event.partial, redact);
+	if (event.type === "done") redactReplyErrorText(event.message, redact);
+	if (event.type === "error") redactReplyErrorText(event.error, redact);
 }
 
 /** Redact, in place, the error text of every assistant message `event` carries. */
@@ -92,15 +96,15 @@ export function redactEventErrorText(event: AgentEvent, redact: RedactErrorText)
 	switch (event.type) {
 		case "message_update":
 			redactStreamEvent(event.assistantMessageEvent, redact);
-			redactReply(event.message, redact);
+			redactReplyErrorText(event.message, redact);
 			return;
 		case "message_start":
 		case "message_end":
 		case "turn_end":
-			redactReply(event.message, redact);
+			redactReplyErrorText(event.message, redact);
 			return;
 		case "agent_end":
-			for (const message of event.messages) redactReply(message, redact);
+			for (const message of event.messages) redactReplyErrorText(message, redact);
 			return;
 	}
 }
