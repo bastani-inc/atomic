@@ -1043,21 +1043,29 @@ jobs:
         timeout-minutes: 4
         with:
           toolchain: stable
+          components: rustfmt, clippy
       - name: Retry Rust toolchain install
         if: steps.rust.outcome == 'failure'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         timeout-minutes: 4
         with:
           toolchain: stable
+          components: rustfmt, clippy
       - name: Configure Namespace dependency and Rust build cache
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
           spacectl-version: 0.12.3
           cache: npm,rust
+      # rust-toolchain.toml follows stable, so a newer rustfmt or clippy can reject code that an older local toolchain
+      # accepts. These two steps check with the stable release CI installs, so that drift fails the PR that meets it.
+      - name: Rust formatting
+        run: cargo fmt --all --check
       # The panic hook is process-wide, so these tests run their panics in child processes of the test binary. The
       # Node suites cannot make the native module panic.
       - name: Native panic output tests
         run: cargo test --locked -p atomic-natives --lib panic_output
+      - name: Rust lints
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Install dependencies
         run: npm ci --ignore-scripts
       - name: Build @bastani/atomic-schema and @bastani/atomic-telemetry
