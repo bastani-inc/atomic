@@ -28,7 +28,7 @@ For why the sandbox must be a separate Worker and which Cloudflare limits apply,
      --data 'const n = await tools.count({ add: 2 }); text("n=" + n); return n'
    ```
 
-   The Worker returns JSON with `"ok": true`, `"value": 2`, and `"output": [{ "type": "text", "text": "n=2" }]`.
+   On the first request, the Worker returns JSON with `"ok": true`, `"value": 2`, and `"output": [{ "type": "text", "text": "n=2" }]` (each later request increments the persisted `Session` counter by `2`).
 
 ## Deploy
 

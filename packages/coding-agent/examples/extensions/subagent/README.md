@@ -44,16 +44,18 @@ To try the extension for a single run without installing it, pass the directory 
 atomic --extension ./packages/coding-agent/examples/extensions/subagent
 ```
 
-To install the extension and sample agent definitions into `~/.atomic/agent/` from the repository root, symlink the entire extension directory and copy or symlink the sample agents:
+To install the extension and sample agent definitions into `~/.atomic/agent/` from the repository root, symlink the entire extension directory under a distinct name (such as `subagent-example`, because `~/.atomic/agent/extensions/subagent/` is the bundled `@bastani/subagents` extension's own config directory) and copy or symlink the sample agents:
 
 ```bash
 mkdir -p ~/.atomic/agent/extensions ~/.atomic/agent/agents
-ln -sfn "$(pwd)/packages/coding-agent/examples/extensions/subagent" ~/.atomic/agent/extensions/subagent
+ln -sfn "$(pwd)/packages/coding-agent/examples/extensions/subagent" ~/.atomic/agent/extensions/subagent-example
 
 for f in packages/coding-agent/examples/extensions/subagent/agents/*.md; do
   ln -sf "$(pwd)/$f" ~/.atomic/agent/agents/"$(basename "$f")"
 done
 ```
+
+This example registers a tool named `subagent`, which shares its name with Atomic's bundled `@bastani/subagents` tool.
 
 ## Security model
 

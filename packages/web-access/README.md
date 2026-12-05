@@ -12,13 +12,13 @@ Atomic bundles `@bastani/web-access` with `@bastani/atomic`, so no separate inst
 
 ```json
 {
-  "exaApiKey": "EXA_API_KEY",
-  "perplexityApiKey": "PERPLEXITY_API_KEY",
-  "geminiApiKey": "GEMINI_API_KEY"
+  "exaApiKey": "YOUR_EXA_KEY",
+  "perplexityApiKey": "YOUR_PERPLEXITY_KEY",
+  "geminiApiKey": "YOUR_GEMINI_KEY"
 }
 ```
 
-Replace `EXA_API_KEY`, `PERPLEXITY_API_KEY`, and `GEMINI_API_KEY` with your provider keys (include only the providers you use). When `~/.atomic/web-search.json` is absent, Atomic checks legacy `~/.pi/web-search.json` without merging the two files.
+Paste your actual provider keys in place of `YOUR_EXA_KEY`, `YOUR_PERPLEXITY_KEY`, and `YOUR_GEMINI_KEY` (include only the providers you use). When `~/.atomic/web-search.json` is absent, Atomic checks legacy `~/.pi/web-search.json` without merging the two files.
 
 In `auto` mode (the default), `web_search` tries Exa first (direct API if keyed, keyless MCP if not), then Perplexity, then Gemini API, and then Gemini Web when browser cookie access is enabled.
 
@@ -281,9 +281,9 @@ Store settings in `~/.atomic/web-search.json`. Every field is optional, and envi
 
 ```json
 {
-  "exaApiKey": "EXA_API_KEY",
-  "perplexityApiKey": "PERPLEXITY_API_KEY",
-  "geminiApiKey": "GEMINI_API_KEY",
+  "exaApiKey": "YOUR_EXA_KEY",
+  "perplexityApiKey": "YOUR_PERPLEXITY_KEY",
+  "geminiApiKey": "YOUR_GEMINI_KEY",
   "provider": "auto",
   "chromeProfile": "Profile 2",
   "allowBrowserCookies": false,

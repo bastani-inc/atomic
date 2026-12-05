@@ -6,7 +6,7 @@ An example Atomic extension that adds a read-only exploration mode for analyzing
 
 The extension adds the following capabilities:
 
-- **Read-only tool set:** Restricts active tools in plan mode to `read`, `bash`, `grep`, `find`, `ls`, and `questionnaire`.
+- **Read-only tool set:** Restricts active tools in plan mode to `read`, `bash`, `grep`, `find`, `ls`, and `questionnaire`. Note that `grep` and `questionnaire` aren't Atomic built-in tools (Atomic's built-ins are `search` and `ask_user_question`; `questionnaire` comes from `examples/extensions/questionnaire.ts`), so unless you also load those tools, only `read`, `bash`, `find`, and `ls` are active in plan mode.
 - **Bash allowlist:** Allows only read-only shell commands while plan mode is on.
 - **Plan extraction:** Parses numbered steps from `Plan:` sections in assistant output.
 - **Progress widget:** Displays step completion status in the TUI during execution.
