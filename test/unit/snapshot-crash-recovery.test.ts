@@ -162,7 +162,7 @@ describe("leftovers of crashed processes", () => {
 		const mountB = env.sandbox.mount("b");
 		const stateDir = await stateDirOf(env.sandbox, mountB);
 		const deadPid = 2 ** 22 + 777;
-		mkdirSync(join(stateDir, ".atomic-restore-tmp", `wake-${deadPid}-x`), { recursive: true });
+		mkdirSync(join(stateDir, ".atomic-restore-tmp", `wake-${deadPid}-x`), { recursive: true, mode: 0o700 });
 		writeFileSync(join(stateDir, `.atomic-restore-stage-${deadPid}-y.img`), "partial");
 		const restored = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
 		assert.equal(restored.status, "restored");

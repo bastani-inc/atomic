@@ -9,10 +9,11 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, unlink } from "node:fs/promises";
+import { lstat, open, readdir, readFile, realpath, rename, rm, unlink } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { sleepFor } from "@bastani/atomic-timers";
 import type { BackingFileStatStamp } from "./image-platform.js";
+import { assertPrivateStateFolder, ensurePrivateStateFolder } from "./private-state.js";
 import { type BlockdiffActiveEngine, SnapshotError, type WorktreeImageFormat } from "./types.js";
 
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/u;
@@ -107,7 +108,7 @@ interface MountsIndexFile {
 }
 
 async function writeJsonAtomic(filePath: string, payload: unknown): Promise<void> {
-	await mkdir(dirname(filePath), { recursive: true });
+	await ensurePrivateStateFolder(dirname(filePath));
 	const tmp = join(dirname(filePath), `.atomic-marker-${process.pid}-${randomUUID()}.tmp`);
 	const bytes = new TextEncoder().encode(`${JSON.stringify(payload, null, 2)}\n`);
 	const handle = await open(tmp, "wx", 0o600);
@@ -183,7 +184,20 @@ export function restoreMarkerPath(stateDir: string): string {
 	return join(stateDir, RESTORE_MARKER_FILENAME);
 }
 
+/** Checks the image folder and a worktree's state folder before a marker in them is trusted. */
+async function assertPrivateMarkerFolders(stateDir: string): Promise<void> {
+	await assertPrivateStateFolder(dirname(resolve(stateDir)));
+	await assertPrivateStateFolder(stateDir);
+}
+
+/** Creates the image folder and a worktree's state folder private when missing, and checks both before a marker is written. */
+async function ensurePrivateMarkerFolders(stateDir: string): Promise<void> {
+	await ensurePrivateStateFolder(stateDir);
+	await assertPrivateMarkerFolders(stateDir);
+}
+
 export async function readMountsIndex(imageDir: string): Promise<Record<string, string>> {
+	await assertPrivateStateFolder(imageDir);
 	try {
 		const raw = await readFile(join(imageDir, MOUNTS_INDEX_FILENAME), "utf8");
 		const parsed = JSON.parse(raw) as Partial<MountsIndexFile>;
@@ -231,6 +245,7 @@ export async function resolveWorktreeStateDir(
 }
 
 export async function readChainMarker(stateDir: string): Promise<WorktreeChainMarker | undefined> {
+	await assertPrivateMarkerFolders(stateDir);
 	try {
 		const raw = await readFile(chainMarkerPath(stateDir), "utf8");
 		const parsed = JSON.parse(raw) as Partial<WorktreeChainMarker>;
@@ -258,10 +273,12 @@ export async function readChainMarker(stateDir: string): Promise<WorktreeChainMa
 }
 
 export async function writeChainMarker(stateDir: string, marker: WorktreeChainMarker): Promise<void> {
+	await ensurePrivateMarkerFolders(stateDir);
 	await writeJsonAtomic(chainMarkerPath(stateDir), marker);
 }
 
 export async function readPendingSaveMarker(stateDir: string): Promise<WorktreeChainMarker | undefined> {
+	await assertPrivateMarkerFolders(stateDir);
 	try {
 		const raw = await readFile(pendingSaveMarkerPath(stateDir), "utf8");
 		const parsed = JSON.parse(raw) as Partial<WorktreeChainMarker>;
@@ -290,6 +307,7 @@ export async function readPendingSaveMarker(stateDir: string): Promise<WorktreeC
 }
 
 export async function writePendingSaveMarker(stateDir: string, marker: WorktreeChainMarker): Promise<void> {
+	await ensurePrivateMarkerFolders(stateDir);
 	await writeJsonAtomic(pendingSaveMarkerPath(stateDir), marker);
 }
 
@@ -357,6 +375,7 @@ export async function sweepStaleImageTempFiles(dirs: readonly string[]): Promise
 }
 
 export async function readRestoreMarker(stateDir: string): Promise<WorktreeRestoreMarker | undefined> {
+	await assertPrivateMarkerFolders(stateDir);
 	try {
 		const raw = await readFile(restoreMarkerPath(stateDir), "utf8");
 		const parsed = JSON.parse(raw) as Partial<WorktreeRestoreMarker>;
@@ -383,6 +402,7 @@ export async function readRestoreMarker(stateDir: string): Promise<WorktreeResto
 }
 
 export async function writeRestoreMarker(stateDir: string, marker: WorktreeRestoreMarker): Promise<void> {
+	await ensurePrivateMarkerFolders(stateDir);
 	await writeJsonAtomic(restoreMarkerPath(stateDir), marker);
 }
 
@@ -403,7 +423,7 @@ const RESTORE_LOCK_POLL_MS = 25;
  * concurrent in-process calls, reclaiming stale lock files owned by dead PIDs.
  */
 export async function withRestoreSlotLock<T>(stateDir: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-	await mkdir(stateDir, { recursive: true });
+	await ensurePrivateStateFolder(stateDir);
 	const lockPath = join(stateDir, RESTORE_LOCK_FILENAME);
 	const token = `${process.pid}:${randomUUID()}`;
 	const deadline = Date.now() + RESTORE_LOCK_WAIT_MS;

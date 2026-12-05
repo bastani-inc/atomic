@@ -266,7 +266,7 @@ describe("snapshot restore, fork, security, and platform regressions", () => {
 
 		// Plant an unrelated sibling backup file in workB's state directory with NO restore.json journal.
 		const { stateDir } = await resolveWorktreeStateDir(imageDir, workB);
-		mkdirSync(stateDir, { recursive: true });
+		mkdirSync(stateDir, { recursive: true, mode: 0o700 });
 		const unrelatedBackup = join(stateDir, ".atomic-restore-prev-99999-unrelated.img");
 		writeFileSync(unrelatedBackup, Buffer.from("unrelated-backup-data"));
 

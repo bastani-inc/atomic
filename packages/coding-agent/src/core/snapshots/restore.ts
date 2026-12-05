@@ -76,6 +76,7 @@ import {
 	writeRestoreMarker,
 } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
+import { ensurePrivateStateFolder } from "./private-state.js";
 import {
 	type BlockdiffImageManifestV3,
 	type ForkSnapshotOptions,
@@ -674,6 +675,7 @@ async function restoreSnapshotAttempt(
 
 		// Step 2: download all chunks in parallel, verify every chunk, and reassemble ONE `BDIFFv1\0`
 		// on the same filesystem as `targetImagePath` so `blockdiffApply` uses `copy_file_range` reflinks.
+		await ensurePrivateStateFolder(stateDir);
 		await mkdir(dirname(targetImagePath), { recursive: true });
 		const tmpRoot = join(dirname(targetImagePath), ".atomic-restore-tmp");
 		await mkdir(tmpRoot, { recursive: true });
@@ -744,7 +746,7 @@ async function restoreSnapshotAttempt(
 					dirname(targetImagePath),
 					`.atomic-restore-prev-${process.pid}-${randomUUID()}${imageExtensionForFormat(localFormat)}`,
 				);
-				await mkdir(stateDir, { recursive: true });
+				await ensurePrivateStateFolder(stateDir);
 				await writeRestoreMarker(stateDir, {
 					version: 2,
 					chain,
@@ -1349,6 +1351,7 @@ export async function forkSnapshot(options: ForkSnapshotOptions): Promise<ForkSn
 		// 3. Copy missing objects (chunks, plus base when using single-prefix storage) into target prefix
 		//    with SHA-256 verification and publish through `publishSnapshot` (manifest last, post-manifest
 		//    re-stamp, gen-1 `If-None-Match` head CAS).
+		await ensurePrivateStateFolder(targetConfig.imageDir);
 		await mkdir(tmpRoot, { recursive: true });
 		tempDir = await mkdtemp(join(tmpRoot, "fork-"));
 
