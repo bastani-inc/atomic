@@ -3,9 +3,10 @@
  *
  * Supports two host-controlled delivery channels:
  * - A JSON credential file rewritten atomically by the host (`ATOMIC_SNAPSHOTS_CREDENTIAL_FILE`
- *   or `--snapshots-credential-file`), re-read proactively within 5 minutes of `expiresAt` and
- *   once after an expired/invalid 401/403 response.
- *   - Missing file (`ENOENT`) -> `credentials-missing` (non-retryable; host withdrew access).
+ *   or `--snapshots-credential-file`). Every request checks the file with one `stat`: a replaced file
+ *   is read again at once. The file is also re-read within 5 minutes of `expiresAt` and once after an
+ *   expired/invalid 401/403 response. Requests already sent keep the credential they started with.
+ *   - Missing file (`ENOENT`) -> `credentials-missing` on the next request (non-retryable; host withdrew access).
  *   - Empty, unreadable, malformed JSON, wrong `type`, or invalid fields -> `credentials-invalid`
  *     (non-retryable; names the file and exact problem, never its secret contents).
  * - An SDK/RPC credential callback or pushed credential object.
@@ -19,7 +20,8 @@
  * completely so a VM never silently widens to a broader machine identity.
  */
 
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
+import { raceAbort } from "./ambient-token.js";
 import { SNAPSHOT_CLOUD_STORAGE_DOCS_URL, SnapshotStoreError } from "./errors.js";
 import type {
 	AzureHostCredential,
@@ -234,6 +236,16 @@ export interface HostCredentialManagerOptions {
 interface CachedCredential {
 	readonly credential: SnapshotCredential;
 	readonly expiresAtMs?: number;
+	/** Device, inode, size and modification time of the credential file this credential was read from. */
+	readonly fileVersion?: string;
+}
+
+interface CredentialRead {
+	readonly promise: Promise<CachedCredential>;
+	readonly forced: boolean;
+	/** Aborts the read once every caller waiting on it has given up. */
+	readonly controller: AbortController;
+	waiters: number;
 }
 
 /**
@@ -249,8 +261,7 @@ export class HostCredentialManager {
 	private readonly refreshMarginMs: number;
 	private readonly now: () => number;
 	private cached?: CachedCredential;
-	private inFlight?: Promise<CachedCredential>;
-	private inFlightForced = false;
+	private inFlight?: CredentialRead;
 
 	constructor(options: HostCredentialManagerOptions) {
 		this.storageType = options.storageType;
@@ -308,6 +319,12 @@ export class HostCredentialManager {
 	/** Returns the current valid credential, proactively refreshing when within refreshMarginMs of expiry. */
 	async get(signal?: AbortSignal): Promise<SnapshotCredential> {
 		signal?.throwIfAborted();
+		const file = this.credentialFile;
+		if (file !== undefined && this.provider === undefined && this.staticCredential === undefined && this.cached) {
+			// A removed file means the host withdrew access; a replaced file holds a new credential.
+			const version = await this.credentialFileVersion(file);
+			if (version !== this.cached?.fileVersion) this.cached = undefined;
+		}
 		const current = this.cached;
 		const nowMs = this.now();
 		if (current !== undefined) {
@@ -350,21 +367,70 @@ export class HostCredentialManager {
 
 	private async load(forceRefresh: boolean, signal?: AbortSignal): Promise<CachedCredential> {
 		// A forced refresh must not settle for a normal read that may return the credential just rejected.
-		while (this.inFlight !== undefined) {
-			if (!forceRefresh || this.inFlightForced) return this.inFlight;
-			await this.inFlight.catch(() => undefined);
+		while (forceRefresh && this.inFlight !== undefined && !this.inFlight.forced) {
+			const normal = this.inFlight;
+			await this.waitFor(
+				normal,
+				normal.promise.catch(() => undefined),
+				signal,
+			);
 		}
-		const work = this.loadUncached(forceRefresh, signal)
-			.then((loaded) => {
-				this.cached = loaded;
-				return loaded;
-			})
-			.finally(() => {
-				if (this.inFlight === work) this.inFlight = undefined;
-			});
-		this.inFlight = work;
-		this.inFlightForced = forceRefresh;
-		return work;
+		signal?.throwIfAborted();
+		let read = this.inFlight;
+		if (read === undefined) {
+			const controller = new AbortController();
+			const promise = this.loadUncached(forceRefresh, controller.signal)
+				.then((loaded) => {
+					if (this.inFlight === read) this.cached = loaded;
+					return loaded;
+				})
+				.finally(() => {
+					if (this.inFlight === read) this.inFlight = undefined;
+				});
+			read = { promise, forced: forceRefresh, controller, waiters: 0 };
+			this.inFlight = read;
+		}
+		return this.waitFor(read, read.promise, signal);
+	}
+
+	/**
+	 * Waits on a shared read until it settles or this caller's signal aborts. When the last waiter
+	 * gives up, the read is aborted and dropped, so a callback that never answers can't hold later requests.
+	 */
+	private async waitFor<T>(read: CredentialRead, settled: Promise<T>, signal?: AbortSignal): Promise<T> {
+		read.waiters++;
+		try {
+			return await raceAbort(settled, signal);
+		} finally {
+			read.waiters--;
+			if (read.waiters === 0 && signal?.aborted === true && this.inFlight === read) {
+				this.inFlight = undefined;
+				read.controller.abort(signal.reason);
+			}
+		}
+	}
+
+	/** Identifies the credential file's current contents with one `stat`; throws `credentials-missing` once it's gone. */
+	private async credentialFileVersion(file: string): Promise<string | undefined> {
+		try {
+			const info = await stat(file, { bigint: true });
+			return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}`;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+			this.cached = undefined;
+			throw this.credentialFileMissing(file, error);
+		}
+	}
+
+	private credentialFileMissing(file: string, cause: unknown): SnapshotStoreError {
+		return new SnapshotStoreError({
+			code: "credentials-missing",
+			storageUrl: this.storageUrl,
+			summary: `Host snapshot credential file "${file}" does not exist`,
+			hint: "The host has not provisioned or has withdrawn the credential file.",
+			retryable: false,
+			cause,
+		});
 	}
 
 	private async loadUncached(forceRefresh: boolean, signal?: AbortSignal): Promise<CachedCredential> {
@@ -385,21 +451,13 @@ export class HostCredentialManager {
 			});
 		}
 		const originLabel = `Host snapshot credential file "${this.credentialFile}"`;
+		const fileVersion = await this.credentialFileVersion(this.credentialFile);
 		let rawText: string;
 		try {
 			rawText = await readFile(this.credentialFile, "utf8");
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
-			if (code === "ENOENT") {
-				throw new SnapshotStoreError({
-					code: "credentials-missing",
-					storageUrl: this.storageUrl,
-					summary: `${originLabel} does not exist`,
-					hint: "The host has not provisioned or has withdrawn the credential file.",
-					retryable: false,
-					cause: error,
-				});
-			}
+			if (code === "ENOENT") throw this.credentialFileMissing(this.credentialFile, error);
 			throw new SnapshotStoreError({
 				code: "credentials-invalid",
 				storageUrl: this.storageUrl,
@@ -431,6 +489,6 @@ export class HostCredentialManager {
 				cause: error,
 			});
 		}
-		return validateHostCredential(parsed, this.storageType, this.storageUrl, originLabel);
+		return { ...validateHostCredential(parsed, this.storageType, this.storageUrl, originLabel), fileVersion };
 	}
 }

@@ -82,7 +82,8 @@ export function transientTokenFailure(error: unknown): "throttled" | "unreachabl
 	return isTransientNetworkError(error) ? "unreachable" : undefined;
 }
 
-function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+/** Waits for `promise`, or rejects with the signal's reason as soon as `signal` aborts. */
+export function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
 	if (signal === undefined) return promise;
 	return new Promise<T>((resolve, reject) => {
 		const onAbort = () => reject(signal.reason);
@@ -112,7 +113,11 @@ export class AmbientTokenSource<T> {
 			}
 			return cached.value;
 		}
-		return (await raceAbort(this.flight(), signal)).value;
+		const token = await raceAbort(this.flight(), signal);
+		if (token.expiresAtMs !== undefined && Date.now() >= token.expiresAtMs) {
+			throw this.expiredError(token.expiresAtMs);
+		}
+		return token.value;
 	}
 
 	/** Forgets the cached token, for example after the service rejected it with HTTP 401. */
@@ -141,7 +146,11 @@ export class AmbientTokenSource<T> {
 		try {
 			for (let attempt = 1; ; attempt++) {
 				try {
-					return await raceAbort(this.options.fetchToken(scope.signal), scope.signal);
+					const token = await raceAbort(this.options.fetchToken(scope.signal), scope.signal);
+					if (token.expiresAtMs !== undefined && Date.now() >= token.expiresAtMs) {
+						throw this.expiredError(token.expiresAtMs);
+					}
+					return token;
 				} catch (error) {
 					if (scope.timedOut()) throw this.timeoutError(error);
 					if (error instanceof SnapshotStoreError) throw error;
@@ -181,6 +190,17 @@ export class AmbientTokenSource<T> {
 			});
 		}
 		return error;
+	}
+
+	private expiredError(expiresAtMs: number): SnapshotStoreError {
+		const { cloud, storageUrl } = this.options;
+		return new SnapshotStoreError({
+			code: "credentials-expired",
+			storageUrl,
+			summary: `The ${cloud} token for ${storageUrl} expired at ${new Date(expiresAtMs).toISOString()}, before it could be used`,
+			hint: "Check that this machine's clock is correct. Atomic requests a new token on the next attempt.",
+			retryable: true,
+		});
 	}
 
 	private timeoutError(error: unknown): SnapshotStoreError {

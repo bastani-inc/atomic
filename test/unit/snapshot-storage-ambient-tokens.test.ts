@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createServer, type Server } from "node:http";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdir, mkdtemp, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,9 +9,10 @@ import { afterAll, afterEach, beforeAll, describe, it, vi } from "vitest";
 import { HostCredentialManager } from "../../packages/coding-agent/src/core/snapshot-storage/credentials.js";
 import { SnapshotStoreError } from "../../packages/coding-agent/src/core/snapshot-storage/errors.js";
 import { openSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/registry.js";
-import type {
-	SnapshotObjectStore,
-	SnapshotStorageTuning,
+import {
+	dataObjectKey,
+	type SnapshotObjectStore,
+	type SnapshotStorageTuning,
 } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
 
 interface FakeIdentityHooks {
@@ -108,6 +110,11 @@ describe("ambient cloud identity tokens", () => {
 	let server: Server;
 	let endpoint: string;
 	let seenAuthorization: string[] = [];
+	const notFound = async (_req: IncomingMessage, res: ServerResponse) => {
+		res.writeHead(404);
+		res.end();
+	};
+	let respond: (req: IncomingMessage, res: ServerResponse) => Promise<void> = notFound;
 	const stores: SnapshotObjectStore[] = [];
 
 	beforeAll(async () => {
@@ -124,8 +131,8 @@ describe("ambient cloud identity tokens", () => {
 		);
 		server = createServer((req, res) => {
 			seenAuthorization.push(String(req.headers.authorization ?? ""));
-			res.writeHead(404);
-			res.end();
+			req.resume();
+			req.on("end", () => void respond(req, res));
 		});
 		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 		endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -142,6 +149,7 @@ describe("ambient cloud identity tokens", () => {
 		hooks.awsProvider = undefined;
 		hooks.gcsGetAccessToken = undefined;
 		seenAuthorization = [];
+		respond = notFound;
 		for (const store of stores.splice(0)) await store.close();
 	});
 
@@ -287,6 +295,33 @@ describe("ambient cloud identity tokens", () => {
 		assert.equal(calls, 3);
 	});
 
+	it("a token that expired while its request was pending is never sent or cached", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		const t0 = Date.now();
+		const held = deferred<{ token: string; expiresOnTimestamp: number }>();
+		let calls = 0;
+		hooks.azureGetToken = () => {
+			calls++;
+			if (calls === 1) return held.promise;
+			return Promise.resolve({ token: "valid", expiresOnTimestamp: Date.now() + 3_600_000 });
+		};
+		const store = await azureStore();
+
+		const waiting = store.head(KEY);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		vi.setSystemTime(t0 + 2 * 60_000);
+		held.resolve({ token: "stale", expiresOnTimestamp: t0 + 60_000 });
+		await assert.rejects(
+			waiting,
+			(error: unknown) => error instanceof SnapshotStoreError && error.code === "credentials-expired",
+		);
+		assert.deepEqual(seenAuthorization, []);
+
+		assert.equal(await store.head(KEY), undefined);
+		assert.equal(calls, 2);
+		assert.deepEqual(seenAuthorization, ["Bearer valid"]);
+	});
+
 	it("one caller's abort does not fail the shared token request for the others", async () => {
 		const token = deferred<{ token: string; expiresOnTimestamp: number }>();
 		let calls = 0;
@@ -330,6 +365,49 @@ describe("ambient cloud identity tokens", () => {
 		assert.equal(await store.head(KEY), undefined);
 		assert.equal(calls, 2);
 		assert.deepEqual(seenAuthorization, ["Bearer late"]);
+	});
+
+	it("withdrawing the host credential file stops a multipart upload before its next part", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "atomic-cred-withdraw-"));
+		try {
+			const file = join(dir, "credential.json");
+			await writeFile(
+				file,
+				JSON.stringify({ type: "azure-sas", sas: "sv=1&sig=abc", expiresAt: "2099-01-01T00:00:00Z" }),
+			);
+			const requests: string[] = [];
+			respond = async (req, res) => {
+				const comp = new URL(req.url ?? "/", endpoint).searchParams.get("comp");
+				requests.push(comp ?? req.method ?? "");
+				if (comp === "block") await unlink(file).catch(() => undefined);
+				res.writeHead(req.method === "HEAD" ? 404 : 201);
+				res.end();
+			};
+			const store = await openSnapshotObjectStore({
+				url: "az://myaccount/snapshots/p1",
+				credentialFile: file,
+				env: {},
+				azure: { endpoint },
+				tuning: {
+					...FAST_TUNING,
+					multipartThresholdBytes: 1024,
+					multipartPartBytes: 1024,
+					multipartConcurrency: 1,
+				},
+			});
+			stores.push(store);
+			const payload = randomBytes(4096);
+			const sha256 = createHash("sha256").update(payload).digest("hex");
+
+			await assert.rejects(
+				() => store.putIfAbsent(dataObjectKey(sha256), payload, { sha256, size: payload.byteLength }),
+				(error: unknown) =>
+					error instanceof SnapshotStoreError && error.code === "credentials-missing" && !error.retryable,
+			);
+			assert.deepEqual(requests, ["HEAD", "block"]);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
 	});
 
 	it("64 concurrent first requests on an S3 store share one credential request", async () => {
@@ -423,5 +501,104 @@ describe("host credential refresh", () => {
 		}
 		assert.deepEqual(forceRefreshFlags, [false, true]);
 		assert.deepEqual(await manager.get(), { type: "gcs-token", accessToken: "rotated" });
+	});
+
+	it("a canceled caller stops waiting at once, and one caller's cancellation never fails another", async () => {
+		const flags: boolean[] = [];
+		const firstRead = deferred<void>();
+		const manager = new HostCredentialManager({
+			storageType: "gcs",
+			storageUrl: "gs://my-bucket/p1",
+			credential: async (options) => {
+				flags.push(options?.forceRefresh === true);
+				if (flags.length === 1) {
+					await new Promise<void>((resolve, reject) => {
+						options?.signal?.addEventListener("abort", () => reject(options.signal?.reason), { once: true });
+						void firstRead.promise.then(resolve);
+					});
+				}
+				return { type: "gcs-token", accessToken: options?.forceRefresh === true ? "rotated" : "current" };
+			},
+		});
+		const firstCaller = new AbortController();
+		const forcedCaller = new AbortController();
+
+		const first = manager.get(firstCaller.signal);
+		const other = manager.get();
+		const forced = manager.refreshOnce(forcedCaller.signal);
+		firstCaller.abort(new Error("first caller gave up"));
+		forcedCaller.abort(new Error("forced caller gave up"));
+		await assert.rejects(first, /first caller gave up/u);
+		await assert.rejects(forced, /forced caller gave up/u);
+
+		firstRead.resolve();
+		assert.deepEqual(await other, { type: "gcs-token", accessToken: "current" });
+		assert.deepEqual(flags, [false]);
+	});
+
+	it("a host callback that never answers is abandoned once its callers give up, so the next request asks again", async () => {
+		let calls = 0;
+		const manager = new HostCredentialManager({
+			storageType: "gcs",
+			storageUrl: "gs://my-bucket/p1",
+			credential: async () => {
+				calls++;
+				if (calls === 1) return new Promise<never>(() => undefined);
+				return { type: "gcs-token", accessToken: "answered" };
+			},
+		});
+		const caller = new AbortController();
+		const forcedCaller = new AbortController();
+
+		const first = manager.get(caller.signal);
+		const forced = manager.refreshOnce(forcedCaller.signal);
+		caller.abort(new Error("request timed out"));
+		await assert.rejects(first, /request timed out/u);
+		forcedCaller.abort(new Error("forced request timed out"));
+		await assert.rejects(forced, /forced request timed out/u);
+
+		assert.deepEqual(await manager.get(), { type: "gcs-token", accessToken: "answered" });
+		assert.equal(calls, 2);
+	});
+
+	it("a deleted credential file fails the next request at once, and a replaced file is read again", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "atomic-cred-file-"));
+		try {
+			const file = join(dir, "credential.json");
+			const writeAtomically = async (sas: string) => {
+				await writeFile(
+					`${file}.tmp`,
+					JSON.stringify({ type: "azure-sas", sas, expiresAt: "2099-01-01T00:00:00Z" }),
+				);
+				await rename(`${file}.tmp`, file);
+			};
+			await writeAtomically("sv=1&sig=first");
+			const manager = new HostCredentialManager({
+				storageType: "azure",
+				storageUrl: "az://myaccount/snapshots/p1",
+				credentialFile: file,
+			});
+			assert.deepEqual(await manager.get(), {
+				type: "azure-sas",
+				sas: "sv=1&sig=first",
+				expiresAt: "2099-01-01T00:00:00.000Z",
+			});
+
+			await writeAtomically("sv=1&sig=second");
+			assert.deepEqual(await manager.get(), {
+				type: "azure-sas",
+				sas: "sv=1&sig=second",
+				expiresAt: "2099-01-01T00:00:00.000Z",
+			});
+
+			await unlink(file);
+			await assert.rejects(
+				() => manager.get(),
+				(error: unknown) =>
+					error instanceof SnapshotStoreError && error.code === "credentials-missing" && !error.retryable,
+			);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
 	});
 });
