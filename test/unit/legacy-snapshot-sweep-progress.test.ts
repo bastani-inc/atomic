@@ -188,21 +188,22 @@ describe("background removal of snapshot data from older versions", () => {
 			await insertLegacyBlob(db, blobHash(7), Math.floor((nowMs - 10 * 60_000) / 1000));
 			await db.run("INSERT INTO snapshot_run_refs VALUES ('run-1', ?)", blobHash(2));
 			await db.run("INSERT INTO snapshot_carried_refs VALUES ('work:1', ?)", blobHash(3));
-			await db.run("INSERT INTO snapshot_session_records VALUES ('other', 9, 'snap', ?)", blobHash(4));
 			await db.run("INSERT INTO snapshot_blobs VALUES (?, 10, ?, 0)", blobHash(8), new Uint8Array(10));
 
-			// The first pass's walk ends clean; before the second pass deletes, an older version starts a capture that
-			// refreshes blob 5.
+			// The first pass's walk ends clean. Before the second pass deletes, an older version starts a capture that
+			// refreshes blob 5, and records a snapshot naming blob 4 in a session it is using.
 			const adapter = createLegacySqlSweepAdapter(db);
 			const first = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs, maxBlobsPerPass: 0 });
 			assert.equal(first.deletedBlobs, 0);
 			await db.run(`UPDATE snapshot_blobs SET created_at = unixepoch() WHERE hash = ?`, blobHash(5));
+			await insertLegacySession(db, "late", new Date(nowMs - 60_000).toISOString());
+			await insertLegacySnapshotEntry(db, "late", 1, [blobHash(4)]);
 
 			const second = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs });
 			const left = (await db.all<{ hash: string }>("SELECT hash FROM snapshot_blobs ORDER BY hash")).map(
 				(row) => row.hash,
 			);
-			// Records keep 4; run and carried references keep 2 and 3 until no old entry is indexed, then those go.
+			// A record keeps 4; run and carried references keep 2 and 3 while an old entry is indexed.
 			assert.equal(left.includes(blobHash(1)), false);
 			assert.equal(left.includes(blobHash(6)), false);
 			assert.equal(left.includes(blobHash(2)), true, "a blob a workflow run references is kept");
@@ -233,19 +234,51 @@ describe("background removal of snapshot data from older versions", () => {
 			await insertLegacyBlob(db, blobHash(3), oldSec);
 			await db.run("INSERT INTO snapshot_run_refs VALUES ('run-1', ?)", blobHash(2));
 			await db.run("INSERT INTO snapshot_carried_refs VALUES ('work:1', ?)", blobHash(3));
-			await db.run("INSERT INTO session_capture_headings VALUES ('elsewhere', 4, 0, '{}')");
+			const budget = { nowMs, maxBlobsPerPass: 0 };
+			await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), budget);
+			// An older version still uses a session with an old snapshot entry.
+			await insertLegacySession(db, "in-use", new Date(nowMs - 60_000).toISOString());
+			await insertLegacySnapshotEntry(db, "in-use", 1, [blobHash(9)]);
 
 			const pinned = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), { nowMs });
 			assert.equal(pinned.deletedBlobs, 0);
 			assert.equal(await countRows(db, "snapshot_run_refs"), 1);
+			assert.equal(await countRows(db, "snapshot_carried_refs"), 1);
 
-			await db.run("DELETE FROM session_capture_headings");
-			await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), { nowMs });
+			// A day later that session is quiet: its entry goes, then the run and carried references, then their blobs.
+			const later = { nowMs: nowMs + 2 * LEGACY_SWEEP_QUIET_WINDOW_MS };
+			let final = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), later);
+			assert.equal(final.tombstonedEntries, 1);
 			assert.equal(await countRows(db, "snapshot_run_refs"), 0);
 			assert.equal(await countRows(db, "snapshot_carried_refs"), 0);
-			const final = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), { nowMs });
+			final = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), later);
 			assert.equal(await countRows(db, "snapshot_blobs"), 0);
 			assert.equal(final.done, true);
+		} finally {
+			await db.close();
+		}
+	});
+
+	test("index rows that name no old entry are removed after a clean walk, so they pin nothing", async () => {
+		const db = await openLegacyStore();
+		try {
+			const nowMs = Date.now();
+			await insertLegacySession(db, "s", new Date(nowMs - 2 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString());
+			await insertMessageEntry(db, "s", 1);
+			await insertLegacyBlob(db, blobHash(1), Math.floor((nowMs - 2 * HOUR_MS) / 1000));
+			// Index rows left behind by entries that are gone, or that are not old snapshot entries.
+			await db.run("INSERT INTO snapshot_session_records VALUES ('gone', 3, 'snap', ?)", blobHash(1));
+			await db.run("INSERT INTO snapshot_session_refs VALUES ('s', 1, '/repo', 'snap', NULL)");
+			await db.run("INSERT INTO session_capture_headings VALUES ('gone', 3, 0, '{}')");
+
+			let result = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), { nowMs });
+			assert.equal(result.deletedBlobs, 0, "the record still named the blob when the pass deleted");
+			assert.equal(await countRows(db, "snapshot_session_records"), 0);
+			assert.equal(await countRows(db, "snapshot_session_refs"), 0);
+			assert.equal(await countRows(db, "session_capture_headings"), 0);
+			result = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), { nowMs });
+			assert.equal(result.deletedBlobs, 1);
+			assert.equal(result.done, true);
 		} finally {
 			await db.close();
 		}
