@@ -47,22 +47,29 @@ export type SnapshotErrorCode =
 	| "cross-os"
 	| "io";
 
+export type SnapshotChainConflictDetail = "head-missing" | "head-advanced";
+
 export interface SnapshotErrorInit {
 	readonly code: SnapshotErrorCode;
 	readonly message: string;
 	readonly retryable?: boolean;
+	readonly conflict?: SnapshotChainConflictDetail;
 	readonly cause?: unknown;
 }
 
 export class SnapshotError extends Error {
 	readonly code: SnapshotErrorCode;
 	readonly retryable: boolean;
+	readonly conflict?: SnapshotChainConflictDetail;
 
 	constructor(init: SnapshotErrorInit) {
 		super(init.message, init.cause !== undefined ? { cause: init.cause } : undefined);
 		this.name = "SnapshotError";
 		this.code = init.code;
 		this.retryable = init.retryable ?? false;
+		if (init.conflict !== undefined) {
+			this.conflict = init.conflict;
+		}
 	}
 
 	toJSON(): {
@@ -70,12 +77,14 @@ export class SnapshotError extends Error {
 		readonly code: SnapshotErrorCode;
 		readonly message: string;
 		readonly retryable: boolean;
+		readonly conflict?: SnapshotChainConflictDetail;
 	} {
 		return {
 			name: this.name,
 			code: this.code,
 			message: this.message,
 			retryable: this.retryable,
+			...(this.conflict !== undefined ? { conflict: this.conflict } : {}),
 		};
 	}
 }
@@ -112,10 +121,12 @@ export function toSnapshotError(error: unknown): SnapshotError {
 			"precondition-failed": "chain-conflict",
 			unsupported: "io",
 		};
+		const mappedCode = codeMap[error.code] ?? "io";
 		return new SnapshotError({
-			code: codeMap[error.code] ?? "io",
+			code: mappedCode,
 			message: error.message,
 			retryable: error.retryable,
+			...(mappedCode === "chain-conflict" ? { conflict: "head-advanced" as const } : {}),
 			cause: error,
 		});
 	}

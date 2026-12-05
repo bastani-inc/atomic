@@ -73,7 +73,7 @@ const status = await snapshotStatus({ cwd: "/work/repo" });
 | `save_snapshot` | `{ type: "save_snapshot", reason?: "manual" \| "release", stopBackgroundWork?: boolean, newChain?: boolean }` | Runs `session.snapshots.save(...)` and answers only after every object, manifest, and chain head are durable. Pass `newChain: true` to start a fresh chain if the head is missing from a new or cleared store. |
 | `get_state` | `state.snapshots` | Reports `enabled`, `source`, `storage`, `storageType`, `storageSource`, `chain`, `chainSource`, `engine`, credential summary (`{ type, expiresAt, source }` — never the secret), `last` snapshot info, and `configError` when misconfigured. |
 | `snapshot_saved` | `{ type: "snapshot_saved", reason, report }` | Emitted after every durable save (automatic turn-end, manual, or release). |
-| `snapshot_save_failed` | `{ type: "snapshot_save_failed", reason, report }` | Emitted when a save is omitted, busy, conflicted, or fails (`report.error` serializes `{ name, code, message, retryable }`). |
+| `snapshot_save_failed` | `{ type: "snapshot_save_failed", reason, report }` | Emitted when a save is omitted, busy, conflicted, or fails (`report.error` serializes `{ name, code, message, retryable, conflict? }`). |
 | `snapshot_restored` | `{ type: "snapshot_restored", report }` | Emitted when a session wake finishes. |
 | `snapshot_restore_progress` | `{ type: "snapshot_restore_progress", bytesDone, bytesTotal, filesDone, filesTotal }` | Emitted at least every 5 seconds while restore downloads and applies files. |
 
@@ -95,7 +95,7 @@ Every snapshot failure throws or reports a `SnapshotError` with a stable `code`,
 | `unreachable` | `true` | Network or storage endpoint unreachable after retries. |
 | `throttled` | `true` | Storage returned 429/503 after retries. |
 | `no-chain` | `false` | Standalone `restore` or `state` ran in a fresh checkout with no local chain marker and no configured chain (`--chain <id>` or `ATOMIC_SNAPSHOTS_CHAIN`). |
-| `chain-conflict` | `false` | Another machine already advanced this chain's generation (fenced wake or stale save), or the chain head is missing from storage (pass `--new-chain` / `newChain: true` to start fresh; never resets silently). |
+| `chain-conflict` | `false` | Carries machine-readable `conflict`: `"head-advanced"` when storage has a live head from another writer (or when `newChain: true` is passed against a chain with an existing live head, or on a double-wake CAS race), or `"head-missing"` when the local marker holds generation `>= 1` but storage has no head for that chain (for example after moving or clearing snapshot storage). Hosts should auto-recover with `newChain: true` **only** when `conflict === "head-missing"`; `newChain: true` always refuses when a live head exists. The same `conflict` field is carried on SDK `SnapshotError.conflict`, CLI `--json` `error.conflict`, RPC `errorDetails.conflict`, and RPC event payloads. |
 | `base-unavailable` | `false` | Base `HEAD` commit could not be found locally, in `baseFrom`, on remotes, or in the manifest bundle. |
 | `wrong-base` | `false` | Local base tree OID or base file size/SHA-256 did not match the manifest. |
 | `corrupt` | `false` | Stored object, manifest, or reconstructed file failed SHA-256 verification or `.bdiff` validation. |
