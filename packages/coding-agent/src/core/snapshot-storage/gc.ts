@@ -712,6 +712,7 @@ export async function collectSnapshotStoreGarbage(
 			string,
 			{
 				readonly raw: Uint8Array;
+				readonly sha256: string;
 				readonly version?: number;
 				readonly chain?: string;
 				readonly generation?: number;
@@ -736,7 +737,7 @@ export async function collectSnapshotStoreGarbage(
 		const parseHead = (
 			headKey: string,
 			raw: Uint8Array,
-		): { readonly manifestKey: string; readonly generation: number } => {
+		): { readonly manifestKey: string; readonly manifestSha256: string; readonly generation: number } => {
 			let parsed: unknown;
 			try {
 				parsed = JSON.parse(new TextDecoder().decode(raw));
@@ -758,7 +759,7 @@ export async function collectSnapshotStoreGarbage(
 			) {
 				throw corruptMark(headKey, `Chain head "${headKey}" does not name a valid snapshot manifest`);
 			}
-			return { manifestKey, generation: head.generation };
+			return { manifestKey, manifestSha256: head.manifestSha256, generation: head.generation };
 		};
 
 		const readManifestCached = async (
@@ -766,6 +767,7 @@ export async function collectSnapshotStoreGarbage(
 		): Promise<
 			| {
 					readonly raw: Uint8Array;
+					readonly sha256: string;
 					readonly version?: number;
 					readonly chain?: string;
 					readonly generation?: number;
@@ -793,13 +795,45 @@ export async function collectSnapshotStoreGarbage(
 			} catch {
 				// Let extractManifestDataKeys raise the fail-closed corrupt SnapshotStoreError.
 			}
-			const entry = { raw, version, chain, generation };
+			const entry = { raw, sha256: sha256Bytes(raw), version, chain, generation };
 			manifestPayloadCache.set(manifestKey, entry);
 			return entry;
 		};
 
-		/** Manifest keys a v3 head manifest's history names, failing closed on any malformed record. */
-		const historyManifestKeys = (manifestKey: string, raw: Uint8Array): string[] => {
+		/**
+		 * Reads a manifest a live head or its history names and checks it against the SHA-256 recorded for it.
+		 * Without it the collector cannot tell which objects that snapshot still needs, so a missing or
+		 * different manifest stops the collection before anything is deleted.
+		 */
+		const readReachableManifest = async (manifestKey: string, expectedSha256: string, namedBy: string) => {
+			const entry = await readManifestCached(manifestKey);
+			const problem =
+				entry === undefined
+					? "is missing"
+					: entry.sha256 !== expectedSha256
+						? "does not match the SHA-256 recorded for it"
+						: undefined;
+			if (entry === undefined || problem !== undefined) {
+				throw new SnapshotStoreError({
+					code: "corrupt",
+					storageUrl: store.url,
+					key: manifestKey,
+					operation: "collectGarbage",
+					summary: `Snapshot manifest "${manifestKey}", named by ${namedBy}, ${problem}`,
+					hint:
+						"Nothing was deleted, because the collector can't tell which objects that snapshot still needs. " +
+						"Restore the manifest, or remove the chain head that names it if that snapshot is lost.",
+					retryable: false,
+				});
+			}
+			return entry;
+		};
+
+		/** Manifests a v3 head manifest's history names, failing closed on any malformed record. */
+		const historyManifests = (
+			manifestKey: string,
+			raw: Uint8Array,
+		): { readonly key: string; readonly sha256: string }[] => {
 			let parsed: { readonly version?: unknown; readonly history?: unknown };
 			try {
 				parsed = JSON.parse(new TextDecoder().decode(raw)) as typeof parsed;
@@ -829,7 +863,7 @@ export async function collectSnapshotStoreGarbage(
 						`Snapshot manifest "${manifestKey}" has a history record that does not name a valid manifest`,
 					);
 				}
-				return key;
+				return { key, sha256: entry.manifestSha256 };
 			});
 		};
 
@@ -870,12 +904,15 @@ export async function collectSnapshotStoreGarbage(
 				liveHeadGenByChain.set(HEAD_OBJECT_KEY.exec(headMeta.key)![1]!, head.generation);
 				reachableChainManifests.add(head.manifestKey);
 				prunableManifestCandidates.delete(head.manifestKey);
-				const headManifestEntry = await readManifestCached(head.manifestKey);
-				if (headManifestEntry !== undefined) {
-					for (const histKey of historyManifestKeys(head.manifestKey, headManifestEntry.raw)) {
-						reachableChainManifests.add(histKey);
-						prunableManifestCandidates.delete(histKey);
-					}
+				const headManifestEntry = await readReachableManifest(
+					head.manifestKey,
+					head.manifestSha256,
+					`chain head "${headMeta.key}"`,
+				);
+				for (const record of historyManifests(head.manifestKey, headManifestEntry.raw)) {
+					await readReachableManifest(record.key, record.sha256, `the history in "${head.manifestKey}"`);
+					reachableChainManifests.add(record.key);
+					prunableManifestCandidates.delete(record.key);
 				}
 			}
 
