@@ -18,6 +18,8 @@ import { getTodosDirLabel } from "./todos-paths.ts";
 import { renderTodoCall, renderTodoResult } from "./todos-render.ts";
 import { TodoParams, type TodoToolDetails } from "./todos-types.ts";
 
+export type { TodoToolDetails } from "./todos-types.ts";
+
 export const todoToolSystemPromptContribution = Object.freeze({
 	guidelines: Object.freeze([
 		"**To-do management**: If the user has a complex task that can be broken down into actionable steps, use the `todo` tool to create a task list before proceeding. This ensures clarity and alignment with the user's goals and that you have a way to track your work and ensure you are meeting the user's expectations.",

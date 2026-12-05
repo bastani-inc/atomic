@@ -186,6 +186,7 @@ export {
 	isLsToolResult,
 	isPowerShellToolResult,
 	isReadToolResult,
+	isSearchToolResult,
 	isStaleExtensionContextError,
 	isToolCallEventType,
 	isWriteToolResult,
