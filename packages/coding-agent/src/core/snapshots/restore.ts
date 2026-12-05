@@ -460,7 +460,7 @@ async function restoreSnapshotAttempt(
 				headState.head.snapshotId,
 				headState.head.manifestSha256,
 				options.signal,
-				{ chain, generation: headState.head.generation },
+				{ chain, generation: headState.head.generation, isHead: true },
 			);
 		} catch (loadErr) {
 			if (await shouldRetryStalePrunedRead(loadErr)) {
@@ -1481,7 +1481,7 @@ export async function forkSnapshot(options: ForkSnapshotOptions): Promise<ForkSn
 			sourceHead.head.snapshotId,
 			sourceHead.head.manifestSha256,
 			options.signal,
-			{ chain: options.fromChain, generation: sourceHead.head.generation },
+			{ chain: options.fromChain, generation: sourceHead.head.generation, isHead: true },
 		);
 		assertHeadMatchesManifest(options.fromChain, sourceHead.head, sourceHeadManifest);
 		const sourceHistory = extractChainHistory(
