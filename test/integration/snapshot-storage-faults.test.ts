@@ -2346,7 +2346,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		await store.close();
 	});
 
-	it("S3 presigned: streams large 64 MiB non-file AsyncIterable with bounded memory and aborts mismatched streams", async () => {
+	it("S3 presigned: streams large 64 MiB non-file AsyncIterable with bounded bytes in flight and aborts mismatched streams", async () => {
 		const totalSize = 64 * 1024 * 1024;
 		const chunkSize = 64 * 1024;
 		const chunkCount = totalSize / chunkSize;
