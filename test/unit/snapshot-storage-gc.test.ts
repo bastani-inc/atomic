@@ -395,7 +395,8 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		for (const graceSeconds of [0, 60, 1799]) {
 			await assert.rejects(
 				() => collectSnapshotStoreGarbage(store, { graceSeconds }),
-				(err: unknown) => err instanceof SnapshotStoreError && /at least 1800/u.test(err.hint),
+				(err: unknown) =>
+					err instanceof SnapshotStoreError && err.code === "invalid-setting" && /at least 1800/u.test(err.hint),
 			);
 		}
 		assert.ok(await store.head(orphanKey));
@@ -767,7 +768,8 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 						manifestBytes: new TextEncoder().encode("{}"),
 						graceSeconds,
 					}),
-				(err: unknown) => err instanceof SnapshotStoreError && /graceSeconds/u.test(err.summary),
+				(err: unknown) =>
+					err instanceof SnapshotStoreError && err.code === "invalid-setting" && /graceSeconds/u.test(err.summary),
 			);
 		}
 		assert.equal(await store.head(dataObjectKey(hash)), undefined, "nothing is written");

@@ -289,7 +289,7 @@ export async function publishSnapshot(
 	const graceSeconds = options.graceSeconds ?? DEFAULT_SNAPSHOT_GRACE_SECONDS;
 	if (!Number.isSafeInteger(graceSeconds) || graceSeconds < 0) {
 		throw new SnapshotStoreError({
-			code: "invalid-key",
+			code: "invalid-setting",
 			storageUrl: store.url,
 			operation: "publishSnapshot",
 			summary: `Invalid publishSnapshot graceSeconds value ${String(graceSeconds)}`,
@@ -657,7 +657,7 @@ export async function collectSnapshotStoreGarbage(
 	const dryRun = options.dryRun === true;
 	if (graceSeconds < MIN_CONCURRENT_GRACE_SECONDS && !dryRun && options.noActiveWriters !== true) {
 		throw new SnapshotStoreError({
-			code: "invalid-key",
+			code: "invalid-setting",
 			storageUrl: store.url,
 			operation: "collectGarbage",
 			summary: `graceSeconds ${graceSeconds} can delete data that a running save uploaded but hasn't named in a snapshot yet`,
