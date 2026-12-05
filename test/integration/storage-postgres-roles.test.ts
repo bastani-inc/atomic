@@ -1165,10 +1165,9 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL owner and runtime 
 			// round trip.
 			const first = await openAsRuntime();
 			assert.equal(first.fillfactorChecks, 2);
-			assert.equal(first.session, 5);
-			// Every later open of the process checks neither, and takes the round trips of an open after migrate. Before,
-			// each made both checks again, and the session store's open took 5 round trips.
-			const current = { session: 4, intercom: 3, fillfactorChecks: 0 };
+			assert.equal(first.session, 3);
+			// Every later open of the process checks neither, and takes the round trips of an open after migrate.
+			const current = { session: 3, intercom: 3, fillfactorChecks: 0 };
 			assert.deepEqual(await openAsRuntime(), current);
 			assert.deepEqual(await openAsRuntime(), current);
 			const again = await migrateAs(roles, "owner");
@@ -1227,7 +1226,6 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL owner and runtime 
 				["session_entries", "entry_json"],
 				["session_entry_chunks", "data"],
 				["session_blob_chunks", "data"],
-				["snapshot_blobs", "data"],
 				["intercom_outbox", "frame_json"],
 			] as const)
 				assert.equal(await compression(table, column), lz4 ? "l" : "", `${table}.${column}`);

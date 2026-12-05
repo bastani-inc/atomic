@@ -40,12 +40,12 @@ Work inside submodules and untracked nested repositories is not recorded, and re
 
 ## Resume a session
 
-Resume as usual with `atomic --session <id>`, `atomic --resume`, or `/resume` (see [Resuming and deleting sessions](/sessions#resuming-and-deleting-sessions)).
+Resume a session with `atomic --session <id>`, `atomic --resume`, or `/resume` (see [Resuming and deleting sessions](/sessions#resuming-and-deleting-sessions)). When you resume, Atomic handles the session as follows:
 
-- **Conversation restore.** Atomic reads the session history from shared PostgreSQL storage and continues the conversation from its saved branch.
-- **In-place blockdiff restore.** When `snapshots.enabled` is `true` and `snapshots.storage` points at shared object storage, Atomic checks the worktree's chain head and restores saved workspace changes in place into the current Git checkout, verifying base commits and SHA-256 checksums before replacing files (see [Worktree snapshots](/worktree-snapshots)). Unsaved local edits are preserved (`kept`).
-- **Pre-0.11.0 sessions.** Sessions created before 0.11.0 open conversation-only; old Git-patch `worktree_snapshot` entries are never git-restored and are lazily replaced in place with tombstones after your first prompt.
-- **Timing diagnostics.** Run `/session snapshot` to inspect snapshot status and **Last resume** timing breakdown, or run `ATOMIC_TIMING=1 atomic --session <id>` to print timings to stderr.
+- **Conversation restore:** Reads the session history from shared PostgreSQL storage and continues the conversation from its saved branch.
+- **In-place blockdiff restore:** When `snapshots.enabled` is `true` and `snapshots.storage` points to shared object storage, checks the worktree's chain head and restores saved workspace changes into the current Git checkout after verifying base commits and SHA-256 checksums (see [Worktree snapshots](/worktree-snapshots)). Preserves unsaved local edits (`kept`).
+- **Pre-0.11.0 sessions:** Opens conversation-only. Atomic never restores legacy Git-patch `worktree_snapshot` entries; it replaces them in place with tombstones after your first prompt.
+- **Timing diagnostics:** Run `/session snapshot` to inspect snapshot status and the **Last resume** timing breakdown, or run `ATOMIC_TIMING=1 atomic --session <id>` to print timings to stderr.
 
 If the recorded directory is missing, an interactive run lets you continue in the directory you launched from or fork a new session there ([Missing working directory](/sessions#resuming-and-deleting-sessions)). If shared storage does not respond within 15 seconds, `atomic --session`, `--resume`, `--continue`, and `/resume` stop without modifying anything; verify connectivity with `atomic storage status` and try again.
 
@@ -257,6 +257,8 @@ Each entry takes `paths`, an optional `"kind": "store"` (the default), and optio
 - Paths must be absolute or start with `~/` outside the worktree and join the `stores` entry.
 - `keyFiles` lists root-relative files hashed into the key (defaulting to detected lockfiles and toolchain files). `keyFiles` cannot be empty (`[]` causes the entry to be ignored with a warning) and cannot contain `..` or absolute/drive paths.
 - Paths must be literal paths without glob characters (`*`, `?`, `[`, `]`, `{`, `}`) or a leading `!`. Invalid entries are skipped with a warning.
+
+The following table summarizes the cache entries that `atomic blueprint cache-key` emits:
 
 | Entry | Paths | Key changes when |
 | --- | --- | --- |

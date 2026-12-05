@@ -1,3 +1,5 @@
+import { sleepFor } from "@bastani/atomic-timers";
+import { storageSchemaCurrent } from "../added-exports.js";
 import type { SqliteDatabase, SqliteExecutor, SqliteRow, SqliteStatement } from "../database.js";
 import { dialectOf, type StorageDialect } from "../dialect.js";
 import { ensureStorageSchema } from "../migrations.js";
@@ -410,6 +412,154 @@ export function sessionEntryLinks(prefix: string, dialect: StorageDialect, forkS
 	};
 }
 
+const SESSION_LINKS_HOT_DOMAIN = "snapshot-links-hot";
+const HOT_SESSION_LINKS_OPEN_BUILD_BYTES = 16 * 1024 * 1024;
+const HOT_SESSION_LINKS_BUILD_POLL_MS = 500;
+const hotSessionLinksChecks = new Map<string, Promise<boolean>>();
+
+function sessionLinksHotSchema(prefix: string) {
+	return { ledger: storageMigrationTable(prefix), domain: SESSION_LINKS_HOT_DOMAIN, revision: 1 };
+}
+
+function hotSessionLinksRecord(prefix: string, dialect: StorageDialect): string {
+	const { ledger, domain, revision } = sessionLinksHotSchema(prefix);
+	return `INSERT INTO ${ledger} (domain, version, applied_at) VALUES ('schema:${domain}', ${revision}, ${dialect.nowMs}) ON CONFLICT DO NOTHING`;
+}
+
+interface SessionLinksState {
+	readonly owned: boolean;
+	readonly bytes: number;
+	readonly anchored: boolean | undefined;
+	readonly building: boolean;
+}
+
+async function sessionLinksState(
+	database: SqliteExecutor,
+	t: SessionLinkTables,
+	dialect: StorageDialect,
+): Promise<SessionLinksState | undefined> {
+	const row = await database.get<
+		SqliteRow & {
+			owned: boolean | number;
+			bytes: number | string;
+			anchored: boolean | number | null;
+			building: boolean | number;
+		}
+	>(
+		`SELECT pg_catalog.pg_has_role(current_user, c.relowner, 'USAGE') AS owned, pg_catalog.pg_relation_size(c.oid) AS bytes,
+			(SELECT x.indisvalid FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+				WHERE x.indrelid = c.oid AND i.relname = ?) AS anchored,
+			EXISTS (SELECT 1 FROM pg_catalog.pg_stat_progress_create_index p WHERE p.relid = c.oid) AS building
+		FROM pg_catalog.pg_class c WHERE c.relnamespace = current_schema()::regnamespace AND c.relname = ?`,
+		dialect.identifier(`${t.sessionLinks}_anchored`),
+		dialect.identifier(t.sessionLinks),
+	);
+	if (row === undefined) return undefined;
+	const yes = (value: boolean | number | null) => value === true || Number(value) === 1;
+	return {
+		owned: yes(row.owned),
+		bytes: Number(row.bytes),
+		anchored: row.anchored === null ? undefined : yes(row.anchored),
+		building: yes(row.building),
+	};
+}
+
+async function hotSessionLinks(
+	transaction: SqliteExecutor,
+	t: SessionLinkTables,
+	prefix: string,
+	dialect: StorageDialect,
+): Promise<void> {
+	await ensureStorageSchema(transaction, dialect, sessionLinksHotSchema(prefix), async () => {
+		await transaction.exec(sessionLinksLeafIndex(t, dialect));
+		await transaction.exec(`DROP INDEX IF EXISTS ${t.sessionLinks}_leaves`);
+	});
+}
+
+async function checkHotSessionLinks(database: SqliteDatabase, t: SessionLinkTables, prefix: string): Promise<boolean> {
+	const dialect = dialectOf(database);
+	const found = await sessionLinksState(database, t, dialect);
+	if (found === undefined) return false;
+	if (!found.owned || found.bytes > HOT_SESSION_LINKS_OPEN_BUILD_BYTES || found.anchored === false || found.building)
+		return true;
+	await database.transaction((transaction) => hotSessionLinks(transaction, t, prefix, dialect), {
+		retryTransientFailures: true,
+		concurrency: { kind: "serial", domain: sessionLinksHotSchema(prefix).ledger },
+	});
+	return false;
+}
+
+async function ensureHotSessionLinks(database: SqliteDatabase, t: SessionLinkTables, prefix: string): Promise<void> {
+	const dialect = dialectOf(database);
+	if (dialect.name !== "postgres" || database.readOnly === true) return;
+	const schema = sessionLinksHotSchema(prefix);
+	if (await storageSchemaCurrent(database, schema)) return;
+	const identity = database.databaseIdentity?.();
+	if (identity === undefined) {
+		await checkHotSessionLinks(database, t, prefix);
+		return;
+	}
+	const key = JSON.stringify([identity, schema.ledger, t.sessionLinks]);
+	let check = hotSessionLinksChecks.get(key);
+	if (check === undefined) {
+		const made = checkHotSessionLinks(database, t, prefix);
+		check = made;
+		hotSessionLinksChecks.set(key, made);
+		const forget = () => {
+			if (hotSessionLinksChecks.get(key) === made) hotSessionLinksChecks.delete(key);
+		};
+		made.then((settled) => {
+			if (!settled) forget();
+		}, forget);
+	}
+	await check;
+}
+
+/**
+ * Rebuilds the `snapshot_session_links` HOT-friendly `_anchored` index concurrently on PostgreSQL without
+ * blocking writes, then drops the legacy `_leaves` index and records `schema:snapshot-links-hot`.
+ */
+export async function buildHotSessionLinksIndex(
+	database: SqliteDatabase,
+	prefix = "",
+): Promise<"built" | "current" | "absent" | "not-owner"> {
+	const dialect = dialectOf(database);
+	if (dialect.name !== "postgres") return "current";
+	const t = sessionLinkTables(prefix);
+	const schema = sessionLinksHotSchema(prefix);
+	const recorded = async () => {
+		const ledger = dialect.tableExists(schema.ledger);
+		if ((await database.get(ledger.sql, ...ledger.params)) === undefined) return false;
+		return (
+			(await database.get(
+				`SELECT 1 AS found FROM ${schema.ledger} WHERE domain = ? AND version >= ?`,
+				`schema:${schema.domain}`,
+				schema.revision,
+			)) !== undefined
+		);
+	};
+	if (await recorded()) return "current";
+	for (;;) {
+		const found = await sessionLinksState(database, t, dialect);
+		if (found === undefined) return "absent";
+		if (!found.owned) return "not-owner";
+		if (found.building) {
+			await sleepFor(HOT_SESSION_LINKS_BUILD_POLL_MS);
+			continue;
+		}
+		if (found.anchored === false) await database.exec(`DROP INDEX CONCURRENTLY IF EXISTS ${t.sessionLinks}_anchored`);
+		if (found.anchored !== true)
+			await database.exec(sessionLinksLeafIndex(t, dialect).replace("CREATE INDEX", "CREATE INDEX CONCURRENTLY"));
+		break;
+	}
+	await database.exec(`DROP INDEX CONCURRENTLY IF EXISTS ${t.sessionLinks}_leaves`);
+	await database.transaction((transaction) => ensureStorageSchema(transaction, dialect, schema, async () => {}), {
+		retryTransientFailures: true,
+		concurrency: { kind: "serial", domain: schema.ledger },
+	});
+	return "built";
+}
+
 /**
  * Sets up the non-snapshot entry-link index tables (`snapshot_session_links` and `snapshot_index_sources`)
  * and clean entry-link triggers for `SqlSessionStore`. Creates NO legacy snapshot blob or reference tables.
@@ -433,13 +583,15 @@ export async function ensureSessionEntryLinksSchema(
 		catalog.hasTable(t.sources) &&
 		triggerNames.every((name) => catalog.hasObject(name))
 	) {
-		if (!catalog.hasObject(legacyTrigger)) return;
-		await database.transaction(
-			async (tx) => {
-				await tx.exec(dialect.dropTrigger(legacyTrigger, entries, true));
-			},
-			{ retryTransientFailures: true, concurrency: { kind: "serial", domain: ledger } },
-		);
+		if (catalog.hasObject(legacyTrigger)) {
+			await database.transaction(
+				async (tx) => {
+					await tx.exec(dialect.dropTrigger(legacyTrigger, entries, true));
+				},
+				{ retryTransientFailures: true, concurrency: { kind: "serial", domain: ledger } },
+			);
+		}
+		await ensureHotSessionLinks(database, t, prefix);
 		return;
 	}
 
@@ -525,8 +677,12 @@ export async function ensureSessionEntryLinksSchema(
 		if (found.has(legacyTrigger)) {
 			stmts.push(dialect.dropTrigger(legacyTrigger, entries, true));
 		}
+		const createdLinks = !found.has(t.sessionLinks);
 		for (const stmt of stmts) {
 			await tx.exec(stmt);
+		}
+		if (createdLinks && dialect.name === "postgres") {
+			await tx.exec(hotSessionLinksRecord(prefix, dialect));
 		}
 		await tx.run(
 			`INSERT INTO ${t.sources} (source, watermark, backfilled_through) VALUES ('session-entries', 0, 0) ON CONFLICT DO NOTHING`,
@@ -545,16 +701,19 @@ export async function ensureSessionEntryLinksSchema(
 	});
 	if (batched) return;
 
+	let ranHotRecord = false;
 	await database.transaction(
 		async (tx) => {
 			if (dialect.name === "postgres") {
-				await ensureStorageSchema(tx, dialect, { ledger, domain: "session-entry-links", revision: 1 }, () =>
-					schemaSetup(tx),
-				);
+				await ensureStorageSchema(tx, dialect, { ledger, domain: "session-entry-links", revision: 1 }, async () => {
+					await schemaSetup(tx);
+					ranHotRecord = true;
+				});
 			} else {
 				await schemaSetup(tx);
 			}
 		},
 		{ retryTransientFailures: true, concurrency: { kind: "serial", domain: ledger } },
 	);
+	if (!ranHotRecord) await ensureHotSessionLinks(database, t, prefix);
 }

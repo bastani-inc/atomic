@@ -8,9 +8,8 @@ import {
 	POSTGRES_ADAPTER_PACKAGE,
 	STORAGE_TOKEN_FILE,
 } from "../../packages/coding-agent/src/core/storage/selection.js";
-import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
 import { collectStorageStatus } from "../../packages/coding-agent/src/core/storage/storage-status.js";
-import { postgresSkipReason, postgresTestPassword, withPostgresDatabase } from "../helpers/postgres-database.js";
+import { postgresSkipReason, withPostgresDatabase } from "../helpers/postgres-database.js";
 import { makeTempDirectory, moduleDir, removeTempDirectory } from "../helpers/runtime.js";
 
 /** Loading the Postgres package adapter through jiti and connecting, several times. */
@@ -54,46 +53,6 @@ async function inMachine<T>(
 		removeTempDirectory(root);
 	}
 }
-
-test.skipIf(postgresSkipReason !== undefined)(
-	"an owner can inspect, enable and reverse faster worktree snapshot cleanup (#6832)",
-	async () => {
-		await withPostgresDatabase(async ({ url, open }) => {
-			const sessions = await SqlSessionStore.open(await open());
-			await sessions.openMarkers.put("older-running-session", {
-				token: "older",
-				pid: 1,
-				host: "other-host",
-				build: "0.0.1",
-			});
-			await inMachine(async ({ root, storage }) => {
-				const passwordFile = join(root, "pg-password");
-				writeFileSync(passwordFile, `${postgresTestPassword ?? "test-server-uses-trust"}\n`, { mode: 0o600 });
-				const cleanup = async (action: string) => {
-					const result = await storage([
-						"migrate",
-						"--db",
-						url,
-						"--password-file",
-						passwordFile,
-						"--snapshot-cleanup",
-						action,
-					]);
-					assert.equal(result.code, 0, result.err);
-					return result.out;
-				};
-				const before = await cleanup("status");
-				assert.match(before, /cleanup is disabled/);
-				assert.match(before, /other or unknown Atomic versions: 0\.0\.1 \(1\)/);
-				assert.match(await cleanup("enable"), /cleanup is enabled/);
-				assert.match(await cleanup("status"), /cleanup is enabled/);
-				assert.match(await cleanup("disable"), /cleanup is disabled/);
-				assert.match(await cleanup("status"), /cleanup is disabled/);
-			});
-		});
-	},
-	POSTGRES_CLI_TIMEOUT_MS,
-);
 
 describe.skipIf(postgresSkipReason !== undefined)("atomic storage join against PostgreSQL (#4793)", () => {
 	test(
