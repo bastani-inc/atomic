@@ -18,7 +18,7 @@ Choose JSONL when you want sessions as ordinary plain-text files on a single mac
 - Copy or back up the folder like any regular directory.
 - Delete individual sessions by deleting their files.
 
-For most single-machine workflows, keep the default [local SQLite](/storage/sqlite) store (which adds worktree snapshots and zero-copy forks). To share sessions across machines, use [PostgreSQL](/storage/postgres).
+For most single-machine workflows, keep the default [local SQLite](/storage/sqlite) session store (which adds zero-copy forks and full-text search). To share sessions across machines, use [PostgreSQL](/storage/postgres). To store workspace snapshots, configure [snapshot storage](/worktree-snapshots/cloud-storage) (`snapshots.storage`).
 
 ## Select a JSONL store
 
@@ -93,7 +93,7 @@ Compared with local SQLite or PostgreSQL, a JSONL directory store:
 
 - **Cannot be shared across machines.** Use [PostgreSQL](/storage/postgres) for multi-machine access.
 - **Writes full copies on fork.** Unlike SQLite and PostgreSQL [shared-history forks](/storage#shared-history-forks), JSONL forks duplicate the full parent file on disk.
-- **Does not record worktree snapshots.** [Worktree snapshots](/worktree-snapshots) require a SQL database store.
+- **Snapshot storage is configured separately.** Session storage keeps conversations, [snapshot storage](/worktree-snapshots/cloud-storage) (`snapshots.storage`) keeps workspace snapshots, and snapshot data never goes into session storage.
 - **Cannot resume subagents on another machine.** Subagents launched from a JSONL store stay tied to the local machine (see [Resume on any machine](/guides/resume-on-any-machine)).
 
 ## Move to SQLite or PostgreSQL

@@ -139,6 +139,27 @@ export type AgentSessionEvent =
 	| {
 			type: "worktree_snapshot_unavailable";
 			reason: import("./worktree-snapshot/errors.ts").SerializedWorkspaceError;
+	  }
+	| {
+			type: "snapshot_saved";
+			reason: import("./snapshots/types.js").SnapshotSaveReason;
+			report: Extract<import("./snapshots/types.js").SnapshotSaveReport, { saved: true }>;
+	  }
+	| {
+			type: "snapshot_save_failed";
+			reason: import("./snapshots/types.js").SnapshotSaveReason;
+			report: Extract<import("./snapshots/types.js").SnapshotSaveReport, { saved: false }>;
+	  }
+	| {
+			type: "snapshot_restored";
+			report: import("./snapshots/types.js").SnapshotRestoreReport;
+	  }
+	| {
+			type: "snapshot_restore_progress";
+			bytesDone: number;
+			bytesTotal: number;
+			filesDone: number;
+			filesTotal: number;
 	  };
 
 export type AgentSessionEventListener = (event: AgentSessionEvent) => void;
@@ -301,6 +322,8 @@ export interface AgentSessionConfig {
 	intercomPolicy?: import("./intercom-policy.ts").SessionIntercomPolicy;
 	/** Resolved worktree snapshot settings; default: the settings manager's `snapshots.*`. */
 	worktreeSnapshots?: import("./worktree-snapshot/types.ts").WorktreeSnapshotSettings;
+	/** SDK-level blockdiff snapshot options overriding settings.json and env vars for this session. */
+	snapshotsOptions?: import("./snapshots/types.js").SnapshotSdkOptions;
 }
 
 export interface ExtensionBindings {

@@ -31,6 +31,12 @@ import { agentSessionPromptMethods } from "./agent-session-prompt.ts";
 import { agentSessionRecoveryMethods } from "./agent-session-recovery.ts";
 import { agentSessionReleaseMethods } from "./agent-session-release.ts";
 import { agentSessionRetryMethods } from "./agent-session-retry.ts";
+import {
+	closeSessionWithSnapshots,
+	createSessionSnapshotsHandle,
+	saveTurnEndSnapshotIfEnabled,
+	setRuntimeSnapshotsOverride,
+} from "./agent-session-snapshots.js";
 import { agentSessionStateMethods } from "./agent-session-state.ts";
 import { agentSessionSummaryMethods, type SessionSummaryRun } from "./agent-session-summary.ts";
 import { agentSessionTaskMethods, isSubagentChildSession } from "./agent-session-tasks.js";
@@ -328,6 +334,9 @@ class AgentSessionBase {
 	protected _taskAdmission: MessageAdmissionBoundary | undefined;
 	protected _cacheWarmer?: import("./cache-warmer.ts").CacheWarmer;
 	protected _worktreeSnapshots: SessionWorktreeSnapshotRecorder;
+	protected _snapshotsOptions?: import("./snapshots/types.js").SnapshotSdkOptions;
+	protected _rpcSnapshotsOverride?: import("./snapshots/types.js").SnapshotSdkOptions;
+	readonly snapshots: import("./snapshots/types.js").AgentSessionSnapshotsHandle;
 	get cacheWarmingStatus(): import("./cache-warmer.ts").CacheWarmingStatus | undefined {
 		return this._cacheWarmer?.status;
 	}
@@ -401,6 +410,8 @@ class AgentSessionBase {
 		this._customTools = config.customTools ?? [];
 		this._cwd = config.cwd;
 		this._modelRuntime = config.modelRuntime;
+		this._snapshotsOptions = config.snapshotsOptions;
+		this.snapshots = createSessionSnapshotsHandle(this as unknown as AgentSessionInternalSurface);
 		const snapshotSettings = config.worktreeSnapshots;
 		this._worktreeSnapshots = new SessionWorktreeSnapshotRecorder({
 			sessionManager: this.sessionManager,
@@ -563,6 +574,7 @@ export interface AgentSession extends AgentSessionBase, AgentSessionPublicSurfac
 	_sealMessageAdmissionIfDrained(): boolean;
 	/** The tool status without its Git section, which only running git can fill: the startup notice reads `missing`. */
 	_getToolStatusWithoutGit(): ToolStatusReport;
+	_setRuntimeSnapshotsOverride(override: import("./snapshots/types.js").SnapshotSdkOptions | undefined): void;
 }
 
 export const AgentSession = AgentSessionBase as unknown as {
@@ -596,4 +608,9 @@ Object.assign(
 	agentSessionSummaryMethods,
 	agentSessionTaskMethods,
 	agentSessionPersistenceFailureMethods,
+	{
+		close: closeSessionWithSnapshots,
+		_saveTurnEndSnapshot: saveTurnEndSnapshotIfEnabled,
+		_setRuntimeSnapshotsOverride: setRuntimeSnapshotsOverride,
+	},
 );

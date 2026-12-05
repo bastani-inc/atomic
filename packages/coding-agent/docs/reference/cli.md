@@ -418,7 +418,6 @@ Passing `--help` or `-h` after `--` (for example `atomic mcp add srv -- cmd --he
 atomic storage status [--json]                                       # Selection, source, adapter, and connection per domain
 atomic storage join <postgres-url> --password-file <path>|--token-file <path>|--auth azure|aws|gcp [--prefix <prefix>]
 atomic storage migrate [--db <url> [--password-file <path> | --token-file <path> | --auth azure|aws|gcp]] [--prefix <prefix>] [--snapshot-cleanup status|enable|disable]
-atomic storage move-snapshot-chunks <sqlite-file> [--prefix <prefix>]
 atomic storage search-session <sqlite-file> <session-id> <pattern> [cursor]
 atomic storage export <dir> [--sessions] [--limit <n>] [--since <time>] [--storage <json> | --storage-file <path>]
 atomic storage import <dir> [--sessions] [--storage <json> | --storage-file <path>]
@@ -437,7 +436,6 @@ atomic intercom upgrade                                              # Replace a
   - `--snapshot-cleanup status` reports whether faster worktree snapshot cleanup is on. After upgrading and restarting all clients, the PostgreSQL database owner can turn it on with `enable` or switch back with `disable`. See [Enable faster worktree snapshot cleanup](/storage/postgres#enable-faster-worktree-snapshot-cleanup).
   - When no shared adapter storage is configured (or local SQLite/JSONL is selected), ordinary `migrate` exits `0` with a no-op message. The cleanup option applies only to shared PostgreSQL storage.
   - On PostgreSQL (when no explicit `schema` option is set), `migrate` moves legacy tables from `public` into schema `atomic` (older Atomic processes still using `public` are refused until upgraded), rebuilds the worktree snapshot-links index concurrently without blocking writes (6-hour statement timeout), creates lazy fork/chat/Intercom tables, tunes autovacuum and `lz4` compression, warns if `pg_trgm` is unavailable, and **exits `1`** if stray Atomic tables are found in `public` after the move.
-- **`atomic storage move-snapshot-chunks <sqlite-file> [--prefix <prefix>]`:** Migrates the snapshot chunk table in a closed local SQLite file using exclusive access, checkpointing after each batch so the write-ahead log does not need space for the entire copy.
 - **`atomic storage search-session <sqlite-file> <session-id> <pattern> [cursor]`:** Searches entries of a stored session in an existing local SQLite database by regex pattern. Rejects `:memory:` and URLs, restricts `<session-id>` to ASCII letters, digits, `-`, and `_`, accepts a numeric entry cursor (`seq`, `seq.match`, or `seq.match.line`), and fails if the session changes during the search. See [Recalling earlier work](/sessions#recalling-earlier-work).
 - **`atomic storage export <dir>` and `atomic storage import <dir>`:** Export writes sessions to `<dir>/sessions/<sessionId>.jsonl` (compatible with `atomic --import`), skipping identical files and deleting nothing; `--limit <n>` requires a positive integer (`>= 1`) and exports the `n` most recently modified sessions, while `--since <time>` requires a parseable date or timestamp (such as `2026-11-01` or `2026-11-01T09:30:00Z`). Import validates every file in `<dir>/sessions` before writing, then adds new sessions and newer entries for existing sessions; partial failures list what was and was not written so you can rerun safely.
   - `--sessions` is an optional no-op compatibility flag (both commands always transfer sessions).
@@ -458,6 +456,31 @@ atomic intercom upgrade                                              # Replace a
 - **`atomic intercom upgrade`:** Replaces an older Atomic version's broker when safe. With no connected sessions, it stops the broker so the next session starts the new version. With connected sessions, it leaves the broker running so the next session of this version hands it over smoothly. Exits `1` only if stopping the broker fails. Installers and `atomic update` run it automatically. See [Upgrading Atomic with sessions running](/intercom/operations#upgrading-atomic-with-sessions-running).
 
 See [Joining a machine to a shared database](/storage#joining-a-machine-to-a-shared-database) and [Running Intercom across machines](/intercom/operations#running-intercom-across-machines).
+
+## Snapshots commands
+
+Session storage keeps conversations, snapshot storage keeps workspace snapshots, and snapshot data never goes into session storage.
+
+```bash
+atomic snapshots status [--check] [--json] [--chain <key>]                   # Effective snapshots setting, storage URL, chain, engine/caps provenance, and optional probe
+atomic snapshots on [--storage <url>] [--project]                           # Enable snapshots (requires configured snapshot storage)
+atomic snapshots off [--project]                                            # Disable snapshots
+atomic snapshots storage <url> [--project]                                  # Validate and save snapshots.storage (no secrets allowed)
+atomic snapshots save [--chain <key>] [--new-chain] [--storage <url>] [--credential-file <path>] [--engine <mode>] [--json]
+atomic snapshots restore [--chain <key>] [--into <dir>] [--storage <url>] [--credential-file <path>] [--json]
+atomic snapshots collect [--dry-run] [--grace <seconds>] [--storage <url>] [--json]
+```
+
+- **`atomic snapshots status [--check] [--json] [--chain <key>]`:** Prints whether snapshots are on or off, which configuration layer chose each value, the configured snapshot storage URL, effective chain, local engine/filesystem probe, cap provenance, last snapshot, and local cache settings. Pass `--check` to write and read back a single fixed `.atomic-probe` object under the prefix (requires only read and write permissions, never `list` or `delete`) and diagnose missing permissions. Exits `1` if snapshots are on without storage or `--check` fails.
+- **`atomic snapshots on [--storage <url>] [--project]`:** Enables snapshots in global settings (or `.atomic/settings.json` with `--project`). Refuses with exit `1` if no snapshot storage URL is configured on any surface.
+- **`atomic snapshots off [--project]`:** Disables snapshots in global or project settings.
+- **`atomic snapshots storage <url> [--project]`:** Validates and saves `snapshots.storage` (`az://`, `abfss://`, `https://<acct>.blob.core.windows.net/...`, `https://<acct>.dfs.core.windows.net/...`, `s3://`, `gs://`, or `file://`). Rejects database URLs and URLs carrying credentials.
+- **`atomic snapshots save [--chain <key>] [--new-chain] [--storage <url>] [--credential-file <path>] [--engine <mode>] [--json]`:** Captures and durably uploads a blockdiff snapshot of the current Git worktree. If no chain is configured, mints a random per-worktree chain id (`wt-<hex>`), stores it in `.git/atomic-snapshot-chain.json`, and prints `saved <snapshotId> on chain <chain> (restore elsewhere with: atomic snapshots restore --chain <chain>)`. If the chain's head is missing from storage (for example after moving to a new storage prefix or clearing storage), save refuses with `chain-conflict` rather than silently resetting; pass `--new-chain` to mint a fresh chain id or start the chain over at generation 1 (never overwrites an existing live head). Exits `0` only after every object, manifest, and fenced chain head are durable; exits `1` on omissions, conflicts, or errors.
+- **`atomic snapshots restore [--chain <key>] [--into <dir>] [--storage <url>] [--credential-file <path>] [--json]`:** Restores the latest snapshot on `<key>` (or `ATOMIC_SNAPSHOTS_CHAIN`, project settings, or the worktree's own `.git/atomic-snapshot-chain.json` marker — even after moving the worktree directory) into the current Git worktree (or `--into <dir>`). Refuses in a fresh clone that has no saved chain yet until you pass `--chain <id>`. Verifies the base commit, base blob SHA-256s, and reconstructed file SHA-256s, and preserves unsaved local edits (`kept`). Exits `0` on `restored`, `current`, `none`, or `kept`, and `1` on `conversation-only` errors or missing config.
+- **`atomic snapshots collect [--dry-run] [--grace <seconds>] [--storage <url>] [--json]`:** Runs mark-and-sweep garbage collection on snapshot storage, deleting unreferenced data objects older than `--grace` seconds (default `3600`) while preserving every object referenced by any manifest or chain head under the prefix.
+- **Per-run flags:** Pass `--snapshots` / `--no-snapshots`, `--snapshots-storage <url>`, `--snapshots-credential-file <path>`, `--snapshots-chain <id>`, or `--snapshots-engine <engine>` on any `atomic` run to override settings without modifying `settings.json`.
+
+See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
 
 ## Blueprint commands
 

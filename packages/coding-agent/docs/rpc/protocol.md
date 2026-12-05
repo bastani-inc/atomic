@@ -15,6 +15,7 @@ Ordinary commands execute sequentially in FIFO order, while interrupts, `extensi
 | **Models & auth** | [`set_model`](#set_model), [`cycle_model`](#cycle_model), [`set_scoped_models`](#set_scoped_models), [`get_available_models`](#get_available_models), [`login_provider`](#login_provider), [`cancel_login_provider`](#cancel_login_provider), [`save_provider_credential`](#save_provider_credential), [`logout_provider`](#logout_provider), [`refresh_models`](#refresh_models) |
 | **Thinking** | [`set_thinking_level`](#set_thinking_level), [`cycle_thinking_level`](#cycle_thinking_level), [`get_available_thinking_levels`](#get_available_thinking_levels) |
 | **Compaction & retry** | [`compact`](#compact), [`set_auto_compaction`](#set_auto_compaction), [`set_compaction_model`](#set_compaction_model), [`set_decision_model`](#set_decision_model), [`abort_compaction`](#abort_compaction), [`abort_branch_summary`](#abort_branch_summary), [`set_auto_retry`](#set_auto_retry), [`abort_retry`](#abort_retry) |
+| **Snapshots** | [`set_snapshots`](#set_snapshots), [`save_snapshot`](#save_snapshot) |
 | **Extension UI & debug** | [`set_extension_ui_capabilities`](#set_extension_ui_capabilities), [`set_debug`](#set_debug) |
 | **Shell** | [`bash`](#bash), [`user_bash`](#user_bash), [`abort_bash`](#abort_bash) |
 | **Session & history** | [`get_session_summary` / `list_sessions`](#stored-session-summaries), [`new_session`](#new_session), [`delete_session`](#delete_session), [`switch_session`](#switch_session), [`import_session`](#import_session), [`start_pending_recovery`](#start_pending_recovery), [`fork`](#fork), [`clone`](#clone), [`get_fork_messages`](#get_fork_messages), [`get_entries`](#get_entries), [`get_context_window`](#get_context_window), [`get_history_page`](#get_history_page), [`get_history_chunk`](#get_history_chunk), [`get_tree`](#get_tree), [`navigate_tree`](#navigate_tree), [`set_label`](#set_label), [`get_last_assistant_text`](#get_last_assistant_text), [`set_session_name`](#set_session_name), [`get_session_stats`](#get_session_stats), [`export_html`](#export_html), [`find_queued_messages`](#find_queued_messages), [`reload`](#reload), [`get_shortcuts`](#get_shortcuts), [`invoke_shortcut`](#invoke_shortcut) |
@@ -250,6 +251,7 @@ Key fields on `data`:
 - `compactionReason` / `compactionStartedAt`: present only while `isCompacting` is `true`, reporting why compaction started and its start timestamp in Unix epoch milliseconds.
 - `projectTrusted`: current project trust state (`true` or `false`; omitted while undecided). `pendingProjectResourcesTrusted` appears only during deferred interactive-engine startup while trust is pending.
 - `resourceErrors` / `resourceWarnings`: extension load failures and warnings from the last startup or reload.
+- `snapshots`: effective workspace snapshot configuration (`{ enabled, source, storage?, storageType?, storageSource, chain?, chainSource?, engine, credential?: { type, expiresAt?, source }, last?: { snapshotId, savedAt, generation }, configError?: { code, message } }`). Secrets are never included.
 - `resourceContextWarnings`: context and system prompt files (`AGENTS.md`, `CLAUDE.md`, `SYSTEM.md`, `APPEND_SYSTEM.md`) the last startup or reload found but could not read, one message each.
 - `resourceOverlaps`: array of `{ resourceType: "tool" | "command" | "prompt" | "flag" | "shortcut", name: string, bundled: SourceInfo, inherited: SourceInfo }` diagnostics when a bundled resource overlaps an inherited one.
 - `resourceExtensions`: loaded extension descriptors (`{ path: string, sourceInfo?: SourceInfo, hidden: boolean }`).
@@ -257,6 +259,44 @@ Key fields on `data`:
 <Note>
 `get_state` reports the session path as `sessionLocation`, whereas `get_session_stats` reports it as `sessionFile`. Neither field is a `switch_session` target — pass `sessionId` to `switch_session`.
 </Note>
+
+#### set_snapshots
+
+Configure workspace snapshots for the current session (default, `persist: false`), or persist to `settings.json` when `persist: true` (using `scope`: `"global"` or `"project"`).
+
+```json
+{
+  "type": "set_snapshots",
+  "enabled": true,
+  "storage": "az://myaccount/atomic-snapshots/team-a",
+  "chain": "workspace-1",
+  "credential": {
+    "type": "azure-sas",
+    "sas": "sv=2025-01-05&sr=d&sdd=2&sp=rcw&se=2026-12-05T13:00:00Z&sig=...",
+    "expiresAt": "2026-12-05T13:00:00Z"
+  }
+}
+```
+
+- Returns `data` matching `get_state.snapshots` (credentials are never echoed or persisted).
+- Invalid URLs, inline secrets, or enabling snapshots without a configured `storage` URL fail with structured `errorCode: "snapshot_error"` and `errorDetails: { code, retryable }`. See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
+
+#### save_snapshot
+
+Capture and durably upload a blockdiff snapshot of the active session's worktree, answering only after every object, manifest, and fenced chain head are durable.
+
+```json
+{
+  "type": "save_snapshot",
+  "reason": "release",
+  "stopBackgroundWork": true
+}
+```
+
+- `reason` (optional): `"manual"` (default), `"release"`, or `"turn-end"`.
+- `stopBackgroundWork` (optional boolean): when `true`, stops background subagents and shells before capturing.
+- `newChain` (optional boolean): when `true`, starts a fresh chain at generation 1 when the prior chain head is missing (`conflict: "head-missing"`). Always refuses with `chain-conflict` (`conflict: "head-advanced"`) if a live head exists in storage.
+- Refuses with `errorCode: "snapshot_error"` (`errorDetails: { code, retryable, conflict? }`, where `chain-conflict` sets `conflict` to `"head-missing"` or `"head-advanced"`) if a turn is streaming or save fails, or returns `data` matching `SnapshotSaveReport`. See [Worktree snapshots reference](/worktree-snapshots/reference).
 
 #### get_usage
 

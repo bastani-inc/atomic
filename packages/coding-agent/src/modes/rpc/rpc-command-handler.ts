@@ -22,6 +22,18 @@ import { type SessionLoadPhase, startSessionLoad, withSessionLoadPhase } from ".
 import { SessionManager } from "../../core/session-manager.ts";
 import { settingsWriteOwner } from "../../core/settings-write-ownership.ts";
 import { getSkillCatalog } from "../../core/skill-catalog.ts";
+import {
+	isSnapshotConfigError,
+	isSnapshotStoreError,
+	type SnapshotCredential,
+	validateHostCredential,
+} from "../../core/snapshot-storage/index.js";
+import {
+	inspectRepository,
+	readChainMarker,
+	type SnapshotSdkOptions,
+	toSnapshotError,
+} from "../../core/snapshots/index.js";
 import { firstHistoryCursor } from "../../core/storage/session/history-pages.js";
 import { SESSION_HISTORY_SCAN_ENTRIES } from "../../core/storage/session/types.js";
 import { splitProviderModelId, validateDecisionModelFormat } from "../../core/structured-output/resolver.js";
@@ -52,6 +64,7 @@ import type {
 	RpcResponse,
 	RpcSessionState,
 	RpcSlashCommand,
+	RpcSnapshotsState,
 } from "./rpc-types.ts";
 import { type EngineTaskInspectorMount, engineTaskInspectorUi, showEngineTaskInspector } from "./task-ui-bridge.js";
 
@@ -152,6 +165,7 @@ function canRunBeforeOptionalResources(command: RpcCommand): boolean {
 		case "set_debug":
 		case "set_extension_ui_capabilities":
 		case "set_follow_up_mode":
+		case "set_snapshots":
 		case "set_steering_mode":
 			return true;
 		case "get_available_models":
@@ -187,6 +201,82 @@ export function createRpcCommandHandler({
 	});
 	const bashOwners = new RpcBashRequestOwners(output);
 	let agentPanelShowing = false;
+	let rpcSnapshotsOverride: {
+		enabled?: boolean;
+		storage?: string;
+		chain?: string;
+		credential?: SnapshotCredential;
+	} = {};
+	const currentRpcSnapshotsState = async (session: AgentSession): Promise<RpcSnapshotsState> => {
+		try {
+			const hasRpcOverride =
+				rpcSnapshotsOverride.enabled !== undefined ||
+				rpcSnapshotsOverride.storage !== undefined ||
+				rpcSnapshotsOverride.chain !== undefined ||
+				rpcSnapshotsOverride.credential !== undefined;
+			const sdkOptions = (session as unknown as { _snapshotsOptions?: SnapshotSdkOptions })._snapshotsOptions;
+			const cfg = session.settingsManager.getSnapshotStorageConfig(
+				{
+					agentDir: runtimeHost.services.agentDir,
+					cwd: runtimeHost.services.cwd,
+					...(sdkOptions ? { sdk: { ...sdkOptions } } : {}),
+					rpc: hasRpcOverride ? rpcSnapshotsOverride : undefined,
+				},
+				{ requireStorageWhenEnabled: false },
+			);
+			const missingStorageError =
+				cfg.enabled && cfg.storage === undefined
+					? {
+							code: "no-storage" as const,
+							message:
+								"Snapshots are enabled, but no snapshot storage URL is configured. Set snapshots.storage or pass a storage URL.",
+						}
+					: undefined;
+			const effectiveChain = cfg.chain ?? (session.sessionId || undefined);
+			const effectiveChainSource = cfg.chain !== undefined ? cfg.chainSource : ("default" as const);
+			const credential =
+				cfg.credentialSummary ??
+				(cfg.credentialFile !== undefined ? { type: "file", source: "file" as const } : undefined);
+			let last: RpcSnapshotsState["last"];
+			try {
+				const repo = await inspectRepository(runtimeHost.services.cwd);
+				const marker = await readChainMarker(repo.gitDir);
+				if (marker) {
+					last = {
+						snapshotId: marker.snapshotId,
+						savedAt: marker.updatedAt,
+						generation: marker.generation,
+						...(marker.engine ? { engine: marker.engine } : {}),
+						...(marker.omitted && marker.omitted.length > 0 ? { omitted: marker.omitted } : {}),
+					};
+				}
+			} catch {
+				// Not a git repository or unborn HEAD: leave `last` unset.
+			}
+			return {
+				enabled: cfg.enabled,
+				source: cfg.enabledSource,
+				...(cfg.storage !== undefined ? { storage: cfg.storage } : {}),
+				...(cfg.storageType !== undefined ? { storageType: cfg.storageType } : {}),
+				storageSource: cfg.storageSource,
+				...(effectiveChain !== undefined ? { chain: effectiveChain } : {}),
+				chainSource: effectiveChainSource,
+				engine: cfg.engine,
+				...(credential !== undefined ? { credential } : {}),
+				...(last !== undefined ? { last } : {}),
+				...(missingStorageError !== undefined ? { configError: missingStorageError } : {}),
+			};
+		} catch (error) {
+			const snapErr = toSnapshotError(error);
+			return {
+				enabled: false,
+				source: "default",
+				storageSource: "default",
+				engine: "auto",
+				configError: { code: snapErr.code, message: snapErr.message },
+			};
+		}
+	};
 	const getShortcutBindings = async () => {
 		if (keybindings) return keybindings.getEffectiveConfig();
 		fallbackShortcutKeybindings ??= new KeybindingsManager(
@@ -409,6 +499,7 @@ export function createRpcCommandHandler({
 						sourceInfo: extension.sourceInfo,
 						hidden: extension.hidden === true,
 					})),
+					snapshots: await currentRpcSnapshotsState(session),
 				};
 				return createRpcSuccessResponse(id, "get_state", state);
 			}
@@ -724,6 +815,121 @@ export function createRpcCommandHandler({
 			case "set_auto_retry":
 				session.setAutoRetryEnabled(command.enabled);
 				return createRpcSuccessResponse(id, "set_auto_retry");
+
+			case "set_snapshots": {
+				if (command.scope !== undefined && command.scope !== "global" && command.scope !== "project") {
+					return createRpcErrorResponse(id, "set_snapshots", 'Invalid scope: expected "global" or "project".');
+				}
+				if (command.persist !== undefined && typeof command.persist !== "boolean") {
+					return createRpcErrorResponse(id, "set_snapshots", "Invalid persist option: expected boolean.");
+				}
+				if (command.enabled !== undefined && typeof command.enabled !== "boolean") {
+					return createRpcErrorResponse(id, "set_snapshots", "Invalid enabled option: expected boolean.");
+				}
+				if (command.storage !== undefined && command.storage !== null && typeof command.storage !== "string") {
+					return createRpcErrorResponse(
+						id,
+						"set_snapshots",
+						"Invalid storage option: expected URL string or null.",
+					);
+				}
+				if (command.chain !== undefined && command.chain !== null && typeof command.chain !== "string") {
+					return createRpcErrorResponse(id, "set_snapshots", "Invalid chain option: expected string or null.");
+				}
+				try {
+					const nextRpcOverride: typeof rpcSnapshotsOverride = { ...rpcSnapshotsOverride };
+					if (command.enabled !== undefined) nextRpcOverride.enabled = command.enabled;
+					if (command.storage === null) delete nextRpcOverride.storage;
+					else if (command.storage !== undefined) nextRpcOverride.storage = command.storage;
+					if (command.chain === null) delete nextRpcOverride.chain;
+					else if (command.chain !== undefined) nextRpcOverride.chain = command.chain;
+					if (command.credential !== undefined) nextRpcOverride.credential = command.credential;
+
+					const preview = session.settingsManager.getSnapshotStorageConfig(
+						{
+							agentDir: runtimeHost.services.agentDir,
+							cwd: runtimeHost.services.cwd,
+							rpc: nextRpcOverride,
+						},
+						{ requireStorageWhenEnabled: true },
+					);
+					if (command.credential !== undefined) {
+						if (!preview.storageType || !preview.storage) {
+							return createRpcErrorResponse(
+								id,
+								"set_snapshots",
+								"Configure snapshots.storage before pushing a snapshot credential.",
+							);
+						}
+						const validated = validateHostCredential(
+							command.credential,
+							preview.storageType,
+							preview.storage,
+							"RPC snapshot credential",
+						);
+						nextRpcOverride.credential = validated.credential;
+					}
+					if (command.persist === true) {
+						if (command.enabled !== undefined || command.storage !== undefined || command.chain !== undefined) {
+							session.settingsManager.setSnapshotStorageSettings(
+								{
+									...(command.enabled !== undefined ? { enabled: command.enabled } : {}),
+									...(command.storage !== undefined ? { storage: command.storage } : {}),
+									...(command.chain !== undefined ? { chain: command.chain } : {}),
+								},
+								command.scope ?? "global",
+								{ persist: true },
+							);
+						}
+						rpcSnapshotsOverride =
+							nextRpcOverride.credential !== undefined ? { credential: nextRpcOverride.credential } : {};
+					} else {
+						// Default is session-scoped (matches set_model / set_thinking_level): never writes settings.json.
+						rpcSnapshotsOverride = nextRpcOverride;
+					}
+					// Sync runtime override into the live AgentSession so turn-end & save_snapshot use rotated credentials.
+					session._setRuntimeSnapshotsOverride?.(
+						Object.keys(rpcSnapshotsOverride).length > 0 ? { ...rpcSnapshotsOverride } : undefined,
+					);
+					const nextState = await currentRpcSnapshotsState(session);
+					return createRpcSuccessResponse(id, "set_snapshots", nextState);
+				} catch (error) {
+					if (isSnapshotConfigError(error) || isSnapshotStoreError(error)) {
+						return createRpcErrorResponse(id, "set_snapshots", error.message, error);
+					}
+					throw error;
+				}
+			}
+
+			case "save_snapshot": {
+				const reason = command.reason ?? "manual";
+				if (reason !== "manual" && reason !== "release" && reason !== "turn-end") {
+					return createRpcErrorResponse(
+						id,
+						"save_snapshot",
+						'Invalid reason: expected "manual", "release", or "turn-end".',
+					);
+				}
+				if (command.stopBackgroundWork !== undefined && typeof command.stopBackgroundWork !== "boolean") {
+					return createRpcErrorResponse(
+						id,
+						"save_snapshot",
+						"Invalid stopBackgroundWork option: expected boolean.",
+					);
+				}
+				if (command.newChain !== undefined && typeof command.newChain !== "boolean") {
+					return createRpcErrorResponse(id, "save_snapshot", "Invalid newChain option: expected boolean.");
+				}
+				const report = await session.snapshots.save({
+					reason,
+					stopBackgroundWork: command.stopBackgroundWork,
+					newChain: command.newChain,
+				});
+				if (!report.saved && report.error) {
+					return createRpcErrorResponse(id, "save_snapshot", report.error.message, report.error);
+				}
+				return createRpcSuccessResponse(id, "save_snapshot", report);
+			}
 			case "abort_retry":
 				session.abortRetry();
 				return createRpcSuccessResponse(id, "abort_retry");
