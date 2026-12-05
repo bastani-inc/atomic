@@ -531,6 +531,78 @@ const canMountXfs =
 	spawnSync("which", ["fsfreeze"], { stdio: "ignore" }).status === 0;
 
 describe("an idle worktree on a real XFS mount", () => {
+	test.skipIf(!canMountXfs)("a save with no changes right after a wake is unchanged", async () => {
+		const root = makeTempDir("atomic-wake-idle-xfs-", xfsRoot);
+		const agentDir = join(root, "agent");
+		mkdirSync(agentDir, { recursive: true });
+		const mountA = join(root, "mnt-a");
+		const mountB = join(root, "mnt-b");
+		const snapshots = {
+			enabled: true,
+			storage: pathToFileURL(join(root, "store")).toString(),
+			baseCacheDir: join(root, "bases"),
+			imageDir: join(root, "images"),
+			imageSizeBytes: 512 * 1024 * 1024,
+		};
+		try {
+			const prepared = await prepareSnapshotBase({
+				imageSizeBytes: snapshots.imageSizeBytes,
+				setup: (mp) => writeFileSync(join(mp, "README.md"), "base\n"),
+				snapshots,
+				agentDir,
+				env: {},
+			});
+			await initSnapshotWorktree({
+				cwd: mountA,
+				baseId: prepared.base.baseId,
+				chain: "wake",
+				snapshots,
+				agentDir,
+				env: {},
+			});
+			writeFileSync(join(mountA, "work.txt"), "first\n");
+			const released = await saveSnapshot({
+				cwd: mountA,
+				chain: "wake",
+				reason: "release",
+				snapshots,
+				agentDir,
+				env: {},
+			});
+			assert.equal(released.saved, true, released.saved ? "" : released.error.message);
+			if (!released.saved) throw new Error("unreachable");
+
+			// Wake on a fresh worktree, then on the released one (the image is already there).
+			for (const mount of [mountB, mountA]) {
+				const woke = await restoreSnapshot({ cwd: mount, chain: "wake", snapshots, agentDir, env: {} });
+				if (woke.status !== "restored" && woke.status !== "current") throw new Error(JSON.stringify(woke));
+				const idle = await saveSnapshot({
+					cwd: mount,
+					chain: "wake",
+					reason: "turn-end",
+					snapshots,
+					agentDir,
+					env: {},
+				});
+				assert.equal(idle.saved, true, idle.saved ? "" : idle.error.message);
+				if (!idle.saved) throw new Error("unreachable");
+				assert.equal(idle.unchanged, true, `first save after waking ${mount} must be unchanged`);
+				assert.equal(idle.generation, woke.generation);
+				const done = await saveSnapshot({
+					cwd: mount,
+					chain: "wake",
+					reason: "release",
+					snapshots,
+					agentDir,
+					env: {},
+				});
+				assert.equal(done.saved, true, done.saved ? "" : done.error.message);
+			}
+		} finally {
+			for (const mount of [mountA, mountB]) spawnSync("sudo", ["-n", "umount", mount], { stdio: "ignore" });
+		}
+	});
+
 	test.skipIf(!canMountXfs)("saves as unchanged without a new generation until something is written", async () => {
 		const root = makeTempDir("atomic-idle-xfs-", xfsRoot);
 		const agentDir = join(root, "agent");

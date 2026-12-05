@@ -53,6 +53,7 @@ import {
 } from "./capture.js";
 import {
 	imageExtensionForFormat,
+	markImageClean,
 	platformImageFormat,
 	readBackingFileStamp,
 	resolveMountController,
@@ -503,6 +504,13 @@ async function restoreSnapshotAttempt(
 				confirmedMounted = await controller.isMounted(mountPoint, targetImagePath);
 			}
 			if (!confirmedMounted) {
+				// Mounting writes to the image. When the image still matches its last clean stamp, mark it
+				// clean again after the mount, so a save with no changes since stays `unchanged`.
+				const liveStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
+				const cleanMarker =
+					localMarker?.imageStamp && liveStamp && sameBackingFileStamp(liveStamp, localMarker.imageStamp)
+						? localMarker
+						: undefined;
 				await mkdir(mountPoint, { recursive: true });
 				await controller.mount({
 					imagePath: targetImagePath,
@@ -511,6 +519,10 @@ async function restoreSnapshotAttempt(
 					...(expectPayload !== undefined ? { expect: expectPayload } : {}),
 					signal: options.signal,
 				});
+				if (cleanMarker) {
+					const remarked = await markImageClean(targetImagePath).catch(() => undefined);
+					if (remarked) await writeChainMarker(stateDir, { ...cleanMarker, imageStamp: remarked });
+				}
 			}
 			return {
 				status: "current",
@@ -1098,7 +1110,8 @@ async function restoreSnapshotAttempt(
 					backupImagePath = undefined;
 				}
 
-				const restoredStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
+				// Mounting wrote to the image; nothing else uses it yet, so record it clean as of now.
+				const restoredStamp = await markImageClean(targetImagePath).catch(() => undefined);
 				await writeChainMarker(stateDir, {
 					version: 2,
 					worktreeId,
