@@ -9,7 +9,7 @@
 
 ### Fixed
 
-- Updated the bundled `minimatch` dependency to 11.0.10, which fixes a shared pattern cache that one call passing a `__proto__` key in its options could poison, so later calls with the same pattern and no options matched with the first call's settings ([GHSA-3924-r96c-gp9w](https://github.com/advisories/GHSA-3924-r96c-gp9w)). Atomic passes only fixed options to `minimatch`, so it was not exposed (PRLINK)
+- Updated the bundled `minimatch` dependency to 11.0.10, which fixes a shared pattern cache that one call passing a `__proto__` key in its options could poison, so later calls with the same pattern and no options matched with the first call's settings ([GHSA-3924-r96c-gp9w](https://github.com/advisories/GHSA-3924-r96c-gp9w)). Atomic passes only fixed options to `minimatch`, so it was not exposed ([#7058](https://github.com/bastani-inc/atomic/pull/7058))
 
 ## [0.10.31] - 2026-12-05
 
