@@ -16,6 +16,7 @@ import {
 } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
 
 interface FakeIdentityHooks {
+	afterReadFile?: () => Promise<void>;
 	azureGetToken?: () => Promise<{ token: string; expiresOnTimestamp: number } | null>;
 	awsProvider?: () => Promise<{
 		accessKeyId: string;
@@ -35,6 +36,20 @@ vi.mock("google-auth-library", () => ({
 		}
 	},
 }));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:fs/promises")>();
+	return {
+		...actual,
+		readFile: async (...args: Parameters<typeof actual.readFile>) => {
+			const contents = await actual.readFile(...args);
+			const hold = (globalThis as { __ambientTokenTestHooks?: FakeIdentityHooks }).__ambientTokenTestHooks
+				?.afterReadFile;
+			if (hold !== undefined) await hold();
+			return contents;
+		},
+	};
+});
 
 const hooks: FakeIdentityHooks = {};
 (globalThis as { __ambientTokenTestHooks?: FakeIdentityHooks }).__ambientTokenTestHooks = hooks;
@@ -533,7 +548,62 @@ describe("host credential refresh", () => {
 
 		firstRead.resolve();
 		assert.deepEqual(await other, { type: "gcs-token", accessToken: "current" });
-		assert.deepEqual(flags, [false]);
+		assert.deepEqual(flags, [false, true]);
+	});
+
+	it("while a refresh is pending, the read it replaced never hands out the rejected credential", async () => {
+		const flags: boolean[] = [];
+		const normalGate = deferred<void>();
+		const forcedGate = deferred<void>();
+		const manager = new HostCredentialManager({
+			storageType: "gcs",
+			storageUrl: "gs://my-bucket/p1",
+			credential: async (options) => {
+				const forceRefresh = options?.forceRefresh === true;
+				flags.push(forceRefresh);
+				await (forceRefresh ? forcedGate : normalGate).promise;
+				return { type: "gcs-token", accessToken: forceRefresh ? "rotated" : "rejected" };
+			},
+		});
+
+		const normalRead = manager.get();
+		const refresh = manager.refreshOnce();
+		normalGate.resolve();
+		assert.deepEqual(await normalRead, { type: "gcs-token", accessToken: "rejected" });
+
+		let settled = false;
+		const during = manager.get().finally(() => {
+			settled = true;
+		});
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(settled, false);
+
+		forcedGate.resolve();
+		assert.deepEqual(await during, { type: "gcs-token", accessToken: "rotated" });
+		assert.deepEqual(await refresh, { type: "gcs-token", accessToken: "rotated" });
+		assert.deepEqual(flags, [false, true]);
+	});
+
+	it("a credential that expires while the host is answering is never returned", async () => {
+		let clock = Date.parse("2026-12-05T12:00:00Z");
+		const answer = deferred<void>();
+		const manager = new HostCredentialManager({
+			storageType: "gcs",
+			storageUrl: "gs://my-bucket/p1",
+			now: () => clock,
+			credential: async () => {
+				await answer.promise;
+				return { type: "gcs-token", accessToken: "short-lived", expiresAt: "2026-12-05T12:01:00Z" };
+			},
+		});
+
+		const read = manager.get();
+		clock = Date.parse("2026-12-05T12:02:00Z");
+		answer.resolve();
+		await assert.rejects(
+			read,
+			(error: unknown) => error instanceof SnapshotStoreError && error.code === "credentials-expired",
+		);
 	});
 
 	it("a host callback that never answers is abandoned once its callers give up, so the next request asks again", async () => {
@@ -548,17 +618,80 @@ describe("host credential refresh", () => {
 			},
 		});
 		const caller = new AbortController();
-		const forcedCaller = new AbortController();
 
 		const first = manager.get(caller.signal);
-		const forced = manager.refreshOnce(forcedCaller.signal);
 		caller.abort(new Error("request timed out"));
 		await assert.rejects(first, /request timed out/u);
-		forcedCaller.abort(new Error("forced request timed out"));
-		await assert.rejects(forced, /forced request timed out/u);
 
 		assert.deepEqual(await manager.get(), { type: "gcs-token", accessToken: "answered" });
 		assert.equal(calls, 2);
+	});
+
+	it("a request that starts after the credential file is deleted or replaced never gets a read that started before", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "atomic-cred-cold-"));
+		try {
+			const file = join(dir, "credential.json");
+			const writeAtomically = async (sas: string) => {
+				await writeFile(
+					`${file}.tmp`,
+					JSON.stringify({ type: "azure-sas", sas, expiresAt: "2099-01-01T00:00:00Z" }),
+				);
+				await rename(`${file}.tmp`, file);
+			};
+			const manager = () =>
+				new HostCredentialManager({
+					storageType: "azure",
+					storageUrl: "az://myaccount/snapshots/p1",
+					credentialFile: file,
+				});
+
+			await writeAtomically("sv=1&sig=first");
+			const held = deferred<void>();
+			const readStarted = deferred<void>();
+			hooks.afterReadFile = () => {
+				readStarted.resolve();
+				return held.promise;
+			};
+			const withdrawn = manager();
+			const before = withdrawn.get();
+			await readStarted.promise;
+			await unlink(file);
+			await assert.rejects(
+				() => withdrawn.get(),
+				(error: unknown) => error instanceof SnapshotStoreError && error.code === "credentials-missing",
+			);
+			hooks.afterReadFile = undefined;
+			held.resolve();
+			assert.equal((await before).type, "azure-sas");
+
+			await writeAtomically("sv=1&sig=old");
+			const heldAgain = deferred<void>();
+			const readStartedAgain = deferred<void>();
+			hooks.afterReadFile = () => {
+				readStartedAgain.resolve();
+				return heldAgain.promise;
+			};
+			const replaced = manager();
+			const old = replaced.get();
+			await readStartedAgain.promise;
+			hooks.afterReadFile = undefined;
+			await writeAtomically("sv=1&sig=new");
+			assert.deepEqual(await replaced.get(), {
+				type: "azure-sas",
+				sas: "sv=1&sig=new",
+				expiresAt: "2099-01-01T00:00:00.000Z",
+			});
+			heldAgain.resolve();
+			assert.deepEqual(await old, { type: "azure-sas", sas: "sv=1&sig=old", expiresAt: "2099-01-01T00:00:00.000Z" });
+			assert.deepEqual(await replaced.get(), {
+				type: "azure-sas",
+				sas: "sv=1&sig=new",
+				expiresAt: "2099-01-01T00:00:00.000Z",
+			});
+		} finally {
+			hooks.afterReadFile = undefined;
+			await rm(dir, { recursive: true, force: true });
+		}
 	});
 
 	it("a deleted credential file fails the next request at once, and a replaced file is read again", async () => {

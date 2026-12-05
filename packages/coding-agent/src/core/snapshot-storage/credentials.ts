@@ -243,6 +243,8 @@ interface CachedCredential {
 interface CredentialRead {
 	readonly promise: Promise<CachedCredential>;
 	readonly forced: boolean;
+	/** Number of credential file checks started before this read began. */
+	readonly fileCheck: number;
 	/** Aborts the read once every caller waiting on it has given up. */
 	readonly controller: AbortController;
 	waiters: number;
@@ -262,6 +264,7 @@ export class HostCredentialManager {
 	private readonly now: () => number;
 	private cached?: CachedCredential;
 	private inFlight?: CredentialRead;
+	private fileChecks = 0;
 
 	constructor(options: HostCredentialManagerOptions) {
 		this.storageType = options.storageType;
@@ -319,21 +322,22 @@ export class HostCredentialManager {
 	/** Returns the current valid credential, proactively refreshing when within refreshMarginMs of expiry. */
 	async get(signal?: AbortSignal): Promise<SnapshotCredential> {
 		signal?.throwIfAborted();
+		let fileCheck = 0;
 		const file = this.credentialFile;
-		if (file !== undefined && this.provider === undefined && this.staticCredential === undefined && this.cached) {
+		if (file !== undefined && this.provider === undefined && this.staticCredential === undefined) {
 			// A removed file means the host withdrew access; a replaced file holds a new credential.
+			fileCheck = ++this.fileChecks;
 			const version = await this.credentialFileVersion(file);
-			if (version !== this.cached?.fileVersion) this.cached = undefined;
+			if (this.cached !== undefined && version !== this.cached.fileVersion) this.cached = undefined;
 		}
 		const current = this.cached;
-		const nowMs = this.now();
 		if (current !== undefined) {
-			if (current.expiresAtMs === undefined || nowMs + this.refreshMarginMs < current.expiresAtMs) {
+			if (current.expiresAtMs === undefined || this.now() + this.refreshMarginMs < current.expiresAtMs) {
 				return current.credential;
 			}
 		}
-		const refreshed = await this.load(false, signal);
-		if (refreshed.expiresAtMs !== undefined && nowMs >= refreshed.expiresAtMs) {
+		const refreshed = await this.load(false, signal, fileCheck);
+		if (refreshed.expiresAtMs !== undefined && this.now() >= refreshed.expiresAtMs) {
 			throw new SnapshotStoreError({
 				code: "credentials-expired",
 				storageUrl: this.storageUrl,
@@ -365,18 +369,19 @@ export class HostCredentialManager {
 		return refreshed.credential;
 	}
 
-	private async load(forceRefresh: boolean, signal?: AbortSignal): Promise<CachedCredential> {
-		// A forced refresh must not settle for a normal read that may return the credential just rejected.
-		while (forceRefresh && this.inFlight !== undefined && !this.inFlight.forced) {
-			const normal = this.inFlight;
-			await this.waitFor(
-				normal,
-				normal.promise.catch(() => undefined),
-				signal,
-			);
-		}
+	/**
+	 * Shares one read among concurrent callers. A caller doesn't join a read that started before it
+	 * checked the credential file (`fileCheck`), and a forced refresh doesn't join a normal read, which
+	 * may return the credential storage just rejected. A replaced read still answers its own callers
+	 * but no longer fills the cache.
+	 */
+	private async load(forceRefresh: boolean, signal?: AbortSignal, fileCheck = 0): Promise<CachedCredential> {
 		signal?.throwIfAborted();
 		let read = this.inFlight;
+		if (read !== undefined && ((forceRefresh && !read.forced) || read.fileCheck < fileCheck)) {
+			this.inFlight = undefined;
+			read = undefined;
+		}
 		if (read === undefined) {
 			const controller = new AbortController();
 			const promise = this.loadUncached(forceRefresh, controller.signal)
@@ -387,24 +392,24 @@ export class HostCredentialManager {
 				.finally(() => {
 					if (this.inFlight === read) this.inFlight = undefined;
 				});
-			read = { promise, forced: forceRefresh, controller, waiters: 0 };
+			read = { promise, forced: forceRefresh, fileCheck: this.fileChecks, controller, waiters: 0 };
 			this.inFlight = read;
 		}
-		return this.waitFor(read, read.promise, signal);
+		return this.waitFor(read, signal);
 	}
 
 	/**
 	 * Waits on a shared read until it settles or this caller's signal aborts. When the last waiter
 	 * gives up, the read is aborted and dropped, so a callback that never answers can't hold later requests.
 	 */
-	private async waitFor<T>(read: CredentialRead, settled: Promise<T>, signal?: AbortSignal): Promise<T> {
+	private async waitFor(read: CredentialRead, signal?: AbortSignal): Promise<CachedCredential> {
 		read.waiters++;
 		try {
-			return await raceAbort(settled, signal);
+			return await raceAbort(read.promise, signal);
 		} finally {
 			read.waiters--;
-			if (read.waiters === 0 && signal?.aborted === true && this.inFlight === read) {
-				this.inFlight = undefined;
+			if (read.waiters === 0 && signal?.aborted === true) {
+				if (this.inFlight === read) this.inFlight = undefined;
 				read.controller.abort(signal.reason);
 			}
 		}
