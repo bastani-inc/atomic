@@ -23,6 +23,8 @@
 
 ## Before you begin
 
+Before you start, confirm you have the following:
+
 - Node.js 24.20.0 or later
 - An interactive terminal (TTY)
 

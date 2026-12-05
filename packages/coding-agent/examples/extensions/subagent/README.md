@@ -55,7 +55,8 @@ To install the extension and sample agent definitions into `~/.atomic/agent/` fr
 
 ```bash
 mkdir -p ~/.atomic/agent/extensions ~/.atomic/agent/agents
-ln -sfn "$(pwd)/packages/coding-agent/examples/extensions/subagent" ~/.atomic/agent/extensions/subagent-example
+ln -sfn "$(pwd)/packages/coding-agent/examples/extensions/subagent" \
+  ~/.atomic/agent/extensions/subagent-example
 
 for f in packages/coding-agent/examples/extensions/subagent/agents/*.md; do
   ln -sf "$(pwd)/$f" ~/.atomic/agent/agents/"$(basename "$f")"

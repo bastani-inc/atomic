@@ -113,7 +113,7 @@ To sign in with an existing subscription or browser login instead, start Atomic 
 atomic
 ```
 
-In the editor, enter `/login` and choose your provider. To confirm your credentials before starting a session, run `atomic auth check`.
+In the editor, enter `/login` and choose your provider. To confirm your credentials before starting a session, run `atomic auth check --provider <provider>` (or `--model <model>`).
 
 By default, Atomic loads built-in coding tools (`read`, `bash`, `kill`, `edit`, `write`, `find`, `search`, `ask_user_question`, `todo`, `codemode`, plus `powershell` on native Windows when available). The `edit` tool performs exact-text replacement without requiring an earlier `read`. For tool details, see [Built-in tools](docs/tools.md).
 
@@ -270,7 +270,7 @@ Use the following CLI flags to open, import, name, or fork sessions:
 ```bash
 atomic -c                    # Continue the most recent session
 atomic -r                    # Browse and pick a past session
-atomic --no-session          # No resumable session (released history might use disk)
+atomic --no-session          # Ephemeral run (released history might use disk)
 atomic --session <id|prefix> # Open an exact ID or unique 8-hex UUID prefix
 atomic --import <file>       # Import a format-4 JSONL export into storage
 atomic --session-id <id>     # Open or create an exact project-local session ID
@@ -307,7 +307,8 @@ Extensions can hide or replace an earlier message for future model turns with `c
 
 ```typescript
 const assistantId = await sessionManager.appendMessage(partialAssistant);
-await sessionManager.appendContextEdit(assistantId, null); // Omit from model context while keeping history.
+// Omit from model context while keeping history.
+await sessionManager.appendContextEdit(assistantId, null);
 ```
 
 ---
@@ -450,15 +451,15 @@ atomic update                                   # Update Atomic only
 atomic update --all                             # Update Atomic and packages
 atomic update --extensions                      # Update packages only
 atomic update --models                          # Force-refresh model catalogs
-atomic update --self --force                    # Reinstall Atomic even if current
-atomic update npm:@scope/atomic-tools           # Update one package
-atomic config [-l]                              # Enable or disable resources
+atomic update --self --force          # Reinstall Atomic even if current
+atomic update npm:@scope/atomic-tools # Update one package
+atomic config [-l]                    # Enable or disable resources
 ```
 
 Keep these details in mind when managing packages:
 
 - Pass `-l` for project-local installs (`.atomic/git/` and `.atomic/npm/`; global Git installs live in `~/.atomic/agent/git/`).
-- `atomic update --extensions` and `--all` skip pinned `@ref` Git packages. Run `atomic install git:HOST/ORG/REPO@NEW_REF` to move to another ref (replace `HOST`, `ORG`, `REPO`, and `NEW_REF` with your Git host, organization, repository, and target ref).
+- `atomic update --extensions` and `--all` skip pinned `@ref` Git packages. Run `atomic install git:<host>/<org>/<repo>@<ref>` to move to another ref.
 - Git packages install runtime dependencies automatically using `npm`, `bun`, or `pnpm` (you can wrap your package manager through `npmCommand` in `settings.json`).
 
 Declare resources under the `atomic` key in `package.json` (the legacy `pi` key also works), or rely on convention directories (`extensions/`, `skills/`, `prompts/`, `themes/`):
@@ -491,8 +492,9 @@ The following example creates a session backed by a local SQLite database, sends
 ```typescript
 import { createAgentSession } from "@bastani/atomic";
 
-// Builds a ModelRuntime from the active agent directory's auth.json and models.json by default.
-// Pass `sessionStore` for SQLite, JSONL, in-memory, or PostgreSQL persistence.
+// Builds a ModelRuntime from the active agent directory's auth.json and
+// models.json by default. Pass `sessionStore` for SQLite, JSONL, in-memory,
+// or PostgreSQL persistence.
 const { session } = await createAgentSession({
   sessionStore: { kind: "sqlite", path: "./sessions.sqlite" },
 });
@@ -552,7 +554,7 @@ atomic remove <source> [-l]          # Remove package (alias: uninstall)
 atomic update [source|self|atomic]   # Update Atomic or one package
 atomic update --all                  # Update Atomic and packages
 atomic update --extensions           # Update packages only
-atomic update --models               # Force-refresh authenticated model catalogs
+atomic update --models               # Refresh authenticated model catalogs
 atomic update --self                 # Update Atomic only
 atomic update --self --force         # Reinstall Atomic even if current
 atomic update --extension <source>   # Update one package
@@ -560,13 +562,14 @@ atomic list                          # List installed packages
 atomic config [-l]                   # Enable or disable package resources
 
 # Credentials, usage, integrations, and storage
-atomic auth <command>                # login, logout, check, print-api-key, print-bearer-token
+atomic auth <command>                # login, logout, check, print-*
 atomic usage [--json]                # Show usage for signed-in accounts
 atomic mcp <command>                 # add, remove, list, login, logout
-atomic storage <command>             # status, join, migrate, move-snapshot-chunks, search-session, export, import
-atomic team <command>                # Show the storage layout in effect
+atomic storage <command>             # status, join, migrate, export, import
+atomic team status [--json]          # Show the storage layout in effect
 atomic intercom <command>            # status, restart, upgrade
 atomic blueprint <command>           # cache-key, prebuild
+atomic blockdiff <command>           # create, apply, inspect, probe
 ```
 
 Run `atomic <command> --help` for full subcommand options, or see [CLI reference](docs/reference/cli.md).
@@ -581,7 +584,7 @@ The following flags select the execution mode:
 | `-p`, `--print` | Print the response and exit (merges piped stdin separated by a newline from prompt text). |
 | `--mode json` | Stream events as JSON lines ([JSON event stream](docs/json.md)). |
 | `--mode rpc` | JSON-RPC over stdin and stdout ([RPC mode](docs/rpc.md)). |
-| `--export <in> [out]` | Export a session to HTML. |
+| `--export <file> [output]` | Export a session to HTML. |
 
 ### Model options
 
@@ -692,15 +695,24 @@ atomic @code.ts @test.ts "Review these files"
 The following commands show common interactive, print, model, and read-only invocations:
 
 ```bash
-atomic "List all .ts files in src/"                     # Interactive with initial prompt
-atomic -p "Summarize this codebase"                     # Non-interactive print mode
-atomic -p -- "- Summarize these points"                 # Prompt starting with a dash
-cat README.md | atomic -p "Summarize this text"         # Piped stdin
-atomic --model openai/gpt-4o "Help me refactor"         # Provider/model prefix
-atomic --model sonnet:high "Solve this complex problem" # Thinking level shorthand
-atomic --models "claude-*,gpt-4o"                       # Scope Ctrl+P cycling
-atomic --tools read,search,find -p "Review the code"    # Read-only mode
-atomic --thinking high "Solve this complex problem"     # Explicit thinking level
+# Interactive with initial prompt
+atomic "List all .ts files in src/"
+# Non-interactive print mode
+atomic -p "Summarize this codebase"
+# Prompt starting with a dash
+atomic -p -- "- Summarize these points"
+# Piped stdin
+cat README.md | atomic -p "Summarize this text"
+# Provider/model prefix
+atomic --model openai/gpt-4o "Help me refactor"
+# Thinking level shorthand
+atomic --model sonnet:high "Solve this complex problem"
+# Scope Ctrl+P cycling
+atomic --models "claude-*,gpt-4o"
+# Read-only mode
+atomic --tools read,search,find -p "Review the code"
+# Explicit thinking level
+atomic --thinking high "Solve this complex problem"
 ```
 
 ### Environment variables
@@ -742,7 +754,7 @@ Shell commands (`bash` and `powershell`) receive an execution-time session snaps
 Use these checks to resolve common installation, authentication, and trust issues:
 
 - **`atomic: command not found` after installing:** Open a new terminal or add the install directory printed by the installer to your `PATH`. See [Install Atomic](https://docs.bastani.ai/getting-started/installation).
-- **No models available or authentication errors:** Run `atomic auth check` to verify credentials, or start `atomic` and run `/login`. See [Providers](docs/providers.md).
+- **No models available or authentication errors:** Run `atomic auth check --provider <provider>` (or `--model <model>`) to verify credentials, or start `atomic` and run `/login`. See [Providers](docs/providers.md).
 - **Project extensions, skills, or `.atomic/settings.json` aren't loading:** Run `/trust` inside the project or start with `atomic --approve` for a single run. See [Security](docs/security.md).
 - **Working offline or behind a restricted network:** Pass `--offline` or set `ATOMIC_OFFLINE=1` to skip update checks and telemetry.
 

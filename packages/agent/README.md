@@ -23,6 +23,8 @@
 
 ## Before you begin
 
+Before you start, confirm you have the following:
+
 - Node.js 24.20.0 or later
 - An `ANTHROPIC_API_KEY` environment variable (for the quick-start example)
 
@@ -51,7 +53,9 @@ const model = models.getModel("anthropic", "claude-sonnet-4-6");
 if (!model) throw new Error("Model not found");
 
 const clockParams = Type.Object({
-	timeZone: Type.Optional(Type.String({ description: "IANA time zone, such as UTC" })),
+	timeZone: Type.Optional(
+		Type.String({ description: "IANA time zone, such as UTC" }),
+	),
 });
 
 const getTimeTool: AgentTool<typeof clockParams> = {
@@ -84,7 +88,10 @@ const agent = new Agent({
 });
 
 agent.subscribe((event) => {
-	if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+	if (
+		event.type === "message_update" &&
+		event.assistantMessageEvent.type === "text_delta"
+	) {
 		process.stdout.write(event.assistantMessageEvent.delta);
 	}
 });

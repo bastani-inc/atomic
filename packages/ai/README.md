@@ -23,6 +23,8 @@
 
 ## Before you begin
 
+Before you start, confirm you have the following:
+
 - Node.js 24.20.0 or later
 - An `OPENAI_API_KEY` environment variable (for the quick-start examples)
 
@@ -45,7 +47,12 @@ In production bundles, import a single provider (such as `@bastani/atomic-ai/pro
 The following example streams text and tool-call deltas, executes the `get_time` tool, sends the tool result back to the model, and prints token usage and cost:
 
 ```typescript
-import { type Context, createModels, type Tool, Type } from "@bastani/atomic-ai";
+import {
+	type Context,
+	createModels,
+	type Tool,
+	Type,
+} from "@bastani/atomic-ai";
 import { openaiProvider } from "@bastani/atomic-ai/providers/openai";
 
 const models = createModels();
@@ -59,14 +66,24 @@ const tools: Tool[] = [
 		name: "get_time",
 		description: "Get the current time.",
 		parameters: Type.Object({
-			timezone: Type.Optional(Type.String({ description: "Optional IANA timezone, such as America/New_York" })),
+			timezone: Type.Optional(
+				Type.String({
+					description: "Optional IANA timezone, such as America/New_York",
+				}),
+			),
 		}),
 	},
 ];
 
 const context: Context = {
 	systemPrompt: "You are a helpful assistant.",
-	messages: [{ role: "user", content: "What time is it in UTC?", timestamp: Date.now() }],
+	messages: [
+		{
+			role: "user",
+			content: "What time is it in UTC?",
+			timestamp: Date.now(),
+		},
+	],
 	tools,
 };
 
@@ -87,9 +104,11 @@ for await (const event of stream) {
 			}
 			break;
 		}
-		case "toolcall_end":
-			console.log(`\nTool called: ${event.toolCall.name}(${JSON.stringify(event.toolCall.arguments)})`);
+		case "toolcall_end": {
+			const args = JSON.stringify(event.toolCall.arguments);
+			console.log(`\nTool called: ${event.toolCall.name}(${args})`);
 			break;
+		}
 		case "error":
 			console.error(`Error: ${event.error.errorMessage}`);
 			break;
@@ -99,12 +118,21 @@ for await (const event of stream) {
 const finalMessage = await stream.result();
 context.messages.push(finalMessage);
 
-const toolCalls = finalMessage.content.filter((block) => block.type === "toolCall");
+const toolCalls = finalMessage.content.filter(
+	(block) => block.type === "toolCall",
+);
 for (const call of toolCalls) {
-	const timeZone = typeof call.arguments.timezone === "string" ? call.arguments.timezone : "UTC";
+	const timeZone =
+		typeof call.arguments.timezone === "string"
+			? call.arguments.timezone
+			: "UTC";
 	const result =
 		call.name === "get_time"
-			? new Date().toLocaleString("en-US", { timeZone, dateStyle: "full", timeStyle: "long" })
+			? new Date().toLocaleString("en-US", {
+					timeZone,
+					dateStyle: "full",
+					timeStyle: "long",
+				})
 			: "Unknown tool";
 
 	context.messages.push({
@@ -123,7 +151,8 @@ if (toolCalls.length > 0) {
 	console.log("After tool execution:", continuation.content);
 }
 
-console.log(`Tokens: ${finalMessage.usage.input} in, ${finalMessage.usage.output} out`);
+const { input, output } = finalMessage.usage;
+console.log(`Tokens: ${input} in, ${output} out`);
 console.log(`Cost: $${finalMessage.usage.cost.total.toFixed(4)}`);
 ```
 
@@ -142,7 +171,13 @@ if (!model) throw new Error("Model not found");
 
 const context: Context = {
 	systemPrompt: "You are a concise assistant.",
-	messages: [{ role: "user", content: "Summarize HTTP 429 in one sentence.", timestamp: Date.now() }],
+	messages: [
+		{
+			role: "user",
+			content: "Summarize HTTP 429 in one sentence.",
+			timestamp: Date.now(),
+		},
+	],
 };
 
 const response = await models.complete(model, context);

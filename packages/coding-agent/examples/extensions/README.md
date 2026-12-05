@@ -21,7 +21,7 @@ atomic --extension examples/extensions/permission-gate.ts
 cp examples/extensions/permission-gate.ts ~/.atomic/agent/extensions/
 ```
 
-Confirm that the extension appears in the startup header's loaded extensions list (or run `/commands` to inspect any slash commands it registered). To load an example inside a single project instead, copy it into `.atomic/extensions/` and run `/trust` in that project.
+Confirm that the extension appears in the startup header's loaded extensions list (or type `/` in the editor to view any slash commands it registered in autocomplete). To load an example inside a single project instead, copy it into `.atomic/extensions/` and run `/trust` in that project.
 
 ## Examples
 

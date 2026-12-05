@@ -66,20 +66,33 @@ const { session } = await createAgentSession();
 
 // Custom model and thinking level
 const model = getModel("anthropic", "claude-opus-4-5");
-const { session } = await createAgentSession({ model, thinkingLevel: "high", modelRuntime });
+const { session } = await createAgentSession({
+  model,
+  thinkingLevel: "high",
+  modelRuntime,
+});
 
 // Modify system prompt
 const loader = new DefaultResourceLoader({
   systemPromptOverride: (base) => `${base}\n\nBe concise.`,
 });
 await loader.reload();
-const { session } = await createAgentSession({ resourceLoader: loader, modelRuntime });
+const { session } = await createAgentSession({
+  resourceLoader: loader,
+  modelRuntime,
+});
 
 // Read-only tools
-const { session } = await createAgentSession({ tools: ["read", "search", "find", "ls"], modelRuntime });
+const { session } = await createAgentSession({
+  tools: ["read", "search", "find", "ls"],
+  modelRuntime,
+});
 
 // Default tools minus one tool
-const { session } = await createAgentSession({ excludedTools: ["ask_user_question"], modelRuntime });
+const { session } = await createAgentSession({
+  excludedTools: ["ask_user_question"],
+  modelRuntime,
+});
 
 // In-memory session storage
 const { session } = await createAgentSession({
@@ -94,8 +107,15 @@ const customRuntime = await ModelRuntime.create({
 });
 const providerId = "anthropic";
 const authController = new AbortController();
-await customRuntime.setRuntimeApiKey(providerId, process.env.API_KEY!, { signal: authController.signal });
-await customRuntime.refresh({ providers: [providerId], signal: authController.signal });
+await customRuntime.setRuntimeApiKey(
+  providerId,
+  process.env.PROVIDER_API_KEY_ENV!,
+  { signal: authController.signal },
+);
+await customRuntime.refresh({
+  providers: [providerId],
+  signal: authController.signal,
+});
 const resourceLoader = new DefaultResourceLoader({
   systemPromptOverride: () => "You are helpful.",
   extensionFactories: [myExtension],
@@ -117,7 +137,10 @@ const { session } = await createAgentSession({
 
 // Stream output and run a prompt
 session.subscribe((event) => {
-  if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+  if (
+    event.type === "message_update" &&
+    event.assistantMessageEvent.type === "text_delta"
+  ) {
     process.stdout.write(event.assistantMessageEvent.delta);
   }
 });
@@ -132,7 +155,7 @@ Replace the following:
 
 - `AUTH_JSON_PATH`: The path to your app's `auth.json` file.
 - `MODELS_JSON_PATH`: The path to your app's `models.json` file.
-- `API_KEY`: The environment variable holding your provider API key (for example `ANTHROPIC_API_KEY`).
+- `PROVIDER_API_KEY_ENV`: The environment variable name holding your provider API key (for example `ANTHROPIC_API_KEY`).
 
 ## Options
 

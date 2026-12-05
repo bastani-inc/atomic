@@ -67,18 +67,45 @@ intercom({ action: "groups" })
 intercom({ action: "leave", group: "api-review" })
 
 // Send a message to a named session
-intercom({ action: "send", to: "research", message: "Check whether UserService.validate() handles null." })
+intercom({
+	action: "send",
+	to: "research",
+	message: "Check whether UserService.validate() handles null.",
+})
 
 // Broadcast to matching sessions in your groups, or to subagents you launched
-intercom({ action: "send", to: "review-*", message: "Scope changed; skip the migration.", broadcast: true })
-intercom({ action: "send", to: "subagents:*", message: "Wrap up and report what you have." })
+intercom({
+	action: "send",
+	to: "review-*",
+	message: "Scope changed; skip the migration.",
+	broadcast: true,
+})
+intercom({
+	action: "send",
+	to: "subagents:*",
+	message: "Wrap up and report what you have.",
+})
 
-// Ask by exact full session ID or name; replies return inline if quick or later as a message
-intercom({ action: "ask", to: "6332faab-1111-4222-8333-123456789abc", message: "Which validation path should I use?" })
+// Ask by exact full session ID or name; replies return inline or later
+intercom({
+	action: "ask",
+	to: "6332faab-1111-4222-8333-123456789abc",
+	message: "Which validation path should I use?",
+})
 
 // Ask without waiting, or wait up to a custom budget
-intercom({ action: "ask", to: "research", message: "Any blockers?", wait: { kind: "background" } })
-intercom({ action: "ask", to: "research", message: "Any blockers?", wait: { kind: "foreground", budgetMs: 60000 } })
+intercom({
+	action: "ask",
+	to: "research",
+	message: "Any blockers?",
+	wait: { kind: "background" },
+})
+intercom({
+	action: "ask",
+	to: "research",
+	message: "Any blockers?",
+	wait: { kind: "foreground", budgetMs: 60000 },
+})
 
 // Inspect pending asks and cancel one
 intercom({ action: "pending" })
@@ -148,14 +175,18 @@ Confirm both sessions appear in `intercom({ action: "list" })`, then coordinate:
 intercom({
 	action: "send",
 	to: "implementer",
-	message: "Task-3: Add retry logic to src/api/client.ts and src/api/types.ts. Ask if anything is unclear.",
+	message:
+		"Task-3: Add retry logic to src/api/client.ts and src/api/types.ts. " +
+		"Ask if anything is unclear.",
 })
 
-// Implementer asks for clarification and keeps working if the answer isn't immediate
+// Implementer asks for clarification and keeps working while waiting
 intercom({
 	action: "ask",
 	to: "planner",
-	message: "Should retry apply to all endpoints or only idempotent ones? What max retry count and backoff should I use?",
+	message:
+		"Should retry apply to all endpoints or only idempotent ones? " +
+		"What max retry count and backoff should I use?",
 })
 ```
 
@@ -209,7 +240,8 @@ The following examples show each `contact_supervisor` reason:
 contact_supervisor({
 	reason: "need_decision",
 	message:
-		"The auth service returns 403 instead of 401 for expired tokens. Should I treat 403 as a re-auth trigger or a hard failure?",
+		"The auth service returns 403 instead of 401 for expired tokens. " +
+		"Should I treat 403 as a re-auth trigger or a hard failure?",
 })
 
 // Structured supervisor interview
@@ -219,8 +251,17 @@ contact_supervisor({
 	interview: {
 		title: "API migration choices",
 		questions: [
-			{ id: "api", type: "single", question: "Which API should I target?", options: ["Stable API", "Experimental API"] },
-			{ id: "constraints", type: "text", question: "What constraints should I preserve?" },
+			{
+				id: "api",
+				type: "single",
+				question: "Which API should I target?",
+				options: ["Stable API", "Experimental API"],
+			},
+			{
+				id: "constraints",
+				type: "text",
+				question: "What constraints should I preserve?",
+			},
 		],
 	},
 })
@@ -318,9 +359,12 @@ Only one blocking `contact_supervisor` request can wait at a time per child. One
 Use the following commands to inspect, restart, or upgrade the local Intercom broker:
 
 ```bash
-atomic intercom status     # Inspect the running broker, storage alignment, and protocol version
-atomic intercom restart    # Ask the running broker to shut down so sessions reconnect to a fresh broker
-atomic intercom upgrade    # Replace an older broker when safe
+# Inspect the running broker, storage alignment, and protocol version
+atomic intercom status
+# Shut down the broker so sessions reconnect to a fresh broker
+atomic intercom restart
+# Replace an older broker when safe
+atomic intercom upgrade
 ```
 
 ## Keyboard shortcuts
@@ -429,7 +473,7 @@ Intercom stores runtime files in `~/.atomic/agent/intercom/`. Setting [`ATOMIC_C
 
 Use these checks to diagnose group, broker, and delivery issues:
 
-- **Target session is in another group:** If `send` fails with `<name> is live in group <group>; join it to send`, run `intercom({ action: "join", group: "GROUP_NAME" })` before sending again.
+- **Target session is in another group:** If `send` fails with `<name> is live in group <group>; join it to send`, run `intercom({ action: "join", group: "<group>" })` before sending again.
 - **Broker won't start or sessions can't see each other:** Run `atomic intercom status` to inspect broker health and storage alignment, or run `atomic intercom restart` to recycle the broker.
 - **Slow source-checkout startup times out:** Raise `brokerStartupTimeoutMs` in `~/.atomic/agent/intercom/config.json`.
 - **Disconnect returned `outcome: "unknown"`:** Check with the recipient before resending so you don't deliver a duplicate message.

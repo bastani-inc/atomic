@@ -48,9 +48,9 @@ The following table lists the interactive MCP slash commands:
 | Session command | Action |
 | --- | --- |
 | `/mcp` | Open the manager, or show status outside the terminal user interface (TUI). |
-| `/mcp login [SERVER]` | Sign in with OAuth. |
-| `/mcp logout [SERVER]` | Remove stored OAuth credentials. |
-| `/mcp reconnect [SERVER]` | Reconnect one server and refresh tools. |
+| `/mcp login [server]` | Sign in with OAuth. |
+| `/mcp logout [server]` | Remove stored OAuth credentials. |
+| `/mcp reconnect [server]` | Reconnect one server and refresh tools. |
 
 Tab completion suggests actions and eligible server names. Omitting the server name selects an eligible server when unambiguous or opens a picker. Interactive sign-in requires a TUI; if your browser runs on another machine, paste its complete redirected URL into the waiting sign-in prompt.
 
@@ -114,10 +114,15 @@ The following codemode snippet reads server instructions, searches tools in the 
 
 ```typescript
 const server = await describeNamespace("mcp__github");
-const matches = await searchTools("search code", { namespace: "mcp__github", limit: 5 });
+const matches = await searchTools("search code", {
+	namespace: "mcp__github",
+	limit: 5,
+});
 
 if (server && matches.length > 0) {
-	const result = await tools.mcp__github__search_code({ q: "registerMcpServer" });
+	const result = await tools.mcp__github__search_code({
+		q: "registerMcpServer",
+	});
 	text(result);
 }
 ```
@@ -130,7 +135,7 @@ MCP calls pass through Atomic's tool-call hooks, including nested calls from cod
 
 ## Authentication
 
-To sign in to an OAuth-protected HTTP server, run `/mcp login SERVER`, select **Sign in** in `/mcp`, or run `atomic mcp login SERVER` (replace `SERVER` with the server name). HTTP servers without an `Authorization` header or provider-token configuration use OAuth when challenged. Atomic registers as `atomic` and stores credentials in `~/.atomic/agent/mcp-auth.json`.
+To sign in to an OAuth-protected HTTP server, run `/mcp login <server>`, select **Sign in** in `/mcp`, or run `atomic mcp login <server>`. HTTP servers without an `Authorization` header or provider-token configuration use OAuth when challenged. Atomic registers as `atomic` and stores credentials in `~/.atomic/agent/mcp-auth.json`.
 
 OAuth options include `clientId`, `clientSecret`, `scope`, `clientName`, `callbackPort`, `callbackUrl`, and `authServerMetadataUrl`. For examples and troubleshooting, see [OAuth](OAUTH.md).
 

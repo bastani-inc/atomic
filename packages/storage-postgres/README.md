@@ -35,8 +35,16 @@ Join each machine to your PostgreSQL database with `atomic storage join`, or wri
 2. On each machine, save the runtime password to a temporary mode-`600` file, join the database, remove the temporary file, restart the local Intercom broker, and confirm connectivity:
 
    ```bash
-   (umask 077; printf 'Runtime password: '; read -rs password; printf '\n'; printf '%s' "$password" > ~/atomic-db-password)
-   atomic storage join 'postgresql://atomic_runtime@db.example.com:5432/atomic' --password-file ~/atomic-db-password
+   (
+     umask 077
+     printf 'Runtime password: '
+     read -rs password
+     printf '\n'
+     printf '%s' "$password" > ~/atomic-db-password
+   )
+   atomic storage join \
+     'postgresql://atomic_runtime@db.example.com:5432/atomic' \
+     --password-file ~/atomic-db-password
    rm ~/atomic-db-password  # atomic storage join keeps its own copy
    atomic intercom restart
    atomic storage status
@@ -46,9 +54,9 @@ Join each machine to your PostgreSQL database with `atomic storage join`, or wri
 
 `atomic storage join` verifies connectivity with `SELECT 1` before writing anything, then updates the `storage` block in `~/.atomic/agent/settings.json`. Pass one of the following credential flags:
 
-- `--password-file PATH`: Trims surrounding whitespace and copies the password into a private mode-`600` file under `~/.atomic/agent/`.
-- `--token-file PATH`: References an external rotated password file in place and rereads it on every new connection, stripping only one trailing `\n` or `\r\n` (avoid extra trailing spaces or blank lines).
-- `--auth {azure|aws|gcp}`: Authenticates with a cloud identity instead of a password.
+- `--password-file <path>`: Trims surrounding whitespace and copies the password into a private mode-`600` file under `~/.atomic/agent/`.
+- `--token-file <path>`: References an external rotated password file in place and rereads it on every new connection, stripping only one trailing `\n` or `\r\n` (avoid extra trailing spaces or blank lines).
+- `--auth azure|aws|gcp`: Authenticates with a cloud identity instead of a password.
 
 ### Configure settings manually
 
@@ -67,7 +75,13 @@ To configure `~/.atomic/agent/settings.json` directly instead of running `atomic
 Save the password in `~/.atomic/postgres-password` with owner-only permissions:
 
 ```bash
-(umask 077; printf 'Password: '; read -rs password; printf '\n'; printf '%s' "$password" > ~/.atomic/postgres-password)
+(
+  umask 077
+  printf 'Password: '
+  read -rs password
+  printf '\n'
+  printf '%s' "$password" > ~/.atomic/postgres-password
+)
 ```
 
 The following table lists the supported adapter options:
@@ -94,7 +108,7 @@ Add a `prefix` to the `storage` block to isolate projects or teams inside one da
 
 When `url` omits `sslmode`, Atomic applies `sslmode=verify-full` for remote hosts (checking `PGHOST` if the URL omits the host), encrypting the connection with Transport Layer Security (TLS) and verifying both the server certificate and hostname. Keep the following options in mind:
 
-- Add `sslrootcert=CA_CERT_PATH` (replacing `CA_CERT_PATH` with the path to your PEM bundle) when a private or custom certificate authority (CA) signs the server certificate.
+- Add `sslrootcert=<path>` (pointing to your PEM bundle) when a private or custom certificate authority (CA) signs the server certificate.
 - `verify-ca` checks the certificate's CA (`sslrootcert`, or Node's trusted CAs) without verifying the hostname.
 - `require` with `sslrootcert` behaves like `verify-ca`. Without `sslrootcert`, `require` verifies both certificate and hostname like `verify-full` (stricter than libpq).
 - `prefer` and `allow` encrypt without verifying the certificate. `disable` turns TLS off.
@@ -140,7 +154,11 @@ The adapter classifies failures into three categories:
 
 ## Azure
 
-**Azure Database for PostgreSQL (flexible server), PostgreSQL 16 or newer:**
+Configure Azure PostgreSQL services with the following connection and extension settings.
+
+### Azure Database for PostgreSQL (flexible server)
+
+For PostgreSQL 16 or newer on flexible server, configure these settings:
 
 - Connect to `<server>.postgres.database.azure.com`. Port `5432` reaches PostgreSQL directly; port `6432` reaches the built-in PgBouncer when `pgbouncer.enabled` is turned on (General Purpose and Memory Optimized tiers; Burstable tiers do not include PgBouncer). When using port `6432`, set `listenUrl` to port `5432` so wake-ups stay enabled.
 - Azure certificates chain to CAs trusted by Node.js, so no extra TLS parameter is required.
@@ -148,7 +166,9 @@ The adapter classifies failures into three categories:
 - Add `PG_TRGM` to the `azure.extensions` server parameter before running `atomic storage migrate`. Without `pg_trgm`, session history search scans sessions page by page.
 - Watch the server's connection limit. A Burstable B1ms server allows 50 connections (15 reserved for administrators), and each Atomic process opens up to `maxConnections` (8), 2 reader connections, and one wake-up connection, however many stores it opens. Lower `maxConnections`, use PgBouncer, or choose a larger tier when running many processes.
 
-**Azure HorizonDB (preview), PostgreSQL 17:**
+### Azure HorizonDB (preview)
+
+For PostgreSQL 17 on HorizonDB (preview), configure these settings:
 
 - Use the read/write endpoint `<cluster>.rw.<id>.<region>.horizondb.azure.com` on port `5432`. Atomic writes on every connection and cannot use the read-only endpoint. Wake-ups arrive on the read/write endpoint.
 - TLS is required and chains to CAs trusted by Node.js, so no extra TLS parameter is needed.
@@ -195,12 +215,18 @@ Atomic uses an owner role to own the database and `atomic` schema and run `atomi
 ```sql
 GRANT CONNECT ON DATABASE atomic TO "CLOUD_IDENTITY";
 GRANT USAGE ON SCHEMA atomic TO "CLOUD_IDENTITY";
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA atomic TO "CLOUD_IDENTITY";
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA atomic TO "CLOUD_IDENTITY";
-GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA atomic TO "CLOUD_IDENTITY";
-ALTER DEFAULT PRIVILEGES FOR ROLE atomic_owner IN SCHEMA atomic GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO "CLOUD_IDENTITY";
-ALTER DEFAULT PRIVILEGES FOR ROLE atomic_owner IN SCHEMA atomic GRANT USAGE, SELECT ON SEQUENCES TO "CLOUD_IDENTITY";
-ALTER DEFAULT PRIVILEGES FOR ROLE atomic_owner IN SCHEMA atomic GRANT EXECUTE ON FUNCTIONS TO "CLOUD_IDENTITY";
+GRANT SELECT, INSERT, UPDATE, DELETE
+  ON ALL TABLES IN SCHEMA atomic TO "CLOUD_IDENTITY";
+GRANT USAGE, SELECT
+  ON ALL SEQUENCES IN SCHEMA atomic TO "CLOUD_IDENTITY";
+GRANT EXECUTE
+  ON ALL FUNCTIONS IN SCHEMA atomic TO "CLOUD_IDENTITY";
+ALTER DEFAULT PRIVILEGES FOR ROLE atomic_owner IN SCHEMA atomic
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO "CLOUD_IDENTITY";
+ALTER DEFAULT PRIVILEGES FOR ROLE atomic_owner IN SCHEMA atomic
+  GRANT USAGE, SELECT ON SEQUENCES TO "CLOUD_IDENTITY";
+ALTER DEFAULT PRIVILEGES FOR ROLE atomic_owner IN SCHEMA atomic
+  GRANT EXECUTE ON FUNCTIONS TO "CLOUD_IDENTITY";
 ```
 
 Replace the following:
@@ -247,9 +273,11 @@ Replace the following:
 **Google Cloud SQL for PostgreSQL:** Enable `cloudsql.iam_authentication=on`, add the service account as an IAM database role, and grant `roles/cloudsql.instanceUser` (add `roles/cloudsql.client` only when connecting through the Cloud SQL Auth Proxy or a connector). Use the service account email without `.gserviceaccount.com` as the database username:
 
 ```bash
-gcloud sql users create atomic-hosts@PROJECT_ID.iam --instance=atomic --type=cloud_iam_service_account
+gcloud sql users create atomic-hosts@PROJECT_ID.iam \
+  --instance=atomic --type=cloud_iam_service_account
 gcloud projects add-iam-policy-binding PROJECT_ID \
-  --member=serviceAccount:atomic-hosts@PROJECT_ID.iam.gserviceaccount.com --role=roles/cloudsql.instanceUser
+  --member=serviceAccount:atomic-hosts@PROJECT_ID.iam.gserviceaccount.com \
+  --role=roles/cloudsql.instanceUser
 ```
 
 Replace the following:
@@ -279,7 +307,8 @@ import { openPostgresDatabase } from "@bastani/atomic-storage-postgres";
 
 const database = await openPostgresDatabase({
 	url: "postgresql://atomic_runtime@db.example.com:5432/atomic",
-	password: async () => (await readFile("/run/secrets/postgres-password", "utf8")).trim(),
+	password: async () =>
+		(await readFile("/run/secrets/postgres-password", "utf8")).trim(),
 });
 try {
 	const { session } = await createAgentSession({

@@ -12,19 +12,27 @@ Atomic bundles `@bastani/subagents` with `@bastani/atomic` ([Install Atomic](htt
 
 ## Try this first
 
-You don't need to create custom agents, write config, or memorize slash commands. Ask Atomic to delegate in plain language using prompts like the following:
+You don't need to create custom agents, write config, or memorize slash commands. Ask Atomic to delegate in plain language.
+
+To review the active diff:
 
 ```text
 Use codebase-analyzer to check what this diff actually changes.
 ```
 
+To locate relevant files before clarifying requirements:
+
 ```text
 Use codebase-locator to find the files behind the auth flow, then ask me clarification questions.
 ```
 
+To recover an earlier decision from local specs or research notes:
+
 ```text
 Ask codebase-research-analyzer what we already decided about retries, and why.
 ```
+
+To run several independent review passes in parallel:
 
 ```text
 Run parallel reviewers on this diff: codebase-analyzer for correctness, debugger for failure modes, and code-simplifier for unnecessary complexity.
@@ -88,7 +96,11 @@ When `enabledModels` is configured, subagent model selection uses the same match
 To override the model for a single call, pass `model`:
 
 ```typescript
-subagent({ agent: "codebase-analyzer", task: "Review this diff", model: "anthropic/claude-sonnet-4-6:high" })
+subagent({
+	agent: "codebase-analyzer",
+	task: "Review this diff",
+	model: "anthropic/claude-sonnet-4-6:high",
+})
 ```
 
 To set a persistent override, edit `~/.atomic/agent/settings.json` (user) or `.atomic/settings.json` (project):
@@ -131,7 +143,11 @@ subagent({ agent: "codebase-analyzer", task: "Trace authentication." })
 subagent({ action: "wait", id: taskId, budgetMs: 120000 })
 subagent({ action: "status", id: taskId })
 subagent({ action: "pause", id: taskId })
-subagent({ action: "resume", id: taskId, message: "Focus on the failing test." })
+subagent({
+	action: "resume",
+	id: taskId,
+	message: "Focus on the failing test.",
+})
 subagent({ action: "quit", id: taskId })
 ```
 
@@ -233,7 +249,8 @@ The following example shows a complete agent file with YAML frontmatter and a sy
 ```yaml
 ---
 name: api-auditor
-# Optional: registers as code-analysis.api-auditor while keeping name: api-auditor
+# Optional: registers as code-analysis.api-auditor while keeping
+# name: api-auditor
 package: code-analysis
 description: Fast codebase recon
 tools: read, search, find, ls, bash, mcp:chrome-devtools
@@ -312,7 +329,11 @@ Override or disable skills per launch:
 
 ```typescript
 { agent: "codebase-locator", task: "Find the auth middleware." }
-{ agent: "codebase-locator", task: "Find the auth middleware.", skill: "tmux, tdd" }
+{
+	agent: "codebase-locator",
+	task: "Find the auth middleware.",
+	skill: "tmux, tdd",
+}
 { agent: "codebase-locator", task: "Find the auth middleware.", skill: false }
 ```
 
@@ -333,19 +354,44 @@ The following calls show single-agent, forked-context, parallel, and temporary-w
 ```typescript
 // Single agent
 { agent: "worker", task: "Refactor auth token refresh" }
-{ agent: "codebase-locator", task: "Find TODO comments", maxOutput: { lines: 1000 } }
+{
+	agent: "codebase-locator",
+	task: "Find TODO comments",
+	maxOutput: { lines: 1000 },
+}
 { agent: "codebase-locator", task: "Investigate caching", output: false }
-{ agent: "codebase-locator", task: "Write a full report", output: "reports/audit.md", outputMode: "file-only" }
-{ agent: "codebase-locator", task: "Review the design", cwd: "packages/api", reads: ["docs/design.md", "../shared.md"] }
+{
+	agent: "codebase-locator",
+	task: "Write a full report",
+	output: "reports/audit.md",
+	outputMode: "file-only",
+}
+{
+	agent: "codebase-locator",
+	task: "Review the design",
+	cwd: "packages/api",
+	reads: ["docs/design.md", "../shared.md"],
+}
 
 // Forked context and isolated progress tracking
 { agent: "worker", task: "Continue this thread", context: "fork" }
 { agent: "worker", task: "Implement the approved fix", progress: true }
 
 // Parallel tasks
-{ tasks: [{ agent: "codebase-locator", task: "Map auth" }, { agent: "codebase-analyzer", task: "Trace refresh" }] }
+{
+	tasks: [
+		{ agent: "codebase-locator", task: "Map auth" },
+		{ agent: "codebase-analyzer", task: "Trace refresh" },
+	],
+}
 { tasks: [{ agent: "codebase-locator", task: "Audit endpoints", count: 3 }] }
-{ tasks: [{ agent: "codebase-locator", task: "Audit frontend" }, { agent: "codebase-analyzer", task: "Audit backend" }], context: "fork" }
+{
+	tasks: [
+		{ agent: "codebase-locator", task: "Audit frontend" },
+		{ agent: "codebase-analyzer", task: "Audit backend" },
+	],
+	context: "fork",
+}
 
 // Temporary git worktree isolation (parallel tasks only)
 { tasks: [
@@ -390,7 +436,11 @@ Agent definitions are loaded on demand through management actions:
   progress: true
 }}
 
-{ action: "update", agent: "code-analysis.api-auditor", config: { model: "openai/gpt-5-mini" } }
+{
+	action: "update",
+	agent: "code-analysis.api-auditor",
+	config: { model: "openai/gpt-5-mini" },
+}
 { action: "delete", agent: "code-analysis.api-auditor" }
 ```
 
@@ -443,7 +493,11 @@ subagent({ action: "status" })
 subagent({ action: "status", id: "RUN_ID" })
 subagent({ action: "pause", id: "CHILD_ID" })
 subagent({ action: "pause", all: true })
-subagent({ action: "resume", id: "CHILD_ID", message: "Focus on the failing test." })
+subagent({
+	action: "resume",
+	id: "CHILD_ID",
+	message: "Focus on the failing test.",
+})
 subagent({ action: "quit", id: "CHILD_ID" })
 subagent({ action: "quit", all: true })
 ```
@@ -588,7 +642,7 @@ Configure a setup script that runs once per newly created temporary worktree (de
 }
 ```
 
-Paths must be absolute, `~/...`, or repository-relative (bare command names are rejected). stdin receives a JSON object containing `repoRoot`, `worktreePath`, `agentCwd`, `branch`, `index`, `runId`, and `baseCommit`. stdout must be a single JSON object, for example:
+Paths must be absolute, `~/...`, or repository-relative (bare command names are rejected). stdin receives a JSON object containing `version` (`1`), `repoRoot`, `worktreePath`, `agentCwd`, `branch`, `index`, `runId`, `baseCommit`, and `agent`. stdout must be a single JSON object, for example:
 
 ```json
 { "syntheticPaths": [".venv", ".env.local"] }
@@ -610,7 +664,7 @@ Debug artifacts are written under `{parent-session-dir}/subagent-artifacts/` (or
 
 Metadata records timing, usage, status, termination cause, final model, attempted models, and fallback outcomes.
 
-Fresh child sessions stored in the parent's database are hidden from `/resume` and `history://sessions`; forked child sessions branch from the parent's current leaf and stay visible. Completions post an unshaded notice line with an outcome glyph and task title, followed by the first result line. Press `Ctrl+O` to expand the full retained result (up to 8,000 characters), or open `/tasks`.
+Both fresh and forked child sessions stored in the parent's database are marked internal and omitted from `/resume` and `history://sessions` (you can still read a child session directly by ID through `history://sessions/<sessionId>`). Forked child sessions branch from the parent's current leaf and share parent history in SQLite and PostgreSQL storage. Completions post an unshaded notice line with an outcome glyph and task title, followed by the first result line. Press `Ctrl+O` to expand the full retained result (up to 8,000 characters), or open `/tasks`.
 
 Subagents report live progress for single and parallel runs, including current tool, recent output, token counts, duration, and artifact paths. File-based tracking (`progress: true`, creating a run-scoped `progress.md` under isolated artifact storage) and returned runtime telemetry (`includeProgress: true`) are independent.
 
@@ -637,10 +691,10 @@ Migrate deprecated `thinking` frontmatter by folding the effort into the model s
 Use these checks to diagnose common launch, model, and worktree issues:
 
 - **`context: "fork"` fails immediately:** Forked subagents require a persisted parent session. Remove `--no-session` or pass `context: "fresh"`.
-- **`worktree: true` is ignored or rejected:** Temporary worktrees apply to parallel `tasks` (or coalesced bursts) in a clean Git repository. For a single isolated agent, pass `worktree: { branch: "BRANCH_NAME" }`.
+- **`worktree: true` is ignored or rejected:** Temporary worktrees apply to parallel `tasks` (or coalesced bursts) in a clean Git repository. For a single isolated agent, pass `worktree: { branch: "<branch>" }`.
 - **Launch fails with `Unknown model "<model>"`:** Inspect available models with `subagent({ action: "models" })` and pass an exact returned `fullId` (plus a valid `:effort` suffix if needed).
 - **Child fails to start with `SessionStartTimeoutError`:** Check the reported `phase` (`admission`, `setup`, `dispatch`, or `event-loop`) and raise `sessionStartTimeoutMs` in `~/.atomic/agent/extensions/subagent/config.json` if startup work legitimately takes longer than 5 minutes.
-- **Child shows `awaiting resume` after a pause or stop:** Continue it with `subagent({ action: "resume", id: "CHILD_ID" })`, or configure `resumeInFlight` (`"ask"` or `"auto"`) to recover paused and quit children on startup.
+- **Child shows `awaiting resume` after a pause or stop:** Continue it with `subagent({ action: "resume", id: "<child-id>" })`, or configure `resumeInFlight` (`"ask"` or `"auto"`) to recover paused and quit children on startup.
 
 ## License
 

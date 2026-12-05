@@ -333,7 +333,7 @@ If you installed Atomic with npm, pnpm, or Bun, [switch to the native installer]
 
    - `API_KEY`: Your OpenRouter API key.
 
-   Atomic stores provider credentials in `~/.atomic/agent/auth.json` and creates the file with owner-only permissions where the platform supports them. Confirm that your credentials work by running `atomic auth check`.
+   Atomic stores provider credentials in `~/.atomic/agent/auth.json` and creates the file with owner-only permissions where the platform supports them. Confirm that your credentials work by running `atomic auth check --provider openrouter`.
 
 3. Type a prompt in the editor and press **Enter**. To try parallel work, ask Atomic to delegate a review and report what each child found.
 
@@ -827,7 +827,7 @@ The documentation source lives in [`packages/coding-agent/docs`](./packages/codi
 
 ## FAQ
 
-Answers to common questions about Atomic's runtime model, scope, and artifacts:
+Answers to common questions about Atomic's runtime model, scope, and artifacts.
 
 ### Is Atomic another coding agent?
 

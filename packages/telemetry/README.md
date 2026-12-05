@@ -23,6 +23,8 @@
 
 ## Before you begin
 
+Before you start, confirm you have the following:
+
 - Node.js 24.20.0 or later
 
 ## Install
@@ -47,9 +49,14 @@ import {
 } from "@bastani/atomic-telemetry";
 import { renderTrace } from "@bastani/atomic-telemetry/render";
 
-const accounts = new Map<string, { id: string; plan: string }>([["acct-1", { id: "acct-1", plan: "pro" }]]);
+const accounts = new Map<string, { id: string; plan: string }>([
+	["acct-1", { id: "acct-1", plan: "pro" }],
+]);
 
-async function loadAccount(accountId: string, telemetry: TelemetryContext = NOOP_TELEMETRY_CONTEXT) {
+async function loadAccount(
+	accountId: string,
+	telemetry: TelemetryContext = NOOP_TELEMETRY_CONTEXT,
+) {
 	return telemetry.startSpan(
 		{
 			name: "example.account.load",
