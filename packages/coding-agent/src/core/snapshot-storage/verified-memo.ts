@@ -114,6 +114,8 @@ export class SnapshotVerifiedMemo {
 		if (memoDir === undefined) return false;
 		const path = join(memoDir, memoFileName(this.location, key));
 		try {
+			// A link or other non-regular entry is never read: only a record this memo wrote can skip verification.
+			if (!(await lstat(path)).isFile()) return false;
 			const raw = await readFile(path, "utf8");
 			const parsed = JSON.parse(raw) as Partial<VerifiedMemoRecord>;
 			if (

@@ -656,6 +656,19 @@ describe("snapshot read-through cache keys and per-location namespaces", () => {
 		},
 	);
 
+	it.skipIf(process.platform === "win32")("never trusts a verified-object memo file that is a link", async () => {
+		const cacheDir = join(tempDir, "memo-cache");
+		const sha = "c".repeat(64);
+		await new SnapshotVerifiedMemo("location-1", cacheDir).record("data/one", sha, 1, '"etag-1"');
+		const [memoFile] = await listFilesRecursive(join(cacheDir, "verified-memo"));
+		assert.ok(memoFile !== undefined);
+		const elsewhere = join(tempDir, "forged-record.json");
+		await writeFile(elsewhere, await readFile(memoFile));
+		await rm(memoFile);
+		await symlink(elsewhere, memoFile, "file");
+		assert.equal(await new SnapshotVerifiedMemo("location-1", cacheDir).has("data/one", sha, 1, '"etag-1"'), false);
+	});
+
 	it("lets a probe waiting behind another probe of the same storage cancel on its own", async () => {
 		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
 		let release: () => void = () => {};
