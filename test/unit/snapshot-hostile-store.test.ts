@@ -474,14 +474,27 @@ describe("claimed sizes on a fresh machine", () => {
 		assert.equal(existsSync(join(c.b, "mnt")), false, "the worktree was mounted");
 	});
 
-	test("a manifest claiming an image larger than snapshots.imageSizeBytes is refused before an image is created", async () => {
+	test("a manifest whose image size differs from its base's is refused as corrupt before an image is created", async () => {
 		const c = new HostileCase({ warmCache: true });
 		c.gen2.imageBytes = 64 * 1024 * MIB;
 		c.commit();
 		const { value, error } = await outcomeOf(runOperation(c, "restore"));
 		assert.ok(error instanceof SnapshotError, `restore returned ${value?.status}`);
-		assert.match(error.message, /imageSizeBytes|too large|corrupt/iu);
+		assertCorruptNamingRecord(error, "image size differs from the base");
 		assert.equal(existsSync(join(c.b, "mnt")), false, "the worktree was mounted");
+		assert.deepEqual(imageFiles(join(c.b, "images")), [], "an image was created");
+	});
+
+	test("a manifest claiming more than 1 TiB is refused as corrupt even when its base agrees", async () => {
+		const c = new HostileCase({ warmCache: true });
+		c.gen2.imageBytes = 2 ** 40 + BLOCK;
+		c.gen2.base.imageBytes = 2 ** 40 + BLOCK;
+		c.commit();
+		const { value, error } = await outcomeOf(runOperation(c, "restore"));
+		assert.ok(error instanceof SnapshotError, `restore returned ${value?.status}`);
+		assertCorruptNamingRecord(error, "image over 1 TiB");
+		assert.equal(existsSync(join(c.b, "mnt")), false, "the worktree was mounted");
+		assert.deepEqual(imageFiles(join(c.b, "images")), [], "an image was created");
 	});
 
 	test("a base object declaring a huge image fails fast on a cold cache", async () => {
@@ -533,7 +546,7 @@ describe("claimed sizes on a fresh machine", () => {
 		"restoring large chunks never holds a whole chunk in memory",
 		async () => {
 			const c = new HostileCase({ warmCache: true });
-			const chunkSize = 64 * MIB;
+			const chunkSize = IMAGE / 2;
 			const zeros = zstdCompressSync(Buffer.alloc(chunkSize, 0));
 			const object = c.putData(zeros);
 			const zeroDigest = sha(Buffer.alloc(chunkSize, 0));
@@ -560,7 +573,7 @@ describe("claimed sizes on a fresh machine", () => {
 			c.commit();
 			const rssBefore = residentBytes("VmRSS");
 			writeFileSync("/proc/self/clear_refs", "5");
-			const { value, error } = await outcomeOf(runOperation(c, "restore", { imageSizeBytes: 2 * chunkSize }));
+			const { value, error } = await outcomeOf(runOperation(c, "restore"));
 			const growth = residentBytes("VmHWM") - rssBefore;
 			if (error !== undefined) {
 				assert.equal(unclassified(error), undefined, String(error));
@@ -575,6 +588,14 @@ describe("claimed sizes on a fresh machine", () => {
 		120_000,
 	);
 });
+
+/** Disk image files anywhere under a folder. */
+function imageFiles(dir: string): string[] {
+	if (!existsSync(dir)) return [];
+	return readdirSync(dir, { recursive: true, encoding: "utf8" }).filter((name) =>
+		/\.(img|vhdx|sparseimage)$/u.test(name),
+	);
+}
 
 /** Files kept in a cache folder, skipping hidden scratch files and folders. */
 function cachedFiles(dir: string): string[] {
