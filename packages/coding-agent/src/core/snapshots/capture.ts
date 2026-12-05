@@ -2220,6 +2220,17 @@ export async function snapshotStatus(options: SnapshotStatusOptions = {}): Promi
 	return snapshotStatusInternal(options);
 }
 
+/** `folder`, or its nearest parent that exists: the file system a folder that will be created ends up on. */
+async function nearestExistingFolder(folder: string): Promise<string> {
+	let current = resolve(folder);
+	while (!(await stat(current).catch(() => undefined))) {
+		const parent = dirname(current);
+		if (parent === current) break;
+		current = parent;
+	}
+	return current;
+}
+
 export async function snapshotStatusInternal(
 	options: InternalSnapshotStatusOptions = {},
 ): Promise<SnapshotStatusReport> {
@@ -2272,8 +2283,7 @@ export async function snapshotStatusInternal(
 	let availableEngine: BlockdiffActiveEngine | undefined;
 	let fsType: string | undefined;
 	try {
-		const probeDir = (await stat(config.imageDir).catch(() => undefined)) ? config.imageDir : cwd;
-		const probed = await loadNativeBlockdiff().blockdiffProbe(probeDir);
+		const probed = await loadNativeBlockdiff().blockdiffProbe(await nearestExistingFolder(config.imageDir));
 		availableEngine = probed.recommendedEngine;
 		fsType = probed.fsType;
 	} catch {

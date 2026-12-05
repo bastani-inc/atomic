@@ -40,6 +40,7 @@ import {
 	snapshotHeadInternal,
 	snapshotStatusInternal,
 } from "../core/snapshots/index.js";
+import type { SnapshotStatusReport } from "../core/snapshots/types.js";
 import { projectTrust } from "../core/storage/storage-status.js";
 
 const HELP = `Usage:
@@ -131,6 +132,55 @@ function errorPayload(error: unknown): { readonly code: string; readonly message
 			isSnapshotError(error) || isSnapshotConfigError(error) || isSnapshotStoreError(error) ? error.code : "error",
 		message: error instanceof Error ? error.message : String(error),
 	};
+}
+
+/** Every key `atomic snapshots status --json` prints, so a missing value is an explicit `null`, never a missing key. */
+const STATUS_JSON_KEYS = [
+	"enabled",
+	"active",
+	"source",
+	"configError",
+	"storage",
+	"storageType",
+	"storageSource",
+	"baseStorage",
+	"baseStorageType",
+	"baseStorageSource",
+	"chain",
+	"chainSource",
+	"engine",
+	"engineSource",
+	"availableEngine",
+	"fsType",
+	"imageFormat",
+	"imageSizeBytes",
+	"imageSizeBytesSource",
+	"maxDiffBytes",
+	"maxDiffBytesSource",
+	"chunkSizeBytes",
+	"chunkSizeBytesSource",
+	"compression",
+	"compressionSource",
+	"keepGenerations",
+	"keepGenerationsSource",
+	"baseCacheDir",
+	"imageDir",
+	"mountHelper",
+	"turnEndSupported",
+	"turnEndNote",
+	"behind",
+	"removedSettings",
+	"credential",
+	"last",
+] as const satisfies readonly (keyof SnapshotStatusReport)[];
+
+function statusJson(
+	status: SnapshotStatusReport,
+	extra: Readonly<Record<"worktree" | "cache" | "check" | "checkError", unknown>>,
+): Record<string, unknown> {
+	const json: Record<string, unknown> = {};
+	for (const key of STATUS_JSON_KEYS) json[key] = status[key] ?? null;
+	return { ...json, ...extra };
 }
 
 /** Subcommands that act on one worktree and take `--worktree <dir>` in place of the current directory. */
@@ -306,17 +356,14 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 		if (asJson) {
 			out(
 				JSON.stringify(
-					{
-						...liveStatus,
+					statusJson(liveStatus, {
 						worktree: isWorktree,
-						...(cacheStats !== undefined
-							? { cache: cacheStats }
-							: config?.cacheDir !== undefined
-								? { cache: { dir: config.cacheDir, maxBytes: config.cacheMaxBytes } }
-								: {}),
-						...(probe !== undefined ? { check: probe } : {}),
-						...(checkError !== undefined ? { checkError } : {}),
-					},
+						cache:
+							cacheStats ??
+							(config?.cacheDir !== undefined ? { dir: config.cacheDir, maxBytes: config.cacheMaxBytes } : null),
+						check: probe ?? null,
+						checkError: checkError ?? null,
+					}),
 					null,
 					2,
 				),
@@ -950,6 +997,10 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
 			},
 		});
+		if (!report.saved && !report.chain) {
+			out(asJson ? "null" : "No snapshot chain for this worktree yet.");
+			return 0;
+		}
 		if (asJson) {
 			out(JSON.stringify(report, null, 2));
 		} else if (report.saved) {
@@ -958,7 +1009,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			);
 		} else {
 			out(
-				`head: unsaved (${report.chain ? `chain ${report.chain}` : "no chain yet"}${report.head ? `, store head gen ${report.head.generation}` : ""}${report.error ? `, error: ${report.error.message}` : ""})`,
+				`head: unsaved (chain ${report.chain}${report.head ? `, store head gen ${report.head.generation}` : ""}${report.error ? `, error: ${report.error.message}` : ""})`,
 			);
 		}
 		return report.saved ? 0 : 1;

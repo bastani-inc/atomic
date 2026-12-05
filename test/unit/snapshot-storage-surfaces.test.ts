@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -410,5 +410,124 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		assert.ok(persisted?.success && persisted.command === "set_snapshots");
 		assert.equal(settingsManager.getGlobalSettings().snapshots?.enabled, true);
 		assert.equal(settingsManager.getGlobalSettings().snapshots?.storage, "az://myacct/mycontainer/doc1");
+	});
+
+	describe("atomic snapshots CLI: what a person sees", () => {
+		const run = async (args: string[], env: NodeJS.ProcessEnv = {}, cwd = tempDir) => {
+			const stdout: string[] = [];
+			const stderr: string[] = [];
+			const code = await runSnapshotsCommand(args, {
+				cwd,
+				agentDir: join(tempDir, "agent"),
+				env,
+				stdout: (line) => stdout.push(line),
+				stderr: (line) => stderr.push(line),
+			});
+			return { code, stdout: stdout.join("\n"), stderr: stderr.join("\n") };
+		};
+
+		it("status --json prints the same keys whatever is configured, with null for what is missing", async () => {
+			const off = JSON.parse((await run(["status", "--json"])).stdout) as Record<string, unknown>;
+			const on = JSON.parse(
+				(
+					await run(["status", "--json"], {
+						ATOMIC_SNAPSHOTS: "1",
+						ATOMIC_SNAPSHOTS_STORAGE: pathToFileURL(tempDir).href,
+					})
+				).stdout,
+			) as Record<string, unknown>;
+			assert.deepEqual(Object.keys(on).sort(), Object.keys(off).sort());
+			assert.equal(off.storage, null);
+			assert.equal(off.configError, null);
+			assert.equal(off.last, null);
+			assert.equal(off.worktree, false);
+			assert.equal(on.active, true);
+			assert.equal(on.storageType, "local");
+		});
+
+		it("a storage URL that is not valid is reported as requested on, storage invalid, nothing saved, with the reason", async () => {
+			const env = { ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_STORAGE: "postgres://db.example/snapshots" };
+			const text = await run(["status"], env);
+			assert.equal(text.code, 0);
+			assert.match(
+				text.stdout,
+				/^Requested: on \(environment variable\) · Storage: invalid \(bad-storage-url\) · Snapshots: off, nothing is being saved$/m,
+			);
+			assert.match(text.stdout, /bad-storage-url/);
+			const json = JSON.parse((await run(["status", "--json"], env)).stdout) as Record<string, unknown>;
+			assert.equal(json.enabled, true);
+			assert.equal(json.active, false);
+			assert.equal(json.source, "env");
+			assert.equal((json.configError as { code: string }).code, "bad-storage-url");
+			assert.equal((await run(["status", "--check"], env)).code, 1);
+		});
+
+		it("head without a chain says so plainly and prints null as JSON", async () => {
+			const text = await run(["head"]);
+			assert.equal(text.code, 0);
+			assert.equal(text.stdout, "No snapshot chain for this worktree yet.");
+			const json = await run(["head", "--json"]);
+			assert.equal(json.code, 0);
+			assert.equal(json.stdout, "null");
+		});
+
+		it("usage mistakes print one line pointing at --help and exit 2; removed aliases are unknown options", async () => {
+			for (const [args, message] of [
+				[["head", "--chain"], 'Error: --chain requires a value. Run "atomic snapshots --help" for usage.'],
+				[
+					["rollback", "--generation", "-1"],
+					'Error: Invalid --generation value "-1": expected a positive integer. Run "atomic snapshots --help" for usage.',
+				],
+				[
+					["save", "--session", "x"],
+					'Error: Unknown option for "atomic snapshots save": --session. Run "atomic snapshots --help" for usage.',
+				],
+				[
+					["rollback", "--to", "1"],
+					'Error: Unknown option for "atomic snapshots rollback": --to. Run "atomic snapshots --help" for usage.',
+				],
+				[["state"], 'Error: Unknown snapshots subcommand "state". Run "atomic snapshots --help" for usage.'],
+				[
+					["fork", "--from-chain", "a", "--from-credential-file", "c.json"],
+					'Error: --from-credential-file needs --from-storage <url>. Run "atomic snapshots --help" for usage.',
+				],
+			] as const) {
+				const result = await run([...args]);
+				assert.equal(result.code, 2, args.join(" "));
+				assert.equal(result.stderr, message);
+				assert.equal(result.stdout, "");
+			}
+			for (const args of [
+				["init", "--help"],
+				["base", "create", "--help"],
+				["base", "verify", "--help"],
+			]) {
+				const result = await run(args);
+				assert.equal(result.code, 0, args.join(" "));
+				assert.match(result.stdout, /^Usage:/);
+			}
+		});
+
+		it("project settings are only written in a trusted project", async () => {
+			const project = join(tempDir, "untrusted");
+			await mkdir(join(project, ".atomic"), { recursive: true });
+			await writeFile(join(project, ".atomic", "settings.json"), "{}\n");
+			const result = await run(["off", "--project"], {}, project);
+			assert.equal(result.code, 1);
+			assert.match(
+				result.stderr,
+				/^Error: This project is not trusted, so Atomic won't change its \.atomic\/settings\.json\./,
+			);
+		});
+
+		it("--worktree points status at another folder without changing directory", async () => {
+			const elsewhere = join(tempDir, "elsewhere");
+			const json = JSON.parse((await run(["status", "--json", "--worktree", elsewhere])).stdout) as Record<
+				string,
+				unknown
+			>;
+			assert.equal(json.enabled, false);
+			assert.equal((await run(["status", "--worktree"])).code, 2);
+		});
 	});
 });

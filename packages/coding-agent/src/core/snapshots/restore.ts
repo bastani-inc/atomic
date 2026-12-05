@@ -215,7 +215,7 @@ async function restoreSnapshotAttempt(
 		return {
 			status: "conversation-only",
 			why: "no-storage",
-			message: `${err.message} The conversation continues without restoring files.`,
+			message: `The conversation continues without restoring files. ${err.message}`,
 			error: err,
 		};
 	}

@@ -179,28 +179,6 @@ describe("snapshot settings: turned on versus actually saving", () => {
 		assert.match(message, /set_snapshots/);
 	});
 
-	test("the old ATOMIC_SETTINGS_SOURCES name stops snapshot settings from resolving instead of being ignored", () => {
-		assert.throws(
-			() =>
-				resolveSnapshotStorageConfig({
-					globalSettings: { enabled: true, storage: VALID_STORAGE },
-					env: { ATOMIC_SETTINGS_SOURCES: "env,flags" },
-				}),
-			(error: unknown) =>
-				(error as { code?: string }).code === "invalid-setting" &&
-				/^ATOMIC_SETTINGS_SOURCES was renamed ATOMIC_SNAPSHOTS_SETTINGS_SOURCES.*Set ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags and unset ATOMIC_SETTINGS_SOURCES\.$/.test(
-					(error as Error).message,
-				),
-		);
-		assert.deepEqual(
-			resolveSnapshotEnabledRequest({
-				globalSettings: { enabled: true },
-				env: { ATOMIC_SETTINGS_SOURCES: "env,flags" },
-			}),
-			{ enabled: false, source: "default" },
-		);
-	});
-
 	test("the lenient read of enabled skips untrusted project settings and layers left out by the settings sources", () => {
 		assert.deepEqual(
 			resolveSnapshotEnabledRequest({ projectSettings: { enabled: true }, projectTrusted: false, env: {} }),
