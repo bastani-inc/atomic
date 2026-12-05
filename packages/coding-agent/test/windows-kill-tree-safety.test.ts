@@ -204,7 +204,7 @@ const { nativeProcessCreationTime, processStartToken } = await import("../src/co
 const { getPowerShellConfig } = await import("../src/utils/shell.js");
 const { resolveGit } = await import("../src/utils/tools-manager.ts");
 const { runWorkspaceProcess } = await import("../src/core/workspace/process.ts");
-const { runGit, setWorktreeSnapshotGit } = await import("../src/core/worktree-snapshot/git.ts");
+const { runGit, setWorktreeSnapshotGit } = await import("../src/core/resume/git.ts");
 const { renameWithRetry } = await import("../src/core/rename-retry.ts");
 
 const realPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;

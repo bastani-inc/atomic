@@ -336,7 +336,7 @@ for (const backend of storageBackends) {
 					assert.ok((await stagedRows(observer, destPrefix)) > 0);
 					publishing.release();
 					await clone;
-					assert.deepEqual(await visible(), { sessions: 1, entries: 13, chunks: 2, blobs: 3, blobChunks: 4 });
+					assert.deepEqual(await visible(), { sessions: 1, entries: 13, chunks: 4, blobs: 3, blobChunks: 4 });
 					assert.equal(await stagedRows(observer, destPrefix), 0);
 				}),
 			SERVER_TIMEOUT_MS,

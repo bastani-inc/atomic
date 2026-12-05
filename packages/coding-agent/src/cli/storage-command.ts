@@ -58,6 +58,8 @@ import { importStorage, sessionsTransferDirectory } from "../core/storage-transf
 export { LIBSQL_ADAPTER_PACKAGE } from "../core/storage/libsql-removed.js";
 export { STORAGE_TOKEN_FILE };
 
+const INDEX_BUILD_TIMEOUT_MS = 6 * 60 * 60 * 1000;
+
 const JOIN_USAGE = `${APP_NAME} storage join <url> [--token-file <path> | --password-file <path> | --auth azure|aws|gcp]
                             [--prefix <prefix>]`;
 
@@ -629,6 +631,17 @@ async function migrate(
 		}
 	} finally {
 		await opened.close();
+	}
+	const building = await openAdapterSelectionDatabase(
+		{ ...selection, options: { ...selection.options, statementTimeoutMs: INDEX_BUILD_TIMEOUT_MS } },
+		{ agentDir, domain: "sessions" },
+	);
+	try {
+		const { buildHotSessionLinksIndex } = await import("../core/storage/session/entry-links.js");
+		if ((await buildHotSessionLinksIndex(building, selection.prefix)) === "built")
+			log("Rebuilt the session entry-links index without stopping writes to it.");
+	} finally {
+		await building.close();
 	}
 	// Opening the sessions also switches them to shared-history forks once no older Atomic runs a session there (#6560),
 	// judging those sessions' markers as a running session does.

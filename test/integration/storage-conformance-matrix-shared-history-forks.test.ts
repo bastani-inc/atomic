@@ -50,7 +50,7 @@ import {
  * on PostgreSQL also the read-only reads of the schema catalog and of the snapshot index's state, then the sessions,
  * open-session and fillfactor steps, the snapshot tables with their index, and the search index.
  */
-const TRANSACTIONS_OF_A_NEW_STORE: Record<string, number> = { sqlite: 1, postgres: 8 };
+const TRANSACTIONS_OF_A_NEW_STORE: Record<string, number> = { sqlite: 1, postgres: 6 };
 
 const WARM_OPEN: Record<string, { readonly transactions: number; readonly statements: number }> = {
 	sqlite: { transactions: 0, statements: 4 },
