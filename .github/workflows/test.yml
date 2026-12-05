@@ -1245,9 +1245,9 @@ jobs:
       - name: Build @bastani/atomic package
         working-directory: packages/coding-agent
         run: npm run build
-      - name: Node, CLI and disk-image snapshot tests on loopback XFS
+      - name: Node, CLI, quick-copy and disk-image snapshot tests on loopback XFS
         run: |
-          npm run test:unit -- test/unit/blockdiff-native.test.ts test/unit/worktree-snapshots-blockdiff.test.ts
+          npm run test:unit -- test/unit/blockdiff-native.test.ts test/unit/snapshot-quiesce-freeze.test.ts test/unit/worktree-snapshots-blockdiff.test.ts
           npx --workspace=@bastani/atomic vitest --run test/blockdiff-command.test.ts
       - name: Unmount loopback XFS
         if: always()
