@@ -4,49 +4,66 @@ sidebarTitle: "RPC client examples"
 description: "Connect to Atomic RPC mode using the typed RpcClient in TypeScript or a standalone Node.js script."
 ---
 
-## Typed TypeScript client (`RpcClient`)
+This guide is for JavaScript and TypeScript developers driving an `atomic --mode rpc` subprocess. By the end of this page, you can launch Atomic through `@bastani/atomic`'s typed `RpcClient`, wait reliably for turns to settle, answer extension UI requests, catch rehydrated typed errors, or write a dependency-free Node.js client with strict JSONL framing.
 
-Install `@bastani/atomic` and use `RpcClient` to spawn Atomic in a child process, send typed commands, stream events, and answer extension UI requests.
+For startup flags, concurrency lanes, framing rules, and a Python client, see [Drive Atomic over RPC](/rpc). If you prefer to run sessions in-process without a child process, see [Use the TypeScript SDK](/sdk).
+
+## Before you begin
+
+Before you run these examples, confirm that you have:
+
+- Node.js 24.20 or newer (`node --version`).
+- A provider credential configured in your environment or saved with `atomic auth login`.
+- For the `RpcClient` examples, `@bastani/atomic` installed (`npm install @bastani/atomic`).
+- For the standalone Node.js script, the `atomic` CLI available on `PATH`.
+
+## Use the typed TypeScript client (`RpcClient`)
+
+`RpcClient` spawns Atomic in a child process, sends typed commands, streams events, rehydrates structured error responses, and routes extension UI requests.
 
 <Warning>
-By default, `RpcClient` launches `bun dist/cli.js`, which fails under Node.js or npm installs. Always pass `runtimeExecutable: process.execPath` with `cliPath: fileURLToPath(import.meta.resolve("@bastani/atomic/rpc-entry"))` for Node.js apps, or `runtimeExecutable: "atomic"` with `cliPath: ""` to drive an installed `atomic` binary on `PATH`.
+By default, `RpcClient` launches `bun dist/cli.js`, which fails under Node.js or npm installs. Always pass `runtimeExecutable: process.execPath` with `cliPath: fileURLToPath(import.meta.resolve("@bastani/atomic/rpc-entry"))` in Node.js apps, or `runtimeExecutable: "atomic"` with `cliPath: ""` to drive an installed `atomic` binary on `PATH`.
 </Warning>
 
-**About `@bastani/atomic/rpc-entry`:** This dedicated RPC entry script sets `process.title = "atomic-rpc"`, suppresses Node runtime warnings so stderr stays clean, and injects `--mode rpc` before any `--` terminator so caller `--mode` flags cannot accidentally switch away from RPC mode.
+`@bastani/atomic/rpc-entry` is a dedicated RPC entry script that sets `process.title = "atomic-rpc"`, suppresses Node.js runtime warnings so stderr stays clean, and inserts `--mode rpc` before any `--` terminator so caller `--mode` flags can't switch away from RPC mode.
 
-### `RpcClientOptions`
+### Configure `RpcClientOptions`
+
+The following table lists the options accepted by `new RpcClient(options?)`:
 
 | Option | Default | Description |
 | --- | --- | --- |
 | `cliPath` | `"dist/cli.js"` | Path to the Atomic CLI entry script (pass `""` when `runtimeExecutable` is `"atomic"`). |
 | `cwd` | `process.cwd()` | Working directory for the child process. |
 | `env` | `undefined` | Extra environment variables merged into the child process environment. |
-| `provider` | `undefined` | Passed as `--provider <provider>`. |
+| `provider` | `undefined` | Passed as `--provider <provider>` (requires `model`). |
 | `model` | `undefined` | Passed as `--model <model>`. |
 | `args` | `[]` | Additional CLI flags forwarded to Atomic (for example `["--no-session"]`). |
 | `runtimeExecutable` | `"bun"` | Executable used to spawn the child process. |
 | `runtimeArgs` | `[]` | Arguments passed to `runtimeExecutable` before `cliPath`. |
 | `requestTimeoutMs` | `30000` | Timeout in milliseconds for short metadata and control commands. |
 
-**Request timeout exemptions:** `requestTimeoutMs` (default `30_000` ms) applies only to short metadata and control requests such as `get_state`, `get_available_models`, `set_model`, `get_entries`, and `list_sessions`. Long-lived or interaction-gated commands (`prompt`, `steer`, `follow_up`, `resume_queued_messages`, `bash`, `user_bash`, `compact`, `login_provider`, `fork`, `clone`, `switch_session`, `new_session`, `import_session`, `navigate_tree`, `invoke_shortcut`, `start_pending_recovery`) and cooperative cancellation commands (`abort`, `abort_bash`, `abort_compaction`, `abort_branch_summary`, `abort_retry`, `cancel_login_provider`) are exempt and never time out on the client timer. If the child exits or the transport breaks, pending requests reject immediately.
+Keep these timing rules in mind:
 
-**Startup and shutdown lifecycle:** In standalone mode, `client.start()` waits a fixed 100 ms after spawning the subprocess. `client.stop()` terminates the subprocess with `SIGTERM` and a **250 ms** grace period before escalating to `SIGKILL` (on Windows, `SIGTERM` terminates immediately). Wait for `agent_settled` and any pending writes before calling `stop()`.
+- **Request timeout exemptions:** `requestTimeoutMs` (default `30_000` ms) applies only to short metadata and control requests such as `get_state`, `get_available_models`, `set_model`, `get_entries`, and `list_sessions`. Long-lived or interaction-gated commands (`prompt`, `steer`, `follow_up`, `resume_queued_messages`, `bash`, `user_bash`, `compact`, `login_provider`, `fork`, `clone`, `switch_session`, `new_session`, `import_session`, `navigate_tree`, `invoke_shortcut`, `start_pending_recovery`, `start_pending_recovery_restore`) and cooperative cancellation commands (`abort`, `abort_bash`, `abort_compaction`, `abort_branch_summary`, `abort_retry`, `cancel_login_provider`) are exempt and never time out on the client timer. If the child exits or the transport breaks, pending requests reject immediately.
+- **Startup and shutdown lifecycle:** In standalone mode, `client.start()` waits 100 ms after spawning the subprocess. `client.stop()` terminates the subprocess with `SIGTERM` and a 250 ms grace period before escalating to `SIGKILL` (on Windows, `SIGTERM` terminates immediately). Wait for `agent_settled` and any pending writes before calling `stop()`.
 
-### Prompting and waiting for turns to settle
+### Send a prompt and wait for it to settle
 
 <Warning>
-**`promptAndWait()`, `waitForIdle()`, and `collectEvents()` stop on the first `agent_end`, not `agent_settled`:**
-1. They resolve as soon as the first low-level `agent_end` event arrives — **before** automatic retries (`retryPending: true`), post-compaction continuations, or queued turns complete.
-2. `promptAndWait()` does **not** inspect the `prompt` response's `disposition`. If an extension command or input hook returns `"handled"`, no turn starts and `promptAndWait()` hangs until its 60-second timeout fires.
-
-For reliable turn completion in production clients, call `client.prompt()`, return early when `disposition === "handled"`, and wait for `event.type === "agent_settled"`.
+`promptAndWait()`, `waitForIdle()`, and `collectEvents()` stop on the first `agent_end` instead of `agent_settled`. They resolve before automatic retries (`retryPending: true`), post-compaction continuations, or queued turns finish. In addition, `promptAndWait()` doesn't check `disposition`, so if an extension command returns `"handled"`, no turn starts and `promptAndWait()` hangs until its 60-second timeout fires. For production clients, call `client.prompt()`, return early when `disposition === "handled"`, and wait for `event.type === "agent_settled"`.
 </Warning>
+
+The following example runs one prompt, streams text deltas, handles `"handled"` dispositions, waits for `agent_settled`, and stops the child in `finally`:
 
 ```typescript
 import { fileURLToPath } from "node:url";
 import { RpcClient, type RpcEvent } from "@bastani/atomic";
 
-async function runPromptUntilSettled(client: RpcClient, message: string): Promise<RpcEvent[]> {
+async function runPromptUntilSettled(
+  client: RpcClient,
+  message: string,
+): Promise<RpcEvent[]> {
   const events: RpcEvent[] = [];
   let resolveSettled!: () => void;
   const settled = new Promise<void>((resolve) => {
@@ -55,7 +72,10 @@ async function runPromptUntilSettled(client: RpcClient, message: string): Promis
 
   const unsubscribe = client.onEvent((event) => {
     events.push(event);
-    if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+    if (
+      event.type === "message_update" &&
+      event.assistantMessageEvent.type === "text_delta"
+    ) {
       process.stdout.write(event.assistantMessageEvent.delta);
     }
     if (event.type === "agent_settled") resolveSettled();
@@ -87,23 +107,23 @@ try {
 }
 ```
 
-### Sending commands without a typed wrapper
+### Send commands without a typed wrapper
 
-`RpcClient` provides typed helpers for the most common commands plus several lower-level helpers:
+`RpcClient` provides typed wrappers for common commands—including `importFromJsonl()`, `reload()`, `setCompactionModel()`, `setDecisionModel()`, `listUsageAccounts()`, `getUsage()`, `getTools()`, `setDebug()`, `startPendingRecovery()`, and `startPendingRecoveryRestore()`—plus these lower-level helpers:
 
-- **`client.requestInternal<T>(command)`:** Sends any [`RpcCommand`](/rpc/protocol#commands) and unwraps its response `data`. Use this for protocol commands without a dedicated typed wrapper on `RpcClient` (`set_scoped_models`, `pause_queued_messages`, `resume_queued_messages`, `abort_compaction`, `abort_branch_summary`, `import_session`, `navigate_tree`, `set_label`, `reload`, `get_shortcuts`, `invoke_shortcut`, `stop_all_background`, and OAuth `login_provider` with `authType: "oauth"`).
-- **`client.userBashWithUpdates(command, onUpdate, options?)`:** Streams correlated `stdout`/`stderr` deltas and supports `excludeFromContext` and `onRequestId` (by contrast, `client.bash(command)` does not expose `excludeFromContext`).
+- **`client.requestInternal<T>(command)`:** Sends any [`RpcCommand`](/rpc/protocol#commands) and unwraps its response `data`. Use this for commands without a dedicated typed wrapper (`set_scoped_models`, `pause_queued_messages`, `resume_queued_messages`, `abort_compaction`, `abort_branch_summary`, `navigate_tree`, `set_label`, `get_shortcuts`, `invoke_shortcut`, `stop_all_background`, and OAuth `login_provider` with `authType: "oauth"`).
+- **`client.userBashWithUpdates(command, onUpdate, options?)`:** Streams correlated `stdout` and `stderr` deltas and supports `excludeFromContext` and `onRequestId` (by contrast, `client.bash(command)` doesn't expose `excludeFromContext`).
 - **`client.getEntries({ windowOnly: true })`:** Sends `get_context_window` instead of `get_entries`.
-- **`client.findQueuedMessages(query)`:** Checks which queued message IDs were committed to the session store after a sequence number.
+- **`client.findQueuedMessages(query)`:** Checks which queued message IDs were committed to session storage after a sequence number.
 - **`client.getStderr()`:** Returns bounded stderr text captured from the child process for diagnostics.
 
 <Warning>
-Do **not** call `client.loginProvider(provider)` in standalone RPC mode: it omits `authType` (defaulting to `"api_key"`), which requires Atomic's interactive input host and fails in standalone `atomic --mode rpc`. Save API keys with `await client.saveProviderCredential(provider, { type: "api_key", key })`, or start OAuth login with `await client.requestInternal({ type: "login_provider", provider, authType: "oauth", loginId })`.
+Don't call `client.loginProvider(provider)` in standalone RPC mode: it omits `authType` (defaulting to `"api_key"`), which requires Atomic's interactive input host and fails in standalone `atomic --mode rpc`. Save API keys with `await client.saveProviderCredential(provider, { type: "api_key", key })`, or start OAuth sign-in with `await client.requestInternal({ type: "login_provider", provider, authType: "oauth", loginId })`.
 </Warning>
 
-### Handling extension UI and questionnaires
+### Handle extension UI and questionnaires
 
-Subscribe with `onExtensionUIRequest()` and reply with `respondExtensionUI()`. Opt in to `ask_user_question` questionnaires by calling `setExtensionUiCapabilities({ questionnaire: true })` right after `start()`:
+Subscribe with `onExtensionUIRequest()` and reply with `respondExtensionUI()`. To handle `ask_user_question` questionnaires, call `setExtensionUiCapabilities({ questionnaire: true })` right after `start()`:
 
 ```typescript
 await client.start();
@@ -140,9 +160,9 @@ const unsubscribeUi = client.onExtensionUIRequest((request) => {
 
 More TypeScript examples live in the repository under [`examples/rpc-client.ts`](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/rpc-client.ts), [`examples/rpc-extension-ui.ts`](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/rpc-extension-ui.ts), and [`examples/extensions/rpc-demo.ts`](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/rpc-demo.ts).
 
-### Isolating subprocess storage
+### Isolate subprocess session storage
 
-Pass `--storage-file <path>`, `--session-store <path>`, or `ATOMIC_STORAGE` in `RpcClientOptions` to give each RPC subprocess its own session store without editing user settings (see [Selecting storage per process](/storage#selecting-storage-per-process) and [Configure session storage](/sdk/storage)):
+To give an RPC subprocess its own session storage without editing user settings, pass `--storage-file`, `--session-store`, or `ATOMIC_STORAGE` in `RpcClientOptions` (see [Selecting storage per process](/storage#selecting-storage-per-process) and [Configure session storage](/sdk/storage)):
 
 ```typescript
 import { fileURLToPath } from "node:url";
@@ -152,23 +172,36 @@ const client = new RpcClient({
   runtimeExecutable: process.execPath,
   cliPath: fileURLToPath(import.meta.resolve("@bastani/atomic/rpc-entry")),
   args: ["--session-store", "./rpc-sessions.sqlite", "--session-prefix", "job_"],
-  // Or select shared storage via env (or args: ["--storage-file", "/etc/atomic/storage.json"]):
+  // Or select shared session storage through env (or args: ["--storage-file", "/etc/atomic/storage.json"]):
   // env: { ...process.env, ATOMIC_STORAGE: JSON.stringify({ path: "./rpc-sessions.sqlite" }) },
 });
 ```
 
-Invalid storage flags or environment values fail subprocess startup with `StorageConfigError` before RPC commands are accepted.
+Invalid session storage flags or environment values fail subprocess startup with `StorageConfigError` before RPC commands are accepted.
 
-### Catching rehydrated typed errors
+### Catch rehydrated typed errors
 
-`RpcClient` automatically rehydrates structured `errorCode` responses (`"compaction_error"`, `"missing_session_cwd"`, `"debug_error"`, and `"credential_synchronization"`; see [Error handling](/rpc/protocol#error-handling)) back into their exported error classes:
+`RpcClient` automatically rehydrates structured `errorCode` responses back into their exported error classes (see [Error handling](/rpc/protocol#error-handling)):
+
+- `"compaction_error"` → `CompactionError` (`isCompactionError`)
+- `"decision_error"` → `DecisionError` (`isDecisionError`)
+- `"debug_error"` → `DebugError` (`isDebugError`)
+- `"credential_synchronization"` → `CredentialSynchronizationError`
+- `"damaged_parent_link"` → `SessionInvalidParentError`
+- `"duplicate_history_entry"` → `SessionDuplicateEntryError`
+- `"session_already_open"` → `SessionAlreadyOpenError`
+- `"missing_session_cwd"` → `MissingSessionCwdError` (`isMissingSessionCwdError`)
+
+The following example catches rehydrated errors after switching sessions and compacting:
 
 ```typescript
 import {
   CredentialSynchronizationError,
   isCompactionError,
   isDebugError,
+  isDecisionError,
   isMissingSessionCwdError,
+  SessionAlreadyOpenError,
 } from "@bastani/atomic";
 
 try {
@@ -179,7 +212,13 @@ try {
     console.log("Nothing new to compact.");
   } else if (isMissingSessionCwdError(error)) {
     await client.switchSession(savedSessionId, error.issue.fallbackCwd);
-  } else if (isDebugError(error) || error instanceof CredentialSynchronizationError) {
+  } else if (error instanceof SessionAlreadyOpenError) {
+    console.error(`Session is open in pid ${error.pid} on ${error.host}.`);
+  } else if (
+    isDecisionError(error) ||
+    isDebugError(error) ||
+    error instanceof CredentialSynchronizationError
+  ) {
     console.error(error.message);
   } else {
     throw error;
@@ -187,9 +226,9 @@ try {
 }
 ```
 
-## Standalone Node.js client
+## Write a standalone Node.js client
 
-This ESM script spawns an installed `atomic --mode rpc` binary without importing `@bastani/atomic`, parses stdout with strict LF-only JSONL framing (avoiding Node's `readline`, which splits on `U+2028` and `U+2029`), checks `disposition` on the `prompt` response, aborts on `SIGINT`, and closes stdin cleanly once `agent_settled` arrives:
+If you don't want to import `@bastani/atomic`, use the following ESM script to spawn an installed `atomic --mode rpc` binary. It parses stdout with strict LF-only JSONL framing (avoiding Node.js's `readline`, which splits on `U+2028` and `U+2029`), checks `disposition` on the `prompt` response, aborts on `SIGINT`, and closes stdin cleanly after `agent_settled` arrives:
 
 ```javascript
 import { spawn } from "node:child_process";
@@ -236,7 +275,10 @@ attachJsonlReader(agent.stdout, (line) => {
     return;
   }
 
-  if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+  if (
+    event.type === "message_update" &&
+    event.assistantMessageEvent.type === "text_delta"
+  ) {
     process.stdout.write(event.assistantMessageEvent.delta);
   }
 
@@ -246,9 +288,39 @@ attachJsonlReader(agent.stdout, (line) => {
   }
 });
 
-agent.stdin.write(JSON.stringify({ id: "p-1", type: "prompt", message: "Hello" }) + "\n");
+agent.stdin.write(
+  JSON.stringify({ id: "p-1", type: "prompt", message: "Hello" }) + "\n",
+);
 
 process.on("SIGINT", () => {
   agent.stdin.write(JSON.stringify({ type: "abort" }) + "\n");
 });
 ```
+
+## Troubleshooting
+
+Use the following table to resolve common RPC client errors:
+
+| Error or symptom | Cause | Fix |
+| --- | --- | --- |
+| `client.start()` fails with `ENOENT` for `bun` or `dist/cli.js` | `RpcClient` defaults to `runtimeExecutable: "bun"` and `cliPath: "dist/cli.js"`. | Set `runtimeExecutable: process.execPath` and `cliPath: fileURLToPath(import.meta.resolve("@bastani/atomic/rpc-entry"))`, or set `runtimeExecutable: "atomic"` and `cliPath: ""`. |
+| `promptAndWait()` hangs for 60 seconds after a slash command | The command returned `disposition: "handled"` and started no turn. | Call `client.prompt()`, return when `disposition === "handled"`, and listen for `agent_settled`. |
+| `client.loginProvider()` fails in standalone RPC mode | `loginProvider()` omits `authType` and defaults to `"api_key"`, which requires an interactive host. | Use `client.saveProviderCredential()` for API keys, or `client.requestInternal({ type: "login_provider", provider, authType: "oauth", loginId })` for OAuth. |
+| Subprocess exits immediately with `StorageConfigError` in `client.getStderr()` | Invalid `--storage`, `--storage-file`, `--session-store`, or `ATOMIC_STORAGE` configuration. | Inspect `client.getStderr()` and fix the session storage flag or environment variable. |
+
+## Next steps
+
+<Columns cols={2}>
+  <Card title="Drive Atomic over RPC" href="/rpc">
+    Startup flags, concurrency lanes, framing rules, shutdown signals, and a Python client.
+  </Card>
+  <Card title="Handle extension UI over RPC" href="/rpc/extension-ui">
+    Implement dialogs, questionnaires, widgets, and interactive OAuth prompts.
+  </Card>
+  <Card title="RPC protocol reference" href="/rpc/protocol">
+    Look up every command, streamed event, and structured error code.
+  </Card>
+  <Card title="Use the TypeScript SDK" href="/sdk">
+    Embed `AgentSession` directly in-process when you don't need subprocess isolation.
+  </Card>
+</Columns>
