@@ -8,10 +8,10 @@
  *   has no such operation instead of replacing what is there.
  */
 
-import { mkdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { createModuleRequire } from "../../utils/module-require.js";
 import type { BackingFileStatStamp } from "./image-platform.js";
+import { ensurePrivateStateFolder } from "./private-state.js";
 import { SnapshotError } from "./types.js";
 
 export interface RestoreSlotLock {
@@ -47,7 +47,7 @@ export function restoreSlotLockPath(targetImagePath: string): string {
 /** Takes the restore slot of `targetImagePath`, or refuses with `busy` while another restore holds it. */
 export async function lockRestoreSlot(targetImagePath: string): Promise<RestoreSlotLock> {
 	const lockPath = restoreSlotLockPath(targetImagePath);
-	await mkdir(dirname(lockPath), { recursive: true });
+	await ensurePrivateStateFolder(dirname(lockPath));
 	let lock: RestoreSlotLock | null;
 	try {
 		lock = await nativeRestoreSlot().tryAdvisoryLockAsync(lockPath, 0);

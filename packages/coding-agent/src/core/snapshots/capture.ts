@@ -1567,7 +1567,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		let localBasePath: string;
 		await ensurePrivateStateFolder(stateDir);
 		const tmpRoot = join(dirname(imagePath), ".atomic-save-tmp");
-		await mkdir(tmpRoot, { recursive: true });
+		await ensurePrivateStateFolder(dirname(imagePath));
+		await mkdir(tmpRoot, { recursive: true, mode: 0o700 });
 		// Reclaim any stale temporary directories, image copies and probe files left by dead crashed save processes.
 		await sweepStalePidTempEntries(tmpRoot, "save-");
 		await sweepStaleImageTempFiles([dirname(imagePath), stateDir]);
