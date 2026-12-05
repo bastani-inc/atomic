@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
+import { constants as zlibConstants, zstdCompress } from "node:zlib";
 import { afterEach, describe, test } from "vitest";
 import {
 	compressFileZstd,
@@ -11,6 +13,7 @@ import {
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 
 const MiB = 1024 * 1024;
+const zstdCompressAsync = promisify(zstdCompress);
 const tempDirs: string[] = [];
 
 afterEach(() => {
@@ -145,6 +148,41 @@ describe("zstd file compression round trip", () => {
 			for (const workers of [1, 3]) {
 				await roundTrip(dir, raw, { level, workers });
 			}
+		}
+	});
+
+	test("writes one independent frame per 8 MiB of input and nothing after the last one", async () => {
+		const dir = makeTempDir();
+		const level = { params: { [zlibConstants.ZSTD_c_compressionLevel]: 1 } };
+		const cases: ReadonlyArray<{
+			readonly name: string;
+			readonly raw: Buffer;
+			readonly segments: readonly Buffer[];
+		}> = (() => {
+			const exact = mixed(8 * MiB, 6000);
+			const twoAndABit = mixed(16 * MiB + 5, 6001);
+			return [
+				{ name: "empty", raw: Buffer.alloc(0), segments: [Buffer.alloc(0)] },
+				{ name: "exactly 8 MiB", raw: exact, segments: [exact] },
+				{
+					name: "16 MiB and 5 bytes",
+					raw: twoAndABit,
+					segments: [
+						twoAndABit.subarray(0, 8 * MiB),
+						twoAndABit.subarray(8 * MiB, 16 * MiB),
+						twoAndABit.subarray(16 * MiB),
+					],
+				},
+			];
+		})();
+		for (const { name, raw, segments } of cases) {
+			const src = join(dir, "raw.bin");
+			writeFileSync(src, raw);
+			await compressFileZstd(src, join(dir, "raw.zst"), { workers: 2 });
+			const expected = Buffer.concat(
+				await Promise.all(segments.map((segment) => zstdCompressAsync(segment, level))),
+			);
+			assert.ok(readFileSync(join(dir, "raw.zst")).equals(expected), name);
 		}
 	});
 
