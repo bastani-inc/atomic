@@ -19,7 +19,9 @@ cd PROJECT_DIR
 atomic
 ```
 
-Replace `PROJECT_DIR` with the path to your repository.
+Replace the following:
+
+- `PROJECT_DIR`: the path to your repository.
 
 ### First-time setup
 
@@ -43,7 +45,7 @@ Type any request to start working, run `/login` to connect another provider, or 
     Send a bounded prompt about a repository you know:
 
     ```text
-    List the top-level directories in this repository and say what each one holds.
+    List the top-level directories in this repository and explain what each one holds.
     ```
 
     Atomic streams its answer and calls tools such as `read`, `find`, or `bash` inline, then summarizes your checkout's directories.
@@ -71,12 +73,14 @@ Ask Atomic to split independent work across background [subagents](/subagents):
 Ask one subagent to trace the retry logic and another to find its tests. Compare their findings and show me any gaps.
 ```
 
+After delegating, monitor or return to saved work with these commands:
+
 - Run `/tasks` to inspect background subagents and shells, read their output, or send them follow-up instructions.
 - Run `/resume` to return to any saved session.
 
 ### Top skills to invoke directly {#top-skills-to-invoke-directly}
 
-Skills are reusable procedures that you run with `/skill:SKILL_NAME`. The following bundled skills cover common engineering tasks:
+Skills are reusable procedures that you run with `/skill:<name>`. The following bundled skills cover common engineering tasks:
 
 | Skill | When to use | Example |
 | --- | --- | --- |
@@ -115,6 +119,8 @@ Atomic runs in your current working directory and edits files or runs shell comm
 </Note>
 
 ## Troubleshoot your first session
+
+Check these common issues if your first session doesn't behave as expected:
 
 - **Atomic gives generic answers instead of reading your repo:** Check that you started `atomic` inside the repository directory (`pwd`), not your home directory. Exit, `cd` into the repository, and run `atomic` again.
 - **Session doesn't appear in `atomic -r`:** Confirm you didn't pass `--no-session` and that you ran `atomic -r` from the same folder (or press `Tab` inside `/resume` to show sessions across all folders).

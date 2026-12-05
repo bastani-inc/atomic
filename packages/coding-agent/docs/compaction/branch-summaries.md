@@ -10,6 +10,10 @@ This guide shows how to carry a summary of an abandoned branch forward when you 
 Branch summaries are separate from `/compact` and aren't affected by `compactionModel`. Switching branches with `/tree` generates an optional prose summary of the branch you left, whereas compaction uses [memory compaction](/compaction/memory-compaction) or a [custom compaction model](/compaction/custom-compactors) on your active context.
 </Note>
 
+## Before you begin
+
+Have an active session with multiple turns and an authenticated model provider if you want Atomic to generate a summary when you switch branches with `/tree`.
+
 ## Summarize when switching branches
 
 When you select a different branch in `/tree`, Atomic prompts you to choose one of three options:
@@ -57,6 +61,8 @@ Key behaviors:
 - **Cache-safe requests:** Branch summary requests run without tools and skip prompt cache writes so summarizing an abandoned branch never disturbs prompt caching on your main branch.
 
 ## Troubleshoot branch summaries
+
+Check these fixes if a branch summary fails or stalls:
 
 - **Summary fails due to quota or retry limits:** Branch summary calls retry temporary failures within [your retry settings](/settings#retries-outside-chat). If your account is out of quota or the server asks for a wait longer than your retry limit, Atomic stops without retrying. Run `/tree` again and select **No summary** to switch branches immediately.
 - **Summary takes too long:** Press `Esc` while the summary is generating to cancel it and return to `/tree`.

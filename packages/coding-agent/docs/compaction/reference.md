@@ -28,11 +28,11 @@ Compacted text from a compactor model or a `session_before_compact` hook has no 
 
 Each compactor provider declares an `api` identifier and `baseUrl` (for example, built-in `morph/morph-compactor` declares `api: "morph-compact"` and `baseUrl: "https://api.morphllm.com/v1"`). Custom compactors in `models.json` or `atomic.registerProvider()` must declare `api` at the provider or model level unless overriding an existing compactor model.
 
-Atomic sends an HTTP `POST` with a JSON body to `BASE_URL` + `ENDPOINT_PATH` (`endpointPath` defaults to `"/compact"`; `""` sends `POST` directly to `baseUrl`):
+Atomic sends an HTTP `POST` with a JSON body to `<baseUrl><endpointPath>` (`endpointPath` defaults to `"/compact"`; `""` sends `POST` directly to `baseUrl`):
 
-- **Message framing (`messages`):** An array of `{ role: "user" | "assistant", content: string }` items produced by `buildCompactorMessages()`. Prior compaction boundaries appear first (labelled `[Previously compacted history]`), followed by remaining LLM-visible messages in order. Each item's `content` begins with a `<keepContext>\nLABEL\n</keepContext>` header (`[User]`, `[Assistant]`, `[Tool result: NAME]` or `[Tool result: NAME (error)]`, `[Shell execution]`, `[Extension context: CUSTOM_TYPE]`, or `[Previous branch summary]`). Lines longer than 2,000 characters wrap (`wrapLongLines()`), images become `[Image omitted from text compaction (MIME_TYPE)]`, thinking blocks are omitted, and `excludeFromContext` messages are skipped.
+- **Message framing (`messages`):** An array of `{ role: "user" | "assistant", content: string }` items produced by `buildCompactorMessages()`. Prior compaction boundaries appear first (labelled `[Previously compacted history]`), followed by remaining LLM-visible messages in order. Each item's `content` begins with a `<keepContext>\n<label>\n</keepContext>` header (`[User]`, `[Assistant]`, `[Tool result: <name>]` or `[Tool result: <name> (error)]`, `[Shell execution]`, `[Extension context: <customType>]`, or `[Previous branch summary]`). Lines longer than 2,000 characters wrap (`wrapLongLines()`), images become `[Image omitted from text compaction (<mimeType>)]`, thinking blocks are omitted, and `excludeFromContext` messages are skipped.
 - **Payload precedence:** Atomic copies defined keys from `compactionParams` first, then writes `messages`, `query`, and `model` last so `compactionParams` can't override core fields.
-- **Headers and authentication:** Sends `Content-Type: application/json`, merges resolved provider and model `headers`, and adds `Authorization: Bearer API_KEY` when `apiKey` is present and no explicit `Authorization` header was set. Either `apiKey` or at least one custom header satisfies the credential check (`missing-credentials` is thrown only when both are absent). Atomic redacts the API key and sensitive auth headers (`Authorization`, `Proxy-Authorization`, `X-API-Key`, `API-Key`) from HTTP error excerpts and compacted output.
+- **Headers and authentication:** Sends `Content-Type: application/json`, merges resolved provider and model `headers`, and adds `Authorization: Bearer <apiKey>` when `apiKey` is present and no explicit `Authorization` header was set. Either `apiKey` or at least one custom header satisfies the credential check (`missing-credentials` is thrown only when both are absent). Atomic redacts the API key and sensitive auth headers (`Authorization`, `Proxy-Authorization`, `X-API-Key`, `API-Key`) from HTTP error excerpts and compacted output.
 - **Error body truncation:** On non-2xx HTTP responses, Atomic reads at most **8 KiB** of the response body, redacts secrets, normalizes control characters and whitespace, and truncates the excerpt to **500 characters**.
 - **Response parsing:** Joins non-empty `messages[].content` strings when present, otherwise reads `output`. Optional `usage` is saved only when **both** `usage.input_tokens` and `usage.output_tokens` are numbers.
 - **Automatic fallback:** Any failure (missing `baseUrl`, missing credentials, network or HTTP error, timeout, malformed or empty output, output exceeding a configured `maxTokens`, or pressing `Esc` / calling `abortCompaction()`) falls back automatically to memory compaction (`form: "cleared"`) with `fallbackReason` set.
@@ -40,6 +40,8 @@ Atomic sends an HTTP `POST` with a JSON body to `BASE_URL` + `ENDPOINT_PATH` (`e
 Compaction resets Claude's signed reasoning chain, so `thinking` and `redacted_thinking` blocks don't survive a boundary. See [Preserved thinking and model switches](/models/reference#preserved-thinking-and-model-switches) for behavior between boundaries.
 
 ## Automatic trigger and continuation limits {#automatic-trigger-and-continuation-limits}
+
+Automatic compaction and response continuation follow these limits:
 
 - **Automatic skip condition:** Automatic compaction skips when the system prompt and clear boundary together already reach or exceed the automatic trigger (`systemPrompt + boundary >= trigger`), letting [`fallbackModels`](/settings#fallbackmodels) handle provider overflow.
 - **Completed answer preservation:** An assistant answer that finishes over the automatic threshold stays as the session's last answer so `prompt()`, RPC `get_last_assistant_text`, and `/copy` can read it; Atomic compacts immediately before the next request.
@@ -51,15 +53,17 @@ Compaction resets Claude's signed reasoning chain, so `thinking` and `redacted_t
 
 ## The `session_history` tool {#the-session_history-tool}
 
-When an agent's tool allowlist omits `read` or `search` (for example a restricted subagent), Atomic registers one read-only tool named `session_history` (`SESSION_HISTORY_TOOL_NAME`) after its first context clear, or on resume whenever `read` or `search` is absent.
+When an agent's tool allowlist omits `read` or `search` (for example a restricted subagent), Atomic registers one read-only tool named `session_history` (`SESSION_HISTORY_TOOL_NAME`) after its first context clear, or on resume whenever `read` or `search` is absent. The following table lists the parameters for `session_history`:
 
 | Parameter | Type | Behavior |
 | --- | --- | --- |
 | `pattern` | `string` (optional) | Case-sensitive regular expression search over this session's history with 0 surrounding context lines. Combine with `lines` to restrict the search to an entry range or `?cursor=` continuation URL. |
 | `lines` | `string` (optional) | 1-based saved-entry range (`"100-300"` or `"120"`) or a `?cursor=` continuation URL from an earlier truncated call. |
 
+The `session_history` tool enforces these limits and isolation rules:
+
 - **Limits:** Reads clamp to at most **400 entries** per call (`MAX_READ_ENTRIES`), and output truncates at **50,000 characters** (`MAX_OUTPUT_CHARS`).
-- **Isolation:** `session_history` reaches only `history://sessions/OWN_SESSION_ID` and rejects URLs targeting any other session, file, or project, leaving the agent's other tools unchanged.
+- **Isolation:** `session_history` reaches only `history://sessions/<own-session-id>` and rejects URLs targeting any other session, file, or project, leaving the agent's other tools unchanged.
 
 ## Persistence and resume {#persistence-and-resume}
 
@@ -71,16 +75,30 @@ A successful compaction appends a `type: "compaction"` entry (see [`CompactionEn
   "id": "c1",
   "parentId": "m9",
   "timestamp": "2026-11-17T10:00:00.000Z",
-  "summary": "Context cleared. Your earlier conversation (51,234 tokens) is no longer in your context window. ...",
+  "summary": "Context cleared. Your earlier conversation (51,234 tokens) ...",
   "firstKeptEntryId": null,
   "tokensBefore": 51234,
   "details": {
     "strategy": "verbatim-lines",
     "promptVersion": 7,
-    "parameters": {"query": "fix the failing test"},
-    "stats": {"linesBefore": 812, "linesDeleted": 812, "linesKept": 0, "rangeCount": 0, "tokensBefore": 51234, "tokensAfter": 2210, "percentReduction": 95.7},
+    "parameters": { "query": "fix the failing test" },
+    "stats": {
+      "linesBefore": 812,
+      "linesDeleted": 812,
+      "linesKept": 0,
+      "rangeCount": 0,
+      "tokensBefore": 51234,
+      "tokensAfter": 2210,
+      "percentReduction": 95.7
+    },
     "form": "cleared",
-    "history": {"sessionId": "019f6a2e-...", "rangeUnit": "entries", "entriesBefore": 4210, "boundaryEntry": 4211, "totalEntries": 4211}
+    "history": {
+      "sessionId": "019f6a2e-...",
+      "rangeUnit": "entries",
+      "entriesBefore": 4210,
+      "boundaryEntry": 4211,
+      "totalEntries": 4211
+    }
   }
 }
 ```
@@ -104,10 +122,10 @@ The following table describes each saved field:
 | `details.backend` | `"compactor"` or `"extension"`, present only on `"compacted"` boundaries |
 | `details.model` | Compactor ID as `provider/model` when a compactor produced the text |
 | `details.fallbackReason` | Reason a configured compactor wasn't used and context was cleared instead |
-| `details.history` | Boundary location in `history://sessions/SESSION_ID`: `rangeUnit: "entries"`, `entriesBefore`, `boundaryEntry`, and `totalEntries` |
+| `details.history` | Boundary location in `history://sessions/<id>`: `rangeUnit: "entries"`, `entriesBefore`, `boundaryEntry`, and `totalEntries` |
 | `details.historyAccess` | `"read-search"` or `"session-history-tool"`. Resumed sessions receive `session_history` whenever `read` or `search` is absent from resumed tools |
 | `details.stats` | Heuristic estimates: `tokensAfter` counts the system prompt and boundary message, `linesBefore` counts replaced context lines, `linesKept` counts compacted lines (`0` on a clear), and `rangeCount` is `0` |
-| `details.backupPath` | Path to the pre-compaction backup (`SESSION_FILE.TIMESTAMP.LABEL.bak`, never auto-deleted). Populated only for JSONL stores, never SQLite, PostgreSQL, or memory stores (see [Session storage](/storage)). |
+| `details.backupPath` | Path to the pre-compaction backup (`<session-file>.<timestamp>.<label>.bak`, never auto-deleted). Populated only for JSONL stores, never SQLite, PostgreSQL, or memory stores (see [Session storage](/storage)). |
 
 Only `compaction` entries with `details.strategy: "verbatim-lines"` affect active context. Resuming reuses the saved boundary text directly without another model request, and later messages remain ordinary messages. Inactive legacy formats don't reapply historical omissions, so content they hid may reappear on resume.
 
@@ -124,9 +142,11 @@ atomic.on("session_before_compact", async (event) => {
   const { reason, parameters, preparation, branchEntries, signal } = event;
   if (signal.aborted) return { cancel: true };
 
-  // Optional offline replacement. Empty or whitespace text counts as no replacement.
+  // Optional offline replacement; empty or whitespace text is ignored.
   if (reason === "manual" && branchEntries.length > 100) {
-    const requests = preparation.region.lines.filter((line) => line.startsWith("[User]: "));
+    const requests = preparation.region.lines.filter((line) =>
+      line.startsWith("[User]: "),
+    );
     return { compactedText: requests.join("\n") };
   }
 });
@@ -147,9 +167,12 @@ Observe-only event emitted after the boundary is saved:
 
 ```typescript
 atomic.on("session_compact", async (event) => {
-  console.log(event.result.form, event.result.backend, event.result.model); // "cleared" | "compacted"
-  console.log(event.result.fallbackReason);            // set when a configured compactor was not used
-  console.log(event.result.history);                   // { sessionId, rangeUnit: "entries", entriesBefore, boundaryEntry, totalEntries }
+  // form: "cleared" | "compacted"
+  console.log(event.result.form, event.result.backend, event.result.model);
+  // Set when a configured compactor was not used
+  console.log(event.result.fallbackReason);
+  // { sessionId, rangeUnit: "entries", entriesBefore, boundaryEntry, ... }
+  console.log(event.result.history);
   console.log(event.compactionEntry.details.strategy); // "verbatim-lines"
   console.log(event.fromExtension);
 });
@@ -172,7 +195,7 @@ atomic.on("session_compact_failed", async (event) => {
 
 ## SDK concurrency and message queuing {#sdk-concurrency-and-message-queuing}
 
-For `session.compact()` usage and return types, see [Compaction and tree navigation](/sdk#compaction-and-tree-navigation).
+For `session.compact()` usage and return types, see [Compaction and tree navigation](/sdk#compaction-and-tree-navigation). SDK compaction calls follow these concurrency and queueing rules:
 
 - **Shared manual runs:** Concurrent manual `session.compact()` calls share one run and resolve to the same result. Calling `abortCompaction()` cancels the run for all waiters, or falls back to clearing context if a compactor request is already in flight.
 - **Manual takeover:** A manual compaction call arriving during automatic compaction cancels the automatic work and its continuation, then runs once active work settles (or follows the automatic boundary if it already committed).
@@ -188,6 +211,8 @@ For `session.compact()` usage and return types, see [Compaction and tree navigat
 <Note>
 Reading an invalid `compactionModel` or `compaction.reserveTokens` value from `settings.json` throws a plain `Error` instead of `CompactionConfigError`.
 </Note>
+
+The following table lists every `CompactionError` subclass, error code, and retry rule:
 
 | Class | `code` | `retryable` | Subclass fields | When |
 | --- | --- | --- | --- | --- |
@@ -221,6 +246,8 @@ Every `CompactionError` exposes `code`, `hint`, `retryable`, and `fields()`. Use
 Exported TypeScript types: `CompactorModel`, `CompactorApi`, `ProviderCompactorModelConfig`, `CompactionForm`, `CompactionBackend`, `CompactionHistoryLocation`, `CompactionModelKind`, `CompactionModelSelection`, `CompactorMessage`, `CompactorRequest`, `CompactionErrorCode`, `SerializedCompactionError`, `BranchSummaryEntry`, `BranchPreparation`, `BranchSummaryResult`, `CollectEntriesResult`, `FileOperations`, `GenerateBranchSummaryOptions`, `LineRange`, `VerbatimCompactionDetails`, `VerbatimCompactionParameters`, `VerbatimCompactionPreparation`, and `VerbatimCompactionResult`.
 
 ## Branch summaries {#branch-summaries}
+
+The following sections specify the built-in branch-summary template, entry schema, serialization behavior, and extension hook.
 
 ### Branch summary format {#branch-summary-format}
 
@@ -290,7 +317,7 @@ Branch-summary prompts serialize conversation messages with role labels so the m
 ```text
 [User]: What they said
 [Assistant]: Response text
-[Assistant tool calls]: read(path="foo.ts"); edit(path="bar.ts", ...)
+[Assistant tool calls]: read(path="src/auth.ts"); edit(path="src/db.ts", ...)
 [Tool result]: Output from tool
 ```
 
@@ -304,7 +331,7 @@ Key edge cases in `generateBranchSummary()`:
 
 ### Extension hooks for branch summarization {#extension-hooks-for-branch-summarization}
 
-`session_before_tree` fires before `/tree` navigation whether or not the user asked for a summary. Handlers can cancel navigation or supply a custom summary:
+`session_before_tree` fires before `/tree` navigation whether or not you requested a summary. Handlers can cancel navigation or supply a custom summary:
 
 ```typescript
 atomic.on("session_before_tree", async (event, ctx) => {
