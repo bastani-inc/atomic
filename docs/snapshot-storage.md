@@ -46,7 +46,7 @@ The backend prefix uses five key namespaces:
 - `manifests/<snapshotId>.json` — immutable snapshot manifests, written last after every referenced data blob is durable (`SavedImpliesDurable` and `NoPartialSnapshotVisible`).
 - `heads/<chainId>.json` — mutable chain head advanced through conditional compare-and-swap (CAS) (`If-None-Match: *` for generation 0 to 1, and `If-Match` or `ifGenerationMatch` for generation `g` to `g + 1`, refusing losers with `chain-conflict`).
 - `locks/gc-<uuid>.json` — operator-only garbage collection (GC) locks, untouched by writers.
-- `.atomic-probe` — fixed probe object overwritten and read back by `probeSnapshotStorage()` without listing or deleting objects. A custom store without `writeProbe()` gets a unique `.probe/<uuid>` object instead, deleted after the read-back.
+- `.atomic-probe` — fixed probe object overwritten and read back by `probeSnapshotStorage()` without listing or deleting objects, so a credential without delete permission can run the check. If the bytes read back differ (another machine checking the same prefix can overwrite the object in between), the probe writes and reads once more, then reports both rights with a message that names the likely cause. A custom store without `writeProbe()` gets a unique `.probe/<uuid>` object instead, deleted after the read-back.
 
 ### Per-backend write and deduplication verification
 

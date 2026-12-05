@@ -517,6 +517,31 @@ describe("snapshot read-through cache keys and per-location namespaces", () => {
 		assert.equal(probe.errorCode, "access-denied");
 	});
 
+	it("checks the fixed probe object again when another machine overwrote it, and reports both rights", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const otherMachine = new TextEncoder().encode("atomic-probe-from-another-machine\n");
+		let overwrites = 1;
+		const racing = forwardingStore(raw, {
+			writeProbe: async (payload, signal) => {
+				await raw.writeProbe(payload, signal);
+				if (overwrites > 0) {
+					overwrites -= 1;
+					await raw.writeProbe(otherMachine, signal);
+				}
+			},
+		});
+		const once = await probeSnapshotStorage(racing);
+		assert.equal(once.ok, true, once.message);
+
+		overwrites = 2;
+		const twice = await probeSnapshotStorage(racing);
+		assert.equal(twice.ok, false);
+		assert.equal(twice.canRead, true);
+		assert.equal(twice.canWrite, true);
+		assert.match(twice.message, /another machine/u);
+		assert.doesNotMatch(twice.message, /undefined/u);
+	});
+
 	it("probes a cached custom store that has no fixed-key writeProbe", async () => {
 		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
 		const cached = new CachedSnapshotObjectStore(forwardingStore(raw), { cacheDir: join(tempDir, "cache") });

@@ -75,13 +75,13 @@ export async function probeSnapshotStorage(
 			const ok = readBack !== undefined && sha256Bytes(readBack) === expectedSha;
 			return {
 				ok,
-				canRead: ok,
+				canRead: true,
 				canWrite: true,
 				storageUrl: store.url,
 				storageType: store.storageType,
 				message: ok
 					? `Storage ${store.url} is reachable (read and write verified).`
-					: `Storage ${store.url} wrote probe object but read-back did not match.`,
+					: `Storage ${store.url} accepted the probe object, but reading it back returned ${readBack === undefined ? "nothing" : "different bytes"}.`,
 				latencyMs,
 			};
 		}
@@ -124,6 +124,14 @@ export async function probeSnapshotStorage(
 		const readBack = await store.get(SNAPSHOT_PROBE_KEY, { expectedSha256: null, signal: options?.signal });
 		canRead = true;
 		matched = canWrite && readBack !== undefined && sha256Bytes(readBack) === expectedSha;
+		if (canWrite && !matched && typeof probeWriter.writeProbe === "function") {
+			// Another machine checking the same prefix can overwrite the fixed probe object between the write and
+			// the read. Write and read once more before reporting it.
+			const retryPayload = new TextEncoder().encode(`atomic-probe-${randomUUID()}\n`);
+			await probeWriter.writeProbe(retryPayload, options?.signal);
+			const retryRead = await store.get(SNAPSHOT_PROBE_KEY, { expectedSha256: null, signal: options?.signal });
+			matched = retryRead !== undefined && sha256Bytes(retryRead) === sha256Bytes(retryPayload);
+		}
 	} catch (error) {
 		readError = error;
 	}
@@ -138,6 +146,20 @@ export async function probeSnapshotStorage(
 			storageUrl: store.url,
 			storageType: store.storageType,
 			message: `Storage ${store.url} is reachable (read and write verified).`,
+			latencyMs,
+		};
+	}
+
+	if (canWrite && canRead) {
+		return {
+			ok: false,
+			canRead: true,
+			canWrite: true,
+			storageUrl: store.url,
+			storageType: store.storageType,
+			message:
+				`Storage ${store.url} accepted the probe object, but twice read back different bytes: another machine may be ` +
+				"checking the same storage at the same time, or a proxy may be serving stale data. Run the check again.",
 			latencyMs,
 		};
 	}
@@ -174,7 +196,8 @@ export async function probeSnapshotStorage(
 		canWrite: false,
 		storageUrl: store.url,
 		storageType: store.storageType,
-		message: primary instanceof Error ? primary.message : String(primary),
+		message:
+			primary instanceof Error ? primary.message : `Storage ${store.url} could not be checked: ${String(primary)}`,
 		errorCode: code,
 		latencyMs,
 	};
