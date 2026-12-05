@@ -265,7 +265,7 @@ function machineIn(root: string, storeDir: string, name: string) {
 		agentDir: join(root, name, "agent"),
 		env: {},
 		snapshots: {
-			enabled: true,
+			on: true,
 			storage: pathToFileURL(storeDir).toString(),
 			imageSizeBytes: IMAGE,
 			compression: "zstd" as const,
