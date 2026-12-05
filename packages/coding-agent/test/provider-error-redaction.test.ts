@@ -101,6 +101,8 @@ describe("provider error text never shows the request's credentials (#7062)", ()
 		slowMessageStartHook?: boolean;
 		/** A provider registered in code that fails every request with this text and no HTTP status. */
 		nativeFailure?: string;
+		/** Extra headers the example provider sends with every request. */
+		headers?: Record<string, string>;
 	}): Promise<{ session: AgentSession; observed: Observed }> {
 		const modelsPath = join(tempDir, "models.json");
 		await writeFileEnsuringDir(
@@ -111,6 +113,7 @@ describe("provider error text never shows the request's credentials (#7062)", ()
 						api: "openai-completions",
 						baseUrl: options.baseUrl ?? "https://provider.example/v1",
 						apiKey: options.apiKey,
+						...(options.headers ? { headers: options.headers } : {}),
 						models: [{ id: "test-model" }],
 					},
 					backup: {
@@ -236,6 +239,27 @@ describe("provider error text never shows the request's credentials (#7062)", ()
 		assert.match(failed.errorMessage ?? "", /\[redacted\]/u);
 		assert.ok(observed.events.some((event) => event.includes('"type":"model_fallback_start"')));
 		assert.ok(observed.events.some((event) => event.includes('"type":"model_fallback_end"')));
+	});
+
+	it("masks every credential a request sends, even more than sixteen of them", async () => {
+		const headers = Object.fromEntries(
+			Array.from({ length: 20 }, (_, index) => [`x-secret-${index}`, `Zk${index}mQ7xL2pR9vW4tY`]),
+		);
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+			const sent = new Headers(init?.headers);
+			const echoed = Array.from({ length: 20 }, (_, index) => sent.get(`x-secret-${index}`)).join(" ");
+			return new Response(JSON.stringify({ error: { message: `rejected ${echoed}` } }), {
+				status: 401,
+				headers: { "content-type": "application/json" },
+			});
+		});
+		const { session, observed } = await startSession({ apiKey: "sk-fake-secret-token-9999999999", headers });
+
+		await session.prompt("hello");
+
+		const text = observed.text();
+		for (const value of Object.values(headers)) assert.ok(!text.includes(value), value);
+		assert.match(session.agent.state.errorMessage ?? "", /^401/u);
 	});
 
 	it("an overloaded reply that echoes the key reaches neither the retry start nor its final error", async () => {

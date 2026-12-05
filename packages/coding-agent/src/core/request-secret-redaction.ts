@@ -9,13 +9,13 @@ const SENSITIVE_NAME = /auth|key|token|secret|password|passwd|cookie|credential|
  * `x-use-auth`, are settings, and masking them would hide the same word everywhere in an error.
  */
 const MIN_LIKELY_SECRET_LENGTH = 8;
-/** How many credentials of a session's finished requests its errors are still checked for, beyond the running ones. */
-const REMEMBERED_FINISHED_SECRETS = 16;
+/** How many finished requests' credentials a session's errors are still checked for, beyond the running ones'. */
+const REMEMBERED_FINISHED_REQUESTS = 16;
 /**
- * How many requests a session counts as running. A request whose setup failed is never reported finished; past this
- * many, the oldest counts as finished. A session runs a few requests at once.
+ * How long a request counts as running after its stream ends when nothing reports that its reply was redacted, as
+ * with a branch summary, whose caller handles the reply itself.
  */
-const MAX_RUNNING_REQUESTS = 64;
+const UNCLAIMED_REPLY_MS = 60_000;
 
 /** `value` and, for an auth scheme such as `Bearer <token>`, the credentials after the scheme, trimmed. */
 function valueAndCredentials(value: string): string[] {
@@ -58,18 +58,20 @@ export function redactRequestErrorText(text: string, secrets: readonly string[])
 	return redactOAuthErrorText(text, secrets);
 }
 
-/** A session's credentials: those of each request still running, and some of its finished requests', newest first. */
+/** A session's credentials: those of each request still running, and those of its last finished requests. */
 interface SessionSecrets {
 	readonly running: Set<readonly string[]>;
-	finished: readonly string[];
+	/** Each finished request's credentials, all of them, newest request first. */
+	finished: ReadonlyArray<readonly string[]>;
 }
 
 const sessionSecrets = new WeakMap<object, SessionSecrets>();
 
 /**
  * Remember the credentials a session's provider request is sent with, so the request's errors never show them.
- * They stay remembered while the request runs; call the returned function when it has finished, after which they
- * are kept among the last {@link REMEMBERED_FINISHED_SECRETS} finished requests' credentials.
+ * They stay remembered while the request runs; call the returned function once the request's final reply has been
+ * redacted, after which they are kept as long as the request is among the session's last
+ * {@link REMEMBERED_FINISHED_REQUESTS} finished requests.
  */
 export function rememberRequestSecrets(session: object, secrets: readonly string[]): () => void {
 	let state = sessionSecrets.get(session);
@@ -78,18 +80,38 @@ export function rememberRequestSecrets(session: object, secrets: readonly string
 		sessionSecrets.set(session, state);
 	}
 	const remembered = state;
-	const finish = (entry: readonly string[]) => {
-		if (!remembered.running.delete(entry)) return;
-		const older = remembered.finished.filter((secret) => !entry.includes(secret));
-		remembered.finished = [...entry, ...older].slice(0, REMEMBERED_FINISHED_SECRETS);
-	};
 	const entry = [...secrets];
 	remembered.running.add(entry);
-	for (const oldest of remembered.running) {
-		if (remembered.running.size <= MAX_RUNNING_REQUESTS) break;
-		finish(oldest);
-	}
-	return () => finish(entry);
+	return () => {
+		if (!remembered.running.delete(entry)) return;
+		remembered.finished = [entry, ...remembered.finished].slice(0, REMEMBERED_FINISHED_REQUESTS);
+	};
+}
+
+/** What finishes a reply's requests once agent-core has redacted the reply. */
+const finishWhenRedacted = new WeakMap<object, () => void>();
+
+/**
+ * Call `finish`, which finishes a stream's requests, when {@link replyRedacted} reports that agent-core redacted
+ * `reply`, the stream's final reply, or after a minute when nothing reports it.
+ */
+export function finishRequestsWhenRedacted(reply: object, finish: () => void): void {
+	const timer = setTimeout(() => {
+		finishWhenRedacted.delete(reply);
+		finish();
+	}, UNCLAIMED_REPLY_MS);
+	timer.unref?.();
+	finishWhenRedacted.set(reply, () => {
+		clearTimeout(timer);
+		finish();
+	});
+}
+
+/** Agent-core has redacted `reply`, a stream's final reply, for its state and listeners: its requests have finished. */
+export function replyRedacted(reply: object): void {
+	const finish = finishWhenRedacted.get(reply);
+	finishWhenRedacted.delete(reply);
+	finish?.();
 }
 
 /**
@@ -100,7 +122,7 @@ export function rememberRequestSecrets(session: object, secrets: readonly string
 export function redactSessionErrorText(session: object, text: string): string {
 	const state = sessionSecrets.get(session);
 	if (state === undefined) return redactRequestErrorText(text, []);
-	const secrets = new Set(state.finished);
-	for (const entry of state.running) for (const secret of entry) secrets.add(secret);
+	const secrets = new Set<string>();
+	for (const entry of [...state.running, ...state.finished]) for (const secret of entry) secrets.add(secret);
 	return redactRequestErrorText(text, [...secrets]);
 }

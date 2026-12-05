@@ -81,7 +81,7 @@ import { sanitizeOpenAIResponsesPayload } from "./openai-responses-payload-sanit
 import { scrubPreCompactionAssistantUsage } from "./provider-context-usage.ts";
 import { providerAdmissionTimeout } from "./provider-request-admission.js";
 import { notifySessionProviderRequestDispatched } from "./provider-request-dispatch.ts";
-import { rememberRequestSecrets, requestSecrets } from "./request-secret-redaction.ts";
+import { finishRequestsWhenRedacted, rememberRequestSecrets, requestSecrets } from "./request-secret-redaction.ts";
 import { currentResourceAdmission } from "./resource-admission-scope.ts";
 import { canCloneDefaultResourceDiscovery, DefaultResourceLoader } from "./resource-loader.ts";
 import { prepareSessionResume, savedProjectTrustAsync, sessionResumeOptions } from "./resume/session-resume.ts";
@@ -824,15 +824,16 @@ async function constructAgentSession(
 		},
 		convertToLlm: convertToLlmWithBlockImages,
 		streamFn: async (model, context, streamOptions) => {
-			// The credentials of each request this call prepares stay remembered until its stream ends.
+			// The credentials of each request this call prepares stay remembered until agent-core has redacted the
+			// stream's final reply, so that reply's error is redacted with all of them.
 			const finishRequests: Array<() => void> = [];
 			let streamEnded = false;
 			const endRequests = () => {
 				streamEnded = true;
 				for (const finish of finishRequests.splice(0)) finish();
 			};
-			const tracked = <T extends { result(): Promise<unknown> }>(stream: T): T => {
-				void stream.result().then(endRequests, endRequests);
+			const tracked = <T extends { result(): Promise<object> }>(stream: T): T => {
+				void stream.result().then((reply) => finishRequestsWhenRedacted(reply, endRequests), endRequests);
 				return stream;
 			};
 			let first: OpeningRequest | undefined;
@@ -962,7 +963,11 @@ async function constructAgentSession(
 					streamOptions?.signal,
 					prepareRequest,
 					"Provider request setup",
-				);
+				).catch((error: unknown) => {
+					// A setup that failed sends nothing more, and its stream may never exist to end the requests.
+					endRequests();
+					throw error;
+				});
 			const { authResult, requestModel, fastRouteStreamOptions, requestOptions, usesExtensionStream } =
 				await prepare();
 			if (streamOptions?.sessionId === requestSessionId()) {
