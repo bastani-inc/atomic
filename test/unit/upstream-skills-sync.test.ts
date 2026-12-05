@@ -639,7 +639,7 @@ describe("synced upstream skill trees", () => {
 						"Write every response through the **unslop** skill, in plain spoken English",
 					],
 					[
-						'reach for image generation (in Atomic, codemode\'s `models.generateImages()` with a model from `await models.getAvailableOfType("image")`, shown with `image()`)',
+						'reach for image generation (in Atomic, codemode\'s `models.generateImages()` with a model from `await models.getAvailableOfType("image")`, shown with `image()`; if that list is empty, draw a Mermaid diagram instead)',
 						"reach for the image-generation tool",
 					],
 				],

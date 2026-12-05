@@ -1,6 +1,6 @@
 ---
 name: subagent
-description: "Delegate bounded specialist work to builtin or custom subagents via single-agent, parallel, forked-context, worktree-isolated, or Intercom-coordinated background runs, and manage or control running subagents. Apply proactively whenever parallel codebase discovery, independent fresh-context review, isolated bug diagnosis, multi-writer worktrees, custom agent management, or background child control adds speed or isolation while keeping the parent session in control."
+description: "Delegate bounded specialist work to builtin or custom subagents through single-agent, parallel, forked-context, worktree-isolated, or Intercom-coordinated background runs, and manage or control running subagents. Apply proactively whenever parallel codebase discovery, independent fresh-context review, isolated bug diagnosis, multi-writer worktrees, custom agent management, or background child control adds speed or isolation while keeping the parent session in control."
 ---
 
 # Subagent

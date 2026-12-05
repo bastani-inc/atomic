@@ -129,7 +129,7 @@ Triggered when the user asks for architectural issues, problems, or improvements
 
 ### Step 1. Explain first
 
-Run the full explain flow above (Steps 1-4). You must understand the architecture before critiquing it.
+Run the full explain flow in Explain mode (Steps 1-4). You must understand the architecture before critiquing it.
 
 ### Step 2. Run Atomic critics
 
@@ -159,4 +159,4 @@ Categorize findings:
 - **Noted.** Valid observations, low priority
 - **Dismissed.** Wrong, missing context, or style preference
 
-Present the explanation first (from Step 1), then the critique verdict below it. The explanation should stand on its own; someone who only wants to understand the system shouldn't wade through critique.
+Present the explanation first (from Step 1), then the critique verdict after it. The explanation should stand on its own; someone who only wants to understand the system shouldn't wade through critique.
