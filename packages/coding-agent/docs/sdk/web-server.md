@@ -349,7 +349,7 @@ Use the following table to resolve common Next.js and HTTP streaming issues:
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| Build or runtime fails trying to bundle native modules or builtin packages | Atomic packages aren't listed in `serverExternalPackages`. | Add `"@bastani/atomic"`, `"@bastani/atomic-natives"`, and `"@bastani/atomic-ai"` (plus any session storage adapter) to `serverExternalPackages` in `next.config.ts`. |
+| Build or runtime fails trying to bundle native modules or builtin packages | Atomic packages aren't listed in `serverExternalPackages`. | Add `"@bastani/atomic"`, `"@bastani/atomic-natives"`, and `"@bastani/atomic-ai"` (plus any storage adapter) to `serverExternalPackages` in `next.config.ts`. |
 | Route fails with Edge runtime errors | Next.js bundled the route for Edge instead of Node.js. | Export `export const runtime = "nodejs";` from the route file. |
 | Second request returns `409` while the first is still streaming | Only one prompt can run per `AgentSession` unless queued. | Wait for `{"type":"done"}` before sending the next message, or pass `{ streamingBehavior: "followUp" }`. |
 | Conversation history resets between requests in production | The app runs on stateless serverless functions or across multiple instances without sticky routing or shared session storage. | Run on a long-lived server with sticky routing, or persist sessions in PostgreSQL with `createAgentSessionRuntime()`. |

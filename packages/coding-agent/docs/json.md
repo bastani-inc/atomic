@@ -112,7 +112,7 @@ The following table lists the session and agent events emitted on stdout:
 | `tool_execution_end` | A tool call finishes | `toolCallId`, `toolName`, `result`, `isError`, `durationMs?`, `parentToolCallId?` |
 | `queue_update` | Pending steering or follow-up queues change | `steering`, `followUp` |
 | `entry_appended` | A durable session entry is appended | `entry` |
-| `session_history_warning` | Stored session history contains damaged parent links | `code` (`"damaged_parent_links"`), `sessionId` |
+| `session_history_warning` | Stored session history contains damaged parent links | `code` (`"damaged_parent_links"`), `sessionId`, `warningMessage` |
 | `session_history_repaired` | Stored session parent links were repaired on load | `repaired` |
 | `session_released` | An idle session is released to session storage | `released` |
 | `session_storage_reconnect` | An ordered PostgreSQL session save is waiting to reconnect (~10 s, then every 60 s) or recovered after a reported wait | `state` (`"waiting" \| "recovered"`), `elapsedMs`, `reconnecting` |

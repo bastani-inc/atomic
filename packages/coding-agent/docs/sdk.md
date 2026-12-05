@@ -172,7 +172,7 @@ Workspace bindings follow these rules:
 Read-only workspaces aren't an OS sandbox. Shell tools (`bash`, `powershell`) can still run and modify files unless you disable them with `tools` or `excludedTools` or isolate the process in a container or VM.
 </Warning>
 
-### Enforce shared resource admission
+### Enforce shared resource admission {#shared-resource-admission}
 
 To enforce host-wide session and process capacity limits, pass a `resourceAdmission` service to `createAgentSession()`:
 
@@ -351,7 +351,7 @@ Read `session.sessionSummary` (`summary` and `summarizedThroughId`) or inspect `
 
 ### Restore checkouts with worktree snapshots {#worktree-snapshots}
 
-When [worktree snapshots](/worktree-snapshots) are enabled for a session, passing a reopened `sessionManager` to `createAgentSession({ sessionManager })` or `runtime.rehydrate()` restores missing or drifted checkouts into fresh worktrees while leaving matching local checkouts untouched. If a checkout can't be rebuilt or Git isn't available, resume continues with a warning notice instead of failing fast.
+SQLite and adapter-backed sessions capture checkout state automatically; JSONL and in-memory sessions don't capture snapshots. Passing a reopened `sessionManager` to `createAgentSession({ sessionManager })` or `runtime.rehydrate()` restores missing or drifted checkouts into fresh worktrees while leaving matching local checkouts untouched. If a checkout can't be rebuilt or Git isn't available, resume continues with a warning notice instead of failing fast.
 
 The following example reopens a saved session so Atomic restores its recorded checkout state:
 
@@ -367,7 +367,7 @@ Configure snapshot and blueprint behavior with these options:
 - **Background blueprint builds:** By default in the SDK (`resume.waitForBlueprint: "tools"`), `createAgentSession()` returns immediately while blueprint setup runs in the background and gates tool calls. Call `await blueprintBuildSettled(sessionId)` to wait explicitly, register `onBlueprintBuildFinished(listener)` for warnings, or set `resume.waitForBlueprint: "prompt"` to block startup (see [Start the first turn while the build runs](/guides/resume-on-any-machine#start-the-first-turn-while-the-build-runs)).
 - **Per-session overrides and helpers:** Override snapshot settings for one session with `createAgentSession({ snapshots: { enabled: false } })`. Exported helpers include `captureWorktreeSnapshot()`, `restoreWorktreeSnapshot()`, `verifyWorktree()`, `session.sessionManager.getWorktreeRootMappings()`, `latestResumeTimings()`, `formatResumeTimings()`, and `session.exportToJsonl()`.
 
-For worktree snapshot configuration, retention, and recovery details, see [Worktree snapshots](/worktree-snapshots), [Worktree snapshots reference](/worktree-snapshots/reference), and [Resume on any machine](/guides/resume-on-any-machine).
+For snapshot settings, retention, and recovery details, see [Worktree snapshots](/worktree-snapshots), [Worktree snapshots reference](/worktree-snapshots/reference), and [Resume on any machine](/guides/resume-on-any-machine).
 
 ### Isolate Intercom groups and reach {#intercom-group-and-reach}
 
