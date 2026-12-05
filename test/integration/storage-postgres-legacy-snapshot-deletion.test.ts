@@ -1,15 +1,13 @@
 import assert from "node:assert/strict";
-import {
-	createLegacySqlSweepAdapter,
-	LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
-	LEGACY_SWEEP_QUIET_WINDOW_MS,
-	SNAPSHOT_POINTER_CUSTOM_TYPE,
-	SqlSessionStore,
-	sweepLegacySessionInSql,
-	sweepLegacySnapshotsBackgroundInSql,
-} from "@bastani/atomic";
+import { LEGACY_SNAPSHOT_TOMBSTONE_TYPE, SNAPSHOT_POINTER_CUSTOM_TYPE, SqlSessionStore } from "@bastani/atomic";
 import { describe, test } from "vitest";
 import type { SessionEntry } from "../../packages/coding-agent/src/core/session-manager-types.js";
+import {
+	createLegacySqlSweepAdapter,
+	LEGACY_SWEEP_QUIET_WINDOW_MS,
+	sweepLegacySessionInSql,
+	sweepLegacySnapshotsBackgroundInSql,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
 import type {
 	SqliteDatabase,
 	SqliteExecutor,

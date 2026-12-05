@@ -7,23 +7,25 @@ import { pathToFileURL } from "node:url";
 import {
 	AuthStorage,
 	createAgentSession,
-	createLegacySqlSweepAdapter,
-	isLegacySnapshotEntry,
 	LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
-	LEGACY_SWEEP_QUIET_WINDOW_MS,
 	ModelRuntime,
 	prepareSessionResume,
 	SessionManager,
 	SNAPSHOT_POINTER_CUSTOM_TYPE,
 	SqlSessionStore,
-	sweepLegacySessionInJsonl,
-	sweepLegacySessionInSql,
-	sweepLegacySnapshotsBackgroundInSql,
-	tombstoneLegacyEntry,
 } from "@bastani/atomic";
 import { fauxAssistantMessage, registerFauxProvider } from "@bastani/atomic-ai/compat";
 import { afterEach, describe, test } from "vitest";
 import type { SessionEntry } from "../../packages/coding-agent/src/core/session-manager-types.js";
+import {
+	createLegacySqlSweepAdapter,
+	isLegacySnapshotEntry,
+	LEGACY_SWEEP_QUIET_WINDOW_MS,
+	sweepLegacySessionInJsonl,
+	sweepLegacySessionInSql,
+	sweepLegacySnapshotsBackgroundInSql,
+	tombstoneLegacyEntry,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { setLegacyBackgroundSweepTimingForTesting } from "../../packages/coding-agent/src/core/snapshots/legacy-sweep-scheduler.js";
 import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
 import { validateSessionEntryStructure } from "../../packages/coding-agent/src/core/storage/session/entry-structure.js";
