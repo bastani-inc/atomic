@@ -643,7 +643,6 @@ export async function collectSnapshotStoreGarbage(
 			}
 		>();
 		const reachableChainManifests = new Set<string>();
-		const liveHeadGenByChain = new Map<string, number>();
 		let headsScanned = 0;
 
 		const chainIdFromHeadKey = (headKey: string): string | undefined => {
@@ -723,6 +722,8 @@ export async function collectSnapshotStoreGarbage(
 					listAllWithStoreClock(store, "bases/", options.signal),
 				]);
 			headsScanned = Math.max(headsScanned, headMetas.length);
+			// Each pass judges supersession only from the heads it lists itself.
+			const liveHeadGenByChain = new Map<string, number>();
 			const manifestGraceCutoffMs = storeNow.getTime() - graceSeconds * 1000;
 
 			// 0. Every prepared base keeps its compact object, with or without snapshots that use it.
@@ -759,7 +760,7 @@ export async function collectSnapshotStoreGarbage(
 					typeof parsedHead.generation === "number" &&
 					Number.isSafeInteger(parsedHead.generation)
 				) {
-					liveHeadGenByChain.set(chainId, Math.max(liveHeadGenByChain.get(chainId) ?? 0, parsedHead.generation));
+					liveHeadGenByChain.set(chainId, parsedHead.generation);
 				}
 				if (typeof parsedHead.manifestKey === "string") {
 					reachableChainManifests.add(parsedHead.manifestKey);
@@ -787,9 +788,10 @@ export async function collectSnapshotStoreGarbage(
 
 			// 3. Inspect remaining manifests in `manifests/`:
 			//    - A v3 manifest is prunable ONLY when its own chain has a live head strictly past its
-			//      generation (`head.generation > manifest.generation`) AND it is older than `graceSeconds`.
-			//      This prevents pruning an in-flight save whose manifest landed before a stalled head CAS,
-			//      a manifest left behind after head loss, or a concurrent write at the current generation.
+			//      generation (`head.generation > manifest.generation`) AND it is older than `graceSeconds`,
+			//      in BOTH passes. This prevents pruning an in-flight save whose manifest landed before a
+			//      stalled head CAS, a manifest left behind after head loss (even between the two passes),
+			//      or a concurrent write at the current generation.
 			//    - Every other manifest is preserved and all of its referenced data keys are marked live.
 			for (const meta of manifestMetas) {
 				if (reachableChainManifests.has(meta.key) || processedManifests.has(meta.key)) continue;
@@ -803,12 +805,13 @@ export async function collectSnapshotStoreGarbage(
 					liveChainHeadGen !== undefined &&
 					entry.generation !== undefined &&
 					liveChainHeadGen > entry.generation;
-				if (supersededByLiveHead && pastGrace) {
+				if (supersededByLiveHead && pastGrace && (recordPrunable || prunableManifestCandidates.has(meta.key))) {
 					if (recordPrunable) {
 						prunableManifestCandidates.set(meta.key, meta);
 					}
 					continue;
 				}
+				prunableManifestCandidates.delete(meta.key);
 				const refs = extractManifestDataKeys(entry.raw, store.url, meta.key);
 				for (const ref of refs) liveKeys.add(ref);
 				processedManifests.add(meta.key);
