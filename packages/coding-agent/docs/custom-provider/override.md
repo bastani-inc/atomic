@@ -36,7 +36,8 @@ To override a built-in provider while keeping all of its built-in models and aut
      await atomic.registerProvider("google", {
        baseUrl: "https://GATEWAY_HOST/google",
        headers: {
-         // Supports $ENV_VAR, ${ENV_VAR}, !command, or literal values.
+         // Supports $ENV_VAR, ${ENV_VAR}, !command, or literal values
+         // ($$ for $, $! for leading !).
          "X-Corp-Auth": "$CORP_AUTH_TOKEN",
        },
      });

@@ -13,7 +13,7 @@ Extension registration interfaces live in `@bastani/atomic`, while core provider
 | Package | Exports |
 | --- | --- |
 | `@bastani/atomic` | `ExtensionAPI`, `ProviderConfig`, `ProviderModelConfig`, `ProviderChatModelConfig`, `ProviderImageModelConfig`, `ProviderClassifierModelConfig`, `ProviderCompactorModelConfig`, `ProviderAliasConfig`, `AtomicProviderCompat`, `OAuthRefreshRejectedError`, `isOAuthRefreshRejectedError` |
-| `@bastani/atomic-ai` | `Provider`, `ProviderAuth`, `ApiKeyAuth`, `OAuthAuth`, `ProviderImages`, `ProviderClassifier`, `RefreshModelsContext`, `ModelsStoreEntry`, `ModelsPublication`, `Credential`, `OAuthCredentials`, `OAuthLoginCallbacks`, `OAuthRefreshRejectedError`, `Api`, `ImageApi`, `ClassifierApi`, `CompactorApi`, `Model`, `Context`, `TranscriptContext`, `SimpleStreamOptions`, `AssistantMessageEventStream`, `createAssistantMessageEventStream`, `calculateCost`, `getCurrentSystemPrompt`, `getCurrentTools`, `ToolCallArgumentsStream`, `SystemOneCompat`, `ImageModelCapabilities`, `ModelInputLimits` |
+| `@bastani/atomic-ai` | `Provider`, `ProviderAuth`, `ApiKeyAuth`, `OAuthAuth`, `ProviderImages`, `ProviderClassifier`, `RefreshModelsContext`, `ModelsStoreEntry`, `ModelsPublication`, `Credential`, `OAuthCredentials`, `OAuthLoginCallbacks`, `OAuthRefreshRejectedError`, `Api`, `ImageApi`, `ClassifierApi`, `CompactorApi`, `Model`, `ModelThinkingLevel`, `Context`, `TranscriptContext`, `SimpleStreamOptions`, `AssistantMessageEventStream`, `createAssistantMessageEventStream`, `calculateCost`, `getCurrentSystemPrompt`, `getCurrentTools`, `ToolCallArgumentsStream`, `SystemOneCompat`, `ImageModelCapabilities`, `ModelInputLimits` |
 
 ## Extension methods
 
@@ -32,7 +32,7 @@ The following table summarizes each method's parameters, return value, and error
 
 | Method | Description |
 | --- | --- |
-| `registerProvider(name, config)` | Registers or updates a provider from a `ProviderConfig` object. `name` is the provider ID; `config` is the provider configuration. Calling again for the same `name` merges defined fields over the previous registration, except when setting or replacing `aliasOf`, which resets it. Returns a `Promise<void>`. Thrown when `config` is missing, an alias registration is invalid (empty or equal IDs, extra fields besides `name`, existing non-alias target, alias of an alias, or unavailable source), `streamSimple` omits `api`, or custom models omit `api` or `baseUrl`. |
+| `registerProvider(name, config)` | Registers or updates a provider from a `ProviderConfig` object. `name` is the provider ID; `config` is the provider configuration. Calling again for the same `name` merges defined fields over the previous registration, except when setting or replacing `aliasOf`, which resets it. Returns a `Promise<void>`. Thrown when `config` is missing, an alias registration is invalid (empty or equal IDs, extra fields besides `name`, existing non-alias target, alias of an alias, or unavailable source), `streamSimple` omits `api`, custom models omit `api` or `baseUrl`, or model limits (`contextWindow`, `maxTokens`, `timeoutMs`) are invalid. |
 | `registerProvider(provider)` | Registers a native `Provider` instance from `@bastani/atomic-ai`. Returns a `Promise<void>`. Thrown when `provider.id` is empty. |
 | `registerProviderAlias(config)` | Creates an account alias for an existing provider from `ProviderAliasConfig`. Returns a `Promise<void>`. Thrown when `config.id` or `config.provider` is empty or equal, `config.id` matches an existing non-alias provider, or `config.provider` is unavailable or itself an alias. |
 | `unregisterProvider(name)` | Removes the extension-registered provider or alias matching `name` and restores any overridden built-in provider. Calling with an unknown `name` is a no-op. Returns a `Promise<void>`. |
@@ -143,15 +143,6 @@ interface ProviderConfig {
 `ProviderModelConfig` is a discriminated union of chat (`type?: "chat"`), image (`type: "image"`), classifier (`type: "classifier"`), and compactor (`type: "compactor"`) definitions:
 
 ```typescript
-type ThinkingLevelKey =
-  | "off"
-  | "minimal"
-  | "low"
-  | "medium"
-  | "high"
-  | "xhigh"
-  | "max";
-
 interface ProviderModelConfigBase {
   /** Model ID (for example "claude-sonnet-4-5"). */
   id: string;
@@ -199,18 +190,22 @@ interface ProviderChatModelConfig extends ProviderModelConfigBase {
   type?: "chat";
   api?: Api;
   reasoning: boolean;
-  thinkingLevelMap?: Partial<Record<ThinkingLevelKey, string | null>>;
+  /**
+   * Maps ModelThinkingLevel ("off" | "minimal" | "low" | "medium" | "high" |
+   * "xhigh" | "max") to provider values; null marks a level unsupported.
+   */
+  thinkingLevelMap?: Partial<Record<ModelThinkingLevel, string | null>>;
   contextWindow: number;
   maxTokens: number;
   /** Prompt cache lifetimes in seconds for short and long retention tiers. */
   promptCache?: { short?: number; long?: number };
   samplingParams?: Record<string, unknown>;
   /**
-   * Sampling parameter overrides applied per Atomic thinking level
+   * Sampling parameter overrides applied per ModelThinkingLevel
    * on top of `samplingParams`.
    */
   samplingParamsByThinkingLevel?: Partial<
-    Record<ThinkingLevelKey, Record<string, unknown>>
+    Record<ModelThinkingLevel, Record<string, unknown>>
   >;
   /**
    * API-specific compatibility overrides (including Atomic's

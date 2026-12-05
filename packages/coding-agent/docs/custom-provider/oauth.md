@@ -239,7 +239,7 @@ The existing catalog remains selectable while a refresh runs. Each provider sett
 
 Use these checks when a custom OAuth flow doesn't behave as expected:
 
-- **`atomic auth login` reports provider not found:** Shell `atomic auth login` doesn't load extensions. Start an interactive session and sign in with `/login <provider>`.
+- **`atomic auth login` prints `Unknown provider "<provider>".`:** Shell `atomic auth login` doesn't load extensions. Start an interactive session and sign in with `/login <provider>`.
 - **Refresh tokens rotate on the server but aren't saved:** Remove any custom short timeout inside `refreshToken()` and pass Atomic's `signal` directly to `fetch()`.
 - **Rejected refresh doesn't prompt for `/login`:** Throw `OAuthRefreshRejectedError` with the provider error code (`invalid_grant`, `refresh_token_expired`, `refresh_token_reused`, or `refresh_token_invalidated`) or `HTTP 401`.
 

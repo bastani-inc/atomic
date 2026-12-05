@@ -225,7 +225,7 @@ To add Google AI Studio models such as Gemma 4, configure `google-generative-ai`
 }
 ```
 
-After you export `GEMINI_API_KEY` and reload Atomic, open `/model` and select `google-studio/gemma-4-31b-it` to confirm that it appears.
+Export `GEMINI_API_KEY`, start Atomic from that shell, then open `/model` and select `google-studio/gemma-4-31b-it` to confirm that it appears.
 
 ## Catalog refresh and startup defaults
 

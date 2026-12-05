@@ -75,11 +75,11 @@ For GitHub Copilot requests, Atomic classifies failures into `GitHubCopilotError
 
 The following SDK helpers inspect, classify, and serialize these errors (exported from `@bastani/atomic` and `@bastani/atomic-ai` unless noted):
 
-- `getGitHubCopilotError()`: Gets the typed `GitHubCopilotError` attached to a message or failure, or returns `undefined`.
+- `getGitHubCopilotError()`: Gets the latest valid typed `GitHubCopilotError` recorded in an assistant message's `diagnostics`, or returns `undefined`.
 - `findGitHubCopilotError()`: Gets the first `GitHubCopilotError` in an error's cause chain, or returns `undefined`.
-- `classifyGitHubCopilotFailure()`: Classifies a raw Copilot failure into the matching `GitHubCopilotError` subclass.
+- `classifyGitHubCopilotFailure()`: Classifies a raw Copilot failure into the matching `GitHubCopilotError` subclass, or returns `undefined` when the failure never reached Copilot.
 - `describeGitHubCopilotModel()`: Gets capability metadata for a GitHub Copilot `Model`, or returns `undefined`.
-- `serializeGitHubCopilotError()` / `deserializeGitHubCopilotError()`: Serializes a `GitHubCopilotError` to a JSON-safe object and reconstructs it.
+- `serializeGitHubCopilotError()` / `deserializeGitHubCopilotError()`: Serializes a `GitHubCopilotError` to a JSON-safe object and reconstructs it (`deserializeGitHubCopilotError()` returns `undefined` for any value that isn't a valid serialized `GitHubCopilotError`).
 - `isGitHubCopilotError()` / `isRetryableGitHubCopilotError()` / `isGitHubCopilot*Error()`: Checks whether an error matches the base class, is retryable, or matches a specific subclass. Returns `true` if the error matches; `false` otherwise.
 - `GITHUB_COPILOT_ERROR_DIAGNOSTIC` (from `@bastani/atomic` and `@bastani/atomic-ai`) and `GITHUB_COPILOT_INFERRED_STOP_REASON_DIAGNOSTIC` (from `@bastani/atomic-ai`): Diagnostic entry type constants recorded on assistant messages.
 </Accordion>

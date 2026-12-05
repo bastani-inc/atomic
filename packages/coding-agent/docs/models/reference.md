@@ -45,7 +45,7 @@ Provider entries in `models.json` control endpoints, credentials, default header
   "apiKey": "!op read 'op://vault/item/credential'"
   ```
 
-- **Environment variable:** `"$ENV_VAR"` or `"${ENV_VAR}"` interpolates the variable from the environment. Empty environment variables (`API_KEY=""`) count as unset. If any variable in a composite string (`"${<partA>}_${<partB>}"`) is unset or empty, the entire value fails to resolve. The following example references an environment variable:
+- **Environment variable:** `"$ENV_VAR"` or `"${ENV_VAR}"` interpolates the variable from the environment. Empty environment variables (`API_KEY=""`) count as unset. If any variable in a composite string (`"${PART_A}_${PART_B}"`) is unset or empty, the entire value fails to resolve. The following example references an environment variable:
 
   ```json
   "apiKey": "$PROVIDER_API_KEY"
