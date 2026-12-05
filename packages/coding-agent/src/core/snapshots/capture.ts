@@ -81,6 +81,7 @@ import {
 	writePendingSaveMarker,
 } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
+import { ensurePrivateStateFolder } from "./private-state.js";
 import { type TurnEndSupport, turnEndSupportForWorktree } from "./turn-end.js";
 import {
 	assertValidBaseId,
@@ -1105,7 +1106,7 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 		if (!alreadyMounted && options.force !== true) {
 			await assertMountPointEmptyBeforeFreshMount(mountPoint);
 		}
-		await mkdir(stateDir, { recursive: true });
+		await ensurePrivateStateFolder(stateDir);
 		const imagePath = options.imagePath
 			? resolve(options.imagePath)
 			: join(stateDir, `worktree${imageExtensionForFormat(format)}`);
@@ -1562,7 +1563,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 
 		let baseRef: BlockdiffImageBaseRef;
 		let localBasePath: string;
-		await mkdir(stateDir, { recursive: true });
+		await ensurePrivateStateFolder(stateDir);
 		const tmpRoot = join(dirname(imagePath), ".atomic-save-tmp");
 		await mkdir(tmpRoot, { recursive: true });
 		// Reclaim any stale temporary directories, image copies and probe files left by dead crashed save processes.
