@@ -4,8 +4,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { createGitEnvironment } from "@bastani/atomic";
 import { describe, test } from "vitest";
+import { createGitEnvironment } from "../../packages/coding-agent/src/utils/git-env.js";
 import {
 	currentBranchName,
 	extractJsonArray,
@@ -195,45 +195,69 @@ describe("release-docs update artifact validation", () => {
 });
 
 describe("release-docs PR verification", () => {
-	test("verifies a matching open PR returned by gh", () => {
-		const result = verifyReleaseDocsPr("feature/docs", "main", "/repo", () => ({
-			command: "gh pr list --head feature/docs --base main",
-			ok: true,
-			output: JSON.stringify({
-				url: "https://github.com/acme/repo/pull/1",
-				headRefName: "feature/docs",
-				baseRefName: "main",
-				state: "OPEN",
-			}),
+	const head = "0123456789abcdef0123456789abcdef01234567";
+	const pullRequest = {
+		url: "https://github.com/bastani-inc/atomic/pull/1",
+		headRefName: "feature/docs",
+		headRefOid: head,
+		headRepository: { nameWithOwner: "bastani-inc/atomic" },
+		baseRefName: "main",
+		state: "OPEN",
+	};
+	const fork = {
+		...pullRequest,
+		url: "https://github.com/bastani-inc/atomic/pull/2",
+		headRepository: { nameWithOwner: "contributor/atomic" },
+	};
+	const newerHead = "0123456789abcdef0123456789abcdef01234568";
+	const verify = (prs: (typeof pullRequest)[], ghOk = true, localHead = head) =>
+		verifyReleaseDocsPr("feature/docs", head, "main", "/repo", (command) => ({
+			command,
+			ok: command === "git" || ghOk,
+			output: command === "git" ? localHead : JSON.stringify(prs),
 		}));
 
+	test("rejects a same-name docs PR from a fork", () => {
+		const result = verify([fork]);
+		assert.equal(result.ok, false);
+		assert.equal(result.url, undefined);
+	});
+
+	test("verifies the exact open Atomic PR even when a same-name fork appears first", () => {
+		const result = verify([fork, pullRequest]);
 		assert.equal(result.ok, true);
-		assert.equal(result.url, "https://github.com/acme/repo/pull/1");
+		assert.equal(result.url, pullRequest.url);
+	});
+
+	test("rejects a stale head in the right repository and branch", () => {
+		const result = verify([{ ...pullRequest, headRefOid: newerHead }]);
+		assert.equal(result.ok, false);
+		assert.equal(result.url, undefined);
+		assert.match(result.summary, /found 0/);
+	});
+
+	test("rejects a local change after the push even when the PR head changed with it", () => {
+		const result = verify([{ ...pullRequest, headRefOid: newerHead }], true, newerHead);
+		assert.equal(result.ok, false);
+		assert.equal(result.url, undefined);
+		assert.match(result.summary, /not the pushed docs commit/);
+	});
+
+	test("rejects more than one exact open PR", () => {
+		const result = verify([pullRequest, { ...pullRequest, url: "https://github.com/bastani-inc/atomic/pull/3" }]);
+		assert.equal(result.ok, false);
+		assert.equal(result.url, undefined);
+		assert.match(result.summary, /found 2/);
 	});
 
 	test("rejects a gh PR result with the wrong base branch", () => {
-		const result = verifyReleaseDocsPr("feature/docs", "main", "/repo", () => ({
-			command: "gh pr list --head feature/docs --base main",
-			ok: true,
-			output: JSON.stringify({
-				url: "https://github.com/acme/repo/pull/1",
-				headRefName: "feature/docs",
-				baseRefName: "develop",
-				state: "OPEN",
-			}),
-		}));
-
+		const result = verify([{ ...pullRequest, baseRefName: "develop" }]);
 		assert.equal(result.ok, false);
-		assert.match(result.summary, /did not return an open PR matching/);
+		assert.match(result.summary, /found 0/);
 	});
 
 	test("reports gh command failure during PR verification", () => {
-		const result = verifyReleaseDocsPr("feature/docs", "main", "/repo", () => ({
-			command: "gh pr list --head feature/docs --base main",
-			ok: false,
-			output: "not found",
-		}));
-
+		const result = verify([], false);
 		assert.equal(result.ok, false);
 		assert.match(result.summary, /Unable to verify release docs PR with gh/);
 	});
