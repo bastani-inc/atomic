@@ -4,9 +4,9 @@ sidebarTitle: "Drive over RPC"
 description: "Drive a long-lived Atomic process over stdin and stdout using newline-delimited JSON commands, concurrency lanes, and streamed events."
 ---
 
-RPC mode runs Atomic headless over a JSON Lines protocol on stdin and stdout. Use it to integrate Atomic into non-Node languages, editors, IDEs, or custom UIs.
+Use this guide if you drive a long-lived Atomic process over stdin and stdout from another program, editor, IDE, or non-Node host using newline-delimited JSON commands. By the end of this page, you can start RPC mode, send correlated commands across both concurrency lanes, manage worktree snapshots and rotating credentials over RPC, and shut down cleanly.
 
-If you are building a Node.js or TypeScript application, you can embed `AgentSession` directly with the [TypeScript SDK](/sdk) or use the typed `RpcClient` exported from `@bastani/atomic` (see [Connect with RPC clients](/rpc/examples)). Compare all four programmatic modes on [Choose an integration mode](/programmatic).
+If you're building a Node.js or TypeScript app, you can embed `AgentSession` directly with the [TypeScript SDK](/sdk) or use the typed `RpcClient` exported from `@bastani/atomic` (see [Connect with RPC clients](/rpc/examples)). To compare all four programmatic modes, see [Choose an integration mode](/programmatic).
 
 ## Reference pages
 
@@ -25,27 +25,29 @@ If you are building a Node.js or TypeScript application, you can embed `AgentSes
   </Card>
 </Columns>
 
-## Starting RPC mode
+## Start RPC mode
+
+Start a headless RPC session with the following command:
 
 ```bash
-atomic --mode rpc [options]
+atomic --mode rpc [OPTIONS]
 ```
 
-Common startup options:
+Common startup options include the following flags:
 
-- `--provider <name>`: select the model provider (`anthropic`, `openai`, `google`, and others).
-- `--model <pattern>`: select a model by `provider/id` or pattern, with optional `:<thinking>` level.
-- `--models <patterns>`: restrict scoped models (comma-separated patterns).
-- `--thinking <level>`: set the initial thinking level.
-- `--session <id>` / `--continue` (`-c`) / `--resume` (`-r`): open or resume a stored session.
-- `--name <name>` / `-n <name>`: set the session display name at startup.
-- `--no-session`: run without a resumable session (released idle history may still page to disk; see [Sessions](/sessions)).
-- `--session-dir <path>`: select a JSONL session storage and lookup directory.
-- `--session-store <path>`: select a SQLite session database file (cannot be combined with `--session-dir` or `--no-session`).
-- `--session-prefix <prefix>`: table prefix for `--session-store` (requires `--session-store`; defaults to empty).
-- `--storage '<json>'` / `--storage-file <path>`: select storage for this process's sessions.
-- `--snapshots` / `--no-snapshots` / `--snapshots-storage <url>` / `--snapshots-credential-file <path>`: configure workspace snapshot storage for this process (see [Store snapshots in the cloud](/worktree-snapshots/cloud-storage) and [`set_snapshots`](/rpc/protocol#set_snapshots)).
-- `--tools <list>` / `--no-tools` / `--exclude-tools <list>`: control which tools are active.
+- `--provider NAME`: Select the model provider (`anthropic`, `openai`, `google`, and others).
+- `--model PATTERN`: Select a model by `provider/id` or pattern, with optional `:THINKING` level.
+- `--models PATTERNS`: Restrict scoped models (comma-separated patterns).
+- `--thinking LEVEL`: Set the initial thinking level.
+- `--session ID` / `--continue` (`-c`) / `--resume` (`-r`): Open or resume a stored session.
+- `--name NAME` / `-n NAME`: Set the session display name at startup.
+- `--no-session`: Run without a resumable session (released idle history might still page to disk; see [Sessions](/sessions)).
+- `--session-dir PATH`: Select a JSONL session storage and lookup directory.
+- `--session-store PATH`: Select a SQLite session database file (can't combine with `--session-dir` or `--no-session`).
+- `--session-prefix PREFIX`: Table prefix for `--session-store` (requires `--session-store`; defaults to empty).
+- `--storage JSON` / `--storage-file PATH`: Select storage for this process's sessions.
+- `--snapshots` / `--no-snapshots` / `--snapshots-storage URL` / `--snapshots-base-storage URL` / `--snapshots-credential-file PATH` / `--snapshots-base-credential-file PATH` / `--snapshots-chain ID` / `--snapshots-engine MODE`: Configure worktree snapshot storage for this process (see [Worktree snapshots over RPC](#worktree-snapshots-over-rpc) and [Store snapshots in the cloud](/worktree-snapshots/cloud-storage)).
+- `--tools LIST` / `--no-tools` / `--exclude-tools LIST`: Control which tools are active.
 
 <Note>
 `@file` CLI arguments are **not supported** in RPC mode; passing any `@file` argument writes an error to stderr and exits immediately with code `1`. Send file content or base64 `images` inside `prompt`, `steer`, or `follow_up` commands instead.
@@ -65,13 +67,13 @@ If a saved default `provider/model` names a provider that remains unsupported af
 
 On compacted or branched sessions, `get_entries` and `get_tree` return the loaded context window, while `get_fork_messages` still includes prompts from older branches using short picker labels. Use [`get_history_page`](/rpc/protocol#get_history_page) (following `nextCursor`) and [`get_history_chunk`](/rpc/protocol#get_history_chunk) to read older entries and oversized items.
 
-### Waiting for turns to finish (`agent_settled` vs. `agent_end`)
+### Wait for turns to finish (`agent_settled` versus `agent_end`)
 
 A single `prompt` can trigger retries, model fallbacks, automatic compaction recovery, or queued turns:
 
-- Check the `prompt` response's `data.disposition` first. If `disposition` is `"handled"`, an extension command or input hook consumed the message and **no turn started** — do not wait for `agent_end` or `agent_settled`.
+- Check the `prompt` response's `data.disposition` first. If `disposition` is `"handled"`, an extension command or input hook consumed the message and **no turn started** — don't wait for `agent_end` or `agent_settled`.
 - `agent_end` fires after **one** low-level agent loop finishes, even when a retry (`retryPending: true`), post-compaction continuation, or queued follow-up is about to run next.
-- **`agent_settled`** fires once the entire turn chain finishes with no automatic work remaining (`{ "type": "agent_settled", "aborted": false }`). Wait for `agent_settled` rather than `agent_end` before closing stdin or treating a multi-step prompt as done.
+- **`agent_settled`** fires after the entire turn chain finishes with no automatic work remaining (`{ "type": "agent_settled", "aborted": false }`). Wait for `agent_settled` rather than `agent_end` before closing stdin or treating a multi-step prompt as done.
 
 ## Command execution and concurrency
 
@@ -79,18 +81,18 @@ Atomic dispatches stdin frames across two lanes so cancellations and extension U
 
 | Lane | Commands | Behavior |
 | --- | --- | --- |
-| **Sequential (FIFO) lane** | Ordinary commands (`get_state`, `set_model`, `switch_session`, `compact`, `prompt`, etc.) | Executed strictly one at a time in arrival order. `prompt` responds once preflight completes and detaches immediately so later commands run while the turn streams. In standalone RPC mode, `compact` holds this lane until compaction completes. |
-| **Concurrent / control lane** | Interrupts (`abort`, `cancel_login_provider`, `abort_compaction`, `abort_branch_summary`, `abort_retry`, `abort_bash`, `pause_queued_messages`, `resume_queued_messages`, `clear_queue`), `extension_ui_response`, and concurrent commands (`bash`, `user_bash`, `refresh_models`, `get_usage`, `set_compaction_model`, `set_decision_model`, `start_pending_recovery`, `stop_all_background`) | Bypass the sequential queue and run immediately even while an ordinary command (such as `compact` or a slow `switch_session`) is in flight. |
+| **Sequential (FIFO) lane** | Ordinary commands (such as `get_state`, `set_model`, `switch_session`, `compact`, `set_snapshots`, `save_snapshot`, and `prompt`) | Runs strictly one at a time in arrival order. `prompt` responds after preflight completes and detaches immediately so later commands run while the turn streams. In standalone RPC mode, `compact` holds this lane until compaction completes. |
+| **Concurrent / control lane** | Interrupts (`abort`, `cancel_login_provider`, `abort_compaction`, `abort_branch_summary`, `abort_retry`, `abort_bash`, `pause_queued_messages`, `resume_queued_messages`, `clear_queue`), `extension_ui_response`, and concurrent commands (`bash`, `user_bash`, `refresh_models`, `get_usage`, `set_compaction_model`, `set_decision_model`, `start_pending_recovery`, `stop_all_background`) | Bypasses the sequential queue and runs immediately even while an ordinary command (such as `compact` or a slow `switch_session`) is in flight. |
 
-Because the first sequential frame starts synchronously before the next line is read, a follow-up interrupt sent immediately after a command cannot overtake the command's initialization.
+Because the first sequential frame starts synchronously before the next line is read, a follow-up interrupt sent immediately after a command can't overtake the command's initialization.
 
 ### Framing
 
 RPC mode uses strict JSONL framing with LF (`\n`) as the only record delimiter.
 
-Atomic imposes no line-size cap on RPC JSONL records; commands, responses, and events serialize in full. Account for memory and latency on large tool outputs or images, and do not enforce smaller line limits unless you intend to reject valid output.
+Atomic imposes no line-size cap on RPC JSONL records; commands, responses, and events serialize in full. Account for memory and latency on large tool outputs or images, and don't enforce smaller line limits unless you intend to reject valid output.
 
-Client framing rules:
+Follow these framing rules in your client:
 
 - Split records on `\n` only.
 - Strip an optional trailing `\r` from `\r\n` lines.
@@ -100,12 +102,33 @@ Client framing rules:
 Node's `readline` module is **not** protocol-compliant because it splits on `U+2028` and `U+2029`, which are valid unescaped inside JSON strings. Similarly, Python's `text=True` universal newlines mode splits on bare `\r`; always read raw bytes and split strictly on `b"\n"`.
 </Warning>
 
+## Worktree snapshots over RPC
+
+Worktree snapshots are off by default on fresh installs and after upgrading from 0.10.x. In RPC mode, snapshots are effectively on (`enabled: true` in `get_state.snapshots`) only when requested on (`requested: true`) and backed by valid `storage`. If snapshots are requested on without valid storage, Atomic writes no snapshot data anywhere, reports one clear notice (and populates `get_state.snapshots.configError`), and keeps the RPC session running normally.
+
+Hosts running RPC inside untrusted workspaces should also set `ATOMIC_SETTINGS_SOURCES=env,flags` so project or user `settings.json` files can't override snapshot storage or `mountHelper`.
+
+The following RPC commands manage worktree snapshots for the active session:
+
+| Command | Purpose |
+| --- | --- |
+| `set_snapshots` | Updates session-scoped snapshot configuration (`enabled`, `storage`, `chain`, `credential`) without writing `settings.json` unless `"persist": true` is passed. Secrets in `credential` stay in memory and are never written to disk or echoed back. |
+| `get_state` | Returns `data.snapshots` showing both `requested` and effective `enabled` state, provenance (`source`, `storageSource`, `chainSource`), storage URL and type, active engine, non-secret `credential` metadata (`type`, `expiresAt`, `source`), `last` snapshot summary, and `configError` if misconfigured. |
+| `save_snapshot` | Saves a quiesced disk-image snapshot (`reason`: `"manual"` or `"release"`, optional `stopBackgroundWork` and `newChain`) and responds only after objects, manifest, and chain head are durable. |
+| `list_snapshots` | Lists retained generations and the store head summary (including opaque `attestation`) for the active or named `chain`. |
+| `rollback_snapshot` | Restores an earlier generation (`to`: generation number or snapshot ID) and publishes a new head at `head + 1` after mount succeeds. |
+| `fork_snapshot` | Starts generation 1 of a new chain from a stored generation (`fromChain`) or the current local worktree (`newChain: true`). |
+
+Atomic streams three snapshot events over stdout: `snapshot_saved`, `snapshot_save_failed` (with `report.error` including `code`, `message`, `retryable`, and optional `conflict`), and `snapshot_restored` (emitted once per session after binding with the open restore report). See [Worktree snapshots reference](/worktree-snapshots/reference) for exact request and response schemas.
+
 ## Shutdown and signals
 
-- Closing stdin, `SIGTERM`, and `SIGHUP` start an orderly shutdown that disposes the active session before exiting. Once shutdown begins, closing stdin or sending a single signal does not interrupt cleanup, so closing stdin and sending `SIGTERM` together still lets disposal finish.
-- Standalone RPC mode does not register `SIGHUP` on Windows, and skips `SIGHUP` on Unix when the process inherits `SIG_IGN` (for example under `nohup`).
-- A second signal exits immediately (`143` for `SIGTERM`, `129` for `SIGHUP`), and `SIGKILL` always terminates immediately. Orderly shutdown exits with code `0`; if disposal fails, Atomic emits a [`shutdown_error`](/rpc/protocol#shutdown_error) event and exits with code `1` (or the signal's exit code when a signal started shutdown).
-- An extension can call `ctx.shutdown()` to end an idle RPC session without another client command. Shutdown waits for any active command response and running turn; a request sent during extension-started compaction outside a turn runs once compaction completes.
+RPC mode shuts down cleanly on EOF or POSIX signals according to these rules:
+
+- Closing stdin, `SIGTERM`, and `SIGHUP` start an orderly shutdown that disposes the active session before exiting. After shutdown begins, closing stdin or sending a single signal doesn't interrupt cleanup, so closing stdin and sending `SIGTERM` together still lets disposal finish.
+- Standalone RPC mode doesn't register `SIGHUP` on Windows, and skips `SIGHUP` on Unix when the process inherits `SIG_IGN` (for example under `nohup`).
+- A second signal exits immediately (`143` for `SIGTERM`, `129` for `SIGHUP`), and `SIGKILL` always exits immediately. Orderly shutdown exits with code `0`; if disposal fails, Atomic emits a [`shutdown_error`](/rpc/protocol#shutdown_error) event and exits with code `1` (or the signal's exit code when a signal started shutdown).
+- An extension can call `ctx.shutdown()` to end an idle RPC session without another client command. Shutdown waits for any active command response and running turn; a request sent during extension-started compaction outside a turn runs after compaction completes.
 - [`abort`](/rpc/protocol#abort) holds queued messages (like pressing `Esc` in the TUI) so a client can abort and close stdin safely, preserving queued completion notices for the next session instead of failing disposal.
 
 ## Example Python client
