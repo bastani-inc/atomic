@@ -1,3 +1,4 @@
+import type { CallToolResult } from "../extensions/mcp/client/protocol/content.js";
 import type { SourceInfo } from "./source-info.ts";
 
 export type McpExposure = "codemode" | "deferred" | "direct" | "hidden";
@@ -34,6 +35,52 @@ export interface McpServerContribution {
 	origin: "package" | "extension";
 	sourceInfo: SourceInfo;
 }
+/** What an MCP server answered to `tools/call`: its content blocks, structured content and error flag, as sent. */
+export type McpToolCallResult = CallToolResult;
+export interface McpToolCallOptions {
+	/** Cancels the call, including the wait for the server's connection. */
+	signal?: AbortSignal;
+}
+/** The extension calling `callMcpTool()`: its path, as the loader recorded it before the extension ran. */
+export interface McpToolCaller {
+	readonly path: string;
+}
+/**
+ * The server the session is about to call for a name: a package or extension contribution, by its exact name, or an
+ * `mcp.json` entry, with the file that defined it.
+ */
+export type McpToolCallTarget =
+	| { kind: "contribution"; name: string }
+	/**
+	 * `scope`: the `mcp.json` whose entry the session uses; a project entry that only turns the global one on or off, or
+	 * changes its exposure, keeps it global. `grantedTo`: the `packages` entries the global `mcp.json`'s
+	 * `extensionAccess` lets call it.
+	 */
+	| { kind: "file"; name: string; scope: "global" | "project"; grantedTo: readonly string[] };
+/** The `code` of each error `callMcpTool()` itself raises; errors from the server or the network carry none. */
+export type McpToolCallErrorCode =
+	| "McpServerNotCallable"
+	| "McpServerNotGranted"
+	| "McpNotStarted"
+	| "McpServerNotConfigured"
+	| "McpServerDisabled"
+	| "McpServerStarting"
+	| "McpSignInRequired"
+	| "McpRequestTimedOut";
+export function mcpToolCallError(code: McpToolCallErrorCode, message: string): Error & { code: McpToolCallErrorCode } {
+	return Object.assign(new Error(message), { code });
+}
+/**
+ * Calls a tool through the session's connection to an MCP server; the built-in MCP integration provides it. It calls
+ * `permit` with the server it is about to call, right before the call; `permit` throws a refusal.
+ */
+export type McpToolCallHandler = (
+	server: string,
+	tool: string,
+	args: Record<string, unknown>,
+	options: McpToolCallOptions,
+	permit: (target: McpToolCallTarget) => void,
+) => Promise<McpToolCallResult>;
 export interface McpOAuthConfig {
 	clientId?: string;
 	clientSecret?: string;

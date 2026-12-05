@@ -10,6 +10,8 @@ export interface SourceInfo {
 	scope: SourceScope;
 	origin: SourceOrigin;
 	baseDir?: string;
+	/** The root of the package a package resource (`origin: "package"`) came from, as the package manager resolved it. */
+	packageRoot?: string;
 	configurationOrigin?: ResourceConfigurationOrigin;
 }
 
@@ -41,6 +43,9 @@ export function createSourceInfo(path: string, metadata: PathMetadata): SourceIn
 		scope: metadata.scope,
 		origin: metadata.origin,
 		baseDir: metadata.baseDir,
+		...(metadata.origin === "package" && metadata.packageRoot !== undefined
+			? { packageRoot: metadata.packageRoot }
+			: {}),
 		configurationOrigin: metadata.configurationOrigin,
 	};
 }

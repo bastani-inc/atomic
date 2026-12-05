@@ -110,6 +110,8 @@ interface ServerReport {
 	transport: string;
 	/** The provider whose token the server receives, from `auth.provider`. */
 	authProvider?: string;
+	/** The `packages` entries whose extensions the global mcp.json's `extensionAccess` lets call the server. */
+	extensionAccess?: string[];
 	state: string;
 	tools: string[];
 	/** Tools whose exposure differs from the server's, from `toolExposure`. */
@@ -611,6 +613,13 @@ async function list(
 	const reports = await Promise.all(
 		loaded.servers.map(async (entry): Promise<ServerReport> => {
 			const authProvider = getAuthProvider(entry);
+			// A grant reaches only the global file's own entry, not one the project's file defines in its place.
+			const extensionAccess =
+				(entry.scope ?? "global") === "global"
+					? Object.entries(loaded.extensionAccess ?? {}).flatMap(([pkg, servers]) =>
+							servers.includes(entry.name) ? [pkg] : [],
+						)
+					: [];
 			const report: ServerReport = {
 				name: entry.name,
 				scope: entry.scope ?? "global",
@@ -620,6 +629,7 @@ async function list(
 				exposure: entry.config.exposure ?? "codemode",
 				transport: describeTransport(entry),
 				...(authProvider ? { authProvider } : {}),
+				...(extensionAccess.length > 0 ? { extensionAccess } : {}),
 				state: "disabled",
 				tools: [],
 			};
@@ -669,6 +679,8 @@ async function list(
 		log(`${report.name}: ${state} (${report.exposure}, ${report.scope})`);
 		log(`  ${report.transport}`);
 		if (report.override) log(`  project override: ${report.override}`);
+		if (report.extensionAccess)
+			log(`  extension access: ${report.extensionAccess.map(terminalDisplayText).join(", ")}`);
 		if (report.state === "needs-auth") {
 			log(
 				report.authProvider

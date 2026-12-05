@@ -1,6 +1,6 @@
 {
     "$schema": "https://json.schemastore.org/tsconfig",
-    "display": "Strict TypeScript 5.x",
+    "display": "Strict TypeScript for a bundler",
     "compilerOptions": {
         // =========================================================================
         // STRICTNESS (Maximum Type Safety)
@@ -42,7 +42,6 @@
         // =========================================================================
         // PATH ALIASES
         // =========================================================================
-        "baseUrl": ".",
         "paths": {
             "@/*": [
                 "./src/*"
