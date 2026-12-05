@@ -36,7 +36,7 @@ Why turn worktree snapshots on:
 
 - **Fast wakes on fresh machines:** Restoring transfers only changed 8 MiB chunks over a cached prepared base, keeping build outputs and installed dependencies intact.
 - **Safe rollback:** Every save adds a new generation without erasing earlier ones, so you can roll back to any saved generation.
-- **Zero-risk experiments:** Fork any saved generation—or your current unsaved edits—into a separate chain without modifying the original chain.
+- **Safe experiments:** Fork any saved generation—or your current unsaved edits—into a separate chain without modifying the original chain.
 
 ## Off by default and the storage requirement
 
@@ -226,13 +226,14 @@ Avoid setting `snapshots.chain` in global `~/.atomic/agent/settings.json`, becau
 
 ### Restore safely and roll back
 
-Restore the latest snapshot for a chain onto a machine running the same operating system:
+Restore the latest snapshot for a chain onto a machine running the same operating system, then `cd` into the folder after the restore finishes:
 
 ```bash
-atomic snapshots restore --chain CHAIN_ID --into /work/repo
+atomic snapshots restore --chain CHAIN_ID --into "$HOME/work/REPO_NAME"
+cd "$HOME/work/REPO_NAME"
 ```
 
-Replace `CHAIN_ID` with the chain ID printed by `save` or `status`.
+Replace `CHAIN_ID` with the chain ID printed by `save` or `status`, and `REPO_NAME` with your target folder name (run `restore` from outside the target folder and `cd` into it afterward so your shell isn't left pinned to the directory underneath the mount).
 
 Atomic verifies the cached base's size and SHA-256 and checks every downloaded chunk before applying onto a writable image. Restoring never discards unsaved local edits silently (any write to the image since the last save or restore—even one made in the same second or touching only file metadata—counts as unsaved):
 
@@ -258,6 +259,8 @@ atomic snapshots fork \
   --generation 1 \
   --chain EXPERIMENT_CHAIN
 ```
+
+Replace `CHAIN_ID` with your source chain ID and `EXPERIMENT_CHAIN` with a new chain ID of your choice, such as `wt-experiment-1` (chain IDs may contain ASCII letters, digits, `.`, `_`, and `-`, and can't be `.` or `..`).
 
 When two machines share one chain without a coordinator (such as two laptops):
 
