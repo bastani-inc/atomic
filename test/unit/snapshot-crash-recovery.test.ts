@@ -1,0 +1,274 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { afterEach, describe, test } from "vitest";
+import {
+	initSnapshotWorktree,
+	isSnapshotError,
+	listSnapshotGenerations,
+	readChainMarker,
+	readRestoreMarker,
+	resolveWorktreeStateDir,
+	restoreSnapshot,
+	saveSnapshot,
+	saveSnapshotInternal,
+	snapshotHead,
+	writeRestoreMarker,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
+import {
+	pendingSaveMarkerPath,
+	readPendingSaveMarker,
+} from "../../packages/coding-agent/src/core/snapshots/markers.js";
+import {
+	BLOCK,
+	createMockMount,
+	createSnapshotSandbox,
+	type MockMountOptions,
+	prepareTestBase,
+	removeSnapshotSandboxes,
+	type SnapshotSandbox,
+	snapshotSettings,
+	writeImageBlock,
+} from "../helpers/snapshot-image-fixtures.js";
+
+afterEach(() => {
+	removeSnapshotSandboxes();
+});
+
+const CHAIN = "crash-chain";
+
+async function savedChain(mockOptions: MockMountOptions = {}) {
+	const sandbox = createSnapshotSandbox("atomic-crash-");
+	const hooks: { onUnmount?: (mountPoint: string, imagePath: string) => void } = {};
+	const mock = createMockMount({
+		...mockOptions,
+		onUnmount: (ctx) => hooks.onUnmount?.(ctx.mountPoint, ctx.imagePath),
+	});
+	const snapshots = snapshotSettings(sandbox, mock.controller);
+	const common = { snapshots, agentDir: sandbox.agentDir, env: {} };
+	const prepared = await prepareTestBase(sandbox, mock.controller);
+	const mountA = sandbox.mount("a");
+	const initA = await initSnapshotWorktree({ cwd: mountA, baseId: prepared.base.baseId, chain: CHAIN, ...common });
+	writeImageBlock(initA.imagePath, BLOCK * 4, 0xaa);
+	const gen1 = await saveSnapshot({ cwd: mountA, chain: CHAIN, ...common });
+	if (!gen1.saved) throw gen1.error;
+	return { sandbox, mock, hooks, snapshots, common, prepared, mountA, imageA: initA.imagePath, gen1 };
+}
+
+async function stateDirOf(sandbox: SnapshotSandbox, mountPoint: string): Promise<string> {
+	return (await resolveWorktreeStateDir(sandbox.imageDir, mountPoint)).stateDir;
+}
+
+function readJson(path: string): Record<string, unknown> {
+	return JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+}
+
+describe("a save that committed but did not record it locally", () => {
+	async function crashedAfterCommit() {
+		const env = await savedChain();
+		const stateDir = await stateDirOf(env.sandbox, env.mountA);
+		const before = readFileSync(join(stateDir, "chain.json"));
+		writeImageBlock(env.imageA, BLOCK * 6, 0xbb);
+		const gen2 = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		if (!gen2.saved) throw gen2.error;
+		const after = readFileSync(join(stateDir, "chain.json"));
+		writeFileSync(join(stateDir, "chain.json"), before);
+		writeFileSync(pendingSaveMarkerPath(stateDir), after);
+		return { ...env, stateDir, gen2 };
+	}
+
+	test("is adopted by the next save instead of being reported as a conflict", async () => {
+		const env = await crashedAfterCommit();
+		const again = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(again.saved, true, again.saved ? "" : again.error.message);
+		if (!again.saved) throw new Error("unreachable");
+		assert.equal(again.unchanged, true);
+		assert.equal(again.generation, 2);
+		assert.equal(again.snapshotId, env.gen2.snapshotId);
+		assert.equal((await readChainMarker(env.stateDir))?.generation, 2);
+		assert.equal(existsSync(pendingSaveMarkerPath(env.stateDir)), false);
+	});
+
+	test("is adopted when the state is read", async () => {
+		const env = await crashedAfterCommit();
+		const state = await snapshotHead({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(state.saved, true);
+		if (!state.saved) throw new Error("unreachable");
+		assert.equal(state.generation, 2);
+		assert.equal(state.snapshotId, env.gen2.snapshotId);
+		assert.equal((await readChainMarker(env.stateDir))?.generation, 2);
+		assert.equal(existsSync(pendingSaveMarkerPath(env.stateDir)), false);
+	});
+
+	test("is adopted by a restore, which then finds the worktree current", async () => {
+		const env = await crashedAfterCommit();
+		const restored = await restoreSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(restored.status, "current");
+		assert.equal((await readChainMarker(env.stateDir))?.generation, 2);
+		assert.equal(existsSync(pendingSaveMarkerPath(env.stateDir)), false);
+	});
+
+	test("is dropped when it does not match the chain head, and the conflict is reported", async () => {
+		const env = await crashedAfterCommit();
+		const pending = readJson(pendingSaveMarkerPath(env.stateDir));
+		writeFileSync(pendingSaveMarkerPath(env.stateDir), JSON.stringify({ ...pending, generation: 9 }));
+		const refused = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(refused.saved, false);
+		if (refused.saved) throw new Error("unreachable");
+		assert.equal(refused.error.code, "chain-conflict");
+		assert.equal(existsSync(pendingSaveMarkerPath(env.stateDir)), false);
+		assert.equal((await readChainMarker(env.stateDir))?.generation, 1);
+	});
+});
+
+describe("the save-in-progress record", () => {
+	test("is written before the head moves and removed once the save is recorded", async () => {
+		const env = await savedChain();
+		const stateDir = await stateDirOf(env.sandbox, env.mountA);
+		writeImageBlock(env.imageA, BLOCK * 6, 0xbb);
+		let seen: Awaited<ReturnType<typeof readPendingSaveMarker>>;
+		const saved = await saveSnapshotInternal({
+			cwd: env.mountA,
+			chain: CHAIN,
+			onBeforeManifestPut: async () => {
+				seen = await readPendingSaveMarker(stateDir);
+			},
+			...env.common,
+		});
+		assert.equal(saved.saved, true);
+		if (!saved.saved) throw new Error("unreachable");
+		assert.equal(seen?.generation, 2);
+		assert.equal(seen?.snapshotId, saved.snapshotId);
+		assert.equal(existsSync(pendingSaveMarkerPath(stateDir)), false);
+	});
+});
+
+describe("leftovers of crashed processes", () => {
+	test("a save clears scratch folders of processes that exited and keeps live ones", async () => {
+		const env = await savedChain();
+		const tmpRoot = join(dirname(env.imageA), ".atomic-save-tmp");
+		const dead = `save-${2 ** 22 + 4321}-old`;
+		const live = `save-${process.pid}-busy`;
+		mkdirSync(join(tmpRoot, dead), { recursive: true });
+		mkdirSync(join(tmpRoot, live), { recursive: true });
+		writeImageBlock(env.imageA, BLOCK * 6, 0xbb);
+		const saved = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(saved.saved, true);
+		assert.deepEqual(readdirSync(tmpRoot), [live]);
+	});
+
+	test("a restore clears staged images and scratch folders of processes that exited", async () => {
+		const env = await savedChain();
+		const mountB = env.sandbox.mount("b");
+		const stateDir = await stateDirOf(env.sandbox, mountB);
+		const deadPid = 2 ** 22 + 777;
+		mkdirSync(join(stateDir, ".atomic-restore-tmp", `wake-${deadPid}-x`), { recursive: true });
+		writeFileSync(join(stateDir, `.atomic-restore-stage-${deadPid}-y.img`), "partial");
+		const restored = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
+		assert.equal(restored.status, "restored");
+		assert.deepEqual(readdirSync(join(stateDir, ".atomic-restore-tmp")), []);
+		assert.equal(existsSync(join(stateDir, `.atomic-restore-stage-${deadPid}-y.img`)), false);
+	});
+
+	test("a restore puts back an image that a crashed restore had moved aside", async () => {
+		for (const recorded of [true, false]) {
+			const env = await savedChain();
+			const mountB = env.sandbox.mount("b");
+			const woke = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
+			if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+			const stateDir = await stateDirOf(env.sandbox, mountB);
+			writeImageBlock(woke.imagePath, BLOCK * 9, 0x99);
+			const original = readFileSync(woke.imagePath);
+			const aside = join(dirname(woke.imagePath), `.atomic-restore-prev-${2 ** 22 + 5}-z.img`);
+			renameSync(woke.imagePath, aside);
+			await writeRestoreMarker(stateDir, {
+				version: 2,
+				chain: CHAIN,
+				snapshotId: env.gen1.snapshotId,
+				generation: 1,
+				startedAt: new Date().toISOString(),
+				...(recorded ? { backupImagePath: aside } : {}),
+			});
+			const manifest = readJson(join(env.sandbox.storeDir, "manifests", `${env.gen1.snapshotId}.json`)) as {
+				diff: { chunks: { dataKey: string }[] };
+			};
+			const chunkKey = manifest.diff.chunks[0]!.dataKey;
+			renameSync(join(env.sandbox.storeDir, ...chunkKey.split("/")), join(env.sandbox.root, "parked-chunk"));
+
+			await assert.rejects(
+				restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common }),
+				(error) => isSnapshotError(error) && error.code === "corrupt",
+			);
+			assert.deepEqual(readFileSync(woke.imagePath), original, `recorded=${recorded}`);
+			assert.equal(existsSync(aside), false);
+		}
+	});
+});
+
+describe("restore re-checks the worktree right before replacing it", () => {
+	test("refuses a target path that is not a regular file", async () => {
+		const env = await savedChain();
+		const dir = join(env.sandbox.root, "not-a-file");
+		mkdirSync(dir);
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.sandbox.mount("d"), chain: CHAIN, imagePath: dir, ...env.common }),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "chain-conflict" &&
+				error.message === `Target image path "${dir}" exists and is not a regular file; refusing to overwrite it.`,
+		);
+	});
+});
+
+describe("mounting a fresh image over a folder that has files", () => {
+	test("is refused for init and restore unless forced", async () => {
+		const env = await savedChain();
+		const busy = env.sandbox.mount("busy");
+		mkdirSync(busy, { recursive: true });
+		writeFileSync(join(busy, "notes.txt"), "keep me");
+		const notEmpty = `Target directory "${busy}" is not empty (notes.txt); mounting a worktree image over it would hide those files. Choose an empty directory, move existing files aside, or pass --force (force: true).`;
+
+		await assert.rejects(
+			initSnapshotWorktree({ cwd: busy, baseId: env.prepared.base.baseId, chain: "other", ...env.common }),
+			(error) => isSnapshotError(error) && error.code === "chain-conflict" && error.message === notEmpty,
+		);
+		await assert.rejects(
+			restoreSnapshot({ cwd: busy, chain: CHAIN, ...env.common }),
+			(error) => isSnapshotError(error) && error.code === "chain-conflict" && error.message === notEmpty,
+		);
+		assert.equal(readFileSync(join(busy, "notes.txt"), "utf8"), "keep me");
+
+		const forced = await restoreSnapshot({ cwd: busy, chain: CHAIN, force: true, ...env.common });
+		assert.equal(forced.status, "restored");
+	});
+});
+
+describe("restore size limit", () => {
+	test("refuses a generation larger than the configured diff limit before downloading it", async () => {
+		const env = await savedChain();
+		const mountE = env.sandbox.mount("e");
+		const manifest = readJson(join(env.sandbox.storeDir, "manifests", `${env.gen1.snapshotId}.json`)) as {
+			diff: { diffDataBytes: number; storedBytes: number };
+		};
+		const result = await restoreSnapshot({
+			cwd: mountE,
+			chain: CHAIN,
+			snapshots: { ...env.snapshots, maxDiffBytes: manifest.diff.diffDataBytes - 1 },
+			agentDir: env.sandbox.agentDir,
+			env: {},
+		});
+		assert.equal(result.status, "conversation-only");
+		if (result.status !== "conversation-only") throw new Error("unreachable");
+		assert.equal(result.error?.code, "image-too-large");
+		assert.equal(
+			result.message,
+			`Snapshot "${env.gen1.snapshotId}" needs ${manifest.diff.diffDataBytes} diff bytes (${manifest.diff.storedBytes} stored), exceeding snapshots.maxDiffBytes (${manifest.diff.diffDataBytes - 1} bytes, sdk). Raise snapshots.maxDiffBytes to restore it.`,
+		);
+		const stateDir = await stateDirOf(env.sandbox, mountE);
+		assert.equal(existsSync(join(stateDir, "worktree.img")), false);
+		assert.equal(await readRestoreMarker(stateDir), undefined);
+
+		const listed = await listSnapshotGenerations({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(listed.head?.generation, 1);
+	});
+});
