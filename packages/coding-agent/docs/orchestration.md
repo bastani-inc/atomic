@@ -4,29 +4,43 @@ sidebarTitle: "Orchestrate multi-step work"
 description: "Delegate multi-step work in plain language or codemode scripts, handle background results as they settle, and recover cleanly after interruptions."
 ---
 
-Give Atomic a goal, a way to check the result, and any limits on edits, cost, or time. Describe the work in plain language. Atomic can answer directly, run checks in [codemode](/codemode), or give separate jobs to [subagents](/subagents).
+Use this guide to coordinate multi-step tasks and parallel reviews with Atomic, recover cleanly after restarts, and pick the right coordination pattern. For single-agent options and worktree flags, see [Run subagents](/subagents). For turning a recurring workflow into a reusable command, see [Skills](/skills#skills-as-workflows).
+
+The following table matches each orchestration task to the right entry point:
+
+| What you want | Use this |
+| --- | --- |
+| Run a one-off multi-step task or parallel review | Ask in plain language; Atomic coordinates subagents for you. |
+| Monitor, steer, or answer running subagents | Run `/tasks` or focus the [agent panel](/background-tasks#the-agent-panel) (`↓` on an empty prompt). |
+| Save a repeatable multi-step procedure | Ask `/skill:workflow` to draft a [skill](/skills#skills-as-workflows) with inputs, steps, and checks. |
+| Pick a proven coordination structure | Start from the seven [orchestration patterns](/orchestration/patterns). |
+| Convert an earlier workflow file or replace a removed built-in | Run `/skill:workflow` and follow [Migrate an earlier workflow to a skill](/orchestration/migrating-workflows). |
+
+## Start in plain language
+
+For one-off tasks, give Atomic three things in chat: your goal, how to verify the result, and any limits on edits, cost, or time. Atomic can answer directly, run checks in [codemode](/codemode), or delegate independent jobs to [subagents](/subagents).
+
+For example, send this prompt to split a documentation check across two read-only reviewers:
 
 ```text
 Review the installation guide for Linux and Windows. Give each platform to a separate read-only subagent. Check disputed commands against the CLI, then report discrepancies by platform. Do not edit files.
 ```
 
-| What you want | Use this |
-| --- | --- |
-| One-off multi-step task or parallel review | Ask in plain language; Atomic coordinates the subagents for you |
-| Monitor, steer, or answer running subagents | Open `/tasks` or focus the [agent panel](/background-tasks#the-agent-panel) (`↓` on an empty prompt) |
-| Save a repeatable multi-step procedure | Ask `/skill:workflow` to help turn it into a [skill](/skills#skills-as-workflows) with inputs, steps, and checks |
-| Pick a proven coordination structure | Start from the seven [orchestration patterns](/orchestration/patterns) |
-| Convert an earlier workflow file or replace a removed built-in | Use `/skill:workflow` and follow the [migration guide](/orchestration/migrating-workflows) |
+Atomic launches both subagents in the background, collects their findings as they finish, and reports a combined summary.
 
 <Note>
-**Who writes codemode JavaScript?** During ordinary chat, Atomic writes and runs the [codemode](/codemode) JavaScript below automatically when coordinating parallel subagents. You only write `tools.subagent(...)` snippets yourself when authoring a custom [skill](/skills#skills-as-workflows) or prompt template that encodes a repeatable workflow.
+**Who writes codemode JavaScript?** During ordinary chat, Atomic writes and runs the following [codemode](/codemode) snippets for you. Write `tools.subagent(...)` calls yourself only when authoring a custom [skill](/skills#skills-as-workflows) or prompt template for a repeatable workflow.
 </Note>
 
 ## Launch now, use the result later
 
-Your **main session** decides what to run next and verifies the result. A **subagent** is a separate session with one job, such as checking Linux installation steps. **Codemode** runs short JavaScript steps that can call Atomic tools; the main session can use one step to launch checks and another to act on their results. Check `/tools` if `codemode` or `subagent` is unavailable.
+Three pieces work together when Atomic orchestrates multi-step work:
 
-For example, start two independent reviews in one batch, then let Atomic continue when both results arrive:
+- **Main session:** Decides what to run next and verifies final results.
+- **Subagent:** A separate background session assigned one focused job, such as checking Linux installation steps.
+- **Codemode:** Short JavaScript steps that call Atomic tools. One step can launch background jobs, and a later step can act on their results. Run `/tools` if `codemode` or `subagent` isn't available.
+
+The following script starts two independent reviews in one parallel batch and stores their task metadata for later steps:
 
 ```js
 const launch = await tools.subagent({
@@ -39,23 +53,43 @@ store("guide-review", launch.tasks);
 return launch.tasks;
 ```
 
-The launch result looks like this:
+The launch call returns at admission with one entry per subagent:
 
 ```json
 [
-  { "taskId": "task-1-0-2", "childId": "a1b2c3d4:0", "agent": "codebase-analyzer", "state": "admitted", "intercomTarget": "subagent-codebase-analyzer-a1b2c3d4-0" },
-  { "taskId": "task-1-0-3", "childId": "a1b2c3d4:1", "agent": "codebase-analyzer", "state": "admitted", "intercomTarget": "subagent-codebase-analyzer-a1b2c3d4-1" }
+  {
+    "taskId": "task-1-0-2",
+    "childId": "a1b2c3d4:0",
+    "agent": "codebase-analyzer",
+    "state": "admitted",
+    "intercomTarget": "subagent-codebase-analyzer-a1b2c3d4-0"
+  },
+  {
+    "taskId": "task-1-0-3",
+    "childId": "a1b2c3d4:1",
+    "agent": "codebase-analyzer",
+    "state": "admitted",
+    "intercomTarget": "subagent-codebase-analyzer-a1b2c3d4-1"
+  }
 ]
 ```
 
-- `agent` is the role assigned to the job. `state` tells you whether it started (`admitted`), is waiting to start (`queued`), or was rejected (`refused`). A rejected launch includes a `reason`.
-- `taskId` identifies the job in `/tasks` and lets a script wait for its result.
-- `childId` identifies the subagent session. Use it to pause, stop, or resume the session, including after reopening the main session.
-- `intercomTarget` is the address to use if another session needs to message this subagent.
+Each field in the launch response serves a specific purpose:
 
-The launch result does not tell you whether a job succeeded. Look for its completion notice or check `/tasks` or the [agent panel](/background-tasks#the-agent-panel).
-- **Explicit parallel batches.** Separate `tools.subagent()` calls inside one script are not merged automatically; pass `tasks: [...]` to launch a parallel batch.
-- **Explicit wait.** When a later step depends on a result immediately, wait on the existing task ID instead of launching a duplicate. The `// @options` comment sets per-script [codemode options](/codemode) such as `timeout_ms`:
+- `agent`: The role assigned to the job.
+- `state`: Whether the job started (`admitted`), is waiting for a slot (`queued`), or was rejected (`refused`, with a `reason`).
+- `taskId`: The handle shown in `/tasks` and passed to `wait`.
+- `childId`: The persistent subagent session ID used to pause, stop, or resume the subagent, including after reopening the main session.
+- `intercomTarget`: The exact address other sessions use to message this subagent over [Intercom](/intercom).
+
+A launch response only confirms admission, not success. Wait for the completion notice, or check `/tasks` or the [agent panel](/background-tasks#the-agent-panel), then verify the work against your checks.
+
+### Rules for scripted orchestration
+
+Follow these rules when writing codemode orchestration snippets:
+
+- **Batch parallel launches explicitly.** Atomic doesn't merge separate `tools.subagent()` calls inside one script. Pass `tasks: [...]` to run jobs in parallel.
+- **Wait on an existing `taskId` instead of relaunching.** When a later step needs a result immediately, pass `action: "wait"` with `id` (codemode rejects the legacy `runId` alias). `budgetMs` sets the wait window in milliseconds (default `30000` ms; both `2000` and `"2000"` wait up to two seconds). Use a `// @options` comment to set per-script [codemode options](/codemode) such as `timeout_ms`:
 
 ```js
 // @options: {"timeout_ms": 10000}
@@ -64,22 +98,34 @@ if (!task) return "No review was started.";
 return await tools.subagent({ action: "wait", id: task.taskId, budgetMs: 2000 });
 ```
 
-  In codemode, use `id`, not `runId`. `budgetMs` sets how many milliseconds to wait. For example, `2000` and `"2000"` both wait up to two seconds. If you leave it out, the script waits up to 30 seconds. Both `pause` and `quit` report `result.status: "paused"`.
-- **Stopping a subagent.** Ending a wait or timing out a script leaves a launched subagent running. Use `tools.subagent({ action: "quit", id: childId })` to stop it. Verify completed work with the result and your checks, not the launch response.
-- **One-level delegation.** Only the main session launches subagents. If a subagent discovers follow-up work, it reports back so the main session can launch the next batch.
-- **Peer messaging.** Use a shared [Intercom](/intercom) group when subagents need to coordinate, for example to agree which guide covers a shared prerequisite. Pass `group: true` for a new group shared by a batch, or reuse a named `group` across launches. Address each agent by the exact `intercomTarget` from the launch result, not its task ID. Keep independent reviews separate until each reviewer has reached a conclusion.
-- **Progress files.** Ask a long-running writer to note its latest check, blocker, and next step in its own progress file. Pass `progress: true` to give it an isolated `progress.md` outside the checkout. Progress notes help you pick up the work; they don't replace the completion notice or the final check.
+- **Stop subagents explicitly.** Ending a wait or hitting a script timeout leaves launched subagents running. Stop a subagent with `tools.subagent({ action: "quit", id: CHILD_ID })` (both `pause` and `quit` report `result.status: "paused"` on settled non-released waits).
+- **Keep delegation one level deep.** Only the main session launches subagents. If a subagent finds follow-up work, it reports back so the main session can launch the next batch.
+- **Coordinate peers through Intercom groups.** Pass `group: true` to give a batch its own shared [Intercom](/intercom) group, or reuse a named `group` across launches. Address each peer by its exact `intercomTarget`, not its `taskId`. Keep independent reviewers ungrouped until each reaches an independent verdict.
+- **Track long runs with progress files.** Pass `progress: true` to give a long-running writer an isolated `progress.md` outside your checkout. Progress notes help with handoffs, not as proof that checks passed.
 
 ## What survives interruption
 
-Subagents are persisted sessions; codemode scripts are not checkpointed programs.
+Subagents are saved sessions; codemode scripts aren't checkpointed programs. If Atomic closes or restarts mid-run, know what survives:
 
-- **Reopening a session.** Running subagents relaunch automatically when you reopen the original main session. Paused and quit subagents stay awaiting manual resume in `/tasks` or via `tools.subagent({ action: "resume", id: childId })` (unless configured otherwise via [run control settings](/subagents/reference#subagent-config-json-reference)).
-- **Forks and unsaved sessions.** Forking a session (`/fork` or `--fork`) never restores the original session's subagents, and sessions started with `--no-session` are not saved so their subagents cannot be restored after Atomic closes.
-- **Branch-scoped handoff state.** Save small handoff state — task IDs, round counts, and next checks — with [the codemode store](/codemode#store-values). `store()` writes persist per branch only when the script succeeds; if a script throws or times out, its `store()` writes are discarded even though launched subagents keep running.
-- **Reconciling after a restart.** Call `await tools.subagent({ action: "status" })` and reconcile `children` against stored `childId` values before launching new subagents. Collect finished results, resume paused work that is still needed, and inspect `/tasks`, chat, and modified files before retrying.
+- **Running subagents relaunch automatically.** Reopening the original main session relaunches subagents that were running. Paused and quit subagents stay awaiting manual resume in `/tasks` or through `tools.subagent({ action: "resume", id: CHILD_ID })` unless you change `resumeInFlight` in [subagent `config.json`](/subagents/reference#subagent-config-json-reference).
+- **Forks and unsaved sessions don't restore subagents.** Forking a session (`/fork` or `--fork`) never restores the original session's subagents. Sessions started with `--no-session` aren't saved, so their subagents can't be restored after exit.
+- **Codemode store values persist per branch on success.** Save small handoff state—task IDs, round counts, and next checks—with [the codemode store](/codemode#store-values). `store()` writes persist only when the script finishes without throwing or timing out, even though admitted subagents keep running.
+- **Reconcile before relaunching.** After a restart, run `await tools.subagent({ action: "status" })` and match `children` against stored `childId` values before starting new work. Collect settled results, resume paused work that is still needed, and inspect `/tasks`, chat, and modified files before repeating side effects.
+
+## Troubleshoot orchestration
+
+The following table lists common issues when coordinating multi-step work and how to resolve them:
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `Use id instead of runId in subagent scripts.` | Codemode scripts reject the legacy `runId` alias. | Pass `id: TASK_ID` (for `wait`) or `id: CHILD_ID` (for `pause`, `quit`, `resume`, or `status`). |
+| A subagent keeps running after a wait or script timeout | Ending a wait or timing out a script never stops an admitted subagent. | Check `/tasks` or wait again on the same `taskId`; call `tools.subagent({ action: "quit", id: CHILD_ID })` to stop it. |
+| `load(...)` returns `undefined` after a failed script | `store()` writes discard if the script throws or hits `timeout_ms`. | Run `await tools.subagent({ action: "status" })` to recover the running `childId` and `taskId` values before launching again. |
+| `codemode` or `subagent` tool is unavailable | The session excluded one of those tools. | Run `/tools` to check active tools, and verify `--tools`, `--exclude-tools`, or `defaultTools` in settings. |
 
 ## Choose a pattern
+
+Pick a coordination pattern that matches your task, or ask `/skill:workflow` to draft a reusable skill or [migrate an earlier workflow](/orchestration/migrating-workflows):
 
 <Columns cols={2}>
   <Card title="Classify-and-act" href="/orchestration/patterns#classify-and-act">
@@ -107,5 +153,3 @@ Subagents are persisted sessions; codemode scripts are not checkpointed programs
     Save repeatable multi-step instructions as a skill, or migrate legacy workflow files.
   </Card>
 </Columns>
-
-Ask `/skill:workflow` to explain these patterns, draft a repeatable skill, or [migrate an older workflow](/orchestration/migrating-workflows). For one quick job, just ask in chat.

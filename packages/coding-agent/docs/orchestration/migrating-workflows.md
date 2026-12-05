@@ -1,14 +1,23 @@
 ---
 title: "Migrate an earlier workflow to a skill"
 sidebarTitle: "Migrate workflows"
-description: "Convert legacy Atomic workflow files into reusable skills without executing or modifying the originals."
+description: "Convert legacy Atomic workflow files into reusable skills without running or modifying the originals."
 ---
 
-Use the bundled `workflow` skill to turn an earlier Atomic workflow file into a reusable [skill](/skills#skills-as-workflows), or to replace a removed built-in. Atomic reads the old files without running or changing them. For new workflows, start with [Orchestration](/orchestration) instead of writing a legacy workflow file.
+Use this guide to convert an earlier Atomic workflow file into a reusable [skill](/skills#skills-as-workflows), or to replace a removed built-in workflow. Atomic reads legacy workflow files as plain text without running or modifying them. To build a new multi-step workflow from scratch, see [Orchestrate multi-step work](/orchestration).
+
+## Before you begin
+
+Confirm the following before you convert a workflow:
+
+- You are in an interactive Atomic session in a [trusted project](/security#project-trust) (or converting a global workflow under `~/.atomic/agent/workflows/`).
+- You know the path to the earlier `.ts`, `.js`, `.mjs`, or `.cjs` workflow file, or the name of the removed built-in you want to replace.
+
+## Convert a workflow file
 
 <Steps>
   <Step title="Start the conversion">
-    Ask Atomic in chat or invoke `/skill:workflow` with the workflow path:
+    In chat, ask Atomic to convert the file or invoke `/skill:workflow` with the workflow path:
 
     ```text
     Convert .atomic/workflows/triage.ts into a skill
@@ -18,47 +27,61 @@ Use the bundled `workflow` skill to turn an earlier Atomic workflow file into a 
     /skill:workflow .atomic/workflows/triage.ts
     ```
 
-    If you want Atomic to run the result, say so and include the inputs. For example: `Convert .atomic/workflows/triage.ts and run the new skill on reports/april`.
+    Optional: To run the new skill right after conversion, say so and include its inputs—for example, `Convert .atomic/workflows/triage.ts and run the new skill on reports/april`.
   </Step>
   <Step title="Review the generated skill and scripts">
-    Review the instructions in the new `SKILL.md`. If a step needs a script to run it the same way every time, Atomic places a new helper in `scripts/`. Atomic leaves the earlier files untouched and does not replace an existing skill. If the name is taken, use a different name.
+    Open the generated `SKILL.md` and confirm its steps, inputs, and stop conditions match your workflow. When a step needs deterministic execution, Atomic writes a helper under `scripts/`. Atomic leaves your earlier workflow files untouched and refuses to overwrite an existing skill; choose a different name if the target name is taken.
   </Step>
-  <Step title="Reload and invoke">
-    Run `/reload` in the same Atomic session. Then run the new skill, for example `/skill:triage reports/april`. If the command is missing, compare its name with the `name` at the top of `SKILL.md` and check that Atomic [looks in the folder where you saved it](/skills#locations). If a run is interrupted, check `/tasks` in the original chat before starting it again.
+  <Step title="Reload and verify the new skill">
+    Run `/reload` in the same Atomic session, then invoke the new skill with a representative input:
+
+    ```text
+    /skill:SKILL_NAME reports/april
+    ```
+
+    Replace `SKILL_NAME` with the `name` field from the top of the generated `SKILL.md`. Confirm that Atomic runs the skill and produces the expected output.
   </Step>
 </Steps>
 
-At startup, Atomic can point out old `.ts`, `.js`, `.mjs`, and `.cjs` workflow files. It doesn't convert anything automatically. If your file isn't in the notice, give Atomic its path directly.
+At startup, Atomic can list up to 20 legacy `.ts`, `.js`, `.mjs`, and `.cjs` files found directly inside workflow directories. It never converts files automatically. If your file isn't listed, pass its path directly.
 
-If you saved `/skill:workflow-files` in a prompt, replace it with `/skill:workflow`. The bundled skill no longer uses the old name.
+If you saved `/skill:workflow-files` in a prompt or alias, replace it with `/skill:workflow`.
 
-Workflow files in untrusted projects are never offered for conversion, and Atomic never writes into an untrusted project directory. Global workflows still convert; for an explicitly supplied trusted external source inside an untrusted project, Atomic asks before saving globally.
+### Where converted skills are saved
+
+Workflow files inside untrusted projects are never offered for conversion, and Atomic never writes into an untrusted project directory. Global workflows still convert. If you supply a trusted external file while inside an untrusted project, Atomic asks before saving the skill globally.
+
+The following table shows where Atomic saves each converted skill:
 
 | Workflow source | Output skill location |
 | --- | --- |
-| Trusted project `.atomic/workflows/`, `.pi/workflows/`, project settings paths, project-installed packages | `.atomic/skills/<name>/` |
-| `~/.atomic/agent/workflows/`, global settings paths, globally installed packages | `~/.atomic/agent/skills/<name>/` (or `skills/` in your agent directory) |
-| Package loaded via `-e`, or a trusted external project directory | Current trusted project's `.atomic/skills/<name>/` (never the external tree) |
+| Trusted project `.atomic/workflows/`, `.pi/workflows/`, project settings paths, or project-installed packages | `.atomic/skills/<name>/` |
+| `~/.atomic/agent/workflows/`, global settings paths, or globally installed packages | `~/.atomic/agent/skills/<name>/` (or `skills/` in your agent directory) |
+| Package loaded with `-e`, or a trusted external project directory | Current trusted project's `.atomic/skills/<name>/` (never the external tree) |
 
 ## What conversion preserves
 
-Use this table to check that the new skill still does what you need. A stage in the old workflow was a named job, such as reviewing one report. You do not need to write or run the old API to migrate it.
+A stage in an earlier workflow was a named job, such as classifying one report. You don't need to write or run the retired TypeScript API to migrate it.
+
+The following table maps each legacy workflow construct to its equivalent in the converted skill:
 
 | Earlier workflow | Equivalent in the converted skill |
 | --- | --- |
-| `ctx.stage`, `ctx.task`, model and thinking | Codemode `tools.subagent()` launches in the main chat that keep prompts, inputs, and model pins. |
-| Stage `fallbackModels`, `tools`, `mcp` | Named [custom subagent](/subagents/authoring) launched without per-call `model` ([Pinned stages](#pinned-stages)). |
-| `ctx.parallel`, loops, retries | `tasks` batches, explicit round caps, and checks between notices (plus [Intercom](/intercom) `group` for peers). |
-| `ctx.tool`, deterministic helpers | Reviewed scripts in `scripts/` with validated args, timeouts, and exit checks. |
-| Inputs, `ctx.ui`, approvals | Skill arguments and defaults plus `ask_user_question` steps (an unanswered approval is never a pass). |
+| `ctx.stage`, `ctx.task`, model, and thinking | Codemode `tools.subagent()` launches in the main chat that preserve prompts, inputs, and model pins. |
+| Stage `fallbackModels`, `tools`, or `mcp` | Named [custom subagent](/subagents/authoring) launched without a per-call `model` override (see [Pinned stages](#pinned-stages)). |
+| `ctx.parallel`, loops, and retries | `tasks` batches, explicit round caps, and checks between completion notices (plus [Intercom](/intercom) `group` for peers). |
+| `ctx.tool` and deterministic helpers | Reviewed files in `scripts/` with validated arguments, timeouts, and exit checks. |
+| Inputs, `ctx.ui`, and approvals | Skill arguments and defaults plus `ask_user_question` steps (an unanswered approval never counts as consent). |
 | Nested `ctx.workflow` | Separately converted skill called by name (the main session still owns all subagent launches). |
-| Structured outputs, `ctx.exit`, blocked states | Per-subagent output files validated by codemode, stopping on failure or missing prerequisites. |
+| Structured outputs, `ctx.exit`, and blocked states | Per-subagent output files validated in codemode, stopping on failure or missing prerequisites. |
 
-Running the new skill starts fresh work; earlier workflow run IDs cannot resume old checkpoints. Verify which external side effects already ran before repeating them ([What survives interruption](/orchestration#what-survives-interruption)).
+Running the converted skill starts fresh work; earlier workflow run IDs can't resume retired checkpoints. Before repeating external side effects, check what already ran (see [What survives interruption](/orchestration#what-survives-interruption)).
 
 ### Pinned stages
 
-When a stage pinned `fallbackModels`, exact `tools`, or `mcp` servers, conversion writes a companion agent file in `.atomic/agents/` (project) or `~/.atomic/agent/agents/` (global) without overwriting existing agents. Conversion never copies MCP secrets into agent definitions, and asks before adding any MCP server to config:
+When an earlier stage pinned `fallbackModels`, exact `tools`, or `mcp` servers, conversion writes a companion agent file in `.atomic/agents/` (project) or `~/.atomic/agent/agents/` (global) without overwriting existing agents. Conversion never copies MCP secrets into agent definitions and asks before adding any MCP server to your config.
+
+The following example shows a companion agent generated for a pinned stage:
 
 ```markdown
 ---
@@ -72,29 +95,65 @@ tools: read, search, mcp:issue-tracker
 Classify the report you are given as bug, feature, or question, with file:line evidence.
 ```
 
-Both comma-separated strings and YAML lists work for `fallbackModels` and `tools` in agent frontmatter. The skill launches the agent without a `model` override so the agent's pins apply:
+Both comma-separated strings and YAML lists work for `fallbackModels` and `tools` in agent frontmatter. The converted skill launches the companion agent without a `model` override so the agent's pins apply:
 
 ```js
 const launch = await tools.subagent({ agent: "triage-reviewer", task: report });
 ```
 
-If you maintain an Atomic package, ask Atomic to update the source package, not the installed copy. List the skill under `skills` and the companion agent under [`agents`](/packages/authoring#subagents). Packaged agents use their full name, for example `acme.triage.triage-reviewer` for `triage-reviewer` in `@acme/triage`.
+If you maintain an Atomic package, ask Atomic to update the source package rather than the installed copy. Declare the skill under `skills` and the companion agent under [`agents`](/packages/authoring#subagents). Packaged agents use their qualified name, for example `acme.triage.triage-reviewer` for `triage-reviewer` in `@acme/triage`.
 
 ## Replace a removed built-in workflow
 
-For example, ask `/skill:workflow Help me replace tournament with a skill that compares two approaches on the same tests`. There is no old file to convert. Review the scoring rules and isolation in the new skill before you run it.
+Removed built-in workflows have no file on disk to convert. Ask `/skill:workflow` to draft a replacement skill—for example:
 
-- `classify-and-act`, `fan-out-and-synthesize`, `adversarial-verification`, `generate-and-filter`, `tournament`, and `loop-until-done` map to the matching [orchestration patterns](/orchestration/patterns).
-- `ralph` maps to a research, implementation, and review loop in the main chat with an explicit round limit.
-- `goal` maps to combining [loop-until-done](/orchestration/patterns#loop-until-done) with [adversarial verification](/orchestration/patterns#adversarial-verification).
-- `open-claude-design` maps to `/skill:impeccable` with your design brief and target artifact.
+```text
+/skill:workflow Help me replace tournament with a skill that compares two approaches on the same tests
+```
 
-## Old data on disk
+Review the scoring rules and isolation in the generated skill before running it. The following list maps each removed built-in to its current equivalent:
 
-Old workflow data is safe to leave alone. To reclaim space, back it up and stop any older Atomic binaries first, then remove only workflow-only directories under `~/.atomic/workflows/`:
+- `classify-and-act`, `fan-out-and-synthesize`, `adversarial-verification`, `generate-and-filter`, `tournament`, and `loop-until-done`: Map directly to the matching [orchestration patterns](/orchestration/patterns).
+- `ralph`: Maps to a research, implementation, and review loop in the main chat with an explicit round limit.
+- `goal`: Maps to combining [loop-until-done](/orchestration/patterns#loop-until-done) with [adversarial verification](/orchestration/patterns#adversarial-verification).
+- `open-claude-design`: Maps to `/skill:impeccable` with your design brief and target artifact.
 
-- Safe to delete if unused: `runs/`, `pool/`, and `journal/`.
+## Clean up old workflow data on disk
+
+Old workflow directories are safe to leave alone. To reclaim disk space, back up `~/.atomic/workflows/` and stop any older Atomic binaries first, then remove only these workflow-only subdirectories:
+
+- `~/.atomic/workflows/runs/`
+- `~/.atomic/workflows/pool/`
+- `~/.atomic/workflows/journal/`
 
 <Warning>
-Do not delete `~/.atomic/workflows/journal.sqlite` or its sidecar files (they store your Atomic sessions), the entire `~/.atomic/workflows/` directory, shared databases, or your workflow source files. Custom storage paths may differ. See [Workflow data from earlier releases](/storage#workflow-data-from-earlier-releases) for details on what Atomic keeps and ignores.
+Don't delete `~/.atomic/workflows/journal.sqlite` or its sidecar files (they store your Atomic sessions), the entire `~/.atomic/workflows/` directory, shared databases, or your workflow source files. Custom session storage paths might differ. See [Workflow data from earlier releases](/storage#workflow-data-from-earlier-releases) for what Atomic keeps and ignores.
 </Warning>
+
+## Troubleshoot migration
+
+The following table lists common migration issues and how to resolve them:
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `/skill:SKILL_NAME` doesn't appear after `/reload` | The skill name doesn't match `name` in `SKILL.md`, or the skill lives outside scanned folders. | Check the `name` field in `SKILL.md` and confirm the folder is listed in [Skill locations](/skills#locations). |
+| Workflow file isn't offered for conversion | The project is untrusted, or the file sits in a nested subfolder or beyond the 20-file startup list. | Trust the project (see [Project trust](/security#project-trust)) or pass the file path directly to `/skill:workflow`. |
+| Conversion stops because a skill already exists | Atomic never overwrites an existing skill. | Choose a new skill name or remove the old skill first. |
+| A run is interrupted mid-migration | Earlier workflow checkpoints can't be resumed. | Check `/tasks` in the original chat and verify any files written before restarting the skill. |
+
+## Next steps
+
+<Columns cols={2}>
+  <Card title="Orchestrate multi-step work" href="/orchestration">
+    Coordinate multi-step jobs and recover cleanly after interruptions.
+  </Card>
+  <Card title="Orchestration patterns" href="/orchestration/patterns">
+    Explore the seven patterns that replace built-in workflows.
+  </Card>
+  <Card title="Create custom subagents" href="/subagents/authoring">
+    Customize companion agents for pinned models, fallbacks, and tools.
+  </Card>
+  <Card title="Author skills" href="/skills/authoring">
+    Refine your converted `SKILL.md` and helper scripts.
+  </Card>
+</Columns>
