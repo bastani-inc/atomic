@@ -155,6 +155,13 @@ export async function checkoutBaseRepository(
 			retryable: false,
 		});
 	}
+	if (options.repoUrl.startsWith("-") || options.originUrl?.startsWith("-")) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message: 'The base repository URL can\'t start with "-"; Git would read it as an option.',
+			retryable: false,
+		});
+	}
 
 	const fetchWhat = `Failed to fetch base repository ${options.originUrl ? `"${options.originUrl}"` : "(URL not shown)"}`;
 	await gitOrThrow(["init", "--quiet"], `Failed to create the base repository in "${options.dir}"`);
