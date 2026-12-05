@@ -29,7 +29,7 @@ Supported snapshot storage locations include the following standard stores:
 Credentials never go in `settings.json` or in `snapshots.storage` or `snapshots.baseStorage` URLs. Atomic authenticates through each cloud's standard credential chain or through a short-lived, prefix-scoped credential file rotated by a host.
 
 <Note>
-Host credential files (Azure user-delegation Shared Access Signature (SAS), AWS session or presigned credentials, and Google Cloud downscoped tokens) and environment-key credentials work over plain HTTP with zero extra packages installed. Ambient cloud identity chains (`DefaultAzureCredential`, AWS profiles/IMDS/SSO, and Google Application Default Credentials) load optional packages on demand. Install the package for your cloud with `atomic install npm:@azure/identity@4.14.1`, `atomic install npm:@aws-sdk/credential-providers@3.1184.0`, or `atomic install npm:google-auth-library@11.3.4`.
+Host-rotated credential files (Azure user-delegation Shared Access Signature (SAS), AWS session or presigned credentials, and Google Cloud downscoped tokens) and environment-key credentials work over plain HTTP with zero extra packages installed; ambient cloud sign-in chains install one optional package in the steps that follow.
 </Note>
 
 ## Before you begin
@@ -84,18 +84,23 @@ Atomic works with flat-namespace Azure Blob accounts and ADLS Gen2 accounts, inc
    - `REGION`: Azure region close to your machines, such as `eastus2`.
    - `VM_NAME`: Azure VM name (only if assigning a VM's managed identity).
 
-   If your organization's policy requires a storage firewall, add `--default-action Deny` to `az storage account create`, then allow your machine's IP address with `az storage account network-rule add --account-name ACCOUNT_NAME --resource-group RESOURCE_GROUP --ip-address CLIENT_IP` (replacing `CLIENT_IP` with your outbound IP address).
+   If your organization's policy requires a storage firewall, add `--default-action Deny` to `az storage account create`, then allow your machine's IP address or VM subnet with `az storage account network-rule add --account-name ACCOUNT_NAME --resource-group RESOURCE_GROUP --ip-address CLIENT_IP` (replacing `CLIENT_IP` with your outbound IP address, or pass `--subnet SUBNET_ID`).
 
-2. Install the optional Azure identity package (required for `az login`, Managed Identity, Workload Identity, and `AZURE_CLIENT_ID` / `AZURE_CLIENT_SECRET`; skip this step if you use a host-rotated SAS credential file) and sign in:
+2. Install Azure sign-in support (not needed when you use a host-rotated SAS credential file):
 
    ```bash
    atomic install npm:@azure/identity@4.14.1
+   ```
+
+3. Optional: If you aren't running on a VM or container with Managed Identity, AKS Workload Identity, or `AZURE_TENANT_ID` / `AZURE_CLIENT_ID` / `AZURE_CLIENT_SECRET`, sign in with your Azure account:
+
+   ```bash
    az login
    ```
 
    If `HTTPS_PROXY` is set on an Azure VM using Managed Identity, add the Instance Metadata Service address to `NO_PROXY` (`NO_PROXY=169.254.169.254`, plus any private identity endpoint) so Managed Identity token requests bypass the proxy.
 
-3. Turn snapshots on and verify read and write access:
+4. Turn snapshots on and verify read and write access:
 
    ```bash
    # Flat-namespace Blob Storage:
@@ -169,17 +174,22 @@ Amazon S3 turns on AES-256 server-side encryption (SSE-S3) by default for every 
    }
    ```
 
-2. Install the optional AWS credential package if you use AWS SSO, named profiles, IAM roles, or IMDSv2 (skip this step if you supply `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` or a host credential file), then sign in:
+2. Install AWS sign-in support (not needed when you use a host-rotated credential file or `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` directly):
 
    ```bash
    atomic install npm:@aws-sdk/credential-providers@3.1184.0
+   ```
+
+3. Optional: If you aren't using an attached IAM role, IRSA, ECS task role, or EC2 IMDSv2, select your AWS profile and region (or sign in with `aws sso login`):
+
+   ```bash
    export AWS_PROFILE=PROFILE_NAME
    export AWS_REGION=AWS_REGION_CODE
    ```
 
    Replace `PROFILE_NAME` with your AWS CLI profile name and `AWS_REGION_CODE` with your bucket's region, such as `us-east-1`.
 
-3. Turn snapshots on and verify connectivity:
+4. Turn snapshots on and verify connectivity:
 
    ```bash
    atomic snapshots on --storage s3://BUCKET_NAME/atomic-snapshots
@@ -287,14 +297,19 @@ Google Cloud Storage turns on Google-managed AES-256 server-side encryption on e
 
    Replace `BUCKET_NAME` with your Google Cloud Storage bucket name and `SERVICE_ACCOUNT_EMAIL` with the service account email address.
 
-2. Install the optional Google auth package (skip this step if you use a host-rotated downscoped token file) and sign in with Application Default Credentials (ADC) by running `gcloud auth application-default login` (or use Workload Identity Federation, an attached service account, or `GOOGLE_APPLICATION_CREDENTIALS`):
+2. Install Google Cloud sign-in support (not needed when you use a host-rotated downscoped token file):
 
    ```bash
    atomic install npm:google-auth-library@11.3.4
+   ```
+
+3. Optional: If you aren't using Workload Identity Federation, an attached service account, or `GOOGLE_APPLICATION_CREDENTIALS`, sign in with Application Default Credentials (ADC):
+
+   ```bash
    gcloud auth application-default login
    ```
 
-3. Turn snapshots on and verify connectivity:
+4. Turn snapshots on and verify connectivity:
 
    ```bash
    atomic snapshots on --storage gs://BUCKET_NAME/atomic-snapshots
