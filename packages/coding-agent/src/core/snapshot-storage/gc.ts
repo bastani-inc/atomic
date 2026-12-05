@@ -583,10 +583,9 @@ async function probeDeleteFence(
 				reason: "it deleted a re-stamped object using a precondition read before the re-stamp",
 			};
 		}
-		const failure = res.failed.find((f) => f.key === probeKey);
 		return {
 			outcome: "not-enforced",
-			reason: `it rejected a delete conditioned on the object's last-modified time (${failure?.message ?? "no answer"})`,
+			reason: "it rejected a delete conditioned on the object's last-modified time",
 		};
 	} finally {
 		// Not tied to the caller's signal, so an aborted collection still removes its probe.
@@ -780,9 +779,11 @@ export async function collectSnapshotStoreGarbage(
 					code: "conditional-delete-unsupported",
 					storageUrl: store.url,
 					operation: "collectGarbage",
-					summary: `Skipped deleting snapshot data: this ${storeKindLabel(store.url)} can't confirm that an object wasn't just reused by a running save (${verdict.reason})`,
-					hint: "Nothing was deleted. While nothing is saving snapshots to this storage, collect again with noActiveWriters: true.",
+					summary: `Nothing was deleted: this ${storeKindLabel(store.url)} can't refuse a delete while a save reuses the same object, so garbage collection won't delete while saves might run`,
+					hint: "When nothing is saving snapshots to this storage, collect again with noActiveWriters: true.",
 					retryable: false,
+					// What the check observed, for diagnosis; the summary stays in plain words.
+					cause: new Error(`Delete check on ${store.url}: ${verdict.reason}`),
 				});
 			}
 		}
