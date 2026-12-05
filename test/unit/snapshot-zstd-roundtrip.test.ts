@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
@@ -171,7 +171,8 @@ describe("zstd file compression round trip", () => {
 				isSnapshotError(error) &&
 				error.code === "corrupt" &&
 				error.retryable === false &&
-				error.message === `Compressed input SHA-256 mismatch (expected ${wrong}, got ${sha256(raw)}).`,
+				error.message ===
+					`The .bdiff file changed while it was being compressed (expected SHA-256 ${wrong}, read ${sha256(raw)}); nothing was written.`,
 		);
 		assert.equal(existsSync(join(outDir, "raw.zst")), false);
 		assert.deepEqual(leftovers(outDir), []);
@@ -183,16 +184,36 @@ describe("zstd file compression round trip", () => {
 	test("leaves no output or temporary file when stopped while compressing", async () => {
 		const dir = makeTempDir();
 		const src = join(dir, "raw.bin");
-		writeFileSync(src, textLike(40 * MiB, 5000));
+		const block = textLike(MiB, 5000);
+		writeFileSync(src, Buffer.concat(Array.from({ length: 48 }, () => block)));
 		const outDir = join(dir, "out");
+		mkdirSync(outDir);
 		const controller = new AbortController();
 		const reason = new Error("caller stopped");
-		const pending = compressFileZstd(src, join(outDir, "raw.zst"), { workers: 2, signal: controller.signal });
-		setTimeout(() => controller.abort(reason), 5);
+		let publishedBeforeAbort: boolean | undefined;
+		const watcher = watch(outDir, (_event, name) => {
+			if (typeof name === "string" && name.endsWith(".tmp") && !controller.signal.aborted) {
+				publishedBeforeAbort = existsSync(join(outDir, "raw.zst"));
+				controller.abort(reason);
+			}
+		});
 
-		await assert.rejects(pending, (error) => error === reason);
-		assert.equal(existsSync(join(outDir, "raw.zst")), false);
-		assert.deepEqual(leftovers(outDir), []);
+		const outcome = await compressFileZstd(src, join(outDir, "raw.zst"), {
+			workers: 1,
+			signal: controller.signal,
+		}).then(
+			() => "resolved" as const,
+			(error: unknown) => error,
+		);
+		watcher.close();
+
+		if (publishedBeforeAbort === false) {
+			assert.equal(outcome, reason);
+			assert.deepEqual(readdirSync(outDir), []);
+		} else {
+			assert.equal(outcome, "resolved");
+			assert.deepEqual(readdirSync(outDir), ["raw.zst"]);
+		}
 	});
 
 	test("leaves no output or temporary file when the input cannot be read", async () => {

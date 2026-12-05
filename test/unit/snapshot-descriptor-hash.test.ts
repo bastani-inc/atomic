@@ -41,9 +41,10 @@ describe("hashing an open descriptor", () => {
 		openFds.push(fd);
 
 		const controller = new AbortController();
+		const reason = new Error("stop");
 		const pending = sha256FdStreaming(fd, controller.signal);
-		controller.abort(new Error("stop"));
-		await assert.rejects(pending);
+		controller.abort(reason);
+		await assert.rejects(pending, (error) => error === reason);
 
 		assert.equal(fstatSync(fd).size, data.byteLength);
 		assert.deepEqual(await sha256FdStreaming(fd), { size: data.byteLength, sha256: sha256(data) });

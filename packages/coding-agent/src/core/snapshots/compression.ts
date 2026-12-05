@@ -11,11 +11,10 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, createWriteStream, read } from "node:fs";
+import { createReadStream, read } from "node:fs";
 import { type FileHandle, mkdir, open, rename, unlink } from "node:fs/promises";
 import { availableParallelism } from "node:os";
 import { dirname, join } from "node:path";
-import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import { createZstdDecompress, constants as zlibConstants, zstdCompress } from "node:zlib";
@@ -33,9 +32,14 @@ const ZSTD_OUTPUT_CHUNK_BYTES = 1024 * 1024;
 const zstdCompressAsync = promisify(zstdCompress);
 const readFd = promisify(read);
 
+/**
+ * Up to 4 segments at once, one per core, leaving at least one thread of the libuv pool (4 threads
+ * unless `UV_THREADPOOL_SIZE` says otherwise) free for the file system calls the rest of the process makes.
+ */
 function defaultZstdWorkers(): number {
-	const cores = typeof availableParallelism === "function" ? availableParallelism() : 4;
-	return Math.max(1, Math.min(4, cores));
+	const configuredPool = Number.parseInt(process.env.UV_THREADPOOL_SIZE ?? "", 10);
+	const pool = Number.isSafeInteger(configuredPool) && configuredPool > 0 ? configuredPool : 4;
+	return Math.max(1, Math.min(4, availableParallelism(), pool - 1));
 }
 
 function abortReason(signal: AbortSignal): Error {
@@ -123,13 +127,16 @@ interface PendingFrame {
  * Compresses `srcPath` with zstd (default fast level 1) into a sibling temporary file and renames it
  * to `destPath`, returning the exact compressed byte length and SHA-256 of the bytes written.
  *
- * The input is read in 8 MiB segments. Up to `workers` segments (default: up to 4, one per core) are
- * compressed at once, each as an independent single-threaded zstd frame, and frames are written in
- * input order. No more than `workers + 1` segments are held in memory, whatever the input size. The
- * output bytes do not depend on `workers`. Empty input produces one empty frame.
+ * The input is read in 8 MiB segments. Up to `workers` segments (a positive whole number; default: up
+ * to 4, one per core, and one fewer than the libuv thread pool) are compressed at once on the libuv
+ * thread pool, each as an independent single-threaded zstd frame, and frames are written in input
+ * order. No more than `workers + 1` segments are held in memory, whatever the input size. The output
+ * bytes do not depend on `workers`. Empty input produces one empty frame. High levels (19 and up)
+ * keep pool threads busy for seconds per segment, which delays other file system calls in the process.
  *
  * With `expectedRawSha256`, the bytes read must hash to it, or the call fails with a `corrupt` error.
- * On any failure, including an aborted `signal`, no output or temporary file is left.
+ * On any failure, including a `signal` aborted before the output is renamed into place, no output or
+ * temporary file is left.
  */
 export async function compressFileZstd(
 	srcPath: string,
@@ -141,10 +148,13 @@ export async function compressFileZstd(
 		readonly expectedRawSha256?: string;
 	} = {},
 ): Promise<StreamHashResult> {
+	const workers = options.workers ?? defaultZstdWorkers();
+	if (!Number.isSafeInteger(workers) || workers < 1) {
+		throw new RangeError(`zstd workers must be a positive whole number (got ${workers}).`);
+	}
 	await mkdir(dirname(destPath), { recursive: true });
 	const tmpPath = join(dirname(destPath), `.atomic-zst-${process.pid}-${randomUUID()}.tmp`);
 	const { signal, expectedRawSha256 } = options;
-	const workers = Math.max(1, Math.trunc(options.workers ?? defaultZstdWorkers()));
 	const zstdOptions = {
 		chunkSize: ZSTD_OUTPUT_CHUNK_BYTES,
 		params: { [zlibConstants.ZSTD_c_compressionLevel]: options.level ?? DEFAULT_ZSTD_LEVEL },
@@ -156,6 +166,7 @@ export async function compressFileZstd(
 	let size = 0;
 	let source: FileHandle | undefined;
 	let output: FileHandle | undefined;
+	let ownsTemp = false;
 
 	try {
 		if (signal?.aborted) {
@@ -163,6 +174,7 @@ export async function compressFileZstd(
 		}
 		source = await open(srcPath, "r");
 		output = await open(tmpPath, "wx", 0o600);
+		ownsTemp = true;
 		let position = 0;
 		let inputEnded = false;
 		while (!inputEnded || pending.length > 0) {
@@ -203,19 +215,24 @@ export async function compressFileZstd(
 			if (rawSha256 !== expectedRawSha256) {
 				throw new SnapshotError({
 					code: "corrupt",
-					message: `Compressed input SHA-256 mismatch (expected ${expectedRawSha256}, got ${rawSha256}).`,
+					message: `The .bdiff file changed while it was being compressed (expected SHA-256 ${expectedRawSha256}, read ${rawSha256}); nothing was written.`,
 					retryable: false,
 				});
 			}
 		}
 		await output.close();
 		output = undefined;
+		if (signal?.aborted) {
+			throw abortReason(signal);
+		}
 		await rename(tmpPath, destPath);
 		return { size, sha256: hash.digest("hex") };
 	} catch (error) {
 		await Promise.allSettled(pending.map((entry) => entry.frame));
 		await output?.close().catch(() => {});
-		await unlink(tmpPath).catch(() => {});
+		if (ownsTemp) {
+			await unlink(tmpPath).catch(() => {});
+		}
 		throw error;
 	} finally {
 		await source?.close().catch(() => {});
@@ -226,7 +243,8 @@ export async function compressFileZstd(
  * Streams a zstd-compressed `.bdiff` at `srcPath` (one frame or several in a row, as
  * `compressFileZstd` writes) to `destPath` (kept on the caller's chosen
  * filesystem so `blockdiffApply` can reflink), enforcing `maxOutputBytes` against decompression
- * bombs and verifying `expectedRawSha256` before atomic rename.
+ * bombs and verifying `expectedRawSha256` before atomic rename. An aborted `signal` rejects with its
+ * reason and leaves no output or temporary file.
  */
 export async function decompressFileZstd(
 	srcPath: string,
@@ -241,33 +259,37 @@ export async function decompressFileZstd(
 	const tmpPath = join(dirname(destPath), `.atomic-unzst-${process.pid}-${randomUUID()}.tmp`);
 	const hash = createHash("sha256");
 	let size = 0;
-
-	const limiter = new Transform({
-		transform(chunk: Buffer, _encoding, callback) {
-			size += chunk.byteLength;
-			if (size > options.maxOutputBytes) {
-				callback(
-					new SnapshotError({
-						code: "corrupt",
-						message: `Decompressed .bdiff exceeded maximum allowed size (${options.maxOutputBytes} bytes).`,
-						retryable: false,
-					}),
-				);
-				return;
-			}
-			hash.update(chunk);
-			callback(null, chunk);
-		},
-	});
+	let output: FileHandle | undefined;
+	let ownsTemp = false;
 
 	try {
+		output = await open(tmpPath, "wx", 0o600);
+		ownsTemp = true;
+		const sink = output;
 		await pipeline(
 			createReadStream(srcPath),
 			createZstdDecompress(),
-			limiter,
-			createWriteStream(tmpPath, { flags: "wx", mode: 0o600 }),
+			async (chunks: AsyncIterable<Buffer>) => {
+				for await (const chunk of chunks) {
+					size += chunk.byteLength;
+					if (size > options.maxOutputBytes) {
+						throw new SnapshotError({
+							code: "corrupt",
+							message: `Decompressed .bdiff exceeded maximum allowed size (${options.maxOutputBytes} bytes).`,
+							retryable: false,
+						});
+					}
+					hash.update(chunk);
+					await writeAll(sink, chunk);
+				}
+			},
 			...(options.signal ? [{ signal: options.signal }] : []),
 		);
+		await output.close();
+		output = undefined;
+		if (options.signal?.aborted) {
+			throw abortReason(options.signal);
+		}
 		const sha256 = hash.digest("hex");
 		if (options.expectedRawSha256 !== undefined && sha256 !== options.expectedRawSha256) {
 			throw new SnapshotError({
@@ -279,7 +301,10 @@ export async function decompressFileZstd(
 		await rename(tmpPath, destPath);
 		return { size, sha256 };
 	} catch (error) {
-		await unlink(tmpPath).catch(() => {});
-		throw error;
+		await output?.close().catch(() => {});
+		if (ownsTemp) {
+			await unlink(tmpPath).catch(() => {});
+		}
+		throw options.signal?.aborted ? abortReason(options.signal) : error;
 	}
 }
