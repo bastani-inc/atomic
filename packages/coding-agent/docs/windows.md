@@ -23,13 +23,17 @@ Confirm you have the following prerequisites before running the installer:
     Open PowerShell and run the following command:
 
     ```powershell
-    irm https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 | iex
+    irm `
+      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 `
+      | iex
     ```
 
-    Optional: To pin an exact release (`MAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH-alpha.REVISION`), run the installer with `-Ref`:
+    Optional: To pin an exact release (`<major>.<minor>.<patch>` or `<major>.<minor>.<patch>-alpha.<revision>`), run the installer with `-Ref`:
 
     ```powershell
-    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1))) -Ref VERSION
+    & ([scriptblock]::Create((irm `
+      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1
+    ))) -Ref VERSION
     ```
 
     Replace the following:
@@ -65,7 +69,7 @@ Keep the following installer behaviors in mind:
 - **Reruns, repair, and locking:** Concurrent installer runs serialize on an exclusive lock file under `ATOMIC_INSTALL_DIR`. Rerunning skips the download when the requested release is healthy and restores a missing User `PATH` entry; pass `-Force` or set `ATOMIC_FORCE_INSTALL=1` to reinstall anyway. A missing or mismatched `atomic.cmd` shim, invalid junction, or payload missing required startup files triggers a repair install.
 - **`PATH` and `PATHEXT`:** The installer updates User `PATH` and the active PowerShell process, then prompts you to open a new terminal when User `PATH` changed. A custom `ATOMIC_BIN_DIR` containing `;` can't be one Windows `PATH` entry, so the installer leaves `PATH` untouched and prints a direct command for `atomic.cmd`. `PATHEXT` must include `.CMD` for bare `atomic` to resolve, or installation stops with an error.
 - **Existing launchers and directories:** A same-stem launcher that `PATHEXT` resolves before `atomic.cmd` (such as a stale `atomic.exe`) stops installation before download until you remove it. The installer reports and skips an unexpected regular `current` entry under `ATOMIC_INSTALL_DIR` or a regular `atomic-current` entry under `ATOMIC_BIN_DIR`.
-- **Pinned versions:** The installer validates `-Ref` against `MAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH-alpha.REVISION` and honors it literally. If GitHub returns a different release tag, installation stops before download.
+- **Pinned versions:** The installer validates `-Ref` against `<major>.<minor>.<patch>` or `<major>.<minor>.<patch>-alpha.<revision>` and honors it literally. If GitHub returns a different release tag, installation stops before download.
 - **TLS 1.2 on legacy PowerShell 5.1:** After downloading, the script enables TLS 1.2 for its own GitHub requests and restores your previous setting. If `irm` itself fails to reach GitHub on Windows PowerShell 5.1, enable TLS 1.2 in your shell before running the command.
 - **Output, Intercom upgrade, and cleanup:** Setting `NO_COLOR` to any value (even empty) switches installer output to plain text (output is also plain under `CI` or redirected stdout). After installing, `install.ps1` runs `atomic intercom upgrade` to replace any older running Intercom broker and warns if that step fails (see [Updating while Intercom is running](/getting-started/installation#updating-while-intercom-is-running)). The installer removes staging directories (`atomic-install-*`) when installation finishes.
 
@@ -164,7 +168,7 @@ Atomic manages Windows shutdown hooks, child process isolation, and caches as fo
 
 Use `atomic update` to keep Atomic, packages, and model catalogs up to date:
 
-- `atomic update` or `atomic update --self`: updates Atomic only (add `--force` to reinstall the same version, `--version RELEASE` for an exact release, or `--prerelease` to include prereleases on release-archive installs).
+- `atomic update` or `atomic update --self`: updates Atomic only (add `--force` to reinstall the same version, `--version <release>` for an exact release, or `--prerelease` to include prereleases on release-archive installs).
 - `atomic update --all`: updates Atomic and installed packages.
 - `atomic update --extensions`: updates installed packages only.
 - `atomic update --models`: refreshes configured provider model catalogs.

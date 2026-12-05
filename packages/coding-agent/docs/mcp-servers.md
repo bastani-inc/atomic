@@ -15,7 +15,8 @@ Follow these steps to add a local stdio server and confirm Atomic connects to it
     Run the following command (requires Node.js and `npx` on `PATH`):
 
     ```bash
-    atomic mcp add filesystem -- npx -y @modelcontextprotocol/server-filesystem .
+    atomic mcp add filesystem -- \
+      npx -y @modelcontextprotocol/server-filesystem .
     ```
   </Step>
   <Step title="Confirm the connection">
@@ -140,11 +141,11 @@ The following table lists every `/mcp` slash command:
 | Command | Action |
 | --- | --- |
 | `/mcp` | Opens the manager in the terminal user interface (TUI), or prints status outside the TUI. |
-| `/mcp login [SERVER]` | Signs in with OAuth. |
-| `/mcp logout [SERVER]` | Removes stored OAuth credentials. |
-| `/mcp reconnect [SERVER]` | Reconnects a server and refreshes its tools. |
+| `/mcp login [server]` | Signs in with OAuth. |
+| `/mcp logout [server]` | Removes stored OAuth credentials. |
+| `/mcp reconnect [server]` | Reconnects a server and refreshes its tools. |
 
-Tab completion suggests subcommands and eligible server names. When you omit `SERVER`, Atomic selects the only eligible server automatically or prompts you to choose. `/mcp login` requires an interactive UI; run `atomic mcp login` in your shell before unattended runs.
+Tab completion suggests subcommands and eligible server names. When you omit `<server>`, Atomic selects the only eligible server automatically or prompts you to choose. `/mcp login` requires an interactive UI; run `atomic mcp login` in your shell before unattended runs.
 
 ### Connection lifecycle, retries, and resume
 
@@ -246,7 +247,7 @@ Follow these steps to sign in to an OAuth-protected MCP server:
     Add the server's `url` (and optional `oauth` settings if using a pre-registered client) in `mcp.json` or with `atomic mcp add`.
   </Step>
   <Step title="Start sign-in">
-    Run `/mcp login SERVER` inside Atomic (or choose **Sign in** in `/mcp`), or run `atomic mcp login SERVER` in your shell before unattended runs. Atomic opens the authorization page in your browser and prints a clickable URL.
+    Run `/mcp login <server>` inside Atomic (or choose **Sign in** in `/mcp`), or run `atomic mcp login <server>` in your shell before unattended runs. Atomic opens the authorization page in your browser and prints a clickable URL.
   </Step>
   <Step title="Complete browser or headless redirect">
     Approve access in your browser. If your browser runs on another machine, paste the full redirected URL into the waiting sign-in prompt (press `Esc` to cancel at any step). Atomic exchanges the code, saves the token, and reconnects the server.
@@ -256,7 +257,7 @@ Follow these steps to sign in to an OAuth-protected MCP server:
   </Step>
 </Steps>
 
-Atomic registers dynamic OAuth clients as `atomic`, stores tokens in `~/.atomic/agent/mcp-auth.json`, refreshes tokens proactively 30 seconds before expiry (with cross-process refresh locking), and reconnects the server after sign-in. To remove stored credentials, run `/mcp logout SERVER` or `atomic mcp logout SERVER`.
+Atomic registers dynamic OAuth clients as `atomic`, stores tokens in `~/.atomic/agent/mcp-auth.json`, refreshes tokens proactively 30 seconds before expiry (with cross-process refresh locking), and reconnects the server after sign-in. To remove stored credentials, run `/mcp logout <server>` or `atomic mcp logout <server>`.
 
 Credentials are keyed by the normalized server name (`-` replaced with `_`) and normalized URL. Two entries for the same URL under different normalized names sign in independently; entries with the same normalized name and URL across global and project `mcp.json` files share one sign-in.
 
@@ -364,7 +365,7 @@ const filtered = await createAgentSession({
   excludedTools: ["mcp__docs__delete_*"],
 });
 
-// Register an MCP server dynamically at runtime through an inline extension factory
+// Register an MCP server at runtime through an inline extension factory
 const loader = new DefaultResourceLoader({
   extensionFactories: [
     (atomic) => {
@@ -399,10 +400,10 @@ Built-in MCP support covers the following scope and limits:
 Use the following checks when an MCP server fails to connect or tools don't appear:
 
 - **Inspect connection state and logs:** Run `/mcp` or `atomic mcp list` to view connection errors, available tools, and the tail of a failed stdio server's stderr. `~/.atomic/agent/mcp.log` records server-sent `notifications/message` log notifications (and CLI provider-token warnings), truncating entries at 64 KiB and rotating to `mcp.log.1` at 5 MiB—it doesn't log connection handshakes or raw JSON-RPC frames.
-- **Reload after config edits:** Run `/reload` or restart Atomic after editing `mcp.json`. Run `/mcp reconnect SERVER` to reconnect and refresh tools.
+- **Reload after config edits:** Run `/reload` or restart Atomic after editing `mcp.json`. Run `/mcp reconnect <server>` to reconnect and refresh tools.
 - **Missing tools:** Check both server-level `exposure` and per-tool `toolExposure`. `hidden` tools can't be called; `codemode` and `deferred` tools need codemode or `tool_search` enabled.
 - **OAuth redirect failures:** Verify `callbackPort` and `callbackUrl` match the registered redirect URI with no query string or fragment. Over SSH, paste the complete redirected URL into the waiting sign-in prompt.
-- **Temporary authorization server outage:** Stored tokens stay intact and Atomic retries automatically; run `/mcp reconnect SERVER` after the authorization server recovers. Atomic prompts you to sign in again only when the server rejects or revokes credentials.
+- **Temporary authorization server outage:** Stored tokens stay intact and Atomic retries automatically; run `/mcp reconnect <server>` after the authorization server recovers. Atomic prompts you to sign in again only when the server rejects or revokes credentials.
 - **Issuer mismatch:** Verify the authorization server's metadata and callback configuration before retrying instead of bypassing issuer validation.
 - **Slow tool calls:** Increase `timeout` (in seconds). Server progress notifications reset this inactivity timer.
 

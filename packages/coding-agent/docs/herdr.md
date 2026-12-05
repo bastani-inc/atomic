@@ -74,7 +74,7 @@ Running `/reload` after setting `herdr.enabled` to `false` releases the pane reg
 
 ## Privacy
 
-Atomic sends only status, generic attention messages, the parent session ID and local session path, and the resume command (`atomic`, `--session SESSION_ID`, and any `--session-store`, `--session-prefix`, or `--session-dir` flags) to the local Herdr server. Atomic never sends prompt text, tool arguments, or transcripts.
+Atomic sends only status, generic attention messages, the parent session ID and local session path, and the resume command (`atomic`, `--session <id>`, and any `--session-store`, `--session-prefix`, or `--session-dir` flags) to the local Herdr server. Atomic never sends prompt text, tool arguments, or transcripts.
 
 ## Troubleshooting
 

@@ -83,7 +83,10 @@ The following call reads lines 10 through 40 of a local file:
 The following call reads past session entries with a 30-second foreground wait budget:
 
 ```json
-{ "path": "history://sessions/019f6a2e:1-50", "wait": { "kind": "foreground", "budgetMs": 30000 } }
+{
+  "path": "history://sessions/019f6a2e:1-50",
+  "wait": { "kind": "foreground", "budgetMs": 30000 }
+}
 ```
 
 The following call starts a background history read and returns a task ID immediately:
@@ -110,7 +113,7 @@ Reading a directory returns a depth-2 tree sorted by most-recent modification ti
 
 For local text files, `read` returns plain text with line feed (LF) line endings, no per-line numbers, and no trailing newline. Existing file or directory names take priority over selector parsing (so `notes:0` or `build:12` reads that literal file when it exists). Otherwise, Atomic parses a trailing `:...` as a selector:
 
-- **Line selectors:** Supported forms are `file.ts:5-16`, `file.ts:L5-L16`, `file.ts:5..16`, `file.ts:5+3` (start plus count), `file.ts:5-` or `file.ts:5` (line 5 to end of file without widening), `file.ts:5:16` (colon range or grep-style `file:LINE:COL`), comma-separated ranges (`file.ts:5-16,960-973`), and URL line ranges (`https://example.test/page:5-8`). Line numbers are 1-indexed (`:0` fails with an error), and adjacent or overlapping ranges sort and merge automatically. Bounded reads add one leading and three trailing context lines, prefix each slice with `[Lines 9-14 of 40]`, and end limited reads with the continuation selector. Append `:raw` for exact bytes, carriage return and line feed (CRLF) endings, or raw notebook JSON without labels. Out-of-range selectors report beyond end of file (EOF). On `history://sessions/<id>:A-B`, numbers select 1-indexed session entries rather than lines.
+- **Line selectors:** Supported forms are `file.ts:5-16`, `file.ts:L5-L16`, `file.ts:5..16`, `file.ts:5+3` (start plus count), `file.ts:5-` or `file.ts:5` (line 5 to end of file without widening), `file.ts:5:16` (colon range or grep-style `file:<line>:<col>`), comma-separated ranges (`file.ts:5-16,960-973`), and URL line ranges (`https://example.test/page:5-8`). Line numbers are 1-indexed (`:0` fails with an error), and adjacent or overlapping ranges sort and merge automatically. Bounded reads add one leading and three trailing context lines, prefix each slice with `[Lines 9-14 of 40]`, and end limited reads with the continuation selector. Append `:raw` for exact bytes, carriage return and line feed (CRLF) endings, or raw notebook JSON without labels. Out-of-range selectors report beyond end of file (EOF). On `history://sessions/<id>:A-B`, numbers select 1-indexed session entries rather than lines.
 - **Oversized reads (blocking compared with truncation):** Local text reads—both unselected whole-file reads and explicit line ranges—stop with an error when the output exceeds 50,000 characters, asking for a narrower line range or byte slice instead of silently truncating. Head truncation at 3,000 lines or 50 KiB applies only when the read stays within 50,000 characters (for example, more than 3,000 short lines or multi-byte UTF-8 exceeding 50 KiB inside 50,000 characters). Archive, SQLite, document, and internal-URL reads also stop with an error whenever the unselected or selected text exceeds 50,000 characters or 50 KiB. Only unselected HTTP(S) URL reads truncate automatically (see [Documents and URLs](#documents-and-urls)).
 - **Images:** `read` detects supported image files, resizes them automatically by default to match the active model's resize profile, and returns an image block. If the active model doesn't accept images, Atomic warns you and sends a placeholder instead.
 - **Archives (`read`, `search`, `write`):** Supports `.zip`, `.jar`, `.tar`, `.tgz`, `.tar.gz`, and `.gz` (gzipped tar archives only—not standalone single-file `.gz` streams) without Python. Limits are 256 MiB per tar archive, 64 MiB per member, and 500 entries per directory listing. ZIP reading supports stored and deflate entries; ZIP selective writes reject entries with data descriptors. Tar rejects sparse files and base-256 numeric fields, and tar writes preserve other members and file modes while refusing to overwrite links, directories, duplicate members, or damaged headers. Member names can contain `raw`, `conflicts`, `1`, `L1`, or `raw:notes.txt`. Archive writes reject directory targets ending in `/`.
@@ -149,7 +152,9 @@ The following call filters and sorts rows from a table:
 The following call runs a read-only `SELECT` query:
 
 ```json
-{ "path": "data/app.db?q=SELECT id, email FROM users WHERE active = 1 LIMIT 20" }
+{
+  "path": "data/app.db?q=SELECT id, email FROM users WHERE active = 1 LIMIT 20"
+}
 ```
 
 The following call reads a single row by primary key:
@@ -374,7 +379,11 @@ The following call searches past sessions for a pattern with the default 10-seco
 The following call starts a background history search immediately:
 
 ```json
-{ "pattern": "connection refused", "paths": "history://sessions", "wait": { "kind": "background" } }
+{
+  "pattern": "connection refused",
+  "paths": "history://sessions",
+  "wait": { "kind": "background" }
+}
 ```
 
 The following call waits up to 15 seconds on a running history search:
@@ -390,7 +399,7 @@ Keep the following `search` limits and matching rules in mind:
 - **Patterns and case sensitivity:** Whitespace-only patterns are rejected; all other patterns pass verbatim, including inline `(?i)`, `(?m)`, `(?s)`, and `(?x)` flags at the start of patterns on resource-backed selectors. Setting `i: true` or `case: false` enables case-insensitive matching (if both `i: true` and `case: true` are passed, case-insensitive matching wins).
 - **Line selectors:** Line-range selectors work on single files only (directories and globs fail with an error) and restrict matches before adding context lines. Unlike `read`, `search` supports only `:N` (matches only line `N`, not `N`-to-EOF), `:A-B`, `:A..B`, `:A+C`, and comma-separated combinations; open-ended `:N-`, `L`-prefixed `:L5-L10`, and colon `:5:10` forms are rejected.
 - **Paging, caps, and context:** Multi-file searches return 20 files per page (up to 20 matches per file), and `skip` paginates files in multi-file mode. Single-file searches return up to 200 matches. Regular filesystem searches collect at most 2,000 matches before `skip` pagination (refine the pattern or path if that cap is hit). Archive, SQLite, and internal-URL searches don't use the 2,000-match cap (SQLite tables default to 1,000 rows; `history://` uses its own byte, row, and time budgets and cursor pagination). Context defaults to one line before and three after (`search.contextBefore` and `search.contextAfter`).
-- **Limits and format:** Local files cap at 4 MiB, lines truncate at 512 characters, combined output caps at 50 KiB, and native filesystem grep uses a 30-second timeout. Output is plain text (`path:LINE: text` for matches, `path-LINE- text` for context).
+- **Limits and format:** Local files cap at 4 MiB, lines truncate at 512 characters, combined output caps at 50 KiB, and native filesystem grep uses a 30-second timeout. Output is plain text (`<path>:<line>: <text>` for matches, `<path>-<line>- <text>` for context).
 
 ## `ls`
 
@@ -439,7 +448,7 @@ The following example shows a scoped merge-approval call:
 }
 ```
 
-A cancelled or unanswered question isn't approval. When no interactive question tool is available (for example in non-interactive runs or with `--exclude-tools ask_user_question`), the agent continues autonomously while respecting safety and approval gates.
+A cancelled or unanswered question is not approval. When no interactive question tool is available (for example in non-interactive runs or with `--exclude-tools ask_user_question`), the agent continues autonomously while respecting safety and approval gates.
 
 ## `codemode`
 
@@ -491,7 +500,10 @@ Provided by the bundled [web access](/web-access#code_search) integration, `code
 The following example queries `facebook/react`:
 
 ```typescript
-code_search({ repoName: "facebook/react", query: "How does useEffect cleanup work?" })
+code_search({
+  repoName: "facebook/react",
+  query: "How does useEffect cleanup work?",
+})
 ```
 
 The `code_search` tool uses the following parameters and limits:

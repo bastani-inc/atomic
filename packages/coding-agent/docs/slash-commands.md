@@ -14,12 +14,12 @@ The following table lists slash commands for switching models, setting thinking 
 
 | Command | Arguments | Description |
 | --- | --- | --- |
-| `/model` | `[PROVIDER/MODEL]` | Opens the model selector, switches directly on an exact match, or pre-filters the selector. Inside the selector, press `←` or `→` to adjust thinking effort on reasoning models, and press `Tab` to switch between scoped and all models. |
-| `/thinking` | `[LEVEL]` | Opens the thinking-level selector, or sets and saves a level directly (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`). |
+| `/model` | `[<provider/model>]` | Opens the model selector, switches directly on an exact match, or pre-filters the selector. Inside the selector, press `←` or `→` to adjust thinking effort on reasoning models, and press `Tab` to switch between scoped and all models. |
+| `/thinking` | `[<level>]` | Opens the thinking-level selector, or sets and saves a level directly (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`). |
 | `/scoped-models` | None (bare only) | Opens the selector to enable or disable models included in `Ctrl+P` and `Shift+Ctrl+P` quick cycling. |
-| `/login` | `[PROVIDER]` | Configures subscription, account, or API-key authentication. Passing a provider jumps straight to sign-in, opens the method chooser, or filters the provider list. |
+| `/login` | `[<provider>]` | Configures subscription, account, or API-key authentication. Passing a provider jumps straight to sign-in, opens the method chooser, or filters the provider list. |
 | `/usage` | None (bare only) | Shows [subscription usage](/guides/subscription-usage) for your signed-in subscription accounts without interrupting a reply. Press `m` to open **Manage usage** when shown, `r` to refresh, or `Esc` to close. |
-| `/logout` | `[PROVIDER]` | Removes stored credentials from `~/.atomic/agent/auth.json` (and legacy `~/.pi/agent/auth.json`). Doesn't clear environment variables, CLI flags, or `models.json` keys. |
+| `/logout` | `[<provider>]` | Removes stored credentials from `~/.atomic/agent/auth.json` (and legacy `~/.pi/agent/auth.json`). Doesn't clear environment variables, CLI flags, or `models.json` keys. |
 
 ## Sessions and context
 
@@ -28,13 +28,13 @@ The following table lists slash commands for starting, switching, branching, ins
 | Command | Arguments | Description |
 | --- | --- | --- |
 | `/new` | None (bare only) | Starts a fresh empty session in the current working directory. |
-| `/resume` | `[SESSION_ID]` | Opens the session picker, or switches directly by exact session ID or unique 8-character hex prefix. |
-| `/name` | `[NAME]` | Sets the session display name shown in `/resume` and `/session`. When run bare, prints the saved name if set, or warns `Usage: /name <name>` if unnamed. |
-| `/session` | None, or `snapshot` | When bare, shows the session name (if set), session storage location, ID, message and token counts, cache hit rate, wasted cache cost, and total and per-model cost breakdown. Running `/session snapshot` lists recorded [worktree snapshots](/worktree-snapshots), diffs them against the current working tree, and shows last-resume timings. |
+| `/resume` | `[session-id]` | Opens the session picker, or switches directly by exact session ID or unique 8-character hex prefix. |
+| `/name` | `[<name>]` | Sets the session display name shown in `/resume` and `/session`. When run bare, prints the saved name if set, or warns `Usage: /name <name>` if unnamed. |
+| `/session` | `[snapshot]` | When bare, shows the session name (if set), session storage location, ID, message and token counts, cache hit rate, wasted cache cost, and total and per-model cost breakdown. Running `/session snapshot` lists recorded [worktree snapshots](/worktree-snapshots), diffs them against the current tree, and shows last-resume timings. |
 | `/tree` | None (bare only) | Opens the session tree to inspect history and switch branches without losing previous turns. |
 | `/fork` | None (bare only) | Lets you pick an earlier user message and start a new session branched from that point. |
 | `/clone` | None (bare only) | Duplicates the active session at its current position into a new session. |
-| `/compact` | `[INSTRUCTIONS]` | Compacts the active context window with optional focus instructions. Takes over automatic compaction if one is running, and warns `Nothing to compact (no messages yet)` when fewer than two messages exist. See [Context and compaction](/compaction). |
+| `/compact` | `[instructions]` | Compacts the active context window with optional focus instructions. Takes over automatic compaction if one is running, and warns `Nothing to compact (no messages yet)` when fewer than two messages exist. See [Context and compaction](/compaction). |
 
 ## Export and sharing
 
@@ -43,8 +43,8 @@ The following table lists slash commands for copying assistant output, exporting
 | Command | Arguments | Description |
 | --- | --- | --- |
 | `/copy` | None (bare only) | Copies the last assistant message (or the viewed subagent's last assistant message) to the clipboard. |
-| `/export` | `[PATH]` | Exports the active session. Defaults to `atomic-session-SESSION_ID.html` (where `SESSION_ID` is the session ID) in the current working directory, or exports JSON Lines (JSONL) when `PATH` ends in `.jsonl`. Wrap paths containing spaces in single or double quotes; Atomic ignores extra tokens after the first path. |
-| `/import` | `PATH.jsonl` | Prompts for confirmation, then imports and switches to a JSONL session while preserving its ID and working directory. Wrap paths containing spaces in quotes; Atomic ignores extra tokens after the first path. |
+| `/export` | `[<path>]` | Exports the active session. Defaults to `atomic-session-<sessionId>.html` in the current working directory (for JSONL directory stores, uses the session file's base name instead of the session ID), or exports JSON Lines (JSONL) when `<path>` ends in `.jsonl`. Wrap paths containing spaces in single or double quotes; Atomic ignores extra tokens after the first path. |
+| `/import` | `<path.jsonl>` | Prompts for confirmation, then imports and switches to a JSONL session while preserving its ID and working directory. Wrap paths containing spaces in quotes; Atomic ignores extra tokens after the first path. |
 | `/share` | None (bare only) | Exports the session as `session.jsonl` and uploads it as a secret GitHub gist (`gh gist create --public=false`), printing both the web viewer URL (`Share URL:`) and raw `Gist:` URL. Requires GitHub CLI (`gh`) installed and authenticated with `gh auth login`. Press `Esc` or `Ctrl+C` to cancel while uploading. |
 
 <Warning>
@@ -59,7 +59,7 @@ The following table lists slash commands for settings, tools, background tasks, 
 | --- | --- | --- |
 | `/settings` | None (bare only) | Opens the interactive settings menu. |
 | `/tools` | None (bare only) | Lists active tools, inactive tools with reasons, missing helper binaries, and which Git binary Atomic uses. |
-| `/tasks` | `[TASK_ID]` | Opens the [background task inspector](/background-tasks) for running and completed subagents and shells, or jumps directly to a specific task ID. |
+| `/tasks` | `[<task-id>]` | Opens the [background task inspector](/background-tasks) for running and completed subagents and shells, or jumps directly to a specific task ID. |
 | `/trust` | None (bare only) | Opens the project trust selector and saves a trust decision for future sessions. Restart Atomic for the new decision to take effect in the active session. |
 | `/reload` | None (bare only) | Reloads keybindings, extensions, skills, prompt templates, themes, and project context files. Wait for active streaming or compaction to finish first. |
 | `/hotkeys` | None (bare only) | Prints the table of editor, core app, and extension keyboard shortcuts. Press `?` for shortcuts specific to the active view, or see [Keybindings](/keybindings). |
@@ -75,12 +75,12 @@ The following table lists all bundled extension slash commands:
 
 | Command | Arguments | Description |
 | --- | --- | --- |
-| `/agents` | `[FILTER]` | Opens the interactive subagent browser to inspect available [subagents](/subagents) and their configurations, optionally pre-filtered by `FILTER`. |
-| `/mcp` | `[login\|logout\|reconnect] [SERVER]` | When bare, opens the interactive [Model Context Protocol (MCP) server](/mcp-servers) manager (or prints status outside the TUI). Subcommands sign in, sign out, or reconnect a server, with tab completion for subcommands and eligible server names. |
+| `/agents` | `[<filter>]` | Opens the interactive subagent browser to inspect available [subagents](/subagents) and their configurations, optionally pre-filtered by `<filter>`. |
+| `/mcp` | `[login\|logout\|reconnect] [server]` | When bare, opens the interactive [Model Context Protocol (MCP) server](/mcp-servers) manager (or prints status outside the TUI). Subcommands sign in, sign out, or reconnect a server, with tab completion for subcommands and eligible server names. |
 | `/intercom` | None | Opens the [Intercom](/intercom) overlay to view live sessions and send direct messages (also bound to `Alt+M`). |
 | `/llama` | None | Opens the interactive [`llama.cpp`](/llama-cpp) router model manager to load, unload, or download Hugging Face GGUF models (interactive mode only). |
 | `/curator` | `[on\|off\|none\|summary-review]` | Sets the [web-access](/web-access) search curator workflow (`on` sets `summary-review`, `off` sets `none`, and bare switches between them). |
-| `/websearch` | `[QUERY_1, QUERY_2, ...]` | Opens the interactive browser web-search curator, optionally pre-populated with comma-separated search queries. |
+| `/websearch` | `[<query1>, <query2>, ...]` | Opens the interactive browser web-search curator, optionally pre-populated with comma-separated search queries. |
 | `/search` | None | Browses, inspects, or deletes stored [web-access](/web-access) search and fetch results. |
 | `/google-account` | None | Prints the active Google account detected for Gemini Web search (requires `allowBrowserCookies: true` in `~/.atomic/web-search.json`). |
 

@@ -38,7 +38,9 @@ return { name: JSON.parse(pkg).name, excerpt: readme.slice(0, 400) };
 A successful run produces output shaped like the following block:
 
 ```text
-Script completed (0.04s)
+Script completed
+Wall time 0.0 seconds
+Output:
 {"name":"acme-cli","excerpt":"# Acme CLI\n..."}
 ```
 
@@ -204,8 +206,8 @@ The following table documents every `models` method, its return value, and when 
 | `getModelsOfType(type, provider?)` | Lists registered catalog models matching `type` and optional `provider`. | Array of `ModelInfo` objects (empty array when none match). | Throws `Error` when `type` isn't `"chat"`, `"image"`, or `"classifier"`, or `provider` isn't a string. |
 | `getAvailableOfType(type, provider?)` | Lists catalog models matching `type` and optional `provider` that have usable credentials in the active session. | Array of `ModelInfo` objects (empty array when none are available). | Throws `Error` on invalid `type` or `provider`. |
 | `getModelOfType(type, provider, id)` | Gets one catalog model by `type`, `provider`, and `id`. | Matching `ModelInfo`, or `undefined` when no model matches. | Throws `Error` when `provider` or `id` isn't a string, or `type` is invalid. |
-| `classify(model, context)` | Runs a classifier model against `context.state`, optional `context.images`, and `context.questions`. | `ClassifierResult` with `answers` and `stopReason`. Provider errors return `stopReason: "error"` and `errorMessage`. | Throws `Error` on invalid model reference, wrong model type, or malformed `context`. |
-| `generateImages(model, context, options?)` | Generates or edits images from `context.input` and optional `ImagesOptions`. | `ImagesResult` with `output` blocks and `stopReason`. Provider errors return `stopReason: "error"`, `errorMessage`, and structured `error`. | Throws `Error` on invalid model reference, wrong model type, malformed `context`, or unsupported `options`. |
+| `classify(model, context)` | Runs a classifier model against `context.state`, optional `context.images`, and `context.questions`. | `ClassifierResult` with `answers` and `stopReason`. Provider errors return `stopReason: "error"` and `errorMessage`. | Throws `Error` on an invalid model reference, unknown model, or wrong model type (pointing to `models.getAvailableOfType("classifier")`), or on a malformed `context`. |
+| `generateImages(model, context, options?)` | Generates or edits images from `context.input` and optional `ImagesOptions`. | `ImagesResult` with `output` blocks and `stopReason`. Provider errors return `stopReason: "error"`, `errorMessage`, and structured `error`. | Throws `Error` on an invalid model reference, unknown model, or wrong model type (pointing to `models.getAvailableOfType("image")`), or on a malformed `context` or unsupported `options`. |
 
 Keep these calling rules in mind:
 
@@ -226,7 +228,11 @@ interface ClassifierContext {
 type ClassifierQuestion =
   | { type: "choice"; instructions: string; criteria: Record<string, string> }
   | { type: "score"; instructions: string; criteria: string[] } // Lowest first
-  | { type: "bool"; instructions: string; criteria: { true: string; false: string } };
+  | {
+      type: "bool";
+      instructions: string;
+      criteria: { true: string; false: string };
+    };
 
 interface ClassifierResult {
   provider: string;
@@ -301,7 +307,11 @@ When a classifier's `input` includes `"image"`, pass image blocks (such as those
 The following script checks a screenshot with a vision-capable classifier:
 
 ```javascript
-const luna = await models.getModelOfType("classifier", "openai-decisions", "gpt-6-luna");
+const luna = await models.getModelOfType(
+  "classifier",
+  "openai-decisions",
+  "gpt-6-luna",
+);
 const photo = await tools.read({ path: "screenshot.png" });
 const result = await models.classify(luna, {
   state: { task: "Settings page redesign" },
@@ -419,7 +429,11 @@ The following script generates a raster image through OpenRouter and emits it:
 
 ```javascript
 // @options: {"timeout_ms": 300000}
-const painter = await models.getModelOfType("image", "openrouter", "google/gemini-2.5-flash-image");
+const painter = await models.getModelOfType(
+  "image",
+  "openrouter",
+  "google/gemini-2.5-flash-image",
+);
 const result = await models.generateImages(painter, {
   input: [{ type: "text", text: "A red fox in the snow, watercolor" }],
 });
@@ -434,7 +448,11 @@ The following script generates an SVG icon and an animated GIF with GPT Image 2.
 
 ```javascript
 // @options: {"timeout_ms": 180000}
-const flare = await models.getModelOfType("image", "openai-images", "gpt-image-2.6-flare");
+const flare = await models.getModelOfType(
+  "image",
+  "openai-images",
+  "gpt-image-2.6-flare",
+);
 const logo = await models.generateImages(
   flare,
   { input: [{ type: "text", text: "A flat red paper lantern icon" }] },
@@ -444,12 +462,22 @@ if (logo.stopReason !== "stop") return logo.error ?? logo.errorMessage;
 
 const gif = await models.generateImages(
   flare,
-  { input: [{ type: "text", text: "A paper lantern swinging gently, flat vector style" }] },
+  {
+    input: [
+      {
+        type: "text",
+        text: "A paper lantern swinging gently, flat vector style",
+      },
+    ],
+  },
   { outputFormat: "gif", frameCount: 4, frameDurationMs: 200, size: "512x512" },
 );
 if (gif.stopReason !== "stop") return gif.error ?? gif.errorMessage;
 for (const block of gif.output) if (block.type === "image") image(block);
-return { svgModel: logo.svgModel, svg: logo.output.map((block) => block.mimeType) };
+return {
+  svgModel: logo.svgModel,
+  svg: logo.output.map((block) => block.mimeType),
+};
 ```
 
 Extensions can call `ctx.modelRegistry.classify()` and `ctx.modelRegistry.generateImages()` directly without codemode.

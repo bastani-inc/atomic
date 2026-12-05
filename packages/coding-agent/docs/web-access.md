@@ -53,16 +53,16 @@ Add your provider API keys to `~/.atomic/web-search.json`:
 
 ```json
 {
-  "exaApiKey": "EXA_API_KEY",
-  "geminiApiKey": "GEMINI_API_KEY",
+  "exaApiKey": "EXA_KEY",
+  "geminiApiKey": "GEMINI_KEY",
   "provider": "auto"
 }
 ```
 
 Replace the following:
 
-- `EXA_API_KEY`: your Exa API key.
-- `GEMINI_API_KEY`: your Google Gemini API key.
+- `EXA_KEY`: your Exa API key.
+- `GEMINI_KEY`: your Google Gemini API key.
 
 When no provider can be reached, the error lists the relevant environment variables, JSON config fields, and cookie opt-in setting.
 
@@ -190,7 +190,7 @@ The following table lists interactive slash commands provided by the bundled web
 | Command | Action |
 | --- | --- |
 | `/curator [on\|off\|none\|summary-review]` | Sets the search curator workflow and saves it to `~/.atomic/web-search.json`. Omitting the argument switches between `none` and `summary-review`. |
-| `/websearch [QUERY_1, QUERY_2, ...]` | Opens the interactive search curator directly without an agent round-trip. Splits arguments on commas into separate queries. Closing or cancelling sends nothing; timing out submits collected results as a summary-review follow-up. |
+| `/websearch [<query1>, <query2>, ...]` | Opens the interactive search curator directly without an agent round-trip. Splits arguments on commas into separate queries. Closing or cancelling sends nothing; timing out submits collected results as a summary-review follow-up. |
 | `/search` | Browses, inspects, or deletes stored `web_search` and `fetch_content` results from the current session. |
 | `/google-account` | Prints the active Google account used for Gemini Web when browser cookie access is enabled, without starting a model turn. |
 
@@ -284,7 +284,7 @@ const { session } = await createAgentSession({
 Use the following checks when web search, content fetching, or the curator fails:
 
 - **`fetch_content` fails argument validation:** Confirm the field is lowercase `urls`, its value is a non-empty string array, and no unknown fields are present.
-- **Every URL in a `fetch_content` batch failed:** Check the per-URL errors in the response and retry transient failures individually with `fetch_content({ urls: ["FAILED_URL"] })`, or switch to an alternate URL or `web_search`. `get_search_content` can't recover failed fetches.
+- **Every URL in a `fetch_content` batch failed:** Check the per-URL errors in the response and retry transient failures individually with `fetch_content({ urls: ["<url>"] })`, or switch to an alternate URL or `web_search`. `get_search_content` can't recover failed fetches.
 - **`get_search_content` returns `No stored results` after resume:** Entries older than 1 hour aren't restored across session resume or branch switches. Re-run the search or fetch.
 - **Video frames are missing:** Fetch videos one URL at a time, and confirm `ffmpeg`, `ffprobe` (for whole-video local sampling), and `yt-dlp` (for YouTube) are installed on `PATH`.
 - **Browser curator doesn't open on a remote or headless machine:** Run `/curator off` to keep raw search results without waiting for a browser window.
