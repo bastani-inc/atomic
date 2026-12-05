@@ -287,7 +287,7 @@ export abstract class RpcClientApi {
 	}> {
 		return this.data(
 			await this.request({
-				type: "list_snapshot_generations",
+				type: "list_snapshots",
 				...(options.chain === undefined ? {} : { chain: options.chain }),
 			}),
 		);

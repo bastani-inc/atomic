@@ -561,6 +561,7 @@ export interface SnapshotSdkOptions {
 
 export interface SaveSnapshotOptions {
 	readonly cwd: string;
+	/** The chain to use; takes precedence over `snapshots.chain`. */
 	readonly chain?: string;
 	readonly newChain?: boolean;
 	readonly reason?: SnapshotSaveReason;
@@ -575,6 +576,7 @@ export interface SaveSnapshotOptions {
 	/** Optional: hash the entire quiesced target image and store `diff.targetRawSha256` in the manifest. */
 	readonly verifyTarget?: boolean;
 	readonly snapshots?: SnapshotSdkOptions;
+	/** The mount hook to use; takes precedence over `snapshots.mountController`. */
 	readonly mountController?: SnapshotMountController;
 	readonly agentDir?: string;
 	readonly env?: NodeJS.ProcessEnv;
@@ -583,6 +585,7 @@ export interface SaveSnapshotOptions {
 
 export interface RestoreSnapshotOptions {
 	readonly cwd: string;
+	/** The chain to use; takes precedence over `snapshots.chain`. */
 	readonly chain?: string;
 	/** Optional earlier generation number (or snapshotId) to roll back to — publishes a new head at `head + 1`. */
 	readonly generation?: number;
@@ -597,6 +600,7 @@ export interface RestoreSnapshotOptions {
 	/** Allow replacing an existing local image that has unsaved edits or belongs to an unowned target. */
 	readonly force?: boolean;
 	readonly snapshots?: SnapshotSdkOptions;
+	/** The mount hook to use; takes precedence over `snapshots.mountController`. */
 	readonly mountController?: SnapshotMountController;
 	readonly agentDir?: string;
 	readonly env?: NodeJS.ProcessEnv;
@@ -606,6 +610,7 @@ export interface RestoreSnapshotOptions {
 
 export interface ListSnapshotGenerationsOptions {
 	readonly cwd?: string;
+	/** The chain to use; takes precedence over `snapshots.chain`. */
 	readonly chain?: string;
 	readonly snapshots?: SnapshotSdkOptions;
 	readonly agentDir?: string;
@@ -615,6 +620,7 @@ export interface ListSnapshotGenerationsOptions {
 
 export interface RollbackSnapshotOptions {
 	readonly cwd: string;
+	/** The chain to use; takes precedence over `snapshots.chain`. */
 	readonly chain?: string;
 	/** Target generation number or snapshotId on this chain to roll back (or forward) to. */
 	readonly to: number | string;
@@ -625,6 +631,7 @@ export interface RollbackSnapshotOptions {
 	/** Allow replacing an existing local image that has unsaved edits. */
 	readonly force?: boolean;
 	readonly snapshots?: SnapshotSdkOptions;
+	/** The mount hook to use; takes precedence over `snapshots.mountController`. */
 	readonly mountController?: SnapshotMountController;
 	readonly agentDir?: string;
 	readonly env?: NodeJS.ProcessEnv;
@@ -651,6 +658,7 @@ export interface ForkSnapshotOptions {
 	readonly expect?: unknown;
 	readonly verifyBase?: boolean;
 	readonly snapshots?: SnapshotSdkOptions;
+	/** The mount hook to use; takes precedence over `snapshots.mountController`. */
 	readonly mountController?: SnapshotMountController;
 	readonly agentDir?: string;
 	readonly env?: NodeJS.ProcessEnv;
@@ -674,6 +682,7 @@ export interface ForkSnapshotReport {
 
 export interface SnapshotHeadOptions {
 	readonly cwd: string;
+	/** The chain to use; takes precedence over `snapshots.chain`. */
 	readonly chain?: string;
 	readonly imagePath?: string;
 	readonly snapshots?: SnapshotSdkOptions;
@@ -723,10 +732,12 @@ export interface EnsureSnapshotBaseOptions {
 export interface InitSnapshotWorktreeOptions {
 	readonly cwd: string;
 	readonly baseId: string;
+	/** The chain to use; takes precedence over `snapshots.chain`. */
 	readonly chain?: string;
 	readonly imagePath?: string;
 	readonly force?: boolean;
 	readonly snapshots?: SnapshotSdkOptions;
+	/** The mount hook to use; takes precedence over `snapshots.mountController`. */
 	readonly mountController?: SnapshotMountController;
 	readonly agentDir?: string;
 	readonly env?: NodeJS.ProcessEnv;

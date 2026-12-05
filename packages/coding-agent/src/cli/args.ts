@@ -55,6 +55,8 @@ export interface Args {
 	snapshotsEnabled?: boolean;
 	snapshotsStorage?: string;
 	snapshotsCredentialFile?: string;
+	snapshotsBaseStorage?: string;
+	snapshotsBaseCredentialFile?: string;
 	snapshotsChain?: string;
 	snapshotsEngine?: string;
 	models?: string[];
@@ -234,6 +236,24 @@ function parseArgumentList(args: string[], starts: number[]): Args {
 				continue;
 			}
 			result.snapshotsCredentialFile = args[++i];
+		} else if (arg === "--snapshots-base-storage") {
+			if (i + 1 === args.length || args[i + 1]?.startsWith("-")) {
+				result.diagnostics.push({
+					type: "error",
+					message: "--snapshots-base-storage requires a storage URL (az://, s3://, gs://, or file://)",
+				});
+				continue;
+			}
+			result.snapshotsBaseStorage = args[++i];
+		} else if (arg === "--snapshots-base-credential-file") {
+			if (i + 1 === args.length || args[i + 1]?.startsWith("-")) {
+				result.diagnostics.push({
+					type: "error",
+					message: "--snapshots-base-credential-file requires a path to a JSON credential file",
+				});
+				continue;
+			}
+			result.snapshotsBaseCredentialFile = args[++i];
 		} else if (arg === "--snapshots-chain") {
 			if (i + 1 === args.length || args[i + 1]?.startsWith("-")) {
 				result.diagnostics.push({
@@ -479,7 +499,10 @@ ${chalk.bold("Options:")}
   --snapshots-storage <url>      Snapshot storage URL (az://, abfss://, https://<acct>.blob.core.windows.net/..., s3://, gs://, file://)
   --snapshots-credential-file <path>
                                  Host-rotated JSON credential file for prefix-scoped snapshot storage access
-  --snapshots-chain <id>         Snapshot chain key for worktrees shared across multiple sessions
+  --snapshots-base-storage <url> Separate snapshot storage URL for shared prepared bases
+  --snapshots-base-credential-file <path>
+                                 Credential file for --snapshots-base-storage
+  --snapshots-chain <chain-id>   Snapshot chain ID for worktrees shared across multiple sessions
   --snapshots-engine <engine>    Snapshot engine (auto, metadata-only, content)
   --name, -n <name>              Set session display name
   --models <patterns>            Comma-separated model patterns for ctrl+p cycling
@@ -648,7 +671,7 @@ ${chalk.bold("Environment Variables:")}
   ATOMIC_SNAPSHOTS_BASE_STORAGE    - Separate snapshot storage URL for shared prepared bases
   ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE
                                    - Credential file for ATOMIC_SNAPSHOTS_BASE_STORAGE
-  ATOMIC_SNAPSHOTS_CHAIN           - Snapshot chain key for worktrees shared across multiple sessions
+  ATOMIC_SNAPSHOTS_CHAIN           - Snapshot chain ID for worktrees shared across multiple sessions
   ATOMIC_SNAPSHOTS_ENGINE          - Snapshot engine (auto, metadata-only, content)
   ATOMIC_SNAPSHOTS_COMPRESSION     - Compression of stored snapshot data (zstd or none)
   ATOMIC_SNAPSHOTS_IMAGE_DIR       - Folder for worktree disk images (default ~/.atomic/agent/snapshot-images)

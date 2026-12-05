@@ -265,7 +265,7 @@ export type RpcCommand =
 	  }
 	| {
 			id?: string;
-			type: "list_snapshot_generations";
+			type: "list_snapshots";
 			chain?: string;
 	  }
 	| {
@@ -657,7 +657,7 @@ export type RpcResponse =
 	| {
 			id?: string;
 			type: "response";
-			command: "list_snapshot_generations";
+			command: "list_snapshots";
 			success: true;
 			data: {
 				readonly chain: string;
