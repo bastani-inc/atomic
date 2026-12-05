@@ -1409,8 +1409,11 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		await mkdir(stateDir, { recursive: true });
 		const tmpRoot = join(dirname(imagePath), ".atomic-save-tmp");
 		await mkdir(tmpRoot, { recursive: true });
-		// Reclaim any stale temporary directories left by dead crashed save processes.
+		// Reclaim any stale temporary directories, image copies and probe files left by dead crashed save processes.
 		await sweepStalePidTempEntries(tmpRoot, "save-");
+		for (const prefix of [".atomic-checkpoint-", ".atomic-clone-", ".atomic-copy-probe-"]) {
+			await sweepStalePidTempEntries(dirname(imagePath), prefix);
+		}
 		tempDir = await mkdtemp(join(tmpRoot, `save-${process.pid}-`));
 
 		if (targetBaseId) {
