@@ -2,7 +2,7 @@
  * URL parser and validator for snapshot object storage.
  *
  * Supported schemes:
- * - Local filesystem (explicit only): `file:///abs/path` (or `file:///C:/path`)
+ * - Local filesystem (explicit only): `file:///abs/path` or `file://localhost/abs/path` (or `file:///C:/path`)
  * - Azure Blob / ADLS Gen2:
  *   - `az://<account>/<container>[/<prefix>]`
  *   - `abfss://<container>@<account>.dfs.core.windows.net[/<prefix>]` (and `abfs://`)
@@ -11,8 +11,12 @@
  * - Amazon S3 and S3-compatible stores: `s3://<bucket>[/<prefix>]`
  * - Google Cloud Storage: `gs://<bucket>[/<prefix>]`
  *
+ * The parser splits the URL once and percent-decodes each path segment once. The canonical URL
+ * percent-encodes each segment again, so parsing a canonical URL returns the same location.
+ *
  * Credentials embedded in URLs (userinfo passwords, SAS query strings, AWS/GCS signed query
  * parameters) are always rejected so secrets never reach settings.json, logs, or session pointers.
+ * Parse errors never quote the URL or any part of it.
  */
 
 import { isAbsolute, resolve } from "node:path";
@@ -68,6 +72,10 @@ const SUPPORTED_URL_EXAMPLES =
 	"https://<account>.blob.core.windows.net/<container>[/<prefix>], s3://<bucket>[/<prefix>], gs://<bucket>[/<prefix>], " +
 	`or file:///path/to/snapshots URL. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`;
 
+const LOCAL_PATH_HINT =
+	"Use file:// followed by an absolute folder path, such as file:///var/lib/atomic/snapshots " +
+	"(or file:///C:/atomic/snapshots on Windows).";
+
 const FORBIDDEN_QUERY_PARAMS = new Set([
 	"sig",
 	"sv",
@@ -93,6 +101,18 @@ const FORBIDDEN_QUERY_PARAMS = new Set([
 	"secret_key",
 	"accountkey",
 ]);
+
+const DATABASE_SCHEMES = new Set(["postgres", "postgresql", "sqlite", "sql"]);
+const CLOUD_SCHEMES = new Set(["s3", "gs", "az", "abfs", "abfss", "https"]);
+
+const SCHEME_PREFIX = /^([A-Za-z][A-Za-z0-9+.-]*):/u;
+/** RFC 3986 appendix B, limited to URLs with an authority: scheme, authority, path, query, fragment. */
+const URL_PARTS = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/?#]*)([^?#]*)(?:\?([^#]*))?(?:#(.*))?$/su;
+const BACKSLASH_OR_CONTROL = /[\\\p{Cc}]/u;
+const CONTROL_CHARACTER = /\p{Cc}/u;
+const WINDOWS_DRIVE = /^[A-Za-z]:$/u;
+const WINDOWS_RESERVED_CHARACTER = /[<>:"|?*]/u;
+const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\..*)?$/iu;
 
 function invalidUrl(
 	source: SnapshotConfigSource,
@@ -121,59 +141,101 @@ function credentialInUrl(source: SnapshotConfigSource, field: string, detail: st
 	});
 }
 
-function assertNoEmbeddedCredentials(parsed: URL, source: SnapshotConfigSource, field: string): void {
-	if (parsed.password !== "") {
-		credentialInUrl(source, field, "URL password");
-	}
-	if (parsed.protocol !== "abfs:" && parsed.protocol !== "abfss:" && parsed.username !== "") {
-		credentialInUrl(source, field, "URL userinfo");
-	}
-	for (const key of parsed.searchParams.keys()) {
-		if (FORBIDDEN_QUERY_PARAMS.has(key.toLowerCase())) {
-			credentialInUrl(source, field, `query parameter "${key}"`);
+function assertNoEmbeddedCredentials(
+	scheme: string,
+	userinfo: string | undefined,
+	query: string | undefined,
+	fragment: string | undefined,
+	source: SnapshotConfigSource,
+	field: string,
+): void {
+	if (userinfo !== undefined) {
+		if (userinfo.includes(":")) {
+			credentialInUrl(source, field, "URL password");
+		}
+		if (scheme !== "abfs" && scheme !== "abfss") {
+			credentialInUrl(source, field, "URL userinfo");
 		}
 	}
-	if (parsed.search !== "") {
+	if (query !== undefined) {
+		for (const name of new URLSearchParams(query).keys()) {
+			const lowerName = name.toLowerCase();
+			if (FORBIDDEN_QUERY_PARAMS.has(lowerName)) {
+				credentialInUrl(source, field, `query parameter "${lowerName}"`);
+			}
+		}
 		invalidUrl(
 			source,
 			field,
-			`Snapshot storage URL must not include query parameters ("${parsed.search}")`,
+			"Snapshot storage URL must not include query parameters",
 			"Pass only the storage location in snapshots.storage; put tuning options under snapshots.* and credentials in your cloud credential chain or ATOMIC_SNAPSHOTS_CREDENTIAL_FILE.",
 		);
 	}
-	if (parsed.hash !== "") {
+	if (fragment !== undefined) {
 		invalidUrl(source, field, "Snapshot storage URL must not include a URL fragment (#...)");
 	}
 }
 
-function normalizePrefix(rawPath: string, source: SnapshotConfigSource, field: string): string {
-	const stripped = rawPath.replace(/^\/+|\/+$/gu, "");
-	if (stripped === "") return "";
-	if (stripped.includes("\\") || stripped.includes("\0") || stripped.includes("//")) {
-		invalidUrl(source, field, `Snapshot storage prefix "${stripped}" contains invalid path characters`);
-	}
-	const segments = stripped.split("/");
-	for (const segment of segments) {
-		if (segment === "" || segment === "." || segment === "..") {
-			invalidUrl(source, field, `Snapshot storage prefix "${stripped}" must not contain "." or ".." segments`);
-		}
-	}
-	return segments.join("/");
+/** Percent-encodes every character outside RFC 3986 `pchar`, so one decode returns the segment. */
+function encodePathSegment(segment: string): string {
+	return encodeURIComponent(segment).replace(/%(?:24|26|2B|2C|3A|3B|3D|40)/gu, (pchar) => decodeURIComponent(pchar));
 }
 
-function safeDecodeComponent(raw: string, source: SnapshotConfigSource, field: string): string {
-	try {
-		return decodeURIComponent(raw);
-	} catch (error) {
-		throw new SnapshotConfigError({
-			code: "bad-storage-url",
-			source,
-			field,
-			summary: `Invalid percent-encoding "${raw}" in snapshot storage URL`,
-			hint: "Ensure URL path segments use valid %XX hexadecimal escape sequences.",
-			cause: error,
-		});
-	}
+function encodePath(segments: readonly string[]): string {
+	return segments.map((segment) => `/${encodePathSegment(segment)}`).join("");
+}
+
+/**
+ * Splits a raw URL path on its literal "/" separators and decodes each segment exactly once.
+ * Leading and trailing slashes are ignored; every other segment must stay a single, non-empty name.
+ */
+function decodePathSegments(rawPath: string, source: SnapshotConfigSource, field: string, hint: string): string[] {
+	const parts = rawPath.split("/");
+	let start = 0;
+	let end = parts.length;
+	while (start < end && parts[start] === "") start++;
+	while (end > start && parts[end - 1] === "") end--;
+	return parts.slice(start, end).map((raw) => {
+		if (raw === "") {
+			invalidUrl(source, field, 'Snapshot storage URL path must not contain empty segments ("//")', hint);
+		}
+		let segment: string;
+		try {
+			segment = decodeURIComponent(raw);
+		} catch {
+			invalidUrl(
+				source,
+				field,
+				"Snapshot storage URL path has an invalid percent-encoding; write each escape as % and two hexadecimal digits of UTF-8 text",
+				hint,
+			);
+		}
+		if (segment === "." || segment === "..") {
+			invalidUrl(
+				source,
+				field,
+				'Snapshot storage URL path must not contain "." or ".." segments, including encoded ones such as %2e%2e',
+				hint,
+			);
+		}
+		if (segment.includes("/") || segment.includes("\\")) {
+			invalidUrl(
+				source,
+				field,
+				'Snapshot storage URL path segments must not contain an encoded "/" or "\\" (%2F or %5C)',
+				hint,
+			);
+		}
+		if (CONTROL_CHARACTER.test(segment) || !segment.isWellFormed()) {
+			invalidUrl(
+				source,
+				field,
+				"Snapshot storage URL path must not contain control characters or unpaired surrogates, including encoded ones such as %00",
+				hint,
+			);
+		}
+		return segment;
+	});
 }
 
 function validateBucketOrContainerName(
@@ -187,7 +249,7 @@ function validateBucketOrContainerName(
 		invalidUrl(
 			source,
 			field,
-			`Invalid ${label} name "${name}" in snapshot storage URL`,
+			`Invalid ${label} name in snapshot storage URL`,
 			`${article} ${label} name must be 3-63 lowercase letters, digits, dots, or hyphens.`,
 		);
 	}
@@ -199,11 +261,84 @@ function validateAzureAccountName(account: string, source: SnapshotConfigSource,
 		invalidUrl(
 			source,
 			field,
-			`Invalid Azure storage account name "${account}"`,
+			"Invalid Azure storage account name in snapshot storage URL",
 			"An Azure storage account name must be 3-24 lowercase letters and digits.",
 		);
 	}
 	return account;
+}
+
+function assertWindowsFolderNames(segments: readonly string[], source: SnapshotConfigSource, field: string): void {
+	for (const [index, segment] of segments.entries()) {
+		if (index === 0 && WINDOWS_DRIVE.test(segment)) continue;
+		if (
+			WINDOWS_RESERVED_CHARACTER.test(segment) ||
+			segment.endsWith(".") ||
+			segment.endsWith(" ") ||
+			WINDOWS_DEVICE_NAME.test(segment)
+		) {
+			invalidUrl(
+				source,
+				field,
+				'Local snapshot storage path has a folder name that Windows changes or reserves (a trailing "." or space, one of < > : " | ? *, or a device name such as CON or NUL)',
+				LOCAL_PATH_HINT,
+			);
+		}
+	}
+}
+
+function localCanonicalUrl(rootDir: string): string {
+	const slashed = process.platform === "win32" ? rootDir.replaceAll("\\", "/") : rootDir;
+	const encoded = slashed.split("/").map(encodePathSegment).join("/");
+	return encoded.startsWith("/") ? `file://${encoded}` : `file:///${encoded}`;
+}
+
+function parseLocalStorageUrl(
+	host: string,
+	rawPath: string,
+	source: SnapshotConfigSource,
+	field: string,
+): ParsedLocalStorageUrl {
+	const lowerHost = host.toLowerCase();
+	if (lowerHost !== "" && lowerHost !== "localhost") {
+		invalidUrl(
+			source,
+			field,
+			"Local snapshot storage URL must point to a folder on this machine, not a remote host",
+			LOCAL_PATH_HINT,
+		);
+	}
+	const segments = decodePathSegments(rawPath, source, field, LOCAL_PATH_HINT);
+	if (process.platform === "win32") {
+		assertWindowsFolderNames(segments, source, field);
+	}
+	if (segments.length === 0) {
+		invalidUrl(
+			source,
+			field,
+			"Local snapshot storage URL must name a folder below the filesystem root, not an empty path or the root itself",
+			LOCAL_PATH_HINT,
+		);
+	}
+	let fsPath: string;
+	try {
+		fsPath = fileURLToPath(`file:///${segments.map(encodePathSegment).join("/")}/`);
+	} catch {
+		fsPath = "";
+	}
+	if (fsPath === "" || !isAbsolute(fsPath)) {
+		invalidUrl(source, field, "Local snapshot storage URL must name an absolute folder path", LOCAL_PATH_HINT);
+	}
+	const rootDir = resolve(fsPath);
+	if (resolve(rootDir, "..") === rootDir) {
+		invalidUrl(
+			source,
+			field,
+			"Local snapshot storage URL must name a folder below the filesystem root, not an empty path or the root itself",
+			LOCAL_PATH_HINT,
+		);
+	}
+	return { storageType: "local", rootDir, canonicalUrl: localCanonicalUrl(rootDir) };
 }
 
 /**
@@ -218,221 +353,140 @@ export function parseSnapshotStorageUrl(
 		throw storageNotConfiguredError(source);
 	}
 	const trimmed = rawUrl.trim();
-	if (trimmed.includes("\0")) {
-		invalidUrl(source, field, "Snapshot storage URL contains a NUL byte");
-	}
-	const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//u.exec(trimmed);
-	if (schemeMatch !== null) {
-		const rawScheme = schemeMatch[1]!.toLowerCase();
-		if (rawScheme === "postgres" || rawScheme === "postgresql" || rawScheme === "sqlite" || rawScheme === "sql") {
-			invalidUrl(
-				source,
-				field,
-				`Database URLs (${rawScheme}://) are not supported for snapshot storage`,
-				`Snapshot data is stored in object storage or a local directory, never in SQLite or PostgreSQL. ${SUPPORTED_URL_EXAMPLES}`,
-			);
-		}
-	}
-	// Check raw path segments before `new URL()` collapses `.` and `..` segments.
-	const rawWithoutQuery = trimmed.split(/[?#]/u, 1)[0] ?? trimmed;
-	const afterAuthority = rawWithoutQuery.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]*/u, "");
-	if (afterAuthority.includes("\\") || /(?:^|\/)\.\.?(?:\/|$)/u.test(afterAuthority)) {
+	const rawScheme = SCHEME_PREFIX.exec(trimmed)?.[1]?.toLowerCase();
+	if (rawScheme !== undefined && DATABASE_SCHEMES.has(rawScheme)) {
 		invalidUrl(
 			source,
 			field,
-			`Snapshot storage URL "${trimmed}" must not contain ".", "..", or backslash path segments`,
+			`Database URLs (${rawScheme}://) are not supported for snapshot storage`,
+			`Snapshot data is stored in object storage or a local directory, never in SQLite or PostgreSQL. ${SUPPORTED_URL_EXAMPLES}`,
 		);
 	}
-
-	let parsed: URL;
-	try {
-		parsed = new URL(trimmed);
-	} catch (error) {
-		throw new SnapshotConfigError({
-			code: "bad-storage-url",
+	const parts = URL_PARTS.exec(trimmed);
+	if (parts === null) {
+		invalidUrl(
 			source,
 			field,
-			summary: `Invalid snapshot storage URL "${trimmed}"`,
-			hint: SUPPORTED_URL_EXAMPLES,
-			cause: error,
-		});
+			"Snapshot storage URL must have the form <scheme>://<location>",
+			rawScheme === "file" ? LOCAL_PATH_HINT : SUPPORTED_URL_EXAMPLES,
+		);
 	}
+	const scheme = parts[1]!.toLowerCase();
+	const authority = parts[2]!;
+	const rawPath = parts[3]!;
+	const at = authority.lastIndexOf("@");
+	const userinfo = at === -1 ? undefined : authority.slice(0, at);
+	const host = authority.slice(at + 1);
+	const hint = scheme === "file" ? LOCAL_PATH_HINT : SUPPORTED_URL_EXAMPLES;
 
-	assertNoEmbeddedCredentials(parsed, source, field);
-
-	const scheme = parsed.protocol.slice(0, -1).toLowerCase();
+	assertNoEmbeddedCredentials(scheme, userinfo, parts[4], parts[5], source, field);
+	if (BACKSLASH_OR_CONTROL.test(trimmed)) {
+		invalidUrl(source, field, "Snapshot storage URL must not contain backslashes or control characters", hint);
+	}
 
 	if (scheme === "file") {
-		if (parsed.hostname !== "" && parsed.hostname !== "localhost" && !/^[a-zA-Z]:$/u.test(parsed.hostname)) {
-			invalidUrl(
-				source,
-				field,
-				`Local snapshot storage URL must point to a local path, not remote host "${parsed.hostname}"`,
-			);
-		}
-		let fsPath: string;
-		try {
-			fsPath = fileURLToPath(parsed);
-		} catch (error) {
-			throw new SnapshotConfigError({
-				code: "bad-storage-url",
-				source,
-				field,
-				summary: `Invalid local file:// snapshot storage URL "${trimmed}"`,
-				hint: "Use an absolute local path such as file:///var/lib/atomic/snapshots (or file:///C:/atomic/snapshots on Windows).",
-				cause: error,
-			});
-		}
-		if (!isAbsolute(fsPath)) {
-			invalidUrl(source, field, `Local snapshot storage path "${fsPath}" must be absolute`);
-		}
-		const rootDir = resolve(fsPath);
-		const normalizedForUrl = rootDir.replaceAll("\\", "/");
-		const canonicalUrl = normalizedForUrl.startsWith("/")
-			? `file://${normalizedForUrl}`
-			: `file:///${normalizedForUrl}`;
-		return {
-			storageType: "local",
-			rootDir,
-			canonicalUrl,
-		};
+		return parseLocalStorageUrl(host, rawPath, source, field);
 	}
-
-	if (scheme === "s3") {
-		const bucket = validateBucketOrContainerName(parsed.hostname.toLowerCase(), "S3 bucket", source, field);
-		const prefix = normalizePrefix(safeDecodeComponent(parsed.pathname, source, field), source, field);
-		return {
-			storageType: "s3",
-			bucket,
-			prefix,
-			canonicalUrl: prefix ? `s3://${bucket}/${prefix}` : `s3://${bucket}`,
-		};
+	if (!CLOUD_SCHEMES.has(scheme)) {
+		invalidUrl(source, field, "Unsupported snapshot storage URL scheme");
 	}
-
-	if (scheme === "gs") {
-		const bucket = validateBucketOrContainerName(parsed.hostname.toLowerCase(), "GCS bucket", source, field);
-		const prefix = normalizePrefix(safeDecodeComponent(parsed.pathname, source, field), source, field);
-		return {
-			storageType: "gcs",
-			bucket,
-			prefix,
-			canonicalUrl: prefix ? `gs://${bucket}/${prefix}` : `gs://${bucket}`,
-		};
+	if (host.includes(":")) {
+		invalidUrl(
+			source,
+			field,
+			"Snapshot storage URL must not include a port",
+			"Remove the port. For an S3-compatible endpoint (MinIO, R2, B2), set snapshots.s3.endpoint or AWS_ENDPOINT_URL_S3.",
+		);
 	}
+	const segments = decodePathSegments(rawPath, source, field, hint);
 
-	if (scheme === "az") {
-		const account = validateAzureAccountName(parsed.hostname.toLowerCase(), source, field);
-		const pathParts = safeDecodeComponent(parsed.pathname, source, field)
-			.replace(/^\/+|\/+$/gu, "")
-			.split("/")
-			.filter((part) => part.length > 0);
-		const containerName = pathParts[0];
-		if (containerName === undefined) {
-			invalidUrl(
-				source,
-				field,
-				`Azure snapshot storage URL "${trimmed}" is missing a container name`,
-				"Use az://<account>/<container>[/<prefix>], for example az://myaccount/atomic-snapshots.",
-			);
-		}
-		const container = validateBucketOrContainerName(containerName.toLowerCase(), "Azure container", source, field);
-		const prefix = normalizePrefix(pathParts.slice(1).join("/"), source, field);
-		const endpoint = `https://${account}.blob.core.windows.net`;
-		return {
-			storageType: "azure",
-			account,
-			container,
-			prefix,
-			endpoint,
-			isAdlsGen2: false,
-			canonicalUrl: prefix ? `az://${account}/${container}/${prefix}` : `az://${account}/${container}`,
-		};
+	if (scheme === "s3" || scheme === "gs") {
+		const bucket = validateBucketOrContainerName(
+			host.toLowerCase(),
+			scheme === "s3" ? "S3 bucket" : "GCS bucket",
+			source,
+			field,
+		);
+		const prefix = segments.join("/");
+		const canonicalUrl = `${scheme}://${bucket}${encodePath(segments)}`;
+		return scheme === "s3"
+			? { storageType: "s3", bucket, prefix, canonicalUrl }
+			: { storageType: "gcs", bucket, prefix, canonicalUrl };
 	}
 
 	if (scheme === "abfss" || scheme === "abfs") {
-		const containerRaw = safeDecodeComponent(parsed.username, source, field);
-		const host = parsed.hostname.toLowerCase();
-		const adlsMatch = /^([a-z0-9]{3,24})\.(dfs|blob)\.core\.windows\.net$/u.exec(host);
-		if (!containerRaw || !adlsMatch) {
+		const adlsMatch = /^([a-z0-9]{3,24})\.(dfs|blob)\.core\.windows\.net$/u.exec(host.toLowerCase());
+		if (!userinfo || !adlsMatch) {
 			invalidUrl(
 				source,
 				field,
-				`Invalid ADLS Gen2 snapshot storage URL "${trimmed}"`,
+				"Invalid ADLS Gen2 snapshot storage URL",
+				"Use abfss://<container>@<account>.dfs.core.windows.net[/<prefix>].",
+			);
+		}
+		let containerName: string;
+		try {
+			containerName = decodeURIComponent(userinfo);
+		} catch {
+			invalidUrl(
+				source,
+				field,
+				"Invalid percent-encoding in the ADLS Gen2 container name",
 				"Use abfss://<container>@<account>.dfs.core.windows.net[/<prefix>].",
 			);
 		}
 		const account = validateAzureAccountName(adlsMatch[1]!, source, field);
-		const container = validateBucketOrContainerName(containerRaw.toLowerCase(), "Azure container", source, field);
-		const prefix = normalizePrefix(safeDecodeComponent(parsed.pathname, source, field), source, field);
-		const endpoint = `https://${account}.blob.core.windows.net`;
+		const container = validateBucketOrContainerName(containerName.toLowerCase(), "Azure container", source, field);
 		return {
 			storageType: "azure",
 			account,
 			container,
-			prefix,
-			endpoint,
+			prefix: segments.join("/"),
+			endpoint: `https://${account}.blob.core.windows.net`,
 			isAdlsGen2: true,
-			canonicalUrl: prefix
-				? `abfss://${container}@${account}.dfs.core.windows.net/${prefix}`
-				: `abfss://${container}@${account}.dfs.core.windows.net`,
+			canonicalUrl: `abfss://${container}@${account}.dfs.core.windows.net${encodePath(segments)}`,
 		};
 	}
 
-	if (scheme === "https") {
-		const host = parsed.hostname.toLowerCase();
-		const azureMatch = /^([a-z0-9]{3,24})\.(blob|dfs)\.core\.windows\.net$/u.exec(host);
+	let account: string;
+	let authorityForUrl: string;
+	let isAdlsGen2 = false;
+	let missingContainerHint: string;
+	if (scheme === "az") {
+		account = validateAzureAccountName(host.toLowerCase(), source, field);
+		authorityForUrl = `az://${account}`;
+		missingContainerHint = "Use az://<account>/<container>[/<prefix>], for example az://myaccount/atomic-snapshots.";
+	} else {
+		const azureMatch = /^([a-z0-9]{3,24})\.(blob|dfs)\.core\.windows\.net$/u.exec(host.toLowerCase());
 		if (!azureMatch) {
 			invalidUrl(
 				source,
 				field,
-				`Unsupported HTTPS snapshot storage host "${parsed.hostname}"`,
+				"Unsupported HTTPS snapshot storage host",
 				"HTTPS snapshot storage URLs are supported for Azure Blob and ADLS Gen2 " +
 					"(https://<account>.blob.core.windows.net/<container>[/<prefix>] or https://<account>.dfs.core.windows.net/<container>[/<prefix>]). " +
 					"For S3-compatible endpoints (MinIO, R2, B2), use s3://<bucket>[/<prefix>] with snapshots.s3.endpoint or AWS_ENDPOINT_URL_S3.",
 			);
 		}
-		const account = validateAzureAccountName(azureMatch[1]!, source, field);
-		const isAdlsGen2 = azureMatch[2] === "dfs";
-		const pathParts = safeDecodeComponent(parsed.pathname, source, field)
-			.replace(/^\/+|\/+$/gu, "")
-			.split("/")
-			.filter((part) => part.length > 0);
-		const containerName = pathParts[0];
-		if (containerName === undefined) {
-			invalidUrl(
-				source,
-				field,
-				`Azure snapshot storage URL "${trimmed}" is missing a container name`,
-				`Use https://${account}.${azureMatch[2]}.core.windows.net/<container>[/<prefix>].`,
-			);
-		}
-		const container = validateBucketOrContainerName(containerName.toLowerCase(), "Azure container", source, field);
-		const prefix = normalizePrefix(pathParts.slice(1).join("/"), source, field);
-		const endpoint = `https://${account}.blob.core.windows.net`;
-		const hostLabel = isAdlsGen2 ? "dfs" : "blob";
-		return {
-			storageType: "azure",
-			account,
-			container,
-			prefix,
-			endpoint,
-			isAdlsGen2,
-			canonicalUrl: prefix
-				? `https://${account}.${hostLabel}.core.windows.net/${container}/${prefix}`
-				: `https://${account}.${hostLabel}.core.windows.net/${container}`,
-		};
+		account = validateAzureAccountName(azureMatch[1]!, source, field);
+		isAdlsGen2 = azureMatch[2] === "dfs";
+		authorityForUrl = `https://${account}.${azureMatch[2]}.core.windows.net`;
+		missingContainerHint = `Use https://<account>.${azureMatch[2]}.core.windows.net/<container>[/<prefix>].`;
 	}
-
-	if (scheme === "postgres" || scheme === "postgresql" || scheme === "sqlite" || scheme === "sql") {
-		invalidUrl(
-			source,
-			field,
-			`Database URLs (${scheme}://) are not supported for snapshot storage`,
-			`Snapshot data is stored in object storage or a local directory, never in SQLite or PostgreSQL. ${SUPPORTED_URL_EXAMPLES}`,
-		);
+	const [containerName, ...prefixSegments] = segments;
+	if (containerName === undefined) {
+		invalidUrl(source, field, "Azure snapshot storage URL is missing a container name", missingContainerHint);
 	}
-
-	invalidUrl(source, field, `Unsupported snapshot storage URL scheme "${scheme}://"`);
+	const container = validateBucketOrContainerName(containerName.toLowerCase(), "Azure container", source, field);
+	return {
+		storageType: "azure",
+		account,
+		container,
+		prefix: prefixSegments.join("/"),
+		endpoint: `https://${account}.blob.core.windows.net`,
+		isAdlsGen2,
+		canonicalUrl: `${authorityForUrl}/${container}${encodePath(prefixSegments)}`,
+	};
 }
 
 /** Returns the storage kind for a valid URL without opening any connections. */

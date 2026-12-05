@@ -53,7 +53,7 @@ export async function openSnapshotObjectStore(options: OpenSnapshotObjectStoreOp
 	const normalizedOptions: OpenSnapshotObjectStoreOptions = { ...options, tuning: validatedTuning };
 
 	let rawStore: SnapshotObjectStore;
-	const customScheme = new URL(options.url.trim()).protocol.slice(0, -1).toLowerCase();
+	const customScheme = /^([A-Za-z][A-Za-z0-9+.-]*):/u.exec(options.url.trim())?.[1]?.toLowerCase() ?? "";
 	const customFactory = customProviders.get(customScheme);
 	if (customFactory !== undefined) {
 		rawStore = await customFactory(parsed, normalizedOptions);
@@ -70,7 +70,7 @@ export async function openSnapshotObjectStore(options: OpenSnapshotObjectStoreOp
 			code: "bad-storage-url",
 			source: "sdk",
 			field: "snapshots.storage",
-			summary: `Unsupported snapshot storage URL "${options.url}"`,
+			summary: "Unsupported snapshot storage URL",
 			hint: "Use an az://, abfss://, https://<acct>.blob.core.windows.net/..., s3://, gs://, or file:// URL.",
 		});
 	}
