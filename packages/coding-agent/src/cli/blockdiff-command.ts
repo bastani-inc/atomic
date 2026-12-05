@@ -309,25 +309,24 @@ export async function runBlockdiffCommand(args: readonly string[], options: Bloc
 					engine: command.engine,
 					...(command.verify ? { verify: true } : {}),
 				});
-				const engineReason = result.engineReason ?? result.fallbackReason;
 				if (command.json) {
 					stdout(
 						`${JSON.stringify({
 							...result,
-							...(engineReason ? { engineReason, fallbackReason: engineReason } : {}),
 							bdiffOutput,
 							targetFile,
 							...(baseFile ? { baseFile } : {}),
 						})}\n`,
 					);
 				} else {
-					const fallbackNote = engineReason ? ` (engineReason: ${engineReason})` : "";
+					const { fallbackReason } = result;
+					const fallbackNote = fallbackReason ? ` (fallbackReason: ${fallbackReason})` : "";
 					const verifyNote = result.bdiffSha256 ? `, sha256=${result.bdiffSha256}` : "";
 					stdout(
 						`Created ${command.bdiffOutput} (${formatBytes(result.bdiffFileBytes)}, ${formatRangeCount(result.rangeCount)}, ${formatBytes(result.diffDataBytes)} diff data, engine=${result.engine}${verifyNote}${fallbackNote})\n`,
 					);
-					if (command.verbose && engineReason) {
-						stdout(`Engine note: fell back to ${result.engine} (${engineReason})\n`);
+					if (command.verbose && fallbackReason) {
+						stdout(`Engine note: fell back to ${result.engine} (${fallbackReason})\n`);
 					}
 				}
 				return 0;

@@ -1,8 +1,7 @@
 // Adapted from CognitionAI/blockdiff (https://github.com/CognitionAI/blockdiff)
 // Pinned commit: 8d10a60bfb31a9dd773843395e9ab3d7bb6dff9c
-// Public library entry point exposing Cognition's `.bdiff` format, pure
-// core (`parse_header`, `serialize_header`, `validate_header`, `diff_ranges`), filesystem
-// capability probing, three-tier create/apply engines, and `view`.
+// Public library entry point exposing Cognition's `.bdiff` format, filesystem capability
+// probing, diff creation and application, and inspection.
 
 mod atomic_file;
 pub mod diff;
@@ -54,7 +53,7 @@ pub struct CreateResult {
 	pub range_count: usize,
 	pub diff_data_bytes: u64,
 	pub bdiff_file_bytes: u64,
-	/// True when the block-map engine observed at least one shared extent between target and base.
+	/// True when the block-map engine found shared data at the same offset in target and base.
 	pub shared_extents_found: bool,
 	/// Present when `--engine auto` fell back from a faster engine, explaining why.
 	pub fallback_reason: Option<String>,
@@ -150,124 +149,14 @@ pub fn dup_target_fd(fd: i64) -> Result<File, BlockdiffError> {
 	}
 }
 
-/// Creates a `.bdiff` file atomically from an already-open `target` handle without reopening any
-/// path. Used when diffing a read-only clone descriptor received from a privileged mount helper.
+/// Creates a `.bdiff` file atomically from an already-open `target` handle without reopening it.
+/// Used when diffing a read-only clone descriptor received from a privileged mount helper.
 pub fn create_diff_from_file(
 	target: &mut File,
 	target_label: &Path,
 	options: &CreateOptions<'_>,
 ) -> Result<CreateResult, BlockdiffError> {
-	match options.engine {
-		EngineRequest::Content => platform::content::create_diff_content_from_file(
-			options.bdiff_output,
-			target,
-			target_label,
-			options.base_file,
-			options.base_block_hashes,
-			options.base_size,
-			CaptureEngine::Content,
-			options.verify,
-		),
-		EngineRequest::MetadataOnly => {
-			if options.base_block_hashes.is_some() {
-				return Err(BlockdiffError::invalid_input(
-					"base_block_hashes cannot be combined with metadata-only engine",
-				));
-			}
-			#[cfg(target_os = "linux")]
-			{
-				platform::linux::create_diff_metadata_from_file(
-					options.bdiff_output,
-					target,
-					target_label,
-					true,
-					options.base_file,
-					false,
-					options.verify,
-				)
-			}
-			#[cfg(not(target_os = "linux"))]
-			{
-				let _ = select_engine(
-					TargetOs::current(),
-					"unknown",
-					&ProbeFacts::default(),
-					EngineRequest::MetadataOnly,
-				)?;
-				unreachable!("non-Linux MetadataOnly is always refused by select_engine")
-			}
-		},
-		EngineRequest::CloneBase => {
-			let _ = select_engine(
-				TargetOs::current(),
-				"unknown",
-				&ProbeFacts::default(),
-				EngineRequest::CloneBase,
-			)?;
-			unreachable!("CloneBase is always refused by select_engine in 0.11.0")
-		},
-		EngineRequest::Auto => {
-			if options.base_block_hashes.is_some() {
-				return platform::content::create_diff_content_from_file(
-					options.bdiff_output,
-					target,
-					target_label,
-					options.base_file,
-					options.base_block_hashes,
-					options.base_size,
-					CaptureEngine::Content,
-					options.verify,
-				);
-			}
-
-			#[cfg(target_os = "linux")]
-			{
-				match platform::linux::create_diff_metadata_from_file(
-					options.bdiff_output,
-					target,
-					target_label,
-					true,
-					options.base_file,
-					true,
-					options.verify,
-				) {
-					Ok(result) => Ok(result),
-					Err(
-						err @ (BlockdiffError::Unsupported { .. }
-						| BlockdiffError::UnsafeFileState { .. }),
-					) => {
-						let reason = err.to_string();
-						let mut result = platform::content::create_diff_content_from_file(
-							options.bdiff_output,
-							target,
-							target_label,
-							options.base_file,
-							None,
-							None,
-							CaptureEngine::Content,
-							options.verify,
-						)?;
-						result.fallback_reason = Some(reason);
-						Ok(result)
-					},
-					Err(err) => Err(err),
-				}
-			}
-			#[cfg(not(target_os = "linux"))]
-			{
-				platform::content::create_diff_content_from_file(
-					options.bdiff_output,
-					target,
-					target_label,
-					options.base_file,
-					None,
-					None,
-					CaptureEngine::Content,
-					options.verify,
-				)
-			}
-		},
-	}
+	create_diff_for_target(DiffTarget::File(target, target_label), options)
 }
 
 /// Creates a `.bdiff` file atomically using the requested (or auto-probed) capture engine.
@@ -276,16 +165,75 @@ pub fn create_diff_from_file(
 /// BEFORE being published at `options.bdiff_output`, so read errors never leave an unreadable
 /// file at the final path.
 pub fn create_diff(options: &CreateOptions<'_>) -> Result<CreateResult, BlockdiffError> {
+	create_diff_for_target(DiffTarget::Path(options.target_file), options)
+}
+
+enum DiffTarget<'a> {
+	Path(&'a Path),
+	File(&'a mut File, &'a Path),
+}
+
+impl DiffTarget<'_> {
+	fn create_content(
+		&mut self,
+		options: &CreateOptions<'_>,
+	) -> Result<CreateResult, BlockdiffError> {
+		match self {
+			Self::Path(path) => platform::content::create_diff_content(
+				options.bdiff_output,
+				path,
+				options.base_file,
+				options.base_block_hashes,
+				options.base_size,
+				CaptureEngine::Content,
+				options.verify,
+			),
+			Self::File(file, label) => platform::content::create_diff_content_from_file(
+				options.bdiff_output,
+				file,
+				label,
+				options.base_file,
+				options.base_block_hashes,
+				options.base_size,
+				CaptureEngine::Content,
+				options.verify,
+			),
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	fn create_metadata(
+		&mut self,
+		options: &CreateOptions<'_>,
+		require_shared_with_base: bool,
+	) -> Result<CreateResult, BlockdiffError> {
+		match self {
+			Self::Path(path) => platform::linux::create_diff_metadata(
+				options.bdiff_output,
+				path,
+				options.base_file,
+				require_shared_with_base,
+				options.verify,
+			),
+			Self::File(file, label) => platform::linux::create_diff_metadata_from_file(
+				options.bdiff_output,
+				file,
+				label,
+				true,
+				options.base_file,
+				require_shared_with_base,
+				options.verify,
+			),
+		}
+	}
+}
+
+fn create_diff_for_target(
+	mut target: DiffTarget<'_>,
+	options: &CreateOptions<'_>,
+) -> Result<CreateResult, BlockdiffError> {
 	match options.engine {
-		EngineRequest::Content => platform::content::create_diff_content(
-			options.bdiff_output,
-			options.target_file,
-			options.base_file,
-			options.base_block_hashes,
-			options.base_size,
-			CaptureEngine::Content,
-			options.verify,
-		),
+		EngineRequest::Content => target.create_content(options),
 		EngineRequest::MetadataOnly => {
 			if options.base_block_hashes.is_some() {
 				return Err(BlockdiffError::invalid_input(
@@ -294,89 +242,39 @@ pub fn create_diff(options: &CreateOptions<'_>) -> Result<CreateResult, Blockdif
 			}
 			#[cfg(target_os = "linux")]
 			{
-				platform::linux::create_diff_metadata(
-					options.bdiff_output,
-					options.target_file,
-					options.base_file,
-					false,
-					options.verify,
-				)
+				target.create_metadata(options, false)
 			}
 			#[cfg(not(target_os = "linux"))]
 			{
-				let _ = select_engine(
-					TargetOs::current(),
-					"unknown",
-					&ProbeFacts::default(),
-					EngineRequest::MetadataOnly,
-				)?;
-				unreachable!("non-Linux MetadataOnly is always refused by select_engine")
+				select_engine(TargetOs::current(), "unknown", &ProbeFacts::default(), options.engine)?;
+				Err(BlockdiffError::unsupported(
+					"metadata-only requires Linux XFS (reflink=1) or btrfs; use --engine auto",
+				))
 			}
 		},
 		EngineRequest::CloneBase => {
-			let _ = select_engine(
-				TargetOs::current(),
-				"unknown",
-				&ProbeFacts::default(),
-				EngineRequest::CloneBase,
-			)?;
-			unreachable!("CloneBase is always refused by select_engine in 0.11.0")
+			select_engine(TargetOs::current(), "unknown", &ProbeFacts::default(), options.engine)?;
+			Err(BlockdiffError::unsupported(
+				"clone-base is not available; use --engine auto or --engine content",
+			))
 		},
 		EngineRequest::Auto => {
-			if options.base_block_hashes.is_some() {
-				return platform::content::create_diff_content(
-					options.bdiff_output,
-					options.target_file,
-					options.base_file,
-					options.base_block_hashes,
-					options.base_size,
-					CaptureEngine::Content,
-					options.verify,
-				);
-			}
-
 			#[cfg(target_os = "linux")]
-			{
-				match platform::linux::create_diff_metadata(
-					options.bdiff_output,
-					options.target_file,
-					options.base_file,
-					true,
-					options.verify,
-				) {
-					Ok(result) => Ok(result),
+			if options.base_block_hashes.is_none() {
+				match target.create_metadata(options, true) {
+					Ok(result) => return Ok(result),
 					Err(
 						err @ (BlockdiffError::Unsupported { .. }
 						| BlockdiffError::UnsafeFileState { .. }),
 					) => {
-						let reason = err.to_string();
-						let mut result = platform::content::create_diff_content(
-							options.bdiff_output,
-							options.target_file,
-							options.base_file,
-							None,
-							None,
-							CaptureEngine::Content,
-							options.verify,
-						)?;
-						result.fallback_reason = Some(reason);
-						Ok(result)
+						let mut result = target.create_content(options)?;
+						result.fallback_reason = Some(err.to_string());
+						return Ok(result);
 					},
-					Err(err) => Err(err),
+					Err(err) => return Err(err),
 				}
 			}
-			#[cfg(not(target_os = "linux"))]
-			{
-				platform::content::create_diff_content(
-					options.bdiff_output,
-					options.target_file,
-					options.base_file,
-					None,
-					None,
-					CaptureEngine::Content,
-					options.verify,
-				)
-			}
+			target.create_content(options)
 		},
 	}
 }
@@ -1624,6 +1522,66 @@ mod tests {
 
 	#[cfg(target_os = "linux")]
 	#[test]
+	fn auto_prefers_content_when_target_and_base_share_extents_only_with_other_files() {
+		for var in ["ATOMIC_BLOCKDIFF_XFS_DIR", "ATOMIC_BLOCKDIFF_BTRFS_DIR"] {
+			let Ok(root) = std::env::var(var) else { continue };
+			let dir = Path::new(&root).join(format!("blockdiff-unrelated-{}", std::process::id()));
+			fs::create_dir_all(&dir).unwrap();
+			let base = dir.join("base");
+			let target = dir.join("target");
+			let mut data = vec![0x31u8; 65_536];
+			fs::write(&base, &data).unwrap();
+			data[20_480..24_576].fill(0xee);
+			fs::write(&target, &data).unwrap();
+			for (src, sibling) in [(&base, "base-sibling"), (&target, "target-sibling")] {
+				File::open(src).unwrap().sync_all().unwrap();
+				assert!(
+					std::process::Command::new("cp")
+						.arg("--reflink=always")
+						.arg(src)
+						.arg(dir.join(sibling))
+						.status()
+						.unwrap()
+						.success()
+				);
+			}
+			let diff = dir.join("out.bdiff");
+			let output = dir.join("out");
+			let mut options = CreateOptions {
+				bdiff_output: &diff,
+				target_file: &target,
+				base_file: Some(&base),
+				engine: EngineRequest::Auto,
+				base_block_hashes: None,
+				base_size: None,
+				verify: false,
+			};
+			let auto = create_diff(&options).unwrap();
+			apply_diff(&ApplyOptions {
+				bdiff_input: &diff,
+				target_file: &output,
+				base_file: Some(&base),
+				expected_base_sha256: None,
+				allow_no_base: false,
+				verify: false,
+			})
+			.unwrap();
+			let restored = fs::read(&output).unwrap();
+			options.engine = EngineRequest::MetadataOnly;
+			let explicit = create_diff(&options).unwrap();
+			fs::remove_dir_all(&dir).unwrap();
+
+			assert_eq!(auto.engine, CaptureEngine::Content, "{var}: {auto:?}");
+			assert_eq!(auto.diff_data_bytes, 4096);
+			assert_eq!(restored, data);
+			assert_eq!(explicit.engine, CaptureEngine::MetadataOnly);
+			assert!(!explicit.shared_extents_found);
+			assert_eq!(explicit.diff_data_bytes, 65_536);
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
 	fn xfs_readonly_probe_reports_not_writable_reason() {
 		let Ok(xfs_root) = std::env::var("ATOMIC_BLOCKDIFF_XFS_DIR") else {
 			return;
@@ -1849,7 +1807,6 @@ mod tests {
 	#[test]
 	fn create_diff_from_fd_never_reopens_path_and_matches_path_diff() {
 		use std::os::fd::AsRawFd;
-		use std::os::unix::fs::PermissionsExt;
 
 		let dir = temp_test_dir("from-fd");
 		let base = dir.join("base.bin");
@@ -1857,7 +1814,7 @@ mod tests {
 		let bdiff_path = dir.join("by-path.bdiff");
 		let bdiff_fd = dir.join("by-fd.bdiff");
 
-		let mut base_data = vec![0x11u8; 4096 * 4];
+		let base_data = vec![0x11u8; 4096 * 4];
 		let mut target_data = base_data.clone();
 		target_data[4096..8192].fill(0x22);
 		target_data[12288..16384].fill(0x33);
@@ -1875,17 +1832,16 @@ mod tests {
 		})
 		.unwrap();
 
-		// Open target read-only, then revoke ALL path permissions (0000) so any path reopen fails with EACCES.
 		let opened = File::open(&target).unwrap();
-		fs::set_permissions(&target, fs::Permissions::from_mode(0o000)).unwrap();
+		fs::remove_file(&target).unwrap();
 
 		let mut duped = dup_target_fd(i64::from(opened.as_raw_fd())).unwrap();
 		let fd_res = create_diff_from_file(
 			&mut duped,
-			Path::new("<fd>"),
+			&target,
 			&CreateOptions {
 				bdiff_output: &bdiff_fd,
-				target_file: Path::new("<fd>"),
+				target_file: &target,
 				base_file: Some(&base),
 				engine: EngineRequest::Auto,
 				base_block_hashes: None,
@@ -1895,15 +1851,11 @@ mod tests {
 		)
 		.unwrap();
 
-		let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o600));
 		assert_eq!(fd_res.target_size, path_res.target_size);
 		assert_eq!(fd_res.base_size, path_res.base_size);
 		assert_eq!(fd_res.range_count, path_res.range_count);
 		assert_eq!(fd_res.diff_data_bytes, path_res.diff_data_bytes);
 		assert_eq!(fs::read(&bdiff_fd).unwrap(), fs::read(&bdiff_path).unwrap());
-
-		// Ensure base_data wasn't unused warning
-		base_data[0] ^= 0;
 		let _ = fs::remove_dir_all(&dir);
 	}
 
