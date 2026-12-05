@@ -67,6 +67,8 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 	readonly storageType: SnapshotStorageKind;
 	readonly url: string;
 	readonly usesHostCredential?: boolean;
+	/** Present only when the wrapped store has one, so probes fall back to put/get/delete otherwise. */
+	readonly writeProbe?: (payload: Uint8Array, signal?: AbortSignal) => Promise<void>;
 	private readonly inner: SnapshotObjectStore;
 	private readonly cacheDir: string;
 	private readonly objectsDir: string;
@@ -89,6 +91,8 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		this.objectsDir = join(this.cacheDir, "objects");
 		this.cacheMaxBytes = Math.max(0, options.cacheMaxBytes ?? DEFAULT_SNAPSHOT_CACHE_MAX_BYTES);
 		this.writeThrough = options.writeThrough ?? true;
+		const innerWriteProbe = inner.writeProbe?.bind(inner);
+		if (innerWriteProbe !== undefined) this.writeProbe = innerWriteProbe;
 	}
 
 	private cachePathFor(sha256: string): string {
@@ -329,20 +333,6 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 			operation: "putConditional",
 			summary: `Snapshot storage ${this.url} does not implement conditional overwrite`,
 			hint: "Implement putConditional() on custom SnapshotObjectStore providers.",
-			retryable: false,
-		});
-	}
-
-	writeProbe(payload: Uint8Array, signal?: AbortSignal): Promise<void> {
-		if (typeof this.inner.writeProbe === "function") {
-			return this.inner.writeProbe(payload, signal);
-		}
-		throw new SnapshotStoreError({
-			code: "unreachable",
-			storageUrl: this.url,
-			operation: "writeProbe",
-			summary: `Snapshot storage ${this.url} does not implement fixed-key writeProbe`,
-			hint: "Implement writeProbe() on custom SnapshotObjectStore providers.",
 			retryable: false,
 		});
 	}
