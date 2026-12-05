@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
 
-const restore = vi.hoisted(() => ({ outcome: undefined as unknown }));
+const restore = vi.hoisted(() => ({ outcome: undefined as unknown, initCalls: 0 }));
 
 vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/index.js")>();
@@ -12,11 +12,18 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 		if (restore.outcome instanceof Error) throw restore.outcome;
 		return restore.outcome;
 	};
-	return { ...actual, restoreSnapshotInternal: answer, rollbackSnapshot: answer };
+	const init = async () => {
+		restore.initCalls += 1;
+		return answer();
+	};
+	return { ...actual, restoreSnapshotInternal: answer, rollbackSnapshot: answer, initSnapshotWorktree: init };
 });
 
 const { runSnapshotsCommand } = await import("../../packages/coding-agent/src/cli/snapshots-command.js");
 const { SnapshotError } = await import("../../packages/coding-agent/src/core/snapshots/index.js");
+const { assertMountPointEmptyBeforeFreshMount } = await import(
+	"../../packages/coding-agent/src/core/snapshots/capture.js"
+);
 
 /** Every reason a restore or rollback can refuse by throwing, with the message the engine gives for it. */
 const THROWN_REFUSALS = [
@@ -37,6 +44,11 @@ const THROWN_REFUSALS = [
 	{ code: "access-denied", message: "Storage refused the request (access-denied)." },
 	{ code: "unreachable", message: "Snapshot storage could not be reached (unreachable)." },
 	{ code: "restore-incomplete", message: "An earlier restore of this worktree did not finish." },
+	{
+		code: "target-not-empty",
+		message:
+			'The folder "/work/repo" is not empty (my-work.txt), and a worktree image mounted there would hide those files. Empty the folder or choose another one (an SDK host can pass force: true to mount over it anyway).',
+	},
 ] as const;
 
 /** Every reason a restore can come back conversation-only instead of restoring. */
@@ -75,6 +87,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 	for (const command of [
 		["restore", "--chain", "c1"],
 		["rollback", "--chain", "c1", "--generation", "1"],
+		["init", "--base", "b1"],
 	]) {
 		for (const refusal of THROWN_REFUSALS) {
 			it(`${command[0]} refused with ${refusal.code}: one plain line, or a JSON error object, and exit 1`, async () => {
@@ -115,6 +128,45 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			assert.equal(report.message, refusal.message);
 		});
 	}
+
+	it("a folder that is not empty is refused with its own code, naming the folder and the fix", async () => {
+		const folder = join(tempDir, "with-work");
+		await mkdir(folder);
+		await writeFile(join(folder, "my-work.txt"), "keep me\n");
+		await assert.rejects(assertMountPointEmptyBeforeFreshMount(folder), (error: unknown) => {
+			assert.ok(error instanceof SnapshotError);
+			assert.equal(error.code, "target-not-empty");
+			assert.equal(
+				error.message,
+				`The folder "${folder}" is not empty (my-work.txt), and a worktree image mounted there would hide those files. Empty the folder or choose another one (an SDK host can pass force: true to mount over it anyway).`,
+			);
+			return true;
+		});
+		await assert.doesNotReject(assertMountPointEmptyBeforeFreshMount(join(tempDir, "missing")));
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"init refuses to mount over the folder the shell is in, and says how to run it from outside",
+		async () => {
+			const before = restore.initCalls;
+			const stdout: string[] = [];
+			const stderr: string[] = [];
+			const code = await runSnapshotsCommand(["init", "--base", "b1"], {
+				cwd: process.cwd(),
+				agentDir: join(tempDir, "agent"),
+				env: {},
+				stdout: (line) => stdout.push(line),
+				stderr: (line) => stderr.push(line),
+			});
+			assert.equal(code, 1);
+			assert.equal(restore.initCalls, before);
+			assert.match(
+				stderr.join("\n"),
+				/^Error: Atomic would mount the worktree image over .*, the folder your shell is in\./,
+			);
+			assert.match(stderr.join("\n"), /`cd \.\. && atomic snapshots init --base b1 --worktree .*`, then `cd .*`\.$/);
+		},
+	);
 
 	it("an unexpected error is still one line without a stack trace", async () => {
 		restore.outcome = new TypeError("Cannot read properties of undefined (reading 'chain')");

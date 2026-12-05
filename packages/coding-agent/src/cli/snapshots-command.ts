@@ -4,7 +4,7 @@
  */
 
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { resolve, sep } from "node:path";
 import { APP_NAME } from "../config.js";
 import { SettingsManager } from "../core/settings-manager.ts";
 import {
@@ -73,7 +73,8 @@ Commands:
   base     Create, ensure (download + verify into baseCacheDir), or seed a prepared disk-image base.
            \`base verify\` re-hashes the cached bases that are due (all of them with --all) and removes any
            that no longer match.
-  init     Clone a prepared base image into this worktree directory and mount it ready for snapshots.
+  init     Clone a prepared base image into an empty worktree folder and mount it ready for snapshots. Run it
+           from outside that folder (--worktree <dir>), then cd into it.
   save     Quiesce the worktree image, compute chunked .bdiff against its base, upload durably, and
            advance the fenced chain head. Pass --new-chain to recover when a head is missing.
   restore  Download the verified base + chunks, apply onto a reflink clone of the base, and mount.
@@ -185,6 +186,17 @@ function statusJson(
 
 /** Subcommands that act on one worktree and take `--worktree <dir>` in place of the current directory. */
 const WORKTREE_SUBCOMMANDS: ReadonlySet<string> = new Set(["status", "save", "head", "init", "list", "rollback"]);
+
+/**
+ * The folder a mount at `mountPoint` would cover while this process (and the shell that started it) is inside it, on
+ * systems where a shell keeps its old folder after something is mounted over it.
+ */
+function mountCoversShell(mountPoint: string): string | undefined {
+	if (process.platform === "win32") return undefined;
+	const target = resolve(mountPoint);
+	const shellCwd = resolve(process.cwd());
+	return shellCwd === target || shellCwd.startsWith(`${target}${sep}`) ? target : undefined;
+}
 
 function untrustedProjectMessage(): string {
 	return (
@@ -846,6 +858,13 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			}
 		}
 		if (!baseId) throw new SnapshotsUsageError(`"${APP_NAME} snapshots init" needs --base <baseId>`);
+		const shellInside = mountCoversShell(context.cwd);
+		if (shellInside !== undefined) {
+			errOut(
+				`Error: Atomic would mount the worktree image over ${shellInside}, the folder your shell is in. Your shell would keep showing the empty folder underneath, and edits made there would never be saved. Run it from another folder instead: \`cd .. && ${APP_NAME} snapshots init --base ${baseId} --worktree ${context.cwd}\`, then \`cd ${context.cwd}\`.`,
+			);
+			return 1;
+		}
 		try {
 			const res = await initSnapshotWorktree({
 				cwd: context.cwd,
@@ -1444,6 +1463,12 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				out(
 					`restored ${report.snapshotId} (base ${report.baseId}${skippedNote}, ${formatBytesHuman(report.bytes)} diff, ${report.usedReflink ? "reflink" : "copy"} in ${report.ms} ms)`,
 				);
+				const covered = mountCoversShell(intoDir ?? context.cwd);
+				if (covered !== undefined) {
+					out(
+						`Run \`cd "${covered}"\` before you edit: your shell is still in the folder the restored image now covers.`,
+					);
+				}
 				return 0;
 			}
 			case "current":
