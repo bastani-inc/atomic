@@ -1,20 +1,20 @@
 ---
 title: "Atomic documentation"
 sidebarTitle: "Introduction"
-description: "Install Atomic, connect a model provider, and explore guides, customization APIs, and CLI references."
+description: "Install Atomic, connect a model provider, and find guides, customization APIs, and CLI references."
 ---
 
-Atomic is an extensible coding agent that runs in your terminal. Give it a goal and a repository, and it inspects files, runs commands, edits code, delegates work to subagents, and saves full session history you can resume or branch anytime.
+Atomic is a coding agent that runs in your terminal. Point it at a repository and describe your goal: Atomic reads files, runs shell commands, edits code, delegates work to subagents, and saves full conversation history you can resume or branch later.
+
+Use this page to install Atomic in one step or jump straight to the guide that matches what you want to do.
 
 <Warning>
-**Permissions and project trust.** Atomic's tools and loaded extensions run with your operating-system user permissions. **Project trust** controls which repository settings, instructions, extensions, skills, subagents, and MCP servers Atomic loads automatically, but it is not a sandbox. Review [Security](/security) and [Containerization](/containerization) before running Atomic on untrusted code or unattended automation.
+**Permissions and project trust.** Atomic's tools and extensions run with your operating-system user permissions. **Project trust** controls which repository settings, instructions, extensions, skills, subagents, and MCP servers Atomic loads automatically, but it is not a sandbox. Review [Security](/security) and [Containerization](/containerization) before running Atomic on untrusted code or unattended automation.
 </Warning>
 
-## Quick start
+## Install Atomic
 
-### Native install (recommended)
-
-Run the command for your system:
+Run the native installer for your operating system (inside your WSL terminal if you use WSL):
 
 <Tabs>
   <Tab title="macOS, Linux, WSL">
@@ -29,62 +29,74 @@ Run the command for your system:
   </Tab>
 </Tabs>
 
-Open a new terminal, run `atomic`, then sign in with `/login`. Follow the [Quickstart](/quickstart) to run your first session.
+Open a new terminal and confirm the install works:
 
-If you installed with npm, pnpm, or Bun, see [Switch to the native installer](/getting-started/installation#switch-to-the-native-installer). If you still need a package manager, see [Advanced installation options](/getting-started/installation#advanced-installation-options).
+```bash
+atomic --version
+```
+
+Start Atomic in any project directory and sign in with `/login`, or follow the [Quickstart](/quickstart) for a complete walkthrough.
+
+If you installed Atomic with npm, pnpm, or Bun, see [Switch to the native installer](/getting-started/installation#switch-to-the-native-installer). If you need a package-manager install, see [Advanced installation options](/getting-started/installation#advanced-installation-options).
 
 ## Start here
 
+Pick a starting guide based on what you need first:
+
 <Columns cols={2}>
   <Card title="Quickstart" href="/quickstart">
-    Install Atomic, connect a provider, run your first task, and add project instructions.
+    Install Atomic, sign in to a model provider, finish your first task, and add project instructions.
   </Card>
   <Card title="How Atomic works" href="/how-atomic-works">
-    Learn the agent loop, two-process terminal architecture, context assembly, compaction, and trust model.
+    Build a clear mental model of turns, context, sessions, compaction, and project trust.
   </Card>
   <Card title="Choose a model" href="/models/choose-a-model">
-    Pick between subscriptions, API keys, local llama.cpp models, and compatible custom endpoints.
+    Pick between subscriptions, API keys, local llama.cpp models, and custom endpoints.
   </Card>
   <Card title="Use interactive mode" href="/usage">
-    Master the terminal editor, file references, shell commands, message queueing, and shortcuts.
+    Learn the terminal editor, file references, shell shortcuts, message queueing, and slash commands.
   </Card>
 </Columns>
 
-## Explore by capability
+## Explore by task
+
+Jump straight to a capability when you have a specific job in mind:
 
 <Columns cols={2}>
-  <Card title="Sessions and branching" href="/sessions">
-    Resume conversations, search past history, and explore alternatives with `/tree`, `/fork`, and `/clone`.
+  <Card title="Manage sessions" href="/sessions">
+    Resume past work, search conversation history, and branch with `/tree`, `/fork`, and `/clone`.
   </Card>
   <Card title="Worktree snapshots and resume" href="/worktree-snapshots">
-    Capture repository state alongside session turns and restore checkouts locally or across machines.
+    Capture repository state with your session and restore checkouts locally or on another machine.
   </Card>
-  <Card title="Context and compaction" href="/compaction">
-    Keep long sessions within budget with zero-call memory compaction or custom remote compactors.
+  <Card title="Manage context and compaction" href="/compaction">
+    Keep long sessions within model limits by clearing context on demand or using a custom compactor.
   </Card>
-  <Card title="Subagents and orchestration" href="/subagents">
-    Delegate independent tasks to fresh or forked background subagents and verify multi-step results.
+  <Card title="Run subagents and orchestration" href="/subagents">
+    Split independent tasks across background subagents and verify multi-step work.
   </Card>
-  <Card title="Intercom and background tasks" href="/intercom">
-    Coordinate live sessions across one host or a shared database and inspect background work in `/tasks`.
+  <Card title="Coordinate sessions and background tasks" href="/intercom">
+    Message live sessions on one host or across a shared database, and monitor work in `/tasks`.
   </Card>
-  <Card title="MCP servers and extensibility" href="/mcp-servers">
-    Connect external tools over Model Context Protocol or extend Atomic with skills, themes, and extensions.
+  <Card title="Connect MCP servers and customize Atomic" href="/mcp-servers">
+    Add external tools over Model Context Protocol, or extend Atomic with skills, themes, and extensions.
   </Card>
 </Columns>
 
-## Documentation paths
+## Browse by documentation section
+
+The docs are organized into three tracks:
 
 <Columns cols={3}>
   <Card title="Learn" href="/guides">
-    Onboarding, everyday terminal workflows, sessions, compaction, subagents, models, and security.
+    Installation, daily terminal workflows, sessions, compaction, subagents, models, and security.
   </Card>
   <Card title="Build" href="/build">
     Skills, prompt templates, themes, extensions, packages, custom providers, SDK, RPC, and JSON mode.
   </Card>
   <Card title="Reference" href="/reference">
-    CLI flags, slash commands, settings, environment variables, keybindings, tools, storage, and schemas.
+    CLI flags, slash commands, settings, environment variables, keybindings, tools, session storage, and schemas.
   </Card>
 </Columns>
 
-Looking for a specific topic? Jump directly to [Slash commands](/slash-commands), [CLI reference](/reference/cli), [Custom compaction models](/compaction/custom-compactors), [Resume on any machine](/guides/resume-on-any-machine), [Storage](/storage), [Structured decisions](/sdk/structured-decisions), [Terminal setup](/terminal-setup), [Platform setup](/reference#platform-setup), or [Diagnostics and debugging](/development).
+Looking for a specific topic? Jump directly to [Slash commands](/slash-commands), [CLI reference](/reference/cli), [Custom compaction models](/compaction/custom-compactors), [Resume on any machine](/guides/resume-on-any-machine), [Session storage](/storage), [Structured decisions](/sdk/structured-decisions), [Terminal setup](/terminal-setup), [Platform setup](/reference#platform-setup), or [Diagnostics and debugging](/development).
