@@ -306,6 +306,29 @@ describe("snapshot storage error classification", () => {
 			}
 		});
 
+		it("explains a refused HEAD with a ranged GET, so a wrong secret reads as invalid credentials", async () => {
+			const srv = await startHttpServer(async (req, res) => {
+				await drain(req);
+				if (req.method === "HEAD") {
+					res.writeHead(403);
+					res.end();
+					return;
+				}
+				res.writeHead(403, { "content-type": "application/xml" });
+				res.end(
+					"<Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match.</Message></Error>",
+				);
+			});
+			closers.push(srv.close);
+			const store = await openS3(srv.url);
+			await assert.rejects(() => store.head("manifests/a.json"), isStoreError("credentials-invalid", false));
+			assert.deepEqual(
+				srv.requests.map((r) => r.split(" ")[0]),
+				["HEAD", "GET"],
+			);
+			await store.close();
+		});
+
 		it("names the endpoint it couldn't reach and where it came from, in plain words", async () => {
 			const srv = await startHttpServer(() => undefined);
 			const closedUrl = srv.url;
@@ -442,6 +465,30 @@ describe("snapshot storage error classification", () => {
 			const store = await openAzure(srv.url);
 			await assert.rejects(() => store.get("manifests/a.json"), isStoreError("credentials-invalid", false));
 			assert.equal(srv.requests.length, 1);
+			await store.close();
+		});
+
+		it("reads Azure's AuthenticationErrorDetail, and explains a bodiless HEAD refusal with a ranged GET", async () => {
+			const srv = await startHttpServer(async (req, res) => {
+				await drain(req);
+				if (req.method === "HEAD") {
+					res.writeHead(403, { "x-ms-error-code": "AuthenticationFailed" });
+					res.end();
+					return;
+				}
+				res.writeHead(403, { "content-type": "application/xml", "x-ms-error-code": "AuthenticationFailed" });
+				res.end(
+					'<?xml version="1.0" encoding="utf-8"?><Error><Code>AuthenticationFailed</Code><Message>Server failed to authenticate the request. Make sure the value of Authorization header is formed correctly including the signature.</Message><AuthenticationErrorDetail>Signature did not match. String to sign used was rcw.</AuthenticationErrorDetail></Error>',
+				);
+			});
+			closers.push(srv.close);
+			const store = await openAzure(srv.url);
+			await assert.rejects(() => store.head("manifests/a.json"), isStoreError("credentials-invalid", false));
+			assert.deepEqual(
+				srv.requests.map((r) => r.split(" ")[0]),
+				["HEAD", "GET"],
+				"one HEAD, one ranged GET, and no refreshed resend",
+			);
 			await store.close();
 		});
 

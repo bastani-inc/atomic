@@ -2851,7 +2851,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 					: await this.sendS3Request("head", key, "HEAD", this.buildObjectUrl(fullKey), {
 							headers: { "x-amz-checksum-mode": "ENABLED" },
 							signal,
-						});
+						}).catch((error: unknown) => this.explainHeadRefusal(key, fullKey, error, signal));
 			return {
 				size: Number(res.headers.get("content-length") ?? 0),
 				lastModified: parseHttpDate(res.headers.get("last-modified") ?? undefined) ?? new Date(0),
@@ -2866,6 +2866,37 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 			if (error instanceof SnapshotStoreError && error.code === "not-found") return undefined;
 			throw error;
 		}
+	}
+
+	/**
+	 * A refused HEAD answer has no body, so it can't say whether the signature or a permission is wrong. A one-byte
+	 * ranged GET of the same object gets the answer with its code; its classification replaces the HEAD's when it names
+	 * an authentication or storage cause, and the HEAD's error stands otherwise.
+	 */
+	private async explainHeadRefusal(
+		key: string,
+		fullKey: string,
+		error: unknown,
+		signal?: AbortSignal,
+	): Promise<never> {
+		if (!(error instanceof SnapshotStoreError) || error.statusCode !== 403) throw error;
+		try {
+			await this.sendS3Request("head", key, "GET", this.buildObjectUrl(fullKey), {
+				headers: { range: "bytes=0-0" },
+				maxRetries: 0,
+				signal,
+			});
+		} catch (explained) {
+			if (
+				explained instanceof SnapshotStoreError &&
+				(explained.code === "credentials-invalid" ||
+					explained.code === "credentials-expired" ||
+					explained.code === "storage-not-found")
+			) {
+				throw explained;
+			}
+		}
+		throw error;
 	}
 
 	async head(key: string, options?: { readonly signal?: AbortSignal }): Promise<SnapshotObjectMeta | undefined> {

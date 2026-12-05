@@ -218,8 +218,18 @@ function extractXmlTag(xml: string, tag: string): string | undefined {
 function parseAzureErrorBody(text: string): { readonly code?: string; readonly message?: string } {
 	const code = extractXmlTag(text, "Code");
 	const message = extractXmlTag(text, "Message");
-	return { code, message };
+	// Azure explains a refused SAS in AuthenticationErrorDetail, not in Message.
+	const detail = extractXmlTag(text, "AuthenticationErrorDetail");
+	return { code, message: detail === undefined ? message : `${message ?? ""} ${detail}`.trim() };
 }
+
+/** Codes a body-carrying answer can name more precisely than a HEAD answer, which has no body. */
+const HEAD_REFUSAL_EXPLAINED_CODES: ReadonlySet<string> = new Set([
+	"access-denied",
+	"credentials-expired",
+	"credentials-invalid",
+	"storage-not-found",
+]);
 
 /** Signs an Azure Blob REST request with SharedKey (HMAC-SHA256) per Azure REST spec. */
 function signAzureSharedKey(
@@ -1816,7 +1826,9 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 	private async headRaw(key: string, signal?: AbortSignal): Promise<AzureRawObjectMeta | undefined> {
 		const blobName = this.fullBlobName(key);
 		try {
-			const res = await this.sendAzureRequest("head", key, "HEAD", this.blobUrl(blobName), { signal });
+			const res = await this.sendAzureRequest("head", key, "HEAD", this.blobUrl(blobName), { signal }).catch(
+				(error: unknown) => this.explainHeadRefusal(key, blobName, error, signal),
+			);
 			return {
 				size: Number(res.headers.get("content-length") ?? 0),
 				lastModified: parseHttpDate(res.headers.get("last-modified") ?? undefined) ?? new Date(0),
@@ -1829,6 +1841,30 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 			if (error instanceof SnapshotStoreError && error.code === "not-found") return undefined;
 			throw error;
 		}
+	}
+
+	/**
+	 * A refused HEAD answer has no body, so it can't say whether a SAS was tampered with or a role is missing. A one-byte
+	 * ranged GET of the same blob gets the answer with its body; its classification replaces the HEAD's when it names an
+	 * authentication or storage cause, and the HEAD's error stands otherwise.
+	 */
+	private async explainHeadRefusal(
+		key: string,
+		blobName: string,
+		error: unknown,
+		signal?: AbortSignal,
+	): Promise<never> {
+		if (!(error instanceof SnapshotStoreError) || error.statusCode !== 403) throw error;
+		try {
+			await this.sendAzureRequest("head", key, "GET", this.blobUrl(blobName), {
+				headers: { "x-ms-range": "bytes=0-0" },
+				signal,
+			});
+		} catch (explained) {
+			if (explained instanceof SnapshotStoreError && HEAD_REFUSAL_EXPLAINED_CODES.has(explained.code))
+				throw explained;
+		}
+		throw error;
 	}
 
 	async head(key: string, options?: { readonly signal?: AbortSignal }): Promise<SnapshotObjectMeta | undefined> {
