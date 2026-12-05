@@ -10,6 +10,8 @@ description: >-
   diagrams, permalinks, glossary, validator) and loads tlaplus, verus, lean or fstar-pulse as needed, so prefer it
   over those whenever a spec describes code behavior. Not for toolchain setup, fixing one failing proof, plain unit or
   Gherkin tests, diagrams, PR reviews or threat models.
+metadata:
+  internal: true
 ---
 
 # Create an intent artifact
