@@ -4,30 +4,32 @@ sidebarTitle: "Build with Atomic"
 description: "Choose how to customize an Atomic session, extend it with TypeScript or MCP, or embed it in your own software."
 ---
 
-Customize how Atomic behaves in your repository, connect external tools, or embed the agent runtime in your own software.
+Use this guide to choose the right way to customize Atomic for your repository, connect external tools, or embed the agent runtime in your own software.
 
-New to Atomic? Start with the [Quickstart](/quickstart) or [How Atomic works](/how-atomic-works). Looking for an exact CLI flag, setting, or API contract? Use the [Reference index](/reference).
+If you're new to Atomic, start with the [Quickstart](/quickstart) or [How Atomic works](/how-atomic-works). To look up an exact CLI flag, setting, or API signature, see the [Reference index](/reference).
 
 ## Choose the lightest mechanism
 
-Start at the top of this table and stop at the first mechanism that fits your task.
+Start at the top of the following table and stop at the first mechanism that fits your task:
 
-| What you want | Start with | Needs code? |
+| What you want to do | Start with | Code required |
 | --- | --- | --- |
-| Expand a reusable Markdown prompt from a `/command` | [Create prompt templates](/prompt-templates) | No |
+| Expand a reusable Markdown prompt from a `/command` | [Create prompt templates](/prompt-templates) | None |
 | Give the agent on-demand instructions and optional scripts | [Use skills](/skills) | Optional scripts |
-| Connect external tools and data sources over MCP | [MCP servers](/mcp-servers) | No (config only) |
-| Delegate a focused, bounded task to a child agent | [Subagents](/subagents) | No |
-| Coordinate live sessions on one host or across machines | [Intercom](/intercom) | No |
+| Connect external tools and data sources over Model Context Protocol (MCP) | [MCP servers](/mcp-servers) | Configuration only |
+| Delegate a focused, bounded task to a child agent | [Subagents](/subagents) | None |
+| Coordinate live sessions on one host or across machines | [Intercom](/intercom) | None |
 | Run multi-step fan-out, checks, and recovery logic | [Orchestration](/orchestration) | JavaScript in codemode |
-| Add custom tools, slash commands, lifecycle hooks, or custom UI | [Extensions](/extensions) | TypeScript |
-| Bundle and version customizations to share across teams | [Atomic packages](/packages) | Package manifest |
+| Add custom tools, slash commands, lifecycle hooks, or custom UI | [Build extensions](/extensions) | TypeScript or JavaScript |
+| Bundle and version customizations to share across teams | [Install and manage packages](/packages) | Package manifest |
 
 <Note>
-Need restored worktrees to rebuild dependencies and caches automatically across machines or CI runners? Define `.atomic/blueprint.yaml` as an [environment blueprint](/guides/resume-on-any-machine#set-the-environment-up-with-a-blueprint).
+To rebuild dependencies and caches automatically when a restored worktree wakes on another machine or CI runner, define `.atomic/blueprint.yaml` as an [environment blueprint](/guides/resume-on-any-machine#set-the-environment-up-with-a-blueprint).
 </Note>
 
-## Change the model layer
+## Customize models and providers
+
+Use the following guides to switch models, configure compatible endpoints, or implement custom provider integrations:
 
 <Columns cols={2}>
   <Card title="Choose a model" href="/models/choose-a-model">
@@ -40,11 +42,13 @@ Need restored worktrees to rebuild dependencies and caches automatically across 
     Tune built-in Morph compaction parameters or connect your own remote compaction endpoint.
   </Card>
   <Card title="Custom providers" href="/custom-provider">
-    Implement a provider API, classifier, remote compactor, or OAuth flow that Atomic does not ship.
+    Implement a provider API, classifier, remote compactor, or OAuth flow that Atomic doesn't ship.
   </Card>
 </Columns>
 
 ## Customize appearance and controls
+
+Use the following guides to adjust terminal colors and interactive keyboard shortcuts:
 
 <Columns cols={2}>
   <Card title="Create themes" href="/themes">
@@ -57,14 +61,14 @@ Need restored worktrees to rebuild dependencies and caches automatically across 
 
 ## Embed Atomic in your own software
 
-Compare print mode, JSON streams, RPC, and the TypeScript SDK in [Programmatic modes](/programmatic), then jump to the integration that fits your stack.
+Compare print mode, JSON event streams, RPC mode, and the TypeScript SDK in [Programmatic modes](/programmatic), then open the integration guide that fits your stack:
 
 <Columns cols={2}>
   <Card title="TypeScript SDK" href="/sdk">
-    Embed Atomic directly in Node.js applications with full session and tool control.
+    Embed Atomic directly in Node.js apps with full session and tool control.
   </Card>
-  <Card title="SDK storage backends" href="/sdk/storage">
-    Wire local SQLite, JSONL, in-memory, or PostgreSQL storage into `createAgentSession()`.
+  <Card title="SDK session storage" href="/sdk/storage">
+    Wire local SQLite, JSONL, in-memory, or PostgreSQL session storage into `createAgentSession()`.
   </Card>
   <Card title="Structured decisions" href="/sdk/structured-decisions">
     Run typed classifier or chat decisions with `decide()` and `generateStructuredOutput()`.
@@ -82,6 +86,6 @@ Compare print mode, JSON streams, RPC, and the TypeScript SDK in [Programmatic m
     Build custom terminal UI components for extensions and embedded hosts.
   </Card>
   <Card title="Standalone libraries" href="/libraries">
-    Use Atomic's six core packages (`ai`, `tui`, `agent-core`, `codemode`, `schema`, `telemetry`) and the optional PostgreSQL storage adapter (`@bastani/atomic-storage-postgres`) directly.
+    Use Atomic's six core packages (`ai`, `tui`, `agent-core`, `codemode`, `schema`, and `telemetry`) and the optional PostgreSQL storage adapter (`@bastani/atomic-storage-postgres`) directly.
   </Card>
 </Columns>

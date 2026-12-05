@@ -19,7 +19,7 @@ Pull requests need `test (all platforms)`. Releases use a separate workflow that
 - `packages-suite` runs the AI and other compiled workspace packages' suites on Linux and Windows.
 - `storage-conformance` runs the database-backed suites on Linux.
 - `release-archive` builds and smoke tests the Linux and Windows archives without publishing them.
-- `static-checks` runs `npm run check`, documentation checks, script and CI contract tests, installer smoke tests, and the native module's panic output tests (`cargo test --locked -p atomic-natives --lib panic_output`). The other native Rust tests run only through the [macOS test dispatch](#macos-test-dispatch).
+- `static-checks` runs `npm run check`, documentation checks, script and CI contract tests, installer smoke tests, Rust formatting and lints (`cargo fmt --all --check` and `cargo clippy --locked --workspace --all-targets -- -D warnings`), and the native module's panic output tests (`cargo test --locked -p atomic-natives --lib panic_output`). The other native Rust tests run only through the [macOS test dispatch](#macos-test-dispatch). `rust-toolchain.toml` follows `stable`, and CI checks with the newest stable release. If CI's rustfmt or clippy rejects code that your local hooks accepted, run `rustup update stable`.
 - `blockdiff-xfs` runs on GitHub-hosted `ubuntu-24.04` (where VM loop devices are available), mounts a loopback XFS filesystem (`mkfs.xfs -m reflink=1`), and runs the `blockdiff` crate tests, the `atomic-natives` blockdiff binding tests, and the Node/CLI blockdiff tests against it.
 
 The `test (all platforms)` check requires every work job to pass. Keep `always()` so the gate reports failures. If you rename a required check, add its replacement and update the ruleset before removing the old name.
@@ -73,7 +73,7 @@ Link the run from the PR if the change depends on macOS validation.
 
 ## Runners
 
-`test.yml` and `codeql.yml` use repository-specific `namespace-profile-atomic-ci-*` profiles, including `namespace-profile-atomic-ci-macos-arm64-6x14` for the macOS suites. In the [Namespace profile editor](https://cloud.namespace.so/workspace/actions/profiles), set their Access Level to Restricted. For the exact job mapping, see `runs-on` in each workflow. If a job stays queued, check that its profile exists and that Namespace has capacity.
+`test.yml` and `codeql.yml` use repository-specific `namespace-profile-atomic-ci-*` profiles, including `namespace-profile-atomic-ci-macos-arm64-6x14` for the macOS suites. In the [Namespace profile editor](https://cloud.namespace.so/workspace/actions/profiles), set their Access Level to Restricted. The one exception in `test.yml` is `blockdiff-xfs`, which runs on GitHub-hosted `ubuntu-24.04` with `permissions: contents: read`, no secrets, and no Namespace cache because loopback XFS mounts require a VM kernel with `/dev/loop*` devices rather than a non-privileged container. For the exact job mapping, see `runs-on` in each workflow. If a job stays queued, check that its profile exists and that Namespace has capacity.
 
 Most release jobs use inline `nscloud-*` labels. Both macOS release targets use `namespace-profile-atomic-release-macos-arm64-6x14`. The Intel build runs its smoke test under Rosetta. Keep `publish-npm` on GitHub-hosted `ubuntu-latest`. npm requires a GitHub-hosted runner for trusted publishing and provenance.
 
@@ -89,7 +89,7 @@ Use `actions/checkout`, not the Namespace git mirror. CI and release jobs use se
 
 ### Approving fork workflow runs
 
-Open the PR's **Files changed** tab before approving each run from a fork. If it touches `.github/`, wait for maintainer review. Check `runs-on`, label suffixes, triggers and permissions. Do not approve a fork run that adds a PR workflow or picks a runner outside the approved Restricted profiles. Restricted access protects the committed configuration, not a workflow that the PR changes to select another runner.
+Open the PR's **Files changed** tab before approving each run from a fork. If it touches `.github/`, wait for maintainer review. Check `runs-on`, label suffixes, triggers and permissions. The committed `blockdiff-xfs` job on GitHub-hosted `ubuntu-24.04` is approved (`permissions: contents: read`, no secrets, no Namespace cache); do not approve a fork run that modifies `blockdiff-xfs`, adds another hosted job, adds a PR workflow, or picks a runner outside the approved Restricted profiles. Restricted access protects the committed configuration, not a workflow that the PR changes to select another runner.
 
 ### One model catalog snapshot per test run
 
