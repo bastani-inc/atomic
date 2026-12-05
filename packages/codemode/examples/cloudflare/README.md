@@ -9,6 +9,8 @@ For why the sandbox must be a separate Worker and which Cloudflare limits apply,
 
 ## Before you begin
 
+Before you run or deploy this example, confirm you have the following:
+
 - Node.js 24.20.0 or later
 - A Cloudflare account (required for deployment)
 
@@ -38,3 +40,5 @@ Deploy the `sandbox` Worker first because the `agent` Worker's service binding r
 (cd sandbox && npx wrangler deploy)
 (cd agent && npx wrangler deploy)
 ```
+
+Confirm that both deployments finish without errors and print the deployed `agent` Worker URL.

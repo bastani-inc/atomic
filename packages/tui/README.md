@@ -17,9 +17,16 @@
 
 ---
 
-`@bastani/atomic-tui` is the terminal UI framework behind Atomic's interactive mode. Use it to build flicker-free interactive CLIs with main-screen and alternate-screen renderers, differential rendering with synchronized output, reusable components, overlays, keyboard and mouse input, and inline image support.
+`@bastani/atomic-tui` is the terminal user interface (TUI) framework behind Atomic's interactive mode. Use it to build flicker-free interactive CLIs with main-screen and alternate-screen renderers, differential rendering with synchronized output, reusable components, overlays, keyboard and mouse input, and inline image support. For the full coding-agent terminal app built on this library, use [`@bastani/atomic`](https://docs.bastani.ai/).
 
-[Atomic](https://github.com/bastani-inc/atomic) runs on this package and publishes it with every release at the same version. It requires Node.js 24.20.0 or later and an interactive TTY terminal.
+[Atomic](https://github.com/bastani-inc/atomic) runs on this package and publishes it with every release at the same version.
+
+## Before you begin
+
+Before you start, confirm you have the following:
+
+- Node.js 24.20.0 or later
+- An interactive terminal (TTY)
 
 ## Install
 
@@ -83,7 +90,7 @@ tui.addInputListener((data) => {
 tui.start();
 ```
 
-Run the script in a terminal, type a message, and press **Enter** to see it appended above the editor. Press `Ctrl+C` to exit cleanly.
+Run the script in a terminal, type a message, and press **Enter**. Confirm that your text appears in the message list, then press `Ctrl+C` to exit cleanly.
 
 ## Documentation
 

@@ -12,7 +12,7 @@
 #                 snapshot (and, with REUSE_BACK=<n>, to a commit n commits older first), then maintenance on top
 set -u
 P=$1; shift
-RP=${RP:-/fast/tmp/resume-perf}; HN=$RP/harness; R=$RP/runs/$P
+RP=${RP:-/tmp/resume-perf}; HN=$RP/harness; R=$RP/runs/$P
 JITI=$RP/smoke/homeA/.atomic/agent/cache
 mkdir -p $R
 seed_home() { mkdir -p $1/.atomic/agent; [ -d $1/.atomic/agent/cache ] || cp -a $JITI $1/.atomic/agent/cache; }

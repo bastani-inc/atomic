@@ -104,7 +104,7 @@ export interface SnapshotTouchOptions {
 }
 
 /**
- * Conditional chain-head payload written to `heads/<chainId>.json` to enforce SingleWriterChain.
+ * Conditional chain-head payload written to `heads/<chainId>.json` so one writer advances a chain at a time.
  */
 export interface SnapshotChainHead {
 	readonly version: 1;

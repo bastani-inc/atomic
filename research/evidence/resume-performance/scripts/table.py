@@ -2,7 +2,7 @@
 """Per-phase table over both repetitions. Reads runs/<p>/rep{1,2} traces and summary.txt."""
 import json, subprocess, sys, re
 import os
-RP = os.environ.get("RP", "/fast/tmp/resume-perf")
+RP = os.environ.get("RP", "/tmp/resume-perf")
 PROJECTS = os.environ.get("PROJECTS", "ripgrep t3turbo fastapi atomic").split()
 # SELECT="project:stage:dir:n ..." picks the n-th summary line of a stage and its traces in runs/<project>/<dir>;
 # by default, the first two lines of cold, warmstores and warmlocal with rep1 and rep2.
