@@ -596,8 +596,9 @@ export class StdioTransport extends TransportEvents implements McpTransport {
 			const taskkillPath = join(systemRoot, "System32", "taskkill.exe");
 			const budgetMs = Math.min(DEFAULT_WINDOWS_CWD_TIMEOUT_MS, Math.max(20, closeTimeoutMs));
 			const options = { ...this.killCwdOptions(), commandPath: taskkillPath, preferCommandDir: true };
-			// When no folder is confirmed within the budget (a slow share, a busy disk), the kill command runs in the folder
-			// chosen from the paths alone, which is still outside Atomic's folders, not in Atomic's own working folder.
+			// When no folder is confirmed within the budget (a slow share, a busy disk), the kill command runs in a local
+			// folder chosen from the paths alone rather than in Atomic's own working folder. The paths alone cannot show a
+			// junction, so that folder is only as safe as its path looks.
 			const unconfirmed = () => resolveSafeWindowsKillCwdLexical(options);
 			windowsKillCwd.done = false;
 			windowsKillCwd.pending = resolveSafeWindowsWorkingDirectoryAsync({
