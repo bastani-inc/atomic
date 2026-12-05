@@ -1,6 +1,6 @@
 # @bastani/intercom
 
-`@bastani/intercom` is Atomic's bundled extension for direct messaging between live Atomic sessions on one machine, or across machines that share session storage. Use it to coordinate separate terminals, hand off context without copy-pasting, and let parent, child, and peer agents exchange messages directly.
+`@bastani/intercom` is Atomic's bundled extension for direct messaging between live Atomic sessions on one machine, or across machines that share session storage. Use it to coordinate separate terminals, hand off context without copy-pasting, and let parent, child, and peer agents exchange messages directly. For delegating bounded tasks to isolated child agents, see [Subagents](https://docs.bastani.ai/subagents).
 
 For full usage guides and operational details, see [Intercom](https://docs.bastani.ai/intercom), [Intercom operations](https://docs.bastani.ai/intercom/operations), and [Intercom reference](https://docs.bastani.ai/intercom/reference).
 
@@ -10,13 +10,13 @@ When you run multiple Atomic sessions at the same time—for example, one resear
 
 - **User-driven orchestration:** Press `Alt+M` or run `/intercom` to pick a session and send context or instructions.
 - **Agent collaboration:** Agents list live peers, send notifications, ask questions, and exchange file or code attachments.
-- **Subagent escalation:** Delegated subagents launched with supervisor coordination receive a `contact_supervisor` tool scoped to their parent session. Regular sessions see only the `intercom` tool.
+- **Subagent escalation:** Delegated subagents launched with supervisor coordination receive a `contact_supervisor` tool scoped to their parent session. Regular sessions have only the `intercom` tool.
 
 ## Setup
 
 Atomic bundles `@bastani/intercom` with `@bastani/atomic`, so no separate installation is required.
 
-At startup, the extension registers the `intercom` tool, the `/intercom` command, the `Alt+M` shortcut, and the bundled `intercom` skill (`/skill:intercom`). An interactive session connects to the local broker in the background 3 seconds after startup so other sessions in its group can list and message it immediately. Print (`-p`), JSON, RPC, and SDK sessions connect on first use or when they launch a subagent with Intercom. Interactive sessions also wait for first use when `intercom` is excluded from the session's tools, or when startup join is disabled (`joinAtStartup: false` in config, or `ATOMIC_INTERCOM_JOIN_AT_STARTUP=0` or `false`; legacy alias `PI_INTERCOM_JOIN_AT_STARTUP`). Setting `ATOMIC_INTERCOM_JOIN_AT_STARTUP=1` or `true` forces startup join even when config sets `joinAtStartup` to `false`.
+At startup, the extension registers the `intercom` tool, the `/intercom` command, the `Alt+M` shortcut, and the bundled `intercom` skill (`/skill:intercom`). An interactive session connects to the local broker in the background 3 seconds after startup so other sessions in its group can list and message it immediately. Print (`-p`), JSON, Remote Procedure Call (RPC), and SDK sessions connect on first use or when they launch a subagent with Intercom. Interactive sessions also wait for first use when `intercom` is excluded from the session's tools, or when startup join is disabled (`joinAtStartup: false` in config, or `ATOMIC_INTERCOM_JOIN_AT_STARTUP=0` or `false`; legacy alias `PI_INTERCOM_JOIN_AT_STARTUP`). Setting `ATOMIC_INTERCOM_JOIN_AT_STARTUP=1` or `true` forces startup join even when config sets `joinAtStartup` to `false`.
 
 A subagent launched with Intercom connects as soon as its session starts so sessions in its group can list and message it immediately. Its group matches the launching session's group unless the launch specifies `group`.
 
@@ -47,7 +47,7 @@ To send a message from the terminal UI:
 1. Press `Alt+M` or run `/intercom` to open the session list overlay.
 2. Select a target session with the Up and Down arrow keys.
 3. Enter your message in the compose overlay.
-4. Press **Enter** to send, or press **Escape** to cancel.
+4. Press **Enter** to send (or press **Escape** to cancel). Confirm that the message appears inline in the target session's chat.
 
 ### Send from the agent
 
@@ -186,7 +186,7 @@ The following table matches common coordination patterns to the right Intercom a
 
 ## Subagent escalation with `contact_supervisor`
 
-When you launch a [subagent](https://docs.bastani.ai/subagents) with supervisor coordination, it receives the `contact_supervisor` tool alongside `intercom`. Regular sessions never see `contact_supervisor`.
+When you launch a [subagent](https://docs.bastani.ai/subagents) with supervisor coordination, it receives the `contact_supervisor` tool alongside `intercom`. Regular sessions don't include `contact_supervisor`.
 
 In interactive and standard sessions, blocking `contact_supervisor` requests wait inside the requesting child and continue that same child after the supervisor replies. Active and queued siblings keep running with their original identities and worktrees. In custom SDK sessions without background task support, a blocking request ends the child with a `[TASK_CONTEXT]` handoff.
 
@@ -234,7 +234,7 @@ contact_supervisor({
 
 ### What the supervisor receives
 
-The supervisor sees the child identity, run metadata, and question:
+The supervisor receives the child identity, run metadata, and question:
 
 ```text
 **📨 From subagent-worker-78f659a3-1**
@@ -378,7 +378,7 @@ To launch the broker explicitly with a custom runtime such as Bun from `PATH`, s
 
 ## How it works
 
-The Intercom broker is a standalone process that manages session registration and message routing over a local Unix domain socket (macOS and Linux) or named pipe (Windows).
+The Intercom broker is a standalone process that manages session registration and message routing over a local Unix domain socket (macOS and Linux) or named pipe (Windows). The following diagram shows how sessions connect through the broker:
 
 ```mermaid
 graph TB
@@ -413,7 +413,7 @@ The broker manages its own startup, reconnection, and delivery guarantees:
 - **Auto-spawn and idle exit:** The broker starts automatically when needed and exits after 5 seconds with no registered sessions.
 - **Reconnects:** Clients reconnect automatically with bounded backoff (1s, 2s, 5s, 10s, then 30s) if the broker restarts or retires.
 - **Internal delivery retries:** Each `send`, `ask`, or `reply` call retries recoverable disconnects internally up to three times (after 1, 2, and 5 seconds) with the same operation identity within an 11-minute deadline. If recovery can't confirm the outcome, the tool returns an error with `outcome: "unknown"` so callers check with the recipient instead of duplicating automatically.
-- **Delivery deduplication:** Accepted operations are recorded for 12 minutes in `delivered-messages.sqlite` as keyed SHA-256 HMAC digests (never plaintext bodies or attachments). On POSIX systems, the Intercom directory uses mode `0700` and database and key files use mode `0600`.
+- **Delivery deduplication:** Accepted operations are recorded for 12 minutes in `delivered-messages.sqlite` as keyed SHA-256 hash-based message authentication code (HMAC) digests (never plaintext bodies or attachments). On POSIX systems, the Intercom directory uses mode `0700` and database and key files use mode `0600`.
 - **Session teardown safety:** Async startup, reconnect, overlay, and relay tasks stop safely if the session shuts down or reloads before they finish.
 
 ### Runtime files
@@ -427,6 +427,8 @@ Intercom stores runtime files in `~/.atomic/agent/intercom/`. Setting [`ATOMIC_C
 
 ## Troubleshooting
 
+Use these checks to diagnose group, broker, and delivery issues:
+
 - **Target session is in another group:** If `send` fails with `<name> is live in group <group>; join it to send`, run `intercom({ action: "join", group: "GROUP_NAME" })` before sending again.
 - **Broker won't start or sessions can't see each other:** Run `atomic intercom status` to inspect broker health and storage alignment, or run `atomic intercom restart` to recycle the broker.
 - **Slow source-checkout startup times out:** Raise `brokerStartupTimeoutMs` in `~/.atomic/agent/intercom/config.json`.
@@ -434,7 +436,9 @@ Intercom stores runtime files in `~/.atomic/agent/intercom/`. Setting [`ATOMIC_C
 
 ## Limitations
 
-- **Local IPC by default:** Without [shared storage](https://docs.bastani.ai/storage), Intercom connects sessions on the same machine only. Cross-machine messaging requires configuring the PostgreSQL storage adapter ([`@bastani/atomic-storage-postgres`](https://docs.bastani.ai/libraries/storage-postgres)).
+Intercom has the following limitations:
+
+- **Local inter-process communication (IPC) by default:** Without [shared storage](https://docs.bastani.ai/storage), Intercom connects sessions on the same machine only. Cross-machine messaging requires configuring the PostgreSQL storage adapter ([`@bastani/atomic-storage-postgres`](https://docs.bastani.ai/libraries/storage-postgres)).
 - **No separate transcript file:** Messages save in Atomic session history rather than a dedicated Intercom inbox file.
 - **No attachments UI:** The `intercom` tool supports `file`, `snippet`, and `context` attachments, while the `Alt+M` compose overlay sends plain text only.
 - **Connected sessions only:** `intercom({ action: "list" })` shows sessions registered with the broker, not disconnected or offline Atomic processes.

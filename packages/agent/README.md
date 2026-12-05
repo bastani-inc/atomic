@@ -17,9 +17,14 @@
 
 ---
 
-`@bastani/atomic-agent-core` provides the stateful agent loop behind Atomic sessions, built on `@bastani/atomic-ai`. Use it when you want to embed a tool-calling agent with before and after hooks, event streaming, steering and follow-up queues, and custom message types outside the Atomic CLI.
+`@bastani/atomic-agent-core` provides the stateful agent loop behind Atomic sessions, built on `@bastani/atomic-ai`. Use it when you want to embed a tool-calling agent with before and after hooks, event streaming, steering and follow-up queues, and custom message types outside the Atomic CLI. For complete CLI sessions, session storage, and extensions, use [`@bastani/atomic`](https://docs.bastani.ai/).
 
-[Atomic](https://github.com/bastani-inc/atomic) runs on this package and publishes it with every release at the same version. It requires Node.js 24.20.0 or later.
+[Atomic](https://github.com/bastani-inc/atomic) runs on this package and publishes it with every release at the same version.
+
+## Before you begin
+
+- Node.js 24.20.0 or later
+- An `ANTHROPIC_API_KEY` environment variable (for the quick-start example)
 
 ## Install
 
@@ -32,8 +37,6 @@ npm install @bastani/atomic-agent-core @bastani/atomic-ai
 Inside an Atomic extension, you can import both packages without installing them because the running Atomic process provides them. See [Standalone libraries](https://docs.bastani.ai/libraries).
 
 ## Quick start
-
-Before you run the example, export `ANTHROPIC_API_KEY` in your shell.
 
 The following example creates an agent with a `get_time` tool, streams text deltas to stdout, and asks for the current time in UTC:
 

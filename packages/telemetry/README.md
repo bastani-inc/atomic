@@ -19,7 +19,11 @@
 
 `@bastani/atomic-telemetry` defines an explicit, callback-based `TelemetryContext` and `TelemetrySpan` contract alongside a no-op context, an in-memory reference context, metrics, context propagation, and typed schemas. Use it to instrument libraries or services without coupling them to a specific telemetry vendor. It ships no built-in exporter and sends nothing on its own; connect it to OpenTelemetry, Sentry, logs, or another observability system through an adapter.
 
-[Atomic](https://github.com/bastani-inc/atomic) runs on this package and publishes it with every release at the same version. It requires Node.js 24.20.0 or later.
+[Atomic](https://github.com/bastani-inc/atomic) runs on this package and publishes it with every release at the same version.
+
+## Before you begin
+
+- Node.js 24.20.0 or later
 
 ## Install
 
@@ -65,6 +69,8 @@ await loadAccount("acct-1", recorder);
 const { traces } = await recorder.findTraces();
 if (traces[0]) console.log(renderTrace(traces[0].spans));
 ```
+
+Confirm that stdout prints the formatted `example.account.load` span with its attributes and elapsed time.
 
 ## Subpath exports
 

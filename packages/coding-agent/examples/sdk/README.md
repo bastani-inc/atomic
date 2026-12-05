@@ -26,9 +26,14 @@ The following table lists every example script in order of complexity:
 | `12-full-control.ts` | Replace every default loader with no filesystem discovery. |
 | `13-session-runtime.ts` | Manage runtime-backed session replacement across directories. |
 
-## Run an example
+## Before you begin
 
-Before you run an example, configure credentials for a provider (for example, export `ANTHROPIC_API_KEY` or sign in with `atomic auth login`).
+Before you run an example, confirm you have the following:
+
+- Bun 1.4.5 or later installed on your `PATH`
+- Provider credentials configured (for example, export `ANTHROPIC_API_KEY` or sign in with `atomic auth login`)
+
+## Run an example
 
 From `packages/coding-agent`, run any script with Bun:
 
@@ -36,6 +41,8 @@ From `packages/coding-agent`, run any script with Bun:
 cd packages/coding-agent
 bun examples/sdk/01-minimal.ts
 ```
+
+Confirm that the script streams the model's response to stdout and exits with status `0`.
 
 ## Quick reference
 
@@ -82,8 +89,8 @@ const { session } = await createAgentSession({
 
 // Full control without filesystem discovery
 const customRuntime = await ModelRuntime.create({
-  authPath: "/my/app/auth.json",
-  modelsPath: "/my/app/models.json",
+  authPath: "AUTH_JSON_PATH",
+  modelsPath: "MODELS_JSON_PATH",
 });
 const providerId = "anthropic";
 const authController = new AbortController();
@@ -120,6 +127,12 @@ try {
   await session.dispose();
 }
 ```
+
+Replace the following:
+
+- `AUTH_JSON_PATH`: The path to your app's `auth.json` file.
+- `MODELS_JSON_PATH`: The path to your app's `models.json` file.
+- `API_KEY`: The environment variable holding your provider API key (for example `ANTHROPIC_API_KEY`).
 
 ## Options
 
