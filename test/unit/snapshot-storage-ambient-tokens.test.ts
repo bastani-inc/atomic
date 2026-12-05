@@ -337,6 +337,74 @@ describe("ambient cloud identity tokens", () => {
 		assert.deepEqual(seenAuthorization, ["Bearer valid"]);
 	});
 
+	it("a token storage rejected with 401 isn't cached again when a refresh returns it", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		const t0 = Date.now();
+		const rejected = new Set<string>();
+		respond = async (req, res) => {
+			res.writeHead(rejected.has(String(req.headers.authorization)) ? 401 : 404);
+			res.end();
+		};
+		const refresh = deferred<{ token: string; expiresOnTimestamp: number }>();
+		let calls = 0;
+		hooks.azureGetToken = () => {
+			calls++;
+			if (calls === 1) return Promise.resolve({ token: "first", expiresOnTimestamp: t0 + 10 * 60_000 });
+			if (calls === 2) return refresh.promise;
+			return Promise.resolve({ token: "second", expiresOnTimestamp: t0 + 70 * 60_000 });
+		};
+		const store = await azureStore();
+		assert.equal(await store.head(KEY), undefined);
+
+		vi.setSystemTime(t0 + 6 * 60_000);
+		rejected.add("Bearer first");
+		await assert.rejects(
+			() => store.head(KEY),
+			(error: unknown) => error instanceof SnapshotStoreError && error.statusCode === 401,
+		);
+		assert.equal(calls, 2);
+		refresh.resolve({ token: "first", expiresOnTimestamp: t0 + 10 * 60_000 });
+		await refresh.promise;
+		await new Promise((resolve) => setImmediate(resolve));
+
+		seenAuthorization = [];
+		assert.equal(await store.head(KEY), undefined);
+		assert.deepEqual(seenAuthorization, ["Bearer second"]);
+		assert.equal(calls, 3);
+	});
+
+	it("a late 401 for an older token keeps the newer cached token", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		const t0 = Date.now();
+		const rejected = new Set<string>();
+		respond = async (req, res) => {
+			res.writeHead(rejected.has(String(req.headers.authorization)) ? 401 : 404);
+			res.end();
+		};
+		let calls = 0;
+		hooks.azureGetToken = async () => {
+			calls++;
+			return calls === 1
+				? { token: "older", expiresOnTimestamp: t0 + 10 * 60_000 }
+				: { token: "newer", expiresOnTimestamp: t0 + 70 * 60_000 };
+		};
+		const store = await azureStore();
+		assert.equal(await store.head(KEY), undefined);
+
+		vi.setSystemTime(t0 + 6 * 60_000);
+		rejected.add("Bearer older");
+		await assert.rejects(
+			() => store.head(KEY),
+			(error: unknown) => error instanceof SnapshotStoreError && error.statusCode === 401,
+		);
+		assert.equal(calls, 2);
+
+		seenAuthorization = [];
+		assert.equal(await store.head(KEY), undefined);
+		assert.deepEqual(seenAuthorization, ["Bearer newer"]);
+		assert.equal(calls, 2);
+	});
+
 	it("one caller's abort does not fail the shared token request for the others", async () => {
 		const token = deferred<{ token: string; expiresOnTimestamp: number }>();
 		let calls = 0;

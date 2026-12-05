@@ -549,6 +549,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 						}
 
 						let requestUrl = rawUrl;
+						let entraToken: string | undefined;
 						if (this.hostCredentials !== undefined) {
 							const cred = await this.hostCredentials.get(scope.signal);
 							if (cred.type === "azure-sas") {
@@ -565,8 +566,8 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 						} else if (this.authState.connectionSas !== undefined) {
 							requestUrl = applySasToUrl(requestUrl, this.authState.connectionSas);
 						} else if (this.authState.useEntra) {
-							const token = await this.getEntraBearerToken(scope.signal);
-							headers.authorization = `Bearer ${token}`;
+							entraToken = await this.getEntraBearerToken(scope.signal);
+							headers.authorization = `Bearer ${entraToken}`;
 						}
 
 						const resolvedBody =
@@ -618,8 +619,8 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 							await this.hostCredentials.refreshOnce(options?.signal);
 							continue;
 						}
-						if (this.authState.useEntra && res.status === 401) {
-							this.entraTokens?.invalidate();
+						if (entraToken !== undefined && res.status === 401) {
+							this.entraTokens?.invalidate(entraToken);
 						}
 						throw err;
 					} catch (error) {

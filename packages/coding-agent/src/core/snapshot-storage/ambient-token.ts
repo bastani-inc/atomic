@@ -97,6 +97,7 @@ export class AmbientTokenSource<T> {
 	private readonly options: AmbientTokenSourceOptions<T>;
 	private cached?: { readonly value: T; readonly expiresAtMs: number };
 	private inFlight?: Promise<AmbientToken<T>>;
+	private rejected?: T;
 
 	constructor(options: AmbientTokenSourceOptions<T>) {
 		this.options = options;
@@ -120,9 +121,13 @@ export class AmbientTokenSource<T> {
 		return token.value;
 	}
 
-	/** Forgets the cached token, for example after the service rejected it with HTTP 401. */
-	invalidate(): void {
-		this.cached = undefined;
+	/**
+	 * Forgets `token` after the service rejected it with HTTP 401, and never caches it again. A late
+	 * rejection of an older token leaves a newer cached token in place.
+	 */
+	invalidate(token: T): void {
+		this.rejected = token;
+		if (this.cached?.value === token) this.cached = undefined;
 	}
 
 	private flight(): Promise<AmbientToken<T>> {
@@ -130,7 +135,9 @@ export class AmbientTokenSource<T> {
 			(token) => {
 				this.inFlight = undefined;
 				this.cached =
-					token.expiresAtMs === undefined ? undefined : { value: token.value, expiresAtMs: token.expiresAtMs };
+					token.expiresAtMs === undefined || token.value === this.rejected
+						? undefined
+						: { value: token.value, expiresAtMs: token.expiresAtMs };
 				return token;
 			},
 			(error: unknown) => {
