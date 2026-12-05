@@ -8,7 +8,7 @@ metadata:
     github-repo: https://github.com/github/gh-stack
     github-tree-sha: 1f58c48379bc9fcab68e8a37cb41aad3ad937419
     internal: true
-    local-patches: Clarify how merge resolves a number and when it uses the merge queue.
+    local-patches: Clarify numeric merge targets in SKILL.md and references/commands.md (github/gh-stack#657).
     version: 0.2.0
 name: gh-stack
 ---
@@ -116,7 +116,7 @@ A number passed to `gh stack merge` resolves as a stack number first. Only if th
 exist does it resolve as a pull request number. Check which number you have before using `--yes`:
 
 ```bash
-gh stack merge 7 --yes           # every unmerged PR in verified stack #7
+gh stack merge 7 --yes           # every unmerged PR in stack #7
 gh stack merge 42 --yes          # through PR #42, if no stack is numbered 42
 gh stack merge 42 --yes --squash # same scope; ask to squash-merge
 ```

@@ -174,10 +174,10 @@ Removes the stack **grouping** only. It never deletes pull requests or branches.
 
 ## merge
 
-- Scope with an argument: pass a PR number to merge that PR and every unmerged PR below it in the
-  stack, or pass a stack number to merge every unmerged PR in that stack.
-- **All-or-nothing.** If any PR in that exact merge set cannot be merged, none are, and the reason
-  is reported.
+- A number identifies a stack first. If that stack doesn't exist, the command tries the same number
+  as a PR number. See [Merging](../SKILL.md#merging) for how each target scopes the merge.
+- A direct merge is all-or-nothing. If any PR in the set can't merge, none do, and the command
+  reports the reason.
 - The method comes from `--squash`, `--rebase`, `--merge`, or `--merge-method <method>`. Without
   one, the last-used method is reused.
 - Only basic PR state is checked before merging: open and not a draft. Bypassing merge requirements
