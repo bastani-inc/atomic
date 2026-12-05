@@ -745,7 +745,7 @@ The parent session can split a task across subagents, collect their results, and
 
 ### 2. Skills
 
-Skills are reusable expert instructions and process modules. Atomic can select a skill automatically from its description, or you can invoke it directly with `/skill:<name>`. The following table lists the 21 bundled skills:
+Skills are reusable expert instructions and process modules. Atomic can select a skill automatically from its description, or you can invoke it directly with `/skill:<name>`. The following table lists the 22 bundled skills:
 
 | Skill | Purpose |
 | --- | --- |
@@ -767,6 +767,7 @@ Skills are reusable expert instructions and process modules. Atomic can select a
 | `subagent` | Delegate work through single agents, parallel groups, or forked context. |
 | `tdd` | Apply a red-green-refactor loop and audit test suites. |
 | `teach` | Combine `how` and `why` to explain a change or subsystem plainly at your pace. |
+| `technical-documentation` | Write, review, or audit developer docs such as READMEs, guides, API references, CLI help, and release notes, following Google's developer documentation style guide (wondelai/skills, MIT). |
 | `tmux` | Drive and verify terminal applications in `tmux` (or `psmux` on Windows). |
 | `why` | Investigate design rationale, trade-offs, and history across source control, issues, and docs. |
 | `workflow` | Organize multi-step work or [convert an earlier workflow into a reusable skill](./packages/coding-agent/docs/orchestration/migrating-workflows.md). |

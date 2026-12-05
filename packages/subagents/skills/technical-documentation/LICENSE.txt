@@ -1,0 +1,41 @@
+The technical-documentation skill reached Atomic through two earlier works. The license text of
+wondelai/skills follows this note.
+
+1. Google LLC wrote the Developer Documentation Style Guide (https://developers.google.com/style)
+   and the Technical Writing One and Two courses (https://developers.google.com/tech-writing), and
+   licenses the content of those pages, except as otherwise noted, under the Creative Commons
+   Attribution 4.0 International license (CC BY 4.0, https://creativecommons.org/licenses/by/4.0/),
+   as its site policies (https://developers.google.com/terms/site-policies) describe.
+2. wondelai/skills (https://github.com/wondelai/skills) adapted both into this skill, at
+   technical-documentation, under the MIT License, Copyright (c) 2025 Wondel.ai sp. z o.o. The
+   "About the Source" section of SKILL.md credits Google and states that the skill is an independent
+   adaptation, not endorsed by Google.
+
+Atomic copied SKILL.md's body and the references/ folder unchanged from wondelai/skills v1.8.0
+(commit 6621b1f32cca2b9b17d7a18c076bf6e7da83f8a6, tree 805147787c403254d0b78af680494a4d4da283b3).
+It modified only the SKILL.md frontmatter: the license field points to this file, and the metadata
+records where the skill came from.
+
+wondelai/skills, LICENSE:
+
+MIT License
+
+Copyright (c) 2025 Wondel.ai sp. z o.o.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
