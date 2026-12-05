@@ -1,0 +1,648 @@
+import assert from "node:assert/strict";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, test, vi } from "vitest";
+import {
+	createDefaultMountController,
+	isSnapshotError,
+	runCommandAsync,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
+
+const tempDirs: string[] = [];
+let fakeBin = "";
+let savedPath: string | undefined;
+
+function makeTempDir(): string {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "atomic-mount-cmd-")));
+	tempDirs.push(dir);
+	return dir;
+}
+
+const FAKE_TOOL = `#!/bin/sh
+d=$(dirname "$0"); n=$(basename "$0")
+if [ "$n" = sudo ]; then
+  if [ "$1" = "-n" ]; then shift; fi
+  if [ "$1" = "true" ]; then exit 0; fi
+  n=$1; shift
+fi
+{ printf '%s\\037' "$n"; for a in "$@"; do printf '%s\\037' "$a"; done; printf '\\036'; } >> "$d/calls.log"
+[ -f "$d/$n.stdout" ] && cat "$d/$n.stdout"
+[ -f "$d/$n.stderr" ] && cat "$d/$n.stderr" >&2
+code=0; [ -f "$d/$n.code" ] && code=$(cat "$d/$n.code")
+if [ -s "$d/$n.codeseq" ]; then
+  code=$(head -n 1 "$d/$n.codeseq")
+  tail -n +2 "$d/$n.codeseq" > "$d/$n.codeseq.next" && mv "$d/$n.codeseq.next" "$d/$n.codeseq"
+fi
+exit $code
+`;
+
+const TOOLS = ["sudo", "mount", "umount", "chown", "fsfreeze", "mkfs.xfs", "powershell.exe", "hdiutil", "lsof"];
+
+beforeEach(() => {
+	if (process.platform === "win32") return;
+	fakeBin = makeTempDir();
+	for (const tool of TOOLS) {
+		writeFileSync(join(fakeBin, tool), FAKE_TOOL);
+		chmodSync(join(fakeBin, tool), 0o755);
+	}
+	savedPath = process.env.PATH;
+	process.env.PATH = `${fakeBin}${delimiter}${savedPath ?? ""}`;
+});
+
+afterEach(() => {
+	vi.restoreAllMocks();
+	if (savedPath !== undefined) process.env.PATH = savedPath;
+	savedPath = undefined;
+	while (tempDirs.length > 0) {
+		rmSync(tempDirs.pop()!, { recursive: true, force: true });
+	}
+});
+
+function respond(tool: string, reply: { readonly code?: number; readonly stdout?: string; readonly stderr?: string }) {
+	for (const name of ["code", "stdout", "stderr"] as const) {
+		const path = join(fakeBin, `${tool}.${name}`);
+		rmSync(path, { force: true });
+		const value = reply[name];
+		if (value !== undefined) writeFileSync(path, String(value));
+	}
+}
+
+function calls(): string[][] {
+	const path = join(fakeBin, "calls.log");
+	if (!existsSync(path)) return [];
+	return readFileSync(path, "utf8")
+		.split("\x1e")
+		.filter(Boolean)
+		.map((record) => record.split("\x1f").slice(0, -1));
+}
+
+function clearCalls(): void {
+	rmSync(join(fakeBin, "calls.log"), { force: true });
+}
+
+function snapshotErrorWith(code: string, message: string | RegExp, retryable = false): (error: unknown) => boolean {
+	return (error) =>
+		isSnapshotError(error) &&
+		error.code === code &&
+		error.retryable === retryable &&
+		(typeof message === "string" ? error.message === message : message.test(error.message));
+}
+
+async function fakesAnswer(): Promise<boolean> {
+	respond("hdiutil", { stdout: "FAKE-TOOL" });
+	const res = await runCommandAsync("hdiutil", ["probe"]);
+	clearCalls();
+	respond("hdiutil", {});
+	return res.stdout === "FAKE-TOOL";
+}
+
+describe.skipIf(process.platform !== "linux")("Linux mount controller commands", () => {
+	test("mounts read-write loop images with safe options and leaves an owned mount point alone", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("linux");
+		const imagePath = join(dir, "worktree.img");
+		const mountPoint = join(dir, "mnt", "tree");
+
+		await controller.mount({ imagePath, mountPoint, format: "xfs-raw" });
+
+		assert.ok(statSync(mountPoint).isDirectory());
+		assert.deepEqual(calls(), [["mount", "-o", "loop,nouuid,nosuid,nodev,noatime", imagePath, mountPoint]]);
+	});
+
+	test("reports refused privileged commands as privilege errors and other failures as io", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("linux");
+		const imagePath = join(dir, "worktree.img");
+		const mountPoint = join(dir, "mnt");
+		const action = `mount "${imagePath}" at "${mountPoint}"`;
+		const hint = "Run with sudo, configure snapshots.mountHelper, or supply a custom mountController hook.";
+
+		for (const denial of [
+			"mount: Operation not permitted",
+			"Permission denied",
+			"must be superuser",
+			"sudo: a password is required",
+		]) {
+			respond("mount", { code: 1, stderr: `${denial}\n` });
+			await assert.rejects(
+				controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
+				snapshotErrorWith(
+					"privileges",
+					`Linux disk-image ${action} requires root privileges (or CAP_SYS_ADMIN). ${hint} (${denial})`,
+				),
+				denial,
+			);
+		}
+		respond("mount", { code: 32, stderr: "mount: wrong fs type\n" });
+		await assert.rejects(
+			controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
+			snapshotErrorWith("io", `Failed to ${action}: mount: wrong fs type`),
+		);
+		respond("mount", { code: 32, stdout: "only on stdout\n" });
+		await assert.rejects(
+			controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
+			snapshotErrorWith("io", `Failed to ${action}: only on stdout`),
+		);
+		respond("mount", { code: 32 });
+		await assert.rejects(
+			controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
+			snapshotErrorWith("io", `Failed to ${action}: exit 32`),
+		);
+	});
+
+	test("unmounts, freezes and thaws only real mount points", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("linux");
+		const context = { imagePath: join(dir, "worktree.img"), mountPoint: "/proc", format: "xfs-raw" as const };
+		writeFileSync(context.imagePath, Buffer.alloc(4096, 1));
+
+		await controller.unmount(context);
+		await controller.freeze!(context);
+		await controller.thaw!(context);
+		await controller.unmount({ ...context, mountPoint: dir });
+		await controller.thaw!({ ...context, mountPoint: dir });
+		assert.deepEqual(calls(), [
+			["umount", "/proc"],
+			["fsfreeze", "--freeze", "/proc"],
+			["fsfreeze", "--unfreeze", "/proc"],
+		]);
+
+		clearCalls();
+		await assert.rejects(
+			controller.freeze!({ ...context, mountPoint: dir }),
+			snapshotErrorWith("not-mounted", `Refusing to freeze "${dir}": directory is not a mounted disk image.`),
+		);
+		assert.deepEqual(calls(), []);
+
+		respond("umount", { code: 32, stderr: "umount: target is busy" });
+		await assert.rejects(
+			controller.unmount(context),
+			snapshotErrorWith("io", 'Failed to unmount "/proc": umount: target is busy'),
+		);
+	});
+
+	test("thaws again after a checkpoint clone fails and leaves no clone behind", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("linux");
+		const imagePath = join(dir, "worktree.img");
+		writeFileSync(imagePath, Buffer.alloc(8192, 2));
+		const context = {
+			imagePath,
+			mountPoint: "/proc",
+			format: "xfs-raw" as const,
+			chain: "c",
+			generation: 1,
+			baseId: "b",
+		};
+
+		let result: Awaited<ReturnType<NonNullable<typeof controller.checkpoint>>> | undefined;
+		try {
+			result = await controller.checkpoint!(context);
+		} catch {
+			result = undefined;
+		}
+		assert.deepEqual(calls(), [
+			["fsfreeze", "--freeze", "/proc"],
+			["fsfreeze", "--unfreeze", "/proc"],
+		]);
+		if (result === undefined) {
+			assert.deepEqual(
+				readdirSync(dir).filter((name) => name.startsWith(".atomic-checkpoint-")),
+				[],
+			);
+		} else {
+			await controller.release!({ fd: result.fd, handle: result.handle });
+			assert.deepEqual(
+				readdirSync(dir).filter((name) => name.startsWith(".atomic-checkpoint-")),
+				[],
+			);
+		}
+
+		clearCalls();
+		respond("fsfreeze", { code: 1, stderr: "fsfreeze: Operation not permitted" });
+		await assert.rejects(
+			controller.checkpoint!(context),
+			snapshotErrorWith("privileges", /^Linux disk-image freeze "\/proc" requires root/u),
+		);
+		assert.deepEqual(calls(), [["fsfreeze", "--freeze", "/proc"]]);
+	});
+
+	test.skipIf(!process.env.ATOMIC_BLOCKDIFF_XFS_DIR)(
+		"hands back a read-only clone of the frozen image on a cloning filesystem",
+		async () => {
+			assert.equal(await fakesAnswer(), true);
+			const dir = mkdtempSync(join(process.env.ATOMIC_BLOCKDIFF_XFS_DIR!, "ckpt-"));
+			tempDirs.push(dir);
+			const controller = createDefaultMountController("linux");
+			const imagePath = join(dir, "worktree.img");
+			writeFileSync(imagePath, Buffer.alloc(8192, 3));
+			const ckpt = await controller.checkpoint!({
+				imagePath,
+				mountPoint: "/proc",
+				format: "xfs-raw",
+				chain: "c",
+				generation: 1,
+				baseId: "b",
+			});
+			assert.equal(typeof ckpt.fd, "number");
+			const clones = readdirSync(dir).filter((name) => name.startsWith(".atomic-checkpoint-"));
+			assert.equal(clones.length, 1);
+			assert.deepEqual(readFileSync(join(dir, clones[0]!)), Buffer.alloc(8192, 3));
+			await controller.release!({ fd: ckpt.fd, handle: ckpt.handle });
+			assert.deepEqual(
+				readdirSync(dir).filter((name) => name.startsWith(".atomic-checkpoint-")),
+				[],
+			);
+		},
+	);
+
+	test("formats images with options the installed mkfs understands and reports only the first error line", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("linux");
+		respond("mkfs.xfs", { stdout: "mkfs.xfs version 5.13.0\n" });
+		const imagePath = join(dir, "images", "base.img");
+
+		await controller.createImage!({ imagePath, sizeBytes: 4 * 1024 * 1024, format: "xfs-raw" });
+
+		const mkfsCalls = calls().filter((c) => c[0] === "mkfs.xfs");
+		assert.deepEqual(mkfsCalls[0], ["mkfs.xfs", "-V"]);
+		const formatArgs = mkfsCalls[1]!.slice(1, -1);
+		assert.deepEqual(formatArgs, [
+			"-f",
+			"-q",
+			"-b",
+			"size=4096",
+			"-m",
+			"crc=1,finobt=1,reflink=1,rmapbt=0,bigtime=1,inobtcount=1",
+			"-i",
+			"sparse=1",
+			"-l",
+			"internal=1",
+		]);
+		assert.equal(statSync(imagePath).size, 4 * 1024 * 1024);
+		assert.equal(statSync(imagePath).mode & 0o777, 0o600);
+		assert.deepEqual(readdirSync(join(dir, "images")), ["base.img"]);
+
+		respond("mkfs.xfs", { code: 1, stderr: "agsize too small\nsecond line\n" });
+		const failed = join(dir, "images", "failed.img");
+		await assert.rejects(
+			controller.createImage!({ imagePath: failed, sizeBytes: 1024 * 1024, format: "xfs-raw" }),
+			snapshotErrorWith("io", `mkfs.xfs failed for "${failed}": agsize too small`),
+		);
+		assert.deepEqual(readdirSync(join(dir, "images")), ["base.img"]);
+	});
+});
+
+describe.skipIf(process.platform === "win32")("Windows mount controller scripts", () => {
+	function lastScript(): string {
+		const ps = calls().filter((c) => c[0] === "powershell.exe");
+		const last = ps.at(-1)!;
+		assert.deepEqual(last.slice(1, 6), ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"]);
+		return last[6]!;
+	}
+
+	test("creates an expandable disk sized in whole MiB with paths quoted for PowerShell", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("win32");
+		const imagePath = join(dir, "it's", "image.vhdx");
+
+		await controller.createImage!({ imagePath, sizeBytes: 100 * 1024 * 1024 + 1, format: "vhdx-ntfs" });
+		const script = lastScript();
+		assert.ok(existsSync(dirname(imagePath)));
+		assert.ok(script.includes(`$img = '${imagePath.replace(/'/gu, "''")}'`), script);
+		assert.ok(script.includes(" maximum=101 type=expandable"), script);
+		assert.ok(script.includes("format fs=ntfs quick label=AtomicWorktree"), script);
+		assert.ok(script.startsWith("$ErrorActionPreference = 'Stop'"), script);
+
+		await controller.createImage!({ imagePath, sizeBytes: 1024, format: "vhdx-ntfs" });
+		assert.ok(lastScript().includes(" maximum=16 type=expandable"));
+	});
+
+	test("mounts and unmounts at a folder path ending in one backslash", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("win32");
+		const imagePath = join(dir, "image.vhdx");
+		const mountPoint = join(dir, "o'mnt");
+
+		await controller.mount({ imagePath, mountPoint, format: "vhdx-ntfs" });
+		const mountScript = lastScript();
+		assert.ok(statSync(mountPoint).isDirectory());
+		assert.ok(mountScript.includes(`$img = '${imagePath}'`), mountScript);
+		assert.ok(mountScript.includes(`$mp = '${mountPoint.replace(/'/gu, "''")}\\'`), mountScript);
+		assert.ok(mountScript.includes("Add-PartitionAccessPath -InputObject $part -AccessPath $mp"), mountScript);
+
+		await controller.mount({ imagePath, mountPoint: `${mountPoint}\\`, format: "vhdx-ntfs" });
+		assert.ok(lastScript().includes(`$mp = '${mountPoint.replace(/'/gu, "''")}\\'`));
+
+		await controller.unmount({ imagePath, mountPoint, format: "vhdx-ntfs" });
+		const unmountScript = lastScript();
+		assert.ok(unmountScript.includes(`$mp = '${mountPoint.replace(/'/gu, "''")}\\'`), unmountScript);
+		assert.ok(unmountScript.includes("Dismount-DiskImage -ImagePath $img"), unmountScript);
+	});
+
+	test("asks PowerShell whether a folder is mounted and treats failures as not mounted", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const controller = createDefaultMountController("win32");
+		respond("powershell.exe", { stdout: "MOUNTED\n" });
+		assert.equal(await controller.isMounted!("C:\\work\\tree\\\\"), true);
+		assert.ok(lastScript().includes("$target = 'C:\\work\\tree'"));
+		respond("powershell.exe", { stdout: "\n" });
+		assert.equal(await controller.isMounted!("C:\\work\\tree"), false);
+		respond("powershell.exe", { code: 1, stdout: "MOUNTED", stderr: "boom" });
+		assert.equal(await controller.isMounted!("C:\\work\\tree"), false);
+	});
+
+	test("reports elevation failures as privilege errors and others as io", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("win32");
+		const imagePath = join(dir, "image.vhdx");
+		const hint =
+			"Run in an elevated shell, configure snapshots.mountHelper, or supply a custom mountController hook.";
+		for (const denial of [
+			"Access is denied.",
+			"The requested operation requires elevation.",
+			"Run as Administrator",
+			"Unauthorized",
+		]) {
+			respond("powershell.exe", { code: 1, stderr: denial });
+			await assert.rejects(
+				controller.createImage!({ imagePath, sizeBytes: 1024, format: "vhdx-ntfs" }),
+				snapshotErrorWith(
+					"privileges",
+					`Windows VHDX create VHDX "${imagePath}" requires Administrator privileges. ${hint} (${denial})`,
+				),
+				denial,
+			);
+		}
+		respond("powershell.exe", { code: 1, stdout: "diskpart failed (exit 87)" });
+		await assert.rejects(
+			controller.unmount({ imagePath, mountPoint: join(dir, "m"), format: "vhdx-ntfs" }),
+			snapshotErrorWith("io", `Failed to dismount VHDX "${imagePath}": diskpart failed (exit 87)`),
+		);
+		respond("powershell.exe", { code: 5 });
+		await assert.rejects(
+			controller.mount({ imagePath, mountPoint: join(dir, "m"), format: "vhdx-ntfs" }),
+			snapshotErrorWith("io", `Failed to mount VHDX "${imagePath}" at "${join(dir, "m")}": exit 5`),
+		);
+	});
+});
+
+describe.skipIf(process.platform === "win32")("macOS mount controller commands", () => {
+	const advice = (mountPoint: string) =>
+		`Close shells or editors inside the worktree or run \`atomic snapshots save --worktree "${mountPoint}"\` from outside the worktree and retry.`;
+
+	test("creates case-sensitive sparse images and attaches and detaches them with hdiutil", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("darwin");
+		const imagePath = join(dir, "images", "tree.sparseimage");
+		const mountPoint = join(dir, "mnt");
+
+		await controller.createImage!({ imagePath, sizeBytes: 123456, format: "apfs-sparseimage" });
+		await controller.mount({ imagePath, mountPoint, format: "apfs-sparseimage" });
+		await controller.unmount({ imagePath, mountPoint, format: "apfs-sparseimage" });
+
+		assert.ok(existsSync(dirname(imagePath)));
+		assert.ok(statSync(mountPoint).isDirectory());
+		assert.deepEqual(calls(), [
+			[
+				"hdiutil",
+				"create",
+				"-type",
+				"SPARSE",
+				"-size",
+				"123456b",
+				"-fs",
+				"Case-sensitive APFS",
+				"-volname",
+				"AtomicWorktree",
+				"-ov",
+				imagePath,
+			],
+			["hdiutil", "attach", "-nobrowse", "-mountpoint", mountPoint, imagePath],
+			["hdiutil", "detach", mountPoint],
+		]);
+	});
+
+	test("keeps volume metadata out of a mounted Git worktree and leaves an empty volume empty", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("darwin");
+		const empty = join(dir, "empty");
+		await controller.mount({ imagePath: join(dir, "e.sparseimage"), mountPoint: empty, format: "apfs-sparseimage" });
+		assert.deepEqual(readdirSync(empty), []);
+
+		const mountPoint = join(dir, "mnt");
+		mkdirSync(join(mountPoint, ".git", "info"), { recursive: true });
+		writeFileSync(join(mountPoint, ".git", "info", "exclude"), "# local\n/.Trashes/");
+		await controller.mount({ imagePath: join(dir, "i.sparseimage"), mountPoint, format: "apfs-sparseimage" });
+		assert.ok(existsSync(join(mountPoint, ".fseventsd", "no_log")));
+		const expected = "# local\n/.Trashes/\n/.fseventsd/\n/.Spotlight-V100/\n/.TemporaryItems/\n";
+		assert.equal(readFileSync(join(mountPoint, ".git", "info", "exclude"), "utf8"), expected);
+		await controller.mount({ imagePath: join(dir, "i.sparseimage"), mountPoint, format: "apfs-sparseimage" });
+		assert.equal(readFileSync(join(mountPoint, ".git", "info", "exclude"), "utf8"), expected);
+
+		const fresh = join(dir, "fresh");
+		mkdirSync(join(fresh, ".git", "info"), { recursive: true });
+		writeFileSync(join(fresh, ".git", "info", "exclude"), "");
+		await controller.mount({ imagePath: join(dir, "j.sparseimage"), mountPoint: fresh, format: "apfs-sparseimage" });
+		assert.equal(
+			readFileSync(join(fresh, ".git", "info", "exclude"), "utf8"),
+			"/.fseventsd/\n/.Spotlight-V100/\n/.Trashes/\n/.TemporaryItems/\n",
+		);
+	});
+
+	test("explains a refused attach and reports other hdiutil failures", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("darwin");
+		const imagePath = join(dir, "tree.sparseimage");
+		const mountPoint = join(dir, "mnt");
+		const context = { imagePath, mountPoint, format: "apfs-sparseimage" as const };
+
+		respond("hdiutil", { code: 1, stderr: "hdiutil: attach failed - Permission denied\n" });
+		await assert.rejects(
+			controller.mount(context),
+			snapshotErrorWith(
+				"privileges",
+				`macOS refused to mount the worktree image at "${mountPoint}" (Permission denied). Move the worktree, snapshots.imageDir, and snapshots.baseCacheDir onto the macOS startup disk and retry. (hdiutil: attach failed - Permission denied)`,
+			),
+		);
+		respond("hdiutil", { code: 1, stderr: "hdiutil: create failed - no space\n" });
+		await assert.rejects(
+			controller.createImage!({ imagePath, sizeBytes: 1, format: "apfs-sparseimage" }),
+			snapshotErrorWith("io", `hdiutil create failed for "${imagePath}": hdiutil: create failed - no space`),
+		);
+		await assert.rejects(
+			controller.mount(context),
+			snapshotErrorWith("io", `hdiutil attach failed for "${imagePath}": hdiutil: create failed - no space`),
+		);
+		respond("hdiutil", { code: 1, stdout: "only on stdout\n" });
+		await assert.rejects(
+			controller.mount(context),
+			snapshotErrorWith("io", `hdiutil attach failed for "${imagePath}": only on stdout`),
+		);
+	});
+
+	test("treats an image that is already detached as done", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("darwin");
+		const context = { imagePath: join(dir, "t"), mountPoint: join(dir, "mnt"), format: "apfs-sparseimage" as const };
+		respond("hdiutil", { code: 1, stderr: "hdiutil: detach failed - No such file or directory" });
+		await controller.unmount(context);
+		respond("hdiutil", { code: 1, stderr: "disk is not mounted" });
+		await controller.unmount(context);
+		assert.equal(calls().length, 2);
+	});
+
+	test("retries a busy detach, then names the processes holding the worktree", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("darwin");
+		const mountPoint = join(dir, "mnt");
+		const context = { imagePath: join(dir, "t"), mountPoint, format: "apfs-sparseimage" as const };
+		const busy = "hdiutil: couldn't unmount disk4 - Resource busy";
+
+		respond("hdiutil", { code: 16, stderr: busy });
+		respond("lsof", { stdout: "p101\nczsh\nf3\np202\ncvim\n" });
+		await assert.rejects(
+			controller.unmount(context),
+			snapshotErrorWith(
+				"busy",
+				`Cannot detach macOS worktree image at "${mountPoint}" because it is busy (tried 4 times over 7 seconds). Open processes: zsh (pid 101), vim (pid 202). ${advice(mountPoint)} (${busy})`,
+				true,
+			),
+		);
+		assert.equal(calls().filter((c) => c[0] === "hdiutil").length, 4);
+		assert.deepEqual(
+			calls().find((c) => c[0] === "lsof"),
+			["lsof", "-F", "pc", "+f", "--", mountPoint],
+		);
+
+		clearCalls();
+		writeFileSync(join(fakeBin, "hdiutil.codeseq"), "16\n0\n");
+		await controller.unmount(context);
+		assert.equal(calls().filter((c) => c[0] === "hdiutil").length, 2);
+		rmSync(join(fakeBin, "hdiutil.codeseq"), { force: true });
+	});
+
+	test("gives up on a failing detach at once when it is not busy, and without holders when lsof fails", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("darwin");
+		const mountPoint = join(dir, "mnt");
+		const context = { imagePath: join(dir, "t"), mountPoint, format: "apfs-sparseimage" as const };
+
+		respond("hdiutil", { code: 1, stderr: "hdiutil: detach failed - unexpected" });
+		await assert.rejects(
+			controller.unmount(context),
+			snapshotErrorWith("io", `hdiutil detach failed for "${mountPoint}": hdiutil: detach failed - unexpected`),
+		);
+		assert.equal(calls().length, 1);
+
+		respond("hdiutil", { code: 16, stderr: "busy" });
+		respond("lsof", { code: 1 });
+		await assert.rejects(
+			controller.unmount(context),
+			snapshotErrorWith(
+				"busy",
+				`Cannot detach macOS worktree image at "${mountPoint}" because it is busy (tried 4 times over 7 seconds). ${advice(mountPoint)} (busy)`,
+				true,
+			),
+		);
+	});
+
+	test("lists at most six busy holders", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("darwin");
+		respond("hdiutil", { code: 16, stderr: "busy" });
+		respond("lsof", { stdout: Array.from({ length: 8 }, (_, i) => `p${i}\nctool${i}\n`).join("") });
+		await assert.rejects(
+			controller.unmount({ imagePath: join(dir, "i"), mountPoint: join(dir, "m"), format: "apfs-sparseimage" }),
+			(error) =>
+				isSnapshotError(error) &&
+				error.message.includes(
+					"Open processes: tool0 (pid 0), tool1 (pid 1), tool2 (pid 2), tool3 (pid 3), tool4 (pid 4), tool5 (pid 5).",
+				),
+		);
+	});
+
+	test("steps out of the worktree to detach it and back in after it is attached again", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("darwin");
+		const mountPoint = join(dir, "mnt");
+		const inside = join(mountPoint, "sub");
+		mkdirSync(inside, { recursive: true });
+		const context = { imagePath: join(dir, "i"), mountPoint, format: "apfs-sparseimage" as const };
+		const moves: string[] = [];
+		let cwd = inside;
+		let refuseFirstMove = false;
+		vi.spyOn(process, "cwd").mockImplementation(() => cwd);
+		vi.spyOn(process, "chdir").mockImplementation((target: string) => {
+			moves.push(target);
+			if (refuseFirstMove && moves.length === 1) throw new Error("cannot move there");
+		});
+
+		await controller.unmount(context);
+		assert.deepEqual(moves, [dir]);
+		await controller.mount(context);
+		assert.deepEqual(moves, [dir, inside]);
+		await controller.mount(context);
+		assert.deepEqual(moves, [dir, inside]);
+
+		moves.length = 0;
+		cwd = mountPoint;
+		refuseFirstMove = true;
+		respond("hdiutil", { code: 1, stderr: "hdiutil: detach failed - unexpected" });
+		await assert.rejects(controller.unmount(context), snapshotErrorWith("io", /^hdiutil detach failed/u));
+		assert.deepEqual(moves, [dir, tmpdir(), mountPoint]);
+		respond("hdiutil", {});
+		await controller.mount(context);
+		assert.deepEqual(moves, [dir, tmpdir(), mountPoint]);
+
+		moves.length = 0;
+		cwd = dir;
+		await controller.unmount(context);
+		await controller.mount(context);
+		assert.deepEqual(moves, []);
+	});
+
+	test("reads the mount table to tell whether a folder is mounted", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("darwin");
+		const mounted = join(dir, "mounted dir");
+		mkdirSync(mounted);
+		respond("mount", {
+			stdout: `/dev/disk1s1 on / (apfs, local)\n/dev/disk4s1 on ${mounted} (apfs, local, nodev)\n`,
+		});
+		assert.equal(await controller.isMounted!(mounted), true);
+		assert.equal(await controller.isMounted!(join(dir, "other")), false);
+		assert.equal(await controller.isMounted!(`${mounted}/../mounted dir`), true);
+		respond("mount", { code: 1, stdout: `/dev/disk4s1 on ${mounted} (apfs)\n` });
+		assert.equal(await controller.isMounted!(mounted), false);
+	});
+});

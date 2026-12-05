@@ -1,0 +1,1090 @@
+import assert from "node:assert/strict";
+import {
+	chmodSync,
+	closeSync,
+	existsSync,
+	fstatSync,
+	ftruncateSync,
+	mkdtempSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+	writeSync,
+} from "node:fs";
+import { createServer, type Server } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterEach, describe, test } from "vitest";
+import { noQuickCopyError } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
+import {
+	type BackingFileStatStamp,
+	cloneImageReflinkOrCopy,
+	createDefaultMountController,
+	createSocketMountController,
+	fdatasyncFile,
+	formatBytesHuman,
+	imageExtensionForFormat,
+	isSnapshotError,
+	platformImageFormat,
+	probeQuickImageCopy,
+	readBackingFileStamp,
+	readFdStatStamp,
+	resolveMountController,
+	runCommandAsync,
+	type SnapshotCheckpointContext,
+	SnapshotError,
+	type SnapshotMountController,
+	sameBackingFileStamp,
+	supportsTurnEndSnapshots,
+	withQuiescedImage,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
+
+const tempDirs: string[] = [];
+const servers: Server[] = [];
+const openFds: number[] = [];
+
+function makeTempDir(): string {
+	const dir = mkdtempSync(join(tmpdir(), "atomic-img-plat-"));
+	tempDirs.push(dir);
+	return dir;
+}
+
+afterEach(async () => {
+	while (servers.length > 0) {
+		const server = servers.pop()!;
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+	}
+	while (openFds.length > 0) {
+		try {
+			closeSync(openFds.pop()!);
+		} catch {}
+	}
+	while (tempDirs.length > 0) {
+		rmSync(tempDirs.pop()!, { recursive: true, force: true });
+	}
+});
+
+function snapshotErrorWith(code: string, message?: string | RegExp): (error: unknown) => boolean {
+	return (error) =>
+		isSnapshotError(error) &&
+		error.code === code &&
+		(message === undefined ||
+			(typeof message === "string" ? error.message === message : message.test(error.message)));
+}
+
+describe("platform image formats", () => {
+	test("maps each supported OS to its image format and file extension", () => {
+		assert.equal(platformImageFormat("linux"), "xfs-raw");
+		assert.equal(platformImageFormat("win32"), "vhdx-ntfs");
+		assert.equal(platformImageFormat("darwin"), "apfs-sparseimage");
+		assert.equal(platformImageFormat(), platformImageFormat(process.platform));
+		assert.equal(imageExtensionForFormat("xfs-raw"), ".img");
+		assert.equal(imageExtensionForFormat("vhdx-ntfs"), ".vhdx");
+		assert.equal(imageExtensionForFormat("apfs-sparseimage"), ".sparseimage");
+	});
+
+	test("refuses an unsupported OS with an os-mismatch error", () => {
+		assert.throws(
+			() => platformImageFormat("freebsd"),
+			snapshotErrorWith("os-mismatch", 'Disk-image worktree snapshots are not supported on platform "freebsd".'),
+		);
+		assert.throws(
+			() => createDefaultMountController("aix"),
+			snapshotErrorWith("os-mismatch", 'No disk-image mount controller available for platform "aix".'),
+		);
+	});
+
+	test("reports turn-end snapshot support by OS, controller, helper and quick-copy ability", () => {
+		const base = { mount: async () => {}, unmount: async () => {} };
+		const withFreeze = { ...base, freeze: async () => {}, thaw: async () => {} };
+		const quick = { supported: true, dir: "/img" };
+		const slow = { supported: false, dir: "/img", fsType: "ext4" };
+		const fix = "set snapshots.imageDir to a folder on XFS (formatted with reflink=1) or btrfs";
+		const unknown =
+			"Turn-end snapshots are off: Atomic couldn't check whether the folder that holds this worktree's disk image can make a quick copy. Snapshots are saved when the session sleeps or closes.";
+		const noCopy = `Turn-end snapshots are off for this worktree: the folder that holds its disk image (/img, ext4) can't make a quick copy, so a save would pause the worktree until the whole diff finished. Snapshots are saved when the session sleeps or closes. For snapshots at every turn end, ${fix}.`;
+		const detachOs =
+			"Turn-end snapshots are off on macOS and Windows: saving needs the worktree image detached, so snapshots are saved when the session ends or when you run `atomic snapshots save`.";
+		const hostCannot =
+			"Turn-end snapshots are off: the host's mount controller can't copy or pause the worktree image while it is mounted, so snapshots are saved when the session ends or when you run `atomic snapshots save`.";
+
+		assert.deepEqual(supportsTurnEndSnapshots("darwin", { ...base, checkpoint: async () => ({}) }), {
+			supported: true,
+		});
+		assert.deepEqual(supportsTurnEndSnapshots("linux", undefined, undefined, "/run/helper.sock"), {
+			supported: true,
+		});
+		assert.deepEqual(supportsTurnEndSnapshots("darwin", undefined, undefined, "/run/helper.sock"), {
+			supported: false,
+			note: detachOs,
+		});
+		assert.deepEqual(supportsTurnEndSnapshots("linux", base, undefined, "/run/helper.sock"), {
+			supported: false,
+			note: hostCannot,
+		});
+		assert.deepEqual(supportsTurnEndSnapshots("linux", undefined, quick), { supported: true });
+		assert.deepEqual(supportsTurnEndSnapshots("linux"), { supported: false, note: unknown });
+		assert.deepEqual(supportsTurnEndSnapshots("linux", undefined, slow), { supported: false, note: noCopy });
+		assert.deepEqual(supportsTurnEndSnapshots("win32", withFreeze, quick), { supported: true });
+		assert.deepEqual(supportsTurnEndSnapshots("win32", withFreeze), { supported: false, note: unknown });
+		assert.deepEqual(supportsTurnEndSnapshots("linux", { ...base, freeze: async () => {} }, quick), {
+			supported: false,
+			note: hostCannot,
+		});
+		for (const os of ["darwin", "win32"] as const) {
+			assert.deepEqual(supportsTurnEndSnapshots(os), { supported: false, note: detachOs });
+			assert.deepEqual(supportsTurnEndSnapshots(os, undefined, quick), { supported: false, note: detachOs });
+		}
+		assert.equal(supportsTurnEndSnapshots("win32", createDefaultMountController("win32")).supported, false);
+		assert.equal(supportsTurnEndSnapshots("darwin", createDefaultMountController("darwin")).supported, false);
+		assert.equal(supportsTurnEndSnapshots("darwin", createDefaultMountController("linux"), quick).supported, true);
+		assert.deepEqual(supportsTurnEndSnapshots(), supportsTurnEndSnapshots(process.platform));
+	});
+
+	test("each OS controller refuses to create another OS's image format before touching disk", async () => {
+		const dir = makeTempDir();
+		const cases = [
+			["linux", "vhdx-ntfs", 'Linux cannot create image format "vhdx-ntfs" (expected "xfs-raw").'],
+			["win32", "xfs-raw", 'Windows cannot create image format "xfs-raw" (expected "vhdx-ntfs").'],
+			["darwin", "xfs-raw", 'macOS cannot create image format "xfs-raw" (expected "apfs-sparseimage").'],
+		] as const;
+		for (const [os, format, message] of cases) {
+			const imagePath = join(dir, os, "image.bin");
+			await assert.rejects(
+				createDefaultMountController(os).createImage!({ imagePath, sizeBytes: 1024 * 1024, format }),
+				snapshotErrorWith("os-mismatch", message),
+			);
+			assert.equal(existsSync(join(dir, os)), false);
+		}
+	});
+});
+
+describe("byte formatting", () => {
+	test("uses whole units when exact and one decimal otherwise", () => {
+		assert.equal(formatBytesHuman(0), "0 B");
+		assert.equal(formatBytesHuman(1023), "1023 B");
+		assert.equal(formatBytesHuman(1024), "1.0 KiB");
+		assert.equal(formatBytesHuman(1536), "1.5 KiB");
+		assert.equal(formatBytesHuman(1024 * 1024 - 1), "1024.0 KiB");
+		assert.equal(formatBytesHuman(1024 * 1024), "1 MiB");
+		assert.equal(formatBytesHuman(1.5 * 1024 * 1024), "1.5 MiB");
+		assert.equal(formatBytesHuman(1024 * 1024 * 1024 - 1024 * 1024), "1023 MiB");
+		assert.equal(formatBytesHuman(1024 * 1024 * 1024), "1 GiB");
+		assert.equal(formatBytesHuman(1.5 * 1024 * 1024 * 1024), "1.5 GiB");
+		assert.equal(formatBytesHuman(20 * 1024 * 1024 * 1024), "20 GiB");
+	});
+});
+
+describe("running helper commands", () => {
+	const node = process.execPath;
+
+	test("collects stdout, stderr and the exit code from the given directory and environment", async () => {
+		const dir = makeTempDir();
+		const res = await runCommandAsync(
+			node,
+			[
+				"-e",
+				"process.stdout.write(process.cwd() + '|' + process.env.SNAP_TEST_VALUE); process.stderr.write('warned'); process.exit(3)",
+			],
+			{ cwd: dir, env: { ...process.env, SNAP_TEST_VALUE: "from-env" } },
+		);
+		assert.deepEqual(res, { stdout: `${dir}|from-env`, stderr: "warned", exitCode: 3 });
+	});
+
+	test("reports exit code 1 when the command is killed by a signal", async () => {
+		if (process.platform === "win32") return;
+		const res = await runCommandAsync(node, ["-e", "process.kill(process.pid, 'SIGKILL')"]);
+		assert.equal(res.exitCode, 1);
+	});
+
+	test("turns a command that cannot start into an io error", async () => {
+		await assert.rejects(
+			runCommandAsync("atomic-command-that-does-not-exist", ["x"]),
+			snapshotErrorWith("io", /^Failed to execute "atomic-command-that-does-not-exist": /u),
+		);
+	});
+
+	test("rejects with the caller's reason before starting or after stopping the command", async () => {
+		const early = new AbortController();
+		const earlyReason = new Error("not started");
+		early.abort(earlyReason);
+		const dir = makeTempDir();
+		const marker = join(dir, "ran");
+		await assert.rejects(
+			runCommandAsync(node, ["-e", `require('fs').writeFileSync(${JSON.stringify(marker)}, 'x')`], {
+				signal: early.signal,
+			}),
+			(error) => error === earlyReason,
+		);
+		assert.equal(existsSync(marker), false);
+
+		const late = new AbortController();
+		const lateReason = new Error("stopped");
+		const started = Date.now();
+		const pending = runCommandAsync(node, ["-e", "setTimeout(() => {}, 20000)"], { signal: late.signal });
+		setTimeout(() => late.abort(lateReason), 200);
+		await assert.rejects(pending, (error) => error === lateReason);
+		assert.ok(Date.now() - started < 10000, "the command must be stopped, not awaited");
+
+		const unused = new AbortController();
+		const ok = await runCommandAsync(node, ["-e", "process.stdout.write('done')"], { signal: unused.signal });
+		assert.deepEqual(ok, { stdout: "done", stderr: "", exitCode: 0 });
+	});
+});
+
+describe("backing file stamps", () => {
+	const stamp: BackingFileStatStamp = {
+		dev: "1",
+		ino: "2",
+		size: "3",
+		mtimeNs: "4",
+		ctimeNs: "5",
+		mode: 0o100600,
+	};
+
+	test("treat two stamps as the same only when every field matches", () => {
+		assert.equal(sameBackingFileStamp(stamp, { ...stamp }), true);
+		for (const change of [
+			{ dev: "9" },
+			{ ino: "9" },
+			{ size: "9" },
+			{ mtimeNs: "9" },
+			{ ctimeNs: "9" },
+			{ mode: 0o100644 },
+		]) {
+			assert.equal(sameBackingFileStamp(stamp, { ...stamp, ...change }), false, JSON.stringify(change));
+			assert.equal(sameBackingFileStamp({ ...stamp, ...change }, stamp), false, JSON.stringify(change));
+		}
+	});
+
+	test("read the same stamp by path and by descriptor, and notice edits, mode changes and replacement", async () => {
+		const dir = makeTempDir();
+		const path = join(dir, "image.img");
+		writeFileSync(path, Buffer.alloc(8192, 1));
+		const fd = openSync(path, "r");
+		openFds.push(fd);
+
+		const byPath = await readBackingFileStamp(path);
+		const byFd = await readFdStatStamp(fd);
+		assert.deepEqual(byFd, byPath);
+		const st = statSync(path, { bigint: true });
+		assert.deepEqual(byPath, {
+			dev: st.dev.toString(),
+			ino: st.ino.toString(),
+			size: "8192",
+			mtimeNs: st.mtimeNs.toString(),
+			ctimeNs: st.ctimeNs.toString(),
+			mode: Number(st.mode),
+		});
+
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		writeFileSync(path, Buffer.alloc(8192, 2));
+		const edited = await readBackingFileStamp(path);
+		assert.equal(edited.size, byPath.size);
+		assert.equal(sameBackingFileStamp(byPath, edited), false);
+
+		if (process.platform !== "win32") {
+			chmodSync(path, 0o400);
+			const chmodded = await readBackingFileStamp(path);
+			assert.equal(chmodded.mode & 0o777, 0o400);
+			assert.equal(sameBackingFileStamp(edited, chmodded), false);
+		}
+
+		const replacement = join(dir, "replacement.img");
+		writeFileSync(replacement, Buffer.alloc(8192, 2));
+		renameSync(replacement, path);
+		const replaced = await readBackingFileStamp(path);
+		assert.notEqual(replaced.ino, byPath.ino);
+	});
+
+	test("flushing a file keeps its content and a missing file is reported", async () => {
+		const dir = makeTempDir();
+		const path = join(dir, "image.img");
+		writeFileSync(path, "content");
+		await fdatasyncFile(path);
+		assert.equal(readFileSync(path, "utf8"), "content");
+		const missing = join(dir, "missing.img");
+		await assert.rejects(
+			fdatasyncFile(missing),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "io" &&
+				error.message.startsWith(`Could not flush "${missing}" to disk: `) &&
+				(error.cause as NodeJS.ErrnoException).code === "ENOENT",
+		);
+	});
+});
+
+describe("image cloning", () => {
+	function tempLeftovers(dir: string): string[] {
+		return readdirSync(dir).filter((name) => name.startsWith(".atomic-clone-"));
+	}
+
+	test("copies the image into a new directory with private permissions by default", async () => {
+		const dir = makeTempDir();
+		const src = join(dir, "src.img");
+		writeFileSync(src, Buffer.alloc(3 * 4096, 7));
+		const dest = join(dir, "nested", "deeper", "dest.img");
+
+		const res = await cloneImageReflinkOrCopy(src, dest);
+		assert.equal(typeof res.usedReflink, "boolean");
+		assert.deepEqual(readFileSync(dest), readFileSync(src));
+		if (process.platform !== "win32") assert.equal(statSync(dest).mode & 0o777, 0o600);
+		assert.deepEqual(tempLeftovers(join(dir, "nested", "deeper")), []);
+
+		writeFileSync(src, Buffer.alloc(4096, 9));
+		const readOnly = await cloneImageReflinkOrCopy(src, dest, { mode: 0o444 });
+		assert.equal(typeof readOnly.usedReflink, "boolean");
+		assert.deepEqual(readFileSync(dest), Buffer.alloc(4096, 9));
+		if (process.platform !== "win32") assert.equal(statSync(dest).mode & 0o777, 0o444);
+	});
+
+	test("reports a missing source without leaving a destination or temporary file", async () => {
+		const dir = makeTempDir();
+		await assert.rejects(cloneImageReflinkOrCopy(join(dir, "missing.img"), join(dir, "dest.img")), {
+			code: "ENOENT",
+		});
+		assert.equal(existsSync(join(dir, "dest.img")), false);
+		assert.deepEqual(tempLeftovers(dir), []);
+	});
+
+	test("requires a real clone only when asked and only fails where the filesystem cannot clone", async () => {
+		const dir = makeTempDir();
+		const src = join(dir, "src.img");
+		writeFileSync(src, Buffer.alloc(4096, 3));
+		const plain = await cloneImageReflinkOrCopy(src, join(dir, "plain.img"));
+		if (plain.usedReflink) {
+			assert.deepEqual(await cloneImageReflinkOrCopy(src, join(dir, "strict.img"), { requireReflink: true }), {
+				usedReflink: true,
+			});
+		} else {
+			await assert.rejects(cloneImageReflinkOrCopy(src, join(dir, "strict.img"), { requireReflink: true }));
+			assert.equal(existsSync(join(dir, "strict.img")), false);
+		}
+		assert.deepEqual(tempLeftovers(dir), []);
+	});
+
+	function sparseSource(dir: string): { readonly path: string; readonly size: number } {
+		const path = join(dir, "sparse.img");
+		const size = 3 * 1024 * 1024 + 100;
+		const fd = openSync(path, "w");
+		try {
+			ftruncateSync(fd, size);
+			writeSync(fd, Buffer.alloc(4096, 0xab), 0, 4096, 1024 * 1024 + 512);
+			writeSync(fd, Buffer.from([0, 0, 7]), 0, 3, size - 3);
+		} finally {
+			closeSync(fd);
+		}
+		return { path, size };
+	}
+
+	test.skipIf(process.platform === "win32")("keeps a sparse image sparse and byte-identical", async () => {
+		const dir = makeTempDir();
+		const src = sparseSource(dir);
+		const dest = join(dir, "copy.img");
+		await cloneImageReflinkOrCopy(src.path, dest);
+		assert.deepEqual(readFileSync(dest), readFileSync(src.path));
+		const st = statSync(dest);
+		assert.equal(st.size, src.size);
+		assert.ok(st.blocks * 512 < 1024 * 1024, `copy allocated ${st.blocks * 512} bytes for a mostly empty image`);
+	});
+
+	test.skipIf(process.platform !== "linux")(
+		"keeps a sparse image sparse when the system copy tool is unavailable",
+		async () => {
+			const dir = makeTempDir();
+			const src = sparseSource(dir);
+			const dest = join(dir, "copy.img");
+			const savedPath = process.env.PATH;
+			process.env.PATH = join(dir, "no-tools-here");
+			try {
+				await cloneImageReflinkOrCopy(src.path, dest);
+			} finally {
+				process.env.PATH = savedPath;
+			}
+			assert.deepEqual(readFileSync(dest), readFileSync(src.path));
+			const st = statSync(dest);
+			assert.equal(st.size, src.size);
+			assert.ok(
+				st.blocks * 512 < 2 * 1024 * 1024,
+				`copy allocated ${st.blocks * 512} bytes for a mostly empty image`,
+			);
+			if (process.platform !== "win32") assert.equal(st.mode & 0o777, 0o600);
+			assert.deepEqual(tempLeftovers(dir), []);
+		},
+	);
+
+	test.skipIf(!process.env.ATOMIC_BLOCKDIFF_XFS_DIR)(
+		"shares extents on a filesystem that supports cloning",
+		async () => {
+			const dir = mkdtempSync(join(process.env.ATOMIC_BLOCKDIFF_XFS_DIR!, "clone-"));
+			tempDirs.push(dir);
+			const src = join(dir, "src.img");
+			writeFileSync(src, Buffer.alloc(64 * 1024, 5));
+			assert.deepEqual(await cloneImageReflinkOrCopy(src, join(dir, "a.img")), { usedReflink: true });
+			assert.deepEqual(await cloneImageReflinkOrCopy(src, join(dir, "b.img"), { requireReflink: true }), {
+				usedReflink: true,
+			});
+			assert.deepEqual(readFileSync(join(dir, "b.img")), readFileSync(src));
+		},
+	);
+});
+
+interface HelperRequest {
+	readonly op: string;
+	readonly [key: string]: unknown;
+}
+
+async function startHelper(
+	respond: (request: HelperRequest) => string | object,
+): Promise<{ readonly socketPath: string; readonly requests: HelperRequest[] }> {
+	const dir = makeTempDir();
+	const socketPath = join(dir, "helper.sock");
+	const requests: HelperRequest[] = [];
+	const server = createServer((socket) => {
+		let raw = "";
+		socket.on("data", (chunk) => {
+			raw += chunk.toString("utf8");
+			const newline = raw.indexOf("\n");
+			if (newline < 0) return;
+			const request = JSON.parse(raw.slice(0, newline)) as HelperRequest;
+			requests.push(request);
+			const reply = respond(request);
+			socket.end(`${typeof reply === "string" ? reply : JSON.stringify(reply)}\n`);
+		});
+	});
+	servers.push(server);
+	await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+	return { socketPath, requests };
+}
+
+describe.skipIf(process.platform === "win32")("mount helper client", () => {
+	const context = {
+		imagePath: "/images/worktree.img",
+		mountPoint: "/work/tree",
+		format: "xfs-raw" as const,
+	};
+
+	test("sends one request per operation with the documented fields", async () => {
+		const helper = await startHelper((request) =>
+			request.op === "checkpoint"
+				? { ok: true, clonePath: "/images/clone.img", handle: { id: 7 }, attestation: { sig: "s" } }
+				: { ok: true },
+		);
+		const controller = createSocketMountController(helper.socketPath);
+
+		await controller.mount({ ...context, expect: { digest: "d1" } });
+		await controller.mount(context);
+		await controller.unmount(context);
+		const ckpt = await controller.checkpoint!({ ...context, chain: "c1", generation: 4, baseId: "base-x" });
+		await controller.release!({ handle: ckpt.handle });
+		await controller.release!({});
+
+		assert.deepEqual(ckpt, { clonePath: "/images/clone.img", handle: { id: 7 }, attestation: { sig: "s" } });
+		assert.deepEqual(helper.requests, [
+			{ op: "attach", ...context, expect: { digest: "d1" } },
+			{ op: "attach", ...context },
+			{ op: "detach", imagePath: context.imagePath, mountPoint: context.mountPoint },
+			{ op: "checkpoint", ...context, chain: "c1", generation: 4, baseId: "base-x" },
+			{ op: "release", handle: { id: 7 } },
+			{ op: "release" },
+		]);
+		assert.equal(resolveMountController({ mountHelper: helper.socketPath }).checkpoint !== undefined, true);
+		await resolveMountController({ mountHelper: helper.socketPath }).unmount(context);
+		assert.equal(helper.requests.length, 7);
+	});
+
+	test("returns only what the helper sent for a checkpoint", async () => {
+		const helper = await startHelper(() => ({ ok: true, clonePath: "/images/clone.img" }));
+		const ckpt = await createSocketMountController(helper.socketPath).checkpoint!({
+			...context,
+			chain: "c",
+			generation: 1,
+			baseId: "b",
+		});
+		assert.deepEqual(ckpt, { clonePath: "/images/clone.img" });
+	});
+
+	test("refuses a checkpoint that returns neither a descriptor nor a clone path", async () => {
+		const helper = await startHelper(() => ({ ok: true, handle: "h" }));
+		await assert.rejects(
+			createSocketMountController(helper.socketPath).checkpoint!({
+				...context,
+				chain: "c",
+				generation: 1,
+				baseId: "b",
+			}),
+			snapshotErrorWith(
+				"io",
+				`Mount helper "${helper.socketPath}" checkpoint returned neither a file descriptor nor a clonePath.`,
+			),
+		);
+	});
+
+	test("maps helper failure codes onto snapshot error codes", async () => {
+		const cases: [string | undefined, string, boolean][] = [
+			["privileges", "privileges", false],
+			["permission-denied", "privileges", false],
+			["access-denied", "privileges", false],
+			["digest-mismatch", "corrupt", false],
+			["corrupt", "corrupt", false],
+			["dirty-log", "corrupt", false],
+			["not-mounted", "not-mounted", false],
+			["image-too-large", "image-too-large", false],
+			["enospc", "image-too-large", false],
+			["checkpoint-timeout", "busy", true],
+			["busy", "busy", true],
+			["attached", "busy", true],
+			["something-else", "io", false],
+			[undefined, "io", false],
+		];
+		for (const [helperCode, code, retryable] of cases) {
+			const helper = await startHelper(() => ({
+				ok: false,
+				...(helperCode ? { code: helperCode } : {}),
+				message: `helper said ${helperCode}`,
+			}));
+			await assert.rejects(
+				createSocketMountController(helper.socketPath).mount(context),
+				(error) =>
+					isSnapshotError(error) &&
+					error.code === code &&
+					error.retryable === retryable &&
+					error.message === `helper said ${helperCode}`,
+				String(helperCode),
+			);
+		}
+	});
+
+	test("writes a fallback message naming the operation when the helper gives none", async () => {
+		const withCode = await startHelper(() => ({ ok: false, code: "busy" }));
+		await assert.rejects(
+			createSocketMountController(withCode.socketPath).unmount(context),
+			snapshotErrorWith("busy", 'Mount helper "detach" failed (busy).'),
+		);
+		const withoutCode = await startHelper(() => ({ ok: false }));
+		await assert.rejects(
+			createSocketMountController(withoutCode.socketPath).release!({ handle: "h" }),
+			snapshotErrorWith("io", 'Mount helper "release" failed.'),
+		);
+	});
+
+	test("reports a reply that is not JSON as corrupt", async () => {
+		const helper = await startHelper(() => "this is not json");
+		await assert.rejects(
+			createSocketMountController(helper.socketPath).mount(context),
+			snapshotErrorWith("corrupt", `Mount helper "${helper.socketPath}" returned invalid JSON.`),
+		);
+	});
+
+	test("reports an unreachable helper as io and a forbidden one as privileges", async () => {
+		const dir = makeTempDir();
+		const missing = join(dir, "missing.sock");
+		await assert.rejects(
+			createSocketMountController(missing).mount(context),
+			snapshotErrorWith(
+				"io",
+				new RegExp(`^Mount helper "${missing.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}" request failed: `, "u"),
+			),
+		);
+
+		if (typeof process.getuid === "function" && process.getuid() === 0) return;
+		const helper = await startHelper(() => ({ ok: true }));
+		chmodSync(helper.socketPath, 0o000);
+		await assert.rejects(
+			createSocketMountController(helper.socketPath).mount(context),
+			snapshotErrorWith("privileges", /^Permission denied connecting to mount helper /u),
+		);
+		assert.equal(helper.requests.length, 0);
+	});
+
+	test("sends nothing when the signal is already aborted", async () => {
+		const helper = await startHelper(() => ({ ok: true }));
+		const controller = new AbortController();
+		const reason = new Error("stop");
+		controller.abort(reason);
+		await assert.rejects(
+			createSocketMountController(helper.socketPath).mount({ ...context, signal: controller.signal }),
+			(error) => error === reason,
+		);
+		assert.equal(helper.requests.length, 0);
+	});
+
+	test("leaves a descriptor it did not hand out open when asking the helper to release", async () => {
+		const dir = makeTempDir();
+		writeFileSync(join(dir, "clone.img"), "x");
+		const fd = openSync(join(dir, "clone.img"), "r");
+		openFds.push(fd);
+		const helper = await startHelper(() => ({ ok: true }));
+		await createSocketMountController(helper.socketPath).release!({ fd, handle: "h1" });
+		assert.equal(fstatSync(fd).size, 1);
+		assert.deepEqual(helper.requests, [{ op: "release", handle: "h1" }]);
+	});
+});
+
+describe("choosing a mount controller", () => {
+	test("prefers an explicit controller, then a configured helper, then the OS default", async () => {
+		const explicit: SnapshotMountController = { mount: async () => {}, unmount: async () => {} };
+		assert.equal(resolveMountController({ mountController: explicit, mountHelper: "/nowhere.sock" }), explicit);
+		await assert.rejects(
+			resolveMountController({ os: "win32" }).createImage!({
+				imagePath: join(makeTempDir(), "x", "image.img"),
+				sizeBytes: 1,
+				format: "xfs-raw",
+			}),
+			snapshotErrorWith("os-mismatch", /^Windows cannot create/u),
+		);
+		await assert.rejects(
+			resolveMountController({ mountHelper: join(makeTempDir(), "absent.sock"), os: "win32" }).mount({
+				imagePath: "/i.img",
+				mountPoint: "/m",
+				format: "xfs-raw",
+			}),
+			snapshotErrorWith("io", /^Mount helper ".*absent\.sock" request failed: /u),
+		);
+	});
+});
+
+describe.skipIf(process.platform !== "linux")("Linux mount controller without privileges", () => {
+	test("knows which directories are mount points", async () => {
+		const controller = createDefaultMountController("linux");
+		const dir = makeTempDir();
+		assert.equal(await controller.isMounted!("/proc"), true);
+		assert.equal(await controller.isMounted!(dir), false);
+		assert.equal(await controller.isMounted!(join(dir, "missing")), false);
+	});
+
+	test("treats unmount and thaw of a plain directory as already done", async () => {
+		const controller = createDefaultMountController("linux");
+		const dir = makeTempDir();
+		const context = { imagePath: join(dir, "image.img"), mountPoint: dir, format: "xfs-raw" as const };
+		await controller.unmount(context);
+		await controller.thaw!(context);
+		assert.ok(statSync(dir).isDirectory());
+	});
+
+	test("refuses to freeze a mount point on the same device as its backing image", async () => {
+		const controller = createDefaultMountController("linux");
+		const context = { imagePath: "/proc/worktree.img", mountPoint: "/proc", format: "xfs-raw" as const };
+		const message =
+			'Refusing to freeze "/proc": mount point resides on the same filesystem device as backing image directory "/proc".';
+		await assert.rejects(controller.freeze!(context), snapshotErrorWith("not-mounted", message));
+		await assert.rejects(
+			controller.checkpoint!({ ...context, chain: "c", generation: 1, baseId: "b" }),
+			snapshotErrorWith("not-mounted", message),
+		);
+	});
+
+	test("cleans up its scratch files when the filesystem cannot be created", async () => {
+		const dir = makeTempDir();
+		const imagePath = join(dir, "images", "tiny.img");
+		await assert.rejects(
+			createDefaultMountController("linux").createImage!({ imagePath, sizeBytes: 1024 * 1024, format: "xfs-raw" }),
+			snapshotErrorWith("io"),
+		);
+		assert.deepEqual(readdirSync(join(dir, "images")), []);
+	});
+});
+
+describe("quiescing an image for a save", () => {
+	type Call = readonly [string, ...unknown[]];
+
+	function setup(dir = makeTempDir()): { readonly context: SnapshotCheckpointContext; readonly calls: Call[] } {
+		const imagePath = join(dir, "worktree.img");
+		writeFileSync(imagePath, Buffer.alloc(4096, 1));
+		const context: SnapshotCheckpointContext = {
+			imagePath,
+			mountPoint: join(dir, "mnt"),
+			format: "xfs-raw",
+			chain: "chain-a",
+			generation: 5,
+			baseId: "base-a",
+			signal: new AbortController().signal,
+		};
+		return { context, calls: [] };
+	}
+
+	function recorder(
+		calls: Call[],
+		parts: Partial<Record<"checkpoint" | "release" | "freeze" | "thaw" | "isMounted", unknown>> & {
+			readonly checkpointResult?: object;
+			readonly releaseError?: unknown;
+			readonly thawError?: unknown;
+			readonly mountError?: unknown;
+			readonly stillMounted?: boolean;
+		},
+	): SnapshotMountController {
+		let mounted = true;
+		const controller: SnapshotMountController = {
+			mount: async (ctx) => {
+				calls.push(["mount", ctx.signal]);
+				if (parts.mountError !== undefined) throw parts.mountError;
+				mounted = true;
+			},
+			unmount: async () => {
+				calls.push(["unmount"]);
+				mounted = parts.stillMounted === true;
+			},
+		};
+		if (parts.isMounted) controller.isMounted = async () => mounted;
+		if (parts.checkpoint) {
+			controller.checkpoint = async (ctx) => {
+				calls.push(["checkpoint", ctx.chain, ctx.generation, ctx.baseId]);
+				return parts.checkpointResult ?? {};
+			};
+		}
+		if (parts.release) {
+			controller.release = async (opts) => {
+				calls.push(["release", opts]);
+				if (parts.releaseError !== undefined) throw parts.releaseError;
+			};
+		}
+		if (parts.freeze) {
+			controller.freeze = async () => {
+				calls.push(["freeze"]);
+			};
+		}
+		if (parts.thaw) {
+			controller.thaw = async (ctx) => {
+				calls.push(["thaw", ctx.signal]);
+				if (parts.thawError !== undefined) throw parts.thawError;
+			};
+		}
+		return controller;
+	}
+
+	const tenSecondsNs = 10_000n * 1_000_000n;
+
+	test("a host checkpoint is diffed and released while the worktree stays mounted", async () => {
+		const { context, calls } = setup();
+		const before = await readBackingFileStamp(context.imagePath);
+		const controller = recorder(calls, {
+			checkpoint: true,
+			release: true,
+			checkpointResult: { fd: 42, clonePath: "/clone.img", handle: "h1", attestation: { sig: "a" } },
+		});
+		const result = await withQuiescedImage(
+			controller,
+			context,
+			{ releaseMount: true, keepMountedAfterSave: false, strictCheckpoint: true },
+			async (target) => {
+				calls.push(["diff", target]);
+				return 7;
+			},
+		);
+		assert.deepEqual(result, { value: 7, liveStillMounted: true, cleanImageStamp: before });
+		assert.deepEqual(calls, [
+			["checkpoint", "chain-a", 5, "base-a"],
+			["diff", { fd: 42, path: "/clone.img", attestation: { sig: "a" } }],
+			["release", { fd: 42, handle: "h1" }],
+		]);
+	});
+
+	test("a host checkpoint passes on only the parts it returned and is released after a failed diff", async () => {
+		const { context, calls } = setup();
+		const controller = recorder(calls, {
+			checkpoint: true,
+			release: true,
+			checkpointResult: { fd: 3 },
+			releaseError: new Error("release failed"),
+		});
+		await assert.rejects(
+			withQuiescedImage(
+				controller,
+				context,
+				{ releaseMount: false, keepMountedAfterSave: true, strictCheckpoint: true },
+				async (target) => {
+					calls.push(["diff", target]);
+					throw new Error("diff failed");
+				},
+			),
+			/diff failed/u,
+		);
+		assert.deepEqual(calls, [
+			["checkpoint", "chain-a", 5, "base-a"],
+			["diff", { fd: 3 }],
+			["release", { fd: 3, handle: undefined }],
+		]);
+	});
+
+	test("leaves a checkpoint descriptor it did not hand out open when the controller has no release step", async () => {
+		const { context, calls } = setup();
+		const fd = openSync(context.imagePath, "r");
+		openFds.push(fd);
+		const controller = recorder(calls, { checkpoint: true, checkpointResult: { fd } });
+		await withQuiescedImage(
+			controller,
+			context,
+			{ releaseMount: false, keepMountedAfterSave: true, strictCheckpoint: true },
+			async (target) => {
+				assert.equal(fstatSync(target.fd!).size, 4096);
+			},
+		);
+		assert.equal(fstatSync(fd).size, 4096);
+	});
+
+	test("on release it detaches, diffs the image and marks it clean", async () => {
+		const { context, calls } = setup();
+		const controller = recorder(calls, { checkpoint: true, release: true, isMounted: true });
+		const result = await withQuiescedImage(
+			controller,
+			context,
+			{ releaseMount: true, keepMountedAfterSave: false },
+			async (target) => {
+				calls.push(["diff", target]);
+				return "saved";
+			},
+		);
+		assert.equal(result.value, "saved");
+		assert.equal(result.liveStillMounted, false);
+		assert.deepEqual(calls, [["unmount"], ["diff", { path: context.imagePath }]]);
+		const stamp = result.cleanImageStamp!;
+		assert.deepEqual(stamp, await readBackingFileStamp(context.imagePath));
+		assert.ok(BigInt(stamp.ctimeNs) - BigInt(stamp.mtimeNs) >= tenSecondsNs - 1_000_000_000n);
+	});
+
+	test("on release it mounts the image again when the diff fails", async () => {
+		const { context, calls } = setup();
+		const controller = recorder(calls, { isMounted: true });
+		await assert.rejects(
+			withQuiescedImage(controller, context, { releaseMount: true, keepMountedAfterSave: false }, async () => {
+				throw new Error("diff failed");
+			}),
+			(error) => isSnapshotError(error) && error.code === "io" && error.message === "diff failed",
+		);
+		assert.deepEqual(
+			calls.map((c) => c[0]),
+			["unmount", "mount"],
+		);
+	});
+
+	test("on release it reports a worktree that stayed mounted as busy", async () => {
+		const { context, calls } = setup();
+		const controller = recorder(calls, { isMounted: true, stillMounted: true });
+		await assert.rejects(
+			withQuiescedImage(
+				controller,
+				context,
+				{ releaseMount: true, keepMountedAfterSave: false },
+				async () => "never",
+			),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "busy" &&
+				error.retryable === true &&
+				error.message ===
+					`Could not detach the worktree image from "${context.mountPoint}": it is still mounted. Close programs that use the worktree, then save again.`,
+		);
+	});
+
+	test("on release it says when mounting again after a failed diff also failed", async () => {
+		const { context, calls } = setup();
+		const controller = recorder(calls, { isMounted: true, mountError: new Error("no loop device") });
+		await assert.rejects(
+			withQuiescedImage(controller, context, { releaseMount: true, keepMountedAfterSave: false }, async () => {
+				throw new SnapshotError({
+					code: "chain-conflict",
+					message: "head moved",
+					conflict: "head-advanced",
+					headGeneration: 4,
+				});
+			}),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "chain-conflict" &&
+				error.conflict === "head-advanced" &&
+				error.headGeneration === 4 &&
+				error.message ===
+					`head moved The worktree image "${context.imagePath}" still holds every change, but mounting it again at "${context.mountPoint}" failed: no loop device`,
+		);
+	});
+
+	test("refuses to pause a mounted worktree whose image folder cannot make a quick copy", async () => {
+		const { context, calls } = setup();
+		const probe = await probeQuickImageCopy(dirname(context.imagePath));
+		if (probe.supported) return;
+		for (const parts of [
+			{ freeze: true, thaw: true },
+			{ checkpoint: true, release: true },
+		]) {
+			calls.length = 0;
+			await assert.rejects(
+				withQuiescedImage(
+					recorder(calls, parts),
+					context,
+					{ releaseMount: false, keepMountedAfterSave: true },
+					async () => 1,
+				),
+				(error) =>
+					isSnapshotError(error) &&
+					error.code === "no-quick-copy" &&
+					error.message === noQuickCopyError(probe).message,
+			);
+			assert.deepEqual(calls, []);
+		}
+	});
+
+	test.skipIf(!process.env.ATOMIC_BLOCKDIFF_XFS_DIR)(
+		"freezes only around a quick copy and diffs the copy",
+		async () => {
+			const dir = mkdtempSync(join(process.env.ATOMIC_BLOCKDIFF_XFS_DIR!, "freeze-"));
+			tempDirs.push(dir);
+			const { context, calls } = setup(dir);
+			let seenPath: string | undefined;
+			const result = await withQuiescedImage(
+				recorder(calls, { freeze: true, thaw: true }),
+				context,
+				{ releaseMount: false, keepMountedAfterSave: true },
+				async (target) => {
+					seenPath = target.path;
+					assert.deepEqual(readFileSync(target.path!), Buffer.alloc(4096, 1));
+					return "copied";
+				},
+			);
+			assert.equal(result.value, "copied");
+			assert.equal(result.liveStillMounted, true);
+			assert.ok(seenPath && seenPath !== context.imagePath);
+			assert.equal(existsSync(seenPath!), false);
+			assert.deepEqual(
+				calls.map((c) => c[0]),
+				["freeze", "thaw"],
+			);
+			assert.equal(calls[1]![1], undefined);
+
+			const thawFails = recorder([], { freeze: true, thaw: true, thawError: new Error("stuck") });
+			await assert.rejects(
+				withQuiescedImage(thawFails, context, { releaseMount: false, keepMountedAfterSave: true }, async () => 1),
+				(error) =>
+					isSnapshotError(error) &&
+					error.code === "io" &&
+					error.message ===
+						`The worktree at "${context.mountPoint}" may still be paused: the mount controller's thaw failed (stuck).`,
+			);
+			assert.deepEqual(
+				readdirSync(dir).filter((name) => name.startsWith(".atomic-checkpoint-")),
+				[],
+			);
+		},
+	);
+
+	test("detaches to diff on hosts that cannot pause or copy, and mounts again unless released", async () => {
+		const { context, calls } = setup();
+		const kept = await withQuiescedImage(
+			recorder(calls, {}),
+			context,
+			{ releaseMount: false, keepMountedAfterSave: true },
+			async (target) => {
+				calls.push(["diff", target]);
+				return "a";
+			},
+		);
+		assert.equal(kept.value, "a");
+		assert.equal(kept.liveStillMounted, true);
+		assert.ok(kept.cleanImageStamp);
+		assert.deepEqual(calls, [["unmount"], ["diff", { path: context.imagePath }], ["mount", undefined]]);
+
+		const failedCalls: Call[] = [];
+		await assert.rejects(
+			withQuiescedImage(
+				recorder(failedCalls, {}),
+				context,
+				{ releaseMount: false, keepMountedAfterSave: true },
+				async () => {
+					throw new Error("diff failed");
+				},
+			),
+			/diff failed/u,
+		);
+		assert.deepEqual(
+			failedCalls.map((c) => c[0]),
+			["unmount", "mount"],
+		);
+
+		const releasedCalls: Call[] = [];
+		const released = await withQuiescedImage(
+			recorder(releasedCalls, {}),
+			context,
+			{ releaseMount: false, keepMountedAfterSave: false },
+			async () => "b",
+		);
+		assert.equal(released.liveStillMounted, false);
+		assert.deepEqual(
+			releasedCalls.map((c) => c[0]),
+			["unmount"],
+		);
+		const releasedFailCalls: Call[] = [];
+		await assert.rejects(
+			withQuiescedImage(
+				recorder(releasedFailCalls, {}),
+				context,
+				{ releaseMount: false, keepMountedAfterSave: false },
+				async () => {
+					throw new Error("diff failed");
+				},
+			),
+			/diff failed/u,
+		);
+		assert.deepEqual(
+			releasedFailCalls.map((c) => c[0]),
+			["unmount"],
+		);
+	});
+
+	test("flushes the image before diffing it by path", async () => {
+		const { context } = setup();
+		rmSync(context.imagePath);
+		await assert.rejects(
+			withQuiescedImage(
+				recorder([], {}),
+				context,
+				{ releaseMount: true, keepMountedAfterSave: false },
+				async () => "never",
+			),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "io" &&
+				error.message.startsWith(`Could not flush "${context.imagePath}" to disk: `),
+		);
+	});
+});
+
+describe("quick copy probe", () => {
+	test("answers for the nearest existing folder and leaves nothing behind", async () => {
+		const dir = makeTempDir();
+		const probe = await probeQuickImageCopy(join(dir, "not", "yet", "there"));
+		assert.equal(probe.dir, dir);
+		assert.equal(typeof probe.supported, "boolean");
+		assert.deepEqual(readdirSync(dir), []);
+		assert.deepEqual(await probeQuickImageCopy(dir), probe);
+	});
+
+	test.skipIf(!process.env.ATOMIC_BLOCKDIFF_XFS_DIR)("finds quick copies on a cloning filesystem", async () => {
+		const dir = mkdtempSync(join(process.env.ATOMIC_BLOCKDIFF_XFS_DIR!, "probe-"));
+		tempDirs.push(dir);
+		const probe = await probeQuickImageCopy(dir);
+		assert.equal(probe.supported, true);
+		assert.equal(probe.dir, dir);
+	});
+
+	test("explains how to get saves at any time", () => {
+		const fix = "set snapshots.imageDir to a folder on XFS (formatted with reflink=1) or btrfs";
+		assert.deepEqual(noQuickCopyError({ supported: false, dir: "/img", fsType: "ext4" }).toJSON(), {
+			name: "SnapshotError",
+			code: "no-quick-copy",
+			retryable: false,
+			message:
+				"Can't save while the worktree is mounted: the folder that holds its disk image (/img, ext4) can't make a quick copy, " +
+				"so saving now would pause every write in the worktree until the whole diff finished. Snapshots of this worktree are saved when its session sleeps or closes. " +
+				`To save at any time, ${fix}.`,
+		});
+		assert.match(noQuickCopyError({ supported: false, dir: "/img" }).message, /\(\/img, unknown file system\)/u);
+		assert.match(
+			noQuickCopyError(undefined).message,
+			/^Can't save while the worktree is mounted: the folder that holds its disk image can't/u,
+		);
+	});
+});
