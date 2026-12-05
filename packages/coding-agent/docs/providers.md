@@ -533,7 +533,7 @@ Classifiers, image models, and remote compactors never appear in `/model` and ne
 `google-decisions/gemini-decision-1` uses Google's [Gemini Decisions API](https://aistudio.google.com/docs/decisions-api) to answer yes/no, choice, and score questions about text and images. It is a classifier, not a chat model.
 
 <Note>
-Atomic's test suite verifies this provider against a simulated server rather than the live Gemini Decisions API ([#6788](https://github.com/bastani-inc/atomic/issues/6788)).
+Gemini Decisions hasn't been confirmed against the live API yet; report problems on [#6788](https://github.com/bastani-inc/atomic/issues/6788).
 </Note>
 
 To configure Gemini Decisions as your decision model:
