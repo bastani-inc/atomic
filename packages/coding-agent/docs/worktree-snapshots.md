@@ -113,7 +113,7 @@ In the following copy-paste examples, replace `ACCOUNT_NAME` with your Azure sto
     export ATOMIC_SNAPSHOTS_STORAGE="az://ACCOUNT_NAME/atomic-snapshots/team-a"
     ```
 
-    On hosted machines running inside untrusted workspaces, set `ATOMIC_SETTINGS_SOURCES=env,flags` so Atomic ignores project and global `settings.json` files completely.
+    On hosted machines running inside untrusted workspaces, set `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags` so Atomic ignores project and global `settings.json` files completely.
   </Tab>
   <Tab title="TypeScript SDK">
     Pass `snapshots` when creating a session:

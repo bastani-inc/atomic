@@ -111,7 +111,7 @@ Node.js's `readline` module isn't protocol-compliant because it splits on `U+202
 
 Worktree snapshots are off by default on fresh installs and after upgrading from 0.10.x. In RPC mode, snapshots are effectively on (`enabled: true` in `get_state.snapshots`) only when requested on (`requested: true`) and backed by valid `storage`. If snapshots are requested on without valid storage, Atomic writes no snapshot data anywhere, reports one clear notice (and populates `get_state.snapshots.configError`), and keeps the RPC session running normally.
 
-Hosts running RPC inside untrusted workspaces should also set `ATOMIC_SETTINGS_SOURCES=env,flags` so project or user `settings.json` files can't override snapshot storage or `mountHelper`.
+Hosts running RPC inside untrusted workspaces should also set `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags` so project or user `settings.json` files can't override snapshot storage or `mountHelper`.
 
 The following RPC commands manage worktree snapshots for the active session:
 

@@ -404,7 +404,7 @@ A host that sleeps sessions and wakes them on fresh machines shouldn't give a wo
 
 ### Restrict configuration sources
 
-Set `ATOMIC_SETTINGS_SOURCES=env,flags` on host-launched processes so Atomic ignores project `.atomic/settings.json` and user `~/.atomic/agent/settings.json` completely and reads only environment variables and CLI flags. Accepted comma-separated tokens are `env`, `flags` (or `cli`), `sdk`, `rpc`, `project`, and `user` (or `global`).
+Set `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags` on host-launched processes so Atomic ignores project `.atomic/settings.json` and user `~/.atomic/agent/settings.json` completely and reads only environment variables and CLI flags. Accepted comma-separated tokens are `env`, `flags` (or `cli`), `sdk`, `rpc`, `project`, and `user` (or `global`).
 
 ### Share read-only prepared bases separately (`snapshots.baseStorage`)
 
@@ -630,4 +630,4 @@ Every snapshot storage failure returns a stable error code, describes what happe
 - [Worktree snapshots reference](/worktree-snapshots/reference) — SDK functions, mount-helper protocol, RPC commands, and `SnapshotError` codes.
 - [Settings](/settings#snapshots) — complete `snapshots.*` reference.
 - [CLI reference](/reference/cli#snapshots-commands) — `--snapshots*` flags and `atomic snapshots` subcommands.
-- [Environment variables](/environment-variables) — `ATOMIC_SNAPSHOTS*` and `ATOMIC_SETTINGS_SOURCES` variables.
+- [Environment variables](/environment-variables) — `ATOMIC_SNAPSHOTS*` and cloud credential variables.
