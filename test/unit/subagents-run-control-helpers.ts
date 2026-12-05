@@ -582,7 +582,7 @@ export function holdGitFilter(cwd: string, pattern: string) {
 	gitOutput(cwd, [
 		"config",
 		"filter.hold.clean",
-		`printf '%s' "$ATOMIC_SUBAGENT_WORKTREE_PHASE" > '${marker}.partial' && mv '${marker}.partial' '${marker}'; while ! test -f '${release}'; do sleep 0.1; done; cat`,
+		`printf '%s' "$ATOMIC_SUBAGENT_WORKTREE_PHASE" > '${marker}.partial.$$' && mv -f '${marker}.partial.$$' '${marker}'; while ! test -f '${release}'; do sleep 0.1; done; cat`,
 	]);
 	return {
 		started: () => vi.waitFor(() => assert.ok(existsSync(marker)), { timeout: RECORD_WAIT_MS, interval: 10 }),
