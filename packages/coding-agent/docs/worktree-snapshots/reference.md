@@ -28,7 +28,7 @@ Every worktree snapshot operation is exposed consistently across the CLI, TypeSc
 | List retained generations | `list` | `listSnapshotGenerations` | `list_snapshots` |
 | Roll back to an earlier generation | `rollback --generation N [--force]` | `rollbackSnapshot` | `rollback_snapshot` |
 | Fork a stored generation or local edits | `fork (--from-chain SRC \| --new-chain)` | `forkSnapshot` | `fork_snapshot` |
-| Collect unreferenced storage objects | `collect [--dry-run] [--grace SECONDS] [--force]` | `collectSnapshotStoreGarbage` | None (operator CLI or SDK) |
+| Collect unreferenced storage objects | `collect [--dry-run] [--grace SECONDS] [--force] [--no-active-writers]` | `collectSnapshotStoreGarbage` | None (operator CLI or SDK) |
 
 ## Standalone SDK functions
 
@@ -218,7 +218,7 @@ Every snapshot failure throws or returns a `SnapshotError` with a stable `code`,
 | `no-quick-copy` | `false` | A live-mounted save (`save` without `release`) ran on a directory whose filesystem can't make a quick reflink copy (such as ext4, XFS `reflink=0`, tmpfs, NFS, SMB, or overlayfs). Save on sleep or close (`reason: "release"`), or place `snapshots.imageDir` on XFS (`reflink=1`) or btrfs. |
 | `corrupt` | `false` | A stored object, manifest, base record, `.bdiff` chunk, identifier, or reconstructed image failed validation or SHA-256 verification. |
 | `busy` | `true` | `save` ran while a turn was streaming, the mount helper reported an active checkpoint or attach lock, or on macOS another process (shell, editor, or dev server) still has the mounted worktree open during detach (the error names the blocking processes). |
-| `path-collision` | `false` | `base create --repo` detected repository paths that collide on the target image filesystem (case collisions on Windows NTFS, or Unicode-normalization collisions on macOS case-sensitive APFS) and lists each colliding group before checking out. |
+| `path-collision` | `false` | The repository has paths that differ only in letter case (Windows NTFS) or Unicode normalization (macOS Case-sensitive APFS), which the worktree image's filesystem stores as one name. `atomic snapshots base create --repo` refuses before checking out and names each colliding group; rename one path of each pair in the repository. |
 | `restore-incomplete` | `false` | An earlier restore crashed mid-flight and left `restore.json` behind; rerun `restore` before saving. |
 | `changed-during-save` | `true` | The backing image file changed while diffing outside a checkpoint; chain head wasn't advanced. |
 | `io` | `false` | Underlying filesystem, `mkfs.xfs`, `diskpart`, `hdiutil`, or helper I/O failure. |
@@ -242,4 +242,4 @@ In the preceding paths, `STORE_HASH` is the first 16 hex characters of `sha256(s
 
 The save and restore hot path uses only get-by-key, head-by-key, conditional create (`If-None-Match`), metadata re-stamp (`touch`), and conditional head compare-and-swap (`If-Match`) — zero `list` or `delete` calls, so prefix-scoped read/create/write credentials (`sp=rcw`) work directly.
 
-Run `atomic snapshots collect [--dry-run] [--grace SECONDS] [--force] [--storage URL] [--json]` from an operator identity with list and delete permissions. Collection marks every live chain head, every retained generation in each chain's history, and every published `bases/BASE_ID.json` record across two mark passes, prunes superseded version-3 manifests past the grace window, and deletes unreferenced data objects older than `--grace` seconds on the storage service's clock (default `3600` seconds; values under `1800` seconds require `--force`, except with `--dry-run`). See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage) for storage provider setup.
+Run `atomic snapshots collect [--dry-run] [--grace SECONDS] [--force] [--no-active-writers] [--storage URL] [--json]` from an operator identity with list and delete permissions. Collection marks every live chain head, every retained generation in each chain's history, and every published `bases/BASE_ID.json` record across two mark passes, prunes superseded version-3 manifests past the grace window, and deletes unreferenced data objects older than `--grace` seconds on the storage service's clock (default `3600` seconds; values under `1800` seconds require `--force`, except with `--dry-run`). On stores that can't refuse a stale delete, `collect` deletes nothing unless you pass `--no-active-writers` (SDK `noActiveWriters: true`) while no machine is saving to that storage. See [Stores that can't refuse a stale delete](/worktree-snapshots/cloud-storage#stores-that-cant-refuse-a-stale-delete).

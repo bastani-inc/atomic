@@ -525,9 +525,23 @@ Garbage collection follows these safety rules:
 - **Respects server clocks and the grace window:** Object ages, re-stamps, and collection locks use the storage service's clock, not the local machine's clock. Passing `--grace` under `1800` seconds (half the 3600-second default) requires `--force` (safe only when no machine is actively saving; `--dry-run` doesn't require `--force`).
 - **Retiring unused prepared bases:** Because published bases in `bases/` are kept live even before any snapshot uses them, retire an old prepared base by deleting its `bases/BASE_ID.json` metadata object (replace `BASE_ID` with the base identifier). The next `collect` run removes its compact data object after no manifest references it.
 
-<Caution>
-Concurrent `atomic snapshots collect` while machines are actively saving is safe on Azure Blob Storage, Azurite, and `file://` stores because they enforce conditional delete tokens. On Amazon S3 and S3-compatible stores (such as MinIO), run `atomic snapshots collect` only when no machine is actively saving on that prefix until server-side conditional-delete support is confirmed for your store.
-</Caution>
+### Stores that can't refuse a stale delete
+
+Garbage collection deletes snapshot data only when the storage can refuse to delete an object that a running save just reused. Where it can't, `atomic snapshots collect` deletes nothing and tells you so; run `atomic snapshots collect --no-active-writers` while nothing is saving snapshots to that storage.
+
+The following table shows which stores support collecting while sessions save:
+
+| Store | Collects while sessions save | What to do |
+| --- | --- | --- |
+| Azure Blob Storage and ADLS Gen2 (all tiers) | Yes | Nothing. |
+| Local folder (`file://`) | Yes | Nothing. |
+| Amazon S3 directory buckets | Yes | Nothing. |
+| Amazon S3 general-purpose buckets | No (S3 doesn't support the delete condition) | Run `atomic snapshots collect --no-active-writers` while nothing saves. |
+| MinIO | No | Run `atomic snapshots collect --no-active-writers` while nothing saves. |
+| Google Cloud Storage | Yes when Atomic's check passes | If `collect` refuses, run `atomic snapshots collect --no-active-writers` while nothing saves. |
+| `fake-gcs-server` (testing) | No | Run `atomic snapshots collect --no-active-writers` while nothing saves. |
+
+A host that sleeps sessions and wakes them on fresh machines runs collection while no machine is saving to that storage, and passes `--no-active-writers` only then. No setting or environment variable turns it on.
 
 ## Test locally with an emulator
 
