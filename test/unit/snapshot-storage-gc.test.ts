@@ -825,23 +825,19 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		const root = join(tempDir, "store");
 		const local = new LocalSnapshotObjectStore(root);
 		// The store's clock runs 6 minutes ahead of this machine's.
-		let storeClockMs = Date.now() + 6 * 60_000;
-		const collectorStore = storeWithOwnClock(
-			local,
-			root,
-			() => storeClockMs,
-			() => storeClockMs,
-		);
-		const writerBase = storeWithOwnClock(local, root, () => storeClockMs);
+		let storeAheadMs = 6 * 60_000;
+		const storeClockMs = () => Date.now() + storeAheadMs;
+		const collectorStore = storeWithOwnClock(local, root, storeClockMs, storeClockMs);
+		const writerBase = storeWithOwnClock(local, root, storeClockMs);
 		let collected: Awaited<ReturnType<typeof collectSnapshotStoreGarbage>> | undefined;
 		const writerStore: SnapshotObjectStore = {
 			...writerBase,
 			putIfAbsent: async (k, s, o) => {
 				if (k.startsWith("manifests/")) {
 					// The writer stalls 80 s before its manifest; a collector with a 60 s grace runs meanwhile.
-					storeClockMs += 80_000;
+					storeAheadMs += 80_000;
 					collected = await collectSnapshotStoreGarbage(collectorStore, { graceSeconds: 60, force: true });
-					storeClockMs += 40_000;
+					storeAheadMs += 40_000;
 				}
 				return writerBase.putIfAbsent(k, s, o);
 			},
@@ -878,7 +874,7 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		await local.putIfAbsent(key, data, { sha256: hash, size: data.byteLength });
 		const store = storeWithOwnClock(local, root, () => Date.now());
 
-		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
 		vi.setSystemTime(Date.now() + 10 * 60_000);
 		let swept: Awaited<ReturnType<typeof collectSnapshotStoreGarbage>>;
 		try {
@@ -1041,6 +1037,138 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 				err.message.includes('"manifests/snap-swapped.json", named by chain head "heads/chain-swapped.json"'),
 		);
 		assert.ok(await store.head(dataObjectKey(hash)));
+	});
+
+	describe("stores that cannot refuse a delete after a re-stamp", () => {
+		async function seedLiveAndOrphan(root: string, store: SnapshotObjectStore) {
+			const liveData = new TextEncoder().encode("blob a saved snapshot uses");
+			const liveHash = sha256Bytes(liveData);
+			const orphanData = new TextEncoder().encode("blob no snapshot uses");
+			const orphanHash = sha256Bytes(orphanData);
+			await publishSnapshot(store, {
+				snapshotId: "fence-snap-1",
+				blobs: [{ sha256: liveHash, size: liveData.byteLength, source: liveData }],
+				manifestBytes: new TextEncoder().encode(
+					JSON.stringify({ version: 2, files: [{ path: "a.txt", blobSha256: liveHash }] }),
+				),
+				graceSeconds: 3600,
+			});
+			await store.putIfAbsent(dataObjectKey(orphanHash), orphanData, {
+				sha256: orphanHash,
+				size: orphanData.byteLength,
+			});
+			await backdateLocalFile(root, dataObjectKey(liveHash), 7200);
+			await backdateLocalFile(root, dataObjectKey(orphanHash), 7200);
+			return { liveKey: dataObjectKey(liveHash), orphanKey: dataObjectKey(orphanHash) };
+		}
+
+		async function lockFolderEntries(root: string): Promise<string[]> {
+			return readdir(join(root, "locks")).catch(() => []);
+		}
+
+		it("deletes nothing on a store whose re-stamp leaves the delete precondition unchanged, unless no saves are running", async () => {
+			const root = join(tempDir, "store");
+			const store = new LocalSnapshotObjectStore(root);
+			const { liveKey, orphanKey } = await seedLiveAndOrphan(root, store);
+			// A re-stamp that keeps the store time, like a self-copy that S3 general-purpose buckets can't fence.
+			store.touch = async (key) => (await store.head(key)) !== undefined;
+
+			await assert.rejects(
+				() => collectSnapshotStoreGarbage(store, { graceSeconds: 3600 }),
+				(err: unknown) =>
+					err instanceof SnapshotStoreError &&
+					err.code === "conditional-delete-unsupported" &&
+					/local folder/u.test(err.summary) &&
+					err.hint.includes("atomic snapshots collect --no-active-writers"),
+			);
+			assert.ok(await store.head(orphanKey), "the refusal deletes nothing");
+			assert.deepEqual(await lockFolderEntries(root), [], "the GC lock and the check object are removed");
+
+			const swept = await collectSnapshotStoreGarbage(store, { graceSeconds: 3600, noActiveWriters: true });
+			assert.equal(swept.status, "collected");
+			assert.deepEqual(swept.deleted, [orphanKey]);
+			assert.ok(await store.head(liveKey));
+			assert.deepEqual(await lockFolderEntries(root), []);
+		});
+
+		it("prunes a superseded manifest on such a store only when no saves are running", async () => {
+			const root = join(tempDir, "store");
+			const store = new LocalSnapshotObjectStore(root);
+			const publishGeneration = async (generation: number, payload: string) => {
+				const data = new TextEncoder().encode(payload);
+				const hash = sha256Bytes(data);
+				const snapshotId = `snap-unfenced-${generation}`;
+				await publishSnapshot(store, {
+					snapshotId,
+					blobs: [{ sha256: hash, size: data.byteLength, source: data }],
+					manifestBytes: new TextEncoder().encode(
+						JSON.stringify({
+							version: 3,
+							chain: "chain-unfenced",
+							snapshotId,
+							generation,
+							blobs: [dataObjectKey(hash)],
+						}),
+					),
+					chain: {
+						chainId: "chain-unfenced",
+						writerId: "w",
+						baseFingerprint: "f",
+						expectedHeadGeneration: generation - 1,
+					},
+				});
+				return { key: dataObjectKey(hash), manifestKey: manifestObjectKey(snapshotId) };
+			};
+			const gen1 = await publishGeneration(1, "only generation one uses this");
+			await publishGeneration(2, "generation two uses this");
+			await backdateLocalFile(root, gen1.key, 7200);
+			await backdateLocalFile(root, gen1.manifestKey, 7200);
+			store.touch = async (key) => (await store.head(key)) !== undefined;
+
+			await assert.rejects(
+				() => collectSnapshotStoreGarbage(store, { graceSeconds: 3600 }),
+				(err: unknown) => err instanceof SnapshotStoreError && err.code === "conditional-delete-unsupported",
+			);
+			assert.ok(await store.head(gen1.manifestKey), "the refusal keeps the superseded manifest");
+			assert.ok(await store.head(gen1.key));
+
+			const swept = await collectSnapshotStoreGarbage(store, { graceSeconds: 3600, noActiveWriters: true });
+			assert.deepEqual(swept.prunedManifests, [gen1.manifestKey]);
+			assert.deepEqual(swept.deleted, [gen1.key]);
+		});
+
+		it("collects while saves may run on a store that refuses a delete after a re-stamp, and a dry run writes nothing", async () => {
+			const root = join(tempDir, "store");
+			const store = new LocalSnapshotObjectStore(root);
+			const { liveKey, orphanKey } = await seedLiveAndOrphan(root, store);
+
+			let writes = 0;
+			const putIfAbsent = store.putIfAbsent.bind(store);
+			store.putIfAbsent = (...args) => {
+				writes += 1;
+				return putIfAbsent(...args);
+			};
+			const dry = await collectSnapshotStoreGarbage(store, { graceSeconds: 3600, dryRun: true });
+			assert.deepEqual(dry.candidateObjects, [orphanKey]);
+			assert.equal(writes, 0, "a dry run neither locks nor checks the store");
+
+			const swept = await collectSnapshotStoreGarbage(store, { graceSeconds: 3600 });
+			assert.deepEqual(swept.deleted, [orphanKey]);
+			assert.ok(await store.head(liveKey));
+			assert.deepEqual(await lockFolderEntries(root), []);
+		});
+
+		it("removes a check object that an interrupted collection left behind once it is older than the lock TTL", async () => {
+			const root = join(tempDir, "store");
+			const store = new LocalSnapshotObjectStore(root);
+			const leftover = "locks/probe-00000000-0000-4000-8000-000000000000.json";
+			const bytes = new TextEncoder().encode("{}");
+			await store.putIfAbsent(leftover, bytes, { sha256: sha256Bytes(bytes), size: bytes.byteLength });
+			await backdateLocalFile(root, leftover, 3600);
+
+			await collectSnapshotStoreGarbage(store, { graceSeconds: 3600, lockTtlSeconds: 900 });
+			assert.equal(await store.head(leftover), undefined);
+		});
 	});
 
 	describe("prepared bases", () => {
