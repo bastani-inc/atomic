@@ -1038,4 +1038,144 @@ describe("blockdiff worktree snapshots (sleep/wake, fencing, policy, errors)", (
 		if (!s2.saved) throw new Error("unreachable");
 		assert.equal(s2.engine, "metadata-only");
 	});
+
+	test("does not bundle published history on shallow tag clones or detached FETCH_HEAD checkouts, bundles only delta commits, and still bundles local-only tagged commits", async () => {
+		const root = makeTempDir("atomic-snap-tag-bundle-");
+		const originBare = join(root, "origin.git");
+		const seed = join(root, "seed");
+		const storeDir = join(root, "store");
+		const agentDir = join(root, "agent");
+		mkdirSync(storeDir, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+
+		git(root, ["init", "--bare", originBare]);
+		// Put a 512 KiB high-entropy asset in the published history so any full-history bundle is > 500 KiB.
+		const bigAsset = Buffer.alloc(512 * 1024);
+		for (let i = 0; i < bigAsset.length; i += 1) bigAsset[i] = (i * 31 + (i >> 7)) & 0xff;
+		initRepo(seed, { "index.ts": "export const v = 0;\n", "asset.bin": bigAsset });
+		git(seed, ["remote", "add", "origin", fileUrl(originBare)]);
+		git(seed, ["tag", "-a", "v0.9.0", "-m", "v0.9.0"]);
+		writeFileSync(join(seed, "index.ts"), "export const v = 1;\n");
+		git(seed, ["add", "index.ts"]);
+		git(seed, ["commit", "-m", "release v1.0.0"]);
+		git(seed, ["tag", "-a", "v1.0.0", "-m", "v1.0.0"]);
+		git(seed, ["push", "origin", "HEAD:main", "--tags"]);
+		const v1Oid = git(seed, ["rev-parse", "HEAD"]);
+
+		// 1. Shallow tag clone (`git clone --depth 2 -b v1.0.0`, detached HEAD, zero refs/remotes/*):
+		// a 1-line edit MUST upload zero bundle (< 8 KiB, NOT 512 KiB!) and restore cleanly onto BOTH v1.0.0 and older v0.9.0 clones.
+		const tagVmA = join(root, "tag-vm-a");
+		const tagVmB = join(root, "tag-vm-b");
+		const olderVmC = join(root, "older-vm-c");
+		git(root, ["clone", "--depth", "2", "-b", "v1.0.0", fileUrl(originBare), tagVmA]);
+		git(root, ["clone", "--depth", "2", "-b", "v1.0.0", fileUrl(originBare), tagVmB]);
+		git(root, ["clone", "--depth", "1", "-b", "v0.9.0", fileUrl(originBare), olderVmC]);
+		writeFileSync(join(tagVmA, "index.ts"), "export const v = 1;\n// edited\n");
+
+		const tagSave = await saveSnapshot({
+			cwd: tagVmA,
+			agentDir,
+			env: {},
+			snapshots: { enabled: true, storage: fileUrl(storeDir), chain: "tag-chain" },
+		});
+		assert.equal(tagSave.saved, true);
+		if (!tagSave.saved) throw new Error("unreachable");
+		assert.ok(
+			tagSave.uploadedBytes < 8192,
+			`expected no shallow-history bundle on published tag checkout, got ${tagSave.uploadedBytes} bytes`,
+		);
+		const manifestPath = join(storeDir, "manifests", `${tagSave.snapshotId}.json`);
+		const savedManifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+			bundle?: unknown;
+			baseRef?: string;
+		};
+		assert.equal(savedManifest.bundle, undefined, "published tag checkout must omit bundle from manifest");
+		assert.equal(savedManifest.baseRef, "refs/tags/v1.0.0");
+
+		// Restore onto older v0.9.0 clone succeeds via baseRef without needing a bundle.
+		const wokeOlder = await restoreSnapshot({
+			cwd: olderVmC,
+			agentDir,
+			env: {},
+			snapshots: { enabled: true, storage: fileUrl(storeDir), chain: "tag-chain" },
+		});
+		assert.equal(wokeOlder.status, "restored");
+		assert.equal(readFileSync(join(olderVmC, "index.ts"), "utf8"), "export const v = 1;\n// edited\n");
+
+		// 2. Real unpushed commit on top of the shallow tag clone bundles ONLY that 1 delta commit (< 8 KiB, NOT 512 KiB!)
+		writeFileSync(join(tagVmB, "local-commit.txt"), "unpushed on top of tag\n");
+		git(tagVmB, ["add", "local-commit.txt"]);
+		git(tagVmB, ["commit", "-m", "unpushed delta on v1.0.0"]);
+		const deltaSave = await saveSnapshot({
+			cwd: tagVmB,
+			agentDir,
+			env: {},
+			snapshots: { enabled: true, storage: fileUrl(storeDir), chain: "tag-delta-chain" },
+		});
+		assert.equal(deltaSave.saved, true);
+		if (!deltaSave.saved) throw new Error("unreachable");
+		assert.ok(
+			deltaSave.uploadedBytes < 8192,
+			`expected compact 1-commit delta bundle (< 8 KiB), got ${deltaSave.uploadedBytes} bytes`,
+		);
+		const olderVmD = join(root, "older-vm-d");
+		git(root, ["clone", "--depth", "1", "-b", "v0.9.0", fileUrl(originBare), olderVmD]);
+		const wokeDelta = await restoreSnapshot({
+			cwd: olderVmD,
+			agentDir,
+			env: {},
+			snapshots: { enabled: true, storage: fileUrl(storeDir), chain: "tag-delta-chain" },
+		});
+		assert.equal(wokeDelta.status, "restored");
+		assert.equal(readFileSync(join(olderVmD, "local-commit.txt"), "utf8"), "unpushed on top of tag\n");
+
+		// 3. Detached `git fetch origin <ref> && git checkout FETCH_HEAD` (zero refs/remotes/*, zero tags):
+		// FETCH_HEAD boundary avoids bundling published history.
+		const fetchHeadVm = join(root, "fetch-head-vm");
+		mkdirSync(fetchHeadVm, { recursive: true });
+		git(fetchHeadVm, ["init"]);
+		git(fetchHeadVm, ["remote", "add", "origin", fileUrl(originBare)]);
+		git(fetchHeadVm, ["fetch", "--no-tags", "--depth", "1", "origin", "refs/heads/main"]);
+		git(fetchHeadVm, ["checkout", "--detach", "FETCH_HEAD"]);
+		assert.equal(git(fetchHeadVm, ["rev-parse", "HEAD"]), v1Oid);
+		writeFileSync(join(fetchHeadVm, "index.ts"), "export const v = 1;\n// fetch-head edit\n");
+		const fetchHeadSave = await saveSnapshot({
+			cwd: fetchHeadVm,
+			agentDir,
+			env: {},
+			snapshots: { enabled: true, storage: fileUrl(storeDir), chain: "fetch-head-chain" },
+		});
+		assert.equal(fetchHeadSave.saved, true);
+		if (!fetchHeadSave.saved) throw new Error("unreachable");
+		assert.ok(
+			fetchHeadSave.uploadedBytes < 8192,
+			`expected no bundle on FETCH_HEAD checkout, got ${fetchHeadSave.uploadedBytes} bytes`,
+		);
+
+		// 4. Local-only unpushed tag on a local unpushed commit MUST still be bundled (ls-remote does not confirm it).
+		const localTagVm = join(root, "local-tag-vm");
+		const localTagDest = join(root, "local-tag-dest");
+		git(root, ["clone", "--depth", "1", "-b", "v1.0.0", fileUrl(originBare), localTagVm]);
+		git(root, ["clone", "--depth", "1", "-b", "v1.0.0", fileUrl(originBare), localTagDest]);
+		writeFileSync(join(localTagVm, "secret-unpushed.txt"), "tagged locally only\n");
+		git(localTagVm, ["add", "secret-unpushed.txt"]);
+		git(localTagVm, ["commit", "-m", "local commit with local tag"]);
+		git(localTagVm, ["tag", "local-only-tag"]);
+		const localTagSave = await saveSnapshot({
+			cwd: localTagVm,
+			agentDir,
+			env: {},
+			snapshots: { enabled: true, storage: fileUrl(storeDir), chain: "local-tag-chain" },
+		});
+		assert.equal(localTagSave.saved, true);
+		if (!localTagSave.saved) throw new Error("unreachable");
+		const wokeLocalTag = await restoreSnapshot({
+			cwd: localTagDest,
+			agentDir,
+			env: {},
+			snapshots: { enabled: true, storage: fileUrl(storeDir), chain: "local-tag-chain" },
+		});
+		assert.equal(wokeLocalTag.status, "restored");
+		assert.equal(readFileSync(join(localTagDest, "secret-unpushed.txt"), "utf8"), "tagged locally only\n");
+	});
 });
