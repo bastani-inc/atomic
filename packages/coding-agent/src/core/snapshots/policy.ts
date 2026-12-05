@@ -256,13 +256,12 @@ export function formatCapOmissionReason(
 	return raw.length <= 64 ? raw : raw.slice(0, 64);
 }
 
-/** Formats a plain human-readable omission message naming the cap, its layer, and how to adjust or exclude it. */
+/** Formats a concise human-readable omission message naming the cap and the layer that set it. */
 export function formatCapOmissionMessage(
 	field: "maxFileBytes" | "maxSnapshotBytes",
-	fileBytes: number,
+	_fileBytes: number,
 	capBytes: number,
 	source: SnapshotSettingLayer,
 ): string {
-	const setting = `snapshots.${field}`;
-	return `File is ${formatMiB(fileBytes)}, over ${setting} (${formatMiB(capBytes)}, ${source}). Raise ${setting} or exclude it via snapshots.exclude.`;
+	return `over snapshots.${field} (${formatMiB(capBytes)}, ${source})`;
 }

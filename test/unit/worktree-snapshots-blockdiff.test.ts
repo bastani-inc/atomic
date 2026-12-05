@@ -306,7 +306,7 @@ describe("blockdiff worktree snapshots (sleep/wake, fencing, policy, errors)", (
 		assert.equal(partialSave.omitted[0]!.reason, "over-file-cap");
 		assert.equal(partialSave.omitted[0]!.path, "big.bin");
 		assert.equal(partialSave.omitted[0]!.bytes, 4096);
-		assert.match(partialSave.omitted[0]!.message ?? "", /snapshots\.maxFileBytes.*sdk.*snapshots\.exclude/i);
+		assert.match(partialSave.omitted[0]!.message ?? "", /^over snapshots\.maxFileBytes \(1\.0 KiB, sdk\)$/);
 
 		// `snapshotState` on a worktree whose only difference is the over-cap file reports saved: true, partial: true.
 		const partialState = await snapshotState({
