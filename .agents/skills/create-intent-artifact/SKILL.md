@@ -6,10 +6,10 @@ description: >-
   locking, leases or retries in a source file), including model-checking it with TLC or proving it, or asking which
   invariants or correctness/security properties (authorization, input validation, resource bounds, secrets, isolation)
   an entrypoint keeps. Also use it to write or update a plan, intent or spec artifact, or document entrypoints for
-  auditors. It produces the team's required intent artifact (invariants, formal spec or model, Gherkin tests,
-  diagrams, permalinks, glossary, validator) and loads tlaplus, verus, lean or fstar-pulse as needed, so prefer it
-  over those whenever a spec describes code behavior. Not for toolchain setup, fixing one failing proof, plain unit or
-  Gherkin tests, diagrams, PR reviews or threat models.
+  auditors. It produces the team's intent artifact (invariants, formal spec or model, Gherkin tests, diagrams,
+  permalinks, glossary, validator) and works alongside the tlaplus, verus, lean and fstar-pulse skills, which still do
+  the proving. Not for toolchain setup, fixing one failing proof whose promise is unchanged, plain unit or Gherkin
+  tests, diagrams, PR reviews or threat models.
 metadata:
   internal: true
 ---
@@ -110,6 +110,8 @@ Copy `references/template.md` to the plan's file and replace every `<...>`. The 
 - **Decision cards** go after the invariant's fold they are about.
 
 Save the plan where the repository keeps specs or plans (for example `specs/`); if it has no convention, use `specs/<area>-intent.md`.
+
+Respect file custody. When the task limits which files it may change (an issue or lane that owns specific paths, a review-only request), write or update the plan only at a path the task owns. If none fits, put the plan in the PR body or your hand-off and propose where it should live; never create a file the task does not own. The same holds for invariant comments you would add to source: add them only to files the task owns, and otherwise list them in the hand-off as proposed changes.
 
 ### 7. Check it
 
