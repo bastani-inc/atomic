@@ -1,14 +1,14 @@
 ---
 category: framework
 date_added: "2026-02-27"
-description: TypeScript and JavaScript expert with deep knowledge of type-level programming, performance optimization, monorepo management, migration strategies, and modern tooling.
+description: TypeScript and JavaScript expert with deep knowledge of type-level programming, performance optimization, monorepo management, migration strategies, and modern tooling. Use when diagnosing TypeScript compiler errors, speeding up slow type checking, builds or the language server, migrating JavaScript to TypeScript or turning on strict mode, moving a package to ESM, setting up project references in a monorepo, or choosing and configuring TypeScript tooling such as Biome, ESLint, bundlers and type tests.
 metadata:
     github-path: skills/typescript-expert
     github-ref: refs/tags/v21.10.0
     github-repo: https://github.com/sickn33/agentic-awesome-skills
     github-tree-sha: 609c11bd453039e9d2fcee5392d2948ca65abb31
     internal: true
-    local-patches: Correct compiler examples and diagnostics for the repository's toolchain; see LICENSE.txt.
+    local-patches: Correct compiler examples and diagnostics for the repository's toolchain, and add a "Use when" clause to the description; see LICENSE.txt.
 name: typescript-expert
 risk: critical
 source: community
