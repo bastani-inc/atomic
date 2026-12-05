@@ -216,7 +216,7 @@ To check your terminal's advertised color capability, run the following command:
 echo "$COLORTERM"
 ```
 
-Truecolor terminals typically print one of the following values:
+Truecolor terminals typically print `truecolor` or `24bit`, for example:
 
 ```text
 truecolor

@@ -68,7 +68,10 @@ Follow these steps to create and test your first extension:
       });
 
       atomic.on("tool_call", async (event, ctx) => {
-        if (event.toolName === "bash" && event.input.command?.includes("rm -rf")) {
+        if (
+          event.toolName === "bash" &&
+          event.input.command?.includes("rm -rf")
+        ) {
           const ok = await ctx.ui.confirm("Dangerous command", "Allow rm -rf?");
           if (!ok) return { block: true, reason: "Blocked by user" };
         }
@@ -117,7 +120,11 @@ Follow these steps to create and test your first extension:
 Embedded apps can load extension files, pass inline factories through `DefaultResourceLoader`, or register standalone tools directly with `createAgentSession({ customTools })`:
 
 ```typescript
-import { createAgentSession, DefaultResourceLoader, defineTool } from "@bastani/atomic";
+import {
+  createAgentSession,
+  DefaultResourceLoader,
+  defineTool,
+} from "@bastani/atomic";
 import { Type } from "@bastani/atomic/typebox";
 
 const loader = new DefaultResourceLoader({

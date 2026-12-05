@@ -45,18 +45,13 @@ To set a single theme, add `"theme"` to `~/.atomic/agent/settings.json` (`%USERP
 }
 ```
 
-To follow your terminal's light or dark appearance automatically, set `"theme"` to `"LIGHT_THEME/DARK_THEME"` with one `/` and non-empty names on both sides (Atomic trims surrounding spaces). For example:
+To follow your terminal's light or dark appearance automatically, set `"theme"` to `"<light-theme>/<dark-theme>"` with one `/` and non-empty theme names on both sides (Atomic trims surrounding spaces). For example:
 
 ```json
 {
   "theme": "catppuccin-latte/catppuccin-mocha"
 }
 ```
-
-Replace the following when writing your own pair:
-
-- `LIGHT_THEME`: the theme name to use on light terminals, for example `catppuccin-latte`.
-- `DARK_THEME`: the theme name to use on dark terminals, for example `catppuccin-mocha`.
 
 Atomic chooses the light or dark side in this order:
 

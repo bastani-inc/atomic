@@ -45,7 +45,8 @@ Follow these steps to create, load, and verify a project skill:
     Create a directory named after your skill in your project (`.atomic/skills/release-check`) or your global folder (`~/.atomic/agent/skills/release-check`):
 
     ```bash
-    mkdir -p .atomic/skills/release-check/scripts .atomic/skills/release-check/references
+    mkdir -p .atomic/skills/release-check/scripts \
+      .atomic/skills/release-check/references
     ```
   </Step>
   <Step title="Write SKILL.md">
@@ -54,14 +55,18 @@ Follow these steps to create, load, and verify a project skill:
     ````markdown
     ---
     name: release-check
-    description: Validate release manifests with the team checker and report schema errors. Use when preparing a release or checking manifest files.
+    description: >-
+      Validate release manifests with the team checker and report schema
+      errors. Use when preparing a release or checking manifest files.
     ---
 
     # Release check
 
     ## One-time setup
 
-    If dependencies aren't installed yet, run `npm install` once inside this skill's directory (for example `cd .atomic/skills/release-check && npm install`).
+    If dependencies aren't installed yet, run `npm install` once inside this
+    skill's directory (for example
+    `cd .atomic/skills/release-check && npm install`).
 
     ## Usage
 
@@ -124,14 +129,18 @@ Save the following instructions as `brave-search/SKILL.md`:
 ````markdown
 ---
 name: brave-search
-description: Web search and content extraction using the Brave Search API. Use when searching documentation, facts, or web pages.
+description: >-
+  Web search and content extraction using the Brave Search API. Use when
+  searching documentation, facts, or web pages.
 ---
 
 # Brave Search
 
 ## One-time setup
 
-Install dependencies once from the skill folder (for example `cd ~/.atomic/agent/skills/brave-search && npm install`), and set `BRAVE_API_KEY` in your environment.
+Install dependencies once from the skill folder (for example
+`cd ~/.atomic/agent/skills/brave-search && npm install`), and set
+`BRAVE_API_KEY` in your environment.
 
 ## Search
 

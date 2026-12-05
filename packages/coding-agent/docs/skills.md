@@ -214,7 +214,7 @@ In a [trusted project](/security#project-trust), save the following example as `
 ```markdown
 ---
 name: review-guide
-description: Check installation instructions for Linux and Windows without editing.
+description: Check Linux and Windows installation instructions without editing.
 ---
 
 Take the path to the installation guide as input. Ask if no path was given.
@@ -278,7 +278,7 @@ Some bundled skills require external CLIs or permissions. The following table li
 | `qlty` | Install the `qlty` CLI separately (`curl https://qlty.sh \| sh` on macOS or Linux, or `powershell -c "iwr https://qlty.sh \| iex"` on Windows) and keep `~/.qlty/bin` on `PATH`. Run `qlty init` per repository. `qlty metrics` and `qlty smells` run offline; `qlty check` and `qlty fmt` need network access on first use to download plugins. |
 | `liteparse` | Requires Node.js 18 or later and `@llamaindex/liteparse` (`npm i -g @llamaindex/liteparse`), plus LibreOffice for Office files, ImageMagick for images, and `uv` for local search helpers. |
 | `agent-browser`, `agent-desktop`, `herdr`, `tmux` | See [Computer use](/computer-use) for install commands, readiness checks, coverage limits, and safety rules. `agent-desktop` leaves OS accessibility permissions to you (`agent-desktop permissions --guide` on macOS). `herdr` runs only inside a Herdr-managed pane (`HERDR_ENV=1`) when requested. |
-| `feedback` | Run `/skill:feedback SUMMARY` (replacing `SUMMARY` with a short description of the issue or idea) to draft a bug report (runs a debugger pass) or enhancement (no subagent) and review the privacy-scrubbed Markdown before posting through your authenticated `gh` CLI login. Redaction strips recognized tokens, keys, emails, and home paths, though custom secrets or business details can remain and content already sent to your model provider can't be undone. |
+| `feedback` | Run `/skill:feedback <summary>` to draft a bug report (runs a debugger pass) or enhancement (no subagent) and review the privacy-scrubbed Markdown before posting through your authenticated `gh` CLI login. Redaction strips recognized tokens, keys, emails, and home paths, though custom secrets or business details can remain and content already sent to your model provider can't be undone. |
 | `skill-creator` | Evaluates skill trigger descriptions in isolated non-interactive `atomic -p` runs (pass `--model provider/id` to test a specific model) and generates a browser review viewer. On Windows, configure an API key or non-interactive credential because evaluation runs can't accept interactive sign-in prompts. |
 
 ## Skill commands

@@ -60,10 +60,10 @@ argument-hint: "<PR-URL>"
 Autocomplete renders each command's `argument-hint` ahead of its description:
 
 ```text
-→ pr   <PR-URL>       Review PRs from URLs with structured issue and code analysis
-  is   <ISSUE-URL>    Analyze GitHub issues (bugs or feature requests)
+→ pr   <PR-URL>     Review PRs from URLs with structured issue and code analysis
+  is   <ISSUE-URL>  Analyze GitHub issues (bugs or feature requests)
   wr   [instructions] Finish the current task end-to-end
-  cl                  Audit changelog entries before release
+  cl                Audit changelog entries before release
 ```
 
 <Warning>
@@ -116,7 +116,7 @@ Running `/component Button "onClick handler" "disabled support"` replaces `$1` w
 
 To pass an empty positional argument without shifting later positions, use `""` or `''`. For `Review $2. Focus: ${1:-correctness}.`, running `/review "" src/index.ts` expands to `Review src/index.ts. Focus: correctness.`
 
-### Quote and split arguments
+### Quote and split arguments {#quoting-and-splitting-rules}
 
 Atomic tokenizes template arguments with the following rules:
 

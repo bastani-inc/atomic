@@ -73,13 +73,14 @@ Save each subagent definition as a Markdown file inside `agents/`, for example `
 ```markdown
 ---
 name: reviewer
-description: Review a diff for correctness and security regressions without editing files
+description: Review a diff for correctness and security bugs without editing
 model: anthropic/claude-sonnet-5-5:high
 fallbackModels: openai/gpt-6-sol:medium, anthropic/claude-haiku-5-5:low
 tools: read, search, bash, mcp:acme-search
 ---
 
-Review the change you are given without editing files. Cite each issue with file:line evidence and stop after the diff and its call paths are covered.
+Review the change you are given without editing files. Cite each issue with
+file:line evidence and stop after the diff and its call paths are covered.
 ```
 
 The following table summarizes how package subagents are named, launched, and overridden:
@@ -211,12 +212,15 @@ Declare dependencies carefully so Atomic installs runtime packages cleanly witho
 ```json
 {
   "dependencies": {
-    "my-team-extensions": "^1.0.1"
+    "acme-team-extensions": "^1.0.1"
   },
-  "bundledDependencies": ["my-team-extensions"],
+  "bundledDependencies": ["acme-team-extensions"],
   "atomic": {
-    "extensions": ["extensions", "node_modules/my-team-extensions/extensions"],
-    "skills": ["skills", "node_modules/my-team-extensions/skills"]
+    "extensions": [
+      "extensions",
+      "node_modules/acme-team-extensions/extensions"
+    ],
+    "skills": ["skills", "node_modules/acme-team-extensions/skills"]
   }
 }
 ```

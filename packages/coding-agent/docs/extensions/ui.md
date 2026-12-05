@@ -142,7 +142,8 @@ const picker = ctx.ui.hostSessionPicker?.({
 picker?.update(updatedRows);
 picker?.error("Could not refresh list");
 
-const selectedPath = await picker?.result; // Selected path or undefined on cancel
+// Selected path or undefined on cancel
+const selectedPath = await picker?.result;
 ```
 
 Each `HostSessionPickerRow` accepts standard session metadata (`path`, `id`, `cwd`, `createdAt`, `modifiedAt`, `messageCount`, `firstMessage`, optional `summary`, `allMessagesText`, and `name`) plus optional synthetic display fields (`title`, `detail`, `messageColor`: `"success" | "warning" | "accent" | "error"`, and `canDelete`).
@@ -208,7 +209,7 @@ ctx.ui.setTitle("atomic - my-project");
 // Request a TUI repaint after async extension state changes
 ctx.ui.requestRender();
 
-// Read built-in footer data (Git branch, extension statuses, available providers)
+// Read built-in footer data (Git branch, extension statuses, providers)
 const footerData = ctx.ui.getFooterDataProvider();
 ```
 
@@ -221,11 +222,15 @@ import { Text } from "@bastani/atomic-tui";
 
 // Plain string lines above (default) or below the editor
 ctx.ui.setWidget("my-widget", ["Line 1", "Line 2"]);
-ctx.ui.setWidget("my-widget", ["Line 1", "Line 2"], { placement: "belowEditor" });
+ctx.ui.setWidget("my-widget", ["Line 1", "Line 2"], {
+  placement: "belowEditor",
+});
 
-// Component factory (supported in default interactive CLI and embedded TUI; throws in standalone headless RPC)
+// Component factory (default interactive CLI and embedded TUI; throws in
+// standalone headless RPC)
 ctx.ui.setWidget("my-widget", (_tui, theme) => ({
-  render: (width) => new Text(theme.fg("accent", "Custom widget"), 0, 0).render(width),
+  render: (width) =>
+    new Text(theme.fg("accent", "Custom widget"), 0, 0).render(width),
   invalidate() {},
   dispose() {
     // Optional cleanup hook run when the widget is cleared or replaced
@@ -242,7 +247,10 @@ For taller content, opt into a host-managed scroll viewport (`ScrollableWidgetCo
 ctx.ui.setWidget(
   "my-scrollable",
   (_tui, _theme) => myScrollableComponent,
-  { placement: "aboveEditor", scroll: { maxHeight: 12, maxHeightFraction: 0.35 } },
+  {
+    placement: "aboveEditor",
+    scroll: { maxHeight: 12, maxHeightFraction: 0.35 },
+  },
 );
 
 const unsubscribeRelease = ctx.ui.onWidgetRelease?.("my-scrollable", () => {
@@ -277,7 +285,8 @@ const stopObserving = ctx.ui.onHostCustomUiStateChange?.((nextState) => {
   }
 });
 
-// Read active chat render preferences (see UI API compatibility matrix for worker defaults)
+// Read active chat render preferences
+// (see UI API compatibility matrix for worker defaults)
 const renderSettings = ctx.ui.getChatRenderSettings();
 ```
 
@@ -287,7 +296,7 @@ const renderSettings = ctx.ui.getChatRenderSettings();
 The following APIs require direct access to the terminal UI process and **work only in embedded in-process TUI sessions** created with the SDK. In default interactive CLI mode, working-indicator, hidden-thinking, and theme calls are silent no-ops or stubs, while header, footer, editor-read, and raw terminal input calls emit a warning and skip.
 </Note>
 
-#### Busy indicator, status message, and collapsed thinking label
+#### Busy indicator, status message, and collapsed thinking label {#working-indicator-and-collapsed-thinking-label}
 
 Customize the streaming working row, animation frames, and collapsed thinking placeholder as follows:
 
@@ -295,10 +304,12 @@ Customize the streaming working row, animation frames, and collapsed thinking pl
 // Customize the loading text shown from prompt submission through the turn
 ctx.ui.setWorkingMessage("Thinking deeply...");
 ctx.ui.setWorkingMessage();      // Restore default
-ctx.ui.setWorkingVisible(false); // Hide working row (compaction indicator stays visible)
+// Hide working row (compaction indicator stays visible)
+ctx.ui.setWorkingVisible(false);
 ctx.ui.setWorkingVisible(true);
 
-// Customize the animated working indicator (default pulses Atomic's ∀ spinner across 6 brightness tones)
+// Customize the animated working indicator
+// (default pulses Atomic's ∀ spinner across 6 brightness tones)
 ctx.ui.setWorkingIndicator({ frames: [ctx.ui.theme.fg("accent", "●")] });
 ctx.ui.setWorkingIndicator({
   frames: [
@@ -324,8 +335,10 @@ ctx.ui.setHiddenThinkingLabel();            // Restore default
 Replace the startup header or footer, read editor text synchronously, intercept raw keys, or switch tool expansion as follows:
 
 ```typescript
-// Replace startup header or footer (factories may return an optional dispose() cleanup hook)
-ctx.ui.setHeader((_tui, theme) => new Text(theme.fg("accent", "Custom header"), 0, 0));
+// Replace startup header or footer (factories may return a dispose() hook)
+ctx.ui.setHeader(
+  (_tui, theme) => new Text(theme.fg("accent", "Custom header"), 0, 0),
+);
 ctx.ui.setHeader(undefined); // Restore built-in header
 
 ctx.ui.setFooter((_tui, theme, footerData) => ({
@@ -359,7 +372,8 @@ ctx.ui.setToolsExpanded(wasExpanded);
 Inspect available themes or switch the active theme programmatically:
 
 ```typescript
-const themes = ctx.ui.getAllThemes(); // [{ name: "dark", path: "/..." | undefined }, ...]
+// [{ name: "dark", path: "/..." | undefined }, ...]
+const themes = ctx.ui.getAllThemes();
 const lightTheme = ctx.ui.getTheme("light");
 const result = ctx.ui.setTheme("light");
 if (!result.success) {
@@ -397,11 +411,20 @@ atomic.on("session_start", (_event, ctx) => {
     },
 
     applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
-      return current.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
+      return current.applyCompletion(
+        lines,
+        cursorLine,
+        cursorCol,
+        item,
+        prefix,
+      );
     },
 
     shouldTriggerFileCompletion(lines, cursorLine, cursorCol) {
-      return current.shouldTriggerFileCompletion?.(lines, cursorLine, cursorCol) ?? true;
+      return (
+        current.shouldTriggerFileCompletion?.(lines, cursorLine, cursorCol) ??
+        true
+      );
     },
   }));
 });
@@ -438,9 +461,11 @@ class ConfirmPrompt implements Component {
   }
 }
 
-const result = await ctx.ui.custom<boolean>(async (_tui, _theme, _keybindings, done) => {
-  return new ConfirmPrompt(done);
-});
+const result = await ctx.ui.custom<boolean>(
+  async (_tui, _theme, _keybindings, done) => {
+    return new ConfirmPrompt(done);
+  },
+);
 ```
 
 The factory receives four arguments:
@@ -519,9 +544,10 @@ Keep these constraints in mind when reserving transcript rows:
 import { OVERLAY_ACTIVE_ROW_MARKER } from "@bastani/atomic";
 
 render(width: number): string[] {
-  return this.items.map((item, index) =>
-    index === this.selected ? `${this.row(item, width)}${OVERLAY_ACTIVE_ROW_MARKER}` : this.row(item, width),
-  );
+  return this.items.map((item, index) => {
+    const row = this.row(item, width);
+    return index === this.selected ? `${row}${OVERLAY_ACTIVE_ROW_MARKER}` : row;
+  });
 }
 ```
 

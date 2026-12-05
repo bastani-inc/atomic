@@ -39,7 +39,9 @@ The description determines when the model decides to load the skill. Name concre
 
 ```yaml
 # Good: specific capabilities and clear trigger
-description: Extracts text and tables from PDF files, fills PDF forms, and merges multiple PDFs. Use when working with PDF documents.
+description: >-
+  Extracts text and tables from PDF files, fills PDF forms, and merges
+  multiple PDFs. Use when working with PDF documents.
 
 # Poor: too vague to trigger reliably
 description: Helps with PDFs.

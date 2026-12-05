@@ -46,7 +46,11 @@ import { join } from "node:path";
 
 export default function (atomic: ExtensionAPI) {
   atomic.on("session_start", (_event, ctx) => {
-    const projectConfigPath = join(ctx.cwd, CONFIG_DIR_NAME, "my-extension.json");
+    const projectConfigPath = join(
+      ctx.cwd,
+      CONFIG_DIR_NAME,
+      "my-extension.json",
+    );
     // ...
   });
 }
@@ -60,7 +64,10 @@ Checks whether project-local trust is active for the current session, including 
 atomic.registerCommand("project-status", {
   description: "Show trust state",
   handler: async (_args, ctx) => {
-    ctx.ui.notify(ctx.isProjectTrusted() ? "Project is trusted" : "Project is not trusted", "info");
+    const message = ctx.isProjectTrusted()
+      ? "Project is trusted"
+      : "Project is not trusted";
+    ctx.ui.notify(message, "info");
   },
 });
 ```
@@ -111,13 +118,21 @@ Always prefer `ctx.modelRegistry.complete()`, `streamSimple()`, `stream()`, `cla
 const model = ctx.modelRegistry.find("github-copilot", "gpt-5.5");
 if (!model) throw new Error("Model not found");
 
-const response = await ctx.modelRegistry.complete(model, { messages }, { signal: ctx.signal });
+const response = await ctx.modelRegistry.complete(
+  model,
+  { messages },
+  { signal: ctx.signal },
+);
 ```
 
 For image generation (including OpenAI GPT Image 2.6 formats such as GIF and SVG, edit roles, and `imageGenerationErrorFromData()`), look up an image model with `getModelOfType("image", ...)` and call `generateImages()` (see [Image generation](/libraries/ai#image-generation) and [Providers reference](/providers/reference)):
 
 ```typescript
-const flare = ctx.modelRegistry.getModelOfType("image", "openai-images", "gpt-image-2.6-flare");
+const flare = ctx.modelRegistry.getModelOfType(
+  "image",
+  "openai-images",
+  "gpt-image-2.6-flare",
+);
 if (!flare) throw new Error("gpt-image-2.6-flare is unavailable");
 
 const logo = await ctx.modelRegistry.generateImages(
@@ -136,10 +151,10 @@ For SDK-side runtime credential overrides (`modelRuntime.setRuntimeApiKey()`), s
 import type { ExtensionScopedModels, ScopedModel } from "@bastani/atomic";
 
 function formatScope(scope: ExtensionScopedModels): string[] {
-  return scope.map(
-    ({ model, thinkingLevel }: ScopedModel) =>
-      `${model.provider}/${model.id}${thinkingLevel ? `:${thinkingLevel}` : ""}`,
-  );
+  return scope.map(({ model, thinkingLevel }: ScopedModel) => {
+    const suffix = thinkingLevel ? `:${thinkingLevel}` : "";
+    return `${model.provider}/${model.id}${suffix}`;
+  });
 }
 ```
 
@@ -178,9 +193,10 @@ import { Text } from "@bastani/atomic-tui";
 atomic.registerCommand("monitor", {
   description: "Keep a monitor open until the session ends",
   handler: async (_args, ctx) => {
-    await ctx.ui.custom(() => new Text("Monitoring; reload or quit to close."), {
-      signal: ctx.sessionSignal,
-    });
+    await ctx.ui.custom(
+      () => new Text("Monitoring; reload or quit to close."),
+      { signal: ctx.sessionSignal },
+    );
   },
 });
 ```
@@ -228,7 +244,11 @@ Accepted options are `query` (passed to the boundary message and compactor), `co
 ctx.compact({
   query: "keep active migration details",
   onComplete: (result) => {
-    ctx.ui.notify(`Context ${result.form}: ${result.stats.tokensBefore} to ${result.stats.tokensAfter} tokens`, "info");
+    const { tokensBefore, tokensAfter } = result.stats;
+    ctx.ui.notify(
+      `Context ${result.form}: ${tokensBefore} to ${tokensAfter} tokens`,
+      "info",
+    );
   },
   onError: (error) => {
     ctx.ui.notify(`Compaction failed: ${error.message}`, "error");
@@ -365,7 +385,10 @@ atomic.registerCommand("switch", {
   handler: async (_args, ctx) => {
     const sessions = await SessionManager.list(ctx.cwd);
     if (sessions.length === 0) return;
-    const choice = await ctx.ui.select("Pick session:", sessions.map((s) => s.id));
+    const choice = await ctx.ui.select(
+      "Pick session:",
+      sessions.map((s) => s.id),
+    );
     if (choice) {
       await ctx.switchSession(choice, {
         withSession: async (nextCtx) => {
@@ -505,9 +528,11 @@ Registers a TUI renderer for durable custom entries created by `atomic.appendEnt
 ```typescript
 import { Text } from "@bastani/atomic-tui";
 
-atomic.registerEntryRenderer("status-card", (entry, { expanded }, theme) =>
-  new Text(theme.fg("accent", `${expanded ? "Details" : "Status"}: ${JSON.stringify(entry.data)}`), 0, 0),
-);
+atomic.registerEntryRenderer("status-card", (entry, { expanded }, theme) => {
+  const label = expanded ? "Details" : "Status";
+  const text = `${label}: ${JSON.stringify(entry.data)}`;
+  return new Text(theme.fg("accent", text), 0, 0);
+});
 ```
 
 ### atomic.setSessionName(name) / atomic.getSessionName()
@@ -529,9 +554,13 @@ import type { AutocompleteItem } from "@bastani/atomic-tui";
 
 atomic.registerCommand("deploy", {
   description: "Deploy to an environment",
-  getArgumentCompletions: async (prefix: string): Promise<AutocompleteItem[] | null> => {
+  getArgumentCompletions: async (
+    prefix: string,
+  ): Promise<AutocompleteItem[] | null> => {
     const envs = ["dev", "staging", "prod"];
-    const items = envs.filter((e) => e.startsWith(prefix)).map((e) => ({ value: e, label: e }));
+    const items = envs
+      .filter((e) => e.startsWith(prefix))
+      .map((e) => ({ value: e, label: e }));
     return items.length > 0 ? items : null;
   },
   handler: async (args, ctx) => {
@@ -677,7 +706,9 @@ export default function (atomic: ExtensionAPI) {
     },
     async stop(id) {
       items = items.map((item) =>
-        item.id === id ? { ...item, state: "stopped", endedAt: Date.now() } : item,
+        item.id === id
+          ? { ...item, state: "stopped", endedAt: Date.now() }
+          : item,
       );
       changed();
       return { ok: true };
@@ -833,7 +864,8 @@ await atomic.registerProvider("corporate-ai", {
       return { refresh: code, access: code, expires: Date.now() + 3600000 };
     },
     async refreshToken(credentials, signal) {
-      // Throw OAuthRefreshRejectedError on permanent rejection (for example invalid_grant)
+      // Throw OAuthRefreshRejectedError on permanent rejection
+      // (for example invalid_grant)
       return refreshCorporateToken(credentials.refresh, { signal });
     },
     getApiKey(credentials) {

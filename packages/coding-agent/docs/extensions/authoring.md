@@ -27,8 +27,9 @@ export default function (atomic: ExtensionAPI) {
   atomic.on("session_start", async (_event, ctx) => {
     const ok = await ctx.ui.confirm("Ready?", "Enable extension checks?");
     if (ok) ctx.ui.notify("Enabled!", "info");
-    ctx.ui.setStatus("my-ext", "Active");             // Footer status
-    ctx.ui.setWidget("my-ext", ["Line 1", "Line 2"]); // Widget above editor (default)
+    ctx.ui.setStatus("my-ext", "Active"); // Footer status
+    // Widget above editor (default)
+    ctx.ui.setWidget("my-ext", ["Line 1", "Line 2"]);
   });
 
   // Register tools, commands, shortcuts, and flags
@@ -185,7 +186,10 @@ export default function (atomic: ExtensionAPI) {
 Import `sessionScopedExtensionState` from `@bastani/atomic` when an extension must keep a live object across `/reload`—such as a registry, abort controller, connection pool, or handle that can't be rebuilt from the transcript:
 
 ```typescript
-import { sessionScopedExtensionState, type ExtensionAPI } from "@bastani/atomic";
+import {
+  sessionScopedExtensionState,
+  type ExtensionAPI,
+} from "@bastani/atomic";
 
 interface CounterState {
   count: number;
@@ -254,9 +258,11 @@ const myTool = defineTool({
   description: "What this tool does (shown to the model)",
   promptSnippet: "List or add items in the project todo list",
   promptGuidelines: [
-    "Use my_tool for todo planning instead of direct file edits when asked for a task list.",
+    "Use my_tool for todo planning instead of direct file edits when asked " +
+      "for a task list.",
   ],
-  maxResultSizeChars: 40_000, // Per-tool cap for persisted model-visible output (Infinity opts out)
+  // Per-tool cap for persisted model-visible output (Infinity opts out)
+  maxResultSizeChars: 40_000,
   parameters: Type.Object({
     action: StringEnum(["list", "add"] as const),
     text: Type.Optional(Type.String()),
@@ -360,10 +366,16 @@ atomic.registerTool({
   name: "apply_migration",
   label: "Apply Migration",
   description: "Apply one database migration",
-  parameters: Type.Object({ name: Type.String(), dryRun: Type.Optional(Type.Boolean()) }),
+  parameters: Type.Object({
+    name: Type.String(),
+    dryRun: Type.Optional(Type.Boolean()),
+  }),
   concurrency: (args) => (args.dryRun === true ? "shared" : "exclusive"),
   async execute(_toolCallId, params) {
-    return { content: [{ type: "text", text: `Applied ${params.name}` }], details: {} };
+    return {
+      content: [{ type: "text", text: `Applied ${params.name}` }],
+      details: {},
+    };
   },
 });
 ```
@@ -392,8 +404,9 @@ async execute() {
   let result = truncation.content;
   if (truncation.truncated) {
     const tempFile = writeTempFile(output);
-    result += `\n\n[Output truncated: ${truncation.outputLines} of ${truncation.totalLines} lines`;
-    result += ` (${formatSize(truncation.outputBytes)} of ${formatSize(truncation.totalBytes)}).`;
+    const { outputLines, totalLines, outputBytes, totalBytes } = truncation;
+    result += `\n\n[Output truncated: ${outputLines} of ${totalLines} lines`;
+    result += ` (${formatSize(outputBytes)} of ${formatSize(totalBytes)}).`;
     result += ` Full output saved to: ${tempFile}]`;
   }
 
@@ -642,7 +655,8 @@ Implement `renderCall` to customize the tool call header:
 import { Text } from "@bastani/atomic-tui";
 
 renderCall(args, theme, context) {
-  const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
+  const text =
+    (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
   let content = theme.fg("toolTitle", theme.bold("my_tool "));
   content += theme.fg("muted", args.action);
   if (args.text) {
