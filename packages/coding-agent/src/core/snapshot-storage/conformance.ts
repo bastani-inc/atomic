@@ -82,7 +82,7 @@ export function registerSnapshotObjectStoreConformance(
 		}, CONFORMANCE_TEST_TIMEOUT_MS);
 
 		runner.it(
-			"ConditionalCreateIdempotent: concurrent putIfAbsent creates once and rejects mismatched content",
+			"concurrent putIfAbsent creates once and rejects mismatched content",
 			async () => {
 				const payload = new TextEncoder().encode(`conditional-create-${randomUUID()}`);
 				const hash = sha256Bytes(payload);
@@ -122,7 +122,7 @@ export function registerSnapshotObjectStoreConformance(
 		);
 
 		runner.it(
-			"ChecksumVerifiedOnRead: head, full get, getToFile, and cached range reads verify SHA-256",
+			"head, full get, getToFile, and cached range reads verify SHA-256",
 			async () => {
 				const payload = new Uint8Array(4096);
 				for (let i = 0; i < payload.length; i++) payload[i] = (i * 17 + 3) & 0xff;
@@ -246,7 +246,7 @@ export function registerSnapshotObjectStoreConformance(
 		);
 
 		runner.it(
-			"SingleWriterChain: compareAndSwapHead allows exactly one winner and refuses stale writers with chain-conflict",
+			"compareAndSwapHead allows exactly one winner and refuses stale writers with chain-conflict",
 			async () => {
 				const chainId = `chain-${randomUUID().slice(0, 8)}`;
 				const mk = (generation: number, writerId: string, snapshotId: string): SnapshotChainHead => ({
@@ -298,7 +298,7 @@ export function registerSnapshotObjectStoreConformance(
 		);
 
 		runner.it(
-			"TenantIsolation: rejects prefix traversal, absolute paths, backslashes, and NUL bytes",
+			"keeps keys inside the tenant prefix: rejects prefix traversal, absolute paths, backslashes, and NUL bytes",
 			async () => {
 				for (const bad of ["../escape", "a/../b", "/leading-slash", "back\\slash", "nul\0byte", ""]) {
 					await assert.rejects(
@@ -312,7 +312,7 @@ export function registerSnapshotObjectStoreConformance(
 		);
 
 		runner.it(
-			"SavedImpliesDurable & LiveRefsNeverCollected: publishSnapshot, touch-token precondition, and GC sweep",
+			"a saved snapshot is durable and its objects are never collected: publishSnapshot, touch-token precondition, and GC sweep",
 			async () => {
 				const liveBytes = new TextEncoder().encode(`gc-live-${randomUUID()}`);
 				const liveHash = sha256Bytes(liveBytes);

@@ -4,7 +4,7 @@
 # For each method, make a fresh detached worktree of the same commit (like a restore), copy the
 # ignored dependency directories in with that method, then run the blueprint maintenance on top.
 set -u
-P=$1; RP=${RP:-/fast/tmp/resume-perf}; HN=$RP/harness; R=$RP/runs/$P
+P=$1; RP=${RP:-/tmp/resume-perf}; HN=$RP/harness; R=$RP/runs/$P
 SRC=$(cat $R/cold-worktrees.txt | head -1)
 H=$R/homeB S=$R/stores-B; source $HN/env.sh
 STORE=$(git -C $SRC rev-parse --git-common-dir)

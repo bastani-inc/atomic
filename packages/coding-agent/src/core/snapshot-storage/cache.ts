@@ -3,7 +3,7 @@
  *
  * Modeled on kopia's content cache:
  * - Every cached file enters the cache ONLY after a full download to a temporary file,
- *   full SHA-256 verification, fsync, and atomic rename (`ChecksumVerifiedOnRead`).
+ *   full SHA-256 verification, fsync, and atomic rename, so every read is checksum-verified.
  * - Range reads on content-addressed objects are served strictly from verified cached bytes.
  * - Corrupt local cache entries are evicted automatically and re-fetched from the origin store.
  * - LRU eviction keeps total cache bytes bounded by `cacheMaxBytes`.

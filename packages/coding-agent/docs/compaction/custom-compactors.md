@@ -12,6 +12,13 @@ Your full conversation still stays verbatim in session history, and the boundary
 A remote compactor receives your active in-context conversation and uses its own provider credentials. Enable a remote compactor only when your policy allows sending session content to that endpoint.
 </Warning>
 
+## Before you begin
+
+To enable a remote compactor, make sure you have:
+
+- Atomic installed and signed in to a chat model provider (see [Quickstart](/quickstart)).
+- An API key for Morph (`MORPH_API_KEY`) or credentials and a base URL for your own HTTP compactor endpoint.
+
 ## Enable built-in Morph
 
 <Steps>
@@ -19,10 +26,12 @@ A remote compactor receives your active in-context conversation and uses its own
     Run `/login morph` inside Atomic, or export `MORPH_API_KEY` in your shell:
 
     ```bash
-    export MORPH_API_KEY="API_KEY"
+    export MORPH_API_KEY="MORPH_KEY"
     ```
 
-    Replace `API_KEY` with your Morph API key.
+    Replace the following:
+
+    - `MORPH_KEY`: your Morph API key.
   </Step>
   <Step title="Select the compaction model">
     Open `/settings`, select **Compaction model**, and pick `morph/morph-compactor`. The change applies immediately with no `/reload` or restart.
@@ -54,6 +63,8 @@ You can also set `compactionModel` directly in `~/.atomic/agent/settings.json` o
   "compactionModel": "morph/morph-compactor"
 }
 ```
+
+These rules govern `compactionModel`:
 
 - `"auto"` (lowercase) or `""` selects [memory compaction](/compaction/memory-compaction).
 - Registered compactor IDs match `provider/model` **case-sensitively** (leading and trailing whitespace is trimmed).
@@ -96,9 +107,9 @@ Add a custom provider entry with `"type": "compactor"` in `~/.atomic/agent/model
 ```json
 {
   "providers": {
-    "my-compactor": {
+    "custom-compactor": {
       "baseUrl": "https://compact.example.com/v1",
-      "apiKey": "$MY_COMPACTOR_API_KEY",
+      "apiKey": "$COMPACTOR_API_KEY",
       "headers": {
         "X-Team": "platform"
       },
@@ -121,7 +132,10 @@ Add a custom provider entry with `"type": "compactor"` in `~/.atomic/agent/model
 }
 ```
 
-Replace `https://compact.example.com/v1` with your compactor's base URL and set `MY_COMPACTOR_API_KEY` in your shell environment.
+Replace the following:
+
+- `https://compact.example.com/v1`: your compactor endpoint's base URL.
+- `COMPACTOR_API_KEY`: the environment variable holding your compactor API key.
 
 The following fields control custom compactor requests:
 
@@ -131,7 +145,7 @@ The following fields control custom compactor requests:
 - **`endpointPath`:** Appends to `baseUrl` (default `"/compact"`). Set `"endpointPath": ""` to `POST` directly to `baseUrl`.
 - **`timeoutMs`:** Overrides the default 120-second request timeout.
 - **`maxTokens`:** Optional estimated-token limit on the response (no default; longer output falls back to memory compaction).
-- **`headers`:** Supports `$ENV`, `${ENV}`, and `!command` for custom auth headers (such as `"X-API-Key": "$MY_KEY"`). Atomic redacts sensitive auth headers from errors and compacted output automatically.
+- **`headers`:** Supports `$ENV`, `${ENV}`, and `!command` for custom auth headers (such as `"X-API-Key": "$COMPACTOR_API_KEY"`). Atomic redacts sensitive auth headers from errors and compacted output automatically.
 
 For the exact HTTP payload, header rules, token estimator, and response shape, see [Compactor request contract](/compaction/reference#compactor-request-contract).
 
@@ -141,23 +155,26 @@ Every compactor failure falls back automatically to **Automatic** ([memory compa
 
 ```text
 Compaction starts
-  ├─ Cancelled by user or extension                                    -> Cancelled (context unchanged)
-  ├─ Extension supplies replacement text                               -> Context compacted (extension)
-  ├─ Compaction model is "" / "auto"                                   -> Memory compaction (Context cleared)
-  ├─ Compaction model is unknown / chat / classifier                   -> Automatic fallback (Context cleared)
-  └─ Compaction model is a registered compactor
-       ├─ success (within maxTokens, if you set one)                   -> Context compacted (compactor)
-       └─ missing auth / HTTP or network error / timeout / Esc /
-          malformed or empty output / longer than a maxTokens you set  -> Automatic fallback (Context cleared)
+  ├─ Cancelled by user or extension        -> Cancelled (context unchanged)
+  ├─ Extension supplies replacement text   -> Context compacted (extension)
+  ├─ Compaction model is "" or "auto"      -> Memory compaction (cleared)
+  ├─ Unknown, chat, or classifier model    -> Automatic fallback (cleared)
+  └─ Registered compactor model
+       ├─ Success (within maxTokens)       -> Context compacted (compactor)
+       └─ Missing auth, HTTP/network error,
+          timeout, Esc, empty/malformed
+          output, or exceeds maxTokens     -> Automatic fallback (cleared)
 ```
 
-Atomic prints a one-line notice (`Compaction model not used (REASON); context cleared instead`) without exposing your API key or sensitive headers. Pressing `Esc` while a compactor request is running also falls back to memory compaction with reason `request aborted`. Taking over with `/compact`, closing the session, or an extension cancelling compaction stops compaction completely.
+Atomic prints a one-line notice (`Compaction model not used (<reason>); context cleared instead`) without exposing your API key or sensitive headers. Pressing `Esc` while a compactor request is running also falls back to memory compaction with reason `request aborted`. Taking over with `/compact`, closing the session, or an extension cancelling compaction stops compaction completely.
 
 ## Troubleshoot network and DNS errors
 
 When Atomic can't reach a compactor server, the fallback notice names the connection failure while switching to memory compaction so you can keep working.
 
 <Accordion title="Host name cannot be resolved (ENOTFOUND)">
+Atomic prints:
+
 ```text
 Compaction model not used (morph/morph-compactor failed: fetch failed: getaddrinfo ENOTFOUND api.morphllm.com); context cleared instead
 ```

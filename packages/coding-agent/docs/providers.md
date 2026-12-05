@@ -8,19 +8,24 @@ Use this guide to sign in to subscription providers, save API keys, configure cl
 
 For a quick first-time walkthrough, see [Authenticate a provider](/getting-started/authentication). For daily model switching, scopes, and fallbacks, see [Choose a model](/models/choose-a-model). For credential precedence, stop reasons, and GitHub Copilot error classes, see [Provider reference](/providers/reference).
 
+## Before you begin
+
+- Install Atomic (see [Installation](/getting-started/installation)).
+- Have an active subscription account, API key, or cloud identity ready for the provider you want to connect.
+
 ## Subscriptions
 
 Connect an existing subscription or account with `/login` inside Atomic, or with `atomic auth login` from your shell.
 
 <Steps>
   <Step title="Start sign-in">
-    Run `/login` in an interactive session, choose **Use a subscription** (or **Use an account** for non-subscription OAuth such as OpenRouter), and select a provider. To jump straight to a provider, run `/login PROVIDER` (for example `/login openrouter` or `/login kimi-coding`).
+    Run `/login` in an interactive session, choose **Use a subscription** (or **Use an account** for non-subscription OAuth such as OpenRouter), and select a provider. To jump straight to a provider, run `/login <provider>` (for example `/login openrouter` or `/login kimi-coding`).
   </Step>
   <Step title="Complete browser or device-code sign-in">
-    Follow the browser redirect or enter the displayed device code. Over SSH or on a remote host where a browser can't reach localhost, paste the final redirect URL or authorization code into Atomic, or run `atomic auth login PROVIDER --no-browser` from your shell.
+    Follow the browser redirect or enter the displayed device code. Over SSH or on a remote host where a browser can't reach localhost, paste the final redirect URL or authorization code into Atomic, or run `atomic auth login <provider> --no-browser` from your shell.
   </Step>
   <Step title="Confirm your session is ready">
-    Run `/model` to select a model from that provider, or run `atomic auth check --provider PROVIDER` from your terminal to confirm it prints `ready`.
+    Run `/model` to select a model from that provider, or run `atomic auth check --provider <provider>` from your terminal to confirm that it prints `ready`.
   </Step>
 </Steps>
 
@@ -39,16 +44,16 @@ OpenRouter, Atomic's preferred partner, appears first in `/login`, `/logout`, an
 
 After you sign in, run `/usage` to see how much of each subscription you've used. See [Check subscription usage](/guides/subscription-usage).
 
-To sign in from the shell without starting a session, run `atomic auth login PROVIDER`. Pass `--no-browser` for a device-code or non-browser flow (such as over SSH), or `--api-key` to store an API key without echoing it. See [Credential commands](/reference/cli#credential-commands).
+To sign in from the shell without starting a session, run `atomic auth login <provider>`. Pass `--no-browser` for a device-code or non-browser flow (such as over SSH), or `--api-key` to store an API key without echoing it. See [Credential commands](/reference/cli#credential-commands).
 
 Sign-in flows and sign-out follow these rules:
 
 - **Browser callback sign-in (OpenRouter, Claude, OpenAI, ChatGPT Codex, and compatible extension providers):** Opens a browser sign-in page and listens on a local callback port. On remote or headless machines where the browser can't reach localhost, paste the final redirect URL or authorization code into the prompt instead.
 - **Device-code sign-in (Kimi Code, GitHub Copilot, Meta, xAI, OpenAI Codex's device-code option, and compatible extension providers):** Displays the verification URL and code without opening a browser automatically. Press **Enter** to open the URL and copy the code, or open the URL manually and enter the code.
 - **Cancellation and errors:** Pressing `Esc` or `Ctrl+C` cancels an in-progress sign-in quietly and leaves previously saved credentials and catalogs untouched. Provider denials, expired device codes, timeouts, network errors, and storage errors remain visible.
-- **Sign out:** Run `/logout [PROVIDER]` (or `atomic auth logout PROVIDER` from the shell) to remove stored credentials from `~/.atomic/agent/auth.json` and any legacy `~/.pi/agent/auth.json`. Atomic can't clear environment variables, CLI flags, or `models.json` keys; if one still authenticates the provider, the sign-out notice names it.
+- **Sign out:** Run `/logout [<provider>]` (or `atomic auth logout <provider>` from the shell) to remove stored credentials from `~/.atomic/agent/auth.json` and any legacy `~/.pi/agent/auth.json`. Atomic can't clear environment variables, CLI flags, or `models.json` keys; if one still authenticates the provider, the sign-out notice names it.
 
-Built-in and extension-provided OAuth work in interactive and non-interactive sessions. Sign-in finishes as soon as credentials are saved; catalog refresh runs separately in the background.
+Built-in and extension-provided OAuth work in interactive and non-interactive sessions. Sign-in finishes after credentials are saved; catalog refresh runs separately in the background.
 
 ### Token refresh
 
@@ -56,9 +61,9 @@ OAuth providers subtract a short expiry buffer (three to five minutes) when savi
 
 Concurrent sessions sharing `auth.json` (including subagents) coordinate token refresh under a shared lock held for up to **2 minutes** instead of rotating the same credential independently. Chat requests allow up to **15 seconds** for pre-request authentication preparation, while catalog refreshes wait up to **60 seconds**. If a refresh times out, the token exchange keeps running and saves its result when finished; retry the request instead of signing in again.
 
-When Atomic exits normally (interactive quit, `SIGTERM`, ending an `atomic -p` run, or finishing an `atomic auth` command), it waits up to **3 seconds** for an in-flight token exchange to save. If Atomic crashes or is force-stopped mid-refresh, run `/login PROVIDER` again.
+When Atomic exits normally (interactive quit, `SIGTERM`, ending an `atomic -p` run, or finishing an `atomic auth` command), it waits up to **3 seconds** for an in-flight token exchange to save. If Atomic crashes or is force-stopped mid-refresh, run `/login <provider>` again.
 
-Running sessions pick up `auth.json` updates made by another Atomic window, `atomic auth`, or another process's refresh without restarting. If a chat request fails with HTTP 401 or a revoked-token error before any response arrives, Atomic rereads credentials and retries once if the effective credential changed; otherwise it names the provider and asks you to run `/login PROVIDER`.
+Running sessions pick up `auth.json` updates made by another Atomic window, `atomic auth`, or another process's refresh without restarting. If a chat request fails with `HTTP 401` or a revoked-token error before any response arrives, Atomic rereads credentials and retries once if the effective credential changed; otherwise it names the provider and prompts you to run `/login <provider>`.
 
 ### OpenAI API or ChatGPT sign-in
 
@@ -114,7 +119,7 @@ Keep these request and billing rules in mind:
 
 Anthropic subscription authentication works with Claude Pro/Max accounts. Third-party usage draws from [extra usage](https://claude.ai/settings/usage) and bills per token rather than against Claude plan limits.
 
-Run `/login anthropic` and choose **Use a subscription**. **Browser login (default)** uses a local callback on port `53692` (falling back to a free port) and accepts a pasted redirect URL. Choose **Copy code login (headless)** when your browser runs on another machine, then paste the displayed `code#state` value into Atomic.
+Run `/login anthropic` and choose **Use a subscription**. **Browser login (default)** uses a local callback on port `53692` (falling back to a free port) and accepts a pasted redirect URL. When your browser runs on another machine, choose **Copy code login (headless)**, then paste the displayed `code#state` value into Atomic.
 
 When configuring Anthropic with environment variables instead of `/login`, Atomic checks credentials in the following order (empty variables count as unset; avoid setting both `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_API_KEY` accidentally):
 
@@ -147,7 +152,7 @@ After Atomic reads your account's `/models` list using an OAuth sign-in or saved
 Atomic never hides models on a guess:
 
 - Before the first successful refresh (such as an offline first start), the full built-in catalog and any cached models remain visible.
-- If a refresh fails offline or with HTTP 401, earlier saved lists stay intact and nothing is hidden.
+- If a refresh fails offline or with `HTTP 401`, earlier saved lists stay intact and nothing is hidden.
 - Models defined in `models.json` are never hidden.
 - Tokens supplied only with `COPILOT_GITHUB_TOKEN`, `--api-key`, environment-variable references, or shell commands don't maintain saved filter lists; save the token with `/login github-copilot` (**Use an API key**) to enable per-account filtering.
 
@@ -164,25 +169,30 @@ The following table summarizes the bundled multi-vendor families on GitHub Copil
 | Grok | `grok-4.5`, `grok-4.6`, `grok-4.7` | Responses | `low`, `medium`, `high` (`4.6` and `4.7` add `xhigh`) | Encrypted reasoning item replayed to the same model | 500,000 / 128,000 |
 | Discovered | Any chat model your account advertises | Messages, Responses, or Chat Completions | Account-advertised reasoning efforts | Matches the selected API | Account-advertised limits |
 
-All built-in entries in the preceding table accept images (discovered models read vision flags and image limits from your account listing), support parallel tool calls and strict tool schemas where advertised, count reasoning tokens toward output tokens, compact on prompts rejected below the nominal context window, and retry empty responses.
+All built-in entries in the preceding table accept images (discovered models read vision flags and image limits from your account listing), support parallel tool calls and strict tool schemas where advertised, count reasoning tokens toward output tokens, compact on prompts rejected under the nominal context window, and retry empty responses.
 
 #### Errors
 
 Atomic classifies every failed Copilot request into one of 11 typed error classes so [retries](/settings#retry) and [model fallback](/settings#fallbackmodels) react to the failure cause rather than message text:
 
 - **Immediate fallback (no retry):** unavailable model, exhausted quota, invalid request, or authentication failure.
-- **Retry, then fallback:** rate limit (honors `Retry-After`), service unavailable (408/5xx/529), cut stream, empty response, or unrecognized response.
-- **Compaction (no fallback):** prompt exceeds the model's prompt-token limit (or HTTP 413).
+- **Retry, then fallback:** rate limit (honors `Retry-After`), service unavailable (`408`, `5xx`, or `529`), cut stream, empty response, or unrecognized response.
+- **Compaction (no fallback):** prompt exceeds the model's prompt-token limit (or `HTTP 413`).
 - **Content filter:** retries or falls back according to `retry.fallbackOnContentFilter`.
 
 For SDK error inspection helpers, see [Provider errors](/providers/reference#provider-errors).
 
 #### Streams cut after a long attempt
 
-A `stream-ended-early` error reports the Copilot request ID (`x-request-id`), attempt duration, and whether any response content arrived before the cut, as shown in the following example:
+A `stream-ended-early` error reports the Copilot request ID (`x-request-id`), attempt duration, and whether any response content arrived before the cut, as shown in the following example (wrapped for readability):
 
 ```text
-GitHub Copilot response stream ended early: claude-opus-5.5 (stream-ended-early). Attempt ran 312.4 s, response started, request ID REQUEST_ID. If the stream keeps ending early, split the work into smaller steps, lower the thinking effort, or add a fallback model with the fallbackModels setting.
+GitHub Copilot response stream ended early: claude-opus-5.5
+(stream-ended-early). Attempt ran 312.4 s, response started,
+request ID 8f2a1c90-4d3e-4b71-a21c-6e9d5b104a3f. If the stream
+keeps ending early, split the work into smaller steps, lower the
+thinking effort, or add a fallback model with the fallbackModels
+setting.
 ```
 
 Streams cut during long thinking or large tool calls often fail at the same point on retry. Atomic treats any attempt that ran **5 minutes or more** before cutting off as a long attempt:
@@ -201,10 +211,10 @@ OAuth sign-ins receive their Copilot host from GitHub's token exchange. Personal
 
 1. `COPILOT_API_TARGET`, then `GITHUB_COPILOT_BASE_URL` (explicit host or full URL)
 2. The `proxy-ep=` segment embedded in the token
-3. `GITHUB_SERVER_URL`: `TENANT.ghe.com` routes to `copilot-api.TENANT.ghe.com`; other non-`github.com` hosts route to `https://api.enterprise.githubcopilot.com`
+3. `GITHUB_SERVER_URL`: `<tenant>.ghe.com` routes to `copilot-api.<tenant>.ghe.com`; other non-`github.com` hosts route to `https://api.enterprise.githubcopilot.com`
 4. `https://api.githubcopilot.com` (public routing hub)
 
-A `models.json` `baseUrl` for `github-copilot` overrides all of the preceding rules. Raw tokens (`github_pat_`, `ghp_`, `gho_`, `ghu_`) send `Copilot-Integration-Id: copilot-developer-cli` unless overridden in headers (such as `vscode-chat`). Business and enterprise tokens sent to the individual host return `421 Misdirected Request`; set `COPILOT_API_TARGET` to your organization's Copilot host to fix it.
+A `models.json` `baseUrl` for `github-copilot` overrides all of the preceding rules. Raw tokens (`github_pat_`, `ghp_`, `gho_`, `ghu_`) send `Copilot-Integration-Id: copilot-developer-cli` unless overridden in headers (such as `vscode-chat`). Business and enterprise tokens sent to the individual host return `421 Misdirected Request`; to fix it, set `COPILOT_API_TARGET` to your organization's Copilot host.
 
 ### xAI (Grok/X subscription)
 
@@ -220,7 +230,7 @@ Run `/login meta`, then choose **Use a subscription** to start the device author
 
 Authenticate with `/login openrouter` (**Use an account** or **Use an API key**) or `OPENROUTER_API_KEY`.
 
-With a key configured, Atomic queries OpenRouter's `/models/user` endpoint and lists only the chat models that key can access, with your key's context window, max output, and pricing (image and classifier models aren't filtered). Atomic caches this list for offline, `atomic -p`, and RPC runs; saved sessions still restore models omitted by the current key.
+With a key configured, Atomic queries OpenRouter's `/models/user` endpoint and lists only the chat models that key can access, with your key's context window, max output, and pricing (image and classifier models aren't filtered). Atomic caches this list for offline, `atomic -p`, and remote procedure call (RPC) runs; saved sessions still restore models omitted by the current key.
 
 To route through a regional endpoint, override `baseUrl` in [`models.json`](/models/reference#overriding-built-in-providers):
 
@@ -236,7 +246,7 @@ If `/models/user` rejects the key or doesn't exist on a custom proxy URL, Atomic
 
 ## Fast models
 
-Fast inference is a selectable model ID, not a setting. When a provider enables fast mode through a request parameter (OpenAI and xAI `service_tier`, Anthropic `speed`), Atomic derives a `MODEL_ID-fast` (and eligible `MODEL_ID-ultrafast`) variant that sends the base model ID with that tier parameter. When a provider publishes fast models under their own IDs (GitHub Copilot), Atomic exposes those exact IDs without derivation.
+Fast inference is a selectable model ID, not a setting. When a provider enables fast mode through a request parameter (OpenAI and xAI `service_tier`, Anthropic `speed`), Atomic derives a `<model-id>-fast` (and eligible `<model-id>-ultrafast`) variant that sends the base model ID with that tier parameter. When a provider publishes fast models under their own IDs (GitHub Copilot), Atomic exposes those exact IDs without derivation.
 
 Fast models appear alongside their normal siblings in `/model` and `atomic --list-models` and work with thinking suffixes such as `anthropic/claude-opus-5-fast:high`.
 
@@ -246,7 +256,7 @@ The following table lists every provider path that derives fast variants:
 | --- | --- | --- |
 | **OpenAI and Codex** (`openai`, `openai-api`, `openai-codex`) | Eligible `-fast` and `-ultrafast` models (see [Fast and Ultrafast tiers](#fast-and-ultrafast-tiers)) | `service_tier: priority` or `service_tier: "ultrafast"` |
 | **xAI** (`xai`) | Every Grok model gets a `-fast` variant (such as `xai/grok-4.7-fast`) | xAI [Priority Processing](https://docs.x.ai/developers/advanced-api-usage/priority-processing) (`service_tier: priority`, 2x when confirmed) |
-| **Anthropic** (`anthropic`, `anthropic-api`) | `claude-opus-5-5-fast`, `claude-opus-5-fast`, `claude-opus-4-8-fast` | [Anthropic fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode) (`speed: "fast"`, up to 2.5x throughput at 2x standard rates; HTTP 429 retries normally instead of downgrading; switching between fast and normal invalidates prompt cache) |
+| **Anthropic** (`anthropic`, `anthropic-api`) | `claude-opus-5-5-fast`, `claude-opus-5-fast`, `claude-opus-4-8-fast` | [Anthropic fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode) (`speed: "fast"`, up to 2.5x throughput at 2x standard rates; `HTTP 429` retries normally instead of downgrading; switching between fast and normal invalidates prompt cache) |
 
 Keep these fast-variant rules in mind:
 
@@ -268,7 +278,9 @@ export ANTHROPIC_API_KEY=API_KEY
 atomic
 ```
 
-Replace `API_KEY` with your provider API key.
+Replace the following:
+
+- `API_KEY`: your provider API key.
 
 For full credential precedence (`--api-key` > `auth.json` > extension or `models.json` `apiKey` > built-in environment variable), see [Credential resolution order](/providers/reference#resolution-order). For non-provider variables, see [Environment variables](/environment-variables).
 
@@ -290,7 +302,7 @@ The following table lists every built-in provider's environment variable and `au
 | GitHub Copilot | `COPILOT_GITHUB_TOKEN` | `github-copilot` |
 | Google Decisions | Reuses `google` API key, `GEMINI_API_KEY`, or `GOOGLE_API_KEY` | *(uses `google`)* |
 | Google Gemini | `GEMINI_API_KEY` | `google` |
-| Google Vertex AI | `GOOGLE_CLOUD_API_KEY` (or ADC / service account) | `google-vertex` |
+| Google Vertex AI | `GOOGLE_CLOUD_API_KEY` (or Application Default Credentials (ADC) / service account) | `google-vertex` |
 | Groq | `GROQ_API_KEY` | `groq` |
 | Hugging Face | `HF_TOKEN` | `huggingface` |
 | Kimi For Coding | `KIMI_API_KEY` | `kimi-coding` |
@@ -347,7 +359,11 @@ Store credentials in `~/.atomic/agent/auth.json` (written with owner-only `0600`
 }
 ```
 
-Replace the uppercase placeholder strings with your API keys (or use `$ENV_VAR` references as shown for DeepSeek).
+Replace the following:
+
+- `ANTHROPIC_API_KEY_VALUE`: your Anthropic API key (or an `$ENV_VAR` reference, as shown for DeepSeek).
+- `OPENAI_API_KEY_VALUE`: your OpenAI API key.
+- `OPENROUTER_API_KEY_VALUE`: your OpenRouter API key.
 
 API-key entries can also carry a provider-scoped `env` map whose values override process environment variables when resolving keys, headers, cloud settings (Cloudflare, Azure, Vertex, Bedrock), cache retention, and `HTTP_PROXY` / `HTTPS_PROXY`:
 
@@ -365,7 +381,11 @@ API-key entries can also carry a provider-scoped `env` map whose values override
 }
 ```
 
-Replace `API_KEY`, `ACCOUNT_ID`, and `GATEWAY_ID` with your Cloudflare token, account ID, and AI Gateway slug.
+Replace the following:
+
+- `API_KEY`: your Cloudflare API token.
+- `ACCOUNT_ID`: your Cloudflare account ID.
+- `GATEWAY_ID`: your Cloudflare AI Gateway slug.
 
 **Key value syntax:** Every `key` value supports literal strings, environment interpolation (`"$ENV_VAR"` or `"${ENV_VAR}"`, with `$$` and `$!` escapes for literal `$` and `!`), and shell commands (`"!op read 'op://vault/item/credential'"`). In `auth.json`, `!command` results (including failures) are cached for the lifetime of the process—restart Atomic if a password-manager prompt fails once—whereas `!command` in `models.json` runs uncached on every request. See [Value resolution](/models/reference#value-resolution) for full syntax, timeout, and redaction rules.
 
@@ -403,10 +423,16 @@ export AZURE_OPENAI_RESOURCE_NAME=RESOURCE_NAME
 
 # Optional:
 export AZURE_OPENAI_API_VERSION=2024-02-01
-export AZURE_OPENAI_DEPLOYMENT_NAME_MAP=gpt-4=MY_GPT4_DEPLOYMENT,gpt-4o=MY_GPT4O_DEPLOYMENT
+export AZURE_OPENAI_DEPLOYMENT_NAME_MAP=\
+gpt-4=GPT4_DEPLOYMENT,gpt-4o=GPT4O_DEPLOYMENT
 ```
 
-Replace `API_KEY` with your Azure OpenAI key, `RESOURCE_NAME` with your Azure resource name, and `MY_GPT4_DEPLOYMENT` / `MY_GPT4O_DEPLOYMENT` with your Azure deployment names if they differ from the model IDs.
+Replace the following:
+
+- `API_KEY`: your Azure OpenAI API key.
+- `RESOURCE_NAME`: your Azure resource name.
+- `GPT4_DEPLOYMENT`: your Azure deployment name for `gpt-4`, if it differs from the model ID.
+- `GPT4O_DEPLOYMENT`: your Azure deployment name for `gpt-4o`, if it differs from the model ID.
 
 Root URLs auto-normalize to `/openai/v1`. `AZURE_OPENAI_API_VERSION` applies to Responses requests (default `v1`), and `AZURE_OPENAI_DEPLOYMENT_NAME_MAP` maps model IDs to custom Azure deployment names across both APIs without changing session display IDs.
 
@@ -432,7 +458,15 @@ export AWS_BEARER_TOKEN_BEDROCK=BEARER_TOKEN
 export AWS_REGION=us-west-2
 ```
 
-Replace the uppercase placeholders with your AWS profile, IAM credentials, or Bedrock bearer token. ECS task roles (`AWS_CONTAINER_CREDENTIALS_*`) and IRSA (`AWS_WEB_IDENTITY_TOKEN_FILE`) also work.
+Replace the following:
+
+- `PROFILE_NAME`: your named AWS profile from `~/.aws/config`.
+- `ACCESS_KEY_ID`: your AWS Identity and Access Management (IAM) access key ID.
+- `SECRET_ACCESS_KEY`: your AWS IAM secret access key.
+- `SESSION_TOKEN`: your temporary AWS IAM session token (omit `AWS_SESSION_TOKEN` for permanent keys).
+- `BEARER_TOKEN`: your Amazon Bedrock bearer token.
+
+Amazon Elastic Container Service (ECS) task roles (`AWS_CONTAINER_CREDENTIALS_*`) and IAM Roles for Service Accounts (IRSA, `AWS_WEB_IDENTITY_TOKEN_FILE`) also work.
 
 <Note>
 **Bedrock credential precedence:** A bearer token saved in `auth.json` takes highest priority. If no bearer token key is saved in `auth.json`, an ambient `AWS_BEARER_TOKEN_BEDROCK` environment variable takes precedence over an `AWS_PROFILE` saved in `auth.json`.
@@ -441,15 +475,16 @@ Replace the uppercase placeholders with your AWS profile, IAM credentials, or Be
 To start a session on a Bedrock Claude model, run:
 
 ```bash
-atomic --provider amazon-bedrock --model us.anthropic.claude-sonnet-4-20250514-v1:0
+atomic --provider amazon-bedrock \
+  --model us.anthropic.claude-sonnet-4-20250514-v1:0
 ```
 
 Keep these Bedrock behaviors in mind:
 
 - **Bedrock GPT-6 models:** Bedrock exposes `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-astra`, `gpt-6-sol`, and `gpt-6-luna` as direct `openai.*` IDs plus `global.openai.*` and `us.openai.*` inference profiles, with no Fast or Ultrafast variant. See [OpenAI built-in models](/models/reference#openai-built-in-models) for per-profile pricing and reasoning effort support.
-- **Application inference profiles and caching:** Prompt caching turns on automatically when a Claude model ID contains a recognizable model name. For application inference profile ARNs that omit the model name, export `AWS_BEDROCK_FORCE_CACHE=1` (and give custom GPT inference profiles a recognizable GPT name in `models.json` so reasoning effort is sent).
-- **Bedrock API proxies:** Set `AWS_ENDPOINT_URL_BEDROCK_RUNTIME=https://my.corp.proxy/bedrock`, `AWS_BEDROCK_SKIP_AUTH=1` if the proxy handles signing, and `AWS_BEDROCK_FORCE_HTTP1=1` if your proxy doesn't support HTTP/2.
-- **Bedrock retries:** Leaving `retry.provider.maxRetries` unset keeps the AWS retry count. Bedrock still stops retrying when a rate limit or server error asks it to wait longer than `retry.provider.maxRetryDelayMs` (60 seconds by default), so chat can use the next eligible fallback. See [Retry](/settings#retry) for settings and examples.
+- **Application inference profiles and caching:** Prompt caching turns on automatically when a Claude model ID contains a recognizable model name. For application inference profile Amazon Resource Names (ARNs) that omit the model name, export `AWS_BEDROCK_FORCE_CACHE=1` (and give custom GPT inference profiles a recognizable GPT name in `models.json` so reasoning effort is sent).
+- **Bedrock API proxies:** Set `AWS_ENDPOINT_URL_BEDROCK_RUNTIME=https://bedrock-proxy.example.com/bedrock`. If the proxy handles signing, set `AWS_BEDROCK_SKIP_AUTH=1`. If your proxy doesn't support HTTP/2, set `AWS_BEDROCK_FORCE_HTTP1=1`.
+- **Bedrock retries:** Leaving `retry.provider.maxRetries` unset keeps the AWS retry count. Bedrock still stops retrying when a rate limit or server error specifies a wait longer than `retry.provider.maxRetryDelayMs` (60 seconds by default), so chat can use the next eligible fallback. See [Retry](/settings#retry) for settings and examples.
 
 ### Cloudflare AI Gateway
 
@@ -462,9 +497,13 @@ export CLOUDFLARE_GATEWAY_ID=GATEWAY_ID
 atomic --provider cloudflare-ai-gateway --model "claude-sonnet-4-5"
 ```
 
-Replace `API_KEY` with your Cloudflare API token, `ACCOUNT_ID` with your Cloudflare account ID, and `GATEWAY_ID` with the AI Gateway slug created in the Cloudflare dashboard under **AI > AI Gateway**.
+Replace the following:
 
-Cloudflare AI Gateway routes to Workers AI (`/compat` with `workers-ai/@cf/...` IDs), OpenAI (`/openai`), and Anthropic (`/anthropic`). Gateway authentication sends `CLOUDFLARE_API_KEY` in `cf-aig-authorization`; prefer **unified billing** or **stored BYOK** in the Cloudflare dashboard over inline BYOK (which requires adding an upstream `Authorization` header in `models.json`).
+- `API_KEY`: your Cloudflare API token.
+- `ACCOUNT_ID`: your Cloudflare account ID.
+- `GATEWAY_ID`: the AI Gateway slug created in the Cloudflare dashboard under **AI > AI Gateway**.
+
+Cloudflare AI Gateway routes to Workers AI (`/compat` with `workers-ai/@cf/...` IDs), OpenAI (`/openai`), and Anthropic (`/anthropic`). Gateway authentication sends `CLOUDFLARE_API_KEY` in `cf-aig-authorization`; prefer **unified billing** or **stored bring your own key (BYOK)** in the Cloudflare dashboard over inline BYOK (which requires adding an upstream `Authorization` header in `models.json`).
 
 **Cloudflare Workers AI binding (no API token):** Inside a Cloudflare Worker in the gateway's account, bind `env.AI` in `wrangler.toml` (`[ai]\nbinding = "AI"` plus `CLOUDFLARE_GATEWAY_ID`) and override `cloudflare-ai-gateway` through `atomic.registerProvider()` using `createGatewayBindingFetch({ binding: env.AI })` and `CLOUDFLARE_GATEWAY_BINDING_AUTH_SENTINEL` exported from `@bastani/atomic`:
 
@@ -474,18 +513,26 @@ import {
   createGatewayBindingFetch,
   type AiGatewayBinding,
 } from "@bastani/atomic";
-import { streamSimple as anthropicStreamSimple } from "@bastani/atomic-ai/api/anthropic-messages";
+import {
+  streamSimple as anthropicStreamSimple,
+} from "@bastani/atomic-ai/api/anthropic-messages";
 
-// Inside an inline SDK extension factory where `env: { AI: AiGatewayBinding; CLOUDFLARE_GATEWAY_ID: string }` is in scope:
-const bindingPrefix = `https://workers-binding.ai/ai-gateway/gateways/${env.CLOUDFLARE_GATEWAY_ID}`;
+// Inside an inline SDK extension factory where
+// `env: { AI: AiGatewayBinding; CLOUDFLARE_GATEWAY_ID: string }` is in scope:
+const bindingPrefix =
+  `https://workers-binding.ai/ai-gateway/gateways/${env.CLOUDFLARE_GATEWAY_ID}`;
 await atomic.registerProvider("cloudflare-ai-gateway", {
   apiKey: CLOUDFLARE_GATEWAY_BINDING_AUTH_SENTINEL,
   api: "anthropic-messages",
   streamSimple: (model, context, options) =>
-    anthropicStreamSimple({ ...model, baseUrl: `${bindingPrefix}/anthropic` }, context, {
-      ...options,
-      fetch: createGatewayBindingFetch({ binding: env.AI }),
-    }),
+    anthropicStreamSimple(
+      { ...model, baseUrl: `${bindingPrefix}/anthropic` },
+      context,
+      {
+        ...options,
+        fetch: createGatewayBindingFetch({ binding: env.AI }),
+      },
+    ),
 });
 ```
 
@@ -501,7 +548,10 @@ export CLOUDFLARE_ACCOUNT_ID=ACCOUNT_ID
 atomic --provider cloudflare-workers-ai --model "@cf/moonshotai/kimi-k2.6"
 ```
 
-Replace `API_KEY` with your Cloudflare API token and `ACCOUNT_ID` with your Cloudflare account ID.
+Replace the following:
+
+- `API_KEY`: your Cloudflare API token.
+- `ACCOUNT_ID`: your Cloudflare account ID.
 
 Atomic sets `x-session-affinity` automatically for [prefix caching](https://developers.cloudflare.com/workers-ai/features/prompt-caching/). Workers AI also includes built-in classifiers using the same credentials: Cloudflare Clef (`@cf/cloudflare/clef`, `@cf/cloudflare/clef-flash`, `@cf/cloudflare/clef-omni`, up to four PNG, JPEG, or WebP images) and TypeSafe Jev (`typesafe/jev`, `typesafe/jev-1.14.0`, PNG or JPEG images). See [Use classifier models](/models#use-classifier-models).
 
@@ -512,17 +562,22 @@ Run `/login google-vertex` to configure a **Google Cloud API key**, **Applicatio
 ```bash
 # Option 1: Application Default Credentials
 gcloud auth application-default login
-export GOOGLE_CLOUD_PROJECT=PROJECT_ID   # GCLOUD_PROJECT also works as a fallback
+# GCLOUD_PROJECT also works as a fallback:
+export GOOGLE_CLOUD_PROJECT=PROJECT_ID
 export GOOGLE_CLOUD_LOCATION=us-central1
 
 # Option 2: Service account key file
-export GOOGLE_APPLICATION_CREDENTIALS=/path/to/service-account.json
+export GOOGLE_APPLICATION_CREDENTIALS=SERVICE_ACCOUNT_KEY_PATH
 
 # Option 3: Google Cloud API key
 export GOOGLE_CLOUD_API_KEY=API_KEY
 ```
 
-Replace `PROJECT_ID` with your Google Cloud project ID, `/path/to/service-account.json` with your service account JSON path, and `API_KEY` with your Google Cloud API key.
+Replace the following:
+
+- `PROJECT_ID`: your Google Cloud project ID.
+- `SERVICE_ACCOUNT_KEY_PATH`: the absolute path to your service account JSON key file.
+- `API_KEY`: your Google Cloud API key.
 
 ## Specialized providers
 
@@ -553,10 +608,10 @@ The following table maps common Gemini Decisions errors to recommended actions:
 
 | Error | What to do |
 | --- | --- |
-| No key, rejected key, or permission denied (HTTP 400 with `API_KEY_INVALID`, 401, or 403) | Save a valid Gemini Developer API key with `/login google` or check `GEMINI_API_KEY` and `GOOGLE_API_KEY`. A Vertex credential won't work. |
-| Invalid or oversized request (HTTP 400 or 413) | Check question and option counts, shorten the input, split the questions across calls, or remove large images. |
-| Model or endpoint not found (HTTP 404) | Confirm you used `google-decisions/gemini-decision-1`. If you use a proxy, verify that it forwards the Gemini Decisions endpoint. |
-| Temporary rate limit (HTTP 429) or server error (HTTP 5xx) | Atomic can retry. It honors a temporary rate limit's wait time only if it is within the retry cap; a longer wait or an exhausted daily quota skips same-model retries. See [Google's rate limits](https://aistudio.google.com/docs/rate-limits#gemini-decision). |
+| No key, rejected key, or permission denied (`HTTP 400` with `API_KEY_INVALID`, `401`, or `403`) | Save a valid Gemini Developer API key with `/login google` or check `GEMINI_API_KEY` and `GOOGLE_API_KEY`. A Vertex credential won't work. |
+| Invalid or oversized request (`HTTP 400` or `413`) | Check question and option counts, shorten the input, split the questions across calls, or remove large images. |
+| Model or endpoint not found (`HTTP 404`) | Confirm you used `google-decisions/gemini-decision-1`. If you use a proxy, verify that it forwards the Gemini Decisions endpoint. |
+| Temporary rate limit (`HTTP 429`) or server error (`HTTP 5xx`) | Atomic can retry. It honors a temporary rate limit's wait time only if it is within the retry cap; a longer wait or an exhausted daily quota skips same-model retries. See [Google's rate limits](https://aistudio.google.com/docs/rate-limits#gemini-decision). |
 | Google blocks the input, or returns an invalid answer | Atomic doesn't retry the same request. Revise the input or choose another classifier if the problem persists. |
 
 Structured decisions try the next eligible candidate or the current chat model when fallback is allowed. Chat fallback doesn't return probabilities. Direct codemode calls report the failure instead of choosing another model. See [Structured decision limits](/sdk/structured-decisions#provider-behavior-and-limits).
@@ -568,9 +623,9 @@ Structured decisions try the next eligible candidate or the current chat model w
 Keep these rules in mind when using TypeSafe Jev:
 
 - **Selection:** Choose a registered classifier in [`decisionModel`](/settings#decisionmodel) (`/settings` → **Decision model**, switches live without `/reload`), or pass it directly to `structured_output` or `generateStructuredOutput()`. `decisionModel` is unset by default and raises an error on first decision use until configured; saving TypeSafe credentials never selects a decision model automatically. Compaction never uses classifiers—a `compactionModel` naming one resets to `"auto"` (see [Select a compaction model](/compaction/custom-compactors#select-a-compaction-model)).
-- **Context and images:** Direct TypeSafe classifiers support up to 262K tokens (requests above TypeSafe's default 64K window are slower and less accurate) and PNG or JPEG images (280 to 1,568 px per side). Atomic attaches images under an `images` array on the state; states that already define `images` can't attach images.
+- **Context and images:** Direct TypeSafe classifiers support up to 262K tokens (requests larger than TypeSafe's default 64K window are slower and less accurate) and PNG or JPEG images (280 to 1,568 px per side). Atomic attaches images under an `images` array on the state; states that already define `images` can't attach images.
 - **Gateway Jev:** Atomic also registers Jev classifiers on **OpenRouter** (`openrouter/~typesafe/jev-latest`, `typesafe/jev-1.13`, `typesafe/jev-1.14`, 262K with images), **Vercel AI Gateway** (`vercel-ai-gateway/typesafe-ai/jev`, `jev-1.13.0`, `jev-1.14.0`, 32K text only), and **OpenCode Zen** (`opencode/jev-1.13`, `jev-1.13-free`, 32K text only).
-- **Failures and fallback:** Classifier candidates are skipped when a schema isn't a finite Choice. Missing credentials, size rejections, refusals, or malformed classifier output fall back to your chat model or next candidate (HTTP 401 indicates an invalid key, HTTP 422 a contract error, HTTP 429 or 529 a rate limit or overload). See [Structured decision limits](/sdk/structured-decisions#provider-behavior-and-limits).
+- **Failures and fallback:** Classifier candidates are skipped when a schema isn't a finite Choice. Missing credentials, size rejections, refusals, or malformed classifier output fall back to your chat model or next candidate (`HTTP 401` indicates an invalid key, `HTTP 422` a contract error, `HTTP 429` or `529` a rate limit or overload). See [Structured decision limits](/sdk/structured-decisions#provider-behavior-and-limits).
 
 For all built-in classifiers (including Gemini Decisions, OpenAI Decisions, Cloudflare Clef, OpenRouter, Vercel AI Gateway, and local `llama.cpp`) and image models (`openai-images`, `openrouter`), see [Use classifier models](/models#use-classifier-models) and [Use image models](/models#use-image-models).
 
@@ -599,7 +654,7 @@ Choose between static configuration and TypeScript extensions:
 
 ## Verify credentials before a session {#verify-readiness-before-a-session}
 
-Run `atomic auth check` to verify effective credentials in CI, scripts, or before launching a session:
+Run `atomic auth check` to verify effective credentials in continuous integration (CI), scripts, or before launching a session:
 
 ```bash
 atomic auth check --provider anthropic
@@ -614,16 +669,16 @@ The command reports readiness as follows:
 - **OAuth refresh versus read-only probe:** Checks refresh expired OAuth tokens by default through the locked `auth.json` path. Pass `--no-refresh` for a read-only check that never creates, locks, or writes files.
 - **Opt-in credential export (`--credentials`):** Readiness output omits secret values by default. Pass `--credentials` with `--provider` or an exact `--model` to emit the resolved credential on stdout (or in JSON `credentials`); OAuth exports require at least 30 minutes of remaining lifetime when `--no-refresh` prevents a refresh. Non-ready and invalid statuses write to **stderr** so stdout stays empty—except exit `9`, which reports a partial write to stdout (discard those bytes; exit `8` means nothing was written).
 
-For external tools or proxies that need a raw API key or refreshed OAuth bearer token on stdout, use `atomic auth print-api-key --model MODEL_ID` or `atomic auth print-bearer-token --model MODEL_ID [--min-expiry 30m]`. See [CLI credential commands](/reference/cli#credential-commands) and [Security: credential export](/security#credential-export).
+For external tools or proxies that need a raw API key or refreshed OAuth bearer token on stdout, use `atomic auth print-api-key --model <model>` or `atomic auth print-bearer-token --model <model> [--min-expiry <duration>]` (defaults to `30m`). See [CLI credential commands](/reference/cli#credential-commands) and [Security: credential export](/security#credential-export).
 
 ## Troubleshooting
 
 Use these checks for common sign-in and credential issues:
 
 - **`421 Misdirected Request` on GitHub Copilot:** A business or enterprise personal access token was routed to the individual Copilot host. Export `COPILOT_API_TARGET` set to your organization's Copilot host.
-- **HTTP 401 or revoked OAuth token:** If another window didn't already refresh the token, run `/logout PROVIDER`, then `/login PROVIDER` to save a fresh sign-in.
+- **`HTTP 401` or revoked OAuth token:** If another window didn't already refresh the token, run `/logout <provider>`, then `/login <provider>` to save a fresh sign-in.
 - **Password-manager `!command` in `auth.json` keeps failing after unlocking your vault:** `auth.json` caches `!command` results (including failures) for the process lifetime. Restart Atomic after unlocking the vault.
-- **Browser callback fails over SSH:** Paste the final redirect URL or authorization code into the `/login` prompt, or run `atomic auth login PROVIDER --no-browser` from your terminal.
+- **Browser callback fails over SSH:** Paste the final redirect URL or authorization code into the `/login` prompt, or run `atomic auth login <provider> --no-browser` from your terminal.
 - **Provider still authenticated after `/logout`:** `/logout` removes only entries in `auth.json`. Unset the environment variable or remove the `models.json` `apiKey` named in the sign-out notice.
 
 ## Next steps

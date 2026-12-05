@@ -40,7 +40,8 @@ const Read = obj({
   offset: opt(int({ minimum: 1 })),
   mode: oneOf(["text", "binary"]),
 });
-type Read = Static<typeof Read>; // { path: string; mode: "text" | "binary"; offset?: number }
+// Inferred type: { path: string; mode: "text" | "binary"; offset?: number }
+type Read = Static<typeof Read>;
 
 const read = compile(Read);
 const value: unknown = { path: "README.md", mode: "text" };
@@ -51,7 +52,7 @@ if (read.check(value)) {
 console.log(read.errors({ offset: 0, extra: true }));
 ```
 
-Running the preceding snippet prints the valid path followed by structured JSON Pointer errors:
+Confirm that running the preceding script prints the valid path followed by structured JSON Pointer errors:
 
 ```text
 README.md
@@ -63,12 +64,12 @@ README.md
 ]
 ```
 
-`Read` is a plain JSON Schema object (`{ type: "object", properties: {...}, required: ["path", "mode"], additionalProperties: false }`), ready for tool definitions or `JSON.stringify()`. `compile()` accepts any JSON Schema object (built or handwritten) and never mutates it, so frozen schemas work.
+`Read` is a plain JSON Schema object (`{ type: "object", properties: {...}, required: ["path", "mode"], additionalProperties: false }`), ready for tool definitions or `JSON.stringify()`. `compile(schema, options?)` accepts any JSON Schema object (built or handwritten), never mutates it (so frozen schemas work), and returns a `Validator<T>` (or `CoercingValidator<T>` when `coerce: true`). It throws an `Error` if the schema is malformed or contains a dangling `$ref` while `unresolvedRefs` is `"throw"`.
 
 A compiled `Validator<T>` exposes three methods:
 
-- **`check(value)`:** Fast boolean type guard. It is a standalone function and stays allocation-free for most schemas.
-- **`errors(value)`:** Returns `ValidationError[]` (`{ path, keyword, message }`). The explainer builds lazily on the first failure, so passing inputs pay no overhead.
+- **`check(value)`:** Checks whether `value` satisfies the schema and narrows its TypeScript type to `T`. It is a standalone function and stays allocation-free for most schemas.
+- **`errors(value)`:** Returns `ValidationError[]` (`{ path, keyword, message }`), or `[]` when `value` is valid. The explainer builds lazily on the first failure, so passing inputs pay no overhead.
 - **`validate(value)`:** Returns `ParseResult<T>` (`{ ok: true; value: T } | { ok: false; errors: ValidationError[] }`) without modifying the input.
 
 ## Schema builders
@@ -136,28 +137,40 @@ const Tree = recursive<Tree>("Tree", (self) =>
 Pass an optional `CompileOptions` object to `compile()` to pick a JSON Schema draft, enable format checks, register external `$ref` documents, handle dangling references, or enable coercion:
 
 ```typescript
-import { compile } from "@bastani/atomic-schema";
+import { compile, num, obj, str } from "@bastani/atomic-schema";
 import { formats } from "@bastani/atomic-schema/formats";
 
-const validator = compile(schema, {
+const pointSchema = obj({ x: num(), y: num() });
+const locationSchema = {
+  type: "object",
+  properties: {
+    id: str({ format: "uuid" }),
+    point: { $ref: "https://example.com/point.json" },
+  },
+  required: ["id", "point"],
+};
+
+const validator = compile(locationSchema, {
   draft: "7", // "2020-12" (default) or "7"
-  formats, // Validates `format`; omit to treat `format` as an annotation
+  formats, // Checks `format`; omit to treat `format` as an annotation
   schemas: { "https://example.com/point.json": pointSchema },
-  unresolvedRefs: "reject", // Compiles dangling $ref as false instead of throwing (default: "throw")
-  coerce: true, // Enables coerce() and parse() (see "Coerce loosely typed inputs")
+  // Compiles dangling $ref as false (default: "throw")
+  unresolvedRefs: "reject",
+  coerce: true, // Enables coerce() and parse()
 });
 ```
 
 Importing `formats` from `@bastani/atomic-schema/formats` provides 21 format checks: `date`, `date-time`, `duration`, `email`, `hostname`, `idn-email`, `idn-hostname`, `ipv4`, `ipv6`, `iri`, `iri-reference`, `json-pointer`, `json-pointer-uri-fragment`, `regex`, `relative-json-pointer`, `time`, `uri`, `uri-reference`, `uri-template`, `url`, and `uuid`. You can also pass your own map of custom `(value: string) => boolean` checks.
 
-When you set `unresolvedRefs: "reject"`, a dangling `$ref` compiles as `false` instead of throwing during `compile()`. Only values reaching that branch fail with `unresolved reference`, which helps when compiling external MCP tool schemas.
+When you set `unresolvedRefs: "reject"`, a dangling `$ref` compiles as `false` instead of throwing during `compile()`. Only values reaching that branch fail with `unresolved reference`, which helps when compiling external Model Context Protocol (MCP) tool schemas.
 
 ## Use TypeBox schemas
 
 TypeBox 1.x schemas are plain JSON Schema objects and compile directly with `compile()`. Inside Atomic extensions and SDK apps, import `Type` from `@bastani/atomic/typebox`; in standalone apps, import `Type` from `typebox`:
 
 ```typescript
-import Type from "typebox"; // Inside Atomic: import { Type } from "@bastani/atomic/typebox"
+// Inside Atomic: import { Type } from "@bastani/atomic/typebox";
+import Type from "typebox";
 import { compile } from "@bastani/atomic-schema";
 
 const userValidator = compile(
@@ -170,11 +183,11 @@ const userValidator = compile(
 
 `Static<S>` infers TypeScript types for TypeBox 1.x schemas without importing TypeBox for `String`, `Number`, `Integer`, `Boolean`, `Null`, `Literal`, `Array`, `Object` (with `Type.Optional` and `Type.Readonly`), `Union`, `Record`, `Enum`, `Tuple`, `BigInt`, `Undefined`, `Unsafe`, `Unknown`, and `Any`. Other TypeBox kinds (`Intersect`, `Cyclic`, `Ref`) and unbranded plain JSON Schemas infer as `unknown`.
 
-TypeBox's `BigInt` and `Undefined` schemas are supported (see [Values](#values)). JavaScript-only TypeBox types (`Function`, `Symbol`), refinements, and codecs aren't JSON Schema and aren't supported.
+`@bastani/atomic-schema` supports TypeBox's `BigInt` and `Undefined` schemas (see [Values](#values)). It doesn't support JavaScript-only TypeBox types (`Function`, `Symbol`), refinements, or codecs because they aren't JSON Schema.
 
 ## Coerce loosely typed inputs
 
-Pass `{ coerce: true }` to `compile()` to get a `CoercingValidator<T>` with `coerce()` and `parse()`, useful for loosely typed inputs such as model tool-call arguments. Without `coerce: true`, neither method exists and no coercion logic is built; with it, coercion compiles lazily on the first call.
+Pass `{ coerce: true }` to `compile()` to get a `CoercingValidator<T>` with `coerce()` and `parse()`, useful for loosely typed inputs such as model tool-call arguments. Without `coerce: true`, `compile()` exposes neither method and builds no coercion logic; with it, coercion compiles lazily on the first call.
 
 The following example coerces a numeric string and parses an invalid input:
 
@@ -219,7 +232,7 @@ Coercion runs three passes in order:
 
 3. **Type-array scalar fallback:** For values untouched by Pass 2—most notably multi-type arrays such as `["integer", "null"]`—applies standard scalar conversions (numeric strings or booleans to numbers, `"true"`/`"false"`/`1`/`0` to booleans, numbers or booleans to strings, `""`/`0`/`false` to `null`, and `null` to `""`/`0`/`false`) while leaving any value that already matches one type in the array unchanged.
 
-When Pass 2 and Pass 3 differ, Pass 2 wins (for example, `null` for a required `string` becomes `"null"`, not `""`). Union branches evaluate in order and reuse recursive `$ref` conversions within a call. Unconvertible values remain unchanged so validation reports them accurately. Items beyond a draft-7 `items` tuple (`additionalItems`) aren't coerced.
+When Pass 2 and Pass 3 differ, Pass 2 wins (for example, `null` for a required `string` becomes `"null"`, not `""`). Union branches evaluate in order and reuse recursive `$ref` conversions within a call. Unconvertible values remain unchanged so validation reports them accurately. Coercion leaves items beyond a draft-7 `items` tuple (`additionalItems`) unchanged.
 
 ## Values
 
@@ -233,13 +246,14 @@ When Pass 2 and Pass 3 differ, Pass 2 wins (for example, `null` for a required `
 
 ## Supported keywords
 
-The following list summarizes JSON Schema keyword support:
+`@bastani/atomic-schema` supports the following JSON Schema keywords:
 
 - Every validation keyword of drafts 2020-12 and 7, including draft 7's `dependencies` and `items` arrays with `additionalItems`.
 - `$id`, `$anchor`, `$ref` (local, anchor, relative, and remote), `$dynamicRef`, and `$dynamicAnchor`.
 - `unevaluatedProperties` and `unevaluatedItems`.
 - `pattern` and `patternProperties` evaluated as ECMAScript regular expressions with the `u` flag.
-- **Unsupported keywords:** `$vocabulary` meta-schema switches, optional `contentMediaType` and `contentEncoding` assertions, and draft 2019-09's `$recursiveRef`.
+
+`@bastani/atomic-schema` doesn't support `$vocabulary` meta-schema switches, optional `contentMediaType` and `contentEncoding` assertions, or draft 2019-09's `$recursiveRef`.
 
 ## Troubleshooting
 

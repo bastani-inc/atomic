@@ -4,7 +4,7 @@ sidebarTitle: "@bastani/atomic-agent-core"
 description: "Build custom agents with a stateful loop, tool execution, event streaming, steering, follow-up queues, and browser proxy streaming."
 ---
 
-Use `@bastani/atomic-agent-core` to run a stateful LLM agent loop with tool execution, streaming events, steering, and follow-up queues on top of [`@bastani/atomic-ai`](/libraries/ai). Atomic's own sessions run on this loop.
+Use `@bastani/atomic-agent-core` to run a stateful large language model (LLM) agent loop with tool execution, streaming events, steering, and follow-up queues on top of [`@bastani/atomic-ai`](/libraries/ai). Atomic's own sessions run on this loop.
 
 If you want Atomic's full session persistence, built-in tools, extensions, and compaction instead of assembling an agent loop from scratch, see [TypeScript SDK](/sdk). For all published packages, see [Standalone libraries](/libraries).
 
@@ -74,6 +74,8 @@ Each stage has one job:
 2. **`convertToLlm`:** Drop UI-only messages and convert custom types into standard LLM messages.
 
 ## Event flow and tool execution
+
+Every call to `prompt()` or `continue()` streams a predictable sequence of agent, turn, message, and tool events that you can observe or intercept through hooks.
 
 ### Standard `prompt()` sequence
 
@@ -180,7 +182,7 @@ agent.prepareNextTurnWithContext = async (turn, signal) => {
 
 On `Agent`, `prepareNextTurnWithContext(turn, signal)` receives the completed turn's `PrepareNextTurnContext` (`{ message, toolResults, context, newMessages }`) and takes precedence over `prepareNextTurn(signal)` if both are set. On low-level `agentLoop()`, `AgentLoopConfig.prepareNextTurn(context)` always receives `PrepareNextTurnContext`.
 
-On `finishTurn`, returning `{ action: "continue" }` on a normal response guarantees one more provider request (satisfied by tool results, steering, or follow-up scheduling when present, or a context-only request otherwise). Error and aborted responses remain hard exits whose `finishTurn` decisions are ignored. Don't return `{ action: "continue" }` unconditionally or the loop runs indefinitely.
+On `finishTurn`, returning `{ action: "continue" }` on a normal response guarantees one more provider request (satisfied by tool results, steering, or follow-up scheduling when present, or a context-only request otherwise). Error and aborted responses remain hard exits, and the loop ignores their `finishTurn` decisions. Don't return `{ action: "continue" }` unconditionally or the loop runs indefinitely.
 
 <Note>
 **Migrating from `shouldStopAfterTurn`:** Replace the removed `shouldStopAfterTurn` hook with `finishTurn`, returning `undefined` on `error` or `aborted` responses and `{ action: "end" }` when you want the run to stop after `turn_end`.
@@ -188,7 +190,7 @@ On `finishTurn`, returning `{ action: "continue" }` on a normal response guarant
 
 ### Continue and queued input
 
-Calling `continue()` on an empty or system-only transcript throws an error without consuming queues. Calling `continue()` on a non-assistant tail continues from the existing context (steering is polled at startup, while follow-ups wait until the response stops naturally). Pass `{ retryOf: omittedAssistantMessage }` to retry a previously omitted assistant reply under the same logical request ID.
+Calling `continue()` on an empty or system-only transcript throws an error without consuming queues. Calling `continue()` on a non-assistant tail continues from the existing context (the loop polls steering messages at startup, while follow-ups wait until the response stops naturally). Pass `{ retryOf: omittedAssistantMessage }` to retry a previously omitted assistant reply under the same logical request ID.
 
 Because an assistant tail can't be sent directly as a new prompt, `continue()` falls back to one queued steering batch, or else one queued follow-up batch (respecting queue mode):
 
@@ -221,7 +223,7 @@ The following table lists every `AgentEvent` emitted to `agent.subscribe()` list
 | `tool_execution_update` | Tool streams a partial progress result. |
 | `tool_execution_end` | Tool finishes with `result`, `isError`, and optional `durationMs`. |
 
-`Agent.subscribe()` listeners receive `(event, signal)` and are awaited in registration order. Errors thrown or rejected by a listener propagate to the caller awaiting `prompt()` or `continue()`. `await agent.waitForIdle()` and `await agent.prompt(...)` settle only after all awaited `agent_end` listeners finish.
+`Agent` awaits `subscribe()` listeners in registration order, passing `(event, signal)` to each. Errors thrown or rejected by a listener propagate to the caller awaiting `prompt()` or `continue()`. `await agent.waitForIdle()` and `await agent.prompt(...)` settle only after all awaited `agent_end` listeners finish.
 
 ## Configure `Agent` options
 
@@ -232,21 +234,28 @@ const agent = new Agent({
   // Initial state: systemPrompt and tools seed the leading system message
   // unless messages already starts with one.
   initialState: {
-    systemPrompt: string,
-    model: Model<any>,
-    thinkingLevel: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max",
-    tools: AgentTool<any>[],
-    messages: AgentMessage[],
+    systemPrompt: "You are a helpful assistant.",
+    model,
+    // "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+    thinkingLevel: "medium",
+    tools: [],
+    messages: [],
   },
 
   // Required stream function receiving a normalized TranscriptContext
   streamFn: models.streamSimple.bind(models),
 
-  // Convert AgentMessage[] to LLM Message[] (required for custom message types; must not throw)
-  convertToLlm: (messages) => messages.filter(/* ... */),
+  // Convert AgentMessage[] to LLM Message[]
+  // (required for custom types; must not throw)
+  convertToLlm: (messages) =>
+    messages.filter((m) =>
+      ["system", "user", "assistant", "toolResult"].includes(m.role),
+    ),
 
-  // Optional transform before convertToLlm (for pruning or compaction; must not throw)
-  transformContext: async (messages, signal) => pruneOldMessages(messages),
+  // Optional transform before convertToLlm
+  // (for pruning or compaction; must not throw)
+  transformContext: async (messages, signal) =>
+    pruneOldMessages(messages, signal),
 
   // Queue drain modes: "one-at-a-time" (default) or "all"
   steeringMode: "one-at-a-time",
@@ -269,9 +278,9 @@ const agent = new Agent({
   // Transport ("auto" default, "sse", or "websocket"), retry cap, and inspection hooks
   transport: "auto",
   maxRetryDelayMs: 60_000,
-  onPayload: (payload, model) => payload,
-  onResponse: (response) => {},
-  onProviderStreamEvent: (event) => {},
+  onPayload: (payload, _model) => payload,
+  onResponse: (_response) => {},
+  onProviderStreamEvent: (_event) => {},
 
   // Rewrite a failed reply's error text before agent state and listeners see it,
   // for example to remove a credential the provider repeated
@@ -296,9 +305,9 @@ const agent = new Agent({
   prepareRequest: async ({ context }, signal) => ({
     context: { ...context, messages: await loadCanonicalMessages(signal) },
   }),
-  prepareNextTurn: async (signal) => undefined,
-  prepareNextTurnWithContext: async (turn, signal) => undefined,
-  finishTurn: async ({ message, toolResults }, signal) =>
+  prepareNextTurn: async (_signal) => undefined,
+  prepareNextTurnWithContext: async (_turn, _signal) => undefined,
+  finishTurn: async ({ message, toolResults }, _signal) =>
     shouldContinue(message, toolResults) ? { action: "continue" } : undefined,
 
   // Custom thinking token budgets for token-based providers
@@ -330,7 +339,7 @@ interface AgentState {
 
 Assigning `agent.state.tools = [...]` or `agent.state.messages = [...]` copies the top-level array before storing it, while mutating the returned array mutates live state. `agent.state.isStreaming` stays `true` until all awaited `agent_end` listeners settle.
 
-The transcript owns the system prompt and tool declarations: `agent.state.systemPrompt` is read-only and replays the transcript's system messages (see `SystemMessage` in [`@bastani/atomic-ai`](/libraries/ai)). Before each request, the loop diffs `agent.state.tools` against declared tools in the transcript and appends a system-message update when they change. To update the prompt mid-conversation, append a system message:
+The transcript owns the system prompt and tool declarations: `agent.state.systemPrompt` is read-only and replays the transcript's system messages (see [System messages and transcript normalization](/libraries/ai#system-messages-and-transcript-normalization)). Before each request, the loop diffs `agent.state.tools` against declared tools in the transcript and appends a system-message update when they change. To update the prompt mid-conversation, append a system message:
 
 ```typescript
 await agent.prompt([
@@ -459,7 +468,7 @@ When a tool fails, throw an error or return `{ content, details, structuredConte
 
 ### Run nested tools with `runToolCall()`
 
-When embedding [`@bastani/atomic-codemode`](/libraries/codemode) or MCP wrappers, invoke nested tools through `runToolCall()` so argument validation, `beforeToolCall`, and `afterToolCall` run consistently:
+When embedding [`@bastani/atomic-codemode`](/libraries/codemode) or Model Context Protocol (MCP) wrappers, invoke nested tools through `runToolCall()` so argument validation, `beforeToolCall`, and `afterToolCall` run consistently:
 
 ```typescript
 import {
@@ -478,7 +487,7 @@ const outcome: AgentToolCallOutcome = await runToolCall(toolCall, {
 // outcome: { toolCall, result, isError, durationMs? }
 ```
 
-For a full nested-tool integration example, see [Using with agent-core](/libraries/codemode#using-with-agent-core).
+For a full nested-tool integration example, see [Use with agent-core](/libraries/codemode#using-with-agent-core).
 
 ## Proxy usage
 
@@ -491,13 +500,13 @@ const agent = new Agent({
   streamFn: (model, context, options) =>
     streamProxy(model, context, {
       ...options,
-      authToken: AUTH_TOKEN,
-      proxyUrl: PROXY_URL,
+      authToken: "AUTH_TOKEN",
+      proxyUrl: "PROXY_URL",
     }),
 });
 ```
 
-Replace the following placeholders:
+Replace the following:
 
 - `AUTH_TOKEN`: your app's bearer token for authenticating with your proxy server.
 - `PROXY_URL`: the base URL of your proxy server, for example `https://api.example.com`.
@@ -509,7 +518,7 @@ Your proxy server must expose `POST PROXY_URL/api/stream` with the following con
 - **Request headers:** `Authorization: Bearer AUTH_TOKEN` and `Content-Type: application/json`.
 - **Request JSON body:** `{ model, context, options }`, where `model` is the serialized `Model`, `context` is the `TranscriptContext`, and `options` carries the serializable `SimpleStreamOptions` fields (`temperature`, `samplingParams`, `maxTokens`, `reasoning`, `cacheRetention`, `sessionId`, `disableContinuation`, `headers`, `metadata`, `transport`, `thinkingBudgets`, and `maxRetryDelayMs`).
 - **Error responses:** On non-2xx HTTP responses, `streamProxy()` reads `{ "error": "..." }` from the JSON response body when present (falling back to the HTTP status text) and emits a stream `error` event.
-- **Streaming response (SSE):** Return newline-delimited `data: <JSON>` lines where each payload is a `ProxyAssistantMessageEvent` (the same event vocabulary as `AssistantMessageEvent` with `partial` omitted to save bandwidth; `streamProxy()` reconstructs `partial` client-side).
+- **Streaming response (Server-Sent Events (SSE)):** Return newline-delimited `data: <JSON>` lines where each `<JSON>` payload is a `ProxyAssistantMessageEvent` (the same event vocabulary as `AssistantMessageEvent` with `partial` omitted to save bandwidth; `streamProxy()` reconstructs `partial` client-side).
 
 The following table lists every `ProxyAssistantMessageEvent` payload type:
 

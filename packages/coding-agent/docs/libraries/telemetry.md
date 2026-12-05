@@ -4,7 +4,7 @@ sidebarTitle: "@bastani/atomic-telemetry"
 description: "Instrument spans, metrics, and trace propagation using vendor-neutral contracts, typed schemas, trace rendering, and a conformance suite."
 ---
 
-Use `@bastani/atomic-telemetry` to add tracing, metrics, and cross-process trace propagation to TypeScript libraries and apps without tying your code to a specific observability vendor. The package ships no exporter and sends nothing on its own; you pass an adapter for OpenTelemetry, Sentry, logs, or your own storage.
+Use `@bastani/atomic-telemetry` to add tracing, metrics, and cross-process trace propagation to TypeScript libraries and apps without tying your code to a specific observability vendor. The package ships no exporter and sends nothing on its own; you pass an adapter for OpenTelemetry, Sentry, logs, or your own observability store.
 
 This page covers recording spans, propagating trace context, recording metrics, defining compile-time typed schemas, rendering trace trees, and testing custom adapters. For all published packages, see [Standalone libraries](/libraries).
 
@@ -60,7 +60,7 @@ const { traces } = await recorder.findTraces();
 if (traces[0]) console.log(renderTrace(traces[0].spans));
 ```
 
-Running the preceding example prints the recorded span, its attributes, and its duration in milliseconds:
+Confirm that running the preceding example prints the recorded span, its attributes, and its duration in milliseconds:
 
 ```text
 example.account.load example.account.id="acct-1" example.account.found=true (0.042ms)
@@ -94,20 +94,22 @@ example.account.load                         span
 `TelemetryContext.startSpan()` starts a span around a callback and passes a `TelemetrySpan` to it. Because `TelemetrySpan` extends `TelemetryContext`, you pass that span directly to child calls to nest spans explicitly without ambient globals:
 
 ```typescript
-return telemetryContext.startSpan(
-  { name: "example.parent" },
-  async (parentSpan) => {
-    return parentSpan.startSpan(
-      { name: "example.child" },
-      async (childSpan) => {
-        childSpan.addEvent("example.cache.lookup", {
-          "example.cache.hit": true,
-        });
-        return performWork();
-      },
-    );
-  },
-);
+async function runRequest(telemetryContext: TelemetryContext) {
+  return telemetryContext.startSpan(
+    { name: "example.parent" },
+    async (parentSpan) => {
+      return parentSpan.startSpan(
+        { name: "example.child" },
+        async (childSpan) => {
+          childSpan.addEvent("example.cache.lookup", {
+            "example.cache.hit": true,
+          });
+          return performWork();
+        },
+      );
+    },
+  );
+}
 ```
 
 There is no public `end()` method. `startSpan()` settles the span automatically when the callback returns, resolves, throws, or rejects. Contexts can expose optional `metrics?: TelemetryMetrics` and `propagation?: TelemetryPropagation` capabilities, which child spans and extracted parents inherit.
@@ -115,16 +117,18 @@ There is no public `end()` method. `startSpan()` settles the span automatically 
 For expected failures that return normally instead of throwing, call `span.setStatus()` explicitly before returning:
 
 ```typescript
-return telemetryContext.startSpan({ name: "example.save" }, async (span) => {
-  const result = await save();
-  if (!result.ok) {
-    span.setStatus({
-      status: "error",
-      error: { name: "SaveError", message: result.reason },
-    });
-  }
-  return result;
-});
+async function saveRecord(telemetryContext: TelemetryContext) {
+  return telemetryContext.startSpan({ name: "example.save" }, async (span) => {
+    const result = await save();
+    if (!result.ok) {
+      span.setStatus({
+        status: "error",
+        error: { name: "SaveError", message: result.reason },
+      });
+    }
+    return result;
+  });
+}
 ```
 
 ## Propagate traces and link spans
@@ -140,7 +144,7 @@ interface TelemetryPropagation {
 type TelemetryCarrier = Record<string, string>;
 ```
 
-Carriers are opaque JSON-safe string maps (for example, W3C `traceparent` and `tracestate` headers). Send only the serialized carrier across processes or networks, never a `TelemetryContext` or `TelemetrySpan`. Because `InMemoryTelemetryContext` also implements `TelemetryPropagation`, you can call `inject()` and `extract()` on it directly or through `.propagation`:
+Carriers are opaque JSON-safe string maps (for example, World Wide Web Consortium (W3C) `traceparent` and `tracestate` headers). Send only the serialized carrier across processes or networks, never a `TelemetryContext` or `TelemetrySpan`. Because `InMemoryTelemetryContext` also implements `TelemetryPropagation`, you can call `inject()` and `extract()` on it directly or through `.propagation`:
 
 ```typescript
 const caller = new InMemoryTelemetryContext();
@@ -180,11 +184,15 @@ Settled spans remain valid targets for `addLink()` and `inject()`; calling `addL
 Expose optional metrics on `context.metrics` so nested code can record measurements without separate setup. Because `InMemoryTelemetryContext` implements `TelemetryMetrics`, you can create counters, up-down counters, and histograms directly on it or on `context.metrics`:
 
 ```typescript
+import { InMemoryTelemetryContext } from "@bastani/atomic-telemetry";
+
+const telemetry = new InMemoryTelemetryContext();
+
 const bytes = telemetry.counter("network.bytes", {
   description: "Encoded WebSocket bytes",
   unit: "By",
 });
-bytes.add(encodedSize, { direction: "out" });
+bytes.add(256, { direction: "out" });
 
 const active = telemetry.upDownCounter("calls.active");
 active.add(1);
@@ -194,7 +202,7 @@ const duration = telemetry.histogram("call.duration", {
   unit: "ms",
   boundaries: [1, 10, 100, 1000],
 });
-duration.record(elapsedMs, { method: "read" }, currentSpan);
+duration.record(42, { method: "read" });
 ```
 
 Supply finite numbers and non-negative counter increments (up-down counters and histograms accept signed values). `histogram.record(value, attributes?, context?)` optionally attaches a span exemplar. Keep metric attributes strictly low-cardinality (such as direction, method, or provider—never request IDs, user IDs, prompts, or arbitrary paths).
@@ -321,11 +329,11 @@ The following table compares start and completion attributes in a span schema:
 | `startAttributes` | Passed in the `attributes` argument when calling `startSpan()`. | Explicit `required: true` or `required: false`. |
 | `endAttributes` | Added later through `span.setAttributes()` while the callback runs. | Always optional (calling zero times is valid). |
 
-Both attribute sets merge into the same span attribute map, where later defined values overwrite earlier ones and `undefined` values are ignored. Supported attribute types are `string`, `number`, `boolean`, and homogeneous arrays (`string[]`, `number[]`, `boolean[]`), with optional metadata fields `values`, `elementValues`, `examples`, `sensitive`, and `cardinality` (`"low"` or `"high"`). Descriptive `parents` rules accept `{ kind: "any" }`, `{ kind: "root_or_external" }`, or `{ kind: "spans", spans: [...] }`.
+Both attribute sets merge into the same span attribute map, where later defined values overwrite earlier ones and the span ignores `undefined` values. Supported attribute types are `string`, `number`, `boolean`, and homogeneous arrays (`string[]`, `number[]`, `boolean[]`), with optional metadata fields `values`, `elementValues`, `examples`, `sensitive`, and `cardinality` (`"low"` or `"high"`). Descriptive `parents` rules accept `{ kind: "any" }`, `{ kind: "root_or_external" }`, or `{ kind: "spans", spans: [...] }`.
 
 ## Query and render stored telemetry
 
-`TelemetryStore` separates reading settled telemetry from recording it, and is implemented by `InMemoryTelemetryContext` and persistent adapters. It provides three query methods:
+`TelemetryStore` separates reading settled telemetry from recording it; `InMemoryTelemetryContext` and persistent adapters implement it. It provides three query methods:
 
 - **`findTraces(query?)`:** Returns `Promise<{ traces: readonly StoredTrace[]; cursor?: string }>`, ordered newest trace start first. Supports filtering by `name`, inclusive `startMin` and `startMax`, `errors: true`, scalar `attributes`, `limit` (default `20`), and opaque `cursor`.
 - **`getTrace(traceId)`:** Returns `Promise<StoredTrace | undefined>`.
@@ -338,7 +346,7 @@ Use `renderTrace()` from `@bastani/atomic-telemetry/render` to format stored spa
 ```typescript
 import { renderTrace } from "@bastani/atomic-telemetry/render";
 
-const page = await telemetry.findTraces({ errors: true, limit: 10 });
+const page = await recorder.findTraces({ errors: true, limit: 10 });
 for (const trace of page.traces) {
   console.log(renderTrace(trace.spans));
 }
@@ -349,7 +357,7 @@ for (const trace of page.traces) {
 The package ships two ready-to-use `TelemetryContext` implementations:
 
 - **`NOOP_TELEMETRY_CONTEXT`:** Shared passive default when telemetry is off. Invokes callbacks synchronously, preserves return values and rejections (converting synchronous throws to rejected promises), exposes `NOOP_TELEMETRY_METRICS` and `NOOP_TELEMETRY_PROPAGATION`, and retains nothing.
-- **`InMemoryTelemetryContext`:** Process-local reference adapter for tests and diagnostics with deterministic IDs, JSON-safe cross-process carriers, unbounded in-memory storage, `getSpans()`, `getMetrics()`, and `TelemetryStore` queries. Create a fresh instance per test or recording scope.
+- **`InMemoryTelemetryContext`:** Process-local reference adapter for tests and diagnostics with deterministic IDs, JSON-safe cross-process carriers, unbounded in-memory recording, `getSpans()`, `getMetrics()`, and `TelemetryStore` queries. Create a fresh instance per test or recording scope.
 
 ### Build a custom adapter
 
@@ -357,8 +365,8 @@ Custom adapters implement `TelemetryContext` to bridge spans and metrics to your
 
 - Create a child span and invoke the callback synchronously, exactly once.
 - Preserve return values and rejections, converting synchronous throws into rejected promises with the same error.
-- Keep the span open until any returned promise settles; mark normal completion `ok` and throws or rejections `error` unless `setStatus()` was called.
-- Make `setStatus()` last-write-wins, merge `setAttributes()` (later defined values replace earlier ones; `undefined` is ignored), keep recording methods synchronous, and ignore calls after settlement.
+- Keep the span open until any returned promise settles; mark normal completion `ok` and throws or rejections `error` unless the callback called `setStatus()`.
+- Make `setStatus()` last-write-wins, merge `setAttributes()` (later defined values replace earlier ones; ignore `undefined` values), keep recording methods synchronous, and ignore calls after settlement.
 - Propagate optional `metrics` and `propagation` capabilities onto child spans, extracted parents, and inert fallback spans.
 
 ### Verify an adapter with conformance tests {#adapter-conformance}
@@ -413,7 +421,7 @@ await models.completeSimple(model, context, { telemetryContext: telemetry });
 Telemetry is diagnostic data, not durable app state. Never persist a `TelemetryContext`, `TelemetrySpan`, or vendor trace object inside records, messages, or snapshots, and never record prompts, completions, tool arguments or output, file contents, credentials, or raw headers unless your schema and data policy explicitly permit them.
 </Warning>
 
-An injected `TelemetryCarrier` can cross a network or process boundary and can be stored as optional diagnostic correlation data. `@bastani/atomic-telemetry` uses no `AsyncLocalStorage` or runtime-specific globals, so the root package runs in Node.js, Bun, browsers, and workers (individual adapters own their own runtime compatibility).
+You can send an injected `TelemetryCarrier` across a network or process boundary and store it as optional diagnostic correlation data. `@bastani/atomic-telemetry` uses no `AsyncLocalStorage` or runtime-specific globals, so the root package runs in Node.js, Bun, browsers, and workers (individual adapters own their own runtime compatibility).
 
 ## API reference
 
@@ -430,22 +438,22 @@ The following table summarizes core exports from `@bastani/atomic-telemetry`:
 | `InMemoryTelemetryContext` | Deterministic in-memory reference adapter. |
 | `RecordedTelemetrySpan`, `RecordedTelemetryEvent`, `RecordedTelemetryLink` | Normalized captured span snapshots. |
 | `TelemetryStore`, `StoredSpan`, `StoredTrace`, `StoredMetric`, `TraceQuery`, `MetricQuery` | Vendor-independent settled trace and metric query API. |
-| `telemetryNow()` | Monotonic-anchored wall-clock milliseconds used by `StoredSpan`. |
+| `telemetryNow()` | Gets monotonic-anchored wall-clock milliseconds since the epoch, used by `StoredSpan`. |
 
 The following table lists the subpath entry points and their exports:
 
 | Subpath | Exports |
 | --- | --- |
 | `@bastani/atomic-telemetry/render` | `renderTrace()` — formats `StoredSpan[]` into an indented chronological trace tree. |
-| `@bastani/atomic-telemetry/testing` | `createTelemetryAdapterConformance()`, `TelemetryAdapterFixture`, `TelemetryAdapterFixtureFactory`, `TelemetryAdapterConformanceCase`. |
+| `@bastani/atomic-telemetry/testing` | `createTelemetryAdapterConformance()` — creates runner-independent adapter conformance test cases; `TelemetryAdapterFixture`, `TelemetryAdapterFixtureFactory`, `TelemetryAdapterConformanceCase`. |
 
 The following table lists the primary schema helpers and types:
 
 | Export | Purpose |
 | --- | --- |
-| `defineTelemetrySchema()` | Typed identity helper for serializable schema definitions. |
-| `createTypedSpanStarter()` | Binds a parent context to one or more span schemas. |
-| `createTypedMetrics()`, `TypedTelemetryMetrics` | Binds metric names, kinds, metadata, and attributes to schemas. |
+| `defineTelemetrySchema()` | Returns the given serializable schema definition unchanged with literal type inference. |
+| `createTypedSpanStarter()` | Creates a span starter bound to a parent context and one or more span schemas. |
+| `createTypedMetrics()`, `TypedTelemetryMetrics` | Creates typed metric helpers bound to schema names, kinds, metadata, and attributes. |
 | `TelemetrySchemaDefinition`, `TelemetrySpanDefinition`, `TelemetryMetricDefinition` | Top-level schema, span, and metric definition shapes. |
 | `SchemaTelemetrySpan`, `SchemaTelemetryCounter`, `SchemaTelemetryHistogram` | Schema-constrained span and metric views. |
 | `TypedSpanStarter` | Exact span starter type with recursively child-bound callbacks. |

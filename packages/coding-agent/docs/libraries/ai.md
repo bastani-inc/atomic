@@ -28,11 +28,11 @@ npm install @bastani/atomic-ai
 The package exposes a minimal, side-effect-free root entry point plus focused subpaths:
 
 - **Root `@bastani/atomic-ai`:** `createModels`, `createProvider`, `Type`/`Static`/`TSchema` (re-exported from TypeBox), thinking helpers (`DEFAULT_THINKING_BUDGETS`, `fittedThinkingBudget`, `thinkingBudgetForLevel`, `getSupportedThinkingLevels`, `clampThinkingLevel`), `OAuthRefreshRejectedError`, `GitHubCopilot*Error`, `cleanupSessionResources`, and `PI_AI_VERSION` (intentionally retains its legacy `PI_` prefix for compatibility).
-- **Subpaths:** `@bastani/atomic-ai/models`, `@bastani/atomic-ai/providers/<provider>`, `@bastani/atomic-ai/providers/all`, `@bastani/atomic-ai/api/<api-id>`, `@bastani/atomic-ai/utils/*`, `@bastani/atomic-ai/session-resources`, `@bastani/atomic-ai/bedrock-provider`, `@bastani/atomic-ai/lazy-bedrock-provider`, `@bastani/atomic-ai/oauth`, `@bastani/atomic-ai/bun-oauth`, `@bastani/atomic-ai/lazy-oauth`, and `@bastani/atomic-ai/compat`.
+- **Subpaths:** `@bastani/atomic-ai/models`, `@bastani/atomic-ai/providers/<provider>` (for any provider ID), `@bastani/atomic-ai/providers/all`, `@bastani/atomic-ai/api/<api-id>` (for any API ID), `@bastani/atomic-ai/utils/*`, `@bastani/atomic-ai/session-resources`, `@bastani/atomic-ai/bedrock-provider`, `@bastani/atomic-ai/lazy-bedrock-provider`, `@bastani/atomic-ai/oauth`, `@bastani/atomic-ai/bun-oauth`, `@bastani/atomic-ai/lazy-oauth`, and `@bastani/atomic-ai/compat`.
 
 ## Quick start
 
-Export `OPENAI_API_KEY`, then build a `Models` collection and run a streaming or non-streaming request. `builtinModels()` registers every built-in provider; apps optimizing bundle size register individual provider factories instead (see [Provider factories](#provider-factories) and [Bundling and tree shaking](#bundling-and-tree-shaking)).
+Export `OPENAI_API_KEY`, then build a `Models` collection and run a streaming or non-streaming request. `builtinModels()` registers every built-in provider; apps optimizing bundle size register individual provider factories instead (see [Provider factories](#provider-factories) and [Bundle and tree-shake](#bundling-and-tree-shaking)).
 
 ### Stream with tool calls
 
@@ -194,7 +194,7 @@ for (const block of response.content) {
 }
 ```
 
-Snippets throughout the rest of this page assume a `models` collection configured with the relevant providers.
+Confirm that running the script prints a one-sentence summary of HTTP 429 without errors. Snippets throughout the rest of this page assume a `models` collection configured with the relevant providers.
 
 `usage.cost.total` holds the best available total cost. `usage.cost.totalFromProvider` is `true` when `usage.cost.total` comes directly from provider billing (such as OpenRouter chat responses, including both the OpenRouter fee and upstream Bring Your Own Key (BYOK) inference cost) and `false` (or omitted) when estimated from catalog rates. The `input`, `output`, `cacheRead`, and `cacheWrite` breakdown fields remain catalog estimates and might not sum to a provider-reported total.
 
@@ -212,7 +212,7 @@ The following providers ship built in:
 - **Azure:** Azure OpenAI Responses and Microsoft Foundry Chat Completions.
 - **Amazon Bedrock:** AWS Converse streaming models.
 - **GitHub Copilot:** Token or OAuth subscription.
-- **OpenRouter:** API key or OAuth PKCE (chat, image, and classifier models).
+- **OpenRouter:** API key or OAuth Proof Key for Code Exchange (PKCE) (chat, image, and classifier models).
 - **Vercel AI Gateway:** Chat and classifier models.
 - **Cloudflare AI Gateway** and **Cloudflare Workers AI** (chat and classifier models).
 - **TypeSafe:** System One classifier API.
@@ -367,7 +367,7 @@ Static built-in providers treat `refresh()` as a no-op. See [Build a custom prov
 
 ## Authentication and request headers
 
-Every provider owns its auth, covering stored credentials, environment variables, ambient cloud identities (AWS profiles, Google Application Default Credentials), and OAuth sign-in and refresh flows.
+Every provider owns its auth, covering stored credentials, environment variables, ambient cloud identities (AWS profiles, Google Application Default Credentials (ADC)), and OAuth sign-in and refresh flows.
 
 ### How auth resolves
 
@@ -378,10 +378,12 @@ When you call `models.stream()` or `models.complete()`, the collection resolves 
 await models.complete(model, context);
 
 // Explicit apiKey overrides provider resolution
-await models.complete(model, context, { apiKey: API_KEY });
+await models.complete(model, context, { apiKey: "API_KEY" });
 ```
 
-Replace `API_KEY` with your provider API key.
+Replace the following:
+
+- `API_KEY`: your provider API key.
 
 To inspect auth resolution without making an LLM request, call `models.getAuth()` with either a provider ID or a `Model` (passing a model also merges static `model.headers`):
 
@@ -399,7 +401,7 @@ if (modelAuth) {
 
 `getAuth()` refreshes expired OAuth tokens when needed and can return auth-derived `apiKey`, `headers`, or `baseUrl`. It resolves `undefined` for unconfigured providers and rejects with `ModelsError` on failure (`"oauth"` when token refresh fails, preserving the stored credential for re-authentication; `"auth"` for key resolution or credential-store errors). Streaming calls report the same failures as stream `error` events.
 
-A provider can reuse another provider's stored API key instead of requiring a separate sign-in by listing provider IDs in `ApiKeyAuth.borrowCredentialsFrom` or using `sharedApiKeyAuth(name, envVars, providerIds)`. Stored OAuth credentials are skipped when borrowing, and environment variables apply when no stored key qualifies. Built-in examples:
+A provider can reuse another provider's stored API key instead of requiring a separate sign-in by listing provider IDs in `ApiKeyAuth.borrowCredentialsFrom` or using `sharedApiKeyAuth(name, envVars, providerIds)`. Borrowing skips stored OAuth credentials and falls back to environment variables when no stored key qualifies. The following built-in providers borrow API keys:
 
 - `openai-images` and `openai-decisions` borrow from `["openai-api", "openai"]`, then fall back to `OPENAI_API_KEY`.
 - `google-decisions` borrows from `["google"]`, then falls back to `GEMINI_API_KEY` and `GOOGLE_API_KEY`.
@@ -489,13 +491,19 @@ API-key credentials match Atomic's `auth.json` discriminator and can bundle prov
 ```typescript
 const credential = {
   type: "api_key",
-  key: API_KEY,
+  key: "API_KEY",
   env: {
-    CLOUDFLARE_ACCOUNT_ID: ACCOUNT_ID,
-    CLOUDFLARE_GATEWAY_ID: GATEWAY_ID,
+    CLOUDFLARE_ACCOUNT_ID: "ACCOUNT_ID",
+    CLOUDFLARE_GATEWAY_ID: "GATEWAY_ID",
   },
 } as const;
 ```
+
+Replace the following:
+
+- `API_KEY`: your provider API key.
+- `ACCOUNT_ID`: your Cloudflare account ID.
+- `GATEWAY_ID`: your Cloudflare AI Gateway ID.
 
 ### Environment variables
 
@@ -537,7 +545,7 @@ Built-in providers read these environment variables in Node.js (in browsers, pas
 | Xiaomi MiMo Token Plan (`cn` / `ams` / `sgp`) | `XIAOMI_TOKEN_PLAN_CN_API_KEY` / `XIAOMI_TOKEN_PLAN_AMS_API_KEY` / `XIAOMI_TOKEN_PLAN_SGP_API_KEY` |
 | GitHub Copilot | `COPILOT_GITHUB_TOKEN` |
 
-Amazon Bedrock resolves ambient AWS credentials (`AWS_PROFILE`, access key pairs, `AWS_BEARER_TOKEN_BEDROCK`, ECS task roles, and web identity tokens). Vertex AI resolves either an explicit API key or gcloud Application Default Credentials (ADC) plus project and location.
+Amazon Bedrock resolves ambient AWS credentials (`AWS_PROFILE`, access key pairs, `AWS_BEARER_TOKEN_BEDROCK`, Amazon Elastic Container Service (ECS) task roles, and web identity tokens). Vertex AI resolves either an explicit API key or gcloud ADC plus project and location.
 
 ### Override environment variables per request
 
@@ -552,12 +560,18 @@ if (!model) throw new Error("Model not found");
 
 const response = await models.complete(model, context, {
   env: {
-    CLOUDFLARE_API_KEY: CLOUDFLARE_API_KEY,
-    CLOUDFLARE_ACCOUNT_ID: ACCOUNT_ID,
-    CLOUDFLARE_GATEWAY_ID: GATEWAY_ID,
+    CLOUDFLARE_API_KEY: "CLOUDFLARE_API_KEY",
+    CLOUDFLARE_ACCOUNT_ID: "ACCOUNT_ID",
+    CLOUDFLARE_GATEWAY_ID: "GATEWAY_ID",
   },
 });
 ```
+
+Replace the following:
+
+- `CLOUDFLARE_API_KEY`: your Cloudflare API token.
+- `ACCOUNT_ID`: your Cloudflare account ID.
+- `GATEWAY_ID`: your Cloudflare AI Gateway ID.
 
 ## Tools and streaming events
 
@@ -612,7 +626,7 @@ const strictTool: Tool = {
 };
 ```
 
-OpenAI Responses and Chat Completions also support grammar-constrained custom tools using OpenAI Lark or regex variants (Lark takes precedence if both are provided, falling back to normal function tools when unsupported). Support is controlled by `compat.supportsOpenAIGrammarTools` (enabled in the generated catalog for GPT-5+ models on endpoints that pass custom tools through: OpenAI, OpenAI Codex, Azure OpenAI Responses, GitHub Copilot, OpenCode, and Cloudflare AI Gateway, and off on gateways that rewrite schemas such as OpenRouter). Native grammar tools require an object schema with one required string property:
+OpenAI Responses and Chat Completions also support grammar-constrained custom tools using OpenAI Lark or regex variants (Lark takes precedence if both are provided, falling back to normal function tools when unsupported). `compat.supportsOpenAIGrammarTools` controls grammar tool support (enabled in the generated catalog for GPT-5+ models on endpoints that pass custom tools through: OpenAI, OpenAI Codex, Azure OpenAI Responses, GitHub Copilot, OpenCode, and Cloudflare AI Gateway, and off on gateways that rewrite schemas such as OpenRouter). Native grammar tools require an object schema with one required string property:
 
 ```typescript
 const patchTool: Tool = {
@@ -769,10 +783,10 @@ The following table lists every `AssistantMessageEvent` type:
 | --- | --- | --- |
 | `start` | Stream begins | `partial`: Initial assistant message |
 | `text_start` | Text block starts | `contentIndex`: Position in `content` |
-| `text_delta` | Text chunk arrives | `delta`: New text, `contentIndex`: Position |
+| `text_delta` | Text chunk arrives | `delta`: Appended text, `contentIndex`: Position |
 | `text_end` | Text block finishes | `content`: Full text, `contentIndex`: Position |
 | `thinking_start` | Thinking block starts | `contentIndex`: Position in `content` |
-| `thinking_delta` | Thinking chunk arrives | `delta`: New text, `contentIndex`: Position |
+| `thinking_delta` | Thinking chunk arrives | `delta`: Appended text, `contentIndex`: Position |
 | `thinking_end` | Thinking block finishes | `content`: Full thinking, `contentIndex`: Position |
 | `toolcall_start` | Tool call starts | `contentIndex`: Position in `content` |
 | `toolcall_delta` | Tool arguments stream | `delta`: JSON chunk, `partial.content[contentIndex].arguments`: Partial parsed args |
@@ -851,7 +865,9 @@ for (const block of result.output) {
 }
 ```
 
-`generateImages()` never rejects on failure: unknown providers, unconfigured auth, missing image implementations, and provider errors return an `AssistantImages` with `stopReason: "error"`. Outputs in `AssistantImages.output` can include both `ImageContent` and `TextContent` blocks, and calls accept common options (`apiKey`, `signal`, `headers`, `onPayload`, `onResponse`). Check `model.input` and `model.output` to see whether a model accepts input images or returns text alongside images:
+`generateImages()` never rejects on failure: unknown providers, unconfigured auth, missing image implementations, and provider errors return an `AssistantImages` with `stopReason: "error"`. Outputs in `AssistantImages.output` can include both `ImageContent` and `TextContent` blocks, and calls accept common options (`apiKey`, `signal`, `headers`, `onPayload`, `onResponse`). Check `model.input` and `model.output` to see whether a model accepts input images or returns text alongside images.
+
+To edit an existing image, include an image block alongside your text prompt:
 
 ```typescript
 import { readFileSync } from "node:fs";
@@ -903,7 +919,7 @@ models.setProvider(pixels);
 
 ### OpenAI Images API
 
-The `openai-images` provider serves OpenAI's GPT Image models (`gpt-image-2.6-sunburst`, `gpt-image-2.6-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.5-flare`, `gpt-image-2`, `gpt-image-1.5`, `gpt-image-1`, and `gpt-image-1-mini`). It borrows the API key stored for `openai-api`, then `openai`, then `OPENAI_API_KEY`. ChatGPT OAuth credentials on `openai` are skipped, so if only OAuth is stored, `generateImages()` returns `Provider is not configured: openai-images`.
+The `openai-images` provider serves OpenAI's GPT Image models (`gpt-image-2.6-sunburst`, `gpt-image-2.6-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.5-flare`, `gpt-image-2`, `gpt-image-1.5`, `gpt-image-1`, and `gpt-image-1-mini`). It borrows the API key stored for `openai-api`, then `openai`, then `OPENAI_API_KEY`. `openai-images` skips ChatGPT OAuth credentials on `openai`, so if only OAuth is stored, `generateImages()` returns `Provider is not configured: openai-images`.
 
 Text blocks become the `prompt`. Requests without input images call `/images/generations`; requests with input images call `/images/edits` and upload each image block:
 
@@ -1111,7 +1127,7 @@ Custom classifier providers register models and implementations under `classifie
 
 ## Thinking and reasoning
 
-Reasoning models emit their thought process in `thinking` content blocks. Check `model.reasoning` to test support; reasoning options passed to non-reasoning models are ignored.
+Reasoning models emit their thought process in `thinking` content blocks. Check `model.reasoning` to test support; non-reasoning models ignore reasoning options.
 
 ### Unified reasoning interface (`streamSimple` and `completeSimple`)
 
@@ -1410,7 +1426,7 @@ const ollamaReasoningModel: Model<"openai-completions"> = {
 
 ### Call API implementations directly
 
-Every built-in API module under `@bastani/atomic-ai/api/<api-id>` exports `stream` and `streamSimple` with full option typing. Direct calls bypass provider auth and context normalization, so pass `apiKey` explicitly and wrap `context` in `normalizeContext()`:
+Every built-in API module under `@bastani/atomic-ai/api/<api-id>` exports `stream` and `streamSimple` with full option typing for any API ID listed in the following table. Direct calls bypass provider auth and context normalization, so pass `apiKey` explicitly and wrap `context` in `normalizeContext()`:
 
 ```typescript
 import { normalizeContext } from "@bastani/atomic-ai";
@@ -1425,7 +1441,7 @@ const responseStream = stream(claudeModel, normalizeContext(context), {
 
 The following table lists all built-in chat API modules and their options types:
 
-| API ID (`@bastani/atomic-ai/api/<id>`) | Options type |
+| API ID (`@bastani/atomic-ai/api/<api-id>`) | Options type |
 | --- | --- |
 | `anthropic-messages` | `AnthropicOptions` |
 | `openai-completions` | `OpenAICompletionsOptions` |
@@ -1438,9 +1454,9 @@ The following table lists all built-in chat API modules and their options types:
 | `bedrock-converse-stream` | `BedrockOptions` |
 | `pi-messages` | `PiMessagesOptions` |
 
-Importing `@bastani/atomic-ai/api/<id>` loads its SDK immediately; the `./api/<id>.lazy` wrappers defer loading until the first request when the bundler supports code splitting.
+Importing `@bastani/atomic-ai/api/<api-id>` loads its SDK immediately; the `./api/<api-id>.lazy` wrappers defer loading until the first request when the bundler supports code splitting.
 
-**Anthropic message threads (beta):** When `sessionId` is set and `cacheRetention` isn't `"none"`, Anthropic requests continue from the previous reply on the server (`message-threads-2026-08-12` beta) and send only new messages, falling back automatically to the full request if earlier history changed. Threads are enabled by default only when `baseUrl` points to `api.anthropic.com`; set `compat.supportsMessageThreads` to override for compatible gateways. Requests with a caller-supplied `client` never use threads. Pass `disableContinuation: true` on repeated requests such as cache warming, and call `cleanupSessionResources(sessionId)` when a session ends.
+**Anthropic message threads (beta):** When `sessionId` is set and `cacheRetention` isn't `"none"`, Anthropic requests continue from the previous reply on the server (`message-threads-2026-08-12` beta) and send only subsequent messages, falling back automatically to the full request if earlier history changed. `@bastani/atomic-ai` enables threads by default only when `baseUrl` points to `api.anthropic.com`; set `compat.supportsMessageThreads` to override for compatible gateways. Requests with a caller-supplied `client` never use threads. Pass `disableContinuation: true` on repeated requests such as cache warming, and call `cleanupSessionResources(sessionId)` when a session ends.
 
 ### OpenAI compatibility settings {#openai-compatibility-settings}
 
@@ -1485,41 +1501,58 @@ interface OpenAICompletionsCompat {
     | "qwen-chat-template"
     | "string-thinking"
     | "ant-ling";
-  chatTemplateKwargs?: Record<
-    string,
-    string | number | boolean | null | { $var: "thinking.enabled" | "thinking.effort" | "thinking.budget"; omitWhenOff?: boolean }
-  >;
-  chatTemplateArgs?: Record<
-    string,
-    string | number | boolean | null | { $var: "thinking.enabled" | "thinking.effort" | "thinking.budget"; omitWhenOff?: boolean }
-  >;
-  thinkingTokenBudgetField?: "thinking_token_budget" | "thinking_budget" | "thinking_budget_tokens";
-  supportsThinkingTokenBudget?: boolean; // Alias for thinkingTokenBudgetField: "thinking_token_budget"
+  chatTemplateKwargs?: Record<string, ChatTemplateKwargValue>;
+  chatTemplateArgs?: Record<string, ChatTemplateKwargValue>;
+  thinkingTokenBudgetField?:
+    | "thinking_token_budget"
+    | "thinking_budget"
+    | "thinking_budget_tokens";
+  // Alias for thinkingTokenBudgetField: "thinking_token_budget"
+  supportsThinkingTokenBudget?: boolean;
   zaiToolStream?: boolean;
   cacheControlFormat?: "anthropic";
   openRouterRouting?: OpenRouterRouting;
   vercelGatewayRouting?: VercelGatewayRouting;
   vllmPriority?: number;
 }
+
+type ChatTemplateKwargValue =
+  | string
+  | number
+  | boolean
+  | null
+  | {
+      $var: "thinking.enabled" | "thinking.effort" | "thinking.budget";
+      omitWhenOff?: boolean;
+    };
 ```
 
 The following type summarizes `OpenAIResponsesCompat` fields:
 
 ```typescript
 interface OpenAIResponsesCompat {
-  supportsDeveloperRole?: boolean;            // Default: true
-  supportsMidConvoSystemMessages?: boolean;   // Default: false
+  supportsDeveloperRole?: boolean;          // Default: true
+  supportsMidConvoSystemMessages?: boolean; // Default: false
   sessionAffinityFormat?: "openai" | "openai-nosession" | "openrouter";
-  sendIdempotencyKey?: boolean;               // Default: false (not used on Codex or Azure Responses)
+  // Default: false (not used on Codex or Azure Responses)
+  sendIdempotencyKey?: boolean;
   promptCacheKeyMode?: "auto" | "enabled" | "disabled";
-  supportsLongCacheRetention?: boolean;       // Uses prompt_cache_options.ttl: "30m" on GPT-5.6+ and prompt_cache_retention: "24h" earlier (default: true)
+  // Uses prompt_cache_options.ttl: "30m" on GPT-5.6+ and
+  // prompt_cache_retention: "24h" on earlier models (default: true)
+  supportsLongCacheRetention?: boolean;
   supportsStrictMode?: boolean;
-  supportsOpenAIGrammarTools?: boolean;       // Default: false
-  supportsAdditionalTools?: boolean;          // Message-anchored additional_tools items (default: false)
-  supportsToolSearch?: boolean;               // Client-executed tool search (default: false)
-  supportsExplicitPromptCacheMode?: boolean;  // Accepts prompt_cache_options (default: false)
-  supportsMidConvoEffort?: boolean;           // Sends configuration_update items on thinking changes (default: false)
-  supportsMaxOutputTokens?: boolean;          // Set false for Codex-protocol gateways that reject max_output_tokens (default: true)
+  supportsOpenAIGrammarTools?: boolean; // Default: false
+  // Message-anchored additional_tools (default: false)
+  supportsAdditionalTools?: boolean;
+  // Client-executed tool search (default: false)
+  supportsToolSearch?: boolean;
+  // Accepts prompt_cache_options (default: false)
+  supportsExplicitPromptCacheMode?: boolean;
+  // Sends configuration_update items on thinking changes (default: false)
+  supportsMidConvoEffort?: boolean;
+  // Set false for Codex-protocol gateways that reject
+  // max_output_tokens (default: true)
+  supportsMaxOutputTokens?: boolean;
 }
 ```
 
@@ -1608,7 +1641,7 @@ const thinker = multiModel.getModel("faux-thinker");
 console.log(thinker?.reasoning, faux.getPendingResponseCount(), faux.state.callCount);
 ```
 
-Key `fauxProvider()` behaviors:
+`fauxProvider()` follows these behaviors:
 
 - Responses drain in request start order. An empty queue returns an error assistant message (`"No more faux responses queued"`).
 - Call `faux.setResponses([...])` to replace the queue and `faux.appendResponses([...])` to append.
@@ -1651,7 +1684,7 @@ context.messages.push(
   await models.completeSimple(claude, context, { reasoning: "medium" }),
 );
 
-// GPT-5 sees Claude's answer without Claude's thinking block
+// GPT-5 receives Claude's answer without Claude's thinking block
 const gpt5 = models.getModel("openai", "gpt-5-mini")!;
 context.messages.push({
   role: "user",
@@ -1697,7 +1730,7 @@ Models with `supportsMidConvoSystemMessages` receive updates in place; others re
 
 - **Anthropic (`supportsMidConvoToolChanges`):** Uses the `inline-tools-2026-09-15` beta to keep initial top-level tools and a deferred placeholder fixed, emitting `tool_addition` and `tool_removal` blocks without breaking the cached prefix (requires at least one initial tool).
 - **OpenAI Responses (`supportsAdditionalTools`):** Declares every tool in `additional_tools` items (initial tools at input head, additions or redefinitions at their message) with no top-level tool list; removals are announced as text because `additional_tools` can't delete a tool.
-- **OpenAI Responses (`supportsToolSearch` only) and OpenAI Completions (`supportsMidConvoToolAdditions`):** Anchors new tools at their message, consolidating state into the top-level list once on any removal or redeclared name.
+- **OpenAI Responses (`supportsToolSearch` only) and OpenAI Completions (`supportsMidConvoToolAdditions`):** Anchors added tools at their message, consolidating state into the top-level list once on any removal or redeclared name.
 
 ## Serialize contexts and models
 
@@ -1748,11 +1781,13 @@ const response = await models.complete(
   {
     messages: [{ role: "user", content: "Hello!", timestamp: Date.now() }],
   },
-  { apiKey: API_KEY },
+  { apiKey: "API_KEY" },
 );
 ```
 
-Replace `API_KEY` with a short-lived or demo key.
+Replace the following:
+
+- `API_KEY`: a short-lived or demo provider API key.
 
 <Warning>
 Exposing API keys in frontend browser code lets anyone extract and abuse them. Use direct browser keys only for local demos or internal tools; in production, proxy requests through a server (see [`streamProxy()` in `@bastani/atomic-agent-core`](/libraries/agent-core#proxy-usage)).
@@ -1763,7 +1798,7 @@ Keep two browser limits in mind:
 - **Amazon Bedrock** (`bedrock-converse-stream`) is Node.js-only. Its models can appear in catalogs, and calls fail at runtime in browsers.
 - **OAuth sign-in flows** are Node.js-only and lazy-loaded behind bundler-opaque imports. Registering an OAuth-capable provider doesn't pull Node.js code into browser bundles; only calling `login()` would.
 
-## Bundling and tree shaking
+## Bundle and tree-shake {#bundling-and-tree-shaking}
 
 For minimal bundles, import `createModels` from `@bastani/atomic-ai/models` and only the specific provider factories you use:
 
@@ -1775,7 +1810,7 @@ const models = createModels();
 models.setProvider(openaiProvider());
 ```
 
-Bundling rules:
+Follow these bundling rules:
 
 - `@bastani/atomic-ai` imports no built-in catalogs, provider factories, or provider SDKs.
 - `@bastani/atomic-ai/providers/<provider>` imports only that provider's catalog and lazy API wrapper.
@@ -1786,7 +1821,7 @@ Bundling rules:
 
 ### Bundle Bedrock, OAuth, and CommonJS SDKs in Node.js
 
-For single-file Node.js ESM bundles where an SDK dependency calls dynamic CommonJS `require()`, add a `createRequire` banner. With esbuild:
+For single-file Node.js ECMAScript module (ESM) bundles where an SDK dependency calls dynamic CommonJS `require()`, add a `createRequire` banner. For example, with esbuild, run the following command:
 
 ```bash
 esbuild app.js --bundle --platform=node --format=esm \
@@ -1868,7 +1903,7 @@ await models.logout("anthropic");
 
 Pass an optional fourth `LoginOptions` argument (`{ getDeviceId?, agentName? }`) when signing in to OpenAI or Codex:
 
-- **`getDeviceId`:** For OpenAI Sign in with ChatGPT, return a stable persisted installation UUID on every sign-in. Direct ChatGPT access omits unsupported temperature, output-token limits, and cache-retention fields; check [ChatGPT usage](https://chatgpt.com/settings/usage) if your shared subscription limit is reached.
+- **`getDeviceId`:** For OpenAI Sign in with ChatGPT, return a stable persisted installation UUID on every sign-in. Direct ChatGPT access omits unsupported temperature, output-token limits, and cache-retention fields; see [ChatGPT usage](https://chatgpt.com/settings/usage) if your shared subscription limit is reached.
 - **`agentName`:** Sets the OpenAI ChatGPT sign-in app name hint or Codex browser sign-in originator (ChatGPT defaults to `Atomic`).
 
 The `@bastani/atomic-ai/oauth` entry point exports only compatibility type declarations; drive OAuth flows through `models.login()` and `CredentialStore`.
@@ -1884,6 +1919,8 @@ npx @bastani/atomic-ai login anthropic # Sign in to a specific OAuth provider
 ```
 
 ## Provider-specific notes
+
+The following sections document setup, reasoning, and feature behavior unique to specific providers.
 
 ### Vertex AI
 
@@ -1904,11 +1941,16 @@ Vertex AI supports either a Google Cloud API key or Application Default Credenti
   export GOOGLE_APPLICATION_CREDENTIALS="SERVICE_ACCOUNT_JSON_PATH"
   ```
 
-Replace `GCP_PROJECT_ID` with your Google Cloud project ID and `SERVICE_ACCOUNT_JSON_PATH` with the path to your service-account key file. For details, see [Application Default Credentials](https://cloud.google.com/docs/authentication/application-default-credentials).
+Replace the following:
+
+- `GCP_PROJECT_ID`: your Google Cloud project ID.
+- `SERVICE_ACCOUNT_JSON_PATH`: filesystem path to your service-account JSON key file.
+
+For details, see [Application Default Credentials](https://cloud.google.com/docs/authentication/application-default-credentials).
 
 ### Azure
 
-Azure supports both Azure OpenAI Responses (`azure-openai-responses`) and Microsoft Foundry Chat Completions (`openai-completions`, such as `deepseek-v4-pro`). Set `AZURE_OPENAI_API_KEY` and either `AZURE_OPENAI_BASE_URL` or `AZURE_OPENAI_RESOURCE_NAME`. `AZURE_OPENAI_BASE_URL` accepts `https://RESOURCE.openai.azure.com`, `https://RESOURCE.cognitiveservices.azure.com`, and `https://RESOURCE.ai.azure.com` (including `*.services.ai.azure.com`); root endpoints normalize to `/openai/v1` automatically.
+Azure supports both Azure OpenAI Responses (`azure-openai-responses`) and Microsoft Foundry Chat Completions (`openai-completions`, such as `deepseek-v4-pro`). Set `AZURE_OPENAI_API_KEY` and either `AZURE_OPENAI_BASE_URL` or `AZURE_OPENAI_RESOURCE_NAME`. `AZURE_OPENAI_BASE_URL` accepts `https://RESOURCE.openai.azure.com`, `https://RESOURCE.cognitiveservices.azure.com`, and `https://RESOURCE.ai.azure.com` (including `*.services.ai.azure.com`), where `RESOURCE` is your Azure resource name; root endpoints normalize to `/openai/v1` automatically.
 
 Override the API version with `AZURE_OPENAI_API_VERSION` (default `v1`). Deployment names default to model IDs and can be overridden with `azureDeploymentName` or `AZURE_OPENAI_DEPLOYMENT_NAME_MAP` using comma-separated `model-id=deployment` pairs (for example, `gpt-4o-mini=my-deployment,gpt-4o=prod`). Legacy deployment-based URLs aren't supported.
 
@@ -1929,8 +1971,9 @@ The following table shows reasoning levels for GPT-6.1 and GPT-6.2 models across
 If GitHub Copilot returns `"The requested model is not supported"`, enable the model in VS Code:
 
 1. Open **Copilot Chat** in VS Code.
-2. Click the model selector and pick the model marked with a warning icon.
-3. Click **Enable**.
+2. Click the model selector.
+3. Select the model marked with a warning icon.
+4. Click **Enable**. The model becomes available to your GitHub Copilot requests.
 
 ### Fireworks deferred tools
 
@@ -1961,7 +2004,7 @@ The following table maps legacy global calls to the `Models` API:
 | `registerFauxProvider()` | `fauxProvider()` + `models.setProvider()` |
 | `getImageModel("openrouter", id)`, `generateImages(model, ctx, { apiKey })` | `models.getModelOfType("image", "openrouter", id)` + `models.generateImages(model, ctx)` |
 
-Image models live on regular providers (`createProvider({ models, images })`), typed as `ImageModel` and `ImageApi` with `type: "image"`. The removed separate `ImagesModels`/`ImagesProvider` helpers (`createImagesModels()`, `createImagesProvider()`, `openrouterImagesProvider()`, `builtinImagesModels()`) are replaced by `builtinModels()`, `models.getModelOfType("image", ...)`, and `createProvider({ models, images })`.
+Image models live on regular providers (`createProvider({ models, images })`), typed as `ImageModel` and `ImageApi` with `type: "image"`. Use `builtinModels()`, `models.getModelOfType("image", ...)`, and `createProvider({ models, images })` instead of the removed `ImagesModels` and `ImagesProvider` helpers (`createImagesModels()`, `createImagesProvider()`, `openrouterImagesProvider()`, `builtinImagesModels()`).
 
 ## Troubleshooting
 

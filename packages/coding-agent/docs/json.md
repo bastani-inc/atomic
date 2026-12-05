@@ -27,7 +27,9 @@ atomic --mode json "List the TypeScript files in src/"
 To run multiple prompts in sequence within the same session, pass them as separate positional arguments:
 
 ```bash
-atomic --mode json "List the TypeScript files in src/" "Summarize the entry points"
+atomic --mode json \
+  "List the TypeScript files in src/" \
+  "Summarize the entry points"
 ```
 
 Confirm that stdout prints one JSON object per line ending with `{"type":"agent_settled","aborted":false}` and the command exits with status `0`.
@@ -38,7 +40,7 @@ JSON mode supports the following input and isolation options:
 
 - **Piped stdin and `@file` attachments:** Like [Print mode](/guides/non-interactive), JSON mode accepts piped stdin (`git diff | atomic --mode json "Review this diff"`) and `@file` or image arguments. Atomic prepends piped stdin ahead of positional prompt text.
 - **Extension commands as prompts:** Positional prompts can invoke extension commands such as `"/mycommand"`. If a command queues turns through `atomic.sendMessage()`, JSON mode waits for those queued turns to settle before running the next prompt or exiting.
-- **Per-process session storage isolation:** Pass `--storage '<json>'`, `--storage-file <path>`, or `--session-store <path>` (with optional `--session-prefix <prefix>`), or set `ATOMIC_STORAGE` or `ATOMIC_SESSIONS_STORAGE`, to isolate CI or script runs without editing saved settings. See [Selecting storage per process](/storage#selecting-storage-per-process).
+- **Per-process session storage isolation:** Pass `--storage <json>`, `--storage-file <path>`, or `--session-store <path>` (with optional `--session-prefix <prefix>`), or set `ATOMIC_STORAGE` or `ATOMIC_SESSIONS_STORAGE`, to isolate CI or script runs without editing saved settings. See [Selecting storage per process](/storage#selecting-storage-per-process).
 
 <Note>
 If a saved default `provider/model` names an unsupported provider or a session storage override fails with `StorageConfigError`, JSON mode writes the diagnostic to stderr and exits with code `1`. Stdout can contain loading events, but not a model reply. Supported providers with an unknown model or missing credentials fall back through normal model selection.
@@ -51,7 +53,7 @@ Each line on stdout is one JSON object terminated by `\n`. [Loading events](/ses
 With `--no-session`, the session header describes the in-memory session:
 
 ```json
-{"type":"session","version":4,"id":"uuid","createdAt":"2026-01-01T00:00:00.000Z","cwd":"/path"}
+{"type":"session","version":4,"id":"8f2a1c4e-9b3d-4e7a-a1b2-3c4d5e6f7a8b","createdAt":"2026-01-01T00:00:00.000Z","cwd":"/srv/payments-api"}
 ```
 
 When resuming a session whose worktree blueprint build is running in another process, a `blueprint_build_waiting` event can also arrive before the session header.
@@ -124,18 +126,18 @@ The following table lists the session and agent events emitted on stdout:
 | `compaction_usage` | Compactor model returns token usage (emitted once per request, even if the run fails) | `reason`, `usage` |
 | `child_session_usage` | A child session (such as a subagent) completes one model call | `usage` |
 | `agent_continue_error` | Post-compaction continuation failed to start | `source` (`"post_compaction"`), `errorMessage` |
-| `auto_retry_start` | Automatic retry is scheduled after a transient provider error | `attempt`, `maxAttempts`, `delayMs`, `errorMessage` |
+| `auto_retry_start` | Atomic schedules an automatic retry after a transient provider error | `attempt`, `maxAttempts`, `delayMs`, `errorMessage` |
 | `auto_retry_end` | Automatic retry loop completes or exhausts retries | `success`, `attempt`, `finalError?` |
-| `model_fallback_start` | Automatic fallback to another model is scheduled | `from`, `to`, `fromThinkingLevel?`, `toThinkingLevel?`, `reason`, `attempt` |
+| `model_fallback_start` | Atomic schedules an automatic fallback to another model | `from`, `to`, `fromThinkingLevel?`, `toThinkingLevel?`, `reason`, `attempt` |
 | `model_fallback_end` | Model fallback loop succeeds or exhausts fallbacks | `success`, `from?`, `to?`, `finalError?` |
-| `summarization_retry_scheduled` | Branch-summary retry is scheduled | `attempt`, `maxAttempts`, `delayMs`, `errorMessage` |
+| `summarization_retry_scheduled` | Atomic schedules a branch-summary retry | `attempt`, `maxAttempts`, `delayMs`, `errorMessage` |
 | `summarization_retry_attempt_start` | Retried branch-summary or compaction request starts | `source` (`"branchSummary"`, or `"compaction"` with `reason`) |
 | `summarization_retry_finished` | Branch-summary retry loop ends | None |
 | `bash_execution_update` | Direct user bash stdout or stderr delta arrives | `id?`, `channel` (`"stdout" \| "stderr"`), `delta` |
 | `task_cleanup_quarantined` | Background task cleanup failed and was quarantined | `taskId`, `resources` |
 | `worktree_snapshot_unavailable` | A worktree snapshot couldn't be captured | `reason` |
 
-Final assistant messages and tool results include optional `durationMs` timing. On `tool_execution_end`, `durationMs` measures how long `execute()` ran with a monotonic clock and is omitted when the tool didn't execute.
+Final assistant messages and tool results include optional `durationMs` timing. On `tool_execution_end`, `durationMs` measures how long `execute()` ran with a monotonic clock; Atomic omits it when the tool didn't run.
 
 ### PostgreSQL session storage reconnection
 
@@ -146,15 +148,15 @@ When PostgreSQL stores your sessions and a connection drops or refuses writes, A
 {"type":"session_storage_reconnect","state":"recovered","elapsedMs":14380,"reconnecting":true}
 ```
 
-In `--mode json`, Atomic also writes a human-readable `Warning:` or `Info:` line to stderr while keeping stdout strictly JSONL.
+In `--mode json`, Atomic also writes a human-readable `Warning:` or `Info:` line to stderr while keeping stdout strictly JSON Lines (JSONL).
 
 ### Blueprint build events
 
 When resuming a session whose worktree blueprint build runs in the background (see [Start the first turn while the build runs](/guides/resume-on-any-machine#start-the-first-turn-while-the-build-runs)), the CLI runner emits two events outside `AgentSessionEvent`:
 
 ```json
-{"type":"blueprint_build_waiting","root":"/path/to/worktree","message":"Waiting for ..."}
-{"type":"blueprint_build_finished","sessionId":"uuid","roots":["/home/user/.atomic/agent/worktree-snapshots/worktrees/..."],"notices":[{"type":"warning","message":"Partial build: ..."}]}
+{"type":"blueprint_build_waiting","root":"/home/user/.atomic/agent/worktree-snapshots/worktrees/3f9c2a1b7d4e5f60718293a4-1","message":"Waiting for ..."}
+{"type":"blueprint_build_finished","sessionId":"8f2a1c4e-9b3d-4e7a-a1b2-3c4d5e6f7a8b","roots":["/home/user/.atomic/agent/worktree-snapshots/worktrees/3f9c2a1b7d4e5f60718293a4-1"],"notices":[{"type":"warning","message":"Partial build: ..."}]}
 ```
 
 `blueprint_build_waiting` can arrive before the session header when waiting on another process's build of the same worktree. `notices` is empty when the build completes cleanly (in `-p` text mode, those warnings go to stderr as `Warning: ...`).
@@ -175,22 +177,35 @@ type AgentSessionEvent =
   | SessionLoadEvent
   | ((
       | Exclude<AgentEvent, { type: "agent_start" | "agent_end" }>
-      | (Extract<AgentEvent, { type: "agent_start" }> & { turnStartedAt?: number })
+      | (Extract<AgentEvent, { type: "agent_start" }> & {
+          turnStartedAt?: number;
+        })
       | (Extract<AgentEvent, { type: "agent_end" }> & { retryPending?: true })
     ) & { parentToolCallId?: string })
   | { type: "agent_settled"; aborted: boolean }
   | { type: "session_released"; released: ReleasedAgentSession }
   | { type: "entry_appended"; entry: SessionEntry }
   | SessionHistoryWarning
-  | { type: "session_history_repaired"; repaired: readonly SessionParentRepair[] }
+  | {
+      type: "session_history_repaired";
+      repaired: readonly SessionParentRepair[];
+    }
   | {
       type: "session_storage_reconnect";
       state: "waiting" | "recovered";
       elapsedMs: number;
       reconnecting: boolean;
     }
-  | { type: "queue_update"; steering: readonly string[]; followUp: readonly string[] }
-  | { type: "compaction_start"; reason: "manual" | "threshold" | "overflow"; midTurn?: boolean }
+  | {
+      type: "queue_update";
+      steering: readonly string[];
+      followUp: readonly string[];
+    }
+  | {
+      type: "compaction_start";
+      reason: "manual" | "threshold" | "overflow";
+      midTurn?: boolean;
+    }
   | { type: "session_info_changed"; name: string | undefined }
   | {
       type: "model_changed";
@@ -210,9 +225,17 @@ type AgentSessionEvent =
       midTurn?: boolean;
       manualTakeoverPending?: boolean;
     }
-  | { type: "compaction_usage"; reason: "manual" | "threshold" | "overflow"; usage: Usage }
+  | {
+      type: "compaction_usage";
+      reason: "manual" | "threshold" | "overflow";
+      usage: Usage;
+    }
   | { type: "child_session_usage"; usage: Usage }
-  | { type: "agent_continue_error"; source: "post_compaction"; errorMessage: string }
+  | {
+      type: "agent_continue_error";
+      source: "post_compaction";
+      errorMessage: string;
+    }
   | {
       type: "auto_retry_start";
       attempt: number;
@@ -220,7 +243,12 @@ type AgentSessionEvent =
       delayMs: number;
       errorMessage: string;
     }
-  | { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
+  | {
+      type: "auto_retry_end";
+      success: boolean;
+      attempt: number;
+      finalError?: string;
+    }
   | {
       type: "summarization_retry_scheduled";
       attempt: number;
@@ -235,7 +263,12 @@ type AgentSessionEvent =
       reason: "manual" | "threshold" | "overflow";
     }
   | { type: "summarization_retry_finished" }
-  | { type: "bash_execution_update"; id?: string; channel: "stdout" | "stderr"; delta: string }
+  | {
+      type: "bash_execution_update";
+      id?: string;
+      channel: "stdout" | "stderr";
+      delta: string;
+    }
   | {
       type: "model_fallback_start";
       from: string;
@@ -245,8 +278,18 @@ type AgentSessionEvent =
       reason: string;
       attempt: number;
     }
-  | { type: "model_fallback_end"; success: boolean; from?: string; to?: string; finalError?: string }
-  | { type: "task_cleanup_quarantined"; taskId: TaskId; resources: readonly ResourceFailure[] }
+  | {
+      type: "model_fallback_end";
+      success: boolean;
+      from?: string;
+      to?: string;
+      finalError?: string;
+    }
+  | {
+      type: "task_cleanup_quarantined";
+      taskId: TaskId;
+      resources: readonly ResourceFailure[];
+    }
   | { type: "worktree_snapshot_unavailable"; reason: SerializedWorkspaceError };
 ```
 </Accordion>
@@ -282,15 +325,34 @@ To print the final assistant text after the run finishes, pipe stdout into `jq`:
 
 ```bash
 atomic --mode json "List the packages in this repo" 2>/dev/null \
-  | jq -r 'select(.type == "message_end" and .message.role == "assistant") | .message.content[] | select(.type == "text") | .text'
+  | jq -r '
+    select(.type == "message_end" and .message.role == "assistant")
+    | .message.content[]
+    | select(.type == "text")
+    | .text
+  '
+```
+
+The command prints each text block from the completed assistant message, for example:
+
+```text
+The repository contains packages/coding-agent, packages/ai, and packages/tui.
 ```
 
 To stream text deltas as they arrive, pass `--unbuffered` to `jq`:
 
 ```bash
 atomic --mode json "Explain this error" 2>/dev/null \
-  | jq -r --unbuffered 'select(.type == "message_update" and .assistantMessageEvent.type == "text_delta") | .assistantMessageEvent.delta'
+  | jq -r --unbuffered '
+    select(
+      .type == "message_update"
+      and .assistantMessageEvent.type == "text_delta"
+    )
+    | .assistantMessageEvent.delta
+  '
 ```
+
+Confirm that text appears incrementally as the model streams tokens instead of waiting for process exit.
 
 ## Troubleshooting
 
@@ -299,7 +361,7 @@ Use the following table to resolve common JSON stream issues:
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | First line on stdout isn't `type: "session"` | Loading events (`session_load_*`) or `blueprint_build_waiting` can precede the session header. | Filter by `.type == "session"` instead of reading line 1 positionally. |
-| `jq` prints nothing until the command exits | `jq` buffers output by default when stdout isn't a TTY or when chained in a pipeline. | Pass `--unbuffered` to `jq` when streaming `message_update` deltas. |
+| `jq` prints nothing until the command exits | `jq` buffers output by default when stdout isn't an interactive terminal (TTY) or when chained in a pipeline. | Pass `--unbuffered` to `jq` when streaming `message_update` deltas. |
 | Command stops with exit code `75` | The session passed to `--session` is open in another live Atomic process. | Wait for the other process to finish, or omit `--session` / pass `--no-session` for isolated runs. |
 | Parser exits early during a retry or compaction | `agent_end` fires after one low-level attempt, even when `retryPending` is `true` or compaction recovery follows. | Wait for `agent_settled` before treating the prompt chain as finished. |
 | Command exits `1` with no assistant reply | The configured provider is unsupported or a session storage override failed with `StorageConfigError`. | Inspect stderr instead of suppressing it with `2>/dev/null`, and fix the provider or session storage flag. |

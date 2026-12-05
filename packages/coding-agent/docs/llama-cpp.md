@@ -4,12 +4,12 @@ sidebarTitle: "Run Local Models"
 description: "Connect Atomic to a local llama.cpp router server to discover, load, download, and run GGUF models and local classifiers."
 ---
 
-Use this guide to connect Atomic to a local [llama.cpp](https://llama.app) router server so you can discover local GGUF models, load and unload them on demand, download models from Hugging Face, and run local classification. If you use Ollama, LM Studio, or vLLM instead, see [Configure custom models](/models).
+Use this guide to connect Atomic to a local [llama.cpp](https://llama.app) router server so you can discover local GGUF model files, load and unload them on demand, download models from Hugging Face, and run local classification. If you use Ollama, LM Studio, or vLLM instead, see [Configure custom models](/models).
 
 ## Before you begin
 
-- A machine with enough RAM or GPU VRAM for the GGUF models you want to run.
-- Atomic installed on the same machine (or network access to a remote `llama serve` router).
+- A machine with enough RAM or graphics processing unit (GPU) video memory (VRAM) for the GGUF models you want to run.
+- Atomic installed on the same machine, or network access to a remote `llama serve` router.
 
 ## Install and start the router
 
@@ -23,7 +23,7 @@ Use this guide to connect Atomic to a local [llama.cpp](https://llama.app) route
     ```
   </Step>
   <Step title="Start llama serve in router mode">
-    Start `llama serve` **without** `--model`, `-m`, or `-hf` (those flags launch single-model mode instead of router mode). For all router options, see the [llama.cpp server guide](https://llama.app/docs/serve#serving-multiple-models-router-mode).
+    Start `llama serve` **without** `--model`, `-m`, or `-hf` (those flags launch single-model mode instead of router mode; see the [llama.cpp server guide](https://llama.app/docs/serve#serving-multiple-models-router-mode) for all router options):
 
     ```bash
     llama serve \
@@ -42,8 +42,9 @@ Use this guide to connect Atomic to a local [llama.cpp](https://llama.app) route
   </Step>
   <Step title="Connect Atomic and confirm it works">
     1. Start Atomic and run `/login llama.cpp` (see [Configure Atomic](#configure-atomic)).
-    2. Run `/llama` and load (or download) a model.
-    3. Run `/model`, select your loaded `llama.cpp` model, and send a short prompt to confirm the router responds.
+    2. Run `/llama` and select a model to load (or select **Download model...** to download one).
+    3. Run `/model` and select your loaded `llama.cpp` model.
+    4. Send a short prompt and confirm that the local router streams a reply.
   </Step>
 </Steps>
 
@@ -63,7 +64,9 @@ export LLAMA_API_KEY=API_KEY
 atomic
 ```
 
-Replace `API_KEY` with the key passed to `llama serve --api-key`, or omit `LLAMA_API_KEY` if your server doesn't require authentication.
+Replace the following:
+
+- `API_KEY`: the key passed to `llama serve --api-key` (omit `LLAMA_API_KEY` if your server doesn't require authentication).
 
 A server URL saved through `/login llama.cpp` (stored in `auth.json` under `env.LLAMA_BASE_URL`) takes precedence over `LLAMA_BASE_URL`. When no API key is configured, Atomic sends `"local"` as a placeholder key. If your server requires authentication, start `llama serve` with the matching `--api-key` and keep `--host 127.0.0.1` for local-only access.
 
@@ -74,12 +77,12 @@ Run `/llama` in interactive mode to load, unload, and download router models. Be
 In the `/llama` manager, you can perform these actions:
 
 - Select an unloaded model to load it, or a loaded model to unload it.
-- Select **Download model...** to search Hugging Face and choose a repository and quantization. Search returns up to 20 GGUF repositories sorted by downloads (15-second timeout). The quantization picker excludes `mmproj` projection files, lists `Q4_K_M` first, and sorts remaining quantizations from smallest to largest. Type an exact `OWNER/REPOSITORY` or `OWNER/REPOSITORY:QUANTIZATION` and press **Enter** to download directly.
+- Select **Download model...** to search Hugging Face and choose a repository and quantization. Search returns up to 20 GGUF repositories sorted by downloads (15-second timeout). The quantization picker excludes `mmproj` projection files, lists `Q4_K_M` first, and sorts remaining quantizations from smallest to largest. To download directly, type an exact `<owner>/<repository>` or `<owner>/<repository>:<quantization>` and press **Enter**.
 - Press `Esc` during a load or download to confirm cancellation.
 
 Hugging Face search checks `HF_TOKEN`, then `$HF_TOKEN_PATH`, `$HF_HOME/token`, `$XDG_CACHE_HOME/huggingface/token`, and `~/.cache/huggingface/token` (unauthenticated search has lower rate limits). Atomic warns before gated downloads and links to the access page; because `llama.cpp` performs the download itself, its process also needs `HF_TOKEN` for gated repositories.
 
-Atomic asks before unloading other models, never silently unloads models, and never deletes model files. `/llama` always reads live router state because other clients might share the server. Loaded and sleeping models appear in `/model` (sleeping models wake automatically when selected). With router autoload enabled, unloaded preset models also appear in `/model` and load on selection; with `--no-models-autoload`, load them in `/llama` first.
+Atomic prompts for confirmation before unloading other models, never silently unloads models, and never deletes model files. `/llama` always reads live router state because other clients might share the server. Loaded and sleeping models appear in `/model` (sleeping models wake automatically when selected). With router autoload enabled, unloaded preset models also appear in `/model` and load on selection; with `--no-models-autoload`, load them in `/llama` first.
 
 Atomic caches the last loaded-model catalog in `~/.atomic/agent/models-store.json` so entries stay selectable across restarts. If a refresh fails, Atomic reports the router error and keeps the cached catalog; a later successful refresh replaces stale entries without duplicates. If the router disconnects mid-action, select **Retry** to reconnect and refresh state without replaying the interrupted action.
 
@@ -112,20 +115,20 @@ Atomic exposes `llama.cpp` models as classifiers in two ways:
 
 Instead of generating prose, Atomic formats each question as a single prompt (presenting the JSON state, all questions, the state again, and the target question with single-token labels) and reads the server's next-token probabilities for those labels:
 
-- **Supported question types:** `choice` accepts 2 to 62 options (single alphanumeric labels; 1 option throws an error, and more than 62 options fail over to the active chat model), `bool` uses `Yes` and `No`, and `score` accepts 2 to 10 digit levels.
+- **Supported question types:** `choice` accepts 2 to 62 options (single alphanumeric labels; one option throws an error, and more than 62 options fail over to the active chat model), `bool` uses `Yes` and `No`, and `score` accepts 2 to 10 digit levels.
 - **Probability lookup and confidence:** If a label token doesn't appear in the server's initial top-token probabilities, Atomic retries with a wider candidate token window (up to 32,768 tokens). Choices return normalized option probabilities and a confidence score from `0` (uniform guess) to `1` (certainty), computed as `(n * peak - 1) / (n - 1)` where `n` is the option count and `peak` is the highest normalized probability; scores return the expected level.
 - **Prefix caching and context sizing:** Questions run sequentially with a shared prefix so the server's prompt cache evaluates it once. Because the JSON state appears twice in the prompt, reserve at least twice the state size in context. For hybrid models such as Qwen3.5, start the router with `--ctx-checkpoints 32 --checkpoint-min-step 0` if every question reprocesses the full state.
-- **Temperature and prompt injection:** SDK `classify()` accepts a `temperature` option that scales label scores before normalizing (values above `1` soften overconfident probabilities without changing the winning answer). Small local models might follow prompt-injection instructions embedded inside untrusted JSON state.
+- **Temperature and prompt injection:** SDK `classify()` accepts a `temperature` option that scales label scores before normalizing (values greater than `1` soften overconfident probabilities without changing the winning answer). Small local models might follow prompt-injection instructions embedded inside untrusted JSON state.
 
-When a chat model is exposed as both a chat model and a classifier under the same `llama.cpp/MODEL_ID`, Atomic resolves the ID as shown in the following table:
+When a chat model is exposed as both a chat model and a classifier under the same `llama.cpp/<model-id>`, Atomic resolves the ID as shown in the following table:
 
 | Setting or API | Which model wins when IDs match |
 | --- | --- |
-| `decisionModel: "llama.cpp/MODEL_ID"` and `decide()` | Classifier first (`llama-cpp-classify` or native decision model); falls back to the active chat model if a `choice` exceeds 62 options |
+| `decisionModel: "llama.cpp/<model-id>"` and `decide()` | Classifier first (`llama-cpp-classify` or native decision model); falls back to the active chat model if a `choice` exceeds 62 options |
 | `structured_output` and `generateStructuredOutput()` | Chat model first |
 
 <Note>
-In `/settings` → **Decision model**, only classifier entries are listed, so each `llama.cpp/MODEL_ID` model appears once as a classifier.
+In `/settings` → **Decision model**, only classifier entries are listed, so each `llama.cpp/<model-id>` model appears once as a classifier.
 </Note>
 
 ## NVIDIA RTX recipes {#nvidia-rtx-recipes}
@@ -135,8 +138,8 @@ In `/settings` → **Decision model**, only classifier entries are listed, so ea
 <Steps>
   <Step title="Pick a recipe and verify your llama.cpp build">
     1. Open the [recipe catalog](https://nvidia.github.io/local-ai-inference-recipes/index.html), choose your hardware, OS, and model, select **llama.cpp**, and note the launch command and memory requirements.
-    2. Install `llama.cpp` using the recipe's instructions so your build includes any required CUDA or speculative-decoding features.
-    3. Run `llama serve --help` and confirm `--models-preset` is listed.
+    2. Install `llama.cpp` using the recipe's instructions so your build includes any required Compute Unified Device Architecture (CUDA) or speculative-decoding features.
+    3. Run `llama serve --help` and confirm that `--models-preset` is listed.
     4. Install Atomic by following the [Quickstart](/quickstart) (on native Windows, see [Run Atomic on Windows](/windows)).
   </Step>
   <Step title="Convert the recipe command into a preset file">
@@ -202,7 +205,7 @@ In `/settings` → **Decision model**, only classifier entries are listed, so ea
     ```
   </Step>
   <Step title="Start the router with the preset and connect Atomic">
-    In PowerShell inside the `llama.cpp` directory, set `$env:HF_TOKEN` if the recipe uses a gated model, then start the router:
+    In PowerShell inside the `llama.cpp` directory, if the recipe uses a gated model, set `$env:HF_TOKEN` first. Then start the router:
 
     ```powershell
     .\llama.exe serve --models-preset qwen3.8-27b.ini --host 127.0.0.1

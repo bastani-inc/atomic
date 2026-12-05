@@ -17,11 +17,13 @@ Confirm the following before you convert a workflow:
 
 <Steps>
   <Step title="Start the conversion">
-    In chat, ask Atomic to convert the file or invoke `/skill:workflow` with the workflow path:
+    In chat, ask Atomic to convert the file:
 
     ```text
     Convert .atomic/workflows/triage.ts into a skill
     ```
+
+    Or invoke `/skill:workflow` directly with the workflow path:
 
     ```text
     /skill:workflow .atomic/workflows/triage.ts
@@ -39,7 +41,11 @@ Confirm the following before you convert a workflow:
     /skill:SKILL_NAME reports/april
     ```
 
-    Replace `SKILL_NAME` with the `name` field from the top of the generated `SKILL.md`. Confirm that Atomic runs the skill and produces the expected output.
+    Replace the following:
+
+    - `SKILL_NAME`: The `name` field from the top of the generated `SKILL.md`.
+
+    Confirm that Atomic runs the skill and produces the expected output.
   </Step>
 </Steps>
 
@@ -77,9 +83,52 @@ The following table maps each legacy workflow construct to its equivalent in the
 
 Running the converted skill starts fresh work; earlier workflow run IDs can't resume retired checkpoints. Before repeating external side effects, check what already ran (see [What survives interruption](/orchestration#what-survives-interruption)).
 
+### Before and after example
+
+The following snippet shows a minimal earlier workflow file (`.atomic/workflows/triage.ts`):
+
+```ts
+import { workflow } from "@bastani/atomic/workflows";
+import { Type } from "typebox";
+
+export default workflow({
+  name: "triage",
+  description: "Classify a report as bug, feature, or question.",
+  inputs: {
+    report: Type.String({ description: "Path to the report to classify." }),
+  },
+  outputs: {
+    label: Type.String({ description: "bug, feature, or question." }),
+  },
+  run: async (ctx) => {
+    const report = String(ctx.inputs.report);
+    const verdict = await ctx.task("classify", {
+      prompt: `Classify ${report} as bug, feature, or question.`,
+      context: "fresh",
+    });
+    return { label: verdict.text };
+  },
+});
+```
+
+A converted skill (`.atomic/skills/triage/SKILL.md`) can look like this:
+
+```markdown
+---
+name: triage
+description: Classify an incoming report as bug, feature, or question with evidence.
+---
+
+# Triage a report
+
+1. Launch `codebase-analyzer` in codemode with the report path from the skill arguments.
+2. Wait for the completion notice and verify the returned label is `bug`, `feature`, or `question`.
+3. Report the label and `file:line` evidence without editing files.
+```
+
 ### Pinned stages
 
-When an earlier stage pinned `fallbackModels`, exact `tools`, or `mcp` servers, conversion writes a companion agent file in `.atomic/agents/` (project) or `~/.atomic/agent/agents/` (global) without overwriting existing agents. Conversion never copies MCP secrets into agent definitions and asks before adding any MCP server to your config.
+When an earlier stage pinned `fallbackModels`, exact `tools`, or Model Context Protocol (MCP) servers, conversion writes a companion agent file in `.atomic/agents/` (project) or `~/.atomic/agent/agents/` (global) without overwriting existing agents. Conversion never copies MCP secrets into agent definitions and asks before adding any MCP server to your config.
 
 The following example shows a companion agent generated for a pinned stage:
 
@@ -103,7 +152,7 @@ const launch = await tools.subagent({ agent: "triage-reviewer", task: report });
 
 If you maintain an Atomic package, ask Atomic to update the source package rather than the installed copy. Declare the skill under `skills` and the companion agent under [`agents`](/packages/authoring#subagents). Packaged agents use their qualified name, for example `acme.triage.triage-reviewer` for `triage-reviewer` in `@acme/triage`.
 
-## Replace a removed built-in workflow
+## Replace a removed built-in workflow {#if-you-used-a-builtin-name}
 
 Removed built-in workflows have no file on disk to convert. Ask `/skill:workflow` to draft a replacement skill—for example:
 
@@ -136,7 +185,7 @@ The following table lists common migration issues and how to resolve them:
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `/skill:SKILL_NAME` doesn't appear after `/reload` | The skill name doesn't match `name` in `SKILL.md`, or the skill lives outside scanned folders. | Check the `name` field in `SKILL.md` and confirm the folder is listed in [Skill locations](/skills#locations). |
+| `/skill:<name>` doesn't appear after `/reload` | The skill name doesn't match `name` in `SKILL.md`, or the skill lives outside scanned folders. | Check the `name` field in `SKILL.md` and confirm the folder is listed in [Skill locations](/skills#locations). |
 | Workflow file isn't offered for conversion | The project is untrusted, or the file sits in a nested subfolder or beyond the 20-file startup list. | Trust the project (see [Project trust](/security#project-trust)) or pass the file path directly to `/skill:workflow`. |
 | Conversion stops because a skill already exists | Atomic never overwrites an existing skill. | Choose a new skill name or remove the old skill first. |
 | A run is interrupted mid-migration | Earlier workflow checkpoints can't be resumed. | Check `/tasks` in the original chat and verify any files written before restarting the skill. |
