@@ -593,32 +593,53 @@ test("a released row an extension's task list bound before /reload answers nothi
 });
 
 test("what an extension set in its task owner's binding lasts until /reload retires the extension", async () => {
+	type Binding = Parameters<AgentTaskHost["updateBinding"]>[0];
 	const settledSeen: TaskId[] = [];
-	let installed = false;
-	const rebinding: ExtensionFactory = (atomic) => {
-		atomic.on("session_start", (_event, ctx) => {
-			if (installed) return;
-			installed = true;
-			ctx.getAgentTaskHost!().updateBinding({
+	const onTaskSettled: Binding["onTaskSettled"] = (ref) => settledSeen.push(ref.taskId);
+	for (const [kind, binding] of [
+		["a plain object", () => ({ authorizeLaunch: () => {}, onTaskSettled }) satisfies Binding],
+		// A getter hands out a new callback on every read: the one installed must be the one put back.
+		[
+			"getters",
+			() => ({
 				authorizeLaunch: () => {},
-				onTaskSettled: (ref) => settledSeen.push(ref.taskId),
+				get onTaskSettled(): Binding["onTaskSettled"] {
+					return (ref, receipt) => onTaskSettled(ref, receipt);
+				},
+			}),
+		],
+	] as const) {
+		settledSeen.length = 0;
+		let installed = false;
+		const rebinding: ExtensionFactory = (atomic) => {
+			atomic.on("session_start", (_event, ctx) => {
+				if (installed) return;
+				installed = true;
+				ctx.getAgentTaskHost!().updateBinding(binding());
 			});
-		});
-	};
-	const { session, harness } = await generations(rebinding);
-	const before = await startBackground(session);
-	await finish(session, before);
-	await settled(session, before);
-	await vi.waitFor(() => assert.deepEqual(settledSeen, [before]), { timeout: 10_000 });
-	await session.reload();
-	const after = await startBackground(session);
-	await finish(session, after);
-	await settled(session, after);
-	// The session's own callback is back: the shell's notice arrives.
-	await vi.waitFor(() => assert.ok(notices(harness).some((notice) => notice.includes(`Task: ${after}`))), {
-		timeout: 10_000,
-	});
-	assert.deepEqual(settledSeen, [before], "a callback the retired generation set sees nothing after the reload");
+		};
+		const { session, harness } = await generations(rebinding);
+		const before = await startBackground(session);
+		await finish(session, before);
+		await settled(session, before);
+		await vi.waitFor(() => assert.deepEqual(settledSeen, [before]), { timeout: 10_000 });
+		await session.reload();
+		const after = await startBackground(session);
+		await finish(session, after);
+		await settled(session, after);
+		// The session's own callback is back: the shell's notice arrives.
+		await vi.waitFor(
+			() =>
+				assert.ok(
+					notices(harness).some((notice) => notice.includes(`Task: ${after}`)),
+					kind,
+				),
+			{
+				timeout: 10_000,
+			},
+		);
+		assert.deepEqual(settledSeen, [before], `a callback set with ${kind} sees nothing after the reload`);
+	}
 });
 
 test("an owner capability derived from a derived one is no stronger than it", async () => {

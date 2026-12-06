@@ -396,9 +396,10 @@ export class AgentTaskHost {
 			};
 		const view: { [K in keyof AgentTaskHost]: AgentTaskHost[K] } = {
 			updateBinding: checked((binding) => {
-				for (const [key, value] of Object.entries(binding) as [keyof AgentTaskHostBinding, unknown][])
-					rebound.push([key, value, host.binding[key]]);
-				host.updateBinding(binding);
+				// Read what it supplies once, so that what is installed is what retirement puts back.
+				const supplied = Object.entries(binding) as [keyof AgentTaskHostBinding, unknown][];
+				for (const [key, value] of supplied) rebound.push([key, value, host.binding[key]]);
+				host.updateBinding(Object.fromEntries(supplied) as Omit<AgentTaskHostBinding, "scope">);
 			}),
 			get ownerBinding() {
 				check();
