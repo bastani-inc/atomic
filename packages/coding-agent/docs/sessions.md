@@ -278,9 +278,9 @@ A search also reads the entries that the index doesn't cover yet, so a lack of c
 
 #### How the index stays current {#how-the-index-stays-current}
 
-- **New entries:** An interactive Atomic session indexes each entry it saves about a tenth of a second after it saves it. Sessions that `atomic -p`, RPC, or the SDK run don't index what they save: the catch-up in an interactive session indexes those entries later, or run `atomic storage index` after a batch of scripted runs.
+- **New entries:** An interactive Atomic session indexes each entry it saves about a tenth of a second after it saves it. When many sessions save at once, as subagents do, it indexes them in turns: each turn indexes what one session held when its turn started, so a session that keeps saving doesn't hold up the others. Sessions that `atomic -p`, RPC, or the SDK run don't index what they save: the catch-up in an interactive session indexes those entries later, or run `atomic storage index` after a batch of scripted runs.
 - **Older sessions:** One interactive Atomic session at a time catches up the sessions that the index doesn't cover yet, the most recently modified first. A lease in the store decides which session does this, so on a shared PostgreSQL database one session across all machines does it. After a restart, the catch-up continues where it stopped.
-- **Your session, far behind:** When your session saves entries while its own index lags by more than 4,096 entries, the catch-up indexes your session before older ones.
+- **Your session, far behind:** When a session that saves entries is far behind in the index, as an old session you resume is, it's indexed 4,096 entries per turn, in turn with the other sessions that save, until it catches up. It doesn't wait for the catch-up of older sessions.
 - **PostgreSQL roles:** The owner role creates the lease's table when it opens the database or runs `atomic storage migrate`. Until then, sessions that connect with a runtime role index only the entries they save.
 - **Failures:** If the store fails while Atomic indexes, your session goes on, and searches read the entries that the index doesn't cover. In [debug mode](/development#debugging), the debug log that `/debug` shows records each kind of failure once.
 
@@ -335,7 +335,7 @@ To index everything that's left at full speed:
    atomic storage index
    ```
 
-   It prints its progress on stderr, at most every 10 seconds. Your sessions stay usable while it runs. On a test machine, a store of 20 million entries took about an hour and a half.
+   It indexes each session up to the last entry it held when the command started, then exits; entries saved while it runs are indexed by interactive sessions, or by the next run. It prints its progress on stderr, at most every 10 seconds. Your sessions stay usable while it runs. On a test machine, a store of 20 million entries took about an hour and a half.
 2. Optional: To stop it, press Ctrl+C. The next run continues where this one stopped.
 3. Confirm that `atomic storage index status` reports 100%.
 

@@ -56,6 +56,8 @@ export interface HistoryIndexOptions {
 	 * the indexer to a share of the machine.
 	 */
 	readonly afterWrite?: (entries: number, elapsedMs: number, chars: number) => Promise<void> | void;
+	/** Indexes no further than this entry, as when the session held only this many: a list of sessions taken earlier. */
+	readonly untilSeq?: number;
 }
 
 /** The characters of search text `texts` holds, in all their parts. */
@@ -111,7 +113,27 @@ export async function indexSessionHistory(
 		let coverage = await index.coverage(sessionId, HISTORY_TEXT_FORMAT);
 		if (coverage === undefined) return result("gone", 0, 0);
 		indexedSeq = coverage.indexedSeq;
-		lastSeq = coverage.lastSeq;
+		// The entries the session holds now. Entries saved during this pass wait for the next one, which their save
+		// queues: a session saved to as fast as it is indexed would otherwise hold the pass, and every session written
+		// after it, for as long as it keeps growing.
+		lastSeq = Math.min(coverage.lastSeq, options.untilSeq ?? Number.POSITIVE_INFINITY);
+		// A session's index starts empty, in a write of its own that, unlike the writes of text, doesn't compare the
+		// session's revision, which every save changes: on a session saved to every few milliseconds that comparison
+		// refuses every first write of text. The generation this write starts fences the writes after it instead, and a
+		// rewrite of the session forgets it, so text read before a rewrite is never written after it.
+		if (indexedSeq === 0 && lastSeq > 0) {
+			const begun = await index.extend(sessionId, HISTORY_TEXT_FORMAT, 0, 0, [], {
+				...(coverage.generation === undefined ? {} : { generation: coverage.generation }),
+				...(options.signal === undefined ? {} : { signal: options.signal }),
+				...(options.lease === undefined ? {} : { lease: options.lease }),
+			});
+			if (!begun) {
+				coverage = await index.coverage(sessionId, HISTORY_TEXT_FORMAT);
+				if (coverage === undefined) return result("gone", 0, 0);
+				indexedSeq = coverage.indexedSeq;
+				lastSeq = Math.min(lastSeq, coverage.lastSeq);
+			}
+		}
 		let refused = 0;
 		while (indexedSeq < lastSeq) {
 			if (options.signal?.aborted) return result("stopped", indexedSeq, lastSeq);
@@ -134,7 +156,6 @@ export async function indexSessionHistory(
 				...(options.signal === undefined ? {} : { signal: options.signal }),
 				...(options.lease === undefined ? {} : { lease: options.lease }),
 			});
-			lastSeq = Math.max(lastSeq, page.lastSeq);
 			if (extended) {
 				const entries = throughSeq - indexedSeq;
 				addedEntries += entries;
@@ -148,7 +169,7 @@ export async function indexSessionHistory(
 			coverage = await index.coverage(sessionId, HISTORY_TEXT_FORMAT);
 			if (coverage === undefined) return result("gone", indexedSeq, lastSeq);
 			indexedSeq = coverage.indexedSeq;
-			lastSeq = coverage.lastSeq;
+			lastSeq = Math.min(lastSeq, coverage.lastSeq);
 		}
 	} catch (error) {
 		if (options.signal?.aborted) return result("stopped", indexedSeq, lastSeq);
@@ -229,7 +250,12 @@ async function indexSessions(
 		if (options.signal?.aborted) return { sessions, addedEntries, stopped: true };
 		let ended: SessionIndexResult;
 		try {
-			ended = await indexSessionHistory(store, item.sessionId, options);
+			// A session listed with its last entry goes no further than that entry: what it held when it was listed.
+			ended = await indexSessionHistory(
+				store,
+				item.sessionId,
+				item.lastSeq > 0 ? { ...options, untilSeq: item.lastSeq } : options,
+			);
 		} catch (error) {
 			if (options.signal?.aborted) return { sessions, addedEntries, stopped: true };
 			const failed = error instanceof Error ? error : new Error(String(error));
@@ -254,15 +280,13 @@ async function indexSessions(
 
 /** How long after a write its session is indexed, so a burst of writes is indexed together. */
 const WRITE_INDEX_DELAY_MS = 100;
-/** A session written now whose index lags by more entries is left to the background catch-up. */
-const WRITE_INDEX_MAX_LAG = 4_096;
+/**
+ * The most entries one turn indexes of a session this process wrote. A session far behind goes on in its next turn,
+ * after the sessions written before it, so it catches up while they keep theirs current.
+ */
+const WRITE_TURN_ENTRIES = 4_096;
 /** How long the catch-up waits after the last write this process saw before it goes on. */
 const BACKFILL_QUIET_MS = 1_000;
-/**
- * The share of the time the catch-up works on a session this process wrote while its index lagged: after each write
- * it rests four times as long as the write took. Older sessions are paced by cost instead: see `CatchUpPacer`.
- */
-const BACKFILL_REST_FACTOR = 4;
 /** How often a catch-up that finished, or that another process holds, looks again. */
 const BACKFILL_RECHECK_MS = 10 * 60_000;
 /** How long the catch-up waits after it starts, so the session that started it comes up first. */
@@ -338,8 +362,6 @@ export class HistoryIndexing {
 	private readonly reported = new Set<string>();
 	/** Sessions written since they were last indexed. */
 	private readonly written = new Set<string>();
-	/** Sessions written while their index lagged too far: the catch-up takes them first. */
-	private readonly lagging = new Set<string>();
 	private lastWriteAt = Number.NEGATIVE_INFINITY;
 	private writeTimer: ReturnType<typeof setTimeout> | undefined;
 	private writeIndexing: Promise<void> | undefined;
@@ -417,12 +439,11 @@ export class HistoryIndexing {
 			try {
 				const coverage = await this.index.coverage(sessionId, HISTORY_TEXT_FORMAT);
 				if (coverage === undefined) continue;
-				if (coverage.lastSeq - coverage.indexedSeq > WRITE_INDEX_MAX_LAG) {
-					this.lagging.add(sessionId);
-					this.wakeBackfill?.();
-					continue;
-				}
-				await indexSessionHistory(this.store, sessionId, { signal: this.controller.signal });
+				const ended = await indexSessionHistory(this.store, sessionId, {
+					signal: this.controller.signal,
+					untilSeq: coverage.indexedSeq + WRITE_TURN_ENTRIES,
+				});
+				if (ended.outcome === "complete" && ended.indexedSeq < coverage.lastSeq) this.written.add(sessionId);
 			} catch (error) {
 				this.report("index a session this process wrote", error);
 			}
@@ -518,7 +539,7 @@ export class HistoryIndexing {
 				} finally {
 					await this.release();
 				}
-				if (this.lagging.size === 0) await this.rest(BACKFILL_RECHECK_MS);
+				await this.rest(BACKFILL_RECHECK_MS);
 			}
 		} catch (error) {
 			this.report("catch up older sessions", error);
@@ -546,11 +567,6 @@ export class HistoryIndexing {
 			void renewal.finally(() => renewing.delete(renewal));
 		};
 		const renewal = setLongInterval(renew, BACKFILL_LEASE_MS / 4, { ref: false });
-		// Sessions this process wrote while their index lagged rest in proportion to the time each write took.
-		const rest = async (_entries: number, elapsedMs: number) => {
-			await sleepFor(elapsedMs * BACKFILL_REST_FACTOR, { ref: false, signal });
-			await this.quiet(signal);
-		};
 		// Older sessions are paced by cost, and back off while the engine or the machine is busy.
 		const busy = this.options.backOffWhenBusy !== false;
 		const pacer = new CatchUpPacer(
@@ -575,24 +591,12 @@ export class HistoryIndexing {
 			},
 		};
 		try {
-			const lagging = [...this.lagging];
-			this.lagging.clear();
 			await this.quiet(signal);
-			const first = await indexSessions(
-				this.store,
-				lagging.map((sessionId) => ({ sessionId, indexedSeq: 0, lastSeq: 0 })),
-				{ ...sessions, afterWrite: rest },
-			);
-			if (first.stopped) return;
 			const backlog = await historyIndexBacklog(this.index, signal, async () => {
 				await pacer.spend(CATCH_UP_COST_PER_BACKLOG_PAGE);
 				await this.quiet(signal);
 			});
-			await indexSessions(
-				this.store,
-				backlog.filter((item) => !lagging.includes(item.sessionId)),
-				{ ...sessions, afterWrite: paced },
-			);
+			await indexSessions(this.store, backlog, { ...sessions, afterWrite: paced });
 		} catch (error) {
 			// A lost lease ends the pass; the next one starts with a new claim.
 			if (!lost.signal.aborted) throw error;
