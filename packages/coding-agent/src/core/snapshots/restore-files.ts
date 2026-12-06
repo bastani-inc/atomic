@@ -139,7 +139,7 @@ async function resolveWorktree(options: {
 			retryable: false,
 		});
 	}
-	const { stateDir } = await resolveWorktreeStateDir(config.imageDir, cwd);
+	const { stateDir } = await resolveWorktreeStateDir(config.imageDir, cwd, config);
 	const marker = await readChainMarker(stateDir);
 	if (marker === undefined) {
 		throw new SnapshotError({
@@ -465,7 +465,7 @@ async function worktreeStateDir(options: WorktreeLookup): Promise<string> {
 		rpc: options.rpc,
 		requireStorageWhenEnabled: false,
 	});
-	return (await resolveWorktreeStateDir(config.imageDir, resolve(options.cwd))).stateDir;
+	return (await resolveWorktreeStateDir(config.imageDir, resolve(options.cwd), config)).stateDir;
 }
 
 /**

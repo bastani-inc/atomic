@@ -30,6 +30,8 @@ import {
 	readRestoreFilesMarker,
 	resolveWorktreeStateDir,
 	tempOwnerTag,
+	writeChainMarker,
+	writeRestoreFilesMarker,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import {
 	beginRestoreFiles,
@@ -516,6 +518,54 @@ describe("restoring files in place where it isn't available", () => {
 				(error: { code?: string }) => error.code === "privileges",
 			);
 			assert.equal(saves, 0);
+		},
+	);
+});
+
+describe("finding a worktree's restore of files where a mount helper mounts it", () => {
+	test.skipIf(process.platform === "win32")(
+		"in a mount helper's slot, a stopped restore is found by the slot's name, wherever its folder resolves",
+		async () => {
+			const root = mkdtempSync(join(tmpdir(), "atomic-restore-files-slot-"));
+			tempDirs.push(root);
+			const slots = join(root, "slots");
+			mkdirSync(slots);
+			mkdirSync(join(root, "elsewhere"));
+			const cwd = join(slots, "w1.root");
+			symlinkSync(join(root, "elsewhere"), cwd);
+			const snapshots: SnapshotSdkOptions = {
+				on: true,
+				storage: pathToFileURL(join(root, "store")).toString(),
+				imageDir: join(root, "images"),
+				mountHelper: join(root, "helper.sock"),
+				mountHelperImageDir: join(root, "helper-images"),
+				mountHelperSlotDir: slots,
+			};
+			const { stateDir } = await resolveWorktreeStateDir(snapshots.imageDir!, cwd, {
+				mountHelper: snapshots.mountHelper,
+				mountHelperSlotDir: slots,
+			});
+			await writeChainMarker(stateDir, {
+				version: 2,
+				chain: "c",
+				generation: 3,
+				snapshotId: "s3",
+				baseId: "b",
+				baseRawSha256: "a".repeat(64),
+				manifestSha256: "",
+				imagePath: join(root, "helper-images", "w1.img"),
+			} as Parameters<typeof writeChainMarker>[1]);
+			await writeRestoreFilesMarker(stateDir, {
+				version: 1,
+				chain: "c",
+				targetGeneration: 2,
+				previousGeneration: 1,
+				startedAt: new Date().toISOString(),
+			});
+
+			const stopped = await interruptedRestoreFiles({ cwd, snapshots, agentDir: join(root, "agent"), env: {} });
+
+			assert.equal(stopped?.targetGeneration, 2);
 		},
 	);
 });
