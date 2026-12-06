@@ -1787,6 +1787,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 	let baseStore: SnapshotObjectStore | undefined;
 	let tempDir: string | undefined;
 	let releaseDismount: SnapshotCheckpointContext | undefined;
+	let releaseBareFolder = false;
 	let worktreeLock: RestoreSlotLock | undefined;
 
 	try {
@@ -2316,6 +2317,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				: Promise.resolve(undefined);
 		if (releaseMount && "detachedForDiff" in quiescedOutcome && quiescedOutcome.detachedForDiff === true) {
 			releaseDismount = { imagePath, mountPoint, format, chain, generation: nextGenNumber, baseId: baseRef.baseId };
+			releaseBareFolder = quiescedOutcome.bareFolder === true;
 		}
 		const fallbackReason = created.fallbackReason;
 		const rawBdiffSha256 = created.bdiffSha256 ?? (await sha256FileStreaming(rawBdiffPath, options.signal)).sha256;
@@ -2859,7 +2861,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		};
 	} catch (error) {
 		const err = releaseDismount
-			? await remountAfterFailedRelease(controller, releaseDismount, toSnapshotError(error))
+			? await remountAfterFailedRelease(controller, releaseDismount, toSnapshotError(error), {
+					bareFolder: releaseBareFolder,
+				})
 			: toSnapshotError(error);
 		return {
 			saved: false,
