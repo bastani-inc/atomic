@@ -2497,16 +2497,18 @@ async function mergeIntoWorktree(from: string, to: string, prefix = ""): Promise
 }
 
 /**
- * Mounts the worktree image again after a save detached it, hiding nothing: what was written into the bare folder
- * meanwhile is set aside first, then moved into the mounted worktree (see `mergeIntoWorktree`); what can't be moved
- * in stays next to the worktree and is reported. The bare folder is only touched when the controller says nothing is
- * mounted there.
+ * Mounts the worktree image again after a save detached it, hiding nothing. When the detach showed the folder under
+ * the mount (`bareFolder`, see `detachForDiff`), what was written there meanwhile is set aside first, then moved into
+ * the mounted worktree (see `mergeIntoWorktree`); what can't be moved in stays next to the worktree and is reported.
+ * Otherwise (a controller whose mount doesn't cover the folder, or a detach Atomic didn't watch) it only mounts.
  */
 async function mountKeepingDetachedWrites(
 	controller: SnapshotMountController,
 	context: SnapshotCheckpointContext,
+	bareFolder: boolean,
 ): Promise<SnapshotWrittenWhileDetached | undefined> {
-	const bare = typeof controller.isMounted === "function" && !(await controller.isMounted(context.mountPoint));
+	const bare =
+		bareFolder && typeof controller.isMounted === "function" && !(await controller.isMounted(context.mountPoint));
 	const aside = bare ? await setAsideBareEntries(controller, context.mountPoint) : undefined;
 	await controller.mount({ ...context, signal: undefined });
 	if (aside === undefined) return undefined;
@@ -3249,7 +3251,7 @@ export async function withQuiescedImage<T>(
 
 	if (options.releaseMount || !options.keepMountedAfterSave) {
 		await trimLinuxWorktree(context);
-		const { cleanImageStamp, forcedWhileInUse, detached } = await detachForDiff(
+		const { cleanImageStamp, forcedWhileInUse, detached, bareFolder } = await detachForDiff(
 			controller,
 			context,
 			options.onDetached,
@@ -3265,7 +3267,7 @@ export async function withQuiescedImage<T>(
 			};
 		} catch (error) {
 			if (!detached) throw toQuiesceError(error);
-			throw await remountAfterFailedRelease(controller, context, toQuiesceError(error));
+			throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), { bareFolder });
 		}
 	}
 
@@ -3298,15 +3300,15 @@ export async function withQuiescedImage<T>(
 		if (!hasFreeze || !(error instanceof SnapshotError) || error.code !== "busy") throw error;
 		return await diffBoundedFullCopy(controller, context, fn, error, quickCopy);
 	}
-	const { cleanImageStamp, forcedWhileInUse } = detached;
+	const { cleanImageStamp, forcedWhileInUse, bareFolder } = detached;
 	let value: T;
 	try {
 		await checkImageCopy(controller, context, { path: context.imagePath });
 		value = await fn({ path: context.imagePath });
 	} catch (error) {
-		throw await remountAfterFailedRelease(controller, context, toQuiesceError(error));
+		throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), { bareFolder });
 	}
-	const writtenWhileDetached = await mountAgainAfterDiff(controller, context);
+	const writtenWhileDetached = await mountAgainAfterDiff(controller, context, bareFolder);
 	return {
 		value,
 		liveStillMounted: true,
@@ -3505,9 +3507,10 @@ async function worktreeNotMountedError(context: SnapshotCheckpointContext): Prom
 async function mountAgainAfterDiff(
 	controller: SnapshotMountController,
 	context: SnapshotCheckpointContext,
+	bareFolder: boolean,
 ): Promise<SnapshotWrittenWhileDetached | undefined> {
 	try {
-		const written = await mountKeepingDetachedWrites(controller, context);
+		const written = await mountKeepingDetachedWrites(controller, context, bareFolder);
 		if (typeof controller.isMounted === "function" && !(await controller.isMounted(context.mountPoint))) {
 			throw new Error("the folder is still not mounted afterwards");
 		}
@@ -3683,12 +3686,19 @@ async function detachForDiff(
 	readonly forcedWhileInUse?: readonly string[];
 	/** Whether the worktree was mounted (as far as the controller can tell) and this call detached it. */
 	readonly detached: boolean;
+	/**
+	 * Whether the detach left the folder showing another folder than the mounted worktree did: the one under the
+	 * mount, which mounting the image again covers.
+	 */
+	readonly bareFolder: boolean;
 }> {
 	if (typeof controller.verifyMountIdentity === "function") await controller.verifyMountIdentity(context);
 	const wasMounted =
 		typeof controller.isMounted === "function" ? await controller.isMounted(context.mountPoint) : true;
+	const mountedFolder = await stat(context.mountPoint).catch(() => undefined);
 	const detached = await controller.unmount(context);
 	onDetached?.();
+	let bareFolder = false;
 	if (typeof controller.isMounted === "function") {
 		if (await controller.isMounted(context.mountPoint)) {
 			throw new SnapshotError({
@@ -3697,8 +3707,13 @@ async function detachForDiff(
 				retryable: true,
 			});
 		}
-		// Nothing is mounted at the folder now: from here on it refuses new files, so nothing lands under the mount.
-		await keepBareFolderUnwritable(controller, context.mountPoint);
+		const shown = await stat(context.mountPoint).catch(() => undefined);
+		bareFolder =
+			mountedFolder !== undefined &&
+			shown !== undefined &&
+			(shown.dev !== mountedFolder.dev || shown.ino !== mountedFolder.ino);
+		// The folder under the mount shows now: from here on it refuses new files, so nothing lands under the mount.
+		if (bareFolder) await keepBareFolderUnwritable(controller, context.mountPoint);
 	}
 	// From here on the worktree is detached: a failure mounts it again, or says that it couldn't.
 	let cleanImageStamp: BackingFileStatStamp;
@@ -3707,10 +3722,15 @@ async function detachForDiff(
 		cleanImageStamp = await markImageClean(context.imagePath);
 	} catch (error) {
 		if (!wasMounted) throw toQuiesceError(error);
-		throw await remountAfterFailedRelease(controller, context, toQuiesceError(error));
+		throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), { bareFolder });
 	}
 	const forcedWhileInUse = detached?.forcedWhileInUse;
-	return { cleanImageStamp, ...(forcedWhileInUse?.length ? { forcedWhileInUse } : {}), detached: wasMounted };
+	return {
+		cleanImageStamp,
+		...(forcedWhileInUse?.length ? { forcedWhileInUse } : {}),
+		detached: wasMounted,
+		bareFolder,
+	};
 }
 
 /**
@@ -3740,17 +3760,21 @@ export async function linuxImageUnchangedSince(
 /**
  * Mounts the worktree image again after a release save detached it and then failed, so the
  * worktree is left as it was. Ignores the caller's abort signal. The returned error also says what
- * was written into the folder meanwhile (see `mountKeepingDetachedWrites`), or that mounting failed.
+ * was written into the folder meanwhile (see `mountKeepingDetachedWrites`; `bareFolder` from the detach), or that
+ * mounting failed.
  */
 export async function remountAfterFailedRelease(
 	controller: SnapshotMountController,
 	context: SnapshotCheckpointContext,
 	error: SnapshotError,
+	options: { readonly bareFolder?: boolean } = {},
 ): Promise<SnapshotError> {
 	try {
 		const mounted =
 			typeof controller.isMounted === "function" ? await controller.isMounted(context.mountPoint) : false;
-		const written = mounted ? undefined : await mountKeepingDetachedWrites(controller, context);
+		const written = mounted
+			? undefined
+			: await mountKeepingDetachedWrites(controller, context, options.bareFolder === true);
 		return written ? withMoreMessage(error, writtenWhileDetachedNotice(written)) : error;
 	} catch (mountError) {
 		const detail = mountError instanceof Error ? mountError.message : String(mountError);
