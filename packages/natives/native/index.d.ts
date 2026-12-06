@@ -534,6 +534,22 @@ export type Cleanup =
   | { kind: 'quarantined'; resources: Array<ResourceFailure> }
   | { kind: 'failed'; resources: Array<ResourceFailure> }
 
+/**
+ * Creates `destination` as an APFS clone of `source`, owned by the caller, on a worker thread, and resolves to
+ * nothing, or to why it failed. `destination` must not exist, and a link at `source` is not followed.
+ */
+export declare function cloneFile(source: string, destination: string): Promise<CloneFileFailure | null>
+
+/** Why `cloneFile` could not make a clone. */
+export interface CloneFileFailure {
+  /**
+   * The cause as an error name, such as `ENOTSUP` (the volume can't clone), `EXDEV` (another volume), `EEXIST`, or
+   * `ENOSYS` off macOS.
+   */
+  code: string
+  message: string
+}
+
 /** Closes a live descriptor issued by `mountHelperRequest`. Other numbers are ignored. */
 export declare function closeNativeFd(fd: number): void
 
