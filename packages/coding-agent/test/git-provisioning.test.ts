@@ -827,18 +827,21 @@ describe("git resolution (#4322)", () => {
 		},
 	);
 
-	it.each(["EACCES", "EPERM"])("skips a PATH directory that fails with %s and reaches a later git", (code) => {
-		const denied = join(tempDir, "no-search");
-		const systemGit = makeSystemGit("2.43.0");
-		usePath(denied, join(systemGit, ".."));
-		const actualStat = mocks.actualFs!.statSync as (path: string, options?: object) => unknown;
-		mocks.statSync.mockImplementation((path: string, options?: object) => {
-			if (String(path).startsWith(denied)) throw Object.assign(new Error(`${code}: search denied`), { code });
-			return actualStat(path, options);
-		});
-		assert.equal(tools.resolveGitSync().path, systemGit);
-		assert.deepEqual(tools.getGitStatus(), { source: "system", version: "2.43.0", path: systemGit });
-	});
+	it.each(["EACCES", "EPERM", "ELOOP"])(
+		"skips a PATH directory that fails with %s and reaches a later git",
+		(code) => {
+			const denied = join(tempDir, "no-search");
+			const systemGit = makeSystemGit("2.43.0");
+			usePath(denied, join(systemGit, ".."));
+			const actualStat = mocks.actualFs!.statSync as (path: string, options?: object) => unknown;
+			mocks.statSync.mockImplementation((path: string, options?: object) => {
+				if (String(path).startsWith(denied)) throw Object.assign(new Error(`${code}: search denied`), { code });
+				return actualStat(path, options);
+			});
+			assert.equal(tools.resolveGitSync().path, systemGit);
+			assert.deepEqual(tools.getGitStatus(), { source: "system", version: "2.43.0", path: systemGit });
+		},
+	);
 
 	it("does not hide an unexpected stat failure on a PATH directory", () => {
 		const broken = join(tempDir, "broken");
@@ -1617,6 +1620,110 @@ describe("agent shell PATH (#4322)", () => {
 	it("adds nothing when no portable git is installed", () => {
 		assert.equal(tools.getGitShellEnvironment(process.env), undefined);
 	});
+
+	const shellEnvironmentLookups = [
+		["sync", (env: NodeJS.ProcessEnv) => Promise.resolve(tools.getGitShellEnvironment(env))],
+		["async", (env: NodeJS.ProcessEnv) => tools.getGitShellEnvironmentAsync(env)],
+	] as const;
+
+	it.each(shellEnvironmentLookups)(
+		"checks only the git it found last on the next %s lookup, and adds the portable git once it is gone",
+		async (_mode, lookup) => {
+			makeProvisionedGit();
+			const emptyDirs = ["a", "b", "c"].map((name) => {
+				const dir = join(tempDir, `empty-${name}`);
+				mkdirSync(dir, { recursive: true });
+				return dir;
+			});
+			const systemGit = makeSystemGit("2.43.0");
+			usePath(...emptyDirs, join(systemGit, ".."));
+			assert.equal(await lookup(process.env), undefined);
+
+			mocks.statSync.mockClear();
+			assert.equal(await lookup(process.env), undefined);
+			const checked = mocks.statSync.mock.calls.map(([path]) => String(path));
+			assert.deepEqual(
+				checked.filter((path) => emptyDirs.some((dir) => path.startsWith(dir))),
+				[],
+			);
+			assert.ok(checked.includes(systemGit));
+
+			rmSync(systemGit);
+			assert.equal((await lookup(process.env))?.pathEntry, join(provisionedExecutable(), ".."));
+		},
+	);
+
+	it.each(shellEnvironmentLookups)("sees a git added to PATH after a %s lookup found none", async (_mode, lookup) => {
+		makeProvisionedGit();
+		const laterDir = join(tempDir, "installed-later");
+		mkdirSync(laterDir, { recursive: true });
+		usePath(laterDir);
+		assert.equal((await lookup(process.env))?.pathEntry, join(provisionedExecutable(), ".."));
+
+		writeGit(laterDir, executableName(), 0o755, "2.43.0");
+		assert.equal(await lookup(process.env), undefined);
+	});
+
+	it.skipIf(isWindows).each(shellEnvironmentLookups)(
+		"scans PATH again when the git a %s lookup found last is no longer executable",
+		async (_mode, lookup) => {
+			makeProvisionedGit();
+			const first = writeGit(join(tempDir, "first"), "git", 0o755, "2.43.0");
+			const second = writeGit(join(tempDir, "second"), "git", 0o755, "2.43.0");
+			usePath(join(first, ".."), join(second, ".."));
+			assert.equal(await lookup(process.env), undefined);
+
+			chmodSync(first, 0o644);
+			assert.equal(await lookup(process.env), undefined);
+			chmodSync(second, 0o644);
+			assert.equal((await lookup(process.env))?.pathEntry, join(provisionedExecutable(), ".."));
+		},
+	);
+
+	it.skipIf(isWindows).each(shellEnvironmentLookups)(
+		"treats a git that is a symbolic link loop as no git, whether or not a %s lookup remembers a later git",
+		async (_mode, lookup) => {
+			makeProvisionedGit();
+			const loopDir = join(tempDir, "loop");
+			mkdirSync(loopDir, { recursive: true });
+			const later = writeGit(join(tempDir, "later"), "git", 0o755, "2.43.0");
+			usePath(loopDir, join(later, ".."));
+			assert.equal(await lookup(process.env), undefined);
+
+			symlinkSync("git", join(loopDir, "git"));
+			assert.equal(await lookup(process.env), undefined);
+			tools.resetGitProvisionStateForTest();
+			assert.equal(await lookup(process.env), undefined);
+
+			rmSync(later);
+			assert.equal((await lookup(process.env))?.pathEntry, join(provisionedExecutable(), ".."));
+			tools.resetGitProvisionStateForTest();
+			assert.equal((await lookup(process.env))?.pathEntry, join(provisionedExecutable(), ".."));
+		},
+	);
+
+	it.each(shellEnvironmentLookups)(
+		"keeps a %s shell lookup working past a PATH directory that fails with EIO, before and after it remembers a git",
+		async (_mode, lookup) => {
+			makeProvisionedGit();
+			const broken = join(tempDir, "broken");
+			const systemGit = makeSystemGit("2.43.0");
+			usePath(broken, join(systemGit, ".."));
+			assert.equal(await lookup(process.env), undefined);
+
+			const actualStat = mocks.actualFs!.statSync as (path: string, options?: object) => unknown;
+			mocks.statSync.mockImplementation((path: string, options?: object) => {
+				if (String(path).startsWith(broken)) throw Object.assign(new Error("EIO: disk gone"), { code: "EIO" });
+				return actualStat(path, options);
+			});
+			assert.equal(await lookup(process.env), undefined);
+			tools.resetGitProvisionStateForTest();
+			assert.equal(await lookup(process.env), undefined);
+
+			rmSync(systemGit);
+			assert.equal((await lookup(process.env))?.pathEntry, join(provisionedExecutable(), ".."));
+		},
+	);
 
 	it("ensureTool resolves git like resolveGit", async () => {
 		const systemGit = makeSystemGit("2.43.0");
