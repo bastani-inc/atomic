@@ -112,7 +112,7 @@ describe.runIf(process.platform !== "win32")("a session's bash tool and a leadin
 
 describe.runIf(process.platform === "win32")("a session's powershell tool and a leading cd to a missing folder", () => {
 	test("PowerShell reports the missing folder itself", async () => {
-		harness = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: true } });
+		harness = await createHarness({ cwd: sandbox });
 		const { shell } = await getPowerShellConfigAsync();
 		// Windows PowerShell 5.1 has no `&&`.
 		const pwsh = basename(shell).toLowerCase() === "pwsh.exe";
