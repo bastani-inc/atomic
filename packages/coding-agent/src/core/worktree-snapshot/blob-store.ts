@@ -1332,10 +1332,11 @@ export function sessionEntryLinks(prefix: string, dialect: StorageDialect, forkS
 	const complete = entriesIndexComplete(t.sources);
 	const tables = { links: t.sessionLinks, segments: forkSegments, refs: t.sessionRefs };
 	const materializePlain = dialect.name === "postgres";
-	const checkWithSegments = forkLinksCheck(tables, complete, { hasSegments: true });
+	const checkWithSegments = forkLinksCheck(tables, complete, { hasSegments: true, dialectName: dialect.name });
 	const checkWithoutSegments = forkLinksCheck(tables, complete, {
 		hasSegments: false,
 		materialize: materializePlain,
+		dialectName: dialect.name,
 	});
 	return {
 		materialized: materializedForkLinks(t.sessionLinks, forkSegments, complete, dialect.types.int, dialect.name),

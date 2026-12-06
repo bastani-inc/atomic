@@ -109,10 +109,12 @@ export function forkSessionLink(links: string, segments: string, rows: string, i
  * is what the released link statement writes.
  *
  * `parent` is the join that follows `r` in the inner SELECT's FROM: it finds `r`'s parent among the links its session
- * stores ({@link ownParentSeq}) once, as `par`. `columns` projects `par`, the duplicate check and—when segments may
- * exist—a single inherited-parent lookup packing `(COALESCE(anchor + 1, 0) * 2 + broken)` into `inh`, so a row whose
- * parent comes from a segment looks the segment up once for both `anchor` and `broken`. The outer SELECT aliases that
- * projection as `t` and evaluates `anchor` and `broken`.
+ * stores ({@link ownParentSeq}) once, as `par`. With `parentPerRow`, a PostgreSQL statement reads it with a LATERAL
+ * subquery, which looks the parent's id up in the session's entry index for each row of `r`, whatever the statistics.
+ * `columns` projects `par`, the duplicate check and—when segments may exist—a single inherited-parent lookup packing
+ * `(COALESCE(anchor + 1, 0) * 2 + broken)` into `inh`, so a row whose parent comes from a segment looks the segment up
+ * once for both `anchor` and `broken`. The outer SELECT aliases that projection as `t` and evaluates `anchor` and
+ * `broken`.
  */
 export function forkLinkValues(
 	links: string,
@@ -122,6 +124,7 @@ export function forkLinkValues(
 		readonly isSnapshotOut?: string;
 		readonly hasSegments?: boolean;
 		readonly segmentBefore?: string;
+		readonly parentPerRow?: boolean;
 	} = {},
 ): {
 	readonly parent: string;
@@ -134,7 +137,13 @@ export function forkLinkValues(
 	const segmentBefore = options.segmentBefore;
 	// The first link with the parent's id, if it is before `r`: the link `ownParentSeq` finds, joined as a plain row, so
 	// that no lookup is a join key the database computes for each comparison.
-	const parent = `LEFT JOIN ${links} AS par ON par.session_id = r.session_id AND par.entry_id = r.parent_id AND r.parent_type = 'text' AND +par.seq < r.seq AND NOT EXISTS (SELECT 1 FROM ${links} AS earlier WHERE earlier.session_id = par.session_id AND earlier.entry_id = par.entry_id AND +earlier.seq < par.seq)`;
+	// PostgreSQL can plan that join as a scan of the session's links, each with a scan for an earlier link, for every
+	// row: when its statistics predate a fork, it takes the fork for a few rows, and the check of a 20,000-entry fork
+	// ran past its statement timeout (#6705). A LATERAL subquery binds the row's session and parent id before it reads,
+	// so it can only look them up; `+p.seq` keeps it to the entry index rather than reading the session in seq order.
+	const parent = options.parentPerRow
+		? `LEFT JOIN LATERAL (SELECT p.seq, p.anchor_seq, p.broken FROM ${links} AS p WHERE p.session_id = r.session_id AND p.entry_id = r.parent_id AND r.parent_type = 'text' ORDER BY +p.seq LIMIT 1) AS par ON par.seq < r.seq`
+		: `LEFT JOIN ${links} AS par ON par.session_id = r.session_id AND par.entry_id = r.parent_id AND r.parent_type = 'text' AND +par.seq < r.seq AND NOT EXISTS (SELECT 1 FROM ${links} AS earlier WHERE earlier.session_id = par.session_id AND earlier.entry_id = par.entry_id AND +earlier.seq < par.seq)`;
 	if (!hasSegments) {
 		return {
 			parent,
@@ -248,19 +257,25 @@ export function materializedForkLinks(
  * or `(sessionId, fromSeq, sessionId, fromSeq, sessionId, fromSeq)` when `materialize` is false (streamed without a
  * temporary table). When `hasSegments` is true (default), the session's earliest segment `base_seq` is read once to
  * skip segment lookups and duplicate checks for rows before it (and when no segments remain); parameters are
- * `(sessionId, sessionId, fromSeq, sessionId, fromSeq)`.
+ * `(sessionId, sessionId, fromSeq, sessionId, fromSeq)`. On PostgreSQL (`dialectName`), each row's parent is looked up
+ * by its id, however few rows the statistics expect ({@link forkLinkValues}' `parentPerRow`).
  */
 export function forkLinksCheck(
 	tables: { readonly links: string; readonly segments: string; readonly refs: string },
 	complete: string,
-	options: { readonly hasSegments?: boolean; readonly materialize?: boolean } = {},
+	options: {
+		readonly hasSegments?: boolean;
+		readonly materialize?: boolean;
+		readonly dialectName?: StorageDialect["name"];
+	} = {},
 ): string {
 	const { links, segments, refs } = tables;
 	const hasSegments = options.hasSegments ?? true;
 	const materialize = options.materialize ?? true;
+	const parentPerRow = options.dialectName === "postgres";
 	const rows = `(SELECT l.session_id, l.seq, l.entry_id, l.parent_id, CASE WHEN l.parent_id IS NOT NULL THEN 'text' ELSE 'null' END AS parent_type, l.anchor_seq AS own_anchor, l.broken AS own_broken FROM ${links} AS l WHERE l.session_id = ? AND l.seq >= ?)`;
 	if (!hasSegments && !materialize) {
-		const { parent } = forkLinkValues(links, segments, "r.own_anchor = r.seq", { hasSegments: false });
+		const { parent } = forkLinkValues(links, segments, "r.own_anchor = r.seq", { hasSegments: false, parentPerRow });
 		const anchor = "CASE WHEN r.own_anchor = r.seq THEN r.seq ELSE par.anchor_seq END";
 		const broken = `CASE WHEN ${ownDuplicate(links)} THEN 1 WHEN r.parent_type IS NULL OR r.parent_type = 'null' THEN 0 ELSE COALESCE(par.broken, 1) END`;
 		return `SELECT v.seq,
@@ -277,12 +292,18 @@ export function forkLinksCheck(
 		isSnapshotOut: "t.own_anchor = t.seq",
 		hasSegments,
 		segmentBefore: hasSegments ? "s.first_seg < r.seq" : undefined,
+		parentPerRow,
 	});
 	const fromChecked = hasSegments
 		? `(SELECT min(seg.base_seq) AS first_seg FROM ${segments} AS seg WHERE seg.session_id = ?) AS s CROSS JOIN ${rows} AS r`
 		: `${rows} AS r`;
 	// Materialize the checked rows once as `t` so that the packed inherited-parent lookup evaluates at most once per row
 	// and the earlier-row child probe tests `c.parent_id` against `t.entry_id` without scanning the checked rows again.
+	// PostgreSQL may join that probe as a loop over `t` for every earlier row when its statistics take the session for a
+	// few rows; with `parentPerRow` each earlier row looks its parent's id up in the entry index among the checked seqs.
+	const earlierChild = parentPerRow
+		? `EXISTS (SELECT 1 FROM ${links} AS c CROSS JOIN LATERAL (SELECT 1 FROM ${links} AS k WHERE k.session_id = c.session_id AND k.entry_id = c.parent_id AND +k.seq >= (SELECT min(t.seq) FROM t) LIMIT 1) AS kid WHERE c.session_id = ? AND c.seq < ?)`
+		: `EXISTS (SELECT 1 FROM ${links} AS c WHERE c.session_id = ? AND c.seq < ? AND c.parent_id IN (SELECT entry_id FROM t))`;
 	return `WITH t AS MATERIALIZED (
 		SELECT r.session_id, r.seq, r.entry_id, r.parent_id, r.parent_type, r.own_anchor, r.own_broken,
 			${columns},
@@ -290,7 +311,7 @@ export function forkLinksCheck(
 		FROM ${fromChecked} ${parent} LEFT JOIN ${refs} AS ref ON ref.session_id = r.session_id AND ref.seq = r.seq
 	)
 	SELECT v.seq,
-		CASE WHEN v.children = 1 OR EXISTS (SELECT 1 FROM ${links} AS c WHERE c.session_id = ? AND c.seq < ? AND c.parent_id IN (SELECT entry_id FROM t)) THEN 1 ELSE 0 END AS children,
+		CASE WHEN v.children = 1 OR ${earlierChild} THEN 1 ELSE 0 END AS children,
 		v.refs
 	FROM (SELECT
 		min(CASE WHEN COALESCE(t.own_anchor, -1) <> COALESCE(${anchor}, -1) OR t.own_broken <> ${broken} THEN t.seq END) AS seq,
