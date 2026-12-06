@@ -511,7 +511,7 @@ Response:
 }
 ```
 
-`status` is `"restored"`, `"restored-with-differences"` (some paths in `differences` changed while or after they were restored, or the programs in `programs`, as `name (pid N)`, started using the worktree meanwhile), or `"already-current"`. `previousGeneration` holds the files from before; restore it to undo. The command fails with `busy` while a turn runs or while another program uses the worktree (the message names each one and the `atomic snapshots fork` command that puts that version's files in a new folder instead), with `privileges` when a mount controller or `snapshots.mountHelper` mounts the worktree, and with `os-mismatch` on macOS and Windows, where restoring files in place isn't available yet.
+`status` is `"restored"`, `"restored-with-differences"` (some paths in `differences` changed while or after they were restored, or the programs in `programs`, as `name (pid N)`, started using the worktree meanwhile), or `"already-current"`. `keptIn`, when present, is the folder at the top of the worktree where Atomic kept files it replaced instead of deleting them (under `kept/` and their own paths). `previousGeneration` holds the files from before; restore it to undo. The command fails with `busy` while a turn runs or while another program uses the worktree (the message names each one and the `atomic snapshots fork` command that puts that version's files in a new folder instead), with `privileges` when a mount controller or `snapshots.mountHelper` mounts the worktree, and with `os-mismatch` on macOS and Windows, where restoring files in place isn't available yet.
 
 #### get_usage
 
