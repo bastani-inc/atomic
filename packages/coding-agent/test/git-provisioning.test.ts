@@ -1618,6 +1618,65 @@ describe("agent shell PATH (#4322)", () => {
 		assert.equal(tools.getGitShellEnvironment(process.env), undefined);
 	});
 
+	const shellEnvironmentLookups = [
+		["sync", (env: NodeJS.ProcessEnv) => Promise.resolve(tools.getGitShellEnvironment(env))],
+		["async", (env: NodeJS.ProcessEnv) => tools.getGitShellEnvironmentAsync(env)],
+	] as const;
+
+	it.each(shellEnvironmentLookups)(
+		"checks only the git it found last on the next %s lookup, and adds the portable git once it is gone",
+		async (_mode, lookup) => {
+			makeProvisionedGit();
+			const emptyDirs = ["a", "b", "c"].map((name) => {
+				const dir = join(tempDir, `empty-${name}`);
+				mkdirSync(dir, { recursive: true });
+				return dir;
+			});
+			const systemGit = makeSystemGit("2.43.0");
+			usePath(...emptyDirs, join(systemGit, ".."));
+			assert.equal(await lookup(process.env), undefined);
+
+			mocks.statSync.mockClear();
+			assert.equal(await lookup(process.env), undefined);
+			const checked = mocks.statSync.mock.calls.map(([path]) => String(path));
+			assert.deepEqual(
+				checked.filter((path) => emptyDirs.some((dir) => path.startsWith(dir))),
+				[],
+			);
+			assert.ok(checked.includes(systemGit));
+
+			rmSync(systemGit);
+			assert.equal((await lookup(process.env))?.pathEntry, join(provisionedExecutable(), ".."));
+		},
+	);
+
+	it.each(shellEnvironmentLookups)("sees a git added to PATH after a %s lookup found none", async (_mode, lookup) => {
+		makeProvisionedGit();
+		const laterDir = join(tempDir, "installed-later");
+		mkdirSync(laterDir, { recursive: true });
+		usePath(laterDir);
+		assert.equal((await lookup(process.env))?.pathEntry, join(provisionedExecutable(), ".."));
+
+		writeGit(laterDir, executableName(), 0o755, "2.43.0");
+		assert.equal(await lookup(process.env), undefined);
+	});
+
+	it.skipIf(isWindows).each(shellEnvironmentLookups)(
+		"scans PATH again when the git a %s lookup found last is no longer executable",
+		async (_mode, lookup) => {
+			makeProvisionedGit();
+			const first = writeGit(join(tempDir, "first"), "git", 0o755, "2.43.0");
+			const second = writeGit(join(tempDir, "second"), "git", 0o755, "2.43.0");
+			usePath(join(first, ".."), join(second, ".."));
+			assert.equal(await lookup(process.env), undefined);
+
+			chmodSync(first, 0o644);
+			assert.equal(await lookup(process.env), undefined);
+			chmodSync(second, 0o644);
+			assert.equal((await lookup(process.env))?.pathEntry, join(provisionedExecutable(), ".."));
+		},
+	);
+
 	it("ensureTool resolves git like resolveGit", async () => {
 		const systemGit = makeSystemGit("2.43.0");
 		usePath(join(systemGit, ".."));

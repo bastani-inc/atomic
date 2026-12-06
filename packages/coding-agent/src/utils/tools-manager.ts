@@ -974,6 +974,61 @@ async function findSystemGitAsync(
 	return undefined;
 }
 
+const SYSTEM_GIT_MEMO_LIMIT = 16;
+
+/** The git each PATH last held, so the next shell lookup checks that one file instead of every PATH directory. */
+const systemGitOnPathMemo = new Map<string, string>();
+
+function systemGitMemoKey(pathValue: string, portableRoot: string, plat: string): string {
+	return `${portableRoot}\0${plat}\0${pathValue}`;
+}
+
+function rememberSystemGit(key: string, candidate: SystemGitCandidate | undefined): void {
+	systemGitOnPathMemo.delete(key);
+	if (candidate === undefined) return;
+	systemGitOnPathMemo.set(key, candidate.path);
+	if (systemGitOnPathMemo.size > SYSTEM_GIT_MEMO_LIMIT) {
+		const oldest = systemGitOnPathMemo.keys().next().value;
+		if (oldest !== undefined) systemGitOnPathMemo.delete(oldest);
+	}
+}
+
+/** False when the remembered git is gone or can't be checked; the caller then scans PATH again. */
+function rememberedGitUsable(path: string, plat: string): boolean {
+	try {
+		return inspectSystemGitCandidate(path, plat) !== undefined;
+	} catch {
+		return false;
+	}
+}
+
+async function rememberedGitUsableAsync(path: string, plat: string): Promise<boolean> {
+	try {
+		return (await inspectSystemGitCandidateAsync(path, plat)) !== undefined;
+	} catch {
+		return false;
+	}
+}
+
+/** Whether any git is on PATH; the same answer as {@link findSystemGit}, checking the git it found last first. */
+function hasSystemGit(pathValue: string, portableRoot: string, plat: string): boolean {
+	const key = systemGitMemoKey(pathValue, portableRoot, plat);
+	const remembered = systemGitOnPathMemo.get(key);
+	if (remembered !== undefined && rememberedGitUsable(remembered, plat)) return true;
+	const candidate = findSystemGit(pathValue, portableRoot, plat);
+	rememberSystemGit(key, candidate);
+	return candidate !== undefined;
+}
+
+async function hasSystemGitAsync(pathValue: string, portableRoot: string, plat: string): Promise<boolean> {
+	const key = systemGitMemoKey(pathValue, portableRoot, plat);
+	const remembered = systemGitOnPathMemo.get(key);
+	if (remembered !== undefined && (await rememberedGitUsableAsync(remembered, plat))) return true;
+	const candidate = await findSystemGitAsync(pathValue, portableRoot, plat);
+	rememberSystemGit(key, candidate);
+	return candidate !== undefined;
+}
+
 function probeGitVersion(executable: string, overrides: Record<string, string> | undefined): string | undefined {
 	const result = spawnSync(executable, ["--version"], {
 		timeout: GIT_PROBE_TIMEOUT_MS,
@@ -1025,6 +1080,7 @@ export function resetGitProvisionStateForTest(): void {
 	sweptAbandonedInstalls = false;
 	staleRefresh = undefined;
 	systemGitProbes.clear();
+	systemGitOnPathMemo.clear();
 	provisionedGitVersions.clear();
 	lastProvisionFailure = undefined;
 }
@@ -1612,7 +1668,7 @@ export async function getGitStatusAsync(): Promise<GitToolStatus> {
 export function getGitShellEnvironment(
 	baseEnv: NodeJS.ProcessEnv,
 ): { readonly pathEntry: string; readonly env: Record<string, string> } | undefined {
-	if (findSystemGit(pathValueOf(baseEnv), getGitInstallDir(), platform()) !== undefined) return undefined;
+	if (hasSystemGit(pathValueOf(baseEnv), getGitInstallDir(), platform())) return undefined;
 	try {
 		const provisioned = findProvisionedGit(currentGitTarget());
 		if (provisioned === undefined) return undefined;
@@ -1628,7 +1684,7 @@ export function getGitShellEnvironment(
 export async function getGitShellEnvironmentAsync(
 	baseEnv: NodeJS.ProcessEnv,
 ): Promise<{ readonly pathEntry: string; readonly env: Record<string, string> } | undefined> {
-	if ((await findSystemGitAsync(pathValueOf(baseEnv), getGitInstallDir(), platform())) !== undefined) return undefined;
+	if (await hasSystemGitAsync(pathValueOf(baseEnv), getGitInstallDir(), platform())) return undefined;
 	try {
 		const provisioned = await findProvisionedGitAsync(await currentGitTargetAsync());
 		if (provisioned === undefined) return undefined;
