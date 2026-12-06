@@ -203,6 +203,18 @@ export type InteractiveEngineMessage =
 			 * omitted on committed frames and by older engines.
 			 */
 			previewSeq?: number;
+			/**
+			 * The component's frames on this engine: a frame of another stream, such as one an earlier engine sent for a
+			 * component with the same id, is never the base of this stream's changes. Sent with every frame to a host that
+			 * takes frame changes (`frameDiffs`).
+			 */
+			stream?: string;
+			/**
+			 * This frame as a change to frame `base` of the same `stream`: `lines` (and `rowKeys`) take the place of
+			 * `splice.remove` rows from row `splice.at`. A host that does not hold that frame asks for a whole one.
+			 */
+			base?: number;
+			splice?: FrameSplice;
 	  }
 	| { type: "engine_custom_input_result"; componentId: string; requestId: number; handled: boolean }
 	| { type: "engine_custom_click_result"; componentId: string; ackId: number }
@@ -305,6 +317,12 @@ function parseEngineHostRenderSettings(value: unknown): EngineHostRenderSettings
 	};
 }
 
+/** The rows a frame sent as a change replaces in the frame it changes. */
+export interface FrameSplice {
+	readonly at: number;
+	readonly remove: number;
+}
+
 export type InteractiveEngineCommand =
 	| { type: "engine_project_trust_start"; componentId: string; kind: "select" | "confirm" | "input"; title: string }
 	| { type: "engine_project_trust_end"; componentId: string }
@@ -322,6 +340,8 @@ export type InteractiveEngineCommand =
 			hostMode?: TuiMode;
 			/** The display's colour depth, sent on the first frame; the engine's stdout is a pipe. */
 			colorDepth?: number;
+			/** The host applies frames sent as changes to the frame it holds (`base`, `splice`). */
+			frameDiffs?: true;
 	  }
 	/** A key for the component; `hint` when a click on a key hint sent it, which acts whatever the prompt holds. */
 	| { type: "engine_custom_input"; componentId: string; requestId: number; data: string; hint?: true }
@@ -805,7 +825,11 @@ export function parseInteractiveEngineMessage(line: string): InteractiveEngineMe
 			return typeof value.componentId === "string" &&
 				typeof value.requestId === "number" &&
 				Array.isArray(value.lines) &&
-				value.lines.every((entry) => typeof entry === "string")
+				value.lines.every((entry) => typeof entry === "string") &&
+				// A change whose base or splice is unreadable is no frame at all: its rows alone are not the frame.
+				(value.base === undefined && value.splice === undefined
+					? true
+					: frameSpliceFields(value).base !== undefined)
 				? {
 						type: value.type,
 						componentId: value.componentId,
@@ -835,6 +859,8 @@ export function parseInteractiveEngineMessage(line: string): InteractiveEngineMe
 									},
 								}
 							: {}),
+						...(typeof value.stream === "string" ? { stream: value.stream } : {}),
+						...frameSpliceFields(value),
 					}
 				: undefined;
 		case "engine_custom_input_result":
@@ -946,6 +972,14 @@ export function parseEngineExplicitQuitCommand(line: string): EngineExplicitQuit
 	return parseJsonObject(line)?.type === "engine_explicit_quit" ? { type: "engine_explicit_quit" } : undefined;
 }
 
+/** A frame's change fields, when they are whole: a base frame number and a splice inside it. */
+function frameSpliceFields(value: JsonObject): { base?: number; splice?: FrameSplice } {
+	const splice = value.splice;
+	if (!isCellCount(value.base) || !isJsonObject(splice) || !isCellCount(splice.at) || !isCellCount(splice.remove))
+		return {};
+	return { base: value.base, splice: { at: splice.at, remove: splice.remove } };
+}
+
 function layoutField(value: unknown): { layout?: TranscriptFrameLayout } {
 	const layout = parseTranscriptFrameLayout(value);
 	return layout === undefined ? {} : { layout };
@@ -1009,6 +1043,7 @@ export function parseInteractiveEngineCommand(line: string): InteractiveEngineCo
 				? { colorDepth: value.colorDepth }
 				: {}),
 			...(hostMode === undefined ? {} : { hostMode }),
+			...(value.frameDiffs === true ? { frameDiffs: true as const } : {}),
 		};
 	}
 	if (value.type === "engine_custom_input" && typeof value.requestId === "number" && typeof value.data === "string")

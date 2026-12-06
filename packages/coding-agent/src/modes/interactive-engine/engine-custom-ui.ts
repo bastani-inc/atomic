@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
 	type Component,
 	isKeyRelease,
@@ -23,6 +24,7 @@ import { runRendererCleanup } from "../interactive/components/renderer-disposal.
 import type { Theme } from "../interactive/theme/theme.js";
 import { theme } from "../interactive/theme/theme.js";
 import { BackgroundRenderLane, BackgroundRenderTui } from "./background-render-lane.ts";
+import { frameChange } from "./frame-change.ts";
 import {
 	type EngineBlockedStatus,
 	type EngineHostRenderSettings,
@@ -84,6 +86,10 @@ interface ActiveComponent {
 	frameRequested?: boolean;
 	/** The number of the last frame sent; a click on any other frame is dropped. */
 	frame?: number;
+	/** The host applies frames sent as changes to the one it holds (its render requests say `frameDiffs`). */
+	frameDiffs?: boolean;
+	/** The last frame sent to such a host, which the next frame can be sent as a change to. */
+	sentFrame?: { readonly lines: readonly string[]; readonly rowKeys: readonly string[] | undefined };
 	/** A hidden component changed and the host was told to ask for a frame once it shows it again. */
 	staleWhileHidden?: boolean;
 	handlingInput?: boolean;
@@ -243,6 +249,8 @@ function renderError(error: unknown): Error {
 }
 
 export class EngineCustomUiService {
+	/** Names this engine's frame streams, so a host never takes one for an earlier engine's (component ids restart). */
+	private readonly streamId = randomUUID();
 	private readonly widgetIds = new Map<string, string>();
 	private readonly active = new Map<string, ActiveComponent>();
 	private nextId = 0;
@@ -510,6 +518,9 @@ export class EngineCustomUiService {
 					if (laidOutFor !== command.hostMode) record.tui.invalidate();
 				}
 				if (command.colorDepth !== undefined) record.terminal.colorDepth = command.colorDepth;
+				record.frameDiffs = command.frameDiffs === true;
+				// A frame the host asks for is whole: the host may not hold the frame a change would be made to.
+				record.sentFrame = undefined;
 				record.terminal.columns = Math.max(1, command.width);
 				record.terminal.rows = Math.max(1, command.rows);
 				const { componentId, requestId } = command;
@@ -775,14 +786,22 @@ export class EngineCustomUiService {
 			record.widgetKey !== undefined
 				? (record.component as { previewSeq?(): number | undefined }).previewSeq?.()
 				: undefined;
-		record.frame = (record.frame ?? 0) + 1;
+		const base = record.frame;
+		record.frame = (base ?? 0) + 1;
+		const change =
+			record.frameDiffs === true && base !== undefined
+				? frameChange(record.sentFrame, { lines, rowKeys })
+				: undefined;
+		if (record.frameDiffs === true) record.sentFrame = { lines: [...lines], rowKeys: rowKeys && [...rowKeys] };
 		this.send({
 			type: "engine_custom_frame",
 			componentId,
 			requestId,
-			lines,
+			lines: change ? change.lines : lines,
 			frame: record.frame,
-			...(rowKeys ? { rowKeys } : {}),
+			...(record.frameDiffs === true ? { stream: `${this.streamId}:${componentId}` } : {}),
+			...(change && base !== undefined ? { base, splice: change.splice } : {}),
+			...(change?.rowKeys ? { rowKeys: change.rowKeys } : !change && rowKeys ? { rowKeys } : {}),
 			...(layout ? { layout } : {}),
 			...(previewSeq !== undefined && previewSeq > 0 ? { previewSeq } : {}),
 			...(scrollRequest ? { scrollRequest } : {}),
