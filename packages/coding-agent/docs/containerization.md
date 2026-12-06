@@ -173,7 +173,7 @@ The following table lists flags and environment variables commonly used inside c
 
 | Need | Flag or environment variable | Notes |
 | --- | --- | --- |
-| Node.js heap sizing | `ATOMIC_HEAP_MB` | On npm/Node.js installs, Atomic sizes the heap to half the cgroup memory limit when larger than Node's default; set `0` to keep Node's default (see [Diagnostics and performance](/environment-variables#diagnostics-and-performance)). |
+| Node.js heap sizing | `ATOMIC_HEAP_MB` | On npm/Node.js installs, Atomic sizes the heap to half the cgroup memory limit when larger than Node's default; set `0` to keep Node's default (see [Diagnostics and performance](/environment-variables#diagnostics-and-performance)). A non-interactive run that changes the heap size runs as a second Node.js process. When your service manager stops the process it started, even with `SIGKILL`, the second process stops as it does on `SIGTERM`. |
 | Background shell cgroups | `ATOMIC_TASK_CGROUP=0` | On Linux with user-owned cgroup v2, Atomic contains background shell trees in cgroups; set `0` if container cgroup policies block it (see [Lifetime, retention, and process cleanup](/background-tasks/reference#lifetime-retention-and-cleanup)). |
 | Restricted egress or offline | `--offline` or `ATOMIC_OFFLINE=1` | Disables automatic update checks, telemetry, and binary downloads. |
 | Proxies and private certificate authorities (CAs) | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `NODE_EXTRA_CA_CERTS` | Or set `httpProxy` in [Network proxy settings](/settings#network-proxy). See [Transport Layer Security (TLS) certificates](/environment-variables#tls-certificates) and [PostgreSQL through an HTTP proxy](/storage/postgres#through-an-http-proxy). |
