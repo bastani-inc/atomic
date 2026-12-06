@@ -20,6 +20,8 @@ import { cpuMs } from "./helpers/event-loop-turns.js";
 const PROJECT = resolve("/projects/matching-off-thread");
 /** Calls of the native engine compared with one pattern and with a new pattern each. */
 const CALLS = 200;
+/** Native batches whose answers the engine thread reads late. */
+const LATE_BATCHES = 8;
 /** Searches run together, as a swarm of subagents runs them. */
 const SEARCHES_AT_ONCE = 300;
 /** A pattern whose batches stay slow on the text of {@link withSlowSession} even once it is built. */
@@ -90,6 +92,41 @@ describe("history:// pattern matching off the engine thread (#7111)", () => {
 			`${CALLS} calls took ${repeated.toFixed(1)} ms with one pattern, ${fresh.toFixed(1)} ms with a new one each`,
 		);
 	});
+
+	it("keeps one pattern worker for native batches of long searches, however late the engine thread reads its answers", async () => {
+		const nativePath = nativeSearchBindingPath();
+		assert.ok(nativePath, "the native search engine is installed");
+		const ended = vi.spyOn(Worker.prototype, "terminate");
+		try {
+			const text = "lorem ipsum dolor 12345\n".repeat(400);
+			const options = {
+				pattern: "dolor \\d+",
+				ignoreCase: false,
+				multiline: false,
+				contextBefore: 0,
+				contextAfter: 0,
+			};
+			for (let batch = 0; batch < LATE_BATCHES; batch++) {
+				// A background search's batch: its call has minutes left.
+				const answer = matchLinesNativeInWorker(text, options, nativePath, 120_000);
+				// The engine thread is busy past the worker's answer, as under a swarm's load.
+				const busyUntil = performance.now() + 250;
+				while (performance.now() < busyUntil);
+				const outcome = await answer;
+				assert.ok(
+					"lineNumbers" in outcome && outcome.lineNumbers.length === 400,
+					JSON.stringify(outcome).slice(0, 200),
+				);
+			}
+			assert.equal(
+				ended.mock.calls.length,
+				0,
+				`${ended.mock.calls.length} pattern workers were ended for ${LATE_BATCHES} batches`,
+			);
+		} finally {
+			ended.mockRestore();
+		}
+	}, 120_000);
 
 	it("gives exactly the line numbers the engine thread gives, for the same text and pattern", async () => {
 		const native = loadNativeSearchBinding();

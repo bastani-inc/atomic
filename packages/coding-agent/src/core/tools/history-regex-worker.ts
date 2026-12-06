@@ -691,6 +691,21 @@ const OWN_WORKER_AFTER_MS = 200;
  * A foreground call's (3 seconds) never is.
  */
 const LONG_TASK_MS = 30_000;
+/**
+ * How long a native batch whose caller stopped waiting may still keep its worker before the worker is ended. The native
+ * engine matches a batch of at most 64 KB in linear time, so it answers long before this.
+ */
+const NATIVE_BATCH_GRACE_MS = 10_000;
+
+/**
+ * Whether a task can keep its worker busy until its deadline: a JavaScript pattern can backtrack that long, while the
+ * native engine matches a batch in linear time. Only such a task gets a worker of its own, or has its worker ended when
+ * its caller stops waiting: ending and starting workers for short native batches, whose answers a busy engine thread
+ * reads late, cost more than the batches (#7111).
+ */
+function mayRunLong(task: PendingTask): boolean {
+	return task.payload.op !== "native-lines";
+}
 
 let activeWorker: Worker | undefined;
 let activeTask: PendingTask | undefined;
@@ -767,7 +782,7 @@ function pumpQueue(): void {
 			worker.postMessage({ ...next.payload, id: next.id }, next.transfer ? [...next.transfer] : []);
 			next.dispatched = true;
 			activeTask = next;
-			if (next.deadline - performance.now() > LONG_TASK_MS) {
+			if (mayRunLong(next) && next.deadline - performance.now() > LONG_TASK_MS) {
 				next.handOff = setTimeout(() => handOffActiveWorker(next), OWN_WORKER_AFTER_MS);
 				next.handOff.unref?.();
 			}
@@ -819,6 +834,18 @@ function runWorkerTask<Op extends WorkerOp>(
 				return;
 			}
 			if (activeTask === task) {
+				if (!mayRunLong(task)) {
+					// The worker finishes the batch soon: its answer then frees it for the next task, and is dropped.
+					task.settle(outcome);
+					const grace = setTimeout(() => {
+						if (activeTask !== task) return;
+						activeTask = undefined;
+						killActiveWorker();
+						pumpQueue();
+					}, NATIVE_BATCH_GRACE_MS);
+					grace.unref?.();
+					return;
+				}
 				activeTask = undefined;
 				killActiveWorker();
 				task.settle(outcome);
