@@ -568,6 +568,7 @@ class RemoteComponent implements Component {
 			hostMode,
 			...(renderSettings === undefined ? {} : { renderSettings }),
 			frameDiffs: true,
+			hostViewports: true,
 			...(this.stream !== undefined && this.frame !== undefined
 				? { held: { stream: this.stream, frame: this.frame } }
 				: {}),

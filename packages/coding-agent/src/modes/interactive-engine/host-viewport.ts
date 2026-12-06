@@ -563,6 +563,23 @@ export function hostViewportOf(component: object): HostViewportSpec | undefined 
 	return (component as Partial<HostViewportComponent>).hostViewport?.();
 }
 
+/** The engine TUIs of components the host shows, each with whether its host owns viewports. */
+const hostViewportTuis = new WeakMap<object, () => boolean>();
+
+/** Mark `tui` as the engine TUI of a component the host shows; `owns` says whether that host owns viewports now. */
+export function registerHostViewportTui(tui: object, owns: () => boolean): void {
+	hostViewportTuis.set(tui, owns);
+}
+
+/**
+ * Whether the host can own the viewport of the component `tui` draws for: only for an engine component whose host says
+ * so when it asks for frames. A component that answers `hostViewport()` draws its whole document only then, and the
+ * rows that fit otherwise: in the TUI of the process it runs in, and for a host that does not say so.
+ */
+export function hostOwnsViewport(tui: object): boolean {
+	return hostViewportTuis.get(tui)?.() === true;
+}
+
 const MOVES: readonly HostViewportMove[] = [
 	"lineUp",
 	"lineDown",
