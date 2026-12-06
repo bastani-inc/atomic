@@ -1094,31 +1094,36 @@ async function isLinuxMountPointMounted(mountPoint: string): Promise<boolean> {
 	return (await getLinuxMountedBackingImage(mountPoint)) !== undefined;
 }
 
-async function assertLinuxMountPointReadyForFreeze(mountPoint: string, imagePath?: string): Promise<void> {
-	if (!(await isLinuxMountPointMounted(mountPoint))) {
-		throw new SnapshotError({
-			code: "not-mounted",
-			message: `Refusing to freeze "${mountPoint}": directory is not a mounted disk image.`,
-			retryable: false,
-		});
-	}
-	if (imagePath) {
-		try {
-			const [mpStat, imgParentStat] = await Promise.all([
-				lstat(mountPoint, { bigint: true }),
-				lstat(dirname(imagePath), { bigint: true }),
-			]);
-			if (mpStat.dev === imgParentStat.dev) {
-				throw new SnapshotError({
-					code: "not-mounted",
-					message: `Refusing to freeze "${mountPoint}": mount point resides on the same filesystem device as backing image directory "${dirname(imagePath)}".`,
-					retryable: false,
-				});
-			}
-		} catch (error) {
-			if (error instanceof SnapshotError) throw error;
-		}
-	}
+/**
+ * The disk image mounted at `mountPoint` when it is `imagePath` itself (the file behind its loop device), or what is
+ * mounted there instead: another image or device, or `undefined` when nothing is.
+ */
+async function linuxMountedImageCheck(
+	mountPoint: string,
+	imagePath: string,
+): Promise<{ readonly isImage: boolean; readonly mounted: string | undefined }> {
+	const [mounted, image] = await Promise.all([
+		getLinuxMountedBackingImage(mountPoint),
+		realpath(imagePath).catch(() => undefined),
+	]);
+	return { isImage: mounted !== undefined && image !== undefined && mounted === image, mounted };
+}
+
+/**
+ * Refuses to pause `mountPoint` unless the disk image mounted there is the worktree's own image `imagePath`: a
+ * privileged freeze never acts on another image or file system that happens to be mounted at the folder.
+ */
+async function assertLinuxMountPointReadyForFreeze(mountPoint: string, imagePath: string): Promise<void> {
+	const { isImage, mounted } = await linuxMountedImageCheck(mountPoint, imagePath);
+	if (isImage) return;
+	throw new SnapshotError({
+		code: "not-mounted",
+		message:
+			mounted === undefined
+				? `Refusing to pause "${mountPoint}": no disk image is mounted there.`
+				: `Refusing to pause "${mountPoint}": it shows "${mounted}", not this worktree's disk image "${imagePath}".`,
+		retryable: false,
+	});
 }
 
 interface LocalLinuxCheckpointHandle {
@@ -2781,7 +2786,10 @@ const TRIM_TIMEOUT_MS = 30_000;
  * Best effort: without it the save only reads more.
  */
 async function trimLinuxWorktree(context: SnapshotCheckpointContext): Promise<void> {
-	if (process.platform !== "linux" || !(await isLinuxMountPointMounted(context.mountPoint))) return;
+	// Only the worktree's own image is trimmed, never another file system that happens to be mounted at the folder.
+	if (process.platform !== "linux" || !(await linuxMountedImageCheck(context.mountPoint, context.imagePath)).isImage) {
+		return;
+	}
 	await runLinuxPrivileged(
 		"fstrim",
 		[context.mountPoint],

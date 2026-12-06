@@ -689,11 +689,11 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller without pr
 		assert.ok(statSync(dir).isDirectory());
 	});
 
-	test("refuses to freeze a mount point on the same device as its backing image", async () => {
+	test("refuses to pause a folder that shows another file system than the worktree's image", async () => {
 		const controller = createDefaultMountController("linux");
 		const context = { imagePath: "/proc/worktree.img", mountPoint: "/proc", format: "xfs-raw" as const };
 		const message =
-			'Refusing to freeze "/proc": mount point resides on the same filesystem device as backing image directory "/proc".';
+			'Refusing to pause "/proc": it shows "proc", not this worktree\'s disk image "/proc/worktree.img".';
 		await assert.rejects(controller.freeze!(context), snapshotErrorWith("not-mounted", message));
 		await assert.rejects(
 			controller.checkpoint!({ ...context, chain: "c", generation: 1, baseId: "b" }),

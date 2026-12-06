@@ -12,6 +12,7 @@ import {
 	readdirSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 	writeSync,
 } from "node:fs";
@@ -30,6 +31,7 @@ import {
 import { afterEach, describe, test } from "vitest";
 import { openSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import {
+	createDefaultMountController,
 	linuxImageUnchangedSince,
 	linuxMountBlocker,
 	markImageClean,
@@ -534,6 +536,57 @@ const canMountXfs =
 		spawnSync("sudo", ["-n", "true"], { stdio: "ignore" }).status === 0) &&
 	spawnSync("which", ["mkfs.xfs"], { stdio: "ignore" }).status === 0 &&
 	spawnSync("which", ["fsfreeze"], { stdio: "ignore" }).status === 0;
+
+describe("pausing and trimming on a real XFS mount", () => {
+	test.skipIf(!canMountXfs || spawnSync("which", ["fstrim"], { stdio: "ignore" }).status !== 0)(
+		"act only on the worktree's own image, never on another one mounted at its folder",
+		async () => {
+			const root = makeTempDir("atomic-own-image-", xfsRoot);
+			const controller = createDefaultMountController("linux");
+			const mine = join(root, "mine.img");
+			const other = join(root, "other.img");
+			const mountPoint = join(root, "wt");
+			for (const imagePath of [mine, other]) {
+				await controller.createImage!({ imagePath, sizeBytes: 512 * 1024 * 1024, format: "xfs-raw" });
+			}
+			mkdirSync(mountPoint);
+			await controller.mount({ imagePath: other, mountPoint, format: "xfs-raw" });
+			try {
+				// A deleted file leaves blocks in the mounted image that a trim would punch out.
+				writeFileSync(join(mountPoint, "deleted.bin"), Buffer.alloc(64 * 1024 * 1024, 7));
+				spawnSync("sync");
+				rmSync(join(mountPoint, "deleted.bin"));
+				spawnSync("sync");
+				const allocated = statSync(other).blocks;
+				const context = (imagePath: string) => ({
+					imagePath,
+					mountPoint,
+					format: "xfs-raw" as const,
+					chain: "own-image",
+					generation: 1,
+					baseId: "b",
+				});
+				const options = { releaseMount: false, keepMountedAfterSave: true, allowDetach: true };
+
+				await assert.rejects(
+					withQuiescedImage(controller, context(mine), options, async () => "never"),
+					(error) =>
+						isSnapshotError(error) &&
+						error.code === "not-mounted" &&
+						error.message ===
+							`Refusing to pause "${mountPoint}": it shows "${other}", not this worktree's disk image "${mine}".`,
+				);
+				assert.equal(statSync(other).blocks, allocated, "the other image is not trimmed");
+
+				const copied = await withQuiescedImage(controller, context(other), options, async (target) => target.path);
+				assert.ok(copied.value && copied.value !== other, "its own image is paused for a copy");
+				assert.ok(statSync(other).blocks < allocated, "and trimmed first");
+			} finally {
+				await controller.unmount({ imagePath: other, mountPoint, format: "xfs-raw" });
+			}
+		},
+	);
+});
 
 describe("an idle worktree on a real XFS mount", () => {
 	test.skipIf(!canMountXfs)("a save with no changes right after a wake is unchanged", async () => {

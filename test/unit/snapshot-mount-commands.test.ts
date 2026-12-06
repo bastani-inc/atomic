@@ -12,7 +12,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import {
 	createDefaultMountController,
@@ -190,7 +190,7 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 		);
 	});
 
-	test("unmounts, freezes and thaws only real mount points", async () => {
+	test("unmounts and thaws only real mount points, and pauses only the worktree's own image", async () => {
 		assert.equal(await fakesAnswer(), true);
 		const dir = makeTempDir();
 		const controller = createDefaultMountController("linux");
@@ -198,20 +198,25 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 		writeFileSync(context.imagePath, Buffer.alloc(4096, 1));
 
 		await controller.unmount(context);
-		await controller.freeze!(context);
+		await assert.rejects(
+			controller.freeze!(context),
+			snapshotErrorWith(
+				"not-mounted",
+				`Refusing to pause "/proc": it shows "proc", not this worktree's disk image "${context.imagePath}".`,
+			),
+		);
 		await controller.thaw!(context);
 		await controller.unmount({ ...context, mountPoint: dir });
 		await controller.thaw!({ ...context, mountPoint: dir });
 		assert.deepEqual(calls(), [
 			["umount", "/proc"],
-			["fsfreeze", "--freeze", "/proc"],
 			["fsfreeze", "--unfreeze", "/proc"],
 		]);
 
 		clearCalls();
 		await assert.rejects(
 			controller.freeze!({ ...context, mountPoint: dir }),
-			snapshotErrorWith("not-mounted", `Refusing to freeze "${dir}": directory is not a mounted disk image.`),
+			snapshotErrorWith("not-mounted", `Refusing to pause "${dir}": no disk image is mounted there.`),
 		);
 		assert.deepEqual(calls(), []);
 
@@ -228,7 +233,7 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 		assert.equal(calls().filter((c) => c[0] === "umount").length, 4);
 	});
 
-	test("thaws again after a checkpoint clone fails and leaves no clone behind", async () => {
+	test("refuses a checkpoint of a folder that shows another file system, and leaves no clone behind", async () => {
 		assert.equal(await fakesAnswer(), true);
 		const dir = makeTempDir();
 		const controller = createDefaultMountController("linux");
@@ -243,53 +248,18 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 			baseId: "b",
 		};
 
-		let result: Awaited<ReturnType<NonNullable<typeof controller.checkpoint>>> | undefined;
-		try {
-			result = await controller.checkpoint!(context);
-		} catch {
-			result = undefined;
-		}
-		const [freeze, thaw, ...logClean] = calls();
-		assert.deepEqual(
-			[freeze, thaw],
-			[
-				["fsfreeze", "--freeze", "/proc"],
-				["fsfreeze", "--unfreeze", "/proc"],
-			],
-		);
-		if (result === undefined) {
-			assert.deepEqual(logClean, []);
-		} else {
-			assert.deepEqual(
-				logClean.map((call) =>
-					call.map((arg) => (arg.startsWith("/") ? basename(arg).replace(/-\d+-[^.]+/u, "") : arg)),
-				),
-				[
-					["mount", "-o", "loop,nouuid,nosuid,nodev,noatime", ".atomic-checkpoint.img", ".atomic-logclean"],
-					["umount", ".atomic-logclean"],
-				],
-			);
-		}
-		if (result === undefined) {
-			assert.deepEqual(
-				readdirSync(dir).filter((name) => name.startsWith(".atomic-checkpoint-")),
-				[],
-			);
-		} else {
-			await controller.release!({ fd: result.fd, handle: result.handle });
-			assert.deepEqual(
-				readdirSync(dir).filter((name) => name.startsWith(".atomic-checkpoint-")),
-				[],
-			);
-		}
-
-		clearCalls();
-		respond("fsfreeze", { code: 1, stderr: "fsfreeze: Operation not permitted" });
 		await assert.rejects(
 			controller.checkpoint!(context),
-			snapshotErrorWith("privileges", /^Linux disk-image freeze "\/proc" requires root/u),
+			snapshotErrorWith(
+				"not-mounted",
+				`Refusing to pause "/proc": it shows "proc", not this worktree's disk image "${imagePath}".`,
+			),
 		);
-		assert.deepEqual(calls(), [["fsfreeze", "--freeze", "/proc"]]);
+		assert.deepEqual(calls(), [], "nothing is paused");
+		assert.deepEqual(
+			readdirSync(dir).filter((name) => name.startsWith(".atomic-checkpoint-")),
+			[],
+		);
 	});
 
 	test.skipIf(!process.env.ATOMIC_BLOCKDIFF_XFS_DIR)(
