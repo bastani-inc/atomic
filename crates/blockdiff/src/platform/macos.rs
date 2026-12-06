@@ -111,8 +111,10 @@ fn log2phys(
 }
 
 /// The extent map of an open file of `size` bytes, after `fsync` so no written byte is still waiting for its block.
+/// A file that can't be flushed is diffed by content instead.
 fn read_extents(file: &File, path: &Path, size: u64) -> Result<Vec<Extent>, BlockdiffError> {
-	sync_file_all(file, path)?;
+	sync_file_all(file, path)
+		.map_err(|err| BlockdiffError::unsupported(format!("{err}; using content diffing")))?;
 	extents_from_runs(size, |offset, remaining| log2phys(file, path, offset, remaining))
 }
 
