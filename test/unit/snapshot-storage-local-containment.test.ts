@@ -1,5 +1,18 @@
 import assert from "node:assert/strict";
-import { chmod, lstat, mkdir, mkdtemp, readdir, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import {
+	chmod,
+	lstat,
+	mkdir,
+	mkdtemp,
+	readdir,
+	readlink,
+	realpath,
+	rename,
+	rm,
+	symlink,
+	unlink,
+	writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { join } from "node:path";
@@ -283,6 +296,102 @@ describe("local snapshot store keeps every key inside its folder", () => {
 			(error: NodeJS.ErrnoException) => error.code === "ENOENT",
 		);
 	});
+
+	it("refuses a root folder that was removed and created again at the same path", async () => {
+		const encoder = new TextEncoder();
+		const payload = encoder.encode("payload");
+		const sha256 = sha256Bytes(payload);
+		const key = dataObjectKey(sha256);
+		const other = encoder.encode("other payload");
+		const otherSha256 = sha256Bytes(other);
+		const isReplacedRoot = (error: unknown): boolean =>
+			error instanceof SnapshotStoreError && error.code === "unreachable" && !error.retryable;
+		const store = new LocalSnapshotObjectStore(rootDir);
+		await store.putIfAbsent(key, payload, { sha256, size: payload.byteLength });
+
+		// On ext4 the new folder usually gets the removed folder's inode number.
+		await rm(rootDir, { recursive: true });
+		await mkdir(rootDir);
+		await assert.rejects(() => store.head(key), isReplacedRoot);
+		await assert.rejects(
+			() => store.putIfAbsent(dataObjectKey(otherSha256), other, { sha256: otherSha256, size: other.byteLength }),
+			isReplacedRoot,
+		);
+		assert.deepEqual(await listTree(rootDir), []);
+		await store.close();
+	});
+
+	it.skipIf(process.platform !== "linux")(
+		"releases the root folder when closed during its first use, and refuses operations after close",
+		async () => {
+			const realRoot = async (): Promise<number> => {
+				const target = await realpath(rootDir);
+				let held = 0;
+				for (const fd of await readdir("/proc/self/fd")) {
+					if ((await readlink(`/proc/self/fd/${fd}`).catch(() => "")) === target) held += 1;
+				}
+				return held;
+			};
+			const isClosed = (error: unknown): boolean =>
+				error instanceof SnapshotStoreError && error.code === "unreachable" && !error.retryable;
+			const store = new LocalSnapshotObjectStore(rootDir);
+			const listing = store.listPage("");
+			await store.close();
+			await assert.rejects(listing, isClosed);
+			assert.equal(await realRoot(), 0, "close() releases a folder bound by an operation still starting");
+			await assert.rejects(() => store.head(dataObjectKey("a".repeat(64))), isClosed);
+			assert.equal(await realRoot(), 0, "an operation after close() opens nothing");
+
+			const used = new LocalSnapshotObjectStore(rootDir);
+			await used.listPage("");
+			assert.equal(await realRoot(), 1);
+			await used.close();
+			assert.equal(await realRoot(), 0);
+
+			// An operation in progress keeps the folder held: close() waits for it to settle before releasing it.
+			const busy = new LocalSnapshotObjectStore(rootDir);
+			const payload = new TextEncoder().encode("payload streamed in two parts");
+			const sha256 = sha256Bytes(payload);
+			let resume: () => void = () => {};
+			const paused = new Promise<void>((resolve) => {
+				resume = resolve;
+			});
+			let streaming: () => void = () => {};
+			const started = new Promise<void>((resolve) => {
+				streaming = resolve;
+			});
+			const upload = busy
+				.putIfAbsent(
+					dataObjectKey(sha256),
+					{
+						stream: (async function* () {
+							yield payload.subarray(0, 7);
+							streaming();
+							await paused;
+							yield payload.subarray(7);
+						})(),
+						size: payload.byteLength,
+					},
+					{ sha256, size: payload.byteLength },
+				)
+				.then(
+					() => "stored",
+					(error: unknown) => (isClosed(error) ? "refused after close" : error),
+				);
+			await started;
+			let closed = false;
+			const closing = busy.close().then(() => {
+				closed = true;
+			});
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			assert.equal(closed, false, "close() waits for the upload in progress");
+			assert.equal(await realRoot(), 1, "the folder stays held while the upload runs");
+			resume();
+			assert.equal(await upload, "refused after close");
+			await closing;
+			assert.equal(await realRoot(), 0);
+		},
+	);
 
 	it("checks a key's path again after a long upload, before publishing the object", async () => {
 		const outside = join(tempDir, "outside");
