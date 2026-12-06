@@ -1,8 +1,9 @@
 name: Delivery smoke
 
-# Builds the linux-x64 release archive the way test.yml's release-archive job does, runs the delivery smoke on the
-# archive's binary, and fails when a delivery or memory guarantee breaks: shell notices, steers and Intercom messages
-# arrive once and in order, the engine's memory stays flat, and history searches stay off the engine's own thread.
+# Builds the release archive for linux-x64, windows-x64 and darwin-arm64 the way the release-archive jobs do, runs the
+# delivery smoke on each archive's binary, and fails when a delivery or memory guarantee breaks: shell notices, steers
+# and Intercom messages arrive once and in order, the engine's memory stays flat, and history searches stay off the
+# engine's own thread. A dispatch can test a published release's archives instead of building them.
 # Runs nightly on main and on manual dispatch only, never as a pull request check. Not a required check.
 # See docs/ci.md ("Delivery smoke") and scripts/perf/delivery-smoke/README.md.
 on:
@@ -25,6 +26,21 @@ on:
         required: true
         default: 65536
         type: number
+      platform:
+        description: Which platforms to run on
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - linux-x64
+          - windows-x64
+          - darwin-arm64
+      release:
+        description: A published release's tag, such as v0.11.0, to test its archives instead of building this ref's
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -35,13 +51,24 @@ concurrency:
 
 jobs:
   smoke:
-    name: delivery-smoke (linux-x64)
+    name: delivery-smoke (${{ matrix.binary_platform }})
     if: github.repository == 'bastani-inc/atomic'
-    runs-on: namespace-profile-atomic-ci-linux-amd64-8x16;overrides.cache-tag=bastani-inc.atomic.ci.delivery-smoke.linux-amd64
+    strategy:
+      matrix:
+        # Every platform, or the one a dispatch chose. Each platform's runner and archive name are looked up below:
+        # matrix `include` entries would add back a platform the dispatch left out.
+        binary_platform: ${{ fromJSON((inputs.platform || 'all') == 'all' && '["linux-x64","windows-x64","darwin-arm64"]' || format('["{0}"]', inputs.platform)) }}
+      fail-fast: false
+    # The macOS runner is the profile test.yml's macOS jobs use.
+    runs-on: ${{ fromJSON('{"linux-x64":"namespace-profile-atomic-ci-linux-amd64-8x16;overrides.cache-tag=bastani-inc.atomic.ci.delivery-smoke.linux-amd64","windows-x64":"namespace-profile-atomic-ci-windows-amd64-8x16;overrides.cache-tag=bastani-inc.atomic.ci.delivery-smoke.windows-amd64","darwin-arm64":"namespace-profile-atomic-ci-macos-arm64-6x14;overrides.cache-tag=bastani-inc.atomic.ci.delivery-smoke.macos-arm64"}')[matrix.binary_platform] }}
     # The release-archive build (1 to 3 minutes warm, up to about 15 on a cold native cache), setup, and the run with
     # its import and teardown (the run's minutes plus about 1): a dispatched run of up to 120 minutes still finishes and
     # publishes its verdict.
     timeout-minutes: 150
+    env:
+      # A published release to test instead of building this ref's archive: the build steps below skip themselves.
+      RELEASE: ${{ inputs.release || '' }}
+      ARCHIVE: ${{ matrix.binary_platform == 'windows-x64' && 'atomic-windows-x64.zip' || format('atomic-{0}.tar.gz', matrix.binary_platform) }}
     steps:
       # Checked before the build, so a dispatch the job can't finish fails at once. smoke.ts checks both again.
       - name: Check the dispatch inputs
@@ -52,6 +79,10 @@ jobs:
           MINUTES: ${{ inputs.minutes }}
           CONTEXT_WINDOW: ${{ inputs.context_window }}
         run: |
+          if [ -n "$RELEASE" ] && ! [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::release must be a release tag such as v0.11.0, not $RELEASE"
+            exit 1
+          fi
           if ! [[ "$CHILDREN" =~ ^[0-9]+$ ]] || (( CHILDREN < 1 || CHILDREN > 200 )); then
             echo "::error::children must be a whole number from 1 to 200, not $CHILDREN"
             exit 1
@@ -69,6 +100,10 @@ jobs:
           persist-credentials: false
           lfs: true
           fetch-depth: 0
+      - name: Configure private Windows temp storage
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/setup-windows-ci-temp.ps1
       - id: bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -87,16 +122,19 @@ jobs:
           test -n "$release"
           echo "release=$release" >> "$GITHUB_OUTPUT"
           echo "RUSTUP_TOOLCHAIN=$release" >> "$GITHUB_ENV"
+      # The binding is packed into the archive this job builds; on Windows the smoke's pseudo-terminal also uses it,
+      # so a Windows job that tests a published release still needs it.
       - name: Restore native bindings built from these sources
         id: natives
+        if: env.RELEASE == '' || runner.os == 'Windows'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             packages/natives/native/*.node
             packages/natives/native/*.node.build.json
-          key: atomic-natives-linux-x64-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
+          key: atomic-natives-${{ matrix.binary_platform }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
       - id: rust
-        if: steps.natives.outputs.cache-hit != 'true'
+        if: (env.RELEASE == '' || runner.os == 'Windows') && steps.natives.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         continue-on-error: true
         timeout-minutes: 4
@@ -112,15 +150,20 @@ jobs:
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
           spacectl-version: 0.12.3
-          cache: ${{ steps.natives.outputs.cache-hit == 'true' && 'npm' || 'npm,rust' }}
+          cache: ${{ (steps.natives.outputs.cache-hit == 'true' || steps.natives.outcome == 'skipped') && 'npm' || 'npm,rust' }}
       - name: Install dependencies
         run: npm ci --ignore-scripts
+      - name: Build the native binding for the pseudo-terminal
+        if: env.RELEASE != '' && runner.os == 'Windows' && steps.natives.outputs.cache-hit != 'true'
+        run: npm --workspace=@bastani/atomic-natives run build
       - name: Build @bastani/atomic-schema and @bastani/atomic-telemetry
+        if: env.RELEASE == ''
         run: npm --workspace=@bastani/atomic-schema --workspace=@bastani/atomic-telemetry run build && npm --workspace=@bastani/atomic-schema --workspace=@bastani/atomic-telemetry run build:bundle
       # The model catalogs from main's latest snapshot, as test.yml's model-data job restores them for pull requests;
       # without a valid snapshot, from the upstream catalogs.
       - name: Restore model data from main
         id: model-data
+        if: env.RELEASE == ''
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: packages/ai/src/providers/data
@@ -129,6 +172,7 @@ jobs:
             atomic-model-data-v1-${{ hashFiles('packages/ai/src/models.generated.ts', 'packages/ai/scripts/model-data.ts', 'packages/ai/scripts/generate-models.ts') }}-
           enableCrossOsArchive: true
       - name: Select the model data for this run
+        if: env.RELEASE == ''
         shell: bash
         env:
           MATCHED_KEY: ${{ steps.model-data.outputs.cache-matched-key }}
@@ -142,49 +186,84 @@ jobs:
             node packages/ai/scripts/check-model-data.ts
           fi
       - name: Build @bastani/atomic-ai
+        if: env.RELEASE == ''
         run: npm run build:offline --workspace=@bastani/atomic-ai && npm run build:bundle --workspace=@bastani/atomic-ai
       - name: Build @bastani/atomic-tui, @bastani/atomic-agent-core and @bastani/atomic-codemode
+        if: env.RELEASE == ''
         run: npm --workspace=@bastani/atomic-tui --workspace=@bastani/atomic-agent-core --workspace=@bastani/atomic-codemode run build && npm --workspace=@bastani/atomic-tui --workspace=@bastani/atomic-agent-core run build:bundle
       - name: Build @bastani/atomic package
+        if: env.RELEASE == ''
         working-directory: packages/coding-agent
         run: npm run build:tsc && npm run build:assets
       - name: Restore Bun compile target tarball
         id: bun-target
+        if: env.RELEASE == ''
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/bun-compile-target-tarballs
-          key: bun-compile-target-${{ steps.bun.outputs.bun-version }}-linux-x64
+          key: bun-compile-target-${{ steps.bun.outputs.bun-version }}-${{ matrix.binary_platform }}
       - name: Stage Bun compile target runtime
+        if: env.RELEASE == ''
         shell: bash
         env:
           BUN_INSTALL_CACHE_DIR: ${{ runner.temp }}/bun-compile-targets
           TARBALL_DIR: ${{ runner.temp }}/bun-compile-target-tarballs
-        run: bun run scripts/prefetch-bun-compile-targets.ts "$TARBALL_DIR" linux-x64
+          BINARY_PLATFORM: ${{ matrix.binary_platform }}
+        run: bun run scripts/prefetch-bun-compile-targets.ts "$TARBALL_DIR" "$BINARY_PLATFORM"
       - name: Restore Bun package cache
+        if: env.RELEASE == ''
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/bun-compile-targets/*
             !${{ runner.temp }}/bun-compile-targets/bun-*-v*
-          key: bun-packages-${{ steps.bun.outputs.bun-version }}-linux-x64-${{ hashFiles('package-lock.json') }}
+          key: bun-packages-${{ steps.bun.outputs.bun-version }}-${{ matrix.binary_platform }}-${{ hashFiles('package-lock.json') }}
           restore-keys: |
-            bun-packages-${{ steps.bun.outputs.bun-version }}-linux-x64-
+            bun-packages-${{ steps.bun.outputs.bun-version }}-${{ matrix.binary_platform }}-
       # With --use-staged-natives, build-binaries.sh packs the binding the cache restored, once its build record checks
       # out, and builds it only on a miss, when the steps above installed Rust. Without the flag it would build the
       # binding on a hit too, with no Rust installed.
       - name: Build native release binary
+        if: env.RELEASE == ''
         shell: bash
         env:
           BUN_INSTALL_CACHE_DIR: ${{ runner.temp }}/bun-compile-targets
-        run: ./scripts/build-binaries.sh --use-staged-natives --skip-install --skip-package-build --offline-model-data --platform linux-x64
+          BINARY_PLATFORM: ${{ matrix.binary_platform }}
+        run: ./scripts/build-binaries.sh --use-staged-natives --skip-install --skip-package-build --offline-model-data --platform "$BINARY_PLATFORM"
+      - name: Download the published release archive
+        if: env.RELEASE != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p packages/coding-agent/binaries
+          gh release download "$RELEASE" --repo "$GITHUB_REPOSITORY" --pattern "$ARCHIVE" --dir packages/coding-agent/binaries --clobber
       - name: Unpack the release archive
+        id: unpack
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
           rm -rf "$RUNNER_TEMP/delivery-smoke-binary"
           mkdir -p "$RUNNER_TEMP/delivery-smoke-binary"
-          tar -xzf packages/coding-agent/binaries/atomic-linux-x64.tar.gz -C "$RUNNER_TEMP/delivery-smoke-binary"
+          tar -xzf "packages/coding-agent/binaries/$ARCHIVE" -C "$RUNNER_TEMP/delivery-smoke-binary"
           "$RUNNER_TEMP/delivery-smoke-binary/atomic/atomic" --version
+          echo "bin=$RUNNER_TEMP/delivery-smoke-binary/atomic/atomic" >> "$GITHUB_OUTPUT"
+      - name: Unpack the Windows release archive
+        id: unpack-windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dir = Join-Path $env:RUNNER_TEMP "delivery-smoke-binary"
+          Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Expand-Archive -Path (Join-Path "packages/coding-agent/binaries" $env:ARCHIVE) -DestinationPath $dir
+          $atomic = Join-Path $dir "atomic.exe"
+          & $atomic --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "bin=$atomic" >> $env:GITHUB_OUTPUT
       # Dispatch inputs reach the script only through the environment; smoke.ts refuses anything but a whole number in
       # range. The nightly run uses the defaults.
       - name: Run the delivery smoke
@@ -194,8 +273,9 @@ jobs:
           CHILDREN: ${{ inputs.children || 20 }}
           MINUTES: ${{ inputs.minutes || 10 }}
           CONTEXT_WINDOW: ${{ inputs.context_window || 65536 }}
+          BIN: ${{ steps.unpack.outputs.bin || steps.unpack-windows.outputs.bin }}
         run: |
-          bun run scripts/perf/delivery-smoke/smoke.ts --bin "$RUNNER_TEMP/delivery-smoke-binary/atomic/atomic" \
+          bun run scripts/perf/delivery-smoke/smoke.ts --bin "$BIN" \
             --out "$RUNNER_TEMP/delivery-smoke-out" --children "$CHILDREN" --minutes "$MINUTES" \
             --context-window "$CONTEXT_WINDOW"
       - name: Write the job summary
@@ -211,7 +291,7 @@ jobs:
         if: ${{ always() && steps.smoke.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: delivery-smoke-out
+          name: delivery-smoke-out-${{ matrix.binary_platform }}
           path: ${{ runner.temp }}/delivery-smoke-out
           if-no-files-found: warn
           retention-days: 14

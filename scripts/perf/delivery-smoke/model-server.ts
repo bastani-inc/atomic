@@ -48,6 +48,8 @@ export interface ServerOptions {
 	readonly words: readonly string[];
 	readonly eventsFile: string;
 	readonly random: () => number;
+	/** The shell expression a background command prints its end time with, in ms since the epoch. */
+	readonly shellClock: string;
 }
 
 interface ChildState {
@@ -425,7 +427,7 @@ export class SmokeModelServer {
 			child.pending.set(seq, Date.now() + seconds * 1000);
 			calls.push(
 				this.toolCall("bash", {
-					command: `sleep ${seconds}; echo ${SHELL_DONE} ${key} ${seq} $(date +%s%3N)`,
+					command: `sleep ${seconds}; echo ${SHELL_DONE} ${key} ${seq} ${this.options.shellClock}`,
 					wait: { kind: "background" },
 				}),
 			);

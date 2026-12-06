@@ -203,11 +203,14 @@ export interface HeapSample {
 	readonly heapUsedBytes: number;
 }
 
-/** CPU ticks per thread name of the engine process at one moment; `MAIN` is the engine's own thread. */
+/**
+ * CPU seconds by thread of the engine process at one moment; `MAIN` is the engine's own thread. Linux names the other
+ * threads (`Worker` for worker threads); macOS and Windows can't, so their other threads are together under `other`.
+ */
 export interface ThreadSample {
 	readonly atSeconds: number;
 	readonly pid: number;
-	readonly ticks: Readonly<Record<string, number>>;
+	readonly cpuSeconds: Readonly<Record<string, number>>;
 }
 
 export interface SearchEvidence {
@@ -229,7 +232,8 @@ export interface Evidence {
 	readonly intercom?: IntercomEvidence;
 	readonly heap: readonly HeapSample[];
 	readonly threads: readonly ThreadSample[];
-	readonly clockTicksPerSecond: number;
+	/** Why the platform's thread sampler gave no samples, when it failed: shown instead of guessing D5. */
+	readonly threadSamplerError?: string;
 	/** The background subagents the run kept running: D4's bound scales with them. */
 	readonly children: number;
 	readonly searches?: SearchEvidence;
@@ -244,7 +248,7 @@ export function judge(evidence: Evidence, bounds: Bounds = DEFAULT_BOUNDS): Chec
 		checkSteers(evidence.steer, bounds),
 		checkIntercom(evidence.intercom),
 		heap,
-		checkEngineThread(evidence.threads, evidence.clockTicksPerSecond, evidence.searches, bounds),
+		checkEngineThread(evidence.threads, evidence.threadSamplerError, evidence.searches, bounds),
 	];
 }
 
@@ -464,45 +468,61 @@ export interface ThreadShares {
 	readonly spanSeconds: number;
 	/** The engine's own thread (`MAIN`), as a share of one core; undefined unless both ends measured it. */
 	readonly main: number | undefined;
-	/** The worker threads (named `Worker`), as a share of one core. */
-	readonly workers: number;
+	/** The worker threads (named `Worker`, on Linux only), as a share of one core. */
+	readonly workers: number | undefined;
+	/** Every other thread, as a share of one core. */
+	readonly others: number;
 }
 
 /**
  * The CPU of the engine's own thread and of its worker threads between the second and the last sample of the engine
  * process sampled most often.
  */
-export function engineThreadShares(samples: readonly ThreadSample[], clockTicksPerSecond: number): ThreadShares {
+export function engineThreadShares(samples: readonly ThreadSample[]): ThreadShares {
 	const perPid = new Map<number, ThreadSample[]>();
 	for (const sample of samples) perPid.set(sample.pid, [...(perPid.get(sample.pid) ?? []), sample]);
 	const engine = [...perPid.values()].reduce<ThreadSample[]>(
 		(most, next) => (next.length > most.length ? next : most),
 		[],
 	);
-	if (engine.length < 3) return { samples: engine.length, spanSeconds: 0, main: undefined, workers: 0 };
+	if (engine.length < 3)
+		return { samples: engine.length, spanSeconds: 0, main: undefined, workers: undefined, others: 0 };
 	const from = engine[1] as ThreadSample;
 	const to = engine[engine.length - 1] as ThreadSample;
 	const spanSeconds = to.atSeconds - from.atSeconds;
 	const used = (name: string): number | undefined => {
-		const start = from.ticks[name];
-		const end = to.ticks[name];
-		return start === undefined || end === undefined || spanSeconds <= 0
-			? undefined
-			: (end - start) / (spanSeconds * clockTicksPerSecond);
+		const start = from.cpuSeconds[name];
+		const end = to.cpuSeconds[name];
+		return start === undefined || end === undefined || spanSeconds <= 0 ? undefined : (end - start) / spanSeconds;
 	};
-	return { samples: engine.length, spanSeconds, main: used("MAIN"), workers: used("Worker") ?? 0 };
+	const total = (sample: ThreadSample): number =>
+		Object.entries(sample.cpuSeconds).reduce((sum, [name, value]) => (name === "MAIN" ? sum : sum + value), 0);
+	return {
+		samples: engine.length,
+		spanSeconds,
+		main: used("MAIN"),
+		workers: used("Worker"),
+		others: spanSeconds > 0 ? (total(to) - total(from)) / spanSeconds : 0,
+	};
 }
 
 function checkEngineThread(
 	samples: readonly ThreadSample[],
-	clockTicksPerSecond: number,
+	samplerError: string | undefined,
 	searches: SearchEvidence | undefined,
 	bounds: Bounds,
 ): CheckResult {
 	const title = "History searches leave the engine's own thread mostly free in the built binary";
-	const shares = engineThreadShares(samples, clockTicksPerSecond);
+	const shares = engineThreadShares(samples);
 	if (shares.samples < 3)
-		return { name: "D5", title, pass: false, detail: `only ${shares.samples} engine thread samples; 3 are needed` };
+		return {
+			name: "D5",
+			title,
+			pass: false,
+			detail:
+				`only ${shares.samples} engine thread samples; 3 are needed` +
+				(samplerError === undefined ? "" : `: this platform's thread sampler failed: ${samplerError}`),
+		};
 	if (shares.main === undefined)
 		return {
 			name: "D5",
@@ -517,7 +537,10 @@ function checkEngineThread(
 		pass: shares.main <= bounds.engineThreadShare && finished > 0,
 		detail:
 			`engine thread ${(100 * shares.main).toFixed(0)}% of a core (bound ${(100 * bounds.engineThreadShare).toFixed(0)}%), ` +
-			`worker threads ${(100 * shares.workers).toFixed(0)}%, searches finished ${finished}, ` +
+			(shares.workers === undefined
+				? `other threads ${(100 * shares.others).toFixed(0)}%, `
+				: `worker threads ${(100 * shares.workers).toFixed(0)}%, `) +
+			`searches finished ${finished}, ` +
 			`p50 per minute ${(searches?.p50PerMinuteMs ?? []).map((ms) => seconds(ms)).join(", ") || "none"}`,
 	};
 }
