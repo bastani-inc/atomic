@@ -129,7 +129,12 @@ describe("ignore-case history searches fold case as ripgrep does", () => {
 				const label = `${literal ? "literal" : "regex"} ${JSON.stringify(pattern)}`;
 				const scanned = (await scanning.search?.(url, request)) ?? "";
 				assert.deepEqual(entriesIn(scanned), entries, `${label} scanning every entry`);
-				assert.equal((await withIndex.search?.(url, request)) ?? "", scanned, `${label} with the index`);
+				// A pattern shorter than 3 characters gets the note that the index can't narrow it, which a scan doesn't.
+				const indexed = ((await withIndex.search?.(url, request)) ?? "")
+					.split("\n")
+					.filter((line) => !line.startsWith(`history://sessions/${id}:0: [the search index can't narrow`))
+					.join("\n");
+				assert.equal(indexed, scanned, `${label} with the index`);
 			}
 	}
 
