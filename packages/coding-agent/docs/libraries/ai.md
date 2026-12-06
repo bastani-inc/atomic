@@ -435,11 +435,13 @@ provider auth headers -> model.headers -> explicit options.headers
   -> transformHeaders -> provider request
 ```
 
-Returning `null` for a header suppresses lower-level defaults that support deletion. Use `transformHeaders` instead of calling `getAuth(model)` before streaming so auth resolves only once.
+Returning `null` for a header suppresses lower-level defaults (including `model.headers`) that support deletion; omitting a key from the object `transformHeaders` returns leaves `model.headers` intact when the provider adapter dispatches the request. Use `transformHeaders` instead of calling `getAuth(model)` before streaming so auth resolves only once.
 
 ### Inspect resolved request auth
 
-To inspect the credentials sent with a request without modifying the request, pass `observeRequestAuth`. Every `Models` request method accepts `observeRequestAuth`, including `classify()` and `generateImages()`. The callback runs once, after `transformHeaders`, with copies of the request's final `apiKey`, `headers` (including the model's own `headers`), and `env`. Mutating those copies doesn't change the outgoing request. Use `observeRequestAuth`, for example, to redact credentials from error text:
+To inspect the resolved auth options for a request without modifying the request, pass `observeRequestAuth`. Every `Models` request method accepts `observeRequestAuth`, including `classify()` and `generateImages()`. The callback runs once, after `transformHeaders`, with copies of the resolved `apiKey`, `headers` (assembled request headers merged over `model.headers`, not wire headers that provider adapters add later), and `env`. Mutating those copies doesn't change the outgoing request.
+
+Use `observeRequestAuth`, for example, to pass the resolved credentials to an error redactor before logging or displaying provider failures (redaction must cover credential headers, `env` secrets, and encoded forms such as URL-encoded or JSON-escaped values, not just an exact `apiKey` match):
 
 ```typescript
 import type { ModelsRequestAuth } from "@bastani/atomic-ai";
@@ -450,8 +452,8 @@ const result = await models.classify(classifierModel, classifierContext, {
     sent = auth;
   },
 });
-if (result.errorMessage && sent.apiKey) {
-  console.error(result.errorMessage.replaceAll(sent.apiKey, "[redacted]"));
+if (result.errorMessage) {
+  reportError(redactRequestError(result.errorMessage, sent));
 }
 ```
 
