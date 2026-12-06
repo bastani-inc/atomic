@@ -8,8 +8,8 @@
 // the other checkout's packages. There it reruns `scripts/worktree-setup.mjs --no-build` instead, which links or
 // installs for this worktree alone, and prints one line that says why.
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { MARKER } from "./worktree-setup.mjs";
 
@@ -50,7 +50,8 @@ export function installPlan(root) {
 	return { command: "npm", args: ["install", "--ignore-scripts"] };
 }
 
-if (isAbsolute(process.argv[1] ?? "") && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Node runs a script by its real path, so a run through a linked directory still compares equal.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
 	const root = dirname(scripts);
 	const plan = installPlan(root);
 	if (plan.reason) console.log(`[install-deps] ${plan.reason}`);

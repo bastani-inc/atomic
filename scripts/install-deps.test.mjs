@@ -1,8 +1,18 @@
 // Checks which install scripts/install-deps.mjs chooses for a checkout's node_modules layout.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+	chmodSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { installPlan } from "./install-deps.mjs";
@@ -64,3 +74,61 @@ test("a checkout with its own install, or none yet, runs npm install --ignore-sc
 		assert.deepEqual(installPlan(checkout), { command: "npm", args: ["install", "--ignore-scripts"] });
 	}
 });
+
+/** A checkout holding this script and worktree-setup.mjs, a link to it, and a stand-in npm that exits with 37. */
+function invocation(t) {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "install-deps-run-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const checkout = join(root, "checkout");
+	for (const name of ["install-deps.mjs", "worktree-setup.mjs"]) {
+		write(join(checkout, "scripts", name), readFileSync(join(dirname(worktreeSetup), name), "utf8"));
+	}
+	const bin = join(root, "bin");
+	write(join(bin, "npm"), '#!/bin/sh\necho "npm $*" > "$PWD/npm-ran"\nexit 37\n');
+	chmodSync(join(bin, "npm"), 0o755);
+	symlinkSync(checkout, join(root, "linked-checkout"));
+	const run = (script) =>
+		spawnSync(process.execPath, [script], {
+			cwd: root,
+			encoding: "utf8",
+			env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH}` },
+		});
+	return { root, checkout, run };
+}
+
+// The stand-in npm is a POSIX shell script.
+const posix = { skip: process.platform === "win32" && "the stand-in npm is a shell script" };
+
+test(
+	"running the script installs in its checkout and exits with the install's status, also through a linked checkout path",
+	posix,
+	(t) => {
+		const { root, checkout, run } = invocation(t);
+		for (const script of [
+			join(checkout, "scripts", "install-deps.mjs"),
+			join(root, "linked-checkout", "scripts", "install-deps.mjs"),
+		]) {
+			rmSync(join(checkout, "npm-ran"), { force: true });
+			const result = run(script);
+			assert.equal(result.status, 37, `${script}: ${result.stderr}`);
+			assert.equal(readFileSync(join(checkout, "npm-ran"), "utf8"), "npm install --ignore-scripts\n", script);
+		}
+	},
+);
+
+test(
+	"worktree-setup.mjs, which a linked worktree's install runs, also runs through a linked checkout path",
+	posix,
+	(t) => {
+		const { root, checkout, run } = invocation(t);
+		for (const script of [
+			join(checkout, "scripts", "worktree-setup.mjs"),
+			join(root, "linked-checkout", "scripts", "worktree-setup.mjs"),
+		]) {
+			// Outside a Git repository it stops at its first step instead of exiting without doing anything.
+			const result = run(script);
+			assert.equal(result.status, 1, script);
+			assert.match(result.stderr, /git rev-parse --show-toplevel failed/, script);
+		}
+	},
+);
