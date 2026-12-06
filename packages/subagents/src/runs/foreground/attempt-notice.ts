@@ -21,26 +21,27 @@ export interface SubagentAttempt {
 	readonly agent: string;
 	readonly taskId: string;
 	readonly previousTaskId?: string;
-	/** `previousTaskId` is a task of an Atomic process before a restart: task numbers start again in every process. */
-	readonly previousTaskBeforeRestart?: true;
+	/**
+	 * This process ran `previousTaskId` as this child, so a wait on it reports that earlier attempt. Left out when that is
+	 * not known: task numbers start again in every Atomic process, so an earlier process's number can name another task.
+	 */
+	readonly previousTaskWaitable?: true;
 	readonly intercomTarget?: string;
 	readonly reason: SubagentAttemptReason;
 }
 
 /**
- * Whether `taskId` names an attempt of `childId` that this Atomic process ran: kept by its task host, or evicted from it.
- * A task of an earlier process can carry the same number as an unrelated task of this one.
+ * Whether this Atomic process's task host still keeps `taskId` as an attempt of `childId`: only then does a wait on it
+ * report that attempt. A task of an earlier process can carry the same number as an unrelated task of this one.
  */
-export function attemptRanHere(
+export function attemptKeptHere(
 	host: Pick<AgentTaskHost, "resolveTask"> | undefined,
 	ownerSessionId: string,
 	childId: string,
 	taskId: string,
 ): boolean {
 	const lease = host?.resolveTask(taskId as TaskId);
-	if (lease === undefined) return false;
-	if (lease.ok) return admittedSubagentChild(lease.value, ownerSessionId)?.childId === childId;
-	return lease.error.code === "TaskEvicted";
+	return lease?.ok === true && admittedSubagentChild(lease.value, ownerSessionId)?.childId === childId;
 }
 
 /** The payload of {@link SUBAGENT_ATTEMPT_EVENT}: every attempt one owner session gathered in one window. */
@@ -107,8 +108,7 @@ const REASON_LABEL: Readonly<Record<SubagentAttemptReason, string>> = {
 };
 
 function replacing(attempt: SubagentAttempt): string {
-	if (attempt.previousTaskId === undefined) return "";
-	return `, replacing ${attempt.previousTaskId}${attempt.previousTaskBeforeRestart ? " from before Atomic restarted" : ""}`;
+	return attempt.previousTaskId === undefined ? "" : `, replacing ${attempt.previousTaskId}`;
 }
 
 function reachedAt(attempt: SubagentAttempt): string {
@@ -124,9 +124,9 @@ export function subagentAttemptNoticeText(attempts: readonly SubagentAttempt[]):
 		return [
 			`Subagent ${only.agent} runs again as ${only.taskId}${replacing(only)}: ${REASON_TEXT[only.reason]}.`,
 			reachedAt(only),
-			only.previousTaskId === undefined
-				? `Wait on ${only.taskId} for its result.`
-				: `Wait on ${only.taskId} for its result; a wait on ${only.previousTaskId} reports only that earlier attempt.`,
+			only.previousTaskWaitable && only.previousTaskId !== undefined
+				? `Wait on ${only.taskId} for its result; a wait on ${only.previousTaskId} reports only that earlier attempt.`
+				: `Wait on ${only.taskId} for its result.`,
 		].join("\n");
 	return [
 		`${attempts.length} subagents run again under new task IDs:`,
@@ -134,7 +134,7 @@ export function subagentAttemptNoticeText(attempts: readonly SubagentAttempt[]):
 			(attempt) =>
 				`- ${attempt.agent} runs as ${attempt.taskId}${replacing(attempt)}: ${REASON_TEXT[attempt.reason]}. ${reachedAt(attempt)}`,
 		),
-		"Wait on each new task for its result; a wait on an earlier task reports only that earlier attempt.",
+		"Wait on each new task for its result.",
 	].join("\n");
 }
 
@@ -191,11 +191,7 @@ export function renderSubagentAttemptNotice(
 						label: attempt.agent,
 						outcome: `runs again as ${attempt.taskId}`,
 						meta: [
-							...(attempt.previousTaskId === undefined
-								? []
-								: [
-										`replaces ${attempt.previousTaskId}${attempt.previousTaskBeforeRestart ? " (before restart)" : ""}`,
-									]),
+							...(attempt.previousTaskId === undefined ? [] : [`replaces ${attempt.previousTaskId}`]),
 							REASON_LABEL[attempt.reason],
 						],
 						detail: reachedAt(attempt),

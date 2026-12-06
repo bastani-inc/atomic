@@ -593,6 +593,7 @@ for (const [how, wake, reason] of [
 						agent: "worker",
 						taskId: latest.taskId,
 						previousTaskId: record.taskId,
+						previousTaskWaitable: true,
 						intercomTarget: record.intercomTarget,
 						reason,
 					},
@@ -601,7 +602,7 @@ for (const [how, wake, reason] of [
 		]);
 	});
 
-test("a child woken after its owner's process was replaced names the task it ran as there as one from before the restart", async () => {
+test("a child woken after its owner's task host was replaced names the task it ran as there, without saying a wait on it reports that attempt", async () => {
 	const h = harness();
 	const record = await endedOnPendingCall(h, "attempt-after-restart");
 	await h.closeOwnerAndReopen("session-close");
@@ -610,9 +611,9 @@ test("a child woken after its owner's process was replaced names the task it ran
 
 	assert.deepEqual(
 		(await attemptNotices(h)).flatMap((notice) =>
-			notice.attempts.map((attempt) => [attempt.previousTaskId, attempt.previousTaskBeforeRestart]),
+			notice.attempts.map((attempt) => [attempt.previousTaskId, attempt.previousTaskWaitable]),
 		),
-		[[record.taskId, true]],
+		[[record.taskId, undefined]],
 		"a task number of an earlier process can name an unrelated task of this one",
 	);
 });

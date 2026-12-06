@@ -242,6 +242,32 @@ test("pause of an SDK session's child that completes before the stop takes effec
 	);
 });
 
+test("a resume in an SDK session without a task host names the task it replaces and says nothing of a restart", async () => {
+	const h = harness({ ownerless: true });
+	const launch = h.call({ agent: "worker", task: ORIGINAL_TASK, context: "fresh" });
+	const deadline = Date.now() + RECORD_WAIT_MS;
+	let running: SubagentChildRecord | undefined;
+	while (!running?.childSessionId && Date.now() < deadline) {
+		[running] = readSubagentChildRecords(h.sessionManager.getEntries()).values();
+		await sleep(10);
+	}
+	assert.ok(running?.childSessionId && running.taskId, "the child started");
+	await h.call({ action: "pause", id: running.childId });
+	await h.waitForLatest(running.childId, (candidate) => candidate.terminalStatus === "paused");
+	await launch;
+
+	const resumed = await h.call({ action: "resume", id: running.childId, message: "Go on." });
+
+	assert.notEqual(resumed.isError, true, text(resumed));
+	const resumedTask = resumedTaskId(resumed);
+	assert.ok(
+		text(resumed).includes(`as task ${resumedTask}, replacing task ${running.taskId}, with your message`),
+		text(resumed),
+	);
+	assert.doesNotMatch(text(resumed), /restart/);
+	await h.call({ action: "quit", id: running.childId });
+});
+
 test(
 	"resume with a message continues a paused child in the same run identity and delivers the message once",
 	async () => {

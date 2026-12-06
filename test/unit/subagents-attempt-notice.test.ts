@@ -23,6 +23,7 @@ const builder: SubagentAttempt = {
 	agent: "builder",
 	taskId: "task-1-0-5",
 	previousTaskId: "task-1-0-2",
+	previousTaskWaitable: true,
 	intercomTarget: "subagent-builder-6cdcd805-1",
 	reason: "tool-result",
 };
@@ -112,7 +113,6 @@ test("several children that run again together are read in one notice, one line 
 		agent: "scout",
 		taskId: "task-2-0-1",
 		previousTaskId: "task-1-0-4",
-		previousTaskBeforeRestart: true,
 		reason: "session-restore",
 	};
 
@@ -127,25 +127,34 @@ test("several children that run again together are read in one notice, one line 
 			"3 subagents run again under new task IDs:",
 			"- builder runs as task-1-0-5, replacing task-1-0-2: a result it was waiting for arrived. Child ID: 6cdcd805:0 · Intercom target: subagent-builder-6cdcd805-1",
 			"- reviewer runs as task-1-0-6, replacing task-1-0-3: an Intercom message arrived for it. Child ID: 77aa11bb:0 · Intercom target: subagent-reviewer-77aa11bb-1",
-			"- scout runs as task-2-0-1, replacing task-1-0-4 from before Atomic restarted: it was restored with this session. Child ID: 9f00aa11:1",
-			"Wait on each new task for its result; a wait on an earlier task reports only that earlier attempt.",
+			"- scout runs as task-2-0-1, replacing task-1-0-4: it was restored with this session. Child ID: 9f00aa11:1",
+			"Wait on each new task for its result.",
 		].join("\n"),
 	);
 });
 
-test("a child whose earlier task is unknown is told by its new task alone", () => {
+test("a wait on the replaced task is said to report that attempt only when this process still keeps it", () => {
 	const pi = sender();
-	const { previousTaskId: _previous, ...fresh } = builder;
+	const { previousTaskWaitable: _kept, ...elsewhere } = builder;
+	const { previousTaskId: _previous, ...unknown } = elsewhere;
 
-	deliverSubagentAttemptNotice(pi, "owner", { ownerSessionId: "owner", attempts: [fresh] });
+	deliverSubagentAttemptNotice(pi, "owner", { ownerSessionId: "owner", attempts: [elsewhere] });
+	deliverSubagentAttemptNotice(pi, "owner", { ownerSessionId: "owner", attempts: [unknown] });
 
-	assert.equal(
-		(pi.sent[0]?.message as { content: string } | undefined)?.content,
+	assert.deepEqual(
+		pi.sent.map((sent) => (sent.message as { content: string }).content),
 		[
-			"Subagent builder runs again as task-1-0-5: a result it was waiting for arrived.",
-			"Child ID: 6cdcd805:0 · Intercom target: subagent-builder-6cdcd805-1",
-			"Wait on task-1-0-5 for its result.",
-		].join("\n"),
+			[
+				"Subagent builder runs again as task-1-0-5, replacing task-1-0-2: a result it was waiting for arrived.",
+				"Child ID: 6cdcd805:0 · Intercom target: subagent-builder-6cdcd805-1",
+				"Wait on task-1-0-5 for its result.",
+			].join("\n"),
+			[
+				"Subagent builder runs again as task-1-0-5: a result it was waiting for arrived.",
+				"Child ID: 6cdcd805:0 · Intercom target: subagent-builder-6cdcd805-1",
+				"Wait on task-1-0-5 for its result.",
+			].join("\n"),
+		],
 	);
 });
 

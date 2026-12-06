@@ -10,7 +10,7 @@ import {
 } from "../../shared/types.js";
 import { subagentChildIdOfPath } from "../inprocess/control-registry.js";
 import { inheritedIntercomGroup } from "../shared/intercom-group.js";
-import { attemptRanHere, type SubagentAttemptReason } from "./attempt-notice.js";
+import type { SubagentAttemptReason } from "./attempt-notice.js";
 import {
 	isLiveOwnerlessChild,
 	isQueuedOwnerlessChild,
@@ -1078,11 +1078,9 @@ async function resumeChild(
 				: "";
 	const heldMessages =
 		record.heldMessages && record.heldMessages.taskId === record.taskId ? record.heldMessages.messages : [];
-	// The task it ran as until now, which a wait or a stored id may still name; numbers start again in every process.
+	// The task it ran as until now, which a stored id may still name.
 	const replacing =
-		record.taskId !== undefined && record.taskId !== outcome.taskId
-			? `, replacing task ${record.taskId}${attemptRanHere(ctx.getAgentTaskHost?.(), ownerSessionId, record.childId, record.taskId) ? "" : " from before Atomic restarted"}`
-			: "";
+		record.taskId !== undefined && record.taskId !== outcome.taskId ? `, replacing task ${record.taskId}` : "";
 	if (outcome.fresh) {
 		// It never started, so there is no session to resume: it starts on its launch, its task first (#4029).
 		const sent = heldMessages[0] === record.launch?.task ? heldMessages.slice(1) : heldMessages;

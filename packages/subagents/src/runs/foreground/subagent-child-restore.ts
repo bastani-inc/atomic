@@ -47,7 +47,7 @@ import { currentModelFullId } from "../shared/model-fallback.js";
 import { resolveSessionModelScope } from "../shared/model-scope.js";
 import { createExecutionScheduler, type ExecutionScheduler } from "../shared/parallel-utils.js";
 import { subagentStartHoldMs } from "../shared/start-progress.js";
-import { attemptRanHere, queueSubagentAttemptNotice, type SubagentAttemptReason } from "./attempt-notice.js";
+import { attemptKeptHere, queueSubagentAttemptNotice, type SubagentAttemptReason } from "./attempt-notice.js";
 import { issuingCallEntries } from "./branch-read-back.js";
 import { savedNoticeIds, unreadNotices, withoutLegacyLateMessages } from "./late-tool-result-notice.js";
 import { type OwnerlessChildLaunch, runOwnerlessChild, takeStoppedQueuedOwnerlessChild } from "./ownerless-children.js";
@@ -1578,6 +1578,8 @@ export async function restoreSubagentChild(
 	const signal = sessionAbortSignal(ctx);
 	if (signal?.aborted) throw new RestoreAbortedError();
 	const ownerSessionId = subagentChildOwner(ctx).sessionId;
+	// Read while the owner is open: its new-attempt notice is decided once the child runs again, maybe after it closed.
+	const host = ctx.getAgentTaskHost?.();
 	indexSubagentChildOwner(ctx);
 	// The owner's own session when the index's latest record is in a copy of it that is no longer open. A child whose
 	// records left the owner's window is read from it, and kept until its relaunch records it again over that record.
@@ -1704,9 +1706,9 @@ export async function restoreSubagentChild(
 					...(record.taskId !== undefined && record.taskId !== outcome.taskId
 						? {
 								previousTaskId: record.taskId,
-								...(attemptRanHere(ctx.getAgentTaskHost?.(), ownerSessionId, record.childId, record.taskId)
-									? {}
-									: { previousTaskBeforeRestart: true as const }),
+								...(attemptKeptHere(host, ownerSessionId, record.childId, record.taskId)
+									? { previousTaskWaitable: true as const }
+									: {}),
 							}
 						: {}),
 					...(record.intercomTarget ? { intercomTarget: record.intercomTarget } : {}),
