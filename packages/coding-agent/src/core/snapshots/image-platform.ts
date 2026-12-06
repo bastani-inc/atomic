@@ -583,7 +583,7 @@ function mapHelperError(op: string, code: string | undefined, message: string | 
 	if (code === "digest-mismatch" || code === "corrupt" || code === "dirty-log") {
 		return new SnapshotError({ code: "corrupt", message: detail, retryable: false });
 	}
-	if (code === "not-mounted") {
+	if (code === "not-mounted" || code === "not-attached") {
 		return new SnapshotError({ code: "not-mounted", message: detail, retryable: false });
 	}
 	if (code === "image-too-large" || code === "enospc") {
@@ -671,7 +671,14 @@ export function createSocketMountController(socketPath: string): SnapshotMountCo
 		},
 
 		async unmount({ imagePath, mountPoint, signal }) {
-			await callHelper({ op: "detach", imagePath, mountPoint }, signal);
+			try {
+				await callHelper({ op: "detach", imagePath, mountPoint }, signal);
+			} catch (error) {
+				// Nothing attached means nothing to detach: a restore into a folder this machine never mounted detaches
+				// first, and must go on to attach.
+				if (error instanceof SnapshotError && error.code === "not-mounted") return;
+				throw error;
+			}
 		},
 
 		async checkpoint({ imagePath, mountPoint, format, chain, generation, baseId, signal }) {

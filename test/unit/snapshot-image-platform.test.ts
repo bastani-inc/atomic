@@ -561,6 +561,7 @@ describe.skipIf(process.platform === "win32")("mount helper client", () => {
 			["corrupt", "corrupt", false],
 			["dirty-log", "corrupt", false],
 			["not-mounted", "not-mounted", false],
+			["not-attached", "not-mounted", false],
 			["image-too-large", "image-too-large", false],
 			["enospc", "image-too-large", false],
 			["checkpoint-timeout", "busy", true],
@@ -585,6 +586,32 @@ describe.skipIf(process.platform === "win32")("mount helper client", () => {
 				String(helperCode),
 			);
 		}
+	});
+
+	test("a detach the helper answers with nothing attached counts as done, and other refusals still fail", async () => {
+		// A restore into a folder this machine never mounted detaches first, and the helper has nothing attached there.
+		for (const code of ["not-attached", "not-mounted"]) {
+			const helper = await startHelper(() => ({ ok: false, code, message: "The image isn't attached." }));
+			await createSocketMountController(helper.socketPath).unmount(context);
+			assert.deepEqual(helper.requests, [
+				{ op: "detach", imagePath: context.imagePath, mountPoint: context.mountPoint },
+			]);
+		}
+		const refusing = await startHelper(() => ({ ok: false, code: "privileges", message: "no" }));
+		await assert.rejects(
+			createSocketMountController(refusing.socketPath).unmount(context),
+			snapshotErrorWith("privileges", "no"),
+		);
+		// Only detach treats it as done: attaching an image the helper can't find still fails.
+		const attach = await startHelper(() => ({
+			ok: false,
+			code: "not-attached",
+			message: "The image isn't attached.",
+		}));
+		await assert.rejects(
+			createSocketMountController(attach.socketPath).mount(context),
+			snapshotErrorWith("not-mounted", "The image isn't attached."),
+		);
 	});
 
 	test("writes a fallback message naming the operation when the helper gives none", async () => {
