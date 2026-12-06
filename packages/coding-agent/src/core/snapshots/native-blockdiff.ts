@@ -11,7 +11,7 @@ import type {
 	BlockdiffCreateResult,
 	BlockdiffSegmentCheckResult,
 	BlockdiffSegmentHashesResult,
-	CloneFileFailure,
+	CloneFileOutcome,
 	MountHelperRequestOptions,
 	MountHelperResponse,
 } from "@bastani/atomic-natives";
@@ -34,8 +34,8 @@ export interface NativeBlockdiffBinding {
 	closeNativeFd(fd: number): void;
 	/** macOS: writes what is still in memory for the volume holding `path` to its disk, and waits until it is there. */
 	syncVolume(path: string): Promise<void>;
-	/** macOS: creates `destination` as an APFS clone of `source`; resolves to why it failed, or `null`. */
-	cloneFile(source: string, destination: string): Promise<CloneFileFailure | null>;
+	/** macOS: creates `destination` as an APFS clone of the regular file at `source`, and says which file it cloned or why it failed. */
+	cloneFile(source: string, destination: string): Promise<CloneFileOutcome>;
 }
 
 const NATIVE_PACKAGE = "@bastani/atomic-natives";
