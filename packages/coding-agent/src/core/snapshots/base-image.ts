@@ -18,7 +18,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, mkdir, mkdtemp, open, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { sleepFor } from "@bastani/atomic-timers";
 import {
@@ -893,6 +893,14 @@ export async function ensureLocalBaseImage(
 				message: `Base image object "${base.compactKey}" for base "${base.baseId}" is missing from snapshot storage.`,
 				retryable: false,
 			});
+		}
+		// The store checked the bytes against `compactSha256`; the record's length is checked here, before decoding.
+		const downloadedBytes = (await stat(downloadedPath)).size;
+		if (downloadedBytes !== base.compactBytes) {
+			throw corruptBase(
+				`Base image object "${base.compactKey}" for base "${base.baseId}" is ${downloadedBytes} bytes, not the ` +
+					`${base.compactBytes} bytes its record names.`,
+			);
 		}
 		options.onProgress?.({
 			phase: "base-download",

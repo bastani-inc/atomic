@@ -2306,6 +2306,33 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 			assert.equal((await stat(built.filePath)).size, prepared.base.imageBytes);
 		});
 
+		it("refuses a compact base object whose length isn't the one its record names, before building any image", async () => {
+			const storeRoot = join(tempDir, "store");
+			const prepared = await prepareTestBase(tempDir, storeRoot);
+			const cacheRoot = join(tempDir, "fresh-bases");
+			const recordedBytes = prepared.base.compactBytes + 1;
+
+			await assert.rejects(
+				() =>
+					ensureLocalBaseImage(
+						new LocalSnapshotObjectStore(storeRoot),
+						{ ...prepared.base, compactBytes: recordedBytes },
+						{ baseCacheDir: cacheRoot },
+					),
+				(err: unknown) =>
+					err instanceof SnapshotError &&
+					err.code === "corrupt" &&
+					err.message.includes(
+						`is ${prepared.base.compactBytes} bytes, not the ${recordedBytes} bytes its record names`,
+					),
+			);
+			assert.deepEqual(
+				(await readdir(cacheRoot)).filter((name) => !name.startsWith(".")),
+				[],
+				"a refused base leaves nothing in the cache",
+			);
+		});
+
 		it("refuses a compact base object whose stored bytes changed, before building any image", async () => {
 			const storeRoot = join(tempDir, "store");
 			const prepared = await prepareTestBase(tempDir, storeRoot);
