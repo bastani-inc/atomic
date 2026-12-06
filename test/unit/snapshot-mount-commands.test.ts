@@ -893,6 +893,7 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 		readonly rules: string;
 		readonly image?: string;
 		readonly mountedDisk?: string;
+		readonly denyExitCode?: number;
 	}) => {
 		const dir = makeTempDir();
 		const folder = "C:\\work\\repo";
@@ -905,7 +906,7 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 			`function Get-Disk { [pscustomobject]@{ Location = '${options.mountedDisk ?? "C:\\images\\wt.vhdx"}' } }`,
 			`function icacls.exe { Add-Content -LiteralPath '${callsLog}' -Value ($args -join ' '); $i = [array]::IndexOf($args, '/save'); if ($i -ge 0) { Set-Content -LiteralPath $args[$i + 1] -Encoding Unicode -Value ("repo` +
 				"`r`n" +
-				`${options.rules}") }; $global:LASTEXITCODE = 0 }`,
+				`${options.rules}") }; $global:LASTEXITCODE = $(if ($args -contains '/deny') { ${options.denyExitCode ?? 0} } else { 0 }) }`,
 		].join("; ");
 		const res = spawnSync(
 			scriptShell!,
@@ -987,6 +988,11 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 			"DENIED",
 			"the owner and audit parts are read past",
 		);
+	});
+
+	test("a refusal icacls failed to set doesn't count, even when an older one is still in the folder's rules", () => {
+		const { answer } = run({ kinds: ["folder"], rules: everyoneDenied, denyExitCode: 1 });
+		assert.match(answer!, /^NOT_DENIED\ticacls exited 1/u);
 	});
 
 	test("a link at the folder is left alone, before icacls touches anything", () => {

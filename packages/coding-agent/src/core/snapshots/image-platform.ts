@@ -3147,7 +3147,8 @@ export function windowsRefuseNewEntriesScript(mountPoint: string, imagePath?: st
 		"$dacl = [regex]::Match($sddl, 'D:[A-Z]*((?:\\([^)]*\\))*)')",
 		"function Mask([string]$rights) { if ($rights -match '^0x') { $m = [Convert]::ToInt32($rights.Substring(2), 16); if ($m -band 0x50000000) { $m = $m -bor 6 }; return $m }; $m = 0; foreach ($r in [regex]::Matches($rights, '..')) { switch ($r.Value) { 'DC' { $m = $m -bor 2 } 'LC' { $m = $m -bor 4 } 'FA' { $m = $m -bor 6 } 'FW' { $m = $m -bor 6 } 'GA' { $m = $m -bor 6 } 'GW' { $m = $m -bor 6 } } }; return $m }",
 		"if ($dacl.Success) { foreach ($ace in [regex]::Matches($dacl.Groups[1].Value, '\\(([A-Z]+);([A-Z]*);([^;]*);[^;]*;[^;]*;([^;)]*)\\)')) { $type = $ace.Groups[1].Value; $flags = @([regex]::Matches($ace.Groups[2].Value, '..') | ForEach-Object { $_.Value }); $mask = Mask $ace.Groups[3].Value; $sid = $ace.Groups[4].Value; $everyone = @('WD', 'S-1-1-0') -contains $sid; if ($type -eq 'A' -and $flags -notcontains 'IO' -and ($mask -band 6)) { break }; if ($type -eq 'D' -and $everyone -and $flags -notcontains 'ID' -and $flags -notcontains 'IO' -and (($mask -band 6) -eq 6)) { $denied = $true; break } } }",
-		"if ($denied) { 'DENIED' } else { 'NOT_DENIED' + [char]9 + ('icacls exited ' + $code + ': ' + (($out -split \"`r?`n\" | Where-Object { $_.Trim() }) -join ' ')) }",
+		// Only when this icacls run set it: an older refusal still in the rules says nothing about this one.
+		"if ($denied -and $code -eq 0) { 'DENIED' } else { 'NOT_DENIED' + [char]9 + ('icacls exited ' + $code + ': ' + (($out -split \"`r?`n\" | Where-Object { $_.Trim() }) -join ' ')) }",
 	].join("; ");
 }
 
