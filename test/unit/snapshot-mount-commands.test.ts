@@ -1016,15 +1016,44 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 		assert.equal(answer, "NOT_DENIED\ticacls exited 5: Access is denied.");
 	});
 
+	test("an Allow rule ahead of the deny is the reason, naming the account it lets write there", () => {
+		const user = "S-1-5-21-1004336348-1177238915-682003330-1001";
+		const { answer } = run({
+			kinds: ["folder"],
+			rules: `D:AI(A;OICI;DCLC;;;${user})(D;OICI;DCLC;;;WD)(A;OICIID;FA;;;BA)`,
+		});
+		assert.equal(
+			answer,
+			`NOT_DENIED\tan Allow rule for ${user} comes before the deny, so that account can still write there`,
+		);
+		// The account icacls saves by its two-letter name: on Windows by the name Windows gives it.
+		const alias = run({
+			kinds: ["mounted"],
+			rules: "D:AI(A;OICI;DCLC;;;LA)(D;OICI;DCLC;;;WD)",
+			image: "C:\\images\\wt.vhdx",
+		});
+		const named =
+			/^NOT_DENIED\tan Allow rule for (.+) comes before the deny, so that account can still write there$/u.exec(
+				alias.answer!,
+			)?.[1];
+		if (process.platform === "win32") assert.match(named!, /\\/u, alias.answer);
+		else assert.equal(named, "LA");
+	});
+
+	test("icacls answering yes while the folder's rules still don't show the deny is its own reason", () => {
+		const { answer } = run({ kinds: ["folder"], rules: "D:AI(D;OICIIO;0x6;;;WD)" });
+		assert.equal(answer, "NOT_DENIED\ticacls exited 0, but the folder's own rules don't show the deny");
+	});
+
 	test("a link at the folder is left alone, before icacls touches anything", () => {
 		const { answer, icacls } = run({ kinds: ["link"], rules: everyoneDenied });
-		assert.match(answer!, /^NOT_DENIED\tit is a link/u);
+		assert.equal(answer, "NOT_DENIED\tit is a link, so Atomic left it alone");
 		assert.deepEqual(icacls, []);
 	});
 
 	test("a file where the worktree's folder should be is left alone, before icacls touches anything", () => {
 		const { answer, icacls } = run({ kinds: ["file"], rules: everyoneDenied });
-		assert.match(answer!, /^NOT_DENIED\tit is a file, not a folder/u);
+		assert.equal(answer, "NOT_DENIED\tit is a file, not a folder, so Atomic left it alone");
 		assert.deepEqual(icacls, []);
 	});
 
@@ -1046,7 +1075,10 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 			image: "C:\\images\\wt.vhdx",
 			mountedDisk: "D:\\elsewhere.vhdx",
 		});
-		assert.match(other.answer!, /^NOT_DENIED\ta volume Atomic didn't mount there/u);
+		assert.equal(
+			other.answer,
+			"NOT_DENIED\ta volume Atomic didn't mount there is mounted at it, so Atomic left it alone",
+		);
 		assert.deepEqual(other.icacls, []);
 		assert.deepEqual(run({ kinds: ["mounted"], rules: everyoneDenied }).icacls, []);
 	});
