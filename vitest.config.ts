@@ -48,7 +48,7 @@ const intercomStartupJoinSetup = "./test/global-setup-intercom-startup-join.ts";
 
 const project = (
 	name: string,
-	include: string,
+	include: string | readonly string[],
 	options: {
 		readonly exclude?: readonly string[];
 		readonly groupOrder?: number;
@@ -63,7 +63,7 @@ const project = (
 		// Drop every mock's records (arguments, `this`, results) before each test: vitest 4's vi.restoreAllMocks() keeps
 		// them for the rest of the file, so files that spy on busy code grew by megabytes a test (#5552).
 		clearMocks: true,
-		include: [include],
+		include: typeof include === "string" ? [include] : [...include],
 		exclude: ["**/node_modules/**", ...(options.exclude ?? [])],
 		sequence: { groupOrder: options.groupOrder ?? 0 },
 		setupFiles,
@@ -83,6 +83,17 @@ const project = (
 });
 
 const uiGate = "test/integration/interactive-event-loop-guard.test.ts";
+/**
+ * Integration files that pack and install builds: each keeps the runner's CPUs and disk busy for minutes. Beside them,
+ * the timing tests of the files running in parallel ran 30-50% slower, and 94% of one day's Windows Intercom
+ * integration failures came while one of these ran (against 53% of those files' runs overlapping one). They run after
+ * the rest of their shard, beside nothing but each other.
+ */
+const packingIntegration = [
+	"test/integration/in-place-update-e2e.test.ts",
+	"test/integration/installed-package-node-extensions.test.ts",
+	"test/integration/package-split-build-release-compat.test.ts",
+];
 
 /**
  * One project per suite directory, so the CI job split and the
@@ -103,9 +114,10 @@ export default defineConfig({
 		projects: [
 			project("unit", "test/unit/**/*.test.ts"),
 			project("integration", "test/integration/**/*.test.ts", {
-				exclude: [uiGate],
+				exclude: [uiGate, ...packingIntegration],
 			}),
 			project("integration-ui-gate", uiGate, { groupOrder: 1 }),
+			project("integration-packing", packingIntegration, { groupOrder: 2 }),
 			project("ci", "test/ci/**/*.test.ts"),
 		],
 	},

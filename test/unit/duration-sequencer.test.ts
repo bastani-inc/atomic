@@ -178,7 +178,7 @@ interface ShardedSuite {
 
 const SHARDED_SUITES: readonly ShardedSuite[] = [
 	{ name: "unit", projects: ["unit"] },
-	{ name: "integration", projects: ["integration", "integration-ui-gate"] },
+	{ name: "integration", projects: ["integration", "integration-ui-gate", "integration-packing"] },
 	{ name: "coding-agent", root: "packages/coding-agent" },
 ];
 
@@ -233,6 +233,10 @@ for (const suite of SHARDED_SUITES) {
 					assert.ok(
 						all.some((file) => file.endsWith("interactive-event-loop-guard.test.ts")),
 						"the interactive event-loop guard is not sharded",
+					);
+					assert.ok(
+						all.some((file) => file.endsWith("in-place-update-e2e.test.ts")),
+						"the files that pack and install builds are not sharded",
 					);
 				}
 				assert.ok(
@@ -290,9 +294,22 @@ test(
 			)[process.platform === "win32" ? "win32" : "linux"];
 			const sorted = await sequencer.sort([...specifications]);
 			assert.equal(sorted.length, specifications.length);
-			assert.equal(sorted.at(-1)?.project.name, "integration-ui-gate");
+			// The files that pack and install builds run last, apart from the timing tests; the event-loop gate before them.
+			const packing = sorted.filter((specification) => specification.project.name === "integration-packing");
+			assert.deepEqual(
+				packing
+					.map((specification) => relative(vitest.config.root, specification.moduleId).replaceAll("\\", "/"))
+					.sort(),
+				[
+					"test/integration/in-place-update-e2e.test.ts",
+					"test/integration/installed-package-node-extensions.test.ts",
+					"test/integration/package-split-build-release-compat.test.ts",
+				],
+			);
+			assert.deepEqual(sorted.slice(-packing.length), packing);
+			assert.equal(sorted.at(-packing.length - 1)?.project.name, "integration-ui-gate");
 			const weights = sorted
-				.slice(0, -1)
+				.slice(0, -packing.length - 1)
 				.map(
 					(specification) =>
 						record[relative(vitest.config.root, specification.moduleId).replaceAll("\\", "/")] ?? UNKNOWN_FILE_MS,
