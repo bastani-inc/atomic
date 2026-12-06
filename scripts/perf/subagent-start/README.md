@@ -21,7 +21,15 @@ model request. The run uses the built CLI in RPC mode and a scripted loopback mo
      --busy 100 --rounds 4 --root /tmp/subagent-start/main-b100 --out /tmp/subagent-start-results/main-b100
    ```
 
-2. Run the same cell with the other build, and compare the medians the two runs print last.
+2. Run the same cell with the other build, with its own `--root` and `--out` (OTHER_CHECKOUT is that build's
+   repository):
+
+   ```sh
+   bun run scripts/perf/subagent-start/run.ts --bin OTHER_CHECKOUT/packages/coding-agent/dist/atomic --label other-b100 \
+     --busy 100 --rounds 4 --root /tmp/subagent-start/other-b100 --out /tmp/subagent-start-results/other-b100
+   ```
+
+3. Compare the medians the two runs print last.
 
 | Option | Default | What it sets |
 | --- | ---: | --- |
@@ -43,10 +51,12 @@ model request. The run uses the built CLI in RPC mode and a scripted loopback mo
 Confirm that the run's last line names a median for each kind and that it exits with status 0. A median is the middle
 probe time, or the mean of the two middle times when a kind has an even number of probes.
 
-The run takes no probe until every busy subagent and the long-history child are running, and it stops at the first
-probe that fails. It exits with status 1, and `driver.log` names the reason, when:
+The run takes no probe until every busy subagent is running and the long-history child has finished its turns, which
+the resume probes then resume. Before and during every probe it checks that every busy subagent still made a model
+request in the last 30 seconds, and it stops at the first probe that fails. It exits with status 1, and `driver.log`
+names the reason, when:
 
-- the load does not come up within 15 minutes;
+- the load does not come up within 15 minutes, or drops while the run takes its probes;
 - a probe's child makes no model request within 15 minutes;
 - `atomic` exits or cannot start.
 

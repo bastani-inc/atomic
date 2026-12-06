@@ -186,6 +186,14 @@ const results: object[] = [];
 const startedAt = Date.now();
 /** Why the run stopped before it took every probe: such a run is no measurement. */
 let failure: string | undefined;
+/** Stops the run when fewer busy subagents than asked for made a model request in the last 30 seconds. */
+function assertLoaded(when: string): void {
+	const live = server.liveBusy(30_000);
+	if (live < busy)
+		throw new Error(
+			`the load dropped ${when}: ${live} of ${busy} busy subagents made a model request in the last 30 s`,
+		);
+}
 try {
 	await sleep(3000);
 	prompt("SSP-LAUNCH");
@@ -215,6 +223,7 @@ try {
 		for (const kind of kinds) {
 			const key = `${kind}-${round}`;
 			const id = kind === "resume" ? (server.bigRunId ?? "") : "";
+			assertLoaded(`before probe ${key}`);
 			prompt(`SSP-PROBE ${kind} ${round}${id ? ` ${id}` : ""}`);
 			const deadline = Date.now() + 15 * 60_000;
 			while (!server.probeFirst.has(key) && Date.now() < deadline && exited === undefined) await sleep(250);
@@ -237,6 +246,7 @@ try {
 			log(`probe ${JSON.stringify(record)}`);
 			if (exited !== undefined) throw new Error(`atomic exited during probe ${key}`);
 			if (first === undefined) throw new Error(`probe ${key}: the child made no model request within 15 minutes`);
+			assertLoaded(`during probe ${key}`);
 			await sleep(8000);
 		}
 	}
