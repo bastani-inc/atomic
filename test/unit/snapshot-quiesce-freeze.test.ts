@@ -44,6 +44,7 @@ import {
 	withQuiescedImage,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { tempOwnerTag } from "../../packages/coding-agent/src/core/snapshots/markers.js";
+import { readWorktreeListing } from "../../packages/coding-agent/src/core/snapshots/worktree-changes.js";
 
 const tempDirs: string[] = [];
 
@@ -794,6 +795,69 @@ describe("a folder that changes while a save gets ready to pause it", () => {
 			}
 		}
 	});
+});
+
+describe("a wake on a real XFS mount", () => {
+	test.skipIf(!canMountXfs)(
+		"records the listing its save published, which is exactly what the restored worktree lists",
+		async () => {
+			const root = makeTempDir("atomic-wake-published-listing-", xfsRoot);
+			const agentDir = join(root, "agent");
+			mkdirSync(agentDir, { recursive: true });
+			const mountA = join(root, "mnt-a");
+			const mountB = join(root, "mnt-b");
+			const snapshots = {
+				on: true,
+				storage: pathToFileURL(join(root, "store")).toString(),
+				baseCacheDir: join(root, "bases"),
+				imageDir: join(root, "images"),
+				imageSizeBytes: 512 * 1024 * 1024,
+			};
+			const common = { chain: "published", snapshots, agentDir, env: {} };
+			try {
+				const prepared = await prepareSnapshotBase({
+					imageSizeBytes: snapshots.imageSizeBytes,
+					setup: (mp) => writeFileSync(join(mp, "README.md"), "base\n"),
+					snapshots,
+					agentDir,
+					env: {},
+				});
+				await initSnapshotWorktree({ cwd: mountA, baseId: prepared.base.baseId, ...common });
+				mkdirSync(join(mountA, "src", "deep"), { recursive: true });
+				for (let i = 0; i < 40; i += 1)
+					writeFileSync(join(mountA, "src", "deep", `f${i}.ts`), `export const v = ${i};\n`);
+				rmSync(join(mountA, "README.md"));
+				spawnSync("ln", ["-s", "src/deep/f1.ts", join(mountA, "link")]);
+				await new Promise((resolveLater) => setTimeout(resolveLater, 250));
+				const saved = await saveSnapshot({ cwd: mountA, reason: "turn-end", ...common });
+				assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+				if (!saved.saved) throw new Error("unreachable");
+				const manifest = JSON.parse(
+					readFileSync(join(root, "store", "manifests", `${saved.snapshotId}.json`), "utf8"),
+				) as { readonly worktreeListingDigest?: string };
+				assert.match(String(manifest.worktreeListingDigest), /^[0-9a-f]{64}$/u);
+				assert.equal(manifest.worktreeListingDigest, (await readWorktreeListing(mountA)).digest);
+
+				const woke = await restoreSnapshot({ cwd: root, into: mountB, ...common });
+				assert.equal(woke.status, "restored", JSON.stringify(woke));
+				assert.equal(
+					(await readWorktreeListing(mountB)).digest,
+					manifest.worktreeListingDigest,
+					"the restored worktree lists exactly as the one its save recorded",
+				);
+				const idle = await saveSnapshot({ cwd: mountB, ...common });
+				assert.equal(idle.saved, true, idle.saved ? "" : idle.error.message);
+				if (!idle.saved) throw new Error("unreachable");
+				assert.equal(idle.unchanged, true, "the first save after the wake has nothing to save");
+				assert.equal(idle.generation, saved.generation);
+				writeFileSync(join(mountB, "after-wake.txt"), "new\n");
+				const changed = await saveSnapshot({ cwd: mountB, ...common });
+				assert.equal(changed.saved && changed.unchanged, false, "a write after the wake is saved");
+			} finally {
+				for (const mount of [mountA, mountB]) spawnSync("sudo", ["-n", "umount", mount], { stdio: "ignore" });
+			}
+		},
+	);
 });
 
 describe("an idle worktree on a real XFS mount", () => {

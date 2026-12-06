@@ -1474,9 +1474,15 @@ async function restoreSnapshotAttempt(
 					...(expectPayload !== undefined ? { expect: expectPayload } : {}),
 					signal: options.signal,
 				});
-				// The restored generation's files, read before anything below waits on storage: a write that lands
-				// while a rollback publishes is not part of the generation, so it must not become the baseline.
-				mountedListing = await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(
+				// The restored generation's files: on the built-in Linux mount the restored image lists exactly as the
+				// worktree its save recorded, so that listing is recorded without reading the files again. Elsewhere they are
+				// read before anything below waits on storage: a write that lands while a rollback publishes is not part of
+				// the generation, so it must not become the baseline.
+				mountedListing =
+					usesBuiltInMount && process.platform === "linux" && manifestToApply.os === "linux"
+						? manifestToApply.worktreeListingDigest
+						: undefined;
+				mountedListing ??= await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(
 					() => undefined,
 				);
 

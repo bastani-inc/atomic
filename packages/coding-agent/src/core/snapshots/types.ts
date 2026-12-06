@@ -489,6 +489,11 @@ interface BlockdiffImageManifestCommon {
 	readonly imageBytes: number;
 	/** Optional opaque host attestation returned by `mountController.checkpoint`; Atomic never interprets it. */
 	readonly attestation?: unknown;
+	/**
+	 * The digest of the saved worktree's file listing (see worktree-changes.ts), when the save could record one. A restore
+	 * on the built-in Linux mount records it for the restored worktree instead of reading the listing again.
+	 */
+	readonly worktreeListingDigest?: string;
 	readonly base: {
 		readonly baseId: string;
 		readonly rawSha256: string;

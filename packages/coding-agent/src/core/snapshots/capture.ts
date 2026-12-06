@@ -161,6 +161,7 @@ const ALLOWED_MANIFEST_KEYS = new Set<string>([
 	"imageFormat",
 	"imageBytes",
 	"attestation",
+	"worktreeListingDigest",
 	"base",
 	"diff",
 	"engine",
@@ -696,6 +697,12 @@ export function validateImageManifest(
 		failCorrupt(`does not match chunked disk-image schema v${parsed.version === 3 ? 3 : 4}`);
 	}
 	const manifest = parsed as BlockdiffImageManifestV3 | BlockdiffImageManifest;
+	if (
+		manifest.worktreeListingDigest !== undefined &&
+		(typeof manifest.worktreeListingDigest !== "string" || !SHA256_HEX_RE.test(manifest.worktreeListingDigest))
+	) {
+		failCorrupt("worktreeListingDigest must be a 64-character lowercase hex SHA-256 string");
+	}
 	try {
 		assertValidBaseId(manifest.base.baseId);
 	} catch {
@@ -2582,6 +2589,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			(sum, b) => sum + b.layers.reduce((layerSum, l) => layerSum + l.dataBytes, 0),
 			0,
 		);
+		const worktreeListingDigest = await listingToRecord;
 		const manifest: BlockdiffImageManifest = {
 			version: 4,
 			chain,
@@ -2594,6 +2602,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			imageFormat: format,
 			imageBytes: created.targetSize,
 			...(attestation !== undefined ? { attestation } : {}),
+			...(worktreeListingDigest ? { worktreeListingDigest } : {}),
 			base: {
 				baseId: effectiveBase.baseId,
 				rawSha256: effectiveBase.rawSha256,
@@ -2630,7 +2639,6 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		const expectedManifestSha256 = sha256Bytes(manifestBytes);
 		// Record pending save intent BEFORE head CAS so a crash or lost reply after CAS succeeds
 		// is recognized as this worktree's own write and repairs chain.json idempotently on restart.
-		const worktreeListingDigest = await listingToRecord;
 		await writePendingSaveMarker(stateDir, {
 			version: 2,
 			worktreeId,
