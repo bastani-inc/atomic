@@ -178,6 +178,12 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 		};
 		for (const [launcher, notices] of launched) {
 			if (host === undefined) throw new Error("Task owner is closed");
+			// While this session reloads, its subagents' notices wait too: a released subagent takes one through the
+			// extension that launched it, which the reload is replacing. The flush at the reload's end delivers them.
+			if (sessionGenerationClosing.has(this)) {
+				for (const notice of notices) admitted[envelopes.indexOf(notice.envelope)] = { failed: true };
+				continue;
+			}
 			for (const notice of notices)
 				admitted[envelopes.indexOf(notice.envelope)] = {
 					saved: deliverToLaunchingSession(host, launcher, notice.envelope.taskId, notice.message),
