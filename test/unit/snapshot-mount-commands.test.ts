@@ -23,6 +23,9 @@ import {
 	runCommandAsync,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 
+/** The AppArmor label this process seems to run under while a test sets it; otherwise the machine's own. */
+const appArmor = vi.hoisted(() => ({ label: undefined as string | undefined }));
+
 // The commands run through fake tools, so the Linux controller's host check must see a host that can loop-mount images
 // (a loop device and CAP_SYS_ADMIN), whatever this machine or CI container has.
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -34,7 +37,9 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 	const readFile = ((path: Parameters<typeof actual.readFile>[0], ...rest: unknown[]) =>
 		path === "/proc/self/status"
 			? Promise.resolve("CapEff:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\n")
-			: (actual.readFile as (...args: unknown[]) => unknown)(path, ...rest)) as typeof actual.readFile;
+			: path === "/proc/self/attr/apparmor/current" && appArmor.label !== undefined
+				? Promise.resolve(`${appArmor.label}\n`)
+				: (actual.readFile as (...args: unknown[]) => unknown)(path, ...rest)) as typeof actual.readFile;
 	return { ...actual, lstat, readFile };
 });
 
@@ -198,6 +203,70 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 		await assert.rejects(
 			controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
 			snapshotErrorWith("io", `Failed to ${action}: exit 32`),
+		);
+	});
+
+	test("in a container, a loop mount its setup blocks is a privileges refusal that gives the exact flags", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("linux");
+		const imagePath = join(dir, "worktree.img");
+		const mountPoint = join(dir, "mnt");
+		const flags =
+			"Run the container with --privileged, or with --cap-add SYS_ADMIN --device /dev/loop-control --device /dev/loop0 --device /dev/loop1 --device /dev/loop2 --device /dev/loop3 --device /dev/loop4 --device /dev/loop5 --device /dev/loop6 --device /dev/loop7 --security-opt apparmor=unconfined; or set snapshots.mountHelper to a helper on the host that mounts the images.";
+		const noLoopNodes = `mount: ${mountPoint}: failed to setup loop device for ${imagePath}.`;
+		const readOnly = `mount: ${mountPoint}: cannot mount /dev/loop2 read-only.\n       dmesg(1) may have more information after failed mount system call.`;
+		const busy = `mount: ${mountPoint}: /dev/loop5 already mounted or mount point busy.\n       dmesg(1) may have more information after failed mount system call.`;
+		const saved = process.env.container;
+		process.env.container = "docker";
+		try {
+			respond("mount", { code: 32, stderr: `${noLoopNodes}\n` });
+			await assert.rejects(
+				controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
+				snapshotErrorWith(
+					"privileges",
+					`This container has /dev/loop-control but not the loop devices themselves (/dev/loop0 and so on), so mount couldn't set one up for the worktree image (${noLoopNodes}). ${flags}`,
+				),
+			);
+			appArmor.label = "unconfined";
+			respond("mount", { code: 32, stderr: `${readOnly}\n` });
+			await assert.rejects(
+				controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
+				snapshotErrorWith(
+					"privileges",
+					`This container's AppArmor profile blocks mounts, so mount was refused the worktree image (mount: ${mountPoint}: cannot mount /dev/loop2 read-only.); Docker's default profile does this even with --cap-add SYS_ADMIN. ${flags}`,
+				),
+			);
+			// Under Docker's default profile, every mount fails, whatever mount makes of the refusal.
+			appArmor.label = "docker-default (enforce)";
+			respond("mount", { code: 32, stderr: `${busy}\n` });
+			await assert.rejects(
+				controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
+				snapshotErrorWith(
+					"privileges",
+					`This container's AppArmor profile (docker-default) blocks mounts, so mount was refused the worktree image (mount: ${mountPoint}: /dev/loop5 already mounted or mount point busy.); Docker's default profile does this even with --cap-add SYS_ADMIN. ${flags}`,
+				),
+			);
+			// Unconfined, or in complain mode, the same error is mount's own.
+			for (const label of ["unconfined", "docker-default (complain)"]) {
+				appArmor.label = label;
+				await assert.rejects(
+					controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
+					snapshotErrorWith("io", /already mounted or mount point busy/u),
+					label,
+				);
+			}
+		} finally {
+			appArmor.label = undefined;
+			if (saved === undefined) delete process.env.container;
+			else process.env.container = saved;
+		}
+		if (existsSync("/.dockerenv") || existsSync("/run/.containerenv")) return;
+		// Outside a container the same errors have other causes, so they stay io errors with mount's own words.
+		respond("mount", { code: 32, stderr: `${noLoopNodes}\n` });
+		await assert.rejects(
+			controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
+			snapshotErrorWith("io", `Failed to mount "${imagePath}" at "${mountPoint}": ${noLoopNodes}`),
 		);
 	});
 

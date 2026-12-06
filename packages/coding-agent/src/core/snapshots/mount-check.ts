@@ -1,4 +1,4 @@
-import { lstat, mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { LINUX_IMAGE_TOOLS, missingTools, missingToolsError } from "./host-tools.js";
 import {
@@ -7,6 +7,7 @@ import {
 	platformImageFormat,
 	prepareMountFolder,
 	resolveMountController,
+	runsInContainer,
 } from "./image-platform.js";
 import { sweepStalePidTempEntries, tempOwnerName } from "./markers.js";
 import { ensurePrivateStateFolder } from "./private-state.js";
@@ -31,21 +32,6 @@ const CHECK_PREFIX = ".atomic-mount-check-";
 
 /** The size of the test image: sparse, so it takes almost no disk space, and large enough for every format's minimum. */
 const CHECK_IMAGE_BYTES = 512 * 1024 * 1024;
-
-/** Whether this process runs in a container (Docker, Podman, or a runtime that sets `container`). */
-async function inContainer(): Promise<boolean> {
-	if (process.env.container !== undefined && process.env.container !== "") return true;
-	for (const marker of ["/.dockerenv", "/run/.containerenv"]) {
-		if (
-			await lstat(marker).then(
-				() => true,
-				() => false,
-			)
-		)
-			return true;
-	}
-	return false;
-}
 
 /**
  * Checks that this machine can mount worktree images: makes a small test image in `imageDir`, mounts it, detaches it
@@ -106,7 +92,7 @@ export async function checkSnapshotMounting(options: {
 			failure.code !== "missing-tool" &&
 			process.platform === "linux" &&
 			!failure.message.includes(CONTAINER_MOUNT_FIX) &&
-			(await inContainer())
+			(await runsInContainer())
 				? ` ${CONTAINER_MOUNT_FIX}`
 				: "";
 		return {

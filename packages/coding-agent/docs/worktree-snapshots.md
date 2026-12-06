@@ -332,14 +332,16 @@ Follow these steps to use worktree snapshots inside a Docker or Podman container
    docker run --privileged -it IMAGE
    ```
 
-   To grant only what mounting needs, pass the `SYS_ADMIN` capability, the loop control device, and the host's loop devices. On hosts that use AppArmor, such as Ubuntu, Docker's default AppArmor profile blocks mounts, so also pass `--security-opt apparmor=unconfined`:
+   To grant only what mounting needs, pass the `SYS_ADMIN` capability, the loop control device, the host's first eight loop devices, and `--security-opt apparmor=unconfined`, because Docker's default AppArmor profile blocks mounts even with `SYS_ADMIN`:
 
    ```bash
-   docker run --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
-     --device /dev/loop-control \
-     $(for d in /dev/loop[0-9]*; do printf -- '--device %s ' "$d"; done) \
-     -it IMAGE
+   docker run --cap-add SYS_ADMIN --device /dev/loop-control \
+     --device /dev/loop0 --device /dev/loop1 --device /dev/loop2 --device /dev/loop3 \
+     --device /dev/loop4 --device /dev/loop5 --device /dev/loop6 --device /dev/loop7 \
+     --security-opt apparmor=unconfined -it IMAGE
    ```
+
+   A mount uses the first free loop device on the host. If the host already uses all eight (`losetup -a` lists the ones in use), pass the next ones too, such as `--device /dev/loop8`.
 
    If the container can't have either, set `snapshots.mountHelper` to a helper on the host that mounts the images (see [Mount controller and mount-helper protocol](/worktree-snapshots/reference#mount-controller-and-mount-helper-protocol)).
 
@@ -355,7 +357,7 @@ Follow these steps to use worktree snapshots inside a Docker or Podman container
 
 4. Inside the container, run `atomic snapshots status --check`. Confirm that it prints `Mount check: ok` and `Check: ok`.
 
-Without access to loop devices, the check fails and says why, for example `Mount check: failed (12 ms) — Atomic can't mount worktree images here: Linux disk-image snapshots mount the worktree from a disk image, which needs a loop device (/dev/loop-control) and the CAP_SYS_ADMIN capability; …`, followed by the same fixes as above. Without `xfsprogs`, it names the missing programs and the command that installs them on the container's distribution.
+Without access to loop devices, the check fails and says why, for example `Mount check: failed (12 ms) — Atomic can't mount worktree images here: Linux disk-image snapshots mount the worktree from a disk image, which needs a loop device (/dev/loop-control) and the CAP_SYS_ADMIN capability; …`, followed by the exact flags above. It says so too when the container has `/dev/loop-control` but not the loop devices, or when its AppArmor profile blocks mounts; `init`, `restore`, and the other commands that mount refuse with `privileges` and the same flags. Without `xfsprogs`, the check names the missing programs and the command that installs them on the container's distribution.
 
 ### Who can change the snapshot state folders {#state-folder-security}
 

@@ -797,6 +797,8 @@ async function linuxCommandFailure(action: string, detail: string, cause?: unkno
 	// `sudo -n TOOL` reports a tool that isn't installed this way rather than with ENOENT.
 	const notFound = /^sudo: ([\w.+-]+): command not found/mu.exec(detail)?.[1];
 	if (notFound !== undefined) return await missingToolsError([notFound], cause);
+	const containerRefusal = await containerLoopMountRefusal(detail);
+	if (containerRefusal !== undefined) return containerRefusal;
 	if (/operation not permitted|permission denied|must be superuser|a password is required/iu.test(detail)) {
 		return linuxPrivilegesError(action, detail);
 	}
@@ -948,9 +950,59 @@ const CAP_SYS_ADMIN = 1n << 21n;
 
 /** How to let a container mount disk images, as Docker, Podman and dev containers take it. */
 export const CONTAINER_MOUNT_FIX =
-	"Run the container with --privileged, or with --cap-add SYS_ADMIN, --device /dev/loop-control and the host's loop devices " +
-	"(--device /dev/loop0, --device /dev/loop1, and so on), plus --security-opt apparmor=unconfined on hosts that use AppArmor; " +
+	"Run the container with --privileged, or with --cap-add SYS_ADMIN --device /dev/loop-control " +
+	"--device /dev/loop0 --device /dev/loop1 --device /dev/loop2 --device /dev/loop3 --device /dev/loop4 " +
+	"--device /dev/loop5 --device /dev/loop6 --device /dev/loop7 --security-opt apparmor=unconfined; " +
 	"or set snapshots.mountHelper to a helper on the host that mounts the images.";
+
+/** Whether this process runs in a container (Docker, Podman, or a runtime that sets `container`). */
+export async function runsInContainer(): Promise<boolean> {
+	if (process.env.container !== undefined && process.env.container !== "") return true;
+	for (const marker of ["/.dockerenv", "/run/.containerenv"]) {
+		if (
+			await lstat(marker).then(
+				() => true,
+				() => false,
+			)
+		)
+			return true;
+	}
+	return false;
+}
+
+/**
+ * The AppArmor profile this process runs under when that profile is enforced, such as Docker's `docker-default`, or
+ * `undefined` when it runs unconfined, in complain mode, or under another security module.
+ */
+async function enforcedAppArmorProfile(): Promise<string | undefined> {
+	for (const path of ["/proc/self/attr/apparmor/current", "/proc/self/attr/current"]) {
+		const label = (await readFile(path, "utf8").catch(() => "")).replace(/\0/gu, "").trim();
+		if (label === "") continue;
+		return /^(\S+) \((?:enforce|kill)\)$/u.exec(label)?.[1];
+	}
+	return undefined;
+}
+
+/**
+ * The refusal for a loop mount that a container's setup blocked, from `mount`'s error `detail`, or `undefined` when
+ * that isn't why it failed: the loop devices themselves weren't passed in, or an enforced AppArmor profile (Docker's
+ * default one denies every mount) refused it.
+ */
+async function containerLoopMountRefusal(detail: string): Promise<SnapshotError | undefined> {
+	if (!/^mount: /mu.test(detail) || !(await runsInContainer())) return undefined;
+	const firstLine = detail.split(/\r?\n/u)[0]!.trim();
+	let cause: string | undefined;
+	if (/failed to setup loop device/iu.test(detail)) {
+		cause = `This container has /dev/loop-control but not the loop devices themselves (/dev/loop0 and so on), so mount couldn't set one up for the worktree image (${firstLine}).`;
+	} else {
+		const profile = await enforcedAppArmorProfile();
+		if (profile !== undefined || /cannot mount \/dev\/loop\d+ read-only/iu.test(detail)) {
+			cause = `This container's AppArmor profile${profile !== undefined ? ` (${profile})` : ""} blocks mounts, so mount was refused the worktree image (${firstLine}); Docker's default profile does this even with --cap-add SYS_ADMIN.`;
+		}
+	}
+	if (cause === undefined) return undefined;
+	return new SnapshotError({ code: "privileges", message: `${cause} ${CONTAINER_MOUNT_FIX}`, retryable: false });
+}
 
 /**
  * Why this process can't loop-mount a disk image, or `undefined` when it can. A root process inside a default
