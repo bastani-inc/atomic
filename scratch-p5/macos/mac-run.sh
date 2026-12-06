@@ -96,6 +96,7 @@ t7218)
   command -v tmux >/dev/null || brew install tmux >/dev/null 2>&1
   bash "$S/t7178-setup.sh" $B/t7218 $HOME/p5t7218-img
   python3 "$S/tui7218.py" local x $B/t7218/home $B/t7218/home/work/app "$OUT/t7218-macos-$(uname -m).json" > "$OUT/t7218-macos-$(uname -m).log" 2>&1; tail -5 "$OUT/t7218-macos-$(uname -m).log" ;;
+t7271) node "$S/t7271.mjs" $HOME/p5t7271 "$OUT/t7271-macos-$(uname -m).json" "$(npm root -g)/@bastani/atomic/dist/cli.js" 2>&1 | tail -n 30 ;;
 wprobe) WPROBE_ROOT=$HOME bash "$S/probe-writer-save-mac-p5.sh" 2>&1 | tee "$OUT/wprobe-macos-$(uname -m).txt"
   echo "== same script with its root under TMPDIR=$TMPDIR (first run's layout): base create only" | tee -a "$OUT/wprobe-macos-$(uname -m).txt"
   ( R=${TMPDIR:-/tmp}/wprobe-tmp; mkdir -p $R/home/.atomic/agent; printf '{ "snapshots": { "on": true, "storage": "file://%s/store", "imageDir": "%s/images", "baseCacheDir": "%s/bases" } }' $R $R $R > $R/home/.atomic/agent/settings.json; cat $R/home/.atomic/agent/settings.json; echo; cd $R && HOME=$R/home atomic snapshots base create --repo https://github.com/sindresorhus/slugify.git --ref main --json 2>&1 | tail -n 8 ) 2>&1 | tee -a "$OUT/wprobe-macos-$(uname -m).txt" ;;
