@@ -313,7 +313,7 @@ When you go back in a conversation, you can also take the worktree's files back 
 Before you begin:
 
 - Use Linux. On macOS and Windows, Atomic doesn't offer this yet (see [Restore files on macOS and Windows](#restore-files-on-macos-and-windows)).
-- Stop the dev servers, file watchers, editors, and other programs that use the worktree, and leave the worktree in your other shells. The shell you started Atomic from can stay where it is. If another program has a file open in the worktree, its current folder there, or its program file there, Atomic restores nothing and names it, for example `vim (pid 4127)`. Atomic can only see the programs your account runs and may inspect, so stop programs that other accounts or containers run in the worktree yourself.
+- Stop the dev servers, file watchers, editors, and other programs that use the worktree, and leave the worktree in your other shells. The shell you started Atomic from can stay where it is, but programs you started from it count, such as a dev server an extension started after a wake. If another program has a file open in the worktree, its current folder there, or its program file there, Atomic restores nothing and names it, for example `vim (pid 4127)`. Atomic can only see the programs your account runs and may inspect, so stop programs that other accounts or containers run in the worktree yourself.
 
 To restore an earlier point's files from the terminal UI:
 
@@ -342,7 +342,7 @@ This needs the same root or `sudo` access as mounting a worktree. A worktree tha
 
 If Atomic can't save your current files first, it restores nothing and says why; the conversation still moves. If a restore stops after it started changing files (an error, or Atomic's process is killed), some files are from the restored version and some from before. Atomic doesn't finish it by itself, because a program may have written some files since: the error, or the next session that opens in the worktree, tells you and names the version that holds your files from before.
 
-To finish the restore, open `/tree`, select the point you went to (it can be the point you're at), and choose **Restore files**. To go back instead, select where you were and choose **Restore files**. Either way, Atomic saves the files as they are first.
+To finish the restore, open `/tree`, select the point you went to (it can be the point you're at), and choose **Restore files**. To go back instead, select where you were and choose **Restore files**. Either way, Atomic saves the files as they are first. A restore at the point you're at has no other point holding the files from before it, so its status line gives the way back as a rollback command to run after you quit Atomic.
 
 #### Restore files on macOS and Windows {#restore-files-on-macos-and-windows}
 
