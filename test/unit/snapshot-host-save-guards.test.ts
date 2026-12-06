@@ -56,6 +56,13 @@ function writeBytes(path: string, offset: number, bytes: Buffer): void {
 	}
 }
 
+/** A value's bytes as a program on the guest would store it: UTF-8, or UTF-16 in either byte order. */
+const ENCODINGS = {
+	"UTF-8": (text: string) => Buffer.from(text, "utf8"),
+	"UTF-16LE": (text: string) => Buffer.from(text, "utf16le"),
+	"UTF-16BE": (text: string) => Buffer.from(text, "utf16le").swap16(),
+} as const;
+
 function writeSecretsFile(dir: string, values: readonly unknown[], mode = 0o600): string {
 	const path = join(dir, `secrets-${Math.random().toString(16).slice(2)}.json`);
 	writeFileSync(path, JSON.stringify({ values }), { mode });
@@ -243,6 +250,29 @@ describe("scanning the changed ranges of an image", () => {
 		assert.match(error?.message ?? "", /value #1 .* at byte 8388611 /u);
 	});
 
+	for (const [encoding, encode] of Object.entries(ENCODINGS)) {
+		test(`finds a ${encoding} copy that crosses the edge between two reads, and names its encoding`, async () => {
+			const sandbox = createSnapshotSandbox();
+			const image = join(sandbox.root, "long.img");
+			const size = 16 * 1024 * 1024;
+			writeFileSync(image, Buffer.alloc(size, 0x20));
+			// The second read starts at 8 MiB. This copy starts 4 bytes before it, and its UTF-16 forms end past
+			// 8 MiB + 7, where a read overlap sized for the 8-byte UTF-8 value would end the first read.
+			writeBytes(image, 8 * 1024 * 1024 - 4, encode("SPLITVAL"));
+			const error = await assertNoSecretsInChangedRanges({
+				source: { path: image },
+				ranges: [{ offset: 0, length: size }],
+				size,
+				values: [Buffer.from("SPLITVAL")],
+			}).then(
+				() => undefined,
+				(e: unknown) => toSnapshotError(e),
+			);
+			assert.equal(error?.code, "secret-in-diff");
+			assert.match(error?.message ?? "", new RegExp(`value #1 \\(${encoding}\\) .* at byte 8388604 `, "u"));
+		});
+	}
+
 	test("ignores a value that lies wholly in unchanged bytes next to a changed range", async () => {
 		const sandbox = createSnapshotSandbox();
 		const image = join(sandbox.root, "edge.img");
@@ -302,6 +332,33 @@ describe("saving with a secret scan", () => {
 		assert.deepEqual(filesUnder(env.sandbox.storeDir), storeBefore);
 		assert.equal(await headGeneration(env), 1);
 	});
+
+	for (const encoding of ["UTF-16LE", "UTF-16BE"] as const) {
+		test(`refuses with secret-in-diff when a changed block holds only a ${encoding} copy, uploading nothing`, async () => {
+			const env = await savedChain();
+			const storeBefore = filesUnder(env.sandbox.storeDir);
+			// No zero byte next to the copy: one would complete the other byte order's form of an ASCII value too.
+			writeImageBlock(env.imageA, BLOCK * 6, 0xcd);
+			writeBytes(env.imageA, BLOCK * 6 + 100, ENCODINGS[encoding](SECRET));
+			const callsBefore = env.mock.calls.length;
+
+			const report = await saveSnapshotInternal({
+				cwd: env.mountA,
+				chain: CHAIN,
+				scanSecretsFile: writeSecretsFile(env.sandbox.root, [SECRET]),
+				...env.common,
+			});
+
+			assert.equal(report.saved, false);
+			if (report.saved) throw new Error("unreachable");
+			assert.equal(report.error.code, "secret-in-diff");
+			assert.match(report.error.message, new RegExp(`value #1 \\(${encoding}\\) .*nothing was uploaded`, "u"));
+			assert.doesNotMatch(report.error.message, new RegExp(SECRET, "u"));
+			assert.deepEqual(env.mock.calls.slice(callsBefore), ["checkpoint", "release"]);
+			assert.deepEqual(filesUnder(env.sandbox.storeDir), storeBefore);
+			assert.equal(await headGeneration(env), 1);
+		});
+	}
 
 	test("refuses a value that starts in unchanged base bytes and ends in a changed block", async () => {
 		const env = await savedChain();

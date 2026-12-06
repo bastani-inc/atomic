@@ -212,8 +212,8 @@ Host options (only these commands take them; the same commands without \`host\` 
                         files become the next generation. Without it, restore refuses rather than replace the head.
   --scan-secrets-file <path>  (save) A file listing values that must never be uploaded: JSON {"values": ["..."]},
                         mode 0600, owned by you; each value at least 8 bytes. Before uploading, save reads every
-                        changed part of the image and refuses with secret-in-diff if a listed value appears; it never
-                        prints a value.
+                        changed part of the image and refuses with secret-in-diff if a listed value appears in UTF-8,
+                        UTF-16LE or UTF-16BE; it never prints a value.
   --json-events         (save) Print JSON lines: one {"type":"event","event":"checkpoint-captured",...} as soon as the
                         copy being saved exists, then one {"type":"result",...} with the report.
 

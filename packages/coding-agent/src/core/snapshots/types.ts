@@ -873,8 +873,8 @@ export interface SaveSnapshotOptions {
 	/**
 	 * A file listing values that must never be uploaded: JSON `{"values": ["..."]}`, mode 0600, owned by the caller.
 	 * Before any upload, the save reads every changed range of the image (widened so a value crossing a range edge is
-	 * found) and refuses with `secret-in-diff` when a value appears. A file that can't be read or checked refuses with
-	 * `invalid-setting`. No value is ever printed.
+	 * found) and refuses with `secret-in-diff` when a value appears in UTF-8, UTF-16LE or UTF-16BE. A file that can't
+	 * be read or checked refuses with `invalid-setting`. No value is ever printed.
 	 */
 	readonly scanSecretsFile?: string;
 	/** Called once the point-in-time copy the save reads from exists, before the diff and before any upload. */
