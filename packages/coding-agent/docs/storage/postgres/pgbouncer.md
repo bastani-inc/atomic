@@ -384,7 +384,7 @@ The following table lists pooled endpoints, direct wake-up endpoints, and prepar
 
 Explore these related guides for more PostgreSQL deployment details:
 
-- [Tuning for many concurrent agents](/storage/postgres#tuning-for-many-concurrent-agents): connection arithmetic and `maxConnections` sizing.
+- [Tune for many concurrent agents](/storage/postgres#tuning-for-many-concurrent-agents): connection arithmetic and `maxConnections` sizing.
 - [Tune PostgreSQL for many agents](/storage/postgres/tuning): server memory, `pg_stat_statements`, autovacuum, and `lz4` compression.
 - [Connection poolers](/storage/postgres#connection-poolers) and [Wake-ups](/storage/postgres#wake-ups).
 - [PgBouncer configuration reference](https://www.pgbouncer.org/config.html).
