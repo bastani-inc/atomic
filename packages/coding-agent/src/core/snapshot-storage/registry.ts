@@ -5,7 +5,6 @@
  * keep snapshots off (the default) or use `file://` pay zero startup time for cloud SDKs.
  */
 
-import { join } from "node:path";
 import { AzureSnapshotObjectStore } from "./azure.js";
 import { CachedSnapshotObjectStore, DEFAULT_SNAPSHOT_CACHE_MAX_BYTES } from "./cache.js";
 import {
@@ -75,10 +74,7 @@ export async function openSnapshotObjectStore(options: OpenSnapshotObjectStoreOp
 	if (customFactory !== undefined) {
 		rawStore = await customFactory(parsed, normalizedOptions);
 	} else if (parsed.storageType === "local") {
-		// A local store keeps no read-through cache, but its record of checked objects lives where one would.
-		const memoDir =
-			options.cacheDir?.trim() || (options.agentDir?.trim() ? join(options.agentDir, "snapshot-cache") : undefined);
-		rawStore = new LocalSnapshotObjectStore(parsed.rootDir, parsed.canonicalUrl, { memoDir });
+		rawStore = new LocalSnapshotObjectStore(parsed.rootDir, parsed.canonicalUrl);
 	} else if (parsed.storageType === "azure") {
 		rawStore = new AzureSnapshotObjectStore(parsed, normalizedOptions);
 	} else if (parsed.storageType === "s3") {
