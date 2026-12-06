@@ -130,7 +130,7 @@ function writeWaitsForLock(path: string): boolean {
 }
 
 test.each(["immediate", "exclusive"] as const)(
-	"asking the read tool's SQLite selector about a file the process holds a %s lock on keeps that lock (#7473)",
+	"asking the read tool's SQLite selector about a file the process holds a %s lock on keeps that lock (#7482)",
 	async (lock) => {
 		const workspace = workspaceWithStore();
 		const probe = await probeWhileLocked(workspace, "store.sqlite:items", lock);
@@ -142,7 +142,7 @@ test.each(["immediate", "exclusive"] as const)(
 	},
 );
 
-test("the SQLite selector takes a database, and leaves an empty file and a file that isn't SQLite to a plain read (#7473)", async () => {
+test("the SQLite selector takes a database, and leaves an empty file and a file that isn't SQLite to a plain read (#7482)", async () => {
 	const workspace = workspaceWithStore();
 	writeFileSync(join(workspace, "empty.sqlite"), "");
 	writeFileSync(join(workspace, "notes.db"), "SQLite format 2, which is not a database file\n");
