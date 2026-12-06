@@ -463,7 +463,11 @@ describe("lazy removal of snapshot data from 0.10.31", () => {
 			// ends clean: the blobs stored more than the grace before it began go, whatever referenced them before; the
 			// fresh orphan stays.
 			const futureMs = nowMs + LEGACY_SWEEP_QUIET_WINDOW_MS + 7200_000;
-			const bg2 = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: futureMs, quietWindowMs: 0 });
+			const bg2 = await sweepLegacySnapshotsBackgroundInSql(adapter, {
+				nowMs: futureMs,
+				quietWindowMs: 0,
+				lookIntervalMs: 0,
+			});
 			assert.equal(bg2.tombstonedEntries, 1);
 			assert.equal(bg2.deletedBlobs, 3);
 			assert.equal(bg2.done, false, "the fresh blob is still stored");
@@ -478,6 +482,7 @@ describe("lazy removal of snapshot data from 0.10.31", () => {
 			const bg3 = await sweepLegacySnapshotsBackgroundInSql(adapter, {
 				nowMs: futureMs,
 				quietWindowMs: 0,
+				lookIntervalMs: 0,
 				graceSeconds: 0,
 			});
 			assert.equal(bg3.deletedBlobs, 1);
@@ -832,14 +837,14 @@ describe("lazy removal of snapshot data from 0.10.31", () => {
 					// An older client keeps using the recent session, stamping it with its clock a day behind. A later look (here
 					// with no quiet window) finds the other session unchanged and clears it, and keeps the recent one.
 					await db.run("UPDATE session_sessions SET modified_at = ? WHERE id = ?", oldIso, recentUnopenedId);
-					const next = await store.sweepLegacyBackground({ quietWindowMs: 0 });
+					const next = await store.sweepLegacyBackground({ quietWindowMs: 0, lookIntervalMs: 0 });
 					assert.equal(next.tombstonedEntries, 1);
 					assert.equal((await entryAt(oldUnopenedId)).customType, LEGACY_SNAPSHOT_TOMBSTONE_TYPE);
 					assert.equal((await entryAt(recentUnopenedId)).type, "worktree_snapshot");
 					assert.deepEqual(await blobsLeft(), [oldBlobHash, recentBlobHash]);
 
 					// The look after that finds the recent session unchanged too: its entry goes, then every old blob.
-					const later = await store.sweepLegacyBackground({ quietWindowMs: 0 });
+					const later = await store.sweepLegacyBackground({ quietWindowMs: 0, lookIntervalMs: 0 });
 					assert.equal(later.tombstonedEntries, 1);
 					assert.equal((await entryAt(recentUnopenedId)).customType, LEGACY_SNAPSHOT_TOMBSTONE_TYPE);
 					assert.deepEqual(await db.all("SELECT hash FROM snapshot_blobs"), []);

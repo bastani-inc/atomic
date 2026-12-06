@@ -850,3 +850,60 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL legacy snapshot sw
 		);
 	}
 });
+
+describe.skipIf(postgresSkipReason !== undefined)(
+	"PostgreSQL legacy snapshot sweep: the quiet window on the server's clock",
+	() => {
+		test(
+			"a sweeping process whose clock runs and jumps ahead clears nothing before the server's clock shows the window",
+			async () => {
+				await withPostgresDatabase(async (scope) => {
+					const db = await scope.open();
+					const store = await LegacyStoreFixture.create(db, { prefix: "skew_" });
+					const now = Date.now();
+					await store.session("s", iso(now - 72 * 3_600_000));
+					await store.entry("s", 1, legacySnapshot("s1", null, iso(now - 72 * 3_600_000)));
+					let tombstoned = 0;
+					for (const hoursAhead of [26, 52, 78]) {
+						const result = await sweepLegacySnapshotsBackgroundInSql(
+							createLegacySqlSweepAdapter(db, { prefix: "skew_" }),
+							{
+								nowMs: now + hoursAhead * 3_600_000,
+								lookIntervalMs: 0,
+							},
+						);
+						tombstoned += result.tombstonedEntries;
+					}
+					assert.equal(tombstoned, 0);
+				});
+			},
+			POSTGRES_SWEEP_TIMEOUT_MS,
+		);
+
+		test(
+			"two processes share a session's mark: a look by one never moves the time another marked it",
+			async () => {
+				await withPostgresDatabase(async (scope) => {
+					const [a, b] = [await scope.open(), await scope.open()];
+					const store = await LegacyStoreFixture.create(a, { prefix: "two_" });
+					await store.session("s", iso(Date.now() - 72 * 3_600_000));
+					await store.entry("s", 1, legacySnapshot("s1", null, iso(Date.now() - 72 * 3_600_000)));
+					const pass = (db: SqliteDatabase) =>
+						sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db, { prefix: "two_" }), {
+							quietWindowMs: 3_000,
+						});
+					const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+					// A marks the session; B looks 2.2 s later and finds it unchanged; A looks again 1.5 s after that, more than
+					// the 3 s window after its own mark but less than it after B's look.
+					assert.equal((await pass(a)).tombstonedEntries, 0);
+					await sleep(2_200);
+					assert.equal((await pass(b)).tombstonedEntries, 0);
+					await sleep(1_500);
+					assert.equal((await pass(a)).tombstonedEntries, 1);
+				});
+			},
+			POSTGRES_SWEEP_TIMEOUT_MS,
+		);
+	},
+);
