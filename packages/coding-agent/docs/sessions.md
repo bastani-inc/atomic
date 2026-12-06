@@ -257,7 +257,7 @@ Key `history://` rules:
 - **Clean terminal text:** Reads and searches strip terminal color and escape codes from tool output automatically without modifying saved sessions, while leaving user and assistant text unchanged.
 - **Output caps and continuations:** Every `history://` call caps output at **40,000 bytes** and scans at most **250,000 entries**, and a search stops once it has matched **32 MiB** of entry text in one call, after it finishes the page or index match it is on (entries the search index rules out cost nothing). A call that reaches any of these limits stops with a `continue with` URL (multi-session list continuations expire after 60 seconds). A single-session search's stop line names the entries it searched, such as `searched entries 1-480 of 9000`, `searched entries 1-479 of 9000 and part of entry 480` when it stopped among one entry's matches, or `searched no entries from entry 1 of 9000` when the store didn't answer in time. Multi-line regex patterns match across up to 16,384 characters or 256 entries.
 - **Shared engine thread:** History reads and searches run on the engine's main thread in slices of about 2 ms. A call that has used its slice, or whose store read has returned, waits in one first-come line with every other history call in the process, and one waiting call goes on per event-loop turn. The terminal and other sessions get a turn between any two of those slices, however many history calls run. Three kinds of work run outside the line: a store decoding the page it answers, the step a call takes when a pattern worker answers it, and the first slice of a call that has just started.
-- **Pattern worker:** A single-line search of a SQLite or PostgreSQL session store sends each page of entries to a pattern worker as stored JSON. The worker turns the entries into text lines and matches them. The engine's thread receives only the numbers of the matching lines and the text of the entries the search may show. A search of an indexed session sends each page of the index's candidates to the worker the same way. The engine's thread still turns entries into lines and matches them itself for a page with an entry over 256 KB, a multi-line pattern, another store, or a worker that can't load the native search engine. In that last case Atomic shows one warning that names the path the worker tried. When a search's time runs out while the worker is matching lines that start in one entry, the search reports that entry as not searched and continues after it, as it does on the engine's thread. When the time runs out before the worker starts on the page, or after it has matched every line, the search reports no entry and continues from the start of the page.
+- **Pattern worker:** A single-line search of a SQLite or PostgreSQL session store sends each page of entries to a pattern worker as stored JSON. The worker turns the entries into text lines and matches them. The engine's thread receives only the numbers of the matching lines and the text of the entries the search may show. A search of an indexed session sends each page of the index's candidates to the worker the same way. The engine's thread still turns entries into lines and matches them itself for a page with an entry over 256 KB, a multi-line pattern, another store, or a worker that can't load the native search engine. In that last case Atomic shows one warning that names the path the worker tried: see [Fix history searches that match on the engine's thread](#history-searches-on-the-engine-thread). When a search's time runs out while the worker is matching lines that start in one entry, the search reports that entry as not searched and continues after it, as it does on the engine's thread. When the time runs out before the worker starts on the page, or after it has matched every line, the search reports no entry and continues from the start of the page.
 - **Pattern matching:** The native search engine keeps the last 32 regex patterns it built, so a search builds its pattern once rather than for every page, candidate, or session it matches. When the engine's thread matches lines itself and one 64 KB batch takes it more than 0.5 ms, for example a word boundary (`\b`) on text that isn't all ASCII, the search sends its later batches to a pattern worker. Once the matching of all searches together has taken a tenth of the engine's thread in the current second, every batch goes to a pattern worker for the rest of that second. A batch that no pattern worker can take is matched on the engine's thread.
 - **Offline SQLite search:** Run a read-only regex search against a local SQLite session file from your shell without taking writer locks: `atomic storage search-session <sqlite-file> <session-id> <pattern> [cursor]`, where `[cursor]` is the `?cursor=` value of a stop line's `continue with` URL. See [CLI reference](/reference/cli#storage-and-intercom-commands).
 
@@ -269,6 +269,31 @@ When a `history://` read or search runs longer than 10 seconds (for example agai
 - **Separate concurrency pool:** A session runs up to **4** active history tasks at once (separate from the [shell command slots](/background-tasks#shell-command-slots)) and retains the 16 most recently finished history results for late waits.
 
 For tool `wait` options and `kill({ id })`, see [Background history searches](/background-tasks#background-history-searches) and [Background tasks reference](/background-tasks/reference).
+
+### Fix history searches that match on the engine's thread {#history-searches-on-the-engine-thread}
+
+When a pattern worker can't load the native search engine, Atomic matches history searches on the engine's own thread for the rest of the process, which slows the terminal while many searches run. Atomic shows this warning once:
+
+```text
+History searches match on the engine's own thread: a pattern worker could not load the native search engine from PATH_FROM_WARNING.
+```
+
+`PATH_FROM_WARNING` is where the pattern worker tried to load the engine from. In a native install it's the `node_modules/@bastani/atomic-natives` folder next to the `atomic` executable, or a file in that folder.
+
+To fix it:
+
+1. Check that the path the warning names exists, where `PATH_FROM_WARNING` is the path from the warning:
+
+   ```bash
+   ls -- 'PATH_FROM_WARNING'
+   ```
+
+   In PowerShell, run `Test-Path -LiteralPath 'PATH_FROM_WARNING'`. The quotes keep a path with spaces whole, and `-LiteralPath` keeps brackets in it literal.
+
+2. If the path is missing or its folder is empty, repair the install: rerun the [native installer](/getting-started/installation#release-archive), which replaces missing or damaged files. If you unpacked a release archive yourself, unpack the whole archive again. If a package manager installed Atomic, reinstall it with that package manager.
+3. Restart Atomic in every terminal where it runs. A running engine keeps matching on its own thread until its process ends, even after the install is repaired.
+
+If the path exists and the warning appears again after a restart, report it with the warning text and the output of `atomic --version`.
 
 ### The history search index {#history-search-index}
 
