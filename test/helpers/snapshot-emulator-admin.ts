@@ -287,3 +287,77 @@ export async function enableMinioBucketKmsDefault(
 		throw new Error(`MinIO putBucketEncryption failed (${res.status}): ${await res.text()}`);
 	}
 }
+
+function encodeRfc3986ForTest(value: string): string {
+	return encodeURIComponent(value).replace(/[!'()*]/gu, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+/**
+ * Presigns one path-style request to a MinIO / S3-compatible endpoint with SigV4 query authentication (zero SDK),
+ * the way a host's `aws-presigned` callback would. Every header in `request.headers` is signed, so the client must
+ * send exactly those header values.
+ */
+export function presignMinioRequestForTest(
+	minioBaseUrl: string,
+	request: {
+		readonly method: string;
+		readonly bucket: string;
+		readonly key: string;
+		readonly headers?: Readonly<Record<string, string>>;
+		readonly query?: Readonly<Record<string, string>>;
+	},
+	options: {
+		readonly expiresInSeconds: number;
+		readonly accessKeyId?: string;
+		readonly secretAccessKey?: string;
+		readonly region?: string;
+	},
+): string {
+	const accessKeyId = options.accessKeyId ?? "minioadmin";
+	const secretAccessKey = options.secretAccessKey ?? "minioadmin";
+	const region = options.region ?? "us-east-1";
+	const base = new URL(minioBaseUrl);
+	const canonicalUri = `/${encodeRfc3986ForTest(request.bucket)}/${request.key.split("/").map(encodeRfc3986ForTest).join("/")}`;
+	const amzDate = new Date().toISOString().replace(/[:-]|\.\d{3}/gu, "");
+	const dateStamp = amzDate.slice(0, 8);
+	const scope = `${dateStamp}/${region}/s3/aws4_request`;
+	const headers = new Map<string, string>([["host", base.host]]);
+	for (const [name, value] of Object.entries(request.headers ?? {})) {
+		headers.set(name.toLowerCase(), value.trim().replace(/\s+/gu, " "));
+	}
+	const signedNames = [...headers.keys()].sort();
+	const signedHeaders = signedNames.join(";");
+	const params: Record<string, string> = {
+		...(request.query ?? {}),
+		"X-Amz-Algorithm": "AWS4-HMAC-SHA256",
+		"X-Amz-Credential": `${accessKeyId}/${scope}`,
+		"X-Amz-Date": amzDate,
+		"X-Amz-Expires": String(options.expiresInSeconds),
+		"X-Amz-SignedHeaders": signedHeaders,
+	};
+	const canonicalQuery = Object.keys(params)
+		.sort()
+		.map((name) => `${encodeRfc3986ForTest(name)}=${encodeRfc3986ForTest(params[name]!)}`)
+		.join("&");
+	const canonicalHeaders = signedNames.map((name) => `${name}:${headers.get(name)}\n`).join("");
+	const canonicalRequest = [
+		request.method,
+		canonicalUri,
+		canonicalQuery,
+		canonicalHeaders,
+		signedHeaders,
+		"UNSIGNED-PAYLOAD",
+	].join("\n");
+	const stringToSign = [
+		"AWS4-HMAC-SHA256",
+		amzDate,
+		scope,
+		createHash("sha256").update(canonicalRequest, "utf8").digest("hex"),
+	].join("\n");
+	const kDate = createHmac("sha256", `AWS4${secretAccessKey}`).update(dateStamp, "utf8").digest();
+	const kRegion = createHmac("sha256", kDate).update(region, "utf8").digest();
+	const kService = createHmac("sha256", kRegion).update("s3", "utf8").digest();
+	const kSigning = createHmac("sha256", kService).update("aws4_request", "utf8").digest();
+	const signature = createHmac("sha256", kSigning).update(stringToSign, "utf8").digest("hex");
+	return `${base.origin}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+}

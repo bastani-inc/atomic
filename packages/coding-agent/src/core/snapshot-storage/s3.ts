@@ -4,9 +4,10 @@
  *
  * Authentication:
  * - Host `aws-session` credential: signs with STS session credentials via native SigV4 (ZERO SDKs).
- * - Host `aws-presigned` credential: executes presigned PUT/GET/HEAD/DELETE via plain HTTP with
- *   streaming `{ filePath }` uploads, `x-amz-checksum-sha256`, post-finalize verification,
- *   retry + expiry refresh, and an explicit 5 GiB single-PUT limit check.
+ * - Host `aws-presigned` credential: executes presigned PUT/GET/HEAD via plain HTTP (object uploads,
+ *   reads, conditional chain head writes, and same-key copies for `touch`) with streaming
+ *   `{ filePath }` uploads, `x-amz-checksum-sha256`, post-finalize verification, retry + expiry
+ *   refresh, and an explicit 5 GiB single-PUT limit check. Listing and deleting need SigV4 credentials.
  * - Direct env credentials (`AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY`): signs natively with
  *   SigV4 (ZERO SDKs — works out of the box for MinIO, R2, B2, and AWS env vars).
  * - Ambient AWS credential chain (profiles, SSO, IRSA, ECS, EC2 IMDSv2): lazily loads optional
@@ -363,6 +364,28 @@ function isChecksumUnsupportedError(error: unknown): boolean {
 /** An UploadPart rejected the checksum header after CreateMultipartUpload accepted the checksum algorithm. */
 class PartChecksumRejectedError extends Error {}
 
+/**
+ * Carries the error of a presign callback that threw. It is not a `SnapshotStoreError`, so no retry and no branch that
+ * reads an S3 answer (a 412, a 404) acts on it; each public method rethrows `failure` as its last step.
+ */
+class PresignCallbackFailure extends Error {
+	readonly failure: SnapshotStoreError;
+
+	constructor(failure: SnapshotStoreError) {
+		super(failure.message);
+		this.failure = failure;
+	}
+}
+
+/** Settles a public operation, rethrowing a presign callback's own error in place of its carrier. */
+async function surfacePresignFailure<T>(operation: Promise<T>): Promise<T> {
+	try {
+		return await operation;
+	} catch (error) {
+		throw error instanceof PresignCallbackFailure ? error.failure : error;
+	}
+}
+
 /** The CompleteMultipartUpload error codes S3 documents; any other code is treated as InternalError. */
 const COMPLETE_ERROR_CODES: ReadonlySet<string> = new Set([
 	"ConditionalRequestConflict",
@@ -434,6 +457,33 @@ function throwUnlessCompleteResult(text: string): void {
 					: errorCode === "InternalError"
 						? 500
 						: 400;
+	(err as { errorCode?: string }).errorCode = errorCode;
+	throw err;
+}
+
+/**
+ * S3 answers a copy that fails after it starts with HTTP 200 and an `<Error>` document. Anything but the copy's
+ * result document is raised like the HTTP error it stands for, so a failed copy never counts as done.
+ */
+function throwUnlessCopyResult(text: string, resultRoot: "CopyObjectResult" | "CopyPartResult"): void {
+	const root = xmlRootLocalName(text);
+	if (root === resultRoot) return;
+	const listedCode = root === "Error" ? extractXmlLocalTag(text, "Code") : undefined;
+	const statusByCode: Readonly<Record<string, number>> = {
+		AccessDenied: 403,
+		NoSuchKey: 404,
+		PreconditionFailed: 412,
+		SlowDown: 503,
+	};
+	const status = (listedCode !== undefined ? statusByCode[listedCode] : undefined) ?? 500;
+	const errorCode = status === 500 ? "InternalError" : listedCode!;
+	// The service's own message text stays out of the error: it isn't needed to classify the answer.
+	const err = new Error(
+		root === "Error"
+			? `Copy answered HTTP 200 with error ${errorCode}`
+			: `Copy answered HTTP 200 without a ${resultRoot}`,
+	) as S3HttpError;
+	(err as { statusCode?: number }).statusCode = status;
 	(err as { errorCode?: string }).errorCode = errorCode;
 	throw err;
 }
@@ -592,9 +642,19 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		return {};
 	}
 
-	private async resolveAwsCredentials(signal?: AbortSignal): Promise<AwsResolvedCredentials> {
+	private async resolveAwsCredentials(operation: string, signal?: AbortSignal): Promise<AwsResolvedCredentials> {
 		if (this.hostCredentials !== undefined) {
 			const cred = await this.hostCredentials.get(signal);
+			if (cred.type === "aws-presigned") {
+				throw new SnapshotStoreError({
+					code: "credentials-missing",
+					storageUrl: this.url,
+					operation,
+					summary: `S3 ${operation} needs a request signed with an access key, which an aws-presigned credential can't provide`,
+					hint: "aws-presigned covers object uploads, reads, chain head writes, and touches. Use aws-session credentials to list or delete objects, as garbage collection does.",
+					retryable: false,
+				});
+			}
 			if (cred.type !== "aws-session") {
 				throw new SnapshotStoreError({
 					code: "credentials-missing",
@@ -689,7 +749,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				for (;;) {
 					const scope = createRequestAbortScope(this.tuning.requestTimeoutMs, options?.signal);
 					try {
-						const creds = await this.resolveAwsCredentials(scope.signal);
+						const creds = await this.resolveAwsCredentials(operation, scope.signal);
 						const bodyBytes =
 							options?.body === undefined
 								? undefined
@@ -810,6 +870,36 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		);
 	}
 
+	/**
+	 * Calls the host's presign callback. A callback that throws ends the operation: a `SnapshotStoreError` it throws
+	 * reaches the caller as it is, and any other error becomes `access-denied` without the callback's text, which can
+	 * hold host secrets.
+	 */
+	private async presignOrRefuse(
+		presign: (req: S3PresignRequest) => Promise<string>,
+		requestSpec: S3PresignRequest,
+		operation: string,
+		key: string | undefined,
+	): Promise<string> {
+		try {
+			return await presign(requestSpec);
+		} catch (error) {
+			throw new PresignCallbackFailure(
+				error instanceof SnapshotStoreError
+					? error
+					: new SnapshotStoreError({
+							code: "access-denied",
+							storageUrl: this.url,
+							key,
+							operation,
+							summary: `The aws-presigned callback threw instead of signing ${requestSpec.method} "${requestSpec.key}" in bucket "${requestSpec.bucket}"`,
+							hint: "Make the host's presign callback sign PUT, GET and HEAD requests, with the headers it is given, for every key under this storage URL. Atomic does not retry a request whose presign callback throws.",
+							retryable: false,
+						}),
+			);
+		}
+	}
+
 	/** Executes a presigned S3 HTTP request + response-body consumption with full retry, timeout, credential rotation, and error mapping. */
 	private async sendPresignedRequestWithBody<T>(
 		operation: string,
@@ -843,13 +933,19 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 								retryable: false,
 							});
 						}
-						const signedUrl = await presign(requestSpec);
+						// The callback gets its own copy, so editing it can't change the headers sent, such as a write's condition.
 						const headers: Record<string, string> = {
 							...(requestSpec.headers ?? {}),
 							...(options?.contentLength !== undefined
 								? { "content-length": String(options.contentLength) }
 								: {}),
 						};
+						const signedUrl = await this.presignOrRefuse(
+							presign,
+							{ ...requestSpec, ...(requestSpec.headers ? { headers: { ...requestSpec.headers } } : {}) },
+							operation,
+							key,
+						);
 						const body = options?.bodyFactory?.();
 						const init: Record<string, unknown> = {
 							method: requestSpec.method,
@@ -893,6 +989,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 						}
 						throw err;
 					} catch (error) {
+						if (error instanceof PresignCallbackFailure) throw error;
 						const nestedCause = (error as { cause?: unknown } | undefined)?.cause;
 						if (nestedCause instanceof SnapshotStoreError) {
 							throw nestedCause;
@@ -1199,6 +1296,14 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		source: SnapshotByteSource,
 		options: SnapshotPutIfAbsentOptions,
 	): Promise<SnapshotPutIfAbsentResult> {
+		return surfacePresignFailure(this.putIfAbsentOperation(key, source, options));
+	}
+
+	private async putIfAbsentOperation(
+		key: string,
+		source: SnapshotByteSource,
+		options: SnapshotPutIfAbsentOptions,
+	): Promise<SnapshotPutIfAbsentResult> {
 		const expectedSha256 = assertSha256Hex(options.sha256, this.url);
 		const fullKey = this.fullKey(key);
 		const contentType = options.contentType ?? "application/octet-stream";
@@ -1318,6 +1423,14 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 
 	/** Conditional overwrite matching an existing ETag (used by EncryptedSnapshotObjectStore for corrupt CAS repair). */
 	async putConditional(
+		key: string,
+		source: SnapshotByteSource,
+		options: SnapshotPutIfAbsentOptions & { readonly ifMatchEtag?: string; readonly ifGenerationMatch?: string },
+	): Promise<SnapshotPutIfAbsentResult> {
+		return surfacePresignFailure(this.putConditionalOperation(key, source, options));
+	}
+
+	private async putConditionalOperation(
 		key: string,
 		source: SnapshotByteSource,
 		options: SnapshotPutIfAbsentOptions & { readonly ifMatchEtag?: string; readonly ifGenerationMatch?: string },
@@ -2754,6 +2867,13 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async head(key: string, options?: { readonly signal?: AbortSignal }): Promise<SnapshotObjectMeta | undefined> {
+		return surfacePresignFailure(this.headOperation(key, options));
+	}
+
+	private async headOperation(
+		key: string,
+		options?: { readonly signal?: AbortSignal },
+	): Promise<SnapshotObjectMeta | undefined> {
 		const raw = await this.headRaw(key, options?.signal);
 		if (raw === undefined) return undefined;
 		return {
@@ -2767,6 +2887,10 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async get(key: string, options?: SnapshotGetOptions): Promise<Uint8Array | undefined> {
+		return surfacePresignFailure(this.getOperation(key, options));
+	}
+
+	private async getOperation(key: string, options?: SnapshotGetOptions): Promise<Uint8Array | undefined> {
 		const fullKey = this.fullKey(key);
 		const rangeHeader =
 			options?.range === undefined ? undefined : `bytes=${options.range.start}-${options.range.endInclusive}`;
@@ -2828,6 +2952,14 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async getToFile(key: string, destPath: string, options?: SnapshotGetToFileOptions): Promise<boolean> {
+		return surfacePresignFailure(this.getToFileOperation(key, destPath, options));
+	}
+
+	private async getToFileOperation(
+		key: string,
+		destPath: string,
+		options?: SnapshotGetToFileOptions,
+	): Promise<boolean> {
 		const fullKey = this.fullKey(key);
 		const expectedSha256 =
 			options?.expectedSha256 === null ? undefined : (options?.expectedSha256 ?? sha256FromDataObjectKey(key));
@@ -3126,28 +3258,120 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async touch(key: string, options?: SnapshotTouchOptions): Promise<boolean> {
+		return surfacePresignFailure(this.touchOperation(key, options));
+	}
+
+	private async touchOperation(key: string, options?: SnapshotTouchOptions): Promise<boolean> {
 		const fullKey = this.fullKey(key);
-		const raw = await this.headRaw(key, options?.signal);
-		if (raw === undefined) return false;
-		if (options?.expectedSha256 !== undefined) {
-			if (raw.metadataSha256 !== undefined && raw.metadataSha256 !== options.expectedSha256) {
+		const encodedSource = `/${encodeRfc3986(this.parsed.bucket)}/${fullKey
+			.split("/")
+			.map((seg) => encodeRfc3986(seg))
+			.join("/")}`;
+		const presign = await this.isPresignedMode(options?.signal);
+		const consumeCopy = async (res: Response) => {
+			const text = await res.text();
+			throwUnlessCopyResult(text, "CopyObjectResult");
+			return { headers: res.headers, text };
+		};
+		const sendCopy = (headers: Record<string, string>) =>
+			presign !== undefined
+				? this.sendPresignedRequestWithBody(
+						"touch",
+						key,
+						{ method: "PUT", bucket: this.parsed.bucket, key: fullKey, headers },
+						consumeCopy,
+						{ signal: options?.signal },
+					)
+				: this.sendS3RequestWithBody("touch", key, "PUT", this.buildObjectUrl(fullKey), consumeCopy, {
+						headers: { ...headers, ...this.sseHeaders() },
+						signal: options?.signal,
+					});
+		try {
+			// Every copy names the version that was checked (x-amz-copy-source-if-match), so the stamp never lands on
+			// bytes that weren't checked. A copy that finds another version re-reads and re-checks it once.
+			for (let attempt = 0; ; attempt++) {
+				const raw = await this.headRaw(key, options?.signal);
+				if (raw === undefined) return false;
+				if (raw.size > S3_SINGLE_COPY_MAX_BYTES && presign !== undefined) {
+					throw new SnapshotStoreError({
+						code: "size-limit-exceeded",
+						storageUrl: this.url,
+						key,
+						operation: "touch",
+						summary: `Touching "${key}" (${raw.size} bytes) needs a multipart copy, which aws-presigned mode can't sign`,
+						hint: "S3 copies less than 5 GiB in one request. Use aws-session credentials to touch larger objects.",
+						retryable: false,
+					});
+				}
+				const checkedEtag = await this.checkTouchSource(key, raw, options);
+				const shaMeta = options?.expectedSha256 ?? raw.metadataSha256;
+				const metaHeaders: Record<string, string> = {
+					...(shaMeta !== undefined ? { "x-amz-meta-sha256": shaMeta } : {}),
+					"x-amz-meta-touched_at": new Date().toISOString(),
+				};
+				try {
+					if (raw.size > S3_SINGLE_COPY_MAX_BYTES) {
+						return await this.touchByMultipartCopy(
+							key,
+							fullKey,
+							encodedSource,
+							raw.size,
+							checkedEtag,
+							metaHeaders,
+							options?.signal,
+						);
+					}
+					const copyRes = await sendCopy({
+						"x-amz-copy-source": encodedSource,
+						"x-amz-metadata-directive": "REPLACE",
+						"x-amz-copy-source-if-match": checkedEtag,
+						...metaHeaders,
+					});
+					const newEtag = extractXmlTag(copyRes.text, "ETag") ?? copyRes.headers.get("etag") ?? undefined;
+					const shaForMemo = shaMeta ?? sha256FromDataObjectKey(key);
+					if (shaForMemo !== undefined) {
+						await this.verifiedMemo.rotateToken(key, shaForMemo, raw.size, checkedEtag, newEtag);
+					}
+					return true;
+				} catch (copyErr) {
+					if (attempt === 0 && copyErr instanceof SnapshotStoreError && copyErr.code === "precondition-failed") {
+						continue;
+					}
+					throw copyErr;
+				}
+			}
+		} catch (error) {
+			if (error instanceof SnapshotStoreError && error.code === "not-found") return false;
+			throw error;
+		}
+	}
+
+	/**
+	 * Returns the ETag of a version whose bytes `touch` may stamp. With `options.expectedSha256`, that is the HEAD's
+	 * version when the verified memo or the server's SHA-256 checksum vouches for it, or else the version a GET
+	 * streamed and hashed. Matching `x-amz-meta-sha256` alone proves nothing: a replacement can keep the metadata.
+	 */
+	private async checkTouchSource(key: string, raw: S3RawObjectMeta, options?: SnapshotTouchOptions): Promise<string> {
+		const expectedSha256 = options?.expectedSha256;
+		let checkedEtag = raw.etag;
+		if (expectedSha256 !== undefined) {
+			if (raw.metadataSha256 !== undefined && raw.metadataSha256 !== expectedSha256) {
 				throw new SnapshotStoreError({
 					code: "corrupt",
 					storageUrl: this.url,
 					key,
 					operation: "touch",
-					summary: `Checksum mismatch touching "${key}": expected SHA-256 ${options.expectedSha256}, metadata has ${raw.metadataSha256}`,
+					summary: `Checksum mismatch touching "${key}": expected SHA-256 ${expectedSha256}, metadata has ${raw.metadataSha256}`,
 					hint: "Refusing to re-stamp an object whose recorded checksum does not match.",
 					retryable: false,
 				});
 			}
-			if (raw.metadataSha256 === undefined) {
-				const check = await this.verifyExistingBytesStreaming(
-					key,
-					raw.size,
-					options.expectedSha256,
-					options.signal,
-				);
+			const vouched =
+				raw.etag !== undefined &&
+				(raw.checksumSha256Base64 === sha256HexToBase64(expectedSha256) ||
+					(await this.verifiedMemo.has(key, expectedSha256, raw.size, raw.etag)));
+			if (!vouched) {
+				const check = await this.verifyExistingBytesStreaming(key, raw.size, expectedSha256, options?.signal);
 				if (!check.ok) {
 					throw new SnapshotStoreError({
 						code: "corrupt",
@@ -3159,119 +3383,108 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 						retryable: false,
 					});
 				}
+				checkedEtag = check.etag;
 			}
 		}
+		if (checkedEtag === undefined) {
+			throw new SnapshotStoreError({
+				code: "request-rejected",
+				storageUrl: this.url,
+				key,
+				operation: "touch",
+				summary: `S3 answered for "${key}" without an ETag, so touch can't name the version it checked`,
+				hint: "Use an S3-compatible service that returns ETag headers on HEAD and GET.",
+				retryable: false,
+			});
+		}
+		return checkedEtag;
+	}
 
-		const encodedSource = `/${encodeRfc3986(this.parsed.bucket)}/${fullKey
-			.split("/")
-			.map((seg) => encodeRfc3986(seg))
-			.join("/")}`;
-		const shaMeta = options?.expectedSha256 ?? raw.metadataSha256;
-		const metaHeaders: Record<string, string> = {
-			...(shaMeta !== undefined ? { "x-amz-meta-sha256": shaMeta } : {}),
-			"x-amz-meta-touched_at": new Date().toISOString(),
-		};
-
-		const shaForMemo = shaMeta ?? sha256FromDataObjectKey(key);
+	/**
+	 * Re-stamps an object over S3's single CopyObject limit with a multipart UploadPartCopy. Every part and the
+	 * completion are conditioned on `checkedEtag`, so a change to the object mid-copy aborts the upload instead of
+	 * mixing versions or replacing a newer one.
+	 */
+	private async touchByMultipartCopy(
+		key: string,
+		fullKey: string,
+		encodedSource: string,
+		size: number,
+		checkedEtag: string,
+		metaHeaders: Readonly<Record<string, string>>,
+		signal?: AbortSignal,
+	): Promise<boolean> {
+		const initRes = await this.sendS3TextRequest(
+			"touch",
+			key,
+			"POST",
+			this.buildObjectUrl(fullKey, { uploads: "" }),
+			{
+				headers: { ...metaHeaders, ...this.sseHeaders() },
+				signal,
+			},
+		);
+		const uploadId = extractXmlTag(initRes.text, "UploadId");
+		if (!uploadId) {
+			throw new SnapshotStoreError({
+				code: "unreachable",
+				storageUrl: this.url,
+				key,
+				operation: "touch",
+				summary: `S3 multipart touch returned no UploadId for "${key}"`,
+				hint: "Check S3 multipart copy support.",
+				retryable: false,
+			});
+		}
+		const copiedParts: { readonly partNumber: number; readonly etag: string }[] = [];
 		try {
-			if (raw.size <= S3_SINGLE_COPY_MAX_BYTES) {
-				const copyHeaders: Record<string, string> = {
-					"x-amz-copy-source": encodedSource,
-					"x-amz-metadata-directive": "REPLACE",
-					...(raw.etag !== undefined ? { "x-amz-copy-source-if-match": raw.etag } : {}),
-					...metaHeaders,
-					...this.sseHeaders(),
-				};
-				try {
-					const copyRes = await this.sendS3TextRequest("touch", key, "PUT", this.buildObjectUrl(fullKey), {
-						headers: copyHeaders,
-						signal: options?.signal,
-					});
-					const newEtag = extractXmlTag(copyRes.text, "ETag") ?? copyRes.headers.get("etag") ?? undefined;
-					if (shaForMemo !== undefined && raw.etag !== undefined) {
-						await this.verifiedMemo.rotateToken(key, shaForMemo, raw.size, raw.etag, newEtag);
-					}
-					return true;
-				} catch (copyErr) {
-					if (
-						copyErr instanceof SnapshotStoreError &&
-						copyErr.code === "precondition-failed" &&
-						raw.etag !== undefined
-					) {
-						const fallbackHeaders: Record<string, string> = { ...copyHeaders };
-						delete fallbackHeaders["x-amz-copy-source-if-match"];
-						await this.sendS3TextRequest("touch", key, "PUT", this.buildObjectUrl(fullKey), {
-							headers: fallbackHeaders,
-							signal: options?.signal,
-						});
-						return true;
-					}
-					throw copyErr;
-				}
+			let partNumber = 1;
+			for (let start = 0; start < size; start += S3_COPY_PART_BYTES) {
+				const end = Math.min(start + S3_COPY_PART_BYTES - 1, size - 1);
+				const copyRes = await this.sendS3RequestWithBody(
+					"touch",
+					key,
+					"PUT",
+					this.buildObjectUrl(fullKey, { partNumber: String(partNumber), uploadId }),
+					async (res) => {
+						const text = await res.text();
+						throwUnlessCopyResult(text, "CopyPartResult");
+						return { headers: res.headers, text };
+					},
+					{
+						headers: {
+							"x-amz-copy-source": encodedSource,
+							"x-amz-copy-source-if-match": checkedEtag,
+							"x-amz-copy-source-range": `bytes=${start}-${end}`,
+						},
+						signal,
+					},
+				);
+				const copyEtag = extractXmlTag(copyRes.text, "ETag") ?? copyRes.headers.get("etag") ?? "";
+				copiedParts.push({ partNumber, etag: copyEtag });
+				partNumber += 1;
 			}
-			// Objects > 5 GiB exceed S3's single CopyObject limit; re-stamp via multipart UploadPartCopy.
-			const initRes = await this.sendS3TextRequest(
+			const completeXml =
+				`<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload>` +
+				copiedParts
+					.map((p) => `<Part><PartNumber>${p.partNumber}</PartNumber><ETag>${escapeXml(p.etag)}</ETag></Part>`)
+					.join("") +
+				`</CompleteMultipartUpload>`;
+			await this.sendS3RequestWithBody(
 				"touch",
 				key,
 				"POST",
-				this.buildObjectUrl(fullKey, { uploads: "" }),
+				this.buildObjectUrl(fullKey, { uploadId }),
+				async (res) => throwUnlessCompleteResult(await res.text()),
 				{
-					headers: { ...metaHeaders, ...this.sseHeaders() },
-					signal: options?.signal,
+					headers: { "content-type": "application/xml", "if-match": checkedEtag },
+					body: completeXml,
+					signal,
 				},
 			);
-			const uploadId = extractXmlTag(initRes.text, "UploadId");
-			if (!uploadId) {
-				throw new SnapshotStoreError({
-					code: "unreachable",
-					storageUrl: this.url,
-					key,
-					operation: "touch",
-					summary: `S3 multipart touch returned no UploadId for "${key}"`,
-					hint: "Check S3 multipart copy support.",
-					retryable: false,
-				});
-			}
-			const copiedParts: { readonly partNumber: number; readonly etag: string }[] = [];
-			try {
-				let partNumber = 1;
-				for (let start = 0; start < raw.size; start += S3_COPY_PART_BYTES) {
-					const end = Math.min(start + S3_COPY_PART_BYTES - 1, raw.size - 1);
-					const copyRes = await this.sendS3TextRequest(
-						"touch",
-						key,
-						"PUT",
-						this.buildObjectUrl(fullKey, { partNumber: String(partNumber), uploadId }),
-						{
-							headers: {
-								"x-amz-copy-source": encodedSource,
-								"x-amz-copy-source-range": `bytes=${start}-${end}`,
-							},
-							signal: options?.signal,
-						},
-					);
-					const copyEtag = extractXmlTag(copyRes.text, "ETag") ?? copyRes.headers.get("etag") ?? "";
-					copiedParts.push({ partNumber, etag: copyEtag });
-					partNumber += 1;
-				}
-				const completeXml =
-					`<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload>` +
-					copiedParts
-						.map((p) => `<Part><PartNumber>${p.partNumber}</PartNumber><ETag>${escapeXml(p.etag)}</ETag></Part>`)
-						.join("") +
-					`</CompleteMultipartUpload>`;
-				await this.sendS3Request("touch", key, "POST", this.buildObjectUrl(fullKey, { uploadId }), {
-					headers: { "content-type": "application/xml" },
-					body: completeXml,
-					signal: options?.signal,
-				});
-				return true;
-			} catch (error) {
-				await this.abortMultipartBestEffort(fullKey, uploadId);
-				throw error;
-			}
+			return true;
 		} catch (error) {
-			if (error instanceof SnapshotStoreError && error.code === "not-found") return false;
+			await this.abortMultipartBestEffort(fullKey, uploadId);
 			throw error;
 		}
 	}
@@ -3313,6 +3526,14 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async compareAndSwapHead(
+		chainId: string,
+		nextHead: SnapshotChainHead,
+		options: CompareAndSwapHeadOptions,
+	): Promise<CompareAndSwapHeadResult> {
+		return surfacePresignFailure(this.compareAndSwapHeadOperation(chainId, nextHead, options));
+	}
+
+	private async compareAndSwapHeadOperation(
 		chainId: string,
 		nextHead: SnapshotChainHead,
 		options: CompareAndSwapHeadOptions,
@@ -3360,15 +3581,27 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 			"content-type": "application/json",
 			"content-md5": md5Base64Bytes(payload),
 			...(options.expectedHeadGeneration === 0 ? { "if-none-match": "*" } : { "if-match": options.expectedEtag! }),
-			...this.sseHeaders(),
 		};
 
 		try {
-			const res = await this.sendS3Request("compareAndSwapHead", key, "PUT", this.buildObjectUrl(fullKey), {
-				headers,
-				body: payload,
-				signal: options.signal,
-			});
+			const presign = await this.isPresignedMode(options.signal);
+			const res =
+				presign !== undefined
+					? await this.sendPresignedRequest(
+							"compareAndSwapHead",
+							key,
+							{ method: "PUT", bucket: this.parsed.bucket, key: fullKey, headers },
+							{
+								contentLength: payload.byteLength,
+								bodyFactory: () => payload as unknown as RequestInit["body"],
+								signal: options.signal,
+							},
+						)
+					: await this.sendS3Request("compareAndSwapHead", key, "PUT", this.buildObjectUrl(fullKey), {
+							headers: { ...headers, ...this.sseHeaders() },
+							body: payload,
+							signal: options.signal,
+						});
 			return {
 				etag: res.headers.get("etag") ?? undefined,
 				storeNow: parseHttpDate(res.headers.get("date") ?? undefined) ?? this.lastResponseDate,
@@ -3399,6 +3632,10 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 
 	/** Overwrites one fixed probe object under the prefix using only s3:PutObject (no list/delete). */
 	async writeProbe(payload: Uint8Array, signal?: AbortSignal): Promise<void> {
+		return surfacePresignFailure(this.writeProbeOperation(payload, signal));
+	}
+
+	private async writeProbeOperation(payload: Uint8Array, signal?: AbortSignal): Promise<void> {
 		const fullKey = this.fullKey(PROBE_KEY);
 		const presign = await this.isPresignedMode(signal);
 		if (presign !== undefined) {
