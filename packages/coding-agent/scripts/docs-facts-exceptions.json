@@ -1,12 +1,9 @@
 {
 	"env": {
-		"ATOMIC_ATTRIBUTION": "An exported constant of @bastani/atomic-ai, not an environment variable.",
 		"ATOMIC_DB_PASSWORD": "An example name for the environment variable a storage adapter's secret reads; the reader chooses it.",
-		"ATOMIC_DB_URL": "An example GitHub Actions variable name in the team setup guide; the reader chooses it.",
-		"PI_AI_VERSION": "An exported constant of @bastani/atomic-ai, not an environment variable."
+		"ATOMIC_DB_URL": "An example GitHub Actions variable name in the team setup guide; the reader chooses it."
 	},
 	"internalEnv": {
-		"ATOMIC_BLOCKDIFF_XFS_DIR": "Internal, not for users: the blockdiff crate's tests read it to find an XFS mount.",
 		"ATOMIC_BUNDLED_BUILD": "Internal, not for users: the release build sets it in the compiled binary.",
 		"ATOMIC_CODING_AGENT": "Internal, not for users: Atomic sets it to true in its own process and reads it to tell when it runs from the release launcher.",
 		"ATOMIC_DEBUG_SETTING": "Internal, not for users: Atomic passes the debug setting to its child processes with it; users set ATOMIC_DEBUG.",
@@ -31,6 +28,11 @@
 		"ATOMIC_RELEASE_BASE_URL": "Internal, not for users: tests point the installer and the binary self-update at a local release server.",
 		"ATOMIC_SECURITY_QUERY_PATH": "Internal, not for users: Atomic passes a path to the PowerShell process that reads its access rules.",
 		"ATOMIC_SESSION_DIR": "Internal, not for users: only turns off a startup optimization when set; users set ATOMIC_CODING_AGENT_SESSION_DIR.",
+		"ATOMIC_SNAPSHOTS": "Not for users: only the snapshot storage settings resolver (resolveSnapshotStorageConfig) reads it, and no command, SDK function or RPC command calls that resolver, so setting it changes nothing.",
+		"ATOMIC_SNAPSHOTS_CHAIN": "Not for users: only the snapshot storage settings resolver (resolveSnapshotStorageConfig) reads it, and no command, SDK function or RPC command calls that resolver, so setting it changes nothing.",
+		"ATOMIC_SNAPSHOTS_CREDENTIAL_FILE": "Not for users: only the snapshot storage settings resolver (resolveSnapshotStorageConfig) reads it, and no command, SDK function or RPC command calls that resolver, so setting it changes nothing.",
+		"ATOMIC_SNAPSHOTS_ENGINE": "Not for users: only the snapshot storage settings resolver (resolveSnapshotStorageConfig) reads it, and no command, SDK function or RPC command calls that resolver, so setting it changes nothing.",
+		"ATOMIC_SNAPSHOTS_STORAGE": "Not for users: only the snapshot storage settings resolver (resolveSnapshotStorageConfig) reads it, and no command, SDK function or RPC command calls that resolver, so setting it changes nothing.",
 		"ATOMIC_SUBAGENT_INTERCOM_SESSION_NAME": "Internal, not for users: a parent session passes it to the subagents it starts.",
 		"ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET": "Internal, not for users: a parent session passes it to the subagents it starts.",
 		"ATOMIC_UPDATE_ARCHIVE": "Internal, not for users: atomic update passes the downloaded archive to the Windows helper it starts.",

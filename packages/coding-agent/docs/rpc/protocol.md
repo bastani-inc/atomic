@@ -11,7 +11,7 @@ Ordinary commands execute sequentially in FIFO order, while interrupts, `extensi
 | Category | Commands |
 | --- | --- |
 | **Prompting & queue** | [`prompt`](#prompt), [`steer`](#steer), [`follow_up`](#follow_up), [`abort`](#abort), [`clear_queue`](#clear_queue), [`pause_queued_messages`](#pause_queued_messages), [`resume_queued_messages`](#resume_queued_messages), [`set_steering_mode`](#set_steering_mode), [`set_follow_up_mode`](#set_follow_up_mode) |
-| **State & tasks** | [`get_state`](#get_state), [`get_usage`](#get_usage), [`get_messages`](#get_messages), [`get_tools`](#get_tools), [`stop_all_background`](#stop_all_background) |
+| **State & tasks** | [`get_state`](#get_state), [`get_usage`](#get_usage), [`list_usage_accounts`](#list_usage_accounts), [`get_messages`](#get_messages), [`get_tools`](#get_tools), [`stop_all_background`](#stop_all_background) |
 | **Models & auth** | [`set_model`](#set_model), [`cycle_model`](#cycle_model), [`set_scoped_models`](#set_scoped_models), [`get_available_models`](#get_available_models), [`login_provider`](#login_provider), [`cancel_login_provider`](#cancel_login_provider), [`save_provider_credential`](#save_provider_credential), [`logout_provider`](#logout_provider), [`refresh_models`](#refresh_models) |
 | **Thinking** | [`set_thinking_level`](#set_thinking_level), [`cycle_thinking_level`](#cycle_thinking_level), [`get_available_thinking_levels`](#get_available_thinking_levels) |
 | **Compaction & retry** | [`compact`](#compact), [`set_auto_compaction`](#set_auto_compaction), [`set_compaction_model`](#set_compaction_model), [`set_decision_model`](#set_decision_model), [`abort_compaction`](#abort_compaction), [`abort_branch_summary`](#abort_branch_summary), [`set_auto_retry`](#set_auto_retry), [`abort_retry`](#abort_retry) |
@@ -309,6 +309,62 @@ Response:
 `data` uses the same [report fields](/guides/subscription-usage#json-rpc-and-sdk-report-fields) as `atomic usage --json` and `getSubscriptionUsage()`. When a ChatGPT plan-sharing account hits a limit, `limitReached` identifies whether the user can manage it themselves (`actionUrl: "https://chatgpt.com/settings/usage"`) or needs a workspace admin (`code: "subscription_sharing_workplace_individual_usage_limit_exceeded"`, with no `actionUrl`). After a later request succeeds, `limitReached` clears automatically and the account returns `status: "unavailable"`, `reason: "not_observed"`, `observedAt`, and `usageUrl`.
 
 `success: true` means Atomic produced a report even if individual accounts are unavailable or failed; inspect each account’s `status`, `availability`, `reason`, and `message`. An error response with `success: false` and `"Could not read subscription accounts."` means Atomic could not build the report at all.
+
+#### list_usage_accounts
+
+Use `list_usage_accounts` to list the accounts `get_usage` can report on, for example to draw one row per account before their figures arrive. It reads only the logins and API keys Atomic already has and doesn't contact any provider. `RpcClient.listUsageAccounts()` sends this command.
+
+Supported options:
+
+- `subscriptionsOnly` (optional boolean): list only subscription logins, leaving out pay-per-token API keys. No account is marked `current` when this is `true`.
+
+For example, when `ANTHROPIC_API_KEY` is set and the session uses an Anthropic model, list the accounts:
+
+```json
+{"id":"accounts","type":"list_usage_accounts"}
+```
+
+Response:
+
+```json
+{
+  "id": "accounts",
+  "type": "response",
+  "command": "list_usage_accounts",
+  "success": true,
+  "data": {
+    "accounts": [
+      {
+        "provider": "anthropic",
+        "name": "Anthropic",
+        "current": true,
+        "status": "unavailable",
+        "reason": "api_key",
+        "message": "API key: billed per token.",
+        "availability": "available"
+      },
+      {
+        "provider": "anthropic-api",
+        "name": "Anthropic (API key)",
+        "current": false,
+        "status": "unavailable",
+        "reason": "api_key",
+        "message": "API key: billed per token.",
+        "availability": "available"
+      }
+    ]
+  }
+}
+```
+
+With `"subscriptionsOnly": true`, the same session returns `"accounts": []`, because an API key isn't a subscription.
+
+Each entry is one of two shapes:
+
+- `status: "loading"`: a subscription login, such as a ChatGPT or Claude sign-in, whose usage `get_usage` can check. Entries of this shape carry only `provider`, `name`, `current`, and `status`; send `get_usage` with the `provider` for the figures.
+- `status: "unavailable"`: a login with no usage to check, with `reason` and `message` from the [report fields](/guides/subscription-usage#json-rpc-and-sdk-report-fields): `"api_key"` (billed per token; `availability` is `"available"`), `"unsupported"` (the provider doesn't report subscription usage), or `"not_signed_in"`.
+
+The account of the session's current provider comes first and has `current: true`; the rest are sorted by `name`, then `provider`. An error response with `success: false` and `"Could not read subscription accounts."` means Atomic could not read the logins.
 
 #### get_messages
 

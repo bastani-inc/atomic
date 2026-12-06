@@ -7,11 +7,14 @@
  *
  * Commands are read from shell code blocks and inline code that start with `atomic` (after any `NAME=value`
  * assignments), up to a pipe or command list. Not checked: commands run through another program (`npx`, `bunx`,
- * `xargs`), inside `$(…)`, or built from shell variables; flag values; and the meaning of prose around them.
+ * `xargs`), inside `$(…)`, or built from shell variables; flag values; the meaning of prose around them; and, on the
+ * docs site, `npm run` without `--workspace`, which is the reader's own project. Variables read only by tests,
+ * including Rust items under `#[cfg(test)]`, don't count as read, and exported constants named like variables
+ * (`PI_AI_VERSION`) aren't variables.
  *
- * Run it with `bun run scripts/check-docs-facts.ts` from packages/coding-agent (part of `npm run docs:check`).
- * A name the code can't show, such as an example variable a reader picks, goes in docs-facts-exceptions.json with
- * the reason.
+ * Run it with `bun run scripts/check-docs-facts.ts` from packages/coding-agent (part of `npm run docs:check`); see
+ * "Check docs against the code" in CONTRIBUTING.md. A name the code can't show, such as an example variable a reader
+ * picks, goes in docs-facts-exceptions.json with the reason.
  */
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -35,6 +38,12 @@ export interface SettingFact {
 	readonly deprecated: boolean;
 }
 
+export interface Location {
+	/** Repository-relative path with `/` separators. */
+	readonly file: string;
+	readonly line: number;
+}
+
 export interface CodeFacts {
 	readonly settings: ReadonlyMap<string, SettingFact>;
 	/** Flags Atomic's argument parsers, help text and extension flag registrations name. */
@@ -55,6 +64,10 @@ export interface CodeFacts {
 	readonly testEnvVars: ReadonlySet<string>;
 	/** ATOMIC_ variables read through getEnvValue and its kin, which also read the legacy PI_ name. */
 	readonly legacyAliased: ReadonlySet<string>;
+	/** ATOMIC_ and PI_ names the source exports as constants, such as `PI_AI_VERSION`: code names, not variables. */
+	readonly exportedConstants: ReadonlySet<string>;
+	/** Where the code defines a setting (`setting:<key>`), RPC command (`rpc:<name>`) or extension event (`event:<name>`). */
+	readonly definedAt: ReadonlyMap<string, Location>;
 	readonly rpcCommands: ReadonlySet<string>;
 	readonly slashCommands: ReadonlySet<string>;
 	readonly extensionEvents: ReadonlySet<string>;
@@ -250,25 +263,45 @@ function editDistance(a: string, b: string): number {
 	for (let i = 1; i <= a.length; i++) {
 		const current = [i];
 		for (let j = 1; j <= b.length; j++) {
-			current[j] = Math.min(previous[j]! + 1, current[j - 1]! + 1, previous[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
+			current[j] = Math.min(
+				previous[j]! + 1,
+				current[j - 1]! + 1,
+				previous[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1),
+			);
 		}
 		previous = current;
 	}
 	return previous[b.length]!;
 }
 
-/** " Did you mean `x`?" for the closest known name within a few edits, or "". */
+/** True when `long` is `short` followed by more words, as `--print-all` is `--print` plus `-all`. */
+function extendsByWords(long: string, short: string): boolean {
+	return long.length > short.length && long.startsWith(short) && /^[-_. ]/.test(long.slice(short.length));
+}
+
+/**
+ * " Did you mean `x`?" for the closest known name within a few edits, else for the longest known name that the
+ * unknown one shortens or extends by whole words, or "".
+ */
 function didYouMean(name: string, known: Iterable<string>, format = (value: string) => `\`${value}\``): string {
 	let best: string | undefined;
 	let bestDistance = Math.max(2, Math.floor(name.length / 4)) + 1;
+	let related: string | undefined;
 	for (const candidate of known) {
 		const distance = editDistance(name, candidate);
 		if (distance < bestDistance) {
 			best = candidate;
 			bestDistance = distance;
 		}
+		if (
+			(extendsByWords(name, candidate) || extendsByWords(candidate, name)) &&
+			candidate.length > (related?.length ?? 0)
+		) {
+			related = candidate;
+		}
 	}
-	return best === undefined ? "" : ` Did you mean ${format(best)}?`;
+	const suggestion = best ?? related;
+	return suggestion === undefined ? "" : ` Did you mean ${format(suggestion)}?`;
 }
 
 function isShellFence(fence: string | undefined): boolean {
@@ -282,7 +315,11 @@ const ASSIGNMENTS = /^(?:[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|\S*)\s+)*/;
 
 /** Text of `atomic …` commands on a line: a shell line in a fence, or inline code that starts with `atomic `. */
 function atomicCommands(line: Line): string[] {
-	const command = (text: string) => text.trim().replace(/^\$\s+/, "").replace(ASSIGNMENTS, "");
+	const command = (text: string) =>
+		text
+			.trim()
+			.replace(/^\$\s+/, "")
+			.replace(ASSIGNMENTS, "");
 	if (line.fence !== undefined) {
 		if (!isShellFence(line.fence)) return [];
 		const text = command(line.text);
@@ -309,9 +346,14 @@ interface Context {
 	readonly facts: CodeFacts;
 	readonly exempt: Exempt;
 	readonly findings: Finding[];
+	/** Findings already reported, so a mistake repeated on one line is reported once. */
+	readonly reported: Set<string>;
 }
 
 function report(context: Context, file: string, line: number, check: string, message: string): void {
+	const key = [file, line, check, message].join("\u0000");
+	if (context.reported.has(key)) return;
+	context.reported.add(key);
 	context.findings.push({ file, line, check, message });
 }
 
@@ -545,7 +587,10 @@ function checkEnvVars(context: Context, doc: DocFile, line: Line): void {
 		// Only contributor guides may name a variable that only the tests read; a user guide can't rely on one.
 		const forContributors = !doc.path.startsWith(`${DOCS_DIR}/`);
 		const known =
-			facts.envReads.has(name) || facts.envNames.has(name) || (forContributors && facts.testEnvVars.has(name));
+			facts.envReads.has(name) ||
+			facts.envNames.has(name) ||
+			facts.exportedConstants.has(name) ||
+			(forContributors && facts.testEnvVars.has(name));
 		const alias = name.startsWith("PI_") && facts.legacyAliased.has(`ATOMIC_${name.slice(3)}`);
 		if (known || alias || exempt.covers("env", name)) continue;
 		report(
@@ -565,10 +610,13 @@ function checkRpc(context: Context, doc: DocFile, lines: readonly Line[]): void 
 	const documented = new Map<string, number>();
 	const internal = new Set<string>();
 	let inCommands = false;
+	let commandsLine = 1;
 	for (const line of lines) {
 		if (line.fence !== undefined) continue;
-		if (line.text.startsWith("## ")) inCommands = line.text.trim() === "## Commands";
-		else if (inCommands) {
+		if (line.text.startsWith("## ")) {
+			inCommands = line.text.trim() === "## Commands";
+			if (inCommands) commandsLine = line.number;
+		} else if (inCommands) {
 			// A command reference heading is one lowercase word, such as `#### prompt` or `##### get_state`.
 			const heading = /^#{4,5} `?([a-z][a-z_]*)`?\s*$/.exec(line.text);
 			if (heading) documented.set(heading[1]!, line.number);
@@ -591,12 +639,13 @@ function checkRpc(context: Context, doc: DocFile, lines: readonly Line[]): void 
 	for (const name of facts.rpcCommands) {
 		const prefixed = [...internal].some((prefix) => prefix.endsWith("_") && name.startsWith(prefix));
 		if (documented.has(name) || internal.has(name) || prefixed) continue;
+		const defined = facts.definedAt.get(`rpc:${name}`) ?? { file: doc.path, line: commandsLine };
 		report(
 			context,
-			doc.path,
-			1,
+			defined.file,
+			defined.line,
 			"rpc",
-			`RPC command \`${name}\` has no heading under "## Commands" and isn't in the internal-commands note.`,
+			`\`${name}\` is an RPC command ${doc.path} doesn't document. Add a \`#### ${name}\` heading under "## Commands" there, or name it in the note that lists internal commands.`,
 		);
 	}
 }
@@ -640,7 +689,14 @@ function checkEvents(context: Context, doc: DocFile, lines: readonly Line[]): vo
 	}
 	for (const name of facts.extensionEvents) {
 		if (!doc.text.includes(`\`${name}\``) && !new RegExp(`^#+ .*\\b${escapeRegExp(name)}\\b`, "m").test(doc.text)) {
-			report(context, doc.path, 1, "event", `Extension event \`${name}\` is not documented here.`);
+			const defined = facts.definedAt.get(`event:${name}`) ?? { file: doc.path, line: 1 };
+			report(
+				context,
+				defined.file,
+				defined.line,
+				"event",
+				`Extension event \`${name}\` is not documented on ${doc.path}. Add a heading or a mention for it there.`,
+			);
 		}
 	}
 }
@@ -675,7 +731,10 @@ function checkScriptsAndPaths(context: Context, doc: DocFile, line: Line): void 
 		const text = line.fence === undefined ? codeSpans(line.text).join("\n") : line.text;
 		for (const match of text.matchAll(/npm run ([a-z][\w:.-]*\w)(?:\s+--workspace[= ]([@\w/.-]*\w))?/g)) {
 			const [, script, workspace] = match as unknown as [string, string, string | undefined];
-			const named = workspace === undefined ? undefined : (facts.packageDirs.get(workspace.replace(/^\.\//, "")) ?? workspace);
+			// On the docs site, `npm run X` is usually the reader's own project; it is this repo's only with a workspace.
+			if (workspace === undefined && doc.path.startsWith(`${DOCS_DIR}/`)) continue;
+			const named =
+				workspace === undefined ? undefined : (facts.packageDirs.get(workspace.replace(/^\.\//, "")) ?? workspace);
 			const names = named !== undefined ? [named] : [facts.rootPackage, ...facts.npmScripts.keys()];
 			if (names.some((name) => facts.npmScripts.get(name)?.has(script))) continue;
 			report(
@@ -724,12 +783,28 @@ function checkSettingsCoverage(context: Context, docs: readonly DocFile[]): void
 		const leaf = key.slice(key.lastIndexOf(".") + 1);
 		if (parent && rows.some((row) => row.includes(`\`${parent}\``) && row.includes(`\`${leaf}\``))) continue;
 		if (context.exempt.covers("undocumentedSettings", key)) continue;
+		const fix = "or add it with the reason to docs-facts-exceptions.json (undocumentedSettings).";
+		// The parent's own row is the one whose first cell names it.
+		const parentRow = parent
+			? rows.findIndex((row) => row.trimStart().startsWith("|") && tableCells(row)[0]!.includes(`\`${parent}\``))
+			: -1;
+		if (parentRow >= 0) {
+			report(
+				context,
+				page.path,
+				parentRow + 1,
+				"setting coverage",
+				`\`${key}\` is a settings key this page doesn't name. Name \`${leaf}\` in the \`${parent}\` row, ${fix}`,
+			);
+			continue;
+		}
+		const defined = context.facts.definedAt.get(`setting:${key}`) ?? { file: page.path, line: 1 };
 		report(
 			context,
-			page.path,
-			1,
+			defined.file,
+			defined.line,
 			"setting coverage",
-			`Setting \`${key}\` is in the schema but not on this page. Document it, or add it with the reason to docs-facts-exceptions.json (undocumentedSettings).`,
+			`\`${key}\` is a settings key settings.md doesn't name. Add a row for it to ${page.path}, ${fix}`,
 		);
 	}
 }
@@ -742,12 +817,13 @@ function checkEnvCoverage(context: Context, docs: readonly DocFile[]): void {
 		if (named.has(name) || name.includes("_TEST_")) continue;
 		if (name.startsWith("PI_") && context.facts.envReads.has(`ATOMIC_${name.slice(3)}`)) continue;
 		if (context.exempt.covers("internalEnv", name)) continue;
+		const colon = where.lastIndexOf(":");
 		report(
 			context,
-			`${DOCS_DIR}/environment-variables.md`,
-			1,
+			where.slice(0, colon),
+			Number(where.slice(colon + 1)),
 			"env coverage",
-			`\`${name}\` is read at ${where} but named in no doc. Document it, or add it to docs-facts-exceptions.json (internalEnv) with the reason users don't set it.`,
+			`\`${name}\` is read here, but no doc names it. Name it in ${DOCS_DIR}/environment-variables.md, or add it with the reason users don't set it to docs-facts-exceptions.json (internalEnv).`,
 		);
 	}
 }
@@ -772,7 +848,13 @@ function checkExceptions(context: Context, exceptions: Exceptions, exceptionsTex
 		for (const [name, reason] of Object.entries(entries)) {
 			const at = lineOf(`"${name}"`);
 			if (typeof reason !== "string" || reason.trim() === "") {
-				report(context, EXCEPTIONS_FILE, at, "exception", `The ${category} exception for \`${name}\` needs a reason.`);
+				report(
+					context,
+					EXCEPTIONS_FILE,
+					at,
+					"exception",
+					`The ${category} exception for \`${name}\` needs a reason.`,
+				);
 			}
 			if (!context.exempt.used.has(`${category}\u0000${name}`)) {
 				report(
@@ -794,7 +876,7 @@ export function checkDocs(
 	exceptions: Exceptions = {},
 	exceptionsText = "",
 ): Finding[] {
-	const context: Context = { facts, exempt: new Exempt(exceptions), findings: [] };
+	const context: Context = { facts, exempt: new Exempt(exceptions), findings: [], reported: new Set() };
 	checkAnchors(context, docs);
 	checkSettingsCoverage(context, docs);
 	checkEnvCoverage(context, docs);
@@ -813,6 +895,15 @@ export function checkDocs(
 	}
 	checkExceptions(context, exceptions, exceptionsText);
 	return context.findings;
+}
+
+/** One line for a finding: `file:line: [check] message`, or a GitHub Actions error annotation on that line. */
+export function formatFinding(finding: Finding, options: { github?: boolean } = {}): string {
+	const text = `${finding.file}:${finding.line}: [${finding.check}] ${finding.message}`;
+	if (!options.github) return text;
+	const data = (value: string) => value.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+	const property = (value: string) => data(value).replace(/:/g, "%3A").replace(/,/g, "%2C");
+	return `::error file=${property(finding.file)},line=${finding.line},title=${property(`Docs facts (${finding.check})`)}::${data(text)}`;
 }
 
 // ---------------------------------------------------------------- reading the repository
@@ -848,7 +939,12 @@ function walk(root: string, dir: string, accept: (file: string) => boolean, skip
 export function loadDocs(repoRoot: string): DocFile[] {
 	const read = (file: string): DocFile => ({ path: file, text: readFileSync(path.join(repoRoot, file), "utf8") });
 	const site = walk(repoRoot, DOCS_DIR, (file) => /\.mdx?$/.test(file) && !file.endsWith("changelog.mdx"));
-	const readmes = walk(repoRoot, "packages", (file) => file.endsWith("/README.md"), new Set([...SKIPPED_DIRS, "docs"]));
+	const readmes = walk(
+		repoRoot,
+		"packages",
+		(file) => file.endsWith("/README.md"),
+		new Set([...SKIPPED_DIRS, "docs"]),
+	);
 	const guides = ["README.md", "CONTRIBUTING.md", "DEV_SETUP.md", "SECURITY.md"].filter((file) =>
 		existsSync(path.join(repoRoot, file)),
 	);
@@ -859,6 +955,59 @@ export function loadDocs(repoRoot: string): DocFile[] {
 function stripComment(line: string): string {
 	const trimmed = line.trimStart();
 	return trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("/*") ? "" : line;
+}
+
+/**
+ * Splits a rustfmt-formatted Rust file into its shipped lines and the lines of items under `#[cfg(test)]` or
+ * `#[cfg(all(test, …))]`, blanking the other part's lines so line numbers stay. A block item ends at the first line
+ * that is its own indentation followed by `}`.
+ */
+function splitRustTests(content: string): { shipped: string; tests: string } {
+	const lines = content.split("\n");
+	const test = new Set<number>();
+	for (let index = 0; index < lines.length; index++) {
+		const cfg = /^\s*#\[cfg\((.*)\)\]\s*$/.exec(lines[index]!)?.[1];
+		if (cfg === undefined || !(cfg === "test" || (cfg.startsWith("all(") && /(?<!not\()\btest\b/.test(cfg))))
+			continue;
+		let item = index + 1;
+		while (item < lines.length && /^\s*(?:#\[|\/\/)/.test(lines[item]!)) item++;
+		const indent = /^\s*/.exec(lines[item] ?? "")![0];
+		let end = item;
+		if (/\{\s*$/.test(lines[item] ?? "")) {
+			while (end < lines.length - 1 && lines[end] !== `${indent}}`) end++;
+		} else {
+			while (end < lines.length - 1 && !/[;}]\s*$/.test(lines[end]!)) end++;
+		}
+		for (let line = index; line <= end; line++) test.add(line);
+		index = end;
+	}
+	return {
+		shipped: lines.map((line, index) => (test.has(index) ? "" : line)).join("\n"),
+		tests: lines.map((line, index) => (test.has(index) ? line : "")).join("\n"),
+	};
+}
+
+/** The line of each settings key in the generated, two-space-indented settings schema, such as `retry.maxRetries`. */
+function schemaKeyLines(schemaText: string): Map<string, number> {
+	const lines = new Map<string, number>();
+	const stack: { key: string; indent: number }[] = [];
+	schemaText.split("\n").forEach((text, index) => {
+		const match = /^(\s*)"([^"]+)":/.exec(text);
+		if (!match) return;
+		const indent = match[1]!.length;
+		while (stack.length > 0 && stack.at(-1)!.indent >= indent) stack.pop();
+		stack.push({ key: match[2]!, indent });
+		// A settings key is a key under "properties", in a chain of "properties" from the root.
+		if (stack[0]!.key !== "properties" || stack.at(-2)?.key !== "properties") return;
+		const name = stack.filter((_, at) => at > 0 && stack[at - 1]!.key === "properties").map((entry) => entry.key);
+		if (!lines.has(name.join("."))) lines.set(name.join("."), index + 1);
+	});
+	return lines;
+}
+
+/** The 1-based line of a character offset in a text. */
+function lineAt(text: string, offset: number): number {
+	return text.slice(0, offset).split("\n").length;
 }
 
 function flatten(value: unknown, prefix: string, out: Map<string, unknown>): void {
@@ -908,7 +1057,11 @@ function settingsFacts(schemaText: string): Map<string, SettingFact> {
 			if (variant.properties) {
 				hasChildren = true;
 				for (const [key, child] of Object.entries(variant.properties)) visit(child, name ? `${name}.${key}` : key);
-			} else if (variant.type === "object" || variant.type === "array" || variant.additionalProperties !== undefined) {
+			} else if (
+				variant.type === "object" ||
+				variant.type === "array" ||
+				variant.additionalProperties !== undefined
+			) {
 				open = true;
 			}
 		}
@@ -939,7 +1092,10 @@ function parserFlags(line: string): string[] {
 		// A comparison, a switch case, a lookup, or a map of flags; not a list of arguments for another program.
 		if (/(?:===|!==|\bcase|startsWith\(|endsWith\(|\.has\(|includes\(|indexOf\(|\bget\(|\[)\s*$/.test(before)) {
 			flags.push(match[1]!);
-		} else if (/^\s*["'`]--/.test(line.slice(match.index)) && /^\s*:/.test(line.slice(match.index! + match[0].length))) {
+		} else if (
+			/^\s*["'`]--/.test(line.slice(match.index)) &&
+			/^\s*:/.test(line.slice(match.index! + match[0].length))
+		) {
 			flags.push(match[1]!);
 		} else if (/,\s*$/.test(before) && /\bparse\w*\(|\bflag\w*\(|\bvalue\w*\(/i.test(before)) {
 			flags.push(match[1]!);
@@ -998,7 +1154,9 @@ function scanEnv(file: string, content: string, constants: ReadonlyMap<string, s
 		for (const match of line.matchAll(/\b(?:getEnvValue|hasEnvValue|getEnvNames)\(\s*([\w$]+|["'`][^"'`]*["'`])/g)) {
 			read(resolve(match[1]!), true);
 		}
-		for (const match of line.matchAll(/\b(?:envValue\w*|nonEmptyEnv|readEnv\w*)\(\s*[\w.]+\s*,\s*([\w$]+|["'`][^"'`]*["'`])/g)) {
+		for (const match of line.matchAll(
+			/\b(?:envValue\w*|nonEmptyEnv|readEnv\w*)\(\s*[\w.]+\s*,\s*([\w$]+|["'`][^"'`]*["'`])/g,
+		)) {
 			read(resolve(match[1]!));
 		}
 		for (const match of line.matchAll(/(?:process\.env|\benv)\[\s*([A-Z][A-Z0-9_]*)\s*\](?!\s*=(?!=))/g)) {
@@ -1010,7 +1168,9 @@ function scanEnv(file: string, content: string, constants: ReadonlyMap<string, s
 		for (const match of line.matchAll(/readSubagentEnv\(\s*["'`]([A-Z0-9_]+)["'`]/g)) {
 			read(`ATOMIC_SUBAGENT_${match[1]}`, true);
 		}
-		for (const match of line.matchAll(/\$\{(?:ENV_PREFIX|APP_PREFIX|APP_NAME\.toUpperCase\(\))\}_([A-Z0-9_]*[A-Z0-9])(?![\w$])/g)) {
+		for (const match of line.matchAll(
+			/\$\{(?:ENV_PREFIX|APP_PREFIX|APP_NAME\.toUpperCase\(\))\}_([A-Z0-9_]*[A-Z0-9])(?![\w$])/g,
+		)) {
 			scan.names.add(`ATOMIC_${match[1]}`);
 		}
 	});
@@ -1031,18 +1191,34 @@ export function collectCodeFacts(repoRoot: string): CodeFacts {
 	const rust = walk(repoRoot, "crates", (file) => file.endsWith(".rs"));
 	const installers = ["install.sh", "install.ps1"].filter((file) => existsSync(path.join(repoRoot, file)));
 	const tests = [
-		...walk(repoRoot, "packages", (file) => /\.test\.[mc]?[tj]s$/.test(file), new Set(["node_modules", "dist", ".git"])),
+		...walk(
+			repoRoot,
+			"packages",
+			(file) => /\.test\.[mc]?[tj]s$/.test(file),
+			new Set(["node_modules", "dist", ".git"]),
+		),
 		...walk(repoRoot, "test", (file) => /\.[mc]?[tj]s$/.test(file), new Set(["node_modules", "dist", ".git"])),
 	];
-	const contents = new Map([...sources, ...rust, ...installers].map((file) => [file, text(file)]));
+	const rustParts = new Map(rust.map((file) => [file, splitRustTests(text(file))]));
+	const contents = new Map([
+		...[...sources, ...installers].map((file): [string, string] => [file, text(file)]),
+		...[...rustParts].map(([file, parts]): [string, string] => [file, parts.shipped]),
+	]);
 
 	// Constants that hold a variable's name, such as DEBUG_SETTING_ENV = "ATOMIC_DEBUG_SETTING".
 	const constants = new Map<string, string>();
+	const exportedConstants = new Set<string>();
 	for (const content of contents.values()) {
-		for (const match of content.matchAll(/\b(?:const|let)\s+([A-Za-z_]\w*)\s*=\s*["'`]((?:ATOMIC|PI)_[A-Z0-9_]+)["'`]/g)) {
+		for (const match of content.matchAll(/\bexport\s+const\s+((?:ATOMIC|PI)_[A-Z0-9]+(?:_[A-Z0-9]+)*)\b/g)) {
+			exportedConstants.add(match[1]!);
+		}
+		for (const match of content.matchAll(
+			/\b(?:const|let)\s+([A-Za-z_]\w*)\s*=\s*["'`]((?:ATOMIC|PI)_[A-Z0-9_]+)["'`]/g,
+		)) {
 			constants.set(match[1]!, match[2]!);
 		}
-		const template = /\b(?:const|let)\s+([A-Za-z_]\w*)\s*=\s*`\$\{(?:ENV_PREFIX|APP_PREFIX|APP_NAME\.toUpperCase\(\))\}_([A-Z0-9_]*[A-Z0-9])`/g;
+		const template =
+			/\b(?:const|let)\s+([A-Za-z_]\w*)\s*=\s*`\$\{(?:ENV_PREFIX|APP_PREFIX|APP_NAME\.toUpperCase\(\))\}_([A-Z0-9_]*[A-Z0-9])`/g;
 		for (const match of content.matchAll(template)) constants.set(match[1]!, `ATOMIC_${match[2]}`);
 	}
 
@@ -1068,9 +1244,13 @@ export function collectCodeFacts(repoRoot: string): CodeFacts {
 		}
 	}
 	const testEnvVars = new Set<string>();
-	for (const file of tests) {
+	const testContents = [
+		...tests.map((file): [string, string] => [file, text(file)]),
+		...[...rustParts].map(([file, parts]): [string, string] => [file, parts.tests]),
+	];
+	for (const [file, content] of testContents) {
 		const scan: EnvScan = { reads: new Map(), names: new Set(), aliased: new Set() };
-		scanEnv(file, text(file), constants, scan);
+		scanEnv(file, content, constants, scan);
 		for (const name of [...scan.reads.keys(), ...scan.names]) testEnvVars.add(name);
 	}
 
@@ -1107,7 +1287,10 @@ export function collectCodeFacts(repoRoot: string): CodeFacts {
 			for (const match of part.matchAll(/"(--[a-z-]+)"/g)) flags.add(match[1]!);
 			snapshotFlags.set(name, flags);
 		};
-		if (block[1] !== "base") return add(block[1]!, body);
+		if (block[1] !== "base") {
+			add(block[1]!, body);
+			return;
+		}
 		const actions = [...body.matchAll(/if \(action === "[a-z]+"(?: \|\| action === "[a-z]+")*\)/g)];
 		actions.forEach((action, at) => {
 			const part = body.slice(action.index, actions[at + 1]?.index ?? body.length);
@@ -1115,10 +1298,11 @@ export function collectCodeFacts(repoRoot: string): CodeFacts {
 		});
 	});
 
+	const definedAt = new Map<string, Location>();
 	// The RpcCommand union and the unions it names, such as AgentViewRpcCommand.
-	const rpcSources = walk(repoRoot, "packages/coding-agent/src/modes/rpc", (file) => file.endsWith(".ts"))
-		.map(text)
-		.join("\n");
+	const rpcFiles = walk(repoRoot, "packages/coding-agent/src/modes/rpc", (file) => file.endsWith(".ts")).map(
+		(file): [string, string] => [file, text(file)],
+	);
 	const rpcCommands = new Set<string>();
 	const pending = ["RpcCommand"];
 	const seen = new Set<string>();
@@ -1127,19 +1311,36 @@ export function collectCodeFacts(repoRoot: string): CodeFacts {
 		if (seen.has(name)) continue;
 		seen.add(name);
 		const union = new RegExp(`^export type ${escapeRegExp(name)} =([\\s\\S]*?)\\n(?=[^\\t |\\n])`, "m");
-		const body = union.exec(rpcSources)?.[1] ?? "";
-		for (const match of body.matchAll(/type: "([a-z_]+)"/g)) rpcCommands.add(match[1]!);
-		for (const match of body.matchAll(/^\s*\|\s*([A-Z]\w*Command)\s*$/gm)) pending.push(match[1]!);
+		for (const [file, content] of rpcFiles) {
+			const found = union.exec(content);
+			if (!found) continue;
+			const start = found.index + found[0].length - found[1]!.length;
+			for (const match of found[1]!.matchAll(/type: "([a-z_]+)"/g)) {
+				rpcCommands.add(match[1]!);
+				if (!definedAt.has(`rpc:${match[1]}`)) {
+					definedAt.set(`rpc:${match[1]}`, { file, line: lineAt(content, start + match.index!) });
+				}
+			}
+			for (const match of found[1]!.matchAll(/^\s*\|\s*([A-Z]\w*Command)\s*$/gm)) pending.push(match[1]!);
+			break;
+		}
 	}
 
 	for (const match of text("packages/tui/src/builtin-command-names.ts").matchAll(/"([a-z][a-z-]*)"/g)) {
 		slashCommands.add(match[1]!);
 	}
-	const extensionEvents = new Set(
-		[...text("packages/coding-agent/src/core/extensions/api-types.ts").matchAll(/event: "([a-z_]+)"/g)].map(
-			(match) => match[1]!,
-		),
-	);
+	const apiTypes = "packages/coding-agent/src/core/extensions/api-types.ts";
+	const apiTypesText = text(apiTypes);
+	const extensionEvents = new Set<string>();
+	for (const match of apiTypesText.matchAll(/event: "([a-z_]+)"/g)) {
+		extensionEvents.add(match[1]!);
+		if (!definedAt.has(`event:${match[1]}`)) {
+			definedAt.set(`event:${match[1]}`, { file: apiTypes, line: lineAt(apiTypesText, match.index!) });
+		}
+	}
+	const schemaFile = "packages/coding-agent/schemas/settings.schema.json";
+	const schemaText = text(schemaFile);
+	for (const [key, line] of schemaKeyLines(schemaText)) definedAt.set(`setting:${key}`, { file: schemaFile, line });
 	const keybindingIds = new Set(
 		[
 			...text("packages/tui/src/keybindings.ts").matchAll(/"((?:tui|app)\.[\w.]+)":\s*\{/g),
@@ -1149,7 +1350,10 @@ export function collectCodeFacts(repoRoot: string): CodeFacts {
 
 	const npmScripts = new Map<string, Set<string>>();
 	const packageDirs = new Map<string, string>();
-	const manifests = ["package.json", ...walk(repoRoot, "packages", (file) => /^packages\/[^/]+\/package\.json$/.test(file))];
+	const manifests = [
+		"package.json",
+		...walk(repoRoot, "packages", (file) => /^packages\/[^/]+\/package\.json$/.test(file)),
+	];
 	let rootPackage = "";
 	for (const file of manifests) {
 		const manifest = JSON.parse(text(file)) as { name?: string; scripts?: Record<string, string> };
@@ -1160,7 +1364,7 @@ export function collectCodeFacts(repoRoot: string): CodeFacts {
 	}
 
 	return {
-		settings: settingsFacts(text("packages/coding-agent/schemas/settings.schema.json") || "{}"),
+		settings: settingsFacts(schemaText || "{}"),
 		cliFlags,
 		subcommands,
 		subcommandActions,
@@ -1171,6 +1375,8 @@ export function collectCodeFacts(repoRoot: string): CodeFacts {
 		envNames: env.names,
 		testEnvVars,
 		legacyAliased: env.aliased,
+		exportedConstants,
+		definedAt,
 		rpcCommands,
 		slashCommands,
 		extensionEvents,
@@ -1187,14 +1393,21 @@ function main(): void {
 	const repoRoot = path.resolve(here, "../../..");
 	const exceptionsText = readFileSync(path.join(repoRoot, EXCEPTIONS_FILE), "utf8");
 	const docs = loadDocs(repoRoot);
-	const findings = checkDocs(collectCodeFacts(repoRoot), docs, JSON.parse(exceptionsText) as Exceptions, exceptionsText);
+	const findings = checkDocs(
+		collectCodeFacts(repoRoot),
+		docs,
+		JSON.parse(exceptionsText) as Exceptions,
+		exceptionsText,
+	);
 	if (findings.length === 0) {
 		console.log(`Docs facts check passed (${docs.length} files).`);
 		return;
 	}
-	for (const finding of findings) console.error(`${finding.file}:${finding.line}: [${finding.check}] ${finding.message}`);
+	const github = process.env.GITHUB_ACTIONS === "true";
+	// GitHub Actions reads annotations from standard output.
+	for (const finding of findings) (github ? console.log : console.error)(formatFinding(finding, { github }));
 	console.error(
-		`\nDocs facts check found ${findings.length} problem(s). Fix the doc, or the code it describes. If the code can't show a name (for example, a variable name a reader chooses), add it with the reason to ${EXCEPTIONS_FILE}.`,
+		`\nDocs facts check found ${findings.length} problem(s). Fix the doc, or the code it describes. If the code can't show a name (for example, a variable name a reader chooses), add it with the reason to ${EXCEPTIONS_FILE}. See "Check docs against the code" in CONTRIBUTING.md.`,
 	);
 	process.exitCode = 1;
 }

@@ -11,6 +11,7 @@ import {
 	type DocFile,
 	type Exceptions,
 	type Finding,
+	formatFinding,
 	headingSlug,
 	type SettingFact,
 	shellWords,
@@ -31,6 +32,8 @@ function facts(overrides: Partial<CodeFacts> = {}): CodeFacts {
 		envNames: new Set(),
 		testEnvVars: new Set(),
 		legacyAliased: new Set(),
+		exportedConstants: new Set(),
+		definedAt: new Map(),
 		rpcCommands: new Set(),
 		slashCommands: new Set(),
 		extensionEvents: new Set(),
@@ -49,6 +52,10 @@ function setting(defaultValue: unknown, values: string[] = [], extra: Partial<Se
 
 function only(findings: readonly Finding[], kind: string): string[] {
 	return findings.filter((finding) => finding.check === kind).map((finding) => `${finding.line}: ${finding.message}`);
+}
+
+function at(findings: readonly Finding[], kind: string): string[] {
+	return findings.filter((finding) => finding.check === kind).map((finding) => `${finding.file}:${finding.line}`);
 }
 
 describe("docs facts check", () => {
@@ -145,19 +152,29 @@ describe("docs facts check", () => {
 			assert.deepEqual(only(checkDocs(codeFacts, [doc]), "setting"), []);
 		});
 
-		it("requires every schema key on settings.md, counting keys a parent row names", () => {
+		it("requires every schema key on settings.md, counting keys a parent row names, and points at the parent row or the schema", () => {
 			const coverage = facts({
 				settings: new Map([
 					["s3", setting(undefined, [], { hasChildren: true })],
 					["s3.region", setting(undefined)],
 					["s3.endpoint", setting(undefined)],
+					["retention", setting(7)],
 				]),
+				definedAt: new Map([["setting:retention", { file: "schemas/settings.schema.json", line: 40 }]]),
 			});
-			const doc: DocFile = { path: `${DOCS}/settings.md`, text: "| `s3` | object | None | Options: `region`. |\n" };
-			assert.deepEqual(
-				only(checkDocs(coverage, [doc]), "setting coverage").map((line) => line.split(" is in")[0]),
-				["1: Setting `s3.endpoint`"],
-			);
+			const doc: DocFile = {
+				path: `${DOCS}/settings.md`,
+				text: "# Settings\n\n| `proxy` | string | None | Also used by `s3` |\n| `s3` | object | None | Options: `region`. |\n",
+			};
+			const findings = checkDocs(coverage, [doc]);
+			assert.deepEqual(only(findings, "setting coverage"), [
+				"4: `s3.endpoint` is a settings key this page doesn't name. Name `endpoint` in the `s3` row, or add it with the reason to docs-facts-exceptions.json (undocumentedSettings).",
+				"40: `retention` is a settings key settings.md doesn't name. Add a row for it to packages/coding-agent/docs/settings.md, or add it with the reason to docs-facts-exceptions.json (undocumentedSettings).",
+			]);
+			assert.deepEqual(at(findings, "setting coverage"), [
+				`${DOCS}/settings.md:4`,
+				"schemas/settings.schema.json:40",
+			]);
 		});
 	});
 
@@ -194,6 +211,27 @@ describe("docs facts check", () => {
 			assert.deepEqual(only(findings, "flag"), [
 				"1: `--verbose` is not parsed by any atomic command.",
 				"1: `atomic snapshots save` doesn't accept `--force`.",
+			]);
+		});
+
+		it("reports a mistake repeated on one line once", () => {
+			const doc: DocFile = {
+				path: `${DOCS}/storage.md`,
+				text: "Run `atomic storage status --verbos` or `atomic storage status --json --verbos`.\n",
+			};
+			assert.deepEqual(only(checkDocs(codeFacts, [doc]), "flag"), [
+				"1: `--verbos` is not parsed by any atomic command.",
+			]);
+		});
+
+		it("suggests a known name that the unknown one shortens or extends when none is a few edits away", () => {
+			const doc: DocFile = {
+				path: `${DOCS}/storage.md`,
+				text: "Run `atomic --print-all` or `atomic --wo`.\n",
+			};
+			assert.deepEqual(only(checkDocs(codeFacts, [doc]), "flag"), [
+				"1: `--print-all` is not parsed by any atomic command. Did you mean `--print`?",
+				"1: `--wo` is not parsed by any atomic command.",
 			]);
 		});
 
@@ -256,6 +294,15 @@ describe("docs facts check", () => {
 			assert.deepEqual([...only(findings, "env"), ...only(findings, "stale exception")], []);
 		});
 
+		it("accepts an exported constant whose name looks like a variable", () => {
+			const doc: DocFile = {
+				path: `${DOCS}/libraries/ai.md`,
+				text: "The root entry exports `PI_AI_VERSION` and `ATOMIC_ATTRIBUTION`.\n",
+			};
+			const constants = facts({ exportedConstants: new Set(["PI_AI_VERSION", "ATOMIC_ATTRIBUTION"]) });
+			assert.deepEqual(only(checkDocs(constants, [doc]), "env"), []);
+		});
+
 		it("reports a variable the source never names, a PI_ name it doesn't read, and a test-only name in a user guide", () => {
 			const doc: DocFile = {
 				path: `${DOCS}/environment-variables.md`,
@@ -268,7 +315,7 @@ describe("docs facts check", () => {
 			]);
 		});
 
-		it("requires every read variable, by exact name, in some doc unless it's an internal exception", () => {
+		it("requires every read variable, by exact name, in some doc unless it's an internal exception, and points at the read", () => {
 			const coverage = facts({
 				envReads: new Map([
 					["ATOMIC_EXAMPLE", "src/a.ts:3"],
@@ -279,8 +326,9 @@ describe("docs facts check", () => {
 			const doc: DocFile = { path: `${DOCS}/environment-variables.md`, text: "`ATOMIC_EXAMPLE_MODE`\n" };
 			const findings = checkDocs(coverage, [doc], { internalEnv: { ATOMIC_CHILD: "Internal, not for users." } });
 			assert.deepEqual(only(findings, "env coverage"), [
-				"1: `ATOMIC_EXAMPLE` is read at src/a.ts:3 but named in no doc. Document it, or add it to docs-facts-exceptions.json (internalEnv) with the reason users don't set it.",
+				"3: `ATOMIC_EXAMPLE` is read here, but no doc names it. Name it in packages/coding-agent/docs/environment-variables.md, or add it with the reason users don't set it to docs-facts-exceptions.json (internalEnv).",
 			]);
+			assert.deepEqual(at(findings, "env coverage"), ["src/a.ts:3"]);
 		});
 	});
 
@@ -295,16 +343,29 @@ describe("docs facts check", () => {
 			assert.deepEqual(only(checkDocs(codeFacts, [doc]), "rpc"), []);
 		});
 
-		it("reports a one-word heading typo and a union member with no heading or note", () => {
+		it("reports a one-word heading typo, and a union member with no heading or note where the code defines it", () => {
 			const doc: DocFile = {
 				path: `${DOCS}/rpc/protocol.md`,
-				text: "## Commands\n\n#### prmpt\n\n#### get_state\n",
+				text: "# RPC\n\n## Commands\n\n#### prmpt\n\n#### get_state\n",
 			};
-			assert.deepEqual(only(checkDocs(codeFacts, [doc]), "rpc"), [
-				"3: `prmpt` is not in the RpcCommand union (rpc-types.ts). Did you mean `prompt`?",
-				'1: RPC command `prompt` has no heading under "## Commands" and isn\'t in the internal-commands note.',
-				'1: RPC command `agent_view_open` has no heading under "## Commands" and isn\'t in the internal-commands note.',
-				'1: RPC command `set_viewed_agent` has no heading under "## Commands" and isn\'t in the internal-commands note.',
+			const defined = facts({
+				rpcCommands: codeFacts.rpcCommands,
+				definedAt: new Map([["rpc:prompt", { file: "src/rpc-types.ts", line: 12 }]]),
+			});
+			const findings = checkDocs(defined, [doc]);
+			const missing = (name: string) =>
+				`\`${name}\` is an RPC command ${DOCS}/rpc/protocol.md doesn't document. Add a \`#### ${name}\` heading under "## Commands" there, or name it in the note that lists internal commands.`;
+			assert.deepEqual(only(findings, "rpc"), [
+				"5: `prmpt` is not in the RpcCommand union (rpc-types.ts). Did you mean `prompt`?",
+				`12: ${missing("prompt")}`,
+				`3: ${missing("agent_view_open")}`,
+				`3: ${missing("set_viewed_agent")}`,
+			]);
+			assert.deepEqual(at(findings, "rpc"), [
+				`${DOCS}/rpc/protocol.md:5`,
+				"src/rpc-types.ts:12",
+				`${DOCS}/rpc/protocol.md:3`,
+				`${DOCS}/rpc/protocol.md:3`,
 			]);
 		});
 	});
@@ -323,18 +384,23 @@ describe("docs facts check", () => {
 			]);
 		});
 
-		it("checks event headings both ways", () => {
+		it("checks event headings both ways, pointing a missing event at its definition", () => {
 			const doc: DocFile = {
 				path: `${DOCS}/extensions/events.md`,
 				text: "### session_start\n\n### session_begin\n",
 			};
-			assert.deepEqual(
-				only(checkDocs(facts({ extensionEvents: new Set(["session_start", "tool_call"]) }), [doc]), "event"),
-				[
-					"3: `session_begin` is not an ExtensionAPI.on event.",
-					"1: Extension event `tool_call` is not documented here.",
-				],
+			const findings = checkDocs(
+				facts({
+					extensionEvents: new Set(["session_start", "tool_call"]),
+					definedAt: new Map([["event:tool_call", { file: "src/api-types.ts", line: 7 }]]),
+				}),
+				[doc],
 			);
+			assert.deepEqual(only(findings, "event"), [
+				"3: `session_begin` is not an ExtensionAPI.on event.",
+				`7: Extension event \`tool_call\` is not documented on ${DOCS}/extensions/events.md. Add a heading or a mention for it there.`,
+			]);
+			assert.deepEqual(at(findings, "event"), [`${DOCS}/extensions/events.md:3`, "src/api-types.ts:7"]);
 		});
 
 		it("reports an unknown keybinding ID", () => {
@@ -378,6 +444,39 @@ describe("docs facts check", () => {
 			assert.deepEqual(only(findings, "path"), ["1: `SETUP.md` doesn't exist in the repository."]);
 			const guide: DocFile = { path: `${DOCS}/packages.md`, text: "Create `packages/review-kit`.\n" };
 			assert.deepEqual(only(checkDocs(codeFacts, [guide]), "path"), []);
+		});
+
+		it("checks npm scripts on docs site pages only when they name a workspace of this repository", () => {
+			const doc: DocFile = {
+				path: `${DOCS}/getting-started/project-instructions.md`,
+				text: "Run `npm run lint` in your project.\n\nContributors run `npm run lint --workspace=@scope/agent`.\n",
+			};
+			assert.deepEqual(only(checkDocs(codeFacts, [doc]), "npm script"), [
+				"3: `npm run lint` names no script in @scope/agent.",
+			]);
+		});
+	});
+
+	describe("output", () => {
+		const finding: Finding = {
+			file: `${DOCS}/settings.md`,
+			line: 61,
+			check: "setting coverage",
+			message: "`thinkingBudgets.low` is a settings key, 50% documented.\nNext line.",
+		};
+
+		it("prints one line with the file, line, check and message", () => {
+			assert.equal(
+				formatFinding(finding),
+				`${DOCS}/settings.md:61: [setting coverage] \`thinkingBudgets.low\` is a settings key, 50% documented.\nNext line.`,
+			);
+		});
+
+		it("prints a GitHub Actions error annotation on the line in CI", () => {
+			assert.equal(
+				formatFinding(finding, { github: true }),
+				`::error file=${DOCS}/settings.md,line=61,title=Docs facts (setting coverage)::${DOCS}/settings.md:61: [setting coverage] \`thinkingBudgets.low\` is a settings key, 50%25 documented.%0ANext line.`,
+			);
 		});
 	});
 
@@ -425,7 +524,17 @@ describe("docs facts check on a small repository", () => {
 		);
 		write(
 			"packages/coding-agent/schemas/settings.schema.json",
-			JSON.stringify({ type: "object", properties: { fixtureFlag: { type: "boolean", default: false } } }),
+			JSON.stringify(
+				{
+					type: "object",
+					properties: {
+						fixtureFlag: { type: "boolean", default: false },
+						fixtureGroup: { type: "object", properties: { inner: { type: "number" } } },
+					},
+				},
+				null,
+				2,
+			),
 		);
 		write(
 			"packages/coding-agent/src/main.ts",
@@ -463,6 +572,37 @@ describe("docs facts check on a small repository", () => {
 				'const CRASH_ENV = "ATOMIC_FIXTURE_CRASH";',
 				"const crash = process.env[CRASH_ENV];",
 				'process.env.ATOMIC_FIXTURE_MARKER = "1";',
+				'export const PI_FIXTURE_VERSION = "1.0.0";',
+			].join("\n"),
+		);
+		write(
+			"packages/coding-agent/src/core/extensions/api-types.ts",
+			'export interface ExtensionAPI {\n\ton(event: "tool_call", handler: () => void): void;\n}\n',
+		);
+		write(
+			"crates/fixture/src/lib.rs",
+			[
+				"pub fn root() -> Option<String> {",
+				'\tstd::env::var("ATOMIC_FIXTURE_ROOT").ok()',
+				"}",
+				"",
+				"#[cfg(test)]",
+				"mod tests {",
+				"\t#[test]",
+				"\tfn reads_the_xfs_mount() {",
+				'\t\tlet _ = std::env::var("ATOMIC_FIXTURE_XFS_DIR");',
+				"\t}",
+				"}",
+				"",
+				"#[cfg(all(test, unix))]",
+				"fn unix_helper() {",
+				'\tlet _ = std::env::var("ATOMIC_FIXTURE_UNIX_DIR");',
+				"}",
+				"",
+				"#[cfg(not(test))]",
+				"fn shipped_helper() {",
+				'\tlet _ = std::env::var("ATOMIC_FIXTURE_SHIPPED");',
+				"}",
 			].join("\n"),
 		);
 		write("install.ps1", '[Environment]::SetEnvironmentVariable("ATOMIC_FIXTURE_REFRESH", $null, "User")\n');
@@ -483,12 +623,47 @@ describe("docs facts check on a small repository", () => {
 		assert.ok(real.cliFlags.has("--model") && real.cliFlags.has("--print"), "parser and help flags");
 		assert.ok(!real.cliFlags.has("--git-common-dir"), "a Git argument is not an atomic flag");
 		assert.deepEqual([...real.snapshotFlags.keys()].sort(), ["base verify", "collect"]);
-		assert.deepEqual([...real.envReads.keys()].sort(), ["ATOMIC_FIXTURE_CRASH", "ATOMIC_FIXTURE_DEBUG"]);
+		assert.deepEqual([...real.envReads.keys()].sort(), [
+			"ATOMIC_FIXTURE_CRASH",
+			"ATOMIC_FIXTURE_DEBUG",
+			"ATOMIC_FIXTURE_ROOT",
+			"ATOMIC_FIXTURE_SHIPPED",
+		]);
 		assert.ok(real.envNames.has("ATOMIC_FIXTURE_MARKER"), "a variable Atomic sets is a known name");
 		assert.ok(!real.envReads.has("ATOMIC_FIXTURE_REFRESH"), "clearing a variable is not a read");
 		assert.deepEqual([...real.legacyAliased], ["ATOMIC_FIXTURE_DEBUG"]);
 		assert.deepEqual([...real.rpcCommands].sort(), ["prompt", "view_open"]);
 		assert.ok(real.sourceSubcommands.has("install"));
+	});
+
+	it("counts reads inside Rust test items as test reads, not shipped ones", () => {
+		const real = collectCodeFacts(root);
+		for (const name of ["ATOMIC_FIXTURE_XFS_DIR", "ATOMIC_FIXTURE_UNIX_DIR"]) {
+			assert.ok(!real.envReads.has(name), `${name} is read only by tests`);
+			assert.ok(real.testEnvVars.has(name), `${name} is a test variable`);
+		}
+		assert.equal(real.envReads.get("ATOMIC_FIXTURE_SHIPPED"), "crates/fixture/src/lib.rs:20");
+	});
+
+	it("knows exported constants that look like variables, and where settings, RPC commands and events are defined", () => {
+		const real = collectCodeFacts(root);
+		assert.ok(real.exportedConstants.has("PI_FIXTURE_VERSION"));
+		assert.ok(!real.envReads.has("PI_FIXTURE_VERSION") && !real.envNames.has("PI_FIXTURE_VERSION"));
+		const schema = "packages/coding-agent/schemas/settings.schema.json";
+		assert.deepEqual(real.definedAt.get("setting:fixtureGroup"), { file: schema, line: 8 });
+		assert.deepEqual(real.definedAt.get("setting:fixtureGroup.inner"), { file: schema, line: 11 });
+		assert.deepEqual(real.definedAt.get("rpc:prompt"), {
+			file: "packages/coding-agent/src/modes/rpc/rpc-types.ts",
+			line: 2,
+		});
+		assert.deepEqual(real.definedAt.get("rpc:view_open"), {
+			file: "packages/coding-agent/src/modes/rpc/view-types.ts",
+			line: 2,
+		});
+		assert.deepEqual(real.definedAt.get("event:tool_call"), {
+			file: "packages/coding-agent/src/core/extensions/api-types.ts",
+			line: 2,
+		});
 	});
 
 	it("checks docs against what it read", () => {
