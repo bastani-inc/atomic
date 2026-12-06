@@ -1,4 +1,4 @@
-import { TERMINAL_CHILD_ASK_REFUSAL } from "../recipient-purpose.js";
+import { terminalChildAskRefusal } from "../recipient-purpose.js";
 import type net from "node:net";
 import type { BrokerMessage, Message, SessionInfo } from "../types.js";
 import { normalizeGroup } from "../group.js";
@@ -43,6 +43,8 @@ export interface BrokerConnectedSession {
 	readonly registrationName?: string;
 	/** Opaque host-owned return identity; immutable after initial registration. */
 	readonly registrationReturnAddress?: string;
+  /** When it reported that it can no longer reply, by `Date.now()`. */
+  terminalAt?: number;
   /** Broker-bound supervisor relationship established by a capability. */
   supervisorId?: string;
   /** #4639: the supervisor's host session, as it registered: where its next session takes its subagents over. */
@@ -1020,7 +1022,7 @@ export function handleBrokerSend(
       return;
     }
   if (message.expectsReply === true && target.info.replyCapability === "terminal") {
-    write(socket, { type: "delivery_failed", messageId: message.id, attemptId, reason: TERMINAL_CHILD_ASK_REFUSAL });
+    write(socket, { type: "delivery_failed", messageId: message.id, attemptId, reason: terminalChildAskRefusal(target.info.name ?? target.info.id, target.terminalAt) });
     return;
   }
 	if (deliveredMatch === "match") {
@@ -1178,7 +1180,12 @@ export function handleBrokerSend(
       // A terminal presence frame can arrive while the socket write callback is pending.
       // Retain accepted-delivery authority, but never open a reply route after termination.
       if (message.expectsReply === true && recipient.info.replyCapability === "terminal") {
-        notify({ type: "delivery_failed", messageId: message.id, attemptId: senderAttemptId, reason: TERMINAL_CHILD_ASK_REFUSAL });
+        notify({
+          type: "delivery_failed",
+          messageId: message.id,
+          attemptId: senderAttemptId,
+          reason: terminalChildAskRefusal(recipient.info.name ?? recipient.info.id, recipient.terminalAt),
+        });
         return;
       }
       if (message.expectsReply === true && sessions.get(recipient.info.id) !== recipient) {

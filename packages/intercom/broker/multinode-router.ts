@@ -2,7 +2,7 @@ import { OFFLINE_SESSION_TARGET } from "./held-reply-targets.js";
 import { createHash, randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { normalizeGroup } from "../group.js";
-import { isAgentRecipient, NON_AGENT_RECIPIENT_REFUSAL, TERMINAL_CHILD_ASK_REFUSAL } from "../recipient-purpose.js";
+import { isAgentRecipient, NON_AGENT_RECIPIENT_REFUSAL, terminalChildAskRefusal } from "../recipient-purpose.js";
 import {
 	DELIVERED_MESSAGE_TTL_MS,
 	HELD_SEND_GRACE_MS,
@@ -2809,7 +2809,8 @@ export class MultiNodeRouter {
 	private async failTerminalAsks(target: BrokerConnectedSession): Promise<void> {
 		const listed = await this.state.pendingAsks.listForTarget(target.info.id);
 		if (listed.status !== "listed") return;
-		await this.failAsksTo(target.info, listed.asks, TERMINAL_CHILD_ASK_REFUSAL, "terminal", "always");
+		const reason = terminalChildAskRefusal(target.info.name ?? target.info.id, target.terminalAt);
+		await this.failAsksTo(target.info, listed.asks, reason, "terminal", "always");
 	}
 
 	/**
@@ -5481,7 +5482,7 @@ export class MultiNodeRouter {
 			return;
 		}
 		if (message.expectsReply === true && target.gates.replyCapability === "terminal") {
-			this.fail(request, TERMINAL_CHILD_ASK_REFUSAL);
+			this.fail(request, terminalChildAskRefusal(request.clientMessage.to));
 			return;
 		}
 		const senderIdentity = returnPathParty(from).identity;
@@ -6318,7 +6319,7 @@ export class MultiNodeRouter {
 	): Promise<string | undefined> {
 		if (!isAgentRecipient(recipient.info)) return NON_AGENT_RECIPIENT_REFUSAL;
 		if (frame.message.expectsReply === true && recipient.info.replyCapability === "terminal") {
-			return TERMINAL_CHILD_ASK_REFUSAL;
+			return terminalChildAskRefusal(recipient.info.name ?? recipient.info.id, recipient.terminalAt);
 		}
 		// The origin broker carried an answer on a return path it holds (its sender's message reached it there first).
 		if (frame.channel === "supervisor" || frame.returnPath === true) return undefined;

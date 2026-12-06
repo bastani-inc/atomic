@@ -169,6 +169,7 @@ export function handleBrokerPresence(
 	if (typeof name === "string") session.info.name = name;
 	if (typeof status === "string") session.info.status = status;
 	if (typeof model === "string") session.info.model = model;
+	if (capability === "terminal" && session.info.replyCapability !== "terminal") session.terminalAt = Date.now();
 	if (capability === "live" || capability === "terminal") session.info.replyCapability = capability;
 	if (capability === "terminal" && pendingQuestions) failTerminalQuestions(session, sessions, pendingQuestions, write);
 	setSessionGroups(session.info, nextGroups, legacyGroup);
