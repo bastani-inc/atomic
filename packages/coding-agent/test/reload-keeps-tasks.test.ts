@@ -283,6 +283,14 @@ test("an extension's task owner from before /reload refuses every use after it, 
 	const id = await startBackground(session);
 	assert.ok(retired);
 	const { supervisor, owner } = retired.ownerBinding;
+	const resolved = retired.resolveTask(id);
+	assert.ok(resolved.ok);
+	const kept = resolved.value;
+	const lookupTask = () =>
+		session
+			.getAgentTaskHost()
+			.taskRecords()
+			.find((task) => task.ref.taskId === id)!;
 	await session.reload();
 	const stale = /stale/;
 	await assert.rejects(
@@ -292,15 +300,20 @@ test("an extension's task owner from before /reload refuses every use after it, 
 		stale,
 	);
 	await assert.rejects(
-		supervisor.startCommandTask(
-			owner,
-			{ kind: "command", command: "true", terminal: { kind: "pipe" } },
-			"retired-shell" as OperationId,
-		),
+		async () =>
+			supervisor.startCommandTask(
+				owner,
+				{ kind: "command", command: "true", terminal: { kind: "pipe" } },
+				"retired-shell" as OperationId,
+			),
 		stale,
 	);
 	assert.throws(() => retired!.resolveTask(id), stale);
 	assert.throws(() => retired!.pauseTasks(), stale);
+	// A task capability the generation got before the reload is no use after it either.
+	await assert.rejects(async () => supervisor.cancelTask(kept, "user"), stale);
+	assert.throws(() => supervisor.taskStdin(kept), stale);
+	assert.equal(lookupTask().execution.kind, "running", "the shell runs on");
 	assert.ok(current, "the reloaded generation reached the owner");
 	assert.ok(current.resolveTask(id).ok, "the reloaded generation reaches the shell from before the reload");
 	await finish(session, id);

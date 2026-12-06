@@ -35,8 +35,15 @@ const registry = globalThis as {
 registry[TASK_RESUMERS] ??= { owners: new WeakMap(), releasedOwners: new WeakMap() };
 const { owners, releasedOwners } = registry[TASK_RESUMERS];
 
-/** Registers how the tasks of `owner` (a task supervisor) resume; returns the unregister. */
-export function bindTaskResumer(owner: object, resumer: TaskResumer): () => void {
+/** A checking view of a supervisor names the supervisor it views under this global symbol (see the agent adapter). */
+const VIEWED_SUPERVISOR = Symbol.for("atomic.task-supervisor.viewed.v1");
+function supervisorOf(owner: object): object {
+	return ((owner as Record<symbol, unknown>)[VIEWED_SUPERVISOR] as object | undefined) ?? owner;
+}
+
+/** Registers how the tasks of `owner` (a task supervisor, or a view of one) resume; returns the unregister. */
+export function bindTaskResumer(viewed: object, resumer: TaskResumer): () => void {
+	const owner = supervisorOf(viewed);
 	const bindings: OwnerResumers = owners.get(owner) ?? { handlers: new Map() };
 	owners.set(owner, bindings);
 	bindings.current = resumer;
@@ -59,7 +66,7 @@ export function bindTaskResumer(owner: object, resumer: TaskResumer): () => void
 
 /** Remember the supervisor of a released row without making the row keep its owner alive. */
 export function bindReleasedTaskOwner(ref: NativeTaskRef, owner: object): void {
-	releasedOwners.set(ref, new WeakRef(owner));
+	releasedOwners.set(ref, new WeakRef(supervisorOf(owner)));
 }
 
 /** Only the row's owner can say whether its released child was stopped and awaits a resume. */
@@ -71,7 +78,7 @@ export function taskStoppedForResume(ref: NativeTaskRef): boolean {
 	return false;
 }
 
-/** The resumer registered for `owner`, if any. */
+/** The resumer registered for `owner` (a task supervisor, or a view of one), if any. */
 export function taskResumer(owner: object): TaskResumer | undefined {
-	return owners.get(owner)?.current;
+	return owners.get(supervisorOf(owner))?.current;
 }
