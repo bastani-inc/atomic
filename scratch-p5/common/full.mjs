@@ -72,7 +72,12 @@ function lastGen(f, W) {
 }
 
 function compareRestore(cell, W, chain, snapB) {
-	const a0 = digestTree(W);
+	let a0;
+	try {
+		a0 = digestTree(W);
+	} catch (e) {
+		return { restoreRc: "skipped", error: `worktree unreadable: ${e.code}` };
+	}
 	if (IS_WIN) releaseWorktree(W, cellEnv(join(cfg.root, cell, "home-A"), cfg.env ?? {}));
 	const B = mk(cell, "home-B", snapB);
 	const W2 = join(cfg.root, cell, "wt-B");
@@ -128,7 +133,13 @@ if (cfg.cells.hostFull && (!only || only === "hostFull")) await (async () => {
 	} catch (e) {
 		res.worktreeUsable = `ERR ${e.code} ${e.message}`.slice(0, 200);
 	}
-	const s3 = A(["snapshots", "save", "--worktree", W, "--json"]);
+	let s3 = A(["snapshots", "save", "--worktree", W, "--json"]);
+	if ((s3.j?.error?.code ?? s3.j?.code) === "not-mounted") {
+		// Follow the message: mount the worktree again from outside it, then save.
+		const rr = A(["snapshots", "restore", "--chain", String(g.chain), "--into", W, "--json"]);
+		res.remountByMessage = { rc: rr.rc, status: rr.j?.status, code: rr.j?.error?.code ?? rr.j?.code, message: String(rr.j?.error?.message ?? "").slice(0, 300) };
+		s3 = A(["snapshots", "save", "--worktree", W, "--json"]);
+	}
 	res.saveAfterRelease = { rc: s3.rc, saved: s3.j?.saved, generation: s3.j?.generation, code: s3.j?.error?.code ?? s3.j?.code, message: String(s3.j?.error?.message ?? "").slice(0, 300) };
 	res.headEnd = lastGen(A, W);
 	res.restoreB = compareRestore(cell, W, g.chain, { storage: cfg.storage, ...cfg.settings, ...(cfg.settingsB ?? {}) });

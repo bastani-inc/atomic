@@ -1,4 +1,4 @@
-// r1.mjs CONFIG.json : upgrade check R1. A real 0.10.31 CLI writes a store (sessions with worktree_snapshot entries) under
+// r1.mjs CONFIG.json : owner gate R1. A real 0.10.31 CLI writes a store (sessions with worktree_snapshot entries) under
 // old settings; then the new build: snapshots off, the old key ignored with one notice, nothing written, resumed sessions
 // intact, legacy entries tombstoned only after the first prompt, 0.10.31 still opens the tombstoned session, and
 // `snapshots on|off` write snapshots.on and drop snapshots.enabled.

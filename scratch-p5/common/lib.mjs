@@ -1,4 +1,4 @@
-// lib.mjs: shared helpers for the matrix drivers (Linux, Windows, macOS; Node 24).
+// lib.mjs: shared helpers for the PRB-P5 matrix drivers (Linux, Windows, macOS; Node 24).
 import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, statSync, writeFileSync, appendFileSync } from "node:fs";

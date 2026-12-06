@@ -1,4 +1,4 @@
-// r2.mjs CONFIG.json : storage check R2 on every surface. Snapshots requested on with no / invalid / unreachable /
+// r2.mjs CONFIG.json : owner gate R2 on every surface. Snapshots requested on with no / invalid / unreachable /
 // unauthorized storage must write no snapshot data anywhere, show one plain message, and let every turn finish.
 // CONFIG: { label, root, port, out, turns, surfaces[], goodStorage, goodSettings{}, goodEnv{}, baseRepo, baseRef,
 //   variants:[{ id, cwd:"plain"|"wt", storage|null, cred?, block? }], block:{ on:[cmd,...args], off:[cmd,...args] },

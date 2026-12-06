@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# mac-run.sh HEAD STEP [args] : macOS cells on a GitHub Actions runner. Results: $P5_OUT (default ./p5-out).
+# mac-run.sh HEAD STEP [args] : PRB-P5 macOS cells on a GitHub Actions runner. Results: $P5_OUT (default ./p5-out).
 # STEPS: setup PKGDIR | r1 | r2 SURFACES | sw sleep|wake|wake2 | d8 | full | end | newuser
 set -u
 HEAD=$1; STEP=$2; shift 2
@@ -64,6 +64,10 @@ end)
   R=$B/end; rm -rf $R; mkdir -p $R
   echo "{ \"label\": \"macos-$(uname -m)\", \"root\": \"$R\", \"out\": \"$OUT\", \"port\": 18997, \"storage\": \"file://$R/store\", \"settings\": { \"imageDir\": \"$R/images\", \"baseCacheDir\": \"$R/bases\" }, \"env\": {}, \"repo\": \"$REPO\", \"ref\": \"main\", \"bigGiB\": 2 }" > $R/cfg.json
   node $S/end.mjs $R/cfg.json ;;
+t7178)
+  python3 -m pip install --quiet --user pexpect 2>/dev/null || python3 -m pip install --quiet --break-system-packages pexpect
+  bash "$S/t7178-setup.sh" $B/t7178 $HOME/p5t7178-img
+  python3 "$S/tui7178.py" local x $B/t7178/home $B/t7178/home/work/app "$OUT/t7178-macos-$(uname -m).json" neg ;;
 openover) bash "$S/openover.sh" $B/openover "$OUT/openover-macos-$(uname -m).txt" ;;
 newuser) P5_OUTDIR=$OUT bash "$(dirname "$0")/../linux/newuser.sh" "$HEAD" ;;
 *) echo "unknown step $STEP"; exit 2 ;;

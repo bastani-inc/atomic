@@ -31,11 +31,13 @@ http
 			const chunk = (delta, finish) => send({ id, object: "chat.completion.chunk", created, model: "m1", choices: [{ index: 0, delta, finish_reason: finish }] });
 			if (tools.includes("write") && last.role === "user") {
 				n += 1;
-				const args = JSON.stringify({ path: `p5-turn-${process.pid}-${n}.txt`, content: `turn ${n} ${new Date().toISOString()}\n` });
+				const text = typeof last.content === "string" ? last.content : (last.content || []).map((c) => c.text || "").join(" ");
+				const m = /WRITE (\S+) (.+)/.exec(text);
+				const args = m ? JSON.stringify({ path: m[1], content: `${m[2].trim()}\n` }) : JSON.stringify({ path: `p5-turn-${process.pid}-${n}.txt`, content: `turn ${n} ${new Date().toISOString()}\n` });
 				chunk({ role: "assistant", tool_calls: [{ index: 0, id: `call_${n}`, type: "function", function: { name: "write", arguments: args } }] }, null);
 				chunk({}, "tool_calls");
 			} else {
-				chunk({ role: "assistant", content: "done" }, null);
+				chunk({ role: "assistant", content: `done ${n}` }, null);
 				chunk({}, "stop");
 			}
 			send({ id, object: "chat.completion.chunk", created, model: "m1", choices: [], usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } });
