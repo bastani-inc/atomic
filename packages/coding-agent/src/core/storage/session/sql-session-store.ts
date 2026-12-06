@@ -87,6 +87,7 @@ import {
 	forkViewParams,
 	withForkViews,
 } from "./fork-view.js";
+import type { OmittedForkRecord } from "./fork-window.js";
 import { announceHistoryLoad, hasHistoryLoadObserver } from "./history-load-observer.ts";
 import { registerHistorySnapshot } from "./history-snapshot.js";
 import { inJsonList } from "./json-list.js";
@@ -119,6 +120,7 @@ import {
 	branchRanges,
 	childCatalogCut,
 	completionRecordOf,
+	FORK_UNCOPIED_RECORD_TYPES,
 	foldSessionResume,
 	foreignResumeIds,
 	isSessionResumeIndex,
@@ -470,6 +472,8 @@ export const SESSION_READ_FETCH = { first: 1024, min: 1, max: 8192 } as const;
  */
 const SCAN_SELECT_WINDOW = 4096;
 const SESSION_READ_INLINE_BYTES = 4096;
+/** How the stored JSON of a custom entry starts, up to its `customType`'s value. */
+const CUSTOM_ENTRY_PREFIX = '{"type":"custom","customType":"';
 
 function nextFetch(limit: number, rows: readonly FetchRow[]): { readonly more: boolean; readonly limit: number } {
 	const kept = rows.length;
@@ -5026,8 +5030,13 @@ $grant$`);
 		through: number,
 		limit: number,
 		seqs?: readonly number[],
+		omit?: readonly string[],
 	): SqliteStatement {
 		const filter = seqs === undefined ? "" : ` AND ${inJsonList(this.dialect, "seq", true)}`;
+		// A record of a type in `omit` is answered by its seq and ID alone: its body is never read or sent.
+		const omitted = omit?.length
+			? `CASE WHEN chunks = 0 AND substr(entry_json, 1, ${CUSTOM_ENTRY_PREFIX.length}) = '${CUSTOM_ENTRY_PREFIX}' AND ${inJsonList(this.dialect, this.dialect.jsonText("entry_json", "customType"))} THEN 1 ELSE 0 END`
+			: "0";
 		// A view's seqs are dense, so the next batch of a shared history is its next `limit + 1` seqs: each source's
 		// index then reads only those rows, rather than every row after the batch's first.
 		const view = this.entriesView(
@@ -5040,29 +5049,34 @@ $grant$`);
 			sql: withForkViews(
 				[view],
 				`WITH sized AS MATERIALIZED (
-					SELECT seq, chunks, src_id, src_seq, length(entry_json) AS size,
-						CASE WHEN ${this.dialect.textByteLength("entry_json")} <= ? THEN entry_json END AS inline_json
-					FROM ${view.name} WHERE seq > ?${filter} ORDER BY seq LIMIT ?
+					SELECT seq, chunks, src_id, src_seq, entry_id, omitted,
+						CASE WHEN omitted = 1 THEN 0 ELSE length(entry_json) END AS size,
+						CASE WHEN omitted = 0 AND ${this.dialect.textByteLength("entry_json")} <= ? THEN entry_json END AS inline_json
+					FROM (
+						SELECT seq, chunks, src_id, src_seq, entry_id, entry_json, ${omitted} AS omitted
+						FROM ${view.name} WHERE seq > ?${filter} ORDER BY seq LIMIT ?
+					) AS marked
 				), batch AS MATERIALIZED (
 					SELECT count(*) AS fetched, COALESCE(sum(size), 0) AS chars FROM sized
 				), page AS (
-					SELECT seq, chunks, src_id, src_seq, inline_json, fetched, chars AS batch_chars, 0 AS page_chars
-					FROM (SELECT seq, chunks, src_id, src_seq, inline_json FROM sized ORDER BY seq LIMIT ?) AS fitting CROSS JOIN batch
+					SELECT seq, chunks, src_id, src_seq, entry_id, omitted, inline_json, fetched, chars AS batch_chars, 0 AS page_chars
+					FROM (SELECT seq, chunks, src_id, src_seq, entry_id, omitted, inline_json FROM sized ORDER BY seq LIMIT ?) AS fitting CROSS JOIN batch
 					WHERE batch.chars <= ?
 					UNION ALL
-					SELECT seq, chunks, src_id, src_seq, inline_json, fetched, batch_chars, page_chars FROM (
-						SELECT seq, chunks, src_id, src_seq, inline_json, batch.fetched, batch.chars AS batch_chars,
+					SELECT seq, chunks, src_id, src_seq, entry_id, omitted, inline_json, fetched, batch_chars, page_chars FROM (
+						SELECT seq, chunks, src_id, src_seq, entry_id, omitted, inline_json, batch.fetched, batch.chars AS batch_chars,
 							row_number() OVER (ORDER BY seq) AS page_row,
 							sum(size) OVER (ORDER BY seq) AS page_chars
 						FROM sized CROSS JOIN batch WHERE batch.chars > ?
 					) AS windowed WHERE (page_chars <= ? OR page_row = 1) AND page_row <= ?
-				) SELECT seq, COALESCE(inline_json, (
+				) SELECT seq, CASE WHEN omitted = 1 THEN NULL ELSE COALESCE(inline_json, (
 					SELECT e.entry_json FROM ${this.tables.entries} AS e WHERE e.session_id = page.src_id AND e.seq = page.src_seq
-				)) AS entry_json, chunks, fetched, batch_chars, page_chars FROM page ORDER BY seq`,
+				)) END AS entry_json, entry_id, omitted, chunks, fetched, batch_chars, page_chars FROM page ORDER BY seq`,
 			),
 			params: [
 				...forkViewParams([view]),
 				SESSION_READ_INLINE_BYTES,
+				...(omit?.length ? [JSON.stringify(omit)] : []),
 				after,
 				...(seqs === undefined ? [] : [JSON.stringify(seqs)]),
 				limit + 1,
@@ -5128,16 +5142,17 @@ $grant$`);
 		seqs?: readonly number[],
 		epoch?: string | PromiseLike<string | undefined>,
 		viewTables?: ForkViewTables,
+		omit?: { readonly types: readonly string[]; readonly omitted: OmittedForkRecord[] },
 	): Promise<SessionStoredEntry[]> {
 		const tables = viewTables ?? (await this.viewTables(tx, sessionId));
 		const through = range.through ?? FORK_VIEW_END;
 		const entries: SessionStoredEntry[] = [];
 		for (let after = Math.max(0, (range.from ?? 1) - 1), limit: number = SESSION_READ_FETCH.first; ; ) {
-			const pageStatement = this.readRowsPageStatement(tables, sessionId, after, through, limit, seqs);
-			const rows = await tx.all<SqliteRow & FetchRow & { seq: number; entry_json: string; chunks: number }>(
-				pageStatement.sql,
-				...pageStatement.params,
-			);
+			const pageStatement = this.readRowsPageStatement(tables, sessionId, after, through, limit, seqs, omit?.types);
+			const rows = await tx.all<
+				SqliteRow &
+					FetchRow & { seq: number; entry_json: string | null; entry_id: string; omitted: number; chunks: number }
+			>(pageStatement.sql, ...pageStatement.params);
 			const generation = await epoch;
 			// Each entry is noted where it is stored, for a fork to share its row (#6560), only where that can happen.
 			const note =
@@ -5147,8 +5162,12 @@ $grant$`);
 			for (const entry of rows) {
 				const chunks = Number(entry.chunks);
 				const seq = Number(entry.seq);
+				if (Number(entry.omitted) === 1) {
+					omit!.omitted.push({ seq, id: entry.entry_id });
+					continue;
+				}
 				const json =
-					chunks === 0 ? entry.entry_json : await this.readEntryChunks(tx, tables, sessionId, seq, chunks);
+					chunks === 0 ? entry.entry_json! : await this.readEntryChunks(tx, tables, sessionId, seq, chunks);
 				const parsed = JSON.parse(json) as SessionEntry;
 				note?.(parsed, seq, json);
 				entries.push({ seq, entry: parsed });
@@ -7000,7 +7019,11 @@ $grant$`);
 			return seqs.length > limit ? { seqs: seqs.slice(0, limit), nextAfterSeq: seqs[limit - 1]! } : { seqs };
 		});
 	}
-	async readForkWindow(sessionId: string, entryId: string, options?: { readonly archivedReceipts: true }) {
+	async readForkWindow(
+		sessionId: string,
+		entryId: string,
+		options?: { readonly archivedReceipts: true; readonly omitUncopiedRecords?: true },
+	) {
 		this.assertOpen();
 		validateSessionText("sessionId", sessionId);
 		const { indexedForkWindow, forkMetadata, byteMetadata, locateFork } = await import("./fork-window.js");
@@ -7244,7 +7267,18 @@ $grant$`);
 					header,
 					selected.index,
 					selected.leaf,
-					(lo, hi) => this.readRows(tx, sessionId, { from: lo, through: hi }, undefined, generation),
+					(lo, hi, omitted) =>
+						this.readRows(
+							tx,
+							sessionId,
+							{ from: lo, through: hi },
+							undefined,
+							generation,
+							undefined,
+							omitted && options?.omitUncopiedRecords
+								? { types: FORK_UNCOPIED_RECORD_TYPES, omitted }
+								: undefined,
+						),
 					(seqs) => this.readSeqs(tx, sessionId, seqs, generation),
 					metadata,
 					async function* (ranges, kinds, types = []) {

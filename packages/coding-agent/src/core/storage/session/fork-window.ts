@@ -82,7 +82,52 @@ export function forkMetadata(seq: number, entry: SessionEntry): ForkMetadata {
 }
 
 type Range = readonly [number, number];
-type ReadRows = (start: number, end: number) => Promise<readonly SessionStoredEntry[]>;
+/** A record row a fork window read left out (see `FORK_UNCOPIED_RECORD_TYPES`): its seq and entry ID. */
+export interface OmittedForkRecord {
+	readonly seq: number;
+	readonly id: string;
+}
+/** The rows from `start` through `end`; a store may leave out uncopied records, adding each to `omitted`. */
+type ReadRows = (start: number, end: number, omitted?: OmittedForkRecord[]) => Promise<readonly SessionStoredEntry[]>;
+
+/**
+ * Read back the records a window read left out that the window can name: the fork point itself, the parent of a tool
+ * output receipt, a compaction's boundary entries and labelled entries, which a fork keeps as its leaf, anchors or
+ * labels. Every one of them comes back when the window holds a legacy completion card, whose display evidence may be a
+ * completion record.
+ */
+async function restoreNamedRecords(
+	rows: SessionStoredEntry[],
+	omitted: OmittedForkRecord[],
+	index: SessionResumeIndex,
+	leafSeq: number,
+	readMany: (seqs: readonly number[]) => Promise<readonly SessionStoredEntry[]>,
+): Promise<void> {
+	if (!omitted.length) return;
+	const named = new Set<string>();
+	let everything = false;
+	for (const { entry } of rows) {
+		if (legacyCompletionTarget(entry)) {
+			everything = true;
+			break;
+		}
+		if (entry.type === "custom" && entry.customType === "atomic.tool-output" && entry.parentId !== null)
+			named.add(entry.parentId);
+		else if (entry.type === "compaction") {
+			if (entry.firstKeptEntryId !== null) named.add(entry.firstKeptEntryId);
+			if (entry.coveredThroughEntryId !== undefined) named.add(entry.coveredThroughEntryId);
+		}
+	}
+	const seqs = omitted
+		.filter(
+			({ seq, id }) => seq === leafSeq || everything || named.has(id) || index.latest[`label:${id}`] !== undefined,
+		)
+		.map(({ seq }) => seq);
+	omitted.length = 0;
+	if (!seqs.length) return;
+	for (const row of await readMany(seqs)) rows.push(row);
+	rows.sort((a, b) => a.seq - b.seq);
+}
 export type ReadMetadata = (seqs: readonly number[]) => Promise<ForkMetadata[]>;
 /** Locate records not covered by the branch-state index without loading old conversation payloads. */
 export type ScanForkRecords = (
@@ -386,7 +431,9 @@ export async function indexedForkWindow(
 	const compact = latestCompactionOf(index, leafSeq);
 	const rows: SessionStoredEntry[] = [];
 	const takeRanges = async (intervals: readonly Range[]) => {
-		for (const [lo, hi] of intervals) if (lo <= hi) for (const row of await read(lo, hi)) rows.push(row);
+		const omitted: OmittedForkRecord[] = [];
+		for (const [lo, hi] of intervals) if (lo <= hi) for (const row of await read(lo, hi, omitted)) rows.push(row);
+		await restoreNamedRecords(rows, omitted, index, leafSeq, readMany);
 	};
 	let archived = false;
 	if (compact) {

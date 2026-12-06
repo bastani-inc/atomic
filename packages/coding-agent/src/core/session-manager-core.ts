@@ -3424,7 +3424,7 @@ export class SessionManager {
 		return async () => {
 			const bounded = store.readForkWindow;
 			const window = bounded
-				? await bounded.call(store, sessionId, leafId, { archivedReceipts: true })
+				? await bounded.call(store, sessionId, leafId, { archivedReceipts: true, omitUncopiedRecords: true })
 				: (await import("./storage/session/fork-window.js")).fullForkWindow(await store.load(sessionId), leafId);
 			if (!window || !leafId) throw new SessionEntryError(leafId, "missing");
 			if (window.header.id !== sessionId) throw new SessionIdMismatchError(sessionId, window.header.id);
