@@ -669,6 +669,13 @@ export interface SnapshotStatusReport {
 	readonly mountHelper?: string;
 	readonly turnEndSupported: boolean;
 	readonly turnEndNote?: string;
+	/**
+	 * Whether the folder that holds worktree images can make quick (reflink) copies. Absent when it doesn't matter:
+	 * on macOS and Windows, or with a mount helper or a mount controller that copies the image itself.
+	 */
+	readonly quickCopy?: boolean;
+	/** When `quickCopy` is false: what that costs and how to fix it, in one line. */
+	readonly quickCopyNote?: string;
 	/** Present when this worktree's local marker is behind the remote store head. */
 	readonly behind?: {
 		readonly localGeneration: number;

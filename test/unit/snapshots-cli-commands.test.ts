@@ -608,6 +608,8 @@ describe("atomic snapshots status", () => {
 			mountHelper: null,
 			turnEndSupported: probe.turnEndSupported,
 			turnEndNote: probe.turnEndNote ?? null,
+			quickCopy: probe.quickCopy ?? null,
+			quickCopyNote: probe.quickCopyNote ?? null,
 			behind: null,
 			removedSettings: null,
 			credential: null,
@@ -833,6 +835,27 @@ describe("atomic snapshots status", () => {
 		const unchecked = json(await cli(ws, ["status", "--json", "--storage", ws.storageUrl]));
 		assert.equal(unchecked.mountCheck, null, "only --check mounts a test image");
 	});
+
+	test.skipIf(process.platform !== "linux" || !existsSync("/dev/shm"))(
+		"on an image folder that can't make quick copies, status says what that costs and how to fix it",
+		async () => {
+			const ws = newWorkspace("atomic-cli-status-no-reflink-");
+			// tmpfs can't make reflink copies.
+			const imageDir = mkdtempSync(join("/dev/shm", "atomic-status-no-reflink-"));
+			tempDirs.push(imageDir);
+			const env = { ...ws.env, ATOMIC_SNAPSHOTS_IMAGE_DIR: imageDir };
+			const note = `Image folder: ${imageDir} (tmpfs) can't make quick copies, so there are no turn-end saves and a restore copies the whole image: about 51.5 s instead of 2.5 s for a 1 GB worktree with its base cached. Use XFS (reflink=1) or btrfs for snapshots.imageDir: see https://docs.bastani.ai/worktree-snapshots#reflink-folders`;
+			const shown = await cli(ws, ["status", "--snapshots", "--storage", ws.storageUrl], { env });
+			assert.equal(shown.code, 0, shown.err.join("\n"));
+			assert.equal(shown.out.filter((line) => line === note).length, 1, shown.out.join("\n"));
+			const asJson = json(await cli(ws, ["status", "--json", "--snapshots", "--storage", ws.storageUrl], { env }));
+			assert.equal(asJson.quickCopy, false);
+			assert.equal(asJson.quickCopyNote, note);
+
+			const off = await cli(ws, ["status", "--no-snapshots", "--storage", ws.storageUrl], { env });
+			assert.ok(!off.out.includes(note), "only when snapshots are on");
+		},
+	);
 
 	test("--check without storage exits 1 with the reason, and an unusable storage URL is reported with exit 0", async () => {
 		const ws = newWorkspace("atomic-cli-status-check-none-");

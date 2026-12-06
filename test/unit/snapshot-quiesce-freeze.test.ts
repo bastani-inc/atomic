@@ -282,6 +282,11 @@ describe("turn-end snapshots follow the image folder's quick copy", () => {
 			assert.match(support.note ?? "", /saved when the session sleeps or closes/u);
 			assert.equal(status.turnEndSupported, false);
 			assert.equal(status.turnEndNote, support.note);
+			assert.equal(status.quickCopy, false);
+			assert.match(
+				status.quickCopyNote ?? "",
+				/^Image folder: .+ can't make quick copies, so there are no turn-end saves and a restore copies the whole image: about 51\.5 s instead of 2\.5 s for a 1 GB worktree with its base cached\. Use XFS \(reflink=1\) or btrfs for snapshots\.imageDir: see https:\/\/docs\.bastani\.ai\/worktree-snapshots#reflink-folders$/u,
+			);
 		},
 	);
 
@@ -289,9 +294,12 @@ describe("turn-end snapshots follow the image folder's quick copy", () => {
 		const imageDir = join(makeTempDir("atomic-turnend-reflink-", reflinkFolder), "images");
 		const { support, status } = await turnEndFor(imageDir, freezeOnlyController([]));
 
-		assert.deepEqual(support, { supported: true });
+		assert.equal(support.supported, true);
+		assert.equal(support.note, undefined);
 		assert.equal(status.turnEndSupported, true);
 		assert.equal(status.turnEndNote, undefined);
+		assert.equal(status.quickCopy, true);
+		assert.equal(status.quickCopyNote, undefined);
 	});
 
 	test.skipIf(process.platform !== "linux" || !plainFolder)(

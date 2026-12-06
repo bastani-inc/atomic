@@ -66,6 +66,7 @@ import {
 	imageExtensionForFormat,
 	linuxImageUnchangedSince,
 	measureImageHostSpace,
+	noQuickCopyStatusNote,
 	platformImageFormat,
 	prepareMountFolder,
 	quoteShellWord,
@@ -2825,6 +2826,13 @@ export async function turnEndSnapshotSupport(options: {
 	}
 }
 
+/** The status report's `quickCopy` fields, from the probe the turn-end decision made. */
+function quickCopyFields(turnEnd: TurnEndSupport): Pick<SnapshotStatusReport, "quickCopy" | "quickCopyNote"> {
+	const probe = turnEnd.quickCopy;
+	if (probe === undefined) return {};
+	return probe.supported ? { quickCopy: true } : { quickCopy: false, quickCopyNote: noQuickCopyStatusNote(probe) };
+}
+
 /**
  * Returns the unified disk-image snapshot status report.
  */
@@ -2904,6 +2912,7 @@ export async function snapshotStatusInternal(
 			imageFormat,
 			turnEndSupported: turnEnd.supported,
 			...(turnEnd.note ? { turnEndNote: turnEnd.note } : {}),
+			...quickCopyFields(turnEnd),
 			configError: { code: err.code, message: err.message },
 		};
 	}
@@ -3056,6 +3065,7 @@ export async function snapshotStatusInternal(
 		...(config.mountHelper ? { mountHelper: config.mountHelper } : {}),
 		turnEndSupported: turnEnd.supported,
 		...(turnEnd.note ? { turnEndNote: turnEnd.note } : {}),
+		...quickCopyFields(turnEnd),
 		...(behind ? { behind } : {}),
 		...(removedSettings.length > 0 ? { removedSettings } : {}),
 		...(config.credentialSummary

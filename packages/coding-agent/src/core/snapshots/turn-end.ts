@@ -5,13 +5,15 @@
  */
 
 import { dirname } from "node:path";
-import { probeQuickImageCopy, supportsTurnEndSnapshots } from "./image-platform.js";
+import { probeQuickImageCopy, type QuickImageCopyProbe, supportsTurnEndSnapshots } from "./image-platform.js";
 import { readChainMarker, resolveWorktreeStateDir } from "./markers.js";
 import type { SnapshotMountController } from "./types.js";
 
 export interface TurnEndSupport {
 	readonly supported: boolean;
 	readonly note?: string;
+	/** Whether the folder that holds the image can make a quick copy, when the decision depended on it. */
+	readonly quickCopy?: QuickImageCopyProbe;
 }
 
 /**
@@ -49,5 +51,8 @@ export async function turnEndSupportForWorktree(options: {
 	} catch {
 		quickCopy = undefined;
 	}
-	return supportsTurnEndSnapshots(os, controller, quickCopy, options.mountHelper);
+	return {
+		...supportsTurnEndSnapshots(os, controller, quickCopy, options.mountHelper),
+		...(quickCopy !== undefined ? { quickCopy } : {}),
+	};
 }

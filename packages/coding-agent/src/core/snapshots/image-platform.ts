@@ -179,6 +179,18 @@ function describeImageFolder(probe: QuickImageCopyProbe | undefined): string {
 
 const QUICK_COPY_FIX = "set snapshots.imageDir to a folder on XFS (formatted with reflink=1) or btrfs";
 
+/** The guide's section on putting snapshot folders on a file system that makes quick (reflink) copies. */
+export const SNAPSHOT_REFLINK_DOCS_URL = "https://docs.bastani.ai/worktree-snapshots#reflink-folders";
+
+/** What an image folder that can't make quick copies costs, and the fix, in the one line `status` prints. */
+export function noQuickCopyStatusNote(probe: QuickImageCopyProbe): string {
+	return (
+		`Image folder: ${probe.dir}${probe.fsType ? ` (${probe.fsType})` : ""} can't make quick copies, ` +
+		"so there are no turn-end saves and a restore copies the whole image: about 51.5 s instead of 2.5 s for a 1 GB worktree with its base cached. " +
+		`Use XFS (reflink=1) or btrfs for snapshots.imageDir: see ${SNAPSHOT_REFLINK_DOCS_URL}`
+	);
+}
+
 /** The error for a save that would keep the worktree mounted where its image folder can't make a quick copy. */
 export function noQuickCopyError(probe: QuickImageCopyProbe | undefined): SnapshotError {
 	return new SnapshotError({

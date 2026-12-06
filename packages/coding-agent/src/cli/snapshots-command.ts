@@ -211,6 +211,8 @@ const STATUS_JSON_KEYS = [
 	"mountHelper",
 	"turnEndSupported",
 	"turnEndNote",
+	"quickCopy",
+	"quickCopyNote",
 	"behind",
 	"removedSettings",
 	"credential",
@@ -708,6 +710,7 @@ async function runSnapshotsSubcommand(
 						: `Turn-end snapshots: ${shown.turnEndNote?.replace(/^Turn-end snapshots are /u, "") ?? "off"}`,
 				);
 			}
+			if (shown.on && shown.quickCopyNote !== undefined) out(shown.quickCopyNote);
 			if (shown.mountHelper) out(`Mount helper: ${shown.mountHelper}`);
 			if (shown.behind) {
 				out(
