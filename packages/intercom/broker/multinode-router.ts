@@ -3708,7 +3708,11 @@ export class MultiNodeRouter {
 		}
 	}
 
-	/** Tell every origin holding a send for this reservation to read it; drop rows no live broker owns. */
+	/**
+	 * Tell every origin holding a send for this reservation to read it; drop rows no live broker owns. An origin missing
+	 * from the live brokers, as one that just restarted can be, may still hold its sends, and hands them on whether or not
+	 * their rows are still here: it is told too, rather than left to find them at its next poll (#4326).
+	 */
 	private async wakeHeldOrigins(reservationKey: string): Promise<void> {
 		const listed = await this.state.heldSends.list(reservationKey);
 		if (listed.status !== "listed" || listed.sends.length === 0) return;
@@ -3717,8 +3721,9 @@ export class MultiNodeRouter {
 		);
 		const origins = new Set<string>();
 		for (const send of listed.sends) {
-			if (live.has(send.originBrokerId) || send.originBrokerId === this.brokerId) origins.add(send.originBrokerId);
-			else await this.state.heldSends.drop(send.request.message.id);
+			origins.add(send.originBrokerId);
+			if (!live.has(send.originBrokerId) && send.originBrokerId !== this.brokerId)
+				await this.state.heldSends.drop(send.request.message.id);
 		}
 		for (const origin of origins) {
 			if (origin === this.brokerId) void this.checkHolds();
