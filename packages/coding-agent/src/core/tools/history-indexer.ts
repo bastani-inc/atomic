@@ -10,7 +10,7 @@ import type {
 	SessionStore,
 } from "../storage/session/types.js";
 import { type RawEntryItem, searchTextsInWorker } from "./history-regex-worker.js";
-import { HISTORY_TEXT_FORMAT, LARGE_ENTRY_BYTES, PAGE_CHARS, SKIPPED_TYPES } from "./history-session.ts";
+import { HISTORY_TEXT_FORMAT, LARGE_ENTRY_BYTES, PAGE_CHARS, SKIPPED_TYPES } from "./history-session.js";
 
 /** The most entries one index write covers: a page as a search reads it. */
 const INDEX_PAGE_SEQS = 256;
