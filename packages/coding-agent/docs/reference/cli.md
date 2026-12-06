@@ -277,11 +277,55 @@ Use these commands to manage [Atomic packages](/packages), such as extensions an
 ```bash
 atomic install <source>          # Install a package
 atomic remove <source>           # Remove a package (uninstall is an alias)
-atomic list                      # List installed packages
+atomic list [--json]             # List installed packages
 atomic config                    # Choose which resources to use
 ```
 
 Use `--local` (`-l`) with `install` or `remove` to change only this project's packages, or with `config` to open project settings first. Package commands ask whether to trust an untrusted project's settings when run in an interactive terminal and the project has settings that require trust. Pass `--approve` (`-a`) to trust them for the command or `--no-approve` (`-na`) to ignore them. `install --local`, `remove --local`, and `config --local` exit `1` if the project is not trusted.
+
+### List packages as JSON
+
+`atomic list --json` prints the installed packages as one JSON object, user packages first, then project packages. A project's packages appear only when the project is trusted, as in the text listing. For example:
+
+```json
+{
+  "packages": [
+    {
+      "source": "npm:@scope/atomic-tools",
+      "scope": "user",
+      "filtered": false,
+      "installedPath": "/home/user/.atomic/agent/npm/node_modules/@scope/atomic-tools"
+    },
+    {
+      "source": "git:github.com/org/repo@v1",
+      "scope": "project",
+      "filtered": true,
+      "installedPath": null
+    }
+  ]
+}
+```
+
+The following table describes each field of a package:
+
+| Field | Description |
+| --- | --- |
+| `source` | The source as your settings list it, the same text `atomic remove` and `atomic update` take. |
+| `scope` | `user` for `~/.atomic/agent/settings.json`, or `project` for `.atomic/settings.json`. |
+| `filtered` | `true` when the settings entry is an object that picks which of the package's resources load; `false` otherwise. |
+| `installedPath` | The folder the package is installed in, or `null` when it isn't installed yet. |
+
+With no packages installed, `packages` is an empty array.
+
+### Package command exit codes
+
+The following table lists the exit codes of `install`, `remove`, `update`, `list`, and `config`:
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | The command succeeded. |
+| `1` | The command failed, or the project isn't trusted for a project-local change. |
+| `2` | An option or argument was invalid or missing. Nothing was read or changed. |
 
 ### Update Atomic and packages
 

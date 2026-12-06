@@ -20,6 +20,8 @@ export interface PackageCommandOptions {
 	prerelease?: boolean;
 	projectTrustOverride?: boolean;
 	help: boolean;
+	/** `list` only: print the packages as one JSON object. */
+	json: boolean;
 	invalidOption?: string;
 	invalidArgument?: string;
 	missingOptionValue?: string;
@@ -35,9 +37,18 @@ export function getPackageCommandUsage(command: PackageCommand): string {
 		case "update":
 			return `${APP_NAME} update [source|self|${APP_NAME}] [--self|--extensions|--models|--all] [--extension <source>] [--approve|--no-approve] [--force] [--version <release>|--prerelease]`;
 		case "list":
-			return `${APP_NAME} list [--approve|--no-approve]`;
+			return `${APP_NAME} list [--json] [--approve|--no-approve]`;
 	}
 }
+
+/** The exit codes every package command and `config` lists in its help. */
+export const PACKAGE_COMMAND_EXIT_CODES = `Exit codes:
+  0  The command succeeded.
+  1  The command failed, or the project isn't trusted for a project-local change.
+  2  An option or argument was invalid or missing.`;
+
+/** Exit code of a usage mistake (unknown option, missing or unexpected argument, conflicting options). */
+export const PACKAGE_COMMAND_USAGE_EXIT_CODE = 2;
 
 export function printPackageCommandHelp(command: PackageCommand): void {
 	switch (command) {
@@ -59,6 +70,8 @@ Examples:
   ${APP_NAME} install https://github.com/user/repo
   ${APP_NAME} install ssh://git@github.com/user/repo
   ${APP_NAME} install ./local/path
+
+${PACKAGE_COMMAND_EXIT_CODES}
 `);
 			return;
 
@@ -77,6 +90,8 @@ Options:
 Examples:
   ${APP_NAME} remove npm:@foo/bar
   ${APP_NAME} uninstall npm:@foo/bar
+
+${PACKAGE_COMMAND_EXIT_CODES}
 `);
 			return;
 
@@ -98,12 +113,14 @@ Options:
   --version <release>     Install an exact release (release archive installs only)
   --prerelease            Include prereleases (release archive installs only)
 
-Short forms:
+Examples:
   ${APP_NAME} update                Update ${APP_NAME} only
-  ${APP_NAME} update --all          Update ${APP_NAME} and all extensions
+  ${APP_NAME} update --all          Update ${APP_NAME} and every installed package
   ${APP_NAME} update --models       Force-refresh configured provider model catalogs
-  ${APP_NAME} update <source>       Update one package
-  ${APP_NAME} update ${APP_NAME}    Update ${APP_NAME} only (self works as an alias)
+  ${APP_NAME} update npm:@foo/bar   Update one package
+  ${APP_NAME} update self           Update ${APP_NAME} only (${APP_NAME} works in place of self)
+
+${PACKAGE_COMMAND_EXIT_CODES}
 `);
 			return;
 
@@ -114,8 +131,16 @@ Short forms:
 List installed packages from user and project settings.
 
 Options:
+  --json             Print the packages as one JSON object:
+                     {"packages": [{"source", "scope", "filtered", "installedPath"}]}
   -a, --approve      Trust project-local files for this command
   -na, --no-approve  Ignore project-local files for this command
+
+Examples:
+  ${APP_NAME} list
+  ${APP_NAME} list --json
+
+${PACKAGE_COMMAND_EXIT_CODES}
 `);
 			return;
 	}
@@ -139,6 +164,7 @@ export function parsePackageCommand(args: string[]): PackageCommandOptions | und
 	let prerelease = false;
 	let projectTrustOverride: boolean | undefined;
 	let help = false;
+	let json = false;
 	let invalidOption: string | undefined;
 	let invalidArgument: string | undefined;
 	let missingOptionValue: string | undefined;
@@ -154,6 +180,11 @@ export function parsePackageCommand(args: string[]): PackageCommandOptions | und
 		const arg = rest[index];
 		if (arg === "-h" || arg === "--help") {
 			help = true;
+			continue;
+		}
+
+		if (arg === "--json" && command === "list") {
+			json = true;
 			continue;
 		}
 
@@ -336,6 +367,7 @@ export function parsePackageCommand(args: string[]): PackageCommandOptions | und
 		...(prerelease ? { prerelease } : {}),
 		projectTrustOverride,
 		help,
+		json,
 		invalidOption,
 		invalidArgument,
 		missingOptionValue,
@@ -356,31 +388,31 @@ export function handlePackageCommandParseOutcome(options: PackageCommandOptions)
 	if (options.invalidOption) {
 		console.error(chalk.red(`Unknown option ${options.invalidOption} for "${options.command}".`));
 		console.error(chalk.dim(`Use "${APP_NAME} --help" or "${getPackageCommandUsage(options.command)}".`));
-		process.exitCode = 1;
+		process.exitCode = PACKAGE_COMMAND_USAGE_EXIT_CODE;
 		return true;
 	}
 	if (options.missingOptionValue) {
 		console.error(chalk.red(`Missing value for ${options.missingOptionValue}.`));
 		console.error(chalk.dim(`Usage: ${getPackageCommandUsage(options.command)}`));
-		process.exitCode = 1;
+		process.exitCode = PACKAGE_COMMAND_USAGE_EXIT_CODE;
 		return true;
 	}
 	if (options.invalidArgument) {
 		console.error(chalk.red(`Unexpected argument ${options.invalidArgument}.`));
 		console.error(chalk.dim(`Usage: ${getPackageCommandUsage(options.command)}`));
-		process.exitCode = 1;
+		process.exitCode = PACKAGE_COMMAND_USAGE_EXIT_CODE;
 		return true;
 	}
 	if (options.conflictingOptions) {
 		console.error(chalk.red(options.conflictingOptions));
 		console.error(chalk.dim(`Usage: ${getPackageCommandUsage(options.command)}`));
-		process.exitCode = 1;
+		process.exitCode = PACKAGE_COMMAND_USAGE_EXIT_CODE;
 		return true;
 	}
 	if ((options.command === "install" || options.command === "remove") && !options.source) {
 		console.error(chalk.red(`Missing ${options.command} source.`));
 		console.error(chalk.dim(`Usage: ${getPackageCommandUsage(options.command)}`));
-		process.exitCode = 1;
+		process.exitCode = PACKAGE_COMMAND_USAGE_EXIT_CODE;
 		return true;
 	}
 	return false;

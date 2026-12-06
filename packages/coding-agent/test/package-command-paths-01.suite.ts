@@ -176,6 +176,92 @@ describe("package commands", () => {
 			logSpy.mockRestore();
 		}
 	});
+	it("prints user and project packages as one JSON object with list --json", async () => {
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({ packages: [packageDir, { source: "npm:not-installed", extensions: [] }] }, null, 2),
+		);
+		mkdirSync(join(projectDir, ".atomic"), { recursive: true });
+		writeFileSync(
+			join(projectDir, ".atomic", "settings.json"),
+			JSON.stringify({ packages: ["npm:pi-formatter"] }, null, 2),
+		);
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+		try {
+			await expect(main(["list", "--json", "--approve"])).resolves.toBeUndefined();
+
+			expectSuccessfulExitCode();
+			const stdout = logSpy.mock.calls.map(([message]) => String(message)).join("\n");
+			expect(JSON.parse(stdout)).toEqual({
+				packages: [
+					{ source: packageDir, scope: "user", filtered: false, installedPath: packageDir },
+					{ source: "npm:not-installed", scope: "user", filtered: true, installedPath: null },
+					{ source: "npm:pi-formatter", scope: "project", filtered: false, installedPath: null },
+				],
+			});
+		} finally {
+			logSpy.mockRestore();
+		}
+	});
+	it("prints an empty package list as JSON, leaving out an untrusted project's packages", async () => {
+		mkdirSync(join(projectDir, ".atomic"), { recursive: true });
+		writeFileSync(
+			join(projectDir, ".atomic", "settings.json"),
+			JSON.stringify({ packages: ["npm:pi-formatter"] }, null, 2),
+		);
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		try {
+			await expect(main(["list", "--json", "--no-approve"])).resolves.toBeUndefined();
+
+			expectSuccessfulExitCode();
+			const stdout = logSpy.mock.calls.map(([message]) => String(message)).join("\n");
+			expect(JSON.parse(stdout)).toEqual({ packages: [] });
+		} finally {
+			logSpy.mockRestore();
+			errorSpy.mockRestore();
+		}
+	});
+	it.each([
+		["install", ["install", "npm:a", "--json"], 'Unknown option --json for "install".'],
+		["remove", ["remove", "npm:a", "npm:b"], "Unexpected argument npm:b."],
+		["update", ["update", "--all", "--models"], "--all cannot be combined"],
+		["update --extension", ["update", "--extension"], "Missing value for --extension."],
+		["list", ["list", "--local"], 'Unknown option --local for "list".'],
+		["config", ["config", "--wat"], 'Unknown option --wat for "config".'],
+	])("exits 2 on a usage mistake in %s, before reading or changing settings", async (_name, args, message) => {
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		try {
+			await expect(main(args)).resolves.toBeUndefined();
+
+			expect(process.exitCode).toBe(2);
+			expect(errorSpy.mock.calls.map(([line]) => String(line)).join("\n")).toContain(message);
+			expect(logSpy).not.toHaveBeenCalled();
+			expect(() => readFileSync(join(agentDir, "settings.json"), "utf-8")).toThrow();
+		} finally {
+			logSpy.mockRestore();
+			errorSpy.mockRestore();
+		}
+	});
+	it.each(["install", "remove", "update", "list", "config"])("lists the exit codes in %s --help", async (command) => {
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+		try {
+			await expect(main([command, "--help"])).resolves.toBeUndefined();
+
+			const help = logSpy.mock.calls.map(([message]) => String(message)).join("\n");
+			expect(help).toContain("Exit codes:");
+			expect(help).toContain("0  The command succeeded.");
+			expect(help).toContain("2  An option or argument was invalid or missing.");
+			expect(help).toContain("Examples:");
+		} finally {
+			logSpy.mockRestore();
+		}
+	});
 	it("refuses local package writes when project trust is denied", async () => {
 		mkdirSync(join(projectDir, ".atomic"), { recursive: true });
 		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -261,7 +347,7 @@ describe("package commands", () => {
 			const stderr = errorSpy.mock.calls.map(([message]) => String(message)).join("\n");
 			expect(stderr).toContain('Unknown option --unknown for "install".');
 			expect(stderr).toContain('Use "atomic --help" or "atomic install <source> [-l] [--approve|--no-approve]".');
-			expect(process.exitCode).toBe(1);
+			expect(process.exitCode).toBe(2);
 		} finally {
 			errorSpy.mockRestore();
 		}
@@ -293,9 +379,9 @@ describe("package commands", () => {
 			releaseStderrDrain();
 			await expect(runPromise).resolves.toBeUndefined();
 
-			expect(process.exit).toHaveBeenCalledWith(1);
+			expect(process.exit).toHaveBeenCalledWith(2);
 			expect(logSpy).not.toHaveBeenCalled();
-			expect(process.exitCode).toBe(1);
+			expect(process.exitCode).toBe(2);
 		} finally {
 			if (!stderrDrainReleased) {
 				stderrDrainCallback?.();
@@ -319,7 +405,7 @@ describe("package commands", () => {
 			expect(stderr).toContain("Missing install source.");
 			expect(stderr).toContain("Usage: atomic install <source> [-l]");
 			expect(stderr).not.toContain("at ");
-			expect(process.exitCode).toBe(1);
+			expect(process.exitCode).toBe(2);
 		} finally {
 			errorSpy.mockRestore();
 		}
@@ -338,7 +424,7 @@ describe("package commands", () => {
 			await expect(main(["uninstall"])).resolves.toBeUndefined();
 			const missingErr = errorSpy.mock.calls.map(([message]) => String(message)).join("\n");
 			expect(missingErr).toContain("Missing remove source.");
-			expect(process.exitCode).toBe(1);
+			expect(process.exitCode).toBe(2);
 
 			process.exitCode = 0;
 			logSpy.mockClear();
