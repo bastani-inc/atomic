@@ -401,14 +401,41 @@ After a crash, **never** delete a SQLite `-wal` file by hand—doing so can lose
 
 ## Shared-history forks
 
-When you fork a session (`/fork`, `/clone`, `atomic --fork`, or a subagent with `context: "fork"`), SQLite and PostgreSQL stores do not duplicate the parent's history. The fork shares the parent's prior entries and stores only new entries added after the fork.
+A fork reuses the parent's stored entries instead of copying them. It shares each entry it keeps unchanged and in the parent's order, and stores every other entry itself.
 
-- **Fast and compact:** Forking a long session takes the same time as a short one and adds minimal storage overhead.
+This works when the fork and its parent are in the same SQLite or PostgreSQL store, and the store has been upgraded for shared history. SQLite stores upgrade automatically; a PostgreSQL store needs `atomic storage migrate` once (see [Older Atomic versions](#older-atomic-versions)). A fork into another store writes a self-contained copy.
+
+How much a fork stores depends on how you create it. The following table shows what each kind of fork carries and stores:
+
+| How you fork | What the fork carries | What the fork stores of the parent's history |
+| --- | --- | --- |
+| `atomic --fork` | The whole session, with every branch | None of it |
+| `/fork` or `/clone` | The branch up to the fork point | Only the entries it changes, such as the entry that follows a [label](/session-format#labelentry) (a bookmark set on an entry). It also writes the branch's labels again. |
+| A subagent with `context: "fork"` | The parent's context at the fork point | Every entry it adjusts for the child. See [Forked subagents](#forked-subagents). |
+
+Every kind of fork also has these properties:
+
 - **Zero setup on SQLite:** Handled automatically. On PostgreSQL, run `atomic storage migrate` once as the owner role (see [Older Atomic versions](#older-atomic-versions)).
 - **Independent copy semantics:** A fork shows the parent's history up to the fork point only. Later edits or deletes on the parent never alter the fork—before modifying shared history, Atomic detaches affected parts for forks, and deleting a parent hides it immediately while retaining shared segments until no fork needs them.
 - **Full copies on export:** Anything that exports a fork out of its store writes a self-contained copy: `/export`, `/share`, `atomic storage export`, and cross-store forks. (`atomic --export <file>` only converts an existing `.jsonl` file on disk to HTML and does not read SQLite or PostgreSQL stores.)
 
 JSONL directories and in-memory stores always write full copies on fork.
+
+### Forked subagents
+
+A forked subagent carries the parent's context, not its full history. That context is mostly the entries since the latest compaction. It also includes the settings, extension state, and saved tool outputs that the context needs.
+
+The fork adjusts that context for the child:
+
+- It leaves out records that belong to the parent alone, such as Intercom and subagent bookkeeping.
+- It turns messages that were delivered to the parent into plain context.
+- It links the remaining entries into one chain.
+
+The fork stores each entry it adjusts. Leaving out a record changes the link of the entry that follows it, so the fork stores that entry too. How many entries a fork stores depends on how much bookkeeping the parent's context holds.
+
+Most of the fork's work grows with the size of the parent's context, not of its whole history. Compacting the parent makes its forks cheaper. A fork can still read older history, for example a saved tool output that its context names.
+
+In one test on Linux (Atomic built from commit `75f5719ff7`), 100 other subagents were running, and the parent's context held 4,200 to 5,800 entries. Each fork stored 790 to 1,250 entries again, less than a third of the context. The forked subagent sent its first model request about 0.9 seconds later than a fresh subagent: 2.4 seconds instead of 1.5 seconds (median of 24 launches each). With no other subagents running, the difference was about 40 milliseconds.
 
 ### Older Atomic versions {#older-atomic-versions}
 
