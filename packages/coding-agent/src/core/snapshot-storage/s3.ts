@@ -2977,6 +2977,10 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		if (raw.size > this.tuning.multipartThresholdBytes && concurrency > 1) {
 			const rangeBytes = this.effectivePartBytes(raw.size);
 			if (raw.size > rangeBytes) {
+				// Unpinned ranges can come from a newer version than the HEAD saw (a re-stamp, or a repair of a bad copy):
+				// the downloaded file is verified either way, but the HEAD's ETag is remembered as verified only when every
+				// range came from that same version.
+				let rangesFromHeadVersion = raw.etag !== undefined;
 				try {
 					const { bytes } = await downloadRangesToFileAtomic({
 						destPath,
@@ -2996,14 +3000,17 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 								range: rangeHeader,
 								...(raw.etag !== undefined && expectedSha256 === undefined ? { "if-match": raw.etag } : {}),
 							};
-							const consume = async (res: Response, bodySignal: AbortSignal) => ({
-								status: res.status,
-								bytes: await collectStreamVerified(webStreamToAsyncIterable(res.body), {
-									storageUrl: this.url,
-									key,
-									signal: bodySignal,
-								}),
-							});
+							const consume = async (res: Response, bodySignal: AbortSignal) => {
+								if (res.headers.get("etag") !== raw.etag) rangesFromHeadVersion = false;
+								return {
+									status: res.status,
+									bytes: await collectStreamVerified(webStreamToAsyncIterable(res.body), {
+										storageUrl: this.url,
+										key,
+										signal: bodySignal,
+									}),
+								};
+							};
 							return presign !== undefined
 								? this.sendPresignedRequestWithBody(
 										"getToFile",
@@ -3018,7 +3025,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 									});
 						},
 					});
-					if (expectedSha256 !== undefined) {
+					if (expectedSha256 !== undefined && rangesFromHeadVersion) {
 						await this.verifiedMemo.record(key, expectedSha256, bytes, raw.etag);
 					}
 					return true;

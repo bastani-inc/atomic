@@ -1908,6 +1908,13 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 		if (raw.size > this.tuning.multipartThresholdBytes && concurrency > 1) {
 			const rangeBytes = this.effectivePartBytes(raw.size);
 			if (raw.size > rangeBytes) {
+				// Unpinned ranges can come from a newer version than the HEAD saw (a re-stamp, or a repair of a bad copy):
+				// the downloaded file is verified either way, but the HEAD's ETag is remembered as verified only when every
+				// range came from that same version.
+				let rangesFromHeadVersion = raw.etag !== undefined;
+				const noteRangeEtag = (etag: string | null): void => {
+					if (etag !== raw.etag) rangesFromHeadVersion = false;
+				};
 				try {
 					const { bytes } = await downloadRangesToFileAtomic({
 						destPath,
@@ -1928,14 +1935,17 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 								key,
 								"GET",
 								this.blobUrl(blobName),
-								async (res, bodySignal) => ({
-									status: res.status,
-									bytes: await collectStreamVerified(webStreamToAsyncIterable(res.body), {
-										storageUrl: this.url,
-										key,
-										signal: bodySignal,
-									}),
-								}),
+								async (res, bodySignal) => {
+									noteRangeEtag(res.headers.get("etag"));
+									return {
+										status: res.status,
+										bytes: await collectStreamVerified(webStreamToAsyncIterable(res.body), {
+											storageUrl: this.url,
+											key,
+											signal: bodySignal,
+										}),
+									};
+								},
 								{
 									headers: {
 										"x-ms-range": rangeHeader,
@@ -1949,7 +1959,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 							);
 						},
 					});
-					if (expectedSha256 !== undefined) {
+					if (expectedSha256 !== undefined && rangesFromHeadVersion) {
 						await this.verifiedMemo.record(key, expectedSha256, bytes, raw.etag);
 					}
 					return true;

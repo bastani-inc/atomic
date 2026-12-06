@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, open, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import {
 	createServer,
 	request as httpRequest,
@@ -1618,6 +1618,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 			let etag = '"before-touch"';
 			let rangedGets = 0;
 			let refusedRanges = 0;
+			let touchOnFirstRange = true;
 
 			const srv = await startHttpServer(async (req, res) => {
 				await readBody(req);
@@ -1653,7 +1654,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 				const end = Math.min(Number(match[2]), payload.byteLength - 1);
 				rangedGets += 1;
 				// A save on another machine re-stamps the object right after the first range is served.
-				if (rangedGets === 1) etag = '"after-touch"';
+				if (rangedGets === 1 && touchOnFirstRange) etag = '"after-touch"';
 				res.writeHead(206, {
 					...headers,
 					"content-length": String(end - start + 1),
@@ -1671,9 +1672,14 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 				retryBaseDelayMs: 5,
 				retryMaxDelayMs: 10,
 			};
-			const store =
+			// The verified-object memo lives in the cache folder: it may vouch only for a version every range came from.
+			const memoEntries = async (cacheDir: string) =>
+				(
+					await readdir(join(cacheDir, "verified-memo"), { recursive: true, withFileTypes: true }).catch(() => [])
+				).filter((entry) => entry.isFile()).length;
+			const openStore = (cacheDir: string) =>
 				provider === "azure"
-					? await openSnapshotObjectStore({
+					? openSnapshotObjectStore({
 							url: "az://devstoreaccount1/snapshots/wake",
 							azure: { endpoint: srv.url },
 							credential: {
@@ -1682,8 +1688,10 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 								expiresAt: "2099-01-01T00:00:00Z",
 							},
 							tuning,
+							cacheDir,
+							cacheWriteThrough: false,
 						})
-					: await openSnapshotObjectStore({
+					: openSnapshotObjectStore({
 							url: "s3://test-bucket/wake",
 							s3: { endpoint: srv.url, region: "us-east-1", forcePathStyle: true },
 							credential: {
@@ -1693,14 +1701,36 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 								expiresAt: "2099-01-01T00:00:00Z",
 							},
 							tuning,
+							cacheDir,
+							cacheWriteThrough: false,
 						});
+			const cacheDir = join(tempDir, `${provider}-memo`);
+			const store = await openStore(cacheDir);
 			try {
 				const dest = join(tempDir, `${provider}-base.bin`);
 				assert.equal(await store.getToFile(key, dest, { expectedSha256: hash }), true);
 				assert.ok(rangedGets >= 4, `expected a ranged read, saw ${rangedGets} ranged GETs`);
 				assert.equal(refusedRanges, 0);
 				assert.deepEqual(await readFile(dest), payload);
+				assert.equal(await memoEntries(cacheDir), 0, "the memo vouched for the version the ranges didn't read");
 
+				// When every range comes from the version the HEAD saw, that version is remembered as verified.
+				touchOnFirstRange = false;
+				rangedGets = 0;
+				const controlDir = join(tempDir, `${provider}-memo-control`);
+				const control = await openStore(controlDir);
+				try {
+					assert.equal(
+						await control.getToFile(key, join(tempDir, `${provider}-again.bin`), { expectedSha256: hash }),
+						true,
+					);
+				} finally {
+					await control.close();
+				}
+				assert.ok(rangedGets >= 4);
+				assert.equal(await memoEntries(controlDir), 1);
+
+				touchOnFirstRange = true;
 				etag = '"before-touch"';
 				rangedGets = 0;
 				await assert.rejects(
