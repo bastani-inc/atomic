@@ -8,6 +8,7 @@ export { TEST_TIMEOUT_MS };
 const setupFiles = [
 	"./test/helpers/provider-rate-limit-isolation.ts",
 	"./test/helpers/checkout-snapshot-isolation.ts",
+	"./test/helpers/broker-lag-setup.ts",
 ];
 
 /**
