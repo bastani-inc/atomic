@@ -85,13 +85,21 @@ h009)
   for i in 1 2 3 4; do head -c 52428800 /dev/urandom > $W/data$i.bin; done
   echo "(a) save with room (free $(freemb) MB):"; cd $R && A snapshots save --worktree $W
   F=$(( $(freemb) - 700 )); echo "filling ${F} MB…"; dd if=/dev/zero of=$R/p5-filler.bin bs=1048576 count=$F 2>&1 | tail -n 1; echo "filled: free now $(freemb) MB"
+  for k in 1 2 3 4 5 6; do [ "$(freemb)" -le 1000 ] && break; F=$(( $(freemb) - 700 )); echo "free still $(freemb) MB (APFS released purgeable space): filling ${F} MB more"; dd if=/dev/zero of=$R/p5-filler-$k.bin bs=1048576 count=$F 2>&1 | tail -n 1; done; echo "free before (b): $(freemb) MB"
   head -c 52428800 /dev/urandom > $W/data5.bin
   echo "(b) save with too little room:"; A snapshots save --worktree $W
   echo "mounted after: $(mount | grep " on $W (" | cut -d' ' -f1)"; echo ok > $W/probe-after-refusal.txt && echo "writable after: $(cat $W/probe-after-refusal.txt)"
   echo "status after:"; A snapshots status --worktree $W
-  rm -f $R/p5-filler.bin; echo "filler removed: free $(freemb) MB"
+  rm -f $R/p5-filler*.bin; echo "filler removed: free $(freemb) MB"
   echo "(c) save after freeing space:"; A snapshots save --worktree $W; } 2>&1 | tee "$OUT/h009-macos-$(uname -m).txt" ;;
-wprobe) bash "$S/probe-writer-save-mac.sh" 2>&1 | tee "$OUT/wprobe-macos-$(uname -m).txt" ;;
+t7218)
+  command -v tmux >/dev/null || brew install tmux >/dev/null 2>&1
+  bash "$S/t7178-setup.sh" $B/t7218 $HOME/p5t7218-img
+  python3 "$S/tui7218.py" local x $B/t7218/home $B/t7218/home/work/app "$OUT/t7218-macos-$(uname -m).json" > "$OUT/t7218-macos-$(uname -m).log" 2>&1; tail -5 "$OUT/t7218-macos-$(uname -m).log" ;;
+wprobe) WPROBE_ROOT=$HOME bash "$S/probe-writer-save-mac-p5.sh" 2>&1 | tee "$OUT/wprobe-macos-$(uname -m).txt"
+  echo "== same script with its root under TMPDIR=$TMPDIR (first run's layout): base create only" | tee -a "$OUT/wprobe-macos-$(uname -m).txt"
+  ( R=${TMPDIR:-/tmp}/wprobe-tmp; mkdir -p $R/home/.atomic/agent; printf '{ "snapshots": { "on": true, "storage": "file://%s/store", "imageDir": "%s/images", "baseCacheDir": "%s/bases" } }' $R $R $R > $R/home/.atomic/agent/settings.json; cat $R/home/.atomic/agent/settings.json; echo; cd $R && HOME=$R/home atomic snapshots base create --repo https://github.com/sindresorhus/slugify.git --ref main --json 2>&1 | tail -n 8 ) 2>&1 | tee -a "$OUT/wprobe-macos-$(uname -m).txt" ;;
+mp0500) bash "$S/mount-0500-mac.sh" 2>&1 | tee "$OUT/mp0500-macos-$(uname -m).txt" ;;
 openover) bash "$S/openover.sh" $B/openover "$OUT/openover-macos-$(uname -m).txt" ;;
 newuser) P5_OUTDIR=$OUT bash "$(dirname "$0")/../linux/newuser.sh" "$HEAD" ;;
 *) echo "unknown step $STEP"; exit 2 ;;
