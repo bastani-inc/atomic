@@ -173,6 +173,43 @@ describe("objects shared with earlier generations that age while a save or rollb
 		assert.deepEqual(readImageSlice(woke.imagePath, FAR), Buffer.alloc(BLOCK, 0xcc));
 	});
 
+	test("a save doesn't depend on a kept layer it stopped naming, even when that layer ages away before the head moves", async () => {
+		const env = await savedChain();
+		const base = manifestChunks(env.sandbox, env.gen1.snapshotId).find((c) => c.bucket === 0)!.dataKey;
+		writeImageBlock(env.imageA, BLOCK * 5, 0xab);
+		const gen2 = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		if (!gen2.saved) throw gen2.error;
+		const manifest = JSON.parse(
+			readFileSync(join(env.sandbox.storeDir, "manifests", `${gen2.snapshotId}.json`), "utf8"),
+		) as { diff: { buckets: { layers: { dataKey: string }[] }[] } };
+		// Bucket 0's patch layer is gone, so the next save stores the bucket whole and stops naming its first layer.
+		rmSync(objectPath(env.sandbox, manifest.diff.buckets[0]!.layers[1]!.dataKey));
+		writeImageBlock(env.imageA, FAR, 0xcc);
+		vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
+		const saved = await saveSnapshotInternal({
+			cwd: env.mountA,
+			chain: CHAIN,
+			onBeforeManifestPut: () => {
+				vi.setSystemTime(Date.now() + TWO_HOURS_MS);
+				rmSync(objectPath(env.sandbox, base));
+			},
+			...env.common,
+		});
+		vi.useRealTimers();
+		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+		if (!saved.saved) throw new Error("unreachable");
+		assert.equal(
+			manifestChunks(env.sandbox, saved.snapshotId).some((c) => c.dataKey === base),
+			false,
+		);
+
+		const woke = await restoreSnapshot({ cwd: env.sandbox.mount("fresh"), chain: CHAIN, ...env.common });
+		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xaa));
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 5), Buffer.alloc(BLOCK, 0xab));
+		assert.deepEqual(readImageSlice(woke.imagePath, FAR), Buffer.alloc(BLOCK, 0xcc));
+	});
+
 	test("a rollback stops before moving the head when an object it needs vanished meanwhile", async () => {
 		const env = await savedChain();
 		writeImageBlock(env.imageA, BLOCK * 4, 0xbb);

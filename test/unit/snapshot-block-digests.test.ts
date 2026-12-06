@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import {
 	BLOCK_DIGESTS_FILENAME,
 	blockCountOf,
@@ -14,6 +14,30 @@ import {
 } from "../../packages/coding-agent/src/core/snapshots/block-digests.js";
 
 const BLOCK = 4096;
+
+/** While `failWrite` is set, writing a file through a node:fs/promises handle fails with it. */
+const writes = vi.hoisted(() => ({ failWrite: undefined as Error | undefined }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const original = await importOriginal<typeof import("node:fs/promises")>();
+	return {
+		...original,
+		open: async (...args: Parameters<typeof original.open>) => {
+			const handle = await original.open(...args);
+			return new Proxy(handle, {
+				get(target, property) {
+					if (property === "writeFile" && writes.failWrite !== undefined) {
+						const error = writes.failWrite;
+						return async () => {
+							throw error;
+						};
+					}
+					const value = Reflect.get(target, property, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+		},
+	};
+});
 const dirs: string[] = [];
 afterEach(() => {
 	for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -94,6 +118,21 @@ describe("block digests kept for the head generation", () => {
 		mkdirSync(join(dir, BLOCK_DIGESTS_FILENAME));
 		await assert.rejects(writeBlockDigests(dir, binding, Buffer.concat([digest("a"), digest("b"), digest("c")])));
 		assert.deepEqual(readdirSync(dir), [BLOCK_DIGESTS_FILENAME]);
+	});
+
+	test("a write that fails part way leaves no file behind and reports the failure", async () => {
+		const dir = stateDir();
+		const full = new Error("ENOSPC: no space left on device");
+		writes.failWrite = full;
+		try {
+			await assert.rejects(
+				writeBlockDigests(dir, binding, Buffer.concat([digest("a"), digest("b"), digest("c")])),
+				(error) => error === full,
+			);
+		} finally {
+			writes.failWrite = undefined;
+		}
+		assert.deepEqual(readdirSync(dir), []);
 	});
 
 	test("counts a partial last block as a block", () => {

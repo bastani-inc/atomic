@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import {
 	collectSnapshotStoreGarbage,
 	openSnapshotObjectStore,
@@ -15,6 +15,7 @@ import {
 	flattenBucket,
 	materializeFullBucketLayer,
 	planBucketLayers,
+	reassembleBdiffFromBuckets,
 } from "../../packages/coding-agent/src/core/snapshots/bdiff-chunks.js";
 import { BLOCK_DIGESTS_FILENAME } from "../../packages/coding-agent/src/core/snapshots/block-digests.js";
 import { validateImageManifest } from "../../packages/coding-agent/src/core/snapshots/capture.js";
@@ -43,6 +44,34 @@ import {
 } from "../helpers/snapshot-image-fixtures.js";
 
 /** Edges of storing a diff in layers that the round-trip and save tests don't reach. */
+
+/** While `opened` is set, every file opened through node:fs/promises, and whether it was closed. */
+const files = vi.hoisted(() => ({ opened: undefined as { path: string; closed: boolean }[] | undefined }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const original = await importOriginal<typeof import("node:fs/promises")>();
+	return {
+		...original,
+		open: async (...args: Parameters<typeof original.open>) => {
+			const handle = await original.open(...args);
+			const opened = files.opened;
+			if (opened === undefined) return handle;
+			const entry = { path: String(args[0]), closed: false };
+			opened.push(entry);
+			return new Proxy(handle, {
+				get(target, property) {
+					if (property === "close") {
+						return async () => {
+							entry.closed = true;
+							await target.close();
+						};
+					}
+					const value = Reflect.get(target, property, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+		},
+	};
+});
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -173,6 +202,14 @@ describe("storing a bucket whole again from the diff", () => {
 			materializeFullBucketLayer(path, { ...bucket, rawSha256: "c".repeat(64) }, options),
 			changed,
 		);
+		// A bucket the diff no longer has at all.
+		await assert.rejects(
+			materializeFullBucketLayer(path, { ...bucket, bucket: 1 }, options),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "changed-during-save" &&
+				error.message === "Bucket 1 of the snapshot diff changed while it was saved; nothing was published.",
+		);
 	});
 
 	test("compaction reads only the buckets that are due, and refuses one whose bytes changed", async () => {
@@ -206,11 +243,113 @@ describe("storing a bucket whole again from the diff", () => {
 			due.map((p) => p.bucket.layers.map((l) => l.generation)),
 			[[5], [5]],
 		);
+		const changedBucket = (n: number) => (error: unknown) =>
+			isSnapshotError(error) &&
+			error.code === "changed-during-save" &&
+			error.retryable === true &&
+			error.message === `Bucket ${n} of the snapshot diff changed while it was saved; nothing was published.`;
 		const wrong = [{ ...patched[0]!, bucket: { ...patched[0]!.bucket, rawSha256: "c".repeat(64) } }];
 		await assert.rejects(
 			compactPlannedBuckets(path, wrong, { ...options, oldestKeptGeneration: 2 }),
-			(error) => isSnapshotError(error) && error.code === "changed-during-save" && error.retryable === true,
+			changedBucket(0),
 		);
+		// A bucket whose size or ranges the diff no longer has is refused, also when its bytes would match.
+		const resized = [{ ...patched[0]!, bucket: { ...patched[0]!.bucket, rawBytes: 2 * BLOCK } }];
+		await assert.rejects(
+			compactPlannedBuckets(path, resized, { ...options, oldestKeptGeneration: 2 }),
+			changedBucket(0),
+		);
+		const gone = [{ ...patched[0]!, bucket: { ...patched[0]!.bucket, bucket: 3 } }];
+		await assert.rejects(
+			compactPlannedBuckets(path, gone, { ...options, oldestKeptGeneration: 2 }),
+			changedBucket(3),
+		);
+	});
+
+	test("planning, compaction and storing a bucket again close every file they open", async () => {
+		const dir = tempDir();
+		const path = join(dir, "raw.bdiff");
+		writeFileSync(path, bdiff([[0, 1]], 8));
+		const options = { chunkSizeBytes: CHUNK, tempDir: join(dir, "t"), compression: "none" as const, generation: 1 };
+		files.opened = [];
+		const plan = await planBucketLayers(path, options);
+		const due = plan.buckets.map((p) => ({
+			...p,
+			bucket: { ...p.bucket, layers: [...p.bucket.layers, { ...p.bucket.layers[0]!, generation: 2 }] },
+		}));
+		await compactPlannedBuckets(path, due, { ...options, generation: 3, oldestKeptGeneration: 2 });
+		await assert.rejects(
+			compactPlannedBuckets(path, [{ ...due[0]!, bucket: { ...due[0]!.bucket, rawSha256: "c".repeat(64) } }], {
+				...options,
+				generation: 3,
+				oldestKeptGeneration: 2,
+			}),
+		);
+		await materializeFullBucketLayer(path, plan.buckets[0]!.bucket, options);
+		const opened = files.opened;
+		files.opened = undefined;
+		assert.ok(opened.filter((f) => f.path === path).length >= 4);
+		assert.deepEqual(
+			opened.filter((f) => !f.closed).map((f) => f.path),
+			[],
+		);
+	});
+
+	test("a patch layer holds the changed blocks and every block no kept layer holds, in order", async () => {
+		const dir = tempDir();
+		const options = { chunkSizeBytes: CHUNK, tempDir: join(dir, "t"), compression: "none" as const };
+		const first = join(dir, "first.bdiff");
+		writeFileSync(first, bdiff([[1, 1]], 8));
+		const head = (await planBucketLayers(first, { ...options, generation: 1 })).buckets[0]!;
+		// Blocks 0 and 2 are new; block 1 keeps the bytes the head's layer holds. The delta reports only block 2, and block
+		// 0 goes into the patch anyway, because no kept layer holds it.
+		const second = join(dir, "second.bdiff");
+		writeFileSync(
+			second,
+			bdiff(
+				[
+					[0, 7],
+					[1, 1],
+					[2, 9],
+				],
+				8,
+			),
+		);
+		const plan = await planBucketLayers(second, {
+			...options,
+			generation: 2,
+			headBuckets: [head.bucket],
+			delta: { changed: [{ offset: 2 * BLOCK, length: BLOCK }] },
+		});
+		const bucket = plan.buckets[0]!.bucket;
+		assert.equal(bucket.layers.length, 2);
+		assert.deepEqual(bucket.layers[1]!.ranges, [
+			{ offset: 0, length: BLOCK },
+			{ offset: 2 * BLOCK, length: BLOCK },
+		]);
+		assert.deepEqual(
+			readFileSync(plan.buckets[0]!.newLayers[0]!.filePath),
+			Buffer.concat([Buffer.alloc(BLOCK, 7), Buffer.alloc(BLOCK, 9)]),
+		);
+
+		const store = await openSnapshotObjectStore({ url: pathToFileURL(join(dir, "store")).toString() });
+		try {
+			for (const { layer, filePath } of [...head.newLayers, ...plan.buckets[0]!.newLayers]) {
+				const bytes = readFileSync(filePath);
+				await store.putIfAbsent(layer.dataKey, bytes, { sha256: layer.dataSha256, size: bytes.byteLength });
+			}
+			const out = join(dir, "out.bdiff");
+			await reassembleBdiffFromBuckets(store, {
+				targetSize: plan.targetSize,
+				baseSize: plan.baseSize,
+				chunkSizeBytes: CHUNK,
+				buckets: [bucket],
+				outBdiffPath: out,
+			});
+			assert.deepEqual(readFileSync(out).subarray(BLOCK), readFileSync(second).subarray(BLOCK));
+		} finally {
+			await store.close();
+		}
 	});
 });
 
@@ -312,6 +451,7 @@ describe("the stored manifest of a save", () => {
 	test("lists its objects sorted, and the strict check names what is wrong", async () => {
 		const env = await savedChain({ secondBucket: true });
 		const manifest = manifestOf(env, env.gen1.snapshotId);
+		assert.match(env.gen1.snapshotId, /^snap-[0-9a-f]{32}$/u);
 		assert.equal(manifest.blobs.length, 3);
 		assert.deepEqual(manifest.blobs, [...manifest.blobs].sort());
 		const corrupt = (patch: (m: typeof manifest) => void, detail: string) => {
@@ -405,13 +545,18 @@ describe("a chain whose base is in separate base storage", () => {
 			assert.equal(manifest.blobs.includes(prepared.base.compactKey), false);
 		};
 
+		listsItsData(gen1.snapshotId);
+		listsItsData(gen2.snapshotId);
+
 		const rolled = await rollbackSnapshot({ cwd: mount, chain: CHAIN, to: 1, ...common });
 		if (rolled.status !== "restored") throw new Error(`unexpected ${rolled.status}`);
 		const listed = await listSnapshotGenerations({ cwd: mount, chain: CHAIN, ...common });
 		assert.equal(listed.head?.generation, 3);
+		assert.match(listed.head!.snapshotId, /^snap-[0-9a-f]{32}$/u);
 		listsItsData(listed.head!.snapshotId);
 
 		const forked = await forkSnapshot({ fromChain: CHAIN, chain: "split-copy", generation: 2, ...common });
+		assert.match(forked.snapshotId, /^snap-[0-9a-f]{32}$/u);
 		listsItsData(forked.snapshotId);
 		const woke = await restoreSnapshot({ cwd: sandbox.mount("b"), chain: "split-copy", ...common });
 		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
@@ -490,6 +635,27 @@ describe("saving with block digests and kept layers", () => {
 			storedDataKeys(env.sandbox.storeDir).filter((key) => !named.has(key)),
 			[],
 		);
+	});
+});
+
+describe("forking a layered generation in the same storage", () => {
+	test("reuses the generation's stored layers and stores no new data object", async () => {
+		const env = await savedChain();
+		writeImageBlock(env.imageA, BLOCK * 5, 0xab);
+		const gen2 = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		if (!gen2.saved) throw gen2.error;
+		const before = storedDataKeys(env.sandbox.storeDir);
+		const forked = await forkSnapshot({ fromChain: CHAIN, chain: "same-store", ...env.common });
+		const source = manifestOf(env, gen2.snapshotId).diff.buckets as { layers: { dataKey: string }[] }[];
+		const target = manifestOf(env, forked.snapshotId).diff.buckets as {
+			layers: { dataKey: string; generation: number }[];
+		}[];
+		assert.deepEqual(
+			target.map((b) => b.layers.map((l) => l.dataKey)),
+			source.map((b) => b.layers.map((l) => l.dataKey)),
+		);
+		assert.ok(target.every((b) => b.layers.every((l) => l.generation === 1)));
+		assert.deepEqual(storedDataKeys(env.sandbox.storeDir), before);
 	});
 });
 
