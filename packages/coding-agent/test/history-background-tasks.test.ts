@@ -8,7 +8,11 @@ import { MemorySessionStore } from "../src/core/storage/session/memory-session-s
 import { SESSION_FORMAT_VERSION, type SessionStore } from "../src/core/storage/session/types.js";
 import { createHistoryRouter } from "../src/core/tools/history-protocol.js";
 import { DEFAULT_HISTORY_BUDGET } from "../src/core/tools/history-session.js";
-import { type HistoryTaskCompletionMessage, HistoryTaskRegistry } from "../src/core/tools/history-tasks.js";
+import {
+	BACKGROUND_HISTORY_TIME_MS,
+	type HistoryTaskCompletionMessage,
+	HistoryTaskRegistry,
+} from "../src/core/tools/history-tasks.js";
 import { createKillToolDefinition } from "../src/core/tools/kill.js";
 import { createReadToolDefinition } from "../src/core/tools/read.js";
 import type { InternalResourceContext } from "../src/core/tools/resource-selectors.js";
@@ -23,8 +27,6 @@ const ROUTER_TIME_BUDGET_MS = 40;
 const OBSERVATION_BUDGET_MS = 150;
 /** How long a waiting observation may take before the test calls it hung. */
 const SETTLE_WAIT_MS = 5_000;
-/** How long a background history task used to scan before it stopped with a continuation. */
-const OLD_TIME_LIMIT_MS = 300_000;
 /** Entries in a session that takes several store reads to scan. */
 const LONG_SESSION_ENTRIES = 1_000;
 /** How long a background search is given to reach its backtracking pattern before a foreground search starts. */
@@ -305,7 +307,7 @@ describe("background history tasks", () => {
 		await t.registry.close();
 	});
 
-	it("a history task has no time limit: it scans on past the old 300 seconds and delivers its whole result", async () => {
+	it("a history task stops at its time limit and says where to continue (#7111)", async () => {
 		// Long enough to take several reads. The first is answered, so the scan has started its time budget when the
 		// next one waits.
 		const { store, open, reads } = await gatedStore(
@@ -326,25 +328,192 @@ describe("background history tasks", () => {
 			taskIdOf(launched);
 			assert.match(
 				t.textOf(launched),
-				/It has no time limit: it runs until it finishes, kill stops it, or this session ends/,
+				/It runs for at most 2 minutes in all, then stops with a "continue with" URL if it has not finished/,
 			);
 			while (reads() < 2) await new Promise((resolve) => setImmediate(resolve));
-			await vi.advanceTimersByTimeAsync(OLD_TIME_LIMIT_MS + 60_000);
-			open();
+			await vi.advanceTimersByTimeAsync(BACKGROUND_HISTORY_TIME_MS + 1_000);
 			await t.noticeArrived;
 		} finally {
 			restoreClock();
+			open();
 		}
 		const [notice] = t.notices;
 		assert.equal(notice?.details.notification.status, "completed");
 		assert.match(
 			notice?.content ?? "",
-			new RegExp(`^history://sessions/slow:${LONG_SESSION_ENTRIES}: the NEEDLE is here$`, "m"),
+			/^history:\/\/sessions\/slow:0: \[searched no entries from entry 1 of 1000; the time budget ran out; continue with history:\/\/sessions\/slow\?cursor=1\]$/m,
 		);
-		assert.doesNotMatch(notice?.content ?? "", /time budget/);
 	});
 
-	it("kill stops a history task that has run past the old 300 seconds", async () => {
+	it("a history task stops at its time limit even when an early read used most of it (#7111)", async () => {
+		const base = new MemorySessionStore();
+		await base.create(
+			{ id: "slow", version: SESSION_FORMAT_VERSION, createdAt: new Date(BASE).toISOString(), cwd: PROJECT },
+			[entry(1, "first line"), entry(2, "the NEEDLE is here")],
+		);
+		const headerMs = BACKGROUND_HISTORY_TIME_MS - 20_000;
+		let headerAsked = false;
+		let entriesAsked = false;
+		// The session's header takes most of the time limit, and its entries never come.
+		const store = new Proxy(base, {
+			get(target, key) {
+				if (key === "searchIndex") return undefined;
+				if (key === "readHeader")
+					return async (...args: Parameters<MemorySessionStore["readHeader"]>) => {
+						headerAsked = true;
+						await new Promise((resolve) => setTimeout(resolve, headerMs));
+						return target.readHeader(...args);
+					};
+				if (key === "readEntryRange")
+					return (...args: Parameters<MemorySessionStore["readEntryRange"]>) => {
+						if (args[1].toSeq < args[1].fromSeq) return target.readEntryRange(...args);
+						entriesAsked = true;
+						return new Promise(() => {});
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		}) as SessionStore;
+		const t = tools(store);
+		const restoreClock = useFakeClock();
+		try {
+			taskIdOf(
+				await t.search({ pattern: "NEEDLE", paths: "history://sessions/slow", wait: { kind: "background" } }),
+			);
+			// The task's steps between reads wait for event-loop turns, not timers.
+			// The fake clock leaves `Date` alone, so it bounds these waits in real time.
+			const turnsUntil = async (done: () => boolean) => {
+				const until = Date.now() + SETTLE_WAIT_MS;
+				while (!done() && Date.now() < until) await new Promise((resolve) => setImmediate(resolve));
+			};
+			await turnsUntil(() => headerAsked);
+			await vi.advanceTimersByTimeAsync(headerMs);
+			await turnsUntil(() => entriesAsked);
+			assert.ok(entriesAsked, "the search went on to the entries");
+			await vi.advanceTimersByTimeAsync(BACKGROUND_HISTORY_TIME_MS - headerMs + 1_000);
+			await turnsUntil(() => t.notices.length > 0);
+			assert.equal(t.notices.length, 1, "the task ended at its time limit");
+		} finally {
+			restoreClock();
+		}
+		assert.match(
+			t.notices[0]?.content ?? "",
+			/^history:\/\/sessions\/slow:0: \[searched no entries from entry 1 of 2; the time budget ran out; continue with history:\/\/sessions\/slow\?cursor=1\]$/m,
+		);
+	});
+
+	it("a history task that searches several sessions stops at one time limit for all of them (#7111)", async () => {
+		const base = new MemorySessionStore();
+		for (const id of ["slow", "slower"])
+			await base.create(
+				{ id, version: SESSION_FORMAT_VERSION, createdAt: new Date(BASE).toISOString(), cwd: PROJECT },
+				[entry(1, "first line"), entry(2, "the NEEDLE is here")],
+			);
+		const asked = new Set<string>();
+		// Both sessions' entries never come.
+		const store = new Proxy(base, {
+			get(target, key) {
+				if (key === "searchIndex") return undefined;
+				if (key === "readEntryRange")
+					return (...args: Parameters<MemorySessionStore["readEntryRange"]>) => {
+						if (args[1].toSeq < args[1].fromSeq) return target.readEntryRange(...args);
+						asked.add(args[0]);
+						return new Promise(() => {});
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		}) as SessionStore;
+		const t = tools(store);
+		const restoreClock = useFakeClock();
+		try {
+			taskIdOf(
+				await t.search({
+					pattern: "NEEDLE",
+					paths: ["history://sessions/slow", "history://sessions/slower"],
+					wait: { kind: "background" },
+				}),
+			);
+			// The fake clock leaves `Date` alone, so it bounds these waits in real time.
+			const turnsUntil = async (done: () => boolean) => {
+				const until = Date.now() + SETTLE_WAIT_MS;
+				while (!done() && Date.now() < until) await new Promise((resolve) => setImmediate(resolve));
+			};
+			await turnsUntil(() => asked.has("slow"));
+			await vi.advanceTimersByTimeAsync(BACKGROUND_HISTORY_TIME_MS + 1_000);
+			// The second session starts after the time limit: it gets none of the time the first one used.
+			await turnsUntil(() => t.notices.length > 0);
+			assert.ok(!asked.has("slower"), "the second session is not read after the time limit");
+			assert.equal(t.notices.length, 1, "the task ended at its time limit");
+		} finally {
+			restoreClock();
+		}
+		const content = t.notices[0]?.content ?? "";
+		assert.match(
+			content,
+			/^history:\/\/sessions\/slow:0: \[searched no entries from entry 1 of 2; the time budget ran out; continue with history:\/\/sessions\/slow\?cursor=1\]$/m,
+		);
+		assert.match(
+			content,
+			/^history:\/\/sessions\/slower:0: \[the time budget ran out before this search started; continue with history:\/\/sessions\/slower\]$/m,
+		);
+	});
+
+	it("a history task past its time limit reads no more sessions and still says where to continue in each (#7111)", async () => {
+		const base = new MemorySessionStore();
+		const ids = Array.from({ length: 10 }, (_, index) => `stalled-${index}`);
+		for (const id of ids)
+			await base.create(
+				{ id, version: SESSION_FORMAT_VERSION, createdAt: new Date(BASE).toISOString(), cwd: PROJECT },
+				[entry(1, "the NEEDLE is here")],
+			);
+		const headersAsked: string[] = [];
+		// No session's header ever comes.
+		const store = new Proxy(base, {
+			get(target, key) {
+				if (key === "searchIndex") return undefined;
+				if (key === "readHeader")
+					return (id: string) => {
+						headersAsked.push(id);
+						return new Promise(() => {});
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		}) as SessionStore;
+		const t = tools(store);
+		const restoreClock = useFakeClock();
+		try {
+			taskIdOf(
+				await t.search({
+					pattern: "NEEDLE",
+					paths: ids.map((id) => `history://sessions/${id}`),
+					wait: { kind: "background" },
+				}),
+			);
+			// The fake clock leaves `Date` alone, so it bounds these waits in real time.
+			const turnsUntil = async (done: () => boolean) => {
+				const until = Date.now() + SETTLE_WAIT_MS;
+				while (!done() && Date.now() < until) await new Promise((resolve) => setImmediate(resolve));
+			};
+			await turnsUntil(() => headersAsked.length > 0);
+			await vi.advanceTimersByTimeAsync(BACKGROUND_HISTORY_TIME_MS + 1_000);
+			await turnsUntil(() => t.notices.length > 0);
+			assert.equal(
+				t.notices.length,
+				1,
+				"the task ended at its time limit, with no more time for the other sessions",
+			);
+		} finally {
+			restoreClock();
+		}
+		assert.deepEqual(headersAsked, ["stalled-0"], "no session is read after the time limit");
+		const content = t.notices[0]?.content ?? "";
+		for (const id of ids)
+			assert.match(content, new RegExp(`continue with history://sessions/${id}\\]`), `a continuation for ${id}`);
+	});
+
+	it("kill stops a history task that has run for most of its time limit", async () => {
 		const { store } = await gatedStore();
 		const t = tools(store);
 		const restoreClock = useFakeClock();
@@ -353,7 +522,7 @@ describe("background history tasks", () => {
 			id = taskIdOf(
 				await t.search({ pattern: "NEEDLE", paths: "history://sessions/slow", wait: { kind: "background" } }),
 			);
-			await vi.advanceTimersByTimeAsync(OLD_TIME_LIMIT_MS + 60_000);
+			await vi.advanceTimersByTimeAsync(BACKGROUND_HISTORY_TIME_MS - 10_000);
 		} finally {
 			restoreClock();
 		}

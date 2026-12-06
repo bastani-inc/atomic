@@ -24,12 +24,12 @@ function advances([seq, match, line]: Cursor, [nextSeq, nextMatch, nextLine]: Cu
 
 /** Only the built-in provider's leading entry-zero budget note can offer another page. The source never comes from output. */
 function budgetCursor(note: string, base: string): string | undefined {
-	const prefix = `${base}:0: [searched entries `;
+	const prefix = `${base}:0: [searched `;
 	const link = `; continue with ${base}?cursor=`;
 	const end = note.indexOf(link, prefix.length);
 	if (!note.startsWith(prefix) || !note.endsWith("]") || end < 0) return undefined;
 	if (
-		!/^\d+-\d+(?: of \d+)?; the (?:byte|row|time) budget ran out(?:; entry \d+ not searched(?:: the pattern ran past the time budget on it)?)?$/.test(
+		!/^(?:entries \d+-\d+(?: of \d+)?(?: and part of entry \d+)?|part of entry \d+(?: of \d+)?|no entries from entry \d+(?: of \d+)?); the (?:byte|row|scan|time) budget ran out(?:; entry \d+ not searched(?:: the pattern ran past the time budget on it)?)?$/.test(
 			note.slice(prefix.length, end),
 		)
 	)
