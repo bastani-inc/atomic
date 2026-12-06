@@ -1,0 +1,71 @@
+name: Nightly release dry run
+
+# Runs the Publish workflow as a dry run of main's head every night: it builds every native binding and release archive as
+# a release does and smokes each binary on its platform, the macOS archives on a Mac (scripts/smoke-macos-archive.sh,
+# Apple silicon natively and Intel under Rosetta). A regression in a release archive then shows within a day, not when a
+# release is cut. The dry run stages and publishes nothing. Not a pull request check. See docs/ci.md
+# ("Nightly release dry run").
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  dry-run:
+    name: Publish dry run
+    if: github.repository == 'bastani-inc/atomic'
+    # It only calls the GitHub API and waits, so it needs no Namespace cache or build tools.
+    runs-on: ubuntu-24.04
+    permissions:
+      # Starts the Publish workflow and reads its run.
+      actions: write
+      contents: read
+    # The dry run took 12 minutes (run 47663124297: native legs about 4 minutes, the payload 2, then the smokes); the
+    # rest leaves room for the dry run to wait its turn behind another one and for its runners to start.
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Start the Publish workflow as a dry run of this commit
+        id: start
+        env:
+          REF: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # A dry run's tag is the package version of the commit it builds: 0.0.0 on main.
+          version=$(gh api "repos/$GH_REPO/contents/packages/coding-agent/package.json?ref=$SHA" \
+            -H "Accept: application/vnd.github.raw+json" --jq .version)
+          run=$(gh api -X POST "repos/$GH_REPO/actions/workflows/publish.yml/dispatches" \
+            -f "ref=$REF" -f "inputs[tag]=$version" -f "inputs[source_ref]=$SHA" -f "inputs[dry_run]=true" \
+            -F return_run_details=true --jq .workflow_run_id)
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "Publish dry run of $SHA (version $version): https://github.com/$GH_REPO/actions/runs/$run"
+      - name: Wait for the dry run
+        env:
+          RUN: ${{ steps.start.outputs.run }}
+        run: gh run watch "$RUN" --exit-status --interval 60 > /dev/null
+      - name: Write the job summary
+        if: ${{ always() && steps.start.outputs.run != '' }}
+        env:
+          RUN: ${{ steps.start.outputs.run }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          conclusion=$(gh run view "$RUN" --json status,conclusion --jq 'if .status == "completed" then .conclusion else .status end')
+          {
+            echo "Publish dry run of \`$SHA\`: **$conclusion**, https://github.com/$GH_REPO/actions/runs/$RUN"
+            echo
+            gh run view "$RUN" --json jobs --jq '.jobs[] | select(.conclusion == "failure") | "- \(.name) failed: \(.url)"'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$conclusion" != success ]]; then
+            echo "::error::The Publish dry run of $SHA ended $conclusion: https://github.com/$GH_REPO/actions/runs/$RUN"
+          fi
