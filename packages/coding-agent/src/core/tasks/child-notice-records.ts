@@ -6,7 +6,7 @@ import { SessionDeletedError } from "../session-manager-errors.js";
 import { SessionNotFoundError } from "../storage/session/errors.js";
 import { MemorySessionStore } from "../storage/session/memory-session-store.js";
 import type { SessionStore } from "../storage/session/types.js";
-import type { NoticeRecords } from "./completion.ts";
+import type { NoticeRecords } from "./completion.js";
 
 /**
  * The notice records of the shells the subagent session `childId` of `store` launched in another session's task owner
