@@ -418,10 +418,7 @@ function captureIntercomRegistration(env: Record<string, string | undefined>): C
 
 describe("lazy intercom registration", () => {
 	test("registers the Pi-compatible public tool, command, and shortcut in normal sessions", () => {
-		const captured = captureIntercomRegistration({
-			PI_SUBAGENT_ORCHESTRATOR_TARGET: undefined,
-			ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET: undefined,
-		});
+		const captured = captureIntercomRegistration({});
 
 		assert.ok(captured.toolNames.includes("intercom"));
 		assert.equal(captured.toolNames.includes("contact_supervisor"), false);
@@ -432,10 +429,7 @@ describe("lazy intercom registration", () => {
 	});
 
 	test("uses Atomic/Pi-neutral model-visible wording for the public intercom tool", () => {
-		const captured = captureIntercomRegistration({
-			PI_SUBAGENT_ORCHESTRATOR_TARGET: undefined,
-			ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET: undefined,
-		});
+		const captured = captureIntercomRegistration({});
 		const intercomTool = captured.tools.find((tool) => tool.name === "intercom");
 		assert.ok(intercomTool);
 
@@ -452,10 +446,7 @@ describe("lazy intercom registration", () => {
 	});
 
 	test("guides model-visible sends to live sessions, without workflow-stage targets", () => {
-		const captured = captureIntercomRegistration({
-			PI_SUBAGENT_ORCHESTRATOR_TARGET: undefined,
-			ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET: undefined,
-		});
+		const captured = captureIntercomRegistration({});
 		const intercomTool = captured.tools.find((tool) => tool.name === "intercom");
 		assert.ok(intercomTool);
 		const targetDescription = (intercomTool.parameters as { properties?: { to?: { description?: string } } })
@@ -466,18 +457,22 @@ describe("lazy intercom registration", () => {
 		assert.match(guidance, /retries recoverable disconnects internally up to three times/);
 	});
 
-	test("registers contact_supervisor when PI or ATOMIC subagent bridge metadata exists", () => {
-		const piCaptured = captureIntercomRegistration({ PI_SUBAGENT_ORCHESTRATOR_TARGET: "parent" });
-		const atomicCaptured = captureIntercomRegistration({ ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET: "parent" });
+	test("registers the same tools when the retired subagent bridge variables are set", () => {
+		const captured = captureIntercomRegistration({
+			ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET: "parent",
+			PI_SUBAGENT_ORCHESTRATOR_TARGET: "parent",
+			ATOMIC_SUBAGENT_INTERCOM_SESSION_NAME: "worker-1",
+			PI_SUBAGENT_INTERCOM_SESSION_NAME: "worker-1",
+		});
 
-		assert.ok(piCaptured.toolNames.includes("contact_supervisor"));
-		assert.ok(atomicCaptured.toolNames.includes("contact_supervisor"));
+		assert.equal(captured.toolNames.includes("contact_supervisor"), false);
+		assert.deepEqual(captured.toolNames, captureIntercomRegistration({}).toolNames);
 	});
 });
 
 describe("detachable Intercom calls (#4326)", () => {
-	test("the session-visible tools admit only reply waits for detachment before the broker's routing mode is known (#4326)", () => {
-		const captured = captureIntercomRegistration({ ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET: "parent" });
+	test("the intercom tool admits only reply waits for detachment before the broker's routing mode is known (#4326)", () => {
+		const captured = captureIntercomRegistration({});
 		const mayDetach = (name: string, params: Record<string, string>): boolean => {
 			const detachable = captured.tools.find((tool) => tool.name === name)?.detachable;
 			return typeof detachable === "function" ? detachable(params as never) : detachable === true;
@@ -486,9 +481,6 @@ describe("detachable Intercom calls (#4326)", () => {
 		for (const action of ["send", "reply", "list", "pending", "status", "join", "leave", "groups"]) {
 			assert.equal(mayDetach("intercom", { action }), false, action);
 		}
-		assert.equal(mayDetach("contact_supervisor", { reason: "need_decision", message: "?" }), true);
-		assert.equal(mayDetach("contact_supervisor", { reason: "interview_request" }), true);
-		assert.equal(mayDetach("contact_supervisor", { reason: "progress_update", message: "done" }), false);
 	});
 });
 
