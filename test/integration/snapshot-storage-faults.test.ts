@@ -312,7 +312,14 @@ interface CopyS3Object {
 	etag: string;
 	sha256: string;
 	size: number;
+	/** The base64 SHA-256 checksum HEAD reports, as S3 does for an object uploaded with one. */
+	checksum?: string;
+	/** Which answers carry the ETag header: both (the default), only GET, or neither. */
+	etagOn?: "both" | "get" | "none";
 }
+
+/** A copy answered with HTTP 200 and this body instead of being made, or `embedded-error` for an `InternalError`. */
+type CopyAnswer = "embedded-error" | { readonly body: string };
 
 /**
  * Mock S3 for `touch`: PUT stores an object, a PUT with `x-amz-copy-source` copies one under
@@ -328,19 +335,26 @@ async function startCopyS3Server(): Promise<{
 	readonly beforeNextCopy: ((object: CopyS3Object) => CopyS3Object)[];
 	/** Changes applied to the object just before the next GET requests are answered, one per GET. */
 	readonly beforeNextGet: ((object: CopyS3Object) => CopyS3Object)[];
-	/** `embedded-error` answers the next copy requests with HTTP 200 and an `<Error>` document, one per copy. */
-	readonly copyAnswers: "embedded-error"[];
+	/** Answers for the next copy requests, one per copy, instead of making them. */
+	readonly copyAnswers: CopyAnswer[];
+	/** Where a made copy's answer names the new ETag: its `<CopyObjectResult>` (the default) or only an ETag header. */
+	readonly copyResult: { etagIn: "body" | "header" };
+	/** GET requests answered so far. */
+	readonly gets: () => number;
 	readonly etagFor: (bytes: Uint8Array) => string;
 }> {
 	const objects = new Map<string, CopyS3Object>();
 	const copies: Record<string, string | undefined>[] = [];
 	const beforeNextCopy: ((object: CopyS3Object) => CopyS3Object)[] = [];
 	const beforeNextGet: ((object: CopyS3Object) => CopyS3Object)[] = [];
-	const copyAnswers: "embedded-error"[] = [];
+	const copyAnswers: CopyAnswer[] = [];
+	const copyResult: { etagIn: "body" | "header" } = { etagIn: "body" };
+	let getCount = 0;
 	const etagFor = (bytes: Uint8Array) => `"${createHash("md5").update(bytes).digest("hex")}"`;
 	let copySeq = 0;
 	const srv = await startHttpServer(async (req, res) => {
 		const key = decodeURIComponent(new URL(req.url ?? "/", "http://127.0.0.1").pathname);
+		if (req.method === "GET") getCount += 1;
 		const getChange = req.method === "GET" ? beforeNextGet.shift() : undefined;
 		const stored = objects.get(key);
 		if (getChange && stored) objects.set(key, getChange(stored));
@@ -361,11 +375,14 @@ async function startCopyS3Server(): Promise<{
 					"x-amz-meta-sha256": req.headers["x-amz-meta-sha256"] as string | undefined,
 				};
 				copies.push(copy);
-				if (copyAnswers.shift() === "embedded-error") {
-					copy.answer = "embedded-error";
+				const answer = copyAnswers.shift();
+				if (answer !== undefined) {
+					copy.answer = answer === "embedded-error" ? "embedded-error" : "answered";
 					res.writeHead(200, { "content-type": "application/xml" });
 					res.end(
-						'<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>InternalError</Code><Message>We encountered an internal error. Please try again.</Message></Error>',
+						answer === "embedded-error"
+							? '<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>InternalError</Code><Message>We encountered an internal error. Please try again.</Message></Error>'
+							: answer.body,
 					);
 					return;
 				}
@@ -381,8 +398,13 @@ async function startCopyS3Server(): Promise<{
 				const sha256 = req.headers["x-amz-meta-sha256"];
 				objects.set(key, { ...source, etag, sha256: typeof sha256 === "string" ? sha256 : source.sha256 });
 				copy.answer = "copied";
-				res.writeHead(200, { "content-type": "application/xml" });
-				res.end(`<CopyObjectResult><ETag>${etag}</ETag></CopyObjectResult>`);
+				if (copyResult.etagIn === "header") {
+					res.writeHead(200, { "content-type": "application/xml", etag });
+					res.end("<CopyObjectResult><LastModified>2026-12-06T00:00:00.000Z</LastModified></CopyObjectResult>");
+				} else {
+					res.writeHead(200, { "content-type": "application/xml" });
+					res.end(`<CopyObjectResult><ETag>${etag}</ETag></CopyObjectResult>`);
+				}
 				return;
 			}
 			const sha256 = String(req.headers["x-amz-meta-sha256"] ?? "");
@@ -396,16 +418,73 @@ async function startCopyS3Server(): Promise<{
 			res.end();
 			return;
 		}
+		const etagOn = existing.etagOn ?? "both";
 		res.writeHead(200, {
 			"content-length": String(existing.size),
-			etag: existing.etag,
-			"x-amz-meta-sha256": existing.sha256,
+			...(etagOn === "both" || (etagOn === "get" && req.method === "GET") ? { etag: existing.etag } : {}),
+			...(existing.sha256 !== "" ? { "x-amz-meta-sha256": existing.sha256 } : {}),
+			...(existing.checksum !== undefined ? { "x-amz-checksum-sha256": existing.checksum } : {}),
 			"last-modified": new Date().toUTCString(),
 			date: new Date().toUTCString(),
 		});
 		res.end(req.method === "GET" ? existing.data : undefined);
 	});
-	return { ...srv, objects, copies, beforeNextCopy, beforeNextGet, copyAnswers, etagFor };
+	return {
+		...srv,
+		objects,
+		copies,
+		beforeNextCopy,
+		beforeNextGet,
+		copyAnswers,
+		copyResult,
+		gets: () => getCount,
+		etagFor,
+	};
+}
+
+const TOUCH_CREDENTIAL_TYPES = ["aws-presigned", "aws-session"] as const;
+
+/** A store on the `startCopyS3Server` mock, signing with a presign callback or with SigV4 keys. */
+function openTouchStore(
+	serverUrl: string,
+	credentialType: (typeof TOUCH_CREDENTIAL_TYPES)[number],
+	maxRetries = 0,
+): ReturnType<typeof openSnapshotObjectStore> {
+	return openSnapshotObjectStore({
+		url: "s3://presign-bucket/touch-tenant",
+		...(credentialType === "aws-presigned"
+			? {
+					credential: {
+						type: "aws-presigned" as const,
+						presign: async (r: { readonly bucket: string; readonly key: string }) =>
+							`${serverUrl}/${r.bucket}/${r.key}?X-Amz-Signature=ok`,
+					},
+				}
+			: {
+					s3: { endpoint: serverUrl, region: "us-east-1", forcePathStyle: true },
+					env: { AWS_ACCESS_KEY_ID: "test", AWS_SECRET_ACCESS_KEY: "test" },
+				}),
+		tuning: { maxRetries, retryBaseDelayMs: 1, retryMaxDelayMs: 2 },
+	});
+}
+
+/** Puts an object straight into the mock, as another writer would, and returns its key. */
+function seedTouchObject(
+	srv: { readonly objects: Map<string, CopyS3Object> },
+	text: string,
+	object: Partial<CopyS3Object> = {},
+): { readonly key: string; readonly sha: string } {
+	const bytes = Buffer.from(text);
+	const sha = sha256Bytes(bytes);
+	const key = dataObjectKey(sha);
+	srv.objects.set(`/presign-bucket/touch-tenant/${key}`, {
+		data: bytes,
+		etag: '"seeded"',
+		sha256: sha,
+		size: bytes.byteLength,
+		...object,
+	});
+	return { key, sha };
 }
 
 describe("Snapshot storage fault injection, resumed multipart, credential rotation, and tenant isolation", () => {
@@ -2926,6 +3005,443 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		);
 		assert.deepEqual(aborted, ["upload-3", "upload-4"]);
 		assert.deepEqual(completes, []);
+		await store.close();
+	});
+
+	it("S3: touch reads a copy answered with HTTP 200 and an error document as the error it names", async () => {
+		const srv = await startCopyS3Server();
+		serversToClose.push(srv.close);
+		for (const credentialType of TOUCH_CREDENTIAL_TYPES) {
+			const store = await openTouchStore(srv.url, credentialType);
+			const { key, sha } = seedTouchObject(srv, `embedded copy errors (${credentialType})`);
+			srv.objects.get(`/presign-bucket/touch-tenant/${key}`)!.checksum = Buffer.from(sha, "hex").toString("base64");
+			const touchFails = async (body: string, expected: (err: SnapshotStoreError) => boolean) => {
+				srv.copyAnswers.push({ body });
+				await assert.rejects(
+					() => store.touch(key, { expectedSha256: sha }),
+					(err: unknown) => err instanceof SnapshotStoreError && err.operation === "touch" && expected(err),
+					`${credentialType}: ${body}`,
+				);
+			};
+			const causeMessage = (err: SnapshotStoreError) => (err.cause as Error | undefined)?.message;
+
+			await touchFails(
+				"<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>",
+				(err) => err.code === "access-denied",
+			);
+			await touchFails("<Error><Code>SlowDown</Code></Error>", (err) => err.code === "throttled");
+			await touchFails(
+				"<Error><Code>NotARealCode</Code></Error>",
+				(err) =>
+					err.code === "unreachable" && causeMessage(err) === "Copy answered HTTP 200 with error InternalError",
+			);
+			await touchFails(
+				"<Error><Message>No code</Message></Error>",
+				(err) =>
+					err.code === "unreachable" && causeMessage(err) === "Copy answered HTTP 200 with error InternalError",
+			);
+			// A code outside an <Error> document doesn't count.
+			await touchFails(
+				"<CopyPartResult><Code>AccessDenied</Code></CopyPartResult>",
+				(err) =>
+					err.code === "unreachable" && causeMessage(err) === "Copy answered HTTP 200 without a CopyObjectResult",
+			);
+			await touchFails(
+				"not an XML document",
+				(err) =>
+					err.code === "unreachable" && causeMessage(err) === "Copy answered HTTP 200 without a CopyObjectResult",
+			);
+			// A precondition failure is re-checked once, then reported.
+			srv.copyAnswers.push({ body: "<Error><Code>PreconditionFailed</Code></Error>" });
+			await touchFails(
+				"<Error><Code>PreconditionFailed</Code></Error>",
+				(err) => err.code === "precondition-failed",
+			);
+			// A missing object is untouched, not an error.
+			srv.copyAnswers.push({ body: '<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code></Error>' });
+			assert.equal(await store.touch(key, { expectedSha256: sha }), false, credentialType);
+			assert.equal(srv.objects.get(`/presign-bucket/touch-tenant/${key}`)?.etag, '"seeded"');
+			await store.close();
+		}
+	});
+
+	it("S3: touch stamps the recorded SHA-256, or none, and reports a missing object as untouched", async () => {
+		const srv = await startCopyS3Server();
+		serversToClose.push(srv.close);
+		for (const credentialType of TOUCH_CREDENTIAL_TYPES) {
+			const store = await openTouchStore(srv.url, credentialType);
+			srv.copies.length = 0;
+			const recorded = seedTouchObject(srv, `recorded sha (${credentialType})`);
+			assert.equal(await store.touch(recorded.key), true);
+			const unrecorded = seedTouchObject(srv, `no recorded sha (${credentialType})`, { sha256: "" });
+			assert.equal(await store.touch(unrecorded.key), true);
+			assert.equal(await store.touch(dataObjectKey("f".repeat(64))), false);
+			assert.deepEqual(
+				srv.copies.map((c) => [c["x-amz-copy-source-if-match"], c["x-amz-meta-sha256"], c.answer]),
+				[
+					['"seeded"', recorded.sha, "copied"],
+					['"seeded"', undefined, "copied"],
+				],
+				credentialType,
+			);
+			await store.close();
+		}
+	});
+
+	it("S3: touch moves the verified-object memo to the ETag in the copy's answer", async () => {
+		const srv = await startCopyS3Server();
+		serversToClose.push(srv.close);
+		for (const credentialType of TOUCH_CREDENTIAL_TYPES) {
+			for (const etagIn of ["body", "header"] as const) {
+				srv.copyResult.etagIn = etagIn;
+				const store = await openTouchStore(srv.url, credentialType);
+				const bytes = new TextEncoder().encode(`memo follows the copy (${credentialType}, ${etagIn})`);
+				const sha = sha256Bytes(bytes);
+				const key = dataObjectKey(sha);
+				await store.putIfAbsent(key, bytes, { sha256: sha, size: bytes.byteLength });
+				const getsBefore = srv.gets();
+				assert.equal(await store.touch(key, { expectedSha256: sha }), true);
+				const deduped = await store.putIfAbsent(key, bytes, { sha256: sha, size: bytes.byteLength });
+				assert.equal(deduped.created, false);
+				assert.equal(srv.gets(), getsBefore, `${credentialType}, ETag in ${etagIn}: no read-back after a touch`);
+				await store.close();
+			}
+		}
+		srv.copyResult.etagIn = "body";
+	});
+
+	it("S3: touch copies an object of 5 GiB minus one byte in one request, also with presigned credentials", async () => {
+		const srv = await startCopyS3Server();
+		serversToClose.push(srv.close);
+		for (const credentialType of TOUCH_CREDENTIAL_TYPES) {
+			const store = await openTouchStore(srv.url, credentialType);
+			srv.copies.length = 0;
+			const sha = "a".repeat(64);
+			const key = dataObjectKey(sha);
+			srv.objects.set(`/presign-bucket/touch-tenant/${key}`, {
+				data: Buffer.alloc(0),
+				etag: '"largest-single-copy"',
+				sha256: sha,
+				size: 5 * 1024 * 1024 * 1024 - 1,
+				checksum: Buffer.from(sha, "hex").toString("base64"),
+			});
+			assert.equal(await store.touch(key, { expectedSha256: sha }), true, credentialType);
+			assert.deepEqual(
+				srv.copies.map((c) => [c["x-amz-copy-source-if-match"], c.answer]),
+				[['"largest-single-copy"', "copied"]],
+			);
+			await store.close();
+		}
+	});
+
+	it("S3: touch names the version its read-back hashed, and refuses to copy when S3 names none", async () => {
+		const srv = await startCopyS3Server();
+		serversToClose.push(srv.close);
+		for (const credentialType of TOUCH_CREDENTIAL_TYPES) {
+			const store = await openTouchStore(srv.url, credentialType);
+			srv.copies.length = 0;
+			// HEAD names no ETag; a matching server checksum alone doesn't name a version, so touch reads the object.
+			const headless = seedTouchObject(srv, `etag on GET only (${credentialType})`, {
+				etag: '"from-get"',
+				etagOn: "get",
+			});
+			srv.objects.get(`/presign-bucket/touch-tenant/${headless.key}`)!.checksum = Buffer.from(
+				headless.sha,
+				"hex",
+			).toString("base64");
+			assert.equal(await store.touch(headless.key, { expectedSha256: headless.sha }), true);
+			assert.deepEqual(
+				srv.copies.map((c) => c["x-amz-copy-source-if-match"]),
+				['"from-get"'],
+			);
+
+			const nameless = seedTouchObject(srv, `no etag anywhere (${credentialType})`, { etagOn: "none" });
+			await assert.rejects(
+				() => store.touch(nameless.key, { expectedSha256: nameless.sha }),
+				(err: unknown) =>
+					err instanceof SnapshotStoreError &&
+					err.code === "request-rejected" &&
+					err.operation === "touch" &&
+					err.retryable === false &&
+					err.summary ===
+						`S3 answered for "${nameless.key}" without an ETag, so touch can't name the version it checked` &&
+					err.hint === "Use an S3-compatible service that returns ETag headers on HEAD and GET.",
+			);
+
+			const mismatched = seedTouchObject(srv, `recorded sha differs (${credentialType})`, {
+				sha256: "c".repeat(64),
+			});
+			await assert.rejects(
+				() => store.touch(mismatched.key, { expectedSha256: mismatched.sha }),
+				(err: unknown) =>
+					err instanceof SnapshotStoreError &&
+					err.code === "corrupt" &&
+					err.summary ===
+						`Checksum mismatch touching "${mismatched.key}": expected SHA-256 ${mismatched.sha}, metadata has ${"c".repeat(64)}`,
+			);
+			assert.equal(srv.copies.length, 1, `${credentialType}: no copy after a refusal`);
+			await store.close();
+		}
+	});
+
+	it("S3: a touch's signal stops its copy", async () => {
+		const srv = await startCopyS3Server();
+		serversToClose.push(srv.close);
+		for (const credentialType of TOUCH_CREDENTIAL_TYPES) {
+			const store = await openTouchStore(srv.url, credentialType);
+			const { key, sha } = seedTouchObject(srv, `aborted copy (${credentialType})`);
+			srv.objects.get(`/presign-bucket/touch-tenant/${key}`)!.checksum = Buffer.from(sha, "hex").toString("base64");
+			const controller = new AbortController();
+			srv.beforeNextCopy.push((object) => {
+				controller.abort();
+				return object;
+			});
+			await assert.rejects(
+				() => store.touch(key, { expectedSha256: sha, signal: controller.signal }),
+				(err: unknown) => err instanceof SnapshotStoreError && err.code === "aborted",
+				credentialType,
+			);
+			await store.close();
+		}
+	});
+
+	it("S3: a multipart touch sends exact ranges, the stamp, and a well-formed completion, and fails on a bad answer", async () => {
+		const size = 5 * 1024 * 1024 * 1024 + 1;
+		const sha = "e".repeat(64);
+		const checksum = Buffer.from(sha, "hex").toString("base64");
+		let initBody = "<InitiateMultipartUploadResult><UploadId>upload-1</UploadId></InitiateMultipartUploadResult>";
+		let completeBody = '<CompleteMultipartUploadResult><ETag>"touched"</ETag></CompleteMultipartUploadResult>';
+		const inits: Record<string, string | undefined>[] = [];
+		const ranges: string[] = [];
+		const completes: { contentType: string | undefined; body: string }[] = [];
+		const aborted: string[] = [];
+		const srv = await startHttpServer(async (req, res) => {
+			const url = new URL(req.url ?? "/", "http://127.0.0.1");
+			const body = (await readBody(req)).toString();
+			if (req.method === "HEAD") {
+				res.writeHead(200, {
+					"content-length": String(size),
+					etag: '"v1"',
+					"x-amz-meta-sha256": sha,
+					"x-amz-checksum-sha256": checksum,
+					"last-modified": new Date().toUTCString(),
+				});
+				res.end();
+				return;
+			}
+			if (req.method === "POST" && url.searchParams.has("uploads")) {
+				inits.push({
+					"x-amz-meta-sha256": req.headers["x-amz-meta-sha256"] as string | undefined,
+					"x-amz-meta-touched_at": req.headers["x-amz-meta-touched_at"] as string | undefined,
+				});
+				res.writeHead(200, { "content-type": "application/xml" });
+				res.end(initBody);
+				return;
+			}
+			if (req.method === "PUT" && url.searchParams.has("partNumber")) {
+				const part = Number(url.searchParams.get("partNumber"));
+				ranges.push(String(req.headers["x-amz-copy-source-range"]));
+				// Part 2 names its ETag only in a header.
+				res.writeHead(200, { "content-type": "application/xml", ...(part === 2 ? { etag: '"p2"' } : {}) });
+				res.end(
+					part === 2
+						? "<CopyPartResult></CopyPartResult>"
+						: `<CopyPartResult><ETag>"p${part}"</ETag></CopyPartResult>`,
+				);
+				return;
+			}
+			if (req.method === "POST" && url.searchParams.has("uploadId")) {
+				completes.push({ contentType: req.headers["content-type"], body });
+				res.writeHead(200, { "content-type": "application/xml" });
+				res.end(completeBody);
+				return;
+			}
+			if (req.method === "DELETE") {
+				aborted.push(url.searchParams.get("uploadId") ?? "");
+				res.writeHead(204);
+				res.end();
+				return;
+			}
+			res.writeHead(400);
+			res.end();
+		});
+		serversToClose.push(srv.close);
+		const store = await openTouchStore(srv.url, "aws-session");
+		const key = dataObjectKey(sha);
+
+		assert.equal(await store.touch(key, { expectedSha256: sha }), true);
+		assert.equal(inits.length, 1);
+		assert.equal(inits[0]!["x-amz-meta-sha256"], sha);
+		assert.match(inits[0]!["x-amz-meta-touched_at"] ?? "", /^\d{4}-\d{2}-\d{2}T/u);
+		assert.equal(ranges.length, 11);
+		assert.deepEqual(
+			[ranges[0], ranges[1], ranges[10]],
+			["bytes=0-536870911", "bytes=536870912-1073741823", "bytes=5368709120-5368709120"],
+		);
+		assert.equal(completes.length, 1);
+		assert.equal(completes[0]!.contentType, "application/xml");
+		assert.ok(
+			completes[0]!.body.startsWith(
+				'<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;p1&quot;</ETag></Part><Part><PartNumber>2</PartNumber><ETag>&quot;p2&quot;</ETag></Part>',
+			),
+			completes[0]!.body,
+		);
+		assert.ok(
+			completes[0]!.body.endsWith(
+				"<Part><PartNumber>11</PartNumber><ETag>&quot;p11&quot;</ETag></Part></CompleteMultipartUpload>",
+			),
+		);
+
+		// A completion answered with HTTP 200 and an error document fails the touch and aborts the upload.
+		completeBody = "<Error><Code>InternalError</Code></Error>";
+		await assert.rejects(
+			() => store.touch(key, { expectedSha256: sha }),
+			(err: unknown) => err instanceof SnapshotStoreError && err.code === "unreachable" && err.operation === "touch",
+		);
+		assert.deepEqual(aborted, ["upload-1"]);
+
+		// An initiation answer without an upload ID is refused without copying anything.
+		initBody = "<InitiateMultipartUploadResult></InitiateMultipartUploadResult>";
+		ranges.length = 0;
+		await assert.rejects(
+			() => store.touch(key, { expectedSha256: sha }),
+			(err: unknown) =>
+				err instanceof SnapshotStoreError &&
+				err.code === "unreachable" &&
+				err.operation === "touch" &&
+				err.retryable === false &&
+				err.summary === `S3 multipart touch returned no UploadId for "${key}"` &&
+				err.hint === "Check S3 multipart copy support.",
+		);
+		assert.equal(ranges.length, 0);
+		await store.close();
+	});
+
+	it("S3 presigned: a throwing presign callback's error names the request and the fix", async () => {
+		const store = await openSnapshotObjectStore({
+			url: "s3://presign-bucket/tenant-b",
+			credential: {
+				type: "aws-presigned",
+				presign: async () => {
+					throw new Error("refused");
+				},
+			},
+		});
+		const nextHead = {
+			version: 1 as const,
+			generation: 1,
+			writerId: "w1",
+			snapshotId: "snap-1",
+			manifestKey: "manifests/snap-1.json",
+			manifestSha256: "a".repeat(64),
+			baseFingerprint: "base",
+			updatedAt: "2026-12-06T00:00:00.000Z",
+		};
+		await assert.rejects(
+			() => store.compareAndSwapHead("chain", nextHead, { expectedHeadGeneration: 0 }),
+			(err: unknown) =>
+				err instanceof SnapshotStoreError &&
+				err.summary ===
+					'The aws-presigned callback threw instead of signing PUT "tenant-b/heads/chain.json" in bucket "presign-bucket"' &&
+				err.hint ===
+					"Make the host's presign callback sign PUT, GET and HEAD requests, with the headers it is given, for every key under this storage URL. Atomic does not retry a request whose presign callback throws.",
+		);
+		// Checked before any request: a first head must have generation 1.
+		await assert.rejects(
+			() => store.compareAndSwapHead("chain", { ...nextHead, generation: 2 }, { expectedHeadGeneration: 0 }),
+			(err: unknown) =>
+				err instanceof SnapshotStoreError &&
+				err.code === "chain-conflict" &&
+				err.operation === "compareAndSwapHead",
+		);
+		await store.close();
+	});
+
+	it("S3 presigned: a callback that edits the headers it is given can't change a retried head write", async () => {
+		let etag: string | undefined;
+		let failNextPut = true;
+		const wire: (string | undefined)[] = [];
+		const srv = await startHttpServer(async (req, res) => {
+			const body = await readBody(req);
+			if (req.method === "PUT") {
+				const ifMatch = req.headers["if-match"] as string | undefined;
+				const ifNoneMatch = req.headers["if-none-match"] as string | undefined;
+				wire.push(ifMatch ?? ifNoneMatch);
+				if (failNextPut) {
+					failNextPut = false;
+					res.writeHead(503, { "content-type": "application/xml" });
+					res.end("<Error><Code>SlowDown</Code></Error>");
+					return;
+				}
+				if ((ifNoneMatch === "*" && etag !== undefined) || (ifMatch !== undefined && ifMatch !== etag)) {
+					res.writeHead(412, { "content-type": "application/xml" });
+					res.end("<Error><Code>PreconditionFailed</Code></Error>");
+					return;
+				}
+				etag = `"${createHash("md5").update(body).digest("hex")}"`;
+				res.writeHead(200, { etag });
+				res.end();
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		});
+		serversToClose.push(srv.close);
+		const store = await openSnapshotObjectStore({
+			url: "s3://presign-bucket/heads-tenant",
+			credential: {
+				type: "aws-presigned",
+				presign: async (r) => {
+					const edited = r as { headers?: Record<string, string> };
+					delete edited.headers?.["if-none-match"];
+					return `${srv.url}/${r.bucket}/${r.key}?X-Amz-Signature=ok`;
+				},
+			},
+			tuning: { maxRetries: 1, retryBaseDelayMs: 1, retryMaxDelayMs: 2 },
+		});
+		const created = await store.compareAndSwapHead(
+			"chain",
+			{
+				version: 1,
+				generation: 1,
+				writerId: "w1",
+				snapshotId: "snap-1",
+				manifestKey: "manifests/snap-1.json",
+				manifestSha256: "a".repeat(64),
+				baseFingerprint: "base",
+				updatedAt: "2026-12-06T00:00:00.000Z",
+			},
+			{ expectedHeadGeneration: 0 },
+		);
+		assert.equal(created.etag, etag);
+		assert.deepEqual(wire, ["*", "*"], "both attempts send If-None-Match: *");
+		await store.close();
+	});
+
+	it("S3 presigned: putConditional replaces the object that has the given ETag", async () => {
+		const srv = await startCopyS3Server();
+		serversToClose.push(srv.close);
+		const store = await openTouchStore(srv.url, "aws-presigned");
+		const good = Buffer.from("the bytes this key names");
+		const sha = sha256Bytes(good);
+		const key = dataObjectKey(sha);
+		srv.objects.set(`/presign-bucket/touch-tenant/${key}`, {
+			data: Buffer.from("corrupt bytes"),
+			etag: '"corrupt"',
+			sha256: sha,
+			size: 13,
+		});
+		const result = await (
+			store as unknown as {
+				putConditional(
+					key: string,
+					source: Uint8Array,
+					options: { sha256: string; size: number; ifMatchEtag: string },
+				): Promise<{ created: boolean; etag?: string }>;
+			}
+		).putConditional(key, good, { sha256: sha, size: good.byteLength, ifMatchEtag: '"corrupt"' });
+		assert.equal(result.created, true);
+		assert.deepEqual(srv.objects.get(`/presign-bucket/touch-tenant/${key}`)?.data, good);
 		await store.close();
 	});
 
