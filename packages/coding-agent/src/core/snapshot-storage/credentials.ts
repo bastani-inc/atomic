@@ -110,7 +110,7 @@ export function validateHostCredential(
 				code: "credentials-invalid",
 				storageUrl,
 				summary: `${originLabel} (azure-sas) holds no usable SAS: it has no "sig" parameter`,
-				hint: 'Write the SAS query string that Azure returned, for example "sv=...&se=...&sr=d&sp=rcw&sig=...".',
+				hint: 'Write the whole SAS query string that Azure returned, with its sig parameter, for example "sv=...&se=...&sr=...&sp=...&sig=...".',
 				retryable: false,
 			});
 		}

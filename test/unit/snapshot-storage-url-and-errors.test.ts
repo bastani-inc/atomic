@@ -11,6 +11,7 @@ import {
 	resolveSnapshotStorageConfig,
 	toOpenSnapshotObjectStoreOptions,
 } from "../../packages/coding-agent/src/core/snapshot-storage/config.js";
+import { validateHostCredential } from "../../packages/coding-agent/src/core/snapshot-storage/credentials.js";
 import {
 	isRetryableSnapshotStoreError,
 	redactStorageSecrets,
@@ -182,6 +183,17 @@ describe("snapshot storage URL parsing, key validation, and error redaction", ()
 		const vec = new TextEncoder().encode("123456789");
 		assert.equal(new Crc32cHasher().update(vec.subarray(0, 4)).update(vec.subarray(4)).digestUint32(), 0xe3069283);
 		assert.equal(crc32cBase64Bytes(vec), "4waSgw==");
+	});
+
+	it("shows a SAS without a signature an example SAS that survives redaction whole", () => {
+		assert.throws(
+			() => validateHostCredential({ type: "azure-sas", sas: "sv=2025-01-05&sr=d" }, "azure", "az://acct/c/p"),
+			(err: unknown) =>
+				err instanceof SnapshotStoreError &&
+				err.code === "credentials-invalid" &&
+				err.hint ===
+					'Write the whole SAS query string that Azure returned, with its sig parameter, for example "sv=...&se=...&sr=...&sp=...&sig=...".',
+		);
 	});
 
 	it("rejects prefix traversal in URLs and object keys", () => {
