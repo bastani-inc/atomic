@@ -516,6 +516,11 @@ export interface SnapshotImageDiskSpace {
 	readonly freeBytes: number;
 	/** What the image can still take as it fills (its full size less what it already holds), plus 1 GiB spare. */
 	readonly neededBytes: number;
+	/**
+	 * When the image folder's file system is itself a file on another disk (a loop device, as for an XFS `reflink=1`
+	 * folder kept in a file) and that disk is the shorter of room: that file. `dir` is then the folder holding it.
+	 */
+	readonly loopFile?: string;
 }
 
 export type SnapshotSaveReport =
