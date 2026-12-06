@@ -774,10 +774,11 @@ export async function signInMcpServer(options: {
 		} = pending.load() ?? { serverUrl };
 		pending.save(rest);
 	};
-	/** Remove the stored credentials this sign-in copied, unless another holder replaced them. Under the refresh lock. */
+	/** Remove the stored credentials this sign-in copied, unless another holder changed them. Under the refresh lock. */
 	const discardStored = async (view: McpOAuthStateStore) => {
 		try {
-			if ((await view.load())?.tokens?.access_token === stored?.tokens?.access_token) await view.save({ serverUrl });
+			// Compared whole, as before refreshing: credentials another holder saved meanwhile stay.
+			if (credentialsOf(await view.load()) === credentialsOf(stored)) await view.save({ serverUrl });
 		} catch (error) {
 			if (!(error instanceof McpCredentialsChangedError)) throw error;
 		}

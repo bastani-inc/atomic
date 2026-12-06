@@ -193,6 +193,58 @@ describe("MCP OAuth state written by overlapping holders", () => {
 		assert.equal((await second.forServer("issues", server.url).load())?.tokens?.refresh_token, "refresh-newer");
 	});
 
+	it("a scope sign-in doesn't erase credentials another holder saved after it copied them (#7275)", async () => {
+		const { server, first, second, writeLikeEarlierVersion } = await signedIn();
+		// The copy can't be used: an earlier version saved it without recording its authorization server.
+		writeLikeEarlierVersion((state) => {
+			const { issuedBy: _issuedBy, ...rest } = state;
+			return rest;
+		});
+		const store = first.forServer("issues", server.url);
+		const other = second.forServer("issues", server.url);
+		// Right after the sign-in copies the state, another holder saves new credentials with the same access token.
+		const watched: McpOAuthServerStore = {
+			...store,
+			fenced: () => {
+				const fenced = store.fenced();
+				let copied = false;
+				return {
+					load: async () => {
+						const state = await fenced.load();
+						if (!copied && state?.tokens) {
+							copied = true;
+							const origin = new URL(server.url).origin;
+							await other.save({
+								...state,
+								tokens: { ...state.tokens, refresh_token: "refresh-newer" },
+								issuedBy: { issuer: origin, tokenEndpoint: `${origin}/token` },
+							});
+						}
+						return state;
+					},
+					save: (state) => fenced.save(state),
+					exclusive: () => fenced.exclusive(),
+				};
+			},
+		};
+		const controller = new AbortController();
+		await assert.rejects(
+			signInMcpServer({
+				serverUrl: server.url,
+				store: watched,
+				settings: {},
+				challenge: { error: "insufficient_scope", scope: "issues:write" },
+				// Stop at the browser: what matters is what the sign-in did to the stored state before it.
+				prompt: {
+					showAuthorizationUrl: () => setTimeout(() => controller.abort(), 0),
+					promptForRedirectUrl: waitForAbort,
+				},
+				signal: controller.signal,
+			}),
+		);
+		assert.equal((await other.load())?.tokens?.refresh_token, "refresh-newer");
+	});
+
 	it("deletes the sign-in before revoking it, so a revocation that never answers leaves nothing stored (#7275)", async () => {
 		const { server, first } = await signedIn();
 		server.offerRevocation("stall");
