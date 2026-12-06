@@ -153,9 +153,17 @@ export function addToUnreleased(changelog: string, fragments: readonly Fragment[
 	return [...lines.slice(0, start), ...rendered, ...lines.slice(end)].join("\n");
 }
 
-/** Parses every fragment; returns them by package, or the problems found. */
-export function checkFragments(root: string): { fragments: Map<string, Fragment[]>; problems: string[] } {
+/**
+ * Parses every fragment and works out each package's changelog with them collected, without writing anything; returns
+ * them by package, or the problems found (a fragment, or a changelog `collect` couldn't add them to).
+ */
+export function checkFragments(root: string): {
+	fragments: Map<string, Fragment[]>;
+	collected: Map<string, string>;
+	problems: string[];
+} {
 	const fragments = new Map<string, Fragment[]>();
+	const collected = new Map<string, string>();
 	const problems: string[] = [];
 	for (const [name, paths] of findFragments(root)) {
 		if (!existsSync(join(root, "packages", name, "CHANGELOG.md"))) {
@@ -171,19 +179,32 @@ export function checkFragments(root: string): { fragments: Map<string, Fragment[
 				problems.push(error.message);
 			}
 		}
+		if (parsed.length === paths.length) {
+			try {
+				collected.set(
+					name,
+					addToUnreleased(readFileSync(join(root, "packages", name, "CHANGELOG.md"), "utf8"), parsed),
+				);
+			} catch (error) {
+				if (!(error instanceof FragmentError)) throw error;
+				problems.push(`packages/${name}/CHANGELOG.md: ${error.message}`);
+			}
+		}
 		fragments.set(name, parsed);
 	}
-	return { fragments, problems };
+	return { fragments, collected, problems };
 }
 
-/** Moves every fragment into its package's `## [Unreleased]` and deletes it; returns the moved paths. */
+/**
+ * Moves every fragment into its package's `## [Unreleased]` and deletes it; returns the moved paths. Every changelog is
+ * worked out before anything is written, so a fragment or changelog `check` refuses leaves every file as it was.
+ */
 export function collectFragments(root: string): string[] {
-	const { fragments, problems } = checkFragments(root);
+	const { fragments, collected, problems } = checkFragments(root);
 	if (problems.length > 0) throw new FragmentError(problems.join("\n"));
+	for (const [name, text] of collected) writeFileSync(join(root, "packages", name, "CHANGELOG.md"), text);
 	const moved: string[] = [];
-	for (const [name, list] of fragments) {
-		const changelogPath = join(root, "packages", name, "CHANGELOG.md");
-		writeFileSync(changelogPath, addToUnreleased(readFileSync(changelogPath, "utf8"), list));
+	for (const list of fragments.values()) {
 		for (const fragment of list) {
 			rmSync(join(root, fragment.path));
 			moved.push(fragment.path);

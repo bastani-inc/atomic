@@ -146,6 +146,30 @@ describe("changelog fragments", () => {
 		}
 	});
 
+	test("check and collect refuse a changelog without an Unreleased section, and collect then writes nothing", () => {
+		const root = mkdtempSync(join(tmpdir(), "atomic-changelog-fragments-"));
+		try {
+			for (const name of ["a-first", "b-second"])
+				mkdirSync(join(root, "packages", name, "changelog.d"), { recursive: true });
+			writeFileSync(join(root, "packages", "a-first", "CHANGELOG.md"), changelog);
+			writeFileSync(join(root, "packages", "a-first", "changelog.d", "x.md"), "### Fixed\n\n- From a\n");
+			const noUnreleased = "# Changelog\n\n## [0.10.31] - 2026-12-05\n\n### Fixed\n\n- Released fix\n";
+			writeFileSync(join(root, "packages", "b-second", "CHANGELOG.md"), noUnreleased);
+			writeFileSync(join(root, "packages", "b-second", "changelog.d", "y.md"), "### Fixed\n\n- From b\n");
+
+			assert.deepEqual(checkFragments(root).problems, [
+				'packages/b-second/CHANGELOG.md: the changelog has no "## [Unreleased]" heading.',
+			]);
+			assert.throws(() => collectFragments(root), FragmentError);
+			assert.equal(readFileSync(join(root, "packages", "a-first", "CHANGELOG.md"), "utf8"), changelog);
+			assert.equal(readFileSync(join(root, "packages", "b-second", "CHANGELOG.md"), "utf8"), noUnreleased);
+			assert.ok(existsSync(join(root, "packages", "a-first", "changelog.d", "x.md")));
+			assert.ok(existsSync(join(root, "packages", "b-second", "changelog.d", "y.md")));
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	test("the repository's own fragments can be collected", () => {
 		assert.deepEqual(checkFragments(repoRoot).problems, []);
 	});
