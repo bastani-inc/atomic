@@ -256,6 +256,11 @@ export async function assertNoSecretsInChangedRanges(options: SecretScanOptions)
 		length: end - start,
 	}));
 	options.signal?.throwIfAborted();
+	// The native module sets the `onabort` of the signal it is given, so it gets a signal of its own, which the caller's
+	// stops through a listener: a handler the caller set on its signal stays as it is.
+	const scanStop = new AbortController();
+	const stopScan = (): void => scanStop.abort();
+	options.signal?.addEventListener("abort", stopScan, { once: true });
 	let found: { readonly pattern: number; readonly offset: number } | undefined | null;
 	try {
 		found = await loadNativeBlockdiff().secretScanFind({
@@ -264,11 +269,13 @@ export async function assertNoSecretsInChangedRanges(options: SecretScanOptions)
 			changed: changed.map(({ offset, length }) => ({ offset, length })),
 			patterns: forms.map((form) => form.bytes),
 			edges: forms.map((form) => form.edge),
-			...(options.signal !== undefined ? { signal: options.signal } : {}),
+			signal: scanStop.signal,
 		});
 	} catch (error) {
 		options.signal?.throwIfAborted();
 		throw scanReadError(error);
+	} finally {
+		options.signal?.removeEventListener("abort", stopScan);
 	}
 	// A save whose signal aborted stops here, whatever the scan found.
 	options.signal?.throwIfAborted();

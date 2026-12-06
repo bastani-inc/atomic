@@ -1283,8 +1283,9 @@ export interface SearchResult {
 
 /**
  * Looks for every pattern in the `reads` parts of the image in one pass and returns the counted match that starts
- * first (by offset, then by pattern index), or `null`. A read that fails, a part that ends past the image's end, and
- * a stopped scan reject.
+ * first (by offset, then by pattern index), or `null`. A part that ends past the image's end (checked before any
+ * read), a read that fails, and a scan whose `signal` aborts during the call reject. Once a counted match is known,
+ * windows that start after it aren't read.
  */
 export declare function secretScanFind(options: SecretScanOptions): Promise<SecretScanMatch | undefined | null>
 
@@ -1303,7 +1304,10 @@ export interface SecretScanOptions {
    * reopened. It is duplicated, so the caller keeps and closes its own.
    */
   fd?: number
-  /** The parts of the image to read. A part that ends past the image's end refuses. */
+  /**
+   * The parts of the image to read. Each is checked against the image's size before anything is read, and one that
+   * ends past it rejects.
+   */
   reads: Array<SecretScanRange>
   /** The ranges that count as uploaded. A match counts only when it, widened by its pattern's edge, overlaps one. */
   changed: Array<SecretScanRange>
@@ -1311,7 +1315,11 @@ export interface SecretScanOptions {
   patterns: Array<Buffer>
   /** How far each pattern's match is widened on both sides before the overlap check, by pattern index. */
   edges: Array<number>
-  /** Stops the scan, which then rejects. */
+  /**
+   * An `AbortSignal` that stops the scan when it aborts during the call; the scan then rejects. Only an abort after
+   * the call starts is seen, so check the signal before calling. The binding sets the signal's `onabort`, so pass a
+   * signal of the caller's own rather than one a caller handed in.
+   */
   signal?: unknown
 }
 

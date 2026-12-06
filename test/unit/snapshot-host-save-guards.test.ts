@@ -480,6 +480,26 @@ describe("scanning the changed ranges of an image", () => {
 		},
 	);
 
+	test("leaves a handler the caller set on its signal in place", async () => {
+		const sandbox = createSnapshotSandbox();
+		const image = join(sandbox.root, "small.img");
+		writeFileSync(image, Buffer.alloc(BLOCK, 0x20));
+		const controller = new AbortController();
+		let calls = 0;
+		controller.signal.onabort = () => {
+			calls += 1;
+		};
+		await assertNoSecretsInChangedRanges({
+			source: { path: image },
+			ranges: [{ offset: 0, length: BLOCK }],
+			size: BLOCK,
+			values: [Buffer.from("anything")],
+			signal: controller.signal,
+		});
+		controller.abort();
+		assert.equal(calls, 1);
+	});
+
 	test("refuses when the image can't be read in full, rather than passing", async () => {
 		const sandbox = createSnapshotSandbox();
 		const image = join(sandbox.root, "short.img");

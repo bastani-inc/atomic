@@ -44,7 +44,8 @@ pub struct SecretScanOptions<'env> {
 	/// An open descriptor of the image (a Windows `HANDLE` on Windows), read with positioned reads and never
 	/// reopened. It is duplicated, so the caller keeps and closes its own.
 	pub fd: Option<i64>,
-	/// The parts of the image to read. A part that ends past the image's end refuses.
+	/// The parts of the image to read. Each is checked against the image's size before anything is read, and one that
+	/// ends past it rejects.
 	pub reads: Vec<SecretScanRange>,
 	/// The ranges that count as uploaded. A match counts only when it, widened by its pattern's edge, overlaps one.
 	pub changed: Vec<SecretScanRange>,
@@ -52,7 +53,9 @@ pub struct SecretScanOptions<'env> {
 	pub patterns: Vec<Buffer>,
 	/// How far each pattern's match is widened on both sides before the overlap check, by pattern index.
 	pub edges: Vec<u32>,
-	/// Stops the scan, which then rejects.
+	/// An `AbortSignal` that stops the scan when it aborts during the call; the scan then rejects. Only an abort after
+	/// the call starts is seen, so check the signal before calling. The binding sets the signal's `onabort`, so pass a
+	/// signal of the caller's own rather than one a caller handed in.
 	pub signal: Option<Unknown<'env>>,
 }
 
@@ -162,9 +165,23 @@ fn scan(job: ScanJob) -> Result<Option<(u32, u64)>, BlockdiffError> {
 	if job.edges.len() != job.patterns.len() {
 		return Err(BlockdiffError::invalid_input("edges must list one edge per pattern"));
 	}
+	let size = job
+		.file
+		.metadata()
+		.map_err(|err| BlockdiffError::io("can't read the image's size", err))?
+		.len();
+	if let Some(&(offset, length)) =
+		job.reads.iter().find(|&&(offset, length)| offset + length > size)
+	{
+		return Err(BlockdiffError::corrupt(format!(
+			"the image ended at byte {size}, before the part to read at bytes {offset} to {}",
+			offset + length
+		)));
+	}
 	let changed = merged(job.changed);
 	if changed.is_empty() {
-		return Ok(None);
+		// Nothing counts as uploaded, so nothing is read; a stop still rejects.
+		return if job.cancel.aborted() { Err(stopped()) } else { Ok(None) };
 	}
 	// No prefilter: on data that looks random, as compressed files and Git packs do, a prefilter's candidates come so
 	// often that the scan takes twice as long, while the automaton alone runs at the same speed on any data.
@@ -264,8 +281,9 @@ fn scan(job: ScanJob) -> Result<Option<(u32, u64)>, BlockdiffError> {
 }
 
 /// Looks for every pattern in the `reads` parts of the image in one pass and returns the counted match that starts
-/// first (by offset, then by pattern index), or `null`. A read that fails, a part that ends past the image's end, and
-/// a stopped scan reject.
+/// first (by offset, then by pattern index), or `null`. A part that ends past the image's end (checked before any
+/// read), a read that fails, and a scan whose `signal` aborts during the call reject. Once a counted match is known,
+/// windows that start after it aren't read.
 #[napi(js_name = "secretScanFind")]
 pub fn secret_scan_find<'env>(
 	env: &'env Env,
@@ -453,6 +471,38 @@ mod tests {
 		})
 		.unwrap_err();
 		assert!(error.to_string().contains("the scan was stopped"), "{error}");
+	}
+
+	#[test]
+	fn a_stopped_scan_with_nothing_counted_as_uploaded_reports_it() {
+		let error = scan(ScanJob {
+			file: file_with(&[b' '; 4096]),
+			reads: vec![(0, 4096)],
+			changed: vec![],
+			patterns: vec![b"anything".to_vec()],
+			edges: vec![0],
+			cancel: CancelToken::new(Some(0), None),
+			threads: 1,
+		})
+		.unwrap_err();
+		assert!(error.to_string().contains("the scan was stopped"), "{error}");
+	}
+
+	#[test]
+	fn a_part_past_the_end_refuses_even_when_an_earlier_window_holds_a_match() {
+		let mut contents = vec![b' '; 4096];
+		contents[100..108].copy_from_slice(b"NEEDLE!!");
+		let error = scan(ScanJob {
+			file: file_with(&contents),
+			reads: vec![(0, 4096), (8192, 4096)],
+			changed: vec![(0, 4096), (8192, 4096)],
+			patterns: vec![b"NEEDLE!!".to_vec()],
+			edges: vec![0],
+			cancel: CancelToken::default(),
+			threads: 1,
+		})
+		.unwrap_err();
+		assert!(error.to_string().contains("the image ended at byte 4096"), "{error}");
 	}
 
 	#[test]
