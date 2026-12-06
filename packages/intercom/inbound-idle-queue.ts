@@ -31,6 +31,19 @@ export function planIdleBatch(entries: readonly InboundMessageEntry[]): IdleBatc
 }
 
 /**
+ * How messages a busy main session kept waiting past the bound are sent together: saved as cards while it works, and
+ * read at its next step, as task completion notices are. Not as a follow-up: a session that keeps taking steering, such
+ * as one answering notices from many subagents, never stops, so it would never read a follow-up.
+ */
+export function busySessionDeliveryOptions(entries: readonly InboundMessageEntry[]) {
+  return {
+    triggerTurn: planIdleBatch(entries).triggerTurn,
+    persistWhenStreaming: true,
+    stageAdmissionKeys: entries.map((entry) => `intercom:${entry.message.id}`),
+  } as const;
+}
+
+/**
  * FIFO ownership for ordinary inbound messages accepted while the parent is
  * busy. A terminal barrier may claim only entries from its exact child session
  * target; unrelated children retain their original queue positions.

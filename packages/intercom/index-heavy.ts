@@ -99,7 +99,7 @@ import {
   frameHistoricalSupervisorUpdate,
   framePreStartPendingStageMessage,
 } from "./incoming-message-delivery.js";
-import { InboundIdleQueue, planIdleBatch } from "./inbound-idle-queue.js";
+import { busySessionDeliveryOptions, InboundIdleQueue, planIdleBatch } from "./inbound-idle-queue.js";
 import {
   consumedIntercomMessageIds,
   DurableInbox,
@@ -786,24 +786,16 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
       isCurrent: () => Boolean(getLiveContext(ctx, generation)),
     }).catch(() => {});
   }
-  /**
-   * Delivers messages a busy main session kept waiting past {@link BUSY_SESSION_WAIT_BOUND_MS} together: saved as cards
-   * while the session works, and read at its next step, as task completion notices are. Not as a follow-up: a session
-   * that keeps taking steering, such as one answering notices from many subagents, would never read a follow-up.
-   */
+  /** Delivers messages a busy main session kept waiting past {@link BUSY_SESSION_WAIT_BOUND_MS} together, at its next step. */
   async function deliverToBusySession(entries: InboundMessageEntry[], ctx: ExtensionContext, generation: number): Promise<void> {
     const batch = planIdleBatch(entries);
     if (batch.replyContext) replyTracker.queueTurnContext({ from: batch.replyContext.from, message: batch.replyContext.message, receivedAt: Date.now() });
     const messages = entries.map(buildIncomingCustomMessage);
-    const options = {
-      triggerTurn: batch.triggerTurn,
-      persistWhenStreaming: true,
-      stageAdmissionKeys: entries.map((entry) => `intercom:${entry.message.id}`),
-    } as const;
+    const options = busySessionDeliveryOptions(entries);
     await retryStableDelivery({
       deliver: () => typeof atomic.sendMessages === "function"
         ? Promise.resolve(atomic.sendMessages(messages, options))
-        : Promise.all(entries.map((entry) => sendIncomingMessage(entry, "followUp", generation, false))).then(() => {}),
+        : Promise.all(entries.map((entry) => sendIncomingMessage(entry, "prelude", generation, false))).then(() => {}),
       isCurrent: () => Boolean(getLiveContext(ctx, generation)),
     }).catch(() => {});
   }
