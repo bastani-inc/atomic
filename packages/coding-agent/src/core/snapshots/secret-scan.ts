@@ -1,7 +1,8 @@
 /**
  * The secret scan a host asks for with `atomic snapshots host save --scan-secrets-file <file>`: before any upload, every byte
  * range the save would upload is read back from the same point-in-time copy the diff was made from, widened on both
- * sides so a value that crosses a range edge is still found, and the save refuses when a listed value appears.
+ * sides so a value that crosses a range edge is still found, and the save refuses when a listed value appears in UTF-8,
+ * UTF-16LE or UTF-16BE.
  */
 
 import { constants as fsConstants, open, read } from "node:fs";
@@ -20,6 +21,13 @@ const MIN_SECRET_VALUE_BYTES = 8;
 const MAX_SECRET_VALUE_BYTES = 64 * 1024;
 /** How much of the image one read covers. */
 const SCAN_WINDOW_BYTES = 8 * 1024 * 1024;
+
+/** The forms of a value the scan looks for: Windows stores most text, credentials included, as UTF-16. */
+const SCANNED_ENCODINGS = [
+	{ name: "UTF-8", encode: (utf8: Buffer) => utf8 },
+	{ name: "UTF-16LE", encode: (utf8: Buffer) => Buffer.from(utf8.toString("utf8"), "utf16le") },
+	{ name: "UTF-16BE", encode: (utf8: Buffer) => Buffer.from(utf8.toString("utf8"), "utf16le").swap16() },
+] as const;
 
 function invalidSecretsFile(path: string, reason: string): SnapshotError {
 	return new SnapshotError({
@@ -126,6 +134,7 @@ export interface SecretScanOptions {
 	readonly ranges: readonly BlockdiffChunkRange[];
 	/** The image's size; reads never go past it. */
 	readonly size: number;
+	/** Each value's UTF-8 bytes; the scan also looks for its UTF-16LE and UTF-16BE forms. */
 	readonly values: readonly Buffer[];
 	readonly signal?: AbortSignal;
 }
@@ -164,13 +173,16 @@ function overlapsChangedRange(sortedRanges: readonly BlockdiffChunkRange[], star
 }
 
 /**
- * Refuses with `secret-in-diff` when a listed value overlaps a byte the save would upload. Each changed range is
- * read widened by the longest value's length minus one, so a value that only partly falls inside a changed range is
- * found too. A read that fails refuses rather than passing.
+ * Refuses with `secret-in-diff` when a listed value, in UTF-8, UTF-16LE or UTF-16BE, overlaps a byte the save would
+ * upload. Each changed range is read widened by the longest encoded value's length minus one, so a value that only
+ * partly falls inside a changed range is found too. A read that fails refuses rather than passing.
  */
 export async function assertNoSecretsInChangedRanges(options: SecretScanOptions): Promise<void> {
 	if (options.values.length === 0 || options.ranges.length === 0) return;
-	const longest = Math.max(...options.values.map((v) => v.length));
+	const forms = options.values.flatMap((value, index) =>
+		SCANNED_ENCODINGS.map(({ name, encode }) => ({ index, encoding: name, bytes: encode(value) })),
+	);
+	const longest = Math.max(...forms.map((form) => form.bytes.length));
 	const margin = longest - 1;
 	const sortedRanges = [...options.ranges].filter((r) => r.length > 0).sort((a, b) => a.offset - b.offset);
 	const intervals = widenedIntervals(sortedRanges, margin, options.size);
@@ -202,15 +214,15 @@ export async function assertNoSecretsInChangedRanges(options: SecretScanOptions)
 					filled += bytesRead;
 				}
 				const view = window.subarray(0, length);
-				options.values.forEach((value, index) => {
-					let at = view.indexOf(value);
+				for (const { index, encoding, bytes } of forms) {
+					let at = view.indexOf(bytes);
 					while (at !== -1) {
 						const absolute = position + at;
-						if (overlapsChangedRange(sortedRanges, absolute, absolute + value.length)) {
+						if (overlapsChangedRange(sortedRanges, absolute, absolute + bytes.length)) {
 							throw new SnapshotError({
 								code: "secret-in-diff",
 								message:
-									`The save found listed secret value #${index + 1} in changed data at byte ${absolute} of the image, so ` +
+									`The save found listed secret value #${index + 1} (${encoding}) in changed data at byte ${absolute} of the image, so ` +
 									"nothing was uploaded and the chain head is unchanged. Overwrite the value where it is, in the file that " +
 									"holds it: deleting the file leaves its bytes in the image's free space, where the next save finds them " +
 									"again. Or have the host trim the worktree's free space (for example `fstrim` on its mount). Then save " +
@@ -218,9 +230,9 @@ export async function assertNoSecretsInChangedRanges(options: SecretScanOptions)
 								retryable: false,
 							});
 						}
-						at = view.indexOf(value, at + 1);
+						at = view.indexOf(bytes, at + 1);
 					}
-				});
+				}
 				if (position + length >= interval.end) break;
 				position += length - margin;
 			}
