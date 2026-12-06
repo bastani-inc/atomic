@@ -166,7 +166,13 @@ export class DurableInbox {
 			while (this.waiting.length > 0) {
 				const batch = this.waiting;
 				this.waiting = [];
-				await this.save(batch);
+				try {
+					await this.save(batch);
+				} catch {
+					// Reading the session failed (a context that went stale): nothing of the batch was confirmed, so the broker
+					// sends it again, and its senders' places in line are given up rather than left waiting.
+					for (const arrival of batch) arrival.settle("unsaved");
+				}
 			}
 		} finally {
 			this.saving = false;
