@@ -1101,7 +1101,7 @@ interface LoadExtensionsResult {
 
 Always `await session.dispose()`. Disposal seals new admission immediately and waits for active work, extension shutdown handlers, pending settings writes, pending notice-line saves, lease release, and up to 5 seconds for in-flight extension transpile-cache writes started by that session.
 
-Once `dispose()` resolves, nothing the session started is still writing to its session store or extension transpile cache, so deleting `agentDir` or a caller-owned store directory right afterward doesn't race with it. (Transpile-cache writes still unfinished after 5 seconds are logged to debug output and left to finish asynchronously.)
+Once `dispose()` resolves, nothing the session started is still writing to its session store, so you can delete a caller-owned store directory right afterward. Extension transpile-cache writes get 5 seconds: one still unfinished then is logged to debug output and finishes in the background, so deleting `agentDir` right after `dispose()` can race it.
 
 - Concurrent `dispose()` calls share one promise.
 - Disposal failures reject with an `AggregateError` tagged with `code: "ShutdownFailed"` (not an exported class); inspect `error.errors` for individual component failures. A failed close still leaves the session closed.
