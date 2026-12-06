@@ -1,6 +1,6 @@
 export const SUBAGENT_TOOL_DESCRIPTION = `Delegate bounded specialist work to subagents or manage agent definitions while the parent remains in control.
 EXECUTION (use exactly ONE mode):
-• Execution calls always start non-interactively, and every child runs in the background: the call returns once each child is admitted, with its childId, taskId, intercomTarget and intercomGroup, and the child reports by a completion notice when it ends.
+• Execution calls always start non-interactively, and every child runs in the background: the call returns once each child is admitted, with its childId, taskId, intercomTarget and intercomGroup (none means the launching session's home group), and the child reports by a completion notice when it ends.
 • Before executing, use { action: "list" } to inspect configured agents. Only execute agents listed as executable/non-disabled.
 • SINGLE: { agent, task?, progress? } - one focused task; progress:true maintains a run-scoped progress.md under isolated artifact storage without writing it into the child cwd (separate from includeProgress, which only returns runtime telemetry); omit task for self-contained agents
 • PARALLEL: { tasks: [{agent,task,count?,output?,reads?,progress?,worktree?}, ...], concurrency?: number, worktree?: true } - independent concurrent tasks (worktree: true isolates each task in a temporary git worktree, removed afterwards)

@@ -30,6 +30,8 @@ export interface SubagentStartProgress extends SubagentStartAttemptProgress {
 	readonly stalled?: { readonly step: SessionStartStep; readonly afterMs: number };
 	/** The stalled attempt has not released its session yet: the retry waits for it. */
 	readonly awaitingRelease?: boolean;
+	/** The stalled start was not retried: the child ends without running a turn once its failure is reported. */
+	readonly notRetried?: boolean;
 }
 
 /** What `subagent status` shows of a child that has not started its first turn. */
@@ -74,9 +76,11 @@ export function describeSubagentStart(progress: SubagentStartProgress, now = Dat
 	const summary =
 		stalled === undefined
 			? `starting: ${stepText} for ${seconds(stepElapsedMs)} (${seconds(elapsedMs)} since launch, ${attempt}); it has not run a turn yet`
-			: progress.awaitingRelease === true
-				? `stalled: its start ran out of its budget ${stalled.stepText} after ${seconds(stalled.afterMs)}; the retry (${attempt}) waits for the stalled start to release its session (${seconds(elapsedMs)} since launch)`
-				: `stalled, retrying: its first start ran out of its budget ${stalled.stepText} after ${seconds(stalled.afterMs)}; the retry is ${stepText} for ${seconds(stepElapsedMs)} (${seconds(elapsedMs)} since launch, ${attempt})`;
+			: progress.notRetried === true
+				? `stalled: its start ran out of its budget ${stalled.stepText} after ${seconds(stalled.afterMs)} and was not retried; it ends without running a turn (${seconds(elapsedMs)} since launch)`
+				: progress.awaitingRelease === true
+					? `stalled: its start ran out of its budget ${stalled.stepText} after ${seconds(stalled.afterMs)}; the retry (${attempt}) waits for the stalled start to release its session (${seconds(elapsedMs)} since launch)`
+					: `stalled, retrying: its first start ran out of its budget ${stalled.stepText} after ${seconds(stalled.afterMs)}; the retry is ${stepText} for ${seconds(stepElapsedMs)} (${seconds(elapsedMs)} since launch, ${attempt})`;
 	return {
 		state: stalled === undefined ? "starting" : "stalled",
 		step: progress.step,

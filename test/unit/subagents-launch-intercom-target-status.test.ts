@@ -191,6 +191,14 @@ function launcher(
 						usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
 					};
 				}
+				// Its start reached dispatching its task, then its first turn started.
+				runOptions.taskExecution?.reportStart?.({
+					step: "dispatching-task",
+					attempt: 1,
+					launchedAt: Date.now(),
+					startedAt: Date.now(),
+					stepStartedAt: Date.now(),
+				});
 				runOptions.taskExecution?.reportStart?.(undefined);
 				await finish.promise;
 				return {

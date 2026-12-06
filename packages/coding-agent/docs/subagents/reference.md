@@ -220,7 +220,7 @@ Launch results and `status` results identify each subagent by the following fiel
 | `childId` | string | The subagent's permanent ID, `<runId>:<index>` (for example `1a2b3c4d:0`). The same across every run, resume, and restart. Pass it to `status`, `pause`, `quit`, and `resume`. |
 | `taskId` | string | The ID of one run of the subagent (for example `task-1-0-2`). A resume, a wake, or a relaunch after a restart starts a new run with a new `taskId`. `wait` takes it and reports only that run. |
 | `intercomTarget` | string | The subagent's Intercom address (for example `subagent-codebase-analyzer-1a2b3c4d-1`). Present when the subagent has Intercom. |
-| `intercomGroup` | string | The Intercom group the subagent registered in. Present when the subagent has Intercom and its launch set or inherited a group. |
+| `intercomGroup` | string | The Intercom group the subagent registered in. Present when the subagent has Intercom and its launch passed `group` or inherited a group the launching session joined (or a host reach policy set). When it's absent, the subagent joined the launching session's own home group. |
 
 Each surface reports them as follows:
 

@@ -1435,6 +1435,7 @@ test(
 		});
 		let disposing = false;
 		let starts = 0;
+		const reports: (SubagentStartProgress | undefined)[] = [];
 		globals[STALL_HOOK] = (point) => {
 			if (point === "session_start") starts += 1;
 			if (point !== "session_shutdown") return originalHook(point);
@@ -1447,6 +1448,7 @@ test(
 					signal: new AbortController().signal,
 					reportActivity() {},
 					reportStart(progress) {
+						reports.push(progress);
 						if (progress?.awaitingRelease) firstStart.release();
 					},
 					onExecution() {},
@@ -1457,6 +1459,13 @@ test(
 			assert.match(
 				result.error ?? "",
 				/It was not retried: the stalled start did not let go of its session in time/,
+			);
+			// Until its task settles, a start that was not retried reads as stalled, never as a start that is over.
+			const last = reports.at(-1);
+			assert.equal(last?.notRetried, true, JSON.stringify(reports));
+			assert.match(
+				describeSubagentStart(last).summary,
+				/^stalled: .+ and was not retried; it ends without running a turn/,
 			);
 			assert.deepEqual(fixture.requests, []);
 		} finally {

@@ -10,13 +10,21 @@ import { createHarness, getMessageText, type Harness } from "../../packages/codi
 import registerSubagentExtension from "../../packages/subagents/src/extension/index.js";
 
 // The child's start is held at "opening its session" until `opened` resolves, and its model turn until `finish`
-// resolves. Admission, owner records, status and session storage run normally.
+// resolves. Admission, owner records, status and session storage run normally. With `failedStart` set, the start
+// ends without dispatching its task, as a start that stalled and was not retried does, and the run then waits on it
+// before it settles, as delivering a failed result does.
 let opened = Promise.withResolvers<void>();
 let finish = Promise.withResolvers<void>();
+let failedStart: { readonly ended: () => void; readonly settled: Promise<void> } | undefined;
 vi.mock("../../packages/subagents/src/runs/foreground/execution.js", async (original) => {
 	const api = await original<typeof import("../../packages/subagents/src/runs/foreground/execution.js")>();
 	const runSync: typeof api.runSync = async (cwd, agents, agent, task, options) => {
 		await opened.promise;
+		if (failedStart !== undefined) {
+			options.taskExecution?.reportStart?.(undefined);
+			failedStart.ended();
+			await failedStart.settled;
+		}
 		return api.runSync(cwd, agents, agent, task, {
 			...options,
 			testSession: { promptGate: finish.promise, output: `completed: ${task}` },
@@ -30,6 +38,7 @@ const harnesses: Harness[] = [];
 afterEach(async () => {
 	opened.resolve();
 	finish.resolve();
+	failedStart = undefined;
 	await Promise.all(harnesses.splice(0).map((h) => h.cleanup()));
 	await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
@@ -101,6 +110,27 @@ test("status by child id says a child that has not run its first turn is startin
 		direct,
 	);
 	assert.deepEqual([script.state, script.taskId, script.intercomGroup], ["starting", child.taskId, "stand-team"]);
+});
+
+test("status never calls a child running while a start that never dispatched its task is still settling", async () => {
+	opened = Promise.withResolvers<void>();
+	finish = Promise.withResolvers<void>();
+	const settling = Promise.withResolvers<void>();
+	const ended = Promise.withResolvers<void>();
+	failedStart = { ended: ended.resolve, settled: settling.promise };
+	try {
+		const { root, manager } = await session();
+		const h = await open(manager, root);
+		const child = await launch(h);
+		opened.resolve();
+		await ended.promise;
+
+		const { direct, script } = await statusOf(h, child.childId);
+		assert.match(direct, new RegExp(`- childId ${child.childId} \\(worker, starting\\) · taskId ${child.taskId}`));
+		assert.equal(script.state, "starting");
+	} finally {
+		settling.resolve();
+	}
 });
 
 test("status by child id names the task a running child runs as, with its group", async () => {

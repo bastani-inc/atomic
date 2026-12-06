@@ -71,16 +71,14 @@ The launch call returns at admission with one entry per subagent:
     "childId": "a1b2c3d4:0",
     "agent": "codebase-analyzer",
     "state": "admitted",
-    "intercomTarget": "subagent-codebase-analyzer-a1b2c3d4-1",
-    "intercomGroup": "default"
+    "intercomTarget": "subagent-codebase-analyzer-a1b2c3d4-1"
   },
   {
     "taskId": "task-1-0-3",
     "childId": "a1b2c3d4:1",
     "agent": "codebase-analyzer",
     "state": "admitted",
-    "intercomTarget": "subagent-codebase-analyzer-a1b2c3d4-2",
-    "intercomGroup": "default"
+    "intercomTarget": "subagent-codebase-analyzer-a1b2c3d4-2"
   }
 ]
 ```
@@ -92,7 +90,7 @@ Each field in the launch response serves a specific purpose:
 - `childId`: The subagent's permanent ID. Store it, and pass it to `status`, `pause`, `quit`, and `resume`, including after you reopen the main session.
 - `taskId`: The ID of the subagent's current run, shown in `/tasks` and passed to `wait`. The subagent gets a new task ID each time it starts again (see [Track subagents across runs](#track-subagents-across-runs)).
 - `intercomTarget`: The exact address other sessions use to message this subagent over [Intercom](/intercom). Never send Intercom messages to a `taskId`.
-- `intercomGroup`: The Intercom group the subagent joined. After `group: true`, the main session isn't in this group (see [Message subagents in another group](#message-subagents-in-another-group)).
+- `intercomGroup`: The Intercom group the subagent joined, when the launch passed `group` or the main session had joined a group. After `group: true`, the main session isn't in this group (see [Message subagents in another group](#message-subagents-in-another-group)). The preceding entries have no `intercomGroup` because their subagents joined the main session's own home group.
 
 A launch response only confirms admission, not success. Wait for the completion notice, or check `/tasks` or the [agent panel](/background-tasks#the-agent-panel), and confirm that every required subagent settles and passes your checks.
 

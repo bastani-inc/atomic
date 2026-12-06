@@ -433,7 +433,7 @@ async function launchSingleInProcess(
 	const launchedAt = elapsedSpan.dispatchedAt;
 	let startAttempt = 1;
 	let stalledStart: SubagentStartProgress["stalled"];
-	const reportStart = (progress: SessionStartProgress | undefined, awaitingRelease = false) =>
+	const reportStart = (progress: SessionStartProgress | undefined, awaitingRelease = false, notRetried = false) =>
 		options.taskExecution?.reportStart?.(
 			progress === undefined
 				? undefined
@@ -443,6 +443,7 @@ async function launchSingleInProcess(
 						launchedAt,
 						...(stalledStart === undefined ? {} : { stalled: stalledStart }),
 						...(awaitingRelease ? { awaitingRelease: true } : {}),
+						...(notRetried ? { notRetried: true } : {}),
 					},
 		);
 	const spec: ChildSpec = {
@@ -603,7 +604,8 @@ async function launchSingleInProcess(
 					)
 				: undefined;
 		if (again?.admitted === undefined) {
-			reportStart(undefined);
+			// Its failure is reported next, then the task settles: until then it is a start that stalled, never running.
+			reportStart({ step: stall.step, startedAt: Date.now(), stepStartedAt: Date.now() }, false, true);
 			if (stopped) return first;
 			const cause = `${first.cause} It was not retried: ${releasedInTime ? (again?.refusal?.reason ?? "its retry was refused") : "the stalled start did not let go of its session in time"}.`;
 			return { ...first, cause, envelope: cause };
