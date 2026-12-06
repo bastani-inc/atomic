@@ -1929,6 +1929,20 @@ async function runSnapshotsSubcommand(
 				...(mountHelperOverride !== undefined ? { mountHelper: mountHelperOverride } : {}),
 			},
 		});
+		// A chain or folder named on the command line with nothing to restore is a failed request, not an idle one.
+		if (report.status === "none" && (chainOverride !== undefined || intoDir !== undefined)) {
+			const chain = report.chain ?? chainOverride ?? "";
+			return reportFailure(
+				new SnapshotError({
+					code: "no-chain",
+					message:
+						`Chain ${chain} has no snapshots in ${report.storage ?? "the configured snapshot storage"}, so nothing was ` +
+						`restored. Check the chain ID (\`${APP_NAME} snapshots list --chain ${quoteShellWord(chain)}\`) and snapshots.storage.`,
+					retryable: false,
+				}),
+				asJson,
+			);
+		}
 		if (asJson) {
 			out(cliJson(report));
 			return report.status === "conversation-only" ? 1 : 0;

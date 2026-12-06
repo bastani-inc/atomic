@@ -656,7 +656,12 @@ export type SnapshotRestoreReport =
 			 */
 			readonly mountedAgain?: { readonly unsavedChanges: boolean };
 	  }
-	| { readonly status: "none"; readonly chain?: string }
+	| {
+			readonly status: "none";
+			readonly chain?: string;
+			/** The snapshot storage that has no snapshots of `chain`. */
+			readonly storage?: string;
+	  }
 	| {
 			readonly status: "conversation-only";
 			readonly why: "snapshots-off" | "older-format" | "no-storage" | "os-mismatch" | "kept" | "error";
