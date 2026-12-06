@@ -328,9 +328,12 @@ type SlotClaim = {
 	readonly operation: C.OperationId;
 	/** The session the command runs for: the subagent that launched it, or the owner's own session. */
 	readonly session: string;
-	/** Captured at launch: the admission scope is the launching call's, which is gone once a slot frees. */
-	readonly admission: ResourceAdmission | undefined;
-	readonly signal: AbortSignal | undefined;
+	/**
+	 * What a queued command's start needs from its launching call: the admission scope, which is gone once a slot frees,
+	 * and the call's signal. Dropped once the command starts or the claim ends, so a running command keeps no part of the
+	 * session that launched it reachable.
+	 */
+	launch?: { readonly admission: ResourceAdmission | undefined; readonly signal: AbortSignal | undefined };
 	/** Waiting in its session's queue, holding a slot, or done with either. */
 	phase: "waiting" | "slotted" | "ended";
 	/** Admitted without starting: it got no slot at launch. */
@@ -419,8 +422,10 @@ function commandSlotLimits(): CommandSlotLimits {
 function grantCommandSlots(claims: readonly SlotClaim[], launching?: SlotClaim): void {
 	for (const claim of claims) {
 		claim.phase = "slotted";
-		if (claim === launching) claim.deferred = false;
-		else if (claim.task && !claim.released) claim.start();
+		if (claim === launching) {
+			claim.deferred = false;
+			claim.launch = undefined;
+		} else if (claim.task && !claim.released) claim.start();
 	}
 }
 
@@ -433,6 +438,8 @@ function endCommandClaim(claim: SlotClaim): void {
 	const slotted = claim.phase === "slotted";
 	if (claim.phase === "waiting") environment.commandSlots.cancel(claim);
 	claim.phase = "ended";
+	claim.launch = undefined;
+	claim.task = undefined;
 	if (claim.state.slotClaims.get(claim.operation) === claim) claim.state.slotClaims.delete(claim.operation);
 	if (slotted) grantCommandSlots(environment.commandSlots.release(claim.session));
 }
@@ -1770,7 +1777,7 @@ export class TaskSupervisor {
 					return;
 				}
 				start.task = started.value;
-				claim.task = started.value;
+				if (claim.phase !== "ended") claim.task = started.value;
 				if (claim.phase === "slotted" && claim.deferred && !claim.released) claim.start();
 			},
 			() => {
@@ -1794,8 +1801,7 @@ export class TaskSupervisor {
 			state,
 			operation,
 			session: intent.launchedBy ?? state.host.binding.scope.sessionId,
-			admission: currentResourceAdmission() ?? state.host.binding.resourceAdmission,
-			signal,
+			launch: { admission: currentResourceAdmission() ?? state.host.binding.resourceAdmission, signal },
 			phase: "waiting",
 			deferred: true,
 			released: false,
@@ -1821,8 +1827,10 @@ export class TaskSupervisor {
 		const taskState = this.#task(task);
 		let held: HeldPermit | undefined;
 		let started = false;
+		const launch = claim.launch;
+		claim.launch = undefined;
 		try {
-			held = await this.#acquireProcessPermit(state, claim.admission, claim.signal);
+			held = await this.#acquireProcessPermit(state, launch?.admission, launch?.signal);
 			if (claim.phase !== "slotted" || !this.#native.releaseCommandTask(taskState.native).ok) return;
 			started = true;
 			// Its run, not its wait in the queue, is what its notice times.

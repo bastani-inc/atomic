@@ -312,7 +312,7 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 	const binding = {
 		resourceAdmission: this._resourceAdmission,
 		heartbeat,
-		commandSlots: () => this.settingsManager.getTaskCommandSlotSettings(),
+		commandSlots: () => this.settingsManager?.getTaskCommandSlotSettings(),
 		authorizeLaunch: () => {
 			if (this._disposed || sessionGenerationClosing.has(this) || !admission.isOpen())
 				throw new Error("Task owner is closed");
