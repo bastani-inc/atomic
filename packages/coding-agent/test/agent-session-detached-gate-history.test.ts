@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { afterEach, describe, test, vi } from "vitest";
+import { collectGarbage } from "../../../test/helpers/collect-garbage.js";
 import type { VerbatimCompactionDetails } from "../src/core/compaction/compaction-types.js";
 import { SessionManager } from "../src/core/session-manager.js";
 import type { SessionHistoryRevision } from "../src/core/session-manager-types.js";
@@ -145,6 +146,27 @@ describe("the transcript's waiting tool turn in a long session (#7111)", () => {
 			}
 		}
 		assert.ok(reused > 0, "some histories gained only custom entries after a mark");
+	});
+
+	test("reading whether the transcript waits on a call keeps nothing of the history a compaction released (#7111)", async () => {
+		const tool = waitTool();
+		const harness = await createHarness({ customTools: [tool.definition] });
+		harnesses.push(harness);
+		finishTools.push(() => tool.finish(0, "green"));
+		await harness.sessionManager.appendMessage({ role: "user", content: "earlier work", timestamp: 1 });
+		const released = new WeakRef(harness.sessionManager.getEntries()[0]!);
+		harness.session.setToolDetachment({ afterMs: 0 });
+		harness.setResponses([waitForCiTurn("ci-1")]);
+		await harness.session.prompt("watch CI");
+		assert.equal(harness.session.isWaitingOnDetachedResults(), true);
+
+		await harness.sessionManager.appendCompaction("clear", null, 100, clearDetails);
+		assert.ok(
+			harness.sessionManager.getEntries().every((entry) => entry !== released.deref()),
+			"the clear released the earlier entry from the session's window",
+		);
+		await collectGarbage();
+		assert.equal(released.deref(), undefined, "the earlier entry is collected");
 	});
 
 	test("tasks that finish together while the transcript waits on a detached call read the transcript once, and their notices wait until the result is handed back (#7111)", async () => {

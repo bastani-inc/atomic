@@ -412,9 +412,12 @@ export interface SessionInfo {
 
 export type SessionListProgress = (loaded: number, total: number, partialSessions?: readonly SessionInfo[]) => void;
 
-/** @internal Where a session's held history stood: see `SessionManager.getHistoryRevision()`. */
+/**
+ * @internal Where a session's held history stood: see `SessionManager.getHistoryRevision()`. It refers to the held
+ * entries weakly, so it never keeps a window a compaction or reopen released.
+ */
 export interface SessionHistoryRevision {
-	readonly entries: readonly FileEntry[];
+	readonly entries: WeakRef<readonly FileEntry[]>;
 	readonly length: number;
 	readonly leafId: string | null;
 }

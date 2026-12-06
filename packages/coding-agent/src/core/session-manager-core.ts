@@ -989,14 +989,14 @@ export class SessionManager {
 	}
 	/** @internal Where the held history stands now, for {@link onlyCustomEntriesAppendedSince}. */
 	getHistoryRevision(): SessionHistoryRevision {
-		return { entries: this.fileEntries, length: this.fileEntries.length, leafId: this.leafId };
+		return { entries: new WeakRef(this.fileEntries), length: this.fileEntries.length, leafId: this.leafId };
 	}
 	/**
 	 * @internal Whether the held history changed since `revision` only by `custom` entries appended along its leaf.
 	 * Custom entries add no message to a projection, so what was read from one at `revision` still holds (#7111).
 	 */
 	onlyCustomEntriesAppendedSince(revision: SessionHistoryRevision): boolean {
-		if (revision.entries !== this.fileEntries || revision.length > this.fileEntries.length) return false;
+		if (revision.entries.deref() !== this.fileEntries || revision.length > this.fileEntries.length) return false;
 		let leafId = revision.leafId;
 		for (let index = revision.length; index < this.fileEntries.length; index++) {
 			const entry = this.fileEntries[index]!;
