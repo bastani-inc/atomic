@@ -134,6 +134,7 @@ function firstLines(text: string, count = 3): string {
 
 /** A URL in a message: a scheme, `://`, and everything up to a space, a quote or an angle bracket. */
 const URL_IN_TEXT = /[a-z][a-z0-9+.-]*:\/\/[^\s'"<>`]+/giu;
+const HAS_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//iu;
 
 /** Where `url` points, without credentials, query, fragment or a final slash; `undefined` when it isn't a URL. */
 function urlLocation(url: string): string | undefined {
@@ -146,15 +147,48 @@ function urlLocation(url: string): string | undefined {
 }
 
 /**
- * `text` with every mention of the repository URL replaced by `shownUrl`. Git rewrites a URL when it names it: it drops
- * the credentials, keeps the query and may add a slash, so any URL that points where `repoUrl` points is replaced
- * whole, query included.
+ * What a message may show of the repository URL `origin` (already without credentials): the URL without its query or
+ * fragment, which may still carry a token under a name no filter knows. `undefined` when it can't be shown.
  */
-function redactRepoUrl(text: string, repoUrl: string, shownUrl: string): string {
-	const exact = text.split(repoUrl).join(shownUrl);
+function displayedRepoUrl(origin: string | undefined): string | undefined {
+	if (origin === undefined || !HAS_SCHEME.test(origin)) return origin;
+	try {
+		const parsed = new URL(origin);
+		parsed.username = "";
+		parsed.password = "";
+		parsed.search = "";
+		parsed.hash = "";
+		return parsed.toString().replace(/\/$/u, "");
+	} catch {
+		return undefined;
+	}
+}
+
+/** Whether `repoUrl` carries something secret: a user name or password, a query or a fragment. */
+function carriesCredentials(repoUrl: string): boolean {
+	if (!HAS_SCHEME.test(repoUrl)) return /^[^/:@\s]+:[^/@\s]*@/u.test(repoUrl);
+	try {
+		const parsed = new URL(repoUrl);
+		return parsed.username !== "" || parsed.password !== "" || parsed.search !== "" || parsed.hash !== "";
+	} catch {
+		return true;
+	}
+}
+
+/**
+ * What a failed Git command printed, as an error may show it. Every mention of the repository URL becomes `shown`: Git
+ * names it its own way (without the credentials, with the query, maybe with a final slash), so any URL that points where
+ * `repoUrl` points is replaced whole. When `repoUrl` carries credentials, no other URL is shown either, and neither is
+ * what the remote said (`remote:` lines), so nothing a rewrite or the server echoes can carry them into the message.
+ */
+function gitOutputShown(text: string, repoUrl: string, shown: string): string {
+	const secret = carriesCredentials(repoUrl);
 	const location = urlLocation(repoUrl);
-	if (location === undefined) return exact;
-	return exact.replace(URL_IN_TEXT, (found) => (urlLocation(found) === location ? shownUrl : found));
+	const lines = text.split(/\r?\n/u).filter((line) => !secret || !/^\s*remote:/iu.test(line));
+	return firstLines(lines.join("\n").split(repoUrl).join(shown)).replace(URL_IN_TEXT, (found) => {
+		if (location !== undefined && urlLocation(found) === location) return shown;
+		return secret ? "(a URL not shown)" : found;
+	});
 }
 
 /**
@@ -168,8 +202,9 @@ export async function checkoutBaseRepository(
 ): Promise<{ readonly head: string | undefined; readonly branch: string | undefined }> {
 	const env: NodeJS.ProcessEnv = { ...(options.env ?? process.env), GIT_TERMINAL_PROMPT: "0" };
 	const fetchEnv: NodeJS.ProcessEnv = { ...env, GIT_REFLOG_ACTION: "fetch origin" };
-	const shownUrl = options.originUrl ?? "the base repository URL";
-	const redact = (text: string): string => redactRepoUrl(text, options.repoUrl, shownUrl);
+	const displayedUrl = displayedRepoUrl(options.originUrl);
+	const redact = (text: string): string =>
+		gitOutputShown(text, options.repoUrl, displayedUrl ?? "the base repository URL");
 	const git = (args: readonly string[], gitEnv = env): Promise<CommandResult> =>
 		runCommandAsync("git", [...BASE_CHECKOUT_GIT_SETTINGS, ...args], {
 			cwd: options.dir,
@@ -181,7 +216,7 @@ export async function checkoutBaseRepository(
 		if (res.exitCode !== 0) {
 			throw new SnapshotError({
 				code: "io",
-				message: `${what}: ${redact(firstLines(res.stderr || res.stdout)) || `git exited with ${res.exitCode}`}`,
+				message: `${what}: ${redact(res.stderr || res.stdout) || `git exited with ${res.exitCode}`}`,
 				retryable: false,
 			});
 		}
@@ -207,7 +242,7 @@ export async function checkoutBaseRepository(
 		});
 	}
 
-	const fetchWhat = `Failed to fetch base repository ${options.originUrl ? `"${options.originUrl}"` : "(URL not shown)"}`;
+	const fetchWhat = `Failed to fetch base repository ${displayedUrl ? `"${displayedUrl}"` : "(URL not shown)"}`;
 	await gitOrThrow(["init", "--quiet"], `Failed to create the base repository in "${options.dir}"`);
 	if (options.originUrl) await gitOrThrow(["remote", "add", "origin", options.originUrl], fetchWhat);
 	const remoteHead = await gitOrThrow(["ls-remote", "--symref", options.repoUrl, "HEAD"], fetchWhat);
@@ -238,7 +273,7 @@ export async function checkoutBaseRepository(
 		if (!commit) {
 			throw new SnapshotError({
 				code: "io",
-				message: `Base ref "${options.ref}" is not a branch, tag or commit of ${options.originUrl ? `"${options.originUrl}"` : "the base repository"}.`,
+				message: `Base ref "${options.ref}" is not a branch, tag or commit of ${displayedUrl ? `"${displayedUrl}"` : "the base repository"}.`,
 				retryable: false,
 			});
 		}

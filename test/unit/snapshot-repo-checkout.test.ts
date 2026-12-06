@@ -471,19 +471,52 @@ describe("what a base checkout says when it can't fetch", () => {
 		);
 	});
 
-	test("leaves a URL that points elsewhere as Git printed it", async () => {
-		const root = makeTempDir("atomic-fetch-elsewhere-");
-		const elsewhere = "https://127.0.0.1:9/mirror/other.git";
-		const env = {
-			...gitEnv(root),
-			GIT_CONFIG_COUNT: "1",
-			GIT_CONFIG_KEY_0: `url.${elsewhere}.insteadOf`,
-			GIT_CONFIG_VALUE_0: `${unreachable}?sig=s3cret-sig`,
-		};
-		const shown = await fetchRefusal(`${unreachable}?sig=s3cret-sig`, unreachable, env);
-		assert.ok(shown.includes(`fatal: unable to access '${elsewhere}/'`), shown);
-		assert.doesNotMatch(shown, /s3cret/u);
+	test("shows the recorded origin without its query, which may carry a token under a name no filter knows", async () => {
+		const repoUrl = `${unreachable}?code=s3cret-code&ref=main`;
+		const shown = await fetchRefusal(repoUrl, `${unreachable}?code=s3cret-code&ref=main`);
+		assert.ok(
+			shown.startsWith(`Failed to fetch base repository "${unreachable}": fatal: unable to access '${unreachable}'`),
+			shown,
+		);
+		assert.doesNotMatch(shown, /s3cret|\?/u);
 	});
+
+	/** A Git that fails `ls-remote` with `stderr`, and does everything else without a word. */
+	function fakeGitFailingWith(stderr: string): NodeJS.ProcessEnv {
+		const root = makeTempDir("atomic-fake-git-");
+		const bin = join(root, "bin");
+		mkdirSync(bin);
+		writeFileSync(join(root, "stderr.txt"), stderr);
+		writeFileSync(
+			join(bin, "git"),
+			`#!/bin/sh\nfor arg; do if [ "$arg" = ls-remote ]; then cat '${join(root, "stderr.txt")}' >&2; exit 128; fi; done\nexit 0\n`,
+			{ mode: 0o755 },
+		);
+		return { ...gitEnv(root), PATH: `${bin}:${process.env.PATH ?? ""}` };
+	}
+	const elsewhere =
+		"fatal: unable to access 'https://mirror.invalid/other.git?sig=s3cret-mirror/': The requested URL returned error: 403";
+
+	test.skipIf(process.platform === "win32")(
+		"from a URL that carries credentials shows no other URL and nothing the remote said",
+		async () => {
+			const env = fakeGitFailingWith(`remote: token s3cret-remote is not valid here\n${elsewhere}\n`);
+			const shown = await fetchRefusal(`${unreachable}?sig=s3cret-sig`, unreachable, env);
+			assert.equal(
+				shown,
+				`Failed to fetch base repository "${unreachable}": fatal: unable to access '(a URL not shown)': The requested URL returned error: 403`,
+			);
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"from a URL without credentials shows Git's message as it is",
+		async () => {
+			const env = fakeGitFailingWith(`remote: repository moved\n${elsewhere}\n`);
+			const shown = await fetchRefusal(unreachable, unreachable, env);
+			assert.equal(shown, `Failed to fetch base repository "${unreachable}": remote: repository moved ${elsewhere}`);
+		},
+	);
 
 	test("keeps the first three lines Git printed that hold anything, so its advice is not cut off", async () => {
 		const missing = join(makeTempDir("atomic-fetch-missing-"), "missing.git");
