@@ -217,8 +217,10 @@ for (const v of wanted) {
 				const r = await rpcSession({ cwd, env, args: [], setSnapshots: set, nPrompts: turns + 1 });
 				const snapLines = r.lines.filter((o) => /^snapshot_/.test(o.type ?? "") && (o.notice || o.report?.error || (o.report?.why && o.report.why !== "snapshots-off")));
 				if (r.responses.set && r.responses.set.success === false) snapLines.unshift({ type: "set_snapshots refused", error: r.responses.set.error });
+				const setData = r.responses.set?.data?.snapshots ?? r.responses.set?.data;
+				if (r.responses.set?.success && setData && (setData.check?.ok === false || setData.checkError || setData.configError || setData.active === false)) snapLines.unshift({ type: "set_snapshots warned", check: setData.check, checkError: setData.checkError, configError: setData.configError, active: setData.active });
 				const st = (o) => o?.data?.snapshots ?? o?.data?.state?.snapshots;
-				sessions.push({ exit: r.exit, agentEnds: r.agentEnds, set: r.responses.set && { success: r.responses.set.success, error: r.responses.set.error }, stateAfterSet: brief(st(r.responses.s1)), stateEnd: brief(st(r.responses.s2)), snapshotEvents: snapLines.map((o) => brief(o)), stderrSnapshotLines: snapshotLines(r.err) });
+				sessions.push({ exit: r.exit, agentEnds: r.agentEnds, set: r.responses.set && { success: r.responses.set.success, error: r.responses.set.error, data: JSON.stringify(r.responses.set.data ?? null).slice(0, 1500) }, stateAfterSet: brief(st(r.responses.s1)), stateEnd: brief(st(r.responses.s2)), snapshotEvents: snapLines.map((o) => brief(o)), stderrSnapshotLines: snapshotLines(r.err) });
 			}
 		} finally {
 			if (v.block) block(false);

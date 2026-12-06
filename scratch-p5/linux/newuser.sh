@@ -6,7 +6,7 @@ HEAD=$1
 export PATH=/opt/node/bin:$PATH
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=${P5_OUTDIR:-/p5/out/$HEAD}; mkdir -p "$OUT"; LOG=$OUT/newuser-$(uname -s | tr A-Z a-z)-$(uname -m).log
-NH=/p5/newuser-home; [ "$(uname)" = Darwin ] && NH=/tmp/p5/newuser-home
+NH=/p5/newuser-home; [ "$(uname)" = Darwin ] && NH=$HOME/p5nu
 export HOME=$NH; rm -rf "$HOME"; mkdir -p "$HOME"; cd "$HOME"
 node "$HERE/../common/fakeai.mjs" 18996 "$OUT/fakeai-newuser.log" & FA=$!
 sleep 1
@@ -46,6 +46,16 @@ cd "$HOME/work/slugify"; step "inspect"; run atomic snapshots status; run atomic
 CHAIN_ID=$(atomic snapshots status --json | python3 -c 'import json,sys; print(json.load(sys.stdin).get("chain") or "")'); echo "CHAIN_ID=$CHAIN_ID"
 step "a print-mode session in the worktree (docs: an atomic -p run inside a worktree saves at the end and keeps it mounted)"
 run atomic -p "Write a file named from-session.txt"; ls p5-turn-* 2>/dev/null; cd "$HOME"; run atomic snapshots status --worktree "$HOME/work/slugify"
+if command -v tmux >/dev/null; then
+step "interactive session started from a shell inside the worktree, one prompt, then /quit (docs: /quit saves and keeps it mounted)"
+G0=$(atomic snapshots status --worktree "$HOME/work/slugify" --json 2>/dev/null | python3 -c 'import json,sys; print((json.load(sys.stdin).get("last") or {}).get("generation"))')
+tmux kill-session -t p5nu 2>/dev/null; tmux new-session -d -x 200 -y 50 -s p5nu -c "$HOME/work/slugify" "HOME=$HOME NO_COLOR=1 atomic; echo TUI_EXIT=\$?; sleep 600"
+sleep 10; tmux send-keys -t p5nu -l "write a file"; tmux send-keys -t p5nu Enter; sleep 12; tmux send-keys -t p5nu -l "/quit"; tmux send-keys -t p5nu Enter
+for i in $(seq 1 90); do sleep 2; tmux capture-pane -p -t p5nu -S -200 | grep -q TUI_EXIT= && break; done
+tmux capture-pane -p -t p5nu -S -200 | grep -v "^\s*$" | tail -8; tmux kill-session -t p5nu
+G1=$(atomic snapshots status --worktree "$HOME/work/slugify" --json 2>/dev/null | python3 -c 'import json,sys; print((json.load(sys.stdin).get("last") or {}).get("generation"))')
+echo "generation before the TUI session: $G0, after /quit: $G1; still mounted: $(mnt "$HOME/work/slugify")"
+fi
 step "Restore safely: into another folder, then cd"; run atomic snapshots restore --chain "$CHAIN_ID" --into "$HOME/work/slugify-restored"; cd "$HOME/work/slugify-restored" && { git status --short | head; tail -n 1 readme.md; cat untracked.txt node_modules/x/out.js; ls -l untracked.txt link.md; ls p5-turn-* 2>/dev/null; }; cd "$HOME"
 step "list + roll back to generation 1"; run atomic snapshots list --chain "$CHAIN_ID"; run atomic snapshots rollback --chain "$CHAIN_ID" --generation 1
 step "fork an experiment"; run atomic snapshots fork --from-chain "$CHAIN_ID" --generation 1 --chain wt-experiment-1
