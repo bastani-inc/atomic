@@ -10,6 +10,9 @@
  * - Atomic conditional delete for GC safety (rename to `.trash/` -> re-stat mtime/etag -> restore if touched -> unlink).
  * - Atomic compare-and-swap for chain heads under the operating system's advisory lock on a lock file, which the
  *   kernel releases when its holder exits, so no writer ever takes over a live writer's lock.
+ * - Atomic conditional overwrite (`putConditional`): the ETag check and the replacing rename run under one advisory
+ *   lock for the store (`.locks/conditional-overwrite.lock`), so of two writers expecting the same version one
+ *   replaces it and the other is refused.
  */
 
 import { randomUUID } from "node:crypto";
@@ -1180,9 +1183,22 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 					(options.ifMatchEtag === undefined || formatLocalEtag(current) === options.ifMatchEtag)
 				);
 			};
-			if (
-				!(await renameReplacing(tmpPath, destPath, { signal: options.signal, beforeEachAttempt: stillExpected }))
-			) {
+			// One lock for every conditional overwrite in this store, held from the last check through the replacing
+			// rename: two writers that both found the version they expected can't both replace it. Conditional overwrites
+			// are rare (repairs), so one lock file serves them all rather than one per object left in .locks.
+			const replaced = await this.withAdvisoryLock(
+				"conditional-overwrite.lock",
+				{
+					operation: "putConditional",
+					lock: "conditional overwrite lock",
+					key,
+					timedOut: `Timed out waiting for the local conditional overwrite lock to replace "${key}"`,
+					waitHint: "Another Atomic process is replacing an object in this storage; retry shortly.",
+				},
+				options.signal,
+				() => renameReplacing(tmpPath, destPath, { signal: options.signal, beforeEachAttempt: stillExpected }),
+			);
+			if (!replaced) {
 				throw new SnapshotStoreError({
 					code: "precondition-failed",
 					storageUrl: this.url,
@@ -1257,8 +1273,37 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	 * The kernel releases it when its holder exits, so no writer ever judges another's lock stale and takes it over:
 	 * a slow holder keeps it, and a waiter gives up at the deadline. The lock file stays in place.
 	 */
-	private async withHeadLock<T>(chainId: string, signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
-		const lockName = `head-${chainId}.lock`;
+	private withHeadLock<T>(chainId: string, signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
+		return this.withAdvisoryLock(
+			`head-${chainId}.lock`,
+			{
+				operation: "compareAndSwapHead",
+				lock: "chain head lock",
+				key: chainHeadObjectKey(chainId),
+				timedOut: `Timed out waiting for local chain head lock on "${chainId}"`,
+				waitHint: "Another Atomic process is saving this worktree chain; retry shortly.",
+			},
+			signal,
+			fn,
+		);
+	}
+
+	/**
+	 * Runs `fn` while holding the operating-system advisory lock on the lock file `.locks/<lockName>`, as
+	 * `withHeadLock` describes. `about` names what the lock is for in a refusal.
+	 */
+	private async withAdvisoryLock<T>(
+		lockName: string,
+		about: {
+			readonly operation: string;
+			readonly lock: string;
+			readonly key: string;
+			readonly timedOut: string;
+			readonly waitHint: string;
+		},
+		signal: AbortSignal | undefined,
+		fn: () => Promise<T>,
+	): Promise<T> {
 		const lockPath = join(await this.privateDir(".locks"), lockName);
 		const native = localStoreNatives(this.url);
 		// On the clock that never steps, so a wall clock stepped back or forward neither stretches nor cuts the wait.
@@ -1279,9 +1324,9 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 					code: "invalid-key",
 					storageUrl: this.url,
 					key: `.locks/${lockName}`,
-					operation: "compareAndSwapHead",
-					summary: `Local chain head lock ".locks/${lockName}" is a symbolic link, junction or folder, not a file`,
-					hint: `Remove ".locks/${lockName}" from the snapshots.storage directory; Atomic creates chain head locks as plain files.`,
+					operation: about.operation,
+					summary: `Local ${about.lock} ".locks/${lockName}" is a symbolic link, junction or folder, not a file`,
+					hint: `Remove ".locks/${lockName}" from the snapshots.storage directory; Atomic creates its locks as plain files.`,
 					retryable: false,
 				});
 			}
@@ -1294,7 +1339,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 					code: "unreachable",
 					storageUrl: this.url,
 					key: `.locks/${lockName}`,
-					operation: "compareAndSwapHead",
+					operation: about.operation,
 					summary: `Atomic can't lock ${lockPath}: ${error instanceof Error ? error.message : String(error)}`,
 					hint: "Check that the folder set in snapshots.storage is writable and on a file system that supports file locks.",
 					retryable: false,
@@ -1305,10 +1350,10 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 				throw new SnapshotStoreError({
 					code: "unreachable",
 					storageUrl: this.url,
-					key: chainHeadObjectKey(chainId),
-					operation: "compareAndSwapHead",
-					summary: `Timed out waiting for local chain head lock on "${chainId}"`,
-					hint: "Another Atomic process is saving this worktree chain; retry shortly.",
+					key: about.key,
+					operation: about.operation,
+					summary: about.timedOut,
+					hint: about.waitHint,
 					retryable: true,
 				});
 			}

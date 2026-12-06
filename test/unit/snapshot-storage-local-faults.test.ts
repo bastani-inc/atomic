@@ -85,6 +85,13 @@ function gate(): { readonly reached: Promise<void>; readonly hold: () => Promise
 	};
 }
 
+/** Replaces `path` with a new file holding `content`, as a program outside the store would. */
+async function replaceFile(path: string, content: Uint8Array): Promise<void> {
+	const staged = `${path}.outside`;
+	await writeFile(staged, content);
+	renameSync(staged, path);
+}
+
 const isAbort = (error: unknown): boolean =>
 	error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
 
@@ -328,6 +335,67 @@ describe("local snapshot store under slow writers and failing file calls", () =>
 		assert.deepEqual(await store.get("manifests/a/b", { expectedSha256: childSha256 }), child);
 	});
 
+	it("lets one of two writers replacing the same version through, and refuses the other, holding one lock from the check to the rename", async () => {
+		const first = new LocalSnapshotObjectStore(rootDir);
+		const second = new LocalSnapshotObjectStore(rootDir);
+		const damaged = Buffer.from("damaged manifest");
+		const put = await first.putIfAbsent("manifests/m", damaged, {
+			sha256: sha256Bytes(damaged),
+			size: damaged.byteLength,
+		});
+		const firstRepair = Buffer.from("first writer's repair");
+		const secondRepair = Buffer.from("second writer's repair");
+		// The first writer stops between its check and its rename; Node's rename is the one taken, on every OS.
+		const paused = gate();
+		let held = false;
+		faults.rename = async (source) => {
+			if (held || !source.includes(".put-")) return;
+			held = true;
+			await paused.hold();
+		};
+		const nativeRename = natives.renameReplacingAsync;
+		natives.renameReplacingAsync = async () => false;
+		const outcome = (write: Promise<unknown>) =>
+			write.then(
+				() => "replaced",
+				(error: unknown) => error,
+			);
+		try {
+			const firstWrite = outcome(
+				first.putConditional("manifests/m", firstRepair, {
+					sha256: sha256Bytes(firstRepair),
+					size: firstRepair.byteLength,
+					ifMatchEtag: put.etag,
+				}),
+			);
+			await paused.reached;
+			const secondWrite = outcome(
+				second.putConditional("manifests/m", secondRepair, {
+					sha256: sha256Bytes(secondRepair),
+					size: secondRepair.byteLength,
+					ifMatchEtag: put.etag,
+				}),
+			);
+			// The second writer goes as far as it can while the first is stopped: without the lock it replaces the object.
+			await Promise.race([secondWrite, new Promise((resolve) => setTimeout(resolve, 1000))]);
+			paused.release();
+			const outcomes = [await firstWrite, await secondWrite];
+			assert.equal(outcomes.filter((result) => result === "replaced").length, 1, String(outcomes));
+			const refused = outcomes.find((result) => result !== "replaced");
+			assert.ok(
+				refused instanceof SnapshotStoreError &&
+					refused.code === "precondition-failed" &&
+					/changed before conditional overwrite/u.test(refused.message),
+				String(refused),
+			);
+			assert.equal(await readFile(join(rootDir, "manifests", "m"), "utf8"), "first writer's repair");
+		} finally {
+			natives.renameReplacingAsync = nativeRename;
+			await first.close();
+			await second.close();
+		}
+	});
+
 	it("explains a probe write that is not allowed in plain words, without internal operation names", async () => {
 		const store = new LocalSnapshotObjectStore(rootDir);
 		faults.rename = (path) => {
@@ -438,15 +506,8 @@ describe("local snapshot store replacing a file Windows holds open", () => {
 		});
 		const first = Buffer.from("first writer's manifest");
 		const second = Buffer.from("second writer's manifest");
-		let secondPut: Promise<unknown> | undefined;
-		holdFirstRename(/\.put-/u, async () => {
-			secondPut = store.putConditional("manifests/m", second, {
-				sha256: sha256Bytes(second),
-				size: second.byteLength,
-				ifMatchEtag: put.etag,
-			});
-			await secondPut;
-		});
+		// A writer outside the store's lock (another conditional overwrite waits for it) replaces the file meanwhile.
+		holdFirstRename(/\.put-/u, () => replaceFile(join(rootDir, "manifests", "m"), second));
 
 		await assert.rejects(
 			store.putConditional("manifests/m", first, {
@@ -456,7 +517,6 @@ describe("local snapshot store replacing a file Windows holds open", () => {
 			}),
 			(error: unknown) => error instanceof SnapshotStoreError && error.code === "precondition-failed",
 		);
-		await secondPut;
 		assert.equal(await readFile(join(rootDir, "manifests", "m"), "utf8"), "second writer's manifest");
 	});
 
@@ -473,13 +533,9 @@ describe("local snapshot store replacing a file Windows holds open", () => {
 		natives.renameReplacingAsync = async (from) => {
 			nativeRenames.push(from);
 			if (!raced && from.includes(".put-")) {
-				// While the first writer's native rename is under way, a second writer commits over the same version.
+				// While the first writer's native rename is under way, a writer outside the store's lock replaces the file.
 				raced = true;
-				await store.putConditional("manifests/m", second, {
-					sha256: sha256Bytes(second),
-					size: second.byteLength,
-					ifMatchEtag: put.etag,
-				});
+				await replaceFile(join(rootDir, "manifests", "m"), second);
 			}
 			return false;
 		};
