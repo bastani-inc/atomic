@@ -144,6 +144,34 @@ describe("MCP OAuth state written by overlapping holders", () => {
 		assert.equal(stored?.tokens?.access_token, "access-b");
 	});
 
+	it("a sign-in that only refreshed goes on in the browser when another holder removed the sign-in meanwhile (#7275)", async () => {
+		const { server, first, second } = await signedIn({ refreshDelayMs: REFRESH_DELAY_MS });
+		const opened: URL[] = [];
+		const signingIn = signInMcpServer({
+			serverUrl: server.url,
+			store: first.forServer("issues", server.url),
+			settings: {},
+			prompt: {
+				showAuthorizationUrl: (url) => {
+					opened.push(url);
+					void fetch(url);
+				},
+				promptForRedirectUrl: waitForAbort,
+			},
+		});
+		// While the sign-in refreshes, another holder removes the sign-in, keeping only why.
+		await vi.waitFor(() => assert.equal(server.refreshGrants.length, 1));
+		await second.forServer("issues", server.url).save({ serverUrl: server.url, signInReason: "removed meanwhile" });
+		await signingIn;
+
+		// The refreshed copy wasn't saved; the sign-in finished in the browser and stored its own tokens.
+		assert.equal(opened.length, 1);
+		const stored = await second.forServer("issues", server.url).load();
+		assert.ok(stored?.tokens);
+		assert.notEqual(stored.tokens.access_token, "access-2");
+		assert.equal(stored.signInReason, undefined);
+	});
+
 	it("a sign-in doesn't refresh its copy when another holder changed the refresh token but kept the access token (#7275)", async () => {
 		const { server, first, second } = await signedIn();
 		const store = first.forServer("issues", server.url);

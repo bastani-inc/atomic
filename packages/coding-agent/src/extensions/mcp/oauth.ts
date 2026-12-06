@@ -822,8 +822,13 @@ export async function signInMcpServer(options: {
 			try {
 				await complete(locked);
 			} catch (error) {
-				// Another holder saved a newer sign-in meanwhile; it stays.
 				if (!(error instanceof McpCredentialsChangedError)) throw error;
+				// Another holder changed the stored sign-in meanwhile, and this refresh wrote nothing. Credentials it
+				// saved stand. If it removed them instead (for example because the server names another authorization
+				// server), the refreshed copy isn't kept either, and the sign-in goes on in the browser.
+				if ((await store.load())?.tokens) return true;
+				forgetCredentials();
+				return (await authorizeMcp(provider, { ...first, skipRefresh: true })) === "AUTHORIZED";
 			}
 			return true;
 		};
