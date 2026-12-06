@@ -814,24 +814,44 @@ describe("the history search indexer", () => {
 				}));
 			await store.create(header("far", BASE), short("far", 6_000, 1));
 			await store.create(header("near", BASE), short("near", 10, 1));
+			// The order in which the indexing writes to sessions, one element per run of writes to one session: a turn.
+			const turns: string[] = [];
+			const index = store.searchIndex!;
+			const recording: SessionStore = new Proxy(store, {
+				get(target, key) {
+					if (key === "searchIndex")
+						return new Proxy(index, {
+							get(inner, name) {
+								if (name === "extend")
+									return (...args: Parameters<SessionSearchIndex["extend"]>) => {
+										if (args[4].length > 0 && turns.at(-1) !== args[0]) turns.push(args[0]);
+										return inner.extend(...args);
+									};
+								const value = Reflect.get(inner, name, inner);
+								return typeof value === "function" ? value.bind(inner) : value;
+							},
+						});
+					const value = Reflect.get(target, key, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
 			// Only what this process saves: no catch-up of older sessions runs.
-			const indexing = startHistoryIndexing(store)!;
+			const indexing = startHistoryIndexing(recording)!;
 			try {
 				await store.append("far", short("far", 1, 6_001), { expectSeq: 6_000 });
 				let near = 10;
 				const started = performance.now();
-				let nearCurrent = 0;
 				while ((await coverageOf(store, "far"))!.indexedSeq < 6_001) {
 					assert.ok(performance.now() - started < FAR_BEHIND_WAIT_MS, "the session far behind was indexed");
 					await store.append("near", short("near", 1, near + 1), { expectSeq: near });
 					near++;
 					await sleep(50);
-					if ((await coverageOf(store, "near"))!.indexedSeq >= near - 1) nearCurrent++;
 				}
-				assert.ok(nearCurrent > 0, "the other session was indexed while the one far behind caught up");
 			} finally {
 				await indexing.stop();
 			}
+			// 6,001 entries take two turns of 4,096; the session that saved meanwhile has its turn between them.
+			assert.deepEqual(turns.slice(0, 3), ["far", "near", "far"], turns.join(" "));
 		},
 		FAR_BEHIND_TEST_MS,
 	);
