@@ -629,9 +629,9 @@ export const KEYS_MODE_SESSIONS = 2_048;
 /** The most sessions one call's choice passes over. */
 const WINDOW_WALK = 65_536;
 /**
- * How long one call's choice of sessions goes on asking the store for more, once it has asked once: past it, the call
- * searches what it found and continues after the last session it passed over. A rare pattern over a large store then
- * takes a few quick calls instead of one slow one.
+ * How long one call's choice of sessions may take: after its first question to the store, it asks again only when the
+ * last question's time still fits in what is left. Past it, the call searches what it found and continues after the
+ * last session it passed over, so a rare pattern over a large store takes a few quick calls instead of one slow one.
  */
 const WINDOW_WALK_MS = 40;
 /** Sessions one question to the store about which may hold a match names. */
@@ -1011,6 +1011,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 		if (pageable && target.order === undefined) {
 			const pinned = resuming && (await listedSession(target.session!, scope, budget));
 			const room = target.limit - (pinned ? 1 : 0);
+			const firstAsked = performance.now();
 			const first = await budget.race(
 				store.listPage!({
 					...scope,
@@ -1022,7 +1023,8 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 				}),
 			);
 			if (first !== undefined && first.total > KEYS_MODE_SESSIONS) {
-				const walkStarted = performance.now();
+				let walkMs = performance.now() - firstAsked;
+				let lastAskMs = walkMs;
 				const offset = pinned ? Math.max(0, first.start - 1) : first.start;
 				const sessions: WindowSession[] = pinned ? [{ id: target.session!, key: target.after, place: offset }] : [];
 				let page = first;
@@ -1045,11 +1047,12 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 						page.end >= page.total ||
 						page.last === undefined ||
 						walked >= WINDOW_WALK ||
-						performance.now() - walkStarted >= WINDOW_WALK_MS ||
+						walkMs + lastAskMs > WINDOW_WALK_MS ||
 						budget.spent() !== undefined
 					)
 						break;
 					await budget.pace();
+					const asked = performance.now();
 					const next = await budget.race(
 						store.listPage!({
 							...scope,
@@ -1060,6 +1063,8 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 							signal: budget.storeSignal,
 						}),
 					);
+					lastAskMs = performance.now() - asked;
+					walkMs += lastAskMs;
 					if (next === undefined) break;
 					page = next;
 				}
@@ -1136,18 +1141,19 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 		let end = restFrom;
 		let verdicts: ReadonlyMap<string, SessionMatchVerdict> | undefined;
 		let keptThrough = restFrom;
-		const walkStarted = performance.now();
+		let walkMs = 0;
+		let lastAskMs = 0;
 		while (end < keys.length && sessions.length - (pinned ? 1 : 0) < room) {
-			if (
-				end - restFrom >= WINDOW_WALK ||
-				(end > restFrom && (budget.spent() !== undefined || performance.now() - walkStarted >= WINDOW_WALK_MS))
-			)
-				break;
+			if (end - restFrom >= WINDOW_WALK || (end > restFrom && budget.spent() !== undefined)) break;
 			if (filter && end >= keptThrough) {
+				if (end > restFrom && walkMs + lastAskMs > WINDOW_WALK_MS) break;
 				keptThrough = Math.min(keys.length, end + MATCH_CHUNK);
 				const ids = keys.slice(end, keptThrough).map((key) => key.id);
 				if (end > restFrom) await budget.pace();
+				const asked = performance.now();
 				verdicts = await budget.race(store.matchSessions!(ids, match, budget.storeSignal));
+				lastAskMs = performance.now() - asked;
+				walkMs += lastAskMs;
 				budget.takeRows(1);
 			}
 			const key = keys[end]!;

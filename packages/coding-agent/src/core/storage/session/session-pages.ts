@@ -21,7 +21,7 @@ export const SESSION_PAGE_INDEXES = Object.freeze({
  * The most sessions one page statement passes over when each literal's indexed rows were read whole, so that passing
  * over a session costs an index read; and when some session's own rows are read for a literal instead.
  */
-export const SESSION_PAGE_WALK = 8_192;
+export const SESSION_PAGE_WALK = 4_096;
 export const SESSION_PAGE_PROBED_WALK = 256;
 
 /**
