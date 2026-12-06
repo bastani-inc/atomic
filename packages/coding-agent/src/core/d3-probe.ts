@@ -7,7 +7,10 @@ export function d3Probe(event: string, messages: readonly unknown[], extra: Reco
 	if (!FILE) return;
 	for (const message of messages) {
 		const record = message as { role?: string; customType?: string; content?: unknown };
-		const match = /SMOKE-PROGRESS (s\d+g\d+) (\d+)/.exec(JSON.stringify(record?.content ?? ""));
+		const text = JSON.stringify(record?.content ?? "");
+		const progress = /SMOKE-PROGRESS (s\d+g\d+) (\d+)/.exec(text);
+		const broadcast = /SMOKE-BROADCAST (\d+) \d{13}/.exec(text);
+		const match = progress ?? (broadcast ? [broadcast[0], "b", broadcast[1]] : null);
 		if (!match) continue;
 		try {
 			appendFileSync(

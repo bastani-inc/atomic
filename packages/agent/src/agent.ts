@@ -174,7 +174,10 @@ export function d3Probe(event: string, messages: readonly unknown[], extra: Reco
 	if (!D3_PROBE_FILE) return;
 	for (const message of messages) {
 		const record = message as { role?: string; customType?: string; content?: unknown };
-		const match = /SMOKE-PROGRESS (s\d+g\d+) (\d+)/.exec(JSON.stringify(record?.content ?? ""));
+		const text = JSON.stringify(record?.content ?? "");
+		const progress = /SMOKE-PROGRESS (s\d+g\d+) (\d+)/.exec(text);
+		const broadcast = /SMOKE-BROADCAST (\d+) \d{13}/.exec(text);
+		const match = progress ?? (broadcast ? [broadcast[0], "b", broadcast[1]] : null);
 		if (!match) continue;
 		try {
 			appendFileSync(
@@ -428,25 +431,25 @@ export class Agent {
 
 	/** Queue a message to be injected after the current assistant turn finishes. */
 	steer(message: AgentMessage): void {
-		d3Probe("agent.steer", [message]);
+		d3Probe("agent.steer", [message], { sid: this.sessionId });
 		this.steeringQueue.enqueue(message);
 	}
 
 	/** Queue a message to run only after the agent would otherwise stop. */
 	followUp(message: AgentMessage): void {
-		d3Probe("agent.followUp", [message]);
+		d3Probe("agent.followUp", [message], { sid: this.sessionId });
 		this.followUpQueue.enqueue(message);
 	}
 
 	/** Remove all queued steering messages. */
 	clearSteeringQueue(): void {
-		d3Probe("agent.clearSteering", this.steeringQueue.peek());
+		d3Probe("agent.clearSteering", this.steeringQueue.peek(), { sid: this.sessionId });
 		this.steeringQueue.clear();
 	}
 
 	/** Remove all queued follow-up messages. */
 	clearFollowUpQueue(): void {
-		d3Probe("agent.clearFollowUp", this.followUpQueue.peek());
+		d3Probe("agent.clearFollowUp", this.followUpQueue.peek(), { sid: this.sessionId });
 		this.followUpQueue.clear();
 	}
 
@@ -679,7 +682,7 @@ export class Agent {
 	/** Take the messages a run delivers next out of the selected queue, and say so. */
 	private takeQueued(selection: QueuedSelection): AgentMessage[] {
 		const taken = selection.priorityOnly ? selection.queue.drainPriority() : selection.queue.drain();
-		d3Probe("agent.take", taken, { lane: selection.lane });
+		d3Probe("agent.take", taken, { lane: selection.lane, sid: this.sessionId });
 		if (taken.length > 0) this.onQueuedMessagesTaken?.(taken);
 		return taken;
 	}

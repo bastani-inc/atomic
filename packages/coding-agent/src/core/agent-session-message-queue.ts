@@ -827,12 +827,12 @@ export function _drainQueuedAgentMessages(this: AgentSession): DrainedAgentQueue
 		steering: drainAgentMessageQueue(agentWithQueues.steeringQueue),
 		followUp: drainAgentMessageQueue(agentWithQueues.followUpQueue),
 	};
-	d3Probe("session.drain", [...drained.steering, ...drained.followUp], { stack: new Error().stack?.split("\n").slice(2, 7).join(" | ") });
+	d3Probe("session.drain", [...drained.steering, ...drained.followUp], { sid: this.sessionManager.getSessionId(), stack: new Error().stack?.split("\n").slice(2, 7).join(" | ") });
 	return drained;
 }
 
 export function _restoreQueuedAgentMessages(this: AgentSession, queues: DrainedAgentQueues): void {
-	d3Probe("session.restore", [...queues.steering, ...queues.followUp]);
+	d3Probe("session.restore", [...queues.steering, ...queues.followUp], { sid: this.sessionManager.getSessionId() });
 	for (const message of queues.steering) {
 		this.agent.steer(message);
 	}

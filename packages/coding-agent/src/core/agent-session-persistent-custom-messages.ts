@@ -740,7 +740,7 @@ function removeReference<T>(items: T[], message: T): void {
 }
 
 function removeQueuedProtectedReference(session: AgentSession, message: CustomMessage): void {
-	d3Probe("protected.remove", [message], { stack: new Error().stack?.split("\n").slice(2, 7).join(" | ") });
+	d3Probe("protected.remove", [message], { sid: session.sessionManager.getSessionId(), stack: new Error().stack?.split("\n").slice(2, 7).join(" | ") });
 	const hold = session._activeInterruptQueueHold;
 	if (hold !== undefined) {
 		removeReference(hold.steering, message);

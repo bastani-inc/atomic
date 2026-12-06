@@ -272,7 +272,7 @@ function clockTicksPerSecond(): number {
 }
 
 /** Every entry of each smoke session in the run's session store, in order. */
-function readSessionStore(): { children: StoredEntry[][]; parent: StoredEntry[] } {
+function readSessionStore(): { children: StoredEntry[][]; childIds: string[]; parent: StoredEntry[] } {
 	const db = new Database(join(home, ".atomic", "workflows", "journal.sqlite"), { readonly: true });
 	try {
 		const ids = (like: string): string[] =>
@@ -302,7 +302,8 @@ function readSessionStore(): { children: StoredEntry[][]; parent: StoredEntry[] 
 				});
 		const parents = ids(LAUNCH_PROMPT);
 		if (parents.length !== 1) throw new Error(`expected one main session, found ${parents.length}`);
-		return { children: ids(CHILD_TASK).map(entries), parent: entries(parents[0] as string) };
+		const childIds = ids(CHILD_TASK);
+		return { children: childIds.map(entries), childIds, parent: entries(parents[0] as string) };
 	} finally {
 		db.close();
 	}
@@ -680,6 +681,14 @@ try {
 					.map((text) => text.slice(0, 400)),
 			};
 		});
+		// Missing broadcasts: each child key's session id, to join with the queue log by session.
+		const childSessions: Record<string, string> = {};
+		sessions.children.forEach((entries, index) => {
+			const match = /SMOKE-CHILD s(\d+) g(\d+)/.exec(JSON.stringify(entries.slice(0, 4)));
+			if (match) childSessions[`s${match[1]}g${match[2]}`] = sessions.childIds[index] ?? "";
+		});
+		const lossOfBroadcasts = countIntercomLoss(traffic);
+		writeFileSync(join(out, "d3-broadcast-probe.json"), JSON.stringify({ childSessions, samples: lossOfBroadcasts.missingSamples, traffic: { broadcasts: traffic.broadcasts, children: traffic.children.map((child) => ({ key: child.key, firstRequestAt: child.firstRequestAt, lastRequestAt: child.lastRequestAt, seen: [...child.broadcastsSeen] })) } }));
 		writeFileSync(
 			join(out, "d3-tail-probe.json"),
 			JSON.stringify(

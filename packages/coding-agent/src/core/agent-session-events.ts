@@ -291,7 +291,7 @@ export function _handleAgentEvent(this: AgentSession, received: AgentEvent): Pro
 	}
 	// What the run took from the queue and never started is queued again before anything settles on the queue.
 	if (event.type === "agent_end") requeueQueuedMessagesNotStarted(this, event);
-	if (event.type === "message_end" || event.type === "agent_end") d3Probe(`event.${event.type}`, event.type === "message_end" ? [event.message] : event.messages);
+	if (event.type === "message_end" || event.type === "agent_end") d3Probe(`event.${event.type}`, event.type === "message_end" ? [event.message] : event.messages, { sid: this.sessionManager.getSessionId() });
 	const awaitProtectedPersistence =
 		event.type === "message_end" && event.message.role === "custom"
 			? markProtectedStreamingCustomMessageConsumed(this, event.message)
