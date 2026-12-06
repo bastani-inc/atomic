@@ -396,7 +396,7 @@ export abstract class RpcClientApi {
 	async fork(
 		entryId: string,
 		options: { readonly restoreFiles?: boolean } = {},
-	): Promise<{ text: string; cancelled: boolean } & import("./rpc-types.js").RpcFilesRestoreOutcome> {
+	): Promise<{ text: string; cancelled: boolean } & import("./rpc-types.ts").RpcFilesRestoreOutcome> {
 		return this.data(
 			await this.request({
 				type: "fork",
