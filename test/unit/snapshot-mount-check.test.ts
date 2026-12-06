@@ -55,7 +55,7 @@ function recordingController(
 	let refusals = options.failAt === "unmount" ? (options.refusedDetaches ?? 1) : 0;
 	let lingering = 0;
 	const refuse = (name: Step): never => {
-		throw new SnapshotError({ code: "privileges", message: `${name} was refused.`, retryable: false });
+		throw new SnapshotError({ code: "io", message: `${name} was refused.`, retryable: false });
 	};
 	const controller: SnapshotMountController = {
 		async createImage({ imagePath }) {
@@ -140,7 +140,7 @@ describe.skipIf(process.platform === "win32")("checking that this machine can mo
 			const { controller, steps, mounted } = recordingController({ failAt });
 			const result = await checkSnapshotMounting({ imageDir: dir, mountController: controller });
 			assert.equal(result.ok, false);
-			assert.equal(result.code, "privileges");
+			assert.equal(result.code, "io");
 			assert.equal(result.message, `Atomic can't mount worktree images here: ${failAt} was refused.`);
 			assert.deepEqual(leftovers(dir), []);
 			assert.equal(mounted.size, 0);
@@ -155,7 +155,7 @@ describe.skipIf(process.platform === "win32")("checking that this machine can mo
 		const { controller, steps, mounted } = recordingController({ failAt: "unmount", refusedDetaches: 2 });
 		const result = await checkSnapshotMounting({ imageDir: dir, mountController: controller });
 		assert.equal(result.ok, false);
-		assert.equal(result.code, "privileges");
+		assert.equal(result.code, "io");
 		assert.deepEqual(steps, ["createImage", "mount", "unmount", "unmount"]);
 		assert.equal(leftovers(dir).length, 1);
 		const folder = join(dir, leftovers(dir)[0]!);
@@ -267,6 +267,38 @@ describe.skipIf(process.platform === "win32")("checking that this machine can mo
 			/^Atomic can't mount worktree images here: mount was refused\. The test image may still be attached \(Atomic couldn't tell\), so Atomic left ".+" as it is\. Find it /u,
 		);
 		assert.equal(leftovers(dir).length, 1);
+	});
+
+	it("gives a refusal that already says what stops mounting, and the fix, as it is", async () => {
+		const refusals = [
+			{
+				code: "state-folder-not-private",
+				message:
+					'Atomic won\'t use the snapshot state folder "C:\\dev\\snapshots" because another account or group can rename or delete the folder "C:\\dev" above it.',
+			},
+			{
+				code: "privileges",
+				message:
+					"Mounting worktree images on Windows needs an Administrator shell or a mount helper: run Atomic as Administrator, or set snapshots.mountHelper.",
+			},
+			{
+				code: "missing-tool",
+				message: "Atomic needs `mkfs.xfs` (from the xfsprogs package) to make worktree disk images.",
+			},
+		] as const;
+		for (const refusal of refusals) {
+			const controller: SnapshotMountController = {
+				async createImage() {
+					throw new SnapshotError({ ...refusal, retryable: false });
+				},
+				async mount() {},
+				async unmount() {},
+			};
+			const result = await checkSnapshotMounting({ imageDir: imageDir(), mountController: controller });
+			assert.equal(result.ok, false);
+			assert.equal(result.code, refusal.code);
+			assert.equal(result.message, refusal.message, 'no "Atomic can\'t mount worktree images here" in front');
+		}
 	});
 
 	it("reports a command's error output that runs over several lines on one line", async () => {

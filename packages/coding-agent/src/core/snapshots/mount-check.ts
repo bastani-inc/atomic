@@ -32,6 +32,9 @@ export interface SnapshotMountCheck {
 
 const CHECK_PREFIX = ".atomic-mount-check-";
 
+/** Refusals that already say what stops mounting here and how to fix it: the check gives them as they are. */
+const REFUSAL_CODES: ReadonlySet<string> = new Set(["state-folder-not-private", "privileges", "missing-tool"]);
+
 /** The size of the test image: sparse, so it takes almost no disk space, and large enough for every format's minimum. */
 const CHECK_IMAGE_BYTES = 512 * 1024 * 1024;
 
@@ -262,6 +265,6 @@ export async function checkSnapshotMounting(options: {
 		ms: ms(),
 		code: failure.code,
 		// A command's error output can run over several lines; the check reports one.
-		message: `Atomic can't mount worktree images here: ${failure.message.replace(/\s*\n\s*/gu, " ")}${fix}${leftText ? ` ${leftText.trim()}` : ""}`,
+		message: `${REFUSAL_CODES.has(failure.code) ? "" : "Atomic can't mount worktree images here: "}${failure.message.replace(/\s*\n\s*/gu, " ")}${fix}${leftText ? ` ${leftText.trim()}` : ""}`,
 	};
 }

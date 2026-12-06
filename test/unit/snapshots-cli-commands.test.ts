@@ -496,14 +496,14 @@ describe("atomic snapshots on, off and storage", () => {
 		mountCheck.failure = {
 			code: "privileges",
 			message:
-				"Atomic can't mount worktree images here: this container can't mount disk images. Run the container with --privileged.",
+				"Linux disk-image snapshots mount the worktree from a disk image, which needs a loop device (/dev/loop-control); this container can't mount disk images. Run the container with --privileged.",
 		};
 		const turnedOn = await cli(ws, ["on", "--storage", ws.storageUrl]);
 		assert.deepEqual(turnedOn, {
 			code: 0,
 			out: [`Snapshots turned on in global settings (storage: ${ws.storageUrl}).`],
 			err: [
-				`Warning: Atomic can't mount worktree images here: this container can't mount disk images. Run the container with --privileged. Until then, Atomic can't make, restore or save worktrees. Check again with \`${APP_NAME} snapshots status --check\`.`,
+				`Warning: Linux disk-image snapshots mount the worktree from a disk image, which needs a loop device (/dev/loop-control); this container can't mount disk images. Run the container with --privileged. Until then, Atomic can't make, restore or save worktrees. Check again with \`${APP_NAME} snapshots status --check\`.`,
 			],
 		});
 		assert.deepEqual(readSettings(join(ws.agentDir, "settings.json")).snapshots, {
@@ -807,7 +807,7 @@ describe("atomic snapshots status", () => {
 	test("--check says ok only when a test disk image also made it through a mount and a detach", async () => {
 		const ws = newWorkspace("atomic-cli-status-mount-check-");
 		const reason =
-			"Atomic can't mount worktree images here: Linux disk-image snapshots mount the worktree from a disk image, which needs a loop device (/dev/loop-control); this process has no access to it.";
+			"Linux disk-image snapshots mount the worktree from a disk image, which needs a loop device (/dev/loop-control); this process has no access to it.";
 		mountCheck.failure = { code: "privileges", message: reason };
 		const failed = await cli(ws, ["status", "--check", "--storage", ws.storageUrl]);
 		assert.equal(failed.code, 1);
