@@ -857,6 +857,50 @@ describe("Agent", () => {
 		}
 	});
 
+	it.each([
+		{ mode: "all" as const, steerFirst: false, expected: [["Start", "Typed while sending"]] },
+		{ mode: "one-at-a-time" as const, steerFirst: false, expected: [["Start", "Typed while sending"]] },
+		{
+			mode: "one-at-a-time" as const,
+			steerFirst: true,
+			expected: [
+				["Start", "Taken at the boundary"],
+				["Start", "Taken at the boundary", "Typed while sending"],
+			],
+		},
+	])(
+		"a steer typed while the $mode request is prepared joins that request unless the boundary took one (steerFirst: $steerFirst) (H-198)",
+		async ({ mode, steerFirst, expected }) => {
+			const requests: string[][] = [];
+			const agent = new Agent({
+				steeringMode: mode,
+				streamFn: (_model, context) => {
+					requests.push(
+						context.messages.flatMap((message) =>
+							message.role === "user" && typeof message.content === "string" ? [message.content] : [],
+						),
+					);
+					const stream = createAssistantMessageEventStream();
+					queueMicrotask(() => {
+						stream.push({ type: "done", reason: "stop", message: createAssistantMessage("Processed") });
+					});
+					return stream;
+				},
+			});
+			if (steerFirst) agent.steer(createUserMessage("Taken at the boundary"));
+			let prepared = 0;
+			agent.prepareRequest = async () => {
+				// The steer arrives after this request's context was built and before it is sent.
+				if (prepared++ === 0) agent.steer(createUserMessage("Typed while sending"));
+				return undefined;
+			};
+
+			await agent.prompt(createUserMessage("Start"));
+
+			expect(requests).toEqual(expected);
+		},
+	);
+
 	it("promptQueuedMessages() sends queued follow-ups after a non-assistant tail, without a turn before them", async () => {
 		const requests: string[][] = [];
 		const agent = new Agent({

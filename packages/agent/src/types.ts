@@ -294,6 +294,16 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	getSteeringMessages?: () => Promise<AgentMessage[]>;
 
 	/**
+	 * Returns steering messages queued after the next request's context was built, just before it is sent: they join
+	 * that request, and the request is prepared again, instead of waiting for the next boundary. Called with how many
+	 * steering or follow-up messages this boundary has taken so far, and again until it returns none. When absent,
+	 * steering queued while a request is prepared waits for the next boundary.
+	 *
+	 * Contract: must not throw or reject. Return [] when no steering messages are available.
+	 */
+	getSteeringMessagesBeforeRequest?: (taken: number) => Promise<AgentMessage[]>;
+
+	/**
 	 * Returns follow-up messages to process after the agent would otherwise stop.
 	 *
 	 * Called when the agent has no more tool calls and no steering messages.
