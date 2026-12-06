@@ -132,6 +132,22 @@ fn read_exact_at(
 	Ok(())
 }
 
+/// Whether `file` holds a byte at `offset`.
+fn has_byte_at(file: &File, offset: u64, path: &Path) -> Result<bool, BlockdiffError> {
+	let mut byte = [0u8; 1];
+	loop {
+		#[cfg(unix)]
+		let read = std::os::unix::fs::FileExt::read_at(file, &mut byte, offset);
+		#[cfg(windows)]
+		let read = std::os::windows::fs::FileExt::seek_read(file, &mut byte, offset);
+		match read {
+			Ok(n) => return Ok(n > 0),
+			Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {},
+			Err(err) => return Err(read_error(err, path)),
+		}
+	}
+}
+
 fn read_error(err: std::io::Error, path: &Path) -> BlockdiffError {
 	if err.kind() == std::io::ErrorKind::UnexpectedEof {
 		BlockdiffError::corrupt(format!("'{}' ended early while it was being hashed", path.display()))
@@ -205,6 +221,17 @@ pub fn hash_file_segments(
 	check_segment_bytes(segment_bytes)?;
 	let file = open_for_hashing(path)?;
 	let size = file_size(&file, path)?;
+	hash_open_file_segments(&file, path, size, segment_bytes)
+}
+
+/// Hashes the first `size` bytes of `file`, the length it had when it was opened, then refuses it if it holds bytes
+/// past them: a file that grew while it was hashed would otherwise pass as its first `size` bytes.
+fn hash_open_file_segments(
+	file: &File,
+	path: &Path,
+	size: u64,
+	segment_bytes: u64,
+) -> Result<SegmentHashes, BlockdiffError> {
 	let never = AtomicBool::new(false);
 	let mut buf = vec![0u8; READ_BUF_LEN];
 	let mut state = INITIAL_STATE;
@@ -212,8 +239,14 @@ pub fn hash_file_segments(
 	let mut start = 0u64;
 	loop {
 		let end = start.saturating_add(segment_bytes).min(size);
-		let tail = compress_range(&file, path, start, end, &mut state, &mut buf, &never)?;
+		let tail = compress_range(file, path, start, end, &mut state, &mut buf, &never)?;
 		if end == size {
+			if has_byte_at(file, size, path)? {
+				return Err(BlockdiffError::corrupt(format!(
+					"'{}' grew while it was being hashed",
+					path.display()
+				)));
+			}
 			return Ok(SegmentHashes { size, sha256: finish(state, &tail, size), segment_states });
 		}
 		segment_states.push(state_hex(&state));
@@ -337,6 +370,18 @@ mod tests {
 
 	fn one_stream(bytes: &[u8]) -> String {
 		hex_lower(&Sha256::digest(bytes))
+	}
+
+	#[test]
+	fn a_file_that_holds_bytes_past_the_length_it_was_hashed_for_is_refused() {
+		let bytes = sample(1000);
+		let file = temp_file(&bytes);
+		let opened = File::open(file.path()).unwrap();
+		// As if the file had 999 bytes when it was opened and grew by one while it was hashed.
+		let err = hash_open_file_segments(&opened, file.path(), 999, 64).unwrap_err();
+		assert!(err.to_string().contains("grew while it was being hashed"), "{err}");
+		let whole = hash_open_file_segments(&opened, file.path(), 1000, 64).unwrap();
+		assert_eq!(whole.sha256, one_stream(&bytes));
 	}
 
 	#[test]
