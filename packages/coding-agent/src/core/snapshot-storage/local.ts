@@ -2,10 +2,14 @@
  * Local filesystem snapshot object store (`file://` — explicit configuration only).
  *
  * Implements the full SnapshotObjectStore contract with:
- * - Strict path confinement under the configured root directory (rejecting traversal and escaping symlinks).
+ * - Strict path confinement under the configured root directory: keys use portable file names on every OS, and the
+ *   store refuses symbolic links and junctions along a key and in its own `.tmp`, `.trash` and `.locks` folders.
+ *   The checks work on paths and cannot pin a folder, so only the account running Atomic may write under the root
+ *   or replace it or a folder above it.
  * - Atomic no-replace conditional create (temp file -> SHA-256 verify -> fsync -> hardlink/COPYFILE_EXCL -> dir fsync).
  * - Atomic conditional delete for GC safety (rename to `.trash/` -> re-stat mtime/etag -> restore if touched -> unlink).
- * - Atomic compare-and-swap for chain heads under a short-lived exclusive lock file.
+ * - Atomic compare-and-swap for chain heads under the operating system's advisory lock on a lock file, which the
+ *   kernel releases when its holder exits, so no writer ever takes over a live writer's lock.
  */
 
 import { randomUUID } from "node:crypto";
@@ -24,9 +28,10 @@ import {
 	unlink,
 	utimes,
 } from "node:fs/promises";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import * as path from "node:path";
+import { dirname, join, resolve, toNamespacedPath } from "node:path";
+import { createModuleRequire } from "../../utils/module-require.js";
 import { SnapshotStoreError } from "./errors.js";
-import { sleepAbortable } from "./retry.js";
 import {
 	hashFileStreaming,
 	iterateSourceChunks,
@@ -61,10 +66,15 @@ import {
 	validateRelativePrefix,
 } from "./types.js";
 
-const INTERNAL_DIRS = new Set([".tmp", ".trash", ".locks"]);
+type PrivateDirName = ".tmp" | ".trash" | ".locks";
+
+const INTERNAL_DIRS: ReadonlySet<string> = new Set<PrivateDirName>([".tmp", ".trash", ".locks"]);
+const SIBLING_TEMP_PREFIX = ".atomic-tmp-";
+const LOCAL_SEGMENT_PATTERN = /^[A-Za-z0-9._-]+$/u;
+const WINDOWS_DEVICE_NAME_PATTERN = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/iu;
 const PROBE_KEY = ".atomic-probe";
-const LOCK_STALE_MS = 30_000;
 const LOCK_WAIT_TIMEOUT_MS = 10_000;
+const LOCK_WAIT_SLICE_MS = 25;
 const DEFAULT_PAGE_SIZE = 1000;
 const STREAM_CHUNK_BYTES = 1024 * 1024;
 
@@ -75,6 +85,96 @@ function formatLocalEtag(info: { readonly ino: number; readonly size: number; re
 function isErrno(error: unknown, ...codes: readonly string[]): boolean {
 	const code = (error as NodeJS.ErrnoException | undefined)?.code;
 	return typeof code === "string" && codes.includes(code);
+}
+
+const READ_OPERATIONS: ReadonlySet<string> = new Set(["head", "get", "getToFile", "list", "getHead"]);
+
+function isFsError(error: unknown): error is NodeJS.ErrnoException {
+	const code = (error as NodeJS.ErrnoException | undefined)?.code;
+	return typeof code === "string" && /^E[A-Z0-9]+$/u.test(code);
+}
+
+interface NativeAdvisoryLock {
+	release(): void;
+}
+
+/** The native module's advisory lock and no-replace rename, which the local store needs for its locks and trash. */
+interface LocalStoreNatives {
+	tryAdvisoryLockAsync(path: string, waitMs: number): Promise<NativeAdvisoryLock | null>;
+	renameNoReplaceAsync(from: string, to: string): Promise<boolean>;
+}
+
+let loadedNatives: LocalStoreNatives | undefined;
+
+function localStoreNatives(storageUrl: string): LocalStoreNatives {
+	if (loadedNatives !== undefined) return loadedNatives;
+	let binding: Partial<LocalStoreNatives> | undefined;
+	try {
+		binding = createModuleRequire(import.meta.url)("@bastani/atomic-natives") as Partial<LocalStoreNatives>;
+	} catch {
+		binding = undefined;
+	}
+	const { tryAdvisoryLockAsync, renameNoReplaceAsync } = binding ?? {};
+	if (typeof tryAdvisoryLockAsync !== "function" || typeof renameNoReplaceAsync !== "function") {
+		throw new SnapshotStoreError({
+			code: "unreachable",
+			storageUrl,
+			summary: "Local snapshot storage needs Atomic's native module, which is missing or out of date",
+			hint: "Reinstall Atomic so its native module matches this version.",
+			retryable: false,
+		});
+	}
+	loadedNatives = {
+		tryAdvisoryLockAsync: (path, waitMs) => tryAdvisoryLockAsync.call(binding, path, waitMs),
+		renameNoReplaceAsync: (from, to) => renameNoReplaceAsync.call(binding, from, to),
+	};
+	return loadedNatives;
+}
+
+/** Whether `target` is strictly below `root`: not `root` itself, not a parent, and not on another drive or share. */
+export function isStrictlyInside(
+	root: string,
+	target: string,
+	pathApi: Pick<path.PlatformPath, "relative" | "isAbsolute" | "sep"> = path,
+): boolean {
+	const rel = pathApi.relative(root, target);
+	return rel !== "" && rel !== ".." && !rel.startsWith(`..${pathApi.sep}`) && !pathApi.isAbsolute(rel);
+}
+
+function localSegmentProblem(segment: string, isFirst: boolean): string | undefined {
+	if (!LOCAL_SEGMENT_PATTERN.test(segment))
+		return "uses characters other than ASCII letters, digits, '.', '_' and '-'";
+	if (segment.endsWith(".")) return "ends with '.'";
+	if (WINDOWS_DEVICE_NAME_PATTERN.test(segment.split(".")[0] ?? "")) return "is a Windows device name";
+	const folded = segment.toLowerCase();
+	if (folded.startsWith(SIBLING_TEMP_PREFIX) || (isFirst && INTERNAL_DIRS.has(folded))) {
+		return "is reserved for the store's own files";
+	}
+	return undefined;
+}
+
+/**
+ * Validates a key for a local folder. Beyond the shared key rules, every segment must be a file name that means the
+ * same file on Linux, macOS and Windows: Windows drops a trailing `.` or space, reads `:` as a stream or drive and
+ * `CON`, `NUL`, `COM1` and the like as devices, and matches names without regard to case.
+ */
+function validateLocalKey(key: string, storageUrl: string): readonly string[] {
+	validateRelativeKey(key, storageUrl);
+	const segments = key.split("/");
+	for (const [index, segment] of segments.entries()) {
+		const problem = localSegmentProblem(segment, index === 0);
+		if (problem !== undefined) {
+			throw new SnapshotStoreError({
+				code: "invalid-key",
+				storageUrl,
+				key,
+				summary: `Snapshot object key "${key}" can't be stored in a local folder: "${segment}" ${problem}`,
+				hint: "Local snapshot storage keys use ASCII letters, digits, '.', '_' and '-', never end a name with '.', and never use Windows device names such as CON or NUL.",
+				retryable: false,
+			});
+		}
+	}
+	return segments;
 }
 
 /**
@@ -114,7 +214,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	readonly url: string;
 	readonly usesHostCredential = false;
 	readonly rootDir: string;
-	private resolvedRoot?: string;
+	private boundRoot?: { readonly path: string; readonly dev: bigint; readonly ino: bigint };
 
 	constructor(rootDir: string, canonicalUrl?: string) {
 		this.rootDir = resolve(rootDir);
@@ -122,19 +222,54 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		this.url = canonicalUrl ?? (normalized.startsWith("/") ? `file://${normalized}` : `file:///${normalized}`);
 	}
 
+	/**
+	 * Returns the real root folder bound at first use after checking that it is still that folder, by its 64-bit device
+	 * and file IDs (ReFS IDs exceed 2^53). A root that was removed, replaced or turned into a link since is refused.
+	 */
 	private async ensureRoot(): Promise<string> {
-		if (this.resolvedRoot !== undefined) return this.resolvedRoot;
-		await mkdir(this.rootDir, { recursive: true, mode: 0o700 });
-		this.resolvedRoot = await realpath(this.rootDir);
-		return this.resolvedRoot;
+		const bound = this.boundRoot;
+		if (bound === undefined) {
+			await mkdir(this.rootDir, { recursive: true, mode: 0o700 });
+			const path = await realpath(this.rootDir);
+			const st = await lstat(path, { bigint: true });
+			this.boundRoot = { path, dev: st.dev, ino: st.ino };
+			return path;
+		}
+		let st: import("node:fs").BigIntStats;
+		try {
+			st = await lstat(bound.path, { bigint: true });
+		} catch (error) {
+			if (isErrno(error, "ENOENT", "ENOTDIR")) throw this.rootReplacedError();
+			throw error;
+		}
+		if (st.isSymbolicLink() || !st.isDirectory() || st.dev !== bound.dev || st.ino !== bound.ino) {
+			throw this.rootReplacedError();
+		}
+		return bound.path;
+	}
+
+	private rootReplacedError(): SnapshotStoreError {
+		return new SnapshotStoreError({
+			code: "unreachable",
+			storageUrl: this.url,
+			summary: `Local snapshot storage folder ${this.rootDir} was removed, replaced or turned into a link while Atomic was using it`,
+			hint: "Check the folder set in snapshots.storage, then restart Atomic to use the folder that is there now.",
+			retryable: false,
+		});
 	}
 
 	private async resolveConfinedPath(key: string): Promise<string> {
-		validateRelativeKey(key, this.url);
+		return this.confinedPath(validateLocalKey(key, this.url), key);
+	}
+
+	/**
+	 * Joins `segments` under the root and refuses a result outside it, or one whose existing components include a
+	 * symbolic link or junction (Node's `lstat` reports both as links).
+	 */
+	private async confinedPath(segments: readonly string[], key: string): Promise<string> {
 		const root = await this.ensureRoot();
-		const target = resolve(root, ...key.split("/"));
-		const rel = relative(root, target);
-		if (rel === "" || rel.startsWith("..") || rel.includes(`..${sep}`)) {
+		const target = resolve(root, ...segments);
+		if (!isStrictlyInside(root, target)) {
 			throw new SnapshotStoreError({
 				code: "invalid-key",
 				storageUrl: this.url,
@@ -144,28 +279,52 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 				retryable: false,
 			});
 		}
-		// Guard against symlinks inside the root escaping outside the storage prefix.
 		let current = root;
-		for (const segment of key.split("/")) {
+		for (const segment of segments) {
 			current = join(current, segment);
+			let st: import("node:fs").Stats;
 			try {
-				const st = await lstat(current);
-				if (st.isSymbolicLink()) {
-					throw new SnapshotStoreError({
-						code: "invalid-key",
-						storageUrl: this.url,
-						key,
-						summary: `Symbolic link encountered along local snapshot storage key "${key}"`,
-						hint: "Snapshot storage directories must not contain symlinks.",
-						retryable: false,
-					});
-				}
+				st = await lstat(current);
 			} catch (error) {
-				if (isErrno(error, "ENOENT")) break;
+				if (isErrno(error, "ENOENT", "ENOTDIR")) break;
 				throw error;
 			}
+			if (st.isSymbolicLink()) throw this.linkError(key);
 		}
 		return target;
+	}
+
+	/** Returns one of the store's own folders, refusing it when it is a link, a junction or not a folder. */
+	private async privateDir(name: PrivateDirName): Promise<string> {
+		const dir = await this.confinedPath([name], name);
+		try {
+			await mkdir(dir, { recursive: true, mode: 0o700 });
+		} catch (error) {
+			if (!isErrno(error, "EEXIST", "ENOENT", "ENOTDIR")) throw error;
+		}
+		const st = await lstat(dir);
+		if (!st.isDirectory()) {
+			throw new SnapshotStoreError({
+				code: "invalid-key",
+				storageUrl: this.url,
+				key: name,
+				summary: `Local snapshot storage folder "${name}" is not a folder`,
+				hint: `Remove "${name}" from the snapshots.storage directory; Atomic recreates it as a private folder.`,
+				retryable: false,
+			});
+		}
+		return dir;
+	}
+
+	private linkError(key: string): SnapshotStoreError {
+		return new SnapshotStoreError({
+			code: "invalid-key",
+			storageUrl: this.url,
+			key,
+			summary: `Symbolic link or junction encountered along local snapshot storage path "${key}"`,
+			hint: "Snapshot storage directories must not contain symbolic links or junctions.",
+			retryable: false,
+		});
 	}
 
 	async putIfAbsent(
@@ -173,14 +332,19 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		source: SnapshotByteSource,
 		options: SnapshotPutIfAbsentOptions,
 	): Promise<SnapshotPutIfAbsentResult> {
+		return this.mapFsErrors("putIfAbsent", key, () => this.putIfAbsentInner(key, source, options));
+	}
+
+	private async putIfAbsentInner(
+		key: string,
+		source: SnapshotByteSource,
+		options: SnapshotPutIfAbsentOptions,
+	): Promise<SnapshotPutIfAbsentResult> {
 		const expectedSha256 = assertSha256Hex(options.sha256, this.url);
 		const destPath = await this.resolveConfinedPath(key);
+		const tmpPath = join(await this.privateDir(".tmp"), `.put-${randomUUID()}`);
 		const parentDir = dirname(destPath);
 		await mkdir(parentDir, { recursive: true, mode: 0o700 });
-
-		const tmpDir = join(await this.ensureRoot(), ".tmp");
-		await mkdir(tmpDir, { recursive: true, mode: 0o700 });
-		const tmpPath = join(tmpDir, `.put-${randomUUID()}`);
 
 		const handle = await open(tmpPath, "wx", 0o600);
 		let closed = false;
@@ -233,6 +397,13 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			throw error;
 		}
 
+		try {
+			// The upload can take long, so check the path again right before publishing.
+			await this.resolveConfinedPath(key);
+		} catch (error) {
+			await unlink(tmpPath).catch(() => {});
+			throw error;
+		}
 		const created = await publishExclusiveKeepTmpOnConflict(tmpPath, destPath);
 		if (created) {
 			await syncDirectoryBestEffort(parentDir);
@@ -318,6 +489,13 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async head(key: string, options?: { readonly signal?: AbortSignal }): Promise<SnapshotObjectMeta | undefined> {
+		return this.mapFsErrors("head", key, () => this.headInner(key, options));
+	}
+
+	private async headInner(
+		key: string,
+		options?: { readonly signal?: AbortSignal },
+	): Promise<SnapshotObjectMeta | undefined> {
 		options?.signal?.throwIfAborted();
 		const target = await this.resolveConfinedPath(key);
 		try {
@@ -338,6 +516,10 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async get(key: string, options?: SnapshotGetOptions): Promise<Uint8Array | undefined> {
+		return this.mapFsErrors("get", key, () => this.getInner(key, options));
+	}
+
+	private async getInner(key: string, options?: SnapshotGetOptions): Promise<Uint8Array | undefined> {
 		options?.signal?.throwIfAborted();
 		const target = await this.resolveConfinedPath(key);
 		try {
@@ -371,6 +553,10 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async getToFile(key: string, destPath: string, options?: SnapshotGetToFileOptions): Promise<boolean> {
+		return this.mapFsErrors("getToFile", key, () => this.getToFileInner(key, destPath, options));
+	}
+
+	private async getToFileInner(key: string, destPath: string, options?: SnapshotGetToFileOptions): Promise<boolean> {
 		options?.signal?.throwIfAborted();
 		const sourcePath = await this.resolveConfinedPath(key);
 		let sourceSize: number;
@@ -403,6 +589,10 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async listPage(prefix: string, options?: SnapshotListOptions): Promise<SnapshotListPage> {
+		return this.mapFsErrors("list", prefix, () => this.listPageInner(prefix, options));
+	}
+
+	private async listPageInner(prefix: string, options?: SnapshotListOptions): Promise<SnapshotListPage> {
 		options?.signal?.throwIfAborted();
 		const cleanPrefix = validateRelativePrefix(prefix, this.url);
 		const root = await this.ensureRoot();
@@ -421,8 +611,9 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			}
 			entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 			for (const entry of entries) {
-				if (relBase === "" && (INTERNAL_DIRS.has(entry.name) || entry.name === PROBE_KEY)) continue;
-				if (entry.name.startsWith(".atomic-tmp-")) continue;
+				if (relBase === "" && entry.name === PROBE_KEY) continue;
+				// Only names the keyed methods accept, which leaves out the store's own folders and temporary files.
+				if (localSegmentProblem(entry.name, relBase === "") !== undefined) continue;
 				const relKey = relBase === "" ? entry.name : `${relBase}/${entry.name}`;
 				if (entry.isDirectory()) {
 					if (cleanPrefix !== "" && !cleanPrefix.startsWith(`${relKey}/`) && !relKey.startsWith(cleanPrefix)) {
@@ -476,11 +667,16 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		keys: readonly SnapshotDeleteTarget[],
 		options?: { readonly signal?: AbortSignal },
 	): Promise<SnapshotDeleteManyResult> {
+		return this.mapFsErrors("deleteMany", "", () => this.deleteManyInner(keys, options));
+	}
+
+	private async deleteManyInner(
+		keys: readonly SnapshotDeleteTarget[],
+		options?: { readonly signal?: AbortSignal },
+	): Promise<SnapshotDeleteManyResult> {
 		const deleted: string[] = [];
 		const skippedPrecondition: string[] = [];
 		const failed: SnapshotDeleteFailure[] = [];
-		const root = await this.ensureRoot();
-		const trashDir = join(root, ".trash");
 
 		for (const item of keys) {
 			options?.signal?.throwIfAborted();
@@ -489,15 +685,37 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			try {
 				targetPath = await this.resolveConfinedPath(targetSpec.key);
 			} catch (error) {
-				failed.push({
-					key: targetSpec.key,
-					code: error instanceof SnapshotStoreError ? error.code : "invalid-key",
-					message: error instanceof Error ? error.message : String(error),
-				});
+				failed.push(this.deleteFailure(targetSpec.key, error));
 				continue;
 			}
 
 			const hasPrecondition = targetSpec.ifMatchEtag !== undefined || targetSpec.ifUnmodifiedSince !== undefined;
+
+			// Only a regular file is an object: a folder key would otherwise take every object below it along.
+			let targetStat: import("node:fs").Stats;
+			try {
+				targetStat = await lstat(targetPath);
+			} catch (error) {
+				if (isErrno(error, "ENOENT", "ENOTDIR")) {
+					deleted.push(targetSpec.key);
+				} else {
+					failed.push(this.deleteFailure(targetSpec.key, error));
+				}
+				continue;
+			}
+			if (!targetStat.isFile()) {
+				const notAFile = new SnapshotStoreError({
+					code: "invalid-key",
+					storageUrl: this.url,
+					key: targetSpec.key,
+					operation: "deleteMany",
+					summary: `Local snapshot storage key "${targetSpec.key}" is not a file`,
+					hint: "deleteMany removes single objects; nothing was deleted.",
+					retryable: false,
+				});
+				failed.push({ key: targetSpec.key, code: notAFile.code, message: notAFile.message });
+				continue;
+			}
 
 			if (!hasPrecondition) {
 				try {
@@ -507,64 +725,116 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 					if (isErrno(error, "ENOENT", "ENOTDIR")) {
 						deleted.push(targetSpec.key);
 					} else {
-						failed.push({
-							key: targetSpec.key,
-							code: "unreachable",
-							message: error instanceof Error ? error.message : String(error),
-						});
+						failed.push(this.deleteFailure(targetSpec.key, error));
 					}
 				}
 				continue;
 			}
 
 			// Atomic rename-to-trash + re-stat + restore-if-touched avoids check-then-unlink race.
-			await mkdir(trashDir, { recursive: true, mode: 0o700 });
-			const trashPath = join(trashDir, `${randomUUID()}`);
+			let trashPath: string;
+			try {
+				trashPath = join(await this.privateDir(".trash"), randomUUID());
+			} catch (error) {
+				failed.push(this.deleteFailure(targetSpec.key, error));
+				continue;
+			}
 			try {
 				await rename(targetPath, trashPath);
 			} catch (error) {
 				if (isErrno(error, "ENOENT", "ENOTDIR")) {
 					deleted.push(targetSpec.key);
 				} else {
-					failed.push({
-						key: targetSpec.key,
-						code: "unreachable",
-						message: error instanceof Error ? error.message : String(error),
-					});
+					failed.push(this.deleteFailure(targetSpec.key, error));
 				}
 				continue;
 			}
 
 			try {
-				const st = await stat(trashPath);
+				const st = await lstat(trashPath);
+				if (!st.isFile()) {
+					// Another writer replaced the object with a folder after the check above: put it back untouched.
+					failed.push({
+						key: targetSpec.key,
+						code: "invalid-key",
+						message: await this.restoreFromTrashForFailure(
+							trashPath,
+							targetPath,
+							`Local snapshot storage key "${targetSpec.key}" changed into a folder while it was being deleted`,
+						),
+					});
+					continue;
+				}
 				const currentEtag = formatLocalEtag(st);
 				const etagMismatch = targetSpec.ifMatchEtag !== undefined && currentEtag !== targetSpec.ifMatchEtag;
 				const modifiedAfter =
 					targetSpec.ifUnmodifiedSince !== undefined &&
 					st.mtime.getTime() > targetSpec.ifUnmodifiedSince.getTime();
-				if (etagMismatch || modifiedAfter) {
-					// Restore without overwriting if another writer already recreated the path.
-					const restored = await publishExclusiveKeepTmpOnConflict(trashPath, targetPath);
-					if (!restored) await unlink(trashPath).catch(() => {});
-					await syncDirectoryBestEffort(dirname(targetPath));
-					skippedPrecondition.push(targetSpec.key);
-				} else {
-					await unlink(trashPath).catch(() => {});
+				if (!etagMismatch && !modifiedAfter) {
+					await unlink(trashPath);
 					deleted.push(targetSpec.key);
+					continue;
 				}
 			} catch (error) {
-				await unlink(trashPath).catch(() => {});
+				// The precondition was not checked or the object not removed: put it back rather than lose it.
 				failed.push({
 					key: targetSpec.key,
 					code: "unreachable",
-					message: error instanceof Error ? error.message : String(error),
+					message: await this.restoreFromTrashForFailure(trashPath, targetPath, error),
+				});
+				continue;
+			}
+			try {
+				await this.restoreFromTrash(trashPath, targetPath);
+				skippedPrecondition.push(targetSpec.key);
+			} catch (error) {
+				failed.push({
+					key: targetSpec.key,
+					code: "unreachable",
+					message: `${error instanceof Error ? error.message : String(error)}; the object stays in .trash`,
 				});
 			}
 		}
 		return { deleted, skippedPrecondition, failed };
 	}
 
+	/**
+	 * Moves a trashed object, or a folder moved there by mistake, back to its key without replacing anything there, and
+	 * returns `true`; returns `false` when a newer object already holds the key, which then stays and a trashed file
+	 * is dropped. A trashed folder is never dropped, and on any other failure the trashed item stays where it is.
+	 */
+	private async restoreFromTrash(trashPath: string, targetPath: string): Promise<boolean> {
+		const restored = await localStoreNatives(this.url).renameNoReplaceAsync(
+			toNamespacedPath(trashPath),
+			toNamespacedPath(targetPath),
+		);
+		if (!restored) {
+			if (!(await lstat(trashPath)).isFile())
+				throw new Error(`a newer object holds the key; the folder stays at ${trashPath}`);
+			await unlink(trashPath).catch(() => {});
+		}
+		await syncDirectoryBestEffort(dirname(targetPath));
+		return restored;
+	}
+
+	private async restoreFromTrashForFailure(trashPath: string, targetPath: string, cause: unknown): Promise<string> {
+		const message = cause instanceof Error ? cause.message : String(cause);
+		try {
+			const restored = await this.restoreFromTrash(trashPath, targetPath);
+			return restored
+				? `${message}; the object was put back`
+				: `${message}; a newer object already holds the key and was kept`;
+		} catch (restoreError) {
+			const restoreMessage = restoreError instanceof Error ? restoreError.message : String(restoreError);
+			return `${message}; the object stays in .trash because putting it back failed: ${restoreMessage}`;
+		}
+	}
+
 	async touch(key: string, options?: SnapshotTouchOptions): Promise<boolean> {
+		return this.mapFsErrors("touch", key, () => this.touchInner(key, options));
+	}
+
+	private async touchInner(key: string, options?: SnapshotTouchOptions): Promise<boolean> {
 		options?.signal?.throwIfAborted();
 		const target = await this.resolveConfinedPath(key);
 		let st: import("node:fs").Stats;
@@ -613,6 +883,13 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		chainId: string,
 		options?: { readonly signal?: AbortSignal },
 	): Promise<SnapshotChainHeadState | undefined> {
+		return this.mapFsErrors("getHead", chainId, () => this.getHeadInner(chainId, options));
+	}
+
+	private async getHeadInner(
+		chainId: string,
+		options?: { readonly signal?: AbortSignal },
+	): Promise<SnapshotChainHeadState | undefined> {
 		options?.signal?.throwIfAborted();
 		const key = chainHeadObjectKey(chainId);
 		const target = await this.resolveConfinedPath(key);
@@ -647,6 +924,16 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		nextHead: SnapshotChainHead,
 		options: CompareAndSwapHeadOptions,
 	): Promise<CompareAndSwapHeadResult> {
+		return this.mapFsErrors("compareAndSwapHead", chainId, () =>
+			this.compareAndSwapHeadInner(chainId, nextHead, options),
+		);
+	}
+
+	private async compareAndSwapHeadInner(
+		chainId: string,
+		nextHead: SnapshotChainHead,
+		options: CompareAndSwapHeadOptions,
+	): Promise<CompareAndSwapHeadResult> {
 		options.signal?.throwIfAborted();
 		if (nextHead.generation !== options.expectedHeadGeneration + 1) {
 			throw new SnapshotStoreError({
@@ -660,10 +947,12 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			});
 		}
 		const key = chainHeadObjectKey(chainId);
-		const target = await this.resolveConfinedPath(key);
-		await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+		await mkdir(dirname(await this.resolveConfinedPath(key)), { recursive: true, mode: 0o700 });
 
 		return this.withHeadLock(chainId, options.signal, async () => {
+			// The wait for the lock can be long, so check the signal and the path again before any head I/O.
+			options.signal?.throwIfAborted();
+			const target = await this.resolveConfinedPath(key);
 			let existing: SnapshotChainHeadState | undefined;
 			try {
 				const [raw, st] = await Promise.all([readFile(target, "utf8"), stat(target)]);
@@ -703,6 +992,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			}
 
 			const payload = new TextEncoder().encode(`${JSON.stringify(nextHead)}\n`);
+			await this.resolveConfinedPath(key);
 			await writeStreamToFileAtomic(
 				(async function* () {
 					yield payload;
@@ -717,6 +1007,14 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 
 	/** Conditional overwrite matching an existing local ETag (used for encrypted CAS corrupt-key repair). */
 	async putConditional(
+		key: string,
+		source: SnapshotByteSource,
+		options: SnapshotPutIfAbsentOptions & { readonly ifMatchEtag?: string; readonly ifGenerationMatch?: string },
+	): Promise<SnapshotPutIfAbsentResult> {
+		return this.mapFsErrors("putConditional", key, () => this.putConditionalInner(key, source, options));
+	}
+
+	private async putConditionalInner(
 		key: string,
 		source: SnapshotByteSource,
 		options: SnapshotPutIfAbsentOptions & { readonly ifMatchEtag?: string; readonly ifGenerationMatch?: string },
@@ -742,9 +1040,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			});
 		}
 
-		const tmpDir = join(await this.ensureRoot(), ".tmp");
-		await mkdir(tmpDir, { recursive: true, mode: 0o700 });
-		const tmpPath = join(tmpDir, `.put-${randomUUID()}`);
+		const tmpPath = join(await this.privateDir(".tmp"), `.put-${randomUUID()}`);
 		await writeStreamToFileAtomic(
 			(async function* () {
 				for await (const chunk of iterateSourceChunks(source, STREAM_CHUNK_BYTES, options.signal)) {
@@ -755,6 +1051,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			{ expectedSha256, storageUrl: this.url, key, mode: 0o600, signal: options.signal },
 		);
 		try {
+			await this.resolveConfinedPath(key);
 			const recheck = await stat(destPath).catch(() => undefined);
 			if (
 				recheck === undefined ||
@@ -808,60 +1105,133 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		// Nothing to close for local filesystem handles.
 	}
 
+	/**
+	 * Runs `fn` while holding the operating-system advisory lock (`flock`, `LockFileEx`) on the chain head's lock file.
+	 * The kernel releases it when its holder exits, so no writer ever judges another's lock stale and takes it over:
+	 * a slow holder keeps it, and a waiter gives up at the deadline. The lock file stays in place.
+	 */
 	private async withHeadLock<T>(chainId: string, signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
-		const root = await this.ensureRoot();
-		const locksDir = join(root, ".locks");
-		await mkdir(locksDir, { recursive: true, mode: 0o700 });
-		const lockPath = join(locksDir, `head-${chainId}.lock`);
+		const lockName = `head-${chainId}.lock`;
+		const lockPath = join(await this.privateDir(".locks"), lockName);
+		const native = localStoreNatives(this.url);
 		const deadline = Date.now() + LOCK_WAIT_TIMEOUT_MS;
-		for (;;) {
+		let lock: NativeAdvisoryLock | null = null;
+		while (lock === null) {
 			signal?.throwIfAborted();
+			await this.ensureRoot();
+			// The native call opens the path and would follow a link or junction there, so look at it first.
+			let held: import("node:fs").Stats | undefined;
 			try {
-				const handle = await open(lockPath, "wx", 0o600);
-				await handle.close();
-				break;
+				held = await lstat(lockPath);
 			} catch (error) {
-				if (!isErrno(error, "EEXIST")) throw this.wrapFsError("compareAndSwapHead", lockPath, error);
-				try {
-					const st = await stat(lockPath);
-					if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-						await unlink(lockPath).catch(() => {});
-						continue;
-					}
-				} catch {
-					continue;
-				}
-				if (Date.now() >= deadline) {
-					throw new SnapshotStoreError({
-						code: "unreachable",
-						storageUrl: this.url,
-						key: chainHeadObjectKey(chainId),
-						operation: "compareAndSwapHead",
-						summary: `Timed out waiting for local chain head lock on "${chainId}"`,
-						hint: "Another process is holding the local snapshot head lock; retry shortly.",
-						retryable: true,
-					});
-				}
-				await sleepAbortable(15 + Math.floor(Math.random() * 25), signal);
+				if (!isErrno(error, "ENOENT")) throw error;
+			}
+			if (held !== undefined && !held.isFile()) {
+				throw new SnapshotStoreError({
+					code: "invalid-key",
+					storageUrl: this.url,
+					key: `.locks/${lockName}`,
+					operation: "compareAndSwapHead",
+					summary: `Local chain head lock ".locks/${lockName}" is a symbolic link, junction or folder, not a file`,
+					hint: `Remove ".locks/${lockName}" from the snapshots.storage directory; Atomic creates chain head locks as plain files.`,
+					retryable: false,
+				});
+			}
+			const waitMs = Math.max(0, Math.min(LOCK_WAIT_SLICE_MS, deadline - Date.now()));
+			try {
+				lock = await native.tryAdvisoryLockAsync(toNamespacedPath(lockPath), waitMs);
+			} catch (error) {
+				await this.ensureRoot();
+				throw new SnapshotStoreError({
+					code: "unreachable",
+					storageUrl: this.url,
+					key: `.locks/${lockName}`,
+					operation: "compareAndSwapHead",
+					summary: `Atomic can't lock ${lockPath}: ${error instanceof Error ? error.message : String(error)}`,
+					hint: "Check that the folder set in snapshots.storage is writable and on a file system that supports file locks.",
+					retryable: false,
+					cause: error,
+				});
+			}
+			if (lock === null && Date.now() >= deadline) {
+				throw new SnapshotStoreError({
+					code: "unreachable",
+					storageUrl: this.url,
+					key: chainHeadObjectKey(chainId),
+					operation: "compareAndSwapHead",
+					summary: `Timed out waiting for local chain head lock on "${chainId}"`,
+					hint: "Another Atomic process is saving this worktree chain; retry shortly.",
+					retryable: true,
+				});
 			}
 		}
 		try {
 			return await fn();
 		} finally {
-			await unlink(lockPath).catch(() => {});
+			lock.release();
+		}
+	}
+
+	private deleteFailure(key: string, error: unknown): SnapshotDeleteFailure {
+		const mapped =
+			error instanceof SnapshotStoreError || !isFsError(error) ? error : this.wrapFsError("deleteMany", key, error);
+		return {
+			key,
+			code: mapped instanceof SnapshotStoreError ? mapped.code : "unreachable",
+			message: mapped instanceof Error ? mapped.message : String(mapped),
+		};
+	}
+
+	/** Turns a raw file-system error from `work` into a {@link SnapshotStoreError}, once, for every public method. */
+	private async mapFsErrors<T>(operation: string, key: string, work: () => Promise<T>): Promise<T> {
+		try {
+			return await work();
+		} catch (error) {
+			if (error instanceof SnapshotStoreError || !isFsError(error)) throw error;
+			throw this.wrapFsError(operation, key, error);
 		}
 	}
 
 	private wrapFsError(operation: string, key: string, error: unknown): SnapshotStoreError {
 		const errno = (error as NodeJS.ErrnoException | undefined)?.code;
+		const errorPath = (error as NodeJS.ErrnoException | undefined)?.path;
+		const inStore =
+			errorPath === undefined ||
+			resolve(errorPath) === this.rootDir ||
+			isStrictlyInside(this.rootDir, resolve(errorPath)) ||
+			(this.boundRoot !== undefined &&
+				(resolve(errorPath) === this.boundRoot.path || isStrictlyInside(this.boundRoot.path, resolve(errorPath))));
+		const folder = inStore ? this.rootDir : resolve(errorPath);
+		const example =
+			process.platform === "win32" ? "file:///C:/Users/<you>/atomic-snapshots" : "file://$HOME/atomic-snapshots";
 		if (errno === "EACCES" || errno === "EPERM" || errno === "EROFS") {
+			const verb = !inStore ? "use" : READ_OPERATIONS.has(operation) ? "read" : "write to";
+			const reason = errno === "EROFS" ? "the file system is read-only" : "permission denied";
+			const fix =
+				errno === "EROFS"
+					? `Choose a folder on a writable file system, for example ${example}.`
+					: process.platform === "win32"
+						? `Choose a folder you own, for example ${example}, or give your account access to ${folder}.`
+						: `Choose a folder you own, for example ${example}, or make it writable: sudo mkdir -p ${folder} && sudo chown "$USER" ${folder}`;
 			return new SnapshotStoreError({
 				code: "access-denied",
 				storageUrl: this.url,
 				key,
 				operation,
-				summary: `Permission denied during ${operation} on "${key}" in ${this.url}`,
-				hint: "Check filesystem permissions on the configured snapshots.storage directory.",
+				summary: `Atomic can't ${verb} ${folder}: ${reason}`,
+				hint: inStore ? fix : `Give your account access to ${folder}, or use another folder.`,
+				retryable: false,
+				cause: error,
+			});
+		}
+		if (errno === "ENOSPC" || errno === "EDQUOT") {
+			return new SnapshotStoreError({
+				code: "unreachable",
+				storageUrl: this.url,
+				key,
+				operation,
+				summary: `Atomic can't write to ${folder}: the disk is full`,
+				hint: "Free some space, or choose a folder on another disk.",
 				retryable: false,
 				cause: error,
 			});
@@ -871,8 +1241,8 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			storageUrl: this.url,
 			key,
 			operation,
-			summary: `Local snapshot storage ${operation} failed on "${key}" (${errno ?? "I/O error"})`,
-			hint: "Verify that the configured snapshots.storage path exists, is writable, is mounted, and has free space.",
+			summary: `Atomic can't use ${folder} (${errno ?? "I/O error"})`,
+			hint: "Check that the folder set in snapshots.storage exists, is mounted, is writable and has free space.",
 			retryable: false,
 			cause: error,
 		});
