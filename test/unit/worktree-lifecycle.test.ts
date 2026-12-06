@@ -196,6 +196,43 @@ test("a default branch the origin remote gave is kept only while that remote is 
 	}
 });
 
+test("a launch still creates its worktrees after the remote's default branch changed under a stale origin/HEAD", async () => {
+	const { root, repo } = await createRepository();
+	const remote = join(root, "origin.git");
+	const setups: Awaited<ReturnType<typeof createSubagentWorktrees>>[] = [];
+	try {
+		await runGitChecked(root, ["init", "--bare", "-b", "master", remote]);
+		await runGitChecked(repo, ["remote", "add", "origin", remote]);
+		await runGitChecked(repo, ["push", "-q", "origin", "main:master"]);
+		await runGitChecked(repo, ["fetch", "-q", "origin"]);
+		await runGitChecked(repo, ["remote", "set-head", "origin", "master"]);
+		const oldDefault = (await runGitChecked(repo, ["rev-parse", "origin/master"])).trim();
+		await runGitChecked(repo, ["commit", "--no-gpg-sign", "--allow-empty", "-m", "local"]);
+		const head = (await runGitChecked(repo, ["rev-parse", "HEAD"])).trim();
+		// The remote renames its default branch; a fetch keeps the existing origin/HEAD.
+		await runGitChecked(remote, ["branch", "-m", "master", "main"]);
+		await runGitChecked(repo, ["fetch", "-q", "origin"]);
+		assert.equal(
+			(await runGitChecked(repo, ["symbolic-ref", "refs/remotes/origin/HEAD"])).trim(),
+			"refs/remotes/origin/master",
+		);
+
+		const stale = await createSubagentWorktrees(repo, "stale/kept", 1);
+		setups.push(stale);
+		assert.equal(stale.baseCommit, oldDefault, "origin/HEAD still names origin/master, which is still there");
+
+		// Pruning removes origin/master and leaves origin/HEAD pointing at nothing.
+		await runGitChecked(repo, ["fetch", "-q", "--prune", "origin"]);
+		assert.equal((await runGit(repo, ["rev-parse", "-q", "--verify", "refs/remotes/origin/master"])).status, 1);
+		const dangling = await createSubagentWorktrees(repo, "stale/dangling", 1);
+		setups.push(dangling);
+		assert.equal(dangling.baseCommit, head);
+	} finally {
+		for (const setup of setups) await cleanupSubagentWorktrees(setup);
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("subagent worktrees use the same linked-invocation lifecycle", async () => {
 	const { root, repo } = await createRepository();
 	const linked = join(root, "subagent-linked");
