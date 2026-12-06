@@ -542,7 +542,8 @@ test.runIf(process.platform !== "win32")(
 	},
 );
 
-test("posixQuote keeps every byte of a value", () => {
+// Git Bash's quoting goes through the replay itself in the Windows session tests.
+test.runIf(process.platform !== "win32")("posixQuote keeps every byte of a value", () => {
 	for (const value of ["", "plain", "it's", "'", "a\nb", "$HOME `x` \\"]) {
 		const result = spawnSync("/bin/sh", ["-c", `printf %s ${posixQuote(value)}`], { encoding: "utf8" });
 		assert.equal(result.stdout, value);

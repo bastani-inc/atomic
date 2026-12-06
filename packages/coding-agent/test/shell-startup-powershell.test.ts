@@ -118,6 +118,12 @@ function target(shell: string): ShellStartupTarget {
 	return { family: "powershell", source: shell, runner: "powershell", runnerPath: shell };
 }
 
+/**
+ * What the powershell tool runs first: without it, Windows PowerShell writes "Preparing modules for first use." to
+ * redirected stderr as CLIXML when a command such as `Get-Command` first looks through its modules.
+ */
+const PROGRESS_OFF = "$ProgressPreference = 'SilentlyContinue'\n";
+
 /** Run `command` as the powershell tool does: the replay first, with the recorded PATH merged in. */
 function run(
 	shell: string,
@@ -125,9 +131,9 @@ function run(
 	loaded?: { replayFile: string; definitions: ShellDefinitions },
 ): { output: string; status: number | null } {
 	const env = environment();
-	let script = command;
+	let script = `${PROGRESS_OFF}${command}`;
 	if (loaded !== undefined) {
-		script = `${replayPrefix("powershell", loaded.replayFile)}\n${command}`;
+		script = `${PROGRESS_OFF}${replayPrefix("powershell", loaded.replayFile)}\n${command}`;
 		const key = Object.keys(env).find((name) => name.toLowerCase() === "path") ?? "PATH";
 		env[key] = mergePathList(loaded.definitions.path, env[key], delimiter, windows);
 	}
@@ -151,7 +157,7 @@ function run(
 function runWithSetup(shell: string, setup: CommandShellSetup | undefined, command: string): string {
 	const env = environment();
 	setup?.applyEnvironment(env);
-	const script = setup?.prefix === undefined ? command : `${setup.prefix}\n${command}`;
+	const script = `${PROGRESS_OFF}${setup?.prefix === undefined ? command : `${setup.prefix}\n${command}`}`;
 	const result = spawnSync(
 		shell,
 		[
