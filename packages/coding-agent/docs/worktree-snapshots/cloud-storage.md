@@ -604,10 +604,12 @@ When client-side encryption is requested and Atomic can't apply it, Atomic store
 
 A store whose base descriptors or snapshots were written without client-side encryption can't be read with it: Atomic refuses those plaintext objects with no fallback. Use a new storage prefix when you turn client-side encryption on. See [What stays visible with client-side encryption](#what-stays-visible-with-client-side-encryption) for what remains readable in storage and on local disk.
 
-Reading an encrypted store with the wrong encryption setting also stops with `invalid-setting`, and nothing is changed in storage:
+Reading an encrypted store with the wrong encryption setting also stops with `invalid-setting`, and nothing is changed in storage. This holds wherever Atomic reads the store: a restore, rollback, fork, `list`, `head`, `save`, `init` from a base, collection, and the SDK and RPC calls that do the same. The message never calls the storage damaged or suggests a new chain:
 
 - **Another key:** the message names the key ID the object was written with and the key ID of the key you set, for example `was encrypted with the key whose key ID is 3f9c2a7b1e4d8c06, but this storage was opened with the key whose key ID is a1b2c3d4e5f60718`. A key ID identifies a key without revealing it. Set the key the storage was written with.
-- **No key:** the message says the storage is encrypted with client-side encryption, names its key ID, and says that snapshot encryption isn't on. Set the key the storage was written with in `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY` (which turns client-side encryption on by itself), or set `snapshots.encryption.mode` to `"aes-256-gcm"` with `snapshots.encryption.keyFile`.
+- **No key:** the message says the storage is encrypted with client-side encryption, names its key ID, and says that snapshot encryption isn't on. Set the key the storage was written with in `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY` (which turns client-side encryption on by itself), or set `snapshots.encryption.mode` to `"aes-256-gcm"` with `snapshots.encryption.keyFile`. From the SDK, pass it as `snapshots.encryption.key`.
+
+With the key the storage was written with, an object that fails to decrypt or doesn't match its recorded checksum is damage: that's `corrupt`, as for unencrypted storage.
 - **Storage written by an earlier Atomic build:** the message says so, and nothing in it is changed. Start over on a new storage location, and stop using the old worktree: its chain and base are in the old storage, so a save there fails with `chain-conflict`.
 
   1. Point `snapshots.storage` at a new, empty location. This keeps your encryption settings:

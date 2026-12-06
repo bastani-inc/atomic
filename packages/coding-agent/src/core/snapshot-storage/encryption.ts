@@ -307,6 +307,35 @@ async function readKeyFile(path: string, source: SnapshotConfigSource): Promise<
 	}
 }
 
+/** How to open encrypted storage with the key it was written with, whichever way keys are set. */
+const SUPPLY_THE_KEY =
+	'in ATOMIC_SNAPSHOTS_ENCRYPTION_KEY, or set snapshots.encryption.mode to "aes-256-gcm" with ' +
+	"snapshots.encryption.keyFile (from the SDK, pass it as snapshots.encryption.key)";
+
+/**
+ * What to say when bytes that client-side encryption wrote are read from a store opened without it: a setting to
+ * change, not damage. Names the key ID they were written with, when they say one. None when the bytes aren't
+ * encrypted.
+ */
+export function readWithoutKeyRefusal(
+	raw: Uint8Array,
+	storageUrl: string,
+): { readonly summary: string; readonly hint: string } | undefined {
+	const current = startsWithBytes(raw, ENVELOPE_MAGIC);
+	if (!current && !startsWithBytes(raw, EARLIER_ENVELOPE_MAGIC)) return undefined;
+	const idStart = ENVELOPE_MAGIC.byteLength;
+	const keyId =
+		current && raw.byteLength >= idStart + KEY_ID_BYTES
+			? Buffer.from(raw.subarray(idStart, idStart + KEY_ID_BYTES)).toString("hex")
+			: undefined;
+	return {
+		summary:
+			`Snapshot storage ${storageUrl} is encrypted with client-side encryption` +
+			`${keyId === undefined ? "" : ` (key ID ${keyId})`}, but snapshot encryption isn't on here`,
+		hint: `Set the key it was written with ${SUPPLY_THE_KEY}.`,
+	};
+}
+
 function shouldEncryptKey(key: string): boolean {
 	return (
 		key.startsWith("data/sha256/") ||
@@ -398,7 +427,7 @@ export function decryptSnapshotPayload(
 	if (writtenKeyId !== ourKeyId) {
 		mismatch(
 			`Snapshot object "${key}" was encrypted with the key whose key ID is ${writtenKeyId}, but this storage was opened with the key whose key ID is ${ourKeyId}`,
-			"Open this storage with the key it was written with, from ATOMIC_SNAPSHOTS_ENCRYPTION_KEY or snapshots.encryption.keyFile (a key ID names a key without revealing it). If this is that key, the object is damaged.",
+			`Set the key it was written with ${SUPPLY_THE_KEY}. A key ID names a key without revealing it.`,
 		);
 	}
 	const ivStart = ENVELOPE_MAGIC.byteLength + KEY_ID_BYTES;
