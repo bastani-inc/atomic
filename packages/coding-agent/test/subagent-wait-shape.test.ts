@@ -52,7 +52,7 @@ test("a subagent wait without an id says the id is missing instead of reporting 
 	const messages = (await subagentTools()).map((tool) => rejection(tool, { action: "wait" }));
 	assert.equal(messages[0], messages[1]);
 	assert.match(messages[0]!, /^Invalid subagent wait: id is required\. /);
-	assert.match(messages[0]!, /\{ action: "wait", id: "task-1-0-2" \}/);
+	assert.match(messages[0]!, /\{ action: "wait", id: "TASK_ID" \}[^\n]*where TASK_ID is the task ID it returned/);
 	assert.match(messages[0]!, /shell command with bash or powershell/);
 	assert.doesNotMatch(messages[0]!, /\n/);
 });
@@ -94,7 +94,7 @@ test("a subagent call with a task ID and no action waits, or is refused when it 
 		});
 		assert.equal(
 			rejection(tool, { id: "task-1-0-2", agent: "worker", task: "Review the diff" }),
-			'Invalid subagent wait: it names both new work and a task to wait for (id "task-1-0-2"), so it is unclear which you mean. To run subagent, leave out action, id and budgetMs: subagent({ agent: "worker", task: "Review the diff" }). To wait for task-1-0-2, send only: subagent({ action: "wait", id: "task-1-0-2" }).',
+			'Invalid subagent wait: it names both new work and a task to wait for (id "task-1-0-2"), so it is unclear which you mean. To run subagent, leave out action, id and budgetMs: subagent({ agent: "worker", task: "Review the diff" }). To wait for "task-1-0-2", send only: subagent({ action: "wait", id: "task-1-0-2" }).',
 		);
 		// An explicit management action keeps its own meaning, and a launch with a blank id launches.
 		assert.deepEqual(prepare(tool, { action: "status", id: "task-1-0-2" }), { action: "status", id: "task-1-0-2" });

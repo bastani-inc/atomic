@@ -1011,7 +1011,7 @@ export function createReadToolDefinition(
 			if (!isPlainObject(input))
 				throw new Error("Invalid read call: path is required; id and budgetMs require action wait");
 			if (input.action !== undefined)
-				return asReadResult(await waitForHistoryTask(options?.historyTasks?.(), input, signal));
+				return asReadResult(await waitForHistoryTask(options?.historyTasks?.(), input, signal, "read"));
 			const { path, wait } = input;
 			if (typeof path !== "string")
 				throw new Error("Invalid read call: path is required; id and budgetMs require action wait");

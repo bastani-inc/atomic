@@ -17,6 +17,7 @@ interface WaitableTool {
 	readonly required: readonly [key: string, value: unknown];
 	readonly callOnly?: readonly [key: string, value: unknown];
 	readonly taskId: string;
+	/** The IDs this tool's waits take: any ID for the shells, `history-N` for read and search. */
 	readonly taskIdFormat: RegExp;
 	/** An ID of another tool's task: it never turns a call of this tool into a wait. */
 	readonly foreignId?: string;
@@ -27,13 +28,14 @@ const BOGUS_WAIT = { kind: "bogus" };
 const UNKNOWN_KEY = "zzz";
 const WAIT_KEYS: ReadonlySet<string> = new Set(["action", "id", "budgetMs"]);
 const PREPARE_ERROR = /^Invalid (?:shell|read|search) (wait|call|command): /;
-const EXAMPLE_WAIT = /\{ action: "wait", id: "([^"]*)"/;
+/** The task ID of the example wait an error shows, a JSON string that may hold escaped quotes. */
+const EXAMPLE_WAIT = /\{ action: "wait", id: ("(?:[^"\\]|\\.)*")/;
 const BUDGET_ONLY_ERROR = /^Invalid [^:\n]*wait: [^\n]*budgetMs: 50[^\n]*$/;
 const EXHAUSTIVE_CHECK_TIMEOUT_MS = 120_000;
 const cwd = process.cwd();
 const bash = createBashToolDefinition(cwd);
 const read = createReadToolDefinition(cwd);
-const shellTask = { taskId: "task-1-0-2", taskIdFormat: /^task-\d/ };
+const shellTask = { taskId: "task-1-0-2", taskIdFormat: /^[\s\S]+$/ };
 const historyTask = { taskId: "history-3", taskIdFormat: /^history-\d+$/, foreignId: "task-1-0-2" };
 const waitableTools: readonly WaitableTool[] = [
 	{ tool: bash, required: ["command", "true"], callOnly: ["timeout", 5], ...shellTask },
@@ -108,7 +110,8 @@ test(
 			};
 			const dimensions: Dimension[] = [
 				["action", [ABSENT, null, "wait", "other"]],
-				["id", [ABSENT, null, spec.taskId, "", "  ", 7, ...(spec.foreignId ? [spec.foreignId] : [])]],
+				// An ID with a quote and a line break checks that errors echo it without breaking their one line.
+				["id", [ABSENT, null, spec.taskId, "", "  ", 7, 'a"\nb', ...(spec.foreignId ? [spec.foreignId] : [])]],
 				["budgetMs", [ABSENT, null, 50, "50", -1]],
 				[requiredKey, [ABSENT, null, requiredValue, ""]],
 				["wait", [ABSENT, null, { kind: "background" }, BOGUS_WAIT]],
@@ -170,10 +173,13 @@ test(
 				}
 				const { message } = result;
 				if (message.includes(`remove ${requiredKey}`)) fail("NeverRemovesTheWork", args, message);
-				const example = EXAMPLE_WAIT.exec(message)?.[1];
+				const exampleJson = EXAMPLE_WAIT.exec(message)?.[1];
+				const example = exampleJson === undefined ? undefined : (JSON.parse(exampleJson) as string);
 				if (
-					example !== undefined &&
-					(!spec.taskIdFormat.test(example) || !outcome({ action: "wait", id: example }).ok)
+					(example !== undefined &&
+						// The example wait is the call's own task ID, or the explained placeholder, never a made-up ID.
+						(example === "TASK_ID" ? !message.includes("where TASK_ID is the task ID") : example !== idText)) ||
+					(example !== undefined && !outcome({ action: "wait", id: example }).ok)
 				) {
 					fail("ExampleValidity", args, message);
 				}
@@ -199,7 +205,7 @@ test(
 					if (!message.includes(`leave out action, id and budgetMs: ${tool.name}({ ${requiredKey}: `)) {
 						fail("AmbiguityShowsCall", args, message);
 					}
-					if (!message.includes(`send only: ${tool.name}({ action: "wait", id: "${idText}"`)) {
+					if (!message.includes(`send only: ${tool.name}({ action: "wait", id: ${JSON.stringify(idText)}`)) {
 						fail("AmbiguityShowsWait", args, message);
 					}
 					if (args.wait !== BOGUS_WAIT && !outcome(call).ok) fail("AmbiguityCallRepairs", args, call);
@@ -226,6 +232,9 @@ test(
 					if (present("action") && args.action !== "wait") expected.push('action must be "wait"');
 					if (idText === undefined && typeof args.id !== "number") expected.push("id is required");
 					if (typeof args.id === "number") expected.push("id must be");
+					// A bad budget is named beside the other problems; alone, the budget error names its own fix.
+					if (!isValidBudget(args.budgetMs) && (idText === undefined || !waitAction))
+						expected.push("budgetMs must be");
 					const onlyBadBudget = waitAction && idText !== undefined && !isValidBudget(args.budgetMs);
 					if (onlyBadBudget && !BUDGET_ONLY_ERROR.test(message)) fail("BudgetOnlyCompat", args, message);
 					repair = {
@@ -237,6 +246,7 @@ test(
 					if (example === undefined) fail("ExampleValidity", args, message);
 					if (present(requiredKey) && args[requiredKey] !== "") fail("CallErrorOnCall", args, message);
 					expected.push(`${requiredKey} is required`);
+					if (args.wait === BOGUS_WAIT) expected.push("wait must be");
 					repair = Object.fromEntries(
 						Object.entries({ ...args, [requiredKey]: requiredValue }).filter(
 							([key, value]) => !WAIT_KEYS.has(key) && key !== UNKNOWN_KEY && value !== BOGUS_WAIT,
@@ -257,7 +267,8 @@ test("read names the missing id of a wait and where else to wait (#6971)", () =>
 	const result = outcomeOf(read, { action: "wait" });
 	assert.ok(!result.ok);
 	assert.match(result.message, /^Invalid read wait: id is required\. /);
-	assert.match(result.message, /\{ action: "wait", id: "history-3" \}/);
+	// A placeholder, explained in the error, never a real-looking task ID a model could copy (#7188).
+	assert.match(result.message, /\{ action: "wait", id: "TASK_ID" \}[^\n]*where TASK_ID is the task ID it returned/);
 	assert.match(result.message, /\bbash\b/);
 	assert.match(result.message, /\bsubagent\b/);
 	assert.equal(outcomeOf(read, { action: "wait", id: "history-3" }).ok, true);

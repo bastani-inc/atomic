@@ -44,17 +44,30 @@ function normalizeBudgetMs(value: unknown, invalid: () => Error): number | undef
 	return budgetMs;
 }
 
+/**
+ * The placeholder errors and tool text show for a task ID, so a model never copies a real-looking one. Each error that
+ * shows it says it stands for the task ID the earlier call returned.
+ */
+export const TASK_ID_PLACEHOLDER = "TASK_ID";
+
+const HISTORY_TASK_ID = /^history-\d+$/;
+
+/** Whether an ID has the form of a background `history://` read or search task: `history-` and a number. */
+export function isHistoryTaskId(id: string): boolean {
+	return HISTORY_TASK_ID.test(id);
+}
+
 /** Normalize the optional budget of an `action: "wait"` call. */
 export function normalizeWaitActionBudget(
 	value: unknown,
 	errorLabel: string,
-	exampleTaskId = "task-1",
+	exampleTaskId = TASK_ID_PLACEHOLDER,
 ): number | undefined {
 	return normalizeBudgetMs(
 		value,
 		() =>
 			new Error(
-				`Invalid ${errorLabel}: use { action: "wait", id: "${exampleTaskId}", budgetMs: 50 } and pass ${BUDGET_FORMS} for budgetMs, or omit it.`,
+				`Invalid ${errorLabel}: use ${formatCall(undefined, { action: "wait", id: exampleTaskId, budgetMs: 50 })}${exampleTaskId === TASK_ID_PLACEHOLDER ? `, where ${TASK_ID_PLACEHOLDER} is the task ID it returned,` : ""} and pass ${BUDGET_FORMS} for budgetMs, or omit it.`,
 			),
 	);
 }
@@ -63,7 +76,9 @@ export function normalizeWaitActionBudget(
 export function prepareWaitActionBudget<T extends object>(args: T, errorLabel: string, exampleTaskId?: string): T {
 	if (!("budgetMs" in args)) return args;
 	const { budgetMs: rawBudgetMs, ...rest } = args;
-	const budgetMs = normalizeWaitActionBudget(rawBudgetMs, errorLabel, exampleTaskId);
+	// The error shows the call's own task ID when it has one, so the corrected call is the one to send.
+	const { id } = args as { id?: unknown };
+	const budgetMs = normalizeWaitActionBudget(rawBudgetMs, errorLabel, typeof id === "string" ? id : exampleTaskId);
 	return (budgetMs === undefined ? rest : { ...rest, budgetMs }) as T;
 }
 
@@ -101,7 +116,7 @@ export function prepareObservationWait<T>(args: unknown, errorLabel: string): T 
 export interface WaitActionSpec {
 	/** Label used in the wait-mode error (`Invalid <waitLabel>: ...`). */
 	readonly waitLabel: string;
-	/** A task ID in the form this tool's waits take, shown in errors (`"task-1-0-2"`, `"history-3"`). */
+	/** What errors show for a task ID: {@link TASK_ID_PLACEHOLDER}, which each error says stands for the returned ID. */
 	readonly exampleTaskId: string;
 	/** What a wait observes, completing "to wait for ..." in errors. */
 	readonly waitTarget: string;
@@ -129,7 +144,7 @@ export interface WaitableInputSpec extends WaitActionSpec {
 	/** Label used when validating `wait` (`Invalid <waitPolicyLabel>: ...`). */
 	readonly waitPolicyLabel: string;
 	/**
-	 * Whether an ID can name a task this tool's waits observe (`history-3` for `read` and `search`). Any other ID never
+	 * Whether an ID can name a task this tool's waits observe (`history-` IDs for `read` and `search`). Any other ID never
 	 * makes a call that names `requiredKey` a wait. Defaults to any ID.
 	 */
 	readonly isTaskId?: (id: string) => boolean;
@@ -202,6 +217,11 @@ function formatValue(value: unknown): string {
 	return text === undefined || text.length > ECHOED_VALUE_CHARS ? "<as before>" : text;
 }
 
+/** A task ID a call named, quoted so that one with a quote or a line break keeps the error on one line. */
+export function formatTaskId(id: string): string {
+	return formatValue(id);
+}
+
 /** A call written as the model would send it, such as `search({ pattern: "TODO", paths: "src" })`. */
 function formatCall(toolName: string | undefined, fields: Record<string, unknown>): string {
 	const entries = Object.entries(fields).map(([key, value]) => `${formatKey(key)}: ${formatValue(value)}`);
@@ -228,7 +248,7 @@ function isValidWaitPolicy(wait: unknown): boolean {
 }
 
 function waitUsage(spec: WaitActionSpec): string {
-	return `Use { action: "wait", id: "${spec.exampleTaskId}" } with an optional budgetMs in milliseconds to wait for ${spec.waitTarget}, passing the task ID it returned. ${spec.otherWaits}`;
+	return `Use { action: "wait", id: "${spec.exampleTaskId}" } with an optional budgetMs in milliseconds to wait for ${spec.waitTarget}, where ${spec.exampleTaskId} is the task ID it returned. ${spec.otherWaits}`;
 }
 
 function present(args: Record<string, unknown>): Record<string, unknown> {
@@ -295,7 +315,7 @@ function ambiguousError(
 	const malformedWait = hasMalformedWait(args, callKeys) ? ` (its wait is left out: ${WAIT_POLICY_FIX})` : "";
 	const wait = formatCall(spec.toolName, waitFields(args, id));
 	return new Error(
-		`Invalid ${label}: it names both ${work} and a task to wait for (id "${id}"), so it is unclear which you mean. To ${spec.toolName === undefined ? "start it" : `run ${spec.toolName}`}, leave out action, id and budgetMs: ${call}${malformedWait}. To wait for ${id}, send only: ${wait}.`,
+		`Invalid ${label}: it names both ${work} and a task to wait for (id ${formatTaskId(id)}), so it is unclear which you mean. To ${spec.toolName === undefined ? "start it" : `run ${spec.toolName}`}, leave out action, id and budgetMs: ${call}${malformedWait}. To wait for ${formatTaskId(id)}, send only: ${wait}.`,
 	);
 }
 

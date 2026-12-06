@@ -198,7 +198,7 @@ describe("a task ID with no call field is a wait, whatever else the call carries
 			registry.wait("task-1-0-2", 0, undefined),
 			(error: Error) =>
 				error.message ===
-				'task-1-0-2 is not a history task: read and search wait only for history:// reads and searches, whose task IDs look like history-3. Wait for a shell command with bash({ action: "wait", id: "task-1-0-2" }) and for a subagent with subagent({ action: "wait", id: "task-1-0-2" }).',
+				'"task-1-0-2" is not a history task: read and search wait only for history:// reads and searches, whose task IDs start with history-. Wait for a shell command with bash({ action: "wait", id: "task-1-0-2" }) and for a subagent with subagent({ action: "wait", id: "task-1-0-2" }).',
 		);
 	});
 });
@@ -213,7 +213,7 @@ describe('a call that names both its work and a task to wait for, without action
 		});
 		assert.equal(
 			message,
-			'Invalid search call: it names both a new call (pattern) and a task to wait for (id "history-3"), so it is unclear which you mean. To run search, leave out action, id and budgetMs: search({ pattern: "foo", paths: "src" }). To wait for history-3, send only: search({ action: "wait", id: "history-3", budgetMs: 5000 }).',
+			'Invalid search call: it names both a new call (pattern) and a task to wait for (id "history-3"), so it is unclear which you mean. To run search, leave out action, id and budgetMs: search({ pattern: "foo", paths: "src" }). To wait for "history-3", send only: search({ action: "wait", id: "history-3", budgetMs: 5000 }).',
 		);
 		assert.deepEqual(prepare(search, { pattern: "foo", paths: "src" }), { pattern: "foo", paths: "src" });
 		assert.deepEqual(prepare(search, { action: "wait", id: "history-3", budgetMs: 5000 }), {
@@ -227,7 +227,7 @@ describe('a call that names both its work and a task to wait for, without action
 		const message = rejection(bash, { command: `echo ${"x".repeat(100)}`, id: "task-1-0-2", timeout: 30 });
 		assert.equal(
 			message,
-			'Invalid shell command: it names both a new call (command) and a task to wait for (id "task-1-0-2"), so it is unclear which you mean. To run bash, leave out action, id and budgetMs: bash({ command: <as before>, timeout: 30 }). To wait for task-1-0-2, send only: bash({ action: "wait", id: "task-1-0-2" }).',
+			'Invalid shell command: it names both a new call (command) and a task to wait for (id "task-1-0-2"), so it is unclear which you mean. To run bash, leave out action, id and budgetMs: bash({ command: <as before>, timeout: 30 }). To wait for "task-1-0-2", send only: bash({ action: "wait", id: "task-1-0-2" }).',
 		);
 	});
 });
@@ -259,7 +259,7 @@ describe("a call that names neither its work nor a task says what each needs (#7
 	test("a wait without an id", () => {
 		const message = rejection(search, { action: "wait", id: "", budgetMs: 1000 });
 		assert.match(message, /^Invalid search wait: id is required\. /);
-		assert.match(message, /\{ action: "wait", id: "history-3" \}/);
+		assert.match(message, /\{ action: "wait", id: "TASK_ID" \}[^\n]*where TASK_ID is the task ID it returned/);
 		assert.match(message, /To start a new call instead, leave out action, id and budgetMs and pass pattern\.$/);
 	});
 
