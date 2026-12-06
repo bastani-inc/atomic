@@ -741,9 +741,20 @@ function pointerIn(entry: { readonly type: string; readonly customType?: string;
 		: undefined;
 }
 
+/** Entries that move the conversation on, rather than recording something at the point it is at. */
+const CONVERSATION_ENTRY_TYPES: ReadonlySet<string> = new Set([
+	"message",
+	"custom_message",
+	"branch_summary",
+	"compaction",
+	"context_compaction",
+	"context_edit",
+]);
+
 /**
- * The last version of `chain` saved while the conversation was at `entryId`: the saves recorded right after it (a
- * save records its pointer below the point the conversation is at), else the last one recorded above it.
+ * The last version of `chain` saved while the conversation was at `entryId`: the saves recorded after it before the
+ * conversation went on (a save records its pointer below the point the conversation is at, possibly after other
+ * records such as a session summary), else the last one recorded above it.
  */
 async function filesPointerAt(
 	session: AgentSessionInternalSurface,
@@ -755,10 +766,12 @@ async function filesPointerAt(
 	const below = [entryId];
 	while (below.length > 0) {
 		for (const child of session.sessionManager.getChildren(below.pop()!)) {
+			// The point lasts until the conversation goes on; saves, summaries and other records stay at it.
+			if (CONVERSATION_ENTRY_TYPES.has(child.type)) continue;
 			const pointer = pointerIn(child);
-			if (pointer === undefined) continue;
-			if (pointer.chain === chain && (latest === undefined || pointer.generation > latest.generation))
+			if (pointer?.chain === chain && (latest === undefined || pointer.generation > latest.generation)) {
 				latest = pointer;
+			}
 			below.push(child.id);
 		}
 	}

@@ -129,6 +129,19 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 		const wt = await realWorktreeWithTwoVersions(xfsRoot);
 		const shell = shellInside(wt.cwd);
 		writeFileSync(join(wt.cwd, "unsaved.txt"), "edited after the last save\n");
+		await assert.rejects(
+			restoreFilesInPlace({
+				cwd: wt.cwd,
+				generation: 999,
+				snapshots: wt.snapshots,
+				agentDir: wt.agentDir,
+				env: {},
+				saveCurrent: wt.save,
+				saveResult: wt.save,
+			}),
+			(error: { code?: string }) => error.code === "generation-not-found",
+			"a version that doesn't exist is named first, before the programs in the way",
+		);
 
 		await assert.rejects(
 			restoreFilesInPlace({

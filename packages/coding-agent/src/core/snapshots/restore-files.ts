@@ -43,7 +43,7 @@ import {
 	type WorktreeRestoreFilesMarker,
 	writeRestoreFilesMarker,
 } from "./markers.js";
-import { stageGenerationImage } from "./restore.js";
+import { assertGenerationStored, stageGenerationImage } from "./restore.js";
 import { SnapshotError, type SnapshotSdkOptions, toSnapshotError } from "./types.js";
 
 /** A step of `restoreFilesInPlace`, in the order they run. */
@@ -393,6 +393,8 @@ export async function beginRestoreFiles(options: RestoreFilesOptions): Promise<P
 					ms: Math.round(performance.now() - started),
 				};
 			}
+			// The version asked for comes first: a refusal names it in the command it suggests.
+			await assertGenerationStored({ config, chain, generation: options.generation, env: options.env, signal });
 			await assertWorktreeToItself(cwd, chain, options.generation);
 			const marker: WorktreeRestoreFilesMarker = {
 				version: 1,
