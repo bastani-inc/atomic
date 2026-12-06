@@ -57,7 +57,7 @@ G1=$(atomic snapshots status --worktree "$HOME/work/slugify" --json 2>/dev/null 
 echo "generation before the TUI session: $G0, after /quit: $G1; still mounted: $(mnt "$HOME/work/slugify")"
 fi
 step "Restore safely: into another folder, then cd"; run atomic snapshots restore --chain "$CHAIN_ID" --into "$HOME/work/slugify-restored"; cd "$HOME/work/slugify-restored" && { git status --short | head; tail -n 1 readme.md; cat untracked.txt node_modules/x/out.js; ls -l untracked.txt link.md; ls p5-turn-* 2>/dev/null; }; cd "$HOME"
-step "list + roll back to generation 1"; run atomic snapshots list --chain "$CHAIN_ID"; run atomic snapshots rollback --chain "$CHAIN_ID" --generation 1
+step "list + roll back to generation 1 (docs: from outside the worktree)"; cd "$HOME"; run atomic snapshots list --worktree "$HOME/work/slugify"; run atomic snapshots rollback --generation 1 --worktree "$HOME/work/slugify"; echo "readme tail after rollback: $(tail -1 "$HOME/work/slugify/readme.md")"
 step "fork an experiment"; run atomic snapshots fork --from-chain "$CHAIN_ID" --generation 1 --chain wt-experiment-1
 step "turn off"; run atomic snapshots off; run atomic snapshots status
 } > "$LOG" 2>&1
