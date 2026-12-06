@@ -80,7 +80,8 @@ for (const v of variants) {
 		const r = run(cli, rh, ["snapshots", "restore", "--chain", chain, "--into", into], base);
 		R.restore.push({ rc: r.rc, ms: r.ms, line: r.out.split("\n").pop().slice(0, 200) });
 		log(`${name}: restore --into ${i + 1}: ${r.ms} ms rc=${r.rc}`);
-		detachUnder(into);
+		// Windows attaches one copy of a chain per machine: detach this copy (its image sits in the image folder) before the next.
+		detachUnder(IS_WIN ? join(home, ".atomic", "agent", "snapshot-images") : into);
 	}
 	save();
 }

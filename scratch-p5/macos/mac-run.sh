@@ -74,6 +74,24 @@ t7187)
   arch=$(uname -m); [ "$arch" = arm64 ] && nat=darwin-arm64 || nat=darwin-x64
   for v in before:$PWD/pkgs after:$PWD/pkgs2; do n=${v%%:*}; d=${v#*:}; mkdir -p $HOME/b-$n; ( cd $d && npm install --prefix $HOME/b-$n --no-fund --no-audit $(ls *.tgz | grep -v -E 'natives-(linux|win32|darwin)') ./bastani-atomic-natives-$nat-0.0.0.tgz 2>&1 | tail -n 1 ); done
   node "$S/t7187.mjs" $HOME/p5t7187 "$OUT/t7187-macos-$(uname -m).json" before=$HOME/b-before/node_modules/@bastani/atomic/dist/cli.js after=$HOME/b-after/node_modules/@bastani/atomic/dist/cli.js ;;
+h009)
+  R=$HOME/p5h009; rm -rf $R; mkdir -p $R/home/.atomic/agent
+  echo "{ \"snapshots\": { \"on\": true, \"storage\": \"file://$R/store\", \"imageDir\": \"$R/images\", \"baseCacheDir\": \"$R/bases\", \"maxDiffBytes\": 536870912 } }" > $R/home/.atomic/agent/settings.json
+  W=$R/wt; A() { HOME=$R/home atomic "$@" 2>&1 | tail -n 6; echo "  [exit=${PIPESTATUS[0]}]"; }
+  freemb() { df -m "$R" | awk 'NR==2{print $4}'; }
+  { echo "version: $(atomic --version)"; sw_vers -productVersion; uname -m
+  B=$(HOME=$R/home atomic snapshots base create --repo $REPO --ref main --json 2>/dev/null | python3 -c 'import json,sys; s=sys.stdin.read(); d=json.loads(s[s.find("{"):]); print((d.get("base") or d)["baseId"])')
+  cd $R && A snapshots init --base $B --worktree $W
+  for i in 1 2 3 4; do head -c 52428800 /dev/urandom > $W/data$i.bin; done
+  echo "(a) save with room (free $(freemb) MB):"; cd $R && A snapshots save --worktree $W
+  F=$(( $(freemb) - 700 )); echo "filling ${F} MB…"; dd if=/dev/zero of=$R/p5-filler.bin bs=1048576 count=$F 2>&1 | tail -n 1; echo "filled: free now $(freemb) MB"
+  head -c 52428800 /dev/urandom > $W/data5.bin
+  echo "(b) save with too little room:"; A snapshots save --worktree $W
+  echo "mounted after: $(mount | grep " on $W (" | cut -d' ' -f1)"; echo ok > $W/probe-after-refusal.txt && echo "writable after: $(cat $W/probe-after-refusal.txt)"
+  echo "status after:"; A snapshots status --worktree $W
+  rm -f $R/p5-filler.bin; echo "filler removed: free $(freemb) MB"
+  echo "(c) save after freeing space:"; A snapshots save --worktree $W; } 2>&1 | tee "$OUT/h009-macos-$(uname -m).txt" ;;
+wprobe) bash "$S/probe-writer-save-mac.sh" 2>&1 | tee "$OUT/wprobe-macos-$(uname -m).txt" ;;
 openover) bash "$S/openover.sh" $B/openover "$OUT/openover-macos-$(uname -m).txt" ;;
 newuser) P5_OUTDIR=$OUT bash "$(dirname "$0")/../linux/newuser.sh" "$HEAD" ;;
 *) echo "unknown step $STEP"; exit 2 ;;
