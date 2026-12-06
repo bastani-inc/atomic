@@ -411,7 +411,7 @@ function commandLineText(message: string, typedArgs: readonly string[]): string 
 			`${APP_NAME} snapshots`,
 			...forced.filter((arg) => arg !== "--json").map((arg) => quoteShellWord(arg)),
 		];
-		text = text.replaceAll("`atomic snapshots restore --force`", `\`${rerun.join(" ")}\``);
+		text = text.replace(/`atomic snapshots restore --force(?: --into "[^"`]*")?`/gu, `\`${rerun.join(" ")}\``);
 	}
 	return text;
 }

@@ -181,6 +181,23 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		}
 	}
 
+	it("a rollback to the generation the worktree holds, refused for unsaved edits, gives that rollback with --force", async () => {
+		const worktree = join(tempDir, "wt");
+		restore.outcome = new SnapshotError({
+			code: "chain-conflict",
+			message: `"${worktree}" already holds generation 3 of chain "c1", and it has unsaved changes; nothing was restored. Run \`atomic snapshots fork --new-chain\` in that folder to keep them on a new chain, or \`atomic snapshots restore --force --into "${worktree}"\` (force: true) to discard them and restore generation 3.`,
+		});
+		const refused = await run(["rollback", "--generation", "3", "--worktree", worktree]);
+		assert.equal(refused.code, 1);
+		assert.ok(
+			refused.stderr.endsWith(
+				`or \`atomic snapshots rollback --generation 3 --worktree ${worktree} --force\` to discard them and restore generation 3.`,
+			),
+			refused.stderr,
+		);
+		assert.doesNotMatch(refused.stderr, /snapshots restore --force|force: true/u);
+	});
+
 	it("the unsaved-edits refusal of a rollback gives that rollback with --force, from the worktree it named", async () => {
 		const worktree = join(tempDir, "my worktree");
 		restore.outcome = {
