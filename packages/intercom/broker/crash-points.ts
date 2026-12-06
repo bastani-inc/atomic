@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 /**
  * Points where a test can make the broker crash, to prove what it has written by then survives (#4829). The broker
  * crashes at the point named by {@link BROKER_CRASH_AT_ENV}; with the variable unset, as outside tests, nothing happens.
@@ -35,15 +36,27 @@ export const ENDED_QUEUE_HANDED_OVER = "ended-queue-handed-over";
 
 /**
  * A test can make the commit of the delivery records holding this message's record fail once, as a full disk would,
- * while the broker lives on. With the variable unset, as outside tests, nothing happens.
+ * while the broker lives on: the variable names the message id, or, as `file:<path>`, a file the test writes the id
+ * to once it knows it. With the variable unset, as outside tests, nothing happens.
  */
 export const BROKER_COMMIT_FAILS_FOR_ENV = "ATOMIC_INTERCOM_BROKER_COMMIT_FAILS_FOR";
 
 const commitFaultsTaken = new Set<string>();
 
+function commitFaultTarget(): string | undefined {
+	const value = process.env[BROKER_COMMIT_FAILS_FOR_ENV];
+	if (value === undefined || !value.startsWith("file:")) return value;
+	try {
+		return readFileSync(value.slice("file:".length), "utf8").trim();
+	} catch {
+		return undefined;
+	}
+}
+
 /** Whether the commit that will hold `messageId`'s record fails: true once per message, when a test asked for it. */
 export function takeCommitFault(messageId: string): boolean {
-	if (commitFaultsTaken.has(messageId) || process.env[BROKER_COMMIT_FAILS_FOR_ENV] !== messageId) return false;
+	if (process.env[BROKER_COMMIT_FAILS_FOR_ENV] === undefined || commitFaultsTaken.has(messageId)) return false;
+	if (commitFaultTarget() !== messageId) return false;
 	commitFaultsTaken.add(messageId);
 	return true;
 }
