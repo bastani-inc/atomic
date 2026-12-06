@@ -48,9 +48,9 @@ const FILE_BYTES = 64 * 1024;
  * The heap each finished child may still hold, measured from 50 to 200 finished, while its owner still keeps its record
  * (the last 256 finished tasks, #4385). A finished child keeps its task record and launch metadata, the activity reports
  * its owner keeps for the task, its own prompt, answer and session id, and the supervising session's own entries and
- * messages about it: 41 to 45 KiB here. Its chat's commands are one copy shared with every child that had the same
- * ones; a copy for each child cost about 22 KiB more. One that kept its whole history would hold about 92 KiB here, and
- * before #5186 a child also kept the text of every skill file it loaded, about 250 KiB here.
+ * messages about it: 44 to 48 KiB here. Its chat's commands are one copy shared with every child that had the same
+ * ones; a copy for each child cost about 20 KiB more. One that kept its whole history would hold about 98 KiB here, and
+ * before #5186 a child also kept the text of every skill file it loaded, over 250 KiB here.
  */
 const RETAINED_BYTES_PER_FINISHED_CHILD = 56 * 1024;
 /** Timers the 150 children finished between the two measurements may leave pending; before the fix, one each. */
@@ -73,6 +73,8 @@ const HEAP_SAMPLES = 5;
 const RESUME_MESSAGE = "RESUMED-5186";
 
 interface Measurement {
+	/** Children finished when the heap was measured, the probes included. */
+	readonly finished: number;
 	readonly heapBytes: number;
 	readonly pendingTimers: number;
 	/** The median count of task records and session entries one new child made the session copy. */
@@ -312,6 +314,7 @@ async function measure(): Promise<Measurement> {
 	// Let the children's sessions finish closing and their completions reach the main session.
 	await new Promise((resolve) => setTimeout(resolve, 1_500));
 	return {
+		finished: childFinished.size,
 		heapBytes: await settledHeapBytes(),
 		pendingTimers: v8.queryObjects(TimeoutClass, { format: "count" }) as number,
 		childWork: cost.work,
@@ -353,7 +356,7 @@ describe("a long supervising session as its children accumulate (#5186)", () => 
 	test("a finished child leaves no history, skill text or timer behind (#5186)", () => {
 		const few = measured.get(FEW_FINISHED)!;
 		const many = measured.get(MANY_FINISHED)!;
-		const children = childFinished.size - FEW_FINISHED - PROBES;
+		const children = many.finished - few.finished;
 		const retainedPerChild = (many.heapBytes - few.heapBytes) / children;
 		const report = JSON.stringify({ few, many, children, retainedPerChild });
 		assert.ok(retainedPerChild <= RETAINED_BYTES_PER_FINISHED_CHILD, `retained heap per finished child: ${report}`);
