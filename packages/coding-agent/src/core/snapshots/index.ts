@@ -127,6 +127,12 @@ export {
 } from "./markers.js";
 export { loadNativeBlockdiff, type NativeBlockdiffBinding } from "./native-blockdiff.js";
 export {
+	type RemoveSnapshotChainOptions,
+	type RemoveSnapshotChainReport,
+	removeSnapshotChain,
+	type WorktreeChainOwnership,
+} from "./remove.js";
+export {
 	forkSnapshot,
 	forkSnapshotInternal,
 	type InternalForkSnapshotOptions,

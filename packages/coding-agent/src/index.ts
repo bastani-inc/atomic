@@ -102,8 +102,11 @@ export {
 	type PrepareSnapshotBaseOptions,
 	type PrepareSnapshotBaseResult,
 	prepareSnapshotBase,
+	type RemoveSnapshotChainOptions,
+	type RemoveSnapshotChainReport,
 	type RestoreSnapshotOptions,
 	type RollbackSnapshotOptions,
+	removeSnapshotChain,
 	restoreSnapshot,
 	rollbackSnapshot,
 	type SaveSnapshotOptions,
@@ -140,6 +143,7 @@ export {
 	saveSnapshot,
 	snapshotHead,
 	snapshotStatus,
+	type WorktreeChainOwnership,
 	type WorktreeImageFormat,
 } from "./core/snapshots/index.js";
 export * from "./core/storage/index.js";
