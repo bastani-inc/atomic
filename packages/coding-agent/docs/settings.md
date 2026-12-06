@@ -4,6 +4,8 @@ sidebarTitle: "Settings"
 description: "Reference for every option in global and project settings.json files, including model scoping, fallbacks, retries, tools, and storage."
 ---
 
+This reference is for anyone who configures Atomic with `settings.json`. It lists every key with its type, default, and effect.
+
 Atomic reads JSON settings from two scopes, with trusted project settings overriding global settings:
 
 | Location | Scope |

@@ -4,6 +4,8 @@ sidebarTitle: "RPC protocol"
 description: "Reference for every Atomic RPC command, streamed event, structured error code, and JSON wire type."
 ---
 
+This reference is for developers who drive Atomic from another program over RPC (`atomic --mode rpc`). It lists every command with its options and response, then every event, error code, and wire type. To start a session and send your first command, see [Drive Atomic over RPC](/rpc).
+
 ## Commands
 
 Ordinary commands execute sequentially in FIFO order, while interrupts, `extension_ui_response`, and concurrent commands (`bash`, `user_bash`, `refresh_models`, `set_compaction_model`, `set_decision_model`, `start_pending_recovery`, `stop_all_background`) bypass the queue immediately. See [Command execution and concurrency](/rpc#command-execution-and-concurrency).
@@ -316,7 +318,7 @@ Use `list_usage_accounts` to list the accounts `get_usage` can report on, for ex
 
 Supported options:
 
-- `subscriptionsOnly` (optional boolean): list only subscription logins, leaving out pay-per-token API keys. No account is marked `current` when this is `true`.
+- `subscriptionsOnly` (optional boolean): list only subscription logins, leaving out pay-per-token API keys. When this is `true`, every account has `current: false`.
 
 For example, when `ANTHROPIC_API_KEY` is set and the session uses an Anthropic model, list the accounts:
 
@@ -364,7 +366,7 @@ Each entry is one of two shapes:
 - `status: "loading"`: a subscription login, such as a ChatGPT or Claude sign-in, whose usage `get_usage` can check. Entries of this shape carry only `provider`, `name`, `current`, and `status`; send `get_usage` with the `provider` for the figures.
 - `status: "unavailable"`: a login with no usage to check, with `reason` and `message` from the [report fields](/guides/subscription-usage#json-rpc-and-sdk-report-fields): `"api_key"` (billed per token; `availability` is `"available"`), `"unsupported"` (the provider doesn't report subscription usage), or `"not_signed_in"`.
 
-The account of the session's current provider comes first and has `current: true`; the rest are sorted by `name`, then `provider`. An error response with `success: false` and `"Could not read subscription accounts."` means Atomic could not read the logins.
+The account of the session's current provider comes first and has `current: true`; the rest are sorted by `name`, then `provider`. An error response with `success: false` and `"Could not read subscription accounts."` means Atomic couldn't read the logins.
 
 #### get_messages
 
