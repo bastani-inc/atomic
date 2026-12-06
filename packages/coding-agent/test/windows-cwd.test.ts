@@ -376,6 +376,28 @@ describe("windows-cwd helper", () => {
 		});
 		assert.equal(resolveSafeWindowsKillCwdLexical({ commandPath: "D:\\Windows\\System32\\taskkill.exe" }), "D:\\");
 
+		// Non-C: install, cwd at C:\ (which every C: candidate is inside), project on a share that may not answer: picks the
+		// system drive's root, never the share's root, which a kill command started on could stall
+		setupWin({
+			cwd: "C:\\",
+			systemRoot: "D:\\Windows",
+			windir: "D:\\Windows",
+		});
+		assert.equal(
+			resolveSafeWindowsKillCwdLexical({
+				protectedDirs: ["\\\\offline-server\\share\\project"],
+				commandPath: "D:\\Windows\\System32\\taskkill.exe",
+			}),
+			"D:\\",
+		);
+		// Atomic itself running from a share: the kill command still starts on a local drive
+		setupWin({
+			cwd: "\\\\offline-server\\share\\project",
+			systemRoot: "D:\\Windows",
+			windir: "D:\\Windows",
+		});
+		assert.equal(resolveSafeWindowsKillCwdLexical({ commandPath: "D:\\Windows\\System32\\taskkill.exe" }), "D:\\");
+
 		// Extended-prefix in-project alias and bare drive C: rejected
 		setupWin({
 			cwd: "C:\\repo\\project",

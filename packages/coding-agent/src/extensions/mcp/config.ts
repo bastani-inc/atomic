@@ -25,6 +25,11 @@
  * `"auth": { "provider": "<provider>" }` sends the token of a `/login` provider instead. Project files
  * cannot use it, so a repository cannot pick where the credential goes.
  *
+ * The top-level `extensionAccess`, in the global `mcp.json` only, lets an extension package call servers this file
+ * defines with `atomic.callMcpTool()`. It names the package by its entry in `packages` of the user's own settings:
+ * `{ "extensionAccess": { "npm:@scope/package": ["server"] } }`. Without it, no extension can reach a file-configured
+ * server's connection, or the credentials it holds.
+ *
  * The top-level `autoEnableCodemode` (default true) activates the codemode tool when a server
  * with `codemode` exposure connects. A project value overrides the global one.
  */
@@ -81,6 +86,11 @@ export interface LoadedMcpConfig {
 	servers: McpServerEntry[];
 	/** Activate the codemode tool when `codemode` servers connect. Default: true. */
 	autoEnableCodemode?: boolean;
+	/**
+	 * The global file's servers each extension package may call with `atomic.callMcpTool()`, from the global
+	 * `mcp.json`'s `extensionAccess`, keyed by the package's entry in `packages` of the user's settings. None by default.
+	 */
+	extensionAccess?: Record<string, string[]>;
 	errors: string[];
 	/** The project `mcp.json` when the project is trusted, where `/mcp` saves project overrides. */
 	projectConfig?: string;
@@ -102,6 +112,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 interface McpConfigState {
 	servers: Map<string, McpServerEntry>;
 	autoEnableCodemode?: boolean;
+	extensionAccess?: Record<string, string[]>;
 	errors: string[];
 }
 
@@ -118,6 +129,23 @@ function applyParsedConfigFile(
 	}
 	if (typeof parsed.autoEnableCodemode === "boolean") state.autoEnableCodemode = parsed.autoEnableCodemode;
 	else if (parsed.autoEnableCodemode !== undefined) errors.push(`${path}: autoEnableCodemode must be a boolean`);
+	if (parsed.extensionAccess !== undefined) {
+		const access = parsed.extensionAccess;
+		if (scope !== "global") {
+			errors.push(`${path}: extensionAccess is only allowed in the global mcp.json`);
+		} else if (
+			!isRecord(access) ||
+			!Object.values(access).every(
+				(servers) => Array.isArray(servers) && servers.every((server) => typeof server === "string"),
+			)
+		) {
+			errors.push(`${path}: extensionAccess must map package sources to lists of server names`);
+		} else {
+			state.extensionAccess = Object.fromEntries(
+				Object.entries(access).map(([pkg, servers]) => [pkg, [...(servers as string[])]]),
+			);
+		}
+	}
 	for (const [name, value] of Object.entries(parsed.mcpServers ?? {})) {
 		if (scope === "project" && isRecord(value) && isOverride(value)) {
 			const base = servers.get(name);
@@ -180,6 +208,7 @@ function finalizeLoadedMcpConfig(state: McpConfigState, projectConfig: string | 
 	return {
 		servers: [...state.servers.values()],
 		...(state.autoEnableCodemode === undefined ? {} : { autoEnableCodemode: state.autoEnableCodemode }),
+		...(state.extensionAccess === undefined ? {} : { extensionAccess: state.extensionAccess }),
 		errors: state.errors,
 		...(projectConfig ? { projectConfig } : {}),
 	};

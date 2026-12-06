@@ -30,7 +30,7 @@ Each compactor provider declares an `api` identifier and `baseUrl` (for example,
 
 Atomic sends an HTTP `POST` with a JSON body to `<baseUrl><endpointPath>` (`endpointPath` defaults to `"/compact"`; `""` sends `POST` directly to `baseUrl`):
 
-- **Message framing (`messages`):** An array of `{ role: "user" | "assistant", content: string }` items produced by `buildCompactorMessages()`. Prior compaction boundaries appear first (labelled `[Previously compacted history]`), followed by remaining LLM-visible messages in order. Each item's `content` begins with a `<keepContext>\n<label>\n</keepContext>` header (`[User]`, `[Assistant]`, `[Tool result: <name>]` or `[Tool result: <name> (error)]`, `[Shell execution]`, `[Extension context: <customType>]`, or `[Previous branch summary]`). Lines longer than 2,000 characters wrap (`wrapLongLines()`), images become `[Image omitted from text compaction (<mimeType>)]`, thinking blocks are omitted, and `excludeFromContext` messages are skipped.
+- **Message framing (`messages`):** An array of `{ role: "user" | "assistant", content: string }` items produced by `buildCompactorMessages()`. Prior compaction boundaries appear first (labeled `[Previously compacted history]`), followed by remaining LLM-visible messages in order. Each item's `content` begins with a `<keepContext>\n<label>\n</keepContext>` header (`[User]`, `[Assistant]`, `[Tool result: <name>]` or `[Tool result: <name> (error)]`, `[Shell execution]`, `[Extension context: <customType>]`, or `[Previous branch summary]`). Lines longer than 2,000 characters wrap (`wrapLongLines()`), images become `[Image omitted from text compaction (<mimeType>)]`, thinking blocks are omitted, and `excludeFromContext` messages are skipped.
 - **Payload precedence:** Atomic copies defined keys from `compactionParams` first, then writes `messages`, `query`, and `model` last so `compactionParams` can't override core fields.
 - **Headers and authentication:** Sends `Content-Type: application/json`, merges resolved provider and model `headers`, and adds `Authorization: Bearer <apiKey>` when `apiKey` is present and no explicit `Authorization` header was set. Either `apiKey` or at least one custom header satisfies the credential check (`missing-credentials` is thrown only when both are absent). Atomic redacts the API key and sensitive auth headers (`Authorization`, `Proxy-Authorization`, `X-API-Key`, `API-Key`) from HTTP error excerpts and compacted output.
 - **Error body truncation:** On non-2xx HTTP responses, Atomic reads at most **8 KiB** of the response body, redacts secrets, normalizes control characters and whitespace, and truncates the excerpt to **500 characters**.
@@ -127,7 +127,7 @@ The following table describes each saved field:
 | `details.stats` | Heuristic estimates: `tokensAfter` counts the system prompt and boundary message, `linesBefore` counts replaced context lines, `linesKept` counts compacted lines (`0` on a clear), and `rangeCount` is `0` |
 | `details.backupPath` | Path to the pre-compaction backup (`<session-file>.<timestamp>.<label>.bak`, never auto-deleted). Populated only for JSONL stores, never SQLite, PostgreSQL, or memory stores (see [Session storage](/storage)). |
 
-Only `compaction` entries with `details.strategy: "verbatim-lines"` affect active context. Resuming reuses the saved boundary text directly without another model request, and later messages remain ordinary messages. Inactive legacy formats don't reapply historical omissions, so content they hid may reappear on resume.
+Only `compaction` entries with `details.strategy: "verbatim-lines"` affect active context. Resuming reuses the saved boundary text directly without another model request, and later messages remain ordinary messages. Inactive legacy formats don't reapply historical omissions, so content they hid might reappear on resume.
 
 ## Extension hooks
 
@@ -169,7 +169,7 @@ Observe-only event emitted after the boundary is saved:
 atomic.on("session_compact", async (event) => {
   // form: "cleared" | "compacted"
   console.log(event.result.form, event.result.backend, event.result.model);
-  // Set when a configured compactor was not used
+  // Set when a configured compactor wasn't used
   console.log(event.result.fallbackReason);
   // { sessionId, rangeUnit: "entries", entriesBefore, boundaryEntry, ... }
   console.log(event.result.history);
@@ -198,7 +198,7 @@ atomic.on("session_compact_failed", async (event) => {
 For `session.compact()` usage and return types, see [Compaction and tree navigation](/sdk#compaction-and-tree-navigation). SDK compaction calls follow these concurrency and queueing rules:
 
 - **Shared manual runs:** Concurrent manual `session.compact()` calls share one run and resolve to the same result. Calling `abortCompaction()` cancels the run for all waiters, or falls back to clearing context if a compactor request is already in flight.
-- **Manual takeover:** A manual compaction call arriving during automatic compaction cancels the automatic work and its continuation, then runs once active work settles (or follows the automatic boundary if it already committed).
+- **Manual takeover:** A manual compaction call arriving during automatic compaction cancels the automatic work and its continuation, then runs after active work settles (or follows the automatic boundary if it already committed).
 - **Automatic continuations:** Automatic continuations—including output-cap continuations—belong to the original prompt. Both the `prompt()` promise and `agent_settled` complete only after the full continuation chain finishes.
 - **Waiting messages:** User messages arriving during compaction (typed input, prompt templates, skills, SDK `prompt()`, RPC `prompt`, or extension `sendUserMessage()`) wait in arrival order until compaction ends, then run once. If an earlier waiting message already started a turn, later messages without `streamingBehavior` or `deliverAs` queue behind it as steering.
 - **Inspecting and clearing queued input:** Waiting messages appear in `getSteeringMessages()`, `getFollowUpMessages()`, and `queue_update` events, and `clearQueue()` returns them without sending them. Before the TUI runs an extension command during compaction, it hands already-typed messages to the session so messages sent by the command run after them.
@@ -385,5 +385,5 @@ See [Compaction settings](/settings#compaction) for the complete `compaction` an
 Older compaction records remain parseable:
 
 - Earlier `type: "compaction"` entries with `details.strategy: "verbatim-lines"` and no `details.form` kept filtered conversation lines or a summary. They stay active and replay as written, showing `Context compacted` (or `Context cleared` for boundaries that started a fresh window).
-- Retired `type: "context_compaction"` records stored logical entry and content-block deletions. They are inert, so previously hidden content may reappear when an old session resumes.
+- Retired `type: "context_compaction"` records stored logical entry and content-block deletions. They are inert, so previously hidden content might reappear when an old session resumes.
 - Older `type: "compaction"` entries without `details.strategy: "verbatim-lines"` stored summary prose and are also inert.

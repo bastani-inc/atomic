@@ -46,7 +46,12 @@ import type {
 	ToolInfo,
 } from "../../core/extensions/types.ts";
 import { markNativeMcpToolDefinition, matchesMcpDirectToolSelection } from "../../core/mcp-child-policy.ts";
-import { mcpNamespace } from "../../core/mcp-servers.ts";
+import {
+	type McpToolCallErrorCode,
+	type McpToolCallHandler,
+	mcpNamespace,
+	mcpToolCallError,
+} from "../../core/mcp-servers.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import { sliceHead } from "../../core/tools/truncate.ts";
@@ -549,7 +554,8 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 				namespaceOwners.set(namespace, { name, origin: contribution.origin });
 				registered.push({
 					entry: { name, config, source, scope: "extension" },
-					registeredConfig: JSON.stringify(config),
+					// Who contributed it counts too: the same configuration from another source is a new server.
+					registeredConfig: JSON.stringify([config, sourceInfo.path, contribution.origin]),
 				});
 			}
 			return { servers: registered, overridden: overriddenNames };
@@ -1440,6 +1446,9 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 				describeTransport(entry),
 				`${entry.scope ?? "config"}: ${entry.source}`,
 				...(entry.override ? [`project override: ${entry.override}`] : []),
+				...(entry.scope === "global" && grantedPackages(entry.name).length > 0
+					? [`Extension access: ${grantedPackages(entry.name).join(", ")}`]
+					: []),
 				`State: ${describeState(server, false)}`,
 			];
 			const error = [server.message, connection?.state === "connected" ? undefined : connection?.error]
@@ -1697,13 +1706,77 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			);
 		};
 
+		/**
+		 * Answers an extension's `callMcpTool()` through the server's own connection, as the model's call of one of its
+		 * tools goes: after the server's connection attempt, with its timeout, and with the same errors. The server
+		 * named is the one the session uses: an `mcp.json` entry of that name takes the registered server's place.
+		 */
+		const callToolForExtension: McpToolCallHandler = async (name, tool, args, { signal }, permit) => {
+			const named = () => servers.find((candidate) => mcpNamespace(candidate.entry.name) === mcpNamespace(name));
+			const disabled = () => mcpToolCallError("McpServerDisabled", `MCP server "${name}" is disabled.`);
+			const found = named();
+			if (!found)
+				throw mcpToolCallError("McpServerNotConfigured", `MCP server "${name}" is not configured in this session.`);
+			if (!isEnabled(found)) throw disabled();
+			await waitForServers([found], signal);
+			// The same error the MCP client raises when a request under way is cancelled.
+			if (signal?.aborted) throw Object.assign(new Error("MCP request aborted"), { name: "AbortError" });
+			// The server is looked up, and the caller's permission checked for it, again after the wait: the call goes
+			// to exactly the server checked, with no wait in between.
+			const current = named();
+			if (!current || !isEnabled(current)) throw disabled();
+			permit(
+				current.entry.scope === "extension"
+					? { kind: "contribution", name: current.entry.name }
+					: {
+							kind: "file",
+							name: current.entry.name,
+							scope: current.entry.scope === "global" ? "global" : "project",
+							grantedTo: grantedPackages(current.entry.name),
+						},
+			);
+			const connection = current.connection;
+			if (!connection) throw mcpToolCallError("McpServerStarting", `MCP server "${name}" is still starting.`);
+			try {
+				return await connection.callTool(tool, args, {
+					signal,
+					timeoutMs: mcpRequestTimeoutMs(current.entry.config),
+				});
+			} catch (error) {
+				// The model's call fails with these same errors; the code lets an extension tell them apart. The MCP
+				// client loads lazily, so its timeout is told apart by name.
+				const code: McpToolCallErrorCode | undefined =
+					connection.state === "needs-auth"
+						? "McpSignInRequired"
+						: error instanceof Error && error.name === "McpTimeoutError"
+							? "McpRequestTimedOut"
+							: undefined;
+				if (code && error instanceof Error) Object.assign(error, { code });
+				throw error;
+			}
+		};
+		let stopServingToolCalls: (() => void) | undefined;
+		/** The global mcp.json's `extensionAccess`: which `packages` entries may call each of its servers. */
+		let extensionAccess: Record<string, string[]> = {};
+		const grantedPackages = (server: string) =>
+			Object.entries(extensionAccess).flatMap(([pkg, servers]) => (servers.includes(server) ? [pkg] : []));
+
 		atomic.on("session_start", async (_event, ctx) => {
+			stopServingToolCalls?.();
+			try {
+				stopServingToolCalls = atomic.serveMcpToolCalls?.(callToolForExtension);
+			} catch {
+				// A copy of this integration loaded from a file other than Atomic's own may not serve extensions' calls;
+				// those calls then fail with McpNotStarted, and the session runs on.
+				stopServingToolCalls = undefined;
+			}
 			const loaded = await (options.loadConfig ?? defaultLoadConfig)(ctx);
 			latestContext = ctx;
 			subagentMcpDirectTools = ctx.subagentPolicy?.mcpDirectTools;
 			configErrors = loaded.errors;
 			projectConfig = loaded.projectConfig;
 			autoEnableCodemode = (ctx.subagentPolicy ? false : loaded.autoEnableCodemode) ?? true;
+			extensionAccess = loaded.extensionAccess ?? {};
 			warnedUnreachable = false;
 			waitedForStartup = false;
 			sessionCwd = ctx.cwd;
@@ -1915,6 +1988,8 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		});
 
 		atomic.on("session_shutdown", async () => {
+			stopServingToolCalls?.();
+			stopServingToolCalls = undefined;
 			session.abort();
 			const closing = connections();
 			// The retiring registry is discarded. Do not register hidden tools or call a

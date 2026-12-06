@@ -1,7 +1,6 @@
 import type { AgentMessage } from "@bastani/atomic-agent-core";
 import { getCurrentSystemMessage } from "@bastani/atomic-ai";
 import type { Usage } from "@bastani/atomic-ai/compat";
-import { redactCredentialShapes } from "../utils/credential-redaction.js";
 import { awaitedToolTurnEntryId } from "./agent-session-detached-tools.ts";
 import type {
 	AgentSessionInternalSurface as AgentSession,
@@ -39,6 +38,13 @@ import type {
 	SessionCompactFailedEvent,
 } from "./extensions/index.js";
 import { isVerbatimCompactionMessage } from "./messages.ts";
+import {
+	hasUnmaskableSecret,
+	redactRequestErrorText,
+	redactSessionErrorText,
+	requestSecrets,
+	WITHHELD_ERROR_TEXT,
+} from "./request-secret-redaction.ts";
 import { assertSessionOpen as assertCompactionOpen, trackSessionWork } from "./session-lifecycle-work.ts";
 import type { CompactionEntry, SessionEntry } from "./session-manager.ts";
 import { buildSessionProjection } from "./session-manager-history.ts";
@@ -165,7 +171,8 @@ export function buildPlannedBoundary(
 
 function fallbackReasonText(error: Error | string, apiKey: string | undefined): string {
 	const message = typeof error === "string" ? error : error.message || error.name;
-	return redactCredentialShapes(apiKey ? message.replaceAll(apiKey, "[redacted]") : message);
+	const secrets = requestSecrets(apiKey);
+	return hasUnmaskableSecret(secrets) ? WITHHELD_ERROR_TEXT : redactRequestErrorText(message, secrets);
 }
 
 /**
@@ -536,7 +543,9 @@ export async function emitSessionCompactFailed(
 	event: Omit<SessionCompactFailedEvent, "type">,
 ): Promise<void> {
 	if (session._extensionRunner?.hasHandlers("session_compact_failed")) {
-		await session._extensionRunner.emit({ type: "session_compact_failed", ...event });
+		const errorMessage =
+			event.errorMessage === undefined ? undefined : redactSessionErrorText(session, event.errorMessage);
+		await session._extensionRunner.emit({ type: "session_compact_failed", ...event, errorMessage });
 	}
 }
 

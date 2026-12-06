@@ -622,8 +622,8 @@ describe("synced upstream skill trees", () => {
 	test("ships the pstack teach and bro bodies of cursor/plugins main 35a90942", () => {
 		// Body SHA-256 of cursor/plugins pstack/skills/<name>/SKILL.md at that commit, after the frontmatter. The pstack
 		// skills record the upstream commit in github-tree-sha. how, why and no-comments are Atomic adaptations and are not
-		// pinned here. teach keeps the sentence upstream dropped when it collapsed `why` into a single pass (#1236) and
-		// drops the removed `unslop` skill reference.
+		// pinned here. teach keeps the sentence upstream dropped when it collapsed `why` into a single pass (#1236), drops the
+		// removed `unslop` skill reference, and names codemode's image generation, since Atomic has no image-generation tool.
 		const teachKeepsWhyNarrow =
 			"Keep `why` narrow by default since its full sweep is slow: put the narrowing in the ask itself (a scoped question, git plus a source or two) so `why` records the skipped categories per its own contract, and widen it only when the reasons are the point.";
 		const pstack: ReadonlyArray<
@@ -637,6 +637,10 @@ describe("synced upstream skill trees", () => {
 					[
 						"Write every response in plain spoken English",
 						"Write every response through the **unslop** skill, in plain spoken English",
+					],
+					[
+						'reach for image generation (in Atomic, codemode\'s `models.generateImages()` with a model from `await models.getAvailableOfType("image")`, shown with `image()`; if that list is empty, draw a Mermaid diagram instead)',
+						"reach for the image-generation tool",
 					],
 				],
 			],

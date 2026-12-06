@@ -43,7 +43,7 @@ To enable a remote compactor, make sure you have:
 
 ## How custom compactors work
 
-When `compactionModel` names a registered compactor, Atomic sends the current context window—prior compacted text first, followed by role-labelled user messages, assistant replies, tool calls, tool results, shell outputs, and extension messages—in one HTTP `POST` request:
+When `compactionModel` names a registered compactor, Atomic sends the current context window—prior compacted text first, followed by role-labeled user messages, assistant replies, tool calls, tool results, shell outputs, and extension messages—in one HTTP `POST` request:
 
 - **No forced request defaults:** Atomic sends `{ messages, query, model }` plus any optional keys you place in `compactionParams`. When `compactionParams` is omitted, Atomic adds no provider-specific fields so the remote API uses its own defaults.
 - **No built-in output cap:** Atomic keeps whatever the endpoint returns. To ask the endpoint for shorter output, set its own parameter in `compactionParams` (for Morph, `compression_ratio`). To reject long responses locally, set `maxTokens` on the compactor model: output exceeding that token estimate falls back to memory compaction. `maxTokens` has no default.
@@ -172,7 +172,7 @@ Atomic prints a one-line notice (`Compaction model not used (<reason>); context 
 
 When Atomic can't reach a compactor server, the fallback notice names the connection failure while switching to memory compaction so you can keep working.
 
-<Accordion title="Host name cannot be resolved (ENOTFOUND)">
+<Accordion title="Hostname can't be resolved (ENOTFOUND)">
 Atomic prints:
 
 ```text
@@ -192,7 +192,9 @@ Compaction model not used (morph/morph-compactor failed: fetch failed: ERR_SSL_T
 Add that domain to your DNS filter's allowlist. Until then, Atomic keeps working with memory compaction.
 </Accordion>
 
-## Next steps
+## What's next
+
+Explore these related guides for wire details and custom model setup:
 
 - Review the wire format and error classes in [Compaction reference](/compaction/reference).
 - Configure other custom endpoints in [Configure custom models](/models).

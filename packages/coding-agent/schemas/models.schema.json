@@ -107,7 +107,7 @@
                   },
                   "thinkingLevelMap": {
                     "$ref": "#/$defs/ThinkingLevelMap",
-                    "description": "Provider value sent for each thinking level. null marks a level unsupported. Levels the model does not map use the provider's default value through high; xhigh and max are unsupported."
+                    "description": "Provider value sent for each thinking level. null marks a level unsupported. Levels the model doesn't map use the provider's default value through high; xhigh and max are unsupported."
                   },
                   "input": {
                     "type": "array",
@@ -120,13 +120,16 @@
                     },
                     "default": [
                       "text"
-                    ]
+                    ],
+                    "description": "Accepted input modalities (text, image, or PDF)."
                   },
                   "inputLimits": {
-                    "$ref": "#/$defs/ModelInputLimits"
+                    "$ref": "#/$defs/ModelInputLimits",
+                    "description": "Per-request payload and image limits enforced before sending provider requests."
                   },
                   "cost": {
-                    "$ref": "#/$defs/ModelCost"
+                    "$ref": "#/$defs/ModelCost",
+                    "description": "Token pricing in USD per million tokens and optional request-wide pricing tiers."
                   },
                   "promptCache": {
                     "$ref": "#/$defs/ModelPromptCache",
@@ -225,7 +228,8 @@
                     "description": "Provider and model compatibility overrides."
                   }
                 }
-              }
+              },
+              "description": "Custom or replacement model definitions for this provider."
             },
             "modelOverrides": {
               "type": "object",
@@ -253,7 +257,7 @@
                     },
                     "thinkingLevelMap": {
                       "$ref": "#/$defs/ThinkingLevelMap",
-                      "description": "Provider value sent for each thinking level. null marks a level unsupported. Levels the model does not map use the provider's default value through high; xhigh and max are unsupported."
+                      "description": "Provider value sent for each thinking level. null marks a level unsupported. Levels the model doesn't map use the provider's default value through high; xhigh and max are unsupported."
                     },
                     "input": {
                       "type": "array",
@@ -263,10 +267,12 @@
                           "image",
                           "pdf"
                         ]
-                      }
+                      },
+                      "description": "Accepted input modalities (text, image, or PDF)."
                     },
                     "inputLimits": {
-                      "$ref": "#/$defs/ModelInputLimits"
+                      "$ref": "#/$defs/ModelInputLimits",
+                      "description": "Per-request payload and image limits enforced before sending provider requests."
                     },
                     "cost": {
                       "type": "object",
@@ -323,7 +329,8 @@
                           },
                           "description": "Request-wide pricing tiers. The highest matching input threshold applies to the full request."
                         }
-                      }
+                      },
+                      "description": "Per-field overrides for token pricing in USD per million tokens and pricing tiers."
                     },
                     "promptCache": {
                       "$ref": "#/$defs/ModelPromptCache",
@@ -421,7 +428,8 @@
                     }
                   }
                 }
-              }
+              },
+              "description": "Per-model field overrides keyed by built-in or extension model ID."
             }
           }
         }
@@ -508,11 +516,13 @@
               "properties": {
                 "maxWidth": {
                   "type": "integer",
-                  "minimum": 1
+                  "minimum": 1,
+                  "description": "Maximum resized image width in pixels."
                 },
                 "maxHeight": {
                   "type": "integer",
-                  "minimum": 1
+                  "minimum": 1,
+                  "description": "Maximum resized image height in pixels."
                 },
                 "maxBytes": {
                   "type": "integer",
@@ -522,7 +532,8 @@
                 "jpegQuality": {
                   "type": "integer",
                   "minimum": 1,
-                  "maximum": 100
+                  "maximum": 100,
+                  "description": "JPEG compression quality from 1 to 100."
                 }
               },
               "description": "Cache-safe resize profile applied before a new image enters conversation history."
@@ -537,7 +548,8 @@
               "minimum": 1,
               "description": "Maximum images accepted across one provider request."
             }
-          }
+          },
+          "description": "Image count and resize limits for requests sent to this model."
         }
       }
     },
@@ -612,7 +624,7 @@
         },
         "requiresNonNullAssistantContent": {
           "type": "boolean",
-          "description": "Whether replayed assistant messages with no text (e.g. tool-call-only messages) must send \"\" instead of null content. Default: false."
+          "description": "Whether replayed assistant messages with no text (for example, tool-call-only messages) must send \"\" instead of null content. Default: false."
         },
         "requiresToolsWithToolHistory": {
           "type": "boolean",
@@ -797,7 +809,7 @@
                   "const": "allow"
                 }
               ],
-              "description": "Data collection setting. \"allow\": allow providers that may store or train on data. \"deny\": only use providers that do not collect user data.",
+              "description": "Data collection setting. \"allow\": allow providers that might store or train on data. \"deny\": only use providers that don't collect user data.",
               "default": "allow"
             },
             "zdr": {
@@ -985,7 +997,7 @@
               "description": "Preferred maximum latency in seconds. A number applies to p50."
             }
           },
-          "description": "OpenRouter provider routing preferences. Controls which upstream providers OpenRouter routes requests to. Sent as the provider field in the OpenRouter API request body. See https://openrouter.ai/docs/guides/routing/provider-selection."
+          "description": "OpenRouter provider routing preferences. Controls which upstream providers OpenRouter routes requests to. Sent as the provider field in the OpenRouter API request body. See [OpenRouter provider routing](https://openrouter.ai/docs/guides/routing/provider-selection)."
         },
         "vercelGatewayRouting": {
           "type": "object",
@@ -1005,7 +1017,7 @@
               "description": "List of provider slugs to try in order, for example [\"anthropic\", \"openai\"]."
             }
           },
-          "description": "Vercel AI Gateway routing preferences. Controls which upstream providers the gateway routes requests to. See https://vercel.com/docs/ai-gateway/models-and-providers/provider-options."
+          "description": "Vercel AI Gateway routing preferences. Controls which upstream providers the gateway routes requests to. See [Vercel AI Gateway provider options](https://vercel.com/docs/ai-gateway/models-and-providers/provider-options)."
         },
         "zaiToolStream": {
           "type": "boolean",
@@ -1157,7 +1169,7 @@
         },
         "supportsCacheControlOnTools": {
           "type": "boolean",
-          "description": "Whether the provider supports Anthropic-style cache_control markers on tool definitions. When false, cache_control is omitted from tool parameters. Some Anthropic-compatible providers, such as Fireworks, do not support this field on tools and may reject or ignore it.",
+          "description": "Whether the provider supports Anthropic-style cache_control markers on tool definitions. When false, cache_control is omitted from tool parameters. Some Anthropic-compatible providers, such as Fireworks, don't support this field on tools and might reject or ignore it.",
           "default": true
         },
         "forceAdaptiveThinking": {
@@ -1182,7 +1194,7 @@
         },
         "supportsMessageThreads": {
           "type": "boolean",
-          "description": "Whether the endpoint supports Anthropic message threads, which let a request with a session id send only the new messages and continue from the previous reply. Default: true for a baseUrl whose host is api.anthropic.com, false otherwise. Set true for gateways that forward the thread request field."
+          "description": "Whether the endpoint supports Anthropic message threads, which let a request with a session ID send only the new messages and continue from the previous reply. Default: true for a baseUrl whose host is api.anthropic.com, false otherwise. Set true for gateways that forward the thread request field."
         },
         "allowedFallbackModels": {
           "type": "array",
@@ -1196,14 +1208,17 @@
             "properties": {
               "provider": {
                 "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "description": "Fallback provider ID."
               },
               "model": {
                 "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "description": "Fallback model ID."
               },
               "cost": {
-                "$ref": "#/$defs/ModelCost"
+                "$ref": "#/$defs/ModelCost",
+                "description": "Token pricing in USD per million tokens and optional request-wide pricing tiers."
               }
             },
             "description": "An Anthropic server-side refusal fallback model with local pricing metadata."
@@ -1218,7 +1233,7 @@
         },
         "delegatesThinkingModelBinding": {
           "type": "boolean",
-          "description": "Whether the API adjudicates thinking-block model binding itself, always dropping a block the target model cannot read. When true, an assistant turn produced by a different model on the same provider and API replays its signed thinking and redacted_thinking blocks unchanged instead of being rewritten into plain text.",
+          "description": "Whether the API adjudicates thinking-block model binding itself, always dropping a block the target model can't read. When true, an assistant turn produced by a different model on the same provider and API replays its signed thinking and redacted_thinking blocks unchanged instead of being rewritten into plain text.",
           "default": false
         },
         "imageInput": {

@@ -177,6 +177,8 @@ async function probeStorageOnce(
 		if (!canWrite && writeError instanceof SnapshotStoreError) {
 			if (
 				writeError.code === "not-found" ||
+				writeError.code === "storage-not-found" ||
+				writeError.code === "request-rejected" ||
 				writeError.code === "credentials-missing" ||
 				writeError.code === "credentials-invalid" ||
 				writeError.code === "credentials-expired" ||
@@ -189,7 +191,7 @@ async function probeStorageOnce(
 					canWrite: false,
 					message:
 						writeError.code === "not-found"
-							? `Bucket or container for ${store.url} does not exist (or is not visible to these credentials).`
+							? `Bucket or container for ${store.url} does not exist (or is not visible to these credentials) (not-found). Create it, or check its name in snapshots.storage.`
 							: writeError.message,
 					errorCode: writeError.code,
 				});
