@@ -932,12 +932,15 @@ describe("worktree images on Windows", () => {
 	);
 
 	test.skipIf(!isElevatedWindows())(
-		"a program running from the worktree stops a save, which names it; a forced save detaches anyway",
+		"a program running from the worktree stops a save that detaches it, which names it; a forced save detaches anyway",
 		{ timeout: 300_000 },
 		async () => {
 			const root = makeTempDir("atomic-windows-busy-");
 			const repo = makeRepo(root, ["README.md"]);
-			const snapshots = snapshotSettings(root);
+			// Atomic's Windows controller without shadow copies, as where Windows can't make one (not elevated, or the
+			// Volume Shadow Copy service disabled): the save detaches the worktree.
+			const { checkpoint: _checkpoint, release: _release, ...detaching } = createDefaultMountController("win32");
+			const snapshots = snapshotSettings(root, detaching);
 			const prepared = await prepareSnapshotBase({ repoUrl: repo.url, snapshots, env: repo.env });
 			const worktree = join(root, "worktree");
 			const init = await initSnapshotWorktree({
