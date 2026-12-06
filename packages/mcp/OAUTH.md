@@ -1,6 +1,6 @@
 # MCP OAuth authentication
 
-This guide is for developers configuring OAuth sign-in or provider-token authentication for streamable HTTP Model Context Protocol (MCP) servers in Atomic. For stdio servers, tool exposure, and extension access, see [README](README.md) and [MCP servers](https://docs.bastani.ai/mcp-servers).
+This guide is for developers configuring OAuth sign-in or provider-token authentication for streamable HTTP Model Context Protocol (MCP) servers in Atomic. For stdio servers, tool exposure, and extension access, see [the MCP package README](README.md) and [MCP servers](https://docs.bastani.ai/mcp-servers).
 
 Atomic supports OAuth authorization-code login with Proof Key for Code Exchange (PKCE), authorization server discovery, dynamic client registration, token refresh, and token revocation for HTTP MCP servers. Most servers need only a URL:
 
@@ -18,7 +18,7 @@ Atomic opens the browser and displays a clickable authorization URL. Approve acc
 
 Successful login reconnects the server. Session login requires an interactive UI; shell login opens the browser without starting a session. Sign in before unattended work. Shell login waits up to 300 seconds by default; use `--timeout <seconds>` to change that budget. A running session uses new credentials on its next turn. If a server requests additional scope later, sign in again.
 
-To sign out, run `/mcp logout sentry`, choose **Sign out** in `/mcp`, or run `atomic mcp logout sentry`. When the authorization server that issued the sign-in offers token revocation (RFC 7009), Atomic revokes the refresh token and then the access token at the server's `revocation_endpoint` (using the OAuth client they were issued to) before deleting the stored credentials. Atomic deletes the stored credentials in every case: `atomic mcp logout` exits `0` once they're deleted and prints a warning on stderr if revocation couldn't complete, so you can revoke Atomic's access in your provider's account settings. See [Sign out of an MCP server](https://docs.bastani.ai/mcp-servers#sign-out-of-an-mcp-server).
+To sign out, run `/mcp logout sentry`, choose **Sign out** in `/mcp`, or run `atomic mcp logout sentry`. When the authorization server that issued the sign-in offers token revocation (RFC 7009), Atomic revokes the refresh token and then the access token at the server's `revocation_endpoint` (using the OAuth client they were issued to) before deleting the stored credentials. Atomic deletes the stored credentials in every case: `atomic mcp logout` exits `0` after they're deleted and prints a warning on stderr if revocation couldn't complete, so you can revoke Atomic's access in your provider's account settings. See [Sign out of an MCP server](https://docs.bastani.ai/mcp-servers#sign-out-of-an-mcp-server).
 
 ## Pre-registered clients
 
@@ -118,7 +118,7 @@ Use these checks when OAuth sign-in or token refresh fails:
 
 - **Sign-in required:** run `/mcp login <server>` before unattended calls.
 - **`Sign in to MCP server "NAME" again`:** the MCP server changed its authorization server, token endpoint, or protected resource, or an earlier Atomic version saved the sign-in without recording its issuer. Confirm you trust the named authorization server, then run `/mcp login <server>` or `atomic mcp login <server>`.
-- **`Refusing to use OAuth endpoint`:** the authorization server uses HTTP on a non-loopback host. Ask the server's owner for an HTTPS endpoint, or set `oauth.authServerMetadataUrl` to an HTTPS metadata document.
+- **`Refusing to use OAuth endpoint`:** the authorization server uses HTTP on a non-loopback host. Ask the server's owner for HTTPS endpoints, or set `oauth.authServerMetadataUrl` to an HTTPS metadata document whose advertised endpoints also use HTTPS.
 - **Dynamic registration unavailable:** obtain a client ID from the provider and configure `oauth.clientId`.
 - **Redirect mismatch or callback port busy:** compare `callbackPort` and `callbackUrl` with the registered URI. Free its port or update the registration.
 - **Browser can't reach Atomic:** paste the complete redirected URL into the waiting sign-in prompt.
