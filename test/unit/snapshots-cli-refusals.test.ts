@@ -311,34 +311,40 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		assert.doesNotMatch(refused.stderr, /force: true/u);
 	});
 
-	it("a refused restore into a folder whose name has an apostrophe suggests the whole command that was run, with --force", async () => {
-		const worktree = join(tempDir, "Sam's worktree");
-		const image = join(tempDir, "images", "Sam's.img");
-		restore.outcome = new SnapshotError({
-			code: "chain-conflict",
-			message: `"${worktree}" holds a worktree of chain "c1" that Atomic set up, and Atomic can't tell whether it has unsaved changes: Atomic has no record of its files to compare with. Nothing was restored. To keep any changes, save the worktree first; to discard them and restore generation 1, run \`atomic snapshots restore --into ${quoteShellWord(worktree)} --force\` (force: true).`,
-		});
-		const command = [
-			"restore",
-			"--chain",
-			"c1",
-			"--storage",
-			"s3://team-bucket/snaps",
-			"--image",
-			image,
-			"--into",
-			worktree,
-		];
-		const refused = await run(command);
-		assert.equal(refused.code, 1);
-		// The storage and image it was run with stay in the command it suggests.
-		assert.ok(
-			refused.stderr.endsWith(
-				`run \`atomic snapshots restore --chain c1 --storage s3://team-bucket/snaps --image ${quoteShellWord(image)} --into ${quoteShellWord(worktree)} --force\`.`,
-			),
-			refused.stderr,
-		);
-	});
+	it.each([
+		["an apostrophe", "Sam's worktree", "Sam's.img"],
+		["a typographic apostrophe", "Sam\u2019s worktree", "Sam\u2019s.img"],
+	])(
+		"a refused restore into a folder whose name has %s suggests the whole command that was run, with --force",
+		async (_kind, name, imageName) => {
+			const worktree = join(tempDir, name);
+			const image = join(tempDir, "images", imageName);
+			restore.outcome = new SnapshotError({
+				code: "chain-conflict",
+				message: `"${worktree}" holds a worktree of chain "c1" that Atomic set up, and Atomic can't tell whether it has unsaved changes: Atomic has no record of its files to compare with. Nothing was restored. To keep any changes, save the worktree first; to discard them and restore generation 1, run \`atomic snapshots restore --into ${quoteShellWord(worktree)} --force\` (force: true).`,
+			});
+			const command = [
+				"restore",
+				"--chain",
+				"c1",
+				"--storage",
+				"s3://team-bucket/snaps",
+				"--image",
+				image,
+				"--into",
+				worktree,
+			];
+			const refused = await run(command);
+			assert.equal(refused.code, 1);
+			// The storage and image it was run with stay in the command it suggests.
+			assert.ok(
+				refused.stderr.endsWith(
+					`run \`atomic snapshots restore --chain c1 --storage s3://team-bucket/snaps --image ${quoteShellWord(image)} --into ${quoteShellWord(worktree)} --force\`.`,
+				),
+				refused.stderr,
+			);
+		},
+	);
 
 	it("the unsaved-edits refusal of a rollback gives that rollback with --force, from the worktree it named", async () => {
 		const worktree = join(tempDir, "my worktree");
