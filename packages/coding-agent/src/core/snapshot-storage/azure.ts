@@ -823,7 +823,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: status,
-				summary: `Azure authentication failed during ${operation} on ${targetDesc}`,
+				summary: `Azure authentication failed while ${doing}`,
 				hint:
 					this.hostCredentials !== undefined
 						? "The host-supplied SAS credential expired or was rejected; refresh the credential file and retry."
@@ -854,8 +854,8 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				operation,
 				statusCode: 403,
 				summary: unexpiredHostRefusal
-					? `The snapshot credential was refused during ${operation} on ${targetDesc}`
-					: `Azure access denied during ${operation} on ${targetDesc} (${code || "AuthorizationFailure"})`,
+					? `The snapshot credential was refused while ${doing}`
+					: `Azure access denied while ${doing} (${code || "AuthorizationFailure"})`,
 				hint: unexpiredHostRefusal
 					? "The credential is not expired, so check that its prefix scope and permissions match snapshots.storage."
 					: this.hostCredentials !== undefined
@@ -885,7 +885,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: 404,
-				summary: `Azure snapshot object not found during ${operation} on ${targetDesc}`,
+				summary: `Azure snapshot object not found while ${doing}`,
 				hint: `Ensure container "${this.parsed.container}" exists in account "${this.parsed.account}".`,
 				retryable: false,
 				cause: error,
@@ -898,7 +898,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: status ?? 412,
-				summary: `Precondition failed during ${operation} on ${targetDesc}`,
+				summary: `Precondition failed while ${doing}`,
 				hint: "The target object already exists or its ETag changed concurrently.",
 				retryable: false,
 				cause: error,
@@ -911,7 +911,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: 400,
-				summary: `Azure rejected ${operation} on ${targetDesc} due to Content-MD5 mismatch`,
+				summary: `Azure rejected a request while ${doing} due to Content-MD5 mismatch`,
 				hint: "Payload corrupted in transit; retry the upload.",
 				retryable: true,
 				cause: error,
@@ -927,7 +927,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: 400,
-				summary: `Azure rejected ${operation} on ${targetDesc} (${code}: incompatible uncommitted block list)`,
+				summary: `Azure rejected a request while ${doing} (${code}: incompatible uncommitted block list)`,
 				hint: "Leftover uncommitted blocks with a different block ID length expire automatically after 7 days, or can be cleared with a single Put Blob (up to 5000 MiB) or delete permission.",
 				retryable: false,
 				cause: error,
@@ -942,7 +942,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 					key,
 					operation,
 					statusCode: status ?? 503,
-					summary: `Azure Blob Storage throttled ${operation} on ${targetDesc} (HTTP ${status ?? 503})`,
+					summary: `Azure Blob Storage throttled requests while ${doing} (HTTP ${status ?? 503})`,
 					hint: "Atomic retries throttled requests automatically with jittered backoff.",
 					retryable: true,
 					cause: error,

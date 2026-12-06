@@ -530,7 +530,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: status,
-				summary: `GCS authentication failed during ${operation} on ${targetDesc}`,
+				summary: `GCS authentication failed while ${doing}`,
 				hint:
 					this.hostCredentials !== undefined
 						? "The host-supplied downscoped token expired or was rejected; refresh the credential file and retry."
@@ -548,8 +548,8 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				operation,
 				statusCode: 403,
 				summary: unexpiredHostRefusal
-					? `The snapshot credential was refused during ${operation} on ${targetDesc}`
-					: `GCS access denied during ${operation} on ${targetDesc}`,
+					? `The snapshot credential was refused while ${doing}`
+					: `GCS access denied while ${doing}`,
 				hint: unexpiredHostRefusal
 					? "The credential is not expired, so check that its prefix boundary and permissions match snapshots.storage."
 					: this.hostCredentials !== undefined
@@ -579,7 +579,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: 404,
-				summary: `GCS snapshot object or bucket not found during ${operation} on ${targetDesc}`,
+				summary: `GCS snapshot object or bucket not found while ${doing}`,
 				hint: `Ensure bucket "${this.parsed.bucket}" exists.`,
 				retryable: false,
 				cause: error,
@@ -592,7 +592,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: status,
-				summary: `Precondition failed during ${operation} on ${targetDesc}`,
+				summary: `Precondition failed while ${doing}`,
 				hint: "The object already exists or its generation/metageneration changed concurrently.",
 				retryable: false,
 				cause: error,
@@ -607,7 +607,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 					key,
 					operation,
 					statusCode: status,
-					summary: `GCS throttled ${operation} on ${targetDesc} (HTTP ${status})`,
+					summary: `GCS throttled requests while ${doing} (HTTP ${status})`,
 					hint: "Atomic retries throttled requests automatically with jittered backoff.",
 					retryable: true,
 					cause: error,

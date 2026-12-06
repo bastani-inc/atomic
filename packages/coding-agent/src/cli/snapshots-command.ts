@@ -514,6 +514,12 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 							? "not writable"
 							: `invalid (${shown.configError.code})`;
 				out(`Requested: on (${requestLabel}) · Storage: ${storageState} · Snapshots: off, nothing is being saved`);
+			} else if (shown.active && check && checkCode !== undefined) {
+				// The settings are usable, but this check couldn't reach or use the storage: nothing saves until it can.
+				const storageState = checkCode === "unreachable" ? "unreachable" : `failing (${checkCode})`;
+				out(
+					`Requested: on (${requestLabel}) · Storage: ${storageState} · Snapshots: not saving until the storage answers`,
+				);
 			} else if (!shown.on && shown.removedSettings?.some((removed) => removed.key === "snapshots.enabled")) {
 				out("Requested: off (snapshots.enabled from Atomic 0.10 is ignored) · Snapshots: off");
 			} else {

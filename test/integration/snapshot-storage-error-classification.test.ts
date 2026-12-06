@@ -579,6 +579,24 @@ describe("snapshot storage error classification", () => {
 			await store.close();
 		});
 
+		it("says what it was doing when access is denied, not the name of an internal operation", async () => {
+			const srv = await startHttpServer(answer(403, "AuthorizationPermissionMismatch", "Not permitted."));
+			closers.push(srv.close);
+			const store = await openAzure(srv.url);
+			assert.ok(store.writeProbe);
+			await assert.rejects(
+				() => store.writeProbe!(new TextEncoder().encode("probe")),
+				(err: unknown) =>
+					err instanceof SnapshotStoreError &&
+					err.code === "access-denied" &&
+					/ while writing the test object ".atomic-probe" under az:\/\/devstoreaccount1\/snapshots\/prefix \(access-denied\)/u.test(
+						err.message,
+					) &&
+					!/writeProbe/u.test(err.message),
+			);
+			await store.close();
+		});
+
 		it("reports a tampered SAS as invalid and a SAS past its own expiry as expired", async () => {
 			const tampered = await startHttpServer(
 				answer(

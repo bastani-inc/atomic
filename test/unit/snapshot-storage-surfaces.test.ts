@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -523,6 +524,32 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 				result.stderr,
 				/^Error: This project is not trusted, so Atomic won't change its \.atomic\/settings\.json\./,
 			);
+		});
+
+		it("status --check against storage that can't be reached says so in the first line, not that snapshots are on", async () => {
+			const closed = createServer();
+			await new Promise<void>((resolve) => closed.listen(0, "127.0.0.1", resolve));
+			const port = (closed.address() as { port: number }).port;
+			await new Promise<void>((resolve) => closed.close(() => resolve()));
+			await mkdir(join(tempDir, "agent"), { recursive: true });
+			await writeFile(
+				join(tempDir, "agent", "settings.json"),
+				JSON.stringify({ snapshots: { tuning: { maxRetries: 0, requestTimeoutMs: 2000 } } }),
+			);
+			const result = await run(["status", "--check"], {
+				ATOMIC_SNAPSHOTS: "1",
+				ATOMIC_SNAPSHOTS_STORAGE: "s3://unreachable-bucket/prefix",
+				AWS_ACCESS_KEY_ID: "testkey",
+				AWS_SECRET_ACCESS_KEY: "testsecret",
+				AWS_REGION: "us-east-1",
+				AWS_ENDPOINT_URL_S3: `http://127.0.0.1:${port}`,
+			});
+			assert.equal(result.code, 1);
+			assert.match(
+				result.stdout.split("\n")[0] ?? "",
+				/^Requested: on \(environment variable\) · Storage: unreachable · Snapshots: not saving until the storage answers$/u,
+			);
+			assert.match(result.stdout, /^Check: failed /mu);
 		});
 
 		it("an untrusted project's settings file never changes what status reports", async () => {
