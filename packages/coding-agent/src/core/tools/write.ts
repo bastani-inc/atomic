@@ -6,6 +6,7 @@ import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import { withBuiltinToolBlockRenderers } from "./builtin-renderers.js";
 import { withResolvingFileMutationQueue } from "./file-mutation-queue.ts";
 import { FileToolAbortedError } from "./file-tool-errors.ts";
+import { refuseOpenDatabaseFile } from "./open-store-files.ts";
 import { resolveToCwdAsync } from "./path-utils.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
@@ -33,7 +34,10 @@ export interface WriteOperations {
 }
 
 const defaultWriteOperations: WriteOperations = {
-	writeFile: (path, content) => fsWriteFile(path, content, "utf-8"),
+	writeFile: async (path, content) => {
+		await refuseOpenDatabaseFile(path, "write");
+		await fsWriteFile(path, content, "utf-8");
+	},
 	mkdir: (dir) => fsMkdir(dir, { recursive: true }).then(() => {}),
 };
 

@@ -10,6 +10,7 @@ import type { ManagedToolError } from "../../utils/managed-tool-errors.ts";
 import { ensureTool } from "../../utils/tools-manager.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import { withBuiltinToolBlockRenderers } from "./builtin-renderers.js";
+import { searchReachesOpenDatabase } from "./open-store-files.ts";
 import { resolveToCwdAsync } from "./path-utils.ts";
 import { loadNativeSearchBinding, type NativeGrepMatch } from "./search-native.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -224,7 +225,7 @@ export function createGrepToolDefinition(
 						const formatPath = (filePath: string): string =>
 							isDirectory ? path.normalize(filePath).replace(/\\/g, "/") : path.basename(filePath);
 
-						if (!customOps && !literal) {
+						if (!customOps && !literal && !(await searchReachesOpenDatabase(searchPath, isDirectory))) {
 							const nativeBinding = loadNativeSearchBinding();
 							if (nativeBinding) {
 								const nativeResult = await nativeBinding.grep({

@@ -26,6 +26,7 @@ import {
 	waitForHistoryTask,
 } from "./history-tasks.ts";
 import { isNotebookPath, readEditableNotebookText } from "./notebook.ts";
+import { refuseOpenDatabaseFile } from "./open-store-files.ts";
 import { resolveReadPathAsync } from "./path-utils.ts";
 import { applyReadLineSelection, extractDocumentMarkdown, isDocumentPath } from "./read-document-extract.ts";
 import {
@@ -572,6 +573,8 @@ export function createReadToolDefinition(
 						let content: (TextContent | ImageContent)[];
 						let details: ReadToolDetails | undefined;
 						await ops.access(absolutePath);
+						if (aborted) return;
+						if (ops === defaultReadOperations) await refuseOpenDatabaseFile(absolutePath, "read");
 						if (aborted) return;
 						if (isDocumentPath(absolutePath) && !rawOutput && !isNotebookPath(absolutePath)) {
 							const buffer = await ops.readFile(absolutePath);

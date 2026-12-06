@@ -83,6 +83,7 @@ import {
 	STATEMENT_CACHE_SIZE,
 	ThreadConnection,
 } from "./node-sqlite-thread.js";
+import { holdOpenDatabaseFile } from "./open-database-files.js";
 import {
 	MAX_SEQUENCE_REQUEST_STATEMENTS,
 	offerFinish,
@@ -1606,6 +1607,8 @@ class NodeSqliteDatabase implements SqliteDatabase {
 	private readonly fileLock?: FileLock;
 	/** That this wrapped connection to its file is open, which scopes the holds of threaded ones (see `FileHold`). */
 	private readonly wrappedUse?: { release(): void };
+	/** That this connection holds its database file open, for code reading files in this process. */
+	private readonly openFile?: { release(): void };
 	/** What the `begin` request that took the lock answered for its leading statements, until `takeLed`. */
 	private led?: LeadAnswer;
 	/** The ticket of the writer holding the lock, on its way out of the queue while the transaction runs. */
@@ -1623,6 +1626,13 @@ class NodeSqliteDatabase implements SqliteDatabase {
 		fileGate?: { readonly file: string; readonly role: "holds" | "waits" },
 	) {
 		this.fileGate = fileGate;
+		const openFile =
+			typeof transactionIdentity === "string"
+				? transactionIdentity
+				: fileGate?.role === "waits"
+					? descriptor.location
+					: undefined;
+		this.openFile = openFile === undefined ? undefined : holdOpenDatabaseFile(openFile);
 		if (fileGate?.role === "holds" && connection instanceof ThreadConnection) {
 			this.fileLock = useFileLock(fileGate.file);
 			releaseOnExit(connection, this.current, this.fileLock);
@@ -2866,6 +2876,7 @@ class NodeSqliteDatabase implements SqliteDatabase {
 				} finally {
 					this.wrappedUse?.release();
 					this.fileLock?.release();
+					this.openFile?.release();
 					await releaseOpenLock(this.openLock);
 					this.closed?.();
 				}
