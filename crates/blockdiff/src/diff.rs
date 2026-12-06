@@ -303,6 +303,46 @@ pub fn diff_ranges(
 	Ok(out)
 }
 
+/// The regions of `[0, target_size)` that a diff built from these extent maps leaves out without either file mapping
+/// them: both files report a hole there (or the base ends before it) and no emitted range covers it. A restore keeps
+/// the base's bytes there, zero-extended past the base's end, so such a region is right only if it reads as zeros in
+/// both files. Sorted, disjoint, half-open `(start, end)` pairs.
+pub fn unmapped_skipped_regions(
+	target_extents: &[Extent],
+	base_extents: Option<&[Extent]>,
+	base_size: u64,
+	target_size: u64,
+	ranges: &[DiffRange],
+) -> Vec<(u64, u64)> {
+	let mut covered: Vec<(u64, u64)> =
+		target_extents
+			.iter()
+			.map(|e| (e.logical_offset, e.logical_offset.saturating_add(e.length)))
+			.chain(
+				base_extents.unwrap_or(&[]).iter().filter(|e| e.logical_offset < base_size).map(|e| {
+					(e.logical_offset, e.logical_offset.saturating_add(e.length).min(base_size))
+				}),
+			)
+			.chain(ranges.iter().map(|r| (r.logical_offset, r.logical_offset + r.length)))
+			.collect();
+	covered.sort_unstable();
+	let mut regions = Vec::new();
+	let mut pos = 0u64;
+	for (start, end) in covered {
+		if start >= target_size {
+			break;
+		}
+		if start > pos {
+			regions.push((pos, start));
+		}
+		pos = pos.max(end);
+	}
+	if pos < target_size {
+		regions.push((pos, target_size));
+	}
+	regions
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -407,6 +447,39 @@ mod tests {
 			}
 		}
 		assert!(cases > 50_000, "{cases}");
+	}
+
+	#[test]
+	fn regions_neither_file_maps_and_no_range_covers_are_the_ones_left_to_check() {
+		let extent = |logical: u64, length: u64| Extent {
+			logical_offset: logical * BLOCK_SIZE,
+			physical_offset: 1000 * BLOCK_SIZE + logical * BLOCK_SIZE,
+			length: length * BLOCK_SIZE,
+			shared: true,
+		};
+		// Target maps blocks 0-1 and 6; base maps 0-1 and 4 and ends after block 7; block 4 is emitted.
+		let target = [extent(0, 2), extent(6, 1)];
+		let base = [extent(0, 2), extent(4, 1)];
+		let ranges = diff_ranges(&target, Some(&base), 10 * BLOCK_SIZE, 8 * BLOCK_SIZE).unwrap();
+		assert_eq!(
+			ranges,
+			vec![
+				DiffRange { logical_offset: 4 * BLOCK_SIZE, length: BLOCK_SIZE },
+				DiffRange { logical_offset: 6 * BLOCK_SIZE, length: BLOCK_SIZE },
+			]
+		);
+		assert_eq!(
+			unmapped_skipped_regions(&target, Some(&base), 8 * BLOCK_SIZE, 10 * BLOCK_SIZE, &ranges),
+			vec![
+				(2 * BLOCK_SIZE, 4 * BLOCK_SIZE),
+				(5 * BLOCK_SIZE, 6 * BLOCK_SIZE),
+				(7 * BLOCK_SIZE, 10 * BLOCK_SIZE)
+			]
+		);
+		assert_eq!(
+			unmapped_skipped_regions(&target, None, 0, 7 * BLOCK_SIZE, &[]),
+			vec![(2 * BLOCK_SIZE, 6 * BLOCK_SIZE)]
+		);
 	}
 
 	#[test]

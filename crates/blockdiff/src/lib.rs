@@ -14,7 +14,7 @@ pub mod view;
 use std::fs::File;
 use std::path::Path;
 
-pub use diff::{BlockMapRun, Extent, diff_ranges, extents_from_runs};
+pub use diff::{BlockMapRun, Extent, diff_ranges, extents_from_runs, unmapped_skipped_regions};
 pub use error::BlockdiffError;
 pub use format::{
 	BDiffHeader, BLOCK_SIZE, DiffRange, HEADER_FIXED_LEN, HeaderPrefix, MAGIC, MAX_RANGE_COUNT,

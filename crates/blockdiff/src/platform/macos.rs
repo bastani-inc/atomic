@@ -18,7 +18,7 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::CreateResult;
 use crate::atomic_file::{TempOutput, file_permission_mode, parent_dir_of, sync_file_all};
-use crate::diff::{BlockMapRun, Extent, diff_ranges, extents_from_runs};
+use crate::diff::{BlockMapRun, Extent, diff_ranges, extents_from_runs, unmapped_skipped_regions};
 use crate::error::BlockdiffError;
 use crate::format::{BDiffHeader, BLOCK_SIZE, DiffRange, serialize_header};
 use crate::platform::{
@@ -359,10 +359,17 @@ fn create_diff_metadata_with_cache(
 
 	let target_extents = read_extents(target, target_path, target_size)?;
 
-	let (base_size, base_extents, shared_extents_found) = if let Some(bp) = base_path {
-		let base = File::open(bp).map_err(|err| {
-			BlockdiffError::io(format!("Failed to open base file '{}'", bp.display()), err)
-		})?;
+	let base = match base_path {
+		Some(bp) => Some((
+			File::open(bp).map_err(|err| {
+				BlockdiffError::io(format!("Failed to open base file '{}'", bp.display()), err)
+			})?,
+			bp,
+		)),
+		None => None,
+	};
+	let (base_size, base_extents, shared_extents_found) = if let Some((base, bp)) = &base {
+		let bp: &Path = bp;
 		let base_meta = base.metadata().map_err(|err| {
 			BlockdiffError::io(format!("Failed to stat base file '{}'", bp.display()), err)
 		})?;
@@ -377,7 +384,7 @@ fn create_diff_metadata_with_cache(
 		if b_size > i64::MAX as u64 {
 			return Err(BlockdiffError::invalid_input("base file size exceeds i64::MAX"));
 		}
-		let b_exts = read_extents(&base, bp, b_size)?;
+		let b_exts = read_extents(base, bp, b_size)?;
 		let any_shared = shares_a_block(&target_extents, &b_exts, target_size.min(b_size));
 		let both_all_holes = target_extents.is_empty() && b_exts.is_empty();
 		if require_shared_with_base && !any_shared && !both_all_holes && target_size > 0 && b_size > 0
@@ -392,14 +399,19 @@ fn create_diff_metadata_with_cache(
 	};
 
 	let ranges = diff_ranges(&target_extents, base_extents.as_deref(), target_size, base_size)?;
-	check_skipped_holes_read_zero(
-		target,
-		target_path,
+	let skipped = unmapped_skipped_regions(
 		&target_extents,
 		base_extents.as_deref(),
 		base_size,
 		target_size,
 		&ranges,
+	);
+	check_skipped_holes_read_zero(
+		target,
+		target_path,
+		base.as_ref().map(|(file, path)| (file, *path)),
+		&skipped,
+		base_size,
 	)?;
 
 	let header = BDiffHeader::new(target_size, base_size, ranges);
@@ -472,62 +484,44 @@ fn shares_a_block(target: &[Extent], base: &[Extent], limit: u64) -> bool {
 	false
 }
 
-/// Reads the target where both files reported a hole and no range was emitted, and refuses the metadata path when any
-/// byte there isn't zero: APFS has reported freshly written data as a hole before (`SEEK_DATA`, GNU coreutils bug
-/// 61386), and reading a hole costs no disk read.
+/// Reads every region the diff leaves out without either file mapping it (see `unmapped_skipped_regions`) in both
+/// files, and refuses the metadata path when any byte there isn't zero: a restore keeps the base's bytes there, so a
+/// hole either file misreports would otherwise go unnoticed. APFS has reported freshly written data as a hole before
+/// (`SEEK_DATA`, GNU coreutils bug 61386), and reading a real hole costs no disk read.
 fn check_skipped_holes_read_zero(
 	target: &File,
 	target_path: &Path,
-	target_extents: &[Extent],
-	base_extents: Option<&[Extent]>,
+	base: Option<(&File, &Path)>,
+	regions: &[(u64, u64)],
 	base_size: u64,
-	target_size: u64,
-	ranges: &[DiffRange],
 ) -> Result<(), BlockdiffError> {
-	let mut covered: Vec<(u64, u64)> = target_extents
-		.iter()
-		.map(|e| (e.logical_offset, e.logical_offset + e.length))
-		.chain(
-			base_extents
-				.unwrap_or(&[])
-				.iter()
-				.filter(|e| e.logical_offset < base_size)
-				.map(|e| (e.logical_offset, (e.logical_offset + e.length).min(base_size))),
-		)
-		.chain(ranges.iter().map(|r| (r.logical_offset, r.logical_offset + r.length)))
-		.collect();
-	covered.sort_unstable();
 	let mut buf = vec![0u8; COPY_CHUNK];
-	let mut check = |start: u64, end: u64| -> Result<(), BlockdiffError> {
-		let mut offset = start;
-		while offset < end {
-			let want = (end - offset).min(COPY_CHUNK as u64) as usize;
-			target.read_exact_at(&mut buf[..want], offset).map_err(|err| {
-				BlockdiffError::io(format!("Failed to read target '{}'", target_path.display()), err)
-			})?;
-			if buf[..want].iter().any(|&byte| byte != 0) {
-				return Err(BlockdiffError::UnsafeFileState {
-					offset,
-					flag: "HOLE_WITH_DATA",
-					message: "APFS reported a hole where the file holds data",
-				});
+	let mut require_zeros =
+		|file: &File, path: &Path, start: u64, end: u64| -> Result<(), BlockdiffError> {
+			let mut offset = start;
+			while offset < end {
+				let want = (end - offset).min(COPY_CHUNK as u64) as usize;
+				file.read_exact_at(&mut buf[..want], offset).map_err(|err| {
+					BlockdiffError::io(format!("Failed to read '{}'", path.display()), err)
+				})?;
+				if buf[..want].iter().any(|&byte| byte != 0) {
+					return Err(BlockdiffError::UnsafeFileState {
+						offset,
+						flag: "HOLE_WITH_DATA",
+						message: "a region reported as a hole holds data",
+					});
+				}
+				offset += want as u64;
 			}
-			offset += want as u64;
+			Ok(())
+		};
+	for &(start, end) in regions {
+		require_zeros(target, target_path, start, end)?;
+		if let Some((base_file, base_path)) = base
+			&& start < base_size
+		{
+			require_zeros(base_file, base_path, start, end.min(base_size))?;
 		}
-		Ok(())
-	};
-	let mut pos = 0u64;
-	for (start, end) in covered {
-		if start >= target_size {
-			break;
-		}
-		if start > pos {
-			check(pos, start)?;
-		}
-		pos = pos.max(end);
-	}
-	if pos < target_size {
-		check(pos, target_size)?;
 	}
 	Ok(())
 }
@@ -752,6 +746,46 @@ mod tests {
 				);
 			}
 		}
+	}
+
+	#[test]
+	fn a_region_both_maps_call_a_hole_must_read_as_zeros_in_both_files() {
+		let dir = TempDir::new("holes");
+		let target = dir.0.join("target.img");
+		let base = dir.0.join("base.img");
+		fs::write(&target, vec![0u8; 4 * BLOCK_SIZE as usize]).unwrap();
+		let mut base_bytes = vec![0u8; 4 * BLOCK_SIZE as usize];
+		base_bytes[2 * BLOCK_SIZE as usize + 7] = 1;
+		fs::write(&base, &base_bytes).unwrap();
+		let (target_file, base_file) = (File::open(&target).unwrap(), File::open(&base).unwrap());
+		// Synthetic maps: both files claim blocks 2-3 are holes; the base's block 2 really holds a 1.
+		let mapped =
+			[Extent { logical_offset: 0, physical_offset: 0, length: 2 * BLOCK_SIZE, shared: true }];
+		let skipped =
+			unmapped_skipped_regions(&mapped, Some(&mapped), 4 * BLOCK_SIZE, 4 * BLOCK_SIZE, &[]);
+		assert_eq!(skipped, vec![(2 * BLOCK_SIZE, 4 * BLOCK_SIZE)]);
+		let err = check_skipped_holes_read_zero(
+			&target_file,
+			&target,
+			Some((&base_file, &base)),
+			&skipped,
+			4 * BLOCK_SIZE,
+		)
+		.unwrap_err();
+		assert!(
+			matches!(err, BlockdiffError::UnsafeFileState { flag: "HOLE_WITH_DATA", offset, .. } if offset == 2 * BLOCK_SIZE),
+			"{err:?}"
+		);
+		// Past the base's end only the target is read.
+		check_skipped_holes_read_zero(
+			&target_file,
+			&target,
+			Some((&base_file, &base)),
+			&skipped,
+			2 * BLOCK_SIZE,
+		)
+		.unwrap();
+		check_skipped_holes_read_zero(&target_file, &target, None, &skipped, 0).unwrap();
 	}
 
 	#[test]
