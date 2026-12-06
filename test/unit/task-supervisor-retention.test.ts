@@ -400,6 +400,23 @@ test("a task's kept activity is what the size limits keep, with each report seri
 			"and keeps as many as fit",
 		);
 		assert.equal(h.store.activityOmitted(id), true);
+		// What a caller gets back cannot change: the store counts each entry's size once.
+		assert.throws(() => {
+			(kept[0] as { report: unknown }).report = {
+				reportId: "changed",
+				change: { kind: "action", text: "x".repeat(4_000) },
+			};
+		}, TypeError);
+		assert.throws(() => {
+			(kept[0]!.report.change as { text: string }).text = "x".repeat(4_000);
+		}, TypeError);
+		value(
+			runner.context.reportActivity({ reportId: "after", change: { kind: "action", tool: "bash", text: "after" } }),
+		);
+		h.store.drain();
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		const after = h.store.recentActivity(id);
+		assert.ok(Buffer.byteLength(JSON.stringify(after)) <= TASK_ACTIVITY_BYTES, "the limit still holds");
 		const reported = texts.reduce((sum, text) => sum + text.length, 0);
 		assert.ok(
 			serialized < 3 * reported,

@@ -52,6 +52,15 @@ function isBackground(observation: TaskRecord["observation"] | undefined): boole
  * only this session's own tasks (its shells, and the subagents it launched), and `ownerTasks` all of the owner's.
  * A view subscription owns neither the owner nor its executions.
  */
+/** `value` with every object and array in it frozen. */
+function deepFreeze<T>(value: T): T {
+	if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
+		for (const child of Object.values(value)) deepFreeze(child);
+		Object.freeze(value);
+	}
+	return value;
+}
+
 export class OwnerTaskStore {
 	private subscription?: TaskSubscription;
 	private listeners = new Set<() => void>();
@@ -348,9 +357,11 @@ export class OwnerTaskStore {
 		this.activityCursors.set(id, sequence);
 		const entries = this.activity.get(id) ?? [];
 		const bytes = this.activityBytes.get(id) ?? { sizes: [], total: 0 };
-		const entry = { cursor: event.cursor, report: event.payload.activity };
-		entries.push(entry);
-		const size = Buffer.byteLength(JSON.stringify(entry));
+		// Kept as a frozen copy of what was measured: the list is never serialized again, so a caller of `recentActivity`
+		// must not be able to change an entry's size behind the count.
+		const json = JSON.stringify({ cursor: event.cursor, report: event.payload.activity });
+		entries.push(deepFreeze(JSON.parse(json) as TaskActivity));
+		const size = Buffer.byteLength(json);
 		bytes.sizes.push(size);
 		bytes.total += size;
 		// The kept list's size as JSON, counted from its entries' sizes: brackets and the commas between entries. Each
