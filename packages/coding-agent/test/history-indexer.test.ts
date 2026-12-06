@@ -655,21 +655,31 @@ describe("the history search indexer", () => {
 	it(
 		"indexes a session far behind in turns while other sessions save, without the catch-up",
 		async () => {
-			const next = random(59);
-			await store.create(header("far", BASE), randomSession(next, "far", 6_000, BASE));
-			await store.create(header("near", BASE), randomSession(next, "near", 10, BASE));
+			// Short entries, so the test measures turns rather than how fast a slow runner renders long output.
+			const short = (id: string, count: number, from: number): SessionEntry[] =>
+				Array.from({ length: count }, (_, index) => ({
+					type: "message",
+					id: `${id}-${from + index}`,
+					parentId: null,
+					timestamp: new Date(BASE + (from + index) * 1000).toISOString(),
+					message: {
+						role: "user",
+						content: `${id} entry ${from + index}`,
+						timestamp: BASE + (from + index) * 1000,
+					},
+				}));
+			await store.create(header("far", BASE), short("far", 6_000, 1));
+			await store.create(header("near", BASE), short("near", 10, 1));
 			// Only what this process saves: no catch-up of older sessions runs.
 			const indexing = startHistoryIndexing(store)!;
 			try {
-				await store.append("far", randomSession(next, "far-6000", 1, BASE + 6_000_000), { expectSeq: 6_000 });
+				await store.append("far", short("far", 1, 6_001), { expectSeq: 6_000 });
 				let near = 10;
 				const started = performance.now();
 				let nearCurrent = 0;
 				while ((await coverageOf(store, "far"))!.indexedSeq < 6_001) {
 					assert.ok(performance.now() - started < FAR_BEHIND_WAIT_MS, "the session far behind was indexed");
-					await store.append("near", randomSession(next, `near-${near}`, 1, BASE + near * 1000), {
-						expectSeq: near,
-					});
+					await store.append("near", short("near", 1, near + 1), { expectSeq: near });
 					near++;
 					await sleep(50);
 					if ((await coverageOf(store, "near"))!.indexedSeq >= near - 1) nearCurrent++;
