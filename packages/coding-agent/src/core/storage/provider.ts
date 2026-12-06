@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Jiti, JitiResolveOptions } from "jiti";
 import { createSessionCwdMatcherAsync } from "../../utils/canonical-path.ts";
 import { pathExists } from "../../utils/path-exists.ts";
-import { noteAtomicCredentialVariable } from "../shell-environment-policy.ts";
+import { noteAtomicCredentialVariable } from "../atomic-credential-variables.ts";
 import { abortSnapshotCollectionsOn, runningSnapshotCollectionsOn } from "../worktree-snapshot/blob-store.ts";
 import type { SqliteDatabase, SqliteValue } from "./database.js";
 import {

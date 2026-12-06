@@ -4,12 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.js";
+import { noteAtomicCredentialVariable } from "../src/core/atomic-credential-variables.ts";
 import { InMemoryAuthStorageBackend } from "../src/core/auth-storage.ts";
-import {
-	applyShellEnvironmentPolicy,
-	noteAtomicCredentialVariable,
-	withoutAtomicCredentials,
-} from "../src/core/shell-environment-policy.ts";
+import { applyShellEnvironmentPolicy, withoutAtomicCredentials } from "../src/core/shell-environment-policy.ts";
 import { adapterOpenContext } from "../src/core/storage/provider.ts";
 import { createMcpExtension } from "../src/extensions/mcp/index.ts";
 import { McpOAuthCredentialStore } from "../src/extensions/mcp/oauth.ts";

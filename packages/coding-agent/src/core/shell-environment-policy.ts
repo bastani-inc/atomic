@@ -7,6 +7,7 @@
  * Intercom broker, its storage, and workload identity it signs in to a provider with).
  */
 
+import { isAtomicCredentialVariable, noteAtomicCredentialVariable } from "./atomic-credential-variables.ts";
 import { getConfigValueEnvVarNames, isLegacyEnvVarNameConfigValue } from "./resolve-config-value.ts";
 
 /** Where the variables a command gets start from: everything, the platform's core variables, or nothing. */
@@ -72,53 +73,12 @@ const WINDOWS_CORE_VARIABLES = [
 const DEFAULT_EXCLUDES = ["*KEY*", "*SECRET*", "*TOKEN*"];
 
 /**
- * Credentials Atomic keeps in its own environment for itself. A command never gets them, whatever the policy or the
- * model's `env` says.
- */
-export const ATOMIC_CREDENTIAL_VARIABLES: readonly string[] = [
-	// The interactive engine's startup values, scrubbed from Atomic's own environment as well.
-	"ATOMIC_INTERACTIVE_ENGINE_API_KEY",
-	"ATOMIC_INTERACTIVE_ENGINE_CHILD",
-	"ATOMIC_INTERACTIVE_ENGINE_HOST_PID",
-	"ATOMIC_INTERACTIVE_ENGINE_GUARD_FILE",
-	// The token an Intercom broker announces itself with.
-	"ATOMIC_INTERCOM_BROKER_ANNOUNCE_TOKEN",
-	// Session and snapshot storage credentials.
-	"ATOMIC_TEAM_TOKEN",
-	"ATOMIC_TEAM_TOKEN_FILE",
-	"ATOMIC_SNAPSHOTS_ENCRYPTION_KEY",
-	"ATOMIC_SNAPSHOTS_CREDENTIAL_FILE",
-	// Workload identity Atomic exchanges for an Anthropic access token.
-	"ANTHROPIC_FEDERATION_RULE_ID",
-	"ANTHROPIC_IDENTITY_TOKEN_FILE",
-	"ANTHROPIC_SERVICE_ACCOUNT_ID",
-];
-
-/**
- * Variables Atomic is configured to read its own credentials from, noted when the configuration is loaded: a storage
- * selection's `secrets` with `{ "env": NAME }`, and an MCP server's `oauth.clientSecret`. Ambient credentials that the
- * user's own tools read as well (`OPENAI_API_KEY`, `AWS_WEB_IDENTITY_TOKEN_FILE`) are left to the policy.
- */
-const configuredCredentialVariables = new Set<string>();
-
-/** Note that Atomic read a credential of its own from the variable `name`, so commands never get it. */
-export function noteAtomicCredentialVariable(name: string): void {
-	configuredCredentialVariables.add(name.toUpperCase());
-}
-
-/**
  * Note every variable a credential setting reads (`${NAME}`, `$NAME`, or a legacy bare `NAME`), as Atomic loads the
  * setting, so shell commands never get it.
  */
 export function noteConfiguredCredential(value: string): void {
 	for (const name of getConfigValueEnvVarNames(value)) noteAtomicCredentialVariable(name);
 	if (isLegacyEnvVarNameConfigValue(value)) noteAtomicCredentialVariable(value);
-}
-
-/** Whether `name` is one of Atomic's own credentials. Names compare ignoring case, as Windows compares them. */
-export function isAtomicCredentialVariable(name: string): boolean {
-	const upper = name.toUpperCase();
-	return ATOMIC_CREDENTIAL_VARIABLES.includes(upper) || configuredCredentialVariables.has(upper);
 }
 
 /** A `*` and `?` pattern as a test of a whole name, ignoring case. */
