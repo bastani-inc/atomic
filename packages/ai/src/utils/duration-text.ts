@@ -15,7 +15,8 @@ const ROUND: Record<DurationRounding, (value: number) => number> = {
 
 /**
  * A duration as people read it in a sentence: one unit in words ("5 minutes", "1 second"), or the two largest units
- * in short form when the smaller one is not zero ("5d 10h", "1m 30s"). Under a second it counts milliseconds.
+ * in short form when the smaller one is not zero ("5d 10h", "1m 30s"). Under a second it counts milliseconds, and under
+ * ten seconds it keeps tenths ("2.5 seconds").
  *
  * `rounding` applies to the smallest unit shown. A wait rounds up, so a retry at the stated time is not early; a
  * configured limit rounds down, so a wait longer than its limit never reads as equal to it.
@@ -29,6 +30,11 @@ export function formatDurationText(ms: number, rounding: DurationRounding = "nea
 		if (millis === 0) return "0 seconds";
 		if (millis < 1_000) return countOf(millis, "millisecond");
 		total = 1_000;
+	}
+	if (total < 10_000) {
+		const tenths = round(total / 100);
+		if (tenths < 100) return tenths % 10 === 0 ? countOf(tenths / 10, "second") : `${(tenths / 10).toFixed(1)} seconds`;
+		total = 10_000;
 	}
 	const largest = UNITS.findIndex((unit) => total >= unit.ms);
 	const step = UNITS[Math.min(largest + 1, UNITS.length - 1)].ms;

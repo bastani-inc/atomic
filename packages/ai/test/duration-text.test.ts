@@ -29,7 +29,10 @@ describe("formatDurationText", () => {
 	it("rounds at the smallest unit shown, carrying into the next unit", () => {
 		expect(formatDurationText(59_499)).toBe("59 seconds");
 		expect(formatDurationText(59_500)).toBe("1 minute");
-		expect(formatDurationText(1_500)).toBe("2 seconds");
+		expect(formatDurationText(1_500)).toBe("1.5 seconds");
+		expect(formatDurationText(2_500)).toBe("2.5 seconds");
+		expect(formatDurationText(9_960)).toBe("10 seconds");
+		expect(formatDurationText(10_400)).toBe("10 seconds");
 		expect(formatDurationText(86_399_000)).toBe("1 day");
 		expect(formatDurationText(3_629_000)).toBe("1 hour");
 		expect(formatDurationText(3_631_000)).toBe("1h 1m");
