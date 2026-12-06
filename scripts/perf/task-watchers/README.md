@@ -9,6 +9,7 @@ to check a change to how task watchers wake and drain: the native `watchOwnerTas
 
 - Use a checkout of this repository on Linux or macOS, with Bun 1.4.5 or later on your `PATH`.
 - Build it with `npm run build`, which also builds the native module the benchmark loads.
+- To compare with another build, such as `main`, have a second checkout of that build, built with `npm run build` too.
 
 ## Run the benchmark
 
@@ -18,10 +19,18 @@ to check a change to how task watchers wake and drain: the native `watchOwnerTas
    bun run scripts/perf/task-watchers/benchmark.ts --watchers 10,100,400 --seconds 5 --events-per-second 2000
    ```
 
-2. To compare two builds, run the same command in a checkout of the other build, and compare the rows with the same
-   number of idle sessions.
+2. To measure the other build, copy the benchmark into its checkout, where it loads that checkout's code and native
+   module (OTHER_CHECKOUT is that checkout's root):
 
-Confirm that the run prints a `busy session alone` line, then a table with one row for each `--watchers` count.
+   ```sh
+   mkdir -p OTHER_CHECKOUT/scripts/perf/task-watchers
+   cp scripts/perf/task-watchers/benchmark.ts OTHER_CHECKOUT/scripts/perf/task-watchers/
+   ```
+
+3. From OTHER_CHECKOUT, run the command of step 1, and compare the rows with the same number of idle sessions.
+
+Confirm that each run prints a `busy session alone` line, then a table with one row for each `--watchers` count. A build
+without `ownerTasksChanged`, such as `main` before this benchmark, reports `checks/s` as 0.
 
 | Option | Default | What it sets |
 | --- | ---: | --- |
