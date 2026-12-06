@@ -579,10 +579,13 @@ export function formatTaskCompletion(
 		lines.push("Exit status: unknown (ended without an exit code)");
 	if (result.kind === "cancelled")
 		lines.push(
-			// A shell's stop on request names no one: kill stops it for the agent as well as for the user.
+			// A shell's stop on request names no one: kill stops it for the agent as well as for the user. A reload's stop
+			// names the reload, not the internal cause it settled with.
 			kind === "command" && result.cause === "user"
 				? "Stop reason: stop requested"
-				: `Stop reason: ${waitingOn ? "released" : result.cause}${stopReason === undefined ? "" : ` (${stopReason})`}`,
+				: result.reload === true && result.cause === "owner-close"
+					? "Stop reason: session reloaded"
+					: `Stop reason: ${waitingOn ? "released" : result.cause}${stopReason === undefined ? "" : ` (${stopReason})`}`,
 		);
 	if (output?.trim()) {
 		const excerpt = completionExcerpt(output, "head", kind === "command" ? omissions : undefined);

@@ -14,6 +14,8 @@ export type Failure<Code extends string> = { code: Code; message: string };
 export type OwnerError = Failure<"ScopeMismatch" | "EnvironmentClosing">;
 export type StartError =
 	| "OwnerClosing"
+	/** The owning session reloaded before the launch started its command: launch it again once the reload is done. */
+	| "SessionReloading"
 	| "UnknownAgent"
 	| "InvalidCwd"
 	| "DepthExceeded"

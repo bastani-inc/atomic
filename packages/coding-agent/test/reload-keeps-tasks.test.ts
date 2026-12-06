@@ -169,7 +169,11 @@ test("nothing launches in the owner while the session reloads, not even a subage
 				);
 		},
 	});
-	assert.match(String(refused), /Task owner is closed/);
+	assert.match(
+		String(refused),
+		/SessionReloading: the session is reloading; launch this again once the reload is done/,
+	);
+	assert.equal((refused as { code?: string }).code, "SessionReloading");
 	assert.equal(session.getAgentTaskHost().taskRecords().length, 0, "the refused launch left no task");
 	const id = await startBackground(session);
 	await finish(session, id);
@@ -315,5 +319,6 @@ test("the notice of a command /reload stopped before it started says it never ra
 		{ kind: "command", title: "npm test" },
 	);
 	assert.match(text, /^Background shell stopped \(session reloaded\): npm test/);
+	assert.match(text, /^Stop reason: session reloaded$/m);
 	assert.match(text, /\/reload stopped this command while it waited for a shell-command slot, so it never ran\./);
 });
