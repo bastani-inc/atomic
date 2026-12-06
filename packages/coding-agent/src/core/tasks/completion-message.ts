@@ -48,8 +48,9 @@ export async function commandOutputExcerpt(
 /**
  * The end of the output a background command wrote before a restart interrupted it, read from the output file its
  * process left behind on this host; undefined when there is none, as when it never started or its file was cleaned up.
- * The temporary directory is shared: only a regular file of this user, opened without following a link, is read, so a
- * link or a pipe put in its place is never followed or waited on.
+ * The temporary directory is shared: only a regular file this user owns, opened without following a link, is read, so
+ * a link, a pipe or another user's file put in its place is never followed, waited on or shown. Where file owners cannot
+ * be read, as on Windows, no output is shown.
  */
 export async function interruptedCommandOutput(
 	envelope: TaskCompletionEnvelope,
@@ -65,7 +66,7 @@ export async function interruptedCommandOutput(
 		const path = join(directory, name);
 		const listed = await lstat(path);
 		const owner = process.getuid?.();
-		if (!listed.isFile() || (owner !== undefined && listed.uid !== owner)) return undefined;
+		if (owner === undefined || !listed.isFile() || listed.uid !== owner) return undefined;
 		const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
 		try {
 			const opened = await file.stat();

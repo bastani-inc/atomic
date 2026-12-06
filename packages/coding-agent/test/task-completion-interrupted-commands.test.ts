@@ -221,7 +221,9 @@ test(
 		await vi.waitFor(() => assert.equal(interruptedNotices(reopened).length, 1), { timeout: 10_000 });
 		const [notice] = interruptedNotices(reopened);
 		assert.match(notice!, /interrupted by a restart/);
-		assert.match(notice!, /second line/, "it shows what the command wrote before the restart");
+		// Where file owners cannot be read, as on Windows, the output file is not trusted and no output is shown.
+		if (process.platform === "win32") assert.doesNotMatch(notice!, /second line/);
+		else assert.match(notice!, /second line/, "it shows what the command wrote before the restart");
 		assert.deepEqual(pendingTaskCompletionIntents(reopened), []);
 
 		const again = await reopen(root, sessionDir, ready.file);
@@ -254,7 +256,7 @@ describe("the output shown with a command a restart interrupted (#7111)", () => 
 		cleanups.push(() => rmSync(path, { force: true }));
 	}
 
-	test("is the end of the file the command's process wrote", async () => {
+	test.skipIf(process.platform === "win32")("is the end of the file the command's process wrote", async () => {
 		const pid = 2_000_000_000 + Math.floor(Math.random() * 100_000_000);
 		outputFile(pid, "task-1-0-7", (path) => writeFileSync(path, "building\nalmost done\n"));
 		const output = await interruptedCommandOutput(interrupted(pid, "task-1-0-7"));
