@@ -6,18 +6,22 @@ For full configuration guides, see [MCP servers](https://docs.bastani.ai/mcp-ser
 
 ## Quick start
 
-Add a stdio or HTTP server, verify it connects, and start Atomic:
+Add a server, verify it connects, and start Atomic. The following commands add the reference filesystem server, a stdio server that needs only Node.js (`npx`):
 
 ```bash
 atomic mcp add filesystem -- npx -y @modelcontextprotocol/server-filesystem .
-atomic mcp add docs --url https://example.com/mcp
-atomic mcp add github --url https://api.githubcopilot.com/mcp/ \
-  --bearer-token-env-var GITHUB_TOKEN
 atomic mcp list
 atomic
 ```
 
-Confirm that `atomic mcp list` exits with status `0` and lists your servers as connected (it exits `1` if any entry is invalid or fails to connect).
+Confirm that `atomic mcp list` exits with status `0` and lists `filesystem` as connected (it exits `1` if any entry is invalid or fails to connect).
+
+To add a streamable HTTP server, pass its URL with `--url`. For a server that takes a bearer token, name the environment variable that holds the token, and Atomic sends `Authorization: Bearer` with its value. For example, set `GITHUB_TOKEN` to a GitHub token, then add GitHub's MCP server:
+
+```bash
+atomic mcp add github --url https://api.githubcopilot.com/mcp/ \
+  --bearer-token-env-var GITHUB_TOKEN
+```
 
 Commands write `~/.atomic/agent/mcp.json` by default. Add `--local` (`-l`) to use `.atomic/mcp.json` in the current project. Atomic reads project servers only after you grant [project trust](https://docs.bastani.ai/security). A project entry defining `command`, `url`, or `type` replaces a global entry of the same name. A project entry without `command`, `url`, or `type` overrides only `enabled`, `exposure`, and `toolExposure` while inheriting your global server's connection and credentials.
 
