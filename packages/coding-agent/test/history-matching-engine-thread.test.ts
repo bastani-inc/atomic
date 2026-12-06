@@ -1,0 +1,123 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { Worker } from "node:worker_threads";
+import { describe, it, vi } from "vitest";
+import type { SessionEntry } from "../src/core/session-manager-types.js";
+import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.js";
+import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.js";
+import { SESSION_FORMAT_VERSION, type SessionStore } from "../src/core/storage/session/types.js";
+import { createHistoryRouter } from "../src/core/tools/history-protocol.js";
+import { loadNativeSearchBinding } from "../src/core/tools/search-native.js";
+
+// Which thread matches a history search's batches (#7111): a pattern that matches fast stays on the engine thread, as a
+// worker would only add a round trip; one whose batch is slow there goes to a pattern worker from its next batch on.
+// This file runs on its own so the engine thread's matching share starts unspent.
+
+const PROJECT = resolve("/projects/matching-on-thread");
+const BASE = Date.parse("2026-11-01T00:00:00.000Z");
+
+function message(seq: number, text: string): SessionEntry {
+	return {
+		type: "message",
+		id: `e${seq}`,
+		parentId: null,
+		timestamp: new Date(BASE + seq * 1000).toISOString(),
+		message: { role: "user", content: text, timestamp: BASE + seq * 1000 },
+	} as SessionEntry;
+}
+
+/** A store whose sessions have no search index, so every search matches every entry it reaches. */
+function withoutSearchIndex(store: SessionStore): SessionStore {
+	return new Proxy(store, {
+		get(target, key) {
+			if (key === "searchIndex") return undefined;
+			const value = Reflect.get(target, key, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+}
+
+/** Runs `run` with a search of session `id`, whose entries `entries` gives, and counts where its batches matched. */
+async function withSession(
+	entries: readonly SessionEntry[],
+	run: (
+		search: (pattern: string) => Promise<string>,
+		counts: () => { onEngineThread: number; onWorker: number },
+	) => Promise<void>,
+) {
+	const dir = mkdtempSync(join(tmpdir(), "atomic-history-on-thread-"));
+	const raw = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
+	const store = await SqlSessionStore.open(raw);
+	const binding = loadNativeSearchBinding();
+	assert.ok(binding?.search, "the native search engine loads");
+	const onEngineThread = vi.spyOn(binding, "search");
+	const sent = vi.spyOn(Worker.prototype, "postMessage");
+	try {
+		await store.create(
+			{ id: "s", version: SESSION_FORMAT_VERSION, createdAt: new Date(BASE).toISOString(), cwd: PROJECT },
+			[...entries],
+		);
+		const router = createHistoryRouter({
+			cwd: PROJECT,
+			sessionStore: () => withoutSearchIndex(store),
+			budget: { timeMs: 120_000 },
+		});
+		const search = async (pattern: string) =>
+			(await router.search!("history://sessions/s", {
+				pattern,
+				ignoreCase: false,
+				literal: false,
+				contextBefore: 0,
+				contextAfter: 0,
+			})) ?? "";
+		await run(search, () => ({
+			onEngineThread: onEngineThread.mock.calls.length,
+			onWorker: sent.mock.calls.filter(
+				([request]) => (request as { op?: string } | undefined)?.op === "native-lines",
+			).length,
+		}));
+	} finally {
+		onEngineThread.mockRestore();
+		sent.mockRestore();
+		await store.close();
+		await raw.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+describe("the thread that matches a history search's batches (#7111)", () => {
+	it("matches a fast pattern's batches on the engine thread, with no worker", async () => {
+		// 40 entries of about 4 KB of ASCII: several 64 KB batches, each matched in well under half a millisecond.
+		const entries = Array.from({ length: 40 }, (_, index) =>
+			message(
+				index + 1,
+				`${index + 1 === 30 ? "dolor 98765 found\n" : ""}${"lorem ipsum dolor 12345 sit amet\n".repeat(120)}`,
+			),
+		);
+		await withSession(entries, async (search, counts) => {
+			// The pattern is built once, by a first search; the window of the engine thread's share then starts over.
+			await search("dolor 98765");
+			await new Promise((resolve) => setTimeout(resolve, 1_100));
+			const before = counts();
+			assert.equal(await search("dolor 98765"), "history://sessions/s:30: dolor 98765 found");
+			const after = counts();
+			assert.ok(after.onEngineThread - before.onEngineThread >= 2, "the search matched more than one batch");
+			assert.equal(after.onWorker - before.onWorker, 0, "no batch went to a worker");
+		});
+	}, 60_000);
+
+	it("sends a slow pattern's batches to a worker from the one after its first", async () => {
+		// 60 entries of 2,000 lines of text that is not all ASCII: the word boundary keeps each batch slow.
+		const entries = Array.from({ length: 60 }, (_, index) =>
+			message(index + 1, `${index + 1 === 50 ? "code 1234567q\n" : ""}${"lörem ipsum dolor 12345\n".repeat(2_000)}`),
+		);
+		await withSession(entries, async (search, counts) => {
+			assert.equal(await search("\\w+\\b \\d{7}q"), "history://sessions/s:50: code 1234567q");
+			const { onEngineThread, onWorker } = counts();
+			assert.equal(onEngineThread, 1, "only the first batch matched on the engine thread");
+			assert.ok(onWorker > 0, "the other batches went to a worker");
+		});
+	}, 120_000);
+});
