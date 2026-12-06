@@ -1,3 +1,5 @@
+import type { SessionManager } from "../session-manager.ts";
+import type { SessionStore } from "../storage/session/types.js";
 import type { SupervisedCommandOwner } from "../tools/bash-pty-native.js";
 import type { AgentTaskHost } from "./agent-adapter.js";
 import type { TaskId, YieldReason } from "./contracts.js";
@@ -18,10 +20,24 @@ export interface ChildTaskHeartbeatRoute {
 	deliver(message: TaskHeartbeatMessage): Promise<void>;
 }
 
+/** The session of a child that launched shell tasks: it keeps the records of their notices (#7111). */
+export type ChildNoticeSession = Pick<
+	SessionManager,
+	| "appendCustomEntries"
+	| "hasTaskCompletionIntent"
+	| "hasTaskCompletionNotice"
+	| "getAdmissionKeys"
+	| "getEntries"
+	| "getSessionRecoveryState"
+	| "getSessionStore"
+>;
+
 /** Live delivery into the child that launched a shell task, while that child still runs. */
 export interface ChildTaskCompletionRoute {
 	isOpen(): boolean;
 	deliver(message: TaskCompletionMessage): Promise<void>;
+	/** The child's session, which keeps the records of its shells' notices; without it the owner's session keeps them. */
+	records?: ChildNoticeSession;
 	/** Live heartbeat sink while the child session is actively running; omitted for released routes. */
 	heartbeat?: ChildTaskHeartbeatRoute;
 }
@@ -60,10 +76,31 @@ class ChildCommandTaskRoutes {
 	private readonly kept = new Map<string, KeptNotice[]>();
 	private readonly deliveries = new Map<string, Promise<void>>();
 	private readonly flushes = new Map<string, { again: boolean }>();
+	/** The store each child's session was in when it was last bound, so its records are found there once it closed. */
+	private readonly stores = new Map<string, WeakRef<SessionStore>>();
+	/** The child sessions whose saved notice records were taken in, once per session opened. */
+	private readonly adopted = new WeakSet<ChildNoticeSession>();
+	/** Takes in the notice records a child's session saved, as it is bound. */
+	adopt: ((records: ChildNoticeSession) => void) | undefined;
 
 	bind(childId: string, route: ChildTaskCompletionRoute): void {
 		this.routes.set(childId, route);
+		const records = route.records;
+		if (records !== undefined) {
+			this.stores.set(childId, new WeakRef(records.getSessionStore()));
+			if (!this.adopted.has(records)) {
+				this.adopted.add(records);
+				this.adopt?.(records);
+			}
+		}
 		this.flushKept(childId);
+	}
+
+	/** The session of `childId` while a route to it is held, and the store it was last seen in. */
+	noticeSession(childId: string): { readonly live?: ChildNoticeSession; readonly store?: SessionStore } {
+		const live = this.routes.get(childId)?.records;
+		const store = this.stores.get(childId)?.deref();
+		return { ...(live === undefined ? {} : { live }), ...(store === undefined ? {} : { store }) };
 	}
 
 	unbind(childId: string): void {
@@ -111,7 +148,11 @@ class ChildCommandTaskRoutes {
 
 	routeReleased(childId: string, route: ChildTaskCompletionRoute): boolean {
 		if (!this.running.has(childId) && !this.kept.has(childId)) return false;
-		const released: ChildTaskCompletionRoute = { isOpen: () => true, deliver: (message) => route.deliver(message) };
+		const released: ChildTaskCompletionRoute = {
+			isOpen: () => true,
+			deliver: (message) => route.deliver(message),
+			...(route.records === undefined ? {} : { records: route.records }),
+		};
 		this.releasedRoutes.add(released);
 		this.routes.set(childId, released);
 		this.flushKept(childId);
@@ -242,6 +283,22 @@ export function deliverToLaunchingSession(
 	message: TaskCompletionMessage,
 ): Promise<void> {
 	return routesFor(host).deliver(childId, typeof taskIds === "string" ? [taskIds] : taskIds, message);
+}
+
+/**
+ * The session of the child `childId` that launched shells in `host`'s owner, while a route to it is held, and the store
+ * its session was in when last bound.
+ */
+export function childNoticeSession(
+	host: AgentTaskHost,
+	childId: string,
+): { readonly live?: ChildNoticeSession; readonly store?: SessionStore } {
+	return routesByHost.get(host)?.noticeSession(childId) ?? {};
+}
+
+/** Takes in, through `adopt`, the notice records each child session saved, once per session, as it is bound. */
+export function adoptChildNoticeRecords(host: AgentTaskHost, adopt: (records: ChildNoticeSession) => void): void {
+	routesFor(host).adopt = adopt;
 }
 
 /** Live heartbeat target for the child session `childId`, or undefined when paused, released, closed, or absent. */

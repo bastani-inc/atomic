@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { cpSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
@@ -33,6 +33,19 @@ vi.mock("../src/utils/shell.js", async (importOriginal) => {
 			process.platform !== "win32" && process.env.ATOMIC_TEST_PWSH
 				? { shell: process.env.ATOMIC_TEST_PWSH, args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"] }
 				: shell.getPowerShellConfigAsync(),
+	};
+});
+
+/** The debug events reported, by name. */
+const debugEvents = vi.hoisted((): string[] => []);
+vi.mock("../src/core/debug.ts", async (importOriginal) => {
+	const debug = await importOriginal<typeof import("../src/core/debug.ts")>();
+	return {
+		...debug,
+		reportDebugAsync: (...args: Parameters<typeof debug.reportDebugAsync>) => {
+			debugEvents.push(args[1]);
+			return debug.reportDebugAsync(...args);
+		},
 	};
 });
 
@@ -605,6 +618,168 @@ test("a subagent gets its shell's notice while its parent waits on a detached ca
 	assert.equal(completionNotices(parent, parentShell), 0, "the parent's own notice waits for the call's result");
 	assert.equal(acknowledgedBy(parent, parentShell), false);
 	assert.equal(parent.isWaitingOnDetachedResults(), true);
+});
+
+/**
+ * The notice records a session saved for `taskIds`: the intents of their notices (`real`), those saved for a restart
+ * while they ran (`fallback`), and the acknowledgements of either.
+ */
+function noticeRecords(session: AgentSession | readonly SessionEntry[], taskIds: readonly TaskId[]) {
+	const records = { real: 0, fallback: 0, acknowledged: 0 };
+	const intents = new Set<string>();
+	for (const entry of "sessionManager" in session ? session.sessionManager.getEntries() : session) {
+		if (entry.type !== "custom") continue;
+		const data = entry.data as { completionId: string; taskId?: TaskId; interruptedByRestart?: boolean };
+		if (entry.customType === "task-completion-intent" && taskIds.includes(data.taskId!)) {
+			intents.add(data.completionId);
+			if (data.interruptedByRestart === true) records.fallback++;
+			else records.real++;
+		} else if (entry.customType === "task-completion-ack" && intents.has(data.completionId)) records.acknowledged++;
+	}
+	return records;
+}
+
+/** A subagent session kept in its parent's session store, as a subagent's is. */
+function inParentStore(parent: AgentSession, root: string): Promise<SessionManager> {
+	return SessionManager.create(parent.sessionManager.getSessionStore(), root);
+}
+
+test("a subagent's shell notices are recorded in the subagent's session, never the parent's (#7111)", async () => {
+	const root = tempRoot();
+	const parent = await newSession(root);
+	const { child } = await childOf(parent, root, await inParentStore(parent, root));
+	const shells: TaskId[] = [];
+	for (let index = 0; index < 3; index++) shells.push(await startBackground(child, nativeShell));
+	for (const shell of shells) await release(parent, shell);
+	for (const shell of shells)
+		await vi.waitFor(() => assert.equal(completionNotices(child, shell), 1), { timeout: 10000 });
+	await vi.waitFor(() => assert.deepEqual(noticeRecords(child, shells), { real: 3, fallback: 3, acknowledged: 6 }), {
+		timeout: 10000,
+	});
+	assert.deepEqual(
+		noticeRecords(parent, shells),
+		{ real: 0, fallback: 0, acknowledged: 0 },
+		"the parent's history holds no record of the subagent's shells",
+	);
+});
+
+/** What the session `sessionId` of `parent`'s store holds now, read from the store. */
+async function storedEntries(parent: AgentSession, sessionId: string): Promise<readonly SessionEntry[]> {
+	return (await parent.sessionManager.getSessionStore().load(sessionId)).entries;
+}
+
+/** A subagent's run ends, and its session closes, while the shell `shell` it launched still runs. */
+async function endWhileShellRuns(parent: AgentSession, root: string) {
+	const manager = await inParentStore(parent, root);
+	const { child, endExecution } = await childOf(parent, root, manager);
+	const shell = await startBackground(child, nativeShell);
+	endExecution();
+	await child.closeSessionTasks();
+	child.dispose();
+	return { childId: manager.getSessionId(), shell };
+}
+
+test("a subagent's shell that finishes after its run ended is recorded in its session, and reaches it once when it runs again (#7111)", async () => {
+	const root = tempRoot();
+	const parent = await newSession(root);
+	const { childId, shell } = await endWhileShellRuns(parent, root);
+	await release(parent, shell);
+	await vi.waitFor(async () => assert.equal(noticeRecords(await storedEntries(parent, childId), [shell]).real, 1), {
+		timeout: 10000,
+	});
+
+	const store = parent.sessionManager.getSessionStore();
+	const { child: resumed } = await childOf(parent, root, await SessionManager.open(store, childId, root));
+	await vi.waitFor(() => assert.equal(completionNotices(resumed, shell), 1), { timeout: 10000 });
+	await vi.waitFor(
+		() => assert.deepEqual(noticeRecords(resumed, [shell]), { real: 1, fallback: 1, acknowledged: 2 }),
+		{ timeout: 10000 },
+	);
+	assert.equal(completionNotices(resumed, shell), 1);
+	assert.deepEqual(noticeRecords(parent, [shell]), { real: 0, fallback: 0, acknowledged: 0 });
+	assert.equal(keptChildNoticeCount(parent.getAgentTaskHost(), childId), 0);
+});
+
+test("a subagent's shell notice saved in its session reaches it once after its parent's process ended before it ran again (#7111)", async () => {
+	const root = tempRoot();
+	const parent = await newSession(root);
+	const store = parent.sessionManager.getSessionStore();
+	const { childId, shell } = await endWhileShellRuns(parent, root);
+	await release(parent, shell);
+	await vi.waitFor(async () => assert.equal(noticeRecords(await storedEntries(parent, childId), [shell]).real, 1), {
+		timeout: 10000,
+	});
+	// The parent's process ends: what it kept in memory for the subagent is gone.
+	await parent.closeSessionTasks();
+	parent.dispose();
+
+	const reopened = await newSession(root, {
+		sessionManager: await SessionManager.open(store, parent.sessionManager.getSessionId(), root),
+	});
+	// The parent runs the subagent again in its task owner.
+	reopened.getAgentTaskHost();
+	const { child: resumed } = await childOf(reopened, root, await SessionManager.open(store, childId, root));
+	await vi.waitFor(() => assert.equal(completionNotices(resumed, shell), 1), { timeout: 10000 });
+	await vi.waitFor(
+		() => assert.deepEqual(noticeRecords(resumed, [shell]), { real: 1, fallback: 1, acknowledged: 2 }),
+		{ timeout: 10000 },
+	);
+	assert.equal(completionNotices(resumed, shell), 1);
+	assert.deepEqual(noticeRecords(reopened, [shell]), { real: 0, fallback: 0, acknowledged: 0 });
+});
+
+test("a subagent's shell notice whose session was deleted is saved nowhere, and its task stays listed (#7111)", async () => {
+	const root = tempRoot();
+	const parent = await newSession(root);
+	const store = parent.sessionManager.getSessionStore();
+	const { childId, shell } = await endWhileShellRuns(parent, root);
+	await parent.sessionManager.deleteSession(childId);
+	const reported = debugEvents.length;
+	await release(parent, shell);
+
+	await vi.waitFor(() => assert.deepEqual(debugEvents.slice(reported), ["task-notice-without-session"]), {
+		timeout: 10000,
+	});
+	await assert.rejects(store.load(childId), { name: "SessionNotFoundError" });
+	assert.deepEqual(noticeRecords(parent, [shell]), { real: 0, fallback: 0, acknowledged: 0 });
+	assert.ok(ownerTaskIds(parent).includes(shell), "the shell's task stays listed in the parent's /tasks");
+});
+
+test("a subagent's shell notice that an earlier version saved in its parent's session reaches the subagent once (#7111)", async () => {
+	const root = tempRoot();
+	const sessions = join(root, "sessions");
+	cpSync(join(import.meta.dirname, "fixtures", "legacy-child-shell-notice"), sessions, { recursive: true });
+	const [childFile, parentFile] = readdirSync(sessions).sort();
+	const childId = "01a24bc2-e91e-7978-a5de-222585c5c16d";
+	const legacyShell = "task-1-0-7" as TaskId;
+	const run = async () => {
+		const parent = await newSession(root, {
+			sessionManager: await SessionManager.open(join(sessions, parentFile!), sessions, root),
+		});
+		parent.getAgentTaskHost();
+		const childManager = await SessionManager.open(parent.sessionManager.getSessionStore(), childId, root);
+		const { child } = await childOf(parent, root, childManager);
+		return { parent, child };
+	};
+	assert.ok(childFile?.endsWith(`${childId}.jsonl`));
+
+	const first = await run();
+	await vi.waitFor(() => assert.equal(completionNotices(first.child, legacyShell), 1), { timeout: 10000 });
+	await vi.waitFor(
+		() => assert.deepEqual(noticeRecords(first.parent, [legacyShell]), { real: 1, fallback: 0, acknowledged: 1 }),
+		{ timeout: 10000 },
+	);
+	assert.deepEqual(noticeRecords(first.child, [legacyShell]), { real: 0, fallback: 0, acknowledged: 0 });
+	for (const session of [first.child, first.parent]) {
+		await session.closeSessionTasks();
+		session.dispose();
+	}
+
+	const second = await run();
+	await new Promise((resolve) => setTimeout(resolve, 500));
+	assert.equal(completionNotices(second.child, legacyShell), 1, "the notice is not delivered again");
+	assert.deepEqual(noticeRecords(second.parent, [legacyShell]), { real: 1, fallback: 0, acknowledged: 1 });
+	assert.deepEqual(noticeRecords(second.child, [legacyShell]), { real: 0, fallback: 0, acknowledged: 0 });
 });
 
 test("child shells outlive the child session in the parent's owner", async () => {
