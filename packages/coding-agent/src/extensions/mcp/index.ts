@@ -410,7 +410,8 @@ function describeState(server: McpServer, withError = true): string {
 	if (!connection) return "starting";
 	switch (connection.state) {
 		case "needs-auth":
-			return "needs sign-in";
+			// The error says why the saved sign-in stopped working and asks to sign in again.
+			return withError && connection.error ? firstLine(connection.error) : "needs sign-in";
 		case "failed":
 			return withError ? `failed: ${firstLine(connection.error ?? "unknown error")}` : "failed";
 		case "connected": {

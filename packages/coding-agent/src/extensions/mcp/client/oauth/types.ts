@@ -68,6 +68,17 @@ export interface OAuthClientInformation {
 export type OAuthClientInformationFull = OAuthClientInformation & OAuthClientMetadata;
 export type OAuthClientInformationMixed = OAuthClientInformation | OAuthClientInformationFull;
 
+/**
+ * Where stored credentials (a client registration and tokens) come from: the issuer of the authorization
+ * server that issued them, its token endpoint, and the protected resource they were obtained for.
+ * They are sent to no other token endpoint.
+ */
+export interface OAuthCredentialBinding {
+	issuer: string;
+	tokenEndpoint: string;
+	resource?: string;
+}
+
 export interface OAuthDiscoveryState {
 	authorizationServerUrl: string;
 	authorizationServerMetadata?: AuthorizationServerMetadata;

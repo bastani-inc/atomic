@@ -41,6 +41,7 @@ import {
 import {
 	McpOAuthAuthorizationRequiredError,
 	type OAuthChallenge,
+	OAuthCredentialsDiscardedError,
 	OAuthTemporarilyUnavailableError,
 } from "./client/oauth/index.js";
 import { redactOAuthErrorText } from "./client/oauth/redact.js";
@@ -160,9 +161,18 @@ function providerFetch(serverUrl: string): McpFetch {
 	};
 }
 
-function signInRequiredMessage(entry: McpServerEntry): string {
+/** `again`: why the saved sign-in no longer works, from `signInAgain`. */
+function signInRequiredMessage(entry: McpServerEntry, again?: string): string {
+	if (again) return `${again} Run \`/mcp login ${entry.name}\``;
 	const provider = providerAuthName(entry);
 	return `MCP server "${entry.name}" requires sign-in. Run ${provider ? `/login ${provider}` : "/mcp"} to sign in.`;
+}
+
+/** Why the saved sign-in was removed unsent, as the state's error, when the error says. */
+function signInAgain(entry: McpServerEntry, error: unknown): string | undefined {
+	return error instanceof OAuthCredentialsDiscardedError
+		? `Sign in to MCP server "${entry.name}" again: ${error.reason}.`
+		: undefined;
 }
 
 /** HTTP servers authenticate with OAuth unless they supply Authorization or a provider. */
@@ -451,8 +461,9 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 				}
 				if (!this.needsSignIn(error)) throw error;
 				await this.dropClient(client);
-				this.markNeedsAuth();
-				throw new Error(signInRequiredMessage(this.entry));
+				const again = signInAgain(this.entry, error);
+				this.markNeedsAuth(again);
+				throw new Error(signInRequiredMessage(this.entry, again));
 			}
 		}
 	}
@@ -494,9 +505,10 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		);
 	}
 
-	private markNeedsAuth(): void {
+	/** `reason` shows with the state, for example in `/mcp` and `atomic mcp list`. */
+	private markNeedsAuth(reason?: string): void {
 		this.state = "needs-auth";
-		this.error = undefined;
+		this.error = reason;
 		this.changed();
 	}
 
@@ -659,8 +671,9 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 
 	private connectFailed(error: unknown): Error {
 		if (this.needsSignIn(error) && !this.closed) {
-			this.markNeedsAuth();
-			return new Error(signInRequiredMessage(this.entry));
+			const again = signInAgain(this.entry, error);
+			this.markNeedsAuth(again);
+			return new Error(signInRequiredMessage(this.entry, again));
 		}
 		this.state = this.closed ? "closed" : "failed";
 		const message = errorMessage(error, this.activeSecrets());

@@ -610,6 +610,7 @@ describe("mcp CLI secret redaction", () => {
 			clientInformation: { client_id: "client-1", client_secret: clientSecret },
 			tokens: { access_token: "stale-access-1", refresh_token: refreshToken, token_type: "Bearer" },
 			tokensExpireAt: Date.now() + 3_600_000,
+			issuedBy: { issuer: server.origin, tokenEndpoint: `${server.origin}/token`, resource: refreshUrl },
 		});
 		const bangRefreshSecret = "opaqueBangRefreshSecret12345";
 		await credentials.forServer("bang-refresh", refreshUrl).save({
@@ -617,6 +618,7 @@ describe("mcp CLI secret redaction", () => {
 			clientInformation: { client_id: "client-1" },
 			tokens: { access_token: "stale-access-2", refresh_token: "stale-refresh-2", token_type: "Bearer" },
 			tokensExpireAt: Date.now() + 3_600_000,
+			issuedBy: { issuer: server.origin, tokenEndpoint: `${server.origin}/token`, resource: refreshUrl },
 		});
 
 		const urlWithCreds = `${server.origin.replace("http://", `http://alice:${urlPassword}@`)}/mcp-http-echo`;

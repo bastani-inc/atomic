@@ -231,6 +231,11 @@ describe("mcp secret redaction follow-up gaps", () => {
 			clientInformation: { client_id: "cid" },
 			tokens: { access_token: oldAccess, refresh_token: "oldRefresh99", token_type: "Bearer" },
 			tokensExpireAt: Date.now() + 3_600_000,
+			issuedBy: {
+				issuer: new URL(srv.url).origin,
+				tokenEndpoint: `${new URL(srv.url).origin}/token`,
+				resource: srv.url,
+			},
 		});
 		const agentDir = createAgentDir({ rot: { url: srv.url, oauth: { clientId: "cid" } } });
 		const out: string[] = [];
