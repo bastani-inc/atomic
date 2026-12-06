@@ -175,9 +175,12 @@ class CompactBaseWriter {
 		return this.image;
 	}
 
-	/** Collects header bytes until the range table is complete; returns the data bytes that follow it. */
+	/**
+	 * Collects header bytes until the range table is complete; returns the data bytes that follow it. Each piece is
+	 * copied, because the reader may reuse its buffer for the next piece while the header is still incomplete.
+	 */
 	private takeHeader(piece: Buffer): Buffer {
-		this.headerPieces.push(piece);
+		this.headerPieces.push(Buffer.from(piece));
 		this.headerBytes += piece.byteLength;
 		while (this.ranges === undefined && this.headerBytes >= this.headerNeeded) {
 			const header = Buffer.concat(this.headerPieces, this.headerBytes);

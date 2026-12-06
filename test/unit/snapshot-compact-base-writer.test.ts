@@ -94,6 +94,27 @@ describe("building a base image from its compact object", () => {
 		});
 	}
 
+	for (const encoding of ["bdiff", "bdiff+zstd"] as const) {
+		test(`reads a range table that spans three reads intact (${encoding})`, async () => {
+			const dir = tempDir();
+			// 131,330 one-block ranges make a 2,105,344-byte header: more than two 1 MiB reads. The data is left out, so
+			// an intact table is refused only for the data it names.
+			const count = 131_330;
+			const tableOnly = Buffer.alloc(2_105_344);
+			tableOnly.write("BDIFFv1\0", 0, "ascii");
+			tableOnly.writeBigUInt64LE(BigInt(count * KIB4), 8);
+			tableOnly.writeBigUInt64LE(BigInt(count), 24);
+			for (let i = 0; i < count; i += 1) {
+				tableOnly.writeBigUInt64LE(BigInt(i * KIB4), 32 + i * 16);
+				tableOnly.writeBigUInt64LE(BigInt(KIB4), 40 + i * 16);
+			}
+			await assert.rejects(
+				build(dir, tableOnly, count * KIB4, encoding),
+				corruptWith(/ended before the data its range table names/u),
+			);
+		});
+	}
+
 	test("builds an all-zero image from an object with no ranges", async () => {
 		const dir = tempDir();
 		const { imagePath } = await build(dir, compactBdiff(8 * KIB4, []), 8 * KIB4);
