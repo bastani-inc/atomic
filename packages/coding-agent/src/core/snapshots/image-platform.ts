@@ -2833,7 +2833,7 @@ async function diffFrozenCopy<T>(
 			clonePath,
 			fullCopyWithinMs === undefined
 				? { requireReflink: true, mode: 0o400 }
-				: { mode: 0o400, signal: AbortSignal.timeout(fullCopyWithinMs) },
+				: { mode: 0o600, signal: AbortSignal.timeout(fullCopyWithinMs) },
 		);
 		cleanImageStamp = await markImageClean(context.imagePath);
 	} catch (error) {
@@ -2854,6 +2854,16 @@ async function diffFrozenCopy<T>(
 	}
 	try {
 		if (copyError !== undefined) throw copyError;
+		// A copy made while the worktree was paused can still need its XFS log replayed. The file-system check
+		// replays a quick copy on a further quick copy; a full copy is this save's own, so it is replayed in place.
+		if (
+			fullCopyWithinMs !== undefined &&
+			process.platform === "linux" &&
+			context.format === "xfs-raw" &&
+			typeof controller.checkImage === "function"
+		) {
+			await cleanClonedLinuxXfsLog(clonePath, context.signal);
+		}
 		await checkImageCopy(controller, context, { path: clonePath });
 		const value = await fn({ path: clonePath });
 		return { value, liveStillMounted: true, ...(cleanImageStamp ? { cleanImageStamp } : {}) };
