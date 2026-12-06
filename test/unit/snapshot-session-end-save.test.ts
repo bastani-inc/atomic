@@ -11,6 +11,7 @@ const store = vi.hoisted(() => ({
 	worktree: true,
 	saves: [] as Record<string, unknown>[],
 	outcomes: [] as unknown[],
+	openOutcome: undefined as unknown,
 }));
 
 vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (importOriginal) => {
@@ -18,6 +19,8 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 	return {
 		...actual,
 		readChainMarker: async () => (store.worktree ? { chain: "c", snapshotId: "previous" } : undefined),
+		restoreSnapshotInternal: async (...args: Parameters<typeof actual.restoreSnapshotInternal>) =>
+			store.openOutcome ?? actual.restoreSnapshotInternal(...args),
 		saveSnapshotInternal: async (options: Record<string, unknown>) => {
 			store.saves.push(options);
 			return store.outcomes.shift();
@@ -37,6 +40,7 @@ afterEach(async () => {
 	store.worktree = true;
 	store.saves = [];
 	store.outcomes = [];
+	store.openOutcome = undefined;
 });
 
 function makeTempDir(prefix: string): string {
@@ -162,6 +166,32 @@ describe("the save a session makes when its person ends it", () => {
 			outcome?.notice?.endsWith(`\`cd ${dirname(cwd)} && atomic snapshots save --worktree "${cwd}"\`.`),
 			outcome?.notice,
 		);
+	});
+
+	test("a cause the session reported when it opened is not reported again when it ends", async () => {
+		const unreachable = new SnapshotError({
+			code: "unreachable",
+			message: "Snapshot storage can't be reached.",
+			retryable: true,
+		});
+		store.openOutcome = {
+			status: "conversation-only",
+			why: "error",
+			message: unreachable.message,
+			error: unreachable,
+		};
+		const { session: s, snapshotEvents } = await session();
+		store.outcomes = [{ saved: false, omitted: [], error: unreachable, ms: 1 }];
+
+		const outcome = await saveSnapshotAtSessionEnd(s);
+
+		assert.equal(store.saves.length, 1, "the save still runs: storage may be back");
+		assert.equal(outcome?.report.saved, false);
+		assert.equal(outcome?.notice, undefined);
+		const events = snapshotEvents();
+		assert.equal(events.length, 1);
+		assert.ok(events[0]?.type === "snapshot_save_failed");
+		assert.equal(events[0].notice, undefined, "no second message for the same cause");
 	});
 
 	test("any other failure is reported once as it is", async () => {

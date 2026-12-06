@@ -383,8 +383,10 @@ async function saveWorktreeSnapshotAtQuit(
 	});
 	if (saved === undefined) return;
 	const { report, notice } = saved;
-	if (!report.saved) write(process.stderr, notice ?? report.error.message);
-	else if (report.unchanged) {
+	if (!report.saved) {
+		// A cause the session already reported has no notice: it is said once.
+		if (notice !== undefined) write(process.stderr, notice);
+	} else if (report.unchanged) {
 		write(
 			process.stdout,
 			chalk.dim(`The worktree snapshot is up to date: generation ${report.generation} on chain ${report.chain}.`),

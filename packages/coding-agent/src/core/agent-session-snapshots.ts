@@ -301,8 +301,11 @@ export async function runSessionSnapshotSave(
 		readonly signal?: AbortSignal;
 		readonly allowWhileTurnFinishing?: boolean;
 		readonly keepMounted?: boolean;
-		/** The notice a failure of this save carries, for a save the person did not ask for by name. */
-		readonly failureNotice?: (error: SnapshotError) => string;
+		/**
+		 * The notice a failure of this save carries, for a save the person did not ask for by name; `undefined` for a
+		 * failure the session already reported.
+		 */
+		readonly failureNotice?: (error: SnapshotError) => string | undefined;
 	} = {},
 ): Promise<SnapshotSaveReport> {
 	const reason: SnapshotSaveReason = options.reason ?? "manual";
@@ -359,11 +362,13 @@ export async function runSessionSnapshotSave(
 		return report;
 	}
 	if (reason !== "turn-end") {
+		const failureNotice = options.failureNotice?.(report.error);
+		if (failureNotice !== undefined) notices.reportedCodes.add(report.error.code);
 		session._emit({
 			type: "snapshot_save_failed",
 			reason,
 			report,
-			...(options.failureNotice ? { notice: options.failureNotice(report.error) } : {}),
+			...(failureNotice !== undefined ? { notice: failureNotice } : {}),
 		});
 		return report;
 	}
@@ -430,7 +435,8 @@ function sessionEndSaveFailedNotice(cwd: string, error: SnapshotError): string {
  * folder can't make a quick copy, it detaches the worktree, saves it and mounts it again, as a CLI save run from
  * outside the worktree does. A turn still running stops first, so the save never captures it halfway. The
  * outcome is emitted once, as `snapshot_saved` or as `snapshot_save_failed` with a notice, and returned with that
- * notice. `undefined` when there was nothing to save.
+ * notice; a failure whose cause the session already reported (when it opened, or at a turn end) carries no notice.
+ * `undefined` when there was nothing to save.
  */
 export async function saveSnapshotAtSessionEnd(
 	session: AgentSession,
@@ -461,14 +467,19 @@ export async function saveSnapshotAtSessionEnd(
 	if (!(await isSnapshotWorktree(worktree))) return undefined;
 	if (session.isStreaming) await session.abort();
 	options.onSaving?.();
-	const failureNotice = (error: SnapshotError) => sessionEndSaveFailedNotice(internal._cwd, error);
+	// One message per cause: a failure the session already reported, when it opened or at a turn end, stays silent.
+	const reported = new Set(internal._snapshotNotices.reportedCodes);
+	const failureNotice = (error: SnapshotError) =>
+		reported.has(error.code) ? undefined : sessionEndSaveFailedNotice(internal._cwd, error);
 	const report = await runSessionSnapshotSave(internal, {
 		reason: "release",
 		keepMounted: true,
 		stopBackgroundWork: true,
 		failureNotice,
 	});
-	return report.saved ? { report } : { report, notice: failureNotice(report.error) };
+	if (report.saved) return { report };
+	const notice = failureNotice(report.error);
+	return notice !== undefined ? { report, notice } : { report };
 }
 
 export async function saveTurnEndSnapshotIfEnabled(this: AgentSession, _message: AssistantMessage): Promise<void> {
