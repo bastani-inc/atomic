@@ -32,7 +32,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
 	benchEnvironment,
@@ -174,11 +174,13 @@ Options:
 class UsageError extends Error {}
 
 /**
- * Where a path leads on disk: the real path of its deepest folder that exists, then the rest of it, so two spellings of
- * one file through a linked folder compare equal before the file exists.
+ * Where a path leads on disk: the real path of its deepest folder that exists, then the rest of it. The path is not
+ * normalized first, so `..` after a linked folder leads where the disk takes it, and two spellings of one file through
+ * a linked folder come out equal before the file exists. The benchmark creates, checks and writes each output at this
+ * one path.
  */
 function diskPath(path: string): string {
-	let existing = resolve(path);
+	let existing = isAbsolute(path) ? path : `${process.cwd()}${sep}${path}`;
 	const rest: string[] = [];
 	while (!existsSync(existing) && dirname(existing) !== existing) {
 		rest.unshift(basename(existing));
@@ -221,8 +223,12 @@ function parseOptions(argv: readonly string[]): Options | "help" {
 		return parsed;
 	};
 	const scroll = flags.has("scroll");
-	const out = values.get("out");
-	const memoryFile = values.get("memory-file");
+	const given = (name: "out" | "memory-file" | "profile-dir") => {
+		const value = values.get(name);
+		return value === undefined ? undefined : diskPath(value);
+	};
+	const out = given("out");
+	const memoryFile = given("memory-file");
 	if (out !== undefined && memoryFile !== undefined && sameFile(out, memoryFile))
 		throw new UsageError("--out and --memory-file need different files");
 	const views = (values.get("views") ?? (scroll ? "main,panel-list,tasks,subagent" : "main,subagent,panel,tasks"))
@@ -247,7 +253,7 @@ function parseOptions(argv: readonly string[]): Options | "help" {
 		warmupMs: number("warmup-ms", 8_000),
 		views,
 		out,
-		profileDir: values.get("profile-dir"),
+		profileDir: given("profile-dir"),
 		memoryFile,
 		keep: flags.has("keep"),
 		scroll,
@@ -687,7 +693,7 @@ async function main(): Promise<void> {
 	const loopFile = join(root, "loop.jsonl");
 	if (options.profileDir) mkdirSync(options.profileDir, { recursive: true });
 	if (options.memoryFile) {
-		mkdirSync(dirname(resolve(options.memoryFile)), { recursive: true });
+		mkdirSync(dirname(options.memoryFile), { recursive: true });
 		writeFileSync(options.memoryFile, "");
 	}
 	const env = benchEnvironment(dirs, {
@@ -695,8 +701,8 @@ async function main(): Promise<void> {
 		VIEWLAT_WINDOW_FILE: windowFile,
 		VIEWLAT_LOOP_FILE: loopFile,
 		// Empty when off, so a value inherited from the benchmark's own environment can't turn either on.
-		VIEWLAT_PROFILE_DIR: options.profileDir ? resolve(options.profileDir) : "",
-		VIEWLAT_MEMORY_FILE: options.memoryFile ? resolve(options.memoryFile) : "",
+		VIEWLAT_PROFILE_DIR: options.profileDir ?? "",
+		VIEWLAT_MEMORY_FILE: options.memoryFile ?? "",
 	});
 	const screen = new BenchScreen(options.cols, options.rows);
 	const pty = startPty({
