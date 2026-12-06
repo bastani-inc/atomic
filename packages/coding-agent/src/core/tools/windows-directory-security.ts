@@ -405,6 +405,8 @@ export interface ReadWindowsDirectorySecurityOptions {
 	timeoutMs?: number;
 	background?: boolean;
 	identity?: string;
+	/** Read the descriptor afresh: neither join a read already in flight for this directory nor let later calls join this one. */
+	fresh?: boolean;
 }
 
 type SecurityAttempt = { security: WindowsDirectorySecurity } | { failure: string };
@@ -635,10 +637,10 @@ export function readWindowsDirectorySecurityAsync(
 		const identity = options.identity ?? (await identityOfAsync(resolvedPath));
 		if (identity === undefined || signal?.aborted || generation !== stateGeneration) return undefined;
 		const key = `${identity}\0${resolvedPath}`;
-		let read = sharedReads.get(key);
+		let read = options.fresh ? undefined : sharedReads.get(key);
 		if (read === undefined) {
 			read = new SharedSecurityRead(resolvedPath, key);
-			sharedReads.set(key, read);
+			if (!options.fresh) sharedReads.set(key, read);
 		}
 		return read.join(options.timeoutMs ?? READ_SECURITY_TIMEOUT_MS, signal, options.background ?? false);
 	});
