@@ -340,7 +340,7 @@ If you don't trust whoever can write the layers, set `snapshots.imageDir` to a f
 
 Moving `snapshots.imageDir` and `snapshots.baseCacheDir` onto an XFS (`reflink=1`) volume unlocks **automatic turn-end saves during the session** and `metadata-only` diffs because Atomic can reflink-clone the frozen image in milliseconds instead of detaching or reading every block.
 
-1. If you already have snapshot worktrees under the current `snapshots.imageDir`, save each one and record its chain ID before moving `snapshots.imageDir` (moving `snapshots.imageDir` leaves earlier worktrees mounted under the old folder, where `status` and `/quit` won't recognize them until restored):
+1. If you already have snapshot worktrees under the current `snapshots.imageDir`, save each one and record its chain ID before moving `snapshots.imageDir` (moving `snapshots.imageDir` leaves earlier worktrees mounted from the old folder, and Atomic doesn't save them until you restore them under the new one; `status`, `save` and a session opened there say whose image folder they belong to and give the restore command):
 
    ```bash
    atomic snapshots save --worktree "$HOME/work/REPO_NAME"

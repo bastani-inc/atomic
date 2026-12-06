@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { chmodSync, copyFileSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
 import {
@@ -31,6 +31,10 @@ import {
 afterEach(() => {
 	removeSnapshotSandboxes();
 });
+
+function escapeRegExp(text: string): string {
+	return text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
 
 const CHAIN = "save-chain";
 const FAR = BLOCK * 3000;
@@ -305,6 +309,45 @@ describe("saving with an explicit base image", () => {
 		assert.equal(ok.saved, true, ok.saved ? "" : ok.error.message);
 		if (!ok.saved) throw new Error("unreachable");
 		assert.equal(ok.generation, 2);
+	});
+});
+
+describe("saving after snapshots.imageDir changed", () => {
+	test("a worktree whose image is in the earlier image folder says so and how to keep or move it", async () => {
+		const sandbox = createSnapshotSandbox("atomic-save-image-dir-moved-");
+		const mock = createMockMount();
+		mock.controller.mountedImagePath = async (mountPoint) => mock.mounted.get(mountPoint);
+		const common = { snapshots: snapshotSettings(sandbox, mock.controller), agentDir: sandbox.agentDir, env: {} };
+		const prepared = await prepareTestBase(sandbox, mock.controller);
+		const mount = sandbox.mount("a");
+		const init = await initSnapshotWorktree({
+			cwd: mount,
+			baseId: prepared.base.baseId,
+			chain: "c-moved",
+			...common,
+		});
+
+		const newImageDir = join(sandbox.root, "xfs-images");
+		const moved = await saveSnapshot({
+			cwd: mount,
+			snapshots: { ...common.snapshots, imageDir: newImageDir },
+			agentDir: sandbox.agentDir,
+			env: {},
+		});
+		assert.equal(moved.saved, false);
+		if (moved.saved) throw new Error("unreachable");
+		assert.equal(moved.error.code, "not-mounted");
+		assert.match(
+			moved.error.message,
+			new RegExp(
+				`^${escapeRegExp(mount)} is a snapshot worktree whose image is in ${escapeRegExp(dirname(dirname(init.imagePath)))}, but snapshots\\.imageDir is now ${escapeRegExp(newImageDir)}, so Atomic doesn't save it\\.`,
+				"u",
+			),
+		);
+		assert.ok(
+			moved.error.message.endsWith(`run \`atomic snapshots restore --chain c-moved --into ${mount}\`.`),
+			moved.error.message,
+		);
 	});
 });
 

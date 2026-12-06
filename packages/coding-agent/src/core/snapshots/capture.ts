@@ -13,7 +13,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { access, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BlockdiffActiveEngine } from "@bastani/atomic-natives";
 import { getAgentDir, getProjectConfigPaths } from "../../config.js";
@@ -116,6 +116,7 @@ import {
 	type SnapshotHeadReport,
 	type SnapshotHeadSummary,
 	type SnapshotImageDiskSpace,
+	type SnapshotMountController,
 	type SnapshotSaveReport,
 	type SnapshotSdkOptions,
 	type SnapshotStatusOptions,
@@ -1075,6 +1076,55 @@ const DEFINITE_REFUSAL_CODES: ReadonlySet<string> = new Set([
 	"credentials-expired",
 ]);
 
+/** A worktree image mounted at a folder from an image folder other than the configured `snapshots.imageDir`. */
+export interface WorktreeImageInOtherFolder {
+	readonly imagePath: string;
+	/** The image folder that holds it. */
+	readonly imageDir: string;
+	/** The chain its marker there names, when the marker can be read. */
+	readonly chain?: string;
+}
+
+/**
+ * When `mountPoint` holds a worktree image from another image folder than `imageDir`, as after `snapshots.imageDir`
+ * changed while worktrees were set up, that image, its folder and its chain. `undefined` for any other folder.
+ */
+export async function worktreeImageInOtherFolder(
+	mountPoint: string,
+	imageDir: string,
+	controller: SnapshotMountController,
+): Promise<WorktreeImageInOtherFolder | undefined> {
+	if (typeof controller.mountedImagePath !== "function") return undefined;
+	const imagePath = await controller.mountedImagePath(mountPoint).catch(() => undefined);
+	if (imagePath === undefined || !isAbsolute(imagePath)) return undefined;
+	const stateDir = dirname(imagePath);
+	const otherImageDir = dirname(stateDir);
+	if (resolve(otherImageDir) === resolve(imageDir) || !/^wt-[0-9a-f]{24}$/u.test(basename(stateDir))) return undefined;
+	const marker = await readChainMarker(stateDir).catch(() => undefined);
+	return { imagePath, imageDir: otherImageDir, ...(marker !== undefined ? { chain: marker.chain } : {}) };
+}
+
+/** What to do about a worktree whose image is in another image folder than `snapshots.imageDir`. */
+export function worktreeInOtherImageFolderMessage(
+	mountPoint: string,
+	imageDir: string,
+	elsewhere: WorktreeImageInOtherFolder,
+): string {
+	const unmount =
+		process.platform === "darwin"
+			? `hdiutil detach ${quoteShellWord(mountPoint)}`
+			: process.platform === "win32"
+				? `Dismount-DiskImage -ImagePath ${quoteShellWord(elsewhere.imagePath)}`
+				: `sudo umount ${quoteShellWord(mountPoint)}`;
+	const chain = elsewhere.chain ?? "CHAIN_ID";
+	return (
+		`${mountPoint} is a snapshot worktree whose image is in ${elsewhere.imageDir}, but snapshots.imageDir is now ` +
+		`${imageDir}, so Atomic doesn't save it. To keep using it, set snapshots.imageDir back to ${elsewhere.imageDir}. ` +
+		`To move it to ${imageDir}: with snapshots.imageDir set back, save it, set snapshots.imageDir to ${imageDir} again, ` +
+		`unmount it (\`${unmount}\`), and from outside it run \`atomic snapshots restore --chain ${quoteShellWord(chain)} --into ${quoteShellWord(mountPoint)}\`.`
+	);
+}
+
 /**
  * A missing base for a worktree that was set up with other snapshot storage than the one configured now: says the base
  * is still in that earlier storage and how to reach it. Any other error passes through unchanged.
@@ -1632,9 +1682,20 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				? await assertConfinedImagePath(config.imageDir, localMarker.imagePath)
 				: undefined;
 		if (!imagePath) {
+			const elsewhere = await worktreeImageInOtherFolder(
+				mountPoint,
+				config.imageDir,
+				resolveMountController({
+					mountController: options.mountController ?? options.snapshots?.mountController,
+					mountHelper: config.mountHelper,
+				}),
+			);
 			throw new SnapshotError({
 				code: "not-mounted",
-				message: `${mountPoint} isn't a snapshot worktree, so there is nothing to save. To make one, create a base with \`atomic snapshots base create --repo <url>\`, then run \`atomic snapshots init --base <baseId> --worktree <dir>\` and work in that folder.`,
+				message:
+					elsewhere !== undefined
+						? worktreeInOtherImageFolderMessage(mountPoint, config.imageDir, elsewhere)
+						: `${mountPoint} isn't a snapshot worktree, so there is nothing to save. To make one, create a base with \`atomic snapshots base create --repo <url>\`, then run \`atomic snapshots init --base <baseId> --worktree <dir>\` and work in that folder.`,
 				retryable: false,
 			});
 		}

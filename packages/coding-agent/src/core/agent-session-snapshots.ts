@@ -53,6 +53,8 @@ import {
 	toSnapshotError,
 	turnEndSnapshotSupport,
 	worktreeIdForMountPoint,
+	worktreeImageInOtherFolder,
+	worktreeInOtherImageFolderMessage,
 } from "./snapshots/index.js";
 import { assertConfinedImagePath, canonicalWorktreePath } from "./snapshots/markers.js";
 import { saveChatRecord } from "./storage/session/chat-records.js";
@@ -179,7 +181,10 @@ async function openNoticeText(
 		readonly snapshots: SnapshotSdkOptions | undefined;
 	},
 ): Promise<string | undefined> {
-	if (report.status === "none") return (await isSnapshotWorktree(options)) ? undefined : NOT_A_WORKTREE_NOTICE;
+	if (report.status === "none") {
+		if (await isSnapshotWorktree(options)) return undefined;
+		return (await otherImageFolderNotice(options)) ?? NOT_A_WORKTREE_NOTICE;
+	}
 	if (report.status !== "conversation-only") return undefined;
 	switch (report.why) {
 		case "snapshots-off": {
@@ -239,6 +244,35 @@ async function isSnapshotWorktree(options: {
 		return await hasWorktreeMarker(config.imageDir, options.cwd);
 	} catch {
 		return true;
+	}
+}
+
+/** For a folder holding a worktree image from another image folder than `snapshots.imageDir`: what to do. */
+async function otherImageFolderNotice(options: {
+	readonly cwd: string;
+	readonly agentDir: string;
+	readonly snapshots: SnapshotSdkOptions | undefined;
+}): Promise<string | undefined> {
+	try {
+		const config = await resolveEffectiveSnapshotConfig({
+			cwd: options.cwd,
+			agentDir: options.agentDir,
+			sdk: options.snapshots,
+			requireStorageWhenEnabled: false,
+		});
+		const elsewhere = await worktreeImageInOtherFolder(
+			options.cwd,
+			config.imageDir,
+			resolveMountController({
+				...(options.snapshots?.mountController ? { mountController: options.snapshots.mountController } : {}),
+				...(config.mountHelper ? { mountHelper: config.mountHelper } : {}),
+			}),
+		);
+		return elsewhere === undefined
+			? undefined
+			: `Snapshots are on, but nothing here is saved: ${worktreeInOtherImageFolderMessage(options.cwd, config.imageDir, elsewhere)}`;
+	} catch {
+		return undefined;
 	}
 }
 

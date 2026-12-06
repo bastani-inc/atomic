@@ -48,6 +48,9 @@ export {
 	snapshotStatusInternal,
 	snapshotTempRoot,
 	turnEndSnapshotSupport,
+	type WorktreeImageInOtherFolder,
+	worktreeImageInOtherFolder,
+	worktreeInOtherImageFolderMessage,
 } from "./capture.js";
 export {
 	compressFileZstd,
