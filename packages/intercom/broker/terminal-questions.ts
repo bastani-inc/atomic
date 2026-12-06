@@ -13,7 +13,7 @@ export function failTerminalQuestions(
   write: (socket: net.Socket, message: BrokerMessage) => void,
 ): void {
   // #4751: an away asker's ask to it fails too, with a message held until the asker is back.
-  const reason = terminalChildAskRefusal(target.info.name ?? target.info.id, target.terminalAt);
+  const reason = terminalChildAskRefusal(target.info.name, target.terminalAt);
   pending.failDormantForTarget(target.info, reason, "terminal", target.registrationReturnAddress);
   for (const question of pending.takeForTarget(target.info.id)) {
     const asker = sessions.get(question.senderSessionId);

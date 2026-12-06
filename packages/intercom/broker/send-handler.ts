@@ -1022,7 +1022,7 @@ export function handleBrokerSend(
       return;
     }
   if (message.expectsReply === true && target.info.replyCapability === "terminal") {
-    write(socket, { type: "delivery_failed", messageId: message.id, attemptId, reason: terminalChildAskRefusal(target.info.name ?? target.info.id, target.terminalAt) });
+    write(socket, { type: "delivery_failed", messageId: message.id, attemptId, reason: terminalChildAskRefusal(target.info.name, target.terminalAt) });
     return;
   }
 	if (deliveredMatch === "match") {
@@ -1184,7 +1184,7 @@ export function handleBrokerSend(
           type: "delivery_failed",
           messageId: message.id,
           attemptId: senderAttemptId,
-          reason: terminalChildAskRefusal(recipient.info.name ?? recipient.info.id, recipient.terminalAt),
+          reason: terminalChildAskRefusal(recipient.info.name, recipient.terminalAt),
         });
         return;
       }

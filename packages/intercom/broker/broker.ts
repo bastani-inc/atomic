@@ -1910,7 +1910,7 @@ class IntercomBroker {
           this.failReleasedAsksTo(
             updated.info,
             updated.socket,
-            terminalChildAskRefusal(updated.info.name ?? updated.info.id, updated.terminalAt),
+            terminalChildAskRefusal(updated.info.name, updated.terminalAt),
             "terminal",
           );
         if (updated !== undefined) this.multiNode?.sessionUpdated(updated);

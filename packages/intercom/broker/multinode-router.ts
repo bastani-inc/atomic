@@ -975,7 +975,7 @@ interface RemoteTarget {
 	 * The recipient attributes that gate delivery, from its live presence or its known-session record: every route
 	 * to a session, live or offline, refuses non-agent recipients and asks to terminal ones alike.
 	 */
-	readonly gates: Pick<SessionInfo, "recipientPurpose" | "replyCapability">;
+	readonly gates: Pick<SessionInfo, "recipientPurpose" | "replyCapability" | "name">;
 	/** The broker hosting it now; absent for an offline session. */
 	readonly hostBrokerId?: string;
 }
@@ -2809,7 +2809,7 @@ export class MultiNodeRouter {
 	private async failTerminalAsks(target: BrokerConnectedSession): Promise<void> {
 		const listed = await this.state.pendingAsks.listForTarget(target.info.id);
 		if (listed.status !== "listed") return;
-		const reason = terminalChildAskRefusal(target.info.name ?? target.info.id, target.terminalAt);
+		const reason = terminalChildAskRefusal(target.info.name, target.terminalAt);
 		await this.failAsksTo(target.info, listed.asks, reason, "terminal", "always");
 	}
 
@@ -5482,7 +5482,7 @@ export class MultiNodeRouter {
 			return;
 		}
 		if (message.expectsReply === true && target.gates.replyCapability === "terminal") {
-			this.fail(request, terminalChildAskRefusal(request.clientMessage.to));
+			this.fail(request, terminalChildAskRefusal(target.gates.name));
 			return;
 		}
 		const senderIdentity = returnPathParty(from).identity;
@@ -6319,7 +6319,7 @@ export class MultiNodeRouter {
 	): Promise<string | undefined> {
 		if (!isAgentRecipient(recipient.info)) return NON_AGENT_RECIPIENT_REFUSAL;
 		if (frame.message.expectsReply === true && recipient.info.replyCapability === "terminal") {
-			return terminalChildAskRefusal(recipient.info.name ?? recipient.info.id, recipient.terminalAt);
+			return terminalChildAskRefusal(recipient.info.name, recipient.terminalAt);
 		}
 		// The origin broker carried an answer on a return path it holds (its sender's message reached it there first).
 		if (frame.channel === "supervisor" || frame.returnPath === true) return undefined;

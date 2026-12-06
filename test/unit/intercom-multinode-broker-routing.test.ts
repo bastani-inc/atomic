@@ -2064,12 +2064,19 @@ test("an ask to an offline terminal child is refused like an ask to a live one",
 	const live = message({ expectsReply: true });
 	a!.send(asker, "child", live);
 	assert.equal(reasonOf(await waitFor(() => outcomeOf(asker, live.id))), TERMINAL_CHILD_REFUSAL);
+	// Asked by its session id, the refusal still names the child by its Intercom name, which resume takes.
+	const byId = message({ expectsReply: true });
+	a!.send(asker, child.info.id, byId);
+	assert.equal(reasonOf(await waitFor(() => outcomeOf(asker, byId.id))), TERMINAL_CHILD_REFUSAL);
 
 	b!.leave(child);
 	await waitOffline(a!, child);
 	const offline = message({ expectsReply: true });
 	a!.send(asker, "child", offline);
 	assert.equal(reasonOf(await waitFor(() => outcomeOf(asker, offline.id))), TERMINAL_CHILD_REFUSAL);
+	const offlineById = message({ expectsReply: true });
+	a!.send(asker, child.info.id, offlineById);
+	assert.equal(reasonOf(await waitFor(() => outcomeOf(asker, offlineById.id))), TERMINAL_CHILD_REFUSAL);
 	const plain = message();
 	a!.send(asker, "child", plain);
 	assert.equal((await waitFor(() => outcomeOf(asker, plain.id))).type, "queued", "a plain send is still queued");
