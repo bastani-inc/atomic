@@ -362,6 +362,10 @@ export class HistoryIndexing {
 	private readonly reported = new Set<string>();
 	/** Sessions written since they were last indexed. */
 	private readonly written = new Set<string>();
+	/** Sessions this process has given a turn of indexing what they saved. */
+	private readonly turned = new Set<string>();
+	/** Whether the last turn went to a session's first. */
+	private firstTurnLast = false;
 	private lastWriteAt = Number.NEGATIVE_INFINITY;
 	private writeTimer: ReturnType<typeof setTimeout> | undefined;
 	private writeIndexing: Promise<void> | undefined;
@@ -434,8 +438,9 @@ export class HistoryIndexing {
 	/** Indexes the sessions this process wrote. Never rejects. */
 	private async indexWritten(): Promise<void> {
 		while (this.written.size > 0 && !this.stopped) {
-			const sessionId = this.written.values().next().value!;
+			const sessionId = this.nextTurn();
 			this.written.delete(sessionId);
+			this.turned.add(sessionId);
 			try {
 				const coverage = await this.index.coverage(sessionId, HISTORY_TEXT_FORMAT);
 				if (coverage === undefined) continue;
@@ -448,6 +453,23 @@ export class HistoryIndexing {
 				this.report("index a session this process wrote", error);
 			}
 		}
+	}
+
+	/**
+	 * The session whose turn is next: the earliest written that hasn't had a turn yet, but at most every other turn, so
+	 * a session written earlier and still behind, such as a parent session that many new subagent sessions report to,
+	 * goes on every second turn under a burst of new sessions. Otherwise the earliest written.
+	 */
+	private nextTurn(): string {
+		const firstFresh = this.firstTurnLast
+			? undefined
+			: [...this.written].find((sessionId) => !this.turned.has(sessionId));
+		const next =
+			firstFresh ??
+			[...this.written].find((sessionId) => this.turned.has(sessionId)) ??
+			this.written.values().next().value!;
+		this.firstTurnLast = !this.turned.has(next);
+		return next;
 	}
 
 	/** Waits `ms`, or less when woken or stopped. */

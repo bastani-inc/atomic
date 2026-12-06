@@ -805,6 +805,87 @@ describe("the history search indexer", () => {
 		FAR_BEHIND_TEST_MS,
 	);
 
+	it("finds the entries of a session that has no index yet, by reading them", async () => {
+		await store.create(header("unindexed", BASE), [
+			{
+				type: "message",
+				id: "unindexed-1",
+				parentId: null,
+				timestamp: new Date(BASE).toISOString(),
+				message: { role: "user", content: "a first question about zephyr", timestamp: BASE },
+			},
+			{
+				type: "message",
+				id: "unindexed-2",
+				parentId: null,
+				timestamp: new Date(BASE + 1000).toISOString(),
+				message: { role: "user", content: "a second question", timestamp: BASE + 1000 },
+			},
+		]);
+		assert.equal((await coverageOf(store, "unindexed"))!.indexedSeq, 0, "nothing indexed it yet");
+		const router = createHistoryRouter({ cwd: PROJECT, sessionStore: () => store, budget: WIDE_BUDGET });
+		const output = (await router.search?.("history://sessions/unindexed", search("zephyr"))) ?? "";
+		assert.match(output, /history:\/\/sessions\/unindexed:1: .*a first question about zephyr/);
+	});
+
+	it("gives each new session its first turn ahead of a session far behind, and the far one every other turn", async () => {
+		const short = (id: string, count: number, from: number): SessionEntry[] =>
+			Array.from({ length: count }, (_, index) => ({
+				type: "message",
+				id: `${id}-${from + index}`,
+				parentId: null,
+				timestamp: new Date(BASE + (from + index) * 1000).toISOString(),
+				message: { role: "user", content: `${id} entry ${from + index}`, timestamp: BASE + (from + index) * 1000 },
+			}));
+		await store.create(header("far", BASE), short("far", 10_000, 1));
+		// The order in which the indexing writes to sessions, one element per run of writes to one session: a turn.
+		const turns: string[] = [];
+		const index = store.searchIndex!;
+		const recording: SessionStore = new Proxy(store, {
+			get(target, key) {
+				if (key === "searchIndex")
+					return new Proxy(index, {
+						get(inner, name) {
+							if (name === "extend")
+								return (...args: Parameters<SessionSearchIndex["extend"]>) => {
+									if (turns.at(-1) !== args[0]) turns.push(args[0]);
+									return inner.extend(...args);
+								};
+							const value = Reflect.get(inner, name, inner);
+							return typeof value === "function" ? value.bind(inner) : value;
+						},
+					});
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const indexing = startHistoryIndexing(recording)!;
+		const fresh = Array.from({ length: 6 }, (_, number) => `new${number + 1}`);
+		try {
+			// The session far behind saves once, then a burst of new sessions starts, before the indexing's first turn.
+			await store.append("far", short("far", 1, 10_001), { expectSeq: 10_000 });
+			for (const id of fresh) await store.create(header(id, BASE), short(id, 3, 1));
+			const started = performance.now();
+			while (
+				(await coverageOf(store, "far"))!.indexedSeq < 10_001 ||
+				(await Promise.all(fresh.map((id) => coverageOf(store, id)))).some((coverage) => coverage!.indexedSeq < 3)
+			) {
+				assert.ok(performance.now() - started < 60_000, "every session was indexed");
+				await sleep(20);
+			}
+		} finally {
+			await indexing.stop();
+		}
+		// Ten thousand and one entries take three turns of 4,096 (turns of one session in a row show as one). A new
+		// session goes first, at most every other turn: the session far behind advances every second turn while it
+		// waits, and every new session has its first turn within twice as many turns as there are new ones.
+		const farTurns = turns.flatMap((id, at) => (id === "far" ? [at] : []));
+		for (let at = 1; at < farTurns.length; at++)
+			assert.ok(farTurns[at]! - farTurns[at - 1]! <= 2, `the far session waited too long: ${turns.join(" ")}`);
+		for (const id of fresh)
+			assert.ok(turns.indexOf(id) <= 2 * fresh.length, `${id} waited too long: ${turns.join(" ")}`);
+	});
+
 	it("catches up older sessions in the background in one process at a time, newest first", async () => {
 		const next = random(37);
 		for (const [index, minute] of [20, 50, 10].entries()) {
