@@ -5,7 +5,7 @@ import { Type } from "typebox";
 import { afterEach, describe, test, vi } from "vitest";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
 import type { ExtensionFactory } from "../src/core/extensions/index.js";
-import { RETURNED_SETTLEMENTS } from "../src/core/tasks/agent-adapter.js";
+import { RETURNED_SETTLEMENTS, returnedSettlementsOf } from "../src/core/tasks/agent-adapter.js";
 import type { OperationId, TaskId, TaskResult } from "../src/core/tasks/contracts.js";
 import { runPrintMode } from "../src/modes/print-mode.ts";
 import { createHarness, type Harness } from "./suite/harness.js";
@@ -25,6 +25,8 @@ interface ChatOptions {
 	readonly result?: "hands-the-result" | "names-nothing" | "colliding-details";
 	/** A `tool_result` handler. */
 	readonly onToolResult?: Parameters<Parameters<ExtensionFactory>[0]["on"]>[1];
+	/** A second background subagent that finishes with the first, whose result no tool hands the model. */
+	readonly unwaited?: true;
 }
 
 /**
@@ -35,6 +37,7 @@ async function waitingChat(options: ChatOptions = {}) {
 	let harness: Harness | undefined;
 	let taskId: TaskId | undefined;
 	const gate = Promise.withResolvers<TaskResult>();
+	const unwaitedGate = Promise.withResolvers<TaskResult>();
 	const extension: ExtensionFactory = (atomic) => {
 		atomic.registerTool({
 			name: "wait_for_subagent",
@@ -45,6 +48,7 @@ async function waitingChat(options: ChatOptions = {}) {
 				const host = harness!.session.getAgentTaskHost();
 				const waited = host.waitForTask(taskId!);
 				gate.resolve({ kind: "failed", code: "fixture", message: "done" });
+				unwaitedGate.resolve({ kind: "failed", code: "fixture", message: "other done" });
 				const observed = await waited;
 				assert.ok(observed.ok && observed.value.kind === "settled");
 				const content = [{ type: "text" as const, text: "The subagent found three color levels." }];
@@ -78,6 +82,15 @@ async function waitingChat(options: ChatOptions = {}) {
 	assert.ok(started.ok);
 	taskId = started.value.taskId;
 	await host.observeAgentLaunch(taskId, { kind: "background" });
+	if (options.unwaited) {
+		const other = await host.startAgentTask(
+			{ kind: "agent", agent: "codebase-analyzer", task: "list the terminals" },
+			"other" as OperationId,
+			() => ({ result: unwaitedGate.promise, cleanup: Promise.resolve({ kind: "reaped" as const }) }),
+		);
+		assert.ok(other.ok);
+		await host.observeAgentLaunch(other.value.taskId, { kind: "background" });
+	}
 	// The notice is saved only once the answer streams: the wait returned the result first, as it often does.
 	const answering = Promise.withResolvers<void>();
 	const noticeSaved = Promise.withResolvers<void>();
@@ -131,6 +144,34 @@ describe("a subagent's completion notice after a tool returned its result (#7177
 			await modelRequests({ onToolResult: (event) => ({ details: { ...(event.details as object), seen: true } }) }),
 			2,
 		);
+	});
+
+	test("starts a turn when a notice that comes with it is of a result the model never got (#7177)", async () => {
+		// The waited subagent's notice and the other one's are admitted together after the wait returned the first.
+		assert.ok((await modelRequests({ unwaited: true })) > 2, "the other subagent's notice starts a turn");
+	});
+
+	test("takes from a tool result only the task ids it names (#7177)", () => {
+		assert.deepEqual(returnedSettlementsOf({ [RETURNED_SETTLEMENTS]: ["task-1-0-1", 7, null, "task-1-0-2"] }), [
+			"task-1-0-1",
+			"task-1-0-2",
+		]);
+		assert.deepEqual(returnedSettlementsOf({ [RETURNED_SETTLEMENTS]: "task-1-0-1" }), []);
+		assert.deepEqual(returnedSettlementsOf({ details: { taskId: "task-1-0-1" } }), []);
+	});
+
+	test("forgets the returned settlement once its notice arrived (#7177)", async () => {
+		const harness = await waitingChat();
+		await harness.session.prompt("How does chalk pick colors?");
+		const acknowledged = () =>
+			harness.sessionManager
+				.getEntries()
+				.find((entry) => entry.type === "custom" && entry.customType === "task-completion-ack");
+		await vi.waitFor(() => assert.ok(acknowledged()), { timeout: 10_000 });
+		await harness.session.agent.waitForIdle();
+		const ack = acknowledged();
+		const completionId = ack?.type === "custom" ? (ack.data as { completionId: string }).completionId : "";
+		assert.equal(harness.session.getAgentTaskHost().settlementReturned(completionId), false);
 	});
 
 	test("starts its turn when the model never got the result (#7177)", async () => {
