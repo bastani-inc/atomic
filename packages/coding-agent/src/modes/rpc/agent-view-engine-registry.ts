@@ -131,7 +131,6 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 	private watchChildInvalidations(): () => void {
 		const { session } = this.context;
 		let boundStore: OwnerTaskStore | undefined;
-		let stopStore: (() => void) | undefined;
 		let stopActions: (() => void) | undefined;
 		let stopDismiss: (() => void) | undefined;
 		let stopTranscriptBind: (() => void) | undefined;
@@ -272,7 +271,6 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 
 		const bindStore = (store: OwnerTaskStore | undefined) => {
 			if (store === boundStore) return;
-			stopStore?.();
 			stopActions?.();
 			stopDismiss?.();
 			stopTranscriptBind?.();
@@ -287,7 +285,6 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 			)
 				return;
 			const source = ownerTaskViewSource(store);
-			stopStore = store.subscribe(syncStore);
 			stopTranscriptBind = watchTaskTranscriptBindings(store.supervisor, (taskId) => {
 				const entry = tracked.get(taskId);
 				if (entry !== undefined) entry.followedFor = undefined;
@@ -341,13 +338,13 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 			: undefined;
 
 		const stopBinding = watchOwnerTaskStoreBinding(session, () => bindStore(getOwnerTaskStore(session)));
+		// The panel's subscription covers the bound store's changes too: one store change checks the subagents once.
 		const stopPanel = subscribeAgentPanel(session, () => syncStore());
 		bindStore(getOwnerTaskStore(session));
 		return () => {
 			stopIdleChildStopped?.();
 			stopPanel();
 			stopBinding();
-			stopStore?.();
 			stopActions?.();
 			stopDismiss?.();
 			stopTranscriptBind?.();
