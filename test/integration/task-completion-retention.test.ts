@@ -3,8 +3,6 @@ import type { AgentTool } from "@bastani/atomic-agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { Type } from "typebox";
 import { test, vi } from "vitest";
-import type { AgentSessionInternalSurface } from "../../packages/coding-agent/src/core/agent-session-methods.js";
-import { replaceSessionTaskOwner } from "../../packages/coding-agent/src/core/agent-session-tasks.js";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
 import type { SessionMessageEntry } from "../../packages/coding-agent/src/core/session-manager-types.js";
 import { TaskCompletionOutbox } from "../../packages/coding-agent/src/core/tasks/completion.js";
@@ -285,14 +283,13 @@ test("the outbox reports each delivered notice it recorded, never a failed one o
 	assert.deepEqual(delivered, ["task-1-0-1", "task-1-0-2"]);
 });
 
-test("a task whose task owner the session replaced still delivers its completion notice (#4385)", async () => {
+test("a task that a reload of its session stops still delivers its completion notice (#4385)", async () => {
 	const harness = await createHarness();
 	try {
 		harness.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("ok")));
 		const [agent] = await startAgents(harness, 0, 1);
 		assert.ok(agent);
-		replaceSessionTaskOwner(harness.session as unknown as AgentSessionInternalSurface);
-		finishAgents([agent], 0);
+		await harness.session.reload();
 		await delivered(harness, 1);
 		assert.ok(cards(harness).has(agent.taskId));
 	} finally {

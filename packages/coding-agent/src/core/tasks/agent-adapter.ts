@@ -319,6 +319,20 @@ export class AgentTaskHost {
 		return this.supervisor.closeTaskOwner(this.owner, cause);
 	}
 
+	/**
+	 * The owning session reloads: its commands that wait for a shell-command slot never start, while the commands that
+	 * run go on. Resolves once those cancelled have settled.
+	 */
+	retireUnstartedCommands(): Promise<void> {
+		return this.supervisor.retireUnstartedCommands(this.owner);
+	}
+
+	/** Marks `taskId` as stopped by a reload of the owning session, so its notice says so if it ends cancelled. */
+	noteReloadStop(taskId: C.TaskId): void {
+		const task = this.resolveTask(taskId);
+		if (task.ok) this.supervisor.noteReloadStop(task.value);
+	}
+
 	/** Clear a disconnected launching session's heartbeat backpressure state. */
 	clearSessionHeartbeatState(sessionId: string): void {
 		this.heartbeats.clearSessionState(sessionId);

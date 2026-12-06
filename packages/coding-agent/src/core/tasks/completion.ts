@@ -159,7 +159,12 @@ export function taskNoticeLine(
 		return {
 			status: "paused",
 			label,
-			outcome: result.cause === "quit" ? "quit · awaiting resume" : "paused · awaiting resume",
+			outcome:
+				result.cause === "quit"
+					? result.reload
+						? "quit by /reload · awaiting resume"
+						: "quit · awaiting resume"
+					: "paused · awaiting resume",
 			...facts,
 		};
 	// A shell is stopped with kill, which the agent calls as well as the user, or from /tasks: its line names neither.
@@ -535,6 +540,9 @@ export function formatTaskCompletion(
 			? cancelReasonText(result)
 			: undefined;
 	const interruptedByRestart = envelope.interruptedByRestart === true;
+	// A reload stops a command that waits for a shell-command slot before it starts.
+	const neverStartedByReload = kind === "command" && result.kind === "cancelled" && result.reload === true;
+	const quitBy = result.kind === "cancelled" && result.reload === true ? "quit by /reload" : "quit";
 	// A subagent that completed or failed keeps its session: resume continues it with a follow-up.
 	const finishedAgent = kind === "agent" && result.kind !== "cancelled" && !interruptedByRestart;
 	const status = waitingOn
@@ -547,7 +555,7 @@ export function formatTaskCompletion(
 					? "stopped by a pause"
 					: resumable
 						? result.cause === "quit"
-							? "quit · paused, awaiting resume"
+							? `${quitBy} · paused, awaiting resume`
 							: "paused · awaiting resume"
 						: kind === "agent" && result.kind === "cancelled" && result.cause === "user"
 							? "killed (non-resumable)"
@@ -594,12 +602,14 @@ export function formatTaskCompletion(
 					: pausedUnknownKind
 						? "A pause stopped this task before it finished; the user did not stop it for good. When work resumes, redo or continue the interrupted step as needed."
 						: resumable
-							? `It was ${result.cause === "quit" ? "quit" : "paused"}, not cancelled: it is paused and stays resumable from its own session. Resume it with subagent({ action: "resume", id: "${resumeId(envelope, task)}" }), adding message to steer it, when its work is needed; otherwise leave it paused.`
-							: timedOut
-								? `Its execution timeout stopped it${result.executionTimeoutMs === undefined ? "" : ` after ${formatTimeoutSeconds(result.executionTimeoutMs)}`}, before it finished. If its result is still needed, run it again with a larger timeout, or with none so it runs until it finishes.`
-								: finishedAgent
-									? `This execution has ended. Do not restart it merely to retrieve its result. ${finishedSubagentResumeText(resumeId(envelope, task))}${intercomTarget ? ` Once resumed, it takes Intercom messages again as ${completionTitleText(intercomTarget)}.` : ""} The user can inspect retained output with /tasks.`
-									: "This execution has ended. Do not restart it merely to retrieve its result. The user can inspect retained output with /tasks.",
+							? `It was ${result.cause === "quit" ? quitBy : "paused"}, not cancelled: it is paused and stays resumable from its own session. Resume it with subagent({ action: "resume", id: "${resumeId(envelope, task)}" }), adding message to steer it, when its work is needed; otherwise leave it paused.`
+							: neverStartedByReload
+								? "/reload stopped this command while it waited for a shell-command slot, so it never ran. If its result is still needed, run the command again."
+								: timedOut
+									? `Its execution timeout stopped it${result.executionTimeoutMs === undefined ? "" : ` after ${formatTimeoutSeconds(result.executionTimeoutMs)}`}, before it finished. If its result is still needed, run it again with a larger timeout, or with none so it runs until it finishes.`
+									: finishedAgent
+										? `This execution has ended. Do not restart it merely to retrieve its result. ${finishedSubagentResumeText(resumeId(envelope, task))}${intercomTarget ? ` Once resumed, it takes Intercom messages again as ${completionTitleText(intercomTarget)}.` : ""} The user can inspect retained output with /tasks.`
+										: "This execution has ended. Do not restart it merely to retrieve its result. The user can inspect retained output with /tasks.",
 	);
 	return lines.join("\n");
 }

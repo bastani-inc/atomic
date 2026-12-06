@@ -640,6 +640,12 @@ const { session } = await createAgentSession({ resourceLoader: loader });
 #### Reload lifecycle and resource ownership {#reload-lifecycle-and-resource-ownership}
 
 - **Transactional vs. ordinary reload:** When `/reload` (or `session.reload()`) runs transactionally, Atomic loads and initializes the next extension generation before retiring the previous one. If the reload fails, the previous generation stays active; in an ordinary (non-transactional) reload, failure leaves extensions unloaded. Both clean up newly acquired resources and report cleanup failures through an `AggregateError` tagged with `code: "ShutdownFailed"`.
+- **Background tasks across reload:** `session.reload()` reloads settings and extensions, not processes. It keeps the session's task owner, so `ctx.getAgentTaskHost()` returns the same owner before and after the reload:
+  - Background shells keep running. The `bash`, `powershell`, and `kill` tools take the task IDs they had before the reload, and completion notices arrive after the reload.
+  - While the reload runs, the owner refuses new launches, including a subagent's shells, with `Task owner is closed`.
+  - A shell command still queued for a slot never starts. It settles as `{ kind: "cancelled", cause: "owner-close", reload: true }`.
+  - Each running subagent is quit through the extension that launched it, the way `subagent({ action: "quit", id })` quits it. It settles with `cause: "quit"` and `reload: true` and stays resumable. A subagent that no extension quits is cancelled with `cause: "owner-close"` and `reload: true`.
+  - Background `history-N` tasks are cancelled.
 - **Publishing state safely on reload:** Acquire shared resources in `session_start` (or register `session_shutdown` immediately if acquired earlier). To avoid leaking partial state when a reload rolls back, wrap side effects (such as emitting a "ready" event or registering global handles) with `publishExtensionContextEffect(ctx, effect)` — it runs only if the reload succeeds (`"start"` phase after the old generation retires, or `"commit"` phase synchronously right before the swap). Register synchronous teardown for when a generation retires with `registerExtensionContextRetirementEffect(ctx, dispose)`. Never cache `ctx.ui` across reloads.
 
 ```typescript
@@ -1132,7 +1138,7 @@ Once `dispose()` resolves, nothing the session started is still writing to its s
 - Disposal failures reject with an `AggregateError` tagged with `code: "ShutdownFailed"` (not an exported class); inspect `error.errors` for individual component failures. A failed close still leaves the session closed.
 - Settings persistence failures can reject disposal; repair storage and repeat the write before closing (`dispose()` does not drain `SettingsManager.drainErrors()`).
 - Caller-supplied settings, storage, and model runtimes remain caller-owned. Do not add manual MCP or Intercom teardown.
-- `AgentSessionRuntime` uses the same awaited close during session replacement and transfers bindings before the replacement starts. Reload invalidates stale input requests and subscriptions so late replies cannot authorize new work.
+- `AgentSessionRuntime` uses the same awaited close during session replacement and transfers bindings before the replacement starts. Reload invalidates stale input requests and subscriptions so late replies cannot authorize new work, and it keeps the session's background shells running (see [Background tasks across reload](#reload-lifecycle-and-resource-ownership)).
 - Duplicate `executeBash()` IDs act as correlation IDs: `abortBash(id)` cancels every active call with that ID.
 
 For reload, replacement, and resource ownership patterns, see [Draining work on reload and shutdown](/sdk#finishing-admitted-work).

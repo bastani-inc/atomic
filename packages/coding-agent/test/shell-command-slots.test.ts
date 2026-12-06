@@ -156,6 +156,66 @@ test.runIf(posix)("closing the owner ends its queued commands without running th
 	}
 });
 
+test.runIf(posix)(
+	"a reload stops the commands still waiting for a slot before they start; running ones go on and the queue moves",
+	async () => {
+		const run = harness({ maxShellCommands: 1 });
+		try {
+			const first = await run.launch("first");
+			const queued = await run.launch("queued");
+			assert.ok(await until(() => run.ran("first")));
+			await run.host.retireUnstartedCommands();
+			const stopped = await run.supervisor.waitForTask(queued, 0);
+			assert.ok(stopped.ok);
+			assert.deepEqual(stopped.value.kind === "settled" && stopped.value.result, {
+				kind: "cancelled",
+				cause: "owner-close",
+				reload: true,
+			});
+			assert.ok(await until(() => run.supervisor.commandSlotUsage().waiting === 0), "it left the queue");
+			const after = await run.launch("after");
+			assert.equal(run.supervisor.commandSlotPlace(after)?.ahead, 0);
+			await run.stop(first);
+			assert.ok(await until(() => run.ran("after")), "the next launch gets the slot");
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			assert.equal(run.ran("queued"), false, "the stopped command never ran");
+			await run.stop(after);
+		} finally {
+			await run.close();
+		}
+	},
+);
+
+test.runIf(posix)(
+	"a command whose launch is still being admitted when the session reloads never starts and holds no slot",
+	async () => {
+		const run = harness({ maxShellCommands: 1 });
+		try {
+			const first = await run.launch("first");
+			const launching = run.supervisor.startCommandTask(
+				run.host.ownerBinding.owner,
+				{ kind: "command", command: `touch '${run.dir}/late'; read value`, terminal: { kind: "pipe" } },
+				crypto.randomUUID() as OperationId,
+			);
+			// The claim is made at once; its task is admitted later.
+			await run.host.retireUnstartedCommands();
+			const started = await launching;
+			assert.ok(started.ok);
+			const stopped = await run.supervisor.waitForTask(started.value, 15_000);
+			assert.ok(stopped.ok && stopped.value.kind === "settled");
+			assert.deepEqual(stopped.value.result, { kind: "cancelled", cause: "owner-close", reload: true });
+			assert.ok(await until(() => run.supervisor.commandSlotUsage().waiting === 0));
+			await run.stop(first);
+			const after = await run.launch("after");
+			assert.ok(await until(() => run.ran("after")), "no slot was kept for the stopped command");
+			assert.equal(run.ran("late"), false);
+			await run.stop(after);
+		} finally {
+			await run.close();
+		}
+	},
+);
+
 test.runIf(posix)("a queued command that started holds its slot until it ends (#7111)", async () => {
 	const run = harness({ maxShellCommands: 1 });
 	try {
