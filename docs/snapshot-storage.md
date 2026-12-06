@@ -78,6 +78,23 @@ Each backend enforces content integrity on upload, deduplication, and repair whi
 - **Stalled transfers:** Each request attempt runs under two clocks. `tuning.requestTimeoutMs` (default 60 seconds) bounds the whole attempt, including reading its response body. `tuning.idleTimeoutMs` (default 30 seconds) abandons the attempt when no bytes move for that long: no response headers arrive, the response body stops arriving, or the server stops reading the request body. The idle clock restarts with every chunk, so a slow transfer that keeps moving isn't cut off. After the client hands the last request byte to the operating system, the server has `idleTimeoutMs` to start its response. Both clocks apply in Node.js and in the Bun runtime of the released `atomic` binary, on direct connections, through a forward proxy for `http://` endpoints, and through a `CONNECT` tunnel for `https://` endpoints. `snapshotHttpFetch` enforces the idle clock itself, because Bun's `fetch` ignores undici's timeouts. When the body of an error response stalls, the attempt fails on that stall instead of on a status code whose error details never arrived. A stalled attempt fails with a retryable `unreachable` error whose message names `snapshots.tuning.idleTimeoutMs`, and the store retries it.
 - **Ranged reads:** `get(key, { range })` skips the SHA-256 check, so it returns bytes only when the response is exactly the requested range: a `206` whose `Content-Range` names the requested bytes as a valid interval (the end clamped to the object's last byte) and whose body has that length, or a `200` without `Content-Range` that carries the whole object for a range that starts at byte 0 and covers it. The headers are checked before the body is read, and the body is read only up to the range's length, so a proxy that drops the `Range` header or a server that sends too much fails with `corrupt` without buffering the rest.
 
+### Error classification
+
+Every backend turns an answer into one `SnapshotStoreError` code, so a caller can tell a refused request from an outage. The following table lists the codes whose meaning depends on how a service answered:
+
+| Answer | Code | Retried |
+| --- | --- | --- |
+| The bucket or container doesn't exist (`NoSuchBucket`, `ContainerNotFound`, a GCS "bucket does not exist") | `storage-not-found` | No |
+| The object doesn't exist | `not-found` | No |
+| HTTP 429 or 503, or a throttling error code | `throttled` | Yes |
+| Any other HTTP 5xx except 501, HTTP 408, an S3 `RequestTimeout`, or no answer at all | `unreachable` | Yes, unless the failure isn't transient |
+| HTTP 501, or a 4xx that no other code covers (for example S3 `InvalidPart` or `MalformedXML`) | `request-rejected` | No |
+| A host-supplied Azure SAS with no signature, or one Azure calls malformed or tampered | `credentials-invalid` | No |
+| A host-supplied Azure SAS past its own `se` expiry, even when the credential file names a later `expiresAt` | `credentials-expired` | Yes, after the host refreshes it |
+| An Azure storage firewall or private endpoint refusing this machine's network (`AuthorizationFailure`) | `access-denied`, with a hint that names the account's network rules | No |
+
+A missing bucket or container is never reported as a missing object by `get` or `getHead`, so a caller never reads it as "no chain head yet". On S3, where a `HEAD` answer has no body, `getHead` confirms a missing head with a `GET` that names a missing bucket; that costs one extra request only when the chain has no head yet, such as the first save of a chain. S3's `head` and `getToFile` start with a `HEAD` and make no extra request, so on a missing bucket they answer as for a missing object: `head` returns `undefined` and `getToFile` returns `false`. A refusal message names the HTTP status and, when it's a known service code, that code, and never repeats the service's own message. A message about an unreachable endpoint names the endpoint and, on S3, where it came from (`s3.endpoint`, `AWS_ENDPOINT_URL_S3`, or `AWS_ENDPOINT_URL`), and describes the operation in plain words. When neither credentials in the environment nor the cloud's sign-in package are available, the message says that no credentials were found and lists the environment variables first, then the package to install for profiles, sign-in, and managed identities.
+
 ## 3. Hot-path least privilege and lock-free garbage collection
 
 A host that sleeps sessions and wakes them on fresh VMs may grant a runner only prefix-scoped read, create, and write permissions (`sp=rcw` on Azure — no `list`, no `delete`, and no container or account calls).

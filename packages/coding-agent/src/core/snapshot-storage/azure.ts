@@ -33,7 +33,15 @@ import { createReadStream } from "node:fs";
 import { Readable } from "node:stream";
 import { type AmbientTokenFailure, AmbientTokenSource, transientTokenFailure } from "./ambient-token.js";
 import { HostCredentialManager } from "./credentials.js";
-import { SNAPSHOT_CLOUD_STORAGE_DOCS_URL, SnapshotConfigError, SnapshotStoreError } from "./errors.js";
+import {
+	describeSnapshotStorageOperation,
+	knownRejectionCode,
+	refusalCause,
+	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
+	SnapshotConfigError,
+	SnapshotStoreError,
+	snapshotEndpointOrigin,
+} from "./errors.js";
 import { chainConflictError, isSameChainHeadWrite } from "./local.js";
 import {
 	defaultOptionalSdkSearchPaths,
@@ -292,8 +300,17 @@ function isExplicitlyExpiredAzureError(error: unknown): boolean {
 		msg.includes("expired") ||
 		msg.includes("lifetime validation failed") ||
 		msg.includes("signed expiry time") ||
-		msg.includes("not valid before")
+		msg.includes("not valid before") ||
+		msg.includes("not valid in the specified time frame")
 	);
+}
+
+/** Azure's answer to a SAS whose signature or fields are wrong, as opposed to an expired one. */
+function isInvalidSasAzureError(error: unknown): boolean {
+	const err = error as AzureHttpError | undefined;
+	if (err?.statusCode !== 403 || err.errorCode !== "AuthenticationFailed") return false;
+	const msg = String(err.message ?? "").toLowerCase();
+	return msg.includes("signature did not match") || msg.includes("not well formed") || msg.includes("is mandatory");
 }
 
 function isExpiredAuthAzureError(error: unknown, credManager?: HostCredentialManager): boolean {
@@ -301,6 +318,7 @@ function isExpiredAuthAzureError(error: unknown, credManager?: HostCredentialMan
 	const status = err?.statusCode;
 	if (status !== 401 && status !== 403) return false;
 	if (status === 401) return true;
+	if (isInvalidSasAzureError(error)) return false;
 	if (isExplicitlyExpiredAzureError(error)) return true;
 	if (credManager?.isCurrentlyExpired()) return true;
 	if (credManager?.isKnownUnexpired()) return false;
@@ -740,6 +758,19 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 		const rawMsg = error instanceof Error ? error.message : String(error);
 		const targetDesc = key ? `"${key}" under ${this.url}` : this.url;
 
+		if (this.hostCredentials !== undefined && isInvalidSasAzureError(error)) {
+			return new SnapshotStoreError({
+				code: "credentials-invalid",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: status,
+				summary: `Azure rejected the host-supplied SAS as invalid while ${describeSnapshotStorageOperation(operation)} ${targetDesc}`,
+				hint: "The SAS signature or fields are wrong, so refreshing the same SAS won't help; mint a new SAS for this prefix.",
+				retryable: false,
+				cause: refusalCause("Azure Blob Storage", status, code),
+			});
+		}
 		const hostExpired = this.hostCredentials !== undefined && isExpiredAuthAzureError(error, this.hostCredentials);
 		if (status === 401 || hostExpired) {
 			return new SnapshotStoreError({
@@ -755,6 +786,19 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 						: `Sign in with \`az login\`, configure DefaultAzureCredential (managed identity, workload identity, or AZURE_* env vars), or check ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
 				retryable: this.hostCredentials !== undefined,
 				cause: error,
+			});
+		}
+		if (status === 403 && code === "AuthorizationFailure") {
+			return new SnapshotStoreError({
+				code: "access-denied",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: 403,
+				summary: `Azure storage account "${this.parsed.account}" refused this machine's network (AuthorizationFailure) while ${describeSnapshotStorageOperation(operation)} ${targetDesc}`,
+				hint: "Check the account's firewall and virtual network rules and its private endpoints. A VM in the same region as the account reaches it over Azure's network, where IP rules don't apply: allow the VM's subnet instead, for example `az storage account network-rule add --subnet SUBNET_ID`.",
+				retryable: false,
+				cause: refusalCause("Azure Blob Storage", status, code),
 			});
 		}
 		if (status === 403) {
@@ -779,15 +823,15 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 		}
 		if (code === "ContainerNotFound") {
 			return new SnapshotStoreError({
-				code: "not-found",
+				code: "storage-not-found",
 				storageUrl: this.url,
 				key,
 				operation,
 				statusCode: 404,
 				summary: `Azure container "${this.parsed.container}" does not exist (or is not visible to these credentials)`,
-				hint: `Create container "${this.parsed.container}" in storage account "${this.parsed.account}" before enabling snapshots.`,
+				hint: `Check the account and container names in the storage URL, or create container "${this.parsed.container}" in storage account "${this.parsed.account}".`,
 				retryable: false,
-				cause: error,
+				cause: refusalCause("Azure Blob Storage", status, code),
 			});
 		}
 		if (status === 404 || code === "BlobNotFound") {
@@ -862,6 +906,36 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				retryAfter,
 			);
 		}
+		if (status === 408) {
+			return new SnapshotStoreError({
+				code: "unreachable",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: status,
+				summary: `Azure Blob Storage timed out waiting for the request while ${describeSnapshotStorageOperation(operation)} ${targetDesc}`,
+				hint: "Atomic retries the request automatically; check the network if this repeats.",
+				retryable: true,
+				cause: refusalCause("Azure Blob Storage", status, code),
+			});
+		}
+		if (status === 501 || (status !== undefined && status >= 400 && status < 500)) {
+			const shownCode = knownRejectionCode(code);
+			return new SnapshotStoreError({
+				code: "request-rejected",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: status,
+				summary: `Azure Blob Storage refused the request with HTTP ${status}${shownCode === undefined ? "" : ` ${shownCode}`} while ${describeSnapshotStorageOperation(operation)} ${targetDesc}`,
+				hint:
+					status === 501
+						? "The service does not implement this request; retrying won't help."
+						: "Retrying the same request won't help. Check the storage URL and settings, or report this answer if they are correct.",
+				retryable: false,
+				cause: refusalCause("Azure Blob Storage", status, code),
+			});
+		}
 		if (status !== undefined && status >= 500) {
 			const retryAfter = parseRetryAfterMs(httpErr?.retryAfter);
 			return attachRetryAfterMs(
@@ -907,8 +981,8 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 			key,
 			operation,
 			statusCode: status,
-			summary: `Azure Blob Storage ${operation} failed on ${targetDesc}: ${rawMsg}`,
-			hint: "Check network connectivity, proxy settings, and storage account firewall rules.",
+			summary: `Couldn't reach ${snapshotEndpointOrigin(this.authState.endpoint)} while ${describeSnapshotStorageOperation(operation)} ${targetDesc}: ${rawMsg}`,
+			hint: "Check that the endpoint is right and reachable from this machine, including proxy settings and the storage account's network rules.",
 			retryable: networkTransient,
 			cause: error,
 		});

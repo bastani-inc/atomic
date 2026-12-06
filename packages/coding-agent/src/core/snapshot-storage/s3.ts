@@ -27,7 +27,14 @@ import { createReadStream } from "node:fs";
 import { Readable } from "node:stream";
 import { type AmbientTokenFailure, AmbientTokenSource, transientTokenFailure } from "./ambient-token.js";
 import { HostCredentialManager } from "./credentials.js";
-import { SNAPSHOT_CLOUD_STORAGE_DOCS_URL, SnapshotStoreError } from "./errors.js";
+import {
+	describeSnapshotStorageOperation,
+	knownRejectionCode,
+	refusalCause,
+	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
+	SnapshotStoreError,
+	snapshotEndpointOrigin,
+} from "./errors.js";
 import { chainConflictError, isSameChainHeadWrite } from "./local.js";
 import {
 	defaultOptionalSdkSearchPaths,
@@ -336,6 +343,8 @@ function isExpiredAuthS3Error(error: unknown, credManager?: HostCredentialManage
 
 /** True only when the server says it does not support a checksum header; any other answer keeps checksums on. */
 function isChecksumUnsupportedError(error: unknown): boolean {
+	const fact = (error as { checksumUnsupported?: unknown } | undefined)?.checksumUnsupported;
+	if (typeof fact === "boolean") return fact;
 	const err = error as S3HttpError | undefined;
 	const status = err?.statusCode;
 	const code = (err?.errorCode ?? "").toLowerCase();
@@ -400,7 +409,8 @@ function xmlRootLocalName(text: string): string | undefined {
 /**
  * S3 can answer CompleteMultipartUpload with HTTP 200 and an `<Error>` document. Anything but a
  * `<CompleteMultipartUploadResult>` is raised like the HTTP error it stands for: a lost conditional create is a
- * precondition failure, a server error or an unrecognized answer is retried.
+ * precondition failure, a missing upload is a 404 so the caller checks whether an earlier attempt already completed it,
+ * and a server error or an unrecognized answer is retried.
  */
 function throwUnlessCompleteResult(text: string): void {
 	const root = xmlRootLocalName(text);
@@ -416,11 +426,13 @@ function throwUnlessCompleteResult(text: string): void {
 	(err as { statusCode?: number }).statusCode =
 		errorCode === "PreconditionFailed"
 			? 412
-			: errorCode === "SlowDown"
-				? 503
-				: errorCode === "InternalError"
-					? 500
-					: 400;
+			: errorCode === "NoSuchUpload"
+				? 404
+				: errorCode === "SlowDown"
+					? 503
+					: errorCode === "InternalError"
+						? 500
+						: 400;
 	(err as { errorCode?: string }).errorCode = errorCode;
 	throw err;
 }
@@ -451,6 +463,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 	private readonly hostCredentials?: HostCredentialManager;
 	private readonly region: string;
 	private readonly endpoint?: string;
+	private readonly endpointSource?: string;
 	private readonly forcePathStyle: boolean;
 	private readonly proxy?: ResolvedProxyConfig;
 	private readonly hasExplicitPartBytes: boolean;
@@ -482,6 +495,13 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		const env = options.env ?? process.env;
 		this.endpoint =
 			options.s3?.endpoint?.trim() || env.AWS_ENDPOINT_URL_S3?.trim() || env.AWS_ENDPOINT_URL?.trim() || undefined;
+		this.endpointSource = options.s3?.endpoint?.trim()
+			? "s3.endpoint"
+			: env.AWS_ENDPOINT_URL_S3?.trim()
+				? "AWS_ENDPOINT_URL_S3"
+				: env.AWS_ENDPOINT_URL?.trim()
+					? "AWS_ENDPOINT_URL"
+					: undefined;
 		this.region =
 			options.s3?.region?.trim() || env.AWS_REGION?.trim() || env.AWS_DEFAULT_REGION?.trim() || "us-east-1";
 		this.forcePathStyle =
@@ -1028,15 +1048,15 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		}
 		if (code === "NoSuchBucket") {
 			return new SnapshotStoreError({
-				code: "not-found",
+				code: "storage-not-found",
 				storageUrl: this.url,
 				key,
 				operation,
 				statusCode: 404,
 				summary: `S3 bucket "${this.parsed.bucket}" does not exist (or is not visible to these credentials)`,
-				hint: `Create bucket "${this.parsed.bucket}" and verify snapshots.s3.region / endpoint settings.`,
+				hint: `Check the bucket name, region, and endpoint in the storage URL, or create bucket "${this.parsed.bucket}".`,
 				retryable: false,
-				cause: error,
+				cause: refusalCause("S3", status, code),
 			});
 		}
 		if (status === 404 || code === "NoSuchKey" || code === "NotFound") {
@@ -1105,6 +1125,36 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				retryAfter,
 			);
 		}
+		if (status === 408 || code === "RequestTimeout") {
+			return new SnapshotStoreError({
+				code: "unreachable",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: status,
+				summary: `S3 timed out waiting for the request body while ${describeSnapshotStorageOperation(operation)} ${targetDesc}`,
+				hint: "Atomic retries the request automatically; check the network if this repeats.",
+				retryable: true,
+				cause: refusalCause("S3", status, code),
+			});
+		}
+		if (status === 501 || (status !== undefined && status >= 400 && status < 500)) {
+			const shownCode = knownRejectionCode(code);
+			return new SnapshotStoreError({
+				code: "request-rejected",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: status,
+				summary: `S3 refused the request with HTTP ${status}${shownCode === undefined ? "" : ` ${shownCode}`} while ${describeSnapshotStorageOperation(operation)} ${targetDesc}`,
+				hint:
+					status === 501
+						? "The service or S3-compatible server does not implement this request; retrying won't help."
+						: "Retrying the same request won't help. Check the storage URL and settings, or report this answer if they are correct.",
+				retryable: false,
+				cause: refusalCause("S3", status, code, { checksumUnsupported: isChecksumUnsupportedError(error) }),
+			});
+		}
 		if (status !== undefined && status >= 500) {
 			const retryAfter = parseRetryAfterMs(httpErr?.retryAfter);
 			return attachRetryAfterMs(
@@ -1123,14 +1173,18 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 			);
 		}
 		const networkTransient = isTransientNetworkError(error);
+		const endpointDesc =
+			this.endpoint === undefined
+				? `S3 in region ${this.region}`
+				: `${snapshotEndpointOrigin(this.endpoint)} (from ${this.endpointSource})`;
 		return new SnapshotStoreError({
 			code: "unreachable",
 			storageUrl: this.url,
 			key,
 			operation,
 			statusCode: status,
-			summary: `S3 snapshot storage ${operation} failed on ${targetDesc}: ${rawMsg}`,
-			hint: "Check endpoint URL, region, proxy settings, and network connectivity.",
+			summary: `Couldn't reach ${endpointDesc} while ${describeSnapshotStorageOperation(operation)} ${targetDesc}: ${rawMsg}`,
+			hint: "Check that the endpoint and region are right and reachable from this machine, including proxy settings and network rules.",
 			retryable: networkTransient,
 			cause: error,
 		});
@@ -3224,7 +3278,12 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 	): Promise<SnapshotChainHeadState | undefined> {
 		const key = chainHeadObjectKey(chainId);
 		const meta = await this.head(key, { signal: options?.signal });
-		if (meta === undefined) return undefined;
+		if (meta === undefined) {
+			// A HEAD answer has no body, so a missing bucket and a missing head both read 404 there. A GET names the
+			// difference: it throws storage-not-found for a missing bucket.
+			await this.get(key, { signal: options?.signal });
+			return undefined;
+		}
 		const bytes = await this.get(key, { signal: options?.signal });
 		if (bytes === undefined) return undefined;
 		let head: SnapshotChainHead;

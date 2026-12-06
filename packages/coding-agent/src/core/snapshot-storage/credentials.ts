@@ -104,13 +104,21 @@ export function validateHostCredential(
 			});
 		}
 		const cleanSas = record.sas.trim().replace(/^\?/u, "");
+		const sasParams = new URLSearchParams(cleanSas);
+		if (!sasParams.get("sig")) {
+			throw new SnapshotStoreError({
+				code: "credentials-invalid",
+				storageUrl,
+				summary: `${originLabel} (azure-sas) holds no usable SAS: it has no "sig" parameter`,
+				hint: 'Write the SAS query string that Azure returned, for example "sv=...&se=...&sr=d&sp=rcw&sig=...".',
+				retryable: false,
+			});
+		}
+		// The SAS's own expiry wins over a later expiresAt in the file: Azure refuses the SAS after `se`.
 		let effectiveExpiresAtMs = expiresAtMs;
-		if (effectiveExpiresAtMs === undefined) {
-			const se = new URLSearchParams(cleanSas).get("se");
-			if (se) {
-				const parsedSe = Date.parse(se);
-				if (!Number.isNaN(parsedSe)) effectiveExpiresAtMs = parsedSe;
-			}
+		const seMs = Date.parse(sasParams.get("se") ?? "");
+		if (!Number.isNaN(seMs)) {
+			effectiveExpiresAtMs = effectiveExpiresAtMs === undefined ? seMs : Math.min(effectiveExpiresAtMs, seMs);
 		}
 		const effectiveExpiresAtIso =
 			effectiveExpiresAtMs === undefined ? undefined : new Date(effectiveExpiresAtMs).toISOString();
