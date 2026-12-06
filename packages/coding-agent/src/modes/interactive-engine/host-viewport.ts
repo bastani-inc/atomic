@@ -268,6 +268,12 @@ export interface HostViewportEnds {
 	readonly after?: boolean;
 }
 
+/** How far a cursor page moves. */
+export interface HostViewportCursorPage {
+	/** The items a cursor page moves past, such as `/tasks`' ten; one screen of rows without it. */
+	readonly cursorPage?: number;
+}
+
 /** A page: the rows shown less two, at least four (as the transcript's viewport pages). */
 function pageRows(shown: number): number {
 	return Math.max(4, shown - 2);
@@ -286,7 +292,7 @@ export function moveHostViewport(
 	position: ViewportPosition,
 	height: number,
 	move: HostViewportMove,
-	ends: HostViewportEnds = {},
+	ends: HostViewportEnds & HostViewportCursorPage = {},
 ): ViewportPosition | undefined {
 	const shown = bodyHeight(document, height);
 	const last = Math.max(0, document.body.length - shown);
@@ -345,7 +351,7 @@ function moveCursor(
 		| "previousMark"
 		| "nextMark"
 	>,
-	ends: HostViewportEnds,
+	ends: HostViewportEnds & HostViewportCursorPage,
 ): ViewportPosition | undefined {
 	const items = selectableItems(document);
 	if (items.length === 0) return undefined;
@@ -357,7 +363,12 @@ function moveCursor(
 	else if (at < 0) next = undefined;
 	else if (move === "cursorDown") next = items[at + 1];
 	else if (move === "cursorUp") next = items[at - 1];
-	else if (move === "cursorPageDown") {
+	else if (ends.cursorPage !== undefined) {
+		// A page of items: it stops at the first or last item, unless the component has more beyond it.
+		const target = at + (move === "cursorPageDown" ? ends.cursorPage : -ends.cursorPage);
+		const past = target < 0 ? ends.before : target >= items.length ? ends.after : false;
+		next = past ? undefined : items[Math.max(0, Math.min(items.length - 1, target))];
+	} else if (move === "cursorPageDown") {
 		const target = items[at]!.first + shown;
 		const later = items.slice(at + 1);
 		next =
@@ -510,15 +521,18 @@ export interface HostViewportRequest {
 }
 
 /** What a component that lets the host own its viewport answers from `hostViewport()`. */
-export interface HostViewportSpec extends HostViewportShape, HostViewportEnds {
+export interface HostViewportSpec extends HostViewportShape, HostViewportEnds, HostViewportCursorPage {
 	/** The rows the component shows at most; the rows the host gives it by default. */
 	readonly height?: number;
 	/** Blank rows fill the scrolled rows to the height, so the foot keeps the bottom rows (a chat's form). */
 	readonly fill?: true;
 	/** The keys of each move the host makes itself: keybinding ids (`tui.select.up`) or key names (`pageUp`). */
 	readonly keys: Readonly<Partial<Record<HostViewportMove, readonly string[]>>>;
-	/** Rows a wheel step scrolls, or `"auto"` to follow the wheel's speed; the host leaves the wheel alone without it. */
-	readonly wheel?: number | "auto";
+	/**
+	 * Rows a wheel step scrolls, `"auto"` to follow the wheel's speed, or `"cursor"` to move the cursor one item a step,
+	 * as a list's own wheel does; the host leaves the wheel alone without it.
+	 */
+	readonly wheel?: number | "auto" | "cursor";
 	readonly request?: HostViewportRequest;
 	/**
 	 * A scrollbar in the last column of the scrolled rows: always, or for a moment after the reader's position changes
@@ -563,6 +577,23 @@ export function hostViewportOf(component: object): HostViewportSpec | undefined 
 	return (component as Partial<HostViewportComponent>).hostViewport?.();
 }
 
+/** The engine TUIs of components the host shows, each with whether its host owns viewports. */
+const hostViewportTuis = new WeakMap<object, () => boolean>();
+
+/** Mark `tui` as the engine TUI of a component the host shows; `owns` says whether that host owns viewports now. */
+export function registerHostViewportTui(tui: object, owns: () => boolean): void {
+	hostViewportTuis.set(tui, owns);
+}
+
+/**
+ * Whether the host can own the viewport of the component `tui` draws for: only for an engine component whose host says
+ * so when it asks for frames. A component that answers `hostViewport()` draws its whole document only then, and the
+ * rows that fit otherwise: in the TUI of the process it runs in, and for a host that does not say so.
+ */
+export function hostOwnsViewport(tui: object): boolean {
+	return hostViewportTuis.get(tui)?.() === true;
+}
+
 const MOVES: readonly HostViewportMove[] = [
 	"lineUp",
 	"lineDown",
@@ -601,7 +632,8 @@ export function parseHostViewportFrame(value: unknown): HostViewportFrame | unde
 	}
 	const height = count(record.height);
 	const away = count(record.away);
-	const wheel = record.wheel === "auto" ? "auto" : count(record.wheel);
+	const cursorPage = count(record.cursorPage);
+	const wheel = record.wheel === "auto" || record.wheel === "cursor" ? record.wheel : count(record.wheel);
 	const request = record.request as Record<string, unknown> | undefined;
 	const version = count(request?.version);
 	const seen = count(request?.seen);
@@ -617,6 +649,7 @@ export function parseHostViewportFrame(value: unknown): HostViewportFrame | unde
 			? { scrollbar: { mode: scrollbar.mode, thumb: scrollbar.thumb, track: scrollbar.track } }
 			: {}),
 		...(height === undefined ? {} : { height }),
+		...(cursorPage === undefined || cursorPage === 0 ? {} : { cursorPage }),
 		...(record.fill === true ? { fill: true as const } : {}),
 		...(record.follow === true ? { follow: true } : {}),
 		...(record.before === true ? { before: true } : {}),

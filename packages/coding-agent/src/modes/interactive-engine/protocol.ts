@@ -354,6 +354,11 @@ export type InteractiveEngineCommand =
 			/** The host applies frames sent as changes to the frame it holds (`base`, `splice`). */
 			frameDiffs?: true;
 			/**
+			 * The host owns the viewport of a component whose frames carry `viewport`. Such a component draws its whole
+			 * document only for a host that says so, and the rows that fit otherwise.
+			 */
+			hostViewports?: true;
+			/**
 			 * The frame the host holds, so the frame answering this request can be sent as a change to it when it is the
 			 * last frame the engine sent. Absent when the host holds none; the answer is then whole.
 			 */
@@ -1088,6 +1093,7 @@ export function parseInteractiveEngineCommand(line: string): InteractiveEngineCo
 				: {}),
 			...(hostMode === undefined ? {} : { hostMode }),
 			...(value.frameDiffs === true ? { frameDiffs: true as const } : {}),
+			...(value.hostViewports === true ? { hostViewports: true as const } : {}),
 			...(isJsonObject(value.held) && typeof value.held.stream === "string" && isCellCount(value.held.frame)
 				? { held: { stream: value.held.stream, frame: value.held.frame } }
 				: {}),

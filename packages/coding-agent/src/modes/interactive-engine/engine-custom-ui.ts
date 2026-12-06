@@ -30,6 +30,7 @@ import {
 	type HostViewportFrame,
 	type HostViewportState,
 	hostViewportOf,
+	registerHostViewportTui,
 } from "./host-viewport.ts";
 import {
 	type EngineBlockedStatus,
@@ -96,6 +97,8 @@ interface ActiveComponent {
 	frame?: number;
 	/** The host applies frames sent as changes to the one it holds (its render requests say `frameDiffs`). */
 	frameDiffs?: boolean;
+	/** The host owns the viewport of a component whose frames say so (its render requests say `hostViewports`). */
+	hostViewports?: boolean;
 	/** The last frame sent to such a host, which the next frame can be sent as a change to. */
 	sentFrame?: { readonly lines: readonly string[]; readonly rowKeys: readonly string[] | undefined };
 	/** The host's moves of a viewport it owns, as far as it told: a request names this so the host drops older ones. */
@@ -542,6 +545,7 @@ export class EngineCustomUiService {
 				}
 				if (command.colorDepth !== undefined) record.terminal.colorDepth = command.colorDepth;
 				record.frameDiffs = command.frameDiffs === true;
+				record.hostViewports = command.hostViewports === true;
 				// The frame answering a request is a change only to the last frame sent, and only when the host says it
 				// holds that one: it may have set frames aside, or not have one yet. Otherwise it is whole.
 				const held = command.held;
@@ -718,6 +722,7 @@ export class EngineCustomUiService {
 			enumerable: true,
 			get: (): TuiMode => this.active.get(componentId)?.hostMode ?? this.latestHostMode ?? "regular",
 		});
+		registerHostViewportTui(tui, () => this.active.get(componentId)?.hostViewports === true);
 	}
 
 	private disposeComponent(componentId: string, resolve: boolean, notifyWidgetRelease = true): void {

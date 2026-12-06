@@ -34,6 +34,11 @@ import {
 import { type TaskTranscriptEnvironment, themedChatHostStyle } from "../interactive/components/task-transcript-page.ts";
 import { isPhysicalCtrlC } from "../interactive/interactive-key-identity.ts";
 import { getEditorTheme } from "../interactive/theme/theme.js";
+import {
+	type HostViewportSpec,
+	type HostViewportState,
+	hostOwnsViewport,
+} from "../interactive-engine/host-viewport.ts";
 import type { EngineHostRenderSettings } from "../interactive-engine/protocol.ts";
 import { hideAgentPanelFor, rememberAgentPanelChoice } from "./agent-panel-bridge.ts";
 import {
@@ -269,6 +274,9 @@ export async function showTaskInspector(
 					}
 					// Elapsed times and the stop notice's window advance while the view is shown.
 					const mountFullscreen = fullscreen;
+					// The list's own mount: a host that owns viewports scrolls it and moves its cursor.
+					const hostScrollsList = () => !mountFullscreen && hostOwnsViewport(tui);
+					inspector.resetHostList();
 					const tick = setInterval(() => tui.requestRender(), 1000);
 					tick.unref?.();
 					return {
@@ -276,6 +284,7 @@ export async function showTaskInspector(
 						invalidate: () => inspector.invalidate(),
 						render: (width: number) => {
 							const height = Math.max(1, tui.terminal.rows);
+							inspector.hostOwnsList = hostScrollsList();
 							if (!mountFullscreen) return inspector.renderPicker(width, height);
 							// A closing fullscreen mount (after `←` returned to the inline picker) must not
 							// repaint: rendering the board at full terminal height would clamp scroll to 0, and
@@ -293,6 +302,13 @@ export async function showTaskInspector(
 							!closed && mountFullscreen === inspector.fullscreen ? inspector.handleMouse(event) : undefined,
 						paintedRowKey: (row: number): string | undefined =>
 							!closed && mountFullscreen === inspector.fullscreen ? inspector.paintedRowKey(row) : undefined,
+						hostViewport: (): HostViewportSpec | undefined =>
+							!closed && hostScrollsList() && mountFullscreen === inspector.fullscreen
+								? inspector.hostViewport()
+								: undefined,
+						onHostViewport: (state: HostViewportState): void => {
+							if (!closed && !mountFullscreen) inspector.onHostViewport(state);
+						},
 						handleInput: (data: string) => {
 							if (!isPhysicalCtrlC(data)) return inspector.handleInput(data);
 							// Ctrl+C closes the view: what it shows here (lists, details, a shell's output) has no prompt.
