@@ -1827,7 +1827,12 @@ impl OutputStore {
 			let candidate = spool_candidate;
 			let allocation = candidate(&base, attempt).and_then(|path| {
 				self.path = path;
-				OpenOptions::new().read(true).write(true).create_new(true).open(&self.path)
+				let mut options = OpenOptions::new();
+				options.read(true).write(true).create_new(true);
+				// Another account on the machine must not read a command's output from the shared temporary folder.
+				#[cfg(unix)]
+				std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+				options.open(&self.path)
 			});
 			match allocation {
 				Ok(file) => {
@@ -4005,6 +4010,17 @@ mod tests {
 		store.release_file();
 		assert!(!path.exists(), "empty settled spool was kept on disk");
 		assert!(store.page(0, 4).chunks.is_empty());
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_command_output_spool_is_readable_only_by_its_owner() {
+		use std::os::unix::fs::PermissionsExt;
+		let path = std::env::temp_dir().join(format!("atomic-output-private-{}", std::process::id()));
+		let mut store = OutputStore::new(path, 4, 8, 20);
+		store.background();
+		let mode = std::fs::metadata(&store.path).unwrap().permissions().mode() & 0o777;
+		assert_eq!(mode, 0o600, "a spool other accounts can read: mode {mode:o}");
 	}
 
 	/// What a page reads, as its chunks' bytes and its omitted ranges.
