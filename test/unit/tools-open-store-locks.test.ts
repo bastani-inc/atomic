@@ -55,7 +55,7 @@ try {
 const text = (result: { content: readonly { readonly type: string; readonly text?: string }[] }) =>
 	result.content.map((part) => part.text ?? "").join("\n");
 
-test("searching a folder that holds this process's open store keeps the store's locks (#7484)", async () => {
+test("searching a folder that holds this process's open store keeps the store's locks (#7493)", async () => {
 	const { dir, database } = await folderWithOpenStore();
 	let output = "";
 	await database.transaction(async (transaction) => {
@@ -74,7 +74,7 @@ test("searching a folder that holds this process's open store keeps the store's 
 	assert.match(output, /notes\.txt:1: a needle in the notes/);
 });
 
-test("reading the -shm of this process's open store is refused and keeps the store's locks (#7484)", async () => {
+test("reading the -shm of this process's open store is refused and keeps the store's locks (#7493)", async () => {
 	const { dir, database } = await folderWithOpenStore();
 	await database.transaction(async (transaction) => {
 		await transaction.run("INSERT INTO items VALUES (?)", 2);
@@ -92,7 +92,7 @@ test("reading the -shm of this process's open store is refused and keeps the sto
 	});
 });
 
-test("writing or editing the -shm of this process's open store is refused and leaves it unchanged (#7484)", async () => {
+test("writing or editing the -shm of this process's open store is refused and leaves it unchanged (#7493)", async () => {
 	const { dir } = await folderWithOpenStore();
 	const shm = join(dir, "store.sqlite-shm");
 	const before = readFileSync(shm);
