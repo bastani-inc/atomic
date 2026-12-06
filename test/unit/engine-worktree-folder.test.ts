@@ -590,6 +590,39 @@ describe("the terminal UI stepping out of the worktree while files are restored"
 		assert.deepEqual(watching, ["pause", "resume"]);
 	});
 
+	test("with the session in its own process, a worktree that isn't mounted again afterwards gets the mount command too", async () => {
+		const { folder, inside } = worktree();
+		process.chdir(inside);
+		const { mode, watching, warnings } = await terminalUi(folder, "in-process");
+
+		await outsideWorktreeWhileRestoring(mode, async () => {
+			state.mountedImage = undefined;
+		});
+
+		assert.deepEqual(watching, ["pause"]);
+		assert.equal(warnings.length, 1);
+		assert.match(warnings[0]!, /atomic snapshots restore --chain c --into /u);
+	});
+
+	test("a failed restore whose message already says what happened to the worktree gets no second line", async () => {
+		const { parent, folder, inside } = worktree();
+		process.chdir(inside);
+		const { mode, watching, warnings } = await terminalUi(folder, "engine");
+
+		const result = await outsideWorktreeWhileRestoring(mode, async () => {
+			state.mountedImage = undefined;
+			return {
+				cancelled: false,
+				filesRestoreError: { code: "io", message: "Nothing was saved: mounting it failed." },
+			};
+		});
+
+		assert.equal(result.filesRestoreError?.code, "io");
+		assert.deepEqual(warnings, []);
+		assert.deepEqual(watching, ["pause"], "no git watching in a folder the worktree isn't mounted at");
+		assert.equal(process.cwd(), parent);
+	});
+
 	test("in a folder that isn't a snapshot worktree, nothing changes", async () => {
 		const { folder, inside } = worktree();
 		process.chdir(inside);
