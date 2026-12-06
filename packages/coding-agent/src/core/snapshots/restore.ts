@@ -709,7 +709,7 @@ async function restoreSnapshotAttempt(
 			);
 		} catch (loadErr) {
 			if (await shouldRetryStalePrunedRead(loadErr)) {
-				worktreeLock?.release();
+				await worktreeLock?.release();
 				worktreeLock = undefined;
 				return await restoreSnapshotAttempt(options, false);
 			}
@@ -1235,9 +1235,9 @@ async function restoreSnapshotAttempt(
 			});
 		} catch (chunkErr) {
 			if (await shouldRetryStalePrunedRead(chunkErr)) {
-				slotLock.release();
+				await slotLock.release();
 				slotLock = undefined;
-				worktreeLock?.release();
+				await worktreeLock?.release();
 				worktreeLock = undefined;
 				return await restoreSnapshotAttempt(options, false);
 			}
@@ -1951,8 +1951,8 @@ async function restoreSnapshotAttempt(
 	} finally {
 		if (heartbeat) clearInterval(heartbeat);
 		if (stagedImagePath) await unlink(stagedImagePath).catch(() => {});
-		slotLock?.release();
-		worktreeLock?.release();
+		await slotLock?.release();
+		await worktreeLock?.release();
 		if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
 		if (baseStore && baseStore !== store) await baseStore.close().catch(() => {});
 		if (store) await store.close().catch(() => {});
