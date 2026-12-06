@@ -66,10 +66,11 @@ export type ConsumedIntercomMessagesSession = Pick<ExtensionContext["sessionMana
 /**
  * {@link consumedIntercomMessageIds} of a session's current branch, kept as the branch grows. A busy session asks for
  * every arriving message, and again when it hands queued ones out; a batch of messages saved together read a long
- * branch whole once per message. Questions while the leaf stays where it was read nothing. Once the leaf moves, the
- * branch is read again, and when it still starts with the very entries of the last read, only the entries after them
- * are checked; anything else (the branch moved or reset, or its history was loaded or repaired) is checked whole.
- * Another session, or the same handle on another session, starts anew.
+ * branch whole once per message. With the session's whole history loaded, questions while the leaf stays where it was
+ * read nothing: only a new leaf changes that branch. Otherwise the branch is read again, and when it still starts with
+ * the very entries of the last read, only the entries after them are checked; anything else (the branch moved or
+ * reset, or a partly loaded history was loaded further or trimmed) is checked whole. Another session, or the same
+ * handle on another session, starts anew.
  */
 export class ConsumedIntercomMessages {
 	private last:
@@ -111,7 +112,8 @@ export class ConsumedIntercomMessages {
 			last.session === session &&
 			last.sessionId === sessionId &&
 			last.fullHistory === fullHistory;
-		if (same && leafId !== undefined && last.leafId === leafId) return last.ids;
+		// A partly loaded history can load further or be trimmed with the leaf where it was.
+		if (same && fullHistory === true && leafId !== undefined && last.leafId === leafId) return last.ids;
 		const branch = session.getBranch();
 		if (same && startsWith(branch, last.branch)) {
 			for (let index = last.branch.length; index < branch.length; index++)

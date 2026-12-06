@@ -120,6 +120,21 @@ test("a branch that no longer starts with the entries last read is read whole", 
 	assert.deepEqual(sorted(shown.ids()), ["m-leaf", "m-next", "m-repaired"]);
 });
 
+test("a partly loaded history is read again for each question, since it can change under the same leaf", () => {
+	const root = shownCard("m-root", "root", null);
+	const leaf = shownCard("m-leaf", "leaf", "root");
+	let branch: SessionEntry[] = [root, leaf];
+	const session = { ...scripted("s", "leaf", () => branch), hasFullHistory: () => false };
+	const shown = new ConsumedIntercomMessages(() => session);
+	assert.deepEqual(sorted(shown.ids()), ["m-leaf", "m-root"]);
+	// The window was trimmed: the branch now starts later, with the same leaf.
+	branch = [leaf];
+	assert.deepEqual(sorted(shown.ids()), ["m-leaf"]);
+	// It was loaded further: an earlier card is on the branch again.
+	branch = [shownCard("m-earlier", "earlier", null), root, leaf];
+	assert.deepEqual(sorted(shown.ids()), ["m-earlier", "m-leaf", "m-root"]);
+});
+
 test("a session without a leaf read is read whole each time, as before", async () => {
 	const manager = SessionManager.inMemory("/project");
 	await card(manager, "m-1");
