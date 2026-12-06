@@ -562,7 +562,6 @@ A subcommand does one job and exits without starting a session. `atomic --help` 
   atomic intercom <command>        Show, restart, or upgrade this machine's Intercom broker
   atomic blueprint cache-key       Print cache keys and paths for a runner's cache action (actions/cache)
   atomic blueprint prebuild        Prebuild a repository into an idle worktree for later resume
-  atomic blockdiff <command>       Create, apply, inspect, or probe block-level file diffs (.bdiff)
   atomic <command> --help          Show help for a command
 ```
 
