@@ -2401,6 +2401,59 @@ export interface StagedGenerationImage {
 	readonly snapshotId: string;
 }
 
+/** The history record and manifest of generation `generation` of `chain`; `generation-not-found` when there is none. */
+async function findStoredGeneration(
+	store: Awaited<ReturnType<typeof openSnapshotObjectStore>>,
+	chain: string,
+	generation: number,
+	signal: AbortSignal | undefined,
+) {
+	const headState = await store.getHead(chain, { signal });
+	if (!headState) {
+		throw new SnapshotError({
+			code: "generation-not-found",
+			message: `Chain "${chain}" has no saved versions in snapshot storage.`,
+			retryable: false,
+		});
+	}
+	assertValidChainHead(headState.head, chain);
+	const headManifest = await loadImageManifestV3(
+		store,
+		headState.head.snapshotId,
+		headState.head.manifestSha256,
+		signal,
+		{ chain, generation: headState.head.generation, isHead: true },
+	);
+	assertHeadMatchesManifest(chain, headState.head, headManifest);
+	const history = extractChainHistory(headManifest, headState.head.generation, headState.head.manifestSha256);
+	const record = findGenerationRecord(history, { generation }, chain);
+	const manifest =
+		record.snapshotId === headManifest.snapshotId
+			? headManifest
+			: await loadImageManifestV3(store, record.snapshotId, record.manifestSha256, signal, {
+					chain,
+					generation: record.generation,
+				});
+	assertHistoryRecordMatchesManifest(chain, record, manifest);
+	return { record, manifest };
+}
+
+/** Throws `generation-not-found` unless generation `generation` of `chain` is in snapshot storage. */
+export async function assertGenerationStored(options: {
+	readonly config: ResolvedSnapshotStorageConfig;
+	readonly chain: string;
+	readonly generation: number;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly signal?: AbortSignal;
+}): Promise<void> {
+	const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(options.config, options.env));
+	try {
+		await findStoredGeneration(store, options.chain, options.generation, options.signal);
+	} finally {
+		await store.close().catch(() => {});
+	}
+}
+
 /**
  * Downloads, checks and applies generation `generation` of `chain` into a new image inside `stagingDir` (which the
  * caller made private), with a disk identity of its own, so it can be attached read-only while the chain's worktree
@@ -2421,33 +2474,7 @@ export async function stageGenerationImage(options: {
 	const baseStoreOpts = toOpenSnapshotBaseStoreOptions(config, options.env);
 	const baseStore = baseStoreOpts ? await openSnapshotObjectStore(baseStoreOpts) : store;
 	try {
-		const headState = await store.getHead(chain, { signal });
-		if (!headState) {
-			throw new SnapshotError({
-				code: "generation-not-found",
-				message: `Chain "${chain}" has no saved versions in snapshot storage.`,
-				retryable: false,
-			});
-		}
-		assertValidChainHead(headState.head, chain);
-		const headManifest = await loadImageManifestV3(
-			store,
-			headState.head.snapshotId,
-			headState.head.manifestSha256,
-			signal,
-			{ chain, generation: headState.head.generation, isHead: true },
-		);
-		assertHeadMatchesManifest(chain, headState.head, headManifest);
-		const history = extractChainHistory(headManifest, headState.head.generation, headState.head.manifestSha256);
-		const record = findGenerationRecord(history, { generation: options.generation }, chain);
-		const manifest =
-			record.snapshotId === headManifest.snapshotId
-				? headManifest
-				: await loadImageManifestV3(store, record.snapshotId, record.manifestSha256, signal, {
-						chain,
-						generation: record.generation,
-					});
-		assertHistoryRecordMatchesManifest(chain, record, manifest);
+		const { record, manifest } = await findStoredGeneration(store, chain, options.generation, signal);
 		if (manifest.os !== process.platform || manifest.imageFormat !== localFormat) {
 			throw new SnapshotError({
 				code: "os-mismatch",

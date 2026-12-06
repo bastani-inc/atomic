@@ -30,6 +30,7 @@ import { isSessionLoadEvent } from "../../core/session-load-events.js";
 import { type SessionEntry, SessionManager } from "../../core/session-manager.ts";
 import { serializeSessionMutation } from "../../core/session-mutation-queue.ts";
 import { retryStatusUpdate, type SessionRetryStatus } from "../../core/session-retry-status.js";
+import type { RestoreFilesReport, SavedFilesAtEntry } from "../../core/snapshots/index.js";
 import type { MemorySessionStore } from "../../core/storage/session/memory-session-store.js";
 import type { SessionImportResult } from "../../core/storage/session/parent-links.js";
 import {
@@ -1680,7 +1681,30 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 		this.sessionStats.track(session);
 		// Optional because focused runtime test doubles stand in for a session without extension bindings.
 		const bindExtensions = session.bindExtensions?.bind(session);
+		const hostSnapshots = session.snapshots as AgentSession["snapshots"] | undefined;
 		Object.defineProperties(session, {
+			...(hostSnapshots && {
+				snapshots: {
+					configurable: true,
+					// The engine owns the conversation and the worktree: the saved files at a point, and restoring them, are
+					// its to answer, not this host's copy of the tree.
+					value: {
+						...hostSnapshots,
+						savedFilesAt: async (entryId: string) =>
+							(
+								await this.client.requestInternal<{ saved: SavedFilesAtEntry | null }>({
+									type: "get_saved_files",
+									entryId,
+								})
+							).saved ?? undefined,
+						restoreFiles: (options: { readonly generation: number }) =>
+							this.client.requestInternal<RestoreFilesReport>({
+								type: "restore_files",
+								generation: options.generation,
+							}),
+					} satisfies AgentSession["snapshots"],
+				},
+			}),
 			...(bindExtensions && {
 				bindExtensions: {
 					configurable: true,
