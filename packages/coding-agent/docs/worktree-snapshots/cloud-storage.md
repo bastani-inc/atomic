@@ -469,12 +469,12 @@ Follow these access boundaries:
 
 ### What stays visible with client-side encryption
 
-When `snapshots.encryption.mode` is `"aes-256-gcm"`, Atomic encrypts snapshot data chunks, manifests, and prepared base descriptors (`bases/BASE_ID.json`) before uploading—and rejects plaintext base descriptors with no fallback.
+When `snapshots.encryption.mode` is `"aes-256-gcm"`, Atomic encrypts snapshot data chunks, manifests, and prepared base descriptors (`bases/BASE_ID.json`) before uploading—and rejects plaintext base descriptors with no fallback. It also stores each data chunk under a name computed from the key (`data/keyed/...`), so an object's name doesn't reveal which content it holds.
 
 Chain heads (`heads/CHAIN_ID.json`) stay plaintext so cloud conditional compare-and-swap fencing works directly without a separate coordinator. As other encrypted object-store snapshot tools (such as restic and kopia) document, anyone who can read the storage location can still see:
 
 - **Head metadata:** Each chain head's `generation`, opaque `writerId` (contains no hostname or username), snapshot and manifest IDs, SHA-256 hashes, base fingerprint, and timestamps.
-- **Object keys:** Prefix paths and object names under `bases/`, `data/sha256/...`, `manifests/`, `heads/`, and `locks/`.
+- **Object keys:** Prefix paths and object names under `bases/`, `data/keyed/...`, `manifests/`, `heads/`, and `locks/`. Data chunk names come from the key, so they don't show the chunks' SHA-256 hashes.
 - **Object sizes and timestamps:** Byte lengths and last-modified times of stored objects.
 - **Chain and generation structure:** Which chains exist, how many generations each chain has, and when saves occur.
 

@@ -5,8 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "vitest";
 import {
+	deriveSnapshotEncryptionKeys,
 	EncryptedSnapshotObjectStore,
 	encryptSnapshotPayload,
+	keyedDataObjectKey,
 } from "../../packages/coding-agent/src/core/snapshot-storage/encryption.js";
 import { SnapshotStoreError } from "../../packages/coding-agent/src/core/snapshot-storage/errors.js";
 import { sha256Bytes } from "../../packages/coding-agent/src/core/snapshot-storage/stream-utils.js";
@@ -106,22 +108,25 @@ describe("encrypted content-addressed puts and the verified-object memo", () => 
 		const plaintext = new TextEncoder().encode("chunk bytes a save uploads again");
 		const plaintextSha256 = sha256Bytes(plaintext);
 		const key = dataObjectKey(plaintextSha256);
-		const good = encryptSnapshotPayload(key, plaintext, plaintextSha256, encryptionKey);
+		const keys = deriveSnapshotEncryptionKeys(encryptionKey);
+		// The wrapped store sees the object under its keyed name.
+		const stored = keyedDataObjectKey(keys.nameKey, plaintextSha256);
+		const good = encryptSnapshotPayload(key, plaintext, plaintextSha256, keys);
 		const damaged = new Uint8Array(randomBytes(good.byteLength));
-		const objects = new Map<string, Stored>([[key, { bytes: damaged, etag: md5Etag(damaged) }]]);
+		const objects = new Map<string, Stored>([[stored, { bytes: damaged, etag: md5Etag(damaged) }]]);
 
 		// 1. The put sees the damaged object; 2. another writer replaces it with good ciphertext, which the read checks;
 		// 3. right after that read the damaged bytes are written back, with the ETag the put saw first.
 		const inner = md5EtagStore(objects, (_key, call) => {
 			if (call !== 1) return;
-			objects.set(key, { bytes: good, etag: md5Etag(good) });
-			queueMicrotask(() => objects.set(key, { bytes: damaged, etag: md5Etag(damaged) }));
+			objects.set(stored, { bytes: good, etag: md5Etag(good) });
+			queueMicrotask(() => objects.set(stored, { bytes: damaged, etag: md5Etag(damaged) }));
 		});
 		const store = new EncryptedSnapshotObjectStore(inner.store, encryptionKey, cacheDir);
 
 		const first = await store.putIfAbsent(key, plaintext, { sha256: plaintextSha256, size: plaintext.byteLength });
 		assert.equal(first.created, false, "the read found the object holding these bytes");
-		assert.equal(objects.get(key)?.etag, md5Etag(damaged));
+		assert.equal(objects.get(stored)?.etag, md5Etag(damaged));
 
 		const readsBefore = inner.gets();
 		const second = await store.putIfAbsent(key, plaintext, { sha256: plaintextSha256, size: plaintext.byteLength });
@@ -136,8 +141,10 @@ describe("encrypted content-addressed puts and the verified-object memo", () => 
 		const plaintext = new TextEncoder().encode("bytes a restore reads back");
 		const plaintextSha256 = sha256Bytes(plaintext);
 		const key = dataObjectKey(plaintextSha256);
-		const good = encryptSnapshotPayload(key, plaintext, plaintextSha256, encryptionKey);
-		const objects = new Map<string, Stored>([[key, { bytes: good, etag: md5Etag(good) }]]);
+		const keys = deriveSnapshotEncryptionKeys(encryptionKey);
+		const stored = keyedDataObjectKey(keys.nameKey, plaintextSha256);
+		const good = encryptSnapshotPayload(key, plaintext, plaintextSha256, keys);
+		const objects = new Map<string, Stored>([[stored, { bytes: good, etag: md5Etag(good) }]]);
 		const store = new EncryptedSnapshotObjectStore(md5EtagStore(objects, () => {}).store, encryptionKey, cacheDir);
 		const announced: (string | undefined)[] = [];
 		const onVersion = (version: { readonly etag?: string }) => announced.push(version.etag);
@@ -149,7 +156,7 @@ describe("encrypted content-addressed puts and the verified-object memo", () => 
 		assert.deepEqual(announced, [md5Etag(good)], "a range read announced a version");
 
 		const damaged = new Uint8Array(randomBytes(good.byteLength));
-		objects.set(key, { bytes: damaged, etag: md5Etag(damaged) });
+		objects.set(stored, { bytes: damaged, etag: md5Etag(damaged) });
 		await assert.rejects(store.get(key, { onVersion }));
 		assert.deepEqual(announced, [md5Etag(good)], "a read that failed to decrypt announced a version");
 		await store.close();

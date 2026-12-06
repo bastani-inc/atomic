@@ -1,0 +1,195 @@
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, sep } from "node:path";
+import { afterEach, beforeEach, describe, it } from "vitest";
+import { CachedSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/cache.js";
+import {
+	EncryptedSnapshotObjectStore,
+	hkdfSha256,
+} from "../../packages/coding-agent/src/core/snapshot-storage/encryption.js";
+import { SnapshotStoreError } from "../../packages/coding-agent/src/core/snapshot-storage/errors.js";
+import {
+	collectSnapshotStoreGarbage,
+	publishSnapshot,
+} from "../../packages/coding-agent/src/core/snapshot-storage/gc.js";
+import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/local.js";
+import { sha256Bytes } from "../../packages/coding-agent/src/core/snapshot-storage/stream-utils.js";
+import { dataObjectKey, manifestObjectKey } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
+
+async function filesUnder(root: string): Promise<string[]> {
+	const out: string[] = [];
+	const walk = async (dir: string): Promise<void> => {
+		for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+			const path = join(dir, entry.name);
+			if (entry.isDirectory()) await walk(path);
+			else out.push(relative(root, path).split(sep).join("/"));
+		}
+	};
+	await walk(root);
+	return out.sort();
+}
+
+function bytes(text: string): Uint8Array {
+	return new TextEncoder().encode(text);
+}
+
+describe("client-side encrypted snapshot storage names objects without revealing their content", () => {
+	let tempDir: string;
+
+	beforeEach(async () => {
+		tempDir = await mkdtemp(join(tmpdir(), "atomic-snap-keyed-"));
+	});
+
+	afterEach(async () => {
+		await rm(tempDir, { recursive: true, force: true });
+	});
+
+	it("derives keys with HKDF-SHA256 as RFC 5869 defines it", () => {
+		// RFC 5869 appendix A.3: SHA-256, 22 bytes of 0x0b, no salt, no info, 42 bytes.
+		const okm = hkdfSha256(new Uint8Array(22).fill(0x0b), "", 42);
+		assert.equal(
+			Buffer.from(okm).toString("hex"),
+			"8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8",
+		);
+	});
+
+	it("stores a data object under a name that doesn't contain its SHA-256, and reads it back by its usual key", async () => {
+		const root = join(tempDir, "store");
+		const store = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(1));
+		const payload = bytes("memory page of a guest that holds a launch token");
+		const sha = sha256Bytes(payload);
+
+		await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+
+		const stored = (await filesUnder(root)).filter((name) => name.startsWith("data/"));
+		assert.equal(stored.length, 1);
+		assert.match(stored[0]!, /^data\/keyed\/[0-9a-f]{2}\/[0-9a-f]{64}$/u);
+		assert.equal(stored[0]!.includes(sha), false);
+		assert.deepEqual(await store.get(dataObjectKey(sha)), payload);
+		assert.ok(await store.head(dataObjectKey(sha)));
+		assert.equal(await store.touch(dataObjectKey(sha)), true);
+	});
+
+	it("gives the same content the same name under one key and different names under two keys", async () => {
+		const payload = bytes("the same chunk saved by two documents");
+		const sha = sha256Bytes(payload);
+		const save = async (folder: string, fill: number) => {
+			const root = join(tempDir, folder);
+			const store = new EncryptedSnapshotObjectStore(
+				new LocalSnapshotObjectStore(root),
+				new Uint8Array(32).fill(fill),
+			);
+			const first = await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+			const again = await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+			assert.equal(first.created, true);
+			assert.equal(again.created, false);
+			return (await filesUnder(root)).filter((name) => name.startsWith("data/"));
+		};
+
+		const one = await save("one", 2);
+		const two = await save("two", 3);
+		assert.equal(one.length, 1);
+		assert.equal(two.length, 1);
+		assert.notEqual(one[0], two[0]);
+	});
+
+	it("refuses an object another key wrote, naming both keys' fingerprints", async () => {
+		const root = join(tempDir, "store");
+		const writer = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(4));
+		const manifest = bytes(JSON.stringify({ version: 2, files: [] }));
+		await writer.putIfAbsent(manifestObjectKey("snap-a"), manifest, {
+			sha256: sha256Bytes(manifest),
+			size: manifest.byteLength,
+		});
+
+		const reader = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(5));
+		await assert.rejects(
+			() => reader.get(manifestObjectKey("snap-a")),
+			(error: unknown) =>
+				error instanceof SnapshotStoreError &&
+				error.code === "corrupt" &&
+				error.message.includes(writer.keyFingerprint) &&
+				error.message.includes(reader.keyFingerprint) &&
+				writer.keyFingerprint !== reader.keyFingerprint,
+		);
+	});
+
+	it("refuses an object moved under another object's name", async () => {
+		const root = join(tempDir, "store");
+		const store = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(6));
+		const first = bytes("first chunk");
+		const second = bytes("second chunk");
+		for (const payload of [first, second]) {
+			const sha = sha256Bytes(payload);
+			await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+		}
+		const [a, b] = (await filesUnder(root)).filter((name) => name.startsWith("data/"));
+		await writeFile(join(root, b!), await readFile(join(root, a!)));
+
+		const results = await Promise.allSettled([
+			store.get(dataObjectKey(sha256Bytes(first))),
+			store.get(dataObjectKey(sha256Bytes(second))),
+		]);
+		const refused = results.filter(
+			(result) =>
+				result.status === "rejected" &&
+				result.reason instanceof SnapshotStoreError &&
+				result.reason.code === "corrupt",
+		);
+		assert.equal(refused.length, 1);
+	});
+
+	it("refuses a store written before object names were keyed, saying to create a new one", async () => {
+		const root = join(tempDir, "store");
+		const oldEnvelope = new Uint8Array([
+			...bytes("ATENC1\0\0"),
+			...randomBytes(12),
+			...randomBytes(16),
+			...randomBytes(40),
+		]);
+		const path = join(root, manifestObjectKey("snap-old"));
+		await mkdir(dirname(path), { recursive: true });
+		await writeFile(path, oldEnvelope);
+
+		const store = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(7));
+		await assert.rejects(
+			() => store.get(manifestObjectKey("snap-old")),
+			(error: unknown) =>
+				error instanceof SnapshotStoreError &&
+				error.code === "corrupt" &&
+				/earlier version of Atomic/u.test(error.message) &&
+				/new snapshot storage location/u.test(error.hint),
+		);
+	});
+
+	it("collects an unreferenced encrypted data object and keeps the ones a manifest names", async () => {
+		const root = join(tempDir, "store");
+		const store = new CachedSnapshotObjectStore(
+			new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(8)),
+			{ cacheDir: join(tempDir, "cache") },
+		);
+		const live = bytes("a chunk a saved snapshot uses");
+		const orphan = bytes("a chunk nothing uses");
+		await publishSnapshot(store, {
+			snapshotId: "snap-live",
+			blobs: [{ sha256: sha256Bytes(live), size: live.byteLength, source: live }],
+			manifestBytes: bytes(JSON.stringify({ version: 2, files: [{ path: "a", blobSha256: sha256Bytes(live) }] })),
+			graceSeconds: 3600,
+		});
+		await store.putIfAbsent(dataObjectKey(sha256Bytes(orphan)), orphan, {
+			sha256: sha256Bytes(orphan),
+			size: orphan.byteLength,
+		});
+		assert.equal((await filesUnder(root)).filter((name) => name.startsWith("data/")).length, 2);
+
+		const result = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, noActiveWriters: true });
+
+		assert.equal(result.status, "collected");
+		assert.equal(result.deleted.length, 1);
+		assert.match(result.deleted[0]!, /^data\/keyed\//u);
+		assert.deepEqual(await store.get(dataObjectKey(sha256Bytes(live))), live);
+		assert.equal(await store.head(dataObjectKey(sha256Bytes(orphan))), undefined);
+	});
+});

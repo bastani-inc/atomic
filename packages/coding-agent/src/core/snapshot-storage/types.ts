@@ -161,6 +161,16 @@ export interface SnapshotObjectStore {
 	readonly cacheNamespace?: string;
 	/** True when configured with a host-supplied, prefix-scoped credential (auto-collect defaults off). */
 	readonly usesHostCredential?: boolean;
+	/**
+	 * Where this store keeps data objects, for collection to list: `data/keyed/` under client-side encryption, which
+	 * stores each data object under a keyed name. Absent means `data/sha256/`.
+	 */
+	readonly dataObjectPrefix?: string;
+	/**
+	 * The name the object `key` is stored under, as a listing of `dataObjectPrefix` shows it: under client-side
+	 * encryption, a data object's keyed name. Absent means every object is stored under its own key.
+	 */
+	storedObjectKey?(key: string): string;
 	putIfAbsent(
 		key: string,
 		source: SnapshotByteSource,
@@ -496,6 +506,18 @@ export function validateRelativePrefix(prefix: string, storageUrl = ""): string 
 export function dataObjectKey(sha256: string): string {
 	const clean = assertSha256Hex(sha256);
 	return `data/sha256/${clean.slice(0, 2)}/${clean}`;
+}
+
+/** Where client-side encrypted storage keeps data objects: `data/keyed/<2-hex>/<64-hex>`. */
+export const KEYED_DATA_OBJECT_PREFIX = "data/keyed/";
+
+const KEYED_DATA_OBJECT_KEY = /^data\/keyed\/([0-9a-f]{2})\/([0-9a-f]{64})$/u;
+
+/** Whether `key` is a data object's stored name: its content address, or its keyed name under client-side encryption. */
+export function isDataObjectKey(key: string): boolean {
+	if (sha256FromDataObjectKey(key) !== undefined) return true;
+	const keyed = KEYED_DATA_OBJECT_KEY.exec(key);
+	return keyed !== null && keyed[2]!.startsWith(keyed[1]!);
 }
 
 /** Extracts the expected SHA-256 hex digest from a `data/sha256/<2-hex>/<64-hex>` key, if applicable. */
