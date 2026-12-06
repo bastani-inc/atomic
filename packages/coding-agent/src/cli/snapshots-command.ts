@@ -45,6 +45,7 @@ import {
 	rollbackSnapshotInternal,
 	SnapshotError,
 	saveSnapshotInternal,
+	settleListingReads,
 	snapshotHeadInternal,
 	snapshotStatusInternal,
 	writtenWhileDetachedNotice,
@@ -520,6 +521,10 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 		if (args.includes("--json")) out(JSON.stringify({ error: { ...payload, message } }, null, 2));
 		else errOut(errorLine(payload.code, message));
 		return 1;
+	} finally {
+		// A save, restore or init reads the worktree's file listing in the background after it prints its result. The
+		// command ends once that listing is kept, so the next save can compare with it instead of saving in full.
+		await settleListingReads();
 	}
 }
 

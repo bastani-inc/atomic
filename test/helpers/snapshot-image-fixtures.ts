@@ -1,4 +1,14 @@
-import { closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeSync } from "node:fs";
+import {
+	closeSync,
+	copyFileSync,
+	mkdirSync,
+	mkdtempSync,
+	openSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+	writeSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -7,7 +17,11 @@ import {
 	type SnapshotMountContext,
 	type SnapshotMountController,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
-import { CHANGE_TIME_MARGIN_MS } from "../../packages/coding-agent/src/core/snapshots/worktree-changes.js";
+import {
+	CHANGE_TIME_MARGIN_MS,
+	readClock,
+	readWorktreeListing,
+} from "../../packages/coding-agent/src/core/snapshots/worktree-changes.js";
 
 export const IMAGE_BYTES = 16 * 1024 * 1024;
 export const BLOCK = 4096;
@@ -75,6 +89,22 @@ export function createSnapshotSandbox(prefix = "atomic-snap-"): SnapshotSandbox 
 export async function mountFolderOlderThanRestore(folder: string): Promise<void> {
 	mkdirSync(folder, { recursive: true });
 	await new Promise((resolve) => setTimeout(resolve, CHANGE_TIME_MARGIN_MS + 50));
+}
+
+/**
+ * Records in the worktree's chain marker the list of the files mounted at `mountPoint` now, as a save of Atomic's own
+ * mount does. A stand-in for a host's controller records none (Atomic never reads a host's image), and an explicit restore
+ * over a worktree with no record of its files refuses; this stands in for a worktree whose files Atomic has a record of.
+ */
+export async function recordFilesOf(stateDir: string, mountPoint: string): Promise<void> {
+	const markerPath = join(stateDir, "chain.json");
+	const marker = JSON.parse(readFileSync(markerPath, "utf8")) as Record<string, unknown>;
+	const { digest } = await readWorktreeListing(mountPoint);
+	const { backgroundListing: _background, ...rest } = marker;
+	writeFileSync(
+		markerPath,
+		JSON.stringify({ ...rest, worktreeListingDigest: digest, worktreeListingFixedAt: await readClock() }),
+	);
 }
 
 export function removeSnapshotSandboxes(): void {

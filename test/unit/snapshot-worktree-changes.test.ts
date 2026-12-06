@@ -16,7 +16,7 @@ import {
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import {
 	CHANGE_TIME_MARGIN_MS,
 	type RecordedListing,
@@ -67,6 +67,18 @@ describe("what counts as a change to a mounted worktree", () => {
 		readFileSync(join(root, "README.md"));
 		assert.equal(await worktreeMatchesRecordedListing(root, recorded), true);
 		assert.equal(await worktreeMatchesRecordedListing(root, recorded), true);
+	});
+
+	test("a listing recorded in one process is compared in the next one, whose own clocks start at its start", async () => {
+		const root = makeWorktree();
+		const recorded = await settledListing(root);
+		// What the next process sees under Bun: process.hrtime and performance.now count from that process's start.
+		const freshProcess = vi.spyOn(process.hrtime, "bigint").mockReturnValue(5_000_000n);
+		try {
+			assert.equal(await worktreeMatchesRecordedListing(root, recorded), true);
+		} finally {
+			freshProcess.mockRestore();
+		}
 	});
 
 	const edits: ReadonlyArray<{ readonly name: string; readonly edit: (root: string) => void; readonly posix?: true }> =

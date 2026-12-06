@@ -59,7 +59,7 @@ import {
 import { tempOwnerTag } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import { assertRpcSuccess } from "../../packages/coding-agent/src/modes/rpc/rpc-error-decoding.js";
 import { createRpcErrorResponse } from "../../packages/coding-agent/src/modes/rpc/rpc-responses.js";
-import { checkpointOfCopy, releaseCheckpointCopy } from "../helpers/snapshot-image-fixtures.js";
+import { checkpointOfCopy, recordFilesOf, releaseCheckpointCopy } from "../helpers/snapshot-image-fixtures.js";
 
 const XFS_SLEEP_PERF_BUDGET_MS = 5_000;
 
@@ -1059,6 +1059,8 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		assert.equal(cliListCode, 0);
 		assert.equal((JSON.parse(cliListOut.join("\n")) as { generations: unknown[] }).generations.length, 2);
 
+		// A stand-in for a worktree whose files Atomic has a record of (a host's controller records none).
+		await recordFilesOf((await resolveWorktreeStateDir(imageDir, mountA)).stateDir, mountA);
 		// Rollback to gen 1 -> publishes NEW head gen 3 equal to gen 1, without deleting gen 2!
 		const rolledBack = await rollbackSnapshot({
 			cwd: mountA,
@@ -1078,6 +1080,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		);
 
 		// Roll forward back to gen 2 -> publishes gen 4 equal to gen 2!
+		await recordFilesOf((await resolveWorktreeStateDir(imageDir, mountA)).stateDir, mountA);
 		const rolledForward = await rollbackSnapshot({
 			cwd: mountA,
 			chain: "rb-chain",
@@ -2070,12 +2073,16 @@ while True:
 		writeFileSync(join(deadTmp, "orphan.bdiff"), "stale");
 		writeFileSync(join(liveTmp, "active.bdiff"), "live");
 
-		// 1. snapshotHead recognizes the pending-save head, repairs chain.json, and reports saved:true!
+		// 1. snapshotHead recognizes the pending-save head and reports saved:true, without writing either marker: only a
+		// save or restore, which holds the worktree's lock, makes the pending marker the chain marker.
+		const chainBefore = readFileSync(join(stateDir, "chain.json"), "utf8");
+		const pendingBefore = readFileSync(join(stateDir, "pending-save.json"), "utf8");
 		const st = await snapshotHead({ cwd: mountA, chain: "crash-chain", snapshots, agentDir, env: {} });
 		assert.equal(st.saved, true);
 		if (!st.saved) throw new Error("unreachable");
 		assert.equal(st.generation, 1);
-		assert.equal(existsSync(join(stateDir, "pending-save.json")), false);
+		assert.equal(readFileSync(join(stateDir, "chain.json"), "utf8"), chainBefore);
+		assert.equal(readFileSync(join(stateDir, "pending-save.json"), "utf8"), pendingBefore);
 
 		// 2. Editing the worktree makes snapshotHead report saved:false before the next save!
 		writeImageBlock(initA.imagePath, 4096 * 3, 0x32);
@@ -2092,6 +2099,7 @@ while True:
 		assert.equal(saved2.saved, true);
 		if (!saved2.saved) throw new Error("unreachable");
 		assert.equal(saved2.generation, 2);
+		assert.equal(existsSync(join(stateDir, "pending-save.json")), false, "the save adopted the pending marker");
 		assert.equal(existsSync(deadTmp), false, "dead-PID stale temp dir must be swept");
 		assert.equal(existsSync(liveTmp), true, "live-PID temp dir must not be removed");
 

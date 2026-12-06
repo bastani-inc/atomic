@@ -1715,9 +1715,8 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 				pendingSave.snapshotId === headState.head.snapshotId &&
 				pendingSave.manifestSha256 === headState.head.manifestSha256
 			) {
-				// Crash recovery: our previous save's head CAS succeeded before chain.json was updated.
-				await writeChainMarker(stateDir, pendingSave).catch(() => {});
-				await clearPendingSaveMarker(stateDir).catch(() => {});
+				// Our previous save's head swap succeeded before chain.json was updated. The report goes by the pending
+				// marker; the next save or restore, which holds the worktree's lock, makes it the chain marker.
 				effectiveMarker = pendingSave;
 			}
 			const matchesHead =
@@ -2376,7 +2375,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		const liveStillMounted = quiescedOutcome.liveStillMounted;
 		// The listing of the content the snapshot was taken from, read from an image nothing writes (see
 		// withQuiescedImage), recorded with the generation. A read of a private copy goes on in the background: the save
-		// doesn't wait for it, and the next save stops it when it is still running then (see recordedListingOf).
+		// doesn't wait for it, and the next save stops it when it is still running then (see recordedListingOf). A release
+		// save, the last of a session, waits for it, so the next session's first save can compare with it.
 		const listingRead = "listing" in quiescedOutcome ? quiescedOutcome.listing : undefined;
 		const listingToRecord: Promise<RecordedListing | undefined> =
 			fixedAt !== undefined && liveStillMounted && listingRead !== undefined
@@ -2387,7 +2387,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		const stopListing = "stopListing" in quiescedOutcome ? quiescedOutcome.stopListing : undefined;
 		const listingFieldsFor = (generationSnapshotId: string): Promise<ListingMarkerFields> =>
 			listingFieldsForMarker(stateDir, generationSnapshotId, listingToRecord, {
-				inBackground: stopListing !== undefined,
+				inBackground: stopListing !== undefined && options.reason !== "release",
 				...(stopListing !== undefined ? { cancel: stopListing } : {}),
 			});
 		if (releaseMount && "detachedForDiff" in quiescedOutcome && quiescedOutcome.detachedForDiff === true) {

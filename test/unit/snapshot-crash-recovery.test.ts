@@ -96,20 +96,26 @@ describe("a save that committed but did not record it locally", () => {
 		assert.equal(existsSync(pendingSaveMarkerPath(env.stateDir)), false);
 	});
 
-	test("is adopted when the state is read", async () => {
+	test("is reported when the state is read, which changes neither marker", async () => {
 		const env = await crashedAfterCommit();
 		const state = await snapshotHead({ cwd: env.mountA, chain: CHAIN, ...env.common });
 		assert.equal(state.saved, true);
 		if (!state.saved) throw new Error("unreachable");
 		assert.equal(state.generation, 2);
 		assert.equal(state.snapshotId, env.gen2.snapshotId);
-		assert.equal((await readChainMarker(env.stateDir))?.generation, 2);
-		assert.equal(existsSync(pendingSaveMarkerPath(env.stateDir)), false);
+		// Reading the state holds no lock of the worktree: the next save or restore adopts it.
+		assert.equal((await readChainMarker(env.stateDir))?.generation, 1);
+		assert.equal(existsSync(pendingSaveMarkerPath(env.stateDir)), true);
 	});
 
 	test("is adopted by a restore, which then finds the worktree current", async () => {
 		const env = await crashedAfterCommit();
-		const restored = await restoreSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		const restored = await restoreSnapshotInternal({
+			cwd: env.mountA,
+			chain: CHAIN,
+			allowOverwrite: false,
+			...env.common,
+		});
 		assert.equal(restored.status, "current");
 		assert.equal((await readChainMarker(env.stateDir))?.generation, 2);
 		assert.equal(existsSync(pendingSaveMarkerPath(env.stateDir)), false);
@@ -340,19 +346,19 @@ describe("restore size limit", () => {
 });
 
 describe("an explicit restore of a worktree that already holds the head", () => {
-	test("with a host's mount controller, keeps the worktree as it is, edits included, and with force restores the head", async () => {
+	test("with a host's mount controller, which records no listing, refuses and keeps the worktree, edits included, and with force restores the head", async () => {
 		const env = await savedChain();
 		const stateDir = await stateDirOf(env.sandbox, env.mountA);
 		// Atomic can't read the files of an image a host's controller owns, so it records no listing to compare with.
 		assert.equal((await readChainMarker(stateDir))?.worktreeListingDigest, undefined);
-
-		const clean = await restoreSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
-		assert.equal(clean.status, "current");
+		assert.equal((await readChainMarker(stateDir))?.backgroundListing, undefined);
 
 		writeFileSync(join(env.mountA, "unsaved.txt"), "edit");
 		writeImageBlock(env.imageA, BLOCK * 4, 0x55);
-		const kept = await restoreSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
-		assert.equal(kept.status, "current");
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common }),
+			(error) => isSnapshotError(error) && error.code === "chain-conflict",
+		);
 		assert.equal(readFileSync(join(env.mountA, "unsaved.txt"), "utf8"), "edit");
 		assert.equal(readImageSlice(env.imageA, BLOCK * 4)[0], 0x55);
 

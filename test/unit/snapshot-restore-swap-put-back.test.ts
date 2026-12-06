@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
+import { recordFilesOf } from "../helpers/snapshot-image-fixtures.js";
 
 /** Runs right before restore's next `link` or `rename` from the worktree image, like another program racing it. */
 const race: {
@@ -133,6 +134,9 @@ async function behindHeadWorktree(hooks: { failMount?: (imagePath: string) => bo
 	editWorktree(init.imagePath, workA, BLOCK, 0x20);
 	assert.equal((await saveSnapshot({ cwd: workA, chain: CHAIN, ...common })).saved, true);
 	const { stateDir } = await resolveWorktreeStateDir(snapshots.imageDir, workB);
+	// The host's controller records no list of worktree B's files, and an explicit restore over a mounted worktree with
+	// none refuses: B is given one, as a worktree on Atomic's own mount has.
+	await recordFilesOf(stateDir, workB);
 	return { mount, common, workB, imageB: woke.imagePath, stateDir };
 }
 

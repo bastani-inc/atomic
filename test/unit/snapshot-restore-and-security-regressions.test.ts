@@ -30,6 +30,7 @@ import {
 	listSnapshotGenerations,
 	prepareSnapshotBase,
 	restoreSnapshot,
+	restoreSnapshotInternal,
 	rollbackSnapshot,
 	SnapshotError,
 	type SnapshotMountController,
@@ -162,9 +163,12 @@ describe("snapshot restore, fork, security, and platform regressions", () => {
 		assert.equal(headViaReal.saved, true);
 		assert.equal(headViaReal.generation, 1);
 
-		const restoredViaReal = await restoreSnapshot({
+		// A session opened through the real path finds the same worktree current. (The host's controller records no list
+		// of its files, so an explicit restore would refuse rather than call it current.)
+		const restoredViaReal = await restoreSnapshotInternal({
 			cwd: realWork,
 			chain: "sym-chain",
+			allowOverwrite: false,
 			agentDir,
 			env: {},
 			snapshots,

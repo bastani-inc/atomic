@@ -185,11 +185,46 @@ async function currentBootId(): Promise<string> {
 	return `boot-${Math.round((Date.now() - uptime() * 1000) / 60_000)}`;
 }
 
-/** Reads the wall clock together with what a later check needs to see whether it stepped back. */
+let nativeMonotonicClock: (() => number) | null | undefined;
+
+/**
+ * The system's monotonic clock in milliseconds, which every process of this boot reads alike (Atomic's native module);
+ * `undefined` where it can't be read. JavaScript's own monotonic clocks count from the process's start under Bun.
+ */
+function systemMonotonicMs(): number | undefined {
+	if (nativeMonotonicClock === undefined) {
+		nativeMonotonicClock = null;
+		try {
+			const binding = createModuleRequire(import.meta.url)("@bastani/atomic-natives") as {
+				monotonicClockMs?: () => number;
+			};
+			if (typeof binding.monotonicClockMs === "function") nativeMonotonicClock = binding.monotonicClockMs;
+		} catch {
+			nativeMonotonicClock = null;
+		}
+	}
+	if (nativeMonotonicClock === null) return undefined;
+	try {
+		const ms = nativeMonotonicClock();
+		return Number.isFinite(ms) ? ms : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Tells this process's readings apart from another's when only this process's own clock can be read. */
+const processClockTag = `process-${process.pid}-${Date.now()}`;
+
+/**
+ * Reads the wall clock together with what a later check needs to see whether it stepped back, in this process or
+ * another one. Without the system's monotonic clock, a reading taken in another process is never compared with it.
+ */
 export async function readClock(): Promise<ClockReading> {
 	const bootId = await currentBootId();
+	const system = systemMonotonicMs();
+	if (system !== undefined) return { wallMs: Date.now(), monotonicMs: system, bootId };
 	const monotonicMs = Number(process.hrtime.bigint() / 1_000_000n);
-	return { wallMs: Date.now(), monotonicMs, bootId };
+	return { wallMs: Date.now(), monotonicMs, bootId: `${bootId}/${processClockTag}` };
 }
 
 /** Whether the wall clock moved back since `since` (or the machine restarted). */

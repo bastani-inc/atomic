@@ -923,6 +923,7 @@ module.exports.holdWindowsProcessExit = nativeBinding.holdWindowsProcessExit
 module.exports.HostProcessEventKind = nativeBinding.HostProcessEventKind
 module.exports.invalidateFsScanCache = nativeBinding.invalidateFsScanCache
 module.exports.killSupervisedProcessTrees = nativeBinding.killSupervisedProcessTrees
+module.exports.monotonicClockMs = nativeBinding.monotonicClockMs
 module.exports.mountHelperRequest = nativeBinding.mountHelperRequest
 module.exports.nativeVersion = nativeBinding.nativeVersion
 module.exports.OwnerCloseCause = nativeBinding.OwnerCloseCause
