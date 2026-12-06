@@ -67,6 +67,12 @@ export interface SnapshotGetToFileOptions {
 	readonly expectedSha256?: string | null;
 	/** Flush destination file and parent directory with fsync. Default true; pass false for disposable cache staging. */
 	readonly sync?: boolean;
+	/**
+	 * The object's size in bytes when the caller already knows it, such as from a manifest. A store with a read-through
+	 * cache downloads an object too large to keep straight to `destPath` instead of through a staging file and a copy.
+	 * The SHA-256 check still decides whether the bytes are right.
+	 */
+	readonly sizeBytes?: number;
 	readonly signal?: AbortSignal;
 }
 

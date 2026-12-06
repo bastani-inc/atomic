@@ -36,7 +36,7 @@ const BLOCK_LEN: u64 = 64;
 const READ_BUF_LEN: usize = 1024 * 1024;
 
 /// Most threads a check runs, so it never holds more than this many read buffers.
-pub const MAX_SEGMENT_THREADS: usize = 8;
+pub const MAX_SEGMENT_THREADS: usize = 16;
 
 /// SHA-256 of a file and its state at every segment boundary inside it.
 #[derive(Clone, Debug, PartialEq, Eq)]

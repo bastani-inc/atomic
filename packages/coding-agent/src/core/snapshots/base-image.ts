@@ -25,8 +25,8 @@ import {
 	type SnapshotObjectStore,
 	sha256Bytes,
 } from "../snapshot-storage/index.js";
-import { readBdiffHeader } from "./bdiff-chunks.js";
-import { compressFileZstd, decompressFileZstd, sha256FileStreaming } from "./compression.js";
+import { writeImageFromCompactBase } from "./compact-base.js";
+import { compressFileZstd, sha256FileStreaming } from "./compression.js";
 import {
 	assertImageHostRoom,
 	type BackingFileStatStamp,
@@ -68,7 +68,7 @@ export const MAX_BASE_IMAGE_BYTES = 2 ** 40;
 /** A prepared base records SHA-256's running state at every whole GiB of its image, so a check runs a GiB per thread. */
 export const BASE_RAW_SEGMENT_BYTES = 2 ** 30;
 /** Most threads one base check uses, each reading through its own 1 MiB buffer. */
-const BASE_CHECK_THREADS = 8;
+const BASE_CHECK_THREADS = 16;
 
 /** Largest no-base `.bdiff` of an `imageBytes` image: its header and range table, plus every data block. */
 function maxCompactRawBytes(imageBytes: number): number {
@@ -372,6 +372,8 @@ export async function assertRemoteBaseIntact(
 		if (
 			!(await originStore.getToFile(base.compactKey, readBack, {
 				expectedSha256: base.compactSha256,
+				sizeBytes: base.compactBytes,
+				sync: false,
 				signal: options.signal,
 			}))
 		) {
@@ -823,10 +825,9 @@ export async function ensureLocalBaseImage(
 		// Cache miss: download and reconstruct below.
 	}
 
-	// 2. Cache miss: download compact base .bdiff (verified by compactSha256), decompress on the same
-	// filesystem if zstd (verified by compactRawSha256), check its header against `imageBytes`, materialize it
-	// with `blockdiffApply`, and admit it only once SHA-256 of every byte of the image is `rawSha256`: checked a
-	// GiB per thread from the recorded segment states (a 20 GiB image is mostly sparse zeros, ~15 s in one pass).
+	// 2. Cache miss: download the compact base object (verified by compactSha256), decompress it straight into a
+	// sparse image after checking its header against `imageBytes`, and admit the image only once SHA-256 of every
+	// byte of it is `rawSha256`: checked a GiB per thread from the recorded segment states.
 	const tmpRoot = join(options.baseCacheDir, ".tmp");
 	await mkdir(tmpRoot, { recursive: true });
 	const workDir = await mkdtemp(join(tmpRoot, `base-dl-${await tempOwnerName()}-`));
@@ -839,8 +840,11 @@ export async function ensureLocalBaseImage(
 			filesTotal: 1,
 		});
 		const downloadedPath = join(workDir, base.compactEncoding === "bdiff+zstd" ? "base.bdiff.zst" : "base.bdiff");
+		// A scratch copy removed once the image is built: flushing it to disk would only slow the wake down.
 		const found = await store.getToFile(base.compactKey, downloadedPath, {
 			expectedSha256: base.compactSha256,
+			sizeBytes: base.compactBytes,
+			sync: false,
 			signal: options.signal,
 		});
 		if (!found) {
@@ -858,35 +862,22 @@ export async function ensureLocalBaseImage(
 			filesTotal: 1,
 		});
 
-		let rawBdiffPath = downloadedPath;
-		if (base.compactEncoding === "bdiff+zstd") {
-			rawBdiffPath = join(workDir, "base.bdiff");
-			await decompressFileZstd(downloadedPath, rawBdiffPath, {
-				maxOutputBytes: base.compactRawBytes,
-				expectedRawSha256: base.compactRawSha256,
+		const tempImgPath = join(cacheDir, `.atomic-base-${await tempOwnerName()}-${randomUUID()}.tmp`);
+		try {
+			// The compact object is decompressed straight into the image, so its data is still in the page cache when
+			// SHA-256 of every byte of the image is checked below; that check is what admits the image.
+			await writeImageFromCompactBase(downloadedPath, tempImgPath, {
+				encoding: base.compactEncoding,
+				imageBytes: base.imageBytes,
+				maxRawBytes: base.compactRawBytes,
+				source: `Base image object "${base.compactKey}" for base "${base.baseId}"`,
+				prepare: async () => {
+					await mkdir(cacheDir, { recursive: true });
+				},
 				signal: options.signal,
 			});
 			await unlink(downloadedPath).catch(() => {});
-		}
-
-		const header = await readBdiffHeader(rawBdiffPath);
-		if (header.targetSize !== base.imageBytes || header.baseSize !== 0) {
-			throw corruptBase(
-				`Base image object "${base.compactKey}" for base "${base.baseId}" describes a ${header.targetSize}-byte image ` +
-					`with a ${header.baseSize}-byte base, but the base is a ${base.imageBytes}-byte image with no base.`,
-			);
-		}
-
-		await mkdir(cacheDir, { recursive: true });
-		const tempImgPath = join(cacheDir, `.atomic-base-${await tempOwnerName()}-${randomUUID()}.tmp`);
-		try {
-			const native = loadNativeBlockdiff();
-			const applied = await native.blockdiffApply({
-				bdiffInput: rawBdiffPath,
-				targetFile: tempImgPath,
-				verify: false,
-			});
-			if (applied.targetSize !== base.imageBytes || !(await baseImageMatches(tempImgPath, base, options.signal))) {
+			if (!(await baseImageMatches(tempImgPath, base, options.signal))) {
 				throw corruptBase(
 					`Materialized base "${base.baseId}" is not the image its record names (${base.imageBytes} bytes with ` +
 						`SHA-256 ${base.rawSha256}): the base object or its record is damaged. Prepare the base again.`,
