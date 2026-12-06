@@ -421,7 +421,7 @@ Run `atomic snapshots status` at any time to see the requested state, the effect
     });
     ```
 
-    A program finds the cloud sign-in package (`@azure/identity`, `@aws-sdk/credential-providers` or `google-auth-library`) in its own `node_modules` first, then in `AGENT_DIR/npm`, where `atomic install` puts it. `AGENT_DIR` is the `agentDir` option you pass to `createAgentSession` or to a snapshot function; without it, Atomic uses `ATOMIC_CODING_AGENT_DIR`, then `~/.atomic/agent`.
+    Atomic loads the cloud sign-in package (`@azure/identity`, `@aws-sdk/credential-providers`, or `google-auth-library`) from your program's `node_modules` when you installed it there, and otherwise from `AGENT_DIR/npm`, where `atomic install` installs it. `AGENT_DIR` is the `agentDir` option you pass to `createAgentSession` or to a snapshot function. Without that option, Atomic uses `ATOMIC_CODING_AGENT_DIR`, then `~/.atomic/agent`.
   </Tab>
   <Tab title="RPC">
     Send `set_snapshots` and inspect the effective state with `get_state`:
