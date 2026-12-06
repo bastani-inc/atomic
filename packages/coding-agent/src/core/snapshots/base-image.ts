@@ -194,7 +194,12 @@ export function invalidBaseRefField(base: BaseImageFields): string | undefined {
  */
 function assertValidBase(base: BaseImageFields, source: string): void {
 	const problem = invalidBaseRefField(base);
-	if (problem !== undefined) throw corruptBase(`Prepared base in ${source} is invalid: ${problem}.`);
+	if (problem !== undefined) {
+		throw corruptBase(
+			`Prepared base in ${source} is invalid: ${problem}. Prepare the base again with ` +
+				"`atomic snapshots base create --repo <url>` and use the base ID it prints.",
+		);
+	}
 }
 
 /** A cache file name stem: the base's raw SHA-256, which can never hold a path separator. */
