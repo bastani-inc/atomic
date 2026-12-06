@@ -48,7 +48,7 @@ Pick your provider, grant the least-privilege role or policy, sign in with your 
 
 Atomic works with flat-namespace Azure Blob accounts and ADLS Gen2 accounts, including accounts with shared-key access disabled (`--allow-shared-key-access false`).
 
-1. Look up your subscription ID and the Microsoft Entra object ID for your user or VM managed identity, create a storage account and container through Azure Resource Manager (`container-rm` requires no data-plane roles beforehand), and grant **Storage Blob Data Contributor** scoped to that container:
+1. Look up your subscription ID and the Microsoft Entra object ID for your user or VM managed identity:
 
    ```bash
    SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
@@ -57,19 +57,37 @@ Atomic works with flat-namespace Azure Blob accounts and ADLS Gen2 accounts, inc
    # Or, for a VM's system-assigned managed identity:
    # ASSIGNEE_OBJECT_ID="$(az vm show -g RESOURCE_GROUP -n VM_NAME \
    #   --query identity.principalId -o tsv)"
+   ```
 
+   Replace `RESOURCE_GROUP` with your Azure resource group name and `VM_NAME` with your Azure VM name (only if assigning a VM's managed identity).
+
+2. Create the storage account with shared-key access disabled:
+
+   ```bash
    az storage account create \
      --name ACCOUNT_NAME \
      --resource-group RESOURCE_GROUP \
      --location REGION \
      --sku Standard_LRS \
      --allow-shared-key-access false
+   ```
 
+   Replace `ACCOUNT_NAME` with a globally unique storage account name (3–24 lowercase letters and digits), `RESOURCE_GROUP` with your resource group name, and `REGION` with an Azure region close to your machines (such as `eastus2`).
+
+   Optional: If your organization's policy requires a storage firewall, add `--default-action Deny` to `az storage account create`, then allow your machine's IP address or VM subnet with `az storage account network-rule add --account-name ACCOUNT_NAME --resource-group RESOURCE_GROUP --ip-address CLIENT_IP` (replacing `CLIENT_IP` with your outbound IP address, or pass `--subnet SUBNET_ID`).
+
+3. Create the `atomic-snapshots` container through Azure Resource Manager (`container-rm` requires no data-plane roles beforehand):
+
+   ```bash
    az storage container-rm create \
      --storage-account ACCOUNT_NAME \
      --resource-group RESOURCE_GROUP \
      --name atomic-snapshots
+   ```
 
+4. Grant **Storage Blob Data Contributor** scoped to that container:
+
+   ```bash
    STORAGE_ACCOUNT_SCOPE="/subscriptions/${SUBSCRIPTION_ID}"
    STORAGE_ACCOUNT_SCOPE+="/resourceGroups/RESOURCE_GROUP"
    STORAGE_ACCOUNT_SCOPE+="/providers/Microsoft.Storage/storageAccounts/ACCOUNT_NAME"
@@ -81,22 +99,13 @@ Atomic works with flat-namespace Azure Blob accounts and ADLS Gen2 accounts, inc
      --scope "$CONTAINER_SCOPE"
    ```
 
-   Replace the following:
-
-   - `ACCOUNT_NAME`: globally unique Azure storage account name (3–24 lowercase letters and digits).
-   - `RESOURCE_GROUP`: Azure resource group name.
-   - `REGION`: Azure region close to your machines, such as `eastus2`.
-   - `VM_NAME`: Azure VM name (only if assigning a VM's managed identity).
-
-   If your organization's policy requires a storage firewall, add `--default-action Deny` to `az storage account create`, then allow your machine's IP address or VM subnet with `az storage account network-rule add --account-name ACCOUNT_NAME --resource-group RESOURCE_GROUP --ip-address CLIENT_IP` (replacing `CLIENT_IP` with your outbound IP address, or pass `--subnet SUBNET_ID`).
-
-2. Install Azure sign-in support (not needed when you use a host-rotated SAS credential file):
+5. Install Azure sign-in support (not needed when you use a host-rotated SAS credential file):
 
    ```bash
    atomic install npm:@azure/identity@4.14.1
    ```
 
-3. Optional: If you aren't running on a VM or container with Managed Identity, AKS Workload Identity, or `AZURE_TENANT_ID` / `AZURE_CLIENT_ID` / `AZURE_CLIENT_SECRET`, sign in with your Azure account:
+6. Optional: If you aren't running on a VM or container with Managed Identity, AKS Workload Identity, or `AZURE_TENANT_ID` / `AZURE_CLIENT_ID` / `AZURE_CLIENT_SECRET`, sign in with your Azure account:
 
    ```bash
    az login
@@ -104,7 +113,7 @@ Atomic works with flat-namespace Azure Blob accounts and ADLS Gen2 accounts, inc
 
    If `HTTPS_PROXY` is set on an Azure VM using Managed Identity, add the Instance Metadata Service address to `NO_PROXY` (`NO_PROXY=169.254.169.254`, plus any private identity endpoint) so Managed Identity token requests bypass the proxy.
 
-4. Turn snapshots on and verify read and write access:
+7. Turn snapshots on and verify read and write access:
 
    ```bash
    # Flat-namespace Blob Storage:
@@ -286,13 +295,19 @@ Use an `s3://BUCKET_NAME/PREFIX` URL together with `snapshots.s3` endpoint setti
 
 Google Cloud Storage turns on Google-managed AES-256 server-side encryption on every bucket by default.
 
-1. Create a bucket and grant `roles/storage.objectUser` (or `roles/storage.objectAdmin` for machines that run `atomic snapshots collect`) scoped with an IAM condition to your prefix:
+1. Create the bucket with uniform bucket-level access:
 
    ```bash
    gcloud storage buckets create gs://BUCKET_NAME \
      --location=US \
      --uniform-bucket-level-access
+   ```
 
+   Replace `BUCKET_NAME` with your Google Cloud Storage bucket name.
+
+2. Grant `roles/storage.objectUser` (or `roles/storage.objectAdmin` for machines that run `atomic snapshots collect`) scoped with an IAM condition to your prefix:
+
+   ```bash
    PREFIX_EXPR="resource.name.startsWith("
    PREFIX_EXPR+="'projects/_/buckets/BUCKET_NAME/objects/atomic-snapshots/')"
    gcloud storage buckets add-iam-policy-binding gs://BUCKET_NAME \
@@ -301,21 +316,21 @@ Google Cloud Storage turns on Google-managed AES-256 server-side encryption on e
      --condition="expression=${PREFIX_EXPR},title=atomic-snapshots-prefix"
    ```
 
-   Replace `BUCKET_NAME` with your Google Cloud Storage bucket name and `SERVICE_ACCOUNT_EMAIL` with the service account email address.
+   Replace `SERVICE_ACCOUNT_EMAIL` with the service account email address.
 
-2. Install Google Cloud sign-in support (not needed when you use a host-rotated downscoped token file):
+3. Install Google Cloud sign-in support (not needed when you use a host-rotated downscoped token file):
 
    ```bash
    atomic install npm:google-auth-library@11.3.4
    ```
 
-3. Optional: If you aren't using Workload Identity Federation, an attached service account, or `GOOGLE_APPLICATION_CREDENTIALS`, sign in with Application Default Credentials (ADC):
+4. Optional: If you aren't using Workload Identity Federation, an attached service account, or `GOOGLE_APPLICATION_CREDENTIALS`, sign in with Application Default Credentials (ADC):
 
    ```bash
    gcloud auth application-default login
    ```
 
-4. Turn snapshots on and verify connectivity:
+5. Turn snapshots on and verify connectivity:
 
    ```bash
    atomic snapshots on --storage gs://BUCKET_NAME/atomic-snapshots
