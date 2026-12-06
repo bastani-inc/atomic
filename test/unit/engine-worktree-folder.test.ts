@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -556,6 +556,28 @@ describe("the terminal UI stepping out of the worktree while files are restored"
 		assert.match(warnings[0]!, /can't confirm that the worktree at ".*" is mounted again after restoring files/u);
 		assert.match(warnings[0]!, /atomic snapshots restore --chain c --into /u);
 	});
+
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"when it can't step out, nothing is restored and git watching starts again",
+		async () => {
+			const { parent, folder, inside } = worktree();
+			process.chdir(inside);
+			const { mode, watching } = await terminalUi(folder, "engine");
+			chmodSync(parent, 0o000);
+			cleanups.push(async () => chmodSync(parent, 0o700));
+			let restored = false;
+
+			await assert.rejects(
+				outsideWorktreeWhileRestoring(mode, async () => {
+					restored = true;
+				}),
+				(error: NodeJS.ErrnoException) => error.code === "EACCES",
+			);
+
+			assert.equal(restored, false);
+			assert.deepEqual(watching, ["pause", "resume"]);
+		},
+	);
 
 	test("with the session in its own process, it stays in its folder, which the session's saves step out of", async () => {
 		const { folder, inside } = worktree();
