@@ -10,7 +10,10 @@ files the CLI has loaded before it loads anything on demand (`startup`), and the
 What reads them:
 
 - The build's split (`scripts/split-dist.mjs`) keeps every file a recorded release imports on demand at its path, and
-  fails when no module of the package compiles to one any more.
+  fails when no module of the package compiles to one any more. A shared file (`dist/_shared/`) such a release imports
+  stays as well, re-exporting the names it exported from this build's file of the same module. The split keeps each of
+  those names exported, even after nothing in the package uses it, as long as exactly one module of the package declares
+  and exports it. Otherwise it fails and says which names this build's file lacks.
 - Since 0.10.5 each of this build's own imports of a module on demand is guarded at its call site
   (`scripts/in-place-update-gate.mjs`, `callSiteGuardSource`): when the import fails and the process runs an earlier
   release than the file that imports, or the installation on disk is no longer that file's release, it fails with the

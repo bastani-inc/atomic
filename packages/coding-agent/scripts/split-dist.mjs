@@ -535,6 +535,9 @@ const ownerEntryIds = OWNER_ENTRIES.map((entry) => join(dist, `${entry}.js`));
 const directEntryNames = new Set(["cli", "rpc-entry", ...OWNER_ENTRIES]);
 const VIRTUAL_ENTRY_PREFIX = "\0atomic-entry:";
 const VIRTUAL_COMPAT_PREFIX = "\0atomic-compat:";
+/** The entry that keeps the names of recorded releases' shared files exported, and its file, which is not written. */
+const VIRTUAL_KEEP = "\0atomic-keep";
+const KEEP_FILE = `${SHARED_DIRECTORY}/keep.js`;
 const virtualEntryTargets = new Set(SPLIT_ENTRIES.filter((entry) => !directEntryNames.has(entry)).map((entry) => `${entry}.js`));
 const entryFilesByName = Object.fromEntries(
 	SPLIT_ENTRIES.map((entry) => [
@@ -574,6 +577,44 @@ const releasedSharedStems = new Set(
 // it, such as `__toESM(require_ignore())` for `__toESM(require_ignore(), 1)`.
 for (const path of bundledVisited) restoreCompiled(path);
 
+/** The names compiled module `source` declares and exports itself: not those of an `export ... from` or `export *`. */
+const declaredExports = (source) => {
+	const names = [];
+	for (const node of parse(source, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true }).body) {
+		if (node.type !== "ExportNamedDeclaration" || node.source) continue;
+		for (const { exported } of node.specifiers)
+			names.push(exported.type === "Identifier" ? exported.name : String(exported.value));
+		if (node.declaration?.type === "VariableDeclaration") {
+			for (const { id } of node.declaration.declarations) if (id.type === "Identifier") names.push(id.name);
+		} else if (node.declaration?.id) names.push(node.declaration.id.name);
+	}
+	return names;
+};
+/**
+ * The names the shared files of recorded releases exported, by the bundled module of this package that declares each.
+ * A shared file exports a name only while another file of the build imports it, so once this package stops using such a
+ * name, no file of this build would export it, and that release's import of its file would fail (`compatSharedFiles`).
+ * The keep entry imports each name from its module, so the file holding that module still exports it; the entry's own
+ * file is not written. A name that no bundled module or more than one declares is left as the files export it.
+ * @type {Map<string, Set<string>>} module path in `dist` -> names
+ */
+const keptNames = new Map();
+{
+	const wanted = new Set(releasedSharedTargets.flatMap(({ names }) => names).filter((name) => name !== "default"));
+	const mentionsWanted = new RegExp([...wanted].map((name) => name.replaceAll("$", "\\$")).join("|") || "(?!)");
+	/** @type {Map<string, string[]>} name -> the bundled modules that declare it */
+	const declaring = new Map();
+	for (const path of bundledVisited) {
+		if (owners.has(path)) continue;
+		const source = compiledSource(path);
+		if (!mentionsWanted.test(source)) continue;
+		for (const name of new Set(declaredExports(source)))
+			if (wanted.has(name)) declaring.set(name, [...(declaring.get(name) ?? []), path]);
+	}
+	for (const [name, [module, ...others]] of declaring)
+		if (others.length === 0) keptNames.set(module, (keptNames.get(module) ?? new Set()).add(name));
+}
+
 const bundle = await rolldown({
 	cwd: packageDir,
 	input: entryFilesByName,
@@ -593,6 +634,8 @@ const bundle = await rolldown({
 		{
 			name: "dist-module-url",
 			buildStart() {
+				if (keptNames.size > 0)
+					this.emitFile({ type: "chunk", id: VIRTUAL_KEEP, fileName: KEEP_FILE, preserveSignature: "strict" });
 				// Emit a Rolldown facade chunk for any bundled `threadModules` module (such as
 				// `utils/compile-cache-warmup-host.js`) that a recorded earlier release imports on demand from
 				// `dist/_shared/`. Keeping its code in its startup group (`p0-cli`) and emitting a facade ensures
@@ -612,8 +655,17 @@ const bundle = await rolldown({
 				}
 			},
 			async resolveId(source, importer, extra) {
-				if (source.startsWith(VIRTUAL_ENTRY_PREFIX) || source.startsWith(VIRTUAL_COMPAT_PREFIX)) return source;
+				if (
+					source.startsWith(VIRTUAL_ENTRY_PREFIX) ||
+					source.startsWith(VIRTUAL_COMPAT_PREFIX) ||
+					source === VIRTUAL_KEEP
+				)
+					return source;
 				if (!importer) return null;
+				// Resolved as the package's own imports are, so that a module the keep entry reaches first gets the interop
+				// code it gets when another module reaches it first (`__toESM(require_x(), 1)` in this ESM package).
+				if (importer === VIRTUAL_KEEP)
+					return this.resolve(source, join(packageDir, "package.json"), { ...extra, skipSelf: true });
 				if (importer.startsWith(VIRTUAL_ENTRY_PREFIX) || importer.startsWith(VIRTUAL_COMPAT_PREFIX)) {
 					return isAbsolute(source)
 						? source
@@ -692,6 +744,15 @@ const bundle = await rolldown({
 							: `${preload}export * from ${spec};\n`,
 						map: null,
 					};
+				}
+				if (rawId === VIRTUAL_KEEP) {
+					const code = [...keptNames]
+						.map(([module, names]) => {
+							const from = codeStringLiteral(join(dist, module));
+							return `export { ${[...names].sort().join(", ")} } from ${from};\n`;
+						})
+						.join("");
+					return { code, map: null };
 				}
 				if (rawId.startsWith(VIRTUAL_COMPAT_PREFIX)) {
 					const path = rawId.slice(VIRTUAL_COMPAT_PREFIX.length);
@@ -828,7 +889,7 @@ const formatSharedChunkFileName = (chunk) => {
 	return `${SHARED_DIRECTORY}/${filename}`;
 };
 
-const generated = await bundle.generate({
+const bundled = await bundle.generate({
 	format: "esm",
 	entryFileNames: (chunk) => (chunk.name in entryFilesByName ? "[name].js" : formatSharedChunkFileName(chunk)),
 	chunkFileNames: formatSharedChunkFileName,
@@ -847,6 +908,18 @@ const generated = await bundle.generate({
 	},
 });
 await bundle.close();
+// The keep entry's file only makes the files holding the modules it imports export their names, and stays unwritten.
+for (const item of bundled.output) {
+	if (item.type !== "chunk") continue;
+	const needed =
+		item.fileName === KEEP_FILE
+			? item.moduleIds.some((id) => id !== VIRTUAL_KEEP)
+			: [...item.imports, ...item.dynamicImports].includes(KEEP_FILE);
+	if (needed) throw new Error(`split-dist: ${KEEP_FILE} holds code another file needs, so it cannot be left out`);
+}
+const generated = {
+	output: bundled.output.filter((item) => item.fileName !== KEEP_FILE && item.fileName !== `${KEEP_FILE}.map`),
+};
 
 // Each file is written whole before it takes its name. Shared files of earlier builds stay: a process started from
 // them may still load one. A fresh build, as a release's, has none.
