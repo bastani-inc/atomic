@@ -97,12 +97,12 @@ async function headGeneration(env: Awaited<ReturnType<typeof savedChain>>): Prom
 }
 
 describe("the secrets file a host passes to save", () => {
-	test("reads a 0600 file it owns, and drops duplicate values", async () => {
+	test("reads a 0600 file it owns, keeping every value in the file's order", async () => {
 		const sandbox = createSnapshotSandbox();
 		const values = await readSecretScanValues(writeSecretsFile(sandbox.root, [SECRET, "second-value", SECRET]));
 		assert.deepEqual(
 			values.map((v) => v.toString("utf8")),
-			[SECRET, "second-value"],
+			[SECRET, "second-value", SECRET],
 		);
 	});
 
@@ -359,6 +359,24 @@ describe("saving with a secret scan", () => {
 			assert.equal(await headGeneration(env), 1);
 		});
 	}
+
+	test("numbers a found value by its position in the secrets file, duplicates included", async () => {
+		const env = await savedChain();
+		writeImageBlock(env.imageA, BLOCK * 6, 0xcd);
+		writeBytes(env.imageA, BLOCK * 6 + 100, ENCODINGS["UTF-16BE"](SECRET));
+
+		const report = await saveSnapshotInternal({
+			cwd: env.mountA,
+			chain: CHAIN,
+			scanSecretsFile: writeSecretsFile(env.sandbox.root, ["unrelated-value", "unrelated-value", SECRET]),
+			...env.common,
+		});
+
+		assert.equal(report.saved, false);
+		if (report.saved) throw new Error("unreachable");
+		assert.equal(report.error.code, "secret-in-diff");
+		assert.match(report.error.message, /value #3 \(UTF-16BE\) /u);
+	});
 
 	test("refuses a value that starts in unchanged base bytes and ends in a changed block", async () => {
 		const env = await savedChain();
