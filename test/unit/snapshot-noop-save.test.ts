@@ -26,8 +26,10 @@ import {
 } from "@bastani/atomic";
 import { afterEach, describe, test, vi } from "vitest";
 import {
+	readBackingFileStamp,
 	readChainMarker,
 	resolveWorktreeStateDir,
+	saveSnapshotInternal,
 	writeChainMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 
@@ -199,6 +201,41 @@ describe("a save with no changes since the last one", () => {
 
 		wt.edit("notes.txt", 0xa5, 2 * 1024 * 1024);
 		assert.equal((await wt.head()).saved, false);
+	});
+
+	test("head may call a worktree saved after a write that left the image's times as recorded; the save a session ends with still saves the write", async () => {
+		const { controller } = churningController();
+		const wt = await worktree(controller);
+		wt.edit("notes.txt", 0xa6, 2 * 1024 * 1024);
+		const first = await wt.save();
+		assert.equal(first.saved, true, first.saved ? "" : first.error.message);
+		if (!first.saved) throw new Error("unreachable");
+
+		// A write made while the clock was set back to the tick of the last one can leave the image's times as recorded.
+		wt.edit("notes.txt", 0xa7, 2 * 1024 * 1024);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir, wt.mountPoint);
+		const marker = await readChainMarker(stateDir);
+		assert.ok(marker, "the save recorded the worktree's chain");
+		await writeChainMarker(stateDir, { ...marker, imageStamp: await readBackingFileStamp(wt.imagePath) });
+		// head is a quick status read that trusts the image's times.
+		assert.equal((await wt.head()).saved, true);
+
+		// The save that ends a session (closing it with snapshots: "save", quitting, or the end of `atomic -p`) never
+		// asks head: it compares the worktree's content, and stores the write.
+		const released = await saveSnapshotInternal({
+			cwd: wt.mountPoint,
+			chain: "noop",
+			reason: "release",
+			keepMounted: true,
+			snapshots: wt.snapshots,
+			agentDir: wt.agentDir,
+			env: {},
+		});
+		assert.equal(released.saved, true, released.saved ? "" : released.error.message);
+		if (!released.saved) throw new Error("unreachable");
+		assert.equal(released.unchanged, false);
+		assert.equal(released.generation, first.generation + 1);
+		assert.ok(released.uploadedBytes > 0, "the new generation stores the write's data");
 	});
 
 	test("an edit made after the clock stepped back is still saved", async () => {

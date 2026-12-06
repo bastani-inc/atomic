@@ -59,7 +59,12 @@ import {
 import { tempOwnerTag } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import { assertRpcSuccess } from "../../packages/coding-agent/src/modes/rpc/rpc-error-decoding.js";
 import { createRpcErrorResponse } from "../../packages/coding-agent/src/modes/rpc/rpc-responses.js";
-import { checkpointOfCopy, recordFilesOf, releaseCheckpointCopy } from "../helpers/snapshot-image-fixtures.js";
+import {
+	checkpointOfCopy,
+	recordFilesOf,
+	releaseCheckpointCopy,
+	sha256OfFile,
+} from "../helpers/snapshot-image-fixtures.js";
 
 const XFS_SLEEP_PERF_BUDGET_MS = 5_000;
 
@@ -135,6 +140,10 @@ function createMockMountController(
 		},
 		async isMounted(mountPoint) {
 			return mounted.has(mountPoint);
+		},
+		// The digest of an image's bytes, while nothing has it mounted.
+		async imageDigest({ imagePath }) {
+			return [...mounted.values()].includes(imagePath) ? undefined : sha256OfFile(imagePath);
 		},
 	};
 	return { controller, mounted, calls, lastExpects };

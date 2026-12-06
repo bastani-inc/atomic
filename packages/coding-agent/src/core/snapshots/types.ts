@@ -404,6 +404,23 @@ export interface SnapshotMountController {
 	 * another disk image's volume, so a save never stores the wrong image.
 	 */
 	verifyMountIdentity?(context: SnapshotMountContext): Promise<void>;
+	/**
+	 * Experimental. A digest of every byte of the image this controller owns at `imagePath`, as it is now, from a
+	 * collision-resistant hash such as SHA-256, so two images get the same digest only when they hold the same bytes.
+	 * Atomic replaces or deletes an image whose digest still matches the one it recorded, so a value that different
+	 * contents can share (a size, a time, a sample of blocks) can lose unsaved changes. Atomic never parses it and
+	 * compares two values this controller returned for the same image as exact strings: keep one algorithm and one
+	 * encoding. Return `undefined` unless the digest is of exactly that image, detached, with nothing writing to it while
+	 * you read it: for example, while it is attached. A digest you keep must be dropped once the image is attached again.
+	 * Atomic records one right after it detached or placed the image, and compares it with a new one before it replaces
+	 * or deletes that image.
+	 * Without one, an existing image counts as possibly changed, and a restore or rollback over it refuses unless forced.
+	 */
+	imageDigest?(context: {
+		readonly imagePath: string;
+		readonly mountPoint: string;
+		readonly signal?: AbortSignal;
+	}): Promise<string | undefined>;
 }
 
 /** Content-addressed prepared repository base metadata stored at `bases/<baseId>.json`. */

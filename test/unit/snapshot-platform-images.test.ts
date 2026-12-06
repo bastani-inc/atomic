@@ -696,6 +696,10 @@ describe("detaching a macOS worktree image", () => {
 				assert.equal(dirname(dirname(folder)), dirname(imagePath), testCase.name);
 				// Left for a person to detach (the sweep keeps it) only when the detach wasn't confirmed.
 				assert.equal(existsSync(folder), testCase.stillAttached === true, testCase.name);
+				if (testCase.stillAttached) {
+					// It names the image attached there, so a later save can detach it.
+					assert.equal(readFileSync(join(dirname(folder), "image"), "utf8"), imagePath, testCase.name);
+				}
 				assert.deepEqual(await readBackingFileStamp(imagePath), imageStamp);
 			}
 

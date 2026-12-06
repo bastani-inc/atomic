@@ -37,7 +37,7 @@ import {
 	restoreSlotLockPath,
 	restoreWorktreeLockPath,
 } from "../../packages/coding-agent/src/core/snapshots/restore-slot.js";
-import { mountFolderOlderThanRestore, recordFilesOf } from "../helpers/snapshot-image-fixtures.js";
+import { mountFolderOlderThanRestore, recordFilesOf, sha256OfFile } from "../helpers/snapshot-image-fixtures.js";
 
 const IMAGE_BYTES = 16 * 1024 * 1024;
 const BLOCK = 4096;
@@ -80,6 +80,8 @@ interface MountHooks {
 	failUnmount?: () => boolean;
 	/** Runs as the mount returns, like a program that writes to the worktree as soon as it appears. */
 	afterMount?: (imagePath: string, mountPoint: string) => void;
+	/** A host that reports no content digest for its images. */
+	withoutImageDigest?: boolean;
 }
 
 function mountController(hooks: MountHooks = {}) {
@@ -105,6 +107,14 @@ function mountController(hooks: MountHooks = {}) {
 		async mountedImagePath(mountPoint) {
 			return mounted.get(resolve(mountPoint));
 		},
+		// The digest of an image's bytes, while nothing has it mounted.
+		...(hooks.withoutImageDigest
+			? {}
+			: {
+					async imageDigest({ imagePath }: { readonly imagePath: string }) {
+						return [...mounted.values()].includes(resolve(imagePath)) ? undefined : sha256OfFile(imagePath);
+					},
+				}),
 	};
 	return { controller, mounted };
 }
@@ -186,6 +196,8 @@ async function crashAfterInstall(env: Awaited<ReturnType<typeof behindHeadWorktr
 		originalStamp,
 		originalClean: true,
 		installedStamp: await markImageClean(env.imageB),
+		// What the stand-in host's content digest said about the placed image before anything mounted it.
+		installedDigest: sha256OfFile(env.imageB),
 		startedAt: new Date().toISOString(),
 	});
 	return backup;
@@ -227,6 +239,25 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		assert.deepEqual(backupsBeside(env.imageB), []);
 		assert.equal(await readRestoreMarker(env.stateDir), undefined);
 		assert.equal((await readChainMarker(env.stateDir))?.generation, 2);
+	});
+
+	test("a crash after the replacement was placed keeps both images when its host reports no content digest", async () => {
+		const env = await behindHeadWorktree({ withoutImageDigest: true });
+		const backup = await crashAfterInstall(env);
+		const placed = readFileSync(env.imageB);
+		const backupBytes = readFileSync(backup);
+
+		// Its times are exactly as the restore recorded them, and still prove nothing.
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+			(error) =>
+				error instanceof SnapshotError &&
+				error.code === "chain-conflict" &&
+				error.message.includes(`your previous image is kept at "${backup}"`),
+		);
+		assert.deepEqual(readFileSync(env.imageB), placed);
+		assert.deepEqual(readFileSync(backup), backupBytes);
+		assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, backup);
 	});
 
 	test("a crash after the replacement was placed, then a write to it, keeps both images and names both", async () => {
@@ -283,6 +314,7 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 			phase: "swapping",
 			originalStamp,
 			originalClean: true,
+			originalDigest: sha256OfFile(backup),
 			startedAt: new Date().toISOString(),
 		});
 
@@ -695,22 +727,34 @@ describe("a matching file listing never vouches for another file at the image's 
 	const recorded = { dev: "64", ino: "1001", size: "16777216", mtimeNs: "100", ctimeNs: "200", mode: 0o100600 };
 
 	test("with the files unchanged, mount bookkeeping that moved the times still counts as untouched", () => {
-		assert.equal(localImageUntouched(recorded, { ...recorded, mtimeNs: "900", ctimeNs: "950" }, true), true);
+		for (const hostDigestUnchanged of [true, false]) {
+			assert.equal(
+				localImageUntouched(recorded, { ...recorded, mtimeNs: "900", ctimeNs: "950" }, true, hostDigestUnchanged),
+				true,
+			);
+		}
 	});
 
 	test("with the files unchanged, a different file now at the path is not the image that was checked", () => {
-		assert.equal(localImageUntouched(recorded, { ...recorded, ino: "2002" }, true), false);
-		assert.equal(localImageUntouched(recorded, { ...recorded, dev: "65" }, true), false);
-		assert.equal(localImageUntouched(recorded, { ...recorded, size: "4096" }, true), false);
+		assert.equal(localImageUntouched(recorded, { ...recorded, ino: "2002" }, true, true), false);
+		assert.equal(localImageUntouched(recorded, { ...recorded, dev: "65" }, true, true), false);
+		assert.equal(localImageUntouched(recorded, { ...recorded, size: "4096" }, true, true), false);
 	});
 
-	test("without a file listing, any write the times show counts as a change", () => {
-		assert.equal(localImageUntouched(recorded, { ...recorded }, false), true);
-		assert.equal(localImageUntouched(recorded, { ...recorded, mtimeNs: "900", ctimeNs: "950" }, false), false);
+	test("without a file listing, an image a host owns counts as untouched only when its host's digest says so", () => {
+		assert.equal(localImageUntouched(recorded, { ...recorded, mtimeNs: "900", ctimeNs: "950" }, false, true), true);
+		// Times exactly as recorded prove nothing: a write made while the clock was set back can leave them so.
+		assert.equal(localImageUntouched(recorded, { ...recorded }, false, false), false);
+		assert.equal(localImageUntouched(recorded, undefined, false, true), false);
+	});
+
+	test("without a file listing, Atomic's own image never counts as untouched, whatever its times say", () => {
+		// The times a write made while the clock was set back can leave exactly as they were.
+		assert.equal(localImageUntouched(recorded, { ...recorded }, false, false), false);
 	});
 
 	test("an image it can't stat, or one with no recorded stamp, is never untouched", () => {
-		assert.equal(localImageUntouched(undefined, recorded, true), false);
-		assert.equal(localImageUntouched(recorded, undefined, true), false);
+		assert.equal(localImageUntouched(undefined, recorded, true, true), false);
+		assert.equal(localImageUntouched(recorded, undefined, true, true), false);
 	});
 });

@@ -65,6 +65,7 @@ import {
 	detachStaleListingAttach,
 	fdatasyncFile,
 	formatBytesHuman,
+	hostImageDigest,
 	imageExtensionForFormat,
 	measureImageHostSpace,
 	noQuickCopyStatusNote,
@@ -2357,6 +2358,12 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						keepMountedAfterSave,
 						strictCheckpoint: hasExplicitCheckpointHost,
 						allowDetach: options.reason === "release",
+						...(usesBuiltInMount
+							? {}
+							: {
+									hostDigestOnDetach: () =>
+										hostImageDigest(controller, { imagePath, mountPoint, signal: options.signal }),
+								}),
 						...(options.onDetached ? { onDetached: options.onDetached } : {}),
 						// The saved content's listing, read from an image nothing writes. Only Atomic's own mount: a host's
 						// controller or mount helper owns its image, and there the next save takes the full path.
@@ -2415,13 +2422,18 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// pending save below.
 		const cleanImageStamp = quiescedOutcome.cleanImageStamp;
 		const liveStillMounted = quiescedOutcome.liveStillMounted;
+		// For an image a host owns that this save detached to diff and leaves detached: the host's content digest of the
+		// bytes the save stored, taken before the diff read them. Nothing is recorded when the save diffed a copy while the
+		// image stayed mounted: writes can land between the copy and a later detach.
+		const detachedDigest =
+			releaseMount && "detachedDigest" in quiescedOutcome ? quiescedOutcome.detachedDigest : undefined;
 		// The listing of the content the snapshot was taken from, read from an image nothing writes (see
 		// withQuiescedImage), recorded with the generation. A read of a private copy goes on in the background: the save
 		// doesn't wait for it, and the next save stops it when it is still running then (see recordedListingOf). A release
 		// save, the last of a session, waits for it, so the next session's first save can compare with it.
 		const listingRead = "listing" in quiescedOutcome ? quiescedOutcome.listing : undefined;
 		const listingToRecord: Promise<RecordedListing | undefined> =
-			fixedAt !== undefined && liveStillMounted && listingRead !== undefined
+			fixedAt !== undefined && listingRead !== undefined
 				? listingRead
 						.then((listing) => (listing === undefined ? undefined : recordableListing(listing, fixedAt)))
 						.catch(() => undefined)
@@ -2519,12 +2531,14 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						worktreeListingDigest: _previousDigest,
 						worktreeListingFixedAt: _previousFixedAt,
 						backgroundListing: _previousBackground,
+						imageDigest: _previousImageDigest,
 						...markerFields
 					} = localMarker;
 					await writeChainMarker(stateDir, {
 						...markerFields,
 						...(quiescedOutcome.cleanImageStamp ? { imageStamp: quiescedOutcome.cleanImageStamp } : {}),
 						...listingFields,
+						...(detachedDigest !== undefined ? { imageDigest: detachedDigest } : {}),
 					});
 				}
 				const detached =
@@ -2941,6 +2955,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			lastRawBdiffSha256: rawBdiffSha256,
 			...(cleanImageStamp ? { imageStamp: cleanImageStamp } : {}),
 			...listingFields,
+			...(detachedDigest !== undefined ? { imageDigest: detachedDigest } : {}),
 			updatedAt: createdAt,
 		});
 		await clearPendingSaveMarker(stateDir);

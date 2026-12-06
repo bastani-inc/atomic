@@ -18,7 +18,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { chmod, link, lstat, mkdir, mkdtemp, rename, rm, unlink } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import {
 	DEFAULT_SNAPSHOT_GRACE_SECONDS,
@@ -61,6 +61,7 @@ import {
 	type BackingFileStatStamp,
 	backingFileUnchanged,
 	detachStaleListingAttach,
+	hostImageDigest,
 	imageAttachedAfterDetach,
 	imageExtensionForFormat,
 	isStillAttachedError,
@@ -73,6 +74,7 @@ import {
 	remountLinuxReadWrite,
 	resolveMountController,
 	sameBackingFile,
+	sameHostDigest,
 	stillAttachedError,
 } from "./image-platform.js";
 import {
@@ -81,6 +83,7 @@ import {
 	clearRestoreMarker,
 	LISTING_STAGING_PREFIX,
 	listingFieldsForMarker,
+	listingStagingImageRecord,
 	listingStagingMountFolder,
 	readChainMarker,
 	readPendingSaveMarker,
@@ -129,24 +132,29 @@ import { type RecordedListing, worktreeMatchesRecordedListing } from "./worktree
 /**
  * Whether the image file at a worktree's path is still the one `recorded` describes, with nothing written to it
  * since. A matching file listing (`filesUnchanged`) proves the files of the image that was mounted, so then only the
- * file's identity must match: mounting and unmounting move its times without changing a file. Otherwise its times
- * must say nothing wrote to it either.
+ * file's identity must match: mounting and unmounting move its times without changing a file. An image Atomic can't
+ * read itself (a host's mount controller or mount helper owns it) counts as untouched only when its host's content
+ * digest says so (`hostDigestUnchanged`). The image's times never decide: a write made while the clock was set back can
+ * leave them as they were; Atomic's own images then need their files read (see detachedImageShowsListing).
  */
 export function localImageUntouched(
 	recorded: BackingFileStatStamp | undefined,
 	live: BackingFileStatStamp | undefined,
 	filesUnchanged: boolean,
+	hostDigestUnchanged: boolean,
 ): boolean {
-	if (recorded === undefined || live === undefined) return false;
-	return filesUnchanged ? sameBackingFile(recorded, live) : backingFileUnchanged(recorded, live);
+	if (live === undefined) return false;
+	if (filesUnchanged) return recorded !== undefined && sameBackingFile(recorded, live);
+	return hostDigestUnchanged;
 }
 
 /**
- * The stamp of the detached Windows or macOS image at `imagePath` when its files show it is untouched although its stamp
- * moved (detaching rewrites the image's own bookkeeping): attached read-only at a private folder, it shows exactly the
- * listing `expected`, it is the file `expectedFile` names (same device and inode), the attach left it unchanged,
- * and the detach is confirmed. `undefined` whenever that can't be shown, so the caller keeps its stricter rule. An
- * aborted `signal` rejects with its reason once the check is cleaned up.
+ * The stamp of the detached image at `imagePath` when its files show it is untouched, whatever its stamp says
+ * (detaching rewrites the image's own bookkeeping, and a write made while the clock was set back can leave the stamp as
+ * it was): attached read-only at a private folder, it shows exactly the listing `expected`, it is the file
+ * `expectedFile` names (same device and inode), the attach left it unchanged, and the detach is confirmed. `undefined`
+ * whenever that can't be shown, so the caller keeps its stricter rule. An aborted `signal` rejects with its reason once
+ * the check is cleaned up.
  */
 export async function detachedImageShowsListing(
 	imagePath: string,
@@ -155,7 +163,7 @@ export async function detachedImageShowsListing(
 	expectedFile: Pick<BackingFileStatStamp, "dev" | "ino"> | undefined,
 	signal: AbortSignal | undefined,
 ): Promise<BackingFileStatStamp | undefined> {
-	if (format !== "apfs-sparseimage" && format !== "vhdx-ntfs") return undefined;
+	if (format === "xfs-raw" && process.platform !== "linux") return undefined;
 	if (expected === undefined || expectedFile === undefined) return undefined;
 	signal?.throwIfAborted();
 	const before = await readBackingFileStamp(imagePath).catch(() => undefined);
@@ -168,6 +176,8 @@ export async function detachedImageShowsListing(
 	let failure: unknown;
 	try {
 		await mkdir(folder, { mode: 0o700 });
+		// Names the one image a later sweep may detach here, should this process be killed while it is attached.
+		await writeFile(listingStagingImageRecord(staging), resolve(imagePath), { mode: 0o600, flag: "wx" });
 		const detach = await attachImageReadOnly(imagePath, format, folder, signal);
 		shown = await worktreeMatchesRecordedListing(folder, expected, { signal }).catch(() => false);
 		try {
@@ -305,9 +315,17 @@ export interface InternalRestoreSnapshotOptions extends RestoreSnapshotOptions {
  * mounting or rollback CAS fails.
  */
 /**
+ * Why a worktree a host's controller or mount helper keeps mounted, with no record of its files, can't be told apart from
+ * one with unsaved changes.
+ */
+const NO_RECORD_WHILE_ATTACHED =
+	"its image is attached, and Atomic has no record of its files to compare with. Once the host reports the image unmounted, a content digest from it (`imageDigest`) can show the image untouched.";
+
+/**
  * The refusal of an explicit restore over the worktree at `mountPoint` when Atomic can't compare its files with what
  * it recorded (`why`): nothing tells unsaved edits from none, so nothing is restored unless the caller forces it. It
- * names the command that forces what was `asked` on that folder: the head, a generation or snapshot, or a rollback to one.
+ * names the command that forces what was `asked` on that folder: the head, a generation or snapshot, or a rollback to
+ * one, and says when the refusal mounted the worktree again from its image at `mountedAgainFrom`.
  */
 export function unconfirmedWorktreeError(
 	mountPoint: string,
@@ -315,6 +333,7 @@ export function unconfirmedWorktreeError(
 	generation: number,
 	why: string,
 	asked: { readonly rollback?: boolean; readonly generation?: number; readonly snapshotId?: string },
+	mountedAgainFrom?: string,
 ): SnapshotError {
 	const target =
 		asked.snapshotId !== undefined
@@ -334,8 +353,12 @@ export function unconfirmedWorktreeError(
 	return new SnapshotError({
 		code: "chain-conflict",
 		message:
-			`"${mountPoint}" holds a worktree of chain "${chain}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ${why} Nothing was restored. ` +
-			`To keep any changes, save the worktree first; to discard them and restore generation ${generation}, run \`${forced}\` (force: true).`,
+			`"${mountPoint}" holds a worktree of chain "${chain}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ${why} Nothing was restored` +
+			(mountedAgainFrom === undefined
+				? ". "
+				: `; the worktree is mounted again from its image "${mountedAgainFrom}", with any changes it holds. `) +
+			`To keep any changes, save them first (\`atomic snapshots save --worktree ${quoteShellWord(mountPoint)}\`, or \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(mountPoint)}\` when the chain's head has moved on); ` +
+			`then, or right away to discard them, restore generation ${generation} with \`${forced}\` (force: true).`,
 		retryable: false,
 	});
 }
@@ -550,6 +573,7 @@ async function putOriginalBack(
 	targetImagePath: string,
 	marker: WorktreeRestoreMarker,
 	localMarker: WorktreeChainMarker | undefined,
+	hostDigest: (() => Promise<string | undefined>) | undefined,
 ): Promise<WorktreeChainMarker | undefined> {
 	if (!(await moveNoReplace(backupPath, targetImagePath))) {
 		throw new SnapshotError({
@@ -558,14 +582,19 @@ async function putOriginalBack(
 			retryable: false,
 		});
 	}
-	return await readoptCleanOriginal(stateDir, targetImagePath, marker, localMarker);
+	return await readoptCleanOriginal(stateDir, targetImagePath, marker, localMarker, hostDigest);
 }
 
+/**
+ * `hostDigest`, for an image a host owns, gives its content digest now: such an image counts as clean again only when
+ * that digest equals the one recorded right before it was moved aside.
+ */
 async function readoptCleanOriginal(
 	stateDir: string,
 	targetImagePath: string,
 	marker: WorktreeRestoreMarker,
 	localMarker: WorktreeChainMarker | undefined,
+	hostDigest: (() => Promise<string | undefined>) | undefined,
 ): Promise<WorktreeChainMarker | undefined> {
 	if (
 		marker.originalClean !== true ||
@@ -576,6 +605,7 @@ async function readoptCleanOriginal(
 		return localMarker;
 	}
 	if (!sameFileContentStamp(await readBackingFileStamp(targetImagePath), marker.originalStamp)) return localMarker;
+	if (hostDigest !== undefined && !sameHostDigest(marker.originalDigest, await hostDigest())) return localMarker;
 	const readopted: WorktreeChainMarker = { ...localMarker, imageStamp: await markImageClean(targetImagePath) };
 	await writeChainMarker(stateDir, readopted);
 	return readopted;
@@ -827,6 +857,15 @@ async function restoreSnapshotAttempt(
 			: localMarker?.imagePath
 				? await recordedImagePath(config.imageDir, localMarker, mountPoint)
 				: join(stateDir, `worktree${imageExtensionForFormat(localFormat)}`);
+		// An image a host's mount controller or mount helper owns: Atomic can't read its files, so only the content digest
+		// its host gives (when it gives one) shows that it holds nothing unsaved; its times never do.
+		const hostOwnsImage =
+			options.mountController !== undefined ||
+			options.snapshots?.mountController !== undefined ||
+			Boolean(config.mountHelper);
+		const hostDigestNow = hostOwnsImage
+			? () => hostImageDigest(controller, { imagePath: targetImagePath, mountPoint, signal: options.signal })
+			: undefined;
 		// A worktree a host's controller mounted, with no record of its files, leaves nothing to tell unsaved edits from
 		// none, whichever generation is asked for: an explicit restore or rollback without force touches nothing while
 		// the controller says it is mounted, or can't say. One the controller reports unmounted holds no live files, so its
@@ -849,7 +888,7 @@ async function restoreSnapshotAttempt(
 					mountPoint,
 					localMarker.chain,
 					targetGenNumber,
-					"Atomic has no record of its files to compare with.",
+					NO_RECORD_WHILE_ATTACHED,
 					options,
 				);
 			}
@@ -911,14 +950,16 @@ async function restoreSnapshotAttempt(
 				// The restore finished and recorded its image; only deleting the previous image and the marker was left.
 				if (backupPath) await unlink(backupPath);
 			} else if (targetImageExists) {
-				const installedStamp = boundMarker.phase === "installed" ? boundMarker.installedStamp : undefined;
-				let ownReplacement =
-					installedStamp !== undefined &&
-					backingFileUnchanged(installedStamp, await readBackingFileStamp(targetImagePath));
-				if (ownReplacement && installedStamp !== undefined) {
+				const installedDigest = boundMarker.phase === "installed" ? boundMarker.installedDigest : undefined;
+				// Only an image a host owns is taken for this restore's own untouched copy, and only when the content
+				// digest its host gives now equals the one it gave when the restore placed it. On Atomic's own mount nothing
+				// records the restored image's files yet, and a write made while the clock was set back can leave the image's
+				// times as they were, so the image stays and both are named.
+				let ownReplacement = hostDigestNow !== undefined && sameHostDigest(installedDigest, await hostDigestNow());
+				if (ownReplacement && hostDigestNow !== undefined) {
 					// Unmounting can flush writes into the image, so it counts as untouched only if it still is after.
 					await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
-					ownReplacement = backingFileUnchanged(installedStamp, await readBackingFileStamp(targetImagePath));
+					ownReplacement = sameHostDigest(installedDigest, await hostDigestNow());
 				}
 				if (ownReplacement) {
 					await unlink(targetImagePath);
@@ -935,7 +976,14 @@ async function restoreSnapshotAttempt(
 				}
 			}
 			if (!targetImageExists && backupPath) {
-				localMarker = await putOriginalBack(stateDir, backupPath, targetImagePath, boundMarker, localMarker);
+				localMarker = await putOriginalBack(
+					stateDir,
+					backupPath,
+					targetImagePath,
+					boundMarker,
+					localMarker,
+					hostDigestNow,
+				);
 				targetImageStat = await lstat(targetImagePath).catch(() => undefined);
 				targetImageExists = Boolean(targetImageStat?.isFile());
 			}
@@ -1045,55 +1093,61 @@ async function restoreSnapshotAttempt(
 		// No restore marker, in any phase, stands in for this check.
 		if (targetImageExists && options.force !== true) {
 			const ownedByMarker = localMarker !== undefined && resolve(localMarker.imagePath) === resolve(targetImagePath);
-			let hasUnsavedLocalEdits = false;
-			if (!ownedByMarker || !localMarker || localMarker.chain !== chain) {
-				hasUnsavedLocalEdits = true;
-			} else {
-				const liveStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
-				if (liveStamp && localMarker.imageStamp) {
-					hasUnsavedLocalEdits = !backingFileUnchanged(localMarker.imageStamp, liveStamp);
-				} else if (!markerMatchesHead && localMarker.generation > 0) {
-					// Behind-head worktree with no recorded clean stamp: treat conservatively as potentially dirty.
-					hasUnsavedLocalEdits = true;
-				}
-				// The image file also moves when the worktree is only paused, detached and mounted again, so for a
-				// mounted worktree the files decide (see worktree-changes.ts).
-				if (
-					hasUnsavedLocalEdits &&
-					(await worktreeMatchesRecordedListing(
-						mountPoint,
-						await recordedListingOf(stateDir, localMarker),
-						filesCheck,
-					))
-				) {
-					hasUnsavedLocalEdits = false;
-				}
-				// A detached image on Windows or macOS: detaching rewrote the image's own bookkeeping, so its files decide,
-				// read from a private read-only attach.
-				if (
-					hasUnsavedLocalEdits &&
+			// Only the image's content proves it holds nothing unsaved: on Atomic's own mount its files (the worktree's
+			// listing when it is mounted, or the detached image's, read from a private read-only attach), and for an image a
+			// host's mount controller or mount helper owns, the content digest its host gives. Its stamp never does, because
+			// a write made while the clock was set back can leave the stamp as it was.
+			let hasUnsavedLocalEdits = true;
+			// Why nothing shows whether a host's image holds unsaved changes, when nothing does.
+			let hostCantTell: string | undefined;
+			if (ownedByMarker && localMarker && localMarker.chain === chain) {
+				const builtInMount =
 					options.mountController === undefined &&
 					options.snapshots?.mountController === undefined &&
-					!config.mountHelper &&
-					!(
-						typeof controller.isMounted === "function" &&
-						(await controller.isMounted(mountPoint, targetImagePath))
-					) &&
-					(await detachedImageShowsListing(
-						targetImagePath,
-						localFormat,
-						await recordedListingOf(stateDir, localMarker),
-						localMarker.imageStamp,
-						options.signal,
-					)) !== undefined
-				) {
-					hasUnsavedLocalEdits = false;
+					!config.mountHelper;
+				const recorded = await recordedListingOf(stateDir, localMarker);
+				const mounted =
+					typeof controller.isMounted === "function" && (await controller.isMounted(mountPoint, targetImagePath));
+				if (builtInMount) {
+					hasUnsavedLocalEdits = mounted
+						? !(await worktreeMatchesRecordedListing(mountPoint, recorded, filesCheck))
+						: (await detachedImageShowsListing(
+								targetImagePath,
+								localFormat,
+								recorded,
+								localMarker.imageStamp,
+								options.signal,
+							)) === undefined;
+				} else {
+					// A host's image is untouched only when its content shows it: the mounted worktree's files match a
+					// recorded listing, or, detached, the content digest its host gives equals the one recorded when a save
+					// last left it detached. A host that gives none, with no listing, may hold anything.
+					if (mounted) {
+						hasUnsavedLocalEdits = !(
+							recorded !== undefined && (await worktreeMatchesRecordedListing(mountPoint, recorded, filesCheck))
+						);
+						if (recorded === undefined) hostCantTell = NO_RECORD_WHILE_ATTACHED;
+					} else {
+						const digestNow = await hostImageDigest(controller, {
+							imagePath: targetImagePath,
+							mountPoint,
+							signal: options.signal,
+						});
+						hasUnsavedLocalEdits = !sameHostDigest(localMarker.imageDigest, digestNow);
+						if (digestNow === undefined) {
+							hostCantTell =
+								"its host gives no content digest for its image (the mount controller's `imageDigest`, or the mount helper's `image-digest`, gave none).";
+						} else if (localMarker.imageDigest === undefined) {
+							hostCantTell =
+								"this worktree's saves keep its image attached, so no save recorded a content digest of it to compare with.";
+						}
+					}
 				}
 			}
 			if (hasUnsavedLocalEdits) {
 				// The worktree's own image, detached (as by a save stopped while it was detached) while the chain moved on:
-				// an explicit restore mounts it again with its unsaved changes before refusing, as when the head hasn't
-				// moved, so the folder is the worktree again and a fork onto a new chain can save them.
+				// an explicit restore mounts it again with its unsaved changes, or what it may hold, before refusing, as when
+				// the head hasn't moved, so the folder is the worktree again and a save or a fork onto a new chain can keep them.
 				let mountedAgain = false;
 				if (
 					options.allowOverwrite !== false &&
@@ -1113,6 +1167,16 @@ async function restoreSnapshotAttempt(
 						signal: options.signal,
 					});
 					mountedAgain = true;
+				}
+				if (hostCantTell !== undefined && options.allowOverwrite !== false) {
+					throw unconfirmedWorktreeError(
+						mountPoint,
+						chain,
+						targetGenNumber,
+						hostCantTell,
+						options,
+						mountedAgain ? targetImagePath : undefined,
+					);
 				}
 				const headMoved =
 					localMarker?.chain === chain && localMarker.generation !== headState.head.generation
@@ -1415,6 +1479,7 @@ async function restoreSnapshotAttempt(
 
 			// The image the checks below found at the path: only that file is ever moved aside, deleted or mounted again.
 			let checkedStamp: BackingFileStatStamp | undefined;
+			let checkedHostDigest: string | undefined;
 			// Set when the image's own files, not its stamp, showed it holds the worktree's recorded generation.
 			let filesShowedCleanStamp: BackingFileStatStamp | undefined;
 			const abortKeepLocal = async (keepMessage: string): Promise<SnapshotRestoreReport> => {
@@ -1458,9 +1523,18 @@ async function restoreSnapshotAttempt(
 				}
 				const flushedStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
 				checkedStamp = flushedStamp;
-				if (!localImageUntouched(localMarker?.imageStamp, flushedStamp, filesUnchangedAtUnmount)) {
-					// Detaching on Windows and macOS rewrites the image's own bookkeeping, so there the files decide, read
-					// from a private read-only attach of the detached image.
+				// The content digest a host gives for its image, detached now, against the one recorded when a save last
+				// left it detached.
+				checkedHostDigest = hostDigestNow === undefined ? undefined : await hostDigestNow();
+				const hostDigestUnchanged =
+					localMarker !== undefined &&
+					resolve(localMarker.imagePath) === resolve(targetImagePath) &&
+					sameHostDigest(localMarker.imageDigest, checkedHostDigest);
+				if (
+					!localImageUntouched(localMarker?.imageStamp, flushedStamp, filesUnchangedAtUnmount, hostDigestUnchanged)
+				) {
+					// Detaching rewrites the image's own bookkeeping, and its stamp never proves an image untouched, so its
+					// files decide, read from a private read-only attach of the detached image.
 					const shownUntouched =
 						usesBuiltInMount &&
 						localMarker !== undefined &&
@@ -1489,6 +1563,10 @@ async function restoreSnapshotAttempt(
 			// Promote restore marker to `swapping` immediately before touching `targetImagePath`, recording the
 			// image about to move aside so a retry can tell it, unchanged, from anything written since.
 			const originalStamp = liveTargetExists ? await readBackingFileStamp(targetImagePath) : undefined;
+			const originalDigest =
+				liveTargetExists && hostDigestNow !== undefined
+					? (checkedHostDigest ?? (await hostDigestNow()))
+					: undefined;
 			if (
 				checkedStamp !== undefined &&
 				(originalStamp === undefined || !sameBackingFile(checkedStamp, originalStamp))
@@ -1511,9 +1589,10 @@ async function restoreSnapshotAttempt(
 							originalClean:
 								(filesShowedCleanStamp !== undefined &&
 									sameBackingFile(filesShowedCleanStamp, originalStamp)) ||
-								(localMarker?.imageStamp !== undefined &&
+								(localMarker !== undefined &&
 									resolve(localMarker.imagePath) === resolve(targetImagePath) &&
-									backingFileUnchanged(localMarker.imageStamp, originalStamp)),
+									sameHostDigest(localMarker.imageDigest, originalDigest)),
+							...(originalDigest !== undefined ? { originalDigest } : {}),
 						}
 					: {}),
 				startedAt: restoreTimeIso,
@@ -1609,12 +1688,16 @@ async function restoreSnapshotAttempt(
 				stagedImagePath = undefined;
 			}
 			// Marked clean before anything mounts it, so a retry can tell this untouched replacement from an image
-			// anyone wrote to since.
+			// anyone wrote to since: on Atomic's own mount by its stamp and files, for a host's image by the content digest
+			// its host gives now.
+			const installedStamp = await markImageClean(targetImagePath);
+			const installedDigest = hostDigestNow === undefined ? undefined : await hostDigestNow();
 			const installedMarker: WorktreeRestoreMarker = {
 				...swappingMarker,
 				...(backupImagePath ? {} : { backupImagePath: undefined }),
 				phase: "installed",
-				installedStamp: await markImageClean(targetImagePath),
+				installedStamp,
+				...(installedDigest !== undefined ? { installedDigest } : {}),
 			};
 			await writeRestoreMarker(stateDir, installedMarker);
 
@@ -1653,9 +1736,11 @@ async function restoreSnapshotAttempt(
 				if (liveStamp !== undefined) {
 					// The restored image's file, as checked: its installed stamp, or what a read-only attach showed.
 					let checkedFile = installedStamp;
-					if (!localImageUntouched(installedStamp, liveStamp, filesUntouched)) {
-						// Detaching on Windows and macOS rewrites the image's own bookkeeping: there its files decide, read
-						// from a private read-only attach, against the listing read right after it was mounted.
+					const hostDigestUnchanged =
+						hostDigestNow !== undefined && sameHostDigest(installedMarker.installedDigest, await hostDigestNow());
+					if (!localImageUntouched(installedStamp, liveStamp, filesUntouched, hostDigestUnchanged)) {
+						// Detaching rewrites the image's own bookkeeping, and its stamp never proves it untouched: its files
+						// decide, read from a private read-only attach, against the listing of the image as it was mounted.
 						const shown =
 							usesBuiltInMount && !fenced
 								? await detachedImageShowsListing(
@@ -1689,9 +1774,13 @@ async function restoreSnapshotAttempt(
 				if (!backupImagePath) return true;
 				// Mount the previous image only once the path holds it.
 				if (!(await putBackupBack())) return false;
-				localMarker = await readoptCleanOriginal(stateDir, targetImagePath, installedMarker, localMarker).catch(
-					() => localMarker,
-				);
+				localMarker = await readoptCleanOriginal(
+					stateDir,
+					targetImagePath,
+					installedMarker,
+					localMarker,
+					hostDigestNow,
+				).catch(() => localMarker);
 				let remountedPrev = true;
 				if (wasMounted) {
 					// Read again right before the mount: only the image put back is mounted; otherwise restore.json stays.

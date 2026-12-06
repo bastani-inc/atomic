@@ -617,6 +617,7 @@ interface HelperWireResponse {
 	readonly attestation?: unknown;
 	readonly clonePath?: string;
 	readonly mounted?: boolean;
+	readonly digest?: unknown;
 }
 
 function mapHelperError(op: string, code: string | undefined, message: string | undefined): SnapshotError {
@@ -756,7 +757,32 @@ export function createSocketMountController(socketPath: string): SnapshotMountCo
 			}
 			await callHelper({ op: "release", ...(handle !== undefined ? { handle } : {}) }, signal);
 		},
+
+		async imageDigest({ imagePath, mountPoint, signal }) {
+			// A helper that can't tell (the image is attached, or it doesn't know the request) answers with an error.
+			const { data, fd } = await callHelper({ op: "image-digest", imagePath, mountPoint }, signal);
+			if (fd !== undefined) loadNativeBlockdiff().closeNativeFd(fd);
+			return typeof data.digest === "string" ? data.digest : undefined;
+		},
 	};
+}
+
+/**
+ * The content digest the host's controller gives for the image it owns at `imagePath`, now (see
+ * SnapshotMountController.imageDigest): `undefined` when it gives none, can't tell, or fails.
+ */
+export async function hostImageDigest(
+	controller: SnapshotMountController,
+	context: { readonly imagePath: string; readonly mountPoint: string; readonly signal?: AbortSignal },
+): Promise<string | undefined> {
+	if (typeof controller.imageDigest !== "function") return undefined;
+	const digest = await controller.imageDigest(context).catch(() => undefined);
+	return typeof digest === "string" && digest.length > 0 && digest.length <= 1024 ? digest : undefined;
+}
+
+/** Whether a host's digest recorded earlier and one it gives now both exist and are equal. */
+export function sameHostDigest(recorded: string | undefined, now: string | undefined): boolean {
+	return recorded !== undefined && now !== undefined && recorded === now;
 }
 
 let cachedLinuxSudoAvailable: boolean | undefined;
@@ -3809,6 +3835,8 @@ export interface QuiescedImageOutcome<T> {
 	 * on, so what was written there meanwhile is kept next to the worktree instead of being hidden.
 	 */
 	readonly bareFolder?: boolean;
+	/** The host's content digest of the image, taken right after the save detached it, before the diff read it. */
+	readonly detachedDigest?: string;
 	/**
 	 * The listing of the content the diff was taken from, read with `listingOf` from an image nothing could write: a
 	 * private copy of the paused worktree's copy (read in the background) or the detached image before it is mounted
@@ -3861,6 +3889,11 @@ export async function withQuiescedImage<T>(
 		 * mount, so the outcome carries that listing when the worktree stays mounted.
 		 */
 		readonly listingOf?: SavedContentListing;
+		/**
+		 * For an image a host owns: its content digest, asked right after a save detached it and before the diff reads it,
+		 * so it describes the bytes the save stores (see SnapshotMountController.imageDigest).
+		 */
+		readonly hostDigestOnDetach?: () => Promise<string | undefined>;
 	},
 	fn: (target: QuiescedImageTarget) => Promise<T>,
 ): Promise<QuiescedImageOutcome<T>> {
@@ -3880,17 +3913,28 @@ export async function withQuiescedImage<T>(
 			options.onDetached,
 		);
 		try {
+			const detachedDigest =
+				detached && options.hostDigestOnDetach !== undefined ? await options.hostDigestOnDetach() : undefined;
 			await checkImageCopy(controller, context, { path: context.imagePath });
+			const value = await fn({ path: context.imagePath });
+			// The saved content's listing, read while the image is detached and nothing can write it: a later restore into
+			// this image compares with it before it replaces the image.
+			const listing =
+				options.listingOf === undefined ? undefined : await options.listingOf.detached(context.imagePath);
 			return {
-				value: await fn({ path: context.imagePath }),
+				value,
 				liveStillMounted: false,
 				cleanImageStamp,
 				...(forcedWhileInUse ? { forcedWhileInUse } : {}),
 				detachedForDiff: detached,
 				bareFolder,
+				...(options.listingOf !== undefined ? { listing: Promise.resolve(listing) } : {}),
+				...(detachedDigest !== undefined ? { detachedDigest } : {}),
 			};
 		} catch (error) {
-			if (!detached) throw toQuiesceError(error);
+			// An image that may still be attached read-only is mounted again only on Linux, where a read-only loop device
+			// never writes it; elsewhere the system refuses a second attach, and the error says how to detach the first.
+			if (!detached || (isStillAttachedError(error) && process.platform !== "linux")) throw toQuiesceError(error);
 			throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), { bareFolder });
 		}
 	}
