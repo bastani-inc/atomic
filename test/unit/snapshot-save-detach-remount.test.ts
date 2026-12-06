@@ -197,7 +197,11 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 		const report = await save({ reason: "release", keepMounted: true });
 		if (report.saved) throw new Error("a save that could not mount the worktree again reported success");
 		assert.equal(report.error.code, "not-mounted");
-		assert.ok(report.error.message.includes(`again at "${cwd}"`), report.error.message);
+		assert.ok(
+			report.error.message.includes(`the diff finished, but mounting the worktree image `),
+			report.error.message,
+		);
+		assert.ok(report.error.message.includes(` at "${cwd}" again failed`), report.error.message);
 		assert.ok(report.error.message.includes("that folder is not your worktree"), report.error.message);
 		assert.ok(report.error.message.includes(restoreCommand(cwd)), report.error.message);
 		assert.deepEqual(await generations(), [], "nothing is stored while the worktree is left unmounted");

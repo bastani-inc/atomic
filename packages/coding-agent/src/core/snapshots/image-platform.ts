@@ -2932,25 +2932,39 @@ function createWindowsMountController(): SnapshotMountController {
 
 		async mountedImagePath(mountPoint: string): Promise<string | undefined> {
 			const mp = psEscapeSingle(mountPoint.replace(/\\+$/u, ""));
+			// An error answers "can't tell" (exit 5), never "nothing is mounted there".
 			const script = [
-				"$ErrorActionPreference = 'SilentlyContinue'",
+				"$ErrorActionPreference = 'Stop'",
 				`$target = ${mp}`,
-				`$part = Get-Partition | Where-Object { $_.AccessPaths -and ($_.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $target }) } | Select-Object -First 1`,
-				`if ($part) {`,
-				`  $disk = Get-Disk -Number $part.DiskNumber`,
-				`  $img = if ($disk -and $disk.Location) { $disk.Location } else { '' }`,
-				`  if (-not $img) { $img = 'MOUNTED:' + $part.DiskNumber }`,
-				`  Write-Output $img`,
-				`}`,
+				"try {",
+				`  $part = Get-Partition | Where-Object { $_.AccessPaths -and ($_.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $target }) } | Select-Object -First 1`,
+				`  if ($part) {`,
+				`    $disk = Get-Disk -Number $part.DiskNumber`,
+				`    $img = if ($disk -and $disk.Location) { $disk.Location } else { '' }`,
+				`    if (-not $img) { $img = 'MOUNTED:' + $part.DiskNumber }`,
+				`    Write-Output $img`,
+				`  }`,
+				"} catch { Write-Output ('UNKNOWN' + [char]9 + $_.Exception.Message); exit 5 }",
 				"exit 0",
 			].join("; ");
-			try {
-				const res = await runPs(script, `check mount "${mountPoint}"`);
-				const out = res.stdout.trim();
-				return out.length > 0 ? out : undefined;
-			} catch {
-				return undefined;
+			const res = await runPsRaw(script);
+			if (res.exitCode !== 0) {
+				const reason =
+					res.stdout
+						.split(/\r?\n/u)
+						.find((line) => line.startsWith("UNKNOWN\t"))
+						?.slice("UNKNOWN\t".length)
+						.trim() ||
+					res.stderr.trim() ||
+					`PowerShell exited ${res.exitCode}`;
+				throw new SnapshotError({
+					code: "io",
+					message: `Windows couldn't tell whether a worktree image is mounted at "${mountPoint}": ${reason}`,
+					retryable: true,
+				});
 			}
+			const out = res.stdout.trim();
+			return out.length > 0 ? out : undefined;
 		},
 	};
 }
@@ -3741,12 +3755,9 @@ async function mountAgainAfterDiff(
 	context: SnapshotCheckpointContext,
 	bareFolder: boolean,
 ): Promise<SnapshotWrittenWhileDetached | undefined> {
+	let written: SnapshotWrittenWhileDetached | undefined;
 	try {
-		const written = await mountKeepingDetachedWrites(controller, context, bareFolder);
-		if (typeof controller.isMounted === "function" && !(await controller.isMounted(context.mountPoint))) {
-			throw new Error("the folder is still not mounted afterwards");
-		}
-		return written;
+		written = await mountKeepingDetachedWrites(controller, context, bareFolder);
 	} catch (error) {
 		if (error instanceof SnapshotError && folderInUseRefusals.has(error)) {
 			throw new SnapshotError({
@@ -3760,12 +3771,47 @@ async function mountAgainAfterDiff(
 		throw new SnapshotError({
 			code: "not-mounted",
 			message:
-				`Nothing was saved: mounting the worktree image "${context.imagePath}" again at "${context.mountPoint}" after the diff failed (${detail}). ` +
+				`Nothing was saved: the diff finished, but mounting the worktree image "${context.imagePath}" at "${context.mountPoint}" again failed (${detail}). ` +
 				`The image still holds every change. ${notMountedAdvice(context)}`,
 			retryable: false,
 			cause: error,
 		});
 	}
+	const unconfirmed = await mountUnconfirmed(controller, context.mountPoint);
+	if (unconfirmed !== undefined) {
+		throw new SnapshotError({
+			code: "not-mounted",
+			message:
+				`Nothing was saved: the diff finished, but the worktree image "${context.imagePath}" isn't mounted at "${context.mountPoint}" again (${unconfirmed}). ` +
+				`The image still holds every change. ${notMountedAdvice(context)}`,
+			retryable: false,
+		});
+	}
+	return written;
+}
+
+/** When a mount that returned without an error is checked again: right away, then until about 2 seconds after it. */
+const MOUNT_CONFIRM_DELAYS_MS = [0, 100, 200, 400, 600, 700];
+
+/**
+ * Why the worktree at `mountPoint` can't be confirmed as mounted after a mount that returned without an error, or
+ * `undefined` once the controller shows it mounted. The system may list a new mount only a moment later (Windows
+ * registers the folder of a volume it just attached after a delay), so it checks again for about 2 seconds before
+ * deciding. A controller that can't tell what is mounted confirms nothing and is taken at its word.
+ */
+async function mountUnconfirmed(controller: SnapshotMountController, mountPoint: string): Promise<string | undefined> {
+	if (typeof controller.isMounted !== "function") return undefined;
+	let reason = "it still didn't show as mounted after 2 seconds";
+	for (const delay of MOUNT_CONFIRM_DELAYS_MS) {
+		if (delay > 0) await sleepFor(delay);
+		try {
+			if (await controller.isMounted(mountPoint)) return undefined;
+			reason = "it still didn't show as mounted after 2 seconds";
+		} catch (error) {
+			reason = `checking failed: ${error instanceof Error ? error.message : String(error)}`;
+		}
+	}
+	return reason;
 }
 
 function toQuiesceError(error: unknown): SnapshotError {
