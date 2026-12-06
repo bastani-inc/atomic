@@ -21,6 +21,11 @@ const SEARCHES = 10;
 const APPENDS = 20;
 /** The longest an append may take while the searches run: well under one queue of their slow reads. */
 const APPEND_LIMIT_MS = 3 * SLOW_READ_MS;
+/**
+ * Appends that may still pass that limit, for a loaded machine's scheduling hiccup. Appends queued behind the
+ * searches' reads pass it most of the time: 15 of 20, at 100-310 ms, when page reads shared the writer's connection.
+ */
+const SLOW_APPENDS_ALLOWED = 2;
 
 function header(id: string) {
 	return { id, version: SESSION_FORMAT_VERSION, createdAt: new Date(BASE).toISOString(), cwd: PROJECT };
@@ -100,7 +105,8 @@ describe("history:// reads beside appends (#7111)", () => {
 		try {
 			await store.create(
 				header("searched"),
-				Array.from({ length: 40 }, (_, index) =>
+				// Enough pages that every search still reads when the last append runs.
+				Array.from({ length: 400 }, (_, index) =>
 					message(index + 1, `entry ${index + 1} ${"words ".repeat(2_000)}`),
 				),
 			);
@@ -110,8 +116,9 @@ describe("history:// reads beside appends (#7111)", () => {
 				sessionStore: () => withoutSearchIndex(store),
 				budget: { timeMs: 60_000 },
 			});
+			const stop = new AbortController();
 			const searches = Array.from({ length: SEARCHES }, () =>
-				router.search!("history://sessions/searched", request("\\d{7}q")),
+				router.search!("history://sessions/searched", { ...request("\\d{7}q"), signal: stop.signal }),
 			);
 			// Let every search queue its first page reads.
 			await new Promise((resolve) => setTimeout(resolve, 2 * SLOW_READ_MS));
@@ -120,12 +127,15 @@ describe("history:// reads beside appends (#7111)", () => {
 				const started = performance.now();
 				await store.append("live", [message(seq, `appended ${seq}`)], { expectSeq: seq - 1 });
 				took.push(performance.now() - started);
+				// Spread the appends over the searches' reads, as a session's appends come while searches run.
+				await new Promise((resolve) => setTimeout(resolve, SLOW_READ_MS));
 			}
-			await Promise.all(searches);
-			const slowest = Math.max(...took);
+			stop.abort(new Error("the appends are done"));
+			await Promise.allSettled(searches);
+			const slow = took.filter((ms) => ms >= APPEND_LIMIT_MS);
 			assert.ok(
-				slowest < APPEND_LIMIT_MS,
-				`an append took ${Math.round(slowest)} ms while ${SEARCHES} searches read pages that take ${SLOW_READ_MS} ms each: ${took.map(Math.round).join(", ")}`,
+				slow.length <= SLOW_APPENDS_ALLOWED,
+				`${slow.length} of ${APPENDS} appends took ${APPEND_LIMIT_MS} ms or more while ${SEARCHES} searches read pages that take ${SLOW_READ_MS} ms each: ${took.map(Math.round).join(", ")}`,
 			);
 		} finally {
 			await store.close();
