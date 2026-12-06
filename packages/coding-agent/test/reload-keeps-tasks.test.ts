@@ -513,6 +513,31 @@ test("a task watch an extension kept from before /reload sees nothing the reload
 	assert.equal((await settled(session, id)).kind, "completed");
 });
 
+test("a directory handoff after /reload reaches no listener the retired generation opened", async () => {
+	const { session, held } = await generations();
+	const [retired] = held;
+	assert.ok(retired);
+	const { supervisor, owner } = retired.ownerBinding;
+	// One listener on the generation's own owner capability, and one on a capability derived from it.
+	const heard: string[] = [];
+	supervisor.onDirectoryHandoff(owner, () => heard.push("generation"));
+	supervisor.onDirectoryHandoff(
+		supervisor.deriveOwnerLease(owner, () => {}),
+		() => heard.push("derived"),
+	);
+	await startHandingOff(session);
+	assert.deepEqual(heard.sort(), ["derived", "generation"], "both listeners hear a handoff before the reload");
+	await session.reload();
+	heard.length = 0;
+	const real = session.getAgentTaskHost().ownerBinding;
+	let owned = 0;
+	const off = real.supervisor.onDirectoryHandoff(real.owner, () => owned++);
+	await startHandingOff(session);
+	off();
+	assert.equal(owned, 1, "the owner's own listener hears the handoff after the reload");
+	assert.deepEqual(heard, [], "no listener the retired generation opened hears it");
+});
+
 test("a subagent stops resumably and resumes through a task view built on the extension's owner binding, as on the owner's own", async () => {
 	const stops: TaskId[] = [];
 	const resumes: string[] = [];
