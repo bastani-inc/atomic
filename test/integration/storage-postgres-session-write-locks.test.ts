@@ -59,8 +59,9 @@ async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boo
 }
 
 /**
- * Runs `body` with a store holding sessions `s` and `t`, while another connection holds the advisory lock `lock`
- * (an SQL call such as `pg_advisory_xact_lock(KEY)`) in an open transaction; `release` ends that transaction.
+ * Runs `body` with a store holding sessions `s` and `t` (and `old`, with a 0.10.31 snapshot entry), while another
+ * connection holds the advisory lock `lock` (an SQL call such as `pg_advisory_xact_lock(KEY)`) in an open transaction;
+ * `release` ends that transaction.
  */
 async function withHeldLock(
 	lock: string,
@@ -72,6 +73,16 @@ async function withHeldLock(
 			for (const id of ["s", "t"]) {
 				await store.create({ id, version: 4, createdAt: at, cwd: "/repo" }, [entry(`${id}1`, null)]);
 			}
+			await store.create({ id: "old", version: 4, createdAt: at, cwd: "/repo" }, [
+				entry("old1", null),
+				{
+					type: "worktree_snapshot",
+					id: "w1",
+					parentId: "old1",
+					timestamp: at,
+					root: "/repo",
+				} as unknown as SessionEntry,
+			]);
 			const holder = client(scope);
 			await holder.connect();
 			let released = false;
@@ -99,6 +110,15 @@ async function withHeldLock(
 const append = (store: SqlSessionStore, id: string) => store.append(id, [entry(`${id}2`, `${id}1`)], { expectSeq: 1 });
 
 describe.skipIf(postgresSkipReason !== undefined)("the locks a PostgreSQL session write takes", () => {
+	test("clearing a session's old snapshot entries waits while the snapshot cleanup of an earlier Atomic holds the snapshot record epoch", async () => {
+		await withHeldLock(`pg_advisory_xact_lock(${EPOCH})`, async (store, release) => {
+			const clearing = store.sweepLegacySession("old");
+			assert.equal(await settlesWithin(clearing, STILL_WAITING_MS), false, "the clearing waits for the cleanup");
+			await release();
+			assert.equal((await clearing).tombstonedEntries, 1);
+		});
+	});
+
 	test("waits while the snapshot cleanup of an earlier Atomic holds the snapshot record epoch", async () => {
 		await withHeldLock(`pg_advisory_xact_lock(${EPOCH})`, async (store, release) => {
 			const write = append(store, "s");
