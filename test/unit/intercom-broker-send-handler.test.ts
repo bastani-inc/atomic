@@ -1695,3 +1695,63 @@ test("a retry whose earlier attempt's record could not be saved is told the outc
 	);
 	assert.equal(writes.filter(({ socket }) => socket === recipientSocket).length, 1);
 });
+
+test("a retry of an ask that reached its recipient hears its reply target, then delivered, only when it asked for the target with an attempt id", async () => {
+	const { mkdtempSync, rmSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const dir = mkdtempSync(join(tmpdir(), "intercom-retry-target-"));
+	const cache = new DeliveredMessageCache(undefined, undefined, join(dir, "delivered.sqlite"));
+	try {
+		const senderSocket = {} as net.Socket;
+		const sender = session("sender", "sender", senderSocket);
+		const recipient = session("recipient-id", "recipient", {} as net.Socket);
+		const sessions = new Map([
+			[sender.info.id, sender],
+			[recipient.info.id, recipient],
+		]);
+		const answers: BrokerMessage[] = [];
+		const send = (sent: Message, options: { resolveReplyTarget?: true; attemptId?: string }) =>
+			handleBrokerSend(
+				senderSocket,
+				{ type: "send", to: "recipient", message: sent, ...options },
+				sender.info.id,
+				sessions,
+				cache,
+				(socket, outgoing) => {
+					if (socket === senderSocket) answers.push(outgoing);
+					return true;
+				},
+				new SupervisorChannelCache(),
+				new PendingQuestionIndex(),
+			);
+		/** The frames a retry of `sent` hears, once every record is durable. */
+		const retried = async (sent: Message, options: { resolveReplyTarget?: true; attemptId?: string }) => {
+			send(sent, options);
+			await cache.durable();
+			await cache.durable();
+			answers.length = 0;
+			send(sent, options);
+			await cache.durable();
+			return answers.map((frame) => ({ ...frame }));
+		};
+		const ask = { ...message("ask"), expectsReply: true };
+		assert.deepEqual(await retried(ask, { resolveReplyTarget: true, attemptId: "attempt-1" }), [
+			{ type: "question_target", messageId: "ask", attemptId: "attempt-1", sessionId: "recipient-id" },
+			{ type: "delivered", messageId: "ask", attemptId: "attempt-1" },
+		]);
+		assert.deepEqual(await retried({ ...message("ask-no-target"), expectsReply: true }, { attemptId: "attempt-2" }), [
+			{ type: "delivered", messageId: "ask-no-target", attemptId: "attempt-2" },
+		]);
+		assert.deepEqual(
+			await retried({ ...message("ask-no-attempt"), expectsReply: true }, { resolveReplyTarget: true }),
+			[{ type: "delivered", messageId: "ask-no-attempt", attemptId: undefined }],
+		);
+		assert.deepEqual(await retried(message("plain"), { resolveReplyTarget: true, attemptId: "attempt-3" }), [
+			{ type: "delivered", messageId: "plain", attemptId: "attempt-3" },
+		]);
+	} finally {
+		cache.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
