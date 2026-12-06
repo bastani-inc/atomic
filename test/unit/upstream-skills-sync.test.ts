@@ -16,8 +16,9 @@ import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { runInNewContext } from "node:vm";
 import { describe, test } from "vitest";
-import { DefaultResourceLoader } from "../../packages/coding-agent/src/core/resource-loader.js";
+import { DefaultResourceLoader, getSkillCatalog } from "../../packages/coding-agent/src/core/resource-loader.js";
 import { SettingsManager } from "../../packages/coding-agent/src/core/settings-manager.js";
+import { createSkillRouter } from "../../packages/coding-agent/src/core/tools/skill-protocol.js";
 import { parseFrontmatter } from "../../packages/coding-agent/src/utils/frontmatter.js";
 import { createGitEnvironment } from "../../packages/coding-agent/src/utils/git-env.js";
 import { clearSkillCache, resolveSkills } from "../../packages/subagents/src/agents/skills.js";
@@ -430,6 +431,26 @@ describe("synced upstream skill trees", () => {
 				}
 				assert.equal(names.has("prompt-engineer"), false, "prompt-engineer skill must be removed");
 				assert.equal(names.has("unslop"), false, "unslop skill must be removed");
+				// Bundled skills read each other by skill:// (no-comments applies skill://why). Each reference goes through the
+				// router a skill:// read uses, against this loader's skill catalog: the whole selector (`<name>@<qualifier>`
+				// included) must name exactly one loaded skill, and a path after it must be a file inside that skill.
+				const router = createSkillRouter(() => getSkillCatalog(loader));
+				const references = new Set<string>();
+				for (const file of collectFiles(subagentSkills, [], subagentSkills).filter((path) =>
+					path.endsWith(".md"),
+				)) {
+					for (const match of readFileSync(join(subagentSkills, file), "utf8").matchAll(
+						/skill:\/\/[^\s)\]`"'<>]*/gu,
+					)) {
+						const uri = match[0].replace(/[.,;:]+$/u, "");
+						if (uri !== "skill://") references.add(uri);
+					}
+				}
+				assert.ok(references.has("skill://why"), "no-comments must still read the why skill at skill://why");
+				for (const uri of references) {
+					const target = await router.resolve?.(uri);
+					assert.ok(target && existsSync(target), `${uri} must name one bundled skill and a file in it`);
+				}
 				for (const skill of loader.getSkills().skills) {
 					assert.equal(
 						skill.disableModelInvocation,
