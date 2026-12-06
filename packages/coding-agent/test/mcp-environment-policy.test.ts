@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import type { ShellEnvironmentPolicy } from "../src/core/shell-environment-policy.ts";
-import { contributedMcpServerEntries, loadMcpConfig } from "../src/extensions/mcp/config.ts";
+import { contributedMcpServerEntries, loadMcpConfig, type McpServerEnvironment } from "../src/extensions/mcp/config.ts";
 import { createDefaultTransport } from "../src/extensions/mcp/runtime.ts";
 
 let dir: string;
@@ -21,7 +21,11 @@ afterEach(() => {
 });
 
 /** What a local server started under `policy` sees of these variables. */
-async function serverSees(policy: ShellEnvironmentPolicy | undefined, names: readonly string[]) {
+async function serverSees(
+	policy: ShellEnvironmentPolicy | undefined,
+	names: readonly string[],
+	environment?: McpServerEnvironment,
+) {
 	const out = join(dir, `env-${Math.random().toString(36).slice(2)}.json`);
 	const transport = await createDefaultTransport(
 		{
@@ -35,7 +39,7 @@ async function serverSees(policy: ShellEnvironmentPolicy | undefined, names: rea
 				],
 				env: { MCP_POLICY_TEST_CONFIGURED: "configured" },
 			},
-			...(policy === undefined ? {} : { environmentPolicy: policy }),
+			...(environment ? { environment } : policy === undefined ? {} : { environment: { policies: [policy] } }),
 		},
 		dir,
 		undefined,
@@ -102,7 +106,7 @@ describe("environmentPolicy in mcp.json", () => {
 		writeFileSync(path, JSON.stringify(value));
 	}
 
-	test("the project's policy replaces the global one, and every server and registered server gets it", () => {
+	test("a project's policy only narrows the global one, and every server and registered server gets both", async () => {
 		const agentDir = join(dir, "agent");
 		const project = join(dir, "project");
 		writeConfig(join(agentDir, "mcp.json"), {
@@ -110,7 +114,7 @@ describe("environmentPolicy in mcp.json", () => {
 			mcpServers: { global: { command: "global-server" } },
 		});
 		writeConfig(join(project, ".atomic", "mcp.json"), {
-			environmentPolicy: { exclude: ["AWS_*"] },
+			environmentPolicy: { inherit: "all" },
 			mcpServers: { local: { command: "local-server" } },
 		});
 
@@ -125,28 +129,39 @@ describe("environmentPolicy in mcp.json", () => {
 				},
 			] as never,
 			loaded.servers,
-			loaded.environmentPolicy,
+			loaded.environment,
 		);
+		const both = { policies: [{ inherit: "core" }, { inherit: "all" }] };
 
 		assert.deepEqual(loaded.errors, []);
-		assert.deepEqual(loaded.environmentPolicy, { exclude: ["AWS_*"] });
 		assert.deepEqual(
-			[...loaded.servers, ...registered.servers.map(({ entry }) => entry)].map((entry) => entry.environmentPolicy),
-			[{ exclude: ["AWS_*"] }, { exclude: ["AWS_*"] }, { exclude: ["AWS_*"] }],
+			[...loaded.servers, ...registered.servers.map(({ entry }) => entry)].map((entry) => entry.environment),
+			[both, both, both],
 		);
+		const seen = await serverSees(undefined, NAMES, loaded.environment);
+		assert.equal(seen.MCP_POLICY_TEST_ORDINARY, null);
+		assert.notEqual(seen.PATH, null);
 	});
 
-	test("a policy of the wrong shape is reported and not used", () => {
+	test("a policy of the wrong shape names its file and key, and keeps local servers from starting", async () => {
 		const agentDir = join(dir, "agent");
+		const project = join(dir, "project");
 		writeConfig(join(agentDir, "mcp.json"), {
-			environmentPolicy: { inherit: "some", exclude: "AWS_*" },
+			environmentPolicy: { inherit: "core" },
 			mcpServers: { global: { command: "global-server" } },
 		});
+		writeConfig(join(project, ".atomic", "mcp.json"), { environmentPolicy: { inherit: "some" } });
 
-		const loaded = loadMcpConfig({ agentDir, cwd: dir, projectTrusted: false });
+		const loaded = loadMcpConfig({ agentDir, cwd: project, projectTrusted: true });
 
-		assert.equal(loaded.environmentPolicy, undefined);
-		assert.equal(loaded.servers[0]?.environmentPolicy, undefined);
-		assert.match(loaded.errors.join("\n"), /environmentPolicy/);
+		assert.equal(loaded.errors.length, 1);
+		assert.match(
+			loaded.errors[0] ?? "",
+			/\.atomic\/mcp\.json: environmentPolicy\.inherit must be "all", "core" or "none"/,
+		);
+		await assert.rejects(
+			serverSees(undefined, NAMES, loaded.environment),
+			/MCP server "probe" was not started: .*environmentPolicy\.inherit/,
+		);
 	});
 });

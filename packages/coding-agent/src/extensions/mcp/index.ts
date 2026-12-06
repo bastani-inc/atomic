@@ -54,7 +54,6 @@ import {
 } from "../../core/mcp-servers.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
-import type { ShellEnvironmentPolicy } from "../../core/shell-environment-policy.ts";
 import { noteConfiguredCredential } from "../../core/shell-environment-policy.ts";
 import { sliceHead } from "../../core/tools/truncate.ts";
 import { openBrowser } from "../../utils/open-browser.ts";
@@ -75,6 +74,7 @@ import {
 	type McpExposure,
 	type McpServerConfigPatch,
 	type McpServerEntry,
+	type McpServerEnvironment,
 	mcpRequestTimeoutMs,
 	updateMcpServerConfigAsync,
 } from "./config.ts";
@@ -462,8 +462,8 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		let servers: McpServer[] = [];
 		/** Servers from `mcp.json`, which take precedence over registered servers of the same name. */
 		let configuredEntries: McpServerEntry[] = [];
-		/** `mcp.json`'s `environmentPolicy`, which servers extensions register get too. */
-		let environmentPolicy: ShellEnvironmentPolicy | undefined;
+		/** What `mcp.json`'s `environmentPolicy` lets local servers inherit, for servers extensions register too. */
+		let environment: McpServerEnvironment | undefined;
 		let configErrors: string[] = [];
 		/** The trusted project's `mcp.json`, where `/mcp` saves project overrides of global servers. */
 		let projectConfig: string | undefined;
@@ -531,7 +531,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			const contributed = contributedMcpServerEntries(
 				atomic.getMcpServerContributions?.() ?? [],
 				configuredEntries,
-				environmentPolicy,
+				environment,
 			);
 			configErrors.push(...contributed.errors);
 			return {
@@ -1783,7 +1783,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			session = new AbortController();
 			const { signal } = session;
 			configuredEntries = loaded.servers;
-			environmentPolicy = loaded.environmentPolicy;
+			environment = loaded.environment;
 			const registered = registeredServers();
 			overridden = registered.overridden;
 			servers = [...loaded.servers.map((entry) => ({ entry })), ...registered.servers];

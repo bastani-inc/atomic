@@ -10,7 +10,6 @@
 
 ### Added
 
-- `mcp.json` takes a top-level `environmentPolicy`, with the same fields as the `shellEnvironmentPolicy` setting, to choose which of your environment variables local MCP servers inherit, such as `{ "inherit": "core" }` for only the platform's core variables. Each server's own `env` still applies on top, and by default servers inherit your environment, as before, without Atomic's own credentials.
 - `atomic list --json` prints the installed packages as one JSON object with each package's `source`, `scope`, `filtered`, and `installedPath`, for scripts that check which packages a machine has. See [List packages as JSON](https://docs.bastani.ai/reference/cli#list-packages-as-json) ([#7168](https://github.com/bastani-inc/atomic/pull/7168)).
 - After a tool call fails the same way 25 times in a row, the agent stops instead of asking the model again, and the result's last line says why and what to change. Polling a server until it starts and retries you ask for stay well below that. See [Repeated failures](/libraries/agent-core#repeated-failures)
 - A background task's completion notice that has waited 60 seconds to reach its session is no longer silent. The chat footer shows one line about late notices, for example `3 notices for 2 subagents have waited over 60 s; oldest: worker-3, 94 s`; it changes at most every 30 seconds and clears once they arrive. SDK, RPC, and `--mode json` hosts get a `delivery_overdue` event per late notice and `delivery_recovered` when it arrives ([#7261](https://github.com/bastani-inc/atomic/pull/7261))
