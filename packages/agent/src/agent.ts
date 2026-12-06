@@ -212,12 +212,23 @@ class PendingMessageQueue {
 		return this.messages.slice(0, this.mode === "all" ? available : this.headBatchLength(available));
 	}
 
-	/** How many of the first `available` messages one-at-a-time delivery takes: the head and the rest of its batch. */
+	/**
+	 * How many of the first `available` messages one-at-a-time delivery takes: the head and the rest of its batch, which
+	 * never reaches across from prioritized messages to the others.
+	 */
 	private headBatchLength(available: number): number {
 		if (available === 0) return 0;
-		const batch = this.batchOf(this.messages[0]!);
+		const head = this.messages[0]!;
+		const batch = this.batchOf(head);
+		const priority = this.isPriority(head);
 		let length = 1;
-		if (batch !== undefined) while (length < available && this.batchOf(this.messages[length]!) === batch) length++;
+		if (batch !== undefined)
+			while (
+				length < available &&
+				this.batchOf(this.messages[length]!) === batch &&
+				this.isPriority(this.messages[length]!) === priority
+			)
+				length++;
 		return length;
 	}
 

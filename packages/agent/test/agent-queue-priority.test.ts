@@ -466,3 +466,35 @@ describe("queued message batches", () => {
 		]);
 	});
 });
+
+describe("queued message batches and priority", () => {
+	it("never delivers a prioritized message together with others of its batch", async () => {
+		const priority = new WeakSet<AgentMessage>();
+		const requests: string[][] = [];
+		let toolTurns = 0;
+		const batch = {};
+		const agent = new Agent({
+			initialState: { tools: [workTool(() => {})] },
+			prioritizeQueuedMessage: (message) => priority.has(message),
+			queuedMessageBatch: () => batch,
+			streamFn: scriptedStream(
+				() => (toolTurns++ === 0 ? "tool" : "stop"),
+				(context) => requests.push(deliveredTexts(context)),
+			),
+		});
+		agent.beforeToolCall = async () => {
+			agent.steer(userMessage("background"));
+			const steer = userMessage("user steer");
+			priority.add(steer);
+			agent.steer(steer);
+			return undefined;
+		};
+
+		await agent.prompt("start");
+
+		expect(requests.slice(1)).toEqual([
+			["start", "user steer"],
+			["start", "user steer", "background"],
+		]);
+	});
+});
