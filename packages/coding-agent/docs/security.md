@@ -105,9 +105,8 @@ Shell commands from the model's `bash` and `powershell` tools and your `!` and `
 
 Whatever the policy says, a command never gets the credentials Atomic keeps in its own environment for itself:
 
-- **Interactive engine:** `ATOMIC_INTERACTIVE_ENGINE_API_KEY`, `ATOMIC_INTERACTIVE_ENGINE_CHILD`, `ATOMIC_INTERACTIVE_ENGINE_HOST_PID`, and `ATOMIC_INTERACTIVE_ENGINE_GUARD_FILE`.
-- **Intercom broker:** `ATOMIC_INTERCOM_BROKER_ANNOUNCE_TOKEN`.
-- **Storage:** `ATOMIC_TEAM_TOKEN`, `ATOMIC_TEAM_TOKEN_FILE`, `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE`, and every variable that a [storage selection's](/storage) `secrets` read with `{ "env": "NAME" }`.
+- **Atomic's own processes:** the values Atomic uses to start its interactive engine and its Intercom broker.
+- **Storage:** `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, and every variable that a [storage selection's](/storage) `secrets` read with `{ "env": "NAME" }`.
 - **Anthropic workload identity:** `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_IDENTITY_TOKEN_FILE`, and `ANTHROPIC_SERVICE_ACCOUNT_ID`.
 
 ### Keep API keys and tokens out of commands
