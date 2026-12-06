@@ -406,8 +406,11 @@ class RemoteComponent implements Component {
 	handleInput(data: string): Promise<boolean | undefined> {
 		if (this.disposed || this.retiredShowing !== undefined) return Promise.resolve(undefined);
 		if (this.held.active) {
-			// A key after one the engine has not answered acts on what that one leads to: it waits its turn.
-			if (this.pendingInputs.size > 0 || this.queuedKeys.length > 0) {
+			// A move key after one the engine has not answered may land where that one leads: it waits its turn, and so
+			// does any key behind it. Any other key goes to the engine now, right behind the key before it, as it would
+			// without a viewport here: Esc right after an Enter that opens a page still reaches the engine before the
+			// page has opened.
+			if ((this.pendingInputs.size > 0 && this.isHeldMove(data)) || this.queuedKeys.length > 0) {
 				const hint = isHintActivation();
 				return new Promise((resolve) => this.queuedKeys.push({ data, hint, resolve }));
 			}
@@ -424,8 +427,15 @@ class RemoteComponent implements Component {
 		return true;
 	}
 
-	/** The viewport move `data` is, by the keys the engine's frame names, or a wheel step it lets the host take. */
-	private heldMove(data: string): HostViewportMove | { readonly rows: number } | undefined {
+	/** Whether `data` is a move the frame held lets the host make: one of its keys, or a wheel step. */
+	private isHeldMove(data: string): boolean {
+		return (
+			this.heldKeyMove(data) !== undefined || (this.held.wheel !== undefined && parseWheelReport(data) !== undefined)
+		);
+	}
+
+	/** The viewport move the frame held names for key `data`. */
+	private heldKeyMove(data: string): HostViewportMove | undefined {
 		const keys = this.held.keys;
 		if (keys === undefined) return undefined;
 		const keybindings = getKeybindings();
@@ -437,6 +447,13 @@ class RemoteComponent implements Component {
 			)
 				return move;
 		}
+		return undefined;
+	}
+
+	/** The viewport move `data` is, by the keys the engine's frame names, or a wheel step it lets the host take. */
+	private heldMove(data: string): HostViewportMove | { readonly rows: number } | undefined {
+		const keyMove = this.heldKeyMove(data);
+		if (keyMove !== undefined) return keyMove;
 		const lines = this.held.wheel;
 		const wheel = lines === undefined ? undefined : parseWheelReport(data);
 		if (lines === undefined || wheel === undefined) return undefined;

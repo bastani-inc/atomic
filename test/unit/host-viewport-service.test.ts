@@ -42,6 +42,7 @@ afterEach(() => {
 const DOWN = "\x1b[B";
 const PAGE_DOWN = "\x1b[6~";
 const ENTER = "\r";
+const ESC = "\x1b";
 
 interface Item {
 	readonly key: string;
@@ -302,6 +303,34 @@ describe("a viewport the host owns", () => {
 		}
 	});
 
+	test("a key that is no move goes to the engine right behind a forwarded key, and a move after it still waits", async () => {
+		const list = new ListComponent();
+		list.items = items(30);
+		const p = await pipe(list);
+		try {
+			painted(p);
+			p.holdCommands(true);
+			const enter = p.host().handleInput(ENTER);
+			const esc = p.host().handleInput(ESC);
+			const down = p.host().handleInput(DOWN);
+			// The engine has not answered Enter, which may open a page: Esc goes to the engine now, as it would with no
+			// viewport on the host, so it can still cancel that. The arrow may land where Enter leads: it waits.
+			const keys = () =>
+				sent(p, "engine_custom_input").map((command) =>
+					command.type === "engine_custom_input" ? command.data : undefined,
+				);
+			assert.deepEqual(keys(), [ENTER, ESC]);
+			p.holdCommands(false);
+			assert.equal(await enter, true);
+			assert.equal(await esc, true);
+			assert.equal(await down, true);
+			assert.deepEqual(keys(), [ENTER, ESC], "the frame still lets the host move the cursor itself");
+			assert.match(p.host().render(100).join("\n"), /> item 1/);
+		} finally {
+			p.dispose();
+		}
+	});
+
 	test("a key a clicked hint sent keeps saying so while it waits behind a forwarded key", async () => {
 		const list = new ListComponent();
 		list.items = items(30);
@@ -310,9 +339,13 @@ describe("a viewport the host owns", () => {
 			painted(p);
 			p.holdCommands(true);
 			const enter = p.host().handleInput(ENTER);
+			// The arrow waits for Enter's frame, and the clicked hint's key waits behind it.
+			const down = p.host().handleInput(DOWN);
 			const help = runAsHintActivation(() => p.host().handleInput("?"));
+			assert.equal(sent(p, "engine_custom_input").length, 1, "only Enter has gone to the engine");
 			p.holdCommands(false);
 			await enter;
+			await down;
 			await help;
 			const sentKeys = sent(p, "engine_custom_input").map((command) =>
 				command.type === "engine_custom_input" ? { data: command.data, hint: command.hint === true } : undefined,
