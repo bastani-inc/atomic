@@ -2958,8 +2958,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const anchor = this.selectionAnchor;
 		const focus = this.selectionFocus;
 		if (!this.selectionPressActive || !pointer || !anchor?.frame || !focus?.frame) return;
+		// Every point the selection keeps, the word or line first selected included, at the version the new point is
+		// read at: a version apart, their rows are not comparable.
+		if (!this.mapFrameSelection()) return;
 		const point = this.framePoint(anchor.frame.component, pointer.x, pointer.y, layout);
-		if (!point || !this.mapFramePoint(focus)) return;
+		if (!point) return;
 		if (focus.row === point.row && focus.col === point.col && focus.boundary === point.boundary) return;
 		this.setSelectionFocus(point, layout);
 	}

@@ -424,6 +424,50 @@ describe("TuiAltScreen selection over scrolled content (#7379)", () => {
 		}
 	});
 
+	it("extends a held word selection the same way when rows are added above in the paint that scrolls it (#7379)", async () => {
+		const { terminal, tui, view, copied } = await viewer();
+		view.doc = Array.from({ length: 120 }, (_, index) =>
+			(index + 1) % 2 === 0 ? `${index + 1} longerword` : `${index + 1} a b c d e f g h`,
+		);
+		try {
+			view.top = 85;
+			tui.requestRender();
+			await terminal.waitForRender();
+			const rowOf = (text: string) =>
+				tui.getScreenLines().findIndex((line) => stripTerminalSequences(line).startsWith(`│ ${text} `));
+			const row = rowOf("88");
+			const x = stripTerminalSequences(tui.getScreenLines()[row] ?? "").indexOf("longerword") + 3;
+			terminal.sendInput(press(x, row));
+			terminal.sendInput(release(x, row));
+			terminal.sendInput(press(x, row));
+			await terminal.waitForRender();
+			assert.deepStrictEqual([...highlighted(tui).values()], ["longerword"]);
+			// One paint: two rows read in above (the reader stays on the rows they read) and a wheel step up. The row now
+			// under the pointer comes before the word first selected, though its number is past that word's old number.
+			view.edit(0, 0, ["earlier 1", "earlier 2"]);
+			terminal.sendInput(wheelUp(x, row));
+			await terminal.waitForRender();
+			assert.ok(rowOf("87") === row, "the text moved one row down under the pointer");
+			const held = highlighted(tui);
+			assert.deepStrictEqual(
+				[...held.values()],
+				[" c d e f g h", "88 longerword"],
+				"from the space under the pointer through the word first selected",
+			);
+			terminal.sendInput(release(x, row));
+			await terminal.waitForRender();
+			assert.deepStrictEqual(
+				[...highlighted(tui).entries()],
+				[...held.entries()],
+				"the release keeps what was shown",
+			);
+			assert.strictEqual(await tui.copyActiveSelectionToClipboard(), true);
+			assert.deepStrictEqual(copied.at(-1), " c d e f g h\n88 longerword");
+		} finally {
+			tui.stop();
+		}
+	});
+
 	it("follows the selected rows when rows are added above them, and ends when its rows are removed (#7379)", async () => {
 		const { terminal, tui, view, rowOf, copy } = await viewer();
 		try {
