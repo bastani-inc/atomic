@@ -248,7 +248,8 @@ function isValidWaitPolicy(wait: unknown): boolean {
 }
 
 function waitUsage(spec: WaitActionSpec): string {
-	return `Use { action: "wait", id: "${spec.exampleTaskId}" } with an optional budgetMs in milliseconds to wait for ${spec.waitTarget}, where ${spec.exampleTaskId} is the task ID it returned. ${spec.otherWaits}`;
+	const usage = `Use { action: "wait", id: "${spec.exampleTaskId}" } with an optional budgetMs in milliseconds to wait for ${spec.waitTarget}, where ${spec.exampleTaskId} is the task ID it returned.`;
+	return spec.otherWaits.trim() === "" ? usage : `${usage} ${spec.otherWaits}`;
 }
 
 function present(args: Record<string, unknown>): Record<string, unknown> {

@@ -322,6 +322,18 @@ describe("a wait-mode error says how to start new work only for a tool that has 
 		);
 	});
 
+	test("a tool with nothing else to wait with ends the error where the wait usage ends", () => {
+		const withoutOtherWaits =
+			'Invalid job wait: id is required. Use { action: "wait", id: "TASK_ID" } with an optional budgetMs in milliseconds to wait for a job you started, where TASK_ID is the task ID it returned.';
+		for (const otherWaits of ["", "  "]) {
+			assert.equal(message({ action: "wait" }, { ...spec, otherWaits }), withoutOtherWaits);
+		}
+		assert.equal(
+			message({ action: "wait" }, { ...spec, otherWaits: "", callKeys: ["task"] }),
+			`${withoutOtherWaits} To start new work instead, leave out action, id and budgetMs and pass task.`,
+		);
+	});
+
 	test("a tool with call fields names them, whether or not it has a name", () => {
 		const start = "To start new work instead, leave out action, id and budgetMs and pass task or tasks.";
 		for (const waitSpec of [
