@@ -64,10 +64,16 @@ export interface LegacyEntryRow {
 	readonly parentId: string | null;
 	readonly timestamp: string;
 	/**
-	 * The row as it was read: its entry id, stored JSON and chunk count. The entry is replaced only while the row still
-	 * holds exactly these, so an entry written in its place since is left as it is.
+	 * The row as it was read: its entry id, stored JSON and chunk count, and for a chunked entry the full JSON its chunks
+	 * held (null when they were gone). The entry is replaced only while the row and its chunks still hold exactly these,
+	 * so an entry written in its place since is left as it is.
 	 */
-	readonly stored?: { readonly entryId: string; readonly json: string; readonly chunks: number };
+	readonly stored?: {
+		readonly entryId: string;
+		readonly json: string;
+		readonly chunks: number;
+		readonly chunkedJson?: string | null;
+	};
 }
 
 export interface LegacySessionEntriesPage {
