@@ -9,4 +9,8 @@
 ### Added
 
 - `--no-builtin-extensions` leaves out the optional built-in extensions (subagents, MCP, web access, `codemode`, `tool-search`, and llama.cpp) and keeps extensions you installed. Intercom is mandatory and still loads. The SDK's `DefaultResourceLoader` takes the same choice as `noBuiltinExtensions`, and a subagent inherits it from the session that starts it. See [Resource options](/reference/cli#resource-options) ([#7470](https://github.com/bastani-inc/atomic/pull/7470)).
-- `-e builtin:NAME` loads any built-in extension by name, including the `subagents`, `mcp`, `web-access`, and `intercom` packages, so `atomic --no-builtin-extensions -e builtin:subagents` adds back one built-in. An unknown name stops startup and lists the names `-e builtin:` takes ([#7470](https://github.com/bastani-inc/atomic/pull/7470)).
+- `-e builtin:NAME` loads any built-in extension by name, including the `subagents`, `mcp`, `web-access`, and `intercom` packages, so `atomic --no-builtin-extensions -e builtin:subagents` adds back one built-in. An unknown name fails to load like any extension, ending a print or standalone RPC run with exit code 1, and the error lists the names `-e builtin:` takes ([#7470](https://github.com/bastani-inc/atomic/pull/7470)).
+
+### Fixed
+
+- `/tools` and RPC `get_tools` name the package of a tool from Intercom, subagents, or web access, such as `bundled package "intercom"`, when Atomic adds the package itself: Intercom under `--no-builtin-extensions`, and every bundled package on a resource loader you pass to `createAgentSession`. They said `bundled package "local"` ([#7470](https://github.com/bastani-inc/atomic/pull/7470)).

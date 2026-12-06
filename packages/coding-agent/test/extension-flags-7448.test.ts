@@ -3,8 +3,14 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, test } from "vitest";
+import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
+import { createAgentSession } from "../src/core/sdk.ts";
+import { SessionManager } from "../src/core/session-manager.ts";
+import { SettingsManager } from "../src/core/settings-manager.ts";
+import type { ToolStatusReport } from "../src/core/tool-status.ts";
 import { RpcClient } from "../src/modes/rpc/rpc-client.ts";
 import { bunExecutable, cliPath, removeTempDirs, runCliProcess } from "./cli-test-helpers.ts";
+import { linkSharedTranspileCache } from "./helpers/shared-transpile-cache.ts";
 
 const CLI_BOOT_TIMEOUT_MS = 120_000;
 const CASE_TIMEOUT_MS = CLI_BOOT_TIMEOUT_MS + 30_000;
@@ -56,7 +62,7 @@ function environment(): Record<string, string> {
 /** The `--mode rpc` arguments every case shares: no session file, no MCP servers, no skills or context files. */
 const COMMON_ARGS = ["--no-session", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-context-files"];
 
-async function registeredTools(args: readonly string[]): Promise<Set<string>> {
+async function toolReport(args: readonly string[]): Promise<ToolStatusReport> {
 	const client = new RpcClient({
 		cliPath,
 		cwd,
@@ -67,11 +73,14 @@ async function registeredTools(args: readonly string[]): Promise<Set<string>> {
 	});
 	try {
 		await client.start();
-		const report = await client.getTools();
-		return new Set(report.tools.map((tool) => tool.name));
+		return await client.getTools();
 	} finally {
 		await client.stop();
 	}
+}
+
+async function registeredTools(args: readonly string[]): Promise<Set<string>> {
+	return new Set((await toolReport(args)).tools.map((tool) => tool.name));
 }
 
 function assertLoaded(registered: Set<string>, expected: readonly string[]): void {
@@ -101,7 +110,9 @@ describe("--no-extensions and --no-builtin-extensions select different resources
 	test(
 		"--no-builtin-extensions drops optional built-ins and keeps discovered extensions and Intercom",
 		async () => {
-			assertLoaded(await registeredTools(["--no-builtin-extensions"]), [...CORE, ...MANDATORY, ...DISCOVERED]);
+			const report = await toolReport(["--no-builtin-extensions"]);
+			assertLoaded(new Set(report.tools.map((tool) => tool.name)), [...CORE, ...MANDATORY, ...DISCOVERED]);
+			assert.equal(report.tools.find((tool) => tool.name === "intercom")?.source, 'bundled package "intercom"');
 		},
 		CASE_TIMEOUT_MS,
 	);
@@ -145,7 +156,7 @@ describe("--no-extensions and --no-builtin-extensions select different resources
 	);
 
 	test(
-		"an unknown built-in name fails startup and lists the names -e builtin: takes",
+		"an unknown built-in name ends an RPC run with exit code 1 and lists the names -e builtin: takes",
 		async () => {
 			const result = await runCliProcess(["--mode", "rpc", ...COMMON_ARGS, "-e", "builtin:web-acess"], {
 				cwd,
@@ -163,3 +174,34 @@ describe("--no-extensions and --no-builtin-extensions select different resources
 		CASE_TIMEOUT_MS,
 	);
 });
+
+test(
+	"tools from bundled packages Atomic adds to a supplied loader name their package, not 'local' (#7448)",
+	async () => {
+		const sessionAgentDir = join(cwd, "..", "sdk-agent");
+		mkdirSync(sessionAgentDir, { recursive: true });
+		linkSharedTranspileCache(sessionAgentDir);
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir: sessionAgentDir,
+			settingsManager: SettingsManager.inMemory(),
+			noBuiltinExtensions: true,
+		});
+		await loader.reload();
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir: sessionAgentDir,
+			resourceLoader: loader,
+			sessionManager: SessionManager.inMemory(cwd),
+		});
+		try {
+			const source = (name: string) => session.getToolStatus().tools.find((tool) => tool.name === name)?.source;
+			assert.equal(source("subagent"), 'bundled package "subagents"');
+			assert.equal(source("web_search"), 'bundled package "web-access"');
+			assert.equal(source("intercom"), 'bundled package "intercom"');
+		} finally {
+			await session.dispose();
+		}
+	},
+	CASE_TIMEOUT_MS,
+);

@@ -17,7 +17,7 @@ import type { AtomicBuiltin } from "./sdk-types.ts";
 import { lifecycleScopeForOwner, sessionLifecycleCreation, sessionLifecycleScopes } from "./session-lifecycle-scope.ts";
 import { SettingsManager } from "./settings-manager.ts";
 import { buildSkillCatalogWith } from "./skill-catalog.ts";
-import { BUILTIN_PATH_PREFIX } from "./source-info.ts";
+import { BUILTIN_PATH_PREFIX, createSourceInfo } from "./source-info.ts";
 
 /** Adds shipped resources without changing the caller's loader or its discovery options. */
 class BuiltinResourceLoader implements ResourceLoader {
@@ -164,7 +164,12 @@ class BuiltinResourceLoader implements ResourceLoader {
 			() => this.delegate.getInheritanceSnapshot?.() ?? {},
 			this.agentDir,
 		);
-		for (const extension of loaded.extensions) markTrustedMandatoryRuntimeExtension(extension);
+		const metadataByPath = new Map(paths.map((resource) => [resource.path, resource.metadata]));
+		for (const extension of loaded.extensions) {
+			const metadata = metadataByPath.get(extension.path);
+			if (metadata) extension.sourceInfo = createSourceInfo(extension.path, metadata);
+			markTrustedMandatoryRuntimeExtension(extension);
+		}
 		this.extensions = {
 			...target,
 			extensions: [...target.extensions, ...loaded.extensions],

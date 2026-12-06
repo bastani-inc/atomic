@@ -216,11 +216,11 @@ To load one built-in extension alongside `--no-builtin-extensions`, pass it with
 atomic --no-builtin-extensions -e builtin:codemode -e builtin:subagents
 ```
 
-`-e builtin:NAME` also loads a built-in extension resource that the `extensions` setting turns off. It doesn't override `--no-mcp`. Passing an unrecognized name stops startup with `Unknown built-in extension: builtin:NAME`, followed by the names `-e builtin:` takes.
+`-e builtin:NAME` also loads a built-in extension resource that the `extensions` setting turns off. It doesn't override `--no-mcp`. An unrecognized name fails to load with `Unknown built-in extension: builtin:NAME`, followed by the names `-e builtin:` takes. Like any extension that fails to load, it ends a print (`-p`) or standalone RPC (`--mode rpc`) run with exit code 1, and the interactive UI lists it under `[Extension issues]` and starts (see [Reload behavior and startup errors](#reload-behavior-and-startup-errors)).
 
 Loading a built-in resource registers its tool. `codemode` is enabled in the default tool list (so a custom `--tools` list must name it), while `tool_search` is opt-in. Both `codemode` and `tool-search` are replaceable: a custom extension that registers the same tool, command, or flag takes over, and Atomic reports the replacement. Disable that extension in `atomic config` to restore the built-in version.
 
-These built-in names don't replace Atomic's bundled MCP, subagent, web-access, or Intercom packages. There are no `builtin:mcp` or `builtin:subagents` aliases; configure those through package settings and [MCP servers](/mcp-servers).
+`atomic config` and the `extensions` setting list only the built-in extension resources. Configure the bundled packages through package settings and [MCP servers](/mcp-servers), and load one for a single run with `-e builtin:subagents`, `-e builtin:mcp`, `-e builtin:web-access`, or `-e builtin:intercom`.
 
 ## Available imports
 
