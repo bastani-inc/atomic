@@ -521,7 +521,8 @@ test("isolated /tasks inline board forwards shell row clicks across RemoteCompon
 		const painted = plain(inlineHost.render(100));
 		const shellRow = painted.findIndex((line) => line.includes("echo isolated-ok"));
 		assert.notEqual(shellRow, -1, painted.join("\n"));
-		assert.equal(inlineHost.paintedRowKey?.(shellRow), `board:${shell.ref.taskId}`);
+		// The host draws the row under its cursor as it looks selected; either look names the shell's row.
+		assert.match(inlineHost.paintedRowKey?.(shellRow) ?? "", new RegExp(`^\u0001?board:${shell.ref.taskId}$`));
 
 		// Simulate a store tick (e.g. elapsed time update) that increments the engine frame without changing the row.
 		store.emit();

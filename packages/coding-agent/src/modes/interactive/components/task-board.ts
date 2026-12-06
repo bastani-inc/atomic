@@ -5,6 +5,7 @@ import type { TaskRecord } from "../../../core/tasks/contracts.js";
 import { shownSpanMs, taskClockOf, taskClockRunning } from "../../../core/tasks/live-elapsed.js";
 import { isTaskTurnInterrupted } from "../../../core/tasks/owner-store.js";
 import { formatTokenCount } from "../../../utils/token-count.ts";
+import { getGlobalTheme } from "../theme/global-theme.ts";
 import { theme } from "../theme/theme.js";
 import { AGENT_PANEL_MODEL_MIN_WIDTH, formatPanelElapsed, panelModelText } from "./agent-panel.ts";
 import type { ModelCellReport } from "./model-column.ts";
@@ -203,26 +204,19 @@ export function boardModelColumn(
 	return column > 0 && boardModelFits(rows, width)(column) ? column : 0;
 }
 
-/** `model`: the model column every row of the list shares (`boardModelColumn`) and this row's cell of it. */
-export function renderBoardRow(
-	row: TaskBoardRow,
-	selected: boolean,
-	width: number,
-	model?: { readonly column: number; readonly cell: BoardRowModel },
-): string {
+/** What a row shows, apart from the cursor, its width and its model cell: a row draws the same for the same look. */
+interface BoardRowLook {
+	readonly state: TaskBoardState;
+	readonly glyph: string;
+	readonly color: TaskMark["color"];
+	readonly name: string;
+	readonly task: string;
+	readonly meta: string;
+}
+
+function boardRowLook(row: TaskBoardRow): BoardRowLook {
 	const state = rowState(row);
 	const { glyph, color } = stateGlyph(state, row.kind === "task" ? row.task.kind : row.item.kind);
-	const marker = selected ? theme.fg("accent", theme.bold("∀ ")) : "  ";
-
-	const nameColumn = nameColumnFor(width);
-	const modelColumn = model === undefined ? 0 : model.column;
-	const modelCell =
-		model === undefined || modelColumn === 0
-			? ""
-			: `${model.cell.text}${" ".repeat(Math.max(0, modelColumn - model.cell.width) + 2)}`;
-	const nameWidth = nameColumn + (modelColumn > 0 ? modelColumn + 2 : 0);
-	const name = truncateToWidth(rowName(row), nameColumn - 1);
-	const namePadded = name + " ".repeat(Math.max(1, nameColumn - visibleWidth(name)));
 	const progress =
 		row.kind === "item" &&
 		row.item.progress &&
@@ -235,7 +229,38 @@ export function renderBoardRow(
 	const reason = row.kind === "item" && state === "failed" && row.item.reason ? taskDisplayText(row.item.reason) : "";
 	const title = rowTask(row);
 	const task = [title, progress, reason === title ? "" : reason].filter(Boolean).join(" · ");
-	const fullMeta = rowMeta(row);
+	return { state, glyph, color, name: rowName(row), task, meta: rowMeta(row) };
+}
+
+/** `model`: the model column every row of the list shares (`boardModelColumn`) and this row's cell of it. */
+export function renderBoardRow(
+	row: TaskBoardRow,
+	selected: boolean,
+	width: number,
+	model?: { readonly column: number; readonly cell: BoardRowModel },
+): string {
+	return drawBoardRow(boardRowLook(row), selected, width, model);
+}
+
+function drawBoardRow(
+	look: BoardRowLook,
+	selected: boolean,
+	width: number,
+	model?: { readonly column: number; readonly cell: BoardRowModel },
+): string {
+	const { state, glyph, color, task } = look;
+	const marker = selected ? theme.fg("accent", theme.bold("∀ ")) : "  ";
+
+	const nameColumn = nameColumnFor(width);
+	const modelColumn = model === undefined ? 0 : model.column;
+	const modelCell =
+		model === undefined || modelColumn === 0
+			? ""
+			: `${model.cell.text}${" ".repeat(Math.max(0, modelColumn - model.cell.width) + 2)}`;
+	const nameWidth = nameColumn + (modelColumn > 0 ? modelColumn + 2 : 0);
+	const name = truncateToWidth(look.name, nameColumn - 1);
+	const namePadded = name + " ".repeat(Math.max(1, nameColumn - visibleWidth(name)));
+	const fullMeta = look.meta;
 	const meta = 2 + 2 + nameWidth + 2 + visibleWidth(fullMeta) <= width ? fullMeta : "";
 	const fixed = 2 + 2 + nameWidth + (meta ? 2 + visibleWidth(meta) : 0);
 	const taskText = truncateToWidth(task, Math.max(0, width - fixed));
@@ -252,6 +277,73 @@ export function renderBoardRow(
 	);
 	// NO_COLOR: the row's mark and words say its state, so it carries no colour codes.
 	return process.env.NO_COLOR === undefined ? line : stripTerminalSequences(line);
+}
+
+/** A board row as the `/tasks` list draws it in `width` cells: one cell in, the row in the rest. */
+export function renderBoardListRow(
+	row: TaskBoardRow,
+	selected: boolean,
+	width: number,
+	model?: { readonly column: number; readonly cell: BoardRowModel },
+): string {
+	return boardListRow(renderBoardRow(row, selected, width - 1, model), width);
+}
+
+function boardListRow(line: string, width: number): string {
+	return truncateToWidth(` ${line}`, Math.max(1, width));
+}
+
+/**
+ * Board rows drawn once for each way they look. A list that draws many more rows than fit, such as the `/tasks` list
+ * whose host scrolls it, draws again only the rows whose look, cursor, width or model cell changed.
+ */
+export class BoardRowCache {
+	private readonly drawn = new Map<string, { readonly key: string; readonly line: string }>();
+	private readonly used = new Set<string>();
+	private theme: unknown;
+
+	/** `renderBoardListRow(row, selected, width, model)`, drawn again only when what it would draw changed. */
+	draw(
+		row: TaskBoardRow,
+		selected: boolean,
+		width: number,
+		model?: { readonly column: number; readonly cell: BoardRowModel },
+	): string {
+		// Colours are the theme's: a theme switch draws every row again.
+		const current = getGlobalTheme();
+		if (current !== this.theme) {
+			this.drawn.clear();
+			this.theme = current;
+		}
+		const look = boardRowLook(row);
+		const key = [
+			width,
+			look.state,
+			look.glyph,
+			look.color,
+			look.name,
+			look.task,
+			look.meta,
+			model?.column ?? "",
+			model?.cell.text ?? "",
+			model?.cell.width ?? "",
+			process.env.NO_COLOR === undefined ? "" : "1",
+		].join("\u0000");
+		// A row's look under the cursor is a row of its own.
+		const id = `${selected ? "\u0001" : ""}${row.id}`;
+		this.used.add(id);
+		const kept = this.drawn.get(id);
+		if (kept?.key === key) return kept.line;
+		const line = boardListRow(drawBoardRow(look, selected, width - 1, model), width);
+		this.drawn.set(id, { key, line });
+		return line;
+	}
+
+	/** Forget the rows not drawn since the last call, so the cache holds no more than the rows a frame draws. */
+	sweep(): void {
+		for (const id of this.drawn.keys()) if (!this.used.has(id)) this.drawn.delete(id);
+		this.used.clear();
+	}
 }
 
 export type PeekContent = {

@@ -268,6 +268,12 @@ export interface HostViewportEnds {
 	readonly after?: boolean;
 }
 
+/** How far a cursor page moves. */
+export interface HostViewportCursorPage {
+	/** The items a cursor page moves past, such as `/tasks`' ten; one screen of rows without it. */
+	readonly cursorPage?: number;
+}
+
 /** A page: the rows shown less two, at least four (as the transcript's viewport pages). */
 function pageRows(shown: number): number {
 	return Math.max(4, shown - 2);
@@ -286,7 +292,7 @@ export function moveHostViewport(
 	position: ViewportPosition,
 	height: number,
 	move: HostViewportMove,
-	ends: HostViewportEnds = {},
+	ends: HostViewportEnds & HostViewportCursorPage = {},
 ): ViewportPosition | undefined {
 	const shown = bodyHeight(document, height);
 	const last = Math.max(0, document.body.length - shown);
@@ -345,7 +351,7 @@ function moveCursor(
 		| "previousMark"
 		| "nextMark"
 	>,
-	ends: HostViewportEnds,
+	ends: HostViewportEnds & HostViewportCursorPage,
 ): ViewportPosition | undefined {
 	const items = selectableItems(document);
 	if (items.length === 0) return undefined;
@@ -357,7 +363,12 @@ function moveCursor(
 	else if (at < 0) next = undefined;
 	else if (move === "cursorDown") next = items[at + 1];
 	else if (move === "cursorUp") next = items[at - 1];
-	else if (move === "cursorPageDown") {
+	else if (ends.cursorPage !== undefined) {
+		// A page of items: it stops at the first or last item, unless the component has more beyond it.
+		const target = at + (move === "cursorPageDown" ? ends.cursorPage : -ends.cursorPage);
+		const past = target < 0 ? ends.before : target >= items.length ? ends.after : false;
+		next = past ? undefined : items[Math.max(0, Math.min(items.length - 1, target))];
+	} else if (move === "cursorPageDown") {
 		const target = items[at]!.first + shown;
 		const later = items.slice(at + 1);
 		next =
@@ -510,7 +521,7 @@ export interface HostViewportRequest {
 }
 
 /** What a component that lets the host own its viewport answers from `hostViewport()`. */
-export interface HostViewportSpec extends HostViewportShape, HostViewportEnds {
+export interface HostViewportSpec extends HostViewportShape, HostViewportEnds, HostViewportCursorPage {
 	/** The rows the component shows at most; the rows the host gives it by default. */
 	readonly height?: number;
 	/** Blank rows fill the scrolled rows to the height, so the foot keeps the bottom rows (a chat's form). */
@@ -618,6 +629,7 @@ export function parseHostViewportFrame(value: unknown): HostViewportFrame | unde
 	}
 	const height = count(record.height);
 	const away = count(record.away);
+	const cursorPage = count(record.cursorPage);
 	const wheel = record.wheel === "auto" ? "auto" : count(record.wheel);
 	const request = record.request as Record<string, unknown> | undefined;
 	const version = count(request?.version);
@@ -634,6 +646,7 @@ export function parseHostViewportFrame(value: unknown): HostViewportFrame | unde
 			? { scrollbar: { mode: scrollbar.mode, thumb: scrollbar.thumb, track: scrollbar.track } }
 			: {}),
 		...(height === undefined ? {} : { height }),
+		...(cursorPage === undefined || cursorPage === 0 ? {} : { cursorPage }),
 		...(record.fill === true ? { fill: true as const } : {}),
 		...(record.follow === true ? { follow: true } : {}),
 		...(record.before === true ? { before: true } : {}),

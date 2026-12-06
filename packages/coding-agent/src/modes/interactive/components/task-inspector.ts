@@ -38,6 +38,12 @@ import {
 	readTaskDetailForView,
 	type TaskViewSource,
 } from "../../../core/tasks/task-view-source.js";
+import {
+	type HostViewportRequest,
+	type HostViewportSpec,
+	type HostViewportState,
+	SELECTED_ROW_PREFIX,
+} from "../../interactive-engine/host-viewport.ts";
 import { theme } from "../theme/theme.js";
 import { AGENT_PANEL_MODEL_MIN_WIDTH, formatPanelElapsed } from "./agent-panel.ts";
 import { parseWheelReport } from "./chat-transcript.js";
@@ -64,6 +70,7 @@ import {
 } from "./shell-viewer-layout.js";
 import { isSingleLeftClick } from "./single-click.ts";
 import {
+	BoardRowCache,
 	type BoardRowModel,
 	boardModelFits,
 	NO_MODEL,
@@ -271,6 +278,52 @@ function isHostThinkingToggle(data: string): boolean {
 }
 
 /** Focused view only. The task source and original session remain the authorities. */
+/**
+ * The `/tasks` list a host scrolls (#7111): up to this many entries (rows and group titles) it holds them all, so every
+ * move is the host's; above it, a window of entries around the cursor.
+ */
+export const HOST_LIST_WHOLE_MAX = 500;
+/** The entries a window holds on each side of the cursor when it is placed. */
+const HOST_LIST_MARGIN = 25;
+/** A window stays put until the cursor comes this close to an edge with more entries beyond it. */
+const HOST_LIST_EDGE = 12;
+/** The rows a page key moves the selection by, as the list always has. */
+const LIST_PAGE_ROWS = 10;
+/** The keys of the moves the host makes itself, as the list's own keys make them. The wheel stays the list's. */
+const HOST_LIST_KEYS: HostViewportSpec["keys"] = {
+	cursorUp: ["up"],
+	cursorDown: ["down"],
+	cursorPageUp: ["pageUp"],
+	cursorPageDown: ["pageDown"],
+	cursorFirst: ["home"],
+	cursorLast: ["end"],
+};
+
+/** The board row a frame row key names, for a row the list drew (`board:<id>`, or its look under the cursor). */
+function boardRowIdOf(key: string | undefined): string | undefined {
+	const plain = key?.startsWith(SELECTED_ROW_PREFIX) ? key.slice(SELECTED_ROW_PREFIX.length) : key;
+	return plain?.startsWith("board:") ? plain.slice("board:".length) : undefined;
+}
+
+/** The list as its host shows it: where the host is, and what the engine asks of it. */
+interface HostListState {
+	/** The host's own moves, as far as it told: a request names the count it was made after. */
+	seq: number;
+	/** The frame row key of the row under the host's cursor, as it last told. */
+	cursorKey?: string;
+	/** The newest request, sent while the host has not moved since it was made. */
+	request?: HostViewportRequest & { readonly madeAt: number };
+	/** The version of the newest request made for this mount: the host takes each version once. */
+	version: number;
+	/** The entry the window starts at, kept until the cursor comes near an edge. */
+	windowStart?: string;
+	/** The spec and frame row keys of the last frame drawn for the host, while it shows the list. */
+	spec?: HostViewportSpec;
+	rowKeys: readonly string[];
+	/** Each entry's place in the list, by frame row key, as last drawn. */
+	entryAt: ReadonlyMap<string, number>;
+}
+
 export class TaskInspector implements Component {
 	readonly navigation: TaskNavigation;
 	private actionIndex = 0;
@@ -387,6 +440,10 @@ export class TaskInspector implements Component {
 	private navigationOrder: string[] = [];
 	private navigationEntries: ListEntry[] = [];
 	private boardBudget = 24;
+	/** Whether the host of the list's mount scrolls it and moves its cursor: then the list draws every entry. */
+	hostOwnsList = false;
+	private hostList: HostListState = { seq: 0, version: 0, rowKeys: [], entryAt: new Map() };
+	private readonly boardRowLines = new BoardRowCache();
 	private readonly unsubscribe: () => void;
 	private readonly transcriptEnvironment: () => TaskTranscriptEnvironment | undefined;
 	constructor(
@@ -1196,6 +1253,162 @@ export class TaskInspector implements Component {
 		return false;
 	}
 
+	/** A new mount shows the list: its host has made no move and taken no request yet. */
+	resetHostList(): void {
+		this.hostList = { seq: 0, version: 0, rowKeys: [], entryAt: new Map() };
+	}
+
+	/** How the host shows the list it scrolls, after a frame that drew it for the host; undefined otherwise. */
+	hostViewport(): HostViewportSpec | undefined {
+		const { spec, request, seq } = this.hostList;
+		if (spec === undefined || !this.hostOwnsList) return undefined;
+		// A request made before the host's latest move would undo it.
+		if (request === undefined || request.madeAt !== seq) return spec;
+		const { madeAt: _madeAt, ...asked } = request;
+		return { ...spec, request: asked };
+	}
+
+	/** Where the host's view of the list is: after the reader moved there, and before a key or click it sends on. */
+	onHostViewport(state: HostViewportState): void {
+		const host = this.hostList;
+		const moved = state.seq !== host.seq;
+		host.seq = state.seq;
+		host.cursorKey = state.cursorKey;
+		if (host.request !== undefined && host.request.madeAt !== state.seq) host.request = undefined;
+		const top = state.topKey === undefined ? undefined : host.entryAt.get(state.topKey);
+		if (top !== undefined && this.selectionPhase.kind === "browsing")
+			this.selectionPhase = { kind: "browsing", scroll: top };
+		const before = this.navigation.selectedId;
+		if (moved) {
+			// What a key that moves the selection does to the notices and to a stop waiting for its second press.
+			this.selectionChosen = true;
+			this.failureNotice = "";
+			this.status = "";
+			this.navigation.stopConfirm.reset();
+			this.navigation.finishedWhileArmed = undefined;
+			this.itemFinishedWhileArmed = undefined;
+			this.itemFinishedAcknowledged = false;
+		}
+		const id = boardRowIdOf(state.cursorKey);
+		if (id !== undefined) this.navigation.select(id);
+		// The hints name the selected row's keys; a row the list no longer has is replaced by a request.
+		if (moved || this.navigation.selectedId !== before || (id !== undefined && id !== this.navigation.selectedId))
+			this.requestRender();
+	}
+
+	/** The entries the host holds: all of them, or a window around the cursor that moves once it nears an edge. */
+	private hostListWindow(keys: readonly string[], cursor: number): { from: number; to: number } {
+		const entries = keys.length;
+		if (entries <= HOST_LIST_WHOLE_MAX) {
+			this.hostList.windowStart = undefined;
+			return { from: 0, to: entries };
+		}
+		const size = 2 * HOST_LIST_MARGIN + 1;
+		const at = Math.max(0, cursor);
+		let from = this.hostList.windowStart === undefined ? -1 : keys.indexOf(this.hostList.windowStart);
+		const nearStart = from > 0 && at < from + HOST_LIST_EDGE;
+		const nearEnd = from + size < entries && at >= from + size - HOST_LIST_EDGE;
+		if (from < 0 || at < from || at >= from + size || nearStart || nearEnd)
+			from = Math.max(0, Math.min(at - HOST_LIST_MARGIN, entries - size));
+		this.hostList.windowStart = keys[from];
+		return { from, to: Math.min(entries, from + size) };
+	}
+
+	/**
+	 * The list's frame for a host that scrolls it: the head, each entry held, and the hints. A row is drawn as it looks
+	 * and then as it looks under the cursor; a group's title goes with the group's first row, so the cursor on that row
+	 * shows the title too, as the list's own scrolling does. It asks the host to put its cursor on the selected row when
+	 * the list first shows, and whenever the list moved the selection itself.
+	 */
+	private hostListFrame(frame: {
+		readonly head: readonly string[];
+		readonly footer: readonly string[];
+		/** The entries held, from `window.from`, and each one's own key (`board-group:` for a title). */
+		readonly painted: readonly (string | TaskBoardRow)[];
+		readonly keys: readonly string[];
+		readonly clip: (line: string) => string;
+		readonly width: number;
+		readonly modelOf: (row: TaskBoardRow) => { readonly column: number; readonly cell: BoardRowModel } | undefined;
+		readonly shownBefore: boolean;
+		readonly selectedKey: string | undefined;
+		/** The own key of the entry at the reader's last scroll. */
+		readonly topKey: string | undefined;
+		readonly window: { readonly from: number; readonly to: number; readonly entries: number };
+		readonly height: number;
+	}): { lines: string[]; rowsByLine: (string | undefined)[] } {
+		const { head, footer, keys, painted, width } = frame;
+		const lines = [...head];
+		const rowKeys: string[] = head.map(() => "");
+		const rowsByLine: (string | undefined)[] = head.map(() => undefined);
+		/** The key each entry is drawn under: a title takes the key of the row below it. */
+		const drawnKey = (index: number): string =>
+			typeof painted[index] === "string" && typeof painted[index + 1] === "object"
+				? (keys[index + 1] ?? "")
+				: (keys[index] ?? "");
+		const entryAt = new Map<string, number>();
+		for (let index = 0; index < painted.length; index++) {
+			const line = painted[index]!;
+			const key = drawnKey(index);
+			if (!entryAt.has(key)) entryAt.set(key, frame.window.from + index);
+			if (typeof line === "string") {
+				lines.push(frame.clip(line));
+				rowKeys.push(key);
+				rowsByLine.push(undefined);
+				continue;
+			}
+			const model = frame.modelOf(line);
+			const title = typeof painted[index - 1] === "string" ? frame.clip(painted[index - 1] as string) : undefined;
+			lines.push(this.boardRowLines.draw(line, false, width, model));
+			rowKeys.push(key);
+			rowsByLine.push(line.id);
+			if (title !== undefined) {
+				lines.push(title);
+				rowKeys.push(`${SELECTED_ROW_PREFIX}${key}`);
+				rowsByLine.push(undefined);
+			}
+			lines.push(this.boardRowLines.draw(line, true, width, model));
+			rowKeys.push(`${SELECTED_ROW_PREFIX}${key}`);
+			rowsByLine.push(line.id);
+		}
+		this.boardRowLines.sweep();
+		lines.push(...footer);
+		for (const _ of footer) {
+			rowKeys.push("");
+			rowsByLine.push(undefined);
+		}
+		const host = this.hostList;
+		const asked = host.request?.madeAt === host.seq ? host.request : undefined;
+		const { selectedKey } = frame;
+		if (
+			selectedKey !== undefined &&
+			(!frame.shownBefore || (selectedKey !== host.cursorKey && asked?.cursor !== selectedKey))
+		) {
+			// A host showing the list anew starts at its first row: it is asked for the reader's place too.
+			const topAt = frame.topKey === undefined || frame.shownBefore ? -1 : keys.indexOf(frame.topKey);
+			const top = topAt < 0 ? undefined : drawnKey(topAt);
+			host.version++;
+			host.request = {
+				version: host.version,
+				madeAt: host.seq,
+				cursor: selectedKey,
+				...(top === undefined ? {} : { top }),
+			};
+		}
+		const { from, to, entries } = frame.window;
+		host.spec = {
+			head: head.length,
+			foot: footer.length,
+			height: frame.height,
+			keys: HOST_LIST_KEYS,
+			cursorPage: LIST_PAGE_ROWS,
+			...(from > 0 ? { before: true } : {}),
+			...(to < entries ? { after: true } : {}),
+		};
+		host.rowKeys = rowKeys;
+		host.entryAt = entryAt;
+		return { lines, rowsByLine };
+	}
+
 	/** Ctrl+O was pressed: the open transcript's blocks follow the tool-output setting again. */
 	toolOutputToggled(): void {
 		this.transcript?.toolOutputToggled?.();
@@ -1205,6 +1418,7 @@ export class TaskInspector implements Component {
 	paintedRowKey(row: number): string | undefined {
 		if (this.disposed || this.helpOpen) return undefined;
 		if (this.navigation.focus.kind === "tasks") {
+			if (this.hostList.spec !== undefined) return this.hostList.rowKeys[Math.floor(row)] || undefined;
 			if (this.sending || this.paintedBoard === undefined) return undefined;
 			const index = Math.floor(row);
 			const rowId = index >= 0 ? this.paintedBoard.rowsByLine[index] : undefined;
@@ -1230,6 +1444,8 @@ export class TaskInspector implements Component {
 			keys.matches(data, "app.tasks.openWaited");
 		const armedBeforeRefresh = stopKey ? this.navigation.stopConfirm.pending() : undefined;
 		const selectedBeforeRefresh = this.navigation.selectedId;
+		// The host sends a key with the row it showed under its cursor: a row the list no longer has acts on nothing.
+		const hostCursor = this.hostList.spec === undefined ? undefined : boardRowIdOf(this.hostList.cursorKey);
 		const peekRow = this.peekId === undefined ? undefined : this.selectedRow();
 		const replyingInPeek =
 			this.navigation.focus.kind === "tasks" &&
@@ -1254,6 +1470,7 @@ export class TaskInspector implements Component {
 			!this.filtering &&
 			!replyingInPeek &&
 			(this.navigation.selectedId !== selectedBeforeRefresh ||
+				(hostCursor !== undefined && hostCursor !== selectedBeforeRefresh) ||
 				(armedBeforeRefresh !== undefined && this.navigation.selectedId !== armedBeforeRefresh))
 		) {
 			this.navigation.stopConfirm.reset();
@@ -2240,6 +2457,10 @@ export class TaskInspector implements Component {
 		].slice(0, Math.max(1, budget));
 	}
 	renderViewport(width: number, budget: number): string[] {
+		// Only a frame of the list the host scrolls leaves it its viewport; any other frame takes it back.
+		const hostShownBefore = this.hostList.spec !== undefined;
+		this.hostList.spec = undefined;
+		this.hostList.rowKeys = [];
 		if (this.transcript && this.navigation.focus.kind === "detail") {
 			this.paintedBoard = undefined;
 			return this.renderTranscriptPage(width, budget, this.transcript);
@@ -2261,7 +2482,7 @@ export class TaskInspector implements Component {
 			this.paintedBoard = undefined;
 			return this.renderInputSheet(width, budget);
 		}
-		if (this.navigation.focus.kind !== "detail") return this.renderBoard(width, budget);
+		if (this.navigation.focus.kind !== "detail") return this.renderBoard(width, budget, hostShownBefore);
 		this.paintedBoard = undefined;
 		const framed = width >= 20 && budget >= 7;
 		const inner = Math.max(1, width - (framed ? 4 : 0));
@@ -2356,7 +2577,7 @@ export class TaskInspector implements Component {
 			.slice(-Math.max(1, budget));
 	}
 
-	private renderBoard(width: number, budget: number): string[] {
+	private renderBoard(width: number, budget: number, hostShownBefore: boolean): string[] {
 		this.boardBudget = budget;
 		const style = themedNavKeyStyle();
 		const clip = (line: string) => truncateToWidth(line, Math.max(1, width));
@@ -2390,16 +2611,20 @@ export class TaskInspector implements Component {
 				? [theme.fg("muted", ` ⌕ ${taskDisplayText(this.filter)}`)]
 				: [];
 		const body: (string | TaskBoardRow)[] = [];
+		/** The frame row key of each body line a host can hold: a group's title and each row. */
+		const bodyKeys: string[] = [];
 		let selectedLine = -1;
 		let selectedEnd = -1;
 		if (!all.length) body.push(theme.fg("muted", "   No background work. Subagents and shells appear here."));
 		else if (!rows.length) body.push(theme.fg("muted", `   Nothing matches "${taskDisplayText(this.filter)}".`));
 		for (const group of groups) {
+			bodyKeys[body.length] = `board-group:${group.group}`;
 			body.push(theme.fg("muted", theme.bold(`   ${group.title}`)));
 			for (const sourceRow of group.rows) {
 				const row = selected && sourceRow.id === selected.id ? selected : sourceRow;
 				const isSelected = row.id === selected?.id;
 				if (isSelected) selectedLine = body.length;
+				bodyKeys[body.length] = `board:${row.id}`;
 				body.push(row);
 				if (isSelected && this.peekId === row.id) {
 					const replyLines = this.sending
@@ -2432,13 +2657,24 @@ export class TaskInspector implements Component {
 		const room = shortViewport
 			? Math.max(1, lineBudget - (lineBudget >= 2 ? 1 : 0))
 			: lineBudget - head.length - footerLines;
+		// The host scrolls the list and moves its cursor: it gets every entry, or a window of them around the cursor.
+		const hostShows =
+			this.hostOwnsList &&
+			!shortViewport &&
+			this.peekId === undefined &&
+			!this.filtering &&
+			!this.sending &&
+			rows.length > 0;
+		const window = hostShows ? this.hostListWindow(bodyKeys, selectedLine) : undefined;
 		const end = room === 1 && (this.sending || replying) ? selectedEnd - 1 : selectedEnd;
 		const topNeeded =
 			selectedLine > 0 && typeof body[selectedLine - 1] === "string" ? selectedLine - 1 : selectedLine;
 		let start =
-			selectedLine < 0
-				? 0
-				: keepSpanInView(this.currentBoardScroll(), topNeeded, selectedLine, end, room, body.length);
+			window !== undefined
+				? window.from
+				: selectedLine < 0
+					? 0
+					: keepSpanInView(this.currentBoardScroll(), topNeeded, selectedLine, end, room, body.length);
 		if (replying && selected?.kind === "item") {
 			const currentPrompt = promptAnswerOptionsOf(selected.item);
 			const previousPrompt = this.paintedPrompts.get(selected.id);
@@ -2451,7 +2687,8 @@ export class TaskInspector implements Component {
 				start = questionLine;
 			}
 		}
-		this.selectionPhase = { kind: "browsing", scroll: start };
+		// The host says where the reader scrolled to.
+		if (window === undefined) this.selectionPhase = { kind: "browsing", scroll: start };
 		const cardChoices = replying && selected !== undefined ? this.peekChoices(selected, budget, notice) : [];
 		const firstChoiceLine = selectedLine + 3;
 		const visibleChoices =
@@ -2566,7 +2803,7 @@ export class TaskInspector implements Component {
 				}
 			}
 		};
-		const slice = body.slice(start, start + room);
+		const slice = body.slice(start, window === undefined ? start + room : window.to);
 		// The rows as they are painted, with their live elapsed times: the model column is decided on those, once.
 		const painted = slice.map((line) => (typeof line === "string" ? line : this.withBoardElapsed(line)));
 		const paintedRows = painted.filter((line): line is TaskBoardRow => typeof line !== "string");
@@ -2618,15 +2855,32 @@ export class TaskInspector implements Component {
 			}
 		}
 		this.navigation.paint(drawnTasks);
+		const paintedRowsById = new Map(paintedRows.map((row) => [row.id, row]));
+		if (window !== undefined) {
+			const frame = this.hostListFrame({
+				head,
+				footer,
+				painted,
+				keys: bodyKeys.slice(window.from, window.to),
+				clip,
+				width,
+				modelOf,
+				shownBefore: hostShownBefore,
+				selectedKey: selected === undefined ? undefined : `board:${selected.id}`,
+				topKey: bodyKeys[Math.max(0, Math.min(this.currentBoardScroll(), body.length - 1))],
+				window: { ...window, entries: body.length },
+				height: lineBudget,
+			});
+			this.paintedBoard = { rowsByLine: frame.rowsByLine, rowsById: paintedRowsById };
+			return frame.lines;
+		}
 		const windowRowIds = painted.map((line) => (typeof line === "string" ? undefined : line.id));
 		const renderedWindow = painted.map((line) =>
-			clip(
-				typeof line === "string"
-					? line
-					: ` ${renderBoardRow(line, line.id === selected?.id, width - 1, modelOf(line))}`,
-			),
+			typeof line === "string"
+				? clip(line)
+				: this.boardRowLines.draw(line, line.id === selected?.id, width, modelOf(line)),
 		);
-		const paintedRowsById = new Map(paintedRows.map((row) => [row.id, row]));
+		this.boardRowLines.sweep();
 		if (shortViewport) {
 			const shortHint = lineBudget >= 2 ? footer.slice(-1) : [];
 			this.paintedBoard = {
