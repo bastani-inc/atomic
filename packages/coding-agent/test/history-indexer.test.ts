@@ -742,6 +742,74 @@ describe("the history search indexer", () => {
 		}
 	});
 
+	it("gives the turns in the order the sessions were saved, so a session saved during each of its own turns never holds back one saved before it", async () => {
+		const next = random(47);
+		let busySeq = 10;
+		let otherSeq = 10;
+		let otherSaved = false;
+		let growing = false;
+		// During each turn of the busy session, the other session is saved once and then the busy session again, so when
+		// that turn ends the other session was saved first and the busy one last.
+		const busy: SessionStore = new Proxy(store, {
+			get(target, key) {
+				if (key === "readEntryRange")
+					return async (...args: Parameters<SqlSessionStore["readEntryRange"]>) => {
+						if (args[0] === "busy" && growing) {
+							if (!otherSaved) {
+								otherSaved = true;
+								await target.append(
+									"other",
+									randomSession(next, `other-${otherSeq}`, 1, BASE + otherSeq * 1000),
+									{
+										expectSeq: otherSeq,
+									},
+								);
+								otherSeq++;
+							}
+							await target.append("busy", randomSession(next, `busy-${busySeq}`, 1, BASE + busySeq * 1000), {
+								expectSeq: busySeq,
+							});
+							busySeq++;
+						}
+						return target.readEntryRange(...args);
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const indexing = startHistoryIndexing(busy)!;
+		try {
+			// Both sessions have their first turn before the busy one starts growing, so each later save waits its turn
+			// among the sessions written since their last one.
+			await store.create(header("busy", BASE), randomSession(next, "busy", 10, BASE));
+			await store.create(header("other", BASE), randomSession(next, "other", 10, BASE));
+			const started = performance.now();
+			while (
+				(await coverageOf(store, "busy"))!.indexedSeq < 10 ||
+				(await coverageOf(store, "other"))!.indexedSeq < 10
+			) {
+				assert.ok(performance.now() - started < 10_000, "both sessions had their first turn");
+				await sleep(20);
+			}
+			growing = true;
+			await store.append("busy", randomSession(next, `busy-${busySeq}`, 1, BASE + busySeq * 1000), {
+				expectSeq: busySeq,
+			});
+			busySeq++;
+			const grew = performance.now();
+			while (!otherSaved || (await coverageOf(store, "other"))!.indexedSeq < otherSeq) {
+				assert.ok(
+					performance.now() - grew < 10_000,
+					"the other session, saved before the busy one each time, had its turn while the busy one kept growing",
+				);
+				await sleep(20);
+			}
+		} finally {
+			growing = false;
+			await indexing.stop();
+		}
+	});
+
 	it("indexes a session for the first time while it is saved to every few milliseconds", async () => {
 		const next = random(47);
 		await store.create(header("chatty", BASE), randomSession(next, "chatty", 5, BASE));
