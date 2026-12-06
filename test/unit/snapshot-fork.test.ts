@@ -218,8 +218,8 @@ describe("forking a stored generation", () => {
 
 		const manifest = JSON.parse(
 			readFileSync(join(env.sandbox.storeDir, "manifests", `${env.gen2.snapshotId}.json`), "utf8"),
-		) as { diff: { chunks: { dataKey: string }[] } };
-		const chunkKey = manifest.diff.chunks[0]!.dataKey;
+		) as { diff: { buckets: { layers: { dataKey: string }[] }[] } };
+		const chunkKey = manifest.diff.buckets[0]!.layers[0]!.dataKey;
 		rmSync(join(env.sandbox.storeDir, ...chunkKey.split("/")));
 		const coldDir = join(env.sandbox.root, "cold-store");
 		await assert.rejects(

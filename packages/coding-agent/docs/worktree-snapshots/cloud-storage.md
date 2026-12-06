@@ -691,7 +691,7 @@ You can test cloud snapshot storage locally without a cloud account by running A
 
 ## Cost estimates
 
-Because snapshots store only changed 8 MiB chunks compressed with zstd and deduplicate identical content by SHA-256, storage usage stays proportional to changed blocks rather than full virtual disk sizes. The following table gives approximate monthly cloud storage footprints:
+Because each save stores only the blocks that changed since the save before it, compressed with zstd, and identical objects deduplicate by SHA-256, storage usage stays proportional to changed blocks rather than full virtual disk sizes. The following table gives approximate monthly cloud storage footprints:
 
 | Workload | Typical stored size | Approximate cloud storage cost per month |
 | --- | --- | --- |
