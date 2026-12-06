@@ -623,12 +623,12 @@ export async function cloneImageReflinkOrCopy(
 				throw reflinkErr;
 			}
 			// Preserve sparse holes on non-reflink filesystems (ext4, XFS reflink=0, tmpfs, APFS, NTFS)
-			// so a 20 GiB sparse image never balloons to 20 GiB of zero blocks on disk or RAM. The copy goes into a file
-			// this call creates first, so it never writes over a file it didn't create.
-			await (await open(tmpPath, "wx", 0o600)).close();
-			created = true;
+			// so a 20 GiB sparse image never balloons to 20 GiB of zero blocks on disk or RAM. The copy goes only into a
+			// file this call creates, so it never writes over, or removes, a file it didn't create.
 			let copiedSparse = false;
 			if (process.platform === "linux") {
+				await (await open(tmpPath, "wx", 0o600)).close();
+				created = true;
 				const cp = await runCommandAsync("cp", ["--sparse=always", "--reflink=auto", srcPath, tmpPath], {
 					...(options.signal ? { signal: options.signal } : {}),
 				}).catch(() => undefined);
@@ -636,7 +636,15 @@ export async function cloneImageReflinkOrCopy(
 				copiedSparse = cp?.exitCode === 0;
 			}
 			if (!copiedSparse) {
-				await copyFileSparsePortable(srcPath, tmpPath, options.signal);
+				const dst = created
+					? await open(tmpPath, fsConstants.O_WRONLY | fsConstants.O_TRUNC | fsConstants.O_NOFOLLOW)
+					: await open(tmpPath, "wx", 0o600);
+				created = true;
+				try {
+					await copyFileSparsePortable(srcPath, dst, options.signal);
+				} finally {
+					await dst.close();
+				}
 			}
 		}
 		if (process.platform !== "win32") {
@@ -656,41 +664,31 @@ export async function cloneImageReflinkOrCopy(
 	}
 }
 
-/** Copies `srcPath` into `dstPath`, an empty file the caller created, writing only the blocks that aren't all zeros. */
-async function copyFileSparsePortable(srcPath: string, dstPath: string, signal?: AbortSignal): Promise<void> {
+/** Copies `srcPath` into `dst`, an empty file the caller opened for writing, writing only the blocks that aren't all zeros. */
+async function copyFileSparsePortable(srcPath: string, dst: FileHandle, signal?: AbortSignal): Promise<void> {
 	const src = await open(srcPath, "r");
 	try {
 		const st = await src.stat();
-		const dst = await open(
-			dstPath,
-			process.platform === "win32"
-				? fsConstants.O_WRONLY | fsConstants.O_TRUNC
-				: fsConstants.O_WRONLY | fsConstants.O_TRUNC | fsConstants.O_NOFOLLOW,
-		);
-		try {
-			await dst.truncate(st.size);
-			const buf = Buffer.allocUnsafe(1024 * 1024);
-			let offset = 0;
-			while (offset < st.size) {
-				signal?.throwIfAborted();
-				const want = Math.min(buf.length, st.size - offset);
-				const { bytesRead } = await src.read(buf, 0, want, offset);
-				if (bytesRead === 0) break;
-				const slice = buf.subarray(0, bytesRead);
-				let allZero = true;
-				for (let i = 0; i < bytesRead; i += 1) {
-					if (slice[i] !== 0) {
-						allZero = false;
-						break;
-					}
+		await dst.truncate(st.size);
+		const buf = Buffer.allocUnsafe(1024 * 1024);
+		let offset = 0;
+		while (offset < st.size) {
+			signal?.throwIfAborted();
+			const want = Math.min(buf.length, st.size - offset);
+			const { bytesRead } = await src.read(buf, 0, want, offset);
+			if (bytesRead === 0) break;
+			const slice = buf.subarray(0, bytesRead);
+			let allZero = true;
+			for (let i = 0; i < bytesRead; i += 1) {
+				if (slice[i] !== 0) {
+					allZero = false;
+					break;
 				}
-				if (!allZero) {
-					await dst.write(slice, 0, bytesRead, offset);
-				}
-				offset += bytesRead;
 			}
-		} finally {
-			await dst.close();
+			if (!allZero) {
+				await dst.write(slice, 0, bytesRead, offset);
+			}
+			offset += bytesRead;
 		}
 	} finally {
 		await src.close();
