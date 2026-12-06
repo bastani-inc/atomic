@@ -178,7 +178,7 @@ A usage mistake exits `2`. With `--json-events` alone it prints one line on stde
 
 ### Scan a save for secrets
 
-`--scan-secrets-file PATH` names a file holding `{"values": ["..."]}`; on Linux and macOS it must be mode `0600`, owned by you, and not a link. Each value must be at least 8 bytes: a shorter one would match ordinary data, so it refuses with `invalid-setting` before anything is paused.
+`--scan-secrets-file PATH` names a file holding `{"values": ["..."]}`; on Linux and macOS it must be mode `0600`, owned by you, and not a link. Each value must be at least 8 bytes, since a shorter one would match ordinary data, and valid Unicode text, with no half of a surrogate pair (as `\ud800` alone in JSON). Otherwise the save refuses with `invalid-setting` before anything is paused.
 
 The scan looks for each value in three encodings: UTF-8, UTF-16LE (how Windows stores most text) and UTF-16BE. Any other form of a value, such as base64, needs its own entry in the list.
 
