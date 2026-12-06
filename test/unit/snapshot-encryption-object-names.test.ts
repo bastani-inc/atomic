@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import { afterEach, beforeEach, describe, it } from "vitest";
@@ -340,6 +340,35 @@ describe("client-side encrypted snapshot storage names objects without revealing
 		await assert.rejects(readFile(path), (error: NodeJS.ErrnoException) => error.code === "ENOENT");
 		const again = await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
 		assert.equal(again.created, true);
+	});
+
+	it("names the damaged file in the folder the store bound, not where a link to it points since", async () => {
+		const first = join(tempDir, "first");
+		const second = join(tempDir, "second");
+		const link = join(tempDir, "link");
+		await mkdir(first);
+		await symlink(first, link, "junction");
+		const store = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(link), new Uint8Array(32).fill(18));
+		const payload = bytes("a chunk stored through a link");
+		const sha = sha256Bytes(payload);
+		await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+		const stored = store.storedObjectKey(dataObjectKey(sha)).split("/");
+		const inFirst = join(await realpath(first), ...stored);
+		const healthy = await readFile(inFirst);
+		const damaged = Buffer.from(healthy);
+		damaged[damaged.byteLength - 1] ^= 0xff;
+		await writeFile(inFirst, damaged);
+		// The link now points at another folder holding a healthy copy; the store keeps the folder it bound.
+		await mkdir(dirname(join(second, ...stored)), { recursive: true });
+		await writeFile(join(second, ...stored), healthy);
+		await rm(link);
+		await symlink(second, link, "junction");
+		await assert.rejects(
+			() => store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength }),
+			(error: unknown) =>
+				error instanceof SnapshotStoreError && error.message.includes(inFirst) && !error.message.includes(second),
+		);
+		assert.deepEqual(await readFile(join(second, ...stored)), healthy);
 	});
 
 	it("refuses, and never overwrites, a data object whose stored copy names another key ID, naming both key IDs", async () => {

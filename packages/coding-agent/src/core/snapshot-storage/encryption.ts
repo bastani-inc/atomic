@@ -33,7 +33,6 @@ import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:
 import { constants as fsConstants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { userInfo } from "node:os";
-import { join } from "node:path";
 import { quoteShellWord } from "../../utils/shell-word.js";
 import {
 	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
@@ -862,10 +861,10 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 	 */
 	private unrepairedDamage(key: string): SnapshotStoreError {
 		const stored = this.storedObjectKey(key);
-		// The file's path from the folder the local store reads, never decoded from a URL, which may spell the folder
-		// in a way a URL reads differently.
-		if (this.inner instanceof LocalSnapshotObjectStore) {
-			const path = join(this.inner.rootDir, ...stored.split("/"));
+		// The file's path in the folder the local store bound and read it from: never decoded from a URL, which may spell
+		// the folder in a way a URL reads differently, nor taken from a link that may point elsewhere since.
+		const path = this.inner instanceof LocalSnapshotObjectStore ? this.inner.boundFilePath(stored) : undefined;
+		if (path !== undefined) {
 			const remove = `${process.platform === "win32" ? "Remove-Item -LiteralPath" : "rm --"} ${quoteShellWord(path)}`;
 			return new SnapshotStoreError({
 				code: "corrupt",

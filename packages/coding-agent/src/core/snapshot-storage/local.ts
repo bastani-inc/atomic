@@ -232,6 +232,14 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	/**
+	 * The file a stored object `key` is in, under the folder this store bound (its real path, which every operation
+	 * uses, whatever a link in `rootDir` points at since); none before the folder is bound.
+	 */
+	boundFilePath(key: string): string | undefined {
+		return this.boundRoot === undefined ? undefined : join(this.boundRoot.path, ...key.split("/"));
+	}
+
+	/**
 	 * Returns the real root folder bound at first use after checking that it is still that folder, by its 64-bit device
 	 * and file IDs (ReFS IDs exceed 2^53). The bound folder stays open on Linux and macOS until `close()`, so a folder
 	 * created at the same path after it was removed can't take its IDs. A root that was removed, replaced or turned
