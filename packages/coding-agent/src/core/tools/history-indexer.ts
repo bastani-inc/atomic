@@ -291,7 +291,7 @@ const WRITE_TURN_ENTRIES = 4_096;
  * The most sessions this process remembers having given a turn. A session it forgot that saves again has its next turn
  * ahead, as a new session does.
  */
-const TURNED_SESSIONS = 4_096;
+const TURNED_SESSIONS = 1_024;
 /** How long the catch-up waits after the last write this process saw before it goes on. */
 const BACKFILL_QUIET_MS = 1_000;
 /**
@@ -480,9 +480,7 @@ export class HistoryIndexing {
 		// far behind then waits for the next first turn, instead of taking two turns in a row ahead of it.
 		const first =
 			this.fresh.size > 0 &&
-			(!this.firstTurnLast ||
-				this.written.size === 0 ||
-				this.written.values().next().value === this.lastTurn);
+			(!this.firstTurnLast || this.written.size === 0 || this.written.values().next().value === this.lastTurn);
 		const queue = first ? this.fresh : this.written;
 		const sessionId = queue.values().next().value!;
 		queue.delete(sessionId);

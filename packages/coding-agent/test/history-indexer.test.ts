@@ -937,7 +937,7 @@ describe("the history search indexer", () => {
 			assert.ok(turns.indexOf(id) <= 2 * fresh.length, `${id} waited too long: ${turns.join(" ")}`);
 	});
 
-	it("forgets the earliest of more than 4,096 sessions that had turns, so its next turn comes ahead as a new session's", async () => {
+	it("forgets the earliest of more than 1,024 sessions that had turns, so its next turn comes ahead as a new session's", async () => {
 		const entries = (id: string, from: number, count: number): SessionEntry[] =>
 			Array.from({ length: count }, (_, index) => ({
 				type: "message",
@@ -975,10 +975,10 @@ describe("the history search indexer", () => {
 		};
 		const indexing = startHistoryIndexing(recording)!;
 		try {
-			// "earliest" has its turn, then 4,096 more sessions have theirs, so it is the one forgotten.
+			// "earliest" has its turn, then 1,024 more sessions have theirs, so it is the one forgotten.
 			await store.create(header("earliest", BASE), entries("earliest", 1, 2));
 			await indexedTo("earliest", 2);
-			const later = Array.from({ length: 4_096 }, (_, number) => `later${number}`);
+			const later = Array.from({ length: 1_024 }, (_, number) => `later${number}`);
 			for (const id of later) await store.create(header(id, BASE), entries(id, 1, 2));
 			await indexedTo(later.at(-1)!, 2);
 			// A turn of a session it remembers, so the next turn may go to a session's first.
