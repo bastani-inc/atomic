@@ -916,7 +916,10 @@ export async function ensureLocalBaseImage(
 			if (applied.targetSize !== base.imageBytes || !(await baseImageMatches(tempImgPath, base, options.signal))) {
 				throw corruptBase(
 					`Materialized base "${base.baseId}" is not the image its record names (${base.imageBytes} bytes with ` +
-						`SHA-256 ${base.rawSha256}): the base object or its record is damaged. Prepare the base again.`,
+						`SHA-256 ${base.rawSha256}): the base object or its record is damaged. Delete ` +
+						`"${baseMetadataObjectKey(base.baseId)}" from the storage that holds prepared bases (snapshots.baseStorage ` +
+						"when set, else snapshots.storage), then prepare the base again: while that record is stored, preparing " +
+						"the base reuses it.",
 				);
 			}
 			if (process.platform !== "win32") {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, readdirSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
@@ -8,6 +8,7 @@ import {
 	dataObjectKey,
 	openSnapshotObjectStore,
 	type SnapshotObjectStore,
+	sha256Bytes,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import {
 	baseCacheDirForStore,
@@ -16,6 +17,8 @@ import {
 } from "../../packages/coding-agent/src/core/snapshots/base-image.js";
 import {
 	type BlockdiffImageBaseRef,
+	baseMetadataObjectKey,
+	buildCompactBaseBlobFromLocalImage,
 	computeBaseId,
 	ensureLocalBaseImage,
 	isSnapshotError,
@@ -112,6 +115,64 @@ describe("a cold wake admits a base image only when every byte hashes to its rec
 			isCorrupt(/is not the image its record names/),
 		);
 		assert.deepEqual(cacheEntries(baseCacheDirForStore(coldCache, store.url)), []);
+	});
+
+	test("a record whose compact object holds another image names itself, and preparing again after deleting it heals the base", async () => {
+		const sandbox = createSnapshotSandbox("atomic-base-torn-");
+		const mock = createMockMount();
+		const prepared = await prepareTestBase(sandbox, mock.controller);
+		const store = await openStore(sandbox);
+
+		// What a publish records when the image changes between its hash pass and its compact pass unseen: the image's
+		// own record, naming the compact object of the bytes the second pass read.
+		const otherImage = join(sandbox.root, "other-image.raw");
+		writeFileSync(otherImage, Buffer.alloc(prepared.base.imageBytes, 0x5a));
+		const scratch = join(sandbox.root, "scratch");
+		mkdirSync(scratch, { recursive: true });
+		const other = await buildCompactBaseBlobFromLocalImage(otherImage, scratch, "zstd");
+		await store.putIfAbsent(
+			other.compactKey,
+			{ filePath: other.uploadPath, size: other.compactBytes },
+			{ sha256: other.compactSha256, size: other.compactBytes },
+		);
+		const torn: BlockdiffImageBaseRef = {
+			...prepared.base,
+			compactKey: other.compactKey,
+			compactSha256: other.compactSha256,
+			compactBytes: other.compactBytes,
+			compactEncoding: other.compactEncoding,
+			compactRawSha256: other.compactRawSha256,
+			compactRawBytes: other.compactRawBytes,
+		};
+		const recordKey = baseMetadataObjectKey(prepared.base.baseId);
+		const replaceRecord = async (record: BlockdiffImageBaseRef) => {
+			await store.deleteMany([{ key: recordKey }]);
+			const bytes = new TextEncoder().encode(JSON.stringify(record));
+			await store.putIfAbsent(recordKey, bytes, { sha256: sha256Bytes(bytes), size: bytes.byteLength });
+		};
+		await replaceRecord(torn);
+
+		await assert.rejects(
+			ensureLocalBaseImage(store, torn, { baseCacheDir: join(sandbox.root, "cold-1") }),
+			isCorrupt(
+				new RegExp(
+					`is not the image its record names .*Delete "${recordKey.replaceAll(".", "\\.")}" from the storage that ` +
+						"holds prepared bases .*, then prepare the base again: while that record is stored, preparing the base reuses it",
+				),
+			),
+		);
+
+		// Preparing again while that record is stored reuses it, so other machines keep refusing the base.
+		const reprepared = await prepareTestBase(sandbox, mock.controller);
+		assert.equal(reprepared.reused, true);
+		assert.equal(reprepared.base.compactKey, other.compactKey);
+
+		await store.deleteMany([{ key: recordKey }]);
+		const healed = await prepareTestBase(sandbox, mock.controller);
+		assert.equal(healed.reused, false);
+		assert.equal(healed.base.compactKey, prepared.base.compactKey);
+		const woken = await ensureLocalBaseImage(store, healed.base, { baseCacheDir: join(sandbox.root, "cold-2") });
+		assert.equal(await fileSha256(woken.filePath), prepared.base.rawSha256);
 	});
 
 	test("a record with segment states that don't fit its size is refused before anything is downloaded", async () => {
