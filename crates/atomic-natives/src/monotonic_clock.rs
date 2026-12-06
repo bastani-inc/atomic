@@ -44,14 +44,39 @@ fn read_ms() -> Result<f64, String> {
 
 #[cfg(test)]
 mod tests {
-	use super::read_ms;
+	use super::{monotonic_clock_ms, read_ms};
+	use std::time::{Duration, Instant};
+
+	/// Two readings a known interval apart differ by that interval, as `Instant` measures it.
+	fn assert_counts_milliseconds(read: impl Fn() -> f64) {
+		let started = Instant::now();
+		let first = read();
+		std::thread::sleep(Duration::from_millis(50));
+		let second = read();
+		let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+		assert!(first > 0.0, "{first}");
+		assert!(second >= first + 49.0, "{first} then {second}");
+		assert!(second - first <= elapsed + 1.0, "{first} then {second}, {elapsed} ms elapsed");
+	}
 
 	#[test]
-	fn never_moves_back() {
-		let first = read_ms().unwrap();
-		std::thread::sleep(std::time::Duration::from_millis(5));
-		let second = read_ms().unwrap();
-		assert!(first > 0.0);
-		assert!(second >= first + 4.0, "{first} then {second}");
+	fn counts_milliseconds_and_never_moves_back() {
+		assert_counts_milliseconds(|| read_ms().unwrap());
+		assert_counts_milliseconds(|| monotonic_clock_ms().unwrap());
+	}
+
+	/// Linux counts from boot: `/proc/uptime` reads the same clock, in seconds.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn counts_from_boot_on_linux() {
+		let uptime: f64 = std::fs::read_to_string("/proc/uptime")
+			.unwrap()
+			.split_whitespace()
+			.next()
+			.unwrap()
+			.parse()
+			.unwrap();
+		let now = monotonic_clock_ms().unwrap();
+		assert!((now - uptime * 1000.0).abs() < 2000.0, "{now} ms, uptime {uptime} s");
 	}
 }

@@ -503,6 +503,41 @@ describe("the listing a chain marker records", () => {
 		assert.equal(existsSync(orphan), false);
 	});
 
+	test("an old file that only looks like a listing, named with no read ID Atomic writes, is never removed", async () => {
+		const stateDir = makeStateDir();
+		const lookalike = join(stateDir, "background-listing-not-a-read-id.json");
+		writeFileSync(lookalike, JSON.stringify({ version: 1 }));
+		const anHourAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+		utimesSync(lookalike, anHourAgo, anHourAgo);
+		await writeChainMarker(stateDir, chainMarker());
+		await writeChainMarker(stateDir, chainMarker({ snapshotId: "snap-2" }));
+		assert.ok(existsSync(lookalike));
+	});
+
+	test("a pending marker that names no listing (null) lets old listings go; one whose read ID isn't text keeps them all", async () => {
+		const stateDir = makeStateDir();
+		const orphan = join(stateDir, "background-listing-33333333-3333-4333-8333-333333333333.json");
+		const anHourAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+		const leaveOrphan = () => {
+			writeFileSync(orphan, JSON.stringify({ version: 1 }));
+			utimesSync(orphan, anHourAgo, anHourAgo);
+		};
+
+		// A read ID that isn't text may still be a listing's: nothing is removed.
+		leaveOrphan();
+		writeFileSync(
+			pendingSaveMarkerPath(stateDir),
+			JSON.stringify({ ...chainMarker(), backgroundListing: { readId: 42 } }),
+		);
+		await writeChainMarker(stateDir, chainMarker());
+		assert.ok(existsSync(orphan));
+
+		// No listing at all: the old file nothing names goes.
+		writeFileSync(pendingSaveMarkerPath(stateDir), JSON.stringify({ ...chainMarker(), backgroundListing: null }));
+		await writeChainMarker(stateDir, chainMarker());
+		assert.equal(existsSync(orphan), false);
+	});
+
 	test("a background read that finds nothing to record leaves the listing unknown", async () => {
 		const stateDir = makeStateDir();
 		const fields = await listingFieldsForMarker(stateDir, "snap-1", Promise.resolve(undefined), {
@@ -788,6 +823,35 @@ describe("stale temporary entries", () => {
 		assert.equal(existsSync(detached), false);
 		assert.deepEqual(readdirSync(attached).sort(), ["copy.img", "mnt"]);
 		assert.deepEqual(readdirSync(live).sort(), ["copy.img", "mnt"]);
+	});
+
+	test("removes a log-cleaning folder a killed process left once nothing is mounted in it, and keeps the record of one still mounted", async () => {
+		const dir = makeTempDir();
+		const dead = 2 ** 22 + 12345;
+		const tag = await tempOwnerTag();
+		const unmounted = join(dir, `.atomic-logclean-${dead}-${tag}-aaaaaa`);
+		const noMountFolder = join(dir, `.atomic-logclean-${dead}-${tag}-bbbbbb`);
+		const mounted = join(dir, `.atomic-logclean-${dead}-${tag}-cccccc`);
+		for (const staging of [unmounted, noMountFolder, mounted]) {
+			// Private, as `mkdtemp` makes it, with the record of the copy it mounts.
+			mkdirSync(staging, { mode: 0o700 });
+			writeFileSync(join(staging, "image"), "/images/.atomic-clone-1.img");
+		}
+		mkdirSync(join(unmounted, "mnt"), { mode: 0o700 });
+		// What a copy still mounted at `mnt` shows: a folder that can't be removed.
+		mkdirSync(join(mounted, "mnt"), { mode: 0o700 });
+		writeFileSync(join(mounted, "mnt", "README.md"), "mounted");
+		const reclaimed: string[] = [];
+
+		await sweepStalePidTempEntries(dir, ".atomic-logclean-", {
+			reclaimStaleAttach: async (staging) => {
+				reclaimed.push(staging);
+			},
+		});
+
+		assert.deepEqual(reclaimed.sort(), [mounted, noMountFolder, unmounted].sort());
+		assert.deepEqual(readdirSync(dir), [`.atomic-logclean-${dead}-${tag}-cccccc`]);
+		assert.deepEqual(readdirSync(mounted).sort(), ["image", "mnt"]);
 	});
 
 	test.skipIf(process.platform === "win32")(
