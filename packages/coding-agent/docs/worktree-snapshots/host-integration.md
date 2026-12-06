@@ -1,7 +1,7 @@
 ---
 title: "Host integration for worktree snapshots"
 sidebarTitle: "Host integration"
-description: "The atomic snapshots host commands, the host SDK functions, and what a host keeps between sleep and wake."
+description: "The atomic snapshots host commands, the host SDK functions, your own mount controller, and what a host keeps between sleep and wake."
 ---
 
 Use this page if you write a program that runs worktrees for other people, such as a pool host: it builds bases, wakes worktrees on any machine, and saves them after each turn, usually through its own privileged mount helper. To save and restore your own worktrees, use the commands in the [CLI reference](/reference/cli#snapshots-commands) instead. The mount helper's requests are in the [Worktree snapshots reference](/worktree-snapshots/reference#mount-controller-and-mount-helper-protocol).
@@ -305,6 +305,44 @@ Replace the following:
 - `TURN_ID` and `HELPER_BASE_ID`: the host's ID for the turn and the base ID the helper adopted, which the helper signs into the checkpoint.
 
 The CLI runs the same steps with the [host commands](#host-commands): `atomic snapshots host checkpoint`, `publish`, `release`, and `fetch`, then `host init`, `host save`, and `host restore`.
+
+## Bring your own mount controller
+
+Pass a `SnapshotMountController` as `snapshots.mountController` when your host attaches worktree images itself, from the same process as Atomic, instead of running a mount helper. Atomic then calls your controller instead of its built-in one (Linux `mount`, Windows `diskpart`, macOS `hdiutil`) and ignores `snapshots.mountHelper`.
+
+A controller needs only `mount` and `unmount`. The following Linux example also implements `isMounted`: a controller that detaches the worktree to save it should implement `isMounted` or `mountedImagePath`, because without them Atomic can't tell a detached worktree from a mounted one.
+
+```typescript
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { type SnapshotMountController, saveSnapshot } from "@bastani/atomic";
+
+const run = promisify(execFile);
+const diskTool = "/usr/local/sbin/pool-disk";
+
+const mountController: SnapshotMountController = {
+  async mount({ imagePath, mountPoint }) {
+    await run("sudo", [diskTool, "attach", imagePath, mountPoint]);
+  },
+  async unmount({ imagePath, mountPoint, force }) {
+    await run("sudo", [diskTool, "detach", imagePath, mountPoint, ...(force ? ["--force"] : [])]);
+  },
+  async isMounted(mountPoint) {
+    const found = await run("findmnt", ["--noheadings", "--output", "TARGET", mountPoint]).catch(() => undefined);
+    return found !== undefined && found.stdout.trim() !== "";
+  },
+};
+
+const report = await saveSnapshot({
+  cwd: "/srv/pool/worktrees/doc-42",
+  snapshots: { on: true, storage: "file:///srv/pool/snapshots", chain: "doc-42", mountController },
+});
+if (!report.saved) console.error(report.error.code);
+```
+
+Replace `/usr/local/sbin/pool-disk` with your host's privileged tool that attaches an image file and mounts it at a folder (`attach`), and unmounts and detaches it (`detach`), refusing while programs still use the folder unless it gets `--force`.
+
+With only `mount`, `unmount` and `isMounted`, a save detaches the worktree while it reads the image, and turn-end saves stay off. To save after every turn, also implement `checkpoint` and `release`: `checkpoint` pauses writes, copies the image to a read-only copy, resumes writes, and returns the copy, so a save never detaches or pauses the worktree while it diffs and uploads. Every member and what Atomic passes it are in [In-process `SnapshotMountController`](/worktree-snapshots/reference#in-process-snapshotmountcontroller).
 
 ## What a host keeps between sleep and wake
 

@@ -1,0 +1,27 @@
+// The example in docs/worktree-snapshots/host-integration.md ("Bring your own mount controller"), compiled as written
+// except for the import path. test/unit/snapshot-mount-controller-host-contract.test.ts keeps the two the same.
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { type SnapshotMountController, saveSnapshot } from "../../src/index.ts";
+
+const run = promisify(execFile);
+const diskTool = "/usr/local/sbin/pool-disk";
+
+const mountController: SnapshotMountController = {
+	async mount({ imagePath, mountPoint }) {
+		await run("sudo", [diskTool, "attach", imagePath, mountPoint]);
+	},
+	async unmount({ imagePath, mountPoint, force }) {
+		await run("sudo", [diskTool, "detach", imagePath, mountPoint, ...(force ? ["--force"] : [])]);
+	},
+	async isMounted(mountPoint) {
+		const found = await run("findmnt", ["--noheadings", "--output", "TARGET", mountPoint]).catch(() => undefined);
+		return found !== undefined && found.stdout.trim() !== "";
+	},
+};
+
+const report = await saveSnapshot({
+	cwd: "/srv/pool/worktrees/doc-42",
+	snapshots: { on: true, storage: "file:///srv/pool/snapshots", chain: "doc-42", mountController },
+});
+if (!report.saved) console.error(report.error.code);
