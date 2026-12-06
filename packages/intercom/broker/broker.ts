@@ -59,7 +59,12 @@ import type {
 	HostedSessionAssignment,
 	HostedSessionRefusal,
 } from "../types.js";
-import { DELIVERED_MESSAGE_MAX_ENTRIES, DeliveredMessageCache } from "./delivered-message-cache.js";
+import {
+  afterDurable,
+  DELIVERED_MESSAGE_MAX_ENTRIES,
+  DELIVERY_NOT_CONFIRMED_REASON,
+  DeliveredMessageCache,
+} from "./delivered-message-cache.js";
 import { isMessage, isSessionRegistration } from "./client-message-validation.js";
 import {
 	deliveryTargetIdentity,
@@ -2129,7 +2134,18 @@ class IntercomBroker {
     }
     if (outcome === "accepted") {
       this.deliveredMessages.settleQuestion(pending.questionId);
-      writeMessageIfOpen(pending.socket, { type: "delivered", messageId, ...attempt });
+      // The replier hears `delivered` only once the answered question is durable, as any other delivery.
+      afterDurable(
+        this.deliveredMessages,
+        () => writeMessageIfOpen(pending.socket, { type: "delivered", messageId, ...attempt }),
+        () =>
+          writeMessageIfOpen(pending.socket, {
+            type: "delivery_failed",
+            messageId,
+            ...attempt,
+            reason: DELIVERY_NOT_CONFIRMED_REASON,
+          }),
+      );
       return;
     }
     const ownerStillHolds = this.restoringRecipients.releasedOwner(pending.childName) === pending.ownerSessionId;

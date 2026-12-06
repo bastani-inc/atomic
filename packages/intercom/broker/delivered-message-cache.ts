@@ -115,6 +115,20 @@ export const DELIVERY_NOT_RECORDED_REASON =
 export const DELIVERY_NOT_CONFIRMED_REASON =
 	"Intercom could not save the record that this message reached its recipient, so it may or may not have arrived; check with the recipient before you send it again";
 
+/**
+ * Runs `then` once every write `cache` holds is durable, at once when none waits for its commit; `failed` when the
+ * commit failed. An answer decided on the cache's records (`delivered`, an answered question) goes out through this.
+ */
+export function afterDurable(
+	cache: Pick<DeliveredMessageCache, "durable">,
+	then: () => void,
+	failed: () => void,
+): void {
+	const durable = typeof cache.durable === "function" ? cache.durable() : undefined;
+	if (durable === undefined) then();
+	else durable.then(then, failed);
+}
+
 /** Authority-key path derived without introducing another user setting. */
 export function getDeliveredMessageAuthorityKeyPath(storagePath: string): string {
 	return storagePath.endsWith(".sqlite") ? `${storagePath.slice(0, -".sqlite".length)}.key` : `${storagePath}.key`;

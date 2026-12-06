@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, test } from "vitest";
 import {
+	afterDurable,
 	DELIVERED_MESSAGE_MAX_ENTRIES,
 	DeliveredMessageCache,
 	FORGET_BUSY_TIMEOUT_MS,
@@ -101,6 +102,43 @@ test("the writes of one turn become durable together, once their commit runs, an
 			outside.prepare("SELECT state FROM delivered_messages WHERE message_id = 'one'").get()?.state,
 			"accepted",
 		);
+		outside.close();
+		cache.close();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("an answered question is durable only once its commit runs, and an answer sent after the records are durable waits for it", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "intercom-delivered-answered-"));
+	const path = join(dir, "delivered.sqlite");
+	try {
+		const cache = new DeliveredMessageCache(undefined, undefined, path);
+		const route = { targetSessionId: "recipient", senderGroupIdentity: "group:default" };
+		assert.equal(cache.reserveQuestion("question", "signature-question", route), "recorded");
+		assert.equal(cache.accept("question", "signature-question"), "accepted");
+		await cache.durable();
+		const outside = new DatabaseSync(path);
+		const answered = () =>
+			Number(
+				outside.prepare("SELECT question_answered AS a FROM delivered_messages WHERE message_id = 'question'").get()
+					?.a,
+			);
+		cache.settleQuestion("question");
+		assert.equal(cache.isQuestionAnswered("question"), true, "the cache reads its own write");
+		assert.equal(answered(), 0, "the answered flag is not durable before the commit");
+		let acknowledged = false;
+		afterDurable(
+			cache,
+			() => {
+				acknowledged = true;
+			},
+			() => assert.fail("the commit failed"),
+		);
+		assert.equal(acknowledged, false, "the answer waits for the commit");
+		await cache.durable();
+		assert.equal(acknowledged, true);
+		assert.equal(answered(), 1);
 		outside.close();
 		cache.close();
 	} finally {
