@@ -29,7 +29,6 @@ A subcommand does one job and exits without starting a session. The following ta
 | [`atomic storage <command>`](#storage-commands) | Check and set up session storage; export and import sessions; free disk space |
 | [`atomic intercom <command>`](#intercom-commands) | Show, restart, or upgrade this machine's Intercom broker |
 | [`atomic blueprint cache-key`](#blueprint-commands) | Print cache keys and paths for a runner's cache action (actions/cache) |
-| [`atomic blueprint prebuild`](#blueprint-commands) | Prebuild a repository into an idle worktree for later resume |
 
 Run `atomic <command> --help` to print a subcommand's full syntax and options.
 
