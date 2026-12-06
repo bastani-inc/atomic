@@ -12,6 +12,7 @@ import { headersToRecord } from "../utils/headers.ts";
 import { getIdentityHeaders } from "../utils/identity.ts";
 import { ProviderRetryTransport, retryProviderRequest } from "../utils/provider-retry.ts";
 import { admitOpenAIRequests, getFetchAdmission } from "../utils/request-admission.js";
+import { requestBodyEncoding } from "../utils/request-body/encoding.ts";
 import { skipOpenAIProviderRetry } from "../utils/responses-errors/codes.ts";
 import { getProviderRetryAfterMs } from "../utils/retry-hints.ts";
 import { RetryDeadlineError } from "../utils/retry-sleep.ts";
@@ -122,7 +123,15 @@ export const stream: StreamFunction<"azure-openai-responses", AzureOpenAIRespons
 			if (nextParams !== undefined) {
 				params = nextParams as ResponseCreateParamsStreaming;
 			}
-			const requestOptions = { ...sdkTimerBackstop(options?.timeoutMs), signal: streamDeadline.signal, maxRetries: 0 };
+			// The JSON of the request as the SDK would encode it, reusing the conversation's previous request's JSON for
+			// each unchanged input item.
+			const body = options?.[requestBodyEncoding]?.encode(params, "input");
+			const requestOptions = {
+				...sdkTimerBackstop(options?.timeoutMs),
+				signal: streamDeadline.signal,
+				maxRetries: 0,
+				...(body === undefined ? {} : { body, headers: { "content-type": "application/json" } }),
+			};
 			const { data: openaiStream, response } = await retryProviderRequest(
 				() => client.responses.create(params, requestOptions).withResponse(),
 				{

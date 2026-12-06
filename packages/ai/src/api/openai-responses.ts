@@ -26,6 +26,7 @@ import { type ClientIdentity, getIdentityHeaders } from "../utils/identity.ts";
 import { getAtomicEnvValue } from "../utils/provider-env.ts";
 import { ProviderRetryTransport, retryProviderRequest } from "../utils/provider-retry.ts";
 import { admitOpenAIRequests, getFetchAdmission } from "../utils/request-admission.js";
+import { requestBodyEncoding } from "../utils/request-body/encoding.ts";
 import { skipOpenAIProviderRetry } from "../utils/responses-errors/codes.ts";
 import { getProviderRetryAfterMs, getRetryAfterMs } from "../utils/retry-hints.ts";
 import { RetryDeadlineError } from "../utils/retry-sleep.ts";
@@ -267,7 +268,14 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 			const requestOptions = { ...sdkTimerBackstop(options?.timeoutMs), signal: streamDeadline.signal, maxRetries: 0 };
 			const createRequest = (requestParams: ResponseCreateParamsStreaming) => {
 				streamAttempt.begin();
-				return client.responses.create(requestParams, requestOptions).withResponse();
+				// The JSON of the request as the SDK would encode it, reusing the conversation's previous request's JSON
+				// for each unchanged input item.
+				const body = options?.[requestBodyEncoding]?.encode(requestParams, "input");
+				const sent =
+					body === undefined
+						? requestOptions
+						: { ...requestOptions, body, headers: { "content-type": "application/json" } };
+				return client.responses.create(requestParams, sent).withResponse();
 			};
 			const sendRequest = (requestParams: ResponseCreateParamsStreaming) =>
 				retryProviderRequest(

@@ -56,6 +56,7 @@ import {
 import { getAtomicEnvValue, getProviderEnvValue } from "../utils/provider-env.ts";
 import { ProviderRetryTransport, retryProviderRequest } from "../utils/provider-retry.ts";
 import { getFetchAdmission } from "../utils/request-admission.js";
+import { requestBodyEncoding } from "../utils/request-body/encoding.ts";
 import { getProviderRetryAfterMs } from "../utils/retry-hints.ts";
 import { RetryDeadlineError } from "../utils/retry-sleep.ts";
 import { sdkTimerBackstop } from "../utils/sdk-timeout.js";
@@ -1046,6 +1047,12 @@ async function* iterateAnthropicEvents(
 	}
 }
 
+/**
+ * Fields the SDK's `beta.messages.create()` sends as headers or moves elsewhere in the body before it encodes the
+ * body, so a request that has one is left to the SDK to encode.
+ */
+const SDK_MOVED_FIELDS = ["betas", "user_profile_id", "workspace_id", "output_format"] as const;
+
 export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 	model: Model<"anthropic-messages">,
 	context: TranscriptContext,
@@ -1144,15 +1151,23 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 			}
 			const requestOptions = { ...sdkTimerBackstop(options?.timeoutMs), signal: streamDeadline.signal, maxRetries: 0 };
 			let serializedBody: Middleware | undefined;
-			const send = (body: ThreadedParams) =>
-				retryProviderRequest(
+			const send = (body: ThreadedParams) => {
+				const wire = { ...body, stream: true as const };
+				// The JSON of the request as the SDK would encode it, reusing the conversation's previous request's JSON
+				// for each unchanged message. The SDK moves some fields out of the body itself, so it encodes those.
+				const encoded = SDK_MOVED_FIELDS.some((field) => Object.hasOwn(wire, field))
+					? undefined
+					: options?.[requestBodyEncoding]?.encode(wire, "messages");
+				const sent =
+					encoded === undefined
+						? requestOptions
+						: { ...requestOptions, body: encoded, headers: { "content-type": "application/json" } };
+				return retryProviderRequest(
 					() => {
 						streamAttempt.begin();
-						const transport = serializedBody
-							? { ...requestOptions, middleware: [serializedBody] }
-							: requestOptions;
+						const transport = serializedBody ? { ...sent, middleware: [serializedBody] } : sent;
 						serializedBody = undefined;
-						return client.beta.messages.create({ ...body, stream: true }, transport).asResponse();
+						return client.beta.messages.create(wire, transport).asResponse();
 					},
 					{
 						maxRetries: options?.maxRetries,
@@ -1162,6 +1177,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					},
 					retryTransport,
 				);
+			};
 			let disablePreferredStrictTools = strictToolLimitsExceeded(options?.sessionId, context.messages);
 			let response: Response;
 			let params: MessageCreateParamsStreaming;
