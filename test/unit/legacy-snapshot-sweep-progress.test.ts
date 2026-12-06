@@ -198,6 +198,25 @@ describe("background removal of snapshot data from older versions", () => {
 		}
 	});
 
+	test("a transaction whose old entries exactly fill its share still reads the rest of its page", async () => {
+		const db = await openLegacyStore();
+		try {
+			const nowMs = Date.now();
+			await insertLegacySession(db, "full", new Date(nowMs - 2 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString(), {
+				lastSeq: 10,
+			});
+			for (let seq = 1; seq <= 7; seq += 1) await insertLegacySnapshotEntry(db, "full", seq, [blobHash(seq)]);
+			for (let seq = 8; seq <= 10; seq += 1) await insertMessageEntry(db, "full", seq);
+			await look(db, nowMs);
+			const result = await sweep(db, { nowMs, maxScanPages: 1, maxEntriesPerTransaction: 7 });
+			assert.equal(result.tombstonedEntries, 7);
+			assert.equal(result.scannedRows, 10, "the three entries after the old ones are read in the same page");
+			assert.equal(await countLegacyEntries(db), 0);
+		} finally {
+			await db.close();
+		}
+	});
+
 	test("a walk that read only new rows never allows blob removal, and is followed by a whole walk while old data remains", async () => {
 		const db = await openLegacyStore();
 		try {
