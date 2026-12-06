@@ -1692,6 +1692,10 @@ export async function initSnapshotWorktreeInternal(
 					// so that image's markers go back: its chain marker without its listing (the listing it named may be gone),
 					// and the pending marker a later save may still adopt.
 					if ((await lstat(stagedImagePath).catch(() => undefined))?.isFile() === true) {
+						// The pending marker goes back first, so replacing the chain marker keeps the listing it names.
+						if (previousPending !== undefined) {
+							await writePendingSaveMarker(stateDir, previousPending).catch(() => {});
+						}
 						if (previousChain !== undefined) {
 							const {
 								worktreeListingDigest: _digest,
@@ -1702,9 +1706,6 @@ export async function initSnapshotWorktreeInternal(
 							await writeChainMarker(stateDir, withoutListing).catch(() => {});
 						} else {
 							await unlink(chainMarkerPath(stateDir)).catch(() => {});
-						}
-						if (previousPending !== undefined) {
-							await writePendingSaveMarker(stateDir, previousPending).catch(() => {});
 						}
 					}
 					throw error;
