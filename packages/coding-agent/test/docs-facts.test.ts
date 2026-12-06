@@ -235,25 +235,49 @@ describe("docs facts check", () => {
 			]);
 		});
 
-		it("checks the flags in the first column of an Option or Flag table, not of other tables", () => {
-			const doc: DocFile = {
+		it("checks the flags of Option and Flag tables in the CLI reference and of tables introduced as atomic's", () => {
+			const toolFacts = facts({ cliFlags: new Set(["--json", "--no-tools"]) });
+			const reference: DocFile = {
 				path: `${DOCS}/reference/cli.md`,
 				text: [
+					"## Tool options",
+					"",
 					"| Option | Description |",
 					"| --- | --- |",
 					"| `--json`, `-j` | JSON output |",
 					"| `--no-toolz`, `-nt` | Disable every tool |",
 					"| `--old-flag` | Removed in 0.11 |",
+				].join("\n"),
+			};
+			const guide: DocFile = {
+				path: `${DOCS}/guides/health.md`,
+				text: [
+					"Run `atomic storage export` with these options:",
+					"",
+					"| Option | Effect |",
+					"| --- | --- |",
+					"| `--jsonn` | Typo |",
+					"",
+					"Use `curl` to request a health check:",
+					"",
+					"| Option | Effect |",
+					"| --- | --- |",
+					"| `--retry-all-errors` | Retry on any error |",
 					"",
 					"| Option or variable | Description |",
 					"| --- | --- |",
 					"| `--ref <ref>` | An installer flag |",
 				].join("\n"),
 			};
-			const toolFacts = facts({ cliFlags: new Set(["--json", "--no-tools"]) });
-			assert.deepEqual(only(checkDocs(toolFacts, [doc]), "flag"), [
-				"4: `--no-toolz` is not parsed by any atomic command. Did you mean `--no-tools`?",
-			]);
+			assert.deepEqual(
+				checkDocs(toolFacts, [reference, guide])
+					.filter((finding) => finding.check === "flag")
+					.map((finding) => `${finding.file}:${finding.line}: ${finding.message}`),
+				[
+					`${DOCS}/reference/cli.md:6: \`--no-toolz\` is not parsed by any atomic command. Did you mean \`--no-tools\`?`,
+					`${DOCS}/guides/health.md:5: \`--jsonn\` is not parsed by any atomic command. Did you mean \`--json\`?`,
+				],
+			);
 		});
 
 		it("checks a flag on the continuation line of a shell command", () => {

@@ -210,7 +210,7 @@ Session IDs are URL-encoded (`encodeURIComponent(id)`) in filenames so IDs conta
 
 ### Export
 
-By default, export writes every session across all projects, including hidden subagent sessions so subagent history travels with its parent.
+By default, `atomic storage export` writes every session across all projects, including hidden subagent sessions so subagent history travels with its parent.
 
 | Option | Effect |
 | --- | --- |

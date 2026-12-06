@@ -6,7 +6,8 @@
  * source reads appears in the docs. It reads files as text and needs no build or network.
  *
  * Commands are read from shell code blocks and inline code that start with `atomic` (after any `NAME=value`
- * assignments), up to a pipe or command list; flags also from the first column of tables headed "Option" or "Flag". Not checked: commands run through another program (`npx`, `bunx`,
+ * assignments), up to a pipe or command list; flags also from the first column of tables headed "Option" or "Flag"
+ * on the CLI reference, or introduced by a sentence that names an `atomic` command. Not checked: commands run through another program (`npx`, `bunx`,
  * `xargs`), inside `$(…)`, or built from shell variables; flag values; the meaning of prose around them; and, on the
  * docs site, `npm run` without `--workspace`, which is the reader's own project. Variables read only by tests,
  * including Rust code that only test builds compile (items and module files under a `cfg` that needs `test`), don't
@@ -579,11 +580,16 @@ function checkCommands(context: Context, doc: DocFile, line: Line): void {
 	}
 }
 
-/** Flags in the first column of a table headed "Option" or "Flag", as in the CLI reference, are `atomic` flags. */
+/**
+ * The first column of a table headed "Option" or "Flag" lists `atomic` flags on the CLI reference, and elsewhere when
+ * the sentence before the table names an `atomic` command; a table of another program's options is left alone.
+ */
 function checkFlagTables(context: Context, doc: DocFile, lines: readonly Line[]): void {
 	const { facts, exempt } = context;
+	const cliReference = doc.path === `${DOCS_DIR}/reference/cli.md`;
 	for (const table of tablesOf(lines)) {
 		if (!/^(?:options?|flags?)$/i.test(table.header[0] ?? "")) continue;
+		if (!cliReference && !codeSpans(table.intro).some((span) => /^atomic(?:\s|$)/.test(span))) continue;
 		for (const row of table.rows) {
 			if (REMOVAL_WORDS.test(row.cells.join(" "))) continue;
 			for (const span of codeSpans(row.cells[0] ?? "")) {

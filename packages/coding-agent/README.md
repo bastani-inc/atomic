@@ -578,7 +578,7 @@ Run `atomic <command> --help` for full subcommand options, or see [CLI reference
 
 ### Modes
 
-The following flags select the execution mode:
+The following `atomic` flags select the execution mode:
 
 | Flag | Description |
 | --- | --- |
@@ -590,7 +590,7 @@ The following flags select the execution mode:
 
 ### Model options
 
-The following flags control model selection, thinking level, and fallbacks:
+The following `atomic` flags control model selection, thinking level, and fallbacks:
 
 | Option | Description |
 | --- | --- |
@@ -605,7 +605,7 @@ The following flags control model selection, thinking level, and fallbacks:
 
 ### Session and storage options
 
-The following flags select, import, fork, or configure session storage:
+The following `atomic` flags select, import, fork, or configure session storage:
 
 | Option | Description |
 | --- | --- |
@@ -625,7 +625,7 @@ The following flags select, import, fork, or configure session storage:
 
 ### Tool options
 
-The following flags filter active tools for a run:
+The following `atomic` flags filter active tools for a run:
 
 | Option | Description |
 | --- | --- |
@@ -638,7 +638,7 @@ Default built-in tools: `read`, `bash`, `kill`, `edit`, `write`, `find`, `search
 
 ### Project trust options
 
-The following flags override project trust for a single run:
+The following `atomic` flags override project trust for a single run:
 
 | Option | Description |
 | --- | --- |
@@ -649,7 +649,7 @@ Project trust gates `.atomic`/`.pi` resources, project settings, project context
 
 ### Resource options
 
-The following flags load or disable extensions, skills, templates, themes, and context files:
+The following `atomic` flags load or disable extensions, skills, templates, themes, and context files:
 
 | Option | Description |
 | --- | --- |
@@ -669,7 +669,7 @@ Combine `--no-*` with explicit flags to override `settings.json` (for example, `
 
 ### Other options
 
-The following flags control system prompts, network access, diagnostics, and output:
+The following `atomic` flags control system prompts, network access, diagnostics, and output:
 
 | Option | Description |
 | --- | --- |
