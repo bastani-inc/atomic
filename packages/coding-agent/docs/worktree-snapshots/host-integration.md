@@ -1,7 +1,7 @@
 ---
 title: "Host integration for worktree snapshots"
 sidebarTitle: "Host integration"
-description: "The atomic snapshots host commands, the host SDK functions, your own mount controller, and what a host keeps between sleep and wake."
+description: "The atomic snapshots host commands, the host SDK functions, what a host keeps between sleep and wake, and how to bring your own mount controller."
 ---
 
 Use this page if you write a program that runs worktrees for other people, such as a pool host: it builds bases, wakes worktrees on any machine, and saves them after each turn, usually through its own privileged mount helper. To save and restore your own worktrees, use the commands in the [CLI reference](/reference/cli#snapshots-commands) instead. The mount helper's requests are in the [Worktree snapshots reference](/worktree-snapshots/reference#mount-controller-and-mount-helper-protocol).
@@ -306,6 +306,38 @@ Replace the following:
 
 The CLI runs the same steps with the [host commands](#host-commands): `atomic snapshots host checkpoint`, `publish`, `release`, and `fetch`, then `host init`, `host save`, and `host restore`.
 
+## What a host keeps between sleep and wake
+
+A host that stops a machine between turns can wake its worktree on another machine from storage, without anything the first machine kept locally. The new machine must run the same operating system and image format as the base (otherwise `restore` refuses with `os-mismatch`), be able to read the storage with its credentials, and have the encryption key when client-side encryption is on. With a mount helper, the host also passes the signed record the helper checks before it attaches (`--expect`). Keep the following:
+
+| Keep | Why |
+| --- | --- |
+| Snapshot storage (`snapshots.storage`) | It holds each chain's head, its generations, and their changed chunks. |
+| Base storage (`snapshots.baseStorage`, when it is separate) | It holds the bases that every generation applies on top of. |
+| Each worktree's chain ID and the head generation your host last saw | A wake passes them as `--chain` and `--head-must-be`. |
+
+You can drop the following; a wake rebuilds them:
+
+| Drop | What a wake does instead |
+| --- | --- |
+| `snapshots.imageDir` (worktree images and their state folders) | `restore` builds the image again from storage. Edits made since the last save are lost. |
+| `snapshots.baseCacheDir` | `restore` fetches the base again from base storage and checks it before use. |
+| `snapshots.cacheDir` | `restore` reads the snapshot objects from storage again. |
+| The mount helper's images and slots folders | `restore` writes a new image into the helper's images folder, and the helper attaches it in the slot. |
+
+Wake with `atomic snapshots host restore --chain CHAIN_ID --into DIR --head-must-be GENERATION --json`, where `DIR` is the worktree folder (with a mount helper, `HELPER_SLOT_DIR/SLOT.root`) and `GENERATION` is the head generation your host last saw (`0` when the chain was never saved). What `restore` does depends on the stored head:
+
+| Stored head | Without `--head-must-be` | With `--head-must-be 0` | With `--head-must-be GENERATION` (`1` or more) |
+| --- | --- | --- | --- |
+| No head | Refuses with `no-chain`: the chain named with `--chain` or `--into` has nothing to restore. | Prints `no snapshots found for chain CHAIN_ID` (`"status": "none"` with `--json`) and exits `0`. | Refuses with `chain-conflict` and `conflict: "head-missing"`. |
+| A head at generation `GENERATION` | Restores it. | Refuses with `chain-conflict` and `conflict: "head-advanced"`. | Restores it. |
+| A head at any other generation | Restores that head. | Refuses with `chain-conflict` and `conflict: "head-advanced"`. | Refuses with `chain-conflict` and `conflict: "head-advanced"`. |
+
+A refusal happens before `restore` mounts or writes anything, and exits `1`. A `chain-conflict` refusal carries `expectedGeneration` (the `--head-must-be` value) and, when the chain has a head, `headGeneration` (that head's generation). The messages are:
+
+- **No head:** ``Chain "CHAIN_ID" has no head, but this restore expected generation GENERATION (--head-must-be GENERATION); nothing was mounted or changed. Run `atomic snapshots list --chain CHAIN_ID` to see the chain.``
+- **Another head:** the message starts `Chain "CHAIN_ID" head is at generation HEAD_GENERATION, but this restore expected generation GENERATION`, or `expected no head` with `--head-must-be 0`.
+
 ## Bring your own mount controller
 
 Pass a `SnapshotMountController` as `snapshots.mountController` when your host attaches worktree images itself, from the same process as Atomic, instead of running a mount helper. Atomic then calls your controller instead of its built-in one (Linux `mount`, Windows `diskpart`, macOS `hdiutil`) and ignores `snapshots.mountHelper`.
@@ -343,35 +375,3 @@ if (!report.saved) console.error(report.error.code);
 Replace `/usr/local/sbin/pool-disk` with your host's privileged tool that attaches an image file and mounts it at a folder (`attach`), and unmounts and detaches it (`detach`), refusing while programs still use the folder unless it gets `--force`.
 
 With only `mount`, `unmount` and `isMounted`, a save detaches the worktree while it reads the image, and turn-end saves stay off. To save after every turn, also implement `checkpoint` and `release`: `checkpoint` pauses writes, copies the image to a read-only copy, resumes writes, and returns the copy, so a save never detaches or pauses the worktree while it diffs and uploads. Every member and what Atomic passes it are in [In-process `SnapshotMountController`](/worktree-snapshots/reference#in-process-snapshotmountcontroller).
-
-## What a host keeps between sleep and wake
-
-A host that stops a machine between turns can wake its worktree on another machine from storage, without anything the first machine kept locally. The new machine must run the same operating system and image format as the base (otherwise `restore` refuses with `os-mismatch`), be able to read the storage with its credentials, and have the encryption key when client-side encryption is on. With a mount helper, the host also passes the signed record the helper checks before it attaches (`--expect`). Keep the following:
-
-| Keep | Why |
-| --- | --- |
-| Snapshot storage (`snapshots.storage`) | It holds each chain's head, its generations, and their changed chunks. |
-| Base storage (`snapshots.baseStorage`, when it is separate) | It holds the bases that every generation applies on top of. |
-| Each worktree's chain ID and the head generation your host last saw | A wake passes them as `--chain` and `--head-must-be`. |
-
-You can drop the following; a wake rebuilds them:
-
-| Drop | What a wake does instead |
-| --- | --- |
-| `snapshots.imageDir` (worktree images and their state folders) | `restore` builds the image again from storage. Edits made since the last save are lost. |
-| `snapshots.baseCacheDir` | `restore` fetches the base again from base storage and checks it before use. |
-| `snapshots.cacheDir` | `restore` reads the snapshot objects from storage again. |
-| The mount helper's images and slots folders | `restore` writes a new image into the helper's images folder, and the helper attaches it in the slot. |
-
-Wake with `atomic snapshots host restore --chain CHAIN_ID --into DIR --head-must-be GENERATION --json`, where `DIR` is the worktree folder (with a mount helper, `HELPER_SLOT_DIR/SLOT.root`) and `GENERATION` is the head generation your host last saw (`0` when the chain was never saved). What `restore` does depends on the stored head:
-
-| Stored head | Without `--head-must-be` | With `--head-must-be 0` | With `--head-must-be GENERATION` (`1` or more) |
-| --- | --- | --- | --- |
-| No head | Refuses with `no-chain`: the chain named with `--chain` or `--into` has nothing to restore. | Prints `no snapshots found for chain CHAIN_ID` (`"status": "none"` with `--json`) and exits `0`. | Refuses with `chain-conflict` and `conflict: "head-missing"`. |
-| A head at generation `GENERATION` | Restores it. | Refuses with `chain-conflict` and `conflict: "head-advanced"`. | Restores it. |
-| A head at any other generation | Restores that head. | Refuses with `chain-conflict` and `conflict: "head-advanced"`. | Refuses with `chain-conflict` and `conflict: "head-advanced"`. |
-
-A refusal happens before `restore` mounts or writes anything, and exits `1`. A `chain-conflict` refusal carries `expectedGeneration` (the `--head-must-be` value) and, when the chain has a head, `headGeneration` (that head's generation). The messages are:
-
-- **No head:** ``Chain "CHAIN_ID" has no head, but this restore expected generation GENERATION (--head-must-be GENERATION); nothing was mounted or changed. Run `atomic snapshots list --chain CHAIN_ID` to see the chain.``
-- **Another head:** the message starts `Chain "CHAIN_ID" head is at generation HEAD_GENERATION, but this restore expected generation GENERATION`, or `expected no head` with `--head-must-be 0`.
