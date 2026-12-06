@@ -525,11 +525,7 @@ export async function subagentStatusChildren(ctx: ExtensionContext, id?: string)
 	const live = liveResumeAdmissions(ctx, owner);
 	const all = new Map<string, OwnedChild | AdmittedSubagentChild>([...records, ...live]);
 	const ranAs = id === undefined ? [] : savedChildrenOfTask(records, live, id.trim());
-	if (ranAs.length > 1)
-		return {
-			reason: `${ranAs.length} children ran as task ${id?.trim()}; target one by its child id: ${ranAs.join(", ")}.`,
-			ambiguous: true,
-		};
+	if (ranAs.length > 1) return { reason: ranAsManyChildren(id?.trim() ?? "", ranAs), ambiguous: true };
 	const found = id === undefined ? undefined : resolveRecord(all, id, live);
 	if (id !== undefined && typeof found !== "object")
 		return typeof found === "string"
@@ -580,20 +576,6 @@ export async function subagentStatusChildren(ctx: ExtensionContext, id?: string)
 			...(resumable ? { resumeCall: { action: "resume", id: record.childId } } : {}),
 		};
 	});
-}
-
-/**
- * The children whose saved records name `taskId` as their latest task, when no child runs as it now and it is not a
- * child id: task numbers start again in each process, so more than one child of a session can have run as one.
- */
-function savedChildrenOfTask(
-	records: ReadonlyMap<string, OwnedChild>,
-	live: ReadonlyMap<string, AdmittedSubagentChild>,
-	taskId: string,
-): string[] {
-	if (records.has(taskId) || live.has(taskId)) return [];
-	for (const child of live.values()) if (child.taskId === taskId) return [];
-	return [...records.values()].filter((record) => record.taskId === taskId).map((record) => record.childId);
 }
 
 /** Run ids of the children this session launched: the only runs its `status` shows and its run control reaches. */
