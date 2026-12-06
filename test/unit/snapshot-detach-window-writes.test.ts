@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import {
 	chmodSync,
 	existsSync,
-	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -11,8 +10,6 @@ import {
 	renameSync,
 	rmSync,
 	statSync,
-	symlinkSync,
-	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,6 +19,7 @@ import {
 	createDefaultMountController,
 	prepareMountFolder,
 	withQuiescedImage,
+	writtenWhileDetachedNotice,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import { initSnapshotWorktree, saveSnapshotInternal } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import type {
@@ -145,6 +143,26 @@ function writeAsRoot(folder: string, name: string, text: string): void {
 const posix = process.platform !== "win32";
 const asRoot = typeof process.getuid === "function" && process.getuid() === 0;
 
+/** The new folder next to the worktree that keeps what a save took out, checked to be only this user's. */
+function sideFolderOf(w: { readonly root: string }, folder: string | undefined): string {
+	assert.ok(folder, "the save names the folder it kept the entries in");
+	assert.ok(folder.startsWith(join(w.root, ".wt.written-while-detached-")), folder);
+	const top = join(w.root, folder.slice(w.root.length + 1).split("/")[0]!);
+	assert.equal(statSync(top).mode & 0o777, 0o700, "only this user can open the folder");
+	return folder;
+}
+
+/** A folder the owner can't move to another folder (it can't be written), holding a file nobody can read, or one they can. */
+function writeUnmovable(folder: string, name: string, options: { readonly readable?: boolean } = {}): void {
+	const mode = statSync(folder).mode & 0o777;
+	chmodSync(folder, 0o700);
+	mkdirSync(join(folder, name));
+	writeFileSync(join(folder, name, "key"), "secret");
+	if (!options.readable) chmodSync(join(folder, name, "key"), 0o000);
+	chmodSync(join(folder, name), 0o500);
+	chmodSync(folder, mode);
+}
+
 describe("files written into a worktree's folder while a save has its image detached", () => {
 	test.runIf(posix && !asRoot)(
 		"a worktree folder Atomic's own controller mounts at refuses new files while nothing is mounted there",
@@ -164,7 +182,7 @@ describe("files written into a worktree's folder while a save has its image deta
 	);
 
 	test.runIf(posix)(
-		"what was written anyway ends up in the worktree once it is mounted again, not under the mount",
+		"what was written anyway is kept in a new folder next to the worktree, and the worktree stays as it was",
 		async () => {
 			const w = worktree();
 			mkdirSync(join(w.image, "src"));
@@ -175,124 +193,78 @@ describe("files written into a worktree's folder while a save has its image deta
 				writeAsRoot(w.mountPoint, "new.txt", "written while detached");
 			});
 
-			assert.equal(readFileSync(join(w.mountPoint, "new.txt"), "utf8"), "written while detached");
+			const folder = sideFolderOf(w, outcome.writtenWhileDetached?.keptIn?.folder);
+			assert.deepEqual(outcome.writtenWhileDetached, { keptIn: { folder, entries: ["new.txt"] } });
+			assert.equal(readFileSync(join(folder, "new.txt"), "utf8"), "written while detached");
+			assert.deepEqual(readdirSync(w.mountPoint), ["src"], "nothing is put into the worktree");
 			assert.equal(readFileSync(join(w.mountPoint, "src", "kept.ts"), "utf8"), "old");
 			assert.deepEqual(w.hidden(), [], "nothing under the mount");
-			assert.deepEqual(outcome.writtenWhileDetached, { moved: 1 });
-			assert.deepEqual(
-				readdirSync(w.root).filter((name) => name.includes("written-while-detached")),
-				[],
-				"nothing left next to the worktree",
+			assert.equal(
+				writtenWhileDetachedNotice(outcome.writtenWhileDetached!, "linux"),
+				"Files were written into the worktree's folder while the save had the worktree detached, where mounting it again would have hidden them. " +
+					`They are kept in "${folder}", not in the worktree, so saves don't include them: new.txt. ` +
+					`Look at them with \`ls -la ${folder}\`, and move what you want to keep into the worktree.`,
 			);
 		},
 	);
 
 	test.runIf(posix)(
-		"a file where the worktree has a folder, or one older than the worktree's, stays next to it and is reported",
+		"entries named like the worktree's own, and files the save can't read, are kept beside it too",
 		async () => {
 			const w = worktree();
 			mkdirSync(join(w.image, "build"));
-			writeFileSync(join(w.image, "notes.md"), "newer in the worktree");
+			writeFileSync(join(w.image, "notes.md"), "the worktree's own");
 			await w.mount();
 
 			const outcome = await saveDetaching(w, () => {
 				writeAsRoot(w.mountPoint, "build", "a file where the worktree has a folder");
-				writeAsRoot(w.mountPoint, "notes.md", "older");
-				utimesSync(join(w.mountPoint, "notes.md"), new Date(0), new Date(0));
-				writeAsRoot(w.mountPoint, "fresh.txt", "new");
+				writeAsRoot(w.mountPoint, "notes.md", "newer, written while detached");
+				writeAsRoot(w.mountPoint, "secret.key", "unreadable");
+				chmodSync(join(w.mountPoint, "secret.key"), 0o000);
 			});
 
-			assert.equal(outcome.writtenWhileDetached?.moved, 1);
-			const keptIn = outcome.writtenWhileDetached?.keptIn;
-			assert.ok(keptIn, "reported");
-			assert.deepEqual([...keptIn.entries].sort(), ["build", "notes.md"]);
-			assert.equal(readFileSync(join(keptIn.folder, "build"), "utf8"), "a file where the worktree has a folder");
-			assert.equal(readFileSync(join(keptIn.folder, "notes.md"), "utf8"), "older");
+			const folder = sideFolderOf(w, outcome.writtenWhileDetached?.keptIn?.folder);
+			assert.deepEqual([...(outcome.writtenWhileDetached?.keptIn?.entries ?? [])].sort(), [
+				"build",
+				"notes.md",
+				"secret.key",
+			]);
+			assert.equal(readFileSync(join(folder, "notes.md"), "utf8"), "newer, written while detached");
 			assert.ok(statSync(join(w.mountPoint, "build")).isDirectory(), "the worktree's folder stays a folder");
-			assert.equal(readFileSync(join(w.mountPoint, "notes.md"), "utf8"), "newer in the worktree");
-			assert.equal(readFileSync(join(w.mountPoint, "fresh.txt"), "utf8"), "new");
-			assert.deepEqual(w.hidden(), [], "nothing under the mount");
-		},
-	);
-
-	test.runIf(posix)(
-		"files written into a folder the worktree has, or into a new folder, are merged into it",
-		async () => {
-			const w = worktree();
-			mkdirSync(join(w.image, "src"));
-			writeFileSync(join(w.image, "src", "old.ts"), "unchanged");
-			await w.mount();
-			const outcome = await saveDetaching(w, () => {
-				const mode = statSync(w.mountPoint).mode & 0o777;
-				chmodSync(w.mountPoint, 0o700);
-				mkdirSync(join(w.mountPoint, "src"));
-				writeFileSync(join(w.mountPoint, "src", "new.ts"), "export {}");
-				mkdirSync(join(w.mountPoint, "docs", "guide"), { recursive: true });
-				writeFileSync(join(w.mountPoint, "docs", "guide", "a.md"), "# A");
-				chmodSync(w.mountPoint, mode);
-			});
-			assert.equal(readFileSync(join(w.mountPoint, "src", "new.ts"), "utf8"), "export {}");
-			assert.equal(readFileSync(join(w.mountPoint, "src", "old.ts"), "utf8"), "unchanged");
-			assert.equal(readFileSync(join(w.mountPoint, "docs", "guide", "a.md"), "utf8"), "# A");
-			assert.equal(outcome.writtenWhileDetached?.keptIn, undefined);
+			assert.equal(readFileSync(join(w.mountPoint, "notes.md"), "utf8"), "the worktree's own");
+			assert.equal(outcome.writtenWhileDetached?.leftUnderMount, undefined);
 			assert.deepEqual(w.hidden(), []);
-		},
-	);
-
-	test.runIf(posix)(
-		"a newer file replaces a link in the worktree instead of writing where the link points",
-		async () => {
-			const w = worktree();
-			const outside = join(w.root, "outside.txt");
-			writeFileSync(outside, "not the worktree's");
-			symlinkSync(outside, join(w.image, "config.json"));
-			await w.mount();
-			await saveDetaching(w, () => writeAsRoot(w.mountPoint, "config.json", "{}"));
-			assert.ok(lstatSync(join(w.mountPoint, "config.json")).isFile());
-			assert.equal(readFileSync(join(w.mountPoint, "config.json"), "utf8"), "{}");
-			assert.equal(readFileSync(outside, "utf8"), "not the worktree's");
 		},
 	);
 
 	test.runIf(posix && !asRoot)(
-		"a file the save can't read stays next to the worktree and is reported; the save goes on",
+		"an entry the save can't take out is named as hidden under the worktree, with how to reach it",
 		async () => {
 			const w = worktree();
 			await w.mount();
 			const outcome = await saveDetaching(w, () => {
-				writeAsRoot(w.mountPoint, "secret.key", "root's");
-				chmodSync(join(w.mountPoint, "secret.key"), 0o000);
-				writeAsRoot(w.mountPoint, "readable.txt", "yes");
+				writeUnmovable(w.mountPoint, "locked");
+				writeUnmovable(w.mountPoint, "copied", { readable: true });
+				writeAsRoot(w.mountPoint, "plain.txt", "movable");
 			});
-			assert.equal(outcome.liveStillMounted, true);
-			assert.equal(readFileSync(join(w.mountPoint, "readable.txt"), "utf8"), "yes");
-			assert.deepEqual(outcome.writtenWhileDetached?.keptIn?.entries, ["secret.key"]);
-			assert.ok(existsSync(join(outcome.writtenWhileDetached.keptIn.folder, "secret.key")));
-			assert.deepEqual(w.hidden(), []);
-		},
-	);
 
-	test.runIf(posix)(
-		"a save that fails after the detach still moves what was written meanwhile in, and says so",
-		async () => {
-			const w = worktree();
-			await w.mount();
-			await assert.rejects(
-				withQuiescedImage(
-					w.controller,
-					w.context,
-					{ releaseMount: false, keepMountedAfterSave: true },
-					async () => {
-						writeAsRoot(w.mountPoint, "late.txt", "written while detached");
-						throw new Error("upload failed");
-					},
+			assert.deepEqual(outcome.writtenWhileDetached?.leftUnderMount, {
+				folder: w.mountPoint,
+				entries: ["copied", "locked"],
+			});
+			assert.deepEqual(w.hidden().sort(), ["copied", "locked"], "they are under the mount, as the report says");
+			const folder = sideFolderOf(w, outcome.writtenWhileDetached?.keptIn?.folder);
+			assert.equal(readFileSync(join(folder, "plain.txt"), "utf8"), "movable");
+			assert.equal(readFileSync(join(folder, "copied", "key"), "utf8"), "secret", "a copy of what it could read");
+			const notice = writtenWhileDetachedNotice(outcome.writtenWhileDetached!, "linux");
+			assert.ok(
+				notice.endsWith(
+					`These couldn't be taken out and are hidden under the worktree at "${w.mountPoint}": copied, locked. ` +
+						`To reach them, leave the worktree, unmount it (\`sudo umount ${w.mountPoint}\`), move them out of "${w.mountPoint}", ` +
+						`then mount it again with \`cd ${w.root} && atomic snapshots restore --into ${w.mountPoint}\`.`,
 				),
-				(error: Error) =>
-					error.message.startsWith("upload failed") &&
-					error.message.includes("1 entry was moved into the worktree once it was mounted again"),
+				notice,
 			);
-			assert.equal(readFileSync(join(w.mountPoint, "late.txt"), "utf8"), "written while detached");
-			assert.deepEqual(w.hidden(), []);
 		},
 	);
 
@@ -335,25 +307,52 @@ describe("files written into a worktree's folder while a save has its image deta
 		assert.deepEqual(readdirSync(root).sort(), ["worktree.img", "wt"]);
 	});
 
-	test.runIf(posix && !asRoot)(
-		"a newer file the save can't read leaves the worktree's own file in place and stays in the side folder",
+	test.runIf(posix)(
+		"a save that fails after the detach still keeps what was written meanwhile, and says so",
 		async () => {
 			const w = worktree();
-			writeFileSync(join(w.image, "notes.md"), "the worktree's own");
-			utimesSync(join(w.image, "notes.md"), new Date(0), new Date(0));
 			await w.mount();
-			const outcome = await saveDetaching(w, () => {
-				writeAsRoot(w.mountPoint, "notes.md", "newer, but unreadable");
-				chmodSync(join(w.mountPoint, "notes.md"), 0o000);
-			});
-			assert.equal(readFileSync(join(w.mountPoint, "notes.md"), "utf8"), "the worktree's own");
-			assert.deepEqual(readdirSync(w.mountPoint), ["notes.md"], "no half-copied file left in the worktree");
-			assert.deepEqual(outcome.writtenWhileDetached?.keptIn?.entries, ["notes.md"]);
+			await assert.rejects(
+				withQuiescedImage(
+					w.controller,
+					w.context,
+					{ releaseMount: false, keepMountedAfterSave: true },
+					async () => {
+						writeAsRoot(w.mountPoint, "late.txt", "written while detached");
+						throw new Error("upload failed");
+					},
+				),
+				(error: Error) =>
+					error.message.startsWith("upload failed") &&
+					/They are kept in ".*\.wt\.written-while-detached-[^"]*", not in the worktree, so saves don't include them: late\.txt\./u.test(
+						error.message,
+					),
+			);
+			assert.deepEqual(readdirSync(w.mountPoint), [], "nothing is put into the worktree");
 			assert.deepEqual(w.hidden(), []);
 		},
 	);
 
-	test("a release save that fails to publish after the detach moves what was written meanwhile in, and says so", async () => {
+	test.runIf(posix)(
+		"when mounting the worktree again fails, the failure says where what was written meanwhile is",
+		async () => {
+			const w = worktree({
+				beforeMount: (mount) => {
+					if (mount === 2) throw new Error("the volume is busy");
+				},
+			});
+			await w.mount();
+			await assert.rejects(
+				saveDetaching(w, () => writeAsRoot(w.mountPoint, "late.txt", "written while detached")),
+				(error: Error) =>
+					/mounting the worktree image .* again .* failed \(the volume is busy\. Files were written into the worktree's folder while the save had the worktree detached, .* They are kept in ".*\.wt\.written-while-detached-[^"]*", not in the worktree, so saves don't include them: late\.txt\./su.test(
+						error.message,
+					),
+			);
+		},
+	);
+
+	test("a release save that fails to publish after the detach keeps what was written meanwhile, and says so", async () => {
 		const sandbox = createSnapshotSandbox("atomic-detach-window-");
 		const controller = coveringMounts(createMockMount({ withoutCheckpoint: true }).controller);
 		const common = { snapshots: snapshotSettings(sandbox, controller), agentDir: sandbox.agentDir, env: {} };
@@ -376,13 +375,17 @@ describe("files written into a worktree's folder while a save has its image deta
 		assert.equal(failed.saved, false);
 		if (failed.saved) throw new Error("unreachable");
 		assert.match(failed.error.message, /^storage went away/u);
-		assert.match(failed.error.message, /1 entry was moved into the worktree once it was mounted again/u);
-		assert.equal(readFileSync(join(mountPoint, "late.txt"), "utf8"), "written while detached");
+		const kept = /They are kept in "([^"]*)", not in the worktree, so saves don't include them: late\.txt\./u.exec(
+			failed.error.message,
+		);
+		assert.ok(kept, failed.error.message);
+		assert.equal(readFileSync(join(kept[1]!, "late.txt"), "utf8"), "written while detached");
+		assert.equal(existsSync(join(mountPoint, "late.txt")), false, "nothing is put into the worktree");
 		assert.deepEqual(readdirSync(`${mountPoint}.under`), [], "nothing under the mount");
 	});
 
 	test.runIf(process.platform === "linux")(
-		"on Linux, a write that lands just before the image is mounted again is moved in too",
+		"on Linux, a write that lands just before the image is mounted again is kept too",
 		async () => {
 			const w = worktree({
 				beforeMount: (mount) => {
@@ -391,32 +394,49 @@ describe("files written into a worktree's folder while a save has its image deta
 			});
 			await w.mount();
 			const outcome = await saveDetaching(w, () => {});
-			assert.equal(readFileSync(join(w.mountPoint, "just-in-time.txt"), "utf8"), "written as the mount began");
+			const folder = sideFolderOf(w, outcome.writtenWhileDetached?.keptIn?.folder);
+			assert.deepEqual(outcome.writtenWhileDetached?.keptIn?.entries, ["just-in-time.txt"]);
+			assert.equal(readFileSync(join(folder, "just-in-time.txt"), "utf8"), "written as the mount began");
 			assert.deepEqual(w.hidden(), [], "nothing under the mount");
-			assert.deepEqual(outcome.writtenWhileDetached, { moved: 1 });
 		},
 	);
 
 	test.runIf(process.platform === "linux")(
-		"the same name written again on a later look is kept under its own folder, never over the first one",
+		"the same name written again on a later look is kept in its own subfolder, never over the first one",
 		async () => {
 			const w = worktree({
 				beforeMount: (mount) => {
-					if (mount !== 2) return;
-					writeAsRoot(w.mountPoint, "notes.md", "second, with an older time");
-					utimesSync(join(w.mountPoint, "notes.md"), new Date(0), new Date(0));
+					if (mount === 2) writeAsRoot(w.mountPoint, "notes.md", "second");
 				},
 			});
 			await w.mount();
 			const outcome = await saveDetaching(w, () => writeAsRoot(w.mountPoint, "notes.md", "first"));
 
-			assert.equal(readFileSync(join(w.mountPoint, "notes.md"), "utf8"), "first");
-			const keptIn = outcome.writtenWhileDetached?.keptIn;
-			assert.ok(keptIn, "the second copy is reported");
-			assert.deepEqual(keptIn.entries, ["2/notes.md"]);
-			assert.equal(readFileSync(join(keptIn.folder, "2", "notes.md"), "utf8"), "second, with an older time");
-			assert.equal(statSync(keptIn.folder).mode & 0o777, 0o700, "only this user can use the side folder");
+			const folder = sideFolderOf(w, outcome.writtenWhileDetached?.keptIn?.folder);
+			assert.deepEqual(outcome.writtenWhileDetached?.keptIn?.entries, ["1/notes.md", "2/notes.md"]);
+			assert.equal(readFileSync(join(folder, "1", "notes.md"), "utf8"), "first");
+			assert.equal(readFileSync(join(folder, "2", "notes.md"), "utf8"), "second");
+			assert.equal(existsSync(join(w.mountPoint, "notes.md")), false);
 			assert.deepEqual(w.hidden(), []);
+		},
+	);
+
+	test.runIf(process.platform === "linux" && !asRoot)(
+		"on Linux, an entry that lands just before the mount and can't be taken out is named, with how to reach it",
+		async () => {
+			const w = worktree({
+				beforeMount: (mount) => {
+					if (mount === 2) writeUnmovable(w.mountPoint, "locked");
+				},
+			});
+			await w.mount();
+			const outcome = await saveDetaching(w, () => {});
+			assert.deepEqual(outcome.writtenWhileDetached?.leftUnderMount, { folder: w.mountPoint, entries: ["locked"] });
+			assert.deepEqual(w.hidden(), ["locked"]);
+			assert.match(
+				writtenWhileDetachedNotice(outcome.writtenWhileDetached!, "linux"),
+				/hidden under the worktree at ".*": locked\. To reach them, leave the worktree, unmount it/u,
+			);
 		},
 	);
 

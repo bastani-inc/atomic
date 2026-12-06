@@ -463,14 +463,13 @@ describe("the save a session makes when its person ends it", () => {
 		);
 	});
 
-	test("a save that found files written into the worktree while it was detached says where the ones it couldn't move in are", async () => {
+	test("a save that found files written into the worktree while it was detached says where they are kept", async () => {
 		const { session: s } = await session();
 		store.outcomes = [
 			{
 				...saved(5),
 				writtenWhileDetached: {
-					moved: 2,
-					keptIn: { folder: "/work/.repo.written-while-detached-1", entries: ["build", "notes.md"] },
+					keptIn: { folder: "/work/.repo.written-while-detached-Ab12Cd/1", entries: ["build", "notes.md"] },
 				},
 			},
 		];
@@ -480,9 +479,12 @@ describe("the save a session makes when its person ends it", () => {
 		assert.equal(outcome?.report.saved, true);
 		assert.equal(
 			outcome?.notice,
-			"Files were written into the worktree's folder while the save had it detached. 2 entries were moved into the worktree once it was mounted again. " +
-				"These couldn't be moved in (the worktree has a folder or a newer file there, or Atomic couldn't read them) and are kept in " +
-				'"/work/.repo.written-while-detached-1": build, notes.md. Move them where they belong.',
+			"Files were written into the worktree's folder while the save had the worktree detached, where mounting it again would have hidden them. " +
+				'They are kept in "/work/.repo.written-while-detached-Ab12Cd/1", not in the worktree, so saves don\'t include them: build, notes.md. ' +
+				(process.platform === "win32"
+					? "Look at them with `Get-ChildItem -Force -LiteralPath /work/.repo.written-while-detached-Ab12Cd/1`, "
+					: "Look at them with `ls -la /work/.repo.written-while-detached-Ab12Cd/1`, ") +
+				"and move what you want to keep into the worktree.",
 		);
 	});
 
