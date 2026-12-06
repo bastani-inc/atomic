@@ -1,6 +1,6 @@
 import type { ModelsRefreshOptions, ModelsRefreshResult } from "@bastani/atomic-ai";
 import { sleepFor } from "@bastani/atomic-timers";
-import type { ModelRuntime } from "./model-runtime.ts";
+import type { ModelRuntime } from "./model-runtime.js";
 
 /** How many times a refresh runs while newer refreshes keep replacing its reads before it reports the last result. */
 export const SUPERSEDED_REFRESH_ATTEMPTS = 3;

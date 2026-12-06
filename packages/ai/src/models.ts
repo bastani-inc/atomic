@@ -811,8 +811,10 @@ class ModelsImpl implements MutableModels {
 
 	/**
 	 * The outcome a caller gets for a provider whose refresh a newer refresh or a provider change replaced before it
-	 * finished. A newer refresh that reads at least as much (the network when this one did, forced when this one was)
-	 * answers for it; otherwise the caller gets a `superseded` error, so it never sees success without a read list.
+	 * finished. A network read is answered by a newer network read (forced too when this one was): the caller already
+	 * waits for the network, so waiting for the newer read costs it nothing. Every other replaced read, a cache-only
+	 * one included, gets a `superseded` error at once, so the caller never sees success without a read list and a
+	 * cache-only caller never waits for someone else's network read.
 	 */
 	private async successorOutcome(
 		providerId: string,
@@ -823,7 +825,8 @@ class ModelsImpl implements MutableModels {
 		if (
 			!successor ||
 			successor.generation <= superseded.generation ||
-			(superseded.network && !successor.network) ||
+			!superseded.network ||
+			!successor.network ||
 			(superseded.force && !successor.force)
 		) {
 			return supersededRefreshError(providerId);

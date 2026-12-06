@@ -157,15 +157,15 @@ describe("a model list refresh that a newer one replaces", () => {
 		}
 	}
 
-	it("lets a cache-only refresh answer for an older cache-only one", async () => {
+	it("tells a replaced cache-only refresh at once, without waiting for the newer refresh", async () => {
 		const pause = new Pause("cached publish");
 		const { models } = fixture(pause);
 
 		const first = models.refresh({ providers: ["dynamic"], allowNetwork: false });
 		await pause.reached;
-		const newer = models.refresh({ providers: ["dynamic"], allowNetwork: false });
+		const newer = models.refresh({ providers: ["dynamic"] });
 
-		await expect(first).resolves.toEqual({ aborted: false, errors: new Map() });
+		expect(errorCode(await first)).toBe("superseded");
 		await expect(newer).resolves.toEqual({ aborted: false, errors: new Map() });
 		pause.release();
 	});
