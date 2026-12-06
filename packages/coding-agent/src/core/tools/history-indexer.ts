@@ -596,11 +596,7 @@ export class HistoryIndexing {
 				await pacer.spend(CATCH_UP_COST_PER_BACKLOG_PAGE);
 				await this.quiet(signal);
 			});
-			await indexSessions(
-				this.store,
-				backlog,
-				{ ...sessions, afterWrite: paced },
-			);
+			await indexSessions(this.store, backlog, { ...sessions, afterWrite: paced });
 		} catch (error) {
 			// A lost lease ends the pass; the next one starts with a new claim.
 			if (!lost.signal.aborted) throw error;
