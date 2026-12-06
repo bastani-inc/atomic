@@ -19,7 +19,7 @@ This page is a task guide for day-to-day workflows. For cloud storage setup, rol
 
 ## How disk-image snapshots work
 
-Disk-image worktree snapshots follow the block-diff model introduced by Cognition's open-source [blockdiff](https://github.com/CognitionAI/blockdiff) ([design post](https://cognition.com/blog/blockdiff)):
+Disk-image snapshots use the block-level diff format from Cognition's open-source [blockdiff](https://github.com/CognitionAI/blockdiff) ([design post](https://cognition.com/blog/blockdiff)), and follow the design that post describes:
 
 1. **One prepared base image per repository and OS:** Atomic builds one shared sparse disk image holding a checkout and installed dependencies, stores it once as a compact `.bdiff`, and caches a verified read-only copy on each machine running that OS.
 2. **Copy-on-write worktrees:** Initializing or restoring a worktree makes a copy-on-write copy of the cached base image so each worktree gets its own writable disk image without duplicating unchanged blocks.
