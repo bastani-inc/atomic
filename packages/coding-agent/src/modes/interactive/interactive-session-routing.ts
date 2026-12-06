@@ -1,6 +1,10 @@
 import { dirname } from "node:path";
 import type { Focusable } from "@bastani/atomic-tui";
-import { interruptedRestoreChoicesText, restoreFilesResultText } from "../../core/agent-session-snapshots.js";
+import {
+	interruptedRestoreChoicesText,
+	type RestoreFilesAfter,
+	restoreFilesResultText,
+} from "../../core/agent-session-snapshots.js";
 import type { FilesRestoreError } from "../../core/agent-session-tree.ts";
 import { isResumeFailure } from "../../core/resume/failure.ts";
 import { acquireLiveSessionClaim } from "../../core/session-claims.js";
@@ -62,7 +66,7 @@ export async function askToRestoreFiles(mode: InteractiveModeBase, entryId: stri
 export function showFilesRestoreOutcome(
 	mode: InteractiveModeBase,
 	result: { readonly filesRestored?: RestoreFilesReport; readonly filesRestoreError?: FilesRestoreError },
-	after: "move" | "fork" = "move",
+	after: RestoreFilesAfter = "move",
 ): void {
 	if (result.filesRestored !== undefined) {
 		const text = restoreFilesResultText(result.filesRestored, after);
@@ -265,7 +269,9 @@ InteractiveModeBase.prototype.showTreeSelector = async function (
 						return;
 					}
 					try {
-						showFilesRestoreOutcome(this, await this.session.navigateTree(entryId, { restoreFiles: true }));
+						showFilesRestoreOutcome(this, await this.session.navigateTree(entryId, { restoreFiles: true }), {
+							here: this.sessionManager.getCwd(),
+						});
 					} catch (error) {
 						this.showError(error instanceof Error ? error.message : String(error));
 					}

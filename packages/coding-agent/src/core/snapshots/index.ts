@@ -83,6 +83,7 @@ export {
 	PINNED_XFS_MKFS_ARGS,
 	platformImageFormat,
 	probeQuickImageCopy,
+	programsUsingWorktree,
 	type QuickImageCopyProbe,
 	type QuiescedImageOutcome,
 	type QuiescedImageTarget,
