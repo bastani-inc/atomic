@@ -1,6 +1,10 @@
 use super::*;
 
-const JOURNAL_BYTES: usize = 64 * 1024;
+/// The most the journal holds, in the size of its events' debug text: about 2,000 events of a few hundred bytes.
+/// Watchers drain at most every 50 ms (#7111), an engine busy with a swarm can be later still, and an owner that
+/// evicts many finished tasks at once writes an event for each: a watcher that falls behind the journal resets, and
+/// its host loses the activity reports a snapshot does not hold.
+pub(super) const JOURNAL_BYTES: usize = 1024 * 1024;
 #[napi(object)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cursor {

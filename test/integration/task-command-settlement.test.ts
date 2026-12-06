@@ -397,7 +397,7 @@ test.runIf(process.platform !== "win32").each(["completed", "cancelled"] as cons
 			value(
 				h.actor.reportTaskActivity(runner, {
 					reportId: "evict-terminal",
-					change: { kind: "action", tool: "noise", text: "x".repeat(128 * 1024) },
+					change: { kind: "action", tool: "noise", text: "x".repeat(2 * 1024 * 1024) },
 				}),
 			);
 			const reset = value(h.actor.drainOwnerTasks(h.journal.lease));
