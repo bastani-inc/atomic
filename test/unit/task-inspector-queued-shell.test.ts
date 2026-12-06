@@ -45,7 +45,8 @@ async function queuedShell() {
 	const launch = async (title: string) => {
 		const started = await supervisor.startCommandTask(
 			owner,
-			{ kind: "command", command: "read value", description: title, terminal: { kind: "pipe" } },
+			// Runs until the owner closes, whatever its input does, so the first holds the only slot throughout.
+			{ kind: "command", command: "sleep 120", description: title, terminal: { kind: "pipe" } },
 			crypto.randomUUID() as OperationId,
 		);
 		assert.ok(started.ok);
