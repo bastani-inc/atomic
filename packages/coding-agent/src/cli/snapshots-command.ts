@@ -544,7 +544,8 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 						`maxDiffBytes ${formatBytesHuman(shown.maxDiffBytes)} (${formatSnapshotSettingSource(shown.maxDiffBytesSource ?? "default", sourcePaths)})`,
 				);
 			}
-			if (shown.on) {
+			// Turn-end saves are a property of a worktree; a plain folder gets the line that says how to make one.
+			if (shown.on && isWorktree) {
 				out(
 					shown.turnEndSupported
 						? "Turn-end snapshots: on (a turn that changes files is saved when it ends)"
@@ -574,7 +575,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			} else if (isWorktree) {
 				out("Chain: none yet (made on the first save, or pass --chain <chain-id> / ATOMIC_SNAPSHOTS_CHAIN)");
 			}
-			if (shown.active && !isWorktree) {
+			if (!isWorktree) {
 				out(
 					`This folder: not a snapshot worktree, so nothing here is saved. To make one, prepare a base with \`${APP_NAME} snapshots base create --repo <url>\`, then run \`${APP_NAME} snapshots init --base <baseId> --worktree <empty-folder>\` and \`cd\` into that folder.`,
 				);

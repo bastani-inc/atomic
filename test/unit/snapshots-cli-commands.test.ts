@@ -517,7 +517,12 @@ describe("atomic snapshots status", () => {
 			),
 		);
 		assert.equal(text.out[3], "Limits: imageSizeBytes 20 GiB (default), maxDiffBytes 4 GiB (default)");
-		assert.equal(text.out.length, 4, text.out.join("\n"));
+		assert.equal(
+			text.out[4],
+			"This folder: not a snapshot worktree, so nothing here is saved. To make one, prepare a base with `atomic snapshots base create --repo <url>`, then run `atomic snapshots init --base <baseId> --worktree <empty-folder>` and `cd` into that folder.",
+		);
+		assert.equal(text.out.length, 5, text.out.join("\n"));
+		assert.ok(!text.out.some((line) => line.startsWith("Turn-end snapshots")), text.out.join("\n"));
 
 		const asJson = await cli(ws, ["status", "--json"], { env });
 		assert.equal(asJson.code, 0);
