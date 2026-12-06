@@ -128,7 +128,7 @@ describe("snapshot storage URL parsing, key validation, and error redaction", ()
 			err.message,
 			/Snapshots are turned on in settings\.json, but no snapshot storage is set, so no snapshots are being saved/,
 		);
-		assert.match(err.message, /turn snapshots off: `atomic snapshots off`/);
+		assert.match(err.message, /To turn snapshots off instead: `atomic snapshots off`/);
 
 		const offErr = storageNotConfiguredError("cli", false);
 		assert.match(offErr.message, /^No snapshot storage is set \(no-storage\)\./);

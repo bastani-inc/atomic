@@ -218,13 +218,16 @@ interface StorageSurface {
 	readonly turnedOnBy: string;
 	/** How to set storage on that same surface. */
 	readonly setStorage: string;
+	/** Where that surface keeps the URL, when it keeps it. */
+	readonly savesIt?: string;
 	/** How to turn snapshots off on that same surface. */
 	readonly turnOff: string;
 }
 
 const SETTINGS_SURFACE: StorageSurface = {
 	turnedOnBy: "in settings.json",
-	setStorage: "`atomic snapshots on --storage <url>` (saved in settings.json as snapshots.storage)",
+	setStorage: "`atomic snapshots on --storage <url>`",
+	savesIt: "as snapshots.storage in settings.json",
 	turnOff: "`atomic snapshots off`",
 };
 
@@ -234,6 +237,7 @@ const STORAGE_SURFACES: Readonly<Record<SnapshotConfigSource, StorageSurface>> =
 	project: {
 		turnedOnBy: "in the project's .atomic/settings.json",
 		setStorage: "`atomic snapshots on --project --storage <url>`",
+		savesIt: "as snapshots.storage in the project's .atomic/settings.json",
 		turnOff: "`atomic snapshots off --project`",
 	},
 	env: {
@@ -258,12 +262,16 @@ const STORAGE_SURFACES: Readonly<Record<SnapshotConfigSource, StorageSurface>> =
 	},
 };
 
-const EVERY_STORAGE_SURFACE = [
-	SETTINGS_SURFACE.setStorage,
-	"--snapshots-storage <url>",
-	"ATOMIC_SNAPSHOTS_STORAGE=<url>",
-	"the SDK option snapshots.storage",
-	"the RPC command set_snapshots",
+/** Every way to set storage, as the list after the lead fix names it. */
+const EVERY_STORAGE_SURFACE: readonly { readonly setStorage: string; readonly listed: string }[] = [
+	{
+		setStorage: SETTINGS_SURFACE.setStorage,
+		listed: `${SETTINGS_SURFACE.setStorage} (snapshots.storage in settings.json)`,
+	},
+	{ setStorage: "--snapshots-storage <url>", listed: "--snapshots-storage <url>" },
+	{ setStorage: "ATOMIC_SNAPSHOTS_STORAGE=<url>", listed: "ATOMIC_SNAPSHOTS_STORAGE=<url>" },
+	{ setStorage: "the SDK option snapshots.storage", listed: "the SDK option snapshots.storage" },
+	{ setStorage: "the RPC command set_snapshots", listed: "the RPC command set_snapshots" },
 ];
 
 /**
@@ -273,7 +281,7 @@ const EVERY_STORAGE_SURFACE = [
  */
 export function storageNotConfiguredError(source: SnapshotConfigSource, requested = true): SnapshotConfigError {
 	const surface = STORAGE_SURFACES[source];
-	const others = EVERY_STORAGE_SURFACE.filter((way) => way !== surface.setStorage);
+	const others = EVERY_STORAGE_SURFACE.filter((way) => way.setStorage !== surface.setStorage).map((way) => way.listed);
 	return new SnapshotConfigError({
 		code: "no-storage",
 		source,
@@ -282,9 +290,11 @@ export function storageNotConfiguredError(source: SnapshotConfigSource, requeste
 			? `Snapshots are turned on ${surface.turnedOnBy}, but no snapshot storage is set, so no snapshots are being saved`
 			: "No snapshot storage is set",
 		hint:
-			`Set an az://, s3://, gs://, or file:// URL with ${surface.setStorage} (or ${others.join(", ")})` +
-			(requested ? `, or turn snapshots off: ${surface.turnOff}` : "") +
-			`. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
+			`Set an az://, s3://, gs://, or file:// URL with ${surface.setStorage}` +
+			`${surface.savesIt !== undefined ? `, which saves it ${surface.savesIt}` : ""}. ` +
+			`Other ways to set it: ${others.slice(0, -1).join("; ")}; or ${others.at(-1)}.` +
+			(requested ? ` To turn snapshots off instead: ${surface.turnOff}.` : "") +
+			` See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
 	});
 }
 
