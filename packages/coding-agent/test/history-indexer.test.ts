@@ -920,6 +920,46 @@ describe("the history search indexer", () => {
 		assert.equal(unwatched, 1, "the watch ended once");
 	});
 
+	it("stops when giving up the lease finds the store closed", async () => {
+		const next = random(61);
+		await store.create(header("released", BASE), randomSession(next, "released", 40, BASE));
+		const index = store.searchIndex!;
+		let releases = 0;
+		const closedOnRelease = new Proxy(store, {
+			get(target, key) {
+				if (key === "searchIndex")
+					return new Proxy(index, {
+						get(inner, name) {
+							if (name === "releaseBackfill")
+								return async () => {
+									releases++;
+									throw new StoreClosedError(target.descriptor);
+								};
+							const value = Reflect.get(inner, name, inner);
+							return typeof value === "function" ? value.bind(inner) : value;
+						},
+					});
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const indexing = startHistoryIndexing(closedOnRelease, { backfill: true })!;
+		try {
+			const started = performance.now();
+			while (releases === 0) {
+				assert.ok(performance.now() - started < 30_000, "the pass ended and gave up its lease");
+				await sleep(50);
+			}
+			await sleep(200);
+			// A stopped indexing no longer follows writes.
+			await store.create(header("after", BASE), randomSession(next, "after", 40, BASE));
+			await sleep(1_000);
+			assert.equal((await coverageOf(store, "after"))!.indexedSeq, 0, "the indexing stopped");
+		} finally {
+			await indexing.stop();
+		}
+	});
+
 	it("indexes again from the start after the text format changes", async () => {
 		const next = random(41);
 		await store.create(header("format", BASE), randomSession(next, "format", 400, BASE));
