@@ -21,9 +21,18 @@
  *     --entries 800 --rows 28 --keys 40 --key-interval-ms 35 --delta-interval-ms 120 \
  *     --deltas-per-turn 30 --warmup-ms 3500 --label before --out /tmp/viewlat-before.json
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
 	benchEnvironment,
@@ -164,6 +173,28 @@ Options:
 
 class UsageError extends Error {}
 
+/**
+ * Where a path leads on disk: the real path of its deepest folder that exists, then the rest of it, so two spellings of
+ * one file through a linked folder compare equal before the file exists.
+ */
+function diskPath(path: string): string {
+	let existing = resolve(path);
+	const rest: string[] = [];
+	while (!existsSync(existing) && dirname(existing) !== existing) {
+		rest.unshift(basename(existing));
+		existing = dirname(existing);
+	}
+	return join(realpathSync.native(existing), ...rest);
+}
+
+/** Whether two paths name one file: the same place on disk, or, when both exist, the same file under another name. */
+function sameFile(a: string, b: string): boolean {
+	if (diskPath(a) === diskPath(b)) return true;
+	if (!existsSync(a) || !existsSync(b)) return false;
+	const [first, second] = [statSync(a), statSync(b)];
+	return first.dev === second.dev && first.ino === second.ino;
+}
+
 function parseOptions(argv: readonly string[]): Options | "help" {
 	if (argv.includes("-h") || argv.includes("--help")) return "help";
 	const values = new Map<string, string>();
@@ -192,7 +223,7 @@ function parseOptions(argv: readonly string[]): Options | "help" {
 	const scroll = flags.has("scroll");
 	const out = values.get("out");
 	const memoryFile = values.get("memory-file");
-	if (out !== undefined && memoryFile !== undefined && resolve(out) === resolve(memoryFile))
+	if (out !== undefined && memoryFile !== undefined && sameFile(out, memoryFile))
 		throw new UsageError("--out and --memory-file need different files");
 	const views = (values.get("views") ?? (scroll ? "main,panel-list,tasks,subagent" : "main,subagent,panel,tasks"))
 		.split(",")
@@ -720,8 +751,15 @@ async function main(): Promise<void> {
 		results,
 	};
 	const text = `${JSON.stringify(summary, null, 2)}\n`;
-	if (options.out) writeFileSync(options.out, text);
 	process.stdout.write(`VIEWLAT-RESULT ${JSON.stringify(summary)}\n`);
+	// Checked again now that the memory file exists: another letter case on a case-insensitive disk only shows here.
+	if (options.out && options.memoryFile && sameFile(options.out, options.memoryFile)) {
+		process.stderr.write(
+			`--out ${options.out} is the --memory-file, so the summary was not written to it; it is in the VIEWLAT-RESULT line. Give --out a file of its own.\n`,
+		);
+		process.exit(1);
+	}
+	if (options.out) writeFileSync(options.out, text);
 	process.exit(0);
 }
 
