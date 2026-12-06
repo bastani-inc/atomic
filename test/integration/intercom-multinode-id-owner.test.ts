@@ -76,17 +76,16 @@ test(
 		const original = await harness.connect("a", unique("returning"));
 		const id = original.sessionId;
 		await listedBy(observer, id);
-		await original.client.disconnect({ resumable: true });
-		original.disconnected = true;
-		// The first broker has given the id up in the shared storage.
-		const knownSessions = await openSqlKnownSessionStore({
+		const { owners } = await openSqlKnownSessionStore({
 			database: await harness.openSharedStorage("b"),
 			prefix: TWO_BROKER_STORAGE_PREFIX,
 		});
-		await vi.waitFor(
-			async () => assert.equal(await knownSessions.owners?.ownerOf(id), undefined, `${id} is still owned`),
-			WAIT,
-		);
+		assert.ok(owners !== undefined, "the shared storage records which registration owns each id");
+		assert.notEqual(await owners.ownerOf(id), undefined, "the first registration owns its id");
+		await original.client.disconnect({ resumable: true });
+		original.disconnected = true;
+		// The first broker has given the id up in the shared storage.
+		await vi.waitFor(async () => assert.equal(await owners.ownerOf(id), undefined, `${id} is still owned`), WAIT);
 
 		const back = await harness.connect("b", original.name, {
 			returnAddress: original.returnAddress,
