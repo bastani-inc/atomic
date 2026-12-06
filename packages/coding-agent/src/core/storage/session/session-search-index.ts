@@ -995,6 +995,25 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 	}
 
 	/**
+	 * Extends the backfill lease `holder` still has by `ttlMs`, by the database's clock: true when it did. It never
+	 * takes a lease another holder has, one that ran out, or one that was given up, so a renewal that arrives late
+	 * cannot bring a released lease back.
+	 */
+	async renewBackfill(holder: string, ttlMs: number): Promise<boolean> {
+		try {
+			const now = this.dialect.nowMs;
+			const renewed = await this.database.run(
+				`UPDATE ${this.tables.lease} SET expires_at = ${now} + ? WHERE name = 'backfill' AND holder = ? AND expires_at > ${now}`,
+				ttlMs,
+				holder,
+			);
+			return renewed.changes === 1;
+		} catch {
+			return false;
+		}
+	}
+
+	/**
 	 * Whether `holder` has the backfill lease, read inside the write transaction `tx` and, on PostgreSQL, locked until it
 	 * ends, so a write that holder makes commits only while the lease is still its own. True without a holder.
 	 */

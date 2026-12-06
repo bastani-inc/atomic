@@ -677,6 +677,76 @@ describe("the history search indexer", () => {
 		}
 	});
 
+	it("renews only a live lease of its own, so a late renewal never brings a released lease back", async () => {
+		const index = store.searchIndex!;
+		assert.equal(await index.renewBackfill!("a", 60_000), false, "no lease to renew");
+		assert.equal(await index.claimBackfill!("a", 60_000), true);
+		assert.equal(await index.renewBackfill!("b", 60_000), false, "another holder's lease");
+		assert.equal(await index.renewBackfill!("a", 60_000), true);
+		await index.releaseBackfill!("a");
+		assert.equal(await index.renewBackfill!("a", 60_000), false, "a released lease");
+		assert.equal(await index.backfillLeased!(), false);
+		assert.equal(await index.claimBackfill!("b", 1), true);
+		await sleep(20);
+		assert.equal(await index.renewBackfill!("b", 60_000), false, "a lease that ran out");
+		assert.equal(await index.claimBackfill!("a", 60_000), true, "a lease that ran out can be taken");
+	});
+
+	it("waits for a renewal in flight before it gives the lease up as its store closes", async () => {
+		const next = random(53);
+		await store.create(header("renewing", BASE), randomSession(next, "renewing", 600, BASE));
+		const otherDatabase = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
+		const other = await SqlSessionStore.open(otherDatabase);
+		let reached!: () => void;
+		let release!: () => void;
+		const atRenewal = new Promise<void>((resolve) => {
+			reached = resolve;
+		});
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const index = other.searchIndex!;
+		// Every write is refused, so the catch-up checks its lease at once; that renewal is slow to answer.
+		const slowRenewal = new Proxy(other, {
+			get(target, key) {
+				if (key === "searchIndex")
+					return new Proxy(index, {
+						get(inner, name) {
+							if (name === "extend") return async () => false;
+							if (name === "renewBackfill")
+								return async (holder: string, ttlMs: number) => {
+									reached();
+									await gate;
+									return inner.renewBackfill(holder, ttlMs);
+								};
+							const value = Reflect.get(inner, name, inner);
+							return typeof value === "function" ? value.bind(inner) : value;
+						},
+					});
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		startHistoryIndexing(slowRenewal, { backfill: true });
+		try {
+			await atRenewal;
+			let closed = false;
+			const closing = other.close().then(() => {
+				closed = true;
+			});
+			await sleep(200);
+			assert.equal(closed, false, "the close waits for the renewal in flight");
+			release();
+			await closing;
+			assert.equal(await historyBackfillState(store), "idle", "the close gave the lease up after the renewal");
+			await sleep(500);
+			assert.equal(await historyBackfillState(store), "idle", "no late renewal brought it back");
+		} finally {
+			release();
+			await otherDatabase.close();
+		}
+	});
+
 	it("closes the store even when a write watcher fails, and tells every other watcher", async () => {
 		const index = store.searchIndex!;
 		const told: string[] = [];

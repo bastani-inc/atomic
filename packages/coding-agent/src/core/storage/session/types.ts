@@ -643,6 +643,11 @@ export interface SessionSearchIndex {
 	 * index, for `ttlMs`: true when `holder` has it. Absent where the index keeps no lease.
 	 */
 	claimBackfill?(holder: string, ttlMs: number): Promise<boolean>;
+	/**
+	 * Extends the lease `holder` still has, live, by `ttlMs`: true when it did. Never takes a lease that is another
+	 * holder's, ran out, or was given up.
+	 */
+	renewBackfill?(holder: string, ttlMs: number): Promise<boolean>;
 	/** Gives up the lease `claimBackfill` gave `holder`, if it still has it. */
 	releaseBackfill?(holder: string): Promise<void>;
 	/** Whether a holder has the lease now. */

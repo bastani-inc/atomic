@@ -409,12 +409,18 @@ export class HistoryIndexing {
 		// The pass ends as soon as the lease is lost; every write it makes checks the lease in its own transaction too.
 		const lost = new AbortController();
 		const signal = AbortSignal.any([this.controller.signal, lost.signal]);
-		const renew = async () => {
+		// Renewals in flight: the pass waits for them before it gives the lease up.
+		const renewing = new Set<Promise<void>>();
+		const renew = () => {
 			if (signal.aborted) return;
-			if (!(await this.index.claimBackfill?.(this.holder, BACKFILL_LEASE_MS)))
-				lost.abort(new Error("Another process took the history index catch-up lease"));
+			const renewal = (async () => {
+				if (!(await this.index.renewBackfill?.(this.holder, BACKFILL_LEASE_MS)))
+					lost.abort(new Error("The history index catch-up lease ran out or went to another process"));
+			})();
+			renewing.add(renewal);
+			void renewal.finally(() => renewing.delete(renewal));
 		};
-		const renewal = setLongInterval(() => void renew(), BACKFILL_LEASE_MS / 4, { ref: false });
+		const renewal = setLongInterval(renew, BACKFILL_LEASE_MS / 4, { ref: false });
 		const pace = async (_entries: number, elapsedMs: number) => {
 			await sleepFor(elapsedMs * BACKFILL_REST_FACTOR, { ref: false, signal });
 			await this.quiet(signal);
@@ -435,7 +441,7 @@ export class HistoryIndexing {
 				onSession: (ended) => {
 					if (ended.error !== undefined) this.fail(ended.error);
 					// Writes refused again and again may mean the lease is gone: find out before the next session.
-					if (ended.outcome === "contended") void renew();
+					if (ended.outcome === "contended") renew();
 				},
 			});
 		} catch (error) {
@@ -443,6 +449,7 @@ export class HistoryIndexing {
 			if (!lost.signal.aborted) throw error;
 		} finally {
 			renewal.clear();
+			await Promise.allSettled(renewing);
 		}
 	}
 }
