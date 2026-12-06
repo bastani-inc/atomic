@@ -189,6 +189,14 @@ Confirm that the join result lists the group under `Memberships`, and that the s
 
 Joining adds a membership; the main session stays in its other groups. Subagents you launch later without a `group` join the group you joined most recently. To keep later subagents in your original group, pass `group` explicitly, or leave the group when you no longer need it with `intercom({ action: "leave", group: "INTERCOM_GROUP" })`.
 
+When an SDK host gives the main session an Intercom [reach policy](/intercom/reference#reach-policies), different rules apply:
+
+- Its subagents' groups are the main session's home group or subgroups of it, and the main session reaches them without joining.
+- The main session never uses return paths.
+- The main session can join only its home group and the groups its host lists as reachable. Knowing a group's name doesn't let it join a group outside that reach.
+
+Supervisor questions and your replies to them work the same way under a reach policy.
+
 ## What survives interruption
 
 Subagents are saved sessions; codemode scripts aren't checkpointed programs. If Atomic closes or restarts mid-run, know what survives:
@@ -208,6 +216,7 @@ The following table lists common issues when coordinating multi-step work and ho
 | A subagent keeps running after a wait or script timeout | Ending a wait or timing out a script never stops an admitted subagent. | Check `/tasks` or wait again on the same `taskId`; call `tools.subagent({ action: "quit", id: "<childId>" })` to stop it. |
 | `wait` reports a released, paused, or cancelled result, but `/tasks` shows the subagent running | The `taskId` names an earlier run; the subagent runs again under a newer task. | Call `tools.subagent({ action: "status", id: "<childId>" })` and wait on the `taskId` it returns. Don't resume or relaunch it. |
 | `<target> is live in group <group>; join it to send` | The subagent is in an Intercom group the main session hasn't joined, for example after `group: true`. | Run `intercom({ action: "join", group: "<intercomGroup>" })`, then send again. |
+| `Group "<group>" is outside this session's Intercom reach` | The host gave the main session a reach policy, and the group isn't its home group or one of its reachable groups. | Don't join. Under a reach policy, the main session already reaches its own subagents' groups; ask the SDK host to add any other group to `reachable`. |
 | `<target> is outside your intercom groups and its return path has closed` | The subagent's group doesn't include the main session, and more than 30 minutes passed since its latest message to you, or you already sent it 3 messages. | Run `intercom({ action: "join", group: "<intercomGroup>" })`, then send again. |
 | `load(...)` returns `undefined` after a failed script | `store()` writes discard if the script throws or hits `timeout_ms`. | Run `await tools.subagent({ action: "status" })` to recover the running `childId` and `taskId` values before launching again. |
 | `codemode` or `subagent` tool is unavailable | The session excluded one of those tools. | Run `/tools` to check active tools, and verify `--tools`, `--exclude-tools`, or `defaultTools` in settings. |

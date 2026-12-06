@@ -126,7 +126,7 @@ When orchestrating named agents that declare a model or fallback policy, omit th
 
 When a task needs a specific model, inspect the available catalog with `subagent({ action: "models" })` and pass only a returned `fullId` and a supported thinking level. If no catalog entry fits, leave the child unpinned instead of inventing a model ID.
 
-Children inherit the launching session's current Intercom group unless `group` is specified on the call or task. With `group: true` or a `group` name, the launching session isn't added to the children's group: launch and `status` results report it as `intercomGroup`, and the parent calls `intercom({ action: "join", group })` before sending the children more than replies. `contact_supervisor` crosses group boundaries for the authorized parent-child pair.
+Children inherit the launching session's current Intercom group unless `group` is specified on the call or task. With `group: true` or a `group` name, the launching session isn't added to the children's group: launch and `status` results report it as `intercomGroup`, and the parent calls `intercom({ action: "join", group })` before sending the children more than replies. Under a host-set Intercom reach policy, the children's group is the parent's home group or a subgroup of it, which the parent already reaches. `contact_supervisor` crosses group boundaries for the authorized parent-child pair.
 
 ## View and control running subagents
 

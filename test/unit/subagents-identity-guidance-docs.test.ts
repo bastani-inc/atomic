@@ -43,11 +43,12 @@ test("the prompt guidance and the orchestration docs name every id a launch repo
 		for (const id of ids) assert.ok(text.includes(id), `${surface} does not name ${id}`);
 });
 
-test("the prompt guidance and the orchestration docs state the return-path limits Intercom enforces", () => {
+test("the prompt guidance and the orchestration docs state the return-path limits Intercom enforces and the reach-policy exception", () => {
 	const limits = `${RETURN_PATH_MESSAGE_LIMIT} messages within ${RETURN_PATH_WINDOW_MS / 60_000} minutes`;
 	const { "prompt guidance": guidance, "orchestration.md": orchestration } = surfaces();
 	for (const [surface, text] of Object.entries({ "prompt guidance": guidance, "orchestration.md": orchestration })) {
 		assert.ok(text.includes(limits), `${surface} does not say "${limits}"`);
 		assert.ok(text.includes('action: "join"'), `${surface} does not show how to join the group`);
+		assert.ok(text.includes("reach policy"), `${surface} does not say how a host reach policy changes this`);
 	}
 });
