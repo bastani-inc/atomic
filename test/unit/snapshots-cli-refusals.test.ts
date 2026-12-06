@@ -89,7 +89,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshot-storage/index.js", async 
 });
 
 const { runSnapshotsCommand } = await import("../../packages/coding-agent/src/cli/snapshots-command.js");
-const { commandInFolder, quoteShellWord, SnapshotError } = await import(
+const { commandInFolder, quoteShellWord, SnapshotError, toSnapshotError } = await import(
 	"../../packages/coding-agent/src/core/snapshots/index.js"
 );
 const { SnapshotStoreError } = await import("../../packages/coding-agent/src/core/snapshot-storage/index.js");
@@ -112,18 +112,9 @@ const THROWN_REFUSALS = [
 	{
 		code: "credentials-missing",
 		message: "No AWS/S3 credentials found for s3://bucket/prefix (credentials-missing).",
-		line: "No AWS/S3 credentials found for s3://bucket/prefix.",
 	},
-	{
-		code: "access-denied",
-		message: "Storage refused the request (access-denied).",
-		line: "Storage refused the request.",
-	},
-	{
-		code: "unreachable",
-		message: "Snapshot storage could not be reached (unreachable).",
-		line: "Snapshot storage could not be reached.",
-	},
+	{ code: "access-denied", message: "Storage refused the request (access-denied)." },
+	{ code: "unreachable", message: "Snapshot storage could not be reached (unreachable)." },
 	{ code: "restore-incomplete", message: "An earlier restore of this worktree did not finish." },
 	{
 		code: "target-not-empty",
@@ -135,12 +126,7 @@ const THROWN_REFUSALS = [
 /** Every reason a restore can come back conversation-only instead of restoring. */
 const REPORTED_REFUSALS = [
 	{ why: "snapshots-off", code: undefined, message: "Worktree snapshots are turned off." },
-	{
-		why: "no-storage",
-		code: "no-storage",
-		message: "No snapshot storage is set (no-storage).",
-		line: "No snapshot storage is set.",
-	},
+	{ why: "no-storage", code: "no-storage", message: "No snapshot storage is set (no-storage)." },
 	{ why: "os-mismatch", code: "os-mismatch", message: "This worktree snapshot was created on darwin." },
 	{ why: "kept", code: undefined, message: "The local image was kept because it has unsaved changes." },
 ] as const;
@@ -207,9 +193,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 				const plain = await run(command);
 				assert.equal(plain.code, 1);
 				assert.equal(plain.stdout, "");
-				// The human line names the code once, in front; a message that carries its own code drops it.
-				const shown = onCommandLine[command[0]!]!("line" in refusal ? refusal.line : refusal.message);
-				assert.equal(plain.stderr, `Error (${refusal.code}): ${shown}`);
+				assert.equal(plain.stderr, `Error (${refusal.code}): ${expected}`);
 				assert.doesNotMatch(plain.stderr, /force: true/u);
 
 				const json = await run([...command, "--json"]);
@@ -403,10 +387,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			};
 			const plain = await run(["restore", "--chain", "c1"]);
 			assert.equal(plain.code, 1);
-			assert.equal(
-				plain.stderr,
-				`Error (${refusal.code ?? refusal.why}): ${"line" in refusal ? refusal.line : refusal.message}`,
-			);
+			assert.equal(plain.stderr, `Error (${refusal.code ?? refusal.why}): ${refusal.message}`);
 			assert.doesNotMatch(plain.stderr, /\n\s+at /);
 
 			const json = await run(["restore", "--chain", "c1", "--json"]);
@@ -417,6 +398,30 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			assert.equal(report.message, refusal.message);
 		});
 	}
+
+	it("a storage error reads as its summary and hint, keeping its own text that looks like its code", async () => {
+		// A storage location whose name holds the same parenthesized text as the error's code: only the marker the
+		// error's formatter added goes, never part of the location the person needs.
+		const storage = "file:///srv/backup (unreachable)/snapshots";
+		const storeError = new SnapshotStoreError({
+			code: "unreachable",
+			storageUrl: storage,
+			summary: `Snapshot storage ${storage} could not be reached`,
+			hint: `Check that ${storage} exists, then run the command again.`,
+		});
+		restore.outcome = toSnapshotError(storeError);
+		const plain = await run(["restore", "--chain", "c1"]);
+		assert.equal(plain.code, 1);
+		assert.equal(
+			plain.stderr,
+			"Error (unreachable): Snapshot storage file:///srv/backup (unreachable)/snapshots could not be reached. " +
+				"Check that file:///srv/backup (unreachable)/snapshots exists, then run the command again.",
+		);
+
+		// JSON keeps the error's own message, code and all.
+		const json = await run(["restore", "--chain", "c1", "--json"]);
+		assert.deepEqual(JSON.parse(json.stdout).error.message, storeError.message);
+	});
 
 	it("a folder that is not empty is refused with its own code, naming the folder and the fix", async () => {
 		const folder = join(tempDir, "with-work");
