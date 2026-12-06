@@ -9,6 +9,9 @@ import { SessionHistoryNotLoadedError } from "./session-manager-errors.js";
 import { createSummarizationRetryCallbacks } from "./summarization-retry.ts";
 
 export async function setSessionName(this: AgentSession, name: string): Promise<void> {
+	// Naming the session what it is already called saves nothing and changes nothing: a subagent's start names its
+	// session from more than one place, and each save waits for the session database (#7133).
+	if (name.trim() !== "" && name.trim() === this.sessionManager.getSessionName()) return;
 	await this.sessionManager.appendSessionInfo(name);
 	const event = { type: "session_info_changed", name: this.sessionManager.getSessionName() } as const;
 	this._emit(event);
