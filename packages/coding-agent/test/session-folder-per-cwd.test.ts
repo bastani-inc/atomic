@@ -331,13 +331,20 @@ describe("one session folder per project (#7101)", () => {
 		it("lists a folder's sessions newest first", async () => {
 			const dir = join(root, "listed");
 			const created: string[] = [];
-			for (let index = 0; index < 8; index++) {
-				const id = `s${index}`;
-				await save(dir, cwdA, id, 1_000 + index);
-				created.push(id);
-				// Each file name starts with its creation time in milliseconds.
-				await new Promise((resolve) => setTimeout(resolve, 5));
+			// A session's file name starts with its creation time: give each session its own second.
+			vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
+			try {
+				for (let index = 0; index < 8; index++) {
+					vi.setSystemTime(Date.UTC(2026, 0, 1, 0, 0, index));
+					await save(dir, cwdA, `s${index}`, 1_000 + index);
+					created.push(`s${index}`);
+				}
+			} finally {
+				vi.useRealTimers();
 			}
+			// Every name has its own second, so the order cannot rest on a tie.
+			const names = readdirSync(dir).filter((name) => name.endsWith(".jsonl"));
+			assert.equal(new Set(names.map((name) => name.slice(0, 19))).size, 8);
 			assert.deepEqual(
 				(await listSessionsFromDir(dir)).map((session) => session.id),
 				created.reverse(),
