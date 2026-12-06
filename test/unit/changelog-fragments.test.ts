@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -57,6 +57,7 @@ describe("changelog fragments", () => {
 			["### Fixed\n\n- a\n\n### Fixed\n\n- b\n", /x\.md:5: "### Fixed" appears twice/u],
 			["### Fixed\n\nloose text\n", /x\.md:3: a line that isn't part of a "- " entry/u],
 			["", /no "### <Section>" heading with entries/u],
+			["### Fixed\n\n- a\rb\n", /x\.md:3: a carriage return that doesn't end a line/u],
 		];
 		for (const [text, message] of cases) {
 			assert.throws(
@@ -144,6 +145,74 @@ describe("changelog fragments", () => {
 			rmSync(root, { recursive: true, force: true });
 		}
 	});
+
+	test("adding the same fragment twice adds its entries once", () => {
+		const fragment = parseFragment(
+			"### Fixed\n\n- Second fix\n  over two lines\n\n### Added\n\n- A ([#6](u))\n",
+			"a.md",
+		);
+		const once = addToUnreleased(changelog, [fragment]);
+		assert.equal(addToUnreleased(once, [fragment]), once);
+	});
+
+	test("a collect interrupted between writing a changelog and deleting its fragments finishes on the next run without repeating an entry", () => {
+		const root = mkdtempSync(join(tmpdir(), "atomic-changelog-fragments-"));
+		try {
+			for (const name of ["a-first", "b-second"]) {
+				mkdirSync(join(root, "packages", name, "changelog.d"), { recursive: true });
+				writeFileSync(join(root, "packages", name, "changelog.d", "x.md"), `### Fixed\n\n- From ${name}\n`);
+			}
+			// The state a failed or interrupted run leaves: a-first's changelog already has its entry, its fragment is
+			// still there, and b-second wasn't reached.
+			const first = parseFragment("### Fixed\n\n- From a-first\n", "x.md");
+			writeFileSync(join(root, "packages", "a-first", "CHANGELOG.md"), addToUnreleased(changelog, [first]));
+			writeFileSync(join(root, "packages", "b-second", "CHANGELOG.md"), changelog);
+
+			assert.deepEqual(checkFragments(root).problems, []);
+			assert.deepEqual(collectFragments(root), [
+				"packages/a-first/changelog.d/x.md",
+				"packages/b-second/changelog.d/x.md",
+			]);
+			for (const name of ["a-first", "b-second"]) {
+				const text = readFileSync(join(root, "packages", name, "CHANGELOG.md"), "utf8");
+				assert.equal(text.split(`- From ${name}\n`).length - 1, 1, name);
+				assert.equal(existsSync(join(root, "packages", name, "changelog.d", "x.md")), false, name);
+			}
+			assert.deepEqual(collectFragments(root), []);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	// Permissions don't stop root, and Windows ignores a folder's read-only mode.
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"a collect that fails to write one package's changelog finishes the earlier ones, and running it again finishes the rest",
+		() => {
+			const root = mkdtempSync(join(tmpdir(), "atomic-changelog-fragments-"));
+			const locked = join(root, "packages", "b-second");
+			try {
+				for (const name of ["a-first", "b-second"]) {
+					mkdirSync(join(root, "packages", name, "changelog.d"), { recursive: true });
+					writeFileSync(join(root, "packages", name, "CHANGELOG.md"), changelog);
+					writeFileSync(join(root, "packages", name, "changelog.d", "x.md"), `### Fixed\n\n- From ${name}\n`);
+				}
+				chmodSync(locked, 0o555);
+				assert.throws(() => collectFragments(root), /EACCES|EPERM/u);
+				chmodSync(locked, 0o755);
+				assert.equal(existsSync(join(root, "packages", "a-first", "changelog.d", "x.md")), false);
+				assert.equal(readFileSync(join(locked, "CHANGELOG.md"), "utf8"), changelog);
+
+				assert.deepEqual(collectFragments(root), ["packages/b-second/changelog.d/x.md"]);
+				for (const name of ["a-first", "b-second"]) {
+					const text = readFileSync(join(root, "packages", name, "CHANGELOG.md"), "utf8");
+					assert.equal(text.split(`- From ${name}\n`).length - 1, 1, name);
+				}
+			} finally {
+				chmodSync(locked, 0o755);
+				rmSync(root, { recursive: true, force: true });
+			}
+		},
+	);
 
 	test("fills an empty Unreleased section", () => {
 		const empty = "# Changelog\n\n## [Unreleased]\n\n## [0.10.31] - 2026-12-05\n\n### Fixed\n\n- Released fix\n";

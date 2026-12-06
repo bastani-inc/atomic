@@ -23,7 +23,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 /** Subsections in the order AGENTS.md lists them; `Security` follows them. */
@@ -46,6 +46,10 @@ export function parseFragment(text: string, path: string): Fragment {
 	let current: string[] | undefined;
 	let entry = -1;
 	const lines = text.replace(/\r\n/gu, "\n").split("\n");
+	const loneCarriageReturn = lines.findIndex((line) => line.includes("\r"));
+	if (loneCarriageReturn >= 0) {
+		throw new FragmentError(`${path}:${loneCarriageReturn + 1}: a carriage return that doesn't end a line.`);
+	}
 	lines.forEach((line, index) => {
 		const where = `${path}:${index + 1}`;
 		if (line.startsWith("### ")) {
@@ -150,7 +154,14 @@ export function addToUnreleased(changelog: string, fragments: readonly Fragment[
 				blocks.set(title, []);
 				order.push(title);
 			}
-			blocks.get(title)?.push(...entries.map((entry) => entry.split("\n").join(eol)));
+			const block = blocks.get(title) ?? [];
+			for (const entry of entries.map((text) => text.split("\n").join(eol))) {
+				// A collect interrupted after writing a changelog and before deleting its fragments runs again: an
+				// entry already there isn't added a second time, so the retry converges.
+				const lines = entry.split(eol);
+				const present = block.some((_, at) => lines.every((line, offset) => block[at + offset] === line));
+				if (!present) block.push(...lines);
+			}
 		}
 	}
 	const rank = (title: string) => {
@@ -212,10 +223,20 @@ export function checkFragments(root: string): {
 export function collectFragments(root: string): string[] {
 	const { fragments, collected, problems } = checkFragments(root);
 	if (problems.length > 0) throw new FragmentError(problems.join("\n"));
-	for (const [name, text] of collected) writeFileSync(join(root, "packages", name, "CHANGELOG.md"), text);
 	const moved: string[] = [];
-	for (const list of fragments.values()) {
-		for (const fragment of list) {
+	// One package at a time: its changelog is replaced whole (written beside it, then renamed over it), then its
+	// fragments are deleted. A failure leaves earlier packages finished and later ones untouched, and running collect
+	// again finishes the rest without adding an entry twice.
+	for (const [name, text] of collected) {
+		const changelogPath = join(root, "packages", name, "CHANGELOG.md");
+		const staged = `${changelogPath}.collect-${process.pid}`;
+		try {
+			writeFileSync(staged, text);
+			renameSync(staged, changelogPath);
+		} finally {
+			rmSync(staged, { force: true });
+		}
+		for (const fragment of fragments.get(name) ?? []) {
 			rmSync(join(root, fragment.path));
 			moved.push(fragment.path);
 		}
