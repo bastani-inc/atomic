@@ -40,9 +40,9 @@ import { reassembleBdiffFromChunks, runBounded } from "./bdiff-chunks.js";
 import {
 	assertHeadMatchesManifest,
 	assertHistoryRecordMatchesManifest,
-	assertImagePathInImageDir,
 	assertMountPointEmptyBeforeFreshMount,
 	assertValidChainHead,
+	assertWorktreeImagePathOption,
 	extractChainHistory,
 	formatHeadAdvancedMessage,
 	loadImageManifestV3,
@@ -538,7 +538,13 @@ async function restoreSnapshotAttempt(
 		};
 	}
 
-	if (options.imagePath !== undefined) assertImagePathInImageDir(config.imageDir, options.imagePath);
+	if (options.imagePath !== undefined) {
+		assertWorktreeImagePathOption(
+			config.imageDir,
+			options.imagePath,
+			(options.mountController ?? options.snapshots?.mountController) === undefined && !config.mountHelper,
+		);
+	}
 	const localFormat = platformImageFormat();
 	const controller = resolveMountController({
 		mountController: options.mountController ?? options.snapshots?.mountController,
@@ -1916,7 +1922,11 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 	}
 	// The fork is restored into the folder after its chain is published, so its image path is checked first.
 	if (options.imagePath !== undefined && (options.cwd !== undefined || options.into !== undefined)) {
-		assertImagePathInImageDir(targetConfig.imageDir, options.imagePath);
+		assertWorktreeImagePathOption(
+			targetConfig.imageDir,
+			options.imagePath,
+			(options.mountController ?? options.snapshots?.mountController) === undefined && !targetConfig.mountHelper,
+		);
 	}
 
 	const sourceConfig = options.fromSnapshots

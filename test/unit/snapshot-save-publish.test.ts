@@ -590,6 +590,49 @@ describe("a worktree image path outside snapshots.imageDir", () => {
 		assert.equal(env.mock.calls.length, callsBefore, "nothing was mounted");
 	});
 
+	test("with Atomic's own disk tools, init, restore and fork refuse an image whose extension isn't this machine's", async () => {
+		const env = await savedChain();
+		const own = { ...env.common, snapshots: { ...env.common.snapshots, mountController: undefined } };
+		const [extension, format] =
+			process.platform === "win32"
+				? [".vhdx", "vhdx-ntfs"]
+				: process.platform === "darwin"
+					? [".sparseimage", "apfs-sparseimage"]
+					: [".img", "xfs-raw"];
+		const wrong = join(env.sandbox.imageDir, "wt.bin");
+		const refusal =
+			`The image path "${wrong}" doesn't end in "${extension}", the extension of worktree images on this machine ` +
+			`(${format}), which the disk tools use to tell the image type. Use "${join(env.sandbox.imageDir, `wt${extension}`)}", ` +
+			"or leave --image (imagePath) out to use the default one.";
+		const refused = (error: unknown) =>
+			isSnapshotError(error) && error.code === "invalid-setting" && error.message === refusal;
+
+		// The base and chains don't exist: the refusal comes before anything is read or mounted.
+		await assert.rejects(
+			initSnapshotWorktree({ cwd: env.sandbox.mount("b"), baseId: "base-none", imagePath: wrong, ...own }),
+			refused,
+		);
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.sandbox.mount("c"), chain: "c-none", imagePath: wrong, ...own }),
+			refused,
+		);
+		await assert.rejects(
+			forkSnapshot({ fromChain: "c-none", chain: "c-new", into: env.sandbox.mount("d"), imagePath: wrong, ...own }),
+			refused,
+		);
+		assert.equal(existsSync(wrong), false);
+
+		// A host's own mount controller decides how its images are named.
+		const hosted = await initSnapshotWorktree({
+			cwd: env.sandbox.mount("e"),
+			baseId: env.prepared.base.baseId,
+			chain: "c-hosted",
+			imagePath: wrong,
+			...env.common,
+		});
+		assert.equal(hosted.imagePath, wrong);
+	});
+
 	test("a worktree an earlier build set up with its image outside says what saves it, and saving it that way works", async () => {
 		const env = await savedChain();
 		const outside = join(env.sandbox.root, "outside", "wt.img");

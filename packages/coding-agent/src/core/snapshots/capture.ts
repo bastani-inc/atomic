@@ -13,7 +13,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { access, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BlockdiffActiveEngine } from "@bastani/atomic-natives";
 import { getAgentDir, getProjectConfigPaths } from "../../config.js";
@@ -1137,18 +1137,34 @@ export function worktreeInOtherImageFolderMessage(
 
 /**
  * Refuses `imagePath`, given for a worktree image that init or restore is about to write, when it is outside `imageDir`:
- * a later save or restore uses the image path a worktree records only inside that folder.
+ * a later save or restore uses the image path a worktree records only inside that folder. When Atomic's own disk tools
+ * attach the image (`builtInController`), it must also end in this machine's image extension: Windows mounts an image
+ * by its extension, and hdiutil adds its own to any other name.
  */
-export function assertImagePathInImageDir(imageDir: string, imagePath: string): void {
+export function assertWorktreeImagePathOption(imageDir: string, imagePath: string, builtInController: boolean): void {
 	const folder = resolve(imageDir);
 	const path = resolve(imagePath);
-	if (isPathConfinedUnder(folder, path)) return;
+	if (!isPathConfinedUnder(folder, path)) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message:
+				`The image path "${path}" is outside snapshots.imageDir (${folder}), where Atomic keeps worktree images. ` +
+				`Choose a path in ${folder}, leave --image (imagePath) out to use the default one there, or set ` +
+				`snapshots.imageDir to ${dirname(path)}.`,
+			retryable: false,
+		});
+	}
+	if (!builtInController) return;
+	const format = platformImageFormat();
+	const extension = imageExtensionForFormat(format);
+	if (extname(path).toLowerCase() === extension) return;
 	throw new SnapshotError({
 		code: "invalid-setting",
 		message:
-			`The image path "${path}" is outside snapshots.imageDir (${folder}), where Atomic keeps worktree images. ` +
-			`Choose a path in ${folder}, leave --image (imagePath) out to use the default one there, or set ` +
-			`snapshots.imageDir to ${dirname(path)}.`,
+			`The image path "${path}" doesn't end in "${extension}", the extension of worktree images on this machine ` +
+			`(${format}), which the disk tools use to tell the image type. Use ` +
+			`"${path.slice(0, path.length - extname(path).length)}${extension}", or leave --image (imagePath) out to use ` +
+			"the default one.",
 		retryable: false,
 	});
 }
@@ -1332,7 +1348,13 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 		chainOverride: options.chain,
 		requireStorageWhenEnabled: false,
 	});
-	if (options.imagePath !== undefined) assertImagePathInImageDir(config.imageDir, options.imagePath);
+	if (options.imagePath !== undefined) {
+		assertWorktreeImagePathOption(
+			config.imageDir,
+			options.imagePath,
+			(options.mountController ?? options.snapshots?.mountController) === undefined && !config.mountHelper,
+		);
+	}
 	const baseStoreOpts = toOpenSnapshotBaseStoreOptions(config, options.env);
 	if (!baseStoreOpts && !config.storage) {
 		throw toSnapshotError(snapshotStorageError(config));
