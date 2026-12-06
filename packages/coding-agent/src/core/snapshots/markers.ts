@@ -15,6 +15,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import type { BackingFileStatStamp } from "./image-platform.js";
 import { assertPrivateStateFolder, ensurePrivateStateFolder } from "./private-state.js";
 import { type BlockdiffActiveEngine, SnapshotError, type WorktreeImageFormat } from "./types.js";
+import { type ClockReading, isClockReading, type RecordedListing } from "./worktree-changes.js";
 
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/u;
 const WORKTREE_ID_PATTERN = /^wt-[0-9a-f]{24}$/u;
@@ -86,9 +87,18 @@ export interface WorktreeChainMarker {
 	readonly imageStamp?: BackingFileStatStamp;
 	/**
 	 * Digest of the mounted worktree's listing while it held exactly this generation's content (see
-	 * worktree-changes.ts). Absent when Atomic could not be sure of that.
+	 * worktree-changes.ts), with the moment that content was fixed in `worktreeListingFixedAt`. Absent when Atomic
+	 * could not be sure of that.
 	 */
 	readonly worktreeListingDigest?: string;
+	readonly worktreeListingFixedAt?: ClockReading;
+	/**
+	 * Set instead of the two fields above when the listing of the generation `snapshotId` names is still read in the
+	 * background, from a private copy nothing writes (one a restore or init made right before its mount, or the copy a
+	 * save paused the worktree for): the listing lands in the worktree's `background-listing-READ_ID.json` (see
+	 * {@link recordedListingOf}).
+	 */
+	readonly backgroundListing?: { readonly snapshotId: string; readonly readId: string };
 	readonly updatedAt: string;
 }
 
@@ -289,9 +299,200 @@ export async function readChainMarker(stateDir: string): Promise<WorktreeChainMa
 	}
 }
 
+/** What a listing read in the background found, for the read it belongs to. */
+interface BackgroundListingFile {
+	readonly version: 1;
+	readonly snapshotId: string;
+	readonly readId: string;
+	readonly digest: string;
+	readonly fixedAt: ClockReading;
+}
+
+const BACKGROUND_LISTING_PREFIX = "background-listing-";
+const READ_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+
+/** The file that keeps what the background read `readId` found: one per read, so a late read never replaces another's. */
+function backgroundListingPath(stateDir: string, readId: string): string {
+	return join(stateDir, `${BACKGROUND_LISTING_PREFIX}${readId}.json`);
+}
+
+/** Listing reads in the background that this process started and that haven't settled yet, by state folder and read. */
+const listingReadsInFlight = new Map<
+	string,
+	{ readonly settled: Promise<RecordedListing | undefined>; readonly cancel: () => void }
+>();
+
+function listingReadKey(stateDir: string, readId: string): string {
+	return `${resolve(stateDir)}\0${readId}`;
+}
+
+/** Background reads in this process whose marker a newer chain marker replaced: what they find is never kept. */
+const retiredListingReads = new Set<string>();
+
+/**
+ * Keeps what `read` resolves to (the listing of generation `snapshotId`, read in the background as read `readId`) as
+ * that generation's recorded listing: in this process while it runs, then in the worktree's
+ * `background-listing-READ_ID.json`, which writing the chain marker that replaces this read's marker removes.
+ * A read that finds nothing to record, or that a save stopped, records nothing. Call it before writing the chain marker
+ * that names the read.
+ */
+export function recordBackgroundListing(
+	stateDir: string,
+	snapshotId: string,
+	readId: string,
+	read: Promise<RecordedListing | undefined>,
+	cancel: () => void = () => {},
+): void {
+	const key = listingReadKey(stateDir, readId);
+	let cancelled = false;
+	const settled: Promise<RecordedListing | undefined> = read
+		.then(async (recorded) => {
+			// A read stopped by a save records nothing: the save records the listing of its own copy instead. Nor does one
+			// whose marker was replaced meanwhile: its file would only be left behind.
+			if (recorded === undefined || cancelled || retiredListingReads.has(key)) return undefined;
+			const file: BackgroundListingFile = { version: 1, snapshotId, readId, ...recorded };
+			await ensurePrivateMarkerFolders(stateDir);
+			await writeJsonAtomic(backgroundListingPath(stateDir, readId), file);
+			if (retiredListingReads.has(key)) {
+				await unlink(backgroundListingPath(stateDir, readId)).catch(() => {});
+				return undefined;
+			}
+			return recorded;
+		})
+		.catch(() => undefined)
+		.finally(() => {
+			if (listingReadsInFlight.get(key)?.settled === settled) listingReadsInFlight.delete(key);
+			retiredListingReads.delete(key);
+		});
+	listingReadsInFlight.set(key, {
+		settled,
+		cancel: () => {
+			cancelled = true;
+			cancel();
+		},
+	});
+}
+
+/** The chain marker fields that record a generation's listing. */
+export type ListingMarkerFields = Pick<
+	WorktreeChainMarker,
+	"worktreeListingDigest" | "worktreeListingFixedAt" | "backgroundListing"
+>;
+
+/**
+ * The chain marker fields that record `listing` for the generation `snapshotId` names: the listing itself once read, or,
+ * while it is still read in the background (`inBackground`), the read it belongs to (see {@link recordBackgroundListing}).
+ */
+export async function listingFieldsForMarker(
+	stateDir: string,
+	snapshotId: string,
+	listing: Promise<RecordedListing | undefined>,
+	options: { readonly inBackground: boolean; readonly cancel?: () => void },
+): Promise<ListingMarkerFields> {
+	if (options.inBackground) {
+		const readId = randomUUID();
+		recordBackgroundListing(stateDir, snapshotId, readId, listing, options.cancel);
+		return { backgroundListing: { snapshotId, readId } };
+	}
+	const recorded = await listing;
+	return recorded === undefined
+		? {}
+		: { worktreeListingDigest: recorded.digest, worktreeListingFixedAt: recorded.fixedAt };
+}
+
+/**
+ * The listing a check compares the mounted worktree with for the generation `marker` records: the one its save, init
+ * or restore recorded, including one a restore or init read in the background. While this process still reads that one,
+ * the check waits for it, or with `whileRead: "stop"` (a save, which records the listing of its own copy instead) stops
+ * the read and gets `undefined`. `undefined` when there is none or the marker's fields aren't well formed, so the check
+ * keeps its stricter rule.
+ */
+export async function recordedListingOf(
+	stateDir: string,
+	marker: WorktreeChainMarker | undefined,
+	options: { readonly whileRead?: "wait" | "stop" } = {},
+): Promise<RecordedListing | undefined> {
+	if (marker === undefined) return undefined;
+	const digest: unknown = marker.worktreeListingDigest;
+	const fixedAt: unknown = marker.worktreeListingFixedAt;
+	if (digest !== undefined && digest !== null) {
+		return typeof digest === "string" && SHA256_HEX_PATTERN.test(digest) && isClockReading(fixedAt)
+			? { digest, fixedAt }
+			: undefined;
+	}
+	const atMount: unknown = marker.backgroundListing;
+	if (atMount === null || typeof atMount !== "object") return undefined;
+	const { snapshotId, readId } = atMount as Partial<Record<"snapshotId" | "readId", unknown>>;
+	if (snapshotId !== marker.snapshotId || typeof readId !== "string" || !READ_ID_PATTERN.test(readId))
+		return undefined;
+	const inFlight = listingReadsInFlight.get(listingReadKey(stateDir, readId));
+	if (inFlight !== undefined) {
+		if (options.whileRead !== "stop") return await inFlight.settled;
+		inFlight.cancel();
+		return undefined;
+	}
+	if (!(await assertPrivateStateFolder(dirname(resolve(stateDir)))) || !(await assertPrivateStateFolder(stateDir))) {
+		return undefined;
+	}
+	let file: Partial<Record<keyof BackgroundListingFile, unknown>> | null;
+	try {
+		file = JSON.parse(await readFile(backgroundListingPath(stateDir, readId), "utf8")) as typeof file;
+	} catch {
+		return undefined;
+	}
+	if (
+		file === null ||
+		typeof file !== "object" ||
+		file.version !== 1 ||
+		file.snapshotId !== snapshotId ||
+		file.readId !== readId ||
+		typeof file.digest !== "string" ||
+		!SHA256_HEX_PATTERN.test(file.digest) ||
+		!isClockReading(file.fixedAt)
+	) {
+		return undefined;
+	}
+	return { digest: file.digest, fixedAt: file.fixedAt };
+}
+
+/**
+ * How old a background listing file that no chain marker names must be before writing a marker removes it: far longer
+ * than any read takes, so a file a read just wrote for a marker about to be written is never taken for a leftover.
+ */
+const ORPHAN_LISTING_AGE_MS = 60 * 60 * 1000;
+
 export async function writeChainMarker(stateDir: string, marker: WorktreeChainMarker): Promise<void> {
 	await ensurePrivateMarkerFolders(stateDir);
+	const previous = await readChainMarker(stateDir).catch(() => undefined);
 	await writeJsonAtomic(chainMarkerPath(stateDir), marker);
+	const current: unknown = marker.backgroundListing?.readId;
+	// The listing the replaced marker named is retired once the new marker is in place (until then, say when a save
+	// fails before it writes its marker, it stays current), and a read of this process still running for it keeps nothing.
+	const previousRead: unknown = previous?.backgroundListing?.readId;
+	if (typeof previousRead === "string" && READ_ID_PATTERN.test(previousRead) && previousRead !== current) {
+		if (listingReadsInFlight.has(listingReadKey(stateDir, previousRead))) {
+			retiredListingReads.add(listingReadKey(stateDir, previousRead));
+		}
+		await unlink(backgroundListingPath(stateDir, previousRead)).catch(() => {});
+	}
+	// A read in another process that ended after its marker was replaced leaves a file nothing reads: one that old is
+	// removed.
+	const names = await readdir(stateDir).catch(() => [] as string[]);
+	for (const name of names) {
+		if (!name.startsWith(BACKGROUND_LISTING_PREFIX) || !name.endsWith(".json")) continue;
+		const readId = name.slice(BACKGROUND_LISTING_PREFIX.length, -".json".length);
+		if (!READ_ID_PATTERN.test(readId) || readId === current) continue;
+		const st = await lstat(join(stateDir, name)).catch(() => undefined);
+		if (st === undefined || !st.isFile() || Date.now() - st.mtimeMs < ORPHAN_LISTING_AGE_MS) continue;
+		// Nor one that a save's pending marker (which a restart adopts) or the marker in place names right before it goes.
+		// The pending marker is read first: adopting it writes the chain marker before it clears the pending one, so a
+		// listing that moves from one to the other is seen in at least one of the two reads.
+		const pending = await readPendingSaveMarker(stateDir).catch(() => undefined);
+		if (pending?.backgroundListing?.readId === readId) continue;
+		const inPlace = await readChainMarker(stateDir).catch(() => undefined);
+		if (inPlace?.backgroundListing?.readId === readId) continue;
+		await unlink(join(stateDir, name)).catch(() => {});
+	}
 }
 
 export async function readPendingSaveMarker(stateDir: string): Promise<WorktreeChainMarker | undefined> {
@@ -384,13 +585,21 @@ export async function tempOwnerName(): Promise<string> {
  * when the process that made them ran on this machine in this process ID space and is no longer running. Entries made
  * elsewhere, or named without an owner tag, are never removed: their process can't be judged from here.
  */
+/** What a sweep of temporary entries may do beyond removing them. */
+export interface StaleSweepOptions {
+	/** Leaves a stale entry in place when it answers true, for example while a volume is still mounted in it. */
+	readonly keep?: (path: string) => Promise<boolean>;
+	/**
+	 * Detaches what a killed process left attached in the listing staging folder `staging` (see
+	 * LISTING_STAGING_PREFIX), before the sweep removes the folder piece by piece.
+	 */
+	readonly reclaimStaleAttach?: (staging: string) => Promise<void>;
+}
+
 export async function sweepStalePidTempEntries(
 	dir: string,
 	prefix: string | readonly string[],
-	options: {
-		/** Leaves a stale entry in place when it answers true, for example while a volume is still mounted in it. */
-		readonly keep?: (path: string) => Promise<boolean>;
-	} = {},
+	options: StaleSweepOptions = {},
 ): Promise<void> {
 	const prefixes = typeof prefix === "string" ? [prefix] : prefix;
 	let names: string[];
@@ -409,11 +618,28 @@ export async function sweepStalePidTempEntries(
 		const pid = Number(match[1]);
 		if (isProcessAlive(pid)) continue;
 		if (options.keep !== undefined && (await options.keep(join(dir, name)))) continue;
+		if (matched === MOUNT_STAGING_PREFIX || matched === LISTING_STAGING_PREFIX) {
+			// Only a real folder of this account that no other account can change is entered: a link, or a folder someone
+			// else could put a link in, would point the removals below at another folder.
+			if (!(await isOwnPrivateFolder(join(dir, name)))) continue;
+		}
 		if (matched === MOUNT_STAGING_PREFIX) {
 			// A folder a copy was mounted in is only ever removed folder by folder: removing one that still holds a
-			// mount fails instead of reaching into the copy.
-			await rmdir(join(dir, name, "mnt")).catch(() => {});
+			// mount fails instead of reaching into the copy. The copy a killed process (or a failed unmount) left mounted
+			// there is detached first.
+			await options.reclaimStaleAttach?.(join(dir, name)).catch(() => {});
+			try {
+				await rmdir(join(dir, name, "mnt"));
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") continue;
+			}
+			await unlink(listingStagingImageRecord(join(dir, name))).catch(() => {});
 			await rmdir(join(dir, name)).catch(() => {});
+			continue;
+		}
+		if (matched === LISTING_STAGING_PREFIX) {
+			await options.reclaimStaleAttach?.(join(dir, name)).catch(() => {});
+			await removeListingStaging(join(dir, name));
 			continue;
 		}
 		// Read right before removing: without the list of mounts nothing shows that the entry holds no mounted copy.
@@ -427,6 +653,56 @@ export async function sweepStalePidTempEntries(
 
 /** The prefix of the private folders a save mounts a copy of a worktree image in to replay its log. */
 const MOUNT_STAGING_PREFIX = ".atomic-logclean-";
+
+/** Whether `path` is a real folder (not a link) of this account that no other account can write. */
+async function isOwnPrivateFolder(path: string): Promise<boolean> {
+	const st = await lstat(path).catch(() => undefined);
+	if (st === undefined || st.isSymbolicLink() || !st.isDirectory()) return false;
+	if (process.platform === "win32") return true;
+	return st.uid === process.getuid?.() && (st.mode & 0o022) === 0;
+}
+
+/**
+ * The prefix of the private folders beside a worktree image where Atomic attaches an image read-only to read its file
+ * listing: the volume at `mnt`, below the private folder so no other account reaches its files whatever the volume's own
+ * permissions say, the private copy it attaches, if any, at `copy.img`, and the path of the image it attaches in `image`.
+ */
+export const LISTING_STAGING_PREFIX = ".atomic-listing-";
+
+/** Where a listing staging folder (see {@link LISTING_STAGING_PREFIX}) attaches its volume. */
+export function listingStagingMountFolder(staging: string): string {
+	return join(staging, "mnt");
+}
+
+/** Where a listing staging folder (see {@link LISTING_STAGING_PREFIX}) keeps its private copy of an image. */
+export function listingStagingCopy(staging: string): string {
+	return join(staging, "copy.img");
+}
+
+/**
+ * The file in a listing staging folder (see {@link LISTING_STAGING_PREFIX}) that names the image file attached at its
+ * `mnt`, written before the attach: the only image a later sweep may detach there.
+ */
+export function listingStagingImageRecord(staging: string): string {
+	return join(staging, "image");
+}
+
+/**
+ * Removes a listing staging folder piece by piece, and only once its `mnt` folder can be removed: a folder that still
+ * holds an attached volume can't, so the copy attached there and the folder stay for a later attempt. `true` when
+ * nothing is attached there any more.
+ */
+export async function removeListingStaging(staging: string): Promise<boolean> {
+	try {
+		await rmdir(listingStagingMountFolder(staging));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") return false;
+	}
+	await unlink(listingStagingCopy(staging)).catch(() => {});
+	await unlink(listingStagingImageRecord(staging)).catch(() => {});
+	await rmdir(staging).catch(() => {});
+	return true;
+}
 
 /**
  * The mount points `/proc/self/mountinfo` lists. Throws when it can't be read or lists none (every Linux system has a
@@ -452,6 +728,7 @@ const IMAGE_TEMP_PREFIXES = [
 	".atomic-clean-",
 	".atomic-copy-probe-",
 	MOUNT_STAGING_PREFIX,
+	LISTING_STAGING_PREFIX,
 	".atomic-marker-",
 	".atomic-fscheck-",
 ] as const;
@@ -461,9 +738,12 @@ const IMAGE_TEMP_PREFIXES = [
  * mkfs, clean, log-cleaning and file-system-check images, quick-copy probes and half-written markers. Only entries
  * whose process ID is no longer running.
  */
-export async function sweepStaleImageTempFiles(dirs: readonly string[]): Promise<void> {
+export async function sweepStaleImageTempFiles(
+	dirs: readonly string[],
+	options: StaleSweepOptions = {},
+): Promise<void> {
 	for (const dir of new Set(dirs)) {
-		await sweepStalePidTempEntries(dir, IMAGE_TEMP_PREFIXES);
+		await sweepStalePidTempEntries(dir, IMAGE_TEMP_PREFIXES, options);
 	}
 }
 
@@ -473,7 +753,7 @@ export async function sweepStaleImageTempFiles(dirs: readonly string[]): Promise
  * worktree is saved again. Covers the image temp files, staged restore images, and the save, restore and fork scratch
  * folders. Only entries whose process ID is no longer running; images a restore moved aside are never touched.
  */
-export async function sweepStaleWorktreeFolders(imageDir: string): Promise<void> {
+export async function sweepStaleWorktreeFolders(imageDir: string, options: StaleSweepOptions = {}): Promise<void> {
 	const root = resolve(imageDir);
 	// Only an image folder no other account can change is swept: in a shared one, a worktree-named link another
 	// account put there would point the sweep at any folder of yours.
@@ -484,23 +764,18 @@ export async function sweepStaleWorktreeFolders(imageDir: string): Promise<void>
 	} catch {
 		return;
 	}
-	await sweepStaleImageTempFiles([root]);
+	await sweepStaleImageTempFiles([root], options);
 	await sweepStalePidTempEntries(join(root, ".atomic-fork-tmp"), "fork-");
 	for (const name of names) {
 		if (!WORKTREE_ID_PATTERN.test(name)) continue;
 		const folder = join(root, name);
-		if (
-			!(await lstat(folder).then(
-				(st) => st.isDirectory(),
-				() => false,
-			))
-		)
-			continue;
-		await sweepStalePidTempEntries(folder, [
-			...IMAGE_TEMP_PREFIXES,
-			".atomic-restore-stage-",
-			".atomic-restore-discard-",
-		]);
+		// Only a worktree folder that is itself private: a link, or a folder another account can write, is never entered.
+		if (!(await assertPrivateStateFolder(folder).catch(() => false))) continue;
+		await sweepStalePidTempEntries(
+			folder,
+			[...IMAGE_TEMP_PREFIXES, ".atomic-restore-stage-", ".atomic-restore-discard-"],
+			options,
+		);
 		await sweepStalePidTempEntries(join(folder, ".atomic-save-tmp"), "save-");
 		await sweepStalePidTempEntries(join(folder, ".atomic-restore-tmp"), "wake-");
 	}

@@ -47,7 +47,16 @@ import { basename, dirname, join, parse, resolve } from "node:path";
 import { promisify } from "node:util";
 import { createTimeoutSignal, sleepFor } from "@bastani/atomic-timers";
 import { missingToolsError } from "./host-tools.js";
-import { isPathConfinedUnder, readLinuxMountPoints, tempOwnerName } from "./markers.js";
+import {
+	isPathConfinedUnder,
+	LISTING_STAGING_PREFIX,
+	listingStagingCopy,
+	listingStagingImageRecord,
+	listingStagingMountFolder,
+	readLinuxMountPoints,
+	removeListingStaging,
+	tempOwnerName,
+} from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import {
 	type SnapshotCheckpointContext,
@@ -59,6 +68,7 @@ import {
 	type WorktreeImageFormat,
 } from "./types.js";
 import { chainVhdxIdentity, randomVhdxIdentity, readVhdxIdentity, setVhdxIdentity } from "./vhdx-identity.js";
+import type { WorktreeListing } from "./worktree-changes.js";
 
 const fstatAsync = promisify(fstatCallback);
 
@@ -964,6 +974,8 @@ async function cleanClonedLinuxXfsLog(clonePath: string, signal?: AbortSignal): 
 	let failure: unknown;
 	try {
 		await mkdir(logCleanDir, { mode: 0o700 });
+		// Names the copy mounted here, so a later save can detach it if this process is killed or the unmount fails.
+		await writeFile(listingStagingImageRecord(stagingDir), resolve(clonePath), { mode: 0o600, flag: "wx" });
 		await runLinuxPrivileged(
 			"mount",
 			["-o", "loop,nouuid,nosuid,nodev,noexec,noatime", clonePath, logCleanDir],
@@ -995,14 +1007,15 @@ async function cleanClonedLinuxXfsLog(clonePath: string, signal?: AbortSignal): 
 				code: "io",
 				message:
 					`A private copy of the worktree image is still mounted at "${logCleanDir}", so this save was not ` +
-					`published. Unmount it with \`sudo umount ${quoteShellWord(logCleanDir)}\`, then remove the folder ` +
-					`"${stagingDir}" and save again.`,
+					"published. You can save again now; a save after this process has ended detaches the copy and removes " +
+					`"${stagingDir}". To detach it sooner, run \`sudo umount ${quoteShellWord(logCleanDir)}\`.`,
 				retryable: false,
 				...(failure !== undefined ? { cause: failure } : {}),
 			});
 		}
 	}
 	await rmdir(logCleanDir).catch(() => {});
+	await unlink(listingStagingImageRecord(stagingDir)).catch(() => {});
 	await rmdir(stagingDir).catch(() => {});
 	if (failure !== undefined) throw failure;
 }
@@ -2369,7 +2382,187 @@ export async function attachImageReadOnly(
 		}
 		return detach;
 	}
+	if (format === "xfs-raw" && process.platform === "linux") {
+		// A read-only loop device: nothing, not even the file system's own log, writes the image. An image whose log still
+		// needs replaying is refused, and the caller falls back to its stricter rule.
+		const undoPartialAttach = () =>
+			runLinuxPrivileged("umount", [folder], `unmount "${folder}"`, undefined, "/").catch(() => undefined);
+		try {
+			await runLinuxPrivileged(
+				"mount",
+				["-o", "loop,ro,nouuid,nosuid,nodev,noexec,noatime", imagePath, folder],
+				`attach "${imagePath}" read-only at "${folder}"`,
+				signal,
+				"/",
+			);
+		} catch (error) {
+			if (await isLinuxMountPointMounted(folder).catch(() => false)) await undoPartialAttach();
+			throw error;
+		}
+		return async () => {
+			await runLinuxPrivileged("umount", [folder], `unmount the read-only attach of "${imagePath}"`, undefined, "/");
+		};
+	}
 	throw new Error(`Atomic has no read-only attach for "${format}" images.`);
+}
+
+/**
+ * A private quick (reflink) copy of the Linux worktree image at `imagePath`, made in a new listing staging folder
+ * beside it (see LISTING_STAGING_PREFIX in markers.ts), whose path this returns; `undefined` where the folder can't make
+ * a quick copy. Nothing else opens the copy, so it keeps exactly what the image held when it was copied.
+ */
+export async function stageLinuxImageCopy(imagePath: string): Promise<string | undefined> {
+	if (process.platform !== "linux") return undefined;
+	let staging: string | undefined;
+	try {
+		staging = await mkdtemp(join(dirname(imagePath), `${LISTING_STAGING_PREFIX}${await tempOwnerName()}-`));
+		await copyFile(
+			imagePath,
+			listingStagingCopy(staging),
+			fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE_FORCE,
+		);
+		return staging;
+	} catch {
+		if (staging !== undefined) await removeListingStaging(staging);
+		return undefined;
+	}
+}
+
+/**
+ * Detaches the read-only image a killed Atomic process left attached in the listing staging folder `staging` (see
+ * LISTING_STAGING_PREFIX in markers.ts), so a sweep can then remove the folder. Detaches only when the folder is a real
+ * folder of this account (no link anywhere in its path), exactly one mount sits at its `mnt`, and that mount is a
+ * read-only XFS loop mount of exactly the image the folder's `image` record names; anything else stays.
+ */
+export async function detachStaleListingAttach(staging: string): Promise<void> {
+	if (process.platform !== "linux") return;
+	const path = resolve(staging);
+	const st = await lstat(path).catch(() => undefined);
+	if (st === undefined || !st.isDirectory() || st.uid !== process.getuid?.()) return;
+	const recordPath = listingStagingImageRecord(path);
+	const record = await lstat(recordPath).catch(() => undefined);
+	if (record === undefined || !record.isFile()) return;
+	const expected = (await readFile(recordPath, "utf8").catch(() => "")).trim();
+	if (expected === "") return;
+	const folder = listingStagingMountFolder(path);
+	const mountInfo = await readFile("/proc/self/mountinfo", "utf8").catch(() => "");
+	// mountinfo shows paths with every link resolved, so a staging path through a link matches nothing.
+	const mounts = mountInfo
+		.split("\n")
+		.map((line) => {
+			const sep = line.indexOf(" - ");
+			if (sep < 0) return undefined;
+			const left = line.slice(0, sep).split(" ");
+			const [fsType, source] = line.slice(sep + 3).split(" ");
+			return { mountPoint: left[4]?.replace(/\\040/gu, " "), options: left[5] ?? "", fsType, source: source ?? "" };
+		})
+		.filter((mount) => mount?.mountPoint === folder);
+	if (mounts.length !== 1) return;
+	const mount = mounts[0]!;
+	// A log replay mounts its own private copy read-write; anything else mounted here must be read-only.
+	const ownCopyReadWrite = basename(path).startsWith(".atomic-logclean-");
+	if (
+		(!ownCopyReadWrite && !mount.options.split(",").includes("ro")) ||
+		mount.fsType !== "xfs" ||
+		!/^\/dev\/loop\d+$/u.test(mount.source)
+	) {
+		return;
+	}
+	const backing = (await readFile(`/sys/block/${basename(mount.source)}/loop/backing_file`, "utf8").catch(() => ""))
+		.trim()
+		.replace(/ \(deleted\)$/u, "");
+	if (backing !== expected) return;
+	await runLinuxPrivileged("umount", [folder], `detach the read-only image at "${folder}"`, undefined, "/");
+}
+
+/**
+ * Whether the disk image at `imagePath` is attached anywhere on this machine: a Linux loop device backed by it, an
+ * `hdiutil` attach of it on macOS, or `Get-DiskImage` on Windows. `undefined` when that can't be told.
+ */
+export async function imageAttachedAnywhere(
+	imagePath: string,
+	format: WorktreeImageFormat,
+): Promise<boolean | undefined> {
+	const target = resolve(imagePath);
+	try {
+		if (format === "xfs-raw") {
+			if (process.platform !== "linux") return undefined;
+			const devices = (await readdir("/sys/block")).filter((name) => /^loop\d+$/u.test(name));
+			let unknown = false;
+			for (const device of devices) {
+				let backing: string;
+				try {
+					backing = await readFile(`/sys/block/${device}/loop/backing_file`, "utf8");
+				} catch (error) {
+					// A loop device with no file attached, or one that went away meanwhile, has no backing file; any other
+					// failure leaves the answer unknown.
+					if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") unknown = true;
+					continue;
+				}
+				if (backing.trim().replace(/ \(deleted\)$/u, "") === target) return true;
+			}
+			return unknown ? undefined : false;
+		}
+		if (format === "apfs-sparseimage") {
+			const info = await runCommandAsync("hdiutil", ["info"]);
+			if (info.exitCode !== 0) return undefined;
+			const real = await realpath(target).catch(() => target);
+			return info.stdout
+				.split("\n")
+				.filter((line) => /^image-path\s*:/u.test(line))
+				.some((line) => {
+					const shown = line.slice(line.indexOf(":") + 1).trim();
+					return shown === target || shown === real;
+				});
+		}
+		const res = await runCommandAsync("powershell.exe", [
+			"-NoProfile",
+			"-NonInteractive",
+			"-ExecutionPolicy",
+			"Bypass",
+			"-Command",
+			`$d = Get-DiskImage -ImagePath ${psEscapeSingle(target)} -ErrorAction Stop; if ($d.Attached) { 'True' } else { 'False' }`,
+		]);
+		const answer = res.stdout.trim();
+		return res.exitCode === 0 && (answer === "True" || answer === "False") ? answer === "True" : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+const stillAttachedErrors = new WeakSet<object>();
+
+/**
+ * The error for an image Atomic attached read-only at `folder` and could not confirm detached: until it is detached,
+ * nothing may attach the image again (see {@link isStillAttachedError}).
+ */
+export function stillAttachedError(
+	imagePath: string,
+	format: WorktreeImageFormat,
+	folder: string,
+	cause: unknown,
+): SnapshotError {
+	const detach =
+		format === "apfs-sparseimage"
+			? `hdiutil detach ${quoteShellWord(folder, "darwin")}`
+			: format === "vhdx-ntfs"
+				? `Dismount-DiskImage -ImagePath ${quoteShellWord(imagePath, "win32")}`
+				: `sudo umount ${quoteShellWord(folder, "linux")}`;
+	const error = new SnapshotError({
+		code: "io",
+		message:
+			`The disk image "${imagePath}" may still be attached read-only, at "${folder}" where Atomic read its files or ` +
+			`elsewhere. Detach it with \`${detach}\`, then try again.`,
+		retryable: false,
+		cause,
+	});
+	stillAttachedErrors.add(error);
+	return error;
+}
+
+/** Whether `error` says an image may still be attached read-only, so nothing may attach or mount it now. */
+export function isStillAttachedError(error: unknown): boolean {
+	return typeof error === "object" && error !== null && stillAttachedErrors.has(error);
 }
 
 /** `name (pid N)` for each `HOLDER<tab><pid><tab><name>` line, one per process (the first name found for it). */
@@ -3541,6 +3734,14 @@ export interface QuiescedImageTarget {
 	readonly attestation?: unknown;
 }
 
+/** How a save reads the listing of the content it saved (see withQuiescedImage). */
+export interface SavedContentListing {
+	/** The detached image's listing, `undefined` when it can't be read; throws only while it may still be attached. */
+	readonly detached: (imagePath: string) => Promise<WorktreeListing | undefined>;
+	/** The listing of the copy in a listing staging folder, which it then removes. Never rejects. */
+	readonly stagedCopy: (staging: string, signal: AbortSignal) => Promise<WorktreeListing | undefined>;
+}
+
 /** What `withQuiescedImage` hands back besides the diff callback's value. */
 export interface QuiescedImageOutcome<T> {
 	readonly value: T;
@@ -3565,6 +3766,14 @@ export interface QuiescedImageOutcome<T> {
 	 * on, so what was written there meanwhile is kept next to the worktree instead of being hidden.
 	 */
 	readonly bareFolder?: boolean;
+	/**
+	 * The listing of the content the diff was taken from, read with `listingOf` from an image nothing could write: a
+	 * private copy of the paused worktree's copy (read in the background) or the detached image before it is mounted
+	 * again. Absent, or resolving `undefined`, when it couldn't be read that way.
+	 */
+	readonly listing?: Promise<WorktreeListing | undefined>;
+	/** Stops `listing` when it is still read in the background (it then resolves `undefined`). */
+	readonly stopListing?: () => void;
 }
 
 /**
@@ -3603,6 +3812,12 @@ export async function withQuiescedImage<T>(
 		readonly allowDetach?: boolean;
 		/** Called as soon as the save has detached the worktree (before it mounts it again, or fails to). */
 		readonly onDetached?: () => void;
+		/**
+		 * Reads the listing of the saved content from an image nothing writes (see image-listing.ts): `detached` from the
+		 * detached image file, `stagedCopy` from a private copy in a listing staging folder. Given only for Atomic's own
+		 * mount, so the outcome carries that listing when the worktree stays mounted.
+		 */
+		readonly listingOf?: SavedContentListing;
 	},
 	fn: (target: QuiescedImageTarget) => Promise<T>,
 ): Promise<QuiescedImageOutcome<T>> {
@@ -3651,7 +3866,7 @@ export async function withQuiescedImage<T>(
 	if (hasFreeze || typeof controller.checkpoint === "function") {
 		quickCopy = await probeQuickImageCopy(dirname(context.imagePath));
 		if (quickCopy.supported) {
-			if (hasFreeze) return await diffFrozenCopy(controller, context, fn);
+			if (hasFreeze) return await diffFrozenCopy(controller, context, fn, undefined, options.listingOf);
 			const value = await diffCheckpointCopy(controller, context, fn);
 			return { value, liveStillMounted: true };
 		}
@@ -3668,10 +3883,18 @@ export async function withQuiescedImage<T>(
 	}
 	const { cleanImageStamp, forcedWhileInUse, bareFolder } = detached;
 	let value: T;
+	let listing: WorktreeListing | undefined;
 	try {
 		await checkImageCopy(controller, context, { path: context.imagePath });
 		value = await fn({ path: context.imagePath });
+		// The saved content's listing, read while the image is still detached: nothing can write it until it is
+		// mounted again below.
+		if (options.listingOf !== undefined) listing = await options.listingOf.detached(context.imagePath);
 	} catch (error) {
+		// An image that may still be attached read-only is mounted again only on Linux, where a read-only loop device
+		// never writes it, so the worktree doesn't stay an empty folder programs could write into. Elsewhere the system
+		// refuses a second attach, and the error says how to detach the first.
+		if (isStillAttachedError(error) && process.platform !== "linux") throw error;
 		throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), { bareFolder });
 	}
 	const writtenWhileDetached = await mountAgainAfterDiff(controller, context, bareFolder);
@@ -3681,6 +3904,7 @@ export async function withQuiescedImage<T>(
 		cleanImageStamp,
 		...(forcedWhileInUse ? { forcedWhileInUse } : {}),
 		...(writtenWhileDetached ? { writtenWhileDetached } : {}),
+		...(options.listingOf !== undefined ? { listing: Promise.resolve(listing) } : {}),
 	};
 }
 
@@ -4017,6 +4241,8 @@ async function diffFrozenCopy<T>(
 	 * long: the copy stops in time to mark the image and resume the worktree within it.
 	 */
 	fullCopyWithinMs?: number,
+	/** Reads the listing of the paused worktree's content from a private quick copy of the copy (see withQuiescedImage). */
+	listingOf?: SavedContentListing,
 ): Promise<QuiescedImageOutcome<T>> {
 	const clonePath = join(
 		dirname(context.imagePath),
@@ -4077,9 +4303,24 @@ async function diffFrozenCopy<T>(
 		) {
 			await cleanClonedLinuxXfsLog(clonePath, context.signal);
 		}
+		// The saved content's listing is read from a quick copy of the copy that only this read opens, so it runs while
+		// the save diffs and uploads, and the copy below is removed on time.
+		const staging = listingOf === undefined ? undefined : await stageLinuxImageCopy(clonePath);
+		const stopListing = new AbortController();
+		const listing =
+			listingOf === undefined
+				? undefined
+				: staging === undefined
+					? Promise.resolve(undefined)
+					: listingOf.stagedCopy(staging, stopListing.signal);
 		await checkImageCopy(controller, context, { path: clonePath });
 		const value = await fn({ path: clonePath });
-		return { value, liveStillMounted: true, ...(cleanImageStamp ? { cleanImageStamp } : {}) };
+		return {
+			value,
+			liveStillMounted: true,
+			...(cleanImageStamp ? { cleanImageStamp } : {}),
+			...(listing !== undefined ? { listing, stopListing: () => stopListing.abort() } : {}),
+		};
 	} finally {
 		await unlink(clonePath).catch(() => {});
 	}
@@ -4097,11 +4338,6 @@ export async function markImageClean(imagePath: string): Promise<BackingFileStat
 }
 
 const CLEAN_MTIME_OFFSET_MS = 10_000;
-
-/** Whether `stamp` was recorded by `markImageClean` (its mtime sits well before its ctime), not read after a write. */
-function stampMarkedClean(stamp: BackingFileStatStamp): boolean {
-	return BigInt(stamp.ctimeNs) - BigInt(stamp.mtimeNs) >= BigInt(CLEAN_MTIME_OFFSET_MS - 1_000) * 1_000_000n;
-}
 
 async function detachForDiff(
 	controller: SnapshotMountController,
@@ -4186,30 +4422,6 @@ async function failedDetachError(
 		shown !== undefined &&
 		(shown.dev !== mountedFolder.dev || shown.ino !== mountedFolder.ino);
 	return await remountAfterFailedRelease(controller, context, error, { bareFolder });
-}
-
-/**
- * Whether nothing has reached the mounted worktree's image since `stamp` was recorded as clean, so a
- * save can skip the pause, the diff and the upload. Only for the built-in Linux mount, where syncfs
- * pushes every completed write in the worktree into the image file (changing its mtime) before the
- * stamp is read. Writes still in flight when the check runs belong to the next save. Only a stamp a
- * save marked clean counts: a stamp read right after a write (for example after a restore mounted the
- * image) could share its time with the next write on a coarse-time file system.
- */
-export async function linuxImageUnchangedSince(
-	context: SnapshotCheckpointContext,
-	stamp: BackingFileStatStamp,
-): Promise<boolean> {
-	if (
-		process.platform !== "linux" ||
-		!stampMarkedClean(stamp) ||
-		!(await isLinuxMountPointMounted(context.mountPoint))
-	) {
-		return false;
-	}
-	if (!(await syncLinuxWorktree(context))) return false;
-	await fdatasyncFile(context.imagePath);
-	return backingFileUnchanged(stamp, await readBackingFileStamp(context.imagePath));
 }
 
 /**
