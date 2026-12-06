@@ -858,6 +858,50 @@ describe("a wake on a real XFS mount", () => {
 			}
 		},
 	);
+
+	test.skipIf(!canMountXfs)("records the listing a sleep save published before it detached the worktree", async () => {
+		const root = makeTempDir("atomic-wake-after-sleep-listing-", xfsRoot);
+		const agentDir = join(root, "agent");
+		mkdirSync(agentDir, { recursive: true });
+		const mountA = join(root, "mnt-a");
+		const mountB = join(root, "mnt-b");
+		const snapshots = {
+			on: true,
+			storage: pathToFileURL(join(root, "store")).toString(),
+			baseCacheDir: join(root, "bases"),
+			imageDir: join(root, "images"),
+			imageSizeBytes: 512 * 1024 * 1024,
+		};
+		const common = { chain: "slept", snapshots, agentDir, env: {} };
+		try {
+			const prepared = await prepareSnapshotBase({
+				imageSizeBytes: snapshots.imageSizeBytes,
+				setup: (mp) => writeFileSync(join(mp, "README.md"), "base\n"),
+				snapshots,
+				agentDir,
+				env: {},
+			});
+			await initSnapshotWorktree({ cwd: mountA, baseId: prepared.base.baseId, ...common });
+			mkdirSync(join(mountA, "src"), { recursive: true });
+			for (let i = 0; i < 20; i += 1) writeFileSync(join(mountA, "src", `f${i}.ts`), `export const v = ${i};\n`);
+			const listingWhileMounted = (await readWorktreeListing(mountA)).digest;
+			const slept = await saveSnapshot({ cwd: mountA, reason: "release", ...common });
+			assert.equal(slept.saved, true, slept.saved ? "" : slept.error.message);
+			if (!slept.saved) throw new Error("unreachable");
+			const manifest = JSON.parse(
+				readFileSync(join(root, "store", "manifests", `${slept.snapshotId}.json`), "utf8"),
+			) as { readonly worktreeListingDigest?: string };
+			assert.equal(manifest.worktreeListingDigest, listingWhileMounted);
+
+			const woke = await restoreSnapshot({ cwd: root, into: mountB, ...common });
+			assert.equal(woke.status, "restored", JSON.stringify(woke));
+			assert.equal((await readWorktreeListing(mountB)).digest, manifest.worktreeListingDigest);
+			const idle = await saveSnapshot({ cwd: mountB, ...common });
+			assert.equal(idle.saved && idle.unchanged, true, "the first save after the wake has nothing to save");
+		} finally {
+			for (const mount of [mountA, mountB]) spawnSync("sudo", ["-n", "umount", mount], { stdio: "ignore" });
+		}
+	});
 });
 
 describe("an idle worktree on a real XFS mount", () => {

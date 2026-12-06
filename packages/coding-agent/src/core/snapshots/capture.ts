@@ -2115,6 +2115,13 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			await waitOutChangeTimeMargin(startedAtMs);
 			fixedAt = await readClock();
 		}
+		// A release save detaches the worktree, so the listing it publishes for a later wake is read before the detach,
+		// after the moment it fixes the content. A write that lands in between leaves the image differing from that
+		// listing, which a wake's later checks then treat as changed.
+		const listingBeforeDetach =
+			releaseMount && fixedAt !== undefined && usesBuiltInMount && process.platform === "linux"
+				? await readListingToRecord(mountPoint, fixedAt, { signal: options.signal }).catch(() => undefined)
+				: undefined;
 		const quiescedOutcome = await (preMountedRawOnly
 			? (async () => {
 					await fdatasyncFile(imagePath);
@@ -2590,6 +2597,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			0,
 		);
 		const worktreeListingDigest = await listingToRecord;
+		const publishedListing = worktreeListingDigest ?? listingBeforeDetach;
 		const manifest: BlockdiffImageManifest = {
 			version: 4,
 			chain,
@@ -2602,7 +2610,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			imageFormat: format,
 			imageBytes: created.targetSize,
 			...(attestation !== undefined ? { attestation } : {}),
-			...(worktreeListingDigest ? { worktreeListingDigest } : {}),
+			...(publishedListing ? { worktreeListingDigest: publishedListing } : {}),
 			base: {
 				baseId: effectiveBase.baseId,
 				rawSha256: effectiveBase.rawSha256,
