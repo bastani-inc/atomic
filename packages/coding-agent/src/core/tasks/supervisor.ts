@@ -1934,11 +1934,11 @@ export class TaskSupervisor {
 		return place && claim ? { ...place, sessionRunning: environment.commandSlots.heldBy(claim.session) } : undefined;
 	}
 	/**
-	 * The owner's session reloads: commands its launches admitted that have not started never start. A queued one whose
-	 * task is admitted is cancelled now, one whose task is still being admitted is cancelled when it is, and one that waits
-	 * for its process permit is cancelled before it runs. A launch that got a slot at once and still waits for its permit
-	 * fails with `SessionReloading`. Their slots and places in the queue go to the next launches. Commands that run go on.
-	 * Resolves once those cancelled now have settled.
+	 * The owner's session reloads: commands whose start was requested before this call continue; every other command its
+	 * launches admitted never starts. A queued one whose task is admitted is cancelled now, one whose task is still being
+	 * admitted is cancelled when it is, and one that waits for its process permit is cancelled before it runs. A launch
+	 * that got a slot at once and still waits for its permit fails with `SessionReloading`. Their slots and places in the
+	 * queue go to the next launches. Resolves once those cancelled now have settled.
 	 */
 	async retireUnstartedCommands(owner: OwnerLease): Promise<void> {
 		const state = this.#owner(owner);
