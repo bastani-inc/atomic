@@ -196,11 +196,11 @@ A save with `--scan-secrets-file` that would also upload a new base refuses with
 
 A host can write the keys to a private folder for one command and delete them afterwards:
 
-1. Set the keys, base64 encoded, in shell variables of your shell (don't export them):
+1. Read the keys, base64 encoded, into shell variables of your shell, so they stay out of its history (don't export them). Each `read` waits for you to paste a key and press Enter:
 
    ```bash
-   STORAGE_KEY_BASE64='...'
-   BASE_KEY_BASE64='...'
+   read -rs STORAGE_KEY_BASE64
+   read -rs BASE_KEY_BASE64
    ```
 
 2. Write each key to a file only you can read:
@@ -227,7 +227,7 @@ A host can write the keys to a private folder for one command and delete them af
    rm -rf "$KEY_DIR"
    ```
 
-Replace `'...'` with the keys, `BASE_URL` with the base store's URL, and `CHAIN_ID`, `HELPER_SLOT_DIR` and `SLOT` as in the steps above. On Linux, prefer a folder on a `tmpfs` file system, such as one under `/run/user/$(id -u)`, so the keys never reach a disk.
+Replace `BASE_URL` with the base store's URL, and `CHAIN_ID`, `HELPER_SLOT_DIR` and `SLOT` as in the steps above. On Linux, prefer a folder on a `tmpfs` file system, such as one under `/run/user/$(id -u)`, so the keys never reach a disk.
 
 Pass keys one way only: a command given either flag and `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY` refuses with `invalid-setting`, naming both. `--base-encryption-key-file` without `--base-storage` refuses too, because prepared bases are then in the storage, under its key. Through the SDK, `encryption.keyFile` and `baseEncryption` follow the same rules.
 
