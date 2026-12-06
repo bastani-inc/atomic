@@ -949,6 +949,21 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 		assert.equal(run({ kinds: ["folder"], rules: "D:AI(D;OICI;0x6;;;S-1-1-0)" }).answer, "DENIED");
 	});
 
+	test("only a deny set on the folder itself, ahead of anything that lets everyone add entries, counts", () => {
+		const answer = (rules: string) => run({ kinds: ["folder"], rules }).answer!;
+		assert.match(answer("D:AI(D;OICIID;0x6;;;WD)(A;OICIID;FA;;;BA)"), /^NOT_DENIED\t/u, "inherited");
+		assert.match(answer("D:(A;OICI;0x6;;;WD)(D;OICI;0x6;;;WD)"), /^NOT_DENIED\t/u, "everyone allowed first");
+		assert.match(answer("D:(A;OICI;FA;;;BU)(D;OICI;0x6;;;WD)"), /^NOT_DENIED\t/u, "users allowed first");
+		assert.match(answer("D:(A;OICI;0x1301bf;;;AU)(D;OICI;DCLC;;;WD)"), /^NOT_DENIED\t/u, "signed-in users first");
+		assert.equal(answer("D:PAI(D;OICI;0x6;;;WD)(A;OICI;FA;;;BU)(A;OICIID;FA;;;BA)"), "DENIED", "deny first");
+		assert.equal(answer("D:(A;OICI;FA;;;BA)(D;OICI;0x6;;;WD)"), "DENIED", "administrators alone allowed first");
+		assert.equal(
+			answer("O:BAG:SYD:(D;OICI;0x6;;;WD)S:(D;OICI;0x6;;;WD)"),
+			"DENIED",
+			"the owner and audit parts are read past",
+		);
+	});
+
 	test("a link at the folder is left alone, before icacls touches anything", () => {
 		const { answer, icacls } = run({ kinds: ["link"], rules: everyoneDenied });
 		assert.match(answer!, /^NOT_DENIED\tit is a link/u);
