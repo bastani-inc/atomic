@@ -831,7 +831,7 @@ describe("atomic snapshots status", () => {
 		assert.ok(!status.out.some((line) => line.startsWith("Warning:")), status.out.join("\n"));
 		assert.ok(
 			status.out.includes(
-				"Turn-end snapshots: on (after each turn that writes files, and after each reply that runs no tool)",
+				"Turn-end snapshots: on (after each turn that writes files, and after a reply that runs no tool unless an earlier turn of that reply saved)",
 			),
 			status.out.join("\n"),
 		);

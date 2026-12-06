@@ -155,6 +155,21 @@ describe("turn-end snapshots of an active session", () => {
 		);
 	});
 
+	test("a reply after a turn that already saved in the same run isn't saved again; the next reply is", async () => {
+		const { turn, reply, snapshotEvents } = await activeSession();
+		turnEnd.outcomes = [saved(1), saved(2)];
+		// One prompt: a turn that writes a file (saved), then the reply that ends the run (skipped). Anything a
+		// background program started by the first turn writes after its save waits for the next save.
+		await turn("one");
+		assert.equal(turnEnd.saves, 1);
+		await reply("anything else?");
+		assert.equal(turnEnd.saves, 2, "a new prompt's tool-free reply saves");
+		assert.deepEqual(
+			snapshotEvents().map((event) => event.type),
+			["snapshot_saved", "snapshot_saved"],
+		);
+	});
+
 	test("a worktree whose saves happen at sleep or close takes no turn-end save", async () => {
 		const { turn, snapshotEvents } = await activeSession();
 		turnEnd.supported = false;
