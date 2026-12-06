@@ -2007,11 +2007,10 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 		]);
 		await writer.close();
 
-		const v1Path = join(
-			jsonlDir,
-			`--${PROJECT.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`,
-			"2026-11-01T00-00-00-000Z_old-v1.jsonl",
-		);
+		// A format-1 file in the project folder an earlier version named.
+		const v1Folder = join(jsonlDir, `--${PROJECT.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`);
+		mkdirSync(v1Folder, { recursive: true });
+		const v1Path = join(v1Folder, "2026-11-01T00-00-00-000Z_old-v1.jsonl");
 		writeFileSync(
 			v1Path,
 			`${JSON.stringify({ type: "session", version: 1, id: "old-v1", timestamp: new Date(BASE).toISOString(), cwd: PROJECT })}\n${JSON.stringify({ type: "message", timestamp: new Date(BASE + 1000).toISOString(), message: { role: "user", content: "v1 message", timestamp: BASE + 1000 } })}\n`,
