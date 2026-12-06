@@ -16,6 +16,7 @@ import {
 } from "@bastani/atomic";
 import { registerFauxProvider } from "@bastani/atomic-ai/compat";
 import { afterEach, describe, test } from "vitest";
+import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import { announceSessionSnapshots } from "../../packages/coding-agent/src/core/agent-session-snapshots.js";
 import { attachImageReadOnly } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
@@ -336,12 +337,57 @@ describe("going back in a conversation and restoring that point's files", () => 
 		announceSessionSnapshots(reopened);
 
 		assert.equal(notices.length, 1);
-		assert.match(notices[0]!, /had left 2 read-only copies of saved versions attached; Atomic detached them\./u);
+		assert.match(
+			notices[0]!,
+			/had left 2 read-only copies of saved versions attached; Atomic detached them\. A restore of files that stopped part way left a read-only copy attached at /u,
+		);
 		assert.match(
 			notices[0]!,
 			/left a read-only copy attached at ".*target\/files" that Atomic couldn't detach: .*holds ".*other\.img", not the copy .* To detach it, run `sudo umount /u,
 		);
+		assert.equal(notices[0]!.match(/couldn't detach/gu)?.length, 1, "only the copy it couldn't detach is named");
 		assert.equal(existsSync(killed), false, "the detached copies' folder is gone");
 		assert.equal(existsSync(join(foreign, "target", "files", "app.js")), true, "the other image stays attached");
+	});
+
+	test("`atomic snapshots status` in a worktree detaches a copy a killed restore left attached, and says so", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const ws = await snapshotWorktree(xfsRoot);
+		const { stateDir } = await resolveWorktreeStateDir(ws.snapshots.imageDir!, ws.cwd);
+		const staging = join(stateDir, `.atomic-restore-files-2147483646-${await tempOwnerTag()}-AbCdEf`);
+		const copyDir = join(staging, "target");
+		mkdirSync(join(copyDir, "files"), { recursive: true });
+		const imagePath = join(copyDir, "generation.img");
+		copyFileSync(join(stateDir, "worktree.img"), imagePath);
+		writeFileSync(
+			join(copyDir, "copy.json"),
+			JSON.stringify({ version: 1, format: "xfs-raw", imagePath, folder: join(copyDir, "files") }),
+		);
+		await attachImageReadOnly(imagePath, "xfs-raw", join(copyDir, "files"));
+		cleanups.push(() => unmount(join(copyDir, "files")));
+		const out: string[] = [];
+
+		const code = await runSnapshotsCommand(["status"], {
+			cwd: ws.cwd,
+			agentDir: ws.agentDir,
+			env: {
+				ATOMIC_SNAPSHOTS: "1",
+				ATOMIC_SNAPSHOTS_STORAGE: ws.snapshots.storage!,
+				ATOMIC_SNAPSHOTS_IMAGE_DIR: ws.snapshots.imageDir!,
+				ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: ws.snapshots.baseCacheDir!,
+			},
+			stdout: (line) => out.push(line),
+			stderr: (line) => out.push(line),
+		});
+
+		assert.equal(code, 0, out.join("\n"));
+		assert.ok(
+			out.includes(
+				`Detached the read-only copy a stopped restore of files had left at "${join(copyDir, "files")}".`,
+			),
+			out.join("\n"),
+		);
+		assert.equal(existsSync(staging), false, "the copy's folder is gone");
 	});
 });

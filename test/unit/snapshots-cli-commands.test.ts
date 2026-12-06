@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import {
+	chmodSync,
 	closeSync,
 	copyFileSync,
 	existsSync,
@@ -581,19 +582,18 @@ describe("atomic snapshots status", () => {
 			manifestSha256: "",
 			imagePath: join(ws.imageDir, "worktree.img"),
 		} as Parameters<typeof writeChainMarker>[1]);
-		// A dead restore's copy whose record says macOS made it: hdiutil can't check it here, so it stays.
-		const copyDir = join(stateDir, `.atomic-restore-files-2147483640-${await tempOwnerTag()}-AbCdEf`, "target");
-		mkdirSync(join(copyDir, "files"), { recursive: true });
+		const tag = await tempOwnerTag();
+		// A dead restore's copy whose folder isn't a plain folder any more: Atomic won't detach it.
+		const copyDir = join(stateDir, `.atomic-restore-files-2147483640-${tag}-AbCdEf`, "target");
+		mkdirSync(copyDir, { recursive: true });
+		writeFileSync(join(copyDir, "files"), "not a folder");
+		// Another dead restore's, whose record names no image: the record is ignored, and nothing is attached there.
+		const unrecorded = join(stateDir, `.atomic-restore-files-2147483641-${tag}-AbCdEf`);
+		mkdirSync(join(unrecorded, "target"), { recursive: true });
 		writeFileSync(
-			join(copyDir, "copy.json"),
-			JSON.stringify({
-				version: 1,
-				format: "apfs-sparseimage",
-				imagePath: join(copyDir, "generation.sparseimage"),
-				folder: join(copyDir, "files"),
-			}),
+			join(unrecorded, "target", "copy.json"),
+			JSON.stringify({ version: 1, format: "xfs-raw", imagePath: 5, folder: join(unrecorded, "target", "files") }),
 		);
-		writeFileSync(join(copyDir, "generation.sparseimage"), "image");
 
 		const status = await cli(ws, ["status"], { env });
 		const statusJson = json<{ leftoverCopies: { folder: string; detached: boolean; problem?: string }[] }>(
@@ -612,7 +612,42 @@ describe("atomic snapshots status", () => {
 		);
 		assert.match(statusJson.leftoverCopies[0]?.problem ?? "", /To detach it, run `/u);
 		assert.equal(existsSync(copyDir), true, "the copy's folder stays");
+		assert.equal(existsSync(unrecorded), false, "a folder with nothing attached goes");
 	});
+
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"in a worktree, status still answers when what a killed restore left can't be removed",
+		async () => {
+			const ws = newWorkspace("atomic-cli-status-leftover-locked-");
+			const env = { ...ws.env, ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_STORAGE: ws.storageUrl };
+			const { stateDir } = await resolveWorktreeStateDir(ws.imageDir, ws.cwd);
+			await writeChainMarker(stateDir, {
+				version: 2,
+				chain: "c1",
+				generation: 1,
+				snapshotId: "s1",
+				baseId: "b",
+				baseRawSha256: "a".repeat(64),
+				manifestSha256: "",
+				imagePath: join(ws.imageDir, "worktree.img"),
+			} as Parameters<typeof writeChainMarker>[1]);
+			const locked = join(stateDir, `.atomic-restore-files-2147483640-${await tempOwnerTag()}-AbCdEf`, "locked");
+			mkdirSync(locked, { recursive: true });
+			writeFileSync(join(locked, "file"), "stays");
+			chmodSync(locked, 0o555);
+
+			try {
+				const status = await cli(ws, ["status"], { env });
+				const statusJson = await cli(ws, ["status", "--json"], { env });
+
+				assert.equal(status.code, 0, status.err.join("\n"));
+				assert.equal(statusJson.code, 0, statusJson.err.join("\n"));
+				assert.deepEqual(json<{ leftoverCopies: unknown[] }>(statusJson).leftoverCopies, []);
+			} finally {
+				chmodSync(locked, 0o755);
+			}
+		},
+	);
 
 	test("with nothing configured reports snapshots off with every default and exits 0", async () => {
 		const ws = newWorkspace("atomic-cli-status-default-");

@@ -75,6 +75,7 @@ describe("making a live worktree hold an earlier version's files in place", () =
 		write(join(live, "src/added-later.ts"), "later\n");
 		write(join(live, "nested"), "now a file\n");
 		write(join(live, "README.md"), "hello\n");
+		if (posix) symlinkSync("README.md", join(live, "entry"));
 
 		const report = await makeTreeMatch(earlier, live, { saved: savedCopy(live) });
 
@@ -578,6 +579,45 @@ describe("making a live worktree hold an earlier version's files in place", () =
 		assert.equal(readFileSync(join(live, "current"), "utf8"), "a file now\n");
 	});
 
+	test.skipIf(!posix)("a link that points elsewhere than when last saved goes back instead of away", async () => {
+		const earlier = folder("atomic-files-earlier-");
+		const live = folder("atomic-files-live-");
+		symlinkSync("c", join(earlier, "current"));
+		symlinkSync("a", join(live, "current"));
+		const saved = savedCopy(live);
+		rmSync(join(live, "current"));
+		symlinkSync("b", join(live, "current"));
+
+		const report = await makeTreeMatch(earlier, live, { saved, keep: () => false });
+
+		assert.deepEqual(report.kept, ["current"]);
+		assert.equal(readlinkSync(join(live, "current")), "b");
+	});
+
+	test.skipIf(!posix)("a named pipe in the worktree is kept and reported, never removed", async () => {
+		const earlier = folder("atomic-files-earlier-");
+		const live = folder("atomic-files-live-");
+		const saved = savedCopy(live);
+		assert.equal(spawnSync("mkfifo", [join(live, "pipe")]).status, 0);
+
+		const report = await makeTreeMatch(earlier, live, { saved, keep: () => false });
+
+		assert.deepEqual(report.kept, ["pipe"]);
+		assert.ok(lstatSync(join(live, "pipe")).isFIFO());
+	});
+
+	test("a file in a folder made after the last save is kept, never removed", async () => {
+		const earlier = folder("atomic-files-earlier-");
+		const live = folder("atomic-files-live-");
+		const saved = savedCopy(live);
+		write(join(live, "new/notes.txt"), "written after the save\n");
+
+		const report = await makeTreeMatch(earlier, live, { saved, keep: () => false });
+
+		assert.deepEqual(report.kept, ["new/notes.txt"]);
+		assert.equal(readFileSync(join(live, "new/notes.txt"), "utf8"), "written after the save\n");
+	});
+
 	const unprivileged = posix && process.getuid?.() !== 0;
 
 	test.skipIf(!unprivileged)(
@@ -912,6 +952,9 @@ describe("making a live worktree hold an earlier version's files in place", () =
 		const live = folder("atomic-files-live-");
 		mkdirSync(join(earlier, "was-folder"));
 		write(join(live, "was-folder"), "a file now\n");
+		// The same permission bits: only the kind differs.
+		chmodSync(join(earlier, "was-folder"), 0o755);
+		chmodSync(join(live, "was-folder"), 0o755);
 		write(join(earlier, "sized.txt"), "short\n");
 		write(join(live, "sized.txt"), "much longer\n");
 		if (posix) {
@@ -921,12 +964,23 @@ describe("making a live worktree hold an earlier version's files in place", () =
 			chmodSync(join(live, "perms"), 0o755);
 			symlinkSync("a", join(earlier, "link"));
 			symlinkSync("b", join(live, "link"));
+			symlinkSync("a", join(earlier, "was-link"));
+			write(join(live, "was-link"), "a");
 		}
 
 		assert.deepEqual(
 			await treeDifferences(earlier, live),
-			posix ? ["link", "perms", "sized.txt", "was-folder"] : ["sized.txt", "was-folder"],
+			posix ? ["link", "perms", "sized.txt", "was-folder", "was-link"] : ["sized.txt", "was-folder"],
 		);
+	});
+
+	test.skipIf(!posix)("differences name the worktree folder itself when its permissions differ", async () => {
+		const earlier = folder("atomic-files-earlier-");
+		const live = folder("atomic-files-live-");
+		chmodSync(earlier, 0o750);
+		chmodSync(live, 0o755);
+
+		assert.deepEqual(await treeDifferences(earlier, live), ["."]);
 	});
 
 	test("a folder that gets a new file while it is emptied stays, with that file", async () => {
