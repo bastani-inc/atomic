@@ -10,8 +10,21 @@ export function markBuiltinToolRenderers<T extends ToolRenderers>(definition: T)
 	return definition;
 }
 
+/**
+ * A definition handed to {@link withBuiltinToolBlockRenderers} brings no `renderCall`, `renderResult` or `renderShell`
+ * of its own: the shared tool-block renderers replace them, so they would never run.
+ */
+export type WithoutOwnBlockRenderers = {
+	readonly renderCall?: never;
+	readonly renderResult?: never;
+	readonly renderShell?: never;
+};
+
+/** The fields of a tool definition that {@link withBuiltinToolBlockRenderers} sets, so a definition leaves out. */
+export type OwnBlockRendererKey = "renderCall" | "renderResult" | "renderShell";
+
 export function withBuiltinToolBlockRenderers<T extends ToolRenderers & { name?: string }>(
-	definition: T,
+	definition: T & WithoutOwnBlockRenderers,
 	toolName = definition.name,
 ): T {
 	if (toolName === undefined) return markBuiltinToolRenderers(definition);
@@ -21,6 +34,19 @@ export function withBuiltinToolBlockRenderers<T extends ToolRenderers & { name?:
 		renderCall: builtinToolCallRenderer(toolName),
 		renderResult: builtinToolResultRenderer(toolName),
 	});
+}
+
+/** A definition's other fields, without the block renderers that wrapping it again would replace. */
+export function withoutBlockRenderers<T extends ToolRenderers & { renderShell?: unknown }>(
+	definition: T,
+): Omit<T, OwnBlockRendererKey> {
+	const {
+		renderCall: _replacedCall,
+		renderResult: _replacedResult,
+		renderShell: _replacedShell,
+		...rest
+	} = definition;
+	return rest;
 }
 
 export function isBuiltinToolCallRenderer(renderer: ToolRenderers["renderCall"]): boolean {

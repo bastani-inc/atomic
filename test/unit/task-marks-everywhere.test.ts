@@ -16,10 +16,7 @@ import type {
 	WaitId,
 	WaitOutcome,
 } from "../../packages/coding-agent/src/core/tasks/contracts.js";
-import {
-	rebuildKillResult,
-	rebuildShellWaitResult,
-} from "../../packages/coding-agent/src/core/tools/shell-task-render.js";
+import { rebuildKillResult } from "../../packages/coding-agent/src/core/tools/shell-task-render.js";
 import { renderBoardRow } from "../../packages/coding-agent/src/modes/interactive/components/task-board.js";
 import {
 	completionNoticeFromDetails,
@@ -176,26 +173,6 @@ test("a subagent reads with the agent panel's mark for its state in /tasks, its 
 const shellResult = (kind: "completed" | "cancelled"): TaskResult =>
 	kind === "completed" ? { kind, output, exitCode: 0 } : { kind, cause: "user", output };
 
-function waitLine(observation: WaitOutcome): string {
-	const container = new (class {
-		readonly children: { render(width: number): string[] }[] = [];
-		clear() {
-			this.children.length = 0;
-		}
-		addChild(child: { render(width: number): string[] }) {
-			this.children.push(child);
-		}
-	})();
-	const handled = rebuildShellWaitResult(
-		container as never,
-		{ content: [{ type: "text", text: "line" }], details: { observation } },
-		{ expanded: false },
-		{ showImages: false, isError: false, taskId: observation.taskId, timerText: undefined, cwd: process.cwd() },
-	);
-	assert.ok(handled);
-	return container.children[0]!.render(120)[0]!;
-}
-
 function killLine(receipt: CancelReceipt): string {
 	const children: { render(width: number): string[] }[] = [];
 	rebuildKillResult(
@@ -216,19 +193,6 @@ test("a background shell reads with the /tasks mark for its state in its wait an
 	markOf("task row", new TaskRow(shell).render(120), /bash/, SHELL);
 
 	const yielded: WaitOutcome = { kind: "yielded", taskId, waitId: "wait-1" as WaitId, reason: "elapsed" };
-	markOf("wait, still running", [waitLine(yielded)], /still running/, SHELL);
-	markOf(
-		"wait, completed",
-		[waitLine({ kind: "settled", taskId, result: shellResult("completed") })],
-		/completed/,
-		DONE,
-	);
-	markOf(
-		"wait, cancelled",
-		[waitLine({ kind: "settled", taskId, result: shellResult("cancelled") })],
-		/cancelled/,
-		STOPPED,
-	);
 
 	const receipt = (execution: CancelReceipt["execution"]): CancelReceipt => ({
 		taskId,
@@ -276,6 +240,28 @@ test("a background shell reads with the /tasks mark for its state in its wait an
 		),
 		/Wait\(/,
 		SHELL,
+	);
+	markOf(
+		"wait block, completed",
+		block(
+			"bash",
+			{ action: "wait", id: taskId },
+			{ observation: { kind: "settled", taskId, result: shellResult("completed") } },
+			"line",
+		),
+		/Wait\(/,
+		DONE,
+	);
+	markOf(
+		"wait block, cancelled",
+		block(
+			"bash",
+			{ action: "wait", id: taskId },
+			{ observation: { kind: "settled", taskId, result: shellResult("cancelled") } },
+			"line",
+		),
+		/Wait\(/,
+		STOPPED,
 	);
 });
 
