@@ -111,6 +111,9 @@ export async function indexSessionHistory(
 		let coverage = await index.coverage(sessionId, HISTORY_TEXT_FORMAT);
 		if (coverage === undefined) return result("gone", 0, 0);
 		indexedSeq = coverage.indexedSeq;
+		// The entries the session holds now. Entries saved during this pass wait for the next one, which their save
+		// queues: a session saved to as fast as it is indexed would otherwise hold the pass, and every session written
+		// after it, for as long as it keeps growing.
 		lastSeq = coverage.lastSeq;
 		let refused = 0;
 		while (indexedSeq < lastSeq) {
@@ -134,7 +137,6 @@ export async function indexSessionHistory(
 				...(options.signal === undefined ? {} : { signal: options.signal }),
 				...(options.lease === undefined ? {} : { lease: options.lease }),
 			});
-			lastSeq = Math.max(lastSeq, page.lastSeq);
 			if (extended) {
 				const entries = throughSeq - indexedSeq;
 				addedEntries += entries;
@@ -148,7 +150,7 @@ export async function indexSessionHistory(
 			coverage = await index.coverage(sessionId, HISTORY_TEXT_FORMAT);
 			if (coverage === undefined) return result("gone", indexedSeq, lastSeq);
 			indexedSeq = coverage.indexedSeq;
-			lastSeq = coverage.lastSeq;
+			lastSeq = Math.min(lastSeq, coverage.lastSeq);
 		}
 	} catch (error) {
 		if (options.signal?.aborted) return result("stopped", indexedSeq, lastSeq);

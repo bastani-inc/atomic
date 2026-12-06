@@ -363,7 +363,7 @@ describe("the history search indexer", () => {
 		assert.deepEqual(order, ["s2", "s0", "s3", "s1"]);
 	});
 
-	it("follows entries appended while it indexes", async () => {
+	it("indexes the entries a session held when the pass started, and leaves entries appended meanwhile to the next pass", async () => {
 		const next = random(13);
 		await store.create(header("live", BASE), randomSession(next, "live", 600, BASE));
 		let appended = 600;
@@ -377,8 +377,12 @@ describe("the history search indexer", () => {
 			},
 		});
 		assert.equal(result.outcome, "complete");
-		assert.equal(result.indexedSeq, 900);
-		assert.equal((await coverageOf(store, "live"))!.indexedSeq, 900);
+		assert.equal(result.indexedSeq, 600);
+		assert.equal((await coverageOf(store, "live"))!.indexedSeq, 600);
+		assert.equal((await coverageOf(store, "live"))!.lastSeq, 900);
+		const again = await indexSessionHistory(store, "live");
+		assert.equal(again.outcome, "complete");
+		assert.equal(again.indexedSeq, 900);
 		await assertSearchesMatchScans(["live"], ["needle", "emoji🙂ok", "tool result bash"]);
 	});
 
@@ -521,6 +525,51 @@ describe("the history search indexer", () => {
 			}
 			await assertSearchesMatchScans(["written"], ["needle", "gamma\\d+", "STRASSE"]);
 		} finally {
+			await indexing.stop();
+		}
+	});
+
+	it("gives every session it wrote a turn while one session grows as fast as it is indexed", async () => {
+		const next = random(43);
+		await store.create(header("busy", BASE), randomSession(next, "busy", 10, BASE));
+		await store.create(header("child", BASE), randomSession(next, "child", 10, BASE));
+		assert.equal((await indexSessionHistory(store, "busy")).outcome, "complete");
+		// Each read of the busy session's entries finds one more saved meanwhile, as a parent session that many
+		// subagents report to grows while it is indexed.
+		let busySeq = 10;
+		let growing = true;
+		const busy: SessionStore = new Proxy(store, {
+			get(target, key) {
+				if (key === "readEntryRange")
+					return async (...args: Parameters<SqlSessionStore["readEntryRange"]>) => {
+						if (args[0] === "busy" && growing) {
+							await target.append("busy", randomSession(next, `busy-${busySeq}`, 1, BASE + busySeq * 1000), {
+								expectSeq: busySeq,
+							});
+							busySeq++;
+						}
+						return target.readEntryRange(...args);
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const indexing = startHistoryIndexing(busy)!;
+		try {
+			await store.append("busy", randomSession(next, `busy-${busySeq}`, 1, BASE + busySeq * 1000), {
+				expectSeq: busySeq,
+			});
+			busySeq++;
+			await sleep(50);
+			await store.append("child", randomSession(next, "child-11", 1, BASE + 11_000), { expectSeq: 10 });
+			const started = performance.now();
+			while ((await coverageOf(store, "child"))!.indexedSeq < 11) {
+				assert.ok(performance.now() - started < 10_000, "the child session was indexed while the busy one grew");
+				await sleep(20);
+			}
+			assert.ok((await coverageOf(store, "busy"))!.indexedSeq >= 11, "the busy session is indexed too");
+		} finally {
+			growing = false;
 			await indexing.stop();
 		}
 	});
