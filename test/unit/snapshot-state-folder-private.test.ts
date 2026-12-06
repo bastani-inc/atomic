@@ -298,6 +298,26 @@ describe("snapshot state folders are private to this account", () => {
 		},
 	);
 
+	test.skipIf(!posix)(
+		'a link whose target goes back up with ".." after passing through a folder is refused, since that folder could be a link',
+		async () => {
+			// base/a -> s/../t, where s is a link to s-target (one level down). Today s/.. and base agree, but whoever owns s can
+			// point it elsewhere and move the path, and s never shows up as a folder on the way.
+			const base = tempRoot();
+			mkdirSync(join(base, "s-target"), { mode: 0o700 });
+			mkdirSync(join(base, "t", "images"), { recursive: true, mode: 0o700 });
+			symlinkSync("s-target", join(base, "s"));
+			symlinkSync("s/../t", join(base, "a"));
+			const imageDir = join(base, "a", "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			const refusal = refusalOf(await refusalFrom(writeChainMarker(stateDir, marker(imageDir))), join(base, "a"));
+			assert.match(
+				refusal.message,
+				/couldn't check who can change the folder .* above it \(a link whose target goes back up/u,
+			);
+		},
+	);
+
 	test.skipIf(!posix)("the suggested command fixes a folder whose name the shell would otherwise expand", async () => {
 		const imageDir = join(tempRoot(), 'it\'s $HOME `id` "x"; y');
 		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
