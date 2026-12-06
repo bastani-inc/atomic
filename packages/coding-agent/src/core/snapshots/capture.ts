@@ -2207,11 +2207,24 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			assertHeadMatchesManifest(chain, headState.head, headManifest);
 		} else if (localMarker && localMarker.chain === chain && localMarker.generation > 0) {
 			if (options.newChain !== true) {
+				const setUpWith = localMarker.storageUrl;
+				const storageChanged =
+					!hasExternalBaseStore &&
+					setUpWith !== undefined &&
+					config.storage !== undefined &&
+					setUpWith !== config.storage;
 				throw new SnapshotError({
 					code: "chain-conflict",
 					conflict: "head-missing",
 					expectedGeneration: localMarker.generation,
-					message: `Chain "${chain}" head is missing from storage although this worktree holds generation ${localMarker.generation}. If this storage is new or was emptied on purpose, start a new chain: run \`atomic snapshots save --new-chain\` (or pass \`newChain: true\`), pass --chain <new id> (ATOMIC_SNAPSHOTS_CHAIN), or delete ${chainMarkerPath(stateDir)}.`,
+					// After a storage change the base is still in the earlier storage, so a new chain alone can't save:
+					// name where the chain is, and how to start a new chain that reads the base from there.
+					message: storageChanged
+						? `Chain "${chain}" isn't in snapshot storage ${config.storage}: this worktree was set up with ${setUpWith}, and its chain and base are still there. ` +
+							`To keep saving to that chain, set snapshots.storage back to ${setUpWith}. ` +
+							`To start a new chain in ${config.storage} from this worktree, set snapshots.baseStorage (or --base-storage) to ${setUpWith} so saves read the base from there, ` +
+							"then run `atomic snapshots save --new-chain` (or pass `newChain: true`)."
+						: `Chain "${chain}" head is missing from storage although this worktree holds generation ${localMarker.generation}. If this storage is new or was emptied on purpose, start a new chain: run \`atomic snapshots save --new-chain\` (or pass \`newChain: true\`), pass --chain <new id> (ATOMIC_SNAPSHOTS_CHAIN), or delete ${chainMarkerPath(stateDir)}.`,
 					retryable: false,
 				});
 			}
