@@ -195,7 +195,7 @@ describe("repeated tool failure note", () => {
 					if (index % callsPerResponse === 0) messages.push(assistant([]));
 					const response = messages.findLast((message) => message.role === "assistant") as AssistantMessage;
 					response.content = [...response.content.filter((part) => part.type === "toolCall"), call];
-					const outcome = withRepeatedFailureNote(
+					const { outcome } = withRepeatedFailureNote(
 						messages,
 						{
 							toolCall: call,
@@ -484,10 +484,10 @@ describe("repeated tool failure note", () => {
 
 	it("words the note that stops the agent by where the call failed", () => {
 		expect(repeatedFailureStopNote(25, "arguments")).toBe(
-			"This exact call failed the same way 25 times in a row and was not run, so the agent stopped after this call. The error above says what to change; change the call before trying it again.",
+			"This exact call failed the same way 25 times in a row and was not run, so the agent stopped after the tool calls of this response. The error above says what to change; change the call before trying it again.",
 		);
 		expect(repeatedFailureStopNote(25, "environment")).toBe(
-			"This exact call failed the same way 25 times in a row, so the agent stopped after this call. The error above says what to change. To wait for something to become ready, run one command that retries with a pause.",
+			"This exact call failed the same way 25 times in a row, so the agent stopped after the tool calls of this response. The error above says what to change. To wait for something to become ready, run one command that retries with a pause.",
 		);
 	});
 
@@ -576,7 +576,7 @@ describe("repeated tool failure note", () => {
 		expect(texts(results[23])[1]).toContain("24 times. The error above says what to change;");
 		expect(texts(results[24])).toEqual([
 			"connection refused",
-			"This exact call failed the same way 25 times in a row, so the agent stopped after this call. The error above says what to change. To wait for something to become ready, run one command that retries with a pause.",
+			"This exact call failed the same way 25 times in a row, so the agent stopped after the tool calls of this response. The error above says what to change. To wait for something to become ready, run one command that retries with a pause.",
 		]);
 	});
 
@@ -598,7 +598,7 @@ describe("repeated tool failure note", () => {
 		expect(runs).toBe(0);
 		expect(requests).toBe(25);
 		expect(texts(results[24])[1]).toBe(
-			"This exact call failed the same way 25 times in a row and was not run, so the agent stopped after this call. The error above says what to change; change the call before trying it again.",
+			"This exact call failed the same way 25 times in a row and was not run, so the agent stopped after the tool calls of this response. The error above says what to change; change the call before trying it again.",
 		);
 	});
 
@@ -641,6 +641,78 @@ describe("repeated tool failure note", () => {
 		expect(reads).toBe(10);
 		expect(retries.requests).toBe(11);
 		expect(retries.results.every((result) => !texts(result).join("\n").includes("stopped"))).toBe(true);
+	});
+
+	it("stops after a response whose other calls succeed, in both execution modes, whatever finishTurn asks", async () => {
+		for (const toolExecution of ["sequential", "parallel"] as const) {
+			let probes = 0;
+			let reads = 0;
+			const tools: AgentTool<any>[] = [
+				{
+					name: "probe",
+					label: "Probe",
+					description: "Probe a server",
+					parameters: valueSchema,
+					async execute() {
+						probes++;
+						throw new Error("connection refused");
+					},
+				},
+				{
+					name: "read",
+					label: "Read",
+					description: "Read",
+					parameters: valueSchema,
+					async execute() {
+						reads++;
+						return { content: [{ type: "text", text: "contents" }], details: {} };
+					},
+				},
+			];
+			const probe = (id: string): AgentToolCall => ({
+				type: "toolCall",
+				id,
+				name: "probe",
+				arguments: { value: "localhost:3000" },
+			});
+			const responses = [
+				...Array.from({ length: 24 }, (_, index) => assistant([probe(`p${index}`)])),
+				assistant([probe("p24"), { type: "toolCall", id: "r1", name: "read", arguments: { value: "notes.md" } }]),
+				assistant([probe("p25")]),
+				assistant([]),
+			];
+			let requests = 0;
+			const streamFn = () => {
+				const stream = createAssistantMessageEventStream();
+				queueMicrotask(() => {
+					const message = responses[requests++];
+					stream.push({ type: "done", reason: message.stopReason === "toolUse" ? "toolUse" : "stop", message });
+				});
+				return stream;
+			};
+			const stream = agentLoop(
+				[{ role: "user", content: "go", timestamp: 0 }],
+				{ messages: [], tools },
+				{ model, convertToLlm, toolExecution, finishTurn: async () => ({ action: "continue" }) },
+				undefined,
+				streamFn,
+			);
+			for await (const _event of stream) {
+				// drain
+			}
+			const results = (await stream.result()).filter(
+				(message): message is ToolResultMessage => message.role === "toolResult",
+			);
+
+			expect(requests).toBe(25);
+			expect(probes).toBe(25);
+			expect(reads).toBe(1);
+			expect(results.map((result) => result.toolCallId).slice(-2)).toEqual(["p24", "r1"]);
+			expect(texts(results.at(-2) as ToolResultMessage)[1]).toBe(
+				"This exact call failed the same way 25 times in a row, so the agent stopped after the tool calls of this response. The error above says what to change. To wait for something to become ready, run one command that retries with a pause.",
+			);
+			expect(texts(results.at(-1) as ToolResultMessage)).toEqual(["contents"]);
+		}
 	});
 
 	it("doesn't stop the agent when another call breaks the run of identical failures", async () => {

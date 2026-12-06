@@ -10,7 +10,7 @@ export const REPEATED_FAILURE_BLOCK_AFTER = 4;
 /** How many of the transcript's latest tool results are compared with a failed call. */
 export const REPEATED_FAILURE_WINDOW = 64;
 
-/** After this many identical failures in a row, the failed result ends the run (`terminate: true`). */
+/** After this many identical failures in a row, the loop stops the run once the response's tool calls finish. */
 export const REPEATED_FAILURE_STOP_AFTER = 25;
 
 /**
@@ -36,9 +36,9 @@ export function repeatedFailureNote(count: number, cause: ToolFailureCause): str
 /** The note that ends the run after `count` identical failures in a row. */
 export function repeatedFailureStopNote(count: number, cause: ToolFailureCause): string {
 	if (cause === "arguments") {
-		return `${NOTE_PREFIX}${count} times in a row and was not run, so the agent stopped after this call. The error above says what to change; change the call before trying it again.`;
+		return `${NOTE_PREFIX}${count} times in a row and was not run, so the agent stopped after the tool calls of this response. The error above says what to change; change the call before trying it again.`;
 	}
-	return `${NOTE_PREFIX}${count} times in a row, so the agent stopped after this call. The error above says what to change. To wait for something to become ready, run one command that retries with a pause.`;
+	return `${NOTE_PREFIX}${count} times in a row, so the agent stopped after the tool calls of this response. The error above says what to change. To wait for something to become ready, run one command that retries with a pause.`;
 }
 
 function failureText(content: unknown): string {
@@ -165,28 +165,28 @@ export function countFailuresInARow(
 }
 
 /**
- * Appends the repeated-failure note to a failed outcome when the transcript holds identical earlier failures, and
- * ends the run (`terminate: true`) after `REPEATED_FAILURE_STOP_AFTER` identical failures in a row. Successful
- * outcomes come back unchanged. The note holds only the count and fixed text.
+ * Appends the repeated-failure note to a failed outcome when the transcript holds identical earlier failures.
+ * `stopsRun` is true after `REPEATED_FAILURE_STOP_AFTER` identical failures in a row: the note then says the agent
+ * stopped, and the caller must end the run once the response's tool calls finish. Successful outcomes come back
+ * unchanged. The note holds only the count and fixed text.
  */
 export function withRepeatedFailureNote<T extends AgentToolCallOutcome>(
 	messages: readonly AgentMessage[],
 	outcome: T,
 	cause: ToolFailureCause,
-): T {
-	if (!outcome.isError) return outcome;
+): { outcome: T; stopsRun: boolean } {
+	if (!outcome.isError) return { outcome, stopsRun: false };
 	const content = outcome.result.content ?? [];
-	if (!Array.isArray(content)) return outcome;
+	if (!Array.isArray(content)) return { outcome, stopsRun: false };
 	const errorText = failureText(content);
 	const inARow = countFailuresInARow(messages, outcome.toolCall, errorText);
-	if (inARow >= REPEATED_FAILURE_STOP_AFTER) {
-		const note = repeatedFailureStopNote(inARow, cause);
-		return {
-			...outcome,
-			result: { ...outcome.result, content: [...content, { type: "text", text: note }], terminate: true },
-		};
-	}
-	const note = repeatedFailureNote(countRepeatedFailures(messages, outcome.toolCall, errorText), cause);
-	if (!note) return outcome;
-	return { ...outcome, result: { ...outcome.result, content: [...content, { type: "text", text: note }] } };
+	const stopsRun = inARow >= REPEATED_FAILURE_STOP_AFTER;
+	const note = stopsRun
+		? repeatedFailureStopNote(inARow, cause)
+		: repeatedFailureNote(countRepeatedFailures(messages, outcome.toolCall, errorText), cause);
+	if (!note) return { outcome, stopsRun };
+	return {
+		outcome: { ...outcome, result: { ...outcome.result, content: [...content, { type: "text", text: note }] } },
+		stopsRun,
+	};
 }

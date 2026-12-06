@@ -129,7 +129,7 @@ Control how batches of tool calls run through `toolExecution` in `AgentOptions` 
 
 `afterToolCall` overrides merge field by field (`content`, `details`, `structuredContent`, `isError`, `usage`, and `terminate`) with no deep merge. Returning `content` without `structuredContent` drops the original `structuredContent` so the two can't fall out of sync; pass both to keep `structuredContent`.
 
-Tools, blocked `beforeToolCall` results, and `afterToolCall` overrides can return `terminate: true` to skip the automatic follow-up LLM turn. Early termination takes effect only when every finalized tool result in that batch sets `terminate: true`.
+Tools, blocked `beforeToolCall` results, and `afterToolCall` overrides can return `terminate: true` to skip the automatic follow-up LLM turn. Early termination takes effect only when every finalized tool result in that batch sets `terminate: true`. The loop also ends the run after a long run of identical failed calls; see [Repeated failures](#repeated-failures).
 
 ### Turn lifecycle hooks
 
@@ -492,10 +492,10 @@ The wording depends on where the call failed:
 
 No call is ever skipped. The loop prepares, validates and runs every call as usual, and adds the line only to a failure that has already happened, so polling a server until it starts keeps working.
 
-After 25 identical failures in a row, the loop stops the run instead of asking the model for another response. The 25th call still runs. Its line then says that the agent stopped and what to change, and the result carries `terminate: true`. "In a row" means no other tool result and no user message came between the failures. The run ends after that tool batch when every call in the batch ends it, as with any `terminate: true` result. For example, a model that keeps polling a server that never starts gets this line on its 25th identical `curl` call:
+After 25 identical failures in a row, the loop ends the run once the tool calls of that response finish, instead of asking the model for another response. The loop still handles the 25th call normally: it runs unless its arguments were rejected. Its result's line says that the agent stopped and what to change. "In a row" means no other tool result and no user message came between the failures. The run ends even when the response's other calls succeed or a `finishTurn` hook asks to continue. For example, a model that keeps polling a server that never starts gets this line on its 25th identical `curl` call:
 
 ```text
-This exact call failed the same way 25 times in a row, so the agent stopped after this call. The error above says what to change. To wait for something to become ready, run one command that retries with a pause.
+This exact call failed the same way 25 times in a row, so the agent stopped after the tool calls of this response. The error above says what to change. To wait for something to become ready, run one command that retries with a pause.
 ```
 
 The rules that decide what counts:
