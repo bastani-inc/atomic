@@ -217,7 +217,7 @@ describe("subagent skill resolution", () => {
 
 		const debuggerRow = guidance.split("\n").find((line) => line.startsWith("| `debugger`"));
 		assert.ok(debuggerRow, "missing debugger guidance row");
-		const builtinGuidance = guidance.split("## Builtin Agents")[1]?.split("## Prompting specialist subagents")[0];
+		const builtinGuidance = guidance.split("## Builtin agents")[1]?.split("## Prompt specialist subagents")[0];
 		assert.ok(builtinGuidance, "missing builtin agent guidance");
 		assert.doesNotMatch(builtinGuidance, /Default model|\| Thinking \||Astra|Fable|gpt-6-astra/);
 		assert.match(builtinGuidance, /subagent\(\{ action: "get", agent: "debugger" \}\)/);

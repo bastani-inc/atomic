@@ -31,8 +31,17 @@
 import { createHash, createHmac } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { Readable } from "node:stream";
+import { type AmbientTokenFailure, AmbientTokenSource, transientTokenFailure } from "./ambient-token.js";
 import { HostCredentialManager } from "./credentials.js";
-import { SNAPSHOT_CLOUD_STORAGE_DOCS_URL, SnapshotConfigError, SnapshotStoreError } from "./errors.js";
+import {
+	describeSnapshotStorageOperation,
+	knownRejectionCode,
+	refusalCause,
+	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
+	SnapshotConfigError,
+	SnapshotStoreError,
+	snapshotEndpointOrigin,
+} from "./errors.js";
 import { chainConflictError, isSameChainHeadWrite } from "./local.js";
 import {
 	defaultOptionalSdkSearchPaths,
@@ -44,12 +53,15 @@ import { type ResolvedProxyConfig, resolveSnapshotProxy } from "./proxy.js";
 import {
 	attachRetryAfterMs,
 	createRequestAbortScope,
+	isIdleTimeoutError,
 	isTransientNetworkError,
 	parseRetryAfterMs,
+	readErrorResponseText,
 	withSnapshotRetry,
 } from "./retry.js";
 import {
 	boundedTransferConcurrency,
+	checkRangedResponse,
 	collectStreamVerified,
 	computeAdaptivePartBytes,
 	downloadRangesToFileAtomic,
@@ -59,6 +71,7 @@ import {
 	parseHttpDate,
 	RangeDownloadUnsupportedError,
 	readByteSourceToBuffer,
+	readRangedBody,
 	sha256Bytes,
 	writeStreamToFileAtomic,
 } from "./stream-utils.js";
@@ -287,8 +300,17 @@ function isExplicitlyExpiredAzureError(error: unknown): boolean {
 		msg.includes("expired") ||
 		msg.includes("lifetime validation failed") ||
 		msg.includes("signed expiry time") ||
-		msg.includes("not valid before")
+		msg.includes("not valid before") ||
+		msg.includes("not valid in the specified time frame")
 	);
+}
+
+/** Azure's answer to a SAS whose signature or fields are wrong, as opposed to an expired one. */
+function isInvalidSasAzureError(error: unknown): boolean {
+	const err = error as AzureHttpError | undefined;
+	if (err?.statusCode !== 403 || err.errorCode !== "AuthenticationFailed") return false;
+	const msg = String(err.message ?? "").toLowerCase();
+	return msg.includes("signature did not match") || msg.includes("not well formed") || msg.includes("is mandatory");
 }
 
 function isExpiredAuthAzureError(error: unknown, credManager?: HostCredentialManager): boolean {
@@ -296,11 +318,36 @@ function isExpiredAuthAzureError(error: unknown, credManager?: HostCredentialMan
 	const status = err?.statusCode;
 	if (status !== 401 && status !== 403) return false;
 	if (status === 401) return true;
+	if (isInvalidSasAzureError(error)) return false;
 	if (isExplicitlyExpiredAzureError(error)) return true;
 	if (credManager?.isCurrentlyExpired()) return true;
 	if (credManager?.isKnownUnexpired()) return false;
 	const code = (err?.errorCode ?? "").toLowerCase();
 	return code.includes("invalidauthenticationinfo");
+}
+
+/**
+ * `DefaultAzureCredential` reports a failed chain as one AggregateAuthenticationError listing every
+ * credential it tried. Only the managed identity entry says whether the identity endpoint was busy
+ * (throttled, timed out) or did not answer its availability probe, which a busy endpoint and a machine
+ * without a managed identity both cause.
+ */
+function classifyAzureTokenFailure(error: unknown): AmbientTokenFailure {
+	const aggregate = error as { readonly name?: unknown; readonly errors?: unknown } | undefined;
+	const managedIdentity =
+		aggregate?.name === "AggregateAuthenticationError" && Array.isArray(aggregate.errors)
+			? aggregate.errors.find((entry: { readonly message?: unknown } | undefined) =>
+					String(entry?.message ?? "").startsWith("ManagedIdentityCredential"),
+				)
+			: error;
+	if (managedIdentity === undefined) return "final";
+	const transient = transientTokenFailure(managedIdentity);
+	if (transient !== undefined) return transient;
+	return /IMDS endpoint, but it is not available/iu.test(
+		String((managedIdentity as { readonly message?: unknown } | null)?.message ?? ""),
+	)
+		? "unavailable"
+		: "final";
 }
 
 function isAzureIncompatibleBlockListError(error: unknown): boolean {
@@ -322,7 +369,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 	private readonly authState: AzureAuthState;
 	private readonly verifiedMemo: SnapshotVerifiedMemo;
 	private entraCredentialPromise?: Promise<InstanceType<AzureIdentityModule["DefaultAzureCredential"]>>;
-	private cachedEntraToken?: { readonly token: string; readonly expiresOnMs: number };
+	private entraTokens?: AmbientTokenSource<string>;
 	private lastResponseDate?: Date;
 
 	constructor(parsed: ParsedAzureStorageUrl, options: OpenSnapshotObjectStoreOptions) {
@@ -445,35 +492,39 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 		return " (HTTPS_PROXY is set without NO_PROXY=169.254.169.254 — add 169.254.169.254 to NO_PROXY so Azure Managed Identity IMDS bypasses the proxy)";
 	}
 
-	private async getEntraBearerToken(signal?: AbortSignal): Promise<string> {
-		const now = Date.now();
-		if (
-			this.cachedEntraToken !== undefined &&
-			now + AZURE_TOKEN_REFRESH_MARGIN_MS < this.cachedEntraToken.expiresOnMs
-		) {
-			return this.cachedEntraToken.token;
-		}
-		this.entraCredentialPromise ??= (async () => {
-			const searchPaths = defaultOptionalSdkSearchPaths(this.options, this.options.env ?? process.env);
-			const mod = await loadOptionalCloudAuthPackage<AzureIdentityModule>("azure", this.url, searchPaths);
-			return new mod.DefaultAzureCredential();
-		})().catch((error) => {
-			this.entraCredentialPromise = undefined;
-			throw error;
+	private getEntraBearerToken(signal?: AbortSignal): Promise<string> {
+		this.entraTokens ??= new AmbientTokenSource<string>({
+			storageUrl: this.url,
+			cloud: "Azure",
+			refreshMarginMs: AZURE_TOKEN_REFRESH_MARGIN_MS,
+			timeoutMs: this.tuning.requestTimeoutMs,
+			retryDelayMs: this.tuning.retryBaseDelayMs,
+			reachHint: this.imdsNoProxySuffix(),
+			classifyFailure: classifyAzureTokenFailure,
+			fetchToken: async (fetchSignal) => {
+				this.entraCredentialPromise ??= (async () => {
+					const searchPaths = defaultOptionalSdkSearchPaths(this.options, this.options.env ?? process.env);
+					const mod = await loadOptionalCloudAuthPackage<AzureIdentityModule>("azure", this.url, searchPaths);
+					return new mod.DefaultAzureCredential();
+				})().catch((error) => {
+					this.entraCredentialPromise = undefined;
+					throw error;
+				});
+				const credential = await this.entraCredentialPromise;
+				const issued = await credential.getToken(AZURE_STORAGE_SCOPE, { abortSignal: fetchSignal });
+				if (!issued?.token) {
+					throw new SnapshotStoreError({
+						code: "credentials-missing",
+						storageUrl: this.url,
+						summary: `No usable Azure credentials found for ${this.url}`,
+						hint: `Run \`az login\`, verify Managed Identity / AZURE_CLIENT_ID / Workload Identity, or set AZURE_TENANT_ID + AZURE_CLIENT_ID + AZURE_CLIENT_SECRET${this.imdsNoProxySuffix()}. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
+						retryable: false,
+					});
+				}
+				return { value: issued.token, expiresAtMs: issued.expiresOnTimestamp };
+			},
 		});
-		const credential = await this.entraCredentialPromise;
-		const issued = await credential.getToken(AZURE_STORAGE_SCOPE, { abortSignal: signal });
-		if (!issued?.token) {
-			throw new SnapshotStoreError({
-				code: "credentials-missing",
-				storageUrl: this.url,
-				summary: `No usable Azure credentials found for ${this.url}`,
-				hint: `Run \`az login\`, verify Managed Identity / AZURE_CLIENT_ID / Workload Identity, or set AZURE_TENANT_ID + AZURE_CLIENT_ID + AZURE_CLIENT_SECRET${this.imdsNoProxySuffix()}. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
-				retryable: false,
-			});
-		}
-		this.cachedEntraToken = { token: issued.token, expiresOnMs: issued.expiresOnTimestamp };
-		return issued.token;
+		return this.entraTokens.get(signal);
 	}
 
 	private async sendAzureRequestWithBody<T>(
@@ -520,6 +571,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 						}
 
 						let requestUrl = rawUrl;
+						let entraToken: string | undefined;
 						if (this.hostCredentials !== undefined) {
 							const cred = await this.hostCredentials.get(scope.signal);
 							if (cred.type === "azure-sas") {
@@ -536,8 +588,8 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 						} else if (this.authState.connectionSas !== undefined) {
 							requestUrl = applySasToUrl(requestUrl, this.authState.connectionSas);
 						} else if (this.authState.useEntra) {
-							const token = await this.getEntraBearerToken(scope.signal);
-							headers.authorization = `Bearer ${token}`;
+							entraToken = await this.getEntraBearerToken(scope.signal);
+							headers.authorization = `Bearer ${entraToken}`;
 						}
 
 						const resolvedBody =
@@ -570,7 +622,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 							return await consume(res, scope.signal);
 						}
 
-						const bodyText = await res.text().catch(() => "");
+						const bodyText = await readErrorResponseText(res, scope.signal);
 						const parsedErr = parseAzureErrorBody(bodyText);
 						const errorCode = res.headers.get("x-ms-error-code") ?? parsedErr.code ?? "";
 						const err = new Error(
@@ -589,8 +641,8 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 							await this.hostCredentials.refreshOnce(options?.signal);
 							continue;
 						}
-						if (this.authState.useEntra && res.status === 401) {
-							this.cachedEntraToken = undefined;
+						if (entraToken !== undefined && res.status === 401) {
+							this.entraTokens?.invalidate(entraToken);
 						}
 						throw err;
 					} catch (error) {
@@ -688,12 +740,37 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				cause: error,
 			});
 		}
+		if (isIdleTimeoutError(error)) {
+			return new SnapshotStoreError({
+				code: "unreachable",
+				storageUrl: this.url,
+				key,
+				operation,
+				summary: `Azure snapshot storage ${operation} stalled: no data sent or received for ${this.tuning.idleTimeoutMs} ms`,
+				hint: "Check network connectivity or raise snapshots.tuning.idleTimeoutMs.",
+				retryable: true,
+				cause: error,
+			});
+		}
 		const httpErr = error as AzureHttpError | undefined;
 		const status = httpErr?.statusCode;
 		const code = httpErr?.errorCode ?? "";
 		const rawMsg = error instanceof Error ? error.message : String(error);
 		const targetDesc = key ? `"${key}" under ${this.url}` : this.url;
 
+		if (this.hostCredentials !== undefined && isInvalidSasAzureError(error)) {
+			return new SnapshotStoreError({
+				code: "credentials-invalid",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: status,
+				summary: `Azure rejected the host-supplied SAS as invalid while ${describeSnapshotStorageOperation(operation)} ${targetDesc}`,
+				hint: "The SAS signature or fields are wrong, so refreshing the same SAS won't help; mint a new SAS for this prefix.",
+				retryable: false,
+				cause: refusalCause("Azure Blob Storage", status, code),
+			});
+		}
 		const hostExpired = this.hostCredentials !== undefined && isExpiredAuthAzureError(error, this.hostCredentials);
 		if (status === 401 || hostExpired) {
 			return new SnapshotStoreError({
@@ -709,6 +786,19 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 						: `Sign in with \`az login\`, configure DefaultAzureCredential (managed identity, workload identity, or AZURE_* env vars), or check ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
 				retryable: this.hostCredentials !== undefined,
 				cause: error,
+			});
+		}
+		if (status === 403 && code === "AuthorizationFailure") {
+			return new SnapshotStoreError({
+				code: "access-denied",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: 403,
+				summary: `Azure storage account "${this.parsed.account}" refused this machine's network (AuthorizationFailure) while ${describeSnapshotStorageOperation(operation)} ${targetDesc}`,
+				hint: "Check the account's firewall and virtual network rules and its private endpoints. A VM in the same region as the account reaches it over Azure's network, where IP rules don't apply: allow the VM's subnet instead, for example `az storage account network-rule add --subnet SUBNET_ID`.",
+				retryable: false,
+				cause: refusalCause("Azure Blob Storage", status, code),
 			});
 		}
 		if (status === 403) {
@@ -733,15 +823,15 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 		}
 		if (code === "ContainerNotFound") {
 			return new SnapshotStoreError({
-				code: "not-found",
+				code: "storage-not-found",
 				storageUrl: this.url,
 				key,
 				operation,
 				statusCode: 404,
 				summary: `Azure container "${this.parsed.container}" does not exist (or is not visible to these credentials)`,
-				hint: `Create container "${this.parsed.container}" in storage account "${this.parsed.account}" before enabling snapshots.`,
+				hint: `Check the account and container names in the storage URL, or create container "${this.parsed.container}" in storage account "${this.parsed.account}".`,
 				retryable: false,
-				cause: error,
+				cause: refusalCause("Azure Blob Storage", status, code),
 			});
 		}
 		if (status === 404 || code === "BlobNotFound") {
@@ -816,6 +906,36 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				retryAfter,
 			);
 		}
+		if (status === 408) {
+			return new SnapshotStoreError({
+				code: "unreachable",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: status,
+				summary: `Azure Blob Storage timed out waiting for the request while ${describeSnapshotStorageOperation(operation)} ${targetDesc}`,
+				hint: "Atomic retries the request automatically; check the network if this repeats.",
+				retryable: true,
+				cause: refusalCause("Azure Blob Storage", status, code),
+			});
+		}
+		if (status === 501 || (status !== undefined && status >= 400 && status < 500)) {
+			const shownCode = knownRejectionCode(code);
+			return new SnapshotStoreError({
+				code: "request-rejected",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: status,
+				summary: `Azure Blob Storage refused the request with HTTP ${status}${shownCode === undefined ? "" : ` ${shownCode}`} while ${describeSnapshotStorageOperation(operation)} ${targetDesc}`,
+				hint:
+					status === 501
+						? "The service does not implement this request; retrying won't help."
+						: "Retrying the same request won't help. Check the storage URL and settings, or report this answer if they are correct.",
+				retryable: false,
+				cause: refusalCause("Azure Blob Storage", status, code),
+			});
+		}
 		if (status !== undefined && status >= 500) {
 			const retryAfter = parseRetryAfterMs(httpErr?.retryAfter);
 			return attachRetryAfterMs(
@@ -861,8 +981,8 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 			key,
 			operation,
 			statusCode: status,
-			summary: `Azure Blob Storage ${operation} failed on ${targetDesc}: ${rawMsg}`,
-			hint: "Check network connectivity, proxy settings, and storage account firewall rules.",
+			summary: `Couldn't reach ${snapshotEndpointOrigin(this.authState.endpoint)} while ${describeSnapshotStorageOperation(operation)} ${targetDesc}: ${rawMsg}`,
+			hint: "Check that the endpoint is right and reachable from this machine, including proxy settings and the storage account's network rules.",
 			retryable: networkTransient,
 			cause: error,
 		});
@@ -1736,15 +1856,26 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				"GET",
 				this.blobUrl(blobName),
-				async (res, reqSignal) => ({
-					bytes: await collectStreamVerified(webStreamToAsyncIterable(res.body), {
-						expectedSha256,
-						storageUrl: this.url,
-						key,
-						signal: reqSignal,
-					}),
-					etag: res.headers.get("etag") ?? undefined,
-				}),
+				async (res, reqSignal) => {
+					const range = options?.range;
+					const bytes =
+						range === undefined
+							? await collectStreamVerified(webStreamToAsyncIterable(res.body), {
+									expectedSha256,
+									storageUrl: this.url,
+									key,
+									signal: reqSignal,
+								})
+							: await readRangedBody(
+									res.body,
+									checkRangedResponse(res, range, this.url, key),
+									range,
+									this.url,
+									key,
+									reqSignal,
+								);
+					return { bytes, etag: res.headers.get("etag") ?? undefined };
+				},
 				{
 					headers: rangeHeader ? { "x-ms-range": rangeHeader, range: rangeHeader } : undefined,
 					signal: options?.signal,

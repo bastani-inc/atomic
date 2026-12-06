@@ -82,6 +82,7 @@ import { sanitizeOpenAIResponsesPayload } from "./openai-responses-payload-sanit
 import { scrubPreCompactionAssistantUsage } from "./provider-context-usage.ts";
 import { providerAdmissionTimeout } from "./provider-request-admission.js";
 import { notifySessionProviderRequestDispatched } from "./provider-request-dispatch.ts";
+import { rememberRequestSecrets, requestSecrets } from "./request-secret-redaction.ts";
 import { currentResourceAdmission } from "./resource-admission-scope.ts";
 import { canCloneDefaultResourceDiscovery, DefaultResourceLoader } from "./resource-loader.ts";
 import { restoredCacheCheckpoint, restoredThinkingBudgets, withCacheCheckpoint } from "./resume-cache-checkpoint.ts";
@@ -780,6 +781,25 @@ async function constructAgentSession(
 		},
 		convertToLlm: convertToLlmWithBlockImages,
 		streamFn: async (model, context, streamOptions) => {
+			// The credentials of each request this call prepares stay remembered until the stream's final reply is
+			// redacted with all of them, as it settles and before any caller reads it.
+			const finishRequests: Array<() => void> = [];
+			let streamEnded = false;
+			const endRequests = () => {
+				streamEnded = true;
+				for (const finish of finishRequests.splice(0)) finish();
+			};
+			const tracked = <T extends { result(): Promise<AgentMessage> }>(stream: T): T => {
+				void stream.result().then((reply) => {
+					try {
+						// A process that loaded an earlier agent-core before an in-place update has no such method.
+						agent.redactReplyErrorText?.(reply);
+					} finally {
+						endRequests();
+					}
+				}, endRequests);
+				return stream;
+			};
 			let first: OpeningRequest | undefined;
 			if (openingPair) {
 				if (requestForkBoundaries && streamOptions?.onPayload === onPayload && acceptsForkReplay(model)) {
@@ -849,6 +869,11 @@ async function constructAgentSession(
 					throw new Error(`No API key found for "${model.provider}"`);
 				}
 				const env = auth.env || streamOptions?.env ? { ...auth.env, ...streamOptions?.env } : undefined;
+				// Before the request goes out, so its failure never shows the credentials it was sent with.
+				const finish = rememberRequestSecrets(session, requestSecrets(auth.apiKey, transportHeaders, env));
+				// A request prepared after the stream ended, such as a later cache-warming request, shows no failure here.
+				if (streamEnded) finish();
+				else finishRequests.push(finish);
 				const cacheRetentionEnv = getAtomicEnvValue("CACHE_RETENTION", env);
 				// Shared by the main chat and subagents; provider capability gates still apply.
 				const cacheRetention =
@@ -904,7 +929,11 @@ async function constructAgentSession(
 					"Provider request setup",
 				);
 			const { authResult, requestModel, fastRouteStreamOptions, requestOptions, usesExtensionStream } =
-				await prepare();
+				await prepare().catch((error: unknown) => {
+					// The first setup failed, so this call has no stream to end its requests.
+					endRequests();
+					throw error;
+				});
 			if (streamOptions?.sessionId === requestSessionId()) {
 				// The conversation's first request after a resume that sends the session's prompt as it is now is on its
 				// way: a later run is no longer the first. A summary request (it has its own session id), a provider setup
@@ -965,7 +994,7 @@ async function constructAgentSession(
 					const stream = modelRuntime.streamSimple(requestModel, context, requestOptions);
 					// Also retire if the stream fails before reaching serialization.
 					void stream.result().then(release, release);
-					return stream;
+					return tracked(stream);
 				} catch (error) {
 					release();
 					throw error;
@@ -974,7 +1003,7 @@ async function constructAgentSession(
 			const stream = modelRuntime.streamSimple(requestModel, context, requestOptions);
 			// Extension-streamed providers bypass `onPayload`, so notify dispatch directly here.
 			if (usesExtensionStream) notifySessionProviderRequestDispatched(session);
-			return stream;
+			return tracked(stream);
 		},
 		onPayload,
 		onResponse: async (response, _model) => {

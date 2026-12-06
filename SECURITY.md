@@ -1,27 +1,29 @@
-# Security Policy
+# Security policy
 
-## Supported Versions
+This policy is for security researchers and users reporting vulnerabilities in Atomic. It states which versions receive fixes, how to submit a private report, and what falls inside the security boundary.
 
-Security fixes are provided for the latest released version of Atomic. Before reporting a vulnerability, confirm that it is reproducible on the latest release.
+## Supported versions
+
+Security fixes apply to the latest released version of Atomic. Before reporting a vulnerability, confirm that you can reproduce it on the latest release. The following table lists version support:
 
 | Version | Supported |
 | --- | --- |
 | Latest release | Yes |
 | Older releases | No |
 
-## Reporting a Vulnerability
+## Report a vulnerability
 
-Please do not report security vulnerabilities through public GitHub issues, discussions, or pull requests.
+Don't report security vulnerabilities through public GitHub issues, discussions, or pull requests.
 
 Use GitHub's [private vulnerability reporting form](https://github.com/bastani-inc/atomic/security/advisories/new) to submit a report confidentially. Include as much of the following information as possible:
 
-- the affected Atomic version and platform
-- a description of the vulnerability and its potential impact
-- reproducible steps or a minimal proof of concept
-- relevant logs, configuration, or screenshots with secrets removed
-- any known mitigations or workarounds
+- The affected Atomic version and platform.
+- A description of the vulnerability and its potential impact.
+- Reproducible steps or a minimal reproduction.
+- Relevant logs, configuration, or screenshots with secrets removed.
+- Any known mitigations or workarounds.
 
-We will acknowledge the report, investigate it, and provide status updates through the private advisory. Please allow time for a fix to be developed and released before publicly disclosing the vulnerability.
+We acknowledge the report, investigate it, and provide status updates through the private advisory. Please allow time for a fix to be developed and released before publicly disclosing the vulnerability.
 
 ## Scope
 

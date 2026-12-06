@@ -67,6 +67,7 @@ import { sessionIntercomFacade } from "./intercom-policy.ts";
 import { MessageAdmissionBoundary } from "./message-admission.js";
 import type { BashExecutionMessage, CustomMessage } from "./messages.ts";
 import type { ModelRuntime } from "./model-runtime.js";
+import { redactSessionErrorText } from "./request-secret-redaction.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import { currentWorktreeRestoreNotices, currentWorktreeRootMappings } from "./resume/path-mapping.ts";
 import { abortSessionWork, registerSessionWorkOwner, sessionLifetime } from "./session-lifecycle-work.ts";
@@ -516,6 +517,9 @@ class AgentSessionBase {
 				// Temp-storage housekeeping must never block session construction.
 			}
 			const internals = this as unknown as AgentSessionInternalSurface;
+			// A failed request's error text loses the credentials it was sent with before the agent's state or any
+			// listener holds it.
+			this.agent.redactErrorText = (text) => redactSessionErrorText(this, text);
 			internals._handleAgentEvent = internals._handleAgentEvent.bind(this);
 			this._unsubscribeAgent = this.agent.subscribe(internals._handleAgentEvent);
 			internals._installAgentToolHooks();

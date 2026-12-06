@@ -14,6 +14,7 @@ import {
 } from "../../../../utils/helper-command.ts";
 import {
 	DEFAULT_WINDOWS_CWD_TIMEOUT_MS,
+	resolveSafeWindowsKillCwdLexical,
 	resolveSafeWindowsWorkingDirectoryAsync,
 } from "../../../../utils/windows-cwd.js";
 import { collectSecretsForMasking, redactOAuthErrorText, scrubUnknownErrorData } from "../oauth/redact.js";
@@ -594,25 +595,23 @@ export class StdioTransport extends TransportEvents implements McpTransport {
 			const systemRoot = process.env.SystemRoot || process.env.windir || "C:\\Windows";
 			const taskkillPath = join(systemRoot, "System32", "taskkill.exe");
 			const budgetMs = Math.min(DEFAULT_WINDOWS_CWD_TIMEOUT_MS, Math.max(20, closeTimeoutMs));
+			const options = { ...this.killCwdOptions(), commandPath: taskkillPath, preferCommandDir: true };
+			// When no folder is confirmed within the budget (a slow share, a busy disk), the kill command runs in a local
+			// folder chosen from the paths alone rather than in Atomic's own working folder. The paths alone cannot show a
+			// junction, so that folder is only as safe as its path looks.
+			const unconfirmed = () => resolveSafeWindowsKillCwdLexical(options);
 			windowsKillCwd.done = false;
 			windowsKillCwd.pending = resolveSafeWindowsWorkingDirectoryAsync({
-				...this.killCwdOptions(),
-				commandPath: taskkillPath,
-				preferCommandDir: true,
+				...options,
 				timeoutMs: budgetMs,
 				signal: closeAbort.signal,
-			}).then(
-				(safeCwd) => {
+			})
+				.then((confirmed) => confirmed ?? unconfirmed(), unconfirmed)
+				.then((safeCwd) => {
 					windowsKillCwd.done = true;
 					windowsKillCwd.value = safeCwd;
 					return safeCwd;
-				},
-				() => {
-					windowsKillCwd.done = true;
-					windowsKillCwd.value = undefined;
-					return undefined;
-				},
-			);
+				});
 		};
 		const kill = (signal: NodeJS.Signals) => {
 			let settled = false;

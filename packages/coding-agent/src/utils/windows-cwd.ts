@@ -544,10 +544,13 @@ export async function resolveSafeWindowsWorkingDirectoryAsync(
  * Pure synchronous lexical working-directory selector for kill commands (zero filesystem syscalls).
  *
  * Avoids unverified `TMP`/`TEMP` paths (which may not exist) and prefers reliable OS directories
- * (`C:\Windows` when `SystemRoot` is on `C:` or unset, or `process.cwd()`'s own drive root when Windows is
- * installed on another drive or `process.cwd()` is inside `C:\Windows`), rejecting relative paths, bare drives,
- * raw devices, incomplete UNC roots, and paths lexically inside any protected folder (including `\\?\`, `\\.\`,
- * and `\\?\UNC\` aliases). Always preserves `\\?\` / `\\?\UNC\` on paths >= 248 chars.
+ * (`C:\Windows` when `SystemRoot` is on `C:` or unset, or the system drive's root, then `process.cwd()`'s own drive
+ * root, when Windows is installed on another drive or `process.cwd()` is inside `C:\Windows`), rejecting relative
+ * paths, bare drives, raw devices, incomplete UNC roots, and paths lexically inside any protected folder (including
+ * `\\?\`, `\\.\`, and `\\?\UNC\` aliases). It never picks a network share (`\\server\share`): without a filesystem
+ * call it cannot tell whether the share still answers, and a kill command started on one that does not can stall.
+ * Always preserves `\\?\` on paths >= 248 chars. Being lexical, it cannot see junctions, so it is not proof that the
+ * folder is outside the protected ones.
  */
 export function resolveSafeWindowsKillCwdLexical(options: SafeWindowsWorkingDirectoryOptions = {}): string | undefined {
 	const protectedDirs: ResolvedProtectedDir[] = [];
@@ -563,14 +566,14 @@ export function resolveSafeWindowsKillCwdLexical(options: SafeWindowsWorkingDire
 	const protectedRoots = protectedDirs.map((folder) => windowsDriveRoot(folder.lexical));
 	const systemRootDrive = windowsDriveRoot(process.env.SystemRoot)?.toLowerCase();
 	const nonCSystemDrive = systemRootDrive !== undefined && systemRootDrive !== "c:\\";
-	// On non-C: Windows installs, prefer the existing drive root of process.cwd() / SystemRoot before hardcoded
-	// C:\Windows (which may not exist). On standard C: installs (or unset SystemRoot), prefer C:\Windows ahead of an
-	// unverified SystemRoot that could be a junction pointing into the project folder.
+	// On non-C: Windows installs, prefer the system drive's root, then the existing drive root of process.cwd(), before
+	// hardcoded C:\Windows (which may not exist). On standard C: installs (or unset SystemRoot), prefer C:\Windows ahead of
+	// an unverified SystemRoot that could be a junction pointing into the project folder.
 	const candidates = dedupeCandidates(
 		nonCSystemDrive
 			? [
-					...protectedRoots,
 					windowsDriveRoot(process.env.SystemRoot),
+					...protectedRoots,
 					commandRoot,
 					"C:\\Windows",
 					process.env.SystemRoot,
@@ -593,7 +596,7 @@ export function resolveSafeWindowsKillCwdLexical(options: SafeWindowsWorkingDire
 	let anyFallback: string | undefined;
 	for (const rawCandidate of candidates) {
 		const lexical = normalizeWindowsPathForCompare(rawCandidate);
-		if (lexical === undefined) continue;
+		if (lexical === undefined || isNetworkShareWindowsPath(lexical)) continue;
 		const candidate: ResolvedCandidateDir = { lexical, real: undefined, unverifiedLink: false };
 		const chosen = toSpawnWindowsPath(lexical);
 		const isShort = isShortWindowsSpawnPath(chosen);
@@ -607,4 +610,9 @@ export function resolveSafeWindowsKillCwdLexical(options: SafeWindowsWorkingDire
 		anyFallback ??= chosen;
 	}
 	return longOutsideFallback ?? shortFallback ?? anyFallback;
+}
+
+/** Whether a path normalized by {@link normalizeWindowsPathForCompare} is on a network share (`\\server\share\...`). */
+function isNetworkShareWindowsPath(normalized: string): boolean {
+	return normalized.startsWith("\\\\") && !normalized.startsWith("\\\\?\\");
 }

@@ -49,6 +49,8 @@ export interface PtyProgramOptions {
 }
 
 const SCREEN_POLL_MS = 50;
+/** What the native session's `kill()` says once the program it ran has ended (see `send_control` in `pty.rs`). */
+const SESSION_ENDED_ERRORS = new Set(["PTY session is not running", "PTY session is no longer available"]);
 
 const TEST_RUNNER_MARKER_ENV_KEYS = [
 	"VITEST",
@@ -183,8 +185,9 @@ export function startPtyProgram(options: PtyProgramOptions): PtyProgram {
 			try {
 				session.kill();
 			} catch (error) {
-				// The native session can clear its process before the exit promise settles in JavaScript.
-				if (!(error instanceof Error) || error.message !== "PTY session is not running") throw error;
+				// The native session can end before the exit promise settles in JavaScript. It refuses a kill one way once its
+				// run has cleared the session, and another in the moment between its run ending and clearing it.
+				if (!(error instanceof Error) || !SESSION_ENDED_ERRORS.has(error.message)) throw error;
 			}
 		},
 	};

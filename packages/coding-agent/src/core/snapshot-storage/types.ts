@@ -199,7 +199,11 @@ export interface SnapshotStorageTuning {
 	readonly retryMaxDelayMs: number;
 	/** Per-request overall timeout in milliseconds. Default 60_000. */
 	readonly requestTimeoutMs: number;
-	/** Per-request idle/stall timeout (no headers or body bytes received) in milliseconds. Default 30_000. */
+	/**
+	 * Per-request stall timeout in milliseconds, on direct and proxied connections. The store abandons an attempt, and
+	 * retries it as `unreachable`, when no headers or body bytes arrive, or the server stops reading the request body,
+	 * for this long. Default 30_000.
+	 */
 	readonly idleTimeoutMs?: number;
 	/** Maximum concurrent parts for multipart uploads and ranged downloads. Default 16. */
 	readonly multipartConcurrency?: number;

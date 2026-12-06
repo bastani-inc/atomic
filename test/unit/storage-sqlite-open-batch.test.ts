@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { join, resolve } from "node:path";
-import { afterEach, test } from "vitest";
+import { afterEach, test, vi } from "vitest";
 import type { SqliteDatabase, SqliteRow } from "../../packages/coding-agent/src/core/storage/database.js";
 import { StorageSchemaVersionError } from "../../packages/coding-agent/src/core/storage/errors.js";
 import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
@@ -215,6 +215,13 @@ test("a polling opener sees another host's batched commit and finishes with zero
 		return origTx(callback, options);
 	}) as SqliteDatabase["transaction"];
 
+	// The opener polls for a commit until `performance.now()` passes its bound, then waits for the lock in a transaction.
+	// Its clock stands still here, so the winner's commit lands within the bound however slowly a loaded machine runs
+	// either connection; the next test covers an opener whose bound runs out.
+	vi.useFakeTimers({ toFake: ["performance"] });
+	cleanups.push(() => {
+		vi.useRealTimers();
+	});
 	const secondOpen = openIntercomBrokerState({ openDatabase: async () => secondDb });
 	while (tryMaintenanceMisses === 0) await new Promise((resolve) => setTimeout(resolve, 10));
 
@@ -225,6 +232,7 @@ test("a polling opener sees another host's batched commit and finishes with zero
 	await winner.state.close();
 
 	const second = await secondOpen;
+	vi.useRealTimers();
 	assert.equal(secondLocks, 0, "polling opener took no write lock once winner committed");
 	assert.ok(tryMaintenanceMisses >= 1);
 	await second.bus.close();

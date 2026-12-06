@@ -351,6 +351,8 @@ describe("snapshot storage URL parsing, key validation, and error redaction", ()
 				(err: unknown) =>
 					err instanceof SnapshotStoreError &&
 					err.code === "credentials-missing" &&
+					/No Azure credentials found/u.test(err.summary) &&
+					err.hint.includes("AZURE_STORAGE_CONNECTION_STRING") &&
 					err.hint.includes("atomic install npm:@azure/identity@"),
 			);
 			await azStore.close();
@@ -366,6 +368,8 @@ describe("snapshot storage URL parsing, key validation, and error redaction", ()
 				(err: unknown) =>
 					err instanceof SnapshotStoreError &&
 					err.code === "credentials-missing" &&
+					/No AWS credentials found/u.test(err.summary) &&
+					err.hint.includes("Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY") &&
 					err.hint.includes("atomic install npm:@aws-sdk/credential-providers@"),
 			);
 			await s3Store.close();

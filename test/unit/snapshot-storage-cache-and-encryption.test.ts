@@ -195,9 +195,9 @@ describe("CachedSnapshotObjectStore and EncryptedSnapshotObjectStore", () => {
 	});
 
 	it("CachedSnapshotObjectStore tracks bytes incrementally in O(1) per put without scanning the whole cache on every write", async () => {
-		const origin = new LocalSnapshotObjectStore(join(tempDir, "pb7-origin"));
+		const origin = new LocalSnapshotObjectStore(join(tempDir, "incremental-cache-origin"));
 		const cached = new CachedSnapshotObjectStore(origin, {
-			cacheDir: join(tempDir, "pb7-cache"),
+			cacheDir: join(tempDir, "incremental-cache-dir"),
 			cacheMaxBytes: 512 * 1024 * 1024,
 			writeThrough: true,
 		});
@@ -211,7 +211,7 @@ describe("CachedSnapshotObjectStore and EncryptedSnapshotObjectStore", () => {
 
 		// 120 puts under a 512 MiB cap must trigger only 1 initial calibration scan (NOT 120 O(N²) scans!)
 		for (let i = 0; i < 120; i++) {
-			const data = new TextEncoder().encode(`pb7-object-${i}-${"x".repeat(256)}`);
+			const data = new TextEncoder().encode(`incremental-cache-object-${i}-${"x".repeat(256)}`);
 			const sha = sha256Bytes(data);
 			const res = await cached.putIfAbsent(dataObjectKey(sha), data, { sha256: sha, size: data.byteLength });
 			assert.equal(res.created, true);
@@ -222,7 +222,7 @@ describe("CachedSnapshotObjectStore and EncryptedSnapshotObjectStore", () => {
 
 		// Tight cap must STILL trigger eviction immediately when incremental estimatedBytes exceeds cacheMaxBytes!
 		const tight = new CachedSnapshotObjectStore(origin, {
-			cacheDir: join(tempDir, "pb7-tight-cache"),
+			cacheDir: join(tempDir, "incremental-cache-tight"),
 			cacheMaxBytes: 1200,
 			writeThrough: true,
 		});

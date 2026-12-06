@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, expect, test, vi } from "vitest";
 import { parseArgs, printHelp } from "../src/cli/args.ts";
-import { allToolNames, defaultToolNamesFor, defaultToolSelectionFor } from "../src/core/tools/index.ts";
+import { allToolNames, defaultToolSelectionFor } from "../src/core/tools/index.ts";
 
 describe("parseArgs", () => {
 	test("parses --no-mcp alongside tool patterns", () => {
@@ -85,8 +85,9 @@ describe("parseArgs", () => {
 				printHelp();
 				const help = output.mock.calls.map(([text]) => String(text)).join("\n");
 				const firstLine = help.split("\n")[0] ?? "";
-				const expectedDefaults = defaultToolNamesFor(false);
+				const expectedDefaults = defaultToolSelectionFor(false);
 				assert.ok(expectedDefaults.includes("kill"), "kill must be a default built-in tool");
+				assert.ok(expectedDefaults.includes("codemode"), "codemode must be a default built-in tool");
 				assert.match(firstLine, new RegExp(`with ${expectedDefaults.join(", ")} tools`));
 
 				const section = help.split("Built-in Tool Names:")[1] ?? "";
@@ -97,6 +98,25 @@ describe("parseArgs", () => {
 				assert.ok(expectedBuiltinHelpTools.includes("codemode"));
 				assert.deepEqual([...listedNames].sort(), [...expectedBuiltinHelpTools].sort());
 				assert.equal(listedNames.length, new Set(listedNames).size, "Built-in Tool Names must have no duplicates");
+			} finally {
+				output.mockRestore();
+			}
+		});
+
+		test("marks every tool that starts enabled as a default in Built-in Tool Names, and no other", () => {
+			const output = vi.spyOn(console, "log").mockImplementation(() => {});
+			try {
+				printHelp();
+				const help = output.mock.calls.map(([text]) => String(text)).join("\n");
+				const section = help.split("Built-in Tool Names:")[1] ?? "";
+				const lines = new Map(
+					[...section.matchAll(/^ {2}([a-z_]+)\s+- (.*)$/gmu)].map((match) => [match[1]!, match[2]!]),
+				);
+				const startsEnabled = new Set<string>(defaultToolSelectionFor(true));
+				for (const [name, description] of lines) {
+					if (startsEnabled.has(name)) assert.match(description, /\(default\b/, `${name} starts enabled`);
+					else assert.doesNotMatch(description, /\(default\b/, `${name} starts disabled`);
+				}
 			} finally {
 				output.mockRestore();
 			}

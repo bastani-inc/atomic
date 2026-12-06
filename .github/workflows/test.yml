@@ -506,6 +506,7 @@ jobs:
             azurite-blob --blobHost 0.0.0.0 --blobPort 10000 --loose --skipApiVersionCheck
           docker run -d --name atomic-ci-minio -p 127.0.0.1:19200:9000 \
             -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
+            -e MINIO_KMS_SECRET_KEY="atomic-ci-kms-key:$(openssl rand -base64 32)" \
             cgr.dev/chainguard/minio@sha256:7cba7a29c46ea160cf4680fec4071732fb46837c2ef403bd322cd8ed8a7c2589 \
             server /data
           docker run -d --name atomic-ci-gcs -p 127.0.0.1:19300:4443 \
@@ -526,6 +527,7 @@ jobs:
           ATOMIC_TEST_SNAPSHOT_EMULATORS_REQUIRED: "1"
           ATOMIC_TEST_AZURITE_URL: http://127.0.0.1:19100
           ATOMIC_TEST_MINIO_URL: http://127.0.0.1:19200
+          ATOMIC_TEST_MINIO_KMS_KEY_ID: atomic-ci-kms-key
           ATOMIC_TEST_GCS_EMULATOR_URL: http://127.0.0.1:19300
         run: >-
           bun run scripts/run-test-suite.ts --label "storage conformance (linux-x64)"

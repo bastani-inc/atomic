@@ -25,6 +25,8 @@ interface VirtualWindowsFs {
 	readonly realpaths: Map<string, string>;
 	readonly symlinks: Set<string>;
 	readonly realpathHangs?: Set<string>;
+	/** Folders whose `stat` never answers, as on a disk or share that stopped responding. */
+	readonly statHangs?: Set<string>;
 }
 
 const hooks = vi.hoisted(() => ({
@@ -47,6 +49,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 		if (!vfs) return actual.stat(path);
 		const key = String(path);
 		hooks.fsCalls.push(`stat:${key}`);
+		if (vfs.statHangs?.has(key)) return new Promise<Stats>(() => {});
 		if (vfs.dirs.has(key)) return { isDirectory: () => true } as Stats;
 		throw Object.assign(new Error(`ENOENT: ${key}`), { code: "ENOENT" });
 	}) as typeof actual.stat;
@@ -614,6 +617,47 @@ describe("StdioTransport Windows killProcessTree failure and bound handling", ()
 		assert.equal(hooks.spawnCalls.length, 1);
 		assert.equal(hooks.spawnCalls[0]!.options.cwd, "C:\\Windows");
 		assert.ok(elapsedMs < 1_000, `close() took ${elapsedMs}ms under hung UNC realpath`);
+	});
+
+	it("runs taskkill in C:\\Windows, never in Atomic's own folder, when no folder can be checked within the close budget", async () => {
+		const fakeChild = createFakeChild();
+		hooks.crossSpawnOverride = () => {
+			process.nextTick(() => fakeChild.emit("spawn"));
+			return fakeChild as unknown as ChildProcess;
+		};
+		hooks.spawnOverride = () => {
+			const helper = new EventEmitter();
+			queueMicrotask(() => {
+				fakeChild.exitCode = 1;
+				fakeChild.emit("close", 1, null);
+				helper.emit("exit", 0, null);
+			});
+			return helper as unknown as ChildProcess;
+		};
+		// The first folder it checks never answers, so its check runs out of time before any folder is confirmed.
+		hooks.virtualFs = {
+			dirs: new Set(["C:\\repo\\project", "C:\\Windows"]),
+			symlinks: new Set(),
+			realpaths: new Map([["C:\\repo\\project", "C:\\repo\\project"]]),
+			statHangs: new Set(["C:\\Windows"]),
+		};
+		process.cwd = () => "C:\\repo\\project";
+		process.env.SystemRoot = "C:\\Windows";
+		process.env.windir = "C:\\Windows";
+
+		const StdioTransport = await importWindowsStdioTransport();
+		const transport = new StdioTransport({
+			command: "C:\\Tools\\node.exe",
+			cwd: "C:\\repo\\project",
+			projectCwd: "C:\\repo\\project",
+			closeTimeoutMs: 50,
+		});
+		await transport.start();
+		await transport.close();
+
+		assert.ok(hooks.fsCalls.includes("stat:C:\\Windows"), hooks.fsCalls.join("\n"));
+		assert.equal(hooks.spawnCalls.length, 1);
+		assert.equal(hooks.spawnCalls[0]!.options.cwd, "C:\\Windows");
 	});
 
 	it.skipIf(process.platform !== "win32")(

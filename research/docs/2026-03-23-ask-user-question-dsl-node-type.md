@@ -397,7 +397,6 @@ askUserNode.execute()
 
 The following research documents provide relevant historical context:
 
-- `research/docs/2026-03-21-workflow-sdk-simplification-z3-verification.md` — Most recent DSL design, covers the chainable builder pattern and instruction-based compilation approach
 - `research/docs/2026-02-25-workflow-sdk-design.md` — Original SDK design including node types
 - `research/docs/2026-02-11-workflow-sdk-implementation.md` — SDK implementation research covering custom tools and graph execution
 - `research/docs/2026-02-05-pluggable-workflows-sdk-design.md` — Pluggable workflows design research
@@ -405,7 +404,6 @@ The following research documents provide relevant historical context:
 
 ## Related Specs
 
-- `specs/2026-03-23-workflow-sdk-simplification-z3-verification.md` — Section 5.1.5 referenced by DSL types
 - `specs/2026-02-11-workflow-sdk-implementation.md` — Custom tools, sub-agents, graph execution
 - `specs/2026-03-02-workflow-sdk-standardization.md` — Unified graph engine, declarative API
 

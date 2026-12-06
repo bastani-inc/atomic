@@ -635,7 +635,7 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 	});
 
 	it("publishSnapshot uploads blobs with bounded concurrency and writes the manifest strictly last", async () => {
-		const base = new LocalSnapshotObjectStore(join(tempDir, "pb8-store"));
+		const base = new LocalSnapshotObjectStore(join(tempDir, "concurrent-publish-store"));
 		let activePuts = 0;
 		let peakActivePuts = 0;
 		let completedDataPuts = 0;
@@ -677,13 +677,13 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		};
 
 		const blobs = Array.from({ length: totalBlobs }, (_, i) => {
-			const data = new TextEncoder().encode(`pb8-blob-${i}`);
+			const data = new TextEncoder().encode(`concurrent-publish-blob-${i}`);
 			return { sha256: sha256Bytes(data), size: data.byteLength, source: data };
 		});
 		const manifestBytes = new TextEncoder().encode(JSON.stringify({ version: 2, blobs: blobs.map((b) => b.sha256) }));
 
 		const result = await publishSnapshot(delayedStore, {
-			snapshotId: "pb8-snap",
+			snapshotId: "concurrent-publish-snap",
 			blobs,
 			manifestBytes,
 			concurrency,
@@ -1984,5 +1984,30 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 			];
 			for (const [input, expected] of cases) assert.equal(sanitizeBaseRepoUrl(input), expected, input);
 		});
+	});
+
+	it("rejects invalid publishSnapshot concurrency and collectSnapshotStoreGarbage graceSeconds with invalid-setting", async () => {
+		const store = new LocalSnapshotObjectStore(join(tempDir, "invalid-setting-store"));
+		const manifestBytes = new TextEncoder().encode(JSON.stringify({ version: 2, blobs: [] }));
+
+		for (const badConcurrency of [0, -1, 1.5, Number.NaN]) {
+			await assert.rejects(
+				() =>
+					publishSnapshot(store, {
+						snapshotId: "bad-concurrency-snap",
+						blobs: [],
+						manifestBytes,
+						concurrency: badConcurrency,
+					}),
+				(err: unknown) => err instanceof SnapshotStoreError && err.code === "invalid-setting",
+			);
+		}
+
+		for (const badGrace of [-1, 0.5, Number.NaN]) {
+			await assert.rejects(
+				() => collectSnapshotStoreGarbage(store, { graceSeconds: badGrace }),
+				(err: unknown) => err instanceof SnapshotStoreError && err.code === "invalid-setting",
+			);
+		}
 	});
 });

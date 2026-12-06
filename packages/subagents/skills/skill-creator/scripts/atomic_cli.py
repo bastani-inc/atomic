@@ -51,6 +51,8 @@ ISOLATED_RUN = ["--no-session", "--no-extensions", "--no-mcp", "--no-prompt-temp
 WINDOWS_INTERRUPTED_STATUS = -1073741510
 # Characters cmd.exe interprets in a batch file's arguments.
 _BATCH_UNSAFE = frozenset('"%!^&|<>()\r\n')
+# cmd.exe's longest command line.
+_BATCH_COMMAND_LINE_LIMIT = 8191
 # Atomic's error for a model it has no credentials for: a line of its own, which may start with "Error: ".
 _MISSING_CREDENTIALS = re.compile(r"^(?:Error: )?No API key found for ", re.MULTILINE)
 # Printed last, on Windows, by a script run as a command when a query's Atomic failed for missing credentials.
@@ -151,7 +153,8 @@ def atomic_command() -> list[str]:
     return [found]
 
 
-def _check_batch_arguments(command: Sequence[str], arguments: Sequence[str]) -> None:
+def check_batch_arguments(command: Sequence[str], arguments: Sequence[str]) -> None:
+    """Raise ValueError when Atomic is a batch file that cmd.exe cannot pass these arguments to intact."""
     if os.name != "nt" or Path(command[0]).suffix.lower() not in (".cmd", ".bat"):
         return
     for argument in arguments:
@@ -160,6 +163,11 @@ def _check_batch_arguments(command: Sequence[str], arguments: Sequence[str]) -> 
                 f"{command[0]} is a batch file, which cannot be given {argument!r} safely; "
                 "add Atomic's own executable to PATH instead"
             )
+    if len(subprocess.list2cmdline([*command, *arguments])) > _BATCH_COMMAND_LINE_LIMIT:
+        raise ValueError(
+            f"{command[0]} is a batch file, and cmd.exe cuts command lines longer than "
+            f"{_BATCH_COMMAND_LINE_LIMIT} characters; add Atomic's own executable to PATH instead"
+        )
 
 
 def remove_file(path: Path) -> None:
@@ -223,7 +231,7 @@ class AtomicProcess:
         cancellation.check()
         self._cancellation = cancellation
         command = list(command) if command is not None else atomic_command()
-        _check_batch_arguments(command, arguments)
+        check_batch_arguments(command, arguments)
         argv = [*command, *arguments]
         environment = {**os.environ, **CHILD_ENVIRONMENT}
         self._stderr_path = stderr_path

@@ -4,8 +4,12 @@ import {
 	type ClassifierContext,
 	getServiceTierCost,
 	type ImageContent,
+	type ImageGenerationErrorData,
+	type ImageGenerationErrorFieldValue,
+	type ImageGenerationForeignCauseData,
 	type ImagesContext,
 	isModelType,
+	type ModelsRequestAuth,
 	type ModelType,
 	type ModelTypeMap,
 	type OpenAIImagesOptions,
@@ -26,6 +30,12 @@ import { setLongTimeout } from "@bastani/atomic-timers";
 import { ENV_CODEMODE_MAX_WORKERS, getCodemodeWorkerUrlAsync, getEnvValue, getQuickJSWasmPath } from "../../config.js";
 import type { ExtensionToolContext } from "../../core/extensions/context-types.ts";
 import type { ToolNamespace } from "../../core/extensions/tool-types.ts";
+import {
+	hasUnmaskableSecret,
+	redactRequestErrorText,
+	requestSecrets,
+	WITHHELD_ERROR_TEXT,
+} from "../../core/request-secret-redaction.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import { formatSize, sliceHead, sliceTail } from "../../core/tools/truncate.ts";
 import { combineUsage } from "../../core/usage-totals.ts";
@@ -398,7 +408,35 @@ function preview(args: unknown): string {
 interface ModelCallResult {
 	stopReason: "stop" | "error" | "aborted";
 	errorMessage?: string;
+	/** An image call's typed failure. */
+	error?: ImageGenerationErrorData;
+	/** A classifier call's HTTP status and error code, as its transport reported them. */
+	code?: string;
 	usage?: Usage;
+}
+/**
+ * An image call's typed failure as the script may see it: only the fields its type declares, each text passed through
+ * `redact`. An entry of `fields` whose name `redact` would change is left out, so a name that holds a credential is
+ * neither shown nor merged into another entry.
+ */
+function redactImageError<T extends ImageGenerationErrorData | ImageGenerationForeignCauseData>(
+	error: T,
+	redact: (text: string) => string,
+): T {
+	const value = (item: ImageGenerationErrorFieldValue): ImageGenerationErrorFieldValue =>
+		typeof item === "string" ? redact(item) : Array.isArray(item) ? item.map(redact) : item;
+	const copy: Partial<ImageGenerationErrorData> = { name: redact(error.name), message: redact(error.message) };
+	if (typeof error.code === "string") copy.code = redact(error.code);
+	if ("hint" in error && typeof error.hint === "string") copy.hint = redact(error.hint);
+	if ("retryable" in error && typeof error.retryable === "boolean") copy.retryable = error.retryable;
+	if ("fields" in error && error.fields !== undefined)
+		copy.fields = Object.fromEntries(
+			Object.entries(error.fields)
+				.filter(([key]) => redact(key) === key)
+				.map(([key, item]) => [key, value(item)]),
+		);
+	if (error.cause !== undefined) copy.cause = redactImageError(error.cause, redact);
+	return copy as T;
 }
 function createLimiter(limit: number) {
 	let active = 0;
@@ -526,7 +564,12 @@ function modelGlobals(
 		type: TType,
 		[ref, context, callOptions]: unknown[],
 		checkContext: (context: unknown) => TContext,
-		run: (model: ModelTypeMap[TType], context: TContext, callOptions: unknown) => Promise<TResult>,
+		run: (
+			model: ModelTypeMap[TType],
+			context: TContext,
+			callOptions: unknown,
+			observeRequestAuth: (auth: ModelsRequestAuth) => void,
+		) => Promise<TResult>,
 	): Promise<TResult> => {
 		const listHint = `List the ${type} models you can use with models.getAvailableOfType("${type}").`;
 		if (!isRecord(ref) || typeof ref.provider !== "string" || typeof ref.id !== "string") {
@@ -561,10 +604,24 @@ function modelGlobals(
 		calls.push(record);
 		publish();
 		const start = performance.now();
-		const result = await limit(() => run(model, checked, checkedOptions));
+		// The credentials the request is sent with, so its error never shows them.
+		let sentSecrets: string[] = [];
+		const observeRequestAuth = ({ apiKey, headers, env }: ModelsRequestAuth) => {
+			sentSecrets = requestSecrets(apiKey, headers, env);
+		};
+		const result = await limit(() => run(model, checked, checkedOptions, observeRequestAuth));
 		record.durationMs = performance.now() - start;
 		record.status = result.stopReason === "stop" ? "ok" : result.stopReason === "aborted" ? "cancelled" : "error";
-		if (result.errorMessage) record.error = result.errorMessage.slice(0, 500);
+		const redact = (text: string) =>
+			hasUnmaskableSecret(sentSecrets) ? WITHHELD_ERROR_TEXT : redactRequestErrorText(text, sentSecrets);
+		// Every copy of the failure the script receives: the text, an image call's typed error, a classifier's code.
+		if (result.error !== undefined) result.error = redactImageError(result.error, redact);
+		if (result.code !== undefined) result.code = redact(result.code);
+		if (result.errorMessage) {
+			// Redact before cutting: a cut credential may no longer look like one.
+			result.errorMessage = redact(result.errorMessage);
+			record.error = result.errorMessage.slice(0, 500);
+		}
 		if (result.usage) {
 			record.cost = result.usage.cost.total;
 			addUsage(result.usage);
@@ -608,8 +665,13 @@ function modelGlobals(
 			name: "models.classify",
 			spread: true,
 			execute: (args, { signal }) =>
-				runModelCall("models.classify", "classifier", args as unknown[], checkClassifierContext, (model, context) =>
-					models.classify(model, context, { signal }),
+				runModelCall(
+					"models.classify",
+					"classifier",
+					args as unknown[],
+					checkClassifierContext,
+					(model, context, _options, observeRequestAuth) =>
+						models.classify(model, context, { signal, observeRequestAuth }),
 				),
 		},
 		{
@@ -621,10 +683,11 @@ function modelGlobals(
 					"image",
 					args as unknown[],
 					checkImagesContext,
-					async (model, context, callOptions) => {
+					async (model, context, callOptions, observeRequestAuth) => {
 						const result = await models.generateImages(model, context, {
 							...(callOptions as OpenAIImagesOptions),
 							signal,
+							observeRequestAuth,
 						});
 						addGeneratedImages(result.output.filter((block): block is ImageContent => block.type === "image"));
 						return result;
