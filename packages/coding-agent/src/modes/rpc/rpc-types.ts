@@ -422,7 +422,6 @@ export interface RpcSnapshotsState {
 	readonly storageSource: import("../../core/snapshot-storage/config.js").SnapshotSettingLayer;
 	readonly chain?: string;
 	readonly chainSource?: import("../../core/snapshot-storage/config.js").SnapshotSettingLayer;
-	readonly engine: string;
 	readonly credential?: {
 		readonly type: string;
 		readonly expiresAt?: string;

@@ -78,7 +78,7 @@ const HELP = `Usage:
   ${APP_NAME} snapshots storage <url> [--project]
   ${APP_NAME} snapshots base create [--repo <url|path>] [--ref <ref>] [--source-image <path>] [--size <bytes>] [--env-hash <hash>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--force] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
-  ${APP_NAME} snapshots save [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--engine <mode>] [--json]
+  ${APP_NAME} snapshots save [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots restore [--snapshots | --no-snapshots] [--chain <chain-id>] [--generation <n> | --snapshot <id>] [--force] [--mount-helper <path>] [--from-chain <chain-id> --new-chain] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots head [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots list [--worktree <dir>] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
@@ -140,14 +140,13 @@ Options:
   --from-storage <url>  (fork) Read the source chain from other storage.
   --from-credential-file <path>  (fork) Credential file for --from-storage; it needs --from-storage.
   --mount-helper <path> Program that mounts and unmounts worktree images (default: snapshots.mountHelper).
-  --engine <mode>       (save) How the diff finds changed blocks: auto, metadata-only, or content.
   --snapshots, --no-snapshots  Turn snapshots on or off for this command only, as they do for an \`${APP_NAME}\`
                         session. Only the commands that refuse while snapshots are off take them: status, save,
                         restore, rollback and head.
   --json                Print one JSON document on stdout, errors included: {"error": {"code", "message"}}.
                         A usage mistake has code "usage".
   --snapshots-<name>    --storage, --base-storage, --chain, --credential-file, --base-credential-file,
-                        --mount-helper and --engine also take the --snapshots-<name> spelling of \`${APP_NAME}\` runs.
+                        and --mount-helper also take the --snapshots-<name> spelling of \`${APP_NAME}\` runs.
 
 Exit status: 0 done, 1 failed, 2 usage mistake, 3 collect deleted nothing because saves might be running.
 
@@ -168,7 +167,7 @@ const HOST_HELP = `Usage:
   ${APP_NAME} snapshots host verify [--all] [--json]
   ${APP_NAME} snapshots host detach --image <path> [--mount-helper <socket>] [--mount-helper-image-dir <dir>] [--json]
   ${APP_NAME} snapshots host init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--force] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n>] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
-  ${APP_NAME} snapshots host save [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--turn <id>] [--helper-base-id <id>] [--head-must-be <n>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--engine <mode>] [--scan-secrets-file <path>] [--json] [--json-events]
+  ${APP_NAME} snapshots host save [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--turn <id>] [--helper-base-id <id>] [--head-must-be <n>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--scan-secrets-file <path>] [--json] [--json-events]
   ${APP_NAME} snapshots host restore [--snapshots | --no-snapshots] [--chain <chain-id>] [--generation <n> | --snapshot <id>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n> [--skip-unacknowledged]] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots host rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n>] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
 
@@ -424,8 +423,6 @@ const STATUS_JSON_KEYS = [
 	"baseStorageSource",
 	"chain",
 	"chainSource",
-	"engine",
-	"engineSource",
 	"availableEngine",
 	"fsType",
 	"imageFormat",
@@ -1142,11 +1139,11 @@ async function runSnapshotsSubcommand(
 					`Base storage: ${shown.baseStorage} (${shown.baseStorageType}, from ${formatSnapshotSettingSource(shown.baseStorageSource ?? "default", sourcePaths)})`,
 				);
 			}
-			const engineSuffix = shown.availableEngine
-				? `, on ${shown.fsType ?? "file system"}: ${shown.availableEngine}`
+			const engine = shown.availableEngine
+				? ` | Engine: ${shown.availableEngine} (on ${shown.fsType ?? "this file system"})`
 				: "";
 			out(
-				`Image format: ${shown.imageFormat} | Engine: ${shown.engine} (${formatSnapshotSettingSource(shown.engineSource ?? "default", sourcePaths)}${engineSuffix})${shown.compression ? ` | Compression: ${shown.compression}` : ""}`,
+				`Image format: ${shown.imageFormat}${engine}${shown.compression ? ` | Compression: ${shown.compression}` : ""}`,
 			);
 			if (shown.imageSizeBytes !== undefined && shown.maxDiffBytes !== undefined) {
 				out(
@@ -1847,7 +1844,6 @@ async function runSnapshotsSubcommand(
 		let baseCredFileOverride: string | undefined;
 		let mountHelperOverride: string | undefined;
 		const helperDirs: { mountHelperImageDir?: string; mountHelperSlotDir?: string } = {};
-		let engineOverride: "auto" | "metadata-only" | "content" | undefined;
 		let turn: string | undefined;
 		let helperBaseId: string | undefined;
 		let headMustBe: number | undefined;
@@ -1905,13 +1901,6 @@ async function runSnapshotsSubcommand(
 			} else if (arg === "--helper-base-id") {
 				helperBaseId = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--engine" || arg === "--snapshots-engine") {
-				const raw = parseFlagValue(args, i, arg);
-				i += 1;
-				if (raw !== "auto" && raw !== "metadata-only" && raw !== "content") {
-					throw new SnapshotsUsageError(`Invalid ${arg} value "${raw}": expected auto, metadata-only, or content`);
-				}
-				engineOverride = raw;
 			} else if (arg === "--help" || arg === "-h") {
 				out(help);
 				return 0;
@@ -1961,7 +1950,6 @@ async function runSnapshotsSubcommand(
 				...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
 				...(mountHelperOverride !== undefined ? { mountHelper: mountHelperOverride } : {}),
 				...helperDirs,
-				...(engineOverride !== undefined ? { engine: engineOverride } : {}),
 			},
 		};
 		let saved = await saveSnapshotInternal({ ...saveOptions, reason: "manual" });

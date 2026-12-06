@@ -724,8 +724,6 @@ export interface SnapshotStatusReport {
 	readonly baseStorageSource?: SnapshotSettingLayer;
 	readonly chain?: string;
 	readonly chainSource?: SnapshotSettingLayer;
-	readonly engine: BlockdiffEngine;
-	readonly engineSource?: SnapshotSettingLayer;
 	readonly availableEngine?: BlockdiffActiveEngine;
 	readonly fsType?: string;
 	readonly imageFormat: WorktreeImageFormat;
@@ -808,7 +806,6 @@ export interface SnapshotSdkOptions {
 	readonly on?: boolean;
 	readonly storage?: string;
 	readonly baseStorage?: string;
-	readonly engine?: BlockdiffEngine;
 	readonly chain?: string;
 	readonly imageSizeBytes?: number;
 	readonly maxDiffBytes?: number;

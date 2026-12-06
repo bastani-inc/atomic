@@ -560,7 +560,7 @@ InteractiveModeBase.prototype.handleSessionSnapshotCommand = async function (thi
 		lines.push(`  storage: ${status.storage ?? "(not configured)"}`);
 	}
 	if (status.configError !== undefined) lines.push(`  ${status.configError.message}`);
-	lines.push(`  engine: ${status.engine}`);
+	if (status.availableEngine) lines.push(`  engine: ${status.availableEngine}`);
 	if (status.last) {
 		lines.push(`  last snapshot: ${status.last.snapshotId.slice(0, 12)} (${status.last.savedAt})`);
 	} else {

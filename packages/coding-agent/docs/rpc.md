@@ -51,7 +51,7 @@ Common startup options from `atomic --help` include:
 - `--session-store <path>`: Select a SQLite session database file (can't be combined with `--session-dir` or `--no-session`).
 - `--session-prefix <prefix>`: Set a table prefix for `--session-store` (defaults to empty).
 - `--storage <json>` or `--storage-file <path>`: Select session storage for this process.
-- `--snapshots`, `--no-snapshots`, `--snapshots-storage <url>`, `--snapshots-base-storage <url>`, `--snapshots-credential-file <path>`, `--snapshots-base-credential-file <path>`, `--snapshots-chain <chain-id>`, or `--snapshots-engine <mode>`: Configure worktree snapshot storage for this process (see [Worktree snapshots over RPC](#worktree-snapshots-over-rpc) and [Store snapshots in the cloud](/worktree-snapshots/cloud-storage)).
+- `--snapshots`, `--no-snapshots`, `--snapshots-storage <url>`, `--snapshots-base-storage <url>`, `--snapshots-credential-file <path>`, `--snapshots-base-credential-file <path>`, or `--snapshots-chain <chain-id>`: Configure worktree snapshot storage for this process (see [Worktree snapshots over RPC](#worktree-snapshots-over-rpc) and [Store snapshots in the cloud](/worktree-snapshots/cloud-storage)).
 - `--tools <tools>`, `--no-tools`, `--no-builtin-tools`, or `--exclude-tools <tools>`: Control which tools are active.
 
 <Note>

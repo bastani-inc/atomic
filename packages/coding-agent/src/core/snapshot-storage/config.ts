@@ -37,7 +37,6 @@ export const ENV_SNAPSHOTS_CREDENTIAL_FILE = "ATOMIC_SNAPSHOTS_CREDENTIAL_FILE";
 export const ENV_SNAPSHOTS_BASE_STORAGE = "ATOMIC_SNAPSHOTS_BASE_STORAGE";
 export const ENV_SNAPSHOTS_BASE_CREDENTIAL_FILE = "ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE";
 export const ENV_SNAPSHOTS_CHAIN = "ATOMIC_SNAPSHOTS_CHAIN";
-export const ENV_SNAPSHOTS_ENGINE = "ATOMIC_SNAPSHOTS_ENGINE";
 export const ENV_SNAPSHOTS_COMPRESSION = "ATOMIC_SNAPSHOTS_COMPRESSION";
 export const ENV_SNAPSHOTS_BASE_CACHE_DIR = "ATOMIC_SNAPSHOTS_BASE_CACHE_DIR";
 export const ENV_SNAPSHOTS_IMAGE_DIR = "ATOMIC_SNAPSHOTS_IMAGE_DIR";
@@ -107,6 +106,8 @@ const REMOVED_SNAPSHOT_SETTING_MESSAGES: Readonly<Record<string, string>> = {
 		"`snapshots.exclude` was removed in 0.11.0; disk-image snapshots capture the whole image. Keep credentials outside the mounted image and optionally enable `snapshots.encryption`.",
 	baseFrom:
 		"`snapshots.baseFrom` was removed in 0.11.0; use `atomic snapshots base create` / `ensure` / `seed` and `snapshots.baseCacheDir` instead.",
+	engine:
+		"`snapshots.engine` was removed in 0.11.0; Atomic picks how a save finds changed blocks for each file system, and `atomic snapshots status` shows which one it uses.",
 };
 
 export type SnapshotSettingLayer = "rpc" | "sdk" | "cli" | "env" | "project" | "global" | "default";
@@ -165,7 +166,6 @@ export const MAX_SNAPSHOT_IMAGE_SIZE_BYTES = 1024 * 1024 * 1024 * 1024;
 export const DEFAULT_SNAPSHOT_MAX_DIFF_BYTES = SETTINGS_DEFAULTS.snapshots.maxDiffBytes;
 export const DEFAULT_SNAPSHOT_CHUNK_SIZE_BYTES = SETTINGS_DEFAULTS.snapshots.chunkSizeBytes;
 export const MAX_SNAPSHOT_CHUNK_SIZE_BYTES = 64 * 1024 * 1024;
-const VALID_BLOCKDIFF_ENGINES = new Set<string>(["auto", "metadata-only", "content"]);
 const VALID_SNAPSHOT_COMPRESSIONS = new Set<string>(["zstd", "none"]);
 
 /** Raw snapshot settings shape as read from `settings.json` or passed from CLI/SDK/RPC. */
@@ -177,7 +177,6 @@ export interface RawSnapshotSettingsInput {
 	readonly storage?: string;
 	readonly baseStorage?: string;
 	readonly chain?: string;
-	readonly engine?: string;
 	readonly imageSizeBytes?: number;
 	readonly maxDiffBytes?: number;
 	readonly chunkSizeBytes?: number;
@@ -235,8 +234,6 @@ export interface ResolvedSnapshotStorageConfig {
 	readonly baseStorageSource: SnapshotSettingLayer;
 	readonly chain?: string;
 	readonly chainSource: SnapshotSettingLayer;
-	readonly engine: "auto" | "metadata-only" | "content";
-	readonly engineSource: SnapshotSettingLayer;
 	readonly imageSizeBytes: number;
 	readonly imageSizeBytesSource: SnapshotSettingLayer;
 	readonly maxDiffBytes: number;
@@ -387,7 +384,6 @@ export function resolveSnapshotStorageConfig(
 		baseStorage: env[ENV_SNAPSHOTS_BASE_STORAGE]?.trim() || undefined,
 		baseCredentialFile: env[ENV_SNAPSHOTS_BASE_CREDENTIAL_FILE]?.trim() || undefined,
 		chain: env[ENV_SNAPSHOTS_CHAIN]?.trim() || undefined,
-		engine: env[ENV_SNAPSHOTS_ENGINE]?.trim() || undefined,
 		compression: env[ENV_SNAPSHOTS_COMPRESSION]?.trim() || undefined,
 		baseCacheDir: env[ENV_SNAPSHOTS_BASE_CACHE_DIR]?.trim() || undefined,
 		imageDir: env[ENV_SNAPSHOTS_IMAGE_DIR]?.trim() || undefined,
@@ -493,18 +489,6 @@ export function resolveSnapshotStorageConfig(
 	}
 
 	const chainPicked = pick("chain");
-	const enginePicked = pick("engine");
-	const rawEngine = enginePicked.value === undefined ? "auto" : String(enginePicked.value).trim();
-	if (!VALID_BLOCKDIFF_ENGINES.has(rawEngine)) {
-		throw new SnapshotConfigError({
-			code: "invalid-setting",
-			source: enginePicked.source === "default" ? "settings" : enginePicked.source,
-			field: "snapshots.engine",
-			summary: `Invalid snapshots.engine value "${rawEngine}"`,
-			hint: "Set snapshots.engine to one of: auto, metadata-only, or content.",
-		});
-	}
-	const engine = rawEngine as "auto" | "metadata-only" | "content";
 
 	const imageSizePicked = pick("imageSizeBytes");
 	const imageSizeBytes =
@@ -693,8 +677,6 @@ export function resolveSnapshotStorageConfig(
 		baseStorageSource: baseStoragePicked.source,
 		chain: typeof chainPicked.value === "string" ? chainPicked.value : undefined,
 		chainSource: chainPicked.source,
-		engine,
-		engineSource: enginePicked.source,
 		imageSizeBytes,
 		imageSizeBytesSource: imageSizePicked.source,
 		maxDiffBytes,

@@ -257,7 +257,7 @@ Key fields on `data`:
   - `on` (`boolean`): requested snapshot switch.
   - `active` (`boolean`): `true` only when `on` is `true` and valid storage is configured.
   - `source`, `storageSource`, `chainSource?` (`"rpc" | "sdk" | "cli" | "env" | "project" | "global" | "default"`): setting provenance.
-  - `storage?` (`string`), `storageType?` (`"azure" | "s3" | "gcs" | "local"`), `chain?` (`string`), `engine` (`string`).
+  - `storage?` (`string`), `storageType?` (`"azure" | "s3" | "gcs" | "local"`), `chain?` (`string`).
   - `credential?` (`{ type: string, expiresAt?: string, source: "file" | "sdk" | "rpc" }`): non-secret credential metadata.
   - `last?` (`{ snapshotId: string, savedAt: string, generation: number, baseId?: string, engine?: string }`): last saved snapshot.
   - `configError?` (`{ code: SnapshotErrorCode, message: string }`): present when snapshot settings don't resolve.
@@ -275,7 +275,6 @@ Example `data.snapshots` field on `get_state` after a successful save:
   "storageSource": "rpc",
   "chain": "workspace-1",
   "chainSource": "rpc",
-  "engine": "auto",
   "last": {
     "snapshotId": "snap-01j...",
     "savedAt": "2026-12-06T04:12:00.000Z",
@@ -354,7 +353,6 @@ Example response when settings are valid (`active: true`) but the storage check 
     "storageSource": "rpc",
     "chain": "workspace-1",
     "chainSource": "rpc",
-    "engine": "auto",
     "check": {
       "ok": false,
       "code": "access-denied",

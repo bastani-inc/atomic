@@ -82,13 +82,6 @@ const SnapshotSettingsSchema = Type.Object({
 				"Optional snapshot chain identifier for worktrees shared across multiple sessions. Sessions default to the session ID; standalone CLI saves mint and record a per-worktree chain.",
 		}),
 	),
-	engine: Type.Optional(
-		Type.Union([Type.Literal("auto"), Type.Literal("metadata-only"), Type.Literal("content")], {
-			description:
-				"Blockdiff capture engine selection (auto chooses the fastest engine supported by the filesystem).",
-			default: "auto",
-		}),
-	),
 	cacheDir: Type.Optional(
 		Type.String({
 			description:

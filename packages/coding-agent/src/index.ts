@@ -86,7 +86,6 @@ export {
 	type AgentSessionCloseOptions,
 	type AgentSessionSnapshotsHandle,
 	type BlockdiffActiveEngine,
-	type BlockdiffEngine,
 	type BlockdiffImageBaseRef,
 	checkpointSnapshotBase,
 	type EnsureSnapshotBaseOptions,

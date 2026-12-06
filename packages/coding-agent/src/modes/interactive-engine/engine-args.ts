@@ -55,7 +55,6 @@ export function buildInteractiveEngineArgs(
 		parsed.snapshotsBaseCredentialFile === undefined ? undefined : resolvePath(parsed.snapshotsBaseCredentialFile),
 	);
 	appendValue(args, "--snapshots-chain", parsed.snapshotsChain);
-	appendValue(args, "--snapshots-engine", parsed.snapshotsEngine);
 	appendValue(args, "--provider", parsed.provider);
 	appendValue(args, "--model", parsed.model);
 	appendValue(args, "--thinking", parsed.thinking);

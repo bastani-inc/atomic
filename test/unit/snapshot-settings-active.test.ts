@@ -100,6 +100,31 @@ describe("snapshot settings: turned on versus actually saving", () => {
 		}
 	});
 
+	test("a leftover snapshots.engine in settings.json is a removed setting, whatever its value, never a failure", () => {
+		for (const engine of ["metadata-only", "content", "fast"]) {
+			// As settings.json holds it: a key the settings type no longer has.
+			const globalSettings = { on: true, storage: VALID_STORAGE, engine };
+			const config = resolveSnapshotStorageConfig(
+				{ globalSettings, env: {}, agentDir: "/home/user/.atomic/agent", cwd: "/work/repo" },
+				{ requireStorageWhenEnabled: true },
+			);
+			assert.equal(config.active, true, engine);
+			assert.equal(config.storageError, undefined, engine);
+			assert.deepEqual(
+				config.removedSettings,
+				[
+					{
+						key: "snapshots.engine",
+						source: "global",
+						message:
+							"`snapshots.engine` was removed in 0.11.0; Atomic picks how a save finds changed blocks for each file system, and `atomic snapshots status` shows which one it uses.",
+					},
+				],
+				engine,
+			);
+		}
+	});
+
 	test("a 0.10.x settings file that says enabled: true leaves snapshots off, even with storage, and says why", () => {
 		for (const globalSettings of [{ enabled: true }, { enabled: true, storage: VALID_STORAGE }]) {
 			const config = resolveSnapshotStorageConfig(

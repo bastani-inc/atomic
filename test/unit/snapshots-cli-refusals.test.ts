@@ -1057,7 +1057,6 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			on: true,
 			active: true,
 			source: "global",
-			engine: "auto",
 			imageFormat: "xfs-raw",
 			imageDir: join(tempDir, "xfs-images"),
 			turnEndSupported: true,
