@@ -319,6 +319,14 @@ export async function restoreSnapshot(options: RestoreSnapshotOptions): Promise<
 	return restoreSnapshotInternal(options);
 }
 
+/** What to do about a worktree's unsaved changes that a restore of `chain` into `mountPoint` kept. */
+function keepLocalAdvice(chain: string, mountPoint: string): string {
+	return (
+		`Run \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(mountPoint)}\` to save local edits on a new chain, ` +
+		`or \`atomic snapshots restore --chain ${quoteShellWord(chain)} --into ${quoteShellWord(mountPoint)} --force\` (force: true) to discard local edits and restore.`
+	);
+}
+
 /** Convenience wrapper for explicit rollback to an earlier (or later) generation or snapshotId. */
 export async function rollbackSnapshot(options: RollbackSnapshotOptions): Promise<SnapshotRestoreReport> {
 	return restoreSnapshotInternal({
@@ -1025,9 +1033,36 @@ async function restoreSnapshotAttempt(
 				}
 			}
 			if (hasUnsavedLocalEdits) {
-				const keepMessage =
-					`Local worktree image "${targetImagePath}" has unsaved changes or belongs to another state; keeping local files unchanged. ` +
-					"Run `atomic snapshots fork --new-chain` to save local edits on a new chain, or `atomic snapshots restore --force` (force: true) to discard local edits and restore.";
+				// The worktree's own image, detached (as by a save stopped while it was detached) while the chain moved on:
+				// an explicit restore mounts it again with its unsaved changes before refusing, as when the head hasn't
+				// moved, so the folder is the worktree again and a fork onto a new chain can save them.
+				let mountedAgain = false;
+				if (
+					options.allowOverwrite !== false &&
+					ownedByMarker &&
+					localMarker?.chain === chain &&
+					!pendingRestoreMarker &&
+					(typeof controller.mountedImagePath === "function"
+						? (await controller.mountedImagePath(mountPoint)) === undefined
+						: typeof controller.isMounted === "function" && !(await controller.isMounted(mountPoint)))
+				) {
+					await prepareMountFolder(controller, mountPoint);
+					await controller.mount({
+						imagePath: targetImagePath,
+						mountPoint,
+						format: localFormat,
+						...(expectPayload !== undefined ? { expect: expectPayload } : {}),
+						signal: options.signal,
+					});
+					mountedAgain = true;
+				}
+				const headMoved =
+					localMarker?.chain === chain && localMarker.generation !== headState.head.generation
+						? `Chain "${chain}" moved on to generation ${headState.head.generation} (saved ${headState.head.updatedAt} from another worktree or machine) since this worktree's generation ${localMarker.generation}. `
+						: "";
+				const keepMessage = mountedAgain
+					? `Mounted the worktree at "${mountPoint}" again from its image "${targetImagePath}", with its unsaved changes; nothing was restored. ${headMoved}${keepLocalAdvice(chain, mountPoint)}`
+					: `Local worktree image "${targetImagePath}" has unsaved changes or belongs to another state; keeping local files unchanged. ${headMoved}${keepLocalAdvice(chain, mountPoint)}`;
 				if (options.allowOverwrite === false) {
 					return {
 						status: "conversation-only",
@@ -1382,8 +1417,7 @@ async function restoreSnapshotAttempt(
 							: undefined;
 					if (shownUntouched === undefined) {
 						return await abortKeepLocal(
-							`Local worktree image "${targetImagePath}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged. ` +
-								"Run `atomic snapshots fork --new-chain` to save local edits on a new chain, or `atomic snapshots restore --force` (force: true) to discard local edits and restore.",
+							`Local worktree image "${targetImagePath}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged. ${keepLocalAdvice(chain, mountPoint)}`,
 						);
 					}
 					checkedStamp = shownUntouched;

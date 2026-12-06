@@ -752,6 +752,21 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		assert.equal(placed.code, 0, placed.stderr);
 	});
 
+	it("a fork refused over unsaved edits in its folder gives the full restore command without the SDK's option", async () => {
+		const into = join(tempDir, "forked");
+		const advice =
+			`Run \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(into)}\` to save local edits on a new chain, ` +
+			`or \`atomic snapshots restore --chain c2 --into ${quoteShellWord(into)} --force\``;
+		const kept = (forced: string) =>
+			`Local worktree image "/images/wt-2/worktree.img" has unsaved changes or belongs to another state; keeping local files unchanged. ${advice}${forced} to discard local edits and restore.`;
+		restore.forkOutcomes = [new SnapshotError({ code: "chain-conflict", message: kept(" (force: true)") })];
+
+		const refused = await run(["fork", "--from-chain", "c1", "--chain", "c2", "--into", into]);
+
+		assert.equal(refused.code, 1);
+		assert.equal(refused.stderr, `Error: ${kept("")}`);
+	});
+
 	it.skipIf(process.platform === "win32")(
 		"fork --new-chain refused as busy says how to fork from outside, not how to save",
 		async () => {
