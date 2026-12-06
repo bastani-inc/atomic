@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { LEGACY_SNAPSHOT_TOMBSTONE_TYPE, SNAPSHOT_POINTER_CUSTOM_TYPE, SqlSessionStore } from "@bastani/atomic";
+import pg from "pg";
 import { describe, test } from "vitest";
 import type { SessionEntry } from "../../packages/coding-agent/src/core/session-manager-types.js";
 import {
@@ -14,7 +15,8 @@ import type {
 	SqliteRow,
 } from "../../packages/coding-agent/src/core/storage/database.js";
 import { SNAPSHOT_EPOCH_TRIGGER } from "../../packages/coding-agent/src/core/storage/session/snapshot-epoch.js";
-import { postgresSkipReason, withPostgresDatabase } from "../helpers/postgres-database.js";
+import { hash, iso, LegacyStoreFixture, legacySnapshot } from "../helpers/legacy-snapshot-fixture.js";
+import { postgresSkipReason, postgresTestPassword, withPostgresDatabase } from "../helpers/postgres-database.js";
 
 const POSTGRES_SWEEP_TIMEOUT_MS = 90_000;
 
@@ -648,4 +650,192 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL legacy 0.10.31 sna
 		},
 		POSTGRES_SWEEP_TIMEOUT_MS,
 	);
+});
+
+describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL legacy snapshot sweep beside a 0.10.31 client", () => {
+	for (const writer of ["0.10.31", "lock-free"] as const) {
+		test(
+			writer === "0.10.31"
+				? "a 0.10.31 save started between the sweep's reads and its writes waits for them, and keeps its entry and blob"
+				: "a save that takes no lock, landing between the sweep's reads and its writes, keeps its entry and blob",
+			async () => {
+				await withPostgresDatabase(async (scope) => {
+					const sweepDb = await scope.open();
+					const store = await LegacyStoreFixture.create(sweepDb, { prefix: "race_" });
+					const [blobs, entries, records, refs, sessions] = (
+						["blobs", "entries", "sessionRecords", "sessionRefs", "sessions"] as const
+					).map((table) => store.table(table));
+					const now = Date.now();
+					const hourMs = 3_600_000;
+					const threeHoursAgo = Math.floor((now - 3 * hourMs) / 1000);
+					const [pinned, fresh, reused] = [hash("a"), hash("b"), hash("c")];
+
+					// A session nobody used for three days, with one old snapshot entry whose blob a record pins.
+					await store.session("s", iso(now - 72 * hourMs));
+					await store.entry(
+						"s",
+						1,
+						legacySnapshot("o1", null, iso(now - 72 * hourMs), { blobs: { [pinned]: "x" } }),
+					);
+					await store.insert("sessionRecords", { session_id: "s", seq: 1, hash: pinned });
+					await store.insert("sessionRefs", { session_id: "s", seq: 1, snapshot_id: "snap-o1", prev_seq: null });
+					await store.blob(pinned, threeHoursAgo);
+
+					// What a 0.10.31 client writes to save a snapshot of the session: the blob, stamped now (which refreshes a
+					// stored copy and stores it again if it is gone), then the entry, its record and ref, and the session's
+					// modification time. 0.10.31 writes the blob in a transaction of the blob table's domain and the rest in
+					// one of the session's; each holds the database's advisory lock shared. The lock-free writer sends the
+					// same statements one by one on a plain connection.
+					const blobWrite = (blobHash: string): [string, unknown[]] => [
+						`INSERT INTO ${blobs} (hash, data, created_at) VALUES ($1, $2, $3) ON CONFLICT (hash) DO UPDATE SET created_at = excluded.created_at`,
+						[blobHash, new Uint8Array(4), Math.floor(Date.now() / 1000)],
+					];
+					const sessionWrites = (seq: number, blobHash: string): [string, unknown[]][] => [
+						[
+							`INSERT INTO ${entries} (session_id, seq, entry_id, entry_json, chunks) VALUES ($1, $2, $3, $4, 0)`,
+							[
+								"s",
+								seq,
+								`w${seq}`,
+								JSON.stringify(
+									legacySnapshot(`w${seq}`, null, iso(Date.now()), { blobs: { [blobHash]: "x" } }),
+								),
+							],
+						],
+						[`INSERT INTO ${records} (session_id, seq, hash) VALUES ($1, $2, $3)`, ["s", seq, blobHash]],
+						[
+							`INSERT INTO ${refs} (session_id, seq, snapshot_id, prev_seq) VALUES ($1, $2, $3, $4)`,
+							["s", seq, `snap-w${seq}`, seq - 1],
+						],
+						[`UPDATE ${sessions} SET modified_at = $1 WHERE id = $2`, [iso(Date.now()), "s"]],
+					];
+					const olderClient = writer === "0.10.31" ? await scope.open() : undefined;
+					// The URL the scope gives has no password, and `pg` takes the connection string's over its own option.
+					const rawUrl = new URL(scope.url);
+					if (postgresTestPassword !== undefined) rawUrl.password = postgresTestPassword;
+					const raw = writer === "lock-free" ? new pg.Client({ connectionString: rawUrl.href }) : undefined;
+					const inTransaction = (domain: string, writes: [string, unknown[]][]) =>
+						olderClient!.transaction(
+							async (tx) => {
+								for (const [sql, params] of writes) {
+									await tx.run(sql.replace(/\$\d+/gu, "?"), ...(params as never[]));
+								}
+							},
+							{ retryTransientFailures: true, concurrency: { kind: "serial", domain } },
+						);
+					const olderClientSaves = async (seq: number, blobHash: string): Promise<void> => {
+						if (raw !== undefined) {
+							for (const [sql, params] of [blobWrite(blobHash), ...sessionWrites(seq, blobHash)]) {
+								await raw.query(sql, params);
+							}
+							return;
+						}
+						await inTransaction(blobs, [blobWrite(blobHash)]);
+						await inTransaction(`${sessions}:s`, sessionWrites(seq, blobHash));
+					};
+
+					// The save starts just before the sweep's first write that its reads decided: the rewrite of an old entry
+					// it selected, and the delete of an old blob it listed. Whether the save finished before the sweep went on
+					// is recorded.
+					const saves: Promise<void>[] = [];
+					const landedInside: boolean[] = [];
+					const pending: { beforeTombstone?: () => Promise<void>; beforeBlobDelete?: () => Promise<void> } = {};
+					const startSave = async (seq: number, blobHash: string): Promise<void> => {
+						const save = olderClientSaves(seq, blobHash);
+						saves.push(save);
+						let timer: ReturnType<typeof setTimeout> | undefined;
+						landedInside.push(
+							await Promise.race([
+								save.then(() => true),
+								new Promise<boolean>((resolve) => {
+									timer = setTimeout(() => resolve(false), 1_500);
+								}),
+							]),
+						);
+						clearTimeout(timer);
+					};
+					const hooked = (tx: SqliteExecutor): SqliteExecutor => ({
+						exec: (sql) => tx.exec(sql),
+						run: async (sql, ...params) => {
+							const hook = sql.startsWith(`UPDATE ${entries} SET entry_json`)
+								? "beforeTombstone"
+								: sql.startsWith(`DELETE FROM ${blobs} WHERE hash = ?`)
+									? "beforeBlobDelete"
+									: undefined;
+							const save = hook === undefined ? undefined : pending[hook];
+							if (hook !== undefined && save !== undefined) {
+								delete pending[hook];
+								await save();
+							}
+							return tx.run(sql, ...params);
+						},
+						get: <T extends SqliteRow>(sql: string, ...params: Parameters<SqliteExecutor["get"]>[1][]) =>
+							tx.get<T>(sql, ...params),
+						all: <T extends SqliteRow>(sql: string, ...params: Parameters<SqliteExecutor["all"]>[1][]) =>
+							tx.all<T>(sql, ...params),
+					});
+					const hookedDb: SqliteDatabase = Object.assign(Object.create(Object.getPrototypeOf(sweepDb)), sweepDb, {
+						transaction: <T>(
+							fn: (tx: SqliteExecutor) => Promise<T>,
+							options?: Parameters<SqliteDatabase["transaction"]>[1],
+						) => sweepDb.transaction((tx) => fn(hooked(tx)), options),
+					});
+					const adapter = createLegacySqlSweepAdapter(hookedDb, { prefix: store.prefix });
+					const settle = async () => {
+						await Promise.all(saves.splice(0));
+					};
+
+					try {
+						await raw?.connect();
+						await raw?.query("SET search_path TO atomic");
+
+						// 1. The pass rewrites only the entry it selected, and deletes the blob only that entry named. The
+						// snapshot saved meanwhile keeps its entry, record, ref and blob.
+						pending.beforeTombstone = () => startSave(2, fresh);
+						const first = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: now });
+						await settle();
+						assert.equal(pending.beforeTombstone, undefined, "the save started inside the pass");
+						assert.equal(first.tombstonedEntries, 1);
+						assert.equal(first.deletedBlobs, 1);
+						assert.equal((await store.entryAt("s", 1)).customType, LEGACY_SNAPSHOT_TOMBSTONE_TYPE);
+						assert.equal((await store.entryAt("s", 2)).type, "worktree_snapshot");
+						assert.equal(await store.count("sessionRecords", "seq = 2"), 1);
+						assert.equal(await store.count("sessionRefs", "seq = 2"), 1);
+						assert.deepEqual(await store.blobHashes(), [fresh]);
+
+						// 2. A day later the pass clears that entry and deletes an old blob nothing names, which the older
+						// client re-uses in a save it starts just before the delete. A 0.10.31 save waits, so the blob goes
+						// and the save stores it again; a save that lands first refreshes and pins it, and the delete keeps it.
+						await store.blob(reused, threeHoursAgo);
+						pending.beforeBlobDelete = () => startSave(3, reused);
+						const second = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: now + 25 * hourMs });
+						await settle();
+						assert.equal(pending.beforeBlobDelete, undefined, "the save started inside the blob deletion");
+						assert.equal(second.tombstonedEntries, 1);
+						assert.equal(second.deletedBlobs, writer === "0.10.31" ? 1 : 0);
+						assert.equal((await store.entryAt("s", 2)).customType, LEGACY_SNAPSHOT_TOMBSTONE_TYPE);
+						assert.equal((await store.entryAt("s", 3)).type, "worktree_snapshot");
+						assert.equal(await store.count("sessionRecords", "seq = 3"), 1);
+						assert.deepEqual(await store.blobHashes(), [fresh, reused].sort());
+
+						// 3. The next pass clears the newest entry too, and keeps the blobs the saves stored until their
+						// grace has passed.
+						const third = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: now + 50 * hourMs });
+						assert.equal(third.tombstonedEntries, 1);
+						assert.equal(third.deletedBlobs, 0);
+						assert.equal((await store.entryAt("s", 3)).customType, LEGACY_SNAPSHOT_TOMBSTONE_TYPE);
+						assert.deepEqual(await store.blobHashes(), [fresh, reused].sort());
+
+						// A 0.10.31 transaction holds the database's advisory lock shared, so it waits for the sweep's
+						// transaction, which holds it alone; a writer outside Atomic lands between the sweep's statements.
+						assert.deepEqual(landedInside, writer === "0.10.31" ? [false, false] : [true, true]);
+					} finally {
+						await settle().catch(() => {});
+						await raw?.end();
+					}
+				});
+			},
+			POSTGRES_SWEEP_TIMEOUT_MS,
+		);
+	}
 });
