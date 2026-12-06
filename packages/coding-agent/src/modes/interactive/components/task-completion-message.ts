@@ -649,6 +649,8 @@ export class TaskCompletionMessage implements Component {
 	private expanded: boolean;
 	private readonly options: TaskCompletionMessageOptions | undefined;
 	private disposed = false;
+	/** A repaint built a card in its place that took its transcripts over: what it read stays shown there. */
+	private handedOver = false;
 	private readonly loadedByTask = new Map<TaskId, ExtractedNoticeTranscript | null>();
 	/** Reads this card waits for, while it is expanded. */
 	private readonly pendingByTask = new Map<TaskId, NoticeLoad>();
@@ -697,11 +699,27 @@ export class TaskCompletionMessage implements Component {
 		return card;
 	}
 
-	// A repaint of this mounted message keeps its header decision, not its old render or transcript state.
+	// A repaint of this mounted message keeps its header decision, not its old render. While it stays expanded it keeps
+	// the transcript the card read, or still reads, too: a card built again would otherwise show collapsed and read the
+	// whole transcript again, as each repaint of a terminal that turns its images on did.
 	#reuseHeader(previous: TaskCompletionMessage | undefined, notice: TaskCompletionNotice): boolean {
 		if (previous?.notices[0] !== notice) return false;
 		this.stoppedName = previous.stoppedName;
+		if (this.expanded && previous.expanded && !previous.disposed) this.#takeTranscripts(previous);
 		return true;
+	}
+
+	#takeTranscripts(previous: TaskCompletionMessage): void {
+		for (const [taskId, loaded] of previous.loadedByTask) this.loadedByTask.set(taskId, loaded);
+		for (const [taskId, load] of previous.pendingByTask) {
+			const notice = this.notices.find((shown) => shown.taskId === taskId);
+			if (notice === undefined) continue;
+			this.pendingByTask.set(taskId, load);
+			this.awaitLoad(notice, taskId, load);
+		}
+		previous.loadedByTask.clear();
+		previous.pendingByTask.clear();
+		previous.handedOver = true;
 	}
 
 	constructor(
@@ -747,6 +765,7 @@ export class TaskCompletionMessage implements Component {
 		for (const load of this.pendingByTask.values()) if (--load.users === 0) load.controller.abort();
 		this.pendingByTask.clear();
 		this.expandedPreviews.clear();
+		if (this.handedOver) return;
 		for (const notice of this.notices) {
 			expandedNoticeCache.delete(notice);
 			pendingNoticeLoads.delete(notice);
@@ -756,6 +775,9 @@ export class TaskCompletionMessage implements Component {
 	invalidate(): void {
 		this.previewRows.clear();
 		this.expandedPreviews.clear();
+		// The transcript it read stays; its rows are drawn again, as with a new theme.
+		for (const transcript of this.loadedByTask.values())
+			for (const block of transcript?.toolBlocks ?? []) block.invalidate?.();
 	}
 
 	render(width: number): string[] {
@@ -805,17 +827,23 @@ export class TaskCompletionMessage implements Component {
 			const joined = load;
 			joined.users += 1;
 			this.pendingByTask.set(taskId, joined);
-			void joined.result.then((extracted) => {
-				// A fold or close released this read: it never shows, and its rows are not kept.
-				if (this.pendingByTask.get(taskId) !== joined) return;
-				this.pendingByTask.delete(taskId);
-				joined.users -= 1;
-				this.loadedByTask.set(taskId, extracted);
-				expandedNoticeCache.set(notice, extracted);
-				this.options?.requestRender?.();
-			});
+			this.awaitLoad(notice, taskId, joined);
 		}
 		return undefined;
+	}
+
+	/** Show what `joined` read for `taskId` once it settles. */
+	private awaitLoad(notice: TaskCompletionNotice, taskId: TaskId, joined: NoticeLoad): void {
+		void joined.result.then((extracted) => {
+			// A fold or close released this read, or a repaint handed it to the card built in this one's place: it does not
+			// show here, and its rows are not kept here.
+			if (this.pendingByTask.get(taskId) !== joined) return;
+			this.pendingByTask.delete(taskId);
+			joined.users -= 1;
+			this.loadedByTask.set(taskId, extracted);
+			expandedNoticeCache.set(notice, extracted);
+			this.options?.requestRender?.();
+		});
 	}
 
 	private renderNotice(notice: TaskCompletionNotice, width: number): string[] {

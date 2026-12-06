@@ -32,6 +32,7 @@ import {
 } from "../../packages/coding-agent/src/core/tasks/supervisor.js";
 import { readTaskCompletionHistory } from "../../packages/coding-agent/src/core/tasks/task-completion-history.js";
 import { withTaskTranscriptArchive } from "../../packages/coding-agent/src/core/tasks/task-view-source.js";
+import { CustomMessageComponent } from "../../packages/coding-agent/src/modes/interactive/components/custom-message.js";
 import {
 	TaskCompletionMessage,
 	type TaskCompletionMessageOptions,
@@ -512,6 +513,55 @@ test("folding or closing an expanded completion card stops the read only no othe
 	assert.equal(signals[1]!.aborted, false, "the other expanded card still waits for it");
 	second.dispose();
 	assert.equal(signals[1]!.aborted, true, "closing the last card stops it");
+});
+
+test("an expanded completion card keeps the transcript it read when its row is drawn again from scratch (#5593)", async () => {
+	initTheme("dark");
+	setKeybindings(new KeybindingsManager());
+	let reads = 0;
+	let shown = false;
+	const message = {
+		role: "custom",
+		customType: TASK_COMPLETION_MESSAGE_TYPE,
+		content: "Subagent debugger completed",
+		display: true,
+		details: { notification: notice("task-redraw" as TaskId) },
+		timestamp: 1,
+	} as const;
+	const row = new CustomMessageComponent(message, undefined, undefined, 1, true, [], undefined, undefined, {
+		loadTranscript: async () => {
+			reads++;
+			return {
+				kind: "task-completion-history",
+				prompt: "Fix the lock",
+				toolCalls: [
+					{
+						id: "c1",
+						name: "probe",
+						args: { target: "lock" },
+						result: { content: [{ type: "text", text: "probe output" }], text: "probe output", isError: false },
+					},
+				],
+			} as never;
+		},
+		requestRender: () => {
+			shown = true;
+		},
+	});
+	try {
+		row.setExpanded(true);
+		row.render(100);
+		for (let i = 0; i < 400 && !shown; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+		const text = () => stripVTControlCharacters(row.render(100).join("\n"));
+		assert.match(text(), /Prompt[\s\S]*Fix the lock[\s\S]*probe output/, "the expanded card shows its transcript");
+		// A terminal that turns its images on, a theme change or a resize draws every row again from scratch.
+		row.invalidate();
+		assert.match(text(), /Prompt[\s\S]*Fix the lock[\s\S]*probe output/, "the card still shows its transcript");
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.equal(reads, 1, "the card did not read its transcript again");
+	} finally {
+		row.dispose();
+	}
 });
 
 test("a completion card the isolated engine draws shows its transcript again each time it is expanded (#5593)", async () => {
