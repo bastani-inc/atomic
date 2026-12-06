@@ -890,16 +890,17 @@ describe.skipIf(postgresSkipReason !== undefined)(
 					await store.entry("s", 1, legacySnapshot("s1", null, iso(Date.now() - 72 * 3_600_000)));
 					const pass = (db: SqliteDatabase) =>
 						sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db, { prefix: "two_" }), {
-							quietWindowMs: 3_000,
+							quietWindowMs: 6_000,
 						});
 					const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-					// A marks the session; B looks 2.2 s later and finds it unchanged; A looks again 1.5 s after that, more than
-					// the 3 s window after its own mark but less than it after B's look.
+					// A marks the session; B looks 2 s later and finds it unchanged; A looks again 4.1 s after that, more than
+					// the 6 s window after its own mark but less than it after B's look. The server's clock counts whole
+					// seconds, so each gap keeps a margin of most of a second either way.
 					assert.equal((await pass(a)).tombstonedEntries, 0);
-					await sleep(2_200);
+					await sleep(2_000);
 					assert.equal((await pass(b)).tombstonedEntries, 0);
-					await sleep(1_500);
+					await sleep(4_100);
 					assert.equal((await pass(a)).tombstonedEntries, 1);
 				});
 			},
