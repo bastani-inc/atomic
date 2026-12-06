@@ -3219,6 +3219,11 @@ export interface QuiescedImageOutcome<T> {
 	 * failure later in the save mount it again: a save never mounts an image that was not mounted when it began.
 	 */
 	readonly detachedForDiff?: boolean;
+	/**
+	 * Whether that detach showed the folder under the mount; a later remount (`remountAfterFailedRelease`) passes it
+	 * on, so what was written there meanwhile is moved into the worktree instead of being hidden.
+	 */
+	readonly bareFolder?: boolean;
 }
 
 /**
@@ -3231,7 +3236,8 @@ export interface QuiescedImageOutcome<T> {
  * - A save that leaves the worktree detached (`releaseMount`, or `keepMountedAfterSave` false) without a
  *   host checkpoint: detaches the image (verified with `isMounted`), syncs it and diffs it in place. If
  *   `fn` fails the image is mounted again; after a successful `fn` the caller remounts with
- *   `remountAfterFailedRelease` when publication fails, if `detachedForDiff` says this call detached it.
+ *   `remountAfterFailedRelease` when publication fails, if `detachedForDiff` says this call detached it, passing
+ *   `bareFolder` on.
  * - A save that keeps the worktree mounted, with `freeze`/`thaw` (the built-in Linux controller, or a
  *   host controller without `checkpoint`): when the image folder can make a quick (reflink) copy,
  *   flushes while writers run, freezes only around `fdatasync` + that copy, and diffs the copy.
@@ -3282,6 +3288,7 @@ export async function withQuiescedImage<T>(
 				cleanImageStamp,
 				...(forcedWhileInUse ? { forcedWhileInUse } : {}),
 				detachedForDiff: detached,
+				bareFolder,
 			};
 		} catch (error) {
 			if (!detached) throw toQuiesceError(error);

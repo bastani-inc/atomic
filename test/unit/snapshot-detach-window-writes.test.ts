@@ -23,14 +23,25 @@ import {
 	prepareMountFolder,
 	withQuiescedImage,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
+import { initSnapshotWorktree, saveSnapshotInternal } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import type {
 	SnapshotCheckpointContext,
 	SnapshotMountController,
 } from "../../packages/coding-agent/src/core/snapshots/types.js";
+import {
+	BLOCK,
+	createMockMount,
+	createSnapshotSandbox,
+	prepareTestBase,
+	removeSnapshotSandboxes,
+	snapshotSettings,
+	writeImageBlock,
+} from "../helpers/snapshot-image-fixtures.js";
 
 const tempDirs: string[] = [];
 
 afterEach(() => {
+	removeSnapshotSandboxes();
 	while (tempDirs.length > 0) {
 		const dir = tempDirs.pop()!;
 		chmodAll(dir);
@@ -87,6 +98,30 @@ function worktree() {
 	/** What the folder holds under the mount, where nobody sees it while the image is mounted. */
 	const hidden = () => (mounted ? readdirSync(covered) : []);
 	return { root, mountPoint, image, hidden, controller, context, mount: () => controller.mount(context) };
+}
+
+/**
+ * `inner`, with mounts that cover the folder as a real mount does: mounting moves the folder's own directory aside
+ * and shows the image's top folder (kept beside it while detached) at its path.
+ */
+function coveringMounts(inner: SnapshotMountController): SnapshotMountController {
+	const under = (mountPoint: string) => `${mountPoint}.under`;
+	const top = (mountPoint: string) => `${mountPoint}.top`;
+	return {
+		...inner,
+		async mount(context) {
+			await inner.mount(context);
+			mkdirSync(top(context.mountPoint), { recursive: true });
+			renameSync(context.mountPoint, under(context.mountPoint));
+			renameSync(top(context.mountPoint), context.mountPoint);
+		},
+		async unmount(context) {
+			const result = await inner.unmount(context);
+			renameSync(context.mountPoint, top(context.mountPoint));
+			renameSync(under(context.mountPoint), context.mountPoint);
+			return result;
+		},
+	};
 }
 
 /** A save that detaches the worktree, diffs it (running `whileDetached` meanwhile) and mounts it again. */
@@ -315,6 +350,34 @@ describe("files written into a worktree's folder while a save has its image deta
 			assert.deepEqual(w.hidden(), []);
 		},
 	);
+
+	test("a release save that fails to publish after the detach moves what was written meanwhile in, and says so", async () => {
+		const sandbox = createSnapshotSandbox("atomic-detach-window-");
+		const controller = coveringMounts(createMockMount({ withoutCheckpoint: true }).controller);
+		const common = { snapshots: snapshotSettings(sandbox, controller), agentDir: sandbox.agentDir, env: {} };
+		const prepared = await prepareTestBase(sandbox, controller);
+		const mountPoint = sandbox.mount("a");
+		const init = await initSnapshotWorktree({ cwd: mountPoint, baseId: prepared.base.baseId, chain: "c", ...common });
+		writeImageBlock(init.imagePath, BLOCK * 4, 0xaa);
+
+		const failed = await saveSnapshotInternal({
+			cwd: mountPoint,
+			chain: "c",
+			reason: "release",
+			onBeforeManifestPut: () => {
+				writeFileSync(join(mountPoint, "late.txt"), "written while detached");
+				throw new Error("storage went away");
+			},
+			...common,
+		});
+
+		assert.equal(failed.saved, false);
+		if (failed.saved) throw new Error("unreachable");
+		assert.match(failed.error.message, /^storage went away/u);
+		assert.match(failed.error.message, /1 entry was moved into the worktree once it was mounted again/u);
+		assert.equal(readFileSync(join(mountPoint, "late.txt"), "utf8"), "written while detached");
+		assert.deepEqual(readdirSync(`${mountPoint}.under`), [], "nothing under the mount");
+	});
 
 	test("a controller that can't say whether the image is mounted touches nothing in the folder", async () => {
 		const w = worktree();
