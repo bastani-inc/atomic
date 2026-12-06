@@ -186,9 +186,13 @@ function withoutIndex(store: SessionStore): SessionStore {
 	});
 }
 
-/** The store with its index's candidate lookups counted, so a test knows the index answered. */
-function countingCandidates(store: SessionStore): { store: SessionStore; lookups: () => number } {
+/**
+ * The store with its index's candidate lookups counted, so a test knows the index answered, and its reads of entries
+ * by name, which a search makes of the index's candidates and not where it reads a stretch in order.
+ */
+function countingCandidates(store: SessionStore): { store: SessionStore; lookups: () => number; picks: () => number } {
 	let lookups = 0;
+	let picks = 0;
 	const index = store.searchIndex!;
 	const counted: SessionSearchIndex = new Proxy(index, {
 		get(target, key) {
@@ -204,11 +208,16 @@ function countingCandidates(store: SessionStore): { store: SessionStore; lookups
 	const wrapped = new Proxy(store, {
 		get(target, key) {
 			if (key === "searchIndex") return counted;
+			if (key === "readEntryRange")
+				return (...args: Parameters<NonNullable<SessionStore["readEntryRange"]>>) => {
+					if (args[1].seqs !== undefined) picks++;
+					return target.readEntryRange!(...args);
+				};
 			const value = Reflect.get(target, key, target);
 			return typeof value === "function" ? value.bind(target) : value;
 		},
 	});
-	return { store: wrapped, lookups: () => lookups };
+	return { store: wrapped, lookups: () => lookups, picks: () => picks };
 }
 
 async function coverageOf(store: SessionStore, id: string) {
@@ -275,7 +284,7 @@ describe("the history search indexer", () => {
 			const coverage = await coverageOf(store, id);
 			assert.equal(coverage?.indexedSeq, coverage?.lastSeq, `${id} is indexed through its last entry`);
 		}
-		const { store: counted, lookups } = countingCandidates(store);
+		const { store: counted, lookups, picks } = countingCandidates(store);
 		const withIndex = createHistoryRouter({ cwd: PROJECT, sessionStore: () => counted, budget: WIDE_BUDGET });
 		const scanning = createHistoryRouter({
 			cwd: PROJECT,
@@ -284,20 +293,30 @@ describe("the history search indexer", () => {
 		});
 		let compared = 0;
 		let found = 0;
+		let byName = 0;
+		let inOrder = 0;
 		for (const { pattern, ignoreCase } of patterns(next)) {
 			for (const id of ids) {
 				const context = next() < 0.3 ? 1 : 0;
 				const request = search(pattern, ignoreCase, context, context);
 				const url = `history://sessions/${id}`;
 				const expected = (await scanning.search?.(url, request)) ?? "";
+				const [lookupsBefore, picksBefore] = [lookups(), picks()];
 				const actual = (await withIndex.search?.(url, request)) ?? "";
 				assert.equal(actual, expected, `search ${JSON.stringify(pattern)} (ignoreCase ${ignoreCase}) in ${id}`);
+				// A search that found something through the index read its candidates by name, or read them in order.
+				if (lookups() > lookupsBefore && /:\d+: /.test(expected)) {
+					if (picks() > picksBefore) byName++;
+					else inOrder++;
+				}
 				compared++;
 				if (/:\d+: /.test(expected)) found++;
 			}
 		}
 		assert.ok(found > compared / 3, `${found} of ${compared} searches found something`);
 		assert.ok(lookups() > compared / 2, `the index answered ${lookups()} of ${compared} searches`);
+		// Both ways of reading what the index covers answered: candidates by name, and dense stretches in order.
+		assert.ok(byName > 0 && inOrder > 0, `${byName} searches read candidates by name, ${inOrder} in order`);
 		for (const id of ids) {
 			const coverage = await coverageOf(store, id);
 			assert.equal(coverage?.indexedSeq, coverage?.lastSeq, `searching left ${id}'s index whole`);
