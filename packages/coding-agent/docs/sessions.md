@@ -273,7 +273,7 @@ For tool `wait` options and `kill({ id })`, see [Background history searches](/b
 
 On SQLite and PostgreSQL storage, Atomic keeps a search index of your session history, so a `history://` search reads only the entries that can match, however long the session is. This section explains how the index stays current, how the catch-up of older sessions stays out of your way, and how you check or complete the index. JSONL and in-memory storage keep no index, so their searches read every entry.
 
-A search also reads every entry that the index doesn't cover yet, so its results are always complete. Only its speed depends on the index.
+A search also reads the entries that the index doesn't cover yet, so a lack of coverage never leaves a match out; it only makes the search slower. The search's output, scan, and time limits, and its `continue with` URL, work the same either way.
 
 #### How the index stays current {#how-the-index-stays-current}
 
@@ -285,7 +285,9 @@ A search also reads every entry that the index doesn't cover yet, so its results
 
 #### How the catch-up stays out of your way {#catch-up-pacing}
 
-The catch-up of older sessions paces itself by cost, as PostgreSQL's autovacuum does: it works in small writes, and after each write's cost it sleeps. Indexing the entries your session saves isn't paced. The following constants in `history-catch-up-pacing.ts` set the pace:
+The catch-up of older sessions runs at low priority, and slows down further while your session or the machine is busy, so it doesn't slow your work. Indexing the entries your session saves isn't slowed down.
+
+The catch-up paces itself by cost, as PostgreSQL's autovacuum does. It adds up the cost of each write it makes, and each time the total reaches 200, it sleeps. Listing a page of the sessions it has yet to index costs a full 200. The following constants in `history-catch-up-pacing.ts` set the pace:
 
 | Constant | Value | Meaning |
 | --- | --- | --- |

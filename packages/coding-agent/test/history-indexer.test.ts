@@ -568,8 +568,8 @@ describe("the history search indexer", () => {
 			order.set(wrapped, seen);
 			return wrapped;
 		};
-		const first = startHistoryIndexing(recording(store), { backfill: true })!;
-		const second = startHistoryIndexing(recording(other), { backfill: true })!;
+		const first = startHistoryIndexing(recording(store), { backfill: true, backOffWhenBusy: false })!;
+		const second = startHistoryIndexing(recording(other), { backfill: true, backOffWhenBusy: false })!;
 		try {
 			const started = performance.now();
 			let sawRunning = false;
@@ -599,7 +599,7 @@ describe("the history search indexer", () => {
 		const otherDatabase = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
 		const other = await SqlSessionStore.open(otherDatabase);
 		try {
-			startHistoryIndexing(other, { backfill: true });
+			startHistoryIndexing(other, { backfill: true, backOffWhenBusy: false });
 			const started = performance.now();
 			while ((await historyBackfillState(store)) !== "running") {
 				assert.ok(performance.now() - started < 30_000, "the catch-up started");
@@ -650,7 +650,7 @@ describe("the history search indexer", () => {
 				return typeof value === "function" ? value.bind(target) : value;
 			},
 		});
-		const indexing = startHistoryIndexing(slow, { backfill: true })!;
+		const indexing = startHistoryIndexing(slow, { backfill: true, backOffWhenBusy: false })!;
 		try {
 			await atRead;
 			assert.equal(await historyBackfillState(store), "running");
@@ -729,7 +729,7 @@ describe("the history search indexer", () => {
 				return typeof value === "function" ? value.bind(target) : value;
 			},
 		});
-		startHistoryIndexing(slowRenewal, { backfill: true });
+		startHistoryIndexing(slowRenewal, { backfill: true, backOffWhenBusy: false });
 		try {
 			await atRenewal;
 			let closed = false;
@@ -842,7 +842,11 @@ describe("the history search indexer", () => {
 						},
 					});
 					const errors: string[] = [];
-					startHistoryIndexing(store, { backfill: true, onError: (error) => errors.push(error.message) });
+					startHistoryIndexing(store, {
+						backfill: true,
+						backOffWhenBusy: false,
+						onError: (error) => errors.push(error.message),
+					});
 					// A write, so the indexing of written sessions runs too.
 					await faulty.append("f1", randomSession(next, "f1-more", 3, BASE + 100_000), { expectSeq: 60 });
 					// Until the failing call has run and failed, however slow the machine. Ending the watch fails only as the store
@@ -913,7 +917,7 @@ describe("the history search indexer", () => {
 				return typeof value === "function" ? value.bind(target) : value;
 			},
 		});
-		const indexing = startHistoryIndexing(watching, { backfill: true })!;
+		const indexing = startHistoryIndexing(watching, { backfill: true, backOffWhenBusy: false })!;
 		const first = indexing.stop();
 		assert.equal(indexing.stop(), first, "a second stop returns the first one's promise");
 		await first;
@@ -943,7 +947,7 @@ describe("the history search indexer", () => {
 				return typeof value === "function" ? value.bind(target) : value;
 			},
 		});
-		const indexing = startHistoryIndexing(closedOnRelease, { backfill: true })!;
+		const indexing = startHistoryIndexing(closedOnRelease, { backfill: true, backOffWhenBusy: false })!;
 		try {
 			const started = performance.now();
 			while (releases === 0) {

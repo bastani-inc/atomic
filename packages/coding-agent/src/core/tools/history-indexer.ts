@@ -9,7 +9,12 @@ import type {
 	SessionSearchText,
 	SessionStore,
 } from "../storage/session/types.js";
-import { CATCH_UP_COST_PER_BACKLOG_PAGE, CatchUpPacer, catchUpCost } from "./history-catch-up-pacing.ts";
+import {
+	CATCH_UP_COST_PER_BACKLOG_PAGE,
+	CatchUpPacer,
+	catchUpCost,
+	machineLoadPerCpu,
+} from "./history-catch-up-pacing.ts";
 import { type RawEntryItem, searchTextsInWorker } from "./history-regex-worker.js";
 import { HISTORY_TEXT_FORMAT, LARGE_ENTRY_BYTES, PAGE_CHARS, SKIPPED_TYPES } from "./history-session.js";
 
@@ -276,6 +281,11 @@ export interface HistoryIndexingOptions {
 	 * listing the sessions, indexing a session, following the store's writes); indexing goes on where it can.
 	 */
 	readonly onError?: (error: Error) => void;
+	/**
+	 * Whether the catch-up of older sessions backs off while the engine or the machine is busy (`CatchUpPacer`), which
+	 * it does by default. Without it the catch-up still sleeps by cost, so it goes at the same pace whatever the load.
+	 */
+	readonly backOffWhenBusy?: boolean;
 }
 
 /**
@@ -514,11 +524,15 @@ export class HistoryIndexing {
 			await this.quiet(signal);
 		};
 		// Older sessions are paced by cost, and back off while the engine or the machine is busy.
-		const pacer = new CatchUpPacer(async (ms) => {
-			const started = performance.now();
-			await sleepFor(ms, { ref: false, signal });
-			return performance.now() - started;
-		});
+		const busy = this.options.backOffWhenBusy !== false;
+		const pacer = new CatchUpPacer(
+			async (ms) => {
+				const started = performance.now();
+				await sleepFor(ms, { ref: false, signal });
+				return busy ? performance.now() - started : ms;
+			},
+			busy ? machineLoadPerCpu : () => 0,
+		);
 		const paced = async (entries: number, _elapsedMs: number, chars: number) => {
 			await pacer.spend(catchUpCost(entries, chars));
 			await this.quiet(signal);
