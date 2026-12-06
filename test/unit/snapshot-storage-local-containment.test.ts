@@ -335,9 +335,10 @@ describe("local snapshot store keeps every key inside its folder", () => {
 			const isClosed = (error: unknown): boolean =>
 				error instanceof SnapshotStoreError && error.code === "unreachable" && !error.retryable;
 			const store = new LocalSnapshotObjectStore(rootDir);
-			const listing = store.listPage("");
+			// The listing settles while close() waits for it, so its rejection is handled before close() is awaited.
+			const listing = assert.rejects(store.listPage(""), isClosed);
 			await store.close();
-			await assert.rejects(listing, isClosed);
+			await listing;
 			assert.equal(await realRoot(), 0, "close() releases a folder bound by an operation still starting");
 			await assert.rejects(() => store.head(dataObjectKey("a".repeat(64))), isClosed);
 			assert.equal(await realRoot(), 0, "an operation after close() opens nothing");
