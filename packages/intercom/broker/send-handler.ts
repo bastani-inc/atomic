@@ -1109,6 +1109,18 @@ export function handleBrokerSend(
 	}
     const outbound = messageFrameFor(target, fromSession.info, message, supervisorSend ? "supervisor" : undefined);
     const failDelivery = (): void => {
+	  // An earlier attempt of an uncertain reservation may have reached the recipient: this attempt failing proves nothing
+	  // about it, so its outcome stays unknown, and a reply's ask stays answered.
+	  if (reservation === "uncertain") {
+		write(socket, {
+			type: "delivery_failed",
+			messageId: message.id,
+			attemptId,
+			reason: "Intercom cannot prove whether this reserved operation reached its recipient; refusing redelivery",
+			outcomeUnknown: true,
+		});
+		return;
+	  }
 	  if (reservation === "recorded") deliveredMessages.forget(message.id, signature);
 	  // #5095: the reply was never written, so its ask is still unanswered.
 	  if (message.replyTo !== undefined) pendingQuestions.unmarkReplied(fromSession.info.id, target.info.id, message.replyTo);
@@ -1190,15 +1202,7 @@ export function handleBrokerSend(
 	const mayHaveArrived = reservation === "uncertain";
 	if (sessions.get(target.info.id) !== target) {
 		// The recipient's registration ended or was replaced while the record was saved: nothing is written to it.
-		if (mayHaveArrived)
-			write(socket, {
-				type: "delivery_failed",
-				messageId: message.id,
-				attemptId,
-				reason: "Intercom cannot prove whether this reserved operation reached its recipient; refusing redelivery",
-				outcomeUnknown: true,
-			});
-		else failDelivery();
+		failDelivery();
 		return;
 	}
 	if (allowedByReach && !reachesSession(fromSession, target.info)) {
@@ -1377,7 +1381,9 @@ export function handleBrokerSend(
 	// the connection ends, as any send a lost connection leaves: its call sends it again with the same identity, beside
 	// the calls that sent after it, instead of being told to send it again after them.
 	afterDurable(forward, () => {
-		if (message.replyTo !== undefined) pendingQuestions.unmarkReplied(fromSession.info.id, target.info.id, message.replyTo);
+		// An uncertain reservation's earlier attempt may have delivered the reply: its ask stays answered.
+		if (message.replyTo !== undefined && reservation !== "uncertain")
+			pendingQuestions.unmarkReplied(fromSession.info.id, target.info.id, message.replyTo);
 		if (reservation === "recorded" && endConnection !== undefined) {
 			endConnection(socket);
 			return;

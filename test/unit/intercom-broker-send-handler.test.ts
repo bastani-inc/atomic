@@ -1828,3 +1828,79 @@ for (const change of ["registration", "reach"] as const)
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+for (const retried of [false, true])
+	for (const failure of ["write", "commit"] as const)
+		test(`a reply ${retried ? "retried after an attempt that may have reached its asker keeps the ask answered and its outcome unknown" : "whose first attempt did not go out leaves the ask unanswered and can be sent again"} when its ${failure === "write" ? "write to the asker fails" : "record cannot be saved"}`, async () => {
+			class Records extends DeliveredMessageCache {
+				failing = false;
+				override durable(): Promise<void> | undefined {
+					return this.failing ? Promise.reject(new Error("disk I/O error")) : undefined;
+				}
+			}
+			const cache = new Records();
+			const askerSocket = {} as net.Socket;
+			const replierSocket = {} as net.Socket;
+			const asker: BrokerConnectedSession = {
+				...session("asker-retried", "asker", askerSocket, "stable-asker"),
+				acknowledgesReceipt: true,
+			};
+			const replier = session("replier-retried", "replier", replierSocket, "stable-replier");
+			const sessions = new Map<string, BrokerConnectedSession>([
+				[asker.info.id, asker],
+				[replier.info.id, replier],
+			]);
+			const pending = new PendingQuestionIndex();
+			pending.record(asker.info.id, replier.info.id, "question-retried");
+			const reply = { ...message("reply-retried", "the answer"), replyTo: "question-retried" };
+			const receipts = new RecipientReceipts<BrokerConnectedSession>(10_000, 20);
+			const writes: Array<{ socket: net.Socket; message: BrokerMessage }> = [];
+			let askerTakesWrites = true;
+			const send = () =>
+				handleBrokerSend(
+					replierSocket,
+					{ type: "send", to: asker.info.id, requirePendingReply: true, message: reply },
+					replier.info.id,
+					sessions,
+					cache,
+					(socket, outgoing) => {
+						writes.push({ socket, message: outgoing });
+						return socket !== askerSocket || askerTakesWrites;
+					},
+					new SupervisorChannelCache(),
+					pending,
+					undefined,
+					undefined,
+					receipts,
+				);
+			if (retried) {
+				// The first attempt is written to the asker, which never confirms that it saved it.
+				send();
+				await new Promise((resolve) => setImmediate(resolve));
+				assert.equal(writes.filter(({ socket }) => socket === askerSocket).length, 1);
+				writes.length = 0;
+			}
+			askerTakesWrites = failure !== "write";
+			cache.failing = failure === "commit";
+			send();
+			await new Promise((resolve) => setImmediate(resolve));
+			const answer = writes.find(({ socket }) => socket === replierSocket)?.message;
+			assert.equal(answer?.type, "delivery_failed", JSON.stringify(answer));
+			assert.equal(
+				answer?.type === "delivery_failed" ? answer.outcomeUnknown === true : undefined,
+				retried,
+				retried
+					? `the earlier attempt may have reached the asker, so the replier is not told to send it again: ${JSON.stringify(answer)}`
+					: `nothing went out, so the replier can send it again: ${JSON.stringify(answer)}`,
+			);
+			// The replier ends: an ask whose reply may be on its way waits for that reply, and an unanswered one fails now.
+			assert.deepEqual(
+				pending.takeForTarget(replier.info.id, { ended: replier.info }),
+				retried
+					? []
+					: [{ senderSessionId: asker.info.id, targetSessionId: replier.info.id, messageId: "question-retried" }],
+				retried
+					? "the ask stays answered: the earlier attempt may have delivered its reply"
+					: "the ask is still unanswered: its reply never went out",
+			);
+		});
