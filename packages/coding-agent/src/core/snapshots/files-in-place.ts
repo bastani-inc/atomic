@@ -512,13 +512,9 @@ export async function makeTreeMatch(
 							return false;
 						}
 					})
-					.catch((error: unknown) => {
-						// Its folder is gone or was swapped for something else: keep it here rather than follow.
-						if (errorCode(error) === "ENOENT" || (error instanceof SnapshotError && error.code === "busy")) {
-							return false;
-						}
-						throw error;
-					});
+					// Its folder is gone, was swapped for something else, or can't be opened any more: keep it here rather than
+					// follow or fail.
+					.catch(() => false);
 				if (!back) await keepInPrivateFolder(asideName, rel);
 			};
 
