@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "fs";
 import { access, mkdir } from "fs/promises";
-import { join, posix, win32 } from "path";
+import { join } from "path";
 import { getAgentDir as getDefaultAgentDir } from "../config.js";
 import { getPathComparisonKey, pathsEqual, resolvePath } from "../utils/paths.ts";
 
@@ -28,17 +28,18 @@ function cutToBytes(text: string, bytes: number): string {
 }
 
 /**
- * The name of a resolved cwd's session folder: `--<readable cwd>--<hash>`. The readable part keeps at most 160 bytes of
- * the cwd with `/`, `\` and `:` as `-`; the hash is the first 12 hex characters of the SHA-256 of the cwd's comparison
- * key (the path, lowercased on Windows). The hash gives `/work/a-b`, `/work/a/b` and `/work/a:b` folders of their own,
- * which the readable part alone does not (#7101). A symlink and its target are different paths, so different folders.
- * A name ends in a hex character, so it never equals a name {@link getLegacySessionDirPath} gives.
+ * The name of a resolved cwd's session folder: `--<readable cwd>--<hash>`, made from the cwd's comparison key (the
+ * resolved path, lowercased on Windows). The readable part keeps at most 160 bytes of the key with `/`, `\` and `:` as
+ * `-`; the hash is the first 12 hex characters of the key's SHA-256. The hash gives `/work/a-b`, `/work/a/b` and
+ * `/work/a:b` folders of their own, which the readable part alone does not (#7101). A symlink and its target are
+ * different paths, so different folders. A name ends in a hex character, so it never equals a name
+ * {@link getLegacySessionDirPath} gives.
  */
 export function sessionFolderName(resolvedCwd: string): string {
-	const hash = createHash("sha256").update(getPathComparisonKey(resolvedCwd)).digest("hex").slice(0, CWD_HASH_CHARS);
-	// The readable part comes from the path the key is made from, so spellings of one path differ in case at most.
-	const path = (process.platform === "win32" ? win32 : posix).resolve(resolvedCwd);
-	return `--${cutToBytes(readableCwd(path), READABLE_CWD_BYTES)}--${hash}`;
+	// Both parts come from the comparison key alone, so every spelling of one directory gets the very same name.
+	const key = getPathComparisonKey(resolvedCwd);
+	const hash = createHash("sha256").update(key).digest("hex").slice(0, CWD_HASH_CHARS);
+	return `--${cutToBytes(readableCwd(key), READABLE_CWD_BYTES)}--${hash}`;
 }
 
 /**

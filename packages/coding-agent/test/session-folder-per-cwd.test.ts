@@ -14,7 +14,7 @@ import { resolveSessionStore } from "../src/core/session-storage.ts";
 import { JsonlSessionStore } from "../src/core/storage/session/jsonl-session-store.ts";
 import { sessionScratchDir } from "../src/core/storage/session/scratch-directory.ts";
 import { buildSystemPromptSections } from "../src/core/system-prompt.ts";
-import { getPathComparisonKey, pathsEqual, resolvePath } from "../src/utils/paths.ts";
+import { getPathComparisonKey, resolvePath } from "../src/utils/paths.ts";
 
 const AGENT_DIR = process.platform === "win32" ? "C:\\agent" : "/agent";
 const folderOf = (cwd: string) => basename(getDefaultSessionDirPath(cwd, AGENT_DIR));
@@ -43,13 +43,9 @@ describe("session folder names (#7101)", () => {
 			assert.ok(folder !== "." && folder !== ".." && Buffer.byteLength(folder) <= 180, cwd);
 			const key = getPathComparisonKey(resolvePath(cwd));
 			const seen = folderByKey.get(key);
-			// On Windows two spellings of one path keep their own case, which names the same directory.
 			if (seen === undefined) folderByKey.set(key, folder);
-			else
-				assert.ok(
-					pathsEqual(path, join(dirname(path), seen)),
-					`${cwd} names the same directory as an earlier path`,
-				);
+			else assert.equal(folder, seen, `${cwd} names the same directory as an earlier path`);
+			// Distinct keys differ in their hash, so their folders differ even where file names ignore case.
 			const owner = keyByFolder.get(folder.toLowerCase());
 			assert.ok(owner === undefined || owner === key, `${cwd} and ${owner} share ${folder}`);
 			keyByFolder.set(folder.toLowerCase(), key);
@@ -68,7 +64,7 @@ describe("session folder names (#7101)", () => {
 		// 160 bytes of the readable part: 80 two-byte characters, or the drive and 78 on Windows.
 		assert.match(
 			folder,
-			process.platform === "win32" ? /^--C--\u00e9{78}--[0-9a-f]{12}$/ : /^--\u00e9{80}--[0-9a-f]{12}$/,
+			process.platform === "win32" ? /^--c--\u00e9{78}--[0-9a-f]{12}$/ : /^--\u00e9{80}--[0-9a-f]{12}$/,
 		);
 		assert.notEqual(basename(getDefaultSessionDirPath(`${long}y`, AGENT_DIR)), folder);
 	});
@@ -81,22 +77,29 @@ describe("session folder names (#7101)", () => {
 
 		it("gives a path one folder whatever its case or separators, and distinct paths folders of their own", () => {
 			Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
-			assert.equal(sessionFolderName("C:\\Work\\a-b"), "--C--Work-a-b--c7dbe9b93b51");
-			assert.equal(sessionFolderName("c:\\work\\a-b"), "--c--work-a-b--c7dbe9b93b51");
-			assert.equal(sessionFolderName("C:/Work/a-b"), "--C--Work-a-b--c7dbe9b93b51");
-			assert.equal(sessionFolderName("C:\\Work\\a\\b"), "--C--Work-a-b--455356b480d7");
+			for (const spelling of ["C:\\Work\\a-b", "c:\\work\\a-b", "C:/Work/a-b", "C:\\Work\\.\\x\\..\\a-b\\"]) {
+				assert.equal(sessionFolderName(spelling), "--c--work-a-b--c7dbe9b93b51", spelling);
+			}
+			assert.equal(sessionFolderName("C:\\Work\\a\\b"), "--c--work-a-b--455356b480d7");
 			const others = ["D:\\Work\\a-b", "\\\\server\\share\\a-b", "C:\\Work\\a-b-"].map(sessionFolderName);
 			const all = [sessionFolderName("C:\\Work\\a-b"), sessionFolderName("C:\\Work\\a\\b"), ...others];
-			assert.equal(new Set(all.map((name) => name.toLowerCase())).size, all.length);
-			// A spelling the platform resolves to the same path names the same folder.
-			assert.equal(sessionFolderName("C:\\Work\\.\\x\\..\\a-b\\"), "--C--Work-a-b--c7dbe9b93b51");
+			assert.equal(new Set(all).size, all.length);
+		});
+
+		it("cuts two spellings of one long path at the same place", () => {
+			Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+			// The capital sharp s takes three bytes and the small one two, past 158 bytes of readable part.
+			const long = `C:\\${"a".repeat(155)}`;
+			const name = sessionFolderName(`${long}\u1e9ez`);
+			assert.equal(sessionFolderName(`${long}\u00dfz`), name);
+			assert.ok(Buffer.byteLength(name) <= 180);
 		});
 
 		it.runIf(process.platform === "win32")("names one directory for a path in any case or separators", () => {
 			const folder = getDefaultSessionDirPath("C:\\Work\\a-b", AGENT_DIR);
-			assert.equal(basename(folder), "--C--Work-a-b--c7dbe9b93b51");
-			assert.ok(pathsEqual(getDefaultSessionDirPath("c:/work/a-b/", AGENT_DIR), folder));
-			assert.ok(!pathsEqual(getDefaultSessionDirPath("C:\\Work\\a\\b", AGENT_DIR), folder));
+			assert.equal(basename(folder), "--c--work-a-b--c7dbe9b93b51");
+			assert.equal(getDefaultSessionDirPath("c:/work/a-b/", AGENT_DIR), folder);
+			assert.notEqual(getDefaultSessionDirPath("C:\\Work\\a\\b", AGENT_DIR), folder);
 		});
 	});
 });
