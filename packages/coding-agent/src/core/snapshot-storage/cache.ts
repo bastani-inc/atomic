@@ -159,8 +159,11 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 	readonly url: string;
 	readonly cacheNamespace?: string;
 	readonly usesHostCredential?: boolean;
+	readonly dataObjectPrefix?: string;
 	/** Present only when the wrapped store has one, so probes fall back to put/get/delete otherwise. */
 	readonly writeProbe?: (payload: Uint8Array, signal?: AbortSignal) => Promise<void>;
+	/** Present only when the wrapped store renames objects (client-side encryption). */
+	readonly storedObjectKey?: (key: string) => string;
 	private readonly inner: SnapshotObjectStore;
 	private readonly cacheDir: string;
 	private readonly namespace: string;
@@ -176,9 +179,14 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		this.url = inner.url;
 		this.cacheNamespace = inner.cacheNamespace;
 		this.usesHostCredential = inner.usesHostCredential;
+		this.dataObjectPrefix = inner.dataObjectPrefix;
 		const innerWriteProbe = inner.writeProbe;
 		if (typeof innerWriteProbe === "function") {
 			this.writeProbe = (payload, signal) => innerWriteProbe.call(inner, payload, signal);
+		}
+		const innerStoredObjectKey = inner.storedObjectKey;
+		if (typeof innerStoredObjectKey === "function") {
+			this.storedObjectKey = (key) => innerStoredObjectKey.call(inner, key);
 		}
 		this.cacheDir = resolve(options.cacheDir);
 		this.namespace = snapshotCacheNamespace(inner);
