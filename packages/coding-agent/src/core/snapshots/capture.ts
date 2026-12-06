@@ -985,16 +985,22 @@ export function buildHeadSummary(
 	};
 }
 
+/**
+ * Why a save, restore or rollback of the worktree at `worktree` was refused: the chain's head in storage is past the
+ * generation the worktree holds. Whatever moved the head may have run on this machine or another one.
+ */
 export function formatHeadAdvancedMessage(options: {
 	readonly chain: string;
+	readonly worktree: string;
 	readonly headGeneration: number;
 	readonly expectedGeneration: number;
 	readonly headUpdatedAt?: string;
 }): string {
-	const when = options.headUpdatedAt ? `, updated ${options.headUpdatedAt}` : "";
+	const when = options.headUpdatedAt ? ` (updated ${options.headUpdatedAt})` : "";
 	return (
-		`Chain "${options.chain}" moved ahead on another machine (store head is generation ${options.headGeneration}${when}; ` +
-		`this worktree is at generation ${options.expectedGeneration}). ` +
+		`The head of chain "${options.chain}" is generation ${options.headGeneration}${when}, but the worktree at ` +
+		`${options.worktree} is at generation ${options.expectedGeneration}: another save, restore or rollback of the ` +
+		"chain, on this machine or another, moved the head since. " +
 		`Your local changes are untouched in this worktree and were not saved to "${options.chain}". ` +
 		`Run \`atomic snapshots fork --new-chain\` to save this worktree as generation 1 of a new chain, ` +
 		`or move your local changes aside and run \`atomic snapshots restore\` to switch to generation ${options.headGeneration}.`
@@ -1807,6 +1813,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					headUpdatedAt: headState.head.updatedAt,
 					message: formatHeadAdvancedMessage({
 						chain,
+						worktree: mountPoint,
 						headGeneration: headState.head.generation,
 						expectedGeneration: expectedGen,
 						headUpdatedAt: headState.head.updatedAt,
@@ -1852,6 +1859,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							headUpdatedAt: latest.head.updatedAt,
 							message: formatHeadAdvancedMessage({
 								chain,
+								worktree: mountPoint,
 								headGeneration: latest.head.generation,
 								expectedGeneration: localMarker.generation,
 								headUpdatedAt: latest.head.updatedAt,
@@ -2277,6 +2285,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					headUpdatedAt: liveHead.head.updatedAt,
 					message: formatHeadAdvancedMessage({
 						chain,
+						worktree: mountPoint,
 						headGeneration: liveHead.head.generation,
 						expectedGeneration: headState.head.generation,
 						headUpdatedAt: liveHead.head.updatedAt,
@@ -2680,6 +2689,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					...(latest?.head.updatedAt ? { headUpdatedAt: latest.head.updatedAt } : {}),
 					message: formatHeadAdvancedMessage({
 						chain,
+						worktree: mountPoint,
 						headGeneration: latestGen,
 						expectedGeneration: expectedHeadGeneration,
 						headUpdatedAt: latest?.head.updatedAt,

@@ -933,6 +933,7 @@ async function restoreSnapshotAttempt(
 					headUpdatedAt: headState.head.updatedAt,
 					message: formatHeadAdvancedMessage({
 						chain,
+						worktree: mountPoint,
 						headGeneration: headState.head.generation,
 						expectedGeneration: localMarker.generation,
 						headUpdatedAt: headState.head.updatedAt,
@@ -1623,6 +1624,7 @@ async function restoreSnapshotAttempt(
 								...(latest?.head.updatedAt ? { headUpdatedAt: latest.head.updatedAt } : {}),
 								message: formatHeadAdvancedMessage({
 									chain,
+									worktree: mountPoint,
 									headGeneration: latestGen,
 									expectedGeneration: headState.head.generation,
 									headUpdatedAt: latest?.head.updatedAt,
