@@ -298,18 +298,15 @@ describe("atomic snapshots restore and rollback refusals", () => {
 
 	it("a refused restore over a folder whose name has shell characters suggests a command that quotes it, with `$&` kept literal", async () => {
 		const worktree = join(tempDir, 'wt "a" $& `b` $(c)');
-		const quotedByEngine =
-			process.platform === "win32" ? `'${worktree}'` : `"${worktree.replace(/(["\\$`])/gu, "\\$1")}"`;
+		// The name has no single quote, so PowerShell and a POSIX shell both take it single-quoted as it is.
+		const quotedByEngine = `'${worktree}'`;
 		restore.outcome = new SnapshotError({
 			code: "chain-conflict",
 			message: `"${worktree}" already holds generation 2 of chain "c1", and it has unsaved changes; nothing was restored. Run \`atomic snapshots fork --new-chain --worktree ${quotedByEngine}\` to keep them on a new chain, or \`atomic snapshots restore --force --into ${quotedByEngine}\` (force: true) to discard them and restore generation 2.`,
 		});
 		const refused = await run(["restore", "--chain", "c1", "--into", worktree]);
 		assert.equal(refused.code, 1);
-		const expected =
-			process.platform === "win32"
-				? `or \`atomic snapshots restore --chain c1 --into '${worktree}' --force\` to discard them and restore generation 2.`
-				: `or \`atomic snapshots restore --chain c1 --into "${tempDir}/wt \\"a\\" \\$& \\\`b\\\` \\$(c)" --force\` to discard them and restore generation 2.`;
+		const expected = `or \`atomic snapshots restore --chain c1 --into '${worktree}' --force\` to discard them and restore generation 2.`;
 		assert.ok(refused.stderr.endsWith(expected), refused.stderr);
 		assert.doesNotMatch(refused.stderr, /force: true/u);
 	});
@@ -326,7 +323,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		assert.equal(refused.code, 1);
 		assert.ok(
 			refused.stderr.endsWith(
-				`or \`atomic snapshots rollback --generation 1 --worktree ${process.platform === "win32" ? `'${worktree}'` : `"${worktree}"`} --force\` to discard local edits and restore.`,
+				`or \`atomic snapshots rollback --generation 1 --worktree '${worktree}' --force\` to discard local edits and restore.`,
 			),
 			refused.stderr,
 		);

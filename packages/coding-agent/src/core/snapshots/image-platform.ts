@@ -868,7 +868,8 @@ async function linuxCommandFailure(action: string, detail: string, cause?: unkno
  * `value` as one word for the shell a person pastes a command into on `platform`: bare when that is safe, otherwise
  * quoted so the shell takes it literally. Windows commands are for PowerShell (Windows PowerShell 5.1 and PowerShell 7),
  * where a single-quoted word is literal, `$` and backticks included, and a `'` inside it is doubled. Elsewhere it is a
- * POSIX shell's double-quoted word with `"`, `\\`, `$` and backticks escaped.
+ * POSIX shell's single-quoted word, literal in every shell, interactive Bash's `!` history expansion included, with a
+ * `'` inside it written as `'\''`.
  */
 export function quoteShellWord(value: string, platform: NodeJS.Platform = process.platform): string {
 	if (platform === "win32") {
@@ -878,7 +879,7 @@ export function quoteShellWord(value: string, platform: NodeJS.Platform = proces
 			? value
 			: `'${value.replace(/['\u2018-\u201b]/gu, "$&$&")}'`;
 	}
-	return /^[\w./:@=+-]+$/u.test(value) ? value : `"${value.replace(/(["\\$`])/gu, "\\$1")}"`;
+	return /^[\w./:@=+-]+$/u.test(value) ? value : `'${value.replace(/'/gu, "'\\''")}'`;
 }
 
 /**
