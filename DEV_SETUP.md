@@ -51,11 +51,11 @@ npm run build
 
 Run it before you start the CLI or run tests, and again after you pull changes, switch branches, or run `npm ci`. It fetches model catalogs as needed and runs only the steps whose inputs or outputs changed.
 
-The command works over any earlier build. When it can't reuse the last build of the Atomic package, for example after `npm ci` or after you check out a commit that removes a source file, it empties that package's `dist` folder and builds it from scratch. No file of an earlier build stays in it.
+The command works over any earlier build. When it can't reuse the last build of the Atomic package, for example after `npm ci` or after you check out a commit that removes a source file, it empties `packages/coding-agent/dist` and builds it from scratch. No file of an earlier build stays in it.
 
 The native bindings build with only the Rust flags in the repository's `.cargo/config.toml`. Your own cargo configuration, such as `target-cpu=native` in `~/.cargo/config.toml`, and `RUSTFLAGS` don't apply, so a binding you build runs on every machine of its platform. Each build writes a record beside the binding in `packages/natives/native`, such as `atomic_natives.linux-x64-gnu.node.build.json`, and `scripts/build-binaries.sh` packs a binding into a release archive only when that record shows that the checkout's current sources and the repository's Rust flags built it.
 
-To rebuild every step, run `npm run build -- --force`. A forced build also builds the Atomic package from an empty `dist` folder.
+To rebuild every step, run `npm run build -- --force`, or set `ATOMIC_BUILD_FORCE=1`. A forced build also builds the Atomic package from an empty `packages/coding-agent/dist`.
 
 ### Confirm the build
 
@@ -92,7 +92,7 @@ To build the standalone archive for this machine the way a release builds it, ru
 ./scripts/build-binaries.sh --skip-deps --platform PLATFORM
 ```
 
-Replace `PLATFORM` with this machine's platform: `linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `windows-x64`, or `windows-arm64`, or `linux-x64-musl` or `linux-arm64-musl` on a musl-based Linux such as Alpine. The musl archives also need `patchelf`. The script builds every package from an empty `dist`, and builds this machine's native binding unless its last build used the same sources. It writes the archive to the `binaries` folder of `packages/coding-agent`.
+Replace `PLATFORM` with this machine's platform: `linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `windows-x64`, or `windows-arm64`, or `linux-x64-musl` or `linux-arm64-musl` on a musl-based Linux such as Alpine. The musl archives also need `patchelf`. The script builds every package from an empty `dist`, and builds this machine's native binding unless its last build used the same sources. It writes the archive to `packages/coding-agent/binaries`.
 
 The script refuses a platform other than this machine's, because it can't tell which sources a native binding staged for that platform came from. To pack bindings you built from this checkout on the other platforms, copy each one with its `.build.json` record to `packages/natives/native/` and add `--use-staged-natives`. The script then packs those bindings, after checking that each record shows this checkout's sources and the repository's Rust flags built it.
 
