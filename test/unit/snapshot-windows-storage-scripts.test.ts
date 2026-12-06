@@ -22,16 +22,11 @@ import {
 } from "../helpers/windows-storage-stand-in.ts";
 
 // The Windows scripts run unchanged under PowerShell 7 against a stand-in for the storage commands, so these checks run
-// on every operating system that has `pwsh`; the Windows test lane runs the same scripts against Windows itself.
+// on every operating system that has `pwsh`, elevated or not; the elevated Windows tests in snapshot-platform-images run
+// the scripts against Windows itself.
 function pwshTest(title: string, body: () => void): void {
 	if (pwshExecutable === undefined) describe.skip(`${title} (skipped: PowerShell 7, pwsh, isn't on PATH)`, body);
 	else describe(title, body);
-}
-/** Only off Windows can the stand-in answer that the script doesn't run elevated. */
-function notElevatedTest(title: string, body: () => void): void {
-	if (process.platform === "win32")
-		test.skip(`${title} (skipped on Windows, which answers the Administrator check itself)`, body);
-	else test(title, body);
 }
 
 const IMG = "C:\\atomic\\images\\wt.vhdx";
@@ -70,7 +65,7 @@ function accessPaths(standIn: WindowsStorageStandIn, disk: number, partition = 2
 }
 
 pwshTest("the Windows script that creates a worktree image", () => {
-	notElevatedTest("stops with NOTADMIN and exit 9 before touching anything when it doesn't run elevated", () => {
+	test("stops with NOTADMIN and exit 9 before touching anything when it doesn't run elevated", () => {
 		const standIn = standInWith((model) => {
 			model.admin = false;
 		});
@@ -335,7 +330,7 @@ pwshTest("the Windows script that prepares a mount folder", () => {
 pwshTest("the Windows script that attaches a worktree image at its folder", () => {
 	const expected = { diskGuid: "D3", partitionGuids: ["P3"] };
 
-	notElevatedTest("stops with NOTADMIN and exit 9 before attaching when it doesn't run elevated", () => {
+	test("stops with NOTADMIN and exit 9 before attaching when it doesn't run elevated", () => {
 		const standIn = standInWith((model) => {
 			withImage(model);
 			model.admin = false;
@@ -354,8 +349,7 @@ pwshTest("the Windows script that attaches a worktree image at its folder", () =
 		assert.deepEqual(more, []);
 		assert.deepEqual(icacls.slice(0, 5), [IMG, "/inheritance:r", "/grant:r", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)"]);
 		assert.equal(icacls.length, 6);
-		if (process.platform !== "win32") assert.equal(icacls[5], `*${STAND_IN_SID}:(M)`);
-		else assert.match(icacls[5] ?? "", /^\*S-1-5-[\d-]+:\(M\)$/u);
+		assert.equal(icacls[5], `*${STAND_IN_SID}:(M)`);
 		assert.deepEqual(standIn.callsTo("Mount-DiskImage"), [[IMG, "Access=ReadWrite"]]);
 		assert.deepEqual(standIn.callsTo("Add-PartitionAccessPath"), [["3", "2", MP_SLASH]]);
 		assert.deepEqual(standIn.read().attached, [IMG]);

@@ -628,6 +628,16 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 		assert.equal(await createDefaultMountController("darwin").mountedImagePath!(folder), "/dev/disk9s1");
 	});
 
+	test("reads a mount table line only from its start, so a line holding a carriage return names no device", async () => {
+		const dir = makeTempDir();
+		const folder = join(dir, "wt");
+		mkdirSync(folder);
+		fakes.respond("hdiutil", { stdout: hdiutilInfo([]) });
+		fakes.respond("mount", { stdout: `/dev/\rdisk9s1 on ${folder} (apfs, local)\n` });
+
+		assert.equal(await createDefaultMountController("darwin").mountedImagePath!(folder), undefined);
+	});
+
 	test("trusts the mount table, not the listing, of an hdiutil info that failed", async () => {
 		const dir = makeTempDir();
 		const image = join(dir, "a.sparseimage");

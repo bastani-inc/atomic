@@ -10,8 +10,9 @@ import { delimiter, join } from "node:path";
  * so a test can check what a script decides (its exit code, what it prints) and what it asks Windows to do (every
  * call is logged), without an Administrator shell or a real VHDX.
  *
- * Two .NET calls only Windows answers are replaced in the script text off Windows: the Administrator check and the
- * current user's SID. On Windows the script runs as written.
+ * Two .NET calls are replaced in the script text on every system: the Administrator check, which the model answers,
+ * and the current user's SID, which is `STAND_IN_SID`. A test then gets the same answers on Windows, elevated or not,
+ * as anywhere else.
  */
 
 /** A partition of a disk in the model. */
@@ -290,11 +291,11 @@ class FakeVolumeLock {
 }
 `;
 
-/** The Administrator check and SID lookup of the scripts, which only Windows can answer. */
+/** The Administrator check and SID lookup of the scripts, which the stand-in answers itself. */
 const ADMIN_CHECK =
 	"([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)";
 const CURRENT_SID = "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value";
-/** The SID the stand-in reports for the current user off Windows. */
+/** The SID the stand-in reports for the current user. */
 export const STAND_IN_SID = "S-1-5-21-1111111111-2222222222-3333333333-1001";
 
 /** The PowerShell 7 executable on PATH, or `undefined` when there is none. */
@@ -308,11 +309,13 @@ export const pwshExecutable: string | undefined = (() => {
 	return undefined;
 })();
 
-/** Rewrites what only Windows can answer, off Windows, so the rest of the script runs as written. */
+/** Rewrites the Administrator check and the SID lookup for the model to answer; the rest runs as written. */
 export function standInScript(script: string): string {
-	if (process.platform === "win32") return script;
 	return script.replaceAll(ADMIN_CHECK, "((Read-FakeState).admin)").replaceAll(CURRENT_SID, `'${STAND_IN_SID}'`);
 }
+
+/** How long one PowerShell run of a script may take before the test fails, instead of waiting for its own deadline. */
+const POWERSHELL_RUN_TIMEOUT_MS = 60_000;
 
 /** A model on disk, the calls the stand-in logged against it, and how to run a script against it. */
 export interface WindowsStorageStandIn {
@@ -376,8 +379,13 @@ export function createWindowsStorageStandIn(model: WindowsStorageModel = emptyMo
 			const res = spawnSync(
 				pwshExecutable,
 				["-NoProfile", "-NonInteractive", "-Command", `. '${preludeFile}'; ${standInScript(script)}`],
-				{ encoding: "utf8", env: { ...process.env, ...env, ...extraEnv } },
+				{ encoding: "utf8", env: { ...process.env, ...env, ...extraEnv }, timeout: POWERSHELL_RUN_TIMEOUT_MS },
 			);
+			if (res.error !== undefined) {
+				throw new Error(
+					`PowerShell 7 didn't finish the script within ${POWERSHELL_RUN_TIMEOUT_MS / 1000} s or couldn't start: ${res.error.message}`,
+				);
+			}
 			return { exitCode: res.status ?? -1, stdout: res.stdout, stderr: res.stderr };
 		},
 		dispose: () => rmSync(dir, { recursive: true, force: true }),
@@ -408,7 +416,8 @@ export function installPowerShellShim(standIn: WindowsStorageStandIn): () => voi
 			`const ADMIN_CHECK = ${JSON.stringify(ADMIN_CHECK)};`,
 			`const CURRENT_SID = ${JSON.stringify(CURRENT_SID)};`,
 			`const patched = script.replaceAll(ADMIN_CHECK, "((Read-FakeState).admin)").replaceAll(CURRENT_SID, ${JSON.stringify(`'${STAND_IN_SID}'`)});`,
-			`const res = spawnSync(${JSON.stringify(pwshExecutable)}, ["-NoProfile", "-NonInteractive", "-Command", \`. '${standIn.preludeFile}'; \${patched}\`], { stdio: "inherit", env: { ...process.env, ...${JSON.stringify(standIn.env)} } });`,
+			`const res = spawnSync(${JSON.stringify(pwshExecutable)}, ["-NoProfile", "-NonInteractive", "-Command", \`. '${standIn.preludeFile}'; \${patched}\`], { stdio: "inherit", env: { ...process.env, ...${JSON.stringify(standIn.env)} }, timeout: ${POWERSHELL_RUN_TIMEOUT_MS} });`,
+			`if (res.error) { process.stderr.write("PowerShell 7 didn't finish the script within ${POWERSHELL_RUN_TIMEOUT_MS / 1000} s or couldn't start: " + res.error.message + "\\n"); process.exit(1); }`,
 			"process.exit(res.status ?? 1);",
 		].join("\n"),
 	);
