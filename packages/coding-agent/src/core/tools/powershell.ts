@@ -168,7 +168,10 @@ export function createPowerShellToolDefinition(cwd: string, options: PowerShellT
 			return definition.execute(args[0], prepared, args[2], args[3], args[4]);
 		},
 		description:
-			'Execute a PowerShell command or observe a command that continued in the background with only action: "wait", id, and optional budgetMs. A command runs until it exits or is stopped unless timeout sets a deadline in seconds. wait: { kind: "background" } returns as soon as the command starts and wait: { kind: "foreground", budgetMs } caps the first wait; neither stops the command. A background command can run indefinitely, such as a dev server; stop it with kill. Owner-bound commands automatically yield after 10s by default without stopping execution. Unbound commands wait for completion; background and existing-task waits require a task owner.',
+			'Execute a PowerShell command or observe a command that continued in the background with only action: "wait", id, and optional budgetMs. A command runs until it exits or is stopped unless timeout sets a deadline in seconds. wait: { kind: "background" } returns as soon as the command starts and wait: { kind: "foreground", budgetMs } caps the first wait; neither stops the command. A background command can run indefinitely, such as a dev server; stop it with kill. Owner-bound commands automatically yield after 10s by default without stopping execution. Unbound commands wait for completion; background and existing-task waits require a task owner.' +
+			(options.shellStartup
+				? " Commands get the aliases, functions and PATH from the user's PowerShell profile (unless the user turned that off), as in the user's own terminal."
+				: ""),
 		promptSnippet: powershellToolSystemPromptContribution.snippet,
 		promptGuidelines:
 			options.exposeSessionEnvironment === false

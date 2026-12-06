@@ -130,30 +130,51 @@ export function renderZshReplay(definitions: ShellDefinitions, options: { isolat
 	return `${lines.join("\n")}\n`;
 }
 
+/**
+ * zsh parses all of a `zsh -c` command before it runs any of it, so aliases a line of the command defines never apply
+ * to the rest. When zsh runs commands it is started with `ZDOTDIR` pointing at a private directory holding this
+ * `.zshenv`, which zsh reads before parsing: it puts the user's `ZDOTDIR` back, reads their own `.zshenv` as zsh would
+ * have, then the replay.
+ */
+export function renderZshEnvironmentFile(replayFile: string, userZdotdir: string | undefined): string {
+	return [
+		userZdotdir === undefined ? "unset ZDOTDIR" : `ZDOTDIR=${posixQuote(userZdotdir)}`,
+		'if [[ -r "${ZDOTDIR:-$HOME}/.zshenv" ]]; then . "${ZDOTDIR:-$HOME}/.zshenv"; fi',
+		`. ${posixQuote(replayFile)} 2>/dev/null`,
+		"",
+	].join("\n");
+}
+
+/**
+ * PowerShell provider calls through `$ExecutionContext` rather than `Set-Alias` or `Remove-Item`: a cmdlet loads its
+ * module first, which adds about 130 ms to every command. Each call is in its own `try` so a read-only or constant
+ * name the profile could not change either stays as it is without an error.
+ */
+const POWERSHELL_ITEMS = "$ExecutionContext.SessionState.InvokeProvider.Item";
+
+function powerShellRemoveLine(drive: "Alias" | "Function", name: string): string {
+	return `try { ${POWERSHELL_ITEMS}.Remove(@(${powerShellQuote(`${drive}:\\${name}`)}), $false, $true, $true) } catch { }`;
+}
+
 function powerShellFunctionLine(fn: ShellFunction, isolate: boolean): string {
 	const keyword = fn.filter ? "filter" : "function";
-	const definition = POWERSHELL_FUNCTION_NAME.test(fn.name)
-		? `${keyword} global:${fn.name} {${fn.definition}}`
-		: `Microsoft.PowerShell.Management\\Set-Item -LiteralPath ${powerShellQuote(`Function:\\${fn.name}`)} -Value ([ScriptBlock]::Create(${powerShellQuote(fn.definition)})) -Force -ErrorAction SilentlyContinue`;
-	return isolate ? `try { . ([ScriptBlock]::Create(${powerShellQuote(definition)})) } catch { }` : definition;
+	if (POWERSHELL_FUNCTION_NAME.test(fn.name) && !isolate) return `${keyword} global:${fn.name} {${fn.definition}}`;
+	const block = `[ScriptBlock]::Create(${powerShellQuote(fn.definition)})`;
+	const value = fn.filter ? `$($__atomicBlock = ${block}; $__atomicBlock.IsFilter = $true; $__atomicBlock)` : block;
+	return `try { $null = ${POWERSHELL_ITEMS}.Set(@(${powerShellQuote(`Function:\\${fn.name}`)}), ${value}, $true, $true) } catch { }`;
 }
 
 /** The script PowerShell runs before each command. */
 export function renderPowerShellReplay(definitions: ShellDefinitions, options: { isolate: boolean }): string {
 	const lines: string[] = [];
-	for (const name of definitions.removedAliases)
-		lines.push(
-			`Microsoft.PowerShell.Management\\Remove-Item -LiteralPath ${powerShellQuote(`Alias:\\${name}`)} -Force -ErrorAction SilentlyContinue`,
-		);
-	for (const name of definitions.removedFunctions)
-		lines.push(
-			`Microsoft.PowerShell.Management\\Remove-Item -LiteralPath ${powerShellQuote(`Function:\\${name}`)} -Force -ErrorAction SilentlyContinue`,
-		);
+	for (const name of definitions.removedAliases) lines.push(powerShellRemoveLine("Alias", name));
+	for (const name of definitions.removedFunctions) lines.push(powerShellRemoveLine("Function", name));
 	for (const fn of definitions.functions) lines.push(powerShellFunctionLine(fn, options.isolate));
 	for (const alias of definitions.aliases) {
-		const name = powerShellQuote(alias.name);
+		// A built-in alias the profile changed can be read-only: remove it first, as the profile had to.
+		lines.push(powerShellRemoveLine("Alias", alias.name));
 		lines.push(
-			`Microsoft.PowerShell.Management\\Remove-Item -LiteralPath ${powerShellQuote(`Alias:\\${alias.name}`)} -Force -ErrorAction SilentlyContinue; Microsoft.PowerShell.Utility\\Set-Alias -Name ${name} -Value ${powerShellQuote(alias.value)} -Scope Global -Force -ErrorAction SilentlyContinue`,
+			`try { $null = ${POWERSHELL_ITEMS}.Set(@(${powerShellQuote(`Alias:\\${alias.name}`)}), ${powerShellQuote(alias.value)}, $true, $true) } catch { }`,
 		);
 	}
 	return `${lines.join("\n")}\n`;
