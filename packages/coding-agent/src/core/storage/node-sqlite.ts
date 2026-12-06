@@ -836,7 +836,8 @@ const SQLITE_CANTOPEN = 14;
  * for the next read-only connection; Apple's, which Bun uses on macOS otherwise, does not create the `-wal` and fails
  * that first read with SQLITE_CANTOPEN (code 14), so `atomic storage status` reported a store that
  * `atomic storage import` had just written as unavailable. Only after that refusal is the `-wal` created
- * (`prepareReadOnlyWal`) and the read tried once more; any other failure, and the second, are the open's.
+ * (`prepareReadOnlyWal`); the connection's next read, the caller's own, then reads through it, with no extra request to
+ * the connection's thread. Any other failure is the open's.
  */
 async function configureReadOnly(
 	exec: (sql: string) => unknown,
@@ -845,12 +846,10 @@ async function configureReadOnly(
 ): Promise<void> {
 	try {
 		await exec(`PRAGMA busy_timeout=${busyTimeoutMs}; ${READ_ONLY_PROBE}`);
-		return;
 	} catch (error) {
 		if (filePath === undefined || sqliteCode(error) !== SQLITE_CANTOPEN || !(await prepareReadOnlyWal(filePath)))
 			throw error;
 	}
-	await exec(READ_ONLY_PROBE);
 }
 
 /** The SQLite result code on the error or on a cause it wraps, as node:sqlite gives it. */
@@ -867,7 +866,7 @@ function sqliteCode(error: unknown): number | undefined {
 
 /**
  * Creates the missing `-wal` of a WAL-mode database file for a read-only connection that SQLite refused for the lack
- * of it (see `configureReadOnly`), as SQLite creates it for a writer; whether to read again. Only Apple's SQLite refuses
+ * of it (see `configureReadOnly`), as SQLite creates it for a writer; whether the connection can read on. Only Apple's SQLite refuses
  * such a read, so this runs only under Bun on macOS, the one runtime that loads it, and only for a refusal with the
  * plain SQLITE_CANTOPEN code at the first read: a file in another journal mode needs no `-wal` and isn't refused for
  * one. The database file itself is never opened, since closing that descriptor would end every SQLite lock this
