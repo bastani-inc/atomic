@@ -99,7 +99,7 @@ const cases = [
 ];
 
 test.each(cases)(
-	"a finished run's card and detail show only that run after the child ran again ($backend session, $answer.length-char answer) (#7431)",
+	"a finished run's card and detail show only that run after the child ran again ($backend session, $answer.length-char answer) (#7488)",
 	async ({ backend, answer }) => {
 		const env = await liveChildEnvironment(cleanups);
 		writeFileSync(join(env.root, "first.txt"), "first file");
@@ -164,7 +164,7 @@ test.each(cases)(
 );
 
 test(
-	"a run released while waiting shows only its own call in its card after the child woke and answered (#7431)",
+	"a run released while waiting shows only its own call in its card after the child woke and answered (#7488)",
 	async () => {
 		const env = await liveChildEnvironment(cleanups);
 		writeFileSync(join(env.root, "later.txt"), "later file");
