@@ -1624,6 +1624,84 @@ describe("the history search indexer", () => {
 		await assertSearchesMatchScans(["long-log"], ["module 49: compiled in 96 ms", "needle"]);
 	});
 
+	it("indexes what a session saves without merging the rest of the index's segments meanwhile", async () => {
+		const next = random(71);
+		await store.create(header("saving", BASE), randomSession(next, "saving", 20, BASE));
+		assert.equal((await indexSessionHistory(store, "saving")).outcome, "complete");
+		// Large index rows written one per transaction, as the index of a long history holds them: each row is a segment
+		// of its own, and merging them takes many more steps than one save owes. Rows of a session the store doesn't hold,
+		// which no search reads; fewer than the 16 segments at which SQLite would merge them itself.
+		const fill = random(73);
+		for (let row = 0; row < 12; row++)
+			await database.run(
+				"INSERT INTO session_search_fts (rowid, body) VALUES (?, ?)",
+				(8_000_000n << 40n) + (BigInt(row) << 14n),
+				Array.from({ length: 64_000 }, () => String.fromCharCode(97 + Math.floor(fill() * 26))).join(""),
+			);
+		// Each transaction's merge steps and inserted text, through `run`.
+		const transactions: { merges: number; chars: number }[] = [];
+		const counted = new Proxy(database, {
+			get(target, key) {
+				if (key === "transaction")
+					return <T>(
+						body: (tx: SqliteExecutor) => Promise<T>,
+						options?: Parameters<SqliteDatabase["transaction"]>[1],
+					) =>
+						target.transaction((tx) => {
+							const seen = { merges: 0, chars: 0 };
+							transactions.push(seen);
+							const run = (sql: string, ...params: readonly SqliteValue[]) => {
+								if (sql.includes("'merge'")) seen.merges++;
+								else if (sql.includes("session_search_fts (rowid, body)"))
+									seen.chars += String(params[params.length - 1]).length;
+								return tx.run(sql, ...params);
+							};
+							return body(
+								new Proxy(tx, { get: (inner, name) => (name === "run" ? run : Reflect.get(inner, name)) }),
+							);
+						}, options);
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const countedStore = await SqlSessionStore.open(counted);
+		const indexing = startHistoryIndexing(countedStore)!;
+		try {
+			await countedStore.append(
+				"saving",
+				[
+					{
+						type: "message",
+						id: "saving-21",
+						parentId: null,
+						timestamp: new Date(BASE + 20_000).toISOString(),
+						message: { role: "user", content: "one more needle in the saved session", timestamp: BASE + 20_000 },
+					},
+				],
+				{ expectSeq: 20 },
+			);
+			const started = performance.now();
+			while ((await coverageOf(store, "saving"))!.indexedSeq < 21) {
+				assert.ok(performance.now() - started < 20_000, "the save was indexed");
+				await sleep(20);
+			}
+			// Any merges left to run after it would have started by now.
+			await sleep(500);
+		} finally {
+			await indexing.stop();
+			await countedStore.close();
+		}
+		const write = transactions.filter((seen) => seen.chars > 0);
+		assert.equal(write.length, 1, "one write of the saved entry's text");
+		assert.ok(write[0]!.merges > 0, "the write merges as much as the text it adds");
+		assert.deepEqual(
+			transactions.filter((seen) => seen.chars === 0 && seen.merges > 0),
+			[],
+			"no transaction of merges alone after the write",
+		);
+		await assertSearchesMatchScans(["saving"], ["needle", "gamma\\d+"]);
+	});
+
 	it("indexes again from the start after the text format changes", async () => {
 		const next = random(41);
 		await store.create(header("format", BASE), randomSession(next, "format", 400, BASE));
