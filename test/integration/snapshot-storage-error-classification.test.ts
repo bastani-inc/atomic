@@ -1205,6 +1205,21 @@ describe("snapshot storage error classification", () => {
 			}
 		});
 
+		it("reads only a 404 whose whole message names the bucket as a missing bucket", async () => {
+			for (const message of ["The object's bucket not found", "Bucket not found: or so the cache says"]) {
+				const srv = await startHttpServer(answer(404, message));
+				closers.push(srv.close);
+				const store = await openGcs(srv.url);
+				assert.equal(await store.getHead("chain-a"), undefined, message);
+				await store.close();
+			}
+			const malformed = await startHttpServer(answer(400, "Bucket not found"));
+			closers.push(malformed.close);
+			const malformedStore = await openGcs(malformed.url);
+			await assert.rejects(() => malformedStore.get("manifests/a.json"), isStoreError("request-rejected", false));
+			await malformedStore.close();
+		});
+
 		it("names a missing bucket, the way to create it, and the answer that said so", async () => {
 			const srv = await startHttpServer(answer(404, "The specified bucket does not exist."));
 			closers.push(srv.close);
@@ -1331,6 +1346,84 @@ describe("snapshot storage error classification", () => {
 			assert.equal(describeSnapshotStorageOperation("someFutureOperation"), "accessing storage");
 			assert.equal(snapshotEndpointOrigin("not a url"), "the configured endpoint");
 			assert.equal(snapshotEndpointOrigin("https://user:pw@example.test:8443/a?b=c"), "https://example.test:8443");
+		});
+
+		it("names every storage operation in plain words in its messages", () => {
+			const words: Readonly<Record<string, string>> = {
+				writeProbe: "writing the test object",
+				readProbe: "reading the test object",
+				get: "reading",
+				getRange: "reading",
+				getToFile: "reading",
+				head: "checking",
+				putIfAbsent: "uploading",
+				putConditional: "uploading",
+				createMultipartUpload: "uploading",
+				uploadPart: "uploading",
+				completeMultipartUpload: "uploading",
+				listParts: "uploading",
+				stageBlock: "uploading",
+				commitBlockList: "uploading",
+				createResumableUpload: "uploading",
+				list: "listing",
+				listPage: "listing",
+				delete: "deleting",
+				deleteMany: "deleting",
+				touch: "re-stamping",
+				getHead: "reading the chain head",
+				compareAndSwapHead: "updating the chain head",
+				collectGarbage: "collecting garbage",
+				publishSnapshot: "saving a snapshot",
+			};
+			for (const [operation, phrase] of Object.entries(words)) {
+				assert.equal(describeSnapshotStorageOperation(operation), phrase, operation);
+			}
+		});
+
+		it("shows each service code that names why a request was refused, and no other", () => {
+			const named = [
+				"AuthenticationFailed",
+				"AuthorizationFailure",
+				"AuthorizationPermissionMismatch",
+				"ContainerNotFound",
+				"NoSuchBucket",
+				"RequestTimeout",
+				"BadRequest",
+				"EntityTooLarge",
+				"EntityTooSmall",
+				"FeatureVersionMismatch",
+				"InvalidArgument",
+				"InvalidBlobTier",
+				"InvalidBucketName",
+				"InvalidHeaderValue",
+				"InvalidInput",
+				"InvalidObjectState",
+				"InvalidPart",
+				"InvalidPartOrder",
+				"InvalidQueryParameterValue",
+				"InvalidRange",
+				"InvalidRequest",
+				"InvalidResourceName",
+				"InvalidUri",
+				"KeyTooLongError",
+				"MalformedXML",
+				"MethodNotAllowed",
+				"MissingContentLength",
+				"MissingRequiredHeader",
+				"NotImplemented",
+				"OutOfRangeInput",
+				"UnsupportedHeader",
+				"UnsupportedHttpVerb",
+				"UnsupportedQueryParameter",
+			];
+			for (const code of named) {
+				const cause = refusalCause("Azure Blob Storage", 400, code) as Error & { errorCode?: string };
+				assert.equal(cause.message, `Azure Blob Storage answered HTTP 400 ${code}`, code);
+				assert.equal(cause.errorCode, code);
+			}
+			for (const code of ["", "InternalError", "authenticationfailed", "CanaryCode"]) {
+				assert.equal(refusalCause("S3", 400, code).message, "S3 answered HTTP 400", code);
+			}
 		});
 	});
 });
