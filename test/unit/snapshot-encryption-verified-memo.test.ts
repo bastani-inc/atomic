@@ -130,4 +130,28 @@ describe("encrypted content-addressed puts and the verified-object memo", () => 
 		assert.deepEqual(await store.get(key), plaintext);
 		await store.close();
 	});
+
+	it("announces the delivered version only for a whole plaintext that decrypted and checked", async () => {
+		const encryptionKey = randomBytes(32);
+		const plaintext = new TextEncoder().encode("bytes a restore reads back");
+		const plaintextSha256 = sha256Bytes(plaintext);
+		const key = dataObjectKey(plaintextSha256);
+		const good = encryptSnapshotPayload(key, plaintext, plaintextSha256, encryptionKey);
+		const objects = new Map<string, Stored>([[key, { bytes: good, etag: md5Etag(good) }]]);
+		const store = new EncryptedSnapshotObjectStore(md5EtagStore(objects, () => {}).store, encryptionKey, cacheDir);
+		const announced: (string | undefined)[] = [];
+		const onVersion = (version: { readonly etag?: string }) => announced.push(version.etag);
+
+		assert.deepEqual(await store.get(key, { onVersion }), plaintext);
+		assert.deepEqual(announced, [md5Etag(good)]);
+
+		await store.get(key, { onVersion, range: { start: 0, endInclusive: 4 } });
+		assert.deepEqual(announced, [md5Etag(good)], "a range read announced a version");
+
+		const damaged = new Uint8Array(randomBytes(good.byteLength));
+		objects.set(key, { bytes: damaged, etag: md5Etag(damaged) });
+		await assert.rejects(store.get(key, { onVersion }));
+		assert.deepEqual(announced, [md5Etag(good)], "a read that failed to decrypt announced a version");
+		await store.close();
+	});
 });

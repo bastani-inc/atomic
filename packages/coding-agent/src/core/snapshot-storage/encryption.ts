@@ -547,10 +547,19 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		if (!shouldEncryptKey(key)) {
 			return this.inner.get(key, options);
 		}
+		// The version is announced only for a whole plaintext that decrypted and checked; a failed read or a range
+		// announces none, so a caller never vouches for bytes it didn't get whole.
+		let delivered: { readonly etag?: string; readonly generation?: string } | undefined;
 		const envelope = await this.inner.get(key, {
 			expectedSha256: null,
 			signal: options?.signal,
-			...(options?.onVersion !== undefined ? { onVersion: options.onVersion } : {}),
+			...(options?.onVersion !== undefined
+				? {
+						onVersion: (version: { readonly etag?: string; readonly generation?: string }) => {
+							delivered = version;
+						},
+					}
+				: {}),
 		});
 		if (envelope === undefined) return undefined;
 		const expectedPlaintextSha =
@@ -561,6 +570,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 			if (start >= plaintext.byteLength) return new Uint8Array(0);
 			return plaintext.subarray(start, Math.min(endInclusive + 1, plaintext.byteLength));
 		}
+		if (delivered !== undefined) options?.onVersion?.(delivered);
 		return plaintext;
 	}
 
