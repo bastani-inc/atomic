@@ -255,15 +255,34 @@ describe("AgentSession.release (#4326)", () => {
 
 describe("work in flight when a release begins (#7111)", () => {
 	test("an entry an extension was still saving when release began is written with the released history, not kept in memory", async () => {
-		const inner = new MemorySessionStore(undefined, releasedHistoryFiles(agentDir));
-		let held: PromiseWithResolvers<void> | undefined;
-		const store: SessionStore = Object.assign(Object.create(inner) as MemorySessionStore, {
-			async append(...args: Parameters<MemorySessionStore["append"]>) {
-				// A save that is slow to land: it finishes only after the release has begun.
-				await held?.promise;
-				return inner.append(...args);
-			},
-		});
+		const store = new MemorySessionStore(undefined, releasedHistoryFiles(agentDir));
+		const append = store.append.bind(store);
+		const releaseSession = store.releaseSession.bind(store);
+		/** A save held in the store until the release writes the history out, or until it lets it go on. */
+		type HeldSave = { entered: PromiseWithResolvers<void>; go: PromiseWithResolvers<void>; landed: boolean };
+		let nextSave: HeldSave | undefined;
+		let held: HeldSave | undefined;
+		let landedAtSpill: boolean | undefined;
+		store.append = async (...args: Parameters<MemorySessionStore["append"]>) => {
+			const save = nextSave;
+			nextSave = undefined;
+			if (save) {
+				held = save;
+				save.entered.resolve();
+				await save.go.promise;
+			}
+			const appended = await append(...args);
+			if (save) save.landed = true;
+			return appended;
+		};
+		store.releaseSession = async (sessionId: string) => {
+			// The boundary that matters: whether the held save had landed when the history is written out.
+			if (held && landedAtSpill === undefined) {
+				landedAtSpill = held.landed;
+				held.go.resolve();
+			}
+			return releaseSession(sessionId);
+		};
 		let extension!: ExtensionAPI;
 		const created = await createHarness({
 			sessionManager: await SessionManager.create(store, process.cwd()),
@@ -278,17 +297,26 @@ describe("work in flight when a release begins (#7111)", () => {
 		await created.session.prompt("hi");
 		const sessionId = created.session.sessionId;
 		const NOTE_BYTES = 100_000;
-		held = Promise.withResolvers();
+		const save: HeldSave = { entered: Promise.withResolvers(), go: Promise.withResolvers(), landed: false };
+		nextSave = save;
 		const saving = extension.appendEntry("late-note", { text: "n".repeat(NOTE_BYTES) });
+		await save.entered.promise;
 		const releasing = created.session.release();
-		setTimeout(() => held?.resolve(), 50);
-		await releasing;
-		await saving;
+		// A release that waits for the save never writes the history out while it is held, so the save goes on after a
+		// while; one that does not wait reaches the write first. Which one this is, is read at that write, not timed.
+		const fallback = setTimeout(() => save.go.resolve(), 1_000);
+		try {
+			await releasing;
+			await saving;
+		} finally {
+			clearTimeout(fallback);
+		}
 
-		const bytes = inner.historyBytes();
+		assert.equal(landedAtSpill, true, "the release wrote the history out only after the save had landed");
+		const bytes = store.historyBytes();
 		assert.ok(bytes.inMemory < NOTE_BYTES, `${bytes.inMemory} bytes of the released session stay in memory`);
 		assert.ok(bytes.onDisk >= NOTE_BYTES, "the late entry was written with the released history");
-		const reopened = await inner.load(sessionId);
+		const reopened = await store.load(sessionId);
 		assert.ok(
 			reopened?.entries.some((entry) => entry.type === "custom" && entry.customType === "late-note"),
 			"the late entry is in the released history",

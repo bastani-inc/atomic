@@ -207,18 +207,36 @@ test.runIf(process.platform !== "win32")(
 );
 
 const PIPE_BYTES = 1_000_000;
-const python = process.platform === "linux" && spawnSync("python3", ["--version"], { stdio: "ignore" }).status === 0;
+/** F_SETPIPE_SZ: Linux's fcntl that resizes a pipe. */
+const F_SETPIPE_SZ = 1031;
+/**
+ * Whether a process here can enlarge a pipe to hold the whole payload, tried on a pipe of its own: the host's pipe-size
+ * limit, the user's pipe quota or a sandbox can refuse it, and then the case below cannot leave its output in the pipe.
+ */
+const pipeGrows =
+	process.platform === "linux" &&
+	spawnSync(
+		"python3",
+		[
+			"-c",
+			`import fcntl, os, sys; _, w = os.pipe(); sys.exit(0 if fcntl.fcntl(w, ${F_SETPIPE_SZ}, 1 << 20) >= ${PIPE_BYTES} else 3)`,
+		],
+		{ stdio: "ignore" },
+	).status === 0;
 
-// #7111: one pass of a command's loop reads at most 64 KiB of each pipe. A command that leaves a megabyte in an enlarged
-// pipe and exits at once must be read until its pipe ends, not only by the pass that saw it exit.
-test.runIf(python)("a command that exits with a megabyte still in its pipe has every byte kept", async () => {
+// #7111: one pass of a command's loop reads at most 64 KiB of each pipe. The whole payload fits in the enlarged pipe, so
+// the command can exit before the loop has read it; how much the loop read before the exit is up to scheduling. When it
+// read none, as on an idle machine, a loop that stopped at the pass that saw the exit would keep 64 KiB of it. Whatever
+// it read before, the loop must read on until the pipe ends and keep every byte.
+test.runIf(pipeGrows)("a command that exits with a megabyte still in its pipe has every byte kept", async () => {
 	const supervisor = new native.TaskSupervisor();
 	const scope = { kind: "session" as const, sessionId: crypto.randomUUID() };
 	const owner = supervisor.openTaskOwner(supervisor.bindHostSession(scope), scope);
 	assert.ok(owner.ok);
 	try {
-		// F_SETPIPE_SZ is 1031: the whole write fits in the pipe, so the command exits before anything reads it.
-		const script = `import fcntl, sys; fcntl.fcntl(1, 1031, 1 << 20); sys.stdout.buffer.write(b"y" * ${PIPE_BYTES})`;
+		// Exits 3, writing nothing, if its pipe cannot hold the payload after all. Otherwise it writes the payload and
+		// exits at once, without the interpreter's teardown, so the loop has as little time as can be to read it first.
+		const script = `import fcntl, os; fcntl.fcntl(1, ${F_SETPIPE_SZ}, 1 << 20) >= ${PIPE_BYTES} or os._exit(3); v = memoryview(b"y" * ${PIPE_BYTES})\nwhile v: v = v[os.write(1, v):]\nos._exit(0)`;
 		const task = await supervisor.startCommandTask(
 			owner.value,
 			{ kind: "command", command: `exec python3 -c '${script}'`, terminal: { kind: "pipe" } },
@@ -229,7 +247,11 @@ test.runIf(python)("a command that exits with a megabyte still in its pipe has e
 		assert.ok(wait.ok);
 		const settled = await supervisor.observeTaskWait(wait.value);
 		assert.ok(settled.ok && settled.value.kind === "settled");
-		assert.equal(settled.value.result.kind, "completed", JSON.stringify(settled.value.result));
+		const result = settled.value.result;
+		assert.ok(
+			result.kind === "completed" && result.exitCode === 0,
+			`the command wrote its payload: ${JSON.stringify(result)}`,
+		);
 		let read = 0;
 		let start = "0";
 		for (let page = 0; page < 64; page++) {
