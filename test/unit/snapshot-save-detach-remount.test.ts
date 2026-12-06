@@ -14,6 +14,7 @@ import {
 } from "@bastani/atomic";
 import { afterEach, describe, test, vi } from "vitest";
 import { probeQuickImageCopy, quoteShellWord } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
+import { readChainMarker, resolveWorktreeStateDir } from "../../packages/coding-agent/src/core/snapshots/index.js";
 
 /**
  * While `fullUnder` is set, the file system under that folder reports 5 MiB free, as a full disk does. While
@@ -152,8 +153,12 @@ async function worktree(controller: SnapshotMountController, folder = "work") {
 		}
 		writeFileSync(join(cwd, `edit-${offset}`), String(byte));
 	};
-	const save = (extra: { readonly reason?: "manual" | "release" | "turn-end"; readonly keepMounted?: boolean }) =>
-		saveSnapshot({ cwd, chain: "doc", snapshots, agentDir, env: {}, ...extra });
+	const save = (extra: {
+		readonly reason?: "manual" | "release" | "turn-end";
+		readonly keepMounted?: boolean;
+		readonly chain?: string;
+		readonly newChain?: boolean;
+	}) => saveSnapshot({ cwd, chain: "doc", snapshots, agentDir, env: {}, ...extra });
 	const generations = async () =>
 		(await listSnapshotGenerations({ chain: "doc", snapshots, agentDir, env: {} })).generations.map(
 			(generation) => generation.generation,
@@ -161,7 +166,9 @@ async function worktree(controller: SnapshotMountController, folder = "work") {
 	const quickCopy = (await probeQuickImageCopy(dirname(init.imagePath))).supported;
 	const saveAt = (folderPath: string) =>
 		saveSnapshot({ cwd: folderPath, chain: "doc", reason: "manual", snapshots, agentDir, env: {} });
-	return { cwd, edit, save, saveAt, generations, quickCopy, root };
+	const recordedChain = async () =>
+		(await readChainMarker((await resolveWorktreeStateDir(snapshots.imageDir, cwd)).stateDir))?.chain;
+	return { cwd, edit, save, saveAt, generations, quickCopy, root, recordedChain };
 }
 
 const restoreCommand = (cwd: string) => `\`atomic snapshots restore --chain doc --into ${quoteShellWord(cwd)}\``;
@@ -205,6 +212,21 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 		assert.ok(report.error.message.includes("that folder is not your worktree"), report.error.message);
 		assert.ok(report.error.message.includes(restoreCommand(cwd)), report.error.message);
 		assert.deepEqual(await generations(), [], "nothing is stored while the worktree is left unmounted");
+	});
+
+	test("a save onto a new chain while the folder is not the mounted worktree gives the worktree's own chain to mount it again", async (context) => {
+		const mock = fakeMounts();
+		const { cwd, edit, save, quickCopy, recordedChain } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		edit(8192, 0xcc);
+		mock.mounted.delete(cwd);
+
+		const report = await save({ reason: "release", keepMounted: true, chain: "doc-fork", newChain: true });
+		if (report.saved) throw new Error("saved a worktree that was not mounted");
+		assert.equal(report.error.code, "not-mounted");
+		assert.ok(report.error.message.includes(restoreCommand(cwd)), report.error.message);
+		assert.ok(!report.error.message.includes("doc-fork"), report.error.message);
+		assert.equal(await recordedChain(), "doc");
 	});
 
 	test("refuses, without mounting anything, while the folder is not the mounted worktree", async (context) => {

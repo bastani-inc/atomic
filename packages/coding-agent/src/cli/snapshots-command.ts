@@ -469,7 +469,9 @@ function commandLineText(message: string, typedArgs: readonly string[]): string 
 			? message.replace(/ \(force: true(?: in the SDK)?\)/gu, "")
 			: message
 					.replace(/,? or pass --force \(force: true(?: in the SDK)?\) to [^.]*\./gu, ".")
-					.replace(/ ?Pass --force \(force: true\) to [^.]*\./gu, "");
+					.replace(/ ?Pass --force \(force: true\) to [^.]*\./gu, "")
+					// A restore the message gives in full is a command of its own, whatever command refused.
+					.replace(/(\x60atomic snapshots restore [^\x60]*\x60) \(force: true(?: in the SDK)?\)/gu, "$1");
 	if (subcommand === "restore" || subcommand === "rollback") {
 		const forced = typedArgs.includes("--force") ? typedArgs : [...typedArgs, "--force"];
 		const rerun = [
@@ -481,7 +483,7 @@ function commandLineText(message: string, typedArgs: readonly string[]): string 
 		// The engine names the restore or rollback it would force: the head, or a generation or snapshot.
 		text = text.replace(
 			new RegExp(
-				String.raw`\x60atomic snapshots (?:restore|rollback)(?: --(?:generation|snapshot) ${ENGINE_QUOTED_WORD})? --force(?: --into ${ENGINE_QUOTED_WORD})?\x60`,
+				String.raw`\x60atomic snapshots (?:restore|rollback)(?: --chain ${ENGINE_QUOTED_WORD})?(?: --(?:generation|snapshot) ${ENGINE_QUOTED_WORD})?(?: --into ${ENGINE_QUOTED_WORD})? --force(?: --into ${ENGINE_QUOTED_WORD})?\x60`,
 				"gu",
 			),
 			() => suggested,

@@ -341,6 +341,11 @@ export interface SnapshotCheckpointContext extends SnapshotMountContext {
 	readonly chain: string;
 	readonly generation: number;
 	readonly baseId: string;
+	/**
+	 * The chain the worktree holds, when the save writes another (`fork --new-chain`): a restore of it into the folder
+	 * mounts the image again, while the new chain has no generation until the save succeeds.
+	 */
+	readonly restoreChain?: string;
 }
 
 export interface SnapshotCheckpointResult {

@@ -306,6 +306,8 @@ When two machines share one chain without a coordinator (such as two laptops):
    atomic snapshots fork --new-chain --worktree "$HOME/work/REPO_NAME"
    ```
 
+   If machine A's worktree isn't mounted (for example, a save there was stopped while it had the image detached), run `atomic snapshots restore --chain CHAIN_ID --into "$HOME/work/REPO_NAME"` first. It mounts the worktree again with its unsaved changes, restores nothing, and exits `1` with `head-advanced`, naming the generation machine B saved; then run either command above.
+
 ## Operating system and filesystem summary
 
 The following table summarizes snapshot support across operating systems. For full platform details (Windows VHDX ACLs, `NETWORK SERVICE` volume roots, antivirus rename retries, `path-collision`, macOS Case-sensitive APFS, and Linux containers/overlayfs), see [Platform details and state-folder security](/worktree-snapshots/reference#platform-details):
