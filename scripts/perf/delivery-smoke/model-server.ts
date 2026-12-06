@@ -151,6 +151,8 @@ export class SmokeModelServer {
 	private readonly seenProgress = new Set<string>();
 	private readonly seenBroadcasts = new Set<string>();
 	private readonly countedParentFaults = new Set<string>();
+	/** When a main-session request first carried the steer probe's prompt. */
+	private steerPromptSeenAt?: number;
 	private steer?: {
 		callId: string;
 		sentAt: number;
@@ -252,6 +254,11 @@ export class SmokeModelServer {
 	/** The steer probe's tool call is running: the driver may type its steers now. */
 	steerProbeRunning(): boolean {
 		return this.steer !== undefined && this.steer.resultAt === undefined;
+	}
+
+	/** Whether the main session's model has been sent the steer probe's prompt. */
+	steerPromptSeen(): boolean {
+		return this.steerPromptSeenAt !== undefined;
 	}
 
 	noteSteerTyped(n: number): void {
@@ -573,7 +580,11 @@ export class SmokeModelServer {
 			this.answer(response, model, "ok");
 			return;
 		}
-		if (this.steer === undefined && prompt.includes(STEER_PROBE_PROMPT) && !answered) {
+		// A busy main session takes the typed probe as a steer at its next tool boundary, together with the messages that
+		// arrived meanwhile, so the probe need not be the last one: it starts when it came after the model's last turn.
+		const probeAt = body.lastIndexOf(STEER_PROBE_PROMPT, end);
+		if (probeAt >= 0) this.steerPromptSeenAt ??= now;
+		if (this.steer === undefined && probeAt > body.lastIndexOf('"role":"assistant"', end)) {
 			const call = this.toolCall("bash", { command: "sleep 8; echo steer-probe-done" });
 			this.steer = { callId: call.id, sentAt: now, typedAt: {}, seenAt: {}, order: [], duplicates: 0 };
 			this.calls(response, model, [call]);

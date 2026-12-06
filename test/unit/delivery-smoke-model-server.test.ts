@@ -3,7 +3,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "vitest";
-import { CHILD_ROLE, CHILD_TASK, SmokeModelServer } from "../../scripts/perf/delivery-smoke/model-server.js";
+import {
+	CHILD_ROLE,
+	CHILD_TASK,
+	LAUNCH_PROMPT,
+	SmokeModelServer,
+	STEER_PROBE_PROMPT,
+} from "../../scripts/perf/delivery-smoke/model-server.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -93,4 +99,13 @@ test("the model reports one prompt token for every 4 bytes of the request, count
 	const prompt = Number(/"prompt_tokens":(\d+)/.exec(reply)?.[1]);
 	assert.equal(prompt, Math.ceil(Buffer.byteLength(body, "utf8") / 4));
 	assert.ok(prompt > Math.ceil(body.length / 4), "a 2-byte character counts twice");
+});
+
+test("the steer probe starts when its prompt reaches the main session with other messages after it", async () => {
+	const { server, post } = await startServer();
+	await post(request([LAUNCH_PROMPT]));
+	// A busy main session takes the typed prompt as a steer at its next tool boundary, together with the subagents'
+	// messages that arrived meanwhile: the prompt is then not the request's last message.
+	await post(request([LAUNCH_PROMPT, STEER_PROBE_PROMPT, progress("s0g0", 12)]));
+	assert.equal(server.steerProbeRunning(), true);
 });
