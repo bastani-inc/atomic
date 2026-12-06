@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import type * as native from "@bastani/atomic-natives";
+import { createModuleRequire } from "../../utils/module-require.js";
 import { unreadablePathError } from "./errors.ts";
 import type { SnapshotBlob } from "./types.ts";
 
@@ -41,6 +43,29 @@ export function sha256Hex(data: Uint8Array | string): string {
 
 export function snapshotBlob(data: Uint8Array): SnapshotBlob {
 	return { hash: sha256Hex(data), data };
+}
+
+let nativeFileHashes: typeof native.blockdiffBlockHashes | null | undefined;
+/** The native file hasher, or null when the native module cannot be loaded or predates it, as after an in-place update. */
+function loadNativeFileHashes(): typeof native.blockdiffBlockHashes | null {
+	if (nativeFileHashes === undefined) {
+		try {
+			const binding = createModuleRequire(import.meta.url)("@bastani/atomic-natives") as Partial<typeof native>;
+			nativeFileHashes = binding.blockdiffBlockHashes ?? null;
+		} catch {
+			nativeFileHashes = null;
+		}
+	}
+	return nativeFileHashes;
+}
+
+/**
+ * {@link sha256Hex} of the file at `path`. The native module reads and hashes it on one of its own threads, so a large
+ * file, such as a checkout's Git index, does not hold the main thread (#7133); without it, the file is hashed here.
+ */
+export async function sha256OfFile(path: string): Promise<string> {
+	const hashes = loadNativeFileHashes();
+	return hashes === null ? sha256Hex(await readFile(path)) : (await hashes(path)).fileSha256;
 }
 
 /** SHA-256 over each present input's path and content hash, so equal dependency inputs give equal hashes anywhere. */

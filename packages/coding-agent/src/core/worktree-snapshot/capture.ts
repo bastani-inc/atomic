@@ -19,7 +19,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathExists } from "../../utils/path-exists.ts";
 import { renameWithRetry } from "../rename-retry.ts";
 import { snapshotBlobHashes } from "./blob-store.ts";
-import { computeEnvironmentHash, sha256Hex, snapshotBlob } from "./env-hash.ts";
+import { computeEnvironmentHash, sha256Hex, sha256OfFile, snapshotBlob } from "./env-hash.ts";
 import {
 	type GitUnavailableError,
 	isGitUnavailableError,
@@ -475,7 +475,7 @@ async function writeCapturedTree(
 		const written: IndexRecord = {
 			version: CAPTURE_INDEX_VERSION,
 			seed,
-			index: sha256Hex(await readFile(working)),
+			index: await sha256OfFile(working),
 			pristine: checkout.head,
 			...(headTree === undefined ? {} : { tree: headTree }),
 			...(submodules === undefined ? {} : { submodules }),
@@ -607,7 +607,8 @@ async function copyRecorded(from: string, hash: string, to: string): Promise<boo
 	}
 	await writeFile(to, bytes);
 	await utimes(to, times.atime, times.mtime);
-	return sha256Hex(bytes) === hash;
+	// The copy has `from`'s bytes; hashing it off the main thread spares that thread a large index (#7133).
+	return (await sha256OfFile(to)) === hash;
 }
 
 async function writeAtomically(file: string, data: string): Promise<void> {
