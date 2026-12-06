@@ -2,6 +2,7 @@ import { spawn } from "child_process";
 import { readdir, stat } from "fs/promises";
 import { homedir } from "os";
 import { basename, dirname, join } from "path";
+import { childProcessEnvironment } from "./child-process-environment.ts";
 import { fuzzyFilter } from "./fuzzy.ts";
 import { autocompleteBoundaryRegex, autocompleteSeparatorRegex } from "./utils.ts";
 
@@ -191,6 +192,7 @@ async function walkDirectoryWithFd(
 
 		const child = spawn(fdPath, args, {
 			stdio: ["ignore", "pipe", "pipe"],
+			env: childProcessEnvironment(),
 		});
 		let stdout = "";
 		let resolved = false;

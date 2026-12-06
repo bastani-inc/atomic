@@ -4,6 +4,7 @@ import { delimiter, join, posix, win32 } from "node:path";
 import { Worker } from "node:worker_threads";
 import { type ChildProcess, spawn } from "child_process";
 import { getBinDir } from "../config.js";
+import { removeAtomicCredentials } from "../core/atomic-credential-variables.ts";
 import * as processStartToken from "../core/process-start-token.js";
 import * as processTreeContainment from "../core/process-tree-containment.ts";
 import {
@@ -504,7 +505,7 @@ function fallbackTaskkillSelf() {
     const systemRoot = process.env.SystemRoot || process.env.windir || "C:\\\\Windows";
     const taskkillPath = join(systemRoot, "System32", "taskkill.exe");
     const cwd = safeKillCwd(taskkillPath);
-    const child = spawn(taskkillPath, ["/F", "/T", "/PID", String(process.pid)], { ...(cwd === undefined ? {} : { cwd }), stdio: "ignore", detached: true, windowsHide: true, env: { ...process.env, AI_AGENT: workerData.aiAgent } });
+    const child = spawn(taskkillPath, ["/F", "/T", "/PID", String(process.pid)], { ...(cwd === undefined ? {} : { cwd }), env: removeAtomicCredentials(process.env), stdio: "ignore", detached: true, windowsHide: true, env: { ...process.env, AI_AGENT: workerData.aiAgent } });
     child.once("error", exitHost);
     child.once("exit", exitHost);
     return;
@@ -691,7 +692,7 @@ export async function spawnShellProcess(
 	const child = spawn(shell, [...args], {
 		cwd: options.cwd,
 		detached: process.platform !== "win32",
-		env: options.env,
+		env: removeAtomicCredentials(options.env ?? process.env),
 		stdio: [...stdio],
 		windowsHide: true,
 	});

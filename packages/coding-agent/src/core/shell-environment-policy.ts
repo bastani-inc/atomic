@@ -7,7 +7,7 @@
  * Intercom broker, its storage, and workload identity it signs in to a provider with).
  */
 
-import { isAtomicCredentialVariable, noteAtomicCredentialVariable } from "./atomic-credential-variables.ts";
+import { noteAtomicCredentialVariable, removeAtomicCredentials } from "./atomic-credential-variables.ts";
 import { getConfigValueEnvVarNames, isLegacyEnvVarNameConfigValue } from "./resolve-config-value.ts";
 
 /** Where the variables a command gets start from: everything, the platform's core variables, or nothing. */
@@ -107,8 +107,7 @@ export function withoutAtomicCredentials(
 	env: NodeJS.ProcessEnv,
 	platform: NodeJS.Platform = process.platform,
 ): NodeJS.ProcessEnv {
-	const result: NodeJS.ProcessEnv = {};
-	for (const [name, value] of Object.entries(env)) if (!isAtomicCredentialVariable(name)) result[name] = value;
+	const result = removeAtomicCredentials(env);
 	if (platform === "win32" && !Object.keys(result).some((name) => name.toUpperCase() === "PATHEXT"))
 		result.PATHEXT = DEFAULT_PATHEXT;
 	return result;

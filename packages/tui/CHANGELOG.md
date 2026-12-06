@@ -4,6 +4,10 @@ This package is Atomic's fork of `@earendil-works/pi-tui`. Its history up to the
 
 ## [Unreleased]
 
+### Added
+
+- `setChildProcessEnvironment()` sets the environment of the programs the TUI starts, such as `fd` for file completion and `tmux` for its hyperlink check, so a host can leave its own credentials out. By default they get the host's environment, as before.
+
 ## [0.10.27] - 2026-12-02
 
 ### Added

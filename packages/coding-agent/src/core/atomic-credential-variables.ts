@@ -1,5 +1,6 @@
 /**
- * The environment variables that hold Atomic's own credentials, which no shell command gets.
+ * The environment variables that hold Atomic's own credentials, which no process Atomic starts gets, Atomic's own
+ * processes aside.
  *
  * It imports nothing, so the storage provider can note here the variables a storage selection reads its secrets from:
  * the storage entry's modules stay compiled files of their own, and so does everything they import.
@@ -44,4 +45,11 @@ export function noteAtomicCredentialVariable(name: string): void {
 export function isAtomicCredentialVariable(name: string): boolean {
 	const upper = name.toUpperCase();
 	return ATOMIC_CREDENTIAL_VARIABLES.includes(upper) || configuredCredentialVariables.has(upper);
+}
+
+/** `env` without Atomic's own credentials. */
+export function removeAtomicCredentials(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const result: NodeJS.ProcessEnv = {};
+	for (const [name, value] of Object.entries(env)) if (!isAtomicCredentialVariable(name)) result[name] = value;
+	return result;
 }

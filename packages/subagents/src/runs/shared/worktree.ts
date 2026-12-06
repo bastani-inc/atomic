@@ -123,7 +123,7 @@ function spawnCollect(command: string, args: string[], options: SpawnCollectOpti
 		const startedAt = Date.now();
 		const child = spawn(command, args, {
 			...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-			...(options.env !== undefined ? { env: options.env } : {}),
+			env: options.env ?? createChildProcessEnvironment(),
 			...(options.shell !== undefined ? { shell: options.shell } : {}),
 			// Setup hooks keep their native timeout. A stalled check's timeout below stops the entire git process tree.
 			...(options.timeout !== undefined && !stalledCheck.getStore() ? { timeout: options.timeout } : {}),

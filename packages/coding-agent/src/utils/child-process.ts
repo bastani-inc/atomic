@@ -17,6 +17,7 @@ import type { Readable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { type LongTimeout, setLongInterval, setLongTimeout } from "@bastani/atomic-timers";
 import crossSpawn from "cross-spawn";
+import { removeAtomicCredentials } from "../core/atomic-credential-variables.ts";
 import { applyDebugSettingToChildEnvironment } from "../core/debug-setting.ts";
 import { HOST_STORAGE_ADAPTERS_ENV, hostStorageAdaptersEnvironment } from "../core/storage/host-adapters.ts";
 import { ATOMIC_AI_AGENT } from "./agent-attribution.ts";
@@ -142,9 +143,21 @@ export function releaseRetainedWindowsProcessExitHandle(child: HostChildProcess)
 	} catch {}
 }
 
-/** Build the environment for every Atomic child process. */
 export { ATOMIC_AI_AGENT } from "./agent-attribution.ts";
+
+/**
+ * The environment of a process Atomic starts for something other than Atomic itself, such as a tool, git, an MCP
+ * server or an editor: `baseEnv` with `overrides`, without Atomic's own credentials.
+ */
 export function createChildProcessEnvironment(
+	overrides?: NodeJS.ProcessEnv,
+	baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+	return removeAtomicCredentials(createAtomicProcessEnvironment(overrides, baseEnv));
+}
+
+/** The environment of one of Atomic's own processes, such as its engine: with Atomic's credentials, to open its storage. */
+export function createAtomicProcessEnvironment(
 	overrides?: NodeJS.ProcessEnv,
 	baseEnv: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {

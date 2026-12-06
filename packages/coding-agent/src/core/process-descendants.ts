@@ -2,9 +2,11 @@
  * The processes a running process started, and theirs, each told apart from a later process given its pid by when it
  * started, so that ending them later never signals another process.
  */
+
 import { execFile, spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
+import { removeAtomicCredentials } from "./atomic-credential-variables.ts";
 
 /**
  * A process and when it started: on Linux its start time since boot in clock ticks, on macOS its start time to the
@@ -142,7 +144,11 @@ function psLines(args: readonly string[]): Promise<string[] | undefined> {
 		execFile(
 			"/bin/ps",
 			[...args],
-			{ encoding: "utf8", timeout: PS_TIMEOUT_MS, env: { ...process.env, LC_ALL: "C", TZ: "UTC" } },
+			{
+				encoding: "utf8",
+				timeout: PS_TIMEOUT_MS,
+				env: removeAtomicCredentials({ ...process.env, LC_ALL: "C", TZ: "UTC" }),
+			},
 			// `ps -p` exits with a failure when one of the processes is gone, and still lists the others.
 			(_error, stdout) => resolve(typeof stdout === "string" ? stdout.split("\n") : undefined),
 		);
@@ -324,7 +330,7 @@ function psLinesNow(args: readonly string[]): string[] | undefined {
 	const result = spawnSync("/bin/ps", [...args], {
 		encoding: "utf8",
 		timeout: PS_TIMEOUT_MS,
-		env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+		env: removeAtomicCredentials({ ...process.env, LC_ALL: "C", TZ: "UTC" }),
 	});
 	// A `ps` that could not start, or was stopped at the time limit, read nothing that can be trusted.
 	if (result.error !== undefined || result.signal !== null) return undefined;
