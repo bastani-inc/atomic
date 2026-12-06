@@ -232,6 +232,9 @@ test(
 					if (present("action") && args.action !== "wait") expected.push('action must be "wait"');
 					if (idText === undefined && typeof args.id !== "number") expected.push("id is required");
 					if (typeof args.id === "number") expected.push("id must be");
+					// A bad budget is named beside the other problems; alone, the budget error names its own fix.
+					if (!isValidBudget(args.budgetMs) && (idText === undefined || !waitAction))
+						expected.push("budgetMs must be");
 					const onlyBadBudget = waitAction && idText !== undefined && !isValidBudget(args.budgetMs);
 					if (onlyBadBudget && !BUDGET_ONLY_ERROR.test(message)) fail("BudgetOnlyCompat", args, message);
 					repair = {
@@ -243,6 +246,7 @@ test(
 					if (example === undefined) fail("ExampleValidity", args, message);
 					if (present(requiredKey) && args[requiredKey] !== "") fail("CallErrorOnCall", args, message);
 					expected.push(`${requiredKey} is required`);
+					if (args.wait === BOGUS_WAIT) expected.push("wait must be");
 					repair = Object.fromEntries(
 						Object.entries({ ...args, [requiredKey]: requiredValue }).filter(
 							([key, value]) => !WAIT_KEYS.has(key) && key !== UNKNOWN_KEY && value !== BOGUS_WAIT,

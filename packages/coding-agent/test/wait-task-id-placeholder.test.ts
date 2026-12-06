@@ -11,7 +11,7 @@ import { createBashToolDefinition } from "../src/core/tools/bash.js";
 import { HistoryTaskRegistry } from "../src/core/tools/history-tasks.js";
 import { createReadToolDefinition } from "../src/core/tools/read.js";
 import { createSearchToolDefinition } from "../src/core/tools/search.js";
-import { normalizeWaitActionBudget, prepareWaitAction } from "../src/core/tools/wait-args.js";
+import { normalizeWaitActionBudget, prepareWaitAction, showsAsWait } from "../src/core/tools/wait-args.js";
 import { keyHint, keyText } from "../src/modes/interactive/components/keybinding-hints.js";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.js";
 
@@ -205,7 +205,45 @@ describe("the transcript shows each call as what it does (#7188)", () => {
 	});
 });
 
+describe("intent edge cases: nulls, empty task lists, padded IDs and long values (#7188)", () => {
+	test("a streamed call with a null main field and action wait shows as a wait; an empty object or a non-object doesn't", () => {
+		assert.equal(showsAsWait({ command: null, action: "wait", id: "" }, "command"), true);
+		assert.equal(showsAsWait({}, "command"), false);
+		assert.equal(showsAsWait("bash", "command"), false);
+	});
+
+	test("an ID padded with spaces still names a history task, so a search with it is unclear", () => {
+		assert.match(rejection(search, { pattern: "x", id: " history-3 " }), /it names both a new call \(pattern\)/);
+	});
+
+	test("a call value up to 80 characters of JSON is repeated in a suggestion; a longer one is <as before>", () => {
+		const fits = "x".repeat(78);
+		const tooLong = "x".repeat(79);
+		assert.ok(
+			rejection(bash, { command: fits, id: "task-1-0-2" }).includes(`bash({ command: ${JSON.stringify(fits)} })`),
+		);
+		assert.ok(rejection(bash, { command: tooLong, id: "task-1-0-2" }).includes("bash({ command: <as before> })"));
+	});
+});
+
 describe("subagent's refusals suggest calls it accepts (#7188)", () => {
+	test("a malformed stray field names it and suggests the launch with its own fields", async () => {
+		const subagent = await subagentTool();
+		assert.equal(
+			rejection(subagent, { action: "wait", id: 7, agent: "worker", task: "Review the diff" }),
+			'Invalid subagent wait: id must be a task ID string or left out. To run it, leave out action, id and budgetMs: subagent({ agent: "worker", task: "Review the diff" }).',
+		);
+		// An empty task list names no work, so a task ID beside it is a wait.
+		assert.deepEqual(outcome(subagent, { id: "task-1-0-2", tasks: [] }), {
+			ok: true,
+			value: { action: "wait", id: "task-1-0-2" },
+		});
+		assert.match(
+			rejection(subagent, { action: "wait", agent: "worker" }),
+			/ To start new work instead, leave out action, id and budgetMs and pass task or tasks\.$/,
+		);
+	});
+
 	test("each suggested launch or wait is accepted as sent", async () => {
 		const subagent = await subagentTool();
 		for (const args of [
@@ -230,7 +268,8 @@ describe("subagent's refusals suggest calls it accepts (#7188)", () => {
 		});
 		assert.throws(
 			() => prepareWaitAction({ action: "wait", task: "x" }, spec),
-			/^Error: Invalid job wait: id is required\. /,
+			(error: Error) =>
+				error.message.startsWith("Invalid job wait: id is required. ") && !error.message.includes("To start"),
 		);
 	});
 });
