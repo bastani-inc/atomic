@@ -132,6 +132,12 @@ describe("the secrets file a host passes to save", () => {
 		},
 		{ name: "a missing file", make: (dir) => join(dir, "absent.json"), why: /doesn't exist/u },
 		{
+			// JSON can carry half of a UTF-16 surrogate pair, which has no UTF-8 form, so no form the scan matches is the value.
+			name: "a value with an unpaired surrogate",
+			make: (dir) => writeSecretsFile(dir, [SECRET, "half-\ud800-of-a-pair"]),
+			why: /value #2 is not valid Unicode text/u,
+		},
+		{
 			name: "a path through a file, which can't be opened",
 			posix: true,
 			make: (dir) => join(writeSecretsFile(dir, [SECRET]), "values.json"),
