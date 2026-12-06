@@ -340,6 +340,18 @@ function unsafeBackupKept(
 	});
 }
 
+/** A restore that moved the worktree's image aside and couldn't be sure what it would put back: it moved nothing more. */
+function backupNotPutBack(cause: string, backupPath: string, targetImagePath: string): SnapshotError {
+	return new SnapshotError({
+		code: "chain-conflict",
+		message:
+			`${cause}, and the image it moved aside to "${backupPath}" couldn't be put back safely: that name no longer holds ` +
+			`the file the restore moved there, or a file took its place at "${targetImagePath}". Nothing was mounted or deleted. ` +
+			`Check the files at both names: keep the one that holds your work at "${targetImagePath}", then retry.`,
+		retryable: false,
+	});
+}
+
 function interruptedRestoreKept(
 	targetImagePath: string,
 	backupPath: string,
@@ -1074,13 +1086,22 @@ async function restoreSnapshotAttempt(
 			}
 			const liveTargetExists = Boolean(liveTargetStat?.isFile());
 
+			// The image the checks below found at the path: only that file is ever moved aside, deleted or mounted again.
+			let checkedStamp: BackingFileStatStamp | undefined;
 			const abortKeepLocal = async (keepMessage: string): Promise<SnapshotRestoreReport> => {
 				let remountOk = true;
 				if (wasMounted && liveTargetExists) {
-					try {
-						await controller.mount({ imagePath: targetImagePath, mountPoint, format: localFormat });
-					} catch {
+					const atPath = await readBackingFileStamp(targetImagePath).catch(() => undefined);
+					if (checkedStamp === undefined || atPath === undefined || !sameBackingFile(checkedStamp, atPath)) {
+						// restore.json stays, so a save refuses until a restore settles what is at the path.
 						remountOk = false;
+						keepMessage += ` "${mountPoint}" isn't mounted again, because "${targetImagePath}" isn't the image that was mounted there.`;
+					} else {
+						try {
+							await controller.mount({ imagePath: targetImagePath, mountPoint, format: localFormat });
+						} catch {
+							remountOk = false;
+						}
 					}
 				}
 				if (remountOk) {
@@ -1100,8 +1121,6 @@ async function restoreSnapshotAttempt(
 				});
 			};
 
-			// The image the checks below found at the path: only that file is ever moved aside or deleted.
-			let checkedStamp: BackingFileStatStamp | undefined;
 			if (liveTargetExists && options.force !== true) {
 				if (!targetImageExists) {
 					return await abortKeepLocal(
@@ -1157,6 +1176,20 @@ async function restoreSnapshotAttempt(
 				const now = await readBackingFileStamp(path).catch(() => undefined);
 				return backupStamp !== undefined && now !== undefined && sameBackingFile(backupStamp, now);
 			};
+			// Puts back only the file that was moved aside, never replacing anything: `false` when its name no longer holds
+			// it or the path doesn't hold it after the move. Then nothing is mounted and restore.json keeps naming the backup.
+			const putBackupBack = async (): Promise<boolean> => {
+				const prevPath = backupImagePath;
+				if (!prevPath) return true;
+				if (!(await backupStillOurs(prevPath))) return false;
+				if (!(await moveNoReplace(prevPath, targetImagePath).catch(() => false))) return false;
+				if (!(await backupStillOurs(targetImagePath))) {
+					await moveNoReplace(targetImagePath, prevPath).catch(() => false);
+					return false;
+				}
+				backupImagePath = undefined;
+				return true;
+			};
 			if (liveTargetExists) {
 				backupImagePath = plannedBackupPath;
 				await rename(targetImagePath, backupImagePath);
@@ -1165,17 +1198,16 @@ async function restoreSnapshotAttempt(
 				if (checkedStamp !== undefined) {
 					if (movedStamp === undefined || !sameBackingFile(checkedStamp, movedStamp)) {
 						// The path changed between the check and the move: put that file back and touch nothing else.
-						if (await moveNoReplace(backupImagePath, targetImagePath).catch(() => false)) {
-							backupImagePath = undefined;
+						if (await putBackupBack()) {
 							return await abortKeepLocal(
 								`A different file appeared at "${targetImagePath}" while the restore moved it aside; keeping it unchanged. Pass --force (force: true) to replace it.`,
 							);
 						}
-						throw new SnapshotError({
-							code: "chain-conflict",
-							message: `A different file appeared at "${targetImagePath}" while the restore moved it aside, and it couldn't be put back; it is kept at "${backupImagePath}". Move it back to "${targetImagePath}", then retry.`,
-							retryable: false,
-						});
+						throw backupNotPutBack(
+							`A different file appeared at "${targetImagePath}" while the restore moved it aside`,
+							backupImagePath,
+							targetImagePath,
+						);
 					}
 				}
 				const installed = await installFileNoClobber(stagedPath, targetImagePath);
@@ -1197,14 +1229,12 @@ async function restoreSnapshotAttempt(
 					await rename(stagedPath, targetImagePath);
 					stagedImagePath = undefined;
 				} else {
-					if (await moveNoReplace(backupImagePath, targetImagePath).catch(() => false)) {
-						backupImagePath = undefined;
-					} else {
-						throw new SnapshotError({
-							code: "chain-conflict",
-							message: `Filesystem for "${targetImagePath}" does not support atomic no-replace install (${installed.code ?? "unsupported"}), and the local image could not be put back; it is kept at "${backupImagePath}". Move it back to "${targetImagePath}", then retry with --force (force: true).`,
-							retryable: false,
-						});
+					if (!(await putBackupBack())) {
+						throw backupNotPutBack(
+							`Filesystem for "${targetImagePath}" does not support atomic no-replace install (${installed.code ?? "unsupported"})`,
+							backupImagePath,
+							targetImagePath,
+						);
 					}
 					return await abortKeepLocal(
 						`Filesystem for "${targetImagePath}" does not support atomic no-replace install (${installed.code ?? "unsupported"}); keeping local image unchanged. Pass --force (force: true) to allow overwrite.`,
@@ -1286,16 +1316,9 @@ async function restoreSnapshotAttempt(
 					}
 					await unlink(discardPath).catch(() => {});
 				}
-				const prevPath = backupImagePath;
-				if (!prevPath) return true;
-				// Put back only the file that was moved aside, and mount it only once the path holds it.
-				if (!(await backupStillOurs(prevPath))) return false;
-				if (!(await moveNoReplace(prevPath, targetImagePath).catch(() => false))) return false;
-				if (!(await backupStillOurs(targetImagePath))) {
-					await moveNoReplace(targetImagePath, prevPath).catch(() => false);
-					return false;
-				}
-				backupImagePath = undefined;
+				if (!backupImagePath) return true;
+				// Mount the previous image only once the path holds it.
+				if (!(await putBackupBack())) return false;
 				localMarker = await readoptCleanOriginal(stateDir, targetImagePath, installedMarker, localMarker).catch(
 					() => localMarker,
 				);
