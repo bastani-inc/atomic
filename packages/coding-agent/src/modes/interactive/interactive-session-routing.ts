@@ -76,7 +76,7 @@ export function showFilesRestoreOutcome(
 		const { message, previousGeneration } = result.filesRestoreError;
 		mode.showError(
 			previousGeneration === undefined
-				? `The files weren't restored, and nothing in the worktree changed: ${message}`
+				? `The files weren't restored, and nothing in the worktree changed: ${message.replace(/\.?$/u, ".")} To try again, open /tree, select the point you went to, and choose Restore files.`
 				: `Restoring the files stopped part way: ${message.replace(/\.?$/u, ".")} Some files are from the restored version and some from before. ${interruptedRestoreChoicesText(previousGeneration, after)}`,
 		);
 	}
@@ -263,7 +263,7 @@ InteractiveModeBase.prototype.showTreeSelector = async function (
 				// selector was open may have advanced it past the captured value.
 				if (entryId === this.sessionManager.getLeafId()) {
 					done();
-					// Only a restore of files that stopped part way leaves something to do at the current point.
+					// The files can differ from this point's saved ones only after a restore of them was refused or stopped.
 					if (!(await askToRestoreFiles(this, entryId))) {
 						this.showStatus("Already at this point");
 						return;

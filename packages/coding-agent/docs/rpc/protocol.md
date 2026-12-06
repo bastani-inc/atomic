@@ -482,7 +482,7 @@ Response:
 }
 ```
 
-`saved` is `null` when nothing was saved by then in this worktree. The command fails when the session has no entry `entryId`. `isCurrent` is `true` when that version is also the last one saved where the conversation is now, so restoring it would change nothing. It is `false` while a restore of files that stopped part way is unfinished.
+`saved` is `null` when nothing was saved by then in this worktree. The command fails when the session has no entry `entryId`. `isCurrent` is `true` when the worktree's files were last saved as that version, so restoring it would change nothing. It is `false` while a restore of files that stopped part way is unfinished.
 
 #### restore_files
 

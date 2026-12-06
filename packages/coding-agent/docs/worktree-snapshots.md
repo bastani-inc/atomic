@@ -321,7 +321,7 @@ To restore an earlier point's files from the terminal UI:
 2. Select the point to go back to. If Atomic asks **Summarize branch?**, answer it as usual.
 3. When Atomic asks **Restore the files from this point?**, select **Restore files (version N, saved …)**. To keep your current files, select **Keep current files** or press `Esc`.
 
-Atomic asks only when it saved the worktree's files at that point or earlier, and they aren't the version it saved last where the conversation is now. For a prompt you sent, the files at that point are the last version the conversation saved before you sent it.
+Atomic asks only when it saved the worktree's files at that point or earlier, and that isn't the version the worktree's files were last saved as. For a prompt you sent, the files at that point are the last version the conversation saved before you sent it.
 
 Confirm that the status line says `Restored the files saved as version N.` It also names the version that holds your files from before and how to go back to them: open `/tree`, select where you were, and choose **Restore files** again. After `/fork`, those files were saved in the session you forked from, so switch to it with `/resume` first.
 
