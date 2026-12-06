@@ -173,14 +173,32 @@ describe.runIf(process.platform !== "win32")("loading the startup files before t
 });
 
 describe.runIf(process.platform !== "win32")("a session's first turn", () => {
-	test("starts loading the startup files before any command runs", async () => {
+	test("starts loading the startup files while the model answers, before any command runs", async () => {
+		bashrc("alias hi='echo hi'\n");
+		harness = await createHarness({ cwd: sandbox });
+		let readWhileAnswering = false;
+		harness.setResponses([
+			// A model that takes a while to answer, as real ones do.
+			async () => {
+				readWhileAnswering = await until(() => reads() === 1, 5_000);
+				return fauxAssistantMessage("no commands");
+			},
+		]);
+
+		await harness.session.prompt("hello");
+
+		assert.ok(readWhileAnswering, "the startup files were read while the model answered");
+	});
+
+	test("a model that answers at once starts no shell", async () => {
 		bashrc("alias hi='echo hi'\n");
 		harness = await createHarness({ cwd: sandbox });
 		harness.setResponses([fauxAssistantMessage("no commands")]);
 
 		await harness.session.prompt("hello");
+		await new Promise((resolve) => setTimeout(resolve, 500));
 
-		assert.ok(await until(() => reads() === 1), "the startup files were read");
+		assert.equal(reads(), 0);
 	});
 
 	test("a first command the model sends after the load has finished doesn't wait for the startup files", async () => {
@@ -216,10 +234,14 @@ describe.runIf(process.platform !== "win32")("a session's first turn", () => {
 	test("loads nothing when loadShellStartupFiles is off", async () => {
 		bashrc("alias hi='echo hi'\n");
 		harness = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: false } });
-		harness.setResponses([fauxAssistantMessage("no commands")]);
+		harness.setResponses([
+			async () => {
+				await new Promise((resolve) => setTimeout(resolve, 1_000));
+				return fauxAssistantMessage("no commands");
+			},
+		]);
 
 		await harness.session.prompt("hello");
-		await new Promise((resolve) => setTimeout(resolve, 500));
 
 		assert.equal(reads(), 0);
 	});
