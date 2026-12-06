@@ -15,6 +15,11 @@ import {
 	catchUpCost,
 	machineLoadPerCpu,
 } from "./history-catch-up-pacing.ts";
+import {
+	INDEXING_REQUEST_TTL_MS,
+	registerSessionIndexingQueue,
+	type SessionIndexingQueue,
+} from "./history-indexing-queue.ts";
 import { type RawEntryItem, searchTextsInWorker } from "./history-regex-worker.js";
 import { HISTORY_TEXT_FORMAT, LARGE_ENTRY_BYTES, SKIPPED_TYPES } from "./history-session.js";
 
@@ -296,9 +301,23 @@ const TURNED_SESSIONS = 4_096;
 const BACKFILL_QUIET_MS = 1_000;
 /**
  * After this long without a write by this process, its session counts as idle: the catch-up of older sessions sleeps
- * less (`CATCH_UP_IDLE_COST_DELAY_MS`).
+ * less (`CATCH_UP_IDLE_COST_DELAY_MS`), and a session asked for next is indexed without rest.
  */
 const BACKFILL_IDLE_MS = 30_000;
+/**
+ * The share of the time the catch-up works on a session asked for next: after each write it rests four times as long
+ * as the write took.
+ */
+const BACKFILL_REST_FACTOR = 4;
+/** How often the catch-up of older sessions looks for requests other processes made, between its writes. */
+const INDEXING_REQUEST_POLL_MS = 5_000;
+/** The most requests one look reads. */
+const INDEXING_REQUESTS_PAGE = 64;
+/**
+ * How indexing a session asked for next ends when the request is served: indexed, gone, or a session of one entry
+ * that needs no index. Any other ending leaves the request for a later try.
+ */
+const SERVED_OUTCOMES: ReadonlySet<SessionIndexOutcome> = new Set(["complete", "gone", "skipped"]);
 /** How often a catch-up that finished, or that another process holds, looks again. */
 const BACKFILL_RECHECK_MS = 10 * 60_000;
 /** How long the catch-up waits after it starts, so the session that started it comes up first. */
@@ -362,7 +381,7 @@ function reportOnce(options: HistoryIndexingOptions, reported: Set<string>, acti
 	}
 }
 
-export class HistoryIndexing {
+export class HistoryIndexing implements SessionIndexingQueue {
 	private readonly store: SessionStore;
 	private readonly index: SessionSearchIndex;
 	private readonly options: HistoryIndexingOptions;
@@ -380,6 +399,13 @@ export class HistoryIndexing {
 	private readonly turned = new Set<string>();
 	/** Whether the last turn went to a session's first. */
 	private firstTurnLast = false;
+	/**
+	 * Sessions this process asked to index next, because a search read their entries the index doesn't cover or this
+	 * process opened them: the catch-up takes them before older sessions.
+	 */
+	private readonly wanted = new Set<string>();
+	/** Sessions this process opened and already looked at: opening one queues it once. */
+	private readonly opened = new Set<string>();
 	private lastWriteAt = Number.NEGATIVE_INFINITY;
 	private writeTimer: ReturnType<typeof setTimeout> | undefined;
 	private writeIndexing: Promise<void> | undefined;
@@ -394,7 +420,10 @@ export class HistoryIndexing {
 		this.unwatch = index.watchWrites!({
 			written: (sessionId) => this.noteWritten(sessionId),
 			closing: () => this.stop(),
+			opened: (sessionId) => this.noteOpened(sessionId),
 		});
+		// A search of this store asks this process to index a session next.
+		registerSessionIndexingQueue(index, this);
 		if (options.backfill === true) this.backfilling = this.backfill();
 	}
 
@@ -432,6 +461,38 @@ export class HistoryIndexing {
 		}
 		if (this.stopped) return;
 		reportOnce(this.options, this.reported, action, error);
+	}
+
+	/**
+	 * Asks for session `sessionId` to be indexed next, if the index doesn't cover it through its last entry: this
+	 * process's catch-up takes it first, and a request in the store lets the process that holds the catch-up lease take
+	 * it first too. True when this process catches up older sessions, so the session is being indexed now; false when
+	 * only another process can. Never throws; never waits.
+	 */
+	prioritize(sessionId: string): boolean {
+		if (this.stopped) return false;
+		void this.queue(sessionId);
+		return this.options.backfill === true;
+	}
+
+	private noteOpened(sessionId: string): void {
+		if (this.stopped || this.opened.has(sessionId)) return;
+		this.opened.add(sessionId);
+		void this.queue(sessionId);
+	}
+
+	/** Queues session `sessionId` once while it is pending, if its index lags. Never rejects. */
+	private async queue(sessionId: string): Promise<void> {
+		if (this.wanted.has(sessionId)) return;
+		try {
+			const coverage = await this.index.coverage(sessionId, HISTORY_TEXT_FORMAT);
+			if (coverage === undefined || coverage.indexedSeq >= coverage.lastSeq || this.wanted.has(sessionId)) return;
+			this.wanted.add(sessionId);
+			this.wakeBackfill?.();
+			await this.index.requestIndexing?.(sessionId, INDEXING_REQUEST_TTL_MS);
+		} catch (error) {
+			this.report("ask to index a session next", error);
+		}
 	}
 
 	private noteWritten(sessionId: string): void {
@@ -501,16 +562,19 @@ export class HistoryIndexing {
 
 	/**
 	 * Waits until this process has not written for {@link BACKFILL_QUIET_MS}, or rejects when `signal` aborts. A wait
-	 * longer than {@link BACKFILL_PAUSED_AFTER_MS} is recorded in the store as a paused catch-up while it lasts.
+	 * longer than {@link BACKFILL_PAUSED_AFTER_MS} is recorded in the store as a paused catch-up while it lasts. Before
+	 * each second of waiting it asks `giveWay` whether to stop waiting, and resolves true when it stopped so.
 	 */
-	private async quiet(signal: AbortSignal): Promise<void> {
+	private async quiet(signal: AbortSignal, giveWay: () => Promise<boolean>): Promise<boolean> {
 		const started = performance.now();
 		let marked: number | undefined;
 		try {
 			for (;;) {
 				signal.throwIfAborted();
 				const since = performance.now() - this.lastWriteAt;
-				if (since >= BACKFILL_QUIET_MS) return;
+				if (since >= BACKFILL_QUIET_MS) return false;
+				// A session asked for next doesn't wait for this: the wait ends for it.
+				if (await giveWay()) return true;
 				const waited = performance.now() - started;
 				if (
 					waited >= BACKFILL_PAUSED_AFTER_MS &&
@@ -579,7 +643,7 @@ export class HistoryIndexing {
 				} finally {
 					await this.release();
 				}
-				await this.rest(BACKFILL_RECHECK_MS);
+				if (this.wanted.size === 0) await this.rest(BACKFILL_RECHECK_MS);
 			}
 		} catch (error) {
 			this.report("catch up older sessions", error);
@@ -620,7 +684,7 @@ export class HistoryIndexing {
 		);
 		const paced = async (entries: number, _elapsedMs: number, chars: number) => {
 			await pacer.spend(catchUpCost(entries, chars));
-			await this.quiet(signal);
+			return this.quiet(signal, askedFor);
 		};
 		const sessions = {
 			signal,
@@ -631,13 +695,105 @@ export class HistoryIndexing {
 				if (ended.outcome === "contended") renew();
 			},
 		};
+		// A session asked for next rests four times as long as each write took, and not at all while this process writes
+		// nothing. It doesn't wait for a second without saves: in a process that saves all the time, such as one running
+		// many subagents, it would wait forever.
+		const restAsked = async (_entries: number, elapsedMs: number) => {
+			await sleepFor(this.idle() ? 0 : elapsedMs * BACKFILL_REST_FACTOR, { ref: false, signal });
+		};
+		// Sessions asked for next whose last attempt in this pass ended without indexing them, because another writer
+		// kept moving their index or they failed: their requests stay for a later pass or another process.
+		const setAside = new Set<string>();
+		// Sessions asked for next, by this process or another: indexed before older sessions, until none is left.
+		const requested = async (): Promise<boolean> => {
+			// Each session once a turn, so a request that can't be withdrawn doesn't keep the turn going.
+			const tried = new Set<string>();
+			for (;;) {
+				// The version of each store request read, so serving it never withdraws a later one.
+				const asked = new Map<string, number | undefined>();
+				for (const sessionId of this.wanted) asked.set(sessionId, undefined);
+				try {
+					for (const request of (await this.index.indexingRequests?.(INDEXING_REQUESTS_PAGE)) ?? [])
+						asked.set(request.sessionId, request.version);
+				} catch (error) {
+					this.report("read the requests to index a session next", error);
+				}
+				const next = [...asked.keys()].filter((sessionId) => !tried.has(sessionId) && !setAside.has(sessionId));
+				if (next.length === 0) return false;
+				for (const sessionId of next) tried.add(sessionId);
+				const ended = await indexSessions(
+					this.store,
+					next.map((sessionId) => ({ sessionId, indexedSeq: 0, lastSeq: 0 })),
+					{
+						...sessions,
+						afterWrite: restAsked,
+						onSession: (result) => {
+							sessions.onSession(result);
+							if (result.outcome === "stopped") return;
+							this.wanted.delete(result.sessionId);
+							if (!SERVED_OUTCOMES.has(result.outcome)) {
+								setAside.add(result.sessionId);
+								return;
+							}
+							// Only a request this turn read: one this process made but hasn't seen in the store yet, or one
+							// another process made since, stays for the turn that reads it, which finds the session indexed.
+							const version = asked.get(result.sessionId);
+							if (version === undefined) return;
+							void this.index
+								.dropIndexingRequest?.(result.sessionId, version)
+								.catch((error: unknown) => this.report("withdraw a request to index a session next", error));
+						},
+					},
+				);
+				if (ended.stopped) return true;
+			}
+		};
+		// Between its writes, the catch-up of older sessions gives way to a session asked for next.
+		let polled = performance.now();
+		const askedFor = async (): Promise<boolean> => {
+			if ([...this.wanted].some((sessionId) => !setAside.has(sessionId))) return true;
+			if (this.index.indexingRequests === undefined || performance.now() - polled < INDEXING_REQUEST_POLL_MS)
+				return false;
+			polled = performance.now();
+			try {
+				return (await this.index.indexingRequests(INDEXING_REQUESTS_PAGE)).some(
+					(request) => !setAside.has(request.sessionId),
+				);
+			} catch (error) {
+				this.report("read the requests to index a session next", error);
+				return false;
+			}
+		};
 		try {
-			await this.quiet(signal);
+			// Sessions asked for next don't wait for a second without saves; older sessions do, and stop waiting for a
+			// session asked for meanwhile.
+			if (await requested()) return;
+			while (await this.quiet(signal, askedFor)) if (await requested()) return;
 			const backlog = await historyIndexBacklog(this.index, signal, async () => {
 				await pacer.spend(CATCH_UP_COST_PER_BACKLOG_PAGE);
-				await this.quiet(signal);
+				while (await this.quiet(signal, askedFor)) if (await requested()) signal.throwIfAborted();
 			});
-			await indexSessions(this.store, backlog, { ...sessions, afterWrite: paced });
+			let left = backlog.filter((item) => !setAside.has(item.sessionId));
+			while (left.length > 0) {
+				const giveWay = new AbortController();
+				const done = new Set<string>();
+				const ended = await indexSessions(this.store, left, {
+					...sessions,
+					signal: AbortSignal.any([signal, giveWay.signal]),
+					afterWrite: async (entries, elapsedMs, chars) => {
+						if ((await paced(entries, elapsedMs, chars)) || (await askedFor()))
+							giveWay.abort(new Error("A session was asked for next"));
+					},
+					onSession: (result) => {
+						sessions.onSession(result);
+						if (result.outcome !== "stopped") done.add(result.sessionId);
+					},
+				});
+				if (!ended.stopped || signal.aborted) return;
+				// The session it gave way in goes on later from what its index covers.
+				left = left.filter((item) => !done.has(item.sessionId) && !setAside.has(item.sessionId));
+				if (await requested()) return;
+			}
 		} catch (error) {
 			// A lost lease ends the pass; the next one starts with a new claim.
 			if (!lost.signal.aborted) throw error;

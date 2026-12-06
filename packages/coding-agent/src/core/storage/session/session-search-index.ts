@@ -15,6 +15,7 @@ import { schemaCatalogOf } from "../schema-catalog.js";
 import { queueSqliteSchemaSetup } from "../sqlite-open-batch.js";
 import { type RunSequence, sequenceRunner } from "../statement-sequence.js";
 import type {
+	SessionIndexingRequest,
 	SessionSearchBacklogItem,
 	SessionSearchBacklogPage,
 	SessionSearchBacklogQuery,
@@ -36,6 +37,9 @@ const setupOnce: Partial<Pick<typeof migrations, "ensureStorageSchemaOnce">> = m
 export { yieldTurn };
 
 export const SESSION_SEARCH_DOMAIN = "session-search";
+/** The lease table names a request to index a session next with this prefix and the session's id. */
+const INDEXING_REQUEST_PREFIX = "next:";
+const indexingRequestName = (sessionId: string): string => `${INDEXING_REQUEST_PREFIX}${sessionId}`;
 export const SESSION_SEARCH_TABLES = Object.freeze({
 	state: "search_state",
 	fts: "search_fts",
@@ -1166,6 +1170,72 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 		}
 	}
 
+	/**
+	 * Records a request to index session `sessionId` next, for `ttlMs` by the database's clock, as a row of the lease
+	 * table that every process sharing the store sees. A pending request for the session stays as it is, so it keeps
+	 * its place; one that ran out starts again.
+	 */
+	async requestIndexing(sessionId: string, ttlMs: number): Promise<void> {
+		if (this.database.readOnly === true) return;
+		const now = this.dialect.nowMs;
+		const request = () =>
+			this.database.run(
+				`INSERT INTO ${this.tables.lease} (name, holder, expires_at) VALUES (?, '', ${now} + ?)
+				ON CONFLICT (name) DO UPDATE SET expires_at = excluded.expires_at WHERE ${this.tables.lease}.expires_at <= ${now}`,
+				indexingRequestName(sessionId),
+				ttlMs,
+			);
+		try {
+			await request();
+		} catch {
+			// A store set up before the lease existed: create its table, where this role may.
+			await this.database.exec(leaseTableSql(this.dialect, this.tables));
+			await request();
+		}
+	}
+
+	/**
+	 * The pending requests to index a session next, the earliest first; it removes the ones that ran out. A request's
+	 * version is when it runs out, which a later request for the same session sets anew.
+	 */
+	async indexingRequests(limit: number): Promise<SessionIndexingRequest[]> {
+		const now = this.dialect.nowMs;
+		await this.database.run(
+			`DELETE FROM ${this.tables.lease} WHERE name LIKE '${INDEXING_REQUEST_PREFIX}%' AND expires_at <= ${now}`,
+		);
+		const rows = await this.database.all<SqliteRow & { name: string; expires_at: number | bigint }>(
+			`SELECT name, expires_at FROM ${this.tables.lease} WHERE name LIKE '${INDEXING_REQUEST_PREFIX}%' AND expires_at > ${now}
+			ORDER BY expires_at, name LIMIT ?`,
+			limit,
+		);
+		return rows.map((row) => ({
+			sessionId: row.name.slice(INDEXING_REQUEST_PREFIX.length),
+			version: Number(row.expires_at),
+		}));
+	}
+
+	async dropIndexingRequest(sessionId: string, version?: number): Promise<void> {
+		if (version === undefined)
+			await this.database.run(`DELETE FROM ${this.tables.lease} WHERE name = ?`, indexingRequestName(sessionId));
+		else
+			await this.database.run(
+				`DELETE FROM ${this.tables.lease} WHERE name = ? AND expires_at = ?`,
+				indexingRequestName(sessionId),
+				version,
+			);
+	}
+
+	/** Tells the watchers that session `sessionId` was opened from the store to resume, continue or fork it. */
+	noteOpened(sessionId: string): void {
+		for (const watcher of this.watchers) {
+			try {
+				watcher.opened?.(sessionId);
+			} catch {
+				// A watcher's failure is its own: the session opened.
+			}
+		}
+	}
+
 	/** Whether a holder has the backfill lease now: false, too, where no process has taken it yet. */
 	async backfillLeased(): Promise<boolean> {
 		try {
@@ -1647,4 +1717,64 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 		const wholeSeqs = parseWholeSeqs(state.whole_seqs).filter((seq) => seq >= fromSeq && seq <= through);
 		return mergeCandidateSeqs(engineSeqs, wholeSeqs, limit);
 	}
+}
+
+/** How much of a store's history the search index covers, and whether a process is catching up the rest now. */
+export interface SearchIndexCoverage extends SessionSearchIndexSummary {
+	readonly backgroundIndexing: "running" | "paused" | "idle";
+}
+
+/**
+ * How much of the history in `database`, with table prefix `prefix`, the search index for text format `format` covers,
+ * read without changing anything, as `atomic storage status` shows it. Undefined where no session was saved there yet.
+ */
+export async function readSearchIndexCoverage(
+	database: SqliteDatabase,
+	prefix: string | undefined,
+	format: number,
+): Promise<SearchIndexCoverage | undefined> {
+	const dialect = dialectOf(database);
+	const tables = renderStorageIdentifiers("sessions", SESSION_SEARCH_TABLES, prefix);
+	const { sessions } = renderStorageIdentifiers("sessions", { sessions: "sessions" }, prefix);
+	const exists = async (table: string) => {
+		const probe = dialect.tableExists(table);
+		return (await database.get(probe.sql, ...probe.params)) !== undefined;
+	};
+	if (!(await exists(sessions))) return undefined;
+	const indexed = await exists(tables.state);
+	const row = await database.get<
+		SqliteRow & {
+			sessions: number | bigint | string;
+			entries: number | bigint | string;
+			complete_sessions: number | bigint | string;
+			indexed_entries: number | bigint | string;
+		}
+	>(
+		indexed
+			? `SELECT count(*) AS sessions, coalesce(sum(s.last_seq), 0) AS entries,
+				coalesce(sum(CASE WHEN st.format = ? AND st.indexed_seq >= s.last_seq THEN 1 ELSE 0 END), 0) AS complete_sessions,
+				coalesce(sum(CASE WHEN st.format = ? THEN CASE WHEN st.indexed_seq < s.last_seq THEN st.indexed_seq ELSE s.last_seq END ELSE 0 END), 0) AS indexed_entries
+				FROM ${sessions} s LEFT JOIN ${tables.state} st ON st.session_id = s.id WHERE s.last_seq > 1`
+			: `SELECT count(*) AS sessions, coalesce(sum(last_seq), 0) AS entries, 0 AS complete_sessions, 0 AS indexed_entries
+				FROM ${sessions} WHERE last_seq > 1`,
+		...(indexed ? [format, format] : []),
+	);
+	const lease = (await exists(tables.lease))
+		? await database.get<SqliteRow & { holder: string }>(
+				`SELECT holder FROM ${tables.lease} WHERE name = 'backfill' AND expires_at > ${dialect.nowMs}`,
+			)
+		: undefined;
+	const paused =
+		lease !== undefined &&
+		(await database.get(
+			`SELECT holder FROM ${tables.lease} WHERE name = 'backfill:paused' AND holder = ? AND expires_at > ${dialect.nowMs}`,
+			lease.holder,
+		)) !== undefined;
+	return {
+		sessions: Number(row?.sessions ?? 0),
+		entries: Number(row?.entries ?? 0),
+		completeSessions: Number(row?.complete_sessions ?? 0),
+		indexedEntries: Number(row?.indexed_entries ?? 0),
+		backgroundIndexing: lease === undefined ? "idle" : paused ? "paused" : "running",
+	};
 }

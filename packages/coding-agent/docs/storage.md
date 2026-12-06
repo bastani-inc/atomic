@@ -88,6 +88,7 @@ Run `atomic storage status` in your project directory (or `atomic storage status
 - the active store and where it came from (environment variable, project settings, global settings, or default);
 - any overridden or ignored selection (such as project settings in an untrusted project);
 - whether the adapter loads (15-second load timeout) and whether the database answers `SELECT 1` (separate 15-second probe timeout), plus the server version on PostgreSQL or library version on SQLite;
+- for sessions on SQLite or PostgreSQL, how much of your history the [history search index](/sessions#history-search-index) covers, and whether a session is catching up the rest now;
 - the local Intercom broker state, active session count, multi-node routing status, and peer brokers sharing the database.
 
 `atomic storage status` is read-only: it never creates files, directories, or tables, and opens local SQLite files read-only. It exits `1` when settings are unreadable, a selection is invalid, an adapter fails to load, or a database does not answer. Interactive sessions also warn at startup if the shared `storage` adapter fails to load.
