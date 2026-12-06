@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -43,9 +43,20 @@ async function s3Answering(status: number, code?: string): Promise<string> {
 	return `http://127.0.0.1:${address.port}`;
 }
 
-function machine(endpoint: string, env: Record<string, string>) {
+/** A machine whose snapshots go to `endpoint`; with `hostCredential`, signed with a host session credential file. */
+function machine(endpoint: string, env: Record<string, string>, hostCredential = false) {
 	const root = mkdtempSync(join(tmpdir(), "snap-restore-refusals-"));
 	closers.push(async () => rmSync(root, { recursive: true, force: true }));
+	const credentialFile = join(root, "credential.json");
+	writeFileSync(
+		credentialFile,
+		JSON.stringify({
+			type: "aws-session",
+			accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+			secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+			expiresAt: "2099-01-01T00:00:00Z",
+		}),
+	);
 	const mountController: SnapshotMountController = {
 		async createImage() {},
 		async mount({ mountPoint }) {
@@ -69,6 +80,7 @@ function machine(endpoint: string, env: Record<string, string>) {
 			baseCacheDir: join(root, "bases"),
 			imageDir: join(root, "images"),
 			mountController,
+			...(hostCredential ? { credentialFile } : {}),
 		},
 	};
 }
@@ -77,13 +89,14 @@ const credentials = { AWS_ACCESS_KEY_ID: "testkey", AWS_SECRET_ACCESS_KEY: "test
 
 describe("an explicit restore whose storage refuses it", () => {
 	test("reports each refusal as the error it is, never as a restore that went on conversation-only", async () => {
-		const cases: [string, () => Promise<string>, Record<string, string>][] = [
+		const cases: [string, () => Promise<string>, Record<string, string>, hostCredential?: boolean][] = [
 			["access-denied", () => s3Answering(403, "AccessDenied"), credentials],
 			["credentials-invalid", () => s3Answering(403, "InvalidAccessKeyId"), credentials],
 			["storage-not-found", () => s3Answering(404, "NoSuchBucket"), credentials],
 			["request-rejected", () => s3Answering(400, "InvalidRequest"), credentials],
 			["throttled", () => s3Answering(503, "SlowDown"), credentials],
 			["credentials-missing", () => s3Answering(200), {}],
+			["credentials-expired", () => s3Answering(401), {}, true],
 			[
 				"unreachable",
 				async () => {
@@ -94,8 +107,8 @@ describe("an explicit restore whose storage refuses it", () => {
 				credentials,
 			],
 		];
-		for (const [code, endpoint, env] of cases) {
-			const outcome = await restoreSnapshot({ ...machine(await endpoint(), env), chain: "c1" }).then(
+		for (const [code, endpoint, env, hostCredential] of cases) {
+			const outcome = await restoreSnapshot({ ...machine(await endpoint(), env, hostCredential), chain: "c1" }).then(
 				(report) => report,
 				(error: unknown) => error,
 			);

@@ -196,6 +196,17 @@ describe("a restore installs the new image only where nothing else is at its pat
 		);
 	});
 
+	test("a mount the system refuses for lack of privileges is reported as that refusal, not a conversation-only restore", async () => {
+		const env = await behindHead();
+		const message = "Mounting a disk image needs administrator rights on this machine.";
+		env.common.snapshots.mountController.mount = async () => {
+			throw new SnapshotError({ code: "privileges", message, retryable: false });
+		};
+		const error = await refusal(restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }));
+		assert.equal(error.code, "privileges");
+		assert.equal(error.message, message);
+	});
+
 	test("forced, it replaces the existing image there", async () => {
 		const env = await behindHead();
 		io.linkInto = { matches: (path) => path === env.imageB, code: "ENOTSUP" };
