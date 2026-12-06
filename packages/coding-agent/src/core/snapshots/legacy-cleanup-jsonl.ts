@@ -9,24 +9,39 @@ export interface LegacyJsonlSweepResult {
 	readonly skippedReason?: "lock-unavailable" | "within-quiet-window" | "no-legacy-entries";
 }
 
+/**
+ * What any write to a session file changes, as this machine's file system reports it: its identity, size and
+ * modification time. The time is the writer's and only tells that the file may have changed, never how long ago.
+ * `undefined` when the file is gone.
+ */
+export async function jsonlFileToken(sessionFilePath: string): Promise<string | undefined> {
+	const st = await stat(sessionFilePath, { bigint: true }).catch(() => undefined);
+	return st === undefined ? undefined : `${st.ino}:${st.size}:${st.mtimeNs}`;
+}
+
+/** Whether a session file may hold an old snapshot entry: the bytes the sweep looks for are in it. */
+export async function jsonlMayHoldLegacyEntries(sessionFilePath: string): Promise<boolean> {
+	const content = await readFile(sessionFilePath).catch(() => undefined);
+	return content !== undefined && content.indexOf(Buffer.from(`"${LEGACY_SNAPSHOT_ENTRY_TYPE}"`, "utf8")) !== -1;
+}
+
+/**
+ * Replaces the old snapshot entries of a session file with tombstones. With `unchangedSince`, the file's token from an
+ * earlier look (see {@link jsonlFileToken}), a file that changed since is left as it is.
+ */
 export async function sweepLegacySessionInJsonl(
 	sessionFilePath: string,
 	options: {
 		readonly withExclusiveAdvisoryLock: <T>(
 			fn: () => Promise<T>,
 		) => Promise<{ readonly acquired: boolean; readonly value?: T }>;
-		readonly quietWindowMs?: number;
-		readonly nowMs?: number;
+		readonly unchangedSince?: string;
 		readonly indexFilePath?: string;
 	},
 ): Promise<LegacyJsonlSweepResult> {
 	const locked = await options.withExclusiveAdvisoryLock(async (): Promise<LegacyJsonlSweepResult> => {
-		if (options.quietWindowMs !== undefined && options.quietWindowMs > 0) {
-			const st = await stat(sessionFilePath);
-			const nowMs = options.nowMs ?? Date.now();
-			if (nowMs - st.mtimeMs < options.quietWindowMs) {
-				return { rewritten: false, tombstonedEntries: 0, skippedReason: "within-quiet-window" };
-			}
+		if (options.unchangedSince !== undefined && (await jsonlFileToken(sessionFilePath)) !== options.unchangedSince) {
+			return { rewritten: false, tombstonedEntries: 0, skippedReason: "within-quiet-window" };
 		}
 
 		// Lines are kept as the bytes they are: only old entries are replaced, so bytes that are not valid UTF-8, such
@@ -102,27 +117,64 @@ export async function sweepLegacySessionInJsonl(
  * The file in a JSONL session directory where the background cleanup records that every session file whose status last
  * changed (`ctime`) before `cleanBeforeMs` holds no old snapshot entry, so later passes read only files changed since.
  * A file's status time moves on every write, rename and timestamp change, so a file copied in with an old modification
- * time is still read.
+ * time is still read. It also keeps the cleanup's first look at each file with old entries (`looks`).
  */
 export const LEGACY_JSONL_SWEEP_MARKER = ".legacy-snapshot-sweep.json";
 
-export async function readLegacyJsonlSweepMarker(directory: string): Promise<number> {
+/**
+ * The background cleanup's mark of a session file as it found it: the file's token then (see {@link jsonlFileToken}) and
+ * the machine's time. Every process shares it, and only a change of the file replaces it. A file is rewritten only once
+ * a look at least the quiet window after the mark finds the same token, and two looks of one process at least the look
+ * interval apart on its monotonic clock found it too.
+ */
+export interface LegacyJsonlLook {
+	readonly token: string;
+	readonly atMs: number;
+}
+
+export interface LegacyJsonlSweepMarker {
+	readonly cleanBeforeMs: number;
+	/** First looks, by the file's path relative to the session directory. */
+	readonly looks: Readonly<Record<string, LegacyJsonlLook>>;
+}
+
+function isLook(value: unknown): value is LegacyJsonlLook {
+	const look = value as Partial<LegacyJsonlLook> | null;
+	return (
+		typeof look === "object" &&
+		look !== null &&
+		typeof look.token === "string" &&
+		typeof look.atMs === "number" &&
+		Number.isFinite(look.atMs)
+	);
+}
+
+export async function readLegacyJsonlSweepMarker(directory: string): Promise<LegacyJsonlSweepMarker> {
 	try {
 		const parsed = JSON.parse(await readFile(join(directory, LEGACY_JSONL_SWEEP_MARKER), "utf8")) as {
 			cleanBeforeMs?: unknown;
+			looks?: unknown;
 		};
-		return typeof parsed.cleanBeforeMs === "number" && Number.isFinite(parsed.cleanBeforeMs)
-			? parsed.cleanBeforeMs
-			: 0;
+		const looks =
+			typeof parsed.looks === "object" && parsed.looks !== null
+				? Object.fromEntries(Object.entries(parsed.looks).filter(([, look]) => isLook(look)))
+				: {};
+		return {
+			cleanBeforeMs:
+				typeof parsed.cleanBeforeMs === "number" && Number.isFinite(parsed.cleanBeforeMs)
+					? parsed.cleanBeforeMs
+					: 0,
+			looks,
+		};
 	} catch {
-		return 0;
+		return { cleanBeforeMs: 0, looks: {} };
 	}
 }
 
-export async function writeLegacyJsonlSweepMarker(directory: string, cleanBeforeMs: number): Promise<void> {
+export async function writeLegacyJsonlSweepMarker(directory: string, marker: LegacyJsonlSweepMarker): Promise<void> {
 	const tmp = join(directory, `${LEGACY_JSONL_SWEEP_MARKER}.${process.pid}-${randomUUID()}.tmp`);
 	try {
-		await writeFile(tmp, JSON.stringify({ cleanBeforeMs }), { mode: 0o600 });
+		await writeFile(tmp, JSON.stringify(marker), { mode: 0o600 });
 		await rename(tmp, join(directory, LEGACY_JSONL_SWEEP_MARKER));
 	} catch {
 		await unlink(tmp).catch(() => {});

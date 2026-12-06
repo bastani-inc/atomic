@@ -10,9 +10,10 @@ export const LEGACY_SNAPSHOT_TOMBSTONE_TYPE = "atomic.snapshot.removed";
 export const LEGACY_SNAPSHOT_ENTRY_TYPE = "worktree_snapshot";
 
 /**
- * Mixed-version quiet window: the background sweep replaces a session's old entries only after two of its looks, at
- * least this long apart on the database clock, found the session unchanged. JSONL stores compare a session file's
- * modification time with this machine's clock.
+ * Mixed-version quiet window: the background sweep replaces a session's old entries only once a look at least this long
+ * after the session's mark finds it unchanged: on PostgreSQL on the server's clock; on SQLite and in JSONL stores on the
+ * machine's clock, with two looks of one process at least {@link LEGACY_SWEEP_LOOK_INTERVAL_MS} apart on its monotonic
+ * clock also finding it unchanged.
  */
 export const LEGACY_SWEEP_QUIET_WINDOW_MS = 24 * 60 * 60 * 1000;
 
