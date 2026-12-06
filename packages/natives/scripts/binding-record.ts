@@ -69,13 +69,20 @@ export function readRepoRustflags(target: string, root = repoRoot): string[] {
 /**
  * `env` for a cargo build with exactly `flags`. RUSTFLAGS takes precedence over every cargo configuration file, the
  * user's own and any above the checkout, so it is set even when `flags` is empty; CARGO_ENCODED_RUSTFLAGS, which would
- * take precedence over RUSTFLAGS, is left out.
+ * take precedence over RUSTFLAGS, is left out. On Windows, where a variable's name matches in any case, both go in every
+ * spelling (such as `Cargo_Encoded_Rustflags`) before RUSTFLAGS is set.
  */
-export function pinnedRustEnv(env: NodeJS.ProcessEnv, flags: readonly string[]): NodeJS.ProcessEnv {
+export function pinnedRustEnv(
+	env: NodeJS.ProcessEnv,
+	flags: readonly string[],
+	platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
 	const spaced = flags.find((flag) => /\s/u.test(flag));
 	if (spaced !== undefined) throw new Error(`the Rust flag "${spaced}" holds a space, which RUSTFLAGS cannot carry`);
-	const { CARGO_ENCODED_RUSTFLAGS: _encoded, ...rest } = env;
-	return { ...rest, RUSTFLAGS: flags.join(" ") };
+	const flagVariables = new Set(["CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS"]);
+	const isFlagVariable = (name: string) => flagVariables.has(platform === "win32" ? name.toUpperCase() : name);
+	const kept = Object.entries(env).filter(([name]) => !isFlagVariable(name));
+	return { ...Object.fromEntries(kept), RUSTFLAGS: flags.join(" ") };
 }
 
 /** Directories under the sources that hold no source: build output, dependencies and Git's own files. */
@@ -119,6 +126,29 @@ export function writeBindingRecord(file: string, target: string, rustflags: read
 	writeFileSync(`${file}.build.json`, `${JSON.stringify(record, null, "\t")}\n`);
 }
 
+/** The record in `recordFile`, or `undefined` when it is not a whole record. */
+function readRecord(recordFile: string): BindingRecord | undefined {
+	let record: Partial<BindingRecord>;
+	try {
+		record = JSON.parse(readFileSync(recordFile, "utf8"));
+	} catch {
+		return undefined;
+	}
+	const text = (value: unknown) => typeof value === "string";
+	if (
+		record === null ||
+		typeof record !== "object" ||
+		!text(record.binding) ||
+		!text(record.sha256) ||
+		!text(record.target) ||
+		!text(record.sources) ||
+		!Array.isArray(record.rustflags) ||
+		!record.rustflags.every(text)
+	)
+		return undefined;
+	return record as BindingRecord;
+}
+
 /**
  * Why `file`'s record does not show it was built from the sources in `root` with the repository's Rust flags for its
  * target; empty when it does.
@@ -128,9 +158,14 @@ export function bindingProblems(file: string, root = repoRoot): string[] {
 	const recordFile = `${file}.build.json`;
 	if (!existsSync(recordFile))
 		return [`${name} has no build record (${name}.build.json beside it), so nothing shows how it was built`];
-	const record = JSON.parse(readFileSync(recordFile, "utf8")) as BindingRecord;
+	const record = readRecord(recordFile);
+	if (record === undefined)
+		return [`the build record beside ${name} (${name}.build.json) cannot be read, as after a build that stopped while writing it`];
 	const problems: string[] = [];
-	if (record.binding !== name || bindingName(record.target) !== name)
+	const targetBinding = /^(?:x86_64|aarch64)-\w+-(?:darwin|windows|linux)/u.test(record.target)
+		? bindingName(record.target)
+		: undefined;
+	if (record.binding !== name || targetBinding !== name)
 		problems.push(`the record beside ${name} is for ${record.binding}, built for ${record.target}`);
 	if (record.sha256 !== sha256(file)) problems.push(`${name} has other bytes than the build its record describes`);
 	const flags = readRepoRustflags(record.target, root);

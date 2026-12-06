@@ -63,3 +63,17 @@ test("cargo builds with the native build's Rust flags, not the builder's own car
 	// No flags for the target, as on Linux: still none of the builder's.
 	assert.equal(builtWith(pinnedRustEnv(everything, [])), "none");
 });
+
+test("on Windows, the Rust flag variables go in every spelling before RUSTFLAGS is set", () => {
+	// Windows matches a variable's name in any case and keeps the spelling it was set with.
+	const env = { Path: "C:\\bin", Cargo_Encoded_Rustflags: "-Ctarget-cpu=native", rustflags: "-C target-cpu=native" };
+	assert.deepEqual(pinnedRustEnv(env, ["-C", "target-feature=+crt-static"], "win32"), {
+		Path: "C:\\bin",
+		RUSTFLAGS: "-C target-feature=+crt-static",
+	});
+	// Elsewhere names are case-sensitive: cargo reads only the exact ones.
+	assert.deepEqual(pinnedRustEnv({ ...env, CARGO_ENCODED_RUSTFLAGS: "-Ctarget-cpu=native" }, [], "linux"), {
+		...env,
+		RUSTFLAGS: "",
+	});
+});

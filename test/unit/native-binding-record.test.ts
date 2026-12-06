@@ -85,6 +85,24 @@ test("a binding without a record, with other bytes than its record describes, or
 	assert.match(check(misnamed).stderr, /the record beside atomic_natives\.linux-x64-gnu\.node is for/u);
 });
 
+test("a record a stopped build left half written, or not a record at all, is refused with the fix", () => {
+	for (const content of ['{"binding": "atomic_natives.linux-x64-gnu.node", "sha2', "{}", "null"]) {
+		const file = built("atomic_natives.linux-x64-gnu.node", "x86_64-unknown-linux-gnu", []);
+		writeFileSync(`${file}.build.json`, content);
+		const { code, stderr } = check(file);
+		assert.equal(code, 1, content);
+		assert.match(stderr, /the build record beside atomic_natives\.linux-x64-gnu\.node .* cannot be read/u);
+		assert.ok(stderr.includes(FIX), stderr);
+	}
+	const unknown = built("atomic_natives.linux-x64-gnu.node", "x86_64-unknown-linux-gnu", []);
+	const record = JSON.parse(readFileSync(`${unknown}.build.json`, "utf8"));
+	writeFileSync(`${unknown}.build.json`, JSON.stringify({ ...record, target: "riscv64gc-unknown-linux-gnu" }));
+	assert.match(
+		check(unknown).stderr,
+		/is for atomic_natives\.linux-x64-gnu\.node, built for riscv64gc-unknown-linux-gnu/u,
+	);
+});
+
 test("a checkout with CRLF line ends, as Git writes on Windows, gives the sources the digest of the same LF sources", () => {
 	const directory = mkdtempSync(join(tmpdir(), "atomic-native-sources-"));
 	directories.push(directory);
