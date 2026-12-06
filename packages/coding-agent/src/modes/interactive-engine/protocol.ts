@@ -465,6 +465,8 @@ export type InteractiveEngineCommand =
 			isPartial: boolean;
 			expanded: boolean;
 			showImages: boolean;
+			/** The host holds this call's images back while the calls it may be grouped with are still running. */
+			imagesHeld?: true;
 			imageWidthCells: number;
 			outputPad?: number;
 			groupRole?: ToolGroupRole;
@@ -1255,6 +1257,7 @@ export function parseInteractiveEngineCommand(line: string): InteractiveEngineCo
 			isPartial: value.isPartial,
 			expanded: value.expanded,
 			showImages: value.showImages,
+			...(value.imagesHeld === true ? { imagesHeld: true } : {}),
 			imageWidthCells: value.imageWidthCells,
 			outputPad: typeof value.outputPad === "number" ? value.outputPad : undefined,
 			executionStartedAt:

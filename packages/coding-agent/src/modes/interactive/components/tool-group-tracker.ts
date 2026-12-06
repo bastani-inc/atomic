@@ -4,9 +4,10 @@ import type { ToolGroupFamily, ToolGroupRole } from "./tool-block.ts";
 export type ToolGroupMemberState = "pending" | "done" | "failed" | "background";
 /**
  * Takes a call's place in its group. A call folded into a group (`hidden`) also gets what stands for the group's first
- * call, as it was appended or bound, so that it can tell whether that call still stands for it.
+ * call, as it was appended or bound, so that it can tell whether that call still stands for it. `provisional` is true
+ * for a finished call drawn on its own that a call still running may yet fold into a group.
  */
-export type ToolGroupRoleSink = (role: ToolGroupRole, head?: object) => void;
+export type ToolGroupRoleSink = (role: ToolGroupRole, head: object | undefined, provisional: boolean) => void;
 
 /** The first call of the group a folded call is in, as the folded call's drawing needs it. */
 export interface ToolGroupHead {
@@ -33,6 +34,9 @@ interface ToolGroupMember {
 	role: ToolGroupRole;
 	/** The group's first call, for a call folded into it. */
 	head: ToolGroupMember | undefined;
+	provisional: boolean;
+	/** The role, head or provisional flag changed since the sink last got them. */
+	unsent: boolean;
 	apply: ToolGroupRoleSink;
 	/** What stands for the call where it is drawn: its row or its entry. */
 	handle: object | undefined;
@@ -40,6 +44,10 @@ interface ToolGroupMember {
 
 const STANDALONE: ToolGroupRole = { kind: "standalone" };
 const HIDDEN: ToolGroupRole = { kind: "hidden" };
+
+function isJoinable(state: ToolGroupMemberState): boolean {
+	return state === "done" || state === "pending";
+}
 
 export function toolGroupFamily(toolName: string, groupBash: boolean): ToolGroupFamily | undefined {
 	switch (toolName) {
@@ -138,6 +146,8 @@ export class ToolGroupTracker {
 			state,
 			role: STANDALONE,
 			head: undefined,
+			provisional: false,
+			unsent: false,
 			apply,
 			handle,
 		};
@@ -161,7 +171,7 @@ export class ToolGroupTracker {
 		if (member === undefined) return;
 		member.apply = apply;
 		this.rehandle(member, handle);
-		apply(member.role, member.head?.handle);
+		apply(member.role, member.head?.handle, member.provisional);
 	}
 
 	/** What now stands for `member`; the calls folded into its group get it too. */
@@ -169,7 +179,7 @@ export class ToolGroupTracker {
 		if (handle === undefined || member.handle === handle) return;
 		member.handle = handle;
 		if (member.role.kind !== "head") return;
-		for (const folded of this.run) if (folded.head === member) folded.apply(folded.role, handle);
+		for (const folded of this.run) if (folded.head === member) folded.apply(folded.role, handle, folded.provisional);
 	}
 
 	break(): void {
@@ -208,6 +218,42 @@ export class ToolGroupTracker {
 			if (member !== undefined) this.assign(member, STANDALONE);
 			start = index + 1;
 		}
+		this.markProvisional();
+		for (const member of this.run) {
+			if (!member.unsent) continue;
+			member.unsent = false;
+			member.apply(member.role, member.head?.handle, member.provisional);
+		}
+	}
+
+	/**
+	 * A finished call drawn on its own is provisional while a call it could still be grouped with is running: one next
+	 * to it, or next to it through other finished or running calls of a family that groups, with no barrier between.
+	 */
+	private markProvisional(): void {
+		let start = 0;
+		for (let index = 0; index <= this.run.length; index += 1) {
+			const member = this.run[index];
+			const joinable = member !== undefined && member.family !== undefined && isJoinable(member.state);
+			if (joinable && !(member.barrierBefore && index > start)) continue;
+			const window = this.run.slice(start, index);
+			const running = window.some((candidate) => candidate.state === "pending");
+			for (const candidate of window)
+				this.setProvisional(
+					candidate,
+					running && candidate.state === "done" && candidate.role.kind === "standalone",
+				);
+			if (!joinable) {
+				if (member !== undefined) this.setProvisional(member, false);
+				start = index + 1;
+			} else start = index;
+		}
+	}
+
+	private setProvisional(member: ToolGroupMember, provisional: boolean): void {
+		if (member.provisional === provisional) return;
+		member.provisional = provisional;
+		member.unsent = true;
 	}
 
 	private assignSegment(start: number, end: number): void {
@@ -236,6 +282,6 @@ export class ToolGroupTracker {
 		if (sameToolGroupRole(member.role, role) && member.head === head) return;
 		member.role = role;
 		member.head = head;
-		member.apply(role, head?.handle);
+		member.unsent = true;
 	}
 }

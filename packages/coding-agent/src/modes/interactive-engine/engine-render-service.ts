@@ -17,6 +17,7 @@ import type { KeptTaskAction } from "../interactive/components/kept-task.ts";
 import { disposeRenderer, runRendererCleanup } from "../interactive/components/renderer-disposal.js";
 import { ToolBlock } from "../interactive/components/tool-block.ts";
 import { ToolExecutionComponent } from "../interactive/components/tool-execution.ts";
+import { imageHoldOf } from "../interactive/components/tool-image-hold.ts";
 import { RETAINED_TOOL_RENDERERS, retainedToolRenderer } from "../interactive/components/tool-renderer-scope.js";
 import { sameRows, withBlockRenderTime } from "../interactive/components/transcript-block-clicks.ts";
 import { BackgroundRenderLane, BackgroundRenderTui } from "./background-render-lane.ts";
@@ -523,6 +524,7 @@ export class EngineRenderService {
 			record.component.setOutputPad(command.outputPad ?? 1);
 		}
 		const tool = record.component;
+		imageHoldOf(tool)?.give(command.imagesHeld === true);
 		if (command.executionStarted) tool.markExecutionStarted(command.executionStartedAt);
 		if (command.argsComplete) tool.setArgsComplete();
 		tool.setExpanded(command.expanded);
