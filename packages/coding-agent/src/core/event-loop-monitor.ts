@@ -163,7 +163,9 @@ interface StackSampler {
 
 class ProfileSampler implements StackSampler {
 	readonly source = "profiler";
+	/** When the current profile was asked to start, by the epoch clock: just before, and once the request returned. */
 	private profileStartedEpochUs = 0;
+	private profileStartReturnedEpochUs = 0;
 	private observedUs: number;
 	private queue: Promise<void> = Promise.resolve();
 	private collectionScheduled = false;
@@ -210,9 +212,17 @@ class ProfileSampler implements StackSampler {
 			// Requests arriving after this stop may need samples from the newly started profile.
 			const batch = this.requests.splice(0);
 			const profileStartedEpochUs = this.profileStartedEpochUs;
+			const profileStartReturnedEpochUs = this.profileStartReturnedEpochUs;
 			const profile = await this.stop();
 			if (profile !== undefined) {
-				const epochOffsetUs = isBunRuntime ? 0 : profileStartedEpochUs - profile.startTime;
+				const epochOffsetUs = isBunRuntime
+					? 0
+					: profileEpochOffsetUs(
+							profile.startTime,
+							profileStartedEpochUs,
+							profileStartReturnedEpochUs,
+							hrtimeEpochOffsetUs(),
+						);
 				this.completed.push({ profile, epochOffsetUs });
 			}
 			for (const request of batch) {
@@ -240,6 +250,7 @@ class ProfileSampler implements StackSampler {
 	private restart(): void {
 		this.profileStartedEpochUs = epochUs();
 		this.session.post("Profiler.start");
+		this.profileStartReturnedEpochUs = epochUs();
 	}
 
 	private stop(): Promise<Profiler.Profile | undefined> {
@@ -288,6 +299,36 @@ function createSampler(nowUs: number): StackSampler {
 }
 
 const epochUs = () => Math.round((performance.timeOrigin + performance.now()) * 1000);
+
+/** The epoch clock less the monotonic clock process.hrtime reads, in µs, read together. */
+const hrtimeEpochOffsetUs = () => epochUs() - Number(process.hrtime.bigint() / 1000n);
+
+/** How far the two clocks may disagree, in µs, and still be taken for the same clock. */
+const CLOCK_AGREEMENT_US = 1_000;
+
+/**
+ * How far a Node CPU profile's timestamps are behind the epoch clock. V8 stamps a profile with a monotonic clock that on
+ * Linux and Windows is the one process.hrtime reads: mapped through `hrtimeOffsetUs`, the profile's start then falls
+ * between the epoch read just before `Profiler.start` and the one once it returned, and that mapping is exact, however
+ * late in that span V8 read its clock. A main thread delayed there on a busy machine would otherwise move every sample
+ * later by the delay, and a stall's report would take in samples of what ran after it. On macOS the two clocks drift
+ * apart by the time the machine slept (#6583), so the start falls outside that span, and the profile is aligned to the
+ * epoch read just before `Profiler.start`.
+ */
+export function profileEpochOffsetUs(
+	startTimeUs: number,
+	startRequestedEpochUs: number,
+	startReturnedEpochUs: number,
+	hrtimeOffsetUs: number,
+): number {
+	const startedEpochUs = startTimeUs + hrtimeOffsetUs;
+	if (
+		startedEpochUs >= startRequestedEpochUs - CLOCK_AGREEMENT_US &&
+		startedEpochUs <= startReturnedEpochUs + CLOCK_AGREEMENT_US
+	)
+		return hrtimeOffsetUs;
+	return startRequestedEpochUs - startTimeUs;
+}
 
 const PHASES: readonly EventLoopPhase[] = ["startup", "session", "shutdown"];
 
