@@ -77,6 +77,7 @@ import {
 	resolveMountController,
 	supportsTurnEndSnapshots,
 	withQuiescedImage,
+	worktreeNotMountedMessage,
 } from "./image-platform.js";
 import {
 	assertConfinedImagePath,
@@ -3055,6 +3056,32 @@ export async function snapshotStatusInternal(
 		}
 	}
 
+	// A worktree set up here whose image is there but isn't mounted at its folder, as after a save that was stopped while
+	// the image was detached. Only a controller that can tell is asked.
+	let notMounted: SnapshotStatusReport["notMounted"];
+	if (localMarker !== undefined) {
+		const marker = localMarker;
+		const controller = resolveMountController({
+			mountController: options.snapshots?.mountController,
+			mountHelper: config.mountHelper,
+		});
+		const imageThere = await lstat(marker.imagePath).then(
+			(image) => image.isFile(),
+			() => false,
+		);
+		if (
+			imageThere &&
+			typeof controller.isMounted === "function" &&
+			!(await controller.isMounted(cwd, marker.imagePath).catch(() => true))
+		) {
+			notMounted = {
+				imagePath: marker.imagePath,
+				chain: marker.chain,
+				message: worktreeNotMountedMessage({ mountPoint: cwd, imagePath: marker.imagePath, chain: marker.chain }),
+			};
+		}
+	}
+
 	// Collect any removed pre-0.11 `resume.setupCommand` keys alongside removed `snapshots.*` keys (G1).
 	const removedSettings: SnapshotRemovedSettingNotice[] = [...config.removedSettings];
 	const allowedSources = parseAllowedSettingsSources(env);
@@ -3164,6 +3191,7 @@ export async function snapshotStatusInternal(
 		...(last ? { last } : {}),
 		...(configError ? { configError } : {}),
 		...(imageInOtherFolder ? { imageInOtherFolder } : {}),
+		...(notMounted ? { notMounted } : {}),
 	};
 }
 

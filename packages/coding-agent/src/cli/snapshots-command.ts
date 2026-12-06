@@ -220,6 +220,7 @@ const STATUS_JSON_KEYS = [
 	"credential",
 	"last",
 	"imageInOtherFolder",
+	"notMounted",
 ] as const satisfies readonly (keyof SnapshotStatusReport)[];
 
 /** The `Mount check:` line of `status --check` and `on`. */
@@ -753,6 +754,9 @@ async function runSnapshotsSubcommand(
 				out(`Chain: ${shown.chain} (this worktree's saved chain; restore elsewhere with --chain ${shown.chain})`);
 			} else if (isWorktree) {
 				out("Chain: none yet (made on the first save, or pass --chain <chain-id> / ATOMIC_SNAPSHOTS_CHAIN)");
+			}
+			if (shown.notMounted !== undefined) {
+				out(`This folder: ${shown.notMounted.message}`);
 			}
 			if (!isWorktree && shown.imageInOtherFolder !== undefined) {
 				out(`This folder: ${shown.imageInOtherFolder.message}`);
@@ -1946,9 +1950,25 @@ async function runSnapshotsSubcommand(
 				}
 				return 0;
 			}
-			case "current":
-				out(`current ${report.snapshotId} (generation ${report.generation}, base ${report.baseId})`);
+			case "current": {
+				if (report.mountedAgain === undefined) {
+					out(`current ${report.snapshotId} (generation ${report.generation}, base ${report.baseId})`);
+					return 0;
+				}
+				const folder = resolve(intoDir ?? context.cwd);
+				out(
+					report.mountedAgain.unsavedChanges
+						? `Mounted ${folder} again; its unsaved changes are kept (changes since generation ${report.generation} of chain ${report.chain}, base ${report.baseId}).`
+						: `Mounted ${folder} again (generation ${report.generation} of chain ${report.chain}, base ${report.baseId}, as saved).`,
+				);
+				const covered = mountCoversShell(folder);
+				if (covered !== undefined) {
+					out(
+						`Run \`${changeFolderCommand(covered)}\` before you edit: your shell is still in the folder the mounted image now covers.`,
+					);
+				}
 				return 0;
+			}
 			case "none":
 				out(`no snapshots found${report.chain ? ` for chain ${report.chain}` : ""}`);
 				return 0;

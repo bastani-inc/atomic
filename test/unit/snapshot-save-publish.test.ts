@@ -6,6 +6,7 @@ import {
 	mkdirSync,
 	readdirSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	statSync,
 	symlinkSync,
@@ -450,6 +451,47 @@ describe("init of a worktree another operation is changing", () => {
 		const restored = await restoring;
 		assert.equal(restored.status, "restored");
 		assert.equal((await markerOf(env.sandbox, mountB))?.chain, CHAIN);
+	});
+});
+
+describe("a worktree whose save was killed while it had the image detached", () => {
+	test("status says it isn't mounted, and the restore it prints mounts it again with its unsaved changes", async () => {
+		const env = await savedChain();
+		// The stand-in mount shows the image's files in the folder while it is mounted and keeps them aside while not.
+		const held = join(env.sandbox.root, "image-files");
+		mkdirSync(held);
+		const mount = env.mock.controller.mount.bind(env.mock.controller);
+		env.mock.controller.mount = async (context) => {
+			await mount(context);
+			for (const name of readdirSync(held)) renameSync(join(held, name), join(context.mountPoint, name));
+		};
+		writeFileSync(join(env.mountA, "unsaved.txt"), "not saved yet");
+		writeImageBlock(env.imageA, BLOCK * 7, 0x77);
+		// The save detached the image and was killed before it mounted it again: the folder is empty and unmounted.
+		for (const name of readdirSync(env.mountA)) renameSync(join(env.mountA, name), join(held, name));
+		env.mock.mounted.delete(env.mountA);
+		const command = `atomic snapshots restore --chain ${CHAIN} --into ${env.mountA}`;
+
+		const status = await snapshotStatus({ cwd: env.mountA, ...env.common });
+		assert.equal(
+			status.notMounted?.message,
+			`The worktree at "${env.mountA}" isn't mounted: a save that released it or a session that closed with a save ` +
+				`detached its image "${env.imageA}", a save was stopped while the image was detached, the disk that holds ` +
+				"the image filled up, or the machine restarted. That folder is not your worktree, so nothing there can be " +
+				"saved; the worktree's files, unsaved changes included, are in its image. Move aside anything written in " +
+				`the folder since, then mount the worktree again with \`${command}\`, which keeps its unsaved changes.`,
+		);
+		const again = await restoreSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(again.status, "current");
+		if (again.status !== "current") throw new Error("unreachable");
+		assert.deepEqual(again.mountedAgain, { unsavedChanges: true });
+		assert.equal(readFileSync(join(env.mountA, "unsaved.txt"), "utf8"), "not saved yet");
+		assert.equal((await snapshotStatus({ cwd: env.mountA, ...env.common })).notMounted, undefined);
+		const saved = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+		if (!saved.saved) throw new Error("unreachable");
+		assert.equal(saved.generation, 2);
+		assert.deepEqual(readImageSlice(env.imageA, BLOCK * 7), Buffer.alloc(BLOCK, 0x77));
 	});
 });
 

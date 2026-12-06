@@ -637,6 +637,11 @@ export type SnapshotRestoreReport =
 			readonly chain: string;
 			readonly generation: number;
 			readonly baseId: string;
+			/**
+			 * Set when the worktree's own image wasn't mounted at its folder and the restore mounted it again, keeping the
+			 * changes made since that generation (`unsavedChanges`).
+			 */
+			readonly mountedAgain?: { readonly unsavedChanges: boolean };
 	  }
 	| { readonly status: "none"; readonly chain?: string }
 	| {
@@ -731,6 +736,17 @@ export interface SnapshotStatusReport {
 		/** The chain its marker there names, when the marker can be read. */
 		readonly chain?: string;
 		/** What to do about it, as the CLI prints it. */
+		readonly message: string;
+	};
+	/**
+	 * Set when the folder is a worktree set up here whose image isn't mounted there, as after a save that released it or
+	 * was stopped while the image was detached: its files, unsaved changes included, are in the image, and a restore into
+	 * the folder mounts it again.
+	 */
+	readonly notMounted?: {
+		readonly imagePath: string;
+		readonly chain: string;
+		/** What happened and the command that mounts it again, as the CLI prints it. */
 		readonly message: string;
 	};
 }

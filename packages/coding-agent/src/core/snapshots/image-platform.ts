@@ -3344,8 +3344,26 @@ export async function withQuiescedImage<T>(
 }
 
 /** The command that mounts the worktree's own image at its folder again. */
-function mountAgainCommand(context: SnapshotCheckpointContext): string {
+function mountAgainCommand(context: { readonly chain: string; readonly mountPoint: string }): string {
 	return `\`atomic snapshots restore --chain ${quoteShellWord(context.chain)} --into ${quoteShellWord(context.mountPoint)}\``;
+}
+
+/**
+ * What to do about the worktree at `mountPoint` when its folder isn't the mounted image: the image, with any unsaved
+ * changes, is still there, and a restore into the folder mounts it again.
+ */
+export function worktreeNotMountedMessage(context: {
+	readonly mountPoint: string;
+	readonly imagePath: string;
+	readonly chain: string;
+}): string {
+	return (
+		`The worktree at "${context.mountPoint}" isn't mounted: a save that released it or a session that closed with a save ` +
+		`detached its image "${context.imagePath}", a save was stopped while the image was detached, the disk that holds ` +
+		"the image filled up, or the machine restarted. That folder is not your worktree, so nothing there can be saved; " +
+		"the worktree's files, unsaved changes included, are in its image. Move aside anything written in the folder " +
+		`since, then mount the worktree again with ${mountAgainCommand(context)}, which keeps its unsaved changes.`
+	);
 }
 
 /**
@@ -3514,15 +3532,7 @@ async function worktreeNotMountedError(context: SnapshotCheckpointContext): Prom
 			retryable: false,
 		});
 	}
-	return new SnapshotError({
-		code: "not-mounted",
-		message:
-			`The worktree at "${context.mountPoint}" isn't mounted: a save that released it or a session that closed with a save ` +
-			`detached its image "${context.imagePath}", the disk that holds the image filled up, or the machine restarted. ` +
-			"That folder is not your worktree, so nothing there can be saved. Move aside anything written in it since, then " +
-			`mount the worktree again with ${mountAgainCommand(context)}.`,
-		retryable: false,
-	});
+	return new SnapshotError({ code: "not-mounted", message: worktreeNotMountedMessage(context), retryable: false });
 }
 
 /**

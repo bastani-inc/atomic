@@ -615,6 +615,7 @@ describe("atomic snapshots status", () => {
 			credential: null,
 			last: null,
 			imageInOtherFolder: null,
+			notMounted: null,
 			worktree: false,
 			cache: null,
 			check: null,
