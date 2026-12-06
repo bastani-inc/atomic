@@ -63,7 +63,7 @@ const HELP = `Usage:
   ${APP_NAME} snapshots base ensure <baseId> [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots base seed <file|baseId> [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots base verify [--all] [--json]
-  ${APP_NAME} snapshots init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--force] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots save [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--engine <mode>] [--json]
   ${APP_NAME} snapshots restore [--snapshots | --no-snapshots] [--chain <chain-id>] [--generation <n> | --snapshot <id>] [--force] [--expect <json|str>] [--mount-helper <path>] [--from-chain <chain-id> --new-chain] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots head [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
@@ -943,6 +943,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 
 	if (subcommand === "init") {
 		let asJson = false;
+		let force = false;
 		let baseId: string | undefined;
 		let chainOverride: string | undefined;
 		let imagePath: string | undefined;
@@ -953,6 +954,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 		for (let i = 1; i < args.length; i++) {
 			const arg = args[i]!;
 			if (arg === "--json") asJson = true;
+			else if (arg === "--force") force = true;
 			else if (arg === "--base") {
 				baseId = parseFlagValue(args, i, arg);
 				i += 1;
@@ -995,6 +997,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				baseId,
 				chain: chainOverride,
 				imagePath,
+				...(force ? { force: true } : {}),
 				agentDir: context.agentDir,
 				env: context.env,
 				snapshots: {
