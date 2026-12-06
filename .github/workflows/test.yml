@@ -521,8 +521,9 @@ jobs:
           done
       # Run the adapter conformance matrix, the PostgreSQL adapter, Intercom and multi-node resume tests, the Intercom
       # outbox claim tests directly and through PgBouncer, forks on PostgreSQL, and the snapshot storage conformance
-      # and fault-injection suites against Azurite, MinIO, fake-gcs-server, and local filesystem.
+      # suite against Azurite, MinIO, fake-gcs-server, and local filesystem.
       - name: Storage conformance and PostgreSQL tests
+        id: storage-conformance
         env:
           ATOMIC_TEST_SNAPSHOT_EMULATORS_REQUIRED: "1"
           ATOMIC_TEST_AZURITE_URL: http://127.0.0.1:19100
@@ -532,7 +533,21 @@ jobs:
         run: >-
           bun run scripts/run-test-suite.ts --label "storage conformance (linux-x64)"
           -- npm run test:integration -- storage-conformance-matrix storage-postgres intercom-postgres multinode-resume
-          intercom-outbox-claim in-place-update-forks snapshot-storage-conformance snapshot-storage-faults --maxWorkers=8
+          intercom-outbox-claim in-place-update-forks snapshot-storage-conformance --maxWorkers=8
+      # The snapshot storage fault-injection suite writes and reads several GiB through the emulators (its 1 GiB
+      # round trips). Run it after the PostgreSQL tests, never beside them: some of those tests time their transactions,
+      # such as a snapshot collection delete batch against 100 ms, and the transfers' load would land on those times.
+      - name: Snapshot storage fault-injection tests
+        if: ${{ !cancelled() && (steps.storage-conformance.outcome == 'success' || steps.storage-conformance.outcome == 'failure') }}
+        env:
+          ATOMIC_TEST_SNAPSHOT_EMULATORS_REQUIRED: "1"
+          ATOMIC_TEST_AZURITE_URL: http://127.0.0.1:19100
+          ATOMIC_TEST_MINIO_URL: http://127.0.0.1:19200
+          ATOMIC_TEST_MINIO_KMS_KEY_ID: atomic-ci-kms-key
+          ATOMIC_TEST_GCS_EMULATOR_URL: http://127.0.0.1:19300
+        run: >-
+          bun run scripts/run-test-suite.ts --label "snapshot storage faults (linux-x64)"
+          -- npm run test:integration -- snapshot-storage-faults
       - name: Stop snapshot storage emulators
         if: always()
         shell: bash
