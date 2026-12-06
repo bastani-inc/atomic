@@ -1,3 +1,4 @@
+import { type LongTimeout, setWallTimeoutAt } from "@bastani/atomic-timers";
 import type { ToolGroupRole } from "./tool-block.ts";
 import { blockRenderTime } from "./transcript-block-clicks.ts";
 
@@ -25,7 +26,7 @@ export class ToolImageHold {
 	private foldDeferredUntil: number | undefined;
 	/** Set by a host that decides the hold itself, such as the chat an isolated engine renders rows for. */
 	private given: boolean | undefined;
-	private timer: ReturnType<typeof setTimeout> | undefined;
+	private timer: LongTimeout | undefined;
 	private disposed = false;
 	private readonly changed: () => void;
 
@@ -132,15 +133,15 @@ export class ToolImageHold {
 		this.clearTimer();
 		const deadline = this.nextDeadline(now);
 		if (deadline === undefined) return;
-		this.timer = setTimeout(
+		this.timer = setWallTimeoutAt(
 			() => {
 				this.timer = undefined;
 				this.update(blockRenderTime());
 				this.changed();
 			},
-			Math.max(0, deadline - now),
+			deadline,
+			{ ref: false },
 		);
-		this.timer.unref?.();
 	}
 
 	private nextDeadline(now: number): number | undefined {
@@ -150,8 +151,7 @@ export class ToolImageHold {
 	}
 
 	private clearTimer(): void {
-		if (this.timer === undefined) return;
-		clearTimeout(this.timer);
+		this.timer?.clear();
 		this.timer = undefined;
 	}
 }
