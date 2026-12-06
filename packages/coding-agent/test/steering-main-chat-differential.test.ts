@@ -139,7 +139,7 @@ describe.each(["local", "isolated"] as const)("the main chat's steering (%s host
 			note(`${key} ${text} (confirmed)`);
 		}
 		toolHold.release.resolve();
-		await finish(recording, 4);
+		await finish(recording, 3);
 		note("done");
 		assert.deepEqual(recording.trace, [
 			'busy | editor=""',
@@ -174,9 +174,8 @@ describe.each(["local", "isolated"] as const)("the main chat's steering (%s host
 			'  row " Follow-up: follow gamma                                    "',
 			'  row " ↳ alt+up to edit all queued messages                       "',
 			"request 1: system: + user:first",
-			"request 2: toolResult:held + user:steer alpha",
-			"request 3: user:steer beta",
-			"request 4: user:follow gamma",
+			"request 2: toolResult:held + user:steer alpha + user:steer beta",
+			"request 3: user:follow gamma",
 			'done | editor=""',
 		]);
 	});

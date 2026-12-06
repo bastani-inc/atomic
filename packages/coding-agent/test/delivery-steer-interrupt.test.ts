@@ -59,9 +59,40 @@ function holdTool() {
 }
 
 describe("what a user types into a running session (#7111)", () => {
-	test("steers typed while a tool runs reach the model once each, in the order typed, from the next tool boundary on (#7111)", async () => {
+	test("steers typed while a tool runs all reach the next model request, once each, in the order typed (#7111)", async () => {
 		const tool = holdTool();
 		const harness = await createHarness({ customTools: [tool.definition] as never });
+		harnesses.push(harness);
+		const requests: string[][] = [];
+		const answer = (text: string) => (context: { messages: readonly { role: string; content?: unknown }[] }) => {
+			requests.push(userTexts(context.messages));
+			return fauxAssistantMessage(text);
+		};
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("hold", {}), { stopReason: "toolUse" }),
+			answer("one"),
+			answer("two"),
+		]);
+		const turn = harness.session.prompt("start");
+		await tool.entered;
+		for (const steer of ["steer 1", "steer 2", "steer 3"]) await harness.session.steer(steer);
+		tool.release();
+		await turn;
+		await harness.session.agent.waitForIdle();
+
+		assert.deepEqual(
+			requests,
+			[["start", "steer 1", "steer 2", "steer 3"]],
+			"the request after the tool call carries every steer, and no further request is needed for them",
+		);
+	});
+
+	test("with steeringMode one-at-a-time, steers typed while a tool runs reach the model one per request, in the order typed (#7111)", async () => {
+		const tool = holdTool();
+		const harness = await createHarness({
+			customTools: [tool.definition] as never,
+			settings: { steeringMode: "one-at-a-time" },
+		});
 		harnesses.push(harness);
 		const requests: string[][] = [];
 		const answer = (text: string) => (context: { messages: readonly { role: string; content?: unknown }[] }) => {
@@ -81,9 +112,15 @@ describe("what a user types into a running session (#7111)", () => {
 		await turn;
 		await harness.session.agent.waitForIdle();
 
-		assert.ok(requests.length >= 1, "the model was asked again after the tool call");
-		assert.deepEqual(requests[0]?.slice(0, 2), ["start", "steer 1"], "the first steer arrives at the tool boundary");
-		assert.deepEqual(requests.at(-1), ["start", "steer 1", "steer 2", "steer 3"], "each once, in the order typed");
+		assert.deepEqual(
+			requests,
+			[
+				["start", "steer 1"],
+				["start", "steer 1", "steer 2"],
+				["start", "steer 1", "steer 2", "steer 3"],
+			],
+			"one steer per request, each once, in the order typed",
+		);
 	});
 
 	test("an interrupt ends a running tool call within a second, and a steer typed during it is not lost (#7111)", async () => {

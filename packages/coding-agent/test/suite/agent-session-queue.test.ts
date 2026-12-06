@@ -6,7 +6,14 @@ import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSessionInternalSurface } from "../../src/core/agent-session-methods.ts";
 import { convertToLlm } from "../../src/core/messages.ts";
-import { createHarness, getAssistantTexts, getMessageText, getUserTexts, type Harness } from "./harness.ts";
+import {
+	createHarness,
+	getAssistantTexts,
+	getMessageText,
+	getUserTexts,
+	type Harness,
+	type HarnessOptions,
+} from "./harness.ts";
 
 // Image processing omits images it cannot decode, so the fixture must be a real PNG.
 const TINY_PNG_BASE64 =
@@ -25,6 +32,7 @@ async function createWaitingHarness(
 		extensionFactories?: Harness["session"]["extensionRunner"] extends never
 			? never
 			: Array<(atomic: ExtensionAPI) => void>;
+		settings?: HarnessOptions["settings"];
 	} = {},
 ): Promise<{
 	harness: Harness;
@@ -52,6 +60,7 @@ async function createWaitingHarness(
 	const harness = await createHarness({
 		tools: [waitTool, ...(options.tools ?? [])],
 		extensionFactories: options.extensionFactories,
+		settings: options.settings,
 	});
 
 	const waitForToolStart = new Promise<void>((resolve) => {
@@ -170,7 +179,7 @@ describe("AgentSession queue characterization", () => {
 	});
 
 	it("delivers multiple steering messages in order in one-at-a-time mode", async () => {
-		const waiting = await createWaitingHarness();
+		const waiting = await createWaitingHarness({ settings: { steeringMode: "one-at-a-time" } });
 		const { harness, waitForToolStart, promptPromise, releaseToolExecution } = waiting;
 		harnesses.push(harness);
 

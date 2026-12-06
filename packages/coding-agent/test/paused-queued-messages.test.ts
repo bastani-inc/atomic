@@ -523,11 +523,7 @@ describe("regular chat paused queued messages", () => {
 		harness.setResponses([
 			() => {
 				providerCalls += 1;
-				return fauxAssistantMessage("ordinary extension resume accepted");
-			},
-			() => {
-				providerCalls += 1;
-				return fauxAssistantMessage("queued steering delivered");
+				return fauxAssistantMessage("ordinary input and the held queue accepted");
 			},
 		]);
 		const exactQueuedText = "\tqueued before extension command  \n";
@@ -574,7 +570,7 @@ describe("regular chat paused queued messages", () => {
 					getMessageText(message) === exactLateTrigger,
 			),
 		).toHaveLength(1);
-		expect(providerCalls).toBe(2);
+		expect(providerCalls).toBe(1);
 	});
 
 	test("unknown slash input remains a verbatim explicit resume input", async () => {

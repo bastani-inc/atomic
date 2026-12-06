@@ -86,8 +86,7 @@ test.each(["with Esc during preparation", "without a second Esc"] as const)(
 			fauxAssistantMessage([fauxToolCall("block", {}, { id: "block-preparation-failure" })], {
 				stopReason: "toolUse",
 			}),
-			fauxAssistantMessage("answered the next message"),
-			fauxAssistantMessage("answered the message after that"),
+			fauxAssistantMessage("answered both messages"),
 		]);
 		const store = new FullDiskStore();
 		const preparing = Promise.withResolvers<void>();
@@ -159,10 +158,18 @@ test.each(["with Esc during preparation", "without a second Esc"] as const)(
 			await until(() => settled);
 			const answered = assistantTexts(session).slice(textsBefore);
 			assert.ok(!answered.includes(""), "no turn after the failed preparation is aborted by the earlier Esc");
-			assert.deepEqual(answered, ["answered the next message", "answered the message after that"]);
+			// The message that woke the failed turn and the next one reach the model together, once each.
+			assert.deepEqual(answered, ["answered both messages"]);
+			for (const content of ["carry on", "finish the task"]) {
+				assert.equal(
+					session.messages.filter((message) => message.role === "custom" && message.content === content).length,
+					1,
+					content,
+				);
+			}
 			const result = await run;
 			assert.equal(result.status, "ok");
-			assert.equal(result.finalOutput, "answered the message after that");
+			assert.equal(result.finalOutput, "answered both messages");
 			assert.equal(source!.getSessionId(), sessionId);
 		} finally {
 			releasePreparation.resolve();

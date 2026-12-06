@@ -431,6 +431,39 @@ describe("a queued message the isolated engine's main session takes", () => {
 	);
 
 	test(
+		"two steers the next request took together come back to the editor in the order typed when the lost engine never saved them",
+		async () => {
+			const hook = gate();
+			gates.push(hook);
+			const chat = await busyChat("isolated", { extensions: [holdMessageStart("first steer", hook)] });
+			const store = chat.pair?.engine.sessionManager.getSessionStore();
+			assert.ok(store);
+			Object.defineProperty(store, "descriptor", { value: { adapter: "jsonl", location: "sessions" } });
+			chat.press("first steer");
+			chat.press("\r");
+			chat.press("second steer");
+			chat.press("\r");
+			await chat.settled(/Steering: second steer/);
+			chat.gate.release.resolve();
+			await hook.entered.promise;
+			const held = await chat.settled();
+			assert.deepEqual(
+				chat.pair?.engine.session.getSteeringMessages(),
+				[],
+				`the tool boundary took both steers: ${held.join("\n")}`,
+			);
+			chat.mode.editor.setText("draft");
+
+			chat.pair?.crash();
+			const after = await chat.settled(/weren't sent and are back in the\s+editor/);
+			assert.match(after.join("\n"), /2 queued messages weren't sent and are back in the\s+editor/);
+			assert.doesNotMatch(after.join("\n"), /may not have been delivered/);
+			assert.equal(chat.mode.editor.getText(), "first steer\n\nsecond steer\n\ndraft");
+		},
+		MAIN_CHAT_TEST_TIMEOUT_MS,
+	);
+
+	test(
 		"is neither given back nor reported once the replacement's session shows the lost engine saved it",
 		async () => {
 			const chat = await busyChat("isolated");

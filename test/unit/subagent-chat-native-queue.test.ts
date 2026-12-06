@@ -99,7 +99,7 @@ function answer(env: Awaited<ReturnType<typeof liveChildEnvironment>>, index: nu
 }
 
 test(
-	"a subagent chat's steers and follow-ups wait in the child's own queue and reach its model as typed, one per turn boundary, steers first",
+	"a subagent chat's steers and follow-ups wait in the child's own queue and reach its model as typed, steers together at the next turn boundary, the follow-up once the agent would stop",
 	async () => {
 		const env = await liveChildEnvironment(cleanups);
 		const child = launchChild(env, "native-queue-order", [
@@ -139,8 +139,8 @@ test(
 		assert.equal(result.finalOutput, "follow-up handled");
 		assert.deepEqual(
 			child.requests.slice(1).map(tail),
-			[["tool:round one", "user:steer alpha"], ["tool:round two", "user:steer beta"], ["user:follow gamma"]],
-			"each message arrives raw at its own boundary: steers after the tool results, the follow-up once the agent would stop",
+			[["tool:round one", "user:steer alpha", "user:steer beta"], ["tool:round two"], ["user:follow gamma"]],
+			"each message arrives raw: both steers after the first tool result, the follow-up once the agent would stop",
 		);
 	},
 	LIVE_CHILD_TIMEOUT_MS,

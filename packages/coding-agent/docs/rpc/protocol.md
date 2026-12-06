@@ -789,8 +789,8 @@ Control how steering messages queued by `steer` are delivered.
 
 Modes:
 
-- `"all"`: deliver all queued steering messages after the current assistant turn finishes its tool calls.
-- `"one-at-a-time"`: deliver one steering message per completed assistant turn (default).
+- `"all"`: deliver all queued steering messages after the current assistant turn finishes its tool calls, in the order they were queued (default).
+- `"one-at-a-time"`: deliver one steering message per completed assistant turn.
 
 Response:
 
