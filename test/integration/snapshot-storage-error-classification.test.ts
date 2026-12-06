@@ -1,6 +1,6 @@
 /**
  * Error classification for S3, Azure Blob Storage, and Google Cloud Storage answers: a refused request is never
- * retried as an outage, and a missing bucket or container is never read as a missing object.
+ * retried as an outage, and a missing bucket or container is never read as a missing chain head.
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -108,6 +108,133 @@ describe("snapshot storage error classification", () => {
 			);
 			assert.equal(completes, 1, "a rejected request isn't retried");
 			await store.close();
+		});
+
+		it("checks the stored object when a retried CompleteMultipartUpload answers HTTP 200 with a NoSuchUpload error", async () => {
+			const parts = new Map<number, Buffer>();
+			const objects = new Map<string, { data: Buffer; etag: string; sha256: string }>();
+			let completes = 0;
+			const srv = await startHttpServer(async (req, res) => {
+				const url = new URL(req.url ?? "/", "http://127.0.0.1");
+				const chunks: Buffer[] = [];
+				for await (const chunk of req) chunks.push(chunk as Buffer);
+				const body = Buffer.concat(chunks);
+				if (req.method === "POST" && url.searchParams.has("uploads")) {
+					res.writeHead(200, { "content-type": "application/xml" });
+					res.end("<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>");
+				} else if (req.method === "PUT" && url.searchParams.has("uploadId")) {
+					parts.set(Number(url.searchParams.get("partNumber")), body);
+					res.writeHead(200, { etag: `"${createHash("md5").update(body).digest("hex")}"` });
+					res.end();
+				} else if (req.method === "POST" && url.searchParams.has("uploadId")) {
+					completes += 1;
+					if (completes > 1) {
+						// The first answer was lost after the upload completed, so the upload no longer exists.
+						res.writeHead(200, { "content-type": "application/xml" });
+						res.end(
+							"<Error><Code>NoSuchUpload</Code><Message>The specified upload does not exist.</Message></Error>",
+						);
+						return;
+					}
+					const sorted = [...parts.entries()].sort(([a], [b]) => a - b);
+					const data = Buffer.concat(sorted.map(([, part]) => part));
+					const composite = createHash("md5");
+					for (const [, part] of sorted) composite.update(createHash("md5").update(part).digest());
+					objects.set(url.pathname, {
+						data,
+						etag: `"${composite.digest("hex")}-${sorted.length}"`,
+						sha256: createHash("sha256").update(data).digest("hex"),
+					});
+					res.writeHead(200, { "content-type": "application/xml", "content-length": "500" });
+					res.write("<CompleteMultipartUploadResult>");
+					setTimeout(() => req.socket.destroy(), 10);
+				} else if (req.method === "HEAD" || req.method === "GET") {
+					const object = objects.get(url.pathname);
+					if (object === undefined) {
+						res.writeHead(404);
+						res.end();
+						return;
+					}
+					res.writeHead(200, {
+						"content-length": String(object.data.byteLength),
+						etag: object.etag,
+						"last-modified": new Date().toUTCString(),
+						"x-amz-meta-sha256": object.sha256,
+					});
+					res.end(req.method === "GET" ? object.data : undefined);
+				} else {
+					res.writeHead(404);
+					res.end();
+				}
+			});
+			closers.push(srv.close);
+			const store = await openS3(srv.url);
+			const payload = new Uint8Array(S3_MIN_MULTIPART_PART_BYTES + 1024).fill(9);
+			const sha = sha256Bytes(payload);
+
+			const put = await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+
+			assert.equal(put.created, true);
+			assert.equal(completes, 2, "the lost answer is retried once");
+			assert.deepEqual(await store.get(dataObjectKey(sha), { expectedSha256: sha }), payload);
+			await store.close();
+		});
+
+		it("classifies each CompleteMultipartUpload error document like the same error sent with its HTTP status", async () => {
+			const documentedStatus: Readonly<Record<string, number>> = {
+				ConditionalRequestConflict: 409,
+				EntityTooSmall: 400,
+				InternalError: 500,
+				InvalidPart: 400,
+				InvalidPartOrder: 400,
+				InvalidRequest: 400,
+				MalformedXML: 400,
+				NoSuchUpload: 404,
+				PreconditionFailed: 412,
+				SlowDown: 503,
+			};
+			const outcome = async (errorCode: string, status: number) => {
+				const srv = await startHttpServer(async (req, res) => {
+					const url = new URL(req.url ?? "/", "http://127.0.0.1");
+					const chunks: Buffer[] = [];
+					for await (const chunk of req) chunks.push(chunk as Buffer);
+					if (req.method === "POST" && url.searchParams.has("uploads")) {
+						res.writeHead(200, { "content-type": "application/xml" });
+						res.end("<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>");
+					} else if (req.method === "PUT" && url.searchParams.has("uploadId")) {
+						res.writeHead(200, {
+							etag: `"${createHash("md5").update(Buffer.concat(chunks)).digest("hex")}"`,
+						});
+						res.end();
+					} else if (req.method === "POST" && url.searchParams.has("uploadId")) {
+						res.writeHead(status, { "content-type": "application/xml" });
+						res.end(`<Error><Code>${errorCode}</Code></Error>`);
+					} else {
+						res.writeHead(404);
+						res.end();
+					}
+				});
+				const store = await openS3(srv.url);
+				const payload = new Uint8Array(S3_MIN_MULTIPART_PART_BYTES + 1024).fill(3);
+				const sha = sha256Bytes(payload);
+				try {
+					await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+					return "created";
+				} catch (err) {
+					return err instanceof SnapshotStoreError ? `${err.code} retryable=${err.retryable}` : String(err);
+				} finally {
+					await store.close();
+					await srv.close();
+				}
+			};
+
+			for (const [errorCode, status] of Object.entries(documentedStatus)) {
+				assert.equal(
+					await outcome(errorCode, 200),
+					await outcome(errorCode, status),
+					`${errorCode} in an HTTP 200 body is classified as HTTP ${status} ${errorCode}`,
+				);
+			}
 		});
 
 		it("reports HTTP 501 as a rejected request without retrying it", async () => {

@@ -409,7 +409,8 @@ function xmlRootLocalName(text: string): string | undefined {
 /**
  * S3 can answer CompleteMultipartUpload with HTTP 200 and an `<Error>` document. Anything but a
  * `<CompleteMultipartUploadResult>` is raised like the HTTP error it stands for: a lost conditional create is a
- * precondition failure, a server error or an unrecognized answer is retried.
+ * precondition failure, a missing upload is a 404 so the caller checks whether an earlier attempt already completed it,
+ * and a server error or an unrecognized answer is retried.
  */
 function throwUnlessCompleteResult(text: string): void {
 	const root = xmlRootLocalName(text);
@@ -425,11 +426,13 @@ function throwUnlessCompleteResult(text: string): void {
 	(err as { statusCode?: number }).statusCode =
 		errorCode === "PreconditionFailed"
 			? 412
-			: errorCode === "SlowDown"
-				? 503
-				: errorCode === "InternalError"
-					? 500
-					: 400;
+			: errorCode === "NoSuchUpload"
+				? 404
+				: errorCode === "SlowDown"
+					? 503
+					: errorCode === "InternalError"
+						? 500
+						: 400;
 	(err as { errorCode?: string }).errorCode = errorCode;
 	throw err;
 }
