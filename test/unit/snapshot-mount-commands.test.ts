@@ -439,6 +439,28 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 			snapshotErrorWith("io", `Failed to mount VHDX "${imagePath}" at "${join(dir, "m")}": exit 5`),
 		);
 	});
+
+	test("reports a mount script's refusal only with its tag line, and the other image it names", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("win32");
+		const imagePath = join(dir, "image.vhdx");
+		const mountPoint = join(dir, "m");
+
+		respond("powershell.exe", { code: 5, stdout: "CLASH\tD:\\images\\twin.vhdx\n" });
+		await assert.rejects(
+			controller.mount({ imagePath, mountPoint, format: "vhdx-ntfs" }),
+			snapshotErrorWith(
+				"mount-mismatch",
+				/^Can't attach the worktree image ".*image\.vhdx": the attached disk image "D:\\images\\twin\.vhdx" has the same disk identity,/u,
+			),
+		);
+		respond("powershell.exe", { code: 5, stdout: "FOREIGN\tD:\\other\n" });
+		await assert.rejects(
+			controller.mount({ imagePath, mountPoint, format: "vhdx-ntfs" }),
+			snapshotErrorWith("io", `Failed to mount VHDX "${imagePath}" at "${mountPoint}": FOREIGN\tD:\\other`),
+		);
+	});
 });
 
 describe.skipIf(process.platform === "win32")("macOS mount controller commands", () => {

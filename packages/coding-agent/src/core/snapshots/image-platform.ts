@@ -1553,7 +1553,6 @@ function damagedFileSystemError(detail: string): SnapshotError {
 function createLinuxMountController(): SnapshotMountController {
 	return {
 		async createImage({ imagePath, sizeBytes, format, signal }) {
-			await assertLinuxCanMount();
 			if (format !== "xfs-raw") {
 				throw new SnapshotError({
 					code: "os-mismatch",
@@ -1561,6 +1560,7 @@ function createLinuxMountController(): SnapshotMountController {
 					retryable: false,
 				});
 			}
+			await assertLinuxCanMount();
 			await mkdir(dirname(imagePath), { recursive: true });
 			const mkfsTmp = join(dirname(imagePath), `.atomic-mkfs-${process.pid}-${randomUUID()}.img`);
 			const cleanTmp = join(dirname(imagePath), `.atomic-clean-${process.pid}-${randomUUID()}.img`);
@@ -1936,18 +1936,30 @@ export function windowsVerifyMountScript(imagePath: string, mountPoint: string):
 	].join("; ");
 }
 
-/** A refusal from a Windows mount script, as a typed error that says what happened and the fix. */
+/** The line each refusal of a Windows mount script writes before it exits with that refusal's code. */
+const WINDOWS_MOUNT_REFUSAL_TAGS: ReadonlyMap<number, string> = new Map([
+	[WINDOWS_MOUNT_CLASH, "CLASH"],
+	[WINDOWS_MOUNT_IDENTITY, "IDENTITY"],
+	[WINDOWS_MOUNT_FOREIGN, "FOREIGN"],
+	[WINDOWS_MOUNT_NOT_MOUNT_POINT, "LINK"],
+]);
+
+/**
+ * A refusal from a Windows mount script, as a typed error that says what happened and the fix. A refusal is its exit
+ * code together with its tag line; an exit code alone is an ordinary failure, reported with what PowerShell printed.
+ */
 function windowsMountRefusal(
 	exitCode: number,
 	stdout: string,
 	context: { readonly imagePath: string; readonly mountPoint: string },
 ): SnapshotError | undefined {
-	const detail =
-		stdout
-			.split(/\r?\n/u)
-			.map((line) => line.split("\t"))
-			.find(([tag]) => tag === "CLASH" || tag === "IDENTITY" || tag === "FOREIGN" || tag === "LINK")?.[1]
-			?.trim() ?? "";
+	const tag = WINDOWS_MOUNT_REFUSAL_TAGS.get(exitCode);
+	const tagged = stdout
+		.split(/\r?\n/u)
+		.map((line) => line.split("\t"))
+		.find(([lineTag]) => lineTag === tag);
+	if (tagged === undefined) return undefined;
+	const detail = tagged[1]?.trim() ?? "";
 	const { imagePath, mountPoint } = context;
 	let message: string | undefined;
 	if (exitCode === WINDOWS_MOUNT_CLASH) {
