@@ -225,6 +225,9 @@ test("a reply whose durable inbox save fails transiently recovers on same-connec
 				if (appendCalls === 1) throw new Error("transient journal write failure");
 			},
 			appendHandled: async () => {},
+			// The inbox gives the first save up at once, as it does once its own new tries fail, and this connection is
+			// not ended: the broker's redelivery on it is what saves the message.
+			retryDelaysMs: [],
 		});
 		client.on("message", (from, message, channel) => {
 			void inbox
