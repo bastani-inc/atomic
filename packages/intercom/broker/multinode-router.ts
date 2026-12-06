@@ -6046,7 +6046,9 @@ export class MultiNodeRouter {
 		if (hold === undefined) return;
 		this.holds.delete(messageId);
 		try {
-			if ((await this.state.heldSends.drop(messageId)).status !== "dropped") return;
+			// Its row may be gone already, dropped by a broker that took this one for gone: this broker still holds the send
+			// and is the one that answers its sender.
+			if ((await this.state.heldSends.drop(messageId)).status === "invalid") return;
 		} catch (error) {
 			this.report(error);
 		}

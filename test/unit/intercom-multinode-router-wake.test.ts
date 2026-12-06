@@ -687,6 +687,36 @@ describe("router remote reservation hold (#4326)", () => {
 		assert.deepEqual(senderNode.spied.requestWakeCalls, []);
 	});
 
+	test("a held send whose row another broker dropped still fails with its reason code when the hold expires (#4326)", async () => {
+		vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+		const shared = await cluster();
+		const ownerNode = await startNode(shared);
+		const senderNode = await startNode(shared);
+		const owner = session("owner");
+		const sender = session("sender");
+		ownerNode.sessions.set(owner.info.id, owner);
+		senderNode.sessions.set(sender.info.id, sender);
+		reserve(ownerNode, releasedReservationKey("child"), owner, false);
+		await flush();
+		const held = remoteSend(sender, "child", true);
+		senderNode.router.routeSend(held.request);
+		await flush();
+		assert.equal(framesOf(sender).length, 1);
+		// Another broker took the sender's broker for gone and dropped the send's held row; the child stays reserved.
+		assert.equal((await ownerNode.state.heldSends.drop(held.id)).status, "dropped");
+		await vi.advanceTimersByTimeAsync(RESTORING_RECIPIENT_HOLD_MS);
+		await flush();
+		assert.deepEqual(framesOf(sender).slice(1), [
+			{
+				type: "delivery_failed",
+				messageId: held.id,
+				attemptId: held.attemptId,
+				reason: restoringRecipientRetryReason("child"),
+				reasonCode: "recipient_parked",
+			},
+		]);
+	});
+
 	test("a held send nobody restores fails with its reason code when the hold expires (#4326)", async () => {
 		vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
 		const shared = await cluster();
