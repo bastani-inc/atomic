@@ -3,10 +3,45 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { zstdCompressSync } from "node:zlib";
-import { afterAll, describe, test } from "vitest";
+import { createZstdCompress, constants as zlibConstants, zstdCompressSync } from "node:zlib";
+import { afterAll, describe, test, vi } from "vitest";
 import { writeImageFromCompactBase } from "../../packages/coding-agent/src/core/snapshots/compact-base.js";
 import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
+
+const hooks = vi.hoisted(() => ({
+	shortWrites: false,
+	fail: {} as { write?: Error; truncate?: Error },
+}));
+
+/** Opens the image through a handle that writes at most 1000 bytes a call, or fails, when a test asks for it. */
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const original = await importOriginal<typeof import("node:fs/promises")>();
+	return {
+		...original,
+		async open(...args: Parameters<typeof original.open>) {
+			const handle = await original.open(...args);
+			if (args[1] !== "wx") return handle;
+			return new Proxy(handle, {
+				get(target, property) {
+					if (property === "write") {
+						return async (buffer: Buffer, offset: number, length: number, position: number) => {
+							if (hooks.fail.write) throw hooks.fail.write;
+							return target.write(buffer, offset, hooks.shortWrites ? Math.min(length, 1000) : length, position);
+						};
+					}
+					if (property === "truncate") {
+						return async (length: number) => {
+							if (hooks.fail.truncate) throw hooks.fail.truncate;
+							return target.truncate(length);
+						};
+					}
+					const value = Reflect.get(target, property, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+		},
+	};
+});
 
 const KIB4 = 4096;
 const roots: string[] = [];
@@ -217,5 +252,164 @@ describe("building a base image from its compact object", () => {
 			corruptWith(/^Base object could not be decompressed: /u),
 		);
 		assert.equal(existsSync(join(dir, "image.tmp")), false);
+	});
+
+	test("refuses a header that names more ranges than the image has blocks, is longer than allowed, or is cut short", async () => {
+		const blocks = Math.ceil(imageBytes / KIB4);
+		const headerOnly = (rangeCount: number, length: number, size = imageBytes) => {
+			const head = Buffer.alloc(Math.max(length, 32));
+			head.write("BDIFFv1\0", 0, "ascii");
+			head.writeBigUInt64LE(BigInt(size), 8);
+			head.writeBigUInt64LE(BigInt(rangeCount), 24);
+			return head.subarray(0, length);
+		};
+		const twoMiB = 512 * KIB4;
+		const cases: [Buffer, number, number, string][] = [
+			[
+				headerOnly(blocks + 1, KIB4),
+				imageBytes,
+				1 << 20,
+				"Base object names more ranges than a 262244-byte image has blocks.",
+			],
+			[
+				headerOnly(300, 32, twoMiB),
+				twoMiB,
+				KIB4,
+				"Base object has a header larger than the 4096 bytes its record allows.",
+			],
+			[headerOnly(1, 20), imageBytes, KIB4, "Base object ended inside its header."],
+		];
+		for (const encoding of ["bdiff", "bdiff+zstd"] as const) {
+			for (const [compact, size, maxRawBytes, message] of cases) {
+				const dir = tempDir();
+				await assert.rejects(build(dir, compact, size, encoding, maxRawBytes), (error: unknown) => {
+					assert.ok(error instanceof SnapshotError && error.code === "corrupt", String(error));
+					assert.equal(error.message, message, encoding);
+					return true;
+				});
+				assert.equal(existsSync(join(dir, "cache")), false, `${encoding}: ${message}`);
+			}
+		}
+	});
+
+	test("refuses an empty range, a partial block before the image's end, and a range that overlaps the one before it", async () => {
+		const cases: [readonly Range[], string][] = [
+			[
+				[{ offset: KIB4, bytes: Buffer.alloc(0) }],
+				"Base object names the range [4096, 4096), which does not fit a 262244-byte image.",
+			],
+			[
+				[{ offset: 0, bytes: randomBytes(100) }],
+				"Base object names the range [0, 100), which does not fit a 262244-byte image.",
+			],
+			[
+				[
+					{ offset: 0, bytes: randomBytes(2 * KIB4) },
+					{ offset: KIB4, bytes: randomBytes(KIB4) },
+				],
+				"Base object names the range [4096, 8192), which does not fit a 262244-byte image.",
+			],
+		];
+		for (const [badRanges, message] of cases) {
+			const dir = tempDir();
+			await assert.rejects(build(dir, compactBdiff(imageBytes, badRanges), imageBytes), (error: unknown) => {
+				assert.ok(error instanceof SnapshotError && error.code === "corrupt", String(error));
+				assert.equal(error.message, message);
+				return true;
+			});
+		}
+	});
+
+	for (const encoding of ["bdiff", "bdiff+zstd"] as const) {
+		test(`writes ranges whose data spans many reads (${encoding})`, async () => {
+			const size = 6 * 1024 * KIB4;
+			const big: Range[] = [
+				{ offset: KIB4, bytes: randomBytes(3 * 1024 * KIB4 + 5 * KIB4) },
+				{ offset: 4 * 1024 * KIB4, bytes: randomBytes(1024 * KIB4) },
+			];
+			const dir = tempDir();
+			const { imagePath } = await build(dir, compactBdiff(size, big), size, encoding);
+			assert.deepEqual(readFileSync(imagePath), expectedImage(size, big));
+		});
+	}
+
+	test("builds the image without a prepare step, and in short writes", async () => {
+		const dir = tempDir();
+		const compactPath = join(dir, "base.bdiff");
+		writeFileSync(compactPath, compactBdiff(imageBytes, ranges));
+		hooks.shortWrites = true;
+		try {
+			await writeImageFromCompactBase(compactPath, join(dir, "image.tmp"), {
+				encoding: "bdiff",
+				imageBytes,
+				maxRawBytes: 1 << 20,
+				source: "Base object",
+			});
+		} finally {
+			hooks.shortWrites = false;
+		}
+		assert.deepEqual(readFileSync(join(dir, "image.tmp")), expectedImage(imageBytes, ranges));
+	});
+
+	test("hands on a failed write or size change of the image unchanged and removes the image", async () => {
+		for (const failure of ["write", "truncate"] as const) {
+			const dir = tempDir();
+			const thrown = Object.assign(new Error(`${failure} failed`), {
+				code: failure === "write" ? "ENOSPC" : "EFBIG",
+			});
+			hooks.fail = { [failure]: thrown };
+			try {
+				await assert.rejects(build(dir, compactBdiff(imageBytes, ranges), imageBytes), (error: unknown) => {
+					assert.equal(error, thrown);
+					return true;
+				});
+			} finally {
+				hooks.fail = {};
+			}
+			assert.deepEqual(readdirSync(join(dir, "cache")), [], failure);
+		}
+	});
+
+	test("stops for an aborted caller without building anything", async () => {
+		for (const encoding of ["bdiff", "bdiff+zstd"] as const) {
+			const dir = tempDir();
+			const compactPath = join(dir, "base.bdiff");
+			const compact = compactBdiff(imageBytes, ranges);
+			writeFileSync(compactPath, encoding === "bdiff" ? compact : zstdCompressSync(compact));
+			await assert.rejects(
+				writeImageFromCompactBase(compactPath, join(dir, "image.tmp"), {
+					encoding,
+					imageBytes,
+					maxRawBytes: 1 << 20,
+					source: "Base object",
+					signal: AbortSignal.abort(),
+				}),
+				(error: unknown) => error instanceof Error && error.name === "AbortError",
+			);
+			assert.equal(existsSync(join(dir, "image.tmp")), false, encoding);
+		}
+	});
+
+	test("refuses a compressed object that needs a decoding window larger than 8 MiB", async () => {
+		const compressor = createZstdCompress({
+			params: { [zlibConstants.ZSTD_c_windowLog]: 24, [zlibConstants.ZSTD_c_contentSizeFlag]: 0 },
+		});
+		const pieces: Buffer[] = [];
+		compressor.on("data", (piece: Buffer) => pieces.push(piece));
+		const done = new Promise((resolve) => compressor.on("end", resolve));
+		compressor.end(compactBdiff(imageBytes, ranges));
+		await done;
+		const dir = tempDir();
+		const compactPath = join(dir, "base.bdiff.zst");
+		writeFileSync(compactPath, Buffer.concat(pieces));
+		await assert.rejects(
+			writeImageFromCompactBase(compactPath, join(dir, "image.tmp"), {
+				encoding: "bdiff+zstd",
+				imageBytes,
+				maxRawBytes: 1 << 20,
+				source: "Base object",
+			}),
+			corruptWith(/^Base object could not be decompressed: /u),
+		);
 	});
 });
