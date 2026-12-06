@@ -47,7 +47,8 @@ function harness() {
 		},
 	});
 	const owner = value(supervisor.openTaskOwner(host, scope));
-	return { supervisor, owner, contexts, results, cleanups };
+	const watches: { dispose(): void }[] = [];
+	return { supervisor, owner, contexts, results, cleanups, watches };
 }
 
 type Harness = ReturnType<typeof harness>;
@@ -55,6 +56,7 @@ type Harness = ReturnType<typeof harness>;
 async function started(h: Harness) {
 	const task = value(await h.supervisor.startAgentTask(h.owner, intent, randomUUID() as C.OperationId));
 	const watch = value(h.supervisor.watchOwnerTasks(h.owner));
+	h.watches.push(watch);
 	const context = h.contexts.at(-1)!;
 	let reports = 0;
 	const report = (change: C.ActivityReport["change"]) => {
@@ -65,7 +67,9 @@ async function started(h: Harness) {
 	return { task, watch, report };
 }
 
+/** Releases every task and watch, whatever an assertion found, so a failing case leaves no owner open behind it. */
 async function closeAll(h: Harness): Promise<void> {
+	for (const watch of h.watches) watch.dispose();
 	for (const result of h.results) result.resolve({ kind: "cancelled", cause: "owner-close" });
 	for (const cleanup of h.cleanups) cleanup.resolve({ kind: "reaped" });
 	await h.supervisor.closeTaskOwner(h.owner, "session-close");
@@ -161,15 +165,20 @@ test("a settled task needs no attention and shows its result's output, or the ou
 test("an owner that is closing shows so, and its unsettled tasks need no attention", async () => {
 	const h = harness();
 	const { watch, report } = await started(h);
-	report({ kind: "attention-set", attention: inputNeeded("q1") });
-	const closing = h.supervisor.closeTaskOwner(h.owner, "session-close");
-	watch.drain();
-	assert.equal(watch.snapshot.state, "closing");
-	assert.deepEqual(watch.snapshot.tasks[0]!.attention, { kind: "none" });
-	h.results[0]!.resolve({ kind: "cancelled", cause: "owner-close" });
-	h.cleanups[0]!.resolve({ kind: "reaped" });
-	value(await closing);
-	watch.drain();
-	assert.equal(watch.snapshot.state, "closed");
-	watch.dispose();
+	let closing: ReturnType<typeof h.supervisor.closeTaskOwner> | undefined;
+	try {
+		report({ kind: "attention-set", attention: inputNeeded("q1") });
+		closing = h.supervisor.closeTaskOwner(h.owner, "session-close");
+		watch.drain();
+		assert.equal(watch.snapshot.state, "closing");
+		assert.deepEqual(watch.snapshot.tasks[0]!.attention, { kind: "none" });
+		h.results[0]!.resolve({ kind: "cancelled", cause: "owner-close" });
+		h.cleanups[0]!.resolve({ kind: "reaped" });
+		value(await closing);
+		watch.drain();
+		assert.equal(watch.snapshot.state, "closed");
+	} finally {
+		await closeAll(h);
+		await closing;
+	}
 });
