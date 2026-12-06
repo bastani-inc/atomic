@@ -211,16 +211,30 @@ describe("saving a mounted Windows worktree through a shadow copy", () => {
 		assert.equal(parse(windowsReleaseCheckpointScript("{6E1E8B6A-2D4C-4C59-9B87-6E0D4F1B3A11}")), "");
 		assert.equal(parse(windowsShadowCopyProbeScript("C:\\Users\\O'Brien\\images")), "");
 		assert.equal(
-			parse(windowsLeftoverShadowCleanupScript("C:\\Users\\O'Brien\\images\\wt.vhdx", new Date(0).toISOString())),
+			parse(
+				windowsLeftoverShadowCleanupScript(
+					"C:\\Users\\O'Brien\\images\\wt.vhdx",
+					"{6E1E8B6A-2D4C-4C59-9B87-6E0D4F1B3A11}",
+				),
+			),
 			"",
 		);
 		assert.equal(
 			parse(
-				windowsLeftoverShadowCleanupScript(
-					"C:\\images\\wt.vhdx",
-					new Date(0).toISOString(),
-					"{6E1E8B6A-2D4C-4C59-9B87-6E0D4F1B3A11}",
-				),
+				windowsLeftoverShadowCleanupScript("C:\\images\\wt.vhdx", "{6E1E8B6A-2D4C-4C59-9B87-6E0D4F1B3A11}", {
+					pid: 4242,
+					startedAt: new Date(0).toISOString(),
+				}),
+			),
+			"",
+		);
+		assert.equal(
+			parse(
+				windowsCheckpointImageScript("C:\\images\\wt.vhdx", "C:\\wt", {
+					markerPath: "C:\\images\\.wt.vhdx.shadow.json",
+					startedAt: new Date(0).toISOString(),
+					pid: 4242,
+				}),
 			),
 			"",
 		);
