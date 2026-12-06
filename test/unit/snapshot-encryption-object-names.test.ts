@@ -17,6 +17,8 @@ import {
 import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/local.js";
 import { sha256Bytes } from "../../packages/coding-agent/src/core/snapshot-storage/stream-utils.js";
 import { dataObjectKey, manifestObjectKey } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
+import { loadImageManifestV3 } from "../../packages/coding-agent/src/core/snapshots/capture.js";
+import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
 
 async function filesUnder(root: string): Promise<string[]> {
 	const out: string[] = [];
@@ -109,7 +111,7 @@ describe("client-side encrypted snapshot storage names objects without revealing
 			() => reader.get(manifestObjectKey("snap-a")),
 			(error: unknown) =>
 				error instanceof SnapshotStoreError &&
-				error.code === "corrupt" &&
+				error.code === "invalid-setting" &&
 				error.message.includes(writer.keyFingerprint) &&
 				error.message.includes(reader.keyFingerprint) &&
 				writer.keyFingerprint !== reader.keyFingerprint,
@@ -158,7 +160,7 @@ describe("client-side encrypted snapshot storage names objects without revealing
 			() => store.get(manifestObjectKey("snap-old")),
 			(error: unknown) =>
 				error instanceof SnapshotStoreError &&
-				error.code === "corrupt" &&
+				error.code === "invalid-setting" &&
 				/earlier version of Atomic/u.test(error.message) &&
 				/new snapshot storage location/u.test(error.hint),
 		);
@@ -191,5 +193,67 @@ describe("client-side encrypted snapshot storage names objects without revealing
 		assert.match(result.deleted[0]!, /^data\/keyed\//u);
 		assert.deepEqual(await store.get(dataObjectKey(sha256Bytes(live))), live);
 		assert.equal(await store.head(dataObjectKey(sha256Bytes(orphan))), undefined);
+	});
+
+	it("refuses reading or writing a data object by its stored name, and lets collection list, stat and delete it", async () => {
+		const root = join(tempDir, "store");
+		const store = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(9));
+		const payload = bytes("a chunk");
+		const sha = sha256Bytes(payload);
+		await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+		const stored = store.storedObjectKey(dataObjectKey(sha));
+		const refused = (error: unknown) => error instanceof SnapshotStoreError && error.code === "invalid-key";
+		await assert.rejects(
+			() => store.putIfAbsent(stored, bytes("plaintext"), { sha256: sha256Bytes(bytes("plaintext")), size: 9 }),
+			refused,
+		);
+		await assert.rejects(() => store.get(stored), refused);
+		await assert.rejects(() => store.getToFile(stored, join(tempDir, "out.bin")), refused);
+		await assert.rejects(() => store.touch(stored), refused);
+		assert.ok(await store.head(stored));
+		const deleted = await store.deleteMany([stored]);
+		assert.deepEqual(deleted.deleted, [stored]);
+		assert.equal(await store.head(dataObjectKey(sha)), undefined);
+	});
+
+	it("names the setting to change when a manifest is read without its key, or with another key, never damage", async () => {
+		const root = join(tempDir, "store");
+		const writer = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(10));
+		const manifest = bytes(JSON.stringify({ version: 3 }));
+		const sha = sha256Bytes(manifest);
+		await writer.putIfAbsent(manifestObjectKey("snap-x"), manifest, { sha256: sha, size: manifest.byteLength });
+		const isSetting = (fingerprints: readonly string[]) => (error: unknown) =>
+			error instanceof SnapshotError &&
+			error.code === "invalid-setting" &&
+			fingerprints.every((fingerprint) => error.message.includes(fingerprint)) &&
+			!error.message.includes("new chain");
+		await assert.rejects(
+			() => loadImageManifestV3(new LocalSnapshotObjectStore(root), "snap-x", sha),
+			isSetting([writer.keyFingerprint]),
+		);
+		const other = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(11));
+		await assert.rejects(
+			() => loadImageManifestV3(other, "snap-x", sha),
+			isSetting([writer.keyFingerprint, other.keyFingerprint]),
+		);
+	});
+
+	it("repairs a data object whose stored copy names another key ID, which under its keyed name can only be damage", async () => {
+		const root = join(tempDir, "store");
+		const store = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(12));
+		const payload = bytes("a chunk whose header gets damaged");
+		const sha = sha256Bytes(payload);
+		await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+		const path = join(root, store.storedObjectKey(dataObjectKey(sha)));
+		const damaged = await readFile(path);
+		damaged.fill(0xee, 8, 16);
+		await writeFile(path, damaged);
+		await assert.rejects(
+			() => store.get(dataObjectKey(sha)),
+			(error: unknown) => error instanceof SnapshotStoreError && error.code === "invalid-setting",
+		);
+		const again = await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+		assert.equal(again.created, true);
+		assert.deepEqual(await store.get(dataObjectKey(sha)), payload);
 	});
 });

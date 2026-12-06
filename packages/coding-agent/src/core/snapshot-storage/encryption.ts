@@ -304,9 +304,9 @@ export function decryptSnapshotPayload(
 	keys: SnapshotEncryptionKeys,
 	storageUrl: string,
 ): Uint8Array {
-	const refuse = (summary: string, hint: string): never => {
+	const refuse = (summary: string, hint: string, code: "corrupt" | "invalid-setting" = "corrupt"): never => {
 		throw new SnapshotStoreError({
-			code: "corrupt",
+			code,
 			storageUrl,
 			key,
 			operation: "decrypt",
@@ -315,8 +315,10 @@ export function decryptSnapshotPayload(
 			retryable: false,
 		});
 	};
+	// Encryption settings that don't match how the storage was written are a setting to change, not damage.
+	const mismatch = (summary: string, hint: string): never => refuse(summary, hint, "invalid-setting");
 	if (startsWithBytes(envelope, EARLIER_ENVELOPE_MAGIC)) {
-		refuse(
+		mismatch(
 			`Snapshot object "${key}" was encrypted by an earlier version of Atomic, which stored encrypted objects under names this version doesn't read`,
 			"Point snapshots.storage at a new snapshot storage location, or empty this one, and save again.",
 		);
@@ -338,9 +340,9 @@ export function decryptSnapshotPayload(
 		envelope.subarray(ENVELOPE_MAGIC.byteLength, ENVELOPE_MAGIC.byteLength + KEY_ID_BYTES),
 	).toString("hex");
 	if (writtenKeyId !== ourKeyId) {
-		refuse(
+		mismatch(
 			`Snapshot object "${key}" was encrypted with the key whose key ID is ${writtenKeyId}, but this storage was opened with the key whose key ID is ${ourKeyId}`,
-			"Open this storage with the key it was written with, from ATOMIC_SNAPSHOTS_ENCRYPTION_KEY or snapshots.encryption.keyFile. A key ID names a key without revealing it.",
+			"Open this storage with the key it was written with, from ATOMIC_SNAPSHOTS_ENCRYPTION_KEY or snapshots.encryption.keyFile (a key ID names a key without revealing it). If this is that key, the object is damaged.",
 		);
 	}
 	const ivStart = ENVELOPE_MAGIC.byteLength + KEY_ID_BYTES;
@@ -428,6 +430,24 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	/**
+	 * Refuses reading or writing an object by its stored name, `data/keyed/...`: only listing, deleting and reading
+	 * its metadata may name it so, as collection does. Through that name an object would be read or written without
+	 * encryption.
+	 */
+	private refuseStoredName(key: string, operation: string): void {
+		if (!key.startsWith(KEYED_DATA_OBJECT_PREFIX)) return;
+		throw new SnapshotStoreError({
+			code: "invalid-key",
+			storageUrl: this.url,
+			key,
+			operation,
+			summary: `"${key}" is the stored name of an encrypted data object, which is read and written only by its content address`,
+			hint: "Pass the object's content address (data/sha256/XX/SHA256); the encrypted store maps it to its stored name.",
+			retryable: false,
+		});
+	}
+
+	/**
 	 * The name `key` is stored under: a data object's content address becomes its keyed name; every other key, and a
 	 * keyed name itself (as collection lists them), stays as it is.
 	 */
@@ -451,6 +471,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		source: SnapshotByteSource,
 		options: SnapshotPutIfAbsentOptions,
 	): Promise<SnapshotPutIfAbsentResult> {
+		this.refuseStoredName(key, "putIfAbsent");
 		if (!shouldEncryptKey(key)) {
 			return this.inner.putIfAbsent(key, source, options);
 		}
@@ -574,7 +595,12 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 				};
 			}
 		} catch (error) {
-			if (!(error instanceof SnapshotStoreError && error.code === "corrupt")) {
+			// Under this store's keyed name, an object another key ID wrote can only be a damaged one: repair it too.
+			const damaged =
+				error instanceof SnapshotStoreError &&
+				(error.code === "corrupt" ||
+					(error.code === "invalid-setting" && sha256FromDataObjectKey(key) !== undefined));
+			if (!damaged) {
 				throw error;
 			}
 		}
@@ -668,6 +694,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async get(key: string, options?: SnapshotGetOptions): Promise<Uint8Array | undefined> {
+		this.refuseStoredName(key, "get");
 		if (!shouldEncryptKey(key)) {
 			return this.inner.get(key, options);
 		}
@@ -699,6 +726,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async getToFile(key: string, destPath: string, options?: SnapshotGetToFileOptions): Promise<boolean> {
+		this.refuseStoredName(key, "getToFile");
 		if (!shouldEncryptKey(key)) {
 			return this.inner.getToFile(key, destPath, options);
 		}
@@ -750,6 +778,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async touch(key: string, options?: SnapshotTouchOptions): Promise<boolean> {
+		this.refuseStoredName(key, "touch");
 		// Inner store holds ciphertext, so omit plaintext expectedSha256 when delegating touch.
 		return this.inner.touch(this.storedObjectKey(key), { signal: options?.signal });
 	}
