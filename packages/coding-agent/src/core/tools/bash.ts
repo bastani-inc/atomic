@@ -421,6 +421,9 @@ export const BASH_SHELL_PRESENTATION: ShellToolPresentation = {
 	tempFilePrefix: `${APP_NAME}-bash`,
 };
 const BASH_UPDATE_THROTTLE_MS = 100;
+/** Told to the model when its commands get what the user's shell startup files define. */
+const BASH_SHELL_STARTUP_DESCRIPTION =
+	" Commands get the aliases, functions and PATH from the user's shell startup files (unless the user turned that off), as in the user's own terminal; run `command NAME` to skip an alias or function.";
 function formatBashCall(
 	args: { command?: string; timeout?: number | null; action?: string | null; id?: string | null } | undefined,
 	prompt: string,
@@ -511,7 +514,8 @@ export function createBashToolDefinition(
 		detachable: (args) => args.action === "wait" && args.budgetMs == null,
 		label: "bash",
 		description:
-			'Execute a shell command with optional PTY handling and foreground/background observation, or observe a command that continued in the background with only action: "wait", id, and optional budgetMs. Omitted command wait uses owner policy (default 10s). A command runs until it exits or is stopped unless timeout sets a deadline in seconds; observation never stops it. A background command can run indefinitely, such as a dev server; stop it with kill. Background and existing-task waits require a supported task owner; unbound foreground execution waits until completion.',
+			'Execute a shell command with optional PTY handling and foreground/background observation, or observe a command that continued in the background with only action: "wait", id, and optional budgetMs. Omitted command wait uses owner policy (default 10s). A command runs until it exits or is stopped unless timeout sets a deadline in seconds; observation never stops it. A background command can run indefinitely, such as a dev server; stop it with kill. Background and existing-task waits require a supported task owner; unbound foreground execution waits until completion.' +
+			(options?.shellStartup ? BASH_SHELL_STARTUP_DESCRIPTION : ""),
 		promptSnippet: bashToolSystemPromptContribution.snippet,
 		constrainedSampling: { type: "json_schema", strict: "prefer" },
 		promptGuidelines: exposeSessionEnvironment ? [...bashToolSystemPromptContribution.guidelines] : undefined,

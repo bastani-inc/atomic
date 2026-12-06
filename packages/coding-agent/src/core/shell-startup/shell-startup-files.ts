@@ -12,8 +12,8 @@
  * when the session closes; nothing a startup file prints or defines is logged or added to the session.
  */
 import { randomBytes } from "node:crypto";
-import { open, readFile, rm } from "node:fs/promises";
-import { basename, isAbsolute, join, win32 } from "node:path";
+import { mkdir, open, readFile, rm } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, win32 } from "node:path";
 import { createChildProcessEnvironment, waitForChildProcess } from "../../utils/child-process.ts";
 import {
 	getPowerShellConfigAsync,
@@ -23,7 +23,7 @@ import {
 } from "../../utils/shell.ts";
 import { bashPath } from "../resume/blueprint/envrc.ts";
 import { pathExists } from "../tools/path-utils.ts";
-import { ensureSessionTempDirAsync, SESSION_TEMP_FILE_MODE } from "../tools/session-temp-dir.ts";
+import { ensureSessionTempDirAsync, SESSION_TEMP_DIR_MODE, SESSION_TEMP_FILE_MODE } from "../tools/session-temp-dir.ts";
 import {
 	bashCaptureScript,
 	parsePosixCapture,
@@ -36,7 +36,13 @@ import {
 	zshCaptureScript,
 } from "./definitions.ts";
 import { explainMissingCommands } from "./hint.ts";
-import { mergePathList, renderBashReplay, renderPowerShellReplay, renderZshReplay } from "./replay.ts";
+import {
+	mergePathList,
+	renderBashReplay,
+	renderPowerShellReplay,
+	renderZshEnvironmentFile,
+	renderZshReplay,
+} from "./replay.ts";
 
 /** How long the user's shell gets to read its startup files, and a replay to be checked. */
 export const SHELL_STARTUP_TIMEOUT_MS = 10_000;
@@ -75,7 +81,7 @@ export interface CommandShellSetup {
 export interface LoadedShellStartup {
 	readonly target: ShellStartupTarget;
 	readonly definitions: ShellDefinitions;
-	/** The file the command's shell sources. */
+	/** The file the command's shell sources: for zsh, the `.zshenv` in the directory `ZDOTDIR` names. */
 	readonly replayFile: string;
 	/** Every file written, for deletion. */
 	readonly files: readonly string[];
@@ -135,7 +141,7 @@ async function runShell(
 			stdin: "ignore",
 		});
 	} catch {
-		throw new ShellStartupError(`${executableName(shell)} could not be started`);
+		throw new ShellStartupError(`${executableName(shell)} couldn't be started`);
 	}
 	const { child } = process_;
 	const stdout: Buffer[] = [];
@@ -275,20 +281,18 @@ async function captureDefinitions(
 	const name = executableName(target.source);
 	const result = await runShell(target.source, args, options);
 	if (result.timedOut)
-		throw new ShellStartupError(
-			`${name} didn't finish reading your startup files within ${SHELL_STARTUP_TIMEOUT_MS / 1000} seconds`,
-		);
+		throw new ShellStartupError(`${name} took longer than ${SHELL_STARTUP_TIMEOUT_MS / 1000} seconds to start`);
 	let text: string;
 	try {
 		text = await readFile(record, "utf8");
 	} finally {
 		await rm(record, { force: true });
 	}
-	if (text === "") throw new ShellStartupError(`${name} exited before it recorded what your startup files define`);
+	if (text === "") throw new ShellStartupError(`${name} exited while starting`);
 	try {
 		return target.family === "powershell" ? parsePowerShellCapture(text) : parsePosixCapture(target.family, text);
 	} catch {
-		throw new ShellStartupError(`${name} recorded what your startup files define in a form Atomic can't read`);
+		throw new ShellStartupError(`Atomic couldn't read what ${name} recorded`);
 	}
 }
 
@@ -321,8 +325,18 @@ export async function loadShellStartup(
 				const zshFile = await writePrivateFile(dir, "shell-startup.zsh", renderZshReplay(definitions, { isolate }));
 				written.push(zshFile);
 				clean = await replaysCleanly("zsh", target.source, zshFile, { ...run, noStartupFiles: true });
-				if (target.runner === "zsh") replayFile = zshFile;
-				else {
+				if (target.runner === "zsh") {
+					const zdotdir = join(dir, `shell-startup-zdotdir-${randomBytes(8).toString("hex")}`);
+					await mkdir(zdotdir, { mode: SESSION_TEMP_DIR_MODE });
+					written.push(zdotdir);
+					replayFile = join(zdotdir, ".zshenv");
+					const handle = await open(replayFile, "wx", SESSION_TEMP_FILE_MODE);
+					try {
+						await handle.writeFile(renderZshEnvironmentFile(zshFile, options.env.ZDOTDIR), "utf8");
+					} finally {
+						await handle.close();
+					}
+				} else {
 					replayFile = await writePrivateFile(
 						dir,
 						"shell-startup.sh",
@@ -341,13 +355,15 @@ export async function loadShellStartup(
 			}
 			files.push(...written);
 			if (clean) return { target, definitions, replayFile, files };
-			await Promise.all(written.map((file) => rm(file, { force: true })));
+			await Promise.all(written.map((file) => rm(file, { force: true, recursive: true })));
 		}
-		throw new ShellStartupError(`${executableName(target.runnerPath)} couldn't load what your startup files define`);
+		throw new ShellStartupError(
+			`${executableName(target.runnerPath)} couldn't load what ${executableName(target.source)} defines`,
+		);
 	} catch (error) {
-		await Promise.all(files.map((file) => rm(file, { force: true })));
+		await Promise.all(files.map((file) => rm(file, { force: true, recursive: true })));
 		if (error instanceof ShellStartupError) throw error;
-		throw new ShellStartupError("Atomic couldn't write its private copy of what your startup files define");
+		throw new ShellStartupError("Atomic couldn't save its private copy");
 	}
 }
 
@@ -418,7 +434,8 @@ export class ShellStartupFiles {
 						env: await this.options.env(),
 						signal: controller.signal,
 					});
-					if (this.disposed) await Promise.all(loaded.files.map((file) => rm(file, { force: true })));
+					if (this.disposed)
+						await Promise.all(loaded.files.map((file) => rm(file, { force: true, recursive: true })));
 					else this.entries.set(key, { state: "ready", loaded });
 				} catch (error) {
 					const reason = error instanceof ShellStartupError ? error.message : "the load failed";
@@ -451,15 +468,16 @@ export class ShellStartupFiles {
 			entry.noticePending = false;
 			const label = target.family === "powershell" ? "PowerShell profile" : `${target.family} startup files`;
 			return {
-				notice: `Note: Atomic couldn't load the aliases, functions and PATH from your ${label} (${entry.reason}), so commands run without them. See ${TROUBLESHOOTING_URL}, or set "loadShellStartupFiles": false in settings.json to stop loading them.`,
+				notice: `Note: commands run without the aliases, functions and PATH from your ${label} because ${entry.reason}. To fix this, see ${TROUBLESHOOTING_URL}.`,
 				applyEnvironment: () => {},
 				explain: async () => [],
 			};
 		}
 		const { loaded } = entry;
 		return {
-			prefix: replayPrefix(loaded.target.runner, loaded.replayFile),
+			...(loaded.target.runner === "zsh" ? {} : { prefix: replayPrefix(loaded.target.runner, loaded.replayFile) }),
 			applyEnvironment: (env) => {
+				if (loaded.target.runner === "zsh") env.ZDOTDIR = dirname(loaded.replayFile);
 				setEnvironmentList(env, "PATH", loaded.definitions.path);
 				if (loaded.target.family === "powershell")
 					setEnvironmentList(env, "PSModulePath", loaded.definitions.modulePath);
@@ -481,6 +499,6 @@ export class ShellStartupFiles {
 		const files: string[] = [];
 		for (const entry of this.entries.values()) if (entry.state === "ready") files.push(...entry.loaded.files);
 		this.entries.clear();
-		await Promise.all(files.map((file) => rm(file, { force: true })));
+		await Promise.all(files.map((file) => rm(file, { force: true, recursive: true })));
 	}
 }

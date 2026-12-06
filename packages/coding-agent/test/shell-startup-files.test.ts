@@ -201,7 +201,10 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 
 			assert.ok(Date.now() - started < SHELL_STARTUP_TIMEOUT_MS + 5_000);
 			assert.equal(first?.prefix, undefined);
-			assert.match(first?.notice ?? "", /didn't finish reading your startup files within 10 seconds/);
+			assert.match(
+				first?.notice ?? "",
+				/^Note: commands run without the aliases, functions and PATH from your bash startup files because bash took longer than 10 seconds to start\. To fix this, see https:\/\/docs\.bastani\.ai\/shell-aliases#troubleshooting\.$/,
+			);
 			assert.equal(second, undefined);
 			assert.equal(runWith(first, "echo plain").output, "plain\n");
 			await files.dispose();
