@@ -314,7 +314,6 @@ When you go back in a conversation, you can also take the worktree's files back 
 
 Before you begin:
 
-- Use Linux. On macOS and Windows, Atomic doesn't offer this yet (see [Restore files on macOS and Windows](#restore-files-on-macos-and-windows)).
 - Stop the dev servers, file watchers, editors, and other programs that use the worktree, and leave the worktree in your other shells. The shell you started Atomic from can stay where it is, but programs you started from it count, such as a dev server an extension started after a wake. If another program has a file open in the worktree, its current folder there, or its program file there, Atomic restores nothing and names it, for example `vim (pid 4127)`. Atomic can only see the programs your account runs and may inspect, so stop programs that other accounts or containers run in the worktree yourself.
 
 To restore an earlier point's files from the terminal UI:
@@ -335,10 +334,11 @@ Atomic restores the files in place, so the worktree stays mounted. It keeps ever
 - Atomic moves each file it replaces into a private folder at the top of the worktree first (`.atomic-restore-files-…`), checks it there, and removes it only at the end. A file a program wrote meanwhile, even through a file it already had open, goes back where it was. If something else is at that path by then, Atomic keeps both: the file stays in the private folder under `kept/` and its own path.
 - If a program starts using the worktree during the restore, Atomic names it, doesn't call the restore a success, and keeps every file it replaced or removed in the private folder instead of deleting it, since the program may still write to one. Delete the folder once that program is done.
 - Atomic never follows a link out of the worktree. If a program swaps a folder for a link during the restore, Atomic stops or keeps writing inside the worktree, and the swapped path shows up as a difference.
+- One race is left: a program that changes a folder's permissions at the very moment Atomic sets them can have its change replaced. No file content is affected.
 
 When any of this happens, the warning lists the paths and programs. Stop those programs, then restore again.
 
-This needs the same root or `sudo` access as mounting a worktree. A worktree that a host mounts through `snapshots.mountHelper` or an SDK `mountController` is refused with `privileges`; restore it from the host with `atomic snapshots rollback`.
+Restoring attaches two saved versions read-only, so it needs what attaching a worktree needs: root or `sudo` on Linux, an administrator account on Windows. A worktree that a host mounts through `snapshots.mountHelper` or an SDK `mountController` is refused with `privileges`; restore it from the host with `atomic snapshots rollback`.
 
 #### If a restore stops part way
 
@@ -346,13 +346,15 @@ If Atomic can't save your current files first, it restores nothing and says why;
 
 To finish the restore, open `/tree`, select the point you went to (it can be the point you're at), and choose **Restore files**. To go back instead, select where you were and choose **Restore files**. Either way, Atomic saves the files as they are first. A restore at the point you're at has no other point holding the files from before it, so its status line gives the way back as a rollback command to run after you quit Atomic.
 
-#### Restore files on macOS and Windows {#restore-files-on-macos-and-windows}
+A restore whose process was killed can also leave its read-only copies of saved versions attached in Atomic's state folder. The next session that opens in the worktree, or `atomic snapshots status`, detaches them and says so. A copy it can't detach safely (something else is attached at its folder) stays, and the message names it with the command that detaches it.
 
-On macOS and Windows, `/tree` and `/fork` don't offer to restore files yet, and the SDK and RPC refuse with `os-mismatch` without changing anything. To make the worktree hold an earlier version's files there, quit Atomic (it saves your current files first), then run the rollback command from the error outside the worktree, for example:
+#### How it differs by operating system
 
-```bash
-cd .. && atomic snapshots rollback --generation 3 --worktree ./my-worktree
-```
+Restoring files works the same way on Linux, macOS, and Windows, except for how Atomic finds the programs using the worktree and a few limits of each system:
+
+- **Linux:** Atomic finds the programs using the worktree in `/proc`.
+- **macOS:** Atomic asks `lsof` which programs have a file, their current folder, or their program on the worktree's volume. The saves before and after the restore detach the worktree for a moment, as every save on macOS does, and Atomic's terminal UI waits outside the worktree meanwhile. If the shell that started Atomic is inside the worktree, it's left in the folder underneath; Atomic says so and gives the `cd` command that takes it back after you quit.
+- **Windows:** Atomic finds programs whose program file is in the worktree and, through the Restart Manager, programs holding its most recently written files or any file the restore moved out of the way. Windows also refuses to move a file a program opened without allowing that; Atomic leaves that file as it is and lists it. Making a link needs Developer Mode or an administrator account; a link Atomic can't make is listed as a difference. The saves before and after the restore detach the worktree for a moment, as every save on Windows does, and Atomic's terminal UI waits outside the worktree meanwhile. Windows doesn't say which program has its current folder inside the worktree, and such a program, for example a Command Prompt started there, keeps Windows from detaching it: the restore is refused and nothing changes. Leave the worktree in other shells first.
 
 ### Start programs again after a wake {#start-programs-again-after-a-wake}
 

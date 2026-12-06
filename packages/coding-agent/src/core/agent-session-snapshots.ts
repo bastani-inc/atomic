@@ -30,6 +30,7 @@ import {
 	beginRestoreFiles,
 	changeFolderCommand,
 	commandInFolder,
+	detachLeftoverRestoreCopies,
 	forgetInterruptedRestoreFiles,
 	interruptedRestoreFiles,
 	isLegacySnapshotEntry,
@@ -204,12 +205,14 @@ export async function openSessionSnapshots(options: {
 	}
 	const opened = await openNoticeText(report, options);
 	const interrupted = await interruptedRestoreNotice(report, options);
+	const leftovers =
+		report.status === "restored" || report.status === "current" ? await leftoverCopiesNotice(options) : undefined;
 	const olderFormat =
 		(hasUnsweptLegacySnapshots || hasRemovedLegacyTombstones) &&
 		!(report.status === "conversation-only" && report.why === "older-format")
 			? OLDER_FORMAT_NOTICE
 			: undefined;
-	const notice = [opened, interrupted, olderFormat].filter((line) => line !== undefined).join(" ");
+	const notice = [opened, interrupted, leftovers, olderFormat].filter((line) => line !== undefined).join(" ");
 	if (notice === "") return { report };
 	return (await openNoticeStored(options.sessionManager, report, notice))
 		? { report, notice, noticeStored: true }
@@ -323,6 +326,33 @@ async function interruptedRestoreNotice(
 	const marker = await interruptedRestoreFiles(options).catch(() => undefined);
 	if (marker === undefined) return undefined;
 	return `Restoring this worktree's files to version ${marker.targetGeneration} stopped part way, so some files are from it and some from before; Atomic left them as they are. ${interruptedRestoreChoicesText(marker.previousGeneration)}`;
+}
+
+/**
+ * Detaches the read-only copies of saved versions that restores of files left attached when their process ended, and
+ * returns the line to show about it; `undefined` when there were none.
+ */
+async function leftoverCopiesNotice(options: {
+	readonly cwd: string;
+	readonly agentDir: string;
+	readonly snapshots: SnapshotSdkOptions | undefined;
+}): Promise<string | undefined> {
+	const copies = await detachLeftoverRestoreCopies(options).catch(() => []);
+	const detached = copies.filter((copy) => copy.detached).length;
+	const lines = [
+		...(detached > 0
+			? [
+					`A restore of files that stopped part way had left ${detached === 1 ? "a read-only copy of a saved version" : `${detached} read-only copies of saved versions`} attached; Atomic detached ${detached === 1 ? "it" : "them"}.`,
+				]
+			: []),
+		...copies
+			.filter((copy) => !copy.detached)
+			.map(
+				(copy) =>
+					`A restore of files that stopped part way left a read-only copy attached at "${copy.folder}" that Atomic couldn't detach: ${copy.problem}`,
+			),
+	];
+	return lines.length === 0 ? undefined : lines.join(" ");
 }
 
 /** How a person finishes a restore of files that stopped part way, or goes back to the files from before it. */
@@ -613,12 +643,14 @@ export async function runSessionSnapshotSave(
 		await recordSessionSnapshotPointer(session, report).catch(() => {});
 		const warnLowDiskSpace = report.lowDiskSpace !== undefined && notices.lowDiskSpaceAnnounced !== true;
 		if (warnLowDiskSpace) notices.lowDiskSpaceAnnounced = true;
-		session._emit({
-			type: "snapshot_saved",
-			reason,
-			report,
-			...(warnLowDiskSpace && report.lowDiskSpace ? { notice: lowDiskSpaceNotice(report.lowDiskSpace) } : {}),
-		});
+		const notice = [
+			...(warnLowDiskSpace && report.lowDiskSpace ? [lowDiskSpaceNotice(report.lowDiskSpace)] : []),
+			// The save that ends a session says this itself, once the screen has stopped.
+			...(reason !== "release" && report.forcedWhileInUse?.length
+				? [shellLeftBehindNotice(session._cwd, "after quitting")]
+				: []),
+		].join(" ");
+		session._emit({ type: "snapshot_saved", reason, report, ...(notice ? { notice } : {}) });
 		return report;
 	}
 	if (reason !== "turn-end") {
@@ -695,10 +727,12 @@ export async function beginSessionRestoreFiles(
 		signal: options.signal,
 		onProgress: options.onProgress,
 		saveCurrent: async () => {
+			const forceWhenOnlyHeldBy = await sessionHoldersWhereSavesDetach();
 			const saved = await runSessionSnapshotSave(session, {
 				reason: "manual",
 				stopBackgroundWork: true,
 				keepMounted: true,
+				...(forceWhenOnlyHeldBy ? { forceWhenOnlyHeldBy } : {}),
 				signal: options.signal,
 			});
 			if (!saved.saved) throw saved.error;
@@ -713,8 +747,26 @@ export async function saveRestoredFiles(
 	session: AgentSessionInternalSurface,
 	signal?: AbortSignal,
 ): Promise<number | undefined> {
-	const saved = await runSessionSnapshotSave(session, { reason: "manual", keepMounted: true, signal });
+	const forceWhenOnlyHeldBy = await sessionHoldersWhereSavesDetach();
+	const saved = await runSessionSnapshotSave(session, {
+		reason: "manual",
+		keepMounted: true,
+		...(forceWhenOnlyHeldBy ? { forceWhenOnlyHeldBy } : {}),
+		signal,
+	});
 	return saved.saved ? saved.generation : undefined;
+}
+
+/**
+ * On macOS and Windows a save detaches the worktree, and the processes that run the session may sit in it holding only
+ * their current folder: this process and the ones that started it (the terminal UI, the shell). They don't stop such a
+ * save; any other program using the worktree, a command Atomic started included, does. `undefined` on Linux, where a
+ * save doesn't detach the worktree.
+ */
+async function sessionHoldersWhereSavesDetach(): Promise<readonly number[] | undefined> {
+	return process.platform === "darwin" || process.platform === "win32"
+		? await sessionProcessIds().catch(() => [process.pid, process.ppid])
+		: undefined;
 }
 
 /** The entry a move to `entryId` lands on: the point before a message the person sent, otherwise the entry itself. */
@@ -826,6 +878,15 @@ export async function closeSessionWithSnapshots(
 	}
 	await this.dispose();
 	return report;
+}
+
+/**
+ * What a person reads after a save detached the worktree while the shell that started Atomic had its current folder in
+ * it (macOS and Windows): the shell stays in the folder underneath until it changes into the worktree again, which it
+ * can do once Atomic has quit (`after quitting`) or right away, Atomic having ended (`now`).
+ */
+function shellLeftBehindNotice(cwd: string, when: "now" | "after quitting"): string {
+	return `Your shell is still in the folder the worktree was detached from to save it; ${when === "now" ? "" : "after you quit Atomic, "}run \`${changeFolderCommand(cwd)}\` to see the worktree again.`;
 }
 
 /** The notice for a save at the end of a session that did not happen, with how to save by hand when the worktree was busy. */
@@ -1057,15 +1118,11 @@ export async function saveSnapshotAtSessionEnd(
 	const extensionsPid = options.engine?.getReadyEngineChildPid?.() ?? process.pid;
 	const failureNotice = (error: SnapshotError) =>
 		reported.has(error.code) ? undefined : sessionEndSaveFailedNotice(internal._cwd, error, extensionsPid);
-	// On macOS and Windows the save detaches the worktree, and the shell that started Atomic is usually inside it,
-	// holding only its current folder there: this process and the processes that started it don't stop this save. The
-	// session's background work stops first (stopBackgroundWork), and any program still using the worktree, a command
-	// Atomic started and an engine that couldn't step out included, does. Linux saves such a worktree without detaching
-	// it.
-	const forceWhenOnlyHeldBy =
-		process.platform === "darwin" || process.platform === "win32"
-			? await sessionProcessIds().catch(() => [process.pid, process.ppid])
-			: undefined;
+	// The shell that started Atomic is usually inside the worktree, holding only its current folder there: it doesn't
+	// stop this save (see sessionHoldersWhereSavesDetach). The session's background work stops first
+	// (stopBackgroundWork), and any program still using the worktree, a command Atomic started and an engine that
+	// couldn't step out included, does.
+	const forceWhenOnlyHeldBy = await sessionHoldersWhereSavesDetach();
 	// Where the save may detach the worktree, the processes that run the session leave it for the save (the engine is
 	// asked to; the controller moves this process out). From before the save starts until each of them is back in the
 	// worktree it sees mounted, the shutdown hooks of extensions the person added don't run there. Where the save can't
@@ -1124,11 +1181,7 @@ export async function saveSnapshotAtSessionEnd(
 	if (report.saved) {
 		const notices = [
 			// The shell that started Atomic still has the folder underneath the worktree as its current folder.
-			...(report.forcedWhileInUse?.length
-				? [
-						`Your shell is still in the folder the worktree was detached from to save it; run \`${changeFolderCommand(internal._cwd)}\` to see the worktree again.`,
-					]
-				: []),
+			...(report.forcedWhileInUse?.length ? [shellLeftBehindNotice(internal._cwd, "now")] : []),
 			...(report.writtenWhileDetached ? [writtenWhileDetachedNotice(report.writtenWhileDetached)] : []),
 		];
 		return notices.length > 0 ? { report, notice: notices.join(" ") } : { report };

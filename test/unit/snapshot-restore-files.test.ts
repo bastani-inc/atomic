@@ -10,6 +10,7 @@ import {
 	readdirSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	writeFileSync,
 	writeSync,
@@ -25,7 +26,11 @@ import {
 	saveSnapshot,
 } from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
-import { attachImageReadOnly } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
+import {
+	assertUnmountedFolder,
+	attachImageReadOnly,
+	detachLeftoverReadOnlyCopy,
+} from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	readRestoreFilesMarker,
 	resolveWorktreeStateDir,
@@ -33,6 +38,7 @@ import {
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import {
 	beginRestoreFiles,
+	detachLeftoverRestoreCopies,
 	interruptedRestoreFiles,
 	restoreFilesInPlace,
 } from "../../packages/coding-agent/src/core/snapshots/restore-files.js";
@@ -308,6 +314,98 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 		assert.equal(readFileSync(join(outside, "keep.txt"), "utf8"), "outside\n");
 	});
 
+	test("a killed restore's copies named by their records are detached when asked (as a session's start does), and another mount is left with the command that detaches it", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		const tag = await tempOwnerTag();
+		const plantCopy = async (staging: string, attachedImage: string, recordedImage: string) => {
+			const copyDir = join(staging, "target");
+			mkdirSync(join(copyDir, "files"), { recursive: true });
+			copyFileSync(join(stateDir, "worktree.img"), attachedImage);
+			writeFileSync(
+				join(copyDir, "copy.json"),
+				JSON.stringify({ version: 1, format: "xfs-raw", imagePath: recordedImage, folder: join(copyDir, "files") }),
+			);
+			await attachImageReadOnly(attachedImage, "xfs-raw", join(copyDir, "files"));
+			cleanups.push(() => unmount(join(copyDir, "files")));
+		};
+		const named = join(stateDir, `.atomic-restore-files-2147483646-${tag}-AbCdEf`);
+		await plantCopy(named, join(named, "target", "generation.img"), join(named, "target", "generation.img"));
+		// Here the record names one image, but another is attached at its folder.
+		const foreign = join(stateDir, `.atomic-restore-files-2147483645-${tag}-AbCdEf`);
+		mkdirSync(join(foreign, "target"), { recursive: true });
+		await plantCopy(foreign, join(foreign, "other.img"), join(foreign, "target", "generation.img"));
+
+		const leftovers = await detachLeftoverRestoreCopies({
+			cwd: wt.cwd,
+			snapshots: wt.snapshots,
+			agentDir: wt.agentDir,
+			env: {},
+		});
+
+		const foreignFolder = join(foreign, "target", "files");
+		assert.deepEqual(
+			leftovers
+				.map((copy) => ({ folder: copy.folder, detached: copy.detached }))
+				.sort((a, b) => a.folder.localeCompare(b.folder)),
+			[
+				{ folder: foreignFolder, detached: false },
+				{ folder: join(named, "target", "files"), detached: true },
+			].sort((a, b) => a.folder.localeCompare(b.folder)),
+		);
+		assert.equal(existsSync(named), false, "the detached copy's folder is gone");
+		assert.match(leftovers.find((copy) => !copy.detached)?.problem ?? "", /sudo umount/u);
+		assert.equal(existsSync(join(foreignFolder, "app.js")), true, "the other mount is still there");
+	});
+
+	test("a leftover copy whose lookup fails, or whose folder has another mount, is never removed", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		const tag = await tempOwnerTag();
+		const lookup = { cwd: wt.cwd, snapshots: wt.snapshots, agentDir: wt.agentDir, env: {} };
+		// Its record names a macOS copy: the lookup can't run here, which is not "nothing attached".
+		const unchecked = join(stateDir, `.atomic-restore-files-2147483644-${tag}-AbCdEf`, "target");
+		mkdirSync(join(unchecked, "files"), { recursive: true });
+		writeFileSync(join(unchecked, "files", "inside.txt"), "kept\n");
+		writeFileSync(
+			join(unchecked, "copy.json"),
+			JSON.stringify({
+				version: 1,
+				format: "apfs-sparseimage",
+				imagePath: join(unchecked, "generation.sparseimage"),
+				folder: join(unchecked, "files"),
+			}),
+		);
+		// Its record names a copy that isn't attached, but something else is mounted at the folder.
+		const mounted = join(stateDir, `.atomic-restore-files-2147483643-${tag}-AbCdEf`, "target");
+		mkdirSync(join(mounted, "files"), { recursive: true });
+		writeFileSync(
+			join(mounted, "copy.json"),
+			JSON.stringify({
+				version: 1,
+				format: "xfs-raw",
+				imagePath: join(mounted, "generation.img"),
+				folder: join(mounted, "files"),
+			}),
+		);
+		copyFileSync(join(stateDir, "worktree.img"), join(mounted, "elsewhere.img"));
+		await attachImageReadOnly(join(mounted, "elsewhere.img"), "xfs-raw", join(mounted, "files"));
+		cleanups.push(() => unmount(join(mounted, "files")));
+
+		const leftovers = await detachLeftoverRestoreCopies(lookup);
+
+		assert.deepEqual(
+			leftovers.map((copy) => copy.detached),
+			[false, false],
+		);
+		assert.equal(readFileSync(join(unchecked, "files", "inside.txt"), "utf8"), "kept\n");
+		assert.equal(existsSync(join(mounted, "files", "app.js")), true, "the other mount and its folder stay");
+	});
+
 	test("a file a running program writes after the first save is kept and reported, never overwritten", async (context) => {
 		const xfsRoot = linuxXfsRoot();
 		if (xfsRoot === undefined) return context.skip();
@@ -430,92 +528,294 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 	});
 });
 
-describe("restoring files in place where it isn't available", () => {
-	test.skipIf(process.platform === "linux")(
-		"on macOS and Windows it is refused with os-mismatch before any save, naming the way that works",
-		async () => {
-			let saves = 0;
-			await assert.rejects(
-				restoreFilesInPlace({
-					cwd: join(tmpdir(), "atomic-restore-files-anywhere", "worktree"),
-					generation: 4,
-					agentDir: join(tmpdir(), "atomic-restore-files-anywhere", "agent"),
-					env: {},
-					saveCurrent: async () => {
-						saves += 1;
-						return 5;
-					},
-					saveResult: async () => 6,
-				}),
-				(error: { code?: string; message?: string }) =>
-					error.code === "os-mismatch" &&
-					/isn't available on (macOS|Windows) yet, so nothing changed/.test(error.message ?? "") &&
-					/atomic snapshots rollback --generation 4 --worktree/.test(error.message ?? ""),
-			);
-			assert.equal(saves, 0);
-		},
-	);
+describe("restoring files in place where a host mounts the worktree", () => {
+	test("a worktree mounted by a host's controller is refused with privileges before any save", async () => {
+		const root = mkdtempSync(join(tmpdir(), "atomic-restore-files-host-"));
+		tempDirs.push(root);
+		const mounted = new Set<string>();
+		const controller: SnapshotMountController = {
+			async createImage({ imagePath, sizeBytes }) {
+				const fd = openSync(imagePath, "w");
+				try {
+					writeSync(fd, Buffer.alloc(4096, 0x11), 0, 4096, 0);
+					writeSync(fd, Buffer.from("END!"), 0, 4, sizeBytes - 4);
+				} finally {
+					closeSync(fd);
+				}
+			},
+			async mount({ mountPoint }) {
+				mkdirSync(mountPoint, { recursive: true });
+				mounted.add(mountPoint);
+			},
+			async unmount({ mountPoint }) {
+				mounted.delete(mountPoint);
+			},
+			async checkpoint({ imagePath }) {
+				const clonePath = `${imagePath}.checkpoint`;
+				copyFileSync(imagePath, clonePath);
+				return { clonePath, handle: clonePath };
+			},
+			async release({ handle }) {
+				rmSync(String(handle), { force: true });
+			},
+			async isMounted(mountPoint) {
+				return mounted.has(mountPoint);
+			},
+		};
+		const snapshots: SnapshotSdkOptions = {
+			on: true,
+			storage: pathToFileURL(join(root, "store")).toString(),
+			imageDir: join(root, "images"),
+			baseCacheDir: join(root, "bases"),
+			imageSizeBytes: 16 * 1024 * 1024,
+			mountController: controller,
+		};
+		let saves = 0;
+		await assert.rejects(
+			restoreFilesInPlace({
+				cwd: join(root, "worktree"),
+				generation: 1,
+				snapshots,
+				agentDir: join(root, "agent"),
+				env: {},
+				saveCurrent: async () => {
+					saves += 1;
+					return 2;
+				},
+				saveResult: async () => 3,
+			}),
+			(error: { code?: string }) => error.code === "privileges",
+		);
+		assert.equal(saves, 0);
+	});
+});
 
-	test.skipIf(process.platform !== "linux")(
-		"a worktree mounted by a host's controller is refused with privileges before any save",
-		async () => {
-			const root = mkdtempSync(join(tmpdir(), "atomic-restore-files-host-"));
-			tempDirs.push(root);
-			const mounted = new Set<string>();
-			const controller: SnapshotMountController = {
-				async createImage({ imagePath, sizeBytes }) {
-					const fd = openSync(imagePath, "w");
-					try {
-						writeSync(fd, Buffer.alloc(4096, 0x11), 0, 4096, 0);
-						writeSync(fd, Buffer.from("END!"), 0, 4, sizeBytes - 4);
-					} finally {
-						closeSync(fd);
-					}
+describe("detaching a read-only copy a killed restore left attached", () => {
+	/** Runs `mount` (with sudo unless root) and unmounts at the end of the test. */
+	function mountAt(folder: string, args: readonly string[]): void {
+		const root = typeof process.getuid === "function" && process.getuid() === 0;
+		const result = spawnSync(root ? "mount" : "sudo", root ? [...args, folder] : ["-n", "mount", ...args, folder], {
+			encoding: "utf8",
+		});
+		assert.equal(result.status, 0, result.stderr);
+		cleanups.push(() => unmount(folder));
+	}
+	const mounted = (folder: string) =>
+		readFileSync("/proc/self/mountinfo", "utf8")
+			.split("\n")
+			.filter((line) => line.split(" ")[4] === folder).length;
+
+	test("only exactly one read-only mount of the copy file beside it is detached; anything else stays attached", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		const copyOf = (name: string) => {
+			const copyDir = join(stateDir, name);
+			mkdirSync(join(copyDir, "files"), { recursive: true });
+			copyFileSync(join(stateDir, "worktree.img"), join(copyDir, "generation.img"));
+			return { folder: join(copyDir, "files"), image: join(copyDir, "generation.img") };
+		};
+
+		// Nothing attached: nothing to do, and the folder stays.
+		const idle = copyOf("idle");
+		assert.equal(await detachLeftoverReadOnlyCopy(idle.folder, idle.image, "xfs-raw"), false);
+		assert.equal(existsSync(idle.folder), true);
+
+		const refusals: Array<[string, { folder: string; image: string }, RegExp]> = [];
+		const writable = copyOf("writable");
+		mountAt(writable.folder, ["-o", "loop,nouuid", writable.image]);
+		refusals.push([
+			"mounted writable",
+			writable,
+			/is mounted writable, not as a read-only copy, so Atomic leaves it attached/u,
+		]);
+		const notLoop = copyOf("not-loop");
+		mountAt(notLoop.folder, ["-t", "tmpfs", "-o", "ro", "atomic-test"]);
+		refusals.push([
+			"not a loop device",
+			notLoop,
+			/holds "atomic-test", not a restore's copy, so Atomic leaves it attached/u,
+		]);
+		const twice = copyOf("twice");
+		mountAt(twice.folder, ["-t", "tmpfs", "atomic-test"]);
+		mountAt(twice.folder, ["-t", "tmpfs", "atomic-test"]);
+		refusals.push(["two mounts", twice, /has more than one file system mounted on it/u]);
+		const noFile = copyOf("no-file");
+		await attachImageReadOnly(noFile.image, "xfs-raw", noFile.folder);
+		cleanups.push(() => unmount(noFile.folder));
+		refusals.push([
+			"no copy file beside it",
+			{ folder: noFile.folder, image: join(dirname(noFile.image), "other.img") },
+			/has no copy file ".*other\.img" beside it/u,
+		]);
+
+		for (const [what, copy, message] of refusals) {
+			const before = mounted(copy.folder);
+			await assert.rejects(detachLeftoverReadOnlyCopy(copy.folder, copy.image, "xfs-raw"), message, what);
+			assert.equal(mounted(copy.folder), before, `${what}: still attached`);
+		}
+	});
+
+	test("a copy whose file was replaced at the same path since it was attached is still detached", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		const folder = join(stateDir, "replaced", "files");
+		const image = join(stateDir, "replaced", "generation.img");
+		mkdirSync(folder, { recursive: true });
+		copyFileSync(join(stateDir, "worktree.img"), image);
+		await attachImageReadOnly(image, "xfs-raw", folder);
+		cleanups.push(() => unmount(folder));
+		// The attached file is unlinked and another one takes its name: the kernel shows the backing file as "(deleted)".
+		rmSync(image);
+		writeFileSync(image, "another file\n");
+
+		assert.equal(await detachLeftoverReadOnlyCopy(folder, image, "xfs-raw"), true);
+		assert.equal(mounted(folder), 0);
+	});
+
+	test("a folder with anything mounted at it is never treated as an empty folder", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const root = mkdtempSync(join(xfsRoot, "atomic-unmounted-check-"));
+		tempDirs.push(root);
+		const folder = join(root, "files");
+		mkdirSync(folder);
+		await assertUnmountedFolder(folder);
+		mountAt(folder, ["-t", "tmpfs", "atomic-test"]);
+
+		await assert.rejects(assertUnmountedFolder(folder), /has something mounted at it, so Atomic leaves it/u);
+	});
+
+	test("each read-only copy gets a private record of what it is, written before it is attached", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		const seen: unknown[] = [];
+		let staging = "";
+
+		const report = await restoreFilesInPlace({
+			cwd: wt.cwd,
+			generation: 1,
+			snapshots: wt.snapshots,
+			agentDir: wt.agentDir,
+			env: {},
+			saveCurrent: wt.save,
+			saveResult: wt.save,
+			onProgress: (progress) => {
+				if (progress.phase !== "restoring-files" || seen.length > 0) return;
+				staging = join(stateDir, readdirSync(stateDir).find((name) => name.startsWith(".atomic-restore-files-"))!);
+				for (const copy of ["target", "saved"]) {
+					const record = join(staging, copy, "copy.json");
+					seen.push({
+						copy,
+						mode: statSync(record).mode & 0o777,
+						record: JSON.parse(readFileSync(record, "utf8")),
+					});
+				}
+			},
+		});
+
+		assert.equal(report.status, "restored", report.differences.join(", "));
+		assert.deepEqual(
+			seen,
+			["target", "saved"].map((copy) => ({
+				copy,
+				mode: 0o600,
+				record: {
+					version: 1,
+					format: "xfs-raw",
+					imagePath: join(staging, copy, "generation.img"),
+					folder: join(staging, copy, "files"),
 				},
-				async mount({ mountPoint }) {
-					mkdirSync(mountPoint, { recursive: true });
-					mounted.add(mountPoint);
-				},
-				async unmount({ mountPoint }) {
-					mounted.delete(mountPoint);
-				},
-				async checkpoint({ imagePath }) {
-					const clonePath = `${imagePath}.checkpoint`;
-					copyFileSync(imagePath, clonePath);
-					return { clonePath, handle: clonePath };
-				},
-				async release({ handle }) {
-					rmSync(String(handle), { force: true });
-				},
-				async isMounted(mountPoint) {
-					return mounted.has(mountPoint);
-				},
-			};
-			const snapshots: SnapshotSdkOptions = {
-				on: true,
-				storage: pathToFileURL(join(root, "store")).toString(),
-				imageDir: join(root, "images"),
-				baseCacheDir: join(root, "bases"),
-				imageSizeBytes: 16 * 1024 * 1024,
-				mountController: controller,
-			};
-			let saves = 0;
+			})),
+		);
+	});
+
+	test("a copy record that names another folder than its own is ignored", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		const staging = join(stateDir, `.atomic-restore-files-2147483641-${await tempOwnerTag()}-AbCdEf`);
+		const copyDir = join(staging, "target");
+		mkdirSync(join(copyDir, "files"), { recursive: true });
+		// Taken at its word, this record would have Atomic run macOS's hdiutil here, which fails and keeps the folder.
+		writeFileSync(
+			join(copyDir, "copy.json"),
+			JSON.stringify({
+				version: 1,
+				format: "apfs-sparseimage",
+				imagePath: join(copyDir, "generation.img"),
+				folder: join(stateDir, "elsewhere"),
+			}),
+		);
+
+		const leftovers = await detachLeftoverRestoreCopies({
+			cwd: wt.cwd,
+			snapshots: wt.snapshots,
+			agentDir: wt.agentDir,
+			env: {},
+		});
+
+		assert.deepEqual(leftovers, []);
+		assert.equal(existsSync(staging), false, "nothing was attached, so the dead restore's folder is removed");
+	});
+
+	test("a copy record that names an image outside its own copy folder is ignored", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		const staging = join(stateDir, `.atomic-restore-files-2147483642-${await tempOwnerTag()}-AbCdEf`);
+		const copyDir = join(staging, "target");
+		mkdirSync(join(copyDir, "files"), { recursive: true });
+		// The record points one folder up, at an image that is attached at the copy's folder.
+		const outside = join(staging, "outside.img");
+		copyFileSync(join(stateDir, "worktree.img"), outside);
+		writeFileSync(
+			join(copyDir, "copy.json"),
+			JSON.stringify({ version: 1, format: "xfs-raw", imagePath: outside, folder: join(copyDir, "files") }),
+		);
+		await attachImageReadOnly(outside, "xfs-raw", join(copyDir, "files"));
+		cleanups.push(() => unmount(join(copyDir, "files")));
+
+		const leftovers = await detachLeftoverRestoreCopies({
+			cwd: wt.cwd,
+			snapshots: wt.snapshots,
+			agentDir: wt.agentDir,
+			env: {},
+		});
+
+		assert.deepEqual(
+			leftovers.map((copy) => copy.detached),
+			[false],
+		);
+		assert.match(leftovers[0]?.problem ?? "", /has no copy file ".*target\/generation\.img" beside it/u);
+		assert.equal(mounted(join(copyDir, "files")), 1, "still attached");
+	});
+
+	test("a folder that isn't a plain folder, or a copy file that is a link, is left as it is", async () => {
+		const root = mkdtempSync(join(tmpdir(), "atomic-leftover-shape-"));
+		tempDirs.push(root);
+		writeFileSync(join(root, "files"), "a file where the folder was\n");
+		await assert.rejects(
+			detachLeftoverReadOnlyCopy(join(root, "files"), join(root, "generation.img"), "xfs-raw"),
+			/isn't a plain folder, so Atomic leaves it attached/u,
+		);
+		assert.equal(readFileSync(join(root, "files"), "utf8"), "a file where the folder was\n");
+
+		mkdirSync(join(root, "copy", "files"), { recursive: true });
+		writeFileSync(join(root, "elsewhere.img"), "not a copy\n");
+		if (process.platform !== "win32") {
+			symlinkSync(join(root, "elsewhere.img"), join(root, "copy", "generation.img"));
 			await assert.rejects(
-				restoreFilesInPlace({
-					cwd: join(root, "worktree"),
-					generation: 1,
-					snapshots,
-					agentDir: join(root, "agent"),
-					env: {},
-					saveCurrent: async () => {
-						saves += 1;
-						return 2;
-					},
-					saveResult: async () => 3,
-				}),
-				(error: { code?: string }) => error.code === "privileges",
+				detachLeftoverReadOnlyCopy(join(root, "copy", "files"), join(root, "copy", "generation.img"), "xfs-raw"),
+				/has a link, not a copy file, at ".*generation\.img" beside it/u,
 			);
-			assert.equal(saves, 0);
-		},
-	);
+		}
+	});
 });

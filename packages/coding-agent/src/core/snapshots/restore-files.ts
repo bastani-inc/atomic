@@ -11,13 +11,12 @@
  * opens there says so, and restoring again (which saves the files as they are first) finishes it.
  */
 
-import { chmod, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { snapshotStorageError } from "../snapshot-storage/index.js";
 import { resolveEffectiveSnapshotConfig } from "./capture.js";
 import {
 	changedBetween,
-	inPlaceFilesSupported,
 	type KeepCheck,
 	keepChangedSince,
 	makeTreeMatch,
@@ -26,11 +25,14 @@ import {
 	treeDifferences,
 } from "./files-in-place.js";
 import {
+	assertUnmountedFolder,
 	attachImageReadOnly,
 	commandInFolder,
+	detachCopyCommand,
 	detachLeftoverReadOnlyCopy,
+	imageExtensionForFormat,
+	platformImageFormat,
 	programsUsingWorktree,
-	quoteShellWord,
 } from "./image-platform.js";
 import {
 	clearRestoreFilesMarker,
@@ -44,7 +46,7 @@ import {
 	writeRestoreFilesMarker,
 } from "./markers.js";
 import { assertGenerationStored, stageGenerationImage } from "./restore.js";
-import { SnapshotError, type SnapshotSdkOptions, toSnapshotError } from "./types.js";
+import { SnapshotError, type SnapshotSdkOptions, toSnapshotError, type WorktreeImageFormat } from "./types.js";
 
 /** A step of `restoreFilesInPlace`, in the order they run. */
 export type RestoreFilesPhase = "saving-current" | "downloading" | "restoring-files" | "checking" | "saving-result";
@@ -151,25 +153,6 @@ async function resolveWorktree(options: {
 	return { cwd, config, stateDir, chain: marker.chain };
 }
 
-const SYSTEM_NAMES: Partial<Record<NodeJS.Platform, string>> = { darwin: "macOS", win32: "Windows" };
-
-/**
- * Restoring in place changes every file through a handle on its folder, so a folder swapped for a link can't lead a
- * write outside the worktree; Atomic has those handle operations only on Linux so far.
- */
-function assertInPlaceRestoreAvailable(cwd: string, generation: number): void {
-	if (inPlaceFilesSupported()) return;
-	const rollback = commandInFolder(
-		dirname(cwd),
-		`atomic snapshots rollback --generation ${generation} --worktree ${quoteShellWord(cwd)}`,
-	);
-	throw new SnapshotError({
-		code: "os-mismatch",
-		message: `Restoring files while the worktree stays open isn't available on ${SYSTEM_NAMES[process.platform] ?? process.platform} yet, so nothing changed. To make the worktree hold version ${generation}'s files, quit Atomic (it saves your current files first), then run \`${rollback}\`.`,
-		retryable: false,
-	});
-}
-
 const STAGING_PREFIX = ".atomic-restore-files-";
 /** The two versions a restore attaches read-only: the one it restores, and the one its first save made. */
 const STAGED_COPIES = ["target", "saved"] as const;
@@ -192,28 +175,82 @@ async function assertWorktreeToItself(cwd: string, chain: string, generation: nu
 	});
 }
 
+/** Written beside each read-only copy before it is attached, so a later start knows exactly what to detach. */
+const COPY_RECORD = "copy.json";
+
+interface CopyRecord {
+	readonly version: 1;
+	readonly format: WorktreeImageFormat;
+	readonly imagePath: string;
+	readonly folder: string;
+}
+
+/** A read-only copy a restore of files left attached in the worktree's state folder when its process ended. */
+export interface LeftoverRestoreCopy {
+	/** Where it was attached. */
+	readonly folder: string;
+	/** True when Atomic detached it. */
+	readonly detached: boolean;
+	/** When it is still attached: why, and the command that detaches it. */
+	readonly problem?: string;
+}
+
+async function readCopyRecord(copyDir: string): Promise<CopyRecord | undefined> {
+	const record = await readFile(join(copyDir, COPY_RECORD), "utf8")
+		.then((text) => JSON.parse(text) as Partial<CopyRecord>)
+		.catch(() => undefined);
+	// A record names only what it was written beside; anything else is not this restore's.
+	if (
+		record?.version !== 1 ||
+		typeof record.imagePath !== "string" ||
+		dirname(record.imagePath) !== copyDir ||
+		record.folder !== join(copyDir, "files") ||
+		(record.format !== "xfs-raw" && record.format !== "apfs-sparseimage" && record.format !== "vhdx-ntfs")
+	) {
+		return undefined;
+	}
+	return record as CopyRecord;
+}
+
 /**
- * Removes the private copies a restore left in the worktree's state folder when its process ended before it could:
- * only those named by a process of this machine that no longer runs.
+ * Detaches the read-only copies a restore left attached in the worktree's state folder when its process ended before
+ * it could (the copy records written beside them name them), and removes their folders. Only folders named by a
+ * process of this machine that no longer runs are touched; a copy that can't be detached safely stays, with its
+ * folder, and comes back with the reason and the command that detaches it.
  */
-async function removeLeftoverStaging(stateDir: string): Promise<void> {
+async function detachLeftoverStaging(stateDir: string): Promise<LeftoverRestoreCopy[]> {
 	const tag = await tempOwnerTag();
+	const leftovers: LeftoverRestoreCopy[] = [];
 	for (const name of await readdir(stateDir).catch(() => [] as string[])) {
 		const owner = name.startsWith(STAGING_PREFIX)
 			? /^(\d+)-([0-9a-f]{8})-/u.exec(name.slice(STAGING_PREFIX.length))
 			: null;
 		if (owner === null || owner[2] !== tag || isProcessAlive(Number(owner[1]))) continue;
 		const staging = join(stateDir, name);
-		try {
-			for (const copy of STAGED_COPIES) {
-				await detachLeftoverReadOnlyCopy(join(staging, copy, "files"), join(staging, copy, "generation.img"));
+		let allGone = true;
+		for (const copy of STAGED_COPIES) {
+			const copyDir = join(staging, copy);
+			const folder = join(copyDir, "files");
+			const record = await readCopyRecord(copyDir);
+			const format = record?.format ?? platformImageFormat();
+			const imagePath = record?.imagePath ?? join(copyDir, `generation${imageExtensionForFormat(format)}`);
+			try {
+				const detached = await detachLeftoverReadOnlyCopy(folder, imagePath, format);
+				// Whatever a lookup of attached images said, the tree goes only while nothing is mounted at the folder.
+				await assertUnmountedFolder(folder);
+				if (detached) leftovers.push({ folder, detached: true });
+			} catch (error) {
+				allGone = false;
+				leftovers.push({
+					folder,
+					detached: false,
+					problem: `${error instanceof Error ? error.message : String(error)} To detach it, run \`${detachCopyCommand(folder, imagePath)}\`, then remove "${staging}".`,
+				});
 			}
-		} catch {
-			// Something other than its own copy is there: leave the folder as it is.
-			continue;
 		}
-		await rm(staging, { recursive: true, force: true });
+		if (allGone) await rm(staging, { recursive: true, force: true });
 	}
+	return leftovers;
 }
 
 interface SyncResult {
@@ -255,7 +292,7 @@ async function syncFromGeneration(options: {
 	/** Saves the result and returns its version. */
 	readonly saveResult: () => Promise<number | undefined>;
 }): Promise<SyncResult> {
-	await removeLeftoverStaging(options.stateDir);
+	await detachLeftoverStaging(options.stateDir);
 	const stagingDir = await mkdtemp(join(options.stateDir, `${STAGING_PREFIX}${await tempOwnerName()}-`));
 	await chmod(stagingDir, 0o700).catch(() => {});
 	let keepStaging = false;
@@ -275,6 +312,8 @@ async function syncFromGeneration(options: {
 			});
 			const folder = join(copyDir, "files");
 			await mkdir(folder, { mode: 0o700 });
+			const record: CopyRecord = { version: 1, format: staged.format, imagePath: staged.imagePath, folder };
+			await writeFile(join(copyDir, COPY_RECORD), JSON.stringify(record), { mode: 0o600 });
 			detachers.push(await attachImageReadOnly(staged.imagePath, staged.format, folder, options.signal));
 			return folder;
 		};
@@ -304,7 +343,14 @@ async function syncFromGeneration(options: {
 						signal: options.signal,
 						skipTop: privateFolder,
 					});
-					programs = await programsUsingWorktree(options.cwd);
+					// On Windows the programs holding a moved file are found by asking about those files.
+					const moved =
+						process.platform === "win32"
+							? (await readdir(join(options.cwd, privateFolder)).catch(() => [] as string[])).map((name) =>
+									join(options.cwd, privateFolder, name),
+								)
+							: [];
+					programs = await programsUsingWorktree(options.cwd, moved);
 					return programs.length === 0;
 				},
 			});
@@ -369,7 +415,6 @@ export interface PendingRestoreFiles {
  */
 export async function beginRestoreFiles(options: RestoreFilesOptions): Promise<PendingRestoreFiles> {
 	const started = performance.now();
-	assertInPlaceRestoreAvailable(resolve(options.cwd), options.generation);
 	const { cwd, config, stateDir, chain } = await resolveWorktree(options);
 	options.onProgress?.({ phase: "saving-current" });
 	const beforeSave = await readTreeStamps(cwd, { signal: options.signal });
@@ -478,6 +523,15 @@ export async function interruptedRestoreFiles(
 	const stateDir = await worktreeStateDir(options);
 	const [marker, chainMarker] = await Promise.all([readRestoreFilesMarker(stateDir), readChainMarker(stateDir)]);
 	return marker !== undefined && marker.chain === chainMarker?.chain ? marker : undefined;
+}
+
+/**
+ * Detaches the read-only copies restores left attached in the worktree at `cwd` when their process ended, and removes
+ * their folders; see `LeftoverRestoreCopy`. A session does this when it opens there, and so does `atomic snapshots
+ * status`.
+ */
+export async function detachLeftoverRestoreCopies(options: WorktreeLookup): Promise<LeftoverRestoreCopy[]> {
+	return await detachLeftoverStaging(await worktreeStateDir(options));
 }
 
 /** Forgets a restore that stopped part way, once the worktree's files came back whole from a saved version. */
