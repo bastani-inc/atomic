@@ -126,7 +126,7 @@ async function chainManifestKeys(
 async function refusesStaleDelete(store: SnapshotObjectStore, signal: AbortSignal | undefined): Promise<boolean> {
 	if (typeof store.putConditional !== "function") return false;
 	// Under the collector's probe prefix, so a probe an interrupted removal leaves behind expires like the collector's own.
-	const key = `locks/probe-${randomUUID()}-0.json`;
+	const key = `locks/probe-${randomUUID()}-1.json`;
 	const first = new TextEncoder().encode(JSON.stringify({ probe: 1 }));
 	const second = new TextEncoder().encode(JSON.stringify({ probe: 2 }));
 	const { createHash } = await import("node:crypto");
@@ -291,6 +291,11 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 				});
 			}
 		}
+		if (worktreeChain && localMarker && localMarker.generation > 0) {
+			// The head is gone: from now on the next save finds no head and, with generation 0 recorded, starts the chain
+			// afresh instead of refusing, also when deleting the manifests below fails and the removal is run again.
+			await writeChainMarker(stateDir, { ...localMarker, generation: 0, updatedAt: new Date().toISOString() });
+		}
 		// The collector keeps every manifest whose chain has no head, so the removal deletes them. A failure here leaves
 		// the head removed; running the same command again deletes what is left.
 		const dropped = await store.deleteMany(manifestKeys, { signal: options.signal });
@@ -300,10 +305,6 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 				message: `Chain "${chain}" has no head now, but Atomic couldn't delete ${dropped.failed.length} of its ${manifestKeys.length} manifests from ${store.url} (${dropped.failed.map((f) => `${f.key}: ${f.code}`).join("; ")}). Run the same command again to delete the rest.`,
 				retryable: true,
 			});
-		}
-		if (worktreeChain && localMarker && headState) {
-			// The next save finds no head and, with generation 0 recorded, starts the chain afresh instead of refusing.
-			await writeChainMarker(stateDir, { ...localMarker, generation: 0, updatedAt: new Date().toISOString() });
 		}
 		return { ...report, removed: true };
 	} finally {

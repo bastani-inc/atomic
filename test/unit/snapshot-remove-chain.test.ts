@@ -152,6 +152,45 @@ describe("removing a chain", () => {
 		);
 	});
 
+	test("a forced removal whose manifests fail to delete still lets the worktree's next save start the chain afresh", async () => {
+		const env = await twoChains();
+		const original = LocalSnapshotObjectStore.prototype.deleteMany;
+		let failed = false;
+		vi.spyOn(LocalSnapshotObjectStore.prototype, "deleteMany").mockImplementation(async function (
+			this: LocalSnapshotObjectStore,
+			targets,
+			options,
+		) {
+			const manifests = targets.filter((t) => typeof t === "string" && t.startsWith("manifests/")) as string[];
+			if (!failed && manifests.length > 0) {
+				failed = true;
+				return {
+					deleted: [],
+					skippedPrecondition: [],
+					failed: manifests.map((key) => ({ key, code: "io", message: "injected" })),
+				};
+			}
+			return original.call(this, targets, options);
+		});
+		await assert.rejects(
+			removeSnapshotChain({ chain: SOURCE, cwd: env.mountA, force: true, ...env.common }),
+			(error) => isSnapshotError(error) && error.code === "io" && /Run the same command again/u.test(error.message),
+		);
+		const finished = await removeSnapshotChain({
+			chain: SOURCE,
+			cwd: env.mountA,
+			force: true,
+			noActiveWriters: true,
+			...env.common,
+		});
+		assert.equal(finished.removed, true);
+		vi.restoreAllMocks();
+		writeImageBlock(env.imageA, BLOCK * 8, 0xa8);
+		const next = await saveSnapshot({ cwd: env.mountA, chain: SOURCE, ...env.common });
+		if (!next.saved) throw next.error;
+		assert.equal(next.generation, 1);
+	});
+
 	test("a head that appears after a no-head preview makes the removal refuse", async () => {
 		const env = await twoChains();
 		const headPath = join(env.sandbox.storeDir, "heads", `${SOURCE}.json`);

@@ -311,8 +311,7 @@ A file you delete from the worktree can stay in snapshot storage: the generation
 Choose the steps for your case:
 
 - **Linux:** Trim the deleted file's blocks and keep fewer generations; see [On Linux](#on-linux).
-- **Windows, before you delete the file:** Zero the file in place, delete it, and keep fewer generations; see [On Windows, before you delete the file](#on-windows-before-you-delete-the-file).
-- **macOS, or a file you already deleted on Windows:** Atomic can't remove the blocks from the image, so move to a fresh chain and remove the old one; see [Start a fresh chain and remove the old one](#start-a-fresh-chain-and-remove-the-old-one).
+- **macOS and Windows:** Atomic can't remove a deleted file's blocks from the image, so move to a fresh chain and remove the old one; see [Start a fresh chain and remove the old one](#start-a-fresh-chain-and-remove-the-old-one).
 
 #### On Linux
 
@@ -334,24 +333,6 @@ Choose the steps for your case:
 4. If the save printed `Nothing changed since generation N`, it saved and pruned nothing, because a trim alone doesn't count as a change. Change any file in the worktree, for example `touch .snapshot-prune`, and run `atomic snapshots save` again.
 5. Delete the objects no kept generation refers to, as described in [Delete what removed generations and chains leave](#delete-what-removed-generations-and-chains-leave).
 
-#### On Windows, before you delete the file
-
-1. In `~/.atomic/agent/settings.json` (under your user profile), add `"keepGenerations": 1` to the `snapshots` object, next to any snapshot settings you already have.
-2. From an Administrator PowerShell prompt in the worktree, overwrite the file's data with zeros where it is stored, delete it, and save. Each step runs only if the one before it succeeded:
-
-   ```powershell
-   $file = 'FILE'
-   $size = (Get-Item -LiteralPath $file).Length
-   fsutil file setzerodata offset=0 length=$size $file
-   if ($LASTEXITCODE -ne 0) { throw "fsutil failed; the file wasn't zeroed or deleted" }
-   Remove-Item -LiteralPath $file
-   atomic snapshots save
-   ```
-
-   Replace `FILE` with the path of the file. A plain delete or a trim isn't enough on Windows: the worktree's image keeps the deleted file's bytes. This zeros the file's main data on a plain NTFS file. It doesn't cover alternate data streams, or files that NTFS compresses, encrypts, or stores sparse; for those, start a fresh chain instead.
-
-3. Delete the objects no kept generation refers to, as described in [Delete what removed generations and chains leave](#delete-what-removed-generations-and-chains-leave).
-
 #### Start a fresh chain and remove the old one
 
 1. Run `atomic snapshots list --json` in the old worktree, and note its `chain` and `head.baseId`. If the file was in the repository when that base was prepared, the base holds it too: prepare a new base from a commit without it, and use that base ID instead.
@@ -364,7 +345,13 @@ Choose the steps for your case:
    Replace `BASE_ID` with the base ID you noted, `NEW_DIR` with a folder that doesn't exist yet, and `NEW_CHAIN` with a new chain ID.
 
 3. Copy your files from the old worktree to `NEW_DIR`, leaving out the file. If you committed the file to Git, it is in the repository's history too; remove it from the history before you copy the `.git` folder.
-4. In `NEW_DIR`, run `atomic snapshots save`.
+4. From `NEW_DIR`'s parent folder, save the new worktree:
+
+   ```bash
+   atomic snapshots save --worktree NEW_DIR
+   ```
+
+   On macOS and Windows a save refuses with `busy` while your shell is inside the worktree, so run it from outside. Confirm that it prints the new chain at generation 1 before you remove the old chain.
 5. From outside the old worktree, see what removing the old chain removes, and then remove it:
 
    ```bash
