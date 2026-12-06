@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
 import { noteAtomicCredentialVariable } from "../src/core/atomic-credential-variables.ts";
 import { StdioTransport } from "../src/extensions/mcp/client/transports/stdio.ts";
@@ -83,6 +83,61 @@ describe("Atomic's own credentials and the processes Atomic starts", () => {
 			await transport.close();
 			rmSync(dir, { recursive: true, force: true });
 		}
+	});
+
+	test("the detached-child guardian's taskkill fallback runs, with an environment without them", async () => {
+		plantCredentials();
+		const workers: Array<{ source: string; workerData: { childEnvironment: NodeJS.ProcessEnv } }> = [];
+		vi.resetModules();
+		vi.doMock("node:worker_threads", async (importOriginal) => ({
+			...(await importOriginal<typeof import("node:worker_threads")>()),
+			Worker: class {
+				constructor(source: string, options: { workerData: { childEnvironment: NodeJS.ProcessEnv } }) {
+					workers.push({ source, workerData: options.workerData });
+				}
+				postMessage() {}
+				unref() {}
+				async terminate() {}
+			},
+		}));
+		const { startParentProcessGuardian } = await import("../src/utils/shell.ts");
+		await startParentProcessGuardian(process.pid)();
+		vi.doUnmock("node:worker_threads");
+		const [worker] = workers;
+		assert.ok(worker);
+		// The worker's own fallback, run as Windows runs it when native cleanup is unavailable.
+		const fallback = /function fallbackTaskkillSelf\(\) \{[\s\S]*?\n\}\n/u.exec(worker.source)?.[0];
+		assert.ok(fallback);
+		const spawned: Array<{ file: string; env: NodeJS.ProcessEnv | undefined }> = [];
+		let exitedWithoutKill = 0;
+		new Function(
+			"spawn",
+			"join",
+			"safeKillCwd",
+			"exitHost",
+			"workerData",
+			"process",
+			`${fallback}\nfallbackTaskkillSelf();`,
+		)(
+			(file: string, _args: string[], options: { env?: NodeJS.ProcessEnv }) => {
+				spawned.push({ file, env: options.env });
+				return { once() {} };
+			},
+			win32.join,
+			() => undefined,
+			() => exitedWithoutKill++,
+			worker.workerData,
+			{ env: { SystemRoot: "C:\\Windows" }, pid: 4321 },
+		);
+
+		assert.equal(exitedWithoutKill, 0);
+		assert.deepEqual(
+			spawned.map(({ file }) => file),
+			["C:\\Windows\\System32\\taskkill.exe"],
+		);
+		assert.equal(spawned[0]?.env, worker.workerData.childEnvironment);
+		assert.equal(worker.workerData.childEnvironment.ATOMIC_TEAM_TOKEN, undefined);
+		assert.equal(worker.workerData.childEnvironment.CHILD_ENV_TEST_ORDINARY, "ordinary");
 	});
 
 	test("Atomic's own processes keep them, since they open the same storage", () => {

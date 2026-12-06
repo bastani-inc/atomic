@@ -505,7 +505,7 @@ function fallbackTaskkillSelf() {
     const systemRoot = process.env.SystemRoot || process.env.windir || "C:\\\\Windows";
     const taskkillPath = join(systemRoot, "System32", "taskkill.exe");
     const cwd = safeKillCwd(taskkillPath);
-    const child = spawn(taskkillPath, ["/F", "/T", "/PID", String(process.pid)], { ...(cwd === undefined ? {} : { cwd }), env: removeAtomicCredentials(process.env), stdio: "ignore", detached: true, windowsHide: true, env: { ...process.env, AI_AGENT: workerData.aiAgent } });
+    const child = spawn(taskkillPath, ["/F", "/T", "/PID", String(process.pid)], { ...(cwd === undefined ? {} : { cwd }), stdio: "ignore", detached: true, windowsHide: true, env: workerData.childEnvironment });
     child.once("error", exitHost);
     child.once("exit", exitHost);
     return;
@@ -578,7 +578,8 @@ export function startParentProcessGuardian(parentPid: number, stopFile?: string)
 			parentPid,
 			parentCreated: captureWindowsCreationTime(parentPid),
 			stopFile,
-			aiAgent: createChildProcessEnvironment().AI_AGENT,
+			// The fallback taskkill's environment, built here: the worker has none of this module's functions.
+			childEnvironment: createChildProcessEnvironment(),
 			resolutionBase: resolutionBaseUrl(import.meta.url),
 			nativeWindowsHost: process.platform === "win32",
 		},

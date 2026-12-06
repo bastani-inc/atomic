@@ -11,7 +11,9 @@ const PACKAGES = fileURLToPath(new URL("../..", import.meta.url));
  * - `tool`: a program Atomic runs for something other than itself (a helper, git, an MCP server, an editor). It
  *   gets Atomic's environment without Atomic's own credentials, through `createChildProcessEnvironment`,
  *   `removeAtomicCredentials` or the TUI's `childProcessEnvironment`.
- * - `atomic`: one of Atomic's own processes, which opens the same storage and keeps the credentials.
+ * - `atomic`: one of Atomic's own processes that uses them (its engine, an RPC client, a relaunch of itself, its
+ *   Intercom broker), which keeps the credentials. Atomic's helpers that don't, such as the compile-cache warmup and
+ *   the startup prefetch, are `tool`s.
  * - `types`: imports only types.
  * A new file that starts processes fails this test until it is listed here, with its processes' environment built
  * the way its kind says.
@@ -43,12 +45,12 @@ const SPAWN_SITES: Record<string, "tool" | "atomic" | "types"> = {
 	"coding-agent/src/utils/child-process.ts": "tool",
 	"coding-agent/src/utils/clipboard-image.ts": "tool",
 	"coding-agent/src/utils/clipboard.ts": "tool",
-	"coding-agent/src/utils/compile-cache-warmup-host.ts": "atomic",
+	"coding-agent/src/utils/compile-cache-warmup-host.ts": "tool",
 	"coding-agent/src/utils/heap-relaunch.ts": "atomic",
 	"coding-agent/src/utils/host-spawn.ts": "tool",
 	"coding-agent/src/utils/open-browser.ts": "tool",
 	"coding-agent/src/utils/shell.ts": "tool",
-	"coding-agent/src/utils/startup-prefetch.ts": "atomic",
+	"coding-agent/src/utils/startup-prefetch.ts": "tool",
 	"coding-agent/src/utils/tools-manager.ts": "tool",
 	"subagents/src/agents/skills-paths.ts": "tool",
 	"subagents/src/intercom/intercom-bridge.ts": "tool",

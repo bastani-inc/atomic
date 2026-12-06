@@ -7,9 +7,11 @@
  * session that ends before its helpers do still leaves the cache warm. Each helper ends by itself when it is done and
  * after five minutes at most.
  */
+
 import { spawn } from "node:child_process";
 import { isAbsolute, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
+import { removeAtomicCredentials } from "../core/atomic-credential-variables.ts";
 import type { CompileCacheHelperRuntime } from "./compile-cache.ts";
 import { processCompileCacheDeferral } from "./compile-cache-deferral.ts";
 import {
@@ -85,7 +87,7 @@ export function compileCacheHelperLaunch(
 	env: NodeJS.ProcessEnv = process.env,
 	plan: CompileCacheWarmupPlan = { next: [], required: [] },
 ): CompileCacheHelperLaunch {
-	const helperEnv = { ...env };
+	const helperEnv = removeAtomicCredentials(env);
 	if (runtime.nodeOptions) helperEnv.NODE_OPTIONS = runtime.nodeOptions;
 	else delete helperEnv.NODE_OPTIONS;
 	const resolvedScript = resolveWarmupScriptPath(script);
