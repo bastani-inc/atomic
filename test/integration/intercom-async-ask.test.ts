@@ -109,6 +109,9 @@ function session(options: {
 		registerCommand() {},
 		registerShortcut() {},
 		registerMessageRenderer() {},
+		async appendEntries(entries: readonly { customType: string; data: unknown }[]) {
+			for (const { customType, data } of entries) await this.appendEntry(customType, data);
+		},
 		async appendEntry(customType: string, data: unknown) {
 			record({ type: "custom", customType, data });
 		},

@@ -104,7 +104,8 @@ export interface DurableInboxOptions {
 	/** False for a session that is not saved (`--no-session`): messages are confirmed without saving them. */
 	readonly durable: () => boolean;
 	readonly entries: () => Iterable<SessionEntry>;
-	readonly append: (record: IntercomInboxRecord) => Promise<void>;
+	/** Saves `records` in the session, in order, in one write: all of them or none. */
+	readonly append: (records: readonly IntercomInboxRecord[]) => Promise<void>;
 	readonly appendHandled: (messageId: string) => Promise<void>;
 	readonly now?: () => number;
 }
@@ -112,13 +113,24 @@ export interface DurableInboxOptions {
 /** `fresh`: saved now, show it. `redelivered`: already saved, only confirmed again. `unsaved`: not confirmed. */
 export type DurableInboxArrival = "fresh" | "redelivered" | "unsaved";
 
+interface WaitingArrival {
+	readonly from: SessionInfo;
+	readonly message: Message;
+	readonly channel: "supervisor" | undefined;
+	readonly acknowledge: () => void;
+	readonly settle: (arrival: DurableInboxArrival) => void;
+}
+
 /**
  * #3761: save each arriving Intercom message, then confirm it to the broker, before it is queued to be shown.
- * Arrivals are handled one at a time so they are shown in the order they arrived.
+ * Arrivals are settled in the order they arrived, so they are shown in that order. The messages that arrive while a save
+ * is under way are saved together in the next one, so a recipient that saves slowly (a busy session) keeps up with its
+ * senders instead of answering each a save later than the one before.
  */
 export class DurableInbox {
 	private readonly saved = new Set<string>();
-	private tail: Promise<void> = Promise.resolve();
+	private waiting: WaitingArrival[] = [];
+	private saving = false;
 
 	constructor(private readonly options: DurableInboxOptions) {}
 
@@ -128,12 +140,10 @@ export class DurableInbox {
 		channel: "supervisor" | undefined,
 		acknowledge: () => void,
 	): Promise<DurableInboxArrival> {
-		const arrival = this.tail.then(() => this.save(from, message, channel, acknowledge));
-		this.tail = arrival.then(
-			() => {},
-			() => {},
-		);
-		return arrival;
+		const arrival = Promise.withResolvers<DurableInboxArrival>();
+		this.waiting.push({ from, message, channel, acknowledge, settle: arrival.resolve });
+		if (!this.saving) void this.saveWaiting();
+		return arrival.promise;
 	}
 
 	/** Record that a saved message was handled without a card, so resume does not show it. */
@@ -147,40 +157,82 @@ export class DurableInbox {
 		}
 	}
 
-	private async save(
-		from: SessionInfo,
-		message: Message,
-		channel: "supervisor" | undefined,
-		acknowledge: () => void,
-	): Promise<DurableInboxArrival> {
-		const confirm = (): void => {
+	/** Saves what is waiting, one batch at a time; what arrives during a save waits for the next one. */
+	private async saveWaiting(): Promise<void> {
+		this.saving = true;
+		try {
+			// Arrivals handed over in the same turn join the first batch.
+			await Promise.resolve();
+			while (this.waiting.length > 0) {
+				const batch = this.waiting;
+				this.waiting = [];
+				await this.save(batch);
+			}
+		} finally {
+			this.saving = false;
+		}
+	}
+
+	private async save(batch: readonly WaitingArrival[]): Promise<void> {
+		const confirm = (arrival: WaitingArrival): void => {
 			try {
-				acknowledge();
+				arrival.acknowledge();
 			} catch {
 				// The broker sends the saved message again after a reconnect; that copy is confirmed instead.
 			}
 		};
 		if (!this.options.durable()) {
-			confirm();
-			return "fresh";
+			for (const arrival of batch) {
+				confirm(arrival);
+				arrival.settle("fresh");
+			}
+			return;
 		}
-		if (this.saved.has(message.id) || savedIntercomMessageIds(this.options.entries()).has(message.id)) {
-			this.saved.add(message.id);
-			confirm();
-			return "redelivered";
+		const savedBefore = savedIntercomMessageIds(this.options.entries());
+		const fresh: WaitingArrival[] = [];
+		const freshIds = new Set<string>();
+		for (const arrival of batch) {
+			const id = arrival.message.id;
+			if (this.saved.has(id) || savedBefore.has(id) || freshIds.has(id)) continue;
+			freshIds.add(id);
+			fresh.push(arrival);
 		}
-		try {
-			await this.options.append({
-				message,
-				from,
-				receivedAt: this.options.now?.() ?? Date.now(),
-				...(channel === undefined ? {} : { channel }),
-			});
-		} catch {
-			return "unsaved";
+		let written = fresh.length === 0;
+		if (!written) {
+			const receivedAt = this.options.now?.() ?? Date.now();
+			try {
+				await this.options.append(
+					fresh.map(({ message, from, channel }) => ({
+						message,
+						from,
+						receivedAt,
+						...(channel === undefined ? {} : { channel }),
+					})),
+				);
+				written = true;
+			} catch {
+				// None of them is saved; unconfirmed, the broker sends them again.
+			}
 		}
-		this.saved.add(message.id);
-		confirm();
-		return "fresh";
+		const firsts = new Set(fresh);
+		for (const arrival of batch) {
+			const id = arrival.message.id;
+			if (firsts.has(arrival)) {
+				if (!written) {
+					arrival.settle("unsaved");
+					continue;
+				}
+				this.saved.add(id);
+				confirm(arrival);
+				arrival.settle("fresh");
+			} else if (this.saved.has(id) || savedBefore.has(id)) {
+				this.saved.add(id);
+				confirm(arrival);
+				arrival.settle("redelivered");
+			} else {
+				// A second copy of a message whose save failed in this batch.
+				arrival.settle("unsaved");
+			}
+		}
 	}
 }

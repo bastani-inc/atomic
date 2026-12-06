@@ -238,6 +238,7 @@ describe("a session that starts while its broker retires", () => {
 			registerShortcut() {},
 			registerMessageRenderer() {},
 			async appendEntry() {},
+			async appendEntries() {},
 			getSessionName: () => undefined,
 			events,
 		};

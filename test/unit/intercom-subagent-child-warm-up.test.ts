@@ -109,6 +109,7 @@ function harnessPi(handlers: LifecycleHandlers, tools: Map<string, ToolDefinitio
 		registerShortcut() {},
 		registerMessageRenderer() {},
 		async appendEntry() {},
+		async appendEntries() {},
 		getSessionName: () => sessionName,
 		setSessionName(value: string) {
 			sessionName = value;

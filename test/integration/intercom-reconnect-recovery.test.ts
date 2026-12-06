@@ -117,6 +117,7 @@ function extensionFixture(sessionId: string, name: string) {
 		registerShortcut() {},
 		registerMessageRenderer() {},
 		async appendEntry() {},
+		async appendEntries() {},
 		async sendMessage(message: { content?: string }) {
 			injectedMessages.push(message);
 		},

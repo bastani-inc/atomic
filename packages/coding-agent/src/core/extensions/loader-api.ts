@@ -469,6 +469,19 @@ export function createExtensionAPI(
 			await trackAPIWork(() => runtime.appendEntry(customType, data));
 		},
 
+		async appendEntries<T = unknown>(
+			entries: ReadonlyArray<{ readonly customType: string; readonly data?: T }>,
+		): Promise<void> {
+			assertActive();
+			if (!Array.isArray(entries)) throw new TypeError("appendEntries() expects an array of custom entries");
+			const checked = entries.map(({ customType, data }) => ({
+				customType: checkedCustomType(customType, "custom entry"),
+				data,
+			}));
+			if (checked.length === 0) return;
+			await trackAPIWork(() => runtime.appendEntries(checked));
+		},
+
 		async setSessionName(name: string): Promise<void> {
 			assertActive();
 			await runtime.setSessionName(name);

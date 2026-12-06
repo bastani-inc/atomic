@@ -394,7 +394,8 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
   const durableInbox = new DurableInbox({
     durable: sessionIsSaved,
     entries: sessionBranch,
-    append: (record) => atomic.appendEntry(INTERCOM_INBOX_ENTRY, record),
+    // Messages that arrive while a save is under way are saved together, in one write (#7111).
+    append: (records) => atomic.appendEntries(records.map((record) => ({ customType: INTERCOM_INBOX_ENTRY, data: record }))),
     appendHandled: (messageId) => atomic.appendEntry(INTERCOM_INBOX_HANDLED_ENTRY, { messageId }),
   });
   const inboundDeliveries = new InboundMessageAdmission();

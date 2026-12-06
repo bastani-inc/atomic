@@ -15,6 +15,7 @@ import { InboundIdleQueue } from "../../packages/intercom/inbound-idle-queue.js"
 import intercomHeavy from "../../packages/intercom/index-heavy.js";
 import type { IntercomExtensionTestOverrides } from "../../packages/intercom/intercom-test-seams.js";
 import type { InboundMessageEntry } from "../../packages/intercom/intercom-utils.js";
+import { RECIPIENT_RECEIPT_TIMEOUT_MS } from "../../packages/intercom/retry-policy.js";
 import type { Message, SessionInfo } from "../../packages/intercom/types.js";
 
 const peer: SessionInfo = {
@@ -67,11 +68,11 @@ test("a busy recipient saves an arriving message, then confirms it, then queues 
 		durable: () => true,
 		entries: () => entries,
 		appendHandled: async () => {},
-		append: async (record) => {
-			steps.push(`append:${record.message.id}`);
+		append: async ([record]) => {
+			steps.push(`append:${record?.message.id}`);
 			await saved.promise;
-			entries.push(inboxEntry(record));
-			steps.push(`saved:${record.message.id}`);
+			if (record) entries.push(inboxEntry(record));
+			steps.push(`saved:${record?.message.id}`);
 		},
 		now: () => 42,
 	});
@@ -102,8 +103,8 @@ test("a redelivered message already in the inbox is confirmed again without a se
 		durable: () => true,
 		entries: () => entries,
 		appendHandled: async () => {},
-		append: async (record) => {
-			appended.push(record.message.id);
+		append: async (records) => {
+			appended.push(...records.map((record) => record.message.id));
 		},
 	});
 	assert.equal(
@@ -142,6 +143,38 @@ test("a message the recipient could not save is not confirmed, and an unsaved se
 	assert.equal(appends, 0);
 	assert.deepEqual(acks, ["ephemeral"]);
 });
+
+test("messages that arrive together while each save is slow are all confirmed within the receipt wait, saved once each in arrival order", async () => {
+	const SAVE_MS = 300;
+	const entries: SessionEntry[] = [];
+	const inbox = new DurableInbox({
+		durable: () => true,
+		entries: () => entries,
+		appendHandled: async () => {},
+		append: async (records) => {
+			await new Promise((resolveSave) => setTimeout(resolveSave, SAVE_MS));
+			entries.push(...records.map(inboxEntry));
+		},
+	});
+	const started = performance.now();
+	const confirmedAfter = new Map<string, number>();
+	const ids = Array.from({ length: 40 }, (_, index) => `m${index}`);
+	const arrivals = [...ids, "m7"].map((id) =>
+		inbox.receive(peer, message(id), undefined, () => confirmedAfter.set(id, performance.now() - started)),
+	);
+	assert.deepEqual(await Promise.all(arrivals), [...ids.map(() => "fresh"), "redelivered"]);
+	assert.deepEqual(
+		entries.map((entry) => (entry as { data: IntercomInboxRecord }).data.message.id),
+		ids,
+		"each is saved once, in the order it arrived",
+	);
+	const slowest = Math.max(...confirmedAfter.values());
+	assert.equal(confirmedAfter.size, ids.length);
+	assert.ok(
+		slowest < RECIPIENT_RECEIPT_TIMEOUT_MS,
+		`the last of 40 was confirmed ${Math.round(slowest)} ms after they arrived, past the ${RECIPIENT_RECEIPT_TIMEOUT_MS} ms its sender waits`,
+	);
+}, 30_000);
 
 test("a message is shown once by id whichever of the idle flush, foreground detach or terminal barrier takes it (#3761)", () => {
 	const consumed = new Set<string>();
@@ -240,6 +273,9 @@ async function runtimeWithSavedArrival(arrival: Message, context: { hasUI: boole
 		registerCommand() {},
 		registerShortcut() {},
 		registerMessageRenderer() {},
+		async appendEntries(entries: readonly { customType: string; data?: object }[]) {
+			for (const { customType, data } of entries) await this.appendEntry(customType, data);
+		},
 		async appendEntry(customType: string, data?: object) {
 			branch.push({
 				type: "custom",
@@ -344,6 +380,19 @@ async function resumedRuntime(branch: SessionEntry[], crashAfterWrites = Number.
 		registerCommand() {},
 		registerShortcut() {},
 		registerMessageRenderer() {},
+		appendEntries(entries: readonly { customType: string; data?: object }[]) {
+			if (!write()) return dead;
+			for (const { customType, data } of entries)
+				branch.push({
+					type: "custom",
+					id: `entry-${branch.length}`,
+					parentId: null,
+					timestamp: new Date(0).toISOString(),
+					customType,
+					data,
+				});
+			return Promise.resolve();
+		},
 		appendEntry(customType: string, data?: object) {
 			if (!write()) return dead;
 			branch.push({
