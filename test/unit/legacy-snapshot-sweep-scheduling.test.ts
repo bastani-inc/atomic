@@ -19,6 +19,11 @@ import { makeTempDirectory, removeTempDirectory, sleep } from "../helpers/runtim
 const HOUR_MS = 60 * 60 * 1000;
 const DELAY_MS = 20;
 const SETTLE_MS = 200;
+/**
+ * How early a timer may fire against `Date.now()`: it fires on the system's timer tick (15.6 ms on Windows) and counts
+ * from the event loop's cached time, so two ticks.
+ */
+const TIMER_SLACK_MS = 40;
 const cleanups: (() => Promise<void>)[] = [];
 
 beforeEach(() => {
@@ -48,7 +53,8 @@ interface ObservedStore {
 	readonly store: SqlSessionStore;
 	readonly sessionSweeps: string[];
 	readonly sessionSweepsFinished: string[];
-	readonly backgroundPasses: { started: number; finished: number };
+	/** `startedAt` is when each pass started, by `Date.now()`, as the scheduler times them. */
+	readonly backgroundPasses: { started: number; finished: number; readonly startedAt: number[] };
 	storeClosed: boolean;
 	holdSessionSweeps?: Gate;
 	holdBackgroundPasses?: Gate;
@@ -68,7 +74,7 @@ async function observedStore(): Promise<ObservedStore> {
 		store,
 		sessionSweeps: [],
 		sessionSweepsFinished: [],
-		backgroundPasses: { started: 0, finished: 0 },
+		backgroundPasses: { started: 0, finished: 0, startedAt: [] },
 		storeClosed: false,
 		backgroundResults: [],
 	};
@@ -89,6 +95,7 @@ async function observedStore(): Promise<ObservedStore> {
 	};
 	store.sweepLegacyBackground = async (options) => {
 		observed.backgroundPasses.started += 1;
+		observed.backgroundPasses.startedAt.push(Date.now());
 		try {
 			await observed.holdBackgroundPasses?.opened;
 			if (observed.backgroundFailure) throw observed.backgroundFailure;
@@ -280,19 +287,29 @@ describe("when pre-0.11 snapshot entries are cleared", () => {
 		const observed = await observedStore();
 		for (const id of ["a", "b"]) await seedSession(observed, id, new Date().toISOString(), { legacy: false });
 		const [a, b] = [await openSession(observed, "a"), await openSession(observed, "b")];
-		const intervalMs = 600;
+		const intervalMs = 2_000;
 		setLegacyBackgroundSweepTimingForTesting({ delayMs: DELAY_MS, minIntervalMs: intervalMs });
 
+		// The first pass takes a while, as on a loaded machine: the interval counts from when a pass starts.
+		const firstPass = gate();
+		observed.holdBackgroundPasses = firstPass;
 		runLegacySweepAfterFirstPrompt(surface(a));
-		await waitFor(() => observed.backgroundPasses.finished === 1, "the first pass");
-		const firstEnded = Date.now();
+		await waitFor(() => observed.backgroundPasses.started === 1, "the first pass");
+		await sleep(300);
+		observed.holdBackgroundPasses = undefined;
+		firstPass.open();
+		await waitFor(() => observed.backgroundPasses.finished === 1, "the first pass to end");
+		const askedAt = Date.now();
 		runLegacySweepAfterFirstPrompt(surface(b));
 		await sweptOnce(observed, "b");
-		await sleep(100);
-		assert.equal(observed.backgroundPasses.started, 1);
 
 		await waitFor(() => observed.backgroundPasses.started === 2, "the deferred pass");
-		assert.ok(Date.now() - firstEnded >= intervalMs - 100, "the deferred pass waited for the interval");
+		const [firstAt, deferredAt] = observed.backgroundPasses.startedAt as [number, number];
+		assert.ok(askedAt - firstAt < intervalMs, `asked ${askedAt - firstAt} ms after the first pass started`);
+		assert.ok(
+			deferredAt - firstAt >= intervalMs - TIMER_SLACK_MS,
+			`the deferred pass started ${deferredAt - firstAt} ms after the first`,
+		);
 	});
 
 	test("repeats the background pass while it reports more to do, and stops once it reports done", async () => {
