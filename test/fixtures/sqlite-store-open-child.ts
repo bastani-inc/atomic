@@ -8,11 +8,18 @@
 //     way it then prints "reopened", waits for a line, and closes everything.
 //   hold <path>: writes a row to the file in a transaction of a connection of its own, which holds the file's write
 //     lock, and starts opening the store meanwhile; prints "opening" once the open has found its file, waits for a
-//     line, commits, waits for the open, and prints how many rows `items` has.
+//     line, commits, waits for the open, and prints how many rows `items` has. hold <path> read opens the store
+//     read-only instead, prints "opening" once that open has finished, waits for a line, commits and closes.
+//   resolve <path>...: prints, as one JSON array, each path's real path as `databaseRealPath` and
+//     `databaseRealPathSync` find it under Bun (or the error code), one `[async, sync]` pair per path.
 import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { useBundledSqlite } from "../../packages/coding-agent/src/bun/bundled-sqlite.js";
+import {
+	databaseRealPath,
+	databaseRealPathSync,
+} from "../../packages/coding-agent/src/core/storage/database-real-path.js";
 import type { SqliteDatabase } from "../../packages/coding-agent/src/core/storage/database.js";
 import {
 	openNodeSqliteDatabase,
@@ -20,7 +27,7 @@ import {
 } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
 
 const [mode, path, how] = process.argv.slice(2);
-if (path === undefined) throw new Error("usage: sqlite-store-open-child.ts create|reopen|hold <path> [open|wrap]");
+if (path === undefined) throw new Error("usage: sqlite-store-open-child.ts create|reopen|hold|resolve <path> [option]");
 const binaryDir = process.env.ATOMIC_TEST_SQLITE_BINARY_DIR;
 if (binaryDir)
 	useBundledSqlite(binaryDir, (message) => {
@@ -86,21 +93,43 @@ if (mode === "create") {
 	const connection = new DatabaseSync(path);
 	connection.exec("CREATE TABLE IF NOT EXISTS items (pid INTEGER NOT NULL)");
 	connection.exec("BEGIN IMMEDIATE; INSERT INTO items VALUES (1)");
-	// The open waits for the write lock to switch the file to the write-ahead log.
-	const opening = openNodeSqliteDatabase(path, { busyTimeoutMs: 20_000 });
-	opening.catch(() => {});
-	// The open creates its open lock's file once it has found the file it opens.
-	while (!existsSync(`${path}-open.lock`)) await new Promise((resolve) => setTimeout(resolve, 5));
-	say("opening");
-	await nextLine();
-	connection.exec("COMMIT");
-	connection.close();
-	const database = await opening;
-	try {
-		say(await countItems(database));
-	} finally {
-		await database.close();
+	if (how === "read") {
+		// A read-only open reads the file, which another connection's write lock allows.
+		const reader = await openNodeSqliteDatabase(path, { readOnly: true });
+		say("opening");
+		await nextLine();
+		connection.exec("COMMIT");
+		connection.close();
+		await reader.close();
+	} else {
+		// The open waits for the write lock to switch the file to the write-ahead log.
+		const opening = openNodeSqliteDatabase(path, { busyTimeoutMs: 20_000 });
+		opening.catch(() => {});
+		// The open creates its open lock's file once it has found the file it opens.
+		while (!existsSync(`${path}-open.lock`)) await new Promise((resolve) => setTimeout(resolve, 5));
+		say("opening");
+		await nextLine();
+		connection.exec("COMMIT");
+		connection.close();
+		const database = await opening;
+		try {
+			say(await countItems(database));
+		} finally {
+			await database.close();
+		}
 	}
+} else if (mode === "resolve") {
+	const outcome = async (resolve: () => string | Promise<string>) => {
+		try {
+			return await resolve();
+		} catch (error) {
+			return (error as NodeJS.ErrnoException).code;
+		}
+	};
+	const results: unknown[] = [];
+	for (const each of process.argv.slice(3))
+		results.push([await outcome(() => databaseRealPath(each)), await outcome(() => databaseRealPathSync(each))]);
+	say(JSON.stringify(results));
 } else {
 	throw new Error(`unknown mode: ${mode}`);
 }

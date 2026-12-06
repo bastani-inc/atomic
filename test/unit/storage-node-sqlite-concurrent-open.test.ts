@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterAll, afterEach, beforeAll, test } from "vitest";
 import {
@@ -153,32 +153,35 @@ test("processes that open a new store at the same moment all open it and create 
 	}
 });
 
-test("opening a store keeps the write lock another connection of the same process holds on its file", async () => {
-	const path = join(tempDirectory(), "store.sqlite");
-	const child = startChild(["hold", path]);
-	await child.waitFor("opening");
-	// The child's own connection is in the middle of a write: another process can neither write nor take over its
-	// journal.
-	const other = new DatabaseSync(path);
-	try {
-		other.exec("PRAGMA busy_timeout = 0");
-		let began = false;
+for (const how of ["open", "read"] as const) {
+	const opening = how === "open" ? "opening a store" : "opening a store read-only";
+	test(`${opening} keeps the write lock another connection of the same process holds on its file`, async () => {
+		const path = join(tempDirectory(), "store.sqlite");
+		const child = startChild(["hold", path, how]);
+		await child.waitFor("opening");
+		// The child's own connection is in the middle of a write: another process can neither write nor take over its
+		// journal.
+		const other = new DatabaseSync(path);
 		try {
-			other.exec("BEGIN IMMEDIATE");
-			began = true;
-			other.exec("ROLLBACK");
-		} catch (error) {
-			assert.equal((error as { errcode?: unknown }).errcode, 5, String(error));
+			other.exec("PRAGMA busy_timeout = 0");
+			let began = false;
+			try {
+				other.exec("BEGIN IMMEDIATE");
+				began = true;
+				other.exec("ROLLBACK");
+			} catch (error) {
+				assert.equal((error as { errcode?: unknown }).errcode, 5, String(error));
+			}
+			assert.equal(began, false, "another process took the write lock the child's connection holds");
+		} finally {
+			other.close();
 		}
-		assert.equal(began, false, "another process took the write lock the child's connection holds");
-	} finally {
-		other.close();
-	}
-	child.send("go");
-	const { code, output } = await child.finish();
-	assert.equal(code, 0, output);
-	assert.equal(output, "opening\n1\n");
-});
+		child.send("go");
+		const { code, output } = await child.finish();
+		assert.equal(code, 0, output);
+		assert.equal(output, how === "open" ? "opening\n1\n" : "opening\n");
+	});
+}
 
 /** A store in WAL mode with an `items` table holding one row, made and closed by this process. */
 function storeWithOneRow(): string {
@@ -226,34 +229,63 @@ for (const how of ["open", "wrap"] as const) {
 // Creating a symbolic link to a file needs a privilege on Windows that test runners do not have; there the path is
 // resolved by `realpath` itself.
 test.skipIf(process.platform === "win32")(
-	"a database file's real path is found by following its links, as the system's realpath finds it",
+	"a database file's real path is found by following its links as the system follows them",
 	async () => {
-		const directory = tempDirectory();
-		mkdirSync(join(directory, "data"));
-		mkdirSync(join(directory, "links"));
-		writeFileSync(join(directory, "data", "store.sqlite"), "");
-		symlinkSync(join(directory, "data"), join(directory, "linked-data"), "dir");
+		const directory = realpathSync.native(tempDirectory());
+		// Paths are joined by hand: `join` would resolve each `..` before the links ahead of it, as the system doesn't.
+		const at = (...parts: string[]) => [directory, ...parts].join(sep);
+		for (const folder of ["data", "data/inner", "links"]) mkdirSync(at(folder));
+		// Three different files, so a `..` resolved too early names one of the others.
+		writeFileSync(at("data", "store.sqlite"), "data");
+		writeFileSync(at("links", "store.sqlite"), "links");
+		writeFileSync(at("store.sqlite"), "top");
+		symlinkSync(at("data"), at("linked-data"), "dir");
+		symlinkSync(at("data", "inner"), at("links", "jump"), "dir");
+		symlinkSync(at("data", "inner"), at("jump"), "dir");
 		// links/first -> second -> ../linked-data/store.sqlite, each relative to the folder it is in.
-		symlinkSync(join("..", "linked-data", "store.sqlite"), join(directory, "links", "second"));
-		symlinkSync("second", join(directory, "links", "first"));
-		symlinkSync(join(directory, "links", "first"), join(directory, "absolute"));
-		symlinkSync("loop-b", join(directory, "links", "loop-a"));
-		symlinkSync("loop-a", join(directory, "links", "loop-b"));
-		for (const path of [
-			join(directory, "data", "store.sqlite"),
-			join(directory, "linked-data", "store.sqlite"),
-			join(directory, "links", "first"),
-			join(directory, "absolute"),
-			join(directory, "links", "..", "links", "second"),
-		]) {
-			const expected = realpathSync.native(path);
+		symlinkSync(["..", "linked-data", "store.sqlite"].join(sep), at("links", "second"));
+		symlinkSync("second", at("links", "first"));
+		symlinkSync(at("links", "first"), at("absolute"));
+		// links/through -> jump/../store.sqlite: jump is data/inner, so this is data/store.sqlite, not links/store.sqlite.
+		symlinkSync(["jump", "..", "store.sqlite"].join(sep), at("links", "through"));
+		symlinkSync("loop-b", at("links", "loop-a"));
+		symlinkSync("loop-a", at("links", "loop-b"));
+		const dataStore = at("data", "store.sqlite");
+		const cases = [
+			[dataStore, dataStore],
+			[at("linked-data", "store.sqlite"), dataStore],
+			[at("links", "first"), dataStore],
+			[at("absolute"), dataStore],
+			[at("links", "..", "links", "second"), dataStore],
+			[at("links", "through"), dataStore],
+			// jump is data/inner, so jump/.. is data.
+			[at("jump", "..", "store.sqlite"), dataStore],
+			[at("links", "store.sqlite"), at("links", "store.sqlite")],
+		] as const;
+		for (const [path, expected] of cases) {
+			assert.equal(realpathSync.native(path), expected, `the system resolves ${path}`);
 			assert.equal(await databaseRealPath(path), expected, path);
 			assert.equal(databaseRealPathSync(path), expected, path);
 		}
+		// Under Bun, whose `realpath` drops `link/..` before it follows `link`, the same.
+		const child = startChild(["resolve", ...cases.map(([path]) => path)]);
+		const { code, output } = await child.finish();
+		assert.equal(code, 0, output);
+		assert.deepEqual(
+			JSON.parse(output),
+			cases.map(([, expected]) => [expected, expected]),
+		);
+		// On a volume that ignores case, as macOS's do by default, another spelling of the file resolves to the name its
+		// folder lists, as realpath gives it.
+		const respelled = at("data", "STORE.sqlite");
+		if (existsSync(respelled)) {
+			assert.equal(await databaseRealPath(respelled), dataStore);
+			assert.equal(databaseRealPathSync(respelled), dataStore);
+		}
 		for (const [path, code] of [
-			[join(directory, "data", "missing.sqlite"), "ENOENT"],
-			[join(directory, "missing", "store.sqlite"), "ENOENT"],
-			[join(directory, "links", "loop-a"), "ELOOP"],
+			[at("data", "missing.sqlite"), "ENOENT"],
+			[at("missing", "store.sqlite"), "ENOENT"],
+			[at("links", "loop-a"), "ELOOP"],
 		] as const) {
 			await assert.rejects(databaseRealPath(path), { code });
 			assert.throws(() => databaseRealPathSync(path), { code });
