@@ -31,8 +31,8 @@ The following table lists slash commands for starting, switching, branching, ins
 | `/resume` | `[session-id]` | Opens the session picker, or switches directly by exact session ID or unique 8-character hex prefix. |
 | `/name` | `[<name>]` | Sets the session display name shown in `/resume` and `/session`. When run bare, prints the saved name if set, or warns `Usage: /name <name>` if unnamed. |
 | `/session` | `[snapshot]` | When bare, shows the session name (if set), session storage location, ID, message and token counts, cache hit rate, wasted cache cost, and total and per-model cost breakdown. Running `/session snapshot` lists recorded [worktree snapshots](/worktree-snapshots), diffs them against the current tree, and shows last-resume timings. |
-| `/tree` | None (bare only) | Opens the session tree to inspect history and switch branches without losing previous turns. |
-| `/fork` | None (bare only) | Lets you pick an earlier user message and start a new session branched from that point. |
+| `/tree` | None (bare only) | Opens the session tree to inspect history and switch branches without losing previous turns. In a [snapshot worktree](/worktree-snapshots#restore-files-from-a-point), it offers to restore that point's files too. |
+| `/fork` | None (bare only) | Lets you pick an earlier user message and start a new session branched from that point. In a [snapshot worktree](/worktree-snapshots#restore-files-from-a-point), it offers to restore that point's files too. |
 | `/clone` | None (bare only) | Duplicates the active session at its current position into a new session. |
 | `/compact` | `[instructions]` | Compacts the active context window with optional focus instructions. Takes over automatic compaction if one is running, and warns `Nothing to compact (no messages yet)` when fewer than two messages exist. See [Context and compaction](/compaction). |
 

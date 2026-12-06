@@ -65,6 +65,7 @@ export async function assertConfinedImagePath(rootDir: string, candidatePath: st
 export const CHAIN_MARKER_FILENAME = "chain.json";
 export const PENDING_SAVE_MARKER_FILENAME = "pending-save.json";
 export const RESTORE_MARKER_FILENAME = "restore.json";
+export const RESTORE_FILES_MARKER_FILENAME = "restore-files.json";
 export const MOUNTS_INDEX_FILENAME = "mounts.json";
 
 export interface WorktreeChainMarker {
@@ -565,6 +566,59 @@ export async function writeRestoreMarker(stateDir: string, marker: WorktreeResto
 export async function clearRestoreMarker(stateDir: string): Promise<void> {
 	try {
 		await unlink(restoreMarkerPath(stateDir));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+	}
+}
+
+/**
+ * Written before a live worktree's files are made to match an earlier version in place, and removed after the
+ * version made of the result is saved. Its presence at the next start means the change of files stopped part way.
+ */
+export interface WorktreeRestoreFilesMarker {
+	readonly version: 1;
+	readonly chain: string;
+	/** The version whose files the worktree is being made to hold. */
+	readonly targetGeneration: number;
+	/** The version saved from the files the worktree held before. */
+	readonly previousGeneration: number;
+	readonly startedAt: string;
+}
+
+export function restoreFilesMarkerPath(stateDir: string): string {
+	return join(stateDir, RESTORE_FILES_MARKER_FILENAME);
+}
+
+export async function readRestoreFilesMarker(stateDir: string): Promise<WorktreeRestoreFilesMarker | undefined> {
+	await assertPrivateMarkerFolders(stateDir);
+	let raw: string;
+	try {
+		raw = await readFile(restoreFilesMarkerPath(stateDir), "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+		throw error;
+	}
+	const parsed = JSON.parse(raw) as Partial<WorktreeRestoreFilesMarker>;
+	if (
+		parsed.version !== 1 ||
+		typeof parsed.chain !== "string" ||
+		!Number.isSafeInteger(parsed.targetGeneration) ||
+		!Number.isSafeInteger(parsed.previousGeneration) ||
+		typeof parsed.startedAt !== "string"
+	) {
+		throw new Error(`"${restoreFilesMarkerPath(stateDir)}" isn't a valid restore record.`);
+	}
+	return parsed as WorktreeRestoreFilesMarker;
+}
+
+export async function writeRestoreFilesMarker(stateDir: string, marker: WorktreeRestoreFilesMarker): Promise<void> {
+	await ensurePrivateMarkerFolders(stateDir);
+	await writeJsonAtomic(restoreFilesMarkerPath(stateDir), marker);
+}
+
+export async function clearRestoreFilesMarker(stateDir: string): Promise<void> {
+	try {
+		await unlink(restoreFilesMarkerPath(stateDir));
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
 	}
