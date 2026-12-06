@@ -5,6 +5,7 @@ import {
 	SUBAGENT_CHILD_RECORD_TYPE,
 	type SubagentChildRecord,
 } from "../../packages/subagents/src/runs/foreground/subagent-child-records.js";
+import { subagentChildOfTask } from "../../packages/subagents/src/runs/foreground/subagent-run-control.js";
 import { takeStoppedQueuedSubagentChild } from "../../packages/subagents/src/runs/foreground/task-execution.js";
 import { createExecutionScheduler } from "../../packages/subagents/src/runs/shared/parallel-utils.js";
 import {
@@ -154,6 +155,8 @@ test("run control refuses an earlier task ID that two children ran as, and names
 	assert.equal(h.runs.length, 0, "no child ran");
 	assert.equal(h.latest("first:0")?.terminalStatus, "paused");
 	assert.equal(h.latest("second:0")?.terminalStatus, "paused");
+	// The earlier task's chat continues the first child the refusal lists.
+	assert.equal(subagentChildOfTask(h.ctx, "task-1-0-5")?.childId, "first:0");
 
 	const quit = await h.call({ action: "quit", id: "task-1-0-7" });
 	assert.notEqual(quit.isError, true, text(quit));
