@@ -1,0 +1,3 @@
+### Added
+
+- A restore or rollback replaces an existing worktree image only when its files show nothing unsaved: the mounted worktree's file list, or the detached image's, read from a read-only attach, compared with the list recorded from the saved content. The image file's times no longer decide it on Atomic's own mount, so a write made while the system clock was set back is no longer discarded. A save that detaches the worktree records the list the same way. With a mount helper or an SDK `mountController`, the image's times still decide. ([#7222](https://github.com/bastani-inc/atomic/pull/7222))

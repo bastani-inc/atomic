@@ -695,22 +695,32 @@ describe("a matching file listing never vouches for another file at the image's 
 	const recorded = { dev: "64", ino: "1001", size: "16777216", mtimeNs: "100", ctimeNs: "200", mode: 0o100600 };
 
 	test("with the files unchanged, mount bookkeeping that moved the times still counts as untouched", () => {
-		assert.equal(localImageUntouched(recorded, { ...recorded, mtimeNs: "900", ctimeNs: "950" }, true), true);
+		for (const timesDecide of [true, false]) {
+			assert.equal(
+				localImageUntouched(recorded, { ...recorded, mtimeNs: "900", ctimeNs: "950" }, true, timesDecide),
+				true,
+			);
+		}
 	});
 
 	test("with the files unchanged, a different file now at the path is not the image that was checked", () => {
-		assert.equal(localImageUntouched(recorded, { ...recorded, ino: "2002" }, true), false);
-		assert.equal(localImageUntouched(recorded, { ...recorded, dev: "65" }, true), false);
-		assert.equal(localImageUntouched(recorded, { ...recorded, size: "4096" }, true), false);
+		assert.equal(localImageUntouched(recorded, { ...recorded, ino: "2002" }, true, true), false);
+		assert.equal(localImageUntouched(recorded, { ...recorded, dev: "65" }, true, true), false);
+		assert.equal(localImageUntouched(recorded, { ...recorded, size: "4096" }, true, true), false);
 	});
 
-	test("without a file listing, any write the times show counts as a change", () => {
-		assert.equal(localImageUntouched(recorded, { ...recorded }, false), true);
-		assert.equal(localImageUntouched(recorded, { ...recorded, mtimeNs: "900", ctimeNs: "950" }, false), false);
+	test("without a file listing, an image a host owns counts as untouched only while its times show no write", () => {
+		assert.equal(localImageUntouched(recorded, { ...recorded }, false, true), true);
+		assert.equal(localImageUntouched(recorded, { ...recorded, mtimeNs: "900", ctimeNs: "950" }, false, true), false);
+	});
+
+	test("without a file listing, Atomic's own image never counts as untouched, whatever its times say", () => {
+		// The times a write made while the clock was set back can leave exactly as they were.
+		assert.equal(localImageUntouched(recorded, { ...recorded }, false, false), false);
 	});
 
 	test("an image it can't stat, or one with no recorded stamp, is never untouched", () => {
-		assert.equal(localImageUntouched(undefined, recorded, true), false);
-		assert.equal(localImageUntouched(recorded, undefined, true), false);
+		assert.equal(localImageUntouched(undefined, recorded, true, true), false);
+		assert.equal(localImageUntouched(recorded, undefined, true, true), false);
 	});
 });

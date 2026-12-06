@@ -2421,7 +2421,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// save, the last of a session, waits for it, so the next session's first save can compare with it.
 		const listingRead = "listing" in quiescedOutcome ? quiescedOutcome.listing : undefined;
 		const listingToRecord: Promise<RecordedListing | undefined> =
-			fixedAt !== undefined && liveStillMounted && listingRead !== undefined
+			fixedAt !== undefined && listingRead !== undefined
 				? listingRead
 						.then((listing) => (listing === undefined ? undefined : recordableListing(listing, fixedAt)))
 						.catch(() => undefined)

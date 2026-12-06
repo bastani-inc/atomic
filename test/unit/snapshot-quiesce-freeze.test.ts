@@ -1679,6 +1679,73 @@ describe("what counts as a change on a real XFS mount", () => {
 	);
 
 	test.skipIf(!canMountXfs)(
+		"a restore never replaces a detached image whose files changed, even when the image file's times look untouched",
+		async () => {
+			const wt = await xfsWorktree("atomic-noclobber-xfs-");
+			const editedAt = join(wt.root, "edit-mnt");
+			try {
+				writeFileSync(join(wt.mountA, "work.txt"), "first\n");
+				const released = await saveSnapshot({
+					cwd: wt.mountA,
+					chain: "xfs",
+					reason: "release",
+					snapshots: wt.snapshots,
+					agentDir: wt.agentDir,
+					env: {},
+				});
+				assert.equal(released.saved, true, released.saved ? "" : released.error.message);
+				const mountB = join(wt.root, "mnt-b");
+				wt.mounts.push(mountB);
+				assert.equal(
+					(
+						await restoreSnapshot({
+							cwd: mountB,
+							chain: "xfs",
+							snapshots: wt.snapshots,
+							agentDir: wt.agentDir,
+							env: {},
+						})
+					).status,
+					"restored",
+				);
+				await backgroundListingLanded(wt.snapshots.imageDir, mountB);
+				writeFileSync(join(mountB, "second.txt"), "second\n");
+				const second = await wt.save(mountB);
+				if (!second.saved) throw new Error(second.error.message);
+
+				// An edit to A's detached image, after which its recorded stamp matches the image file again: what a write
+				// made while the clock was set back to the exact tick of the last one would leave.
+				const stateDir = readdirSync(wt.snapshots.imageDir)
+					.filter((name) => name.startsWith("wt-"))
+					.map((name) => join(wt.snapshots.imageDir, name))
+					.find((dir) => JSON.parse(readFileSync(join(dir, "chain.json"), "utf8")).mountPoint === wt.mountA)!;
+				const marker = JSON.parse(readFileSync(join(stateDir, "chain.json"), "utf8"));
+				mkdirSync(editedAt);
+				assert.equal(spawnSync("sudo", ["-n", "mount", "-o", "loop,nouuid", marker.imagePath, editedAt]).status, 0);
+				spawnSync("sudo", ["-n", "sh", "-c", `printf unsaved > '${join(editedAt, "work.txt")}'`]);
+				assert.equal(spawnSync("sudo", ["-n", "umount", editedAt]).status, 0);
+				marker.imageStamp = await readBackingFileStamp(marker.imagePath);
+				writeFileSync(join(stateDir, "chain.json"), JSON.stringify(marker));
+
+				const over = await restoreSnapshot({
+					cwd: wt.mountA,
+					chain: "xfs",
+					snapshots: wt.snapshots,
+					agentDir: wt.agentDir,
+					env: {},
+				}).catch((error: unknown) => error);
+				assert.ok(isSnapshotError(over), `the edited image was replaced: ${JSON.stringify(over)}`);
+				assert.equal(over.code, "chain-conflict");
+				// The refusal mounted the worktree again from its image, edit included.
+				assert.equal(readFileSync(join(wt.mountA, "work.txt"), "utf8"), "unsaved");
+			} finally {
+				spawnSync("sudo", ["-n", "umount", editedAt], { stdio: "ignore" });
+				wt.unmountAll();
+			}
+		},
+	);
+
+	test.skipIf(!canMountXfs)(
 		"a newer generation restores over an untouched woken worktree, and an edit made after a wake is kept",
 		async () => {
 			const wt = await xfsWorktree("atomic-wake-overwrite-xfs-");

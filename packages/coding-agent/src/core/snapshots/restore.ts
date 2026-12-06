@@ -129,24 +129,29 @@ import { type RecordedListing, worktreeMatchesRecordedListing } from "./worktree
 /**
  * Whether the image file at a worktree's path is still the one `recorded` describes, with nothing written to it
  * since. A matching file listing (`filesUnchanged`) proves the files of the image that was mounted, so then only the
- * file's identity must match: mounting and unmounting move its times without changing a file. Otherwise its times
- * must say nothing wrote to it either.
+ * file's identity must match: mounting and unmounting move its times without changing a file. Without one, only an
+ * image Atomic can't read itself (`timesDecide`: a host's mount controller or mount helper owns it) counts as untouched
+ * when its times say nothing wrote to it; Atomic's own images then need their files read (see
+ * detachedImageShowsListing), because a write made while the clock was set back can leave the times as they were.
  */
 export function localImageUntouched(
 	recorded: BackingFileStatStamp | undefined,
 	live: BackingFileStatStamp | undefined,
 	filesUnchanged: boolean,
+	timesDecide: boolean,
 ): boolean {
 	if (recorded === undefined || live === undefined) return false;
-	return filesUnchanged ? sameBackingFile(recorded, live) : backingFileUnchanged(recorded, live);
+	if (filesUnchanged) return sameBackingFile(recorded, live);
+	return timesDecide && backingFileUnchanged(recorded, live);
 }
 
 /**
- * The stamp of the detached Windows or macOS image at `imagePath` when its files show it is untouched although its stamp
- * moved (detaching rewrites the image's own bookkeeping): attached read-only at a private folder, it shows exactly the
- * listing `expected`, it is the file `expectedFile` names (same device and inode), the attach left it unchanged,
- * and the detach is confirmed. `undefined` whenever that can't be shown, so the caller keeps its stricter rule. An
- * aborted `signal` rejects with its reason once the check is cleaned up.
+ * The stamp of the detached image at `imagePath` when its files show it is untouched, whatever its stamp says
+ * (detaching rewrites the image's own bookkeeping, and a write made while the clock was set back can leave the stamp as
+ * it was): attached read-only at a private folder, it shows exactly the listing `expected`, it is the file
+ * `expectedFile` names (same device and inode), the attach left it unchanged, and the detach is confirmed. `undefined`
+ * whenever that can't be shown, so the caller keeps its stricter rule. An aborted `signal` rejects with its reason once
+ * the check is cleaned up.
  */
 export async function detachedImageShowsListing(
 	imagePath: string,
@@ -155,7 +160,7 @@ export async function detachedImageShowsListing(
 	expectedFile: Pick<BackingFileStatStamp, "dev" | "ino"> | undefined,
 	signal: AbortSignal | undefined,
 ): Promise<BackingFileStatStamp | undefined> {
-	if (format !== "apfs-sparseimage" && format !== "vhdx-ntfs") return undefined;
+	if (format === "xfs-raw" && process.platform !== "linux") return undefined;
 	if (expected === undefined || expectedFile === undefined) return undefined;
 	signal?.throwIfAborted();
 	const before = await readBackingFileStamp(imagePath).catch(() => undefined);
@@ -1045,49 +1050,37 @@ async function restoreSnapshotAttempt(
 		// No restore marker, in any phase, stands in for this check.
 		if (targetImageExists && options.force !== true) {
 			const ownedByMarker = localMarker !== undefined && resolve(localMarker.imagePath) === resolve(targetImagePath);
-			let hasUnsavedLocalEdits = false;
-			if (!ownedByMarker || !localMarker || localMarker.chain !== chain) {
-				hasUnsavedLocalEdits = true;
-			} else {
-				const liveStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
-				if (liveStamp && localMarker.imageStamp) {
-					hasUnsavedLocalEdits = !backingFileUnchanged(localMarker.imageStamp, liveStamp);
-				} else if (!markerMatchesHead && localMarker.generation > 0) {
-					// Behind-head worktree with no recorded clean stamp: treat conservatively as potentially dirty.
-					hasUnsavedLocalEdits = true;
-				}
-				// The image file also moves when the worktree is only paused, detached and mounted again, so for a
-				// mounted worktree the files decide (see worktree-changes.ts).
-				if (
-					hasUnsavedLocalEdits &&
-					(await worktreeMatchesRecordedListing(
-						mountPoint,
-						await recordedListingOf(stateDir, localMarker),
-						filesCheck,
-					))
-				) {
-					hasUnsavedLocalEdits = false;
-				}
-				// A detached image on Windows or macOS: detaching rewrote the image's own bookkeeping, so its files decide,
-				// read from a private read-only attach.
-				if (
-					hasUnsavedLocalEdits &&
+			// Only the image's files prove it holds nothing unsaved: the worktree's listing when it is mounted, or the
+			// detached image's, read from a private read-only attach. Its stamp never does on Atomic's own mount, because
+			// a write made while the clock was set back can leave the stamp as it was; it still decides for an image a
+			// host's mount controller or mount helper owns, which Atomic can't read.
+			let hasUnsavedLocalEdits = true;
+			if (ownedByMarker && localMarker && localMarker.chain === chain) {
+				const builtInMount =
 					options.mountController === undefined &&
 					options.snapshots?.mountController === undefined &&
-					!config.mountHelper &&
-					!(
-						typeof controller.isMounted === "function" &&
-						(await controller.isMounted(mountPoint, targetImagePath))
-					) &&
-					(await detachedImageShowsListing(
-						targetImagePath,
-						localFormat,
-						await recordedListingOf(stateDir, localMarker),
-						localMarker.imageStamp,
-						options.signal,
-					)) !== undefined
-				) {
-					hasUnsavedLocalEdits = false;
+					!config.mountHelper;
+				const recorded = await recordedListingOf(stateDir, localMarker);
+				const mounted =
+					typeof controller.isMounted === "function" && (await controller.isMounted(mountPoint, targetImagePath));
+				if (builtInMount) {
+					hasUnsavedLocalEdits = mounted
+						? !(await worktreeMatchesRecordedListing(mountPoint, recorded, filesCheck))
+						: (await detachedImageShowsListing(
+								targetImagePath,
+								localFormat,
+								recorded,
+								localMarker.imageStamp,
+								options.signal,
+							)) === undefined;
+				} else {
+					const liveStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
+					hasUnsavedLocalEdits =
+						!(
+							liveStamp !== undefined &&
+							localMarker.imageStamp !== undefined &&
+							backingFileUnchanged(localMarker.imageStamp, liveStamp)
+						) && !(mounted && (await worktreeMatchesRecordedListing(mountPoint, recorded, filesCheck)));
 				}
 			}
 			if (hasUnsavedLocalEdits) {
@@ -1458,9 +1451,11 @@ async function restoreSnapshotAttempt(
 				}
 				const flushedStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
 				checkedStamp = flushedStamp;
-				if (!localImageUntouched(localMarker?.imageStamp, flushedStamp, filesUnchangedAtUnmount)) {
-					// Detaching on Windows and macOS rewrites the image's own bookkeeping, so there the files decide, read
-					// from a private read-only attach of the detached image.
+				if (
+					!localImageUntouched(localMarker?.imageStamp, flushedStamp, filesUnchangedAtUnmount, !usesBuiltInMount)
+				) {
+					// Detaching rewrites the image's own bookkeeping, and its stamp never proves an image untouched, so its
+					// files decide, read from a private read-only attach of the detached image.
 					const shownUntouched =
 						usesBuiltInMount &&
 						localMarker !== undefined &&
@@ -1511,7 +1506,8 @@ async function restoreSnapshotAttempt(
 							originalClean:
 								(filesShowedCleanStamp !== undefined &&
 									sameBackingFile(filesShowedCleanStamp, originalStamp)) ||
-								(localMarker?.imageStamp !== undefined &&
+								(!usesBuiltInMount &&
+									localMarker?.imageStamp !== undefined &&
 									resolve(localMarker.imagePath) === resolve(targetImagePath) &&
 									backingFileUnchanged(localMarker.imageStamp, originalStamp)),
 						}
@@ -1653,9 +1649,9 @@ async function restoreSnapshotAttempt(
 				if (liveStamp !== undefined) {
 					// The restored image's file, as checked: its installed stamp, or what a read-only attach showed.
 					let checkedFile = installedStamp;
-					if (!localImageUntouched(installedStamp, liveStamp, filesUntouched)) {
-						// Detaching on Windows and macOS rewrites the image's own bookkeeping: there its files decide, read
-						// from a private read-only attach, against the listing read right after it was mounted.
+					if (!localImageUntouched(installedStamp, liveStamp, filesUntouched, !usesBuiltInMount)) {
+						// Detaching rewrites the image's own bookkeeping, and its stamp never proves it untouched: its files
+						// decide, read from a private read-only attach, against the listing of the image as it was mounted.
 						const shown =
 							usesBuiltInMount && !fenced
 								? await detachedImageShowsListing(

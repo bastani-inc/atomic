@@ -3881,16 +3881,24 @@ export async function withQuiescedImage<T>(
 		);
 		try {
 			await checkImageCopy(controller, context, { path: context.imagePath });
+			const value = await fn({ path: context.imagePath });
+			// The saved content's listing, read while the image is detached and nothing can write it: a later restore into
+			// this image compares with it before it replaces the image.
+			const listing =
+				options.listingOf === undefined ? undefined : await options.listingOf.detached(context.imagePath);
 			return {
-				value: await fn({ path: context.imagePath }),
+				value,
 				liveStillMounted: false,
 				cleanImageStamp,
 				...(forcedWhileInUse ? { forcedWhileInUse } : {}),
 				detachedForDiff: detached,
 				bareFolder,
+				...(options.listingOf !== undefined ? { listing: Promise.resolve(listing) } : {}),
 			};
 		} catch (error) {
-			if (!detached) throw toQuiesceError(error);
+			// An image that may still be attached read-only is mounted again only on Linux, where a read-only loop device
+			// never writes it; elsewhere the system refuses a second attach, and the error says how to detach the first.
+			if (!detached || (isStillAttachedError(error) && process.platform !== "linux")) throw toQuiesceError(error);
 			throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), { bareFolder });
 		}
 	}
