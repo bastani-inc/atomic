@@ -6,12 +6,7 @@ import { afterEach, describe, test, vi } from "vitest";
 import { noteAtomicCredentialVariable } from "../src/core/atomic-credential-variables.ts";
 import { StdioTransport } from "../src/extensions/mcp/client/transports/stdio.ts";
 import { createRpcClientProcessEnvironment } from "../src/modes/rpc/rpc-client-process.ts";
-import {
-	createAtomicProcessEnvironment,
-	createChildProcessEnvironment,
-	spawnProcess,
-	waitForChildProcess,
-} from "../src/utils/child-process.ts";
+import { createChildProcessEnvironment, spawnProcess, waitForChildProcess } from "../src/utils/child-process.ts";
 
 afterEach(() => {
 	vi.unstubAllEnvs();
@@ -143,7 +138,7 @@ describe("Atomic's own credentials and the processes Atomic starts", () => {
 	test("Atomic's own processes keep them, since they open the same storage", () => {
 		plantCredentials();
 
-		for (const env of [createAtomicProcessEnvironment(), createRpcClientProcessEnvironment()]) {
+		for (const env of [createRpcClientProcessEnvironment()]) {
 			assert.equal(env.ATOMIC_TEAM_TOKEN, "team-secret");
 			assert.equal(env.CHILD_ENV_TEST_STORAGE_PASSWORD, "storage-secret");
 		}

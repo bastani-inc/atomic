@@ -39,3 +39,10 @@ export function removeAtomicCredentials(env: NodeJS.ProcessEnv): NodeJS.ProcessE
 	for (const [name, value] of Object.entries(env)) if (!isAtomicCredentialVariable(name)) result[name] = value;
 	return result;
 }
+
+/** Atomic's own credentials in `env`, for one of Atomic's own processes, which opens the same storage. */
+export function atomicCredentialsIn(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const result: NodeJS.ProcessEnv = {};
+	for (const [name, value] of Object.entries(env)) if (isAtomicCredentialVariable(name)) result[name] = value;
+	return result;
+}

@@ -3,10 +3,11 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { argumentStarts } from "../../cli/args.ts";
+import { atomicCredentialsIn } from "../../core/atomic-credential-variables.ts";
 import { markLifecycleTiming } from "../../core/lifecycle-timings.ts";
 import type { SessionTrustDecisions, StartupExtensionCheck } from "../../core/project-trust-state.ts";
 import { ENGINE_SESSION_STORAGE_FLAG } from "../../core/session-storage.js";
-import { createAtomicProcessEnvironment } from "../../utils/child-process.ts";
+import { createChildProcessEnvironment } from "../../utils/child-process.ts";
 import { flushPersistentCompileCache } from "../../utils/compile-cache.ts";
 import {
 	INTERACTIVE_ENGINE_BOOTSTRAP_FLAG,
@@ -101,7 +102,10 @@ export function createRpcClientProcessEnvironment(
 	overrides?: Record<string, string>,
 	baseEnv: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
-	return scrubInteractiveEngineEnv(createAtomicProcessEnvironment(overrides, baseEnv));
+	return scrubInteractiveEngineEnv({
+		...createChildProcessEnvironment(overrides, baseEnv),
+		...atomicCredentialsIn({ ...baseEnv, ...overrides }),
+	});
 }
 
 export function spawnRpcClientProcess(options: RpcClientProcessOptions): ChildProcess {
