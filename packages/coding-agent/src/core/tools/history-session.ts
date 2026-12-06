@@ -1176,7 +1176,7 @@ function matchMultilineNative(
 	const maxStartLine = lineNumberAt(newlines, Math.max(0, firstEntryChars - 1));
 	const multiline = normalized.flags.includes("m");
 	const flagPrefix = `(?${normalized.flags.includes("s") ? "s" : ""}${multiline ? "m" : "-m"})`;
-	const native = loadNativeSearchBinding()?.search?.(text.replaceAll("\0", "\ufffd"), {
+	const native = loadNativeSearchBinding()?.search?.(text, {
 		pattern: `${flagPrefix}${normalized.pattern}`,
 		ignoreCase,
 		multiline: true,
@@ -2034,39 +2034,38 @@ class SessionSearcher {
 	private async evaluateLineBatch(lines: readonly string[]): Promise<readonly number[] | "timedOut"> {
 		const { request, budget } = this.search;
 		if (!request.literal) {
-			const joined = lines.join("\n");
-			const safeText = this.engine === "native-only" ? joined.replaceAll("\0", "\ufffd") : joined;
-			if (!safeText.includes("\0")) {
-				const options: NativeTextSearchOptions = {
-					pattern: this.normalized.pattern,
-					ignoreCase: this.ignoreCase,
-					multiline: false,
-					contextBefore: 0,
-					contextAfter: 0,
-				};
-				const nativePath =
-					this.nativeOffThread || engineMatchShareSpent(performance.now()) ? nativeSearchBindingPath() : undefined;
-				const offThread =
-					nativePath === undefined || nativeWorkerUnavailable
-						? undefined
-						: await this.matchOnWorker(safeText, options, nativePath);
-				if (offThread !== undefined && "timedOut" in offThread) return "timedOut";
-				if (offThread !== undefined && "lineNumbers" in offThread)
-					return offThread.lineNumbers.map((lineNumber) => lineNumber - 1);
-				if (offThread !== undefined && "unavailable" in offThread) nativeWorkerUnavailable = true;
-				if (offThread === undefined || "unavailable" in offThread) {
-					try {
-						const started = performance.now();
-						const native = loadNativeSearchBinding()?.search?.(safeText, options);
-						const elapsed = performance.now() - started;
-						engineMatchMs += elapsed;
-						// A pattern this slow on this thread is matched on a pattern worker from the next batch on.
-						if (elapsed > NATIVE_ON_THREAD_MS) this.nativeOffThread = true;
-						if (native && !native.error) {
-							return native.matches.map((match) => match.lineNumber - 1);
-						}
-					} catch {}
-				}
+			// The whole batch goes to the native engine as it is, a NUL too, so each line matches the same whatever
+			// the lines beside it hold.
+			const text = lines.join("\n");
+			const options: NativeTextSearchOptions = {
+				pattern: this.normalized.pattern,
+				ignoreCase: this.ignoreCase,
+				multiline: false,
+				contextBefore: 0,
+				contextAfter: 0,
+			};
+			const nativePath =
+				this.nativeOffThread || engineMatchShareSpent(performance.now()) ? nativeSearchBindingPath() : undefined;
+			const offThread =
+				nativePath === undefined || nativeWorkerUnavailable
+					? undefined
+					: await this.matchOnWorker(text, options, nativePath);
+			if (offThread !== undefined && "timedOut" in offThread) return "timedOut";
+			if (offThread !== undefined && "lineNumbers" in offThread)
+				return offThread.lineNumbers.map((lineNumber) => lineNumber - 1);
+			if (offThread !== undefined && "unavailable" in offThread) nativeWorkerUnavailable = true;
+			if (offThread === undefined || "unavailable" in offThread) {
+				try {
+					const started = performance.now();
+					const native = loadNativeSearchBinding()?.search?.(text, options);
+					const elapsed = performance.now() - started;
+					engineMatchMs += elapsed;
+					// A pattern this slow on this thread is matched on a pattern worker from the next batch on.
+					if (elapsed > NATIVE_ON_THREAD_MS) this.nativeOffThread = true;
+					if (native && !native.error) {
+						return native.matches.map((match) => match.lineNumber - 1);
+					}
+				} catch {}
 			}
 			if (this.engine === "native-only") return [];
 		}
