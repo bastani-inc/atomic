@@ -397,6 +397,7 @@ async function saveWorktreeSnapshotAtQuit(
 			chalk.dim(`Saved the worktree snapshot: generation ${report.generation} on chain ${report.chain}.`),
 		);
 	}
+	if (report.saved && notice !== undefined) write(process.stdout, notice);
 }
 
 /** Keep genuine disposal failures out of the uncaught-exception path; only a summary belongs on the terminal. */

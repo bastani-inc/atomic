@@ -2155,7 +2155,7 @@ function createWindowsMountController(): SnapshotMountController {
 			}
 		},
 
-		async unmount({ imagePath, mountPoint, force, signal }) {
+		async unmount({ imagePath, mountPoint, force, forceWhenOnlyHeldBy, signal }) {
 			// This process's own current folder inside the worktree would keep the volume in use.
 			const previousCwd = process.cwd();
 			const movedOff = isSameOrInsidePath(mountPoint, previousCwd);
@@ -2181,7 +2181,19 @@ function createWindowsMountController(): SnapshotMountController {
 				restoreCwd();
 				throw error;
 			}
-			const holders = windowsHolders(res.stdout);
+			let holders = windowsHolders(res.stdout);
+			// When only the processes the caller lets go hold the worktree (the shells that started Atomic, which only
+			// have their current folder there), detach anyway, as `force` does.
+			if (res.exitCode === 3 && !force && forceWhenOnlyHeldBy?.length && heldOnlyBy(holders, forceWhenOnlyHeldBy)) {
+				try {
+					res = await runPsRaw(windowsUnmountImageScript(imagePath, mountPoint, { force: true }), signal);
+				} catch (error) {
+					restoreCwd();
+					throw error;
+				}
+				const forcedHolders = windowsHolders(res.stdout);
+				if (forcedHolders.length > 0) holders = forcedHolders;
+			}
 			if (res.exitCode === 3) {
 				restoreCwd();
 				throw windowsBusyError(mountPoint, holders.slice(0, 8));
@@ -2277,8 +2289,8 @@ function waitedSeconds(attempts: number): number {
 	return MACOS_DETACH_RETRY_DELAYS_MS.slice(0, attempts - 1).reduce((sum, ms) => sum + ms, 0) / 1000;
 }
 
-/** `command (pid N)` for up to six processes `lsof` finds using the volume mounted at `mountPoint`. */
-async function macOsVolumeHolders(mountPoint: string): Promise<string[]> {
+/** `command (pid N)` for up to `limit` processes `lsof` finds using the volume mounted at `mountPoint`. */
+async function macOsVolumeHolders(mountPoint: string, limit = 6): Promise<string[]> {
 	const lsof = await runCommandAsync("lsof", ["-F", "pc", "+f", "--", mountPoint]).catch(() => undefined);
 	if (lsof?.exitCode !== 0 || !lsof.stdout.trim()) return [];
 	const summary: string[] = [];
@@ -2287,10 +2299,53 @@ async function macOsVolumeHolders(mountPoint: string): Promise<string[]> {
 		if (line.startsWith("p")) pid = line.slice(1);
 		else if (line.startsWith("c") && pid) {
 			summary.push(`${line.slice(1)} (pid ${pid})`);
-			if (summary.length >= 6) break;
+			if (summary.length >= limit) break;
 		}
 	}
 	return summary;
+}
+
+/**
+ * Whether `holders` (`name (pid N)` entries, as a detach lists the programs using a worktree) name at least one
+ * process and only processes in `pids`. An entry without a process ID never counts as one of them.
+ */
+export function heldOnlyBy(holders: readonly string[], pids: readonly number[]): boolean {
+	if (holders.length === 0) return false;
+	const allowed = new Set(pids);
+	return holders.every((holder) => {
+		const pid = /\(pid (\d+)\)$/u.exec(holder)?.[1];
+		return pid !== undefined && allowed.has(Number(pid));
+	});
+}
+
+/** The processes that started this one, nearest first: its parent, that one's parent, and so on (at most 32). */
+export async function ancestorProcessIds(): Promise<number[]> {
+	const ids: number[] = [];
+	if (process.platform === "win32") {
+		const listed = await runCommandAsync("powershell.exe", [
+			"-NoProfile",
+			"-NonInteractive",
+			"-Command",
+			'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId)`t$($_.ParentProcessId)" }',
+		]).catch(() => undefined);
+		const parentOf = new Map<number, number>();
+		for (const line of listed?.stdout.split(/\r?\n/u) ?? []) {
+			const [pid, parent] = line.trim().split("\t").map(Number);
+			if (Number.isInteger(pid) && Number.isInteger(parent)) parentOf.set(pid!, parent!);
+		}
+		for (let pid = process.ppid; pid > 0 && !ids.includes(pid) && ids.length < 32; pid = parentOf.get(pid) ?? 0) {
+			ids.push(pid);
+		}
+		return ids;
+	}
+	for (let pid = process.ppid; pid > 1 && !ids.includes(pid) && ids.length < 32; ) {
+		ids.push(pid);
+		const listed = await runCommandAsync("ps", ["-o", "ppid=", "-p", String(pid)]).catch(() => undefined);
+		const parent = Number.parseInt(listed?.stdout.trim() ?? "", 10);
+		if (!Number.isInteger(parent)) break;
+		pid = parent;
+	}
+	return ids;
 }
 
 function createMacOsMountController(): SnapshotMountController {
@@ -2372,7 +2427,7 @@ function createMacOsMountController(): SnapshotMountController {
 			}
 		},
 
-		async unmount({ mountPoint, force, signal }) {
+		async unmount({ mountPoint, force, forceWhenOnlyHeldBy, signal }) {
 			// If this process's own working directory sits inside `mountPoint`, chdir out first so
 			// `hdiutil detach` does not fail with "Resource busy" caused by our own CLI process.
 			let resolvedMp: string;
@@ -2453,6 +2508,18 @@ function createMacOsMountController(): SnapshotMountController {
 				res = await runCommandAsync("hdiutil", ["detach", mountPoint], { signal });
 				attempts += 1;
 				if (res.exitCode === 0 || /no such file|not mounted/iu.test(res.stderr)) return;
+			}
+			// When only the processes the caller lets go hold the worktree (the shells that started Atomic, which only
+			// have their current folder there), detach anyway, as `force` does.
+			if (!force && forceWhenOnlyHeldBy?.length && isBusy(res.stderr.trim() || res.stdout.trim())) {
+				const everyHolder = await macOsVolumeHolders(mountPoint, Number.POSITIVE_INFINITY);
+				if (heldOnlyBy(everyHolder, forceWhenOnlyHeldBy)) {
+					const forced = await runCommandAsync("hdiutil", ["detach", "-force", mountPoint], { signal });
+					if (forced.exitCode === 0 || /no such file|not mounted/iu.test(forced.stderr)) {
+						return { forcedWhileInUse: everyHolder };
+					}
+					res = forced;
+				}
 			}
 			restoreEscapedCwd();
 			const detail = res.stderr.trim() || res.stdout.trim();

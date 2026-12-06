@@ -494,11 +494,15 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		// the run ends once every build it started has settled, so it never leaves a restored worktree half built.
 		await blueprintBuildsSettled();
 		// The run is over: save the worktree snapshot while the session's listeners still report a failure.
-		await saveSnapshotAtSessionEnd(runtimeHost.session).catch((error: unknown) => {
+		const ended = await saveSnapshotAtSessionEnd(runtimeHost.session).catch((error: unknown) => {
 			console.error(
 				`Warning: The worktree snapshot was not saved when the session ended: ${error instanceof Error ? error.message : String(error)}`,
 			);
+			return undefined;
 		});
+		// A failure's notice reaches the session's listeners; a saved worktree's note (the shell must `cd` back into
+		// it) goes to stderr here.
+		if (ended?.report.saved && ended.notice !== undefined) console.error(ended.notice);
 		stopAnnouncing();
 		// Keep the signal handlers until disposal is done: without one, a signal would kill the
 		// process mid-dispose.

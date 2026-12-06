@@ -20,7 +20,11 @@ import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, test } from "vitest";
-import { noQuickCopyError } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
+import {
+	ancestorProcessIds,
+	heldOnlyBy,
+	noQuickCopyError,
+} from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	type BackingFileStatStamp,
 	backingFileUnchanged,
@@ -1081,6 +1085,28 @@ describe("quiescing an image for a save", () => {
 				error.code === "io" &&
 				error.message.startsWith(`Could not flush "${context.imagePath}" to disk: `),
 		);
+	});
+});
+
+describe("letting the shells that started Atomic go when a session's last save detaches the worktree", () => {
+	test("only a list of holders made entirely of the given processes lets the detach go ahead", () => {
+		assert.equal(heldOnlyBy(["zsh (pid 2365)", "node (pid 2367)"], [2367, 2365, 1]), true);
+		assert.equal(
+			heldOnlyBy(["zsh (pid 2365)", "vim (pid 4100)"], [2367, 2365, 1]),
+			false,
+			"an editor still holds it",
+		);
+		assert.equal(heldOnlyBy([], [2365]), false, "nobody named means nothing is known");
+		assert.equal(heldOnlyBy(["unknown"], [2365]), false, "a holder without a process ID never counts");
+		assert.equal(heldOnlyBy(["zsh (pid 23650)"], [2365]), false);
+	});
+
+	test("the processes that started this one come nearest first and never include it", async () => {
+		const ancestors = await ancestorProcessIds();
+		assert.ok(ancestors.length > 0, "a test runner has a parent");
+		assert.equal(ancestors[0], process.ppid);
+		assert.equal(ancestors.includes(process.pid), false);
+		assert.equal(new Set(ancestors).size, ancestors.length);
 	});
 });
 

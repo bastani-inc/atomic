@@ -23,6 +23,7 @@ import { trustSnapshotWorktreeForGit } from "./snapshots/git-trust.js";
 import {
 	type AgentSessionCloseOptions,
 	type AgentSessionSnapshotsHandle,
+	ancestorProcessIds,
 	isLegacySnapshotEntry,
 	LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
 	lowDiskSpaceNotice,
@@ -301,6 +302,8 @@ export async function runSessionSnapshotSave(
 		readonly signal?: AbortSignal;
 		readonly allowWhileTurnFinishing?: boolean;
 		readonly keepMounted?: boolean;
+		/** Processes that may keep the worktree busy without stopping its detach (see `SnapshotMountContext`). */
+		readonly forceWhenOnlyHeldBy?: readonly number[];
 		/**
 		 * The notice a failure of this save carries, for a save the person did not ask for by name; `undefined` for a
 		 * failure the session already reported.
@@ -337,6 +340,7 @@ export async function runSessionSnapshotSave(
 			newChain: options.newChain,
 			reason,
 			...(options.keepMounted !== undefined ? { keepMounted: options.keepMounted } : {}),
+			...(options.forceWhenOnlyHeldBy ? { forceWhenOnlyHeldBy: options.forceWhenOnlyHeldBy } : {}),
 			snapshots: session._snapshotsOptions,
 			rpc: session._rpcSnapshotsOverride,
 			agentDir: session._storageAgentDir,
@@ -471,13 +475,29 @@ export async function saveSnapshotAtSessionEnd(
 	const reported = new Set(internal._snapshotNotices.reportedCodes);
 	const failureNotice = (error: SnapshotError) =>
 		reported.has(error.code) ? undefined : sessionEndSaveFailedNotice(internal._cwd, error);
+	// On macOS and Windows the save detaches the worktree, and the shell that started Atomic is usually inside it,
+	// holding only its current folder there: those processes (and Atomic's own) don't stop this save, unlike any
+	// other program. Linux saves such a worktree without detaching it.
+	const forceWhenOnlyHeldBy =
+		process.platform === "darwin" || process.platform === "win32"
+			? [process.pid, ...(await ancestorProcessIds().catch(() => []))]
+			: undefined;
 	const report = await runSessionSnapshotSave(internal, {
 		reason: "release",
 		keepMounted: true,
 		stopBackgroundWork: true,
+		...(forceWhenOnlyHeldBy ? { forceWhenOnlyHeldBy } : {}),
 		failureNotice,
 	});
-	if (report.saved) return { report };
+	if (report.saved) {
+		// The shell that started Atomic still has the folder underneath the worktree as its current folder.
+		return report.forcedWhileInUse?.length
+			? {
+					report,
+					notice: `Your shell is still in the folder the worktree was detached from to save it; run \`cd ${quoteShellWord(internal._cwd)}\` to see the worktree again.`,
+				}
+			: { report };
+	}
 	const notice = failureNotice(report.error);
 	return notice !== undefined ? { report, notice } : { report };
 }

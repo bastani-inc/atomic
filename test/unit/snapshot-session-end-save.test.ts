@@ -121,6 +121,34 @@ describe("the save a session makes when its person ends it", () => {
 		);
 	});
 
+	test("on macOS and Windows the save lets Atomic and the shells that started it go, and on Linux it doesn't", async () => {
+		const { session: s } = await session();
+		store.outcomes = [saved(4)];
+
+		await saveSnapshotAtSessionEnd(s);
+
+		const letGo = store.saves[0]?.forceWhenOnlyHeldBy as readonly number[] | undefined;
+		if (process.platform === "darwin" || process.platform === "win32") {
+			assert.ok(letGo?.includes(process.pid), "Atomic's own process");
+			assert.ok(letGo?.includes(process.ppid), "the process that started it");
+		} else {
+			assert.equal(letGo, undefined, "Linux saves a busy worktree without detaching it");
+		}
+	});
+
+	test("a save that had to detach the worktree from under its shell says how to see the worktree again", async () => {
+		const { cwd, session: s } = await session({ folder: "my work" });
+		store.outcomes = [{ ...saved(5), forcedWhileInUse: ["zsh (pid 2365)"] }];
+
+		const outcome = await saveSnapshotAtSessionEnd(s);
+
+		assert.equal(outcome?.report.saved, true);
+		assert.equal(
+			outcome?.notice,
+			`Your shell is still in the folder the worktree was detached from to save it; run \`cd "${cwd}"\` to see the worktree again.`,
+		);
+	});
+
 	test("a worktree programs still use is reported once, with the command that saves it from outside", async () => {
 		const { cwd, session: s, snapshotEvents } = await session();
 		store.outcomes = [

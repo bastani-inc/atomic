@@ -58,6 +58,7 @@ export {
 	sha256FileStreaming,
 } from "./compression.js";
 export {
+	ancestorProcessIds,
 	type BackingFileStatStamp,
 	backingFileUnchanged,
 	type CommandResult,

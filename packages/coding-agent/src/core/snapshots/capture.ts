@@ -515,6 +515,8 @@ export async function resolveEffectiveSnapshotsOnRequest(
 }
 
 export interface InternalSaveSnapshotOptions extends SaveSnapshotOptions {
+	/** Processes that may keep the worktree busy without stopping its detach (see `SnapshotMountContext`). */
+	readonly forceWhenOnlyHeldBy?: readonly number[];
 	readonly defaultChain?: string;
 	readonly cli?: SnapshotSdkOptions;
 	readonly rpc?: SnapshotSdkOptions;
@@ -1960,6 +1962,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						generation: nextGenNumber,
 						baseId: baseRef.baseId,
 						...(options.force ? { force: true } : {}),
+						...(options.forceWhenOnlyHeldBy ? { forceWhenOnlyHeldBy: options.forceWhenOnlyHeldBy } : {}),
 						signal: options.signal,
 					},
 					{

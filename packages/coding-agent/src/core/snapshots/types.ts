@@ -255,6 +255,13 @@ export interface SnapshotMountContext {
 	 * fail their writes; without it, a detach refuses with `busy` and names them.
 	 */
 	readonly force?: boolean;
+	/**
+	 * Processes that may keep the worktree busy without stopping a detach (macOS and Windows): when every program the
+	 * system names as using the worktree is one of these, the built-in controllers detach it as with `force`. The save
+	 * that ends a session passes Atomic's own process and the shells that started it, which only have their current
+	 * folder there. Any other program still makes the detach refuse with `busy`.
+	 */
+	readonly forceWhenOnlyHeldBy?: readonly number[];
 	readonly signal?: AbortSignal;
 }
 
