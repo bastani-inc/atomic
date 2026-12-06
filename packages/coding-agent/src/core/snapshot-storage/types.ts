@@ -196,7 +196,19 @@ export interface SnapshotObjectStore {
 	): Promise<SnapshotPutIfAbsentResult>;
 	/** Overwrites one fixed `.atomic-probe` key under the prefix without listing or deleting (`sp=rcw` safe). */
 	writeProbe?(payload: Uint8Array, signal?: AbortSignal): Promise<void>;
+	/**
+	 * Storage in a local folder only: the device and file ID of the folder this store reads and writes, the one it
+	 * bound at first use (binding it now if nothing has used the store yet). A folder replaced since is refused, as on
+	 * every other call.
+	 */
+	rootFolderId?(): Promise<SnapshotFolderId>;
 	close(): Promise<void>;
+}
+
+/** A folder's identity on this machine: its device ID and file ID, as 64-bit numbers. */
+export interface SnapshotFolderId {
+	readonly dev: bigint;
+	readonly ino: bigint;
 }
 
 export interface SnapshotStorageTuning {

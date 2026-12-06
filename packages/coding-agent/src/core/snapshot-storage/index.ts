@@ -153,6 +153,7 @@ export {
 	type SnapshotDeleteManyResult,
 	type SnapshotDeleteTarget,
 	type SnapshotEncryptionOptions,
+	type SnapshotFolderId,
 	type SnapshotGetOptions,
 	type SnapshotGetToFileOptions,
 	type SnapshotListOptions,

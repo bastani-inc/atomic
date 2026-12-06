@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
@@ -221,6 +221,60 @@ describe("removing a chain", () => {
 		const next = await saveSnapshot({ cwd: env.mountA, chain: SOURCE, ...env.common });
 		if (!next.saved) throw next.error;
 		assert.equal(next.generation, 1);
+	});
+
+	test("a link moved elsewhere after the removal read the head still names the folder it deletes in", async () => {
+		const env = await twoChains();
+		const link = join(env.sandbox.root, "store-link");
+		symlinkSync(env.sandbox.storeDir, link, "junction");
+		const elsewhere = join(env.sandbox.root, "elsewhere");
+		mkdirSync(elsewhere);
+		const original = LocalSnapshotObjectStore.prototype.getHead;
+		vi.spyOn(LocalSnapshotObjectStore.prototype, "getHead").mockImplementation(async function (
+			this: LocalSnapshotObjectStore,
+			chain,
+			options,
+		) {
+			const head = await original.call(this, chain, options);
+			// The store has bound the worktree's storage folder; the link now points at another one.
+			rmSync(link);
+			symlinkSync(elsewhere, link, "junction");
+			return head;
+		});
+		const viaLink = {
+			...env.common,
+			snapshots: { ...env.common.snapshots, storage: pathToFileURL(link).toString() },
+		};
+		await assert.rejects(
+			removeSnapshotChain({ chain: SOURCE, cwd: env.mountA, ...viaLink }),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "busy" &&
+				/is the chain this worktree saves to/u.test(error.message),
+		);
+		vi.restoreAllMocks();
+		assert.equal(
+			(await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation,
+			2,
+		);
+	});
+
+	test("a marker whose storage URL can't be read is unknown even when this chain lists its generation, and is left as it is", async () => {
+		const env = await twoChains();
+		const { stateDir } = await resolveWorktreeStateDir(env.sandbox.imageDir, env.mountA);
+		const path = chainMarkerPath(stateDir);
+		const text = `${JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), storageUrl: "ftp://example.com/snapshots" }, null, "\t")}\n`;
+		writeFileSync(path, text);
+		await assert.rejects(
+			removeSnapshotChain({ chain: SOURCE, cwd: env.mountA, ...env.common }),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "busy" &&
+				/can't tell whether in this storage/u.test(error.message),
+		);
+		const removed = await removeSnapshotChain({ chain: SOURCE, cwd: env.mountA, force: true, ...env.common });
+		assert.equal(removed.worktreeChain, "unknown");
+		assert.equal(readFileSync(path, "utf8"), text);
 	});
 
 	test("a marker that doesn't record its storage is this storage's when this chain lists its generation; forced, the next save starts afresh", async () => {

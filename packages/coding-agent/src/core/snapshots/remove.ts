@@ -93,10 +93,12 @@ export interface RemoveSnapshotChainReport {
 	readonly reclaimableBytes: number;
 	/**
 	 * Whether the worktree at `cwd` saves to this chain in this storage. `"yes"`: its marker names this chain in this
-	 * storage (the same URL, or the same `file://` folder through a link), or, for a marker that doesn't record its
-	 * storage, a generation this chain lists; removing it needs `force`, and its next save then starts the chain afresh
-	 * at generation 1. `"unknown"`: its marker names this chain, but Atomic can't tell whether in this storage; removing
-	 * it needs `force` and leaves the marker as it is. `"no"`: it saves to another chain or to other storage.
+	 * storage (the same URL, or the `file://` folder the removal deletes in, also through a link), or, for a marker that
+	 * doesn't record its storage, a generation this chain lists; removing it needs `force`, and its next save then
+	 * starts the chain afresh at generation 1. `"unknown"`: its marker names this chain, but Atomic can't tell whether in this storage (a marker
+	 * that doesn't record its storage, for a generation this chain doesn't list or on a rerun after an interrupted
+	 * removal, which has no list to check; or a recorded storage URL or folder it can't check); removing it needs
+	 * `force` and leaves the marker as it is. `"no"`: it saves to another chain or to other storage.
 	 */
 	readonly worktreeChain: WorktreeChainOwnership;
 	/** The command that deletes the chain's objects after the removal, with the storage URL quoted for the shell. */
@@ -107,41 +109,50 @@ export interface RemoveSnapshotChainReport {
 export type WorktreeChainOwnership = "yes" | "unknown" | "no";
 
 /**
- * Whether two snapshot storage URLs name the same storage: the same URL, or `file://` folders that are one folder by
- * device and file ID once links are followed, which is how the local store binds its root. A folder that doesn't
- * exist isn't the other one; `undefined` when a URL can't be read or a folder can't be checked for another reason.
+ * Whether the storage at URL `marked` is `store`, opened from URL `storage`: the same URL, or, for `file://` storage,
+ * the folder that `marked` names now, once links are followed, is the folder `store` bound and deletes in (by device
+ * and file ID). A folder that doesn't exist isn't that one; `undefined` when `marked` can't be read or its folder can't
+ * be checked for another reason.
  */
-async function sameStorage(a: string, b: string): Promise<boolean | undefined> {
-	if (a === b) return true;
-	let first: ReturnType<typeof parseSnapshotStorageUrl>;
-	let second: ReturnType<typeof parseSnapshotStorageUrl>;
+async function sameStorage(marked: string, storage: string, store: SnapshotObjectStore): Promise<boolean | undefined> {
+	if (marked === storage) return true;
+	let parsed: ReturnType<typeof parseSnapshotStorageUrl>;
 	try {
-		[first, second] = [parseSnapshotStorageUrl(a), parseSnapshotStorageUrl(b)];
+		parsed = parseSnapshotStorageUrl(marked);
 	} catch {
 		return undefined;
 	}
-	if (first.canonicalUrl === second.canonicalUrl) return true;
-	if (first.storageType !== "local" || second.storageType !== "local") return false;
+	if (parsed.canonicalUrl === store.url) return true;
+	if (parsed.storageType !== "local" || store.storageType !== "local") return false;
+	if (store.rootFolderId === undefined) return undefined;
+	const bound = await store.rootFolderId();
 	try {
-		const [x, y] = await Promise.all([stat(first.rootDir, { bigint: true }), stat(second.rootDir, { bigint: true })]);
-		return x.dev === y.dev && x.ino === y.ino;
+		const folder = await stat(parsed.rootDir, { bigint: true });
+		return folder.dev === bound.dev && folder.ino === bound.ino;
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException)?.code;
 		return code === "ENOENT" || code === "ENOTDIR" ? false : undefined;
 	}
 }
 
-/** Whether the worktree with `marker` saves to `chain` in `storage`, whose chain lists `generations`. */
+/**
+ * Whether the worktree with `marker` saves to `chain` in `store` (opened from URL `storage`), whose chain lists
+ * `generations`.
+ */
 async function worktreeOwnership(
 	marker: WorktreeChainMarker | undefined,
 	chain: string,
 	storage: string,
+	store: SnapshotObjectStore,
 	generations: readonly SnapshotGenerationRecord[],
 ): Promise<WorktreeChainOwnership> {
 	if (marker?.chain !== chain) return "no";
-	const same = marker.storageUrl === undefined ? undefined : await sameStorage(marker.storageUrl, storage);
-	if (same !== undefined) return same ? "yes" : "no";
-	// The marker's own generation, listed by this chain in this storage, shows where the worktree saved it.
+	if (marker.storageUrl !== undefined) {
+		const same = await sameStorage(marker.storageUrl, storage, store);
+		return same === undefined ? "unknown" : same ? "yes" : "no";
+	}
+	// A marker written before markers recorded their storage: its own generation, listed by this chain in this
+	// storage, shows where the worktree saved it.
 	const listed = generations.some(
 		(g) =>
 			g.generation === marker.generation &&
@@ -274,7 +285,7 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 			head = buildHeadSummary(headState, headManifest);
 			generations = extractChainHistory(headManifest, headState.head.generation, headState.head.manifestSha256);
 		}
-		const worktreeChain = await worktreeOwnership(localMarker, chain, storage, generations);
+		const worktreeChain = await worktreeOwnership(localMarker, chain, storage, store, generations);
 		if (options.dryRun !== true && worktreeChain !== "no" && options.force !== true) {
 			throw new SnapshotError({
 				code: "busy",
@@ -361,7 +372,7 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 		if (
 			liveMarker !== undefined &&
 			liveMarker.generation > 0 &&
-			(await worktreeOwnership(liveMarker, chain, storage, generations)) === "yes"
+			(await worktreeOwnership(liveMarker, chain, storage, store, generations)) === "yes"
 		) {
 			await writeChainMarker(stateDir, { ...liveMarker, generation: 0, updatedAt: new Date().toISOString() });
 		}
