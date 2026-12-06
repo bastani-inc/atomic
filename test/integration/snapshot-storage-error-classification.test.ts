@@ -332,6 +332,87 @@ describe("snapshot storage error classification", () => {
 		});
 	});
 
+	describe("an endpoint that fails or doesn't answer is named, with what Atomic was doing", () => {
+		const fail500 = async (req: IncomingMessage, res: ServerResponse) => {
+			await drain(req);
+			res.writeHead(500, { "content-type": "application/xml" });
+			res.end("<Error><Code>InternalError</Code></Error>");
+		};
+		const stores = {
+			S3: (endpoint: string, tuning: object = fastRetries) =>
+				openSnapshotObjectStore({
+					url: "s3://classified-bucket/prefix",
+					s3: { endpoint, region: "us-east-1", forcePathStyle: true },
+					env: { AWS_ACCESS_KEY_ID: "testkey", AWS_SECRET_ACCESS_KEY: "testsecret", AWS_REGION: "us-east-1" },
+					tuning,
+				}),
+			Azure: (endpoint: string, tuning: object = fastRetries) =>
+				openSnapshotObjectStore({
+					url: "az://devstoreaccount1/snapshots/prefix",
+					azure: { endpoint },
+					credential: {
+						type: "azure-sas",
+						sas: "sv=2025-01-05&se=2099-01-01T00%3A00%3A00Z&sp=rcw&sig=OK",
+						expiresAt: "2099-01-01T00:00:00Z",
+					},
+					tuning,
+				}),
+			GCS: (endpoint: string, tuning: object = fastRetries) =>
+				openSnapshotObjectStore({
+					url: "gs://classified-bucket/prefix",
+					gcs: { endpoint },
+					credential: { type: "gcs-token", accessToken: "tok", expiresAt: "2099-01-01T00:00:00Z" },
+					tuning,
+				}),
+		};
+		const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+
+		for (const [cloud, open] of Object.entries(stores)) {
+			it(`${cloud}: a server error, a request that runs too long and a stalled request`, async () => {
+				const srv = await startHttpServer(fail500);
+				closers.push(srv.close);
+				const failing = await open(srv.url);
+				const target = `reading "manifests/a.json" under ${failing.url}`;
+				const origin = `${escapeRegExp(srv.url)}(?: \\(from [^)]+\\))?`;
+				await assert.rejects(
+					() => failing.get("manifests/a.json"),
+					(err: unknown) =>
+						err instanceof SnapshotStoreError &&
+						err.code === "unreachable" &&
+						new RegExp(`^${origin} answered HTTP 500 while ${escapeRegExp(target)}$`, "u").test(err.summary),
+				);
+				await failing.close();
+
+				const silent = await startHttpServer(() => undefined);
+				closers.push(silent.close);
+				const slow = await open(silent.url, { maxRetries: 0, requestTimeoutMs: 100, idleTimeoutMs: 10_000 });
+				await assert.rejects(
+					() => slow.get("manifests/a.json"),
+					(err: unknown) =>
+						err instanceof SnapshotStoreError &&
+						err.code === "unreachable" &&
+						new RegExp(
+							`^${escapeRegExp(silent.url)}(?: \\(from [^)]+\\))? took longer than 100 ms ${escapeRegExp(target.replace(failing.url, slow.url))}$`,
+							"u",
+						).test(err.summary),
+				);
+				await slow.close();
+				const stalled = await open(silent.url, { maxRetries: 0, requestTimeoutMs: 10_000, idleTimeoutMs: 100 });
+				await assert.rejects(
+					() => stalled.get("manifests/a.json"),
+					(err: unknown) =>
+						err instanceof SnapshotStoreError &&
+						err.code === "unreachable" &&
+						new RegExp(
+							`^${escapeRegExp(silent.url)}(?: \\(from [^)]+\\))? sent and received nothing for 100 ms while ${escapeRegExp(target.replace(failing.url, stalled.url))}$`,
+							"u",
+						).test(err.summary),
+				);
+				await stalled.close();
+			});
+		}
+	});
+
 	describe("Azure Blob Storage", () => {
 		const openAzure = (endpoint: string, sas = "sv=2025-01-05&se=2099-01-01T00%3A00%3A00Z&sp=rcw&sig=OK") =>
 			openSnapshotObjectStore({

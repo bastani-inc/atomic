@@ -937,6 +937,13 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		return this.sendPresignedRequestWithBody(operation, key, requestSpec, async (res) => res, options);
 	}
 
+	/** The endpoint requests go to, as an error names it: a custom endpoint and where it was set, or S3's region. */
+	private s3EndpointDesc(): string {
+		return this.endpoint === undefined
+			? `S3 in region ${this.region}`
+			: `${snapshotEndpointOrigin(this.endpoint)} (from ${this.endpointSource})`;
+	}
+
 	private mapError(
 		operation: string,
 		key: string | undefined,
@@ -957,13 +964,15 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				cause: error,
 			});
 		}
+		const targetDesc = key ? `"${key}" under ${this.url}` : this.url;
+		const doing = `${describeSnapshotStorageOperation(operation)} ${targetDesc}`;
 		if (timedOut) {
 			return new SnapshotStoreError({
 				code: "unreachable",
 				storageUrl: this.url,
 				key,
 				operation,
-				summary: `S3 snapshot storage ${operation} timed out after ${this.tuning.requestTimeoutMs} ms`,
+				summary: `${this.s3EndpointDesc()} took longer than ${this.tuning.requestTimeoutMs} ms ${doing}`,
 				hint: "Check network connectivity or raise snapshots.tuning.requestTimeoutMs.",
 				retryable: true,
 				cause: error,
@@ -975,7 +984,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				storageUrl: this.url,
 				key,
 				operation,
-				summary: `S3 snapshot storage ${operation} stalled: no data sent or received for ${this.tuning.idleTimeoutMs} ms`,
+				summary: `${this.s3EndpointDesc()} sent and received nothing for ${this.tuning.idleTimeoutMs} ms while ${doing}`,
 				hint: "Check network connectivity or raise snapshots.tuning.idleTimeoutMs.",
 				retryable: true,
 				cause: error,
@@ -985,7 +994,6 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		const status = httpErr?.statusCode;
 		const code = httpErr?.errorCode ?? "";
 		const rawMsg = error instanceof Error ? error.message : String(error);
-		const targetDesc = key ? `"${key}" under ${this.url}` : this.url;
 
 		if (
 			(error as Error | undefined)?.name === "CredentialsProviderError" ||
@@ -1168,7 +1176,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 					key,
 					operation,
 					statusCode: status,
-					summary: `S3 returned HTTP ${status} during ${operation} on ${targetDesc}`,
+					summary: `${this.s3EndpointDesc()} answered HTTP ${status} while ${doing}`,
 					hint: "Transient S3 server error; Atomic retries automatically.",
 					retryable: true,
 					cause: error,
@@ -1177,17 +1185,13 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 			);
 		}
 		const networkTransient = isTransientNetworkError(error);
-		const endpointDesc =
-			this.endpoint === undefined
-				? `S3 in region ${this.region}`
-				: `${snapshotEndpointOrigin(this.endpoint)} (from ${this.endpointSource})`;
 		return new SnapshotStoreError({
 			code: "unreachable",
 			storageUrl: this.url,
 			key,
 			operation,
 			statusCode: status,
-			summary: `Couldn't reach ${endpointDesc} while ${describeSnapshotStorageOperation(operation)} ${targetDesc}: ${rawMsg}`,
+			summary: `Couldn't reach ${this.s3EndpointDesc()} while ${doing}: ${rawMsg}`,
 			hint: "Check that the endpoint and region are right and reachable from this machine, including proxy settings and network rules.",
 			retryable: networkTransient,
 			cause: error,

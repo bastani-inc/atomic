@@ -476,13 +476,15 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				cause: error,
 			});
 		}
+		const targetDesc = key ? `"${key}" under ${this.url}` : this.url;
+		const doing = `${describeSnapshotStorageOperation(operation)} ${targetDesc}`;
 		if (timedOut) {
 			return new SnapshotStoreError({
 				code: "unreachable",
 				storageUrl: this.url,
 				key,
 				operation,
-				summary: `GCS snapshot storage ${operation} timed out after ${this.tuning.requestTimeoutMs} ms`,
+				summary: `${snapshotEndpointOrigin(this.apiBaseUrl)} took longer than ${this.tuning.requestTimeoutMs} ms ${doing}`,
 				hint: "Check network connectivity or raise snapshots.tuning.requestTimeoutMs.",
 				retryable: true,
 				cause: error,
@@ -494,7 +496,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				storageUrl: this.url,
 				key,
 				operation,
-				summary: `GCS snapshot storage ${operation} stalled: no data sent or received for ${this.tuning.idleTimeoutMs} ms`,
+				summary: `${snapshotEndpointOrigin(this.apiBaseUrl)} sent and received nothing for ${this.tuning.idleTimeoutMs} ms while ${doing}`,
 				hint: "Check network connectivity or raise snapshots.tuning.idleTimeoutMs.",
 				retryable: true,
 				cause: error,
@@ -503,7 +505,6 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 		const httpErr = error as GcsHttpError | undefined;
 		const status = httpErr?.statusCode;
 		const rawMsg = error instanceof Error ? error.message : String(error);
-		const targetDesc = key ? `"${key}" under ${this.url}` : this.url;
 
 		if (
 			rawMsg.includes("Could not load the default credentials") ||
@@ -652,7 +653,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 					key,
 					operation,
 					statusCode: status,
-					summary: `GCS returned HTTP ${status} during ${operation} on ${targetDesc}`,
+					summary: `${snapshotEndpointOrigin(this.apiBaseUrl)} answered HTTP ${status} while ${doing}`,
 					hint: "Transient GCS error; Atomic retries automatically.",
 					retryable: true,
 					cause: error,

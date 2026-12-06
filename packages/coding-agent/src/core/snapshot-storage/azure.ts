@@ -731,13 +731,15 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				cause: error,
 			});
 		}
+		const targetDesc = key ? `"${key}" under ${this.url}` : this.url;
+		const doing = `${describeSnapshotStorageOperation(operation)} ${targetDesc}`;
 		if (timedOut) {
 			return new SnapshotStoreError({
 				code: "unreachable",
 				storageUrl: this.url,
 				key,
 				operation,
-				summary: `Azure snapshot storage ${operation} timed out after ${this.tuning.requestTimeoutMs} ms`,
+				summary: `${snapshotEndpointOrigin(this.authState.endpoint)} took longer than ${this.tuning.requestTimeoutMs} ms ${doing}`,
 				hint: "Check network connectivity or raise snapshots.tuning.requestTimeoutMs.",
 				retryable: true,
 				cause: error,
@@ -749,7 +751,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				storageUrl: this.url,
 				key,
 				operation,
-				summary: `Azure snapshot storage ${operation} stalled: no data sent or received for ${this.tuning.idleTimeoutMs} ms`,
+				summary: `${snapshotEndpointOrigin(this.authState.endpoint)} sent and received nothing for ${this.tuning.idleTimeoutMs} ms while ${doing}`,
 				hint: "Check network connectivity or raise snapshots.tuning.idleTimeoutMs.",
 				retryable: true,
 				cause: error,
@@ -759,7 +761,6 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 		const status = httpErr?.statusCode;
 		const code = httpErr?.errorCode ?? "";
 		const rawMsg = error instanceof Error ? error.message : String(error);
-		const targetDesc = key ? `"${key}" under ${this.url}` : this.url;
 
 		if (this.hostCredentials !== undefined && isInvalidSasAzureError(error)) {
 			return new SnapshotStoreError({
@@ -948,7 +949,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 					key,
 					operation,
 					statusCode: status,
-					summary: `Azure Blob Storage returned HTTP ${status} during ${operation} on ${targetDesc}`,
+					summary: `${snapshotEndpointOrigin(this.authState.endpoint)} answered HTTP ${status} while ${doing}`,
 					hint: "Transient Azure Storage error; Atomic retries automatically.",
 					retryable: true,
 					cause: error,
