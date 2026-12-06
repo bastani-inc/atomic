@@ -474,6 +474,32 @@ agent.state.tools = [readFileTool];
 
 When a tool fails, throw an error or return `{ content, details, structuredContent?, isError: true }` instead of only describing the failure in text. Returning `isError: true` preserves `details` and `structuredContent` for UI and programmatic callers.
 
+### Repeated failures
+
+When the model repeats a tool call that already failed, with the same tool, the same arguments and the same error text, the loop adds one line to the end of the failed result's `content`. The line tells the model how many times the call has failed and that the error above it says what to change. For example, a `read_file` call with the same missing path, made a second time:
+
+```text
+ENOENT: no such file or directory, open 'notes.md'
+This exact call failed the same way 2 times. The error above says what to change; repeat it unchanged only if something it depends on has changed.
+```
+
+The wording depends on where the call failed:
+
+| Where the call failed | Line added from the second identical failure | From the fifth identical failure |
+| --- | --- | --- |
+| `prepareArguments` or schema validation | `... The error above says what to change; don't repeat the call unchanged.` | The count is followed by `and was not run`, because rejected arguments never reach `execute()` |
+| Anywhere else: an unknown tool name, a `beforeToolCall` block, `execute()`, or `afterToolCall` | `... The error above says what to change; repeat it unchanged only if something it depends on has changed.` | The same line |
+
+The line never stops a call from running. The loop prepares, validates and runs every call as usual, and adds the line only to a failure that has already happened, so polling a server until it starts keeps working. The rules that decide what counts:
+
+- **Arguments:** compared as JSON with object keys sorted, so `{ "a": 1, "b": 2 }` and `{ "b": 2, "a": 1 }` match. Each earlier result is compared with the call that issued it, even when a provider reuses a call ID. Arguments that can't be serialized as JSON, such as a `BigInt`, never match, so their failures get no line.
+- **Error text:** the result's text parts, without an earlier repeated-failure line.
+- **Window:** the transcript's latest 64 tool results, so the count continues across turns and after a session resumes.
+- **Same assistant message:** a call isn't compared with the other calls of its own assistant message. Calls in later messages count them.
+- **Not counted:** aborted calls and calls made through `runToolCall()`.
+
+`afterToolCall` sees the result before the line is added. The `tool_execution_end` event and the tool result message include it.
+
 ### Run nested tools with `runToolCall()`
 
 When embedding [`@bastani/atomic-codemode`](/libraries/codemode) or Model Context Protocol (MCP) wrappers, invoke nested tools through `runToolCall()` so argument validation, `beforeToolCall`, and `afterToolCall` run consistently:
