@@ -706,21 +706,26 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 			};
 		}
 
+		// The version of the bytes this read got, as the wrapped store announces it with them. Both the memo and a repair
+		// go by it, never by the version the head saw: the object can change in between and, with an ETag that is a
+		// digest of its bytes, even change back.
+		let read: { readonly etag?: string; readonly generation?: string } | undefined;
 		let damaged = false;
 		try {
-			// The memo vouches only for the version whose bytes this read checked, never for the one the head saw:
-			// the object can change in between and, with an ETag that is a digest of its bytes, even change back.
-			let delivered: { readonly etag?: string; readonly generation?: string } | undefined;
-			const existingPlaintext = await this.get(key, {
-				expectedSha256: plaintextSha256,
+			const envelope = await this.inner.get(this.storedObjectKey(key), {
+				expectedSha256: null,
 				signal,
 				onVersion: (version) => {
-					delivered = version;
+					read = version;
 				},
 			});
+			const existingPlaintext =
+				envelope === undefined
+					? undefined
+					: decryptSnapshotPayload(key, envelope, plaintextSha256, this.keys, this.url);
 			if (existingPlaintext !== undefined && existingPlaintext.byteLength === plaintext.byteLength) {
 				const deliveredToken =
-					delivered !== undefined ? this.encryptedToken({ ...delivered, size: expectedCipherSize }) : undefined;
+					read !== undefined ? this.encryptedToken({ ...read, size: expectedCipherSize }) : undefined;
 				if (deliveredToken !== undefined) {
 					await this.verifiedMemo.record(key, plaintextSha256, plaintext.byteLength, deliveredToken);
 				}
@@ -754,14 +759,26 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 			}
 			damaged = true;
 		}
+		// A repair replaces exactly the version whose bytes were found damaged: one the store can't name isn't replaced.
+		const damagedVersion: { readonly etag?: string; readonly generation?: string } | undefined = read;
+		if (damaged && damagedVersion?.etag === undefined && damagedVersion?.generation === undefined) {
+			throw new SnapshotStoreError({
+				code: "corrupt",
+				storageUrl: this.url,
+				key,
+				operation: "putIfAbsent",
+				summary: `Snapshot object "${key}" is damaged under this store's key, but the store didn't say which version of it was read, so Atomic doesn't overwrite it`,
+				hint: `Delete "${this.storedObjectKey(key)}" from the storage and save again.`,
+				retryable: false,
+			});
+		}
 
-		// For content-addressed keys damaged under this key, conditionally overwrite on the bad
-		// ETag/generation with freshly encrypted verified ciphertext (ZERO DELETE calls on hot path!).
+		// For content-addressed keys damaged under this key, conditionally overwrite that version (its ETag or
+		// generation) with freshly encrypted verified ciphertext (ZERO DELETE calls on hot path!).
 		if (
 			damaged &&
 			sha256FromDataObjectKey(key) === plaintextSha256 &&
-			typeof this.inner.putConditional === "function" &&
-			(existingMeta.etag !== undefined || existingMeta.generation !== undefined)
+			typeof this.inner.putConditional === "function"
 		) {
 			const aadSha = sha256FromDataObjectKey(key) ?? "";
 			const envelope = precomputedEnvelope ?? encryptSnapshotPayload(key, plaintext, aadSha, this.keys);
@@ -771,8 +788,8 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 					sha256: cipherSha,
 					size: envelope.byteLength,
 					contentType: "application/octet-stream",
-					ifMatchEtag: existingMeta.etag,
-					ifGenerationMatch: existingMeta.generation,
+					ifMatchEtag: damagedVersion?.etag,
+					ifGenerationMatch: damagedVersion?.generation,
 					signal,
 				});
 				let delivered: { readonly etag?: string; readonly generation?: string } | undefined;
@@ -851,8 +868,8 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		if (!shouldEncryptKey(key)) {
 			return this.inner.get(key, options);
 		}
-		// The version is announced only for a whole plaintext that decrypted and checked; a failed read or a range
-		// announces none, so a caller never vouches for bytes it didn't get whole.
+		// The version is announced only for a whole plaintext that decrypted and checked against its SHA-256; a failed
+		// read, a range or an unchecked read announces none, so a caller never vouches for bytes it didn't check whole.
 		let delivered: { readonly etag?: string; readonly generation?: string } | undefined;
 		const envelope = await this.inner.get(this.storedObjectKey(key), {
 			expectedSha256: null,
@@ -874,7 +891,8 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 			if (start >= plaintext.byteLength) return new Uint8Array(0);
 			return plaintext.subarray(start, Math.min(endInclusive + 1, plaintext.byteLength));
 		}
-		if (delivered !== undefined) options?.onVersion?.(delivered);
+		// Only plaintext checked against its SHA-256 vouches for the version it came from.
+		if (delivered !== undefined && expectedPlaintextSha !== undefined) options?.onVersion?.(delivered);
 		return plaintext;
 	}
 

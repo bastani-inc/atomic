@@ -576,7 +576,19 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			if (options?.range !== undefined) {
 				return await readFileByteRange(target, options.range, this.url, key, options.signal);
 			}
-			const raw = await readFile(target);
+			// Read through one handle, so the version announced is the file these bytes came from: one replaced since
+			// is another file, and a file changed while it was read announces none.
+			const handle = await open(target, "r");
+			let raw: Buffer;
+			let version: string | undefined;
+			try {
+				const before = await handle.stat();
+				raw = await handle.readFile();
+				const after = await handle.stat();
+				if (formatLocalEtag(before) === formatLocalEtag(after)) version = formatLocalEtag(after);
+			} finally {
+				await handle.close();
+			}
 			const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
 			const expectedSha256 =
 				options?.expectedSha256 === null ? undefined : (options?.expectedSha256 ?? sha256FromDataObjectKey(key));
@@ -594,6 +606,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 					});
 				}
 			}
+			if (version !== undefined) options?.onVersion?.({ etag: version });
 			return bytes;
 		} catch (error) {
 			if (error instanceof SnapshotStoreError) throw error;

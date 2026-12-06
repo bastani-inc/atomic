@@ -138,6 +138,56 @@ describe("encrypted content-addressed puts and the verified-object memo", () => 
 		await store.close();
 	});
 
+	it("repairs only the version whose bytes it found damaged, never an earlier one that became current again", async () => {
+		const encryptionKey = randomBytes(32);
+		const plaintext = new TextEncoder().encode("chunk bytes damaged for a moment under their own key");
+		const plaintextSha256 = sha256Bytes(plaintext);
+		const key = dataObjectKey(plaintextSha256);
+		const keys = deriveSnapshotEncryptionKeys(encryptionKey);
+		const stored = keyedDataObjectKey(keys.nameKey, plaintextSha256);
+		const good = encryptSnapshotPayload(key, plaintext, plaintextSha256, keys);
+		// Damaged under this key: its header names this key, and its last byte fails authentication.
+		const damaged = new Uint8Array(good);
+		damaged[damaged.byteLength - 1] ^= 0xff;
+		const objects = new Map<string, Stored>([[stored, { bytes: good, etag: md5Etag(good) }]]);
+		// The put's HEAD sees the good version; another writer puts the damaged bytes, which the read gets; right
+		// after that read the good bytes come back, with the ETag the HEAD saw.
+		const inner = md5EtagStore(objects, (_key, call) => {
+			if (call !== 1) return;
+			objects.set(stored, { bytes: damaged, etag: md5Etag(damaged) });
+			queueMicrotask(() => objects.set(stored, { bytes: good, etag: md5Etag(good) }));
+		});
+		const store = new EncryptedSnapshotObjectStore(inner.store, encryptionKey, cacheDir);
+		const result = await store.putIfAbsent(key, plaintext, { sha256: plaintextSha256, size: plaintext.byteLength });
+		assert.equal(result.created, false, "the good object that came back is kept, not repaired over");
+		assert.deepEqual(objects.get(stored)?.bytes, good);
+		await store.close();
+	});
+
+	it("doesn't repair damage under its key through a store that can't say which version it read", async () => {
+		const encryptionKey = randomBytes(32);
+		const plaintext = new TextEncoder().encode("chunk bytes damaged where no version is announced");
+		const plaintextSha256 = sha256Bytes(plaintext);
+		const key = dataObjectKey(plaintextSha256);
+		const keys = deriveSnapshotEncryptionKeys(encryptionKey);
+		const stored = keyedDataObjectKey(keys.nameKey, plaintextSha256);
+		const damaged = encryptSnapshotPayload(key, plaintext, plaintextSha256, keys);
+		damaged[damaged.byteLength - 1] ^= 0xff;
+		const objects = new Map<string, Stored>([[stored, { bytes: damaged, etag: md5Etag(damaged) }]]);
+		const inner = md5EtagStore(objects, () => {});
+		const silent = Object.assign(Object.create(Object.getPrototypeOf(inner.store)), inner.store, {
+			get: (name: string, options?: SnapshotGetOptions) =>
+				inner.store.get(name, { ...options, onVersion: undefined }),
+		}) as SnapshotObjectStore;
+		const store = new EncryptedSnapshotObjectStore(silent, encryptionKey, cacheDir);
+		await assert.rejects(
+			() => store.putIfAbsent(key, plaintext, { sha256: plaintextSha256, size: plaintext.byteLength }),
+			/didn't say which version/u,
+		);
+		assert.deepEqual(objects.get(stored)?.bytes, damaged);
+		await store.close();
+	});
+
 	it("announces the delivered version only for a whole plaintext that decrypted and checked", async () => {
 		const encryptionKey = randomBytes(32);
 		const plaintext = new TextEncoder().encode("bytes a restore reads back");
@@ -156,6 +206,9 @@ describe("encrypted content-addressed puts and the verified-object memo", () => 
 
 		await store.get(key, { onVersion, range: { start: 0, endInclusive: 4 } });
 		assert.deepEqual(announced, [md5Etag(good)], "a range read announced a version");
+
+		await store.get(key, { onVersion, expectedSha256: null });
+		assert.deepEqual(announced, [md5Etag(good)], "a read not checked against its SHA-256 announced a version");
 
 		const damaged = new Uint8Array(randomBytes(good.byteLength));
 		objects.set(stored, { bytes: damaged, etag: md5Etag(damaged) });
