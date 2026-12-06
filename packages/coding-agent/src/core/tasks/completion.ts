@@ -575,6 +575,10 @@ export function formatTaskCompletion(
 	return lines.join("\n");
 }
 
+/** How many times a delivery round takes newly recorded notices before it admits what it has: those recorded at its
+ * start, then those recorded while their intents were saved. */
+const GATHER_PASSES = 2;
+
 /** An admission whose notice is not yet saved in the session: the intent is acknowledged once `saved` settles. */
 export type AdmittedTaskCompletion = { readonly saved: Promise<void> } | { readonly failed: true } | undefined;
 
@@ -626,6 +630,13 @@ export class TaskCompletionOutbox {
 	private readonly restored = new Set<string>();
 	/** Admitted intents whose notice waits to be saved before they are acknowledged. */
 	private readonly saving = new Set<string>();
+	/** Acknowledgements waiting for the next write, and whether a write is in progress. */
+	private readonly acknowledging: {
+		readonly envelope: TaskCompletionEnvelope;
+		readonly restored: boolean;
+		readonly acknowledged: PromiseWithResolvers<void>;
+	}[] = [];
+	private writingAcknowledgements = false;
 	private delivery: Promise<void> | undefined;
 	private restoredDelivery: Promise<void> | undefined;
 	private readonly session: SessionManager;
@@ -707,55 +718,90 @@ export class TaskCompletionOutbox {
 	private async deliver(restored: boolean): Promise<void> {
 		const attempted = new Set<string>();
 		for (;;) {
-			const ready: TaskCompletionEnvelope[] = [];
-			// Whether intents may be admitted now. Only an await lets it change, so it is read again after each one, not
-			// once per intent: reading it walks the transcript (#7111).
-			let admits: boolean | undefined;
-			for (const envelope of this.entries.values()) {
-				if (this.saving.has(envelope.completionId) || attempted.has(envelope.completionId)) continue;
-				if (this.restored.has(envelope.completionId) !== restored) continue;
-				attempted.add(envelope.completionId);
-				try {
-					if (!this.session.hasTaskCompletionIntent(envelope.completionId)) {
-						admits = undefined;
-						await this.session.appendCustomEntry("task-completion-intent", envelope);
+			let ready: TaskCompletionEnvelope[] = [];
+			let found = false;
+			// Gather the notices recorded now and those recorded while their intents are saved: tasks that finish together
+			// join the same admission, so they reach the model in one request. Later ones wait for the next admission, so a
+			// steady stream of finishes never holds back the ones already gathered.
+			for (let pass = 0; pass < GATHER_PASSES; pass++) {
+				const fresh = [...this.entries.values()].filter(
+					({ completionId }) =>
+						!this.saving.has(completionId) &&
+						!attempted.has(completionId) &&
+						this.restored.has(completionId) === restored,
+				);
+				if (fresh.length === 0) break;
+				found = true;
+				for (const { completionId } of fresh) attempted.add(completionId);
+				// The missing intents are saved in one write, so a slow store costs one write, not one per intent (#7111).
+				// A write that fails saves none of them: they wait for a later flush.
+				const missing = fresh.filter(({ completionId }) => !this.session.hasTaskCompletionIntent(completionId));
+				let saved = fresh;
+				if (missing.length > 0) {
+					try {
+						await this.session.appendCustomEntries(
+							missing.map((envelope) => ({ customType: "task-completion-intent", data: envelope })),
+						);
+					} catch {
+						const unsaved = new Set(missing);
+						saved = fresh.filter((envelope) => !unsaved.has(envelope));
 					}
-					// Saved, it waits for a later flush, or the next open of a closed session (#5079); the rest are saved too.
-					// A notice for a subagent's shell goes to that subagent's session, never into this transcript, so a call
-					// this transcript awaits does not hold it (#7111).
-					if (envelope.launchedBy === undefined) {
-						admits ??= this.isOpen() && this.canAdmit();
-						if (!admits) continue;
-					} else if (!this.isOpen()) continue;
-					if (this.noticeSaved(envelope.completionId)) {
-						admits = undefined;
-						await this.acknowledge(envelope, restored);
-					} else ready.push(envelope);
-				} catch {
-					// Execution stays terminal. Explicit retry uses this same envelope and identity.
+					ready = this.admissible(ready);
+				}
+				// Saved, they wait for a later flush, or the next open of a closed session (#5079).
+				const alreadyShown: TaskCompletionEnvelope[] = [];
+				for (const envelope of this.admissible(saved)) {
+					try {
+						if (this.noticeSaved(envelope.completionId)) alreadyShown.push(envelope);
+						else ready.push(envelope);
+					} catch {
+						// Execution stays terminal. Explicit retry uses this same envelope and identity.
+					}
+				}
+				if (alreadyShown.length > 0) {
+					await this.acknowledgeAll(alreadyShown, restored);
+					ready = this.admissible(ready);
 				}
 			}
-			if (ready.length === 0) return;
+			if (!found) return;
+			if (ready.length === 0) continue;
+			const admittedWhole: TaskCompletionEnvelope[] = [];
 			for (const [envelope, pending] of await this.admitReady(ready, restored)) {
-				try {
-					if (pending === undefined) {
-						await this.acknowledge(envelope, restored);
-						continue;
-					}
-					if ("failed" in pending) continue;
-					const { completionId } = envelope;
-					this.saving.add(completionId);
-					this.restored.delete(completionId);
-					void pending.saved
-						.then(() => this.acknowledge(envelope, restored))
-						// The notice is saved: a later flush acknowledges it without admitting it again.
-						.catch(() => restored && this.restored.add(completionId))
-						.finally(() => this.saving.delete(completionId));
-				} catch {
-					// Execution stays terminal. Explicit retry uses this same envelope and identity.
+				if (pending === undefined) {
+					admittedWhole.push(envelope);
+					continue;
 				}
+				if ("failed" in pending) continue;
+				const { completionId } = envelope;
+				this.saving.add(completionId);
+				this.restored.delete(completionId);
+				void pending.saved
+					.then(() => this.acknowledge(envelope, restored))
+					// The notice is saved: a later flush acknowledges it without admitting it again.
+					.catch(() => restored && this.restored.add(completionId))
+					.finally(() => this.saving.delete(completionId));
 			}
+			await this.acknowledgeAll(admittedWhole, restored);
 		}
+	}
+
+	/**
+	 * Those of `envelopes` that may be admitted now. Each await may change that, so it is read again after each one, once
+	 * for all of them rather than once per notice: reading it walks the transcript (#7111). A notice for a subagent's
+	 * shell goes to that subagent's session, never into this transcript, so a call this transcript awaits does not hold it.
+	 */
+	private admissible(envelopes: readonly TaskCompletionEnvelope[]): TaskCompletionEnvelope[] {
+		let open: boolean | undefined;
+		return envelopes.filter((envelope) => {
+			try {
+				if (envelope.launchedBy !== undefined) return this.isOpen();
+				open ??= this.isOpen() && this.canAdmit();
+				return open;
+			} catch {
+				// Execution stays terminal. Explicit retry uses this same envelope and identity.
+				return false;
+			}
+		});
 	}
 
 	/**
@@ -794,12 +840,58 @@ export class TaskCompletionOutbox {
 		);
 	}
 
-	private async acknowledge(envelope: TaskCompletionEnvelope, restored: boolean): Promise<void> {
-		await this.session.appendCustomEntry("task-completion-ack", { completionId: envelope.completionId });
-		this.entries.delete(envelope.completionId);
-		this.restored.delete(envelope.completionId);
-		if (restored) this.restoredDelivered(envelope);
-		else this.delivered(envelope);
+	/** Acknowledge `envelopes` together; one that fails stays for a later flush. */
+	private async acknowledgeAll(envelopes: readonly TaskCompletionEnvelope[], restored: boolean): Promise<void> {
+		// Execution stays terminal. Explicit retry uses these same envelopes and identities.
+		await Promise.allSettled(envelopes.map((envelope) => this.acknowledge(envelope, restored)));
+	}
+
+	/**
+	 * Acknowledge a delivered notice. Acknowledgements that come while one is being written are written together next,
+	 * in the order they came, so a slow store costs them one write, not one each (#7111).
+	 */
+	private acknowledge(envelope: TaskCompletionEnvelope, restored: boolean): Promise<void> {
+		const acknowledged = Promise.withResolvers<void>();
+		this.acknowledging.push({ envelope, restored, acknowledged });
+		if (!this.writingAcknowledgements) void this.writeAcknowledgements();
+		return acknowledged.promise;
+	}
+
+	/**
+	 * Writes the waiting acknowledgements until none waits; one that comes while a batch is written joins the next. The
+	 * loop's last check and the end of the write are one step, so an acknowledgement never waits for a write that ended.
+	 */
+	private async writeAcknowledgements(): Promise<void> {
+		this.writingAcknowledgements = true;
+		try {
+			while (this.acknowledging.length > 0) {
+				const batch = this.acknowledging.splice(0);
+				try {
+					await this.session.appendCustomEntries(
+						batch.map(({ envelope }) => ({
+							customType: "task-completion-ack",
+							data: { completionId: envelope.completionId },
+						})),
+					);
+				} catch (error) {
+					for (const { acknowledged } of batch) acknowledged.reject(error);
+					continue;
+				}
+				for (const { envelope, restored, acknowledged } of batch) {
+					try {
+						this.entries.delete(envelope.completionId);
+						this.restored.delete(envelope.completionId);
+						if (restored) this.restoredDelivered(envelope);
+						else this.delivered(envelope);
+						acknowledged.resolve();
+					} catch (error) {
+						acknowledged.reject(error);
+					}
+				}
+			}
+		} finally {
+			this.writingAcknowledgements = false;
+		}
 	}
 }
 

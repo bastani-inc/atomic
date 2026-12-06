@@ -2189,6 +2189,27 @@ export class SessionManager {
 	}
 
 	/**
+	 * @internal Append `entries` as custom entries along the leaf, in order, in one store write: the session holds all of
+	 * them or none. Returns their ids. A caller with many small entries pays one write, not one per entry (#7111).
+	 */
+	appendCustomEntries(
+		entries: readonly { readonly customType: string; readonly data?: unknown }[],
+	): Promise<string[]> {
+		return this.runMutation(async () => {
+			if (entries.length === 0) return [];
+			const prepared: SessionEntry[] = [];
+			const ids = new Set<string>();
+			const taken = { has: (id: string) => ids.has(id) || this.byId.has(id), preferFullIds: !this.hasFullHistory() };
+			for (const { customType, data } of entries) {
+				const entry = createCustomEntry(customType, data, taken, prepared.at(-1)?.id ?? this.leafId);
+				ids.add(entry.id);
+				prepared.push(entry);
+			}
+			return (await this._appendEntries(prepared)).map((entry) => entry.id);
+		});
+	}
+
+	/**
 	 * @internal Stores `data` as a blob of the current session and appends the entry that references it, as one
 	 * mutation, so a session change cannot come between the two. The blob goes first: a process that stops in between
 	 * leaves only a blob of this session. Rejects with `blobs-unsupported` when the store holds no blobs.
