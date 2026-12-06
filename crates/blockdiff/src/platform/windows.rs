@@ -7,7 +7,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
@@ -123,8 +123,9 @@ const FILE_SUPPORTS_BLOCK_REFCOUNTING: u32 = 0x0800_0000;
 /// attached VHDX, for example), the open fails and nothing is created. Returns `Ok(false)` without creating
 /// anything when the source's volume can't share clusters (NTFS). `destination` must not exist; a clone that fails
 /// part way removes it. The steps follow Microsoft's block-cloning rules: the destination is sparse while clusters
-/// are cloned, carries the source's integrity-stream setting, has the source's length, and each call clones less
-/// than 4 GiB ending on a cluster boundary.
+/// are cloned, carries the source's integrity-stream setting, has the source's length before any cluster is cloned,
+/// and each call clones less than 4 GiB that begin and end on cluster boundaries within the destination's end of
+/// file. A last cluster the file only partly fills is copied (at most one cluster, 4 or 64 KiB).
 pub fn clone_file(source: &Path, destination: &Path) -> Result<bool, BlockdiffError> {
 	let src =
 		OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(source).map_err(|error| {
@@ -165,14 +166,17 @@ pub fn clone_file(source: &Path, destination: &Path) -> Result<bool, BlockdiffEr
 		// Dev Drive may refuse the setting; the clone then says whether the volume needed it.
 		let _ = set_integrity_information(&dest, &integrity);
 		dest.set_len(length)?;
-		let end = length.div_ceil(cluster) * cluster;
+		// A clone region begins and ends on a cluster boundary and stays within the destination's end of file, so
+		// the clusters before the last partial one are cloned and that partial cluster's bytes are copied.
+		let aligned = length / cluster * cluster;
 		let most = (4u64 << 30) - cluster;
 		let mut offset = 0u64;
-		while offset < end {
-			let count = most.min(end - offset);
+		while offset < aligned {
+			let count = most.min(aligned - offset);
 			duplicate_extents(&src, &dest, offset, count)?;
 			offset += count;
 		}
+		copy_range(&src, &dest, aligned, length - aligned)?;
 		if !source_sparse {
 			set_sparse(&dest, false)?;
 		}
@@ -187,6 +191,27 @@ pub fn clone_file(source: &Path, destination: &Path) -> Result<bool, BlockdiffEr
 		));
 	}
 	Ok(true)
+}
+
+/// Copies `len` bytes at `offset` from `source` to the same offset in `dest` with ordinary reads and writes.
+fn copy_range(source: &File, dest: &File, offset: u64, len: u64) -> io::Result<()> {
+	let mut buf = vec![0u8; usize::try_from(len).unwrap_or(usize::MAX)];
+	let mut done = 0usize;
+	while done < buf.len() {
+		let read = source.seek_read(&mut buf[done..], offset + done as u64)?;
+		if read == 0 {
+			return Err(io::Error::new(
+				io::ErrorKind::UnexpectedEof,
+				"the source ended while cloning it",
+			));
+		}
+		done += read;
+	}
+	let mut written = 0usize;
+	while written < buf.len() {
+		written += dest.seek_write(&buf[written..], offset + written as u64)?;
+	}
+	Ok(())
 }
 
 fn volume_flags(file: &File, path: &Path) -> Result<u32, BlockdiffError> {
