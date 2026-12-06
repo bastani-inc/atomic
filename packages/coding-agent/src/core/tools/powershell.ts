@@ -74,8 +74,9 @@ function powerShellScript(
 		"if ($__atomicAst.EndBlock.Unnamed -and -not ($__atomicAst.BeginBlock -or $__atomicAst.ProcessBlock -or $__atomicAst.DynamicParamBlock)) { ",
 		'Invoke-Command -NoNewScope -ScriptBlock ([ScriptBlock]::Create($__atomicText + "`n`$__atomicOk = `$?")) } ',
 		// No statement can follow named blocks (`begin`, `process`, `end`), and Invoke-Command runs only a script block
-		// without them: the success is recorded at the end of the `end` block, and the command is dot-sourced.
-		'elseif ($__atomicAst.EndBlock) { . ([ScriptBlock]::Create($__atomicText.Insert($__atomicAst.EndBlock.Extent.EndOffset - 1, "`n`$__atomicOk = `$?`n"))) } ',
+		// without them: the success is recorded at the end of the last of them that runs, and the command is dot-sourced.
+		"elseif ($__atomicLast = ($__atomicAst.EndBlock, $__atomicAst.ProcessBlock, $__atomicAst.BeginBlock -ne $null)[0]) { ",
+		'. ([ScriptBlock]::Create($__atomicText.Insert($__atomicLast.Extent.EndOffset - 1, "`n`$__atomicOk = `$?`n"))) } ',
 		"else { . $__atomicAst.GetScriptBlock() }; ",
 		windowsPowerShell ? WINDOWS_POWERSHELL_EXIT : POWERSHELL_EXIT,
 	].join("");
