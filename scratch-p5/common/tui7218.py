@@ -48,13 +48,15 @@ if WIN:
         return shell(f"(Get-ChildItem -Force '{wt}\\{rel}' -ErrorAction SilentlyContinue | Measure-Object).Count")
 
     def bg(marker, ps, cwd=None):
-        wd = f"-WorkingDirectory '{cwd}' " if cwd else ""
-        e = enc(ps)
-        tags[marker] = e[:60]
-        return shell(f"Start-Process powershell -WindowStyle Hidden {wd}-ArgumentList '-NoProfile','-EncodedCommand','{e}'; 'started {marker}'")
+        # A process started from an ssh session doesn't outlive it here, so background programs run as SYSTEM scheduled tasks.
+        wd = f" -WorkingDirectory '{cwd}'" if cwd else ""
+        return shell(f"New-Item -ItemType Directory -Force C:\\p5\\bg | Out-Null; Set-Content C:\\p5\\bg\\{marker}.ps1 @'\n{ps}\n'@\n"
+                     f"$a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\\p5\\bg\\{marker}.ps1'{wd}\n"
+                     f"Unregister-ScheduledTask -TaskName 'p5bg-{marker}' -Confirm:$false -ErrorAction SilentlyContinue; Register-ScheduledTask -TaskName 'p5bg-{marker}' -Action $a -User SYSTEM -RunLevel Highest -Force | Out-Null; Start-ScheduledTask -TaskName 'p5bg-{marker}'; Start-Sleep 2\n"
+                     f"'started {marker}: ' + @(Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains('{marker}.ps1') }}).Count + ' process'")
 
     def bg_stop(marker):
-        return shell(f"Get-CimInstance Win32_Process | Where-Object {{ $_.Name -eq 'powershell.exe' -and $_.CommandLine -and $_.CommandLine.Contains('{tags.get(marker, marker)}') }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}; 'stopped {marker}'")
+        return shell(f"Stop-ScheduledTask -TaskName 'p5bg-{marker}' -ErrorAction SilentlyContinue; Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains('{marker}.ps1') }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}; Unregister-ScheduledTask -TaskName 'p5bg-{marker}' -Confirm:$false -ErrorAction SilentlyContinue; 'stopped {marker}'")
 
     def start_watcher():
         return bg("p5watch", f"while ($true) {{ Add-Content '{wt}\\watch.log' (Get-Date -Format o); Start-Sleep -Milliseconds 300 }}", home)
