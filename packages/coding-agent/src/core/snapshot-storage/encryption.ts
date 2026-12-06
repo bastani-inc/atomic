@@ -321,7 +321,8 @@ export function decryptSnapshotPayload(
 	if (startsWithBytes(envelope, EARLIER_ENVELOPE_MAGIC)) {
 		mismatch(
 			`Snapshot object "${key}" was encrypted by an earlier version of Atomic, which stored encrypted objects under names this version doesn't read`,
-			"Start over on a new, empty snapshots.storage location: prepare the base there with `atomic snapshots base create`, start a worktree from it with `atomic snapshots init`, and copy your files into it.",
+			"Start over on a new, empty snapshots.storage location (`atomic snapshots on --storage NEW_URL` keeps your encryption settings): prepare the base there with `atomic snapshots base create`, start a worktree from it with `atomic snapshots init`, copy your worktree's files into it without its .git folder, and save it with `atomic snapshots save`. Stop using the old worktree: its chain and base are in the old storage. Steps: " +
+				`${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}#encryption-that-cant-be-applied-stops-the-save-or-restore`,
 		);
 	}
 	if (envelope.byteLength < HEADER_BYTES) {
@@ -433,7 +434,8 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 	/**
 	 * Refuses reading or writing an object by its stored name, `data/keyed/...`: only listing, deleting and reading
 	 * its metadata may name it so, as collection does. Through that name an object would be read or written without
-	 * encryption. Also refuses any spelling of Atomic's namespaces other than lowercase ASCII.
+	 * encryption. Also refuses any spelling of Atomic's namespaces, and of a record's `.json` suffix, other than
+	 * lowercase ASCII.
 	 */
 	private refuseStoredName(key: string, operation: string): void {
 		// A store whose file system ignores case (macOS, Windows) or folds Unicode would resolve `DATA/Keyed/...`,
@@ -451,6 +453,19 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 				operation,
 				summary: `"${key}" spells a snapshot storage namespace in other than lowercase ASCII`,
 				hint: "Name objects as Atomic does: data/sha256/..., manifests/..., bases/..., heads/... and locks/..., in lowercase.",
+				retryable: false,
+			});
+		}
+		// A base record is encrypted by its `.json` suffix, so the suffix is spelled exactly too: such a store would
+		// resolve `bases/<id>.JSON` to the record while the routing sent it unencrypted. Manifests are held to the same.
+		if ((namespace === "bases" || namespace === "manifests") && /\.json$/iu.test(key) && !key.endsWith(".json")) {
+			throw new SnapshotStoreError({
+				code: "invalid-key",
+				storageUrl: this.url,
+				key,
+				operation,
+				summary: `"${key}" spells the .json suffix of a snapshot record in other than lowercase ASCII`,
+				hint: "Name base records bases/<id>.json and manifests manifests/<id>.json, with the suffix in lowercase.",
 				retryable: false,
 			});
 		}

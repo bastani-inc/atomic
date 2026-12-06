@@ -607,22 +607,41 @@ Reading an encrypted store with the wrong encryption setting also stops with `in
 
 - **Another key:** the message names the key ID the object was written with and the key ID of the key you set, for example `was encrypted with the key whose key ID is 3f9c2a7b1e4d8c06, but this storage was opened with the key whose key ID is a1b2c3d4e5f60718`. A key ID identifies a key without revealing it. Set the key the storage was written with.
 - **No key:** the message says the storage is encrypted with client-side encryption, names its key ID, and says that snapshot encryption isn't on. Set the key the storage was written with in `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY` (which turns client-side encryption on by itself), or set `snapshots.encryption.mode` to `"aes-256-gcm"` with `snapshots.encryption.keyFile`.
-- **Storage written by an earlier Atomic build:** the message says so, and nothing in it is changed. Start over on a new storage location:
+- **Storage written by an earlier Atomic build:** the message says so, and nothing in it is changed. Start over on a new storage location, and stop using the old worktree: its chain and base are in the old storage, so a save there fails with `chain-conflict`.
 
-  1. Point `snapshots.storage` at a new, empty location.
+  1. Point `snapshots.storage` at a new, empty location. This keeps your encryption settings:
+
+     ```bash
+     atomic snapshots on --storage NEW_STORAGE_URL
+     ```
+
   2. Prepare the base there again:
 
      ```bash
      atomic snapshots base create --repo REPOSITORY_URL
      ```
 
-  3. Start a worktree from that base in a new folder, then copy your files into it:
+  3. Start a worktree from that base in a new folder:
 
      ```bash
      atomic snapshots init --base BASE_ID --worktree NEW_FOLDER
      ```
 
-  Replace `REPOSITORY_URL` with your repository's URL, `BASE_ID` with the base ID that `base create` printed, and `NEW_FOLDER` with an empty folder for the new worktree.
+  4. Copy the old worktree's files into the new folder, without its `.git` folder. For example, on Linux or macOS:
+
+     ```bash
+     rsync -a --exclude .git OLD_FOLDER/ NEW_FOLDER/
+     ```
+
+  5. Save the new worktree. Nothing is in the new storage until you do:
+
+     ```bash
+     atomic snapshots save --worktree NEW_FOLDER
+     ```
+
+  Replace `NEW_STORAGE_URL` with the new location (for example `s3://BUCKET_NAME/atomic-snapshots-new`), `REPOSITORY_URL` with your repository's URL, `BASE_ID` with the base ID that `base create` printed, `OLD_FOLDER` with the old worktree, and `NEW_FOLDER` with an empty folder for the new worktree.
+
+  Confirm that the save printed `restore elsewhere with: atomic snapshots restore --chain CHAIN_ID --into <empty-folder>`. Run that command with an empty folder in place of `<empty-folder>`: it puts your files there.
 
 <Warning>
 If you lose the client-side encryption key, existing encrypted snapshots can't be decrypted. Back up the key in a secret manager before enabling `aes-256-gcm`.

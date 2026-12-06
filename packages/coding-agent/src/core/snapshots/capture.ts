@@ -608,8 +608,8 @@ function refuseEncryptedManifest(raw: Uint8Array, storageUrl: string): void {
 		message:
 			`Snapshot storage ${storageUrl} is encrypted with client-side encryption` +
 			`${keyId === undefined ? "" : ` (key ID ${keyId})`}, but snapshot encryption isn't on here. ` +
-			'Set snapshots.encryption.mode to "aes-256-gcm" with the key it was written with, from ' +
-			"ATOMIC_SNAPSHOTS_ENCRYPTION_KEY or snapshots.encryption.keyFile.",
+			"Set the key it was written with in ATOMIC_SNAPSHOTS_ENCRYPTION_KEY, or set snapshots.encryption.mode to " +
+			'"aes-256-gcm" with snapshots.encryption.keyFile.',
 		retryable: false,
 	});
 }
