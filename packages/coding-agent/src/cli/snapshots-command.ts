@@ -316,7 +316,7 @@ function parseExpectArg(raw: string): unknown {
 }
 
 /**
- * Lets `atomic snapshots … | head` end quietly: once the reader closes the pipe, output that can no longer be
+ * Lets a snapshots command piped into a reader such as head end quietly: once the reader closes the pipe, output that can no longer be
  * delivered is dropped instead of crashing with an unhandled `write EPIPE`. Any other stream error is thrown as before.
  */
 export function endQuietlyWhenReaderCloses(stream: NodeJS.WritableStream & { destroy(): void }): void {
