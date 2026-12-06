@@ -626,6 +626,7 @@ describe("atomic snapshots status", () => {
 			check: null,
 			checkError: null,
 			mountCheck: null,
+			leftoverCopies: [],
 		});
 	});
 

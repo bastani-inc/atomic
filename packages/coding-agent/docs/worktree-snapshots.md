@@ -334,6 +334,7 @@ Atomic restores the files in place, so the worktree stays mounted. It keeps ever
 - Atomic moves each file it replaces into a private folder at the top of the worktree first (`.atomic-restore-files-…`), checks it there, and removes it only at the end. A file a program wrote meanwhile, even through a file it already had open, goes back where it was. If something else is at that path by then, Atomic keeps both: the file stays in the private folder under `kept/` and its own path.
 - If a program starts using the worktree during the restore, Atomic names it, doesn't call the restore a success, and keeps every file it replaced or removed in the private folder instead of deleting it, since the program may still write to one. Delete the folder once that program is done.
 - Atomic never follows a link out of the worktree. If a program swaps a folder for a link during the restore, Atomic stops or keeps writing inside the worktree, and the swapped path shows up as a difference.
+- One race is left: a program that changes a folder's permissions at the very moment Atomic sets them can have its change replaced. No file content is affected.
 
 When any of this happens, the warning lists the paths and programs. Stop those programs, then restore again.
 
@@ -344,6 +345,8 @@ Restoring attaches two saved versions read-only, so it needs what attaching a wo
 If Atomic can't save your current files first, it restores nothing and says why; the conversation still moves. If a restore stops after it started changing files (an error, or Atomic's process is killed), some files are from the restored version and some from before. Atomic doesn't finish it by itself, because a program may have written some files since: the error, or the next session that opens in the worktree, tells you and names the version that holds your files from before.
 
 To finish the restore, open `/tree`, select the point you went to (it can be the point you're at), and choose **Restore files**. To go back instead, select where you were and choose **Restore files**. Either way, Atomic saves the files as they are first. A restore at the point you're at has no other point holding the files from before it, so its status line gives the way back as a rollback command to run after you quit Atomic.
+
+A restore whose process was killed can also leave its read-only copies of saved versions attached in Atomic's state folder. The next session that opens in the worktree, or `atomic snapshots status`, detaches them and says so. A copy it can't detach safely (something else is attached at its folder) stays, and the message names it with the command that detaches it.
 
 #### How it differs by operating system
 

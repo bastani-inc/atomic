@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -17,9 +17,11 @@ import {
 import { registerFauxProvider } from "@bastani/atomic-ai/compat";
 import { afterEach, describe, test } from "vitest";
 import { announceSessionSnapshots } from "../../packages/coding-agent/src/core/agent-session-snapshots.js";
+import { attachImageReadOnly } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	readChainMarker,
 	resolveWorktreeStateDir,
+	tempOwnerTag,
 	writeRestoreFilesMarker,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 
@@ -238,6 +240,21 @@ describe("going back in a conversation and restoring that point's files", () => 
 		});
 		writeFileSync(join(ws.cwd, "app.js"), "v1\n");
 		writeFileSync(join(ws.cwd, "notes.txt"), "written after the restore stopped\n");
+		// The killed restore's read-only copy is still attached, its record beside it.
+		const copyDir = join(stateDir, `.atomic-restore-files-2147483646-${await tempOwnerTag()}-AbCdEf`, "target");
+		mkdirSync(join(copyDir, "files"), { recursive: true });
+		copyFileSync(join(stateDir, "worktree.img"), join(copyDir, "generation.img"));
+		writeFileSync(
+			join(copyDir, "copy.json"),
+			JSON.stringify({
+				version: 1,
+				format: "xfs-raw",
+				imagePath: join(copyDir, "generation.img"),
+				folder: join(copyDir, "files"),
+			}),
+		);
+		await attachImageReadOnly(join(copyDir, "generation.img"), "xfs-raw", join(copyDir, "files"));
+		cleanups.push(() => unmount(join(copyDir, "files")));
 
 		const reopened = await openSession(ws, await SessionManager.open(sessionFile, ws.sessionDir));
 		const notices: string[] = [];
@@ -252,6 +269,8 @@ describe("going back in a conversation and restoring that point's files", () => 
 		assert.match(notices[0]!, /to version 2 stopped part way, so some files are from it and some from before/);
 		assert.match(notices[0]!, /To finish it, open \/tree, select the point you went to, and choose Restore files/);
 		assert.match(notices[0]!, /saved as version 1/);
+		assert.match(notices[0]!, /had left a read-only copy of a saved version attached; Atomic detached it/);
+		assert.equal(existsSync(copyDir), false);
 
 		const leaf = reopened.sessionManager.getLeafId()!;
 		const atLeaf = await reopened.snapshots.savedFilesAt(leaf);
