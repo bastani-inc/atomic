@@ -401,9 +401,22 @@ After a crash, **never** delete a SQLite `-wal` file by hand—doing so can lose
 
 ## Shared-history forks
 
-When you fork a session (`/fork`, `/clone`, `atomic --fork`, or a subagent with `context: "fork"`), SQLite and PostgreSQL stores do not duplicate the parent's history. The fork shares the parent's prior entries and stores only new entries added after the fork.
+When you fork a session on a SQLite or PostgreSQL store, the fork shares the parent's stored entries instead of copying them. The fork stores only the entries it adds or changes. Every entry it carries unchanged stays in the parent's rows.
 
-- **Fast and compact:** Forking a long session takes the same time as a short one and adds minimal storage overhead.
+What a fork carries, and so what it stores, depends on how you fork:
+
+| How you fork | What the fork carries | What the fork stores of the parent's history |
+| --- | --- | --- |
+| `atomic --fork` | The whole session, with every branch | Nothing |
+| `/fork` or `/clone` | The branch up to the fork point, with labels written again | Only the entries it changes, such as an entry that followed a label |
+| A subagent with `context: "fork"` | The parent's context at the fork point: the entries from the latest compaction on, plus the settings and extension state that context needs | Every entry it adjusts for the child (see the next paragraph) |
+
+A forked subagent leaves out records that belong to the parent alone, such as Intercom and subagent bookkeeping. It also turns messages that were delivered to the parent into plain context, and links the remaining entries into one chain. Each entry after a left-out record is therefore stored again. In a parent that mixes its conversation with many such records, such as a session that coordinates many subagents, the fork stores most of the parent's context window again. The cost of the fork grows with the size of that context window, not with the whole history, so compacting the parent makes its forks cheaper.
+
+In one test with 100 other subagents running, the parent's context window held 4,200 to 5,800 entries. Each fork stored 790 to 1,250 of them again, and the forked subagent sent its first model request about 0.9 seconds later than a fresh subagent (2.4 seconds instead of 1.5 seconds, median of 24 launches each). With no other subagents running, the difference was about 40 milliseconds.
+
+Every kind of fork also has these properties:
+
 - **Zero setup on SQLite:** Handled automatically. On PostgreSQL, run `atomic storage migrate` once as the owner role (see [Older Atomic versions](#older-atomic-versions)).
 - **Independent copy semantics:** A fork shows the parent's history up to the fork point only. Later edits or deletes on the parent never alter the fork—before modifying shared history, Atomic detaches affected parts for forks, and deleting a parent hides it immediately while retaining shared segments until no fork needs them.
 - **Full copies on export:** Anything that exports a fork out of its store writes a self-contained copy: `/export`, `/share`, `atomic storage export`, and cross-store forks. (`atomic --export <file>` only converts an existing `.jsonl` file on disk to HTML and does not read SQLite or PostgreSQL stores.)
