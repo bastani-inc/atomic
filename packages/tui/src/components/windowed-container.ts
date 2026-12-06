@@ -759,8 +759,8 @@ export class WindowedContainer extends Container {
 		return changed;
 	}
 
-	private renderEntry(entry: Entry, width: number): boolean {
-		const lines = entry.component.render(width);
+	private renderEntry(entry: Entry, width: number, offscreen = false): boolean {
+		const lines = (offscreen ? entry.component.renderOffscreen?.(width) : undefined) ?? entry.component.render(width);
 		if (entry.width === 0) {
 			this.measuredRows += lines.length;
 			this.measuredChildren++;
@@ -804,7 +804,8 @@ export class WindowedContainer extends Container {
 			const entry = this.laidOut[index];
 			if (!entry || (entry.current && !sweep.full)) continue;
 			rendered++;
-			if (this.renderEntry(entry, this.width)) moved = true;
+			// The sweep measures children out of view: one that can lay itself out without new content does.
+			if (this.renderEntry(entry, this.width, true)) moved = true;
 		}
 		if (moved) this.requestRender?.();
 		if (sweep.up >= 0 || sweep.down < this.laidOut.length) {
