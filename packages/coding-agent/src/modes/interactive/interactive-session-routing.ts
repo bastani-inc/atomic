@@ -96,9 +96,10 @@ export async function outsideWorktreeWhileRestoring<T>(
 	const worktree = await sessionSnapshotWorktree(mode.session);
 	if (worktree?.saveMayDetach !== true) return await restore();
 	mode.footerDataProvider.pauseGitWatching();
-	// A session in this process moves it out of the folder for each save itself; an engine's host leaves on its own.
-	const left = runsInteractiveEngine(mode.runtimeHost) && leaveWorktreeFolder(worktree);
+	let left = false;
 	try {
+		// A session in this process moves it out of the folder for each save itself; an engine's host leaves on its own.
+		left = runsInteractiveEngine(mode.runtimeHost) && leaveWorktreeFolder(worktree);
 		return await restore();
 	} finally {
 		if (!left || (await returnToWorktreeFolder({ checkMount: true })) === "back") {
