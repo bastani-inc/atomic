@@ -137,7 +137,13 @@ describe("going back in a conversation and restoring that point's files", () => 
 		assert.equal(offer?.generation, 1);
 		assert.equal(offer?.isCurrent, false);
 		// Where the conversation is: an entry after the last turn's save, with an edit made since in a shell.
+		// Where the conversation is: an answer after the second save, then the save at the end of that turn, then an
+		// edit in a shell.
 		const leaf = await sessionManager.appendCustomEntry("test.where-it-was", {});
+		writeFileSync(join(ws.cwd, "app.js"), "v2 answer\n");
+		assert.equal(await saved(session), 3);
+		// Other records the session keeps at that point, such as a session summary, come before the next save.
+		await sessionManager.appendCustomEntry("test.record-at-that-point", {});
 		writeFileSync(join(ws.cwd, "notes.txt"), "edited in a shell after the last save\n");
 		assert.equal((await session.snapshots.savedFilesAt(leaf))?.isCurrent, true);
 
@@ -149,14 +155,14 @@ describe("going back in a conversation and restoring that point's files", () => 
 		assert.equal(result.filesRestored?.generation, 1);
 		assert.equal(readFileSync(join(ws.cwd, "app.js"), "utf8"), "v1\n");
 		assert.equal(result.editorText, "write version two");
-		assert.equal(result.filesRestored?.previousGeneration, 3, "the shell edit was saved first");
+		assert.equal(result.filesRestored?.previousGeneration, 4, "the shell edit was saved first");
 		const back = await session.snapshots.savedFilesAt(leaf);
-		assert.equal(back?.generation, 3, "where the conversation was offers the files saved right before the restore");
+		assert.equal(back?.generation, 4, "where the conversation was offers the files saved right before the restore");
 		assert.equal(back?.isCurrent, false);
 
 		await session.navigateTree(leaf, { restoreFiles: true });
 		assert.equal(readFileSync(join(ws.cwd, "notes.txt"), "utf8"), "edited in a shell after the last save\n");
-		assert.equal(readFileSync(join(ws.cwd, "app.js"), "utf8"), "v2\n");
+		assert.equal(readFileSync(join(ws.cwd, "app.js"), "utf8"), "v2 answer\n");
 	});
 
 	test("a restore refused because another program uses the worktree moves only the conversation, and the files can follow later", async (context) => {
