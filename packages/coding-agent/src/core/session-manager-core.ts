@@ -1662,7 +1662,7 @@ export class SessionManager {
 		const hold: StartWrites = { store: this.store, sessionId: this.sessionId, entries: [], fromSeq: this.lastSeq };
 		this.startWrites = hold;
 		return () =>
-			this.runMutation(async () => {
+			this.runAppend(async () => {
 				if (this.startWrites !== hold) return;
 				try {
 					await this.writeStartEntries(hold, []);

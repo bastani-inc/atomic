@@ -218,6 +218,19 @@ describe("SessionManager.holdStartWrites (#7133)", () => {
 		assert.equal(reopened.getEntrySeq(id), 5);
 	});
 
+	it("leaves a later hold alone when an earlier hold's release runs again", async () => {
+		const { store, manager } = await session();
+		const first = manager.holdStartWrites();
+		await first();
+		const second = manager.holdStartWrites();
+		await manager.appendSessionInfo("worker");
+		await first();
+
+		assert.deepEqual(store.appends, [], "the second hold still holds its entry");
+		await second();
+		assert.deepEqual(store.appends, [["session_info"]]);
+	});
+
 	it("writes nothing more and keeps no hold after the release", async () => {
 		const { store, manager } = await session();
 		const release = manager.holdStartWrites();
