@@ -250,14 +250,14 @@ describe("restored task completion notices are acknowledged only once saved", ()
 	test("a notice saved after its acknowledgement failed is acknowledged by the next flush, not shown again (#5047)", async () => {
 		const session = await SessionManager.create(new MemorySessionStore(), process.cwd());
 		await session.appendCustomEntry("task-completion-intent", intent);
-		const appendCustomEntry = session.appendCustomEntry.bind(session);
+		const appendCustomEntries = session.appendCustomEntries.bind(session);
 		let failAck = true;
-		session.appendCustomEntry = async (customType, data) => {
-			if (customType === "task-completion-ack" && failAck) {
+		session.appendCustomEntries = async (entries) => {
+			if (entries.some(({ customType }) => customType === "task-completion-ack") && failAck) {
 				failAck = false;
 				throw new Error("disk full");
 			}
-			return appendCustomEntry(customType, data);
+			return appendCustomEntries(entries);
 		};
 		const save = Promise.withResolvers<void>();
 		const admitted: string[] = [];

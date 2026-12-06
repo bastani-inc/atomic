@@ -203,12 +203,12 @@ test("a taken child notice retries until acknowledgement and is then forgotten (
 	const { child } = await childOf(parent, root);
 	const shell = await startBackground(child, nativeShell);
 	const host = parent.getAgentTaskHost();
-	const appendEntry = parent.sessionManager.appendCustomEntry.bind(parent.sessionManager);
+	const appendEntries = parent.sessionManager.appendCustomEntries.bind(parent.sessionManager);
 	let failedAcknowledgements = 0;
-	vi.spyOn(parent.sessionManager, "appendCustomEntry").mockImplementation(async (...args) => {
-		if (args[0] === "task-completion-ack" && failedAcknowledgements++ === 0)
+	vi.spyOn(parent.sessionManager, "appendCustomEntries").mockImplementation(async (entries) => {
+		if (entries.some(({ customType }) => customType === "task-completion-ack") && failedAcknowledgements++ === 0)
 			throw new Error("SQLITE_BUSY: database is locked");
-		return appendEntry(...args);
+		return appendEntries(entries);
 	});
 
 	await release(parent, shell);
@@ -265,16 +265,16 @@ test("a child acknowledgement forgets delivery in the host it used before replac
 	const { child } = await childOf(parent, root);
 	const shell = await startBackground(child, nativeShell);
 	const host = parent.getAgentTaskHost();
-	const appendEntry = parent.sessionManager.appendCustomEntry.bind(parent.sessionManager);
+	const appendEntries = parent.sessionManager.appendCustomEntries.bind(parent.sessionManager);
 	const acknowledgement = Promise.withResolvers<void>();
 	const acknowledging = Promise.withResolvers<void>();
 	cleanups.push(() => acknowledgement.resolve());
-	vi.spyOn(parent.sessionManager, "appendCustomEntry").mockImplementation(async (...args) => {
-		if (args[0] === "task-completion-ack") {
+	vi.spyOn(parent.sessionManager, "appendCustomEntries").mockImplementation(async (entries) => {
+		if (entries.some(({ customType }) => customType === "task-completion-ack")) {
 			acknowledging.resolve();
 			await acknowledgement.promise;
 		}
-		return appendEntry(...args);
+		return appendEntries(entries);
 	});
 
 	await release(parent, shell);
@@ -306,17 +306,17 @@ test("a failed own notice in a mixed batch never repeats the child's notice (#53
 	const own = await startBackground(parent, nativeShell);
 	const shell = await startBackground(child, nativeShell);
 	const manager = parent.sessionManager;
-	const appendEntry = manager.appendCustomEntry.bind(manager);
+	const appendEntries = manager.appendCustomEntries.bind(manager);
 	const gate = Promise.withResolvers<void>();
 	const gateHit = Promise.withResolvers<void>();
 	let gated = false;
-	vi.spyOn(manager, "appendCustomEntry").mockImplementation(async (...args) => {
-		if (!gated && args[0] === "task-completion-intent") {
+	vi.spyOn(manager, "appendCustomEntries").mockImplementation(async (entries) => {
+		if (!gated && entries.some(({ customType }) => customType === "task-completion-intent")) {
 			gated = true;
 			gateHit.resolve();
 			await gate.promise;
 		}
-		return appendEntry(...args);
+		return appendEntries(entries);
 	});
 	cleanups.push(() => gate.resolve());
 	const appendMessage = manager.appendCustomMessageEntry.bind(manager);
