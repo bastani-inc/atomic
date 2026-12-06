@@ -29,7 +29,7 @@ describe("LocalSnapshotObjectStore, retry engine, and host credential rotation",
 		await rm(tempDir, { recursive: true, force: true });
 	});
 
-	it("enforces ConditionalCreateIdempotent, integrity on conflict, streaming file/async uploads, range reads, and getToFile", async () => {
+	it("creates once under concurrent putIfAbsent, keeps integrity on conflict, and handles streaming file/async uploads, range reads, and getToFile", async () => {
 		const store = new LocalSnapshotObjectStore(join(tempDir, "store"));
 		const payload = new TextEncoder().encode("blockdiff snapshot payload 0123456789abcdef");
 		const hash = sha256Bytes(payload);
@@ -152,7 +152,7 @@ describe("LocalSnapshotObjectStore, retry engine, and host credential rotation",
 		assert.deepEqual(idempotent.deleted, [key]);
 	});
 
-	it("enforces SingleWriterChain via compareAndSwapHead under concurrent writers", async () => {
+	it("lets one of several concurrent writers advance a chain via compareAndSwapHead", async () => {
 		const store = new LocalSnapshotObjectStore(join(tempDir, "store"));
 		const mkHead = (generation: number, writerId: string, snapshotId: string): SnapshotChainHead => ({
 			version: 1,

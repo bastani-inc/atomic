@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { type LongTimeout, setLongTimeout } from "@bastani/atomic-timers";
 import { SNAPSHOT_CLOUD_STORAGE_DOCS_URL, SnapshotStoreError } from "./errors.js";
 import type { ResolvedProxyConfig } from "./proxy.js";
 
@@ -102,23 +103,26 @@ async function getHttpDispatcher(proxyUrl: string | undefined, idleTimeoutMs: nu
 	let pending = dispatcherCache.get(key);
 	if (pending === undefined) {
 		const connectTimeout = Math.min(15_000, timeout);
+		const idleTimeouts = {
+			headersTimeout: timeout,
+			bodyTimeout: timeout,
+			keepAliveTimeout: Math.min(10_000, timeout),
+		};
 		pending = import("undici")
-			.then((undici) =>
-				proxyUrl !== undefined
-					? new undici.ProxyAgent({
-							uri: proxyUrl,
-							connectTimeout,
-							headersTimeout: timeout,
-							bodyTimeout: timeout,
-							keepAliveTimeout: Math.min(10_000, timeout),
-						})
-					: new undici.Agent({
-							connectTimeout,
-							headersTimeout: timeout,
-							bodyTimeout: timeout,
-							keepAliveTimeout: Math.min(10_000, timeout),
-						}),
-			)
+			.then((undici) => {
+				if (proxyUrl === undefined) return new undici.Agent({ connectTimeout, ...idleTimeouts });
+				// ProxyAgent builds its plain-HTTP forwarding and CONNECT clients with only `connect`, so without these
+				// factories a stalled transfer through a proxy waits for undici's 300 s defaults instead of `idleTimeoutMs`.
+				const withIdleTimeouts = (origin: string | URL, opts: object) =>
+					new undici.Pool(origin, { ...opts, ...idleTimeouts });
+				return new undici.ProxyAgent({
+					uri: proxyUrl,
+					connectTimeout,
+					...idleTimeouts,
+					factory: withIdleTimeouts,
+					clientFactory: withIdleTimeouts,
+				});
+			})
 			.catch((error) => {
 				dispatcherCache.delete(key);
 				throw error;
@@ -128,10 +132,80 @@ async function getHttpDispatcher(proxyUrl: string | undefined, idleTimeoutMs: nu
 	return pending;
 }
 
+/** Error code of {@link SnapshotIdleTimeoutError}. */
+export const SNAPSHOT_IDLE_TIMEOUT_CODE = "ERR_SNAPSHOT_STORAGE_IDLE_TIMEOUT";
+
+/** A snapshot storage request sent and received no bytes for `idleTimeoutMs`. */
+export class SnapshotIdleTimeoutError extends Error {
+	readonly code = SNAPSHOT_IDLE_TIMEOUT_CODE;
+	readonly idleTimeoutMs: number;
+
+	constructor(idleTimeoutMs: number) {
+		super(`No data sent or received for ${idleTimeoutMs} ms`);
+		this.name = "SnapshotIdleTimeoutError";
+		this.idleTimeoutMs = idleTimeoutMs;
+	}
+}
+
+const REQUEST_BODY_CHUNK_BYTES = 64 * 1024;
+/** Statuses whose responses carry no body; `new Response()` refuses a body for them. */
+const NULL_BODY_STATUSES = new Set([101, 103, 204, 205, 304]);
+
 /**
- * Executes an HTTP request with per-request idle/stall timeouts (`headersTimeout` / `bodyTimeout`)
- * and optional `undici.ProxyAgent` forwarding (supporting HTTP_PROXY / HTTPS_PROXY / NO_PROXY and
- * `options.proxyUrl`) without pulling in any cloud SDK.
+ * Re-arms a timer on every chunk the transport pulls from the request body, so the idle clock runs only while the
+ * server is not taking bytes. Byte bodies keep their length so they are not sent chunked. Other body types pass
+ * through unchanged.
+ */
+function watchRequestBody(
+	body: unknown,
+	onProgress: () => void,
+): { readonly stream: ReadableStream<Uint8Array>; readonly length?: number } | undefined {
+	const bytes = typeof body === "string" ? new TextEncoder().encode(body) : body;
+	if (bytes instanceof Uint8Array) {
+		let offset = 0;
+		const stream = new ReadableStream<Uint8Array>(
+			{
+				pull(controller) {
+					onProgress();
+					if (offset >= bytes.byteLength) {
+						controller.close();
+						return;
+					}
+					controller.enqueue(bytes.subarray(offset, offset + REQUEST_BODY_CHUNK_BYTES));
+					offset += REQUEST_BODY_CHUNK_BYTES;
+				},
+			},
+			{ highWaterMark: 0 },
+		);
+		return { stream, length: bytes.byteLength };
+	}
+	if (bytes instanceof ReadableStream) {
+		const reader = (bytes as ReadableStream<Uint8Array>).getReader();
+		const stream = new ReadableStream<Uint8Array>(
+			{
+				async pull(controller) {
+					onProgress();
+					const { done, value } = await reader.read();
+					if (done) controller.close();
+					else controller.enqueue(value);
+				},
+				cancel: (reason) => reader.cancel(reason),
+			},
+			{ highWaterMark: 0 },
+		);
+		return { stream };
+	}
+	return undefined;
+}
+
+/**
+ * Executes one HTTP attempt with an idle limit that holds on every runtime and connection path: the attempt is
+ * aborted with {@link SnapshotIdleTimeoutError} when `idleTimeoutMs` passes while it waits on the network and no
+ * bytes move. The clock restarts on every request-body chunk the transport takes and every response-body chunk
+ * that arrives; it is stopped while the caller is not reading the response body. Bun's `fetch` ignores undici
+ * dispatchers, so Bun gets the resolved proxy as its `proxy` option, or `false` for a direct connection so it does
+ * not apply proxy variables of its own. Supports HTTP_PROXY / HTTPS_PROXY / NO_PROXY and `options.proxyUrl` through
+ * `resolveSnapshotProxy`, without pulling in any cloud SDK.
  */
 export async function snapshotHttpFetch(
 	url: string,
@@ -140,8 +214,89 @@ export async function snapshotHttpFetch(
 	idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
 ): Promise<Response> {
 	const [undici, dispatcher] = await Promise.all([import("undici"), getHttpDispatcher(proxy?.url, idleTimeoutMs)]);
-	const res = await undici.fetch(url, { ...(init as Record<string, unknown>), dispatcher } as never);
-	return res as unknown as Response;
+	const limitMs = Math.max(1, idleTimeoutMs);
+	const controller = new AbortController();
+	let idleError: SnapshotIdleTimeoutError | undefined;
+	let timer: LongTimeout | undefined;
+	let deadline = 0;
+	const onDeadline = () => {
+		const remaining = deadline - performance.now();
+		if (remaining > 0) {
+			timer = setLongTimeout(onDeadline, remaining);
+			return;
+		}
+		timer = undefined;
+		idleError = new SnapshotIdleTimeoutError(idleTimeoutMs);
+		controller.abort(idleError);
+	};
+	const disarm = () => {
+		timer?.clear();
+		timer = undefined;
+	};
+	const arm = () => {
+		deadline = performance.now() + limitMs;
+		timer ??= setLongTimeout(onDeadline, limitMs);
+	};
+	const parent = init.signal ?? undefined;
+	const onParentAbort = () => controller.abort(parent?.reason);
+	const release = () => {
+		disarm();
+		parent?.removeEventListener("abort", onParentAbort);
+	};
+	if (parent?.aborted) onParentAbort();
+	else parent?.addEventListener("abort", onParentAbort, { once: true });
+
+	const body = watchRequestBody(init.body, arm);
+	const headers = new Headers(init.headers);
+	if (body?.length !== undefined && !headers.has("content-length")) headers.set("content-length", String(body.length));
+	const fetchInit: Record<string, unknown> = {
+		...(init as Record<string, unknown>),
+		headers,
+		signal: controller.signal,
+		dispatcher,
+		...(body !== undefined ? { body: body.stream, duplex: "half" } : {}),
+		...(process.versions.bun !== undefined ? { proxy: proxy?.url ?? false } : {}),
+	};
+	arm();
+	let res: Response;
+	try {
+		res = (await undici.fetch(url, fetchInit as never)) as unknown as Response;
+	} catch (error) {
+		release();
+		throw idleError ?? error;
+	}
+	disarm();
+	if (res.body === null || NULL_BODY_STATUSES.has(res.status)) {
+		release();
+		return res;
+	}
+	const reader = res.body.getReader();
+	const watched = new ReadableStream<Uint8Array>(
+		{
+			async pull(stream) {
+				arm();
+				try {
+					const { done, value } = await reader.read();
+					disarm();
+					if (done) {
+						release();
+						stream.close();
+					} else {
+						stream.enqueue(value);
+					}
+				} catch (error) {
+					release();
+					throw idleError ?? error;
+				}
+			},
+			cancel(reason) {
+				release();
+				return reader.cancel(reason);
+			},
+		},
+		{ highWaterMark: 0 },
+	);
+	return new Response(watched, { status: res.status, statusText: res.statusText, headers: res.headers });
 }
 
 /** Streams a Web `ReadableStream<Uint8Array>` to verify exact byte length + SHA-256 without heap buffering. */

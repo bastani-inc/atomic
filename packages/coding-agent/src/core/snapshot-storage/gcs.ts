@@ -27,6 +27,7 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
+import { AmbientTokenSource, transientTokenFailure } from "./ambient-token.js";
 import { HostCredentialManager } from "./credentials.js";
 import { SNAPSHOT_CLOUD_STORAGE_DOCS_URL, SnapshotStoreError } from "./errors.js";
 import { chainConflictError, isSameChainHeadWrite } from "./local.js";
@@ -40,12 +41,15 @@ import { type ResolvedProxyConfig, resolveSnapshotProxy } from "./proxy.js";
 import {
 	attachRetryAfterMs,
 	createRequestAbortScope,
+	isIdleTimeoutError,
 	isTransientNetworkError,
 	parseRetryAfterMs,
+	readErrorResponseText,
 	withSnapshotRetry,
 } from "./retry.js";
 import {
 	Crc32cHasher,
+	checkRangedResponse,
 	collectStreamVerified,
 	computeAdaptivePartBytes,
 	crc32cBase64Bytes,
@@ -56,6 +60,7 @@ import {
 	parseHttpDate,
 	RangeDownloadUnsupportedError,
 	readByteSourceToBuffer,
+	readRangedBody,
 	sha256Bytes,
 	writeStreamToFileAtomic,
 } from "./stream-utils.js";
@@ -214,6 +219,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 	private readonly hasExplicitPartBytes: boolean;
 	private readonly verifiedMemo: SnapshotVerifiedMemo;
 	private googleAuthPromise?: Promise<{ getAccessToken(): Promise<string | null | undefined> }>;
+	private googleTokens?: AmbientTokenSource<string>;
 	private lastResponseDate?: Date;
 	/**
 	 * Learned at runtime if an emulator (e.g. fake-gcs-server) mistakenly responds HTTP 200 and
@@ -306,27 +312,38 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 		}
 		if (this.isEmulator) return undefined;
 
-		// Ambient Google ADC lazily loads optional `google-auth-library`.
-		this.googleAuthPromise ??= (async () => {
-			const searchPaths = defaultOptionalSdkSearchPaths(this.options, this.options.env ?? process.env);
-			const mod = await loadOptionalCloudAuthPackage<GoogleAuthLibraryModule>("gcp", this.url, searchPaths);
-			return new mod.GoogleAuth({ scopes: [GCS_STORAGE_SCOPE] });
-		})().catch((error) => {
-			this.googleAuthPromise = undefined;
-			throw error;
+		// Ambient Google ADC lazily loads optional `google-auth-library`, which caches the token itself.
+		this.googleTokens ??= new AmbientTokenSource<string>({
+			storageUrl: this.url,
+			cloud: "Google Cloud",
+			refreshMarginMs: 0,
+			timeoutMs: this.tuning.requestTimeoutMs,
+			retryDelayMs: this.tuning.retryBaseDelayMs,
+			classifyFailure: (error) => transientTokenFailure(error) ?? "final",
+			fetchToken: async () => {
+				this.googleAuthPromise ??= (async () => {
+					const searchPaths = defaultOptionalSdkSearchPaths(this.options, this.options.env ?? process.env);
+					const mod = await loadOptionalCloudAuthPackage<GoogleAuthLibraryModule>("gcp", this.url, searchPaths);
+					return new mod.GoogleAuth({ scopes: [GCS_STORAGE_SCOPE] });
+				})().catch((error) => {
+					this.googleAuthPromise = undefined;
+					throw error;
+				});
+				const auth = await this.googleAuthPromise;
+				const token = await auth.getAccessToken();
+				if (!token) {
+					throw new SnapshotStoreError({
+						code: "credentials-missing",
+						storageUrl: this.url,
+						summary: `No Google Cloud credentials found for ${this.url}`,
+						hint: `Run \`gcloud auth application-default login\`, attach a GCP service account, or set GOOGLE_APPLICATION_CREDENTIALS. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
+						retryable: false,
+					});
+				}
+				return { value: `Bearer ${token}` };
+			},
 		});
-		const auth = await this.googleAuthPromise;
-		const token = await auth.getAccessToken();
-		if (!token) {
-			throw new SnapshotStoreError({
-				code: "credentials-missing",
-				storageUrl: this.url,
-				summary: `No Google Cloud credentials found for ${this.url}`,
-				hint: `Run \`gcloud auth application-default login\`, attach a GCP service account, or set GOOGLE_APPLICATION_CREDENTIALS. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
-				retryable: false,
-			});
-		}
-		return `Bearer ${token}`;
+		return this.googleTokens.get(signal);
 	}
 
 	private async runRequest<T>(
@@ -408,7 +425,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				return await consume(res, reqSignal);
 			}
 
-			const bodyText = await res.text().catch(() => "");
+			const bodyText = await readErrorResponseText(res, reqSignal);
 			const err = new Error(parseGcsErrorMessage(bodyText, res.status)) as GcsHttpError;
 			(err as { statusCode?: number }).statusCode = res.status;
 			(err as { retryAfter?: string }).retryAfter = res.headers.get("retry-after") ?? undefined;
@@ -458,6 +475,18 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				operation,
 				summary: `GCS snapshot storage ${operation} timed out after ${this.tuning.requestTimeoutMs} ms`,
 				hint: "Check network connectivity or raise snapshots.tuning.requestTimeoutMs.",
+				retryable: true,
+				cause: error,
+			});
+		}
+		if (isIdleTimeoutError(error)) {
+			return new SnapshotStoreError({
+				code: "unreachable",
+				storageUrl: this.url,
+				key,
+				operation,
+				summary: `GCS snapshot storage ${operation} stalled: no data sent or received for ${this.tuning.idleTimeoutMs} ms`,
+				hint: "Check network connectivity or raise snapshots.tuning.idleTimeoutMs.",
 				retryable: true,
 				cause: error,
 			});
@@ -1133,7 +1162,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 								return { kind: "done" as const, committedEnd: chunkEnd, body, date: resDate };
 							}
 							lastChunkFailureWasHttpStatus = true;
-							const errBody = await res.text().catch(() => "");
+							const errBody = await readErrorResponseText(res, reqSignal);
 							const err = new Error(parseGcsErrorMessage(errBody, res.status)) as GcsHttpError;
 							(err as { statusCode?: number }).statusCode = res.status;
 							(err as { retryAfter?: string }).retryAfter = res.headers.get("retry-after") ?? undefined;
@@ -1583,15 +1612,26 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				"GET",
 				this.objectJsonUrl(fullName, { alt: "media" }),
-				async (res, reqSignal) => ({
-					bytes: await collectStreamVerified(webStreamToAsyncIterable(res.body), {
-						expectedSha256,
-						storageUrl: this.url,
-						key,
-						signal: reqSignal,
-					}),
-					generation: res.headers.get("x-goog-generation") ?? undefined,
-				}),
+				async (res, reqSignal) => {
+					const range = options?.range;
+					const bytes =
+						range === undefined
+							? await collectStreamVerified(webStreamToAsyncIterable(res.body), {
+									expectedSha256,
+									storageUrl: this.url,
+									key,
+									signal: reqSignal,
+								})
+							: await readRangedBody(
+									res.body,
+									checkRangedResponse(res, range, this.url, key),
+									range,
+									this.url,
+									key,
+									reqSignal,
+								);
+					return { bytes, generation: res.headers.get("x-goog-generation") ?? undefined };
+				},
 				{
 					headers: rangeHeader ? { range: rangeHeader } : undefined,
 					signal: options?.signal,

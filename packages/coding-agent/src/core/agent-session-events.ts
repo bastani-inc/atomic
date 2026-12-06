@@ -1,6 +1,7 @@
 import type { AgentEvent, AgentMessage } from "@bastani/atomic-agent-core";
 import type { AssistantMessage, Message, TextContent, ToolResultMessage } from "@bastani/atomic-ai/compat";
 import { cleanupSessionResources } from "@bastani/atomic-ai/compat";
+import { isPostToolPreflightFailure } from "./agent-session-auto-compaction.ts";
 import { abortBash } from "./agent-session-bash.ts";
 import { releaseDetachedCallHolds, withoutDetachedPlaceholders } from "./agent-session-detached-tools.ts";
 import { heldInputView } from "./agent-session-held-input.ts";
@@ -77,6 +78,7 @@ import {
 	noteQueueUpdateDeliveries,
 	type QueuedMessageDelivery,
 } from "./queued-message-delivery.ts";
+import { redactSessionErrorText } from "./request-secret-redaction.ts";
 import {
 	abortSessionWork,
 	drainSessionReload,
@@ -98,6 +100,31 @@ import { observeToolExecutionTiming } from "./tool-execution-timing.ts";
 import { releaseToolAbortGraceTimers } from "./tools/tool-abort-grace.ts";
 import { drainWindowsDirectorySecurityReads } from "./tools/windows-directory-security.ts";
 
+/**
+ * Redact, in place, the error text a retry, fallback or compaction event carries: a thrown error's message can hold
+ * a credential the provider echoed, and the event reaches listeners, RPC clients and saved notices.
+ */
+function redactEventErrorText(session: AgentSession, event: AgentSessionEvent): void {
+	const redact = (text: string) => redactSessionErrorText(session, text);
+	switch (event.type) {
+		case "auto_retry_start":
+		case "agent_continue_error":
+		case "summarization_retry_scheduled":
+			event.errorMessage = redact(event.errorMessage);
+			return;
+		case "compaction_end":
+			if (event.errorMessage !== undefined) event.errorMessage = redact(event.errorMessage);
+			return;
+		case "auto_retry_end":
+		case "model_fallback_end":
+			if (event.finalError !== undefined) event.finalError = redact(event.finalError);
+			return;
+		case "model_fallback_start":
+			event.reason = redact(event.reason);
+			return;
+	}
+}
+
 export function _emit(this: AgentSession, event: AgentSessionEvent): void {
 	if (isSessionLoadEvent(event)) {
 		for (const listener of this._eventListeners) {
@@ -109,6 +136,7 @@ export function _emit(this: AgentSession, event: AgentSessionEvent): void {
 		}
 		return;
 	}
+	redactEventErrorText(this, event);
 	if (event.type === "agent_start") {
 		if (this._retryStatus === undefined || this._turnStartedAt === undefined) this._turnStartedAt = Date.now();
 		event = { ...event, turnStartedAt: this._turnStartedAt };
@@ -183,7 +211,8 @@ function consumePersistenceStopReply(session: AgentSession, event: AgentEvent): 
 		const failure = pendingPersistenceStops.get(session);
 		if (failure === undefined || event.message.role !== "assistant") return false;
 		pendingPersistenceStops.delete(session);
-		if ((event.message as AssistantMessage).errorMessage !== failure) return false;
+		// Agent-core gives the reply the failure's text with credentials redacted.
+		if ((event.message as AssistantMessage).errorMessage !== redactSessionErrorText(session, failure)) return false;
 		persistenceStopReplies.add(event.message);
 		return true;
 	}
@@ -227,6 +256,9 @@ export function _handleAgentEvent(this: AgentSession, received: AgentEvent): Pro
 	if (event.type === "agent_end" && event.messages.some((message) => persistenceStopReplies.has(message))) {
 		event = { ...event, messages: event.messages.filter((message) => !persistenceStopReplies.has(message)) };
 	}
+	// Before agent-core's state copies the reply's error at turn_end, which can happen while earlier events still wait
+	// in the queue below, so the state shows the same guidance as the events.
+	this._applyProviderErrorGuidance(event);
 	if (event.type === "message_start" && event.message.role === "toolResult")
 		recordNestedToolCalls(this, event.message);
 	else if (event.type === "agent_end") clearNestedToolCalls(this);
@@ -407,7 +439,6 @@ export async function _processAgentEvent(
 	}
 
 	this._applyInterruptAbortMessage(event);
-	this._applyProviderErrorGuidance(event);
 
 	try {
 		await this._emitExtensionEvent(event);
@@ -567,9 +598,7 @@ export async function _processAgentEvent(
 		const msg = this._lastAssistantMessage;
 		this._lastAssistantMessage = undefined;
 		if (!retryIsCurrent(this, retryGeneration)) return;
-		const postToolPreflightFailed =
-			this._postToolCompactionPreflightError !== undefined &&
-			msg.errorMessage === this._postToolCompactionPreflightError;
+		const postToolPreflightFailed = isPostToolPreflightFailure(this, msg.errorMessage);
 
 		// Check provider/model failures before compaction. Fallback eligibility is
 		// broader than same-model retry eligibility: auth and request-incompatible
@@ -667,7 +696,7 @@ export function _applyProviderErrorGuidance(this: AgentSession, event: AgentEven
 	if (assistantMessage.stopReason !== "error" || !assistantMessage.errorMessage) return;
 	// A preflight failure stops the run before the next provider request. Leave its identity intact so agent_end
 	// does not treat retryable wording from the compactor as a failed main-chat attempt.
-	if (assistantMessage.errorMessage === this._postToolCompactionPreflightError) return;
+	if (isPostToolPreflightFailure(this, assistantMessage.errorMessage)) return;
 
 	const signal = normalizeModelFailureSignal(assistantMessage);
 	assistantMessage.errorMessage =

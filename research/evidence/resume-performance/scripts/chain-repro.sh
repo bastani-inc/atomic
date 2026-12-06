@@ -2,7 +2,7 @@
 # chain-repro.sh <project>: resume on machine B (already done by run-project.sh cold), work one more turn there,
 # then resume on a third "machine" D while B's restored worktree is out of the way. Filed as #4732.
 set -u
-P=$1; RP=${RP:-/fast/tmp/resume-perf}; R=$RP/runs/$P; SID=$(grep "^session" $R/summary.txt | awk '{print $2}')
+P=$1; RP=${RP:-/tmp/resume-perf}; R=$RP/runs/$P; SID=$(grep "^session" $R/summary.txt | awk '{print $2}')
 ( H=$R/homeB S=$R/stores-B; source $RP/harness/env.sh; cd $H && $ATOMIC_CLI --session $SID -p "SETUP:echo second-machine >> README.md" < /dev/null )
 node $RP/harness/capture-once.mjs "$(head -1 $R/cold-worktrees.txt)"   # remotes [] and history treated as unpushed
 mv $R/homeB/.atomic/agent/worktree-snapshots/worktrees $R/homeB/.atomic/agent/worktree-snapshots/worktrees.moved

@@ -2,14 +2,21 @@
 
 An example Atomic extension that adds a read-only exploration mode for analyzing a codebase and building a step-by-step plan before editing files.
 
+## Before you begin
+
+Before you run this extension, confirm you have the following:
+
+- Atomic installed on your `PATH`
+- Optional: `examples/extensions/questionnaire.ts` loaded alongside this extension if you want interactive questions inside plan mode
+
 ## Features
 
 The extension adds the following capabilities:
 
-- **Read-only tool set:** Restricts active tools in plan mode to `read`, `bash`, `grep`, `find`, `ls`, and `questionnaire`. Note that `grep` and `questionnaire` aren't Atomic built-in tools (Atomic's built-ins are `search` and `ask_user_question`; `questionnaire` comes from `examples/extensions/questionnaire.ts`), so unless you also load those tools, only `read`, `bash`, `find`, and `ls` are active in plan mode.
+- **Read-only tool set:** Restricts active tools in plan mode to `read`, `bash`, `grep`, `find`, `ls`, and `questionnaire`. Because `grep` and `questionnaire` aren't Atomic built-in tools (Atomic's built-ins are `search` and `ask_user_question`; `questionnaire` comes from `examples/extensions/questionnaire.ts`), only `read`, `bash`, `find`, and `ls` are active unless you load those tools too.
 - **Bash allowlist:** Allows only read-only shell commands while plan mode is on.
 - **Plan extraction:** Parses numbered steps from `Plan:` sections in assistant output.
-- **Progress widget:** Displays step completion status in the TUI during execution.
+- **Progress widget:** Displays step completion status in the terminal user interface (TUI) during execution.
 - **`[DONE:n]` markers:** Tracks completed steps automatically as the agent executes the plan.
 - **Session persistence:** Restores plan mode and step progress when you resume the session.
 
@@ -39,17 +46,23 @@ Use the following commands and shortcuts after loading the extension:
    ```
 
 3. When prompted after the plan appears, choose **Execute the plan** to switch to execution mode.
-4. Watch the progress widget update as the agent marks finished steps with `[DONE:n]` markers.
+4. Confirm that the progress widget updates as the agent marks finished steps with `[DONE:n]` markers.
 
 ## How it works
 
+The extension switches between read-only planning mode and normal execution mode as you approve a plan.
+
 ### Plan mode (read-only)
+
+While plan mode is active, the extension enforces these constraints:
 
 - Activates only the read-only tool set (`read`, `bash`, `grep`, `find`, `ls`, `questionnaire`).
 - Filters `bash` calls through the read-only allowlist and blocks destructive patterns.
 - Guides the agent to analyze and plan without modifying files.
 
 ### Execution mode
+
+After you approve a plan, execution mode performs these actions:
 
 - Restores standard editing tools (`read`, `bash`, `edit`, `write`).
 - Tracks completion as the agent emits `[DONE:n]` markers for each step.

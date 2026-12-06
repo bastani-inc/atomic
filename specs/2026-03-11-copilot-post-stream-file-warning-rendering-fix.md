@@ -35,7 +35,7 @@ After a Copilot SDK conversation stream completes (the `⣿ Reasoned for Xs` com
 - **User Impact:** After a Copilot stream completes, users see extraneous `● C:\path\to\file` and `⚠ warning` lines below the completion summary, creating visual clutter and confusion.
   ```
   ●
-  Created a minimal Verus devcontainer with two files:
+  Created a minimal devcontainer with two files:
   - .devcontainer/devcontainer.json — ...
   - .devcontainer/setup.sh — ...
   ⣿ Reasoned for 56s · ↓ 1.3k tokens · thought for 5s

@@ -1,6 +1,10 @@
 """A stand-in for `atomic -p` used by the skill-creator script tests. No model, no network.
 
-It waits FAKE_ATOMIC_STARTUP seconds when set, records how it was started in
+Started with `--mode rpc`, it answers each get_commands request on standard input with the skills
+FAKE_ATOMIC_SKILLS (a JSON object of command name -> SKILL.md path, such as {"sample@builtin": ...})
+names, records how it was started in FAKE_ATOMIC_LOG/<pid>.rpc, and exits.
+
+Otherwise it waits FAKE_ATOMIC_STARTUP seconds when set, records how it was started in
 FAKE_ATOMIC_LOG/<pid>.json, then plays the scenario that
 FAKE_ATOMIC_PLAN (a JSON object of prompt -> scenario) or FAKE_ATOMIC_SCENARIO names:
 
@@ -8,6 +12,22 @@ FAKE_ATOMIC_PLAN (a JSON object of prompt -> scenario) or FAKE_ATOMIC_SCENARIO n
   read-skill-relative, read-skill-selector, read-skill-at
                     the same file as a cwd-relative path, with a :1-40 selector, with an @ prefix
   read-other        the first tool call reads another file in the same folder
+  read-skill-url, read-skill-url-file, read-skill-url-selector
+                    the first tool call reads the --skill folder's skill at its skill:// address, which
+                    Atomic builds from the name in its SKILL.md: skill://<name>, skill://<name>/SKILL.md,
+                    skill://<name>:1-40
+  read-skill-url-raw, read-skill-url-at
+                    the same as skill://<name>:RAW (Atomic reads selectors in any case) and @skill://<name>
+  read-skill-lowercase, read-skill-url-lowercase
+                    the first tool call reads the folder's skill.md, by path and as skill://<name>/skill.md
+  read-skill-url-dotdot
+                    the first tool call reads skill://<name>/missing/../SKILL.md, through a folder that does not exist
+  read-skill-url-out-and-back
+                    the first tool call reads skill://<name>/../<NAME>/SKILL.md, leaving the folder and coming back
+                    to it in upper case
+  read-other-url    the first tool call reads skill://<name>/helper.py
+  read-installed-url
+                    the first tool call reads skill://sample, a skill of that name the project could have
   bash-first        the first tool call is bash
   answer            an answer without tool calls
   retry-then-read   a failed request, then a read of SKILL.md
@@ -32,6 +52,7 @@ FAKE_ATOMIC_PLAN (a JSON object of prompt -> scenario) or FAKE_ATOMIC_SCENARIO n
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -55,7 +76,8 @@ args = sys.argv[1:]
 prompt = sys.stdin.buffer.read().decode("utf-8")
 plan = json.loads(os.environ.get("FAKE_ATOMIC_PLAN", "{}"))
 scenario = plan.get(prompt, os.environ.get("FAKE_ATOMIC_SCENARIO", "read-skill"))
-skill_dir = Path(args[args.index("--skill") + 1]) if "--skill" in args else None
+# The candidate: the last --skill, after the skills a query lists beside it.
+skill_dir = Path(args[len(args) - args[::-1].index("--skill")]) if "--skill" in args else None
 record = {
     "pid": os.getpid(),
     "ppid": os.getppid(),
@@ -107,10 +129,24 @@ def hold() -> None:
         time.sleep(1)
 
 
+if "--mode" in args and args[args.index("--mode") + 1 :][:1] == ["rpc"]:
+    requests = [json.loads(line) for line in prompt.splitlines() if line.strip()]
+    (log / f"{os.getpid()}.rpc").write_text(
+        json.dumps({"pid": os.getpid(), "args": args, "cwd": os.getcwd(), "requests": requests}), encoding="utf-8"
+    )
+    skills = json.loads(os.environ.get("FAKE_ATOMIC_SKILLS", "{}"))
+    for request in requests:
+        if request.get("type") == "get_commands":
+            commands = [{"name": "session-name", "source": "extension", "sourceInfo": {"path": "/extension.ts"}}]
+            commands += [{"name": f"skill:{name}", "source": "skill", "sourceInfo": {"path": path}} for name, path in skills.items()]
+            emit({"id": request.get("id"), "type": "response", "command": "get_commands", "success": True, "data": {"commands": commands}})
+    sys.exit(0)
+
 save()
 emit({"type": "session", "version": 4})
 emit({"type": "agent_start"})
 skill_file = str(skill_dir / "SKILL.md") if skill_dir else ""
+skill_name = re.search(r"^name: (.+)$", record["skill"], re.MULTILINE).group(1) if skill_dir else ""
 if scenario == "read-skill":
     tool_call("read", {"path": skill_file})
 elif scenario == "read-skill-relative":
@@ -121,6 +157,28 @@ elif scenario == "read-skill-at":
     tool_call("read", {"path": "@" + skill_file})
 elif scenario == "read-other":
     tool_call("read", {"path": str(skill_dir / "helper.py")})
+elif scenario == "read-skill-url":
+    tool_call("read", {"path": f"skill://{skill_name}"})
+elif scenario == "read-skill-url-file":
+    tool_call("read", {"path": f"skill://{skill_name}/SKILL.md"})
+elif scenario == "read-skill-url-selector":
+    tool_call("read", {"path": f"skill://{skill_name}:1-40"})
+elif scenario == "read-skill-url-raw":
+    tool_call("read", {"path": f"skill://{skill_name}:RAW"})
+elif scenario == "read-skill-url-at":
+    tool_call("read", {"path": f"@skill://{skill_name}"})
+elif scenario == "read-skill-lowercase":
+    tool_call("read", {"path": str(skill_dir / "skill.md")})
+elif scenario == "read-skill-url-lowercase":
+    tool_call("read", {"path": f"skill://{skill_name}/skill.md"})
+elif scenario == "read-skill-url-dotdot":
+    tool_call("read", {"path": f"skill://{skill_name}/missing/../SKILL.md"})
+elif scenario == "read-skill-url-out-and-back":
+    tool_call("read", {"path": f"skill://{skill_name}/../{skill_dir.name.upper()}/SKILL.md"})
+elif scenario == "read-other-url":
+    tool_call("read", {"path": f"skill://{skill_name}/helper.py"})
+elif scenario == "read-installed-url":
+    tool_call("read", {"path": "skill://sample"})
 elif scenario == "bash-first":
     tool_call("bash", {"command": f"cat {skill_file}"})
 elif scenario == "answer":

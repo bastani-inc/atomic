@@ -26,9 +26,14 @@ The following table lists every example script in order of complexity:
 | `12-full-control.ts` | Replace every default loader with no filesystem discovery. |
 | `13-session-runtime.ts` | Manage runtime-backed session replacement across directories. |
 
-## Run an example
+## Before you begin
 
-Before you run an example, configure credentials for a provider (for example, export `ANTHROPIC_API_KEY` or sign in with `atomic auth login`).
+Before you run an example, confirm you have the following:
+
+- Bun 1.4.5 or later installed on your `PATH`
+- Provider credentials configured (for example, export `ANTHROPIC_API_KEY` or sign in with `atomic auth login`)
+
+## Run an example
 
 From `packages/coding-agent`, run any script with Bun:
 
@@ -36,6 +41,8 @@ From `packages/coding-agent`, run any script with Bun:
 cd packages/coding-agent
 bun examples/sdk/01-minimal.ts
 ```
+
+Confirm that the script streams the model's response to stdout and exits with status `0`.
 
 ## Quick reference
 
@@ -59,20 +66,33 @@ const { session } = await createAgentSession();
 
 // Custom model and thinking level
 const model = getModel("anthropic", "claude-opus-4-5");
-const { session } = await createAgentSession({ model, thinkingLevel: "high", modelRuntime });
+const { session } = await createAgentSession({
+  model,
+  thinkingLevel: "high",
+  modelRuntime,
+});
 
 // Modify system prompt
 const loader = new DefaultResourceLoader({
   systemPromptOverride: (base) => `${base}\n\nBe concise.`,
 });
 await loader.reload();
-const { session } = await createAgentSession({ resourceLoader: loader, modelRuntime });
+const { session } = await createAgentSession({
+  resourceLoader: loader,
+  modelRuntime,
+});
 
 // Read-only tools
-const { session } = await createAgentSession({ tools: ["read", "search", "find", "ls"], modelRuntime });
+const { session } = await createAgentSession({
+  tools: ["read", "search", "find", "ls"],
+  modelRuntime,
+});
 
 // Default tools minus one tool
-const { session } = await createAgentSession({ excludedTools: ["ask_user_question"], modelRuntime });
+const { session } = await createAgentSession({
+  excludedTools: ["ask_user_question"],
+  modelRuntime,
+});
 
 // In-memory session storage
 const { session } = await createAgentSession({
@@ -82,13 +102,20 @@ const { session } = await createAgentSession({
 
 // Full control without filesystem discovery
 const customRuntime = await ModelRuntime.create({
-  authPath: "/my/app/auth.json",
-  modelsPath: "/my/app/models.json",
+  authPath: "AUTH_JSON_PATH",
+  modelsPath: "MODELS_JSON_PATH",
 });
 const providerId = "anthropic";
 const authController = new AbortController();
-await customRuntime.setRuntimeApiKey(providerId, process.env.API_KEY!, { signal: authController.signal });
-await customRuntime.refresh({ providers: [providerId], signal: authController.signal });
+await customRuntime.setRuntimeApiKey(
+  providerId,
+  process.env.PROVIDER_API_KEY_ENV!,
+  { signal: authController.signal },
+);
+await customRuntime.refresh({
+  providers: [providerId],
+  signal: authController.signal,
+});
 const resourceLoader = new DefaultResourceLoader({
   systemPromptOverride: () => "You are helpful.",
   extensionFactories: [myExtension],
@@ -110,7 +137,10 @@ const { session } = await createAgentSession({
 
 // Stream output and run a prompt
 session.subscribe((event) => {
-  if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+  if (
+    event.type === "message_update" &&
+    event.assistantMessageEvent.type === "text_delta"
+  ) {
     process.stdout.write(event.assistantMessageEvent.delta);
   }
 });
@@ -120,6 +150,12 @@ try {
   await session.dispose();
 }
 ```
+
+Replace the following:
+
+- `AUTH_JSON_PATH`: The path to your app's `auth.json` file.
+- `MODELS_JSON_PATH`: The path to your app's `models.json` file.
+- `PROVIDER_API_KEY_ENV`: The environment variable name holding your provider API key (for example `ANTHROPIC_API_KEY`).
 
 ## Options
 

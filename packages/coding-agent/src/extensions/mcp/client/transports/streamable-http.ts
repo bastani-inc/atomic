@@ -7,7 +7,6 @@ import {
 	redactOAuthErrorTextCapped,
 	redactWwwAuthenticateHeader,
 	scrubFetchError,
-	scrubUnknownErrorData,
 } from "../oauth/redact.js";
 import {
 	isJsonRpcRequest,
@@ -568,6 +567,10 @@ export class StreamableHttpTransport extends TransportEvents implements McpTrans
 	}
 
 	private scrubIncomingMessage(message: JsonRpcMessage, requestToken?: string): JsonRpcMessage {
+		// A tool's error result is the server's own words, like a JSON-RPC error, and may echo the request's credentials.
+		if (isJsonRpcResponse(message) && "result" in message && isToolErrorResult(message.result)) {
+			return { ...message, result: scrubToolErrorResult(message.result, this.activeSecrets(requestToken)) };
+		}
 		if (!isJsonRpcResponse(message) || !("error" in message)) return message;
 		const secrets = this.activeSecrets(requestToken);
 		return {
@@ -575,7 +578,7 @@ export class StreamableHttpTransport extends TransportEvents implements McpTrans
 			error: {
 				...message.error,
 				message: redactOAuthErrorText(message.error.message, secrets),
-				...(message.error.data === undefined ? {} : { data: scrubUnknownErrorData(message.error.data, secrets) }),
+				...(message.error.data === undefined ? {} : { data: redactJsonValue(message.error.data, secrets) }),
 			},
 		};
 	}
@@ -793,5 +796,42 @@ export class StreamableHttpTransport extends TransportEvents implements McpTrans
 			() => true,
 			() => false,
 		);
+	}
+}
+
+/** A `tools/call` result the server marked as an error. */
+function isToolErrorResult(result: unknown): result is Record<string, unknown> {
+	return typeof result === "object" && result !== null && (result as { isError?: unknown }).isError === true;
+}
+
+/**
+ * A tool's error result rebuilt from parts the secrets are removed from: each text block's text, and the structured
+ * content's whole JSON text, keys and every depth included. Other content blocks and `_meta` are dropped, and so is
+ * structured content whose JSON no longer parses once redacted.
+ */
+function scrubToolErrorResult(result: Record<string, unknown>, secrets: readonly string[]): Record<string, unknown> {
+	const content = Array.isArray(result.content)
+		? result.content.map((block: unknown) => {
+				const text =
+					typeof block === "object" && block !== null ? (block as { type?: unknown; text?: unknown }) : {};
+				return text.type === "text" && typeof text.text === "string"
+					? { type: "text", text: redactOAuthErrorText(text.text, secrets) }
+					: { type: "text", text: "[content omitted from an error result]" };
+			})
+		: [];
+	const structuredContent =
+		result.structuredContent === undefined ? undefined : redactJsonValue(result.structuredContent, secrets);
+	return { content, isError: true, ...(structuredContent === undefined ? {} : { structuredContent }) };
+}
+
+/**
+ * A value from the server with the secrets removed from its whole JSON text, keys and every depth included, or
+ * undefined when that text no longer parses once redacted.
+ */
+function redactJsonValue(value: unknown, secrets: readonly string[]): unknown {
+	try {
+		return JSON.parse(redactOAuthErrorText(JSON.stringify(value), secrets));
+	} catch {
+		return undefined;
 	}
 }

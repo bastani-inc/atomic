@@ -752,6 +752,9 @@ export {
 	type McpOAuthConfig,
 	type McpServerConfig,
 	type McpServerContribution,
+	type McpToolCallErrorCode,
+	type McpToolCallOptions,
+	type McpToolCallResult,
 	mcpNamespace,
 	validateMcpServerConfig,
 } from "./core/mcp-servers.ts";

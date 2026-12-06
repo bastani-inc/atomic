@@ -400,6 +400,22 @@ describe("DefaultPackageManager", () => {
 					}
 				});
 
+			// Each mock waits until as many calls of its kind have started as the update is meant to run at once, so the
+			// test sees them overlap however slowly each one starts. An update that ran them one at a time would leave the
+			// first one waiting, and the test would time out instead of passing.
+			const startedTogether = (count: number) => {
+				let started = 0;
+				let release!: () => void;
+				const all = new Promise<void>((resolve) => {
+					release = resolve;
+				});
+				return () => {
+					started += 1;
+					if (started === count) release();
+					return all;
+				};
+			};
+			const npmBatchStarted = startedTogether(2);
 			let activeNpmUpdates = 0;
 			let maxConcurrentNpmUpdates = 0;
 			const runCommandSpy = vi
@@ -411,16 +427,17 @@ describe("DefaultPackageManager", () => {
 					}
 					activeNpmUpdates += 1;
 					maxConcurrentNpmUpdates = Math.max(maxConcurrentNpmUpdates, activeNpmUpdates);
-					await new Promise((resolve) => setTimeout(resolve, 20));
+					await npmBatchStarted();
 					activeNpmUpdates -= 1;
 				});
 
+			const gitUpdateStarted = startedTogether(2);
 			let activeGitUpdates = 0;
 			let maxConcurrentGitUpdates = 0;
 			const updateGitSpy = vi.spyOn(packageManager as any, "updateGit").mockImplementation(async () => {
 				activeGitUpdates += 1;
 				maxConcurrentGitUpdates = Math.max(maxConcurrentGitUpdates, activeGitUpdates);
-				await new Promise((resolve) => setTimeout(resolve, 20));
+				await gitUpdateStarted();
 				activeGitUpdates -= 1;
 			});
 
