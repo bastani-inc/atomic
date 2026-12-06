@@ -55,13 +55,23 @@ import {
 	validateImageManifestV3,
 } from "./capture.js";
 import {
+	assertExpectedGeneration,
+	assertExpectedSnapshotBase,
+	assertGenerationOption,
+	assertHeadIsExpected,
+	assertMountHelperRecord,
+} from "./host-guards.js";
+import {
 	assertImageHostRoom,
+	assertMountHelperTarget,
 	assignWorktreeImageIdentity,
 	attachImageReadOnly,
 	type BackingFileStatStamp,
 	backingFileUnchanged,
+	defaultMountHelperImagePath,
 	imageExtensionForFormat,
 	markImageClean,
+	mountHelperFoldersOf,
 	platformImageFormat,
 	prepareMountFolder,
 	quoteShellWord,
@@ -275,7 +285,10 @@ export interface InternalRestoreSnapshotOptions extends RestoreSnapshotOptions {
 	 * restoring it would publish it as a new head. `rollbackSnapshot` and host wakes leave this off.
 	 */
 	readonly refuseOlderGeneration?: boolean;
-	/** Set by `rollbackSnapshot`, so a refusal names the rollback to force rather than a restore. */
+	/**
+	 * Set by `rollbackSnapshot`: publishing an older generation is the point, so `headMustBe` alone allows it, and a
+	 * refusal names the rollback to force rather than a restore.
+	 */
 	readonly rollback?: boolean;
 }
 
@@ -376,6 +389,9 @@ export async function rollbackSnapshotInternal(
 		env: options.env,
 		onProgress: options.onProgress,
 		signal: options.signal,
+		...(options.headMustBe !== undefined ? { headMustBe: options.headMustBe } : {}),
+		...(options.expectGeneration !== undefined ? { expectGeneration: options.expectGeneration } : {}),
+		...(options.expectBase !== undefined ? { expectBase: options.expectBase } : {}),
 		rollback: true,
 	});
 }
@@ -611,19 +627,37 @@ async function restoreSnapshotAttempt(
 		};
 	}
 
-	if (options.imagePath !== undefined) {
-		await assertWorktreeImagePathOption(
-			config.imageDir,
-			options.imagePath,
-			(options.mountController ?? options.snapshots?.mountController) === undefined && !config.mountHelper,
-		);
-	}
 	const localFormat = platformImageFormat();
+	const explicitController = options.mountController ?? options.snapshots?.mountController;
+	// A mount helper's image is checked against the helper's own folders once the target is known.
+	if (options.imagePath !== undefined && (explicitController !== undefined || config.mountHelper === undefined)) {
+		await assertWorktreeImagePathOption(config.imageDir, options.imagePath, explicitController === undefined);
+	}
 	const controller = resolveMountController({
-		mountController: options.mountController ?? options.snapshots?.mountController,
+		mountController: explicitController,
 		mountHelper: config.mountHelper,
+		mountHelperImageDir: config.mountHelperImageDir,
+		mountHelperSlotDir: config.mountHelperSlotDir,
 	});
+	// The host's mount helper owns its slot folder: Atomic never makes, lists or resolves it.
+	const usesMountHelper = explicitController === undefined && config.mountHelper !== undefined;
 	const expectPayload = parseExpectOption(options.expect, options.env);
+	try {
+		assertGenerationOption("headMustBe", options.headMustBe);
+		assertGenerationOption("expectGeneration", options.expectGeneration);
+		if (options.skipUnacknowledged === true && options.headMustBe === undefined) {
+			throw new SnapshotError({
+				code: "invalid-setting",
+				message:
+					"skipUnacknowledged needs headMustBe: name the unacknowledged head you expect, so no other head is replaced.",
+				retryable: false,
+			});
+		}
+		assertMountHelperRecord(expectPayload, config.mountHelper);
+	} catch (error) {
+		const err = toSnapshotError(error);
+		return { status: "conversation-only", why: "error", message: err.message, error: err };
+	}
 	let store: SnapshotObjectStore | undefined;
 	let baseStore: SnapshotObjectStore | undefined;
 	let tempDir: string | undefined;
@@ -641,7 +675,7 @@ async function restoreSnapshotAttempt(
 	};
 
 	try {
-		const { worktreeId, stateDir } = await resolveWorktreeStateDir(config.imageDir, mountPoint);
+		const { worktreeId, stateDir } = await resolveWorktreeStateDir(config.imageDir, mountPoint, config);
 		// One save or restore of the worktree at a time, from before its markers and the chain head are read. A folder
 		// Atomic hasn't set up yet is locked once this restore creates its state folder.
 		worktreeLock = await lockWorktreeIfSetUp(mountPoint, stateDir, "restore");
@@ -661,6 +695,13 @@ async function restoreSnapshotAttempt(
 		baseStore = baseStoreOpts ? await openSnapshotObjectStore(baseStoreOpts) : store;
 
 		const headState = await store.getHead(chain, { signal: options.signal });
+		assertHeadIsExpected({
+			chain,
+			headMustBe: options.headMustBe,
+			observed: headState?.head.generation,
+			...(headState ? { headUpdatedAt: headState.head.updatedAt } : {}),
+			action: "restore",
+		});
 		if (!headState) {
 			if (requestedSpecific) {
 				throw notFoundOnEmptyChain({ generation: options.generation, snapshotId: options.snapshotId }, chain);
@@ -771,6 +812,35 @@ async function restoreSnapshotAttempt(
 				retryable: false,
 			});
 		}
+		// Under `headMustBe`, a restore publishes an older generation over the head only when the caller says so.
+		if (
+			isOlderThanHead &&
+			options.headMustBe !== undefined &&
+			options.skipUnacknowledged !== true &&
+			options.rollback !== true
+		) {
+			throw new SnapshotError({
+				code: "chain-conflict",
+				conflict: "head-advanced",
+				headGeneration: headState.head.generation,
+				expectedGeneration: options.headMustBe,
+				headUpdatedAt: headState.head.updatedAt,
+				message:
+					`Restoring generation ${targetGenNumber} of chain "${chain}" would publish it over head generation ${headState.head.generation}; ` +
+					"nothing was mounted or changed. Pass --skip-unacknowledged (skipUnacknowledged) to replace that head on purpose.",
+				retryable: false,
+			});
+		}
+		assertExpectedGeneration({ chain, expectGeneration: options.expectGeneration, generation: targetGenNumber });
+		if (options.expectBase !== undefined) {
+			assertExpectedSnapshotBase(
+				manifestToApply.base,
+				options.expectBase,
+				`Generation ${targetGenNumber} of chain "${chain}"`,
+			);
+		}
+		// The generation the host's record names: the one asked for, else the one restored.
+		const attachGeneration = options.expectGeneration ?? targetGenNumber;
 
 		// Same-OS enforcement: refuse before touching mounts, local files, or chain heads.
 		if (manifestToApply.os !== process.platform || manifestToApply.imageFormat !== localFormat) {
@@ -805,8 +875,32 @@ async function restoreSnapshotAttempt(
 		const targetImagePath = options.imagePath
 			? resolve(options.imagePath)
 			: localMarker?.imagePath
-				? await recordedImagePath(config.imageDir, localMarker, mountPoint)
-				: join(stateDir, `worktree${imageExtensionForFormat(localFormat)}`);
+				? await recordedImagePath(usesMountHelper ? config : { imageDir: config.imageDir }, localMarker, mountPoint)
+				: ((usesMountHelper ? defaultMountHelperImagePath(mountHelperFoldersOf(config), mountPoint) : undefined) ??
+					join(stateDir, `worktree${imageExtensionForFormat(localFormat)}`));
+		if (usesMountHelper) {
+			assertMountHelperTarget(mountHelperFoldersOf(config), {
+				imagePath: targetImagePath,
+				mountPoint,
+				...(expectPayload !== undefined ? { chain } : {}),
+			});
+			// A slot Atomic set a worktree up in may still hold that worktree with edits no save holds, in the image or in
+			// a copy the helper keeps, and Atomic keeps no record of a slot's files to tell. Without force nothing there is
+			// touched: no image is built, and the helper is asked for nothing. Opening a session keeps the worktree as it
+			// is; an explicit restore refuses.
+			if (localMarker !== undefined && options.force !== true) {
+				const why =
+					"it keeps no record of the files in a mount helper's slot, and the helper may keep them in a copy of the image.";
+				if (options.allowOverwrite === false) {
+					return {
+						status: "conversation-only",
+						why: "kept",
+						message: `"${mountPoint}" holds a worktree of chain "${localMarker.chain}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ${why} Atomic kept it as it is.`,
+					};
+				}
+				throw unconfirmedWorktreeError(mountPoint, localMarker.chain, targetGenNumber, why, options);
+			}
+		}
 		// A worktree a host's controller mounted, with no record of its files, leaves nothing to tell unsaved edits from
 		// none, whichever generation is asked for: an explicit restore or rollback without force touches nothing while
 		// the controller says it is mounted, or can't say. One the controller reports unmounted holds no live files, so its
@@ -932,8 +1026,11 @@ async function restoreSnapshotAttempt(
 			resolve(localMarker.imagePath) === resolve(targetImagePath);
 
 		// Already current fast-path: ONLY when the target image actually exists on disk AND we confirm
-		// that THIS exact backing image is mounted (or mount it now if unmounted).
-		if (!isOlderThanHead && !pendingRestoreMarker && markerMatchesHead && targetImageExists) {
+		// that THIS exact backing image is mounted (or mount it now if unmounted). With a mount helper, only when the file
+		// itself holds the head: the helper may attach a copy and its saves read that copy, so after one the file here
+		// can still hold the generation restored into it. Otherwise the image is built again from storage.
+		const imageHoldsHead = !usesMountHelper || localMarker?.imageGeneration === headState.head.generation;
+		if (!isOlderThanHead && !pendingRestoreMarker && markerMatchesHead && targetImageExists && imageHoldsHead) {
 			let confirmedMounted = false;
 			let mountedAgain = false;
 			if (typeof controller.mountedImagePath === "function") {
@@ -959,16 +1056,19 @@ async function restoreSnapshotAttempt(
 			const controllerTells =
 				typeof controller.mountedImagePath === "function" || typeof controller.isMounted === "function";
 			if (!confirmedMounted) {
-				// Files written into the folder while the worktree was released would vanish under the mount.
-				if (options.force !== true) await assertMountPointEmptyBeforeFreshMount(mountPoint, { released: true });
+				// Files written into the folder while the worktree was released would vanish under the mount. A helper's slot
+				// is the helper's: Atomic never reads it.
+				if (options.force !== true && !usesMountHelper) {
+					await assertMountPointEmptyBeforeFreshMount(mountPoint, { released: true });
+				}
 				// Mounting writes bookkeeping into the image, so its stamp no longer matches the marker's; the marker
 				// keeps its clean stamp and file listing, and the listing tells that bookkeeping from a write.
-				await prepareMountFolder(controller, mountPoint);
+				if (!usesMountHelper) await prepareMountFolder(controller, mountPoint);
 				await controller.mount({
 					imagePath: targetImagePath,
 					mountPoint,
 					format: localFormat,
-					...(expectPayload !== undefined ? { expect: expectPayload } : {}),
+					...(expectPayload !== undefined ? { expect: expectPayload, generation: attachGeneration, chain } : {}),
 					signal: options.signal,
 				});
 				// Only a controller that can tell says the image wasn't mounted; one that can't is asked to mount it anyway.
@@ -1009,7 +1109,7 @@ async function restoreSnapshotAttempt(
 		}
 
 		// Protect non-empty unmounted target directories from being hidden by a fresh mount unless `force: true`.
-		if (options.force !== true) {
+		if (options.force !== true && !usesMountHelper) {
 			const alreadyMounted =
 				typeof controller.isMounted === "function"
 					? await controller.isMounted(mountPoint, targetImagePath)
@@ -1688,20 +1788,21 @@ async function restoreSnapshotAttempt(
 					bytesDone: manifestToApply.diff.diffDataBytes,
 					bytesTotal: manifestToApply.diff.diffDataBytes,
 				});
-				await prepareMountFolder(controller, mountPoint);
+				if (!usesMountHelper) await prepareMountFolder(controller, mountPoint);
 				mountedAt = await readClock();
 				await controller.mount({
 					imagePath: targetImagePath,
 					mountPoint,
 					format: localFormat,
-					...(expectPayload !== undefined ? { expect: expectPayload } : {}),
+					...(expectPayload !== undefined ? { expect: expectPayload, generation: attachGeneration, chain } : {}),
 					signal: options.signal,
 				});
 				// The restored generation's files, read before anything below waits on storage: a write that lands
 				// while a rollback publishes is not part of the generation, so it must not become the baseline.
-				mountedListing = await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(
-					() => undefined,
-				);
+				// A helper's slot is the helper's: the host never walks it, so it keeps no listing of it.
+				mountedListing = usesMountHelper
+					? undefined
+					: await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(() => undefined);
 
 				// Step 5: ONLY AFTER `mount` succeeds, if restoring an explicit older generation (`head > G`),
 				// publish `G`'s content as new head `head + 1` via `publishSnapshot` + CAS.
@@ -1883,9 +1984,10 @@ async function restoreSnapshotAttempt(
 				lastRawBdiffSha256: manifestToApply.diff.rawBdiffSha256,
 				...(restoredStamp ? { imageStamp: restoredStamp } : {}),
 				...(worktreeListingDigest ? { worktreeListingDigest } : {}),
+				imageGeneration: finalGeneration,
 				updatedAt: isOlderThanHead ? restoreTimeIso : manifestToApply.createdAt,
 			});
-			await registerMountBinding(config.imageDir, mountPoint, worktreeId);
+			await registerMountBinding(config.imageDir, mountPoint, worktreeId, config);
 			// The previous image is deleted only once the chain marker durably records the restored one, and only while
 			// its name still holds the file moved aside; otherwise restore.json keeps naming it, so the next open reports it.
 			let backupKept = false;
@@ -2028,7 +2130,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 			chainOverride: options.chain,
 			requireStorageWhenEnabled: false,
 		});
-		const { stateDir } = await resolveWorktreeStateDir(targetConfig.imageDir, cwd);
+		const { stateDir } = await resolveWorktreeStateDir(targetConfig.imageDir, cwd, targetConfig);
 		const priorMarker = await readChainMarker(stateDir);
 		const targetChain = options.chain?.trim() || mintWorktreeChainId();
 		const saved = await saveSnapshotInternal({
@@ -2076,25 +2178,26 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 		throw toSnapshotError(snapshotStorageError(targetConfig));
 	}
 	// The fork is restored into the folder after its chain is published, so its image path is checked first.
-	if (options.imagePath !== undefined && (options.cwd !== undefined || options.into !== undefined)) {
-		await assertWorktreeImagePathOption(
-			targetConfig.imageDir,
-			options.imagePath,
-			(options.mountController ?? options.snapshots?.mountController) === undefined && !targetConfig.mountHelper,
-		);
+	const forkController = options.mountController ?? options.snapshots?.mountController;
+	if (
+		options.imagePath !== undefined &&
+		(options.cwd !== undefined || options.into !== undefined) &&
+		(forkController !== undefined || targetConfig.mountHelper === undefined)
+	) {
+		await assertWorktreeImagePathOption(targetConfig.imageDir, options.imagePath, forkController === undefined);
 	}
 
-	const sourceConfig =
-		options.fromSnapshots || options.fromCli
-			? await resolveEffectiveSnapshotConfig({
-					cwd,
-					agentDir: options.agentDir,
-					env: options.env,
-					cli: options.fromCli,
-					sdk: options.fromSnapshots,
-					requireStorageWhenEnabled: false,
-				})
-			: targetConfig;
+	const fromElsewhere = options.fromSnapshots !== undefined || options.fromCli !== undefined;
+	const sourceConfig = fromElsewhere
+		? await resolveEffectiveSnapshotConfig({
+				cwd,
+				agentDir: options.agentDir,
+				env: options.env,
+				cli: options.fromCli,
+				sdk: options.fromSnapshots,
+				requireStorageWhenEnabled: false,
+			})
+		: targetConfig;
 	if (!sourceConfig.storage) {
 		throw toSnapshotError(snapshotStorageError(sourceConfig));
 	}
@@ -2103,7 +2206,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 
 	const targetChain = targetConfig.chain?.trim() || mintWorktreeChainId();
 	const targetStore = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(targetConfig, options.env));
-	const sameStore = sourceConfig.storage === targetConfig.storage && !options.fromSnapshots;
+	const sameStore = sourceConfig.storage === targetConfig.storage && !fromElsewhere;
 	const sourceStore = sameStore
 		? targetStore
 		: await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(sourceConfig, options.env));
@@ -2179,7 +2282,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 			// The fork is restored into a worktree below: refuse before publishing anything when its disk can't hold the image.
 			const restoredImageFolder = options.imagePath
 				? dirname(resolve(options.imagePath))
-				: (await resolveWorktreeStateDir(targetConfig.imageDir, cwd)).stateDir;
+				: (await resolveWorktreeStateDir(targetConfig.imageDir, cwd, targetConfig)).stateDir;
 			await assertImageHostRoom(restoredImageFolder, sourceManifest.imageBytes);
 		}
 

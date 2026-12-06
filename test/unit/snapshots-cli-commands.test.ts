@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import {
 	closeSync,
 	copyFileSync,
@@ -6,14 +7,14 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	openSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	writeFileSync,
 	writeSync,
 } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
@@ -33,6 +34,7 @@ import {
 	type SnapshotMountController,
 	snapshotStatus,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { type StandInMountHelper, startStandInMountHelper } from "../helpers/stand-in-mount-helper.js";
 
 /**
  * What the mount check that `on` and `status --check` run reports. These tests don't mount anything, so it passes
@@ -98,19 +100,33 @@ interface Workspace {
 	readonly storageUrl: string;
 	readonly imageDir: string;
 	readonly baseCacheDir: string;
+	/** The stand-in mount helper's images folder: an image is `<helperImageDir>/<id>.img`. */
+	readonly helperImageDir: string;
+	/** The stand-in mount helper's slots folder: a worktree is `<slotDir>/<slot>.root`. */
+	readonly slotDir: string;
 	/** Environment that points every command at this workspace's image and base folders only. */
 	readonly env: NodeJS.ProcessEnv;
+	/** The folder of worktree `name`: in a mount helper's slots folder for a workspace made for a helper. */
+	worktree(name: string): string;
 }
 
-function newWorkspace(prefix: string): Workspace {
+/**
+ * A workspace whose worktrees are plain folders, or, with `forMountHelper`, the mount helper's slots
+ * (`<root>/slots/<name>.root`, images `<root>/helper-images/<name>.img`), which is all a mount helper accepts.
+ */
+function newWorkspace(prefix: string, options: { readonly forMountHelper?: boolean } = {}): Workspace {
 	const root = mkdtempSync(join(tmpdir(), prefix));
 	tempDirs.push(root);
 	const agentDir = join(root, "agent");
-	const cwd = join(root, "wt-a");
+	const slotDir = join(root, "slots");
+	const worktree = (name: string) => (options.forMountHelper ? join(slotDir, `${name}.root`) : join(root, name));
+	const cwd = worktree("wt-a");
 	const storeDir = join(root, "store");
+	const helperImageDir = join(root, "helper-images");
 	mkdirSync(agentDir, { recursive: true });
 	mkdirSync(cwd, { recursive: true });
 	mkdirSync(storeDir, { recursive: true });
+	mkdirSync(helperImageDir, { recursive: true });
 	const imageDir = join(root, "images");
 	const baseCacheDir = join(root, "bases");
 	return {
@@ -121,7 +137,19 @@ function newWorkspace(prefix: string): Workspace {
 		storageUrl: pathToFileURL(storeDir).toString(),
 		imageDir,
 		baseCacheDir,
-		env: { ATOMIC_SNAPSHOTS_IMAGE_DIR: imageDir, ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: baseCacheDir },
+		helperImageDir,
+		slotDir,
+		env: {
+			ATOMIC_SNAPSHOTS_IMAGE_DIR: imageDir,
+			ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: baseCacheDir,
+			...(options.forMountHelper
+				? {
+						ATOMIC_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR: helperImageDir,
+						ATOMIC_SNAPSHOTS_MOUNT_HELPER_SLOT_DIR: slotDir,
+					}
+				: {}),
+		},
+		worktree,
 	};
 }
 
@@ -153,6 +181,10 @@ function readSettings(path: string): { snapshots?: Record<string, unknown> } {
 /** A usage error: one line naming the problem and pointing at the help. */
 function usageError(problem: string): string {
 	return `Error: ${problem} Run "${APP_NAME} snapshots --help" for usage.`;
+}
+
+function hostUsageError(problem: string): string {
+	return `Error: ${problem} Run "${APP_NAME} snapshots host --help" for usage.`;
 }
 
 function globalLabel(ws: Workspace): string {
@@ -195,53 +227,15 @@ function inProcessMountController(): SnapshotMountController {
 	};
 }
 
-/**
- * A mount helper speaking Atomic's one-JSON-line-per-connection protocol over a Unix socket (named pipe on Windows).
- * Attach makes the mount point, checkpoint hands back a copy of the image, and nothing needs privileges.
- */
-async function startMountHelper(
-	root: string,
-	name = "helper",
-): Promise<{ readonly path: string; readonly ops: string[]; readonly requests: Record<string, unknown>[] }> {
-	const path =
-		process.platform === "win32"
-			? `\\\\.\\pipe\\atomic-snapshots-cli-${name}-${process.pid}-${Date.now()}`
-			: join(root, `${name}.sock`);
-	const ops: string[] = [];
-	const requests: Record<string, unknown>[] = [];
-	let clones = 0;
-	const server = createServer((socket) => {
-		let raw = "";
-		socket.setEncoding("utf8");
-		socket.on("data", (chunk: string) => {
-			raw += chunk;
-			const newline = raw.indexOf("\n");
-			if (newline < 0) return;
-			const request = JSON.parse(raw.slice(0, newline)) as Record<string, string>;
-			ops.push(request.op!);
-			requests.push(request);
-			let response: Record<string, unknown> = { ok: true };
-			if (request.op === "attach") {
-				mkdirSync(request.mountPoint!, { recursive: true });
-			} else if (request.op === "checkpoint") {
-				clones += 1;
-				const clonePath = `${request.imagePath}.helper-${clones}`;
-				copyFileSync(request.imagePath!, clonePath);
-				response = { ok: true, clonePath, handle: clonePath };
-			} else if (request.op === "release") {
-				if (typeof request.handle === "string") rmSync(request.handle, { force: true });
-			} else if (request.op !== "detach") {
-				response = { ok: false, code: "invalid", message: `unknown op ${request.op}` };
-			}
-			socket.end(`${JSON.stringify(response)}\n`);
-		});
+/** The stand-in mount helper for a workspace made for one: its images and slots are the workspace's helper folders. */
+async function startMountHelper(ws: Workspace, name = "helper"): Promise<StandInMountHelper> {
+	return startStandInMountHelper({
+		root: ws.root,
+		images: ws.helperImageDir,
+		slots: ws.slotDir,
+		name,
+		onCleanup: (cleanup) => cleanups.push(async () => await cleanup()),
 	});
-	await new Promise<void>((resolvePromise, rejectPromise) => {
-		server.once("error", rejectPromise);
-		server.listen(path, () => resolvePromise());
-	});
-	cleanups.push(() => new Promise<void>((resolvePromise) => server.close(() => resolvePromise())));
-	return { path, ops, requests };
 }
 
 function writeImageBlock(imagePath: string, offset: number, fillByte: number): void {
@@ -263,8 +257,11 @@ function writeSparseImage(path: string): void {
 	}
 }
 
-/** Prepares a base in the workspace store and initializes `cwd` on it, the way a host sets up a worktree. */
-async function initWorktree(ws: Workspace, cwd: string, chain?: string) {
+/**
+ * Prepares a base in the workspace store and initializes `cwd` on it, the way a host sets up a worktree. With
+ * `helper`, the worktree is the one a mount helper keeps in `cwd`'s slot, with its image in the helper's folder.
+ */
+async function initWorktree(ws: Workspace, cwd: string, chain?: string, helper?: { readonly path: string }) {
 	const snapshots = {
 		on: true,
 		storage: ws.storageUrl,
@@ -272,6 +269,13 @@ async function initWorktree(ws: Workspace, cwd: string, chain?: string) {
 		baseCacheDir: ws.baseCacheDir,
 		imageSizeBytes: IMAGE_BYTES,
 		mountController: inProcessMountController(),
+		...(helper !== undefined
+			? {
+					mountHelper: helper.path,
+					mountHelperImageDir: ws.env.ATOMIC_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR,
+					mountHelperSlotDir: ws.env.ATOMIC_SNAPSHOTS_MOUNT_HELPER_SLOT_DIR,
+				}
+			: {}),
 	};
 	const prepared = await prepareSnapshotBase({
 		imageSizeBytes: IMAGE_BYTES,
@@ -279,11 +283,16 @@ async function initWorktree(ws: Workspace, cwd: string, chain?: string) {
 		agentDir: ws.agentDir,
 		env: {},
 	});
+	// A worktree in the helper's slot is set up through the helper, as a host's is.
+	const { mountController: _inProcess, ...throughHelper } = snapshots;
 	const init = await initSnapshotWorktree({
 		cwd,
 		baseId: prepared.base.baseId,
 		...(chain !== undefined ? { chain } : {}),
-		snapshots,
+		...(helper !== undefined
+			? { imagePath: join(ws.helperImageDir, `${basename(cwd).replace(/\.root$/u, "")}.img`) }
+			: {}),
+		snapshots: helper !== undefined ? throughHelper : snapshots,
 		agentDir: ws.agentDir,
 		env: {},
 	});
@@ -347,9 +356,7 @@ describe("atomic snapshots usage and argument errors", () => {
 		assert.deepEqual(await cli(ws, ["base", "frob"]), {
 			code: 2,
 			out: [],
-			err: [
-				usageError(`Unknown "${APP_NAME} snapshots base" action "frob"; expected create, ensure, seed, or verify.`),
-			],
+			err: [usageError(`Unknown "${APP_NAME} snapshots base" action "frob"; expected create.`)],
 		});
 		for (const sub of [...SUBCOMMANDS_WITH_HELP, "init"]) {
 			assert.deepEqual(
@@ -358,17 +365,21 @@ describe("atomic snapshots usage and argument errors", () => {
 				sub,
 			);
 		}
+		assert.deepEqual(await cli(ws, ["base", "create", "--bogus"]), {
+			code: 2,
+			out: [],
+			err: [usageError(`Unknown option for "${APP_NAME} snapshots base create": --bogus.`)],
+		});
 		for (const args of [
-			["base", "create", "--bogus"],
-			["base", "ensure", "b1", "--bogus"],
-			["base", "seed", "b1", "--bogus"],
+			["host", "ensure", "b1", "--bogus"],
+			["host", "seed", "b1", "--bogus"],
 		]) {
 			assert.deepEqual(
 				await cli(ws, args),
 				{
 					code: 2,
 					out: [],
-					err: [usageError(`Unknown option for "${APP_NAME} snapshots base ${args[1]}": --bogus.`)],
+					err: [hostUsageError(`Unknown option for "${APP_NAME} snapshots host ${args[1]}": --bogus.`)],
 				},
 				args.join(" "),
 			);
@@ -390,9 +401,9 @@ describe("atomic snapshots usage and argument errors", () => {
 		const cases: [string[], string][] = [
 			[["storage"], `${name("storage")} needs a storage URL.`],
 			[["storage", "--project"], `${name("storage")} needs a storage URL.`],
-			[["base", "ensure"], `${name("base ensure")} needs a base ID.`],
-			[["base", "ensure", "--json"], `${name("base ensure")} needs a base ID.`],
-			[["base", "seed"], `${name("base seed")} needs a base image file or base ID.`],
+			[["host", "ensure"], `${name("host ensure")} needs a base ID.`],
+			[["host", "ensure", "--json"], `${name("host ensure")} needs a base ID.`],
+			[["host", "seed"], `${name("host seed")} needs a base image file or base ID.`],
 			[["init", "--json"], `${name("init")} needs --base <baseId>.`],
 			[["rollback", "--chain", "c1"], `${name("rollback")} needs --generation <n> or --snapshot <id>.`],
 			[["fork", "--chain", "c2"], `${name("fork")} needs --from-chain <chain-id> or --new-chain.`],
@@ -407,19 +418,16 @@ describe("atomic snapshots usage and argument errors", () => {
 			[["collect", "--grace", "1.5"], badGrace("1.5")],
 		];
 		for (const [args, message] of cases) {
+			const refusal = (args[0] === "host" ? hostUsageError : usageError)(message);
 			const expected = args.includes("--json")
 				? {
 						code: 2,
 						out: [
-							JSON.stringify(
-								{ error: { code: "usage", message: usageError(message).slice("Error: ".length) } },
-								null,
-								2,
-							),
+							JSON.stringify({ error: { code: "usage", message: refusal.slice("Error: ".length) } }, null, 2),
 						],
 						err: [],
 					}
-				: { code: 2, out: [], err: [usageError(message)] };
+				: { code: 2, out: [], err: [refusal] };
 			assert.deepEqual(await cli(ws, args), expected, args.join(" "));
 		}
 	});
@@ -900,15 +908,15 @@ describe("atomic snapshots status", () => {
 	});
 
 	test("lists removed pre-0.11 settings, the last snapshot, this worktree's chain, and warns when another worktree moved the head", async () => {
-		const ws = newWorkspace("atomic-cli-status-chain-");
-		const helper = await startMountHelper(ws.root);
+		const ws = newWorkspace("atomic-cli-status-chain-", { forMountHelper: true });
+		const helper = await startMountHelper(ws);
 		const env = {
 			...ws.env,
 			ATOMIC_SNAPSHOTS: "1",
 			ATOMIC_SNAPSHOTS_STORAGE: ws.storageUrl,
 			ATOMIC_SNAPSHOTS_MOUNT_HELPER: helper.path,
 		};
-		const a = await initWorktree(ws, ws.cwd, "c1");
+		const a = await initWorktree(ws, ws.cwd, "c1", helper);
 		writeImageBlock(a.imagePath, 4096 * 2, 0x21);
 		const savedA = await cli(ws, ["save", "--json"], { env });
 		assert.equal(savedA.code, 0, savedA.out.join("\n"));
@@ -967,7 +975,7 @@ describe("atomic snapshots status", () => {
 			status.out.join("\n"),
 		);
 
-		const cwdB = join(ws.root, "wt-b");
+		const cwdB = ws.worktree("wt-b");
 		const restoredB = await cli(ws, ["restore", "--chain", "c1", "--json"], { cwd: cwdB, env });
 		assert.equal(restoredB.code, 0, restoredB.out.join("\n"));
 		writeImageBlock(json<{ imagePath: string }>(restoredB).imagePath, 4096 * 6, 0x66);
@@ -993,10 +1001,10 @@ describe("atomic snapshots status", () => {
 
 describe("atomic snapshots save, state, list, restore, rollback and fork", () => {
 	test("save, state and list report a worktree's chain as it grows", async () => {
-		const ws = newWorkspace("atomic-cli-save-");
-		const helper = await startMountHelper(ws.root);
+		const ws = newWorkspace("atomic-cli-save-", { forMountHelper: true });
+		const helper = await startMountHelper(ws);
 		const env = { ...ws.env, ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_MOUNT_HELPER: helper.path };
-		const a = await initWorktree(ws, ws.cwd);
+		const a = await initWorktree(ws, ws.cwd, undefined, helper);
 		writeImageBlock(a.imagePath, 4096 * 2, 0x31);
 
 		const firstJson = await cli(ws, ["save", "--json", "--storage", ws.storageUrl, "--chain", "c1"], { env });
@@ -1031,9 +1039,12 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 		const secondId = savedLine.exec(secondText.out[0]!)![1]!;
 
 		const state = await cli(ws, ["head", "--storage", ws.storageUrl, "--chain", "c1"], { env });
+		// The worktree is in a mount helper's slot, whose files nothing records: head gives the stored head, not "saved".
 		assert.deepEqual(state, {
-			code: 0,
-			out: [`head: saved (chain c1, generation 2, snapshot ${secondId})`],
+			code: 1,
+			out: [
+				"head: unknown (chain c1, store head gen 2): Atomic keeps no record of the files in a mount helper's slot, so it can't tell whether this worktree changed. Save it to be sure.",
+			],
 			err: [],
 		});
 		const stateJson = await cli(
@@ -1043,8 +1054,9 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 				env,
 			},
 		);
-		assert.equal(stateJson.code, 0);
-		assert.equal(json(stateJson).generation, 2);
+		assert.equal(stateJson.code, 1);
+		assert.equal(json<{ snapshotId: string }>(stateJson).snapshotId, secondId);
+		assert.equal(json<{ head: { generation: number } }>(stateJson).head.generation, 2);
 
 		const listed = await cli(ws, ["list", "--json", "--storage", ws.storageUrl, "--chain", "c1"], { env });
 		assert.equal(listed.code, 0);
@@ -1076,22 +1088,22 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 		assert.deepEqual(empty, { code: 0, out: ["no generations found on chain nothing-here"], err: [] });
 	});
 
-	test("restore wakes a chain into a fresh worktree, then reports it current, and rollback and fork publish from history", async () => {
-		const ws = newWorkspace("atomic-cli-restore-");
-		const helper = await startMountHelper(ws.root);
+	test("restore wakes a chain into a fresh worktree, refuses to restore over it again without --force, and rollback and fork publish from history", async () => {
+		const ws = newWorkspace("atomic-cli-restore-", { forMountHelper: true });
+		const helper = await startMountHelper(ws);
 		const env = {
 			...ws.env,
 			ATOMIC_SNAPSHOTS: "1",
 			ATOMIC_SNAPSHOTS_STORAGE: ws.storageUrl,
 			ATOMIC_SNAPSHOTS_MOUNT_HELPER: helper.path,
 		};
-		const a = await initWorktree(ws, ws.cwd, "c1");
+		const a = await initWorktree(ws, ws.cwd, "c1", helper);
 		writeImageBlock(a.imagePath, 4096 * 2, 0x41);
 		const g1 = json<{ snapshotId: string }>(await cli(ws, ["save", "--json"], { env }));
 		writeImageBlock(a.imagePath, 4096 * 4, 0x42);
 		const g2 = json<{ snapshotId: string }>(await cli(ws, ["save", "--json"], { env }));
 
-		const cwdB = join(ws.root, "wt-b");
+		const cwdB = ws.worktree("wt-b");
 		const restored = await cli(ws, ["restore", "--chain", "c1"], { cwd: cwdB, env });
 		assert.equal(restored.code, 0, restored.err.join("\n"));
 		assert.deepEqual(restored.err, []);
@@ -1103,16 +1115,20 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 		);
 		assert.ok(helper.ops.includes("attach"), helper.ops.join(","));
 
+		// Nothing records the files in a helper's slot, so restoring into one Atomic set up refuses and names --force.
 		assert.deepEqual(await cli(ws, ["restore", "--chain", "c1"], { cwd: cwdB, env }), {
-			code: 0,
-			out: [`current ${g2.snapshotId} (generation 2, base ${a.baseId})`],
-			err: [],
+			code: 1,
+			out: [],
+			err: [
+				`Error (chain-conflict): "${cwdB}" holds a worktree of chain "c1" that Atomic set up, and Atomic can't tell whether it has unsaved changes: it keeps no record of the files in a mount helper's slot, and the helper may keep them in a copy of the image. Nothing was restored. To keep any changes, save the worktree first; to discard them and restore generation 2, run \`atomic snapshots restore --chain c1 --force\`.`,
+			],
 		});
-		const currentJson = await cli(ws, ["restore", "--json", "--chain", "c1"], { cwd: cwdB, env });
-		assert.equal(currentJson.code, 0);
-		assert.equal(json(currentJson).status, "current");
+		const refusedJson = await cli(ws, ["restore", "--json", "--chain", "c1"], { cwd: cwdB, env });
+		assert.equal(refusedJson.code, 1);
+		assert.equal(json<{ error: { code: string } }>(refusedJson).error.code, "chain-conflict");
 
-		const rolled = await cli(ws, ["rollback", "--chain", "c1", "--generation", "1"], { cwd: cwdB, env });
+		// The slot holds the worktree the restore set up, so each rollback into it says so with --force.
+		const rolled = await cli(ws, ["rollback", "--chain", "c1", "--generation", "1", "--force"], { cwd: cwdB, env });
 		assert.equal(rolled.code, 0, rolled.err.join("\n"));
 		const rolledLine = exactly(`rolled back chain c1 -> generation 3 \\((\\S+) in ${MS}\\)`);
 		assert.match(rolled.out[0]!, rolledLine);
@@ -1137,20 +1153,28 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 		);
 		assert.equal(rolledLine.exec(rolled.out[0]!)![1], third.snapshotId);
 
-		const rolledBySnapshot = await cli(ws, ["rollback", "--json", "--chain", "c1", "--snapshot", g2.snapshotId], {
-			cwd: cwdB,
-			env,
-		});
+		const rolledBySnapshot = await cli(
+			ws,
+			["rollback", "--json", "--chain", "c1", "--snapshot", g2.snapshotId, "--force"],
+			{
+				cwd: cwdB,
+				env,
+			},
+		);
 		assert.equal(rolledBySnapshot.code, 0, rolledBySnapshot.out.join("\n"));
 		assert.equal(json(rolledBySnapshot).generation, 4);
-		const rolledByTo = await cli(ws, ["rollback", "--json", "--chain", "c1", "--snapshot", g1.snapshotId], {
-			cwd: cwdB,
-			env,
-		});
+		const rolledByTo = await cli(
+			ws,
+			["rollback", "--json", "--chain", "c1", "--snapshot", g1.snapshotId, "--force"],
+			{
+				cwd: cwdB,
+				env,
+			},
+		);
 		assert.equal(rolledByTo.code, 0, rolledByTo.out.join("\n"));
 		assert.equal(json(rolledByTo).generation, 5);
 
-		const cwdC = join(ws.root, "wt-c");
+		const cwdC = ws.worktree("wt-c");
 		const forked = await cli(
 			ws,
 			["fork", "--from-chain", "c1", "--generation", "2", "--chain", "c2", "--into", cwdC],
@@ -1169,7 +1193,7 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 			`gen 1\t${c2First.snapshotId}\t${c2First.createdAt}\t${c2Text.out[0]!.split("\t")[3]}\t${c2First.baseId} (forked from c1 gen 2)`,
 		]);
 
-		const cwdD = join(ws.root, "wt-d");
+		const cwdD = ws.worktree("wt-d");
 		const forkedByRestore = await cli(ws, ["restore", "--from-chain", "c1", "--new-chain", "--chain", "c3"], {
 			cwd: cwdD,
 			env,
@@ -1177,7 +1201,7 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 		assert.equal(forkedByRestore.code, 0, forkedByRestore.err.join("\n"));
 		assert.match(forkedByRestore.out[0]!, exactly("forked c1 gen 5 -> new chain c3 \\(\\S+\\)"));
 
-		const cwdE = join(ws.root, "wt-e");
+		const cwdE = ws.worktree("wt-e");
 		const forkJson = await cli(ws, ["fork", "--json", "--from-chain", "c1", "--chain", "c4", "--into", cwdE], {
 			env,
 		});
@@ -1188,32 +1212,32 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 		const nothing =
 			`Chain never-saved has no snapshots in ${ws.storageUrl}, so nothing was restored. Check the chain ID ` +
 			"(`atomic snapshots list --chain never-saved`) and snapshots.storage.";
-		const none = await cli(ws, ["restore", "--chain", "never-saved"], { cwd: join(ws.root, "wt-f"), env });
+		const none = await cli(ws, ["restore", "--chain", "never-saved"], { cwd: ws.worktree("wt-f"), env });
 		assert.deepEqual(none, { code: 1, out: [], err: [`Error (no-chain): ${nothing}`] });
-		const noneJson = await cli(ws, ["restore", "--json", "--chain", "never-saved", "--into", join(ws.root, "wt-f")], {
+		const noneJson = await cli(ws, ["restore", "--json", "--chain", "never-saved", "--into", ws.worktree("wt-f")], {
 			env,
 		});
 		assert.equal(noneJson.code, 1);
 		assert.deepEqual(json(noneJson), { error: { code: "no-chain", message: nothing, retryable: false } });
-		assert.equal(existsSync(join(ws.root, "wt-f")), false, "nothing was created");
+		assert.equal(existsSync(ws.worktree("wt-f")), false, "nothing was created");
 		// One that only the environment names is no request to restore it: nothing to do.
 		const quiet = await cli(ws, ["restore"], {
-			cwd: join(ws.root, "wt-f"),
+			cwd: ws.worktree("wt-f"),
 			env: { ...env, ATOMIC_SNAPSHOTS_CHAIN: "never-saved" },
 		});
 		assert.deepEqual(quiet, { code: 0, out: ["no snapshots found for chain never-saved"], err: [] });
 	});
 
-	test("restore of a generation older than the head changes nothing, and the fork and rollback it suggests run as written", async () => {
-		const ws = newWorkspace("atomic-cli-restore-older-");
-		const helper = await startMountHelper(ws.root);
+	test("restore of a generation older than the head changes nothing, and the fork and rollback it suggests run", async () => {
+		const ws = newWorkspace("atomic-cli-restore-older-", { forMountHelper: true });
+		const helper = await startMountHelper(ws);
 		const env = {
 			...ws.env,
 			ATOMIC_SNAPSHOTS: "1",
 			ATOMIC_SNAPSHOTS_STORAGE: ws.storageUrl,
 			ATOMIC_SNAPSHOTS_MOUNT_HELPER: helper.path,
 		};
-		const a = await initWorktree(ws, ws.cwd, "c1");
+		const a = await initWorktree(ws, ws.cwd, "c1", helper);
 		writeImageBlock(a.imagePath, 4096 * 2, 0x51);
 		assert.equal(json<{ generation: number }>(await cli(ws, ["save", "--json"], { env })).generation, 1);
 		writeImageBlock(a.imagePath, 4096 * 4, 0x52);
@@ -1223,7 +1247,7 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 				await cli(ws, ["list", "--json", "--chain", "c1"], { env }),
 			).generations.map((g) => g.generation);
 
-		const cwdB = join(ws.root, "wt-b");
+		const cwdB = ws.worktree("wt-b");
 		const elsewhere = await cli(ws, ["restore", "--chain", "c1", "--generation", "1", "--into", cwdB], { env });
 		assert.equal(elsewhere.code, 1, elsewhere.out.join("\n"));
 		assert.deepEqual(elsewhere.out, []);
@@ -1246,7 +1270,13 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 		const rollback = `atomic snapshots rollback --generation 1 --worktree ${quoteShellWord(ws.cwd)}`;
 		assert.ok(inPlace.err[0]!.endsWith(`run \`${rollback}\`.`), inPlace.err.join("\n"));
 		assert.deepEqual(await generations(), [1, 2]);
-		const rolled = await cli(ws, ["rollback", "--generation", "1", "--worktree", ws.cwd], { env });
+		// The worktree is in a mount helper's slot Atomic set up, whose files nothing records: the rollback says so and
+		// names --force, and runs with it.
+		const asWritten = await cli(ws, ["rollback", "--generation", "1", "--worktree", ws.cwd], { env });
+		assert.equal(asWritten.code, 1);
+		assert.match(asWritten.err[0]!, /can't tell whether it has unsaved changes.*--force`\.$/u);
+		assert.deepEqual(await generations(), [1, 2]);
+		const rolled = await cli(ws, ["rollback", "--generation", "1", "--worktree", ws.cwd, "--force"], { env });
 		assert.equal(rolled.code, 0, rolled.err.join("\n"));
 		assert.deepEqual(await generations(), [1, 2, 3]);
 	});
@@ -1327,7 +1357,7 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 
 		for (const args of [
 			["base", "create"],
-			["base", "ensure", "b1"],
+			["host", "ensure", "b1"],
 			["fork", "--from-chain", "c1"],
 		]) {
 			const text = await cli(ws, args, { env });
@@ -1352,6 +1382,38 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 });
 
 describe("atomic snapshots base and init", () => {
+	test("under ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags, base create, host ensure and seed, list and fork take their flags", async () => {
+		const ws = newWorkspace("atomic-cli-env-flags-");
+		const env = { ...ws.env, ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env,flags" };
+		const source = join(ws.root, "source.img");
+		writeSparseImage(source);
+		const created = await cli(
+			ws,
+			["base", "create", "--json", "--source-image", source, "--storage", ws.storageUrl],
+			{
+				env,
+			},
+		);
+		assert.equal(created.code, 0, created.out.join("\n"));
+		const baseId = json<{ base: { baseId: string } }>(created).base.baseId;
+		const ensured = await cli(ws, ["host", "ensure", baseId, "--json", "--storage", ws.storageUrl], { env });
+		assert.equal(ensured.code, 0, ensured.out.join("\n"));
+		const seeded = await cli(ws, ["host", "seed", baseId, "--json", "--storage", ws.storageUrl], { env });
+		assert.equal(seeded.code, 0, seeded.out.join("\n"));
+
+		// The chain named on the command line is the one listed, as every chain-conflict message tells a host to run.
+		const listed = await cli(ws, ["list", "--chain", "doc-42", "--storage", ws.storageUrl], { env });
+		assert.deepEqual(listed, { code: 0, out: ["no generations found on chain doc-42"], err: [] });
+		const forked = await cli(ws, ["fork", "--from-chain", "never-saved", "--json", "--storage", ws.storageUrl], {
+			env,
+		});
+		assert.equal(forked.code, 1);
+		assert.equal(
+			(json(forked).error as { message: string }).message,
+			'Source chain "never-saved" has no snapshots to fork.',
+		);
+	});
+
 	test("base create packages an image file as a prepared base, and ensure and seed fetch or reuse it", async () => {
 		const ws = newWorkspace("atomic-cli-base-");
 		const env = { ...ws.env };
@@ -1399,7 +1461,7 @@ describe("atomic snapshots base and init", () => {
 			exactly(`created base \\S+ \\(${escapeRegExp(base.base.imageFormat)}, ${SIZE} stored, cached at .+\\)`),
 		);
 
-		const hit = await cli(ws, ["base", "ensure", base.base.baseId, "--storage", ws.storageUrl], { env });
+		const hit = await cli(ws, ["host", "ensure", base.base.baseId, "--storage", ws.storageUrl], { env });
 		assert.deepEqual(hit, {
 			code: 0,
 			out: [`ensured base ${base.base.baseId} (cache hit) at ${base.localBasePath}`],
@@ -1410,7 +1472,7 @@ describe("atomic snapshots base and init", () => {
 		const freshEnv = { ...env, ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: freshCache };
 		const downloaded = await cli(
 			ws,
-			["base", "ensure", base.base.baseId, "--json", "--verify-base", "--snapshots-storage", ws.storageUrl],
+			["host", "ensure", base.base.baseId, "--json", "--verify-base", "--snapshots-storage", ws.storageUrl],
 			{
 				env: freshEnv,
 			},
@@ -1421,7 +1483,7 @@ describe("atomic snapshots base and init", () => {
 		assert.equal(ensured.base.baseId, base.base.baseId);
 		assert.ok(ensured.localBasePath.startsWith(freshCache), ensured.localBasePath);
 
-		const seededById = await cli(ws, ["base", "seed", base.base.baseId, "--storage", ws.storageUrl], {
+		const seededById = await cli(ws, ["host", "seed", base.base.baseId, "--storage", ws.storageUrl], {
 			env: freshEnv,
 		});
 		assert.deepEqual(seededById, {
@@ -1432,25 +1494,25 @@ describe("atomic snapshots base and init", () => {
 		const seedSource = join(ws.root, "seed.img");
 		writeSparseImage(seedSource);
 		writeImageBlock(seedSource, 4096 * 3, 0x78);
-		const seededFile = await cli(ws, ["base", "seed", seedSource, "--storage", ws.storageUrl], { env });
+		const seededFile = await cli(ws, ["host", "seed", seedSource, "--storage", ws.storageUrl], { env });
 		assert.equal(seededFile.code, 0, seededFile.err.join("\n"));
 		assert.match(seededFile.out[0]!, exactly("seeded base \\S+ at .+"));
 		const jsonSource = join(ws.root, "seed-json.img");
 		writeSparseImage(jsonSource);
 		writeImageBlock(jsonSource, 4096 * 4, 0x79);
-		const seededFileJson = await cli(ws, ["base", "seed", jsonSource, "--json", "--storage", ws.storageUrl], { env });
+		const seededFileJson = await cli(ws, ["host", "seed", jsonSource, "--json", "--storage", ws.storageUrl], { env });
 		assert.equal(seededFileJson.code, 0, seededFileJson.out.join("\n"));
 		assert.ok(existsSync(json<{ localBasePath: string }>(seededFileJson).localBasePath));
 
-		const missing = await cli(ws, ["base", "ensure", "no-such-base", "--storage", ws.storageUrl], { env });
+		const missing = await cli(ws, ["host", "ensure", "no-such-base", "--storage", ws.storageUrl], { env });
 		assert.equal(missing.code, 1);
 		assert.deepEqual(missing.out, []);
 		assert.equal(missing.err.length, 1);
 	});
 
 	test("init clones a prepared base into the worktree on the chain it is given", async () => {
-		const ws = newWorkspace("atomic-cli-init-");
-		const helper = await startMountHelper(ws.root);
+		const ws = newWorkspace("atomic-cli-init-", { forMountHelper: true });
+		const helper = await startMountHelper(ws);
 		const env = { ...ws.env, ATOMIC_SNAPSHOTS_MOUNT_HELPER: helper.path };
 		const source = join(ws.root, "source.img");
 		writeSparseImage(source);
@@ -1467,8 +1529,8 @@ describe("atomic snapshots base and init", () => {
 		});
 		assert.ok(helper.ops.includes("attach"));
 
-		const cwdB = join(ws.root, "wt-b");
-		const imagePath = join(ws.imageDir, "custom.img");
+		const cwdB = ws.worktree("wt-b");
+		const imagePath = join(ws.helperImageDir, "custom.img");
 		const asJson = await cli(
 			ws,
 			[
@@ -1496,10 +1558,10 @@ describe("atomic snapshots base and init", () => {
 
 describe("atomic snapshots collect", () => {
 	test("previews and then deletes storage objects that no snapshot references", async () => {
-		const ws = newWorkspace("atomic-cli-collect-");
+		const ws = newWorkspace("atomic-cli-collect-", { forMountHelper: true });
 		const env = { ...ws.env };
-		const helper = await startMountHelper(ws.root);
-		const a = await initWorktree(ws, ws.cwd, "c1");
+		const helper = await startMountHelper(ws);
+		const a = await initWorktree(ws, ws.cwd, "c1", helper);
 		writeImageBlock(a.imagePath, 4096 * 2, 0x51);
 		const saved = await cli(ws, ["save", "--json"], {
 			env: {
@@ -1601,8 +1663,8 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		for (const args of [
 			["list", "--storage", cloud, "--chain", "c1", "--credential-file", missing],
 			["base", "create", "--source-image", source, "--storage", cloud, "--credential-file", missing],
-			["base", "ensure", UNKNOWN_BASE, "--storage", cloud, "--credential-file", missing],
-			["base", "seed", UNKNOWN_BASE, "--storage", cloud, "--credential-file", missing],
+			["host", "ensure", UNKNOWN_BASE, "--storage", cloud, "--credential-file", missing],
+			["host", "seed", UNKNOWN_BASE, "--storage", cloud, "--credential-file", missing],
 			["rollback", "--chain", "c1", "--generation", "1", "--storage", cloud, "--credential-file", missing],
 			["init", "--base", UNKNOWN_BASE, "--storage", cloud, "--credential-file", missing],
 			[...fork, "--storage", cloud, "--credential-file", missing],
@@ -1639,9 +1701,9 @@ describe("atomic snapshots flags reach the operation they name", () => {
 			const errCases: string[][] = [
 				["list", "--storage", cloud, "--chain", "c1", flag, missing],
 				["base", "create", "--source-image", source, "--storage", cloud, flag, missing],
-				["base", "ensure", UNKNOWN_BASE, "--storage", cloud, flag, missing],
-				["base", "seed", UNKNOWN_BASE, "--storage", cloud, flag, missing],
-				["base", "seed", source, "--storage", cloud, flag, missing],
+				["host", "ensure", UNKNOWN_BASE, "--storage", cloud, flag, missing],
+				["host", "seed", UNKNOWN_BASE, "--storage", cloud, flag, missing],
+				["host", "seed", source, "--storage", cloud, flag, missing],
 				["rollback", "--chain", "c1", "--generation", "1", "--storage", cloud, flag, missing],
 				["init", "--base", UNKNOWN_BASE, "--storage", cloud, flag, missing],
 				["save", "--image", image, "--storage", cloud, "--chain", "c1", flag, missing],
@@ -1760,16 +1822,18 @@ describe("atomic snapshots flags reach the operation they name", () => {
 	});
 
 	test("save passes its engine, chain, base and mount helper flags", async () => {
-		const ws = newWorkspace("atomic-cli-save-flags-");
-		const flagged = await startMountHelper(ws.root, "flagged");
-		const ambient = await startMountHelper(ws.root, "ambient");
+		const ws = newWorkspace("atomic-cli-save-flags-", { forMountHelper: true });
+		const flagged = await startMountHelper(ws, "flagged");
+		const ambient = await startMountHelper(ws, "ambient");
 		const env = {
 			...ws.env,
 			ATOMIC_SNAPSHOTS: "1",
 			ATOMIC_SNAPSHOTS_STORAGE: ws.storageUrl,
 			ATOMIC_SNAPSHOTS_MOUNT_HELPER: ambient.path,
 		};
-		const a = await initWorktree(ws, ws.cwd, "c1");
+		const a = await initWorktree(ws, ws.cwd, "c1", ambient);
+		// Setting the worktree up attached it through the ambient helper; nothing after that may reach it.
+		const ambientSetUp = ambient.ops.length;
 
 		for (const flag of ["--engine", "--snapshots-engine"]) {
 			const bogus = await cli(ws, ["save", flag, "bogus"], { env });
@@ -1796,7 +1860,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 			flagged.ops.filter((op) => op === "checkpoint"),
 			["checkpoint", "checkpoint"],
 		);
-		assert.deepEqual(ambient.ops, []);
+		assert.deepEqual(ambient.ops.slice(ambientSetUp), []);
 
 		writeImageBlock(a.imagePath, 4096 * 6, 0x65);
 		const plainEngine = await cli(ws, ["save", "--engine", "content", "--mount-helper", flagged.path], { env });
@@ -1836,9 +1900,9 @@ describe("atomic snapshots flags reach the operation they name", () => {
 	});
 
 	test("restore, rollback and fork pass their location, image, expectation, storage and helper flags", async () => {
-		const ws = newWorkspace("atomic-cli-wake-flags-");
-		const flagged = await startMountHelper(ws.root, "flagged");
-		const ambient = await startMountHelper(ws.root, "ambient");
+		const ws = newWorkspace("atomic-cli-wake-flags-", { forMountHelper: true });
+		const flagged = await startMountHelper(ws, "flagged");
+		const ambient = await startMountHelper(ws, "ambient");
 		const saveEnv = {
 			...ws.env,
 			ATOMIC_SNAPSHOTS: "1",
@@ -1846,7 +1910,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 			ATOMIC_SNAPSHOTS_MOUNT_HELPER: ambient.path,
 		};
 		const env = { ...ws.env, ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_MOUNT_HELPER: ambient.path };
-		const a = await initWorktree(ws, ws.cwd, "c1");
+		const a = await initWorktree(ws, ws.cwd, "c1", ambient);
 		const ids: string[] = [];
 		for (let generation = 1; generation <= 11; generation++) {
 			writeImageBlock(a.imagePath, 4096 * generation, generation);
@@ -1854,14 +1918,14 @@ describe("atomic snapshots flags reach the operation they name", () => {
 			assert.equal(saved.code, 0, saved.out.join("\n"));
 			ids.push(json<{ snapshotId: string }>(saved).snapshotId);
 		}
-		ambient.ops.length = 0;
-		ambient.requests.length = 0;
+		ambient.clear();
 
-		const intoB = join(ws.root, "wt-b");
-		const imageB = join(ws.imageDir, "b.img");
+		const intoB = ws.worktree("wt-b");
+		const imageB = join(ws.helperImageDir, "b.img");
 		const restored = await cli(
 			ws,
 			[
+				"host",
 				"restore",
 				"--json",
 				"--snapshots-chain",
@@ -1884,15 +1948,22 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		assert.equal(json(restored).status, "restored");
 		assert.equal(json(restored).imagePath, imageB);
 		const attachB = flagged.requests.find((request) => request.op === "attach");
-		assert.equal(attachB?.mountPoint, intoB);
-		assert.deepEqual(attachB?.expect, { digest: "d1" });
+		assert.deepEqual(attachB, {
+			op: "attach",
+			imageId: "b",
+			slot: "wt-b",
+			generation: 11,
+			record: { digest: "d1" },
+			chain: "c1",
+		});
 		assert.deepEqual(ambient.ops, []);
 
-		const intoC = join(ws.root, "wt-c");
+		const intoC = ws.worktree("wt-c");
 		const older = await cli(
 			ws,
 			[
-				"rollback",
+				"host",
+				"restore",
 				"--chain",
 				"c1",
 				"--generation",
@@ -1900,7 +1971,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 				"--into",
 				intoC,
 				"--expect",
-				"plain-text",
+				'{"digest":"d10"}',
 				"--snapshots-mount-helper",
 				flagged.path,
 				"--snapshots-storage",
@@ -1909,11 +1980,16 @@ describe("atomic snapshots flags reach the operation they name", () => {
 			{ env },
 		);
 		assert.equal(older.code, 0, older.err.join("\n"));
-		assert.match(older.out[0]!, exactly(`rolled back chain c1 -> generation 12 \\(\\S+ in ${MS}\\)`));
-		assert.equal(flagged.requests.filter((request) => request.op === "attach").at(-1)?.expect, "plain-text");
+		assert.match(
+			older.out[0]!,
+			exactly(
+				`Restored \\S+ \\(chain \\S+, generation 12, skipping the unacknowledged head generation 11, base ${a.baseId}\\) in ${MS}: Atomic (made a quick copy of the base image|copied the whole base image \\(this file system has no quick copy\\)) and applied ${SIZE} of changes\\.`,
+			),
+		);
+		assert.deepEqual(flagged.requests.filter((request) => request.op === "attach").at(-1)?.record, { digest: "d10" });
 		assert.deepEqual(ambient.ops, []);
 
-		const intoD = join(ws.root, "wt-d");
+		const intoD = ws.worktree("wt-d");
 		const bySnapshot = await cli(
 			ws,
 			[
@@ -1953,13 +2029,21 @@ describe("atomic snapshots flags reach the operation they name", () => {
 			],
 			{ env },
 		);
-		assert.deepEqual(atHead, { code: 1, out: [], err: ["Rollback status: current"] });
+		// Nothing records the files in a helper's slot, so a rollback into one Atomic set up refuses and names --force.
+		assert.deepEqual(atHead, {
+			code: 1,
+			out: [],
+			err: [
+				`Error (chain-conflict): "${intoD}" holds a worktree of chain "c1" that Atomic set up, and Atomic can't tell whether it has unsaved changes: it keeps no record of the files in a mount helper's slot, and the helper may keep them in a copy of the image. Nothing was restored. To keep any changes, save the worktree first; to discard them and restore generation 13, run \`atomic snapshots rollback --snapshots-chain c1 --generation 13 --into ${intoD} --mount-helper ${flagged.path} --snapshots-storage ${ws.storageUrl} --force\`.`,
+			],
+		});
 
-		const imageE = join(ws.imageDir, "e.img");
-		const intoE = join(ws.root, "wt-e");
+		const imageE = join(ws.helperImageDir, "e.img");
+		const intoE = ws.worktree("wt-e");
 		const rolled = await cli(
 			ws,
 			[
+				"host",
 				"rollback",
 				"--json",
 				"--chain",
@@ -1984,12 +2068,13 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		assert.equal(json(rolled).imagePath, imageE);
 		assert.equal(json(rolled).generation, 14);
 		const attachE = flagged.requests.filter((request) => request.op === "attach").at(-1);
-		assert.equal(attachE?.mountPoint, intoE);
-		assert.deepEqual(attachE?.expect, ["x"]);
+		assert.equal(attachE?.slot, "wt-e");
+		assert.equal(attachE?.generation, 10);
+		assert.deepEqual(attachE?.record, ["x"]);
 		assert.deepEqual(ambient.ops, []);
 
-		const intoF = join(ws.root, "wt-f");
-		const imageF = join(ws.imageDir, "f.img");
+		const intoF = ws.worktree("wt-f");
+		const imageF = join(ws.helperImageDir, "f.img");
 		const forked = await cli(
 			ws,
 			[
@@ -2025,10 +2110,10 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		assert.equal(forkReport.forkedFrom.snapshotId, ids[1]);
 		assert.equal(forkReport.forkedFrom.generation, 2);
 		assert.ok(existsSync(imageF), "the fork is materialized at the requested image path");
-		assert.ok(flagged.requests.some((request) => request.op === "attach" && request.mountPoint === intoF));
+		assert.ok(flagged.requests.some((request) => request.op === "attach" && request.slot === "wt-f"));
 		assert.deepEqual(ambient.ops, []);
 
-		const intoF2 = join(ws.root, "wt-f2");
+		const intoF2 = ws.worktree("wt-f2");
 		const forkedByGeneration = await cli(
 			ws,
 			[
@@ -2081,7 +2166,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 			ws,
 			["restore", "--from-chain", "never-saved", "--new-chain", "--storage", ws.storageUrl],
 			{
-				cwd: join(ws.root, "wt-h"),
+				cwd: ws.worktree("wt-h"),
 				env,
 			},
 		);
@@ -2094,7 +2179,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 			ws,
 			["restore", "--json", "--from-chain", "never-saved", "--new-chain", "--storage", ws.storageUrl],
 			{
-				cwd: join(ws.root, "wt-h"),
+				cwd: ws.worktree("wt-h"),
 				env,
 			},
 		);
@@ -2105,8 +2190,8 @@ describe("atomic snapshots flags reach the operation they name", () => {
 			'Source chain "never-saved" has no snapshots to fork.',
 		);
 
-		const intoG = join(ws.root, "wt-g");
-		const imageG = join(ws.imageDir, "g.img");
+		const intoG = ws.worktree("wt-g");
+		const imageG = join(ws.helperImageDir, "g.img");
 		const forkedByRestore = await cli(
 			ws,
 			[
@@ -2123,8 +2208,6 @@ describe("atomic snapshots flags reach the operation they name", () => {
 				intoG,
 				"--image",
 				imageG,
-				"--expect",
-				'{"digest":"g"}',
 				"--snapshots-mount-helper",
 				flagged.path,
 				"--verify-base",
@@ -2136,7 +2219,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		assert.equal(forkedByRestore.code, 0, forkedByRestore.out.join("\n"));
 		assert.equal(json(forkedByRestore).chain, "c3");
 		assert.ok(existsSync(imageG));
-		assert.deepEqual(flagged.requests.filter((request) => request.op === "attach").at(-1)?.expect, { digest: "g" });
+		assert.equal(flagged.requests.filter((request) => request.op === "attach").at(-1)?.imageId, "g");
 
 		const newChain = await cli(ws, ["fork", "--new-chain", "--chain", "c4", "--storage", ws.storageUrl], {
 			env: saveEnv,
@@ -2181,7 +2264,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		const base = json<{ base: { baseId: string; repoUrl?: string } }>(created).base;
 		assert.equal(base.repoUrl, "https://example.com/acme/app.git");
 
-		const downloaded = await cli(ws, ["base", "ensure", base.baseId, "--storage", ws.storageUrl], {
+		const downloaded = await cli(ws, ["host", "ensure", base.baseId, "--storage", ws.storageUrl], {
 			env: { ...env, ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: join(ws.root, "fresh") },
 		});
 		assert.equal(downloaded.code, 0, downloaded.err.join("\n"));
@@ -2190,42 +2273,57 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		const notABaseId = join(ws.root, "not-a-base-id.img");
 		writeSparseImage(notABaseId);
 		writeImageBlock(notABaseId, 4096 * 7, 0x7a);
-		const filePath = await cli(ws, ["base", "ensure", notABaseId, "--storage", ws.storageUrl], { env });
+		const filePath = await cli(ws, ["host", "ensure", notABaseId, "--storage", ws.storageUrl], { env });
 		assert.equal(filePath.code, 1);
 		assert.deepEqual(filePath.out, []);
 	});
 
 	test("head says plainly when nothing is saved yet, whether files changed since init, and when a worktree is behind", async () => {
-		const ws = newWorkspace("atomic-cli-state-");
-		const helper = await startMountHelper(ws.root);
+		const plain = newWorkspace("atomic-cli-state-plain-");
+		const plainEnv = { ...plain.env, ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_STORAGE: plain.storageUrl };
+		const p = await initWorktree(plain, plain.cwd, "c1");
+		assert.deepEqual(await cli(plain, ["head"], { env: plainEnv }), {
+			code: 0,
+			out: [
+				`head: nothing saved yet (chain c1), and nothing to save: this worktree still holds base ${p.baseId} as \`atomic snapshots init\` set it up.`,
+			],
+			err: [],
+		});
+		// An edit, as a mounted worktree takes it: a file changes in the folder and its blocks in the image. The in-process
+		// controller doesn't back the folder with the image, so the test makes both changes.
+		writeFileSync(join(plain.cwd, "edited.txt"), "edited\n");
+		writeImageBlock(p.imagePath, 4096 * 2, 0x71);
+		assert.deepEqual(await cli(plain, ["head"], { env: plainEnv }), {
+			code: 1,
+			out: [
+				`head: unsaved (chain c1, nothing saved yet): files changed since \`atomic snapshots init\` set this worktree up from base ${p.baseId}. Run \`atomic snapshots save\` to save them as generation 1.`,
+			],
+			err: [],
+		});
+
+		// Under a mount helper nothing records the slot's files, so head never claims the worktree is saved.
+		const ws = newWorkspace("atomic-cli-state-", { forMountHelper: true });
+		const helper = await startMountHelper(ws);
 		const env = {
 			...ws.env,
 			ATOMIC_SNAPSHOTS: "1",
 			ATOMIC_SNAPSHOTS_STORAGE: ws.storageUrl,
 			ATOMIC_SNAPSHOTS_MOUNT_HELPER: helper.path,
 		};
-		const a = await initWorktree(ws, ws.cwd, "c1");
-		assert.deepEqual(await cli(ws, ["head"], { env }), {
-			code: 0,
-			out: [
-				`head: nothing saved yet (chain c1), and nothing to save: this worktree still holds base ${a.baseId} as \`atomic snapshots init\` set it up.`,
-			],
-			err: [],
-		});
-
-		// An edit, as a mounted worktree takes it: a file changes in the folder and its blocks in the image. The in-process
-		// controller doesn't back the folder with the image, so the test makes both changes.
-		writeFileSync(join(ws.cwd, "edited.txt"), "edited\n");
-		writeImageBlock(a.imagePath, 4096 * 2, 0x71);
-		assert.deepEqual(await cli(ws, ["head"], { env }), {
+		const a = await initWorktree(ws, ws.cwd, "c1", helper);
+		const unknown = (stored: string) => ({
 			code: 1,
 			out: [
-				`head: unsaved (chain c1, nothing saved yet): files changed since \`atomic snapshots init\` set this worktree up from base ${a.baseId}. Run \`atomic snapshots save\` to save them as generation 1.`,
+				`head: unknown (chain c1, ${stored}): Atomic keeps no record of the files in a mount helper's slot, so it can't tell whether this worktree changed. Save it to be sure.`,
 			],
 			err: [],
 		});
+		assert.deepEqual(await cli(ws, ["head"], { env }), unknown("nothing saved yet"));
+
+		writeImageBlock(a.imagePath, 4096 * 2, 0x71);
 		assert.equal((await cli(ws, ["save"], { env })).code, 0);
-		const cwdB = join(ws.root, "wt-b");
+		assert.deepEqual(await cli(ws, ["head"], { env }), unknown("store head gen 1"));
+		const cwdB = ws.worktree("wt-b");
 		const restored = await cli(ws, ["restore", "--json", "--chain", "c1"], { cwd: cwdB, env });
 		writeImageBlock(json<{ imagePath: string }>(restored).imagePath, 4096 * 5, 0x72);
 		assert.equal((await cli(ws, ["save"], { cwd: cwdB, env })).code, 0);
@@ -2321,5 +2419,38 @@ describe("atomic snapshots output defaults and storage housekeeping", () => {
 		const asJson = await cli(ws, ["collect", "--json", "--storage", ws.storageUrl], { env: {} });
 		assert.equal(asJson.code, 0);
 		assert.equal(json(asJson).status, "skipped");
+	});
+});
+
+describe("a host save stopped by SIGTERM", () => {
+	test("releases the mount helper's checkpoint, reports aborted, and exits 143", async () => {
+		const ws = newWorkspace("atomic-cli-stop-", { forMountHelper: true });
+		const helper = await startMountHelper(ws);
+		const a = await initWorktree(ws, ws.cwd, "c1", helper);
+		writeImageBlock(a.imagePath, 4096 * 3, 3);
+		const signals = new EventEmitter();
+		const lines: string[] = [];
+		const code = await runSnapshotsCommand(
+			["host", "save", "--json-events", "--mount-helper", helper.path, "--storage", ws.storageUrl],
+			{
+				cwd: ws.cwd,
+				agentDir: ws.agentDir,
+				env: { ...ws.env, ATOMIC_SNAPSHOTS: "1" },
+				signals,
+				stdout: (line) => {
+					lines.push(line);
+					if (line.includes("checkpoint-captured")) signals.emit("SIGTERM", "SIGTERM");
+				},
+				stderr: (line) => lines.push(line),
+			},
+		);
+		assert.equal(code, 143, lines.join("\n"));
+		const result = JSON.parse(lines.at(-1)!) as { type: string; saved: boolean; error: { code: string } };
+		assert.deepEqual([result.type, result.saved, result.error.code], ["result", false, "aborted"]);
+		assert.deepEqual(helper.ops, ["attach", "checkpoint", "release"]);
+		assert.deepEqual(
+			readdirSync(ws.root).filter((name) => name.includes(".helper-")),
+			[],
+		);
 	});
 });
