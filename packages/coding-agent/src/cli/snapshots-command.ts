@@ -53,6 +53,8 @@ import {
 	snapshotHeadInternal,
 	snapshotStatusInternal,
 	toSnapshotError,
+	unprotectedFolderNotice,
+	unprotectedWorktreeFolder,
 	writtenWhileDetachedNotice,
 } from "../core/snapshots/index.js";
 import { checkSnapshotMounting, type SnapshotMountCheck } from "../core/snapshots/mount-check.js";
@@ -822,6 +824,12 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 		signals.off("SIGTERM", onStopSignal);
 		signals.off("SIGINT", onStopSignal);
 	}
+}
+
+/** Says once, on standard error, when Windows wouldn't make the worktree folder `folder` refuse new files. */
+function warnUnprotectedFolder(folder: string, errOut: (line: string) => void): void {
+	const reason = unprotectedWorktreeFolder(folder);
+	if (reason !== undefined) errOut(`Warning: ${unprotectedFolderNotice(folder, reason)}`);
 }
 
 async function runSnapshotsSubcommand(
@@ -1800,6 +1808,7 @@ async function runSnapshotsSubcommand(
 			if (stopped !== undefined) return stopped;
 			if (asJson) out(cliJson(res));
 			else out(`initialized worktree on chain ${res.chain} from base ${res.base.baseId} at ${res.mountPoint}`);
+			warnUnprotectedFolder(res.mountPoint, errOut);
 			return 0;
 		} catch (error) {
 			return reportFailure(error, asJson);
@@ -1992,6 +2001,11 @@ async function runSnapshotsSubcommand(
 			}
 			if (report.lowDiskSpace) errOut(`Warning: ${lowDiskSpaceNotice(report.lowDiskSpace)}`);
 			if (report.writtenWhileDetached) errOut(`Warning: ${writtenWhileDetachedNotice(report.writtenWhileDetached)}`);
+			if (report.unprotectedFolder) {
+				errOut(
+					`Warning: ${unprotectedFolderNotice(report.unprotectedFolder.folder, report.unprotectedFolder.reason)}`,
+				);
+			}
 			return 0;
 		}
 		errOut(`Error (${report.error.code}): ${cliText(report.error.message)}`);
@@ -2657,6 +2671,7 @@ async function runSnapshotsSubcommand(
 				asJson,
 			);
 		}
+		warnUnprotectedFolder(resolve(intoDir ?? context.cwd), errOut);
 		if (asJson) {
 			out(cliJson(report));
 			return report.status === "conversation-only" ? 1 : 0;

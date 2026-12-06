@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
 	chmodSync,
 	existsSync,
@@ -15,13 +15,17 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
-import { readWindowsAttachment } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
+import {
+	readWindowsAttachment,
+	windowsRefuseNewEntriesScript,
+} from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
 import {
 	createDefaultMountController,
 	isSnapshotError,
 	isUnnamedHolderRefusal,
 	quoteShellWord,
 	runCommandAsync,
+	unprotectedWorktreeFolder,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 
 /** The AppArmor label this process seems to run under while a test sets it; otherwise the machine's own. */
@@ -100,6 +104,7 @@ const TOOLS = [
 	"fsfreeze",
 	"mkfs.xfs",
 	"powershell.exe",
+	"icacls.exe",
 	"hdiutil",
 	"lsof",
 	"fuser",
@@ -529,9 +534,113 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 		assert.ok(lastScript().includes(`$mp = '${mountPoint.replace(/'/gu, "''")}\\'`));
 
 		await controller.unmount({ imagePath, mountPoint, format: "vhdx-ntfs" });
-		const unmountScript = lastScript();
+		// After the detach the folder's refusal of new entries is set again (see below): the detach is the call before.
+		const unmountScript = calls()
+			.filter((call) => call[0] === "powershell.exe" && call[6]!.includes("Dismount-DiskImage"))
+			.at(-1)![6]!;
 		assert.ok(unmountScript.includes(`$mp = '${mountPoint.replace(/'/gu, "''")}\\'`), unmountScript);
 		assert.ok(unmountScript.includes("Dismount-DiskImage -ImagePath $img"), unmountScript);
+	});
+
+	test("a worktree's own folder refuses new files and folders for everyone from before its image is mounted there", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("win32");
+		const imagePath = join(dir, "image.vhdx");
+		const mountPoint = join(dir, "wt");
+		/** Each PowerShell call, as "deny" (the script that refuses new entries, then reads the folder's rules back) or "other". */
+		const scripts = () =>
+			calls()
+				.filter((call) => call[0] === "powershell.exe")
+				.map((call) =>
+					call[6]!.includes("icacls.exe") && call[6]!.includes("'*S-1-1-0:(OI)(CI)(WD,AD)'") ? "deny" : "other",
+				);
+		respond("powershell.exe", { stdout: "DENIED\n" });
+
+		await controller.mount({ imagePath, mountPoint, format: "vhdx-ntfs" });
+		assert.deepEqual(scripts(), ["deny", "other"], "refused before the image is mounted, and kept");
+		const denyScript = calls().find((call) => call[6]?.includes("icacls.exe"))![6]!;
+		assert.ok(denyScript.includes("& icacls.exe $mp /save $saved /L"), "the folder's own rules are read back");
+
+		// A folder an earlier version mounted at gets it on the folder itself before the worktree's volume leaves it.
+		clearCalls();
+		await controller.unmount({ imagePath, mountPoint, format: "vhdx-ntfs" });
+		assert.deepEqual(scripts(), ["deny", "other"]);
+		const beforeDetach = calls().find((call) => call[6]?.includes("icacls.exe"))![6]!;
+		assert.ok(beforeDetach.includes(`$img = '${imagePath}'`), "only with the worktree's own image mounted there");
+
+		// When that doesn't take while the volume is mounted, the folder gets it once the volume has left.
+		respond("powershell.exe", { stdout: "NOT_DENIED\ta volume Atomic didn't mount there is mounted at it\n" });
+		clearCalls();
+		await controller.unmount({ imagePath, mountPoint, format: "vhdx-ntfs" });
+		assert.deepEqual(scripts(), ["deny", "other", "deny"]);
+		assert.equal(
+			unprotectedWorktreeFolder(mountPoint),
+			"a volume Atomic didn't mount there is mounted at it",
+			"neither took: said once",
+		);
+		respond("powershell.exe", { stdout: "DENIED\n" });
+
+		clearCalls();
+		await controller.prepareMountPoint!(mountPoint);
+		assert.deepEqual(scripts(), ["deny"]);
+		assert.equal(
+			calls().some((call) => call.some((arg) => arg.includes("/remove:d"))),
+			false,
+			"never lifted",
+		);
+		assert.equal(unprotectedWorktreeFolder(mountPoint), undefined);
+	});
+
+	test("a folder Windows won't make refuse new files is still mounted, and says why once", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("win32");
+		const imagePath = join(dir, "image.vhdx");
+		const mountPoint = join(dir, "wt");
+		respond("powershell.exe", { stdout: "NOT_DENIED\ticacls exited 5: Access is denied.\n" });
+
+		await controller.mount({ imagePath, mountPoint, format: "vhdx-ntfs" });
+		assert.equal(
+			calls().filter((call) => call[0] === "powershell.exe").length,
+			2,
+			"the mount went ahead after the refusal couldn't be set",
+		);
+		assert.equal(unprotectedWorktreeFolder(mountPoint), "icacls exited 5: Access is denied.");
+		assert.equal(unprotectedWorktreeFolder(mountPoint), undefined, "said once");
+		await controller.unmount({ imagePath, mountPoint, format: "vhdx-ntfs" });
+		assert.equal(unprotectedWorktreeFolder(mountPoint), undefined, "and not again for the same folder");
+	});
+
+	test("a detach the folder didn't refuse new files through is reported, even when the refusal takes afterwards", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("win32");
+		const mountPoint = join(dir, "wt");
+		// The refusal before the detach fails; the detach and the refusal after it work.
+		respond("powershell.exe", { stdout: "DENIED\n", stderr: "icacls: Access is denied." });
+		writeFileSync(join(fakeBin, "powershell.exe.codeseq"), "1\n0\n0\n");
+		await controller.unmount({ imagePath: join(dir, "image.vhdx"), mountPoint, format: "vhdx-ntfs" });
+		assert.equal(calls().filter((call) => call[0] === "powershell.exe").length, 3);
+		assert.equal(
+			unprotectedWorktreeFolder(mountPoint),
+			"icacls: Access is denied.",
+			"the detach itself ran with the folder taking new files",
+		);
+	});
+
+	test("a detach Windows refused stops there, with the folder's own refusal set first", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("win32");
+		respond("powershell.exe", { code: 1, stderr: "boom" });
+		await assert.rejects(
+			controller.unmount({ imagePath: join(dir, "image.vhdx"), mountPoint: join(dir, "wt"), format: "vhdx-ntfs" }),
+		);
+		const scripts = calls()
+			.filter((call) => call[0] === "powershell.exe")
+			.map((call) => (call[6]!.includes("icacls.exe") ? "deny" : "other"));
+		assert.deepEqual(scripts, ["deny", "other"]);
 	});
 
 	test("asks PowerShell whether a folder is mounted, and says it can't tell when PowerShell fails", async () => {
@@ -761,6 +870,366 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 				true,
 			),
 		);
+	});
+});
+
+/** A PowerShell to run scripts with: Windows PowerShell on Windows, else `pwsh` where it is installed. */
+const scriptShell = (() => {
+	for (const candidate of process.platform === "win32" ? ["powershell.exe", "pwsh"] : ["pwsh"]) {
+		if (spawnSync(candidate, ["-NoProfile", "-Command", "exit 0"], { stdio: "ignore" }).status === 0)
+			return candidate;
+	}
+	return undefined;
+})();
+
+describe.skipIf(scriptShell === undefined)("the script that makes a worktree folder refuse new files", () => {
+	/**
+	 * Runs the script with stand-ins for what it asks Windows: the folder (`kinds`, one per look: "folder", "link", or
+	 * "mounted" for a folder a volume is mounted at), its rules as icacls saves them (`rules`, in SDDL), and icacls itself.
+	 * Returns the script's answer and the icacls calls.
+	 */
+	const run = (options: {
+		readonly kinds: readonly string[];
+		readonly rules: string;
+		readonly image?: string;
+		readonly mountedDisk?: string;
+		readonly denyExitCode?: number;
+		/** A file that holds the folder's rules across runs: `/deny` adds the deny to it, `/save` reads it. */
+		readonly rulesFile?: string;
+		/**
+		 * The partitions Windows lists while a volume is mounted at the folder: each one's disk and access paths (`null` for
+		 * none, as for a disk's reserved partition).
+		 */
+		readonly partitions?: readonly { readonly disk: number; readonly paths: readonly string[] | null }[];
+		/** The volume mountvol reads from the folder while one is mounted there, or `null` for none. */
+		readonly volume?: string | null;
+	}) => {
+		const dir = makeTempDir();
+		const folder = "C:\\work\\repo";
+		const callsLog = join(dir, "icacls.log");
+		const standIns = [
+			`$global:looks = @(${options.kinds.map((kind) => `'${kind}'`).join(", ")})`,
+			"$global:look = 0",
+			"function Get-Item { $kind = $global:looks[[Math]::Min($global:look, $global:looks.Count - 1)]; $global:look++; [pscustomobject]@{ Attributes = $(if ($kind -eq 'folder') { [System.IO.FileAttributes]'Directory' } elseif ($kind -eq 'file') { [System.IO.FileAttributes]'Archive' } else { [System.IO.FileAttributes]'Directory, ReparsePoint' }) } }",
+			`function Get-Partition { $kind = $global:looks[[Math]::Max(0, [Math]::Min($global:look - 1, $global:looks.Count - 1))]; if ($kind -eq 'mounted') { ${(options.partitions ?? [{ disk: 3, paths: [`${folder}\\`, "\\\\?\\Volume{v}\\"] }]).map((partition) => `[pscustomobject]@{ DiskNumber = ${partition.disk}; PartitionNumber = ${partition.paths === null ? 1 : 2}; AccessPaths = ${partition.paths === null ? "$null" : `@(${partition.paths.map((path) => `'${path}'`).join(", ")})`} }`).join("; ")} } }`,
+			`function mountvol.exe { $kind = $global:looks[[Math]::Max(0, [Math]::Min($global:look - 1, $global:looks.Count - 1))]; $volume = '${options.volume === undefined ? "\\\\?\\Volume{v}\\" : (options.volume ?? "")}'; if ($kind -eq 'mounted' -and $volume) { '    ' + $volume } else { Write-Error 'The file or directory is not a reparse point.' } }`,
+			`function Get-Disk { [pscustomobject]@{ Location = '${options.mountedDisk ?? "C:\\images\\wt.vhdx"}' } }`,
+			`function icacls.exe { Add-Content -LiteralPath '${callsLog}' -Value ($args -join ' '); $global:LASTEXITCODE = 0; $rules = $(if ('${options.rulesFile ?? ""}') { Get-Content -Raw -LiteralPath '${options.rulesFile ?? ""}' } else { '${options.rules}' }); if ($args -contains '/deny') { if (${options.denyExitCode ?? 0} -ne 0) { Write-Error 'Access is denied.'; $global:LASTEXITCODE = ${options.denyExitCode ?? 0}; return }; if ('${options.rulesFile ?? ""}') { Set-Content -NoNewline -LiteralPath '${options.rulesFile ?? ""}' -Value ($rules -replace '^D:([A-Z]*)', 'D:$1(D;OICI;0x6;;;WD)') } }; $i = [array]::IndexOf($args, '/save'); if ($i -ge 0) { Set-Content -LiteralPath $args[$i + 1] -Encoding Unicode -Value ("repo` +
+				"`r`n" +
+				`" + $rules) } }`,
+		].join("; ");
+		const res = spawnSync(
+			scriptShell!,
+			["-NoProfile", "-NonInteractive", "-Command", "Invoke-Expression $env:ATOMIC_TEST_SCRIPT"],
+			{
+				encoding: "utf8",
+				env: {
+					...process.env,
+					ATOMIC_TEST_SCRIPT: `${standIns}; ${windowsRefuseNewEntriesScript(folder, options.image)}`,
+				},
+			},
+		);
+		assert.equal(res.status, 0, res.stderr);
+		const icacls = existsSync(callsLog) ? readFileSync(callsLog, "utf8").trim().split(/\r?\n/u) : [];
+		return { answer: res.stdout.trim().split(/\r?\n/u).at(-1), icacls };
+	};
+	const everyoneDenied = "D:AI(D;OICI;0x6;;;WD)(A;OICIID;FA;;;BA)";
+
+	test("a folder whose rules then deny everyone new files and folders answers DENIED", () => {
+		const rulesFile = join(makeTempDir(), "rules.txt");
+		writeFileSync(rulesFile, "D:AI(A;OICIID;FA;;;BA)");
+		const { answer, icacls } = run({ kinds: ["folder"], rules: "", rulesFile });
+		assert.equal(answer, "DENIED");
+		assert.match(icacls[0]!, /^C:\\work\\repo \/save .* \/L$/u, "the folder's own rules are read first");
+		assert.equal(icacls[1], "C:\\work\\repo /deny *S-1-1-0:(OI)(CI)(WD,AD) /L");
+		assert.match(icacls[2]!, /^C:\\work\\repo \/save .* \/L$/u, "and read back from the folder itself");
+	});
+
+	test("a deny that only applies to what is inside the folder doesn't count", () => {
+		assert.match(
+			run({ kinds: ["folder"], rules: "D:AI(D;OICIIO;0x6;;;WD)(A;OICIID;FA;;;BA)" }).answer!,
+			/^NOT_DENIED\t/u,
+		);
+		assert.match(
+			run({ kinds: ["folder"], rules: "D:AI(D;OICI;0x2;;;WD)" }).answer!,
+			/^NOT_DENIED\t/u,
+			"new folders too",
+		);
+		assert.match(
+			run({ kinds: ["folder"], rules: "D:AI(D;OICI;0x6;;;BU)" }).answer!,
+			/^NOT_DENIED\t/u,
+			"for everyone",
+		);
+		assert.equal(run({ kinds: ["folder"], rules: "D:AI(D;OICI;0x6;;;S-1-1-0)" }).answer, "DENIED");
+	});
+
+	test("only a deny set on the folder itself, ahead of anything that lets anyone add entries, counts", () => {
+		const answer = (rules: string) => run({ kinds: ["folder"], rules }).answer!;
+		assert.match(answer("D:AI(D;OICIID;0x6;;;WD)(A;OICIID;FA;;;BA)"), /^NOT_DENIED\t/u, "inherited");
+		assert.match(answer("D:(A;OICI;0x6;;;WD)(D;OICI;0x6;;;WD)"), /^NOT_DENIED\t/u, "everyone allowed first");
+		assert.match(answer("D:(A;OICI;FA;;;BU)(D;OICI;0x6;;;WD)"), /^NOT_DENIED\t/u, "users allowed first");
+		assert.match(answer("D:(A;OICI;0x1301bf;;;AU)(D;OICI;DCLC;;;WD)"), /^NOT_DENIED\t/u, "signed-in users first");
+		assert.equal(answer("D:PAI(D;OICI;0x6;;;WD)(A;OICI;FA;;;BU)(A;OICIID;FA;;;BA)"), "DENIED", "deny first");
+		assert.match(answer("D:(A;OICI;FA;;;BA)(D;OICI;0x6;;;WD)"), /^NOT_DENIED\t/u, "administrators allowed first");
+		assert.match(
+			answer("D:(A;OICI;FA;;;S-1-5-21-1004336348-1177238915-682003330-1001)(D;OICI;0x6;;;WD)"),
+			/^NOT_DENIED\t/u,
+			"a named user allowed first",
+		);
+		assert.match(
+			answer("D:(A;OICI;0x1301bf;;;S-1-5-21-1004336348-1177238915-682003330-1234)(D;OICI;0x6;;;WD)"),
+			/^NOT_DENIED\t/u,
+			"a group of the user's own allowed first",
+		);
+		assert.match(
+			answer("D:(A;;0x40000000;;;S-1-5-21-1004336348-1177238915-682003330-1001)(D;OICI;0x6;;;WD)"),
+			/^NOT_DENIED\t/u,
+			"generic write allowed first",
+		);
+		assert.equal(
+			answer("D:(A;OICIIO;FA;;;S-1-5-21-1004336348-1177238915-682003330-1001)(D;OICI;0x6;;;WD)"),
+			"DENIED",
+			"an allow only for what the folder holds doesn't come into it",
+		);
+		assert.equal(
+			answer("D:(A;OICI;FR;;;S-1-5-21-1004336348-1177238915-682003330-1001)(D;OICI;0x6;;;WD)"),
+			"DENIED",
+			"an allow that adds nothing doesn't either",
+		);
+		assert.equal(
+			answer("O:BAG:SYD:(D;OICI;0x6;;;WD)S:(D;OICI;0x6;;;WD)"),
+			"DENIED",
+			"the owner and audit parts are read past",
+		);
+	});
+
+	test("a refusal already in the folder's own rules isn't added again", () => {
+		const { answer, icacls } = run({ kinds: ["folder"], rules: everyoneDenied, denyExitCode: 1 });
+		assert.equal(answer, "DENIED");
+		assert.equal(icacls.filter((call) => call.includes("/deny")).length, 0);
+	});
+
+	test("mounting and detaching again and again leaves exactly one refusal in the folder's rules", () => {
+		const rulesFile = join(makeTempDir(), "rules.txt");
+		writeFileSync(rulesFile, "D:AI(A;OICIID;FA;;;BA)");
+		for (let cycle = 0; cycle < 3; cycle++) {
+			assert.equal(run({ kinds: ["folder"], rules: "", rulesFile }).answer, "DENIED");
+			assert.equal(run({ kinds: ["mounted"], rules: "", rulesFile, image: "C:\\images\\wt.vhdx" }).answer, "DENIED");
+		}
+		assert.equal(readFileSync(rulesFile, "utf8").match(/\(D;OICI;0x6;;;WD\)/gu)?.length, 1);
+	});
+
+	test("a refusal icacls failed to set doesn't count, and the reason is icacls's own message", () => {
+		const { answer } = run({ kinds: ["folder"], rules: "D:AI(A;OICIID;FA;;;BA)", denyExitCode: 5 });
+		assert.equal(answer, "NOT_DENIED\ticacls exited 5: Access is denied.");
+	});
+
+	test("an Allow rule ahead of the deny is the reason, naming the account it lets write there", () => {
+		const user = "S-1-5-21-1004336348-1177238915-682003330-1001";
+		const { answer } = run({
+			kinds: ["folder"],
+			rules: `D:AI(A;OICI;DCLC;;;${user})(D;OICI;DCLC;;;WD)(A;OICIID;FA;;;BA)`,
+		});
+		assert.equal(
+			answer,
+			`NOT_DENIED\tan Allow rule for ${user} comes before the deny, so that account can still write there`,
+		);
+		// The account icacls saves by its two-letter name: on Windows by the name Windows gives it.
+		const alias = run({
+			kinds: ["mounted"],
+			rules: "D:AI(A;OICI;DCLC;;;LA)(D;OICI;DCLC;;;WD)",
+			image: "C:\\images\\wt.vhdx",
+		});
+		const named =
+			/^NOT_DENIED\tan Allow rule for (.+) comes before the deny, so that account can still write there$/u.exec(
+				alias.answer!,
+			)?.[1];
+		if (process.platform === "win32") assert.match(named!, /\\/u, alias.answer);
+		else assert.equal(named, "LA");
+	});
+
+	test("icacls answering yes while the folder's rules still don't show the deny is its own reason", () => {
+		const { answer } = run({ kinds: ["folder"], rules: "D:AI(D;OICIIO;0x6;;;WD)" });
+		assert.equal(answer, "NOT_DENIED\ticacls exited 0, but the folder's own rules don't show the deny");
+	});
+
+	test("a link at the folder is left alone, before icacls touches anything", () => {
+		const { answer, icacls } = run({ kinds: ["link"], rules: everyoneDenied });
+		assert.equal(answer, "NOT_DENIED\tit is a link, so Atomic left it alone");
+		assert.deepEqual(icacls, []);
+	});
+
+	test("a file where the worktree's folder should be is left alone, before icacls touches anything", () => {
+		const { answer, icacls } = run({ kinds: ["file"], rules: everyoneDenied });
+		assert.equal(answer, "NOT_DENIED\tit is a file, not a folder, so Atomic left it alone");
+		assert.deepEqual(icacls, []);
+	});
+
+	test("a folder that turns into a link while its rules are set doesn't count", () => {
+		const { answer } = run({ kinds: ["folder", "link"], rules: "D:AI(A;OICIID;FA;;;BA)" });
+		assert.match(answer!, /^NOT_DENIED\tit turned into a link/u);
+	});
+
+	test("a folder the worktree's own image is mounted at gets the refusal on the folder itself", () => {
+		const { answer, icacls } = run({ kinds: ["mounted"], rules: everyoneDenied, image: "C:\\images\\wt.vhdx" });
+		assert.equal(answer, "DENIED");
+		assert.ok(icacls[0]!.endsWith("/L"), "set on the folder, not through it");
+	});
+
+	test("a folder the worktree's own image is mounted at is told by the volume there, whatever the spelling", () => {
+		const volume = "\\\\?\\Volume{v}\\";
+		const own = (paths: readonly string[], mountedDisk?: string) =>
+			run({
+				kinds: ["mounted"],
+				rules: everyoneDenied,
+				image: "C:\\images\\wt.vhdx",
+				partitions: [{ disk: 3, paths: [...paths, volume] }],
+				mountedDisk,
+			}).answer;
+		assert.equal(own(["c:/WORK/Repo"]), "DENIED", "case, slashes, no trailing \\");
+		assert.equal(own(["\\\\?\\C:\\work\\repo\\"]), "DENIED", "a \\\\?\\ prefix");
+		assert.equal(own(["C:\\work\\repo\\"], "c:/IMAGES/WT.vhdx"), "DENIED", "the image's path spelled another way");
+	});
+
+	test("a partition Windows lists without access paths, as a disk's reserved one, doesn't end the search", () => {
+		// Each GPT disk, the worktree's own image too, lists its reserved partition first, with no access paths at all.
+		const { answer } = run({
+			kinds: ["mounted"],
+			rules: everyoneDenied,
+			image: "C:\\images\\wt.vhdx",
+			partitions: [
+				{ disk: 4, paths: null },
+				{ disk: 4, paths: ["C:\\work\\repo\\", "\\\\?\\Volume{v}\\"] },
+			],
+		});
+		assert.equal(answer, "DENIED");
+	});
+
+	test("a folder Windows still lists for a partition, but that shows no volume now, is a link", () => {
+		const { answer, icacls } = run({
+			kinds: ["mounted"],
+			rules: everyoneDenied,
+			image: "C:\\images\\wt.vhdx",
+			partitions: [{ disk: 3, paths: ["C:\\work\\repo\\", "\\\\?\\Volume{v}\\"] }],
+			volume: null,
+		});
+		assert.equal(answer, "NOT_DENIED\tit is a link, so Atomic left it alone");
+		assert.deepEqual(icacls, []);
+	});
+
+	test("a volume at the folder that Windows doesn't list for that folder is left alone", () => {
+		const contradiction =
+			"NOT_DENIED\tthe volume mounted at it (\\\\?\\Volume{b}\\) isn't one Windows lists for that folder, so Atomic left it alone";
+		const listedElsewhere = run({
+			kinds: ["mounted"],
+			rules: everyoneDenied,
+			image: "C:\\images\\wt.vhdx",
+			partitions: [
+				{ disk: 3, paths: ["C:\\work\\repo\\", "\\\\?\\Volume{a}\\"] },
+				{ disk: 4, paths: ["\\\\?\\Volume{b}\\"] },
+			],
+			volume: "\\\\?\\Volume{b}\\",
+		});
+		assert.equal(listedElsewhere.answer, contradiction, "the folder listed for one volume, another one there");
+		assert.deepEqual(listedElsewhere.icacls, []);
+		assert.equal(
+			run({
+				kinds: ["mounted"],
+				rules: everyoneDenied,
+				image: "C:\\images\\wt.vhdx",
+				partitions: [{ disk: 3, paths: ["\\\\?\\Volume{b}\\"] }],
+				volume: "\\\\?\\Volume{b}\\",
+			}).answer,
+			contradiction,
+			"the volume's partition doesn't list the folder",
+		);
+		assert.equal(
+			run({
+				kinds: ["mounted"],
+				rules: everyoneDenied,
+				image: "C:\\images\\wt.vhdx",
+				partitions: [{ disk: 3, paths: ["C:\\work\\repo\\", "\\\\?\\Volume{a}\\"] }],
+				volume: "\\\\?\\Volume{b}\\",
+			}).answer,
+			contradiction,
+			"the folder listed for one volume, and no partition for the one there",
+		);
+		assert.equal(
+			run({ kinds: ["mounted"], rules: everyoneDenied, image: "C:\\images\\wt.vhdx", partitions: [] }).answer,
+			"NOT_DENIED\ta volume Atomic didn't mount there is mounted at it, so Atomic left it alone",
+			"a volume no partition lists, with the folder listed nowhere",
+		);
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"detaching a plain worktree and mounting it again, as a save does, finds nothing to report",
+		async () => {
+			// The worktree's own volume is mounted at W. Windows lists the image's reserved partition first, with no access
+			// paths, and the folder spelled another way (`\` and capitals). The script itself runs, with stand-ins for what
+			// it asks Windows that follow the mount.
+			const dir = makeTempDir();
+			const mountPoint = join(dir, "wt");
+			mkdirSync(mountPoint);
+			const imagePath = join(dir, "image.vhdx");
+			const state = join(dir, "state");
+			const rules = join(dir, "rules.txt");
+			writeFileSync(state, "mounted");
+			writeFileSync(rules, "D:AI(D;OICI;0x6;;;WD)(A;OICIID;FA;;;BA)");
+			const mounted = `(Get-Content -Raw -LiteralPath '${state}').Trim() -eq 'mounted'`;
+			writeFileSync(
+				join(fakeBin, "standins.ps1"),
+				[
+					`function Get-Item { [pscustomobject]@{ Attributes = $(if (${mounted}) { [System.IO.FileAttributes]'Directory, ReparsePoint' } else { [System.IO.FileAttributes]'Directory' }) } }`,
+					`function Get-Partition { if (${mounted}) { [pscustomobject]@{ DiskNumber = 3; PartitionNumber = 1; AccessPaths = $null }; [pscustomobject]@{ DiskNumber = 3; PartitionNumber = 2; AccessPaths = @('${mountPoint.replaceAll("/", "\\").toUpperCase()}\\', '\\\\?\\Volume{v}\\') } } }`,
+					`function mountvol.exe { if (${mounted}) { '    \\\\?\\Volume{v}\\' } else { Write-Error 'The file or directory is not a reparse point.' } }`,
+					`function Get-Disk { [pscustomobject]@{ Location = '${imagePath}' } }`,
+					`function icacls.exe { $global:LASTEXITCODE = 0; $r = Get-Content -Raw -LiteralPath '${rules}'; if ($args -contains '/deny' -and $r -notmatch '\\(D;OICI;0x6;;;WD\\)') { Set-Content -NoNewline -LiteralPath '${rules}' -Value ($r -replace '^D:([A-Z]*)', 'D:$1(D;OICI;0x6;;;WD)') }; $i = [array]::IndexOf($args, '/save'); if ($i -ge 0) { Set-Content -LiteralPath $args[$i + 1] -Encoding Unicode -Value ("wt\`r\`n" + $r) } }`,
+				].join("\n"),
+			);
+			const pwsh = spawnSync("sh", ["-c", "command -v pwsh"], { encoding: "utf8" }).stdout.trim();
+			writeFileSync(
+				join(fakeBin, "powershell.exe"),
+				[
+					"#!/bin/sh",
+					'd=$(dirname "$0"); script=$6',
+					'case "$script" in',
+					`  *"S-1-1-0:(OI)(CI)(WD,AD)"*) ATOMIC_TEST_SCRIPT="$(cat "$d/standins.ps1"); $script" exec '${pwsh}' -NoProfile -NonInteractive -Command 'Invoke-Expression $env:ATOMIC_TEST_SCRIPT' ;;`,
+					// The mount script also detaches the image when it can't mount it, so it is told apart first.
+					`  *Add-PartitionAccessPath*) printf mounted > '${state}' ;;`,
+					`  *Dismount-DiskImage*) printf detached > '${state}' ;;`,
+					"esac",
+					"exit 0",
+					"",
+				].join("\n"),
+			);
+			const controller = createDefaultMountController("win32");
+
+			await controller.unmount({ imagePath, mountPoint, format: "vhdx-ntfs" });
+			assert.equal(readFileSync(state, "utf8"), "detached");
+			await controller.mount({ imagePath, mountPoint, format: "vhdx-ntfs" });
+			assert.equal(readFileSync(state, "utf8"), "mounted");
+			assert.equal(unprotectedWorktreeFolder(mountPoint), undefined);
+			assert.equal(
+				readFileSync(rules, "utf8"),
+				"D:AI(D;OICI;0x6;;;WD)(A;OICIID;FA;;;BA)",
+				"and the rules stay as they were",
+			);
+		},
+	);
+
+	test("a folder another disk is mounted at, or one whose image isn't known, is left alone", () => {
+		const other = run({
+			kinds: ["mounted"],
+			rules: everyoneDenied,
+			image: "C:\\images\\wt.vhdx",
+			mountedDisk: "D:\\elsewhere.vhdx",
+		});
+		assert.equal(
+			other.answer,
+			"NOT_DENIED\ta volume Atomic didn't mount there is mounted at it, so Atomic left it alone",
+		);
+		assert.deepEqual(other.icacls, []);
+		assert.deepEqual(run({ kinds: ["mounted"], rules: everyoneDenied }).icacls, []);
 	});
 });
 
