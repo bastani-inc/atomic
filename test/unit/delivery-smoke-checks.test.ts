@@ -11,12 +11,14 @@ import {
 	engineThreadShares,
 	exitCodeOf,
 	heapFromMinuteFor,
+	heapTrendLimit,
 	judge,
 	type NoticeReport,
 	outcomeOf,
 	renderSummary,
 	type StoredEntry,
 	slope,
+	slopeWithinSegments,
 	type ThreadSample,
 	verdictOf,
 } from "../../scripts/perf/delivery-smoke/checks.js";
@@ -41,6 +43,8 @@ const passing: Required<Omit<Evidence, "clockTicksPerSecond">> = {
 		parentRequestBytes: { last: 420_000, max: 790_000 },
 	},
 	children: 20,
+	compactionTimes: [],
+	heapHistory: [],
 	engineStarts: [{ at: "2026-12-06T07:55:00.851Z", pid: 7 }],
 	notices: {
 		children: 95,
@@ -76,10 +80,10 @@ const passing: Required<Omit<Evidence, "clockTicksPerSecond">> = {
 		missingSamples: [],
 	},
 	heap: [
-		{ minute: 3, heapUsedBytes: 151 * MB },
-		{ minute: 4, heapUsedBytes: 149 * MB },
-		{ minute: 5, heapUsedBytes: 152 * MB },
-		{ minute: 6, heapUsedBytes: 154 * MB },
+		{ minute: 3, at: 3 * 60_000, heapUsedBytes: 151 * MB },
+		{ minute: 4, at: 4 * 60_000, heapUsedBytes: 149 * MB },
+		{ minute: 5, at: 5 * 60_000, heapUsedBytes: 152 * MB },
+		{ minute: 6, at: 6 * 60_000, heapUsedBytes: 154 * MB },
 	],
 	threads: [
 		{ atSeconds: 0, pid: 7, ticks: { MAIN: 0, Worker: 0 } },
@@ -135,10 +139,10 @@ const variants: Record<CheckName, readonly [Partial<Evidence>, Partial<Evidence>
 		{},
 		{
 			heap: [
-				{ minute: 3, heapUsedBytes: 163 * MB },
-				{ minute: 4, heapUsedBytes: 176 * MB },
-				{ minute: 5, heapUsedBytes: 178 * MB },
-				{ minute: 6, heapUsedBytes: 184 * MB },
+				{ minute: 3, at: 3 * 60_000, heapUsedBytes: 163 * MB },
+				{ minute: 4, at: 4 * 60_000, heapUsedBytes: 176 * MB },
+				{ minute: 5, at: 5 * 60_000, heapUsedBytes: 178 * MB },
+				{ minute: 6, at: 6 * 60_000, heapUsedBytes: 184 * MB },
 			],
 		},
 		{ heap: [] },
@@ -226,13 +230,17 @@ test("the heap growth is the least-squares slope from minute 3 on, and needs 3 s
 		6.5,
 	);
 	const early = evidence({
-		heap: [{ minute: 1, heapUsedBytes: 20 * MB }, { minute: 2, heapUsedBytes: 120 * MB }, ...passing.heap],
+		heap: [
+			{ minute: 1, at: 1 * 60_000, heapUsedBytes: 20 * MB },
+			{ minute: 2, at: 2 * 60_000, heapUsedBytes: 120 * MB },
+			...passing.heap,
+		],
 	});
 	assert.equal(verdicts(early).D4, true, "the first two minutes, while the engine fills its caches, do not count");
 	const short = evidence({ heap: passing.heap.slice(0, 2) });
 	assert.equal(verdicts(short).D4, false);
 	const oneMinute = evidence({
-		heap: [3, 3, 3].map((minute, index) => ({ minute, heapUsedBytes: (150 + 40 * index) * MB })),
+		heap: [3, 3, 3].map((minute, index) => ({ minute, at: minute * 60_000, heapUsedBytes: (150 + 40 * index) * MB })),
 	});
 	assert.equal(verdicts(oneMinute).D4, false, "three samples from one minute measure no growth over time");
 	const heapDetail = (input: Evidence): string => judge(input).find((result) => result.name === "D4")?.detail ?? "";
@@ -245,7 +253,11 @@ test("the heap growth is the least-squares slope from minute 3 on, and needs 3 s
 });
 
 test("the heap bound is 3.5 MB/min per 100 subagents and never less, judged from minute 30 in runs of an hour", () => {
-	const leaking = [3, 4, 5, 6].map((minute, index) => ({ minute, heapUsedBytes: [163, 176, 178, 184][index]! * MB }));
+	const leaking = [3, 4, 5, 6].map((minute, index) => ({
+		minute,
+		at: minute * 60_000,
+		heapUsedBytes: [163, 176, 178, 184][index]! * MB,
+	}));
 	const heapPasses = (input: Evidence, bounds = DEFAULT_BOUNDS): boolean | undefined =>
 		judge(input, bounds).find((result) => result.name === "D4")?.pass;
 	assert.equal(
@@ -261,9 +273,10 @@ test("the heap bound is 3.5 MB/min per 100 subagents and never less, judged from
 	);
 	const warmUp = Array.from({ length: 29 }, (_, index) => ({
 		minute: index + 1,
+		at: (index + 1) * 60_000,
 		heapUsedBytes: (100 + 10 * index) * MB,
 	}));
-	const flat = [30, 31, 32, 33].map((minute) => ({ minute, heapUsedBytes: 400 * MB }));
+	const flat = [30, 31, 32, 33].map((minute) => ({ minute, at: minute * 60_000, heapUsedBytes: 400 * MB }));
 	const hourLong = { ...DEFAULT_BOUNDS, heapFromMinute: heapFromMinuteFor(90) };
 	assert.equal(
 		heapPasses(evidence({ heap: [...warmUp, ...flat] }), hourLong),
@@ -585,4 +598,96 @@ test("D2 says why a steer probe never ran", () => {
 		detail(true),
 		"the steer probe never ran: the main session's model got its prompt but never started the foreground tool call",
 	);
+});
+
+test("a compaction's drop in the heap doesn't hide growth: D4 fits it between the main session's compactions", () => {
+	// The heap grows 5 MB a minute, and each compaction, every 4 minutes, frees 18 MB of it.
+	const minutes = Array.from({ length: 12 }, (_, index) => index + 3);
+	const compactionTimes = [6.5, 10.5, 14.5].map((minute) => minute * 60_000);
+	const sawtooth = minutes.map((minute) => ({
+		minute,
+		at: minute * 60_000,
+		heapUsedBytes: (150 + 5 * (minute - 3) - 18 * compactionTimes.filter((at) => at <= minute * 60_000).length) * MB,
+	}));
+	const overall = slope(sawtooth.map((sample) => [sample.minute, sample.heapUsedBytes / MB] as const));
+	assert.ok(overall < 3.5, `fitted across the drops, growth looks like ${overall.toFixed(2)} MB/min and would pass`);
+	const fitted = judge(evidence({ heap: sawtooth, compactionTimes })).find((result) => result.name === "D4");
+	assert.equal(fitted?.pass, false);
+	assert.equal(fitted?.heapGrowth, 5);
+	assert.match(
+		fitted?.detail ?? "",
+		/growth \+5\.0 MB\/min from minute 3, fitted between the main session's 2 compactions in these minutes/,
+	);
+
+	// Two compactions between the same two samples are two compactions, though they make one step between segments.
+	const twoAtOnce = [6.3, 6.6].map((minute) => minute * 60_000);
+	const twoAtOnceHeap = minutes.map((minute) => ({
+		minute,
+		at: minute * 60_000,
+		heapUsedBytes: (150 - 18 * twoAtOnce.filter((at) => at <= minute * 60_000).length) * MB,
+	}));
+	const both = judge(evidence({ heap: twoAtOnceHeap, compactionTimes: twoAtOnce })).find((r) => r.name === "D4");
+	assert.match(both?.detail ?? "", /fitted between the main session's 2 compactions in these minutes/);
+
+	// The same compactions without growth: each segment is flat, and the drops don't make it negative or failing.
+	const flat = minutes.map((minute) => ({
+		minute,
+		at: minute * 60_000,
+		heapUsedBytes: (150 - 18 * compactionTimes.filter((at) => at <= minute * 60_000).length) * MB,
+	}));
+	const flatFit = judge(evidence({ heap: flat, compactionTimes })).find((result) => result.name === "D4");
+	assert.deepEqual([flatFit?.pass, flatFit?.heapGrowth], [true, 0]);
+
+	assert.equal(
+		slopeWithinSegments([
+			{ x: 3, y: 100, segment: 0 },
+			{ x: 4, y: 90, segment: 1 },
+			{ x: 5, y: 80, segment: 2 },
+		]),
+		undefined,
+		"no two samples between the same compactions: nothing to fit",
+	);
+	const everyMinute = judge(
+		evidence({
+			heap: minutes.slice(0, 3).map((minute, index) => ({ ...flat[index]!, minute, at: minute * 60_000 })),
+			compactionTimes: [3.5, 4.5].map((m) => m * 60_000),
+		}),
+	).find((result) => result.name === "D4");
+	assert.equal(everyMinute?.pass, false);
+	assert.match(everyMinute?.detail ?? "", /compacted between every two heap samples/);
+});
+
+test("the nightly fails when its heap growth is above the larger of 150% of the last 7 nights' median and that median plus 0.5", () => {
+	const growthOf = (perMinute: number) =>
+		[3, 4, 5, 6, 7, 8, 9, 10].map((minute) => ({
+			minute,
+			at: minute * 60_000,
+			heapUsedBytes: (130 + perMinute * minute) * MB,
+		}));
+	const nights = [1.4, 1.6, 1.5, 1.7, 1.3, 1.5, 1.6];
+	const d4 = (perMinute: number, heapHistory: readonly number[]) =>
+		judge(evidence({ heap: growthOf(perMinute), heapHistory })).find((result) => result.name === "D4");
+
+	assert.deepEqual(heapTrendLimit(nights), { median: 1.5, limit: 2.25 });
+	assert.equal(heapTrendLimit(nights.slice(0, 6)), undefined, "fewer than 7 nights set no trend");
+	assert.equal(d4(2.5, nights.slice(0, 6))?.pass, true, "2.5 is under the 3.5 bound, and 6 nights judge no trend");
+	assert.match(d4(2.5, nights.slice(0, 6))?.detail ?? "", /6 of 7 nights recorded for the trend/);
+
+	const rising = d4(2.5, nights);
+	assert.equal(rising?.pass, false);
+	assert.match(
+		rising?.detail ?? "",
+		/\+2\.5 MB\/min is above the limit the last 7 nights set, \+2\.3 MB\/min: the larger of 150% of their median, \+1\.5 MB\/min, and that median plus 0\.5/,
+	);
+	assert.equal(d4(2.2, nights)?.pass, true);
+
+	// With a median of 0.5, the limit is 0.5 + 0.5 = 1 (more than 150% of it), and a night at the limit passes.
+	const halves = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5];
+	assert.deepEqual(heapTrendLimit(halves), { median: 0.5, limit: 1 });
+	assert.equal(d4(1, halves)?.pass, true);
+	assert.equal(d4(1.25, halves)?.pass, false);
+
+	// Only the last 7 nights count, and a median near zero still allows 0.5 MB a minute of noise.
+	assert.deepEqual(heapTrendLimit([0, 0, 0, 0, ...nights]), { median: 1.5, limit: 2.25 });
+	assert.deepEqual(heapTrendLimit([0.1, 0.2, 0.1, 0.2, 0.1, 0.2, 0.2]), { median: 0.2, limit: 0.7 });
 });

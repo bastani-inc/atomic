@@ -114,6 +114,13 @@ Link the run from the PR if the change depends on macOS validation.
 
 The `delivery-smoke (linux-x64)` job builds the Linux release archive with the same steps as `release-archive`, then runs [the delivery smoke](../scripts/perf/delivery-smoke/README.md) on the archive's binary: 20 background subagents for 10 minutes against a scripted loopback model with a 65,536-token context window, which the main session fills and compacts. The job fails when a shell notice, steer, or Intercom message is lost, duplicated, or out of order, when the engine restarts, when the main session never compacts, when the engine's memory grows more than 3.5 MB a minute, or when history matching takes more than 50% of the engine's own thread. Its job summary shows each check's verdict and numbers, and the `delivery-smoke-out` artifact holds the run's records for 14 days.
 
+The nightly run also keeps its `D4` heap growth from night to night, in the Actions cache under keys that start with `delivery-smoke-heap-history-`. Once 7 nights are recorded, a night whose growth is above the larger of 150% of the median of the last 7 and that median plus 0.5 MB a minute fails, and its summary names the limit and the median. Dispatched runs neither read nor add to this history. When a change raises the heap growth on purpose, start a new history by deleting the cache entries:
+
+```sh
+gh cache list --repo bastani-inc/atomic --key delivery-smoke-heap-history- --limit 100 --json key --jq '.[].key' \
+  | xargs -r -n1 gh cache delete --repo bastani-inc/atomic
+```
+
 A check that fails on `main` because of a known bug with an open fix is listed in `EXPECTED_FAILURES` in [`checks.ts`](../scripts/perf/delivery-smoke/checks.ts). The job passes while each listed check fails, and fails when one of them passes. The change that fixes the bug removes its entry: see [Checks expected to fail](../scripts/perf/delivery-smoke/README.md#checks-expected-to-fail).
 
 The job runs at 03:23 UTC every night on `main` and when a maintainer dispatches it. It never runs as a pull request check. It runs on `namespace-profile-atomic-ci-linux-amd64-8x16` and takes about 15 minutes. A failed nightly run means that a guarantee broke on `main`, or that a listed bug was fixed without removing its entry: read the run's job summary, then reproduce the failure with the README's steps on the commit it ran.
