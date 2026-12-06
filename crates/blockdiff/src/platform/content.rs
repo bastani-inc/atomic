@@ -1480,6 +1480,9 @@ mod seek_probe_tests {
 		use std::io::{Seek, SeekFrom, Write};
 		let dir = std::env::temp_dir().join(format!("blockdiff-sparse-sha-{}", std::process::id()));
 		std::fs::create_dir_all(&dir).unwrap();
+		// Private, whatever the umask: output folders other members of its group can write are refused.
+		#[cfg(unix)]
+		std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
 		let path = dir.join("sparse.img");
 		let mut f = std::fs::OpenOptions::new()
 			.create(true)

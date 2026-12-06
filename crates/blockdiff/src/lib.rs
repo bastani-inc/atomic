@@ -315,6 +315,9 @@ mod tests {
 			std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
 		));
 		fs::create_dir_all(&dir).unwrap();
+		// Private, whatever the umask: output folders other members of its group can write are refused.
+		#[cfg(unix)]
+		std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
 		dir
 	}
 
@@ -888,6 +891,10 @@ mod tests {
 		// A folder named like a dead process's temporary file is not one: it is left, with everything in it.
 		let orphan_dir = dir.join(".blockdiff-apply-dir-99999999-0-deadbeef.tmp");
 		fs::create_dir(&orphan_dir).unwrap();
+		// Private, whatever the umask: output folders other members of its group can write are refused.
+		#[cfg(unix)]
+		std::fs::set_permissions(&orphan_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+			.unwrap();
 		fs::write(orphan_dir.join("kept"), b"kept").unwrap();
 		atomic_file::reap_stale_siblings(&dir);
 		assert_eq!(fs::read(orphan_dir.join("kept")).unwrap(), b"kept");
@@ -902,6 +909,10 @@ mod tests {
 			let writable_out = dir.join("ro_out.bdiff");
 			let writable_restored = dir.join("ro_restored.bin");
 			fs::create_dir_all(&ro_dir).unwrap();
+			// Private, whatever the umask: output folders other members of its group can write are refused.
+			#[cfg(unix)]
+			std::fs::set_permissions(&ro_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+				.unwrap();
 			let ro_target = ro_dir.join("target.bin");
 			fs::write(&ro_target, vec![0x5Au8; 8192]).unwrap();
 			fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
@@ -1353,6 +1364,10 @@ mod tests {
 		};
 		let xfs_dir = PathBuf::from(xfs_root).join(format!("blockdiff-xfs-{}", std::process::id()));
 		fs::create_dir_all(&xfs_dir).unwrap();
+		// Private, whatever the umask: output folders other members of its group can write are refused.
+		#[cfg(unix)]
+		std::fs::set_permissions(&xfs_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+			.unwrap();
 
 		let cap = probe_capabilities(&xfs_dir).unwrap();
 		assert_eq!(cap.fs_type, "xfs");
@@ -1555,6 +1570,10 @@ mod tests {
 			let Ok(root) = std::env::var(var) else { continue };
 			let dir = Path::new(&root).join(format!("blockdiff-unrelated-{}", std::process::id()));
 			fs::create_dir_all(&dir).unwrap();
+			// Private, whatever the umask: output folders other members of its group can write are refused.
+			#[cfg(unix)]
+			std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+				.unwrap();
 			let base = dir.join("base");
 			let target = dir.join("target");
 			let mut data = vec![0x31u8; 65_536];
@@ -1623,6 +1642,10 @@ mod tests {
 			PathBuf::from(xfs_root).join(format!("blockdiff-xfs-ro-reason-{}", std::process::id()));
 		let ro_dir = base_dir.join("ro_dir");
 		fs::create_dir_all(&ro_dir).unwrap();
+		// Private, whatever the umask: output folders other members of its group can write are refused.
+		#[cfg(unix)]
+		std::fs::set_permissions(&ro_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+			.unwrap();
 		let target = ro_dir.join("target.bin");
 		fs::write(&target, vec![0x5Au8; 8192]).unwrap();
 		fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
@@ -1637,6 +1660,10 @@ mod tests {
 		let other_dev_dir =
 			other_dev_base.join(format!("atomic-blockdiff-xfs-ro-other-{}", std::process::id()));
 		fs::create_dir_all(&other_dev_dir).unwrap();
+		// Private, whatever the umask: output folders other members of its group can write are refused.
+		#[cfg(unix)]
+		std::fs::set_permissions(&other_dev_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+			.unwrap();
 		let out_bdiff = other_dev_dir.join("out.bdiff");
 
 		let cap = platform::linux::probe_cold_for_test(&ro_dir).unwrap();
@@ -1911,6 +1938,10 @@ mod tests {
 			let dir = root.join(format!("blockdiff-unwritten-{}-{idx}", std::process::id()));
 			let _ = fs::remove_dir_all(&dir);
 			fs::create_dir_all(&dir).unwrap();
+			// Private, whatever the umask: output folders other members of its group can write are refused.
+			#[cfg(unix)]
+			std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+				.unwrap();
 
 			// Case 1: Base has written non-zero data [0..64 KiB); target clones base and converts
 			// [16 KiB..48 KiB) to an UNWRITTEN extent via FALLOC_FL_ZERO_RANGE, then writes 4 KiB

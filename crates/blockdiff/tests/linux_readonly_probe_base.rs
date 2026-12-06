@@ -18,6 +18,9 @@ fn unique(root: &Path, name: &str) -> PathBuf {
 		std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
 	));
 	fs::create_dir_all(&dir).unwrap();
+	// Private, whatever the umask: output folders other members of its group can write are refused.
+	#[cfg(unix)]
+	std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
 	dir
 }
 
@@ -35,6 +38,9 @@ fn block_maps_are_probed_beside_the_base_when_the_target_and_output_directories_
 	let root = unique(Path::new(&xfs), "case");
 	let ro = root.join("ro");
 	fs::create_dir_all(&ro).unwrap();
+	// Private, whatever the umask: output folders other members of its group can write are refused.
+	#[cfg(unix)]
+	std::fs::set_permissions(&ro, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
 	let base = ro.join("base");
 	let data: Vec<u8> = (0..16 * BLOCK_SIZE as usize).map(|i| (i % 251) as u8).collect();
 	write_synced(&base, &data);
@@ -65,6 +71,13 @@ fn block_maps_are_probed_beside_the_base_when_the_target_and_output_directories_
 
 	let writable_base_dir = root.join("bases");
 	fs::create_dir_all(&writable_base_dir).unwrap();
+	// Private, whatever the umask: output folders other members of its group can write are refused.
+	#[cfg(unix)]
+	std::fs::set_permissions(
+		&writable_base_dir,
+		std::os::unix::fs::PermissionsExt::from_mode(0o700),
+	)
+	.unwrap();
 	let movable_base = writable_base_dir.join("base");
 	assert!(
 		Command::new("cp")

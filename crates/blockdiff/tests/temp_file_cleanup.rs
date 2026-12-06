@@ -12,6 +12,9 @@ fn unique_dir(name: &str) -> PathBuf {
 		SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()
 	));
 	fs::create_dir_all(&dir).unwrap();
+	// Private, whatever the umask: output folders other members of its group can write are refused.
+	#[cfg(unix)]
+	std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
 	dir
 }
 

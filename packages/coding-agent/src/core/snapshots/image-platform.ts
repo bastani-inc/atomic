@@ -675,7 +675,7 @@ export async function cloneImageReflinkOrCopy(
 		readonly replace?: boolean;
 	} = {},
 ): Promise<{ readonly usedReflink: boolean }> {
-	await mkdir(dirname(destPath), { recursive: true });
+	await mkdir(dirname(destPath), { recursive: true, mode: 0o700 });
 	const staging = await createPrivateCopyFolder(dirname(destPath));
 	const copyPath = join(staging, copyFolderFileName(extname(destPath)));
 	try {
@@ -2304,7 +2304,7 @@ function createLinuxMountController(): SnapshotMountController {
 				});
 			}
 			await assertLinuxCanMount();
-			await mkdir(dirname(imagePath), { recursive: true });
+			await mkdir(dirname(imagePath), { recursive: true, mode: 0o700 });
 			const mkfsTmp = join(dirname(imagePath), `.atomic-mkfs-${await tempOwnerName()}-${randomUUID()}.img`);
 			const cleanTmp = join(dirname(imagePath), `.atomic-clean-${await tempOwnerName()}-${randomUUID()}.img`);
 			try {
@@ -3472,7 +3472,7 @@ function createWindowsMountController(): SnapshotMountController {
 					retryable: false,
 				});
 			}
-			await mkdir(dirname(imagePath), { recursive: true });
+			await mkdir(dirname(imagePath), { recursive: true, mode: 0o700 });
 			const script = windowsCreateImageScript(imagePath, sizeBytes);
 			await runPs(script, `create VHDX "${imagePath}"`, signal);
 		},
@@ -3771,7 +3771,7 @@ function createMacOsMountController(): SnapshotMountController {
 					retryable: false,
 				});
 			}
-			await mkdir(dirname(imagePath), { recursive: true });
+			await mkdir(dirname(imagePath), { recursive: true, mode: 0o700 });
 			// The size goes in 512-byte sectors: hdiutil reads `-size` the way mkfile(8) does, where a `b` suffix means
 			// 512-byte blocks, so `-size <bytes>b` made every volume 512 times the configured size.
 			const create = (): Promise<CommandResult> =>

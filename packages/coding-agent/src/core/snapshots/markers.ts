@@ -467,8 +467,14 @@ export async function sweepStalePidTempEntries(
 		if (isProcessAlive(pid)) continue;
 		const path = join(dir, name);
 		if (options.keep !== undefined && (await options.keep(path))) continue;
-		if (matched === COPY_FOLDER_PREFIX && (await lstat(path).catch(() => undefined))?.isDirectory()) {
-			await removeStaleCopyFolder(path, name).catch(() => {});
+		if (matched === COPY_FOLDER_PREFIX) {
+			// A copy folder, or a single temporary image file of the same prefix: never removed recursively. A file is
+			// unlinked, which fails on a folder put at its name since; a folder goes only as a copy folder is made.
+			if ((await lstat(path).catch(() => undefined))?.isDirectory()) {
+				await removeStaleCopyFolder(path, name).catch(() => {});
+			} else {
+				await unlink(path).catch(() => {});
+			}
 			continue;
 		}
 		await rm(path, { recursive: true, force: true }).catch(() => {});
