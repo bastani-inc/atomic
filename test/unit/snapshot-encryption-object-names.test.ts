@@ -286,6 +286,35 @@ describe("client-side encrypted snapshot storage names objects without revealing
 		);
 	});
 
+	it("refuses another spelling of a base record's or manifest's .json suffix, which a store that ignores case would resolve to the record", async () => {
+		const root = join(tempDir, "store");
+		const store = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(15));
+		const payload = bytes('{"a base record someone tries to write unencrypted":true}');
+		const sha = sha256Bytes(payload);
+		const refused = (error: unknown) => error instanceof SnapshotStoreError && error.code === "invalid-key";
+		for (const key of [
+			"bases/base-x.JSON",
+			"bases/base-x.Json",
+			"bases/base-x.jsoN",
+			`bases/sources/${sha}.JSON`,
+			"manifests/snap-x.JSON",
+			"manifests/snap-x.Json",
+		]) {
+			await assert.rejects(
+				() => store.putIfAbsent(key, payload, { sha256: sha, size: payload.byteLength }),
+				refused,
+			);
+			await assert.rejects(() => store.get(key), refused);
+			await assert.rejects(() => store.getToFile(key, join(tempDir, "out.bin")), refused);
+			await assert.rejects(() => store.touch(key), refused);
+			await assert.rejects(() => store.head(key), refused);
+		}
+		assert.deepEqual(
+			(await filesUnder(root)).filter((name) => !name.startsWith(".")),
+			[],
+		);
+	});
+
 	it("refuses a malformed data object address, which would otherwise be stored under a name holding its digest", async () => {
 		const root = join(tempDir, "store");
 		const store = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(14));
