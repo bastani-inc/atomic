@@ -713,7 +713,10 @@ export interface SessionWorktreeFolder {
 	 * worktree, and a restore into its slot refuses before asking it for anything.
 	 */
 	readonly commandsMayDetach: boolean;
-	/** Whether the worktree's own image is seen mounted at its folder: `false` too when that can't be told. */
+	/**
+	 * Whether the worktree's own image, the one its record names when asked, is seen mounted at its folder: `false` too
+	 * when that can't be told.
+	 */
 	showsWorktreeImage(): Promise<boolean>;
 }
 
@@ -734,7 +737,8 @@ export async function sessionSnapshotWorktree(session: AgentSession): Promise<Se
 		});
 		if (!config.active) return undefined;
 		// With a mount helper the worktree's state is kept under its slot's name, and the slot's folder is never resolved.
-		const marker = await readChainMarker((await resolveWorktreeStateDir(config.imageDir, folder, config)).stateDir);
+		const { stateDir } = await resolveWorktreeStateDir(config.imageDir, folder, config);
+		const marker = await readChainMarker(stateDir);
 		if (marker === undefined) return undefined;
 		const sdkController = internal._snapshotsOptions?.mountController;
 		const mountHelper = config.mountHelper;
@@ -751,9 +755,12 @@ export async function sessionSnapshotWorktree(session: AgentSession): Promise<Se
 					? typeof sdkController.mountedImagePath === "function" || typeof sdkController.isMounted === "function"
 					: !mountHelper,
 			showsWorktreeImage: async () => {
-				// An image path outside the image folder is no image of this worktree. A mount helper can't say whether it is
-				// mounted; its saves never detach the worktree, so nothing asks.
-				const imagePath = await assertConfinedImagePath(config.imageDir, marker.imagePath);
+				// The image the worktree's record names when asked: a restore into the folder from a shell may have put it on
+				// another image since. An image path outside the image folder is no image of this worktree. A mount helper
+				// can't say whether it is mounted; its saves never detach the worktree, so nothing asks.
+				const current = await readChainMarker(stateDir);
+				if (current === undefined) return false;
+				const imagePath = await assertConfinedImagePath(config.imageDir, current.imagePath);
 				return await isImageMountedAt(controller, folder, imagePath);
 			},
 		};

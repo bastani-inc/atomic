@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
 import { AgentSessionRuntime } from "../../packages/coding-agent/src/core/agent-session-runtime.ts";
@@ -345,6 +345,30 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 
 		await quit();
 		assert.deepEqual([...hooks].sort(), ["added", "own"]);
+	});
+
+	test("after a restore from a shell put the worktree on another image, the engine comes back into it, but never into another image", async () => {
+		state.engine = true;
+		const { parent, folder, inside } = worktree();
+		const { handle, watching, imagePath } = await handlerFor(folder);
+		state.marker = { imagePath, chain: "c" };
+		state.mountedImage = imagePath;
+		process.chdir(inside);
+		assert.deepEqual(dataOf(await handle({ id: "l", type: "leave_worktree_folder" })), { left: true });
+
+		// An image the worktree's record doesn't name is mounted at its folder: not the worktree.
+		const elsewhere = join(dirname(imagePath), "restored-elsewhere.img");
+		writeFileSync(elsewhere, "");
+		state.mountedImage = elsewhere;
+		assert.deepEqual(dataOf(await handle({ id: "r1", type: "return_to_worktree_folder" })), { returned: false });
+		assert.equal(process.cwd(), parent);
+		assert.deepEqual(watching, ["pause"]);
+
+		// A restore into the folder onto that image: its record now names it.
+		state.marker = { imagePath: elsewhere, chain: "c" };
+		assert.deepEqual(dataOf(await handle({ id: "r2", type: "return_to_worktree_folder" })), { returned: true });
+		assert.equal(process.cwd(), inside);
+		assert.deepEqual(watching, ["pause", "resume"]);
 	});
 
 	test("after a save that couldn't mount the worktree again, the engine stays out and runs only Atomic's own shutdown hooks", async () => {
