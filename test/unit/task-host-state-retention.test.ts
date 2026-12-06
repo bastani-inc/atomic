@@ -61,6 +61,17 @@ function launchMetadataOf({ requestedModel, heartbeatMs }: C.TaskRecord) {
 	return { requestedModel, heartbeatMs };
 }
 
+/** The per-task view state a store builds from its task events, which it must drop once the owner evicts the task. */
+function viewStateOf(store: OwnerTaskStore, id: C.TaskId) {
+	return {
+		activity: store.recentActivity(id).length > 0,
+		// biome-ignore lint/complexity/useLiteralKeys: the store keeps background membership privately
+		background: store["backgroundIds"].has(id),
+		// biome-ignore lint/complexity/useLiteralKeys: the store keeps its activity cursors privately
+		activityCursor: store["activityCursors"].has(id),
+	};
+}
+
 function finishedExecution(): FakeExecution {
 	return {
 		result: Promise.resolve<C.TaskResult>({ kind: "failed", code: "Done", message: "done" }),
@@ -152,6 +163,12 @@ test(
 				assert.equal(value(await supervisor.waitForTask(task, CONVERGE_TIMEOUT_MS)).kind, "settled");
 				store.drain();
 				await new Promise<void>((resolve) => setImmediate(resolve));
+				if (index === 0)
+					assert.deepEqual(
+						viewStateOf(store, taskIds[0]!),
+						{ activity: true, background: true, activityCursor: true },
+						"the store keeps the view state that eviction must drop",
+					);
 			}
 			const deadline = Date.now() + CONVERGE_TIMEOUT_MS;
 			while (
@@ -185,20 +202,20 @@ test(
 					records: store.tasks.length,
 					settlements: store.settlementOrder.size,
 					anchors: store.anchors.size,
-					withActivity: taskIds.filter((id) => store.recentActivity(id).length > 0).length,
-					// biome-ignore lint/complexity/useLiteralKeys: the store keeps background membership privately
-					backgroundIds: store["backgroundIds"].size,
-					// biome-ignore lint/complexity/useLiteralKeys: the store keeps its activity cursors privately
-					activityCursors: store["activityCursors"].size,
 				},
 				{
 					records: FINISHED_TASK_RETENTION,
 					settlements: FINISHED_TASK_RETENTION,
 					anchors: FINISHED_TASK_RETENTION,
-					withActivity: FINISHED_TASK_RETENTION,
-					backgroundIds: FINISHED_TASK_RETENTION,
-					activityCursors: FINISHED_TASK_RETENTION,
 				},
+			);
+			// Not a count of the kept tasks' view state: a kept task can lack its activity. When the owner's other watchers
+			// acknowledge late, its evictions come in bursts that can overflow the event journal, and the store then catches
+			// up from a snapshot, which carries no activity reports.
+			assert.deepEqual(
+				evicted.filter((id) => Object.values(viewStateOf(store, id)).some(Boolean)),
+				[],
+				"an evicted task keeps no activity, background membership or activity cursor",
 			);
 		} finally {
 			store.dispose();
