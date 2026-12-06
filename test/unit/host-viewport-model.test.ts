@@ -303,9 +303,8 @@ describe("host viewport", () => {
 					const item = doc.items.find((candidate) => candidate.key === position.cursor)!;
 					return item.first + item.selected!.indexOf(row);
 				});
-				places.forEach((place, index) =>
-					assert.equal(place, places[0]! + index, `seed ${seed} step ${step}: one run of body rows`),
-				);
+				for (const [index, place] of places.entries())
+					assert.equal(place, places[0]! + index, `seed ${seed} step ${step}: one run of body rows`);
 				// the cursor stands on an item it can stand on whenever there is one.
 				const selectable = doc.items.filter((item) => item.selected !== undefined);
 				if (selectable.length === 0) assert.equal(position.cursor, undefined);
