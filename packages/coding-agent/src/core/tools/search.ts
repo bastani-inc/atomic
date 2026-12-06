@@ -39,7 +39,7 @@ import { buildSearchDetails, type SearchToolDetails } from "./search-details.ts"
 import { filterSearchOutputByLineRange, type SearchLineRange, splitLineRangeSelector } from "./search-line-ranges.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, formatSize, truncateHead } from "./truncate.ts";
-import { isPlainObject, observationWaitSchema } from "./wait-args.js";
+import { isPlainObject, observationWaitSchema, showsAsWait } from "./wait-args.js";
 
 export type { SearchToolDetails } from "./search-details.ts";
 
@@ -47,7 +47,7 @@ const searchBaseSchema = Type.Object(
 	{
 		pattern: Type.String({
 			description:
-				'Regex pattern. Required unless action is "wait". Whitespace-only patterns are rejected; otherwise the pattern is preserved verbatim.',
+				'Regex pattern to search for; required for every search. Whitespace-only patterns are rejected; otherwise the pattern is preserved verbatim. Leave it out only to wait for a background search (action "wait").',
 		}),
 		paths: Type.Optional(
 			Type.Union([
@@ -587,8 +587,8 @@ function formatSearchCall(
 		| undefined,
 	theme: typeof import("../../modes/interactive/theme/theme.js").theme,
 ): string {
-	if (args?.action === "wait") {
-		return `${theme.fg("toolTitle", theme.bold("search wait"))} ${theme.fg("accent", str(args.id) || "...")}`;
+	if (showsAsWait(args, "pattern")) {
+		return `${theme.fg("toolTitle", theme.bold("search wait"))} ${theme.fg("accent", str(args?.id) || "...")}`;
 	}
 	const pattern = str(args?.pattern);
 	const rawPaths = Array.isArray(args?.paths) ? args.paths.join(", ") : args?.paths;

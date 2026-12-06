@@ -18,6 +18,8 @@ interface WaitableTool {
 	readonly callOnly?: readonly [key: string, value: unknown];
 	readonly taskId: string;
 	readonly taskIdFormat: RegExp;
+	/** An ID of another tool's task: it never turns a call of this tool into a wait. */
+	readonly foreignId?: string;
 }
 
 const ABSENT = Symbol("absent");
@@ -32,7 +34,7 @@ const cwd = process.cwd();
 const bash = createBashToolDefinition(cwd);
 const read = createReadToolDefinition(cwd);
 const shellTask = { taskId: "task-1-0-2", taskIdFormat: /^task-\d/ };
-const historyTask = { taskId: "history-3", taskIdFormat: /^history-\d+$/ };
+const historyTask = { taskId: "history-3", taskIdFormat: /^history-\d+$/, foreignId: "task-1-0-2" };
 const waitableTools: readonly WaitableTool[] = [
 	{ tool: bash, required: ["command", "true"], callOnly: ["timeout", 5], ...shellTask },
 	{
@@ -63,12 +65,6 @@ function outcomeOf(tool: ToolDefinition, args: Args): Outcome {
 	}
 }
 
-function rejection(tool: ToolDefinition, args: Args): string {
-	const result = outcomeOf(tool, args);
-	assert.ok(!result.ok, JSON.stringify(args));
-	return result.message;
-}
-
 function* points(dimensions: readonly Dimension[]): Generator<Args> {
 	const [first, ...rest] = dimensions;
 	if (first === undefined) {
@@ -80,16 +76,12 @@ function* points(dimensions: readonly Dimension[]): Generator<Args> {
 	}
 }
 
-function removedKeys(message: string): string[] {
-	return /\bremove ([^;.]+)[;.]/.exec(message)?.[1].split(/, | and /) ?? [];
-}
-
 function isValidBudget(value: unknown): boolean {
 	return value === undefined || value === null || value === 50 || value === "50";
 }
 
 test(
-	"bash, powershell, read and search keep every call-shape invariant over the finite argument quotient (#6971)",
+	"bash, powershell, read and search run the call or the wait a call names, and refuse only unclear calls with every fix (#6971, #7188)",
 	() => {
 		const failures = new Map<string, { count: number; first: string }>();
 		for (const spec of waitableTools) {
@@ -109,9 +101,9 @@ test(
 			};
 			const dimensions: Dimension[] = [
 				["action", [ABSENT, null, "wait", "other"]],
-				["id", [ABSENT, null, spec.taskId, "", 7]],
+				["id", [ABSENT, null, spec.taskId, "", "  ", 7, ...(spec.foreignId ? [spec.foreignId] : [])]],
 				["budgetMs", [ABSENT, null, 50, "50", -1]],
-				[requiredKey, [ABSENT, null, requiredValue]],
+				[requiredKey, [ABSENT, null, requiredValue, ""]],
 				["wait", [ABSENT, null, { kind: "background" }, BOGUS_WAIT]],
 				...(spec.callOnly ? [[spec.callOnly[0], [ABSENT, null, spec.callOnly[1]]] as const] : []),
 				[UNKNOWN_KEY, [ABSENT, 1]],
@@ -119,13 +111,36 @@ test(
 			for (const args of points(dimensions)) {
 				const result = outcome(args);
 				const present = (key: string) => Object.hasOwn(args, key) && args[key] !== null;
+				const namesCall = args[requiredKey] === requiredValue;
+				const idText = typeof args.id === "string" && args.id.trim() !== "" ? args.id : undefined;
+				const namesTask = idText !== undefined && spec.taskIdFormat.test(idText.trim());
+				const waitAction = !present("action") || args.action === "wait";
 				for (const key of Object.keys(args).filter((name) => args[name] === null)) {
 					const omitted = Object.fromEntries(Object.entries(args).filter(([name]) => name !== key));
-					if (!isDeepStrictEqual(outcome(omitted), result)) fail("I1 NullEquivalence", args, key);
+					if (!isDeepStrictEqual(outcome(omitted), result)) fail("NullEquivalence", args, key);
 				}
 				const reversed = outcome(Object.fromEntries(Object.entries(args).reverse()));
 				if (reversed.ok !== result.ok || (result.ok && !isDeepStrictEqual(reversed, result))) {
-					fail("I8 OrderIndependence", args, reversed);
+					fail("OrderIndependence", args, reversed);
+				}
+				// A call that names its work and no task of this tool runs as that call, keeping its own fields.
+				if (namesCall && !namesTask && args.wait !== BOGUS_WAIT && !present(UNKNOWN_KEY)) {
+					const expected: Args = { [requiredKey]: requiredValue };
+					if (present("wait")) expected.wait = args.wait;
+					if (spec.callOnly && present(spec.callOnly[0])) expected[spec.callOnly[0]] = spec.callOnly[1];
+					if (!result.ok || !isDeepStrictEqual(result.value, expected)) fail("CallRuns", args, result);
+				}
+				// A task ID with no call field waits, leaving out the call's own fields.
+				if (
+					!namesCall &&
+					idText !== undefined &&
+					waitAction &&
+					isValidBudget(args.budgetMs) &&
+					!present(UNKNOWN_KEY)
+				) {
+					const expected: Args = { action: "wait", id: idText };
+					if (present("budgetMs")) expected.budgetMs = 50;
+					if (!result.ok || !isDeepStrictEqual(result.value, expected)) fail("WaitRuns", args, result);
 				}
 				if (result.ok) {
 					const { value } = result;
@@ -140,62 +155,72 @@ test(
 						Object.hasOwn(value, requiredKey) &&
 						!("id" in value) &&
 						!("budgetMs" in value);
-					if (!waitShape && !callShape) fail("I2 ModeSoundness", args, value);
-					if (!isDeepStrictEqual(outcome(value), result)) fail("I3 Idempotence", args, outcome(value));
+					if (!waitShape && !callShape) fail("ModeSoundness", args, value);
+					if (namesCall && namesTask) fail("AmbiguousRefused", args, value);
+					if (!isDeepStrictEqual(outcome(value), result)) fail("Idempotence", args, outcome(value));
 					continue;
 				}
 				const { message } = result;
+				if (message.includes(`remove ${requiredKey}`)) fail("NeverRemovesTheWork", args, message);
 				const example = EXAMPLE_WAIT.exec(message)?.[1];
 				if (
 					example !== undefined &&
 					(!spec.taskIdFormat.test(example) || !outcome({ action: "wait", id: example }).ok)
 				) {
-					fail("I6 ExampleValidity", args, message);
+					fail("ExampleValidity", args, message);
 				}
 				const mode = PREPARE_ERROR.exec(message)?.[1];
 				if (mode === undefined) continue;
-				if (message.includes("\n")) fail("I7 SingleLine", args, message);
-				if (example === undefined) fail("I6 ExampleValidity", args, message);
+				if (message.includes("\n")) fail("SingleLine", args, message);
+				if (namesCall && namesTask) {
+					// Both corrected calls are shown, and each, sent as shown, is accepted as what it says.
+					const call = Object.fromEntries(
+						Object.entries(args).filter(
+							([key, value]) => !WAIT_KEYS.has(key) && value !== null && value !== "" && key !== UNKNOWN_KEY,
+						),
+					);
+					const wait = {
+						action: "wait",
+						id: idText,
+						...(isValidBudget(args.budgetMs) && present("budgetMs") ? { budgetMs: args.budgetMs } : {}),
+					};
+					if (!message.includes(`leave out action, id and budgetMs: ${tool.name}({ ${requiredKey}: `)) {
+						fail("AmbiguityShowsCall", args, message);
+					}
+					if (!message.includes(`send only: ${tool.name}({ action: "wait", id: "${idText}"`)) {
+						fail("AmbiguityShowsWait", args, message);
+					}
+					if (args.wait !== BOGUS_WAIT && !outcome(call).ok) fail("AmbiguityCallRepairs", args, call);
+					if (!outcome(wait).ok) fail("AmbiguityWaitRepairs", args, wait);
+					continue;
+				}
+				if (example === undefined) fail("ExampleValidity", args, message);
 				const expected: string[] = [];
 				let repair: Args;
-				if (present("action")) {
-					if (mode !== "wait") fail("I4 DiagnosisCompleteness (mode label)", args, message);
-					const extraKeys = Object.keys(args).filter((key) => present(key) && !WAIT_KEYS.has(key));
-					if (!isDeepStrictEqual(new Set(removedKeys(message)), new Set(extraKeys))) {
-						fail("I5 RemoveClauseExactness", args, message);
-					}
-					if (args.action !== "wait") expected.push('action must be "wait"');
-					if (!present("id")) expected.push("id is required");
-					else if (typeof args.id !== "string") expected.push("id must be");
-					if (!isValidBudget(args.budgetMs)) expected.push("budgetMs");
-					const onlyBadBudget = args.action === "wait" && typeof args.id === "string" && extraKeys.length === 0;
-					if (onlyBadBudget && !BUDGET_ONLY_ERROR.test(message)) fail("I9 BudgetOnlyCompat", args, message);
+				if (mode === "wait") {
+					if (namesCall) fail("WaitErrorOnCall", args, message);
+					if (present("action") && args.action !== "wait") expected.push('action must be "wait"');
+					if (idText === undefined && typeof args.id !== "number") expected.push("id is required");
+					if (typeof args.id === "number") expected.push("id must be");
+					const onlyBadBudget = waitAction && idText !== undefined && !isValidBudget(args.budgetMs);
+					if (onlyBadBudget && !BUDGET_ONLY_ERROR.test(message)) fail("BudgetOnlyCompat", args, message);
 					repair = {
 						action: "wait",
-						id: typeof args.id === "string" ? args.id : example,
+						id: idText ?? example,
 						...(present("budgetMs") && isValidBudget(args.budgetMs) ? { budgetMs: args.budgetMs } : {}),
 					};
 				} else {
-					if (mode === "wait") fail("I4 DiagnosisCompleteness (mode label)", args, message);
-					if (!isDeepStrictEqual(removedKeys(message), present(UNKNOWN_KEY) ? [UNKNOWN_KEY] : [])) {
-						fail("I5 RemoveClauseExactness", args, message);
-					}
-					const waitOnlyKeys = ["id", "budgetMs"].filter(present);
-					if (waitOnlyKeys.length > 0) {
-						expected.push(`${waitOnlyKeys.join(" and ")} ${waitOnlyKeys.length === 1 ? "goes" : "go"} only with`);
-					}
-					if (!present(requiredKey)) expected.push(`${requiredKey} is required`);
-					if (args.wait === BOGUS_WAIT) expected.push("wait must be");
+					if (present(requiredKey) && args[requiredKey] !== "") fail("CallErrorOnCall", args, message);
+					expected.push(`${requiredKey} is required`);
 					repair = Object.fromEntries(
 						Object.entries({ ...args, [requiredKey]: requiredValue }).filter(
-							([key, value]) =>
-								!WAIT_KEYS.has(key) && !removedKeys(message).includes(key) && value !== BOGUS_WAIT,
+							([key, value]) => !WAIT_KEYS.has(key) && key !== UNKNOWN_KEY && value !== BOGUS_WAIT,
 						),
 					);
 				}
 				const missing = expected.filter((phrase) => !message.includes(phrase));
-				if (missing.length > 0) fail("I4 DiagnosisCompleteness", args, { missing, message });
-				if (!outcome(repair).ok) fail("I10 OneShotRepair", args, { message, repair, after: outcome(repair) });
+				if (missing.length > 0) fail("DiagnosisCompleteness", args, { missing, message });
+				if (!outcome(repair).ok) fail("OneShotRepair", args, { message, repair, after: outcome(repair) });
 			}
 		}
 		assert.deepEqual(Object.fromEntries(failures), {});
@@ -204,30 +229,31 @@ test(
 );
 
 test("read names the missing id of a wait and where else to wait (#6971)", () => {
-	const message = rejection(read, { action: "wait" });
-	assert.match(message, /^Invalid read wait: id is required\. /);
-	assert.match(message, /\{ action: "wait", id: "history-3" \}/);
-	assert.match(message, /\bbash\b/);
-	assert.match(message, /\bsubagent\b/);
+	const result = outcomeOf(read, { action: "wait" });
+	assert.ok(!result.ok);
+	assert.match(result.message, /^Invalid read wait: id is required\. /);
+	assert.match(result.message, /\{ action: "wait", id: "history-3" \}/);
+	assert.match(result.message, /\bbash\b/);
+	assert.match(result.message, /\bsubagent\b/);
 	assert.equal(outcomeOf(read, { action: "wait", id: "history-3" }).ok, true);
 });
 
-test("bash names exactly the call fields mixed into a wait, and the corrected wait passes (#6971)", () => {
-	const cases: ReadonlyArray<readonly [Args, string, Args]> = [
-		[{ action: "wait", id: "task-1-99-13", timeout: 120 }, "remove timeout.", { action: "wait", id: "task-1-99-13" }],
+test("bash waits for the task a call names and leaves out the call fields mixed into it (#6971, #7188)", () => {
+	const cases: ReadonlyArray<readonly [Args, Args]> = [
+		[
+			{ action: "wait", id: "task-1-99-13", timeout: 120 },
+			{ action: "wait", id: "task-1-99-13" },
+		],
 		[
 			{ action: "wait", id: "task-1-197-15", timeout: 900, wait: { kind: "foreground", budgetMs: 1000 } },
-			"remove timeout and wait.",
-			{ action: "wait", id: "task-1-197-15", budgetMs: 1000 },
+			{ action: "wait", id: "task-1-197-15" },
 		],
 		[
 			{ action: "wait", id: "task-1-238-2", budgetMs: 1000, cwd: "/tmp" },
-			"remove cwd.",
 			{ action: "wait", id: "task-1-238-2", budgetMs: 1000 },
 		],
 	];
-	for (const [args, clause, corrected] of cases) {
-		assert.ok(rejection(bash, args).startsWith(`Invalid shell wait: ${clause} `), JSON.stringify(args));
-		assert.deepEqual(outcomeOf(bash, corrected), { ok: true, value: corrected });
+	for (const [args, prepared] of cases) {
+		assert.deepEqual(outcomeOf(bash, args), { ok: true, value: prepared }, JSON.stringify(args));
 	}
 });

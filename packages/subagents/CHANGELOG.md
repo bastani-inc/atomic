@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- `subagent` with `action: "wait"`, a `task` or `tasks`, and no task ID launches the task instead of being refused, and a wait ignores fields it doesn't use, such as `wait` or `cwd`, instead of naming them as errors. A call with both a task and a task ID is refused with the corrected launch and wait ([#7188](https://github.com/bastani-inc/atomic/issues/7188))
 - A session that launches many subagents now keeps one copy of the commands its finished children's chats offer (their skills, prompt templates and extension commands), shared by every child that had the same ones, instead of a copy for each child. Each finished child the session still lists now takes about 20 KiB less memory, nearly a third less than before ([#7108](https://github.com/bastani-inc/atomic/pull/7108))
 
 - A launch card of many parallel subagents formats again only the rows of children whose status changed, also when the engine builds the card anew for a frame, and a subagent's chat finds its child's record without searching every record and session entry each time it reads its status ([#7120](https://github.com/bastani-inc/atomic/pull/7120))

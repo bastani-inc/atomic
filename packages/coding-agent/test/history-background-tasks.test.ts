@@ -796,7 +796,7 @@ describe("background history tasks", () => {
 		assert.match(t.textOf(plain), /@bastani\/atomic/);
 	});
 
-	it("still strictly rejects genuinely invalid read and search arguments", async () => {
+	it("still rejects read and search arguments that name no call, an unclear call, or an invalid value (#7188)", async () => {
 		const { store } = await gatedStore();
 		const t = tools(store);
 		const readTool = createReadToolDefinition(PROJECT, { historyTasks: () => t.registry });
@@ -808,13 +808,10 @@ describe("background history tasks", () => {
 			{ action: "wait" },
 			{ action: "wait", id: null },
 			{ action: "wait", id: 123 },
+			{ action: "wait", id: "" },
 			{ action: "wait", id: "history-1", path: "history://sessions" },
-			{ action: "wait", id: "history-1", wait: { kind: "background" } },
-			{ action: "wait", id: "history-1", extra: null },
 			{ action: "bogus", id: "history-1" },
-			{ action: "bogus", path: "history://sessions" },
 			{ path: "history://sessions", id: "history-1" },
-			{ path: "history://sessions", budgetMs: 0 },
 			{ path: "history://sessions", wait: { kind: "background", budgetMs: 100 } },
 			{ path: "history://sessions", wait: { kind: "background", budgetMs: 0 } },
 			{ path: "history://sessions", wait: { kind: "foreground", budgetMs: -1 } },
@@ -836,13 +833,8 @@ describe("background history tasks", () => {
 			{ action: "wait" },
 			{ action: "wait", id: null },
 			{ action: "wait", id: "history-1", pattern: "NEEDLE" },
-			{ action: "wait", id: "history-1", paths: "history://sessions" },
-			{ action: "wait", id: "history-1", wait: { kind: "background" } },
-			{ action: "wait", id: "history-1", i: true },
-			{ action: "wait", id: "history-1", extra: null },
 			{ action: "bogus", id: "history-1" },
 			{ pattern: "NEEDLE", id: "history-1" },
-			{ pattern: "NEEDLE", budgetMs: 10 },
 			{ pattern: "NEEDLE", wait: { kind: "background", budgetMs: 100 } },
 			{ pattern: "NEEDLE", wait: { kind: "foreground", budgetMs: -1 } },
 			{ pattern: "NEEDLE", wait: { kind: "foreground", budgetMs: "1e2" } },

@@ -278,8 +278,12 @@ export class HistoryTaskRegistry {
 
 	private lookup(id: string): HistoryTask {
 		const task = this.running.get(id) ?? this.finished.get(id);
-		if (!task) throw new Error(`Unknown history task ${id}: it was never started here, or it ended long ago`);
-		return task;
+		if (task) return task;
+		if (!HISTORY_TASK_ID.test(id))
+			throw new Error(
+				`${id} is not a history task: read and search wait only for history:// reads and searches, whose task IDs look like history-3. Wait for a shell command with bash({ action: "wait", id: "${id}" }) and for a subagent with subagent({ action: "wait", id: "${id}" }).`,
+			);
+		throw new Error(`Unknown history task ${id}: it was never started here, or it ended long ago`);
 	}
 
 	/** Observes a history task for `budgetMs` (the owner's automatic budget when omitted) or until it settles. */
@@ -339,13 +343,17 @@ export const historyWaitActionProperties = {
 		type: "string",
 		enum: ["wait"],
 		description:
-			'Set to "wait" only to wait for a history:// read or search that continued in the background, instead of starting a new call. It is not a general sleep: it cannot wait for shell commands, subagents or a fixed time. A wait takes only action, id and budgetMs.',
+			'Leave out (or null) for a normal call. Set to "wait" only to wait for a history:// read or search that returned a task ID such as history-3; a wait reads only id and budgetMs. It cannot wait for shell commands, subagents or a fixed time.',
 	},
 	id: {
 		type: "string",
-		description: 'Required with action "wait": the task ID a background history:// call returned, such as history-3.',
+		description:
+			'Only with action "wait": the task ID a background history:// call returned, such as history-3. Leave out (or null) otherwise.',
 	},
-	budgetMs: { ...waitBudgetSchema, description: `With action "wait" only. ${waitBudgetSchema.description}` },
+	budgetMs: {
+		...waitBudgetSchema,
+		description: `Only with action "wait"; leave out (or null) otherwise. ${waitBudgetSchema.description}`,
+	},
 } as const;
 
 export type HistoryWaitInput = { action: "wait"; id: string; budgetMs?: number };
@@ -362,6 +370,8 @@ export function prepareHistoryAwareInput<T>(
 	optionalCallKeys: readonly string[] = ["wait"],
 ): T {
 	return prepareWaitableToolInput<T>(args, {
+		toolName: tool,
+		isTaskId: (id) => HISTORY_TASK_ID.test(id),
 		requiredKey: required,
 		optionalCallKeys,
 		waitLabel: `${tool} wait`,
