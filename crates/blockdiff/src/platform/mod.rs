@@ -260,6 +260,21 @@ pub fn probe_capabilities(dir: &Path) -> Result<CapabilityReport, BlockdiffError
 	}
 }
 
+/// Clones `source` into the new file `destination` on the same volume by sharing its blocks, copying no data: ReFS
+/// and Dev Drive block cloning on Windows (see `windows::clone_file`). `Ok(false)` means the volume can't share
+/// blocks and nothing was created. Other operating systems return `Unsupported`.
+pub fn clone_file(source: &Path, destination: &Path) -> Result<bool, BlockdiffError> {
+	#[cfg(windows)]
+	{
+		windows::clone_file(source, destination)
+	}
+	#[cfg(not(windows))]
+	{
+		let _ = (source, destination);
+		Err(BlockdiffError::unsupported("block-cloning a file is only implemented on Windows"))
+	}
+}
+
 /// Reads the filesystem extent map of a regular file for `view`.
 pub fn file_extents(path: &Path) -> Result<Vec<FileExtent>, BlockdiffError> {
 	#[cfg(target_os = "linux")]

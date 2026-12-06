@@ -898,6 +898,7 @@ module.exports.AgentTaskKind = nativeBinding.AgentTaskKind
 module.exports.BlockdiffActiveEngine = nativeBinding.BlockdiffActiveEngine
 module.exports.blockdiffApply = nativeBinding.blockdiffApply
 module.exports.blockdiffBlockHashes = nativeBinding.blockdiffBlockHashes
+module.exports.blockdiffCloneFile = nativeBinding.blockdiffCloneFile
 module.exports.blockdiffCreate = nativeBinding.blockdiffCreate
 module.exports.BlockdiffEngine = nativeBinding.BlockdiffEngine
 module.exports.blockdiffHashSegments = nativeBinding.blockdiffHashSegments
