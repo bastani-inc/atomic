@@ -1153,11 +1153,13 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 			let serializedBody: Middleware | undefined;
 			const send = (body: ThreadedParams) => {
 				const wire = { ...body, stream: true as const };
-				// The JSON of the request as the SDK would encode it, reusing the conversation's previous request's JSON
-				// for each unchanged message. The SDK moves some fields out of the body itself, so it encodes those.
-				const encoded = SDK_MOVED_FIELDS.some((field) => Object.hasOwn(wire, field))
-					? undefined
-					: options?.[requestBodyEncoding]?.encode(wire, "messages");
+				// The bytes of the request as the SDK would encode it, reusing the conversation's previous request's
+				// encoding of each unchanged message. The SDK moves some fields out of the body itself, so it encodes
+				// those, and a fork's first request, whose JSON text a middleware rewrites, is encoded by the SDK too.
+				const encoded =
+					serializedBody !== undefined || SDK_MOVED_FIELDS.some((field) => Object.hasOwn(wire, field))
+						? undefined
+						: options?.[requestBodyEncoding]?.encode(wire, "messages");
 				const sent =
 					encoded === undefined
 						? requestOptions

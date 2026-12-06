@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { streamSimple as streamAnthropic } from "../src/api/anthropic-messages.ts";
+import { stageAnthropicSerializedBody } from "../src/api/anthropic-serialized-body.ts";
 import { streamSimple as streamAzureOpenAIResponses } from "../src/api/azure-openai-responses.ts";
 import { streamSimple as streamOpenAIResponses } from "../src/api/openai-responses.ts";
 import type {
@@ -72,7 +73,11 @@ interface Sent {
 /** A fetch that records each request body and rejects the request, which ends the stream with an error. */
 function recordingFetch(sent: Sent[]): FetchFunction {
 	return vi.fn<FetchFunction>(async (_input, init) => {
-		sent.push({ body: String(init?.body), contentType: new Headers(init?.headers).get("content-type") });
+		const body = init?.body;
+		sent.push({
+			body: body instanceof Uint8Array ? new TextDecoder("utf-8", { fatal: true }).decode(body) : String(body),
+			contentType: new Headers(init?.headers).get("content-type"),
+		});
 		return new Response(
 			JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "recorded" } }),
 			{
@@ -110,7 +115,7 @@ describe("request bodies with the previous request's JSON reused", () => {
 			);
 		}
 		expect(encode).toHaveBeenCalledTimes(8 * 10);
-		expect(encode.mock.results.every((result) => typeof result.value === "string")).toBe(true);
+		expect(encode.mock.results.every((result) => result.value instanceof Uint8Array)).toBe(true);
 	});
 
 	test("an Anthropic request whose payload hook adds fields the SDK moves out of the body sends what the SDK sends", async () => {
@@ -137,5 +142,33 @@ describe("request bodies with the previous request's JSON reused", () => {
 			expect(reused.map((request) => request.body)).toEqual(plain.map((request) => request.body));
 			expect(reused[0]!.body).not.toContain(Object.keys(fields)[0]);
 		}
+	});
+
+	test("an Anthropic request whose JSON text a fork's middleware rewrites is encoded by the SDK, and rewritten", async () => {
+		const [, api, send] = providers[0]!;
+		const turns = conversation(7, 3, api);
+		const encoding = new RequestBodyEncoding();
+		const sent: Sent[] = [];
+		await send(turns[1]!, {
+			apiKey: "test-key",
+			maxRetries: 0,
+			fetch: recordingFetch(sent),
+			[requestBodyEncoding]: encoding,
+		}).result();
+		await send(turns[2]!, {
+			apiKey: "test-key",
+			maxRetries: 0,
+			fetch: recordingFetch(sent),
+			[requestBodyEncoding]: encoding,
+			onPayload: (payload: unknown) => {
+				stageAnthropicSerializedBody(payload as object, (json) =>
+					json.replace('"stream":true', '"stream":true,"rewritten":true'),
+				);
+				return undefined;
+			},
+		}).result();
+		expect(sent).toHaveLength(2);
+		expect(sent[0]!.body).not.toContain('"rewritten":true');
+		expect(sent[1]!.body).toContain('"rewritten":true');
 	});
 });

@@ -268,8 +268,8 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 			const requestOptions = { ...sdkTimerBackstop(options?.timeoutMs), signal: streamDeadline.signal, maxRetries: 0 };
 			const createRequest = (requestParams: ResponseCreateParamsStreaming) => {
 				streamAttempt.begin();
-				// The JSON of the request as the SDK would encode it, reusing the conversation's previous request's JSON
-				// for each unchanged input item.
+				// The bytes of the request as the SDK would encode it, reusing the conversation's previous request's
+				// encoding of each unchanged input item.
 				const body = options?.[requestBodyEncoding]?.encode(requestParams, "input");
 				const sent =
 					body === undefined

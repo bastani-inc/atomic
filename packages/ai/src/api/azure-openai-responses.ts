@@ -123,8 +123,8 @@ export const stream: StreamFunction<"azure-openai-responses", AzureOpenAIRespons
 			if (nextParams !== undefined) {
 				params = nextParams as ResponseCreateParamsStreaming;
 			}
-			// The JSON of the request as the SDK would encode it, reusing the conversation's previous request's JSON for
-			// each unchanged input item.
+			// The bytes of the request as the SDK would encode it, reusing the conversation's previous request's encoding
+			// of each unchanged input item.
 			const body = options?.[requestBodyEncoding]?.encode(params, "input");
 			const requestOptions = {
 				...sdkTimerBackstop(options?.timeoutMs),
