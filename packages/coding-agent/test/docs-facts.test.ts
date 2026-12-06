@@ -588,6 +588,11 @@ describe("docs facts check on a small repository", () => {
 				"",
 				"#[cfg(test)]",
 				"mod tests {",
+				"\tfn braces<'a>(text: &'a str) -> char {",
+				'\t\tlet _ = ("}", text);',
+				"\t\t'}'",
+				"\t}",
+				"",
 				"\t#[test]",
 				"\tfn reads_the_xfs_mount() {",
 				'\t\tlet _ = std::env::var("ATOMIC_FIXTURE_XFS_DIR");',
@@ -599,11 +604,90 @@ describe("docs facts check on a small repository", () => {
 				'\tlet _ = std::env::var("ATOMIC_FIXTURE_UNIX_DIR");',
 				"}",
 				"",
+				"#[cfg(test)]",
+				"fn multiline_helper(",
+				"\tvalue: u32,",
+				") -> u32 {",
+				"\tlet first = value + 1;",
+				'\tlet _ = std::env::var("ATOMIC_FIXTURE_LATE_TEST");',
+				"\tfirst",
+				"}",
+				"",
+				"#[cfg(all(",
+				"\ttest,",
+				'\ttarget_os = "linux"',
+				"))]",
+				"mod linux_tests {",
+				'\tconst NAME: &str = "ATOMIC_FIXTURE_LINUX_TEST";',
+				"\tfn reads() {",
+				'\t\tlet _ = std::env::var("ATOMIC_FIXTURE_LINUX_TEST");',
+				"\t}",
+				"}",
+				"",
 				"#[cfg(not(test))]",
 				"fn shipped_helper() {",
 				'\tlet _ = std::env::var("ATOMIC_FIXTURE_SHIPPED");',
 				"}",
+				"",
+				'#[cfg(all(unix, any(test, feature = "probe")))]',
+				"fn probe_helper() {",
+				'\tlet _ = std::env::var("ATOMIC_FIXTURE_PROBE");',
+				"}",
+				"",
+				"pub fn spawn_args(request: &Request) -> Args {",
+				"\tArgs {",
+				"\t\t#[cfg(test)]",
+				"\t\trefuse: request.refuse,",
+				'\t\thome: std::env::var("ATOMIC_FIXTURE_FIELD_AFTER").ok(),',
+				"\t\tmask: unsafe { std::mem::zeroed() },",
+				"\t}",
+				"}",
+				"",
+				"pub fn route(sink: Sink) {",
+				"\tmatch sink {",
+				"\t\t#[cfg(test)]",
+				"\t\tSink::Probe(probe) => {",
+				'\t\t\tlet _ = std::env::var("ATOMIC_FIXTURE_ARM_TEST");',
+				"\t\t},",
+				"\t\tSink::Host => {",
+				'\t\t\tlet _ = std::env::var("ATOMIC_FIXTURE_ARM_AFTER");',
+				"\t\t},",
+				"\t}",
+				"}",
+				"",
+				"#[cfg(test)]",
+				"fn generic_helper<",
+				"\tA,",
+				"\tB,",
+				">(a: A, b: B) {",
+				'\tlet _ = std::env::var("ATOMIC_FIXTURE_GENERIC_TEST");',
+				"}",
+				"",
+				'pub const AFTER: &str = "ATOMIC_FIXTURE_TAIL";',
+				'pub fn tail() { let _ = std::env::var("ATOMIC_FIXTURE_TAIL"); }',
+				"",
+				"#[cfg(test)]",
+				'#[path = "probe_checks.rs"]',
+				"mod probe_tests;",
+				"",
+				"#[cfg(test)]",
+				"mod helpers;",
+				"",
+				"mod shipped_mod;",
 			].join("\n"),
+		);
+		write(
+			"crates/fixture/src/probe_checks.rs",
+			'fn check() { let _ = std::env::var("ATOMIC_FIXTURE_PATH_TEST"); }\n',
+		);
+		write(
+			"crates/fixture/src/helpers.rs",
+			'mod deep;\nfn help() { let _ = std::env::var("ATOMIC_FIXTURE_HELPER_TEST"); }\n',
+		);
+		write("crates/fixture/src/helpers/deep.rs", 'fn deep() { let _ = std::env::var("ATOMIC_FIXTURE_DEEP_TEST"); }\n');
+		write(
+			"crates/fixture/src/shipped_mod.rs",
+			'pub fn read() { let _ = std::env::var("ATOMIC_FIXTURE_MOD_SHIPPED"); }\n',
 		);
 		write("install.ps1", '[Environment]::SetEnvironmentVariable("ATOMIC_FIXTURE_REFRESH", $null, "User")\n');
 		write(
@@ -624,10 +708,15 @@ describe("docs facts check on a small repository", () => {
 		assert.ok(!real.cliFlags.has("--git-common-dir"), "a Git argument is not an atomic flag");
 		assert.deepEqual([...real.snapshotFlags.keys()].sort(), ["base verify", "collect"]);
 		assert.deepEqual([...real.envReads.keys()].sort(), [
+			"ATOMIC_FIXTURE_ARM_AFTER",
 			"ATOMIC_FIXTURE_CRASH",
 			"ATOMIC_FIXTURE_DEBUG",
+			"ATOMIC_FIXTURE_FIELD_AFTER",
+			"ATOMIC_FIXTURE_MOD_SHIPPED",
+			"ATOMIC_FIXTURE_PROBE",
 			"ATOMIC_FIXTURE_ROOT",
 			"ATOMIC_FIXTURE_SHIPPED",
+			"ATOMIC_FIXTURE_TAIL",
 		]);
 		assert.ok(real.envNames.has("ATOMIC_FIXTURE_MARKER"), "a variable Atomic sets is a known name");
 		assert.ok(!real.envReads.has("ATOMIC_FIXTURE_REFRESH"), "clearing a variable is not a read");
@@ -636,13 +725,28 @@ describe("docs facts check on a small repository", () => {
 		assert.ok(real.sourceSubcommands.has("install"));
 	});
 
-	it("counts reads inside Rust test items as test reads, not shipped ones", () => {
+	it("counts reads inside Rust items and module files that only test builds compile as test reads", () => {
 		const real = collectCodeFacts(root);
-		for (const name of ["ATOMIC_FIXTURE_XFS_DIR", "ATOMIC_FIXTURE_UNIX_DIR"]) {
+		for (const name of [
+			"ATOMIC_FIXTURE_XFS_DIR",
+			"ATOMIC_FIXTURE_UNIX_DIR",
+			"ATOMIC_FIXTURE_LATE_TEST",
+			"ATOMIC_FIXTURE_LINUX_TEST",
+			"ATOMIC_FIXTURE_ARM_TEST",
+			"ATOMIC_FIXTURE_GENERIC_TEST",
+			"ATOMIC_FIXTURE_PATH_TEST",
+			"ATOMIC_FIXTURE_HELPER_TEST",
+			"ATOMIC_FIXTURE_DEEP_TEST",
+		]) {
 			assert.ok(!real.envReads.has(name), `${name} is read only by tests`);
 			assert.ok(real.testEnvVars.has(name), `${name} is a test variable`);
 		}
-		assert.equal(real.envReads.get("ATOMIC_FIXTURE_SHIPPED"), "crates/fixture/src/lib.rs:20");
+		assert.equal(real.envReads.get("ATOMIC_FIXTURE_SHIPPED"), "crates/fixture/src/lib.rs:45");
+		assert.equal(
+			real.envReads.get("ATOMIC_FIXTURE_PROBE"),
+			"crates/fixture/src/lib.rs:50",
+			"a build without tests compiles an item under any(test, feature)",
+		);
 	});
 
 	it("knows exported constants that look like variables, and where settings, RPC commands and events are defined", () => {

@@ -9,8 +9,8 @@
  * assignments), up to a pipe or command list. Not checked: commands run through another program (`npx`, `bunx`,
  * `xargs`), inside `$(…)`, or built from shell variables; flag values; the meaning of prose around them; and, on the
  * docs site, `npm run` without `--workspace`, which is the reader's own project. Variables read only by tests,
- * including Rust items under `#[cfg(test)]`, don't count as read, and exported constants named like variables
- * (`PI_AI_VERSION`) aren't variables.
+ * including Rust code that only test builds compile (items and module files under a `cfg` that needs `test`), don't
+ * count as read, and exported constants named like variables (`PI_AI_VERSION`) aren't variables.
  *
  * Run it with `bun run scripts/check-docs-facts.ts` from packages/coding-agent (part of `npm run docs:check`); see
  * "Check docs against the code" in CONTRIBUTING.md. A name the code can't show, such as an example variable a reader
@@ -957,34 +957,193 @@ function stripComment(line: string): string {
 	return trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("/*") ? "" : line;
 }
 
+type CfgPredicate =
+	| { readonly kind: "option"; readonly name: string }
+	| { readonly kind: "all" | "any" | "not"; readonly items: readonly CfgPredicate[] };
+
+/** Parses a `cfg(…)` predicate such as `all(unix, any(test, feature = "x"))`; undefined when it isn't one. */
+function parseCfg(text: string): CfgPredicate | undefined {
+	const tokens = text.match(/"(?:\\.|[^"\\])*"|[A-Za-z_]\w*|[(),=]/g) ?? [];
+	let at = 0;
+	const predicate = (): CfgPredicate | undefined => {
+		const name = tokens[at++];
+		if (name === undefined || !/^[A-Za-z_]/.test(name)) return undefined;
+		if (tokens[at] === "=") {
+			at++;
+			const value = tokens[at++];
+			return value?.startsWith('"') ? { kind: "option", name: `${name}=${value}` } : undefined;
+		}
+		if (tokens[at] !== "(") return { kind: "option", name };
+		if (name !== "all" && name !== "any" && name !== "not") return undefined;
+		at++;
+		const items: CfgPredicate[] = [];
+		while (tokens[at] !== ")") {
+			const item = predicate();
+			if (item === undefined) return undefined;
+			items.push(item);
+			if (tokens[at] === ",") at++;
+			else if (tokens[at] !== ")") return undefined;
+		}
+		at++;
+		return name === "not" && items.length !== 1 ? undefined : { kind: name, items };
+	};
+	const parsed = predicate();
+	return parsed !== undefined && at === tokens.length ? parsed : undefined;
+}
+
+/** True when no build without `test` compiles code under this predicate, whatever its other options are. */
+function onlyInTestBuilds(predicate: CfgPredicate): boolean {
+	const options = new Set<string>();
+	const collect = (node: CfgPredicate): void => {
+		if (node.kind === "option") {
+			if (node.name !== "test") options.add(node.name);
+		} else node.items.forEach(collect);
+	};
+	collect(predicate);
+	const names = [...options];
+	// More than 12 other options is no build file's cfg; treat such an item as shipped.
+	if (names.length > 12) return false;
+	const holds = (node: CfgPredicate, enabled: ReadonlySet<string>): boolean => {
+		if (node.kind === "option") return enabled.has(node.name);
+		if (node.kind === "not") return !holds(node.items[0]!, enabled);
+		if (node.kind === "all") return node.items.every((item) => holds(item, enabled));
+		return node.items.some((item) => holds(item, enabled));
+	};
+	for (let mask = 0; mask < 2 ** names.length; mask++) {
+		const enabled = new Set(names.filter((_, index) => (mask >> index) & 1));
+		if (holds(predicate, enabled)) return false;
+	}
+	return true;
+}
+
+/** A Rust item or `let` statement, as opposed to a struct field, match arm or argument that ends at a comma. */
+const RUST_ITEM =
+	/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:unsafe|async|const|extern(?:\s+"[^"]*")?)\s+)*(?:fn|mod|impl|struct|enum|union|trait|use|const|static|type|let|extern|macro_rules!)\b/;
+
 /**
- * Splits a rustfmt-formatted Rust file into its shipped lines and the lines of items under `#[cfg(test)]` or
- * `#[cfg(all(test, …))]`, blanking the other part's lines so line numbers stay. A block item ends at the first line
- * that is its own indentation followed by `}`.
+ * The index of the line where the code an attribute applies to ends, for code that starts at `start`: an item or `let`
+ * ends at its closing `}` or `;`; a struct field, match arm or argument ends at its `,` or at the bracket that closes
+ * around it. Strings, raw strings, character literals and comments are skipped.
  */
-function splitRustTests(content: string): { shipped: string; tests: string } {
+function rustItemEnd(lines: readonly string[], start: number): number {
+	let first = start;
+	while (first < lines.length && /^\s*(?:#\[.*\]\s*|\/\/.*)?$/.test(lines[first]!)) first++;
+	const item = RUST_ITEM.test(lines[first] ?? "");
+	let depth = 0;
+	let comment = 0;
+	let rawHashes: number | undefined;
+	let quoted = false;
+	for (let index = start; index < lines.length; index++) {
+		const line = lines[index]!;
+		for (let at = 0; at < line.length; at++) {
+			const char = line[at]!;
+			if (comment > 0) {
+				if (line.startsWith("*/", at)) comment--;
+				else if (line.startsWith("/*", at)) comment++;
+				else continue;
+				at++;
+			} else if (rawHashes !== undefined) {
+				if (char === '"' && line.startsWith("#".repeat(rawHashes), at + 1)) {
+					at += rawHashes;
+					rawHashes = undefined;
+				}
+			} else if (quoted) {
+				if (char === "\\") at++;
+				else if (char === '"') quoted = false;
+			} else if (line.startsWith("//", at)) {
+				break;
+			} else if (line.startsWith("/*", at)) {
+				comment++;
+				at++;
+			} else if (/^b?r#*"/.test(line.slice(at)) && !/\w/.test(line[at - 1] ?? "")) {
+				const open = /^b?r(#*)"/.exec(line.slice(at))!;
+				rawHashes = open[1]!.length;
+				at += open[0].length - 1;
+			} else if (char === '"') {
+				quoted = true;
+			} else if (char === "'") {
+				// A character literal; a lifetime such as 'a has no closing quote.
+				const literal = /^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^\\'])'/.exec(line.slice(at));
+				if (literal) at += literal[0].length - 1;
+			} else if (char === "{" || char === "(" || char === "[") {
+				depth++;
+			} else if (char === "}" || char === ")" || char === "]") {
+				depth--;
+				// A bracket that closes around the code ends it just before.
+				if (depth < 0) return line.slice(0, at).trim() === "" ? index - 1 : index;
+				if (depth === 0 && char === "}" && !continues(lines, index, at, item)) return index;
+			} else if (char === ";" && depth === 0) {
+				return index;
+			} else if (char === "," && depth === 0 && !item) {
+				return index;
+			}
+		}
+	}
+	return lines.length - 1;
+}
+
+/** After a `}` that closes the code's outermost brace, true when the code goes on, as in `} else {` or `}\n.map(…)`. */
+function continues(lines: readonly string[], index: number, at: number, item: boolean): boolean {
+	if (item && !/^\s*let\b/.test(lines[index]!)) return false;
+	const rest = lines[index]!.slice(at + 1).trim();
+	if (rest !== "") return !/^[,;]/.test(rest);
+	const next = lines.slice(index + 1).find((line) => line.trim() !== "");
+	return next !== undefined && /^\s*(?:else\b|\.|\?)/.test(next);
+}
+
+/**
+ * The files a Rust file's `mod NAME;` declaration may load: the `#[path]` file beside it, or `NAME.rs` or
+ * `NAME/mod.rs` in the file's own folder or in the folder named after it.
+ */
+function rustModuleFiles(file: string, declaration: string): string[] {
+	const name = /\bmod\s+(\w+)\s*;/.exec(declaration)?.[1];
+	if (name === undefined) return [];
+	const dir = path.posix.dirname(file);
+	const pathAttribute = /#\[path\s*=\s*"([^"]+)"\]/.exec(declaration)?.[1];
+	if (pathAttribute !== undefined) return [path.posix.normalize(path.posix.join(dir, pathAttribute))];
+	const dirs = [dir, path.posix.join(dir, path.posix.basename(file, ".rs"))];
+	return dirs.flatMap((folder) => [`${folder}/${name}.rs`, `${folder}/${name}/mod.rs`]);
+}
+
+/**
+ * Splits a Rust file into its shipped lines and the lines of code only test builds compile, such as items under
+ * `#[cfg(test)]` or `#[cfg(all(test, unix))]`, blanking the other part's lines so line numbers stay. Also returns
+ * the files of modules declared that way (`#[cfg(test)] mod tests;`).
+ */
+function splitRustTests(file: string, content: string): { shipped: string; tests: string; testModules: string[] } {
 	const lines = content.split("\n");
 	const test = new Set<number>();
+	const testModules: string[] = [];
 	for (let index = 0; index < lines.length; index++) {
-		const cfg = /^\s*#\[cfg\((.*)\)\]\s*$/.exec(lines[index]!)?.[1];
-		if (cfg === undefined || !(cfg === "test" || (cfg.startsWith("all(") && /(?<!not\()\btest\b/.test(cfg))))
-			continue;
-		let item = index + 1;
-		while (item < lines.length && /^\s*(?:#\[|\/\/)/.test(lines[item]!)) item++;
-		const indent = /^\s*/.exec(lines[item] ?? "")![0];
-		let end = item;
-		if (/\{\s*$/.test(lines[item] ?? "")) {
-			while (end < lines.length - 1 && lines[end] !== `${indent}}`) end++;
-		} else {
-			while (end < lines.length - 1 && !/[;}]\s*$/.test(lines[end]!)) end++;
-		}
+		if (!/^\s*#\[cfg\(/.test(lines[index]!)) continue;
+		// The attribute can span lines; it ends at the `]` that closes its `#[`.
+		const attributeEnd = rustAttributeEnd(lines, index);
+		const attribute = lines.slice(index, attributeEnd + 1).join(" ");
+		const predicate = parseCfg(/^\s*#\[cfg\(([\s\S]*)\)\]\s*$/.exec(attribute)?.[1] ?? "");
+		if (predicate === undefined || !onlyInTestBuilds(predicate)) continue;
+		const end = rustItemEnd(lines, attributeEnd + 1);
 		for (let line = index; line <= end; line++) test.add(line);
+		testModules.push(...rustModuleFiles(file, lines.slice(index, end + 1).join("\n")));
 		index = end;
 	}
 	return {
 		shipped: lines.map((line, index) => (test.has(index) ? "" : line)).join("\n"),
 		tests: lines.map((line, index) => (test.has(index) ? line : "")).join("\n"),
+		testModules,
 	};
+}
+
+/** The index of the line holding the `]` that closes the attribute starting at `start`. */
+function rustAttributeEnd(lines: readonly string[], start: number): number {
+	let depth = 0;
+	for (let index = start; index < lines.length; index++) {
+		for (const char of lines[index]!) {
+			if (char === "[" || char === "(") depth++;
+			else if (char === "]" || char === ")") depth--;
+		}
+		if (depth <= 0) return index;
+	}
+	return lines.length - 1;
 }
 
 /** The line of each settings key in the generated, two-space-indented settings schema, such as `retry.maxRetries`. */
@@ -1199,7 +1358,21 @@ export function collectCodeFacts(repoRoot: string): CodeFacts {
 		),
 		...walk(repoRoot, "test", (file) => /\.[mc]?[tj]s$/.test(file), new Set(["node_modules", "dist", ".git"])),
 	];
-	const rustParts = new Map(rust.map((file) => [file, splitRustTests(text(file))]));
+	const rustParts = new Map(rust.map((file) => [file, splitRustTests(file, text(file))]));
+	// A module file only test builds load is test code throughout, with every module it declares.
+	const testModules = [...rustParts.values()].flatMap((parts) => parts.testModules);
+	const testFiles = new Set<string>();
+	while (testModules.length > 0) {
+		const file = testModules.pop()!;
+		const parts = rustParts.get(file);
+		if (parts === undefined || testFiles.has(file)) continue;
+		testFiles.add(file);
+		const content = text(file);
+		rustParts.set(file, { shipped: "", tests: content, testModules: [] });
+		for (const match of content.matchAll(/(?:#\[path\s*=\s*"[^"]+"\]\s*)?(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;/g)) {
+			testModules.push(...rustModuleFiles(file, match[0]));
+		}
+	}
 	const contents = new Map([
 		...[...sources, ...installers].map((file): [string, string] => [file, text(file)]),
 		...[...rustParts].map(([file, parts]): [string, string] => [file, parts.shipped]),
