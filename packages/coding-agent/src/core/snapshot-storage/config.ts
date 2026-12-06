@@ -244,6 +244,8 @@ export interface ResolvedSnapshotStorageConfig {
 	/** Optional cap on retained generations per chain; unset means unlimited (keep every generation). */
 	readonly keepGenerations?: number;
 	readonly keepGenerationsSource: SnapshotSettingLayer;
+	/** The agent directory the settings were resolved for; its `npm` folder holds optional cloud sign-in packages. */
+	readonly agentDir: string;
 	readonly baseCacheDir: string;
 	readonly baseCacheDirSource: SnapshotSettingLayer;
 	readonly imageDir: string;
@@ -683,6 +685,7 @@ export function resolveSnapshotStorageConfig(
 		compressionSource: compressionPicked.source,
 		...(keepGenerations !== undefined ? { keepGenerations } : {}),
 		keepGenerationsSource: keepGenerationsPicked.source,
+		agentDir,
 		baseCacheDir,
 		baseCacheDirSource: baseCacheDirPicked.source,
 		imageDir,
@@ -863,6 +866,7 @@ export function toOpenSnapshotObjectStoreOptions(
 ): OpenSnapshotObjectStoreOptions {
 	return {
 		url: requireSnapshotStorage(config),
+		agentDir: config.agentDir,
 		...(config.cacheDir !== undefined ? { cacheDir: config.cacheDir } : {}),
 		cacheMaxBytes: config.cacheMaxBytes,
 		...(config.credentialFile !== undefined ? { credentialFile: config.credentialFile } : {}),
@@ -884,6 +888,7 @@ export function toOpenSnapshotBaseStoreOptions(
 	if (!config.baseStorage) return undefined;
 	return {
 		url: config.baseStorage,
+		agentDir: config.agentDir,
 		...(config.cacheDir !== undefined ? { cacheDir: config.cacheDir } : {}),
 		cacheMaxBytes: config.cacheMaxBytes,
 		...(config.baseCredentialFile !== undefined ? { credentialFile: config.baseCredentialFile } : {}),
