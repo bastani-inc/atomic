@@ -27,6 +27,8 @@ import {
 	rmSync as nodeRmSync,
 	symlinkSync as nodeSymlinkSync,
 	writeFileSync as nodeWriteFileSync,
+	type PathLike,
+	type RmOptions,
 } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -42,14 +44,47 @@ export function makeTempDirectory(prefix: string): string {
 
 /**
  * Windows refuses for a moment to remove a directory a process that just ended was using, as its working directory
- * or through an open handle (EBUSY, EPERM). Node's rm retries those errors with a linearly growing delay: about
- * 5.5 seconds in all.
+ * or through an open handle (EBUSY, EPERM). {@link removePathSync} retries those errors with a linearly growing delay:
+ * about 5.5 seconds in all.
  */
 const REMOVE_RETRIES = { maxRetries: 10, retryDelay: 100 } as const;
 
 /** Remove a temporary test directory and everything it contains. */
 export function removeTempDirectory(path: string): void {
-	nodeRmSync(path, { recursive: true, force: true, ...REMOVE_RETRIES });
+	removePathSync(path, { recursive: true, force: true, ...REMOVE_RETRIES });
+}
+
+/**
+ * The errors a removal is retried for: Node's documented set, and on Windows access denied too, which Windows reports
+ * for a moment for a file that a process which just ended still held.
+ */
+const RETRIED_REMOVAL_ERRORS = new Set([
+	"EBUSY",
+	"EMFILE",
+	"ENFILE",
+	"ENOTEMPTY",
+	"EPERM",
+	...(process.platform === "win32" ? ["EACCES"] : []),
+]);
+
+/**
+ * `rmSync`, with the retries its `maxRetries` and `retryDelay` ask for: after the nth failure with a retried error it
+ * waits n × `retryDelay` ms, as Node documents. Node 26's `rmSync` (C++, `RmSync` in src/node_file.cc) does not: it
+ * waits n × `retryDelay` / 1000, in milliseconds on Windows and whole seconds elsewhere, and on Windows it does not
+ * retry access denied at all, which it then reports as EPERM.
+ */
+export function removePathSync(path: PathLike, options: RmOptions = {}): void {
+	const { maxRetries = 0, retryDelay = 100, ...removal } = options;
+	for (let attempt = 1; ; attempt++) {
+		try {
+			nodeRmSync(path, removal);
+			return;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (attempt > maxRetries || code === undefined || !RETRIED_REMOVAL_ERRORS.has(code)) throw error;
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, attempt * retryDelay);
+		}
+	}
 }
 
 /** Synchronous filesystem adapters for root suites that need setup before a test starts. */
@@ -59,7 +94,6 @@ export const fileExistsSync = nodeExistsSync;
 export const makeDirectorySync = nodeMkdirSync;
 export const readDirectorySync = nodeReaddirSync;
 export const readTextSync = nodeReadFileSync;
-export const removePathSync = nodeRmSync;
 export const symlinkSync = nodeSymlinkSync;
 export const writeTextSync = nodeWriteFileSync;
 
