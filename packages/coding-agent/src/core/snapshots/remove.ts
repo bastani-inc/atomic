@@ -171,7 +171,8 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 	}
 	const headKey = chainHeadObjectKey(chain);
 	const { stateDir } = await resolveWorktreeStateDir(config.imageDir, cwd);
-	const localMarker = await readChainMarker(stateDir).catch(() => undefined);
+	// A marker that can't be read fails the removal: guessing "no marker" could skip the --force guard.
+	const localMarker = await readChainMarker(stateDir);
 	// The worktree saves to this chain only when its marker names the chain in this storage (a marker written before
 	// storage URLs were recorded counts as this storage, which only makes the removal ask for --force).
 	const worktreeChain =
@@ -298,7 +299,8 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 		// The head is gone: from now on the next save finds no head and, with generation 0 recorded, starts the chain
 		// afresh instead of refusing, also when deleting the manifests below fails and the removal is run again. Only a
 		// marker that still names this chain in this storage is reset.
-		const liveMarker = worktreeChain ? await readChainMarker(stateDir).catch(() => undefined) : undefined;
+		// A read error stops here, before the manifests go, so running the command again still finds them and resets it.
+		const liveMarker = worktreeChain ? await readChainMarker(stateDir) : undefined;
 		if (
 			liveMarker !== undefined &&
 			liveMarker.chain === chain &&

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
@@ -10,11 +10,13 @@ import {
 	openSnapshotObjectStore,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import {
+	chainMarkerPath,
 	forkSnapshot,
 	initSnapshotWorktree,
 	isSnapshotError,
 	listSnapshotGenerations,
 	removeSnapshotChain,
+	resolveWorktreeStateDir,
 	restoreSnapshot,
 	saveSnapshot,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
@@ -216,6 +218,41 @@ describe("removing a chain", () => {
 		assert.equal(finished.removed, true);
 		vi.restoreAllMocks();
 		writeImageBlock(env.imageA, BLOCK * 8, 0xa8);
+		const next = await saveSnapshot({ cwd: env.mountA, chain: SOURCE, ...env.common });
+		if (!next.saved) throw next.error;
+		assert.equal(next.generation, 1);
+	});
+
+	test("a marker that can't be read after the head is gone stops the removal, and running it again finishes it", async () => {
+		const env = await twoChains();
+		const { stateDir } = await resolveWorktreeStateDir(env.sandbox.imageDir, env.mountA);
+		const marker = chainMarkerPath(stateDir);
+		const original = LocalSnapshotObjectStore.prototype.deleteMany;
+		vi.spyOn(LocalSnapshotObjectStore.prototype, "deleteMany").mockImplementation(async function (
+			this: LocalSnapshotObjectStore,
+			targets,
+			options,
+		) {
+			const result = await original.call(this, targets, options);
+			// Once the head is deleted, the worktree's marker can't be read for a moment.
+			if (targets.some((t) => typeof t !== "string" && t.key === `heads/${SOURCE}.json`)) chmodSync(marker, 0o000);
+			return result;
+		});
+		await assert.rejects(removeSnapshotChain({ chain: SOURCE, cwd: env.mountA, force: true, ...env.common }));
+		vi.restoreAllMocks();
+		chmodSync(marker, 0o600);
+		const left = await removeSnapshotChain({ chain: SOURCE, cwd: env.mountA, dryRun: true, ...env.common });
+		assert.equal(left.head, undefined);
+		assert.equal(left.manifestKeys.length, 2);
+		const finished = await removeSnapshotChain({
+			chain: SOURCE,
+			cwd: env.mountA,
+			force: true,
+			noActiveWriters: true,
+			...env.common,
+		});
+		assert.equal(finished.removed, true);
+		writeImageBlock(env.imageA, BLOCK * 10, 0xaa);
 		const next = await saveSnapshot({ cwd: env.mountA, chain: SOURCE, ...env.common });
 		if (!next.saved) throw next.error;
 		assert.equal(next.generation, 1);
