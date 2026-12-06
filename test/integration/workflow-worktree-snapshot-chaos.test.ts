@@ -103,10 +103,15 @@ test(
 			const collectorBlobs = journals[WRITERS + 1]!.snapshotBlobs;
 			const collector = async () => {
 				while (writing) {
-					await connections[WRITERS + 1]!.run(
-						`UPDATE ${collectorBlobs.table} SET created_at = min(created_at, unixepoch() - ?) WHERE hash IN (SELECT value FROM json_each(?))`,
-						RACE_GRACE_SECONDS + 1,
-						JSON.stringify([...new Set([orphan.hash, ...publishedBlobs])]),
+					// In its turn for the write lock, as the writers take theirs: a single statement beside them could wait past
+					// SQLite's busy timeout and fail with "database is locked".
+					const published = JSON.stringify([...new Set([orphan.hash, ...publishedBlobs])]);
+					await connections[WRITERS + 1]!.transaction((tx) =>
+						tx.run(
+							`UPDATE ${collectorBlobs.table} SET created_at = min(created_at, unixepoch() - ?) WHERE hash IN (SELECT value FROM json_each(?))`,
+							RACE_GRACE_SECONDS + 1,
+							published,
+						),
 					);
 					await collectSnapshotGarbage(collectorBlobs, { graceSeconds: RACE_GRACE_SECONDS });
 					await new Promise((resolve) => setTimeout(resolve, 5));

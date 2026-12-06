@@ -13,7 +13,12 @@ export interface LegacyEvent {
 	readonly payload: Record<string, unknown>;
 }
 
-/** A legacy writer beside the session store. Only the columns observed by the retained snapshot index are relevant. */
+/**
+ * A legacy writer beside the session store. Only the columns observed by the retained snapshot index are relevant.
+ * Each write takes the database's write lock in turn with Atomic's own writers, in a transaction: a single statement
+ * would wait for the lock only through SQLite's busy timeout, and beside writers that take turns it can wait past it
+ * and fail with "database is locked".
+ */
 export class LegacySnapshotRows {
 	private constructor(
 		readonly database: SqliteDatabase,
@@ -38,33 +43,39 @@ export class LegacySnapshotRows {
 
 	async start(runId: string, status = "running"): Promise<LegacyRunKey> {
 		const header = { runId, name: "synthetic", cwd: "/repo", createdAt: 1, status };
-		await this.database.run(
-			`INSERT INTO ${this.prefix}wf_runs(run_id,name,cwd,created_at,status,header_json) VALUES (?,?,?,?,?,?)`,
-			runId,
-			header.name,
-			header.cwd,
-			header.createdAt,
-			status,
-			JSON.stringify(header),
+		await this.database.transaction((tx) =>
+			tx.run(
+				`INSERT INTO ${this.prefix}wf_runs(run_id,name,cwd,created_at,status,header_json) VALUES (?,?,?,?,?,?)`,
+				runId,
+				header.name,
+				header.cwd,
+				header.createdAt,
+				status,
+				JSON.stringify(header),
+			),
 		);
 		return { runId, epoch: 1 };
 	}
 
 	async append(key: LegacyRunKey, event: LegacyEvent): Promise<void> {
 		const events = `${this.prefix}wf_events`;
-		await this.database.run(
-			`INSERT INTO ${events}(run_id,seq,epoch,key,type,payload,at) SELECT ?, COALESCE(MAX(seq),0)+1, ?, NULL, ?, ?, 1 FROM ${events} WHERE run_id=?`,
-			key.runId,
-			key.epoch,
-			event.type,
-			JSON.stringify(event.payload),
-			key.runId,
+		await this.database.transaction((tx) =>
+			tx.run(
+				`INSERT INTO ${events}(run_id,seq,epoch,key,type,payload,at) SELECT ?, COALESCE(MAX(seq),0)+1, ?, NULL, ?, ?, 1 FROM ${events} WHERE run_id=?`,
+				key.runId,
+				key.epoch,
+				event.type,
+				JSON.stringify(event.payload),
+				key.runId,
+			),
 		);
 	}
 
 	async deleteRun(id: string): Promise<void> {
-		await this.database.run(`DELETE FROM ${this.prefix}wf_events WHERE run_id=?`, id);
-		await this.database.run(`DELETE FROM ${this.prefix}wf_runs WHERE run_id=?`, id);
+		await this.database.transaction(async (tx) => {
+			await tx.run(`DELETE FROM ${this.prefix}wf_events WHERE run_id=?`, id);
+			await tx.run(`DELETE FROM ${this.prefix}wf_runs WHERE run_id=?`, id);
+		});
 	}
 
 	async listRuns(): Promise<readonly { runId: string; status: string }[]> {
