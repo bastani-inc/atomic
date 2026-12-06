@@ -285,7 +285,8 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 			assert.match(report.error.message, /^The worktree at ".*my work" isn't mounted: a save that released it/u);
 			assert.ok(
 				report.error.message.endsWith(
-					`mount the worktree again with \`atomic snapshots restore --chain doc --into ${quoteShellWord(cwd)}\`.`,
+					`mount the worktree again with \`atomic snapshots restore --chain doc --into ${quoteShellWord(cwd)}\`, which ` +
+						"keeps its unsaved changes.",
 				),
 				report.error.message,
 			);

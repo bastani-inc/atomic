@@ -835,6 +835,7 @@ async function restoreSnapshotAttempt(
 		// that THIS exact backing image is mounted (or mount it now if unmounted).
 		if (!isOlderThanHead && !pendingRestoreMarker && markerMatchesHead && targetImageExists) {
 			let confirmedMounted = false;
+			let mountedAgain = false;
 			if (typeof controller.mountedImagePath === "function") {
 				const actualBacking = await controller.mountedImagePath(mountPoint);
 				if (actualBacking !== undefined) {
@@ -867,10 +868,15 @@ async function restoreSnapshotAttempt(
 					...(expectPayload !== undefined ? { expect: expectPayload } : {}),
 					signal: options.signal,
 				});
+				// Only a controller that can tell says the image wasn't mounted; one that can't is asked to mount it anyway.
+				mountedAgain =
+					typeof controller.mountedImagePath === "function" || typeof controller.isMounted === "function";
 			}
-			// An explicit restore answers `current` when the files are those the head recorded. Over unsaved edits it refuses,
-			// or with force restores the head over them below. Opening a session (allowOverwrite: false) keeps the worktree
-			// as it is, and so does a restore without force when no listing was recorded to compare with.
+			// An explicit restore answers `current` when the files are those the head recorded, and when it mounted the
+			// worktree's own image again (as after a save stopped while the image was detached): the changes since are the
+			// worktree's own, kept. Over unsaved edits of a mounted worktree it refuses, or with force restores the head over
+			// them below. Opening a session (allowOverwrite: false) keeps the worktree as it is, and so does a restore without
+			// force when no listing was recorded to compare with.
 			const recordedListing = localMarker?.worktreeListingDigest;
 			const filesAsRecorded =
 				recordedListing !== undefined &&
@@ -878,6 +884,7 @@ async function restoreSnapshotAttempt(
 			if (
 				options.allowOverwrite === false ||
 				filesAsRecorded ||
+				(mountedAgain && options.force !== true) ||
 				(recordedListing === undefined && options.force !== true)
 			) {
 				return {
@@ -886,6 +893,7 @@ async function restoreSnapshotAttempt(
 					chain,
 					generation: headState.head.generation,
 					baseId: headManifest.base.baseId,
+					...(mountedAgain ? { mountedAgain: { unsavedChanges: !filesAsRecorded } } : {}),
 				};
 			}
 			if (options.force !== true) {
