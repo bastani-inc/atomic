@@ -34,6 +34,7 @@ import {
 	attachImageReadOnly,
 	quoteShellWord,
 	readBackingFileStamp,
+	windowsAttachmentScript,
 	windowsAttachReadOnlyScript,
 	windowsCreateImageScript,
 	windowsDetachReadOnlyScript,
@@ -811,6 +812,7 @@ describe("worktree images on Windows", () => {
 		assert.equal(parseErrors(windowsMountImageScript(imagePath, "C:\\Users\\O'Brien\\wt")), "");
 		assert.equal(parseErrors(windowsAttachReadOnlyScript(imagePath, "C:\\Users\\O'Brien\\check")), "");
 		assert.equal(parseErrors(windowsDetachReadOnlyScript(imagePath, "C:\\Users\\O'Brien\\check")), "");
+		assert.equal(parseErrors(windowsAttachmentScript(imagePath, "C:\\Users\\O'Brien\\wt\\")), "");
 		assert.match(createScript, /maximum=20480 type=expandable/u);
 	});
 

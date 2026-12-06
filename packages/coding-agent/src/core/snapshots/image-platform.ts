@@ -2800,6 +2800,54 @@ function windowsBusyError(mountPoint: string, holders: readonly string[]): Snaps
 	return error;
 }
 
+/** PowerShell that sets `$part` to the partition whose access paths include the folder `$target`, or to nothing. */
+const WINDOWS_PARTITION_AT_TARGET =
+	"$part = Get-Partition | Where-Object { $_.AccessPaths -and ($_.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $target }) } | Select-Object -First 1";
+
+/** PowerShell that prints `attached` or `detached` for the image `$img`; a missing file is detached. */
+const WINDOWS_IMAGE_ATTACHED =
+	"if (-not (Test-Path -LiteralPath $img)) { 'detached' } elseif ((Get-DiskImage -ImagePath $img -ErrorAction Stop).Attached) { 'attached' } else { 'detached' }";
+
+/**
+ * PowerShell that answers, in one run, whether the folder `mountPoint` shows a volume (`folder:mounted` or
+ * `folder:empty`) and whether `imagePath` is attached (`image:attached` or `image:detached`). A question it can't
+ * answer gets no line, so its answer is "can't tell".
+ */
+export function windowsAttachmentScript(imagePath: string, mountPoint: string): string {
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		`$target = ${psEscapeSingle(mountPoint.replace(/\\+$/u, ""))}`,
+		`$img = ${psEscapeSingle(imagePath)}`,
+		`try { ${WINDOWS_PARTITION_AT_TARGET}; if ($part) { 'folder:mounted' } else { 'folder:empty' } } catch { }`,
+		`try { 'image:' + $(${WINDOWS_IMAGE_ATTACHED}) } catch { }`,
+		"exit 0",
+	].join("; ");
+}
+
+/**
+ * Whether the folder `mountPoint` shows a volume, and the devices `imagePath` is attached as, from one PowerShell run
+ * of `windowsAttachmentScript` (the built-in Windows controller's `isMounted` and `attachedDevices` take one each).
+ * `undefined` for what PowerShell couldn't tell.
+ */
+export async function readWindowsAttachment(
+	imagePath: string,
+	mountPoint: string,
+): Promise<{ readonly folderMounted: boolean | undefined; readonly devices: readonly string[] | undefined }> {
+	const res = await runCommandAsync("powershell.exe", [
+		"-NoProfile",
+		"-NonInteractive",
+		"-ExecutionPolicy",
+		"Bypass",
+		"-Command",
+		windowsAttachmentScript(imagePath, mountPoint),
+	]).catch(() => undefined);
+	const lines = res?.exitCode === 0 ? res.stdout.split(/\r?\n/u).map((line) => line.trim()) : [];
+	return {
+		folderMounted: lines.includes("folder:mounted") ? true : lines.includes("folder:empty") ? false : undefined,
+		devices: lines.includes("image:attached") ? [imagePath] : lines.includes("image:detached") ? [] : undefined,
+	};
+}
+
 function createWindowsMountController(): SnapshotMountController {
 	const cwdToRestoreByMount = new Map<string, string>();
 	const runPsRaw = (script: string, signal?: AbortSignal): Promise<CommandResult> =>
@@ -2949,9 +2997,7 @@ function createWindowsMountController(): SnapshotMountController {
 
 		async attachedDevices(imagePath: string): Promise<readonly string[]> {
 			const img = psEscapeSingle(imagePath);
-			const res = await runPsRaw(
-				`$img = ${img}; if (-not (Test-Path -LiteralPath $img)) { 'detached' } elseif ((Get-DiskImage -ImagePath $img -ErrorAction Stop).Attached) { 'attached' } else { 'detached' }`,
-			);
+			const res = await runPsRaw(`$img = ${img}; ${WINDOWS_IMAGE_ATTACHED}`);
 			const answer = res.stdout.trim().split(/\r?\n/u).at(-1);
 			if (res.exitCode !== 0 || (answer !== "attached" && answer !== "detached")) {
 				throw new Error(res.stderr.trim() || `Get-DiskImage exited ${res.exitCode}`);
@@ -2969,7 +3015,7 @@ function createWindowsMountController(): SnapshotMountController {
 				"$ErrorActionPreference = 'Stop'",
 				`$target = ${mp}`,
 				"try {",
-				`  $part = Get-Partition | Where-Object { $_.AccessPaths -and ($_.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $target }) } | Select-Object -First 1`,
+				`  ${WINDOWS_PARTITION_AT_TARGET}`,
 				`  if ($part) {`,
 				`    $disk = Get-Disk -Number $part.DiskNumber`,
 				`    $img = if ($disk -and $disk.Location) { $disk.Location } else { '' }`,

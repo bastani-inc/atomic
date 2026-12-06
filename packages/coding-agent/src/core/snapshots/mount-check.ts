@@ -8,6 +8,7 @@ import {
 	platformImageFormat,
 	prepareMountFolder,
 	quoteShellWord,
+	readWindowsAttachment,
 	resolveMountController,
 	runsInContainer,
 } from "./image-platform.js";
@@ -43,14 +44,23 @@ const CHECK_IMAGE_BYTES = 512 * 1024 * 1024;
  * controller says so. When neither can be read, it answers yes, so nothing is removed from under a mounted volume.
  */
 async function mayBeMounted(controller: SnapshotMountController, mountPoint: string): Promise<boolean> {
-	try {
-		const [folder, holder] = await Promise.all([stat(mountPoint), stat(dirname(mountPoint))]);
-		if (folder.dev !== holder.dev) return true;
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code !== "ENOENT";
-	}
+	const shown = await folderDevice(mountPoint);
+	if (shown !== "same") return shown === "other";
 	if (typeof controller.isMounted !== "function") return false;
 	return await controller.isMounted(mountPoint).catch(() => true);
+}
+
+/**
+ * What the folder itself says: it's on another device than the folder that holds it, or can't be read (`other`, as
+ * good as mounted), it's gone (`missing`), or it's on the same device (`same`, which settles nothing).
+ */
+async function folderDevice(mountPoint: string): Promise<"other" | "missing" | "same"> {
+	try {
+		const [folder, holder] = await Promise.all([stat(mountPoint), stat(dirname(mountPoint))]);
+		return folder.dev !== holder.dev ? "other" : "same";
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "other";
+	}
 }
 
 /** Where a test image may still be in use: mounted at its folder, and the devices it is attached as. */
@@ -80,6 +90,21 @@ async function attachmentOf(
 	return { folderMounted, devices };
 }
 
+type AttachmentReader = (imagePath: string, mountPoint: string, detached: boolean) => Promise<Attachment>;
+
+/**
+ * `attachmentOf` for the built-in Windows controller, with its two PowerShell questions (`isMounted` and
+ * `attachedDevices`) asked in one run, since each run takes seconds. A question PowerShell couldn't answer counts as
+ * it does there: a folder that may show a volume, and devices that can't be told.
+ */
+async function windowsAttachmentOf(imagePath: string, mountPoint: string): Promise<Attachment> {
+	const [shown, state] = await Promise.all([folderDevice(mountPoint), readWindowsAttachment(imagePath, mountPoint)]);
+	return {
+		folderMounted: shown === "same" ? state.folderMounted !== false : shown === "other",
+		devices: state.devices,
+	};
+}
+
 const inUse = (attachment: Attachment): boolean =>
 	attachment.folderMounted || attachment.devices === undefined || attachment.devices.length > 0;
 
@@ -92,19 +117,19 @@ const RELEASE_POLL_MS = 100;
  * after an unmount while Linux is still clearing the loop device.
  */
 async function settledAttachmentOf(
-	controller: SnapshotMountController,
+	read: AttachmentReader,
 	imagePath: string,
 	mountPoint: string,
 	detached: boolean,
 ): Promise<Attachment> {
-	let attachment = await attachmentOf(controller, imagePath, mountPoint, detached);
+	let attachment = await read(imagePath, mountPoint, detached);
 	for (
 		let waited = 0;
 		waited < RELEASE_WAIT_MS && !attachment.folderMounted && (attachment.devices?.length ?? 0) > 0;
 		waited += RELEASE_POLL_MS
 	) {
 		await sleepFor(RELEASE_POLL_MS);
-		attachment = await attachmentOf(controller, imagePath, mountPoint, detached);
+		attachment = await read(imagePath, mountPoint, detached);
 	}
 	return attachment;
 }
@@ -172,6 +197,10 @@ export async function checkSnapshotMounting(options: {
 		};
 	}
 	const controller = resolveMountController({ mountController: options.mountController });
+	const readAttachment: AttachmentReader =
+		options.mountController === undefined && process.platform === "win32"
+			? (imagePath, mountPoint) => windowsAttachmentOf(imagePath, mountPoint)
+			: (imagePath, mountPoint, detached) => attachmentOf(controller, imagePath, mountPoint, detached);
 	const format = platformImageFormat();
 	let staging: Staging | undefined;
 	const earlierLeft: string[] = [];
@@ -195,7 +224,7 @@ export async function checkSnapshotMounting(options: {
 		await sweepStalePidTempEntries(options.imageDir, CHECK_PREFIX, {
 			keep: async (folder) => {
 				const earlier = { folder, imagePath: join(folder, imageName), mountPoint: join(folder, "mnt") };
-				const attachment = await attachmentOf(controller, earlier.imagePath, earlier.mountPoint, false);
+				const attachment = await readAttachment(earlier.imagePath, earlier.mountPoint, false);
 				if (!inUse(attachment)) return false;
 				earlierLeft.push(leftAttachedText(earlier, attachment, "A test image an earlier check left"));
 				return true;
@@ -222,13 +251,13 @@ export async function checkSnapshotMounting(options: {
 	let left: Attachment | undefined;
 	if (staging !== undefined && attachTried) {
 		const { imagePath, mountPoint } = staging;
-		let attachment = await settledAttachmentOf(controller, imagePath, mountPoint, failure === undefined);
+		let attachment = await settledAttachmentOf(readAttachment, imagePath, mountPoint, failure === undefined);
 		if (inUse(attachment)) {
 			const detached = await controller.unmount({ imagePath, mountPoint, format }).then(
 				() => true,
 				() => false,
 			);
-			attachment = await settledAttachmentOf(controller, imagePath, mountPoint, detached);
+			attachment = await settledAttachmentOf(readAttachment, imagePath, mountPoint, detached);
 		}
 		if (inUse(attachment)) left = attachment;
 	}

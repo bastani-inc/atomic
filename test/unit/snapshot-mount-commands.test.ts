@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
+import { readWindowsAttachment } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
 import {
 	createDefaultMountController,
 	isSnapshotError,
@@ -560,6 +561,35 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 				true,
 			),
 		);
+	});
+
+	test("asks in one PowerShell run whether a folder shows a volume and whether an image is attached", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const imagePath = "C:\\images\\it's\\test.vhdx";
+		const mountPoint = "C:\\images\\it's\\mnt\\";
+		const verdicts: [string, { folderMounted: boolean | undefined; devices: readonly string[] | undefined }][] = [
+			["folder:mounted\r\nimage:attached\r\n", { folderMounted: true, devices: [imagePath] }],
+			["folder:empty\r\nimage:attached\r\n", { folderMounted: false, devices: [imagePath] }],
+			["folder:empty\r\nimage:detached\r\n", { folderMounted: false, devices: [] }],
+			// A question PowerShell couldn't answer prints nothing: can't tell.
+			["image:detached\r\n", { folderMounted: undefined, devices: [] }],
+			["", { folderMounted: undefined, devices: undefined }],
+		];
+		for (const [stdout, expected] of verdicts) {
+			clearCalls();
+			respond("powershell.exe", { stdout });
+			assert.deepEqual(await readWindowsAttachment(imagePath, mountPoint), expected, stdout);
+			assert.equal(calls().filter((c) => c[0] === "powershell.exe").length, 1, "one PowerShell run");
+		}
+		const script = lastScript();
+		assert.ok(script.includes("$target = 'C:\\images\\it''s\\mnt'"), script);
+		assert.ok(script.includes("$img = 'C:\\images\\it''s\\test.vhdx'"), script);
+		assert.ok(script.includes("Get-Partition") && script.includes("Get-DiskImage -ImagePath $img"), script);
+		respond("powershell.exe", { code: 1, stdout: "folder:empty\nimage:detached\n" });
+		assert.deepEqual(await readWindowsAttachment(imagePath, mountPoint), {
+			folderMounted: undefined,
+			devices: undefined,
+		});
 	});
 
 	test("a shell that isn't elevated is told at once to run as Administrator or use a mount helper", async () => {
