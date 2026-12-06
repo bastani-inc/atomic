@@ -364,17 +364,75 @@ export function jsonSchemasEqual(left: JsonSchema | undefined, right: JsonSchema
 	return canonicalSchema(left) === canonicalSchema(right);
 }
 
+/** The JSON text of a parameter schema, and its canonical form once a comparison needs it. */
+interface SchemaForms {
+	json: string;
+	canonical?: string;
+}
+
+/**
+ * The serialized forms of each parameter schema object compared so far. A schema is serialized once for its
+ * lifetime instead of on every comparison, which runs for every active tool on every turn. Schemas are treated
+ * as immutable: a tool whose parameters change gets a new schema object, so a stale entry is never consulted.
+ */
+const schemaForms = new WeakMap<object, SchemaForms>();
+
+function formsOf(schema: object): SchemaForms {
+	let forms = schemaForms.get(schema);
+	if (forms === undefined) {
+		forms = { json: JSON.stringify(schema) };
+		schemaForms.set(schema, forms);
+	}
+	return forms;
+}
+
+/** The canonical form of the schema's JSON round trip, the same value {@link toToolDeclaration} would carry. */
+function canonicalFormOf(schema: object): string {
+	const forms = formsOf(schema);
+	forms.canonical ??= canonicalSchema(JSON.parse(forms.json));
+	return forms.canonical;
+}
+
+function parametersEqual(left: object, right: object): boolean {
+	return (
+		left === right ||
+		formsOf(left).json === formsOf(right).json ||
+		canonicalFormOf(left) === canonicalFormOf(right)
+	);
+}
+
+function sameJsonValue(left: unknown, right: unknown): boolean {
+	return left === right || canonicalJson(left) === canonicalJson(right);
+}
+
 /**
  * Whether two tools declare the same interface to the model.
  *
- * Both sides go through {@link toToolDeclaration} first: its JSON round-trip drops the
- * schema metadata keys (TypeBox's non-enumerable kind marks) and `undefined` fields that a structural comparison would see.
+ * Both sides compare as their {@link toToolDeclaration} forms would: the JSON round-trip drops the schema metadata
+ * keys (TypeBox's non-enumerable kind marks) and `undefined` fields that a structural comparison would see.
  * Object keys are compared in a canonical order, so a schema rebuilt with its keys in another order, as a server may
  * send it after reconnecting, is not a new definition. A schema's `required` names, its list of `type`s and the names
  * `dependentRequired` or `dependencies` lists form sets and may come in any order; other arrays, such as `enum` values
- * or tuple items, keep their order. This avoids a deep-equal dependency in a browser-safe package.
+ * or tuple items, keep their order. This avoids a deep-equal dependency in a browser-safe package. Each parameter
+ * schema object is serialized once and its forms are reused by later comparisons.
  */
 export function declarationsEqual(left: Tool, right: Tool): boolean {
+	if (!isSchemaObject(left.parameters) || !isSchemaObject(right.parameters)) {
+		return declarationsEqualBySerializing(left, right);
+	}
+	return (
+		left.name === right.name &&
+		sameJsonValue(left.description, right.description) &&
+		sameJsonValue(left.constrainedSampling, right.constrainedSampling) &&
+		parametersEqual(left.parameters, right.parameters)
+	);
+}
+
+function isSchemaObject(value: unknown): value is object {
+	return typeof value === "object" && value !== null;
+}
+
+function declarationsEqualBySerializing(left: Tool, right: Tool): boolean {
 	const leftDeclaration = toToolDeclaration(left);
 	const rightDeclaration = toToolDeclaration(right);
 	return (

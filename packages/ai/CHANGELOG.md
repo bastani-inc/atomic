@@ -9,6 +9,10 @@ This package is Atomic's fork of `@earendil-works/pi-ai`, published as `@bastani
 - `getApiKeyEnvVars(providerId)` returns the environment variables a built-in provider reads its API key from, for example `["OPENAI_API_KEY"]` for `openai`, so a tool can name the exact variable to set ([#7168](https://github.com/bastani-inc/atomic/pull/7168)).
 - `observeRequestAuth`, an option of every `Models` request method, receives the API key, headers, and environment a request is sent with, after `transformHeaders`, without changing them ([#7065](https://github.com/bastani-inc/atomic/pull/7065))
 
+### Changed
+
+- `declarationsEqual()` serializes each tool parameter schema object once and reuses that text for later comparisons, instead of copying and serializing both schemas on every call. Its answers are unchanged. Treat a declared schema as immutable: give a tool a new schema object to change its parameters.
+
 ### Fixed
 
 - `convertResponsesTools()` declares every function tool it doesn't send strict with `strict: false`, on OpenAI Responses, Azure OpenAI Responses and Codex requests alike. A tool sent without the field, as GitHub Copilot's GPT models got, was treated as strict by the backend, which then required each of its optional properties; Codex requests sent `strict: null`, which the option now reads as `false`. `strict: true` in the options no longer makes a tool strict when `supportsStrictMode` is `false` ([#7188](https://github.com/bastani-inc/atomic/issues/7188))

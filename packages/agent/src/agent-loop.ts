@@ -16,7 +16,6 @@ import {
 	type ToolResultMessage,
 	type ToolStateChanges,
 	thinkingBudgetForLevel,
-	toToolDeclaration,
 	validateToolArguments,
 } from "@bastani/atomic-ai";
 import { type ToolFailureCause, withRepeatedFailureNote } from "./repeated-tool-failures.ts";
@@ -366,10 +365,7 @@ function declareToolChanges(context: AgentContext, pendingMessages: AgentMessage
 				index === systemIndex ? withToolChanges(pending, NO_CHANGES) : message,
 			)
 		: pendingMessages;
-	const changes = getToolStateChanges(
-		getCurrentTools([...context.messages, ...baseline]),
-		(context.tools ?? []).map(toToolDeclaration),
-	);
+	const changes = getToolStateChanges(getCurrentTools([...context.messages, ...baseline]), context.tools ?? []);
 	const unchanged = changes.toolsAdded.length === 0 && changes.toolsRemoved.length === 0;
 
 	if (pending) {

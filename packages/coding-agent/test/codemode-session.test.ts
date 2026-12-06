@@ -1640,6 +1640,31 @@ test("codemode declarations show input constraints the type cannot express (#107
 	assert.match(description, /\/\/ Wait in milliseconds\.\n\s*\/\/ @integer @minimum 0 @maximum 30000 @default 0\n/);
 });
 
+test("codemode descriptions follow changes to a tool's text, schema and guidelines", () => {
+	const wait = {
+		name: "wait",
+		label: "Wait",
+		description: "Wait for a task.",
+		parameters: Type.Object({ id: Type.String() }),
+		execute: async () => ({ content: [], details: undefined }),
+	};
+	const first = createCodemodeDescription([wait]);
+	assert.equal(createCodemodeDescription([wait]), first);
+
+	wait.description = "Wait for a background task.";
+	const renamed = createCodemodeDescription([wait]);
+	assert.match(renamed, /Wait for a background task\./);
+	assert.doesNotMatch(renamed, /Wait for a task\./);
+
+	wait.parameters = Type.Object({ taskId: Type.String() });
+	assert.match(createCodemodeDescription([wait]), /taskId/);
+
+	const guided = createCodemodeDescription([wait], { guidelines: new Map([["wait", ["Use a short budget."]]]) });
+	assert.match(guided, /- Use a short budget\./);
+	const split = createCodemodeDescription([wait], { guidelines: new Map([["wait", ["Use a short", "budget."]]]) });
+	assert.match(split, /- Use a short\n- budget\./);
+});
+
 test("codemode rejects a // @options: line that is not the first line before the script runs (#10631)", async () => {
 	const harness = await createHarness({
 		extensionFactories: [createCodemodeExtension()],

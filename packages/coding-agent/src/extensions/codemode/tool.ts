@@ -117,8 +117,7 @@ export function createCodemodeDescription(
 			group = { namespace, entries: [] };
 			groups.set(key, group);
 		}
-		const id = toCodemodeIdentifier(tool.name);
-		const section = `### \`${id}\`${id === tool.name ? "" : ` (\`${tool.name}\`)`}\n${renderToolSample(toCodemodeDeclaration(tool, options.guidelines?.get(tool.name))).trim()}`;
+		const section = toolSection(tool, options.guidelines?.get(tool.name));
 		group.entries.push({
 			name: tool.name,
 			section,
@@ -259,7 +258,62 @@ function isSchemaObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function describeScriptCall(tool: AgentTool): string {
-	return `${tool.description.trim()}\n\nCodemode: \`tools.${toCodemodeIdentifier(tool.name)}(args)\` resolves to ${describeOutput(tool.name, toCodemodeDeclaration(tool).outputSchema)}.`;
+	return reuseRendered(
+		scriptCalls,
+		tool,
+		"[]",
+		() =>
+			`${tool.description.trim()}\n\nCodemode: \`tools.${toCodemodeIdentifier(tool.name)}(args)\` resolves to ${describeOutput(tool.name, toCodemodeDeclaration(tool).outputSchema)}.`,
+	);
+}
+/** A nested tool's section in the codemode description: its identifier and its rendered declaration. */
+function toolSection(tool: AgentTool, guidelines: readonly string[] | undefined): string {
+	return reuseRendered(sections, tool, JSON.stringify(guidelines ?? []), () => {
+		const id = toCodemodeIdentifier(tool.name);
+		return `### \`${id}\`${id === tool.name ? "" : ` (\`${tool.name}\`)`}\n${renderToolSample(toCodemodeDeclaration(tool, guidelines)).trim()}`;
+	});
+}
+/** Text rendered from a tool, kept with the tool fields and guidelines it was rendered from. */
+interface Rendered {
+	name: string;
+	description: string;
+	parameters: unknown;
+	outputSchema: unknown;
+	guidelines: string;
+	text: string;
+}
+const sections = new WeakMap<AgentTool, Rendered>();
+const scriptCalls = new WeakMap<AgentTool, Rendered>();
+/**
+ * The loadout is prepared before every request, but a tool's rendered text only changes with the tool. Reuse the
+ * text while the tool's name, description, schema objects and guidelines are the ones it was rendered from.
+ */
+function reuseRendered(
+	cache: WeakMap<AgentTool, Rendered>,
+	tool: AgentTool,
+	guidelines: string,
+	render: () => string,
+): string {
+	const kept = cache.get(tool);
+	if (
+		kept &&
+		kept.name === tool.name &&
+		kept.description === tool.description &&
+		kept.parameters === tool.parameters &&
+		kept.outputSchema === tool.outputSchema &&
+		kept.guidelines === guidelines
+	)
+		return kept.text;
+	const text = render();
+	cache.set(tool, {
+		name: tool.name,
+		description: tool.description,
+		parameters: tool.parameters,
+		outputSchema: tool.outputSchema,
+		guidelines,
+		text,
+	});
+	return text;
 }
 function prepareLoadout(loadout: ToolLoadout, options: CodemodeToolOptions) {
 	const only = options.getMode?.() === "only";
