@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { delimiter, join } from "node:path";
-import { type OsRelease, readOsReleaseAsync } from "../../utils/git-install-command.js";
+import { type OsRelease, readOsReleaseAsync } from "../../utils/git-install-command.ts";
 import { SnapshotError } from "./types.js";
 
 /** The package each Linux program Atomic runs for snapshots comes in, and what Atomic runs it for. */
