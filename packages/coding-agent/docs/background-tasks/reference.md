@@ -133,7 +133,7 @@ The following table lists the output, concurrency, and retention limits for back
 | Finished tasks retained per session | `256` (`FINISHED_TASK_RETENTION`) | Evicts the oldest finished task after its completion notice is delivered. Deletes evicted shell output files and keeps conversation notices and saved subagent sessions. |
 | Finished tasks kept while notices wait | `1,024` | Evicts the oldest finished task even before its completion notice is delivered, so notices that are never delivered can't keep records and output files. |
 | Closed sessions that keep finished tasks | `1` | Keeps the finished tasks of the session that closed last. When another session closes, Atomic evicts the earlier closed session's finished tasks and deletes their shell output files. |
-| Output files a stopped process left behind (a crash) | The newest ones written within the past 24 hours, up to `64 MiB` in all | Each Atomic process deletes the rest when it runs its first command. When you reopen the session, an interrupted shell's notice lacks its output only if its file was deleted. Windows never shows this output. |
+| Output files a stopped process left behind (a crash) | The newest ones written within the past 24 hours, up to `64 MiB` in all | Each Atomic process deletes the rest when it runs its first command. If Atomic deletes the output file, the reopened session still shows the interrupted shell's notice, but without its output. Windows never shows this output. |
 | Finished `history://` tasks retained | `16` | Kept in memory so late `action: "wait"` calls still return the result. |
 
 ### Process-tree containment and cleanup
