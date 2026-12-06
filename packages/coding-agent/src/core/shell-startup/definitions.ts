@@ -54,6 +54,8 @@ export interface ShellDefinitions {
 	readonly removedAliases: readonly string[];
 	/** PowerShell functions the profiles removed. */
 	readonly removedFunctions: readonly string[];
+	/** PowerShell profiles the execution policy refused to run. */
+	readonly blockedProfiles?: number;
 	/** Environment variables the startup files set or changed, with their new values. */
 	readonly environment: readonly ShellVariable[];
 	/** Environment variables the startup files removed. */
@@ -141,14 +143,16 @@ export function powerShellCaptureScript(outFile: string): string {
 		"$__atomicAliases = @{}; foreach ($__atomicItem in (Microsoft.PowerShell.Utility\\Get-Alias)) { $__atomicAliases[$__atomicItem.Name] = $__atomicItem.Definition }",
 		"$__atomicFunctions = @{}; foreach ($__atomicItem in (Microsoft.PowerShell.Management\\Get-ChildItem -LiteralPath Function:)) { $__atomicFunctions[$__atomicItem.Name] = $__atomicItem.Definition }",
 		"$__atomicEnvironment = @{}; foreach ($__atomicItem in [System.Environment]::GetEnvironmentVariables().GetEnumerator()) { $__atomicEnvironment[[string]$__atomicItem.Key] = [string]$__atomicItem.Value }",
+		"$__atomicBlocked = 0",
 		"foreach ($__atomicProfile in @($PROFILE.AllUsersAllHosts, $PROFILE.AllUsersCurrentHost, $PROFILE.CurrentUserAllHosts, $PROFILE.CurrentUserCurrentHost)) {",
 		// Each profile runs as its own pipeline in this runspace, as the host runs it: a statement that fails (a missing
 		// command, Read-Host without a console) goes on to the next statement, and `throw` or `exit` ends only that profile.
-		'  if ($__atomicProfile -and (Microsoft.PowerShell.Management\\Test-Path -LiteralPath $__atomicProfile)) { $__atomicRun = [PowerShell]::Create([System.Management.Automation.RunspaceMode]::CurrentRunspace); $null = $__atomicRun.AddScript(". \'" + $__atomicProfile.Replace("\'", "\'\'") + "\'", $false); try { $null = $__atomicRun.Invoke() } catch { }; $__atomicRun.Dispose() }',
+		// A profile the execution policy refuses (UnauthorizedAccess) is counted, so the first command can say why.
+		'  if ($__atomicProfile -and (Microsoft.PowerShell.Management\\Test-Path -LiteralPath $__atomicProfile)) { $__atomicRun = [PowerShell]::Create([System.Management.Automation.RunspaceMode]::CurrentRunspace); $null = $__atomicRun.AddScript(". \'" + $__atomicProfile.Replace("\'", "\'\'") + "\'", $false); try { $null = $__atomicRun.Invoke() } catch { if ("$($_.FullyQualifiedErrorId)" -like \'UnauthorizedAccess*\' -or "$($_.Exception.ErrorRecord.FullyQualifiedErrorId)" -like \'UnauthorizedAccess*\') { $__atomicBlocked++ } }; foreach ($__atomicError in $__atomicRun.Streams.Error) { if ("$($__atomicError.FullyQualifiedErrorId)" -like \'UnauthorizedAccess*\') { $__atomicBlocked++ } }; $__atomicRun.Dispose() }',
 		"}",
 		"$ErrorActionPreference = 'Continue'",
 		"Microsoft.PowerShell.Core\\Set-StrictMode -Off",
-		"$__atomicRecord = [ordered]@{ path = $env:PATH; modulePath = $env:PSModulePath; aliases = @(); removedAliases = @(); functions = @(); removedFunctions = @(); environment = @(); removedEnvironment = @() }",
+		"$__atomicRecord = [ordered]@{ path = $env:PATH; modulePath = $env:PSModulePath; aliases = @(); removedAliases = @(); functions = @(); removedFunctions = @(); environment = @(); removedEnvironment = @(); blockedProfiles = $__atomicBlocked }",
 		"$__atomicNow = @{}",
 		"foreach ($__atomicItem in (Microsoft.PowerShell.Utility\\Get-Alias)) { $__atomicNow[$__atomicItem.Name] = 1; if ($__atomicItem.Module) { continue }; if (-not $__atomicAliases.ContainsKey($__atomicItem.Name) -or $__atomicAliases[$__atomicItem.Name] -ne $__atomicItem.Definition) { $__atomicRecord.aliases += ,@($__atomicItem.Name, $__atomicItem.Definition) } }",
 		"foreach ($__atomicName in $__atomicAliases.Keys) { if (-not $__atomicNow.ContainsKey($__atomicName)) { $__atomicRecord.removedAliases += ,$__atomicName } }",
@@ -166,6 +170,7 @@ function emptyDefinitions(family: ShellFamily): {
 	family: ShellFamily;
 	path?: string;
 	posixPath?: string;
+	blockedProfiles?: number;
 	modulePath?: string;
 	options: ShellOption[];
 	disabledBuiltins: string[];
@@ -368,6 +373,8 @@ export function parsePowerShellCapture(record: string): ShellDefinitions {
 	}
 	definitions.removedAliases.push(...stringList(fields.removedAliases));
 	definitions.removedFunctions.push(...stringList(fields.removedFunctions));
+	if (typeof fields.blockedProfiles === "number" && fields.blockedProfiles > 0)
+		definitions.blockedProfiles = fields.blockedProfiles;
 	for (const row of rows(fields.environment)) {
 		const [name, value] = row;
 		if (name !== undefined && value !== undefined) definitions.environment.push({ name, value });

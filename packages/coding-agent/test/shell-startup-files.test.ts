@@ -211,6 +211,20 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		await files.dispose();
 	});
 
+	test("an alias for another startup-file function says that function is missing there too", async () => {
+		bashrc("greet() { echo hi; }\nalias gg=greet\n");
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const lines = await setup!.explain("timeout 5 gg", "timeout: failed to execute process\n", 127);
+
+		assert.equal(
+			lines[0],
+			"`gg` is an alias for `greet`, which is also defined only in your interactive shell; aliases expand only at the start of a command the shell reads, not after `sudo`, `xargs` or `timeout`, or in a new shell, and the shell that couldn't find `gg` doesn't have `greet` either.",
+		);
+		await files.dispose();
+	});
+
 	test("an alias value that could carry a credential stays out of the line that explains it", async () => {
 		bashrc("alias deploy='curl -H X-Token:ghp_abcdefghijklmnopqrstuvwxyz0123456789'\n");
 		const files = startupFiles();

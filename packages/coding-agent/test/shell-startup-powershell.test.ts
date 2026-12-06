@@ -251,13 +251,16 @@ describe.runIf(editions.length > 0 && canWriteProfiles).each(suites)("PowerShell
 		writeProfile(shell, "function zq { 'zq runs' }\n");
 		const env = { ...environment(), PSExecutionPolicyPreference: "Restricted" };
 
+		const loaded = await load(shell, env);
 		const result = run(
 			shell,
 			"if (Get-Command zq -ErrorAction Ignore) { 'zq is defined' } else { 'zq is not defined' }",
-			await load(shell, env),
+			loaded,
 		);
 
 		assert.equal(result.output, "zq is not defined\n");
+		// The first command's note says why and how to allow it.
+		assert.equal(loaded.definitions.blockedProfiles, 1);
 	});
 });
 

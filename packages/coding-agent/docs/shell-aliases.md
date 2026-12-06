@@ -54,7 +54,7 @@ Atomic reads the startup files of the shell you use in your terminal. The follow
 
 Each shell also reads the system-wide files it reads before yours, such as `/etc/profile` for a login shell. A login shell's `~/.bash_profile` usually sources `~/.bashrc`; if your aliases are in `~/.bashrc` and commands on macOS or Git Bash don't see them, make `~/.bash_profile` source it.
 
-PowerShell profiles run under your own execution policy, as in your terminal: a profile that your policy blocks there doesn't run for Atomic either.
+PowerShell profiles run under your own execution policy, as in your terminal: a profile that your policy blocks there doesn't run for Atomic either, and the first command says so (see [Your PowerShell profile doesn't load](#your-powershell-profile-doesnt-load)).
 
 ### zsh definitions in bash commands
 
@@ -186,6 +186,21 @@ Note: Atomic skipped these aliases from your bash startup files because they wou
 ```
 
 Every other alias applies to Atomic's commands, as in your terminal. For example, with `alias ls=eza`, `ls` prints `eza`'s format. To run the command itself instead of an alias or function, put `command` in front of it, such as `command ls -la`, or define the alias only for your terminal with an `ATOMIC_SESSION_ID` check.
+
+### Your PowerShell profile doesn't load
+
+Windows PowerShell's default execution policy, `Restricted`, runs no scripts, your profile included. Atomic runs your profile under the same policy as your terminal, so when the policy refuses it, the first command ends with a note that says so. To let your own scripts run:
+
+1. Open PowerShell and run:
+
+   ```powershell
+   Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+   ```
+
+2. Open a new PowerShell window and confirm that your profile loads without an error.
+3. Start a new Atomic session with `/new`, and run `!Get-Command NAME` with an alias or function from your profile. Replace `NAME` with its name. The output lists it with the type `Alias` or `Function`.
+
+`RemoteSigned` runs scripts you wrote on this computer and refuses unsigned scripts downloaded from the internet. If your organization sets the policy, PowerShell reports that a setting at a more specific scope overrides yours; ask your administrator.
 
 ### A name works in your terminal but not in commands
 

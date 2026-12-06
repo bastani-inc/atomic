@@ -162,6 +162,16 @@ async function describeName(
 		if (translation?.kind === "zsh")
 			return `\`${name}\` is an alias in ${where} for a command only zsh has; Atomic runs it through zsh, and ${startOnly}.`;
 		const value = translation?.kind === "alias" ? translation.value.trim() : alias.value;
+		// An alias for another of the startup files' functions or aliases leads nowhere in that new shell either.
+		const target = value.split(/\s+/)[0] ?? "";
+		const definedHere =
+			target !== name &&
+			(definitions.functions.some((candidate) => candidate.name === target) ||
+				definitions.aliases.some((candidate) => candidate.name === target));
+		if (definedHere && SHOWABLE_ALIAS_VALUE.test(target))
+			return `\`${name}\` is an alias for \`${target}\`, which is also defined only in ${where}; ${startOnly}, and the shell that couldn't find \`${name}\` doesn't have \`${target}\` either.`;
+		if (definedHere)
+			return `\`${name}\` is an alias in ${where} for something else defined only there; ${startOnly}. Run \`alias ${name}\` to see what it runs.`;
 		return SHOWABLE_ALIAS_VALUE.test(value)
 			? `\`${name}\` is an alias for \`${value}\` in ${where}; ${startOnly}, so run \`${value}\` there instead.`
 			: `\`${name}\` is an alias in ${where}; ${startOnly}. Run \`alias ${name}\` to see what it runs.`;

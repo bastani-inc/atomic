@@ -506,6 +506,20 @@ function startupFilesLabel(target: ShellStartupTarget): string {
 	return target.family === "powershell" ? "PowerShell profile" : `${target.family} startup files`;
 }
 
+/** What the first command after a load that worked says about it: skipped aliases, and profiles PowerShell refused. */
+function loadNotes(loaded: LoadedShellStartup): string[] {
+	const notes: string[] = [];
+	if (loaded.skippedAliases.length > 0)
+		notes.push(
+			`Note: Atomic skipped these aliases from your ${startupFilesLabel(loaded.target)} because they would prompt and commands can't answer: ${loaded.skippedAliases.map(aliasForDisplay).join(", ")}.`,
+		);
+	if (loaded.definitions.blockedProfiles !== undefined)
+		notes.push(
+			`Note: PowerShell's execution policy refused to run your PowerShell profile, as it does in your terminal, so commands run without it. To allow your own scripts, run \`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned\` in PowerShell, then start a new session. See ${TROUBLESHOOTING_URL}.`,
+		);
+	return notes;
+}
+
 type Entry =
 	| { readonly state: "loading"; readonly done: Promise<void> }
 	| { readonly state: "ready"; readonly loaded: LoadedShellStartup; noticePending: boolean }
@@ -567,7 +581,7 @@ export class ShellStartupFiles {
 					});
 					if (this.disposed)
 						await Promise.all(loaded.files.map((file) => rm(file, { force: true, recursive: true })));
-					else this.entries.set(key, { state: "ready", loaded, noticePending: loaded.skippedAliases.length > 0 });
+					else this.entries.set(key, { state: "ready", loaded, noticePending: loadNotes(loaded).length > 0 });
 				} catch (error) {
 					const reason = error instanceof ShellStartupError ? error.message : "the load failed";
 					this.entries.set(key, { state: "failed", reason, noticePending: true });
@@ -608,7 +622,7 @@ export class ShellStartupFiles {
 		let notice: string | undefined;
 		if (entry.noticePending) {
 			entry.noticePending = false;
-			notice = `Note: Atomic skipped these aliases from your ${startupFilesLabel(loaded.target)} because they would prompt and commands can't answer: ${loaded.skippedAliases.map(aliasForDisplay).join(", ")}.`;
+			notice = loadNotes(loaded).join("\n");
 		}
 		return {
 			...(notice === undefined ? {} : { notice }),
