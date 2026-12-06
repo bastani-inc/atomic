@@ -276,3 +276,27 @@ test("an owner whose watcher's host stopped draining it keeps at most 1,024 fini
 		actor.disposeSubscription(stuck.lease);
 	}
 });
+
+test("a wake's held drain that throws leaves the subscription's periodic check armed (#7111)", () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+	const host = new AgentTaskHost({ scope: { kind: "session", sessionId: randomUUID() }, authorizeLaunch() {} });
+	const watched = host.watchOwnerTasks();
+	assert.ok(watched.ok);
+	const subscription = watched.value;
+	try {
+		const armed = vi.getTimerCount();
+		assert.ok(armed >= 1, "the periodic check");
+		subscription.drain();
+		// A wake right after a drain is held, in the periodic check's place.
+		subscription.wake(null);
+		assert.equal(vi.getTimerCount(), armed, "the held drain takes the periodic check's place");
+		vi.spyOn(native.TaskSupervisor.prototype, "drainOwnerTasks").mockImplementationOnce(() => {
+			throw new Error("cannot read the drain");
+		});
+		assert.throws(() => vi.advanceTimersByTime(100), /cannot read the drain/);
+		assert.equal(vi.getTimerCount(), armed, "the periodic check is armed again");
+	} finally {
+		subscription.dispose();
+		vi.useRealTimers();
+	}
+});
