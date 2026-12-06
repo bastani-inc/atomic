@@ -146,6 +146,15 @@ describe("changelog fragments", () => {
 		}
 	});
 
+	test("an entry that only starts like an existing multi-line entry is still added", () => {
+		const existing = changelog.replace(
+			"- Existing fix ([#1](https://example.test/1))\n",
+			"- Repair startup\n  on Windows.\n",
+		);
+		const result = addToUnreleased(existing, [parseFragment("### Fixed\n\n- Repair startup\n", "a.md")]);
+		assert.match(result, /### Fixed\n\n- Repair startup\n {2}on Windows\.\n- Repair startup\n\n## \[0\.10\.31\]/u);
+	});
+
 	test("adding the same fragment twice adds its entries once", () => {
 		const fragment = parseFragment(
 			"### Fixed\n\n- Second fix\n  over two lines\n\n### Added\n\n- A ([#6](u))\n",

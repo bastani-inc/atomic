@@ -146,7 +146,10 @@ export function addToUnreleased(changelog: string, fragments: readonly Fragment[
 			if (line.trim() !== "") throw new FragmentError(`text under "${UNRELEASED}" before its first "###" heading.`);
 			continue;
 		}
-		if (line.trim() !== "") current.push(line);
+		if (line.trim() === "") continue;
+		// One element per entry: a "- " line and the lines that continue it.
+		if (line.startsWith("- ") || current.length === 0) current.push(line);
+		else current[current.length - 1] += `${eol}${line}`;
 	}
 	for (const fragment of fragments) {
 		for (const [title, entries] of fragment.sections) {
@@ -158,9 +161,7 @@ export function addToUnreleased(changelog: string, fragments: readonly Fragment[
 			for (const entry of entries.map((text) => text.split("\n").join(eol))) {
 				// A collect interrupted after writing a changelog and before deleting its fragments runs again: an
 				// entry already there isn't added a second time, so the retry converges.
-				const lines = entry.split(eol);
-				const present = block.some((_, at) => lines.every((line, offset) => block[at + offset] === line));
-				if (!present) block.push(...lines);
+				if (!block.includes(entry)) block.push(entry);
 			}
 		}
 	}
