@@ -608,7 +608,7 @@ async function restoreSnapshotAttempt(
 		// Reclaim stale temporary directories, staged images and markers left by dead crashed processes, on every
 		// restore including one that finds the worktree already current (never sweep `.atomic-restore-prev-*` blindly;
 		// an orphaned backup may hold unsaved local work).
-		await sweepStalePidTempEntries(dirname(targetImagePath), ".atomic-restore-stage-");
+		await sweepStalePidTempEntries(dirname(targetImagePath), [".atomic-restore-stage-", ".atomic-restore-discard-"]);
 		await sweepStaleImageTempFiles([dirname(targetImagePath), stateDir]);
 		await sweepStalePidTempEntries(join(dirname(targetImagePath), ".atomic-restore-tmp"), "wake-");
 		await sweepStaleWorktreeFolders(config.imageDir);
@@ -1263,7 +1263,7 @@ async function restoreSnapshotAttempt(
 					// Move it aside under a private name and delete it only once that name holds the checked file.
 					const discardPath = join(
 						dirname(targetImagePath),
-						`.atomic-restore-discard-${process.pid}-${randomUUID()}${imageExtensionForFormat(localFormat)}`,
+						`.atomic-restore-discard-${await tempOwnerName()}-${randomUUID()}${imageExtensionForFormat(localFormat)}`,
 					);
 					try {
 						await rename(targetImagePath, discardPath);

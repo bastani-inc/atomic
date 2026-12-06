@@ -442,7 +442,11 @@ export async function sweepStaleWorktreeFolders(imageDir: string): Promise<void>
 	for (const name of names) {
 		if (!WORKTREE_ID_PATTERN.test(name)) continue;
 		const folder = join(root, name);
-		await sweepStalePidTempEntries(folder, [...IMAGE_TEMP_PREFIXES, ".atomic-restore-stage-"]);
+		await sweepStalePidTempEntries(folder, [
+			...IMAGE_TEMP_PREFIXES,
+			".atomic-restore-stage-",
+			".atomic-restore-discard-",
+		]);
 		await sweepStalePidTempEntries(join(folder, ".atomic-save-tmp"), "save-");
 		await sweepStalePidTempEntries(join(folder, ".atomic-restore-tmp"), "wake-");
 	}
