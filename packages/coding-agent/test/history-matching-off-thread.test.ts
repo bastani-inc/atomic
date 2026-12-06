@@ -7,7 +7,11 @@ import { describe, it, vi } from "vitest";
 import type { SessionEntry } from "../src/core/session-manager-types.js";
 import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.js";
 import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.js";
-import { SESSION_FORMAT_VERSION, type SessionStore } from "../src/core/storage/session/types.js";
+import {
+	SESSION_FORMAT_VERSION,
+	type SessionEntriesQuery,
+	type SessionStore,
+} from "../src/core/storage/session/types.js";
 import { createHistoryRouter } from "../src/core/tools/history-protocol.js";
 import { matchLinesNativeInWorker } from "../src/core/tools/history-regex-worker.js";
 import {
@@ -51,6 +55,22 @@ function withoutSearchIndex(store: SessionStore): SessionStore {
 	return new Proxy(store, {
 		get(target, key) {
 			if (key === "searchIndex") return undefined;
+			const value = Reflect.get(target, key, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+}
+
+/**
+ * The store with its history pages read parsed, as a store that ignores raw reads answers: the search then turns them
+ * into lines and matches their batches itself, as this file's engine-thread tests need.
+ */
+function withParsedReads(store: SessionStore): SessionStore {
+	return new Proxy(store, {
+		get(target, key) {
+			if (key === "readEntryRange")
+				return (sessionId: string, { raw: _raw, ...query }: SessionEntriesQuery) =>
+					target.readEntryRange!(sessionId, query);
 			const value = Reflect.get(target, key, target);
 			return typeof value === "function" ? value.bind(target) : value;
 		},
@@ -261,7 +281,7 @@ describe("history:// pattern matching off the engine thread (#7111)", () => {
 			);
 			const router = createHistoryRouter({
 				cwd: PROJECT,
-				sessionStore: () => withoutSearchIndex(store),
+				sessionStore: () => withParsedReads(withoutSearchIndex(store)),
 				budget: { timeMs: 120_000 },
 			});
 			// Each search has its own pattern, as searches for different words do, so each builds its pattern anew.
