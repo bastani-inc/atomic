@@ -773,6 +773,114 @@ describe("the history search indexer", () => {
 		store = await SqlSessionStore.open(database);
 	});
 
+	it("reports a failing store once, leaves nothing unhandled, and still closes, whichever call fails", async () => {
+		type Call =
+			| "watchWrites"
+			| "claimBackfill"
+			| "renewBackfill"
+			| "releaseBackfill"
+			| "backlog"
+			| "coverage"
+			| "extend"
+			| "readEntryRange";
+		const calls: readonly Call[] = [
+			"watchWrites",
+			"claimBackfill",
+			"renewBackfill",
+			"releaseBackfill",
+			"backlog",
+			"coverage",
+			"extend",
+			"readEntryRange",
+		];
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => unhandled.push(reason);
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			const cases = calls.flatMap((call) => (["throws", "rejects"] as const).map((how) => ({ call, how })));
+			const results = await Promise.all(
+				cases.map(async ({ call, how }) => {
+					const file = join(dir, `fault-${call}-${how}.sqlite`);
+					const setupDatabase = await openNodeSqliteDatabase(file);
+					const setup = await SqlSessionStore.open(setupDatabase);
+					const next = random(call.length * 7 + how.length);
+					for (const id of ["f1", "f2"]) await setup.create(header(id, BASE), randomSession(next, id, 60, BASE));
+					const faultDatabase = await openNodeSqliteDatabase(file);
+					const faulty = await SqlSessionStore.open(faultDatabase);
+					const fail = (): never => {
+						throw new Error(`the store failed its ${call}`);
+					};
+					const failing = (original: (...args: never[]) => unknown) =>
+						how === "throws"
+							? () => fail()
+							: call === "watchWrites"
+								? // A watch that the store accepted but whose end fails.
+									(...args: never[]) => {
+										original(...args);
+										return () => fail();
+									}
+								: async () => fail();
+					const index = faulty.searchIndex!;
+					const faultyIndex = new Proxy(index, {
+						get(inner, name) {
+							const value = Reflect.get(inner, name, inner);
+							const bound = typeof value === "function" ? value.bind(inner) : value;
+							if (name === call) return failing(bound);
+							// Writes refused, so the catch-up checks its lease at once and the renewal runs.
+							if (call === "renewBackfill" && name === "extend") return async () => false;
+							return bound;
+						},
+					});
+					const store = new Proxy(faulty, {
+						get(target, key) {
+							if (key === "searchIndex") return faultyIndex;
+							const value = Reflect.get(target, key, target);
+							const bound = typeof value === "function" ? value.bind(target) : value;
+							return key === call ? failing(bound) : bound;
+						},
+					});
+					const errors: string[] = [];
+					startHistoryIndexing(store, { backfill: true, onError: (error) => errors.push(error.message) });
+					// A write, so the indexing of written sessions runs too.
+					await faulty.append("f1", randomSession(next, "f1-more", 3, BASE + 100_000), { expectSeq: 60 });
+					await sleep(7_000);
+					const closedIn = performance.now();
+					await faulty.close();
+					const closeMs = performance.now() - closedIn;
+					const lease = await setupDatabase
+						.get<{ left: number }>(
+							"SELECT expires_at - CAST(round((julianday('now') - 2440587.5) * 86400000) AS INTEGER) AS left FROM session_search_lease WHERE name = 'backfill'",
+						)
+						.catch(() => undefined);
+					await faultDatabase.close();
+					await setup.close();
+					await setupDatabase.close();
+					return { call, how, errors, closeMs, leaseLeftMs: lease?.left };
+				}),
+			);
+			await sleep(100);
+			assert.deepEqual(unhandled, [], "no failure was left unhandled");
+			for (const { call, how, errors, closeMs, leaseLeftMs } of results) {
+				const label = `${call} ${how}`;
+				assert.ok(closeMs < 5_000, `${label}: the store closed in ${closeMs} ms`);
+				assert.ok(
+					leaseLeftMs === undefined || leaseLeftMs <= 60_000,
+					`${label}: the lease is gone or runs out within a minute (${leaseLeftMs} ms left)`,
+				);
+				assert.ok(errors.length >= 1, `${label}: the failure was reported`);
+				assert.equal(
+					new Set(errors).size,
+					errors.length,
+					`${label}: each failure was reported once: ${errors.join(" | ")}`,
+				);
+				for (const message of errors)
+					assert.match(message, /^History search indexing could not [a-z' -]+: the store failed its \w+$/, label);
+			}
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
+	}, 60_000);
+
 	it("indexes again from the start after the text format changes", async () => {
 		const next = random(41);
 		await store.create(header("format", BASE), randomSession(next, "format", 400, BASE));

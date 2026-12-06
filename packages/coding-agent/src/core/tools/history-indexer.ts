@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { setLongInterval, setLongTimeout, sleepFor } from "@bastani/atomic-timers";
+import { reportDebugAsync } from "../debug.ts";
 import { SessionNotFoundError, StoreClosedError } from "../storage/session/errors.js";
 import type {
 	SessionEntryAt,
@@ -255,7 +256,10 @@ export interface HistoryIndexingOptions {
 	 * one process at a time does, across every process that shares the store, the one that holds the store's lease.
 	 */
 	readonly backfill?: boolean;
-	/** Told of each failure; indexing goes on. */
+	/**
+	 * Told of a failure in plain words, once for each thing that failed (taking the lease, renewing it, giving it up,
+	 * listing the sessions, indexing a session, following the store's writes); indexing goes on where it can.
+	 */
 	readonly onError?: (error: Error) => void;
 }
 
@@ -265,7 +269,8 @@ export interface HistoryIndexingOptions {
  * cover yet are indexed in the background, most recently modified first, by one process at a time, at a fifth of the
  * time at most, and only while this process has not written for a second. Entries are parsed and rendered on a
  * worker thread and written by the database's own thread. It stops when the store closes, and the store waits for its
- * writes in progress. Undefined for a store whose index is not told of writes.
+ * writes in progress. A failure of the store or its index is reported through `onError` and never thrown or left
+ * unhandled. Undefined for a store whose index is not told of writes, or that refused to tell this process.
  */
 export function startHistoryIndexing(
 	store: SessionStore,
@@ -273,7 +278,24 @@ export function startHistoryIndexing(
 ): HistoryIndexing | undefined {
 	const index = store.searchIndex;
 	if (index?.watchWrites === undefined || store.readEntryRange === undefined) return undefined;
-	return new HistoryIndexing(store, index, options);
+	try {
+		return new HistoryIndexing(store, index, options);
+	} catch (error) {
+		reportOnce(options, new Set(), "follow the store's writes", error);
+		return undefined;
+	}
+}
+
+/** Tells `options.onError` that indexing could not do `action`, once per action of `reported`. */
+function reportOnce(options: HistoryIndexingOptions, reported: Set<string>, action: string, error: unknown): void {
+	if (reported.has(action)) return;
+	reported.add(action);
+	const cause = error instanceof Error ? error : new Error(String(error));
+	try {
+		options.onError?.(new Error(`History search indexing could not ${action}: ${cause.message}`, { cause }));
+	} catch {
+		// The reporter's own failure stops nothing.
+	}
 }
 
 export class HistoryIndexing {
@@ -284,6 +306,8 @@ export class HistoryIndexing {
 	private readonly unwatch: () => void;
 	/** Who this process is to the catch-up lease. */
 	private readonly holder = randomUUID();
+	/** What already failed and was reported. */
+	private readonly reported = new Set<string>();
 	/** Sessions written since they were last indexed. */
 	private readonly written = new Set<string>();
 	/** Sessions written while their index lagged too far: the catch-up takes them first. */
@@ -306,10 +330,14 @@ export class HistoryIndexing {
 		if (options.backfill === true) this.backfilling = this.backfill();
 	}
 
-	/** Stops indexing after the writes in progress, and gives up the catch-up lease. */
+	/** Stops indexing after the writes in progress, and gives up the catch-up lease. Never rejects. */
 	stop(): Promise<void> {
 		this.stopping ??= (async () => {
-			this.unwatch();
+			try {
+				this.unwatch();
+			} catch (error) {
+				this.report("stop following the store's writes", error);
+			}
 			this.controller.abort(new Error("History indexing stopped"));
 			if (this.writeTimer !== undefined) clearTimeout(this.writeTimer);
 			this.wakeBackfill?.();
@@ -320,6 +348,16 @@ export class HistoryIndexing {
 
 	private get stopped(): boolean {
 		return this.controller.signal.aborted;
+	}
+
+	private report(action: string, error: unknown): void {
+		// A closed store has nothing more to index, and a stop is no failure.
+		if (error instanceof StoreClosedError) {
+			void this.stop();
+			return;
+		}
+		if (this.stopped) return;
+		reportOnce(this.options, this.reported, action, error);
 	}
 
 	private noteWritten(sessionId: string): void {
@@ -337,6 +375,7 @@ export class HistoryIndexing {
 		this.writeTimer.unref?.();
 	}
 
+	/** Indexes the sessions this process wrote. Never rejects. */
 	private async indexWritten(): Promise<void> {
 		while (this.written.size > 0 && !this.stopped) {
 			const sessionId = this.written.values().next().value!;
@@ -351,15 +390,9 @@ export class HistoryIndexing {
 				}
 				await indexSessionHistory(this.store, sessionId, { signal: this.controller.signal });
 			} catch (error) {
-				if (!this.stopped) this.fail(error);
+				this.report("index a session this process wrote", error);
 			}
 		}
-	}
-
-	private fail(error: unknown): void {
-		// A closed store has nothing more to index.
-		if (error instanceof StoreClosedError) void this.stop();
-		else this.options.onError?.(error instanceof Error ? error : new Error(String(error)));
 	}
 
 	/** Waits `ms`, or less when woken or stopped. */
@@ -386,22 +419,46 @@ export class HistoryIndexing {
 		}
 	}
 
+	/** Takes the lease, or false when another holder has it or the store failed. Never rejects. */
+	private async claim(): Promise<boolean> {
+		try {
+			return (await this.index.claimBackfill?.(this.holder, BACKFILL_LEASE_MS)) === true;
+		} catch (error) {
+			this.report("take the catch-up lease", error);
+			return false;
+		}
+	}
+
+	/** Gives the lease up; where the store fails, the lease runs out within a minute instead. Never rejects. */
+	private async release(): Promise<void> {
+		try {
+			await this.index.releaseBackfill?.(this.holder);
+		} catch (error) {
+			this.report("give up the catch-up lease", error);
+		}
+	}
+
+	/** The catch-up, pass after pass, until the indexing stops. Never rejects. */
 	private async backfill(): Promise<void> {
-		await this.rest(BACKFILL_START_DELAY_MS);
-		while (!this.stopped) {
-			if (!(await this.index.claimBackfill?.(this.holder, BACKFILL_LEASE_MS))) {
-				// Another process catches the store up, or none may: look again later.
-				await this.rest(BACKFILL_RECHECK_MS);
-				continue;
+		try {
+			await this.rest(BACKFILL_START_DELAY_MS);
+			while (!this.stopped) {
+				if (!(await this.claim())) {
+					// Another process catches the store up, or none may: look again later.
+					await this.rest(BACKFILL_RECHECK_MS);
+					continue;
+				}
+				try {
+					await this.backfillOnce();
+				} catch (error) {
+					this.report("catch up older sessions", error);
+				} finally {
+					await this.release();
+				}
+				if (this.lagging.size === 0) await this.rest(BACKFILL_RECHECK_MS);
 			}
-			try {
-				await this.backfillOnce();
-			} catch (error) {
-				if (!this.stopped) this.fail(error);
-			} finally {
-				await this.index.releaseBackfill?.(this.holder);
-			}
-			if (this.lagging.size === 0) await this.rest(BACKFILL_RECHECK_MS);
+		} catch (error) {
+			this.report("catch up older sessions", error);
 		}
 	}
 
@@ -409,13 +466,18 @@ export class HistoryIndexing {
 		// The pass ends as soon as the lease is lost; every write it makes checks the lease in its own transaction too.
 		const lost = new AbortController();
 		const signal = AbortSignal.any([this.controller.signal, lost.signal]);
-		// Renewals in flight: the pass waits for them before it gives the lease up.
+		// Renewals in flight: the pass waits for them before it gives the lease up. A renewal never rejects.
 		const renewing = new Set<Promise<void>>();
 		const renew = () => {
 			if (signal.aborted) return;
 			const renewal = (async () => {
-				if (!(await this.index.renewBackfill?.(this.holder, BACKFILL_LEASE_MS)))
-					lost.abort(new Error("The history index catch-up lease ran out or went to another process"));
+				try {
+					if (!(await this.index.renewBackfill?.(this.holder, BACKFILL_LEASE_MS)))
+						lost.abort(new Error("The history index catch-up lease ran out or went to another process"));
+				} catch (error) {
+					this.report("renew the catch-up lease", error);
+					lost.abort(error);
+				}
 			})();
 			renewing.add(renewal);
 			void renewal.finally(() => renewing.delete(renewal));
@@ -439,7 +501,7 @@ export class HistoryIndexing {
 				lease: this.holder,
 				afterWrite: pace,
 				onSession: (ended) => {
-					if (ended.error !== undefined) this.fail(ended.error);
+					if (ended.error !== undefined) this.report("catch up a session", ended.error);
 					// Writes refused again and again may mean the lease is gone: find out before the next session.
 					if (ended.outcome === "contended") renew();
 				},
@@ -463,7 +525,11 @@ const kept = new WeakMap<SessionStore, HistoryIndexing>();
 export function keepHistoryIndexed(store: SessionStore): HistoryIndexing | undefined {
 	const running = kept.get(store);
 	if (running !== undefined) return running;
-	const indexing = startHistoryIndexing(store, { backfill: true });
+	const indexing = startHistoryIndexing(store, {
+		backfill: true,
+		// Seen in debug mode (`/debug`); the session goes on, its searches reading what the index does not cover.
+		onError: (error) => void reportDebugAsync("storage", "history-indexing-failed", { message: error.message }),
+	});
 	if (indexing !== undefined) kept.set(store, indexing);
 	return indexing;
 }

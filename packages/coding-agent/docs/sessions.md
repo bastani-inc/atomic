@@ -275,6 +275,7 @@ On SQLite and PostgreSQL storage, Atomic keeps a search index of your session hi
 
 - **New entries:** An interactive Atomic session indexes the entries it saves about a tenth of a second after it saves them.
 - **Older sessions:** One interactive Atomic session at a time indexes the sessions that the index doesn't cover yet, the most recently modified first. A lease in the store decides which one, so on a shared PostgreSQL database one session across all machines does this work. It works in short steps, rests four times as long as each step took, and waits while its own session saves entries. When it finishes, or when its session closes, another session can take over. After a restart, it continues where it stopped. On PostgreSQL, the owner role creates the lease's table when it opens the database or runs `atomic storage migrate`; until then, sessions that connect with a runtime role index only what they write.
+- **Failures:** If the store fails while Atomic indexes, your session goes on and searches read the entries the index doesn't cover. In [debug mode](/development#debugging), the debug log that `/debug` shows records each kind of failure once.
 - **Coverage:** `atomic storage index status` shows how much of your history the index covers and whether a session is indexing the rest right now.
 - **Index the rest at once:** `atomic storage index` indexes everything left at full speed. Your sessions stay usable while it runs. Press Ctrl+C to stop it; the next run continues where it stopped.
 
