@@ -1251,14 +1251,29 @@ async function findBaseForSource(
 	const meta = await store.head(key, { signal });
 	if (meta === undefined) return {};
 	if (meta.size > MAX_SOURCE_RECORD_BYTES) return { stale: meta };
-	const raw = await store.get(key, { expectedSha256: null, signal });
-	if (raw === undefined) return {};
-	let record: Record<string, unknown>;
+	let raw: Uint8Array | undefined;
 	try {
-		record = JSON.parse(new TextDecoder().decode(raw)) as Record<string, unknown>;
+		// One byte past the limit, so a record replaced by a larger one since the HEAD is still caught.
+		raw = await store.get(key, {
+			range: { start: 0, endInclusive: MAX_SOURCE_RECORD_BYTES },
+			expectedSha256: null,
+			signal,
+		});
+	} catch (error) {
+		// A record that can't be read back intact is replaced like a malformed one; any other failure only means this
+		// create can't reuse a base, and leaves the record as it is (a new record is written only where none exists).
+		return isSnapshotStoreError(error) && error.code === "corrupt" ? { stale: meta } : {};
+	}
+	if (raw === undefined) return {};
+	if (raw.byteLength > MAX_SOURCE_RECORD_BYTES) return { stale: meta };
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(new TextDecoder().decode(raw));
 	} catch {
 		return { stale: meta };
 	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return { stale: meta };
+	const record = parsed as Record<string, unknown>;
 	const baseId = record.baseId;
 	if (
 		record.version !== 1 ||

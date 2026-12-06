@@ -789,6 +789,31 @@ describe.skipIf(process.platform === "win32")("base create for a repository sour
 		assert.equal(again.base.baseId, rebuilt.base.baseId);
 	});
 
+	test("a source record that is malformed, not an object or too large is replaced by the next create's base", async () => {
+		const sandbox = createSnapshotSandbox("atomic-base-reuse-malformed-");
+		const { repo } = gitRepo(sandbox.root);
+		const common = {
+			imageSizeBytes: IMAGE_BYTES,
+			snapshots: snapshotSettings(sandbox, controllerWithVolumeIds().controller),
+			agentDir: sandbox.agentDir,
+			env: { PATH: process.env.PATH ?? "" },
+			repoUrl: repo,
+			ref: "main",
+		};
+		await prepareSnapshotBase(common);
+		const sourcesDir = join(sandbox.storeDir, "bases", "sources");
+		const [record] = readdirSync(sourcesDir).filter((name) => name.endsWith(".json"));
+		assert.ok(record);
+		for (const body of ["null", "[]", "42", '"base"', "{", `{"version":1,"pad":"${" ".repeat(70 * 1024)}"}`]) {
+			writeFileSync(join(sourcesDir, record), body);
+			const rebuilt = await prepareSnapshotBase(common);
+			assert.equal(rebuilt.reused, false, body.slice(0, 20));
+			const again = await prepareSnapshotBase(common);
+			assert.equal(again.reused, true, body.slice(0, 20));
+			assert.equal(again.base.baseId, rebuilt.base.baseId, body.slice(0, 20));
+		}
+	});
+
 	test("two creates at once each finish with a base, and later creates reuse one of them", async () => {
 		const sandbox = createSnapshotSandbox("atomic-base-reuse-race-");
 		const { repo } = gitRepo(sandbox.root);
