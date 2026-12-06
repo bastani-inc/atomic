@@ -74,7 +74,7 @@ jobs:
           state=$(gh run view "$RUN" --json status,conclusion --jq 'if .status == "completed" then .conclusion else "unfinished" end')
           case "$state" in
             success) outcome="passed" ;;
-            unfinished) outcome="did not finish in 50 minutes; it goes on running" ;;
+            unfinished) outcome="was still running when the wait ended (after 50 minutes, or on an error of the wait itself)" ;;
             *) outcome="ended $state" ;;
           esac
           {
