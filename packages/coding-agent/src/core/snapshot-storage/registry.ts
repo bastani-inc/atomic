@@ -5,16 +5,18 @@
  * keep snapshots off (the default) or use `file://` pay zero startup time for cloud SDKs.
  */
 
+import { createHash } from "node:crypto";
 import { AzureSnapshotObjectStore } from "./azure.js";
 import { CachedSnapshotObjectStore, DEFAULT_SNAPSHOT_CACHE_MAX_BYTES } from "./cache.js";
 import {
 	assertSnapshotEncryptionOptions,
 	EncryptedSnapshotObjectStore,
 	loadSnapshotEncryptionKey,
+	SNAPSHOT_ENCRYPTION_KEY_ENV,
 } from "./encryption.js";
-import { SnapshotConfigError } from "./errors.js";
+import { SnapshotConfigError, type SnapshotConfigSource } from "./errors.js";
 import { GcsSnapshotObjectStore } from "./gcs.js";
-import { LocalSnapshotObjectStore } from "./local.js";
+import { LocalSnapshotObjectStore, type LocalSnapshotStoreKey } from "./local.js";
 import { S3SnapshotObjectStore } from "./s3.js";
 import {
 	type OpenSnapshotObjectStoreOptions,
@@ -47,6 +49,29 @@ export function registerSnapshotObjectStoreProvider(
 	};
 }
 
+/** The key a local store's objects are written under, by an ID that never reveals it, and the setting it came from. */
+function localStoreKey(options: OpenSnapshotObjectStoreOptions, key: Uint8Array | undefined): LocalSnapshotStoreKey {
+	if (key === undefined) {
+		return { id: "plain", source: options.encryptionKeyNames?.source ?? "sdk", field: "snapshots.storage" };
+	}
+	const id = `aes-256-gcm:${createHash("sha256").update("atomic snapshot folder key\0").update(key).digest("hex")}`;
+	return { id, ...keySetting(options) };
+}
+
+/**
+ * The setting a store's client-side key came from, as refusals name it: the key's bytes, the environment's key, or the
+ * key file, in the order `loadSnapshotEncryptionKey` takes them.
+ */
+function keySetting(options: OpenSnapshotObjectStoreOptions): { source: SnapshotConfigSource; field: string } {
+	const names = options.encryptionKeyNames;
+	const source = names?.source ?? "sdk";
+	if (options.encryption?.key !== undefined) return { source, field: names?.key ?? "encryption.key" };
+	const fromEnv =
+		options.encryption?.keyFile === undefined || (options.env ?? process.env)[SNAPSHOT_ENCRYPTION_KEY_ENV]?.trim();
+	if (fromEnv) return { source: "env", field: SNAPSHOT_ENCRYPTION_KEY_ENV };
+	return { source, field: names?.keyFile ?? "snapshots.encryption.keyFile" };
+}
+
 /**
  * Opens a configured SnapshotObjectStore for `options.url`, layering optional client-side
  * AES-256-GCM encryption underneath an optional verified local read-through disk cache.
@@ -66,7 +91,12 @@ export async function openSnapshotObjectStore(options: OpenSnapshotObjectStoreOp
 	assertSnapshotEncryptionOptions(options.encryption);
 	const encryptionKey =
 		options.encryption !== undefined && options.encryption.mode === "aes-256-gcm"
-			? await loadSnapshotEncryptionKey(options.encryption, options.env)
+			? await loadSnapshotEncryptionKey(
+					options.encryption,
+					options.env,
+					options.encryptionKeyNames?.source,
+					options.encryptionKeyNames,
+				)
 			: undefined;
 
 	let rawStore: SnapshotObjectStore;
@@ -74,7 +104,23 @@ export async function openSnapshotObjectStore(options: OpenSnapshotObjectStoreOp
 	if (customFactory !== undefined) {
 		rawStore = await customFactory(parsed, normalizedOptions);
 	} else if (parsed.storageType === "local") {
-		rawStore = new LocalSnapshotObjectStore(parsed.rootDir, parsed.canonicalUrl);
+		const other =
+			options.distinctFrom === undefined
+				? undefined
+				: parseSnapshotStorageUrl(options.distinctFrom, "sdk", "snapshots.storage");
+		const local = new LocalSnapshotObjectStore(parsed.rootDir, parsed.canonicalUrl, {
+			key: localStoreKey(options, encryptionKey),
+		});
+		// A store under a key holds its folder from the start, so a path changed before its first write can't move it.
+		if (encryptionKey !== undefined || other?.storageType === "local") {
+			try {
+				await local.open(other?.storageType === "local" ? other.rootDir : undefined);
+			} catch (error) {
+				await local.close();
+				throw error;
+			}
+		}
+		rawStore = local;
 	} else if (parsed.storageType === "azure") {
 		rawStore = new AzureSnapshotObjectStore(parsed, normalizedOptions);
 	} else if (parsed.storageType === "s3") {
@@ -94,7 +140,12 @@ export async function openSnapshotObjectStore(options: OpenSnapshotObjectStoreOp
 	let store: SnapshotObjectStore = rawStore;
 
 	if (encryptionKey !== undefined) {
-		store = new EncryptedSnapshotObjectStore(store, encryptionKey, options.cacheDir);
+		store = new EncryptedSnapshotObjectStore(
+			store,
+			encryptionKey,
+			options.cacheDir,
+			options.encryptionKeyNames === undefined ? undefined : keySetting(options).field,
+		);
 	}
 
 	if (options.cacheDir !== undefined && options.cacheDir.trim() !== "") {

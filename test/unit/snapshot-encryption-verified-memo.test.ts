@@ -136,6 +136,7 @@ describe("encrypted content-addressed puts and the verified-object memo", () => 
 			/doesn't overwrite it/u,
 		);
 		assert.ok(inner.gets() > readsBefore, "the damaged object is read again, not trusted from the memo");
+		assert.deepEqual(objects.get(stored)?.bytes, damaged);
 		await store.close();
 	});
 
