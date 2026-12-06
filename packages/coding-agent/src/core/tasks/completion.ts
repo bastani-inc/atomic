@@ -676,7 +676,7 @@ export class TaskCompletionOutbox {
 	private readonly retrying = new Set<boolean>();
 	private retryTimer: LongTimeout | undefined;
 	private failuresInARow = 0;
-	/** Closed with its session's tasks: no retry runs, or is scheduled, any more. */
+	/** Closed with its session's tasks: no retry or overdue check runs, or is scheduled, any more. */
 	private closed = false;
 	private readonly session: SessionManager;
 	private readonly isOpen: () => boolean;
@@ -778,14 +778,16 @@ export class TaskCompletionOutbox {
 	}
 
 	/**
-	 * The session's tasks closed, or its task owner is replaced: no retry runs from now on, so nothing keeps this outbox,
-	 * and the session it holds, alive. A write that fails later schedules none either.
+	 * The session's tasks closed, or its task owner is replaced: no retry or overdue check runs from now on, so nothing
+	 * keeps this outbox, and the session it holds, alive. A write that fails later schedules none either.
 	 */
 	close(): void {
 		this.closed = true;
 		this.retryTimer?.clear();
 		this.retryTimer = undefined;
 		this.retrying.clear();
+		this.overdueCheck?.clear();
+		this.overdueCheck = undefined;
 	}
 
 	/**
@@ -962,7 +964,7 @@ export class TaskCompletionOutbox {
 
 	/** Wake when the next notice not yet reported becomes overdue. */
 	private scheduleOverdueCheck(): void {
-		if (this.overdue === undefined || this.overdueCheck !== undefined) return;
+		if (this.closed || this.overdue === undefined || this.overdueCheck !== undefined) return;
 		let earliest = Number.POSITIVE_INFINITY;
 		for (const [completionId, at] of this.overdueAt)
 			if (!this.reportedOverdue.has(completionId) && at < earliest) earliest = at;

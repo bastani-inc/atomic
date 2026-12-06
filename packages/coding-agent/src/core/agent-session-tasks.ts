@@ -477,7 +477,8 @@ export async function closeSessionTasks(this: AgentSession): Promise<void> {
 	// The intents of the tasks the close cancelled are saved before the session's store closes, so the session's next
 	// open shows their notices (#5079).
 	await this._taskCompletionOutbox?.flush();
-	// Whatever that last flush could not save waits in the store for the next open; no retry outlives the close.
+	// Whatever that last flush could not save or deliver waits in the store for the next open; no retry or check
+	// outlives the close.
 	this._taskCompletionOutbox?.close();
 	if (closed && !closed.ok) throw host!.closeError("session-close", closed.error);
 }

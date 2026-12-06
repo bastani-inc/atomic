@@ -578,6 +578,36 @@ describe("each session's completion notices keep their order (#7111)", () => {
 		}
 	});
 
+	test("closing the outbox stops its overdue checks (#7111)", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+		try {
+			const manager = await SessionManager.create(new MemorySessionStore(), process.cwd());
+			const asked: string[] = [];
+			const outbox = new TaskCompletionOutbox(
+				manager,
+				() => true,
+				async () => ({ saved: new Promise<void>(() => {}) }),
+				() => {},
+				() => false,
+				() => {},
+				{
+					overdue: (envelope) => {
+						asked.push(envelope.completionId);
+						return false;
+					},
+				},
+			);
+			outbox.record(OWNER, { ...receipt(0), launchedBy: "subagent-1" }, "command");
+			await outbox.flush();
+			outbox.close();
+			vi.advanceTimersByTime(NOTICE_OVERDUE_MS * 3);
+			assert.deepEqual(asked, [], "nothing is checked once the outbox closed");
+			assert.equal(vi.getTimerCount(), 0, "and no timer holds it");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	test("a notice kept for a subagent that is not running is not reported overdue, and is asked about again later (#7111)", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
 		try {
