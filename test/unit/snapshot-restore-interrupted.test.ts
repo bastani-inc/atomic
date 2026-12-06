@@ -13,7 +13,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
 import { markImageClean, readBackingFileStamp } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
@@ -162,7 +162,7 @@ function backupsBeside(imagePath: string): string[] {
 async function crashAfterInstall(env: Awaited<ReturnType<typeof behindHeadWorktree>>): Promise<string> {
 	await env.mount.controller.unmount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
 	const originalStamp = await readBackingFileStamp(env.imageB);
-	const backup = join(dirname(env.imageB), `.atomic-restore-prev-1-${randomUUID()}.img`);
+	const backup = join(dirname(env.imageB), `.atomic-restore-prev-1-${randomUUID()}${extname(env.imageB)}`);
 	renameSync(env.imageB, backup);
 	copyFileSync(backup, env.imageB);
 	writeBlock(env.imageB, BLOCK, 0x20);
@@ -191,7 +191,7 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 			snapshotId: "snap-crashed",
 			generation: 2,
 			targetImagePath: env.imageB,
-			backupImagePath: join(dirname(env.imageB), ".atomic-restore-prev-1-never-made.img"),
+			backupImagePath: join(dirname(env.imageB), `.atomic-restore-prev-1-never-made${extname(env.imageB)}`),
 			phase: "swapping",
 			startedAt: new Date().toISOString(),
 		});
@@ -262,7 +262,7 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		const env = await behindHeadWorktree();
 		await env.mount.controller.unmount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
 		const originalStamp = await readBackingFileStamp(env.imageB);
-		const backup = join(dirname(env.imageB), `.atomic-restore-prev-1-${randomUUID()}.img`);
+		const backup = join(dirname(env.imageB), `.atomic-restore-prev-1-${randomUUID()}${extname(env.imageB)}`);
 		renameSync(env.imageB, backup);
 		await writeRestoreMarker(env.stateDir, {
 			version: 2,
@@ -289,7 +289,7 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		const env = await behindHeadWorktree();
 		await env.mount.controller.unmount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
 		const originalStamp = await readBackingFileStamp(env.imageB);
-		const backup = join(dirname(env.imageB), `.atomic-restore-prev-1-${randomUUID()}.img`);
+		const backup = join(dirname(env.imageB), `.atomic-restore-prev-1-${randomUUID()}${extname(env.imageB)}`);
 		renameSync(env.imageB, backup);
 		writeBlock(backup, BLOCK * 6, 0x66);
 		const backupBytes = readFileSync(backup);
@@ -371,7 +371,7 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		const env = await behindHeadWorktree();
 		const done = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
 		assert.equal(done.status, "restored");
-		const leftover = join(dirname(env.imageB), `.atomic-restore-prev-1-${randomUUID()}.img`);
+		const leftover = join(dirname(env.imageB), `.atomic-restore-prev-1-${randomUUID()}${extname(env.imageB)}`);
 		copyFileSync(env.imageB, leftover);
 		await writeRestoreMarker(env.stateDir, {
 			version: 2,
@@ -397,7 +397,7 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 	test("a marker that doesn't name this target never moves the backup it names", async () => {
 		const env = await behindHeadWorktree();
 		await env.mount.controller.unmount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
-		const stray = join(dirname(env.imageB), ".atomic-restore-prev-1-unbound.img");
+		const stray = join(dirname(env.imageB), `.atomic-restore-prev-1-unbound${extname(env.imageB)}`);
 		renameSync(env.imageB, stray);
 		const strayBytes = readFileSync(stray);
 		await writeRestoreMarker(env.stateDir, {
