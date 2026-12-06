@@ -167,11 +167,17 @@ function parseGenerationValue(args: readonly string[], index: number, flag: stri
 	return Number(raw);
 }
 
-function errorPayload(error: unknown): { readonly code: string; readonly message: string } {
+function errorPayload(error: unknown): {
+	readonly code: string;
+	readonly message: string;
+	readonly retryable?: boolean;
+} {
 	return {
 		code:
 			isSnapshotError(error) || isSnapshotConfigError(error) || isSnapshotStoreError(error) ? error.code : "error",
 		message: error instanceof Error ? error.message : String(error),
+		// Whether running the command again may succeed, as a save's report says: true for a worktree another command holds.
+		...(isSnapshotError(error) ? { retryable: error.retryable } : {}),
 	};
 }
 

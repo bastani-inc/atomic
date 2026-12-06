@@ -176,9 +176,27 @@ describe("atomic snapshots restore and rollback refusals", () => {
 				const json = await run([...command, "--json"]);
 				assert.equal(json.code, 1);
 				assert.equal(json.stderr, "");
-				assert.deepEqual(JSON.parse(json.stdout), { error: { code: refusal.code, message: expected } });
+				assert.deepEqual(JSON.parse(json.stdout), {
+					error: { code: refusal.code, message: expected, retryable: false },
+				});
 			});
 		}
+	}
+
+	for (const command of [
+		["restore", "--chain", "c1"],
+		["rollback", "--chain", "c1", "--generation", "1"],
+	]) {
+		it(`${command[0]} refused as busy by another command on the worktree says in JSON that running it again may work`, async () => {
+			const message =
+				"Another save of the worktree at /work/wt is running (atomic, pid 4242). Wait for it to finish, then run the command again.";
+			restore.outcome = new SnapshotError({ code: "busy", message, retryable: true });
+
+			const json = await run([...command, "--json"]);
+
+			assert.equal(json.code, 1);
+			assert.deepEqual(JSON.parse(json.stdout), { error: { code: "busy", message, retryable: true } });
+		});
 	}
 
 	it("a rollback to the generation the worktree holds, refused for unsaved edits, gives that rollback with --force", async () => {
