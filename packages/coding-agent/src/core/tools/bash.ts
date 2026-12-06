@@ -26,7 +26,7 @@ import type { CommandShellSetup } from "../shell-startup/shell-startup-files.ts"
 import { formatTimeoutSeconds } from "../tasks/cancel-reason.js";
 import type { WaitPolicy } from "../tasks/contracts.js";
 import { validateTaskHeartbeatMs } from "../tasks/heartbeat-notice.js";
-import { stripLeadingCdCommandAsync } from "./bash-leading-cd.ts";
+import { stripLeadingCdCommandAsync, withLeadingCd } from "./bash-leading-cd.ts";
 import {
 	executeNativePty,
 	executeSupervisedCommand,
@@ -596,6 +596,12 @@ export function createBashToolDefinition(
 			const shellStartup = await options?.shellStartup?.(signal);
 			if (signal?.aborted)
 				throw new Error(shellStartup?.notice ? `Command aborted\n\n${shellStartup.notice}` : "Command aborted");
+			// The user's own `cd` runs as in a terminal, in the directory every reader of the command's cwd sees.
+			if (strippedExpandedContext && shellStartup?.definesCd)
+				strippedExpandedContext = {
+					...strippedExpandedContext,
+					command: withLeadingCd(strippedExpandedContext, options?.shellDialect),
+				};
 			// Read per command: a blueprint build that ran behind the first turn writes its `$ENVRC` after the tool exists.
 			const commandPrefix = [shellStartup?.prefix, await options?.commandPrefix]
 				.filter((part): part is string => part !== undefined && part !== "")

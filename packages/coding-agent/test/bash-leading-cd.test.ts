@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, it } from "vitest";
-import { stripLeadingCdCommand } from "../src/core/tools/bash-leading-cd.js";
+import { stripLeadingCdCommand, withLeadingCd } from "../src/core/tools/bash-leading-cd.js";
 
 const cwd = resolve("/work/project");
 const inheritedCdPath = process.env.CDPATH;
@@ -114,4 +114,19 @@ describe("stripLeadingCdCommand plain-word targets (#4840)", () => {
 		process.env.CDPATH = "";
 		assert.equal(stripLeadingCdCommand("cd src && ls", cwd)?.env.CDPATH, "");
 	});
+});
+
+describe("withLeadingCd", () => {
+	it.skipIf(process.platform === "win32")(
+		"puts a cd to the command's directory back in front, quoted for its shell, with the separator it had",
+		() => {
+			delete process.env.CDPATH;
+			const andThen = stripLeadingCdCommand("cd src && ls -a", "/work/it's here")!;
+			const semicolon = stripLeadingCdCommand("cd src;ls", "/work/it's here")!;
+
+			assert.equal(withLeadingCd(andThen), "cd '/work/it'\\''s here/src' && ls -a");
+			assert.equal(withLeadingCd(semicolon, "posix"), "cd '/work/it'\\''s here/src'; ls");
+			assert.equal(withLeadingCd(andThen, "powershell"), "cd '/work/it''s here/src' && ls -a");
+		},
+	);
 });
