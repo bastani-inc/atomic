@@ -39,9 +39,14 @@ function withoutSearchIndex(store: SessionStore): SessionStore {
 	});
 }
 
-/** Runs `run` with a search of session `id`, whose entries `entries` gives, and counts where its batches matched. */
+/**
+ * Runs `run` with a search of a session of `entries`, and counts where its batches matched. Each match on the engine
+ * thread really runs, but the clock sees it take `matchMs`: the thread a batch goes to then depends on what the rule
+ * says of that duration, not on how busy this machine is.
+ */
 async function withSession(
 	entries: readonly SessionEntry[],
+	matchMs: number,
 	run: (
 		search: (pattern: string) => Promise<string>,
 		counts: () => { onEngineThread: number; onWorker: number },
@@ -52,7 +57,16 @@ async function withSession(
 	const store = await SqlSessionStore.open(raw);
 	const binding = loadNativeSearchBinding();
 	assert.ok(binding?.search, "the native search engine loads");
-	const onEngineThread = vi.spyOn(binding, "search");
+	const search = binding.search.bind(binding);
+	const now = performance.now.bind(performance);
+	let shift = 0;
+	const clock = vi.spyOn(performance, "now").mockImplementation(() => now() + shift);
+	const onEngineThread = vi.spyOn(binding, "search").mockImplementation((...args: Parameters<typeof search>) => {
+		const started = now();
+		const result = search(...args);
+		shift += matchMs - (now() - started);
+		return result;
+	});
 	const sent = vi.spyOn(Worker.prototype, "postMessage");
 	try {
 		await store.create(
@@ -80,6 +94,7 @@ async function withSession(
 		}));
 	} finally {
 		onEngineThread.mockRestore();
+		clock.mockRestore();
 		sent.mockRestore();
 		await store.close();
 		await raw.close();
@@ -96,7 +111,7 @@ describe("the thread that matches a history search's batches (#7111)", () => {
 				`${index + 1 === 30 ? "dolor 98765 found\n" : ""}${"lorem ipsum dolor 12345 sit amet\n".repeat(120)}`,
 			),
 		);
-		await withSession(entries, async (search, counts) => {
+		await withSession(entries, 0.05, async (search, counts) => {
 			// The pattern is built once, by a first search; the window of the engine thread's share then starts over.
 			await search("dolor 98765");
 			await new Promise((resolve) => setTimeout(resolve, 1_100));
@@ -109,12 +124,15 @@ describe("the thread that matches a history search's batches (#7111)", () => {
 	}, 60_000);
 
 	it("sends a slow pattern's batches to a worker from the one after its first", async () => {
-		// 60 entries of 2,000 lines of text that is not all ASCII: the word boundary keeps each batch slow.
-		const entries = Array.from({ length: 60 }, (_, index) =>
-			message(index + 1, `${index + 1 === 50 ? "code 1234567q\n" : ""}${"lörem ipsum dolor 12345\n".repeat(2_000)}`),
+		// Several batches, each taking 5 ms on the engine thread as the clock sees it.
+		const entries = Array.from({ length: 40 }, (_, index) =>
+			message(
+				index + 1,
+				`${index + 1 === 30 ? "code 1234567q\n" : ""}${"lorem ipsum dolor 12345 sit amet\n".repeat(120)}`,
+			),
 		);
-		await withSession(entries, async (search, counts) => {
-			assert.equal(await search("\\w+\\b \\d{7}q"), "history://sessions/s:50: code 1234567q");
+		await withSession(entries, 5, async (search, counts) => {
+			assert.equal(await search("\\w+ \\d{7}q"), "history://sessions/s:30: code 1234567q");
 			const { onEngineThread, onWorker } = counts();
 			assert.equal(onEngineThread, 1, "only the first batch matched on the engine thread");
 			assert.ok(onWorker > 0, "the other batches went to a worker");
