@@ -914,6 +914,42 @@ describe("saving after snapshot storage changed", () => {
 		assert.equal(newChain.saved, true, newChain.saved ? "" : newChain.error.message);
 	});
 
+	test("a base record without its data object doesn't count as the base being there", async () => {
+		const sandbox = createSnapshotSandbox("atomic-save-moved-base-data-gone-");
+		const mock = createMockMount();
+		const common = { snapshots: snapshotSettings(sandbox, mock.controller), agentDir: sandbox.agentDir, env: {} };
+		const prepared = await prepareTestBase(sandbox, mock.controller);
+		const mount = sandbox.mount("a");
+		const init = await initSnapshotWorktree({ cwd: mount, baseId: prepared.base.baseId, ...common });
+		writeImageBlock(init.imagePath, BLOCK * 4, 0xab);
+		const first = await saveSnapshot({ cwd: mount, chain: CHAIN, ...common });
+		assert.equal(first.saved, true, first.saved ? "" : first.error.message);
+		writeImageBlock(init.imagePath, BLOCK * 5, 0xcd);
+		// The base's record stays, but its data object is gone from the storage that holds the record.
+		rmSync(join(sandbox.storeDir, ...prepared.base.compactKey.split("/")));
+
+		const newStoreDir = join(sandbox.root, "new-store");
+		mkdirSync(newStoreDir, { recursive: true });
+		const newStorage = pathToFileURL(newStoreDir).toString();
+		const refused = await saveSnapshot({
+			cwd: mount,
+			chain: CHAIN,
+			snapshots: { ...common.snapshots, storage: newStorage, baseStorage: sandbox.storeUrl },
+			agentDir: sandbox.agentDir,
+			env: {},
+		});
+		assert.equal(refused.saved, false);
+		if (refused.saved) throw new Error("unreachable");
+		assert.equal(refused.error.code, "chain-conflict");
+		assert.ok(
+			refused.error.message.includes(
+				`Atomic needs its base "${prepared.base.baseId}", which it didn't find in ${sandbox.storeUrl}:`,
+			),
+			refused.error.message,
+		);
+		assert.doesNotMatch(refused.error.message, / is in /u);
+	});
+
 	test("setting storage back to where the chain is keeps saving to it", async () => {
 		const sandbox = createSnapshotSandbox("atomic-save-moved-back-");
 		const mock = createMockMount();

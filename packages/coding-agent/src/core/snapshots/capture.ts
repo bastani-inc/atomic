@@ -1342,10 +1342,15 @@ async function storageChangedHeadMissing(where: {
 	readonly baseStore: SnapshotObjectStore;
 	readonly signal?: AbortSignal;
 }): Promise<SnapshotError> {
-	const baseFound = await loadBaseRefFromStore(where.baseStore, where.baseId, where.signal).then(
-		() => true,
-		(error: unknown) => (isSnapshotError(error) && error.code === "base-unavailable" ? false : undefined),
-	);
+	const baseFound = await (async (): Promise<boolean | undefined> => {
+		try {
+			const base = await loadBaseRefFromStore(where.baseStore, where.baseId, where.signal);
+			// The record alone doesn't show the base can be read: its data object has to be there too.
+			return (await where.baseStore.head(base.compactKey, { signal: where.signal })) !== undefined;
+		} catch (error) {
+			return isSnapshotError(error) && error.code === "base-unavailable" ? false : undefined;
+		}
+	})();
 	where.signal?.throwIfAborted();
 	const newChain = "`atomic snapshots save --new-chain` (or pass `newChain: true`)";
 	const startNew =
