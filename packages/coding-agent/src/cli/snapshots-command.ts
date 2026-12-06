@@ -28,21 +28,20 @@ import { verifyLocalBaseCache } from "../core/snapshots/base-image.js";
 import {
 	changeFolderCommand,
 	commandInFolder,
-	ensureSnapshotBase,
+	ensureSnapshotBaseInternal,
 	type ForkSnapshotReport,
-	forkSnapshot,
 	forkSnapshotInternal,
 	formatBytesHuman,
-	initSnapshotWorktree,
+	initSnapshotWorktreeInternal,
 	isSnapshotError,
-	listSnapshotGenerations,
+	listSnapshotGenerationsInternal,
 	lowDiskSpaceNotice,
-	prepareSnapshotBase,
+	prepareSnapshotBaseInternal,
 	quoteShellWord,
 	readChainMarker,
 	resolveWorktreeStateDir,
 	restoreSnapshotInternal,
-	rollbackSnapshot,
+	rollbackSnapshotInternal,
 	SnapshotError,
 	saveSnapshotInternal,
 	snapshotHeadInternal,
@@ -1017,7 +1016,7 @@ async function runSnapshotsSubcommand(
 				}
 			}
 			try {
-				const res = await prepareSnapshotBase({
+				const res = await prepareSnapshotBaseInternal({
 					repoUrl,
 					ref,
 					sourceImagePath,
@@ -1028,7 +1027,7 @@ async function runSnapshotsSubcommand(
 					...(asJson
 						? {}
 						: { onProgress: (step: SnapshotBaseProgress) => errOut(baseProgressLine(step, repoUrl, ref)) }),
-					snapshots: {
+					cli: {
 						...(storageOverride ? { storage: storageOverride } : {}),
 						...(credFileOverride ? { credentialFile: credFileOverride } : {}),
 						...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
@@ -1126,11 +1125,11 @@ async function runSnapshotsSubcommand(
 			}
 			try {
 				if (action === "seed" && existsSync(target)) {
-					const seeded = await prepareSnapshotBase({
+					const seeded = await prepareSnapshotBaseInternal({
 						sourceImagePath: target,
 						agentDir: context.agentDir,
 						env: context.env,
-						snapshots: {
+						cli: {
 							...(storageOverride ? { storage: storageOverride } : {}),
 							...(credFileOverride ? { credentialFile: credFileOverride } : {}),
 							...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
@@ -1141,12 +1140,12 @@ async function runSnapshotsSubcommand(
 					else out(`seeded base ${seeded.base.baseId} at ${seeded.localBasePath}`);
 					return 0;
 				}
-				const ensured = await ensureSnapshotBase({
+				const ensured = await ensureSnapshotBaseInternal({
 					baseId: target,
 					verifyBase,
 					agentDir: context.agentDir,
 					env: context.env,
-					snapshots: {
+					cli: {
 						...(storageOverride ? { storage: storageOverride } : {}),
 						...(credFileOverride ? { credentialFile: credFileOverride } : {}),
 						...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
@@ -1228,7 +1227,7 @@ async function runSnapshotsSubcommand(
 			return 1;
 		}
 		try {
-			const res = await initSnapshotWorktree({
+			const res = await initSnapshotWorktreeInternal({
 				cwd: context.cwd,
 				baseId,
 				chain: chainOverride,
@@ -1236,7 +1235,7 @@ async function runSnapshotsSubcommand(
 				...(force ? { force: true } : {}),
 				agentDir: context.agentDir,
 				env: context.env,
-				snapshots: {
+				cli: {
 					...(storageOverride ? { storage: storageOverride } : {}),
 					...(credFileOverride ? { credentialFile: credFileOverride } : {}),
 					...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
@@ -1497,12 +1496,12 @@ async function runSnapshotsSubcommand(
 			}
 		}
 		try {
-			const listed = await listSnapshotGenerations({
+			const listed = await listSnapshotGenerationsInternal({
 				cwd: context.cwd,
 				chain: chainOverride,
 				agentDir: context.agentDir,
 				env: context.env,
-				snapshots: {
+				cli: {
 					...(storageOverride !== undefined ? { storage: storageOverride } : {}),
 					...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),
 					...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
@@ -1612,7 +1611,7 @@ async function runSnapshotsSubcommand(
 			);
 		}
 		try {
-			const report = await rollbackSnapshot({
+			const report = await rollbackSnapshotInternal({
 				cwd: context.cwd,
 				chain: chainOverride,
 				to: generationNum ?? snapshotId!,
@@ -1623,7 +1622,7 @@ async function runSnapshotsSubcommand(
 				force,
 				agentDir: context.agentDir,
 				env: context.env,
-				snapshots: {
+				cli: {
 					...(onOverride !== undefined ? { on: onOverride } : {}),
 					...(storageOverride !== undefined ? { storage: storageOverride } : {}),
 					...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),
@@ -1742,13 +1741,13 @@ async function runSnapshotsSubcommand(
 				env: context.env,
 				...(fromStorage !== undefined || fromCredFile !== undefined
 					? {
-							fromSnapshots: {
+							fromCli: {
 								...(fromStorage !== undefined ? { storage: fromStorage } : {}),
 								...(fromCredFile !== undefined ? { credentialFile: fromCredFile } : {}),
 							},
 						}
 					: {}),
-				snapshots: {
+				cli: {
 					...(storageOverride !== undefined ? { storage: storageOverride } : {}),
 					...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),
 					...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
@@ -1871,7 +1870,7 @@ async function runSnapshotsSubcommand(
 		if (fromChain || newChainFlag) {
 			if (!fromChain) throw new SnapshotsUsageError("--new-chain on restore needs --from-chain <chain-id>");
 			try {
-				const forked = await forkSnapshot({
+				const forked = await forkSnapshotInternal({
 					fromChain,
 					generation: generationNum,
 					snapshotId,
@@ -1883,7 +1882,7 @@ async function runSnapshotsSubcommand(
 					verifyBase,
 					agentDir: context.agentDir,
 					env: context.env,
-					snapshots: {
+					cli: {
 						...(storageOverride !== undefined ? { storage: storageOverride } : {}),
 						...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),
 						...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),

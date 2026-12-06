@@ -29,11 +29,17 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 		restore.initCalls += 1;
 		return answer();
 	};
+	const preparing = async (options: { onProgress?: (step: unknown) => void }) => {
+		for (const step of restore.baseProgress) options.onProgress?.(step);
+		return answer();
+	};
 	return {
 		...actual,
 		restoreSnapshotInternal: answer,
 		rollbackSnapshot: answer,
+		rollbackSnapshotInternal: answer,
 		initSnapshotWorktree: init,
+		initSnapshotWorktreeInternal: init,
 		saveSnapshotInternal: async (options: Record<string, unknown>) => {
 			restore.saves.push(options);
 			return restore.saveOutcomes.length > 0 ? restore.saveOutcomes.shift() : answer();
@@ -47,12 +53,12 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 			if (outcome instanceof Error) throw outcome;
 			return outcome ?? answer();
 		},
-		prepareSnapshotBase: async (options: { onProgress?: (step: unknown) => void }) => {
-			for (const step of restore.baseProgress) options.onProgress?.(step);
-			return answer();
-		},
+		prepareSnapshotBase: preparing,
+		prepareSnapshotBaseInternal: preparing,
 		ensureSnapshotBase: answer,
+		ensureSnapshotBaseInternal: answer,
 		listSnapshotGenerations: answer,
+		listSnapshotGenerationsInternal: answer,
 		snapshotHeadInternal: answer,
 	};
 });
