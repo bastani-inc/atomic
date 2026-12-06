@@ -372,6 +372,28 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		await files.dispose();
 	});
 
+	test("a helper that reads its caller's name from FUNCNAME is defined up front, as oh-my-bash's delayed aliases need", async () => {
+		bashrc(
+			[
+				// As oh-my-bash's _omb_util_alias_delayed__init: it redefines the function that called it.
+				`_delayed() { local name=$\{FUNCNAME[1]}; eval "function $name { echo \\"$name ran\\"; }"; "$name"; }`,
+				"_init_a() { _delayed; }",
+				"_init_b() { _delayed; }",
+				"alias a=_init_a",
+				"alias b=_init_b",
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, "a; b");
+
+		assert.equal(result.output, "_init_a ran\n_init_b ran\n");
+		assert.equal(result.output, interactiveOutput("a; b"));
+		await files.dispose();
+	});
+
 	test("a deferred helper whose definitions are gone fails once, without calling itself again", async () => {
 		bashrc(["_a() { echo a; }", 'run() { "_$1"; }', ""].join("\n"));
 		const files = startupFiles();

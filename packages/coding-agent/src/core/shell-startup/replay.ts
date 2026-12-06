@@ -390,7 +390,7 @@ export function replayedBashFunctions(definitions: ShellDefinitions): ShellFunct
 
 /**
  * The replayed bash functions a command defines only when one of them is first called: those whose names start with
- * `_` that no alias and no function without a leading `_` names. Tab completion and prompt frameworks define hundreds
+ * `_` that no alias and no function without a leading `_` names, and that don't read the call stack. Tab completion and prompt frameworks define hundreds
  * of these (git's `_git_*`, oh-my-bash's `_omb_*`), which commands rarely call, often by a computed name
  * (`"_git_$command"`). Deferring them keeps each command's start short; any call still runs the function's own body.
  */
@@ -402,8 +402,16 @@ export function deferredBashFunctions(definitions: ShellDefinitions): ShellFunct
 		...definitions.aliases.map((alias) => alias.value),
 	])
 		for (const word of text.match(FUNCTION_NAME_WORD) ?? []) named.add(word);
-	return replayed.filter((fn) => fn.name.startsWith("_") && !named.has(fn.name));
+	return replayed.filter(
+		(fn) => fn.name.startsWith("_") && !named.has(fn.name) && !READS_CALL_STACK.test(fn.definition),
+	);
 }
+
+/**
+ * A function that reads the call stack: its first call runs under its stub, one frame deeper, so `${FUNCNAME[1]}` would
+ * name the stub instead of its caller. oh-my-bash's delayed aliases redefine their caller by that name.
+ */
+const READS_CALL_STACK = /\b(?:FUNCNAME|BASH_SOURCE|BASH_LINENO|caller)\b/;
 
 /**
  * The name of the loader each deferred function's stub calls, which removes itself and then defines every deferred
