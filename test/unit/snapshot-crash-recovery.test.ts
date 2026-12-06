@@ -1,18 +1,35 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, utimesSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { dirname, extname, join } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
 
-/** While set, moving init's fresh copy into a worktree image's place fails as if the folder refused it. */
-const installFault = vi.hoisted(() => ({ refuse: false }));
+/**
+ * While `refuse` is set, moving init's fresh copy into a worktree image's place fails as if the folder refused it; while
+ * `failAfterMove` is set, the move happens and then reports an error, as a move whose completion couldn't be confirmed.
+ */
+const installFault = vi.hoisted(() => ({ refuse: false, failAfterMove: false }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
 	const rename = (async (from: Parameters<typeof actual.rename>[0], to: Parameters<typeof actual.rename>[1]) => {
 		// Only the move of the staged copy (".atomic-clone-*.tmp") to the image path, not the copy's own staging.
-		if (installFault.refuse && String(from).includes(".atomic-clone-") && !String(to).endsWith(".tmp")) {
+		const installing = String(from).includes(".atomic-clone-") && !String(to).endsWith(".tmp");
+		if (installFault.refuse && installing) {
 			throw Object.assign(new Error(`EACCES: permission denied, rename '${String(from)}'`), { code: "EACCES" });
+		}
+		if (installFault.failAfterMove && installing) {
+			await actual.rename(from, to);
+			throw Object.assign(new Error(`EIO: i/o error, rename '${String(from)}'`), { code: "EIO" });
 		}
 		return await actual.rename(from, to);
 	}) as typeof actual.rename;
@@ -212,6 +229,51 @@ describe("a save that committed but did not record it locally", () => {
 		}
 		assert.equal((await readPendingSaveMarker(env.stateDir))?.backgroundListing?.readId, readId);
 		assert.ok(existsSync(listing), "the listing the pending marker names is still there");
+	});
+
+	test("leaves a worktree with no markers without any when init --force can't put its fresh image in place", async () => {
+		const env = await crashedAfterCommit();
+		rmSync(join(env.stateDir, "chain.json"));
+		rmSync(pendingSaveMarkerPath(env.stateDir));
+		installFault.refuse = true;
+		try {
+			await assert.rejects(
+				initSnapshotWorktree({
+					cwd: env.mountA,
+					baseId: env.prepared.base.baseId,
+					chain: CHAIN,
+					force: true,
+					...env.common,
+				}),
+				/EACCES/u,
+			);
+		} finally {
+			installFault.refuse = false;
+		}
+		assert.equal(existsSync(join(env.stateDir, "chain.json")), false);
+		assert.equal(existsSync(pendingSaveMarkerPath(env.stateDir)), false);
+	});
+
+	test("is not put back once init --force's fresh image took the image path, though the move reported an error", async () => {
+		const env = await crashedAfterCommit();
+		installFault.failAfterMove = true;
+		try {
+			await assert.rejects(
+				initSnapshotWorktree({
+					cwd: env.mountA,
+					baseId: env.prepared.base.baseId,
+					chain: CHAIN,
+					force: true,
+					...env.common,
+				}),
+				/EIO/u,
+			);
+		} finally {
+			installFault.failAfterMove = false;
+		}
+		// The image path holds the fresh copy, which only init's own marker describes.
+		assert.equal((await readChainMarker(env.stateDir))?.generation, 0);
+		assert.equal(existsSync(pendingSaveMarkerPath(env.stateDir)), false);
 	});
 
 	test("is reported when the state is read, which changes neither marker", async () => {

@@ -15,8 +15,10 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
+import { readDetachedImageListing } from "../../packages/coding-agent/src/core/snapshots/image-listing.ts";
 import {
 	attachImageReadOnly,
+	attachPrivateLinuxCopy,
 	imageAttachedAfterDetach,
 	readWindowsAttachment,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
@@ -1038,6 +1040,34 @@ describe.skipIf(process.platform !== "linux")("attaching a Linux worktree image 
 		]);
 	});
 
+	/** An error whose message names `step`. */
+	const naming = (step: string) => (error: unknown) => error instanceof Error && error.message.includes(step);
+
+	test("attaches a private copy read-write, so its log is replayed, and names each step that fails", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const imagePath = join(dir, "worktree.img");
+		const copyPath = join(dir, "copy.img");
+		const folder = join(dir, "mnt");
+		mkdirSync(folder);
+		fakeMountInfo.value = "1 0 0:1 / / rw - ext4 /dev/root rw\n";
+		const detachCopy = await attachPrivateLinuxCopy(copyPath, folder);
+		assert.deepEqual(calls(), [["mount", "-o", "loop,nouuid,nosuid,nodev,noexec,noatime", copyPath, folder]]);
+
+		respond("umount", { code: 32, stderr: "umount: target is busy." });
+		await assert.rejects(detachCopy(), naming(`unmount the private copy attach of "${copyPath}"`));
+		const detachImage = await attachImageReadOnly(imagePath, "xfs-raw", folder);
+		await assert.rejects(detachImage(), naming(`unmount the read-only attach of "${imagePath}"`));
+		respond("umount", {});
+
+		respond("mount", { code: 32, stderr: "mount: wrong fs type." });
+		await assert.rejects(attachPrivateLinuxCopy(copyPath, folder), naming(`attach "${copyPath}" at "${folder}"`));
+		await assert.rejects(
+			attachImageReadOnly(imagePath, "xfs-raw", folder),
+			naming(`attach "${imagePath}" read-only at "${folder}"`),
+		);
+	});
+
 	test("undoes an attach that failed after it mounted, and leaves alone one that mounted nothing", async () => {
 		assert.equal(await fakesAnswer(), true);
 		const dir = makeTempDir();
@@ -1068,6 +1098,25 @@ describe.skipIf(process.platform !== "linux")(
 	() => {
 		afterEach(() => {
 			sysBlock.loops = undefined;
+		});
+
+		test("doesn't hold up a read that detached the image, though the device still shows for a moment", async () => {
+			assert.equal(await fakesAnswer(), true);
+			const dir = makeTempDir();
+			const imagePath = join(dir, "worktree.img");
+			writeFileSync(imagePath, "");
+			fakeMountInfo.value = "1 0 0:1 / / rw - ext4 /dev/root rw\n";
+			// What Linux shows right after the unmount, until it releases the device in the background.
+			sysBlock.loops = { loop7: { path: imagePath } };
+			try {
+				const started = performance.now();
+				const listing = await readDetachedImageListing(imagePath, "xfs-raw");
+				assert.match(listing?.digest ?? "", /^[0-9a-f]{64}$/u);
+				assert.ok(performance.now() - started < 1_000, "it didn't wait for the device to go");
+				assert.deepEqual(readdirSync(dir), ["worktree.img"]);
+			} finally {
+				fakeMountInfo.value = undefined;
+			}
 		});
 
 		test("counts as detached once the device goes, and as attached while it stays", async () => {
