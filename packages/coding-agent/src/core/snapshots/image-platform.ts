@@ -2670,15 +2670,23 @@ function mountAgainCommand(context: SnapshotCheckpointContext): string {
 }
 
 /**
- * The longest a save pauses a worktree to copy its whole image, when programs keep the worktree too busy to detach and
- * its image folder can't make a quick copy.
+ * How long a save may keep a worktree paused to copy its whole image, when programs keep the worktree too busy to
+ * detach and its image folder can't make a quick copy: from the moment it asks for the pause until it asks to resume.
+ * The copy gets what is left of it after flushing, less {@link RESUME_RESERVE_MS} for marking the image and resuming.
  */
 export const BOUNDED_FULL_COPY_MS = 10_000;
 
+/** The part of {@link BOUNDED_FULL_COPY_MS} kept for marking the image clean and resuming the worktree. */
+const RESUME_RESERVE_MS = 1_000;
+
+/** How long trimming the worktree's free space before a paused full copy may take; it runs while writers run. */
+const TRIM_BEFORE_COPY_TIMEOUT_MS = 30_000;
+
 /**
- * Saves a worktree that programs keep too busy to detach, where its image folder can't make a quick copy: pauses it
- * only while a full copy of its image is made, for at most {@link BOUNDED_FULL_COPY_MS}, resumes it, and diffs the
- * copy. When there is no room for the copy, or it takes longer, nothing is saved and the busy refusal says why.
+ * Saves a worktree that programs keep too busy to detach, where its image folder can't make a quick copy: first trims
+ * the free space inside the worktree (so blocks of deleted files stop taking room in the image), then pauses it only
+ * while a full copy of its image is made, within {@link BOUNDED_FULL_COPY_MS}, resumes it, and diffs the copy. When
+ * there is no room for the copy, or the copy doesn't finish in time, nothing is saved and the busy refusal says why.
  */
 async function diffBoundedFullCopy<T>(
 	controller: SnapshotMountController,
@@ -2694,6 +2702,16 @@ async function diffBoundedFullCopy<T>(
 			retryable: true,
 			cause: cause ?? busy,
 		});
+	if (process.platform === "linux" && (await isLinuxMountPointMounted(context.mountPoint))) {
+		// Online and safe while programs write; the loop device turns each trimmed range into a hole in the image.
+		// Best effort: without it the copy is just larger.
+		await runLinuxPrivileged(
+			"fstrim",
+			[context.mountPoint],
+			`trim the free space in "${context.mountPoint}"`,
+			AbortSignal.timeout(TRIM_BEFORE_COPY_TIMEOUT_MS),
+		).catch(() => {});
+	}
 	const usedBytes = (await lstat(context.imagePath)).blocks * 512;
 	const folder = await statfs(dirname(context.imagePath));
 	const freeBytes = folder.bavail * folder.bsize;
@@ -2707,7 +2725,7 @@ async function diffBoundedFullCopy<T>(
 	} catch (error) {
 		if (error instanceof Error && error.name === "TimeoutError") {
 			throw refuse(
-				`copying its ${formatBytesHuman(usedBytes)} image took longer than ${BOUNDED_FULL_COPY_MS / 1000} s, the longest a save pauses a worktree, so it was resumed and nothing was saved.`,
+				`copying its ${formatBytesHuman(usedBytes)} image didn't finish within ${BOUNDED_FULL_COPY_MS / 1000} s of pausing the worktree, the longest a save keeps it paused, so the copy was stopped, the worktree resumed, and nothing saved.`,
 				error,
 			);
 		}
@@ -2815,7 +2833,10 @@ async function diffFrozenCopy<T>(
 	controller: SnapshotMountController,
 	context: SnapshotCheckpointContext,
 	fn: (target: QuiescedImageTarget) => Promise<T>,
-	/** Copy the whole image, for at most this long, where the image folder can't make a quick copy. */
+	/**
+	 * Copy the whole image, where the image folder can't make a quick copy, keeping the worktree paused for at most this
+	 * long: the copy stops in time to mark the image and resume the worktree within it.
+	 */
 	fullCopyWithinMs?: number,
 ): Promise<QuiescedImageOutcome<T>> {
 	const clonePath = join(dirname(context.imagePath), `.atomic-checkpoint-${process.pid}-${randomUUID()}.img`);
@@ -2823,17 +2844,22 @@ async function diffFrozenCopy<T>(
 	await syncLinuxWorktree(context);
 	await fdatasyncFile(context.imagePath);
 	context.signal?.throwIfAborted();
+	const pausedAt = performance.now();
 	await controller.freeze!({ ...context, signal: undefined });
 	let copyError: unknown;
 	let cleanImageStamp: BackingFileStatStamp | undefined;
 	try {
 		await fdatasyncFile(context.imagePath);
+		const copyBudgetMs =
+			fullCopyWithinMs === undefined
+				? undefined
+				: Math.max(0, Math.floor(pausedAt + fullCopyWithinMs - RESUME_RESERVE_MS - performance.now()));
 		await cloneImageReflinkOrCopy(
 			context.imagePath,
 			clonePath,
-			fullCopyWithinMs === undefined
+			copyBudgetMs === undefined
 				? { requireReflink: true, mode: 0o400 }
-				: { mode: 0o600, signal: AbortSignal.timeout(fullCopyWithinMs) },
+				: { mode: 0o600, signal: AbortSignal.timeout(copyBudgetMs) },
 		);
 		cleanImageStamp = await markImageClean(context.imagePath);
 	} catch (error) {
