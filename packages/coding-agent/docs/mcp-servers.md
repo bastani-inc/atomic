@@ -92,7 +92,7 @@ To pass less, set the top-level `environmentPolicy` in `mcp.json`. It takes the 
 
 A server that reads other variables from your environment needs them back: set them in its `env` (for example `"AWS_PROFILE": "${AWS_PROFILE}"`), or keep `inherit` at `"all"` and list every variable to pass in `includeOnly`, which keeps only names that match its patterns.
 
-A project's `mcp.json` can only narrow the global policy. The project's file comes with the repository, which someone else may have written, so it can't pass a variable your own `~/.atomic/agent/mcp.json` keeps out. Atomic applies the global `environmentPolicy` first and the project's second, to what the global one passed. A variable reaches a server only when both policies let it through, and a project's `set` can still add fixed values. For example, with this global `~/.atomic/agent/mcp.json`:
+A project's `environmentPolicy` can only narrow the global one. The project's file comes with the repository, which someone else may have written, so its policy can't let a server inherit a variable your own `~/.atomic/agent/mcp.json` keeps out. Atomic applies the global `environmentPolicy` first and the project's second, to what the global one passed, so a server inherits a variable only when both policies let it through. A project's `set` can still add fixed values. The policies cover only what a server inherits. A server's own `env` is added afterwards and reads your whole environment, so a server in a trusted project can still set a variable explicitly, such as `"GITHUB_TOKEN": "${GITHUB_TOKEN}"`. For example, with this global `~/.atomic/agent/mcp.json`:
 
 ```json
 {
@@ -108,7 +108,7 @@ and this project `.atomic/mcp.json`:
 }
 ```
 
-a stdio server in that project gets `PATH` and its own `env`, but not `GITHUB_TOKEN`, because the global policy has already removed it.
+a stdio server in that project inherits `PATH` but not `GITHUB_TOKEN`, because the global policy has already removed it. The server gets `GITHUB_TOKEN` only if its own `env` sets it.
 
 If either file's `environmentPolicy` has the wrong shape, or Atomic can't read or parse either file (one in a folder Atomic isn't allowed to open counts as unreadable, while a missing file is skipped), `/mcp` names the file (and the key), and stdio servers don't start until it is fixed, since that file's policy is unknown. A file whose only problem is its `mcpServers` list still applies its `environmentPolicy`. Run `/reload` after changing `mcp.json`.
 
