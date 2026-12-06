@@ -16,6 +16,8 @@ import type { ExtensionUIContext } from "../../packages/coding-agent/src/core/ex
 import { KeybindingsManager } from "../../packages/coding-agent/src/core/keybindings.ts";
 import { presentQuestionnaire } from "../../packages/coding-agent/src/core/tools/ask-user-question/ask-user-question.ts";
 import { TabBar } from "../../packages/coding-agent/src/core/tools/ask-user-question/view/components/tab-bar.ts";
+import { ATOMIC_WORKING_FRAME_MS } from "../../packages/coding-agent/src/modes/interactive/components/atomic-working-status.ts";
+import { ToolExecutionComponent } from "../../packages/coding-agent/src/modes/interactive/components/tool-execution.ts";
 import { initTheme } from "../../packages/coding-agent/src/modes/interactive/theme/theme.ts";
 import {
 	BackgroundRenderLane,
@@ -567,6 +569,32 @@ test("every queued transcript row renders, and each one's repaint check runs (#4
 		assert.match(a.lines.join("\n"), /FIRST_ROW/);
 		assert.match(b.lines.join("\n"), /SECOND_ROW/);
 		assert.match(c.lines.join("\n"), /MESSAGE_ROW/, "a message row renders as a custom message");
+	} finally {
+		rows.service.dispose();
+	}
+});
+
+test("a running row the host was told changed is not drawn again until the host asks for it", async () => {
+	const rows = rowRenderHarness(true);
+	const draws = vi.spyOn(ToolExecutionComponent.prototype, "render");
+	const invalidations = () =>
+		rows.messages.filter((message) => message.type === "engine_custom_invalidate" && message.componentId === "row")
+			.length;
+	try {
+		// A partial result keeps the row working, so the working clock asks for a check every frame of its animation.
+		rows.render(1, "FIRST_STATE");
+		await vi.waitFor(() => assert.equal(invalidations(), 1), { timeout: RENDER_SIGNAL_TIMEOUT_MS });
+		draws.mockClear();
+		await sleep(4 * ATOMIC_WORKING_FRAME_MS);
+		assert.equal(draws.mock.calls.length, 0, "no check draws a row the host already knows changed");
+		assert.equal(invalidations(), 1);
+
+		rows.render(2, "SECOND_STATE");
+		await vi.waitFor(() => assert.equal(invalidations(), 2), { timeout: RENDER_SIGNAL_TIMEOUT_MS });
+		const frame = rowFrames(rows.messages).at(-1);
+		assert.ok(frame?.type === "engine_custom_frame");
+		assert.equal(frame.requestId, 2);
+		assert.match(frame.lines.join("\n"), /SECOND_STATE/);
 	} finally {
 		rows.service.dispose();
 	}

@@ -213,21 +213,101 @@ function resolveLiveTaskElapsedMs(
 	return Math.max(existing.baseMs + Math.max(0, now - existing.sampledAt), fallbackElapsedMs ?? 0);
 }
 
+interface DynamicToolBlockState {
+	readonly block: ToolBlock;
+	readonly working: boolean;
+	/** All `block` draws from, when that is plain values: the same key at the same width, theme and colour draws the same rows. */
+	readonly rowKey?: string;
+}
+
+interface DrawnRows {
+	readonly rowKey: string;
+	readonly width: number;
+	readonly noColor: boolean;
+	readonly theme: unknown;
+	readonly expandHint: string;
+	readonly lines: string[];
+}
+
+/** Where one child's row of a card keeps the rows it last drew. */
+interface DrawnRowsSlot {
+	get(): DrawnRows | undefined;
+	set(rows: DrawnRows | undefined): void;
+}
+
+/**
+ * The rows each child of a card last drew, by its place in the card. Kept with the card's renderer state, not with the
+ * card: a new result, such as the one every frame request carries, rebuilds the card, and a child whose row shows the
+ * same values keeps its rows instead of drawing them again.
+ */
+const drawnRowsByCard = new WeakMap<object, Map<number, DrawnRows>>();
+
+function drawnRowsSlot(state: object, slot: number): DrawnRowsSlot {
+	return {
+		get: () => drawnRowsByCard.get(state)?.get(slot),
+		set: (rows) => {
+			let card = drawnRowsByCard.get(state);
+			if (rows === undefined) {
+				card?.delete(slot);
+				return;
+			}
+			if (card === undefined) {
+				card = new Map();
+				drawnRowsByCard.set(state, card);
+			}
+			card.set(slot, rows);
+		},
+	};
+}
+
 class DynamicToolBlock implements Component {
 	readonly toolBlockKind = "block" as const;
+	private readonly drawn: DrawnRowsSlot;
 	constructor(
-		private readonly evaluate: () => { readonly block: ToolBlock; readonly working: boolean },
+		private readonly evaluate: () => DynamicToolBlockState,
 		private readonly release?: () => void,
-	) {}
+		drawn?: DrawnRowsSlot,
+	) {
+		let own: DrawnRows | undefined;
+		this.drawn = drawn ?? {
+			get: () => own,
+			set: (rows) => {
+				own = rows;
+			},
+		};
+	}
 	dispose(): void {
 		this.release?.();
 	}
 	isWorking(): boolean {
 		return this.evaluate().working;
 	}
-	invalidate(): void {}
+	invalidate(): void {
+		this.drawn.set(undefined);
+	}
 	render(width: number): string[] {
-		return this.evaluate().block.render(width);
+		const { block, rowKey } = this.evaluate();
+		if (rowKey === undefined) {
+			this.drawn.set(undefined);
+			return block.render(width);
+		}
+		const noColor = noColorEnabled();
+		const theme = currentThemeInstance();
+		// A collapsed row ends with the expand key's hint, which a keybinding reload changes in place.
+		const expandHint = keyHintIfBound("app.tools.expand", "to expand");
+		const drawn = this.drawn.get();
+		if (
+			drawn !== undefined &&
+			drawn.rowKey === rowKey &&
+			drawn.width === width &&
+			drawn.noColor === noColor &&
+			drawn.theme === theme &&
+			drawn.expandHint === expandHint
+		)
+			return drawn.lines;
+		const lines = block.render(width);
+		this.drawn.set({ rowKey, width, noColor, theme, expandHint, lines });
+		return lines;
 	}
 }
 
@@ -829,6 +909,21 @@ function waitingState(input: {
 	return undefined;
 }
 
+/** The saved records of a result, by task: each child of a card of 100 children looks its own up. */
+const savedTaskRecordIndex = new WeakMap<readonly TaskRecord[], ReadonlyMap<string, TaskRecord>>();
+
+function savedTaskRecord(records: readonly TaskRecord[] | undefined, taskId: string): TaskRecord | undefined {
+	if (records === undefined) return undefined;
+	let index = savedTaskRecordIndex.get(records);
+	if (index === undefined) {
+		const byTask = new Map<string, TaskRecord>();
+		for (const record of records) if (!byTask.has(record.ref.taskId)) byTask.set(record.ref.taskId, record);
+		index = byTask;
+		savedTaskRecordIndex.set(records, index);
+	}
+	return index.get(taskId);
+}
+
 function buildOutcomeToolBlock(input: {
 	readonly slot: number;
 	readonly outcome:
@@ -898,7 +993,7 @@ function buildOutcomeToolBlock(input: {
 
 	const observation =
 		outcome.kind === "sdk-handoff" ? { kind: "yielded" as const, taskId: outcome.taskId } : outcome.observation;
-	const savedTask = result.details?.taskRecords?.find((item) => item.ref.taskId === observation.taskId);
+	const savedTask = savedTaskRecord(result.details?.taskRecords, observation.taskId);
 	const childId = outcome.kind === "sdk-handoff" ? outcome.childId : savedTask?.launchOperationId;
 	const initialRecord = subagentChildCardRecord(childId, observation.taskId);
 	watchSubagentChildCard(
@@ -908,7 +1003,7 @@ function buildOutcomeToolBlock(input: {
 		result.details?.ownerSessionId,
 	);
 
-	const evaluate = (): { readonly block: ToolBlock; readonly working: boolean } => {
+	const evaluate = (): DynamicToolBlockState => {
 		const record = subagentChildCardRecord(childId, observation.taskId);
 		const activeTaskId = record?.taskId ?? observation.taskId;
 		const freshTask = context.getTaskRecord?.(activeTaskId as TaskId);
@@ -1078,18 +1173,19 @@ function buildOutcomeToolBlock(input: {
 		const working = status === "agent-running";
 
 		if (!expanded) {
+			const hiddenDetails = Boolean(
+				promptText || record || failure || extractInlineSettledOutput(result, activeTaskId),
+			);
 			return {
 				block: new ToolBlock({
 					status,
 					title: "Agent",
 					args,
-					details: new OneLine(
-						statusLine,
-						Boolean(promptText || record || failure || extractInlineSettledOutput(result, activeTaskId)),
-					),
+					details: new OneLine(statusLine, hiddenDetails),
 					outputPad: context.outputPad,
 				}),
 				working,
+				rowKey: JSON.stringify([status, args, statusLine, hiddenDetails, context.outputPad ?? null]),
 			};
 		}
 
@@ -1148,7 +1244,11 @@ function buildOutcomeToolBlock(input: {
 	};
 
 	if (expanded) onSubagentCardDiscard(context.state, discardExpandedSections);
-	return new DynamicToolBlock(evaluate, expanded ? () => clearSubagentChildTranscriptCache(context.state) : undefined);
+	return new DynamicToolBlock(
+		evaluate,
+		expanded ? () => clearSubagentChildTranscriptCache(context.state) : undefined,
+		drawnRowsSlot(context.state, input.slot),
+	);
 }
 
 function buildForegroundChildToolBlock(input: {

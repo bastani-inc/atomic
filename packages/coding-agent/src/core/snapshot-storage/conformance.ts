@@ -35,9 +35,9 @@ export interface SnapshotConformanceSubject {
 	/** Byte size to use for the multipart upload test (defaults to 6 MiB for S3, 600 KiB for others). */
 	readonly multipartPayloadBytes?: number;
 	/**
-	 * Whether this backend's conditional delete token changes on `touch()` and is enforced by the server.
-	 * True for Local, Azure Blob/ADLS Gen2, GCS, and AWS S3 (IfMatchLastModifiedTime);
-	 * some S3-compatible emulators (e.g. MinIO) may not enforce `IfMatchLastModifiedTime` on DeleteObject.
+	 * Whether this backend refuses a delete whose precondition was read before a `touch()`. True for local folders,
+	 * Azure Blob and ADLS Gen2, Google Cloud Storage, and Amazon S3 directory buckets. False for Amazon S3
+	 * general-purpose buckets, MinIO, and fake-gcs-server, where garbage collection needs `noActiveWriters`.
 	 */
 	readonly supportsConditionalDeleteOnTouch?: boolean;
 	/** Optional cleanup hook called in afterAll after removing all objects under the prefix. */
@@ -367,9 +367,9 @@ export function registerSnapshotObjectStoreConformance(
 					assert.ok(await subject.store.head(orphanKey));
 				}
 
-				// While saves may run, collection first checks that the store refuses a stale delete: a store that can't refuses
-				// to collect, and one that can collects (the fresh orphan is still inside the grace window). With no save running,
-				// collection with graceSeconds 0 deletes the orphan and keeps the live blob.
+				// While saves may run, collection first checks that the store refuses a stale delete: a store that can't
+				// refuses to collect, and one that can collects (the fresh orphan is still inside the grace window). With no
+				// save running, collection with graceSeconds 0 deletes the orphan and keeps the live blob.
 				if (subject.supportsConditionalDeleteOnTouch ?? true) {
 					const fencedRun = await collectSnapshotStoreGarbage(subject.store, { graceSeconds: 3600 });
 					assert.equal(fencedRun.status, "collected");

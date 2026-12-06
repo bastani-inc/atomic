@@ -860,6 +860,10 @@ impl State {
 		}
 		t.cancel_cause = Some(cause);
 		t.record.execution = Execution::Cancelling { cause };
+		// A command's worker may be asleep with nothing to read: wake it to stop the command (#7111).
+		if let Some(command) = &t.command {
+			command.wake();
+		}
 		let reference = t.record.reference.clone();
 		let claimed = t.claimed;
 		self.emit(

@@ -8,7 +8,7 @@ import type { TUI } from "@bastani/atomic-tui";
 import { getExtensionRuntimeEventBus } from "../../core/extensions/loader-core.js";
 import type { ExtensionRuntime } from "../../core/extensions/types.ts";
 import { dismissedAgentPanelItems, subscribeAgentPanel } from "../../core/tasks/agent-panel-source.ts";
-import type { TaskId } from "../../core/tasks/contracts.js";
+import type { OwnerSnapshot, TaskId, TaskRecord } from "../../core/tasks/contracts.js";
 import {
 	getOwnerTaskStore,
 	isTaskTurnInterrupted,
@@ -70,6 +70,8 @@ interface TrackedChildTask {
 	dismissed: boolean;
 	resumeInvalidationPending: boolean;
 	followedSession?: TaskTranscriptSource;
+	/** What `followedSession` was looked up for: it is looked up again once the record or the owner's state changes. */
+	followedFor?: { readonly record: TaskRecord; readonly ownerState: OwnerSnapshot["state"] | undefined };
 	unsubscribeSession?: () => void;
 }
 
@@ -182,13 +184,20 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 			if (store === undefined) return;
 			const source = ownerTaskViewSource(store);
 			const dismissedPanel = dismissedAgentPanelItems(session);
+			const ownerState = store.snapshot?.state;
 			const present = new Set<TaskId>();
 			const liveSessions = new Set<string>();
 			for (const task of store.tasks) {
 				if (task.kind !== "agent") continue;
 				const taskId = task.ref.taskId;
 				present.add(taskId);
-				const follow = source.followTaskTranscript(taskId)?.session;
+				const existing = tracked.get(taskId);
+				// Finding a task's transcript asks the task owner. Each store change calls this for every task, so a task
+				// whose record did not change keeps the transcript found for it; a newly bound transcript forgets it.
+				const follow =
+					existing?.followedFor?.record === task && existing.followedFor.ownerState === ownerState
+						? existing.followedSession
+						: source.followTaskTranscript(taskId)?.session;
 				const sid = follow?.getSessionId?.();
 				const sfile = follow?.getSessionFile?.();
 				if (sid !== undefined) liveSessions.add(sid);
@@ -196,7 +205,6 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 				const readOnly = source.taskReadOnlyReason?.(taskId) !== undefined;
 				const settled = task.execution.kind === "settled";
 				const dismissed = dismissedPanel.has(`task:${taskId}`);
-				const existing = tracked.get(taskId);
 				if (existing === undefined) {
 					const isResumedAfterStartup =
 						initialScanComplete && String(task.launchOperationId ?? "").includes(":resume:");
@@ -211,6 +219,7 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 					};
 					tracked.set(taskId, created);
 					attachSessionSubscription(created, follow);
+					created.followedFor = { record: task, ownerState };
 					// A resumed attempt launched after startup (subagent resume / intercom wake) sent input by another path.
 					if (isResumedAfterStartup && sid !== undefined && !this.hasOpenViewForSession(sid)) {
 						this.emitInvalidation(sid, sfile, "sent-elsewhere");
@@ -220,6 +229,7 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 				if (sid !== undefined) existing.sessionId = sid;
 				if (sfile !== undefined) existing.sessionFile = sfile;
 				attachSessionSubscription(existing, follow);
+				existing.followedFor = { record: task, ownerState };
 				if (existing.resumeInvalidationPending && existing.sessionId !== undefined) {
 					existing.resumeInvalidationPending = false;
 					if (!this.hasOpenViewForSession(existing.sessionId)) {
@@ -278,7 +288,11 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 				return;
 			const source = ownerTaskViewSource(store);
 			stopStore = store.subscribe(syncStore);
-			stopTranscriptBind = watchTaskTranscriptBindings(store.supervisor, () => syncStore());
+			stopTranscriptBind = watchTaskTranscriptBindings(store.supervisor, (taskId) => {
+				const entry = tracked.get(taskId);
+				if (entry !== undefined) entry.followedFor = undefined;
+				syncStore();
+			});
 			stopActions = onOwnerTaskAction(store, (event) => {
 				const entry = tracked.get(event.taskId);
 				const sid = event.sessionId ?? entry?.sessionId;

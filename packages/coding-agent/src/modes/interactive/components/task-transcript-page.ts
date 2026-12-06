@@ -678,11 +678,31 @@ export class TaskAgentTranscriptPage implements TaskTranscriptPage {
 	}
 
 	/**
+	 * The attempt `liveTask` last found and the task list revision it found it at. A task joins or leaves the list, and
+	 * changes kind, only with a new revision, so until then the same attempt is the latest one, read fresh by its id.
+	 */
+	private liveAttempt:
+		| { readonly taskId: TaskId; readonly revision: number; readonly attempt: TaskId | undefined }
+		| undefined;
+
+	/**
 	 * The latest attempt of this chat's subagent, which its state, prompt, messages and interrupt are about: a resume
 	 * runs the subagent as a new task, and a message typed here goes to the attempt that runs now.
 	 */
 	private liveTask(): TaskRecord | undefined {
-		return latestSubagentAttempt(this.source.tasks, this.taskId);
+		const revision = this.source.panelRevision?.();
+		if (revision === undefined || this.source.taskRecord === undefined)
+			return latestSubagentAttempt(this.source.tasks, this.taskId);
+		let found = this.liveAttempt;
+		if (found?.taskId !== this.taskId || found.revision !== revision) {
+			found = {
+				taskId: this.taskId,
+				revision,
+				attempt: latestSubagentAttempt(this.source.tasks, this.taskId)?.ref.taskId,
+			};
+			this.liveAttempt = found;
+		}
+		return found.attempt === undefined ? undefined : this.source.taskRecord(found.attempt);
 	}
 
 	private liveTaskId(): TaskId {

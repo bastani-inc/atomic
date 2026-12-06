@@ -112,17 +112,24 @@ export class BackgroundRenderTui extends TuiMainScreen {
 	private readonly lane: BackgroundRenderLane;
 	private readonly laneKey: string;
 	private readonly onRenderError: ((error: unknown) => void) | undefined;
+	private readonly held: (() => boolean) | undefined;
 
+	/**
+	 * While `held` answers true the screen skips its checks: the host already knows the component changed and asks for
+	 * its frame when it draws it, so another check could only repeat that.
+	 */
 	constructor(
 		terminal: Terminal,
 		lane: BackgroundRenderLane,
 		laneKey: string,
 		onRenderError?: (error: unknown) => void,
+		held?: () => boolean,
 	) {
 		super(terminal, undefined, getAgentDir());
 		this.lane = lane;
 		this.laneKey = laneKey;
 		this.onRenderError = onRenderError;
+		this.held = held;
 	}
 
 	override stop(options?: TuiStopOptions): void {
@@ -131,7 +138,9 @@ export class BackgroundRenderTui extends TuiMainScreen {
 	}
 
 	protected override doRender(): void {
+		if (this.held?.() === true) return;
 		this.lane.schedule(this.laneKey, () => {
+			if (this.held?.() === true) return;
 			try {
 				super.doRender();
 			} catch (error) {

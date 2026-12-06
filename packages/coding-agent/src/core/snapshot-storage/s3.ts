@@ -184,13 +184,15 @@ function decodePathSegmentSafe(seg: string): string {
 	}
 }
 
+const XML_NAMED_ENTITIES: Readonly<Record<string, string>> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+
+/** Decodes XML character references once, including numeric ones such as `&#34;` in MinIO listings. */
 function unescapeXml(text: string): string {
-	return text
-		.replaceAll("&amp;", "&")
-		.replaceAll("&lt;", "<")
-		.replaceAll("&gt;", ">")
-		.replaceAll("&quot;", '"')
-		.replaceAll("&apos;", "'");
+	return text.replace(/&(?:#(\d+)|#x([0-9a-fA-F]+)|(amp|lt|gt|quot|apos));/gu, (match, dec, hex, named) => {
+		if (named !== undefined) return XML_NAMED_ENTITIES[named] ?? match;
+		const codePoint = dec !== undefined ? Number.parseInt(dec, 10) : Number.parseInt(hex, 16);
+		return codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : match;
+	});
 }
 
 function escapeXml(text: string): string {

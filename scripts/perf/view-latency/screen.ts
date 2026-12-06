@@ -10,6 +10,8 @@ export class BenchScreen {
 	readonly terminal: Terminal;
 	private readonly listeners = new Set<ScreenListener>();
 	private current: readonly string[] = [];
+	private frameTail = "";
+	paints = 0;
 
 	constructor(cols: number, rows: number) {
 		this.terminal = new Terminal({ cols, rows, allowProposedApi: true, scrollback: 0 });
@@ -22,6 +24,9 @@ export class BenchScreen {
 
 	feed(chunk: string, atMs: number): void {
 		if (this.overflow !== undefined) return;
+		const frames = this.frameTail + chunk;
+		this.paints += [...frames.matchAll(/\x1b\[\?2026l/g)].length;
+		this.frameTail = frames.slice(-7);
 		try {
 			this.terminal.write(chunk, () => {
 				this.current = this.capture();

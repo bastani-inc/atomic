@@ -692,8 +692,8 @@ export async function deleteCollectedObjects(
 			code: "conditional-delete-unsupported",
 			storageUrl: store.url,
 			operation: "collectGarbage",
-			summary: "Skipped deleting snapshot data: the check that this storage refuses a stale delete did not run",
-			hint: "Nothing was deleted. Run garbage collection again, or pass noActiveWriters (--no-active-writers) while no save runs against this storage.",
+			summary: "Nothing was deleted: the check that this storage refuses a stale delete did not run",
+			hint: "Run garbage collection again, or pass noActiveWriters (--no-active-writers) while no save runs against this storage.",
 			retryable: false,
 		});
 	}
@@ -799,8 +799,8 @@ export async function collectSnapshotStoreGarbage(
 			code: "invalid-setting",
 			storageUrl: store.url,
 			operation: "collectGarbage",
-			summary: `graceSeconds (${graceSeconds}) is below the minimum safe collection grace (${MIN_SAFE_SNAPSHOT_GRACE_SECONDS}s) while snapshot saves may run`,
-			hint: "Saves re-stamp reused objects only once they are that old. Pass noActiveWriters: true (--no-active-writers) only when no save runs against this storage.",
+			summary: `graceSeconds ${graceSeconds} can delete data that a running save uploaded but hasn't named in a snapshot yet`,
+			hint: `Saves re-stamp only objects at least ${MIN_SAFE_SNAPSHOT_GRACE_SECONDS} seconds old. Use graceSeconds of at least ${MIN_SAFE_SNAPSHOT_GRACE_SECONDS}, or pass noActiveWriters: true (--no-active-writers) while nothing is saving snapshots to this storage.`,
 			retryable: false,
 		});
 	}
@@ -932,9 +932,11 @@ export async function collectSnapshotStoreGarbage(
 					code: "conditional-delete-unsupported",
 					storageUrl: store.url,
 					operation: "collectGarbage",
-					summary: `Skipped deleting snapshot data: this ${storeKindLabel(store.url)} can't confirm that an object wasn't just reused by a running save (${verdict.reason})`,
-					hint: "Nothing was deleted. While nothing is saving snapshots to this storage, run `atomic snapshots collect --no-active-writers` (SDK: `noActiveWriters: true`).",
+					summary: `Nothing was deleted: this ${storeKindLabel(store.url)} can't refuse a delete while a save reuses the same object, so garbage collection won't delete while saves might run`,
+					hint: "When nothing is saving snapshots to this storage, run `atomic snapshots collect --no-active-writers` (SDK: `noActiveWriters: true`).",
 					retryable: false,
+					// What the check observed, for diagnosis; the summary stays in plain words.
+					cause: new Error(`Delete check on ${store.url}: ${verdict.reason}`),
 				});
 			}
 		}

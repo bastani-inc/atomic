@@ -43,6 +43,11 @@ pub(super) struct InputQueue {
 	terminal: bool,
 }
 impl InputQueue {
+	/// Whether queued input waits to be written to the command.
+	#[cfg(unix)]
+	pub(super) fn has_pending(&self) -> bool {
+		!self.pending.is_empty()
+	}
 	fn admit(&mut self, operation: &JsString, data: InputData) -> Door<()> {
 		let (bytes, eof) = match data {
 			InputData::Bytes { bytes } => (bytes.to_vec(), false),
@@ -167,6 +172,7 @@ impl Actor {
 			message: error.to_string(),
 		})?;
 		*command.resize.lock().unwrap() = Some((columns, rows));
+		command.wake();
 		Ok(())
 	}
 	pub(in crate::task_supervisor) fn process_group(&self, task: &TaskLease) -> Door<Option<i32>> {
@@ -211,6 +217,7 @@ impl Actor {
 			}
 			queue.admit(&operation, data)?;
 		}
+		command.wake();
 		loop {
 			if let Some(result) = command.input.lock().unwrap().operations[&operation].result.clone() {
 				return result;
