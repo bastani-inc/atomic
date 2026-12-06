@@ -2877,7 +2877,7 @@ export async function readWindowsAttachment(
  * PowerShell that makes the worktree folder `mountPoint` refuse new files and folders for everyone (see the Windows
  * controller), then reads the folder's own rules back. It works on the folder itself (`icacls /L`), also while a volume
  * is mounted at it, but only on a plain folder or, when `imagePath` is given, a folder with that image's own volume
- * mounted at it: a link, or another disk mounted there, is left alone. Prints `DENIED` once the folder's own rules
+ * mounted at it: a file, a link, or another disk mounted there, is left alone. Prints `DENIED` once the folder's own rules
  * (as icacls saves them, in SDDL, so by SID whatever the system's language) deny everyone both new files and new
  * folders on the folder itself (not only on what it holds), else `NOT_DENIED<tab>reason`.
  */
@@ -2888,9 +2888,10 @@ export function windowsRefuseNewEntriesScript(mountPoint: string, imagePath?: st
 		"$ErrorActionPreference = 'Continue'",
 		`$mp = ${psEscapeSingle(mountPoint)}`,
 		`$img = ${psEscapeSingle(imagePath ?? "")}`,
-		"function Kind { $item = Get-Item -LiteralPath $mp -Force -ErrorAction SilentlyContinue; if (-not $item) { return 'missing' }; if (-not ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { return 'folder' }; $part = @(Get-Partition -ErrorAction SilentlyContinue | Where-Object { $_.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') } })[0]; if (-not $part) { return 'link' }; if (-not $img) { return 'other-volume' }; $location = (Get-Disk -Number $part.DiskNumber -ErrorAction SilentlyContinue).Location; if ($location -and [System.IO.Path]::GetFullPath($location) -ieq [System.IO.Path]::GetFullPath($img)) { return 'mounted' }; return 'other-volume' }",
+		"function Kind { $item = Get-Item -LiteralPath $mp -Force -ErrorAction SilentlyContinue; if (-not $item) { return 'missing' }; if (-not ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { if ($item.Attributes -band [System.IO.FileAttributes]::Directory) { return 'folder' }; return 'file' }; $part = @(Get-Partition -ErrorAction SilentlyContinue | Where-Object { $_.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') } })[0]; if (-not $part) { return 'link' }; if (-not $img) { return 'other-volume' }; $location = (Get-Disk -Number $part.DiskNumber -ErrorAction SilentlyContinue).Location; if ($location -and [System.IO.Path]::GetFullPath($location) -ieq [System.IO.Path]::GetFullPath($img)) { return 'mounted' }; return 'other-volume' }",
 		"$before = Kind",
 		"if ($before -eq 'missing') { 'NOT_DENIED' + [char]9 + 'the folder isn''t there'; exit 0 }",
+		"if ($before -eq 'file') { 'NOT_DENIED' + [char]9 + 'it is a file, not a folder, so Atomic left it alone'; exit 0 }",
 		"if ($before -eq 'link') { 'NOT_DENIED' + [char]9 + 'it is a link, so Atomic left it alone'; exit 0 }",
 		"if ($before -eq 'other-volume') { 'NOT_DENIED' + [char]9 + 'a volume Atomic didn''t mount there is mounted at it, so Atomic left it alone'; exit 0 }",
 		"$out = & icacls.exe $mp /deny '*S-1-1-0:(OI)(CI)(WD,AD)' /L 2>&1 | Out-String",
@@ -3113,8 +3114,9 @@ function createWindowsMountController(): SnapshotMountController {
 			}
 			if (movedOff) cwdToRestoreByMount.set(resolve(mountPoint).toUpperCase(), previousCwd);
 			if (unprotectedBefore !== undefined) {
-				const unprotected = await refuseNewEntries(mountPoint);
-				if (unprotected !== undefined) noteUnprotectedFolder(mountPoint, unprotected);
+				// This detach ran with the folder taking new files: that is reported even when it refuses them from now on.
+				noteUnprotectedFolder(mountPoint, unprotectedBefore);
+				await refuseNewEntries(mountPoint);
 			}
 			return holders.length > 0 ? { forcedWhileInUse: holders } : undefined;
 		},

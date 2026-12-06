@@ -612,6 +612,23 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 		assert.equal(unprotectedWorktreeFolder(mountPoint), undefined, "and not again for the same folder");
 	});
 
+	test("a detach the folder didn't refuse new files through is reported, even when the refusal takes afterwards", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("win32");
+		const mountPoint = join(dir, "wt");
+		// The refusal before the detach fails; the detach and the refusal after it work.
+		respond("powershell.exe", { stdout: "DENIED\n", stderr: "icacls: Access is denied." });
+		writeFileSync(join(fakeBin, "powershell.exe.codeseq"), "1\n0\n0\n");
+		await controller.unmount({ imagePath: join(dir, "image.vhdx"), mountPoint, format: "vhdx-ntfs" });
+		assert.equal(calls().filter((call) => call[0] === "powershell.exe").length, 3);
+		assert.equal(
+			unprotectedWorktreeFolder(mountPoint),
+			"icacls: Access is denied.",
+			"the detach itself ran with the folder taking new files",
+		);
+	});
+
 	test("a detach Windows refused stops there, with the folder's own refusal set first", async () => {
 		assert.equal(await fakesAnswer(), true);
 		const dir = makeTempDir();
@@ -883,7 +900,7 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 		const standIns = [
 			`$global:looks = @(${options.kinds.map((kind) => `'${kind}'`).join(", ")})`,
 			"$global:look = 0",
-			"function Get-Item { $kind = $global:looks[[Math]::Min($global:look, $global:looks.Count - 1)]; $global:look++; [pscustomobject]@{ Attributes = $(if ($kind -eq 'folder') { [System.IO.FileAttributes]'Directory' } else { [System.IO.FileAttributes]'Directory, ReparsePoint' }) } }",
+			"function Get-Item { $kind = $global:looks[[Math]::Min($global:look, $global:looks.Count - 1)]; $global:look++; [pscustomobject]@{ Attributes = $(if ($kind -eq 'folder') { [System.IO.FileAttributes]'Directory' } elseif ($kind -eq 'file') { [System.IO.FileAttributes]'Archive' } else { [System.IO.FileAttributes]'Directory, ReparsePoint' }) } }",
 			`function Get-Partition { $kind = $global:looks[[Math]::Max(0, [Math]::Min($global:look - 1, $global:looks.Count - 1))]; if ($kind -eq 'mounted') { [pscustomobject]@{ AccessPaths = @('${folder}\\', '\\\\?\\Volume{v}\\') } } }`,
 			`function Get-Disk { [pscustomobject]@{ Location = '${options.mountedDisk ?? "C:\\images\\wt.vhdx"}' } }`,
 			`function icacls.exe { Add-Content -LiteralPath '${callsLog}' -Value ($args -join ' '); $i = [array]::IndexOf($args, '/save'); if ($i -ge 0) { Set-Content -LiteralPath $args[$i + 1] -Encoding Unicode -Value ("repo` +
@@ -935,6 +952,12 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 	test("a link at the folder is left alone, before icacls touches anything", () => {
 		const { answer, icacls } = run({ kinds: ["link"], rules: everyoneDenied });
 		assert.match(answer!, /^NOT_DENIED\tit is a link/u);
+		assert.deepEqual(icacls, []);
+	});
+
+	test("a file where the worktree's folder should be is left alone, before icacls touches anything", () => {
+		const { answer, icacls } = run({ kinds: ["file"], rules: everyoneDenied });
+		assert.match(answer!, /^NOT_DENIED\tit is a file, not a folder/u);
 		assert.deepEqual(icacls, []);
 	});
 
