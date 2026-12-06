@@ -23,6 +23,9 @@ pub use format::{
 	max_ranges_for_target_size, parse_header, parse_header_prefix, serialize_header,
 	validate_header, validate_next_range,
 };
+/// Removes every access control entry of a folder this process just made (see `output_folder::clear_access_list`).
+#[cfg(unix)]
+pub use output_folder::clear_access_list;
 pub use platform::content::{compute_block_hashes, sha256_file};
 pub use platform::{
 	CapabilityReport, CaptureEngine, EngineRequest, FileExtent, ProbeFacts, TargetOs, clone_file,

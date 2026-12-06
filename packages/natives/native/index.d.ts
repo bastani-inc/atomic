@@ -544,6 +544,15 @@ export type Cleanup =
   | { kind: 'failed'; resources: Array<ResourceFailure> }
 
 /**
+ * Removes every access control entry of the folder at `path` (a link is not followed), which the caller just made,
+ * and checks none is left, so only its mode decides who can reach what is inside it: on Linux its access and default
+ * ACLs, on macOS its extended ACL. A new folder takes entries from the folder it is made in, and one that only lets
+ * another account search it is enough to open a file inside whose mode allows it. Runs on a worker thread. Throws when
+ * an entry can't be removed, and on Windows.
+ */
+export declare function clearAccessList(path: string): Promise<void>
+
+/**
  * Creates `destination` as an APFS clone of the regular file at `source`, on a worker thread. A link at `source` is
  * refused, `destination` must not exist, and the clone is the caller's own. The source is opened once and cloned
  * through that descriptor, and the clone is checked to be a regular file whose size lies between the source's size

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
 	existsSync,
 	lstatSync,
@@ -27,6 +28,15 @@ const tempDirs: string[] = [];
 afterEach(() => {
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
+
+function hasCommand(command: string): boolean {
+	try {
+		execFileSync("sh", ["-c", `command -v ${command}`], { stdio: "ignore" });
+		return true;
+	} catch {
+		return false;
+	}
+}
 
 function folderWithImage(): { readonly dir: string; readonly source: string } {
 	const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "atomic-copy-publish-")));
@@ -107,6 +117,28 @@ describe("publishing a copy of a worktree image", () => {
 
 		assert.equal(readFileSync(join(existing, "kept.txt"), "utf8"), "kept");
 	});
+
+	test.skipIf(!(process.platform === "darwin" || (process.platform === "linux" && hasCommand("setfacl"))))(
+		"a new copy folder keeps no access control entry from the folder it is made in, so only its mode decides",
+		async () => {
+			const { dir } = folderWithImage();
+			// An entry that lets another account search what is made in the folder, without changing the folder itself.
+			if (process.platform === "darwin") {
+				execFileSync("/bin/chmod", ["+a", "user:nobody allow search,list,file_inherit,directory_inherit", dir]);
+			} else {
+				execFileSync("setfacl", ["-d", "-m", "u:65534:rx", dir]);
+			}
+			const folder = join(dir, "copy-folder");
+			await createPrivateFolder(folder);
+			if (process.platform === "darwin") {
+				// `ls -led` prints a line per entry after the folder's own.
+				assert.equal(execFileSync("/bin/ls", ["-led", folder], { encoding: "utf8" }).trim().split("\n").length, 1);
+			} else {
+				const acl = execFileSync("getfacl", ["-c", "-n", "-p", folder], { encoding: "utf8" });
+				assert.ok(!acl.includes("65534"), acl);
+			}
+		},
+	);
 
 	test("the copy is made in a new folder inside the destination's folder that only this account can use", async () => {
 		const { dir } = folderWithImage();
