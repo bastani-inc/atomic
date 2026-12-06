@@ -282,9 +282,14 @@ async function finalizeReportedResult(
 		maxResultSizeChars: session.getToolDefinition(toolCall.name)?.maxResultSizeChars,
 	});
 	// The model receives the content this call's tool returned, unchanged: a settlement that content hands the model
-	// needs no notice turn (#7177).
-	if (hookContent === result.content && redirectReplacement === undefined)
-		for (const taskId of returnedSettlementsOf(result)) session._agentTaskHost?.noteSettlementReturned(taskId);
+	// needs no notice turn (#7177), unless its notice reached the session already.
+	if (hookContent === result.content && redirectReplacement === undefined) {
+		const manager = session.sessionManager;
+		const admitted = (completionId: string) =>
+			manager.getAdmissionKeys().has(completionId) || manager.hasTaskCompletionNotice(completionId);
+		for (const taskId of returnedSettlementsOf(result))
+			session._agentTaskHost?.noteSettlementReturned(taskId, admitted);
+	}
 	return redirectReplacement
 		? { ...redirectReplacement, structuredContent: finalResult.structuredContent, usage: finalResult.usage }
 		: resultReplacement;
