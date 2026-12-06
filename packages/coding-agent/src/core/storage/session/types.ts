@@ -663,6 +663,15 @@ export interface SessionSearchWriteWatcher {
 	written(sessionId: string, lastSeq: number): void;
 	/** The store is closing: the store waits for the promise, so the watcher can finish its own index writes. */
 	closing?(): Promise<void>;
+	/** Session `sessionId` was opened from the store to resume, continue or fork it. */
+	opened?(sessionId: string): void;
+}
+
+/** A pending request to index a session next. */
+export interface SessionIndexingRequest {
+	readonly sessionId: string;
+	/** Tells this request from a later one for the same session. */
+	readonly version: number;
 }
 
 /** How much of a store's history the search index covers, counting sessions of more than one entry only. */
@@ -724,6 +733,19 @@ export interface SessionSearchIndex {
 	markBackfillPaused?(holder: string, paused: boolean, ttlMs: number): Promise<void>;
 	/** Whether the holder of the lease has recorded that its catch-up is paused. */
 	backfillPaused?(): Promise<boolean>;
+	/**
+	 * Asks whichever process catches up the index to index session `sessionId` next, for `ttlMs`: every process that
+	 * shares the store sees the request. A request for a session that is already requested changes nothing. Absent where
+	 * the index keeps no lease.
+	 */
+	requestIndexing?(sessionId: string, ttlMs: number): Promise<void>;
+	/** The requests made with `requestIndexing` that are still pending, the earliest first, at most `limit`. */
+	indexingRequests?(limit: number): Promise<SessionIndexingRequest[]>;
+	/**
+	 * Withdraws the request to index session `sessionId` next, once it is indexed or gone: only the request `version`
+	 * names, when given, so serving one request never withdraws a later one for the same session.
+	 */
+	dropIndexingRequest?(sessionId: string, version?: number): Promise<void>;
 	/** How much of the store the index for text format `format` covers. Absent where the index cannot count it. */
 	summary?(format: number): Promise<SessionSearchIndexSummary>;
 }
