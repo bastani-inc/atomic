@@ -99,8 +99,8 @@ Commands:
            s3://, gs://, or file://) without storing any credentials.
   base     \`base create\` prepares a disk-image base from a repository (or packages --source-image) and stores it.
            For a repository source that already has a stored base it returns that base; --rebuild (with --repo)
-           makes a new one, in the current image format, names the base it replaced, and later creates for that
-           source return the new one.
+           doesn't reuse it but makes a new one, in the current image format, and records it for the source, so
+           later creates return it (unless another create recorded one meanwhile); it names the base it replaced.
   init     Clone a prepared base image into an empty worktree folder and mount it ready for snapshots. Run it
            from outside that folder (--worktree <dir>), then cd into it.
   save     Quiesce the worktree image, compute chunked .bdiff against its base, upload durably, and

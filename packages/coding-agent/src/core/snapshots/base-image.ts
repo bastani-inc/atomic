@@ -1075,7 +1075,8 @@ async function buildCompactBaseBlob(
  * With `reuseSameSource`, a repository base is also looked up by its source (see `BaseSource`) right after the
  * checkout: when `bases/sources/<source digest>.json` names a stored base made from the same source, that base is
  * cached locally and returned without hashing or uploading this image. A new base records itself there. With
- * `rebuild`, that lookup is skipped and the new base replaces the source's record, so later creates return it.
+ * `rebuild`, the base found there isn't reused: the new base replaces the source's record, unless another create
+ * changed the record meanwhile.
  */
 export async function buildAndUploadSnapshotBase(
 	store: SnapshotObjectStore,
@@ -1094,7 +1095,7 @@ export async function buildAndUploadSnapshotBase(
 		readonly env?: NodeJS.ProcessEnv;
 		/** Look up and record the base made from the same repository source (off under client-side encryption). */
 		readonly reuseSameSource?: boolean;
-		/** Build a new base even when the source has one, and record it for the source in its place. */
+		/** Don't reuse a base the source has: build a new one and record it for the source in its place. */
 		readonly rebuild?: boolean;
 		readonly onProgress?: (progress: SnapshotBaseProgress) => void;
 		readonly signal?: AbortSignal;
