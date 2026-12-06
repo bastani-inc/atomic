@@ -112,9 +112,14 @@ async function main(): Promise<void> {
 			for (const [tid, time] of threadTimes(child.pid)) last.set(tid, time);
 		}, SAMPLE_MS);
 		const timeout = setTimeout(() => child.kill("SIGKILL"), TIMEOUT_MS);
-		const code = await new Promise<number | null>((done) => child.on("exit", done));
-		clearInterval(sampler);
-		clearTimeout(timeout);
+		// `close` comes after the process exits and its output streams end; a binary that could not start emits `error`.
+		const code = await new Promise<number | null>((done, fail) => {
+			child.once("error", fail);
+			child.once("close", (exitCode) => done(exitCode));
+		}).finally(() => {
+			clearInterval(sampler);
+			clearTimeout(timeout);
+		});
 		if (code !== 0 || !output.includes(MATCH)) {
 			throw new Error(`The search exited ${code} without the expected match ${JSON.stringify(MATCH)}:\n${output}`);
 		}
