@@ -1474,6 +1474,28 @@ export function completionRecordOf(entry: SessionEntry, seq: number): SessionCom
 }
 
 /**
+ * The intent the acknowledgement at seq `ack` closed, from the pairs a version 11 index keeps in `acks`, in
+ * acknowledgement order. The code of an earlier release that an in-place update caught still calls it with the index it
+ * folded. This version's index keeps no pairs, so it finds none there: see {@link closedIntents}.
+ */
+export function intentForAcknowledgement(
+	index: { readonly acks?: readonly (readonly [intentSeq: number, ackSeq: number])[] },
+	ack: number,
+): number | undefined {
+	const acks = index.acks ?? [];
+	let low = 0;
+	let high = acks.length - 1;
+	while (low <= high) {
+		const mid = Math.floor((low + high) / 2);
+		const [intentSeq, ackSeq] = acks[mid]!;
+		if (ackSeq === ack) return intentSeq;
+		if (ackSeq < ack) low = mid + 1;
+		else high = mid - 1;
+	}
+	return undefined;
+}
+
+/**
  * The intent each acknowledgement of `acks` (its seq, to its completion) closed: the latest record of the same
  * completion before it, on any branch, when that record is an intent. Add the records in seq order.
  */
