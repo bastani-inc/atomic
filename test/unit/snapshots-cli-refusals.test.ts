@@ -57,6 +57,13 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 	};
 });
 
+// `status --check` and `on` end with a mount check that, on a Windows runner, makes and mounts a real VHDX (about 9 s
+// each). These tests are about the commands' words, so the check answers at once.
+vi.mock("../../packages/coding-agent/src/core/snapshots/mount-check.js", async (importOriginal) => ({
+	...(await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/mount-check.js")>()),
+	checkSnapshotMounting: async () => ({ ok: true, ms: 0, message: "not run in these tests" }),
+}));
+
 vi.mock("../../packages/coding-agent/src/core/snapshot-storage/index.js", async (importOriginal) => {
 	const actual =
 		await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshot-storage/index.js")>();
