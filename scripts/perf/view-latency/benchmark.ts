@@ -20,7 +20,7 @@
  *     --entries 800 --rows 28 --keys 40 --key-interval-ms 35 --delta-interval-ms 120 \
  *     --deltas-per-turn 30 --warmup-ms 3500 --label before --out /tmp/viewlat-before.json
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -107,27 +107,91 @@ const scriptDir = dirname(fileURLToPath(import.meta.url));
 const now = (): number => performance.now();
 const sleep = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
 
-function parseOptions(argv: readonly string[]): Options {
-	const value = (name: string): string | undefined => {
-		const index = argv.indexOf(`--${name}`);
-		return index >= 0 ? argv[index + 1] : undefined;
-	};
-	const number = (name: string, fallback: number): number => {
-		const raw = value(name);
+const VIEW_NAMES: readonly ViewName[] = ["main", "subagent", "panel", "panel-list", "tasks"];
+const FLAGS = ["scroll", "keep"] as const;
+const VALUES = [
+	"label",
+	"repo",
+	"entries",
+	"subagents",
+	"shells",
+	"keys",
+	"key-interval-ms",
+	"delta-interval-ms",
+	"deltas-per-turn",
+	"cols",
+	"rows",
+	"warmup-ms",
+	"views",
+	"out",
+	"profile-dir",
+] as const;
+
+const USAGE = `Usage: bun run scripts/perf/view-latency/benchmark.ts [options]
+
+Starts a built Atomic CLI in a pseudo-terminal with a loopback model, launches background subagents and shells, and
+measures key-to-paint latency in each view. Prints VIEWLAT-RESULT {...} and exits 0 when every view finished.
+
+Options:
+  --repo DIR                Built Atomic checkout to run (default: this checkout); needs packages/coding-agent/dist/cli.js
+  --scroll                  Page through chats and move through lists instead of typing into the prompt
+  --views LIST              Comma-separated views from ${VIEW_NAMES.join(", ")}
+                            (default: main,panel-list,tasks,subagent with --scroll, else main,subagent,panel,tasks)
+  --subagents N             Background subagents to launch (default 2)
+  --shells N                Background shells to launch (default 2)
+  --entries N               Entries in the seeded session (default 10000)
+  --keys N                  Samples per view (default 160)
+  --key-interval-ms N       Pause between keys (default 60)
+  --delta-interval-ms N     Pause between a stream's model deltas (default 30)
+  --deltas-per-turn N       Model deltas before each streaming turn's tool call (default 60)
+  --cols N, --rows N        Terminal size (default 160 x 48)
+  --warmup-ms N             Wait after the load starts before the first view (default 8000)
+  --label TEXT              Name of the run in its results (default run)
+  --out FILE                Also write the results as JSON to FILE
+  --profile-dir DIR         Write a CPU profile of each process per view window to DIR
+  --keep                    Keep the run's temporary folder
+  -h, --help                Show this help
+`;
+
+class UsageError extends Error {}
+
+function parseOptions(argv: readonly string[]): Options | "help" {
+	const values = new Map<string, string>();
+	const flags = new Set<string>();
+	for (let index = 0; index < argv.length; index++) {
+		const arg = argv[index] ?? "";
+		if (arg === "-h" || arg === "--help") return "help";
+		const name = arg.startsWith("--") ? arg.slice(2) : undefined;
+		if (name !== undefined && (FLAGS as readonly string[]).includes(name)) {
+			flags.add(name);
+			continue;
+		}
+		if (name === undefined || !(VALUES as readonly string[]).includes(name))
+			throw new UsageError(`Unknown argument: ${arg}`);
+		const given = argv[index + 1];
+		if (given === undefined || given.startsWith("--")) throw new UsageError(`${arg} needs a value`);
+		values.set(name, given);
+		index++;
+	}
+	const number = (name: (typeof VALUES)[number], fallback: number): number => {
+		const raw = values.get(name);
 		if (raw === undefined) return fallback;
 		const parsed = Number(raw);
-		if (!Number.isFinite(parsed) || parsed < 0) throw new Error(`--${name} needs a non-negative number`);
+		if (!Number.isFinite(parsed) || parsed < 0) throw new UsageError(`--${name} needs a non-negative number`);
 		return parsed;
 	};
-	const scroll = argv.includes("--scroll");
-	const views = (value("views") ?? (scroll ? "main,panel-list,tasks,subagent" : "main,subagent,panel,tasks")).split(
-		",",
-	) as ViewName[];
+	const scroll = flags.has("scroll");
+	const views = (values.get("views") ?? (scroll ? "main,panel-list,tasks,subagent" : "main,subagent,panel,tasks"))
+		.split(",")
+		.map((view) => {
+			if (!(VIEW_NAMES as readonly string[]).includes(view))
+				throw new UsageError(`Unknown view: ${view}. Choose from ${VIEW_NAMES.join(", ")}.`);
+			return view as ViewName;
+		});
 	return {
-		label: value("label") ?? "run",
-		repo: resolve(value("repo") ?? join(scriptDir, "..", "..", "..")),
+		label: values.get("label") ?? "run",
+		repo: resolve(values.get("repo") ?? join(scriptDir, "..", "..", "..")),
 		entries: number("entries", 10_000),
-
 		subagents: number("subagents", 2),
 		shells: number("shells", 2),
 		keys: number("keys", 160),
@@ -138,9 +202,9 @@ function parseOptions(argv: readonly string[]): Options {
 		rows: number("rows", 48),
 		warmupMs: number("warmup-ms", 8_000),
 		views,
-		out: value("out"),
-		profileDir: value("profile-dir"),
-		keep: argv.includes("--keep"),
+		out: values.get("out"),
+		profileDir: values.get("profile-dir"),
+		keep: flags.has("keep"),
 		scroll,
 	};
 }
@@ -516,8 +580,34 @@ async function leaveView(bench: Bench, view: ViewName, screen: BenchScreen): Pro
 	}
 }
 
+/** The options, or none after printing help or a usage error. */
+function optionsOrUsage(argv: readonly string[]): Options | undefined {
+	let parsed: Options | "help";
+	try {
+		parsed = parseOptions(argv);
+	} catch (error) {
+		if (!(error instanceof UsageError)) throw error;
+		process.stderr.write(`${error.message}\n\n${USAGE}`);
+		process.exitCode = 2;
+		return undefined;
+	}
+	if (parsed === "help") {
+		process.stdout.write(USAGE);
+		return undefined;
+	}
+	if (!existsSync(join(parsed.repo, "packages", "coding-agent", "dist", "cli.js"))) {
+		process.stderr.write(
+			`No built CLI in ${parsed.repo}: run \`npm ci --ignore-scripts && npm run build\` there, or pass --repo DIR.\n`,
+		);
+		process.exitCode = 2;
+		return undefined;
+	}
+	return parsed;
+}
+
 async function main(): Promise<void> {
-	const options = parseOptions(process.argv.slice(2));
+	const options = optionsOrUsage(process.argv.slice(2));
+	if (options === undefined) return;
 	const root = mkdtempSync(join(tmpdir(), "atomic-viewlat-"));
 	const dirs = createDirectories(root);
 	const distIndex = join(options.repo, "packages", "coding-agent", "dist", "index.js");
