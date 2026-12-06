@@ -99,6 +99,8 @@ interface ActiveComponent {
 	frameDiffs?: boolean;
 	/** The host owns the viewport of a component whose frames say so (its render requests say `hostViewports`). */
 	hostViewports?: boolean;
+	/** It also applies a frame sent as several changes (`frameHunks`). */
+	frameHunks?: boolean;
 	/** The last frame sent to such a host, which the next frame can be sent as a change to. */
 	sentFrame?: { readonly lines: readonly string[]; readonly rowKeys: readonly string[] | undefined };
 	/** The host's moves of a viewport it owns, as far as it told: a request names this so the host drops older ones. */
@@ -546,6 +548,7 @@ export class EngineCustomUiService {
 				if (command.colorDepth !== undefined) record.terminal.colorDepth = command.colorDepth;
 				record.frameDiffs = command.frameDiffs === true;
 				record.hostViewports = command.hostViewports === true;
+				record.frameHunks = command.frameHunks === true;
 				// The frame answering a request is a change only to the last frame sent, and only when the host says it
 				// holds that one: it may have set frames aside, or not have one yet. Otherwise it is whole.
 				const held = command.held;
@@ -838,8 +841,9 @@ export class EngineCustomUiService {
 		record.frame = (base ?? 0) + 1;
 		const change =
 			record.frameDiffs === true && base !== undefined
-				? frameChange(record.sentFrame, { lines, rowKeys })
+				? frameChange(record.sentFrame, { lines, rowKeys }, { hunks: record.frameHunks === true })
 				: undefined;
+		const [only] = change?.hunks ?? [];
 		if (record.frameDiffs === true) record.sentFrame = { lines: [...lines], rowKeys: rowKeys && [...rowKeys] };
 		this.send({
 			type: "engine_custom_frame",
@@ -848,7 +852,11 @@ export class EngineCustomUiService {
 			lines: change ? change.lines : lines,
 			frame: record.frame,
 			...(record.frameDiffs === true ? { stream: this.streamOf(componentId) } : {}),
-			...(change && base !== undefined ? { base, splice: change.splice } : {}),
+			...(change && base !== undefined
+				? change.hunks.length === 1 && only
+					? { base, splice: { at: only.at, remove: only.remove } }
+					: { base, hunks: [...change.hunks] }
+				: {}),
 			...(change?.rowKeys ? { rowKeys: change.rowKeys } : !change && rowKeys ? { rowKeys } : {}),
 			...(layout ? { layout } : {}),
 			...(previewSeq !== undefined && previewSeq > 0 ? { previewSeq } : {}),

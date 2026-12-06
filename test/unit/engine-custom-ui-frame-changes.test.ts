@@ -88,6 +88,72 @@ describe("a frame sent as a change", () => {
 		}
 	});
 
+	test("as several hunks rebuilds the next frame from the one before it, for any change in place", () => {
+		const next = random(11);
+		let rows: Row[] = Array.from({ length: 30 }, () => row());
+		for (let step = 0; step < 2_000; step++) {
+			const after = rows.map((current) => (next() < 0.1 ? { ...current, text: `${current.text}+` } : current));
+			const named = next() < 0.5;
+			const before = { lines: rows.map((r) => r.text), rowKeys: named ? rows.map((r) => r.key) : undefined };
+			const wanted = { lines: after.map((r) => r.text), rowKeys: named ? after.map((r) => r.key) : undefined };
+			const change = frameChange(before, wanted, { hunks: true });
+			const changedRows = after.filter((current, index) => current !== rows[index]).length;
+			if (change) {
+				assert.deepEqual(applyFrameChange(before, change), wanted, `step ${step}`);
+				assert.equal(change.lines.length, changedRows, `step ${step}: only the changed rows are sent`);
+			}
+			rows = after;
+		}
+	});
+
+	test("whose hunks overlap or do not account for its rows is dropped", () => {
+		const message = (hunks: object[], lines: string[]) =>
+			parseInteractiveEngineMessage(
+				JSON.stringify({
+					type: "engine_custom_frame",
+					componentId: "c",
+					requestId: 1,
+					lines,
+					frame: 2,
+					base: 1,
+					hunks,
+				}),
+			);
+		assert.equal(
+			message(
+				[
+					{ at: 2, remove: 2, count: 1 },
+					{ at: 3, remove: 1, count: 1 },
+				],
+				["a", "b"],
+			),
+			undefined,
+		);
+		assert.equal(message([{ at: 0, remove: 1, count: 1 }], ["a", "b"]), undefined);
+		assert.equal(message([{ at: 0, remove: 1, count: -1 }], []), undefined);
+		assert.deepEqual(
+			message(
+				[
+					{ at: 0, remove: 1, count: 1 },
+					{ at: 5, remove: 1, count: 1 },
+				],
+				["a", "b"],
+			),
+			{
+				type: "engine_custom_frame",
+				componentId: "c",
+				requestId: 1,
+				lines: ["a", "b"],
+				frame: 2,
+				base: 1,
+				hunks: [
+					{ at: 0, remove: 1, count: 1 },
+					{ at: 5, remove: 1, count: 1 },
+				],
+			},
+		);
+	});
+
 	test("whose base or splice cannot be read is dropped, not taken for a whole frame", () => {
 		const message = (fields: object) =>
 			parseInteractiveEngineMessage(
@@ -146,7 +212,7 @@ interface Pipe {
 	dispose(): void;
 }
 
-async function pipe(frameDiffs = true, kind: "custom" | "widget" = "custom"): Promise<Pipe> {
+async function pipe(frameDiffs: boolean | "noHunks" = true, kind: "custom" | "widget" = "custom"): Promise<Pipe> {
 	setCapabilities({ images: null, trueColor: true, hyperlinks: true });
 	const listeners: Array<(message: InteractiveEngineMessage) => void> = [];
 	const engineFrames: InteractiveEngineMessage[] = [];
@@ -176,9 +242,15 @@ async function pipe(frameDiffs = true, kind: "custom" | "widget" = "custom"): Pr
 			return () => listeners.splice(listeners.indexOf(listener), 1);
 		},
 		sendEngineCommand: (command) => {
-			// An older host's render requests do not say it takes frame changes.
+			// An older host's render requests do not say it takes frame changes, or several at once.
 			const sent =
-				!frameDiffs && command.type === "engine_custom_render" ? { ...command, frameDiffs: undefined } : command;
+				command.type !== "engine_custom_render"
+					? command
+					: !frameDiffs
+						? { ...command, frameDiffs: undefined, frameHunks: undefined, held: undefined }
+						: frameDiffs === "noHunks"
+							? { ...command, frameHunks: undefined }
+							: command;
 			commands.push(sent);
 			if (holding) heldCommands.push(sent);
 			else service.handleLine(serializeInteractiveEngineFrame(sent));
@@ -459,6 +531,41 @@ describe("a component's frames between the engine and the host", () => {
 			assert.deepEqual(answer.lines, [added.at(-1)!.text]);
 		} finally {
 			p.dispose();
+		}
+	});
+
+	test("rows changed far apart in a long list send those rows only", async () => {
+		for (const hunks of [true, false]) {
+			const p = await pipe(hunks ? true : "noHunks");
+			try {
+				const rows = Array.from({ length: 200 }, () => row());
+				p.setRows(rows);
+				hostLines(p);
+				const changed = rows.map((current, index) =>
+					index === 7 || index === 190 ? { ...current, text: `${current.text} done` } : current,
+				);
+				p.setRows(changed);
+				p.engine().tui.renderNow();
+				const frame = p.engineFrames.at(-1);
+				assert.ok(frame?.type === "engine_custom_frame");
+				if (hunks) {
+					assert.deepEqual(frame.hunks, [
+						{ at: 7, remove: 1, count: 1 },
+						{ at: 190, remove: 1, count: 1 },
+					]);
+					assert.deepEqual(frame.lines, [changed[7]!.text, changed[190]!.text]);
+				} else {
+					// A host that takes one splice only gets the rows from the first change to the last.
+					assert.equal(frame.hunks, undefined);
+					assert.equal(frame.lines.length, 184);
+				}
+				assert.deepEqual(
+					hostLines(p),
+					changed.map((r) => r.text),
+				);
+			} finally {
+				p.dispose();
+			}
 		}
 	});
 

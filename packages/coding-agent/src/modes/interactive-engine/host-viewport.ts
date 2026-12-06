@@ -1,5 +1,5 @@
 import { paintScrollbar, SCROLLBAR_HIDE_DELAY_MS } from "../interactive/components/scrollbar.ts";
-import { frameChange } from "./frame-change.ts";
+import { type FrameHunk, frameChange } from "./frame-change.ts";
 
 /**
  * Viewports the host owns for engine components (#7111). A component that answers `hostViewport()` sends every row it
@@ -408,6 +408,17 @@ export interface RowsChange {
 	readonly insert: number;
 }
 
+/** The rows `hunks` replaced, as one run from the first hunk's rows to the last's: the rows between count as replaced. */
+export function rowsChangeOf(hunks: readonly FrameHunk[]): RowsChange {
+	const first = hunks[0];
+	const last = hunks.at(-1);
+	if (first === undefined || last === undefined) return { at: 0, remove: 0, insert: 0 };
+	const remove = last.at + last.remove - first.at;
+	let insert = remove;
+	for (const hunk of hunks) insert += hunk.count - hunk.remove;
+	return { at: first.at, remove, insert };
+}
+
 /** Where frame row `row` of the frame before `change` is in the frame after it: a replaced row's place is `at`. */
 function rowAfter(row: number, change: RowsChange): number {
 	if (row < change.at) return row;
@@ -422,9 +433,7 @@ function changeBetween(previous: ViewDocument, next: ViewDocument): RowsChange {
 	const change =
 		frameChange({ lines: previous.lines, rowKeys: previous.rowKeys }, { lines: next.lines, rowKeys: next.rowKeys }) ??
 		frameChange({ lines: previous.lines, rowKeys: undefined }, { lines: next.lines, rowKeys: undefined });
-	return change
-		? { at: change.splice.at, remove: change.splice.remove, insert: change.lines.length }
-		: { at: 0, remove: previous.lines.length, insert: next.lines.length };
+	return change ? rowsChangeOf(change.hunks) : { at: 0, remove: previous.lines.length, insert: next.lines.length };
 }
 
 /** The first body row at or after frame row `row`, or the body's length when none is. */

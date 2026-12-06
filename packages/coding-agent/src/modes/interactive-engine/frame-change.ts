@@ -1,9 +1,7 @@
 /**
  * Frames sent as changes. A component the host scrolls itself, such as a long transcript, sends every row it has, and
- * most frames change a few rows at the end: the engine sends the rows that changed, and the host splices them into the
- * frame it holds.
+ * most frames change a few rows: the engine sends the rows that changed, and the host puts them in the frame it holds.
  */
-import type { FrameSplice } from "./protocol.ts";
 
 /** A frame's rows and the keys the component gave them, when it names its rows. */
 export interface FrameRows {
@@ -11,18 +9,34 @@ export interface FrameRows {
 	readonly rowKeys: readonly string[] | undefined;
 }
 
-/** A frame as a change to another: `lines` and `rowKeys` take the place of `splice.remove` rows from `splice.at`. */
+/** In the frame a change is made to, `remove` rows from row `at` give way to `count` of the change's rows. */
+export interface FrameHunk {
+	readonly at: number;
+	readonly remove: number;
+	readonly count: number;
+}
+
+/**
+ * A frame as a change to another. `hunks` are in row order, each after the rows the one before it replaces; `lines`
+ * (and `rowKeys`) hold the rows of every hunk, in hunk order.
+ */
 export interface FrameChange {
-	readonly splice: FrameSplice;
+	readonly hunks: readonly FrameHunk[];
 	readonly lines: string[];
 	readonly rowKeys: string[] | undefined;
 }
 
 /**
- * `next` as a change to `sent`, when that sends fewer rows than `next` whole: the rows both begin and end with stay, and
- * the rows between are replaced. Undefined when nothing is kept, or one names its rows and the other does not.
+ * `next` as a change to `sent`, when that keeps some of `sent`'s rows: the rows both begin and end with stay. With
+ * `hunks`, when the rows between keep their number (rows changed in place, as a clock ticking on many rows does),
+ * each run of changed rows is its own hunk; otherwise the rows between are replaced as one. Undefined when nothing is
+ * kept, or one names its rows and the other does not.
  */
-export function frameChange(sent: FrameRows | undefined, next: FrameRows): FrameChange | undefined {
+export function frameChange(
+	sent: FrameRows | undefined,
+	next: FrameRows,
+	options: { readonly hunks?: boolean } = {},
+): FrameChange | undefined {
 	if (!sent || (sent.rowKeys === undefined) !== (next.rowKeys === undefined)) return undefined;
 	const same = (before: number, after: number) =>
 		sent.lines[before] === next.lines[after] &&
@@ -32,31 +46,59 @@ export function frameChange(sent: FrameRows | undefined, next: FrameRows): Frame
 	while (head < shorter && same(head, head)) head++;
 	let tail = 0;
 	while (tail < shorter - head && same(sent.lines.length - 1 - tail, next.lines.length - 1 - tail)) tail++;
-	const end = next.lines.length - tail;
 	if (head + tail === 0) return undefined;
+	const end = next.lines.length - tail;
+	const removeEnd = sent.lines.length - tail;
+	if (options.hunks === true && removeEnd === end) {
+		const hunks: FrameHunk[] = [];
+		const lines: string[] = [];
+		const rowKeys: string[] | undefined = next.rowKeys ? [] : undefined;
+		for (let row = head; row < end; ) {
+			if (same(row, row)) {
+				row++;
+				continue;
+			}
+			let stop = row + 1;
+			while (stop < end && !same(stop, stop)) stop++;
+			hunks.push({ at: row, remove: stop - row, count: stop - row });
+			lines.push(...next.lines.slice(row, stop));
+			if (rowKeys && next.rowKeys) rowKeys.push(...next.rowKeys.slice(row, stop));
+			row = stop;
+		}
+		return { hunks, lines, rowKeys };
+	}
 	return {
-		splice: { at: head, remove: sent.lines.length - head - tail },
+		hunks: [{ at: head, remove: removeEnd - head, count: end - head }],
 		lines: next.lines.slice(head, end),
 		rowKeys: next.rowKeys?.slice(head, end),
 	};
 }
 
 /**
- * The frame `change` makes of `held`, or undefined when it does not fit: its splice reaches past the rows held, or it
- * names rows the held frame does not name, or the other way round.
+ * The frame `change` makes of `held`, or undefined when it does not fit: a hunk reaches past the rows held or into the
+ * rows the hunk before it replaces, the hunks do not account for exactly the change's rows, or one of them names its
+ * rows and the other does not.
  */
 export function applyFrameChange(
 	held: FrameRows,
 	change: FrameChange,
 ): { lines: string[]; rowKeys: string[] | undefined } | undefined {
-	const { at, remove } = change.splice;
-	if (at + remove > held.lines.length) return undefined;
 	if ((held.rowKeys === undefined) !== (change.rowKeys === undefined)) return undefined;
 	if (change.rowKeys !== undefined && change.rowKeys.length !== change.lines.length) return undefined;
-	const lines = [...held.lines.slice(0, at), ...change.lines, ...held.lines.slice(at + remove)];
-	const rowKeys =
-		held.rowKeys && change.rowKeys
-			? [...held.rowKeys.slice(0, at), ...change.rowKeys, ...held.rowKeys.slice(at + remove)]
-			: undefined;
+	const lines: string[] = [];
+	const rowKeys: string[] | undefined = held.rowKeys ? [] : undefined;
+	let kept = 0;
+	let taken = 0;
+	for (const { at, remove, count } of change.hunks) {
+		if (at < kept || at + remove > held.lines.length || taken + count > change.lines.length) return undefined;
+		lines.push(...held.lines.slice(kept, at), ...change.lines.slice(taken, taken + count));
+		if (rowKeys && held.rowKeys && change.rowKeys)
+			rowKeys.push(...held.rowKeys.slice(kept, at), ...change.rowKeys.slice(taken, taken + count));
+		kept = at + remove;
+		taken += count;
+	}
+	if (taken !== change.lines.length) return undefined;
+	lines.push(...held.lines.slice(kept));
+	if (rowKeys && held.rowKeys) rowKeys.push(...held.rowKeys.slice(kept));
 	return { lines, rowKeys };
 }
