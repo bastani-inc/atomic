@@ -73,6 +73,47 @@ interface TrackedChildTask {
 	/** What `followedSession` was looked up for: it is looked up again once the record or the owner's state changes. */
 	followedFor?: { readonly record: TaskRecord; readonly ownerState: OwnerSnapshot["state"] | undefined };
 	unsubscribeSession?: () => void;
+	/** The session id the followed transcript had when the task was last checked. */
+	followedSessionId?: string;
+	/** The store's panel revision and dismissed count when the task was last checked (see {@link StoreView}). */
+	checkedAt?: { readonly panelRevision: number; readonly dismissed: number };
+}
+
+/**
+ * Whether two records of a task give its check the same answers: the check reads only its attempt, kind, execution
+ * state (and how a settled one ended), whether its turn is interrupted and the operation that launched it. A running
+ * subagent's record changes with every report of its progress; none of those change a check.
+ */
+function sameCheck(left: TaskRecord, right: TaskRecord): boolean {
+	if (left === right) return true;
+	if (
+		left.ref.attemptId !== right.ref.attemptId ||
+		left.kind !== right.kind ||
+		left.execution.kind !== right.execution.kind ||
+		left.turnInterrupted !== right.turnInterrupted ||
+		left.launchOperationId !== right.launchOperationId
+	)
+		return false;
+	if (left.execution.kind !== "settled" || right.execution.kind !== "settled") return true;
+	const leftResult = left.execution.result;
+	const rightResult = right.execution.result;
+	return (
+		leftResult.kind === rightResult.kind &&
+		(leftResult.kind !== "cancelled" ||
+			rightResult.kind !== "cancelled" ||
+			leftResult.released === rightResult.released)
+	);
+}
+
+/**
+ * What a check of the subagents read from the store besides their records. A task's record, the owner's state and
+ * these decide everything a check derives from the store: whether its turn is interrupted (the panel revision moves
+ * with the store's interrupted turns) and whether it was dismissed (dismissed panel items are only ever added).
+ */
+interface StoreView {
+	readonly snapshot: OwnerSnapshot | undefined;
+	readonly panelRevision: number;
+	readonly dismissed: number;
 }
 
 const AUTO_RESTART_CONTINUATION_PREFIX = "Atomic restarted while you were working";
@@ -136,11 +177,22 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 		let stopTranscriptBind: (() => void) | undefined;
 		const tracked = new Map<TaskId, TrackedChildTask>();
 		let initialScanComplete = false;
+		/** What the last check of every subagent read. */
+		let lastView: StoreView | undefined;
+		/** Subagents to check again whatever the store says: their transcript was bound anew. */
+		const stale = new Set<TaskId>();
+		/**
+		 * Subagents whose check can change while the store does not: a settled one can become read-only, and one waiting
+		 * to say a resumed attempt sent it input waits for its session.
+		 */
+		const watched = new Set<TaskId>();
 
 		const cleanupTracked = (taskId: TaskId) => {
 			const entry = tracked.get(taskId);
 			entry?.unsubscribeSession?.();
 			tracked.delete(taskId);
+			stale.delete(taskId);
+			watched.delete(taskId);
 		};
 
 		const cleanupAllTracked = () => {
@@ -178,12 +230,116 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 			});
 		};
 
+		/** Check one subagent: follow its transcript and say what changed for its session since its last check. */
+		const syncTask = (
+			task: TaskRecord,
+			source: ReturnType<typeof ownerTaskViewSource>,
+			view: StoreView,
+			dismissedPanel: ReadonlySet<string>,
+		) => {
+			const taskId = task.ref.taskId;
+			const ownerState = view.snapshot?.state;
+			const existing = tracked.get(taskId);
+			stale.delete(taskId);
+			// Finding a task's transcript asks the task owner, so a task whose record did not change keeps the transcript
+			// found for it; a newly bound transcript forgets it.
+			const follow =
+				existing?.followedFor?.record === task && existing.followedFor.ownerState === ownerState
+					? existing.followedSession
+					: source.followTaskTranscript(taskId)?.session;
+			const sid = follow?.getSessionId?.();
+			const sfile = follow?.getSessionFile?.();
+			const interrupted = isTaskTurnInterrupted(task);
+			const readOnly = source.taskReadOnlyReason?.(taskId) !== undefined;
+			const settled = task.execution.kind === "settled";
+			const dismissed = dismissedPanel.has(`task:${taskId}`);
+			const checkedAt = { panelRevision: view.panelRevision, dismissed: view.dismissed };
+			let entry = existing;
+			if (entry === undefined) {
+				const isResumedAfterStartup =
+					initialScanComplete && String(task.launchOperationId ?? "").includes(":resume:");
+				entry = {
+					...(sid === undefined ? {} : { sessionId: sid }),
+					...(sfile === undefined ? {} : { sessionFile: sfile }),
+					interrupted,
+					readOnly,
+					settled,
+					dismissed,
+					resumeInvalidationPending: isResumedAfterStartup && sid === undefined,
+				};
+				tracked.set(taskId, entry);
+				attachSessionSubscription(entry, follow);
+				entry.followedFor = { record: task, ownerState };
+				// A resumed attempt launched after startup (subagent resume / intercom wake) sent input by another path.
+				if (isResumedAfterStartup && sid !== undefined && !this.hasOpenViewForSession(sid)) {
+					this.emitInvalidation(sid, sfile, "sent-elsewhere");
+				}
+			} else {
+				if (sid !== undefined) entry.sessionId = sid;
+				if (sfile !== undefined) entry.sessionFile = sfile;
+				attachSessionSubscription(entry, follow);
+				entry.followedFor = { record: task, ownerState };
+				if (entry.resumeInvalidationPending && entry.sessionId !== undefined) {
+					entry.resumeInvalidationPending = false;
+					if (!this.hasOpenViewForSession(entry.sessionId)) {
+						this.emitInvalidation(entry.sessionId, entry.sessionFile, "sent-elsewhere");
+					}
+				}
+				if (!entry.interrupted && interrupted) {
+					this.emitInvalidation(entry.sessionId, entry.sessionFile, "stopped");
+				}
+				if (
+					!entry.settled &&
+					settled &&
+					task.execution.kind === "settled" &&
+					task.execution.result.kind === "cancelled" &&
+					task.execution.result.released === undefined
+				) {
+					this.emitInvalidation(entry.sessionId, entry.sessionFile, "stopped");
+				}
+				if (!entry.readOnly && readOnly) {
+					this.emitInvalidation(entry.sessionId, entry.sessionFile, "session-ended");
+				}
+				if (!entry.dismissed && dismissed) {
+					this.emitInvalidation(entry.sessionId, entry.sessionFile, "cleared");
+				}
+				entry.interrupted = interrupted;
+				entry.readOnly = readOnly;
+				entry.settled = settled;
+				entry.dismissed = dismissed;
+			}
+			entry.followedSessionId = sid;
+			entry.checkedAt = checkedAt;
+			if (entry.settled || entry.resumeInvalidationPending) watched.add(taskId);
+			else watched.delete(taskId);
+		};
+
 		const syncStore = () => {
 			const store = boundStore;
 			if (store === undefined) return;
 			const source = ownerTaskViewSource(store);
 			const dismissedPanel = dismissedAgentPanelItems(session);
-			const ownerState = store.snapshot?.state;
+			const view: StoreView = {
+				snapshot: store.snapshot,
+				panelRevision: store.panelRevision,
+				dismissed: dismissedPanel.size,
+			};
+			const ownerState = view.snapshot?.state;
+			// Most store changes are activity from running subagents, which changes none of what a check reads: then only
+			// the subagents that can change without the store are checked.
+			if (
+				stale.size === 0 &&
+				lastView !== undefined &&
+				lastView.snapshot === view.snapshot &&
+				lastView.panelRevision === view.panelRevision &&
+				lastView.dismissed === view.dismissed
+			) {
+				for (const taskId of [...watched]) {
+					const task = store.taskRecord(taskId);
+					if (task !== undefined) syncTask(task, source, view, dismissedPanel);
+				}
+				return;
+			}
 			const present = new Set<TaskId>();
 			const liveSessions = new Set<string>();
 			// The session's subagents only: going through its shells, which can number tens of thousands, on every store
@@ -192,73 +348,20 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 				const taskId = task.ref.taskId;
 				present.add(taskId);
 				const existing = tracked.get(taskId);
-				// Finding a task's transcript asks the task owner. Each store change calls this for every task, so a task
-				// whose record did not change keeps the transcript found for it; a newly bound transcript forgets it.
-				const follow =
-					existing?.followedFor?.record === task && existing.followedFor.ownerState === ownerState
-						? existing.followedSession
-						: source.followTaskTranscript(taskId)?.session;
-				const sid = follow?.getSessionId?.();
-				const sfile = follow?.getSessionFile?.();
+				// A subagent whose record reads the same to a check (see sameCheck), with the owner state, panel revision and
+				// dismissed items its last check read, would come out of a check the same: it is skipped.
+				const unchanged =
+					existing !== undefined &&
+					!stale.has(taskId) &&
+					!watched.has(taskId) &&
+					existing.followedFor !== undefined &&
+					sameCheck(existing.followedFor.record, task) &&
+					existing.followedFor.ownerState === ownerState &&
+					existing.checkedAt?.panelRevision === view.panelRevision &&
+					existing.checkedAt.dismissed === view.dismissed;
+				if (!unchanged) syncTask(task, source, view, dismissedPanel);
+				const sid = tracked.get(taskId)?.followedSessionId;
 				if (sid !== undefined) liveSessions.add(sid);
-				const interrupted = isTaskTurnInterrupted(task);
-				const readOnly = source.taskReadOnlyReason?.(taskId) !== undefined;
-				const settled = task.execution.kind === "settled";
-				const dismissed = dismissedPanel.has(`task:${taskId}`);
-				if (existing === undefined) {
-					const isResumedAfterStartup =
-						initialScanComplete && String(task.launchOperationId ?? "").includes(":resume:");
-					const created: TrackedChildTask = {
-						...(sid === undefined ? {} : { sessionId: sid }),
-						...(sfile === undefined ? {} : { sessionFile: sfile }),
-						interrupted,
-						readOnly,
-						settled,
-						dismissed,
-						resumeInvalidationPending: isResumedAfterStartup && sid === undefined,
-					};
-					tracked.set(taskId, created);
-					attachSessionSubscription(created, follow);
-					created.followedFor = { record: task, ownerState };
-					// A resumed attempt launched after startup (subagent resume / intercom wake) sent input by another path.
-					if (isResumedAfterStartup && sid !== undefined && !this.hasOpenViewForSession(sid)) {
-						this.emitInvalidation(sid, sfile, "sent-elsewhere");
-					}
-					continue;
-				}
-				if (sid !== undefined) existing.sessionId = sid;
-				if (sfile !== undefined) existing.sessionFile = sfile;
-				attachSessionSubscription(existing, follow);
-				existing.followedFor = { record: task, ownerState };
-				if (existing.resumeInvalidationPending && existing.sessionId !== undefined) {
-					existing.resumeInvalidationPending = false;
-					if (!this.hasOpenViewForSession(existing.sessionId)) {
-						this.emitInvalidation(existing.sessionId, existing.sessionFile, "sent-elsewhere");
-					}
-				}
-
-				if (!existing.interrupted && interrupted) {
-					this.emitInvalidation(existing.sessionId, existing.sessionFile, "stopped");
-				}
-				if (
-					!existing.settled &&
-					settled &&
-					task.execution.kind === "settled" &&
-					task.execution.result.kind === "cancelled" &&
-					task.execution.result.released === undefined
-				) {
-					this.emitInvalidation(existing.sessionId, existing.sessionFile, "stopped");
-				}
-				if (!existing.readOnly && readOnly) {
-					this.emitInvalidation(existing.sessionId, existing.sessionFile, "session-ended");
-				}
-				if (!existing.dismissed && dismissed) {
-					this.emitInvalidation(existing.sessionId, existing.sessionFile, "cleared");
-				}
-				existing.interrupted = interrupted;
-				existing.readOnly = readOnly;
-				existing.settled = settled;
-				existing.dismissed = dismissed;
 			}
 			for (const [taskId, entry] of [...tracked]) {
 				if (present.has(taskId)) continue;
@@ -267,6 +370,7 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 				}
 				cleanupTracked(taskId);
 			}
+			lastView = view;
 			initialScanComplete = true;
 		};
 
@@ -278,6 +382,7 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 			cleanupAllTracked();
 			boundStore = store;
 			initialScanComplete = false;
+			lastView = undefined;
 			if (
 				store === undefined ||
 				store.supervisor == null ||
@@ -288,7 +393,10 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 			const source = ownerTaskViewSource(store);
 			stopTranscriptBind = watchTaskTranscriptBindings(store.supervisor, (taskId) => {
 				const entry = tracked.get(taskId);
-				if (entry !== undefined) entry.followedFor = undefined;
+				if (entry !== undefined) {
+					entry.followedFor = undefined;
+					stale.add(taskId);
+				}
 				syncStore();
 			});
 			stopActions = onOwnerTaskAction(store, (event) => {
