@@ -371,7 +371,8 @@ function stoppedAtOnceError(signal: StopSignal): SnapshotError {
 
 /**
  * Asks `question` with a `[y/N]` hint and reads one answer: `y` or `yes` (any case) is yes; anything else, an empty
- * line, Ctrl+D or Ctrl+C is no.
+ * line, Ctrl+D or Ctrl+C is no. A `signal` that aborts closes the question, as a no, so nothing keeps reading the
+ * terminal after a stop.
  */
 export async function confirmOnTerminal(
 	question: string,
@@ -379,16 +380,21 @@ export async function confirmOnTerminal(
 		input: process.stdin,
 		output: process.stdout,
 	},
+	signal?: AbortSignal,
 ): Promise<boolean> {
+	if (signal?.aborted) return false;
 	const rl = createInterface({ input: streams.input, output: streams.output });
 	// Input that ends before a line is answered (Ctrl+D, a closed pipe) is a no, not a question left waiting.
 	const ended = new Promise<string>((resolve) => rl.once("close", () => resolve("")));
+	const onStop = () => rl.close();
+	signal?.addEventListener("abort", onStop, { once: true });
 	try {
 		return /^y(es)?$/iu.test((await Promise.race([rl.question(`${question} [y/N] `), ended])).trim());
 	} catch {
 		// Ctrl+D or Ctrl+C at the question is a no.
 		return false;
 	} finally {
+		signal?.removeEventListener("abort", onStop);
 		rl.close();
 	}
 }
@@ -2894,7 +2900,9 @@ async function runSnapshotsSubcommand(
 		}
 		const confirm =
 			context.confirm ??
-			(process.stdin.isTTY && process.stdout.isTTY && !asJson ? (q: string) => confirmOnTerminal(q) : undefined);
+			(process.stdin.isTTY && process.stdout.isTTY && !asJson
+				? (q: string) => confirmOnTerminal(q, undefined, context.signal)
+				: undefined);
 		if (!dryRun && !yes && confirm === undefined) {
 			throw new SnapshotsUsageError(
 				`"${APP_NAME} snapshots remove" can't be undone and there is no terminal to confirm it on: run it with --dry-run to see what it removes, then with --yes`,

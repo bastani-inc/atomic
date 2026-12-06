@@ -678,6 +678,19 @@ describe("atomic snapshots remove", () => {
 		);
 	});
 
+	test("a stop closes the terminal question as a no, and it stops reading the input", async () => {
+		const input = new PassThrough();
+		const output = new PassThrough();
+		output.resume();
+		const stop = new AbortController();
+		const asked = confirmOnTerminal("Remove chain source-chain?", { input, output }, stop.signal);
+		assert.ok(input.listenerCount("data") > 0);
+		stop.abort(new Error("stopped"));
+		assert.equal(await asked, false);
+		assert.equal(input.listenerCount("data"), 0);
+		assert.equal(await confirmOnTerminal("Remove chain source-chain?", { input, output }, stop.signal), false);
+	});
+
 	test("asks before removing; no keeps the chain, yes removes it and names the collect command", async () => {
 		const env = await twoChains();
 		const declined = await cli(env, ["--chain", SOURCE], async () => false);
