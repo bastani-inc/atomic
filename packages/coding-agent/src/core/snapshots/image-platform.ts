@@ -2975,6 +2975,10 @@ export function windowsCheckpointImageScript(
 		"$shadow = Get-CimInstance -ClassName Win32_ShadowCopy | Where-Object { $_.ID -eq $created.ShadowID } | Select-Object -First 1",
 		"if (-not $shadow -or $shadow.VolumeName -ne $hostVolume.Path -or [string]$shadow.DeviceObject -notmatch '^\\\\\\\\\\?\\\\GLOBALROOT\\\\Device\\\\HarddiskVolumeShadowCopy\\d+$') { if ($shadow) { $shadow | Remove-CimInstance }; 'UNAVAILABLE' + [char]9 + ('Windows shows no shadow copy of ' + $volumeRoot + ' with that id'); exit 4 }",
 		"$copy = $shadow.DeviceObject + '\\' + $relative",
+		// Inside the copy too, every folder from its root down to the image's must be a folder, not a link: the copy is
+		// of the volume as it was when Windows made it, after the checks above.
+		"$walk = $shadow.DeviceObject",
+		"foreach ($part in @($relative.Split('\\') | Select-Object -SkipLast 1)) { $walk = $walk + '\\' + $part; if ([System.IO.File]::GetAttributes($walk) -band [System.IO.FileAttributes]::ReparsePoint) { $shadow | Remove-CimInstance; 'UNAVAILABLE' + [char]9 + ('in the shadow copy of ' + $volumeRoot + ', ' + $part + ' is a link'); exit 4 } }",
 		"if (-not [System.IO.File]::Exists($copy) -or ([System.IO.File]::GetAttributes($copy) -band [System.IO.FileAttributes]::ReparsePoint)) { $shadow | Remove-CimInstance; 'UNAVAILABLE' + [char]9 + ('the shadow copy of ' + $volumeRoot + ' does not show the image itself'); exit 4 }",
 		"'SHADOW' + [char]9 + $created.ShadowID + [char]9 + $copy",
 	].join("; ");

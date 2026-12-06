@@ -799,7 +799,17 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 				script.includes("([System.IO.File]::GetAttributes($copy) -band [System.IO.FileAttributes]::ReparsePoint)"),
 				"so is the image in the shadow copy",
 			);
-			assert.equal(linkChecks.length, 3, "every folder down to the image, the image, and its copy");
+			assert.ok(
+				script.includes(
+					"$walk = $walk + '\\' + $part; if ([System.IO.File]::GetAttributes($walk) -band [System.IO.FileAttributes]::ReparsePoint)",
+				),
+				"and every folder down to the image inside the shadow copy, which may differ from the live one",
+			);
+			assert.equal(
+				linkChecks.length,
+				4,
+				"the folders down to the image, the image, the folders in the copy, and the image in the copy",
+			);
 		});
 
 		test("a save records itself, by its process and that process's start, before Windows makes its shadow copy", async () => {
