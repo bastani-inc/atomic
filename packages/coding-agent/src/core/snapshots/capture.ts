@@ -11,8 +11,8 @@
 
 import { randomBytes, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { access, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { access, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, unlink } from "node:fs/promises";
+import { hostname, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BlockdiffActiveEngine } from "@bastani/atomic-natives";
@@ -1153,9 +1153,17 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 			? resolve(options.imagePath)
 			: join(stateDir, `worktree${imageExtensionForFormat(format)}`);
 		await assertImageHostRoom(dirname(imagePath), base.imageBytes);
-		const cloned = await cloneImageReflinkOrCopy(ensured.filePath, imagePath, { mode: 0o600 });
 		const chain = resolveChainKey({ config, mintIfMissing: true });
-		await assignWorktreeImageIdentity({ imagePath, format, chain });
+		// The chain's disk identity goes into a staged copy, so the worktree's image path only ever holds a whole image.
+		const stagedImagePath = join(dirname(imagePath), `.atomic-clone-${process.pid}-${randomUUID()}.tmp`);
+		const cloned = await cloneImageReflinkOrCopy(ensured.filePath, stagedImagePath, { mode: 0o600 });
+		try {
+			await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format, chain });
+			await rename(stagedImagePath, imagePath);
+		} catch (error) {
+			await unlink(stagedImagePath).catch(() => {});
+			throw error;
+		}
 		await prepareMountFolder(controller, mountPoint);
 		const mountedAt = await readClock();
 		await controller.mount({ imagePath, mountPoint, format, signal: options.signal });

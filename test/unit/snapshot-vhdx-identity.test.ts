@@ -329,13 +329,90 @@ describe("VHDX disk identity", () => {
 		assert.equal(sha256(image), hash);
 	});
 
-	test("refuses a damaged primary partition table, and leaves it untouched", async () => {
+	test("a damaged primary partition table is rebuilt from the backup copy, as Windows repairs it", async () => {
 		const image = buildVhdx();
 		const file = readFileSync(image);
-		file[LAYOUT.primaryEntries + 40] ^= 0xff;
+		const originalStart = file.readBigUInt64LE(LAYOUT.primaryEntries + 32);
+		file[LAYOUT.primaryEntries + 32] ^= 0xff;
+		writeFileSync(image, file);
+
+		await setVhdxIdentity(image, chainVhdxIdentity("chain-a"));
+
+		const after = readFileSync(image);
+		assert.equal(after.readBigUInt64LE(LAYOUT.primaryEntries + 32), originalStart);
+		assert.ok(
+			after
+				.subarray(LAYOUT.primaryEntries, LAYOUT.primaryEntries + ENTRIES * ENTRY_SIZE)
+				.equals(after.subarray(LAYOUT.backupEntries, LAYOUT.backupEntries + ENTRIES * ENTRY_SIZE)),
+		);
+		assert.equal((await readVhdxIdentity(image)).diskGuid, chainVhdxIdentity("chain-a").diskGuid);
+	});
+
+	test("a rewrite interrupted after the backup copy is completed by the next one", async () => {
+		const image = buildVhdx();
+		const whole = buildVhdx();
+		await setVhdxIdentity(whole, chainVhdxIdentity("chain-a"));
+		const done = readFileSync(whole);
+		const torn = readFileSync(image);
+		done.copy(torn, LAYOUT.backupEntries, LAYOUT.backupEntries, LAYOUT.backupEntries + ENTRIES * ENTRY_SIZE);
+		done.copy(torn, LAYOUT.backupHeader, LAYOUT.backupHeader, LAYOUT.backupHeader + SECTOR);
+		writeFileSync(image, torn);
+
+		assert.deepEqual(await setVhdxIdentity(image, chainVhdxIdentity("chain-a")), { changed: true });
+
+		const after = readFileSync(image);
+		for (const [from, to] of [
+			[LAYOUT.primaryHeader, LAYOUT.primaryHeader + SECTOR],
+			[LAYOUT.primaryEntries, LAYOUT.primaryEntries + ENTRIES * ENTRY_SIZE],
+			[LAYOUT.backupHeader, LAYOUT.backupHeader + SECTOR],
+			[LAYOUT.backupEntries, LAYOUT.backupEntries + ENTRIES * ENTRY_SIZE],
+			[LAYOUT.virtualDiskId, LAYOUT.virtualDiskId + 16],
+		] as const) {
+			assert.ok(after.subarray(from, to).equals(done.subarray(from, to)), `bytes ${from}..${to} differ`);
+		}
+	});
+
+	test("a backup header torn part way is rebuilt from the primary copy", async () => {
+		const image = buildVhdx();
+		const file = readFileSync(image);
+		file.fill(0, LAYOUT.backupHeader, LAYOUT.backupHeader + SECTOR);
+		writeFileSync(image, file);
+
+		await setVhdxIdentity(image, chainVhdxIdentity("chain-a"));
+
+		const after = readFileSync(image);
+		const backup = after.subarray(LAYOUT.backupHeader, LAYOUT.backupHeader + SECTOR);
+		assert.equal(backup.toString("latin1", 0, 8), "EFI PART");
+		assert.equal(backup.readBigUInt64LE(24), BigInt(LAST_LBA));
+		assert.equal(backup.readBigUInt64LE(32), 1n);
+		assert.equal(backup.readBigUInt64LE(72), BigInt(LAST_LBA - ENTRY_SECTORS));
+		const check = Buffer.from(backup.subarray(0, 92));
+		const crc = check.readUInt32LE(16);
+		check.writeUInt32LE(0, 16);
+		assert.equal(gptCrc32(check), crc);
+	});
+
+	test("refuses two whole copies that hold different partition tables, and leaves the image untouched", async () => {
+		const image = buildVhdx();
+		const file = readFileSync(image);
+		const entries = Buffer.from(file.subarray(LAYOUT.backupEntries, LAYOUT.backupEntries + ENTRIES * ENTRY_SIZE));
+		entries.writeBigUInt64LE(35n, 32);
+		entries.copy(file, LAYOUT.backupEntries);
+		file.writeUInt32LE(gptCrc32(entries), LAYOUT.backupHeader + 88);
+		file.writeUInt32LE(0, LAYOUT.backupHeader + 16);
+		file.writeUInt32LE(
+			gptCrc32(file.subarray(LAYOUT.backupHeader, LAYOUT.backupHeader + 92)),
+			LAYOUT.backupHeader + 16,
+		);
 		writeFileSync(image, file);
 		const hash = sha256(image);
-		await assert.rejects(setVhdxIdentity(image, chainVhdxIdentity("chain-a")), /checksum is wrong/u);
+
+		await assert.rejects(setVhdxIdentity(image, chainVhdxIdentity("chain-a")), (error: Error & { code?: string }) => {
+			assert.equal(error.code, "corrupt");
+			assert.match(error.message, /different partition tables/u);
+			assert.match(error.message, /atomic snapshots init --base BASE_ID/u);
+			return true;
+		});
 		assert.equal(sha256(image), hash);
 	});
 });

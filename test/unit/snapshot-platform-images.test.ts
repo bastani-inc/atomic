@@ -679,7 +679,7 @@ describe("a Windows worktree folder shows its own chain's volume", () => {
 	});
 
 	test.skipIf(!isElevatedWindows())(
-		"copies of one base carry their own chain's identity, never share a folder, and a folder left by a crash is reused",
+		"copies of one base carry their own chain's identity, never share a folder, a folder left by a crash is reused, and a failed attach leaves nothing attached",
 		{ timeout: 600_000 },
 		async () => {
 			const root = makeTempDir("atomic-windows-identity-");
@@ -764,6 +764,25 @@ describe("a Windows worktree folder shows its own chain's volume", () => {
 			await assert.rejects(mkdir(folder("shared"), { recursive: true }), /ENOENT/u);
 			await mount("c", "shared");
 			assert.equal(imageShownAt(folder("shared")), image("c").toLowerCase());
+
+			mkdirSync(folder("full"), { recursive: true });
+			writeFileSync(join(folder("full"), "kept.txt"), "kept");
+			await assert.rejects(mount("e", "full"));
+			assert.equal(attached(image("e")), "False");
+			assert.deepEqual(readdirSync(folder("full")), ["kept.txt"]);
+
+			await controller.unmount({ imagePath: image("b"), mountPoint: folder("b"), format: "vhdx-ntfs" });
+			await controller.mount({
+				imagePath: image("b"),
+				mountPoint: folder("b"),
+				format: "vhdx-ntfs",
+				chain: "chain-forked",
+			});
+			assert.equal(
+				ps(`${dataPartition(image("b"))}.Guid`).out.toLowerCase(),
+				`{${chainVhdxIdentity("chain-forked").partitionGuid(dataIndex)}}`,
+			);
+			assert.ok(readdirSync(folder("b")).includes("only-b.txt"));
 		},
 	);
 

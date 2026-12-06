@@ -4,10 +4,13 @@
  * up as the same volume: a folder mount point left by one (after a crash or power cut) shows the other's files. A
  * worktree image is a copy of its base, so each image gets an identity of its own chain before it is first attached.
  *
- * The identity is rewritten in the VHDX file itself, without attaching it, following the VHDX and GPT formats: both
- * GPT copies and their checksums stay valid, and the VHDX header is updated the way the format requires before its
- * data changes. A chain's identity is derived from its chain id, so every image of one chain carries the same one and
- * a wake of the same chain writes nothing.
+ * The identity is rewritten in the VHDX file itself, without attaching it: both GPT copies and their checksums stay
+ * valid, the backup copy is written first so an interrupted rewrite leaves one whole copy (the next rewrite completes
+ * it, as Windows repairs a GPT), and the VHDX header gets new write GUIDs before the data changes, as the format
+ * requires. The virtual disk ID, a 16-byte metadata item, is written in place rather than through the VHDX log: no
+ * checksum covers metadata items and any 16 bytes are a valid ID, so a torn write can't make the file unreadable.
+ * A chain's identity is derived from its chain id, so every image of one chain carries the same one and a wake of the
+ * same chain writes nothing.
  */
 
 import { createHash, randomBytes } from "node:crypto";
@@ -54,10 +57,13 @@ export interface VhdxIdentityTarget {
 	readonly partitionGuid: (index: number) => GuidText;
 }
 
-function identityError(imagePath: string, detail: string): SnapshotError {
+const RECREATE =
+	"Re-create the worktree from its base with `atomic snapshots init --base BASE_ID --worktree DIR`, or restore its chain into a new folder with `atomic snapshots restore --chain CHAIN_ID --into DIR`.";
+
+function identityError(imagePath: string, detail: string, fix: string = RECREATE): SnapshotError {
 	return new SnapshotError({
-		code: "io",
-		message: `Can't set the disk identity of the worktree image "${imagePath}": ${detail}`,
+		code: "corrupt",
+		message: `Can't set the disk identity of the worktree image "${imagePath}": ${detail} ${fix}`,
 		retryable: false,
 	});
 }
@@ -222,10 +228,13 @@ async function readLayout(handle: FileHandle, imagePath: string): Promise<VhdxLa
 	if (headers.length === 0) throw identityError(imagePath, "neither VHDX header is valid.");
 	const current = headers.reduce((a, b) => (b.sequence > a.sequence ? b : a));
 	if (!isZeroGuid(current.bytes, 48)) {
-		throw identityError(
-			imagePath,
-			"its VHDX log holds changes that weren't written back (it was not detached cleanly). Attach and detach it once, then try again.",
-		);
+		throw new SnapshotError({
+			code: "io",
+			message:
+				`Can't set the disk identity of the worktree image "${imagePath}": its VHDX log holds changes that weren't written back (it was not detached cleanly). ` +
+				"Attach and detach it once in an administrator shell (Mount-DiskImage, then Dismount-DiskImage), then run the command again.",
+			retryable: false,
+		});
 	}
 
 	let regions: Map<string, { offset: number; length: number }> | undefined;
@@ -268,7 +277,13 @@ async function readLayout(handle: FileHandle, imagePath: string): Promise<VhdxLa
 	};
 	const parameters = (await item(FILE_PARAMETERS_ITEM, 8)).bytes;
 	const blockSize = parameters.readUInt32LE(0);
-	if ((parameters.readUInt32LE(4) & 2) !== 0) throw identityError(imagePath, "it is a differencing VHDX.");
+	if ((parameters.readUInt32LE(4) & 2) !== 0) {
+		throw identityError(
+			imagePath,
+			"it is a differencing VHDX, which worktree images never are.",
+			"Point the worktree at a dynamic or fixed VHDX, or re-create it from its base with `atomic snapshots init --base BASE_ID --worktree DIR`.",
+		);
+	}
 	const virtualDiskSize = (await item(VIRTUAL_DISK_SIZE_ITEM, 8)).bytes.readBigUInt64LE(0);
 	const logicalSectorSize = (await item(LOGICAL_SECTOR_SIZE_ITEM, 4)).bytes.readUInt32LE(0);
 	const virtualDiskIdOffset = (await item(VIRTUAL_DISK_ID_ITEM, 16)).fileOffset;
@@ -314,20 +329,6 @@ async function mapRange(
 	return pieces;
 }
 
-async function readVirtual(
-	handle: FileHandle,
-	layout: VhdxLayout,
-	imagePath: string,
-	virtualOffset: number,
-	length: number,
-): Promise<{ bytes: Buffer; pieces: { fileOffset: number; length: number }[] }> {
-	const pieces = await mapRange(handle, layout, virtualOffset, length);
-	if (!pieces) throw identityError(imagePath, "its partition table lies in a part of the VHDX that isn't allocated.");
-	const parts: Buffer[] = [];
-	for (const piece of pieces) parts.push(await readAt(handle, piece.fileOffset, piece.length));
-	return { bytes: Buffer.concat(parts), pieces };
-}
-
 async function writePieces(
 	handle: FileHandle,
 	pieces: readonly { fileOffset: number; length: number }[],
@@ -352,46 +353,66 @@ interface GptCopy {
 	readonly entryCount: number;
 }
 
-async function readGptCopy(
+/** A GPT header and entry array as read, and whether their checksums hold. */
+interface GptRead {
+	readonly copy?: GptCopy;
+	readonly valid: boolean;
+}
+
+async function readGptHeader(
 	handle: FileHandle,
 	layout: VhdxLayout,
-	imagePath: string,
 	lba: bigint,
-	which: string,
-): Promise<GptCopy> {
+): Promise<{ header: Buffer; pieces: { fileOffset: number; length: number }[]; valid: boolean } | undefined> {
 	const sector = layout.logicalSectorSize;
-	const { bytes: header, pieces: headerPieces } = await readVirtual(
-		handle,
-		layout,
-		imagePath,
-		Number(lba) * sector,
-		sector,
-	);
-	if (header.toString("latin1", 0, 8) !== "EFI PART") {
-		throw identityError(imagePath, `its ${which} GPT header is missing (the disk is not GPT).`);
-	}
+	const pieces = await mapRange(handle, layout, Number(lba) * sector, sector);
+	if (!pieces) return undefined;
+	const header = Buffer.concat(await Promise.all(pieces.map((p) => readAt(handle, p.fileOffset, p.length))));
+	if (header.toString("latin1", 0, 8) !== "EFI PART") return { header, pieces, valid: false };
 	const headerSize = header.readUInt32LE(12);
-	if (headerSize < 92 || headerSize > sector) throw identityError(imagePath, `its ${which} GPT header is damaged.`);
+	const entryCount = header.readUInt32LE(80);
+	const entrySize = header.readUInt32LE(84);
+	if (headerSize < 92 || headerSize > sector || entrySize < 128 || entrySize % 8 !== 0 || entryCount > 4096) {
+		return { header, pieces, valid: false };
+	}
 	const check = Buffer.from(header.subarray(0, headerSize));
 	const expected = check.readUInt32LE(16);
 	check.writeUInt32LE(0, 16);
-	if (gptCrc32(check) !== expected) throw identityError(imagePath, `its ${which} GPT header checksum is wrong.`);
-	const entryCount = header.readUInt32LE(80);
-	const entrySize = header.readUInt32LE(84);
-	if (entrySize < 128 || entrySize % 8 !== 0 || entryCount > 4096) {
-		throw identityError(imagePath, `its ${which} GPT entry array is damaged.`);
-	}
-	const { bytes: entries, pieces: entriesPieces } = await readVirtual(
+	return { header, pieces, valid: gptCrc32(check) === expected };
+}
+
+/** Reads one GPT copy whose header names its own entry array; `entriesLba` overrides where the array is. */
+async function readGptCopy(
+	handle: FileHandle,
+	layout: VhdxLayout,
+	lba: bigint,
+	shape?: { readonly entriesLba: bigint; readonly entryCount: number; readonly entrySize: number },
+): Promise<GptRead> {
+	const read = await readGptHeader(handle, layout, lba);
+	if (!read) return { valid: false };
+	const { header, pieces: headerPieces } = read;
+	const entryCount = shape?.entryCount ?? header.readUInt32LE(80);
+	const entrySize = shape?.entrySize ?? header.readUInt32LE(84);
+	const entriesLba = shape?.entriesLba ?? header.readBigUInt64LE(72);
+	if (!read.valid && !shape) return { valid: false };
+	const entriesPieces = await mapRange(
 		handle,
 		layout,
-		imagePath,
-		Number(header.readBigUInt64LE(72)) * sector,
+		Number(entriesLba) * layout.logicalSectorSize,
 		entryCount * entrySize,
 	);
-	if (gptCrc32(entries) !== header.readUInt32LE(88)) {
-		throw identityError(imagePath, `its ${which} GPT entry array checksum is wrong.`);
-	}
-	return { header, headerPieces, entries, entriesPieces, headerSize, entrySize, entryCount };
+	if (!entriesPieces) return { valid: false };
+	const entries = Buffer.concat(await Promise.all(entriesPieces.map((p) => readAt(handle, p.fileOffset, p.length))));
+	const copy: GptCopy = {
+		header,
+		headerPieces,
+		entries,
+		entriesPieces,
+		headerSize: read.valid ? header.readUInt32LE(12) : 92,
+		entrySize,
+		entryCount,
+	};
+	return { copy, valid: read.valid && gptCrc32(entries) === header.readUInt32LE(88) };
 }
 
 function partitionsOf(copy: GptCopy): VhdxPartitionIdentity[] {
@@ -404,34 +425,105 @@ function partitionsOf(copy: GptCopy): VhdxPartitionIdentity[] {
 	return out;
 }
 
-function withIdentity(copy: GptCopy, target: VhdxIdentityTarget): { header: Buffer; entries: Buffer } {
-	const entries = Buffer.from(copy.entries);
-	for (const partition of partitionsOf(copy)) {
-		writeGuid(entries, partition.index * copy.entrySize + 16, target.partitionGuid(partition.index));
+/** The bytes of a copy with its identity fields cleared, so two copies of one table compare equal. */
+function withoutIdentity(copy: GptCopy): { header: Buffer; entries: Buffer } {
+	const header = Buffer.from(copy.header.subarray(0, copy.headerSize));
+	for (const [from, to] of [
+		[16, 20],
+		[24, 40],
+		[56, 80],
+		[88, 92],
+	] as const) {
+		header.fill(0, from, to);
 	}
-	const header = Buffer.from(copy.header);
-	writeGuid(header, 56, target.diskGuid);
-	header.writeUInt32LE(gptCrc32(entries), 88);
-	header.writeUInt32LE(0, 16);
-	header.writeUInt32LE(gptCrc32(header.subarray(0, copy.headerSize)), 16);
+	const entries = Buffer.from(copy.entries);
+	for (let i = 0; i < copy.entryCount; i++) entries.fill(0, i * copy.entrySize + 16, i * copy.entrySize + 32);
 	return { header, entries };
 }
 
-async function readGpt(
-	handle: FileHandle,
-	layout: VhdxLayout,
-	imagePath: string,
-): Promise<{ primary: GptCopy; backup: GptCopy }> {
-	const primary = await readGptCopy(handle, layout, imagePath, 1n, "primary");
-	const backupLba = primary.header.readBigUInt64LE(32);
-	if (backupLba * BigInt(layout.logicalSectorSize) >= layout.virtualDiskSize) {
+/**
+ * The copy written over `into`: `from`'s table (types, ranges, attributes, names) at `into`'s place on the disk, with
+ * `target`'s identity and fresh checksums.
+ */
+function rewritten(
+	from: GptCopy,
+	into: { readonly myLba: bigint; readonly alternateLba: bigint; readonly entriesLba: bigint },
+	target: VhdxIdentityTarget,
+): { header: Buffer; entries: Buffer } {
+	const entries = Buffer.from(from.entries);
+	for (const partition of partitionsOf(from)) {
+		writeGuid(entries, partition.index * from.entrySize + 16, target.partitionGuid(partition.index));
+	}
+	const header = Buffer.alloc(from.header.length);
+	from.header.copy(header, 0, 0, from.headerSize);
+	header.writeBigUInt64LE(into.myLba, 24);
+	header.writeBigUInt64LE(into.alternateLba, 32);
+	writeGuid(header, 56, target.diskGuid);
+	header.writeBigUInt64LE(into.entriesLba, 72);
+	header.writeUInt32LE(gptCrc32(entries), 88);
+	header.writeUInt32LE(0, 16);
+	header.writeUInt32LE(gptCrc32(header.subarray(0, from.headerSize)), 16);
+	return { header, entries };
+}
+
+interface Gpt {
+	readonly primary: GptRead & { readonly lba: bigint; readonly entriesLba: bigint };
+	readonly backup: GptRead & { readonly lba: bigint; readonly entriesLba: bigint };
+	/** A valid copy whose table both copies are written from. */
+	readonly source: GptCopy;
+}
+
+/**
+ * Reads both GPT copies. When one of them is torn (a rewrite interrupted part way, or damaged), the other valid copy is
+ * the source both are written from, as Windows itself repairs a GPT. Two valid copies must hold the same table, apart
+ * from their identity fields.
+ */
+async function readGpt(handle: FileHandle, layout: VhdxLayout, imagePath: string): Promise<Gpt> {
+	const sector = BigInt(layout.logicalSectorSize);
+	const lastLba = layout.virtualDiskSize / sector - 1n;
+	const primary = await readGptCopy(handle, layout, 1n);
+	const backupLba = primary.valid ? primary.copy!.header.readBigUInt64LE(32) : lastLba;
+	if (backupLba <= 1n || backupLba > lastLba) {
 		throw identityError(imagePath, "its backup GPT header lies past the end of the disk.");
 	}
-	const backup = await readGptCopy(handle, layout, imagePath, backupLba, "backup");
-	if (!primary.entries.equals(backup.entries)) {
-		throw identityError(imagePath, "its primary and backup GPT entry arrays differ.");
+	let backup = await readGptCopy(handle, layout, backupLba);
+	const source = primary.valid ? primary.copy : backup.valid ? backup.copy : undefined;
+	if (!source) {
+		const why = primary.copy || backup.copy ? "both GPT copies are damaged" : "the disk has no GPT partition table";
+		throw identityError(imagePath, `${why}.`);
 	}
-	return { primary, backup };
+	const entrySectors = BigInt(Math.ceil((source.entryCount * source.entrySize) / layout.logicalSectorSize));
+	const backupEntriesLba = backup.valid ? backup.copy!.header.readBigUInt64LE(72) : backupLba - entrySectors;
+	if (!backup.valid) {
+		backup = await readGptCopy(handle, layout, backupLba, {
+			entriesLba: backupEntriesLba,
+			entryCount: source.entryCount,
+			entrySize: source.entrySize,
+		});
+	}
+	const primaryEntriesLba = primary.valid ? primary.copy!.header.readBigUInt64LE(72) : 2n;
+	const primaryRead = primary.valid
+		? primary
+		: await readGptCopy(handle, layout, 1n, {
+				entriesLba: primaryEntriesLba,
+				entryCount: source.entryCount,
+				entrySize: source.entrySize,
+			});
+	if (!primaryRead.copy || !backup.copy) {
+		throw identityError(imagePath, "its partition table lies in a part of the VHDX that isn't allocated.");
+	}
+	if (primaryRead.valid && backup.valid) {
+		const a = withoutIdentity(primaryRead.copy);
+		const b = withoutIdentity(backup.copy);
+		if (!a.header.equals(b.header) || !a.entries.equals(b.entries)) {
+			throw identityError(imagePath, "its primary and backup GPT copies hold different partition tables.");
+		}
+	}
+	return {
+		primary: { ...primaryRead, lba: 1n, entriesLba: primaryEntriesLba },
+		backup: { ...backup, lba: backupLba, entriesLba: backupEntriesLba },
+		source,
+	};
 }
 
 // --- public operations --------------------------------------------------------------------------------------------
@@ -441,21 +533,30 @@ export async function readVhdxIdentity(imagePath: string): Promise<VhdxIdentity>
 	const handle = await open(imagePath, "r");
 	try {
 		const layout = await readLayout(handle, imagePath);
-		const { primary } = await readGpt(handle, layout, imagePath);
+		const { source } = await readGpt(handle, layout, imagePath);
 		return {
-			diskGuid: readGuid(primary.header, 56),
+			diskGuid: readGuid(source.header, 56),
 			virtualDiskId: readGuid(await readAt(handle, layout.virtualDiskIdOffset, 16), 0),
-			partitions: partitionsOf(primary),
+			partitions: partitionsOf(source),
 		};
 	} finally {
 		await handle.close();
 	}
 }
 
+function carries(read: GptRead, target: VhdxIdentityTarget): boolean {
+	return (
+		read.valid &&
+		read.copy !== undefined &&
+		readGuid(read.copy.header, 56) === target.diskGuid &&
+		partitionsOf(read.copy).every((p) => p.uniqueGuid === target.partitionGuid(p.index))
+	);
+}
+
 /**
  * Gives a VHDX image `target`'s identity, in place and without attaching it. Writes nothing when the image already
  * carries it. Refuses, writing nothing, when the image's log isn't clean, it is a differencing disk, or its partition
- * table can't be rewritten in place.
+ * table can't be rewritten in place. A rewrite that was interrupted part way is completed by the next call.
  */
 export async function setVhdxIdentity(
 	imagePath: string,
@@ -464,14 +565,11 @@ export async function setVhdxIdentity(
 	const handle = await open(imagePath, "r+");
 	try {
 		const layout = await readLayout(handle, imagePath);
-		const { primary, backup } = await readGpt(handle, layout, imagePath);
+		const { primary, backup, source } = await readGpt(handle, layout, imagePath);
 		const virtualDiskId = readGuid(await readAt(handle, layout.virtualDiskIdOffset, 16), 0);
-		const same =
-			readGuid(primary.header, 56) === target.diskGuid &&
-			readGuid(backup.header, 56) === target.diskGuid &&
-			virtualDiskId === target.virtualDiskId &&
-			partitionsOf(primary).every((p) => p.uniqueGuid === target.partitionGuid(p.index));
-		if (same) return { changed: false };
+		if (carries(primary, target) && carries(backup, target) && virtualDiskId === target.virtualDiskId) {
+			return { changed: false };
+		}
 
 		// The VHDX format requires new write GUIDs in a newer header before the file's data changes.
 		const header = Buffer.from(layout.current.bytes);
@@ -483,14 +581,22 @@ export async function setVhdxIdentity(
 		await writeAt(handle, HEADER_OFFSETS[1 - layout.current.slot]!, header);
 		await handle.datasync();
 
-		// Backup copy first: if this stops part way, the primary copy is still whole and consistent.
-		const newBackup = withIdentity(backup, target);
-		await writePieces(handle, backup.entriesPieces, newBackup.entries);
-		await writePieces(handle, backup.headerPieces, newBackup.header);
+		// Backup copy first: if this stops part way, the primary copy is still whole, and the next call completes it.
+		const newBackup = rewritten(
+			source,
+			{ myLba: backup.lba, alternateLba: primary.lba, entriesLba: backup.entriesLba },
+			target,
+		);
+		await writePieces(handle, backup.copy!.entriesPieces, newBackup.entries);
+		await writePieces(handle, backup.copy!.headerPieces, newBackup.header);
 		await handle.datasync();
-		const newPrimary = withIdentity(primary, target);
-		await writePieces(handle, primary.entriesPieces, newPrimary.entries);
-		await writePieces(handle, primary.headerPieces, newPrimary.header);
+		const newPrimary = rewritten(
+			source,
+			{ myLba: primary.lba, alternateLba: backup.lba, entriesLba: primary.entriesLba },
+			target,
+		);
+		await writePieces(handle, primary.copy!.entriesPieces, newPrimary.entries);
+		await writePieces(handle, primary.copy!.headerPieces, newPrimary.header);
 		const id = Buffer.alloc(16);
 		writeGuid(id, 0, target.virtualDiskId);
 		await writeAt(handle, layout.virtualDiskIdOffset, id);

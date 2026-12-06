@@ -1674,7 +1674,8 @@ export interface WindowsExpectedIdentity {
  * - After attaching, refuses (exit 6) when the data partition isn't the one the file holds; removes every other
  *   folder of this volume (left by a crash or power cut); when the folder shows another volume that is also mounted
  *   elsewhere, takes the folder back from it, and otherwise refuses (exit 7); and checks the folder now shows this
- *   volume (exit 7). A refusal detaches what this script attached.
+ *   volume (exit 7). Any refusal or error after attaching removes the folder path it added and detaches what it
+ *   attached.
  */
 export function windowsMountImageScript(
 	imagePath: string,
@@ -1682,6 +1683,27 @@ export function windowsMountImageScript(
 	expected?: WindowsExpectedIdentity,
 ): string {
 	const guids = (expected?.partitionGuids ?? []).map((g) => psEscapeSingle(`{${g}}`)).join(", ");
+	const attachAndCheck = [
+		"if (-not $attachedHere) { $attachedNow = $true; Mount-DiskImage -ImagePath $img -NoDriveLetter | Out-Null }",
+		"$disk = Get-DiskImage -ImagePath $img | Get-Disk",
+		"if ($disk.IsOffline) { Set-Disk -Number $disk.Number -IsOffline $false }",
+		"$part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -eq 'Basic' } | Select-Object -Last 1",
+		"if (-not $part) { $part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -ne 'Reserved' -and $_.Size -gt 0 } | Select-Object -First 1 }",
+		"if (-not $part) { throw 'No data partition found in VHDX' }",
+		"if ($wantParts.Count -gt 0 -and -not ($wantParts -icontains $part.Guid)) { Write-Output ('IDENTITY' + [char]9 + $part.Guid); exit 6 }",
+		"$twin = Get-Partition | Where-Object { $_.Guid -and $_.Guid -ieq $part.Guid -and $_.DiskNumber -ne $disk.Number } | Select-Object -First 1",
+		"if ($twin) { Write-Output ('CLASH' + [char]9 + (Get-Disk -Number $twin.DiskNumber).Location); exit 5 }",
+		"$ourVolume = @($part.AccessPaths | Where-Object { $_ -like '\\\\?\\Volume{*' }) | Select-Object -First 1",
+		"if (-not $ourVolume) { throw ('Windows gave the worktree volume no volume name: ' + $img) }",
+		"$shown = [AtomicMountPoint]::VolumeAt($mp)",
+		"if ($shown -and $shown -ine $ourVolume) { $other = Get-Partition | Where-Object { $_.AccessPaths -icontains $shown } | Select-Object -First 1; $elsewhere = @(if ($other) { $other.AccessPaths | Where-Object { $_ -notlike '\\\\?\\Volume{*' -and $_.TrimEnd('\\') -ine $mp.TrimEnd('\\') } }); if ($other -and $elsewhere.Count -gt 0) { Remove-PartitionAccessPath -InputObject $other -AccessPath $mp } else { $what = if ($other) { (Get-Disk -Number $other.DiskNumber).Location } else { $shown }; Write-Output ('FOREIGN' + [char]9 + $what); exit 7 } }",
+		"foreach ($path in @($part.AccessPaths | Where-Object { $_ -notlike '\\\\?\\Volume{*' -and $_.TrimEnd('\\') -ine $mp.TrimEnd('\\') })) { Remove-PartitionAccessPath -InputObject $part -AccessPath $path -ErrorAction SilentlyContinue }",
+		"$existing = @((Get-Partition -DiskNumber $disk.Number -PartitionNumber $part.PartitionNumber).AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') })",
+		"if ($existing.Count -eq 0) { Add-PartitionAccessPath -InputObject $part -AccessPath $mp; $addedPath = $true }",
+		"$now = [AtomicMountPoint]::VolumeAt($mp)",
+		"if ($now -ine $ourVolume) { Write-Output ('FOREIGN' + [char]9 + $now); exit 7 }",
+		"$ok = $true",
+	];
 	return [
 		"$ErrorActionPreference = 'Stop'",
 		`$img = ${psEscapeSingle(imagePath)}`,
@@ -1689,28 +1711,12 @@ export function windowsMountImageScript(
 		`$wantDisk = ${psEscapeSingle(expected ? `{${expected.diskGuid}}` : "")}`,
 		`$wantParts = @(${guids})`,
 		`Add-Type -TypeDefinition ${psEscapeSingle(WINDOWS_MOUNT_POINT_HELPER_SOURCE)}`,
+		"$ok = $false; $attachedNow = $false; $addedPath = $false; $part = $null",
 		"$pre = Get-DiskImage -ImagePath $img -ErrorAction SilentlyContinue",
 		"$attachedHere = [bool]($pre -and $pre.Attached)",
 		"if (-not $attachedHere) { $clash = $null; if ($wantDisk) { $clash = Get-Disk | Where-Object { $_.Guid -and $_.Guid -ieq $wantDisk } | Select-Object -First 1 }; if (-not $clash -and $wantParts.Count -gt 0) { $p = Get-Partition | Where-Object { $_.Guid -and ($wantParts -icontains $_.Guid) } | Select-Object -First 1; if ($p) { $clash = Get-Disk -Number $p.DiskNumber } }; if ($clash) { Write-Output ('CLASH' + [char]9 + $clash.Location); exit 5 } }",
-		"if (-not $attachedHere) { $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $acl = (& icacls.exe $img /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' ('*' + $sid + ':(M)') 2>&1 | Out-String); if ($LASTEXITCODE -ne 0) { throw ('icacls could not set the access list of ' + $img + ': ' + $acl.Trim()) }; Mount-DiskImage -ImagePath $img -NoDriveLetter | Out-Null }",
-		"$detachOurs = { param($code, $line) if (-not $attachedHere) { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null }; Write-Output $line; exit $code }",
-		"$disk = Get-DiskImage -ImagePath $img | Get-Disk",
-		"if ($disk.IsOffline) { Set-Disk -Number $disk.Number -IsOffline $false }",
-		"$part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -eq 'Basic' } | Select-Object -Last 1",
-		"if (-not $part) { $part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -ne 'Reserved' -and $_.Size -gt 0 } | Select-Object -First 1 }",
-		"if (-not $part) { throw 'No data partition found in VHDX' }",
-		"if ($wantParts.Count -gt 0 -and -not ($wantParts -icontains $part.Guid)) { & $detachOurs 6 ('IDENTITY' + [char]9 + $part.Guid) }",
-		"$twin = Get-Partition | Where-Object { $_.Guid -and $_.Guid -ieq $part.Guid -and $_.DiskNumber -ne $disk.Number } | Select-Object -First 1",
-		"if ($twin) { & $detachOurs 5 ('CLASH' + [char]9 + (Get-Disk -Number $twin.DiskNumber).Location) }",
-		"$ourVolume = @($part.AccessPaths | Where-Object { $_ -like '\\\\?\\Volume{*' }) | Select-Object -First 1",
-		"if (-not $ourVolume) { throw ('Windows gave the worktree volume no volume name: ' + $img) }",
-		"$shown = [AtomicMountPoint]::VolumeAt($mp)",
-		"if ($shown -and $shown -ine $ourVolume) { $other = Get-Partition | Where-Object { $_.AccessPaths -icontains $shown } | Select-Object -First 1; $elsewhere = @(if ($other) { $other.AccessPaths | Where-Object { $_ -notlike '\\\\?\\Volume{*' -and $_.TrimEnd('\\') -ine $mp.TrimEnd('\\') } }); if ($other -and $elsewhere.Count -gt 0) { Remove-PartitionAccessPath -InputObject $other -AccessPath $mp } else { $what = if ($other) { (Get-Disk -Number $other.DiskNumber).Location } else { $shown }; & $detachOurs 7 ('FOREIGN' + [char]9 + $what) } }",
-		"foreach ($path in @($part.AccessPaths | Where-Object { $_ -notlike '\\\\?\\Volume{*' -and $_.TrimEnd('\\') -ine $mp.TrimEnd('\\') })) { Remove-PartitionAccessPath -InputObject $part -AccessPath $path -ErrorAction SilentlyContinue }",
-		"$existing = @((Get-Partition -DiskNumber $disk.Number -PartitionNumber $part.PartitionNumber).AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') })",
-		"if ($existing.Count -eq 0) { Add-PartitionAccessPath -InputObject $part -AccessPath $mp }",
-		"$now = [AtomicMountPoint]::VolumeAt($mp)",
-		"if ($now -ine $ourVolume) { Remove-PartitionAccessPath -InputObject $part -AccessPath $mp -ErrorAction SilentlyContinue; & $detachOurs 7 ('FOREIGN' + [char]9 + $now) }",
+		"if (-not $attachedHere) { $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $acl = (& icacls.exe $img /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' ('*' + $sid + ':(M)') 2>&1 | Out-String); if ($LASTEXITCODE -ne 0) { throw ('icacls could not set the access list of ' + $img + ': ' + $acl.Trim()) } }",
+		`try { ${attachAndCheck.join("; ")} } finally { if (-not $ok) { if ($addedPath -and $part) { Remove-PartitionAccessPath -InputObject $part -AccessPath $mp -ErrorAction SilentlyContinue }; if ($attachedNow) { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null } } }`,
 	].join("; ");
 }
 
@@ -1763,7 +1769,9 @@ function windowsMountRefusal(
 			"so Windows would show one image's files in the other's folder. They are copies of the same snapshot chain. " +
 			"Close the session that uses the other worktree (its save detaches it), then try again; to use both at once, fork one into a new chain with `atomic snapshots fork`.";
 	} else if (exitCode === WINDOWS_MOUNT_IDENTITY) {
-		message = `Can't attach the worktree image "${imagePath}": Windows reports its partition as ${detail}, not the partition the image file holds. Nothing was mounted at "${mountPoint}".`;
+		message =
+			`Can't attach the worktree image "${imagePath}": Windows reports its partition as ${detail}, not the partition the image file holds. Nothing was mounted at "${mountPoint}". ` +
+			"Detach any other copy of this image (Get-DiskImage, Dismount-DiskImage in an administrator shell) and run the command again; if it happens again, restore the chain into a new folder with `atomic snapshots restore --chain CHAIN_ID --into DIR`.";
 	} else if (exitCode === WINDOWS_MOUNT_FOREIGN) {
 		message =
 			`The folder "${mountPoint}" shows another disk's volume (${detail || "unknown"}), not this worktree's image "${imagePath}". ` +
@@ -1861,6 +1869,14 @@ function createWindowsMountController(): SnapshotMountController {
 		}
 	};
 
+	const isImageAttached = async (imagePath: string): Promise<boolean> => {
+		const res = await runPs(
+			`(Get-DiskImage -ImagePath ${psEscapeSingle(imagePath)} -ErrorAction SilentlyContinue).Attached`,
+			`check whether "${imagePath}" is attached`,
+		);
+		return res.stdout.trim() === "True";
+	};
+
 	return {
 		prepareMountPoint,
 
@@ -1877,10 +1893,20 @@ function createWindowsMountController(): SnapshotMountController {
 			await runPs(script, `create VHDX "${imagePath}"`, signal);
 		},
 
-		async mount({ imagePath, mountPoint, signal }) {
+		async mount({ imagePath, mountPoint, chain, signal }) {
 			await prepareMountPoint(mountPoint);
 			// A file whose log wasn't written back can't be read before attaching; the checks after attaching still run.
-			const identity = await readVhdxIdentity(imagePath).catch(() => undefined);
+			let identity = await readVhdxIdentity(imagePath).catch(() => undefined);
+			if (identity && chain !== undefined) {
+				const own = chainVhdxIdentity(chain);
+				const foreign =
+					identity.diskGuid !== own.diskGuid ||
+					identity.partitions.some((p) => p.uniqueGuid !== own.partitionGuid(p.index));
+				if (foreign && !(await isImageAttached(imagePath))) {
+					await setVhdxIdentity(imagePath, own);
+					identity = await readVhdxIdentity(imagePath);
+				}
+			}
 			const expected = identity
 				? { diskGuid: identity.diskGuid, partitionGuids: identity.partitions.map((p) => p.uniqueGuid) }
 				: undefined;
