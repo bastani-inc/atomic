@@ -420,20 +420,37 @@ export function sameBackingFile(recorded: BackingFileStatStamp, live: BackingFil
 /** Waits before each retry of a rename Windows refused while another program still had the file open. */
 const WINDOWS_HELD_FILE_RETRY_DELAYS_MS = [100, 200, 500, 1_000, 2_000, 3_000] as const;
 
+/** The errno of `error` or its cause when it says Windows refused a file another program has open, else `undefined`. */
+function windowsHeldFileCode(error: unknown): string | undefined {
+	for (let e: unknown = error, depth = 0; e !== undefined && e !== null && depth < 4; depth += 1) {
+		const code = (e as NodeJS.ErrnoException).code;
+		if (code === "EPERM" || code === "EBUSY" || code === "EACCES") return code;
+		// A native error carries the Windows code in its text: access denied (5), sharing (32) or lock (33) violation.
+		const os = /\(os error (5|32|33)\)/u.exec(String((e as Error).message ?? ""))?.[1];
+		if (os !== undefined) return os === "5" ? "EPERM" : "EBUSY";
+		e = (e as { cause?: unknown }).cause;
+	}
+	return undefined;
+}
+
 /**
- * Renames a file Atomic just wrote. On Windows another program, usually an antivirus scan or the search indexer, can
- * hold a new file open for a few seconds, and the rename fails with EPERM, EBUSY or EACCES until it lets go: it is
- * tried again for about 7 seconds, then refused with a message that names the file and the fix.
+ * Runs `move`, which moves a file Atomic just wrote from `from` to `to`. On Windows another program, usually an
+ * antivirus scan or the search indexer, can hold a new file open for a few seconds, and the move fails with EPERM,
+ * EBUSY or EACCES until it lets go: `move` is tried again for about 7 seconds, then refused with a message that names
+ * the file and the fix.
  */
-export async function renameNewFile(from: string, to: string, signal?: AbortSignal): Promise<void> {
+export async function retryWhileWindowsHoldsNewFile<T>(
+	from: string,
+	to: string,
+	move: () => Promise<T>,
+	signal?: AbortSignal,
+): Promise<T> {
 	for (let attempt = 0; ; attempt += 1) {
 		try {
-			await rename(from, to);
-			return;
+			return await move();
 		} catch (error) {
-			const code = (error as NodeJS.ErrnoException)?.code;
-			const held = process.platform === "win32" && (code === "EPERM" || code === "EBUSY" || code === "EACCES");
-			if (!held) throw error;
+			const code = process.platform === "win32" ? windowsHeldFileCode(error) : undefined;
+			if (code === undefined) throw error;
 			if (attempt >= WINDOWS_HELD_FILE_RETRY_DELAYS_MS.length) {
 				throw new SnapshotError({
 					code: "io",
@@ -448,6 +465,14 @@ export async function renameNewFile(from: string, to: string, signal?: AbortSign
 			await sleepFor(WINDOWS_HELD_FILE_RETRY_DELAYS_MS[attempt]!, signal ? { signal } : undefined);
 		}
 	}
+}
+
+/**
+ * Renames a file Atomic just wrote to a fresh or content-addressed name (a copy's own temporary name, or a cached base
+ * image named by its digest), retried while Windows reports another program holds it.
+ */
+export async function renameNewFile(from: string, to: string, signal?: AbortSignal): Promise<void> {
+	await retryWhileWindowsHoldsNewFile(from, to, () => rename(from, to), signal);
 }
 
 /**
@@ -761,7 +786,8 @@ function linuxCommandFailure(action: string, detail: string, cause?: unknown): S
  */
 export function quoteShellWord(value: string, platform: NodeJS.Platform = process.platform): string {
 	if (platform === "win32") {
-		return /^[\w.\\/:][\w.\\/:-]*$/u.test(value) ? value : `'${value.replace(/'/gu, "''")}'`;
+		// PowerShell also reads the typographic single quotes U+2018 to U+201B as quote marks; each is doubled the same way.
+		return /^[\w.\\/:][\w.\\/:-]*$/u.test(value) ? value : `'${value.replace(/['\u2018-\u201b]/gu, "$&$&")}'`;
 	}
 	return /^[\w./:@=+-]+$/u.test(value) ? value : `"${value.replace(/(["\\$`])/gu, "\\$1")}"`;
 }
@@ -776,11 +802,14 @@ export function changeFolderCommand(folder: string, platform: NodeJS.Platform = 
 }
 
 /**
- * `command` run from `folder`: `cd DIR && COMMAND`, or on Windows `Set-Location -LiteralPath 'DIR'; COMMAND`, because
- * Windows PowerShell 5.1 has no `&&`.
+ * `command` run from `folder`, and only once the shell is there: `cd DIR && COMMAND`, or on Windows
+ * `Set-Location -LiteralPath 'DIR' -ErrorAction Stop; COMMAND` (Windows PowerShell 5.1 has no `&&`; a failed
+ * `Set-Location` then stops the line).
  */
 export function commandInFolder(folder: string, command: string, platform: NodeJS.Platform = process.platform): string {
-	return `${changeFolderCommand(folder, platform)}${platform === "win32" ? ";" : " &&"} ${command}`;
+	return platform === "win32"
+		? `${changeFolderCommand(folder, platform)} -ErrorAction Stop; ${command}`
+		: `${changeFolderCommand(folder, platform)} && ${command}`;
 }
 
 /**

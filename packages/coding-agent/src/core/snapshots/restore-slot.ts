@@ -11,7 +11,7 @@
 
 import { basename, dirname, join } from "node:path";
 import { createModuleRequire } from "../../utils/module-require.js";
-import type { BackingFileStatStamp } from "./image-platform.js";
+import { type BackingFileStatStamp, retryWhileWindowsHoldsNewFile } from "./image-platform.js";
 import { ensurePrivateStateFolder } from "./private-state.js";
 import { SnapshotError } from "./types.js";
 
@@ -117,6 +117,14 @@ export async function moveNoReplace(from: string, to: string): Promise<boolean> 
 			cause: error,
 		});
 	}
+}
+
+/**
+ * Moves a file Atomic just wrote to `to` without replacing anything there: `false`, with nothing moved, when something
+ * is there. Retried on Windows while another program holds the new file open.
+ */
+export async function publishNewFile(from: string, to: string, signal?: AbortSignal): Promise<boolean> {
+	return await retryWhileWindowsHoldsNewFile(from, to, () => moveNoReplace(from, to), signal);
 }
 
 /**

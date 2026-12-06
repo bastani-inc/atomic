@@ -16,10 +16,15 @@ describe("the commands snapshot messages print", () => {
 		assert.equal(quoteShellWord("D:\\work\\my repo", "win32"), "'D:\\work\\my repo'");
 		assert.equal(quoteShellWord("D:\\$env:x\\it's", "win32"), "'D:\\$env:x\\it''s'");
 		assert.equal(quoteShellWord("-x", "win32"), "'-x'");
+		// PowerShell reads the typographic single quotes as quote marks too.
+		assert.equal(
+			quoteShellWord("D:\\it\u2019s \u2018x\u2019", "win32"),
+			"'D:\\it\u2019\u2019s \u2018\u2018x\u2019\u2019'",
+		);
 		assert.equal(changeFolderCommand("E:\\my [work]", "win32"), "Set-Location -LiteralPath 'E:\\my [work]'");
 		assert.equal(
 			commandInFolder("D:\\work", "atomic snapshots save --worktree 'D:\\work\\my repo'", "win32"),
-			"Set-Location -LiteralPath D:\\work; atomic snapshots save --worktree 'D:\\work\\my repo'",
+			"Set-Location -LiteralPath D:\\work -ErrorAction Stop; atomic snapshots save --worktree 'D:\\work\\my repo'",
 		);
 	});
 
@@ -35,22 +40,25 @@ describe("the commands snapshot messages print", () => {
 	});
 
 	// The folder name has every character that a shell could otherwise read as something other than itself.
-	const awkwardName = "a $HOME [x] it's `y`";
+	const awkwardName = "a $HOME [x] it's `y` \u2018z\u2019";
 
 	test.skipIf(process.platform !== "win32")(
-		"Windows PowerShell 5.1 changes into the exact folder the printed command names, on any drive",
+		"Windows PowerShell 5.1 runs the command only in the exact folder the printed command names",
 		() => {
 			const root = mkdtempSync(join(tmpdir(), "snap-quote-"));
 			try {
 				const folder = join(root, awkwardName);
 				mkdirSync(folder);
-				const run = spawnSync(
-					"powershell.exe",
-					["-NoProfile", "-NonInteractive", "-Command", commandInFolder(folder, "(Get-Location).ProviderPath")],
-					{ encoding: "utf8", cwd: "C:\\" },
-				);
+				const powershell = (command: string) =>
+					spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
+						encoding: "utf8",
+						cwd: "C:\\",
+					});
+				const run = powershell(commandInFolder(folder, "(Get-Location).ProviderPath"));
 				assert.equal(run.status, 0, run.stderr);
 				assert.equal(run.stdout.trim(), realpathSync.native(folder));
+				// When the folder can't be entered, the command after it doesn't run.
+				assert.doesNotMatch(powershell(commandInFolder(join(root, "gone"), "Write-Output RAN")).stdout, /RAN/u);
 			} finally {
 				rmSync(root, { recursive: true, force: true });
 			}
@@ -58,15 +66,17 @@ describe("the commands snapshot messages print", () => {
 	);
 
 	test.skipIf(process.platform === "win32")(
-		"a POSIX shell changes into the exact folder the printed command names",
+		"a POSIX shell runs the command only in the exact folder the printed command names",
 		() => {
 			const root = mkdtempSync(join(tmpdir(), "snap-quote-"));
 			try {
 				const folder = join(root, awkwardName);
 				mkdirSync(folder);
-				const run = spawnSync("/bin/sh", ["-c", commandInFolder(folder, "pwd -P")], { encoding: "utf8", cwd: "/" });
+				const sh = (command: string) => spawnSync("/bin/sh", ["-c", command], { encoding: "utf8", cwd: "/" });
+				const run = sh(commandInFolder(folder, "pwd -P"));
 				assert.equal(run.status, 0, run.stderr);
 				assert.equal(run.stdout.trim(), realpathSync(folder));
+				assert.doesNotMatch(sh(commandInFolder(join(root, "gone"), "echo RAN")).stdout, /RAN/u);
 			} finally {
 				rmSync(root, { recursive: true, force: true });
 			}

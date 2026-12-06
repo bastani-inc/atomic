@@ -66,6 +66,7 @@ import {
 	measureImageHostSpace,
 	platformImageFormat,
 	prepareMountFolder,
+	quoteShellWord,
 	readBackingFileStamp,
 	readFdStatStamp,
 	remountAfterFailedRelease,
@@ -92,6 +93,7 @@ import {
 } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import { ensurePrivateStateFolder } from "./private-state.js";
+import { publishNewFile } from "./restore-slot.js";
 import { type TurnEndSupport, turnEndSupportForWorktree } from "./turn-end.js";
 import {
 	assertValidBaseId,
@@ -1260,7 +1262,20 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 			const builtInController =
 				(options.mountController ?? options.snapshots?.mountController) === undefined && !config.mountHelper;
 			if (builtInController) await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format, chain });
-			await renameNewFile(stagedImagePath, imagePath, options.signal);
+			// The image path never has another image replaced by surprise: one there (an earlier init, or a file that
+			// appeared meanwhile) is kept unless the caller forces a fresh copy of the base.
+			if (options.force === true) {
+				await renameNewFile(stagedImagePath, imagePath, options.signal);
+			} else if (!(await publishNewFile(stagedImagePath, imagePath, options.signal))) {
+				throw new SnapshotError({
+					code: "chain-conflict",
+					message:
+						`"${imagePath}" already holds a worktree image, so init left it as it is. To keep it, mount it with ` +
+						`\`atomic snapshots restore --into ${quoteShellWord(mountPoint)}\`; to replace it with a fresh copy of base ` +
+						`${base.baseId}, losing what it holds that no snapshot saved, run init again with --force.`,
+					retryable: false,
+				});
+			}
 		} catch (error) {
 			await unlink(stagedImagePath).catch(() => {});
 			throw error;
