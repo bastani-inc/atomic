@@ -2442,11 +2442,13 @@ export class SessionManager {
 	}
 
 	sweepLegacySnapshots(): Promise<LegacySqlSweepResult | undefined> {
-		const store: BuiltInSessionStore = this.store;
-		if (!this.isPersisted() || typeof store.sweepLegacySession !== "function") {
+		const queuedOn: BuiltInSessionStore = this.store;
+		if (!this.isPersisted() || typeof queuedOn.sweepLegacySession !== "function") {
 			return Promise.resolve(undefined);
 		}
 		return this.runMutation(async () => {
+			// A mutation queued before this one may have switched the store or the session: sweep the current ones.
+			const store: BuiltInSessionStore = this.store;
 			if (!this.isPersisted() || this.deletedFromStore || typeof store.sweepLegacySession !== "function") {
 				return undefined;
 			}
