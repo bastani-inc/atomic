@@ -1,15 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import {
-	cpSync,
-	existsSync,
-	mkdirSync,
-	mkdtempSync,
-	readFileSync,
-	readlinkSync,
-	renameSync,
-	writeFileSync,
-} from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { afterEach, describe, test } from "vitest";
@@ -25,6 +16,7 @@ import {
 	spawnBrokerIfNeeded,
 } from "../../packages/intercom/broker/spawn.js";
 import { stopDetachedBroker } from "../helpers/detached-broker.js";
+import { renameSyncWithRetry } from "../helpers/rename-retry.js";
 import { moduleDir, removePathSync } from "../helpers/runtime.js";
 import { replaceEnvironmentVariable } from "../helpers/temporary-agent-dir.js";
 
@@ -141,10 +133,11 @@ describe("Intercom broker working directory never pins the installation director
 			assert.equal(liveCwd, "/", `broker live cwd should be / on Linux, got ${liveCwd}`);
 		}
 
-		// Mirror what `npm install -g` does first: rename `@bastani/atomic` -> `@bastani/.atomic-retire`.
-		// On Windows, a broker whose cwd is `dist\builtin\intercom` fails this rename with EBUSY.
+		// Mirror what `npm install -g` does first: rename `@bastani/atomic` -> `@bastani/.atomic-retire`, as npm does,
+		// retrying for a moment a refusal that a scanner reading the just-copied files causes on Windows. A broker whose cwd
+		// is `dist\builtin\intercom` keeps refusing it (EBUSY) however long the rename is retried.
 		const retiredPkg = join(scopeDir, ".atomic-retire");
-		renameSync(installPkg, retiredPkg);
+		renameSyncWithRetry(installPkg, retiredPkg, { budgetMs: 10_000 });
 		assert.equal(existsSync(retiredPkg), true);
 
 		// Confirm the broker is still alive and answering control requests after the install directory moved.
