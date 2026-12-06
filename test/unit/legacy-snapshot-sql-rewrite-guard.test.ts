@@ -168,6 +168,66 @@ describe("clearing a session that holds no old snapshot entry", () => {
 	});
 });
 
+describe("clearing what an earlier Atomic's snapshots left once no old entry is left", () => {
+	const count = async (db: SqliteDatabase, table: string) =>
+		Number((await db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table}`))?.n);
+
+	async function withLeftovers(options: { readonly oldEntry: boolean; readonly links?: boolean }) {
+		const db = await legacyDatabase();
+		if (options.oldEntry) await db.run("INSERT INTO session_entries VALUES ('s', 1, 'w1', ?, 0)", fullEntry);
+		await db.run("INSERT INTO snapshot_session_records VALUES ('s', 1, 'legacy-1', 'h1')");
+		await db.run("INSERT INTO snapshot_run_refs VALUES ('run-1', 'h1')");
+		await db.run("INSERT INTO snapshot_blob_chunks VALUES ('h2', 0, X'00')");
+		await db.run("INSERT INTO snapshot_index_sources VALUES ('atomic-legacy-sweep:cycle', 5, 6)");
+		if (options.links === true) await db.run("INSERT INTO snapshot_session_links VALUES ('s', 2, 'p2', NULL)");
+		return db;
+	}
+
+	test("keeps everything while an index row still names an old entry", async () => {
+		const db = await withLeftovers({ oldEntry: true });
+		assert.equal(await createLegacySqlSweepAdapter(db).clearLeftoversWhenNoOldEntries(), false);
+		assert.deepEqual([await count(db, "snapshot_session_records"), await count(db, "snapshot_run_refs")], [1, 1]);
+	});
+
+	test("with no old entry left, removes index rows, run references, chunks of no blob, and old progress rows", async () => {
+		const db = await withLeftovers({ oldEntry: false });
+		assert.equal(await createLegacySqlSweepAdapter(db).clearLeftoversWhenNoOldEntries(), true);
+		assert.deepEqual(
+			[
+				await count(db, "snapshot_session_records"),
+				await count(db, "snapshot_run_refs"),
+				await count(db, "snapshot_blob_chunks"),
+			],
+			[0, 0, 0],
+		);
+		assert.deepEqual(
+			(await db.all<{ source: string }>("SELECT source FROM snapshot_index_sources ORDER BY source")).map(
+				(row) => row.source,
+			),
+			["atomic-legacy-sweep:cycle"],
+		);
+	});
+
+	test("keeps the entries' progress row while session links remain", async () => {
+		const db = await withLeftovers({ oldEntry: false, links: true });
+		await createLegacySqlSweepAdapter(db).clearLeftoversWhenNoOldEntries();
+		assert.deepEqual(
+			(await db.all<{ source: string }>("SELECT source FROM snapshot_index_sources ORDER BY source")).map(
+				(row) => row.source,
+			),
+			["atomic-legacy-sweep:cycle", "session-entries"],
+		);
+	});
+
+	test("a store without the old collection table takes and gives back the collection lease freely", async () => {
+		const db = await legacyDatabase();
+		await db.run("DROP TABLE snapshot_collection");
+		const adapter = createLegacySqlSweepAdapter(db);
+		assert.equal(await adapter.tryAcquireCollectionLease?.("owner", 300), true);
+		await adapter.releaseCollectionLease?.("owner");
+	});
+});
+
 describe("replacing an old snapshot entry a caller names without what it read", () => {
 	test("replaces the entry at its sequence number", async () => {
 		const db = await legacyDatabase();
