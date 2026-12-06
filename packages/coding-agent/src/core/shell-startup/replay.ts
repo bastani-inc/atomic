@@ -74,6 +74,8 @@ export interface BashReplayOptions {
 	readonly isolate: boolean;
 	/** For definitions captured from zsh: the zsh that runs a zsh function, and its replay file. */
 	readonly zsh?: { readonly shell: string; readonly replayFile: string };
+	/** The file of the deferred functions (see {@link deferredBashFunctions}), sourced on the first call of one. */
+	readonly deferredFunctionsFile?: string;
 }
 
 function definitionLine(definition: string, isolate: boolean): string {
@@ -386,6 +388,39 @@ export function replayedBashFunctions(definitions: ShellDefinitions): ShellFunct
 	return definitions.functions.filter((fn) => kept.has(fn.name));
 }
 
+/**
+ * The replayed bash functions a command defines only when one of them is first called: those whose names start with
+ * `_` that no alias and no function without a leading `_` names. Tab completion and prompt frameworks define hundreds
+ * of these (git's `_git_*`, oh-my-bash's `_omb_*`), which commands rarely call, often by a computed name
+ * (`"_git_$command"`). Deferring them keeps each command's start short; any call still runs the function's own body.
+ */
+export function deferredBashFunctions(definitions: ShellDefinitions): ShellFunction[] {
+	const replayed = replayedBashFunctions(definitions);
+	const named = new Set<string>();
+	for (const text of [
+		...replayed.filter((fn) => !fn.name.startsWith("_")).map((fn) => fn.definition),
+		...definitions.aliases.map((alias) => alias.value),
+	])
+		for (const word of text.match(FUNCTION_NAME_WORD) ?? []) named.add(word);
+	return replayed.filter((fn) => fn.name.startsWith("_") && !named.has(fn.name));
+}
+
+/** The loader each deferred function's stub calls: it removes itself, then defines every deferred function. */
+const DEFERRED_LOADER = "__atomic_load_functions";
+
+/**
+ * The file a command sources when it first calls a deferred function: their definitions, read with extglob on as the
+ * other functions are, which replace the stubs.
+ */
+export function renderDeferredBashFunctions(definitions: ShellDefinitions, options: { isolate: boolean }): string {
+	return [
+		"shopt -q extglob || { __atomic_extglob_off=1; shopt -s extglob; }",
+		...deferredBashFunctions(definitions).map((fn) => definitionLine(fn.definition, options.isolate)),
+		'[ -z "$__atomic_extglob_off" ] || shopt -u extglob; unset __atomic_extglob_off',
+		"",
+	].join("\n");
+}
+
 /** The file bash sources before each command. */
 export function renderBashReplay(definitions: ShellDefinitions, options: BashReplayOptions): string {
 	const lines = ["unalias -a", "shopt -s expand_aliases"];
@@ -393,7 +428,17 @@ export function renderBashReplay(definitions: ShellDefinitions, options: BashRep
 		// A function the startup files defined with extglob on can use its patterns even if they turned it off later:
 		// extglob matters when bash reads a definition, so it is on while the functions are defined.
 		lines.push("shopt -s extglob 2>/dev/null");
-		for (const fn of replayedBashFunctions(definitions)) lines.push(definitionLine(fn.definition, options.isolate));
+		const file = options.deferredFunctionsFile;
+		const deferred = new Set(file === undefined ? [] : deferredBashFunctions(definitions).map((fn) => fn.name));
+		// The loader removes itself first: a stub its file does not replace then fails, instead of calling itself.
+		if (file !== undefined && deferred.size > 0)
+			lines.push(`${DEFERRED_LOADER}() { unset -f ${DEFERRED_LOADER}; . ${posixQuote(file)} 2>/dev/null; }`);
+		for (const fn of replayedBashFunctions(definitions))
+			lines.push(
+				deferred.has(fn.name)
+					? definitionLine(`${fn.name}() { ${DEFERRED_LOADER} && ${fn.name} "$@"; }`, options.isolate)
+					: definitionLine(fn.definition, options.isolate),
+			);
 		const on = definitions.options.filter((option) => option.on && BASH_REPLAYED_OPTIONS.has(option.name));
 		const off = definitions.options.filter((option) => !option.on && BASH_REPLAYED_OPTIONS.has(option.name));
 		if (on.length > 0) lines.push(`shopt -s ${on.map((option) => option.name).join(" ")} 2>/dev/null`);
