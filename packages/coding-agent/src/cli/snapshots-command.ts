@@ -1305,9 +1305,17 @@ async function runSnapshotsSubcommand(
 		}
 		if (asJson) {
 			out(cliJson(report));
+		} else if (report.saved && report.snapshotId === null) {
+			out(
+				`head: nothing saved yet (chain ${report.chain}), and nothing to save: this worktree still holds base ${report.baseId ?? "its base"} as \`${APP_NAME} snapshots init\` set it up.`,
+			);
 		} else if (report.saved) {
 			out(
 				`head: saved (chain ${report.chain}, generation ${report.generation}, snapshot ${report.snapshotId ?? "none"})`,
+			);
+		} else if (report.snapshotId === null && report.head === undefined && report.error === undefined) {
+			out(
+				`head: unsaved (chain ${report.chain}, nothing saved yet): files changed since \`${APP_NAME} snapshots init\` set this worktree up from base ${report.baseId ?? "its base"}. Run \`${APP_NAME} snapshots save\` to save them as generation 1.`,
 			);
 		} else {
 			out(

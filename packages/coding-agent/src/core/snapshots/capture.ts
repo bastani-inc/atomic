@@ -88,6 +88,7 @@ import {
 	sweepStalePidTempEntries,
 	sweepStaleWorktreeFolders,
 	tempOwnerName,
+	type WorktreeChainMarker,
 	writeChainMarker,
 	writePendingSaveMarker,
 } from "./markers.js";
@@ -1384,11 +1385,41 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 			};
 		}
 
+		/**
+		 * Whether the worktree holds what `marker` recorded: its backing image is untouched since, or (when the image
+		 * file moved, as a pause, a detach and mount, or the file system's own writes move it) its files match.
+		 */
+		const unchangedSince = async (marker: WorktreeChainMarker): Promise<boolean> => {
+			if (marker.imageStamp === undefined) return true;
+			const liveStamp = await readBackingFileStamp(marker.imagePath).catch(() => undefined);
+			if (liveStamp !== undefined && backingFileUnchanged(marker.imageStamp, liveStamp)) return true;
+			const controller = resolveMountController({
+				mountController: options.snapshots?.mountController,
+				mountHelper: config.mountHelper,
+			});
+			return worktreeMatchesRecordedListing(mountPoint, marker.worktreeListingDigest, {
+				...(typeof controller.isMounted === "function" ? { isMounted: controller.isMounted.bind(controller) } : {}),
+				signal: options.signal,
+			});
+		};
+
 		const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, options.env));
 		try {
 			const headState = await store.getHead(chain, { signal: options.signal });
 			if (!headState) {
 				if (!localMarker || localMarker.generation === 0) {
+					// Nothing saved yet: the worktree is "saved" only while it still holds the base it was set up from.
+					if (localMarker !== undefined && !(await unchangedSince(localMarker))) {
+						return {
+							saved: false,
+							snapshotId: null,
+							chain,
+							baseId: localMarker.baseId,
+							omitted: [],
+							changedPaths: [localMarker.imagePath],
+							changedCount: 1,
+						};
+					}
 					return {
 						saved: true,
 						snapshotId: null,
@@ -1442,27 +1473,7 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 			if (matchesHead && effectiveMarker) {
 				// Verify the local backing image has not been modified since the marker's last save/restore
 				// so hosts never treat an image with unsaved local edits as already saved.
-				let imageClean = true;
-				if (effectiveMarker.imageStamp) {
-					const liveStamp = await readBackingFileStamp(effectiveMarker.imagePath).catch(() => undefined);
-					if (!liveStamp || !backingFileUnchanged(effectiveMarker.imageStamp, liveStamp)) {
-						imageClean = false;
-					}
-				}
-				if (!imageClean) {
-					// The image file moved (a pause, a detach and mount, or the file system's own writes all move
-					// it): decide from the files of the mounted worktree instead.
-					const controller = resolveMountController({
-						mountController: options.snapshots?.mountController,
-						mountHelper: config.mountHelper,
-					});
-					imageClean = await worktreeMatchesRecordedListing(mountPoint, effectiveMarker.worktreeListingDigest, {
-						...(typeof controller.isMounted === "function"
-							? { isMounted: controller.isMounted.bind(controller) }
-							: {}),
-						signal: options.signal,
-					});
-				}
+				const imageClean = await unchangedSince(effectiveMarker);
 				if (imageClean && !headManifestError) {
 					return {
 						saved: true,

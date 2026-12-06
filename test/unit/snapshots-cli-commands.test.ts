@@ -1949,7 +1949,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		assert.deepEqual(filePath.out, []);
 	});
 
-	test("state reports a fresh chain as saved at generation 0 and a worktree behind the store head as unsaved", async () => {
+	test("head says plainly when nothing is saved yet, whether files changed since init, and when a worktree is behind", async () => {
 		const ws = newWorkspace("atomic-cli-state-");
 		const helper = await startMountHelper(ws.root);
 		const env = {
@@ -1961,11 +1961,20 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		const a = await initWorktree(ws, ws.cwd, "c1");
 		assert.deepEqual(await cli(ws, ["head"], { env }), {
 			code: 0,
-			out: ["head: saved (chain c1, generation 0, snapshot none)"],
+			out: [
+				`head: nothing saved yet (chain c1), and nothing to save: this worktree still holds base ${a.baseId} as \`atomic snapshots init\` set it up.`,
+			],
 			err: [],
 		});
 
 		writeImageBlock(a.imagePath, 4096 * 2, 0x71);
+		assert.deepEqual(await cli(ws, ["head"], { env }), {
+			code: 1,
+			out: [
+				`head: unsaved (chain c1, nothing saved yet): files changed since \`atomic snapshots init\` set this worktree up from base ${a.baseId}. Run \`atomic snapshots save\` to save them as generation 1.`,
+			],
+			err: [],
+		});
 		assert.equal((await cli(ws, ["save"], { env })).code, 0);
 		const cwdB = join(ws.root, "wt-b");
 		const restored = await cli(ws, ["restore", "--json", "--chain", "c1"], { cwd: cwdB, env });
