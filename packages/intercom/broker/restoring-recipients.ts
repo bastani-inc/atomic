@@ -397,6 +397,14 @@ export class RestoringRecipients {
 		return "none";
 	}
 
+	/** Whether a reservation for `target` holds a send from the session `senderId`: its next send must wait behind it. */
+	holdsFrom(target: string, senderId: string): boolean {
+		for (const candidate of this.byTarget.get(normalizeTarget(target)) ?? []) {
+			for (const held of candidate.held.keys()) if (held.senderId === senderId) return true;
+		}
+		return false;
+	}
+
 	/**
 	 * Decide a send that found no live recipient. `canHold` is false for clients that cannot wait past their
 	 * ordinary acknowledgement timeout; they are told to try again instead of being held.

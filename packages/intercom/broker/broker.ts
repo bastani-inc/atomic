@@ -2369,7 +2369,8 @@ class IntercomBroker {
    * #3760: a send to a subagent its owner is restoring is held, by whichever sender, instead of failing with
    * `Session not found`; a send to one its owner reported gone gets the gone refusal.
    */
-  private readonly holdForRestoringRecipient: RestoringRecipientHold = ({ socket, from, clientMessage, target, messageId, attemptId, answersAsk }) => {
+  private readonly holdForRestoringRecipient: RestoringRecipientHold = ({ socket, from, clientMessage, target, messageId, attemptId, answersAsk, behindHeldOnly }) => {
+    if (behindHeldOnly === true && !this.restoringRecipients.holdsFrom(target, from.info.id)) return false;
     const held: HeldSend = {
       socket,
       senderId: from.info.id,
