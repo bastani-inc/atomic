@@ -481,6 +481,26 @@ export function normalizeProvider(provider: Provider): Provider {
 	};
 }
 
+interface ProviderRefreshCoverage {
+	readonly generation: number;
+	readonly network: boolean;
+	readonly force: boolean;
+}
+
+interface ProviderRefreshRecord extends ProviderRefreshCoverage {
+	readonly outcome: Promise<ProviderRefreshOutcome>;
+}
+
+/** `read`: the refresh finished; `unread`: its own caller aborted it; an error: why the list wasn't read. */
+type ProviderRefreshOutcome = "read" | "unread" | Error;
+
+function supersededRefreshError(providerId: string): ModelsError {
+	return new ModelsError(
+		"superseded",
+		`The model list of ${providerId} wasn't read: a newer refresh or a change to the provider replaced this refresh first. Refresh again to read it.`,
+	);
+}
+
 class ModelsImpl implements MutableModels {
 	private providers = new Map<string, Provider>();
 	private credentials: CredentialStore;
@@ -489,6 +509,7 @@ class ModelsImpl implements MutableModels {
 	private identity: ClientIdentity | undefined;
 	private refreshGenerations = new Map<string, number>();
 	private refreshControllers = new Map<string, AbortController>();
+	private refreshOutcomes = new Map<string, ProviderRefreshRecord>();
 	private publicationChains = new Map<string, Promise<unknown>>();
 
 	constructor(options?: CreateModelsOptions) {
@@ -686,6 +707,12 @@ class ModelsImpl implements MutableModels {
 		const refresh = Promise.all(
 			refreshable.map(async (provider) => {
 				const { generation, controller } = this.beginProviderRefresh(provider.id);
+				const coverage = { generation, network: allowNetwork, force: allowNetwork && options.force === true };
+				let settle!: (outcome: ProviderRefreshOutcome) => void;
+				const settled = new Promise<ProviderRefreshOutcome>((resolve) => {
+					settle = resolve;
+				});
+				this.refreshOutcomes.set(provider.id, { ...coverage, outcome: settled });
 				const signal = AbortSignal.any([callerSignal, controller.signal]);
 				const operation = (async () => {
 					let storedCredential: Credential | undefined;
@@ -713,22 +740,29 @@ class ModelsImpl implements MutableModels {
 					);
 				})();
 
+				let outcome: ProviderRefreshOutcome = "unread";
 				try {
 					await raceWithAbortSignal(operation, signal);
+					outcome = "read";
 				} catch (error) {
 					if (!signal.aborted) {
-						errors.set(
-							provider.id,
+						outcome =
 							error instanceof Error
 								? error
-								: new ModelsError("model_source", `Model refresh failed for ${provider.id}`, { cause: error }),
-						);
+								: new ModelsError("model_source", `Model refresh failed for ${provider.id}`, { cause: error });
+					} else if (!callerSignal.aborted) {
+						outcome = await this.successorOutcome(provider.id, coverage, callerSignal);
 					}
 				} finally {
 					if (this.refreshControllers.get(provider.id) === controller) {
 						this.refreshControllers.delete(provider.id);
 					}
+					settle(outcome);
+					if (this.refreshOutcomes.get(provider.id)?.generation === generation) {
+						this.refreshOutcomes.delete(provider.id);
+					}
 				}
+				if (outcome instanceof Error) errors.set(provider.id, outcome);
 			}),
 		);
 
@@ -773,6 +807,34 @@ class ModelsImpl implements MutableModels {
 			if (error) orderedErrors.set(provider.id, error);
 		}
 		return { aborted: callerSignal.aborted, errors: orderedErrors };
+	}
+
+	/**
+	 * The outcome a caller gets for a provider whose refresh a newer refresh or a provider change replaced before it
+	 * finished. A newer refresh that reads at least as much (the network when this one did, forced when this one was)
+	 * answers for it; otherwise the caller gets a `superseded` error, so it never sees success without a read list.
+	 */
+	private async successorOutcome(
+		providerId: string,
+		superseded: ProviderRefreshCoverage,
+		callerSignal: AbortSignal,
+	): Promise<ProviderRefreshOutcome> {
+		const successor = this.refreshOutcomes.get(providerId);
+		if (
+			!successor ||
+			successor.generation <= superseded.generation ||
+			(superseded.network && !successor.network) ||
+			(superseded.force && !successor.force)
+		) {
+			return supersededRefreshError(providerId);
+		}
+		let outcome: ProviderRefreshOutcome;
+		try {
+			outcome = await raceWithAbortSignal(successor.outcome, callerSignal);
+		} catch {
+			return "unread";
+		}
+		return outcome === "unread" ? supersededRefreshError(providerId) : outcome;
 	}
 
 	private async resolveNetworkRefresh(

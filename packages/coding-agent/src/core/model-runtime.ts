@@ -192,6 +192,9 @@ export interface SaveCredentialOptions {
 	refreshCatalog?: boolean;
 }
 
+/** How many times a credential change's refresh runs while newer refreshes keep replacing it before it reads a list. */
+const CREDENTIAL_REFRESH_ATTEMPTS = 3;
+
 /** Configured pi-ai Models collection used by coding-agent and SDK consumers. */
 export class ModelRuntime implements Models {
 	private readonly models: MutableModels;
@@ -1148,6 +1151,19 @@ export class ModelRuntime implements Models {
 		await this.queueAvailabilityRefresh();
 	}
 
+	/**
+	 * Refreshes for a credential change. A refresh another one replaced before it read the provider's list, such as
+	 * the offline pass a provider registration starts, is run again, so the change is checked against a read list.
+	 */
+	private async refreshForCredential(providerId: string, options: ModelsRefreshOptions): Promise<ModelsRefreshResult> {
+		for (let attempt = 1; ; attempt++) {
+			const result = await this.refresh(options);
+			const error = result.errors.get(providerId);
+			const superseded = error !== undefined && "code" in error && error.code === "superseded";
+			if (!superseded || attempt === CREDENTIAL_REFRESH_ATTEMPTS) return result;
+		}
+	}
+
 	private assertCredentialRefreshSucceeded(
 		providerId: string,
 		result: ModelsRefreshResult,
@@ -1248,7 +1264,7 @@ export class ModelRuntime implements Models {
 					this.recordAvailabilityCredentials([providerId]);
 					return;
 				}
-				const result = await this.refresh({ providers: [providerId] });
+				const result = await this.refreshForCredential(providerId, { providers: [providerId] });
 				this.assertCredentialRefreshSucceeded(providerId, result);
 				// A concurrent catalog refresh can supersede this provider's availability
 				// publication. The committed credential must still be visible when save returns.
@@ -1290,7 +1306,10 @@ export class ModelRuntime implements Models {
 			this.bumpUsageAuthGeneration(providerId);
 			this.markCatalogInputsChanged();
 			await this.synchronizeCredentialState(providerId, "removeRuntimeApiKey", undefined, async () => {
-				const result = await this.refresh({ allowNetwork: this.modelNetworkEnabled, signal });
+				const result = await this.refreshForCredential(providerId, {
+					allowNetwork: this.modelNetworkEnabled,
+					signal,
+				});
 				this.assertCredentialRefreshSucceeded(providerId, result, signal);
 			});
 		});
