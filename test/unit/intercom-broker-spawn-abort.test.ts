@@ -230,13 +230,7 @@ test("a disposed start stops the broker a wrapper command runs as its own child 
 	const controller = new AbortController();
 	// The start must still be waiting when the session is disposed: two Node processes start before the broker records
 	// itself, which a loaded runner can take longer than a short startup budget for.
-	const start = spawnBrokerIfNeeded(
-		process.execPath,
-		["-e", wrapper],
-		READY_TIMEOUT_MS,
-		undefined,
-		controller.signal,
-	);
+	const start = spawnBrokerIfNeeded(process.execPath, ["-e", wrapper], READY_TIMEOUT_MS, undefined, controller.signal);
 	const broker = await recordedProcess(markerPath, start);
 	cleanups.push(() => killIfStillRunning(broker));
 	controller.abort(new Error("session disposed"));
