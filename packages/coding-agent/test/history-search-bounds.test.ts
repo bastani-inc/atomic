@@ -12,12 +12,24 @@ import { SESSION_FORMAT_VERSION, type SessionStore } from "../src/core/storage/s
 import { createHistoryRouter, type HistoryBudget } from "../src/core/tools/history-protocol.js";
 import { HISTORY_TEXT_FORMAT, renderedLines } from "../src/core/tools/history-session.js";
 import type { InternalSearchRequest } from "../src/core/tools/resource-selectors.js";
-import { assertFewStalls, type WatchedTurns, watchEventLoopTurns } from "./helpers/event-loop-turns.js";
+import {
+	assertFewStalls,
+	measurableTurnLimitMs,
+	turnBlockedMs,
+	type WatchedTurn,
+	type WatchedTurns,
+	watchEventLoopTurns,
+} from "./helpers/event-loop-turns.js";
 
 const PROJECT = resolve("/projects/search-bounds");
 const BASE = Date.parse("2026-11-01T00:00:00.000Z");
 /** The longest event-loop turn history work may hold, as the other history event-loop tests allow. */
 const TURN_LIMIT_MS = 10;
+/**
+ * The turn limit the CPU clock can check here: {@link TURN_LIMIT_MS}, or one clock step on Windows, where a turn
+ * charged one 15.6 ms step may be a few milliseconds of work and a wait for another process.
+ */
+const MEASURED_TURN_LIMIT_MS = measurableTurnLimitMs(TURN_LIMIT_MS);
 const LARGE_SESSION_TIMEOUT_MS = 120_000;
 /** How long the searches may take to reach their first pages, one store read at a time, on a slow machine. */
 const HELD_READS_WAIT_MS = 60_000;
@@ -174,7 +186,7 @@ describe("history:// searches stay bounded however many run at once (#7111)", ()
 				),
 			);
 			const router = routerOver({ timeMs: 2_000, rows: 10_000_000 }, withoutSearchIndex(store));
-			const stopWatching = watchEventLoopTurns(TURN_LIMIT_MS);
+			const stopWatching = watchEventLoopTurns(MEASURED_TURN_LIMIT_MS);
 			let turns: WatchedTurns;
 			let found: (string | undefined)[];
 			try {
@@ -190,7 +202,7 @@ describe("history:// searches stay bounded however many run at once (#7111)", ()
 				turns = await stopWatching();
 			}
 			for (const output of found) assert.doesNotMatch(output ?? "", /^history:\/\/sessions\/large:[1-9]\d*: /m);
-			assertFewStalls(turns, TURN_LIMIT_MS, `${CONCURRENT_SEARCHES} concurrent searches`);
+			assertFewStalls(turns, MEASURED_TURN_LIMIT_MS, `${CONCURRENT_SEARCHES} concurrent searches`);
 		},
 		LARGE_SESSION_TIMEOUT_MS,
 	);
@@ -237,7 +249,7 @@ describe("history:// searches stay bounded however many run at once (#7111)", ()
 				while (held < CONCURRENT_SEARCHES && performance.now() < until)
 					await new Promise((resolve) => setTimeout(resolve, 5));
 				assert.equal(held, CONCURRENT_SEARCHES, "every search waits for its first page");
-				const stopWatching = watchEventLoopTurns(TURN_LIMIT_MS);
+				const stopWatching = watchEventLoopTurns(MEASURED_TURN_LIMIT_MS);
 				try {
 					answer();
 					await Promise.all(calls);
@@ -249,7 +261,7 @@ describe("history:// searches stay bounded however many run at once (#7111)", ()
 				await Promise.allSettled(calls);
 			}
 			assert.ok(turns);
-			assertFewStalls(turns, TURN_LIMIT_MS, `${CONCURRENT_SEARCHES} searches answered on one turn`);
+			assertFewStalls(turns, MEASURED_TURN_LIMIT_MS, `${CONCURRENT_SEARCHES} searches answered on one turn`);
 		},
 		LARGE_SESSION_TIMEOUT_MS,
 	);
@@ -422,4 +434,72 @@ describe("history:// searches stay bounded however many run at once (#7111)", ()
 		},
 		LARGE_SESSION_TIMEOUT_MS,
 	);
+});
+
+describe("the event-loop turn limit a test can check on its CPU clock", () => {
+	function watched(turns: readonly WatchedTurn[], cpuClockStepMs: number, keptOverMs: number): WatchedTurns {
+		const kept = turns.map((turn) => ({
+			atMs: turn.start,
+			wallMs: turn.end - turn.start,
+			cpuMs: turn.cpu,
+			collectedMs: 0,
+			blockedMs: turnBlockedMs(turn, [], cpuClockStepMs),
+		}));
+		return {
+			count: 690_440,
+			keptOverMs,
+			blockedMs: kept.map((turn) => turn.blockedMs),
+			kept,
+			window: { wallMs: 2_013, threadCpuMs: 1_953, processCpuMs: 3_945 },
+		};
+	}
+
+	it("passes turns of 11 to 13 ms that a 15 ms Windows CPU clock charged one step each", () => {
+		// The five turns a Windows CI run of the concurrent-searches test read past 10 ms.
+		const chargedOneStep = [
+			{ start: 96, end: 109, cpu: 15 },
+			{ start: 201, end: 214, cpu: 15 },
+			{ start: 166, end: 178, cpu: 16 },
+			{ start: 214, end: 225, cpu: 16 },
+			{ start: 384, end: 395, cpu: 16 },
+		];
+		const limit = measurableTurnLimitMs(TURN_LIMIT_MS, 15);
+		assertFewStalls(watched(chargedOneStep, 15, limit), limit, "searches on a 15 ms CPU clock");
+	});
+
+	it("fails the same turns when a precise CPU clock shows they were 11 to 13 ms of work", () => {
+		const worked = [
+			{ start: 96, end: 109, cpu: 13 },
+			{ start: 201, end: 214, cpu: 13 },
+			{ start: 166, end: 178, cpu: 12 },
+			{ start: 214, end: 225, cpu: 11 },
+			{ start: 384, end: 395, cpu: 11 },
+		];
+		const limit = measurableTurnLimitMs(TURN_LIMIT_MS, 0.001);
+		assert.equal(limit, TURN_LIMIT_MS);
+		assert.throws(
+			() => assertFewStalls(watched(worked, 0.001, limit), limit, "searches on a precise CPU clock"),
+			/held the event loop for more than 10 ms 5 times/,
+		);
+	});
+
+	it("still fails turns of 25 ms of work on a Windows CPU clock", () => {
+		const windowsTick = 15.625;
+		const busy = [0, 100, 200, 300].map((start) => ({ start, end: start + 25, cpu: windowsTick }));
+		const limit = measurableTurnLimitMs(TURN_LIMIT_MS, windowsTick);
+		assert.throws(
+			() => assertFewStalls(watched(busy, windowsTick, limit), limit, "25 ms busy turns"),
+			/held the event loop for more than 15\.625 ms 4 times/,
+		);
+	});
+
+	it("allows at most one clock step past the limit, and none where the clock steps no further than the limit", () => {
+		for (const limit of [1, 3, 10, 12, 20])
+			for (const step of [0.001, 1, 4, 10, 15, 15.625]) {
+				const measured = measurableTurnLimitMs(limit, step);
+				assert.ok(measured >= limit, `limit ${limit} ms, step ${step} ms: ${measured} ms is below the limit`);
+				assert.ok(measured <= limit + step, `limit ${limit} ms, step ${step} ms: ${measured} ms is past one step`);
+				if (step <= limit) assert.equal(measured, limit, `limit ${limit} ms, step ${step} ms`);
+			}
+	});
 });
