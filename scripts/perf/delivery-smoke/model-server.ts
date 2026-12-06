@@ -239,6 +239,31 @@ export class SmokeModelServer {
 		};
 	}
 
+	/** D3 probe (not for merge): progress ids any parent request ever showed, and the last parent request's shape. */
+	d3Probe(): {
+		everSeen: ReadonlySet<string>;
+		lastBodyBytes: number;
+		lastMessages: number;
+		lastHasSummary: boolean;
+		shrinks: number;
+		maxBodyBytes: number;
+	} {
+		return {
+			everSeen: this.everSeenByParent,
+			lastBodyBytes: this.parentLastBodyBytes,
+			lastMessages: this.parentLastMessages,
+			lastHasSummary: this.parentLastHasSummary,
+			shrinks: this.parentShrinks,
+			maxBodyBytes: this.parentMaxBodyBytes,
+		};
+	}
+	private readonly everSeenByParent = new Set<string>();
+	private parentLastBodyBytes = 0;
+	private parentLastMessages = 0;
+	private parentLastHasSummary = false;
+	private parentShrinks = 0;
+	private parentMaxBodyBytes = 0;
+
 	/** The steer probe's tool call is running: the driver may type its steers now. */
 	steerProbeRunning(): boolean {
 		return this.steer !== undefined && this.steer.resultAt === undefined;
@@ -531,6 +556,12 @@ export class SmokeModelServer {
 		this.parentPrevLen = end;
 		this.countErrors(tail, "parent");
 		this.scanParentOrder(body.slice(0, end));
+		for (const id of this.progressSeenByParent) this.everSeenByParent.add(id);
+		if (end < this.parentLastBodyBytes) this.parentShrinks++;
+		this.parentLastBodyBytes = end;
+		this.parentMaxBodyBytes = Math.max(this.parentMaxBodyBytes, end);
+		this.parentLastMessages = body.slice(0, end).split('"role":').length - 1;
+		this.parentLastHasSummary = /compact|summary of the conversation|<summary>/i.test(body.slice(0, end));
 		this.scanSteers(body.slice(0, end), tail, now);
 		for (const match of tail.matchAll(new RegExp(`${PROGRESS} (s\\d+g\\d+) (\\d+) (\\d{13})`, "g"))) {
 			const id = `${match[1]}:${match[2]}`;

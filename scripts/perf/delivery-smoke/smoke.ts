@@ -603,6 +603,29 @@ const heap: HeapSample[] = engineProbes
 	.filter((probe) => probe.pid === heapPid)
 	.map((probe) => ({ minute: probe.minute, heapUsedBytes: probe.afterGc?.heapUsed ?? 0 }));
 const steer = server.steerReport();
+{
+	// D3 probe (not for merge): are the "missing" progress messages ones the parent never saw, or ones it saw earlier
+	// whose text its last request no longer holds?
+	const traffic = server.intercomTraffic();
+	const probe = server.d3Probe();
+	const missing = traffic.progress.filter(
+		(message) =>
+			!message.reportedNotDelivered &&
+			traffic.parentLastRequestAt >= message.sentAt + 60_000 &&
+			!traffic.progressSeenByParent.has(message.id),
+	);
+	const seenEarlier = missing.filter((message) => probe.everSeen.has(message.id));
+	log(
+		`D3 probe: missing ${missing.length}, of them seen in an earlier parent request ${seenEarlier.length}, never seen ` +
+			`${missing.length - seenEarlier.length} (samples ${missing
+				.filter((m) => !probe.everSeen.has(m.id))
+				.slice(0, 8)
+				.map((m) => m.id)
+				.join(", ")}); ` +
+			`last parent request ${probe.lastBodyBytes} bytes, ${probe.lastMessages} messages, summary marker ${probe.lastHasSummary}; ` +
+			`largest ${probe.maxBodyBytes} bytes; requests smaller than the one before ${probe.shrinks}`,
+	);
+}
 const evidence: Evidence = {
 	run: {
 		exitedEarly: exitedEarly !== undefined,
