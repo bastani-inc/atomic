@@ -43,6 +43,7 @@ const EXPECTED_NATIVE_EXPORTS = [
 	"TerminationCause",
 	"blockdiffApply",
 	"blockdiffBlockHashes",
+	"blockdiffCloneFile",
 	"blockdiffCreate",
 	"blockdiffHashSegments",
 	"blockdiffProbe",
