@@ -670,6 +670,8 @@ export class DeliveredMessageCache {
 	/**
 	 * Resolves once every write made so far is durable, or rejects when its commit failed; undefined when no write is
 	 * waiting to be committed. A message forwarded or confirmed on a decision this cache made waits for it first.
+	 * Ask in the same turn as the write it covers: once that write's batch has ended, by its commit or by a failure, this
+	 * is undefined again, and an undefined answer reads as nothing left to wait for, not as "committed".
 	 */
 	durable(): Promise<void> | undefined {
 		return this.batch?.committed;

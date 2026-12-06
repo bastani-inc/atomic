@@ -1343,7 +1343,7 @@ export function handleBrokerSend(
 	// not forwarded did not answer its ask. Either way nothing went out now, so the sender's connection ends: a send it
 	// made after this one is not delivered ahead of it. A rolled-back send is left unanswered as the connection ends, as
 	// any send a lost connection leaves: its call sends it again with the same identity, beside the calls that sent after
-	// it, in the order they were made, instead of being told to send it again after them.
+	// it, instead of being told to send it again after them.
 	afterDurable(forward, () => {
 		if (message.replyTo !== undefined) pendingQuestions.unmarkReplied(fromSession.info.id, target.info.id, message.replyTo);
 		if (reservation === "recorded" && endConnection !== undefined) {
