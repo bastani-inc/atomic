@@ -40,7 +40,7 @@ The following table maps common customization goals to the main extension APIs:
 | Prompt for input or show status and widgets | `ctx.ui.select()`, `confirm()`, `input()`, `custom()`, `setStatus()`, `setWidget()` |
 | Add interactive slash commands and keyboard shortcuts | `atomic.registerCommand()`, `atomic.registerShortcut()` |
 | Persist durable data or keep objects alive across `/reload` | `atomic.appendEntry()`, `sessionScopedExtensionState()` |
-| Register custom model providers or runtime Model Context Protocol (MCP) servers | `atomic.registerProvider()`, `atomic.registerMcpServer()` |
+| Register custom model providers or runtime Model Context Protocol (MCP) servers, and call your servers' tools | `atomic.registerProvider()`, `atomic.registerMcpServer()`, `atomic.callMcpTool()` |
 
 ## Before you begin
 

@@ -942,7 +942,7 @@ MCP server registration follows these rules:
 
 Two optional helpers expose contributed MCP servers:
 
-- `atomic.getMcpServerContributions?.()` gets all package and extension server contributions for the current session.
+- `atomic.getMcpServerContributions?.()` gets copies of all package and extension server contributions for the current session; changing them doesn't change the session's servers.
 - `atomic.onMcpServerContributionsChanged?.(listener)` subscribes to post-startup `registerMcpServer()` changes and returns an unsubscribe function.
 
 ### atomic.callMcpTool(server, tool, args?, options?) {#atomic-callmcptool-server-tool-args-options}
@@ -982,7 +982,7 @@ export default function (atomic: ExtensionAPI) {
 }
 ```
 
-The call resolves with the server's `tools/call` result: `content` blocks, `structuredContent`, and `isError`. From a streamable HTTP server's result marked `isError`, Atomic keeps only the text blocks and `structuredContent`, with the credentials it sent removed, as it does from that server's JSON-RPC errors. The call follows these rules:
+The call resolves with the server's `tools/call` result: `content` blocks, `structuredContent`, and `isError`. From a streamable HTTP server's result marked `isError`, Atomic removes the credentials it sent from each text block and from `structuredContent` (keys and values at any depth), as it does from that server's JSON-RPC errors. It replaces every other content block with the text `[content omitted from an error result]`, drops `_meta`, and drops `structuredContent` when it's no longer valid JSON after the credentials are removed. The call follows these rules:
 
 - Your extension can call only the servers it registers or its package declares. Names that differ only in `-` and `_` are the same name, and the session's server of that name must be your own: another package that declared one first keeps it.
 - When a user or trusted-project `mcp.json` entry with the same normalized name takes the server's place, the call is refused, even when the entry points at the same endpoint. That entry holds your own configuration and credentials, which no package or extension receives. The model's calls still go to the entry. You can let a package installed in your user settings call a server in your global `mcp.json` with that file's `extensionAccess` (see [Let an extension call a server you configured](/mcp-servers#let-an-extension-call-a-server-you-configured)).
