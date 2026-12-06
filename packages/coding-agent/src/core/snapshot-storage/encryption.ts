@@ -321,7 +321,7 @@ export function decryptSnapshotPayload(
 	if (startsWithBytes(envelope, EARLIER_ENVELOPE_MAGIC)) {
 		mismatch(
 			`Snapshot object "${key}" was encrypted by an earlier version of Atomic, which stored encrypted objects under names this version doesn't read`,
-			"Start over on a new, empty snapshots.storage location (`atomic snapshots on --storage NEW_URL` keeps your encryption settings): prepare the base there with `atomic snapshots base create`, start a worktree from it with `atomic snapshots init`, copy your worktree's files into it without its .git folder, and save it with `atomic snapshots save`. Stop using the old worktree: its chain and base are in the old storage. Steps: " +
+			"Start over on a new, empty snapshots.storage location (`atomic snapshots on --storage NEW_URL` keeps your encryption settings): prepare the base there with `atomic snapshots base create`, start a worktree from it with `atomic snapshots init`, make its files match your old worktree's (everything but .git, deletions included), and save it with `atomic snapshots save`. Stop using the old worktree: its chain and base are in the old storage. Steps: " +
 				`${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}#encryption-that-cant-be-applied-stops-the-save-or-restore`,
 		);
 	}

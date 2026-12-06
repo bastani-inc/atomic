@@ -627,13 +627,16 @@ Reading an encrypted store with the wrong encryption setting also stops with `in
      atomic snapshots init --base BASE_ID --worktree NEW_FOLDER
      ```
 
-  4. Copy the old worktree's files into the new folder, without its `.git` folder. For example, on Linux or macOS:
+  4. Make the new folder's files match the old worktree's, except `.git`: copy every file over and delete the ones you deleted in the old worktree. Only the old worktree's files come over, not its Git history, so push any commits you want to keep first. Nothing in the old worktree changes. On Linux or macOS:
 
      ```bash
-     rsync -a --exclude .git OLD_FOLDER/ NEW_FOLDER/
+     rsync -a --delete --exclude /.git --exclude /.fseventsd --exclude /.Spotlight-V100 \
+       --exclude /.Trashes --exclude /.TemporaryItems OLD_FOLDER/ NEW_FOLDER/
      ```
 
-  5. Save the new worktree. Nothing is in the new storage until you do:
+     The other excluded folders are the ones macOS keeps on each volume.
+
+  5. Save the new worktree. Until you do, the new storage holds the base but none of your files:
 
      ```bash
      atomic snapshots save --worktree NEW_FOLDER
