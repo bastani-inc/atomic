@@ -2621,6 +2621,7 @@ export async function withQuiescedImage<T>(
 	}
 
 	if (options.releaseMount || !options.keepMountedAfterSave) {
+		await trimLinuxWorktree(context);
 		const { cleanImageStamp, forcedWhileInUse, detached } = await detachForDiff(controller, context);
 		try {
 			await checkImageCopy(controller, context, { path: context.imagePath });
@@ -2652,6 +2653,7 @@ export async function withQuiescedImage<T>(
 	if (typeof controller.isMounted === "function" && !(await controller.isMounted(context.mountPoint))) {
 		throw worktreeNotMountedError(context);
 	}
+	await trimLinuxWorktree(context);
 	let detached: Awaited<ReturnType<typeof detachForDiff>>;
 	try {
 		detached = await detachForDiff(controller, context);
@@ -2691,14 +2693,30 @@ export const BOUNDED_FULL_COPY_MS = 10_000;
 /** The part of {@link BOUNDED_FULL_COPY_MS} kept for marking the image clean and resuming the worktree. */
 const RESUME_RESERVE_MS = 1_000;
 
-/** How long trimming the worktree's free space before a paused full copy may take; it runs while writers run. */
-const TRIM_BEFORE_COPY_TIMEOUT_MS = 30_000;
+/** How long trimming a worktree's free space before a save reads or copies its whole image may take. */
+const TRIM_TIMEOUT_MS = 30_000;
 
 /**
- * Saves a worktree that programs keep too busy to detach, where its image folder can't make a quick copy: first trims
- * the free space inside the worktree (so blocks of deleted files stop taking room in the image), then pauses it only
- * while a full copy of its image is made, within {@link BOUNDED_FULL_COPY_MS}, resumes it, and diffs the copy. When
- * there is no room for the copy, or the copy doesn't finish in time, nothing is saved and the busy refusal says why.
+ * Trims the free space inside a mounted Linux worktree (`fstrim`) before a save detaches it or copies its whole
+ * image: the loop device turns each trimmed range into a hole in the image, so blocks of deleted files stop taking
+ * room on disk and stop being read, copied and stored with the next save. Online and safe while programs write.
+ * Best effort: without it the save only reads more.
+ */
+async function trimLinuxWorktree(context: SnapshotCheckpointContext): Promise<void> {
+	if (process.platform !== "linux" || !(await isLinuxMountPointMounted(context.mountPoint))) return;
+	await runLinuxPrivileged(
+		"fstrim",
+		[context.mountPoint],
+		`trim the free space in "${context.mountPoint}"`,
+		AbortSignal.timeout(TRIM_TIMEOUT_MS),
+	).catch(() => {});
+}
+
+/**
+ * Saves a worktree that programs keep too busy to detach, where its image folder can't make a quick copy (its free
+ * space already trimmed): pauses it only while a full copy of its image is made, within {@link BOUNDED_FULL_COPY_MS},
+ * resumes it, and diffs the copy. When there is no room for the copy, or the copy doesn't finish in time, nothing is
+ * saved and the busy refusal says why.
  */
 async function diffBoundedFullCopy<T>(
 	controller: SnapshotMountController,
@@ -2714,16 +2732,6 @@ async function diffBoundedFullCopy<T>(
 			retryable: true,
 			cause: cause ?? busy,
 		});
-	if (process.platform === "linux" && (await isLinuxMountPointMounted(context.mountPoint))) {
-		// Online and safe while programs write; the loop device turns each trimmed range into a hole in the image.
-		// Best effort: without it the copy is just larger.
-		await runLinuxPrivileged(
-			"fstrim",
-			[context.mountPoint],
-			`trim the free space in "${context.mountPoint}"`,
-			AbortSignal.timeout(TRIM_BEFORE_COPY_TIMEOUT_MS),
-		).catch(() => {});
-	}
 	const usedBytes = (await lstat(context.imagePath)).blocks * 512;
 	const folder = await statfs(dirname(context.imagePath));
 	const freeBytes = folder.bavail * folder.bsize;
