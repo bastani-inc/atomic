@@ -15,10 +15,12 @@ import {
 	type RawSnapshotSettingsInput,
 	type ResolvedSnapshotStorageConfig,
 	resolveSnapshotStorageConfig,
+	resolveSnapshotStorageRequest,
 	resolveSnapshotsOnRequest,
 	type SnapshotConfigResolutionInput,
 	type SnapshotSettingLayer,
 } from "./snapshot-storage/config.js";
+import type { SnapshotConfigError } from "./snapshot-storage/errors.js";
 import { parseSnapshotStorageUrl } from "./snapshot-storage/url.js";
 import { validateDecisionModelFormat } from "./structured-output/resolver.js";
 
@@ -120,6 +122,14 @@ interface SettingsManagerBasicAccessors {
 	getSnapshotsOnRequest(
 		overrides?: Pick<SnapshotConfigResolutionInput, "env" | "cli" | "sdk" | "rpc" | "agentDir" | "cwd">,
 	): { readonly on: boolean; readonly source: SnapshotSettingLayer };
+	/** The storage the highest layer names, checked, read leniently like {@link getSnapshotsOnRequest}. */
+	getSnapshotStorageRequest(
+		overrides?: Pick<SnapshotConfigResolutionInput, "env" | "cli" | "sdk" | "rpc" | "agentDir" | "cwd">,
+	): {
+		readonly storage?: string;
+		readonly storageError?: SnapshotConfigError;
+		readonly source: SnapshotSettingLayer;
+	};
 	/**
 	 * Persists whether snapshots are on (as `snapshots.on`, removing the ignored 0.10 key `snapshots.enabled`),
 	 * `snapshots.storage`, or `snapshots.chain` to global or project settings.json.
@@ -583,6 +593,16 @@ const basicAccessors: SettingsManagerBasicAccessors = {
 	getSnapshotsOnRequest(overrides) {
 		const state = settingsInternals(this);
 		return resolveSnapshotsOnRequest({
+			globalSettings: state.globalSettings.snapshots as RawSnapshotSettingsInput | undefined,
+			projectSettings: state.projectSettings.snapshots as RawSnapshotSettingsInput | undefined,
+			projectTrusted: state.projectTrusted,
+			...overrides,
+		});
+	},
+
+	getSnapshotStorageRequest(overrides) {
+		const state = settingsInternals(this);
+		return resolveSnapshotStorageRequest({
 			globalSettings: state.globalSettings.snapshots as RawSnapshotSettingsInput | undefined,
 			projectSettings: state.projectSettings.snapshots as RawSnapshotSettingsInput | undefined,
 			projectTrusted: state.projectTrusted,

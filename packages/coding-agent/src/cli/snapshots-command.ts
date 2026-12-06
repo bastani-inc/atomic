@@ -25,6 +25,7 @@ import {
 	parseSnapshotStorageUrl,
 	probeSnapshotStorage,
 	type ResolvedSnapshotStorageConfig,
+	type SnapshotConfigError,
 	type SnapshotSettingLayer,
 	type SnapshotStorageProbeResult,
 	snapshotStorageError,
@@ -661,19 +662,20 @@ function snapshotsStateLine(
 
 /**
  * Why `snapshots.on`, just saved as `saved`, isn't what applies here, in a sentence that names what overrides it and how
- * to use the setting; `undefined` when it applies. Only the environment, or trusted project settings over global
- * settings, rank above the file `on` and `off` write.
+ * to use the setting; `undefined` when it applies. `requested` is read leniently, so an invalid unrelated setting
+ * doesn't hide it. Only the environment, or trusted project settings over global settings, rank above the file `on`
+ * and `off` write.
  */
 function onOverrideNotice(
 	saved: boolean,
-	effective: ResolvedSnapshotStorageConfig,
+	requested: { readonly on: boolean; readonly source: SnapshotSettingLayer },
 	env: NodeJS.ProcessEnv,
 	cwd: string,
 ): string | undefined {
-	if (effective.on === saved) return undefined;
-	const kept = effective.on ? "on" : "off";
+	if (requested.on === saved) return undefined;
+	const kept = requested.on ? "on" : "off";
 	const wanted = saved ? "on" : "off";
-	return effective.onSource === "env"
+	return requested.source === "env"
 		? `${ENV_SNAPSHOTS}=${env[ENV_SNAPSHOTS]?.trim()} in this shell keeps snapshots ${kept} here; unset it to use the setting.`
 		: `The project settings in ${join(cwd, ".atomic", "settings.json")} keep snapshots ${kept} here; run \`${APP_NAME} snapshots ${wanted} --project\` to turn them ${wanted} here too.`;
 }
@@ -684,11 +686,11 @@ function onOverrideNotice(
  */
 function storageOverrideNotice(
 	saved: string,
-	effective: ResolvedSnapshotStorageConfig,
+	requested: { readonly storage?: string; readonly source: SnapshotSettingLayer },
 	cwd: string,
 ): string | undefined {
-	if (effective.storage === saved) return undefined;
-	return effective.storageSource === "env"
+	if (requested.storage === saved) return undefined;
+	return requested.source === "env"
 		? `${ENV_SNAPSHOTS_STORAGE} in this shell sets another storage here; unset it to use the setting.`
 		: `The project settings in ${join(cwd, ".atomic", "settings.json")} set another storage here; run \`${APP_NAME} snapshots storage --project ${quoteShellWord(saved)}\` to use this one here too.`;
 }
@@ -1069,18 +1071,8 @@ async function runSnapshotsSubcommand(
 		}
 		return projectTrusted ? undefined : untrustedProjectMessage(orGlobal);
 	};
-	/** The snapshot settings that apply here after a write; `undefined` when another setting is invalid. */
-	const effectiveSettings = (): ResolvedSnapshotStorageConfig | undefined => {
-		try {
-			return settings.getSnapshotStorageConfig(
-				{ env: context.env, cwd: context.cwd, agentDir: context.agentDir },
-				{ requireStorageWhenEnabled: false },
-			);
-		} catch (error) {
-			if (isSnapshotConfigError(error)) return undefined;
-			throw error;
-		}
-	};
+	/** The layers `on`, `off` and `storage` read what applies here from, besides the settings files. */
+	const settingsHere = { env: context.env, cwd: context.cwd, agentDir: context.agentDir };
 
 	if (subcommand === "status") {
 		let check = false;
@@ -1355,19 +1347,17 @@ async function runSnapshotsSubcommand(
 			canonicalStorage = parseSnapshotStorageUrl(storageUrl, "cli", "snapshots.storage").canonicalUrl;
 			storageText = canonicalStorage;
 		} else {
-			const resolved = settings.getSnapshotStorageConfig(
-				{ env: context.env, cwd: context.cwd, agentDir: context.agentDir },
-				{ requireStorageWhenEnabled: false },
-			);
-			if (!resolved.storage) {
-				errOut(`Snapshots weren't turned on. ${snapshotStorageError({ ...resolved, on: false }).message}`);
+			const configured = settings.getSnapshotStorageRequest(settingsHere);
+			if (configured.storage === undefined) {
+				const onSource = settings.getSnapshotsOnRequest(settingsHere).source;
+				const why = snapshotStorageError({ on: false, onSource, storageError: configured.storageError });
+				errOut(`Snapshots weren't turned on. ${why.message}`);
 				return 1;
 			}
-			const from: SnapshotSettingLayer = resolved.storageSource;
 			storageText =
-				from === scope
-					? resolved.storage
-					: `${resolved.storage}, from ${formatSnapshotSettingSource(from, sourcePaths)}`;
+				configured.source === scope
+					? configured.storage
+					: `${configured.storage}, from ${formatSnapshotSettingSource(configured.source, sourcePaths)}`;
 		}
 
 		settings.setSnapshotStorageSettings(
@@ -1378,19 +1368,36 @@ async function runSnapshotsSubcommand(
 			scope,
 		);
 		await settings.flush();
-		const effective = settings.getSnapshotStorageConfig(
-			{ env: context.env, cwd: context.cwd, agentDir: context.agentDir },
-			{ requireStorageWhenEnabled: false },
-		);
+		// What applies here: read in full for the checks below, and leniently for the notices, so that another snapshot
+		// setting that doesn't resolve can't hide them.
+		let effective: ResolvedSnapshotStorageConfig | undefined;
+		let unresolved: SnapshotConfigError | undefined;
+		try {
+			effective = settings.getSnapshotStorageConfig(settingsHere, { requireStorageWhenEnabled: false });
+		} catch (error) {
+			if (!isSnapshotConfigError(error)) throw error;
+			unresolved = error;
+		}
+		const requested = settings.getSnapshotsOnRequest(settingsHere);
 		const overridden = [
-			onOverrideNotice(true, effective, context.env ?? process.env, context.cwd),
-			canonicalStorage !== undefined ? storageOverrideNotice(canonicalStorage, effective, context.cwd) : undefined,
+			onOverrideNotice(true, requested, context.env ?? process.env, context.cwd),
+			canonicalStorage !== undefined
+				? storageOverrideNotice(canonicalStorage, settings.getSnapshotStorageRequest(settingsHere), context.cwd)
+				: undefined,
 		].filter((notice) => notice !== undefined);
 		out(
-			overridden.length === 0
+			overridden.length === 0 && unresolved === undefined
 				? `Snapshots turned on in ${scope} settings (storage: ${storageText}).`
-				: `Saved snapshots on in ${scope} settings (storage: ${storageText}). ${overridden.join(" ")}`,
+				: `Saved snapshots on in ${scope} settings (storage: ${storageText}).${overridden.map((notice) => ` ${notice}`).join("")}`,
 		);
+		if (effective === undefined) {
+			errOut(
+				`Warning: Atomic can't read the snapshot settings here, so nothing is saved until they're fixed: ${unresolved?.message} Check again with \`${APP_NAME} snapshots status --check\`.`,
+			);
+			const label = formatSnapshotSettingSource(requested.source, sourcePaths);
+			out(snapshotsStateLine({ on: requested.on, active: false, configError: unresolved }, label));
+			return 0;
+		}
 		if (effective.active) {
 			let problem: string | undefined;
 			try {
@@ -1423,8 +1430,8 @@ async function runSnapshotsSubcommand(
 			out(mountCheckLine(mountCheck));
 		}
 		if (!effective.active) {
-			const requested = formatSnapshotSettingSource(effective.onSource, sourcePaths);
-			out(snapshotsStateLine({ ...effective, configError: effective.storageError }, requested));
+			const label = formatSnapshotSettingSource(effective.onSource, sourcePaths);
+			out(snapshotsStateLine({ ...effective, configError: effective.storageError }, label));
 		}
 		return 0;
 	}
@@ -1448,11 +1455,12 @@ async function runSnapshotsSubcommand(
 		}
 		settings.setSnapshotStorageSettings({ on: false }, scope);
 		await settings.flush();
-		const effective = effectiveSettings();
-		const overridden =
-			effective !== undefined
-				? onOverrideNotice(false, effective, context.env ?? process.env, context.cwd)
-				: undefined;
+		const overridden = onOverrideNotice(
+			false,
+			settings.getSnapshotsOnRequest(settingsHere),
+			context.env ?? process.env,
+			context.cwd,
+		);
 		out(
 			overridden === undefined
 				? `Snapshots turned off in ${scope} settings.`
@@ -1488,9 +1496,11 @@ async function runSnapshotsSubcommand(
 			const parsed = parseSnapshotStorageUrl(urlArg, "cli", "snapshots.storage");
 			settings.setSnapshotStorageSettings({ storage: parsed.canonicalUrl }, scope);
 			await settings.flush();
-			const effective = effectiveSettings();
-			const overridden =
-				effective !== undefined ? storageOverrideNotice(parsed.canonicalUrl, effective, context.cwd) : undefined;
+			const overridden = storageOverrideNotice(
+				parsed.canonicalUrl,
+				settings.getSnapshotStorageRequest(settingsHere),
+				context.cwd,
+			);
 			out(
 				`Saved snapshot storage ${parsed.canonicalUrl} (${parsed.storageType}) in ${scope} settings.${overridden !== undefined ? ` ${overridden}` : ""}`,
 			);
