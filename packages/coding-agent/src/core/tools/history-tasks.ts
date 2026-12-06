@@ -13,12 +13,18 @@ import { historyTaskTimeBudget } from "./history-session.js";
 import { prepareWaitableToolInput, waitBudgetSchema } from "./wait-args.js";
 
 /**
- * History calls one session runs at once with no time limit; a call past it is refused. They are scans in this process,
- * on the session's own store and a shared pattern-matching worker (a pattern step that runs long moves to a worker of
- * its own), not processes like shell commands, so they keep a limit of their own: more of them at once only slow each
- * other down.
+ * History calls one session runs at once; a call past it is refused. They are scans in this process, on the session's
+ * own store and a shared pattern-matching worker (a pattern step that runs long moves to a worker of its own), not
+ * processes like shell commands, so they keep a limit of their own: more of them at once only slow each other down.
  */
 export const MAX_ACTIVE_HISTORY_TASKS = 4;
+/**
+ * How long a history call that goes on in the background may run in all, from its start: 2 minutes. It then stops as a
+ * call whose time budget runs out does, with what it found and a `continue with` URL, so no history task keeps
+ * scanning a large store for hours.
+ */
+export const BACKGROUND_HISTORY_TIME_MS = 120_000;
+const BACKGROUND_HISTORY_TIME_TEXT = `${BACKGROUND_HISTORY_TIME_MS / 60_000} minutes`;
 /** Why a history call was refused at {@link MAX_ACTIVE_HISTORY_TASKS}, worded as the shell commands' limit is. */
 export const HISTORY_TASK_LIMIT_MESSAGE = `${MAX_ACTIVE_HISTORY_TASKS} history searches and reads are already running in this session, the most it runs at once. Stop one you no longer need with kill, or wait for one to finish, then run this one again.`;
 /** Finished background history tasks a session keeps, so a late wait still returns their result. */
@@ -29,7 +35,7 @@ const HISTORY_TASK_ID = /^history-\d+$/;
 let lastHistoryTaskNumber = 0;
 
 /** The model-facing rule for history:// calls that outlive their observation budget, shared by `read` and `search`. */
-export const HISTORY_TASK_GUIDELINE = `A history:// read or search waits for its result like bash does: 10 seconds by default, or as set by wait (wait: { kind: "background" } returns at once). If it is still running then, it keeps running in the background with no time limit and returns a task ID, and its result arrives later as a completion notice. To wait for that result, call the same tool with only { action: "wait", id } and an optional budgetMs; to stop it, call kill({ id }). Never repeat the call to get its result. Up to ${MAX_ACTIVE_HISTORY_TASKS} run at once in a session; at that limit a new one is refused until one finishes or is stopped.`;
+export const HISTORY_TASK_GUIDELINE = `A history:// read or search waits for its result like bash does: 10 seconds by default, or as set by wait (wait: { kind: "background" } returns at once). If it is still running then, it goes on in the background and returns a task ID, and its result arrives later as a completion notice. It runs for at most ${BACKGROUND_HISTORY_TIME_TEXT} in all, then stops with a "continue with" URL if it has not finished. To wait for that result, call the same tool with only { action: "wait", id } and an optional budgetMs; to stop it, call kill({ id }). Never repeat the call to get its result. Up to ${MAX_ACTIVE_HISTORY_TASKS} run at once in a session; at that limit a new one is refused until one finishes or is stopped.`;
 
 export type HistoryTaskKind = "search" | "read";
 
@@ -76,7 +82,7 @@ export interface HistoryTaskCall<R extends ToolResult> {
 	readonly wait: WaitPolicy | undefined;
 	/** The tool call's own signal: it stops the call while it is observed in the foreground. */
 	readonly signal: AbortSignal | undefined;
-	/** Runs the tool's ordinary call with `signal`; the history calls it makes have no time limit. */
+	/** Runs the tool's ordinary call with `signal`; the history calls it makes run for {@link BACKGROUND_HISTORY_TIME_MS} at most. */
 	readonly run: (signal: AbortSignal | undefined) => Promise<R>;
 }
 
@@ -117,7 +123,7 @@ function label(kind: HistoryTaskKind): string {
 function stillRunningText(task: Pick<HistoryTask, "id" | "kind">): string {
 	const tool = task.kind;
 	return (
-		`History ${task.kind} is still running (task ${task.id}). It has no time limit: it runs until it finishes, kill stops it, or this session ends. ` +
+		`History ${task.kind} is still running (task ${task.id}). It runs for at most ${BACKGROUND_HISTORY_TIME_TEXT} in all, then stops with a "continue with" URL if it has not finished; kill stops it sooner, and so does the end of this session. ` +
 		`The result arrives as a completion notice; if it is too long, it ends with a "continue with" URL as usual. Wait for it with ${tool}({ action: "wait", id: "${task.id}" }) or stop it with kill({ id: "${task.id}" }). Never repeat the call to get its result.`
 	);
 }
@@ -221,7 +227,7 @@ export class HistoryTaskRegistry {
 			startedAt: Date.now(),
 			controller,
 			settled: outcomeOf(
-				historyTaskTimeBudget.run(Number.POSITIVE_INFINITY, () => call.run(controller.signal)),
+				historyTaskTimeBudget.run(BACKGROUND_HISTORY_TIME_MS, () => call.run(controller.signal)),
 				controller.signal,
 			),
 			waiters: 0,

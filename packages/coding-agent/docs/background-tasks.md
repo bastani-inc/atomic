@@ -118,7 +118,7 @@ Subagents can run background `bash` and `powershell` commands. Your main session
 
 ## Background history searches {#background-history-searches}
 
-A `read` or `search` over `history://` uses the same 10-second default watch window and continues in the background as `history-N` with no time limit. Each session allows up to **4** concurrent `history://` scans (separate from the 64-shell cap). Manage background history scans as follows:
+A `read` or `search` over `history://` uses the same 10-second default watch window and continues in the background as `history-N` for up to 2 minutes in all, then stops with a `continue with` URL. Each session allows up to **4** concurrent `history://` scans (separate from the 64-shell cap). Manage background history scans as follows:
 
 - Wait for a scan with `read({ action: "wait", id: "history-3" })` or the same call to `search`.
 - Stop a scan with `kill({ id: "history-3" })` (`Ctrl+X Ctrl+K` stops subagents and shells only, not history tasks).
