@@ -57,23 +57,52 @@ test("a subagent wait without an id says the id is missing instead of reporting 
 	assert.doesNotMatch(messages[0]!, /\n/);
 });
 
-test("a subagent wait names every field it does not take, including a wait object, instead of ignoring them (#6971)", async () => {
+test("a subagent wait leaves out the fields a wait doesn't use, a launch with a stray wait action and no id launches (#6971, #7188)", async () => {
 	for (const tool of await subagentTools()) {
-		const withWaitObject = rejection(tool, {
+		assert.deepEqual(
+			prepare(tool, { action: "wait", id: "task-1-0-2", wait: { kind: "foreground", budgetMs: 1000 } }),
+			{ action: "wait", id: "task-1-0-2" },
+		);
+		// `agent` alone may name the child to wait for, so it never turns a wait into a launch.
+		assert.deepEqual(prepare(tool, { action: "wait", id: "task-1-0-2", agent: "worker", cwd: "/tmp" }), {
 			action: "wait",
 			id: "task-1-0-2",
-			wait: { kind: "foreground", budgetMs: 1000 },
 		});
-		assert.match(withWaitObject, /^Invalid subagent wait: remove wait\. /);
-		assert.match(withWaitObject, /budgetMs sets how long it waits/);
-		assert.match(
-			rejection(tool, { action: "wait", id: "task-1-0-2", agent: "worker", cwd: "/tmp" }),
-			/remove agent and cwd\./,
+		assert.deepEqual(
+			prepare(tool, { action: "wait", agent: "worker", task: "Review the diff", id: "", budgetMs: 1000 }),
+			{ agent: "worker", task: "Review the diff" },
 		);
-		assert.match(
-			rejection(tool, { action: "wait", budgetMs: -1, task: "x" }),
-			/^Invalid subagent wait: id is required; remove task; budgetMs must be /,
+		assert.match(rejection(tool, { action: "wait", agent: "worker" }), /^Invalid subagent wait: id is required\. /);
+		// action: "wait" and a task ID both ask for the wait; the launch fields beside them are left out.
+		assert.deepEqual(
+			prepare(tool, { action: "wait", id: "task-1-0-2", agent: "worker", task: "Review the diff", budgetMs: 0 }),
+			{ action: "wait", id: "task-1-0-2", budgetMs: 0 },
 		);
+	}
+});
+
+test("a subagent call with a task ID and no action waits, or is refused when it also names a task (#7188)", async () => {
+	for (const tool of await subagentTools()) {
+		assert.deepEqual(prepare(tool, { id: "task-1-0-2", budgetMs: 0 }), {
+			action: "wait",
+			id: "task-1-0-2",
+			budgetMs: 0,
+		});
+		assert.deepEqual(prepare(tool, { action: null, id: "task-1-0-2", cwd: "/tmp" }), {
+			action: "wait",
+			id: "task-1-0-2",
+		});
+		assert.equal(
+			rejection(tool, { id: "task-1-0-2", agent: "worker", task: "Review the diff" }),
+			'Invalid subagent wait: it names both new work and a task to wait for (id "task-1-0-2"), so it is unclear which you mean. To run subagent, leave out action, id and budgetMs: subagent({ agent: "worker", task: "Review the diff" }). To wait for task-1-0-2, send only: subagent({ action: "wait", id: "task-1-0-2" }).',
+		);
+		// An explicit management action keeps its own meaning, and a launch with a blank id launches.
+		assert.deepEqual(prepare(tool, { action: "status", id: "task-1-0-2" }), { action: "status", id: "task-1-0-2" });
+		assert.deepEqual(prepare(tool, { agent: "worker", task: "Review the diff", id: "" }), {
+			agent: "worker",
+			task: "Review the diff",
+			id: "",
+		});
 	}
 });
 

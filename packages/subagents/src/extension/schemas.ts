@@ -161,7 +161,7 @@ export const SubagentParams = Type.Object(
 	{
 		budgetMs: Type.Optional({
 			...waitBudgetSchema,
-			description: `For action 'wait' only, which takes just action, id and budgetMs. ${waitBudgetSchema.description} The task keeps running when the wait ends.`,
+			description: `For action 'wait' only; a wait reads only action, id and budgetMs. ${waitBudgetSchema.description} The task keeps running when the wait ends.`,
 		}),
 		heartbeatMs: Type.Optional(heartbeatSchema("each child; a task's own wins")),
 		agent: Type.Optional(
@@ -296,13 +296,18 @@ export const SUBAGENT_WAIT_ACTION: WaitActionSpec = {
 	waitTarget: "a subagent you launched",
 	otherWaits:
 		"Wait for a shell command with bash or powershell, and for a background history:// read or search with that tool.",
+	toolName: "subagent",
+	// A launch names its work; `agent` alone may name a child to wait for, so it never makes a call a launch.
+	callKeys: ["task", "tasks"],
+	// The removed launch `wait` is still known: a wait leaves it out as a launch does.
+	knownKeys: [...Object.keys(SubagentParams.properties), "wait"],
 };
 
 /**
  * Reject removed control actions before schema validation, so the error names their replacement
  * instead of reporting an unknown enum value. Fields of removed automatic model routing are dropped, and so is the
- * removed launch `wait`: every launch runs in the background. A wait takes only action, id and budgetMs: any other
- * field, a `wait` object included, is rejected with an error that names it.
+ * removed launch `wait`: every launch runs in the background. A wait uses only action, id and budgetMs and leaves out
+ * the other fields; `action: "wait"` with a task and no id is a launch. See {@link prepareWaitAction}.
  */
 export function prepareSubagentArguments(args: unknown): Static<typeof SubagentParams> {
 	const action = typeof args === "object" && args !== null ? (args as { action?: string }).action : undefined;
@@ -310,9 +315,13 @@ export function prepareSubagentArguments(args: unknown): Static<typeof SubagentP
 		throw new Error(removedSubagentActionMessage(action));
 	if (typeof args !== "object" || args === null || Array.isArray(args)) return args as Static<typeof SubagentParams>;
 	const withoutRemovedFields = withoutRemovedLaunchFields(args as { tasks?: unknown });
-	if (action === "wait")
-		return prepareWaitAction(withoutRemovedFields, SUBAGENT_WAIT_ACTION) as Static<typeof SubagentParams>;
-	const params = withoutLegacyWait(withoutRemovedFields);
+	// A task ID with no action reads as a wait, as `action: "wait"` does; an explicit management action keeps its own
+	// meaning. A launch sent with a stray `action: "wait"` and no task ID comes back without the wait fields, and launches.
+	const { id } = withoutRemovedFields as { id?: unknown };
+	const waits = action === "wait" || (action == null && typeof id === "string" && id.trim() !== "");
+	const prepared = waits ? prepareWaitAction(withoutRemovedFields, SUBAGENT_WAIT_ACTION) : withoutRemovedFields;
+	if ((prepared as { action?: unknown }).action === "wait") return prepared as Static<typeof SubagentParams>;
+	const params = withoutLegacyWait(prepared);
 	const tasks = Array.isArray(params.tasks)
 		? params.tasks.map((task: unknown) =>
 				typeof task === "object" && task !== null && !Array.isArray(task) ? withoutRemovedLaunchFields(task) : task,

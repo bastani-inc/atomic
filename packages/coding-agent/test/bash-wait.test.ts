@@ -69,7 +69,6 @@ test("malformed wait is rejected before hooks or operations", async () => {
 		{ kind: null },
 		{ kind: "ignore" },
 		{ kind: "background", budgetMs: 1 },
-		{ kind: "background", budgetMs: 0 },
 		{ kind: "foreground", budgetMs: -1 },
 		{ kind: "foreground", budgetMs: Infinity },
 		{ kind: "foreground", budgetMs: Number.NaN },
@@ -83,6 +82,11 @@ test("malformed wait is rejected before hooks or operations", async () => {
 		);
 	}
 	assert.equal(launched, false);
+	// A zero budget returns at once in the background too, so it is a background wait, not a malformed one (#7188).
+	assert.deepEqual(tool.prepareArguments?.({ command: "true", wait: { kind: "background", budgetMs: 0 } }), {
+		command: "true",
+		wait: { kind: "background" },
+	});
 });
 
 test("unbound background refuses before shell resolution or spawn, including PTY", async () => {

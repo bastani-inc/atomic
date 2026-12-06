@@ -114,7 +114,7 @@ for (const factory of [createBashToolDefinition, createPowerShellToolDefinition]
 		);
 		assert.equal(executed, false);
 	});
-	test(`${factory.name} schema and dispatch reject invalid or mixed inputs before hooks`, async () => {
+	test(`${factory.name} schema and dispatch reject invalid or unclear inputs before hooks`, async () => {
 		const tool = factory(process.cwd(), {
 			spawnHook() {
 				throw new Error("hook reached");
@@ -127,13 +127,8 @@ for (const factory of [createBashToolDefinition, createPowerShellToolDefinition]
 			{ action: "wait" },
 			{ action: "wait", id: null },
 			{ action: "wait", id: 1 },
-			{ id: "x" },
-			{ command: "true", budgetMs: 0 },
-			...["command", "timeout", "wait", "env", "cwd", "pty", "heartbeatMs"].map((key) => ({
-				action: "wait",
-				id: "x",
-				[key]: key === "command" ? "true" : 1,
-			})),
+			{ action: "wait", id: "" },
+			{ id: "x", command: "true" },
 			...[-1, Infinity, NaN, "1ms", true, {}].map((budgetMs) => ({ action: "wait", id: "x", budgetMs })),
 			{ command: "true", timeout: 0 },
 			{ command: "true", timeout: -5 },
@@ -159,8 +154,15 @@ for (const factory of [createBashToolDefinition, createPowerShellToolDefinition]
 			},
 			{ command: "true", wait: { kind: "background", budgetMs: null } },
 			{ command: "true", wait: { kind: "foreground", budgetMs: null } },
-			{ action: "wait", id: "" },
 			{ action: "wait", id: " verbatim ", budgetMs: 0 },
+			// The call's meaning decides (#7188): a task ID with no command waits, and a command with no task ID runs.
+			{ id: "x" },
+			{ command: "true", budgetMs: 0 },
+			...["command", "timeout", "wait", "env", "cwd", "pty", "heartbeatMs"].map((key) => ({
+				action: "wait",
+				id: "x",
+				[key]: key === "command" ? "true" : 1,
+			})),
 			{ action: "wait", id: "x", budgetMs: 1 },
 			{
 				action: "wait",

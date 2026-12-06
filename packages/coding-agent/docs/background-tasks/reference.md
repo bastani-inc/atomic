@@ -15,7 +15,7 @@ The following table lists the observation behavior for every supported tool call
 | Call | Observation behavior |
 | --- | --- |
 | `bash`, `powershell`, or `history://` `read`/`search` without `wait` | Waits for the session's command observation budget (default `10000` ms), then returns a task ID (`task-...` or `history-...`) while the task continues in the background. |
-| `bash`, `powershell`, or `history://` `read`/`search` with `wait: { kind: "background" }` | Returns a task ID immediately without waiting (`budgetMs` is disallowed with `kind: "background"`). |
+| `bash`, `powershell`, or `history://` `read`/`search` with `wait: { kind: "background" }` | Returns a task ID immediately without waiting. `budgetMs` other than `0` is refused with `kind: "background"`. |
 | `bash`, `powershell`, or `history://` `read`/`search` with `wait: { kind: "foreground" }` | Waits for the session's command observation budget (default `10000` ms), then continues in the background if still running. |
 | `bash`, `powershell`, or `history://` `read`/`search` with `wait: { kind: "foreground", budgetMs }` (or `{ budgetMs }`) | Waits up to `budgetMs` milliseconds (finite non-negative number or plain decimal string; `0` returns immediately), then continues in the background if still running. |
 | `{ action: "wait", id, budgetMs? }` on `bash`, `powershell`, `read`, or `search` | Observes an existing task from this session up to `budgetMs` (default `10000` ms when omitted; `0` polls immediately): a shell task (`task-...`) on `bash` or `powershell`, or a `history-...` task on `read` or `search`. Launch fields such as `command`, `timeout`, `path`, `pattern`, `paths`, and `wait` are rejected with an error naming each field to remove. |

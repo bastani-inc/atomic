@@ -69,6 +69,8 @@ test("shells, history, and Intercom accept the same observation waits before mod
 		[null, undefined],
 		[{ kind: "background" }, { kind: "background" }],
 		[{ kind: "background", budgetMs: null }, { kind: "background" }],
+		// A zero budget returns at once in the background too, so it doesn't conflict (#7188).
+		[{ kind: "background", budgetMs: 0 }, { kind: "background" }],
 		[{ kind: "foreground" }, { kind: "foreground" }],
 		[{ kind: "foreground", budgetMs: null }, { kind: "foreground" }],
 		[{ budgetMs: null }, { kind: "foreground" }],
@@ -90,7 +92,6 @@ test("shells, history, and Intercom accept the same observation waits before mod
 		"background",
 		{ kind: null },
 		{ kind: "other", budgetMs: 50 },
-		{ kind: "background", budgetMs: 0 },
 		{ kind: "background", budgetMs: "50" },
 		{ kind: "foreground", extra: null },
 		...invalidBudgets.flatMap((budgetMs) => [{ kind: "foreground", budgetMs }, { budgetMs }]),
