@@ -250,6 +250,12 @@ interface SessionOpenHold {
  */
 const saveSessionNameIfChanged = Symbol.for("@bastani/atomic/session-manager/save-session-name-if-changed@1");
 
+/**
+ * The session manager's own count of changes to its tree; see `SessionManager[sessionChangeVersion]`. Not part of the
+ * SDK: built-in extensions that keep something they read from the session look it up by this global symbol's key.
+ */
+const sessionChangeVersion = Symbol.for("@bastani/atomic/session-manager/change-version@1");
+
 async function withPriorAnswer(store: SessionStore, resume: SelectedWindow): Promise<SelectedWindow> {
 	const selected = resume.deferredChildren
 		? await (await import("./storage/session/child-reader.js")).resolveDeferredChildren(store, resume)
@@ -553,6 +559,8 @@ export class SessionManager {
 	private readonly unconfirmed = new Set<string>();
 	/** The open session was deleted from the store; later entries stay in memory only (#4971). */
 	private deletedFromStore = false;
+	/** See `[sessionChangeVersion]`. */
+	private changeVersion = 0;
 	/** Another writer's entries stopped an append while `appendHaltPolicy` held: appends reject with it (#5135). */
 	private appendHalt: SessionConflictError | undefined;
 	private appendHaltPolicy: (() => boolean) | undefined;
@@ -932,6 +940,16 @@ export class SessionManager {
 
 	getEntrySeq(id: string): number | undefined {
 		return this.entrySeqs.get(id);
+	}
+	/**
+	 * A number that grows with every change to this session's tree in memory: an append (saved or not), a leaf move, a
+	 * reset, or a history loaded, trimmed or replaced. It never goes back, so a reader that keeps something it read
+	 * from the session can tell, by an unchanged version, that the tree is as it was. It counts per manager: compare
+	 * only values this same manager returned. The saved sequence number cannot tell this: a session deleted from its
+	 * store keeps appending in memory without it.
+	 */
+	[sessionChangeVersion](): number {
+		return this.changeVersion;
 	}
 	getLastSeq(): number {
 		return this.lastSeq;
@@ -1374,6 +1392,7 @@ export class SessionManager {
 		this.projectedEdits = undefined;
 		this.leafId = index.leafId;
 		Object.assign(this.byId, { preferFullIds: !this.hasFullHistory() });
+		this.changeVersion++;
 	}
 
 	isPersisted(): boolean {
@@ -1819,6 +1838,7 @@ export class SessionManager {
 			this.historyIndex.appended(entry, this.byId);
 			this.leafId = entry.id;
 		}
+		this.changeVersion++;
 		if (entries.some((entry) => entry.type === "compaction")) this.releaseEarlierWindow();
 	}
 
@@ -2466,6 +2486,7 @@ export class SessionManager {
 					}
 				}
 				if (changed) {
+					this.changeVersion++;
 					this.historyIndex = this.newHistoryIndex();
 				}
 			}
@@ -3087,6 +3108,7 @@ export class SessionManager {
 			const target = await this.prepareBranchTarget(branchFromId);
 			if (target) this.restoreOpened({ resume: target }, this.sessionFile);
 			this.leafId = branchFromId;
+			this.changeVersion++;
 		});
 	}
 
@@ -3094,6 +3116,7 @@ export class SessionManager {
 	resetLeaf(): Promise<void> {
 		return this.runMutation(async () => {
 			this.leafId = null;
+			this.changeVersion++;
 		});
 	}
 
@@ -3106,6 +3129,7 @@ export class SessionManager {
 			const target = branchFromId === null ? undefined : await this.prepareBranchTarget(branchFromId);
 			await this._appendEntry(createCustomEntry(LEAF_MOVE_ENTRY_TYPE, undefined, this.byId, branchFromId), target);
 			this.leafId = branchFromId;
+			this.changeVersion++;
 		});
 	}
 

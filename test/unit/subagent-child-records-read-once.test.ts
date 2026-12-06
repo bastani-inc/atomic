@@ -122,3 +122,28 @@ test("questions about tasks no current record names read the owner session once 
 		if (task !== 7) assert.equal(subagentChildOfTask(ctx, `task-${task}`), undefined);
 	assert.ok(reads.mock.calls.length - before <= 2, "an appended record is read once more, not once per task");
 });
+
+test("a child recorded only in memory after the session was deleted is found after the leaf moves back", async () => {
+	const manager = SessionManager.inMemory("/project");
+	const record = (child: number): SubagentChildRecord => ({
+		version: 1,
+		childId: `run-${child}:0`,
+		runId: `run-${child}`,
+		index: 0,
+		agent: "worker",
+		state: "running",
+		cwd: "/project",
+		owner: { kind: "session", sessionId: manager.getSessionId() },
+		taskId: `task-${child}`,
+	});
+	const leaf = await manager.appendCustomEntry(SUBAGENT_CHILD_RECORD_TYPE, record(1));
+	const ctx = { sessionManager: manager } as unknown as Parameters<typeof subagentChildOfTask>[0];
+	assert.equal(subagentChildOfTask(ctx, "task-1")?.childId, "run-1:0");
+	await manager.getSessionStore().delete(manager.getSessionId());
+	await assert.rejects(manager.appendCustomEntry(SUBAGENT_CHILD_RECORD_TYPE, record(2)));
+	// Kept only in memory: the last saved sequence number stays where it was.
+	await manager.appendCustomEntry(SUBAGENT_CHILD_RECORD_TYPE, record(3));
+	await manager.branch(leaf);
+	assert.equal(manager.getLeafId(), leaf);
+	assert.equal(subagentChildOfTask(ctx, "task-3")?.childId, "run-3:0");
+});
