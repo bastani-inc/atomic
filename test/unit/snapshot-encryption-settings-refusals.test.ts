@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, test } from "vitest";
 import { EncryptedSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/encryption.js";
 import { SnapshotConfigError } from "../../packages/coding-agent/src/core/snapshot-storage/errors.js";
@@ -29,7 +30,7 @@ interface Refusal {
 
 async function refusalOf(encryption: unknown): Promise<Refusal> {
 	const opening = openSnapshotObjectStore({
-		url: `file://${join(tempDir, "store")}`,
+		url: pathToFileURL(join(tempDir, "store")).toString(),
 		encryption: encryption as SnapshotEncryptionOptions,
 		env: {},
 	});
@@ -85,7 +86,7 @@ describe("snapshot encryption options that would open a store without the encryp
 
 	test("the store's own encryption without a key opens the store", async () => {
 		const store = await openSnapshotObjectStore({
-			url: `file://${join(tempDir, "store")}`,
+			url: pathToFileURL(join(tempDir, "store")).toString(),
 			encryption: { mode: "sse" },
 			env: {},
 		});

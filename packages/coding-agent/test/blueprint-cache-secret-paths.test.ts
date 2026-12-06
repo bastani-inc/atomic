@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import { type BlueprintCacheKeys, blueprintCacheKeys } from "../src/core/resume/blueprint/cache.js";
 
@@ -40,6 +40,7 @@ function keysOf(at: Checkout): Promise<BlueprintCacheKeys> {
 	});
 }
 
+/** Kept store paths, which come back resolved on this machine (with a drive letter on Windows). */
 function storePaths(keys: BlueprintCacheKeys): readonly string[] {
 	return keys.entries.find((entry) => entry.name === "stores")?.paths ?? [];
 }
@@ -97,7 +98,7 @@ describe("a resume.cache store path that names a secret file is left out", () =>
 		test(`${what} (${path}) is kept`, async () => {
 			const { kept, warnings } = await refusalFor(path);
 			assert.deepEqual(warnings, []);
-			assert.deepEqual(kept, [path]);
+			assert.deepEqual(kept, [resolve(path)]);
 		});
 	}
 });
@@ -107,13 +108,13 @@ describe("resume.cache entries say their kind explicitly", () => {
 		const at = checkout([{ paths: ["/opt/keep-named"], kind: "store" }, { paths: ["/opt/keep-unnamed"] }]);
 		const keys = await keysOf(at);
 		assert.deepEqual(keys.warnings, []);
-		assert.deepEqual(storePaths(keys), ["/opt/keep-named", "/opt/keep-unnamed"]);
+		assert.deepEqual(storePaths(keys), [resolve("/opt/keep-named"), resolve("/opt/keep-unnamed")]);
 	});
 
 	test("an entry with an unknown kind is ignored with a warning that says the only kind", async () => {
 		const at = checkout([{ paths: ["/opt/skip"], kind: "cache" }, { paths: ["/opt/keep"] }]);
 		const keys = await keysOf(at);
 		assert.deepEqual(keys.warnings, ["resume.cache[0]: 'kind' must be 'store'; entry ignored"]);
-		assert.deepEqual(storePaths(keys), ["/opt/keep"]);
+		assert.deepEqual(storePaths(keys), [resolve("/opt/keep")]);
 	});
 });

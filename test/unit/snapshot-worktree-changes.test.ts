@@ -179,11 +179,12 @@ describe("what counts as a change to a mounted worktree", () => {
 	test("a wall clock that fell behind the monotonic clock by at most 20 ms still records the listing", async () => {
 		const root = makeWorktree();
 		await sleep(SETTLE_MS);
-		const { bootId } = await readClock();
 		// Both clocks stand still: the wall clock an hour ahead, so every entry is older than the content.
 		const wallMs = Date.now() + 60 * 60 * 1000;
 		vi.spyOn(Date, "now").mockReturnValue(wallMs);
 		vi.spyOn(process.hrtime, "bigint").mockReturnValue(5_000_000_000n);
+		// Read with the clocks standing still: elsewhere than Linux the boot is named from the wall clock.
+		const { bootId } = await readClock();
 		const fixedAt = (behindMs: number) => ({ wallMs, monotonicMs: 5_000 - behindMs, bootId });
 		assert.equal(await readListingToRecord(root, fixedAt(20)), (await readWorktreeListing(root)).digest);
 		assert.equal(await readListingToRecord(root, fixedAt(21)), undefined);
