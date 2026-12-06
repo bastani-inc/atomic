@@ -44,7 +44,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { sleepFor } from "@bastani/atomic-timers";
+import { createTimeoutSignal, sleepFor } from "@bastani/atomic-timers";
 import { isPathConfinedUnder } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import {
@@ -2854,13 +2854,18 @@ async function diffFrozenCopy<T>(
 			fullCopyWithinMs === undefined
 				? undefined
 				: Math.max(0, Math.floor(pausedAt + fullCopyWithinMs - RESUME_RESERVE_MS - performance.now()));
-		await cloneImageReflinkOrCopy(
-			context.imagePath,
-			clonePath,
-			copyBudgetMs === undefined
-				? { requireReflink: true, mode: 0o400 }
-				: { mode: 0o600, signal: AbortSignal.timeout(copyBudgetMs) },
-		);
+		const copyDeadline = copyBudgetMs === undefined ? undefined : createTimeoutSignal(copyBudgetMs);
+		try {
+			await cloneImageReflinkOrCopy(
+				context.imagePath,
+				clonePath,
+				copyDeadline === undefined
+					? { requireReflink: true, mode: 0o400 }
+					: { mode: 0o600, signal: copyDeadline.signal },
+			);
+		} finally {
+			copyDeadline?.clear();
+		}
 		cleanImageStamp = await markImageClean(context.imagePath);
 	} catch (error) {
 		copyError = error ?? new Error("point-in-time copy failed");

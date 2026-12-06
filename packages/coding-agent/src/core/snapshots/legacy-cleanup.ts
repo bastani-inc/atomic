@@ -1,3 +1,5 @@
+import { sleepFor } from "@bastani/atomic-timers";
+
 /** The custom entry type that replaces a removed pre-0.11 snapshot entry in a session's history. */
 export const LEGACY_SNAPSHOT_TOMBSTONE_TYPE = "atomic.snapshot.removed";
 
@@ -132,7 +134,7 @@ export interface LegacyBackgroundSweepOptions {
 }
 
 function pause(ms: number): Promise<void> {
-	return ms <= 0 ? Promise.resolve() : new Promise((resolve) => setTimeout(resolve, ms));
+	return ms <= 0 ? Promise.resolve() : sleepFor(ms);
 }
 
 /**
