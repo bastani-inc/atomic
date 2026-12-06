@@ -2017,7 +2017,6 @@ describe("credential egress chokepoint", () => {
 		`cli/auth-cli.ts: writeRawStdout(\`\${output}\\n\`)`,
 		`cli/auth-terminal.ts: process.stdout.write(\`\${line}\\n\`)`,
 		`cli/auth-terminal.ts: process.stdout.write(message)`,
-		`cli/blockdiff-command.ts: process.stdout.write(text)`,
 		`cli/blueprint-command.ts: process.stdout.write(text)`,
 		`cli/credential-print.ts: writeRawStdoutOnce(payload)`,
 		// Writes only what writeTerminalControl is given; each caller of it is listed here.
