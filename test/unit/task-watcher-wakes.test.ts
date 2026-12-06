@@ -231,3 +231,48 @@ test("with a native module that cannot mark a watcher failed, a drain the host c
 		await host.close("session-close");
 	}
 });
+
+test("an owner whose watcher's host stopped draining it keeps at most 1,024 finished tasks once the watcher counts as stopped (#7133)", async () => {
+	const actor = new native.TaskSupervisor();
+	const owner = openOwner(actor);
+	const finishOne = (operation: string) => {
+		const task = ok(actor.startAgentTask(owner, agentIntent, operation));
+		const runner = ok(actor.claimTaskRunner(task));
+		ok(actor.reportRunnerOutcome(runner, { kind: "failed", code: "Done", message: "done" }));
+		ok(actor.acknowledgeTaskCleanup(runner, { kind: "reaped" }));
+	};
+	const finishedKept = () => {
+		const read = ok(actor.watchOwnerTasks(owner, () => {}, undefined, { readOnly: true }));
+		actor.disposeSubscription(read.lease);
+		return read.snapshot.tasks.length;
+	};
+	// One watcher whose host drains it on every wake, and one whose host stopped: its callback returns without draining.
+	let drainedLease: native.SubscriptionLease | undefined;
+	const drained = ok(
+		actor.watchOwnerTaskChanges(owner, () => {
+			if (drainedLease) actor.drainOwnerTasks(drainedLease);
+		}),
+	);
+	drainedLease = drained.lease;
+	const stuck = ok(actor.watchOwnerTaskChanges(owner, () => {}));
+	try {
+		for (let index = 0; index < 1_524; index++) finishOne(`burst-${index}`);
+		assert.equal(
+			finishedKept(),
+			1_524,
+			"while the stopped watcher is not yet counted as stopped, nothing it has not processed goes",
+		);
+		// Its callback keeps returning without a drain on every wake, every 10 ms; after about a second it counts as
+		// stopped, and the next finish lets the oldest go down to the limit.
+		let kept = finishedKept();
+		for (let waited = 0; waited < 10_000 && kept > 1_024; waited += 100) {
+			await sleep(100);
+			finishOne(`later-${waited}`);
+			kept = finishedKept();
+		}
+		assert.equal(kept, 1_024);
+	} finally {
+		actor.disposeSubscription(drained.lease);
+		actor.disposeSubscription(stuck.lease);
+	}
+});

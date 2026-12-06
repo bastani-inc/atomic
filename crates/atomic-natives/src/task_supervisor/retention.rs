@@ -4,8 +4,10 @@ use std::sync::PoisonError;
 
 /// Finished tasks one owner keeps listed and readable; older finished tasks are evicted, oldest first (#4385).
 pub(super) const FINISHED_TASK_RETENTION: usize = 256;
-/// Finished tasks one open owner keeps while hosts hold some of them. Past it the oldest go even while held, so
-/// completion notices that are never delivered cannot keep their tasks' records and output files forever (#7111).
+/// Finished tasks one owner keeps while hosts hold some of them or a stopped watcher has not processed them. Past it
+/// the oldest go even while held, so completion notices that are never delivered cannot keep their tasks' records and
+/// output files forever (#7111), and even if a watcher whose host stopped draining it has not processed them (#7133).
+/// A watcher that is still drained, however far behind, keeps every finish it has not processed.
 pub(super) const FINISHED_TASK_HOLD_LIMIT: usize = 4 * FINISHED_TASK_RETENTION;
 
 /// One owner's task records by ordinal. Ordinals are never reused, so a lease or task id that names an
@@ -88,22 +90,19 @@ impl OwnerTasks {
 	/// Removes the oldest finished task a host does not hold once more than `keep` are finished, if every watcher
 	/// processed it. Holds count only while `honor_holds` and while at most [`FINISHED_TASK_HOLD_LIMIT`] tasks are
 	/// finished: a closing owner delivers no more notices, and past the limit the oldest finished task goes even held.
-	fn evict_oldest(
-		&mut self,
-		observed_through: u64,
-		honor_holds: bool,
-		keep: usize,
-	) -> Option<Task> {
+	/// Past the limit only the watchers still drained count: `observed.live`.
+	fn evict_oldest(&mut self, observed: Observed, honor_holds: bool, keep: usize) -> Option<Task> {
 		if self.finished.len() <= keep {
 			return None;
 		}
-		let honor_holds = honor_holds && self.finished.len() <= FINISHED_TASK_HOLD_LIMIT;
+		let past_limit = self.finished.len() > FINISHED_TASK_HOLD_LIMIT;
+		let honor_holds = honor_holds && !past_limit;
 		let position = self
 			.finished
 			.iter()
 			.position(|(ordinal, _)| !(honor_holds && self.records[ordinal].held))?;
 		let (ordinal, finished_at) = self.finished[position];
-		if finished_at > observed_through {
+		if finished_at > if past_limit { observed.live } else { observed.all } {
 			return None;
 		}
 		self.forget_next_eviction();
@@ -124,6 +123,12 @@ impl IndexMut<usize> for OwnerTasks {
 		self.records.get_mut(&ordinal).expect("only retained tasks are addressed by ordinal")
 	}
 }
+/// The latest sequence the watchers that hold eviction processed: all of them, and those still drained.
+#[derive(Clone, Copy)]
+struct Observed {
+	all: u64,
+	live: u64,
+}
 impl State {
 	/// A task finishes once its result settled and its cleanup was reaped; neither ever changes again.
 	pub fn note_finished(&mut self, oi: usize, ti: usize) {
@@ -135,20 +140,23 @@ impl State {
 			self.owners[oi].tasks.mark_finished(ti, sequence);
 		}
 	}
-	/// The latest sequence every live watcher of the owner that holds eviction has processed: what it drained before its
-	/// latest drain.
+	/// The latest sequence every watcher of the owner that holds eviction has processed: what it drained before its
+	/// latest drain; and the same over the watchers whose host has not stopped draining them.
 	/// A closed owner counts as processed once its host drained the close's settlements and asked for the trim.
-	fn observed_through(&self, oi: usize) -> u64 {
+	fn observed_through(&self, oi: usize) -> Observed {
 		if self.owners[oi].state == "closed" && self.owners[oi].settlements_drained {
-			return u64::MAX;
+			return Observed { all: u64::MAX, live: u64::MAX };
 		}
-		self
-			.subscriptions
-			.values()
-			.filter(|subscription| subscription.cap.owner == oi && subscription.hold_eviction)
-			.map(|subscription| subscription.acknowledged)
-			.min()
-			.unwrap_or(u64::MAX)
+		let mut observed = Observed { all: u64::MAX, live: u64::MAX };
+		for subscription in self.subscriptions.values() {
+			if subscription.cap.owner == oi && subscription.hold_eviction {
+				observed.all = observed.all.min(subscription.acknowledged);
+				if !subscription.stopped() {
+					observed.live = observed.live.min(subscription.acknowledged);
+				}
+			}
+		}
+		observed
 	}
 	/// Whether `sub`'s next drain, which acknowledges what its previous drain delivered, would let a finished task go
 	/// that its acknowledgement holds back now (#7133).
@@ -166,7 +174,8 @@ impl State {
 			.next_eviction(owner.state == "open", keep)
 			.is_some_and(|finished_at| sub.acknowledged < finished_at && finished_at <= sub.cursor)
 	}
-	/// Evicts the oldest finished tasks beyond the retention whose finish every watcher has processed. A closed owner
+	/// Evicts the oldest finished tasks beyond the retention whose finish every watcher has processed, and past
+	/// [`FINISHED_TASK_HOLD_LIMIT`] every watcher still drained. A closed owner
 	/// that a later owner's close superseded keeps none, so closed owners together keep the retention at most, and
 	/// each command's output file goes with its record (#7111). Callers drop the returned records after releasing the
 	/// actor lock: a command's last reference removes its spool.
