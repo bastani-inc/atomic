@@ -1,10 +1,13 @@
 /** `/reload` reloads settings and extensions, not the processes a session started. */
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { fauxAssistantMessage } from "@bastani/atomic-ai/compat";
 import { afterEach, test, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.js";
 import type { ExtensionFactory } from "../src/core/extensions/index.js";
 import { createExtensionRuntime } from "../src/core/extensions/loader.js";
+import { InMemorySettingsStorage, SettingsManager } from "../src/core/settings-manager.js";
 import type { AgentTaskHost } from "../src/core/tasks/agent-adapter.js";
 import {
 	formatTaskCompletion,
@@ -53,9 +56,9 @@ function tool(session: AgentSession, name: string) {
 	return registered;
 }
 
-async function startBackground(session: AgentSession): Promise<TaskId> {
+async function startBackground(session: AgentSession, command = waitingCommand): Promise<TaskId> {
 	const result = await tool(session, shellName).execute("launch", {
-		command: waitingCommand,
+		command,
 		wait: { kind: "background" },
 		timeout: 30,
 	});
@@ -275,6 +278,34 @@ test("nothing launches in the owner while the session reloads, not even a subage
 	const id = await startBackground(session);
 	await finish(session, id);
 	assert.equal((await settled(session, id)).kind, "completed");
+});
+
+test("a /reload that raises tasks.maxShellCommands starts another session's queued shell at once", async () => {
+	const settings = new InMemorySettingsStorage();
+	settings.withLock("global", () => JSON.stringify({ tasks: { maxShellCommands: 1 } }));
+	const strict = await createHarness({
+		initialActiveToolNames: ["bash", "powershell", "kill"],
+		settingsManager: SettingsManager.fromStorage(settings),
+	});
+	harnesses.push(strict);
+	strict.session.pauseQueuedMessages();
+	// Its task owner is open, so its limit of one shell command holds every session's.
+	strict.session.getAgentTaskHost();
+	const { session } = await chat();
+	session.pauseQueuedMessages();
+	await startBackground(session);
+	const started = join(strict.tempDir, "queued-shell-started");
+	const queued = await startBackground(
+		session,
+		process.platform === "win32"
+			? `New-Item -ItemType File -Path '${started}' | Out-Null; ${waitingCommand}`
+			: `touch '${started}'; ${waitingCommand}`,
+	);
+	assert.ok(session.getAgentTaskHost().ownerBinding.supervisor.commandSlotPlace(lease(session, queued)));
+	settings.withLock("global", () => JSON.stringify({ tasks: { maxShellCommands: 4 } }));
+	await strict.session.reload();
+	// Nothing else launches or ends, and nothing reads the queue: the reload itself hands out the new slots.
+	await vi.waitFor(() => assert.ok(existsSync(started), "the queued shell started"), { timeout: 10_000 });
 });
 
 test("a shell still waiting for a slot when /reload runs never starts, and the next launch takes its place", async () => {
