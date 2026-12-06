@@ -2971,9 +2971,16 @@ class IntercomBroker {
       this.routeReleasedAskerReply,
       this.returnPathAuthority,
     );
-    // Durable wake queue: written to the subagent; a restart before it confirms does not wake it for this message.
-    if (!this.departedChildren.isQueued(send.messageId)) this.endedQueue.handedOver([send.messageId]);
-    crashPoint(ENDED_QUEUE_HANDED_OVER);
+    // Durable wake queue: written to the subagent, once its delivery record is durable; a restart before it confirms does
+    // not wake it for this message. A record that could not be saved sent nothing, and its failure reached the sender.
+    afterDurable(
+      this.deliveredMessages,
+      () => {
+        if (!this.departedChildren.isQueued(send.messageId)) this.endedQueue.handedOver([send.messageId]);
+        crashPoint(ENDED_QUEUE_HANDED_OVER);
+      },
+      () => undefined,
+    );
   }
 
   /** #4639: refuse held sends with the typed error naming why their subagent is gone; its message is the reason. */

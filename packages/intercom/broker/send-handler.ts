@@ -1242,9 +1242,6 @@ export function handleBrokerSend(
       );
     };
     const senderWaiting: ReceiptSender = { socket, ...(attemptId === undefined ? {} : { attemptId }) };
-    // #5095: from here the reply is on its way: its ask is answered, so the replier ending before the asker saves the
-    // reply does not also fail it. The asker's save clears its route as before.
-    if (message.replyTo !== undefined) pendingQuestions.markReplied(fromSession.info.id, target.info.id, message.replyTo);
     if (confirmsSaves && receipts !== undefined) {
       receipts.await(
         {
@@ -1304,9 +1301,16 @@ export function handleBrokerSend(
     }
     finishDelivery(target, senderWaiting);
 	};
+	// #5095: from here the reply is on its way: its ask is answered, so the replier ending before the reply is forwarded,
+	// or before its asker saves it, does not also fail it. The asker's save clears its route as before.
+	if (message.replyTo !== undefined) pendingQuestions.markReplied(fromSession.info.id, target.info.id, message.replyTo);
 	// A new reservation whose record never became durable was rolled back: nothing went out, and the message can be sent
-	// again. A reserved one sent again (to a recipient that confirms saves) may have reached it before.
-	afterDurable(forward, reservation === "recorded" ? notRecorded : notConfirmed);
+	// again. A reserved one sent again (to a recipient that confirms saves) may have reached it before. A reply that was
+	// not forwarded did not answer its ask.
+	afterDurable(forward, () => {
+		if (message.replyTo !== undefined) pendingQuestions.unmarkReplied(fromSession.info.id, target.info.id, message.replyTo);
+		(reservation === "recorded" ? notRecorded : notConfirmed)();
+	});
     return;
   }
 	if (resolution.kind === "not_found" && visibleCandidates.some((info) => !isAgentRecipient(info) && info.name?.toLowerCase() === trimmedTo.toLowerCase())) {
