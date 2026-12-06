@@ -91,14 +91,16 @@ export interface OmittedForkRecord {
 type ReadRows = (start: number, end: number, omitted?: OmittedForkRecord[]) => Promise<readonly SessionStoredEntry[]>;
 
 /**
- * Read back the records a window read left out that the window can name: the parent of a tool output receipt, a
- * compaction's boundary entries and labelled entries, which a fork keeps as anchors or labels. Every one of them comes
- * back when the window holds a legacy completion card, whose display evidence may be a completion record.
+ * Read back the records a window read left out that the window can name: the fork point itself, the parent of a tool
+ * output receipt, a compaction's boundary entries and labelled entries, which a fork keeps as its leaf, anchors or
+ * labels. Every one of them comes back when the window holds a legacy completion card, whose display evidence may be a
+ * completion record.
  */
 async function restoreNamedRecords(
 	rows: SessionStoredEntry[],
 	omitted: OmittedForkRecord[],
 	index: SessionResumeIndex,
+	leafSeq: number,
 	readMany: (seqs: readonly number[]) => Promise<readonly SessionStoredEntry[]>,
 ): Promise<void> {
 	if (!omitted.length) return;
@@ -117,7 +119,9 @@ async function restoreNamedRecords(
 		}
 	}
 	const seqs = omitted
-		.filter(({ id }) => everything || named.has(id) || index.latest[`label:${id}`] !== undefined)
+		.filter(
+			({ seq, id }) => seq === leafSeq || everything || named.has(id) || index.latest[`label:${id}`] !== undefined,
+		)
 		.map(({ seq }) => seq);
 	omitted.length = 0;
 	if (!seqs.length) return;
@@ -429,7 +433,7 @@ export async function indexedForkWindow(
 	const takeRanges = async (intervals: readonly Range[]) => {
 		const omitted: OmittedForkRecord[] = [];
 		for (const [lo, hi] of intervals) if (lo <= hi) for (const row of await read(lo, hi, omitted)) rows.push(row);
-		await restoreNamedRecords(rows, omitted, index, readMany);
+		await restoreNamedRecords(rows, omitted, index, leafSeq, readMany);
 	};
 	let archived = false;
 	if (compact) {

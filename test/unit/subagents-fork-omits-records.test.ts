@@ -241,6 +241,35 @@ test("a subagent fork keeps the boundary of a compaction that starts at a left-o
 	}
 });
 
+test("a subagent fork at a record the window would leave out keeps that record as its fork point", async () => {
+	const { store, dir } = await sqliteStore();
+	try {
+		const parent = await SessionManager.create(store, dir);
+		const record = await parent.appendCustomEntry("intercom_inbox", { messageId: "m-1" });
+		const read = store.readForkWindow.bind(store);
+		const forkWith = async (full: boolean) => {
+			if (full)
+				store.readForkWindow = (sessionId, entryId, options) =>
+					read(sessionId, entryId, options && { archivedReceipts: options.archivedReceipts });
+			try {
+				const child = await SessionManager.forkContext(store, parent.getSessionId(), record, dir);
+				return (await SessionManager.open(store, child.getSessionId())).getEntries();
+			} finally {
+				store.readForkWindow = read;
+			}
+		};
+		const full = await forkWith(true);
+		const lean = await forkWith(false);
+		assert.deepEqual(lean, full);
+		assert.deepEqual(
+			lean.map((entry) => entry.id),
+			[record],
+		);
+	} finally {
+		await store.close();
+	}
+});
+
 test("a subagent fork's window read leaves out the records its child never copies", async () => {
 	const { store, dir } = await sqliteStore();
 	try {
