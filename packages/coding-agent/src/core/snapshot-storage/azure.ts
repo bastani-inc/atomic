@@ -1921,6 +1921,8 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 						signal: options?.signal,
 						fetchRange: (start, endInclusive, reqSignal) => {
 							const rangeHeader = `bytes=${start}-${endInclusive}`;
+							// With an expected SHA-256 the finished file is checked byte for byte, so the ranges need not
+							// pin the ETag: a save re-stamping this object's metadata changes it while the bytes stay.
 							return this.sendAzureRequestWithBody(
 								"getToFile",
 								key,
@@ -1938,7 +1940,9 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 									headers: {
 										"x-ms-range": rangeHeader,
 										range: rangeHeader,
-										...(raw.etag !== undefined ? { "if-match": raw.etag } : {}),
+										...(raw.etag !== undefined && expectedSha256 === undefined
+											? { "if-match": raw.etag }
+											: {}),
 									},
 									signal: reqSignal,
 								},

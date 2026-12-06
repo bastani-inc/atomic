@@ -2990,9 +2990,11 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 						signal: options?.signal,
 						fetchRange: (start, endInclusive, reqSignal) => {
 							const rangeHeader = `bytes=${start}-${endInclusive}`;
+							// With an expected SHA-256 the finished file is checked byte for byte, so the ranges need not
+							// pin the ETag: a save re-stamping this object (a self-copy) can change it while the bytes stay.
 							const headers: Record<string, string> = {
 								range: rangeHeader,
-								...(raw.etag !== undefined ? { "if-match": raw.etag } : {}),
+								...(raw.etag !== undefined && expectedSha256 === undefined ? { "if-match": raw.etag } : {}),
 							};
 							const consume = async (res: Response, bodySignal: AbortSignal) => ({
 								status: res.status,
