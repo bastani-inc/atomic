@@ -29,6 +29,7 @@ import {
 	heldOnlyBy,
 	holdersOutside,
 	noQuickCopyError,
+	noQuickCopyStatusNote,
 	quoteShellWord,
 	sessionProcessIds,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
@@ -1508,6 +1509,14 @@ describe("quick copy probe", () => {
 		const probe = await probeQuickImageCopy(dir);
 		assert.equal(probe.supported, true);
 		assert.equal(probe.dir, dir);
+	});
+
+	test("on macOS, the status line names why the image folder can't clone files", () => {
+		assert.equal(
+			noQuickCopyStatusNote({ supported: false, dir: "/Volumes/Old", fsType: "hfs", failure: "ENOTSUP" }, "darwin"),
+			"Image folder: /Volumes/Old (hfs) can't clone files (ENOTSUP), so there are no turn-end saves: snapshots are saved when the session sleeps or closes. " +
+				"Use a folder on an APFS volume, such as the startup disk, for snapshots.imageDir: see https://docs.bastani.ai/worktree-snapshots#macos-turn-end-saves",
+		);
 	});
 
 	test("explains how to get saves at any time", () => {
