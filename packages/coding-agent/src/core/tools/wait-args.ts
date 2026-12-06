@@ -246,7 +246,18 @@ function waitFields(args: Record<string, unknown>, id: string): Record<string, u
 
 /** The call fields of a call, without the wait-only fields and any field whose value is blank. */
 function callFields(args: Record<string, unknown>, callKeys: ReadonlySet<string>): Record<string, unknown> {
-	return Object.fromEntries(Object.entries(args).filter(([key]) => callKeys.has(key) && hasValue(args, key)));
+	return Object.fromEntries(
+		Object.entries(args).filter(
+			([key]) => callKeys.has(key) && hasValue(args, key) && (key !== "wait" || isValidWaitPolicy(args.wait)),
+		),
+	);
+}
+
+const WAIT_POLICY_FIX = 'wait must be { kind: "background" }, { kind: "foreground" }, or { budgetMs: 50 }';
+
+/** Whether a call's `wait` is malformed, so a suggested call leaves it out and the error names it. */
+function hasMalformedWait(args: Record<string, unknown>, callKeys: ReadonlySet<string>): boolean {
+	return callKeys.has("wait") && args.wait != null && !isValidWaitPolicy(args.wait);
 }
 
 /**
@@ -267,6 +278,7 @@ function strayWaitFieldsError(
 	if (args.id != null && typeof args.id !== "string") problems.push("id must be a task ID string or left out");
 	if (!isValidWaitActionBudget(args.budgetMs)) problems.push(`budgetMs must be ${BUDGET_FORMS} or left out`);
 	if (problems.length === 0) return undefined;
+	if (hasMalformedWait(args, callKeys)) problems.push(`${WAIT_POLICY_FIX} or left out`);
 	const call = formatCall(spec.toolName, callFields(args, callKeys));
 	return new Error(`Invalid ${label}: ${problems.join("; ")}. To run it, leave out action, id and budgetMs: ${call}.`);
 }
@@ -280,9 +292,10 @@ function ambiguousError(
 ): Error {
 	const id = taskIdOf(args) as string;
 	const call = formatCall(spec.toolName, callFields(args, callKeys));
+	const malformedWait = hasMalformedWait(args, callKeys) ? ` (its wait is left out: ${WAIT_POLICY_FIX})` : "";
 	const wait = formatCall(spec.toolName, waitFields(args, id));
 	return new Error(
-		`Invalid ${label}: it names both ${work} and a task to wait for (id "${id}"), so it is unclear which you mean. To ${spec.toolName === undefined ? "start it" : `run ${spec.toolName}`}, leave out action, id and budgetMs: ${call}. To wait for ${id}, send only: ${wait}.`,
+		`Invalid ${label}: it names both ${work} and a task to wait for (id "${id}"), so it is unclear which you mean. To ${spec.toolName === undefined ? "start it" : `run ${spec.toolName}`}, leave out action, id and budgetMs: ${call}${malformedWait}. To wait for ${id}, send only: ${wait}.`,
 	);
 }
 

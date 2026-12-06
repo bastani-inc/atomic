@@ -232,6 +232,29 @@ describe('a call that names both its work and a task to wait for, without action
 	});
 });
 
+describe("a refused call's suggested call is accepted as sent, even with a malformed wait (#7188)", () => {
+	test("the suggestion leaves out a malformed wait and the error names it", () => {
+		assert.equal(
+			rejection(bash, { command: "true", action: "start", wait: "x" }),
+			'Invalid shell command: action must be "wait" or left out; wait must be { kind: "background" }, { kind: "foreground" }, or { budgetMs: 50 } or left out. To run it, leave out action, id and budgetMs: bash({ command: "true" }).',
+		);
+		assert.match(
+			rejection(powershell, { command: "true", action: "call", wait: { budgetMs: -5 } }),
+			/To run it, leave out action, id and budgetMs: powershell\(\{ command: "true" \}\)\.$/,
+		);
+		assert.match(
+			rejection(bash, { command: "true", id: "task-1-0-2", wait: "x" }),
+			/leave out action, id and budgetMs: bash\(\{ command: "true" \}\) \(its wait is left out: wait must be /,
+		);
+		assert.match(
+			rejection(search, { pattern: "TODO", id: "history-3", wait: { kind: "bogus" } }),
+			/leave out action, id and budgetMs: search\(\{ pattern: "TODO" \}\) \(its wait is left out/,
+		);
+		assert.deepEqual(prepare(bash, { command: "true" }), { command: "true" });
+		assert.deepEqual(prepare(search, { pattern: "TODO" }), { pattern: "TODO" });
+	});
+});
+
 describe("a call that names neither its work nor a task says what each needs (#7188)", () => {
 	test("a wait without an id", () => {
 		const message = rejection(search, { action: "wait", id: "", budgetMs: 1000 });

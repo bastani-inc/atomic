@@ -76,6 +76,13 @@ function* points(dimensions: readonly Dimension[]): Generator<Args> {
 	}
 }
 
+/** The calls an error suggests, written as `tool({ key: value, ... })`, read back as arguments. */
+function suggestedCalls(message: string, toolName: string): Args[] {
+	return [...message.matchAll(new RegExp(`\\b${toolName}\\((\\{.*?\\})\\)`, "g"))].map(
+		(match) => JSON.parse(match[1]!.replace(/([{,]\s*)([A-Za-z_$][\w$]*):/g, '$1"$2":')) as Args,
+	);
+}
+
 function isValidBudget(value: unknown): boolean {
 	return value === undefined || value === null || value === 50 || value === "50";
 }
@@ -173,6 +180,10 @@ test(
 				const mode = PREPARE_ERROR.exec(message)?.[1];
 				if (mode === undefined) continue;
 				if (message.includes("\n")) fail("SingleLine", args, message);
+				// Every call an error suggests is accepted as sent, so one corrected call succeeds.
+				for (const suggestion of suggestedCalls(message, tool.name)) {
+					if (!outcome(suggestion).ok) fail("SuggestionAccepted", args, { message, suggestion });
+				}
 				if (namesCall && namesTask && args.action !== "wait") {
 					// Both corrected calls are shown, and each, sent as shown, is accepted as what it says.
 					const call = Object.fromEntries(
