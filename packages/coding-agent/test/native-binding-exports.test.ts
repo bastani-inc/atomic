@@ -71,6 +71,7 @@ const EXPECTED_NATIVE_EXPORTS = [
 	"readWindowsClockProbe",
 	"renameNoReplace",
 	"renameNoReplaceAsync",
+	"renameReplacingAsync",
 	"search",
 	"setPanicOutput",
 	"signalIgnored",
