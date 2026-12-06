@@ -550,6 +550,38 @@ export const SettingsSchema = Type.Object(
 					"Shell code run before every bash command, for example to activate a Python virtual environment.",
 			}),
 		),
+		shellEnvironmentPolicy: Type.Optional(
+			Type.Object(
+				{
+					inherit: Type.Optional(
+						Type.Union([Type.Literal("all"), Type.Literal("core"), Type.Literal("none")], {
+							description:
+								'Where the variables a shell command gets start from: "all" (default), "core" (PATH, HOME, USER, SHELL, TMPDIR and the like), or "none".',
+						}),
+					),
+					ignoreDefaultExcludes: Type.Optional(
+						Type.Boolean({
+							description:
+								"If false, drop every variable whose name contains KEY, SECRET or TOKEN, ignoring case. Default true: keep them.",
+						}),
+					),
+					exclude: Type.Optional(
+						Type.Array(Type.String(), {
+							description: "Patterns of variable names to drop, with * and ?, ignoring case, such as AWS_*.",
+						}),
+					),
+					set: Type.Optional(
+						Type.Record(Type.String(), Type.String(), { description: "Variables to set, after the drops." }),
+					),
+					includeOnly: Type.Optional(
+						Type.Array(Type.String(), {
+							description: "If not empty, patterns of the only variable names to keep, ignoring case.",
+						}),
+					),
+				},
+				{ additionalProperties: false },
+			),
+		),
 		loadShellStartupFiles: Type.Optional(
 			Type.Boolean({
 				description:

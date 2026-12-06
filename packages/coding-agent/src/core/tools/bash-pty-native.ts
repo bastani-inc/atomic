@@ -2,6 +2,7 @@ import { setTimeout as poll } from "node:timers/promises";
 import { createChildProcessEnvironment } from "../../utils/child-process.ts";
 import { createModuleRequire } from "../../utils/module-require.js";
 import { getShellConfigAsync, getShellEnvAsync, type ShellConfig } from "../../utils/shell.ts";
+import { withoutAtomicCredentials } from "../shell-environment-policy.ts";
 import type { EndedProcesses, OperationId, TaskId, WaitOutcome, WaitPolicy } from "../tasks/contracts.js";
 import type { CommandLaunchOrigin, OwnerLease, TaskLease, TaskSupervisor, WaitLease } from "../tasks/supervisor.js";
 import { withEndedProcessesNote } from "./ended-processes-note.ts";
@@ -37,6 +38,8 @@ interface NativePtySession {
 			shellArgs?: string[];
 			commandTransport?: "argv" | "stdin";
 			closeStdinAfterCommand?: boolean;
+			/** False starts the shell with `env` alone, nothing inherited from Atomic beside it. */
+			inheritEnv?: boolean;
 		},
 		onChunk?: (error: Error | null, chunk: string) => void,
 	): Promise<NativePtyRunResult>;
@@ -238,9 +241,12 @@ export async function executeSupervisedCommand(
 		throw new Error("ContainmentUnavailable: run Atomic inside WSL to supervise Linux guest commands");
 	const quote = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
 	const invocation = [shell.shell, ...shell.args].map(quote).join(" ");
-	const environment = createChildProcessEnvironment(
-		pty ? { TERM: "xterm-256color" } : undefined,
-		options.env ?? (await getShellEnvAsync()),
+	// Atomic's own credentials stay out; on POSIX the launch below also unsets them where Atomic inherited them.
+	const environment = withoutAtomicCredentials(
+		createChildProcessEnvironment(
+			pty ? { TERM: "xterm-256color" } : undefined,
+			options.env ?? (await getShellEnvAsync()),
+		),
 	);
 	// Windows names are case-insensitive. Resolve ordered JS overrides before
 	// crossing into the unordered native map, including explicit removals.
@@ -393,11 +399,15 @@ export async function executeNativePty(
 			{
 				command,
 				cwd,
+				// The whole environment, with nothing inherited beside it: a variable left out stays out.
 				env: Object.fromEntries(
 					Object.entries(
-						createChildProcessEnvironment({ TERM: "xterm-256color" }, { ...shellEnv, ...(options.env ?? {}) }),
+						withoutAtomicCredentials(
+							createChildProcessEnvironment({ TERM: "xterm-256color" }, options.env ?? shellEnv),
+						),
 					).filter((entry): entry is [string, string] => entry[1] !== undefined),
 				),
+				inheritEnv: false,
 				timeoutMs: nativeTimeoutMs,
 				cols: options.cols ?? 120,
 				rows: options.rows ?? 40,

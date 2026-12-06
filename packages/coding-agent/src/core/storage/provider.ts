@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Jiti, JitiResolveOptions } from "jiti";
 import { createSessionCwdMatcherAsync } from "../../utils/canonical-path.ts";
 import { pathExists } from "../../utils/path-exists.ts";
+import { noteAtomicCredentialVariable } from "../shell-environment-policy.ts";
 import { abortSnapshotCollectionsOn, runningSnapshotCollectionsOn } from "../worktree-snapshot/blob-store.ts";
 import type { SqliteDatabase, SqliteValue } from "./database.js";
 import {
@@ -321,6 +322,8 @@ async function readSecret(
 ): Promise<string> {
 	if ("value" in ref) return ref.value;
 	if ("env" in ref) {
+		// Atomic's own storage credential: shell commands never get this variable.
+		noteAtomicCredentialVariable(ref.env);
 		const environment = process.env[ref.env];
 		if (environment === undefined) throw new StorageConfigError("sdk", `secrets.${name}`, "secret-env-missing");
 		return environment;

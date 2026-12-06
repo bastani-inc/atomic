@@ -144,6 +144,8 @@ pub struct PtyStartOptions<'env> {
 	pub shell_args: Option<Vec<String>>,
 	pub command_transport: Option<String>,
 	pub close_stdin_after_command: Option<bool>,
+	/// False starts the shell with `env` alone, nothing inherited from this process beside it.
+	pub inherit_env: Option<bool>,
 }
 
 #[napi(object)]
@@ -165,6 +167,7 @@ struct PtyRunConfig {
 	command_transport: Option<String>,
 	timeout_ms: Option<u32>,
 	close_stdin_after_command: bool,
+	inherit_env: bool,
 }
 
 enum ReaderEvent {
@@ -215,6 +218,7 @@ impl PtySession {
 			command_transport: options.command_transport,
 			timeout_ms: options.timeout_ms,
 			close_stdin_after_command: options.close_stdin_after_command.unwrap_or(false),
+			inherit_env: options.inherit_env.unwrap_or(true),
 		};
 		let core = Arc::clone(&self.core);
 		let (control_tx, control_rx) = mpsc::channel::<ControlMessage>();
@@ -407,6 +411,9 @@ fn build_command(config: &PtyRunConfig) -> CommandBuilder {
 	}
 	if let Some(cwd) = config.cwd.as_ref() {
 		cmd.cwd(cwd);
+	}
+	if !config.inherit_env {
+		cmd.env_clear();
 	}
 	if let Some(env) = config.env.as_ref() {
 		for (key, value) in env {

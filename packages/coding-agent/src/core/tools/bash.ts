@@ -16,7 +16,13 @@ import {
 } from "../../utils/child-process.ts";
 import { getShellConfigAsync, getShellEnvAsync, spawnShellProcess } from "../../utils/shell.ts";
 import type { ExtensionContext, ToolDefinition, ToolRenderResultOptions } from "../extensions/types.ts";
+import {
+	applyShellEnvironmentPolicy,
+	type ShellEnvironmentPolicy,
+	withoutAtomicCredentials,
+} from "../shell-environment-policy.ts";
 import type { CommandShellSetup } from "../shell-startup/shell-startup-files.ts";
+
 import { formatTimeoutSeconds } from "../tasks/cancel-reason.js";
 import { MAX_LIVE_COMMANDS } from "../tasks/command-capacity.ts";
 import type { WaitPolicy } from "../tasks/contracts.js";
@@ -276,7 +282,7 @@ export function createLocalBashOperations(options?: {
 				commandFromStdin ? shellConfig.args : [...shellConfig.args, command],
 				{
 					cwd,
-					env: createChildProcessEnvironment(undefined, shellEnv),
+					env: withoutAtomicCredentials(createChildProcessEnvironment(undefined, shellEnv)),
 					stdin: commandFromStdin ? "pipe" : "ignore",
 				},
 			);
@@ -398,6 +404,8 @@ export interface BashToolOptions {
 	 * local command; undefined runs commands without it. Never set for commands that run somewhere else.
 	 */
 	shellStartup?: (signal?: AbortSignal) => Promise<CommandShellSetup | undefined>;
+	/** The `shellEnvironmentPolicy` setting, read for each command; undefined keeps every variable. */
+	environmentPolicy?: () => ShellEnvironmentPolicy | undefined;
 	/** Override shell executable resolution for local bash operations. */
 	shellPath?: string;
 	/** Dialect for generated internal-URL path literals. Defaults to POSIX; does not select the executable. */
@@ -608,6 +616,12 @@ export function createBashToolDefinition(
 				spawnContext.env = { ...spawnContext.env, ...expandedEnv };
 			}
 			if (strippedCdContext && expandedEnv) strippedCdContext.env = { ...strippedCdContext.env, ...expandedEnv };
+			// The configured policy sees everything the command would get, the model's `env` included; Atomic's session
+			// variables come after it, as Codex adds its thread id after its policy.
+			const environmentPolicy = options?.environmentPolicy?.();
+			spawnContext.env = applyShellEnvironmentPolicy(spawnContext.env, environmentPolicy);
+			if (strippedCdContext)
+				strippedCdContext.env = applyShellEnvironmentPolicy(strippedCdContext.env, environmentPolicy);
 			applyBashSessionEnvironment(spawnContext.env, sessionEnvironment);
 			if (strippedCdContext) applyBashSessionEnvironment(strippedCdContext.env, sessionEnvironment);
 			const executionContext = strippedCdContext ?? spawnContext;
