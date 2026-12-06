@@ -278,6 +278,7 @@ describe("MCP OAuth credentials stay with the authorization server that issued t
 						return state;
 					},
 					save: (state) => fenced.save(state),
+					exclusive: () => fenced.exclusive(),
 				};
 			},
 		};
