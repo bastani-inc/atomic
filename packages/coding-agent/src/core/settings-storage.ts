@@ -86,6 +86,14 @@ export interface SettingsFileExpectation {
 	readonly content: string | undefined;
 }
 
+/**
+ * How a settings file's folder is made when missing: the agent directory (global settings) is requested with mode 700,
+ * so a shell with umask 002 doesn't make it writable by the group, as `main` makes it; a project's folder as before.
+ */
+function privateAgentFolder(scope: SettingsScope): { recursive: true; mode?: number } {
+	return scope === "global" ? { recursive: true, mode: 0o700 } : { recursive: true };
+}
+
 function contentIfPresent(path: string): string | undefined {
 	try {
 		return readFileSync(path, "utf-8");
@@ -618,7 +626,7 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 
 	withPrimaryWriteLock(scope: SettingsScope, fn: (currentPrimary: string | undefined) => string | undefined): void {
 		const path = scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
-		mkdirSync(dirname(path), { recursive: true });
+		mkdirSync(dirname(path), privateAgentFolder(scope));
 
 		const release = this.acquireLockSyncWithRetry(path);
 		try {
@@ -676,7 +684,7 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 		fn: (currentPrimary: string | undefined) => string | undefined,
 	): Promise<void> {
 		const path = scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
-		await mkdir(dirname(path), { recursive: true });
+		await mkdir(dirname(path), privateAgentFolder(scope));
 
 		await inLockTurn(path, async () => {
 			const release = await this.acquireLockWithRetry(path);

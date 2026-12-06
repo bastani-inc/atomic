@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import { resolveSessionStore } from "../../packages/coding-agent/src/core/session-storage.js";
+import { SettingsManager } from "../../packages/coding-agent/src/core/settings-manager.js";
 import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
 import { main } from "../../packages/coding-agent/src/main.js";
 import { makeTempDirectory, removeTempDirectory } from "../helpers/runtime.js";
@@ -43,43 +44,51 @@ afterEach(() => {
 	removeTempDirectory(root);
 });
 
+/** Runs `atomic <argv>` in this process with `agentDir` as its agent directory, until it exits or returns. */
+async function atomic(agentDir: string, ...argv: string[]): Promise<void> {
+	vi.stubEnv("ATOMIC_CODING_AGENT_DIR", agentDir);
+	vi.spyOn(process, "cwd").mockReturnValue(root);
+	vi.spyOn(console, "log").mockImplementation(() => {});
+	vi.spyOn(console, "error").mockImplementation(() => {});
+	vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
+		throw new ExitCalled(code);
+	}) as typeof process.exit);
+	await main(argv).catch((error: unknown) => {
+		if (!(error instanceof ExitCalled)) throw error;
+	});
+	vi.restoreAllMocks();
+}
+
 function modeOf(path: string): string {
 	return (statSync(path).mode & 0o7777).toString(8).padStart(4, "0");
 }
 
 // Windows has no POSIX modes or umask.
 describe.skipIf(process.platform === "win32")("folders Atomic creates under umask 002", () => {
-	test("atomic creates its agent folder, and the folder above it, private", async () => {
+	test("a session's startup creates Atomic's folder, and the folder above it, private", async () => {
 		const atomicFolder = join(root, "home", ".atomic");
 		const agentDir = join(atomicFolder, "agent");
-		vi.stubEnv("ATOMIC_CODING_AGENT_DIR", agentDir);
-		vi.spyOn(process, "cwd").mockReturnValue(root);
-		vi.spyOn(console, "log").mockImplementation(() => {});
-		vi.spyOn(console, "error").mockImplementation(() => {});
-		vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
-			throw new ExitCalled(code);
-		}) as typeof process.exit);
 		mkdirSync(join(root, "home"));
-
-		await main(["team", "--help"]).catch((error: unknown) => {
-			assert.ok(error instanceof ExitCalled, (error as Error).stack);
-		});
+		await atomic(agentDir, "--print", "--offline", "--no-session", "hello");
 		assert.deepEqual([modeOf(atomicFolder), modeOf(agentDir)], ["0700", "0700"]);
 	});
 
-	test("an atomic storage command still creates no missing agent folder", async () => {
+	test("asking for help, or running an atomic storage command, creates no missing agent folder", async () => {
 		const agentDir = join(root, "home", ".atomic", "agent");
-		vi.stubEnv("ATOMIC_CODING_AGENT_DIR", agentDir);
-		vi.spyOn(process, "cwd").mockReturnValue(root);
-		vi.spyOn(console, "log").mockImplementation(() => {});
-		vi.spyOn(console, "error").mockImplementation(() => {});
-		vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
-			throw new ExitCalled(code);
-		}) as typeof process.exit);
-		await main(["storage", "cleanup", "--dry-run"]).catch((error: unknown) => {
-			assert.ok(error instanceof ExitCalled, (error as Error).stack);
-		});
-		assert.equal(existsSync(join(root, "home")), false);
+		for (const argv of [["--help"], ["team", "--help"], ["storage", "cleanup", "--dry-run"]]) {
+			await atomic(agentDir, ...argv);
+			assert.equal(existsSync(join(root, "home")), false, argv.join(" "));
+		}
+	});
+
+	test("saving a global setting creates the agent folder, and the folder above it, private", async () => {
+		const atomicFolder = join(root, "home", ".atomic");
+		const agentDir = join(atomicFolder, "agent");
+		mkdirSync(join(root, "home"));
+		const settings = SettingsManager.create(root, agentDir);
+		settings.setTheme("dark");
+		await settings.flush();
+		assert.deepEqual([modeOf(atomicFolder), modeOf(agentDir)], ["0700", "0700"]);
 	});
 
 	test("the session store's agent folder is created private", async () => {
