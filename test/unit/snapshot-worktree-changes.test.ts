@@ -19,10 +19,11 @@ import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
 	CHANGE_TIME_MARGIN_MS,
+	type RecordedListing,
 	readClock,
-	readListingToRecord,
 	readWorktreeListing,
 	readWorktreeListingInProcess,
+	recordableListing,
 	waitOutChangeTimeMargin,
 	worktreeMatchesRecordedListing,
 } from "../../packages/coding-agent/src/core/snapshots/worktree-changes.js";
@@ -53,9 +54,9 @@ function makeWorktree(): string {
 	return root;
 }
 
-async function settledListing(root: string, os: NodeJS.Platform = process.platform): Promise<string> {
+async function settledListing(root: string, os: NodeJS.Platform = process.platform): Promise<RecordedListing> {
 	await sleep(SETTLE_MS);
-	return (await readWorktreeListing(root, { os })).digest;
+	return { digest: (await readWorktreeListing(root, { os })).digest, fixedAt: await readClock() };
 }
 
 describe("what counts as a change to a mounted worktree", () => {
@@ -140,10 +141,11 @@ describe("what counts as a change to a mounted worktree", () => {
 		const root = makeWorktree();
 		await sleep(SETTLE_MS);
 		const fixedAt = await readClock();
-		assert.equal(await readListingToRecord(root, fixedAt), (await readWorktreeListing(root)).digest);
+		const listing = await readWorktreeListing(root);
+		assert.deepEqual(await recordableListing(listing, fixedAt), { digest: listing.digest, fixedAt });
 
 		writeFileSync(join(root, "src", "deep", "a.txt"), "late\n");
-		assert.equal(await readListingToRecord(root, await readClock()), undefined);
+		assert.equal(await recordableListing(await readWorktreeListing(root), await readClock()), undefined);
 	});
 
 	test("a file written right before a save starts never keeps that save from recording its listing", async () => {
@@ -154,7 +156,11 @@ describe("what counts as a change to a mounted worktree", () => {
 			const startedAt = performance.now();
 			await waitOutChangeTimeMargin(startedAt);
 			const fixedAt = await readClock();
-			assert.notEqual(await readListingToRecord(root, fixedAt), undefined, `write ${write}`);
+			assert.notEqual(
+				await recordableListing(await readWorktreeListing(root), fixedAt),
+				undefined,
+				`write ${write}`,
+			);
 		}
 	});
 
@@ -163,8 +169,18 @@ describe("what counts as a change to a mounted worktree", () => {
 		await sleep(SETTLE_MS);
 		const now = await readClock();
 		const readBeforeAStepBack = { ...now, wallMs: now.wallMs + 30_000 };
-		assert.equal(await readListingToRecord(root, readBeforeAStepBack), undefined);
+		assert.equal(await recordableListing(await readWorktreeListing(root), readBeforeAStepBack), undefined);
 		assert.ok(CHANGE_TIME_MARGIN_MS < 30_000);
+	});
+
+	test("an unchanged worktree doesn't count as unchanged once the wall clock moved back after its listing was recorded", async () => {
+		const root = makeWorktree();
+		const recorded = await settledListing(root);
+		assert.equal(await worktreeMatchesRecordedListing(root, recorded), true);
+		const fixedBeforeAStepBack = { ...recorded.fixedAt, wallMs: recorded.fixedAt.wallMs + 30_000 };
+		assert.equal(await worktreeMatchesRecordedListing(root, { ...recorded, fixedAt: fixedBeforeAStepBack }), false);
+		const fixedInAnEarlierBoot = { ...recorded.fixedAt, bootId: `${recorded.fixedAt.bootId}-earlier` };
+		assert.equal(await worktreeMatchesRecordedListing(root, { ...recorded, fixedAt: fixedInAnEarlierBoot }), false);
 	});
 });
 

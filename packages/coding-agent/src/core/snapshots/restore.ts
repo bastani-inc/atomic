@@ -18,8 +18,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { chmod, link, lstat, mkdir, mkdtemp, rename, rm, rmdir, unlink } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, link, lstat, mkdir, mkdtemp, rename, rm, unlink } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import {
 	DEFAULT_SNAPSHOT_GRACE_SECONDS,
@@ -61,6 +60,7 @@ import {
 	assertHeadIsExpected,
 	assertMountHelperRecord,
 } from "./host-guards.js";
+import { startListingBeforeMount } from "./image-listing.js";
 import {
 	assertImageHostRoom,
 	assertMountHelperTarget,
@@ -69,7 +69,10 @@ import {
 	type BackingFileStatStamp,
 	backingFileUnchanged,
 	defaultMountHelperImagePath,
+	detachStaleListingAttach,
+	imageAttachedAnywhere,
 	imageExtensionForFormat,
+	isStillAttachedError,
 	markImageClean,
 	mountHelperFoldersOf,
 	platformImageFormat,
@@ -80,15 +83,21 @@ import {
 	remountLinuxReadWrite,
 	resolveMountController,
 	sameBackingFile,
+	stillAttachedError,
 } from "./image-platform.js";
 import {
 	canonicalWorktreePath,
 	clearPendingSaveMarker,
 	clearRestoreMarker,
+	LISTING_STAGING_PREFIX,
+	listingFieldsForMarker,
+	listingStagingMountFolder,
 	readChainMarker,
 	readPendingSaveMarker,
 	readRestoreMarker,
+	recordedListingOf,
 	registerMountBinding,
+	removeListingStaging,
 	resolveWorktreeStateDir,
 	sweepStaleImageTempFiles,
 	sweepStalePidTempEntries,
@@ -125,7 +134,7 @@ import {
 	toSnapshotError,
 	type WorktreeImageFormat,
 } from "./types.js";
-import { readClock, readListingToRecord, worktreeMatchesRecordedListing } from "./worktree-changes.js";
+import { type RecordedListing, worktreeMatchesRecordedListing } from "./worktree-changes.js";
 
 /**
  * Whether the image file at a worktree's path is still the one `recorded` describes, with nothing written to it
@@ -145,43 +154,52 @@ export function localImageUntouched(
 /**
  * The stamp of the detached Windows or macOS image at `imagePath` when its files show it is untouched although its stamp
  * moved (detaching rewrites the image's own bookkeeping): attached read-only at a private folder, it shows exactly the
- * listing `expectedDigest`, it is the file `expectedFile` names (same device and inode), the attach left it unchanged,
+ * listing `expected`, it is the file `expectedFile` names (same device and inode), the attach left it unchanged,
  * and the detach is confirmed. `undefined` whenever that can't be shown, so the caller keeps its stricter rule. An
  * aborted `signal` rejects with its reason once the check is cleaned up.
  */
 export async function detachedImageShowsListing(
 	imagePath: string,
 	format: WorktreeImageFormat,
-	expectedDigest: string | undefined,
+	expected: RecordedListing | undefined,
 	expectedFile: Pick<BackingFileStatStamp, "dev" | "ino"> | undefined,
 	signal: AbortSignal | undefined,
 ): Promise<BackingFileStatStamp | undefined> {
 	if (format !== "apfs-sparseimage" && format !== "vhdx-ntfs") return undefined;
-	if (expectedDigest === undefined || expectedFile === undefined) return undefined;
+	if (expected === undefined || expectedFile === undefined) return undefined;
 	signal?.throwIfAborted();
 	const before = await readBackingFileStamp(imagePath).catch(() => undefined);
 	if (before === undefined || before.dev !== expectedFile.dev || before.ino !== expectedFile.ino) return undefined;
-	const folder = await mkdtemp(join(tmpdir(), "atomic-restore-check-"));
+	// The volume is attached below a private folder beside the image, so no other account reaches its files whatever the
+	// volume's own permissions say.
+	const staging = await mkdtemp(join(dirname(imagePath), `${LISTING_STAGING_PREFIX}${await tempOwnerName()}-`));
+	const folder = listingStagingMountFolder(staging);
 	let shown = false;
-	let cleanedUp = false;
+	let failure: unknown;
 	try {
+		await mkdir(folder, { mode: 0o700 });
 		const detach = await attachImageReadOnly(imagePath, format, folder, signal);
+		shown = await worktreeMatchesRecordedListing(folder, expected, { signal }).catch(() => false);
 		try {
-			shown = await worktreeMatchesRecordedListing(folder, expectedDigest, { signal });
-		} finally {
-			// Throws unless the detach is confirmed, and then nothing below counts the image as untouched.
 			await detach();
+		} catch (error) {
+			// An image that may still be attached is never counted as untouched, nor attached or mounted again.
+			throw stillAttachedError(imagePath, format, folder, error);
 		}
-		// Only an empty folder that is no longer a mount point can be removed.
-		await rmdir(folder);
-		cleanedUp = true;
-	} catch {
+	} catch (error) {
+		if (isStillAttachedError(error)) throw error;
 		shown = false;
-	} finally {
-		if (!cleanedUp) await rmdir(folder).catch(() => {});
+		failure = error ?? new Error("the read-only attach failed");
 	}
+	// An attach that failed part way can leave the image attached with no folder showing it: the staging folder stays
+	// until the system says the image isn't attached.
+	if (failure !== undefined && (await imageAttachedAnywhere(imagePath, format)) !== false) {
+		throw stillAttachedError(imagePath, format, folder, failure);
+	}
+	// Only an empty folder that is no longer a mount point can be removed.
+	if (!(await removeListingStaging(staging))) throw stillAttachedError(imagePath, format, folder, failure);
 	signal?.throwIfAborted();
-	if (!shown || !cleanedUp) return undefined;
+	if (!shown) return undefined;
 	const after = await readBackingFileStamp(imagePath).catch(() => undefined);
 	if (after === undefined || !sameBackingFile(before, after) || after.mtimeNs !== before.mtimeNs) return undefined;
 	return after;
@@ -667,8 +685,10 @@ async function restoreSnapshotAttempt(
 	let worktreeLock: RestoreSlotLock | undefined;
 	let slotLock: RestoreSlotLock | undefined;
 	let heartbeat: ReturnType<typeof setInterval> | undefined;
-	let mountedAt: Awaited<ReturnType<typeof readClock>> | undefined;
-	let mountedListing: string | undefined;
+	// The listing of the restored generation as it was mounted, and whether it is still being read in the background.
+	let mountedListing: Promise<RecordedListing | undefined> = Promise.resolve(undefined);
+	let mountedListingInBackground = false;
+	let stopMountedListing: () => void = () => {};
 	const filesCheck = {
 		...(typeof controller.isMounted === "function" ? { isMounted: controller.isMounted.bind(controller) } : {}),
 		signal: options.signal,
@@ -933,9 +953,11 @@ async function restoreSnapshotAttempt(
 		// restore including one that finds the worktree already current (never sweep `.atomic-restore-prev-*` blindly;
 		// an orphaned backup may hold unsaved local work).
 		await sweepStalePidTempEntries(dirname(targetImagePath), [".atomic-restore-stage-", ".atomic-restore-discard-"]);
-		await sweepStaleImageTempFiles([dirname(targetImagePath), stateDir]);
+		await sweepStaleImageTempFiles([dirname(targetImagePath), stateDir], {
+			reclaimStaleAttach: detachStaleListingAttach,
+		});
 		await sweepStalePidTempEntries(join(dirname(targetImagePath), ".atomic-restore-tmp"), "wake-");
-		await sweepStaleWorktreeFolders(config.imageDir);
+		await sweepStaleWorktreeFolders(config.imageDir, { reclaimStaleAttach: detachStaleListingAttach });
 		await assertNoOtherImageMounted(controller, mountPoint, targetImagePath);
 		let pendingRestoreMarker = await readRestoreMarker(stateDir);
 		let targetImageStat: Awaited<ReturnType<typeof lstat>> | undefined;
@@ -1052,7 +1074,7 @@ async function restoreSnapshotAttempt(
 			} else if (typeof controller.isMounted === "function") {
 				confirmedMounted = await controller.isMounted(mountPoint, targetImagePath);
 			}
-			const recordedListing = localMarker?.worktreeListingDigest;
+			const recordedListing = await recordedListingOf(stateDir, localMarker);
 			const controllerTells =
 				typeof controller.mountedImagePath === "function" || typeof controller.isMounted === "function";
 			if (!confirmedMounted) {
@@ -1138,7 +1160,11 @@ async function restoreSnapshotAttempt(
 				// mounted worktree the files decide (see worktree-changes.ts).
 				if (
 					hasUnsavedLocalEdits &&
-					(await worktreeMatchesRecordedListing(mountPoint, localMarker.worktreeListingDigest, filesCheck))
+					(await worktreeMatchesRecordedListing(
+						mountPoint,
+						await recordedListingOf(stateDir, localMarker),
+						filesCheck,
+					))
 				) {
 					hasUnsavedLocalEdits = false;
 				}
@@ -1156,7 +1182,7 @@ async function restoreSnapshotAttempt(
 					(await detachedImageShowsListing(
 						targetImagePath,
 						localFormat,
-						localMarker.worktreeListingDigest,
+						await recordedListingOf(stateDir, localMarker),
 						localMarker.imageStamp,
 						options.signal,
 					)) !== undefined
@@ -1429,20 +1455,21 @@ async function restoreSnapshotAttempt(
 				options.mountController === undefined &&
 				options.snapshots?.mountController === undefined &&
 				!config.mountHelper;
+			const localListing =
+				localMarker !== undefined && localMarker.chain === chain
+					? await recordedListingOf(stateDir, localMarker)
+					: undefined;
 			const madeReadOnly =
 				wasMounted &&
 				usesBuiltInMount &&
 				options.force !== true &&
-				localMarker !== undefined &&
-				localMarker.chain === chain &&
-				localMarker.worktreeListingDigest !== undefined &&
+				localListing !== undefined &&
 				(await remountLinuxReadOnly(mountPoint, targetImagePath, options.signal));
 			// Every way out that doesn't detach the worktree leaves it writable again.
 			let filesUnchangedAtUnmount = false;
 			try {
 				filesUnchangedAtUnmount =
-					madeReadOnly &&
-					(await worktreeMatchesRecordedListing(mountPoint, localMarker?.worktreeListingDigest, filesCheck));
+					madeReadOnly && (await worktreeMatchesRecordedListing(mountPoint, localListing, filesCheck));
 				if (madeReadOnly && !filesUnchangedAtUnmount) await remountLinuxReadWrite(mountPoint);
 				await controller.unmount({
 					imagePath: targetImagePath,
@@ -1541,7 +1568,7 @@ async function restoreSnapshotAttempt(
 							? await detachedImageShowsListing(
 									targetImagePath,
 									localFormat,
-									localMarker.worktreeListingDigest,
+									localListing,
 									localMarker.imageStamp,
 									options.signal,
 								)
@@ -1701,14 +1728,16 @@ async function restoreSnapshotAttempt(
 				const installedStamp = installedMarker.installedStamp!;
 				// Mounting writes bookkeeping into the image, so on the built-in Linux mount the files decide, under the
 				// same read-only fence as the check before the swap; elsewhere the image's own stamp does.
+				// A listing still being read comes from a copy made before the mount, so waiting for it is safe.
+				const mountedBaseline = await mountedListing;
 				const fenced =
 					usesBuiltInMount &&
-					mountedListing !== undefined &&
+					mountedBaseline !== undefined &&
 					(await remountLinuxReadOnly(mountPoint, targetImagePath).catch(() => false));
 				let filesUntouched = false;
 				try {
 					filesUntouched =
-						fenced && (await worktreeMatchesRecordedListing(mountPoint, mountedListing, filesCheck));
+						fenced && (await worktreeMatchesRecordedListing(mountPoint, mountedBaseline, filesCheck));
 					await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
 				} catch {
 					if (fenced) await remountLinuxReadWrite(mountPoint).catch(() => {});
@@ -1731,7 +1760,7 @@ async function restoreSnapshotAttempt(
 								? await detachedImageShowsListing(
 										targetImagePath,
 										localFormat,
-										mountedListing,
+										mountedBaseline,
 										installedStamp,
 										options.signal,
 									)
@@ -1788,7 +1817,15 @@ async function restoreSnapshotAttempt(
 					bytesTotal: manifestToApply.diff.diffDataBytes,
 				});
 				if (!usesMountHelper) await prepareMountFolder(controller, mountPoint);
-				mountedAt = await readClock();
+				// The restored generation's listing comes from the image as it is before the mount, which nothing writes:
+				// a write that lands after the mount (while a rollback publishes, say) is never taken for the generation.
+				// Only Atomic's own mount: a host's controller or mount helper owns its image.
+				if (usesBuiltInMount) {
+					const started = await startListingBeforeMount(targetImagePath, localFormat, options.signal);
+					mountedListing = started.listing;
+					mountedListingInBackground = started.inBackground;
+					stopMountedListing = started.cancel;
+				}
 				await controller.mount({
 					imagePath: targetImagePath,
 					mountPoint,
@@ -1796,12 +1833,6 @@ async function restoreSnapshotAttempt(
 					...(expectPayload !== undefined ? { expect: expectPayload, generation: attachGeneration, chain } : {}),
 					signal: options.signal,
 				});
-				// The restored generation's files, read before anything below waits on storage: a write that lands
-				// while a rollback publishes is not part of the generation, so it must not become the baseline.
-				// A helper's slot is the helper's: the host never walks it, so it keeps no listing of it.
-				mountedListing = usesMountHelper
-					? undefined
-					: await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(() => undefined);
 
 				// Step 5: ONLY AFTER `mount` succeeds, if restoring an explicit older generation (`head > G`),
 				// publish `G`'s content as new head `head + 1` via `publishSnapshot` + CAS.
@@ -1962,9 +1993,12 @@ async function restoreSnapshotAttempt(
 			}
 
 			// The clean stamp is the one taken before the mount, while nothing could write the image; the mount's
-			// bookkeeping moves it, and the listing read right after the mount tells that from a write.
+			// bookkeeping moves it, and the listing of the image as it was mounted tells that from a write.
 			const restoredStamp = installedMarker.installedStamp;
-			const worktreeListingDigest = mountedListing;
+			const listingFields = await listingFieldsForMarker(stateDir, finalSnapshotId, mountedListing, {
+				inBackground: mountedListingInBackground,
+				cancel: stopMountedListing,
+			});
 			await writeChainMarker(stateDir, {
 				version: 2,
 				worktreeId,
@@ -1982,7 +2016,7 @@ async function restoreSnapshotAttempt(
 				engine: manifestToApply.engine,
 				lastRawBdiffSha256: manifestToApply.diff.rawBdiffSha256,
 				...(restoredStamp ? { imageStamp: restoredStamp } : {}),
-				...(worktreeListingDigest ? { worktreeListingDigest } : {}),
+				...listingFields,
 				imageGeneration: finalGeneration,
 				updatedAt: isOlderThanHead ? restoreTimeIso : manifestToApply.createdAt,
 			});

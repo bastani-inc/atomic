@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, extname, join } from "node:path";
 import { afterEach, describe, test } from "vitest";
-import { quoteShellWord, readBackingFileStamp } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
+import { readBackingFileStamp } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	imageExtensionForFormat,
 	initSnapshotWorktree,
@@ -340,25 +340,19 @@ describe("restore size limit", () => {
 });
 
 describe("an explicit restore of a worktree that already holds the head", () => {
-	test("answers current when nothing changed, refuses over unsaved edits naming both fixes, and with force restores the head", async () => {
+	test("with a host's mount controller, keeps the worktree as it is, edits included, and with force restores the head", async () => {
 		const env = await savedChain();
 		const stateDir = await stateDirOf(env.sandbox, env.mountA);
-		assert.notEqual((await readChainMarker(stateDir))?.worktreeListingDigest, undefined);
+		// Atomic can't read the files of an image a host's controller owns, so it records no listing to compare with.
+		assert.equal((await readChainMarker(stateDir))?.worktreeListingDigest, undefined);
 
 		const clean = await restoreSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
 		assert.equal(clean.status, "current");
 
 		writeFileSync(join(env.mountA, "unsaved.txt"), "edit");
 		writeImageBlock(env.imageA, BLOCK * 4, 0x55);
-		await assert.rejects(
-			restoreSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common }),
-			(error) =>
-				isSnapshotError(error) &&
-				error.code === "chain-conflict" &&
-				error.message.includes("has unsaved changes; nothing was restored") &&
-				error.message.includes(`\`atomic snapshots fork --new-chain --worktree ${quoteShellWord(env.mountA)}\``) &&
-				error.message.includes(`\`atomic snapshots restore --force --into ${quoteShellWord(env.mountA)}\``),
-		);
+		const kept = await restoreSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(kept.status, "current");
 		assert.equal(readFileSync(join(env.mountA, "unsaved.txt"), "utf8"), "edit");
 		assert.equal(readImageSlice(env.imageA, BLOCK * 4)[0], 0x55);
 

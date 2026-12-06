@@ -18,7 +18,7 @@ import {
 } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	initSnapshotWorktree,
@@ -68,6 +68,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/worktree-changes.js", as
 	};
 });
 
+import { startListingBeforeMount } from "../../packages/coding-agent/src/core/snapshots/image-listing.js";
 import { chainVhdxIdentity, readVhdxIdentity } from "../../packages/coding-agent/src/core/snapshots/vhdx-identity.js";
 
 const tempDirs: string[] = [];
@@ -626,9 +627,10 @@ describe("detaching a macOS worktree image", () => {
 				imageFormat: "apfs-sparseimage" as const,
 				imageBytes: 1024,
 				imageStamp,
-				worktreeListingDigest: "d".repeat(64),
 				updatedAt: new Date().toISOString(),
 			};
+			// The listing recorded for the image; the comparison itself is replaced below.
+			const recorded = { digest: "d".repeat(64), fixedAt: { wallMs: Date.now(), monotonicMs: 0, bootId: "test" } };
 			const cases = [
 				{ name: "attached and detached", attach: "exit 0", detach: "exit 0", calls: ["detach"], untouched: true },
 				{
@@ -637,8 +639,17 @@ describe("detaching a macOS worktree image", () => {
 					detach: "exit 7",
 					calls: ["detach", "detach -force"],
 					untouched: false,
+					stillAttached: true,
 				},
-				{ name: "attach refused", attach: "exit 1", detach: "exit 0", calls: ["detach -force"], untouched: false },
+				{
+					name: "attach refused",
+					attach: "exit 1",
+					detach: "exit 0",
+					calls: ["detach -force"],
+					untouched: false,
+					// After a failed attach, Atomic asks hdiutil what is attached before it goes on.
+					afterwards: ["info"],
+				},
 			];
 			// What the volume shows is taken as the recorded listing: only the attach and the detach decide here.
 			listingMatches.value = true;
@@ -650,19 +661,27 @@ describe("detaching a macOS worktree image", () => {
 				await withFakeTools(
 					root,
 					{
-						hdiutil: `echo "$*" >> "${calls}"; if [ "$1" = attach ]; then ${testCase.attach}; fi; if [ "$1" = detach ]; then ${testCase.detach}; fi; exit 0`,
+						hdiutil: `echo "$*" >> "${calls}"; if [ "$1" = attach ]; then ls -ld "$(dirname "$6")" >> "${calls}.parent"; ${testCase.attach}; fi; if [ "$1" = detach ]; then ${testCase.detach}; fi; exit 0`,
 					},
 					async () => {
-						const shown = await detachedImageShowsListing(
+						const shown = detachedImageShowsListing(
 							imagePath,
 							"apfs-sparseimage",
-							marker.worktreeListingDigest,
+							recorded,
 							marker.imageStamp,
 							undefined,
 						);
-						assert.deepEqual(shown, testCase.untouched ? imageStamp : undefined, testCase.name);
+						if (testCase.stillAttached) {
+							// Never counted as untouched, and nothing attaches or mounts the image until a person detaches it.
+							await assert.rejects(shown, /may still be attached read-only.*hdiutil detach/su, testCase.name);
+						} else {
+							assert.deepEqual(await shown, testCase.untouched ? imageStamp : undefined, testCase.name);
+						}
 					},
 				);
+				// The volume is attached at a folder inside a private folder beside the image, which other accounts can't enter.
+				assert.match(readFileSync(`${calls}.parent`, "utf8"), /^drwx------/u, testCase.name);
+				rmSync(`${calls}.parent`);
 				const lines = readFileSync(calls, "utf8").trim().split("\n");
 				const attached = lines[0]!.split(" ");
 				assert.deepEqual(attached.slice(0, 5), ["attach", "-readonly", "-nobrowse", "-noverify", "-mountpoint"]);
@@ -670,10 +689,13 @@ describe("detaching a macOS worktree image", () => {
 				assert.equal(attached[6], imagePath);
 				assert.deepEqual(
 					lines.slice(1),
-					testCase.calls.map((call) => `${call} ${folder}`),
+					[...testCase.calls.map((call) => `${call} ${folder}`), ...(testCase.afterwards ?? [])],
 					testCase.name,
 				);
-				if (testCase.detach === "exit 0") assert.equal(existsSync(folder), false, testCase.name);
+				assert.match(folder, /[\\/]\.atomic-listing-[^\\/]+[\\/]mnt$/u, testCase.name);
+				assert.equal(dirname(dirname(folder)), dirname(imagePath), testCase.name);
+				// Left for a person to detach (the sweep keeps it) only when the detach wasn't confirmed.
+				assert.equal(existsSync(folder), testCase.stillAttached === true, testCase.name);
 				assert.deepEqual(await readBackingFileStamp(imagePath), imageStamp);
 			}
 
@@ -682,13 +704,7 @@ describe("detaching a macOS worktree image", () => {
 			stopped.abort(new Error("caller stopped"));
 			await withFakeTools(root, { hdiutil: `echo "$*" >> "${calls}"; exit 0` }, async () => {
 				await assert.rejects(
-					detachedImageShowsListing(
-						imagePath,
-						"apfs-sparseimage",
-						marker.worktreeListingDigest,
-						marker.imageStamp,
-						stopped.signal,
-					),
+					detachedImageShowsListing(imagePath, "apfs-sparseimage", recorded, marker.imageStamp, stopped.signal),
 					/caller stopped/u,
 				);
 			});
@@ -703,32 +719,77 @@ describe("detaching a macOS worktree image", () => {
 				async () => {
 					setTimeout(() => midway.abort(new Error("caller stopped midway")), 300);
 					await assert.rejects(
-						detachedImageShowsListing(
-							imagePath,
-							"apfs-sparseimage",
-							marker.worktreeListingDigest,
-							marker.imageStamp,
-							midway.signal,
-						),
+						detachedImageShowsListing(imagePath, "apfs-sparseimage", recorded, marker.imageStamp, midway.signal),
 						/caller stopped midway/u,
 					);
 				},
 			);
 			const stoppedCalls = readFileSync(calls, "utf8").trim().split("\n");
 			const stoppedFolder = stoppedCalls[0]!.split(" ")[5]!;
-			assert.deepEqual(stoppedCalls.slice(1), [`detach -force ${stoppedFolder}`]);
+			assert.deepEqual(stoppedCalls.slice(1), [`detach -force ${stoppedFolder}`, "info"]);
 			assert.equal(existsSync(stoppedFolder), false);
 
 			assert.equal(
-				await detachedImageShowsListing(
-					imagePath,
-					"xfs-raw",
-					marker.worktreeListingDigest,
-					marker.imageStamp,
-					undefined,
-				),
+				await detachedImageShowsListing(imagePath, "xfs-raw", recorded, marker.imageStamp, undefined),
 				undefined,
 			);
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"a wake reads its image's files attached read-only before the mount, and stops when the detach isn't confirmed",
+		async () => {
+			const root = makeTempDir("atomic-macos-before-mount-");
+			const imagePath = join(root, "images", "worktree.sparseimage");
+			mkdirSync(join(root, "images"));
+			writeFileSync(imagePath, "image");
+			const read = (detach: string) =>
+				withFakeTools(root, { hdiutil: `if [ "$1" = detach ]; then ${detach}; fi; exit 0` }, async () => {
+					const started = await startListingBeforeMount(imagePath, "apfs-sparseimage");
+					assert.equal(started.inBackground, false);
+					await started.listing;
+				});
+			await read("exit 0");
+			assert.deepEqual(readdirSync(join(root, "images")), ["worktree.sparseimage"]);
+			await assert.rejects(read("exit 7"), /may still be attached read-only/u);
+			assert.equal(
+				readdirSync(join(root, "images")).filter((name) => name.startsWith(".atomic-listing-")).length,
+				1,
+				"the folder it may still be attached at stays",
+			);
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"a Windows attach that fails part way stops a wake while the image still shows as attached",
+		async () => {
+			const root = makeTempDir("atomic-windows-partial-attach-");
+			const imagePath = join(root, "images", "worktree.vhdx");
+			mkdirSync(join(root, "images"));
+			writeFileSync(imagePath, "image");
+			// A stand-in for PowerShell: the read-only attach fails after attaching the disk, and Get-DiskImage then
+			// answers whether the image is attached.
+			const read = (attached: "True" | "False") =>
+				withFakeTools(
+					root,
+					{
+						"powershell.exe": `case "$*" in *Mount-DiskImage*) exit 1;; *'$d.Attached'*) echo ${attached}; exit 0;; esac; exit 0`,
+					},
+					async () => {
+						const started = await startListingBeforeMount(imagePath, "vhdx-ntfs");
+						assert.equal(started.inBackground, false);
+						assert.equal(await started.listing, undefined);
+					},
+				);
+			const listingFolders = () =>
+				readdirSync(join(root, "images")).filter((name) => name.startsWith(".atomic-listing-"));
+			await assert.rejects(read("True"), /may still be attached read-only.*Dismount-DiskImage/su);
+			// The folder, with the record of the image attached there, stays while the image may still be attached.
+			const kept = listingFolders();
+			assert.equal(kept.length, 1);
+			assert.ok(existsSync(join(root, "images", kept[0]!, "image")));
+			await read("False");
+			assert.deepEqual(listingFolders(), kept, "a read that ends with the image detached leaves nothing behind");
 		},
 	);
 
