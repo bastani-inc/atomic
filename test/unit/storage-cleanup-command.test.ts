@@ -1,0 +1,710 @@
+import assert from "node:assert/strict";
+import { type ChildProcess, spawn } from "node:child_process";
+import {
+	chmodSync,
+	copyFileSync,
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeEach, describe, test, vi } from "vitest";
+import { readableBytes, runStorageCommand } from "../../packages/coding-agent/src/cli/storage-command.js";
+import type { SessionEntry } from "../../packages/coding-agent/src/core/session-manager-types.js";
+import type { SqliteDatabase } from "../../packages/coding-agent/src/core/storage/database.js";
+import {
+	openNodeSqliteDatabase,
+	takeExclusiveSqliteOpenLock,
+} from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
+import { POSTGRES_ADAPTER_PACKAGE } from "../../packages/coding-agent/src/core/storage/selection.js";
+import { completeSessionForkStream } from "../../packages/coding-agent/src/core/storage/session/branch-fork-source.js";
+import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
+import {
+	cleanUpSqliteStore,
+	reclaimFreePagesIncrementally,
+	rewriteDiskNeeds,
+	type StorageCleanupStep,
+} from "../../packages/coding-agent/src/core/storage/storage-cleanup.js";
+import {
+	CLEANUP_NOTICE_MIN_BYTES,
+	recordStorageCleanupNotice,
+	takeStorageCleanupNotices,
+} from "../../packages/coding-agent/src/core/storage/storage-cleanup-notice.js";
+import { postgresSkipReason, postgresTestPassword, withPostgresDatabase } from "../helpers/postgres-database.js";
+import { makeTempDirectory, removeTempDirectory } from "../helpers/runtime.js";
+
+const STORAGE_VARIABLES = [
+	"ATOMIC_STORAGE",
+	"ATOMIC_SESSIONS_STORAGE",
+	"ATOMIC_WORKFLOWS_JOURNAL",
+	"ATOMIC_CODING_AGENT_SESSION_DIR",
+	"ATOMIC_WORKFLOW_JOURNAL_PATH",
+];
+const MEBIBYTE = 1024 * 1024;
+
+let root: string;
+let agentDir: string;
+let project: string;
+
+beforeEach(() => {
+	for (const name of STORAGE_VARIABLES) vi.stubEnv(name, "");
+	root = makeTempDirectory("storage-cleanup-");
+	agentDir = join(root, "agent");
+	project = join(root, "project");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(project, { recursive: true });
+});
+
+afterEach(() => {
+	vi.unstubAllEnvs();
+	removeTempDirectory(root);
+});
+
+async function storage(args: string[]): Promise<{ code: number; out: string; err: string }> {
+	const out: string[] = [];
+	const err: string[] = [];
+	const code = await runStorageCommand(args, {
+		cwd: project,
+		agentDir,
+		log: (line) => out.push(line),
+		error: (line) => err.push(line),
+	});
+	return { code, out: out.join("\n"), err: err.join("\n") };
+}
+
+const cleanup = (path: string, ...flags: string[]) =>
+	storage(["cleanup", ...flags, "--storage", JSON.stringify({ path })]);
+
+const at = "2026-11-01T00:00:00.000Z";
+
+function autoVacuum(path: string): number {
+	const reader = new DatabaseSync(path, { readOnly: true });
+	try {
+		return Number(reader.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum);
+	} finally {
+		reader.close();
+	}
+}
+
+/** Writes `megabytes` of rows into `database` and deletes them again, as the cleanup of old snapshot data does. */
+async function leaveFreeSpace(database: SqliteDatabase, megabytes: number): Promise<void> {
+	await database.exec("CREATE TABLE IF NOT EXISTS filler (data BLOB NOT NULL)");
+	for (let row = 0; row < megabytes; row += 1)
+		await database.run("INSERT INTO filler VALUES (?)", new Uint8Array(MEBIBYTE));
+	await database.exec("DELETE FROM filler");
+	await database.all("PRAGMA wal_checkpoint(TRUNCATE)");
+}
+
+/**
+ * A session store holding one session and 20 MB of free pages, in SQLite's default auto-vacuum mode, as every store
+ * that existed before Atomic created new ones in incremental mode is.
+ */
+async function storeWithFreeSpace(path: string): Promise<void> {
+	const raw = new DatabaseSync(path);
+	raw.exec("PRAGMA journal_mode=WAL");
+	raw.close();
+	const database = await openNodeSqliteDatabase(path);
+	try {
+		const store = await SqlSessionStore.open(database);
+		await store.create({ id: "kept", version: 4, createdAt: at, cwd: "/repo" }, [
+			{
+				type: "message",
+				id: "m1",
+				parentId: null,
+				timestamp: at,
+				message: { role: "user", content: "still here after the cleanup", timestamp: 1 },
+			},
+		] as unknown as SessionEntry[]);
+		await store.close();
+		await leaveFreeSpace(database, 20);
+	} finally {
+		await database.close();
+	}
+	assert.equal(autoVacuum(path), 0, "the fixture is a store in the default mode");
+}
+
+async function loadsKeptSession(path: string): Promise<void> {
+	const database = await openNodeSqliteDatabase(path);
+	try {
+		const store = await SqlSessionStore.open(database);
+		assert.equal((await store.load("kept")).entries.length, 1);
+		await store.close();
+	} finally {
+		await database.close();
+	}
+}
+
+/** Another process that keeps the store open, as a running Atomic session does, until `release` is called. */
+async function holdOpenInAnotherProcess(path: string): Promise<{ pid: number; release(): Promise<void> }> {
+	const child: ChildProcess = spawn(
+		process.execPath,
+		["--import", "jiti/register", "test/fixtures/hold-session-store-open.ts", path],
+		{ stdio: ["pipe", "pipe", "inherit"] },
+	);
+	await new Promise<void>((resolve, reject) => {
+		child.once("error", reject);
+		child.once("exit", (code) => reject(new Error(`the holder exited with ${code}`)));
+		child.stdout!.on("data", (chunk: Buffer) => {
+			if (chunk.toString().includes("open")) resolve();
+		});
+	});
+	return {
+		pid: child.pid!,
+		release: async () => {
+			const exited = new Promise((resolve) => child.once("exit", resolve));
+			child.stdin!.end();
+			await exited;
+		},
+	};
+}
+
+describe("atomic storage cleanup", () => {
+	test("rewrites a store in the default mode once, returns its free space, and keeps every session", async () => {
+		const path = join(root, "sessions.sqlite");
+		await storeWithFreeSpace(path);
+		assert.ok(statSync(path).size > 20 * MEBIBYTE);
+
+		const result = await cleanup(path);
+		assert.equal(result.code, 0, result.err);
+		assert.match(
+			result.err,
+			/^This is a one-time step: .* rewrites .*sessions\.sqlite .* It may take under a minute;/,
+		);
+		assert.match(result.out, /^Rewrote .*sessions\.sqlite without its free space; later cleanups/);
+		assert.match(result.out, /This operation has freed approximately (19|2\d)(\.\d)? MB of disk space\.$/);
+		assert.ok(statSync(path).size < 2 * MEBIBYTE, `still ${statSync(path).size} bytes`);
+		assert.equal(autoVacuum(path), 2, "the rewrite leaves the store in incremental mode");
+		await loadsKeptSession(path);
+	});
+
+	test("once rewritten, returns free space while another connection keeps the store open and writing", async () => {
+		const path = join(root, "sessions.sqlite");
+		await storeWithFreeSpace(path);
+		assert.equal((await cleanup(path)).code, 0);
+		const open = await openNodeSqliteDatabase(path);
+		try {
+			await leaveFreeSpace(open, 12);
+			const before = statSync(path).size;
+			assert.ok(before > 12 * MEBIBYTE);
+
+			const result = await cleanup(path);
+			assert.equal(result.code, 0, result.err);
+			assert.doesNotMatch(result.err, /one-time/);
+			assert.match(result.out, /^Returned the free space inside .*sessions\.sqlite to the disk\./);
+			assert.match(result.out, /This operation has freed approximately 1[12](\.\d)? MB of disk space\.$/);
+			assert.ok(statSync(path).size < before - 10 * MEBIBYTE, `still ${statSync(path).size} bytes`);
+
+			await open.run("INSERT INTO filler VALUES (?)", new Uint8Array(16));
+			assert.deepEqual(await open.get("SELECT count(*) AS n FROM filler"), { n: 1 });
+		} finally {
+			await open.close();
+		}
+		await loadsKeptSession(path);
+	});
+
+	test("is refused, with nothing changed, while another process has a store in the default mode open, and says so in a dry run", async () => {
+		const path = join(root, "sessions.sqlite");
+		await storeWithFreeSpace(path);
+		const before = statSync(path).size;
+		const holder = await holdOpenInAnotherProcess(path);
+		try {
+			const planned = await cleanup(path, "--dry-run");
+			assert.equal(planned.code, 0, planned.err);
+			assert.match(planned.out, /^Would rewrite .*sessions\.sqlite once \(SQLite VACUUM\)/);
+			assert.match(
+				planned.out,
+				new RegExp(`It would be refused now: 1 other atomic process has it open \\(pid ${holder.pid}\\)`),
+			);
+			assert.match(planned.out, /This operation would free approximately (19|2\d)(\.\d)? MB of disk space\.$/);
+
+			const refused = await cleanup(path, "--json");
+			assert.equal(refused.code, 3);
+			assert.match(
+				refused.err,
+				new RegExp(
+					`sessions\\.sqlite was not cleaned up, and nothing changed: 1 other atomic process has it open \\(pid ${holder.pid}\\)\\..*quit those atomic sessions`,
+				),
+			);
+			assert.deepEqual(
+				(({ kind, processes, exitCode, dryRun }) => ({ kind, processes, exitCode, dryRun }))(
+					JSON.parse(refused.out),
+				),
+				{ kind: "in-use", processes: [holder.pid], exitCode: 3, dryRun: false },
+			);
+			assert.equal(statSync(path).size, before);
+			assert.equal(autoVacuum(path), 0);
+		} finally {
+			await holder.release();
+		}
+		assert.equal((await cleanup(path)).code, 0);
+	});
+
+	test("a dry run writes nothing, leaves no file behind, and reports in JSON what it would free", async () => {
+		const built = join(root, "built.sqlite");
+		await storeWithFreeSpace(built);
+		// A store in WAL mode with no log or index beside it, as a cleanly closed store is left: a copy of its file alone.
+		const directory = join(root, "store");
+		mkdirSync(directory);
+		const path = join(directory, "sessions.sqlite");
+		copyFileSync(built, path);
+		const files = () => readdirSync(directory).sort();
+		const listed = files();
+		assert.deepEqual(listed, ["sessions.sqlite"]);
+		const before = { size: statSync(path).size, mtime: statSync(path).mtimeMs };
+		const planned = await cleanup(path, "--dry-run", "--json");
+		assert.equal(planned.code, 0, planned.err);
+		const report = JSON.parse(planned.out) as Record<string, unknown>;
+		assert.equal(report.kind, "planned");
+		assert.equal(report.method, "rewrite");
+		assert.equal(report.dryRun, true);
+		assert.ok(Number(report.wouldFreeBytes) >= 19 * MEBIBYTE, String(report.wouldFreeBytes));
+		assert.deepEqual(report.shortfall, []);
+		assert.deepEqual({ size: statSync(path).size, mtime: statSync(path).mtimeMs }, before);
+		assert.deepEqual(files(), listed, "no -wal, -shm or lock file appears");
+		assert.equal(autoVacuum(path), 0);
+	});
+
+	test("stops, says how much is left, and exits 1 when another writer keeps the store busy", async () => {
+		const path = join(root, "sessions.sqlite");
+		await storeWithFreeSpace(path);
+		assert.equal((await cleanup(path)).code, 0);
+		const open = await openNodeSqliteDatabase(path);
+		try {
+			await leaveFreeSpace(open, 4);
+		} finally {
+			await open.close();
+		}
+		const free = Number(
+			new DatabaseSync(path, { readOnly: true }).prepare("PRAGMA freelist_count").get()?.freelist_count,
+		);
+		assert.ok(free > 900, String(free));
+		const writer = new DatabaseSync(path);
+		try {
+			writer.exec("PRAGMA busy_timeout=0; BEGIN IMMEDIATE");
+			const result = await cleanup(path, "--json");
+			assert.equal(result.code, 1);
+			assert.match(
+				result.err,
+				/Other sessions kept .*sessions\.sqlite busy, so the cleanup stopped .* 4 MB of free space is still inside it/,
+			);
+			const report = JSON.parse(result.out) as Record<string, unknown>;
+			assert.deepEqual(
+				{
+					kind: report.kind,
+					stopped: report.stopped,
+					remainingBytes: report.remainingBytes,
+					exitCode: report.exitCode,
+				},
+				{ kind: "cleaned", stopped: "busy", remainingBytes: free * 4096, exitCode: 1 },
+			);
+		} finally {
+			writer.exec("ROLLBACK");
+			writer.close();
+		}
+	}, 30_000);
+
+	test("runs the removal steps before returning space, and only plans them in a dry run", async () => {
+		const path = join(root, "sessions.sqlite");
+		await storeWithFreeSpace(path);
+		const calls: string[] = [];
+		const step: StorageCleanupStep = {
+			label: "filler rows",
+			async plan({ database }) {
+				calls.push("plan");
+				return { count: Number((await database.get<{ n: number }>("SELECT count(*) AS n FROM filler"))?.n) };
+			},
+			async run() {
+				calls.push("run");
+				return { count: 0 };
+			},
+		};
+		const planned = await cleanUpSqliteStore(path, { dryRun: true, steps: [step] });
+		assert.deepEqual(planned.steps, [{ label: "filler rows", count: 0 }]);
+		assert.deepEqual(calls, ["plan"]);
+		const cleaned = await cleanUpSqliteStore(path, { steps: [step] });
+		assert.equal(cleaned.kind, "cleaned");
+		assert.deepEqual(calls, ["plan", "run"]);
+	});
+
+	test("an open under the lock changes nothing in a file put at the locked path", async () => {
+		const path = join(root, "sessions.sqlite");
+		await storeWithFreeSpace(path);
+		const lock = await takeExclusiveSqliteOpenLock(path);
+		assert.ok(lock);
+		const other = join(root, "other.sqlite");
+		const raw = new DatabaseSync(other);
+		raw.exec("PRAGMA journal_mode=DELETE; CREATE TABLE t (x); INSERT INTO t VALUES (1)");
+		raw.close();
+		const bytes = readFileSync(other);
+		renameSync(path, join(root, "moved.sqlite"));
+		renameSync(other, path);
+		try {
+			await assert.rejects(
+				openNodeSqliteDatabase(path, { openLockHeld: lock }),
+				/no longer the file whose open lock is held/,
+			);
+		} finally {
+			await lock.release();
+		}
+		assert.deepEqual(
+			readFileSync(path),
+			bytes,
+			"the other file's bytes, its journal mode included, are as they were",
+		);
+	});
+
+	test("cleans up the file a link leads to, and an open under the lock must reach the file the lock is for", async () => {
+		const path = join(root, "sessions.sqlite");
+		const other = join(root, "other.sqlite");
+		await storeWithFreeSpace(path);
+		await storeWithFreeSpace(other);
+		const link = join(root, "linked.sqlite");
+		symlinkSync(path, link);
+		const result = await cleanup(link);
+		assert.equal(result.code, 0, result.err);
+		assert.ok(statSync(path).size < 2 * MEBIBYTE);
+
+		const lock = await takeExclusiveSqliteOpenLock(path);
+		assert.ok(lock);
+		try {
+			await assert.rejects(
+				openNodeSqliteDatabase(other, { openLockHeld: lock }),
+				/no longer the file whose open lock is held/,
+			);
+			await assert.rejects(openNodeSqliteDatabase(path, { busyTimeoutMs: 200 }), /locked/);
+		} finally {
+			await lock.release();
+		}
+	});
+
+	test("says so, and exits 1, when a reader outside Atomic keeps the old pages in the log", async () => {
+		const path = join(root, "sessions.sqlite");
+		await storeWithFreeSpace(path);
+		const reader = new DatabaseSync(path);
+		try {
+			reader.exec("BEGIN");
+			reader.prepare("SELECT count(*) AS n FROM sqlite_schema").get();
+			const held = await cleanup(path);
+			assert.equal(held.code, 1);
+			assert.match(held.err, /Another process is still reading .*sessions\.sqlite, so its write-ahead log .* keeps/);
+			reader.exec("COMMIT");
+		} finally {
+			reader.close();
+		}
+		const done = await cleanup(path);
+		assert.equal(done.code, 0, done.err);
+		assert.ok(statSync(path).size < 2 * MEBIBYTE);
+		assert.equal(existsSync(`${path}-wal`) ? statSync(`${path}-wal`).size : 0, 0);
+	});
+
+	test("keeps row orders, forks, entry links and history search as they were", async () => {
+		const path = join(root, "sessions.sqlite");
+		const message = (id: string, text: string, parentId: string | null): SessionEntry =>
+			({
+				type: "message",
+				id,
+				parentId,
+				timestamp: at,
+				message: { role: "user", content: text, timestamp: 1 },
+			}) as SessionEntry;
+		const chain = (prefix: string, count: number, first: string | null) =>
+			Array.from({ length: count }, (_, index) =>
+				message(`${prefix}${index}`, `${prefix} needle ${index}`, index === 0 ? first : `${prefix}${index - 1}`),
+			);
+		const raw = new DatabaseSync(path);
+		raw.exec("PRAGMA journal_mode=WAL");
+		raw.close();
+		const database = await openNodeSqliteDatabase(path);
+		const store = await SqlSessionStore.open(database);
+		await store.create({ id: "parent", version: 4, createdAt: at, cwd: "/repo" }, chain("p", 20, null));
+		await store.create({ id: "gone", version: 4, createdAt: at, cwd: "/repo" }, chain("g", 30, null));
+		const head = await store.readEntrySizes("parent", 1, 0);
+		await store.createFork(
+			{ id: "forked", version: 4, createdAt: at, cwd: "/repo" },
+			completeSessionForkStream("parent", head.epoch, 10),
+			{ store, sessionId: "parent", epoch: head.epoch, hashes: [], receipts: new Map() },
+		);
+		await store.append("forked", chain("f", 5, "p9"), { expectSeq: 10 });
+		await store.delete("gone");
+		const read = async (db: SqliteDatabase, opened: SqlSessionStore) => ({
+			parent: (await opened.load("parent")).entries.map((entry) => entry.id),
+			forked: (await opened.load("forked")).entries.map((entry) => entry.id),
+			rows: await db.all("SELECT rowid, session_id, seq FROM session_entries ORDER BY rowid"),
+			sources: await db.all("SELECT * FROM snapshot_index_sources ORDER BY source"),
+			links: await db.all("SELECT * FROM snapshot_session_links ORDER BY session_id, seq"),
+		});
+		const before = await read(database, store);
+		await store.close();
+		await database.close();
+		const search = async () => (await storage(["search-session", path, "forked", "needle"])).out;
+		const searchedBefore = await search();
+
+		const result = await cleanup(path);
+		assert.equal(result.code, 0, result.err);
+		assert.match(result.out, /^Rewrote /);
+		assert.doesNotMatch(result.out, /renumbered/);
+
+		assert.equal(await search(), searchedBefore);
+		const reopened = await openNodeSqliteDatabase(path);
+		const reopenedStore = await SqlSessionStore.open(reopened);
+		try {
+			const after = await read(reopened, reopenedStore);
+			assert.deepEqual(after, before);
+			assert.equal(after.forked.length, 15);
+		} finally {
+			await reopenedStore.close();
+			await reopened.close();
+		}
+	});
+
+	test("has nothing to do for a store that does not exist yet or keeps nothing", async () => {
+		const missing = await cleanup(join(root, "none.sqlite"));
+		assert.equal(missing.code, 0);
+		assert.match(missing.out, /no session store at .* yet/);
+		assert.equal(existsSync(join(root, "none.sqlite")), false);
+		const memory = await cleanup(":memory:");
+		assert.equal(memory.code, 0);
+		assert.match(memory.out, /nothing to clean up/);
+	});
+
+	test("exits 2 on invalid arguments", async () => {
+		assert.equal((await storage(["cleanup", "extra"])).code, 2);
+		assert.equal((await storage(["cleanup", "--force"])).code, 2);
+		assert.equal((await storage(["cleanup", "--storage"])).code, 2);
+	});
+});
+
+describe("SQLite stores and incremental auto-vacuum", () => {
+	test("a new store is created in incremental mode; an existing one keeps its mode when opened", async () => {
+		const created = join(root, "new.sqlite");
+		const database = await openNodeSqliteDatabase(created);
+		await (await SqlSessionStore.open(database)).close();
+		await database.close();
+		assert.equal(autoVacuum(created), 2);
+
+		const existing = join(root, "existing.sqlite");
+		await storeWithFreeSpace(existing);
+		const reopened = await openNodeSqliteDatabase(existing);
+		await reopened.close();
+		assert.equal(autoVacuum(existing), 0);
+	});
+
+	test("online steps return at most the pages asked for, and nothing in the default mode", async () => {
+		const path = join(root, "new.sqlite");
+		const database = await openNodeSqliteDatabase(path);
+		try {
+			await leaveFreeSpace(database, 4);
+			const free = Number(
+				(await database.get<{ n: number }>("SELECT freelist_count AS n FROM pragma_freelist_count"))?.n,
+			);
+			assert.ok(free > 1000, String(free));
+			const progress: number[] = [];
+			const some = await reclaimFreePagesIncrementally(database, {
+				maxPages: 300,
+				stepPages: 100,
+				onProgress: ({ freedPages }) => progress.push(freedPages),
+			});
+			assert.equal(some.freedPages, 300);
+			assert.equal(progress.at(-1), 300);
+			for (const [index, freed] of progress.entries()) {
+				const step = freed - (index === 0 ? 0 : progress[index - 1]!);
+				assert.ok(step > 0 && step <= 100, `step ${index} returned ${step} pages`);
+			}
+			const rest = await reclaimFreePagesIncrementally(database);
+			assert.equal(rest.freedPages, free - 300);
+			assert.deepEqual(await database.get("SELECT freelist_count AS n FROM pragma_freelist_count"), { n: 0 });
+		} finally {
+			await database.close();
+		}
+		const old = join(root, "old.sqlite");
+		await storeWithFreeSpace(old);
+		const opened = await openNodeSqliteDatabase(old);
+		try {
+			assert.deepEqual(await reclaimFreePagesIncrementally(opened), { freedPages: 0, pageSize: 4096 });
+		} finally {
+			await opened.close();
+		}
+	});
+
+	test("a rewrite asks for room for two copies of the data and a margin, on one file system or split over two", () => {
+		const gib = 1024 ** 3;
+		const store = { directory: "/store", device: 1, freeBytes: 10 * gib };
+		assert.deepEqual(rewriteDiskNeeds(gib, store, { directory: "/tmp", device: 1, freeBytes: 10 * gib }), [
+			{ role: "both", directory: "/store", needBytes: 2 * 1248224871, freeBytes: 10 * gib },
+		]);
+		assert.deepEqual(rewriteDiskNeeds(gib, store, { directory: "/tmp", device: 2, freeBytes: gib }), [
+			{ role: "store", directory: "/store", needBytes: 1248224871, freeBytes: 10 * gib },
+			{ role: "temporary", directory: "/tmp", needBytes: 1248224871, freeBytes: gib },
+		]);
+		// Whatever the sizes, each place is asked for at least the data it receives: the copy SQLite builds in the
+		// temporary directory, and the same amount in the write-ahead log beside the store.
+		for (const live of [0, 1, 4095, 4096, MEBIBYTE, 3 * gib, 90 * gib])
+			for (const sameDevice of [true, false]) {
+				const needs = rewriteDiskNeeds(live, store, {
+					directory: "/tmp",
+					device: sameDevice ? 1 : 2,
+					freeBytes: 0,
+				});
+				const total = needs.reduce((sum, need) => sum + need.needBytes, 0);
+				assert.ok(total >= 2 * live + 2 * 64 * MEBIBYTE);
+				for (const need of needs) assert.ok(need.needBytes >= (sameDevice ? 2 : 1) * live);
+			}
+	});
+
+	test("sizes read as Homebrew's cleanup prints them", () => {
+		assert.deepEqual([0, 1023, 1024, 1536, 20 * MEBIBYTE, 1.5 * 1024 ** 3, 90 * 1024 ** 3].map(readableBytes), [
+			"0 B",
+			"1023 B",
+			"1 KB",
+			"1.5 KB",
+			"20 MB",
+			"1.5 GB",
+			"90 GB",
+		]);
+	});
+});
+
+describe("the notice about space the cleanup of old snapshot data freed", () => {
+	test("is shown once per store, only for a sizeable amount, and names the dry run for that store", async () => {
+		const location = join(root, "sessions.sqlite");
+		assert.equal(await recordStorageCleanupNotice(agentDir, location, MEBIBYTE), false);
+		assert.deepEqual(takeStorageCleanupNotices(agentDir), []);
+
+		assert.equal(await recordStorageCleanupNotice(agentDir, location, 470 * MEBIBYTE), true);
+		const shown = takeStorageCleanupNotices(agentDir);
+		assert.equal(shown.length, 1);
+		assert.match(shown[0]!, /about 470 MB of free space inside .*sessions\.sqlite/);
+		assert.ok(
+			shown[0]!.includes(`storage cleanup --dry-run --storage '${JSON.stringify({ path: location })}'`),
+			`the notice names the exact command for that store: ${shown[0]}`,
+		);
+		assert.deepEqual(takeStorageCleanupNotices(agentDir), [], "a second start shows nothing");
+
+		assert.equal(await recordStorageCleanupNotice(agentDir, location, 600 * MEBIBYTE), false, "never again");
+		assert.deepEqual(takeStorageCleanupNotices(agentDir), []);
+		assert.ok(CLEANUP_NOTICE_MIN_BYTES > MEBIBYTE);
+	});
+
+	test("a notice whose claim fails stays for a later start", async () => {
+		const location = join(root, "sessions.sqlite");
+		assert.equal(await recordStorageCleanupNotice(agentDir, location, 100 * MEBIBYTE), true);
+		const directory = join(agentDir, "storage-notices");
+		chmodSync(directory, 0o500);
+		try {
+			assert.deepEqual(takeStorageCleanupNotices(agentDir), []);
+		} finally {
+			chmodSync(directory, 0o700);
+		}
+		assert.ok(readdirSync(directory).some((name) => name.endsWith(".cleanup.json")));
+		assert.equal(takeStorageCleanupNotices(agentDir).length, 1);
+	});
+
+	test("never keeps Atomic from starting, whatever the notices directory holds", () => {
+		const directory = join(agentDir, "storage-notices");
+		mkdirSync(join(directory, "a-directory.cleanup.json"), { recursive: true });
+		writeFileSync(join(directory, "malformed.cleanup.json"), "{not json");
+		writeFileSync(join(directory, "unreadable.cleanup.json"), JSON.stringify({ location: "/x", bytes: 1 }));
+		chmodSync(join(directory, "unreadable.cleanup.json"), 0o000);
+		try {
+			assert.doesNotThrow(() => takeStorageCleanupNotices(agentDir));
+			assert.deepEqual(takeStorageCleanupNotices(agentDir), []);
+		} finally {
+			chmodSync(join(directory, "unreadable.cleanup.json"), 0o600);
+		}
+	});
+
+	test("the cleanup of a SQLite store reports the space it left free, and where", async () => {
+		const path = join(root, "sessions.sqlite");
+		const database = await openNodeSqliteDatabase(path);
+		try {
+			const store = await SqlSessionStore.open(database);
+			await database.exec(
+				"CREATE TABLE snapshot_blobs (hash TEXT PRIMARY KEY, bytes INTEGER NOT NULL, data BLOB NOT NULL, created_at INTEGER NOT NULL) STRICT",
+			);
+			const old = Math.floor(Date.now() / 1000) - 7200;
+			for (let blob = 0; blob < 8; blob += 1)
+				await database.run(
+					"INSERT INTO snapshot_blobs VALUES (?, ?, ?, ?)",
+					blob.toString(16).padStart(64, "0"),
+					MEBIBYTE,
+					new Uint8Array(MEBIBYTE),
+					old,
+				);
+			const result = await store.sweepLegacyBackground!({});
+			assert.equal(result.deletedBlobs, 8);
+			assert.equal(result.done, true);
+			assert.equal(result.storeLocation, path);
+			assert.ok((result.reclaimableBytes ?? 0) >= 8 * MEBIBYTE, String(result.reclaimableBytes));
+			await store.close();
+		} finally {
+			await database.close();
+		}
+	});
+});
+
+describe.skipIf(postgresSkipReason !== undefined)("atomic storage cleanup on PostgreSQL", () => {
+	test("vacuums Atomic's tables with plain VACUUM, and a dry run runs nothing", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const database = await scope.open();
+			const store = await SqlSessionStore.open(database);
+			for (const id of ["kept", "gone"])
+				await store.create({ id, version: 4, createdAt: at, cwd: "/repo" }, [
+					{
+						type: "message",
+						id: `${id}-1`,
+						parentId: null,
+						timestamp: at,
+						message: { role: "user", content: "x".repeat(64 * 1024), timestamp: 1 },
+					},
+				] as unknown as SessionEntry[]);
+			await store.delete("gone");
+			await store.close();
+			const secrets: Record<string, { file: string }> = {};
+			if (postgresTestPassword !== undefined) {
+				const file = join(root, "password");
+				writeFileSync(file, postgresTestPassword, { mode: 0o600 });
+				secrets.password = { file };
+			}
+			// The adapter loads from the package this checkout builds, as `atomic install` would provide it.
+			const adapter = fileURLToPath(new URL("../../packages/storage-postgres", import.meta.url));
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: [adapter] }));
+			const named = JSON.stringify({ adapter: POSTGRES_ADAPTER_PACKAGE, options: { url: scope.url }, secrets });
+			const statistics = await scope.open();
+			const vacuums = async () =>
+				Number(
+					(
+						await statistics.get<{ n: number }>(
+							`SELECT coalesce(sum(vacuum_count), 0)::bigint AS n FROM pg_stat_all_tables WHERE relname = 'session_entries'`,
+						)
+					)?.n,
+				);
+			const before = await vacuums();
+
+			const planned = await storage(["cleanup", "--dry-run", "--json", "--storage", named]);
+			assert.equal(planned.code, 0, planned.err);
+			const plan = JSON.parse(planned.out) as { kind: string; method: string; tables: { name: string }[] };
+			assert.equal(plan.kind, "planned");
+			assert.equal(plan.method, "vacuum");
+			assert.ok(plan.tables.some((table) => table.name === "session_entries"));
+			await new Promise((resolve) => setTimeout(resolve, 1500));
+			assert.equal(await vacuums(), before, "a dry run vacuums nothing");
+
+			const cleaned = await storage(["cleanup", "--storage", named]);
+			assert.equal(cleaned.code, 0, cleaned.err);
+			assert.match(cleaned.out, /^Ran VACUUM \(ANALYZE\) on \d+ atomic tables in .* never runs VACUUM FULL/);
+			assert.match(cleaned.out, /This operation has freed approximately .* of disk space\.$/);
+			await vi.waitFor(async () => assert.ok((await vacuums()) > before), { timeout: 10_000, interval: 200 });
+			const reopened = await scope.open();
+			const kept = await SqlSessionStore.open(reopened);
+			assert.equal((await kept.load("kept")).entries.length, 1);
+			await kept.close();
+		});
+	});
+});

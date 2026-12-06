@@ -82,6 +82,7 @@ import {
 	selectProcessStorage,
 	setCliStorageSelection,
 } from "./core/storage/process-selection.js";
+import { takeStorageCleanupNotices } from "./core/storage/storage-cleanup-notice.js";
 import { endTimingSpan, printTimings, resetTimings, startTimingSpan, time } from "./core/timings.ts";
 import { hasProjectTrustInputs, hasProjectTrustInputsAsync, ProjectTrustStore } from "./core/trust-manager.ts";
 import { isUnknownModel } from "./core/unknown-model.ts";
@@ -1646,11 +1647,13 @@ export async function main(argv: string[], options?: MainOptions) {
 	const storageWarning = await sharedStorageWarning;
 	const storageAdoptionNotice =
 		engineEnv.child === "1" ? undefined : takeStorageAdoptionNotice(agentDir, startupSettingsManager.getSettings());
+	const storageCleanupNotices = engineEnv.child === "1" ? [] : takeStorageCleanupNotices(agentDir);
 	const startupDiagnostics = deduplicateDiagnostics([
 		...startupSettingsDiagnostics,
 		...startupResumeDiagnostics(appMode, worktreeRestoreDiagnostics, engineEnv.child === "1"),
 		...runtime.diagnostics,
 		...(storageAdoptionNotice === undefined ? [] : [{ type: "info" as const, message: storageAdoptionNotice }]),
+		...storageCleanupNotices.map((message) => ({ type: "info" as const, message })),
 		...(storageWarning === undefined ? [] : [{ type: "warning" as const, message: storageWarning }]),
 	]);
 	const hasRuntimeErrors = runtime.diagnostics.some((diagnostic) => diagnostic.type === "error");

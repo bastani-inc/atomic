@@ -214,6 +214,8 @@ WHERE relname IN ('session_sessions', 'intercom_leases', 'snapshot_session_links
 
 Append-only tables like `session_entries` keep PostgreSQL's default autovacuum settings.
 
+To vacuum Atomic's tables right away, for example after you delete many sessions, run `atomic storage cleanup`. It runs a plain `VACUUM (ANALYZE)` on them and never `VACUUM FULL`; see [Return free space to the disk](/storage#return-free-space-to-the-disk).
+
 ### Updates that stay on their page
 
 When an updated row version fits on the same 8 KB page and modifies no indexed column, PostgreSQL performs a **HOT (Heap-Only Tuple)** update—skipping index writes and reducing bloat.

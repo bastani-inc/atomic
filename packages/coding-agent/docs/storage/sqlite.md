@@ -35,7 +35,7 @@ To store a single project's sessions in its own SQLite file, add this to the pro
 
 ### Sidecar files and runtime behavior
 
-Atomic automatically enables SQLite WAL mode, full disk syncs on commit (`synchronous=FULL`), and foreign keys. Alongside `<file>.sqlite`, Atomic and SQLite create several coordination files in the same directory:
+Atomic automatically enables SQLite WAL mode, full disk syncs on commit (`synchronous=FULL`), and foreign keys. It creates new database files in SQLite's incremental auto-vacuum mode, so `atomic storage cleanup` can return their free space to the disk while sessions keep them open; see [Return free space to the disk](/storage#return-free-space-to-the-disk). Alongside `<file>.sqlite`, Atomic and SQLite create several coordination files in the same directory:
 
 | Sidecar | Purpose |
 | --- | --- |
