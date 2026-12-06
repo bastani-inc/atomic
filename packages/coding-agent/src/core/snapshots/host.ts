@@ -1,0 +1,504 @@
+/**
+ * Base operations for a host whose privileged mount helper keeps worktree images (`snapshots.mountHelper`):
+ * - `checkpointSnapshotBase`: the helper clones a builder's created image and keeps the clone under a handle;
+ * - `publishSnapshotBaseFromHandle`: the helper hands that clone over again as a read-only descriptor, and Atomic
+ *   publishes it as a prepared base read only through the descriptor;
+ * - `releaseSnapshotBaseCheckpoint`: the helper deletes the clone;
+ * - `fetchSnapshotBase`: downloads a prepared base only when it is exactly the base the host expects, and writes the
+ *   verified image read-only where the host's helper adopts it.
+ */
+
+import { constants as fsConstants } from "node:fs";
+import { copyFile, type FileHandle, link, lstat, mkdir, mkdtemp, open, realpath, rm, statfs } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
+import {
+	openSnapshotObjectStore,
+	type ResolvedSnapshotStorageConfig,
+	type SnapshotObjectStore,
+	snapshotStorageError,
+	toOpenSnapshotBaseStoreOptions,
+	toOpenSnapshotObjectStoreOptions,
+} from "../snapshot-storage/index.js";
+import {
+	ensureLocalBaseImage,
+	loadBaseRefFromStore,
+	type PublishedSnapshotBase,
+	publishSnapshotBaseFromDescriptor,
+} from "./base-image.js";
+import { resolveEffectiveSnapshotConfig } from "./capture.js";
+import { sha256FdStreaming } from "./compression.js";
+import { assertExpectedSnapshotBase } from "./host-guards.js";
+import {
+	checkpointMountHelperImage,
+	closeMountHelperDescriptor,
+	detachMountHelperImage,
+	type MountHelperCheckpoint,
+	mountHelperFoldersOf,
+	openMountHelperCheckpoint,
+	platformImageFormat,
+	releaseMountHelperCheckpoint,
+} from "./image-platform.js";
+import { shellWord } from "./private-state.js";
+import {
+	type BlockdiffImageBaseRef,
+	type ExpectedSnapshotBase,
+	SnapshotError,
+	type SnapshotSdkOptions,
+	toSnapshotError,
+} from "./types.js";
+
+/** Options every host base operation takes: the snapshot settings layers it resolves its configuration from. */
+export interface SnapshotHostOptions {
+	readonly snapshots?: SnapshotSdkOptions;
+	readonly agentDir?: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly signal?: AbortSignal;
+}
+
+/** As `SnapshotHostOptions`, with the command-line flags `atomic snapshots` passes as their own settings layer. */
+export interface InternalSnapshotHostOptions extends SnapshotHostOptions {
+	/** Settings from command-line flags, read even when `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` leaves out the SDK layer. */
+	readonly cli?: SnapshotSdkOptions;
+}
+
+async function hostConfig(options: InternalSnapshotHostOptions): Promise<ResolvedSnapshotStorageConfig> {
+	return resolveEffectiveSnapshotConfig({
+		cwd: process.cwd(),
+		agentDir: options.agentDir,
+		env: options.env,
+		cli: options.cli,
+		sdk: options.snapshots,
+		requireStorageWhenEnabled: false,
+	});
+}
+
+function requireMountHelper(config: ResolvedSnapshotStorageConfig): string {
+	if (!config.mountHelper) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message:
+				"This needs the host's mount helper. Pass --mount-helper <socket> or set snapshots.mountHelper (ATOMIC_SNAPSHOTS_MOUNT_HELPER).",
+			retryable: false,
+		});
+	}
+	return config.mountHelper;
+}
+
+/** Opens the store prepared bases live in: `snapshots.baseStorage` when set, else `snapshots.storage`. */
+async function openBaseStore(
+	config: ResolvedSnapshotStorageConfig,
+	env: NodeJS.ProcessEnv | undefined,
+): Promise<SnapshotObjectStore> {
+	const baseStoreOpts = toOpenSnapshotBaseStoreOptions(config, env);
+	if (!baseStoreOpts && !config.storage) throw toSnapshotError(snapshotStorageError(config));
+	return openSnapshotObjectStore(baseStoreOpts ?? toOpenSnapshotObjectStoreOptions(config, env));
+}
+
+/** What the helper said about a clone it keeps; the descriptor it came with is already closed. */
+export type SnapshotBaseCheckpoint = Omit<MountHelperCheckpoint, "fd" | "clonePath">;
+
+/**
+ * Asks the mount helper to clone the builder's created image `imagePath` (`<mountHelperImageDir>/<imageId>.img`) and
+ * keep the clone. Closes the descriptor that comes with the answer at once and returns the helper's handle and
+ * attestation; the clone stays with the helper until `releaseSnapshotBaseCheckpoint`.
+ *
+ * @example
+ * ```ts
+ * const snapshots = { mountHelper: "/run/pool/helper.sock", mountHelperImageDir: "/srv/pool/images" };
+ * const { handle, attestation } = await checkpointSnapshotBase({ imagePath: "/srv/pool/images/base-1.img", snapshots });
+ * ```
+ */
+export async function checkpointSnapshotBase(
+	options: InternalSnapshotHostOptions & { readonly imagePath: string },
+): Promise<SnapshotBaseCheckpoint> {
+	const config = await hostConfig(options);
+	const socketPath = requireMountHelper(config);
+	const ckpt = await checkpointMountHelperImage(
+		socketPath,
+		mountHelperFoldersOf(config),
+		options.imagePath,
+		options.signal,
+	);
+	closeMountHelperDescriptor(ckpt.fd);
+	return {
+		...(ckpt.handle !== undefined ? { handle: ckpt.handle } : {}),
+		...(ckpt.attestation !== undefined ? { attestation: ckpt.attestation } : {}),
+		...(ckpt.position !== undefined ? { position: ckpt.position } : {}),
+	};
+}
+
+/**
+ * Publishes, as a prepared base, the clone the mount helper keeps under `handle`. The helper sends the clone's
+ * read-only descriptor again (`open`); Atomic reads the image only through it, closes it, and leaves the clone with
+ * the helper (release it with `releaseSnapshotBaseCheckpoint`). Returns the content-derived base ID and its integrity
+ * evidence once the compact object and `bases/<baseId>.json` are stored.
+ *
+ * @example
+ * ```ts
+ * const { base, reused } = await publishSnapshotBaseFromHandle({
+ *   handle,
+ *   repoUrl: "https://github.com/OWNER/REPO.git",
+ *   snapshots: { mountHelper: "/run/pool/helper.sock", storage: "az://ACCOUNT/bases", credentialFile: "/run/sas.json" },
+ * });
+ * console.log(base.baseId, base.rawSha256, base.compactSha256, reused);
+ * ```
+ */
+export async function publishSnapshotBaseFromHandle(
+	options: InternalSnapshotHostOptions & {
+		readonly handle: unknown;
+		readonly envHash?: string;
+		readonly repoUrl?: string;
+		readonly head?: string;
+		readonly blueprintHash?: string;
+		/** Folder for scratch files while the compact object is built (default: the base cache folder). */
+		readonly tempDir?: string;
+	},
+): Promise<PublishedSnapshotBase> {
+	const config = await hostConfig(options);
+	const socketPath = requireMountHelper(config);
+	const store = await openBaseStore(config, options.env);
+	try {
+		await store.head("bases/.atomic-preflight", { signal: options.signal });
+		const opened = await openMountHelperCheckpoint(socketPath, options.handle, options.signal).catch(
+			(error: unknown) => {
+				if (!(error instanceof SnapshotError) || error.code !== "not-mounted") throw error;
+				throw new SnapshotError({
+					code: "not-mounted",
+					message:
+						`The mount helper no longer keeps a copy under handle ${JSON.stringify(options.handle)}: it was released, or the helper let it go. ` +
+						"Keep a new copy with `atomic snapshots host checkpoint --image IMAGE_PATH`, then publish the handle it prints. " +
+						`The helper said: ${error.message}`,
+					retryable: false,
+					cause: error,
+				});
+			},
+		);
+		try {
+			if (opened.fd === undefined) {
+				throw new SnapshotError({
+					code: "io",
+					message: `Mount helper "${socketPath}" answered open without a file descriptor, so the base can't be read without reopening a path.`,
+					retryable: false,
+				});
+			}
+			return await publishSnapshotBaseFromDescriptor(store, {
+				fd: opened.fd,
+				tempDir: options.tempDir ?? join(config.baseCacheDir, ".tmp"),
+				compression: config.compression,
+				format: platformImageFormat(),
+				...(options.envHash !== undefined ? { envHash: options.envHash } : {}),
+				...(options.repoUrl !== undefined ? { repoUrl: options.repoUrl } : {}),
+				...(options.head !== undefined ? { head: options.head } : {}),
+				...(options.blueprintHash !== undefined ? { blueprintHash: options.blueprintHash } : {}),
+				...(options.signal !== undefined ? { signal: options.signal } : {}),
+			});
+		} finally {
+			closeMountHelperDescriptor(opened.fd);
+		}
+	} finally {
+		await store.close();
+	}
+}
+
+/**
+ * Asks the mount helper to delete the clone it keeps under `handle`. A handle it no longer knows counts as released.
+ *
+ * @example
+ * ```ts
+ * const { alreadyReleased } = await releaseSnapshotBaseCheckpoint({ handle, snapshots: { mountHelper: "/run/pool/helper.sock" } });
+ * ```
+ */
+export async function releaseSnapshotBaseCheckpoint(
+	options: InternalSnapshotHostOptions & { readonly handle: unknown },
+): Promise<{ readonly released: true; readonly alreadyReleased: boolean }> {
+	const config = await hostConfig(options);
+	const socketPath = requireMountHelper(config);
+	const { alreadyReleased } = await releaseMountHelperCheckpoint(socketPath, options.handle, options.signal);
+	return { released: true, alreadyReleased };
+}
+
+/**
+ * Asks the mount helper to detach the image `imagePath` (`<mountHelperImageDir>/<imageId>.img`), for example to clean
+ * up after a host run that was killed. `alreadyDetached` is true when the helper had nothing attached for it, so
+ * running it again is safe.
+ */
+export async function detachSnapshotImage(
+	options: InternalSnapshotHostOptions & { readonly imagePath: string },
+): Promise<{ readonly detached: true; readonly alreadyDetached: boolean }> {
+	const config = await hostConfig(options);
+	const socketPath = requireMountHelper(config);
+	const { alreadyDetached } = await detachMountHelperImage(
+		socketPath,
+		mountHelperFoldersOf(config),
+		options.imagePath,
+		options.signal,
+	);
+	return { detached: true, alreadyDetached };
+}
+
+/**
+ * Downloads the prepared base `expected.baseId` from base storage only when `bases/<baseId>.json` names exactly the
+ * expected evidence, verifies the compact object and then the whole image against `rawSha256`, and writes the image
+ * read-only (`0444`) at `output`, never over an existing file. Linux only: `output`'s folder and every folder above it
+ * must be ones only this user or root can change, on ext4, XFS, btrfs or tmpfs (else `invalid-setting`).
+ *
+ * @example
+ * ```ts
+ * const fetched = await fetchSnapshotBase({
+ *   expected: { baseId: "base-0123456789abcdef0123456789abcdef", rawSha256: RAW_SHA256, compactSha256: COMPACT_SHA256 },
+ *   output: "/srv/pool/images/base-1.img",
+ *   snapshots: { storage: "az://ACCOUNT/bases", credentialFile: "/run/sas.json" },
+ * });
+ * console.log(fetched.path, fetched.alreadyPresent);
+ * ```
+ */
+export async function fetchSnapshotBase(
+	options: InternalSnapshotHostOptions & { readonly expected: ExpectedSnapshotBase; readonly output: string },
+): Promise<{
+	readonly base: BlockdiffImageBaseRef;
+	readonly path: string;
+	readonly cacheHit: boolean;
+	/** True when `output` already held exactly this base, read-only, and was left untouched. */
+	readonly alreadyPresent: boolean;
+}> {
+	const config = await hostConfig(options);
+	const output = resolve(options.output);
+	const store = await openBaseStore(config, options.env);
+	try {
+		const base = await loadBaseRefFromStore(store, options.expected.baseId, options.signal);
+		assertExpectedSnapshotBase(base, options.expected, `bases/${options.expected.baseId}.json`);
+		const localFormat = platformImageFormat();
+		if (base.os !== process.platform || base.imageFormat !== localFormat) {
+			throw new SnapshotError({
+				code: "os-mismatch",
+				message: `Prepared base "${base.baseId}" is for ${base.os} (${base.imageFormat}) and cannot be used on ${process.platform} (${localFormat}).`,
+				retryable: false,
+			});
+		}
+		const placed = await ownerOnlyOutputPath(output);
+		if (await holdsExactReadOnlyBase(placed, base, options.signal)) {
+			return { base, path: placed, cacheHit: true, alreadyPresent: true };
+		}
+		const ensured = await ensureLocalBaseImage(store, base, {
+			baseCacheDir: config.baseCacheDir,
+			verifyBase: true,
+			...(options.signal !== undefined ? { signal: options.signal } : {}),
+		});
+		await writeVerifiedReadOnlyCopy(ensured.filePath, placed, base, options.signal);
+		return { base, path: placed, cacheHit: ensured.cacheHit, alreadyPresent: false };
+	} finally {
+		await store.close();
+	}
+}
+
+function notThisBase(output: string, base: Pick<BlockdiffImageBaseRef, "baseId">): SnapshotError {
+	return new SnapshotError({
+		code: "path-collision",
+		message: `"${output}" already exists and is not a read-only copy of base "${base.baseId}"; Atomic never overwrites it.`,
+		retryable: false,
+	});
+}
+
+function unsafeFetchFolder(
+	folder: string,
+	reason: string,
+	fix = "Use a folder that only you (or root) can change",
+): SnapshotError {
+	return new SnapshotError({
+		code: "invalid-setting",
+		message: `${reason}, so Atomic can't place a fetched base in "${folder}" and vouch for it. ${fix}.`,
+		retryable: false,
+	});
+}
+
+/**
+ * Linux file systems, by `statfs` type, on which a folder's mode shows every right to change it. A network file system
+ * such as NFSv4 or SMB can grant rights its ACLs hold and the mode doesn't show, and overlayfs can serve a folder from a
+ * lower file system this check doesn't see, so a folder elsewhere can't be vouched for.
+ */
+const MODE_ONLY_FILE_SYSTEMS: ReadonlyMap<number, string> = new Map([
+	[0xef53, "ext2, ext3 or ext4"],
+	[0x58465342, "XFS"],
+	[0x9123683e, "btrfs"],
+	[0x01021994, "tmpfs"],
+]);
+
+/**
+ * Refuses a folder whose entries a principal other than this user or root could rename, naming the fix: a folder of
+ * another user, or one its group or others can write without the sticky bit (anyone in its group may be another user;
+ * the sticky bit stops renames of entries others don't own).
+ */
+function assertOnlyOwnerRenamesIn(
+	folder: string,
+	st: { readonly uid: number; readonly mode: number; isDirectory(): boolean },
+	uid: number,
+	placedIn: string,
+): void {
+	if (!st.isDirectory()) throw unsafeFetchFolder(placedIn, `"${folder}" is not a folder`);
+	if (st.uid !== uid && st.uid !== 0) {
+		throw unsafeFetchFolder(placedIn, `"${folder}" belongs to another user, who can rename files in it`);
+	}
+	if ((st.mode & 0o022) !== 0 && (st.mode & 0o1000) === 0) {
+		throw unsafeFetchFolder(
+			placedIn,
+			`Other users can rename files in "${folder}" (its group or others can write to it)`,
+			`Run \`chmod go-w -- ${shellWord(folder)}\` or use a folder that only you (or root) can change`,
+		);
+	}
+}
+
+/**
+ * The path a fetched base is placed at: `output`'s name in its folder as that folder really is, with links resolved,
+ * once that folder and each folder above it are known to let no one but this user or root rename entries in them.
+ * Missing folders are made one at a time, each inside a folder that passed that check, and are checked in turn. Every
+ * later step uses the path returned here, so no link along the given spelling can redirect it. Other systems refuse:
+ * their ACLs can grant renames that a folder's mode doesn't show.
+ */
+async function ownerOnlyOutputPath(output: string): Promise<string> {
+	const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+	// On Linux a folder's mode shows every grant (a POSIX ACL's mask shows in the group bits). macOS ACLs and Windows
+	// ACLs can grant renames the mode doesn't show, so there Atomic can't vouch for the folder.
+	if (process.platform !== "linux" || uid === undefined) {
+		throw unsafeFetchFolder(
+			dirname(output),
+			"Atomic checks who may change a folder only on Linux, where its mode shows every grant",
+		);
+	}
+	const missing: string[] = [];
+	let existing = dirname(output);
+	let real: string | undefined;
+	while (real === undefined) {
+		try {
+			real = await realpath(existing);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT" || dirname(existing) === existing) throw error;
+			missing.unshift(basename(existing));
+			existing = dirname(existing);
+		}
+	}
+	for (let current = real; ; current = dirname(current)) {
+		assertOnlyOwnerRenamesIn(current, await lstat(current), uid, real);
+		const fileSystem = (await statfs(current)).type;
+		if (!MODE_ONLY_FILE_SYSTEMS.has(fileSystem)) {
+			throw unsafeFetchFolder(
+				real,
+				`"${current}" is on a file system (type 0x${fileSystem.toString(16)}) whose permissions its mode may not show; ` +
+					`Atomic places a fetched base only on ${[...MODE_ONLY_FILE_SYSTEMS.values()].join(", ")}`,
+			);
+		}
+		if (dirname(current) === current) break;
+	}
+	let folder = real;
+	for (const name of missing) {
+		folder = join(folder, name);
+		await mkdir(folder, { mode: 0o755 }).catch((error: NodeJS.ErrnoException) => {
+			if (error.code !== "EEXIST") throw error;
+		});
+		assertOnlyOwnerRenamesIn(folder, await lstat(folder), uid, folder);
+	}
+	return join(folder, basename(output));
+}
+
+/** Refuses unless `path` still names the file Atomic checked: the same device and inode, not a link to it. */
+async function assertStillNames(
+	path: string,
+	checked: { readonly dev: number; readonly ino: number },
+	base: Pick<BlockdiffImageBaseRef, "baseId">,
+): Promise<void> {
+	const named = await lstat(path).catch(() => undefined);
+	if (named === undefined || named.dev !== checked.dev || named.ino !== checked.ino) {
+		throw new SnapshotError({
+			code: "path-collision",
+			message: `"${path}" was replaced while base "${base.baseId}" was checked or written there, so Atomic doesn't vouch for it.`,
+			retryable: false,
+		});
+	}
+}
+
+/**
+ * Whether `output` already is this base: a regular file of this user or root that nobody can write, of the base's size
+ * and SHA-256, checked
+ * through one descriptor opened without following a link, and still the file `output` names afterwards. Anything
+ * else at that path is refused, never replaced.
+ */
+async function holdsExactReadOnlyBase(
+	output: string,
+	base: Pick<BlockdiffImageBaseRef, "baseId" | "rawSha256" | "imageBytes">,
+	signal: AbortSignal | undefined,
+): Promise<boolean> {
+	let handle: FileHandle | undefined;
+	try {
+		handle = await open(output, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT") return false;
+		if (code === "ELOOP") throw notThisBase(output, base);
+		throw error;
+	}
+	try {
+		const st = await handle.stat();
+		const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+		const exact =
+			st.isFile() &&
+			// Its owner could make it writable again, so only this user's or root's copy counts.
+			(st.uid === uid || st.uid === 0) &&
+			(st.mode & 0o222) === 0 &&
+			st.size === base.imageBytes &&
+			(await sha256FdStreaming(handle.fd, signal)).sha256 === base.rawSha256;
+		if (!exact) throw notThisBase(output, base);
+		await assertStillNames(output, st, base);
+		return true;
+	} finally {
+		await handle.close();
+	}
+}
+
+/**
+ * Copies `source` into a private folder beside `output` (in a folder only this user or root can change, see
+ * `ownerOnlyOutputPath`), checks the copy's size and SHA-256 and makes it read-only through one descriptor, and
+ * links that file into place without replacing anything. `output` then either does not exist or names exactly the
+ * verified file.
+ */
+async function writeVerifiedReadOnlyCopy(
+	source: string,
+	output: string,
+	base: Pick<BlockdiffImageBaseRef, "baseId" | "rawSha256" | "imageBytes">,
+	signal: AbortSignal | undefined,
+): Promise<void> {
+	const staging = await mkdtemp(join(dirname(output), `.atomic-base-fetch-${process.pid}-`));
+	const staged = join(staging, "base.img");
+	try {
+		await copyFile(source, staged, fsConstants.COPYFILE_FICLONE | fsConstants.COPYFILE_EXCL);
+		const handle = await open(staged, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+		try {
+			const st = await handle.stat();
+			const copied = await sha256FdStreaming(handle.fd, signal);
+			if (!st.isFile() || copied.size !== base.imageBytes || copied.sha256 !== base.rawSha256) {
+				throw new SnapshotError({
+					code: "corrupt",
+					message: `The copy of base "${base.baseId}" does not match its recorded SHA-256, so it was not written.`,
+					retryable: true,
+				});
+			}
+			await handle.chmod(0o444);
+			try {
+				await link(staged, output);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+					throw new SnapshotError({
+						code: "path-collision",
+						message: `"${output}" already exists; Atomic writes a fetched base only where no file is.`,
+						retryable: false,
+						cause: error,
+					});
+				}
+				throw error;
+			}
+			await assertStillNames(output, st, base);
+		} finally {
+			await handle.close();
+		}
+	} finally {
+		await rm(staging, { recursive: true, force: true }).catch(() => {});
+	}
+}

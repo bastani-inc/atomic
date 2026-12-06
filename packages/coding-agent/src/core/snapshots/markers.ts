@@ -89,6 +89,12 @@ export interface WorktreeChainMarker {
 	 * worktree-changes.ts). Absent when Atomic could not be sure of that.
 	 */
 	readonly worktreeListingDigest?: string;
+	/**
+	 * The generation the image file itself holds: set when Atomic wrote it (init and restore) or diffed it in place (a
+	 * save without a mount helper). A save through a mount helper reads the helper's copy, which may live elsewhere,
+	 * so it keeps the earlier value. Absent when unknown.
+	 */
+	readonly imageGeneration?: number;
 	readonly updatedAt: string;
 }
 
@@ -233,7 +239,47 @@ export async function readMountsIndex(imageDir: string): Promise<Record<string, 
 	return {};
 }
 
-export async function registerMountBinding(imageDir: string, mountPoint: string, worktreeId: string): Promise<void> {
+/** What a mount helper accepts as an image ID, a slot or a chain: lowercase letters, digits and dashes, not starting with a dash. */
+export const MOUNT_HELPER_ID = /^[a-z0-9][a-z0-9-]{0,62}$/u;
+
+/** The mount helper settings that decide how a worktree folder is identified. */
+export interface WorktreeIdentitySettings {
+	readonly mountHelper?: string;
+	readonly mountHelperSlotDir?: string;
+}
+
+/**
+ * The slot `<slot>` a folder `<slotDir>/<slot>.root` names, by its spelling alone; `undefined` for any other folder.
+ * The folder itself is never read, created or resolved: the mount helper owns it.
+ */
+export function mountHelperSlotIn(slotDir: string | undefined, mountPoint: string): string | undefined {
+	if (slotDir === undefined) return undefined;
+	const folder = resolve(mountPoint);
+	if (dirname(folder) !== resolve(slotDir)) return undefined;
+	const name = basename(folder);
+	const slot = name.endsWith(".root") ? name.slice(0, -".root".length) : "";
+	return MOUNT_HELPER_ID.test(slot) ? slot : undefined;
+}
+
+/** The slot a worktree folder is in under a mount helper (see `mountHelperSlotIn`); `undefined` without one. */
+export function mountHelperSlotOf(
+	mountPoint: string,
+	settings: WorktreeIdentitySettings | undefined,
+): string | undefined {
+	return settings?.mountHelper ? mountHelperSlotIn(settings.mountHelperSlotDir, mountPoint) : undefined;
+}
+
+/** Stable directory identifier for the worktree a mount helper keeps in `slot`. */
+export function worktreeIdForHelperSlot(slot: string): string {
+	return `wt-${createHash("sha256").update(`mount-helper-slot\0${slot}`).digest("hex").slice(0, 24)}`;
+}
+
+export async function registerMountBinding(
+	imageDir: string,
+	mountPoint: string,
+	worktreeId: string,
+	settings?: WorktreeIdentitySettings,
+): Promise<void> {
 	if (!WORKTREE_ID_PATTERN.test(worktreeId)) {
 		throw new SnapshotError({
 			code: "corrupt",
@@ -242,22 +288,34 @@ export async function registerMountBinding(imageDir: string, mountPoint: string,
 		});
 	}
 	const index = await readMountsIndex(imageDir);
-	const key = await canonicalWorktreePath(mountPoint);
+	const key =
+		mountHelperSlotOf(mountPoint, settings) !== undefined
+			? resolve(mountPoint)
+			: await canonicalWorktreePath(mountPoint);
 	if (index[key] === worktreeId) return;
 	index[key] = worktreeId;
 	await writeJsonAtomic(join(imageDir, MOUNTS_INDEX_FILENAME), { version: 1, byMountPoint: index });
 }
 
+/**
+ * The state folder of the worktree at `mountPoint`. Under a mount helper, a folder in the helper's slots folder is
+ * identified by its slot name alone, without reading or resolving the folder; any other folder by its canonical path.
+ */
 export async function resolveWorktreeStateDir(
 	imageDir: string,
 	mountPoint: string,
+	settings?: WorktreeIdentitySettings,
 ): Promise<{
 	readonly worktreeId: string;
 	readonly stateDir: string;
 }> {
 	// Always derive the slot deterministically from `mountPoint` so a tampered `mounts.json`
 	// can never redirect one worktree into another worktree's state directory.
-	const worktreeId = worktreeIdForMountPoint(await canonicalWorktreePath(mountPoint));
+	const slot = mountHelperSlotOf(mountPoint, settings);
+	const worktreeId =
+		slot !== undefined
+			? worktreeIdForHelperSlot(slot)
+			: worktreeIdForMountPoint(await canonicalWorktreePath(mountPoint));
 	return { worktreeId, stateDir: worktreeStateDir(imageDir, worktreeId) };
 }
 

@@ -13,7 +13,6 @@ import {
 	writeFileSync,
 	writeSync,
 } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -38,6 +37,7 @@ import {
 	type SnapshotMountController,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { createRpcCommandHandler } from "../../packages/coding-agent/src/modes/rpc/rpc-command-handler.js";
+import { startStandInMountHelper } from "../helpers/stand-in-mount-helper.js";
 
 // These tests don't mount anything: the mount check that `on` and `status --check` run reports ok.
 vi.mock("../../packages/coding-agent/src/core/snapshots/mount-check.ts", () => ({
@@ -236,43 +236,45 @@ function inProcessMountController(): SnapshotMountController {
 	};
 }
 
-let helpersStarted = 0;
+/** The folders a stand-in mount helper names images and slots in, inside the workspace's snapshot image folder. */
+function helperFolders(ws: Workspace): {
+	readonly images: string;
+	readonly slots: string;
+	readonly env: NodeJS.ProcessEnv;
+} {
+	const images = join(ws.root, "images", "helper");
+	const slots = join(ws.root, "slots");
+	mkdirSync(images, { recursive: true });
+	return {
+		images,
+		slots,
+		env: { ATOMIC_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR: images, ATOMIC_SNAPSHOTS_MOUNT_HELPER_SLOT_DIR: slots },
+	};
+}
 
-async function startMountHelper(root: string): Promise<string> {
-	// A pipe name is global on Windows: two helpers started in one millisecond must not share one.
-	helpersStarted += 1;
-	const path =
-		process.platform === "win32"
-			? `\\\\.\\pipe\\atomic-snapshots-target-${process.pid}-${Date.now()}-${helpersStarted}`
-			: join(root, "helper.sock");
-	let clones = 0;
-	const server = createServer((socket) => {
-		let raw = "";
-		socket.setEncoding("utf8");
-		socket.on("data", (chunk: string) => {
-			raw += chunk;
-			const newline = raw.indexOf("\n");
-			if (newline < 0) return;
-			const request = JSON.parse(raw.slice(0, newline)) as Record<string, string>;
-			let response: Record<string, unknown> = { ok: true };
-			if (request.op === "attach") mkdirSync(request.mountPoint!, { recursive: true });
-			else if (request.op === "checkpoint") {
-				clones += 1;
-				const clonePath = `${request.imagePath}.helper-${clones}`;
-				copyFileSync(request.imagePath!, clonePath);
-				response = { ok: true, clonePath, handle: clonePath };
-			} else if (request.op === "release") {
-				if (typeof request.handle === "string") rmSync(request.handle, { force: true });
-			}
-			socket.end(`${JSON.stringify(response)}\n`);
-		});
+/** `ws` with its worktree in the stand-in helper's slots folder, as a host keeps it. */
+function inHelperSlot(ws: Workspace): Workspace {
+	const cwd = join(helperFolders(ws).slots, "worktree.root");
+	mkdirSync(cwd, { recursive: true });
+	return { ...ws, cwd };
+}
+
+/** The settings that point at the stand-in helper and its folders, for SDK calls that use their own mount controller. */
+function helperSettings(ws: Workspace, helper: string) {
+	const folders = helperFolders(ws);
+	return { mountHelper: helper, mountHelperImageDir: folders.images, mountHelperSlotDir: folders.slots };
+}
+
+/** A stand-in mount helper whose images and slots are `helperFolders(ws)`, with its socket in `socketDir`. */
+async function startMountHelper(ws: Workspace, socketDir = ws.root): Promise<string> {
+	const folders = helperFolders(ws);
+	const helper = await startStandInMountHelper({
+		root: socketDir,
+		images: folders.images,
+		slots: folders.slots,
+		onCleanup: (cleanup) => cleanups.push(async () => await cleanup()),
 	});
-	await new Promise<void>((resolvePromise, rejectPromise) => {
-		server.once("error", rejectPromise);
-		server.listen(path, () => resolvePromise());
-	});
-	cleanups.push(() => new Promise<void>((resolvePromise) => server.close(() => resolvePromise())));
-	return path;
+	return helper.path;
 }
 
 function writeImageBlock(imagePath: string, offset: number, fillByte: number): void {
@@ -775,13 +777,13 @@ describe("atomic snapshots command line rough edges", () => {
 		}
 	});
 
-	test("init and base create print their usage for --help", async () => {
+	test("init, base create and the host base commands print their usage for --help", async () => {
 		const ws = newWorkspace("atomic-cli-help-gaps-");
 		for (const args of [
 			["init", "--help"],
 			["base", "create", "--help"],
-			["base", "ensure", "--help"],
-			["base", "seed", "-h"],
+			["host", "ensure", "--help"],
+			["host", "seed", "-h"],
 		]) {
 			const result = await cli(ws, args);
 			assert.equal(result.code, 0, `${args.join(" ")}: ${result.err.join("\n")}`);
@@ -807,7 +809,7 @@ describe("atomic snapshots command line rough edges", () => {
 			env,
 		});
 		assert.equal(again.code, 0, again.out.join("\n"));
-		const seeded = await cli(ws, ["base", "seed", source, "--json", "--storage", ws.storageUrl], { env });
+		const seeded = await cli(ws, ["host", "seed", source, "--json", "--storage", ws.storageUrl], { env });
 		assert.equal(seeded.code, 0, seeded.out.join("\n"));
 		const ids = [first, again, seeded].map(
 			(result) => (JSON.parse(result.out.join("\n")) as { base: { baseId: string } }).base.baseId,
@@ -816,8 +818,9 @@ describe("atomic snapshots command line rough edges", () => {
 	});
 
 	test("restore --force replaces a worktree image with unsaved edits, as the refusal message advises", async () => {
-		const ws = newWorkspace("atomic-cli-restore-force-");
-		const helper = await startMountHelper(ws.root);
+		const ws = inHelperSlot(newWorkspace("atomic-cli-restore-force-"));
+		const helper = await startMountHelper(ws);
+		const folders = helperFolders(ws);
 		const imageDir = join(ws.root, "images");
 		const baseCacheDir = join(ws.root, "bases");
 		const env = {
@@ -826,6 +829,7 @@ describe("atomic snapshots command line rough edges", () => {
 			ATOMIC_SNAPSHOTS_IMAGE_DIR: imageDir,
 			ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: baseCacheDir,
 			ATOMIC_SNAPSHOTS_MOUNT_HELPER: helper,
+			...folders.env,
 		};
 		const snapshots = {
 			on: true,
@@ -834,6 +838,7 @@ describe("atomic snapshots command line rough edges", () => {
 			baseCacheDir,
 			imageSizeBytes: IMAGE_BYTES,
 			mountController: inProcessMountController(),
+			...helperSettings(ws, helper),
 		};
 		const prepared = await prepareSnapshotBase({
 			imageSizeBytes: IMAGE_BYTES,
@@ -845,6 +850,7 @@ describe("atomic snapshots command line rough edges", () => {
 			cwd: ws.cwd,
 			baseId: prepared.base.baseId,
 			chain: "c1",
+			imagePath: join(folders.images, "worktree.img"),
 			snapshots,
 			agentDir: ws.agentDir,
 			env: {},
@@ -852,7 +858,7 @@ describe("atomic snapshots command line rough edges", () => {
 		writeImageBlock(a.imagePath, 4096 * 2, 0x11);
 		assert.equal((await cli(ws, ["save"], { env })).code, 0);
 
-		const cwdB = join(ws.root, "wt-b");
+		const cwdB = join(folders.slots, "wt-b.root");
 		const restored = await cli(ws, ["restore", "--json", "--chain", "c1"], { cwd: cwdB, env });
 		assert.equal(restored.code, 0, restored.out.join("\n"));
 		writeImageBlock((JSON.parse(restored.out.join("\n")) as { imagePath: string }).imagePath, 4096 * 5, 0x55);
@@ -908,7 +914,7 @@ describe("opening and restoring when the storage or the local image says no", ()
 	});
 
 	test("a session opened on a worktree image with unsaved edits keeps the local files and still opens", async () => {
-		const ws = newWorkspace("atomic-open-kept-");
+		const ws = inHelperSlot(newWorkspace("atomic-open-kept-"));
 		const imageDir = join(ws.root, "images");
 		const baseCacheDir = join(ws.root, "bases");
 		const snapshots = {
@@ -918,6 +924,8 @@ describe("opening and restoring when the storage or the local image says no", ()
 			baseCacheDir,
 			imageSizeBytes: IMAGE_BYTES,
 			mountController: inProcessMountController(),
+			// The worktree is the one the helper whose socket is in ws.root keeps in its slot.
+			...helperSettings(ws, join(ws.root, "helper.sock")),
 		};
 		const prepared = await prepareSnapshotBase({
 			imageSizeBytes: IMAGE_BYTES,
@@ -925,23 +933,25 @@ describe("opening and restoring when the storage or the local image says no", ()
 			agentDir: ws.agentDir,
 			env: {},
 		});
+		const folders = helperFolders(ws);
 		const a = await initSnapshotWorktree({
 			cwd: ws.cwd,
 			baseId: prepared.base.baseId,
 			chain: "c1",
+			imagePath: join(folders.images, "worktree.img"),
 			snapshots,
 			agentDir: ws.agentDir,
 			env: {},
 		});
 		writeImageBlock(a.imagePath, 4096 * 2, 0x11);
-		const other = join(ws.root, "other");
-		mkdirSync(other, { recursive: true });
+		const other = join(folders.slots, "other.root");
 		const envFor = async (dir: string) => ({
 			ATOMIC_SNAPSHOTS: "1",
 			ATOMIC_SNAPSHOTS_STORAGE: ws.storageUrl,
 			ATOMIC_SNAPSHOTS_IMAGE_DIR: imageDir,
 			ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: baseCacheDir,
-			ATOMIC_SNAPSHOTS_MOUNT_HELPER: await startMountHelper(dir),
+			ATOMIC_SNAPSHOTS_MOUNT_HELPER: await startMountHelper(ws, dir),
+			...folders.env,
 		});
 		const helperDirB = join(ws.root, "helper-b");
 		mkdirSync(helperDirB, { recursive: true });

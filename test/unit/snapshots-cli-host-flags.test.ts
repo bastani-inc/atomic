@@ -1,0 +1,659 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { createServer, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { afterEach, beforeEach, describe, it, vi } from "vitest";
+import { resolveSnapshotLocalPath } from "../../packages/coding-agent/src/core/snapshot-storage/config.js";
+import { commandInFolder, quoteShellWord } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
+import { bunExecutable } from "../helpers/runtime.ts";
+
+const calls = vi.hoisted(() => ({
+	restore: [] as unknown[],
+	rollback: [] as unknown[],
+	init: [] as unknown[],
+	save: [] as unknown[],
+	fork: [] as unknown[],
+}));
+/** What the stubbed restore reports, when a test sets it. */
+const restoreOutcome = vi.hoisted(() => ({ report: undefined as unknown }));
+/** What the stubbed fork reports about mounting the new chain. */
+const forkOutcome = vi.hoisted(() => ({ restored: undefined as unknown }));
+
+vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/index.js")>();
+	return {
+		...actual,
+		restoreSnapshotInternal: async (options: unknown) => {
+			calls.restore.push(options);
+			return (
+				restoreOutcome.report ?? { status: "current", snapshotId: "s1", chain: "c1", generation: 1, baseId: "b1" }
+			);
+		},
+		rollbackSnapshotInternal: async (options: unknown) => {
+			calls.rollback.push(options);
+			return { status: "current", snapshotId: "s1", chain: "c1", generation: 1, baseId: "b1" };
+		},
+		initSnapshotWorktreeInternal: async (options: unknown) => {
+			calls.init.push(options);
+			return { chain: "c1", base: { baseId: "b1" }, imagePath: "/img", mountPoint: "/mnt" };
+		},
+		forkSnapshotInternal: async (options: unknown) => {
+			calls.fork.push(options);
+			return {
+				chain: "c2",
+				generation: 1,
+				snapshotId: "s1",
+				baseId: "b1",
+				forkedFrom: { chain: "c1", generation: 3, snapshotId: "s0" },
+				ms: 0,
+				...(forkOutcome.restored !== undefined ? { restored: forkOutcome.restored } : {}),
+			};
+		},
+		saveSnapshotInternal: async (options: unknown) => {
+			calls.save.push(options);
+			return {
+				saved: false,
+				omitted: [],
+				error: new actual.SnapshotError({ code: "io", message: "stub", retryable: false }),
+				ms: 0,
+			};
+		},
+	};
+});
+
+const { FORK_MOUNT_PATH_OPTIONS, runSnapshotsCommand } = await import(
+	"../../packages/coding-agent/src/cli/snapshots-command.js"
+);
+const { SnapshotError } = await import("../../packages/coding-agent/src/core/snapshots/index.js");
+
+describe("atomic snapshots host: the flags a host passes", () => {
+	let tempDir: string;
+
+	beforeEach(async () => {
+		tempDir = await mkdtemp(join(tmpdir(), "atomic-snap-host-flags-"));
+		calls.restore.length = 0;
+		calls.rollback.length = 0;
+		calls.init.length = 0;
+		calls.save.length = 0;
+		calls.fork.length = 0;
+	});
+
+	afterEach(async () => {
+		await rm(tempDir, { recursive: true, force: true });
+	});
+
+	const run = async (args: string[], env: NodeJS.ProcessEnv = {}) => {
+		const stdout: string[] = [];
+		const stderr: string[] = [];
+		const code = await runSnapshotsCommand(["host", ...args], {
+			cwd: tempDir,
+			agentDir: join(tempDir, "agent"),
+			env,
+			stdout: (line) => stdout.push(line),
+			stderr: (line) => stderr.push(line),
+		});
+		return { code, stdout: stdout.join("\n"), stderr: stderr.join("\n") };
+	};
+
+	it("a wake of a chain with nothing stored exits 0 when the host expects no head, and refuses with no-chain otherwise", async () => {
+		restoreOutcome.report = { status: "none", chain: "c1" };
+		try {
+			const wake = ["restore", "--chain", "c1", "--into", join(tempDir, "slot"), "--storage", "file:///tmp/store"];
+			assert.deepEqual(await run([...wake, "--head-must-be", "0"]), {
+				code: 0,
+				stdout: "no snapshots found for chain c1",
+				stderr: "",
+			});
+			const unexpected = await run(wake);
+			assert.equal(unexpected.code, 1);
+			assert.match(unexpected.stderr, /^Error \(no-chain\): Chain c1 has no snapshots in /u);
+		} finally {
+			restoreOutcome.report = undefined;
+		}
+	});
+
+	it("restore reads --expect from a file and passes the head and generation checks", async () => {
+		const record = { payload: "eyJnIjozfQ", signature: "c2ln" };
+		await writeFile(join(tempDir, "record.json"), JSON.stringify(record));
+		const result = await run([
+			"restore",
+			"--chain",
+			"c1",
+			"--generation",
+			"3",
+			"--expect",
+			"record.json",
+			"--expect-generation",
+			"3",
+			"--head-must-be",
+			"4",
+			"--skip-unacknowledged",
+		]);
+		assert.equal(result.code, 0, result.stderr);
+		assert.equal(calls.restore.length, 1);
+		const options = calls.restore[0] as Record<string, unknown>;
+		assert.deepEqual(options.expect, record);
+		assert.equal(options.generation, 3);
+		assert.equal(options.expectGeneration, 3);
+		assert.equal(options.headMustBe, 4);
+		assert.equal(options.skipUnacknowledged, true);
+	});
+
+	it("an inline --expect value is still read as JSON, or as text", async () => {
+		await run(["restore", "--chain", "c1", "--expect", '{"digest":"abc"}']);
+		await run(["restore", "--chain", "c1", "--expect", "sha256:abc"]);
+		assert.deepEqual(
+			calls.restore.map((options) => (options as { expect: unknown }).expect),
+			[{ digest: "abc" }, "sha256:abc"],
+		);
+	});
+
+	it("restore --skip-unacknowledged without --head-must-be is a usage error", async () => {
+		const result = await run(["restore", "--chain", "c1", "--generation", "1", "--skip-unacknowledged"]);
+		assert.equal(result.code, 2);
+		assert.match(result.stderr, /--skip-unacknowledged needs --head-must-be <n>/u);
+		assert.equal(calls.restore.length, 0);
+	});
+
+	it("rollback passes --head-must-be and --expect-generation, and flag settings as flags", async () => {
+		const result = await run([
+			"rollback",
+			"--chain",
+			"c1",
+			"--generation",
+			"2",
+			"--head-must-be",
+			"5",
+			"--expect-generation",
+			"2",
+			"--storage",
+			"file:///tmp/store",
+		]);
+		assert.notEqual(result.code, 2, result.stderr);
+		const options = calls.rollback[0] as Record<string, unknown>;
+		assert.equal(options.to, 2);
+		assert.equal(options.headMustBe, 5);
+		assert.equal(options.expectGeneration, 2);
+		assert.deepEqual(options.cli, { chain: "c1", storage: "file:///tmp/store" });
+	});
+
+	it("init takes the host's flags as command-line settings", async () => {
+		const result = await run([
+			"init",
+			"--base",
+			"b1",
+			"--worktree",
+			join(tempDir, "slot"),
+			"--chain",
+			"c1",
+			"--mount-helper",
+			"/run/helper.sock",
+			"--expect",
+			'{"payload":"x"}',
+			"--expect-generation",
+			"0",
+			"--head-must-be",
+			"0",
+			"--storage",
+			"file:///tmp/store",
+			"--mount-helper-image-dir",
+			"/srv/images",
+			"--mount-helper-slot-dir",
+			"/srv/slots",
+		]);
+		assert.equal(result.code, 0, result.stderr);
+		const options = calls.init[0] as Record<string, unknown>;
+		assert.deepEqual(options.expect, { payload: "x" });
+		assert.equal(options.headMustBe, 0);
+		assert.equal(options.expectGeneration, 0);
+		// Path options are made absolute from the folder the command ran in (a drive letter on Windows).
+		assert.deepEqual(options.cli, {
+			chain: "c1",
+			storage: "file:///tmp/store",
+			mountHelper: resolve("/run/helper.sock"),
+			mountHelperImageDir: resolve("/srv/images"),
+			mountHelperSlotDir: resolve("/srv/slots"),
+		});
+	});
+
+	for (const flag of ["--head-must-be", "--expect-generation"]) {
+		it(`init ${flag} other than 0 is a usage error`, async () => {
+			const result = await run(["init", "--base", "b1", "--worktree", join(tempDir, "slot"), flag, "2"]);
+			assert.equal(result.code, 2);
+			assert.match(result.stderr, new RegExp(`${flag} on init must be 0`, "u"));
+			assert.equal(calls.init.length, 0);
+		});
+	}
+
+	const EXPECT_BASE = ["--expect-base", "base-1", "--expect-raw-sha256", "a".repeat(64)];
+
+	it("init, restore and rollback pass the base the host expects", async () => {
+		await run(["init", "--base", "base-1", "--worktree", join(tempDir, "slot"), ...EXPECT_BASE]);
+		await run(["restore", "--chain", "c1", ...EXPECT_BASE, "--expect-compact-sha256", "b".repeat(64)]);
+		await run(["rollback", "--chain", "c1", "--generation", "1", ...EXPECT_BASE]);
+		const expected = { baseId: "base-1", rawSha256: "a".repeat(64) };
+		assert.deepEqual((calls.init[0] as Record<string, unknown>).expectBase, expected);
+		assert.deepEqual((calls.restore[0] as Record<string, unknown>).expectBase, {
+			...expected,
+			compactSha256: "b".repeat(64),
+		});
+		assert.deepEqual((calls.rollback[0] as Record<string, unknown>).expectBase, expected);
+	});
+
+	it("--expect-base without --expect-raw-sha256 is a usage error", async () => {
+		const result = await run(["restore", "--chain", "c1", "--expect-base", "base-1"]);
+		assert.equal(result.code, 2);
+		assert.match(result.stderr, /needs --expect-base <baseId> and --expect-raw-sha256 <hex> together/u);
+		assert.equal(calls.restore.length, 0);
+	});
+
+	it("host restore reports a restore that couldn't mount as an error, as every refusal is", async () => {
+		restoreOutcome.report = {
+			status: "conversation-only",
+			why: "error",
+			message: "Mount helper said it can't attach.",
+			error: new SnapshotError({ code: "io", message: "Mount helper said it can't attach.", retryable: false }),
+		};
+		try {
+			const result = await run(["restore", "--chain", "c1", "--json"]);
+			assert.equal(result.code, 1);
+			assert.deepEqual(JSON.parse(result.stdout), {
+				error: { code: "io", message: "Mount helper said it can't attach.", retryable: false },
+			});
+		} finally {
+			restoreOutcome.report = undefined;
+		}
+	});
+
+	it("host restore doesn't fork, and says which command does", async () => {
+		for (const fork of [
+			["restore", "--from-chain", "c1", "--new-chain", "--head-must-be", "99", "--expect-generation", "98"],
+			["restore", "--from-chain", "c1", "--new-chain", "--expect", '{"digest":"abc"}'],
+			["restore", "--new-chain"],
+		]) {
+			const result = await run(fork);
+			assert.equal(result.code, 2, fork.join(" "));
+			assert.equal(
+				result.stderr,
+				`Error: Unknown option for "atomic snapshots host restore": ${fork[1]}. It doesn't fork a chain; to start a new chain from a stored generation, run "atomic snapshots fork --from-chain <chain-id>". Run "atomic snapshots host --help" for usage.`,
+			);
+		}
+		assert.deepEqual(calls.fork, []);
+	});
+
+	it("save passes --head-must-be and the helper's folders", async () => {
+		await run([
+			"save",
+			"--chain",
+			"c1",
+			"--head-must-be",
+			"4",
+			"--mount-helper-image-dir",
+			"/srv/images",
+			"--mount-helper-slot-dir",
+			"/srv/slots",
+			"--json",
+		]);
+		const options = calls.save[0] as Record<string, unknown>;
+		assert.equal(options.headMustBe, 4);
+		assert.deepEqual(options.cli, {
+			chain: "c1",
+			mountHelperImageDir: resolve("/srv/images"),
+			mountHelperSlotDir: resolve("/srv/slots"),
+		});
+	});
+});
+
+describe("atomic snapshots without host: the user commands", () => {
+	let tempDir: string;
+
+	beforeEach(async () => {
+		tempDir = await mkdtemp(join(tmpdir(), "atomic-snap-user-flags-"));
+		calls.restore.length = 0;
+		calls.rollback.length = 0;
+		calls.init.length = 0;
+		calls.save.length = 0;
+		calls.fork.length = 0;
+	});
+
+	afterEach(async () => {
+		await rm(tempDir, { recursive: true, force: true });
+	});
+
+	const run = async (args: string[]) => {
+		const stdout: string[] = [];
+		const stderr: string[] = [];
+		const code = await runSnapshotsCommand(args, {
+			cwd: tempDir,
+			agentDir: join(tempDir, "agent"),
+			env: { ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env,flags" },
+			stdout: (line) => stdout.push(line),
+			stderr: (line) => stderr.push(line),
+		});
+		return { code, stdout: stdout.join("\n"), stderr: stderr.join("\n") };
+	};
+
+	/** The host options, each with a value it would take. */
+	const HOST_OPTIONS: readonly (readonly [string, ...string[]])[] = [
+		["--expect", '{"digest":"abc"}'],
+		["--expect-generation", "1"],
+		["--head-must-be", "1"],
+		["--skip-unacknowledged"],
+		["--expect-base", "base-1"],
+		["--expect-raw-sha256", "a".repeat(64)],
+		["--expect-compact-sha256", "b".repeat(64)],
+		["--scan-secrets-file", "scan.json"],
+		["--json-events"],
+		["--turn", "t1"],
+		["--helper-base-id", "hb1"],
+		["--mount-helper-image-dir", "/images"],
+		["--mount-helper-slot-dir", "/slots"],
+	];
+	const COMMANDS: readonly (readonly string[])[] = [
+		["init", "--base", "b1"],
+		["save"],
+		["restore", "--chain", "c1"],
+		["rollback", "--chain", "c1", "--generation", "1"],
+	];
+
+	it("refuse every host option with exit 2 and the host command to use, before anything runs", async () => {
+		for (const command of COMMANDS) {
+			for (const option of HOST_OPTIONS) {
+				const args = [...command, ...option];
+				const result = await run(args);
+				assert.equal(result.code, 2, args.join(" "));
+				assert.equal(
+					result.stderr,
+					`Error: ${option[0]} is a host option. Use "atomic snapshots host ${command[0]} …"`,
+					args.join(" "),
+				);
+			}
+		}
+		assert.deepEqual(calls, { restore: [], rollback: [], init: [], save: [], fork: [] });
+	});
+
+	it("have no other spelling for the host commands", async () => {
+		for (const args of [
+			["base", "checkpoint", "--image", "/images/a.img"],
+			["base", "publish", "--handle", '"h"'],
+			["base", "release", "--handle", '"h"'],
+			["base", "fetch", "base-1"],
+			["base", "ensure", "base-1"],
+			["base", "seed", "base-1"],
+			["base", "verify"],
+			["detach", "--image", "/images/a.img"],
+		]) {
+			const result = await run(args);
+			assert.equal(result.code, 2, args.join(" "));
+			assert.match(
+				result.stderr,
+				/^Error: Unknown (snapshots subcommand|"atomic snapshots base" action) /u,
+				args.join(" "),
+			);
+		}
+	});
+
+	it("--help names no host command or host option, and host --help names every host command", async () => {
+		const user = (await run(["--help"])).stdout;
+		assert.doesNotMatch(user, /\bhost (checkpoint|publish|release|fetch|ensure|seed|verify|detach)\b/u);
+		for (const [option] of HOST_OPTIONS) assert.ok(!user.includes(option), option);
+		const host = (await run(["host", "--help"])).stdout;
+		for (const verb of [
+			"checkpoint",
+			"publish",
+			"release",
+			"fetch",
+			"ensure",
+			"seed",
+			"verify",
+			"detach",
+			"init",
+			"save",
+			"restore",
+			"rollback",
+		]) {
+			assert.match(host, new RegExp(`^ {2}atomic snapshots host ${verb} `, "mu"), verb);
+		}
+		for (const verb of ["unknown-verb", "constructor", "toString", "__proto__", "hasOwnProperty"]) {
+			const result = await run(["host", verb]);
+			assert.equal(result.code, 2, verb);
+			assert.equal(
+				result.stderr,
+				`Error: Unknown snapshots host command "${verb}". Run "atomic snapshots host --help" for usage.`,
+			);
+		}
+	});
+});
+
+describe("atomic snapshots fork and restore --from-chain: a fork that can't be mounted", () => {
+	let tempDir: string;
+	const startedIn = process.cwd();
+
+	beforeEach(async () => {
+		// The folder as this process sees it after a chdir (macOS reaches tmpdir() through a link).
+		tempDir = await realpath(await mkdtemp(join(tmpdir(), "atomic-snap-fork-mount-")));
+		calls.fork.length = 0;
+		calls.restore.length = 0;
+		forkOutcome.restored = {
+			status: "conversation-only",
+			why: "error",
+			message: "The mount helper can't be reached.",
+			error: { code: "io" },
+		};
+	});
+
+	afterEach(async () => {
+		process.chdir(startedIn);
+		await rm(tempDir, { recursive: true, force: true });
+		forkOutcome.restored = undefined;
+	});
+
+	const run = async (args: string[], cwd = tempDir) => {
+		const stdout: string[] = [];
+		const stderr: string[] = [];
+		const code = await runSnapshotsCommand(args, {
+			cwd,
+			agentDir: join(tempDir, "agent"),
+			env: { ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env,flags" },
+			stdout: (line) => stdout.push(line),
+			stderr: (line) => stderr.push(line),
+		});
+		return { code, stdout: stdout.join("\n"), stderr: stderr.join("\n") };
+	};
+
+	/** The words of the `atomic snapshots restore WORDS` command a refusal prints to run from `folder`. */
+	function printedMount(stderr: string, folder: string): string[] {
+		const run = `Fix that, then run \`${commandInFolder(folder, "atomic snapshots ")}`;
+		const at = stderr.indexOf(run);
+		assert.ok(at >= 0 && stderr.endsWith("`."), stderr);
+		return stderr.slice(at + run.length, -2).split(" ");
+	}
+
+	it("fails with exit 1, says the chain was published, and how to mount it", async () => {
+		const into = join(tempDir, "copy");
+		for (const args of [
+			["fork", "--from-chain", "c1", "--into", into, "--storage", "file:///srv/store"],
+			["restore", "--from-chain", "c1", "--new-chain", "--into", into, "--storage", "file:///srv/store"],
+		]) {
+			const text = await run(args);
+			assert.equal(text.code, 1, args.join(" "));
+			assert.equal(text.stdout, "");
+			const words = ["--snapshots", "--chain", "c2", "--into", into, "--storage", "file:///srv/store"];
+			const mount = commandInFolder(
+				tempDir,
+				`atomic snapshots restore ${words.map((word) => quoteShellWord(word)).join(" ")}`,
+			);
+			assert.equal(
+				text.stderr,
+				`Error (io): Forked chain c1 generation 3 to the new chain c2 (s1), but its files couldn't be put in ${into}: The mount helper can't be reached. Fix that, then run \`${mount}\`.`,
+			);
+			const json = await run([...args, "--json"]);
+			assert.equal(json.code, 1);
+			const printed = JSON.parse(json.stdout) as { chain: string; error: { code: string; message: string } };
+			assert.equal(printed.chain, "c2");
+			assert.equal(printed.error.code, "io");
+		}
+		// Every fork gets the command's stop signal.
+		for (const forked of calls.fork) assert.ok((forked as { signal?: unknown }).signal instanceof AbortSignal);
+	});
+
+	it("covers every path option restore takes", async () => {
+		const usage = (await run(["--help"])).stdout
+			.split("\n")
+			.find((line) => line.startsWith("  atomic snapshots restore "));
+		assert.ok(usage);
+		const pathOptions = [...usage.matchAll(/(--[a-z-]+) <(?:path|dir)>/gu)]
+			.map((match) => match[1]!)
+			.filter((option) => option !== "--into");
+		assert.deepEqual(pathOptions.sort(), Object.keys(FORK_MOUNT_PATH_OPTIONS).sort());
+	});
+
+	it("prints a command that, run from its own folder, selects the same files the fork did", async () => {
+		const launcher = join(tempDir, "launcher");
+		await mkdir(launcher);
+		await mkdir(join(tempDir, "worktrees"));
+		process.chdir(launcher);
+		const relative = {
+			"--image": "images/c.img",
+			"--mount-helper": "run/helper.sock",
+			"--credential-file": "auth/sas.json",
+			"--base-credential-file": "~/base-sas.json",
+		};
+		const fork = await run(
+			[
+				"restore",
+				"--from-chain",
+				"c1",
+				"--new-chain",
+				"--into",
+				"../worktrees/copy",
+				...Object.entries(relative).flat(),
+			],
+			launcher,
+		);
+		assert.equal(fork.code, 1, fork.stderr);
+		const original = calls.fork[0] as {
+			readonly into: string;
+			readonly imagePath: string;
+			readonly cli: {
+				readonly mountHelper: string;
+				readonly credentialFile: string;
+				readonly baseCredentialFile: string;
+			};
+		};
+		// As the fork finds them: the image and the helper's socket from this process's folder, credential files (and
+		// `~`) from the worktree's folder.
+		const forkWorktree = resolve(launcher, original.into);
+		const selected = {
+			"--image": resolve(launcher, original.imagePath),
+			"--mount-helper": resolve(launcher, original.cli.mountHelper),
+			"--credential-file": resolveSnapshotLocalPath(original.cli.credentialFile, forkWorktree),
+			"--base-credential-file": resolveSnapshotLocalPath(original.cli.baseCredentialFile, forkWorktree),
+		};
+
+		// The command runs from the folder that holds the worktree, not the one the fork ran in.
+		const folder = dirname(forkWorktree);
+		const words = printedMount(fork.stderr, folder);
+		process.chdir(folder);
+		calls.restore.length = 0;
+		assert.equal((await run(words, folder)).code, 0);
+		const retry = calls.restore[0] as {
+			readonly into: string;
+			readonly imagePath: string;
+			readonly cli: {
+				readonly mountHelper: string;
+				readonly credentialFile: string;
+				readonly baseCredentialFile: string;
+			};
+		};
+		const retryWorktree = resolve(folder, retry.into);
+		assert.deepEqual(
+			{
+				"--image": resolve(folder, retry.imagePath),
+				"--mount-helper": resolve(folder, retry.cli.mountHelper),
+				"--credential-file": resolveSnapshotLocalPath(retry.cli.credentialFile, retryWorktree),
+				"--base-credential-file": resolveSnapshotLocalPath(retry.cli.baseCredentialFile, retryWorktree),
+			},
+			selected,
+		);
+		assert.deepEqual(Object.keys(selected).sort(), Object.keys(FORK_MOUNT_PATH_OPTIONS).sort());
+	});
+});
+
+describe.skipIf(process.platform === "win32")("a second signal", () => {
+	it("stops a command still waiting on its mount helper without waiting for it, with exit 143 and one JSON report", async () => {
+		const dir = await realpath(await mkdtemp(join(tmpdir(), "atomic-snap-second-signal-")));
+		const images = join(dir, "images");
+		await mkdir(images);
+		const socketPath = join(dir, "helper.sock");
+		// A helper that takes the request and never answers, as one stuck on a large checkpoint does.
+		let connected: () => void = () => {};
+		const reached = new Promise<void>((resolveReached) => {
+			connected = resolveReached;
+		});
+		const connections: Socket[] = [];
+		const server = createServer((socket) => {
+			connections.push(socket);
+			connected();
+		});
+		await new Promise<void>((resolveListening) => server.listen(socketPath, resolveListening));
+		const cliPath = join(import.meta.dirname, "../../packages/coding-agent/src/cli.ts");
+		const child = spawn(
+			bunExecutable(),
+			[
+				cliPath,
+				"snapshots",
+				"host",
+				"checkpoint",
+				"--image",
+				join(images, "planner-1.img"),
+				"--mount-helper",
+				socketPath,
+				"--mount-helper-image-dir",
+				images,
+				"--json",
+			],
+			{
+				env: {
+					...process.env,
+					HOME: dir,
+					ATOMIC_CODING_AGENT_DIR: join(dir, "agent"),
+					ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env,flags",
+				},
+				stdio: ["ignore", "pipe", "pipe"],
+			},
+		);
+		let stdout = "";
+		let stderr = "";
+		child.stdout.on("data", (chunk: Buffer) => {
+			stdout += chunk.toString("utf8");
+		});
+		child.stderr.on("data", (chunk: Buffer) => {
+			stderr += chunk.toString("utf8");
+		});
+		const exited = new Promise<number | null>((resolveExit) => child.on("exit", (code) => resolveExit(code)));
+		try {
+			const first = await Promise.race([
+				reached.then(() => "reached" as const),
+				exited.then(() => "exited" as const),
+			]);
+			assert.equal(first, "reached", `${stdout}\n${stderr}`);
+			child.kill("SIGTERM");
+			await new Promise((resolveLater) => setTimeout(resolveLater, 300));
+			const secondAt = Date.now();
+			child.kill("SIGTERM");
+			assert.equal(await exited, 143);
+			assert.ok(Date.now() - secondAt < 5_000, `stopped ${Date.now() - secondAt} ms after the second signal`);
+			const report = JSON.parse(stdout) as { error: { code: string; message: string } };
+			assert.equal(report.error.code, "aborted");
+			assert.match(report.error.message, /^Stopped by a second SIGTERM/u);
+		} finally {
+			child.kill("SIGKILL");
+			for (const socket of connections) socket.destroy();
+			await new Promise<void>((resolveClosed) => server.close(() => resolveClosed()));
+			await rm(dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+});

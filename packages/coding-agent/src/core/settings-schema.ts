@@ -276,6 +276,18 @@ const SnapshotSettingsSchema = Type.Object({
 				"Optional Unix domain socket path (Linux/macOS) or Windows named pipe path for a privileged host mount helper speaking Atomic's JSON-line mount protocol.",
 		}),
 	),
+	mountHelperImageDir: Type.Optional(
+		Type.String({
+			description:
+				"The mount helper's images folder. With a mount helper, a worktree image must be <mountHelperImageDir>/<imageId>.img, and Atomic sends the helper only the imageId.",
+		}),
+	),
+	mountHelperSlotDir: Type.Optional(
+		Type.String({
+			description:
+				"The mount helper's slots folder. With a mount helper, a worktree is mounted at <mountHelperSlotDir>/<slot>.root, and Atomic sends the helper only the slot.",
+		}),
+	),
 });
 
 const ResumeSettingsSchema = Type.Object({

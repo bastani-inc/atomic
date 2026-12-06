@@ -165,14 +165,7 @@ Follow these procedures for prepared bases, daily saves, restores, rollbacks, an
 
    Running the same command again while `BRANCH` points at the same commit prints `reused base BASE_ID, prepared before from commit COMMIT (...)` without hashing or uploading another image (for the same storage, OS, architecture, `--size`, and `--env-hash`, when client-side encryption is off).
 
-2. Optional: Pre-warm the local base cache on another machine before opening a session, or verify cached bases on disk:
-
-   ```bash
-   atomic snapshots base ensure BASE_ID
-   atomic snapshots base verify
-   ```
-
-3. From outside the target folder, initialize the worktree and then change into it after the mount finishes:
+2. From outside the target folder, initialize the worktree and then change into it after the mount finishes:
 
    ```bash
    atomic snapshots init --base BASE_ID --worktree "$HOME/work/REPO_NAME"
@@ -494,7 +487,7 @@ Because snapshots operate on the mounted worktree disk image, everything inside 
 | **Files outside the worktree image** | No | Global Atomic state (`~/.atomic/agent/`), home directory files outside the mounted image, and host-injected credentials kept outside the image aren't captured. |
 
 <Warning>
-Because a disk-image snapshot captures every file inside the mounted worktree image, keep secrets and cloud credentials outside the worktree directory (and never inside `settings.json` or `snapshots.storage`). For optional client-side AES-256-GCM encryption, see [Configure encryption](/worktree-snapshots/cloud-storage#configure-encryption) and [What stays visible with client-side encryption](/worktree-snapshots/cloud-storage#what-stays-visible-with-client-side-encryption).
+Because a disk-image snapshot captures every file inside the mounted worktree image, and the contents of deleted files until their space is reused or trimmed, keep secrets and cloud credentials outside the worktree directory (and never inside `settings.json` or `snapshots.storage`). For optional client-side AES-256-GCM encryption, see [Configure encryption](/worktree-snapshots/cloud-storage#configure-encryption) and [What stays visible with client-side encryption](/worktree-snapshots/cloud-storage#what-stays-visible-with-client-side-encryption).
 </Warning>
 
 ### Keep package caches inside the worktree (optional)

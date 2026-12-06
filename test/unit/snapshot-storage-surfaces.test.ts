@@ -515,7 +515,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 			for (const args of [
 				["init", "--help"],
 				["base", "create", "--help"],
-				["base", "verify", "--help"],
+				["host", "verify", "--help"],
 			]) {
 				const result = await run(args);
 				assert.equal(result.code, 0, args.join(" "));
