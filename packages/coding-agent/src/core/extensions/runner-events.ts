@@ -476,27 +476,37 @@ export async function runContextHandlers(
 	return currentMessages;
 }
 
-/** Dispatch an actionable boundary event, revalidating the context preview after every handler. */
+/**
+ * Dispatch an actionable boundary event, revalidating the context preview after every handler that leaves drafts.
+ *
+ * With `sessionContext`, a preview without drafts is the session itself: `sessionContext()` reads its inputs as the
+ * handler starts and answers a builder, which runs only when the handler first reads `event.context`. Most handlers
+ * read none, and each build projects the whole session.
+ */
 export async function runBoundaryHandlers(
 	extensions: Extension[],
 	ctx: ExtensionContext,
 	baseEvent: BoundaryBaseEvent,
 	buildContext: (entries: SessionBoundaryDraft[]) => BoundaryContextPreview | Promise<BoundaryContextPreview>,
 	emitError: EmitExtensionError,
+	sessionContext?: () => () => BoundaryContextPreview,
 ): Promise<BoundaryDispatchResult> {
 	let entries: SessionBoundaryDraft[] = [];
 	let shouldContinue = false;
-	let context = await buildContext(entries);
+	let context: BoundaryContextPreview | undefined =
+		sessionContext === undefined ? await buildContext(entries) : undefined;
 	let valid = true;
+	// Without `sessionContext` every preview is built before it is shown.
+	const preview = (): (() => BoundaryContextPreview) => {
+		const built = context;
+		return built === undefined ? (sessionContext as () => () => BoundaryContextPreview)() : () => built;
+	};
 
 	for (const { ext, handlers } of snapshotEventHandlers(extensions, baseEvent.type)) {
 		for (const handler of handlers) {
-			const event = {
-				...baseEvent,
-				entries,
-				continue: shouldContinue,
-				context,
-			} as TurnEndEvent | AgentBeforeSettleEvent;
+			const event = withContext({ ...baseEvent, entries, continue: shouldContinue }, preview()) as
+				| TurnEndEvent
+				| AgentBeforeSettleEvent;
 			try {
 				const handlerResult = (await runCallback(
 					{ kind: "extension.hook", name: event.type, sourcePath: ext.path },
@@ -508,6 +518,11 @@ export async function runBoundaryHandlers(
 				emitCaughtError(emitError, ext.path, baseEvent.type, error);
 			}
 
+			if (sessionContext !== undefined && entries.length === 0) {
+				context = undefined;
+				valid = true;
+				continue;
+			}
 			try {
 				context = await buildContext(entries);
 				valid = true;
@@ -523,9 +538,29 @@ export async function runBoundaryHandlers(
 		}
 	}
 
-	return valid
-		? { entries, continue: shouldContinue, context, valid: true }
-		: { entries: [], continue: false, context, valid: false };
+	return withContext(
+		valid ? { entries, continue: shouldContinue, valid: true } : { entries: [], continue: false, valid: false },
+		preview(),
+	) as BoundaryDispatchResult;
+}
+
+/**
+ * `target` with a `context` that `read` gives when it is first read. It stays an ordinary property to the reader: an
+ * assigned value replaces it.
+ */
+function withContext<T extends object>(
+	target: T,
+	read: () => BoundaryContextPreview,
+): T & { context: BoundaryContextPreview } {
+	let assigned: { readonly value: BoundaryContextPreview } | undefined;
+	return Object.defineProperty(target, "context", {
+		configurable: true,
+		enumerable: true,
+		get: () => (assigned === undefined ? read() : assigned.value),
+		set: (value: BoundaryContextPreview) => {
+			assigned = { value };
+		},
+	}) as T & { context: BoundaryContextPreview };
 }
 
 export async function runBeforeProviderRequestHandlers(

@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { PROTECTED_RECONCILIATION_CUSTOM_TYPE } from "../../src/core/agent-session-persistent-custom-messages.js";
 import type { VerbatimCompactionDetails } from "../../src/core/compaction/index.ts";
 import { SessionManager } from "../../src/core/session-manager.js";
+import type { ExtensionFactory } from "../../src/index.ts";
 import { createHarness, getMessageText, type Harness } from "./harness.ts";
 
 function deferred(): { promise: Promise<void>; resolve: () => void } {
@@ -205,6 +206,140 @@ describe("AgentSession actionable boundaries", () => {
 			}
 		},
 	);
+
+	/** How often one prompt projects the session, with `quiet` turn_end handlers that read nothing and `readers` that read the preview. */
+	async function projectionsForOnePrompt(
+		quiet: number,
+		readers: number,
+	): Promise<{ projections: number; seen: string[] }> {
+		const seen: string[] = [];
+		const harness = await createHarness({
+			extensionFactories: [
+				...Array.from(
+					{ length: quiet },
+					(): ExtensionFactory => (atomic) => {
+						atomic.on("turn_end", () => undefined);
+					},
+				),
+				...Array.from(
+					{ length: readers },
+					(): ExtensionFactory => (atomic) => {
+						atomic.on("turn_end", (event) => {
+							const first = event.context;
+							const again = event.context;
+							seen.push(`${first.llmMessages.at(-1)?.role} ${first === again}`);
+						});
+					},
+				),
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("done")]);
+		const manager = harness.session.sessionManager;
+		const projections = vi.spyOn(manager, "buildSessionProjection");
+		// A preview read later projects the branch it kept, through the projection the manager handed out.
+		const deferProjection = manager.deferBranchProjection.bind(manager);
+		let deferredProjections = 0;
+		vi.spyOn(manager, "deferBranchProjection").mockImplementation(() => {
+			const project = deferProjection();
+			return () => {
+				deferredProjections++;
+				return project();
+			};
+		});
+		await harness.session.prompt("start");
+		return { projections: projections.mock.calls.length + deferredProjections, seen };
+	}
+
+	it("projects the session for a turn_end preview only when a handler reads it, once per reading handler", async () => {
+		const one = await projectionsForOnePrompt(1, 0);
+		const three = await projectionsForOnePrompt(3, 0);
+		const reading = await projectionsForOnePrompt(3, 1);
+
+		expect(three.projections).toBe(one.projections);
+		expect(reading.projections).toBe(three.projections + 1);
+		expect(reading.seen).toEqual(["assistant true"]);
+	});
+
+	it("shows a handler the preview its turn_end started with, also when it first reads it later", async () => {
+		const reads: string[] = [];
+		let kept: { readonly context: { readonly llmMessages: readonly unknown[] } } | undefined;
+		const harness = await createHarness({
+			extensionFactories: [
+				(atomic) => {
+					atomic.on("turn_end", async (event) => {
+						if (kept !== undefined) return;
+						kept = event;
+						await harness.session.followUp("FOLLOW-UP-MARKER");
+						reads.push(
+							`${event.context.pendingMessages.length} pending, canContinue ${event.context.canContinue}`,
+						);
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("FIRST-REPLY"), fauxAssistantMessage("SECOND-REPLY")]);
+
+		await harness.session.prompt("start");
+
+		expect(reads).toEqual(["0 pending, canContinue false"]);
+		expect(harness.eventsOfType("turn_end")).toHaveLength(2);
+		const keptText = JSON.stringify(kept?.context.llmMessages);
+		expect(keptText).toContain("FIRST-REPLY");
+		expect(keptText).not.toContain("FOLLOW-UP-MARKER");
+		expect(keptText).not.toContain("SECOND-REPLY");
+	});
+
+	it("shows a kept turn_end event's preview as its turn ended, when first read after a compaction retired that turn", async () => {
+		let kept: { readonly context: { readonly llmMessages: readonly unknown[] } } | undefined;
+		const harness = await createHarness({
+			extensionFactories: [
+				(atomic) => {
+					atomic.on("turn_end", (event) => {
+						if (kept === undefined) {
+							kept = event;
+							return;
+						}
+						return {
+							entries: [{ type: "compaction", summary: "[User]: handoff", firstKeptEntryId: null }],
+						};
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("FIRST-REPLY"), fauxAssistantMessage("SECOND-REPLY")]);
+
+		await harness.session.prompt("FIRST-PROMPT");
+		await harness.session.prompt("SECOND-PROMPT");
+
+		expect(JSON.stringify(harness.sessionManager.getEntries())).not.toContain("FIRST-REPLY");
+		const keptText = JSON.stringify(kept?.context.llmMessages);
+		expect(keptText).toContain("FIRST-PROMPT");
+		expect(keptText).toContain("FIRST-REPLY");
+		expect(keptText).not.toContain("SECOND-PROMPT");
+	});
+
+	it("lets a turn_end handler assign its event's context, as an ordinary property", async () => {
+		const reads: number[] = [];
+		const harness = await createHarness({
+			extensionFactories: [
+				(atomic) => {
+					atomic.on("turn_end", (event) => {
+						event.context = { ...event.context, llmMessages: [] };
+						reads.push(event.context.llmMessages.length);
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("done")]);
+
+		await harness.session.prompt("start");
+
+		expect(reads).toEqual([0]);
+	});
 
 	it("refreshes canonical context before publishing boundary entry notifications", async () => {
 		let handled = false;

@@ -553,11 +553,13 @@ atomic.on("turn_end", async (event) => {
 
 `event.context` (`BoundaryContextPreview`, present on both `turn_end` and `agent_before_settle`) previews the next request after applying all `entries` proposed so far:
 
-- `contextEntries`: Projected session entries that will remain in context.
+- `contextEntries`: Projected session entries that remain in context.
 - `contextMessages`: Agent messages built from `contextEntries`.
 - `llmMessages`: Provider-ready messages converted from `contextMessages`.
-- `pendingMessages`: Queued steering or follow-up messages waiting to be delivered.
+- `pendingMessages`: Queued steering, follow-up, and custom messages waiting to be delivered.
 - `canContinue`: `true` when the turn or run can legally start another model request (`false` after an `"aborted"` or `"error"` outcome).
+
+While no handler has proposed entries, Atomic builds `event.context` when your handler first reads it, once per handler. The preview shows the session as it was when your handler started, even if you read it later. While proposed entries exist, Atomic previews and validates them after every handler, whether or not any handler reads `event.context`. You can assign `event.context`; the assigned value replaces the preview for that event only.
 
 Boundary rules shared by `turn_end` and `agent_before_settle`:
 

@@ -2557,6 +2557,35 @@ export class SessionManager {
 		return projection;
 	}
 
+	/**
+	 * Projects the active branch as it is now, when called. It keeps a copy of the branch's entry list, so entries
+	 * appended later, or a compaction that retires these entries before the call, don't change what it projects, and it
+	 * keeps none of the entries appended later alive.
+	 */
+	deferBranchProjection(): () => SessionProjection {
+		const leafId = this.leafId;
+		const branch = this.activeBranch()?.slice();
+		if (branch === undefined) {
+			const projection = this.buildSessionProjection("model", leafId);
+			return () => projection;
+		}
+		const sessionId = this.sessionId;
+		const recovery = this.recoveryState;
+		return () => {
+			const leaf = branch.at(-1);
+			return buildSessionProjection(
+				branch,
+				leafId,
+				leaf === undefined ? undefined : new Map([[leaf.id, leaf]]),
+				sessionId,
+				branch,
+				"model",
+				undefined,
+				recovery,
+			);
+		};
+	}
+
 	/** Whether an edit on the active branch changes a row still shown in its transcript. */
 	hasContextEdits(): boolean {
 		if (this.contextEdits === 0 || this.leafId === null) return false;
