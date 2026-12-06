@@ -1265,6 +1265,37 @@ export const CONTAINER_MOUNT_FIX =
 	"--device /dev/loop5 --device /dev/loop6 --device /dev/loop7 --security-opt apparmor=unconfined; " +
 	"or set snapshots.mountHelper to a helper on the host that mounts the images.";
 
+/** How to give a container a loop device when every one it was given is in use on the host. */
+const MORE_LOOP_DEVICES_FIX =
+	"Give the container the host's next free loop device as well: on the host, `sudo losetup -f` prints it and creates it if it doesn't exist yet (for example /dev/loop8); add it to the container's flags with --device /dev/loop8. Or free one on the host with `sudo losetup -d /dev/loopN`.";
+
+/**
+ * The loop devices (`/dev/loopN`) this container was given, each with whether the host uses it: `/sys/block` shows the
+ * host's loop devices, and one in use has a backing file. `busy` is `undefined` when that can't be read.
+ */
+async function containerLoopDevices(): Promise<readonly { readonly index: number; readonly busy?: boolean }[]> {
+	const names = await readdir("/dev").catch(() => [] as string[]);
+	const loops: { index: number; busy?: boolean }[] = [];
+	for (const name of names) {
+		const index = /^loop(\d+)$/u.exec(name)?.[1];
+		if (index === undefined) continue;
+		const busy = await readFile(`/sys/block/${name}/loop/backing_file`, "utf8").then(
+			(backing) => backing.trim() !== "",
+			(error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? false : undefined),
+		);
+		loops.push({ index: Number(index), ...(busy !== undefined ? { busy } : {}) });
+	}
+	return loops.sort((a, b) => a.index - b.index);
+}
+
+/** `/dev/loop0 to /dev/loop7` for a run of loop devices, else the devices one by one. */
+function loopDeviceRange(loops: readonly { readonly index: number }[]): string {
+	const first = loops[0]!.index;
+	const last = loops.at(-1)!.index;
+	if (loops.length > 1 && last - first + 1 === loops.length) return `/dev/loop${first} to /dev/loop${last}`;
+	return loops.map((loop) => `/dev/loop${loop.index}`).join(", ");
+}
+
 /** Whether this process runs in a container (Docker, Podman, or a runtime that sets `container`). */
 export async function runsInContainer(): Promise<boolean> {
 	if (process.env.container !== undefined && process.env.container !== "") return true;
@@ -1303,6 +1334,19 @@ async function containerLoopMountRefusal(detail: string): Promise<SnapshotError 
 	const firstLine = detail.split(/\r?\n/u)[0]!.trim();
 	let cause: string | undefined;
 	if (/failed to setup loop device/iu.test(detail)) {
+		const loops = await containerLoopDevices();
+		if (loops.length > 0) {
+			// The flags that pass loop devices are in place; the host just has no free one among them.
+			const allBusy = loops.every((loop) => loop.busy === true);
+			const inUse = allBusy
+				? `Every loop device this container has (${loopDeviceRange(loops)}) is in use, so mount couldn't set one up for the worktree image (${firstLine}).`
+				: `This container has loop devices (${loopDeviceRange(loops)}), but mount couldn't set one up for the worktree image (${firstLine}), as when the host already uses each of them.`;
+			return new SnapshotError({
+				code: "privileges",
+				message: `${inUse} ${MORE_LOOP_DEVICES_FIX}`,
+				retryable: false,
+			});
+		}
 		cause = `This container has /dev/loop-control but not the loop devices themselves (/dev/loop0 and so on), so mount couldn't set one up for the worktree image (${firstLine}).`;
 	} else {
 		const profile = await enforcedAppArmorProfile();
