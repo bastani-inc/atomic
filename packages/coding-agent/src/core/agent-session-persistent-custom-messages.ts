@@ -216,14 +216,17 @@ async function appendDurableDisplayCards(
 ): Promise<void> {
 	const manager = session.sessionManager;
 	const keyOf = (message: CustomMessage) => (message as StageAdmittedCustomMessage).stageAdmissionKey;
-	const writing = pendingCardWrites.get(manager);
-	// A card whose write is already under way completes that write, one card at a time as before.
-	if (messages.length === 1 || messages.some((message) => writing?.has(keyOf(message) ?? "") === true)) {
+	const oneByOne = async () => {
 		for (const message of messages) onSaved(await appendDurableDisplayCard(session, message, delivery), message);
-		return;
-	}
+	};
+	if (messages.length === 1) return oneByOne();
 	const refresh = refreshFailedCustomMessageWrites(session);
 	if (refresh !== undefined) await refresh;
+	// A card whose write is already under way, including one that started while this read the store again, completes
+	// that write, one card at a time as before. Checked after the last await, so no write of these cards can start
+	// between the check and this write's registration below.
+	const writing = pendingCardWrites.get(manager);
+	if (messages.some((message) => writing?.has(keyOf(message) ?? "") === true)) return oneByOne();
 	// A retry after a failed flush completes the occurrences already appended rather than append a second card for them.
 	const keys = new Set(messages.flatMap((message) => keyOf(message) ?? []));
 	const saved = new Map<string, string>();

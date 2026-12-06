@@ -304,6 +304,22 @@ test("concurrent retries of the same protected batch save and reconcile each car
 	}
 });
 
+test("two overlapping batch retries, at once after a failed write, save each card once (#5318)", async () => {
+	const store = new MemorySessionStore();
+	const manager = await SessionManager.create(store, process.cwd());
+	const harness = await childHarness(manager);
+	const keys = { triggerTurn: true, persistWhenStreaming: true, stageAdmissionKeys: ["k0", "k1", "k2"] };
+	const failure = failThirdCardWriteOnce(manager);
+	await assert.rejects(harness.session.sendCustomMessages(messages, keys), (error) => error === failure);
+	// Each retry reads the store again for the failed write before it writes. The second reads it before the first has
+	// written, so it must see that the first is writing its cards rather than save them a second time.
+	await Promise.all([
+		harness.session.sendCustomMessages(messages, keys),
+		harness.session.sendCustomMessages(messages.slice(0, 2), { ...keys, stageAdmissionKeys: ["k0", "k1"] }),
+	]);
+	assertCardsSavedOnce(manager);
+});
+
 test.each(["single", "batch"] as const)(
 	"retrying a completed protected %s while its pause is released starts no empty model turn (#5318)",
 	async (mode) => {
