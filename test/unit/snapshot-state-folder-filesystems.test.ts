@@ -6,6 +6,9 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
 import {
 	readChainMarker,
+	readMountsIndex,
+	readRestoreMarker,
+	registerMountBinding,
 	type WorktreeChainMarker,
 	worktreeStateDir,
 	writeChainMarker,
@@ -20,11 +23,21 @@ import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/ty
  */
 
 const fileSystemTypes = vi.hoisted(() => new Map<string, number>());
+/** Folders whose next lstat reports them missing, as if another process had not created them yet. */
+const missingOnce = vi.hoisted(() => new Set<string>());
 
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
 	return {
 		...actual,
+		lstat: (async (path: Parameters<typeof actual.lstat>[0], options?: Parameters<typeof actual.lstat>[1]) => {
+			if (missingOnce.delete(String(path))) {
+				throw Object.assign(new Error(`ENOENT: no such file or directory, lstat '${String(path)}'`), {
+					code: "ENOENT",
+				});
+			}
+			return actual.lstat(path, options);
+		}) as typeof actual.lstat,
 		statfs: async (path: Parameters<typeof actual.statfs>[0]) => {
 			const real = await actual.statfs(path);
 			const type = fileSystemTypes.get(String(path));
@@ -38,12 +51,14 @@ const FUSE = 0x65735546;
 const OVERLAYFS = 0x794c7630;
 const ZFS = 0x2fc12fc1;
 const UNKNOWN = 0x12345678;
+const ECRYPTFS = 0xf15f;
 const WORKTREE_ID = "wt-0123456789abcdef01234567";
 
 const roots: string[] = [];
 const mounts: string[] = [];
 afterEach(() => {
 	fileSystemTypes.clear();
+	missingOnce.clear();
 	for (const mount of mounts.splice(0)) execFileSync("hdiutil", ["detach", mount, "-force"], { stdio: "ignore" });
 	for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -126,6 +141,15 @@ describe.skipIf(process.platform !== "linux")("snapshot state folders on Linux f
 		assert.match(message, /other accounts can write it \(mode 0777\)/u);
 	});
 
+	test("a folder on eCryptfs is refused, naming eCryptfs", async () => {
+		const imageDir = join(tempRoot(), "images");
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		await writeChainMarker(stateDir, marker(imageDir));
+		fileSystemTypes.set(stateDir, ECRYPTFS);
+		const message = await refusalFrom(readChainMarker(stateDir), stateDir);
+		assert.match(message, /because it is on an eCryptfs file system/u);
+	});
+
 	test("a file system Atomic doesn't know to be a local disk is refused, giving its type", async () => {
 		const imageDir = join(tempRoot(), "images");
 		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
@@ -177,5 +201,23 @@ test.skipIf(process.platform !== "win32")(
 		const message = await refusalFrom(writeChainMarker(stateDir, marker(imageDir)), stateDir);
 		assert.match(message, /because it is on a network share/u);
 		assert.match(await refusalFrom(readChainMarker(stateDir), imageDir), /because it is on a network share/u);
+	},
+);
+
+test.skipIf(process.platform === "win32")(
+	"a marker in a state folder that appears after Atomic found it missing is not read",
+	async () => {
+		const imageDir = join(tempRoot(), "images");
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		await writeChainMarker(stateDir, marker(imageDir));
+		await registerMountBinding(imageDir, join(imageDir, "mnt"), WORKTREE_ID);
+		assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+		missingOnce.add(stateDir);
+		assert.equal(await readChainMarker(stateDir), undefined);
+		missingOnce.add(stateDir);
+		assert.equal(await readRestoreMarker(stateDir), undefined);
+		assert.notDeepEqual(await readMountsIndex(imageDir), {});
+		missingOnce.add(imageDir);
+		assert.deepEqual(await readMountsIndex(imageDir), {});
 	},
 );

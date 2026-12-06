@@ -8,6 +8,7 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	symlinkSync,
 } from "node:fs";
@@ -241,6 +242,59 @@ describe("snapshot state folders are private to this account", () => {
 			const linkedStateDir = worktreeStateDir(linkedImageDir, WORKTREE_ID);
 			await writeChainMarker(linkedStateDir, marker(linkedImageDir));
 			assert.equal((await readChainMarker(linkedStateDir))?.chain, "c1");
+		},
+	);
+
+	test.skipIf(!posix)("a folder reached only through a link's target is checked too", async () => {
+		const base = tempRoot();
+		mkdirSync(join(base, "x"));
+		chmodSync(join(base, "x"), 0o777);
+		mkdirSync(join(base, "y"), { mode: 0o700 });
+		symlinkSync("../y", join(base, "x", "b"));
+		symlinkSync("x/b", join(base, "a"));
+		const imageDir = join(base, "a", "images");
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		// The folder is named as the link's target reaches it, through the real path of the folder holding the link.
+		const refusal = refusalOf(
+			await refusalFrom(writeChainMarker(stateDir, marker(imageDir))),
+			join(realpathSync(base), "x"),
+		);
+		assert.match(refusal.message, /other accounts can write the folder .* above it \(mode 0777\)/u);
+		assert.deepEqual(readdirSync(join(base, "y")), []);
+	});
+
+	/** base/a -> p/q, base/p/q/b -> ../y, base/p/y -> ../w/v, base/w/v -> ../z: base/a/b/images is really base/z/images. */
+	function linkChain(base: string, wMode: number): string {
+		mkdirSync(join(base, "p", "q"), { recursive: true, mode: 0o700 });
+		mkdirSync(join(base, "w"), { mode: 0o700 });
+		chmodSync(join(base, "w"), wMode);
+		mkdirSync(join(base, "z", "images"), { recursive: true, mode: 0o700 });
+		symlinkSync("p/q", join(base, "a"));
+		symlinkSync("../y", join(base, "p", "q", "b"));
+		symlinkSync("../w/v", join(base, "p", "y"));
+		symlinkSync("../z", join(base, "w", "v"));
+		return join(base, "a", "b", "images");
+	}
+
+	test.skipIf(!posix)("a link's relative target is read from the folder the link is really in", async () => {
+		const imageDir = linkChain(tempRoot(), 0o700);
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		await writeChainMarker(stateDir, marker(imageDir));
+		assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+	});
+
+	test.skipIf(!posix)(
+		"a folder other accounts can write on the way to a link's real target is refused, even when the link's spelled folder has a same-named folder",
+		async () => {
+			const base = tempRoot();
+			const imageDir = linkChain(base, 0o777);
+			mkdirSync(join(base, "y"), { mode: 0o700 });
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			const refusal = refusalOf(
+				await refusalFrom(writeChainMarker(stateDir, marker(imageDir))),
+				join(realpathSync(base), "w"),
+			);
+			assert.match(refusal.message, /other accounts can write the folder .* above it \(mode 0777\)/u);
 		},
 	);
 
