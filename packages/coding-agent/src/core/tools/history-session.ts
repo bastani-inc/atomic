@@ -93,6 +93,27 @@ const EXTRA_COUNT_SEQS = 500;
 export const SKIPPED_TYPES: readonly string[] = ["custom", "worktree_snapshot"];
 const PREVIEW_CHARS = 72;
 
+/**
+ * A search that scans at least this many entries because the search index doesn't cover them yet says so. Entries a
+ * session saved a moment ago and that are still being indexed are far fewer, so they don't bring the note.
+ */
+export const UNINDEXED_NOTE_MIN_ENTRIES = 256;
+
+/**
+ * What a search says when it scanned `entries` entries the search index doesn't cover yet: of one session that this
+ * process is indexing now (`indexingNow`), or else of `sessions` sessions, with the command that indexes the rest.
+ */
+export function unindexedNote(entries: number, sessions: number, indexingNow: boolean): string {
+	if (indexingNow)
+		return `this search scanned ${entries} entries that the search index doesn't cover yet; this session is being indexed now, so the same search will be faster in a minute or two`;
+	const where = sessions === 1 ? "" : ` in ${sessions} sessions`;
+	return `this search scanned ${entries} entries${where} that the search index doesn't cover yet. Tip: run \`atomic storage index\` to index the rest of your history now, so later searches are faster; \`atomic storage index status\` shows coverage`;
+}
+
+/** What a search says when the search index can't narrow its pattern, so it scans every entry. */
+export const UNNARROWED_PATTERN_NOTE =
+	"the search index can't narrow this pattern, so this search scans every entry. Tip: include text of 3 or more characters that every match contains, so the index can narrow the search";
+
 export const MULTILINE_WINDOW_NOTE = `multi-line matches are searched up to ${MATCH_SPAN_CHARS / 1024} KB of text or ${WINDOW_MAX_SEQS} entries past where they start, so a longer match is not shown`;
 const WINDOW_CUT_LINE = "\u0001";
 
@@ -1269,6 +1290,8 @@ export interface SessionSearchResult {
 	readonly coveredFromSeq: number;
 	readonly coveredThroughSeq: number;
 	readonly windowCut: boolean;
+	/** Entries the search scanned because the search index doesn't cover them yet, though it could narrow the pattern. */
+	readonly unindexedScanned: number;
 	readonly skipped?: number;
 	readonly stopped?: { readonly reason: BudgetStop; readonly resume: SearchResume };
 	/**
@@ -1346,6 +1369,7 @@ class SessionSearcher {
 	private emittedAny: boolean;
 	private skipped: number | undefined;
 	private moreInEntry: SessionSearchResult["moreInEntry"];
+	private unindexedScanned = 0;
 	private readonly checkpoints: SearchCheckpoint[] = [];
 	private windowCut = false;
 	private windowRowsLeft = WINDOW_MAX_SEQS + 2 * CONTEXT_SPAN_SEQS;
@@ -1397,9 +1421,9 @@ class SessionSearcher {
 				if (this.firstMore !== undefined && pos > this.firstMore.seq + EXTRA_COUNT_SEQS)
 					return this.finish(undefined, false);
 				started = true;
-				const step = this.indexCovers(pos)
-					? await this.searchIndexed(pos, segment.end)
-					: await this.scanPage(pos, segment.end);
+				const indexed = this.indexCovers(pos);
+				const step = indexed ? await this.searchIndexed(pos, segment.end) : await this.scanPage(pos, segment.end);
+				if (!indexed && this.indexNarrows()) this.unindexedScanned += Math.max(0, this.coveredThroughSeq - pos + 1);
 				if ("stop" in step) return this.finish(step.stop);
 				pos = step.next;
 			}
@@ -1460,13 +1484,13 @@ class SessionSearcher {
 			.filter((range) => range.start <= range.end);
 	}
 
+	/** Whether the search index can narrow this search to the entries that can match, where it covers them. */
+	private indexNarrows(): boolean {
+		return this.index !== undefined && !this.multiline && this.search.prefilter !== undefined;
+	}
+
 	private indexCovers(pos: number): boolean {
-		return (
-			!this.multiline &&
-			this.search.prefilter !== undefined &&
-			this.coverage !== undefined &&
-			pos <= this.coverage.indexedSeq
-		);
+		return this.indexNarrows() && this.coverage !== undefined && pos <= this.coverage.indexedSeq;
 	}
 
 	private markExamined(): void {
@@ -2572,6 +2596,7 @@ class SessionSearcher {
 			coveredFromSeq: this.coveredFromSeq,
 			coveredThroughSeq: Math.max(this.coveredFromSeq, this.coveredThroughSeq),
 			windowCut: this.windowCut,
+			unindexedScanned: this.unindexedScanned,
 			...(this.skipped === undefined ? {} : { skipped: this.skipped }),
 			...(stopped ? { stopped } : {}),
 			...(stopped?.reason === "byte" && this.moreInEntry !== undefined ? { moreInEntry: this.moreInEntry } : {}),

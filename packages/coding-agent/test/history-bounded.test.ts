@@ -634,7 +634,11 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 				),
 			);
 			const { router, read, request } = historyOver(store);
-			const first = (await router.search?.("history://sessions/big", request("zephyr-ne+dle"))) ?? "";
+			const scanned = (await router.search?.("history://sessions/big", request("zephyr-ne+dle"))) ?? "";
+			const scanNote =
+				"history://sessions/big:0: [this search scanned 3000 entries that the search index doesn't cover yet. Tip: run `atomic storage index` to index the rest of your history now, so later searches are faster; `atomic storage index status` shows coverage]\n";
+			assert.ok(scanned.startsWith(scanNote), scanned);
+			const first = scanned.slice(scanNote.length);
 			assert.deepEqual(
 				[...first.matchAll(/^history:\/\/sessions\/big:(\d+): /gm)].map((match) => Number(match[1])),
 				[700, 1500, 2900],

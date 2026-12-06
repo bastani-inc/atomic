@@ -279,8 +279,9 @@ A search also reads the entries that the index doesn't cover yet, so a lack of c
 #### How the index stays current {#how-the-index-stays-current}
 
 - **New entries:** An interactive Atomic session indexes each entry it saves about a tenth of a second after it saves it. When many sessions save at once, as subagents do, it indexes them in turns: each turn indexes what one session held when its turn started, so a session that keeps saving doesn't hold up the others. A session's first turn comes ahead of the others, but at most every other turn, so a new session is indexed soon even while many others save, and a session far behind still goes on every second turn. Sessions that `atomic -p`, RPC, or the SDK run don't index what they save: the catch-up in an interactive session indexes those entries later, or run `atomic storage index` after a batch of scripted runs.
-- **Older sessions:** One interactive Atomic session at a time catches up the sessions that the index doesn't cover yet, the most recently modified first. A lease in the store decides which session does this, so on a shared PostgreSQL database one session across all machines does it. After a restart, the catch-up continues where it stopped.
+- **Older sessions:** One interactive Atomic session at a time catches up the sessions that the index doesn't cover yet, the most recently modified first. A lease in the store decides which session does this, so on a shared PostgreSQL database one session across all machines does it. After a restart, the catch-up continues where it stopped. Once it has caught up, it looks again every 10 minutes, so sessions that another program saves meanwhile, such as sessions you import, are indexed within about 10 minutes. To index one sooner, search or open it, or run `atomic storage index`.
 - **Your session, far behind:** When a session that saves entries is far behind in the index, as an old session you resume is, it's indexed 4,096 entries per turn, in turn with the other sessions that save, until it catches up. It doesn't wait for the catch-up of older sessions.
+- **Sessions you open or search:** When you resume, continue, or fork a session that the index doesn't fully cover, the catch-up indexes that session next. A search that reads 256 or more entries of a session that the index doesn't cover yet does the same. The catch-up takes these sessions before other older sessions. It indexes them even while your session keeps saving entries, resting four times as long as each write took (not at all once your session has saved nothing for 30 seconds), while other older sessions wait for a second without saves. A session asked for while the catch-up waits for such a second, or works on an older session, goes first right away: the catch-up checks after each write and each second of waiting, and every 5 seconds for requests from other sessions. The request is kept in the store for an hour, so the session that holds the lease takes it, on this machine or another. While a request stands, asking for the session again changes nothing, and the session keeps its place. The catch-up withdraws the request once the session is indexed. If it couldn't finish the session, for example because another session took over the lease or kept indexing it too, the request stays, and the catch-up tries again in its next pass, until the hour runs out.
 - **PostgreSQL roles:** The owner role creates the lease's table when it opens the database or runs `atomic storage migrate`. Until then, sessions that connect with a runtime role index only the entries they save.
 - **Failures:** If the store fails while Atomic indexes, your session goes on, and searches read the entries that the index doesn't cover. In [debug mode](/development#debugging), the debug log that `/debug` shows records each kind of failure once.
 
@@ -322,6 +323,15 @@ While your session or the machine is busy, the catch-up doubles its sleeps after
 
 To watch the catch-up, run `atomic storage index status` a few seconds apart while it reports less than 100% (a few minutes apart on a large history). While a session catches up, the second line reads `Background indexing: an Atomic session is indexing the rest now.`, and the count of entries indexed goes up. On a history of a few thousand entries the catch-up can finish in seconds. If it reads `Background indexing: paused`, the session that catches up is busy saving entries, and the catch-up goes on once that session pauses.
 
+#### What a search tells you {#search-index-notes}
+
+A search adds one line, labelled `:0:`, when the index didn't help it. The two kinds of line are:
+
+- **Entries the index doesn't cover yet:** A search that reads 256 or more such entries says how many it read. A search of one session that this session is catching up says so: `this session is being indexed now, so the same search will be faster in a minute or two`. Otherwise, the line suggests running `atomic storage index`, and `atomic storage index status` to check coverage. The few entries that a session saved a moment ago and hasn't indexed yet don't bring the line.
+- **Patterns the index can't narrow:** A pattern without text of 3 or more characters that every match contains, such as `q\d{4}`, makes a search read every entry. The line suggests adding such text to the pattern.
+
+Neither line appears when the search covered everything and found nothing, so the search tool reports no matches. Neither line appears when the byte budget is too small for it beside the results.
+
 #### Check and complete the index {#check-the-index}
 
 To see how much of your history the index covers, run the following command:
@@ -330,7 +340,7 @@ To see how much of your history the index covers, run the following command:
 atomic storage index status
 ```
 
-It prints the coverage, for example `Search index: 348 of 71,201 sessions complete, 2,060,590 of 19,036,033 entries indexed (10.8%).`, and whether an interactive session is catching up the rest right now. `Background indexing: paused` means the session that catches up waits until it has a second without saves, as it does while it runs many subagents; it goes on by itself once that session pauses.
+It prints the coverage, for example `Search index: 348 of 71,201 sessions complete, 2,060,590 of 19,036,033 entries indexed (10.8%).`, and whether an interactive session is catching up the rest right now. `atomic storage status` shows the same coverage on its `search index:` line, under Sessions. `Background indexing: paused` means the session that catches up waits until it has a second without saves, as it does while it runs many subagents; it goes on by itself once that session pauses. `Background indexing: idle` means no session is catching up right now: either the index covers everything, or the catch-up looks again within 10 minutes.
 
 To index everything that's left at full speed:
 

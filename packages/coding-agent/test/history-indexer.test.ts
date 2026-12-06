@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -175,6 +175,19 @@ function search(pattern: string, ignoreCase = false, contextBefore = 0, contextA
 	return { pattern, ignoreCase, literal: false, contextBefore, contextAfter };
 }
 
+/**
+ * A search's output without the lines about the search index, which only storage with an index adds: why it can't
+ * narrow a pattern, or how many entries it scanned that the index doesn't cover yet.
+ */
+function withoutIndexNotes(output: string): string {
+	return output
+		.split("\n")
+		.filter(
+			(line) => !/^history:\/\/sessions\/[^:\s]+:0: \[(?:the search index can't|this search scanned)/.test(line),
+		)
+		.join("\n");
+}
+
 /** The same store without its search index: every search scans every entry. */
 function withoutIndex(store: SessionStore): SessionStore {
 	return new Proxy(store, {
@@ -291,7 +304,12 @@ describe("the history search indexer", () => {
 				const url = `history://sessions/${id}`;
 				const expected = (await scanning.search?.(url, request)) ?? "";
 				const actual = (await withIndex.search?.(url, request)) ?? "";
-				assert.equal(actual, expected, `search ${JSON.stringify(pattern)} (ignoreCase ${ignoreCase}) in ${id}`);
+				assert.doesNotMatch(actual, /doesn't cover yet/, `${id} is indexed, so a search of it scans nothing`);
+				assert.equal(
+					withoutIndexNotes(actual),
+					expected,
+					`search ${JSON.stringify(pattern)} (ignoreCase ${ignoreCase}) in ${id}`,
+				);
 				compared++;
 				if (/:\d+: /.test(expected)) found++;
 			}
@@ -316,7 +334,8 @@ describe("the history search indexer", () => {
 			for (const id of ids) {
 				const url = `history://sessions/${id}`;
 				const expected = (await scanning.search?.(url, search(pattern))) ?? "";
-				assert.equal((await withIndex.search?.(url, search(pattern))) ?? "", expected, `${pattern} in ${id}`);
+				const actual = (await withIndex.search?.(url, search(pattern))) ?? "";
+				assert.equal(withoutIndexNotes(actual), expected, `${pattern} in ${id}`);
 			}
 	}
 
@@ -1551,6 +1570,502 @@ describe("the history search indexer", () => {
 			`at most 262,144 characters per transaction, and a part of a long entry no longer: ${Math.max(...writes.map((seen) => seen.chars))}`,
 		);
 		await assertSearchesMatchScans(["long-log"], ["module 49: compiled in 96 ms", "needle"]);
+	});
+
+	/** A user message `text` at `at`, the last entry of a session, which sets when the session was last modified. */
+	function lastEntry(id: string, text: string, at: number): SessionEntry {
+		return {
+			type: "message",
+			id,
+			parentId: null,
+			timestamp: new Date(at).toISOString(),
+			message: { role: "user", content: text, timestamp: at },
+		};
+	}
+
+	it("indexes first a session a search scanned many unindexed entries of, and the search says so", async () => {
+		const next = random(61);
+		await store.create(header("older", BASE), [
+			...randomSession(next, "older", 600, BASE),
+			lastEntry("older-last", "latest", BASE + 50 * 60_000),
+		]);
+		await store.create(header("asked", BASE), [
+			...randomSession(next, "asked", 600, BASE),
+			lastEntry("asked-last", "the asked needle", BASE + 10 * 60_000),
+		]);
+		// The sessions the index writes, in the order it writes them.
+		const writes: string[] = [];
+		const index = store.searchIndex!;
+		const recording: SessionSearchIndex = new Proxy(index, {
+			get(target, key) {
+				if (key === "extend")
+					return (sessionId: string, ...rest: unknown[]) => {
+						writes.push(sessionId);
+						return (target.extend as (...args: unknown[]) => Promise<boolean>)(sessionId, ...rest);
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const recorded = new Proxy(store, {
+			get(target, key) {
+				if (key === "searchIndex") return recording;
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const indexing = startHistoryIndexing(recorded, { backfill: true, backOffWhenBusy: false })!;
+		try {
+			const router = createHistoryRouter({ cwd: PROJECT, sessionStore: () => recorded, budget: WIDE_BUDGET });
+			const output = (await router.search?.("history://sessions/asked", search("asked needle"))) ?? "";
+			assert.match(output, /history:\/\/sessions\/asked:601: the asked needle/);
+			assert.match(
+				output,
+				/:0: \[this search scanned 601 entries that the search index doesn't cover yet; this session is being indexed now, so the same search will be faster in a minute or two\]/,
+			);
+			const started = performance.now();
+			while ((await coverageOf(store, "asked"))!.indexedSeq < 601 || !writes.includes("older")) {
+				assert.ok(performance.now() - started < 30_000, "the catch-up indexed both sessions");
+				await sleep(20);
+			}
+			const firstOlder = writes.indexOf("older");
+			assert.ok(firstOlder > 0, "the asked-for session was written first");
+			assert.ok(
+				writes.slice(0, firstOlder).every((sessionId) => sessionId === "asked") &&
+					!writes.slice(firstOlder).includes("asked"),
+				`every write of the asked-for session came before the more recent session's: ${writes.join(", ")}`,
+			);
+			const again = (await router.search?.("history://sessions/asked", search("asked needle"))) ?? "";
+			assert.doesNotMatch(again, /search index/, "an indexed session's search has nothing to say about it");
+		} finally {
+			await indexing.stop();
+		}
+	});
+
+	it("asks once for a session that is opened while its index lags, and not for an indexed one", async () => {
+		const next = random(67);
+		await store.create(header("opened", BASE), randomSession(next, "opened", 300, BASE));
+		await store.create(header("indexed", BASE), randomSession(next, "indexed", 300, BASE));
+		await indexSessionHistory(store, "indexed");
+		const index = store.searchIndex!;
+		let requests = 0;
+		const counted: SessionSearchIndex = new Proxy(index, {
+			get(target, key) {
+				if (key === "requestIndexing")
+					return (...args: Parameters<NonNullable<SessionSearchIndex["requestIndexing"]>>) => {
+						requests++;
+						return target.requestIndexing!(...args);
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const watched = new Proxy(store, {
+			get(target, key) {
+				if (key === "searchIndex") return counted;
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		// Without a catch-up of its own, the request stays in the store for whichever process catches up.
+		const indexing = startHistoryIndexing(watched)!;
+		try {
+			for (let open = 0; open < 3; open++) {
+				await store.readResume("opened");
+				await store.readResume("indexed");
+			}
+			const started = performance.now();
+			while ((await index.indexingRequests!(10)).length === 0) {
+				assert.ok(performance.now() - started < 5_000, "opening the session asked for it");
+				await sleep(20);
+			}
+			await sleep(200);
+			assert.deepEqual(
+				(await index.indexingRequests!(10)).map((request) => request.sessionId),
+				["opened"],
+			);
+			assert.equal(requests, 1, "three opens asked once");
+		} finally {
+			await indexing.stop();
+		}
+		const catchingUp = startHistoryIndexing(store, { backfill: true, backOffWhenBusy: false })!;
+		try {
+			const started = performance.now();
+			while ((await coverageOf(store, "opened"))!.indexedSeq < 300) {
+				assert.ok(performance.now() - started < 20_000, "the catch-up indexed the session asked for");
+				await sleep(50);
+			}
+			assert.deepEqual(
+				await index.indexingRequests!(10),
+				[],
+				"the request is withdrawn once the session is indexed",
+			);
+		} finally {
+			await catchingUp.stop();
+		}
+	});
+
+	it("gives way, between its writes to an older session, to a session another process asks for", async () => {
+		const next = random(71);
+		await store.create(header("big", BASE), [
+			...randomSession(next, "big", 10_000, BASE),
+			lastEntry("big-last", "latest", BASE + 50 * 60_000),
+		]);
+		await store.create(header("asked", BASE), randomSession(next, "asked", 300, BASE));
+		const otherDatabase = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
+		const other = await SqlSessionStore.open(otherDatabase);
+		const catchingUp = startHistoryIndexing(store, { backfill: true, backOffWhenBusy: false })!;
+		const asking = startHistoryIndexing(other)!;
+		try {
+			const started = performance.now();
+			while ((await coverageOf(store, "big"))!.indexedSeq === 0) {
+				assert.ok(performance.now() - started < 30_000, "the catch-up started on the big session");
+				await sleep(50);
+			}
+			assert.equal(asking.prioritize("asked"), false, "the asking process catches up nothing itself");
+			const asked = performance.now();
+			while ((await coverageOf(store, "asked"))!.indexedSeq < 300) {
+				assert.ok(performance.now() - asked < 20_000, "the catch-up took the asked-for session");
+				await sleep(50);
+			}
+			const reached = (await coverageOf(store, "big"))!.indexedSeq;
+			assert.ok(reached < 10_001, `it gave way before finishing the big session (at ${reached})`);
+			const resumed = performance.now();
+			while ((await coverageOf(store, "big"))!.indexedSeq <= reached) {
+				assert.ok(performance.now() - resumed < 20_000, "it went on with the big session afterwards");
+				await sleep(50);
+			}
+		} finally {
+			await Promise.all([catchingUp.stop(), asking.stop()]);
+			await other.close();
+			await otherDatabase.close();
+		}
+	});
+
+	it("`atomic storage status` shows how much of the history the index covers", async () => {
+		const next = random(79);
+		await store.create(header("covered", BASE), randomSession(next, "covered", 300, BASE));
+		await store.create(header("left", BASE), randomSession(next, "left", 200, BASE));
+		await indexSessionHistory(store, "covered");
+		const agentDir = join(dir, "agent");
+		mkdirSync(agentDir, { recursive: true });
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({ sessions: { storage: { path: join(dir, "sessions.sqlite") } } }),
+		);
+		const saved = ["ATOMIC_STORAGE", "ATOMIC_SESSIONS_STORAGE", "ATOMIC_CODING_AGENT_SESSION_DIR"].map(
+			(name) => [name, process.env[name]] as const,
+		);
+		for (const [name] of saved) delete process.env[name];
+		try {
+			const run = async (...args: string[]) => {
+				const out: string[] = [];
+				await runStorageCommand(["status", ...args], { cwd: dir, agentDir, log: (line) => out.push(line) });
+				return out;
+			};
+			const text = await run();
+			assert.ok(
+				text.includes(
+					"  search index: 1 of 2 sessions complete, 300 of 500 entries indexed (60%); background indexing idle",
+				),
+				text.join("\n"),
+			);
+			const sessions = JSON.parse((await run("--json")).join("\n")).domains.find(
+				(domain: { domain: string }) => domain.domain === "sessions",
+			);
+			assert.deepEqual(sessions.searchIndex, {
+				sessions: 2,
+				completeSessions: 1,
+				entries: 500,
+				indexedEntries: 300,
+				percent: 60,
+				backgroundIndexing: "idle",
+			});
+		} finally {
+			for (const [name, value] of saved) if (value !== undefined) process.env[name] = value;
+		}
+	});
+
+	it("keeps a request to index a session next when the lease goes to another process before the session is indexed", async () => {
+		const next = random(83);
+		await store.create(header("asked", BASE), randomSession(next, "asked", 1_000, BASE));
+		await store.searchIndex!.requestIndexing!("asked", 60 * 60_000);
+		const otherDatabase = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
+		const other = await SqlSessionStore.open(otherDatabase);
+		let reached!: () => void;
+		let release!: () => void;
+		const atRead = new Promise<void>((resolve) => {
+			reached = resolve;
+		});
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let held = false;
+		// The holder's first page read of the asked-for session waits, as a slow disk or a paused process would make it.
+		const slow = new Proxy(other, {
+			get(target, key) {
+				if (key === "readEntryRange")
+					return async (...args: Parameters<NonNullable<SessionStore["readEntryRange"]>>) => {
+						if (!held) {
+							held = true;
+							reached();
+							await gate;
+						}
+						return target.readEntryRange(...args);
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const indexing = startHistoryIndexing(slow, { backfill: true, backOffWhenBusy: false })!;
+		try {
+			await atRead;
+			// Another process takes the lease before the holder's first write.
+			await database.run(
+				"UPDATE session_search_lease SET holder = 'another', expires_at = expires_at + 600000 WHERE name = 'backfill'",
+			);
+			release();
+			await sleep(1_500);
+			assert.equal((await coverageOf(store, "asked"))!.indexedSeq, 0, "the old holder wrote nothing");
+			assert.deepEqual(
+				(await store.searchIndex!.indexingRequests!(10)).map((request) => request.sessionId),
+				["asked"],
+				"the request stays for the process that holds the lease now",
+			);
+		} finally {
+			release();
+			await indexing.stop();
+			await other.close();
+			await otherDatabase.close();
+		}
+	});
+
+	it("withdraws only the request it served, not a later one for the same session", async () => {
+		const index = store.searchIndex!;
+		await store.create(header("again", BASE), randomSession(random(89), "again", 10, BASE));
+		await index.requestIndexing!("again", 30 * 60_000);
+		const [served] = await index.indexingRequests!(10);
+		// The request runs out and the session is asked for again: a request of its own.
+		await database.run("UPDATE session_search_lease SET expires_at = 0 WHERE name = 'next:again'");
+		await index.requestIndexing!("again", 60 * 60_000);
+		await index.dropIndexingRequest!("again", served!.version);
+		assert.deepEqual(
+			(await index.indexingRequests!(10)).map((request) => request.sessionId),
+			["again"],
+			"the later request stays",
+		);
+		const [later] = await index.indexingRequests!(10);
+		await index.dropIndexingRequest!("again", later!.version);
+		assert.deepEqual(await index.indexingRequests!(10), []);
+	});
+
+	it("leaves a request another process makes while it indexes the session it asked for itself", async () => {
+		const next = random(97);
+		await store.create(header("mine", BASE), randomSession(next, "mine", 1_000, BASE));
+		const index = store.searchIndex!;
+		let reached!: () => void;
+		let release!: () => void;
+		const atRead = new Promise<void>((resolve) => {
+			reached = resolve;
+		});
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let held = false;
+		// This process's own request doesn't reach the store, so its catch-up never reads one for the session.
+		const localOnly: SessionSearchIndex = new Proxy(index, {
+			get(target, key) {
+				if (key === "requestIndexing") return async () => {};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const slow = new Proxy(store, {
+			get(target, key) {
+				if (key === "searchIndex") return localOnly;
+				if (key === "readEntryRange")
+					return async (...args: Parameters<NonNullable<SessionStore["readEntryRange"]>>) => {
+						if (!held) {
+							held = true;
+							reached();
+							await gate;
+						}
+						return target.readEntryRange(...args);
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const indexing = startHistoryIndexing(slow, { backfill: true, backOffWhenBusy: false })!;
+		try {
+			assert.equal(indexing.prioritize("mine"), true);
+			await atRead;
+			// Another process asks for the session while this one reads its first page.
+			await index.requestIndexing!("mine", 60 * 60_000);
+			release();
+			const started = performance.now();
+			while ((await coverageOf(store, "mine"))!.indexedSeq < 1_000) {
+				assert.ok(performance.now() - started < 20_000, "the session was indexed");
+				await sleep(20);
+			}
+			await sleep(200);
+			assert.deepEqual(
+				(await index.indexingRequests!(10)).map((request) => request.sessionId),
+				["mine"],
+				"the other process's request stays for the turn that reads it",
+			);
+		} finally {
+			release();
+			await indexing.stop();
+		}
+	});
+
+	it("doesn't try again in the same pass a session asked for next whose indexing failed, even from the backlog", async () => {
+		const next = random(101);
+		await store.create(header("broken", BASE), randomSession(next, "broken", 300, BASE));
+		await store.create(header("fine", BASE), randomSession(next, "fine", 300, BASE));
+		await store.searchIndex!.requestIndexing!("broken", 60 * 60_000);
+		let attempts = 0;
+		const failing = new Proxy(store, {
+			get(target, key) {
+				if (key === "readEntryRange")
+					return async (...args: Parameters<NonNullable<SessionStore["readEntryRange"]>>) => {
+						if (args[0] === "broken") {
+							attempts++;
+							throw new Error("the disk failed");
+						}
+						return target.readEntryRange(...args);
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const errors: string[] = [];
+		const indexing = startHistoryIndexing(failing, {
+			backfill: true,
+			backOffWhenBusy: false,
+			onError: (error) => errors.push(error.message),
+		})!;
+		try {
+			const started = performance.now();
+			while ((await coverageOf(store, "fine"))!.indexedSeq < 300) {
+				assert.ok(performance.now() - started < 20_000, "the catch-up went on with the other session");
+				await sleep(20);
+			}
+			await sleep(300);
+			assert.equal(attempts, 1, "one try in this pass");
+			assert.deepEqual(
+				(await store.searchIndex!.indexingRequests!(10)).map((request) => request.sessionId),
+				["broken"],
+				"the request stays for a later pass",
+			);
+			assert.ok(
+				errors.some((message) => message.includes("the disk failed")),
+				errors.join("\n"),
+			);
+		} finally {
+			await indexing.stop();
+		}
+	});
+
+	it("indexes a session asked for next even while its own session keeps saving", async () => {
+		const next = random(107);
+		await store.create(header("asked", BASE), randomSession(next, "asked", 600, BASE));
+		await store.create(header("older", BASE), randomSession(next, "older", 600, BASE));
+		await store.create(header("busy", BASE), randomSession(next, "busy", 2, BASE));
+		const indexing = startHistoryIndexing(store, { backfill: true, backOffWhenBusy: false })!;
+		try {
+			let written = 2;
+			const save = async () => {
+				await store.append("busy", randomSession(next, `busy-${written}`, 1, BASE + written * 1000), {
+					expectSeq: written,
+				});
+				written++;
+			};
+			await save();
+			assert.equal(indexing.prioritize("asked"), true);
+			const started = performance.now();
+			// A save every 200 ms, as a session running many subagents saves: the catch-up of older sessions waits.
+			while ((await coverageOf(store, "asked"))!.indexedSeq < 600) {
+				assert.ok(performance.now() - started < 30_000, "the asked-for session was indexed while saves went on");
+				await save();
+				await sleep(200);
+			}
+			assert.equal((await coverageOf(store, "older"))!.indexedSeq, 0, "the older session still waits for a pause");
+		} finally {
+			await indexing.stop();
+		}
+	});
+
+	for (const from of ["this process", "another process"] as const)
+		it(`indexes a session asked for next by ${from} after the catch-up has paused for a busy session`, async () => {
+			const next = random(109);
+			await store.create(header("older", BASE), randomSession(next, "older", 2_000, BASE));
+			await store.create(header("asked", BASE), randomSession(next, "asked", 600, BASE));
+			await store.create(header("busy", BASE), randomSession(next, "busy", 2, BASE));
+			const indexing = startHistoryIndexing(store, { backfill: true, backOffWhenBusy: false })!;
+			const otherDatabase = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
+			const other = await SqlSessionStore.open(otherDatabase);
+			try {
+				let written = 2;
+				const save = async () => {
+					await store.append("busy", randomSession(next, `busy-${written}`, 1, BASE + written * 1000), {
+						expectSeq: written,
+					});
+					written++;
+				};
+				const started = performance.now();
+				// A save every 200 ms, as a session running many subagents saves, until the catch-up says it is paused.
+				while ((await historyBackfillState(store)) !== "paused") {
+					assert.ok(performance.now() - started < 30_000, "the catch-up paused");
+					await save();
+					await sleep(200);
+				}
+				if (from === "this process") assert.equal(indexing.prioritize("asked"), true);
+				else await other.searchIndex!.requestIndexing!("asked", 60 * 60_000);
+				const asked = performance.now();
+				while ((await coverageOf(store, "asked"))!.indexedSeq < 600) {
+					assert.ok(performance.now() - asked < 20_000, "the asked-for session was indexed while saves went on");
+					await save();
+					await sleep(200);
+				}
+				assert.equal(
+					(await coverageOf(store, "older"))!.indexedSeq,
+					0,
+					"the older session still waits for a pause",
+				);
+			} finally {
+				await indexing.stop();
+				await other.close();
+				await otherDatabase.close();
+			}
+		});
+
+	it("searches without waiting for a request to index a session next", async () => {
+		const next = random(73);
+		await store.create(header("slow", BASE), [
+			...randomSession(next, "slow", 400, BASE),
+			lastEntry("slow-last", "the slow needle", BASE + 10 * 60_000),
+		]);
+		const index = store.searchIndex!;
+		const hanging: SessionSearchIndex = new Proxy(index, {
+			get(target, key) {
+				if (key === "requestIndexing") return () => new Promise<void>(() => {});
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const hangingStore = new Proxy(store, {
+			get(target, key) {
+				if (key === "searchIndex") return hanging;
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const router = createHistoryRouter({ cwd: PROJECT, sessionStore: () => hangingStore, budget: WIDE_BUDGET });
+		const output = (await router.search?.("history://sessions/slow", search("slow needle"))) ?? "";
+		assert.match(output, /history:\/\/sessions\/slow:401: the slow needle/);
+		assert.match(output, /Tip: run `atomic storage index` to index the rest of your history now/);
 	});
 
 	it("indexes again from the start after the text format changes", async () => {

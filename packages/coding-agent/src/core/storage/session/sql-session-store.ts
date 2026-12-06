@@ -7357,6 +7357,8 @@ $grant$`);
 		return this.resumeWindow(sessionId, leafId, throughSeq, options);
 	}
 	readResume(sessionId: string, leafId?: string, options?: { deferChildRecords: true }): Promise<SessionResume> {
+		// Opening a session to resume, continue or fork it: what keeps the search index current indexes it soon.
+		this.searchIndex?.noteOpened(sessionId);
 		return this.resumeWindow(sessionId, leafId, undefined, options);
 	}
 	private async resumeWindow(

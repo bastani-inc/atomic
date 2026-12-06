@@ -459,6 +459,12 @@ export function formatStorageStatus(status: StorageStatus): string[] {
 			if (probe.library !== undefined) lines.push(`  library:     ${probe.library}`);
 			lines.push(`  connection:  ${probe.connection.status} (${probe.connection.detail})`);
 		}
+		const index = domain.searchIndex;
+		if (index !== undefined) {
+			lines.push(
+				`  search index: ${countFormat.format(index.completeSessions)} of ${countFormat.format(index.sessions)} sessions complete, ${countFormat.format(index.indexedEntries)} of ${countFormat.format(index.entries)} entries indexed (${index.percent}%); background indexing ${index.backgroundIndexing}`,
+			);
+		}
 		if (domain.multiNode !== undefined) lines.push(`  multi-node:  ${domain.multiNode}`);
 		if (domain.liveBrokers !== undefined) {
 			lines.push(
