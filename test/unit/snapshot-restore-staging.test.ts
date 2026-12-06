@@ -74,7 +74,7 @@ async function stateDirOf(sandbox: SnapshotSandbox, mountPoint: string): Promise
 
 function manifestOf(sandbox: SnapshotSandbox, snapshotId: string) {
 	return JSON.parse(readFileSync(join(sandbox.storeDir, "manifests", `${snapshotId}.json`), "utf8")) as {
-		diff: { chunks: { dataKey: string }[] };
+		diff: { buckets: { layers: { dataKey: string }[] }[] };
 	};
 }
 
@@ -104,7 +104,7 @@ describe("restore stages and verifies before replacing the worktree image", () =
 		});
 		writeImageBlock(initB.imagePath, BLOCK * 9, 0x42);
 		const before = imageIdentity(initB.imagePath);
-		const chunkKey = manifestOf(env.sandbox, env.gen1.snapshotId).diff.chunks[0]!.dataKey;
+		const chunkKey = manifestOf(env.sandbox, env.gen1.snapshotId).diff.buckets[0]!.layers[0]!.dataKey;
 		rmSync(join(env.sandbox.storeDir, ...chunkKey.split("/")));
 		const callsBefore = env.mock.calls.length;
 

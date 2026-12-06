@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { chmodSync, cpSync, existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { zstdDecompressSync } from "node:zlib";
 import { afterEach, describe, test } from "vitest";
 import {
 	forkSnapshot,
@@ -45,6 +47,13 @@ async function twoGenerations() {
 	const gen2 = await saveSnapshot({ cwd: mountA, chain: SOURCE, ...common });
 	if (!gen2.saved) throw gen2.error;
 	return { sandbox, mock, snapshots, common, prepared, mountA, imageA: initA.imagePath, gen1, gen2 };
+}
+
+/** Every file under `root`, at any depth. */
+function storedFiles(root: string): string[] {
+	return readdirSync(root, { recursive: true, withFileTypes: true })
+		.filter((entry) => entry.isFile())
+		.map((entry) => join(entry.parentPath, entry.name));
 }
 
 function forkTempLeftovers(imageDir: string): string[] {
@@ -201,6 +210,107 @@ describe("forking a stored generation", () => {
 		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xa2));
 	});
 
+	test("a fork into another storage location copies none of the bytes that later saves replaced", async () => {
+		const env = await twoGenerations();
+		const replaced = Buffer.alloc(BLOCK, 0xa1);
+		const holds = (root: string, bytes: Buffer): boolean =>
+			storedFiles(root).some((file) => {
+				const stored = readFileSync(file);
+				const zstd = stored.subarray(0, 4).equals(Buffer.from([0x28, 0xb5, 0x2f, 0xfd]));
+				return (zstd ? zstdDecompressSync(stored) : stored).includes(bytes);
+			});
+		// Generation 2 stores only its new block 4 and keeps generation 1's block 4 below it.
+		assert.equal(holds(join(env.sandbox.storeDir, "data"), replaced), true);
+
+		const otherDir = join(env.sandbox.root, "fresh-store");
+		const other = { ...env.snapshots, storage: pathToFileURL(otherDir).toString() };
+		const forked = await forkSnapshot({
+			fromChain: SOURCE,
+			chain: "elsewhere",
+			fromSnapshots: env.snapshots,
+			snapshots: other,
+			agentDir: env.sandbox.agentDir,
+			env: {},
+		});
+
+		assert.equal(holds(join(otherDir, "data"), replaced), false);
+		const manifest = JSON.parse(readFileSync(join(otherDir, "manifests", `${forked.snapshotId}.json`), "utf8")) as {
+			diff: { buckets: { layers: { generation: number }[] }[] };
+		};
+		for (const bucket of manifest.diff.buckets)
+			assert.deepEqual(
+				bucket.layers.map((l) => l.generation),
+				[1],
+			);
+		const woke = await restoreSnapshot({
+			cwd: env.sandbox.mount("w"),
+			chain: "elsewhere",
+			snapshots: other,
+			agentDir: env.sandbox.agentDir,
+			env: {},
+		});
+		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xa2));
+	});
+
+	test("a fork into another storage location copies no stored object without checking the bytes it holds", async () => {
+		const env = await twoGenerations();
+		// The source manifest names, for bucket 0, one layer whose stored object holds other bytes than the bucket's.
+		const manifestPath = join(env.sandbox.storeDir, "manifests", `${env.gen2.snapshotId}.json`);
+		const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+		const bucket = manifest.diff.buckets[0];
+		const planted = Buffer.alloc(bucket.rawBytes, 0x5c);
+		const plantedSha256 = createHash("sha256").update(planted).digest("hex");
+		const plantedKey = `data/sha256/${plantedSha256.slice(0, 2)}/${plantedSha256}`;
+		mkdirSync(join(env.sandbox.storeDir, ...plantedKey.split("/").slice(0, -1)), { recursive: true });
+		writeFileSync(join(env.sandbox.storeDir, ...plantedKey.split("/")), planted);
+		const replacedKeys = new Set(bucket.layers.map((l: { dataKey: string }) => l.dataKey));
+		manifest.diff.storedBytes +=
+			planted.byteLength - bucket.layers.reduce((n: number, l: { dataBytes: number }) => n + l.dataBytes, 0);
+		bucket.layers = [
+			{
+				ranges: bucket.ranges,
+				dataKey: plantedKey,
+				dataSha256: plantedSha256,
+				dataBytes: planted.byteLength,
+				encoding: "none",
+				rawSha256: bucket.rawSha256,
+				rawBytes: bucket.rawBytes,
+				generation: manifest.generation,
+			},
+		];
+		manifest.blobs = [...manifest.blobs.filter((k: string) => !replacedKeys.has(k)), plantedKey].sort();
+		const manifestBytes = Buffer.from(JSON.stringify(manifest));
+		writeFileSync(manifestPath, manifestBytes);
+		const headPath = join(env.sandbox.storeDir, "heads", `${SOURCE}.json`);
+		const head = JSON.parse(readFileSync(headPath, "utf8"));
+		head.manifestSha256 = createHash("sha256").update(manifestBytes).digest("hex");
+		writeFileSync(headPath, JSON.stringify(head));
+
+		const otherDir = join(env.sandbox.root, "checked-store");
+		const other = { ...env.snapshots, storage: pathToFileURL(otherDir).toString() };
+		await assert.rejects(
+			forkSnapshot({
+				fromChain: SOURCE,
+				chain: "checked",
+				fromSnapshots: env.snapshots,
+				snapshots: other,
+				agentDir: env.sandbox.agentDir,
+				env: {},
+			}),
+			(error) => isSnapshotError(error) && error.code === "corrupt",
+		);
+		const target = await listSnapshotGenerations({
+			cwd: env.mountA,
+			chain: "checked",
+			snapshots: other,
+			agentDir: env.sandbox.agentDir,
+			env: {},
+		});
+		assert.deepEqual(target.generations, []);
+		assert.equal(existsSync(join(otherDir, ...plantedKey.split("/"))), false);
+	});
+
 	test("re-uses objects already in the target store and reports a missing source object", async () => {
 		const env = await twoGenerations();
 		const otherDir = join(env.sandbox.root, "other-store");
@@ -218,8 +328,8 @@ describe("forking a stored generation", () => {
 
 		const manifest = JSON.parse(
 			readFileSync(join(env.sandbox.storeDir, "manifests", `${env.gen2.snapshotId}.json`), "utf8"),
-		) as { diff: { chunks: { dataKey: string }[] } };
-		const chunkKey = manifest.diff.chunks[0]!.dataKey;
+		) as { diff: { buckets: { layers: { dataKey: string }[] }[] } };
+		const chunkKey = manifest.diff.buckets[0]!.layers[0]!.dataKey;
 		rmSync(join(env.sandbox.storeDir, ...chunkKey.split("/")));
 		const coldDir = join(env.sandbox.root, "cold-store");
 		await assert.rejects(

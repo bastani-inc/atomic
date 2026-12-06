@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, test } from "vitest";
-import { validateImageManifestV3 } from "../../packages/coding-agent/src/core/snapshots/capture.js";
+import { validateImageManifest } from "../../packages/coding-agent/src/core/snapshots/capture.js";
 import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/index.js";
 
-describe("strict manifest v3 schema", () => {
+describe("strict manifest schema", () => {
 	test("rejects unexpected top-level fields on stored manifests", () => {
 		assert.throws(
 			() =>
-				validateImageManifestV3(
+				validateImageManifest(
 					{
-						version: 3,
+						version: 4,
 						snapshotId: "snap-strict-1",
 						padding: "x",
 					} as never,

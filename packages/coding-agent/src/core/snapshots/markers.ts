@@ -82,7 +82,7 @@ export interface WorktreeChainMarker {
 	readonly imageFormat: WorktreeImageFormat;
 	readonly imageBytes: number;
 	readonly engine?: BlockdiffActiveEngine;
-	readonly lastRawBdiffSha256?: string;
+	readonly lastContentSha256?: string;
 	readonly imageStamp?: BackingFileStatStamp;
 	/**
 	 * Digest of the mounted worktree's listing while it held exactly this generation's content (see

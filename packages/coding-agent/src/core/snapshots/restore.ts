@@ -1,6 +1,6 @@
 /**
  * Disk-image worktree restore, rollback (`rollbackSnapshot` / `restore --generation N`),
- * and fork (`forkSnapshot` / `atomic snapshots fork`) on chunked Manifest v3:
+ * and fork (`forkSnapshot` / `atomic snapshots fork`) on layered Manifest v4 (Manifest v3 loads as one layer per bucket):
  *
  * - Refuses cross-OS or mismatched `imageFormat` before touching mounts or chain heads.
  * - Claim-free wakes: waking the current head leaves the store head at generation `G`;
@@ -36,7 +36,7 @@ import {
 	toOpenSnapshotObjectStoreOptions,
 } from "../snapshot-storage/index.js";
 import { ensureLocalBaseImage } from "./base-image.js";
-import { reassembleBdiffFromChunks, runBounded } from "./bdiff-chunks.js";
+import { bucketDataObjects, flattenBucket, reassembleBdiffFromBuckets, runBounded } from "./bdiff-chunks.js";
 import {
 	assertHeadMatchesManifest,
 	assertHistoryRecordMatchesManifest,
@@ -45,14 +45,14 @@ import {
 	assertWorktreeImagePathOption,
 	extractChainHistory,
 	formatHeadAdvancedMessage,
-	loadImageManifestV3,
+	loadImageManifest,
 	mintWorktreeChainId,
 	recordedImagePath,
 	resolveChainKey,
 	resolveEffectiveSnapshotConfig,
 	type SnapshotCliLayerOptions,
 	saveSnapshotInternal,
-	validateImageManifestV3,
+	validateImageManifest,
 } from "./capture.js";
 import {
 	assertImageHostRoom,
@@ -100,7 +100,9 @@ import {
 	sameFileContentStamp,
 } from "./restore-slot.js";
 import {
-	type BlockdiffImageManifestV3,
+	type BlockdiffImageManifest,
+	type BlockdiffManifestBucket,
+	type BlockdiffManifestLayer,
 	type ForkSnapshotOptions,
 	type ForkSnapshotReport,
 	type RestoreSnapshotOptions,
@@ -196,8 +198,8 @@ function parseExpectOption(explicit: unknown, env: NodeJS.ProcessEnv | undefined
 }
 
 function withoutLineage(
-	manifest: BlockdiffImageManifestV3,
-): Omit<BlockdiffImageManifestV3, "forkedFrom" | "rolledBackFromGeneration" | "attestation"> {
+	manifest: BlockdiffImageManifest,
+): Omit<BlockdiffImageManifest, "forkedFrom" | "rolledBackFromGeneration" | "attestation"> {
 	const {
 		forkedFrom: _forkedFrom,
 		rolledBackFromGeneration: _rolledBackFromGeneration,
@@ -704,9 +706,9 @@ async function restoreSnapshotAttempt(
 			);
 		};
 
-		let headManifest: BlockdiffImageManifestV3;
+		let headManifest: BlockdiffImageManifest;
 		try {
-			headManifest = await loadImageManifestV3(
+			headManifest = await loadImageManifest(
 				store,
 				headState.head.snapshotId,
 				headState.head.manifestSha256,
@@ -736,7 +738,7 @@ async function restoreSnapshotAttempt(
 			manifestToApply =
 				record.snapshotId === headManifest.snapshotId
 					? headManifest
-					: await loadImageManifestV3(store, record.snapshotId, record.manifestSha256, options.signal, {
+					: await loadImageManifest(store, record.snapshotId, record.manifestSha256, options.signal, {
 							chain,
 							generation: record.generation,
 						});
@@ -1151,7 +1153,7 @@ async function restoreSnapshotAttempt(
 				});
 			}
 			requiredRollbackObjects.push(
-				...manifestToApply.diff.chunks.map((c) => ({ key: c.dataKey, sha256: c.dataSha256 })),
+				...bucketDataObjects(manifestToApply.diff.buckets).map((o) => ({ key: o.key, sha256: o.sha256 })),
 			);
 			const storeRef = store;
 			await runBounded(
@@ -1227,11 +1229,11 @@ async function restoreSnapshotAttempt(
 		const reassembledBdiffPath = join(tempDir, "reassembled.bdiff");
 		emitProgress({ phase: "diff-download", bytesDone: 0, bytesTotal: manifestToApply.diff.storedBytes });
 		try {
-			await reassembleBdiffFromChunks(store, {
+			await reassembleBdiffFromBuckets(store, {
 				targetSize: manifestToApply.imageBytes,
 				baseSize: manifestToApply.base.imageBytes,
 				chunkSizeBytes: manifestToApply.diff.chunkSizeBytes,
-				chunks: manifestToApply.diff.chunks,
+				buckets: manifestToApply.diff.buckets,
 				outBdiffPath: reassembledBdiffPath,
 				maxDiffBytes: config.maxDiffBytes,
 				onChunkDone: (_chunk, done, total) =>
@@ -1713,7 +1715,7 @@ async function restoreSnapshotAttempt(
 							? fullHistory.slice(Math.max(0, fullHistory.length - Math.max(0, config.keepGenerations - 1)))
 							: fullHistory;
 
-					const rollbackManifest: BlockdiffImageManifestV3 = {
+					const rollbackManifest: BlockdiffImageManifest = {
 						...withoutLineage(manifestToApply),
 						chain,
 						snapshotId: newSnapshotId,
@@ -1723,10 +1725,12 @@ async function restoreSnapshotAttempt(
 						rolledBackFromGeneration: targetGenNumber,
 						history: keptHistory,
 						blobs: hasExternalBaseStore
-							? [...new Set(manifestToApply.diff.chunks.map((c) => c.dataKey))].sort()
+							? bucketDataObjects(manifestToApply.diff.buckets)
+									.map((o) => o.key)
+									.sort()
 							: manifestToApply.blobs,
 					};
-					validateImageManifestV3(rollbackManifest, newSnapshotId);
+					validateImageManifest(rollbackManifest, newSnapshotId);
 					const rollbackManifestBytes = new TextEncoder().encode(JSON.stringify(rollbackManifest));
 					const rollbackManifestKey = manifestObjectKey(newSnapshotId);
 					const halfGraceMs = Math.floor((DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) / 2);
@@ -1879,7 +1883,7 @@ async function restoreSnapshotAttempt(
 				imageFormat: localFormat,
 				imageBytes: applied.targetSize,
 				engine: manifestToApply.engine,
-				lastRawBdiffSha256: manifestToApply.diff.rawBdiffSha256,
+				lastContentSha256: manifestToApply.diff.contentSha256,
 				...(restoredStamp ? { imageStamp: restoredStamp } : {}),
 				...(worktreeListingDigest ? { worktreeListingDigest } : {}),
 				updatedAt: isOlderThanHead ? restoreTimeIso : manifestToApply.createdAt,
@@ -2141,7 +2145,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 			});
 		}
 		assertValidChainHead(sourceHead.head, options.fromChain);
-		const sourceHeadManifest = await loadImageManifestV3(
+		const sourceHeadManifest = await loadImageManifest(
 			sourceStore,
 			sourceHead.head.snapshotId,
 			sourceHead.head.manifestSha256,
@@ -2166,7 +2170,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 		const sourceManifest =
 			sourceRecord.snapshotId === sourceHeadManifest.snapshotId
 				? sourceHeadManifest
-				: await loadImageManifestV3(
+				: await loadImageManifest(
 						sourceStore,
 						sourceRecord.snapshotId,
 						sourceRecord.manifestSha256,
@@ -2190,6 +2194,42 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 		await sweepStalePidTempEntries(tmpRoot, "fork-");
 		tempDir = await mkdtemp(join(tmpRoot, `fork-${await tempOwnerName()}-`));
 
+		// The fork's layers are generation 1 of its chain. A fork into another storage location gets each bucket as one
+		// layer of the bucket's checked bytes: earlier layers can hold bytes that later saves replaced, and a stored object
+		// can hold more than its bucket, and neither may reach a store that should hold only the forked generation.
+		const missingSourceObject = (key: string): SnapshotError =>
+			new SnapshotError({
+				code: "base-unavailable",
+				message: `Cannot fork chain "${options.fromChain}" generation ${sourceRecord.generation}: source object "${key}" is missing (it may have been pruned; retry the fork).`,
+				retryable: true,
+			});
+		const flattened = new Map<number, { readonly layer: BlockdiffManifestLayer; readonly filePath: string }>();
+		if (!sameStore) {
+			const flatDir = tempDir;
+			await runBounded(
+				sourceManifest.diff.buckets,
+				8,
+				async (bucket): Promise<void> => {
+					flattened.set(
+						bucket.bucket,
+						await flattenBucket(sourceStore, bucket, {
+							tempDir: flatDir,
+							compression: targetConfig.compression,
+							generation: 1,
+							signal: options.signal,
+							missingObjectError: missingSourceObject,
+						}),
+					);
+				},
+				options.signal,
+			);
+		}
+		const forkBuckets: BlockdiffManifestBucket[] = sourceManifest.diff.buckets.map((b) => {
+			const flat = flattened.get(b.bucket);
+			return { ...b, layers: flat ? [flat.layer] : b.layers.map((l) => ({ ...l, generation: 1 })) };
+		});
+		const flattenedFiles = new Map([...flattened.values()].map((f) => [f.layer.dataKey, f.filePath]));
+
 		const requiredObjects: { readonly key: string; readonly sha256: string; readonly size: number }[] = [
 			...(hasExternalBaseStore
 				? []
@@ -2200,11 +2240,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 							size: sourceManifest.base.compactBytes,
 						},
 					]),
-			...sourceManifest.diff.chunks.map((c) => ({
-				key: c.dataKey,
-				sha256: c.dataSha256,
-				size: c.dataBytes,
-			})),
+			...bucketDataObjects(forkBuckets),
 		];
 		const uniqueObjects = [...new Map(requiredObjects.map((o) => [o.key, o])).values()];
 
@@ -2235,19 +2271,22 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 					});
 					return;
 				}
+				const flatPath = flattenedFiles.get(obj.key);
+				if (flatPath !== undefined) {
+					blobsToPublish.push({
+						sha256: obj.sha256,
+						size: obj.size,
+						source: { filePath: flatPath, size: obj.size },
+					});
+					return;
+				}
 				// Missing from target prefix: fetch & verify exact SHA-256 from source store, aborting if missing!
 				const tmpObjPath = join(tempDir!, `obj-${randomUUID()}.tmp`);
 				const found = await sourceStore.getToFile(obj.key, tmpObjPath, {
 					expectedSha256: obj.sha256,
 					signal: options.signal,
 				});
-				if (!found) {
-					throw new SnapshotError({
-						code: "base-unavailable",
-						message: `Cannot fork chain "${options.fromChain}" generation ${sourceRecord.generation}: source object "${obj.key}" is missing (it may have been pruned; retry the fork).`,
-						retryable: true,
-					});
-				}
+				if (!found) throw missingSourceObject(obj.key);
 				blobsToPublish.push({
 					sha256: obj.sha256,
 					size: obj.size,
@@ -2264,7 +2303,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 			generation: sourceRecord.generation,
 			snapshotId: sourceRecord.snapshotId,
 		};
-		const forkedManifest: BlockdiffImageManifestV3 = {
+		const forkedManifest: BlockdiffImageManifest = {
 			...withoutLineage(sourceManifest),
 			chain: targetChain,
 			snapshotId: forkedSnapshotId,
@@ -2273,11 +2312,19 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 			createdAt,
 			forkedFrom,
 			history: [],
-			blobs: hasExternalBaseStore
-				? [...new Set(sourceManifest.diff.chunks.map((c) => c.dataKey))].sort()
-				: sourceManifest.blobs,
+			diff: {
+				...sourceManifest.diff,
+				buckets: forkBuckets,
+				storedBytes: forkBuckets.reduce((sum, b) => sum + b.layers.reduce((s, l) => s + l.dataBytes, 0), 0),
+			},
+			blobs: [
+				...new Set([
+					...(hasExternalBaseStore ? [] : [sourceManifest.base.compactKey]),
+					...bucketDataObjects(forkBuckets).map((o) => o.key),
+				]),
+			].sort(),
 		};
-		validateImageManifestV3(forkedManifest, forkedSnapshotId);
+		validateImageManifest(forkedManifest, forkedSnapshotId);
 		const forkedManifestBytes = new TextEncoder().encode(JSON.stringify(forkedManifest));
 		const forkedManifestKey = manifestObjectKey(forkedSnapshotId);
 		const halfGraceMs = Math.floor((DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) / 2);

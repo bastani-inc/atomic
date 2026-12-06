@@ -18,8 +18,9 @@ import {
 } from "../../packages/coding-agent/src/core/snapshots/chunk-download.js";
 import {
 	type BlockdiffManifestChunk,
+	bucketFromV3Chunk,
 	isSnapshotError,
-	reassembleBdiffFromChunks,
+	reassembleBdiffFromBuckets,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 
 const hooks = vi.hoisted(() => ({ shortWrites: false }));
@@ -209,11 +210,11 @@ describe("reassembling chunks for a caller that cancels", () => {
 		const out = join(dir, "out.bdiff");
 		const reason = new Error("the caller gave up");
 		await assert.rejects(
-			reassembleBdiffFromChunks(store, {
+			reassembleBdiffFromBuckets(store, {
 				targetSize: 2 * KIB4,
 				baseSize: 2 * KIB4,
 				chunkSizeBytes: 2 * KIB4,
-				chunks: [chunk],
+				buckets: [bucketFromV3Chunk(chunk, 1)],
 				outBdiffPath: out,
 				signal: AbortSignal.abort(reason),
 			}),
@@ -238,11 +239,11 @@ describe("reassembling chunks for a caller that cancels", () => {
 		});
 		const controller = new AbortController();
 		const reason = new Error("the caller gave up");
-		const reassembling = reassembleBdiffFromChunks(waitsForCancel, {
+		const reassembling = reassembleBdiffFromBuckets(waitsForCancel, {
 			targetSize: 2 * KIB4,
 			baseSize: 2 * KIB4,
 			chunkSizeBytes: 2 * KIB4,
-			chunks: [chunk],
+			buckets: [bucketFromV3Chunk(chunk, 1)],
 			outBdiffPath: join(dir, "out.bdiff"),
 			signal: controller.signal,
 		}).then(
@@ -264,11 +265,11 @@ describe("reassembling chunks for a caller that cancels", () => {
 		const out = join(dir, "out.bdiff");
 		hooks.shortWrites = true;
 		try {
-			await reassembleBdiffFromChunks(store, {
+			await reassembleBdiffFromBuckets(store, {
 				targetSize: 2 * KIB4,
 				baseSize: 2 * KIB4,
 				chunkSizeBytes: 2 * KIB4,
-				chunks: [chunk],
+				buckets: [bucketFromV3Chunk(chunk, 1)],
 				outBdiffPath: out,
 			});
 		} finally {
@@ -283,11 +284,11 @@ describe("reassembling chunks for a caller that cancels", () => {
 		const dir = tempDir();
 		const { store, chunk } = await oneChunkBdiff(dir);
 		const controller = new AbortController();
-		await reassembleBdiffFromChunks(store, {
+		await reassembleBdiffFromBuckets(store, {
 			targetSize: 2 * KIB4,
 			baseSize: 2 * KIB4,
 			chunkSizeBytes: 2 * KIB4,
-			chunks: [chunk],
+			buckets: [bucketFromV3Chunk(chunk, 1)],
 			outBdiffPath: join(dir, "out.bdiff"),
 			signal: controller.signal,
 		});

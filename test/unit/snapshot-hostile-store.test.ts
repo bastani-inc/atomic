@@ -334,14 +334,14 @@ describe("hostile stored snapshot records on a fresh machine", () => {
 			name: "a chunk without its data key",
 			op: "fork",
 			rewrite: (c) => {
-				delete c.gen1.diff.chunks[1].dataKey;
+				delete c.gen1.diff.buckets[1].layers[0].dataKey;
 			},
 		},
 		{
 			name: "a chunk data key that is an object",
 			op: "fork",
 			rewrite: (c) => {
-				c.gen1.diff.chunks[0].dataKey = { offset: -1, length: 4097 };
+				c.gen1.diff.buckets[0].layers[0].dataKey = { offset: -1, length: 4097 };
 			},
 		},
 		{
@@ -515,8 +515,10 @@ describe("claimed sizes on a fresh machine", () => {
 				compactRawBytes: raw.byteLength,
 			});
 		}
-		c.gen1.blobs = [...new Set([object.key, ...c.gen1.diff.chunks.map((chunk: Json) => chunk.dataKey)])].sort();
-		c.gen2.blobs = [...new Set([object.key, ...c.gen2.diff.chunks.map((chunk: Json) => chunk.dataKey)])].sort();
+		const layerKeys = (m: Json): string[] =>
+			m.diff.buckets.flatMap((bucket: Json) => bucket.layers.map((layer: Json) => layer.dataKey));
+		c.gen1.blobs = [...new Set([object.key, ...layerKeys(c.gen1)])].sort();
+		c.gen2.blobs = [...new Set([object.key, ...layerKeys(c.gen2)])].sort();
 		c.commit();
 		const started = performance.now();
 		const { error } = await outcomeOf(runOperation(c, "restore"));
@@ -653,7 +655,7 @@ function rewriteRandomly(rng: Rng, c: HostileCase): string {
 	const target = pickFrom(rng, ["gen1", "gen2", "gen2", "head", "chunks"] as const);
 	if (target === "chunks") {
 		const manifest = pickFrom(rng, [c.gen1, c.gen2]);
-		const chunks: Json[] = Array.isArray(manifest?.diff?.chunks) ? manifest.diff.chunks : [];
+		const chunks: Json[] = Array.isArray(manifest?.diff?.buckets) ? manifest.diff.buckets : [];
 		const chunk = chunks.length > 0 ? pickFrom(rng, chunks) : undefined;
 		if (!chunk || typeof chunk !== "object" || !Array.isArray(chunk.ranges) || typeof chunk.ranges[0] !== "object")
 			return "no chunk to change";

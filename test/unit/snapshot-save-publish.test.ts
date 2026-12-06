@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import {
 	chmodSync,
+	closeSync,
 	copyFileSync,
 	existsSync,
 	mkdirSync,
+	openSync,
 	readdirSync,
 	readFileSync,
 	renameSync,
@@ -11,9 +14,11 @@ import {
 	statSync,
 	symlinkSync,
 	writeFileSync,
+	writeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { zstdDecompressSync } from "node:zlib";
 import { afterEach, describe, test } from "vitest";
 import {
 	forkSnapshot,
@@ -207,9 +212,9 @@ describe("saving with chunks shared across generations", () => {
 		const env = await savedChain();
 		const manifest1 = JSON.parse(
 			readFileSync(join(env.sandbox.storeDir, "manifests", `${env.gen1.snapshotId}.json`), "utf8"),
-		) as { diff: { chunks: { bucket: number; dataKey: string }[] } };
-		const bucket0 = manifest1.diff.chunks.find((c) => c.bucket === 0)!;
-		rmSync(join(env.sandbox.storeDir, ...bucket0.dataKey.split("/")));
+		) as { diff: { buckets: { bucket: number; layers: { dataKey: string }[] }[] } };
+		const bucket0 = manifest1.diff.buckets.find((b) => b.bucket === 0)!;
+		rmSync(join(env.sandbox.storeDir, ...bucket0.layers[0]!.dataKey.split("/")));
 
 		writeImageBlock(env.imageA, FAR, 0xcc);
 		const gen2 = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
@@ -221,6 +226,58 @@ describe("saving with chunks shared across generations", () => {
 		assert.equal(woke.generation, 2);
 		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xaa));
 		assert.deepEqual(readImageSlice(woke.imagePath, FAR), Buffer.alloc(BLOCK, 0xcc));
+	});
+
+	test("a small edit uploads about the changed block, not its whole bucket", async () => {
+		const env = await savedChain();
+		// 400 blocks of bytes that don't compress, in the same bucket as the block the small edit changes.
+		const noise = randomBytes(400 * BLOCK);
+		const fd = openSync(env.imageA, "r+");
+		try {
+			writeSync(fd, noise, 0, noise.byteLength, BLOCK * 8);
+		} finally {
+			closeSync(fd);
+		}
+		const big = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(big.saved, true);
+		if (!big.saved) throw new Error("unreachable");
+
+		writeImageBlock(env.imageA, BLOCK * 200, 0x5a);
+		const small = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(small.saved, true);
+		if (!small.saved) throw new Error("unreachable");
+		assert.ok(big.uploadedBytes > 0);
+		assert.ok(
+			small.uploadedBytes * 10 < big.uploadedBytes,
+			`the small edit uploaded ${small.uploadedBytes} bytes; the save that changed 400 blocks uploaded ${big.uploadedBytes}`,
+		);
+
+		const woke = await restoreSnapshot({ cwd: env.sandbox.mount("b"), chain: CHAIN, ...env.common });
+		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 200), Buffer.alloc(BLOCK, 0x5a));
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 201), noise.subarray(193 * BLOCK, 194 * BLOCK));
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xaa));
+	});
+
+	test("a save after rolling back stores the image it saved, not the generation it last saved itself", async () => {
+		const env = await savedChain();
+		writeImageBlock(env.imageA, BLOCK * 5, 0xb1);
+		const gen2 = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(gen2.saved, true);
+
+		const rolled = await restoreSnapshot({ cwd: env.mountA, chain: CHAIN, generation: 1, ...env.common });
+		if (rolled.status !== "restored") throw new Error(`unexpected ${rolled.status}`);
+		writeImageBlock(rolled.imagePath, BLOCK * 6, 0xb2);
+		const after = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(after.saved, true);
+		if (!after.saved) throw new Error("unreachable");
+
+		const woke = await restoreSnapshot({ cwd: env.sandbox.mount("b"), chain: CHAIN, ...env.common });
+		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		assert.equal(woke.generation, after.generation);
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xaa));
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 5), Buffer.alloc(BLOCK, 0));
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 6), Buffer.alloc(BLOCK, 0xb2));
 	});
 
 	test("keeps only the configured number of generations in history", async () => {
@@ -236,6 +293,52 @@ describe("saving with chunks shared across generations", () => {
 			listed.generations.map((g) => g.generation),
 			[3, 4],
 		);
+	});
+});
+
+describe("saving with snapshots.keepGenerations", () => {
+	/** The uncompressed bytes of every stored object the generation's manifest names. */
+	function namedBytes(env: Awaited<ReturnType<typeof savedChain>>, snapshotId: string): Buffer[] {
+		const manifest = JSON.parse(
+			readFileSync(join(env.sandbox.storeDir, "manifests", `${snapshotId}.json`), "utf8"),
+		) as {
+			diff: { buckets: { layers: { dataKey: string; encoding: string }[] }[] };
+		};
+		return manifest.diff.buckets.flatMap((b) =>
+			b.layers.map((l) => {
+				const stored = readFileSync(join(env.sandbox.storeDir, ...l.dataKey.split("/")));
+				return l.encoding === "zstd" ? zstdDecompressSync(stored) : stored;
+			}),
+		);
+	}
+
+	test("a save stops naming bytes that only generations no longer kept had", async () => {
+		const env = await savedChain({}, { keepGenerations: 2 });
+		const first = Buffer.alloc(BLOCK, 0xaa);
+		writeImageBlock(env.imageA, BLOCK * 4, 0xab);
+		const gen2 = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		if (!gen2.saved) throw gen2.error;
+		// Generation 2 adds its block 4 on top of generation 1's, which both generations still need.
+		assert.equal(
+			namedBytes(env, gen2.snapshotId).some((bytes) => bytes.includes(first)),
+			true,
+		);
+
+		// Generation 3 changes another bucket only. With two generations kept, generation 1 is pruned, and no
+		// kept generation has its block 4 any more.
+		writeImageBlock(env.imageA, FAR, 0x11);
+		const gen3 = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		if (!gen3.saved) throw gen3.error;
+		assert.equal(gen3.generation, 3);
+		assert.equal(
+			namedBytes(env, gen3.snapshotId).some((bytes) => bytes.includes(first)),
+			false,
+		);
+
+		const woke = await restoreSnapshot({ cwd: env.sandbox.mount("b"), chain: CHAIN, ...env.common });
+		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xab));
+		assert.deepEqual(readImageSlice(woke.imagePath, FAR), Buffer.alloc(BLOCK, 0x11));
 	});
 });
 
