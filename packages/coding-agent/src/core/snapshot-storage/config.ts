@@ -118,9 +118,36 @@ export const SNAPSHOTS_ON_SETTING = "on";
 export const LEGACY_SNAPSHOTS_ENABLED_MESSAGE =
 	"`snapshots.enabled` is the switch of Atomic 0.10's older snapshots and no longer turns snapshots on. To turn worktree snapshots on, run `atomic snapshots on --storage <url>` (it writes `snapshots.on` and removes this key); otherwise delete the key.";
 
+/** Whether a settings.json `snapshots` value is a block of settings: an object that isn't a list. */
+export function isSnapshotSettingsBlock(raw: unknown): raw is RawSnapshotSettingsInput {
+	return typeof raw === "object" && raw !== null && !Array.isArray(raw);
+}
+
+/**
+ * The `snapshots` block of a settings file. `null` counts as unset, like a missing key. Any other value that isn't a block
+ * is refused, so a file that says `"snapshots": true` can't look like it turned snapshots on.
+ */
+function settingsFileBlock(
+	raw: unknown,
+	source: "global" | "project",
+	file: string,
+): RawSnapshotSettingsInput | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	if (isSnapshotSettingsBlock(raw)) return raw;
+	const command =
+		source === "project" ? "atomic snapshots on --project --storage <url>" : "atomic snapshots on --storage <url>";
+	throw new SnapshotConfigError({
+		code: "invalid-setting",
+		source,
+		field: "snapshots",
+		summary: `"snapshots" in ${file} must be an object, not ${Array.isArray(raw) ? "array" : typeof raw}`,
+		hint: `Set it to an object such as "snapshots": { "on": true, "storage": "file:///path/to/snapshots" }, or run \`${command}\`, which writes one. To leave snapshots unset, remove the key or set it to null.`,
+	});
+}
+
 /** A settings.json `snapshots` block as the resolver reads it: the 0.10 key `enabled` is ignored (and reported). */
 function settingsFileLayer(raw: RawSnapshotSettingsInput | undefined): RawSnapshotSettingsInput | undefined {
-	if (raw === undefined || raw === null || typeof raw !== "object") return raw;
+	if (raw === undefined) return undefined;
 	const { enabled: _legacyEnabled, ...rest } = raw;
 	return rest;
 }
@@ -369,16 +396,23 @@ export function resolveSnapshotStorageConfig(
 	const allowedSources = parseAllowedSettingsSources(env);
 	const layerAllowed = (source: SnapshotSettingLayer): boolean =>
 		allowedSources === undefined || allowedSources.has(source);
-	const globalFile = layerAllowed("global") ? input.globalSettings : undefined;
-	const projectFile = layerAllowed("project") && input.projectTrusted === true ? input.projectSettings : undefined;
+	const cwd = input.cwd ?? process.cwd();
+	const agentDir = input.agentDir ?? defaultSnapshotAgentDir(env);
+	const globalFile = settingsFileBlock(
+		layerAllowed("global") ? input.globalSettings : undefined,
+		"global",
+		join(agentDir, "settings.json"),
+	);
+	const projectFile = settingsFileBlock(
+		layerAllowed("project") && input.projectTrusted === true ? input.projectSettings : undefined,
+		"project",
+		join(cwd, ".atomic", "settings.json"),
+	);
 
 	assertNoInlineSecretsInSettingsLayer(globalFile, "global");
 	assertNoInlineSecretsInSettingsLayer(projectFile, "project");
 	const effectiveGlobal = settingsFileLayer(globalFile);
 	const trustedProject = settingsFileLayer(projectFile);
-
-	const cwd = input.cwd ?? process.cwd();
-	const agentDir = input.agentDir ?? defaultSnapshotAgentDir(env);
 
 	const envLayer: RawSnapshotSettingsInput = {
 		on: parseEnvBoolean(env[ENV_SNAPSHOTS], ENV_SNAPSHOTS),
@@ -644,7 +678,7 @@ export function resolveSnapshotStorageConfig(
 
 	const removedSettings: SnapshotRemovedSettingNotice[] = [];
 	const collectRemovedFrom = (raw: RawSnapshotSettingsInput | undefined, source: SnapshotSettingLayer): void => {
-		if (!raw || typeof raw !== "object") return;
+		if (raw === undefined) return;
 		for (const [k, msg] of Object.entries(REMOVED_SNAPSHOT_SETTING_MESSAGES)) {
 			if (raw[k] !== undefined) {
 				removedSettings.push({ key: `snapshots.${k}`, source, message: msg });
@@ -652,7 +686,7 @@ export function resolveSnapshotStorageConfig(
 		}
 	};
 	const collectLegacyEnabled = (raw: RawSnapshotSettingsInput | undefined, source: SnapshotSettingLayer): void => {
-		if (raw !== undefined && raw !== null && typeof raw === "object" && raw.enabled !== undefined) {
+		if (raw?.enabled !== undefined) {
 			removedSettings.push({ key: "snapshots.enabled", source, message: LEGACY_SNAPSHOTS_ENABLED_MESSAGE });
 		}
 	};

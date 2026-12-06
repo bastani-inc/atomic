@@ -11,6 +11,7 @@ import type { Settings } from "./settings-schema.ts";
 import type { CompactionSettings, TransportSetting } from "./settings-types.ts";
 import { CACHE_WARMING_MODES, type CacheWarmingMode } from "./settings-types.ts";
 import {
+	isSnapshotSettingsBlock,
 	type RawSnapshotSettingsInput,
 	type ResolvedSnapshotStorageConfig,
 	resolveSnapshotStorageConfig,
@@ -595,7 +596,7 @@ const basicAccessors: SettingsManagerBasicAccessors = {
 			parseSnapshotStorageUrl(patch.storage, scope === "project" ? "project" : "global", "snapshots.storage");
 		}
 		const applyPatch = (existing: Settings["snapshots"] | undefined): NonNullable<Settings["snapshots"]> => {
-			const next: Record<string, unknown> = { ...(existing ?? {}) };
+			const next: Record<string, unknown> = { ...(isSnapshotSettingsBlock(existing) ? existing : {}) };
 			if (patch.on !== undefined) {
 				next.on = patch.on;
 				delete next.enabled;
