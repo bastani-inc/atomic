@@ -8,7 +8,10 @@ import { JsonlSessionStore } from "../../packages/coding-agent/src/core/storage/
 import { sleep } from "../helpers/runtime.js";
 
 /** Runs after each read of a whole file through `node:fs/promises`, so a test can change the file right after. */
-const io = vi.hoisted(() => ({ afterReadFile: undefined as ((path: string) => void) | undefined }));
+const io = vi.hoisted(() => ({
+	afterReadFile: undefined as ((path: string) => void) | undefined,
+	waitAfterRead: undefined as (() => Promise<void> | undefined) | undefined,
+}));
 vi.mock("node:fs/promises", async (original) => {
 	const fs = await original<typeof import("node:fs/promises")>();
 	return {
@@ -16,6 +19,7 @@ vi.mock("node:fs/promises", async (original) => {
 		readFile: (async (path: string, options?: object) => {
 			const content = await fs.readFile(path, options);
 			io.afterReadFile?.(String(path));
+			await io.waitAfterRead?.();
 			return content;
 		}) as typeof fs.readFile,
 	};
@@ -30,6 +34,7 @@ const cleanups: (() => Promise<void> | void)[] = [];
 
 afterEach(async () => {
 	io.afterReadFile = undefined;
+	io.waitAfterRead = undefined;
 	vi.restoreAllMocks();
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
@@ -117,6 +122,51 @@ describe("the background clearing of a JSONL store reads again every file change
 		const next = await store.sweepLegacyBackground({ lookIntervalMs: 0 });
 		assert.deepEqual([next.scannedRows, next.done], [1, false], "the file is read again and its old entry found");
 	});
+
+	test("a file whose read stalls isn't recorded as clean when it was written just before the read", async () => {
+		const { directory, store } = await openStore();
+		await store.create({ id: "s", version: 4, createdAt: at, cwd: "/repo" }, [message("hello")]);
+		const file = sessionFile(directory);
+		let stalled: Promise<void> | undefined;
+		io.afterReadFile = (path) => {
+			if (path !== file) return;
+			io.afterReadFile = undefined;
+			stalled = sleep(COARSE_TIMESTAMP_MS);
+		};
+		io.waitAfterRead = () => stalled;
+		await store.sweepLegacyBackground({ lookIntervalMs: 0 });
+		io.waitAfterRead = undefined;
+		assert.equal(
+			(await store.sweepLegacyBackground({ lookIntervalMs: 0 })).scannedRows,
+			1,
+			"the file is read again: it changed less than two seconds before it was read",
+		);
+	});
+
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"a file that can't be read when its old entry is due to be cleared leaves the pass not done, and is cleared later",
+		async () => {
+			const { directory, store } = await openStore();
+			await store.create({ id: "s", version: 4, createdAt: at, cwd: "/repo" }, [message("hello")]);
+			const file = sessionFile(directory);
+			appendFileSync(file, oldSnapshotLine);
+			const t0 = Date.now();
+			await store.sweepLegacyBackground({ nowMs: t0, lookIntervalMs: 0 });
+			chmodSync(file, 0o000);
+			try {
+				const blocked = await store.sweepLegacyBackground({ nowMs: t0 + DAY_MS, lookIntervalMs: 0 });
+				assert.deepEqual([blocked.tombstonedEntries, blocked.done], [0, false]);
+			} finally {
+				chmodSync(file, 0o600);
+			}
+			// The rewrite that failed gave up its first look, so it gets a new one, a day before it is cleared.
+			await store.sweepLegacyBackground({ nowMs: t0 + DAY_MS, lookIntervalMs: 0 });
+			assert.equal(
+				(await store.sweepLegacyBackground({ nowMs: t0 + 2 * DAY_MS, lookIntervalMs: 0 })).tombstonedEntries,
+				1,
+			);
+		},
+	);
 
 	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 		"a file that can't be read isn't recorded as clean, and its old entry is cleared once it can be",
