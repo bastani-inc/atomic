@@ -1208,6 +1208,16 @@ describe("legacy JSONL sessions in the default store", () => {
 			await store.load(ids.v4);
 			await indexStoreHistory(store);
 			assert.notEqual(await store.listPage!({ cwd, limit: 1 }), undefined);
+			// The legacy file is still there, but later pages look up nothing more about it.
+			const inner = (store as unknown as { inner: SessionStore }).inner;
+			const headers = vi.spyOn(inner, "readHeader");
+			const deletions = vi.spyOn(
+				LegacySessionStore.prototype as unknown as { isDeleted(id: string): Promise<boolean> },
+				"isDeleted",
+			);
+			for (let page = 0; page < 3; page++) assert.notEqual(await store.listPage!({ cwd, limit: 2 }), undefined);
+			assert.equal(headers.mock.calls.length, 0);
+			assert.equal(deletions.mock.calls.length, 0);
 			const paged = await search("kumquat");
 			assert.match(paged, /^history:\/\/sessions\/paged-00:1: the only kumquat here$/m);
 			assert.doesNotMatch(paged, /continue with/);

@@ -46,6 +46,8 @@ import { entrySizeLimit, matchesSessionIdPrefix } from "./types.js";
 import { setUsageObservationStore, usageObservationStore } from "./usage-observations.js";
 
 const DELETED_TABLE = "session_legacy_deleted";
+/** Projects whose matchers `legacyUnconverted` keeps. */
+const PAGE_CWD_MATCHERS = 16;
 
 /**
  * The default session store, plus the JSONL sessions saved before it existed.
@@ -81,8 +83,10 @@ export class LegacySessionStore implements SessionStore {
 	readonly readBranchSnapshotMetadata?: SessionStore["readBranchSnapshotMetadata"];
 	readonly listPage?: SessionStore["listPage"];
 	readonly matchSessions?: SessionStore["matchSessions"];
-	/** Legacy sessions found in the database: a conversion is never undone, and a deletion is recorded apart. */
-	private readonly convertedLegacy = new Set<string>();
+	/** Legacy sessions found in the database or deleted: neither is ever undone (a deletion is recorded for good). */
+	private readonly settledLegacy = new Set<string>();
+	/** The project matchers `legacyUnconverted` used, which keep the file system answers they got. */
+	private readonly pageCwdMatchers = new Map<string, (candidate: string | undefined) => Promise<boolean>>();
 
 	constructor(inner: SessionStore, options: { readonly legacyDirectory: string; readonly databasePath: string }) {
 		this.inner = inner;
@@ -403,14 +407,33 @@ export class LegacySessionStore implements SessionStore {
 		await this.inner.close();
 	}
 
-	/** Whether a legacy session in `query`'s scope is not in the database yet. */
+	/**
+	 * Whether a legacy session in `query`'s scope is not in the database yet. A legacy session found converted or deleted
+	 * stays so, so it is never looked up again: a page of a project whose legacy sessions are all in the database reads
+	 * nothing more than the cached index of legacy files.
+	 */
 	private async legacyUnconverted(query: SessionPageQuery): Promise<boolean> {
-		for await (const file of this.legacyFiles(query.cwd === undefined ? {} : { cwd: query.cwd })) {
+		const cwd = query.cwd;
+		let matchesCwd: ((candidate: string | undefined) => Promise<boolean>) | undefined;
+		if (cwd !== undefined) {
+			matchesCwd = this.pageCwdMatchers.get(cwd);
+			if (matchesCwd === undefined) {
+				matchesCwd = createSessionCwdMatcherAsync(cwd);
+				this.pageCwdMatchers.set(cwd, matchesCwd);
+				for (const oldest of this.pageCwdMatchers.keys()) {
+					if (this.pageCwdMatchers.size <= PAGE_CWD_MATCHERS) break;
+					this.pageCwdMatchers.delete(oldest);
+				}
+			}
+		}
+		for (const [file] of (await this.legacyIndex()).values()) {
+			if (file === undefined) continue;
 			const id = file.header.id;
-			if (id === query.exclude || this.convertedLegacy.has(id)) continue;
+			if (this.settledLegacy.has(id) || id === query.exclude || file.header.internal) continue;
+			if (matchesCwd !== undefined && !(await matchesCwd(file.header.cwd))) continue;
 			query.signal?.throwIfAborted();
-			if ((await this.inner.readHeader(id)) === undefined) return true;
-			this.convertedLegacy.add(id);
+			if (!(await this.isDeleted(id)) && (await this.inner.readHeader(id)) === undefined) return true;
+			this.settledLegacy.add(id);
 		}
 		return false;
 	}
