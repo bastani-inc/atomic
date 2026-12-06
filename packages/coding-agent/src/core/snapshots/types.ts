@@ -68,6 +68,8 @@ export type SnapshotErrorCode =
 	| "request-rejected"
 	| "no-space"
 	| "missing-tool"
+	| "secret-in-diff"
+	| "aborted"
 	| "io";
 
 /** Storage problems that mean nothing can be saved until the storage settings change. */
@@ -220,6 +222,14 @@ export function toSnapshotError(error: unknown): SnapshotError {
 			cause: error,
 		});
 	}
+	if (error instanceof Error && error.name === "AbortError") {
+		return new SnapshotError({
+			code: "aborted",
+			message: "The snapshot operation was stopped before it finished.",
+			retryable: true,
+			cause: error,
+		});
+	}
 	if (error instanceof Error) {
 		const nativeCode =
 			"code" in error && typeof (error as Error & { code?: unknown }).code === "string"
@@ -311,7 +321,7 @@ export interface SnapshotMountContext {
 	/**
 	 * The snapshot chain the image belongs to, when the caller knows it. Before attaching a detached image, the built-in
 	 * Windows controller gives it this chain's disk identity if it carries another one (a worktree forked into a new
-	 * chain).
+	 * chain). A mount helper keeps it with an attach made against a record.
 	 */
 	readonly chain?: string;
 	/** Optional opaque host expectation payload (e.g. signed expected digest) passed straight through to attach/mount. */
@@ -328,6 +338,11 @@ export interface SnapshotMountContext {
 	 * folder there. Any other program still makes the detach refuse with `busy`.
 	 */
 	readonly forceWhenOnlyHeldBy?: readonly number[];
+	/**
+	 * The generation whose bytes `expect` vouches for. A mount helper's `attach` carries it next to the record; for a
+	 * checkpoint it is the generation the save publishes.
+	 */
+	readonly generation?: number;
 	readonly signal?: AbortSignal;
 }
 
@@ -346,6 +361,10 @@ export interface SnapshotCheckpointContext extends SnapshotMountContext {
 	 * mounts the image again, while the new chain has no generation until the save succeeds.
 	 */
 	readonly restoreChain?: string;
+	/** The host's ID for the turn this save records; a mount helper signs it into the checkpoint's attestation. */
+	readonly turn?: string;
+	/** The base ID the host's mount helper knows the image's base by, when it differs from Atomic's `baseId`. */
+	readonly helperBaseId?: string;
 }
 
 export interface SnapshotCheckpointResult {
@@ -794,6 +813,10 @@ export interface SnapshotSdkOptions {
 	readonly baseCacheDir?: string;
 	readonly imageDir?: string;
 	readonly mountHelper?: string;
+	/** The mount helper's images folder; with a mount helper, an image must be `<mountHelperImageDir>/<imageId>.img`. */
+	readonly mountHelperImageDir?: string;
+	/** The mount helper's slots folder; with a mount helper, a worktree mounts at `<mountHelperSlotDir>/<slot>.root`. */
+	readonly mountHelperSlotDir?: string;
 	readonly cacheDir?: string;
 	readonly cacheMaxBytes?: number;
 	readonly credentialFile?: string;
@@ -834,12 +857,43 @@ export interface SaveSnapshotOptions {
 	 * programs lose their open files and fail their writes; without it, the save refuses with `busy` and names them.
 	 */
 	readonly force?: boolean;
+	/**
+	 * The host's ID for the turn this save records. A mount helper's `checkpoint` signs it into the attestation, so
+	 * each turn's save has its own signed generation.
+	 */
+	readonly turn?: string;
+	/** The ID the host's mount helper knows the worktree's base by, sent in its `checkpoint` instead of Atomic's base ID. */
+	readonly helperBaseId?: string;
 	readonly snapshots?: SnapshotSdkOptions;
 	/** The mount hook to use; takes precedence over `snapshots.mountController`. */
 	readonly mountController?: SnapshotMountController;
 	readonly agentDir?: string;
 	readonly env?: NodeJS.ProcessEnv;
 	readonly signal?: AbortSignal;
+	/**
+	 * A file listing values that must never be uploaded: JSON `{"values": ["..."]}`. On Linux and macOS it must be a
+	 * regular file with mode 0600, owned by the caller, and not a link; on Windows only that it is a regular file is
+	 * checked. Before any upload, the save reads every changed range of the image (widened so a value crossing a range
+	 * edge is found) and refuses with `secret-in-diff` when a value appears in UTF-8, UTF-16LE or UTF-16BE. A file that
+	 * can't be read or checked refuses with `invalid-setting`. No value is ever printed.
+	 */
+	readonly scanSecretsFile?: string;
+	/** Called once the point-in-time copy the save reads from exists, before the diff and before any upload. */
+	readonly onEvent?: (event: SnapshotSaveEvent) => void;
+	/**
+	 * The store head generation the caller expects (0 for no head). Any other head refuses with `chain-conflict`
+	 * before the checkpoint, so the save publishes `headMustBe + 1` or nothing.
+	 */
+	readonly headMustBe?: number;
+}
+
+/** Progress a save reports to its caller while it runs. */
+export interface SnapshotSaveEvent {
+	readonly type: "checkpoint-captured";
+	/** The generation this save will publish. */
+	readonly generation: number;
+	/** The host attestation the mount helper returned with the checkpoint, when it returned one. */
+	readonly attestation?: unknown;
 }
 
 export interface RestoreSnapshotOptions {
@@ -865,6 +919,24 @@ export interface RestoreSnapshotOptions {
 	readonly env?: NodeJS.ProcessEnv;
 	readonly onProgress?: (progress: SnapshotRestoreProgress) => void;
 	readonly signal?: AbortSignal;
+	/**
+	 * The store head generation the caller expects (0 for no head). Any other head refuses with `chain-conflict`
+	 * (`head-advanced`, `headGeneration` = the observed head) before anything is mounted or written.
+	 */
+	readonly headMustBe?: number;
+	/**
+	 * With `headMustBe`, allows restoring an older generation while a newer head is unacknowledged: its content is
+	 * published as the next generation (`rolledBackFromGeneration` names it) and the report carries
+	 * `skippedUnacknowledged`. Without this, restoring an older generation under `headMustBe` refuses.
+	 */
+	readonly skipUnacknowledged?: boolean;
+	/** The generation the mount helper's signed record names; a restore of any other generation refuses. */
+	readonly expectGeneration?: number;
+	/**
+	 * The base the host expects the generation to be built on; any other base refuses with `wrong-base` before
+	 * anything is downloaded, mounted or written.
+	 */
+	readonly expectBase?: ExpectedSnapshotBase;
 }
 
 export interface ListSnapshotGenerationsOptions {
@@ -896,6 +968,12 @@ export interface RollbackSnapshotOptions {
 	readonly env?: NodeJS.ProcessEnv;
 	readonly onProgress?: (progress: SnapshotRestoreProgress) => void;
 	readonly signal?: AbortSignal;
+	/** As for restore: the store head generation the caller expects; any other head refuses before anything changes. */
+	readonly headMustBe?: number;
+	/** As for restore: the generation the mount helper's signed record names. */
+	readonly expectGeneration?: number;
+	/** As for restore: the base the host expects the generation to be built on. */
+	readonly expectBase?: ExpectedSnapshotBase;
 }
 
 export interface ForkSnapshotOptions {
@@ -1023,6 +1101,13 @@ export interface EnsureSnapshotBaseOptions {
 	readonly signal?: AbortSignal;
 }
 
+/** The base a host expects: the content-derived base ID and the evidence it recorded when the base was published. */
+export interface ExpectedSnapshotBase {
+	readonly baseId: string;
+	readonly rawSha256: string;
+	readonly compactSha256?: string;
+}
+
 export interface InitSnapshotWorktreeOptions {
 	readonly cwd: string;
 	readonly baseId: string;
@@ -1037,6 +1122,14 @@ export interface InitSnapshotWorktreeOptions {
 	readonly env?: NodeJS.ProcessEnv;
 	readonly onProgress?: (progress: SnapshotRestoreProgress) => void;
 	readonly signal?: AbortSignal;
+	/** Opaque host expectation passed to `mount` / the helper's `attach` (with a mount helper: the signed JSON record). */
+	readonly expect?: unknown;
+	/** 0 requires that the chain has no head in storage yet; a live head refuses before the image is created. */
+	readonly headMustBe?: number;
+	/** The generation the mount helper's signed record names; init attaches generation 0, so only 0 is accepted. */
+	readonly expectGeneration?: number;
+	/** The base the host expects; any other base record refuses with `wrong-base` before the image is made. */
+	readonly expectBase?: ExpectedSnapshotBase;
 }
 
 export interface AgentSessionSnapshotsHandle {

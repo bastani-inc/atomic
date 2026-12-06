@@ -217,6 +217,26 @@ describe("docs facts check", () => {
 			]);
 		});
 
+		it("checks `atomic snapshots host VERB` against the flags of the command that verb runs", () => {
+			const hostFacts = facts({
+				subcommands: new Set(["snapshots"]),
+				cliFlags: new Set(["--json", "--force", "--turn"]),
+				snapshotFlags: new Map([
+					["save", new Set(["--json"])],
+					["host save", new Set(["--json", "--turn"])],
+				]),
+			});
+			const doc: DocFile = {
+				path: `${DOCS}/storage.md`,
+				text: "Run `atomic snapshots host save --turn T --json`, `atomic snapshots host --help`, `atomic snapshots host save --force`, and `atomic snapshots host garbage`.\n",
+			};
+			const findings = checkDocs(hostFacts, [doc]);
+			assert.deepEqual(only(findings, "subcommand"), [
+				"1: `atomic snapshots host garbage` is not a snapshots subcommand.",
+			]);
+			assert.deepEqual(only(findings, "flag"), ["1: `atomic snapshots host save` doesn't accept `--force`."]);
+		});
+
 		it("reports a mistake repeated on one line once", () => {
 			const doc: DocFile = {
 				path: `${DOCS}/storage.md`,
@@ -1052,5 +1072,11 @@ describe("docs facts check on this repository", () => {
 		assert.ok(real.extensionEvents.has("tool_call"), "the tool_call event");
 		assert.ok(real.keybindingIds.has("app.interrupt"), "an app keybinding");
 		assert.ok(real.npmScripts.get(real.rootPackage)?.has("check"), "the root check script");
+		const hostInit = real.snapshotFlags.get("host init");
+		assert.ok(
+			hostInit?.has("--expect-raw-sha256") && hostInit.has("--worktree"),
+			"a host verb takes its command's flags, those a parser names through a constant, and --worktree",
+		);
+		assert.ok(real.snapshotFlags.get("host fetch")?.has("--expect-compact-sha256"), "a flag with digits");
 	});
 });
