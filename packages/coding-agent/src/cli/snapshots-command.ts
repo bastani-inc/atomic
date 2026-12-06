@@ -98,7 +98,9 @@ Commands:
            again; while your shell or another program is inside the worktree it pauses the worktree instead,
            for at most 10 seconds, to copy its image.
   restore  Download the verified base + chunks, apply onto a reflink clone of the base, and mount.
-           Pass --generation <n> to restore a specific generation, or --from-chain <chain-id> --new-chain to fork.
+           Pass --generation <n> or --snapshot <id> to name the head explicitly; an older generation is refused,
+           and the chain isn't changed: fork it (fork --from-chain <chain-id> --generation <n> --into <dir>) to look
+           at it, or roll back to it (rollback --generation <n>) to move the chain back.
            Pass --force to replace a local image that has unsaved changes.
   head     Show whether this worktree matches the stored chain head, with the head's metadata (including attestation).
   list     List every retained generation on a chain (plus store head summary and attestation).
@@ -1868,6 +1870,7 @@ async function runSnapshotsSubcommand(
 			cwd: context.cwd,
 			generation: generationNum,
 			snapshotId,
+			refuseOlderGeneration: true,
 			into: intoDir,
 			imagePath,
 			expect: expectValue,

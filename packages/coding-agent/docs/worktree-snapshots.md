@@ -248,6 +248,8 @@ To restore a chain into a folder on another machine (or after releasing the orig
 
    Confirm that `atomic snapshots restore` prints `Restored snap-... (chain ...)` and `atomic snapshots head` exits `0`.
 
+`restore` brings back the chain's head. To look at an earlier generation, fork it into a new folder; the chain stays as it is (see [Fork a chain or work across two machines](#fork-a-chain-or-work-across-two-machines)). `atomic snapshots restore --generation N` with a generation older than the head is refused with `generation-not-head`, prints both commands, and changes nothing.
+
 To roll an existing worktree back to an earlier generation:
 
 1. List the retained generations for the worktree:

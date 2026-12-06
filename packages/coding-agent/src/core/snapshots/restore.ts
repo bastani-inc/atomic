@@ -246,6 +246,11 @@ export interface InternalRestoreSnapshotOptions extends RestoreSnapshotOptions {
 	/** When false (automatic session open), never overwrite an existing/dirty local image; return why: "kept". */
 	readonly allowOverwrite?: boolean;
 	readonly onAfterMarkerWritten?: () => Promise<void> | void;
+	/**
+	 * When true (`atomic snapshots restore`), a generation older than the head is refused before anything changes:
+	 * restoring it would publish it as a new head. `rollbackSnapshot` and host wakes leave this off.
+	 */
+	readonly refuseOlderGeneration?: boolean;
 }
 
 /**
@@ -629,6 +634,31 @@ async function restoreSnapshotAttempt(
 		const isOlderThanHead =
 			requestedSpecific &&
 			(targetGenNumber !== headState.head.generation || manifestToApply.snapshotId !== headManifest.snapshotId);
+		if (isOlderThanHead && options.refuseOlderGeneration === true) {
+			const fork = [
+				"atomic snapshots fork --from-chain",
+				quoteShellWord(chain),
+				"--generation",
+				String(targetGenNumber),
+				"--into",
+				options.into !== undefined ? quoteShellWord(mountPoint) : "<empty-folder>",
+			].join(" ");
+			const rollback = [
+				"atomic snapshots rollback --generation",
+				String(targetGenNumber),
+				"--worktree",
+				localMarker?.chain === chain ? quoteShellWord(mountPoint) : "<worktree>",
+			].join(" ");
+			throw new SnapshotError({
+				code: "generation-not-head",
+				message:
+					`Generation ${targetGenNumber} is older than the head of chain ${chain} (generation ${headState.head.generation}), ` +
+					"and restore only brings back the head; nothing was restored and the chain was not changed. " +
+					`To look at generation ${targetGenNumber}, or keep working from it on a new chain, run \`${fork}\`. ` +
+					`To move chain ${chain} back to it on purpose, run \`${rollback}\`.`,
+				retryable: false,
+			});
+		}
 
 		// Same-OS enforcement: refuse before touching mounts, local files, or chain heads.
 		if (manifestToApply.os !== process.platform || manifestToApply.imageFormat !== localFormat) {
@@ -1723,6 +1753,7 @@ async function restoreSnapshotAttempt(
 			err.code === "base-unavailable" ||
 			err.code === "generation-pruned" ||
 			err.code === "generation-not-found" ||
+			err.code === "generation-not-head" ||
 			err.code === "wrong-base" ||
 			err.code === "corrupt" ||
 			err.code === "privileges" ||

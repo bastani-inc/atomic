@@ -49,6 +49,7 @@ export type SnapshotErrorCode =
 	| "base-unavailable"
 	| "generation-pruned"
 	| "generation-not-found"
+	| "generation-not-head"
 	| "state-folder-not-private"
 	| "wrong-base"
 	| "os-mismatch"

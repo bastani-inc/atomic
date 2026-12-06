@@ -29,6 +29,7 @@ import {
 	initSnapshotWorktree,
 	platformImageFormat,
 	prepareSnapshotBase,
+	quoteShellWord,
 	type SnapshotMountController,
 	snapshotStatus,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
@@ -1154,6 +1155,53 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 		assert.deepEqual(json(noneJson), { status: "none", chain: "never-saved" });
 	});
 
+	test("restore of a generation older than the head changes nothing, and the fork and rollback it suggests run as written", async () => {
+		const ws = newWorkspace("atomic-cli-restore-older-");
+		const helper = await startMountHelper(ws.root);
+		const env = {
+			...ws.env,
+			ATOMIC_SNAPSHOTS: "1",
+			ATOMIC_SNAPSHOTS_STORAGE: ws.storageUrl,
+			ATOMIC_SNAPSHOTS_MOUNT_HELPER: helper.path,
+		};
+		const a = await initWorktree(ws, ws.cwd, "c1");
+		writeImageBlock(a.imagePath, 4096 * 2, 0x51);
+		assert.equal(json<{ generation: number }>(await cli(ws, ["save", "--json"], { env })).generation, 1);
+		writeImageBlock(a.imagePath, 4096 * 4, 0x52);
+		assert.equal(json<{ generation: number }>(await cli(ws, ["save", "--json"], { env })).generation, 2);
+		const generations = async () =>
+			json<{ generations: { generation: number }[] }>(
+				await cli(ws, ["list", "--json", "--chain", "c1"], { env }),
+			).generations.map((g) => g.generation);
+
+		const cwdB = join(ws.root, "wt-b");
+		const elsewhere = await cli(ws, ["restore", "--chain", "c1", "--generation", "1", "--into", cwdB], { env });
+		assert.equal(elsewhere.code, 1, elsewhere.out.join("\n"));
+		assert.deepEqual(elsewhere.out, []);
+		assert.deepEqual(elsewhere.err, [
+			`Error: Generation 1 is older than the head of chain c1 (generation 2), and restore only brings back the head; nothing was restored and the chain was not changed. To look at generation 1, or keep working from it on a new chain, run \`atomic snapshots fork --from-chain c1 --generation 1 --into ${quoteShellWord(cwdB)}\`. To move chain c1 back to it on purpose, run \`atomic snapshots rollback --generation 1 --worktree <worktree>\`.`,
+		]);
+		const elsewhereJson = await cli(ws, ["restore", "--json", "--chain", "c1", "--generation", "1", "--into", cwdB], {
+			env,
+		});
+		assert.equal(elsewhereJson.code, 1);
+		assert.equal(json<{ error: { code: string } }>(elsewhereJson).error.code, "generation-not-head");
+		assert.deepEqual(await generations(), [1, 2]);
+
+		const forked = await cli(ws, ["fork", "--from-chain", "c1", "--generation", "1", "--into", cwdB], { env });
+		assert.equal(forked.code, 0, forked.err.join("\n"));
+		assert.deepEqual(await generations(), [1, 2]);
+
+		const inPlace = await cli(ws, ["restore", "--chain", "c1", "--generation", "1"], { env });
+		assert.equal(inPlace.code, 1, inPlace.out.join("\n"));
+		const rollback = `atomic snapshots rollback --generation 1 --worktree ${quoteShellWord(ws.cwd)}`;
+		assert.ok(inPlace.err[0]!.endsWith(`run \`${rollback}\`.`), inPlace.err.join("\n"));
+		assert.deepEqual(await generations(), [1, 2]);
+		const rolled = await cli(ws, ["rollback", "--generation", "1", "--worktree", ws.cwd], { env });
+		assert.equal(rolled.code, 0, rolled.err.join("\n"));
+		assert.deepEqual(await generations(), [1, 2, 3]);
+	});
+
 	test("with snapshots off, save, state, restore and rollback fail with the reason and change nothing", async () => {
 		const ws = newWorkspace("atomic-cli-off-commands-");
 		const env = { ...ws.env };
@@ -1760,7 +1808,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		const older = await cli(
 			ws,
 			[
-				"restore",
+				"rollback",
 				"--chain",
 				"c1",
 				"--generation",
@@ -1777,12 +1825,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 			{ env },
 		);
 		assert.equal(older.code, 0, older.err.join("\n"));
-		assert.match(
-			older.out[0]!,
-			exactly(
-				`Restored \\S+ \\(chain \\S+, generation 12, skipping the unacknowledged head generation 11, base ${a.baseId}\\) in ${MS}: Atomic (made a quick copy of the base image|copied the whole base image \\(this file system has no quick copy\\)) and applied ${SIZE} of changes\\.`,
-			),
-		);
+		assert.match(older.out[0]!, exactly(`rolled back chain c1 -> generation 12 \\(\\S+ in ${MS}\\)`));
 		assert.equal(flagged.requests.filter((request) => request.op === "attach").at(-1)?.expect, "plain-text");
 		assert.deepEqual(ambient.ops, []);
 
@@ -1790,7 +1833,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		const bySnapshot = await cli(
 			ws,
 			[
-				"restore",
+				"rollback",
 				"--json",
 				"--chain",
 				"c1",
