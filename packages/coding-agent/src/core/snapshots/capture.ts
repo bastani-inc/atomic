@@ -53,6 +53,7 @@ import {
 } from "./base-image.js";
 import { materializeSingleChunkFromBdiff, runBounded, splitBdiffIntoAlignedChunks } from "./bdiff-chunks.js";
 import { sha256FdStreaming, sha256FileStreaming } from "./compression.js";
+import { LINUX_IMAGE_TOOLS, missingTools, missingToolsError } from "./host-tools.js";
 import {
 	assertImageHostRoom,
 	assertNoWorktreeWriteErrorSinceMount,
@@ -1172,6 +1173,17 @@ export async function prepareSnapshotBase(options: PrepareSnapshotBaseOptions): 
 	if (!baseStoreOpts && !config.storage) {
 		throw toSnapshotError(snapshotStorageError(config));
 	}
+	const mountController = options.mountController ?? options.snapshots?.mountController;
+	if (process.platform === "linux") {
+		// Every program the build and later saves run here, named at once before anything is made or cloned.
+		const missing = [
+			...(mountController === undefined && options.sourceImagePath === undefined
+				? await missingTools(LINUX_IMAGE_TOOLS)
+				: []),
+			...(options.repoUrl !== undefined ? await missingTools(["git"], options.env ?? process.env) : []),
+		];
+		if (missing.length > 0) throw await missingToolsError(missing);
+	}
 	const store = await openSnapshotObjectStore(baseStoreOpts ?? toOpenSnapshotObjectStoreOptions(config, options.env));
 	try {
 		// Fail fast on missing credentials, missing optional cloud auth SDKs, or unreachable/denied
@@ -1188,7 +1200,7 @@ export async function prepareSnapshotBase(options: PrepareSnapshotBaseOptions): 
 			sourceImagePath: options.sourceImagePath,
 			envHash: options.envHash,
 			blueprintHash: options.blueprintHash,
-			mountController: options.mountController ?? options.snapshots?.mountController,
+			mountController,
 			env: options.env,
 			// A source record's name is a digest of the repository and commit that storage can see and guess at; with
 			// client-side encryption, storage learns nothing about either, so bases aren't looked up by source there.

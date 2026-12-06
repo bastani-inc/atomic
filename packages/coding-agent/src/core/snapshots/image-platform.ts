@@ -45,6 +45,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, parse, resolve } from "node:path";
 import { promisify } from "node:util";
 import { createTimeoutSignal, sleepFor } from "@bastani/atomic-timers";
+import { missingToolsError } from "./host-tools.js";
 import { isPathConfinedUnder, tempOwnerName } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import {
@@ -259,38 +260,6 @@ export function formatBytesHuman(bytes: number): string {
 	return `${bytes} B`;
 }
 
-/** The package each Linux tool Atomic runs for snapshots comes in, and what Atomic runs it for. */
-const LINUX_TOOL_PACKAGES: Readonly<Record<string, { readonly pkg: string; readonly use: string }>> = {
-	"mkfs.xfs": { pkg: "xfsprogs", use: "to make worktree disk images" },
-	xfs_repair: { pkg: "xfsprogs", use: "to check a worktree image before it is saved" },
-	git: { pkg: "git", use: "to check out the repository into a base image" },
-	mount: { pkg: "util-linux", use: "to mount worktree images" },
-	umount: { pkg: "util-linux", use: "to detach worktree images" },
-	fsfreeze: { pkg: "util-linux", use: "to pause a worktree while it is saved" },
-};
-
-/**
- * The refusal for a tool Atomic runs for snapshots that isn't installed (or isn't on PATH), naming the tool, its
- * package and, on Linux, the commands that install it.
- */
-export function missingToolError(command: string, cause?: unknown): SnapshotError {
-	const tool = command.split(/[\\/]/u).at(-1) ?? command;
-	const known = LINUX_TOOL_PACKAGES[tool];
-	const what = known
-		? `\`${tool}\` (from the ${known.pkg} package) ${known.use}`
-		: `\`${tool}\` for worktree snapshots`;
-	const install =
-		known && process.platform === "linux"
-			? `Install it with \`sudo apt-get install -y ${known.pkg}\` (Debian, Ubuntu) or \`sudo dnf install -y ${known.pkg}\` (Fedora, RHEL), then run the command again.`
-			: "Install it, or add the folder that holds it to PATH, then run the command again.";
-	return new SnapshotError({
-		code: "missing-tool",
-		message: `Atomic needs ${what}, and it isn't installed or isn't on PATH. ${install}`,
-		retryable: false,
-		...(cause !== undefined ? { cause } : {}),
-	});
-}
-
 /** The error for `command` that couldn't start: `missing-tool` when it isn't installed, else `io`. */
 async function spawnFailure(
 	command: string,
@@ -304,7 +273,7 @@ async function spawnFailure(
 			() => true,
 			() => false,
 		));
-	if (err.code === "ENOENT" && cwdExists) return missingToolError(command, err);
+	if (err.code === "ENOENT" && cwdExists) return await missingToolsError([command], err);
 	return new SnapshotError({
 		code: "io",
 		message: `Failed to execute "${command}": ${err.message}`,
@@ -818,16 +787,16 @@ async function runLinuxPrivileged(
 	const fullArgs = prefix.length > 0 ? [...prefix.slice(1), command, ...args] : [...args];
 	const res = await runCommandAsync(cmd, fullArgs, { signal, ...(cwd ? { cwd } : {}) });
 	if (res.exitCode !== 0) {
-		throw linuxCommandFailure(action, res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`);
+		throw await linuxCommandFailure(action, res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`);
 	}
 	return res;
 }
 
 /** The error for a privileged Linux command that failed with `detail`. */
-function linuxCommandFailure(action: string, detail: string, cause?: unknown): SnapshotError {
+async function linuxCommandFailure(action: string, detail: string, cause?: unknown): Promise<SnapshotError> {
 	// `sudo -n TOOL` reports a tool that isn't installed this way rather than with ENOENT.
 	const notFound = /^sudo: ([\w.+-]+): command not found/mu.exec(detail)?.[1];
-	if (notFound !== undefined) return missingToolError(notFound, cause);
+	if (notFound !== undefined) return await missingToolsError([notFound], cause);
 	if (/operation not permitted|permission denied|must be superuser|a password is required/iu.test(detail)) {
 		return linuxPrivilegesError(action, detail);
 	}
@@ -1200,7 +1169,7 @@ async function freezeLinuxMount(mountPoint: string, imagePath: string, signal?: 
 				cause: error,
 			});
 		}
-		throw linuxCommandFailure(action, detail, error);
+		throw await linuxCommandFailure(action, detail, error);
 	} finally {
 		// The guard holds its own copy of the folder for as long as the pause lasts.
 		await root.close().catch(() => {});

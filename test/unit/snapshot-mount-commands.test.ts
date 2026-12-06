@@ -181,7 +181,7 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 			controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
 			snapshotErrorWith(
 				"missing-tool",
-				"Atomic needs `mount` (from the util-linux package) to mount worktree images, and it isn't installed or isn't on PATH. Install it with `sudo apt-get install -y util-linux` (Debian, Ubuntu) or `sudo dnf install -y util-linux` (Fedora, RHEL), then run the command again.",
+				/^Atomic needs `mount` \(from the util-linux package\) to mount worktree images, and it isn't installed or on PATH\. Install it.*, then run the command again\.$/u,
 			),
 		);
 		respond("mount", { code: 32, stderr: "mount: wrong fs type\n" });
