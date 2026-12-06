@@ -1354,6 +1354,8 @@ class SessionSearcher {
 	/** The candidates of the index's current page that a pattern worker matched (`prematchCandidates`). */
 	private readonly prematched = new Map<number, PrematchedEntry>();
 	private matchRequest: EntryMatchRequest | undefined;
+	/** The matching lines of the entries of the page being searched, and of those its context lines have reached. */
+	private readonly matchLines = new Map<number, readonly number[]>();
 
 	constructor(search: SessionSearchRequest) {
 		this.search = search;
@@ -1571,11 +1573,13 @@ class SessionSearcher {
 				const byIndex = new Map(found.map((each) => [each.index, each]));
 				items.forEach(({ seq }, index) => {
 					const lines = byIndex.get(index)?.lines;
+					const matched = byIndex.get(index)?.matched ?? [];
 					this.prematched.set(seq, {
 						entry: lineCounts[index]! > 0 && lines !== undefined ? smallRenderedEntry(seq, lines) : null,
-						matched: byIndex.get(index)?.matched ?? [],
+						matched,
 						chars: chars[index]!,
 					});
+					this.matchLines.set(seq, matched);
 				});
 			}
 			// A candidate the read passed over without returning it is one the store skips: it has no lines.
@@ -1658,6 +1662,7 @@ class SessionSearcher {
 	}
 
 	private async searchIndexed(pos: number, end: number): Promise<SearchStep> {
+		this.matchLines.clear();
 		const { place, prefilter, budget } = this.search;
 		const capEnd = this.firstMore !== undefined ? Math.min(end, this.firstMore.seq + EXTRA_COUNT_SEQS) : end;
 		const through = Math.min(capEnd, this.coverage!.indexedSeq);
@@ -1704,6 +1709,7 @@ class SessionSearcher {
 						? await this.matchSingleEntryLines(loaded)
 						: { lines: [...prematched.matched], chars: prematched.chars };
 				if (matched === "timedOut") return this.timeoutOnEntry(seq);
+				this.matchLines.set(seq, matched.lines);
 				if (matched.lines.length > 0) {
 					const units: EntryMatchUnit[] = matched.lines.map((line) => ({
 						startLine: line,
@@ -1794,6 +1800,7 @@ class SessionSearcher {
 	}
 
 	private async scanPage(pos: number, end: number): Promise<SearchStep> {
+		this.matchLines.clear();
 		const { budget } = this.search;
 		const capEnd = this.firstMore !== undefined ? Math.min(end, this.firstMore.seq + EXTRA_COUNT_SEQS) : end;
 		if (pos > capEnd) return { next: end + 1 };
@@ -1857,6 +1864,7 @@ class SessionSearcher {
 		} else {
 			budget.takeRows(page.throughSeq - pos + 1);
 			const pageMatches = await this.matchBatchEntries(rendered);
+			for (const entry of rendered) this.matchLines.set(entry.seq, pageMatches.bySeq.get(entry.seq) ?? []);
 			for (const entry of rendered) {
 				const matched = pageMatches.bySeq.get(entry.seq);
 				if (matched !== undefined && matched.length > 0) {
@@ -1946,6 +1954,7 @@ class SessionSearcher {
 			for (let s = prev + 1; s < seq; s++) this.rememberEntry(s, null);
 			prev = seq;
 			scanned += chars[index]!;
+			this.matchLines.set(seq, byIndex.get(index)?.matched ?? []);
 			const lines = byIndex.get(index)?.lines;
 			if (lineCounts[index] === 0) this.rememberEntry(seq, null);
 			else if (lines !== undefined) {
@@ -2538,7 +2547,10 @@ class SessionSearcher {
 				span = LOOKAHEAD_PAGE_SEQS;
 				continue;
 			}
+			// A line the search shows as a match is shown once, as a match, with context of its own, as grep does.
+			const nextMatch = await this.firstShownMatchLine(nextEntry);
 			for (let line = 0; line < nextEntry.lineCount && needed > 0; line++) {
+				if (line === nextMatch) return rows;
 				rows.push({
 					seq: nextSeq,
 					line,
@@ -2548,6 +2560,25 @@ class SessionSearcher {
 			}
 		}
 		return rows;
+	}
+
+	/**
+	 * The first line of `entry` that this search will show as a match after the one it is showing, or `undefined`. An
+	 * entry outside the searched ranges, or past the matches the search shows, has none; a multi-line search's matches
+	 * are not lines, so it has none either.
+	 */
+	private async firstShownMatchLine(entry: RenderedEntry): Promise<number | undefined> {
+		const { maxMatches } = this.search;
+		if (this.multiline || (maxMatches !== undefined && this.shown + 1 >= maxMatches)) return undefined;
+		if (!this.segments().some((range) => range.start <= entry.seq && entry.seq <= range.end)) return undefined;
+		let lines = this.matchLines.get(entry.seq);
+		if (lines === undefined) {
+			const matched = await this.matchSingleEntryLines(entry);
+			if (matched === "timedOut") return undefined;
+			lines = matched.lines;
+			this.matchLines.set(entry.seq, lines);
+		}
+		return lines[0];
 	}
 
 	private finish(
