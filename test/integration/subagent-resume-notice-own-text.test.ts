@@ -158,15 +158,28 @@ afterEach(async () => {
 	if (cwd) removeTempDirectory(cwd);
 });
 
-/** The texts a task's run kept as its own when it ended, which a notice built now shows. */
-function ownTexts(notice: string): string[] {
+/**
+ * The texts a task's run kept as its own when it ended, which a notice built now shows. A run's notice can arrive before
+ * its session is closed, and the run binds what it keeps once it is: this waits for that.
+ */
+async function ownTexts(notice: string): Promise<string[]> {
 	const taskId = /^Task: (\S+) ·/m.exec(notice)?.[1];
 	assert.ok(taskId, notice);
 	const lease = session.getAgentTaskHost().resolveTask(taskId as TaskId);
 	assert.ok(lease.ok, `the task ${taskId} is still kept`);
-	const source = taskTranscriptSource(lease.value);
-	assert.ok(source.ok && source.value.session.getFallbackEntries, "the run that ended kept its own prompt and answer");
-	const entries = source.value.session.getFallbackEntries();
+	const task = lease.value;
+	const kept = await vi.waitFor(
+		() => {
+			const source = taskTranscriptSource(task);
+			assert.ok(
+				source.ok && source.value.session.getFallbackEntries,
+				"the run that ended kept its own prompt and answer",
+			);
+			return source.value.session.getFallbackEntries;
+		},
+		{ timeout: TIMEOUT_MS, interval: 20 },
+	);
+	const entries = kept();
 	return entries.flatMap((entry) =>
 		entry.type === "message" && entry.message.role === "assistant"
 			? entry.message.content.flatMap((block) => (block.type === "text" && block.text.trim() ? [block.text] : []))
@@ -193,9 +206,9 @@ test(
 		assert.doesNotMatch(spoken, new RegExp(FIRST_ANSWER));
 
 		// After every run ended, each run still keeps only what it wrote, which its notice shows however late it is built.
-		assert.deepEqual(ownTexts(first), [FIRST_ANSWER]);
-		assert.deepEqual(ownTexts(quiet), []);
-		assert.deepEqual(ownTexts(spoken), [SPOKEN_ANSWER]);
+		assert.deepEqual(await ownTexts(first), [FIRST_ANSWER]);
+		assert.deepEqual(await ownTexts(quiet), []);
+		assert.deepEqual(await ownTexts(spoken), [SPOKEN_ANSWER]);
 	},
 	TIMEOUT_MS * 3,
 );
