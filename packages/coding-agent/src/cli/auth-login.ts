@@ -64,6 +64,11 @@ export async function runAuthLogin(args: string[], options: AuthLoginOptions): P
 		return 1;
 	}
 	const { provider } = resolution;
+	const authType = selectAuthType(provider, request.apiKey);
+	if (authType.type === "unavailable") {
+		terminal.error(authType.message);
+		return 1;
+	}
 	if (!terminal.interactive) {
 		// Name the exact variable that takes this provider's API key, preferring an *_API_KEY name over a token one.
 		const lookup = envVarNames.getApiKeyEnvVars;
@@ -81,16 +86,10 @@ export async function runAuthLogin(args: string[], options: AuthLoginOptions): P
 			);
 		} else {
 			terminal.error(
-				`"${AUTH_LOGIN_USAGE}" requires an interactive terminal: ${provider.id} reads no API key variable, so run it in a terminal.`,
+				`"${AUTH_LOGIN_USAGE}" requires an interactive terminal: ${provider.id} has no known API key variable, so run it in a terminal.`,
 			);
 		}
 		return 2;
-	}
-
-	const authType = selectAuthType(provider, request.apiKey);
-	if (authType.type === "unavailable") {
-		terminal.error(authType.message);
-		return 1;
 	}
 	try {
 		await modelRuntime.login(

@@ -566,13 +566,14 @@ Built-in providers read these environment variables in Node.js (in browsers, pas
 
 Amazon Bedrock resolves ambient AWS credentials (`AWS_PROFILE`, access key pairs, `AWS_BEARER_TOKEN_BEDROCK`, Amazon Elastic Container Service (ECS) task roles, and web identity tokens). Vertex AI resolves either an explicit API key or gcloud ADC plus project and location.
 
-To look up these names in code, call `getApiKeyEnvVars(providerId)`. It returns the variables a built-in provider reads its API key from, in the order it reads them, or `undefined` when the provider reads none. It never reads their values:
+To look up these names in code, call `getApiKeyEnvVars(providerId)`. It returns the variables a built-in provider reads its API key from, in the order it reads them, or `undefined` for an unknown provider ID or a provider that reads none. A provider that also accepts ambient credentials returns only its API key variables. It never reads their values:
 
 ```typescript
 import { getApiKeyEnvVars } from "@bastani/atomic-ai";
 
 getApiKeyEnvVars("openai"); // ["OPENAI_API_KEY"]
 getApiKeyEnvVars("amazon-bedrock"); // undefined: Bedrock uses ambient AWS credentials
+getApiKeyEnvVars("google-vertex"); // ["GOOGLE_CLOUD_API_KEY"]: Application Default Credentials aren't listed
 ```
 
 ### Override environment variables per request

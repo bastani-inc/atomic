@@ -383,7 +383,11 @@ Passing `--help` or `-h` to `atomic auth` or any `auth` subcommand (before `--` 
 
 `atomic auth login` does not load extensions. For extension-registered providers (including bundled [`llama.cpp`](/llama-cpp)), sign in inside an interactive session with `/login <provider>`.
 
-`<provider>` accepts a provider ID or display name such as `openai` or `OpenAI`. An ambiguous name is rejected with the matching IDs; an exact provider ID always matches. After sign-in, Atomic refreshes that provider's model catalog (15-second timeout; if it fails or is interrupted with `Ctrl+C`, the login stays saved and refreshes on next start). `atomic auth login` exits `2` when run without an interactive terminal, and names the provider's API key variable to set instead, such as `OPENAI_API_KEY` for `openai`. It exits `1` when `--api-key` is passed for an OAuth-only provider, or when the provider uses ambient credentials configured outside Atomic (such as Bedrock or Vertex).
+`<provider>` accepts a provider ID or display name such as `openai` or `OpenAI`. An ambiguous name is rejected with the matching IDs; an exact provider ID always matches. After sign-in, Atomic refreshes that provider's model catalog (15-second timeout; if it fails or is interrupted with `Ctrl+C`, the login stays saved and refreshes on next start). `atomic auth login` exits `1`, with or without a terminal, when `--api-key` is passed for an OAuth-only provider, or when the provider has no sign-in to run and is configured outside Atomic, such as `openai-images`, which reads `OPENAI_API_KEY`. Otherwise, without an interactive terminal it exits `2` and says what to do instead:
+
+- For a provider with a known API key variable, it names the variable to set, such as `OPENAI_API_KEY` for `openai`, and links to the [table of each provider's variable](/providers#environment-variables-or-auth-file).
+- For a provider with no known API key variable, such as `openai-codex`, which signs in only with an account, it tells you to run the command in a terminal.
+- In a process that started before an update replaced Atomic's files, it can't look up the variable, so it links to that table instead.
 
 The following flags change how `atomic auth login` signs in:
 
