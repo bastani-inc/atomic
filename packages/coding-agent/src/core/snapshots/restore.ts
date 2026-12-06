@@ -53,6 +53,7 @@ import {
 import {
 	assertImageHostRoom,
 	assignWorktreeImageIdentity,
+	type BackingFileStatStamp,
 	backingFileUnchanged,
 	imageExtensionForFormat,
 	markImageClean,
@@ -62,6 +63,7 @@ import {
 	remountLinuxReadOnly,
 	remountLinuxReadWrite,
 	resolveMountController,
+	sameBackingFile,
 } from "./image-platform.js";
 import {
 	assertConfinedImagePath,
@@ -100,6 +102,21 @@ import {
 	toSnapshotError,
 } from "./types.js";
 import { readClock, readListingToRecord, worktreeMatchesRecordedListing } from "./worktree-changes.js";
+
+/**
+ * Whether the image file at a worktree's path is still the one `recorded` describes, with nothing written to it
+ * since. A matching file listing (`filesUnchanged`) proves the files of the image that was mounted, so then only the
+ * file's identity must match: mounting and unmounting move its times without changing a file. Otherwise its times
+ * must say nothing wrote to it either.
+ */
+export function localImageUntouched(
+	recorded: BackingFileStatStamp | undefined,
+	live: BackingFileStatStamp | undefined,
+	filesUnchanged: boolean,
+): boolean {
+	if (recorded === undefined || live === undefined) return false;
+	return filesUnchanged ? sameBackingFile(recorded, live) : backingFileUnchanged(recorded, live);
+}
 
 const PROGRESS_HEARTBEAT_MS = 4000;
 
@@ -445,6 +462,7 @@ async function restoreSnapshotAttempt(
 	let slotLock: RestoreSlotLock | undefined;
 	let heartbeat: ReturnType<typeof setInterval> | undefined;
 	let mountedAt: Awaited<ReturnType<typeof readClock>> | undefined;
+	let mountedListing: string | undefined;
 	const filesCheck = {
 		...(typeof controller.isMounted === "function" ? { isMounted: controller.isMounted.bind(controller) } : {}),
 		signal: options.signal,
@@ -1089,12 +1107,7 @@ async function restoreSnapshotAttempt(
 					);
 				}
 				const flushedStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
-				if (
-					!filesUnchangedAtUnmount &&
-					(!localMarker?.imageStamp ||
-						!flushedStamp ||
-						!backingFileUnchanged(localMarker.imageStamp, flushedStamp))
-				) {
+				if (!localImageUntouched(localMarker?.imageStamp, flushedStamp, filesUnchangedAtUnmount)) {
 					return await abortKeepLocal(
 						`Local worktree image "${targetImagePath}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged. ` +
 							"Run `atomic snapshots fork --new-chain` to save local edits on a new chain, or `atomic snapshots restore --force` (force: true) to discard local edits and restore.",
@@ -1197,13 +1210,29 @@ async function restoreSnapshotAttempt(
 			// Puts the previous image back, `false` when it can't be sure the restored image is still untouched (it
 			// stays, the previous image stays aside, and restore.json keeps naming both).
 			const rollbackLocalSwap = async (): Promise<boolean> => {
+				const installedStamp = installedMarker.installedStamp!;
+				// Mounting writes bookkeeping into the image, so on the built-in Linux mount the files decide, under the
+				// same read-only fence as the check before the swap; elsewhere the image's own stamp does.
+				const fenced =
+					usesBuiltInMount &&
+					mountedListing !== undefined &&
+					(await remountLinuxReadOnly(mountPoint, targetImagePath).catch(() => false));
+				let filesUntouched = false;
 				try {
+					filesUntouched =
+						fenced && (await worktreeMatchesRecordedListing(mountPoint, mountedListing, filesCheck));
 					await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
 				} catch {
+					if (fenced) await remountLinuxReadWrite(mountPoint).catch(() => {});
 					return false;
 				}
-				const liveStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
-				if (liveStamp !== undefined && !backingFileUnchanged(installedMarker.installedStamp!, liveStamp))
+				let liveStamp: BackingFileStatStamp | undefined;
+				try {
+					liveStamp = await readBackingFileStamp(targetImagePath);
+				} catch (statErr) {
+					if ((statErr as NodeJS.ErrnoException)?.code !== "ENOENT") return false;
+				}
+				if (liveStamp !== undefined && !localImageUntouched(installedStamp, liveStamp, filesUntouched))
 					return false;
 				try {
 					await unlink(targetImagePath);
@@ -1246,6 +1275,11 @@ async function restoreSnapshotAttempt(
 					...(expectPayload !== undefined ? { expect: expectPayload } : {}),
 					signal: options.signal,
 				});
+				// The restored generation's files, read before anything below waits on storage: a write that lands
+				// while a rollback publishes is not part of the generation, so it must not become the baseline.
+				mountedListing = await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(
+					() => undefined,
+				);
 
 				// Step 5: ONLY AFTER `mount` succeeds, if restoring an explicit older generation (`head > G`),
 				// publish `G`'s content as new head `head + 1` via `publishSnapshot` + CAS.
@@ -1404,12 +1438,10 @@ async function restoreSnapshotAttempt(
 				throw mountOrCasErr;
 			}
 
-			// Mounting wrote to the image; nothing else uses it yet, so record it clean as of now.
-			const restoredStamp = await markImageClean(targetImagePath).catch(() => undefined);
-			const worktreeListingDigest =
-				mountedAt === undefined
-					? undefined
-					: await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(() => undefined);
+			// The clean stamp is the one taken before the mount, while nothing could write the image; the mount's
+			// bookkeeping moves it, and the listing read right after the mount tells that from a write.
+			const restoredStamp = installedMarker.installedStamp;
+			const worktreeListingDigest = mountedListing;
 			await writeChainMarker(stateDir, {
 				version: 2,
 				worktreeId,

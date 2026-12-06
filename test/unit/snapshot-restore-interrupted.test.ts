@@ -31,6 +31,7 @@ import {
 	resolveWorktreeStateDir,
 	writeRestoreMarker,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
+import { localImageUntouched } from "../../packages/coding-agent/src/core/snapshots/restore.js";
 import { restoreSlotLockPath } from "../../packages/coding-agent/src/core/snapshots/restore-slot.js";
 
 const IMAGE_BYTES = 16 * 1024 * 1024;
@@ -72,6 +73,8 @@ interface MountHooks {
 	unmountGate?: () => Promise<void>;
 	failMount?: (imagePath: string) => boolean;
 	failUnmount?: () => boolean;
+	/** Runs as the mount returns, like a program that writes to the worktree as soon as it appears. */
+	afterMount?: (imagePath: string, mountPoint: string) => void;
 }
 
 function mountController(hooks: MountHooks = {}) {
@@ -84,6 +87,7 @@ function mountController(hooks: MountHooks = {}) {
 			if (hooks.failMount?.(imagePath)) throw new Error("mount failed");
 			mkdirSync(mountPoint, { recursive: true });
 			mounted.set(resolve(mountPoint), resolve(imagePath));
+			hooks.afterMount?.(imagePath, mountPoint);
 		},
 		async unmount({ mountPoint }) {
 			await hooks.unmountGate?.();
@@ -413,6 +417,29 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 	});
 });
 
+describe("a restore records as saved only what the restored generation holds", () => {
+	test("a write that lands as the restored worktree mounts keeps a later in-place rollback from replacing it", async () => {
+		let writeOnMount = false;
+		const env = await behindHeadWorktree({
+			afterMount: (imagePath, mountPoint) => {
+				if (writeOnMount) editWorktree(imagePath, mountPoint, BLOCK * 9, 0x99);
+			},
+		});
+		const workC = join(env.root, "work-c");
+		writeOnMount = true;
+		const woke = await restoreSnapshot({ cwd: workC, chain: CHAIN, ...env.common });
+		writeOnMount = false;
+		assert.equal(woke.status, "restored");
+		if (woke.status !== "restored") throw new Error("unreachable");
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: workC, chain: CHAIN, generation: 1, ...env.common }),
+			(error) => error instanceof SnapshotError && error.code === "chain-conflict",
+		);
+		assert.deepEqual(blockOf(woke.imagePath, BLOCK * 9), Buffer.alloc(BLOCK, 0x99), "the write is still there");
+	});
+});
+
 describe("one restore into an image at a time", () => {
 	test("a second restore into the same image while one runs is refused as busy and changes nothing", async () => {
 		const held = gate();
@@ -546,5 +573,29 @@ describe("a save never names a base its storage can't rebuild", () => {
 		assert.equal(saved.saved, false);
 		if (saved.saved) throw new Error("unreachable");
 		assert.equal(saved.error.code, "corrupt");
+	});
+});
+
+describe("a matching file listing never vouches for another file at the image's path", () => {
+	const recorded = { dev: "64", ino: "1001", size: "16777216", mtimeNs: "100", ctimeNs: "200", mode: 0o100600 };
+
+	test("with the files unchanged, mount bookkeeping that moved the times still counts as untouched", () => {
+		assert.equal(localImageUntouched(recorded, { ...recorded, mtimeNs: "900", ctimeNs: "950" }, true), true);
+	});
+
+	test("with the files unchanged, a different file now at the path is not the image that was checked", () => {
+		assert.equal(localImageUntouched(recorded, { ...recorded, ino: "2002" }, true), false);
+		assert.equal(localImageUntouched(recorded, { ...recorded, dev: "65" }, true), false);
+		assert.equal(localImageUntouched(recorded, { ...recorded, size: "4096" }, true), false);
+	});
+
+	test("without a file listing, any write the times show counts as a change", () => {
+		assert.equal(localImageUntouched(recorded, { ...recorded }, false), true);
+		assert.equal(localImageUntouched(recorded, { ...recorded, mtimeNs: "900", ctimeNs: "950" }, false), false);
+	});
+
+	test("an image it can't stat, or one with no recorded stamp, is never untouched", () => {
+		assert.equal(localImageUntouched(undefined, recorded, true), false);
+		assert.equal(localImageUntouched(recorded, undefined, true), false);
 	});
 });

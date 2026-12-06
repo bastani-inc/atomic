@@ -322,6 +322,33 @@ describe("a write error the worktree's file system reported stops saves until th
 	});
 
 	test.skipIf(process.platform !== "linux")(
+		"an error whose mount couldn't be named, or a mount Atomic can't identify now, still refuses",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "atomic-write-error-"));
+			try {
+				const imagePath = join(dir, "worktree.img");
+				const dirs = recordFolders(dir);
+				const unnamed = { version: 1 as const, mountId: "unknown", at: "2026-12-05T00:00:00Z", detail: "EIO" };
+				assert.equal(await persistWorktreeWriteError(imagePath, unnamed, dirs), true);
+				await assert.rejects(assertNoWorktreeWriteErrorSinceMount(imagePath, "/", dirs), /EIO/u);
+
+				const earlier = { ...unnamed, mountId: "999999999", detail: "No space left on device" };
+				assert.equal(await persistWorktreeWriteError(imagePath, earlier, dirs), true);
+				const notAMount = join(dir, "not-mounted");
+				mkdirSync(notAMount);
+				await assert.rejects(
+					assertNoWorktreeWriteErrorSinceMount(imagePath, notAMount, dirs),
+					/No space left on device/u,
+					"without the current mount's identity the record is kept and refuses",
+				);
+				assert.equal(readdirSync(dirs[0]!).length, 1, "the record stays");
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
+
+	test.skipIf(process.platform !== "linux")(
 		"a record goes to the next private folder when the first can be read by others",
 		async () => {
 			const dir = mkdtempSync(join(tmpdir(), "atomic-write-error-"));

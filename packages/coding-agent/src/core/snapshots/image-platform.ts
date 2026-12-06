@@ -405,6 +405,19 @@ export function backingFileUnchanged(recorded: BackingFileStatStamp, live: Backi
 }
 
 /**
+ * Whether `live` is the same file as `recorded` (same device, inode, size and mode), whatever its times say. A
+ * worktree listing proves the files of the image that was mounted; this proves the path still holds that image.
+ */
+export function sameBackingFile(recorded: BackingFileStatStamp, live: BackingFileStatStamp): boolean {
+	return (
+		recorded.dev === live.dev &&
+		recorded.ino === live.ino &&
+		recorded.size === live.size &&
+		recorded.mode === live.mode
+	);
+}
+
+/**
  * Clones `srcPath` to `destPath` atomically, preferring zero-copy CoW reflink (`COPYFILE_FICLONE`)
  * when supported by the host filesystem so XFS `reflink=1` / btrfs share 100% of extents.
  */
@@ -1243,11 +1256,18 @@ async function readWorktreeWriteErrors(
 	return records;
 }
 
+/** The mount ID a write-error record carries when the mount couldn't be identified: it matches every mount. */
+const UNKNOWN_MOUNT_ID = "unknown";
+
+/** Write errors this process saw, by image path, kept even when no folder took the record. */
+const writeErrorsSeenByThisProcess = new Map<string, WorktreeWriteErrorRecord>();
+
 /** Forgets every write error recorded for `imagePath`: a fresh mount replays the log and shows what the disk holds. */
 export async function clearWorktreeWriteErrors(
 	imagePath: string,
 	dirs: readonly string[] = worktreeWriteErrorDirs(imagePath),
 ): Promise<void> {
+	writeErrorsSeenByThisProcess.delete(resolve(imagePath));
 	for (const dir of dirs) await unlink(join(dir, writeErrorRecordName(imagePath))).catch(() => {});
 }
 
@@ -1292,10 +1312,14 @@ export async function assertNoWorktreeWriteErrorSinceMount(
 	dirs: readonly string[] = worktreeWriteErrorDirs(imagePath),
 ): Promise<void> {
 	if (process.platform !== "linux") return;
-	const records = await readWorktreeWriteErrors(imagePath, dirs);
+	const remembered = writeErrorsSeenByThisProcess.get(resolve(imagePath));
+	const records = [...(remembered ? [remembered] : []), ...(await readWorktreeWriteErrors(imagePath, dirs))];
 	if (records.length === 0) return;
 	const mounted = await readLinuxMountIdentity(mountPoint);
-	const current = mounted ? records.find((record) => record.mountId === mounted.id) : undefined;
+	// Without the current mount's identity nothing proves the error belongs to an earlier mount, so it still counts.
+	const current = mounted
+		? records.find((record) => record.mountId === mounted.id || record.mountId === UNKNOWN_MOUNT_ID)
+		: records[0];
 	if (current) throw worktreeWriteError(mountPoint, current);
 	await clearWorktreeWriteErrors(imagePath, dirs);
 }
@@ -1319,17 +1343,32 @@ async function syncLinuxWorktree(context: SnapshotMountContext): Promise<boolean
 	const mounted = await readLinuxMountIdentity(context.mountPoint);
 	const record: WorktreeWriteErrorRecord = {
 		version: 1,
-		mountId: mounted?.id ?? "",
+		// An error whose mount can't be named blocks every save until the image is mounted again.
+		mountId: mounted?.id ?? UNKNOWN_MOUNT_ID,
 		at: new Date().toISOString(),
 		detail,
 	};
-	if (mounted && !(await persistWorktreeWriteError(context.imagePath, record))) {
+	writeErrorsSeenByThisProcess.set(resolve(context.imagePath), record);
+	if (!(await persistWorktreeWriteError(context.imagePath, record))) {
 		// Nowhere to keep the record: stop the file system instead, so every later flush fails until it is mounted again.
-		await runLinuxPrivileged(
+		const stopped = await runLinuxPrivileged(
 			"xfs_io",
 			["-x", "-c", "shutdown", context.mountPoint],
 			"stop the worktree's file system",
-		).catch(() => {});
+		).then(
+			() => true,
+			() => false,
+		);
+		if (!stopped) {
+			throw new SnapshotError({
+				code: "corrupt",
+				message:
+					`${worktreeWriteError(context.mountPoint, record).message} Atomic could neither record this error nor stop the ` +
+					"worktree's file system, so only this process knows about it: don't save this worktree from another " +
+					"Atomic until it is mounted again.",
+				retryable: false,
+			});
+		}
 	}
 	throw worktreeWriteError(context.mountPoint, record);
 }
