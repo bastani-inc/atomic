@@ -402,29 +402,26 @@ describe("what a base checkout says when it can't fetch", () => {
 	}
 	// Nothing listens on port 9 here, so Git fails at once with the URL in its message.
 	const unreachable = "https://127.0.0.1:9/team/repo.git";
-	const connectFailure = /: Failed to connect to 127\.0\.0\.1 port 9 after \d+ ms: .+$/u;
+	const omitted = "git exited with 128; what Git printed isn't shown because the repository URL carries credentials";
 
-	test("never shows a token in the repository URL's query, which Git repeats with the URL", async () => {
-		for (const secret of ["sig=s3cret-sig", "sig=s3cret%2Fsig%3D%3D&sv=2025", "token=s3cret&ref=main"]) {
-			const repoUrl = `https://user:s3cret-password@127.0.0.1:9/team/repo.git?${secret}`;
-			const shown = await fetchRefusal(repoUrl, unreachable);
-			assert.ok(
-				shown.startsWith(
-					`Failed to fetch base repository "${unreachable}": fatal: unable to access '${unreachable}'`,
-				),
-				shown,
+	test("from a URL that carries credentials shows none of what Git printed, and the URL without them", async () => {
+		for (const credentials of [
+			"https://user:s3cret-password@127.0.0.1:9/team/repo.git",
+			`${unreachable}?sig=s3cret-sig`,
+			`${unreachable}?sig=s3cret%2Fsig%3D%3D&sv=2025`,
+			`${unreachable}?code=s3cret-code&ref=main`,
+			`${unreachable}#s3cret-fragment`,
+		]) {
+			assert.equal(
+				await fetchRefusal(credentials, `${unreachable}?code=s3cret-code&ref=main`),
+				`Failed to fetch base repository "${unreachable}": ${omitted}`,
+				credentials,
 			);
-			assert.match(shown, connectFailure);
-			assert.doesNotMatch(shown, /s3cret/u);
-
-			const hidden = await fetchRefusal(repoUrl, undefined);
-			assert.ok(
-				hidden.startsWith(
-					"Failed to fetch base repository (URL not shown): fatal: unable to access 'the base repository URL'",
-				),
-				hidden,
+			assert.equal(
+				await fetchRefusal(credentials, undefined),
+				`Failed to fetch base repository (URL not shown): ${omitted}`,
+				credentials,
 			);
-			assert.doesNotMatch(hidden, /s3cret|127\.0\.0\.1:9\/team/u);
 		}
 	});
 
@@ -444,7 +441,7 @@ describe("what a base checkout says when it can't fetch", () => {
 		};
 		await assert.rejects(
 			prepareSnapshotBase({
-				repoUrl: `https://user:s3cret-password@127.0.0.1:9/team/repo.git?sig=s3cret-sig`,
+				repoUrl: `https://user:s3cret-password@127.0.0.1:9/team/repo.git?sig=s3cret-sig&code=s3cret-code`,
 				imageSizeBytes: 4 * 1024 * 1024,
 				snapshots: {
 					on: true,
@@ -458,27 +455,11 @@ describe("what a base checkout says when it can't fetch", () => {
 			(error: unknown) => {
 				assert.ok(error instanceof Error);
 				assert.equal((error as { code?: string }).code, "io");
-				assert.ok(
-					error.message.startsWith(
-						`Failed to fetch base repository "${unreachable}": fatal: unable to access '${unreachable}'`,
-					),
-					error.message,
-				);
-				assert.doesNotMatch(error.message, /s3cret/u);
+				assert.equal(error.message, `Failed to fetch base repository "${unreachable}": ${omitted}`);
 				assert.doesNotMatch(JSON.stringify(error), /s3cret/u);
 				return true;
 			},
 		);
-	});
-
-	test("shows the recorded origin without its query, which may carry a token under a name no filter knows", async () => {
-		const repoUrl = `${unreachable}?code=s3cret-code&ref=main`;
-		const shown = await fetchRefusal(repoUrl, `${unreachable}?code=s3cret-code&ref=main`);
-		assert.ok(
-			shown.startsWith(`Failed to fetch base repository "${unreachable}": fatal: unable to access '${unreachable}'`),
-			shown,
-		);
-		assert.doesNotMatch(shown, /s3cret|\?/u);
 	});
 
 	/** A Git that fails `ls-remote` with `stderr`, and does everything else without a word. */
@@ -494,27 +475,30 @@ describe("what a base checkout says when it can't fetch", () => {
 		);
 		return { ...gitEnv(root), PATH: `${bin}:${process.env.PATH ?? ""}` };
 	}
-	const elsewhere =
-		"fatal: unable to access 'https://mirror.invalid/other.git?sig=s3cret-mirror/': The requested URL returned error: 403";
 
 	test.skipIf(process.platform === "win32")(
-		"from a URL that carries credentials shows no other URL and nothing the remote said",
+		"from a URL that carries credentials leaves out even a server's text that names no URL",
 		async () => {
-			const env = fakeGitFailingWith(`remote: token s3cret-remote is not valid here\n${elsewhere}\n`);
-			const shown = await fetchRefusal(`${unreachable}?sig=s3cret-sig`, unreachable, env);
+			const env = fakeGitFailingWith(
+				"fatal: protocol error: bad line length character: s3cr\nremote: token s3cret-remote is not valid\n",
+			);
 			assert.equal(
-				shown,
-				`Failed to fetch base repository "${unreachable}": fatal: unable to access '(a URL not shown)': The requested URL returned error: 403`,
+				await fetchRefusal(`${unreachable}?sig=s3cret-sig`, unreachable, env),
+				`Failed to fetch base repository "${unreachable}": ${omitted}`,
 			);
 		},
 	);
 
 	test.skipIf(process.platform === "win32")(
-		"from a URL without credentials shows Git's message as it is",
+		"from a URL without credentials shows Git's message, with the repository's URL as recorded",
 		async () => {
-			const env = fakeGitFailingWith(`remote: repository moved\n${elsewhere}\n`);
-			const shown = await fetchRefusal(unreachable, unreachable, env);
-			assert.equal(shown, `Failed to fetch base repository "${unreachable}": remote: repository moved ${elsewhere}`);
+			const env = fakeGitFailingWith(
+				`remote: repository moved\nfatal: unable to access '${unreachable}/': The requested URL returned error: 301\n`,
+			);
+			assert.equal(
+				await fetchRefusal(unreachable, unreachable, env),
+				`Failed to fetch base repository "${unreachable}": remote: repository moved fatal: unable to access '${unreachable}': The requested URL returned error: 301`,
+			);
 		},
 	);
 

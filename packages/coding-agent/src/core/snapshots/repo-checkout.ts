@@ -176,19 +176,15 @@ function carriesCredentials(repoUrl: string): boolean {
 }
 
 /**
- * What a failed Git command printed, as an error may show it. Every mention of the repository URL becomes `shown`: Git
- * names it its own way (without the credentials, with the query, maybe with a final slash), so any URL that points where
- * `repoUrl` points is replaced whole. When `repoUrl` carries credentials, no other URL is shown either, and neither is
- * what the remote said (`remote:` lines), so nothing a rewrite or the server echoes can carry them into the message.
+ * What a failed Git command printed, as an error may show it: its first lines, with every mention of the repository URL
+ * replaced by `shown`. Git names the URL its own way (without the credentials, with the query, maybe with a final
+ * slash), so any URL that points where `repoUrl` points is replaced whole.
  */
 function gitOutputShown(text: string, repoUrl: string, shown: string): string {
-	const secret = carriesCredentials(repoUrl);
 	const location = urlLocation(repoUrl);
-	const lines = text.split(/\r?\n/u).filter((line) => !secret || !/^\s*remote:/iu.test(line));
-	return firstLines(lines.join("\n").split(repoUrl).join(shown)).replace(URL_IN_TEXT, (found) => {
-		if (location !== undefined && urlLocation(found) === location) return shown;
-		return secret ? "(a URL not shown)" : found;
-	});
+	return firstLines(text.split(repoUrl).join(shown)).replace(URL_IN_TEXT, (found) =>
+		location !== undefined && urlLocation(found) === location ? shown : found,
+	);
 }
 
 /**
@@ -203,20 +199,30 @@ export async function checkoutBaseRepository(
 	const env: NodeJS.ProcessEnv = { ...(options.env ?? process.env), GIT_TERMINAL_PROMPT: "0" };
 	const fetchEnv: NodeJS.ProcessEnv = { ...env, GIT_REFLOG_ACTION: "fetch origin" };
 	const displayedUrl = displayedRepoUrl(options.originUrl);
-	const redact = (text: string): string =>
-		gitOutputShown(text, options.repoUrl, displayedUrl ?? "the base repository URL");
+	const credentialed = carriesCredentials(options.repoUrl);
+	/** Why a Git command failed. What a command that talked to the remote printed can hold anything the remote sent. */
+	const detail = (res: CommandResult, fromRemote: boolean): string =>
+		fromRemote && credentialed
+			? `git exited with ${res.exitCode}; what Git printed isn't shown because the repository URL carries credentials`
+			: gitOutputShown(res.stderr || res.stdout, options.repoUrl, displayedUrl ?? "the base repository URL") ||
+				`git exited with ${res.exitCode}`;
 	const git = (args: readonly string[], gitEnv = env): Promise<CommandResult> =>
 		runCommandAsync("git", [...BASE_CHECKOUT_GIT_SETTINGS, ...args], {
 			cwd: options.dir,
 			env: gitEnv,
 			signal: options.signal,
 		});
-	const gitOrThrow = async (args: readonly string[], what: string, gitEnv = env): Promise<CommandResult> => {
+	const gitOrThrow = async (
+		args: readonly string[],
+		what: string,
+		gitEnv = env,
+		fromRemote = false,
+	): Promise<CommandResult> => {
 		const res = await git(args, gitEnv);
 		if (res.exitCode !== 0) {
 			throw new SnapshotError({
 				code: "io",
-				message: `${what}: ${redact(res.stderr || res.stdout) || `git exited with ${res.exitCode}`}`,
+				message: `${what}: ${detail(res, fromRemote)}`,
 				retryable: false,
 			});
 		}
@@ -245,13 +251,14 @@ export async function checkoutBaseRepository(
 	const fetchWhat = `Failed to fetch base repository ${displayedUrl ? `"${displayedUrl}"` : "(URL not shown)"}`;
 	await gitOrThrow(["init", "--quiet"], `Failed to create the base repository in "${options.dir}"`);
 	if (options.originUrl) await gitOrThrow(["remote", "add", "origin", options.originUrl], fetchWhat);
-	const remoteHead = await gitOrThrow(["ls-remote", "--symref", options.repoUrl, "HEAD"], fetchWhat);
+	const remoteHead = await gitOrThrow(["ls-remote", "--symref", options.repoUrl, "HEAD"], fetchWhat, env, true);
 	const defaultBranch = remoteHead.stdout.match(/^ref: refs\/heads\/(\S+)\s+HEAD$/mu)?.[1];
 	const detachedRemoteHead = remoteHead.stdout.match(/^([0-9a-f]{40,64})\s+HEAD$/mu)?.[1];
 	await gitOrThrow(
 		["fetch", "--quiet", options.repoUrl, "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"],
 		fetchWhat,
 		fetchEnv,
+		true,
 	);
 
 	let branch: string | undefined;
