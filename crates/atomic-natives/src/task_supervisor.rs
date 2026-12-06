@@ -330,6 +330,11 @@ impl NapiTaskSupervisor {
 			Ok(DoorValue(result))
 		})
 	}
+	/// Starts a command admitted with `deferStart`; see `CommandResourceOptions.deferStart`.
+	#[napi(ts_return_type = "{ok:true,value:undefined}|{ok:false,error:TaskFailure}")]
+	pub fn release_command_task(&self, env: Env, task: &TaskLease) -> DoorValue<()> {
+		DoorValue(self.check(&env, "UnknownTask").and_then(|()| self.actor.release_command(task)))
+	}
 	#[napi(ts_return_type = "{ok:true,value:undefined}|{ok:false,error:TaskFailure}")]
 	pub fn resize_task_terminal(
 		&self,
