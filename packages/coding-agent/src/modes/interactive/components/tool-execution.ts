@@ -98,6 +98,16 @@ function blockStatusMarkPrefix(): RegExp {
 	return statusMarkPrefix;
 }
 
+/**
+ * A renderer gets the component it returned last time as `lastComponent`, to reuse during that call. Once the call
+ * returns, the context forgets it: a component that keeps the context, as a closure that reads its state does, would
+ * otherwise keep the component before it, which kept the one before that, so a card redrawn every frame kept every
+ * component it ever drew (#7111).
+ */
+function forgetLastComponent(context: ToolRenderContext): void {
+	context.lastComponent = undefined;
+}
+
 export class ToolExecutionComponent extends Container {
 	get historyReplayable(): boolean {
 		if (!this.toolDefinition) return true;
@@ -571,12 +581,15 @@ export class ToolExecutionComponent extends Container {
 			call = new Text(presentation.title, 0, 0);
 			this.callRendererComponent = undefined;
 		} else if (callRenderer) {
+			const context = this.getRenderContext(this.callRendererComponent);
 			try {
-				call = callRenderer(this.args, theme, this.getRenderContext(this.callRendererComponent));
+				call = callRenderer(this.args, theme, context);
 				this.callRendererComponent = call;
 			} catch {
 				this.callRendererComponent = undefined;
 				call = new Text(theme.fg("toolTitle", theme.bold(this.toolName)), 0, 0);
+			} finally {
+				forgetLastComponent(context);
 			}
 		} else call = this.createCallFallback();
 		let details: Component | undefined;
@@ -585,17 +598,20 @@ export class ToolExecutionComponent extends Container {
 			this.resultRendererComponent = details;
 		} else if (this.result) {
 			if (resultRenderer) {
+				const context = this.getRenderContext(this.resultRendererComponent);
 				try {
 					details = resultRenderer(
 						{ content: this.result.content, details: this.result.details, terminate: this.result.terminate },
 						{ expanded: this.expanded, isPartial: this.isPartial },
 						theme,
-						this.getRenderContext(this.resultRendererComponent),
+						context,
 					);
 					this.resultRendererComponent = details;
 				} catch {
 					this.resultRendererComponent = undefined;
 					details = new Text(theme.fg("warning", "Result renderer failed"), 0, 0);
+				} finally {
+					forgetLastComponent(context);
 				}
 			} else details = this.createResultFallback();
 		}
