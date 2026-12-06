@@ -2369,6 +2369,8 @@ function createMacOsMountController(): SnapshotMountController {
 				});
 			}
 			await mkdir(dirname(imagePath), { recursive: true });
+			// The size goes in 512-byte sectors: hdiutil reads `-size` the way mkfile(8) does, where a `b` suffix means
+			// 512-byte blocks, so `-size <bytes>b` made every volume 512 times the configured size.
 			const create = (): Promise<CommandResult> =>
 				runCommandAsync(
 					"hdiutil",
@@ -2376,8 +2378,8 @@ function createMacOsMountController(): SnapshotMountController {
 						"create",
 						"-type",
 						"SPARSE",
-						"-size",
-						`${sizeBytes}b`,
+						"-sectors",
+						String(Math.ceil(sizeBytes / 512)),
 						"-fs",
 						"Case-sensitive APFS",
 						"-volname",

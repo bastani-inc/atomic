@@ -11,6 +11,7 @@ import {
 	readFileSync,
 	realpathSync,
 	rmSync,
+	statfsSync,
 	writeFileSync,
 	writeSync,
 } from "node:fs";
@@ -362,6 +363,44 @@ describe("detaching a macOS worktree image", () => {
 				},
 			);
 		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"an image is created with room for exactly the configured size",
+		async () => {
+			const root = makeTempDir("atomic-macos-size-");
+			const args = join(root, "create-args");
+			await withFakeTools(root, { hdiutil: `echo "$*" > "${args}"` }, async () => {
+				await createDefaultMountController("darwin").createImage!({
+					imagePath: join(root, "images", "base.sparseimage"),
+					sizeBytes: 2 * 1024 * 1024 * 1024,
+					format: "apfs-sparseimage",
+				});
+			});
+			assert.match(readFileSync(args, "utf8"), / -sectors 4194304 /u);
+		},
+	);
+
+	test.skipIf(process.platform !== "darwin")(
+		"a mounted worktree volume holds no more than the configured image size",
+		async () => {
+			const root = makeTempDir("atomic-macos-capacity-");
+			const controller = createDefaultMountController("darwin");
+			const imagePath = join(root, "images", "worktree.sparseimage");
+			const mountPoint = join(root, "worktree");
+			const sizeBytes = 256 * 1024 * 1024;
+			await controller.createImage!({ imagePath, sizeBytes, format: "apfs-sparseimage" });
+			await controller.mount({ imagePath, mountPoint, format: "apfs-sparseimage" });
+			try {
+				const volume = statfsSync(mountPoint);
+				const capacity = volume.blocks * volume.bsize;
+				assert.ok(capacity <= sizeBytes, `volume holds ${capacity} bytes, more than ${sizeBytes}`);
+				assert.ok(capacity >= sizeBytes / 2, `volume holds only ${capacity} bytes of ${sizeBytes}`);
+			} finally {
+				await controller.unmount({ imagePath, mountPoint, format: "apfs-sparseimage" });
+			}
+		},
+		120_000,
 	);
 
 	test.skipIf(process.platform === "win32")(
