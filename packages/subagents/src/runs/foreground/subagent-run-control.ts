@@ -507,6 +507,16 @@ export function subagentChildOfTask(
 
 /** A script can rediscover its session's children even after their original host tasks are gone. */
 export async function subagentScriptChildren(ctx: ExtensionContext, id?: string) {
+	const found = await subagentStatusChildren(ctx, id);
+	if (typeof found === "string") throw new Error(found);
+	return found;
+}
+
+/**
+ * Where each child of this session stands, as `status` reports it: every child, or the one `id` names. When `id` names
+ * no child of this session, or a run of several children, the reason it names none.
+ */
+export async function subagentStatusChildren(ctx: ExtensionContext, id?: string) {
 	const owner = subagentChildOwner(ctx).sessionId;
 	await subagentChildRecordsAppended(owner);
 	const records = ownedRecords(ctx);
@@ -514,7 +524,7 @@ export async function subagentScriptChildren(ctx: ExtensionContext, id?: string)
 	const all = new Map<string, OwnedChild | AdmittedSubagentChild>([...records, ...live]);
 	const found = id === undefined ? undefined : resolveRecord(all, id);
 	if (id !== undefined && typeof found !== "object")
-		throw new Error(typeof found === "string" ? found : `No child found in this session for '${id}'.`);
+		return typeof found === "string" ? found : `No child found in this session for '${id}'.`;
 	const children = typeof found === "object" ? [found] : [...all.values()];
 	return children.map((record) => {
 		const saved = records.get(record.childId);

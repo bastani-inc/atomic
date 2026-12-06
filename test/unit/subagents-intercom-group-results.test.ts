@@ -28,14 +28,14 @@ async function runScript(h: Harness, code: string) {
 	return JSON.parse(getMessageText(message).split("\n").at(-1)!);
 }
 
-async function callDirect(h: Harness, args: Parameters<typeof fauxToolCall>[1]) {
+async function callDirect(h: Harness, args: Parameters<typeof fauxToolCall>[1], fails = false) {
 	h.setResponses([
 		fauxAssistantMessage(fauxToolCall("subagent", args), { stopReason: "toolUse" }),
 		fauxAssistantMessage("Done"),
 	]);
 	await h.session.prompt("Call the subagent tool");
 	const message = h.session.messages.findLast((m) => m.role === "toolResult" && m.toolName === "subagent");
-	assert(message?.role === "toolResult" && !message.isError, getMessageText(message));
+	assert(message?.role === "toolResult" && message.isError === fails, getMessageText(message));
 	return getMessageText(message);
 }
 
@@ -117,6 +117,9 @@ test("a direct launch names its child id and group, and status by that child id 
 			current,
 		);
 		assert.ok(!current.includes(`taskId ${firstTask}`), current);
+
+		const unknown = await callDirect(h, { action: "status", id: "0badc0de:0" }, true);
+		assert.equal(unknown, "No in-process child found for '0badc0de:0'.");
 	} finally {
 		release.resolve();
 		await h.cleanup();

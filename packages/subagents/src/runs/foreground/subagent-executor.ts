@@ -55,6 +55,7 @@ import {
 	subagentChildrenAwaitingResume,
 	subagentRunsLaunchedBy,
 	subagentScriptChildren,
+	subagentStatusChildren,
 } from "./subagent-run-control.js";
 import {
 	handingSettlements,
@@ -328,16 +329,17 @@ async function handleManagementRequest(input: {
 
 /**
  * One line per child of this session that `id` names, with the ids a caller keeps: the durable child id, the task it
- * runs or last ran as, and its Intercom target and group. Undefined when `id` names none of this session's children.
+ * runs or last ran as, and its Intercom target and group. Undefined when `id` names none of this session's children;
+ * when the children's records cannot be read, says so instead of leaving the section out.
  */
 async function childIdentityText(ctx: ExtensionContext, id: string): Promise<string | undefined> {
-	let children: Awaited<ReturnType<typeof subagentScriptChildren>>;
+	let children: Awaited<ReturnType<typeof subagentStatusChildren>>;
 	try {
-		children = await subagentScriptChildren(ctx, id);
-	} catch {
-		return undefined;
+		children = await subagentStatusChildren(ctx, id);
+	} catch (error) {
+		return `Children: unavailable (${error instanceof Error ? error.message : String(error)})`;
 	}
-	if (children.length === 0) return undefined;
+	if (typeof children === "string" || children.length === 0) return undefined;
 	const lines = children.map((child) =>
 		[
 			`- childId ${child.childId} (${child.agent}, ${child.state})`,
