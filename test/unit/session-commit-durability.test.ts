@@ -25,6 +25,31 @@ async function openDatabase(name: string) {
 	return database;
 }
 
+/** The SQL text of a request to a connection's thread: its `sql` fields, not its bound parameters. */
+function sqlOf(request: unknown): string[] {
+	if (Array.isArray(request)) return request.flatMap(sqlOf);
+	if (typeof request !== "object" || request === null) return [];
+	return Object.entries(request).flatMap(([key, value]) =>
+		key === "sql" && typeof value === "string" ? [value] : typeof value === "object" ? sqlOf(value) : [],
+	);
+}
+
+/** An identifier as SQLite takes it: bare, or quoted with "", ``, or []. */
+const NAME = String.raw`(?:"[^"]*"|\`[^\`]*\`|\[[^\]]*\]|\w+)`;
+/** `PRAGMA [schema.]synchronous = value` or `(value)`, any case, names quoted or not; the value in group 1, 2 or 3. */
+const SYNC_SETTING = new RegExp(
+	String.raw`^\s*PRAGMA\s+(?:${NAME}\s*\.\s*)?(?:"synchronous"|\`synchronous\`|\[synchronous\]|synchronous)\s*(?:=|\()\s*(?:'([^']*)'|"([^"]*)"|([\w+-]+))`,
+	"i",
+);
+
+/** The levels the statements in `sql` set, lowercase, such as `["full"]`. */
+function syncLevelsSet(sql: string): string[] {
+	return sql.split(";").flatMap((statement) => {
+		const match = SYNC_SETTING.exec(statement);
+		return match === null ? [] : [(match[1] ?? match[2] ?? match[3] ?? "").toLowerCase()];
+	});
+}
+
 /** The level the transaction `tx` commits at, which SQLite fixes before the transaction begins. */
 async function commitLevel(tx: SqliteExecutor): Promise<number> {
 	return Number((await tx.get<{ synchronous: number }>("PRAGMA synchronous"))?.synchronous);
@@ -53,9 +78,9 @@ test("a SQLite write transaction waits for the disk when it commits, alone or wi
 
 test("a SQLite session store saves the user's messages and task completion records waiting for the disk (#7133)", async () => {
 	// Every request a connection sends its thread, so a statement that lowers the sync level cannot go unseen.
-	const sent: string[] = [];
+	const sent: unknown[] = [];
 	const interception = interceptConnectionRequests(async (request, send) => {
-		sent.push(JSON.stringify(request));
+		sent.push(request);
 		return send(request);
 	});
 	cleanups.push(() => interception.restore());
@@ -64,7 +89,8 @@ test("a SQLite session store saves the user's messages and task completion recor
 	cleanups.push(() => store.close());
 	const manager = await SessionManager.create(store, "/projects/durability");
 	const ids = [
-		await manager.appendMessage({ role: "user", content: "typed", timestamp: Date.now() }),
+		// A message about the setting is the user's content, which goes to SQLite as a bound value, not SQL.
+		await manager.appendMessage({ role: "user", content: "run PRAGMA synchronous=NORMAL?", timestamp: Date.now() }),
 		await manager.appendMessage(
 			{ role: "user", content: "steer", timestamp: Date.now() },
 			{ queuedMessageId: "receipt-1" },
@@ -72,13 +98,7 @@ test("a SQLite session store saves the user's messages and task completion recor
 		await manager.appendCustomEntry("task-completion-intent", { completionId: "c1" }),
 		...(await manager.appendCustomEntries([{ customType: "task-completion-ack", data: { completionId: "c1" } }])),
 	];
-	// Every setting of the level, `synchronous=…` or `synchronous(…)`, with or without a schema or spaces: only FULL (2)
-	// and EXTRA (3) wait for the disk on every commit.
-	const settings = sent.flatMap((request) =>
-		[...request.matchAll(/synchronous\s*(?:=|\()\s*\\?["']?\s*([a-z0-9]+)/gi)].map((match) =>
-			match[1]!.toLowerCase(),
-		),
-	);
+	const settings = sent.flatMap((request) => sqlOf(request).flatMap(syncLevelsSet));
 	assert.ok(settings.length > 0, "the connection sets its level when it opens");
 	const lowered = settings.filter((value) => !["full", "extra", "2", "3"].includes(value));
 	assert.deepEqual(lowered, [], "no request lowers the sync level");
