@@ -117,7 +117,8 @@ pub fn view_file_extents(_path: &Path) -> Result<Vec<FileExtent>, BlockdiffError
 const FILE_SUPPORTS_BLOCK_REFCOUNTING: u32 = 0x0800_0000;
 
 /// Clones `source` into the new file `destination` on the same volume with `FSCTL_DUPLICATE_EXTENTS_TO_FILE`,
-/// so both share the source's clusters and no data is copied (ReFS and Dev Drive block cloning).
+/// so both share the source's whole clusters (ReFS and Dev Drive block cloning); only the bytes of a last partial
+/// cluster are copied.
 ///
 /// The source is opened denying writers for the whole clone: while another handle has it open for writing (an
 /// attached VHDX, for example), the open fails and nothing is created. Returns `Ok(false)` without creating

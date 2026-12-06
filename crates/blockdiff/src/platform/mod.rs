@@ -260,9 +260,10 @@ pub fn probe_capabilities(dir: &Path) -> Result<CapabilityReport, BlockdiffError
 	}
 }
 
-/// Clones `source` into the new file `destination` on the same volume by sharing its blocks, copying no data: ReFS
-/// and Dev Drive block cloning on Windows (see `windows::clone_file`). `Ok(false)` means the volume can't share
-/// blocks and nothing was created. Other operating systems return `Unsupported`.
+/// Clones `source` into the new file `destination` on the same volume by sharing its whole clusters and copying only
+/// the bytes of a last partial cluster: ReFS and Dev Drive block cloning on Windows (see `windows::clone_file`).
+/// `Ok(false)` means the volume can't share blocks and nothing was created. Other operating systems return
+/// `Unsupported`.
 pub fn clone_file(source: &Path, destination: &Path) -> Result<bool, BlockdiffError> {
 	#[cfg(windows)]
 	{

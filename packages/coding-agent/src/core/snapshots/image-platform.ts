@@ -3695,8 +3695,9 @@ export async function withQuiescedImage<T>(
 /**
  * Block-clones a VHDX image a save has detached into a new file beside it, where the image's volume shares blocks
  * between files (Windows ReFS and Dev Drive), so the save can mount the worktree again before it diffs the clone, as
- * Hyper-V block-clones VHDX files on ReFS. The clone takes milliseconds and stores no data of its own. The native call
- * refuses while anything has the image open for writing: a clone of an attached VHDX doesn't attach once restored.
+ * Hyper-V block-clones VHDX files on ReFS. The clone takes milliseconds: it shares the image's whole clusters, and a
+ * VHDX file (a whole number of MiB long) has no partial last cluster to copy. The native call refuses while anything
+ * has the image open for writing: a clone of an attached VHDX doesn't attach once restored.
  * `undefined`, with nothing left behind, where the volume can't (NTFS) or the clone fails: the save then diffs the
  * detached image itself. A save killed before it deletes its clone leaves it under an `.atomic-checkpoint-` name, which
  * the next save or restore removes.
