@@ -52,6 +52,7 @@ import {
 	type AgentPanelStyle,
 	agentPanelKeys,
 	agentPanelLineCache,
+	agentPanelPalette,
 	agentPanelRowIdAtLine,
 	isActivePanelRow,
 	isFinishedPanelRow,
@@ -1128,18 +1129,21 @@ export async function showAgentPanel(
 							readonly main: boolean;
 							readonly viewed: string | undefined;
 							readonly faded: string;
+							readonly palette: string;
 					  }
 					| undefined;
 				/** The whole list's lines and keys for `width`, drawn again only when what it shows changed. */
 				const documentFor = (width: number) => {
 					const main = focus.showMain;
 					const fadedRows = currentRows.flatMap((row, index) => (faded(row) ? [index] : [])).join(",");
+					const palette = agentPanelPalette(style);
 					if (
 						listDocument?.rows === currentRows &&
 						listDocument.width === width &&
 						listDocument.main === main &&
 						listDocument.viewed === focusViewed &&
-						listDocument.faded === fadedRows
+						listDocument.faded === fadedRows &&
+						listDocument.palette === palette
 					)
 						return listDocument;
 					const drawn = renderAgentPanelDocument(currentRows, width, style, {
@@ -1172,6 +1176,7 @@ export async function showAgentPanel(
 						main,
 						viewed: focusViewed,
 						faded: fadedRows,
+						palette,
 					};
 					return listDocument;
 				};
@@ -1307,6 +1312,7 @@ export async function showAgentPanel(
 						cachedRows = undefined;
 						cachedRowLines = [];
 						listDocument = undefined;
+						lineCache.rows.clear();
 					},
 					/** The id of the row last drawn on `row`, so a click on a row whose item changed is not taken. */
 					paintedRowKey(row: number): string | undefined {

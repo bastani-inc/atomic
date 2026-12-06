@@ -490,8 +490,12 @@ export interface AgentPanelDocumentOptions
 /**
  * What the panel drew for each row, by row id: its cells, and its lines by the columns and look they were drawn in.
  * A row's object changes whenever its elapsed time does, every millisecond; what it shows changes far less often.
+ * `palette` is the colours the lines were drawn in: other colours, such as another theme's, draw every line anew.
  */
-export type AgentPanelLineCache = Map<string, RowCells>;
+export interface AgentPanelLineCache {
+	palette: string;
+	readonly rows: Map<string, RowCells>;
+}
 
 /** A row's columns at a width, before they are fitted to the panel's column widths, and the lines drawn from them. */
 interface RowCells {
@@ -507,7 +511,21 @@ interface RowCells {
 }
 
 export function agentPanelLineCache(): AgentPanelLineCache {
-	return new Map();
+	return { palette: "", rows: new Map() };
+}
+
+/** The colours `style` draws in now, as the escape codes around one character in each. */
+export function agentPanelPalette(style: AgentPanelStyle): string {
+	return [
+		style.accent("x"),
+		style.bold("x"),
+		style.dim("x"),
+		style.error("x"),
+		style.muted("x"),
+		style.success("x"),
+		style.text("x"),
+		style.warning("x"),
+	].join("");
 }
 
 /** What a row's cells and lines show of `row` at `width`: the same text means the same cells. */
@@ -582,15 +600,22 @@ function renderPanel(
 	let modelWidth = 0;
 	const nested = (row: AgentPanelRow) => options.nestShells === true && row.kind === "shell";
 	const cellsOf = new Array<RowCells | undefined>(count);
-	// Rows no longer listed leave the cache once it holds twice as many as the list.
-	if (cache !== undefined && cache.size > 2 * count + 16) {
-		const listed = new Set(shown.map((row) => row.id));
-		for (const id of cache.keys()) if (!listed.has(id)) cache.delete(id);
+	if (cache !== undefined) {
+		const palette = agentPanelPalette(style);
+		if (palette !== cache.palette) {
+			cache.rows.clear();
+			cache.palette = palette;
+		}
+		// Rows no longer listed leave the cache once it holds twice as many as the list.
+		if (cache.rows.size > 2 * count + 16) {
+			const listed = new Set(shown.map((row) => row.id));
+			for (const id of cache.rows.keys()) if (!listed.has(id)) cache.rows.delete(id);
+		}
 	}
 	for (let i = 0; i < count; i++) {
 		const raw = shown[i]!;
 		const from = cache === undefined ? "" : drawnFrom(raw, width);
-		let cells = cache?.get(raw.id);
+		let cells = cache?.rows.get(raw.id);
 		if (cells === undefined || cells.drawnFrom !== from) {
 			const name = panelText(raw.name);
 			cells = {
@@ -603,7 +628,7 @@ function renderPanel(
 				queued: Number.isSafeInteger(raw.queued) && (raw.queued ?? 0) > 0 ? ` · ${raw.queued} queued` : undefined,
 				lines: new Map(),
 			};
-			cache?.set(raw.id, cells);
+			cache?.rows.set(raw.id, cells);
 		}
 		cellsOf[i] = cells;
 		names[i] = cells.name;
@@ -954,7 +979,12 @@ export class AgentPanelFocus {
 		if (this.hostMoves && followed === undefined && this.selectedId !== selectedBefore) this.askHost();
 	}
 
-	/** Give each listed row its item key: its stable key, made unique by its row id if another row has it. */
+	/**
+	 * Give each listed row its item key, which never passes to another row: `stable:` and the subagent's own key while
+	 * it is the only listed row with it (so the cursor stays on a subagent whose run starts again under a new id), else
+	 * `row:` and its row id. A key the host still shows for a row that left names no row, never the next row with a
+	 * like key.
+	 */
 	private keyItems(): void {
 		this.itemKeys.clear();
 		this.itemIds.clear();
@@ -962,9 +992,14 @@ export class AgentPanelFocus {
 			this.itemKeys.set(AGENT_PANEL_MAIN_ID, AGENT_PANEL_MAIN_ID);
 			this.itemIds.set(AGENT_PANEL_MAIN_ID, AGENT_PANEL_MAIN_ID);
 		}
+		const sharing = new Map<string, number>();
 		for (const row of this.rows) {
-			let key = panelItemStableKey(row);
-			if (key === AGENT_PANEL_MAIN_ID || this.itemIds.has(key)) key = `${key}\u0000${row.id}`;
+			const stable = panelItemStableKey(row);
+			if (stable !== row.id) sharing.set(stable, (sharing.get(stable) ?? 0) + 1);
+		}
+		for (const row of this.rows) {
+			const stable = panelItemStableKey(row);
+			const key = stable !== row.id && sharing.get(stable) === 1 ? `stable:${stable}` : `row:${row.id}`;
 			this.itemKeys.set(row.id, key);
 			this.itemIds.set(key, row.id);
 		}

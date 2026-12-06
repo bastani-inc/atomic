@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
 	type Component,
 	getKeybindings,
+	matchesKey,
 	resetCapabilitiesCache,
 	setCapabilities,
 	setKeybindings,
@@ -12,8 +13,16 @@ import { KeybindingsManager } from "../../packages/coding-agent/src/core/keybind
 import {
 	type AgentPanelItem,
 	AgentPanelSourceHub,
+	panelItemStableKey,
+	taskPanelItem,
 } from "../../packages/coding-agent/src/core/tasks/agent-panel-source.ts";
-import { initTheme } from "../../packages/coding-agent/src/modes/interactive/theme/theme.ts";
+import type { OperationId } from "../../packages/coding-agent/src/core/tasks/contracts.ts";
+import {
+	AgentPanelFocus,
+	agentPanelLineCache,
+	renderAgentPanelDocument,
+} from "../../packages/coding-agent/src/modes/interactive/components/agent-panel.ts";
+import { initTheme, setTheme } from "../../packages/coding-agent/src/modes/interactive/theme/theme.ts";
 import { EngineCustomUiService } from "../../packages/coding-agent/src/modes/interactive-engine/engine-custom-ui.ts";
 import {
 	type InteractiveEngineCommand,
@@ -25,8 +34,9 @@ import {
 	type RemoteComponentRuntime,
 	type RemoteComponentUI,
 } from "../../packages/coding-agent/src/modes/interactive-engine/remote-component.ts";
-import { showAgentPanel } from "../../packages/coding-agent/src/modes/rpc/agent-panel-bridge.ts";
+import { showAgentPanel, themedAgentPanelStyle } from "../../packages/coding-agent/src/modes/rpc/agent-panel-bridge.ts";
 import { sleep } from "../helpers/runtime.js";
+import { taskRecord } from "../helpers/task-record.js";
 import { stripVTControlCharacters } from "../helpers/visible-text.ts";
 
 // The focused agent panel under an engine: the host holds the whole list and moves the cursor itself, so ↑ ↓ Home End
@@ -524,6 +534,62 @@ describe("the focused agent panel the host moves the cursor in", () => {
 		} finally {
 			p.dispose();
 			local.close();
+		}
+	});
+
+	test("an Enter the host sent for a row that left never opens another row that went by a like key", () => {
+		// A subagent's row goes by its run's key; an extension's row may carry that same text as its id.
+		const native = taskPanelItem({
+			...taskRecord("native"),
+			agentName: "worker",
+			title: "fix the lock",
+			wasBackground: true,
+			launchOperationId: "op-repro" as OperationId,
+		});
+		const extension: AgentPanelItem = {
+			id: panelItemStableKey(native),
+			kind: "agent",
+			state: "running",
+			name: "ext",
+			task: "x",
+		};
+		assert.notEqual(native.id, extension.id);
+		const opened: string[] = [];
+		const keys = new KeybindingsManager();
+		const focus = new AgentPanelFocus(keys, {
+			open: (row) => opened.push(row.id),
+			stop: () => {},
+			dismiss: () => {},
+			close: () => {},
+		});
+		const is = (data: string, key: string) => matchesKey(data, key as Parameters<typeof matchesKey>[1]);
+		focus.update([native, extension]);
+		focus.setHostMoves(true);
+		const nativeKey = focus.itemKey(native.id)!;
+		const extensionKey = focus.itemKey(extension.id)!;
+		assert.notEqual(nativeKey, extensionKey);
+		// The subagent's row leaves; the host still shows it under the cursor when the reader presses Enter.
+		focus.update([extension]);
+		assert.equal(focus.itemKey(extension.id), extensionKey, "a row keeps its key when another row leaves");
+		focus.followHost(nativeKey, 0, 0);
+		focus.handleInput(ENTER, is);
+		assert.deepEqual(opened, []);
+	});
+
+	test("lines drawn in one theme are drawn anew in another", () => {
+		const style = themedAgentPanelStyle();
+		const rows = runs(3);
+		const cache = agentPanelLineCache();
+		const draw = (lineCache = cache) =>
+			renderAgentPanelDocument(rows, 100, style, { moreCount: "#", showMain: true, lineCache }).lines;
+		const dark = draw();
+		try {
+			setTheme("light");
+			const light = draw(agentPanelLineCache());
+			assert.notDeepEqual(light, dark, "the two themes draw the rows in other colours");
+			assert.deepEqual(draw(), light);
+		} finally {
+			setTheme("dark");
 		}
 	});
 });
