@@ -702,6 +702,8 @@ Enable `compat.supportsMidConvoEffort` on custom `openai-responses` endpoints on
 
 Tools can request `{ type: "json_schema", strict: "prefer" | "require" }` or `{ type: "grammar", variants: { openai_lark?: string, openai_regex?: string } }`. `prefer` falls back to standard tool calling when strict enforcement is unavailable; `require` fails the request. Grammar tools use OpenAI custom-tool syntax and fall back to ordinary functions when unsupported.
 
+On the OpenAI Responses APIs (`openai-responses`, which GitHub Copilot's GPT models use, `azure-openai-responses`, and `openai-codex-responses`), Atomic sends every function tool that it doesn't make strict with `strict: false`. These backends treat a tool without the field as strict and require every optional property, so the model would have to fill fields it doesn't need.
+
 Atomic checks explicit model capability metadata rather than guessing from provider names. Strict JSON-schema sampling is supported on capable OpenAI, Anthropic, Bedrock Converse, Mistral, and Gemini 3 (Google and Vertex) models; earlier Gemini models fall back on `prefer` and fail on `require`. OpenAI grammar tools require capable GPT-5 or later models on endpoints that preserve custom tools without gateway normalization.
 
 ## Catalog freshness and precedence
