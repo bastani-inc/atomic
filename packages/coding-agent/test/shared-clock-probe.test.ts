@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import {
+	chmodSync,
 	closeSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	openSync,
@@ -13,7 +15,7 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, toNamespacedPath } from "node:path";
 import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
 import { lockShared, sharedClockNow, sharedClockOffset } from "../src/core/storage/shared-clock.js";
 
@@ -35,6 +37,8 @@ const io = vi.hoisted(() => ({
 	onStat: undefined as ((path: string) => void) | undefined,
 	refusalClock: undefined as { now: number; stamp: number } | undefined,
 	stamp: 0,
+	closeError: undefined as NodeJS.ErrnoException | undefined,
+	utimesError: undefined as NodeJS.ErrnoException | undefined,
 }));
 vi.mock("node:fs", async (original) => {
 	const fs = await original<typeof import("node:fs")>();
@@ -67,7 +71,16 @@ vi.mock("node:fs", async (original) => {
 		},
 		close: (fd: number, callback: (err: NodeJS.ErrnoException | null) => void) => {
 			io.calls.push("close");
-			fs.close(fd, callback);
+			fs.close(fd, (error) => callback(io.closeError ?? error));
+		},
+		utimes: (
+			path: string,
+			atime: import("node:fs").TimeLike,
+			mtime: import("node:fs").TimeLike,
+			callback: (err: NodeJS.ErrnoException | null) => void,
+		) => {
+			if (io.utimesError) return callback(io.utimesError);
+			fs.utimes(path, atime, mtime, callback);
 		},
 	};
 });
@@ -177,6 +190,8 @@ afterEach(() => {
 	io.beforeUnlink = undefined;
 	io.nativeTick = undefined;
 	io.onStat = undefined;
+	io.closeError = undefined;
+	io.utimesError = undefined;
 	names.length = 0;
 	vi.restoreAllMocks();
 });
@@ -579,6 +594,528 @@ test("a clock reading preserves a recent file on a probe name collision and stil
 		const offset = await sharedClockOffset(directory);
 		assert.equal(readFileSync(existing, "utf8"), "a different reading");
 		assert.ok(Math.abs(offset + 180_000) < 10_000, `expected a filesystem reading; got ${offset}`);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+const MINUTE_MS = 60_000;
+
+/** Writes empty files in `directory`, each stamped the given number of minutes before `now`. */
+function stampedFiles(directory: string, now: number, ageInMinutes: Record<string, number>): void {
+	for (const [name, minutes] of Object.entries(ageInMinutes)) {
+		const path = join(directory, name);
+		writeFileSync(path, "");
+		const stamp = new Date(now - minutes * MINUTE_MS);
+		utimesSync(path, stamp, stamp);
+	}
+}
+
+test("a reading removes probes other readings left once they are over 10 minutes old by the filesystem's clock, and only files named like probes", async () => {
+	io.withoutDeleteOnClose = true;
+	const directory = mkdtempSync(join(tmpdir(), "clock-leftovers-"));
+	try {
+		stampedFiles(directory, Date.now(), {
+			".clock-0123456789abcdef.probe": 11,
+			".clock-fedcba9876543210.probe": 5,
+			"x.clock-0123456789abcdef.probe": 11,
+			".clock-0123456789abcdef.probe.kept": 11,
+			".clock-a.probe": 11,
+		});
+		// This host's clock runs an hour ahead of the filesystem's, which ages are measured by.
+		const wall = Date.now.bind(Date);
+		vi.spyOn(Date, "now").mockImplementation(() => wall() + 60 * MINUTE_MS);
+		await sharedClockOffset(directory);
+		assert.deepEqual(readdirSync(directory).sort(), [
+			".clock-0123456789abcdef.probe.kept",
+			".clock-a.probe",
+			".clock-fedcba9876543210.probe",
+			"x.clock-0123456789abcdef.probe",
+		]);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("reading the filesystem's time removes probes over 10 minutes old when this host's clock runs an hour behind", async () => {
+	io.withoutDeleteOnClose = true;
+	const directory = mkdtempSync(join(tmpdir(), "clock-leftovers-behind-"));
+	try {
+		stampedFiles(directory, Date.now(), {
+			".clock-0123456789abcdef.probe": 11,
+			".clock-fedcba9876543210.probe": 5,
+		});
+		const wall = Date.now.bind(Date);
+		vi.spyOn(Date, "now").mockImplementation(() => wall() - 60 * MINUTE_MS);
+		await sharedClockNow(directory);
+		assert.deepEqual(readdirSync(directory), [".clock-fedcba9876543210.probe"]);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("a folder's leftover probes are looked for at most once every 10 minutes by this process's clock", async () => {
+	io.withoutDeleteOnClose = true;
+	const directory = mkdtempSync(join(tmpdir(), "clock-sweep-interval-"));
+	try {
+		const start = Date.now();
+		let time = start;
+		vi.spyOn(Date, "now").mockImplementation(() => time);
+		await sharedClockOffset(directory);
+		stampedFiles(directory, start, { ".clock-0123456789abcdef.probe": 11 });
+
+		time = start + 10 * MINUTE_MS - 1;
+		await sharedClockOffset(directory);
+		assert.deepEqual(readdirSync(directory), [".clock-0123456789abcdef.probe"]);
+
+		time = start + 10 * MINUTE_MS;
+		await sharedClockOffset(directory);
+		assert.deepEqual(readdirSync(directory), []);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+	"a reading in a folder whose names can't be listed still measures the filesystem's clock",
+	async () => {
+		io.withoutDeleteOnClose = true;
+		const directory = mkdtempSync(join(tmpdir(), "clock-unlisted-"));
+		try {
+			// Files can be created and removed by name, but the folder can't be listed.
+			chmodSync(directory, 0o300);
+			const wall = Date.now.bind(Date);
+			vi.spyOn(Date, "now").mockImplementation(() => wall() + 180_000);
+			const offset = await sharedClockOffset(directory);
+			assert.ok(Math.abs(offset + 180_000) < 10_000, `expected a filesystem reading; got ${offset}`);
+		} finally {
+			chmodSync(directory, 0o700);
+			rmSync(directory, { recursive: true, force: true });
+		}
+	},
+);
+
+test("a probe another process removed before it was read gives this process's own clock", async () => {
+	io.withoutDeleteOnClose = true;
+	const directory = mkdtempSync(join(tmpdir(), "clock-probe-removed-"));
+	try {
+		io.afterOpen = () => {
+			for (const name of readdirSync(directory)) rmSync(join(directory, name), { force: true });
+		};
+		vi.spyOn(Date, "now").mockReturnValue(123_456);
+		assert.equal(await sharedClockOffset(directory), 0);
+		assert.equal(await sharedClockNow(directory), 123_456);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("a probe that can't be closed gives this process's own clock, and the probe is still removed", async () => {
+	io.withoutDeleteOnClose = true;
+	const directory = mkdtempSync(join(tmpdir(), "clock-close-failed-"));
+	try {
+		io.closeError = Object.assign(new Error("i/o error"), { code: "EIO" });
+		vi.spyOn(Date, "now").mockReturnValue(123_456);
+		assert.equal(await sharedClockOffset(directory), 0);
+		assert.equal(await sharedClockNow(directory), 123_456);
+		assert.deepEqual(readdirSync(directory), []);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("a reading whose probe name is taken twice in a row gives this process's own clock and leaves both files", async () => {
+	io.withoutDeleteOnClose = true;
+	const directory = mkdtempSync(join(tmpdir(), "clock-collision-twice-"));
+	try {
+		const taken = [Buffer.alloc(8, 0xab), Buffer.alloc(8, 0xac)];
+		for (const name of taken)
+			writeFileSync(join(directory, `.clock-${name.toString("hex")}.probe`), "another reading");
+		names.push(...taken);
+		const wall = Date.now.bind(Date);
+		vi.spyOn(Date, "now").mockImplementation(() => wall() + 180_000);
+		assert.equal(await sharedClockOffset(directory), 0);
+		assert.deepEqual(readdirSync(directory).sort(), [
+			".clock-abababababababab.probe",
+			".clock-acacacacacacacac.probe",
+		]);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+/**
+ * A stand-in for the native module's Windows probe, so its handling runs on every platform: each reading is the next
+ * of `steps` (an Error is thrown), every probe's monotonic clock reads `tick`, and removals are only recorded.
+ */
+function windowsStandIn(
+	steps: ({ readonly mtimeMs: number; readonly sampledAtMs: number; readonly pending?: false } | null | Error)[],
+	tick: number,
+) {
+	const calls: string[] = [];
+	const removals: { readonly path: string; readonly beforeMs: number }[] = [];
+	const binding = {
+		windowsClockTick: () => tick,
+		readWindowsClockProbe: async () => {
+			calls.push("sample");
+			const step = steps.shift() ?? null;
+			if (step instanceof Error) throw step;
+			if (step === null) return null;
+			return {
+				mtimeMs: step.mtimeMs,
+				sampledAtMs: step.sampledAtMs,
+				...(step.pending === false ? {} : { pending: { close: async () => void calls.push("close") } }),
+			};
+		},
+		removeWindowsFileOlderThan: async (path: string, beforeMs: number) => {
+			removals.push({ path, beforeMs });
+		},
+	};
+	return { binding, calls, removals };
+}
+
+/** Runs `run` as on Windows with `binding` registered the way the native module registers itself there. */
+async function onWindows(binding: object, run: () => Promise<void>, platform = "win32"): Promise<void> {
+	const realPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+	const registration = Object.getOwnPropertyDescriptor(process, loadedKey);
+	Object.defineProperty(process, "platform", { ...realPlatform, value: platform });
+	Object.defineProperty(process, loadedKey, { configurable: true, writable: true, value: new WeakRef(binding) });
+	try {
+		await run();
+	} finally {
+		Object.defineProperty(process, "platform", realPlatform);
+		if (registration) Object.defineProperty(process, loadedKey, registration);
+		else delete (process as unknown as Record<symbol, unknown>)[loadedKey];
+	}
+}
+
+const MTIME = 5_000_000;
+const SAMPLED_AT = 1_000;
+
+test("on Windows the filesystem's time comes from the native probe, on its own monotonic clock, and the probe is closed", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "clock-native-"));
+	try {
+		vi.spyOn(Date, "now").mockReturnValue(4_000_000);
+		const now = windowsStandIn([{ mtimeMs: MTIME, sampledAtMs: SAMPLED_AT }], SAMPLED_AT + 250);
+		const offset = windowsStandIn([{ mtimeMs: MTIME, sampledAtMs: SAMPLED_AT }], SAMPLED_AT + 250);
+		await onWindows(now.binding, async () => {
+			assert.equal(await sharedClockNow(directory), MTIME + 250);
+		});
+		await onWindows(offset.binding, async () => {
+			assert.equal(await sharedClockOffset(directory), MTIME - 4_000_000);
+		});
+		assert.deepEqual(now.calls, ["sample", "close"]);
+		assert.deepEqual(offset.calls, ["sample", "close"]);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("on Windows a native reading that holds no open probe is used as it is", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "clock-native-closed-"));
+	try {
+		const native = windowsStandIn([{ mtimeMs: MTIME, sampledAtMs: SAMPLED_AT, pending: false }], SAMPLED_AT);
+		await onWindows(native.binding, async () => {
+			assert.equal(await sharedClockNow(directory), MTIME);
+		});
+		assert.deepEqual(native.calls, ["sample"]);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("on Windows a native probe name that is taken is tried once more with a new name", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "clock-native-taken-"));
+	try {
+		const native = windowsStandIn([new Error("EEXIST"), { mtimeMs: MTIME, sampledAtMs: SAMPLED_AT }], SAMPLED_AT);
+		await onWindows(native.binding, async () => {
+			assert.equal(await sharedClockNow(directory), MTIME);
+		});
+		assert.deepEqual(native.calls, ["sample", "sample", "close"]);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("on Windows two taken native probe names, or any other native failure, give this process's own clock", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "clock-native-failed-"));
+	try {
+		vi.spyOn(Date, "now").mockReturnValue(4_000_000);
+		const reading = { mtimeMs: MTIME, sampledAtMs: SAMPLED_AT };
+		const takenTwice = windowsStandIn([new Error("EEXIST"), new Error("EEXIST"), reading], SAMPLED_AT);
+		await onWindows(takenTwice.binding, async () => {
+			assert.equal(await sharedClockNow(directory), 4_000_000);
+		});
+		assert.deepEqual(takenTwice.calls, ["sample", "sample"]);
+
+		const takenTwiceOffset = windowsStandIn([new Error("EEXIST"), new Error("EEXIST"), reading], SAMPLED_AT);
+		await onWindows(takenTwiceOffset.binding, async () => {
+			assert.equal(await sharedClockOffset(directory), 0);
+		});
+
+		const refused = windowsStandIn([new Error("EACCES"), reading], SAMPLED_AT);
+		await onWindows(refused.binding, async () => {
+			assert.equal(await sharedClockNow(directory), 4_000_000);
+		});
+		assert.deepEqual(refused.calls, ["sample"]);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("on Windows a native module without the probe falls back to an ordinary probe file", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "clock-native-missing-"));
+	try {
+		const wall = Date.now.bind(Date);
+		vi.spyOn(Date, "now").mockImplementation(() => wall() + 180_000);
+		const native = windowsStandIn([null], SAMPLED_AT);
+		await onWindows(native.binding, async () => {
+			const offset = await sharedClockOffset(directory);
+			assert.ok(Math.abs(offset + 180_000) < 10_000, `expected a filesystem reading; got ${offset}`);
+		});
+		assert.deepEqual(native.calls, ["sample"]);
+		assert.deepEqual(readdirSync(directory), []);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("on Windows the ordinary probe that replaces a missing native one gets a second name only on the first try", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "clock-native-missing-taken-"));
+	try {
+		const taken = Buffer.alloc(8, 0xab);
+		writeFileSync(join(directory, `.clock-${taken.toString("hex")}.probe`), "another reading");
+		const wall = Date.now.bind(Date);
+		vi.spyOn(Date, "now").mockImplementation(() => wall() + 180_000);
+
+		// First try: the native module has no probe, and the ordinary probe's first name is taken.
+		names.push(Buffer.alloc(8, 0x01), taken);
+		const firstTry = windowsStandIn([null], SAMPLED_AT);
+		await onWindows(firstTry.binding, async () => {
+			const offset = await sharedClockOffset(directory);
+			assert.ok(Math.abs(offset + 180_000) < 10_000, `expected a filesystem reading; got ${offset}`);
+		});
+
+		// Second try, after a taken native name: the ordinary probe's name is taken too, so the reading gives up.
+		names.push(Buffer.alloc(8, 0x02), Buffer.alloc(8, 0x03), taken);
+		const secondTry = windowsStandIn([new Error("EEXIST"), null], SAMPLED_AT);
+		await onWindows(secondTry.binding, async () => {
+			assert.equal(await sharedClockOffset(directory), 0);
+		});
+		assert.deepEqual(readdirSync(directory), [`.clock-${taken.toString("hex")}.probe`]);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("on Windows leftover probes over 10 minutes old by the native clock are removed through the native module, which rechecks their age", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "clock-native-leftovers-"));
+	try {
+		const now = Math.floor(Date.now());
+		stampedFiles(directory, now, {
+			".clock-0000000000000001.probe": 11,
+			".clock-0000000000000002.probe": 10,
+			".clock-0000000000000003.probe": 5,
+		});
+		const native = windowsStandIn([{ mtimeMs: now, sampledAtMs: SAMPLED_AT }], SAMPLED_AT);
+		await onWindows(native.binding, async () => {
+			assert.equal(await sharedClockNow(directory), now);
+		});
+		assert.deepEqual(native.removals, [
+			{
+				path: toNamespacedPath(join(directory, ".clock-0000000000000001.probe")),
+				beforeMs: now - 10 * MINUTE_MS,
+			},
+		]);
+		// Only the native module removes them: none is removed by name.
+		assert.equal(readdirSync(directory).length, 3);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test.skipIf(process.platform === "win32")(
+	"on other platforms a registered Windows module is ignored and an ordinary probe file is used",
+	async () => {
+		const directory = mkdtempSync(join(tmpdir(), "clock-not-windows-"));
+		try {
+			const native = windowsStandIn([{ mtimeMs: MTIME, sampledAtMs: SAMPLED_AT }], SAMPLED_AT);
+			await onWindows(
+				native.binding,
+				async () => {
+					assert.notEqual(await sharedClockNow(directory), MTIME);
+				},
+				process.platform,
+			);
+			assert.deepEqual(native.calls, []);
+			assert.deepEqual(io.calls.slice(0, 4), ["open", "close", "stat", "unlink"]);
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	},
+);
+
+test("a shared lock can be released and taken again", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "clock-lock-again-"));
+	const slot = join(directory, "slot");
+	try {
+		const release = await lockShared(slot, { realpath: false });
+		assert.ok(existsSync(`${slot}.lock`));
+		await release();
+		assert.ok(!existsSync(`${slot}.lock`));
+		await (await lockShared(slot, { realpath: false }))();
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("a fresh lock another process holds is not taken over when this host's clock runs an hour ahead", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "clock-lock-skew-"));
+	const slot = join(directory, "slot");
+	let release: (() => Promise<void>) | undefined;
+	try {
+		// Another process took the lock just now, by the filesystem's clock.
+		mkdirSync(`${slot}.lock`);
+		const wall = Date.now.bind(Date);
+		vi.spyOn(Date, "now").mockImplementation(() => wall() + 60 * MINUTE_MS);
+		await assert.rejects(
+			async () => {
+				release = await lockShared(slot, { realpath: false, stale: 60_000, retries: 0 });
+			},
+			{ code: "ELOCKED" },
+		);
+	} finally {
+		await release?.();
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("a lock another process takes after a release is judged by this host's clock now, not by what was read of the released lock", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "clock-lock-retaken-"));
+	const slot = join(directory, "slot");
+	const lock = `${slot}.lock`;
+	let release: (() => Promise<void>) | undefined;
+	try {
+		const released = await lockShared(slot, { realpath: false });
+		const stamp = statSync(lock).mtime;
+		await released();
+		// Another process takes the lock with exactly the stamp the released one had, as a filesystem that stores
+		// coarse times does, and then this host's clock is set an hour ahead.
+		mkdirSync(lock);
+		utimesSync(lock, stamp, stamp);
+		const wall = Date.now.bind(Date);
+		vi.spyOn(Date, "now").mockImplementation(() => wall() + 60 * MINUTE_MS);
+		await assert.rejects(
+			async () => {
+				release = await lockShared(slot, { realpath: false, stale: 60_000, retries: 0 });
+			},
+			{ code: "ELOCKED" },
+		);
+	} finally {
+		await release?.();
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("a held lock whose folder another process removed is reported compromised", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "clock-lock-removed-"));
+	const slot = join(directory, "slot");
+	try {
+		const compromised = Promise.withResolvers<NodeJS.ErrnoException>();
+		const release = await lockShared(slot, {
+			realpath: false,
+			stale: 30_000,
+			update: 1_000,
+			onCompromised: compromised.resolve,
+		});
+		rmSync(`${slot}.lock`, { recursive: true });
+		assert.equal((await compromised.promise).code, "ECOMPROMISED");
+		await release().catch(() => {});
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("a holder whose refreshes the filesystem refuses gives the lock up once it is stale", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "clock-lock-refused-"));
+	const slot = join(directory, "slot");
+	try {
+		const compromised = Promise.withResolvers<NodeJS.ErrnoException>();
+		const release = await lockShared(slot, {
+			realpath: false,
+			stale: 2_000,
+			update: 1_000,
+			onCompromised: compromised.resolve,
+		});
+		io.utimesError = Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+		const timeout = setTimeout(() => compromised.reject(new Error("the lock was never given up")), 8_000);
+		try {
+			assert.equal((await compromised.promise).code, "ECOMPROMISED");
+		} finally {
+			clearTimeout(timeout);
+		}
+		await release().catch(() => {});
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("a holder keeps its lock across refreshes while this host's clock is stepped", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "clock-lock-stepped-"));
+	const slot = join(directory, "slot");
+	const lock = `${slot}.lock`;
+	let release: (() => Promise<void>) | undefined;
+	try {
+		const wall = Date.now.bind(Date);
+		let step = 0;
+		vi.spyOn(Date, "now").mockImplementation(() => wall() + step);
+		const compromised = Promise.withResolvers<void>();
+		const refreshed = Promise.withResolvers<void>();
+		let checks = 0;
+		io.onStat = (path) => {
+			if (path !== lock) return;
+			// Each refresh first checks that the lock's stamp is still the one it wrote.
+			checks += 1;
+			if (checks === 2) step = 5_000;
+			if (checks === 4) refreshed.resolve();
+		};
+		release = await lockShared(slot, {
+			realpath: false,
+			stale: 30_000,
+			update: 1_000,
+			onCompromised: (error) => compromised.reject(error),
+		});
+		await Promise.race([refreshed.promise, compromised.promise]);
+	} finally {
+		await release?.();
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("a lock taken with removal callbacks is removed through `release` when released and through `stale` when stale", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "clock-lock-removal-"));
+	const slot = join(directory, "slot");
+	const lock = `${slot}.lock`;
+	try {
+		const removed: string[] = [];
+		const removal = {
+			stale: async (path: string) => {
+				removed.push(`stale ${path}`);
+				rmSync(path, { recursive: true });
+			},
+			release: async (path: string) => {
+				removed.push(`release ${path}`);
+				rmSync(path, { recursive: true });
+			},
+		};
+		await (await lockShared(slot, { realpath: false }, removal))();
+		assert.deepEqual(removed, [`release ${lock}`]);
+
+		mkdirSync(lock);
+		const old = new Date(Date.now() - 60 * MINUTE_MS);
+		utimesSync(lock, old, old);
+		await (await lockShared(slot, { realpath: false, stale: 10_000 }, removal))();
+		assert.deepEqual(removed, [`release ${lock}`, `stale ${lock}`, `release ${lock}`]);
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}
