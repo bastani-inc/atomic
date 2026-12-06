@@ -55,9 +55,11 @@ const sh = (cmd: string, cwd = project) => {
 	if (result.exitCode !== 0) throw new Error(`${cmd}: ${result.stderr.toString()}`);
 };
 sh(`git init -q -b main && git config user.email b@example.com && git config user.name bench`);
-sh(
-	`for d in $(seq 0 $(( (${files} + 99) / 100 - 1 ))); do mkdir -p src/m$d; for f in $(seq 0 99); do echo "export const v$f = $d$f;" > src/m$d/f$f.ts; done; done`,
-);
+for (let index = 0; index < files; index++) {
+	const dir = join(project, "src", `m${Math.floor(index / 100)}`);
+	if (index % 100 === 0) mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, `f${index % 100}.ts`), `export const v${index} = ${index};\n`);
+}
 writeFileSync(join(project, "NOTES.md"), "# Notes\n\nA short file the agents read between turns.\n");
 const line = "the build passed; moving to the next file in the queue and checking the module tests again\n";
 writeFileSync(join(project, "big.txt"), line.repeat(Math.ceil(bigBytes / line.length)).slice(0, bigBytes));
@@ -67,7 +69,8 @@ for (let w = 0; w < worktrees; w++) sh(`git worktree add -q ../wt${w} -b wt${w}`
 const server = new StartModelServer({
 	busy,
 	bigTurns,
-	bigCommand: `cat ${join(project, "big.txt")}`,
+	// One shell word, whatever the path holds.
+	bigCommand: `cat '${join(project, "big.txt").replaceAll("'", "'\\''")}'`,
 	readPath: join(project, "NOTES.md"),
 	deltas: Number(args.get("busy-deltas") ?? 3),
 	deltaIntervalMs: Number(args.get("busy-interval") ?? 300),
@@ -181,6 +184,8 @@ const prompt = (message: string) =>
 
 const results: object[] = [];
 const startedAt = Date.now();
+/** Why the run stopped before it took every probe: such a run is no measurement. */
+let failure: string | undefined;
 try {
 	await sleep(3000);
 	prompt("SSP-LAUNCH");
@@ -196,12 +201,17 @@ try {
 				`loading: busy live ${server.liveBusy(60_000)}/${busy}, big turns ${server.bigTurns}, big id ${server.bigRunId}, requests ${JSON.stringify(server.requests)}`,
 			);
 	}
+	if (exited !== undefined) throw new Error("atomic is not running");
+	// Probes of a partly loaded engine would not measure the load asked for.
+	if (server.liveBusy(60_000) < busy || !server.bigDone || server.bigRunId === undefined)
+		throw new Error(
+			`the load did not come up within 15 minutes: ${server.liveBusy(60_000)} of ${busy} busy subagents live, ${server.bigTurns} of ${bigTurns} turns of the long-history child`,
+		);
 	log(
 		`load up: busy live ${server.liveBusy(60_000)}/${busy}, big turns ${server.bigTurns}, after ${Math.round((Date.now() - startedAt) / 1000)} s`,
 	);
-	if (exited !== undefined) throw new Error("atomic is not running");
 	await sleep(30_000);
-	for (let round = 1; round <= rounds && exited === undefined; round++) {
+	for (let round = 1; round <= rounds; round++) {
 		for (const kind of kinds) {
 			const key = `${kind}-${round}`;
 			const id = kind === "resume" ? (server.bigRunId ?? "") : "";
@@ -225,11 +235,14 @@ try {
 			results.push(record);
 			appendFileSync(join(out, "probes.jsonl"), `${JSON.stringify(record)}\n`);
 			log(`probe ${JSON.stringify(record)}`);
+			if (exited !== undefined) throw new Error(`atomic exited during probe ${key}`);
+			if (first === undefined) throw new Error(`probe ${key}: the child made no model request within 15 minutes`);
 			await sleep(8000);
 		}
 	}
 } catch (error) {
-	log(`driver error: ${String(error)}`);
+	failure = String(error);
+	log(`driver error: ${failure}`);
 } finally {
 	const medians: Record<string, number | null> = {};
 	for (const kind of kinds) {
@@ -238,9 +251,17 @@ try {
 			.map((r) => (r as { emitToFirstRequestMs: number | null }).emitToFirstRequestMs)
 			.filter((ms): ms is number => ms !== null)
 			.sort((a, b) => a - b);
-		medians[kind] = times.length === 0 ? null : times[Math.floor((times.length - 1) / 2)]!;
+		// The middle time, or the mean of the two middle times of an even count.
+		const middle = Math.floor(times.length / 2);
+		medians[kind] =
+			times.length === 0
+				? null
+				: times.length % 2 === 1
+					? times[middle]!
+					: (times[middle - 1]! + times[middle]!) / 2;
 	}
 	log(`median ms from the parent's call to the child's first request: ${JSON.stringify(medians)}`);
+	if (failure !== undefined) log(`incomplete run: ${failure}`);
 	writeFileSync(
 		join(out, "summary.json"),
 		JSON.stringify(
@@ -255,6 +276,8 @@ try {
 				startedAt,
 				endedAt: Date.now(),
 				requests: server.requests,
+				complete: failure === undefined,
+				...(failure === undefined ? {} : { failure }),
 				medians,
 				results,
 			},
@@ -267,6 +290,6 @@ try {
 	for (let waited = 0; waited < 60_000 && exited === undefined; waited += 500) await sleep(500);
 	if (exited === undefined) child.kill("SIGKILL");
 	await server.close();
-	// A kind whose probes never reached their child has no median: the run failed.
-	process.exit(Object.values(medians).includes(null) ? 1 : 0);
+	// A run that stopped early, or a kind with no probe that reached its child, measured nothing to compare.
+	process.exit(failure !== undefined || Object.values(medians).includes(null) ? 1 : 0);
 }

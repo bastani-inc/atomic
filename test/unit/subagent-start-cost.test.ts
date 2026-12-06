@@ -1,11 +1,12 @@
 /**
- * #7133: what starting a subagent costs, in the work that grows with load and with history: reads of the child's
- * history and the saves its start waits for before the first model request. Each save waits for the session
- * database's single writer, which is busy when many subagents run, and each read grows with the child's history.
+ * #7133: what starting a subagent costs, in the work that grows with load and with history: the reads of the child's
+ * history that start, and the saves of the child's session that complete, before its first model request. Each save
+ * waits for the session database's single writer, which is busy when many subagents run, and each read grows with the
+ * child's history.
  *
  * A new, a forked and a resumed child run through the real in-process runner and a real AgentSession, against a local
- * provider, on a store that counts both. The budgets are the counts this code reaches; a change that adds a read or a
- * save to the start path fails here and names the start kind.
+ * provider, on a store that records both. The budgets are the counts this code reaches; a change that adds a read or a
+ * save before the first request fails here and names the start kind.
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -36,7 +37,7 @@ const REAL_CHILD_SESSION_TIMEOUT_MS = 120_000;
 /** Turns of the history a fork inherits and a resumed child holds. */
 const HISTORY_TURNS = 150;
 
-/** The most the start of each kind may read of the child's history, and save, before the child's first request. */
+/** How many reads of the child's history may start, and saves of its session complete, before its first request. */
 const BUDGET = {
 	new: { historyReads: 0, saves: 3 },
 	fork: { historyReads: 0, saves: 2 },
@@ -45,12 +46,12 @@ const BUDGET = {
 
 type StartKind = keyof typeof BUDGET;
 
-/** A session store that records, by session, each read of a session's history and each save. */
+/** A session store that records when each read of a session's history starts and each save completes. */
 class StartCostStore extends MemorySessionStore {
-	readonly historyReads = new Map<string, number>();
+	readonly historyReads: { readonly sessionId: string; readonly at: number }[] = [];
 	readonly saves: { readonly sessionId: string; readonly at: number; readonly types: readonly string[] }[] = [];
 	private countRead(sessionId: string): void {
-		this.historyReads.set(sessionId, (this.historyReads.get(sessionId) ?? 0) + 1);
+		this.historyReads.push({ sessionId, at: performance.now() });
 	}
 	override load(sessionId: string): Promise<SessionSnapshot> {
 		this.countRead(sessionId);
@@ -188,8 +189,8 @@ async function fixture() {
 			getChildSessionOptions: parent.extensionRunner.createContext().getChildSessionOptions,
 			...options,
 		});
-	/** The session of the last child started, which the resumed child continues. */
-	let lastChildId: string | undefined;
+	/** The session of the new child, which the resumed child continues. */
+	let newChildId: string | undefined;
 	/** Starts a child of `kind` and measures its start: from the run's launch to its first model request. */
 	const start = async (kind: StartKind) => {
 		const task = `${kind} task`;
@@ -199,11 +200,11 @@ async function fixture() {
 			sessionManager = await createForkContextResolver(parentManager, "fork").sessionManagerForIndex(0);
 		} else if (kind === "resume") {
 			// The new child, after a long history of its own, resumed as the restore path reopens it.
-			assert.ok(lastChildId !== undefined, "resume continues the new child");
-			await history(await SessionManager.open(store, lastChildId, cwd, { history: "tail" }));
-			sessionManager = await SessionManager.open(store, lastChildId, cwd, { history: "tail" });
+			assert.ok(newChildId !== undefined, "resume continues the new child");
+			await history(await SessionManager.open(store, newChildId, cwd, { history: "tail" }));
+			sessionManager = await SessionManager.open(store, newChildId, cwd, { history: "tail" });
 		}
-		store.historyReads.clear();
+		store.historyReads.length = 0;
 		store.saves.length = 0;
 		const launched = performance.now();
 		const result = await run(task, kind === "new" ? 0 : kind === "fork" ? 1 : 2, {
@@ -215,11 +216,15 @@ async function fixture() {
 		assert.ok(firstRequest !== undefined, `${kind}: the child made no request`);
 		const childId = childSessionId;
 		assert.ok(childId !== undefined, `${kind}: the child bound no session`);
-		lastChildId = childId;
-		const childSaves = store.saves.filter((save) => save.sessionId === childId && save.at <= firstRequest);
+		if (kind === "new") newChildId = childId;
+		else if (kind === "resume") assert.equal(childId, newChildId, "the resumed child is the new child");
+		// Both counts end at the first request: what the child does after it does not delay its start.
+		const before = ({ sessionId, at }: { sessionId: string; at: number }) =>
+			sessionId === childId && at <= firstRequest;
+		const childSaves = store.saves.filter(before);
 		return {
 			kind,
-			historyReads: store.historyReads.get(childId) ?? 0,
+			historyReads: store.historyReads.filter(before).length,
 			saves: childSaves.length,
 			saved: childSaves.map((save) => save.types.join("+")),
 			startMs: Math.round(firstRequest - launched),
@@ -243,7 +248,7 @@ test(
 			);
 			assert.ok(
 				cost.saves <= budget.saves,
-				`${cost.kind}: waited for ${cost.saves} saves before its first request (budget ${budget.saves}): ${cost.saved.join(", ")}`,
+				`${cost.kind}: completed ${cost.saves} saves before its first request (budget ${budget.saves}): ${cost.saved.join(", ")}`,
 			);
 		}
 	},

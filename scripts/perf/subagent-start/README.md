@@ -32,7 +32,7 @@ model request. The run uses the built CLI in RPC mode and a scripted loopback mo
 | `--busy-deltas N` | `3` | Deltas per busy turn |
 | `--big-turns N` | `300` | Turns of the child that resume probes resume. Each turn runs a `bash` command that prints `--big-bytes` bytes |
 | `--big-bytes N` | `24000` | Output of each of those turns |
-| `--files N` | `2000` | Files in the project's Git repository |
+| `--files N` | `2000` | Source files in the project's Git repository, besides the two text files the agents read |
 | `--worktrees N` | `0` | Linked worktrees of the project |
 | `--rounds N` | `5` | Probes of each kind |
 | `--kinds LIST` | `new,fork,resume` | Probe kinds, in the order each round runs them |
@@ -40,16 +40,25 @@ model request. The run uses the built CLI in RPC mode and a scripted loopback mo
 | `--out DIR` | required | Where the results go |
 | `--env LIST` | none | Extra environment variables for the CLI, as `NAME=VALUE` pairs separated by commas |
 
-Confirm that the run's last line names a median for each kind and that it exits with status 0. A `null` median means no
-probe of that kind reached its child, and the run exits with status 1; `driver.log` and `stderr.log` in `--out` say why.
-A missing `--bin`, `--root`, or `--out` exits with status 2 before anything starts.
+Confirm that the run's last line names a median for each kind and that it exits with status 0. A median is the middle
+probe time, or the mean of the two middle times when a kind has an even number of probes.
+
+The run takes no probe until every busy subagent and the long-history child are running, and it stops at the first
+probe that fails. It exits with status 1, and `driver.log` names the reason, when:
+
+- the load does not come up within 15 minutes;
+- a probe's child makes no model request within 15 minutes;
+- `atomic` exits or cannot start.
+
+`stderr.log` holds what `atomic` printed. A missing `--bin`, `--root`, or `--out` exits with status 2 before anything
+starts.
 
 ## Results it writes
 
 | File | Holds |
 | --- | --- |
 | `probes.jsonl` | One line per probe: `kind`, `round`, `busy`, `emitToFirstRequestMs`, `emitToToolResultMs` |
-| `summary.json` | The run's options, the request counts, the median per kind, and every probe |
+| `summary.json` | The run's options, the request counts, `complete` (and `failure` when it is `false`), the median per kind, and every probe |
 | `events.jsonl` | When each probe was emitted, answered, and first requested, as the model server saw it |
 | `driver.log` | Progress of the run |
 | `rpc.jsonl` | The CLI's RPC responses, agent start and end events, and errors |
@@ -57,19 +66,21 @@ A missing `--bin`, `--root`, or `--out` exits with status 2 before anything star
 
 ## Results
 
-32-vCPU Linux VM (Azure D32ads_v6), the CLI built from `main` at 36a88a9a3f, 300 turns of 24 KB output for the resumed
-child, a 20,000-file repository with 4 worktrees, median of 4 probes, in milliseconds
-([#7133](https://github.com/bastani-inc/atomic/issues/7133)):
+32-vCPU Linux VM (Azure D32ads_v6), 300 turns of 24 KB output for the resumed child, a 20,000-file repository with 4
+worktrees, median of 4 probes of each kind, in milliseconds
+([#7133](https://github.com/bastani-inc/atomic/issues/7133)). `main` is the CLI built from `main` at 36a88a9a3f;
+"timed" is the same commit with log lines added that time each phase of a start.
 
-| Busy subagents | New | Fork | Resume |
-| ---: | ---: | ---: | ---: |
-| 0 | 130 | 164 | 248 |
-| 50 | 821 | 1,547 | 1,068 |
-| 100 | 1,088 to 1,547 | 2,301 to 2,474 | 1,188 to 1,352 |
-| 100, with 5 s turns | 207 | 483 | 380 |
-| 200 | 1,293 | 2,160 | 1,578 |
+| Busy subagents | Build | New | Fork | Resume |
+| ---: | --- | ---: | ---: | ---: |
+| 0 | timed | 130 | 164 | 248 |
+| 50 | timed | 821 | 1,547 | 1,068 |
+| 100 | `main` | 1,412 | 2,474 | 1,188 |
+| 100 | timed, 2 runs | 1,088 and 1,314 | 2,326 and 2,470 | 1,300 and 1,392 |
+| 100, with 5 s turns | timed | 207 | 483 | 380 |
+| 200 | timed | 1,293 | 2,160 | 1,578 (3 probes) |
 
 ## What's next
 
 The unit test `test/unit/subagent-start-cost.test.ts` checks the work a start does that grows with load and history:
-reads of the child's history and the saves it waits for before its first request.
+the reads of the child's history that start, and the saves of its session that complete, before its first request.
