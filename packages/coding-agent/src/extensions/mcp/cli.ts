@@ -305,7 +305,7 @@ function parseOptions(
 			continue;
 		}
 		const name = arg.slice(2);
-		const kind = known[name];
+		const kind = Object.hasOwn(known, name) ? known[name] : undefined;
 		if (!kind) {
 			const eq = typed.indexOf("=");
 			const safeTyped =

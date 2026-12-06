@@ -257,14 +257,16 @@ describe("pi mcp", () => {
 
 	it("reports options as typed, and exits 2 for an unknown option", async () => {
 		expect((await run(["list", "-l"], servers)).output).toContain("Unknown option -l.");
-		for (const args of [
-			["login", "fixture", "--bogus"],
-			["logout", "fixture", "--bogus"],
-			["remove", "fixture", "--bogus"],
-		]) {
-			const result = await run(args, servers);
+		for (const [option, args] of [
+			["--bogus", ["login", "fixture", "--bogus"]],
+			["--bogus", ["logout", "fixture", "--bogus"]],
+			["--bogus", ["remove", "fixture", "--bogus"]],
+			["--constructor", ["remove", "fixture", "--constructor", "value"]],
+			["--toString", ["list", "--toString", "value"]],
+		] as const) {
+			const result = await run([...args], servers);
 			expect(result.exitCode, args.join(" ")).toBe(2);
-			expect(result.output, args.join(" ")).toContain("Unknown option --bogus.");
+			expect(result.output, args.join(" ")).toContain(`Unknown option ${option}.`);
 			expect(readConfig(join(result.agentDir, "mcp.json")), args.join(" ")).toEqual({ mcpServers: servers });
 		}
 	});
