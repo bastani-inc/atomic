@@ -271,7 +271,7 @@ describe("leftovers of crashed processes", () => {
 describe("restore re-checks the worktree right before replacing it", () => {
 	test("refuses a target path that is not a regular file", async () => {
 		const env = await savedChain();
-		const dir = join(env.sandbox.root, "not-a-file");
+		const dir = join(env.sandbox.imageDir, "not-a-file");
 		mkdirSync(dir);
 		await assert.rejects(
 			restoreSnapshot({ cwd: env.sandbox.mount("d"), chain: CHAIN, imagePath: dir, ...env.common }),

@@ -331,7 +331,7 @@ describe("restore protects local work", () => {
 	test("refuses to replace an existing file the worktree marker does not own", async () => {
 		const env = await savedChain();
 		const mountB = env.sandbox.mount("b");
-		const foreign = join(env.sandbox.root, "foreign.img");
+		const foreign = join(env.sandbox.imageDir, "foreign.img");
 		writeFileSync(foreign, "someone else's image");
 
 		await assert.rejects(

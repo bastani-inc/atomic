@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { chmodSync, copyFileSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
 import {
+	forkSnapshot,
 	formatHeadAdvancedMessage,
 	initSnapshotWorktree,
 	isSnapshotError,
@@ -15,6 +16,7 @@ import {
 	saveSnapshotInternal,
 	snapshotHead,
 	snapshotStatus,
+	writeChainMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import {
 	BLOCK,
@@ -413,6 +415,86 @@ describe("saving after snapshots.imageDir changed", () => {
 		});
 		const unchanged = await snapshotStatus({ cwd: mount, ...common });
 		assert.equal(unchanged.imageInOtherFolder, undefined, "the worktree's own image folder is not another one");
+	});
+});
+
+describe("a worktree image path outside snapshots.imageDir", () => {
+	test("init, restore and fork refuse it before they change anything, and say how to fix it", async () => {
+		const env = await savedChain();
+		const outside = join(env.sandbox.root, "outside", "wt.img");
+		mkdirSync(dirname(outside), { recursive: true });
+		const refusal =
+			`The image path "${outside}" is outside snapshots.imageDir (${env.sandbox.imageDir}), where Atomic keeps ` +
+			`worktree images. Choose a path in ${env.sandbox.imageDir}, leave --image (imagePath) out to use the default one ` +
+			`there, or set snapshots.imageDir to ${dirname(outside)}.`;
+		const callsBefore = env.mock.calls.length;
+
+		await assert.rejects(
+			initSnapshotWorktree({
+				cwd: env.sandbox.mount("b"),
+				baseId: env.prepared.base.baseId,
+				chain: "c-outside",
+				imagePath: outside,
+				...env.common,
+			}),
+			(error) => isSnapshotError(error) && error.code === "invalid-setting" && error.message === refusal,
+		);
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.sandbox.mount("c"), chain: CHAIN, imagePath: outside, ...env.common }),
+			(error) => isSnapshotError(error) && error.code === "invalid-setting" && error.message === refusal,
+		);
+		await assert.rejects(
+			forkSnapshot({
+				fromChain: CHAIN,
+				chain: "c-fork-outside",
+				into: env.sandbox.mount("d"),
+				imagePath: outside,
+				...env.common,
+			}),
+			(error) => isSnapshotError(error) && error.code === "invalid-setting" && error.message === refusal,
+		);
+		assert.equal(
+			(await listSnapshotGenerations({ cwd: env.mountA, chain: "c-fork-outside", ...env.common })).head,
+			undefined,
+			"the fork published no chain",
+		);
+		assert.equal(existsSync(outside), false);
+		assert.equal(env.mock.calls.length, callsBefore, "nothing was mounted");
+	});
+
+	test("a worktree an earlier build set up with its image outside says what saves it, and saving it that way works", async () => {
+		const env = await savedChain();
+		const outside = join(env.sandbox.root, "outside", "wt.img");
+		mkdirSync(dirname(outside), { recursive: true });
+		const { stateDir } = await resolveWorktreeStateDir(env.sandbox.imageDir, env.mountA);
+		const marker = await readChainMarker(stateDir);
+		if (marker === undefined) throw new Error("no marker");
+		copyFileSync(env.imageA, outside);
+		env.mock.mounted.set(env.mountA, outside);
+		await writeChainMarker(stateDir, { ...marker, imagePath: outside });
+		writeImageBlock(outside, BLOCK * 6, 0xcd);
+
+		const refused = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(refused.saved, false);
+		if (refused.saved) throw new Error("unreachable");
+		assert.equal(refused.error.code, "invalid-setting");
+		assert.equal(
+			refused.error.message,
+			`The worktree at ${env.mountA} keeps its image at "${outside}", outside snapshots.imageDir ` +
+				`(${env.sandbox.imageDir}), so Atomic doesn't use that image from the worktree's record. Save it by naming ` +
+				`the image: \`atomic snapshots save --worktree ${env.mountA} --image ${outside}\` (imagePath in the SDK). ` +
+				`Then restore the chain into a new folder, which keeps its image in ${env.sandbox.imageDir}: ` +
+				`\`atomic snapshots restore --chain ${CHAIN} --into NEW_DIR\`.`,
+		);
+
+		const named = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, imagePath: outside, ...env.common });
+		assert.equal(named.saved, true, named.saved ? "" : named.error.message);
+		const elsewhere = env.sandbox.mount("new");
+		const restored = await restoreSnapshot({ cwd: elsewhere, chain: CHAIN, ...env.common });
+		assert.equal(restored.status, "restored");
+		if (restored.status !== "restored") throw new Error("unreachable");
+		assert.equal(dirname(dirname(restored.imagePath)), env.sandbox.imageDir);
+		assert.deepEqual(readImageSlice(restored.imagePath, BLOCK * 6), Buffer.alloc(BLOCK, 0xcd));
 	});
 });
 
