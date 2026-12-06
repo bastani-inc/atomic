@@ -309,17 +309,13 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 		heartbeat,
 		commandSlots: () => this.settingsManager?.getTaskCommandSlotSettings(),
 		authorizeLaunch: () => {
-			if (this._disposed || sessionGenerationClosing.has(this) || !admission.isOpen())
-				throw new Error("Task owner is closed");
+			authorizeTaskLaunch(this, admission);
 			if (isSubagentChildSession(this)) throw new Error("Subagent delegation is not available inside a subagent");
 		},
 		onCommandBackground: (ref: C.NativeTaskRef, command: CommandInBackground) =>
 			outbox.saveInterruptedFallback(ref.ownerId, ref.taskId, command),
 		// The owner outlives a reload: nothing it runs is launched while the session reloads, by it or its subagents.
-		authorizeCommandLaunch: () => {
-			if (this._disposed || sessionGenerationClosing.has(this) || !admission.isOpen())
-				throw new Error("Task owner is closed");
-		},
+		authorizeCommandLaunch: () => authorizeTaskLaunch(this, admission),
 		onTaskFinishing: (
 			...[ref, receipt, until]: Parameters<
 				NonNullable<import("./tasks/supervisor.js").TrustedTaskHost["onTaskFinishing"]>
@@ -361,6 +357,19 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 	if (!connected.ok) throw new Error(connected.error.message);
 	bindOwnerTaskStore(this, store);
 	return this._agentTaskHost;
+}
+
+/**
+ * Refuses a launch in a session that closed, or that reloads: the reload refusal has the code `SessionReloading`, since
+ * the same launch works once the reload is done.
+ */
+function authorizeTaskLaunch(session: AgentSession, admission: MessageAdmissionBoundary): void {
+	if (session._disposed || !admission.isOpen()) throw new Error("Task owner is closed");
+	if (sessionGenerationClosing.has(session))
+		throw Object.assign(
+			new Error("SessionReloading: the session is reloading; launch this again once the reload is done"),
+			{ code: "SessionReloading" },
+		);
 }
 
 /**

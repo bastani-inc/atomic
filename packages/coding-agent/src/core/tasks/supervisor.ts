@@ -341,11 +341,12 @@ type SlotClaim = {
 	/** A deferred command's start was asked for once its slot and its task were both there. */
 	released: boolean;
 	/**
-	 * A deferred command was let go to run: its worker spawns its process, which can appear a moment later. That decision
-	 * is its start; a reload after it lets it run, as it does a command whose launch got a slot and whose spawn is under way.
+	 * Its command was let go to run: the native start of a launch that got a slot at once was asked for, or a deferred
+	 * command was released to its worker. Its process can appear a moment later, with no further decision; a reload
+	 * after this lets it run.
 	 */
 	started: boolean;
-	/** The owner's session reloaded before this deferred command started: it never starts (see `retireUnstartedCommands`). */
+	/** The owner's session reloaded before this command started: it never starts (see `retireUnstartedCommands`). */
 	retired: boolean;
 	task?: TaskLease;
 	/** Starts a deferred command, through the supervisor that launched it. */
@@ -461,6 +462,9 @@ function endCommandClaim(claim: SlotClaim): void {
 export function dispatchCommandSlots(): void {
 	grantCommandSlots(environment.commandSlots.dispatch());
 }
+
+/** Why a launch that the owning session's reload overtook started nothing. */
+const RELOADED_BEFORE_START = "the session reloaded before this command started; run it again once the reload is done";
 
 /** How often a started command is looked at for its process group, which a permit binds. */
 const PROCESS_GROUP_POLL_MS = 10;
@@ -1791,7 +1795,7 @@ export class TaskSupervisor {
 		const snapshot = structuredClone(intent);
 		const claim = this.#claimCommandSlot(state, snapshot, operation, signal);
 		if (!claim) return { ok: false, error: { code: "CapacityExhausted", message: COMMAND_QUEUE_FULL_MESSAGE } };
-		const result = this.#launchCommandTask(state, snapshot, operation, signal, claim.deferred);
+		const result = this.#launchCommandTask(state, snapshot, operation, signal, claim);
 		const start: CommandStart = { intent: snapshot, result };
 		state.commandStarts.set(operation, start);
 		const forget = () => {
@@ -1922,18 +1926,19 @@ export class TaskSupervisor {
 		return place && claim ? { ...place, sessionRunning: environment.commandSlots.heldBy(claim.session) } : undefined;
 	}
 	/**
-	 * The owner's session reloads: commands its launches admitted that have not started never start. One whose task is
-	 * admitted is cancelled now; one whose task is still being admitted is cancelled when it is, and one whose start is
-	 * under way is cancelled before its process runs. Their places in the queue go to the next launches. Commands that
-	 * run go on. Resolves once those cancelled now have settled.
+	 * The owner's session reloads: commands its launches admitted that have not started never start. A queued one whose
+	 * task is admitted is cancelled now, one whose task is still being admitted is cancelled when it is, and one that waits
+	 * for its process permit is cancelled before it runs. A launch that got a slot at once and still waits for its permit
+	 * fails with `SessionReloading`. Their slots and places in the queue go to the next launches. Commands that run go on.
+	 * Resolves once those cancelled now have settled.
 	 */
 	async retireUnstartedCommands(owner: OwnerLease): Promise<void> {
 		const state = this.#owner(owner);
 		const cancelling: Promise<void>[] = [];
 		for (const claim of state.slotClaims.values()) {
-			if (!claim.deferred || claim.started || claim.phase === "ended") continue;
+			if (claim.started || claim.phase === "ended") continue;
 			claim.retired = true;
-			if (claim.task && !claim.released) cancelling.push(this.#cancelRetired(claim, claim.task));
+			if (claim.deferred && claim.task && !claim.released) cancelling.push(this.#cancelRetired(claim, claim.task));
 		}
 		await Promise.all(cancelling);
 	}
@@ -1961,8 +1966,9 @@ export class TaskSupervisor {
 		intent: C.CommandIntent,
 		operation: C.OperationId,
 		signal: AbortSignal | undefined,
-		deferred: boolean,
+		claim: SlotClaim,
 	): Promise<C.Result<TaskLease, C.StartFailure>> {
+		const { deferred } = claim;
 		// Native command setup can be admitted before its task lease is visible in JS.
 		let finishAdmission!: () => void;
 		const admission = new Promise<void>((resolve) => {
@@ -1992,6 +1998,9 @@ export class TaskSupervisor {
 				state.launches.launchedAt.set(operation, Date.now());
 			}
 			provisional = rememberLaunchHeartbeat(state.launches, operation, cadence);
+			// A reload while it waited for its permit: it never starts. Otherwise its start is asked for in this same step.
+			if (claim.retired) return { ok: false, error: { code: "SessionReloading", message: RELOADED_BEFORE_START } };
+			if (!deferred) claim.started = true;
 			let started: Awaited<ReturnType<native.TaskSupervisor["startCommandTask"]>>;
 			try {
 				started = await this.#native.startCommandTask(

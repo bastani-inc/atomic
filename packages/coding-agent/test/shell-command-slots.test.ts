@@ -212,6 +212,41 @@ test.runIf(posix)(
 	},
 );
 
+test.runIf(posix)(
+	"a launch that got a slot but still waits for its process permit when the session reloads never starts and frees its slot",
+	async () => {
+		const permit = Promise.withResolvers<void>();
+		let asked = 0;
+		const admission: ResourceAdmission = {
+			async acquire() {
+				asked++;
+				if (asked === 1) await permit.promise;
+				return async () => {};
+			},
+		};
+		const run = harness({ maxShellCommands: 1 }, admission);
+		try {
+			const launching = run.supervisor.startCommandTask(
+				run.host.ownerBinding.owner,
+				{ kind: "command", command: `touch '${join(run.dir, "late")}'`, terminal: { kind: "pipe" } },
+				crypto.randomUUID() as OperationId,
+			);
+			assert.ok(await until(() => asked === 1), "it waits for its permit");
+			await run.host.retireUnstartedCommands();
+			permit.resolve();
+			const refused = await launching;
+			assert.equal(refused.ok, false);
+			assert.equal(!refused.ok && refused.error.code, "SessionReloading");
+			const next = await run.launch("next");
+			assert.ok(await until(() => run.ran("next")), "its slot went to the next launch");
+			assert.equal(run.ran("late"), false);
+			await run.stop(next);
+		} finally {
+			await run.close();
+		}
+	},
+);
+
 test.runIf(posix)("the bash tool says a launch is queued, and wait and kill work on its task id (#7111)", async () => {
 	const run = harness({ maxShellCommands: 1 });
 	const tool = createBashToolDefinition(process.cwd(), { taskOwner: run.host.ownerBinding });
