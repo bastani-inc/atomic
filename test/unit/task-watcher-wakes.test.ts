@@ -24,23 +24,30 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-test("a watcher is woken for its event after the journal dropped it, with no hint, and its drain resets (#7133)", async () => {
+test("a watcher of task changes is woken for its event after the journal dropped it, with no hint, and its drain resets (#7133)", async () => {
 	const actor = new native.TaskSupervisor();
 	const watched = openOwner(actor);
 	const busy = openOwner(actor);
 	const hints: (native.NativeEvent | null)[] = [];
-	const watch = ok(actor.watchOwnerTasks(watched, (hint) => void hints.push(hint)));
+	const watch = ok(actor.watchOwnerTaskChanges(watched, (hint) => void hints.push(hint)));
+	// A `watchOwnerTasks` callback gets an event every time, as before: its host polls for what the journal dropped.
+	const events: unknown[] = [];
+	const polled = ok(actor.watchOwnerTasks(watched, (event: native.NativeEvent) => void events.push(event)));
 	try {
 		ok(actor.startAgentTask(watched, agentIntent, "mine"));
-		// Many events of another owner, more than the bounded journal keeps, before the watcher drains.
+		// Many events of another owner, more than the bounded journal keeps, before the watchers drain.
 		for (let index = 0; index < 2_000; index++) ok(actor.startAgentTask(busy, agentIntent, `busy-${index}`));
 		for (let waited = 0; waited < WAKE_WAIT_MS && !hints.includes(null); waited += 10) await sleep(10);
 		assert.ok(hints.includes(null), "a wake without a hint arrives for the dropped event");
+		await sleep(50);
+		assert.ok(!events.includes(null), "a watchOwnerTasks callback never gets null");
 		assert.equal(ok(actor.ownerTasksChanged(watch.lease)), true);
 		assert.equal(ok(actor.drainOwnerTasks(watch.lease)).reset, true, "the drain resets");
 		assert.equal(ok(actor.ownerTasksChanged(watch.lease)), false);
+		assert.equal(ok(actor.drainOwnerTasks(polled.lease)).reset, true, "a poll's drain resets too");
 	} finally {
 		actor.disposeSubscription(watch.lease);
+		actor.disposeSubscription(polled.lease);
 	}
 });
 

@@ -1,8 +1,8 @@
 # Task watcher benchmark
 
 Measures what idle sessions' task watchers cost while another session keeps the native task supervisor busy. Use it
-to check a change to how task watchers wake and drain (`watchOwnerTasks`, `drainOwnerTasks`, `ownerTasksChanged` and
-`TaskSubscription` in `packages/coding-agent/src/core/tasks/supervisor.ts`).
+to check a change to how task watchers wake and drain (the native `watchOwnerTaskChanges`, `watchOwnerTasks`,
+`drainOwnerTasks` and `ownerTasksChanged`, and `TaskSubscription` in `packages/coding-agent/src/core/tasks/supervisor.ts`).
 
 ## Run the benchmark
 

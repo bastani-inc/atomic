@@ -1043,13 +1043,14 @@ function finishedRecords(projection: C.OwnerSnapshot): number {
 	return projection.tasks.filter((task) => task.execution.kind === "settled" && task.cleanup.kind === "reaped").length;
 }
 /**
- * How often a subscription drains on a timer when its native supervisor cannot say whether anything is new, as one
- * loaded before an in-place update: its wakes miss events the bounded journal already dropped.
+ * How often a subscription drains on a timer when its native supervisor lacks `watchOwnerTaskChanges`, as one loaded
+ * before an in-place update: its wakes miss events the bounded journal already dropped.
  */
 const RECONCILE_INTERVAL_MS = 25;
 /**
- * How often a subscription asks its native supervisor whether a drain would deliver anything, behind the native wake
- * that already reports every new event of its owner (#7133). Asking reads no event, and a drain runs only on news.
+ * How often a subscription opened with `watchOwnerTaskChanges` asks its native supervisor whether a drain would deliver
+ * anything, behind the native wake that already reports every change of its owner (#7133). Asking reads no event, and
+ * a drain runs only on news.
  */
 const NEWS_CHECK_INTERVAL_MS = 1_000;
 const MAX_PENDING_EVENTS = 64;
@@ -1068,6 +1069,8 @@ export class TaskSubscription {
 	/** Reconciliation supplements the RFC snapshot/cursor/iterable contract with the events it applied. */
 	onReconcile: (snapshot: C.OwnerSnapshot, events: readonly C.NativeEvent[]) => void = () => {};
 	#onDispose: () => void;
+	/** Whether native wakes report every change of the owner, as `watchOwnerTaskChanges` does. */
+	#wakesOnEveryChange: boolean;
 	#failure?: Error;
 	readonly events: AsyncIterable<C.NativeEvent>;
 	readonly lease: SubscriptionLease = new SubscriptionCapability();
@@ -1077,6 +1080,7 @@ export class TaskSubscription {
 		initial: native.NativeTaskSubscription,
 		launches: LaunchMetadata,
 		onDispose: () => void,
+		wakesOnEveryChange = false,
 	) {
 		Object.freeze(this.lease);
 		this.#native = actor;
@@ -1085,6 +1089,7 @@ export class TaskSubscription {
 		this.#snapshot = snapshot(initial.snapshot, launches);
 		this.#cursor = cursor(initial.cursor);
 		this.#onDispose = onDispose;
+		this.#wakesOnEveryChange = wakesOnEveryChange;
 		this.events = {
 			[Symbol.asyncIterator]: () => {
 				const epoch = this.#epoch;
@@ -1124,19 +1129,19 @@ export class TaskSubscription {
 	}
 	#arm(): void {
 		if (this.#disposed || this.#timer) return;
-		const changed = (this.#native as Partial<Pick<native.TaskSupervisor, "ownerTasksChanged">>).ownerTasksChanged;
+		const checks = this.#wakesOnEveryChange;
 		this.#timer = setTimeout(
 			() => {
 				this.#timer = undefined;
 				this.#resource.runInAsyncScope(() => {
-					if (typeof changed !== "function") return this.drain();
-					const news = changed.call(this.#native, this.#lease);
+					if (!checks) return this.drain();
+					const news = this.#native.ownerTasksChanged(this.#lease);
 					// A refusal is the drain's to report.
 					if (!news.ok || news.value) this.drain();
 				});
 				this.#arm();
 			},
-			typeof changed === "function" ? NEWS_CHECK_INTERVAL_MS : RECONCILE_INTERVAL_MS,
+			checks ? NEWS_CHECK_INTERVAL_MS : RECONCILE_INTERVAL_MS,
 		);
 		this.#timer.unref();
 	}
@@ -2230,12 +2235,25 @@ export class TaskSupervisor {
 	watchOwnerTasks(owner: OwnerLease, from?: C.Cursor): C.Result<TaskSubscription, C.WatchError> {
 		const state = this.#owner(owner);
 		let subscription: TaskSubscription | undefined;
+		const wake = (hint: native.NativeEvent | null) => subscription?.wake(hint);
+		// A native module loaded before an in-place update may lack it: its subscriptions keep the reconciliation poll.
+		const changes = (this.#native as Partial<Pick<native.TaskSupervisor, "watchOwnerTaskChanges">>)
+			.watchOwnerTaskChanges;
+		const wakesOnEveryChange = typeof changes === "function";
 		return mapped(
-			this.#native.watchOwnerTasks(state.native, (hint) => subscription?.wake(hint), from),
+			wakesOnEveryChange
+				? changes.call(this.#native, state.native, wake, from)
+				: this.#native.watchOwnerTasks(state.native, wake, from),
 			(initial) => {
-				subscription = new TaskSubscription(this.#native, initial, state.launches, () => {
-					if (subscription) state.watches.delete(subscription);
-				});
+				subscription = new TaskSubscription(
+					this.#native,
+					initial,
+					state.launches,
+					() => {
+						if (subscription) state.watches.delete(subscription);
+					},
+					wakesOnEveryChange,
+				);
 				state.watches.add(subscription);
 				return subscription;
 			},

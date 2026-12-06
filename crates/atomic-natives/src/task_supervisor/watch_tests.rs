@@ -19,7 +19,7 @@ fn intent() -> AgentIntent {
 fn admit(actor: &Actor, owner: &OwnerLease, operation: &str) {
 	actor.start(owner, intent(), operation.into()).unwrap();
 }
-fn finish(actor: &Actor, owner: &OwnerLease, operation: &str) {
+fn finish(actor: &Actor, owner: &OwnerLease, operation: &str) -> TaskLease {
 	let task = actor.start(owner, intent(), operation.into()).unwrap();
 	let runner = actor.claim(&task).unwrap();
 	actor
@@ -27,14 +27,24 @@ fn finish(actor: &Actor, owner: &OwnerLease, operation: &str) {
 			&runner,
 			OutcomeReport {
 				report_id: "done".into(),
-				result: TaskResult::Failed { code: "test".into(), message: "done".into(), output: None, exit_code: None },
+				result: TaskResult::Failed {
+					code: "test".into(),
+					message: "done".into(),
+					output: None,
+					exit_code: None,
+				},
 			},
 		)
 		.unwrap();
 	actor.acknowledge_cleanup(&runner, Cleanup::Reaped {}).unwrap();
+	task
 }
 fn journal_reads(actor: &Actor) -> usize {
 	actor.state.lock().unwrap().journal_reads.swap(0, Ordering::Relaxed)
+}
+/// Finished tasks the checks of whether a watcher's acknowledgement frees one read, since the last call.
+fn finished_reads(actor: &Actor) -> usize {
+	actor.state.lock().unwrap().owners.iter().map(|owner| owner.tasks.take_finished_reads()).sum()
 }
 fn journal_full(actor: &Actor) -> bool {
 	let state = actor.state.lock().unwrap();
@@ -190,13 +200,20 @@ fn a_watcher_is_woken_to_acknowledge_so_finished_tasks_beyond_the_retention_go_7
 	let watched = owner(&actor, "watched");
 	let (watch, _) = actor.watch(&watched, None).unwrap();
 	for index in 0..FINISHED_TASK_RETENTION + 8 {
-		finish(&actor, &watched, &format!("op-{index}"));
+		let _ = finish(&actor, &watched, &format!("op-{index}"));
 	}
 	let kept = || actor.snapshot(&watched).unwrap().tasks.len();
 	assert!(actor.changed(&watch).unwrap());
 	let delivered = actor.drain(&watch).unwrap();
-	assert!(!delivered.events.is_empty() || delivered.reset, "the finishes are delivered, or a snapshot of them");
-	assert_eq!(kept(), FINISHED_TASK_RETENTION + 8, "nothing goes before the watcher acknowledges them");
+	assert!(
+		!delivered.events.is_empty() || delivered.reset,
+		"the finishes are delivered, or a snapshot of them"
+	);
+	assert_eq!(
+		kept(),
+		FINISHED_TASK_RETENTION + 8,
+		"nothing goes before the watcher acknowledges them"
+	);
 	// Nothing new for the owner, yet its acknowledgement would let the oldest finished tasks go: it is woken for it.
 	assert!(actor.changed(&watch).unwrap(), "the watcher is woken to acknowledge");
 	let mut drains = 0;
@@ -206,5 +223,88 @@ fn a_watcher_is_woken_to_acknowledge_so_finished_tasks_beyond_the_retention_go_7
 	}
 	assert_eq!(kept(), FINISHED_TASK_RETENTION, "the retention holds once the watcher acknowledged");
 	assert!(!actor.changed(&watch).unwrap(), "and the watcher sleeps");
-	assert!(drains <= 3, "a few drains: acknowledge, deliver the evictions, acknowledge them ({drains})");
+	assert!(
+		drains <= 3,
+		"a few drains: acknowledge, deliver the evictions, acknowledge them ({drains})"
+	);
+}
+
+#[test]
+fn a_settled_watcher_with_every_finished_task_held_rereads_none_of_them_until_a_hold_ends_7133() {
+	use retention::FINISHED_TASK_RETENTION;
+	let actor = Actor::new();
+	let watched = owner(&actor, "watched");
+	let (watch, _) = actor.watch(&watched, None).unwrap();
+	let held: Vec<TaskLease> = (0..FINISHED_TASK_RETENTION + 44)
+		.map(|index| {
+			let task = finish(&actor, &watched, &format!("op-{index}"));
+			actor.retain_record(&task).unwrap();
+			task
+		})
+		.collect();
+	let kept = || actor.snapshot(&watched).unwrap().tasks.len();
+	while actor.changed(&watch).unwrap() {
+		actor.drain(&watch).unwrap();
+	}
+	// Settled with its last delivery not yet acknowledged; every finished task past the retention is held.
+	assert_eq!(kept(), FINISHED_TASK_RETENTION + 44);
+	finished_reads(&actor);
+	for _ in 0..100 {
+		assert!(!actor.changed(&watch).unwrap(), "nothing to drain for");
+	}
+	assert_eq!(finished_reads(&actor), 0, "the checks read no finished task while nothing changed");
+	actor.release_record(&held[0]).unwrap();
+	assert!(actor.changed(&watch).unwrap(), "an ended hold wakes the watcher to acknowledge");
+	while actor.changed(&watch).unwrap() {
+		actor.drain(&watch).unwrap();
+	}
+	assert_eq!(kept(), FINISHED_TASK_RETENTION + 43, "the released task went once acknowledged");
+}
+
+#[test]
+fn a_remembered_next_eviction_is_what_reading_the_finished_tasks_finds_7133() {
+	use retention::{FINISHED_TASK_HOLD_LIMIT, FINISHED_TASK_RETENTION};
+	let actor = Actor::new();
+	let watched = owner(&actor, "watched");
+	let (watch, _) = actor.watch(&watched, None).unwrap();
+	let mut seed: u64 = 7133;
+	let mut next = move || {
+		seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+		(seed >> 33) as usize
+	};
+	let mut tasks: Vec<TaskLease> = Vec::new();
+	let (mut found, mut most) = (0, 0);
+	for step in 0..4_000 {
+		// Bursts of finishes, holds and ends of holds of recent tasks, and drains that acknowledge: held tasks pile up past
+		// the retention, and past the hold limit.
+		let recent = tasks.len().min(300);
+		match next() % 10 {
+			0..=3 => {
+				for index in 0..1 + next() % 30 {
+					tasks.push(finish(&actor, &watched, &format!("op-{step}-{index}")));
+				}
+			},
+			4..=7 if recent > 0 => {
+				let _ = actor.retain_record(&tasks[tasks.len() - 1 - next() % recent]);
+			},
+			8 if recent > 0 => {
+				let _ = actor.release_record(&tasks[tasks.len() - 1 - next() % recent]);
+			},
+			_ => {
+				let _ = actor.drain(&watch);
+			},
+		}
+		let s = actor.state.lock().unwrap();
+		let owner_tasks = &s.owners[watched.cap.owner].tasks;
+		let remembered = owner_tasks.next_eviction(true, FINISHED_TASK_RETENTION);
+		assert_eq!(
+			remembered,
+			owner_tasks.find_next_eviction(true, FINISHED_TASK_RETENTION),
+			"step {step}"
+		);
+		found += usize::from(remembered.is_some());
+		most = most.max(owner_tasks.iter().count());
+	}
+	assert!(found > 500, "the walk had finished tasks to evict ({found} steps)");
+	assert_eq!(most, FINISHED_TASK_HOLD_LIMIT, "held tasks piled up to the hold limit");
 }
