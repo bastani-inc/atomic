@@ -4,6 +4,7 @@ import {
 	chmodSync,
 	closeSync,
 	copyFileSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	openSync,
@@ -30,7 +31,10 @@ import {
 import { afterEach, describe, test } from "vitest";
 import {
 	assignWorktreeImageIdentity,
+	readBackingFileStamp,
+	windowsAttachReadOnlyScript,
 	windowsCreateImageScript,
+	windowsDetachReadOnlyScript,
 	windowsMountImageScript,
 	windowsPrepareMountPointScript,
 	windowsUnmountImageScript,
@@ -40,6 +44,7 @@ import {
 	createDefaultMountController,
 	platformImageFormat,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { detachedImageShowsRecordedFiles } from "../../packages/coding-agent/src/core/snapshots/restore.js";
 import { chainVhdxIdentity, readVhdxIdentity } from "../../packages/coding-agent/src/core/snapshots/vhdx-identity.js";
 
 const tempDirs: string[] = [];
@@ -249,6 +254,57 @@ async function withFakeTools(
 	}
 }
 
+describe("waking a macOS worktree back in place", () => {
+	test.skipIf(process.platform !== "darwin")(
+		"a worktree with no edits since its save restores in place after another worktree saved a newer generation",
+		async () => {
+			const root = makeTempDir("atomic-macos-wake-back-");
+			const repo = makeRepo(root, ["package.json"]);
+			const snapshots = snapshotSettings(root);
+			const agentDir = join(root, "agent");
+			mkdirSync(agentDir, { recursive: true });
+			const prepared = await prepareSnapshotBase({ repoUrl: repo.url, snapshots, agentDir, env: repo.env });
+			const worktreeA = join(root, "a");
+			const init = await initSnapshotWorktree({
+				cwd: worktreeA,
+				baseId: prepared.base.baseId,
+				snapshots,
+				agentDir,
+				env: repo.env,
+			});
+			unmountLater(init.imagePath, worktreeA);
+			const save = (cwd: string) =>
+				saveSnapshot({ cwd, chain: init.chain, reason: "manual", snapshots, agentDir, env: {} });
+			writeFileSync(join(worktreeA, "package.json"), '{ "from": "a" }\n');
+			const first = await save(worktreeA);
+			assert.equal(first.saved, true, first.saved ? "" : first.error.message);
+
+			const worktreeB = join(root, "b");
+			const woke = await restoreSnapshot({ cwd: worktreeB, chain: init.chain, snapshots, agentDir, env: {} });
+			assert.equal(woke.status, "restored");
+			if (woke.status === "restored") unmountLater(woke.imagePath, worktreeB);
+			writeFileSync(join(worktreeB, "package.json"), '{ "from": "b" }\n');
+			const second = await save(worktreeB);
+			assert.equal(second.saved, true, second.saved ? "" : second.error.message);
+
+			const back = await restoreSnapshot({ cwd: worktreeA, chain: init.chain, snapshots, agentDir, env: {} });
+			assert.equal(back.status, "restored", JSON.stringify(back));
+			assert.equal(readFileSync(join(worktreeA, "package.json"), "utf8"), '{ "from": "b" }\n');
+
+			writeFileSync(join(worktreeA, "package.json"), '{ "unsaved": "a" }\n');
+			writeFileSync(join(worktreeB, "package.json"), '{ "from": "b", "again": true }\n');
+			const third = await save(worktreeB);
+			assert.equal(third.saved, true, third.saved ? "" : third.error.message);
+			await assert.rejects(
+				restoreSnapshot({ cwd: worktreeA, chain: init.chain, snapshots, agentDir, env: {} }),
+				(error: unknown) => error instanceof SnapshotError && error.code === "chain-conflict",
+			);
+			assert.equal(readFileSync(join(worktreeA, "package.json"), "utf8"), '{ "unsaved": "a" }\n');
+		},
+		300_000,
+	);
+});
+
 describe("detaching a macOS worktree image", () => {
 	const format = "apfs-sparseimage" as const;
 
@@ -404,6 +460,58 @@ describe("detaching a macOS worktree image", () => {
 	);
 
 	test.skipIf(process.platform === "win32")(
+		"a detached image is checked through a private read-only attach, which is detached and removed again",
+		async () => {
+			const root = makeTempDir("atomic-macos-readonly-");
+			const calls = join(root, "calls");
+			const imagePath = join(root, "images", "worktree.sparseimage");
+			mkdirSync(join(root, "images"));
+			writeFileSync(imagePath, "image");
+			const imageStamp = await readBackingFileStamp(imagePath);
+			const marker = {
+				version: 2 as const,
+				worktreeId: "wt-000000000000000000000000",
+				chain: "chain-1",
+				generation: 1,
+				snapshotId: "snap-1",
+				manifestSha256: "a".repeat(64),
+				baseId: `base-${"b".repeat(32)}`,
+				baseRawSha256: "c".repeat(64),
+				imagePath,
+				mountPoint: join(root, "worktree"),
+				imageFormat: "apfs-sparseimage" as const,
+				imageBytes: 1024,
+				imageStamp,
+				worktreeListingDigest: "d".repeat(64),
+				updatedAt: new Date().toISOString(),
+			};
+			for (const attach of ["exit 0", "echo 'hdiutil: attach failed - Resource busy' >&2; exit 1"]) {
+				writeFileSync(calls, "");
+				let folder = "";
+				await withFakeTools(
+					root,
+					{ hdiutil: `echo "$*" >> "${calls}"; if [ "$1" = attach ]; then ${attach}; fi; exit 0` },
+					async () => {
+						// The folder shows nothing, so it can't match the recorded listing: the check says no.
+						assert.equal(
+							await detachedImageShowsRecordedFiles(imagePath, "apfs-sparseimage", marker, undefined),
+							undefined,
+						);
+					},
+				);
+				const lines = readFileSync(calls, "utf8").trim().split("\n");
+				const attached = lines[0]!.split(" ");
+				assert.deepEqual(attached.slice(0, 5), ["attach", "-readonly", "-nobrowse", "-noverify", "-mountpoint"]);
+				folder = attached[5]!;
+				assert.equal(attached[6], imagePath);
+				assert.deepEqual(lines.slice(1), attach === "exit 0" ? [`detach ${folder}`] : []);
+				assert.equal(existsSync(folder), false);
+				assert.deepEqual(await readBackingFileStamp(imagePath), imageStamp);
+			}
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
 		"creating an image tries again after a moment of Resource busy",
 		async () => {
 			const root = makeTempDir("atomic-macos-create-");
@@ -481,6 +589,8 @@ describe("worktree images on Windows", () => {
 		assert.equal(parseErrors(windowsUnmountImageScript(imagePath, "C:\\Users\\O'Brien\\wt")), "");
 		assert.equal(parseErrors(windowsUnmountImageScript(imagePath, "C:\\Users\\O'Brien\\wt", { force: true })), "");
 		assert.equal(parseErrors(windowsMountImageScript(imagePath, "C:\\Users\\O'Brien\\wt")), "");
+		assert.equal(parseErrors(windowsAttachReadOnlyScript(imagePath, "C:\\Users\\O'Brien\\check")), "");
+		assert.equal(parseErrors(windowsDetachReadOnlyScript(imagePath, "C:\\Users\\O'Brien\\check")), "");
 		assert.match(createScript, /maximum=20480 type=expandable/u);
 	});
 

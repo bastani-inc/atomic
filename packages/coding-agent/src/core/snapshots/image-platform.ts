@@ -2062,6 +2062,86 @@ export function windowsMountImageScript(
 	].join("; ");
 }
 
+/**
+ * PowerShell that attaches the VHDX at `imagePath` read-only (`Mount-DiskImage -Access ReadOnly`, no drive letter) and
+ * shows its data partition at the empty folder `folder`. Refuses (throws) when the image is already attached or its disk
+ * comes up offline (as one whose identity clashes with an attached disk does), so it never asks Windows to change the
+ * disk. Anything it attached is detached again when it fails.
+ */
+export function windowsAttachReadOnlyScript(imagePath: string, folder: string): string {
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		`$img = ${psEscapeSingle(imagePath)}`,
+		`$mp = ${psEscapeSingle(windowsFolder(folder))}`,
+		"$pre = Get-DiskImage -ImagePath $img -ErrorAction SilentlyContinue",
+		"if ($pre -and $pre.Attached) { throw ('The image is attached already: ' + $img) }",
+		"$ok = $false",
+		"try { Mount-DiskImage -ImagePath $img -Access ReadOnly -NoDriveLetter | Out-Null; $disk = Get-DiskImage -ImagePath $img | Get-Disk; if ($disk.IsOffline) { throw ('Windows attached the image offline: ' + $img) }; $part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -eq 'Basic' } | Select-Object -Last 1; if (-not $part) { $part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -ne 'Reserved' -and $_.Size -gt 0 } | Select-Object -First 1 }; if (-not $part) { throw 'No data partition found in VHDX' }; Add-PartitionAccessPath -InputObject $part -AccessPath $mp; $ok = $true } finally { if (-not $ok) { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null } }",
+	].join("; ");
+}
+
+/** PowerShell that undoes `windowsAttachReadOnlyScript`: removes the folder path, then detaches the image. */
+export function windowsDetachReadOnlyScript(imagePath: string, folder: string): string {
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		`$img = ${psEscapeSingle(imagePath)}`,
+		`$mp = ${psEscapeSingle(windowsFolder(folder))}`,
+		"$disk = Get-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Get-Disk -ErrorAction SilentlyContinue",
+		"if ($disk) { foreach ($part in @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue)) { if (@($part.AccessPaths) -icontains $mp) { Remove-PartitionAccessPath -InputObject $part -AccessPath $mp -ErrorAction SilentlyContinue } } }",
+		"Dismount-DiskImage -ImagePath $img | Out-Null",
+	].join("; ");
+}
+
+/**
+ * Attaches the detached worktree image at `imagePath` read-only at `folder` (an empty folder only this process uses),
+ * with the operating system's own tools: `hdiutil attach -readonly` on macOS, `Mount-DiskImage -Access ReadOnly` on
+ * Windows. Returns the function that detaches it again. Nothing is written to the image file. Throws when the image
+ * can't be attached read-only (already attached, refused, the tool is missing, or a Linux image), so a caller that
+ * needs this to prove something falls back to its stricter rule.
+ */
+export async function attachImageReadOnly(
+	imagePath: string,
+	format: WorktreeImageFormat,
+	folder: string,
+	signal?: AbortSignal,
+): Promise<() => Promise<void>> {
+	if (format === "apfs-sparseimage") {
+		const res = await runCommandAsync(
+			"hdiutil",
+			["attach", "-readonly", "-nobrowse", "-noverify", "-mountpoint", folder, imagePath],
+			{ signal },
+		);
+		if (res.exitCode !== 0) {
+			throw new Error(
+				`hdiutil attach -readonly failed for "${imagePath}": ${res.stderr.trim() || res.stdout.trim()}`,
+			);
+		}
+		return async () => {
+			const detached = await runCommandAsync("hdiutil", ["detach", folder]);
+			if (detached.exitCode !== 0) await runCommandAsync("hdiutil", ["detach", "-force", folder]);
+		};
+	}
+	if (format === "vhdx-ntfs") {
+		const powershell = (script: string, abort?: AbortSignal): Promise<CommandResult> =>
+			runCommandAsync(
+				"powershell.exe",
+				["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", `${script}; exit 0`],
+				{ signal: abort },
+			);
+		const res = await powershell(windowsAttachReadOnlyScript(imagePath, folder), signal);
+		if (res.exitCode !== 0) {
+			throw new Error(`Read-only attach failed for "${imagePath}": ${res.stderr.trim() || res.stdout.trim()}`);
+		}
+		return async () => {
+			const detached = await powershell(windowsDetachReadOnlyScript(imagePath, folder));
+			if (detached.exitCode !== 0) {
+				throw new Error(`Detaching "${imagePath}" failed: ${detached.stderr.trim() || detached.stdout.trim()}`);
+			}
+		};
+	}
+	throw new Error(`Atomic has no read-only attach for "${format}" images.`);
+}
+
 /** `name (pid N)` for each `HOLDER<tab><pid><tab><name>` line, one per process (the first name found for it). */
 function windowsHolders(stdout: string): string[] {
 	const byPid = new Map<string, string>();

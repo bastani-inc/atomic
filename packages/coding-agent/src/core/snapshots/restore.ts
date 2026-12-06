@@ -18,7 +18,8 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { chmod, link, lstat, mkdir, mkdtemp, rename, rm, unlink } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, rename, rm, rmdir, unlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
 	DEFAULT_SNAPSHOT_GRACE_SECONDS,
@@ -53,6 +54,7 @@ import {
 import {
 	assertImageHostRoom,
 	assignWorktreeImageIdentity,
+	attachImageReadOnly,
 	type BackingFileStatStamp,
 	backingFileUnchanged,
 	imageExtensionForFormat,
@@ -102,6 +104,7 @@ import {
 	type SnapshotRestoreReport,
 	type SnapshotSdkOptions,
 	toSnapshotError,
+	type WorktreeImageFormat,
 } from "./types.js";
 import { readClock, readListingToRecord, worktreeMatchesRecordedListing } from "./worktree-changes.js";
 
@@ -118,6 +121,45 @@ export function localImageUntouched(
 ): boolean {
 	if (recorded === undefined || live === undefined) return false;
 	return filesUnchanged ? sameBackingFile(recorded, live) : backingFileUnchanged(recorded, live);
+}
+
+/**
+ * The stamp of the detached Windows or macOS image at `imagePath` when its files show it is untouched although its stamp
+ * moved (detaching rewrites the image's own bookkeeping): attached read-only at a private folder, it shows exactly the
+ * listing recorded for `marker`'s generation, it is the file the marker names, and the attach left it unchanged.
+ * `undefined` whenever that can't be shown, so the caller keeps refusing.
+ */
+export async function detachedImageShowsRecordedFiles(
+	imagePath: string,
+	format: WorktreeImageFormat,
+	marker: WorktreeChainMarker,
+	signal: AbortSignal | undefined,
+): Promise<BackingFileStatStamp | undefined> {
+	if (marker.worktreeListingDigest === undefined || marker.imageStamp === undefined) return undefined;
+	if (resolve(marker.imagePath) !== resolve(imagePath)) return undefined;
+	const before = await readBackingFileStamp(imagePath).catch(() => undefined);
+	if (before === undefined || before.dev !== marker.imageStamp.dev || before.ino !== marker.imageStamp.ino) {
+		return undefined;
+	}
+	const folder = await mkdtemp(join(tmpdir(), "atomic-restore-check-"));
+	let shown = false;
+	try {
+		const detach = await attachImageReadOnly(imagePath, format, folder, signal);
+		try {
+			shown = await worktreeMatchesRecordedListing(folder, marker.worktreeListingDigest, { signal });
+		} finally {
+			await detach();
+		}
+	} catch {
+		return undefined;
+	} finally {
+		await rmdir(folder).catch(() => {});
+	}
+	const after = await readBackingFileStamp(imagePath).catch(() => undefined);
+	if (!shown || after === undefined || !sameBackingFile(before, after) || after.mtimeNs !== before.mtimeNs) {
+		return undefined;
+	}
+	return after;
 }
 
 const PROGRESS_HEARTBEAT_MS = 4000;
@@ -793,6 +835,22 @@ async function restoreSnapshotAttempt(
 				) {
 					hasUnsavedLocalEdits = false;
 				}
+				// A detached image on Windows or macOS: detaching rewrote the image's own bookkeeping, so its files decide,
+				// read from a private read-only attach.
+				if (
+					hasUnsavedLocalEdits &&
+					options.mountController === undefined &&
+					options.snapshots?.mountController === undefined &&
+					!config.mountHelper &&
+					!(
+						typeof controller.isMounted === "function" &&
+						(await controller.isMounted(mountPoint, targetImagePath))
+					) &&
+					(await detachedImageShowsRecordedFiles(targetImagePath, localFormat, localMarker, options.signal)) !==
+						undefined
+				) {
+					hasUnsavedLocalEdits = false;
+				}
 			}
 			if (hasUnsavedLocalEdits) {
 				const keepMessage =
@@ -1130,10 +1188,19 @@ async function restoreSnapshotAttempt(
 				const flushedStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
 				checkedStamp = flushedStamp;
 				if (!localImageUntouched(localMarker?.imageStamp, flushedStamp, filesUnchangedAtUnmount)) {
-					return await abortKeepLocal(
-						`Local worktree image "${targetImagePath}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged. ` +
-							"Run `atomic snapshots fork --new-chain` to save local edits on a new chain, or `atomic snapshots restore --force` (force: true) to discard local edits and restore.",
-					);
+					// Detaching on Windows and macOS rewrites the image's own bookkeeping, so there the files decide, read
+					// from a private read-only attach of the detached image.
+					const shownUntouched =
+						usesBuiltInMount && localMarker !== undefined && localMarker.chain === chain
+							? await detachedImageShowsRecordedFiles(targetImagePath, localFormat, localMarker, options.signal)
+							: undefined;
+					if (shownUntouched === undefined) {
+						return await abortKeepLocal(
+							`Local worktree image "${targetImagePath}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged. ` +
+								"Run `atomic snapshots fork --new-chain` to save local edits on a new chain, or `atomic snapshots restore --force` (force: true) to discard local edits and restore.",
+						);
+					}
+					checkedStamp = shownUntouched;
 				}
 			}
 
