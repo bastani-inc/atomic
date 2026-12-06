@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { drainPendingOAuthRotations, OAUTH_REFRESH_LOCK_HOLD_MS, OAUTH_REFRESH_TIMEOUT_MS } from "@bastani/atomic-ai";
 import { test, vi } from "vitest";
@@ -263,6 +264,47 @@ test("closing the session store keeps a usage observation whose first write is s
 	}
 });
 
+test("closing the session store also keeps a usage observation queued while it waits (#6849)", async () => {
+	const root = makeTempDirectory("atomic-usage-close-");
+	const path = join(root, "session.sqlite");
+	const database = await openNodeSqliteDatabase(path);
+	let slow = false;
+	try {
+		const writing = Promise.withResolvers<void>();
+		const store = await SqlSessionStore.open(
+			slowWrites(
+				database,
+				() => {
+					if (slow) writing.resolve();
+					return slow;
+				},
+				400,
+			),
+		);
+		slow = true;
+		const usage = usageObservationStore(store);
+		usage?.enqueue("openai", async () => ["first-account", observedUsage]);
+		const closed = store.close();
+		await writing.promise;
+		// A response that arrives while the session closes and its first observation is still being saved.
+		usage?.enqueue("openai-codex", async () => ["second-account", { ...observedUsage, observedAt: 2 }]);
+		await closed;
+	} finally {
+		await database.close();
+	}
+	const reopened = await openNodeSqliteDatabase(path);
+	try {
+		const stored = new UsageObservationStore(reopened);
+		assert.deepEqual(
+			[await stored.read("first-account"), await stored.read("second-account")],
+			[observedUsage, { ...observedUsage, observedAt: 2 }],
+		);
+	} finally {
+		await reopened.close();
+		removeTempDirectory(root);
+	}
+});
+
 test("closing the session store does not wait out a usage write the store refuses (#6849)", async () => {
 	const root = makeTempDirectory("atomic-usage-close-");
 	const database = await openNodeSqliteDatabase(join(root, "session.sqlite"));
@@ -312,6 +354,8 @@ test("closing stops waiting for a usage write that never finishes after 5 second
 	});
 	const store = new UsageObservationStore(stuck);
 	const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+	vi.stubEnv("ATOMIC_CODING_AGENT_DIR", root);
+	vi.stubEnv("ATOMIC_DEBUG", "1");
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 	try {
 		store.enqueue("openai", async () => ["account-key", observedUsage]);
@@ -328,8 +372,18 @@ test("closing stops waiting for a usage write that never finishes after 5 second
 		const [message, options] = warning.mock.calls[0]!;
 		assert.deepEqual(options, { code: "ATOMIC_USAGE_NOT_SAVED" });
 		assert.match(String(message), /^Subscription usage figures may not be saved: node-sqlite at .*session\.sqlite/);
+		// Atomic's own processes do not print process warnings, so the debug log records it too.
+		const records = (await readFile(join(root, "atomic-debug.log"), "utf8"))
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line) as { area: string; event: string; data: Record<string, unknown> });
+		assert.deepEqual(
+			records.map(({ area, event, data }) => [area, event, data.adapter, data.waitedMs]),
+			[["storage", "usage-not-saved", "node-sqlite", 5_000]],
+		);
 	} finally {
 		vi.useRealTimers();
+		vi.unstubAllEnvs();
 		warning.mockRestore();
 		await database.close();
 		removeTempDirectory(root);
