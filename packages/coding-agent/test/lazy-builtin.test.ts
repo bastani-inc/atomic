@@ -13,6 +13,7 @@ import { sessionScopedExtensionState } from "../src/core/extension-session-state
 import {
 	createLazyBuiltinFactory,
 	getLazyBuiltinSpec,
+	type LazyBuiltinController,
 	type LazyBuiltinSpec,
 	registerLazyBuiltin,
 	unregisterLazyBuiltinForTest,
@@ -476,6 +477,60 @@ describe("lazy builtin extension mechanism", () => {
 		await extension.tools.get("release")!.definition.execute("r", {}, undefined, undefined, runner.createContext());
 		assert.ok(hostSubscriptions >= 2, `${hostSubscriptions} subscriptions reached the host`);
 		assert.equal(hostReleases, hostSubscriptions);
+	});
+
+	test("releasing a subscription twice leaves another subscription of the same handler in place (#7111)", async () => {
+		let controller!: LazyBuiltinController;
+		const spec: LazyBuiltinSpec = {
+			label: "twice",
+			interceptedBusEvents: ["custom:twice"],
+			register(atomic, registered) {
+				controller = registered;
+				atomic.registerTool({
+					name: "twice",
+					label: "Twice",
+					description: "Subscribes one handler twice and releases the first subscription twice",
+					parameters: Type.Object({}),
+					execute: (...args) => registered.executeTool("twice", args),
+				});
+			},
+		};
+		const delivered: string[] = [];
+		const { extension, runner } = await mountExtension(
+			createLazyBuiltinFactory(spec, async () => (atomic) => {
+				const onTurn = () => {
+					delivered.push("turn_start");
+				};
+				const onBus = () => {
+					delivered.push("custom:twice");
+				};
+				atomic.registerTool({
+					name: "twice",
+					label: "Twice",
+					description: "Subscribes one handler twice and releases the first subscription twice",
+					parameters: Type.Object({}),
+					execute: async () => {
+						const first = [atomic.on("turn_start", onTurn), atomic.events.on("custom:twice", onBus)];
+						atomic.on("turn_start", onTurn);
+						atomic.events.on("custom:twice", onBus);
+						for (const release of first) {
+							release();
+							release();
+						}
+						return { content: [{ type: "text", text: "subscribed" }], details: {} };
+					},
+				});
+			}),
+		);
+		await runner.emit({ type: "session_start", reason: "startup" });
+		await extension.tools.get("twice")!.definition.execute("t", {}, undefined, undefined, runner.createContext());
+		await controller.dispatchHandlers(
+			"turn_start",
+			{ type: "turn_start", turnIndex: 1, timestamp: 2 },
+			runner.createContext(),
+		);
+		await controller.dispatchBusEvent("custom:twice", {});
+		assert.deepEqual(delivered, ["turn_start", "custom:twice"]);
 	});
 
 	test("cleans up partial subscriptions on activation failure and retries cleanly on next trigger", async () => {

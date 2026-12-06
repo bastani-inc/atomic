@@ -439,7 +439,11 @@ function createCaptureProxy(
 				hostUnsub = atomic.events.on(channel, handler);
 				captured.disposables.push(hostUnsub);
 			}
+			let released = false;
 			return () => {
+				// A second call must not remove another subscription of the same handler.
+				if (released) return;
+				released = true;
 				const current = captured.eventHandlers.get(channel);
 				if (current) {
 					const idx = current.indexOf(handler);
@@ -531,7 +535,10 @@ function createCaptureProxy(
 					assertLease();
 					if (interceptsMcpContributions) {
 						captured.mcpContributionListeners.push(listener);
+						let released = false;
 						return () => {
+							if (released) return;
+							released = true;
 							const idx = captured.mcpContributionListeners.indexOf(listener);
 							if (idx !== -1) captured.mcpContributionListeners.splice(idx, 1);
 						};
@@ -552,7 +559,11 @@ function createCaptureProxy(
 						hostUnsub = (target.on as (event: string, handler: HandlerFn) => () => void)(event, handler);
 						captured.disposables.push(hostUnsub);
 					}
+					let released = false;
 					return () => {
+						// A second call must not remove another subscription of the same handler.
+						if (released) return;
+						released = true;
 						const current = captured.handlers.get(event);
 						if (current) {
 							const idx = current.indexOf(handler);
