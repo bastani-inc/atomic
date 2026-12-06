@@ -6,10 +6,15 @@ import type { AgentSession } from "../src/core/agent-session.js";
 import type { ExtensionFactory } from "../src/core/extensions/index.js";
 import { createExtensionRuntime } from "../src/core/extensions/loader.js";
 import type { AgentTaskHost } from "../src/core/tasks/agent-adapter.js";
-import { formatTaskCompletion, TASK_COMPLETION_MESSAGE_TYPE } from "../src/core/tasks/completion.js";
+import {
+	formatTaskCompletion,
+	TASK_COMPLETION_MESSAGE_TYPE,
+	waitingReleasedTools,
+} from "../src/core/tasks/completion.js";
 import type { OperationId, TaskId, TaskResult } from "../src/core/tasks/contracts.js";
 import { OwnerTaskStore } from "../src/core/tasks/owner-store.js";
 import { bindTaskResumer, TASK_RESUMER_ACCESS, type TaskResumer, taskResumer } from "../src/core/tasks/task-resumer.js";
+import { ownerTaskViewSource } from "../src/core/tasks/task-view-source.js";
 import type { BashToolDetails } from "../src/core/tools/bash.js";
 import { createHarness, type Harness } from "./suite/harness.js";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.js";
@@ -114,6 +119,45 @@ async function startAgent(session: AgentSession): Promise<TaskId> {
 	await dispatched.promise;
 	assert.ok((await host.observeAgentLaunch(started.value.taskId, { kind: "background" })).ok);
 	return started.value.taskId;
+}
+
+/** A subagent task released while it waits on a tool, as a subagent that outlives its turn is. */
+async function startReleased(session: AgentSession): Promise<TaskId> {
+	const started = await session
+		.getAgentTaskHost()
+		.startAgentTask({ kind: "agent", agent: "worker", task: "wait" }, crypto.randomUUID() as OperationId, () => ({
+			result: Promise.resolve<TaskResult>({
+				kind: "cancelled",
+				cause: "pause",
+				released: { waitingOn: [{ toolCallId: "bash-1", toolName: "bash" }] },
+			}),
+			cleanup: Promise.resolve({ kind: "reaped" as const }),
+		}));
+	assert.ok(started.ok);
+	await settled(session, started.value.taskId);
+	return started.value.taskId;
+}
+
+/** A subagent task that hands its directory off to its owner as it finishes, as a batch's subagents do. */
+async function startHandingOff(session: AgentSession): Promise<void> {
+	const host = session.getAgentTaskHost();
+	const released = Promise.withResolvers<void>();
+	const answer: TaskResult = { kind: "failed", code: "fixture", message: "handed off" };
+	const started = await host.startAgentTask(
+		{ kind: "agent", agent: "worker", task: "hand off" },
+		crypto.randomUUID() as OperationId,
+		(context) => ({
+			result: (async () => {
+				await context.markFinishing?.(answer, released.promise);
+				context.handoffDirectory?.();
+				released.resolve();
+				return answer;
+			})(),
+			cleanup: released.promise.then(() => ({ kind: "reaped" as const })),
+		}),
+	);
+	assert.ok(started.ok);
+	await settled(session, started.value.taskId);
 }
 
 test("kill stops a shell by the id it had before /reload", async () => {
@@ -339,6 +383,10 @@ test("nothing an extension kept from before /reload leads to the task owner itse
 	bindTaskResumer(binding.supervisor, bound);
 	const real = session.getAgentTaskHost().ownerBinding;
 	assert.equal(taskResumer(real.supervisor), bound, "the resumer serves while its generation is current");
+	// What the generation's own view resolves, as a task list built on its binding does.
+	const kept = taskResumer(binding.supervisor);
+	assert.ok(kept, "the generation's view resolves the resumer");
+	assert.equal(kept.readOnlyReason("task" as TaskId), undefined);
 	// Everything reachable from what the generation kept, without calling it: prototypes, properties, and what the
 	// supervisor offers the resumer registry under its global key.
 	const reached = new Set<unknown>();
@@ -370,6 +418,9 @@ test("nothing an extension kept from before /reload leads to the task owner itse
 		);
 	await session.reload();
 	assert.equal(taskResumer(real.supervisor), undefined, "a resumer the retired generation bound serves no more");
+	assert.equal(taskResumer(binding.supervisor), undefined, "the retired view resolves no resumer");
+	assert.throws(() => kept.readOnlyReason("task" as TaskId), stale);
+	await assert.rejects(kept.resume("task" as TaskId, "go on"), stale);
 	assert.throws(() => bindTaskResumer(binding.supervisor, resumer()), stale);
 	assert.equal(taskResumer(real.supervisor), undefined, "the retired generation binds no resumer after the reload");
 	const current = resumer();
@@ -385,11 +436,24 @@ test("a task watch an extension kept from before /reload sees nothing the reload
 	const { supervisor, owner } = retired.ownerBinding;
 	const keptRaw = supervisor.watchOwnerTasks(owner);
 	assert.ok(kept.ok && keptRaw.ok);
+	// A capability derived from the generation's, and what it opens.
+	const descendant = supervisor.deriveOwnerLease(owner, () => {});
+	const keptDescendant = supervisor.watchOwnerTasks(descendant);
+	assert.ok(keptDescendant.ok);
+	let handoffsHeard = 0;
+	supervisor.onDirectoryHandoff(descendant, () => handoffsHeard++);
 	// A task list built on it, as the Herdr extension builds one, and never disposed.
 	const store = new OwnerTaskStore(supervisor, owner);
 	assert.ok(store.connect().ok);
 	await session.reload();
 	const id = await startBackground(session);
+	const real = session.getAgentTaskHost().ownerBinding;
+	let handoffsSeen = 0;
+	const off = real.supervisor.onDirectoryHandoff(real.owner, () => handoffsSeen++);
+	await startHandingOff(session);
+	off();
+	assert.equal(handoffsSeen, 1, "the owner's own listener hears the handoff");
+	assert.equal(handoffsHeard, 0, "a listener the retired generation opened hears nothing after the reload");
 	const turns = vi.spyOn(globalThis, "setImmediate");
 	await new Promise((resolve) => setTimeout(resolve, 100));
 	const spins = turns.mock.calls.length;
@@ -399,7 +463,7 @@ test("a task watch an extension kept from before /reload sees nothing the reload
 		store.snapshot?.tasks.some((task) => task.ref.taskId === id),
 		false,
 	);
-	for (const watch of [kept.value, keptRaw.value]) {
+	for (const watch of [kept.value, keptRaw.value, keptDescendant.value]) {
 		watch.drain();
 		assert.equal(
 			watch.snapshot.tasks.some((task) => task.ref.taskId === id),
@@ -417,6 +481,70 @@ test("a task watch an extension kept from before /reload sees nothing the reload
 	current.value.dispose();
 	await finish(session, id);
 	assert.equal((await settled(session, id)).kind, "completed");
+});
+
+test("a subagent stops resumably and resumes through a task view built on the extension's owner binding, as on the owner's own", async () => {
+	const stops: TaskId[] = [];
+	const resumes: string[] = [];
+	const { session, held } = await generations();
+	const [generation] = held;
+	assert.ok(generation);
+	const binding = generation.ownerBinding;
+	bindTaskResumer(binding.supervisor, {
+		readOnlyReason: () => undefined,
+		resume: async (_taskId, message) => {
+			resumes.push(message);
+			return { ok: true };
+		},
+		async stop(taskId) {
+			stops.push(taskId);
+			const stopped = await generation.cancelTask(taskId, "quit");
+			return stopped.ok ? { ok: true } : { ok: false, reason: stopped.error.message };
+		},
+		isStopped: (taskId) => stops.includes(taskId),
+	});
+	const real = session.getAgentTaskHost().ownerBinding;
+	for (const [name, supervisor, owner] of [
+		["the extension's binding", binding.supervisor, binding.owner],
+		["the owner's own binding", real.supervisor, real.owner],
+	] as const) {
+		const store = new OwnerTaskStore(supervisor, owner);
+		assert.ok(store.connect().ok);
+		const view = ownerTaskViewSource(store);
+		const id = await startAgent(session);
+		store.drain();
+		assert.ok((await view.cancelTask(id)).ok);
+		assert.equal(stops.at(-1), id, `a stop through ${name} quits the subagent resumably`);
+		assert.deepEqual(await settled(session, id), { kind: "cancelled", cause: "quit" });
+		store.drain();
+		assert.equal(view.taskStopped(id), true, `${name} shows the subagent stopped`);
+		assert.equal(view.taskReadOnlyReason(id), undefined, `${name} keeps its chat open`);
+		await view.sendTaskMessage(id, `go on (${name})`);
+		assert.equal(resumes.at(-1), `go on (${name})`, `a message through ${name} resumes it`);
+		// A subagent released while it waited, then stopped: its row waits for a resume instead of naming its tools.
+		const released = await startReleased(session);
+		store.drain();
+		const row = store.getTask(released);
+		assert.ok(row);
+		assert.match(waitingReleasedTools(row) ?? "", /bash/, `${name} names what a released subagent waits on`);
+		stops.push(released);
+		assert.equal(waitingReleasedTools(row), undefined, `${name} shows the released subagent awaiting a resume`);
+		store.dispose();
+	}
+});
+
+test("an owner capability derived from a derived one is no stronger than it", async () => {
+	const { session } = await chat();
+	const { supervisor, owner } = session.getAgentTaskHost().ownerBinding;
+	let current = true;
+	const parent = supervisor.deriveOwnerLease(owner, () => {
+		if (!current) throw new Error("the parent's holder retired");
+	});
+	const child = supervisor.deriveOwnerLease(parent, () => {});
+	assert.deepEqual(supervisor.taskRecords(child), []);
+	current = false;
+	assert.throws(() => supervisor.taskRecords(child), /the parent's holder retired/);
+	assert.deepEqual(supervisor.taskRecords(owner), [], "the owner itself goes on");
 });
 
 test("the notice of a command /reload stopped before it started says it never ran", () => {

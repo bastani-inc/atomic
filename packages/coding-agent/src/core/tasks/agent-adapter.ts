@@ -16,7 +16,7 @@ import {
 	type TrustedTaskHost,
 	type WaitLease,
 } from "./supervisor.js";
-import { registerTaskResumer, TASK_RESUMER_ACCESS, type TaskResumerAccess } from "./task-resumer.ts";
+import { checkedTaskResumerAccess, TASK_RESUMER_ACCESS } from "./task-resumer.ts";
 
 export type AgentTaskRunnerFactory = (context: FakeRunnerContext, intent: C.AgentIntent) => FakeExecution;
 /** A command that runs in the background, as its owner's session saves the notice it gets should Atomic end first. */
@@ -68,28 +68,13 @@ export function returnedSettlementsOf(result: object): C.TaskId[] {
 	return Array.isArray(taskIds) ? taskIds.filter((taskId): taskId is C.TaskId => typeof taskId === "string") : [];
 }
 
-/** Whether `check` passes now. */
-function passes(check: () => void): boolean {
-	try {
-		check();
-		return true;
-	} catch {
-		return false;
-	}
-}
-
 /**
  * A view of `supervisor` whose every call runs `check` first and throws what it throws. In place of the supervisor, it
- * offers {@link TASK_RESUMER_ACCESS}: a resumer registered through it serves the supervisor's tasks only while `check`
- * passes. The supervisor itself is not reachable through the view.
+ * offers {@link TASK_RESUMER_ACCESS}, its access to the supervisor's resumers, checked the same way. The supervisor
+ * itself is not reachable through the view.
  */
 function checkedSupervisor(supervisor: TaskSupervisor, check: () => void): TaskSupervisor {
-	const access: TaskResumerAccess = {
-		register: (resumer) => {
-			check();
-			return registerTaskResumer(supervisor, resumer, () => passes(check));
-		},
-	};
+	const access = checkedTaskResumerAccess(supervisor, check);
 	return new Proxy(supervisor, {
 		get(target, property) {
 			if (property === TASK_RESUMER_ACCESS) return access;

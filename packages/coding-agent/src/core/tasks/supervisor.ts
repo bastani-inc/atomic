@@ -416,6 +416,8 @@ const environment = {
 	ownerChecks: new WeakMap<OwnerLease, () => void>(),
 	/** How to end each observation of its owner opened through an owner capability made by `deriveOwnerLease`. */
 	derivedObservations: new WeakMap<OwnerLease, Set<() => void>>(),
+	/** The derived owner capability each capability `deriveOwnerLease` made from one was derived from. */
+	derivedParents: new WeakMap<OwnerLease, OwnerLease>(),
 	/** One set of shell-command slots for the whole process: every owner's and every subagent's shells. */
 	commandSlots: new CommandSlotQueue<SlotClaim>(commandSlotLimits),
 };
@@ -1509,29 +1511,48 @@ export class TaskSupervisor {
 	}
 	/**
 	 * Another capability for the same owner that runs `check` before every use and throws what it throws, for a holder
-	 * whose authority can end before the owner does.
+	 * whose authority can end before the owner does. One derived from a derived capability is no stronger than it: its
+	 * parent's check runs first, and what it opens ends with what its parent opened.
 	 */
 	deriveOwnerLease(owner: OwnerLease, check: () => void): OwnerLease {
 		const state = this.#owner(owner);
 		const derived = new OwnerCapability();
 		Object.freeze(derived);
 		this.#owners.set(derived, state);
-		environment.ownerChecks.set(derived, check);
+		const parentCheck = environment.ownerChecks.get(owner);
+		environment.ownerChecks.set(
+			derived,
+			parentCheck
+				? () => {
+						parentCheck();
+						check();
+					}
+				: check,
+		);
+		if (environment.derivedObservations.has(owner)) environment.derivedParents.set(derived, owner);
 		environment.derivedObservations.set(derived, new Set());
 		return derived;
 	}
 	/**
-	 * Ends the observations of its owner opened through `derived`, a capability `deriveOwnerLease` made: its task watches
-	 * and directory-handoff listeners. The owner and what its other capabilities opened go on.
+	 * Ends the observations of its owner opened through `derived`, a capability `deriveOwnerLease` made, or through one
+	 * derived from it: their task watches and directory-handoff listeners. The owner and what its other capabilities
+	 * opened go on.
 	 */
 	endObservations(derived: OwnerLease): void {
 		for (const end of [...(environment.derivedObservations.get(derived) ?? [])]) end();
 	}
-	/** Keeps `end` to run should the observation `owner` opens be ended through it; returns what forgets it. */
+	/** Keeps `end` to run should the observation `owner` opens be ended through it or its ancestors; returns what forgets it. */
 	#observedThrough(owner: OwnerLease, end: () => void): () => void {
-		const observations = environment.derivedObservations.get(owner);
-		observations?.add(end);
-		return () => observations?.delete(end);
+		const held: Set<() => void>[] = [];
+		for (let lease: OwnerLease | undefined = owner; lease; lease = environment.derivedParents.get(lease)) {
+			const observations = environment.derivedObservations.get(lease);
+			if (!observations) break;
+			observations.add(end);
+			held.push(observations);
+		}
+		return () => {
+			for (const observations of held) observations.delete(end);
+		};
 	}
 	openTaskOwner(host: HostSession, scope: C.OwnerScope): C.Result<OwnerLease, C.OwnerError> {
 		const state = this.#host(host);
