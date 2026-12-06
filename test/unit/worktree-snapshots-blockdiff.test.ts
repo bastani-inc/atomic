@@ -59,6 +59,7 @@ import {
 import { tempOwnerTag } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import { assertRpcSuccess } from "../../packages/coding-agent/src/modes/rpc/rpc-error-decoding.js";
 import { createRpcErrorResponse } from "../../packages/coding-agent/src/modes/rpc/rpc-responses.js";
+import { checkpointOfCopy, releaseCheckpointCopy } from "../helpers/snapshot-image-fixtures.js";
 
 const XFS_SLEEP_PERF_BUDGET_MS = 5_000;
 
@@ -125,25 +126,12 @@ function createMockMountController(
 			calls.push(`checkpoint:${mountPoint}`);
 			const clonePath = `${imagePath}.checkpoint.${Date.now()}.${Math.random().toString(16).slice(2)}`;
 			copyFileSync(imagePath, clonePath);
-			const fd = openSync(clonePath, "r");
 			const attestation = options.attestationFactory?.({ chain, generation, baseId });
-			return {
-				fd,
-				handle: { fd, clonePath },
-				...(attestation !== undefined ? { attestation } : {}),
-			};
+			return { ...checkpointOfCopy(clonePath), ...(attestation !== undefined ? { attestation } : {}) };
 		},
 		async release({ handle }) {
 			calls.push("release");
-			const h = handle as { fd?: number; clonePath?: string } | undefined;
-			if (h?.fd !== undefined) {
-				try {
-					closeSync(h.fd);
-				} catch {}
-			}
-			if (h?.clonePath) {
-				rmSync(h.clonePath, { force: true });
-			}
+			releaseCheckpointCopy(handle);
 		},
 		async isMounted(mountPoint) {
 			return mounted.has(mountPoint);

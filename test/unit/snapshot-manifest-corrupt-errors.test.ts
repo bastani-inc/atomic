@@ -34,6 +34,7 @@ import {
 	snapshotHead,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
+import { checkpointOfCopy, releaseCheckpointCopy } from "../helpers/snapshot-image-fixtures.js";
 
 /**
  * A chain whose manifest no longer matches its recorded checksum, or is not JSON, must fail every read
@@ -68,15 +69,10 @@ function mockMountController(): SnapshotMountController {
 		async checkpoint({ imagePath }) {
 			const clonePath = `${imagePath}.checkpoint.${process.hrtime.bigint()}`;
 			copyFileSync(imagePath, clonePath);
-			const fd = openSync(clonePath, "r");
-			return { fd, handle: { fd, clonePath } };
+			return checkpointOfCopy(clonePath);
 		},
 		async release({ handle }) {
-			const h = handle as { fd: number; clonePath: string };
-			try {
-				closeSync(h.fd);
-			} catch {}
-			rmSync(h.clonePath, { force: true });
+			releaseCheckpointCopy(handle);
 		},
 		async isMounted(mountPoint) {
 			return mounted.has(mountPoint);

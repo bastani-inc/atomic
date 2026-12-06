@@ -27,6 +27,7 @@ import {
 	type SnapshotMountController,
 	saveSnapshot,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { checkpointOfCopy, releaseCheckpointCopy } from "../helpers/snapshot-image-fixtures.js";
 
 const SEED = Number(process.env.ATOMIC_SNAPSHOT_FUZZ_SEED ?? 20261205);
 const RUNS = Number(process.env.ATOMIC_SNAPSHOT_FUZZ_RUNS ?? 3);
@@ -61,15 +62,10 @@ function mockMountController(): SnapshotMountController {
 		async checkpoint({ imagePath, chain, generation }) {
 			const clonePath = `${imagePath}.checkpoint.${process.hrtime.bigint()}`;
 			copyFileSync(imagePath, clonePath);
-			const fd = openSync(clonePath, "r");
-			return { fd, handle: { fd, clonePath }, attestation: { checkpointOf: `${chain}@${generation}` } };
+			return { ...checkpointOfCopy(clonePath), attestation: { checkpointOf: `${chain}@${generation}` } };
 		},
 		async release({ handle }) {
-			const h = handle as { fd: number; clonePath: string };
-			try {
-				closeSync(h.fd);
-			} catch {}
-			rmSync(h.clonePath, { force: true });
+			releaseCheckpointCopy(handle);
 		},
 		async isMounted(mountPoint) {
 			return mounted.has(mountPoint);

@@ -47,6 +47,7 @@ import {
 	saveSnapshot,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { tempOwnerTag } from "../../packages/coding-agent/src/core/snapshots/markers.js";
+import { checkpointOfCopy, releaseCheckpointCopy } from "../helpers/snapshot-image-fixtures.js";
 
 /** Drops the store's Date header from an object description, as a store that sends none would. */
 function withoutDateHeader(meta: SnapshotObjectMeta | undefined): SnapshotObjectMeta | undefined {
@@ -164,16 +165,10 @@ function copyingMountController(): SnapshotMountController {
 		async checkpoint({ imagePath }) {
 			const clonePath = `${imagePath}.copy-${Date.now()}`;
 			await writeFile(clonePath, await readFile(imagePath));
-			const handle = await open(clonePath, "r");
-			return { fd: handle.fd, handle: { handle, clonePath } };
+			return checkpointOfCopy(clonePath);
 		},
 		async release({ handle }) {
-			const { handle: fileHandle, clonePath } = handle as {
-				handle: Awaited<ReturnType<typeof open>>;
-				clonePath: string;
-			};
-			await fileHandle.close().catch(() => {});
-			await rm(clonePath, { force: true });
+			releaseCheckpointCopy(handle);
 		},
 		async isMounted(mountPoint) {
 			return mounted.has(mountPoint);

@@ -11,6 +11,31 @@ import {
 export const IMAGE_BYTES = 16 * 1024 * 1024;
 export const BLOCK = 4096;
 
+/**
+ * What a checkpoint hands over for an image copy at `clonePath`, as this platform's controllers do: an open read-only
+ * descriptor on Linux and macOS, and the copy's path on Windows, where no descriptor passes between processes.
+ */
+export function checkpointOfCopy(clonePath: string): {
+	readonly fd?: number;
+	readonly clonePath?: string;
+	readonly handle: { readonly fd?: number; readonly clonePath: string };
+} {
+	if (process.platform === "win32") return { clonePath, handle: { clonePath } };
+	const fd = openSync(clonePath, "r");
+	return { fd, handle: { fd, clonePath } };
+}
+
+/** Closes and removes what `checkpointOfCopy` handed over. */
+export function releaseCheckpointCopy(handle: unknown): void {
+	const h = handle as { fd?: number; clonePath?: string } | undefined;
+	if (h?.fd !== undefined) {
+		try {
+			closeSync(h.fd);
+		} catch {}
+	}
+	if (h?.clonePath) rmSync(h.clonePath, { force: true });
+}
+
 export interface SnapshotSandbox {
 	readonly root: string;
 	readonly storeDir: string;
@@ -104,19 +129,12 @@ export function createMockMount(options: MockMountOptions = {}): MockMount {
 			calls.push("checkpoint");
 			const clonePath = `${imagePath}.checkpoint.${process.pid}.${Math.random().toString(16).slice(2)}`;
 			copyFileSync(imagePath, clonePath);
-			const fd = openSync(clonePath, "r");
 			const attestation = options.attestation?.({ chain, generation, baseId });
-			return { fd, handle: { fd, clonePath }, ...(attestation !== undefined ? { attestation } : {}) };
+			return { ...checkpointOfCopy(clonePath), ...(attestation !== undefined ? { attestation } : {}) };
 		};
 		controller.release = async ({ handle }) => {
 			calls.push("release");
-			const h = handle as { fd?: number; clonePath?: string } | undefined;
-			if (h?.fd !== undefined) {
-				try {
-					closeSync(h.fd);
-				} catch {}
-			}
-			if (h?.clonePath) rmSync(h.clonePath, { force: true });
+			releaseCheckpointCopy(handle);
 		};
 	}
 	if (!options.withoutIsMounted) {
