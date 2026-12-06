@@ -196,7 +196,8 @@ export function runOwnerlessChild(input: {
 			parkRunWorktree(runId, index);
 			if (launch.dispatched) {
 				requestSubagentChildStop(launchId, status);
-				stopper.abort();
+				// The reason a task host gives the same stop, which the child's output names.
+				stopper.abort(status === "quit" ? "quit" : "pause");
 				await settled.promise;
 				return;
 			}

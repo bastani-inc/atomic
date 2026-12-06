@@ -11,6 +11,8 @@ const PARTIAL_FINDINGS_MAX = { bytes: 32 * 1024, lines: 200 } as const;
 export type CancellationRecoverySource = "progress.md" | "assistant" | "none";
 
 export interface CancellationRecoveryInput {
+	/** Why its run was cancelled: run control's `"pause"` or `"quit"`, or anything else for a cancellation. */
+	readonly reason?: unknown;
 	readonly progressPath?: string;
 	readonly assistantText?: string;
 	readonly toolCount?: number;
@@ -88,7 +90,13 @@ export async function recoverCancelledChildOutput(input: CancellationRecoveryInp
 	const progress = await readModifiedProgress(input.progressPath);
 	const assistant = lastNonEmptyText(input.assistantText);
 	const source: CancellationRecoverySource = progress ? "progress.md" : assistant ? "assistant" : "none";
-	const lines = [`Run cancelled by parent${afterLabel(input.toolCount)}.`, ""];
+	const stopped =
+		input.reason === "pause"
+			? "Paused by parent"
+			: input.reason === "quit"
+				? "Quit by parent"
+				: "Run cancelled by parent";
+	const lines = [`${stopped}${afterLabel(input.toolCount)}.`, ""];
 	if (progress) {
 		lines.push("Partial findings from progress.md:", await boundPartial(progress, input.progressArtifactPath), "");
 	} else if (assistant) {
