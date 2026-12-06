@@ -517,7 +517,7 @@ pub fn blockdiff_hash_segments<'env>(
 }
 
 /// Checks that SHA-256 of every byte of a file equals `expectedSha256`, hashing its `segmentBytes` segments on up
-/// to `maxThreads` threads (at most 8, one 1 MiB buffer each) from the states [`blockdiff_hash_segments`] wrote
+/// to `maxThreads` threads (at most 16, one 1 MiB buffer each) from the states [`blockdiff_hash_segments`] wrote
 /// down. The first segment starts from SHA-256's initial state and the last is padded with the file's true length,
 /// so a wrong, missing, extra or reordered state is a mismatch, never a pass.
 #[napi(js_name = "blockdiffVerifySegmentHashes")]
