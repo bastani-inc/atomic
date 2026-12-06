@@ -49,6 +49,7 @@ import {
 } from "./retry.js";
 import {
 	Crc32cHasher,
+	checkRangedResponse,
 	collectStreamVerified,
 	computeAdaptivePartBytes,
 	crc32cBase64Bytes,
@@ -59,6 +60,7 @@ import {
 	parseHttpDate,
 	RangeDownloadUnsupportedError,
 	readByteSourceToBuffer,
+	readRangedBody,
 	sha256Bytes,
 	writeStreamToFileAtomic,
 } from "./stream-utils.js";
@@ -1610,15 +1612,26 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				"GET",
 				this.objectJsonUrl(fullName, { alt: "media" }),
-				async (res, reqSignal) => ({
-					bytes: await collectStreamVerified(webStreamToAsyncIterable(res.body), {
-						expectedSha256,
-						storageUrl: this.url,
-						key,
-						signal: reqSignal,
-					}),
-					generation: res.headers.get("x-goog-generation") ?? undefined,
-				}),
+				async (res, reqSignal) => {
+					const range = options?.range;
+					const bytes =
+						range === undefined
+							? await collectStreamVerified(webStreamToAsyncIterable(res.body), {
+									expectedSha256,
+									storageUrl: this.url,
+									key,
+									signal: reqSignal,
+								})
+							: await readRangedBody(
+									res.body,
+									checkRangedResponse(res, range, this.url, key),
+									range,
+									this.url,
+									key,
+									reqSignal,
+								);
+					return { bytes, generation: res.headers.get("x-goog-generation") ?? undefined };
+				},
 				{
 					headers: rangeHeader ? { range: rangeHeader } : undefined,
 					signal: options?.signal,

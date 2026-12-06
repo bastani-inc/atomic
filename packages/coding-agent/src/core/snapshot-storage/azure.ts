@@ -53,6 +53,7 @@ import {
 } from "./retry.js";
 import {
 	boundedTransferConcurrency,
+	checkRangedResponse,
 	collectStreamVerified,
 	computeAdaptivePartBytes,
 	downloadRangesToFileAtomic,
@@ -62,6 +63,7 @@ import {
 	parseHttpDate,
 	RangeDownloadUnsupportedError,
 	readByteSourceToBuffer,
+	readRangedBody,
 	sha256Bytes,
 	writeStreamToFileAtomic,
 } from "./stream-utils.js";
@@ -1780,15 +1782,26 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				"GET",
 				this.blobUrl(blobName),
-				async (res, reqSignal) => ({
-					bytes: await collectStreamVerified(webStreamToAsyncIterable(res.body), {
-						expectedSha256,
-						storageUrl: this.url,
-						key,
-						signal: reqSignal,
-					}),
-					etag: res.headers.get("etag") ?? undefined,
-				}),
+				async (res, reqSignal) => {
+					const range = options?.range;
+					const bytes =
+						range === undefined
+							? await collectStreamVerified(webStreamToAsyncIterable(res.body), {
+									expectedSha256,
+									storageUrl: this.url,
+									key,
+									signal: reqSignal,
+								})
+							: await readRangedBody(
+									res.body,
+									checkRangedResponse(res, range, this.url, key),
+									range,
+									this.url,
+									key,
+									reqSignal,
+								);
+					return { bytes, etag: res.headers.get("etag") ?? undefined };
+				},
 				{
 					headers: rangeHeader ? { "x-ms-range": rangeHeader, range: rangeHeader } : undefined,
 					signal: options?.signal,
