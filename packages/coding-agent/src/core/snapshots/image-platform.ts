@@ -596,29 +596,6 @@ function mapHelperError(op: string, code: string | undefined, message: string | 
 }
 
 /**
- * Asks the mount helper at `socketPath` whether `imagePath` is attached and mounted at `mountPoint` (`status`): `true`
- * or `false` as the helper reports it from its own state, `undefined` when it gives no such answer (a helper that
- * doesn't know `status`, any error, or no boolean `mounted`), which never counts as mounted.
- */
-export async function mountHelperReportsMounted(
-	socketPath: string,
-	target: { readonly imagePath: string; readonly mountPoint: string },
-): Promise<boolean | undefined> {
-	try {
-		const native = loadNativeBlockdiff();
-		const raw = await native.mountHelperRequest({
-			socketPath,
-			requestJson: JSON.stringify({ op: "status", imagePath: target.imagePath, mountPoint: target.mountPoint }),
-		});
-		if (raw.fd !== undefined) native.closeNativeFd(raw.fd);
-		const answer = JSON.parse(raw.responseJson) as HelperWireResponse;
-		return answer.ok === true && typeof answer.mounted === "boolean" ? answer.mounted : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-/**
  * Out-of-process privileged mount helper client (`snapshots.mountHelper` /
  * `ATOMIC_SNAPSHOTS_MOUNT_HELPER`).
  *
