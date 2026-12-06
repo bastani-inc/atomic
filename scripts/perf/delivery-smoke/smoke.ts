@@ -596,6 +596,67 @@ try {
 		parent: count(sessions.parent),
 		children: sessions.children.reduce((sum, entries) => sum + count(entries), 0),
 	};
+	// D3 tail probe (not for merge): where each missing progress message is in the stored sessions.
+	try {
+		const traffic = server.intercomTraffic();
+		const missing = traffic.progress.filter(
+			(message) =>
+				!message.reportedNotDelivered &&
+				traffic.parentLastRequestAt >= message.sentAt + 60_000 &&
+				!traffic.progressSeenByParent.has(message.id),
+		);
+		const describe = (entry: StoredEntry | undefined) => {
+			if (entry === undefined) return undefined;
+			const record = entry as unknown as Record<string, unknown>;
+			const message = record.message as Record<string, unknown> | undefined;
+			return {
+				type: record.type,
+				customType: record.customType ?? message?.customType,
+				role: message?.role,
+				display: record.display,
+				excludeFromContext: record.excludeFromContext,
+				timestamp: record.timestamp,
+			};
+		};
+		const rows = missing.map((message) => {
+			const [key, turn] = message.id.split(":");
+			const needle = `SMOKE-PROGRESS ${key} ${turn}`;
+			const parentIndex = sessions.parent.findIndex((entry) => JSON.stringify(entry).includes(needle));
+			const child = sessions.children.find((entries) =>
+				entries.some((entry) => JSON.stringify(entry).includes(`SMOKE-CHILD ${key?.replace(/g/, " g")}`)),
+			);
+			const childTexts = child?.map((entry) => JSON.stringify(entry)) ?? [];
+			const callAt = childTexts.findIndex((text) => text.includes(needle));
+			const childAnswer =
+				callAt < 0
+					? undefined
+					: childTexts
+							.slice(callAt + 1)
+							.find((text) => text.includes('"toolResult"') && text.includes("contact_supervisor"));
+			const childLast = child?.at(-1) as unknown as { timestamp?: string } | undefined;
+			return {
+				id: message.id,
+				sentAt: message.sentAt,
+				inParent: describe(sessions.parent[parentIndex]),
+				parentIndexFromEnd: parentIndex < 0 ? undefined : sessions.parent.length - parentIndex,
+				childFound: child !== undefined,
+				childLastAt: childLast?.timestamp,
+				childEntriesAfterCall: callAt < 0 ? undefined : childTexts.length - callAt - 1,
+				childTail: childTexts.slice(-3).map((text) => text.slice(0, 300)),
+				childAnswer: childAnswer?.slice(0, 600),
+				parentTexts: sessions.parent
+					.map((entry) => JSON.stringify(entry))
+					.filter((text) => text.includes(needle))
+					.map((text) => text.slice(0, 400)),
+			};
+		});
+		writeFileSync(
+			join(out, "d3-tail-probe.json"),
+			JSON.stringify({ missing: rows.length, inParent: rows.filter((row) => row.inParent).length, rows }, null, 1),
+		);
+	} catch (error) {
+		writeFileSync(join(out, "d3-tail-probe.json"), JSON.stringify({ error: String(error) }));
+	}
 } catch (error) {
 	notices = { error: String(error).slice(0, 500) };
 }
