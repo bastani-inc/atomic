@@ -2537,8 +2537,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				? headManifest.diff.buckets
 				: undefined;
 		const diffHeader = await readBdiffHeader(rawBdiffPath);
-		const digested = await native.blockdiffBlockHashes(rawBdiffPath);
-		const diffDigests = digested.blockHashes.subarray((diffHeader.dataStartOffset / 4096) * 32);
+		const diffDigests = await native.blockdiffBlockDigests(rawBdiffPath, diffHeader.dataStartOffset);
 		const headDigestsBinding =
 			headState && headBuckets
 				? {

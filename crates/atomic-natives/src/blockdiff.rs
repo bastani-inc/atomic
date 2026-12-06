@@ -15,7 +15,7 @@ use blockdiff::{
 	ApplyOptions, BlockdiffError, CapabilityReport, CaptureEngine, CreateOptions, EngineRequest,
 	ViewResult, apply_diff, compute_block_hashes, create_diff, create_diff_from_file, dup_target_fd,
 	format_view, parse_hex_offset, probe_capabilities,
-	segment_hash::{hash_file_segments, verify_segment_hashes},
+	segment_hash::{MAX_SEGMENT_THREADS, block_digests, hash_file_segments, verify_segment_hashes},
 	view_path,
 };
 use napi::bindgen_prelude::{Buffer, Env, JsObjectValue, PromiseRaw, ToNapiValue};
@@ -494,6 +494,23 @@ pub struct BlockdiffSegmentCheckResult {
 fn segment_bytes_u64(segment_bytes: i64) -> Result<u64, BlockdiffError> {
 	u64::try_from(segment_bytes).map_err(|_| {
 		BlockdiffError::invalid_input(format!("segment size {segment_bytes} is negative"))
+	})
+}
+
+/// Returns the SHA-256 of every 4 KiB block of a file from byte `start` to its end, the last block possibly partial,
+/// as concatenated 32-byte digests. Runs of blocks are hashed on up to 16 threads, off the JavaScript thread.
+#[napi(js_name = "blockdiffBlockDigests")]
+pub fn blockdiff_block_digests<'env>(
+	env: &'env Env,
+	file_path: String,
+	start: i64,
+) -> napi::Result<PromiseRaw<'env, Buffer>> {
+	let path = PathBuf::from(file_path);
+	spawn_blockdiff(env, move || {
+		let start = u64::try_from(start).map_err(|_| {
+			BlockdiffError::invalid_input(format!("block hashing start {start} is negative"))
+		})?;
+		Ok(Buffer::from(block_digests(&path, start, MAX_SEGMENT_THREADS)?))
 	})
 }
 
