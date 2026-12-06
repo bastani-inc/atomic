@@ -9,17 +9,20 @@ import { createReadStream } from "node:fs";
 import { type FileHandle, open, unlink } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
 import { createZstdDecompress, constants as zlibConstants } from "node:zlib";
-import {
-	ZSTD_DECOMPRESS_OUTPUT_BYTES,
-	ZSTD_DECOMPRESS_READ_BYTES,
-	ZSTD_DECOMPRESS_WINDOW_LOG_MAX,
-} from "./compression.js";
+import { ZSTD_DECOMPRESS_READ_BYTES, ZSTD_DECOMPRESS_WINDOW_LOG_MAX } from "./compression.js";
 import { SnapshotError } from "./types.js";
 
 const BDIFF_MAGIC = Buffer.from("BDIFFv1\0", "ascii");
 const BLOCK_SIZE = 4096;
 const HEADER_FIXED_BYTES = 32;
 const RAW_READ_BYTES = 1024 * 1024;
+/** Decompressed bytes handed on per piece: large pieces mean fewer writes for a multi-gigabyte image. */
+const DECOMPRESS_OUTPUT_BYTES = 1024 * 1024;
+/**
+ * Bytes written between flushes. Flushing while decompression goes on keeps the final flush short: left to the kernel,
+ * gigabytes stay dirty until the end and the last `fsync` waits for all of them.
+ */
+const FLUSH_EVERY_BYTES = 512 * 1024 * 1024;
 
 interface ImageRange {
 	readonly offset: number;
@@ -98,6 +101,8 @@ class CompactBaseWriter {
 	private consumed = 0;
 	private rangeIndex = 0;
 	private rangeDone = 0;
+	private unflushed = 0;
+	private flushing: Promise<void> | undefined;
 
 	constructor(openImage: () => Promise<FileHandle>, imageBytes: number, maxRawBytes: number, source: string) {
 		this.openImage = openImage;
@@ -125,6 +130,14 @@ class CompactBaseWriter {
 			}
 			const length = Math.min(rest.byteLength, range.length - this.rangeDone);
 			await writeAllAt(image, rest.subarray(0, length), range.offset + this.rangeDone);
+			this.unflushed += length;
+			if (this.unflushed >= FLUSH_EVERY_BYTES) {
+				await this.flushing;
+				const flush = image.datasync();
+				flush.catch(() => {});
+				this.flushing = flush;
+				this.unflushed = 0;
+			}
 			this.rangeDone += length;
 			rest = rest.subarray(length);
 			if (this.rangeDone === range.length) {
@@ -142,7 +155,13 @@ class CompactBaseWriter {
 		if (this.rangeIndex !== this.ranges.length) {
 			throw corrupt(`${this.source} ended before the data its range table names.`);
 		}
+		await this.flushing;
 		return this.imageFile();
+	}
+
+	/** Waits for a flush still running, ignoring its outcome, before the image is closed after a failure. */
+	async settle(): Promise<void> {
+		await this.flushing?.catch(() => {});
 	}
 
 	/** The image, created only once the header has been checked, so a refused object leaves nothing behind. */
@@ -203,7 +222,7 @@ async function streamCompact(
 		await pipeline(
 			createReadStream(compactPath, { highWaterMark: ZSTD_DECOMPRESS_READ_BYTES }),
 			createZstdDecompress({
-				chunkSize: ZSTD_DECOMPRESS_OUTPUT_BYTES,
+				chunkSize: DECOMPRESS_OUTPUT_BYTES,
 				params: { [zlibConstants.ZSTD_d_windowLogMax]: ZSTD_DECOMPRESS_WINDOW_LOG_MAX },
 			}),
 			async (pieces: AsyncIterable<Buffer>) => {
@@ -290,6 +309,7 @@ export async function writeImageFromCompactBase(
 		await image.sync();
 		await image.close();
 	} catch (error) {
+		await writer.settle();
 		const image = writer.opened();
 		if (image !== undefined) {
 			await image.close().catch(() => {});
