@@ -284,7 +284,7 @@ Extensions and SDK integrations can branch on the [edit error codes](#edit-and-w
 Atomic tells the two modes apart by what a call names, not by `action` alone:
 
 - A call with `command` and no task ID runs the command. Atomic ignores a stray `action`, an empty `id`, and `budgetMs`, which some models send because their provider makes every field required.
-- A call with a task ID and no `command` waits, even without `action`. So does a call with `action: "wait"`, a task ID, and the command fields, which Atomic ignores.
+- A call with a task ID and no `command` waits, even without `action`. A call with `action: "wait"` and a task ID also waits when it carries `command` or other command fields, and Atomic ignores those fields.
 - A call with both `command` and a task ID but no `action: "wait"` is refused. The error shows the corrected call for each mode, such as `bash({ command: "npm test" })` and `bash({ action: "wait", id: "task-1-0-3" })`.
 
 The following call runs a test suite and waits up to 30 seconds before yielding:
