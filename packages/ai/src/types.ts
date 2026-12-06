@@ -32,6 +32,7 @@ import type {
 import type { AssistantMessageDiagnostic } from "./utils/diagnostics.ts";
 import type { AssistantMessageEventStream } from "./utils/event-stream.ts";
 import type { ClientIdentity } from "./utils/identity.ts";
+import type { RequestBodyEncodingOption } from "./utils/request-body-encoding.ts";
 
 export type {
 	AnthropicAllowedFallbackModel,
@@ -238,7 +239,7 @@ export interface ProviderRequestOptions<TModel = Model<Api>> {
 	retryDeadline?: RetryDeadline;
 }
 
-export interface StreamOptions extends ProviderRequestOptions<Model<Api>> {
+export interface StreamOptions extends ProviderRequestOptions<Model<Api>>, RequestBodyEncodingOption {
 	/**
 	 * Optional callback invoked after an HTTP response is received and before
 	 * its body stream is consumed.

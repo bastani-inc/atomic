@@ -15,6 +15,7 @@ import {
 } from "@bastani/atomic-ai/compat";
 import { getAtomicEnvValue } from "@bastani/atomic-ai/utils/provider-env";
 import { withProviderTimeout } from "@bastani/atomic-ai/utils/provider-waits/timeout";
+import { RequestBodyEncoding, requestBodyEncoding } from "@bastani/atomic-ai/utils/request-body-encoding";
 import { getAgentDir } from "../config.js";
 import { nativeModuleProblem, nativeModuleUnavailable } from "../utils/native-module.ts";
 import { resolvePath } from "../utils/paths.ts";
@@ -814,6 +815,8 @@ async function constructAgentSession(
 	};
 	const onPayload: NonNullable<ModelRuntimeSimpleStreamOptions["onPayload"]> = (payload, model) =>
 		preparePayload(payload, model);
+	// Each request of this session reuses the previous request's JSON for the messages it sends again.
+	const requestEncoding = new RequestBodyEncoding();
 	// A forked subagent keeps the prompt-cache key of the session whose conversation it continues.
 	const requestSessionId = () => options.systemPromptSections?.fork?.sessionId ?? sessionManager.getSessionId();
 
@@ -952,6 +955,7 @@ async function constructAgentSession(
 				const requestOptions: ModelRuntimeSimpleStreamOptions = {
 					...fastRouteStreamOptions,
 					[providerAdmissionTimeout]: effectiveTimeoutMs,
+					[requestBodyEncoding]: requestEncoding,
 					onProviderStreamEvent,
 					preparedRequestAuth: {
 						resolution: authResult,
