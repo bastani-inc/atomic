@@ -23,7 +23,6 @@ import {
 	type AdmittedTaskCompletion,
 	completionTitleDescription,
 	releasedWaitingOn,
-	type TaskCompletionCommand,
 	type TaskCompletionEnvelope,
 	TaskCompletionOutbox,
 } from "./tasks/completion.js";
@@ -38,6 +37,7 @@ import { flushTaskCompletionMessages } from "./tasks/completion-ordering.js";
 import type * as C from "./tasks/contracts.js";
 import { TASK_HEARTBEAT_MESSAGE_TYPE, type TaskHeartbeatDelivery } from "./tasks/heartbeat.js";
 import { bindOwnerTaskStore, OwnerTaskStore } from "./tasks/owner-store.js";
+import { type SettledShell, SettledShells } from "./tasks/settled-shells.js";
 import { loadTaskOwnTranscriptEntries, taskTranscriptSource } from "./tasks/supervisor.js";
 import type { SupervisedCommandOwner } from "./tools/bash-pty-native.js";
 import { HistoryTaskRegistry } from "./tools/history-tasks.ts";
@@ -88,16 +88,18 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 		this.sessionManager.getSessionRecoveryState?.().admissionDigests,
 	);
 	this._taskAdmission = admission;
+	const settledShells = new SettledShells();
 	/** A settled task's notice, read from the owner's snapshot; undefined for a foreground shell, which has none. */
 	const prepare = async (envelope: TaskCompletionEnvelope): Promise<PreparedNotice | undefined> => {
+		// Foreground shell results already return through their tool call. Do not
+		// create a second model turn or background card for that same execution.
+		if (settledShells.ranInForeground(envelope.completionId)) return undefined;
 		// Settlement can precede the UI projection's next drain. Read the owner
 		// snapshot, not the display store, when attaching completion context.
 		const host = this._agentTaskHost;
 		const task = host
 			?.taskRecords(new Set([envelope.taskId as C.TaskId]))
 			.find((item) => item.ref.ownerId === envelope.ownerId && settledWithCompletion(host, envelope));
-		// Foreground shell results already return through their tool call. Do not
-		// create a second model turn or background card for that same execution.
 		if (task?.kind === "command" && !task.wasBackground) return undefined;
 		const lease = task ? host?.resolveTask(envelope.taskId) : undefined;
 		const source = lease?.ok ? taskTranscriptSource(lease.value) : undefined;
@@ -121,7 +123,7 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 						.map((block) => block.text)
 						.join("\n")
 				: undefined;
-		const kept = envelope.command;
+		const kept = await settledShells.read(envelope.completionId);
 		if (kept !== undefined && kept.output.text !== COMMAND_OUTPUT_UNAVAILABLE) output = kept.output;
 		else if (task?.kind === "command" && lease?.ok && host)
 			output = await commandOutputExcerpt(host, lease.value, task);
@@ -224,12 +226,14 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 		// Each notice holds its task's record until it is delivered, so a burst of finishes cannot evict what the
 		// notice is built from (#4385).
 		(envelope) => {
+			settledShells.forget(envelope.completionId);
 			forgetChildDelivery(host, envelope.completionId, envelope.taskId);
 			host.forgetSettlementReturned(envelope.completionId);
 			host.releaseTaskRecord(envelope.taskId);
 		},
 		() => !waitsOnDetachedResults(this),
 		(envelope) => {
+			settledShells.forget(envelope.completionId);
 			forgetChildDelivery(host, envelope.completionId);
 			host.forgetSettlementReturned(envelope.completionId);
 			releaseDeliveredTaskRecord(host, envelope);
@@ -279,13 +283,12 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 			const record = this._agentTaskHost?.taskRecords(new Set([receipt.taskId]))[0];
 			const kind = closingTaskKinds.get(this)?.get(receipt.taskId) ?? record?.kind;
 			this._agentTaskHost?.retainTaskRecord(receipt.taskId);
+			keepSettledShell(settledShells, this._agentTaskHost, record, receipt.completionId);
 			// The intent keeps how long a command ran, for its notice line.
 			outbox.record(
 				ref.ownerId,
 				timing?.elapsedMs === undefined ? receipt : { ...receipt, elapsedMs: timing.elapsedMs },
 				kind,
-				false,
-				settledCommand(this._agentTaskHost, record),
 			);
 			void outbox.flush();
 		},
@@ -321,21 +324,29 @@ export function deliverHeldTaskCompletions(session: AgentSession): void {
 }
 
 /**
- * A background shell's command and the end of its output, read as it settles, while its record is still held. Under
- * load a notice can wait until the owner has removed the record, so the intent keeps what the notice shows. A
- * foreground shell has no notice, and other tasks keep nothing.
+ * Keep what a shell's notice needs while its record is still held: under load the notice can be built after the owner
+ * removed it. A background shell keeps its command and the end of its output; a foreground one keeps only that it ran
+ * in the foreground, since its tool call returned its result. Other tasks keep nothing.
  */
-function settledCommand(
+function keepSettledShell(
+	shells: SettledShells,
 	host: AgentTaskHost | undefined,
 	task: C.TaskRecord | undefined,
-): Promise<TaskCompletionCommand | undefined> | undefined {
-	if (host === undefined || task?.kind !== "command" || !task.wasBackground) return undefined;
+	completionId: string,
+): void {
+	if (host === undefined || task?.kind !== "command") return;
+	if (!task.wasBackground) {
+		shells.keepForeground(completionId);
+		return;
+	}
 	const lease = host.resolveTask(task.ref.taskId);
-	if (!lease.ok) return undefined;
-	return commandOutputExcerpt(host, lease.value, task).then((output) => ({
-		title: completionTitleDescription(task.title),
-		output,
-	}));
+	if (!lease.ok) return;
+	shells.keep(
+		completionId,
+		commandOutputExcerpt(host, lease.value, task).then(
+			(output): SettledShell => ({ title: completionTitleDescription(task.title), output }),
+		),
+	);
 }
 
 /**

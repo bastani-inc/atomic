@@ -2,16 +2,11 @@ import assert from "node:assert/strict";
 import { fauxAssistantMessage } from "@bastani/atomic-ai/compat";
 import { afterEach, test, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.js";
-import type { AgentSessionInternalSurface } from "../src/core/agent-session-methods.js";
-import { SessionManager } from "../src/core/session-manager.js";
+import type { SessionManager } from "../src/core/session-manager.js";
 import type { AgentTaskHost } from "../src/core/tasks/agent-adapter.js";
-import {
-	TASK_COMPLETION_MESSAGE_TYPE,
-	type TaskCompletionCommand,
-	type TaskCompletionEnvelope,
-	TaskCompletionOutbox,
-} from "../src/core/tasks/completion.js";
-import type { Generation, OperationId, OwnerId, Sequence, TaskId } from "../src/core/tasks/contracts.js";
+import { TASK_COMPLETION_MESSAGE_TYPE } from "../src/core/tasks/completion.js";
+import type { OperationId, TaskId } from "../src/core/tasks/contracts.js";
+import { type SettledShell, SettledShells } from "../src/core/tasks/settled-shells.js";
 import type { BashToolDetails } from "../src/core/tools/bash.js";
 import { createHarness, type Harness } from "./suite/harness.js";
 
@@ -76,6 +71,21 @@ function evict(host: AgentTaskHost, taskId: TaskId): void {
 	);
 }
 
+/** Holds the next save of completion intents until `release()`, as a busy engine delays building notices. */
+function holdIntentSaves(manager: SessionManager): { saving: Promise<void>; release: () => void } {
+	const saving = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const append = manager.appendCustomEntries.bind(manager);
+	vi.spyOn(manager, "appendCustomEntries").mockImplementation(async (entries) => {
+		if (entries.some((entry) => entry.customType === "task-completion-intent")) {
+			saving.resolve();
+			await release.promise;
+		}
+		return append(entries);
+	});
+	return { saving: saving.promise, release: () => release.resolve() };
+}
+
 function noticeTexts(manager: SessionManager): string[] {
 	return manager
 		.getEntries()
@@ -100,20 +110,11 @@ test("a shell notice built after its task's record was evicted still shows the c
 	const id = await startBackground(session);
 
 	// Under load the notice is built long after the task settled: hold the intent's save until the record is gone.
-	const saving = Promise.withResolvers<void>();
-	const release = Promise.withResolvers<void>();
-	const append = sessionManager.appendCustomEntries.bind(sessionManager);
-	vi.spyOn(sessionManager, "appendCustomEntries").mockImplementation(async (entries) => {
-		if (entries.some((entry) => entry.customType === "task-completion-intent")) {
-			saving.resolve();
-			await release.promise;
-		}
-		return append(entries);
-	});
+	const held = holdIntentSaves(sessionManager);
 	await finish(session, id);
-	await saving.promise;
+	await held.saving;
 	evict(host, id);
-	release.resolve();
+	held.release();
 
 	await vi.waitFor(() => assert.equal(noticeTexts(sessionManager).length, 1), { timeout: 15_000 });
 	await vi.waitFor(() => assert.equal(harness.faux.state.callCount, 1), { timeout: 15_000 });
@@ -124,79 +125,62 @@ test("a shell notice built after its task's record was evicted still shows the c
 	assert.ok(requests[0]?.includes(MARKER), "the model request carried the output");
 });
 
-test("a shell notice replayed after a restart shows the command and output kept when the shell finished", async () => {
-	const manager = SessionManager.inMemory();
-	await manager.appendMessage({ role: "user", content: "earlier", timestamp: Date.now() });
-	const intent: TaskCompletionEnvelope = {
-		completionId: "completion-of-an-earlier-process",
-		ownerId: "owner-9-9" as OwnerId,
-		taskId: "task-9-9-0" as TaskId,
-		terminalSequence: "7" as Sequence,
-		result: { kind: "completed", exitCode: 0 },
-		display: false,
-		taskKind: "command",
-		command: { title: "npm run build", output: { text: "build finished: 12 files", omissions: [] } },
-	};
-	await manager.appendCustomEntry("task-completion-intent", intent);
-	const harness = await chat({ sessionManager: manager });
-	const session = harness.session as unknown as AgentSessionInternalSurface;
-	session.getAgentTaskHost();
-	await session._taskCompletionOutbox!.flushRestored();
+test("a foreground shell whose record is evicted before its notice would be built gets no notice", async () => {
+	const harness = await chat();
+	const { session, sessionManager } = harness;
+	const host = session.getAgentTaskHost();
+	const held = holdIntentSaves(sessionManager);
+	const shell = session.agent.state.tools.find((tool) => tool.name === shellName);
+	assert.ok(shell, `${shellName} is registered`);
+	await shell.execute("run", {
+		command: process.platform === "win32" ? `Write-Output '${MARKER}'` : `printf '${MARKER}'`,
+	});
+	const [ran] = host.taskRecords().filter((task) => task.kind === "command");
+	assert.ok(ran && !ran.wasBackground, "the shell ran in the foreground");
+	await held.saving;
+	evict(host, ran.ref.taskId);
+	held.release();
 
-	const [notice] = noticeTexts(manager);
-	assert.ok(notice?.includes("build finished: 12 files"), `the notice shows the output: ${notice}`);
-	assert.ok(notice?.includes("npm run build"), `the notice names the command: ${notice}`);
-	assert.equal(harness.faux.state.callCount, 0, "a restored notice starts no turn");
+	await vi.waitFor(
+		() =>
+			assert.equal(
+				sessionManager
+					.getEntries()
+					.filter((entry) => entry.type === "custom" && entry.customType === "task-completion-ack").length,
+				1,
+			),
+		{ timeout: 15_000 },
+	);
+	assert.deepEqual(noticeTexts(sessionManager), [], "its tool call already returned the result");
 });
 
-test("shell notices keep the order their shells finished in when their output reads finish in the other order", async () => {
-	const manager = SessionManager.inMemory();
-	const admitted: TaskCompletionEnvelope[] = [];
-	const outbox = new TaskCompletionOutbox(
-		manager,
-		() => true,
-		async (envelope) => {
-			admitted.push(envelope);
-			return undefined;
-		},
-	);
-	const reads = [Promise.withResolvers<TaskCompletionCommand>(), Promise.withResolvers<TaskCompletionCommand>()];
-	for (const [index, read] of reads.entries())
-		outbox.record(
-			"owner-1-0" as OwnerId,
-			{
-				taskId: `task-1-0-${index}` as TaskId,
-				cursor: { generation: "1" as Generation, sequence: String(index) as Sequence },
-				result: { kind: "completed", exitCode: 0 },
-				completionId: `completion-${index}`,
-			},
-			"command",
-			false,
-			read.promise,
-		);
-	const delivered = outbox.flush();
-	reads[1]!.resolve({ title: "second", output: { text: "second output", omissions: [] } });
-	await Promise.resolve();
-	reads[0]!.resolve({ title: "first", output: { text: "first output", omissions: [] } });
-	await delivered;
+function shell(title: string, text: string): SettledShell {
+	return { title, output: { text, omissions: [] } };
+}
 
-	assert.deepEqual(
-		admitted.map((envelope) => [envelope.taskId, envelope.command?.output.text]),
-		[
-			["task-1-0-0", "first output"],
-			["task-1-0-1", "second output"],
-		],
-	);
-	const saved = manager
-		.getEntries()
-		.flatMap((entry) =>
-			entry.type === "custom" && entry.customType === "task-completion-intent"
-				? [(entry.data as TaskCompletionEnvelope).command?.title]
-				: [],
-		);
-	assert.deepEqual(
-		saved,
-		["first", "second"],
-		"each intent is saved with its command, in the order the shells finished",
-	);
+test("waiting shell notices keep the newest outputs within the memory budget, dropping the oldest first", async () => {
+	const shells = new SettledShells(20);
+	shells.keep("first", Promise.resolve(shell("a", "123456789")));
+	await Promise.resolve();
+	shells.keep("second", Promise.resolve(shell("b", "123456789")));
+	await Promise.resolve();
+	shells.keep("third", Promise.resolve(shell("c", "123456789")));
+	await vi.waitFor(() => assert.equal(shells.read("first"), undefined));
+
+	assert.deepEqual(await shells.read("second"), shell("b", "123456789"));
+	assert.deepEqual(await shells.read("third"), shell("c", "123456789"));
+});
+
+test("a delivered shell notice lets go of its output, and a failed read keeps nothing", async () => {
+	const shells = new SettledShells();
+	shells.keep("delivered", Promise.resolve(shell("a", "output")));
+	shells.keepForeground("foreground");
+	shells.forget("delivered");
+	shells.forget("foreground");
+	assert.equal(shells.read("delivered"), undefined);
+	assert.equal(shells.ranInForeground("foreground"), false);
+
+	shells.keep("failed", Promise.reject(new Error("read failed")));
+	assert.equal(await shells.read("failed"), undefined);
+	await vi.waitFor(() => assert.equal(shells.read("failed"), undefined));
 });
