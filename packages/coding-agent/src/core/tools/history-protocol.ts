@@ -1247,7 +1247,15 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 				request.signal,
 				noteBytes(url, target, request.ranges, target.id === undefined ? 2 : 1, multiline),
 			);
+			const stopNote = (why: string): string => {
+				const ranges =
+					request.ranges !== undefined && request.ranges.length > 0 ? `:${rangeText(request.ranges)}` : "";
+				const note = `${url}:0: [${why}; continue with ${url}${ranges}]`;
+				if (target.domain && target.order) positions?.offer(note, () => target.order);
+				return render([note]);
+			};
 			try {
+				if (budget.expired()) return stopNote("the time budget ran out before this search started");
 				if (!target.domain && limits.rows === 0) {
 					request.signal?.throwIfAborted();
 					const cursor = target.cursor === undefined ? undefined : cursorText(target.cursor);
@@ -1259,13 +1267,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 				request.signal?.throwIfAborted();
 				return render(page(limits.bytes));
 			} catch (error) {
-				if (isHistoryDeadlineError(error)) {
-					const ranges =
-						request.ranges !== undefined && request.ranges.length > 0 ? `:${rangeText(request.ranges)}` : "";
-					const note = `${url}:0: [the time budget ran out waiting for the store; continue with ${url}${ranges}]`;
-					if (target.domain && target.order) positions?.offer(note, () => target.order);
-					return render([note]);
-				}
+				if (isHistoryDeadlineError(error)) return stopNote("the time budget ran out waiting for the store");
 				throw error;
 			} finally {
 				budget.dispose();

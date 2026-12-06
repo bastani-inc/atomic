@@ -119,7 +119,10 @@ export class HistoryCallBudget {
 	constructor(budget: HistoryBudget, signal: AbortSignal | undefined, noteBytes = NOTE_RESERVE_BYTES) {
 		signal?.throwIfAborted();
 		this.signal = signal;
-		this.timeMs = Math.max(STORE_WAIT_MIN_MS, budget.timeMs);
+		this.timeMs = Math.min(
+			Math.max(STORE_WAIT_MIN_MS, budget.timeMs),
+			budget.timeLimitMs ?? Number.POSITIVE_INFINITY,
+		);
 		this.deadline = performance.now() + budget.timeMs;
 		this.limit = performance.now() + (budget.timeLimitMs ?? Number.POSITIVE_INFINITY);
 		const timeout = createTimeoutSignal(this.timeMs);
@@ -133,6 +136,11 @@ export class HistoryCallBudget {
 		this.reservedBytes = budget.bytes - this.bytesLeft;
 		this.rowsLeft = budget.rows;
 		this.scanLeft = budget.scanChars ?? Number.POSITIVE_INFINITY;
+	}
+
+	/** Whether the call's time limit ran out before it began: it then reads nothing. */
+	expired(): boolean {
+		return performance.now() >= this.limit;
 	}
 
 	get storeSignal(): AbortSignal {
