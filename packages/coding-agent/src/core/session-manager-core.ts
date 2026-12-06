@@ -17,6 +17,7 @@ import {
 	SessionAppendRecovery,
 } from "./session-append-recovery.js";
 import { SessionHistoryIndex } from "./session-history-index.ts";
+import { noteOpenedInProcess, openInProcess } from "./session-in-process-writers.ts";
 import { appendFailureWroteNothing } from "./session-manager-append-errors.ts";
 import { createBranchedSessionState } from "./session-manager-archive.ts";
 import { classifiedWorkflowMetadata } from "./session-manager-classification.ts";
@@ -3580,6 +3581,7 @@ export class SessionManager {
 				manager.sessionDir = dirname(manager.sessionFile);
 			}
 			await manager.initialize();
+			noteOpenedInProcess(store, manager.getSessionId(), manager);
 			return manager;
 		});
 	}
@@ -3603,26 +3605,40 @@ export class SessionManager {
 		options?: SessionOpenOptions,
 	): Promise<SessionManager> {
 		if (typeof pathOrStore !== "string") {
-			const opened = await readStoredSession(pathOrStore, directoryOrId!, options);
-			const header = openedHeader(opened);
-			if (header.id !== directoryOrId) throw new SessionIdMismatchError(directoryOrId!, header.id);
-			const manager = new SessionManager(
-				pathOrStore,
-				cwdOverride ?? header.cwd,
-				pathOrStore instanceof JsonlSessionStore ? pathOrStore.descriptor.location : "",
+			const store = pathOrStore;
+			const sessionId = directoryOrId!;
+			return openInProcess(store, sessionId, () =>
+				SessionManager.openStored(store, sessionId, cwdOverride, options),
 			);
-			manager.restoreOpened(
-				opened,
-				pathOrStore instanceof JsonlSessionStore ? await pathOrStore.findFile(directoryOrId!) : undefined,
-			);
-			if (manager.sessionFile) manager.sessionDir = dirname(manager.sessionFile);
-			return manager;
 		}
 		const path = resolvePath(pathOrStore);
 		const directory = directoryOrId ?? dirname(path);
 		const { store, opened } = await openSessionFileWindow(path, cwdOverride, options);
 		const manager = new SessionManager(store, cwdOverride ?? openedHeader(opened).cwd, directory);
 		manager.restoreOpened(opened, path);
+		return manager;
+	}
+
+	/**
+	 * @internal {@link open} on a store, without waiting for a write to the session that runs outside the session's
+	 * managers (see `writeInProcess`): only that write opens it this way.
+	 */
+	static async openStored(
+		store: SessionStore,
+		sessionId: string,
+		cwdOverride?: string,
+		options?: SessionOpenOptions,
+	): Promise<SessionManager> {
+		const opened = await readStoredSession(store, sessionId, options);
+		const header = openedHeader(opened);
+		if (header.id !== sessionId) throw new SessionIdMismatchError(sessionId, header.id);
+		const manager = new SessionManager(
+			store,
+			cwdOverride ?? header.cwd,
+			store instanceof JsonlSessionStore ? store.descriptor.location : "",
+		);
+		manager.restoreOpened(opened, store instanceof JsonlSessionStore ? await store.findFile(sessionId) : undefined);
+		if (manager.sessionFile) manager.sessionDir = dirname(manager.sessionFile);
 		return manager;
 	}
 

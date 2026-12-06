@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { getAgentDir } from "../config.js";
 import {
 	blocksTransientNoticeForDetachment,
 	hasToolDetachment,
@@ -14,18 +15,22 @@ import { sessionGenerationClosing } from "./session-lifecycle-work.ts";
 import { sessionOpenProcessMarker, sessionProcessRuns } from "./session-open-markers.js";
 import { AgentTaskHost, type CommandInBackground } from "./tasks/agent-adapter.js";
 import {
+	adoptChildNoticeRecords,
 	type ChildTaskCompletionRoute,
 	childHeartbeatTarget,
+	childNoticeSession,
 	childTakesNotices,
 	deliverToLaunchingSession,
 	forgetChildDelivery,
 	runningSubagentName,
 	type TaskCompletionMessage,
 } from "./tasks/child-command-owner.js";
+import { childSessionNoticeRecords } from "./tasks/child-notice-records.ts";
 import { COMMAND_FOREGROUND_BUDGET_MS } from "./tasks/command-output.js";
 import {
 	type AdmittedTaskCompletion,
 	completionTitleDescription,
+	type NoticeRecords,
 	releasedWaitingOn,
 	type TaskCompletionEnvelope,
 	TaskCompletionOutbox,
@@ -286,6 +291,7 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 				sessionProcessRuns(launcher, this.sessionManager.getSessionId(), {
 					store: this.sessionManager.getSessionStore(),
 				}),
+			childRecords: (childId) => childNoticeRecords(this, host, childId),
 		},
 	);
 	this._taskCompletionOutbox = outbox;
@@ -355,12 +361,32 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 		},
 	});
 	this._agentTaskHost = host;
+	// A subagent that runs again takes the notices of its shells that an earlier process left unacknowledged.
+	adoptChildNoticeRecords(host, (records) => {
+		outbox.adoptLaunchedIntents(records);
+		void outbox.flushRestored();
+	});
 	const { supervisor, owner } = host.ownerBinding;
 	const store = new OwnerTaskStore(supervisor, owner);
 	const connected = store.connect();
 	if (!connected.ok) throw new Error(connected.error.message);
 	bindOwnerTaskStore(this, store);
 	return this._agentTaskHost;
+}
+
+/**
+ * Where the records of a notice for a shell the subagent `childId` launched in this session's owner are saved: in that
+ * subagent's session (#7111). A subagent whose session is not in this session's store, as one kept in a file of its own,
+ * keeps its records in this session, as before.
+ */
+function childNoticeRecords(session: AgentSession, host: AgentTaskHost, childId: string): NoticeRecords | undefined {
+	const { live, store } = childNoticeSession(host, childId);
+	const ownStore = session.sessionManager.getSessionStore();
+	if (store !== ownStore) return undefined;
+	return childSessionNoticeRecords(ownStore, childId, {
+		agentDir: session._storageAgentDir ?? getAgentDir(),
+		...(live === undefined ? {} : { live }),
+	});
 }
 
 /**
@@ -436,6 +462,8 @@ export function _getCommandTaskOwner(this: AgentSession): SupervisedCommandOwner
 		this._subagentPolicy?.messageAdmission?.isOpen() === true;
 	const route: ChildTaskCompletionRoute = {
 		isOpen: () => !this._disposed && this._subagentPolicy?.messageAdmission?.isOpen() === true,
+		// The records of its shells' notices are saved in this session, not in its launcher's.
+		records: this.sessionManager,
 		deliver: async (message) => {
 			const admission = this._subagentPolicy?.messageAdmission;
 			if (!admission) throw new Error("Subagent execution cannot accept messages");
