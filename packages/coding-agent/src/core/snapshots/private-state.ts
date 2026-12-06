@@ -13,6 +13,7 @@ import { lstat, mkdir, readFile, readlink, realpath, statfs } from "node:fs/prom
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createModuleRequire } from "../../utils/module-require.js";
+import { removeAtomicCredentials } from "../atomic-credential-variables.ts";
 import {
 	evaluateWindowsDirectoryAbove,
 	evaluateWindowsDirectorySecurity,
@@ -79,7 +80,7 @@ function lookupWindowsAccountName(sid: string): Promise<string | undefined> {
 				"-Command",
 				`(New-Object System.Security.Principal.SecurityIdentifier('${sid}')).Translate([System.Security.Principal.NTAccount]).Value`,
 			],
-			{ windowsHide: true, timeout: 15_000, encoding: "utf8" },
+			{ windowsHide: true, timeout: 15_000, encoding: "utf8", env: removeAtomicCredentials(process.env) },
 			(error, stdout) => done(error ? undefined : stdout.trim() || undefined),
 		),
 	);
@@ -833,7 +834,11 @@ async function isUserPrivateGroup(gid: number, uid: number): Promise<boolean> {
 async function restrictWindowsFolder(path: string): Promise<void> {
 	const icacls = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
 	const run = (args: readonly string[]) =>
-		new Promise<void>((done) => execFile(icacls, [path, ...args], { windowsHide: true }, () => done()));
+		new Promise<void>((done) =>
+			execFile(icacls, [path, ...args], { windowsHide: true, env: removeAtomicCredentials(process.env) }, () =>
+				done(),
+			),
+		);
 	const security = await readWindowsDirectorySecurityAsync(path);
 	if (security === undefined) return;
 	await run(["/grant:r", ...privateGrants(security.currentSid)]);

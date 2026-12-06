@@ -109,6 +109,29 @@ describe.skipIf(process.platform !== "linux")("the guard that pauses a worktree 
 		]);
 	});
 
+	test("runs the pause without Atomic's own credentials", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "atomic-freeze-guard-env-"));
+		tempDirs.push(dir);
+		const log = join(dir, "env.log");
+		const command = join(dir, "fsfreeze");
+		writeFileSync(command, `#!/bin/sh\necho "$1 \${ATOMIC_SNAPSHOTS_ENCRYPTION_KEY-unset}" >> "${log}"\n`);
+		chmodSync(command, 0o755);
+		const rootFd = openSync(dir, "r");
+		openFds.push(rootFd);
+		const saved = process.env.ATOMIC_SNAPSHOTS_ENCRYPTION_KEY;
+		process.env.ATOMIC_SNAPSHOTS_ENCRYPTION_KEY = "planted-key";
+		try {
+			const guard = await freezeUnderGuard(rootFd, [command]);
+			guard.disarm();
+			assert.ok(await until(() => !running(guard.pid)), "the guard exits");
+		} finally {
+			if (saved === undefined) delete process.env.ATOMIC_SNAPSHOTS_ENCRYPTION_KEY;
+			else process.env.ATOMIC_SNAPSHOTS_ENCRYPTION_KEY = saved;
+		}
+
+		assert.equal(readFileSync(log, "utf8"), "--freeze unset\n");
+	});
+
 	test("does nothing more once the save resumed the worktree itself", async () => {
 		const fake = fakeFsfreeze();
 		const guard = await freezeUnderGuard(fake.rootFd, [fake.command]);

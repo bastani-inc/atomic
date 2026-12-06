@@ -106,7 +106,7 @@ Shell commands from the model's `bash` and `powershell` tools and your `!` and `
 Whatever the policy says, a command never gets the credentials Atomic keeps in its own environment for itself:
 
 - **Atomic's own processes:** the values Atomic uses to start its interactive engine and its Intercom broker.
-- **Storage:** `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, and every variable that a [storage selection's](/storage) `secrets` read with `{ "env": "NAME" }`.
+- **Storage:** `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE`, `ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE`, and every variable that a [storage selection's](/storage) `secrets` read with `{ "env": "NAME" }`.
 - **MCP sign-in:** every variable an MCP server's `oauth.clientSecret` reads.
 - **Anthropic workload identity:** `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_IDENTITY_TOKEN_FILE`, and `ANTHROPIC_SERVICE_ACCOUNT_ID`.
 

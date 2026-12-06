@@ -210,6 +210,31 @@ describe("running helper commands", () => {
 		assert.deepEqual(res, { stdout: `${dir}|from-env`, stderr: "warned", exitCode: 3 });
 	});
 
+	test("keeps Atomic's own credentials out of the command, by default and from an environment the caller gives", async () => {
+		const saved = {
+			key: process.env.ATOMIC_SNAPSHOTS_ENCRYPTION_KEY,
+			base: process.env.ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE,
+		};
+		process.env.ATOMIC_SNAPSHOTS_ENCRYPTION_KEY = "planted-key";
+		process.env.ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE = "/planted/base-credential";
+		const seen =
+			"process.stdout.write(JSON.stringify([process.env.ATOMIC_SNAPSHOTS_ENCRYPTION_KEY ?? null, process.env.ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE ?? null, process.env.SNAP_TEST_VALUE ?? null]))";
+		try {
+			const byDefault = await runCommandAsync(node, ["-e", seen]);
+			const given = await runCommandAsync(node, ["-e", seen], {
+				env: { ...process.env, SNAP_TEST_VALUE: "kept" },
+			});
+
+			assert.equal(byDefault.stdout, "[null,null,null]");
+			assert.equal(given.stdout, '[null,null,"kept"]');
+		} finally {
+			if (saved.key === undefined) delete process.env.ATOMIC_SNAPSHOTS_ENCRYPTION_KEY;
+			else process.env.ATOMIC_SNAPSHOTS_ENCRYPTION_KEY = saved.key;
+			if (saved.base === undefined) delete process.env.ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE;
+			else process.env.ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE = saved.base;
+		}
+	});
+
 	test("reports exit code 1 when the command is killed by a signal", async () => {
 		if (process.platform === "win32") return;
 		const res = await runCommandAsync(node, ["-e", "process.kill(process.pid, 'SIGKILL')"]);

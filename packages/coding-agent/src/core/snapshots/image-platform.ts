@@ -46,6 +46,8 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, parse, resolve } from "node:path";
 import { promisify } from "node:util";
 import { createTimeoutSignal, sleepFor } from "@bastani/atomic-timers";
+import { createChildProcessEnvironment } from "../../utils/child-process.ts";
+import { removeAtomicCredentials } from "../atomic-credential-variables.ts";
 import { missingToolsError } from "./host-tools.js";
 import { isPathConfinedUnder, tempOwnerName } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
@@ -314,7 +316,7 @@ export async function runCommandAsync(
 		}
 		const child = spawn(command, args, {
 			cwd: options.cwd,
-			env: options.env ?? process.env,
+			env: options.env === undefined ? createChildProcessEnvironment() : removeAtomicCredentials(options.env),
 			stdio: ["ignore", "pipe", "pipe", ...(options.inheritFds ?? [])],
 			windowsHide: true,
 		});
@@ -1204,6 +1206,7 @@ export async function freezeUnderGuard(
 	signal?.throwIfAborted();
 	const child = spawn("/bin/sh", ["-c", FREEZE_GUARD_SCRIPT, "atomic-freeze-guard", ...command], {
 		cwd: "/",
+		env: removeAtomicCredentials(process.env),
 		detached: true,
 		stdio: ["pipe", "pipe", "pipe", rootFd],
 	});
