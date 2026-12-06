@@ -966,7 +966,8 @@ describe("spill failures are typed and never lose history (#4502)", () => {
 		// the recursive mkdir's look at the parent and its making of the child.
 		let raced = false;
 		mkdir.mockImplementation(async (...args: Parameters<typeof actual.mkdir>) => {
-			if (!raced && /[0-9a-f]{12}$/.test(String(args[0]))) {
+			// The store's own directory, named by 12 random hex digits, not the process directory it is made in.
+			if (!raced && /^[0-9a-f]{12}$/.test(basename(String(args[0])))) {
 				raced = true;
 				throw Object.assign(new Error(`ENOENT: no such file or directory, mkdir '${String(args[0])}'`), {
 					code: "ENOENT",
