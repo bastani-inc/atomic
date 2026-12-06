@@ -98,17 +98,17 @@ Replace the following:
 
 ```bash
 atomic snapshots host checkpoint --image HELPER_IMAGE_DIR/IMAGE_ID.img [--mount-helper PATH] [--mount-helper-image-dir DIR] [--json]
-atomic snapshots host publish --handle HANDLE [--mount-helper PATH] [--env-hash HASH] [--repo-url URL] [--head COMMIT] [--blueprint-hash HASH] [--compression COMPRESSION] [--storage URL] [--credential-file PATH] [--base-storage URL] [--base-credential-file PATH] [--json]
+atomic snapshots host publish --handle HANDLE [--mount-helper PATH] [--env-hash HASH] [--repo-url URL] [--head COMMIT] [--blueprint-hash HASH] [--compression COMPRESSION] [--storage URL] [--credential-file PATH] [--base-storage URL] [--base-credential-file PATH] [--encryption-key-file PATH] [--base-encryption-key-file PATH] [--json]
 atomic snapshots host release --handle HANDLE [--mount-helper PATH] [--json]
-atomic snapshots host fetch BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX] --output PATH [--storage URL] [--credential-file PATH] [--base-storage URL] [--base-credential-file PATH] [--json]
-atomic snapshots host ensure BASE_ID [--verify-base] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--json]
-atomic snapshots host seed FILE_OR_BASE_ID [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--json]
+atomic snapshots host fetch BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX] --output PATH [--storage URL] [--credential-file PATH] [--base-storage URL] [--base-credential-file PATH] [--encryption-key-file PATH] [--base-encryption-key-file PATH] [--json]
+atomic snapshots host ensure BASE_ID [--verify-base] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--encryption-key-file PATH] [--base-encryption-key-file PATH] [--json]
+atomic snapshots host seed FILE_OR_BASE_ID [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--encryption-key-file PATH] [--base-encryption-key-file PATH] [--json]
 atomic snapshots host verify [--all] [--json]
 atomic snapshots host detach --image PATH [--mount-helper PATH] [--mount-helper-image-dir DIR] [--json]
-atomic snapshots host init --base BASE_ID [--worktree DIR] [--chain CHAIN_ID] [--image PATH] [--force] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--expect FILE_OR_JSON] [--expect-generation N] [--head-must-be N] [--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--json]
-atomic snapshots host save [--worktree DIR] [--snapshots | --no-snapshots] [--chain CHAIN_ID] [--new-chain] [--force] [--base BASE_ID] [--image PATH] [--base-image PATH] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--turn TURN_ID] [--helper-base-id HELPER_BASE_ID] [--head-must-be N] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--engine MODE] [--scan-secrets-file PATH] [--json] [--json-events]
-atomic snapshots host restore [--snapshots | --no-snapshots] [--chain CHAIN_ID] [--generation N | --snapshot SNAPSHOT_ID] [--force] [--expect FILE_OR_JSON] [--expect-generation N] [--head-must-be N [--skip-unacknowledged]] [--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--into DIR] [--image PATH] [--verify-base] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--json]
-atomic snapshots host rollback (--generation N | --snapshot SNAPSHOT_ID) [--worktree DIR] [--snapshots | --no-snapshots] [--chain CHAIN_ID] [--force] [--expect FILE_OR_JSON] [--expect-generation N] [--head-must-be N] [--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--into DIR] [--image PATH] [--verify-base] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--json]
+atomic snapshots host init --base BASE_ID [--worktree DIR] [--chain CHAIN_ID] [--image PATH] [--force] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--expect FILE_OR_JSON] [--expect-generation N] [--head-must-be N] [--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--encryption-key-file PATH] [--base-encryption-key-file PATH] [--json]
+atomic snapshots host save [--worktree DIR] [--snapshots | --no-snapshots] [--chain CHAIN_ID] [--new-chain] [--force] [--base BASE_ID] [--image PATH] [--base-image PATH] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--turn TURN_ID] [--helper-base-id HELPER_BASE_ID] [--head-must-be N] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--encryption-key-file PATH] [--base-encryption-key-file PATH] [--engine MODE] [--scan-secrets-file PATH] [--json] [--json-events]
+atomic snapshots host restore [--snapshots | --no-snapshots] [--chain CHAIN_ID] [--generation N | --snapshot SNAPSHOT_ID] [--force] [--expect FILE_OR_JSON] [--expect-generation N] [--head-must-be N [--skip-unacknowledged]] [--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--into DIR] [--image PATH] [--verify-base] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--encryption-key-file PATH] [--base-encryption-key-file PATH] [--json]
+atomic snapshots host rollback (--generation N | --snapshot SNAPSHOT_ID) [--worktree DIR] [--snapshots | --no-snapshots] [--chain CHAIN_ID] [--force] [--expect FILE_OR_JSON] [--expect-generation N] [--head-must-be N] [--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--into DIR] [--image PATH] [--verify-base] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--encryption-key-file PATH] [--base-encryption-key-file PATH] [--json]
 ```
 
 The placeholders not named in the steps above mean the following:
@@ -122,7 +122,7 @@ The placeholders not named in the steps above mean the following:
 - `MODE`: how a save finds changed blocks (`--engine`): `auto`, `metadata-only`, or `content`.
 - `N`: a generation number. `HEX`: a SHA-256 in hex. `PATH`, `DIR`, and `URL`: a file, a folder, and a storage URL.
 
-A relative `--expect` file, `--scan-secrets-file`, `--mount-helper-image-dir`, or `--mount-helper-slot-dir` is read from the folder you run the command in, even with `--worktree`, never from the worktree.
+A relative `--expect` file, `--scan-secrets-file`, `--encryption-key-file`, `--base-encryption-key-file`, `--mount-helper-image-dir`, or `--mount-helper-slot-dir` is read from the folder you run the command in, even with `--worktree`, never from the worktree.
 
 ### Keep, publish, and release a built image
 
@@ -167,6 +167,8 @@ It works on Linux only, and only on ext4, XFS, btrfs, or tmpfs, for the output f
 | `--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]` | `init`, `restore`, `rollback` | Refuses with `wrong-base` before any image is made unless the base (for `restore` and `rollback`, the base of the generation restored) is exactly this one. |
 | `--turn TURN_ID`, `--helper-base-id HELPER_BASE_ID` | `save` | Go into the helper's `checkpoint`: your host's ID for the turn, and the base ID the helper knows the worktree's base by. |
 | `--scan-secrets-file PATH` | `save` | Refuses with `secret-in-diff` before any upload when a listed value appears, in UTF-8, UTF-16LE or UTF-16BE, in a changed part of the image. See [Scan a save for secrets](#scan-a-save-for-secrets). |
+| `--encryption-key-file PATH` | `init`, `save`, `restore`, `rollback`, and `publish`, `fetch`, `ensure`, `seed` | Encrypts and decrypts with the 32-byte key in `PATH` (client-side `aes-256-gcm`). See [Pass encryption keys in files](#pass-encryption-keys-in-files). |
+| `--base-encryption-key-file PATH` | the same, with `--base-storage` | Encrypts and decrypts the base store's prepared bases with the base store's own 32-byte key in `PATH`; without it they use the `--encryption-key-file` key. See [Pass encryption keys in files](#pass-encryption-keys-in-files). |
 | `--json-events` | `save` | Prints one `{"type":"event","event":"checkpoint-captured",...}` line once the copy being saved exists, then one `{"type":"result",...}` line, which is always the last. |
 | `--mount-helper-image-dir DIR`, `--mount-helper-slot-dir DIR` | `init`, `save`, `restore`, `rollback` | The helper's folders. See [Mount helper slots](#mount-helper-slots). |
 
@@ -187,6 +189,47 @@ When a listed value appears in a changed part of the image, the save refuses wit
 Deleting the file that holds the value doesn't clear it: the file's bytes stay in the image's free space, where the next save finds them again. Overwrite the value in place, or trim the worktree's free space (for example `fstrim` on its mount), then save again with the same scan.
 
 A save with `--scan-secrets-file` that would also upload a new base refuses with `invalid-setting`, because the scan reads only what changed against the base.
+
+### Pass encryption keys in files
+
+`--encryption-key-file PATH` names a file holding the storage key: the 32-byte client-side encryption key, base64 or hex encoded. With a separate base store (`--base-storage`), `--base-encryption-key-file PATH` names the file holding the base store's own key, which its prepared bases are encrypted with; without it they use the `--encryption-key-file` key. Pass them to every host command that reads or writes that storage. On Linux and macOS each file must be a regular file you own with mode `0600`, not a link; anything else refuses with `invalid-setting` before anything is read or written, naming the flag, and the message never shows a key. Atomic checks the mode and owner, not ACLs: on macOS an ACL can still let others read a `0600` file, so check with `ls -le FILE` and remove any with `chmod -N FILE`.
+
+A host can write the keys to a private folder for one command and delete them afterwards:
+
+1. Set the keys, base64 encoded, in shell variables of your shell (don't export them):
+
+   ```bash
+   STORAGE_KEY_BASE64='...'
+   BASE_KEY_BASE64='...'
+   ```
+
+2. Write each key to a file only you can read:
+
+   ```bash
+   umask 077
+   KEY_DIR="$(mktemp -d)"
+   printf '%s' "$STORAGE_KEY_BASE64" > "$KEY_DIR/storage.key"
+   printf '%s' "$BASE_KEY_BASE64" > "$KEY_DIR/base.key"
+   ls -l "$KEY_DIR"
+   ```
+
+   Confirm that `ls -l` shows `-rw-------` for both files.
+
+3. Run the host command with them:
+
+   ```bash
+   atomic snapshots host restore --chain CHAIN_ID --into HELPER_SLOT_DIR/SLOT.root --base-storage BASE_URL --encryption-key-file "$KEY_DIR/storage.key" --base-encryption-key-file "$KEY_DIR/base.key" --json
+   ```
+
+4. Delete the folder:
+
+   ```bash
+   rm -rf "$KEY_DIR"
+   ```
+
+Replace `'...'` with the keys, `BASE_URL` with the base store's URL, and `CHAIN_ID`, `HELPER_SLOT_DIR` and `SLOT` as in the steps above. On Linux, prefer a folder on a `tmpfs` file system, such as one under `/run/user/$(id -u)`, so the keys never reach a disk.
+
+Pass keys one way only: a command given either flag and `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY` refuses with `invalid-setting`, naming both. `--base-encryption-key-file` without `--base-storage` refuses too, because prepared bases are then in the storage, under its key. Through the SDK, `encryption.keyFile` and `baseEncryption` follow the same rules.
 
 ### Mount helper slots
 

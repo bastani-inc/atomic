@@ -600,6 +600,7 @@ When client-side encryption is requested and Atomic can't apply it, Atomic store
 - The key doesn't decode to exactly 32 bytes, or the key file can't be read.
 - On Linux and macOS, the key file is a symbolic link, isn't a regular file, has a mode other than `0600`, or is owned by another user. The message names the file and the `chmod` or `chown` that fixes it.
 - A key is set while the mode is `"sse"`, so the key would go unused.
+- A key file from the SDK (`encryption.keyFile`) or a host flag (`--encryption-key-file`, `--base-encryption-key-file`) is set together with `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`: pass keys one way only.
 
 A store whose base descriptors or snapshots were written without client-side encryption can't be read with it: Atomic refuses those plaintext objects with no fallback. Use a new storage prefix when you turn client-side encryption on. See [What stays visible with client-side encryption](#what-stays-visible-with-client-side-encryption) for what remains readable in storage and on local disk.
 

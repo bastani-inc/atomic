@@ -38,6 +38,7 @@ import {
 	type SnapshotEncryptionOptions,
 	type SnapshotGetOptions,
 	type SnapshotGetToFileOptions,
+	type SnapshotKeySettingNames,
 	type SnapshotListOptions,
 	type SnapshotListPage,
 	type SnapshotObjectMeta,
@@ -77,8 +78,11 @@ function parseKeyBytes(raw: Uint8Array | string, source: SnapshotConfigSource, f
 		field,
 		summary: "Snapshot client-side encryption key must decode to exactly 32 bytes (256 bits)",
 		hint:
-			"Generate a key with `openssl rand -base64 32` and store it in ATOMIC_SNAPSHOTS_ENCRYPTION_KEY " +
-			`or a mode-0600 file referenced by snapshots.encryption.keyFile. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
+			"Generate a key with `openssl rand -base64 32` and " +
+			(field === SNAPSHOT_ENCRYPTION_KEY_ENV || field === DEFAULT_KEY_NAMES.keyFile
+				? `store it in ${SNAPSHOT_ENCRYPTION_KEY_ENV} or a mode-0600 file referenced by ${DEFAULT_KEY_NAMES.keyFile}`
+				: `pass it as ${field}`) +
+			`. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
 	});
 }
 
@@ -129,25 +133,35 @@ export function assertSnapshotEncryptionOptions(encryption: SnapshotEncryptionOp
 	}
 }
 
-/** Loads a 32-byte client-side encryption key from SDK bytes, env var, or keyFile (never settings.json). */
+/** Atomic's own settings for a store's client-side key, as messages name them. */
+const DEFAULT_KEY_NAMES: SnapshotKeySettingNames = {
+	keyFile: "snapshots.encryption.keyFile",
+	key: "snapshots.encryption.key",
+};
+
+/**
+ * Loads a 32-byte client-side encryption key from SDK bytes, env var, or keyFile (never settings.json). `names` are
+ * the settings the key came from, as a refusal names them.
+ */
 export async function loadSnapshotEncryptionKey(
 	options: SnapshotEncryptionOptions,
 	env: NodeJS.ProcessEnv = process.env,
 	source: SnapshotConfigSource = "settings",
+	names: SnapshotKeySettingNames = DEFAULT_KEY_NAMES,
 ): Promise<Uint8Array> {
 	if (options.key !== undefined) {
-		return parseKeyBytes(options.key, "sdk", "snapshots.encryption.key");
+		return parseKeyBytes(options.key, "sdk", names.key);
 	}
 	const envKey = env[SNAPSHOT_ENCRYPTION_KEY_ENV];
 	if (envKey !== undefined && envKey.trim() !== "") {
 		return parseKeyBytes(envKey, "env", SNAPSHOT_ENCRYPTION_KEY_ENV);
 	}
 	if (options.keyFile !== undefined && options.keyFile.trim() !== "") {
-		const fileBytes = await readKeyFile(options.keyFile, source);
+		const fileBytes = await readKeyFile(options.keyFile, source, names.keyFile);
 		return parseKeyBytes(
 			new Uint8Array(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength),
 			source,
-			"snapshots.encryption.keyFile",
+			names.keyFile,
 		);
 	}
 	throw new SnapshotConfigError({
@@ -172,12 +186,12 @@ function shellWord(path: string): string {
  * there a link to a regular file is followed. A refusal names the file and the command that fixes it. Only the mode
  * and owner are checked: an ACL that grants others access, as macOS allows next to mode 0600, is not read.
  */
-async function readKeyFile(path: string, source: SnapshotConfigSource): Promise<Buffer> {
+async function readKeyFile(path: string, source: SnapshotConfigSource, field: string): Promise<Buffer> {
 	const refuse = (summary: string, hint: string, cause?: unknown): SnapshotConfigError =>
 		new SnapshotConfigError({
 			code: "invalid-setting",
 			source,
-			field: "snapshots.encryption.keyFile",
+			field,
 			summary: `Snapshot encryption key file "${path}" ${summary}`,
 			hint,
 			...(cause !== undefined ? { cause } : {}),
@@ -193,8 +207,8 @@ async function readKeyFile(path: string, source: SnapshotConfigSource): Promise<
 			throw refuse(
 				"is a symbolic link",
 				target !== undefined
-					? `Set snapshots.encryption.keyFile to the file itself: ${target}`
-					: "Set snapshots.encryption.keyFile to the key file itself, not a link to it.",
+					? `Set ${field} to the file itself: ${target}`
+					: `Set ${field} to the key file itself, not a link to it.`,
 				error,
 			);
 		}
@@ -204,7 +218,7 @@ async function readKeyFile(path: string, source: SnapshotConfigSource): Promise<
 		const stat = await handle.stat().catch((error: unknown) => {
 			throw unreadable(error);
 		});
-		if (!stat.isFile()) throw refuse("is not a regular file", "Point snapshots.encryption.keyFile at the key file.");
+		if (!stat.isFile()) throw refuse("is not a regular file", `Point ${field} at the key file.`);
 		if (process.platform !== "win32") {
 			const mode = stat.mode & 0o777;
 			if (mode !== 0o600) {
@@ -265,6 +279,8 @@ export function decryptSnapshotPayload(
 	expectedPlaintextSha256: string | undefined,
 	encryptionKey: Uint8Array,
 	storageUrl: string,
+	/** The setting the store's key came from, as a refusal names it. */
+	keySetting = `${SNAPSHOT_ENCRYPTION_KEY_ENV} / ${DEFAULT_KEY_NAMES.keyFile}`,
 ): Uint8Array {
 	if (envelope.byteLength < HEADER_BYTES) {
 		throw new SnapshotStoreError({
@@ -327,7 +343,7 @@ export function decryptSnapshotPayload(
 			key,
 			operation: "decrypt",
 			summary: `Failed to authenticate or decrypt snapshot object "${key}"`,
-			hint: "Check that ATOMIC_SNAPSHOTS_ENCRYPTION_KEY / snapshots.encryption.keyFile matches the key used to write this storage.",
+			hint: `Check that ${keySetting} matches the key used to write this storage.`,
 			retryable: false,
 			cause: error,
 		});
@@ -345,7 +361,11 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 	private readonly encryptionKey: Uint8Array;
 	private readonly verifiedMemo: SnapshotVerifiedMemo;
 
-	constructor(inner: SnapshotObjectStore, encryptionKey: Uint8Array, cacheDir?: string) {
+	/** The setting this store's key came from, as a refusal names it. */
+	private readonly keySetting: string | undefined;
+
+	constructor(inner: SnapshotObjectStore, encryptionKey: Uint8Array, cacheDir?: string, keySetting?: string) {
+		this.keySetting = keySetting;
 		if (encryptionKey.byteLength !== 32) {
 			throw new Error("EncryptedSnapshotObjectStore requires a 32-byte AES-256 key");
 		}
@@ -618,7 +638,14 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		if (envelope === undefined) return undefined;
 		const expectedPlaintextSha =
 			options?.expectedSha256 === null ? undefined : (options?.expectedSha256 ?? sha256FromDataObjectKey(key));
-		const plaintext = decryptSnapshotPayload(key, envelope, expectedPlaintextSha, this.encryptionKey, this.url);
+		const plaintext = decryptSnapshotPayload(
+			key,
+			envelope,
+			expectedPlaintextSha,
+			this.encryptionKey,
+			this.url,
+			...(this.keySetting === undefined ? [] : [this.keySetting]),
+		);
 		if (options?.range !== undefined) {
 			const { start, endInclusive } = options.range;
 			if (start >= plaintext.byteLength) return new Uint8Array(0);

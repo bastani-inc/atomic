@@ -825,6 +825,11 @@ export interface SnapshotSdkOptions {
 	readonly baseCredential?: SnapshotCredential | SnapshotCredentialProvider;
 	/** Client-side encryption of stored snapshot data, with the key given as bytes, a key file or the environment. */
 	readonly encryption?: SnapshotEncryptionOptions;
+	/**
+	 * Client-side encryption of the base store (`baseStorage`) with a key of its own, as bytes or a key file; without
+	 * it the base store uses `encryption`. Not read from settings files or the environment.
+	 */
+	readonly baseEncryption?: SnapshotEncryptionOptions;
 	readonly azure?: AzureSnapshotStorageOptions;
 	readonly s3?: S3SnapshotStorageOptions;
 	readonly gcs?: GcsSnapshotStorageOptions;
