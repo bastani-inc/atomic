@@ -116,9 +116,9 @@ test.each([
 					.map((message) => message.errorMessage),
 				[],
 			);
-			assert.equal(requests.length, 3);
+			assert.equal(requests.length, 1, "one request reads the three notices (#7111)");
 			for (const content of ["first protected notice", "second protected notice", "third protected notice"]) {
-				assert.ok(requests[2].includes(content));
+				assert.ok(requests[0].includes(content));
 				assert.equal(
 					harness.session.messages.filter(
 						(message) =>
@@ -129,7 +129,7 @@ test.each([
 					1,
 				);
 			}
-			assert.deepEqual(observed, outcome === "rejected" ? [1, 1, 1, 1] : [1, 2, 2, 2]);
+			assert.deepEqual(observed, outcome === "rejected" ? [1, 1] : [1, 2]);
 			assert.equal(
 				harness.session.sessionManager
 					.getEntries()

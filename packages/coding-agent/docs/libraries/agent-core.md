@@ -262,6 +262,8 @@ const agent = new Agent({
   followUpMode: "one-at-a-time",
   // Optional predicate that moves matching queued messages first
   prioritizeQueuedMessage: (message) => message.role === "system",
+  // Optional batch of a queued message: a one-at-a-time queue delivers a batch together
+  queuedMessageBatch: (message) => batches.get(message),
 
   // Session ID for provider prompt caching
   sessionId: "session-123",
@@ -411,6 +413,20 @@ agent.followUp({
 agent.clearSteeringQueue();
 agent.clearFollowUpQueue();
 agent.clearAllQueues();
+```
+
+In one-at-a-time mode, a queue delivers one message per turn. To have several messages you queue together delivered in one turn, give them the same batch with `queuedMessageBatch`. It returns an object for a message, or `undefined` for none, and messages belong to the same batch when it returns the same object for them. A one-at-a-time queue then delivers the message at its head together with the queued messages right after it from the same batch. It applies to both the steering and the follow-up queue. "all" mode already delivers everything queued, and messages without a batch are delivered one at a time. Messages that `prioritizeQueuedMessage` moves first are never delivered together with messages that it doesn't move. The following example queues two notes for one turn:
+
+```typescript
+const batches = new WeakMap<object, object>();
+agent.queuedMessageBatch = (message) => batches.get(message);
+
+const batch = {};
+for (const text of ["Build finished.", "Tests finished."]) {
+  const message = { role: "user" as const, content: text, timestamp: Date.now() };
+  batches.set(message, batch);
+  agent.steer(message);
+}
 ```
 
 ### Add custom message types

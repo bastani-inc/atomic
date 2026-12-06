@@ -427,3 +427,74 @@ function checkTake(
 		}
 	}
 }
+
+describe("queued message batches", () => {
+	it("delivers a batch queued at once in one turn, after the user steer and before later steering", async () => {
+		const priority = new WeakSet<AgentMessage>();
+		const batches = new WeakMap<AgentMessage, object>();
+		const requests: string[][] = [];
+		let toolTurns = 0;
+		const agent = new Agent({
+			initialState: { tools: [workTool(() => {})] },
+			prioritizeQueuedMessage: (message) => priority.has(message),
+			queuedMessageBatch: (message) => batches.get(message),
+			streamFn: scriptedStream(
+				() => (toolTurns++ === 0 ? "tool" : "stop"),
+				(context) => requests.push(deliveredTexts(context)),
+			),
+		});
+		agent.beforeToolCall = async () => {
+			const batch = {};
+			for (const text of ["notice 1", "notice 2", "notice 3"]) {
+				const message = userMessage(text);
+				batches.set(message, batch);
+				agent.steer(message);
+			}
+			agent.steer(userMessage("background"));
+			const steer = userMessage("user steer");
+			priority.add(steer);
+			agent.steer(steer);
+			return undefined;
+		};
+
+		await agent.prompt("start");
+
+		expect(requests.slice(1)).toEqual([
+			["start", "user steer"],
+			["start", "user steer", "notice 1", "notice 2", "notice 3"],
+			["start", "user steer", "notice 1", "notice 2", "notice 3", "background"],
+		]);
+	});
+});
+
+describe("queued message batches and priority", () => {
+	it("never delivers a prioritized message together with others of its batch", async () => {
+		const priority = new WeakSet<AgentMessage>();
+		const requests: string[][] = [];
+		let toolTurns = 0;
+		const batch = {};
+		const agent = new Agent({
+			initialState: { tools: [workTool(() => {})] },
+			prioritizeQueuedMessage: (message) => priority.has(message),
+			queuedMessageBatch: () => batch,
+			streamFn: scriptedStream(
+				() => (toolTurns++ === 0 ? "tool" : "stop"),
+				(context) => requests.push(deliveredTexts(context)),
+			),
+		});
+		agent.beforeToolCall = async () => {
+			agent.steer(userMessage("background"));
+			const steer = userMessage("user steer");
+			priority.add(steer);
+			agent.steer(steer);
+			return undefined;
+		};
+
+		await agent.prompt("start");
+
+		expect(requests.slice(1)).toEqual([
+			["start", "user steer"],
+			["start", "user steer", "background"],
+		]);
+	});
+});
