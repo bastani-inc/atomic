@@ -50,7 +50,8 @@ function alignUp4096(n: number): number {
 /**
  * Runs `fn` over `items` with at most `concurrency` promises in flight, preserving input order. After the first failure,
  * or once `signal` aborts, it starts no new item and rejects with that failure only when the items in flight have
- * settled, so a caller's cleanup (removing a temporary folder, closing a store) never races an item still running.
+ * settled, so a caller's cleanup (removing a temporary folder, closing a store) never races an item still running. It
+ * resolves only when no item failed and `signal` hasn't aborted.
  */
 export async function runBounded<T, R>(
 	items: readonly T[],
@@ -78,6 +79,8 @@ export async function runBounded<T, R>(
 
 	await Promise.all(Array.from({ length: limit }, () => worker()));
 	if (failure !== undefined) throw failure.error;
+	// An abort no item saw (before an empty batch, or while the last item finished) still stops the caller.
+	signal?.throwIfAborted();
 	return results;
 }
 

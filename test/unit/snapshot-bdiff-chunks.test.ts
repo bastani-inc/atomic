@@ -991,4 +991,27 @@ describe("bounded parallel map", () => {
 		);
 		assert.deepEqual(started, [0, 1]);
 	});
+
+	test("rejects when the signal aborted before an empty batch or while its last item finished", async () => {
+		const aborted = new AbortController();
+		aborted.abort(new Error("stopped before"));
+		await assert.rejects(
+			runBounded([], 4, async () => 1, aborted.signal),
+			/stopped before/u,
+		);
+
+		const controller = new AbortController();
+		await assert.rejects(
+			runBounded(
+				[0, 1],
+				2,
+				async (item) => {
+					if (item === 1) controller.abort(new Error("stopped during the last item"));
+					return item;
+				},
+				controller.signal,
+			),
+			/stopped during the last item/u,
+		);
+	});
 });
