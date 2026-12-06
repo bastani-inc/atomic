@@ -28,6 +28,16 @@ const ZSTD_SEGMENT_BYTES = 8 * 1024 * 1024;
 const HASH_READ_BYTES = 1024 * 1024;
 /** Output buffer size for each frame; one segment usually compresses into a few of these. */
 const ZSTD_OUTPUT_CHUNK_BYTES = 1024 * 1024;
+/** Compressed bytes read per call while decompressing. */
+export const ZSTD_DECOMPRESS_READ_BYTES = 1024 * 1024;
+/** Decompressed bytes handed on per piece, so the size limit is checked at least this often. */
+export const ZSTD_DECOMPRESS_OUTPUT_BYTES = 256 * 1024;
+/**
+ * Largest zstd window a decompression accepts: 8 MiB (`2 ** 23`). Atomic writes every frame at level 1, whose window
+ * is 512 KiB, so its own frames always fit; a frame that asks for more is refused instead of making the decoder
+ * allocate up to 128 MiB.
+ */
+export const ZSTD_DECOMPRESS_WINDOW_LOG_MAX = 23;
 
 const zstdCompressAsync = promisify(zstdCompress);
 const readFd = promisify(read);
@@ -244,7 +254,8 @@ export async function compressFileZstd(
  * `compressFileZstd` writes) to `destPath` (kept on the caller's chosen
  * filesystem so `blockdiffApply` can reflink), enforcing `maxOutputBytes` against decompression
  * bombs and verifying `expectedRawSha256` before atomic rename. An aborted `signal` rejects with its
- * reason and leaves no output or temporary file.
+ * reason and leaves no output or temporary file. Memory stays bounded whatever the input: a 1 MiB read, the
+ * decoder's window (frames asking for more than 8 MiB are refused) and 256 KiB pieces of output.
  */
 export async function decompressFileZstd(
 	srcPath: string,
@@ -267,8 +278,11 @@ export async function decompressFileZstd(
 		ownsTemp = true;
 		const sink = output;
 		await pipeline(
-			createReadStream(srcPath, { highWaterMark: 4096 }),
-			createZstdDecompress({ chunkSize: 16 * 1024 }),
+			createReadStream(srcPath, { highWaterMark: ZSTD_DECOMPRESS_READ_BYTES }),
+			createZstdDecompress({
+				chunkSize: ZSTD_DECOMPRESS_OUTPUT_BYTES,
+				params: { [zlibConstants.ZSTD_d_windowLogMax]: ZSTD_DECOMPRESS_WINDOW_LOG_MAX },
+			}),
 			async (chunks: AsyncIterable<Buffer>) => {
 				for await (const chunk of chunks) {
 					size += chunk.byteLength;

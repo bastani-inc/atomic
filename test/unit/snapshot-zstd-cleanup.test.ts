@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { zstdCompressSync } from "node:zlib";
+import { constants as zlibConstants, zstdCompressSync } from "node:zlib";
 import { afterEach, describe, test, vi } from "vitest";
 import {
 	compressFileZstd,
@@ -191,5 +192,37 @@ describe.skipIf(process.platform !== "linux")("zstd files and open descriptors",
 		}
 
 		assert.ok(openDescriptors() - before < 5, `descriptors grew from ${before} to ${openDescriptors()}`);
+	});
+});
+
+describe("zstd decompression memory", () => {
+	/** 18 MiB whose second half repeats the first, so only a window over 8 MiB can find the repeat. */
+	function repeatingFarApart(): Buffer {
+		const half = Buffer.alloc(9 * 1024 * 1024);
+		for (let i = 0; i < half.length; i += 4) half.writeUInt32LE(Math.imul(i, 2654435761) >>> 0, i);
+		return Buffer.concat([half, half]);
+	}
+
+	test("refuses a frame that asks for a window over 8 MiB, and decodes the same bytes framed with a smaller window", async () => {
+		const dir = makeTempDir();
+		const raw = repeatingFarApart();
+		const level = { [zlibConstants.ZSTD_c_compressionLevel]: 1 };
+		writeFileSync(
+			join(dir, "wide.zst"),
+			zstdCompressSync(raw, { params: { ...level, [zlibConstants.ZSTD_c_windowLog]: 25 } }),
+		);
+		writeFileSync(join(dir, "narrow.zst"), zstdCompressSync(raw, { params: level }));
+
+		await assert.rejects(
+			decompressFileZstd(join(dir, "wide.zst"), join(dir, "wide.bin"), { maxOutputBytes: raw.length }),
+			/too much memory|window/iu,
+		);
+		assert.deepEqual(readdirSync(dir).sort(), ["narrow.zst", "wide.zst"]);
+
+		const narrow = await decompressFileZstd(join(dir, "narrow.zst"), join(dir, "narrow.bin"), {
+			maxOutputBytes: raw.length,
+		});
+		assert.equal(narrow.size, raw.length);
+		assert.equal(narrow.sha256, createHash("sha256").update(raw).digest("hex"));
 	});
 });
