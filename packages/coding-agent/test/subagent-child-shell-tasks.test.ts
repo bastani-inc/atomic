@@ -431,6 +431,43 @@ for (const name of runnableShells) {
 	});
 }
 
+test("a subagent does not get its shell's notice again when the engine stopped before the parent acknowledged it (#7111)", async () => {
+	const root = tempRoot();
+	const sessionDir = join(root, "sessions");
+	const manager = await SessionManager.create(root, sessionDir);
+	const parent = await newSession(root, { sessionManager: manager });
+	await parent.sendCustomMessage({ customType: "note", content: "saved", display: true }, { triggerTurn: false });
+	const { child, endExecution } = await childOf(parent, root);
+	const shell = await startBackground(child, nativeShell);
+	// The engine stops after the subagent saved the notice and before the parent saved its acknowledgement.
+	const acknowledging = Promise.withResolvers<void>();
+	const appendEntries = manager.appendCustomEntries.bind(manager);
+	vi.spyOn(manager, "appendCustomEntries").mockImplementation(async (entries) => {
+		if (!entries.some(({ customType }) => customType === "task-completion-ack")) return appendEntries(entries);
+		acknowledging.resolve();
+		return new Promise<string[]>(() => {});
+	});
+	await release(parent, shell);
+	await acknowledging.promise;
+	assert.equal(completionNotices(child, shell), 1);
+	endExecution();
+	await child.closeSessionTasks();
+	child.dispose();
+	await parent.closeSessionTasks();
+	parent.dispose();
+	const file = manager.getSessionFile();
+	assert.ok(file);
+
+	const reopened = await newSession(root, { sessionManager: await SessionManager.open(file, sessionDir) });
+	await reopened.startPendingRecovery("resume");
+	const { child: resumed } = await childOf(reopened, root, child.sessionManager);
+	await vi.waitFor(() => assert.ok(acknowledgedBy(reopened, shell)), { timeout: 10000 });
+	assert.equal(completionNotices(resumed, shell), 1, "the subagent holds the notice once");
+	assert.equal(completionNotices(reopened, shell), 0);
+	await reopened.closeSessionTasks();
+	reopened.dispose();
+});
+
 test("a subagent can only wait on or kill the shells it launched", async () => {
 	const root = tempRoot();
 	const parent = await newSession(root);
