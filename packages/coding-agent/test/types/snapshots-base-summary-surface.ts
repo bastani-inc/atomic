@@ -23,3 +23,7 @@ type InitializedBase = Awaited<ReturnType<typeof atomic.initSnapshotWorktree>>["
 export const initializedSummary = (base: InitializedBase): SnapshotBaseSummary => base;
 // @ts-expect-error where the base's compact object is stored stays internal after init too
 export type InitCompactKey = InitializedBase["compactKey"];
+
+export const baseCommit = (base: SnapshotBaseSummary): string | undefined => base.commit;
+// @ts-expect-error "head" names a chain's latest generation elsewhere in this API; the summary says `commit`
+export type BaseHead = SnapshotBaseSummary["head"];

@@ -1058,7 +1058,6 @@ export interface SnapshotBaseProgress {
 	readonly baseId?: string;
 }
 
-/** What `prepareSnapshotBase` prepared. */
 /**
  * A prepared base, as `prepareSnapshotBase` and `initSnapshotWorktree` report it: what identifies the base and its image. Pass `baseId` to
  * `initSnapshotWorktree`, and `baseId` with `rawSha256` as `expectBase` to check a host gets exactly this base.
@@ -1075,7 +1074,7 @@ export interface SnapshotBaseSummary {
 	/** The `repoUrl` the base was prepared with, when one was given (with `sourceImagePath`, nothing is cloned from it). */
 	readonly repoUrl?: string;
 	/** The commit the base records, when it records one. */
-	readonly head?: string;
+	readonly commit?: string;
 	/** When the base was prepared, as an ISO 8601 timestamp. */
 	readonly createdAt: string;
 }
@@ -1090,11 +1089,12 @@ export function snapshotBaseSummary(base: BlockdiffImageBaseRef): SnapshotBaseSu
 		imageBytes: base.imageBytes,
 		rawSha256: base.rawSha256,
 		...(base.repoUrl !== undefined ? { repoUrl: base.repoUrl } : {}),
-		...(base.head !== undefined ? { head: base.head } : {}),
+		...(base.head !== undefined ? { commit: base.head } : {}),
 		createdAt: base.createdAt,
 	};
 }
 
+/** What `prepareSnapshotBase` prepared. */
 export interface PrepareSnapshotBaseResult {
 	readonly base: SnapshotBaseSummary;
 	/** The base image in this machine's base cache. */

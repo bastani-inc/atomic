@@ -626,7 +626,7 @@ describe("snapshots base create --repo", () => {
 		});
 
 		assert.deepEqual(seenAtSetup, [".fseventsd", ".git", "README.md", "feature.txt", "src"]);
-		assert.equal(prepared.base.head, git(source.bare, source.env, ["rev-parse", "feature"]));
+		assert.equal(prepared.base.commit, git(source.bare, source.env, ["rev-parse", "feature"]));
 	});
 });
 
