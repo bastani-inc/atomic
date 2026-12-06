@@ -1,4 +1,5 @@
 import { waitsOnDetachedResults } from "./agent-session-detached-tools.ts";
+import { d3Probe } from "./d3-probe.ts";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
 import { noteMessageSaved } from "./agent-session-persistence-failures.ts";
 import type { DrainedAgentQueues } from "./agent-session-types.js";
@@ -739,6 +740,7 @@ function removeReference<T>(items: T[], message: T): void {
 }
 
 function removeQueuedProtectedReference(session: AgentSession, message: CustomMessage): void {
+	d3Probe("protected.remove", [message], { stack: new Error().stack?.split("\n").slice(2, 7).join(" | ") });
 	const hold = session._activeInterruptQueueHold;
 	if (hold !== undefined) {
 		removeReference(hold.steering, message);

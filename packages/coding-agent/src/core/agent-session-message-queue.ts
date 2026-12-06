@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { d3Probe } from "./d3-probe.ts";
 import type { AgentMessage } from "@bastani/atomic-agent-core";
 import type { ImageContent, TextContent } from "@bastani/atomic-ai/compat";
 import { commitAdmittedCustomMessage, commitAdmittedCustomMessages } from "./agent-session-custom-message-commit.ts";
@@ -822,13 +823,16 @@ export function _drainQueuedAgentMessages(this: AgentSession): DrainedAgentQueue
 	// Interrupt and pause holds prevent an aborting run from consuming queued raw
 	// messages while preserving every entry for the existing resume boundary.
 	const agentWithQueues = this.agent as unknown as AgentQueueAccess;
-	return {
+	const drained = {
 		steering: drainAgentMessageQueue(agentWithQueues.steeringQueue),
 		followUp: drainAgentMessageQueue(agentWithQueues.followUpQueue),
 	};
+	d3Probe("session.drain", [...drained.steering, ...drained.followUp], { stack: new Error().stack?.split("\n").slice(2, 7).join(" | ") });
+	return drained;
 }
 
 export function _restoreQueuedAgentMessages(this: AgentSession, queues: DrainedAgentQueues): void {
+	d3Probe("session.restore", [...queues.steering, ...queues.followUp]);
 	for (const message of queues.steering) {
 		this.agent.steer(message);
 	}
