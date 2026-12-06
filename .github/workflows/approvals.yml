@@ -1,9 +1,9 @@
 name: Approvals
 
-# The `approvals (exact head)` check: a pull request may merge only with an approval of its exact head commit, plus a
-# clean security verdict on that commit when it is in security review scope. The merge queue requires it on every
-# queue entry; pull request runs report it, and re-run when a review is posted or dismissed, so the check is current
-# when someone queues the pull request. See docs/ci.md ("Merge queue").
+# The `approvals (exact head)` report: whether a pull request has an approval of its exact head commit, plus a clean
+# security verdict on that commit when it is in security review scope. It is not a required check (this file runs from
+# the commit it judges); maintainers check it before queueing. It runs for queue entries and pull requests, and again
+# when a review is posted or dismissed. See docs/ci.md ("Merge queue").
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]

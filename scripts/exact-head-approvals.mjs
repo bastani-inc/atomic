@@ -1,7 +1,7 @@
-// The `approvals (exact head)` check: a pull request may merge only with an approval of its exact head commit, and,
-// when it is in security review scope, a clean security verdict on that same commit. It runs for pull requests (as a
-// report the merge queue reads before queueing) and for merge queue entries (where it decides). It reads reviews with
-// the workflow's own read-only token. See docs/ci.md ("Merge queue").
+// The `approvals (exact head)` report: whether a pull request has an approval of its exact head commit, and, when it is
+// in security review scope, a clean security verdict on that same commit. It runs for pull requests and merge queue
+// entries and reads reviews with the workflow's own read-only token. It is not a required check; maintainers check it
+// before queueing. See docs/ci.md ("Merge queue").
 //
 // A verdict is a review whose first line starts with `**APPROVE**` or `**Changes requested**` (code review) or with
 // `Security review:` followed by `**Clean**` or `**Changes requested**` (security review). It counts only when it was
