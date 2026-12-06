@@ -447,6 +447,11 @@ export function handleBrokerSend(
 	canPeekGroup?: (sender: BrokerConnectedSession, group: string) => boolean,
 	routeReleasedAskerReply?: ReleasedAskerReplyRouter,
 	returnPaths?: ReturnPathAuthority,
+	/**
+	 * Ends the sender's connection after a send whose delivery record could not be saved, so nothing it sent after that
+	 * send is handled ahead of it: its client sends those again, in order, on a new connection.
+	 */
+	endConnection?: (socket: net.Socket) => void,
 ): void {
   const message = clientMessage.message;
   const messageId = wireMessageId(message);
@@ -784,6 +789,7 @@ export function handleBrokerSend(
           canPeekGroup,
           routeReleasedAskerReply,
           returnPaths,
+          endConnection,
         ),
     });
     return;
@@ -870,6 +876,7 @@ export function handleBrokerSend(
 					canPeekGroup,
 					routeReleasedAskerReply,
 					returnPaths,
+					endConnection,
 				);
 			},
 		});
@@ -953,6 +960,7 @@ export function handleBrokerSend(
 				canPeekGroup,
 				routeReleasedAskerReply,
 				returnPaths,
+				endConnection,
 			);
 		};
 		// #5252: the ask this replies to is written, but its write is not confirmed yet: its route opens then.
@@ -1022,6 +1030,7 @@ export function handleBrokerSend(
             canPeekGroup,
             routeReleasedAskerReply,
             returnPaths,
+            endConnection,
           );
         }) === true
       ) {
@@ -1331,10 +1340,12 @@ export function handleBrokerSend(
 	if (message.replyTo !== undefined) pendingQuestions.markReplied(fromSession.info.id, target.info.id, message.replyTo);
 	// A new reservation whose record never became durable was rolled back: nothing went out, and the message can be sent
 	// again. A reserved one sent again (to a recipient that confirms saves) may have reached it before. A reply that was
-	// not forwarded did not answer its ask.
+	// not forwarded did not answer its ask. Either way nothing went out now, so the sender's connection ends: a send it
+	// made after this one is not delivered ahead of it.
 	afterDurable(forward, () => {
 		if (message.replyTo !== undefined) pendingQuestions.unmarkReplied(fromSession.info.id, target.info.id, message.replyTo);
 		(reservation === "recorded" ? notRecorded : notConfirmed)();
+		endConnection?.(socket);
 	});
     return;
   }
@@ -1392,6 +1403,7 @@ export function handleBrokerSend(
 					canPeekGroup,
 					routeReleasedAskerReply,
 					returnPaths,
+					endConnection,
 				);
 			},
 		)

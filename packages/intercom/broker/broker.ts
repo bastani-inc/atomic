@@ -2023,7 +2023,19 @@ class IntercomBroker {
       (sender, group) => this.canInspectSelectedGroup(sender, group),
       this.routeReleasedAskerReply,
       this.returnPathAuthority,
+      (ended) => this.endConnectionAfterUnsavedSend(ended),
     );
+  }
+
+  /**
+   * A send's delivery record could not be saved, so it was not sent. End its sender's connection, retiring the sessions on
+   * it first (a peer need not close in response), so that what it sent after that send is not handled ahead of it: its
+   * client sends those again, in order, on a new connection.
+   */
+  private endConnectionAfterUnsavedSend(socket: net.Socket): void {
+    for (const [id, session] of [...this.sessions]) if (session.socket === socket) this.disconnectSession(id);
+    socket.end();
+    this.scheduleShutdownCheck();
   }
 
   private readonly routeReleasedAskerReply: ReleasedAskerReplyRouter = ({

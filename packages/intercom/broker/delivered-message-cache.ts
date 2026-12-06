@@ -13,6 +13,7 @@ import {
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DELIVERED_MESSAGE_TTL_MS } from "../retry-policy.js";
+import { takeCommitFault } from "./crash-points.js";
 
 export const DELIVERED_MESSAGE_MAX_ENTRIES = 10_000;
 /** Upper bound for persisted authority bytes (signatures are fixed-size HMAC digests). */
@@ -442,7 +443,7 @@ export class DeliveredMessageCache {
 	 * The writes made since the last commit: they share one transaction, committed (one sync) once the current turn's
 	 * other work is done. `durable` resolves when it commits; nothing a write decides goes out before then.
 	 */
-	private batch?: { readonly committed: Promise<void>; resolve(): void; reject(error: unknown): void };
+	private batch?: { readonly committed: Promise<void>; resolve(): void; reject(error: unknown): void; failing?: true };
 
 	constructor(
 		private readonly ttlMs = DELIVERED_MESSAGE_TTL_MS,
@@ -703,6 +704,7 @@ export class DeliveredMessageCache {
 		if (batch === undefined || this.database === undefined) return;
 		this.batch = undefined;
 		try {
+			if (batch.failing === true) throw new Error("disk I/O error");
 			this.database.exec("COMMIT");
 		} catch (error) {
 			try {
@@ -781,6 +783,7 @@ export class DeliveredMessageCache {
 		const database = this.database;
 		if (database === undefined) return "invalid";
 		this.joinBatch(database);
+		if (this.batch !== undefined && takeCommitFault(messageId)) this.batch.failing = true;
 		database.exec("SAVEPOINT record");
 		try {
 			this.pruneDurable(delivered.deliveredAt);
