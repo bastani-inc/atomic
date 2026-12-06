@@ -822,45 +822,12 @@ export async function downloadRangesToFileAtomic(options: {
 	signal?.addEventListener("abort", onCallerAbort, { once: true });
 	if (signal?.aborted) onCallerAbort();
 
-	// The digest is computed while the download runs: each range is read back (from the page cache) as soon as every
-	// range before it has landed, so no second pass over the whole file follows the download.
-	const landed = ranges.map(() => {
-		let resolve!: () => void;
-		const promise = new Promise<void>((done) => {
-			resolve = done;
-		});
-		return { promise, resolve };
-	});
-	const stopped = new Promise<never>((_resolve, reject) => {
-		abort.signal.addEventListener("abort", () => reject(abort.signal.reason), { once: true });
-	});
-	stopped.catch(() => {});
-
 	try {
 		await handle.truncate(totalSize);
 		let nextIndex = 0;
 		let firstError: unknown;
 		let hasError = false;
 		let writtenBytes = 0;
-
-		const hashInOrder = async (): Promise<string> => {
-			const hash = createHash("sha256");
-			const buf = Buffer.allocUnsafe(STREAM_BUFFER_BYTES);
-			for (const [idx, range] of ranges.entries()) {
-				await Promise.race([landed[idx]!.promise, stopped]);
-				let position = range.start;
-				while (position <= range.endInclusive) {
-					const want = Math.min(buf.byteLength, range.endInclusive + 1 - position);
-					const { bytesRead } = await handle.read(buf, 0, want, position);
-					if (bytesRead === 0) break;
-					hash.update(buf.subarray(0, bytesRead));
-					position += bytesRead;
-				}
-			}
-			return hash.digest("hex");
-		};
-		const digest = expectedSha256 !== undefined ? hashInOrder() : undefined;
-		digest?.catch(() => {});
 
 		const worker = async (): Promise<void> => {
 			while (!hasError) {
@@ -891,7 +858,6 @@ export async function downloadRangesToFileAtomic(options: {
 						offset += res.bytesWritten;
 					}
 					writtenBytes += bytes.byteLength;
-					landed[idx]!.resolve();
 				} catch (error) {
 					if (!hasError) {
 						hasError = true;
@@ -918,27 +884,33 @@ export async function downloadRangesToFileAtomic(options: {
 			});
 		}
 
-		// End-to-end SHA-256 verification of the assembled file before atomic rename into destPath.
-		if (digest !== undefined) {
-			const actual = await digest;
-			if (actual !== expectedSha256) {
-				throw new SnapshotStoreError({
-					code: "corrupt",
-					storageUrl,
-					key,
-					summary: `Checksum mismatch for snapshot object "${key}": expected SHA-256 ${expectedSha256}, got ${actual}`,
-					hint: "The object failed SHA-256 verification and was rejected before use.",
-					retryable: false,
-				});
-			}
-		}
-
 		const shouldSync = options.sync !== false;
 		if (shouldSync) {
 			await handle.sync();
 		}
 		await handle.close();
 		closed = true;
+
+		// End-to-end SHA-256 verification of the assembled file before atomic rename into destPath!
+		if (expectedSha256 !== undefined) {
+			const verified = await verifyFileIntegrity(tmpPath, {
+				expectedSha256,
+				storageUrl,
+				key,
+				signal,
+			});
+			if (verified.bytes !== totalSize) {
+				throw new SnapshotStoreError({
+					code: "corrupt",
+					storageUrl,
+					key,
+					operation: "getToFile",
+					summary: `Assembled file size mismatch for "${key}": expected ${totalSize} bytes, got ${verified.bytes}`,
+					hint: "The downloaded file was discarded.",
+					retryable: false,
+				});
+			}
+		}
 
 		throwIfCallerAborted();
 		await rename(tmpPath, destPath);
