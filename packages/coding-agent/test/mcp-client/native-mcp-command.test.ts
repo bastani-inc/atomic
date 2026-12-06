@@ -73,6 +73,31 @@ describe("pi mcp", () => {
 		]);
 	});
 
+	it("exits 2 for an unknown command, and lists examples and exit codes in --help", async () => {
+		const unknown = await run(["frobnicate"], servers);
+		expect(unknown.exitCode).toBe(2);
+		expect(unknown.output).toContain('Unknown mcp command "frobnicate".');
+
+		const help = await run(["--help"], undefined);
+		expect(help.exitCode).toBe(0);
+		expect(help.output).toContain("Examples:");
+		expect(help.output).toContain("  atomic mcp login docs");
+		expect(help.output).toContain("  2  The command, an option, or an argument was invalid or missing.");
+	});
+
+	it("checks --timeout before looking up the server, and exits 2 for --local that doesn't match the server", async () => {
+		for (const name of ["missing", "fixture"]) {
+			const result = await run(["login", name, "--timeout", "nope"], servers);
+			expect(result.exitCode, name).toBe(2);
+			expect(result.output, name).toBe("--timeout must be a positive number of seconds.");
+		}
+		const zero = await run(["login", "fixture", "--timeout", "0"], servers);
+		expect(zero).toMatchObject({ exitCode: 2, output: "--timeout must be a positive number of seconds." });
+		const globalWithLocal = await run(["remove", "fixture", "--local"], servers);
+		expect(globalWithLocal.exitCode).toBe(2);
+		expect(globalWithLocal.output).toContain("omit --local");
+	});
+
 	it("rejects unknown servers and servers without OAuth for login and logout", async () => {
 		expect(await run(["login", "nope"], servers)).toMatchObject({
 			exitCode: 1,
@@ -82,7 +107,7 @@ describe("pi mcp", () => {
 			exitCode: 1,
 			output: 'MCP server "fixture" does not use OAuth. Only HTTP servers without an Authorization header do.',
 		});
-		expect((await run(["frobnicate"], servers)).exitCode).toBe(1);
+		expect((await run(["frobnicate"], servers)).exitCode).toBe(2);
 	});
 
 	it("suggests a configured server for a mistyped name", async () => {
@@ -230,8 +255,20 @@ describe("pi mcp", () => {
 		}
 	});
 
-	it("reports options as typed", async () => {
+	it("reports options as typed, and exits 2 for an unknown option", async () => {
 		expect((await run(["list", "-l"], servers)).output).toContain("Unknown option -l.");
+		for (const [option, args] of [
+			["--bogus", ["login", "fixture", "--bogus"]],
+			["--bogus", ["logout", "fixture", "--bogus"]],
+			["--bogus", ["remove", "fixture", "--bogus"]],
+			["--constructor", ["remove", "fixture", "--constructor", "value"]],
+			["--toString", ["list", "--toString", "value"]],
+		] as const) {
+			const result = await run([...args], servers);
+			expect(result.exitCode, args.join(" ")).toBe(2);
+			expect(result.output, args.join(" ")).toContain(`Unknown option ${option}.`);
+			expect(readConfig(join(result.agentDir, "mcp.json")), args.join(" ")).toEqual({ mcpServers: servers });
+		}
 	});
 
 	it("restricts login and logout to project servers with --local", async () => {
@@ -243,7 +280,7 @@ describe("pi mcp", () => {
 			output: 'MCP server "local" does not use OAuth. Only HTTP servers without an Authorization header do.',
 		});
 		expect(await run(["login", "-l", "fixture"], undefined, agentDir)).toMatchObject({
-			exitCode: 1,
+			exitCode: 2,
 			output: `MCP server "fixture" is defined in ${join(agentDir, "mcp.json")}, not in the project; omit --local.`,
 		});
 	});
@@ -335,7 +372,7 @@ describe("pi mcp", () => {
 		];
 		for (const args of cases) {
 			const result = await run(args, undefined);
-			expect(result.exitCode, args.join(" ")).toBe(1);
+			expect(result.exitCode, args.join(" ")).toBe(2);
 			expect(existsSync(join(result.agentDir, "mcp.json"))).toBe(false);
 		}
 	});
@@ -347,7 +384,7 @@ describe("pi mcp", () => {
 		expect(readConfig(projectConfig)).toEqual({ mcpServers: { local: { command: "node", args: ["server.js"] } } });
 
 		const wrongScope = await run(["remove", "local"], undefined, added.agentDir);
-		expect(wrongScope.exitCode).toBe(1);
+		expect(wrongScope.exitCode).toBe(2);
 		expect(wrongScope.output).toContain(`It is defined in ${projectConfig}; use --local.`);
 
 		const removed = await run(["remove", "local", "--local"], undefined, added.agentDir);
