@@ -437,6 +437,15 @@ function endCommandClaim(claim: SlotClaim): void {
 	if (slotted) grantCommandSlots(environment.commandSlots.release(claim.session));
 }
 
+/**
+ * Hands out the slots the limits in force leave free. A launch and a command's end do so already; this covers the
+ * limits rising while nothing launches or ends: an open owner whose settings set the smallest limit closed, or a
+ * session's settings changed.
+ */
+export function dispatchCommandSlots(): void {
+	grantCommandSlots(environment.commandSlots.dispatch());
+}
+
 /** How often a started command is looked at for its process group, which a permit binds. */
 const PROCESS_GROUP_POLL_MS = 10;
 
@@ -452,7 +461,7 @@ function reconcileCommandSlots(
 	records: Iterable<C.TaskRecord>,
 	gone: (taskId: C.TaskId) => boolean,
 ): void {
-	if (closed) environment.openOwners.delete(state);
+	if (closed && environment.openOwners.delete(state)) dispatchCommandSlots();
 	if (state.slotClaims.size === 0) return;
 	for (const record of records) {
 		if (record.kind !== "command") continue;
@@ -1811,23 +1820,26 @@ export class TaskSupervisor {
 		const { state } = claim;
 		const taskState = this.#task(task);
 		let held: HeldPermit | undefined;
+		let started = false;
 		try {
 			held = await this.#acquireProcessPermit(state, claim.admission, claim.signal);
-		} catch {
-			await this.cancelTask(task, state.closing.signal.aborted ? "owner-close" : "user").catch(() => undefined);
-			endCommandClaim(claim);
-			return;
+			if (claim.phase !== "slotted" || !this.#native.releaseCommandTask(taskState.native).ok) return;
+			started = true;
+			if (!held) return;
+			// From here the owner releases the permit at the command's cleanup.
+			const permit = held;
+			held = undefined;
+			state.permits.set(taskState.ref.taskId, permit);
+			this.#notifyAdmissionWatchers(state);
+			if (permit.release.bindProcess) await this.#bindStartedProcess(claim, task, permit.release.bindProcess);
+		} finally {
+			if (!started) {
+				// It never ran: its permit goes back, and it settles cancelled, so its waiters and notice say so.
+				await held?.release().catch(() => undefined);
+				await this.cancelTask(task, state.closing.signal.aborted ? "owner-close" : "user").catch(() => undefined);
+				endCommandClaim(claim);
+			}
 		}
-		const released = claim.phase === "slotted" ? this.#native.releaseCommandTask(taskState.native) : undefined;
-		if (!released?.ok) {
-			await held?.release().catch(() => undefined);
-			endCommandClaim(claim);
-			return;
-		}
-		if (!held) return;
-		state.permits.set(taskState.ref.taskId, held);
-		this.#notifyAdmissionWatchers(state);
-		if (held.release.bindProcess) await this.#bindStartedProcess(claim, task, held.release.bindProcess);
 	}
 	/**
 	 * Binds a released command's process group to its permit once its process exists, which can be a moment after its
@@ -1855,6 +1867,7 @@ export class TaskSupervisor {
 	}
 	/** Where a command that waits for a shell-command slot stands; `undefined` once it has one or has ended. */
 	commandSlotPlace(task: TaskLease): (QueuedPlace & { readonly sessionRunning: number }) | undefined {
+		dispatchCommandSlots();
 		const state = this.#task(task);
 		const claim = state.owner.slotClaims.get(state.operation);
 		const place = claim && environment.commandSlots.place(claim);
@@ -1862,6 +1875,7 @@ export class TaskSupervisor {
 	}
 	/** The shell-command slot limits in force now, and how many slots are held and waited for. */
 	commandSlotUsage(): { readonly limits: CommandSlotLimits; readonly running: number; readonly waiting: number } {
+		dispatchCommandSlots();
 		return {
 			limits: commandSlotLimits(),
 			running: environment.commandSlots.running,

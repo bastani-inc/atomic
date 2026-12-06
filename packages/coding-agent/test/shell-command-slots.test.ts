@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "vitest";
@@ -7,7 +8,7 @@ import type { ResourceAdmission, ResourcePermit, ResourceProcessIdentity } from 
 import { AgentTaskHost } from "../src/core/tasks/agent-adapter.js";
 import type { CommandSlotSettings } from "../src/core/tasks/command-slots.js";
 import type { OperationId, TaskId } from "../src/core/tasks/contracts.js";
-import type { TaskLease } from "../src/core/tasks/supervisor.js";
+import { dispatchCommandSlots, type TaskLease } from "../src/core/tasks/supervisor.js";
 import { createBashToolDefinition } from "../src/core/tools/bash.js";
 
 const posix = process.platform !== "win32";
@@ -214,6 +215,86 @@ test.runIf(posix)(
 			await run.stop(queued);
 			assert.ok(await until(() => permits.held === 0));
 		} finally {
+			await run.close();
+		}
+	},
+);
+
+test.runIf(posix)(
+	"raising the limit starts queued commands without waiting for another launch or end (#7111)",
+	async () => {
+		const slots: { maxShellCommands: number; maxShellCommandsPerSession: number } = {
+			maxShellCommands: 1,
+			maxShellCommandsPerSession: 5,
+		};
+		const run = harness(slots);
+		try {
+			await run.launch("server");
+			const queued = await run.launch("queued");
+			assert.ok(run.supervisor.commandSlotPlace(queued));
+			slots.maxShellCommands = 2;
+			dispatchCommandSlots();
+			assert.ok(await until(() => run.ran("queued")), "a raised limit starts what waits");
+		} finally {
+			await run.close();
+		}
+	},
+);
+
+test.runIf(posix)(
+	"when the owner whose settings set the smallest limit closes, the larger limit applies at once (#7111)",
+	async () => {
+		const strict = harness({ maxShellCommands: 1 });
+		const roomy = harness({ maxShellCommands: 3, maxShellCommandsPerSession: 3 });
+		try {
+			await roomy.launch("server");
+			const queued = await roomy.launch("queued");
+			assert.equal(roomy.supervisor.commandSlotPlace(queued)?.limits.total, 1);
+			await strict.close();
+			assert.ok(await until(() => roomy.ran("queued")), "the closed owner's smaller limit no longer applies");
+		} finally {
+			await roomy.close();
+		}
+	},
+);
+
+test.runIf(posix)(
+	"a queued command that can't start gives back its permit and its slot, and settles cancelled without running (#7111)",
+	async () => {
+		const natives = createRequire(import.meta.url)("@bastani/atomic-natives") as {
+			TaskSupervisor: { prototype: { releaseCommandTask: (...args: unknown[]) => unknown } };
+		};
+		const release = natives.TaskSupervisor.prototype.releaseCommandTask;
+		let held = 0;
+		const admission: ResourceAdmission = {
+			async acquire() {
+				held++;
+				return async () => {
+					held--;
+				};
+			},
+		};
+		const run = harness({ maxShellCommands: 1 }, admission);
+		try {
+			const first = await run.launch("first");
+			const queued = await run.launch("queued");
+			natives.TaskSupervisor.prototype.releaseCommandTask = () => {
+				throw new Error("native release failed");
+			};
+			await run.stop(first);
+			assert.ok(
+				await until(() => run.supervisor.commandSlotPlace(queued) === undefined && held === 0),
+				"both permits are back",
+			);
+			natives.TaskSupervisor.prototype.releaseCommandTask = release;
+			const outcome = await run.supervisor.initialObservation(queued, { kind: "foreground", budgetMs: 5_000 });
+			assert.ok(outcome.ok && outcome.value.kind === "settled" && outcome.value.result.kind === "cancelled");
+			assert.equal(run.ran("queued"), false);
+			const next = await run.launch("next");
+			assert.ok(await until(() => run.ran("next")), "the slot came back");
+			await run.stop(next);
+		} finally {
+			natives.TaskSupervisor.prototype.releaseCommandTask = release;
 			await run.close();
 		}
 	},
