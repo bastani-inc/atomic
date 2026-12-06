@@ -310,23 +310,87 @@ describe("client-side encrypted snapshot storage names objects without revealing
 		);
 	});
 
-	it("repairs a data object whose stored copy names another key ID, which under its keyed name can only be damage", async () => {
+	it("refuses, and never overwrites, a data object whose stored copy names another key ID, naming both key IDs", async () => {
 		const root = join(tempDir, "store");
 		const store = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(12));
-		const payload = bytes("a chunk whose header gets damaged");
+		const payload = bytes("a chunk whose header names another key");
 		const sha = sha256Bytes(payload);
 		await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
 		const path = join(root, store.storedObjectKey(dataObjectKey(sha)));
-		const damaged = await readFile(path);
-		damaged.fill(0xee, 8, 16);
-		await writeFile(path, damaged);
+		const otherKey = await readFile(path);
+		otherKey.fill(0xee, 8, 16);
+		await writeFile(path, otherKey);
 		await assert.rejects(
-			() => store.get(dataObjectKey(sha)),
-			(error: unknown) => error instanceof SnapshotStoreError && error.code === "invalid-setting",
+			() => store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength }),
+			(error: unknown) =>
+				error instanceof SnapshotStoreError &&
+				error.code === "invalid-setting" &&
+				error.message.includes("eeeeeeeeeeeeeeee") &&
+				error.message.includes(store.keyFingerprint),
 		);
-		const again = await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
-		assert.equal(again.created, true);
+		assert.deepEqual(await readFile(path), otherKey);
+	});
+
+	it("repairs a data object only when its header names this key and it fails authentication, and leaves one it can't place", async () => {
+		const root = join(tempDir, "store");
+		const store = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(14));
+		const payload = bytes("a chunk damaged under its own key");
+		const sha = sha256Bytes(payload);
+		await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+		const path = join(root, store.storedObjectKey(dataObjectKey(sha)));
+		const good = await readFile(path);
+		// Damaged under this key: its header names this key, and its last byte fails authentication.
+		const damaged = Buffer.from(good);
+		damaged[damaged.byteLength - 1] ^= 0xff;
+		await writeFile(path, damaged);
+		const repaired = await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+		assert.equal(repaired.created, true);
 		assert.deepEqual(await store.get(dataObjectKey(sha)), payload);
+		// Truncated, or not an envelope at all: no key can be told, so it is left as it is.
+		for (const unknown of [good.subarray(0, 20), Buffer.from("not an envelope at all, of any key")]) {
+			await writeFile(path, unknown);
+			await assert.rejects(
+				() => store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength }),
+				(error: unknown) => error instanceof SnapshotStoreError && /doesn't overwrite it/u.test(error.message),
+			);
+			assert.deepEqual(await readFile(path), Buffer.from(unknown));
+		}
+	});
+
+	it("leaves an object another key wrote as it is when its folder is opened again under another key, in the storage and a base store", async () => {
+		const keyA = new Uint8Array(32).fill(15);
+		const keyB = new Uint8Array(32).fill(16);
+		const payload = bytes("a chunk written under key A");
+		const sha = sha256Bytes(payload);
+		for (const folder of ["storage", "bases"]) {
+			const root = join(tempDir, folder);
+			const first = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), keyA);
+			await first.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+			await first.close();
+			const fromA = join(root, first.storedObjectKey(dataObjectKey(sha)));
+			const writtenByA = await readFile(fromA);
+			// Under key B the same chunk has another keyed name: B's write is its own object, and A's stays.
+			const second = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), keyB);
+			await second.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+			// Key A's ciphertext at key B's name: refused, naming both key IDs, and left as it is.
+			const atB = join(root, second.storedObjectKey(dataObjectKey(sha)));
+			await writeFile(atB, writtenByA);
+			await assert.rejects(
+				() => second.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength }),
+				(error: unknown) =>
+					error instanceof SnapshotStoreError &&
+					error.code === "invalid-setting" &&
+					error.message.includes(first.keyFingerprint) &&
+					error.message.includes(second.keyFingerprint),
+				folder,
+			);
+			assert.deepEqual(await readFile(atB), writtenByA);
+			await second.close();
+			const again = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), keyA);
+			assert.deepEqual(await again.get(dataObjectKey(sha)), payload);
+			assert.deepEqual(await readFile(fromA), writtenByA);
+			await again.close();
+		}
 	});
 
 	it("refuses another spelling of a protected namespace, which a store that ignores case would resolve to it", async () => {

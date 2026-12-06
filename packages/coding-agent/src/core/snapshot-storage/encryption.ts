@@ -462,7 +462,7 @@ export function decryptSnapshotPayload(
 		return plaintext;
 	} catch (error) {
 		if (error instanceof SnapshotStoreError) throw error;
-		throw new SnapshotStoreError({
+		const failed = new SnapshotStoreError({
 			code: "corrupt",
 			storageUrl,
 			key,
@@ -472,8 +472,17 @@ export function decryptSnapshotPayload(
 			retryable: false,
 			cause: error,
 		});
+		damagedUnderThisKey.add(failed);
+		throw failed;
 	}
 }
+
+/**
+ * Refusals of an object whose header names the reading store's key ID and whose ciphertext then fails authentication:
+ * damage under that key, the one kind a write may repair. An object another key ID wrote, or one whose key can't be
+ * told (truncated, or no envelope), is never overwritten.
+ */
+const damagedUnderThisKey = new WeakSet<SnapshotStoreError>();
 
 export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 	readonly storageType: SnapshotStorageKind;
@@ -697,6 +706,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 			};
 		}
 
+		let damaged = false;
 		try {
 			// The memo vouches only for the version whose bytes this read checked, never for the one the head saw:
 			// the object can change in between and, with an ETag that is a digest of its bytes, even change back.
@@ -725,19 +735,30 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 				};
 			}
 		} catch (error) {
-			// Under this store's keyed name, an object another key ID wrote can only be a damaged one: repair it too.
-			const damaged =
-				error instanceof SnapshotStoreError &&
-				(error.code === "corrupt" ||
-					(error.code === "invalid-setting" && sha256FromDataObjectKey(key) !== undefined));
-			if (!damaged) {
-				throw error;
+			// Only damage under this store's key is repaired. An object another key ID wrote refuses as a setting to
+			// change, naming both key IDs; one whose key can't be told, or that this key authenticates with other
+			// content, is left as it is.
+			if (!(error instanceof SnapshotStoreError)) throw error;
+			if (!damagedUnderThisKey.has(error)) {
+				if (error.code !== "corrupt") throw error;
+				throw new SnapshotStoreError({
+					code: "corrupt",
+					storageUrl: this.url,
+					key,
+					operation: "putIfAbsent",
+					summary: `Snapshot object "${key}" is already stored, but Atomic can't show it was damaged under this store's key (key ID ${this.keyFingerprint}), so it doesn't overwrite it`,
+					hint: `If it is damaged, delete "${this.storedObjectKey(key)}" from the storage and save again.`,
+					retryable: false,
+					cause: error,
+				});
 			}
+			damaged = true;
 		}
 
-		// For content-addressed keys holding corrupt ciphertext, conditionally overwrite on the bad
+		// For content-addressed keys damaged under this key, conditionally overwrite on the bad
 		// ETag/generation with freshly encrypted verified ciphertext (ZERO DELETE calls on hot path!).
 		if (
+			damaged &&
 			sha256FromDataObjectKey(key) === plaintextSha256 &&
 			typeof this.inner.putConditional === "function" &&
 			(existingMeta.etag !== undefined || existingMeta.generation !== undefined)

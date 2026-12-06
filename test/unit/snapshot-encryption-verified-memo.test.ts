@@ -103,7 +103,7 @@ describe("encrypted content-addressed puts and the verified-object memo", () => 
 		await rm(cacheDir, { recursive: true, force: true });
 	});
 
-	it("vouches only for the version whose bytes it checked, so damaged bytes written back are checked and repaired", async () => {
+	it("vouches only for the version whose bytes it checked, so damaged bytes written back are checked, and not overwritten when they name no key", async () => {
 		const encryptionKey = randomBytes(32);
 		const plaintext = new TextEncoder().encode("chunk bytes a save uploads again");
 		const plaintextSha256 = sha256Bytes(plaintext);
@@ -129,10 +129,12 @@ describe("encrypted content-addressed puts and the verified-object memo", () => 
 		assert.equal(objects.get(stored)?.etag, md5Etag(damaged));
 
 		const readsBefore = inner.gets();
-		const second = await store.putIfAbsent(key, plaintext, { sha256: plaintextSha256, size: plaintext.byteLength });
+		// Random bytes name no key: whose they are can't be told, so they are refused and left as they are.
+		await assert.rejects(
+			() => store.putIfAbsent(key, plaintext, { sha256: plaintextSha256, size: plaintext.byteLength }),
+			/doesn't overwrite it/u,
+		);
 		assert.ok(inner.gets() > readsBefore, "the damaged object is read again, not trusted from the memo");
-		assert.equal(second.created, true, "the damaged object is repaired");
-		assert.deepEqual(await store.get(key), plaintext);
 		await store.close();
 	});
 

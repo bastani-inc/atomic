@@ -172,22 +172,26 @@ describe("CachedSnapshotObjectStore and EncryptedSnapshotObjectStore", () => {
 		assert.equal(await encrypted.getToFile(key, outPath, { expectedSha256: hash }), true);
 		assert.deepEqual(new Uint8Array(await readFile(outPath)), plaintext);
 
-		// Corrupt ciphertext at a content-addressed key must be conditionally repaired via putConditional (zero DELETE calls).
+		// Bytes at a content-addressed key that name no key are never overwritten or deleted: whose they are can't be told.
 		let deleteCalls = 0;
 		const noDeleteOrigin: typeof origin = Object.assign(Object.create(Object.getPrototypeOf(origin)), origin, {
 			deleteMany: () => {
 				deleteCalls += 1;
-				throw new Error("deleteMany MUST NOT be called during encrypted CAS repair");
+				throw new Error("deleteMany MUST NOT be called for an object whose key can't be told");
 			},
 		});
 		const encNoDelete = new EncryptedSnapshotObjectStore(noDeleteOrigin, keyBytes);
 		const corruptBytes = new Uint8Array(64).fill(0x99);
-		await writeFile(join(tempDir, "origin", ...storedKey.split("/")), corruptBytes);
+		const corruptPath = join(tempDir, "origin", ...storedKey.split("/"));
+		await writeFile(corruptPath, corruptBytes);
 
-		const repaired = await encNoDelete.putIfAbsent(key, plaintext, { sha256: hash, size: plaintext.byteLength });
-		assert.equal(repaired.created, true, "corrupt encrypted CAS key must be repaired via conditional overwrite");
-		assert.equal(deleteCalls, 0, "encrypted CAS repair must never call deleteMany");
-		assert.deepEqual(await encNoDelete.get(key, { expectedSha256: hash }), plaintext);
+		await assert.rejects(
+			() => encNoDelete.putIfAbsent(key, plaintext, { sha256: hash, size: plaintext.byteLength }),
+			(err: unknown) =>
+				err instanceof SnapshotStoreError && err.code === "corrupt" && /doesn't overwrite it/u.test(err.message),
+		);
+		assert.equal(deleteCalls, 0, "an object whose key can't be told is never deleted");
+		assert.deepEqual(new Uint8Array(await readFile(corruptPath)), corruptBytes);
 
 		// Conflicting manifest under encryption must STILL fail with corrupt without overwriting!
 		const m2Bytes = new TextEncoder().encode(JSON.stringify({ version: 2, blobs: [] }));
