@@ -69,9 +69,14 @@ function powerShellScript(
 		setup,
 		`$__atomicOk = $true; $__atomicErrors = $null; $__atomicText = ${powerShellQuote(own)}; `,
 		// The command by itself first: a line that records the last statement's success would complete an unfinished one.
-		"$null = [System.Management.Automation.Language.Parser]::ParseInput($__atomicText, [ref]$null, [ref]$__atomicErrors); ",
+		"$__atomicAst = [System.Management.Automation.Language.Parser]::ParseInput($__atomicText, [ref]$null, [ref]$__atomicErrors); ",
 		`if ($__atomicErrors.Count) { ${parseFailure} }; `,
-		'Invoke-Command -NoNewScope -ScriptBlock ([ScriptBlock]::Create($__atomicText + "`n`$__atomicOk = `$?")); ',
+		"if ($__atomicAst.EndBlock.Unnamed -and -not ($__atomicAst.BeginBlock -or $__atomicAst.ProcessBlock -or $__atomicAst.DynamicParamBlock)) { ",
+		'Invoke-Command -NoNewScope -ScriptBlock ([ScriptBlock]::Create($__atomicText + "`n`$__atomicOk = `$?")) } ',
+		// No statement can follow named blocks (`begin`, `process`, `end`), and Invoke-Command runs only a script block
+		// without them: the success is recorded at the end of the `end` block, and the command is dot-sourced.
+		'elseif ($__atomicAst.EndBlock) { . ([ScriptBlock]::Create($__atomicText.Insert($__atomicAst.EndBlock.Extent.EndOffset - 1, "`n`$__atomicOk = `$?`n"))) } ',
+		"else { . $__atomicAst.GetScriptBlock() }; ",
 		windowsPowerShell ? WINDOWS_POWERSHELL_EXIT : POWERSHELL_EXIT,
 	].join("");
 }

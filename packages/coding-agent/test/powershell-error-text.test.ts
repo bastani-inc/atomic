@@ -137,6 +137,10 @@ describe.runIf(shells.length > 0).each(shells.length > 0 ? shells : ["pwsh"])("P
 				"@'\nhere\n'@",
 				"'x' `\n| Write-Output",
 				"Write-Output done # comment",
+				// Named blocks, and a param block before the statements.
+				"begin { 'start' } end { 'finish' }",
+				"begin { 'start' } process { 'each' } end { Write-Error 'late' }",
+				"param($x = 'default')\n$x",
 				// Unfinished: nothing runs, as when PowerShell parses the command by itself.
 				"Write-Output ran; Write-Output a,",
 				"Write-Output ran; $x =",
