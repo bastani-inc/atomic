@@ -196,8 +196,8 @@ test("an ask to a subagent that finished says when, and the calls its launching 
 		);
 		const refusal =
 			'Subagent "subagent-scout-ab12cd34-2" finished at 2026-12-06T12:00:00.000Z and can\'t reply in this mode. ' +
-			'From the session that launched it, read its result with subagent({ action: "status", id: "ab12cd34:1" }) ' +
-			'or resume it with subagent({ action: "resume", id: "ab12cd34:1", message: "<your message>" }).';
+			"Its result reaches the session that launched it as its completion notice; to ask it more, call " +
+			'subagent({ action: "resume", id: "subagent-scout-ab12cd34-2", message: "<your message>" }) from that session.';
 		const failed = f.frames.find(
 			(frame) => frame.message.type === "message" && frame.message.message.replyTo === "asked-before",
 		)?.message as Extract<BrokerMessage, { type: "message" }> | undefined;
