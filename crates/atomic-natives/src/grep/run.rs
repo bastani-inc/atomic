@@ -14,7 +14,7 @@ use napi::{
 use super::{
 	DEFAULT_NATIVE_GREP_MAX_COUNT, GrepConfig, GrepMatch, GrepOutputMode, GrepResult, OutputMode,
 	SearchOptions, SearchParams, SearchResult, empty_search_result,
-	engine::run_search,
+	engine::{run_search, run_text_search},
 	fs::{
 		ReadFile, collect_files, matches_type_filter, read_file_bytes, resolve_search_path,
 		resolve_type_filter,
@@ -80,7 +80,7 @@ pub(super) fn search_sync(content: &[u8], options: SearchOptions) -> SearchResul
 		offset,
 		multiline,
 	};
-	let result = match run_search(&matcher, content, params) {
+	let result = match run_text_search(&matcher, content, params) {
 		Ok(result) => result,
 		Err(err) => return empty_search_result(Some(err.to_string())),
 	};
@@ -368,6 +368,44 @@ pub(super) fn grep_sync(
 			None
 		},
 	})
+}
+
+#[cfg(test)]
+mod text_search_tests {
+	use super::search_sync;
+	use crate::grep::SearchOptions;
+
+	fn options(pattern: &str) -> SearchOptions {
+		SearchOptions {
+			pattern: pattern.to_string(),
+			ignore_case: Some(true),
+			multiline: None,
+			max_count: None,
+			offset: None,
+			context_before: None,
+			context_after: None,
+			context: None,
+			max_columns: None,
+			mode: None,
+		}
+	}
+
+	fn matched_lines(text: &str, pattern: &str) -> Vec<u32> {
+		let result = search_sync(text.as_bytes(), options(pattern));
+		assert_eq!(result.error, None, "{pattern}");
+		result.matches.iter().map(|found| found.line_number).collect()
+	}
+
+	#[test]
+	fn text_with_a_nul_byte_is_searched_to_its_end() {
+		// Session history is text: a NUL in one line, as a tool's output can have, is not the mark of a binary file.
+		let text = "ab\0cd gamma Haystack alpha\nother words\nHaystack again";
+		// The Kelvin sign and the long s fold to `k` and `s`, as ignore-case regex searches fold case.
+		for pattern in ["Haystack", "Haystac\u{212a}", "hay\u{17f}tack"] {
+			assert_eq!(matched_lines(text, pattern), vec![1, 3], "{pattern}");
+		}
+		assert_eq!(matched_lines("first\nab\0cd\nlast", "\\x00"), vec![2]);
+	}
 }
 
 // The suite drives real grep runs against fifos and unix paths, so it is

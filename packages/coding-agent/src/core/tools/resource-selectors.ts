@@ -523,6 +523,17 @@ export function normalizeSearchPattern(pattern: string, ignoreCase: boolean): { 
 	return { pattern, flags: [...flags].join("") };
 }
 
+const LITERAL_SYNTAX = /[\\^$.*+?()[\]{}|/]/g;
+
+/**
+ * `pattern`, matched as written, as a regular expression with `flags`. With the `u` flag, an ignore-case match folds
+ * case as Unicode's simple case folding does, as the native engine and an ignore-case regular expression do: the
+ * Kelvin sign matches `k` and the long s matches `s`.
+ */
+export function literalRegExp(pattern: string, flags: string): RegExp {
+	return new RegExp(pattern.replace(LITERAL_SYNTAX, "\\$&"), flags);
+}
+
 export interface SearchTextLine {
 	readonly lineNumber: number;
 	readonly line: string;
@@ -562,15 +573,17 @@ export function searchTextLines(
 					})),
 				]);
 		} catch {}
-	const matcher = literal ? undefined : new RegExp(normalized.pattern, normalized.flags);
-	const needle = normalized.flags.includes("i") ? normalized.pattern.toLowerCase() : normalized.pattern;
+	const matcher = !literal
+		? new RegExp(normalized.pattern, normalized.flags)
+		: normalized.flags.includes("i")
+			? literalRegExp(normalized.pattern, "iu")
+			: undefined;
 	const lines = text.split("\n");
 	const matchLines = new Set<number>();
 	lines.forEach((line, index) => {
-		const haystack = normalized.flags.includes("i") ? line.toLowerCase() : line;
-		if (matcher ? matcher.test(line) : haystack.includes(needle)) matchLines.add(index + 1);
+		if (matcher ? matcher.test(line) : line.includes(normalized.pattern)) matchLines.add(index + 1);
 	});
-	if (matchLines.size === 0 && matcher) {
+	if (matchLines.size === 0 && matcher && !literal) {
 		const match = new RegExp(normalized.pattern, normalized.flags).exec(text);
 		if (match?.[0]) {
 			const start = text.slice(0, match.index).split("\n").length;
