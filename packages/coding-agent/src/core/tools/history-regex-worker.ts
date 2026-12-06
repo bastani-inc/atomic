@@ -2,6 +2,8 @@ import { Worker } from "node:worker_threads";
 import { setLongTimeoutAt } from "@bastani/atomic-timers";
 import { EVAL_WORKER_BUILTIN, evalWorkerExecArgv } from "../../utils/worker-threads.js";
 import {
+	LARGE_ENTRY_CHARS,
+	LARGE_PART_CHARS,
 	MAX_INDEXED_ENTRY_CHARS,
 	SEARCH_PART_CHARS,
 	SEARCH_PART_OVERLAP,
@@ -41,19 +43,21 @@ const LINE_WIDTH = 4000;
 const SEARCH_PART_CHARS = ${SEARCH_PART_CHARS};
 const SEARCH_PART_OVERLAP = ${SEARCH_PART_OVERLAP};
 const MAX_INDEXED_ENTRY_CHARS = ${MAX_INDEXED_ENTRY_CHARS};
+const LARGE_ENTRY_CHARS = ${LARGE_ENTRY_CHARS};
+const LARGE_PART_CHARS = ${LARGE_PART_CHARS};
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-// splitSearchTextParts of session-search-index.ts.
-function searchTextParts(text) {
-	if (text.length <= SEARCH_PART_CHARS + SEARCH_PART_OVERLAP) return [text];
+// splitSearchTextParts of session-search-index.ts, in parts of \`step\` characters.
+function searchTextParts(text, step = SEARCH_PART_CHARS) {
+	if (text.length <= step + SEARCH_PART_OVERLAP) return [text];
 	const parts = [];
 	for (let start = 0; ; ) {
-		let end = Math.min(text.length, start + SEARCH_PART_CHARS + SEARCH_PART_OVERLAP);
+		let end = Math.min(text.length, start + step + SEARCH_PART_OVERLAP);
 		if (end < text.length && isHighSurrogate(text.charCodeAt(end - 1))) end--;
 		parts.push(text.slice(start, end));
 		if (end >= text.length) return parts;
-		start += SEARCH_PART_CHARS;
+		start += step;
 		if (isHighSurrogate(text.charCodeAt(start - 1))) start--;
 	}
 }
@@ -768,6 +772,8 @@ parentPort.on("message", (msg) => {
 				if (lines.length === 0) continue;
 				const text = lines.join("\\n");
 				if (text.length + 1 > MAX_INDEXED_ENTRY_CHARS) texts.push({ seq: item.seq, oversized: true });
+				else if (text.length > LARGE_ENTRY_CHARS)
+					texts.push({ seq: item.seq, parts: searchTextParts(text, LARGE_PART_CHARS), wholeParts: true });
 				else texts.push({ seq: item.seq, parts: searchTextParts(text) });
 			}
 			parentPort.postMessage({ id: msg.id, texts });

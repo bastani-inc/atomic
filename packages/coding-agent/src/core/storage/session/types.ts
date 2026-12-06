@@ -632,6 +632,12 @@ export interface SessionSearchText {
 	readonly text?: string;
 	readonly parts?: readonly string[];
 	readonly oversized?: boolean;
+	/**
+	 * Index each of `parts` as one document, as given, instead of splitting it into small overlapping parts: a part
+	 * then holds each distinct sequence of three characters once, which keeps a large entry's share of the index small.
+	 * The parts must overlap by at least `SEARCH_PART_OVERLAP` characters, so every searched text lies within one.
+	 */
+	readonly wholeParts?: boolean;
 }
 
 export interface SessionSearchCoverage {
