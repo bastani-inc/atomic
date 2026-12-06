@@ -2174,6 +2174,27 @@ export class SessionManager {
 	}
 
 	/**
+	 * @internal Append `entries` as custom entries along the leaf, in order, in one store write: the session holds all of
+	 * them or none. Returns their ids. A caller with many small entries pays one write, not one per entry (#7111).
+	 */
+	appendCustomEntries(
+		entries: readonly { readonly customType: string; readonly data?: unknown }[],
+	): Promise<string[]> {
+		return this.runMutation(async () => {
+			if (entries.length === 0) return [];
+			const prepared: SessionEntry[] = [];
+			const ids = new Set<string>();
+			const taken = { has: (id: string) => ids.has(id) || this.byId.has(id), preferFullIds: !this.hasFullHistory() };
+			for (const { customType, data } of entries) {
+				const entry = createCustomEntry(customType, data, taken, prepared.at(-1)?.id ?? this.leafId);
+				ids.add(entry.id);
+				prepared.push(entry);
+			}
+			return (await this._appendEntries(prepared)).map((entry) => entry.id);
+		});
+	}
+
+	/**
 	 * @internal Stores `data` as a blob of the current session and appends the entry that references it, as one
 	 * mutation, so a session change cannot come between the two. The blob goes first: a process that stops in between
 	 * leaves only a blob of this session. Rejects with `blobs-unsupported` when the store holds no blobs.
@@ -2428,6 +2449,35 @@ export class SessionManager {
 		);
 		if (leafId === this.leafId) this.projectedEdits = { leafId, visible };
 		return projection;
+	}
+
+	/**
+	 * Projects the active branch as it is now, when called. It keeps a copy of the branch's entry list, so entries
+	 * appended later, or a compaction that retires these entries before the call, don't change what it projects, and it
+	 * keeps none of the entries appended later alive.
+	 */
+	deferBranchProjection(): () => SessionProjection {
+		const leafId = this.leafId;
+		const branch = this.activeBranch()?.slice();
+		if (branch === undefined) {
+			const projection = this.buildSessionProjection("model", leafId);
+			return () => projection;
+		}
+		const sessionId = this.sessionId;
+		const recovery = this.recoveryState;
+		return () => {
+			const leaf = branch.at(-1);
+			return buildSessionProjection(
+				branch,
+				leafId,
+				leaf === undefined ? undefined : new Map([[leaf.id, leaf]]),
+				sessionId,
+				branch,
+				"model",
+				undefined,
+				recovery,
+			);
+		};
 	}
 
 	/** Whether an edit on the active branch changes a row still shown in its transcript. */

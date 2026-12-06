@@ -194,6 +194,7 @@ export interface AgentSessionMethodSurface extends AgentSessionQueuePauseControl
 		drafts: SessionBoundaryDraft[],
 		boundary: "turn_end" | "agent_before_settle",
 	): Promise<BoundaryContextPreview>;
+	_sessionBoundaryContextOnDemand(boundary: "turn_end" | "agent_before_settle"): () => BoundaryContextPreview;
 	_commitBoundaryDrafts(drafts: SessionBoundaryDraft[]): Promise<void>;
 	_reportInvalidBoundaryContinuation(event: "turn_end" | "agent_before_settle"): void;
 	_findPersistedMessageEntryId(message: AgentMessage): string | undefined;

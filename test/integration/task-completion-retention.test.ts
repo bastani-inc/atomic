@@ -24,7 +24,7 @@ import { createHarness, type Harness } from "../../packages/coding-agent/test/su
 const AGENTS = 600;
 /** Each session append waits this long, so notices are built well after their tasks finished. */
 const APPEND_DELAY_MS = 2;
-/** Delivering every notice takes about `AGENTS` times two delayed appends; this bounds the whole wait. */
+/** Delivering every notice takes at most about `AGENTS` times two delayed appends; this bounds the whole wait. */
 const DELIVERY_TIMEOUT_MS = 90_000;
 /** Real session turns, 600 deliveries and convergence of the native retention. */
 const BURST_TEST_TIMEOUT_MS = 180_000;
@@ -62,6 +62,12 @@ async function busySession(): Promise<{ harness: Harness; release: () => void; t
 	harness.sessionManager.appendCustomEntry = async (...args) => {
 		await new Promise((resolve) => setTimeout(resolve, APPEND_DELAY_MS));
 		return append(...args);
+	};
+	// The outbox writes its intents and acknowledgements in batches.
+	const appendAll = harness.sessionManager.appendCustomEntries.bind(harness.sessionManager);
+	harness.sessionManager.appendCustomEntries = async (...args) => {
+		await new Promise((resolve) => setTimeout(resolve, APPEND_DELAY_MS));
+		return appendAll(...args);
 	};
 	return { harness, release: () => held.resolve(), turn };
 }

@@ -105,6 +105,8 @@ export type RestoringRecipientHold = (send: {
   readonly messageId: string;
   readonly attemptId?: string;
   readonly answersAsk?: true;
+  /** Hold the send only when its sender already has a send held for this target, which it must not overtake. */
+  readonly behindHeldOnly?: true;
 }) => boolean;
 
 export interface SendClientMessage extends Record<string, unknown> {
@@ -805,6 +807,24 @@ export function handleBrokerSend(
       write(socket, { type: "delivery_failed", messageId: message.id, attemptId, reason: "Cannot message the current session" });
       return;
     }
+	// #4326: a released child is routable before its registration completes and the sends held for it are handed on.
+	// A send whose sender still has one of them held waits behind it instead of reaching the child first.
+	if (
+		!supervisorSend &&
+		!requirePendingReply &&
+		expectedRecipientId === undefined &&
+		holdForRestoringRecipient?.({
+			socket,
+			from: fromSession,
+			clientMessage: clientMessage as SendClientMessage & { readonly to: string },
+			target: trimmedTo,
+			messageId: message.id,
+			...(attemptId ? { attemptId } : {}),
+			behindHeldOnly: true,
+		})
+	) {
+		return;
+	}
 	if (routeRemote !== undefined && !checkedAgainstSharedOutbox.delete(clientMessage)) {
 		// Multi-node: a retry whose first attempt reached this recipient through another broker is answered from the
 		// shared outbox row; `DeliveredMessageCache` never saw that delivery.

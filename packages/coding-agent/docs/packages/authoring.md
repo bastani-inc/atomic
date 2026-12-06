@@ -135,6 +135,7 @@ Package MCP servers follow these rules:
 - Atomic rejects `type: "sse"` (use streamable HTTP) and disallows `auth.provider` in package manifests.
 - Contributed servers have lowest precedence so user and project configs can override or disable them by name, and settings can filter them with `mcpServers` patterns. Project packages contribute servers only in trusted projects.
 - For dynamically computed server configs, call [`atomic.registerMcpServer()`](/extensions/api-reference#atomic-registermcpserver-name-config) from an extension.
+- An extension in the package can call the tools of the servers its package declares with [`atomic.callMcpTool()`](/extensions/api-reference#atomic-callmcptool-server-tool-args-options). When your `mcp.json` defines a server of the same name, that entry takes its place, and the extension can call it only if the global `mcp.json` grants the package access with `extensionAccess` (see [Let an extension call a server you configured](/mcp-servers#let-an-extension-call-a-server-you-configured)).
 
 ## Storage adapters
 

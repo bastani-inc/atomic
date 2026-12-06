@@ -1,6 +1,7 @@
 import { Worker } from "node:worker_threads";
 import { setLongTimeoutAt } from "@bastani/atomic-timers";
 import { EVAL_WORKER_BUILTIN, evalWorkerExecArgv } from "../../utils/worker-threads.js";
+import type { NativeTextSearchOptions } from "./search-native.ts";
 
 export type WorkerOutlineKind = "user" | "compaction" | "branch summary";
 
@@ -505,9 +506,37 @@ function lineNumberAt(newlines, index) {
 	return low;
 }
 
+let nativeBinding;
+function loadNative(path) {
+	if (nativeBinding === undefined) {
+		try {
+			nativeBinding = builtin("node:module").createRequire(path)(path);
+		} catch {
+			nativeBinding = null;
+		}
+	}
+	return nativeBinding && typeof nativeBinding.search === "function" ? nativeBinding : null;
+}
+
 parentPort.on("message", (msg) => {
 	if (!msg || typeof msg.id !== "number") return;
 	try {
+		if (msg.op === "native-lines") {
+			const native = loadNative(msg.nativePath);
+			if (!native) {
+				parentPort.postMessage({ id: msg.id, unavailable: true });
+				return;
+			}
+			let result;
+			try {
+				result = native.search(msg.text, msg.options);
+			} catch {
+				result = undefined;
+			}
+			if (!result || result.error) parentPort.postMessage({ id: msg.id, nativeError: true });
+			else parentPort.postMessage({ id: msg.id, lineNumbers: result.matches.map((match) => match.lineNumber) });
+			return;
+		}
 		if (msg.op === "lines") {
 			const re = msg.literal ? undefined : new RegExp(msg.pattern, msg.flags);
 			const needle = msg.ignoreCase ? msg.pattern.toLowerCase() : msg.pattern;
@@ -592,6 +621,11 @@ parentPort.on("message", (msg) => {
 `;
 
 interface WorkerReplies {
+	readonly "native-lines": {
+		readonly lineNumbers?: readonly number[];
+		readonly unavailable?: true;
+		readonly nativeError?: true;
+	};
 	readonly lines: { readonly matchedIndices: readonly number[] };
 	readonly multiline: { readonly matches: readonly MultilineSpan[] };
 	readonly entry: { readonly outline: WorkerOutlineInfo; readonly renderedUtf8: Uint8Array };
@@ -605,6 +639,12 @@ interface PatternRequest {
 }
 
 interface WorkerRequests {
+	readonly "native-lines": {
+		readonly op: "native-lines";
+		readonly text: string;
+		readonly options: NativeTextSearchOptions;
+		readonly nativePath: string;
+	};
 	readonly lines: PatternRequest & { readonly op: "lines"; readonly lines: readonly string[] };
 	readonly multiline: PatternRequest & {
 		readonly op: "multiline";
@@ -624,7 +664,7 @@ interface WorkerRequests {
 type WorkerOp = keyof WorkerReplies;
 
 type WorkerReply = { readonly id: number; readonly error?: string } & Partial<
-	WorkerReplies["lines"] & WorkerReplies["multiline"] & WorkerReplies["entry"]
+	WorkerReplies["native-lines"] & WorkerReplies["lines"] & WorkerReplies["multiline"] & WorkerReplies["entry"]
 >;
 
 type TaskOutcome = { readonly reply: WorkerReply } | { readonly timedOut: true } | { readonly error: Error };
@@ -805,6 +845,38 @@ function runWorkerTask<Op extends WorkerOp>(
 		waitingQueue.push(task);
 		pumpQueue();
 	});
+}
+
+/**
+ * What the native search engine answered for a text on a pattern worker: the 1-based numbers of the matching lines,
+ * `nativeError` where it answered with an error or threw (as it would on the calling thread, for the same input), or
+ * `unavailable` where the worker cannot load the engine.
+ */
+export type NativeLinesOutcome =
+	| { readonly lineNumbers: readonly number[] }
+	| { readonly nativeError: true }
+	| { readonly unavailable: true }
+	| { readonly timedOut: true };
+
+/**
+ * Runs the native search engine loaded from `nativePath` on `text` with `options` on a pattern worker, off the calling
+ * thread: the same function with the same arguments as `loadNativeSearchBinding().search(text, options)`.
+ */
+export async function matchLinesNativeInWorker(
+	text: string,
+	options: NativeTextSearchOptions,
+	nativePath: string,
+	timeoutMs: number,
+	signal?: AbortSignal,
+): Promise<NativeLinesOutcome> {
+	const result = await runWorkerTask<"native-lines">(
+		{ op: "native-lines", text, options, nativePath },
+		timeoutMs,
+		signal,
+	);
+	if ("timedOut" in result) return result;
+	if (result.value.lineNumbers !== undefined) return { lineNumbers: result.value.lineNumbers };
+	return result.value.unavailable ? { unavailable: true } : { nativeError: true };
 }
 
 export async function matchLinesInWorker(

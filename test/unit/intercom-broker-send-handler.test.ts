@@ -7,11 +7,14 @@ import {
 } from "../../packages/intercom/broker/delivered-message-cache.js";
 import { PendingQuestionIndex } from "../../packages/intercom/broker/pending-question-index.js";
 import { RecipientReceipts } from "../../packages/intercom/broker/recipient-receipts.js";
+import { releasedReservationKey } from "../../packages/intercom/broker/released-children.js";
+import { RestoringRecipients } from "../../packages/intercom/broker/restoring-recipients.js";
 import {
 	type BrokerConnectedSession,
 	type ConfirmedMessageWriter,
 	deliveryTargetIdentity,
 	handleBrokerSend,
+	type RestoringRecipientHold,
 } from "../../packages/intercom/broker/send-handler.js";
 import { buildMessageSendSignature } from "../../packages/intercom/broker/send-signature.js";
 import { SupervisorChannelCache } from "../../packages/intercom/broker/supervisor-channel.js";
@@ -1427,5 +1430,81 @@ test("a reply that reaches the broker before the write of its ask is confirmed w
 	assert.ok(
 		writes.some(({ socket, frame }) => socket === asker.socket && frame.type === "message"),
 		"the reply reaches its asker",
+	);
+});
+
+test("a send to a released child that is back waits behind the send its sender still has held for it, and others go straight to it (#4326)", () => {
+	const recipients = new RestoringRecipients(() => {});
+	const childName = "released-child";
+	recipients.reserve(releasedReservationKey(childName), "owner", childName, "default", [], {
+		dormant: true,
+		wake: true,
+		replaceAliases: true,
+	});
+	const senderSocket = {} as net.Socket;
+	const otherSocket = {} as net.Socket;
+	const childSocket = {} as net.Socket;
+	const sender = session("sender", "sender", senderSocket);
+	const other = session("other", "other", otherSocket);
+	const first = message("first");
+	const admitted = recipients.admit(
+		childName,
+		{ id: sender.info.id, info: sender.info },
+		{
+			socket: senderSocket,
+			senderId: sender.info.id,
+			messageId: first.id,
+			clientMessage: { type: "send", to: childName, message: first },
+		},
+		true,
+	);
+	assert.equal(admitted.kind, "held");
+	// The child is routable while its registration completes; the send held for it has not been handed on yet.
+	const child = session("child", childName, childSocket);
+	const sessions = new Map<string, BrokerConnectedSession>([
+		[sender.info.id, sender],
+		[other.info.id, other],
+		[child.info.id, child],
+	]);
+	const writes: Array<{ socket: net.Socket; message: BrokerMessage }> = [];
+	const write = (socket: net.Socket, outgoing: BrokerMessage) => {
+		writes.push({ socket, message: outgoing });
+		return true;
+	};
+	const hold: RestoringRecipientHold = ({ socket, from, clientMessage, target, messageId, behindHeldOnly }) => {
+		const held = { socket, senderId: from.info.id, messageId, clientMessage };
+		const holder = { id: from.info.id, info: from.info };
+		const admission =
+			behindHeldOnly === true
+				? recipients.admitBehind(target, holder, held, true)
+				: recipients.admit(target, holder, held, true);
+		return admission !== undefined && admission.kind === "held";
+	};
+	const send = (from: BrokerConnectedSession, socket: net.Socket, outgoing: Message) =>
+		handleBrokerSend(
+			socket,
+			{ type: "send", to: childName, message: outgoing, awaitRestoringRecipient: true },
+			from.info.id,
+			sessions,
+			new DeliveredMessageCache(),
+			write,
+			new SupervisorChannelCache(),
+			new PendingQuestionIndex(),
+			undefined,
+			hold,
+		);
+	send(sender, senderSocket, message("second"));
+	send(other, otherSocket, message("from-another-sender"));
+	const toChild = () =>
+		writes.flatMap((entry) =>
+			entry.socket === childSocket && entry.message.type === "message" ? [entry.message.message.id] : [],
+		);
+	assert.deepEqual(toChild(), ["from-another-sender"], "only the other sender's send reached the child");
+	assert.deepEqual(
+		recipients
+			.consume(undefined, { childName, groups: new Set(["default"]), authorizedBy: "owner" })
+			.map((held) => held.messageId),
+		["first", "second"],
+		"the sender's sends are handed on once, in the order they were sent",
 	);
 });

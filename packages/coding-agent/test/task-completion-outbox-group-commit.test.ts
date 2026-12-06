@@ -1,0 +1,191 @@
+import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
+import { describe, test, vi } from "vitest";
+import { SessionManager } from "../src/core/session-manager.js";
+import { MemorySessionStore } from "../src/core/storage/session/memory-session-store.js";
+import {
+	pendingTaskCompletionIntents,
+	TASK_COMPLETION_MESSAGE_TYPE,
+	TaskCompletionOutbox,
+} from "../src/core/tasks/completion.js";
+import type {
+	Generation,
+	OwnerId,
+	Sequence,
+	SettlementReceipt,
+	TaskId,
+	TaskResult,
+} from "../src/core/tasks/contracts.js";
+
+const OWNER = "owner-1-0" as OwnerId;
+/** How long each write to the slow store takes, as appends did while many history searches read the same store. */
+const WRITE_MS = 100;
+/** How many tasks finish, and how often. */
+const FINISHED = 30;
+const FINISHED_PER_SECOND = 15;
+/** How long after the last task finished its notice may still wait. One notice at a time would take 4 s here. */
+const LAG_BUDGET_MS = 1_500;
+const DELIVERY_TIMEOUT_MS = 20_000;
+
+function receipt(index: number): SettlementReceipt {
+	const result: TaskResult = { kind: "completed", exitCode: 0 };
+	return {
+		taskId: `task-1-0-${index}` as TaskId,
+		cursor: { generation: "1" as Generation, sequence: String(index) as Sequence },
+		result,
+		completionId: `completion-${index}`,
+	};
+}
+
+/** A session whose store takes `WRITE_MS` for every write, and can be made to refuse its next ones. */
+async function slowSession() {
+	const store = new MemorySessionStore();
+	const manager = await SessionManager.create(store, process.cwd());
+	const append = store.append.bind(store);
+	const writes = { count: 0, refuse: 0 };
+	store.append = (async (...args: Parameters<typeof append>) => {
+		writes.count++;
+		await delay(WRITE_MS);
+		if (writes.refuse > 0) {
+			writes.refuse--;
+			throw new Error("the store refused the write");
+		}
+		return append(...args);
+	}) as typeof store.append;
+	return { manager, writes };
+}
+
+describe("completion notices on a slow store (#7111)", () => {
+	test("notices of tasks finishing 15 times a second keep up with a store that takes 100 ms per write (#7111)", async () => {
+		const { manager, writes } = await slowSession();
+		const delivered: { id: string; at: number }[] = [];
+		const outbox = new TaskCompletionOutbox(
+			manager,
+			() => true,
+			async () => undefined,
+			(envelope) => delivered.push({ id: envelope.completionId, at: performance.now() }),
+		);
+		writes.count = 0;
+		let lastFinishedAt = 0;
+		for (let index = 0; index < FINISHED; index++) {
+			outbox.record(OWNER, receipt(index), "command");
+			void outbox.flush();
+			lastFinishedAt = performance.now();
+			await delay(1000 / FINISHED_PER_SECOND);
+		}
+		await vi.waitFor(() => assert.equal(delivered.length, FINISHED), { timeout: DELIVERY_TIMEOUT_MS, interval: 20 });
+
+		assert.deepEqual(
+			delivered.map(({ id }) => id),
+			Array.from({ length: FINISHED }, (_, index) => `completion-${index}`),
+		);
+		const lag = delivered.at(-1)!.at - lastFinishedAt;
+		assert.ok(lag < LAG_BUDGET_MS, `the last notice was delivered ${Math.round(lag)} ms after its task finished`);
+		assert.ok(writes.count < FINISHED, `${writes.count} writes for ${FINISHED} notices, not two per notice`);
+		assert.deepEqual(pendingTaskCompletionIntents(manager), []);
+	});
+
+	test("a write that fails admits none of its notices, and a later flush delivers each once, in order (#7111)", async () => {
+		const { manager, writes } = await slowSession();
+		const admitted: string[] = [];
+		const outbox = new TaskCompletionOutbox(
+			manager,
+			() => true,
+			async (envelope) => {
+				assert.ok(manager.hasTaskCompletionIntent(envelope.completionId), "a notice is admitted after its intent");
+				admitted.push(envelope.completionId);
+				return undefined;
+			},
+		);
+		for (let index = 0; index < 3; index++) outbox.record(OWNER, receipt(index), "command");
+		writes.refuse = 1;
+		await outbox.flush();
+		assert.deepEqual(admitted, []);
+		assert.equal(outbox.pending.length, 3);
+
+		await outbox.flush();
+		await outbox.flush();
+		assert.deepEqual(admitted, ["completion-0", "completion-1", "completion-2"]);
+		assert.equal(outbox.pending.length, 0);
+		assert.deepEqual(pendingTaskCompletionIntents(manager), []);
+	});
+
+	test("a notice waits when acknowledging an earlier one gives the transcript a call to wait on (#7111)", async () => {
+		const { manager } = await slowSession();
+		const gate = { open: true };
+		const appendCustomEntries = manager.appendCustomEntries.bind(manager);
+		manager.appendCustomEntries = async (entries) => {
+			// While the acknowledgement is written, the transcript starts waiting on a detached call.
+			if (entries.some(({ customType }) => customType === "task-completion-ack")) gate.open = false;
+			return appendCustomEntries(entries);
+		};
+		const admitted: string[] = [];
+		const outbox = new TaskCompletionOutbox(
+			manager,
+			() => true,
+			async (envelope) => {
+				admitted.push(envelope.completionId);
+				return undefined;
+			},
+			() => {},
+			() => gate.open,
+		);
+		outbox.record(OWNER, receipt(0), "command");
+		outbox.record(OWNER, receipt(1), "command");
+		// The first notice is already in the session, as when an earlier flush saved it but not its acknowledgement.
+		await manager.appendCustomMessageEntry(
+			TASK_COMPLETION_MESSAGE_TYPE,
+			"notice",
+			false,
+			{ completionId: "completion-0" },
+			undefined,
+			undefined,
+			"completion-0",
+		);
+		await outbox.flush();
+		assert.deepEqual(admitted, [], "the second notice waits for the call");
+		assert.deepEqual(
+			outbox.pending.map(({ completionId }) => completionId),
+			["completion-1"],
+		);
+
+		gate.open = true;
+		await outbox.flush();
+		assert.deepEqual(admitted, ["completion-1"]);
+		assert.deepEqual(pendingTaskCompletionIntents(manager), []);
+	});
+
+	test("a steady stream of finishing tasks does not hold back the notices already gathered (#7111)", async () => {
+		const { manager } = await slowSession();
+		const streamed = 40;
+		let recorded = 0;
+		let recordedAtFirstAdmission: number | undefined;
+		const outbox = new TaskCompletionOutbox(
+			manager,
+			() => true,
+			async () => {
+				recordedAtFirstAdmission ??= recorded;
+				return undefined;
+			},
+		);
+		const appendCustomEntries = manager.appendCustomEntries.bind(manager);
+		manager.appendCustomEntries = async (entries) => {
+			// Another task finishes while each batch of intents is written.
+			if (recorded < streamed && entries.some(({ customType }) => customType === "task-completion-intent"))
+				outbox.record(OWNER, receipt(recorded++), "command");
+			return appendCustomEntries(entries);
+		};
+		outbox.record(OWNER, receipt(recorded++), "command");
+		await vi.waitFor(
+			async () => {
+				await outbox.flush();
+				assert.equal(outbox.pending.length, 0);
+			},
+			{ timeout: DELIVERY_TIMEOUT_MS, interval: 50 },
+		);
+		assert.ok(
+			recordedAtFirstAdmission !== undefined && recordedAtFirstAdmission < streamed / 4,
+			`the first notice was admitted after ${recordedAtFirstAdmission} of ${streamed} tasks finished`,
+		);
+	});
+});

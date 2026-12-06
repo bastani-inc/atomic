@@ -1193,15 +1193,22 @@ export class ExtensionRunner {
 		);
 	}
 
+	/** `sessionContext` defers the preview without drafts to its first read; see `runBoundaryHandlers`. */
 	async emitBoundary(
 		baseEvent: BoundaryBaseEvent,
 		buildContext: (entries: SessionBoundaryDraft[]) => BoundaryContextPreview | Promise<BoundaryContextPreview>,
+		sessionContext?: () => () => BoundaryContextPreview,
 	): Promise<BoundaryDispatchResult> {
 		return runResourceRegistrationBatch(
 			this.runtime,
 			() =>
-				runBoundaryHandlers(this.extensions, this.createContext(), baseEvent, buildContext, (error) =>
-					this.emitError(error),
+				runBoundaryHandlers(
+					this.extensions,
+					this.createContext(),
+					baseEvent,
+					buildContext,
+					(error) => this.emitError(error),
+					sessionContext,
 				),
 			true,
 		);
