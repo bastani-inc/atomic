@@ -140,7 +140,8 @@ fn an_event_the_journal_dropped_still_says_the_watcher_has_news_7133() {
 
 #[test]
 fn drains_deliver_what_a_full_journal_scan_delivers_7133() {
-	// A seeded walk of events of three owners and drains of two watchers of one of them.
+	// A seeded walk of events of three owners, drains of two watchers of one of them, and failures of those watchers:
+	// a wake whose callback threw, or a host that could not apply a drain it ran itself.
 	let mut seed: u64 = 7133;
 	let mut next = || {
 		seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -152,6 +153,7 @@ fn drains_deliver_what_a_full_journal_scan_delivers_7133() {
 		[actor.watch(&owners[0], None).unwrap().0, actor.watch(&owners[0], None).unwrap().0];
 	let mut delivered = 0;
 	let mut resets = 0;
+	let mut failures = 0;
 	for step in 0..20_000 {
 		match next() % 100 {
 			0 | 1 => {
@@ -166,7 +168,11 @@ fn drains_deliver_what_a_full_journal_scan_delivers_7133() {
 					.collect();
 				match expected {
 					None => {
-						assert!(drained.reset, "step {step}: a watcher behind the journal resets");
+						assert!(news, "step {step}: a watcher that failed or fell behind has news");
+						assert!(
+							drained.reset,
+							"step {step}: a watcher that failed or fell behind resets"
+						);
 						resets += 1;
 					},
 					Some(expected) => {
@@ -181,6 +187,15 @@ fn drains_deliver_what_a_full_journal_scan_delivers_7133() {
 					},
 				}
 			},
+			2 => {
+				let watch = &watches[next() % 2];
+				if next() % 2 == 0 {
+					actor.subscription_failed(watch);
+				} else {
+					actor.mark_failed(watch).unwrap();
+				}
+				failures += 1;
+			},
 			_ => {
 				let index = next() % 3;
 				admit(&actor, &owners[index], &format!("op-{step}"));
@@ -188,8 +203,8 @@ fn drains_deliver_what_a_full_journal_scan_delivers_7133() {
 		}
 	}
 	assert!(
-		delivered > 1_000 && resets > 10,
-		"the walk delivered events ({delivered}) and resets ({resets})"
+		delivered > 1_000 && resets > 10 && failures > 10,
+		"the walk delivered events ({delivered}), resets ({resets}) and failures ({failures})"
 	);
 }
 
@@ -339,4 +354,55 @@ fn a_forged_stale_or_disposed_lease_is_refused_by_the_news_check_as_by_a_drain_7
 	assert_eq!(refusal(actor.changed(&watch)), refusal(actor.drain(&watch)));
 	// The other owner's own watcher still sees its news.
 	assert!(actor.changed(&theirs).unwrap());
+}
+
+#[test]
+fn a_watcher_marked_failed_after_a_drain_it_could_not_apply_resets_on_its_next_drain() {
+	let actor = Actor::new();
+	let mine = owner(&actor, "mine");
+	let (watch, _) = actor.watch(&mine, None).unwrap();
+	let (beside, _) = actor.watch(&mine, None).unwrap();
+	admit(&actor, &mine, "lost");
+	// The host drains the task's admission, then fails to apply it: the event is gone from the journal's view.
+	let unapplied = actor.drain(&watch).unwrap();
+	assert_eq!(unapplied.events.len(), 1);
+	assert!(!actor.changed(&watch).unwrap(), "nothing new after the drain");
+	actor.mark_failed(&watch).unwrap();
+	assert!(actor.changed(&watch).unwrap(), "a failed watcher has news");
+	let recovered = actor.drain(&watch).unwrap();
+	assert!(recovered.reset && recovered.failed, "the next drain resets");
+	let snapshot = recovered.snapshot.expect("a reset carries the owner's snapshot");
+	assert_eq!(
+		snapshot.tasks.len(),
+		1,
+		"the snapshot holds the task whose admission was not applied"
+	);
+	assert!(!actor.drain(&watch).unwrap().reset, "one reset, then events again");
+	// The other watcher of the same owner is not affected.
+	let other = actor.drain(&beside).unwrap();
+	assert!(!other.reset && other.events.len() == 1);
+}
+
+#[test]
+fn a_forged_stale_or_disposed_lease_cannot_mark_a_watcher_failed() {
+	let actor = Actor::new();
+	let mine = owner(&actor, "mine");
+	let other = owner(&actor, "other");
+	let (watch, _) = actor.watch(&mine, None).unwrap();
+	let (theirs, _) = actor.watch(&other, None).unwrap();
+	let forged = SubscriptionLease { cap: watch.cap.clone(), index: theirs.index };
+	assert_eq!(refusal(actor.mark_failed(&forged)).as_deref(), Some("OwnerClosed"));
+	assert_eq!(refusal(actor.mark_failed(&forged)), refusal(actor.drain(&forged)));
+	let stale = SubscriptionLease {
+		cap: Cap { generation: watch.cap.generation + 1, ..watch.cap.clone() },
+		index: watch.index,
+	};
+	assert_eq!(refusal(actor.mark_failed(&stale)).as_deref(), Some("StaleGeneration"));
+	assert_eq!(refusal(actor.mark_failed(&stale)), refusal(actor.drain(&stale)));
+	// Neither refusal touched the other owner's watcher: it has nothing new and does not reset.
+	assert!(!actor.changed(&theirs).unwrap());
+	assert!(!actor.drain(&theirs).unwrap().reset);
+	actor.dispose_subscription(&watch);
+	assert_eq!(refusal(actor.mark_failed(&watch)).as_deref(), Some("OwnerClosed"));
+	assert_eq!(refusal(actor.mark_failed(&watch)), refusal(actor.drain(&watch)));
 }

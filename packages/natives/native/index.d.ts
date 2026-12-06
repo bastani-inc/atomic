@@ -231,6 +231,12 @@ export declare class TaskSupervisor {
    * a host may ask it often (#7133).
    */
   ownerTasksChanged(lease: SubscriptionLease): {ok:true,value:boolean}|{ok:false,error:TaskFailure}
+  /**
+   * Makes the next drain of `lease` a reset, with the owner's snapshot instead of events, as after a wake whose
+   * callback threw. For a host that could not apply a drain it ran itself, such as one from a timer: the events of
+   * that drain are then not lost (#7133). Refuses what `drainOwnerTasks` refuses.
+   */
+  markSubscriptionFailed(lease: SubscriptionLease): {ok:true,value:undefined}|{ok:false,error:TaskFailure}
   drainOwnerTasks(lease: SubscriptionLease): {ok:true,value:SubscriptionDrain}|{ok:false,error:TaskFailure}
   disposeSubscription(lease: SubscriptionLease): void
 }
