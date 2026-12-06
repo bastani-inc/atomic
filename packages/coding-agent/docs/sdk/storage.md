@@ -17,7 +17,7 @@ Before you configure session storage in the SDK, confirm that you have:
 
 ## Choose a session storage option
 
-By default, Atomic persists sessions in local SQLite at `~/.atomic/workflows/journal.sqlite` with the `session_` table prefix. The following table compares the four session storage options available in the SDK:
+By default, Atomic persists sessions in local SQLite at `~/.atomic/workflows/journal.sqlite` with session tables named `session_*` (or `<prefix>session_*` when you pass a custom `prefix`). The following table compares the four session storage options available in the SDK:
 
 | Session storage | Package | How to pass it | Best for |
 | --- | --- | --- | --- |
@@ -219,11 +219,11 @@ Before connecting from an SDK host, verify these prerequisites:
 - **Table prefix rules:** On PostgreSQL, `prefix` must be lowercase and at most 24 characters (`POSTGRES_MAX_STORAGE_PREFIX_LENGTH`). Uppercase or longer prefixes fail with `StoragePrefixError`.
 - **Owner-role migrations:** Run `atomic storage migrate` once as the database owner role before connecting with a least-privilege runtime role. See [Set up the database](/storage/postgres#set-up-the-database).
 
-If you are migrating older libSQL or Turso sessions (removed in Atomic 0.10.11 along with `@bastani/atomic-storage-libsql`, `teamProfileSelection()`, and `LIBSQL_ADAPTER_PACKAGE`), see [Moving off libSQL](/storage#moving-off-libsql).
+If you're migrating older libSQL or Turso sessions (removed in Atomic 0.10.11 along with `@bastani/atomic-storage-libsql`; `teamProfileSelection()` and `LIBSQL_ADAPTER_PACKAGE` remain only as deprecated compatibility stubs where `teamProfileSelection()` throws `TeamProfileConfigError` with code `libsql-removed`), see [Moving off libSQL](/storage#moving-off-libsql).
 
 #### Option A: Caller-owned `openPostgresDatabase()` (recommended)
 
-Use `openPostgresDatabase()` when your SDK host shares one connection pool across sessions. Pass a username-only URL (embedded passwords reject with `credential-in-url`). Supply `password` as a string or an async callback called per new connection for secret rotation, or use cloud IAM with `auth: "azure-entra" | "aws-iam" | "gcp-iam"` while omitting `password` (passing both fails with `conflicting-token`):
+Use `openPostgresDatabase()` when your SDK host shares one connection pool across sessions. Pass a username-only URL (embedded passwords reject with `credential-in-url`). Supply `password` as a string or an async callback called for each connection opened for secret rotation, or use cloud IAM with `auth: "azure-entra" | "aws-iam" | "gcp-iam"` while omitting `password` (passing both fails with `conflicting-token`):
 
 ```typescript
 import { readFile } from "node:fs/promises";
@@ -436,7 +436,7 @@ Follow these ownership rules to prevent handle leaks and write-after-close error
 - **Strict close order:** Always close in order: `await runtime.dispose()` (or `await session.dispose()`), then `await store.close()`, then `await database.close()`.
 - **`SqlSessionStore.close()` semantics:** Closing a `SqlSessionStore` leaves the underlying caller-owned `SqliteDatabase` open so other stores can keep using it. Calling `store.close()` a second time throws `StoreClosedError`. (Stores opened by `StorageProvider` wrap `close()` idempotently and close provider-owned databases when the last store closes.)
 - **Avoid implicit store ownership with `SessionManager.create(cwd)`:** Calling `SessionManager.create(cwd)` or `SessionManager.continueRecent(cwd)` without a `SessionStore` resolves and opens an internal store on your behalf, and neither `createAgentSession()` nor `createAgentSessionRuntime()` closes that store on `dispose()`. In long-lived SDK hosts, always open the `SessionStore` explicitly (or pass `sessionStore` or `storage` directly to `createAgentSession()`).
-- **Await every write:** Await every `SessionManager` mutation (`appendMessage`, `appendCustomEntry`, `appendSessionInfo`, and related methods). There is no `flush()` method. See [`SessionManager` API](/session-format#sessionmanager-api).
+- **Await every write:** Await every `SessionManager` mutation (`appendMessage`, `appendCustomEntry`, `appendSessionInfo`, and related methods). `SessionManager` has no `flush()` method. See [`SessionManager` API](/session-format#sessionmanager-api).
 
 ## Resolve stores with `resolveSessionStore()` and `StorageProvider`
 
@@ -493,7 +493,7 @@ When `createAgentSession()` selects a session store, the first configured source
 1. `sessionManager` (caller-owned `SessionManager`).
 2. `sessionStore` (`SessionStore` instance or tagged `StorageSelection`: `{ kind: "sqlite", path, prefix? }`, `{ kind: "jsonl", dir }`, `{ kind: "memory" }`, `{ kind: "database", database, prefix? }`, or `{ kind: "adapter", module, options?, secrets?, prefix? }`).
 3. `storage` (`settings.json` shape: `{ path, prefix? }`, `{ database, prefix? }`, `{ memory: true }`, or `{ adapter, options?, secrets?, prefix? }`. Doesn't accept `{ dir }`; use `sessionStore: { kind: "jsonl", dir }` for JSONL).
-4. Process overrides (`ATOMIC_SESSIONS_STORAGE`, `ATOMIC_STORAGE`, `--storage`, `--storage-file`; see [Selecting storage per process](/storage#selecting-storage-per-process)).
+4. Process overrides (`--storage` / `--storage-file`, `ATOMIC_SESSIONS_STORAGE`, `ATOMIC_CODING_AGENT_SESSION_DIR`, then `ATOMIC_STORAGE`; see [Selecting storage per process](/storage#selecting-storage-per-process)).
 5. Settings (`sessions.storage`, then top-level `storage`).
 6. Default local SQLite (`~/.atomic/workflows/journal.sqlite`).
 
@@ -614,7 +614,7 @@ registerSqliteDatabaseConformance(
 );
 ```
 
-## Troubleshooting
+## Troubleshoot SDK storage
 
 Use the following table to resolve common SDK storage issues:
 
