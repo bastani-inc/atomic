@@ -1,3 +1,4 @@
+import { isProxy } from "node:util/types";
 import type { AgentMessage } from "@bastani/atomic-agent-core";
 import type { Message } from "@bastani/atomic-ai/compat";
 import { describe, expect, it } from "vitest";
@@ -12,6 +13,7 @@ import {
 	ToolPairing,
 } from "../src/core/messages.ts";
 import { buildSessionProjection, SessionManager } from "../src/core/session-manager.ts";
+import { reopenedCompletionName } from "../src/core/tasks/reopened-completion.ts";
 import { createHarness } from "./suite/harness.ts";
 
 // Each request of a conversation reuses what the previous request built. These tests drive the reuse through random
@@ -295,9 +297,43 @@ function shape(projection: ReturnType<typeof projectAgain>): string {
 	return JSON.stringify({
 		entries: projection.entries.map(({ sourceEntry, messages }) => [sourceEntry.id, messages]),
 		messages: projection.messages,
+		// The header a reopened card of the old shape shows is kept beside the message, not in it.
+		names: projection.messages.map((message) =>
+			message.role === "custom" ? (reopenedCompletionName(message, isProxy) ?? null) : null,
+		),
 		thinkingLevel: projection.thinkingLevel,
 		model: projection.model,
 	});
+}
+
+/**
+ * A task completion's card as an old release saved it: no result, a notice without its line or agent name, and only
+ * its title to say which subagent stopped. Its header comes from the completion's intent, wherever that is saved.
+ */
+function oldCompletionCard(completionId: string, taskId: string, name: string) {
+	const title = `Subagent ${name} killed (non-resumable): paused · awaiting resume: A`;
+	return {
+		content: title,
+		details: { completionId, notification: { title, status: "cancelled", preview: "", taskId, taskKind: "agent" } },
+	};
+}
+
+/** The intent that settles a completion as cancelled by its user, which names the old card's subagent. */
+function cancelledIntent(completionId: string, taskId: string) {
+	return { completionId, taskId, result: { kind: "cancelled", cause: "user" } };
+}
+
+/** A task completion's card as this release saves it, with its result, which never reads an intent. */
+function completionCard(completionId: string, taskId: string) {
+	const title = `Subagent worker completed: ${taskId}`;
+	return {
+		content: title,
+		details: {
+			completionId,
+			notification: { title, status: "completed", preview: "", taskId, taskKind: "agent", agentName: "worker" },
+			result: { kind: "completed", output: {} },
+		},
+	};
 }
 
 async function randomOperation(next: Random, manager: SessionManager, time: () => number): Promise<void> {
@@ -315,8 +351,19 @@ async function randomOperation(next: Random, manager: SessionManager, time: () =
 		await manager.appendThinkingLevelChange(pick(next, ["low", "high"]));
 	} else if (roll < 0.57) {
 		await manager.appendModelChange("faux", pick(next, ["one", "two"]));
-	} else if (roll < 0.63) {
+	} else if (roll < 0.6) {
 		await manager.appendCustomEntry(pick(next, ["note", "task-completion-intent"]), { completionId: "c1" });
+	} else if (roll < 0.66) {
+		const completion = pick(next, ["c2", "c3"]);
+		const task = `t-${completion}`;
+		const kind = pick(next, ["old card", "card", "intent"] as const);
+		if (kind === "intent") {
+			await manager.appendCustomEntry("task-completion-intent", cancelledIntent(completion, task));
+		} else {
+			const card =
+				kind === "card" ? completionCard(completion, task) : oldCompletionCard(completion, task, "worker");
+			await manager.appendCustomMessageEntry("task-completion", card.content, true, card.details);
+		}
 	} else if (roll < 0.7) {
 		await manager.appendCustomMessageEntry(
 			pick(next, ["notice", "task-completion"]),
@@ -341,6 +388,32 @@ async function randomOperation(next: Random, manager: SessionManager, time: () =
 }
 
 describe("a session's request projection, extended after appends", () => {
+	it("extends over a task completion's intent and card, keeping the earlier cards", async () => {
+		const manager = SessionManager.inMemory();
+		await manager.appendMessage({ role: "user", content: "ask", timestamp: 1 });
+		const first = completionCard("c1", "t1");
+		await manager.appendCustomMessageEntry("task-completion", first.content, true, first.details);
+		const card = manager.buildRequestProjection().messages.at(-1);
+		await manager.appendCustomEntry("task-completion-intent", { completionId: "c2", taskId: "t2" });
+		const second = completionCard("c2", "t2");
+		await manager.appendCustomMessageEntry("task-completion", second.content, true, second.details);
+		const projected = manager.buildRequestProjection();
+		expect(projected.messages.at(-2)).toBe(card);
+		expect(shape(projected)).toBe(shape(projectAgain(manager)));
+	});
+
+	it("projects the branch again for a card of the old shape, which takes its name from an intent before it", async () => {
+		const manager = SessionManager.inMemory();
+		await manager.appendMessage({ role: "user", content: "ask", timestamp: 1 });
+		manager.buildRequestProjection();
+		await manager.appendCustomEntry("task-completion-intent", cancelledIntent("c1", "t1"));
+		const old = oldCompletionCard("c1", "t1", "worker ops");
+		await manager.appendCustomMessageEntry("task-completion", old.content, true, old.details);
+		const projected = manager.buildRequestProjection();
+		expect(reopenedCompletionName(projected.messages.at(-1) as never, isProxy)).toBe("worker ops");
+		expect(shape(projected)).toBe(shape(projectAgain(manager)));
+	});
+
 	it("gives each reader its own card, while each request keeps the same one", async () => {
 		const manager = SessionManager.inMemory();
 		await manager.appendMessage({ role: "user", content: "ask", timestamp: 1 });

@@ -27,7 +27,7 @@ import {
 	walkSessionParents,
 } from "./storage/session/parent-links.js";
 import type { SessionRecoveryState } from "./storage/session/types.js";
-import { ReopenedCompletionHeaders } from "./tasks/reopened-completion.js";
+import { legacyCompletionTarget, ReopenedCompletionHeaders } from "./tasks/reopened-completion.js";
 
 /** Build the single context message a durable entry contributes, if any. */
 function contextMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
@@ -350,7 +350,12 @@ export function buildSessionProjection(
 	return { entries: projected, messages: projected.flatMap((entry) => entry.messages), thinkingLevel, model };
 }
 
-/** Whether the messages `entry` contributes depend on it alone, never on entries after it or on what it follows. */
+/**
+ * Whether the messages `entry` contributes depend on it alone, never on entries after it or on what it follows. A task
+ * completion's intent contributes nothing, and a card names its subagent only from intents saved before it, so neither
+ * changes what an earlier entry contributes. Only a card of the old shape (`legacyCompletionTarget`) depends on what
+ * it follows: its header comes from those earlier intents.
+ */
 function projectsAlone(entry: SessionEntry): boolean {
 	switch (entry.type) {
 		case "message":
@@ -360,12 +365,10 @@ function projectsAlone(entry: SessionEntry): boolean {
 		case "label":
 		case "session_info":
 		case "branch_summary":
-			return true;
-		// A completion's intent and its legacy notice are read together across the branch.
 		case "custom":
-			return entry.customType !== "task-completion-intent";
+			return true;
 		case "custom_message":
-			return entry.customType !== "task-completion";
+			return entry.customType !== "task-completion" || legacyCompletionTarget(entry, isProxy) === undefined;
 		default:
 			return false;
 	}
@@ -374,8 +377,9 @@ function projectsAlone(entry: SessionEntry): boolean {
 /**
  * The model projection of a branch that continues `projection`'s branch with `appended`, the same as projecting the
  * longer branch again: each appended entry adds its own messages, and the latest model and thinking level it records.
- * Undefined when an appended entry can change what earlier entries contribute, such as a compaction, a context edit
- * or a task completion's record, or when a context edit targets an appended entry (`editedIds`).
+ * Undefined when an appended entry can change what earlier entries contribute, such as a compaction or a context
+ * edit, when an appended task-completion card of the old shape reads earlier entries, or when a context edit targets
+ * an appended entry (`editedIds`).
  */
 export function extendModelProjection(
 	projection: SessionProjection,
