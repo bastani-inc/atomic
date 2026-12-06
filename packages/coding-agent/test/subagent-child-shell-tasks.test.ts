@@ -542,6 +542,54 @@ test("a subagent's shell notice reaches only that subagent: while it runs, and w
 	assert.equal(keptChildNoticeCount(parent.getAgentTaskHost(), childId), 0);
 });
 
+test("an ended subagent's shell notice waits for its next run across a restart and holds back no other subagent's (#7111)", async () => {
+	const root = tempRoot();
+	const sessionDir = join(root, "sessions");
+	const manager = await SessionManager.create(root, sessionDir);
+	const parent = await newSession(root, { sessionManager: manager });
+	await parent.sendCustomMessage({ customType: "note", content: "saved", display: true }, { triggerTurn: false });
+	const ended = await childOf(parent, root);
+	const endedId = ended.child.sessionManager.getSessionId();
+	const running = await childOf(parent, root);
+	const endedShell = await startBackground(ended.child, nativeShell);
+	const runningShell = await startBackground(running.child, nativeShell);
+	ended.endExecution();
+	await ended.child.closeSessionTasks();
+	ended.child.dispose();
+
+	// The ended subagent's shell finishes first: its notice waits for it, and the running subagent's goes on.
+	await release(parent, endedShell);
+	await vi.waitFor(() => assert.equal(keptChildNoticeCount(parent.getAgentTaskHost(), endedId), 1), {
+		timeout: 10000,
+	});
+	await release(parent, runningShell);
+	await vi.waitFor(() => assert.ok(acknowledgedBy(parent, runningShell)), { timeout: 10000 });
+	assert.equal(completionNotices(running.child, runningShell), 1);
+	assert.equal(acknowledgedBy(parent, endedShell), false, "the ended subagent's notice still waits for it");
+
+	// Atomic stops and the parent reopens: the notice is still waiting, and reaches the subagent once when it runs again.
+	running.endExecution();
+	await running.child.closeSessionTasks();
+	running.child.dispose();
+	await parent.closeSessionTasks();
+	parent.dispose();
+	const file = manager.getSessionFile();
+	assert.ok(file);
+	const reopened = await newSession(root, { sessionManager: await SessionManager.open(file, sessionDir) });
+	await reopened.startPendingRecovery("resume");
+	await vi.waitFor(() => assert.equal(keptChildNoticeCount(reopened.getAgentTaskHost(), endedId), 1), {
+		timeout: 10000,
+	});
+	assert.equal(acknowledgedBy(reopened, endedShell), false);
+
+	const resumed = await resumeChild(reopened, root, ended.child);
+	await vi.waitFor(() => assert.ok(acknowledgedBy(reopened, endedShell)), { timeout: 10000 });
+	assert.equal(completionNotices(resumed, endedShell), 1, "the subagent gets the notice once");
+	assert.equal(completionNotices(running.child, endedShell), 0, "no other subagent gets it");
+	assert.equal(completionNotices(reopened, endedShell), 0, "the parent never gets it");
+	assert.equal(keptChildNoticeCount(reopened.getAgentTaskHost(), endedId), 0);
+});
+
 test("a subagent gets its shell's notice while its parent waits on a detached call, and the parent's own notice waits (#7111)", async () => {
 	const root = tempRoot();
 	const parent = await newSession(root);
