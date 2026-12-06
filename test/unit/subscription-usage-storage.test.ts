@@ -340,10 +340,9 @@ test("closing the session store does not wait out a usage write the store refuse
 	}
 });
 
-test("closing stops waiting for a usage write that never finishes after 5 seconds and warns once (#6849)", async () => {
-	const root = makeTempDirectory("atomic-usage-close-");
-	const database = await openNodeSqliteDatabase(join(root, "session.sqlite"));
-	const stuck = new Proxy(database, {
+/** `database`, where every statement and transaction stays pending forever: a store that stopped answering. */
+function stuckDatabase(database: SqliteDatabase): SqliteDatabase {
+	return new Proxy(database, {
 		get(target, key) {
 			const value = Reflect.get(target, key, target) as unknown;
 			if (typeof value !== "function") return value;
@@ -352,7 +351,14 @@ test("closing stops waiting for a usage write that never finishes after 5 second
 				: value.bind(target);
 		},
 	});
-	const store = new UsageObservationStore(stuck);
+}
+
+const debugModule = "../../packages/coding-agent/src/core/debug.ts";
+
+test("closing stops waiting for a usage write that never finishes after 5 seconds and warns once (#6849)", async () => {
+	const root = makeTempDirectory("atomic-usage-close-");
+	const database = await openNodeSqliteDatabase(join(root, "session.sqlite"));
+	const store = new UsageObservationStore(stuckDatabase(database));
 	const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
 	vi.stubEnv("ATOMIC_CODING_AGENT_DIR", root);
 	vi.stubEnv("ATOMIC_DEBUG", "1");
@@ -372,18 +378,85 @@ test("closing stops waiting for a usage write that never finishes after 5 second
 		const [message, options] = warning.mock.calls[0]!;
 		assert.deepEqual(options, { code: "ATOMIC_USAGE_NOT_SAVED" });
 		assert.match(String(message), /^Subscription usage figures may not be saved: node-sqlite at .*session\.sqlite/);
-		// Atomic's own processes do not print process warnings, so the debug log records it too.
-		const records = (await readFile(join(root, "atomic-debug.log"), "utf8"))
-			.trim()
-			.split("\n")
-			.map((line) => JSON.parse(line) as { area: string; event: string; data: Record<string, unknown> });
-		assert.deepEqual(
-			records.map(({ area, event, data }) => [area, event, data.adapter, data.waitedMs]),
-			[["storage", "usage-not-saved", "node-sqlite", 5_000]],
-		);
+		// Atomic's own processes do not print process warnings, so the debug log records it too, soon after.
+		vi.useRealTimers();
+		await vi.waitFor(async () => {
+			const records = (await readFile(join(root, "atomic-debug.log"), "utf8"))
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line) as { area: string; event: string; data: Record<string, unknown> });
+			assert.deepEqual(
+				records.map(({ area, event, data }) => [area, event, data.adapter, data.waitedMs]),
+				[["storage", "usage-not-saved", "node-sqlite", 5_000]],
+			);
+		});
 	} finally {
 		vi.useRealTimers();
 		vi.unstubAllEnvs();
+		warning.mockRestore();
+		await database.close();
+		removeTempDirectory(root);
+	}
+});
+
+test("closing does not wait for a debug log that cannot take the record of an unsaved usage write (#6849)", async () => {
+	const root = makeTempDirectory("atomic-usage-close-");
+	const database = await openNodeSqliteDatabase(join(root, "session.sqlite"));
+	const store = new UsageObservationStore(stuckDatabase(database));
+	const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+	const reportDebugAsync = vi.fn(() => new Promise<void>(() => {}));
+	vi.doMock(debugModule, () => ({ reportDebugAsync }));
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	try {
+		store.enqueue("openai", async () => ["account-key", observedUsage]);
+		let drained = false;
+		const drain = store.drain().then(() => {
+			drained = true;
+		});
+		await vi.advanceTimersByTimeAsync(5_000);
+		assert.equal(drained, true, "close waited for the debug log");
+		await drain;
+		vi.useRealTimers();
+		await vi.waitFor(() => assert.equal(reportDebugAsync.mock.calls.length, 1));
+		assert.deepEqual(reportDebugAsync.mock.calls[0], [
+			"storage",
+			"usage-not-saved",
+			{ adapter: "node-sqlite", location: database.descriptor.location, waitedMs: 5_000 },
+		]);
+	} finally {
+		vi.useRealTimers();
+		vi.doUnmock(debugModule);
+		warning.mockRestore();
+		await database.close();
+		removeTempDirectory(root);
+	}
+});
+
+test("closing finishes when the debug output cannot load for an unsaved usage write (#6849)", async () => {
+	const root = makeTempDirectory("atomic-usage-close-");
+	const database = await openNodeSqliteDatabase(join(root, "session.sqlite"));
+	const store = new UsageObservationStore(stuckDatabase(database));
+	const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+	const unhandled: unknown[] = [];
+	const onUnhandled = (reason: unknown) => unhandled.push(reason);
+	process.on("unhandledRejection", onUnhandled);
+	vi.doMock(debugModule, () => {
+		throw new Error("debug output unavailable");
+	});
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	try {
+		store.enqueue("openai", async () => ["account-key", observedUsage]);
+		const drain = store.drain();
+		await vi.advanceTimersByTimeAsync(5_000);
+		await drain;
+		assert.equal(warning.mock.calls.length, 1);
+		vi.useRealTimers();
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		assert.deepEqual(unhandled, []);
+	} finally {
+		vi.useRealTimers();
+		vi.doUnmock(debugModule);
+		process.off("unhandledRejection", onUnhandled);
 		warning.mockRestore();
 		await database.close();
 		removeTempDirectory(root);

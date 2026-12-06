@@ -123,7 +123,7 @@ export class UsageObservationStore {
 		try {
 			let writing: Promise<void> | undefined = this.writing;
 			while (writing) {
-				if ((await Promise.race([writing.catch(() => {}), cap])) === "cap") return await this.reportUnsaved();
+				if ((await Promise.race([writing.catch(() => {}), cap])) === "cap") return this.reportUnsaved();
 				// A loop that ended leaves `writing` unset, or set to the loop an observation queued meanwhile started.
 				writing = this.writing === writing ? undefined : this.writing;
 			}
@@ -134,18 +134,20 @@ export class UsageObservationStore {
 
 	/**
 	 * A process warning for programs that use Atomic as a library, and a `storage` record in the debug log, because
-	 * Atomic's own processes do not print process warnings.
+	 * Atomic's own processes do not print process warnings. Close never waits for the record: the debug log writes what
+	 * is queued as the process exits, and one that cannot be written must not hold the store open.
 	 */
-	private async reportUnsaved(): Promise<void> {
+	private reportUnsaved(): void {
 		const { adapter, location } = this.database.descriptor;
 		process.emitWarning(
 			`Subscription usage figures may not be saved: ${adapter} at ${location} had not saved them ${CLOSE_DRAIN_MS / 1000} seconds after the session closed. The next model response for the account records them again.`,
 			{ code: "ATOMIC_USAGE_NOT_SAVED" },
 		);
-		const { reportDebugAsync } = await import("../../debug.ts");
-		await reportDebugAsync("storage", "usage-not-saved", { adapter, location, waitedMs: CLOSE_DRAIN_MS }).catch(
-			() => {},
-		);
+		void import("../../debug.ts")
+			.then(({ reportDebugAsync }) =>
+				reportDebugAsync("storage", "usage-not-saved", { adapter, location, waitedMs: CLOSE_DRAIN_MS }),
+			)
+			.catch(() => {});
 	}
 
 	enqueue(slot: string, observation: () => Promise<readonly [string, StoredUsage] | undefined>): void {
