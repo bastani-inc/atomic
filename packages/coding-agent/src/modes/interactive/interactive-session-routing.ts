@@ -83,11 +83,22 @@ export function showFilesRestoreOutcome(
 	}
 }
 
+/** Whether a move's result carries a failed restore of files, whose message says what happened to the worktree. */
+function failedToRestoreFiles(result: unknown): boolean {
+	return (
+		typeof result === "object" && result !== null && (result as FilesRestoreOutcome).filesRestoreError !== undefined
+	);
+}
+
+interface FilesRestoreOutcome {
+	readonly filesRestoreError?: FilesRestoreError;
+}
+
 /**
  * Runs `restore`, a move that restores files, with the terminal UI out of the worktree while the restore's saves detach
  * it (macOS and Windows): it stops watching git there and, when an engine runs the session, leaves the folder, since
- * either keeps Windows from detaching it. Afterwards it goes back in once the worktree is mounted again, and says so
- * when it isn't.
+ * either keeps Windows from detaching it. Afterwards it checks that the worktree is mounted again and goes back in;
+ * when it isn't, it stays out and gives the command that mounts it, unless the failed restore already said so.
  */
 export async function outsideWorktreeWhileRestoring<T>(
 	mode: InteractiveModeBase,
@@ -97,14 +108,19 @@ export async function outsideWorktreeWhileRestoring<T>(
 	if (worktree?.saveMayDetach !== true) return await restore();
 	mode.footerDataProvider.pauseGitWatching();
 	let left = false;
+	let result: T | undefined;
 	try {
 		// A session in this process moves it out of the folder for each save itself; an engine's host leaves on its own.
 		left = runsInteractiveEngine(mode.runtimeHost) && leaveWorktreeFolder(worktree);
-		return await restore();
+		result = await restore();
+		return result;
 	} finally {
-		if (!left || (await returnToWorktreeFolder({ checkMount: true })) === "back") {
+		const mounted = left
+			? (await returnToWorktreeFolder({ checkMount: true })) === "back"
+			: await worktree.showsWorktreeImage().catch(() => false);
+		if (mounted) {
 			mode.footerDataProvider.resumeGitWatching();
-		} else {
+		} else if (!failedToRestoreFiles(result)) {
 			const mountAgain = commandInFolder(
 				dirname(worktree.folder),
 				`atomic snapshots restore --chain ${quoteShellWord(worktree.chain)} --into ${quoteShellWord(worktree.folder)}`,
