@@ -48,8 +48,12 @@ afterEach(() => {
 	for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
+/** Images mounted by folder, as the controller of the latest worktree set up here reports them. */
+let mountedByFolder = new Map<string, string>();
+
 function mountController(): SnapshotMountController {
 	const mounted = new Map<string, string>();
+	mountedByFolder = mounted;
 	return {
 		async createImage({ imagePath, sizeBytes }) {
 			writeFileSync(imagePath, Buffer.alloc(sizeBytes, 0));
@@ -157,6 +161,19 @@ describe("a restore installs the new image only where nothing else is at its pat
 				`to "${backup}" couldn't be put back safely: that name no longer holds the file the restore moved there, or a ` +
 				`file took its place at "${env.imageB}". Nothing was mounted or deleted. Check the files at both names: keep ` +
 				`the one that holds your work at "${env.imageB}", then retry.`,
+		);
+	});
+
+	test("a folder that has another disk image mounted is refused, naming the image", async () => {
+		const env = await behindHead();
+		const other = join(env.root, "other.img");
+		mountedByFolder.set(resolve(env.workB), other);
+		const error = await refusal(restoreSnapshot({ cwd: env.workB, chain: CHAIN, force: true, ...env.common }));
+		assert.equal(error.code, "chain-conflict");
+		assert.equal(
+			error.message,
+			`"${env.workB}" already has another disk image mounted ("${other}"); restoring here would hide or detach it. ` +
+				"Unmount it first, or restore into another directory with --into.",
 		);
 	});
 
