@@ -42,6 +42,8 @@ export const ENV_SNAPSHOTS_COMPRESSION = "ATOMIC_SNAPSHOTS_COMPRESSION";
 export const ENV_SNAPSHOTS_BASE_CACHE_DIR = "ATOMIC_SNAPSHOTS_BASE_CACHE_DIR";
 export const ENV_SNAPSHOTS_IMAGE_DIR = "ATOMIC_SNAPSHOTS_IMAGE_DIR";
 export const ENV_SNAPSHOTS_MOUNT_HELPER = "ATOMIC_SNAPSHOTS_MOUNT_HELPER";
+export const ENV_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR = "ATOMIC_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR";
+export const ENV_SNAPSHOTS_MOUNT_HELPER_SLOT_DIR = "ATOMIC_SNAPSHOTS_MOUNT_HELPER_SLOT_DIR";
 export const ENV_SNAPSHOTS_EXPECT = "ATOMIC_SNAPSHOTS_EXPECT";
 export const ENV_SNAPSHOTS_SETTINGS_SOURCES = "ATOMIC_SNAPSHOTS_SETTINGS_SOURCES";
 
@@ -184,6 +186,8 @@ export interface RawSnapshotSettingsInput {
 	readonly baseCacheDir?: string;
 	readonly imageDir?: string;
 	readonly mountHelper?: string;
+	readonly mountHelperImageDir?: string;
+	readonly mountHelperSlotDir?: string;
 	/** Env/CLI/SDK only; refused if placed in settings.json. */
 	readonly credentialFile?: string;
 	/** SDK/RPC only; refused if placed in settings.json. */
@@ -252,6 +256,10 @@ export interface ResolvedSnapshotStorageConfig {
 	readonly imageDirSource: SnapshotSettingLayer;
 	readonly mountHelper?: string;
 	readonly mountHelperSource: SnapshotSettingLayer;
+	/** The mount helper's images folder: an image it attaches or checkpoints is `<mountHelperImageDir>/<imageId>.img`. */
+	readonly mountHelperImageDir?: string;
+	/** The mount helper's slots folder: it mounts an image at `<mountHelperSlotDir>/<slot>.root`. */
+	readonly mountHelperSlotDir?: string;
 	readonly removedSettings: readonly SnapshotRemovedSettingNotice[];
 	readonly credentialFile?: string;
 	readonly credentialFileSource: SnapshotSettingLayer;
@@ -269,7 +277,8 @@ export interface ResolvedSnapshotStorageConfig {
 	readonly encryption?: SnapshotEncryptionOptions;
 }
 
-function resolveSnapshotLocalPath(rawPath: string, cwd: string): string {
+/** A local path from snapshot settings, as Atomic finds it: `~` is the home folder, and a relative path is under `cwd`. */
+export function resolveSnapshotLocalPath(rawPath: string, cwd: string): string {
 	const trimmed = rawPath.trim();
 	if (trimmed === "~") return homedir();
 	if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
@@ -383,6 +392,8 @@ export function resolveSnapshotStorageConfig(
 		baseCacheDir: env[ENV_SNAPSHOTS_BASE_CACHE_DIR]?.trim() || undefined,
 		imageDir: env[ENV_SNAPSHOTS_IMAGE_DIR]?.trim() || undefined,
 		mountHelper: env[ENV_SNAPSHOTS_MOUNT_HELPER]?.trim() || undefined,
+		mountHelperImageDir: env[ENV_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR]?.trim() || undefined,
+		mountHelperSlotDir: env[ENV_SNAPSHOTS_MOUNT_HELPER_SLOT_DIR]?.trim() || undefined,
 	};
 
 	const layers: readonly {
@@ -622,6 +633,15 @@ export function resolveSnapshotStorageConfig(
 			? mountHelperPicked.value.trim()
 			: undefined;
 
+	const mountHelperDir = (key: "mountHelperImageDir" | "mountHelperSlotDir"): string | undefined => {
+		const picked = pick(key);
+		return typeof picked.value === "string" && picked.value.trim() !== ""
+			? resolveSnapshotLocalPath(picked.value, cwd)
+			: undefined;
+	};
+	const mountHelperImageDir = mountHelperDir("mountHelperImageDir");
+	const mountHelperSlotDir = mountHelperDir("mountHelperSlotDir");
+
 	const removedSettings: SnapshotRemovedSettingNotice[] = [];
 	const collectRemovedFrom = (raw: RawSnapshotSettingsInput | undefined, source: SnapshotSettingLayer): void => {
 		if (!raw || typeof raw !== "object") return;
@@ -692,6 +712,8 @@ export function resolveSnapshotStorageConfig(
 		imageDirSource: imageDirPicked.source,
 		...(mountHelper !== undefined ? { mountHelper } : {}),
 		mountHelperSource: mountHelperPicked.source,
+		...(mountHelperImageDir !== undefined ? { mountHelperImageDir } : {}),
+		...(mountHelperSlotDir !== undefined ? { mountHelperSlotDir } : {}),
 		removedSettings,
 		credentialFile,
 		credentialFileSource: credFilePicked.source,
