@@ -376,7 +376,7 @@ export interface SnapshotCheckpointResult {
 	readonly clonePath?: string;
 	/** Anything the controller needs to delete the copy; Atomic passes it back to `release` unchanged. */
 	readonly handle?: unknown;
-	/** Optional opaque host attestation, stored verbatim with the generation and returned in save reports. */
+	/** Optional opaque host attestation stored verbatim in the manifest and returned in save reports. */
 	readonly attestation?: unknown;
 }
 
