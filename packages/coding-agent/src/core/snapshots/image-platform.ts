@@ -160,8 +160,13 @@ export async function probeQuickImageCopy(dir: string): Promise<QuickImageCopyPr
 	try {
 		await writeFile(source, Buffer.alloc(4096, 0x61), { flag: "wx", mode: 0o600 });
 		try {
-			await copyFile(source, copy, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE_FORCE);
-			supported = true;
+			if (process.platform === "win32") {
+				// Windows copies by block cloning on ReFS and Dev Drive volumes, which Node's copyFile doesn't ask for.
+				supported = await loadNativeBlockdiff().blockdiffCloneFile(source, copy);
+			} else {
+				await copyFile(source, copy, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE_FORCE);
+				supported = true;
+			}
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			definitive = code !== undefined && NO_REFLINK_ERROR_CODES.has(code);
@@ -531,8 +536,14 @@ export async function cloneImageReflinkOrCopy(
 	let usedReflink = false;
 	try {
 		try {
-			await copyFile(srcPath, tmpPath, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE_FORCE);
-			usedReflink = true;
+			if (process.platform === "win32") {
+				// A block clone on ReFS and Dev Drive volumes; `false` where the volume can't, so the copy below runs.
+				usedReflink = await loadNativeBlockdiff().blockdiffCloneFile(srcPath, tmpPath);
+				if (!usedReflink) throw Object.assign(new Error("this volume can't block-clone"), { code: "ENOTSUP" });
+			} else {
+				await copyFile(srcPath, tmpPath, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE_FORCE);
+				usedReflink = true;
+			}
 		} catch (reflinkErr) {
 			if (options.requireReflink) {
 				throw reflinkErr;
