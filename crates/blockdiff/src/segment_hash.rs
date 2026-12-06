@@ -308,8 +308,17 @@ mod tests {
 	#[test]
 	fn a_file_that_reads_shorter_than_its_size_is_reported_as_ending_early() {
 		let path = std::path::Path::new("/sys/kernel/uevent_seqnum");
-		if std::fs::metadata(path).map_or(true, |meta| meta.len() <= 64) {
-			return;
+		match std::fs::read(path) {
+			Ok(bytes)
+				if std::fs::metadata(path).is_ok_and(|meta| meta.len() > 64 && bytes.len() < 64) => {},
+			other => {
+				// Containers can hide /sys; the test then has nothing to read.
+				eprintln!(
+					"skipped: {} can't stand in for a file cut short here: {other:?}",
+					path.display()
+				);
+				return;
+			},
 		}
 		let err = hash_file_segments(path, 64).unwrap_err();
 		assert_eq!(err.code(), "CORRUPT");
