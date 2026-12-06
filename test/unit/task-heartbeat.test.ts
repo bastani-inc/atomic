@@ -915,3 +915,21 @@ test.runIf(process.platform !== "win32")(
 		await shellB.finish();
 	},
 );
+
+test("a report from one running subagent re-reads only that subagent's activity, not every running one's (#7133)", async () => {
+	const target = harness();
+	const agents: RunningAgent[] = [];
+	for (let index = 0; index < 30; index++) agents.push(await startAgent(target, { task: `Task ${index}` }));
+	await untilArmed(target);
+	const stringify = vi.spyOn(JSON, "stringify");
+	try {
+		await agents[7]!.report({ kind: "action", tool: "bash", text: "running the tests" });
+		// Each running task's activity is compared as JSON; with 30 running tasks a report re-read all 30 of them.
+		assert.ok(
+			stringify.mock.calls.length < 10,
+			`a reconcile serialized ${stringify.mock.calls.length} values for one reported task`,
+		);
+	} finally {
+		stringify.mockRestore();
+	}
+});

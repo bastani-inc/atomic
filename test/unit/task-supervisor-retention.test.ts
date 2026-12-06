@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as native from "@bastani/atomic-natives";
-import { test } from "vitest";
+import { test, vi } from "vitest";
 import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
 import type * as C from "../../packages/coding-agent/src/core/tasks/contracts.js";
 import {
@@ -11,7 +11,11 @@ import {
 	isTaskEvictedError,
 	TaskEvictedError,
 } from "../../packages/coding-agent/src/core/tasks/eviction-error.js";
-import { OwnerTaskStore, TASK_ACTIVITY_LIMIT } from "../../packages/coding-agent/src/core/tasks/owner-store.js";
+import {
+	OwnerTaskStore,
+	TASK_ACTIVITY_BYTES,
+	TASK_ACTIVITY_LIMIT,
+} from "../../packages/coding-agent/src/core/tasks/owner-store.js";
 import {
 	type FakeRunnerContext,
 	type TaskLease,
@@ -334,6 +338,74 @@ test("/tasks keeps a kept task's activity across updates and forgets an evicted 
 		await h.converge(() => !h.store.tasks.some((task) => task.ref.taskId === id));
 		assert.deepEqual(h.store.recentActivity(id as C.TaskId), []);
 		assert.equal(h.store.activityOmitted(id as C.TaskId), false);
+	} finally {
+		await h.close();
+	}
+});
+
+test("a task's kept activity is what the size limits keep, with each report serialized once (#7133)", async () => {
+	const h = await harness({ dispatch: true });
+	try {
+		const id = idOf(h, await h.start("busy", undefined, HELD)) as C.TaskId;
+		await h.converge(() => h.held.length === 1);
+		const runner = h.held[0] as (typeof h.held)[number];
+		// Reports of seeded sizes, from a few bytes to over a kilobyte, so both the count and the byte limit bind.
+		let seed = 7133;
+		const texts = Array.from({ length: 200 }, (_, index) => {
+			seed = (seed * 1103515245 + 12345) % 2 ** 31;
+			return `step ${index} ${"x".repeat(seed % 1500)}`;
+		});
+		const stringify = vi.spyOn(JSON, "stringify");
+		let serialized = 0;
+		const reportsPerDrain = 10;
+		try {
+			for (let start = 0; start < texts.length; start += reportsPerDrain) {
+				for (const [offset, text] of texts.slice(start, start + reportsPerDrain).entries())
+					value(
+						runner.context.reportActivity({
+							reportId: `report-${start + offset}`,
+							change: { kind: "action", tool: "bash", text },
+						}),
+					);
+				stringify.mockClear();
+				h.store.drain();
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				serialized += stringify.mock.results.reduce(
+					(sum, result) => sum + (typeof result.value === "string" ? result.value.length : 0),
+					0,
+				);
+			}
+		} finally {
+			stringify.mockRestore();
+		}
+		const kept = h.store.recentActivity(id);
+		// The list the limits keep: the newest reports, at most TASK_ACTIVITY_LIMIT of them and TASK_ACTIVITY_BYTES as JSON.
+		const expected: typeof kept = [];
+		const all = [...kept];
+		assert.ok(all.length > 0);
+		for (const entry of kept) expected.push(entry);
+		while (expected.length > TASK_ACTIVITY_LIMIT || Buffer.byteLength(JSON.stringify(expected)) > TASK_ACTIVITY_BYTES)
+			expected.shift();
+		assert.deepEqual(kept, expected, "the kept list is within both limits");
+		const keptTexts = kept.map((entry) => (entry.report.change as { text: string }).text);
+		assert.deepEqual(keptTexts, texts.slice(-keptTexts.length), "it keeps the newest reports, in order");
+		const next = texts[texts.length - keptTexts.length - 1];
+		assert.ok(next !== undefined, "older reports were dropped");
+		const withNext = [
+			{ ...kept[0]!, report: { ...kept[0]!.report, change: { kind: "action", tool: "bash", text: next } } },
+			...kept,
+		];
+		assert.ok(
+			withNext.length > TASK_ACTIVITY_LIMIT || Buffer.byteLength(JSON.stringify(withNext)) > TASK_ACTIVITY_BYTES,
+			"and keeps as many as fit",
+		);
+		assert.equal(h.store.activityOmitted(id), true);
+		const reported = texts.reduce((sum, text) => sum + text.length, 0);
+		assert.ok(
+			serialized < 3 * reported,
+			`reports of ${reported} characters were serialized as ${serialized} characters while kept`,
+		);
+		runner.release();
 	} finally {
 		await h.close();
 	}

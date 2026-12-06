@@ -58,6 +58,8 @@ export class OwnerTaskStore {
 	private records = new Map<TaskId, TaskRecord>();
 	private panelRevisionValue = 0;
 	private activity = new Map<TaskId, TaskActivity[]>();
+	/** Each kept activity entry's size as JSON, in bytes, and their sum: what the kept list costs without serializing it again. */
+	private activityBytes = new Map<TaskId, { sizes: number[]; total: number }>();
 	private activityCursors = new Map<TaskId, bigint>();
 	private omittedActivity = new Set<TaskId>();
 	private backgroundIds = new Set<TaskId>();
@@ -315,6 +317,7 @@ export class OwnerTaskStore {
 			this.anchors.delete(id);
 			this.backgroundIds.delete(id);
 			this.activity.delete(id);
+			this.activityBytes.delete(id);
 			this.activityCursors.delete(id);
 			this.omittedActivity.delete(id);
 		}
@@ -344,12 +347,22 @@ export class OwnerTaskStore {
 		if (sequence <= (this.activityCursors.get(id) ?? -1n)) return;
 		this.activityCursors.set(id, sequence);
 		const entries = this.activity.get(id) ?? [];
-		entries.push({ cursor: event.cursor, report: event.payload.activity });
-		while (entries.length > TASK_ACTIVITY_LIMIT || Buffer.byteLength(JSON.stringify(entries)) > TASK_ACTIVITY_BYTES) {
+		const bytes = this.activityBytes.get(id) ?? { sizes: [], total: 0 };
+		const entry = { cursor: event.cursor, report: event.payload.activity };
+		entries.push(entry);
+		const size = Buffer.byteLength(JSON.stringify(entry));
+		bytes.sizes.push(size);
+		bytes.total += size;
+		// The kept list's size as JSON, counted from its entries' sizes: brackets and the commas between entries. Each
+		// report is serialized once, not the whole list again for every report (#7133).
+		const listBytes = () => 2 + bytes.total + Math.max(0, bytes.sizes.length - 1);
+		while (entries.length > TASK_ACTIVITY_LIMIT || listBytes() > TASK_ACTIVITY_BYTES) {
 			entries.shift();
+			bytes.total -= bytes.sizes.shift() ?? 0;
 			this.omittedActivity.add(id);
 		}
 		this.activity.set(id, entries);
+		this.activityBytes.set(id, bytes);
 		this.notify();
 	}
 	private notify(): void {
