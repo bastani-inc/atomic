@@ -144,6 +144,40 @@ describe("a task ID with no call field is a wait, whatever else the call carries
 		});
 	});
 
+	test('action: "wait" with a task ID of the tool waits even when the call carries its own fields', () => {
+		// A model whose backend requires every field sends a wait with the fields of the search it waits for.
+		assert.deepEqual(
+			prepare(search, {
+				action: "wait",
+				pattern: "zebra-quartz-42",
+				paths: "history://sessions",
+				i: false,
+				gitignore: false,
+				case: true,
+				skip: null,
+				wait: { kind: "background", budgetMs: 0 },
+				id: "history-1",
+				budgetMs: 0,
+			}),
+			{ action: "wait", id: "history-1", budgetMs: 0 },
+		);
+		assert.deepEqual(prepare(bash, { action: "wait", id: "task-1-0-2", command: "npm test", timeout: 60 }), {
+			action: "wait",
+			id: "task-1-0-2",
+		});
+	});
+
+	test("a background wait with a zero budget is a background wait", () => {
+		assert.deepEqual(prepare(search, { pattern: "TODO", wait: { kind: "background", budgetMs: 0 } }), {
+			pattern: "TODO",
+			wait: { kind: "background" },
+		});
+		assert.match(
+			rejection(search, { pattern: "TODO", wait: { kind: "background", budgetMs: 100 } }),
+			/^Invalid wait: /,
+		);
+	});
+
 	test("a field the tool doesn't take is still refused by name", () => {
 		assert.match(rejection(read, { action: "wait", id: "history-3", limit: 5 }), /limit: unknown field/);
 	});
@@ -159,10 +193,9 @@ describe("a task ID with no call field is a wait, whatever else the call carries
 	});
 });
 
-describe("a call that names both its work and a task to wait for shows both corrected calls (#7188)", () => {
+describe('a call that names both its work and a task to wait for, without action: "wait", shows both corrected calls (#7188)', () => {
 	test("search", () => {
 		const message = rejection(search, {
-			action: "wait",
 			pattern: "foo",
 			paths: "src",
 			id: "history-3",

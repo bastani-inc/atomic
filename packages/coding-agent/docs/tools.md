@@ -284,8 +284,8 @@ Extensions and SDK integrations can branch on the [edit error codes](#edit-and-w
 Atomic tells the two modes apart by what a call names, not by `action` alone:
 
 - A call with `command` and no task ID runs the command. Atomic ignores a stray `action`, an empty `id`, and `budgetMs`, which some models send because their provider makes every field required.
-- A call with a task ID and no `command` waits, even without `action`.
-- A call with both `command` and a task ID is refused. The error shows the corrected call for each mode, such as `bash({ command: "npm test" })` and `bash({ action: "wait", id: "task-1-0-3" })`.
+- A call with a task ID and no `command` waits, even without `action`. So does a call with `action: "wait"`, a task ID, and the command fields, which Atomic ignores.
+- A call with both `command` and a task ID but no `action: "wait"` is refused. The error shows the corrected call for each mode, such as `bash({ command: "npm test" })` and `bash({ action: "wait", id: "task-1-0-3" })`.
 
 The following call runs a test suite and waits up to 30 seconds before yielding:
 
@@ -383,7 +383,7 @@ Entries in `paths` can be files, directories (including filesystem roots), globs
 - **Search contents:** Pass `pattern` (required), plus optional `paths` (string or string array; omitted or empty searches `.`), `i` (boolean), `case` (boolean), `gitignore` (default `true`), `skip` (non-negative integer or `null`, floored; ignored in single-file mode), and `wait` (used when `paths` includes a `history://` URL). Atomic searches hidden files by default.
 - **Wait on a background history search:** Pass `action: "wait"`, `id` (such as `"history-3"`), and optional `budgetMs` (omit for the default 10-second wait, or pass `0` to check immediately). A wait ignores the search fields (`pattern`, `paths`, `i`, `case`, `gitignore`, `skip`, and `wait`). Like a `read` wait, it observes only `history-N` tasks.
 
-`search` tells the two modes apart the way [`bash`](#bash) does: `pattern` with no `history-N` task ID searches, a task ID with no `pattern` waits, and a call with both is refused with both corrected calls.
+`search` tells the two modes apart the way [`bash`](#bash) does: `pattern` with no `history-N` task ID searches, and a task ID with no `pattern` (or with `action: "wait"`) waits. A call with `pattern` and a task ID but no `action: "wait"` is refused with both corrected calls.
 
 The following call searches past sessions for a pattern with the default 10-second wait:
 

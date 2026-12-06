@@ -103,6 +103,14 @@ const NULLABLE_SHELL_INPUTS: ReadonlyArray<readonly [Record<string, unknown>, Re
 	],
 	[{ command: "true", budgetMs: 0 }, { command: "true" }],
 	[{ command: "true", action: "wait", id: "", budgetMs: 10000 }, { command: "true" }],
+	[
+		{ command: "true", action: "wait", id: "task-1" },
+		{ action: "wait", id: "task-1" },
+	],
+	[
+		{ command: "true", wait: { kind: "background", budgetMs: 0 } },
+		{ command: "true", wait: { kind: "background" } },
+	],
 ];
 
 const INVALID_SHELL_INPUTS: Record<string, unknown>[] = [
@@ -112,10 +120,8 @@ const INVALID_SHELL_INPUTS: Record<string, unknown>[] = [
 	{ action: "wait", id: null },
 	{ action: "wait", id: "" },
 	{ action: "bogus", id: "task-1" },
-	{ command: "true", action: "wait", id: "task-1" },
 	{ command: "true", id: "task-1" },
 	{ command: "true", wait: { kind: "background", budgetMs: 100 } },
-	{ command: "true", wait: { kind: "background", budgetMs: 0 } },
 	{ command: "true", wait: { kind: "foreground", budgetMs: -1 } },
 	{ command: "true", wait: { kind: "foreground", budgetMs: Number.NaN } },
 	{ command: "true", wait: { kind: "foreground", budgetMs: "1e2" } },

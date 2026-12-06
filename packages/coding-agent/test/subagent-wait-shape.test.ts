@@ -57,7 +57,7 @@ test("a subagent wait without an id says the id is missing instead of reporting 
 	assert.doesNotMatch(messages[0]!, /\n/);
 });
 
-test("a subagent wait leaves out the fields a wait doesn't use, and a launch with a stray wait action launches (#6971, #7188)", async () => {
+test("a subagent wait leaves out the fields a wait doesn't use, a launch with a stray wait action and no id launches (#6971, #7188)", async () => {
 	for (const tool of await subagentTools()) {
 		assert.deepEqual(
 			prepare(tool, { action: "wait", id: "task-1-0-2", wait: { kind: "foreground", budgetMs: 1000 } }),
@@ -73,9 +73,10 @@ test("a subagent wait leaves out the fields a wait doesn't use, and a launch wit
 			{ agent: "worker", task: "Review the diff" },
 		);
 		assert.match(rejection(tool, { action: "wait", agent: "worker" }), /^Invalid subagent wait: id is required\. /);
-		assert.equal(
-			rejection(tool, { action: "wait", id: "task-1-0-2", agent: "worker", task: "Review the diff" }),
-			'Invalid subagent wait: it names both new work and a task to wait for (id "task-1-0-2"), so it is unclear which you mean. To run subagent, leave out action, id and budgetMs: subagent({ agent: "worker", task: "Review the diff" }). To wait for task-1-0-2, send only: subagent({ action: "wait", id: "task-1-0-2" }).',
+		// action: "wait" and a task ID both ask for the wait; the launch fields beside them are left out.
+		assert.deepEqual(
+			prepare(tool, { action: "wait", id: "task-1-0-2", agent: "worker", task: "Review the diff", budgetMs: 0 }),
+			{ action: "wait", id: "task-1-0-2", budgetMs: 0 },
 		);
 	}
 });

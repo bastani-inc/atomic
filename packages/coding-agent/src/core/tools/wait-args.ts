@@ -75,7 +75,8 @@ export function normalizeWaitPolicy(wait: unknown, errorLabel = "wait"): WaitPol
 		if (key !== "kind" && key !== "budgetMs") throw invalid();
 	}
 	const budgetMs = normalizeBudgetMs(wait.budgetMs, invalid);
-	if (budgetMs === undefined) return { kind };
+	// A background wait with a zero budget returns at once either way, so it says nothing that conflicts.
+	if (budgetMs === undefined || (kind === "background" && budgetMs === 0)) return { kind };
 	if (kind !== "foreground") throw invalid();
 	return { kind, budgetMs };
 }
@@ -151,9 +152,15 @@ function taskIdOf(args: Record<string, unknown>): string | undefined {
 }
 
 /**
- * Classifies a call of a tool with a wait mode by what it names, not by `action`: models that fill every field (some
- * backends require it) send `action: "wait"` with an empty `id` on ordinary calls. A call names its work when one of
- * `callKeys` has a value, and a task when `id` has a non-blank value that `isTaskId` accepts.
+ * Classifies a call of a tool with a wait mode by what it names, not by `action` alone: models that fill every field
+ * (some backends require it) send `action: "wait"` with an empty `id` on ordinary calls, and their own fields on
+ * waits. A call names its work when one of `callKeys` has a value, and a task when `id` has a non-blank value.
+ *
+ * - Work and no task of this tool (`isTaskId`): `call`.
+ * - A task and no work: `wait`.
+ * - Work, a task of this tool and `action: "wait"`: `wait`, since two fields ask for it.
+ * - Work and a task of this tool without `action: "wait"`: `ambiguous`.
+ * - Neither: `incomplete`.
  */
 export function waitableCallIntent(
 	args: Record<string, unknown>,
@@ -162,8 +169,9 @@ export function waitableCallIntent(
 ): WaitableCallIntent {
 	const namesCall = callKeys.some((key) => hasValue(args, key));
 	const id = taskIdOf(args);
-	if (namesCall) return id !== undefined && isTaskId(id.trim()) ? "ambiguous" : "call";
-	return id === undefined ? "incomplete" : "wait";
+	if (!namesCall) return id === undefined ? "incomplete" : "wait";
+	if (id === undefined || !isTaskId(id.trim())) return "call";
+	return args.action === "wait" ? "wait" : "ambiguous";
 }
 
 /**

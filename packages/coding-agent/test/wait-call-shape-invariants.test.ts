@@ -130,14 +130,10 @@ test(
 					if (spec.callOnly && present(spec.callOnly[0])) expected[spec.callOnly[0]] = spec.callOnly[1];
 					if (!result.ok || !isDeepStrictEqual(result.value, expected)) fail("CallRuns", args, result);
 				}
-				// A task ID with no call field waits, leaving out the call's own fields.
-				if (
-					!namesCall &&
-					idText !== undefined &&
-					waitAction &&
-					isValidBudget(args.budgetMs) &&
-					!present(UNKNOWN_KEY)
-				) {
+				// A task ID with no call field waits, and so does action "wait" with a task of this tool, leaving out the
+				// call's own fields.
+				const asksWait = namesCall ? namesTask && args.action === "wait" : idText !== undefined && waitAction;
+				if (asksWait && isValidBudget(args.budgetMs) && !present(UNKNOWN_KEY)) {
 					const expected: Args = { action: "wait", id: idText };
 					if (present("budgetMs")) expected.budgetMs = 50;
 					if (!result.ok || !isDeepStrictEqual(result.value, expected)) fail("WaitRuns", args, result);
@@ -156,7 +152,7 @@ test(
 						!("id" in value) &&
 						!("budgetMs" in value);
 					if (!waitShape && !callShape) fail("ModeSoundness", args, value);
-					if (namesCall && namesTask) fail("AmbiguousRefused", args, value);
+					if (namesCall && namesTask && args.action !== "wait") fail("AmbiguousRefused", args, value);
 					if (!isDeepStrictEqual(outcome(value), result)) fail("Idempotence", args, outcome(value));
 					continue;
 				}
@@ -172,7 +168,7 @@ test(
 				const mode = PREPARE_ERROR.exec(message)?.[1];
 				if (mode === undefined) continue;
 				if (message.includes("\n")) fail("SingleLine", args, message);
-				if (namesCall && namesTask) {
+				if (namesCall && namesTask && args.action !== "wait") {
 					// Both corrected calls are shown, and each, sent as shown, is accepted as what it says.
 					const call = Object.fromEntries(
 						Object.entries(args).filter(
@@ -198,7 +194,7 @@ test(
 				const expected: string[] = [];
 				let repair: Args;
 				if (mode === "wait") {
-					if (namesCall) fail("WaitErrorOnCall", args, message);
+					if (namesCall && !(namesTask && args.action === "wait")) fail("WaitErrorOnCall", args, message);
 					if (present("action") && args.action !== "wait") expected.push('action must be "wait"');
 					if (idText === undefined && typeof args.id !== "number") expected.push("id is required");
 					if (typeof args.id === "number") expected.push("id must be");

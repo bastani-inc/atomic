@@ -128,7 +128,7 @@ for (const factory of [createBashToolDefinition, createPowerShellToolDefinition]
 			{ action: "wait", id: null },
 			{ action: "wait", id: 1 },
 			{ action: "wait", id: "" },
-			{ action: "wait", id: "x", command: "true" },
+			{ id: "x", command: "true" },
 			...[-1, Infinity, NaN, "1ms", true, {}].map((budgetMs) => ({ action: "wait", id: "x", budgetMs })),
 			{ command: "true", timeout: 0 },
 			{ command: "true", timeout: -5 },
@@ -158,10 +158,10 @@ for (const factory of [createBashToolDefinition, createPowerShellToolDefinition]
 			// The call's meaning decides (#7188): a task ID with no command waits, and a command with no task ID runs.
 			{ id: "x" },
 			{ command: "true", budgetMs: 0 },
-			...["timeout", "wait", "env", "cwd", "pty", "heartbeatMs"].map((key) => ({
+			...["command", "timeout", "wait", "env", "cwd", "pty", "heartbeatMs"].map((key) => ({
 				action: "wait",
 				id: "x",
-				[key]: 1,
+				[key]: key === "command" ? "true" : 1,
 			})),
 			{ action: "wait", id: "x", budgetMs: 1 },
 			{
