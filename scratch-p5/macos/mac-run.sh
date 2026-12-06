@@ -30,7 +30,7 @@ r2)
   "variants": [
     { "id": "none", "cwd": "plain", "storage": null }, { "id": "none-wt", "cwd": "wt", "storage": null },
     { "id": "invalid-ftp", "cwd": "plain", "storage": "ftp://example.invalid/x" }, { "id": "invalid-garbage", "cwd": "plain", "storage": "not a url" },
-    { "id": "invalid-relfile", "cwd": "plain", "storage": "file://relative/dir" }, { "id": "unreach-dns", "cwd": "plain", "storage": "az://nonexistp5zz0/c/p" },
+    { "id": "invalid-relfile", "cwd": "plain", "storage": "file://relative/dir" }, { "id": "unreach-dns", "cwd": "plain", "storage": "az://nonexistp5zz0/snapshots/p" },
     { "id": "unauth-nocreds", "cwd": "plain", "storage": "az://p5acct0000/snap/p5" },
     { "id": "unauth-perm-wt", "cwd": "wt", "storage": "$GOOD", "block": true }
   ] }

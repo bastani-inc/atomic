@@ -177,7 +177,10 @@ if (sh("tmux", ["-V"]).rc === 0) await step("tui-quit", async () => {
 	return { exited: (screen.match(/TUI_EXIT=\d+/) || ["not exited"])[0], snapshotLines: snapshotLines(screen).slice(-5) };
 });
 
-// Final: save, restore on a fresh machine dir, compare the whole tree.
+// Final: drop the 4 GiB busy file, save, restore on a fresh machine dir, compare the whole tree.
+try {
+	rmSync(join(W, "big-busy.bin"), { force: true });
+} catch {}
 const fin = A(["snapshots", "save", "--worktree", W, "--json"]);
 const homeB = join(cfg.root, "home-B");
 rmSync(homeB, { recursive: true, force: true });

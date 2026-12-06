@@ -1,7 +1,7 @@
 // lib.mjs: shared helpers for the matrix drivers (Linux, Windows, macOS; Node 24).
 import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, statSync, writeFileSync, appendFileSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, statSync, writeFileSync, appendFileSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { join, relative, sep } from "node:path";
 
@@ -189,6 +189,22 @@ export async function dbScan(root) {
 	return out;
 }
 
+function hashFile(p) {
+	const h = createHash("sha256");
+	const fd = openSync(p, "r");
+	const buf = Buffer.alloc(8 * 1024 * 1024);
+	try {
+		for (;;) {
+			const n = readSync(fd, buf, 0, buf.length, null);
+			if (n <= 0) break;
+			h.update(buf.subarray(0, n));
+		}
+	} finally {
+		closeSync(fd);
+	}
+	return h.digest("hex");
+}
+
 /** Tree digest: per entry type, size, sha256, posix mode (not on Windows), symlink target. */
 export function digestTree(root, { skip = /^(\.git\/(index|FETCH_HEAD|ORIG_HEAD|logs\/|objects\/info\/|hooks\/)|System Volume Information|\$RECYCLE\.BIN|\.fseventsd|\.Spotlight-V100|\.Trashes|lost\+found|\.atomic-)/ } = {}) {
 	const lines = [];
@@ -203,7 +219,7 @@ export function digestTree(root, { skip = /^(\.git\/(index|FETCH_HEAD|ORIG_HEAD|
 			else if (st.isDirectory()) {
 				lines.push(`${rel}|D|${mode}`);
 				walk(p);
-			} else if (st.isFile()) lines.push(`${rel}|F|${mode}|${st.size}|${createHash("sha256").update(readFileSync(p)).digest("hex")}`);
+			} else if (st.isFile()) lines.push(`${rel}|F|${mode}|${st.size}|${hashFile(p)}`);
 			else lines.push(`${rel}|O|${mode}`);
 		}
 	};

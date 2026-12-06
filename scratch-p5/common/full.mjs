@@ -101,12 +101,12 @@ async function setup(cell, snap) {
 
 const reserve = (cfg.reserveMB ?? 32) * 1048576;
 
-if (cfg.cells.hostFull && (!only || only === "hostFull")) {
+if (cfg.cells.hostFull && (!only || only === "hostFull")) await (async () => {
 	const cell = "hostFull";
 	const small = cfg.cells.hostFull.smallDir;
 	const snap = { storage: cfg.storage, ...cfg.settings, imageDir: join(small, "images"), baseCacheDir: join(small, "bases"), imageSizeBytes: cfg.cells.hostFull.imageSizeBytes ?? 4294967296 };
 	const su = await setup(cell, snap);
-	if (!su) process.exit(1);
+	if (!su) return J({ label: cfg.label, cell, verdict: "SETUP-FAILED" });
 	const { A, W, g } = su;
 	const filler = join(small, "p5-filler.bin");
 	const fill = writeData(filler, 1024 ** 4);
@@ -133,13 +133,13 @@ if (cfg.cells.hostFull && (!only || only === "hostFull")) {
 	res.verdict = res.saveAfterRelease.rc === 0 && res.restoreB.treeEqual && (res.saveWhileFull.rc === 0 || res.headWhileFull.gen === g.gen) ? "PASS" : "FAIL";
 	J(res);
 	L(`${res.verdict} ${cell} ${cfg.label}: full write ${JSON.stringify(big)}; save while full ${JSON.stringify(res.saveWhileFull)}; head ${g.gen}->${res.headWhileFull.gen}->${res.headEnd.gen}; usable=${res.worktreeUsable}; restore ${JSON.stringify(res.restoreB).slice(0, 300)}`);
-}
+})();
 
-if (cfg.cells.wtFull && (!only || only === "wtFull")) {
+if (cfg.cells.wtFull && (!only || only === "wtFull")) await (async () => {
 	const cell = "wtFull";
 	const snap = { storage: cfg.storage, ...cfg.settings, imageSizeBytes: cfg.cells.wtFull.imageSizeBytes ?? 2147483648 };
 	const su2 = await setup(cell, snap);
-	if (!su2) process.exit(1);
+	if (!su2) return J({ label: cfg.label, cell, verdict: "SETUP-FAILED" });
 	const { A, W, g } = su2;
 	const big = writeData(join(W, "fill.bin"), 64 * 1024 ** 3);
 	const res = { label: cfg.label, cell, worktreeWrite: big, worktreeFreeMB: freeMB(W) };
@@ -150,16 +150,16 @@ if (cfg.cells.wtFull && (!only || only === "wtFull")) {
 	res.verdict = res.saveWhileFull.rc === 0 && res.restoreB.treeEqual ? "PASS" : "FAIL";
 	J(res);
 	L(`${res.verdict} ${cell} ${cfg.label}: wrote ${big.written} (${big.error}); save ${JSON.stringify(res.saveWhileFull)}; restore ${JSON.stringify(res.restoreB).slice(0, 300)}`);
-}
+})();
 
-if (cfg.cells.storeFull && (!only || only === "storeFull")) {
+if (cfg.cells.storeFull && (!only || only === "storeFull")) await (async () => {
 	const cell = "storeFull";
 	const storeDir = cfg.cells.storeFull.storeDir;
 	rmSync(join(storeDir, "store"), { recursive: true, force: true });
 	const storage = pathToFileURL(join(storeDir, "store")).href;
 	const snap = { storage, ...cfg.settings };
 	const su3 = await setup(cell, snap);
-	if (!su3) process.exit(1);
+	if (!su3) return J({ label: cfg.label, cell, verdict: "SETUP-FAILED" });
 	const { A, W, g } = su3;
 	const res = { label: cfg.label, cell, storeFreeMB: freeMB(storeDir) };
 	const big = writeData(join(W, "big.bin"), (Number(res.storeFreeMB) + 200) * 1048576);
@@ -177,6 +177,6 @@ if (cfg.cells.storeFull && (!only || only === "storeFull")) {
 	res.verdict = res.saveAfterShrink.rc === 0 && res.restoreB.treeEqual && (res.saveStoreFull.rc === 0 || res.headAfter.gen === g.gen) ? "PASS" : "FAIL";
 	J(res);
 	L(`${res.verdict} ${cell} ${cfg.label}: save with store full ${JSON.stringify(res.saveStoreFull)}; head ${g.gen}->${res.headAfter.gen}->${res.headEnd.gen}; store free ${res.storeFreeMB}->${res.storeFreeMBAfter} MB; restore ${JSON.stringify(res.restoreB).slice(0, 300)}`);
-}
+})();
 L(`FULL_DONE ${cfg.label}`);
 process.exit(0);
