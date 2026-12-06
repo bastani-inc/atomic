@@ -397,6 +397,8 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     // Messages that arrive while a save is under way are saved together, in one write (#7111).
     append: (records) => atomic.appendEntries(records.map((record) => ({ customType: INTERCOM_INBOX_ENTRY, data: record }))),
     appendHandled: (messageId) => atomic.appendEntry(INTERCOM_INBOX_HANDLED_ENTRY, { messageId }),
+    // A save that keeps failing ends its connection: the broker sends what was not saved again, in order, on the next.
+    endConnection: (connection) => (connection as IntercomClient).dropConnection(),
   });
   const inboundDeliveries = new InboundMessageAdmission();
   /** Messages a starting subagent is writing as context for its first turn; its start waits for them. */
@@ -844,7 +846,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
       const saved = durableInbox.receive(from, bounded, channel, () => {
         clearInterval(saving);
         receiver.acknowledgeReceived(message.id, childTurnPaused());
-      });
+      }, receiver);
       void saved.finally(() => clearInterval(saving)).catch(() => {});
       void saved
         .then(async (arrival) => {

@@ -108,7 +108,17 @@ export interface DurableInboxOptions {
 	readonly append: (records: readonly IntercomInboxRecord[]) => Promise<void>;
 	readonly appendHandled: (messageId: string) => Promise<void>;
 	readonly now?: () => number;
+	/**
+	 * Ends `connection`, the connection arrivals came on, as a lost one: its broker keeps the messages this session did
+	 * not confirm and sends them again, in the order they were sent, once the session registers again.
+	 */
+	readonly endConnection?: (connection: object) => void;
+	/** How long to wait before each new try of a save that failed; there are as many new tries as delays. */
+	readonly retryDelaysMs?: readonly number[];
 }
+
+/** A save that fails is tried again twice, after 100 ms and after 500 ms more, as a database lock passes. */
+const SAVE_RETRY_DELAYS_MS = [100, 500] as const;
 
 /** `fresh`: saved now, show it. `redelivered`: already saved, only confirmed again. `unsaved`: not confirmed. */
 export type DurableInboxArrival = "fresh" | "redelivered" | "unsaved";
@@ -119,6 +129,8 @@ interface WaitingArrival {
 	readonly channel: "supervisor" | undefined;
 	readonly acknowledge: () => void;
 	readonly settle: (arrival: DurableInboxArrival) => void;
+	/** The connection it came on, when the broker sends it again on the next one if it is not confirmed on this one. */
+	readonly connection: object | undefined;
 }
 
 /**
@@ -126,11 +138,17 @@ interface WaitingArrival {
  * Arrivals are settled in the order they arrived, so they are shown in that order. The messages that arrive while a save
  * is under way are saved together in the next one, so a recipient that saves slowly (a busy session) keeps up with its
  * senders instead of answering each a save later than the one before.
+ *
+ * A save that fails is tried again before anything that arrived after it, so a later message is never saved and shown
+ * ahead of it. Once its new tries fail too, its connection ends: nothing else that came on that connection is saved,
+ * and the broker sends all of it again, in order, on the next one.
  */
 export class DurableInbox {
 	private readonly saved = new Set<string>();
 	private waiting: WaitingArrival[] = [];
 	private saving = false;
+	/** Connections whose arrivals are no longer saved: the broker sends them again on the next connection. */
+	private readonly ended = new WeakSet<object>();
 
 	constructor(private readonly options: DurableInboxOptions) {}
 
@@ -139,9 +157,10 @@ export class DurableInbox {
 		message: Message,
 		channel: "supervisor" | undefined,
 		acknowledge: () => void,
+		connection?: object,
 	): Promise<DurableInboxArrival> {
 		const arrival = Promise.withResolvers<DurableInboxArrival>();
-		this.waiting.push({ from, message, channel, acknowledge, settle: arrival.resolve });
+		this.waiting.push({ from, message, channel, acknowledge, settle: arrival.resolve, connection });
 		if (!this.saving) void this.saveWaiting();
 		return arrival.promise;
 	}
@@ -157,21 +176,51 @@ export class DurableInbox {
 		}
 	}
 
-	/** Saves what is waiting, one batch at a time; what arrives during a save waits for the next one. */
+	/**
+	 * Saves what is waiting, one batch at a time; what arrives during a save waits for the next one. What a save could
+	 * not write goes back ahead of it.
+	 */
 	private async saveWaiting(): Promise<void> {
 		this.saving = true;
+		const delays = this.options.retryDelaysMs ?? SAVE_RETRY_DELAYS_MS;
+		let retries = 0;
 		try {
 			// Arrivals handed over in the same turn join the first batch.
 			await Promise.resolve();
 			while (this.waiting.length > 0) {
-				const batch = this.waiting;
+				const batch: WaitingArrival[] = [];
+				for (const arrival of this.waiting) {
+					if (arrival.connection !== undefined && this.ended.has(arrival.connection)) arrival.settle("unsaved");
+					else batch.push(arrival);
+				}
 				this.waiting = [];
+				let unwritten: readonly WaitingArrival[];
 				try {
-					await this.save(batch);
+					unwritten = await this.save(batch);
 				} catch {
-					// Reading the session failed (a context that went stale): nothing of the batch was confirmed, so the broker
-					// sends it again, and its senders' places in line are given up rather than left waiting.
-					for (const arrival of batch) arrival.settle("unsaved");
+					// Reading the session failed (a context that went stale): nothing of the batch was confirmed.
+					unwritten = batch;
+				}
+				if (unwritten.length === 0) {
+					retries = 0;
+					continue;
+				}
+				if (retries < delays.length) {
+					await new Promise((resolveDelay) => setTimeout(resolveDelay, delays[retries]));
+					retries++;
+					this.waiting = [...unwritten, ...this.waiting];
+					continue;
+				}
+				// Given up: nothing of it was confirmed, so the broker sends it again. A later arrival on its connection must
+				// not be saved ahead of it, so that connection ends, and the broker sends all of it again, in order, on the
+				// next one. The senders' places in line are given up rather than left waiting.
+				retries = 0;
+				for (const arrival of unwritten) {
+					arrival.settle("unsaved");
+					const { connection } = arrival;
+					if (connection === undefined || this.ended.has(connection)) continue;
+					this.ended.add(connection);
+					this.options.endConnection?.(connection);
 				}
 			}
 		} finally {
@@ -179,7 +228,8 @@ export class DurableInbox {
 		}
 	}
 
-	private async save(batch: readonly WaitingArrival[]): Promise<void> {
+	/** Saves `batch`, settles what it saved or found saved, and answers the arrivals it could not write, in order. */
+	private async save(batch: readonly WaitingArrival[]): Promise<readonly WaitingArrival[]> {
 		const confirm = (arrival: WaitingArrival): void => {
 			try {
 				arrival.acknowledge();
@@ -192,7 +242,7 @@ export class DurableInbox {
 				confirm(arrival);
 				arrival.settle("fresh");
 			}
-			return;
+			return [];
 		}
 		const savedBefore = savedIntercomMessageIds(this.options.entries());
 		const fresh: WaitingArrival[] = [];
@@ -221,11 +271,12 @@ export class DurableInbox {
 			}
 		}
 		const firsts = new Set(fresh);
+		const unwritten: WaitingArrival[] = [];
 		for (const arrival of batch) {
 			const id = arrival.message.id;
 			if (firsts.has(arrival)) {
 				if (!written) {
-					arrival.settle("unsaved");
+					unwritten.push(arrival);
 					continue;
 				}
 				this.saved.add(id);
@@ -236,9 +287,10 @@ export class DurableInbox {
 				confirm(arrival);
 				arrival.settle("redelivered");
 			} else {
-				// A second copy of a message whose save failed in this batch.
-				arrival.settle("unsaved");
+				// A second copy of a message whose save failed in this batch: tried again with it.
+				unwritten.push(arrival);
 			}
 		}
+		return unwritten;
 	}
 }

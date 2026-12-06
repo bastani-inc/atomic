@@ -1490,6 +1490,15 @@ export class IntercomClient extends EventEmitter {
         throw new Error(`Unknown broker message type: ${brokerMessage.type}`);
     }
   }
+  /**
+   * Ends this connection as a lost one, without leaving: the broker keeps the messages this session did not confirm and
+   * sends them again, in the order they were sent, once the session registers again. `disconnected` fires as for any
+   * lost connection, so the session connects again.
+   */
+  dropConnection(): void {
+    this.socket?.destroy();
+  }
+
   /** `resumable`: this session can be resumed later, so the asks it sent or was sent stay pending (#4751). */
   async disconnect(options: { readonly resumable?: boolean } = {}): Promise<void> {
     // A connect still in progress (or waiting to retry) is cancelled: it closes any socket it opened and never
