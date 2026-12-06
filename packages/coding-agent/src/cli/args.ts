@@ -466,7 +466,7 @@ ${chalk.bold("Commands:")}
   ${APP_NAME} auth <command>            Sign in or out, check a provider, or print a credential
   ${APP_NAME} usage [--json]            Show usage for signed-in accounts
   ${APP_NAME} mcp <command>             Configure MCP servers, check connections, and sign in
-  ${APP_NAME} storage <command>         Check and set up session storage; export and import sessions
+  ${APP_NAME} storage <command>         Check and set up session storage; export and import sessions; free disk space
   ${APP_NAME} team status [--json]      Show the storage layout in effect (individual, team, ci, or custom)
   ${APP_NAME} intercom <command>        Show, restart, or upgrade this machine's Intercom broker
   ${APP_NAME} blueprint cache-key       Print cache keys and paths for a runner's cache action (actions/cache)

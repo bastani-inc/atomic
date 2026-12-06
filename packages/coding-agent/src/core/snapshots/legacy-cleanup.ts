@@ -146,6 +146,10 @@ export interface LegacySqlSweepResult {
 	readonly scannedRows?: number;
 	/** True once a pass finds no old snapshot data left and no longer reads the entries table. */
 	readonly done?: boolean;
+	/** SQLite stores: free space inside the file that `atomic storage cleanup` would return to the disk. */
+	readonly reclaimableBytes?: number;
+	/** SQLite stores: where the file is, for the notice about that space. */
+	readonly storeLocation?: string;
 	readonly epoch?: string;
 	readonly skippedReason?: "lock-unavailable" | "within-quiet-window" | "no-legacy-entries";
 }

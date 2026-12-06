@@ -14,7 +14,7 @@ import type { IntercomBrokerControl } from "../core/intercom-broker-control.js";
 import { resolveSessionStore, selectSessionStorageWithSettings } from "../core/session-storage.js";
 import { exportSessions } from "../core/session-transfer.ts";
 import { SettingsManager } from "../core/settings-manager.ts";
-import { openAdapterSelectionDatabase } from "../core/storage/adapter-open.js";
+import { type AdapterSelection, openAdapterSelectionDatabase } from "../core/storage/adapter-open.js";
 import type { SqliteDatabase, SqliteRow } from "../core/storage/database.js";
 import { dialectOf } from "../core/storage/dialect.js";
 import { isTeamProfileConfigError, isTeamProfileError } from "../core/storage/errors.js";
@@ -37,6 +37,14 @@ import {
 import { describeSessionParentRepairs } from "../core/storage/session/parent-links.js";
 import type { SessionSearchIndexSummary, SessionStore } from "../core/storage/session/types.js";
 import { SESSION_FORMAT_VERSION } from "../core/storage/session/types.js";
+import type {
+	DiskNeed,
+	PlannedRewrite,
+	PostgresCleanup,
+	RewriteDuration,
+	SqliteCleanup,
+	StorageCleanupStepReport,
+} from "../core/storage/storage-cleanup.js";
 import {
 	collectStorageStatus,
 	type DomainStatus,
@@ -59,6 +67,8 @@ export { LIBSQL_ADAPTER_PACKAGE } from "../core/storage/libsql-removed.js";
 export { STORAGE_TOKEN_FILE };
 
 const INDEX_BUILD_TIMEOUT_MS = 6 * 60 * 60 * 1000;
+/** How long one statement of `storage cleanup` may run on PostgreSQL: a VACUUM of a large table takes a while. */
+const CLEANUP_STATEMENT_TIMEOUT_MS = 6 * 60 * 60 * 1000;
 
 const JOIN_USAGE = `${APP_NAME} storage join <url> [--token-file <path> | --password-file <path> | --auth azure|aws|gcp]
                             [--prefix <prefix>]`;
@@ -76,6 +86,7 @@ const HELP = `Usage:
                               [--storage <json> | --storage-file <path>]
   ${APP_NAME} storage import <dir> [--sessions] [--storage <json> | --storage-file <path>]
   ${INDEX_USAGE}
+  ${APP_NAME} storage cleanup [--dry-run] [--json] [--storage <json> | --storage-file <path>]
 
 Commands:
   status   Show, for sessions and Intercom, the selected storage and where the
@@ -119,9 +130,21 @@ Commands:
            goes on from there. Progress goes to stderr, at most every 10 s.
            index status: show how much of the history the index covers and whether a running Atomic
            session is indexing the rest. JSONL and in-memory storage keep no index.
+  cleanup  Return the free space inside the session store to the disk, for example after Atomic
+           removed snapshot data from older versions, and print how much it freed. Sessions stay as
+           they were. On SQLite, the first cleanup of an older store rewrites it once (VACUUM) and
+           sets it up so that every later cleanup runs while sessions keep the store open. The
+           rewrite needs every other Atomic session and command that uses the store closed, and free
+           disk for two copies of the data, one in SQLite's temporary directory; it says how long it
+           may take before it starts, and Atomic can't open the store until it finishes. Stopped
+           early, the store stays as it was. On PostgreSQL it runs VACUUM (ANALYZE) on Atomic's
+           tables, which lets other sessions keep working; it never runs VACUUM FULL. Run it with
+           --dry-run first to see what it would do. Exits 0 when done, 1 when it could not finish
+           (the disk filled up, a reader outside Atomic still holds the old pages, or other sessions
+           kept the store busy), 2 on invalid arguments, and 3 when it refused with nothing changed.
 
 Options:
-  --json                status, index: print the result as JSON
+  --json                status, index: print the result as JSON; cleanup: print the report as one JSON object
   --token-file <path>   A password or token file another process keeps fresh (a Vault agent, a
                         workload-identity sidecar); its path is saved and it is read for every new connection
   --password-file <path>
@@ -135,12 +158,13 @@ Options:
   --limit <n>           export: at most n sessions, most recently modified first
   --since <time>        export: only sessions modified at or after <time>, a date such as
                         2026-11-01 or a date and time such as 2026-11-01T09:30:00Z
-  --storage <json>      export, import, index: use this storage instead of the one selected
+  --dry-run             cleanup: say what it would do and how much it would free; change nothing
+  --storage <json>      export, import, index, cleanup: use this storage instead of the one selected
                         here, given in the form of the \`storage\` setting, for example
                         {"path":"/path/to/journal.sqlite"} or an adapter with its options and secrets.
                         A shared database named this way is exported from and imported into: use it to
                         move sessions between stores
-  --storage-file <path> export, import, index: as --storage, from a JSON file, for example the \`storage\`
+  --storage-file <path> export, import, index, cleanup: as --storage, from a JSON file, for example the \`storage\`
                         value of another machine's settings`;
 
 const HELP_HINT = `Use "${APP_NAME} storage --help" for usage.`;
@@ -180,7 +204,8 @@ export type StorageCommand =
 			readonly since?: number;
 	  } & NamedStorage)
 	| ({ readonly kind: "import"; readonly directory: string } & NamedStorage)
-	| ({ readonly kind: "index"; readonly action: "build" | "status"; readonly json: boolean } & NamedStorage);
+	| ({ readonly kind: "index"; readonly action: "build" | "status"; readonly json: boolean } & NamedStorage)
+	| ({ readonly kind: "cleanup"; readonly dryRun: boolean; readonly json: boolean } & NamedStorage);
 
 /** The storage an export reads or an import writes, named with `--storage` or `--storage-file` instead of selected. */
 export interface NamedStorage {
@@ -222,19 +247,24 @@ export function parseStorageCommand(args: readonly string[]): StorageCommand {
 	const positional: string[] = [];
 	const values = new Map<string, string>();
 	let json = false;
+	let dryRun = false;
 	for (let index = 0; index < rest.length; index++) {
 		const arg = rest[index]!;
-		if ((command === "status" || command === "index") && arg === "--json") {
+		if ((command === "status" || command === "index" || command === "cleanup") && arg === "--json") {
 			json = true;
 			continue;
 		}
 		if ((command === "export" || command === "import") && arg === "--sessions") continue;
+		if (command === "cleanup" && arg === "--dry-run") {
+			dryRun = true;
+			continue;
+		}
 		if (
 			((command === "join" || command === "migrate") &&
 				(arg === "--token-file" || arg === "--password-file" || arg === "--auth" || arg === "--prefix")) ||
 			(command === "migrate" && arg === "--db") ||
 			(command === "export" && (arg === "--limit" || arg === "--since")) ||
-			((command === "export" || command === "import" || command === "index") &&
+			((command === "export" || command === "import" || command === "index" || command === "cleanup") &&
 				(arg === "--storage" || arg === "--storage-file"))
 		) {
 			const value = rest[++index];
@@ -325,6 +355,13 @@ export function parseStorageCommand(args: readonly string[]): StorageCommand {
 		if ((action !== "build" && action !== "status") || extra.length > 0)
 			throw new StorageCommandError(`Usage: ${INDEX_USAGE}`);
 		return { kind: "index", action, json, ...named };
+	}
+	if (command === "cleanup") {
+		if (positional.length > 0)
+			throw new StorageCommandError(
+				`Usage: ${APP_NAME} storage cleanup [--dry-run] [--json] [--storage <json> | --storage-file <path>]`,
+			);
+		return { kind: "cleanup", dryRun, json, ...named };
 	}
 	throw new StorageCommandError(`Unknown storage command "${command}".\n${HELP_HINT}`);
 }
@@ -578,6 +615,7 @@ export async function runStorageCommand(args: readonly string[], options: Storag
 		if (command.kind === "export") return await exportSessionFiles(command, options, log);
 		if (command.kind === "import") return await importSessionFiles(command, options, log, error);
 		if (command.kind === "index") return await indexHistory(command, options, log, error);
+		if (command.kind === "cleanup") return await cleanUpSessionStorage(command, options, log, error);
 		return await joinStorage(command, options, (...lines) => {
 			for (const line of lines) log(line);
 		});
@@ -590,7 +628,8 @@ export async function runStorageCommand(args: readonly string[], options: Storag
 				? caught.message
 				: `Error: ${errorText(caught as Error)}`,
 		);
-		return 1;
+		// Invalid arguments to `storage cleanup` have their own exit code, as its other outcomes do.
+		return args[0] === "cleanup" && caught instanceof StorageCommandError ? STORAGE_CLEANUP_EXIT_CODES.usage : 1;
 	}
 }
 
@@ -768,6 +807,364 @@ async function hasPostgresExtension(database: SqliteDatabase, name: string): Pro
 
 /** What an export or import of one kind reads or writes, or why that kind is refused here. */
 type Transfer<T> = { readonly target: T } | { readonly refused: string };
+
+/** `bytes` as Homebrew's cleanup reports sizes: in B, KB, MB or GB, with one decimal when it is not zero. */
+export function readableBytes(bytes: number): string {
+	const units: readonly [number, string][] = [
+		[1024 ** 3, "GB"],
+		[1024 ** 2, "MB"],
+		[1024, "KB"],
+	];
+	for (const [size, unit] of units) {
+		if (Math.abs(bytes) < size) continue;
+		const scaled = Math.round((bytes / size) * 10) / 10;
+		return `${Number.isInteger(scaled) ? scaled.toFixed(0) : scaled.toFixed(1)} ${unit}`;
+	}
+	return `${Math.round(bytes)} B`;
+}
+
+/** What a one-time rewrite says before it starts. */
+export function rewriteStartMessage(path: string, rewrite: PlannedRewrite): string {
+	return `This is a one-time step: ${APP_NAME} rewrites ${path} (${readableBytes(rewrite.liveBytes)} of data) without its ${readableBytes(rewrite.freeBytes)} of free space, and sets it up so that later cleanups run while sessions keep it open. It may take ${durationRange(rewrite.duration)}; ${APP_NAME} can't open the store until it finishes. Stopped early, the store stays as it was.`;
+}
+
+/** What a running rewrite says each minute. */
+export function rewriteProgressMessage(path: string, minutes: number, duration: RewriteDuration): string {
+	return `Still rewriting ${path}: ${plural(minutes, "minute")} so far (estimated: ${durationRange(duration)}).`;
+}
+
+/** What online steps say about their progress. */
+export function onlineProgressMessage(freedPages: number, totalPages: number): string {
+	return `Returned ${Math.floor((freedPages / Math.max(1, totalPages)) * 100)}% of the free space so far.`;
+}
+
+/** The range a rewrite may take, from a fast disk to a slow one: "under a minute", "about 3 minutes", "4 to 12 minutes". */
+export function durationRange({ fastestSeconds, slowestSeconds }: RewriteDuration): string {
+	if (slowestSeconds < 60) return "under a minute";
+	const [unit, name] = slowestSeconds >= 90 * 60 ? [3600, "hour"] : [60, "minute"];
+	const low = Math.max(1, Math.ceil(fastestSeconds / unit));
+	const high = Math.max(low, Math.ceil(slowestSeconds / unit));
+	return low === high ? `about ${plural(high, name)}` : `${low} to ${high} ${name}s, depending on the disk`;
+}
+
+/** Exit codes of `storage cleanup`: done (or nothing to do), failed, invalid arguments, refused with nothing changed. */
+export const STORAGE_CLEANUP_EXIT_CODES = Object.freeze({ done: 0, failed: 1, usage: 2, refused: 3 });
+
+/** How often a running rewrite says it is still running, and how often online steps report their progress. */
+const REWRITE_HEARTBEAT_MS = 60_000;
+const ONLINE_PROGRESS_MS = 5_000;
+
+/** Who has the store open, by process: one session can run as more than one process, such as its window and its engine. */
+function describeProcesses(processes: readonly number[]): string {
+	if (processes.length === 0) return `another ${APP_NAME} process has it open`;
+	if (processes.length === 1) return `another ${APP_NAME} process has it open (pid ${processes[0]})`;
+	return `${processes.length} other ${APP_NAME} processes have it open (pids ${processes.join(", ")}); one session can run as more than one process`;
+}
+
+function describeShortfall(need: DiskNeed): string {
+	const where =
+		need.role === "temporary"
+			? `${need.directory}, the temporary directory SQLite builds the new file in`
+			: need.role === "both"
+				? `${need.directory}, which holds both the store and SQLite's temporary directory`
+				: need.directory;
+	return `it needs ${readableBytes(need.needBytes)} free in ${where}, which has ${readableBytes(need.freeBytes)}`;
+}
+
+function shortfallAdvice(shortfall: readonly DiskNeed[]): string {
+	return shortfall.some((need) => need.role !== "store")
+		? "Free some space there, or set SQLITE_TMPDIR to a directory on a disk with more room, then run the same command again."
+		: "Free some space there, then run the same command again.";
+}
+
+function stepLines(steps: readonly StorageCleanupStepReport[], dryRun: boolean): string[] {
+	return steps.map(
+		(step) =>
+			`${dryRun ? "Would remove" : "Removed"} ${step.count.toLocaleString("en-US")} ${step.label}${step.bytes === undefined ? "" : ` (about ${readableBytes(step.bytes)})`}.`,
+	);
+}
+
+/** Homebrew's last line of a cleanup. */
+function freedLine(bytes: number, dryRun: boolean): string {
+	return `This operation ${dryRun ? "would free" : "has freed"} approximately ${readableBytes(bytes)} of disk space.`;
+}
+
+/** Where `storage cleanup` writes: its report to stdout, as lines or one JSON object, and diagnostics to stderr. */
+interface CleanupOutput {
+	readonly dryRun: boolean;
+	/** A line of the human report; nothing with `--json`. */
+	report(line: string): void;
+	/** Progress and refusals, on stderr in both forms. */
+	diagnostic(line: string): void;
+	/** Ends the command: the JSON report with `--json`, and the exit code. */
+	finish(code: number, json: Record<string, unknown>): number;
+}
+
+function cleanupOutput(
+	command: Extract<StorageCommand, { kind: "cleanup" }>,
+	log: (line: string) => void,
+	error: (line: string) => void,
+): CleanupOutput {
+	return {
+		dryRun: command.dryRun,
+		report: (line) => {
+			if (!command.json) log(line);
+		},
+		diagnostic: error,
+		finish: (code, json) => {
+			if (command.json) log(JSON.stringify({ ...json, dryRun: command.dryRun, exitCode: code }));
+			return code;
+		},
+	};
+}
+
+/** `storage cleanup`: returns the free space inside the selected session store to the disk. */
+async function cleanUpSessionStorage(
+	command: Extract<StorageCommand, { kind: "cleanup" }>,
+	options: StorageCommandOptions,
+	log: (line: string) => void,
+	error: (line: string) => void,
+): Promise<number> {
+	const output = cleanupOutput(command, log, error);
+	let selection: SessionStore | StorageSelection | undefined = namedSelection(command, options.cwd);
+	if (selection === undefined) {
+		const settings = SettingsManager.create(options.cwd, options.agentDir, {
+			projectTrusted: projectTrust(options.cwd, options.agentDir),
+		}).getSettings();
+		selection = selectSessionStorageWithSettings(options.cwd, { agentDir: options.agentDir, settings });
+	}
+	if ("load" in selection) {
+		output.report(
+			"Sessions here use a session store a program supplies; there is nothing for Atomic to clean up in it.",
+		);
+		return output.finish(STORAGE_CLEANUP_EXIT_CODES.done, { storage: "program", kind: "nothing" });
+	}
+	const storage = describeStorageSelection(selection);
+	if (selection.kind === "adapter" && selection.module === POSTGRES_ADAPTER_PACKAGE)
+		return await cleanUpPostgresSessions(selection, options, output);
+	if (selection.kind !== "sqlite" || selection.path === ":memory:") {
+		output.report(`Sessions here use ${storage}, which keeps no free space to return; there is nothing to clean up.`);
+		return output.finish(STORAGE_CLEANUP_EXIT_CODES.done, { storage, kind: "nothing" });
+	}
+	const path = resolve(options.cwd, selection.path);
+	const { cleanUpSqliteStore } = await import("../core/storage/storage-cleanup.js");
+	let heartbeat: ReturnType<typeof setInterval> | undefined;
+	let lastProgress = Date.now();
+	let result: Awaited<ReturnType<typeof cleanUpSqliteStore>>;
+	try {
+		result = await cleanUpSqliteStore(path, {
+			dryRun: command.dryRun,
+			...(selection.prefix === undefined ? {} : { prefix: selection.prefix }),
+			onRewrite: (rewrite) => {
+				output.diagnostic(rewriteStartMessage(path, rewrite));
+				const started = Date.now();
+				heartbeat = setInterval(() => {
+					const minutes = Math.round((Date.now() - started) / 60_000);
+					output.diagnostic(rewriteProgressMessage(path, minutes, rewrite.duration));
+				}, REWRITE_HEARTBEAT_MS);
+				heartbeat.unref?.();
+			},
+			onProgress: ({ freedPages, totalPages }) => {
+				if (Date.now() - lastProgress < ONLINE_PROGRESS_MS) return;
+				lastProgress = Date.now();
+				output.diagnostic(onlineProgressMessage(freedPages, totalPages));
+			},
+		});
+	} finally {
+		if (heartbeat !== undefined) clearInterval(heartbeat);
+	}
+	const described = describeSqliteCleanup(result, path, storage, command.dryRun);
+	for (const line of described.report) output.report(line);
+	for (const line of described.diagnostics) output.diagnostic(line);
+	return output.finish(described.exitCode, described.json);
+}
+
+/** What `atomic storage cleanup` says about a cleanup: lines for stdout, lines for stderr, its exit code and its JSON report. */
+export interface CleanupReport {
+	readonly report: readonly string[];
+	readonly diagnostics: readonly string[];
+	readonly exitCode: number;
+	readonly json: Readonly<Record<string, unknown>>;
+}
+
+/** What `atomic storage cleanup` says about `result`, a cleanup or dry run of the SQLite store at `path`. */
+export function describeSqliteCleanup(
+	result: SqliteCleanup,
+	path: string,
+	storage: string,
+	dryRun: boolean,
+): CleanupReport {
+	const report = stepLines(result.steps, dryRun);
+	const diagnostics: string[] = [];
+	const json = { storage, location: path, ...result };
+	const notCleaned = `${path} was not cleaned up, and nothing changed`;
+	const refused = (line: string): CleanupReport => ({
+		report,
+		diagnostics: [line],
+		exitCode: STORAGE_CLEANUP_EXIT_CODES.refused,
+		json,
+	});
+	switch (result.kind) {
+		case "missing":
+			report.push(`There is no session store at ${path} yet; there is nothing to clean up.`);
+			return { report, diagnostics, exitCode: STORAGE_CLEANUP_EXIT_CODES.done, json };
+		case "planned": {
+			if (result.method === "none") report.push(`${path} has no free space to return to the disk.`);
+			else if (result.method === "online")
+				report.push(
+					`Would return the ${readableBytes(result.freeBytes)} of free space inside ${path} to the disk, in small steps while sessions keep it open.`,
+				);
+			else {
+				report.push(
+					`Would rewrite ${path} once (SQLite VACUUM): it keeps ${readableBytes(result.liveBytes)} of data and ${readableBytes(result.freeBytes)} of free space. This one-time step also sets it up so that later cleanups run while sessions keep it open. It may take ${result.duration === undefined ? "a while" : durationRange(result.duration)}, and ${APP_NAME} can't open the store until it finishes.`,
+				);
+				if (result.processes.length > 0)
+					report.push(
+						`It would be refused now: ${describeProcesses(result.processes)}. Quit those sessions and stop other ${APP_NAME} commands that use the store first.`,
+					);
+				for (const need of result.shortfall) report.push(`It would be refused now: ${describeShortfall(need)}.`);
+			}
+			report.push(freedLine(result.freeBytes, true));
+			return {
+				report,
+				diagnostics,
+				exitCode: STORAGE_CLEANUP_EXIT_CODES.done,
+				json: { ...json, wouldFreeBytes: result.freeBytes },
+			};
+		}
+		case "in-use":
+			return refused(
+				`${notCleaned}: ${describeProcesses(result.processes)}. Its first cleanup rewrites the store once and needs it to itself: quit those ${APP_NAME} sessions and stop other ${APP_NAME} commands that use the store, then run the same command again.`,
+			);
+		case "unknown-use":
+			return refused(
+				`${notCleaned}: ${APP_NAME} cannot tell on this system whether another process has it open. Its first cleanup rewrites the store once and needs the file locks ${APP_NAME} uses to keep other processes out meanwhile, and this system does not provide them.`,
+			);
+		case "disk-short":
+			return refused(
+				`${notCleaned}: ${result.shortfall.map(describeShortfall).join("; ")}. ${shortfallAdvice(result.shortfall)}`,
+			);
+		case "changed":
+			return refused(
+				`${notCleaned}: ${path} led to a different file once ${APP_NAME} had locked the store. Run the same command again.`,
+			);
+		case "busy":
+			return refused(
+				`${notCleaned}: another process is writing to it. Run the same command again when no other process uses it.`,
+			);
+		case "disk-full":
+			diagnostics.push(
+				`The disk filled up while ${path} was rewritten, so SQLite undid the rewrite and nothing changed. Run \`${APP_NAME} storage cleanup --dry-run\` to see the space it needs, free some, then run the same command again.`,
+			);
+			return { report, diagnostics, exitCode: STORAGE_CLEANUP_EXIT_CODES.failed, json };
+		case "cleaned":
+			break;
+	}
+	const freed = Math.max(0, result.beforeBytes - result.afterBytes);
+	if (result.method === "rewrite")
+		report.push(
+			`Rewrote ${path} without its free space; later cleanups of this store run while sessions keep it open.`,
+		);
+	else if (result.method === "online" && result.remainingBytes > 0)
+		report.push(`Returned part of the free space inside ${path} to the disk.`);
+	else if (result.method === "online") report.push(`Returned the free space inside ${path} to the disk.`);
+	else report.push(`${path} had no free space to return to the disk.`);
+	if (result.rowOrderReset)
+		report.push(
+			`SQLite renumbered rows while rewriting the store, so the cleanup of snapshot data from older versions and the session entry-links index start their progress over; they do so in the background.`,
+		);
+	report.push(freedLine(freed, false));
+	const cleaned = { ...json, freedBytes: freed };
+	if (result.remainingBytes > 0) {
+		diagnostics.push(
+			result.stopped === "aborted"
+				? `The cleanup stopped early, so ${readableBytes(result.remainingBytes)} of free space is still inside ${path}. Run the same command again to return it.`
+				: `Other sessions kept ${path} busy, so the cleanup stopped after waiting 10 seconds for a turn, and ${readableBytes(result.remainingBytes)} of free space is still inside it. Run the same command again when the store is less busy.`,
+		);
+		return { report, diagnostics, exitCode: STORAGE_CLEANUP_EXIT_CODES.failed, json: cleaned };
+	}
+	if (result.pendingBytes === 0)
+		return { report, diagnostics, exitCode: STORAGE_CLEANUP_EXIT_CODES.done, json: cleaned };
+	if (result.method === "rewrite") {
+		diagnostics.push(
+			`Another process is still reading ${path}, so its write-ahead log ${path}-wal keeps ${readableBytes(result.pendingBytes)} of old pages. They return to the disk when that reader has finished and the last connection to the store closes, or when you run the same command again after the reader has finished.`,
+		);
+		return { report, diagnostics, exitCode: STORAGE_CLEANUP_EXIT_CODES.failed, json: cleaned };
+	}
+	report.push(
+		`Another ${readableBytes(result.pendingBytes)} returns to the disk at the store's next checkpoint, once no session still reads the old pages.`,
+	);
+	return { report, diagnostics, exitCode: STORAGE_CLEANUP_EXIT_CODES.done, json: cleaned };
+}
+
+/** `storage cleanup` on PostgreSQL: plain VACUUM of Atomic's tables, never VACUUM FULL. */
+async function cleanUpPostgresSessions(
+	selection: AdapterSelection,
+	options: StorageCommandOptions,
+	output: CleanupOutput,
+): Promise<number> {
+	const { cleanUpPostgresStore } = await import("../core/storage/storage-cleanup.js");
+	const { dryRun } = output;
+	// One VACUUM of a large table can run for a long time; the cleanup waits for it.
+	const opened = await openAdapterSelectionDatabase(
+		dryRun
+			? selection
+			: { ...selection, options: { ...selection.options, statementTimeoutMs: CLEANUP_STATEMENT_TIMEOUT_MS } },
+		{ agentDir: options.agentDir, domain: "sessions" },
+	);
+	let result: Awaited<ReturnType<typeof cleanUpPostgresStore>>;
+	try {
+		result = await cleanUpPostgresStore(opened, {
+			dryRun,
+			...(selection.prefix === undefined ? {} : { prefix: selection.prefix }),
+		});
+	} finally {
+		await opened.close();
+	}
+	const described = describePostgresCleanup(result, describeStorageSelection(selection), dryRun);
+	for (const line of described.report) output.report(line);
+	return output.finish(described.exitCode, described.json);
+}
+
+/** What `atomic storage cleanup` says about `result`, a VACUUM or dry run of the PostgreSQL store `storage` describes. */
+export function describePostgresCleanup(result: PostgresCleanup, storage: string, dryRun: boolean): CleanupReport {
+	const report = stepLines(result.steps, dryRun);
+	if (result.tables.length === 0) {
+		report.push(`${storage} holds no ${APP_NAME} tables yet; there is nothing to clean up.`);
+		return { report, diagnostics: [], exitCode: STORAGE_CLEANUP_EXIT_CODES.done, json: { storage, kind: "nothing" } };
+	}
+	const vacuumed = result.tables.filter((table) => table.mayVacuum);
+	const skipped = result.tables.filter((table) => !table.mayVacuum);
+	const deadBytes = Math.round(
+		vacuumed.reduce(
+			(total, table) =>
+				total + (table.deadRows === 0 ? 0 : (table.bytes * table.deadRows) / (table.deadRows + table.liveRows)),
+			0,
+		),
+	);
+	report.push(
+		`${dryRun ? "Would run" : "Ran"} VACUUM (ANALYZE) on ${plural(vacuumed.length, `${APP_NAME} table`)} in ${storage}: ${readableBytes(result.beforeBytes)} in all, with about ${readableBytes(deadBytes)} in deleted rows. Plain VACUUM makes that space reusable while other sessions keep reading and writing; it returns to the disk only the empty pages at the end of a table. ${APP_NAME} never runs VACUUM FULL, which locks each table while it rewrites it: that is the database operator's call.`,
+	);
+	if (skipped.length > 0)
+		report.push(
+			`Skipped ${plural(skipped.length, "table")} this role may not VACUUM (its owner, the database's owner and a superuser may, and from PostgreSQL 17 a role with MAINTAIN): ${skipped.map((table) => table.name).join(", ")}.`,
+		);
+	const freed = Math.max(0, result.beforeBytes - result.afterBytes);
+	if (!dryRun) report.push(freedLine(freed, false));
+	return {
+		report,
+		diagnostics: [],
+		exitCode: STORAGE_CLEANUP_EXIT_CODES.done,
+		json: {
+			storage,
+			kind: dryRun ? "planned" : "cleaned",
+			method: "vacuum",
+			...result,
+			deadBytes,
+			...(dryRun ? {} : { freedBytes: freed }),
+		},
+	};
+}
 
 /**
  * The session storage this directory selects, as a session started here would open it: the default database, a JSONL

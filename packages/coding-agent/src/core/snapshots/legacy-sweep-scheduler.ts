@@ -1,7 +1,9 @@
 import { setLongTimeout } from "@bastani/atomic-timers";
+import { getAgentDir } from "../../config.js";
 import type { AgentSessionInternalSurface } from "../agent-session-methods.ts";
 import { reportDebugAsync } from "../debug.ts";
 import type { SessionStore } from "../storage/session/types.js";
+import { recordStorageCleanupNotice } from "../storage/storage-cleanup-notice.js";
 import { LEGACY_SWEEP_QUIET_WINDOW_MS } from "./legacy-cleanup.js";
 import { existingStoreSweepState, storeSweepState } from "./legacy-sweep-stores.js";
 
@@ -38,7 +40,7 @@ export async function cancelPendingLegacySweep(session: AgentSessionInternalSurf
 	}
 }
 
-function scheduleStoreBackgroundSweep(store: SessionStore, delayMs = backgroundSweepDelayMs): void {
+function scheduleStoreBackgroundSweep(store: SessionStore, agentDir: string, delayMs = backgroundSweepDelayMs): void {
 	if (typeof store.sweepLegacyBackground !== "function") return;
 	const state = storeSweepState(store);
 	if (state.closed || state.timer !== undefined || state.inFlight !== undefined) return;
@@ -60,6 +62,15 @@ function scheduleStoreBackgroundSweep(store: SessionStore, delayMs = backgroundS
 				.then(
 					(res) => {
 						more = res.done === false;
+						if (res.deletedBlobs > 0) state.deletedBlobs = true;
+						if (
+							res.done === true &&
+							state.deletedBlobs &&
+							res.reclaimableBytes !== undefined &&
+							res.storeLocation !== undefined
+						) {
+							void recordStorageCleanupNotice(agentDir, res.storeLocation, res.reclaimableBytes).catch(() => {});
+						}
 						if (res.tombstonedEntries > 0 || res.deletedBlobs > 0) {
 							void reportDebugAsync("storage", "legacy-snapshot-background-sweep", {
 								tombstonedEntries: res.tombstonedEntries,
@@ -76,7 +87,7 @@ function scheduleStoreBackgroundSweep(store: SessionStore, delayMs = backgroundS
 				)
 				.finally(() => {
 					if (state.inFlight === run) state.inFlight = undefined;
-					if (more) scheduleStoreBackgroundSweep(store, backgroundSweepMinIntervalMs);
+					if (more) scheduleStoreBackgroundSweep(store, agentDir, backgroundSweepMinIntervalMs);
 				});
 			state.inFlight = run;
 		},
@@ -134,7 +145,10 @@ export function runLegacySweepAfterFirstPrompt(session: AgentSessionInternalSurf
 		}
 		if (session._disposed) return;
 		try {
-			scheduleStoreBackgroundSweep(session.sessionManager.getSessionStore());
+			scheduleStoreBackgroundSweep(
+				session.sessionManager.getSessionStore(),
+				session._storageAgentDir ?? getAgentDir(),
+			);
 		} catch (error) {
 			void reportDebugAsync("storage", "legacy-snapshot-background-sweep-failed", {
 				message: error instanceof Error ? error.message : String(error),

@@ -53,7 +53,10 @@ describe("parseArgs", () => {
 			try {
 				printHelp();
 				const help = output.mock.calls.map(([text]) => String(text)).join("\n");
-				assert.match(help, /storage <command>\s+Check and set up session storage; export and import sessions/);
+				assert.match(
+					help,
+					/storage <command>\s+Check and set up session storage; export and import sessions; free disk space/,
+				);
 				assert.match(
 					help,
 					/team status \[--json\]\s+Show the storage layout in effect \(individual, team, ci, or custom\)/,

@@ -821,6 +821,17 @@ function isInMemoryDatabase(spec: string): boolean {
 	return query.getAll("mode").at(-1) === "memory";
 }
 
+/** Whether `spec` is a `file:` URI with `immutable=1`: SQLite reads it with no lock and no write-ahead log. */
+function isImmutableUri(spec: string): boolean {
+	if (!spec.startsWith("file:")) return false;
+	const queryIndex = spec.indexOf("?");
+	if (queryIndex === -1) return false;
+	const hashIndex = spec.indexOf("#", queryIndex);
+	return (
+		new URLSearchParams(spec.slice(queryIndex + 1, hashIndex === -1 ? undefined : hashIndex)).get("immutable") === "1"
+	);
+}
+
 function isMissingOpenLockDir(error: unknown): boolean {
 	if (isMissingFile(error)) return true;
 	const message = error instanceof Error ? error.message : String(error);
@@ -991,6 +1002,92 @@ function acquireOpenLockSync(location: string): HeldOpenLock | undefined {
 			errstr: "database is locked",
 		});
 	return { lock, path: lockPath, target };
+}
+
+/** The open lock of a SQLite file, held exclusively: no Atomic connection opens the file until it is released. */
+export interface ExclusiveSqliteOpenLock {
+	/** The file the lock is for, with links resolved. */
+	readonly target: string;
+	/** That file's identity when the lock was taken (`fileIdentity`): an open under the lock must reach this file. */
+	readonly file: string | undefined;
+	/** Removes the lock file, as the last connection to close does, and lets go of the lock. */
+	release(): Promise<void>;
+}
+
+/**
+ * Takes the open lock of the SQLite file at `path` exclusively. Every Atomic connection holds that lock shared while it
+ * is open, in this process or another, so only a file no Atomic connection has open grants it; while it is held, an
+ * Atomic open of the file waits, and fails once its busy timeout passes. Resolves null when a connection has the file
+ * open, and undefined when this system has no such locks or `path` names no existing file: then whether the file is in
+ * use cannot be told. Open `target` with `openLockHeld` set to it while holding it.
+ */
+export async function takeExclusiveSqliteOpenLock(path: string): Promise<ExclusiveSqliteOpenLock | null | undefined> {
+	const locks = openLocks();
+	const filePath = sqliteTargetFilePath(path);
+	if (locks === null || filePath === undefined) return undefined;
+	let target: string;
+	try {
+		target = realpathSync(filePath);
+	} catch (error) {
+		if (isMissingFile(error)) return undefined;
+		throw error;
+	}
+	const lockPath = sqliteFilePath(sqliteOpenLockPath(target));
+	const lock = locks.tryAdvisoryLockAsync
+		? await locks.tryAdvisoryLockAsync(lockPath, 0)
+		: locks.tryAdvisoryLock(lockPath, 0);
+	if (lock === null) return null;
+	let released = false;
+	let file: string | undefined;
+	try {
+		file = await fileIdentityAsync(target);
+	} catch (error) {
+		lock.release();
+		throw error;
+	}
+	return {
+		target,
+		file,
+		async release() {
+			if (released) return;
+			released = true;
+			try {
+				await rm(lockPath, { force: true });
+			} finally {
+				lock.release();
+			}
+		},
+	};
+}
+
+/**
+ * The other running processes with a connection that can write to the SQLite file at `path`, from the records each
+ * such connection keeps beside the file (`SqliteHolderRecord`), sorted. A record is a diagnostic that a connection may
+ * fail to create, and a read-only connection keeps none, so an empty list does not prove that no process has the file
+ * open.
+ */
+export async function sqliteWriterProcesses(path: string): Promise<number[]> {
+	const filePath = sqliteTargetFilePath(path);
+	if (filePath === undefined) return [];
+	let target: string;
+	try {
+		target = await realpath(filePath);
+	} catch {
+		return [];
+	}
+	let names: string[];
+	try {
+		names = await readdir(holderDirectory(target));
+	} catch {
+		return [];
+	}
+	// Records are only read here, so a dry run that asks changes nothing: an exited process's record is skipped, not removed.
+	const pids = new Set<number>();
+	for (const name of names) {
+		const pid = holderPid(name);
+		if (pid !== undefined && pid !== process.pid && processAlive(pid)) pids.add(pid);
+	}
+	return [...pids].sort((left, right) => left - right);
 }
 
 async function releaseOpenLock(openLock: HeldOpenLock | undefined): Promise<void> {
@@ -2999,10 +3096,16 @@ export async function openNodeSqliteDatabase(
 		lockWaitMs = DEFAULT_NODE_SQLITE_LOCK_WAIT_MS,
 		readOnly = false,
 		groupCommitHoldMs,
+		openLockHeld,
 	}: {
 		busyTimeoutMs?: number;
 		lockWaitMs?: number;
 		readOnly?: boolean;
+		/**
+		 * @internal The file's open lock, which the caller holds exclusively (`takeExclusiveSqliteOpenLock`): this open
+		 * takes none of its own, fails unless the file it opens is the one that lock is for, and leaves the lock alone.
+		 */
+		openLockHeld?: ExclusiveSqliteOpenLock;
 		/**
 		 * How long one group commit runs queued transactions before it commits them and lets other processes' writers
 		 * take the lock (`DEFAULT_GROUP_COMMIT_HOLD_MS` when omitted). Checked between transactions, so one
@@ -3028,13 +3131,26 @@ export async function openNodeSqliteDatabase(
 	let opening: NodeSqliteDatabase | undefined;
 	try {
 		if (!readOnly && targetFile !== undefined) await mkdir(dirname(targetFile), { recursive: true });
-		heldOpenLock = await acquireOpenLock(targetFile, readOnly, busyTimeoutMs);
+		// A file that is not there yet, or still empty, is created with incremental auto-vacuum, so `atomic storage cleanup`
+		// can return its free space to the disk while sessions keep it open. SQLite fixes the mode once the first page is
+		// written, so it is set only on such a file: on any other, setting it would take the write lock on every open.
+		const newFile =
+			!readOnly &&
+			targetFile !== undefined &&
+			!isInMemoryDatabase(path) &&
+			(await stat(targetFile).then(
+				(stats) => stats.size === 0,
+				(error: unknown) => isMissingFile(error),
+			));
+		heldOpenLock =
+			openLockHeld !== undefined ? undefined : await acquireOpenLock(targetFile, readOnly, busyTimeoutMs);
 		// The directory of this connection's write-lock record, made ready while the connection opens. It is named after
 		// the file the open lock names, which is the database's own unless a link takes the open elsewhere.
 		const likely = readOnly || isInMemoryDatabase(path) ? undefined : heldOpenLock?.target;
 		const holders =
 			likely === undefined ? undefined : { target: likely, ready: prepareHolderDirectory(holderDirectory(likely)) };
-		if (readOnly && targetFile !== undefined && !isInMemoryDatabase(path)) await prepareReadOnlyWal(targetFile);
+		if (readOnly && targetFile !== undefined && !isInMemoryDatabase(path) && !isImmutableUri(path))
+			await prepareReadOnlyWal(targetFile);
 		// A file-backed connection runs on a thread of its own, so opening it, waiting for its locks and its synced
 		// commits never hold this thread (#5376).
 		const opened = isInMemoryDatabase(path)
@@ -3043,14 +3159,25 @@ export async function openNodeSqliteDatabase(
 		const configured = opened.connection;
 		connection = configured;
 		const exec = (sql: string) => send(configured, { kind: "exec", sql });
+		const configure = () => {
+			const started = Promise.resolve(
+				readOnly
+					? exec(`PRAGMA busy_timeout=${busyTimeoutMs}`)
+					: configureConnection(
+							exec,
+							busyTimeoutMs,
+							"PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON",
+							newFile ? "PRAGMA auto_vacuum=INCREMENTAL" : undefined,
+						),
+			);
+			started.catch(() => {});
+			return started;
+		};
 		// The connection's settings, in one request where nothing refuses them, go to its thread while the rest of the
-		// open waits for the file system's threads: they need nothing of each other.
-		const settings = Promise.resolve(
-			readOnly
-				? exec(`PRAGMA busy_timeout=${busyTimeoutMs}`)
-				: configureConnection(exec, busyTimeoutMs, "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON"),
-		);
-		settings.catch(() => {});
+		// open waits for the file system's threads: they need nothing of each other. An open under a lock the caller holds
+		// configures nothing until it has found the very file that lock is for: switching another file to the write-ahead
+		// log would change it.
+		let settings = openLockHeld === undefined ? configure() : undefined;
 		const location = opened.location;
 		const identity =
 			location === null
@@ -3058,10 +3185,22 @@ export async function openNodeSqliteDatabase(
 				: heldOpenLock?.target !== undefined && location === targetFile
 					? heldOpenLock.target
 					: await realpath(location);
-		if (typeof identity === "string" && heldOpenLock !== undefined && heldOpenLock.target !== identity) {
+		if (
+			openLockHeld === undefined &&
+			typeof identity === "string" &&
+			heldOpenLock !== undefined &&
+			heldOpenLock.target !== identity
+		) {
 			await releaseOpenLock(heldOpenLock);
 			heldOpenLock = await acquireOpenLock(identity, readOnly, busyTimeoutMs);
 		}
+		// An open under a lock the caller holds reaches the very file that lock is for, or fails.
+		if (
+			openLockHeld !== undefined &&
+			(identity !== openLockHeld.target || (await fileIdentityAsync(openLockHeld.target)) !== openLockHeld.file)
+		)
+			throw new Error(`${path} is no longer the file whose open lock is held`);
+		settings ??= configure();
 		// A file this process may also reach through a connection on the calling thread; see `FileHold`.
 		const gateFile =
 			typeof identity === "string" && connection instanceof ThreadConnection
