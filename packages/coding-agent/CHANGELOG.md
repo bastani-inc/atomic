@@ -19,6 +19,7 @@
 
 ### Changed
 
+- `atomic --help` describes each subcommand in the same words as the README and the [CLI reference](https://docs.bastani.ai/reference/cli#subcommands), which opens with a table of every subcommand ([#7179](https://github.com/bastani-inc/atomic/pull/7179)).
 - `atomic mcp list`, `login`, and `logout` see the MCP servers that installed packages declare, as a session does, without installing a package or loading extensions. `list` shows such a server with the scope `package` and the package it comes from, `login` signs in to it with the `oauth.scope` its manifest sets, and `remove` explains how to stop using it instead of saying no server has that name ([#7094](https://github.com/bastani-inc/atomic/pull/7094))
 - A `history://` read or search that goes on in the background stops 2 minutes after it started, across every `history://` URL the call names, with what it found and a `continue with` URL for each URL it didn't finish, instead of running until it finishes. Before, a session could keep up to four background history calls scanning a large store for hours ([#7122](https://github.com/bastani-inc/atomic/pull/7122))
 - A `history://` search stops once it has matched 32 MiB of entry text in one call, after the page or index match it is on, with the entries it searched and a `continue with` URL (`the scan budget ran out`). Entries the search index rules out cost nothing, so a search of an indexed session for a literal rarely reaches it ([#7122](https://github.com/bastani-inc/atomic/pull/7122))

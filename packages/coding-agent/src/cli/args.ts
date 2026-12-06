@@ -393,22 +393,21 @@ ${chalk.bold("Usage:")}
   ${APP_NAME} [options] [--] [@files...] [messages...]
 
 ${chalk.bold("Commands:")}
-  ${APP_NAME} install <source> [-l]     Install extension source and add to settings
-  ${APP_NAME} remove <source> [-l]      Remove extension source from settings
-  ${APP_NAME} uninstall <source> [-l]   Alias for remove
-  ${APP_NAME} update [source|self|${APP_NAME}] [--all]   Update ${APP_NAME} (use --all for ${APP_NAME} and extensions)
-  ${APP_NAME} list                      List installed extensions from settings
-  ${APP_NAME} config [-l]               Open resource TUI (Tab switches global/project scope)
-  ${APP_NAME} auth <command>            Log in or out, print credentials, or check provider readiness
-  ${APP_NAME} mcp <command>             Configure MCP servers, check connections, and sign in
-  ${APP_NAME} storage <command>         Show storage selections and connectivity, or join a shared database
+  ${APP_NAME} install <source> [-l]     Install a package (-l: this project only)
+  ${APP_NAME} remove <source> [-l]      Remove a package (uninstall is an alias)
+  ${APP_NAME} update [source] [--all]   Update the CLI, a package, or everything (--all)
+  ${APP_NAME} list                      List installed packages
+  ${APP_NAME} config [-l]               Turn extensions, skills, prompts, and themes on or off
+  ${APP_NAME} auth <command>            Sign in or out, check a provider, or print a credential
   ${APP_NAME} usage [--json]            Show usage for signed-in accounts
-  ${APP_NAME} team <command>            Show the storage layout in effect (individual, team, ci or custom)
-  ${APP_NAME} intercom <command>        Show or restart this machine's Intercom broker
+  ${APP_NAME} mcp <command>             Configure MCP servers, check connections, and sign in
+  ${APP_NAME} storage <command>         Check and set up session storage; export and import sessions
+  ${APP_NAME} team status [--json]      Show the storage layout in effect (individual, team, ci, or custom)
+  ${APP_NAME} intercom <command>        Show, restart, or upgrade this machine's Intercom broker
   ${APP_NAME} blueprint cache-key       Print cache keys and paths for a runner's cache action (actions/cache)
   ${APP_NAME} blueprint prebuild        Prebuild a repository into an idle worktree for later resume
   ${APP_NAME} blockdiff <command>       Create, apply, inspect, or probe block-level file diffs (.bdiff)
-  ${APP_NAME} <command> --help          Show help for install/remove/uninstall/update/list/config/auth/mcp/storage/team/intercom/blueprint/blockdiff/usage
+  ${APP_NAME} <command> --help          Show help for a command
 
 ${chalk.bold("Options:")}
   --provider <name>              Provider to search for --model (requires --model)

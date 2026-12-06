@@ -4,24 +4,55 @@ sidebarTitle: "CLI"
 description: "Commands, flags, option-parsing rules, model matching, file arguments, subcommands, and exit codes for the atomic CLI."
 ---
 
+Use this reference to look up the syntax, options, output, and exit codes of the `atomic` command and its subcommands. To learn how to work in a session, see [Use interactive mode](/usage). To run Atomic from scripts and CI, see [Run non-interactively](/guides/non-interactive).
+
+Start a session with the following syntax:
+
 ```bash
 atomic [options] [--] [@files...] [messages...]
 ```
 
+## Subcommands
+
+A subcommand does one job and exits without starting a session. The following table lists every subcommand, in the order `atomic --help` shows them:
+
+| Command | What it does |
+| --- | --- |
+| [`atomic install <source> [-l]`](#package-commands) | Install a package (`-l`: this project only) |
+| [`atomic remove <source> [-l]`](#package-commands) | Remove a package (`uninstall` is an alias) |
+| [`atomic update [source] [--all]`](#update-atomic-and-packages) | Update the CLI, a package, or everything (`--all`) |
+| [`atomic list`](#package-commands) | List installed packages |
+| [`atomic config [-l]`](#package-commands) | Turn extensions, skills, prompts, and themes on or off |
+| [`atomic auth <command>`](#credential-commands) | Sign in or out, check a provider, or print a credential |
+| [`atomic usage [--json]`](#subscription-usage) | Show usage for signed-in accounts |
+| [`atomic mcp <command>`](#mcp-commands) | Configure MCP servers, check connections, and sign in |
+| [`atomic storage <command>`](#storage-commands) | Check and set up session storage; export and import sessions |
+| [`atomic team status [--json]`](#team-status) | Show the storage layout in effect (individual, team, ci, or custom) |
+| [`atomic intercom <command>`](#intercom-commands) | Show, restart, or upgrade this machine's Intercom broker |
+| [`atomic blueprint cache-key`](#blueprint-commands) | Print cache keys and paths for a runner's cache action (actions/cache) |
+| [`atomic blueprint prebuild`](#blueprint-commands) | Prebuild a repository into an idle worktree for later resume |
+| [`atomic blockdiff <command>`](#blockdiff) | Create, apply, inspect, or probe block-level file diffs (.bdiff) |
+
+Run `atomic <command> --help` to print a subcommand's full syntax and options.
+
 ## Option parsing rules
+
+Atomic parses the command line by the following rules:
 
 - **Space-separated values:** Built-in CLI options require space-separated values (`--model gpt-4o`). Passing `--flag=value` (such as `--model=gpt-4o` or `--mode=json`) is not supported for built-in flags and fails with `Error: Unknown option`. Only extension-registered flags, `atomic auth print-bearer-token --min-expiry=...`, `atomic blueprint cache-key --format=...`, and `atomic blockdiff` options (`--base=...`, `--engine=...`, `--expected-base-sha256=...`) accept `=`.
 - **End-of-options terminator (`--`):** Use `--` when positional prompt text begins with `-`, `--`, or `@`. Every argument after `--` is treated as literal message text rather than an option or `@file` argument:
 
-```bash
-atomic --print -- "- leading-dash prompt"
-```
+  ```bash
+  atomic --print -- "- leading-dash prompt"
+  ```
 
 - **Unknown flags:** Unknown `--flags` are forwarded to loaded extensions; if no extension registers them, startup fails with `Error: Unknown option: --<name>`. Unknown single-dash options (such as `-x`) always fail immediately with `Error: Unknown option: -x` and are never forwarded to extensions.
 - **Missing option values:** Passing a value-taking flag at the end of the command line without a value fails startup. `--mode`, `--name`, `--fallback-models`, `--use-theme`, `--session-dir`, `--session-store`, `--session-prefix`, `--storage`, and `--storage-file` print an explicit missing-value error; other value-taking built-in flags (such as `--model` or `-t`) fail with `Error: Unknown option`.
 - **Validation and help:** Invalid `--mode` values or invalid CLI storage flags print `Error: ...` and exit `1`. Invalid `--thinking` values print a warning and continue with the default thinking level. `atomic --help` loads extensions (including `-e` extensions) so extension-registered CLI flags appear in the help text.
 
 ## Modes
+
+The following flags choose how Atomic runs:
 
 | Flag | Description |
 | --- | --- |
@@ -30,7 +61,7 @@ atomic --print -- "- leading-dash prompt"
 | `--mode text\|json\|rpc` | Choose output or protocol mode (`json` streams JSON lines, see [JSON mode](/json); `rpc` runs stdin/stdout RPC, see [RPC mode](/rpc)). For TypeScript hosts, use the [SDK](/sdk) |
 | `--export <in> [out]` | Export a session `.jsonl` file to HTML (defaults to `atomic-session-<stem>.html` in the current working directory), print `Exported to: <path>`, and exit `0` |
 
-**`--mode text` vs. automatic print mode:** Passing `--mode text` alone in an interactive terminal still launches interactive mode; it selects plain-text output for print mode (or overrides an earlier `--mode json`). Conversely, if stdin or stdout is not a TTY (such as piping into `atomic` or redirecting `atomic > out.txt`), Atomic automatically switches to print mode even without `-p`. Both print mode and `--mode json` automatically disable interactive question prompts (`ask_user_question`).
+**`--mode text` and automatic print mode:** Passing `--mode text` alone in an interactive terminal still launches interactive mode; it selects plain-text output for print mode (or overrides an earlier `--mode json`). Conversely, if stdin or stdout is not a TTY (such as piping into `atomic` or redirecting `atomic > out.txt`), Atomic automatically switches to print mode even without `-p`. Both print mode and `--mode json` automatically disable interactive question prompts (`ask_user_question`).
 
 **Multiple prompts and piped stdin:** Passing multiple positional prompts (for example `atomic -p "step 1" "step 2"`) runs them sequentially in one session; plain-text print mode prints only the final prompt's answer to stdout, while `--mode json` streams every turn. In print mode, Atomic trims piped stdin and separates it from CLI prompt text or `@file` blocks with a blank line (`\n\n`) when adjacent text has no whitespace boundary:
 
@@ -38,7 +69,7 @@ atomic --print -- "- leading-dash prompt"
 cat README.md | atomic -p "Summarize this text"
 ```
 
-Once piped input starts arriving, Atomic waits until EOF. If a pipe sends nothing within 2 seconds, a run with a prompt argument or `@file` starts without stdin and warns if bytes arrive later. A run with no prompt argument keeps waiting and notes that on stderr. Set `ATOMIC_STDIN_TIMEOUT_MS` to adjust the wait, or `0` to always wait for piped EOF.
+After piped input starts arriving, Atomic waits until EOF. If a pipe sends nothing within 2 seconds, a run with a prompt argument or `@file` starts without stdin and warns if bytes arrive later. A run with no prompt argument keeps waiting and notes that on stderr. Set `ATOMIC_STDIN_TIMEOUT_MS` to adjust the wait, or `0` to always wait for piped EOF.
 
 **Structured-output termination:** When a tool configured to return a final structured JSON result completes during a print-mode turn (such as `final_decision`), Atomic exits immediately without another assistant turn and writes the JSON payload to stdout. Ordinary tool results are not printed as the final response. See [Structured decisions](/sdk/structured-decisions).
 
@@ -48,13 +79,15 @@ For fullscreen interactive display settings, mouse selection, and exit behavior,
 
 ## Model options
 
-Configure provider logins and API keys in [Model providers](/providers), choose models daily in [Choose a model](/models/choose-a-model), or add custom models and overrides in [Configure custom models](/models).
+Set up provider sign-in and API keys in [Model providers](/providers), choose models daily in [Choose a model](/models/choose-a-model), or add custom models and overrides in [Configure custom models](/models).
+
+The following flags choose the model and thinking level for a run:
 
 | Option | Description |
 | --- | --- |
 | `--provider <name>` | Provider to search for `--model`, such as `anthropic`, `openai`, or `google`; requires `--model` |
 | `--model <pattern>` | Model pattern or ID; supports `provider/id` and optional `:<thinking>` |
-| `--api-key <key>` | API key overriding environment variables for this run. Requires a model to be specified via `--model`, `--provider`/`--model`, or `--models` (otherwise startup fails). Does not disambiguate providers that share a model |
+| `--api-key <key>` | API key overriding environment variables for this run. Requires a model named with `--model`, `--provider` and `--model`, or `--models` (otherwise startup fails). Does not disambiguate providers that share a model |
 | `--thinking <level>` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`; model capability mapping still governs availability |
 | `--models <patterns>` | Comma-separated patterns for scoped model cycling (`Ctrl+P`) and initial model scope |
 | `--fallback-models <models>` | Comma-separated fallback models tried in order after retryable failures; replaces [`fallbackModels`](/settings#fallbackmodels) for this run |
@@ -86,6 +119,8 @@ In print mode, all fallback notices go to **stderr** (keeping stdout clean for s
 
 ## Session options
 
+The following flags choose which session to open and where sessions are stored:
+
 | Option | Description |
 | --- | --- |
 | `-c`, `--continue` | Continue in the current directory, preferring a session with messages, a name, or a summary over a newer empty session. Start a new session if none exists. |
@@ -102,7 +137,7 @@ In print mode, all fallback notices go to **stderr** (keeping stdout clean for s
 | `--storage <json>` | Select shared storage for this process in the JSON form of the `storage` setting; never saved ([Selecting storage per process](/storage#selecting-storage-per-process)) |
 | `--storage-file <path>` | Read the `--storage` selection from a JSON file |
 
-**Resolution, conflict, and validation rules:**
+Atomic resolves session flags by the following rules:
 
 - **Prefix disambiguation:** When an 8-hex prefix passed to `--session` or `--fork` matches both a regular session and internal subagent sessions launched around the same time, Atomic prefers non-internal sessions.
 - **Missing recorded directory:** Resuming a session whose recorded working directory no longer exists prompts in interactive mode to continue in the current directory or fork into it, and exits `1` in non-interactive modes.
@@ -118,6 +153,8 @@ In print mode, all fallback notices go to **stderr** (keeping stdout clean for s
 See [Which selection wins](/storage#which-selection-wins) for full storage precedence rules.
 
 ## Tool options
+
+The following flags choose which tools the model can call:
 
 | Option | Description |
 | --- | --- |
@@ -142,6 +179,8 @@ An entry starting with `mcp__` filters MCP tools too. For example, `atomic --too
 
 ## Project trust options
 
+The following flags decide, for one run, whether Atomic uses this project's files:
+
 | Option | Description |
 | --- | --- |
 | `--approve`, `-a` | Trust project-local files and resources for this run |
@@ -149,9 +188,11 @@ An entry starting with `mcp__` filters MCP tools too. For example, `atomic --too
 
 If both `--approve` and `--no-approve` are passed, the last flag wins. Project trust gates `.atomic` and legacy `.pi` project resources, project package settings, project-local context files, and `.agents` resources discovered from the project tree.
 
-Loading an extension source outside the current project via `-e` / `--extension` can trigger a separate prompt to trust that extension source's own `.atomic`, `.pi`, or `.agents` resources. In non-interactive modes (`-p`, `--mode json`, `--mode rpc`), untrusted projects with local settings do not prompt; Atomic writes a stderr warning advising `--approve` (`-a`) and skips project files. Manage saved trust decisions with `/trust`; see [Security](/security).
+Loading an extension source outside the current project with `-e` or `--extension` can trigger a separate prompt to trust that extension source's own `.atomic`, `.pi`, or `.agents` resources. In non-interactive modes (`-p`, `--mode json`, `--mode rpc`), untrusted projects with local settings do not prompt; Atomic writes a stderr warning advising `--approve` (`-a`) and skips project files. Manage saved trust decisions with `/trust`; see [Security](/security).
 
 ## Resource options
+
+The following flags load or skip extensions, skills, prompt templates, themes, and context files:
 
 | Option | Description |
 | --- | --- |
@@ -173,6 +214,8 @@ atomic --no-extensions -e ./my-extension.ts
 ```
 
 ## Other options
+
+The following flags change the system prompt, theme, network use, and diagnostics:
 
 | Option | Description |
 | --- | --- |
@@ -198,6 +241,8 @@ atomic @code.ts @test.ts "Review these files"
 `@file` paths expand `~`, resolve relative to the current working directory, skip empty (0-byte) files silently, and exit `1` if missing or unreadable. UTF-8 text files (BOM stripped) are wrapped in `<file name="/abs/path">...</file>` blocks, and supported image files are attached as images. `@file` arguments are not allowed in `--mode rpc` (exits `1`).
 
 ## Examples
+
+The following commands show common ways to start Atomic:
 
 ```bash
 # Interactive with initial prompt
@@ -227,7 +272,7 @@ atomic --tools read,search,find,ls -p "Review the code"
 
 ## Package commands
 
-Use these commands to manage [Atomic packages](/packages), such as extensions and skills. To remove Atomic itself, see [Uninstall](/getting-started/installation#uninstall).
+Use these commands to manage [Atomic packages](/packages), such as extensions and skills. To remove Atomic itself, see [Uninstall](/getting-started/installation#uninstall). The package commands have the following syntax:
 
 ```bash
 atomic install <source>          # Install a package
@@ -240,7 +285,9 @@ Use `--local` (`-l`) with `install` or `remove` to change only this project's pa
 
 ### Update Atomic and packages
 
-Run `atomic update` to update Atomic itself. It prints a reminder that it didn't update any packages. Use `atomic --version` afterward to check which version new sessions will use.
+Run `atomic update` to update Atomic itself. It prints a reminder that it didn't update any packages. Use `atomic --version` afterward to check which version new sessions use.
+
+The following table lists what each form of `atomic update` updates:
 
 | Command | What it updates |
 | --- | --- |
@@ -274,6 +321,8 @@ After the command finishes, Atomic checks the version on disk or from `atomic --
 
 ## Credential commands
 
+The `atomic auth` subcommands have the following syntax:
+
 ```bash
 atomic auth login <provider> [--api-key] [--no-browser]
 atomic auth logout <provider>
@@ -284,7 +333,7 @@ atomic auth print-bearer-token --model <model> [--provider <p>] [--min-expiry <d
 
 Passing `--help` or `-h` to `atomic auth` or any `auth` subcommand (before `--` and not as the value of a value-taking flag), or running bare `atomic auth` / `atomic auth help`, prints auth help to **stderr** and exits `0`. Any unknown subcommand exits `1` and lists all five valid commands. Help never writes to stdout, so raw credential export stdout is always a credential or empty.
 
-### auth login and auth logout
+### `auth login` and `auth logout`
 
 `atomic auth login <provider>` signs in to a provider in an interactive terminal and exits without starting a session. It opens the browser for account sign-in like `/login <provider>`, or prints instructions for another sign-in method when available. Providers without account sign-in prompt for an API key. See [Subscriptions](/providers#subscriptions) and [Credential resolution order](/providers/reference#resolution-order).
 
@@ -292,18 +341,20 @@ Passing `--help` or `-h` to `atomic auth` or any `auth` subcommand (before `--` 
 
 `<provider>` accepts a provider ID or display name such as `openai` or `OpenAI`. An ambiguous name is rejected with the matching IDs; an exact provider ID always matches. After sign-in, Atomic refreshes that provider's model catalog (15-second timeout; if it fails or is interrupted with `Ctrl+C`, the login stays saved and refreshes on next start). `atomic auth login` exits `1` when run without an interactive terminal, when `--api-key` is passed for an OAuth-only provider, or when the provider uses ambient credentials configured outside Atomic (such as Bedrock or Vertex).
 
+The following flags change how `atomic auth login` signs in:
+
 | Option | Description |
 | --- | --- |
 | `--api-key` | Save an API key instead of signing in with an account; input is not echoed |
 | `--no-browser` | Skip opening a browser and use another sign-in method such as a device code, for example over SSH. Prompts if several methods exist. Cannot be combined with `--api-key` |
 
-`atomic auth logout <provider>` removes credentials saved by `atomic auth login` or `/login` while leaving environment variables and `models.json` unchanged. For built-in or `models.json` providers, it exits `0` even when nothing is stored. Extensions are not loaded; remove an extension provider's credentials by its provider ID (once none remain stored, that ID exits `1` as an unknown provider).
+`atomic auth logout <provider>` removes credentials saved by `atomic auth login` or `/login` while leaving environment variables and `models.json` unchanged. For built-in or `models.json` providers, it exits `0` even when nothing is stored. Extensions are not loaded; remove an extension provider's credentials by its provider ID (after none remain stored, that ID exits `1` as an unknown provider).
 
-### auth check
+### `auth check`
 
 `atomic auth check` verifies the effective credential for a provider or model before starting a session ([Verify readiness before a session](/providers#verify-readiness-before-a-session)). Pass at least one of `--provider` or `--model`. It prints `ready`, `not_ready`, or `invalid` to stdout and exits `0`, `1`, or `2`. By default, checks never print credential material.
 
-**`--json` output schema:**
+With `--json`, the check prints one of the following objects:
 
 | Status | JSON fields |
 | --- | --- |
@@ -311,7 +362,7 @@ Passing `--help` or `-h` to `atomic auth` or any `auth` subcommand (before `--` 
 | `not_ready` | `{"status": "not_ready", "provider": "<id>", "reason": "<reason>"}` |
 | `invalid` | `{"status": "invalid", "provider": "<id>", "reason": "invalid_state"}` (`provider` is omitted if resolution failed before identifying a provider) |
 
-Valid `reason` values:
+The `reason` field takes one of the following values:
 
 - `provider_not_found`: The requested provider is not registered.
 - `credentials_not_configured`: No stored, environment, or config credential exists for the provider.
@@ -319,14 +370,14 @@ Valid `reason` values:
 - `credential_not_available`: OAuth refresh or token derivation failed.
 - `invalid_state`: Malformed `auth.json`, broken `models.json`, fuzzy model export rejection, or invalid CLI arguments.
 
-**Exporting credentials and read-only checks:**
+Credential export and read-only checks follow these rules:
 
 - `--credentials` opts in to exporting the resolved credential. It requires `--provider` or an exact `--model` target: a fuzzy model match on a ready provider returns `invalid` (exit `2`), while on a non-ready provider it stays `not_ready` (exit `1`). On a ready check, plain stdout contains only the credential and `--json` adds the `credentials` field. On a non-ready check, plain stdout stays empty while stderr reports the status, and `--json` omits `credentials`.
 - Checks refresh expired OAuth credentials by default through Atomic's locked `auth.json` update path. Pass `--no-refresh` for a read-only check that never creates, locks, or modifies `auth.json` (still resolving primary/legacy paths and `!command` API keys, while treating malformed `auth.json` as `invalid`). OAuth credential exports require at least 30 minutes of remaining lifetime; normal mode can refresh, while `--no-refresh` refuses shorter-lived tokens.
 
-### auth print-api-key and auth print-bearer-token
+### `auth print-api-key` and `auth print-bearer-token`
 
-The credential print commands emit one configured credential for an external client such as a proxy or script. The credential goes to **stdout and nothing else**; warnings, refresh notices, and help go to stderr, so `KEY=$(atomic auth print-api-key --model gpt-5.5)` never captures diagnostics.
+The credential print commands emit one configured credential for an external client such as a proxy or script. The credential goes to **stdout and nothing else**; warnings, refresh notices, and help go to stderr, so `KEY=$(atomic auth print-api-key --model gpt-5.5)` never captures diagnostics. Both commands follow these rules:
 
 - `--model` is required for both commands. Pass `--provider` when several configured providers offer the same model. Any flag outside `--provider` and `--model` (plus `--min-expiry` on `print-bearer-token`) is a usage error rather than an ignored flag.
 - `print-bearer-token` works only on OAuth providers and `print-api-key` only on API-key providers; requesting the wrong kind fails instead of falling back. When `--provider` is explicitly specified, requesting the wrong credential kind exits `4`; without `--provider`, it exits `2`.
@@ -335,7 +386,7 @@ The credential print commands emit one configured credential for an external cli
 
 ### Credential exit codes
 
-**`print-api-key`, `print-bearer-token`, and `--credentials` writes:**
+The following table lists the exit codes of `print-api-key`, `print-bearer-token`, and `auth check --credentials` writes:
 
 | Exit | Meaning |
 | --- | --- |
@@ -350,7 +401,7 @@ The credential print commands emit one configured credential for an external cli
 | `8` | The credential could not be written; nothing was emitted |
 | `9` | Only part of the credential was written; discard the output |
 
-**`atomic auth check`:**
+The following table lists the exit codes of `atomic auth check`:
 
 | Exit | Meaning |
 | --- | --- |
@@ -361,7 +412,7 @@ The credential print commands emit one configured credential for an external cli
 | `9` | With `--credentials`, only part of the credential was written; discard the output |
 
 <Warning>
-**Exit code `9` (partial credential output):** Raw credential exports leave stdout empty on every nonzero exit *except* exit `9`. Exit `9` means the output stream failed partway through writing the secret—always discard stdout when a command exits `9`. Once the full credential reaches stdout, the exit code stays `0` even if draining fails later, with a diagnostic on stderr.
+**Exit code `9` (partial credential output):** Raw credential exports leave stdout empty on every nonzero exit *except* exit `9`. Exit `9` means the output stream failed partway through writing the secret—always discard stdout when a command exits `9`. After the full credential reaches stdout, the exit code stays `0` even if draining fails later, with a diagnostic on stderr.
 </Warning>
 
 `auth check --credentials --json` may write a credential-free JSON status object on a nonzero check result. Review [Credential export security](/security#credential-export) before wiring credential export into scripts.
@@ -374,6 +425,8 @@ Each account has `availability` (`"available"` or `"unavailable"`), `status` (`"
 
 ## MCP commands
 
+The `atomic mcp` subcommands have the following syntax:
+
 ```bash
 atomic mcp add <server> [options] [--] <command> [args...]
 atomic mcp add <server> [options] --url <url>
@@ -385,6 +438,8 @@ atomic mcp logout <server> [-l|--local]
 
 Configure and check MCP servers and sign in to OAuth servers without starting a session. These commands read `~/.atomic/agent/mcp.json` and, in trusted projects, `.atomic/mcp.json`. `list`, `login`, and `logout` also see the servers that installed packages declare, read-only, without installing a package or loading extensions. `atomic mcp` commands have no `--approve` flag; in an untrusted project, `.atomic/mcp.json` is ignored with a note advising you to start `atomic` in the project to trust it.
 
+The following table describes each subcommand:
+
 | Command | Description |
 | --- | --- |
 | `add <server>` | Add or replace a server entry in `mcp.json`. `--` before `<command>` is optional (option parsing stops after `<server>` and `<command>`, forwarding later flags to the command). Mixing `--url` with a stdio command, or mixing HTTP-only and stdio-only options, exits `1` |
@@ -392,6 +447,8 @@ Configure and check MCP servers and sign in to OAuth servers without starting a 
 | `list` | Connect to enabled servers, including those that installed packages declare, and print state, tools, and errors (exits `1` on config or connection failure) |
 | `login <server>` | Sign in to an OAuth HTTP server through the browser (or paste the final redirect URL in an interactive terminal when the browser cannot reach the local callback port). Refuses servers backed by `auth.provider` (use `atomic auth login <provider>` instead) and rejects `-l`/`--local` if the server is defined globally |
 | `logout <server>` | Delete stored OAuth credentials for the server |
+
+The following table lists the options and the subcommands that take them:
 
 | Option | Commands | Description |
 | --- | --- | --- |
@@ -416,6 +473,8 @@ Passing `--help` or `-h` after `--` (for example `atomic mcp add srv -- cmd --he
 
 ## Storage and Intercom commands
 
+The storage, team, and Intercom subcommands have the following syntax:
+
 ```bash
 atomic storage status [--json]                                       # Selection, source, adapter, and connection per domain
 atomic storage join <postgres-url> --password-file <path>|--token-file <path>|--auth azure|aws|gcp [--prefix <prefix>]
@@ -432,6 +491,8 @@ atomic intercom upgrade                                              # Replace a
 
 ### Storage commands
 
+The storage subcommands do the following:
+
 - **`atomic storage status [--json]`:** Reports the selected storage for sessions and Intercom, where each selection came from (environment variable, project settings, global settings, or default), any outranked selections, whether each adapter loads, and whether each database answers `SELECT 1`. Also shows the running Intercom broker, its multi-node state, and peer brokers live in the shared database. Modifies nothing and exits `1` if a selection is invalid, an adapter fails to load, or a database does not answer.
 - **`atomic storage join <postgres-url> ...`:** Verifies the credential and connection (`SELECT 1` with a 15-second timeout) using `@bastani/atomic-storage-postgres` (for `postgres://` or `postgresql://` URLs), writes only the global `storage` setting, and reports any environment variables or settings that override it. Creates no tables and prints the install command if the adapter package is missing. Pass exactly one of `--password-file` (copied to a mode `600` `storage-token.<id>` file), `--token-file` (referenced in place and re-read on every new connection), or `--auth azure|aws|gcp`. Passwords in the URL are rejected.
 - **`atomic storage migrate ...`:** Creates or upgrades session and Intercom tables in the selected shared database (or `--db`). Run it as the database owner after joining or upgrading Atomic so runtime roles do not need schema-creation privileges (DDL).
@@ -446,7 +507,7 @@ atomic intercom upgrade                                              # Replace a
   - **Both** `export` and `import` refuse in-memory storage, and **both** refuse a selected shared PostgreSQL database unless you explicitly target it with `--storage <json>` or `--storage-file <path>`.
 
 <Note>
-**libSQL removal:** Atomic no longer supports libSQL (`libsql://`, `https://`, `http://`, `wss://`, `ws://`, or `file:` URLs in `storage join`). Passing a libSQL URL or running the retired `atomic team join` / `atomic team leave` commands exits `1`. See [Moving off libSQL](/storage#moving-off-libsql).
+**libSQL:** Atomic 0.10.11 and later don't support libSQL (`libsql://`, `https://`, `http://`, `wss://`, `ws://`, or `file:` URLs in `storage join`). Passing a libSQL URL to `storage join`, or running `atomic team join` or `atomic team leave`, exits `1`. See [Moving off libSQL](/storage#moving-off-libsql).
 </Note>
 
 ### Team status
@@ -455,6 +516,8 @@ atomic intercom upgrade                                              # Replace a
 
 ### Intercom commands
 
+The Intercom subcommands do the following:
+
 - **`atomic intercom status`:** Shows this machine's Intercom broker status and multi-node routing state.
 - **`atomic intercom restart`:** Stops the running broker, waits for it to exit, and waits for a reconnecting session to start a new broker. Without connected sessions, the next session that uses Intercom starts one.
 - **`atomic intercom upgrade`:** Replaces an older Atomic version's broker when safe. With no connected sessions, it stops the broker so the next session starts the new version. With connected sessions, it leaves the broker running so the next session of this version hands it over smoothly. Exits `1` only if stopping the broker fails. Installers and `atomic update` run it automatically. See [Upgrading Atomic with sessions running](/intercom/operations#upgrading-atomic-with-sessions-running).
@@ -462,6 +525,8 @@ atomic intercom upgrade                                              # Replace a
 See [Joining a machine to a shared database](/storage#joining-a-machine-to-a-shared-database) and [Running Intercom across machines](/intercom/operations#running-intercom-across-machines).
 
 ## Blueprint commands
+
+The blueprint subcommands have the following syntax:
 
 ```bash
 atomic blueprint cache-key [dir] [--format text|json|github-output]  # Cache keys and paths for a runner's cache action
@@ -477,6 +542,8 @@ Each entry includes a key, restore prefix, and paths. `--format github-output` (
 Because `prebuild` executes project code, the project must be trusted or `--approve` (`-a`) must be passed (`--no-approve` / `-na` is not accepted). It prints restore and step timings on stderr, exits `2` on usage errors, and exits `1` if the project is untrusted, the checkout has no remote or has uncommitted changes to tracked files, or a step fails (keeping earlier worktrees and seeds). See [Prebuilt worktrees](/guides/resume-on-any-machine#prebuilt-worktrees).
 
 ## Blockdiff commands {#blockdiff}
+
+The `atomic blockdiff` subcommands have the following syntax:
 
 ```bash
 atomic blockdiff create <bdiff_output> <target_file> [--base <base_file>] [--engine auto|metadata-only|content] [--verify] [--json]
@@ -500,7 +567,7 @@ Pass `--engine metadata-only` if you want `create` to fail fast rather than fall
 
 ### Examples
 
-Check which engine Atomic will use for a directory:
+Check which engine Atomic uses for a directory:
 
 ```bash
 atomic blockdiff probe /var/lib/vms
@@ -536,22 +603,24 @@ atomic blockdiff view vm1.img   # Linux only (FIEMAP extents)
 
 ### Safety and exit codes
 
+`atomic blockdiff` protects its output files and reports failures as follows:
+
 - `create` and `apply` write to a temporary file (`O_TMPFILE` + `linkat` on Linux where supported, so a `SIGKILL` leaves no file behind; elsewhere a mode-`0600` `O_EXCL` temporary file with automatic dead-process orphan cleanup), sync it to disk, and atomically replace the destination.
 - On the `metadata-only` engine, `create` reflinks extents without reading data blocks; pass `--verify` to `create` or `apply` to read back and SHA-256 hash the output before publishing so unreadable storage blocks fail immediately without leaving a file at the destination path.
 - `apply` validates the `.bdiff` header, range alignment, bounds, file length, and the actual base file size before writing anything. Omitting `--base` when `header.base_size > 0` is refused with `Error (BASE_SIZE_MISMATCH): ...`.
-- Upstream `blockdiff create <out> <target>` (without `--base`) records `base_size = target_size` instead of `0`, which is indistinguishable in the header from a diff against a same-size base. Atomic writes `base_size = 0` for no-base compact files; to apply an upstream compact file without a base, pass `--no-base` explicitly. `--no-base` is a user assertion valid **only** for self-contained compact files made without `--base` (never pass `--no-base` on a delta diff created against a real base file, or unchanged blocks will be filled with zeros).
+- Upstream `blockdiff create <out> <target>` (without `--base`) records `base_size = target_size` instead of `0`, which is indistinguishable in the header from a diff against a same-size base. Atomic writes `base_size = 0` for no-base compact files; to apply an upstream compact file without a base, pass `--no-base` explicitly. `--no-base` is a user assertion valid **only** for self-contained compact files made without `--base` (never pass `--no-base` on a delta diff created against a real base file, or Atomic fills the unchanged blocks with zeros).
 - Because the `.bdiff` format does not embed a base checksum, without `--expected-base-sha256` `apply` checks only the base file's size (so a different base file of the exact same size would apply without error). Always pass `--expected-base-sha256` whenever the base file is not content-addressed or could have changed.
 - Exit codes: `0` on success, `1` on an I/O, verification, corrupt-input, or unsupported-engine error, and `2` on invalid CLI arguments.
 
 ## Environment variables
 
-See [Environment variables](/environment-variables) for the complete registry, exact boolean parsing rules, legacy `PI_*` aliases, color controls, and diagnostic knobs. Key CLI variables:
+See [Environment variables](/environment-variables) for the complete registry, exact boolean parsing rules, legacy `PI_*` aliases, color controls, and diagnostic knobs. The following variables matter most on the command line:
 
 - **Config & storage:** `ATOMIC_CODING_AGENT_DIR`, `ATOMIC_CODING_AGENT_SESSION_DIR`, `ATOMIC_STORAGE`, `ATOMIC_SESSIONS_STORAGE`, `ATOMIC_PACKAGE_DIR`.
 - **Network & updates:** `ATOMIC_OFFLINE`, `ATOMIC_SKIP_VERSION_CHECK`, `ATOMIC_SELF_UPDATE_COMMAND` ([Custom update command](#custom-update-command)), `ATOMIC_TELEMETRY`, `ATOMIC_CACHE_RETENTION` ([Prompt-cache retention](/environment-variables#prompt-cache-retention)).
 - **Interactive & shell:** `NO_COLOR`, `FORCE_COLOR`, `ATOMIC_REDUCED_MOTION`, `ATOMIC_DEBUG`, `ATOMIC_NO_PTY`, `ATOMIC_STDIN_TIMEOUT_MS`, `VISUAL` / `EDITOR`, `AI_AGENT` (set to `atomic` on Atomic and its child processes).
 
-Every `bash` and `powershell` tool call receives an execution-time snapshot of the active session (captured when the command runs, so resumed sessions, subagents, and model changes stay accurate). See [Background tasks reference](/background-tasks/reference) for observation wait limits.
+Every `bash` and `powershell` tool call receives an execution-time snapshot of the active session (captured when the command runs, so resumed sessions, subagents, and model changes stay accurate). See [Background tasks reference](/background-tasks/reference) for observation wait limits. The following table lists the session variables:
 
 | Atomic variable | Legacy alias | Value |
 | --- | --- | --- |
