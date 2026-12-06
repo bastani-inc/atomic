@@ -33,6 +33,21 @@ export const ENDED_QUEUE_RECEIVED = "ended-queue-received";
  */
 export const ENDED_QUEUE_HANDED_OVER = "ended-queue-handed-over";
 
+/**
+ * A test can make the commit of the delivery records holding this message's record fail once, as a full disk would,
+ * while the broker lives on. With the variable unset, as outside tests, nothing happens.
+ */
+export const BROKER_COMMIT_FAILS_FOR_ENV = "ATOMIC_INTERCOM_BROKER_COMMIT_FAILS_FOR";
+
+let commitFaultTaken = false;
+
+/** Whether the commit that will hold `messageId`'s record fails: true once, when a test asked for it. */
+export function takeCommitFault(messageId: string): boolean {
+	if (commitFaultTaken || process.env[BROKER_COMMIT_FAILS_FOR_ENV] !== messageId) return false;
+	commitFaultTaken = true;
+	return true;
+}
+
 /** Crash here, as a kill would, when a test asked for `point`. */
 export function crashPoint(point: string): void {
 	if (process.env[BROKER_CRASH_AT_ENV] === point) process.kill(process.pid, "SIGKILL");
