@@ -102,6 +102,39 @@ describe("a search reads entries in order where the index's candidates are dense
 		rmSync(dir, { recursive: true, force: true });
 	});
 
+	it("stops at its row budget where sparse candidates give way to dense ones, before reading the dense stretch", async () => {
+		// "turn" is in every 11th entry through 704, then in every entry: the first page of 64 candidates ends at 704.
+		const entries: SessionEntry[] = Array.from({ length: 900 }, (_, index) => {
+			const seq = index + 1;
+			const content = seq <= 704 ? (seq % 11 === 0 ? `turn ${seq}` : `quiet ${seq}`) : `turn ${seq}`;
+			return {
+				type: "message",
+				id: `t${seq}`,
+				parentId: null,
+				timestamp: new Date(BASE + seq * 1000).toISOString(),
+				message: { role: "user", content, timestamp: BASE + seq * 1000 },
+			} as SessionEntry;
+		});
+		await store.create(
+			{ id: "turns", version: SESSION_FORMAT_VERSION, createdAt: new Date(BASE).toISOString(), cwd: PROJECT },
+			entries,
+		);
+		assert.equal((await indexStoreHistory(store)).stopped, false);
+		// One row for the lookup, one for each of the 64 candidates, and one for the next lookup spend 66 rows.
+		const router = createHistoryRouter({
+			cwd: PROJECT,
+			sessionStore: () => store,
+			budget: { ...WIDE_BUDGET, rows: 66 },
+		});
+		const output = (await router.search!("history://sessions/turns", request("turn \\d+"))) ?? "";
+		const shown = [...output.matchAll(/^history:\/\/sessions\/turns:([1-9]\d*): /gm)].map((match) =>
+			Number(match[1]),
+		);
+		assert.equal(shown.length, 64, output);
+		assert.equal(shown.at(-1), 704, output);
+		assert.match(output, /continue with history:\/\/sessions\/turns\?cursor=705\]/);
+	});
+
 	it("reads the entries in order for a pattern in half of them, and by candidates for one in a fortieth", async () => {
 		const scan = createHistoryRouter({ cwd: PROJECT, sessionStore: () => withoutIndex(store), budget: WIDE_BUDGET });
 

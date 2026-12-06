@@ -1710,6 +1710,10 @@ class SessionSearcher {
 		// Candidates this dense cost more to read by name than their stretch costs to read in order, as a search reads a
 		// session the index doesn't cover: the search reads on in order, and asks the index again further on.
 		if (readsInOrder(seqs.length, (seqs.length < CANDIDATE_PAGE ? through : seqs.at(-1)!) - pos + 1)) {
+			// The lookup may have spent the budget: a search that examined entries stops here, as it does before a
+			// candidate.
+			const reason = budget.spent();
+			if (reason && this.examined) return { stop: { reason, resume: { seq: pos, matchIndex: 0 } } };
 			this.inOrderThrough = Math.min(this.coverage!.indexedSeq, pos + IN_ORDER_SEQS - 1);
 			return this.scanPage(pos, Math.min(end, this.inOrderThrough));
 		}
