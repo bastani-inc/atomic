@@ -446,6 +446,80 @@ export interface SessionListQuery {
 	readonly signal?: AbortSignal;
 }
 
+/**
+ * Where a session stands in the order `SessionStore.listPage` pages sessions in: latest activity (`modifiedAt`) first,
+ * then latest `createdAt`, then `id` ascending.
+ */
+export interface SessionPagePosition {
+	readonly modifiedAt: string;
+	readonly createdAt: string;
+	readonly id: string;
+}
+
+/** The sessions whose history may hold a match of a pattern: see `SessionPageQuery.match`. */
+export interface SessionPageMatch {
+	/**
+	 * Sets of literals, as `SessionSearchIndex.candidates` takes them: text the pattern matches holds every literal of
+	 * at least one set.
+	 */
+	readonly anyOf: readonly (readonly string[])[];
+	/** The text format the search index is read for, as `SessionSearchIndex.coverage` takes it. */
+	readonly format: number;
+}
+
+/** Which page of a project's sessions `SessionStore.listPage` returns. Internal sessions are never listed. */
+export interface SessionPageQuery {
+	/** Only the sessions of this project directory, matched as `SessionListQuery.cwd` matches it; every project when absent. */
+	readonly cwd?: string;
+	/** A session to leave out, as if it were not in the store. */
+	readonly exclude?: string;
+	/** Start with the first session ordered after this place; at `offset` without it. */
+	readonly after?: SessionPagePosition;
+	/** The place to start at when there is no `after`; 0 when absent. */
+	readonly offset?: number;
+	/** The most sessions the page returns. */
+	readonly limit: number;
+	/**
+	 * Return only the sessions that may hold a match: those the search index does not cover through their last entry,
+	 * and those whose indexed text holds every literal of some set. The others count as passed over, never returned.
+	 * The page then passes over a bounded number of sessions, so it can end before `limit` sessions are found.
+	 */
+	readonly match?: SessionPageMatch;
+	/** Return each session's summary, without search text, as `list` with `withoutSearchText` gives it. */
+	readonly summaries?: boolean;
+	readonly signal?: AbortSignal;
+}
+
+/** One session of a `SessionPage`. */
+export interface SessionPageItem {
+	readonly position: SessionPagePosition;
+	/** Its 0-based place in the order of the sessions in scope. */
+	readonly place: number;
+	/**
+	 * With `match`: false for a session of more than one entry that the search index does not cover through its last
+	 * entry, so a search reads some of its entries without the index.
+	 */
+	readonly indexed?: boolean;
+	/** With `summaries`. */
+	readonly summary?: SessionSummary;
+}
+
+/** One page of `SessionStore.listPage`. */
+export interface SessionPage {
+	/** The sessions in scope, `exclude` left out. */
+	readonly total: number;
+	/** The place of the first session after the page's start. */
+	readonly start: number;
+	readonly items: readonly SessionPageItem[];
+	/**
+	 * The place after the last session the page passed over: every session from `start` up to it was returned or, with
+	 * `match`, ruled out. The next page starts there.
+	 */
+	readonly end: number;
+	/** The session at place `end - 1`, when the page passed over one. */
+	readonly last?: SessionPagePosition;
+}
+
 export function matchesSessionIdPrefix(id: string, prefix: string | undefined): boolean {
 	return prefix === undefined || id.toLowerCase().startsWith(prefix.toLowerCase());
 }
@@ -913,6 +987,22 @@ export interface SessionStore {
 	readHeader(sessionId: string): Promise<SessionRecordHeader | undefined>;
 	delete(sessionId: string): Promise<void>;
 	list(query: SessionListQuery): AsyncIterable<SessionSummary>;
+	/**
+	 * One page of the non-internal sessions in scope, in `SessionPagePosition` order, read without listing the rest.
+	 * Resolves `undefined` when the store cannot order this scope that way; `list` then lists it. Absent where the store
+	 * keeps no such order.
+	 */
+	listPage?(query: SessionPageQuery): Promise<SessionPage | undefined>;
+	/**
+	 * Of `sessionIds`, the sessions in the store that may hold a match of `match`, as `SessionPageQuery.match` keeps
+	 * them, each with `SessionPageItem.indexed`. Resolves `undefined` when the store
+	 * cannot tell, so every session may hold a match. Absent where the store keeps no search index.
+	 */
+	matchSessions?(
+		sessionIds: readonly string[],
+		match: SessionPageMatch,
+		signal?: AbortSignal,
+	): Promise<ReadonlyMap<string, boolean> | undefined>;
 	findMostRecent(query: {
 		readonly cwd: string;
 		readonly includeInternal?: boolean;

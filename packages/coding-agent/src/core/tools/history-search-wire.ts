@@ -86,14 +86,15 @@ function isCoverageNotice(label: string, description: string, next: URLSearchPar
 	}
 	if (String(page) !== label) return false;
 	if (
-		/^searched sessions 0 of (\d+)\+; the (?:time|row|byte) budget ran out after scanning \1 sessions$/.test(
+		/^searched sessions 0 of (\d+)\+; the (?:time|row|byte|scan) budget ran out after scanning \1 sessions$/.test(
 			description,
 		)
 	)
 		return true;
-	const coverage = /^searched sessions (?:none|([1-9]\d*)-([1-9]\d*)) of (0|[1-9]\d*)(?:, [1-9]\d* unreadable)?/.exec(
-		description,
-	);
+	const coverage =
+		/^searched sessions (?:none|([1-9]\d*)-([1-9]\d*)) of (0|[1-9]\d*)(?: \((?:[1-9]\d* ruled out by the search index(?:, [1-9]\d* not fully indexed)?|[1-9]\d* not fully indexed)\))?(?:, [1-9]\d* unreadable)?/.exec(
+			description,
+		);
 	if (!coverage) return false;
 	const begin = Number(offset),
 		end = coverage[2] === undefined ? begin : Number(coverage[2]),
@@ -101,7 +102,7 @@ function isCoverageNotice(label: string, description: string, next: URLSearchPar
 	if (coverage[1] !== undefined && (Number(coverage[1]) !== begin + 1 || end <= begin || end > total)) return false;
 	const rest = description.slice(coverage[0].length);
 	if (!rest) return Number(next.get("offset")) === end && end < total;
-	const stop = /^; the (?:time|row|byte) budget ran out(?: at entry \d+(?: of \d+)?)?/.exec(rest);
+	const stop = /^; the (?:time|row|byte|scan) budget ran out(?: at entry \d+(?: of \d+)?)?/.exec(rest);
 	if (!stop) return false;
 	const where = rest.slice(stop[0].length);
 	if (!where) return !stop[0].includes(" at entry ");

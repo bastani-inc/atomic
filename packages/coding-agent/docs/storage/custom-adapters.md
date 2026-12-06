@@ -274,6 +274,8 @@ When `query.seqs` is provided, return only entries at those sequence numbers so 
 | `openMarkers` (`SessionOpenMarkerStore`) | Cross-host open-session tracking (`put`, `remove`, `list`) for delete protection and upgrade gating; falls back to local agent-dir files when omitted. |
 | `chatRecords` | Reader-only chat metadata (such as subagent child records) stored outside the conversation tree. |
 | `searchIndex` (`SessionSearchIndex`) | Indexed full-text search backing `history://` queries. |
+| `listPage(query)` (`SessionPageQuery` → `SessionPage \| undefined`) | One page of non-internal sessions, latest activity first, after a position or at an offset, with the total in scope; with `match`, only the sessions that may hold a match. Without it, `history://sessions` lists every session of the scope on each call. |
+| `matchSessions(sessionIds, match, signal?)` | Of the named sessions, those that may hold a match of `match`, each with whether the search index covers it; used with `listPage` for scopes of up to 2,048 sessions. |
 | `createFork(header, entries, source, location?)` | Optimized or receipt-preserving fork creation (return `undefined` to fall back to standard copying). |
 | `updateHeader(header, options)` | Update session header metadata in place (rotates `epoch`) without rewriting entries. |
 | `releaseSession(sessionId)` | Advisory hint that no live handle holds the session, allowing in-memory stores to spill history to disk until reopened. |

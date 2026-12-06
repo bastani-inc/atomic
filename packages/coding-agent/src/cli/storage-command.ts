@@ -738,6 +738,8 @@ async function migrate(
 			await sessions.prepareForkStaging();
 			await sessions.prepareChatRecords();
 			await sessions.prepareAppendFunction();
+			// The indexes of the sessions table that `history://sessions` reads a page at a time from.
+			await sessions.prepareSessionPages();
 		}
 		const { usageObservationStore } = await import("../core/storage/session/usage-observations.js");
 		await usageObservationStore(sessions)?.initialize();

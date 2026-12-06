@@ -183,6 +183,17 @@ function withSlowIndexQueries(store: SessionStore): { readonly store: SessionSto
 	return { store: slowStore, queries: () => queries };
 }
 
+/** `store` without pages of sessions: a multi-session history read lists every session, as any store's does. */
+function listingEverySession(store: SessionStore): SessionStore {
+	return new Proxy(store, {
+		get(target, key) {
+			if (key === "listPage" || key === "matchSessions") return undefined;
+			const value = Reflect.get(target, key, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+}
+
 function abortingAfterFirstIndexInsert(database: SqliteDatabase, controller: AbortController): SqliteDatabase {
 	const wrap = (executor: SqliteExecutor): SqliteExecutor => ({
 		exec: (sql) => executor.exec(sql),
@@ -1306,7 +1317,12 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 					[message(`m-${i}`, "user", `session ${i} first message`, at)],
 				);
 			}
-			const { read } = historyOver(store, { rows: 15 });
+			// A store that pages its sessions reads only the page asked for, in one call.
+			assert.match(
+				await historyOver(store, { rows: 15 }).read("history://sessions?limit=10&offset=5"),
+				/# sessions 6-15 of 40/,
+			);
+			const { read } = historyOver(listingEverySession(store), { rows: 15 });
 			let url: string | undefined = "history://sessions?limit=10&offset=5";
 			let finalListing = "";
 			let calls = 0;
@@ -1325,7 +1341,7 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 			assert.ok(calls >= 3, `expected parked discovery across calls, took ${calls}`);
 			assert.match(finalListing, /# sessions 6-15 of 40/);
 
-			const bytePaged = historyOver(store, { bytes: 500 });
+			const bytePaged = historyOver(listingEverySession(store), { bytes: 500 });
 			const firstLines = await bytePaged.read("history://sessions?project=all&limit=10&offset=2");
 			const cont = continuation(firstLines);
 			assert.ok(cont, firstLines);
@@ -2530,7 +2546,12 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 				);
 			const url = `history://sessions?limit=${PACED_SESSIONS}`;
 			assert.equal((await indexStoreHistory(store)).sessions, PACED_SESSIONS);
-			const slow = withSlowIndexQueries(store);
+			// A store that pages its sessions rules every one of them out at once, without a query of its own each.
+			const paged = withSlowIndexQueries(store);
+			const pagedHistory = historyOver(paged.store, { timeMs: 60_000 });
+			assert.equal(await pagedHistory.router.search?.(url, pagedHistory.request("text that no entry holds")), "");
+			assert.equal(paged.queries(), 0);
+			const slow = withSlowIndexQueries(listingEverySession(store));
 			const { router, request } = historyOver(slow.store, { timeMs: 60_000 });
 			const stopWatching = watchEventLoopTurns(WATCHED_TURN_LIMIT_MS, PACED_TURN_LIMIT_MS);
 			let found: string;
