@@ -1,0 +1,577 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, test } from "vitest";
+import { posixQuote } from "../src/core/shell-startup/definitions.ts";
+import { renderBashReplay } from "../src/core/shell-startup/replay.ts";
+import {
+	type CommandShellSetup,
+	loadShellStartup,
+	replayPrefix,
+	SHELL_STARTUP_TIMEOUT_MS,
+	ShellStartupFiles,
+	type ShellStartupTarget,
+} from "../src/core/shell-startup/shell-startup-files.ts";
+
+let sandbox: string;
+let home: string;
+let bin: string;
+let sessionTemp: string;
+let savedShell: string | undefined;
+
+beforeEach(() => {
+	sandbox = realpathSync(mkdtempSync(join(tmpdir(), "shell-startup-")));
+	home = join(sandbox, "home");
+	bin = join(sandbox, "bin");
+	sessionTemp = join(sandbox, "session-tmp");
+	mkdirSync(home);
+	mkdirSync(bin);
+	savedShell = process.env.SHELL;
+	process.env.SHELL = "/bin/bash";
+});
+
+afterEach(() => {
+	if (savedShell === undefined) delete process.env.SHELL;
+	else process.env.SHELL = savedShell;
+	rmSync(sandbox, { recursive: true, force: true });
+});
+
+function executable(path: string, body: string): void {
+	writeFileSync(path, body);
+	chmodSync(path, 0o755);
+}
+
+function environment(): NodeJS.ProcessEnv {
+	return { HOME: home, PATH: `${bin}:/usr/bin:/bin`, TERM: "dumb", LANG: "C.UTF-8" };
+}
+
+/** `~/.bashrc` read by the shell as the user's terminal starts it: through `~/.profile` on a login shell. */
+function bashrc(text: string): void {
+	writeFileSync(join(home, ".bashrc"), text);
+	writeFileSync(join(home, ".profile"), "[ -f ~/.bashrc ] && . ~/.bashrc\n");
+}
+
+function startupFiles(enabled = () => true): ShellStartupFiles {
+	return new ShellStartupFiles({
+		enabled,
+		tempDir: () => sessionTemp,
+		cwd: () => sandbox,
+		env: async () => environment(),
+	});
+}
+
+/** Run `command` the way the bash tool does: the setup's prefix on its own line, then the command. */
+function runWith(setup: CommandShellSetup | undefined, command: string): { output: string; status: number | null } {
+	const env = environment();
+	setup?.applyEnvironment(env);
+	const script = setup?.prefix === undefined ? command : `${setup.prefix}\n${command}`;
+	// Input from /dev/null as the tool gives it: bash reads ~/.bashrc itself when its input is a socket, as Node's pipes are.
+	const result = spawnSync("/bin/bash", ["-c", script], {
+		env,
+		cwd: sandbox,
+		encoding: "utf8",
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	return { output: `${result.stdout}${result.stderr}`, status: result.status };
+}
+
+/** What `bash -i` prints for `probe`, after whatever the system's own startup files print (such as Ubuntu's sudo hint). */
+function interactiveOutput(probe: string): string {
+	const result = spawnSync("/bin/bash", ["-i", "-c", `builtin printf '%s\\n' __probe_start__; ${probe}`], {
+		env: environment(),
+		cwd: sandbox,
+		encoding: "utf8",
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	return result.stdout.slice(result.stdout.indexOf("__probe_start__\n") + "__probe_start__\n".length);
+}
+
+const bash: ShellStartupTarget = { family: "bash", source: "/bin/bash", runner: "bash", runnerPath: "/bin/bash" };
+
+describe.runIf(process.platform !== "win32")("bash startup files", () => {
+	test("the python heredoc from the report runs through the alias in ~/.bash_aliases", async () => {
+		executable(join(bin, "python3"), '#!/bin/sh\necho "python3 read:"; cat\n');
+		writeFileSync(join(home, ".bash_aliases"), "alias python=python3\n");
+		bashrc("[ -f ~/.bash_aliases ] && . ~/.bash_aliases\n");
+		const command = "python - <<'PY'\nprint('hi')\nPY";
+
+		const loaded = await loadShellStartup(bash, { dir: sessionTemp, cwd: sandbox, env: environment() });
+		const env = environment();
+		const result = spawnSync("/bin/bash", ["-c", `${replayPrefix("bash", loaded.replayFile)}\n${command}`], {
+			env,
+			cwd: sandbox,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+
+		assert.equal(result.status, 0, `${result.stdout}${result.stderr}`);
+		assert.equal(`${result.stdout}${result.stderr}`, "python3 read:\nprint('hi')\n");
+	});
+
+	test("a function, a PATH directory and an extglob option from ~/.bashrc work in commands", async () => {
+		mkdirSync(join(home, "tools"));
+		executable(join(home, "tools", "from-rc-path"), "#!/bin/sh\necho found on the rc PATH\n");
+		bashrc(
+			[
+				"shopt -s extglob",
+				'greet() { echo "hello $1"; }',
+				"is_number() { [[ $1 == +([0-9]) ]]; }",
+				'export PATH="$HOME/tools:$PATH"',
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+
+		const setup = await files.prepare("bash", undefined);
+		const result = runWith(setup, "greet you && from-rc-path && is_number 42 && echo 42 is a number");
+
+		assert.equal(result.output, "hello you\nfound on the rc PATH\n42 is a number\n");
+		await files.dispose();
+	});
+
+	test("names resolve as in the interactive shell: alias before function before builtin before PATH", async () => {
+		executable(join(bin, "tool"), "#!/bin/sh\necho tool on PATH\n");
+		bashrc(
+			[
+				"both() { echo function loses; }",
+				"alias both='echo alias wins'",
+				"tool() { echo function before PATH; }",
+				"alias chain='greet '",
+				"greet() { echo hello; }",
+				"enable -n echo",
+				"",
+			].join("\n"),
+		);
+		const names = ["both", "tool", "chain", "greet", "echo", "printf"];
+		const interactive = interactiveOutput(names.map((name) => `type ${name}`).join("; "));
+		assert.match(interactive, /chain is aliased to `greet '/);
+		const files = startupFiles();
+
+		const replayed = runWith(await files.prepare("bash", undefined), names.map((name) => `type ${name}`).join("; "));
+
+		assert.equal(replayed.output, interactive);
+		await files.dispose();
+	});
+
+	test("variables the startup files export reach commands, so functions that need them work", async () => {
+		mkdirSync(join(home, "t", "bin"), { recursive: true });
+		executable(join(home, "t", "bin", "tool"), '#!/bin/sh\necho "tool ran in $(basename "$PWD")"\n');
+		mkdirSync(join(sandbox, "project"));
+		bashrc(
+			[
+				'export TOOL_HOME="$HOME/t"',
+				'tool() { "$TOOL_HOME/bin/tool" "$@"; }',
+				// Like fnm's `cd` wrapper: it fails when the variable its setup exported is missing.
+				'tool_cd() { builtin cd "$@" && [ -n "$TOOL_HOME" ]; }',
+				"alias cd=tool_cd",
+				"export ATOMIC_SESSION_ID=from-rc",
+				"export OPENAI_API_KEY=from-rc",
+				"unset DROPPED_BY_RC",
+				"",
+			].join("\n"),
+		);
+		const started = () => ({ ...environment(), ATOMIC_SESSION_ID: "session", DROPPED_BY_RC: "1" });
+		const files = new ShellStartupFiles({
+			enabled: () => true,
+			tempDir: () => sessionTemp,
+			cwd: () => sandbox,
+			env: async () => started(),
+		});
+		const setup = await files.prepare("bash", undefined);
+		const env = started();
+		setup?.applyEnvironment(env);
+
+		const result = spawnSync(
+			"/bin/bash",
+			[
+				"-c",
+				`${setup?.prefix}\ncd project && tool && echo "$ATOMIC_SESSION_ID \${DROPPED_BY_RC-unset} \${OPENAI_API_KEY-none}"`,
+			],
+			{ env, cwd: sandbox, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+		);
+
+		assert.equal(`${result.stdout}${result.stderr}`, "tool ran in project\nsession unset none\n");
+		await files.dispose();
+	});
+
+	test("shell options a startup file exports don't turn on tracing in commands", async () => {
+		bashrc("set -x\nshopt -s nullglob\nexport SHELLOPTS BASHOPTS\nalias hi='echo hi'\n");
+		const files = startupFiles();
+
+		const result = runWith(await files.prepare("bash", undefined), "hi; echo *.none");
+
+		assert.equal(result.output, "hi\n\n");
+		await files.dispose();
+	});
+
+	test("an alias for another startup-file function says that function is missing there too, and what works", async () => {
+		bashrc("greet() { echo hi; }\nalias gg=greet\n");
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const lines = await setup!.explain("timeout 5 gg", "timeout: failed to execute process\n", 127);
+
+		assert.equal(
+			lines[0],
+			"`gg` is an alias for `greet`, which is also defined only in your interactive shell; aliases expand only at the start of a command the shell reads, not after `sudo`, `xargs` or `timeout`, or in a new shell, and the shell that couldn't find `gg` doesn't have `greet` either. Run `gg` as its own command, where Atomic loads your startup files.",
+		);
+		await files.dispose();
+	});
+
+	test("an alias value that could carry a credential stays out of the line that explains it", async () => {
+		bashrc("alias deploy='curl -H X-Token:ghp_abcdefghijklmnopqrstuvwxyz0123456789'\n");
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, "timeout 2 deploy");
+		const lines = await setup!.explain("timeout 2 deploy", result.output, result.status ?? 0);
+
+		assert.match(lines[0] ?? "", /^`deploy` is an alias in your interactive shell;.*Run `alias deploy`/);
+		assert.doesNotMatch(lines.join("\n"), /ghp_|X-Token/);
+		await files.dispose();
+	});
+
+	test("a function defined while extglob was on exists after the startup files turn extglob off, as in the terminal", async () => {
+		bashrc("shopt -s extglob\nx() { case $1 in @(a|b)) echo ab;; esac; }\nshopt -u extglob\n");
+		const probe = "x a; type -t x; shopt -q extglob && echo on || echo off";
+		const interactive = interactiveOutput(probe);
+		const files = startupFiles();
+
+		const result = runWith(await files.prepare("bash", undefined), probe);
+
+		assert.equal(result.output, "function\noff\n");
+		assert.equal(result.output, interactive);
+		await files.dispose();
+	});
+
+	test("functions only complete -F names are left out of commands, and every other function stays", async () => {
+		bashrc(
+			[
+				"_comp_helper() { echo helper; }",
+				"_mycomp() { _comp_helper; }",
+				"complete -F _mycomp mytool",
+				"_used_helper() { echo used; }",
+				"wrapper() { _used_helper; }",
+				// An ordinary helper called by a computed name: no completion reaches it, so it stays.
+				"_x_helper() { echo computed; }",
+				`pick() { "_$\{1}_helper"; }`,
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, "wrapper; pick x; type -t _comp_helper; type -t _mycomp || echo left-out");
+		const lines = await setup!.explain("timeout 2 _mycomp", "bash: _mycomp: command not found\n", 127);
+
+		assert.equal(result.output, "used\ncomputed\nfunction\nleft-out\n");
+		assert.match(lines[0] ?? "", /^`_mycomp` is a completion function in your interactive shell;/);
+		await files.dispose();
+	});
+
+	test("a command whose Tab completion calls it stays, and only the completion function is left out", async () => {
+		// As nvm's and pyenv's completions do: `__nvm` calls `nvm`, `_pyenv` calls `pyenv`.
+		bashrc(
+			["mytool() { echo mytool-ran; }", "_mytool() { mytool list; }", "complete -F _mytool mytool", ""].join("\n"),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, "mytool; type -t _mytool || echo left-out");
+		const lines = await setup!.explain(
+			"timeout 2 mytool",
+			"timeout: failed to run command 'mytool': No such file or directory\n",
+			127,
+		);
+
+		assert.equal(result.output, "mytool-ran\nleft-out\n");
+		assert.match(lines[0] ?? "", /^`mytool` is a function in your interactive shell;/);
+		await files.dispose();
+	});
+
+	test("what startup files print never reaches a command's output", async () => {
+		bashrc('echo "rc stdout SECRET-MARKER"\necho "rc stderr SECRET-MARKER" >&2\nalias hi="echo hi"\n');
+		const files = startupFiles();
+
+		const result = runWith(await files.prepare("bash", undefined), "hi");
+
+		assert.equal(result.output, "hi\n");
+		await files.dispose();
+	});
+
+	test("startup files that read input, the terminal or write history neither wait nor change history", async () => {
+		writeFileSync(join(home, ".bash_history"), "earlier command\n");
+		bashrc(
+			[
+				"HISTFILE=~/.bash_history",
+				"read -r answer",
+				"read -r password < /dev/tty",
+				'alias after="echo still loaded"',
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+
+		const result = runWith(await files.prepare("bash", undefined), "after");
+
+		assert.equal(result.output, "still loaded\n");
+		assert.equal(readFileSync(join(home, ".bash_history"), "utf8"), "earlier command\n");
+		await files.dispose();
+	});
+
+	test(
+		"startup files that never finish leave commands as they were, with one notice",
+		async () => {
+			bashrc("alias late='echo late'\nsleep 600\n");
+			const files = startupFiles();
+			const started = Date.now();
+
+			const first = await files.prepare("bash", undefined);
+			const second = await files.prepare("bash", undefined);
+
+			assert.ok(Date.now() - started < SHELL_STARTUP_TIMEOUT_MS + 5_000);
+			assert.equal(first?.prefix, undefined);
+			assert.match(
+				first?.notice ?? "",
+				/^Note: commands run without the aliases, functions and PATH from your bash startup files because bash took longer than 10 seconds to start\. To fix this, see https:\/\/docs\.bastani\.ai\/shell-aliases#troubleshooting\.$/,
+			);
+			assert.equal(second, undefined);
+			assert.equal(runWith(first, "echo plain").output, "plain\n");
+			await files.dispose();
+		},
+		SHELL_STARTUP_TIMEOUT_MS * 3,
+	);
+
+	test("with the setting off nothing is read and commands run as before", async () => {
+		bashrc("alias hi='echo hi'\n");
+		const files = startupFiles(() => false);
+
+		assert.equal(await files.prepare("bash", undefined), undefined);
+		assert.equal(existsSync(sessionTemp), false);
+		await files.dispose();
+	});
+
+	test("a command that runs without the startup files while loading is on gets one note saying why", async () => {
+		bashrc("alias hi='echo hi'\n");
+		const withSh = startupFiles();
+		const missingShell = startupFiles();
+		const closed = startupFiles();
+		await closed.dispose();
+
+		const reasons = [
+			await withSh.prepare("bash", "/bin/sh"),
+			await missingShell.prepare("bash", join(sandbox, "no-such-bash")),
+			await closed.prepare("bash", undefined),
+		].map((setup) => setup?.notice);
+		const again = [
+			await withSh.prepare("bash", "/bin/sh"),
+			await missingShell.prepare("bash", join(sandbox, "no-such-bash")),
+			await closed.prepare("bash", undefined),
+		];
+
+		assert.deepEqual(reasons, [
+			"Note: commands run without the aliases, functions and PATH from your shell's startup files because they run in sh, and Atomic loads startup files only for bash and zsh. To fix this, see https://docs.bastani.ai/shell-aliases#troubleshooting.",
+			"Note: commands run without the aliases, functions and PATH from your shell's startup files because Atomic couldn't find the shell that runs commands. To fix this, see https://docs.bastani.ai/shell-aliases#troubleshooting.",
+			"Note: commands run without the aliases, functions and PATH from your shell's startup files because this session has closed. To fix this, see https://docs.bastani.ai/shell-aliases#troubleshooting.",
+		]);
+		assert.deepEqual(again, [undefined, undefined, undefined]);
+		// Once per shell, as for a load that fails: the PowerShell tool's first command gets its own note.
+		assert.match(
+			(await closed.prepare("powershell", undefined))?.notice ?? "",
+			/your PowerShell profile because this session has closed\./,
+		);
+		assert.equal(await closed.prepare("powershell", undefined), undefined);
+		await withSh.dispose();
+		await missingShell.dispose();
+	});
+
+	test("the files are owner-only and the session's close deletes them", async () => {
+		bashrc("alias hi='echo hi'\n");
+		const files = startupFiles();
+		await files.prepare("bash", undefined);
+		const written = readdirSync(sessionTemp);
+
+		assert.ok(written.length > 0);
+		for (const name of written) assert.equal(statSync(join(sessionTemp, name)).mode & 0o777, 0o600);
+		await files.dispose();
+		assert.deepEqual(readdirSync(sessionTemp), []);
+	});
+
+	test("a name used where aliases don't apply gets a line saying what it stands for", async () => {
+		executable(join(bin, "test-python3"), "#!/bin/sh\necho test-python3\n");
+		// A name no system has, so the timeout fails here as it would on a machine without python.
+		bashrc('alias testpy=test-python3\nmkcd() { mkdir -p "$1" && cd "$1"; }\nalias deploy=\'TOKEN=abc ./deploy\'\n');
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, "timeout 5 testpy -V");
+		const lines = await setup!.explain("timeout 5 testpy -V", result.output, result.status ?? 0);
+		const functionLines = await setup!.explain(
+			"echo x | xargs mkcd",
+			"xargs: mkcd: No such file or directory\n",
+			127,
+		);
+		const hidden = await setup!.explain("sudo deploy", "sudo: deploy: command not found\n", 127);
+		const viaSudo = await setup!.explain("sudo -n testpy --version", "sudo: testpy: command not found\n", 1);
+
+		assert.equal(result.status, 127);
+		assert.match(
+			lines[0] ?? "",
+			/^`testpy` is an alias for `test-python3` in your interactive shell; .* run `test-python3` there instead\.$/,
+		);
+		assert.deepEqual(viaSudo, lines);
+		assert.match(functionLines[0] ?? "", /^`mkcd` is a function in your interactive shell;/);
+		assert.doesNotMatch(hidden.join("\n"), /TOKEN|abc/);
+		assert.match(hidden[0] ?? "", /^`deploy` is an alias in your interactive shell;.*Run `alias deploy`/);
+		assert.deepEqual(await setup!.explain("nosuch", "bash: line 1: nosuch: command not found\n", 127), []);
+		await files.dispose();
+	});
+
+	test("RHEL's prompting aliases are left out with one note, and other aliases stay", async () => {
+		bashrc(
+			[
+				// root's ~/.bashrc on RHEL, Rocky and Fedora
+				"alias rm='rm -i'",
+				"alias cp='cp -i'",
+				"alias mv='mv -i'",
+				"alias ln='ln -i'",
+				"alias ll='ls -l'",
+				"alias del='rm -I --'",
+				"",
+			].join("\n"),
+		);
+		writeFileSync(join(sandbox, "a.txt"), "a");
+		writeFileSync(join(sandbox, "b.txt"), "b");
+		const files = startupFiles();
+
+		const first = await files.prepare("bash", undefined);
+		const second = await files.prepare("bash", undefined);
+		const result = runWith(first, "cp a.txt b.txt && rm a.txt && type -t ll && type -t rm");
+
+		assert.equal(
+			first?.notice,
+			"Note: Atomic skipped these aliases from your bash startup files because they would prompt and commands can't answer: cp='cp -i', del='rm -I --', ln='ln -i', mv='mv -i', rm='rm -i'.",
+		);
+		assert.equal(second?.notice, undefined);
+		assert.equal(result.output, "alias\nfile\n");
+		assert.equal(existsSync(join(sandbox, "a.txt")), false);
+		assert.equal(readFileSync(join(sandbox, "b.txt"), "utf8"), "a");
+		await files.dispose();
+	});
+
+	test("functions from version managers find the variables their setup exported", async () => {
+		mkdirSync(join(home, "conda", "bin"), { recursive: true });
+		executable(join(home, "conda", "bin", "conda"), '#!/bin/sh\necho "conda $*"\n');
+		mkdirSync(join(sandbox, "jsproject"));
+		bashrc(
+			[
+				// The shapes `fnm env --use-on-cd`, nvm.sh, `conda init` and `mise activate` leave behind.
+				'export FNM_MULTISHELL_PATH="$HOME/fnm_multishells/1"',
+				'__fnm_use_if_file_found() { [ -n "$FNM_MULTISHELL_PATH" ] || { echo "fnm env missing" >&2; return 1; }; }',
+				'__fnmcd() { \\cd "$@" || return $?; __fnm_use_if_file_found; }',
+				"alias cd=__fnmcd",
+				'export NVM_DIR="$HOME/.nvm"',
+				`nvm() { [ -n "$NVM_DIR" ] && echo "nvm in \${NVM_DIR##*/}"; }`,
+				'export CONDA_EXE="$HOME/conda/bin/conda"',
+				'conda() { "$CONDA_EXE" "$@"; }',
+				'export __MISE_ORIG_PATH="$PATH"',
+				'mise() { [ -n "$__MISE_ORIG_PATH" ] && echo mise ready; }',
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+
+		const result = runWith(
+			await files.prepare("bash", undefined),
+			"cd jsproject && echo in-project && nvm && conda list && mise",
+		);
+
+		assert.equal(result.output, "in-project\nnvm in .nvm\nconda list\nmise ready\n");
+		await files.dispose();
+	});
+
+	test("closing the session stops a load still reading startup files, before or after its shell starts", async () => {
+		bashrc('sleep 1\ntouch "$HOME/still-ran"\n');
+		const closedEarly = startupFiles();
+		const early = closedEarly.prepare("bash", undefined);
+		await closedEarly.dispose();
+		const closedLate = startupFiles();
+		const late = closedLate.prepare("bash", undefined);
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		const closing = Date.now();
+		await closedLate.dispose();
+
+		assert.match((await early)?.notice ?? "", /because this session has closed\./);
+		assert.match((await late)?.notice ?? "", /because this session has closed\./);
+		assert.equal((await early)?.prefix, undefined);
+		assert.equal((await late)?.prefix, undefined);
+		assert.ok(Date.now() - closing < 900);
+		await new Promise((resolve) => setTimeout(resolve, 1500));
+		assert.equal(existsSync(join(home, "still-ran")), false);
+		assert.deepEqual(existsSync(sessionTemp) ? readdirSync(sessionTemp) : [], []);
+	});
+
+	test("startup files that print without end still load", async () => {
+		bashrc("head -c 20000000 /dev/zero\nhead -c 20000000 /dev/zero >&2\nalias hi='echo hi'\n");
+		const files = startupFiles();
+
+		const result = runWith(await files.prepare("bash", undefined), "hi");
+
+		assert.equal(result.output, "hi\n");
+		await files.dispose();
+	});
+});
+
+test.runIf(process.platform !== "win32")(
+	"under Git Bash the recorded PATH order comes back in front of the launcher's directories",
+	() => {
+		const replay = renderBashReplay(
+			{
+				family: "bash",
+				posixPath: "/c/Users/me/bin:/usr/bin:/c/tools",
+				options: [],
+				disabledBuiltins: [],
+				functions: [],
+				aliases: [],
+				globalAliases: [],
+				suffixAliases: [],
+				functionPath: [],
+				completionFunctions: [],
+				removedAliases: [],
+				removedFunctions: [],
+				environment: [],
+				removedEnvironment: [],
+			},
+			{ isolate: false },
+		);
+		// What Git's bin\bash.exe hands bash: its own directories first, then the merged PATH.
+		const result = spawnSync("/bin/bash", ["-c", `${replay}\nprintf %s "$PATH"`], {
+			env: { PATH: "/mingw64/bin:/usr/bin:/c/Users/me/bin:/c/model/bin" },
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+
+		assert.equal(result.stdout, "/c/Users/me/bin:/usr/bin:/mingw64/bin:/c/model/bin");
+	},
+);
+
+// Git Bash's quoting goes through the replay itself in the Windows session tests.
+test.runIf(process.platform !== "win32")("posixQuote keeps every byte of a value", () => {
+	for (const value of ["", "plain", "it's", "'", "a\nb", "$HOME `x` \\"]) {
+		const result = spawnSync("/bin/sh", ["-c", `printf %s ${posixQuote(value)}`], { encoding: "utf8" });
+		assert.equal(result.stdout, value);
+	}
+});

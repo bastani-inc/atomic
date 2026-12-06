@@ -28,7 +28,11 @@ afterEach(() => {
 function session() {
 	return {
 		_bashAbortControllers: new Map(),
-		settingsManager: { getShellCommandPrefix: () => "prefix", getShellPath: () => "/custom/bash" },
+		settingsManager: {
+			getShellCommandPrefix: () => "prefix",
+			getShellPath: () => "/custom/bash",
+			getLoadShellStartupFiles: () => false,
+		},
 		sessionManager: {
 			getCwd: () => process.cwd(),
 			getSessionId: () => "interactive-shell-test",
