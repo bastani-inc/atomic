@@ -5,7 +5,7 @@
  * another's commands.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
 	type FauxResponseFactory,
@@ -105,7 +105,7 @@ async function supervisor(): Promise<AgentSession> {
 	return session;
 }
 
-/** Launches child `name` in the background and waits until its task has finished. */
+/** Launches child `name` in the background and waits until its task has finished and its session is cleaned up. */
 async function launchAndFinish(name: string): Promise<string> {
 	await session.prompt(`LAUNCH ${name}`, { streamingBehavior: "followUp" });
 	let taskId: string | undefined;
@@ -118,6 +118,8 @@ async function launchAndFinish(name: string): Promise<string> {
 			view ??= ownerTaskViewSource(store);
 			const record = store.tasks.find((task) => task.ref.taskId === taskId);
 			assert.equal(record?.kind === "agent" ? record.execution.kind : undefined, "settled");
+			// Its finished transcript, and the commands it keeps, are in place once its session is cleaned up.
+			assert.equal(record?.cleanup.kind, "reaped");
 		},
 		{ timeout: TIMEOUT_MS, interval: 20 },
 	);
@@ -146,12 +148,9 @@ async function sampleCandidateIdNow(): Promise<string | undefined> {
 /** Points the project's `sample` skill directory at `target`'s copy. */
 function pointSampleSkill(target: string): void {
 	const link = join(cwd, ".atomic", "skills", "sample");
-	try {
-		unlinkSync(link);
-	} catch {
-		// It does not exist yet.
-	}
-	symlinkSync(join(cwd, "store", target, "sample"), link, "dir");
+	rmSync(link, { force: true });
+	// A junction on Windows, which needs no Developer Mode or elevation; elsewhere the type is ignored.
+	symlinkSync(join(cwd, "store", target, "sample"), link, "junction");
 }
 
 describe("a finished subagent's chat commands", () => {
