@@ -16,6 +16,13 @@ export const LEGACY_SNAPSHOT_ENTRY_TYPE = "worktree_snapshot";
  */
 export const LEGACY_SWEEP_QUIET_WINDOW_MS = 24 * 60 * 60 * 1000;
 
+/**
+ * The background pass interval: on SQLite, where the quiet window is measured on the machine's clock, two looks that find
+ * a session unchanged must also lie at least this long apart on one process's monotonic clock, so a step of the clock
+ * can't clear a session used minutes ago.
+ */
+export const LEGACY_SWEEP_LOOK_INTERVAL_MS = 15 * 60 * 1000;
+
 /** Default grace period (seconds) before Phase 2 deletes an unreferenced legacy blob row. */
 export const LEGACY_BLOB_GRACE_SECONDS = 3600;
 
@@ -55,6 +62,11 @@ export interface LegacyEntryRow {
 	readonly id: string;
 	readonly parentId: string | null;
 	readonly timestamp: string;
+	/**
+	 * The row as it was read: its entry id, stored JSON and chunk count. The entry is replaced only while the row still
+	 * holds exactly these, so an entry written in its place since is left as it is.
+	 */
+	readonly stored?: { readonly entryId: string; readonly json: string; readonly chunks: number };
 }
 
 export interface LegacySessionEntriesPage {
@@ -92,10 +104,14 @@ export interface LegacySweepSqlAdapter {
 	scanCyclePage(options: {
 		readonly pageSize: number;
 		/**
-		 * How long, in whole seconds of the database clock, two looks at a session must lie apart, both finding it
-		 * unchanged, before its old entries are replaced.
+		 * How long, in whole seconds, a look finding a session unchanged must come after the session's mark before its old
+		 * entries are replaced: on the server's clock on PostgreSQL, on `nowMs` on SQLite.
 		 */
 		readonly quietWindowSeconds: number;
+		/** This machine's time, which SQLite measures the window with (PostgreSQL uses the server's). */
+		readonly nowMs: number;
+		/** SQLite: how long two looks finding a session unchanged must lie apart on this process's monotonic clock. */
+		readonly lookIntervalMs: number;
 		/** At most this many old entries replaced in one transaction; the page ends after the last of them. */
 		readonly maxEntries?: number;
 	}): Promise<LegacyCyclePage>;
@@ -107,7 +123,11 @@ export interface LegacySweepSqlAdapter {
 
 export interface LegacySweepSqlTx {
 	selectLegacyEntriesAfter(sessionId: string, afterSeq: number, scanLimit: number): Promise<LegacySessionEntriesPage>;
-	tombstoneEntries(sessionId: string, rows: readonly LegacyEntryRow[]): Promise<readonly string[]>;
+	/** How many of `rows` were replaced, and the sessions whose cached state was reset. */
+	tombstoneEntries(
+		sessionId: string,
+		rows: readonly LegacyEntryRow[],
+	): Promise<{ readonly replaced: number; readonly touchedIds: readonly string[] }>;
 }
 
 export interface LegacySqlSweepResult {
@@ -125,11 +145,16 @@ export interface LegacySqlSweepResult {
 
 export interface LegacyBackgroundSweepOptions {
 	/**
-	 * JSONL stores: this machine's time, which a session file's modification time is compared with. SQL stores measure
-	 * the quiet window on the database clock between two of their own looks, and don't read it.
+	 * This machine's wall clock, which SQLite and JSONL stores measure the quiet window with between a session's mark and
+	 * a later look (default `Date.now()`). PostgreSQL measures it on the server's clock and doesn't read it.
 	 */
 	readonly nowMs?: number;
 	readonly quietWindowMs?: number;
+	/**
+	 * SQLite and JSONL stores: two looks finding a session unchanged must also lie at least this long apart on this
+	 * process's monotonic clock (default {@link LEGACY_SWEEP_LOOK_INTERVAL_MS}).
+	 */
+	readonly lookIntervalMs?: number;
 	readonly graceSeconds?: number;
 	/** JSONL stores: how many session files one pass may rewrite. */
 	readonly maxSessions?: number;
@@ -174,8 +199,8 @@ export async function sweepLegacySessionInSql(
 	for (;;) {
 		const outcome = await sql.transaction(async (tx) => {
 			const page = await tx.selectLegacyEntriesAfter(sessionId, afterSeq, scanLimit);
-			const touchedIds = await tx.tombstoneEntries(sessionId, page.entries);
-			return { updated: page.entries.length, nextAfterSeq: page.nextAfterSeq, touchedIds };
+			const { replaced, touchedIds } = await tx.tombstoneEntries(sessionId, page.entries);
+			return { updated: replaced, nextAfterSeq: page.nextAfterSeq, touchedIds };
 		});
 		tombstonedEntries += outcome.updated;
 		for (const id of outcome.touchedIds) touched.add(id);
@@ -227,8 +252,12 @@ export async function sweepLegacySnapshotsBackgroundInSql(
 	const touched = new Set<string>();
 	const sessionsWithTombstones = new Set<string>();
 	const quietWindowSeconds = Math.max(0, Math.ceil(quietWindowMs / 1000));
+	const nowMs = options.nowMs ?? Date.now();
+	const lookIntervalMs = Math.max(0, options.lookIntervalMs ?? LEGACY_SWEEP_LOOK_INTERVAL_MS);
 	for (let page = 0; page < maxScanPages; page += 1) {
-		const step = await timed(() => sql.scanCyclePage({ pageSize: scanPageSize, quietWindowSeconds, maxEntries }));
+		const step = await timed(() =>
+			sql.scanCyclePage({ pageSize: scanPageSize, quietWindowSeconds, nowMs, lookIntervalMs, maxEntries }),
+		);
 		scannedRows += step.scannedRows;
 		tombstonedEntries += step.tombstonedEntries;
 		for (const id of step.touchedSessionIds) touched.add(id);

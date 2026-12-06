@@ -65,12 +65,22 @@ async function openLegacyStore(): Promise<SqliteDatabase> {
 
 /** A background pass; with no quiet window given, a session is quiet once a later look finds it unchanged. */
 function sweep(db: SqliteDatabase, options: LegacyBackgroundSweepOptions = {}): Promise<LegacySqlSweepResult> {
-	return sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), { quietWindowMs: 0, ...options });
+	return sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), {
+		quietWindowMs: 0,
+		lookIntervalMs: 0,
+		...options,
+	});
 }
 
-/** A pass that records its first look at each session with old entries, a day's window before any is replaced. */
-async function look(db: SqliteDatabase): Promise<void> {
-	const looked = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), {});
+/**
+ * A pass that records its first look at each session with old entries, a day's window before any is replaced, at
+ * `nowMs` on the machine's clock: the passes after it measure from there.
+ */
+async function look(db: SqliteDatabase, nowMs?: number): Promise<void> {
+	const looked = await sweepLegacySnapshotsBackgroundInSql(
+		createLegacySqlSweepAdapter(db),
+		nowMs === undefined ? {} : { nowMs },
+	);
 	assert.equal(looked.tombstonedEntries, 0, "a first look replaces no entry");
 }
 
@@ -110,7 +120,7 @@ describe("background removal of snapshot data from older versions", () => {
 			assert.equal(await countRows(db, "session_entries"), 200);
 			assert.equal(await countRows(db, "snapshot_blobs"), 80);
 
-			await look(db);
+			await look(db, nowMs);
 			// 30 rows per pass: no single pass reads the whole table, as on a store far larger than the default budget.
 			const budget = { nowMs, scanPageSize: 10, maxScanPages: 3 };
 			let passes = 0;
@@ -150,7 +160,7 @@ describe("background removal of snapshot data from older versions", () => {
 				lastSeq: 40,
 			});
 			for (let seq = 1; seq <= 40; seq += 1) await insertLegacySnapshotEntry(db, "many", seq, [blobHash(seq)]);
-			await look(db);
+			await look(db, nowMs);
 			// One page of 512 rows covers the whole table, but each transaction replaces at most 7 old entries.
 			const first = await sweep(db, {
 				nowMs,
@@ -235,7 +245,7 @@ describe("background removal of snapshot data from older versions", () => {
 			await insertLegacyBlob(db, blobHash(1), oldSec);
 			await insertLegacyBlob(db, blobHash(2), oldSec);
 			await insertLegacyBlob(db, blobHash(3), oldSec);
-			await look(db);
+			await look(db, nowMs);
 			// The recent session is used after that look.
 			await insertMessageEntry(db, "recent", 2);
 
@@ -262,7 +272,7 @@ describe("background removal of snapshot data from older versions", () => {
 			await insertLegacySnapshotEntry(db, "parent", 1, [blobHash(1)]);
 			await insertLegacySession(db, "child", new Date(nowMs - 60_000).toISOString());
 			await db.run("INSERT INTO session_fork_segments VALUES ('child', 0, 'parent', 1, 1, 0)");
-			await look(db);
+			await look(db, nowMs);
 			// The fork is used after that look.
 			await insertMessageEntry(db, "child", 1);
 
@@ -391,7 +401,7 @@ describe("background removal of snapshot data from older versions", () => {
 				modifiedAt: new Date(nowMs - 2 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString(),
 				blobCreatedSec: Math.floor((nowMs - 2 * HOUR_MS) / 1000),
 			});
-			await look(db);
+			await look(db, nowMs);
 			const budget = { nowMs, scanPageSize: 7, maxScanPages: 2 };
 			for (let round = 0; round < 20; round += 1) {
 				await Promise.all([sweep(db, budget), sweep(db, budget)]);
@@ -418,7 +428,7 @@ describe("background removal of snapshot data from older versions", () => {
 				modifiedAt: new Date(nowMs - 2 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString(),
 				blobCreatedSec: Math.floor((nowMs - 2 * HOUR_MS) / 1000),
 			});
-			await look(db);
+			await look(db, nowMs);
 			const budget = { nowMs, scanPageSize: 5, maxScanPages: 2 };
 			const first = await sweep(db, budget);
 			assert.equal(first.scannedRows, 10);
@@ -538,7 +548,7 @@ describe("background removal of snapshot data from older versions", () => {
 			await insertLegacySession(db, "imported", new Date(nowMs - 3 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString());
 			await insertMessageEntry(db, "imported", 1);
 			await insertLegacySnapshotEntry(db, "imported", 2, [], { indexed: false });
-			await look(db);
+			await look(db, nowMs);
 
 			const first = await sweep(db, { nowMs });
 			assert.equal(first.tombstonedEntries, 1);
@@ -596,6 +606,55 @@ describe("background removal of snapshot data from older versions", () => {
 		}
 	});
 
+	test("two processes share a session's mark: a look by one never moves the time another marked it", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "atomic-legacy-sweep-two-"));
+		tempDirs.push(dir);
+		const file = join(dir, "sessions.sqlite");
+		const a = await openNodeSqliteDatabase(file);
+		await a.exec(LEGACY_SNAPSHOT_SQLITE_SCHEMA);
+		const b = await openNodeSqliteDatabase(file);
+		try {
+			const t0 = Date.now();
+			await insertLegacySession(a, "s", new Date(t0 - 3 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString());
+			await insertLegacySnapshotEntry(a, "s", 1, [blobHash(1)]);
+			const pass = (db: SqliteDatabase, nowMs: number) =>
+				sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), { nowMs, lookIntervalMs: 0 });
+
+			// Process A marks the session; process B looks two hours later and finds it unchanged.
+			assert.equal((await pass(a, t0)).tombstonedEntries, 0);
+			assert.equal((await pass(b, t0 + 2 * HOUR_MS)).tombstonedEntries, 0);
+			// A day and an hour after A's mark, but less than a day after B's look, the session is cleared.
+			assert.equal((await pass(a, t0 + LEGACY_SWEEP_QUIET_WINDOW_MS + HOUR_MS)).tombstonedEntries, 1);
+		} finally {
+			await b.close();
+			await a.close();
+		}
+	});
+
+	test("on SQLite a step of the machine's clock clears no session that two looks of one process haven't seen unchanged for the look interval", async () => {
+		const db = await openLegacyStore();
+		try {
+			const t0 = Date.now();
+			await insertLegacySession(db, "s", new Date(t0 - 3 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString());
+			await insertLegacySnapshotEntry(db, "s", 1, [blobHash(1)]);
+			const pass = (nowMs: number, lookIntervalMs?: number) =>
+				sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), {
+					nowMs,
+					...(lookIntervalMs === undefined ? {} : { lookIntervalMs }),
+				});
+
+			assert.equal((await pass(t0)).tombstonedEntries, 0);
+			// The clock steps a day and an hour forward moments later: the quiet window looks passed, the look interval
+			// (a quarter of an hour on this process's monotonic clock) has not.
+			assert.equal((await pass(t0 + LEGACY_SWEEP_QUIET_WINDOW_MS + HOUR_MS)).tombstonedEntries, 0);
+			// Once two looks of this process are the look interval apart, the session is cleared.
+			await sleep(60);
+			assert.equal((await pass(t0 + LEGACY_SWEEP_QUIET_WINDOW_MS + HOUR_MS, 50)).tombstonedEntries, 1);
+		} finally {
+			await db.close();
+		}
+	});
+
 	test("a pass counts the sessions whose own entries it removed, apart from the forks whose cached state it reset", async () => {
 		const db = await openLegacyStore();
 		try {
@@ -605,7 +664,7 @@ describe("background removal of snapshot data from older versions", () => {
 			await insertLegacySnapshotEntry(db, "parent", 1, [blobHash(1)]);
 			await insertLegacySession(db, "child", oldIso);
 			await db.run("INSERT INTO session_fork_lineage VALUES ('child', 'parent', 1, 'gen-1')");
-			await look(db);
+			await look(db, nowMs);
 
 			const result = await sweep(db, { nowMs });
 			assert.equal(result.sessionsTouched, 1);

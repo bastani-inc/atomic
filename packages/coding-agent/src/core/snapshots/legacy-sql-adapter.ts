@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { hash } from "fast-sha256";
 import type { SqliteDatabase, SqliteExecutor, SqliteRow } from "../storage/database.js";
 import { dialectOf, type StorageDialect } from "../storage/dialect.js";
 import { renderStorageIdentifiers, validateStoragePrefix } from "../storage/prefix.js";
@@ -61,6 +61,11 @@ interface MemorySweepState {
 	clean?: { startedAt: number; completedAt: number };
 	/** First looks at sessions with old entries, by session: the database time and the session's mark then. */
 	quiet?: Map<string, QuietLook>;
+	/**
+	 * SQLite: this process's first look at each session as it is now (its mark), on its monotonic clock. A session is
+	 * cleared only once a look at least the look interval later on that clock finds it unchanged too.
+	 */
+	seen?: Map<string, { readonly mark: number; readonly monoMs: number }>;
 	/** Pages of this process run one after another, as the progress row's lock orders them across processes. */
 	queue?: Promise<unknown>;
 }
@@ -73,7 +78,10 @@ interface QuietLook {
 
 /** A mark of `parts`: 52 bits of their SHA-256, which a database integer column and a JavaScript number both hold. */
 function markOf(parts: readonly unknown[]): number {
-	return Number.parseInt(createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 13), 16);
+	const digest = hash(new TextEncoder().encode(JSON.stringify(parts)));
+	let hex = "";
+	for (const byte of digest.subarray(0, 7)) hex += byte.toString(16).padStart(2, "0");
+	return Number.parseInt(hex.slice(0, 13), 16);
 }
 
 /** Where a database without the old progress table keeps the sweep's place: for the life of this process only. */
@@ -233,7 +241,12 @@ export function createLegacySqlSweepAdapter(
 
 	const makeTx = (
 		tx: SqliteExecutor,
-	): LegacySweepSqlTx & { legacyRowsOf(rows: readonly RawEntryRow[]): Promise<LegacyEntryRow[]> } => {
+	): LegacySweepSqlTx & {
+		legacyRowsOf(rows: readonly RawEntryRow[]): Promise<LegacyEntryRow[]>;
+		/** The revision this transaction wrote to each session it reset. */
+		readonly writtenRevisions: ReadonlyMap<string, string>;
+	} => {
+		const writtenRevisions = new Map<string, string>();
 		let entriesHasChunksPromise: Promise<boolean> | undefined;
 		const entriesHasChunks = () => {
 			entriesHasChunksPromise ??= columnExists(tx, dialect, tEntries, "chunks");
@@ -265,19 +278,26 @@ export function createLegacySqlSweepAdapter(
 					id: typeof obj.id === "string" ? obj.id : row.entry_id,
 					parentId: typeof obj.parentId === "string" ? obj.parentId : null,
 					timestamp: typeof obj.timestamp === "string" ? obj.timestamp : new Date(0).toISOString(),
+					stored: { entryId: row.entry_id, json: row.entry_json, chunks: Number(row.chunks ?? 0) },
 				});
 			}
 			return matched;
 		};
 
-		const rewriteEntryToTombstone = async (sessionId: string, seq: number, tombstoneJson: string) => {
+		/** Replaces the entry `row` names while its row still holds what was read; false when something else is there now. */
+		const rewriteEntryToTombstone = async (row: LegacyEntryRow, tombstoneJson: string): Promise<boolean> => {
 			const hasChunks = await entriesHasChunks();
-			await tx.run(
-				`UPDATE ${tEntries} SET entry_json = ?${hasChunks ? ", chunks = 0" : ""} WHERE session_id = ? AND seq = ?`,
+			const stored = row.stored;
+			const result = await tx.run(
+				`UPDATE ${tEntries} SET entry_json = ?${hasChunks ? ", chunks = 0" : ""} WHERE session_id = ? AND seq = ?${
+					stored === undefined ? "" : ` AND entry_id = ? AND entry_json = ?${hasChunks ? " AND chunks = ?" : ""}`
+				}`,
 				tombstoneJson,
-				sessionId,
-				seq,
+				row.sessionId,
+				row.seq,
+				...(stored === undefined ? [] : [stored.entryId, stored.json, ...(hasChunks ? [stored.chunks] : [])]),
 			);
+			return Number(result.changes ?? 0) === 1;
 		};
 
 		const clearEntryDerivedRows = async (sessionId: string, seqs: readonly number[]) => {
@@ -361,6 +381,7 @@ export function createLegacySqlSweepAdapter(
 				);
 				if (!row) continue;
 				const nextRevision = crypto.randomUUID();
+				if (hasRevision) writtenRevisions.set(id, nextRevision);
 				if (hasSummaryState && hasRevision) {
 					const cleaned =
 						typeof row.summary_state === "string" ? stripCachedResumeFromSummaryState(row.summary_state) : "{}";
@@ -422,16 +443,16 @@ export function createLegacySqlSweepAdapter(
 			},
 
 			async tombstoneEntries(sessionId, rows) {
-				if (rows.length === 0) return [];
 				const seqs: number[] = [];
 				for (const row of rows) {
 					const tombstone = tombstoneLegacyEntry({ id: row.id, parentId: row.parentId, timestamp: row.timestamp });
-					await rewriteEntryToTombstone(sessionId, row.seq, JSON.stringify(tombstone));
-					seqs.push(row.seq);
+					if (await rewriteEntryToTombstone(row, JSON.stringify(tombstone))) seqs.push(row.seq);
 				}
+				if (seqs.length === 0) return { replaced: 0, touchedIds: [] };
 				await clearEntryDerivedRows(sessionId, seqs);
-				return bumpSessionAndChildrenRevision(sessionId);
+				return { replaced: seqs.length, touchedIds: await bumpSessionAndChildrenRevision(sessionId) };
 			},
+			writtenRevisions,
 		};
 	};
 
@@ -512,6 +533,8 @@ export function createLegacySqlSweepAdapter(
 		memory: MemorySweepState,
 		pageSize: number,
 		quietWindowSeconds: number,
+		nowMs: number,
+		lookIntervalMs: number,
 		maxEntries: number,
 	): Promise<LegacyCyclePage> => {
 		let nextMemory: MemorySweepState | undefined;
@@ -588,60 +611,112 @@ export function createLegacySqlSweepAdapter(
 				}
 				const hasSessions = await tableExists(tx, dialect, tSessions);
 				const hasSegments = await tableExists(tx, dialect, tForkSegments);
+				const hasLineage = await tableExists(tx, dialect, tForkLineage);
+				const hasRevision = hasSessions && (await columnExists(tx, dialect, tSessions, "revision"));
 				/**
-				 * What any write to the session, or to a fork that reads its entries, changes: each one's latest entry and the
-				 * modification time it records. A time only tells that something may have changed; it never tells how long
-				 * ago, since the machine that wrote it may keep another time than this one.
+				 * What any write to the session, or to a fork that reads its entries, changes: the fork rows that tie them,
+				 * and for each one its latest entry, its revision, and the modification time it records. A recorded time only
+				 * tells that something may have changed; it never tells how long ago, since the machine that wrote it may keep
+				 * another time than this one.
 				 */
-				const sessionMark = async (sessionId: string): Promise<number> => {
-					const readers = hasSegments
+				const sessionState = async (sessionId: string) => {
+					const segments = hasSegments
 						? await tx.all<SqliteRow & { session_id: string }>(
-								`SELECT DISTINCT session_id FROM ${tForkSegments} WHERE source_id = ? ORDER BY session_id`,
+								`SELECT * FROM ${tForkSegments} WHERE source_id = ? ORDER BY session_id, idx`,
 								sessionId,
 							)
 						: [];
-					const parts: unknown[] = [];
-					for (const id of [sessionId, ...readers.map((reader) => reader.session_id)]) {
+					const children = hasLineage
+						? await tx.all<SqliteRow & { session_id: string }>(
+								`SELECT * FROM ${tForkLineage} WHERE parent_id = ? ORDER BY session_id`,
+								sessionId,
+							)
+						: [];
+					const ids = [...new Set([sessionId, ...[...segments, ...children].map((row) => row.session_id)])];
+					const sessions = new Map<
+						string,
+						{ seq: number | null; modifiedAt: string | null; revision: string | null }
+					>();
+					for (const id of ids) {
 						const last = await tx.get<SqliteRow & { seq: number | string }>(
 							`SELECT seq FROM ${tEntries} WHERE session_id = ? ORDER BY seq DESC LIMIT 1`,
 							id,
 						);
 						const own = hasSessions
-							? await tx.get<SqliteRow & { modified_at: string | null }>(
-									`SELECT modified_at FROM ${tSessions} WHERE id = ?`,
+							? await tx.get<SqliteRow & { modified_at: string | null; revision?: string | null }>(
+									`SELECT modified_at${hasRevision ? ", revision" : ""} FROM ${tSessions} WHERE id = ?`,
 									id,
 								)
 							: undefined;
-						parts.push(id, last === undefined ? null : Number(last.seq), own?.modified_at ?? null);
+						sessions.set(id, {
+							seq: last === undefined ? null : Number(last.seq),
+							modifiedAt: own?.modified_at ?? null,
+							revision: own?.revision ?? null,
+						});
 					}
-					return markOf(parts);
+					return { segments: JSON.stringify(segments), children: JSON.stringify(children), sessions };
 				};
+				type SessionState = Awaited<ReturnType<typeof sessionState>>;
+				const markOfState = (state: SessionState): number =>
+					markOf([
+						state.segments,
+						state.children,
+						...[...state.sessions].map(([id, own]) => [id, own.seq, own.modifiedAt, own.revision]),
+					]);
 				const firstLooks = persisted
 					? await readFirstLooks(tx, [...bySession.keys()])
 					: (memory.quiet ?? new Map());
-				let lookedAt: number | undefined;
+				memory.seen ??= new Map();
+				let serverNow: number | undefined;
 				for (const [sessionId, sessionRows] of bySession) {
 					const legacy = await sweepTx.legacyRowsOf(sessionRows);
 					if (legacy.length === 0) continue;
-					// A session is quiet once two looks, at least the quiet window apart on the database clock, find it unchanged.
-					// The first look at a session as it is now is recorded with that clock and never moved while it stays so.
-					lookedAt ??= await dbNowSeconds(tx);
-					const mark = await sessionMark(sessionId);
+					// A session is quiet once a look at least the quiet window after its mark finds it unchanged. The mark is
+					// replaced only when the session changes, never by a look of this or another process, and its time is the
+					// server's clock on PostgreSQL, compared with that clock again, and this machine's on SQLite. On SQLite two
+					// looks of this process, at least the look interval apart on its monotonic clock, must also find it
+					// unchanged, so a step of the machine's clock can't clear a session used minutes ago.
+					if (dialect.name === "postgres") serverNow ??= await dbNowSeconds(tx);
+					const at = serverNow ?? Math.floor(nowMs / 1000);
+					const state = await sessionState(sessionId);
+					const mark = markOfState(state);
+					const monoNow = performance.now();
+					const seen = memory.seen.get(sessionId);
+					if (seen === undefined || seen.mark !== mark) memory.seen.set(sessionId, { mark, monoMs: monoNow });
 					const first = firstLooks.get(sessionId);
 					let quiet = false;
 					if (first === undefined || first.mark !== mark) {
-						if (persisted) await upsertSource(tx, `${LEGACY_SWEEP_QUIET_PREFIX}${sessionId}`, lookedAt, mark);
-						else looked.set(sessionId, { at: lookedAt, mark });
+						if (persisted) await upsertSource(tx, `${LEGACY_SWEEP_QUIET_PREFIX}${sessionId}`, at, mark);
+						else looked.set(sessionId, { at, mark });
 					} else {
-						quiet = lookedAt - first.at >= quietWindowSeconds;
+						quiet =
+							at - first.at >= quietWindowSeconds &&
+							(dialect.name === "postgres" ||
+								(seen !== undefined && seen.mark === mark && monoNow - seen.monoMs >= lookIntervalMs));
 					}
 					if (!quiet) {
 						skipped += legacy.length;
 						continue;
 					}
-					for (const id of await sweepTx.tombstoneEntries(sessionId, legacy)) touched.add(id);
-					tombstonedEntries += legacy.length;
-					tombstonedSessions.push(sessionId);
+					const { replaced, touchedIds } = await sweepTx.tombstoneEntries(sessionId, legacy);
+					for (const id of touchedIds) touched.add(id);
+					tombstonedEntries += replaced;
+					if (replaced > 0) tombstonedSessions.push(sessionId);
+					// An entry written in place of one read since is left for a later look.
+					if (replaced < legacy.length) skipped += legacy.length - replaced;
+					// The revisions this sweep wrote are no change by anyone else: the mark and this process's look follow them.
+					for (const [id, revision] of sweepTx.writtenRevisions) {
+						const own = state.sessions.get(id);
+						if (own !== undefined) state.sessions.set(id, { ...own, revision });
+					}
+					const followed = markOfState(state);
+					if (followed !== mark) {
+						if (persisted)
+							await upsertSource(tx, `${LEGACY_SWEEP_QUIET_PREFIX}${sessionId}`, first!.at, followed);
+						else looked.set(sessionId, { at: first!.at, mark: followed });
+						const look = memory.seen.get(sessionId);
+						if (look !== undefined) memory.seen.set(sessionId, { mark: followed, monoMs: look.monoMs });
+					}
 				}
 			}
 
@@ -750,10 +825,23 @@ export function createLegacySqlSweepAdapter(
 			});
 		},
 
-		async scanCyclePage({ pageSize, quietWindowSeconds, maxEntries }): Promise<LegacyCyclePage> {
+		async scanCyclePage({
+			pageSize,
+			quietWindowSeconds,
+			nowMs,
+			lookIntervalMs,
+			maxEntries,
+		}): Promise<LegacyCyclePage> {
 			const memory = memoryStateOf(database, prefix);
 			const turn = (memory.queue ?? Promise.resolve()).then(() =>
-				scanPage(memory, pageSize, quietWindowSeconds, Math.max(1, maxEntries ?? LEGACY_ENTRIES_PER_TRANSACTION)),
+				scanPage(
+					memory,
+					pageSize,
+					quietWindowSeconds,
+					nowMs,
+					lookIntervalMs,
+					Math.max(1, maxEntries ?? LEGACY_ENTRIES_PER_TRANSACTION),
+				),
 			);
 			memory.queue = turn.catch(() => {});
 			return turn;
