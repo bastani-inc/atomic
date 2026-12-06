@@ -221,6 +221,33 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		});
 	}
 
+	it("a restore of a chain with no snapshots gives the list command with the storage options it was run with", async () => {
+		restore.outcome = { status: "none", chain: "c9", storage: "s3://team-bucket/snaps" };
+
+		const result = await run([
+			"restore",
+			"--json",
+			"--chain",
+			"c9",
+			"--storage",
+			"s3://team-bucket/snaps",
+			"--credential-file",
+			"creds/ci host.json",
+		]);
+
+		assert.equal(result.code, 1);
+		assert.deepEqual(JSON.parse(result.stdout), {
+			error: {
+				code: "no-chain",
+				message:
+					"Chain c9 has no snapshots in s3://team-bucket/snaps, so nothing was restored. Check the chain ID " +
+					`(\`atomic snapshots list --chain c9 --storage s3://team-bucket/snaps --credential-file ${quoteShellWord("creds/ci host.json")}\`) ` +
+					"and snapshots.storage.",
+				retryable: false,
+			},
+		});
+	});
+
 	it("a rollback to the generation the worktree holds, refused for unsaved edits, gives that rollback with --force", async () => {
 		const worktree = join(tempDir, "wt");
 		restore.outcome = new SnapshotError({
