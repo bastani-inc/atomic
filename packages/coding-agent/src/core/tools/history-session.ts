@@ -1,4 +1,5 @@
 import { createTimeoutSignal } from "@bastani/atomic-timers";
+import { warnDeprecation } from "../../utils/deprecation.js";
 import { asyncScope } from "../async-scope.ts";
 import type { SessionEntry } from "../session-manager-types.ts";
 import type {
@@ -102,6 +103,18 @@ export type BudgetStop = "byte" | "row" | "scan" | "time";
 
 /** Set once a pattern worker could not load the native search engine: batches then stay on this thread. */
 let nativeWorkerUnavailable = false;
+
+/**
+ * Keeps every later batch on this thread, as a pattern worker could not load the native search engine, and says so
+ * once, with the path the workers were given (#7111).
+ */
+function nativeWorkerFailed(): void {
+	nativeWorkerUnavailable = true;
+	warnDeprecation(
+		`History searches match on the engine's own thread: a pattern worker could not load the native search engine from ${nativeSearchBindingPath() ?? "@bastani/atomic-natives"}.`,
+		{ level: "warning" },
+	);
+}
 
 /**
  * The window over which this thread's native matching is measured, and the share of it the matching of all history
@@ -1651,7 +1664,7 @@ class SessionSearcher {
 			return undefined;
 		}
 		if ("unavailable" in outcome) {
-			nativeWorkerUnavailable = true;
+			nativeWorkerFailed();
 			return undefined;
 		}
 		return outcome;
@@ -2053,7 +2066,7 @@ class SessionSearcher {
 			if (offThread !== undefined && "timedOut" in offThread) return "timedOut";
 			if (offThread !== undefined && "lineNumbers" in offThread)
 				return offThread.lineNumbers.map((lineNumber) => lineNumber - 1);
-			if (offThread !== undefined && "unavailable" in offThread) nativeWorkerUnavailable = true;
+			if (offThread !== undefined && "unavailable" in offThread) nativeWorkerFailed();
 			if (offThread === undefined || "unavailable" in offThread) {
 				try {
 					const started = performance.now();

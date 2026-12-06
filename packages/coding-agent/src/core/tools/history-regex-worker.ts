@@ -1,3 +1,4 @@
+import { availableParallelism } from "node:os";
 import { Worker } from "node:worker_threads";
 import { setLongTimeoutAt } from "@bastani/atomic-timers";
 import { EVAL_WORKER_BUILTIN, evalWorkerExecArgv } from "../../utils/worker-threads.js";
@@ -890,7 +891,7 @@ interface PendingTask {
 	readonly deadline: number;
 	readonly settle: (outcome: TaskOutcome) => void;
 	dispatched: boolean;
-	/** Hands a long task the shared worker as its own once it has run {@link OWN_WORKER_AFTER_MS}. */
+	/** Hands a long task its shared worker as its own once it has run {@link OWN_WORKER_AFTER_MS}. */
 	handOff?: ReturnType<typeof setTimeout>;
 	/** Ends the worker of a native batch its caller stopped waiting for, if it is still busy {@link NATIVE_BATCH_GRACE_MS} later. */
 	grace?: ReturnType<typeof setTimeout>;
@@ -899,7 +900,7 @@ interface PendingTask {
 }
 
 /**
- * How long a long task runs on the shared worker before it gets that worker to itself and the tasks after it get a new
+ * How long a long task runs on a shared worker before it gets that worker to itself and the tasks after it get a new
  * one. Its pattern may backtrack until its deadline, minutes away, so every other history call would otherwise wait
  * behind it.
  */
@@ -925,8 +926,28 @@ function mayRunLong(task: PendingTask): boolean {
 	return task.payload.op !== "native-lines";
 }
 
-let activeWorker: Worker | undefined;
-let activeTask: PendingTask | undefined;
+/**
+ * The most shared pattern workers that run tasks at once. With hundreds of searches, one shared worker carried most of
+ * their matching while their tasks waited behind each other, and searches ran to their time limit (#7111).
+ */
+const MAX_SHARED_WORKERS = 4;
+
+/**
+ * How many shared pattern workers run tasks at once: one for each core beyond the two that the engine's own thread and
+ * the rest of the process keep, so matching cannot take the engine's core, and at most {@link MAX_SHARED_WORKERS}.
+ */
+const SHARED_WORKERS = Math.max(1, Math.min(MAX_SHARED_WORKERS, availableParallelism() - 2));
+
+/** A shared pattern worker, started when a task first needs it, and the task it runs. */
+interface SharedSlot {
+	worker: Worker | undefined;
+	task: PendingTask | undefined;
+}
+
+const sharedSlots: readonly SharedSlot[] = Array.from({ length: SHARED_WORKERS }, () => ({
+	worker: undefined,
+	task: undefined,
+}));
 const waitingQueue: PendingTask[] = [];
 /** Workers handed to one long task; each runs only that task and ends with it. */
 const ownWorkers = new Map<Worker, PendingTask>();
@@ -935,14 +956,15 @@ let nextRequestId = 1;
 function spawnWorker(): Worker {
 	const worker = new Worker(WORKER_SCRIPT, { eval: true, execArgv: evalWorkerExecArgv() });
 	worker.on("message", (message: WorkerReply) => {
-		const task = worker === activeWorker ? activeTask : ownWorkers.get(worker);
+		const slot = slotOf(worker);
+		const task = slot !== undefined ? slot.task : ownWorkers.get(worker);
 		if (!task || !message || message.id !== task.id) return;
 		if (message.progress !== undefined) {
 			task.progress = message.progress;
 			return;
 		}
 		clearTimeout(task.grace);
-		if (worker === activeWorker) activeTask = undefined;
+		if (slot !== undefined) slot.task = undefined;
 		else endOwnWorker(worker);
 		if (message.error !== undefined) {
 			task.settle({ error: new Error(message.error) });
@@ -953,10 +975,11 @@ function spawnWorker(): Worker {
 	});
 	worker.on("error", (error: Error) => {
 		let task: PendingTask | undefined;
-		if (worker === activeWorker) {
-			killActiveWorker();
-			task = activeTask;
-			activeTask = undefined;
+		const slot = slotOf(worker);
+		if (slot !== undefined) {
+			endSlotWorker(slot);
+			task = slot.task;
+			slot.task = undefined;
 			clearTimeout(task?.grace);
 		} else {
 			task = ownWorkers.get(worker);
@@ -970,14 +993,25 @@ function spawnWorker(): Worker {
 	return worker;
 }
 
-function getWorker(): Worker {
-	activeWorker ??= spawnWorker();
-	return activeWorker;
+function slotOf(worker: Worker): SharedSlot | undefined {
+	return sharedSlots.find((slot) => slot.worker === worker);
 }
 
-function killActiveWorker(): void {
-	const current = activeWorker;
-	activeWorker = undefined;
+function slotRunning(task: PendingTask): SharedSlot | undefined {
+	return sharedSlots.find((slot) => slot.task === task);
+}
+
+/** A slot free for the next task: one whose worker has started first, so a worker starts only when all others are busy. */
+function freeSlot(): SharedSlot | undefined {
+	return (
+		sharedSlots.find((slot) => slot.task === undefined && slot.worker !== undefined) ??
+		sharedSlots.find((slot) => slot.task === undefined)
+	);
+}
+
+function endSlotWorker(slot: SharedSlot): void {
+	const current = slot.worker;
+	slot.worker = undefined;
 	if (current) void current.terminate();
 }
 
@@ -986,32 +1020,33 @@ function endOwnWorker(worker: Worker): void {
 	void worker.terminate();
 }
 
-function handOffActiveWorker(task: PendingTask): void {
-	if (activeTask !== task || !activeWorker) return;
-	ownWorkers.set(activeWorker, task);
-	activeWorker = undefined;
-	activeTask = undefined;
+function handOffSharedWorker(task: PendingTask): void {
+	const slot = slotRunning(task);
+	if (!slot?.worker) return;
+	ownWorkers.set(slot.worker, task);
+	slot.worker = undefined;
+	slot.task = undefined;
 	pumpQueue();
 }
 
 function pumpQueue(): void {
-	while (activeTask === undefined && waitingQueue.length > 0) {
+	for (let slot = freeSlot(); slot !== undefined && waitingQueue.length > 0; slot = freeSlot()) {
 		const next = waitingQueue.shift()!;
 		if (performance.now() >= next.deadline) {
 			next.settle({ timedOut: true, queued: true });
 			continue;
 		}
 		try {
-			const worker = getWorker();
-			worker.postMessage({ ...next.payload, id: next.id }, next.transfer ? [...next.transfer] : []);
+			slot.worker ??= spawnWorker();
+			slot.worker.postMessage({ ...next.payload, id: next.id }, next.transfer ? [...next.transfer] : []);
 			next.dispatched = true;
-			activeTask = next;
+			slot.task = next;
 			if (mayRunLong(next) && next.deadline - performance.now() > LONG_TASK_MS) {
-				next.handOff = setTimeout(() => handOffActiveWorker(next), OWN_WORKER_AFTER_MS);
+				next.handOff = setTimeout(() => handOffSharedWorker(next), OWN_WORKER_AFTER_MS);
 				next.handOff.unref?.();
 			}
 		} catch (error) {
-			activeTask = undefined;
+			slot.task = undefined;
 			next.dispatched = false;
 			next.settle({ error: error instanceof Error ? error : new Error(String(error)) });
 		}
@@ -1060,21 +1095,22 @@ function runWorkerTask<Op extends WorkerOp>(
 			// A task a worker was running ends with where the worker last said it was.
 			const ended =
 				"timedOut" in outcome && task.progress !== undefined ? { ...outcome, progress: task.progress } : outcome;
-			if (activeTask === task) {
+			const slot = slotRunning(task);
+			if (slot !== undefined) {
 				if (!mayRunLong(task)) {
 					// The worker finishes the batch soon: its answer then frees it for the next task, and is dropped.
 					task.settle(outcome);
 					task.grace = setTimeout(() => {
-						if (activeTask !== task) return;
-						activeTask = undefined;
-						killActiveWorker();
+						if (slot.task !== task) return;
+						slot.task = undefined;
+						endSlotWorker(slot);
 						pumpQueue();
 					}, NATIVE_BATCH_GRACE_MS);
 					task.grace.unref?.();
 					return;
 				}
-				activeTask = undefined;
-				killActiveWorker();
+				slot.task = undefined;
+				endSlotWorker(slot);
 				task.settle(ended);
 				pumpQueue();
 				return;
