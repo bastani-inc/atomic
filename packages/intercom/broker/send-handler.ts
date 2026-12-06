@@ -9,7 +9,12 @@ import {
 	resolveSessionTargetByHostSessionId,
 	sessionTargetFailureReason,
 } from "../session-target.js";
-import { DeliveredMessageCache } from "./delivered-message-cache.js";
+import {
+	afterDurable as afterRecordsDurable,
+	DELIVERY_NOT_CONFIRMED_REASON,
+	DELIVERY_NOT_RECORDED_REASON,
+	DeliveredMessageCache,
+} from "./delivered-message-cache.js";
 import { type ReceiptSender, type RecipientReceipts, UNCERTAIN_RECEIPT_REASON } from "./recipient-receipts.js";
 import { buildMessageSendSignature } from "./send-signature.js";
 import { SupervisorChannelCache } from "./supervisor-channel.js";
@@ -440,6 +445,11 @@ export function handleBrokerSend(
 	canPeekGroup?: (sender: BrokerConnectedSession, group: string) => boolean,
 	routeReleasedAskerReply?: ReleasedAskerReplyRouter,
 	returnPaths?: ReturnPathAuthority,
+	/**
+	 * Ends the sender's connection after a send whose delivery record could not be saved, so nothing it sent after that
+	 * send is handled ahead of it: its client sends those again, in order, on a new connection.
+	 */
+	endConnection?: (socket: net.Socket) => void,
 ): void {
   const message = clientMessage.message;
   const messageId = wireMessageId(message);
@@ -777,6 +787,7 @@ export function handleBrokerSend(
           canPeekGroup,
           routeReleasedAskerReply,
           returnPaths,
+          endConnection,
         ),
     });
     return;
@@ -863,6 +874,7 @@ export function handleBrokerSend(
 					canPeekGroup,
 					routeReleasedAskerReply,
 					returnPaths,
+					endConnection,
 				);
 			},
 		});
@@ -872,8 +884,21 @@ export function handleBrokerSend(
 	const deliveredMatch = deliveredMessages.lookupForTarget(message.id, signature, targetIdentity);
 	// #3761: a recipient that confirms saves ignores a copy it already saved, so a reserved message is sent again.
 	const confirmsSaves = target.acknowledgesReceipt === true && receipts !== undefined;
+	// Nothing decided on the delivery authority's record goes out before the record is durable: a broker that stops
+	// first forwarded nothing, so the sender's retry is delivered once (the writes of one turn share one sync).
+	const afterDurable = (then: () => void, failed: () => void): void => afterRecordsDurable(deliveredMessages, then, failed);
+	// An earlier attempt may have reached the recipient: when its record is not durable, the outcome is uncertain.
+	const notConfirmed = (): void => {
+		write(socket, {
+			type: "delivery_failed",
+			messageId: message.id,
+			attemptId,
+			reason: DELIVERY_NOT_CONFIRMED_REASON,
+			outcomeUnknown: true,
+		});
+	};
 	if (requirePendingReply && deliveredMatch === "match") {
-		write(socket, { type: "delivered", messageId: message.id, attemptId });
+		afterDurable(() => write(socket, { type: "delivered", messageId: message.id, attemptId }), notConfirmed);
 		return;
 	}
 	if (requirePendingReply && deliveredMatch === "conflict") {
@@ -933,6 +958,7 @@ export function handleBrokerSend(
 				canPeekGroup,
 				routeReleasedAskerReply,
 				returnPaths,
+				endConnection,
 			);
 		};
 		// #5252: the ask this replies to is written, but its write is not confirmed yet: its route opens then.
@@ -1002,6 +1028,7 @@ export function handleBrokerSend(
             canPeekGroup,
             routeReleasedAskerReply,
             returnPaths,
+            endConnection,
           );
         }) === true
       ) {
@@ -1041,10 +1068,12 @@ export function handleBrokerSend(
 			}
 			if (!deliveredMessages.isQuestionAnswered(message.id))
 				pendingQuestions.record(fromSession.info.id, target.info.id, message.id);
-			if (clientMessage.resolveReplyTarget === true && attemptId !== undefined)
-				write(socket, { type: "question_target", messageId: message.id, attemptId, sessionId: target.info.id });
 		}
-		write(socket, { type: "delivered", messageId: message.id, attemptId });
+		afterDurable(() => {
+			if (message.expectsReply === true && clientMessage.resolveReplyTarget === true && attemptId !== undefined)
+				write(socket, { type: "question_target", messageId: message.id, attemptId, sessionId: target.info.id });
+			write(socket, { type: "delivered", messageId: message.id, attemptId });
+		}, notConfirmed);
 		return;
 	}
 	if (deliveredMatch === "conflict") {
@@ -1089,6 +1118,14 @@ export function handleBrokerSend(
         ...(requirePendingReply ? { reasonCode: "session_not_found" as const } : {}),
       });
     };
+	const notRecorded = (): void => {
+		write(socket, {
+			type: "delivery_failed",
+			messageId: message.id,
+			attemptId,
+			reason: DELIVERY_NOT_RECORDED_REASON,
+		});
+	};
 	const reservation = message.expectsReply === true
 		? deliveredMessages.reserveQuestion(
 			message.id,
@@ -1120,9 +1157,11 @@ export function handleBrokerSend(
 		}
 		if (message.expectsReply === true && !deliveredMessages.isQuestionAnswered(message.id))
 			pendingQuestions.record(fromSession.info.id, target.info.id, message.id);
-		if (message.expectsReply === true && clientMessage.resolveReplyTarget === true && attemptId !== undefined)
-			write(socket, { type: "question_target", messageId: message.id, attemptId, sessionId: target.info.id });
-		write(socket, { type: "delivered", messageId: message.id, attemptId });
+		afterDurable(() => {
+			if (message.expectsReply === true && clientMessage.resolveReplyTarget === true && attemptId !== undefined)
+				write(socket, { type: "question_target", messageId: message.id, attemptId, sessionId: target.info.id });
+			write(socket, { type: "delivered", messageId: message.id, attemptId });
+		}, notConfirmed);
 		return;
 	}
 	if (reservation !== "recorded" && !(reservation === "uncertain" && confirmsSaves)) {
@@ -1140,6 +1179,7 @@ export function handleBrokerSend(
 		});
 		return;
 	}
+	const forward = (): void => {
 	if (message.expectsReply === true && clientMessage.resolveReplyTarget === true && attemptId !== undefined)
 		write(socket, { type: "question_target", messageId: message.id, attemptId, sessionId: target.info.id });
     // Taken as the message is handed over: its receipt opens nothing once every registration of the sender ended since,
@@ -1159,7 +1199,7 @@ export function handleBrokerSend(
 			type: "delivery_failed",
 			messageId: message.id,
 			attemptId: senderAttemptId,
-			reason: "Intercom could not durably confirm the forwarded operation; refusing a possibly unsafe retry",
+			reason: DELIVERY_NOT_CONFIRMED_REASON,
 			outcomeUnknown: true,
 		});
 		return;
@@ -1169,7 +1209,7 @@ export function handleBrokerSend(
 			type: "delivery_failed",
 			messageId: message.id,
 			attemptId: senderAttemptId,
-			reason: "Intercom could not durably confirm the forwarded operation; refusing a possibly unsafe retry",
+			reason: DELIVERY_NOT_CONFIRMED_REASON,
 			outcomeUnknown: true,
 			...(accepted === "conflict" ? { reasonCode: "message_id_conflict" as const } : {}),
 		});
@@ -1203,16 +1243,26 @@ export function handleBrokerSend(
       // #5999: a subagent whose turn its user paused saved the message and keeps it until it is continued. Only a sender
       // that understands that answer (it asked to wake an ended recipient) is told so; any other gets `delivered`, as
       // before: an older client takes `queued` for an ask as a send it may forget.
-      notify(
-        paused === true && clientMessage.wakeEndedRecipient === true
-          ? { type: "queued", messageId: message.id, attemptId: senderAttemptId, target: PAUSED_LIVE_RECIPIENT_TARGET, position: 1 }
-          : { type: "delivered", messageId: message.id, attemptId: senderAttemptId },
+      // The sender learns the message arrived only once the accepted record is durable, so its retry after a broker
+      // that stopped first is answered from that record rather than delivered again.
+      afterDurable(
+        () =>
+          notify(
+            paused === true && clientMessage.wakeEndedRecipient === true
+              ? { type: "queued", messageId: message.id, attemptId: senderAttemptId, target: PAUSED_LIVE_RECIPIENT_TARGET, position: 1 }
+              : { type: "delivered", messageId: message.id, attemptId: senderAttemptId },
+          ),
+        () =>
+          notify({
+            type: "delivery_failed",
+            messageId: message.id,
+            attemptId: senderAttemptId,
+            reason: DELIVERY_NOT_CONFIRMED_REASON,
+            outcomeUnknown: true,
+          }),
       );
     };
     const senderWaiting: ReceiptSender = { socket, ...(attemptId === undefined ? {} : { attemptId }) };
-    // #5095: from here the reply is on its way: its ask is answered, so the replier ending before the asker saves the
-    // reply does not also fail it. The asker's save clears its route as before.
-    if (message.replyTo !== undefined) pendingQuestions.markReplied(fromSession.info.id, target.info.id, message.replyTo);
     if (confirmsSaves && receipts !== undefined) {
       receipts.await(
         {
@@ -1277,6 +1327,25 @@ export function handleBrokerSend(
       return;
     }
     finishDelivery(target, senderWaiting);
+	};
+	// #5095: from here the reply is on its way: its ask is answered, so the replier ending before the reply is forwarded,
+	// or before its asker saves it, does not also fail it. The asker's save clears its route as before.
+	if (message.replyTo !== undefined) pendingQuestions.markReplied(fromSession.info.id, target.info.id, message.replyTo);
+	// A new reservation whose record never became durable was rolled back: nothing went out, and the message can be sent
+	// again. A reserved one sent again (to a recipient that confirms saves) may have reached it before. A reply that was
+	// not forwarded did not answer its ask. Either way nothing went out now, so the sender's connection ends: a send it
+	// made after this one on that connection is not delivered ahead of it there. A rolled-back send is left unanswered as
+	// the connection ends, as any send a lost connection leaves: its call sends it again with the same identity, beside
+	// the calls that sent after it, instead of being told to send it again after them.
+	afterDurable(forward, () => {
+		if (message.replyTo !== undefined) pendingQuestions.unmarkReplied(fromSession.info.id, target.info.id, message.replyTo);
+		if (reservation === "recorded" && endConnection !== undefined) {
+			endConnection(socket);
+			return;
+		}
+		(reservation === "recorded" ? notRecorded : notConfirmed)();
+		endConnection?.(socket);
+	});
     return;
   }
 	if (resolution.kind === "not_found" && visibleCandidates.some((info) => !isAgentRecipient(info) && info.name?.toLowerCase() === trimmedTo.toLowerCase())) {
@@ -1333,6 +1402,7 @@ export function handleBrokerSend(
 					canPeekGroup,
 					routeReleasedAskerReply,
 					returnPaths,
+					endConnection,
 				);
 			},
 		)

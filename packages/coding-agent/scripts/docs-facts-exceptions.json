@@ -15,6 +15,7 @@
 		"ATOMIC_INTERCOM_BROKER_ANNOUNCE_PATH": "Internal, not for users: a session passes it to the Intercom broker it starts.",
 		"ATOMIC_INTERCOM_BROKER_ANNOUNCE_START": "Internal, not for users: a session passes it to the Intercom broker it starts.",
 		"ATOMIC_INTERCOM_BROKER_ANNOUNCE_TOKEN": "Internal, not for users: a session passes it to the Intercom broker it starts.",
+		"ATOMIC_INTERCOM_BROKER_COMMIT_FAILS_FOR": "Internal, not for users: tests make the commit that saves a named message's delivery record fail once.",
 		"ATOMIC_INTERCOM_BROKER_CRASH_AT": "Internal, not for users: tests make the broker crash at a named point.",
 		"ATOMIC_INTERCOM_BROKER_SOCKET_PATH": "Internal, not for users: a session passes the socket path to the Intercom broker it starts.",
 		"ATOMIC_INTERCOM_ENDED_QUEUE_LOAD_WAIT_MS": "Internal, not for users: a test-only override of a broker wait.",
