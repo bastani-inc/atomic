@@ -144,7 +144,7 @@ async function handleManagementRequest(input: {
 		const budgetMs = normalizeWaitActionBudget(
 			params.budgetMs,
 			SUBAGENT_WAIT_ACTION.waitLabel,
-			SUBAGENT_WAIT_ACTION.exampleTaskId,
+			typeof params.id === "string" ? params.id : SUBAGENT_WAIT_ACTION.exampleTaskId,
 		);
 		if (isScriptSubagentCall(ctx)) return waitForScriptChild(ctx, { ...params, budgetMs }, signal);
 		const tree = params.id && subagentChildCardRecord(undefined, params.id);

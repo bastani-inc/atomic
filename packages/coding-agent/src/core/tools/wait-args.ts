@@ -67,7 +67,7 @@ export function normalizeWaitActionBudget(
 		value,
 		() =>
 			new Error(
-				`Invalid ${errorLabel}: use { action: "wait", id: "${exampleTaskId}", budgetMs: 50 } and pass ${BUDGET_FORMS} for budgetMs, or omit it.`,
+				`Invalid ${errorLabel}: use ${formatCall(undefined, { action: "wait", id: exampleTaskId, budgetMs: 50 })}${exampleTaskId === TASK_ID_PLACEHOLDER ? `, where ${TASK_ID_PLACEHOLDER} is the task ID it returned,` : ""} and pass ${BUDGET_FORMS} for budgetMs, or omit it.`,
 			),
 	);
 }
@@ -217,6 +217,11 @@ function formatValue(value: unknown): string {
 	return text === undefined || text.length > ECHOED_VALUE_CHARS ? "<as before>" : text;
 }
 
+/** A task ID a call named, quoted so that one with a quote or a line break keeps the error on one line. */
+export function formatTaskId(id: string): string {
+	return formatValue(id);
+}
+
 /** A call written as the model would send it, such as `search({ pattern: "TODO", paths: "src" })`. */
 function formatCall(toolName: string | undefined, fields: Record<string, unknown>): string {
 	const entries = Object.entries(fields).map(([key, value]) => `${formatKey(key)}: ${formatValue(value)}`);
@@ -310,7 +315,7 @@ function ambiguousError(
 	const malformedWait = hasMalformedWait(args, callKeys) ? ` (its wait is left out: ${WAIT_POLICY_FIX})` : "";
 	const wait = formatCall(spec.toolName, waitFields(args, id));
 	return new Error(
-		`Invalid ${label}: it names both ${work} and a task to wait for (id "${id}"), so it is unclear which you mean. To ${spec.toolName === undefined ? "start it" : `run ${spec.toolName}`}, leave out action, id and budgetMs: ${call}${malformedWait}. To wait for ${id}, send only: ${wait}.`,
+		`Invalid ${label}: it names both ${work} and a task to wait for (id ${formatTaskId(id)}), so it is unclear which you mean. To ${spec.toolName === undefined ? "start it" : `run ${spec.toolName}`}, leave out action, id and budgetMs: ${call}${malformedWait}. To wait for ${formatTaskId(id)}, send only: ${wait}.`,
 	);
 }
 

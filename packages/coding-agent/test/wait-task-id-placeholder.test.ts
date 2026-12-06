@@ -11,7 +11,7 @@ import { createBashToolDefinition } from "../src/core/tools/bash.js";
 import { HistoryTaskRegistry } from "../src/core/tools/history-tasks.js";
 import { createReadToolDefinition } from "../src/core/tools/read.js";
 import { createSearchToolDefinition } from "../src/core/tools/search.js";
-import { prepareWaitAction } from "../src/core/tools/wait-args.js";
+import { normalizeWaitActionBudget, prepareWaitAction } from "../src/core/tools/wait-args.js";
 import { keyHint, keyText } from "../src/modes/interactive/components/keybinding-hints.js";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.js";
 
@@ -114,6 +114,28 @@ describe("tool text and errors show TASK_ID, never a task ID a model could copy 
 		);
 	});
 
+	test("an error echoes a task ID with a quote or a line break as a quoted string, on one line", () => {
+		const id = 'job"1\nend';
+		for (const [tool, args] of [
+			[search, { action: "wait", id, budgetMs: -1 }],
+			[bash, { action: "wait", id, budgetMs: -1 }],
+			[bash, { command: "true", id }],
+		] as const) {
+			const message = rejection(tool, args);
+			assert.doesNotMatch(message, /\n/);
+			assert.ok(message.includes(JSON.stringify(id)), message);
+		}
+		assert.throws(
+			() => normalizeWaitActionBudget(-1, "job wait"),
+			(error: Error) =>
+				error.message.startsWith(
+					'Invalid job wait: use { action: "wait", id: "TASK_ID", budgetMs: 50 }, where TASK_ID is the task ID it returned, and pass ',
+				),
+		);
+		const budget = rejection(bash, { action: "wait", id, budgetMs: -1 });
+		assert.ok(budget.includes(`use { action: "wait", id: ${JSON.stringify(id)}, budgetMs: 50 }`), budget);
+	});
+
 	test("a wait without an id on a call that otherwise waits says how to start a new call instead", () => {
 		assert.match(
 			rejection(search, { action: "other", id: "history-7" }),
@@ -147,7 +169,7 @@ describe("a wait for a history task this session doesn't have lists the session'
 				registry.wait("history-999999", 0, undefined, "read"),
 				(error: Error) =>
 					error.message ===
-					`Unknown history task history-999999: it was never started here, or it ended long ago. This session's history tasks: ${runningId} (running), ${finishedId} (finished). For the newest, call read({ action: "wait", id: "${runningId}" }).`,
+					`Unknown history task "history-999999": it was never started here, or it ended long ago. This session's history tasks: ${runningId} (running), ${finishedId} (finished). For the newest, call read({ action: "wait", id: "${runningId}" }).`,
 			);
 			await assert.rejects(registry.cancel("history-999999"), (error: Error) =>
 				error.message.endsWith(`For the newest, call kill({ id: "${runningId}" }).`),
@@ -163,7 +185,7 @@ describe("a wait for a history task this session doesn't have lists the session'
 			registry.wait("history-999999", 0, undefined),
 			(error: Error) =>
 				error.message ===
-				"Unknown history task history-999999: it was never started here, or it ended long ago. This session has no history tasks; a history:// read or search that goes on in the background starts one.",
+				'Unknown history task "history-999999": it was never started here, or it ended long ago. This session has no history tasks; a history:// read or search that goes on in the background starts one.',
 		);
 	});
 });

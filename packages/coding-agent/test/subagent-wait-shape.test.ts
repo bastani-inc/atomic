@@ -94,7 +94,7 @@ test("a subagent call with a task ID and no action waits, or is refused when it 
 		});
 		assert.equal(
 			rejection(tool, { id: "task-1-0-2", agent: "worker", task: "Review the diff" }),
-			'Invalid subagent wait: it names both new work and a task to wait for (id "task-1-0-2"), so it is unclear which you mean. To run subagent, leave out action, id and budgetMs: subagent({ agent: "worker", task: "Review the diff" }). To wait for task-1-0-2, send only: subagent({ action: "wait", id: "task-1-0-2" }).',
+			'Invalid subagent wait: it names both new work and a task to wait for (id "task-1-0-2"), so it is unclear which you mean. To run subagent, leave out action, id and budgetMs: subagent({ agent: "worker", task: "Review the diff" }). To wait for "task-1-0-2", send only: subagent({ action: "wait", id: "task-1-0-2" }).',
 		);
 		// An explicit management action keeps its own meaning, and a launch with a blank id launches.
 		assert.deepEqual(prepare(tool, { action: "status", id: "task-1-0-2" }), { action: "status", id: "task-1-0-2" });

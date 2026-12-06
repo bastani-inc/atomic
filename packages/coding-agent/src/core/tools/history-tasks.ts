@@ -10,7 +10,13 @@ import {
 } from "../tasks/completion.js";
 import type { WaitPolicy } from "../tasks/contracts.js";
 import { historyTaskDeadline } from "./history-session.js";
-import { isHistoryTaskId, prepareWaitableToolInput, TASK_ID_PLACEHOLDER, waitBudgetSchema } from "./wait-args.js";
+import {
+	formatTaskId,
+	isHistoryTaskId,
+	prepareWaitableToolInput,
+	TASK_ID_PLACEHOLDER,
+	waitBudgetSchema,
+} from "./wait-args.js";
 
 /**
  * History calls one session runs at once; a call past it is refused. They are scans in this process, on the session's
@@ -286,10 +292,10 @@ export class HistoryTaskRegistry {
 		if (task) return task;
 		if (!isHistoryTaskId(id))
 			throw new Error(
-				`${id} is not a history task: read and search wait only for history:// reads and searches, whose task IDs start with history-. Wait for a shell command with bash({ action: "wait", id: "${id}" }) and for a subagent with subagent({ action: "wait", id: "${id}" }).`,
+				`${formatTaskId(id)} is not a history task: read and search wait only for history:// reads and searches, whose task IDs start with history-. Wait for a shell command with bash({ action: "wait", id: ${formatTaskId(id)} }) and for a subagent with subagent({ action: "wait", id: ${formatTaskId(id)} }).`,
 			);
 		throw new Error(
-			`Unknown history task ${id}: it was never started here, or it ended long ago. ${this.knownTasks(call)}`,
+			`Unknown history task ${formatTaskId(id)}: it was never started here, or it ended long ago. ${this.knownTasks(call)}`,
 		);
 	}
 
