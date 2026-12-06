@@ -1060,7 +1060,7 @@ export interface SnapshotBaseProgress {
 
 /** What `prepareSnapshotBase` prepared. */
 /**
- * A prepared base, as `prepareSnapshotBase` reports it: what identifies the base and its image. Pass `baseId` to
+ * A prepared base, as `prepareSnapshotBase` and `initSnapshotWorktree` report it: what identifies the base and its image. Pass `baseId` to
  * `initSnapshotWorktree`, and `baseId` with `rawSha256` as `expectBase` to check a host gets exactly this base.
  */
 export interface SnapshotBaseSummary {
@@ -1072,9 +1072,9 @@ export interface SnapshotBaseSummary {
 	readonly imageBytes: number;
 	/** SHA-256 of the whole disk image, as 64 lowercase hex characters. */
 	readonly rawSha256: string;
-	/** The repository the base was cloned from, when `repoUrl` was given. */
+	/** The `repoUrl` the base was prepared with, when one was given (with `sourceImagePath`, nothing is cloned from it). */
 	readonly repoUrl?: string;
-	/** The commit the base was cloned at, when it was cloned from a repository. */
+	/** The commit the base records, when it records one. */
 	readonly head?: string;
 	/** When the base was prepared, as an ISO 8601 timestamp. */
 	readonly createdAt: string;

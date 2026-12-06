@@ -133,6 +133,7 @@ import {
 	type PrepareSnapshotBaseOptions,
 	type PrepareSnapshotBaseResult,
 	type SaveSnapshotOptions,
+	type SnapshotBaseSummary,
 	type SnapshotCheckpointContext,
 	SnapshotError,
 	type SnapshotGenerationRecord,
@@ -1532,13 +1533,14 @@ export async function ensureSnapshotBaseInternal(
  */
 export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions): Promise<{
 	readonly chain: string;
-	readonly base: BlockdiffImageBaseRef;
+	readonly base: SnapshotBaseSummary;
 	readonly imagePath: string;
 	readonly mountPoint: string;
 	readonly usedReflink: boolean;
 	readonly baseCacheHit: boolean;
 }> {
-	return initSnapshotWorktreeInternal(options);
+	const initialized = await initSnapshotWorktreeInternal(options);
+	return { ...initialized, base: snapshotBaseSummary(initialized.base) };
 }
 
 export async function initSnapshotWorktreeInternal(
