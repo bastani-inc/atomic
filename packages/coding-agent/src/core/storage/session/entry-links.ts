@@ -75,6 +75,7 @@ function forkLinkValues(
 		readonly isAnchorOut?: string;
 		readonly hasSegments?: boolean;
 		readonly segmentBefore?: string;
+		readonly parentPerRow?: boolean;
 	} = {},
 ): {
 	readonly parent: string;
@@ -85,7 +86,13 @@ function forkLinkValues(
 	const isAnchorOut = options.isAnchorOut ?? isAnchor;
 	const hasSegments = options.hasSegments ?? true;
 	const segmentBefore = options.segmentBefore;
-	const parent = `LEFT JOIN ${links} AS par ON par.session_id = r.session_id AND par.entry_id = r.parent_id AND r.parent_type = 'text' AND +par.seq < r.seq AND NOT EXISTS (SELECT 1 FROM ${links} AS earlier WHERE earlier.session_id = par.session_id AND earlier.entry_id = par.entry_id AND +earlier.seq < par.seq)`;
+	// PostgreSQL can plan the join as a scan of the session's links, each with a scan for an earlier link, for every row:
+	// when its statistics predate a fork, it takes the fork for a few rows, and checking a large detached fork ran past
+	// the statement timeout (#6705). With `parentPerRow`, a LATERAL subquery binds the row's session and parent id before
+	// it reads, so it can only look them up; `+p.seq` keeps it to the entry index rather than the session in seq order.
+	const parent = options.parentPerRow
+		? `LEFT JOIN LATERAL (SELECT p.seq, p.anchor_seq, p.broken FROM ${links} AS p WHERE p.session_id = r.session_id AND p.entry_id = r.parent_id AND r.parent_type = 'text' ORDER BY +p.seq LIMIT 1) AS par ON par.seq < r.seq`
+		: `LEFT JOIN ${links} AS par ON par.session_id = r.session_id AND par.entry_id = r.parent_id AND r.parent_type = 'text' AND +par.seq < r.seq AND NOT EXISTS (SELECT 1 FROM ${links} AS earlier WHERE earlier.session_id = par.session_id AND earlier.entry_id = par.entry_id AND +earlier.seq < par.seq)`;
 	if (!hasSegments) {
 		return {
 			parent,
@@ -183,17 +190,27 @@ function materializedForkLinks(
 	ON CONFLICT (session_id, seq) DO UPDATE SET anchor_seq = excluded.anchor_seq, children = excluded.children, broken = excluded.broken`;
 }
 
-function forkLinksCheck(
+/**
+ * The statement that checks a fork's links from a seq on against what a save in seq order writes: the first wrong row,
+ * and whether a row before them names one of them as its parent. On PostgreSQL (`dialectName`), each row's parent is
+ * looked up by its id, however few rows the statistics expect (`forkLinkValues`' `parentPerRow`).
+ */
+export function forkLinksCheck(
 	tables: { readonly links: string; readonly segments: string },
 	complete: string,
-	options: { readonly hasSegments?: boolean; readonly materialize?: boolean } = {},
+	options: {
+		readonly hasSegments?: boolean;
+		readonly materialize?: boolean;
+		readonly dialectName?: StorageDialect["name"];
+	} = {},
 ): string {
 	const { links, segments } = tables;
 	const hasSegments = options.hasSegments ?? true;
 	const materialize = options.materialize ?? true;
+	const parentPerRow = options.dialectName === "postgres";
 	const rows = `(SELECT l.session_id, l.seq, l.entry_id, l.parent_id, CASE WHEN l.parent_id IS NOT NULL THEN 'text' ELSE 'null' END AS parent_type, l.anchor_seq AS own_anchor, l.broken AS own_broken FROM ${links} AS l WHERE l.session_id = ? AND l.seq >= ?)`;
 	if (!hasSegments && !materialize) {
-		const { parent } = forkLinkValues(links, segments, "r.own_anchor = r.seq", { hasSegments: false });
+		const { parent } = forkLinkValues(links, segments, "r.own_anchor = r.seq", { hasSegments: false, parentPerRow });
 		const anchor = "CASE WHEN r.own_anchor = r.seq THEN r.seq ELSE par.anchor_seq END";
 		const broken = `CASE WHEN ${ownDuplicate(links)} THEN 1 WHEN r.parent_type IS NULL OR r.parent_type = 'null' THEN 0 ELSE COALESCE(par.broken, 1) END`;
 		return `SELECT v.seq,
@@ -208,17 +225,24 @@ function forkLinksCheck(
 		isAnchorOut: "t.own_anchor = t.seq",
 		hasSegments,
 		segmentBefore: hasSegments ? "s.first_seg < r.seq" : undefined,
+		parentPerRow,
 	});
 	const fromChecked = hasSegments
 		? `(SELECT min(seg.base_seq) AS first_seg FROM ${segments} AS seg WHERE seg.session_id = ?) AS s CROSS JOIN ${rows} AS r`
 		: `${rows} AS r`;
+	// PostgreSQL may join the probe for a row before the checked ones that names one of them as its parent as a loop over
+	// `t` for every earlier row; with `parentPerRow` each earlier row looks its parent's id up in the entry index among
+	// the checked seqs instead.
+	const earlierChild = parentPerRow
+		? `EXISTS (SELECT 1 FROM ${links} AS c CROSS JOIN LATERAL (SELECT 1 FROM ${links} AS k WHERE k.session_id = c.session_id AND k.entry_id = c.parent_id AND +k.seq >= (SELECT min(t.seq) FROM t) LIMIT 1) AS kid WHERE c.session_id = ? AND c.seq < ?)`
+		: `EXISTS (SELECT 1 FROM ${links} AS c WHERE c.session_id = ? AND c.seq < ? AND c.parent_id IN (SELECT entry_id FROM t))`;
 	return `WITH t AS MATERIALIZED (
 		SELECT r.session_id, r.seq, r.entry_id, r.parent_id, r.parent_type, r.own_anchor, r.own_broken,
 			${columns}
 		FROM ${fromChecked} ${parent}
 	)
 	SELECT v.seq,
-		CASE WHEN v.children = 1 OR EXISTS (SELECT 1 FROM ${links} AS c WHERE c.session_id = ? AND c.seq < ? AND c.parent_id IN (SELECT entry_id FROM t)) THEN 1 ELSE 0 END AS children
+		CASE WHEN v.children = 1 OR ${earlierChild} THEN 1 ELSE 0 END AS children
 	FROM (SELECT
 		min(CASE WHEN COALESCE(t.own_anchor, -1) <> COALESCE(${anchor}, -1) OR t.own_broken <> ${broken} THEN t.seq END) AS seq,
 		max(CASE WHEN t.parent_id IS NOT NULL AND (t.parent_id = t.entry_id OR EXISTS (SELECT 1 FROM ${links} AS q WHERE q.session_id = t.session_id AND q.entry_id = t.parent_id AND +q.seq > t.seq)) THEN 1 ELSE 0 END) AS children
@@ -377,10 +401,11 @@ export function sessionEntryLinks(prefix: string, dialect: StorageDialect, forkS
 
 	const checkTables = { links: t.sessionLinks, segments: forkSegments };
 	const materializePlain = dialect.name === "postgres";
-	const checkWithSegments = forkLinksCheck(checkTables, complete, { hasSegments: true });
+	const checkWithSegments = forkLinksCheck(checkTables, complete, { hasSegments: true, dialectName: dialect.name });
 	const checkWithoutSegments = forkLinksCheck(checkTables, complete, {
 		hasSegments: false,
 		materialize: materializePlain,
+		dialectName: dialect.name,
 	});
 
 	return {
