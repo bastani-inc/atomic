@@ -1044,7 +1044,11 @@ export class TaskAgentTranscriptPage implements TaskTranscriptPage {
 		this.viewLayout = undefined;
 		this.hostView = undefined;
 		this.hostKeyRows = undefined;
-		if (remaining === 0) return [];
+		if (remaining === 0) {
+			// A frame with no rows has no viewport for the host: the next one hands it back from here.
+			this.chat.setBodyHostOwned(false);
+			return [];
+		}
 		let cut = false;
 		const reserve = (lines: readonly string[], fromEnd = false): string[] => {
 			// The transcript keeps a row whatever the form and notes take.
