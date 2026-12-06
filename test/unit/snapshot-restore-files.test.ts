@@ -10,6 +10,7 @@ import {
 	readdirSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	writeFileSync,
 	writeSync,
@@ -736,6 +737,82 @@ describe("detaching a read-only copy a killed restore left attached", () => {
 		mountAt(folder, ["-t", "tmpfs", "atomic-test"]);
 
 		await assert.rejects(assertUnmountedFolder(folder), /has something mounted at it, so Atomic leaves it/u);
+	});
+
+	test("each read-only copy gets a private record of what it is, written before it is attached", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		const seen: unknown[] = [];
+		let staging = "";
+
+		const report = await restoreFilesInPlace({
+			cwd: wt.cwd,
+			generation: 1,
+			snapshots: wt.snapshots,
+			agentDir: wt.agentDir,
+			env: {},
+			saveCurrent: wt.save,
+			saveResult: wt.save,
+			onProgress: (progress) => {
+				if (progress.phase !== "restoring-files" || seen.length > 0) return;
+				staging = join(stateDir, readdirSync(stateDir).find((name) => name.startsWith(".atomic-restore-files-"))!);
+				for (const copy of ["target", "saved"]) {
+					const record = join(staging, copy, "copy.json");
+					seen.push({
+						copy,
+						mode: statSync(record).mode & 0o777,
+						record: JSON.parse(readFileSync(record, "utf8")),
+					});
+				}
+			},
+		});
+
+		assert.equal(report.status, "restored", report.differences.join(", "));
+		assert.deepEqual(
+			seen,
+			["target", "saved"].map((copy) => ({
+				copy,
+				mode: 0o600,
+				record: {
+					version: 1,
+					format: "xfs-raw",
+					imagePath: join(staging, copy, "generation.img"),
+					folder: join(staging, copy, "files"),
+				},
+			})),
+		);
+	});
+
+	test("a copy record that names another folder than its own is ignored", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		const staging = join(stateDir, `.atomic-restore-files-2147483641-${await tempOwnerTag()}-AbCdEf`);
+		const copyDir = join(staging, "target");
+		mkdirSync(join(copyDir, "files"), { recursive: true });
+		// Taken at its word, this record would have Atomic run macOS's hdiutil here, which fails and keeps the folder.
+		writeFileSync(
+			join(copyDir, "copy.json"),
+			JSON.stringify({
+				version: 1,
+				format: "apfs-sparseimage",
+				imagePath: join(copyDir, "generation.img"),
+				folder: join(stateDir, "elsewhere"),
+			}),
+		);
+
+		const leftovers = await detachLeftoverRestoreCopies({
+			cwd: wt.cwd,
+			snapshots: wt.snapshots,
+			agentDir: wt.agentDir,
+			env: {},
+		});
+
+		assert.deepEqual(leftovers, []);
+		assert.equal(existsSync(staging), false, "nothing was attached, so the dead restore's folder is removed");
 	});
 
 	test("a copy record that names an image outside its own copy folder is ignored", async (context) => {

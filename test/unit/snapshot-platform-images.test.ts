@@ -35,6 +35,7 @@ import {
 	assignWorktreeImageIdentity,
 	attachedDiskImages,
 	attachImageReadOnly,
+	detachCopyCommand,
 	detachLeftoverReadOnlyCopy,
 	quoteShellWord,
 	readBackingFileStamp,
@@ -233,6 +234,43 @@ describe("read-only copies a killed restore left attached", () => {
 			},
 			{ imagePath: "/Users/me/R&D <copy>.dmg", devices: ["/dev/disk8"], mountPoints: [] },
 		]);
+	});
+
+	test("the command that detaches a copy Atomic left attached is each system's own", () => {
+		assert.equal(
+			detachCopyCommand("/state/copy/files", "/state/copy/generation.sparseimage", "darwin"),
+			"hdiutil detach /state/copy/files",
+		);
+		assert.equal(
+			detachCopyCommand("C:\\state\\copy\\files", "C:\\state\\copy\\generation.vhdx", "win32"),
+			"Dismount-DiskImage -ImagePath C:\\state\\copy\\generation.vhdx",
+		);
+		assert.equal(
+			detachCopyCommand("/state/my copy/files", "/state/my copy/generation.img", "linux"),
+			'sudo umount "/state/my copy/files"',
+		);
+	});
+
+	test("an image entry hdiutil lists without a path, or with spaces around it, is read as hdiutil wrote it", () => {
+		const plist = `<plist><dict><key>images</key><array>
+<dict><key>image-path</key><integer>7</integer><key>system-entities</key><array>
+<dict><key>dev-entry</key><string>/dev/disk9</string></dict></array></dict>
+<dict><key>image-path</key>
+	<string>/private/var/b/saved/generation.sparseimage</string>
+<key>system-entities</key><array>
+<dict><key>dev-entry</key>
+	<string>/dev/disk10</string><key>mount-point</key>
+	<string>/private/var/b/saved/files</string></dict></array></dict>
+</array></dict></plist>`;
+
+		assert.deepEqual(attachedDiskImages(plist), [
+			{
+				imagePath: "/private/var/b/saved/generation.sparseimage",
+				devices: ["/dev/disk10"],
+				mountPoints: ["/private/var/b/saved/files"],
+			},
+		]);
+		assert.deepEqual(attachedDiskImages("<plist><dict><key>images</key><array/></dict></plist>"), []);
 	});
 
 	test("a folder tree is removed only when its folder is ordinary, with nothing mounted at it", async () => {
