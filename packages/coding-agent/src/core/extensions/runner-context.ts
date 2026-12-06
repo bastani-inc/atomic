@@ -206,26 +206,35 @@ export function retireExtensionContextEffects(owner: object): void {
 }
 
 type TaskHost = import("../tasks/agent-adapter.js").AgentTaskHost;
-/** Each context source's view of its session's task owner, by owner. */
-const generationTaskHosts = new WeakMap<ExtensionContextSource, WeakMap<TaskHost, TaskHost>>();
+// Reached through a host's class, so that this module does not load the task supervisor.
+type TaskHostClass = typeof import("../tasks/agent-adapter.js").AgentTaskHost;
+/** Each extension generation's view of its session's task owner, by context owner and task owner. */
+const generationTaskHosts = new WeakMap<object, WeakMap<TaskHost, TaskHost>>();
 
 /**
- * The session's task owner as an extension generation holds it. The owner outlives a reload; what the retired
- * generation kept of it, the owner capability in its `ownerBinding` included, refuses every use once that generation
- * is stale, as the rest of its context does.
+ * The session's task owner as the extension generation of `owner` holds it. The owner outlives a reload; what the
+ * retired generation kept of it refuses every use once that generation is stale, as the rest of its context does, and
+ * the task watches it opened end as the generation retires.
  */
-function generationTaskHost(source: ExtensionContextSource, host: TaskHost): TaskHost {
-	let hosts = generationTaskHosts.get(source);
+function generationTaskHost(owner: object, source: ExtensionContextSource, host: TaskHost): TaskHost {
+	let hosts = generationTaskHosts.get(owner);
 	if (!hosts) {
 		hosts = new WeakMap();
-		generationTaskHosts.set(source, hosts);
+		generationTaskHosts.set(owner, hosts);
 	}
-	let bound = hosts.get(host);
-	if (!bound) {
-		bound = host.boundTo(() => source.assertActive());
-		hosts.set(host, bound);
+	let held = hosts.get(host);
+	if (!held) {
+		const view = (host.constructor as TaskHostClass).generationView(host, () => source.assertActive());
+		// A retiring generation's cleanup can still watch the owner; each later retirement step ends those watches too.
+		const retire = () => {
+			view.retire();
+			registerExtensionContextRetirementEffect(owner, retire);
+		};
+		registerExtensionContextRetirementEffect(owner, retire);
+		held = view.host;
+		hosts.set(host, held);
 	}
-	return bound;
+	return held;
 }
 
 /**
@@ -256,7 +265,7 @@ export function createExtensionContext(source: ExtensionContextSource, owner: ob
 					getAgentTaskHost: () => {
 						source.assertActive();
 						source.assertAction?.();
-						return generationTaskHost(source, source.getAgentTaskHost!());
+						return generationTaskHost(owner, source, source.getAgentTaskHost!());
 					},
 				}
 			: {}),

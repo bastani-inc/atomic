@@ -8,7 +8,8 @@ import { createExtensionRuntime } from "../src/core/extensions/loader.js";
 import type { AgentTaskHost } from "../src/core/tasks/agent-adapter.js";
 import { formatTaskCompletion, TASK_COMPLETION_MESSAGE_TYPE } from "../src/core/tasks/completion.js";
 import type { OperationId, TaskId, TaskResult } from "../src/core/tasks/contracts.js";
-import { bindTaskResumer } from "../src/core/tasks/task-resumer.js";
+import { OwnerTaskStore } from "../src/core/tasks/owner-store.js";
+import { bindTaskResumer, TASK_RESUMER_ACCESS, type TaskResumer, taskResumer } from "../src/core/tasks/task-resumer.js";
 import type { BashToolDetails } from "../src/core/tools/bash.js";
 import { createHarness, type Harness } from "./suite/harness.js";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.js";
@@ -250,17 +251,18 @@ test("/reload cancels a subagent no extension can quit, and its notice says the 
 	assert.match(notices(harness)[0]!, /stopped \(session reloaded\)/);
 });
 
-test("an extension's task owner from before /reload refuses every use after it, its owner capability included", async () => {
-	let retired: AgentTaskHost | undefined;
-	let current: AgentTaskHost | undefined;
+/**
+ * A session whose extension keeps the task owner its context hands it at each session start, and a reload that loads
+ * the extension again, in a new generation, as the interactive app's does.
+ */
+async function generations(setup?: ExtensionFactory) {
+	const held: AgentTaskHost[] = [];
 	const capturing: ExtensionFactory = (atomic) => {
 		atomic.on("session_start", (_event, ctx) => {
-			if (retired === undefined) retired = ctx.getAgentTaskHost!();
-			else current = ctx.getAgentTaskHost!();
+			held.push(ctx.getAgentTaskHost!());
 		});
 	};
-	// A reload that loads the extension again, in a new generation, as the interactive app's does.
-	let loaded = await createTestExtensionsResult([capturing]);
+	let loaded = await createTestExtensionsResult([capturing, ...(setup ? [setup] : [])]);
 	const resourceLoader = {
 		...createTestResourceLoader(),
 		getExtensions: () => loaded,
@@ -277,10 +279,17 @@ test("an extension's task owner from before /reload refuses every use after it, 
 	};
 	const harness = await createHarness({ resourceLoader, initialActiveToolNames: ["bash", "powershell"] });
 	harnesses.push(harness);
-	const { session } = harness;
-	session.pauseQueuedMessages();
-	await session.bindExtensions({});
+	harness.session.pauseQueuedMessages();
+	await harness.session.bindExtensions({});
+	return { session: harness.session, held };
+}
+
+const stale = /stale/;
+
+test("an extension's task owner from before /reload refuses every use after it, its owner capability included", async () => {
+	const { session, held } = await generations();
 	const id = await startBackground(session);
+	const [retired] = held;
 	assert.ok(retired);
 	const { supervisor, owner } = retired.ownerBinding;
 	const resolved = retired.resolveTask(id);
@@ -292,7 +301,6 @@ test("an extension's task owner from before /reload refuses every use after it, 
 			.taskRecords()
 			.find((task) => task.ref.taskId === id)!;
 	await session.reload();
-	const stale = /stale/;
 	await assert.rejects(
 		retired.startAgentTask({ kind: "agent", agent: "worker", task: "must not run" }, "retired" as OperationId, () => {
 			throw new Error("a retired generation launched a subagent");
@@ -308,14 +316,105 @@ test("an extension's task owner from before /reload refuses every use after it, 
 			),
 		stale,
 	);
-	assert.throws(() => retired!.resolveTask(id), stale);
-	assert.throws(() => retired!.pauseTasks(), stale);
+	assert.throws(() => retired.resolveTask(id), stale);
+	await assert.rejects(retired.pauseTasks(), stale);
 	// A task capability the generation got before the reload is no use after it either.
 	await assert.rejects(async () => supervisor.cancelTask(kept, "user"), stale);
 	assert.throws(() => supervisor.taskStdin(kept), stale);
 	assert.equal(lookupTask().execution.kind, "running", "the shell runs on");
+	const current = held[1];
 	assert.ok(current, "the reloaded generation reached the owner");
 	assert.ok(current.resolveTask(id).ok, "the reloaded generation reaches the shell from before the reload");
+	await finish(session, id);
+	assert.equal((await settled(session, id)).kind, "completed");
+});
+
+test("nothing an extension kept from before /reload leads to the task owner itself, and a resumer it bound stops serving", async () => {
+	const resumer = (): TaskResumer => ({ readOnlyReason: () => undefined, resume: async () => ({ ok: true }) });
+	const bound = resumer();
+	const { session, held } = await generations();
+	const [retired] = held;
+	assert.ok(retired);
+	const binding = retired.ownerBinding;
+	bindTaskResumer(binding.supervisor, bound);
+	const real = session.getAgentTaskHost().ownerBinding;
+	assert.equal(taskResumer(real.supervisor), bound, "the resumer serves while its generation is current");
+	// Everything reachable from what the generation kept, without calling it: prototypes, properties, and what the
+	// supervisor offers the resumer registry under its global key.
+	const reached = new Set<unknown>();
+	const pending: unknown[] = [
+		retired,
+		binding,
+		...Object.values(binding),
+		Reflect.get(binding.supervisor, TASK_RESUMER_ACCESS),
+	];
+	while (pending.length > 0) {
+		const value = pending.pop();
+		if ((typeof value !== "object" && typeof value !== "function") || value === null || reached.has(value)) continue;
+		reached.add(value);
+		pending.push(Object.getPrototypeOf(value));
+		for (const key of Reflect.ownKeys(value)) {
+			const property = Reflect.getOwnPropertyDescriptor(value, key);
+			pending.push(property?.value, property?.get, property?.set);
+		}
+	}
+	for (const [name, authority] of [
+		["host", session.getAgentTaskHost()],
+		["supervisor", real.supervisor],
+		["owner", real.owner],
+	] as const)
+		assert.equal(
+			reached.has(authority),
+			false,
+			`the task owner's ${name} is reachable from what the generation kept`,
+		);
+	await session.reload();
+	assert.equal(taskResumer(real.supervisor), undefined, "a resumer the retired generation bound serves no more");
+	assert.throws(() => bindTaskResumer(binding.supervisor, resumer()), stale);
+	assert.equal(taskResumer(real.supervisor), undefined, "the retired generation binds no resumer after the reload");
+	const current = resumer();
+	bindTaskResumer(held[1]!.ownerBinding.supervisor, current);
+	assert.equal(taskResumer(real.supervisor), current, "the reloaded generation binds its own");
+});
+
+test("a task watch an extension kept from before /reload sees nothing the reloaded session starts", async () => {
+	const { session, held } = await generations();
+	const [retired] = held;
+	assert.ok(retired);
+	const kept = retired.watchOwnerTasks();
+	const { supervisor, owner } = retired.ownerBinding;
+	const keptRaw = supervisor.watchOwnerTasks(owner);
+	assert.ok(kept.ok && keptRaw.ok);
+	// A task list built on it, as the Herdr extension builds one, and never disposed.
+	const store = new OwnerTaskStore(supervisor, owner);
+	assert.ok(store.connect().ok);
+	await session.reload();
+	const id = await startBackground(session);
+	const turns = vi.spyOn(globalThis, "setImmediate");
+	await new Promise((resolve) => setTimeout(resolve, 100));
+	const spins = turns.mock.calls.length;
+	turns.mockRestore();
+	assert.ok(spins < 20, `the task list stops when its watch ends; it went round ${spins} times in 100 ms`);
+	assert.equal(
+		store.snapshot?.tasks.some((task) => task.ref.taskId === id),
+		false,
+	);
+	for (const watch of [kept.value, keptRaw.value]) {
+		watch.drain();
+		assert.equal(
+			watch.snapshot.tasks.some((task) => task.ref.taskId === id),
+			false,
+			"a watch from before the reload sees the shell started after it",
+		);
+		assert.deepEqual(await watch.events[Symbol.asyncIterator]().next(), { done: true, value: undefined });
+	}
+	const current = held[1]!.watchOwnerTasks();
+	assert.ok(current.ok);
+	assert.ok(
+		current.value.snapshot.tasks.some((task) => task.ref.taskId === id),
+		"the reloaded generation watches the owner",
+	);
+	current.value.dispose();
 	await finish(session, id);
 	assert.equal((await settled(session, id)).kind, "completed");
 });

@@ -16,6 +16,7 @@ import {
 	type TrustedTaskHost,
 	type WaitLease,
 } from "./supervisor.js";
+import { registerTaskResumer, TASK_RESUMER_ACCESS, type TaskResumerAccess } from "./task-resumer.ts";
 
 export type AgentTaskRunnerFactory = (context: FakeRunnerContext, intent: C.AgentIntent) => FakeExecution;
 /** A command that runs in the background, as its owner's session saves the notice it gets should Atomic end first. */
@@ -67,18 +68,31 @@ export function returnedSettlementsOf(result: object): C.TaskId[] {
 	return Array.isArray(taskIds) ? taskIds.filter((taskId): taskId is C.TaskId => typeof taskId === "string") : [];
 }
 
-/**
- * The key under which a checking view of a supervisor names the supervisor it views. Registries keyed by supervisor, such
- * as the task resumers, look through a view to it. A symbol from the global registry: an extension and its host can
- * load separate copies of this module.
- */
-const VIEWED_SUPERVISOR = Symbol.for("atomic.task-supervisor.viewed.v1");
+/** Whether `check` passes now. */
+function passes(check: () => void): boolean {
+	try {
+		check();
+		return true;
+	} catch {
+		return false;
+	}
+}
 
-/** A view of `supervisor` whose every method runs `check` first and throws what it throws. */
+/**
+ * A view of `supervisor` whose every call runs `check` first and throws what it throws. In place of the supervisor, it
+ * offers {@link TASK_RESUMER_ACCESS}: a resumer registered through it serves the supervisor's tasks only while `check`
+ * passes. The supervisor itself is not reachable through the view.
+ */
 function checkedSupervisor(supervisor: TaskSupervisor, check: () => void): TaskSupervisor {
+	const access: TaskResumerAccess = {
+		register: (resumer) => {
+			check();
+			return registerTaskResumer(supervisor, resumer, () => passes(check));
+		},
+	};
 	return new Proxy(supervisor, {
 		get(target, property) {
-			if (property === VIEWED_SUPERVISOR) return target;
+			if (property === TASK_RESUMER_ACCESS) return access;
 			const value = Reflect.get(target, property, target);
 			if (typeof value !== "function") return value;
 			return (...args: unknown[]) => {
@@ -87,6 +101,13 @@ function checkedSupervisor(supervisor: TaskSupervisor, check: () => void): TaskS
 			};
 		},
 	});
+}
+
+/** An extension generation's view of its session's task owner: see {@link AgentTaskHost.generationView}. */
+export interface GenerationTaskHostView {
+	readonly host: AgentTaskHost;
+	/** The generation retired: the observations of the owner it opened end, the task watches among them. */
+	retire(): void;
 }
 
 /** How many returned settlements a host remembers until their notices arrive (#7177). */
@@ -171,7 +192,7 @@ export class AgentTaskHost {
 		if (this.launched && this.binding.heartbeat) outsideAnySession(() => this.heartbeats.start());
 	}
 
-	async startAgentTask(
+	startAgentTask(
 		intent: C.AgentIntent,
 		operation: C.OperationId,
 		runner: AgentTaskRunnerFactory,
@@ -183,11 +204,19 @@ export class AgentTaskHost {
 			handoff: () => void,
 		) => Promise<void>,
 	): Promise<C.Result<{ taskId: C.TaskId; lease: TaskLease }, C.StartFailure>> {
+		return this.startAgentTaskAs(this, intent, operation, runner, schedule, cleanupQueued);
+	}
+
+	/** {@link startAgentTask}, admitted as `holder`'s: a callback scope collecting the task stops it through `holder`. */
+	private async startAgentTaskAs(
+		holder: AgentTaskHost,
+		...[intent, operation, runner, schedule, cleanupQueued]: Parameters<AgentTaskHost["startAgentTask"]>
+	): Promise<C.Result<{ taskId: C.TaskId; lease: TaskLease }, C.StartFailure>> {
 		const started = await runners.run({ factory: runner }, () =>
 			this.supervisor.startAgentTask(this.owner, intent, operation, schedule, cleanupQueued),
 		);
 		if (started.ok)
-			trackAdmittedAgentTask({ host: this, taskId: this.supervisor.taskReference(started.value).taskId });
+			trackAdmittedAgentTask({ host: holder, taskId: this.supervisor.taskReference(started.value).taskId });
 		return started.ok
 			? {
 					ok: true as const,
@@ -318,7 +347,10 @@ export class AgentTaskHost {
 		void this.supervisor.observeTaskWait(wait).then(remove, remove);
 	}
 
-	cancelTask(taskId: C.TaskId, cause: C.CancelCause) {
+	cancelTask(
+		taskId: C.TaskId,
+		cause: C.CancelCause,
+	): Promise<C.Result<C.CancelReceipt, C.CancelError> | { ok: false; error: C.WaitError }> {
 		const task = this.resolveTask(taskId);
 		return task.ok ? this.supervisor.cancelTask(task.value, cause) : Promise.resolve(task);
 	}
@@ -350,37 +382,80 @@ export class AgentTaskHost {
 	}
 
 	/**
-	 * This owner as a holder whose authority can end first sees it: every use runs `check` first and throws what it throws.
-	 * That covers its methods and its `ownerBinding`: the owner capability there, and its supervisor, whose every call
-	 * checks first, so a task capability it handed out is no use once the check fails either. An extension generation holds
-	 * its session's owner this way, so the owner outlives a reload while what the retired generation kept of it stops
-	 * working.
+	 * `host` as an extension generation holds it, so the owner outlives a reload while what the retired generation kept of
+	 * it stops working. Every use runs `check` first: a call that returns a promise rejects with what it throws, any other
+	 * use throws it. That covers the view's `ownerBinding`: its owner capability and its view of the supervisor check
+	 * before every use too, so a task capability handed out is no use once the check fails. No reference to the host, its
+	 * owner or its supervisor is reachable from the view. `retire` ends the observations of the owner opened through it.
 	 */
-	boundTo(check: () => void): AgentTaskHost {
-		const bound: AgentTaskHost = Object.create(this);
-		const supervisor = this.supervisor;
+	static generationView(host: AgentTaskHost, check: () => void): GenerationTaskHostView {
+		const supervisor = checkedSupervisor(host.supervisor, check);
+		const owner = host.supervisor.deriveOwnerLease(host.owner, check);
 		const checked =
 			<A extends unknown[], R>(operation: (...args: A) => R) =>
 			(...args: A): R => {
 				check();
 				return operation(...args);
 			};
-		Object.defineProperties(bound, {
-			owner: { value: supervisor.deriveOwnerLease(this.owner, check) },
-			supervisor: { value: checkedSupervisor(supervisor, check) },
-			// What changes the owner's own state changes it on the owner, not on this view of it.
-			updateBinding: {
-				value: checked((binding: Omit<AgentTaskHostBinding, "scope">) => this.updateBinding(binding)),
+		const checkedAsync =
+			<A extends unknown[], R>(operation: (...args: A) => Promise<R>) =>
+			async (...args: A): Promise<R> => {
+				check();
+				return operation(...args);
+			};
+		const view: { [K in keyof AgentTaskHost]: AgentTaskHost[K] } = {
+			updateBinding: checked((binding) => host.updateBinding(binding)),
+			get ownerBinding() {
+				check();
+				return {
+					supervisor,
+					owner,
+					waitForTask: view.waitForTask,
+					onCommandBackground: (taskId: C.TaskId) => view.noteCommandInBackground(taskId),
+				};
 			},
-			pauseTasks: { value: checked(() => this.pauseTasks()) },
-			resumeTasks: { value: checked(() => this.resumeTasks()) },
-			yieldTaskWaits: { value: checked((reason: C.YieldReason) => this.yieldTaskWaits(reason)) },
-			clearSessionHeartbeatState: {
-				value: checked((sessionId: string) => this.clearSessionHeartbeatState(sessionId)),
+			// Its tasks are admitted as the view's, so that a callback scope collecting them stops them through it.
+			startAgentTask: checkedAsync((...args) => host.startAgentTaskAs(view as unknown as AgentTaskHost, ...args)),
+			resolveTask: checked((taskId) => host.resolveTask(taskId)),
+			retainTaskRecord: checked((taskId) => host.retainTaskRecord(taskId)),
+			noteCommandInBackground: checkedAsync((taskId) => host.noteCommandInBackground(taskId)),
+			noteSettlementReturned: checked((taskId, admitted) => host.noteSettlementReturned(taskId, admitted)),
+			settlementReturned: checked((completionId) => host.settlementReturned(completionId)),
+			forgetSettlementReturned: checked((completionId) => host.forgetSettlementReturned(completionId)),
+			releaseTaskRecord: checked((taskId) => host.releaseTaskRecord(taskId)),
+			observeAgentLaunch: checkedAsync((taskId, policy, onRegistered) =>
+				host.observeAgentLaunch(taskId, policy, onRegistered),
+			),
+			waitForTask: checkedAsync((taskId, budgetMs, onRegistered, signal) =>
+				host.waitForTask(taskId, budgetMs, onRegistered, signal),
+			),
+			get commandWaitBudgetMs() {
+				check();
+				return host.commandWaitBudgetMs;
 			},
-			close: { value: checked((cause: C.OwnerCloseCause) => this.close(cause)) },
-		});
-		return bound;
+			get boundedAgentWaitBudgetMs() {
+				check();
+				return host.boundedAgentWaitBudgetMs;
+			},
+			get hasActiveTaskWaits() {
+				check();
+				return host.hasActiveTaskWaits;
+			},
+			yieldTaskWaits: checked((reason) => host.yieldTaskWaits(reason)),
+			cancelTask: checkedAsync((taskId, cause) => host.cancelTask(taskId, cause)),
+			// Through the view's owner capability, so the watch ends when the view retires.
+			watchOwnerTasks: checked((cursor) => host.supervisor.watchOwnerTasks(owner, cursor)),
+			taskRecords: checked((ids) => host.taskRecords(ids)),
+			reportSettledTasks: checked(() => host.reportSettledTasks()),
+			close: checkedAsync((cause) => host.close(cause)),
+			retireUnstartedCommands: checkedAsync(() => host.retireUnstartedCommands()),
+			noteReloadStop: checked((taskId) => host.noteReloadStop(taskId)),
+			clearSessionHeartbeatState: checked((sessionId) => host.clearSessionHeartbeatState(sessionId)),
+			closeError: checked((phase, failure) => host.closeError(phase, failure)),
+			pauseTasks: checkedAsync(() => host.pauseTasks()),
+			resumeTasks: checked(() => host.resumeTasks()),
+		};
+		return { host: view as unknown as AgentTaskHost, retire: () => host.supervisor.endObservations(owner) };
 	}
 
 	/** Marks `taskId` as stopped by a reload of the owning session, so its notice says so if it ends cancelled. */
