@@ -1095,8 +1095,10 @@ const WAKE_DRAIN_SPACING_MS = 50;
 /** How often an owner's own reconciliation looks at every record, besides the records each drain's events name. */
 const FULL_RECONCILE_INTERVAL_MS = 1_000;
 /**
- * The most events a subscription queues for a reader of its events; past it, the reader's iterator ends at a reset. A
- * drain spaced by {@link WAKE_DRAIN_SPACING_MS} takes the events of 50 ms at once, more than a drain per wake did.
+ * The most events a subscription keeps for a reader that has not read them by the next drain; past it, the reader's
+ * iterator ends at a reset. One drain's events always reach a reader that keeps reading, however many there are: a
+ * drain spaced by {@link WAKE_DRAIN_SPACING_MS} can take hundreds at once, as when an owner evicts many finished tasks
+ * together (#7111). They are as many as the journal held, so the queue stays bounded.
  */
 const MAX_PENDING_EVENTS = 256;
 /**
@@ -1248,7 +1250,7 @@ export class TaskSubscription {
 			markDrainUnapplied(this.#native, this.#lease);
 			throw error;
 		}
-		const overflow = this.#queue.length + events.length > MAX_PENDING_EVENTS;
+		const overflow = this.#queue.length > MAX_PENDING_EVENTS;
 		const reset = drained.value.reset || overflow;
 		if (reset) {
 			this.#queue = [];

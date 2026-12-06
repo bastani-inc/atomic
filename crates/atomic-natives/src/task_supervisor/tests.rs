@@ -138,7 +138,7 @@ fn snapshot_journal_gap_and_decimal_u64() {
 	);
 	assert!(events.events[0].cursor.sequence.parse_u64().unwrap() > 9_007_199_254_740_991);
 	let old = snapshot.cursor;
-	for _ in 0..600 {
+	for _ in 0..3_000 {
 		let w = a.wait(&t, None, false).unwrap();
 		a.yield_wait(&w, YieldReason::Explicit).unwrap();
 	}
@@ -510,7 +510,7 @@ fn oversized_final_event_recovers_through_polled_drain_snapshot() {
 		report_id: "oversized-final".into(),
 		result: TaskResult::Failed {
 			code: "fake".into(),
-			message: "raw final ".repeat(10_000).into(),
+			message: "raw final ".repeat(JOURNAL_BYTES / 8).into(),
 			output: None,
 			exit_code: None,
 		},
@@ -537,6 +537,40 @@ fn oversized_final_event_recovers_through_polled_drain_snapshot() {
 
 // RFC #2884: output activity is raw data; journal eviction must not alter exact report replay.
 #[test]
+fn a_watcher_late_by_a_burst_of_events_drains_them_all_without_a_reset() {
+	// Watchers drain at most every 50 ms (#7111): a swarm's activity, or an owner evicting many finished tasks at once,
+	// can write hundreds of events before the next drain. They stay in the journal for it.
+	let (a, _, o, _, r) = setup();
+	let (sub, _) = a.watch(&o, None).unwrap();
+	let burst = 1_000;
+	for index in 0..burst {
+		a.activity(
+			&r,
+			ActivityReport {
+				report_id: format!("burst-{index}").into(),
+				change: ActivityChange::Action {
+					tool: "bash".into(),
+					text: format!("step {index} of a subagent's streamed work").into(),
+				},
+			},
+		)
+		.unwrap();
+	}
+	assert!(
+		a.state.lock().unwrap().journal_bytes > 64 * 1024,
+		"the burst is more than the old journal held"
+	);
+	let drained = a.drain(&sub).unwrap();
+	assert!(!drained.reset);
+	let activities = drained
+		.events
+		.iter()
+		.filter(|event| matches!(event.payload, TaskEvent::TaskActivity { .. }))
+		.count();
+	assert_eq!(activities, burst);
+}
+
+#[test]
 fn raw_output_activity_and_replay_survive_bounded_journal_eviction() {
 	let (a, _, o, _, r) = setup();
 	let (sub, _) = a.watch(&o, None).unwrap();
@@ -550,6 +584,7 @@ fn raw_output_activity_and_replay_survive_bounded_journal_eviction() {
 	let first = a.activity(&r, report.clone()).unwrap();
 	let event = a.drain(&sub).unwrap().events.pop().unwrap();
 	assert!(matches!(event.payload, TaskEvent::TaskActivity { activity, .. } if activity == report));
+	// About 8 KiB of debug text each: more than the journal holds.
 	for index in 0..200 {
 		a.activity(
 			&r,
@@ -557,12 +592,12 @@ fn raw_output_activity_and_replay_survive_bounded_journal_eviction() {
 				report_id: index.to_string().into(),
 				change: ActivityChange::Output {
 					offset: index.to_string().into(),
-					bytes_base64: "AAAA".repeat(1024).into(),
+					bytes_base64: "AAAA".repeat(2048).into(),
 				},
 			},
 		)
 		.unwrap();
-		assert!(a.state.lock().unwrap().journal_bytes <= 64 * 1024);
+		assert!(a.state.lock().unwrap().journal_bytes <= JOURNAL_BYTES);
 	}
 	assert!(a.drain(&sub).unwrap().reset);
 	let replay = a.activity(&r, report.clone()).unwrap();
@@ -749,7 +784,7 @@ fn report_identity_window_evicts_in_actor_order_without_retaining_payloads() {
 	assert_eq!(a.activity(&r, report(2)).unwrap_err().code, "TaskTerminal");
 	let state = a.state.lock().unwrap();
 	assert!(state.owners[0].tasks.iter().all(|task| task.activities.len() <= 256));
-	assert!(state.journal_bytes <= 64 * 1024);
+	assert!(state.journal_bytes <= JOURNAL_BYTES);
 	drop(state);
 	a.begin_close(&o).unwrap();
 	assert_eq!(a.activity(&other_runner, report(0)).unwrap_err().code, "OwnerClosing");
@@ -764,7 +799,7 @@ fn report_identity_window_evicts_in_actor_order_without_retaining_payloads() {
 #[test]
 fn report_identity_storage_does_not_keep_activity_payloads() {
 	let (a, _, _, _, r) = setup();
-	let payload = "unique-retention-payload".repeat(4096);
+	let payload = "unique-retention-payload".repeat(JOURNAL_BYTES / 16);
 	a.activity(
 		&r,
 		ActivityReport {
