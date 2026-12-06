@@ -125,6 +125,33 @@ if [[ "$SKIP_WINDOWS" == "true" && "$PLATFORM" == windows-* ]]; then
     exit 1
 fi
 
+if [[ -n "$PLATFORM" ]]; then
+    PLATFORMS=("$PLATFORM")
+else
+    PLATFORMS=(darwin-arm64 darwin-x64 linux-x64 linux-arm64 linux-x64-musl linux-arm64-musl windows-x64 windows-arm64)
+    if [[ "$SKIP_WINDOWS" == "true" ]]; then
+        non_windows_platforms=()
+        for candidate_platform in "${PLATFORMS[@]}"; do
+            [[ "$candidate_platform" == windows-* ]] || non_windows_platforms+=("$candidate_platform")
+        done
+        PLATFORMS=("${non_windows_platforms[@]}")
+    fi
+fi
+
+atomic_native_filename() {
+    case "$1" in
+        darwin-arm64) echo "atomic_natives.darwin-arm64.node" ;;
+        darwin-x64) echo "atomic_natives.darwin-x64.node" ;;
+        linux-x64) echo "atomic_natives.linux-x64-gnu.node" ;;
+        linux-arm64) echo "atomic_natives.linux-arm64-gnu.node" ;;
+        linux-x64-musl) echo "atomic_natives.linux-x64-musl.node" ;;
+        linux-arm64-musl) echo "atomic_natives.linux-arm64-musl.node" ;;
+        windows-x64) echo "atomic_natives.win32-x64-msvc.node" ;;
+        windows-arm64) echo "atomic_natives.win32-arm64-msvc.node" ;;
+        *) echo "Unknown platform: $1" >&2; return 1 ;;
+    esac
+}
+
 build_forked_packages() {
     echo "==> Building @bastani/atomic-schema and @bastani/atomic-telemetry..."
     npm --workspace=@bastani/atomic-schema --workspace=@bastani/atomic-telemetry run build
@@ -205,6 +232,15 @@ else
     npm --workspace=@bastani/atomic-natives run build
 fi
 
+# Before anything is bundled or an earlier run's archives removed: each binding to pack must have a build record showing
+# it was built from these sources with the repository's own Rust flags, never a builder's personal cargo configuration.
+echo "==> Checking the build records of the native bindings to pack..."
+native_bindings=()
+for native_platform in "${PLATFORMS[@]}"; do
+    native_bindings+=("packages/natives/native/$(atomic_native_filename "$native_platform")")
+done
+bun run packages/natives/scripts/binding-record.ts "${native_bindings[@]}"
+
 if [[ "$SKIP_PACKAGE_BUILD" == "false" ]]; then
     echo "==> Building @bastani/atomic package..."
     cd packages/coding-agent
@@ -229,18 +265,6 @@ echo "==> Building binaries..."
 rm -rf binaries
 mkdir -p binaries
 
-if [[ -n "$PLATFORM" ]]; then
-    PLATFORMS=("$PLATFORM")
-else
-    PLATFORMS=(darwin-arm64 darwin-x64 linux-x64 linux-arm64 linux-x64-musl linux-arm64-musl windows-x64 windows-arm64)
-    if [[ "$SKIP_WINDOWS" == "true" ]]; then
-        non_windows_platforms=()
-        for candidate_platform in "${PLATFORMS[@]}"; do
-            [[ "$candidate_platform" == windows-* ]] || non_windows_platforms+=("$candidate_platform")
-        done
-        PLATFORMS=("${non_windows_platforms[@]}")
-    fi
-fi
 
 shared_app_dir="binaries/.app"
 rm -rf "$shared_app_dir"
@@ -329,20 +353,6 @@ cleanup_clipboard_stage
 CLIPBOARD_STAGE_DIR=""
 
 echo "==> Copying shared assets..."
-atomic_native_filename() {
-    case "$1" in
-        darwin-arm64) echo "atomic_natives.darwin-arm64.node" ;;
-        darwin-x64) echo "atomic_natives.darwin-x64.node" ;;
-        linux-x64) echo "atomic_natives.linux-x64-gnu.node" ;;
-        linux-arm64) echo "atomic_natives.linux-arm64-gnu.node" ;;
-        linux-x64-musl) echo "atomic_natives.linux-x64-musl.node" ;;
-        linux-arm64-musl) echo "atomic_natives.linux-arm64-musl.node" ;;
-        windows-x64) echo "atomic_natives.win32-x64-msvc.node" ;;
-        windows-arm64) echo "atomic_natives.win32-arm64-msvc.node" ;;
-        *) echo "Unknown platform: $1" >&2; return 1 ;;
-    esac
-}
-
 win32_console_mode_arch() {
     case "$1" in
         windows-x64) echo "x64" ;;
@@ -536,6 +546,10 @@ for platform in "${PLATFORMS[@]}"; do
         exit 1
     fi
     find "$atomic_native_dir" -type f -name 'atomic_natives.*.node' ! -name "$atomic_native" -delete
+    # Pack the binding only when its build record shows it was built from these sources with the repository's own Rust
+    # flags, never with a builder's personal cargo configuration (such as target-cpu=native); the records stay out.
+    bun run ../../packages/natives/scripts/binding-record.ts "$atomic_native_dir/$atomic_native"
+    find "$atomic_native_dir" -type f -name 'atomic_natives.*.node.build.json' -delete
 
     cp -r docs "binaries/$platform/"
     cp -r examples "binaries/$platform/"

@@ -482,7 +482,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: atomic-natives-${{ matrix.slug }}
-          path: packages/natives/native/*.node
+          path: |
+            packages/natives/native/*.node
+            packages/natives/native/*.node.build.json
           if-no-files-found: error
           retention-days: 14
       # The SQLite library the macOS standalone binaries load instead of the system's: the release Node's node:sqlite
