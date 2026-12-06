@@ -919,9 +919,16 @@ function positionsOf(tasks: readonly C.TaskRecord[]): Map<string, number> {
 	return positions;
 }
 
-/** The records of a projection that a drain's events name, or every record when the events change the whole owner. */
-function recordsTouched(projection: C.OwnerSnapshot, events: readonly C.NativeEvent[]): readonly C.TaskRecord[] {
-	const ids = new Set<string>();
+/**
+ * The records of a projection that a drain's events name, and those of `pending`, or every record when the events
+ * change the whole owner.
+ */
+function recordsTouched(
+	projection: C.OwnerSnapshot,
+	events: readonly C.NativeEvent[],
+	pending: ReadonlySet<string>,
+): readonly C.TaskRecord[] {
+	const ids = new Set<string>(pending);
 	for (const { payload } of events) {
 		if (payload.kind === "owner-closing" || payload.kind === "owner-closed") return projection.tasks;
 		ids.add(payload.kind === "task-admitted" ? payload.task.ref.taskId : payload.ref.taskId);
@@ -930,7 +937,8 @@ function recordsTouched(projection: C.OwnerSnapshot, events: readonly C.NativeEv
 	const records: C.TaskRecord[] = [];
 	for (const id of ids) {
 		const at = positions.get(id);
-		if (at !== undefined) records.push(projection.tasks[at]!);
+		const record = at === undefined ? undefined : projection.tasks[at];
+		if (record?.ref.taskId === id) records.push(record);
 	}
 	return records;
 }
@@ -964,8 +972,12 @@ function applyEvents(
 			state = "closed";
 			continue;
 		}
-		// The list starts as a copy of the current one, so the current list's positions hold for it.
-		positions ??= positionsOf(current.tasks);
+		// The list starts as a copy of the current one, so the current list's positions hold for it. They are taken
+		// from that list, which builds its own again if it is ever used, as a drain that fails midway leaves it.
+		if (positions === undefined) {
+			positions = positionsOf(current.tasks);
+			listPositions.delete(current.tasks);
+		}
 		if (change.kind === "task-admitted") {
 			list.push(change.task);
 			positions.set(change.task.ref.taskId, list.length - 1);
@@ -1040,11 +1052,8 @@ function applyEvents(
 	}
 	if (tasks === undefined) return current;
 	const next = evicted ? tasks.filter((task): task is C.TaskRecord => task !== undefined) : (tasks as C.TaskRecord[]);
-	if (positions !== undefined) {
-		// The map now describes the new list; the old list builds its own if it is ever used again.
-		listPositions.delete(current.tasks);
-		if (!evicted) listPositions.set(next, positions);
-	}
+	// The map now describes the new list.
+	if (positions !== undefined && !evicted) listPositions.set(next, positions);
 	return { ...current, state, cursor: last, tasks: next };
 }
 /**
@@ -1392,12 +1401,15 @@ export class TaskSupervisor {
 				// A drain looks at the records its events name, and at every record when the drain reset the snapshot, the
 				// owner is closing, or a second has passed since the last full look (#7111).
 				let fullAt = Number.NEGATIVE_INFINITY;
+				// Settled tasks whose notice a drain could not give yet, looked at again by every later drain.
+				const unnoticed = new Set<string>();
 				watched.value.onReconcile = (projection, events, reset = true) => {
 					if (projection.state === "closed") this.#ownerIds.delete(projection.ownerId);
 					const now = performance.now();
 					const full = reset || projection.state !== "open" || now - fullAt >= FULL_RECONCILE_INTERVAL_MS;
 					if (full) fullAt = now;
-					const records = full ? projection.tasks : recordsTouched(projection, events);
+					const records = full ? projection.tasks : recordsTouched(projection, events, unnoticed);
+					if (full) unnoticed.clear();
 					for (const record of records) {
 						const cause =
 							record.execution.kind === "cancelling"
@@ -1438,12 +1450,15 @@ export class TaskSupervisor {
 						}
 					}
 					for (const record of records) {
-						if (
-							record.execution.kind !== "settled" ||
-							ownerState.settledTasks.has(record.ref.taskId) ||
-							!state.binding.onTaskSettled
-						)
+						const taskId = record.ref.taskId;
+						if (record.execution.kind !== "settled" || ownerState.settledTasks.has(taskId)) {
+							unnoticed.delete(taskId);
 							continue;
+						}
+						if (!state.binding.onTaskSettled) {
+							unnoticed.add(taskId);
+							continue;
+						}
 						try {
 							// Cancellation settles at cleanup (or while queued), without a runner outcome.
 							// Recover its authentic receipt even when the bounded journal has reset.
@@ -1460,10 +1475,13 @@ export class TaskSupervisor {
 								!ownerState.closing.signal.aborted
 							) {
 								launch.settled = { ref: record.ref, receipt: settled.value };
+								unnoticed.delete(taskId);
 								continue;
 							}
 							this.#notifyTaskSettled(ownerState, record.ref, settled.value, record.launchOperationId);
+							unnoticed.delete(taskId);
 						} catch (error) {
+							unnoticed.add(taskId);
 							failure ??= new Error(rejectionMessage(error));
 						}
 					}

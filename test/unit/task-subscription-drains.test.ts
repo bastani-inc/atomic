@@ -170,3 +170,47 @@ test("a subscription drains a steady stream of events in batches, not once per w
 		finish.resolve();
 	}
 }, 60_000);
+
+test("a settlement the host could not be told about yet is told at the owner's next drain, not a second later", async () => {
+	const scope: C.OwnerScope = { kind: "session", sessionId: randomUUID() };
+	const supervisor = new TaskSupervisor();
+	const settled: string[] = [];
+	const running: FakeRunnerContext[] = [];
+	const finishes: Array<() => void> = [];
+	const binding: Parameters<TaskSupervisor["bindHostSession"]>[0] = {
+		scope,
+		authorizeLaunch() {},
+		createRunner(context) {
+			running.push(context);
+			const result = Promise.withResolvers<C.TaskResult>();
+			finishes.push(() => result.resolve({ kind: "failed", code: "Done", message: "done" }));
+			return { result: result.promise, cleanup: result.promise.then((): C.Cleanup => ({ kind: "reaped" })) };
+		},
+	};
+	const host = supervisor.bindHostSession(binding);
+	const owner = value(supervisor.openTaskOwner(host, scope));
+	const start = async (task: string) =>
+		value(
+			await supervisor.startAgentTask(
+				owner,
+				{ kind: "agent", agent: "worker", task },
+				randomUUID() as C.OperationId,
+			),
+		);
+	const first = await start("first");
+	await start("second");
+	await until(() => running.length === 2);
+	// The first task settles while the host has no settlement callback yet.
+	finishes[0]!();
+	await until(() => value(supervisor.lookupTask(owner, supervisor.taskReference(first).taskId)) !== undefined);
+	await until(() => {
+		supervisor.reportSettledTasks(owner);
+		return supervisor.taskRecords(owner).some((task) => task.execution.kind === "settled");
+	});
+	binding.onTaskSettled = (ref) => settled.push(ref.taskId);
+	// An event of the other task drains the owner well within a second of the last full look.
+	value(running[1]!.reportActivity({ reportId: "other", change: { kind: "action", tool: "bash", text: "other" } }));
+	supervisor.reportSettledTasks(owner);
+	assert.deepEqual(settled, [supervisor.taskReference(first).taskId]);
+	finishes[1]!();
+});
