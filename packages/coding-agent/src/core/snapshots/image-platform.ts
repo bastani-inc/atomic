@@ -417,6 +417,39 @@ export function sameBackingFile(recorded: BackingFileStatStamp, live: BackingFil
 	);
 }
 
+/** Waits before each retry of a rename Windows refused while another program still had the file open. */
+const WINDOWS_HELD_FILE_RETRY_DELAYS_MS = [100, 200, 500, 1_000, 2_000, 3_000] as const;
+
+/**
+ * Renames a file Atomic just wrote. On Windows another program, usually an antivirus scan or the search indexer, can
+ * hold a new file open for a few seconds, and the rename fails with EPERM, EBUSY or EACCES until it lets go: it is
+ * tried again for about 7 seconds, then refused with a message that names the file and the fix.
+ */
+export async function renameNewFile(from: string, to: string, signal?: AbortSignal): Promise<void> {
+	for (let attempt = 0; ; attempt += 1) {
+		try {
+			await rename(from, to);
+			return;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException)?.code;
+			const held = process.platform === "win32" && (code === "EPERM" || code === "EBUSY" || code === "EACCES");
+			if (!held) throw error;
+			if (attempt >= WINDOWS_HELD_FILE_RETRY_DELAYS_MS.length) {
+				throw new SnapshotError({
+					code: "io",
+					message:
+						`Windows didn't let Atomic move the new file "${from}" to "${to}" (${code}): another program, usually an ` +
+						`antivirus scan, kept it open for more than 7 seconds. Run the command again. If it keeps happening, ` +
+						`exclude "${dirname(to)}" from real-time scanning.`,
+					retryable: true,
+					cause: error,
+				});
+			}
+			await sleepFor(WINDOWS_HELD_FILE_RETRY_DELAYS_MS[attempt]!, signal ? { signal } : undefined);
+		}
+	}
+}
+
 /**
  * Clones `srcPath` to `destPath` atomically, preferring zero-copy CoW reflink (`COPYFILE_FICLONE`)
  * when supported by the host filesystem so XFS `reflink=1` / btrfs share 100% of extents.
@@ -464,7 +497,7 @@ export async function cloneImageReflinkOrCopy(
 		if (process.platform !== "win32") {
 			await chmod(tmpPath, options.mode ?? 0o600);
 		}
-		await rename(tmpPath, destPath);
+		await renameNewFile(tmpPath, destPath, options.signal);
 		return { usedReflink };
 	} catch (error) {
 		await unlink(tmpPath).catch(() => {});

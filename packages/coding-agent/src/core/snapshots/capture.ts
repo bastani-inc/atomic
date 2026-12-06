@@ -11,7 +11,7 @@
 
 import { randomBytes, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { access, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, unlink } from "node:fs/promises";
+import { access, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -69,6 +69,7 @@ import {
 	readBackingFileStamp,
 	readFdStatStamp,
 	remountAfterFailedRelease,
+	renameNewFile,
 	resolveMountController,
 	supportsTurnEndSnapshots,
 	withQuiescedImage,
@@ -1259,7 +1260,7 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 			const builtInController =
 				(options.mountController ?? options.snapshots?.mountController) === undefined && !config.mountHelper;
 			if (builtInController) await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format, chain });
-			await rename(stagedImagePath, imagePath);
+			await renameNewFile(stagedImagePath, imagePath, options.signal);
 		} catch (error) {
 			await unlink(stagedImagePath).catch(() => {});
 			throw error;
