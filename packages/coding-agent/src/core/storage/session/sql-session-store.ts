@@ -6,7 +6,7 @@ import {
 	sweepLegacySnapshotsBackgroundInSql,
 } from "../../snapshots/legacy-cleanup.js";
 import { createLegacySqlSweepAdapter } from "../../snapshots/legacy-sql-adapter.js";
-import { cancelStoreBackgroundLegacySweep } from "../../snapshots/legacy-sweep-scheduler.js";
+import { cancelStoreBackgroundLegacySweep } from "../../snapshots/legacy-sweep-stores.js";
 import { ensureTableFillfactor, transactionFinisher } from "../added-exports.js";
 import {
 	MAX_SEQUENCE_REQUEST_STATEMENTS,

@@ -889,7 +889,7 @@ export interface SessionSnapshotPointer {
 	readonly baseRawSha256: string;
 	readonly savedAt: string;
 }
-export const LEGACY_SNAPSHOT_TOMBSTONE_TYPE = "atomic.snapshot.removed";
+export { LEGACY_SNAPSHOT_TOMBSTONE_TYPE } from "./legacy-cleanup.js";
 export const DEFAULT_WORKTREE_IMAGE_BYTES = 20 * 1024 * 1024 * 1024;
 export const DEFAULT_MAX_DIFF_BYTES = 4 * 1024 * 1024 * 1024;
 export const MAX_WIRE_OMISSIONS = 32;

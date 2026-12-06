@@ -1,8 +1,9 @@
-import { type LongTimeout, setLongTimeout } from "@bastani/atomic-timers";
+import { setLongTimeout } from "@bastani/atomic-timers";
 import type { AgentSessionInternalSurface } from "../agent-session-methods.ts";
 import { reportDebugAsync } from "../debug.ts";
 import type { SessionStore } from "../storage/session/types.js";
 import { LEGACY_SWEEP_QUIET_WINDOW_MS } from "./legacy-cleanup.js";
+import { existingStoreSweepState, storeSweepState } from "./legacy-sweep-stores.js";
 
 const DEFAULT_BACKGROUND_SWEEP_DELAY_MS = 5_000;
 const DEFAULT_BACKGROUND_SWEEP_MIN_INTERVAL_MS = 15 * 60 * 1000;
@@ -13,24 +14,6 @@ let backgroundSweepMinIntervalMs = DEFAULT_BACKGROUND_SWEEP_MIN_INTERVAL_MS;
 const triggeredSessions = new WeakSet<object>();
 const inFlightSessionSweeps = new WeakMap<object, Promise<void>>();
 
-interface StoreSweepState {
-	lastRunAt: number;
-	timer?: LongTimeout;
-	inFlight?: Promise<void>;
-	closed: boolean;
-}
-
-const storeStates = new WeakMap<SessionStore, StoreSweepState>();
-
-function stateOfStore(store: SessionStore): StoreSweepState {
-	let state = storeStates.get(store);
-	if (!state) {
-		state = { lastRunAt: 0, closed: false };
-		storeStates.set(store, state);
-	}
-	return state;
-}
-
 export function setLegacyBackgroundSweepTimingForTesting(options: {
 	readonly delayMs?: number;
 	readonly minIntervalMs?: number;
@@ -39,19 +22,9 @@ export function setLegacyBackgroundSweepTimingForTesting(options: {
 	backgroundSweepMinIntervalMs = options.minIntervalMs ?? DEFAULT_BACKGROUND_SWEEP_MIN_INTERVAL_MS;
 }
 
-export function cancelStoreBackgroundLegacySweep(store: SessionStore): void {
-	const state = storeStates.get(store);
-	if (!state) return;
-	state.closed = true;
-	if (state.timer !== undefined) {
-		state.timer.clear();
-		state.timer = undefined;
-	}
-}
-
 export async function cancelPendingLegacySweep(session: AgentSessionInternalSurface): Promise<void> {
 	const store = session.sessionManager.getSessionStore();
-	const state = storeStates.get(store);
+	const state = existingStoreSweepState(store);
 	if (state?.timer !== undefined) {
 		state.timer.clear();
 		state.timer = undefined;
@@ -67,7 +40,7 @@ export async function cancelPendingLegacySweep(session: AgentSessionInternalSurf
 
 function scheduleStoreBackgroundSweep(store: SessionStore, delayMs = backgroundSweepDelayMs): void {
 	if (typeof store.sweepLegacyBackground !== "function") return;
-	const state = stateOfStore(store);
+	const state = storeSweepState(store);
 	if (state.closed || state.timer !== undefined || state.inFlight !== undefined) return;
 	const now = Date.now();
 	const sinceLastRun = now - state.lastRunAt;

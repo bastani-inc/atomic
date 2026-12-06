@@ -17,10 +17,10 @@ import { afterEach, describe, test } from "vitest";
 import type { SessionEntry } from "../../packages/coding-agent/src/core/session-manager-types.js";
 import {
 	LEGACY_SWEEP_QUIET_WINDOW_MS,
-	sweepLegacySessionInJsonl,
 	sweepLegacySessionInSql,
 	sweepLegacySnapshotsBackgroundInSql,
 } from "../../packages/coding-agent/src/core/snapshots/legacy-cleanup.js";
+import { sweepLegacySessionInJsonl } from "../../packages/coding-agent/src/core/snapshots/legacy-cleanup-jsonl.js";
 import {
 	createLegacySqlSweepAdapter,
 	LEGACY_SWEEP_STATE_SOURCES,

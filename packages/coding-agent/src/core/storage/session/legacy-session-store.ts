@@ -2,7 +2,7 @@ import { access, stat } from "node:fs/promises";
 import { isProxy } from "node:util/types";
 import { createSessionCwdMatcherAsync } from "../../../utils/canonical-path.ts";
 import type { SessionEntry } from "../../session-manager-types.ts";
-import { cancelStoreBackgroundLegacySweep } from "../../snapshots/legacy-sweep-scheduler.js";
+import { cancelStoreBackgroundLegacySweep } from "../../snapshots/legacy-sweep-stores.js";
 import type { SqliteDatabase } from "../database.js";
 import { openNodeSqliteDatabase } from "../node-sqlite.js";
 import { SessionConflictError, SessionExistsError, SessionNotFoundError } from "./errors.js";

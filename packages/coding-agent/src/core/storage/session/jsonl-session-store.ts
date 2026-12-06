@@ -23,11 +23,13 @@ import {
 	LEGACY_SWEEP_QUIET_WINDOW_MS,
 	type LegacyBackgroundSweepOptions,
 	type LegacySqlSweepResult,
+} from "../../snapshots/legacy-cleanup.js";
+import {
 	readLegacyJsonlSweepMarker,
 	sweepLegacySessionInJsonl,
 	writeLegacyJsonlSweepMarker,
-} from "../../snapshots/legacy-cleanup.js";
-import { cancelStoreBackgroundLegacySweep } from "../../snapshots/legacy-sweep-scheduler.js";
+} from "../../snapshots/legacy-cleanup-jsonl.js";
+import { cancelStoreBackgroundLegacySweep } from "../../snapshots/legacy-sweep-stores.js";
 import { learnCreationTime } from "../creation-time.js";
 import { syncDirectory, syncFile, syncPath } from "../file-sync.js";
 import { branchStatePages } from "./branch-state-pages.js";

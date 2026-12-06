@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import type { SqliteDatabase, SqliteExecutor, SqliteRow } from "../storage/database.js";
 import { dialectOf, type StorageDialect } from "../storage/dialect.js";
 import { renderStorageIdentifiers, validateStoragePrefix } from "../storage/prefix.js";
@@ -342,7 +341,7 @@ export function createLegacySqlSweepAdapter(
 					id,
 				);
 				if (!row) continue;
-				const nextRevision = randomUUID();
+				const nextRevision = crypto.randomUUID();
 				if (hasSummaryState && hasRevision) {
 					const cleaned =
 						typeof row.summary_state === "string" ? stripCachedResumeFromSummaryState(row.summary_state) : "{}";

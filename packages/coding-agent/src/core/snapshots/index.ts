@@ -86,16 +86,15 @@ export {
 	isLegacySnapshotEntry,
 	LEGACY_BLOB_GRACE_SECONDS,
 	LEGACY_SWEEP_QUIET_WINDOW_MS,
-	type LegacyJsonlSweepResult,
 	type LegacySqlSweepResult,
 	type LegacySweepSqlAdapter,
 	type LegacySweepSqlTx,
 	type LegacyTombstoneEntry,
-	sweepLegacySessionInJsonl,
 	sweepLegacySessionInSql,
 	sweepLegacySnapshotsBackgroundInSql,
 	tombstoneLegacyEntry,
 } from "./legacy-cleanup.js";
+export { type LegacyJsonlSweepResult, sweepLegacySessionInJsonl } from "./legacy-cleanup-jsonl.js";
 export { createLegacySqlSweepAdapter } from "./legacy-sql-adapter.js";
 export {
 	CHAIN_MARKER_FILENAME,
