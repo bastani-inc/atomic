@@ -738,7 +738,7 @@ async function listLinuxMountHolders(mountPoint: string, limit = 6): Promise<str
 		// A process that ended since `fuser` listed it holds nothing any more.
 		const name = await readFile(`/proc/${pid}/comm`, "utf8").catch(() => undefined);
 		if (name === undefined) continue;
-		named.push(`${name.trim() || "unknown"} (pid ${pid})`);
+		named.push(`${holderName(name)} (pid ${pid})`);
 		if (named.length >= limit) return named;
 	}
 	if (named.length > 0) return named;
@@ -748,18 +748,30 @@ async function listLinuxMountHolders(mountPoint: string, limit = 6): Promise<str
 	return lsof?.exitCode === 0 ? lsofHolders(lsof.stdout, limit) : [];
 }
 
-/** `command (pid N)` for up to `limit` processes in `lsof -F pc` output. */
+/** `command (pid N)` for up to `limit` processes in `lsof -F pc` output; a process ID that isn't digits is skipped. */
 function lsofHolders(stdout: string, limit: number): string[] {
 	const summary: string[] = [];
 	let pid = "";
 	for (const line of stdout.split(/\r?\n/u)) {
-		if (line.startsWith("p")) pid = line.slice(1);
+		if (line.startsWith("p")) pid = /^\d+$/u.test(line.slice(1)) ? line.slice(1) : "";
 		else if (line.startsWith("c") && pid) {
-			summary.push(`${line.slice(1)} (pid ${pid})`);
+			summary.push(`${holderName(line.slice(1))} (pid ${pid})`);
 			if (summary.length >= limit) break;
 		}
 	}
 	return summary;
+}
+
+/**
+ * A program name as a busy message shows it: any program can choose its own name, so control characters and line
+ * breaks become `?` and it is cut at 64 characters.
+ */
+export function holderName(raw: string): string {
+	const name = raw
+		.trim()
+		.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, "?")
+		.slice(0, 64);
+	return name.length > 0 ? name : "unknown";
 }
 
 /**
@@ -1937,7 +1949,7 @@ function windowsHolders(stdout: string): string[] {
 	for (const line of stdout.split(/\r?\n/u)) {
 		if (!line.startsWith("HOLDER\t")) continue;
 		const [, pid = "", name = ""] = line.split("\t");
-		if (pid && !byPid.has(pid)) byPid.set(pid, `${name.trim() || "unknown"} (pid ${pid})`);
+		if (/^\d+$/u.test(pid) && !byPid.has(pid)) byPid.set(pid, `${holderName(name)} (pid ${pid})`);
 	}
 	return [...byPid.values()];
 }

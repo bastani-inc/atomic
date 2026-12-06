@@ -253,10 +253,39 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 			);
 
 			respond("fuser", { code: 1 });
-			respond("lsof", { stdout: "p101\nczsh\nf3\np202\ncvim\n" });
+			respond("lsof", { stdout: "p101\nczsh\nf3\npnot-a-pid\ncfake\np202\ncvim\x1b[2J\n" });
 			await assert.rejects(
 				controller.unmount(context),
-				snapshotErrorWith("busy", /Active processes holding the mount: zsh \(pid 101\), vim \(pid 202\)\./u, true),
+				snapshotErrorWith(
+					"busy",
+					/Active processes holding the mount: zsh \(pid 101\), vim\?\[2J \(pid 202\)\./u,
+					true,
+				),
+			);
+		} finally {
+			holder.kill("SIGKILL");
+		}
+	});
+
+	test("shows a program that names itself with control characters without them", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		// A program's name is the name of the file it was started from, which anyone can choose.
+		const named = join(dir, "x\u001b[2Jy");
+		writeFileSync(named, "#!/bin/sh\nwhile :; do sleep 1; done\n", { mode: 0o755 });
+		const holder = spawn(named, [], { stdio: "ignore" });
+		try {
+			await new Promise((resolveSpawn) => holder.once("spawn", resolveSpawn));
+			const context = { imagePath: "/proc", mountPoint: "/proc", format: "xfs-raw" as const };
+			respond("umount", { code: 32, stderr: "umount: target is busy" });
+			respond("fuser", { stdout: ` ${holder.pid}`, stderr: "/proc:c" });
+			await assert.rejects(
+				createDefaultMountController("linux").unmount(context),
+				snapshotErrorWith(
+					"busy",
+					`Cannot unmount "/proc" because it is busy. Active processes holding the mount: x?[2Jy (pid ${holder.pid}). Change directory outside the worktree (or pass --worktree <dir>), close running processes inside it, and retry.`,
+					true,
+				),
 			);
 		} finally {
 			holder.kill("SIGKILL");
