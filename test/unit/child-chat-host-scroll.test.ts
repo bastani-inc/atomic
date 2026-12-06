@@ -21,7 +21,9 @@ import {
 	HeldViewport,
 	type HostViewportFrame,
 	markRowKey,
+	moveHostViewport,
 	pinnedRowKey,
+	viewDocument,
 } from "../../packages/coding-agent/src/modes/interactive-engine/host-viewport.ts";
 import {
 	type InteractiveEngineCommand,
@@ -604,6 +606,19 @@ describe("the host's viewport over rows renamed throughout", () => {
 		const next = doc(true, 2);
 		held.frame(next.lines, next.keys, spec, 10);
 		assert.equal(held.paint(10).lines[0], "after 10", "the block above grew; the reader's rows stay");
+	});
+
+	test("a move to a mark with none on that side goes to the engine when it has rows there it did not send", () => {
+		const lines = Array.from({ length: 40 }, (_, row) => `row ${row}`);
+		const keys = lines.map((_, row) => `k${row}`);
+		const document = viewDocument([...lines, ""], [...keys, markRowKey("k30")], { head: 0, foot: 0 });
+		const at = { top: 20, end: false };
+		assert.equal(moveHostViewport(document, at, 10, "previousMark", { before: true }), undefined);
+		assert.deepEqual(moveHostViewport(document, at, 10, "previousMark"), at, "with nothing above, no move");
+		assert.deepEqual(moveHostViewport(document, at, 10, "nextMark", { before: true }), { top: 30, end: false });
+		const below = { top: 30, end: false };
+		assert.equal(moveHostViewport(document, below, 10, "nextMark", { after: true }), undefined);
+		assert.deepEqual(moveHostViewport(document, below, 10, "nextMark"), below);
 	});
 
 	test("keeps the reader's row when every key is renamed and no row's text changed", () => {

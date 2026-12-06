@@ -311,12 +311,12 @@ export function moveHostViewport(
 			return ends.after ? undefined : scrollBy(last - top);
 		case "previousMark":
 		case "nextMark": {
-			// The nearest mark above or below the top row; with none there, the move goes nowhere.
-			const target =
-				move === "previousMark"
-					? document.marks.findLast((row) => row < top)
-					: document.marks.find((row) => row > top);
-			return target === undefined ? { ...position, top } : scrollBy(target - top);
+			// The nearest mark above or below the top row. With none there, the move goes to the engine when it has rows
+			// on that side it did not send (an earlier message may be among them), and nowhere otherwise.
+			const up = move === "previousMark";
+			const target = up ? document.marks.findLast((row) => row < top) : document.marks.find((row) => row > top);
+			if (target !== undefined) return scrollBy(target - top);
+			return (up ? ends.before : ends.after) ? undefined : { ...position, top };
 		}
 		default:
 			return moveCursor(document, { ...position, top }, shown, move, ends);
