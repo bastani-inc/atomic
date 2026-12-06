@@ -66,6 +66,10 @@ export type SendUserMessageHandler = (
 
 export type AppendEntryHandler = <T>(customType: string, data?: T) => Promise<void>;
 
+export type AppendEntriesHandler = <T = unknown>(
+	entries: ReadonlyArray<{ readonly customType: string; readonly data?: T }>,
+) => Promise<void>;
+
 export type SetSessionNameHandler = (name: string) => Promise<void>;
 
 export type GetSessionNameHandler = () => string | undefined;
@@ -172,6 +176,7 @@ export interface ExtensionActions {
 	sendMessages: SendMessagesHandler;
 	sendUserMessage: SendUserMessageHandler;
 	appendEntry: AppendEntryHandler;
+	appendEntries: AppendEntriesHandler;
 	setSessionName: SetSessionNameHandler;
 	getSessionName: GetSessionNameHandler;
 	setLabel: SetLabelHandler;

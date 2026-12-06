@@ -128,6 +128,7 @@ function fakePi() {
 		registerShortcut() {},
 		registerMessageRenderer() {},
 		async appendEntry() {},
+		async appendEntries() {},
 		getSessionName: () => undefined,
 		events,
 	};
