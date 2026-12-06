@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { agentDirOf, cellEnv, diffDigests, digestTree, firstJson, log, mkdirSync, newCli, runCli, sleep } from "./lib.mjs";
 
-const cfg = JSON.parse(readFileSync(process.argv[2], "utf8"));
+const cfg = JSON.parse(readFileSync(process.argv[2], "utf8").replace(/^\uFEFF/, ""));
 const only = process.argv[3];
 const cli = newCli();
 const L = (s) => log(join(cfg.out, `full-${cfg.label}.log`), s);
@@ -88,6 +88,10 @@ async function setup(cell, snap) {
 	const b = A(["snapshots", "base", "create", "--repo", cfg.repo, "--ref", cfg.ref ?? "main", "--json"]);
 	const baseId = b.j?.base?.baseId ?? b.j?.baseId;
 	const ini = A(["snapshots", "init", "--base", String(baseId), "--worktree", W, "--json"]);
+	if (ini.rc !== 0) {
+		L(`${cell}: SETUP FAILED base ${b.rc} ${JSON.stringify(b.j).slice(0, 300)} init ${ini.rc} ${JSON.stringify(ini.j).slice(0, 300)}`);
+		return undefined;
+	}
 	writeFileSync(join(W, "before.bin"), randomBytes(1024 * 1024));
 	const s1 = A(["snapshots", "save", "--worktree", W, "--json"]);
 	const g = lastGen(A, W);
@@ -100,8 +104,10 @@ const reserve = (cfg.reserveMB ?? 32) * 1048576;
 if (cfg.cells.hostFull && (!only || only === "hostFull")) {
 	const cell = "hostFull";
 	const small = cfg.cells.hostFull.smallDir;
-	const snap = { storage: cfg.storage, ...cfg.settings, imageDir: join(small, "images"), baseCacheDir: join(small, "bases") };
-	const { A, W, g } = await setup(cell, snap);
+	const snap = { storage: cfg.storage, ...cfg.settings, imageDir: join(small, "images"), baseCacheDir: join(small, "bases"), imageSizeBytes: cfg.cells.hostFull.imageSizeBytes ?? 4294967296 };
+	const su = await setup(cell, snap);
+	if (!su) process.exit(1);
+	const { A, W, g } = su;
 	const filler = join(small, "p5-filler.bin");
 	const fill = writeData(filler, 1024 ** 4);
 	truncateSync(filler, Math.max(0, fill.written - reserve));
@@ -132,7 +138,9 @@ if (cfg.cells.hostFull && (!only || only === "hostFull")) {
 if (cfg.cells.wtFull && (!only || only === "wtFull")) {
 	const cell = "wtFull";
 	const snap = { storage: cfg.storage, ...cfg.settings, imageSizeBytes: cfg.cells.wtFull.imageSizeBytes ?? 2147483648 };
-	const { A, W, g } = await setup(cell, snap);
+	const su2 = await setup(cell, snap);
+	if (!su2) process.exit(1);
+	const { A, W, g } = su2;
 	const big = writeData(join(W, "fill.bin"), 64 * 1024 ** 3);
 	const res = { label: cfg.label, cell, worktreeWrite: big, worktreeFreeMB: freeMB(W) };
 	const s2 = A(["snapshots", "save", "--worktree", W, "--json"]);
@@ -150,7 +158,9 @@ if (cfg.cells.storeFull && (!only || only === "storeFull")) {
 	rmSync(join(storeDir, "store"), { recursive: true, force: true });
 	const storage = pathToFileURL(join(storeDir, "store")).href;
 	const snap = { storage, ...cfg.settings };
-	const { A, W, g } = await setup(cell, snap);
+	const su3 = await setup(cell, snap);
+	if (!su3) process.exit(1);
+	const { A, W, g } = su3;
 	const res = { label: cfg.label, cell, storeFreeMB: freeMB(storeDir) };
 	const big = writeData(join(W, "big.bin"), (Number(res.storeFreeMB) + 200) * 1048576);
 	res.worktreeWrite = big;

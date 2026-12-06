@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { agentDirOf, cellEnv, dbScan, firstJson, gitInit, log, newCli, newFiles, readJson, runCli, sleep, snapshotLines, startFakeAi, writeFakeModel } from "./lib.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const cfg = JSON.parse(readFileSync(process.argv[2], "utf8"));
+const cfg = JSON.parse(readFileSync(process.argv[2], "utf8").replace(/^\uFEFF/, ""));
 const cli = newCli();
 const old = cfg.oldCli;
 const port = cfg.port ?? 18998;

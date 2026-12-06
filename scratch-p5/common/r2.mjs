@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { agentDirOf, cellEnv, dbScan, firstJson, gitInit, log, mkdirSync, newCli, newFiles, runCli, sh, sleep, snapshotLines, startFakeAi, statSync, writeFakeModel, existsSync, readdirSync } from "./lib.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const cfg = JSON.parse(readFileSync(process.argv[2], "utf8"));
+const cfg = JSON.parse(readFileSync(process.argv[2], "utf8").replace(/^\uFEFF/, ""));
 const cli = newCli();
 const root = cfg.root;
 const OUT = cfg.out;
@@ -180,8 +180,9 @@ for (const v of wanted) {
 		const env = cellEnv(home, extraEnv);
 		const flagArgs = s === "cli" ? ["--snapshots", ...(v.storage ? ["--snapshots-storage", v.storage] : []), ...(v.cred ? ["--snapshots-credential-file", v.cred] : [])] : [];
 		const before = { db: await dbScan(home), objects: v.cwd === "wt" || v.storage === cfg.goodStorage ? storageCount() : undefined };
-		const t0 = Date.now() - 1500;
-		await sleep(1600);
+		await sleep(1100);
+		const t0 = Date.now();
+		await sleep(1100);
 		if (v.block) block(true);
 		const rec = { cell: id, label: cfg.label, cwdKind: v.cwd, storage: v.storage, cred: v.cred ? "file" : undefined };
 		const sessions = [];
@@ -196,7 +197,7 @@ for (const v of wanted) {
 					const r = runCli(cli, [...flagArgs, ...(k ? ["--continue"] : []), "-p", `turn ${k}: write a file`], { cwd, env, timeoutMs: 300000 });
 					sessions.push({ rc: r.rc, ms: r.ms, snapshotLines: snapshotLines(r.out + "\n" + r.err), tail: (r.out + r.err).trim().slice(-300) });
 				}
-				const sv = runCli(cli, ["snapshots", "save", "--json", ...flagArgs], { cwd, env, timeoutMs: 300000 });
+				const sv = runCli(cli, ["snapshots", "save", "--json", ...flagArgs.filter((a) => a !== "--snapshots")], { cwd, env, timeoutMs: 300000 });
 				const svj = firstJson(sv.out + sv.err) ?? {};
 				rec.manualSave = { rc: sv.rc, saved: svj.saved, code: svj.error?.code ?? svj.code, message: (svj.error?.message ?? svj.message ?? (sv.out + sv.err)).toString().replace(/\s+/g, " ").slice(0, 400) };
 			} else if (s === "sdk") {
@@ -209,12 +210,13 @@ for (const v of wanted) {
 				} catch {
 					res = { unparsed: (r.out + r.err).slice(-800) };
 				}
-				const notices = [...(res.events ?? []).filter((e) => e.notice).map((e) => e.notice), ...(res.snapshotRestore?.notice ? [res.snapshotRestore.notice] : [])];
+				const notices = [...(res.events ?? []).filter((e) => e.notice).map((e) => e.notice), ...(res.snapshotRestore?.notice ? [res.snapshotRestore.notice] : res.snapshotRestore?.message && res.snapshotRestore?.status !== "restored" && res.snapshotRestore?.status !== "current" ? [`restore.message: ${res.snapshotRestore.message}`] : [])];
 				sessions.push({ rc: r.rc, turns: res.turns, createThrew: res.createThrew, notices, warnings: res.warnings, stderrSnapshotLines: snapshotLines(r.err), events: res.events, status: res.status, restore: res.snapshotRestore && brief(res.snapshotRestore) });
 			} else if (s === "rpc" || s === "env-rpc") {
 				const set = s === "rpc" ? { on: true, ...(v.storage ? { storage: v.storage } : {}), ...(v.credInline ? { credential: v.credInline } : {}) } : undefined;
 				const r = await rpcSession({ cwd, env, args: [], setSnapshots: set, nPrompts: turns + 1 });
-				const snapLines = r.lines.filter((o) => !["s0", "s1", "s2", "set"].includes(o.id) && /snapshot/i.test(JSON.stringify(o)) && !/^(message_|tool_execution_|turn_|agent_start)/.test(o.type ?? ""));
+				const snapLines = r.lines.filter((o) => /^snapshot_/.test(o.type ?? "") && (o.notice || o.report?.error || (o.report?.why && o.report.why !== "snapshots-off")));
+				if (r.responses.set && r.responses.set.success === false) snapLines.unshift({ type: "set_snapshots refused", error: r.responses.set.error });
 				const st = (o) => o?.data?.snapshots ?? o?.data?.state?.snapshots;
 				sessions.push({ exit: r.exit, agentEnds: r.agentEnds, set: r.responses.set && { success: r.responses.set.success, error: r.responses.set.error }, stateAfterSet: brief(st(r.responses.s1)), stateEnd: brief(st(r.responses.s2)), snapshotEvents: snapLines.map((o) => brief(o)), stderrSnapshotLines: snapshotLines(r.err) });
 			}

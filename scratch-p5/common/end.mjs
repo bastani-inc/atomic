@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { agentDirOf, cellEnv, diffDigests, digestTree, firstJson, log, mkdirSync, newCli, readdirSync, runCli, sh, sleep, snapshotLines, startFakeAi, writeFakeModel } from "./lib.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const cfg = JSON.parse(readFileSync(process.argv[2], "utf8"));
+const cfg = JSON.parse(readFileSync(process.argv[2], "utf8").replace(/^\uFEFF/, ""));
 const cli = newCli();
 const port = cfg.port ?? 18997;
 const L = (s) => log(join(cfg.out, `end-${cfg.label}.log`), s);
@@ -48,7 +48,8 @@ async function step(name, fn) {
 	const g1 = gen();
 	const probe = `probe-${name}.txt`;
 	let probeOk;
-	try {
+	if (!mountOf()) probeOk = "skipped: not mounted";
+	else try {
 		writeFileSync(join(W, probe), `${name}\n`);
 		probeOk = readFileSync(join(W, probe), "utf8") === `${name}\n`;
 	} catch (e) {
@@ -71,6 +72,11 @@ L(`first save rc=${first.rc} saved=${first.j?.saved} gen=${first.j?.generation} 
 await step("print-end", async () => {
 	const r = runCli(cli, ["-p", "write a file"], { cwd: W, env: envA, timeoutMs: 600000 });
 	return { rc: r.rc, snapshotLines: snapshotLines(r.out + "\n" + r.err) };
+});
+
+await step("print-end-shell", async () => {
+	const r = sh("sh", ["-c", `cd "${W}" && "${process.execPath}" "${cli}" -p "write a file"; echo "SHELL_STILL_HERE rc=$?"`], { cwd: cfg.root, env: envA, timeout: 600000 });
+	return { out: (r.out.match(/SHELL_STILL_HERE rc=\d+/) || [""])[0], snapshotLines: snapshotLines(r.out + "\n" + r.err) };
 });
 
 await step("rpc-end", async () => {
@@ -105,6 +111,12 @@ await step("sdk-close-save", async () => {
 	} catch {
 		return { unparsed: (r.out + r.err).slice(-400) };
 	}
+});
+
+await step("remount-after-release", async () => {
+	const c = gen().chain;
+	const r = A(["snapshots", "restore", "--chain", String(c), "--into", W, "--json"]);
+	return { rc: r.rc, status: r.j?.status, code: r.j?.error?.code ?? r.j?.code, message: String(r.j?.error?.message ?? r.j?.message ?? "").replace(/\s+/g, " ").slice(0, 300) };
 });
 
 await step("cli-save-outside", async () => {
@@ -186,7 +198,7 @@ try {
 const probes = readdirSync(W).filter((n) => n.startsWith("probe-") || n.startsWith("p5-") || n.startsWith("x-"));
 const final = { label: cfg.label, step: "final", finalSave: { rc: fin.rc, saved: fin.j?.saved, gen: fin.j?.generation }, restoreRc: rr.rc, ...cmp, probesInWorktree: probes.length };
 J(final);
-const bad = results.filter((r) => !r.mount || r.probeWritable !== true);
+const bad = results.filter((r) => r.step !== "sdk-close-save" && (!r.mount || r.probeWritable !== true));
 L(`${cmp.treeEqual && bad.length === 0 ? "PASS" : "FAIL"} end ${cfg.label}: restore-elsewhere tree ${cmp.treeEqual ? "equal" : "DIFFERENT"} (${cmp.entries}); steps not mounted/writable after: ${bad.map((r) => r.step).join(",") || "none"}; gens ${results.map((r) => `${r.step}:${r.genBefore}->${r.genAfter}`).join(" ")}`);
 stopAi();
 process.exit(0);

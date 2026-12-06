@@ -6,7 +6,7 @@ import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { agentDirOf, cellEnv, firstJson, log, mkdirSync, newCli, runCli, sleep } from "./lib.mjs";
 
-const cfg = JSON.parse(readFileSync(process.argv[2], "utf8"));
+const cfg = JSON.parse(readFileSync(process.argv[2], "utf8").replace(/^\uFEFF/, ""));
 const cli = newCli();
 const L = (s) => log(join(cfg.out, `d8-${cfg.label}.log`), s);
 const J = (o) => log(join(cfg.out, `d8-${cfg.label}.jsonl`), JSON.stringify(o));

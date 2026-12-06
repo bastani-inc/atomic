@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { IS_WIN, agentDirOf, cellEnv, diffDigests, digestTree, firstJson, gitState, log, mkdirSync, newCli, readJson, runCli } from "./lib.mjs";
 
 const [phase, cfgPath] = process.argv.slice(2);
-const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+const cfg = JSON.parse(readFileSync(cfgPath, "utf8").replace(/^\uFEFF/, ""));
 const cli = newCli();
 const home = cfg.home ?? join(cfg.root, `home-${phase === "wake" ? "B" : "A"}`);
 const env = cellEnv(home, cfg.env ?? {});
@@ -54,7 +54,7 @@ function workload(w, gen) {
 		if (!IS_WIN) chmodSync(p("run-1.sh"), 0o644);
 	}
 	const g = (...a) => execFileSync("git", ["-c", "safe.directory=*", "-c", "user.email=p5@example.invalid", "-c", "user.name=p5", "-c", "commit.gpgsign=false", ...a], { cwd: w, stdio: ["ignore", "pipe", "pipe"] });
-	g("add", "-A", "--", ".", ":!node_modules");
+	g("add", "-A");
 	g("commit", "-qm", `unpushed ${gen}`);
 	writeFileSync(p(`dirty-${gen}.txt`), `uncommitted ${gen}\n`);
 }
