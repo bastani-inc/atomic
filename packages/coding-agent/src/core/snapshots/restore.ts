@@ -52,8 +52,8 @@ import {
 } from "./capture.js";
 import {
 	assertImageHostRoom,
-	backingFileUnchanged,
 	assignWorktreeImageIdentity,
+	backingFileUnchanged,
 	imageExtensionForFormat,
 	markImageClean,
 	platformImageFormat,

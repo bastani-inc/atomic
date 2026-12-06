@@ -54,8 +54,8 @@ import { sha256FdStreaming, sha256FileStreaming } from "./compression.js";
 import {
 	assertImageHostRoom,
 	assertNoWorktreeWriteErrorSinceMount,
-	backingFileUnchanged,
 	assignWorktreeImageIdentity,
+	backingFileUnchanged,
 	cloneImageReflinkOrCopy,
 	fdatasyncFile,
 	formatBytesHuman,
