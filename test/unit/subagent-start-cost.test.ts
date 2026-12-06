@@ -5,8 +5,9 @@
  * child's history.
  *
  * A new, a forked and a resumed child run through the real in-process runner and a real AgentSession, against a local
- * provider, on a store that records both. The budgets are the counts this code reaches; a change that adds a read or a
- * save before the first request fails here and names the start kind.
+ * provider, on a store that records both. Each session's `session_start` names it and records an Intercom id, as
+ * Intercom does for a subagent. The budgets are the counts this code reaches; a change that adds a read or a save
+ * before the first request fails here and names the start kind.
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -14,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type AssistantMessage, createAssistantMessageEventStream } from "@bastani/atomic-ai/compat";
 import { afterEach, test } from "vitest";
+import { DefaultResourceLoader } from "../../packages/coding-agent/src/core/resource-loader.js";
 import { createAgentSession } from "../../packages/coding-agent/src/core/sdk.js";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
 import type { SessionEntry } from "../../packages/coding-agent/src/core/session-manager-types.js";
@@ -37,11 +39,15 @@ const REAL_CHILD_SESSION_TIMEOUT_MS = 120_000;
 /** Turns of the history a fork inherits and a resumed child holds. */
 const HISTORY_TURNS = 150;
 
-/** How many reads of the child's history may start, and saves of its session complete, before its first request. */
+/**
+ * How many reads of the child's history may start, and saves of its session complete, before its first request. The
+ * entries setup writes (model, thinking level, name, Intercom id) take one save; the prompt's system update and its
+ * user message take one each, and a resumed child's prompt has no system update.
+ */
 const BUDGET = {
 	new: { historyReads: 0, saves: 3 },
-	fork: { historyReads: 0, saves: 2 },
-	resume: { historyReads: 0, saves: 1 },
+	fork: { historyReads: 0, saves: 3 },
+	resume: { historyReads: 0, saves: 2 },
 } as const;
 
 type StartKind = keyof typeof BUDGET;
@@ -142,13 +148,33 @@ async function fixture() {
 	cleanups.push(() => runtime.unregisterProvider(model.provider));
 	const store = new StartCostStore();
 	const parentManager = await SessionManager.create(store, cwd);
+	const settingsManager = SettingsManager.inMemory({ retry: { enabled: false } });
+	// Every session, the children too, names itself and records the Intercom id it registered under as it starts.
+	const resourceLoader = new DefaultResourceLoader({
+		cwd,
+		agentDir: join(cwd, "agent"),
+		settingsManager,
+		extensionFactories: [
+			(atomic) => {
+				atomic.on("session_start", async (_event, ctx) => {
+					await atomic.setSessionName("worker");
+					await atomic.appendEntry("intercom_session_identity", {
+						sessionId: ctx.sessionManager.getSessionId(),
+						intercomSessionId: "worker-peer",
+					});
+				});
+			},
+		],
+	});
+	await resourceLoader.reload();
 	const { session: parent } = await createAgentSession({
 		cwd,
 		agentDir: join(cwd, "agent"),
 		modelRuntime: runtime,
 		model,
-		settingsManager: SettingsManager.inMemory({ retry: { enabled: false } }),
+		settingsManager,
 		sessionManager: parentManager,
+		resourceLoader,
 		builtins: { subagents: false, intercom: false, mcp: false, "web-access": false },
 		tools: ["read"],
 	});
@@ -187,6 +213,7 @@ async function fixture() {
 			currentModel: `${model.provider}/${model.id}`,
 			resolveCandidateModel: () => ({ model }),
 			getChildSessionOptions: parent.extensionRunner.createContext().getChildSessionOptions,
+			resourceLoaderInheritanceSnapshot: resourceLoader.getInheritanceSnapshot(),
 			...options,
 		});
 	/** The session of the new child, which the resumed child continues. */

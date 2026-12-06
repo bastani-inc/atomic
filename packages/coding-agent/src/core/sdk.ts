@@ -1080,6 +1080,10 @@ async function constructAgentSession(
 	// This stream resolves auth through modelRuntime, so summaries must not pre-resolve it (upstream #11520).
 	markRuntimeStreamFunction(agent.streamFunction, modelRuntime);
 
+	// The entries setup writes (model, thinking level, name, Intercom id) go to the store in one write when it ends.
+	const releaseStartWrites = persistInitialState ? sessionManager.holdStartWrites() : async () => {};
+	/** A failed setup still saves the start entries it wrote before it failed, as it did when each was written at once. */
+	const releaseAfterFailure = () => releaseStartWrites().catch(() => undefined);
 	// The isolated host mirrors child-owned storage without writing startup metadata.
 	if (persistInitialState) {
 		if (hasExistingSession) {
@@ -1229,6 +1233,7 @@ async function constructAgentSession(
 			(session as unknown as AgentSessionInternalSurface)._resumeBudgetCheckpoint = cacheCheckpoint;
 	} catch (error) {
 		// The constructor releases its own leases/subscriptions; restore borrowed provider state here.
+		await releaseAfterFailure();
 		const cleanup = await Promise.allSettled([providerRollback.commit(), settingsManager.flush()]);
 		const failures = cleanup.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
 		if (failures.length)
@@ -1305,6 +1310,7 @@ async function constructAgentSession(
 				ready: !deferStart,
 			});
 		}
+		await releaseStartWrites();
 		return {
 			session,
 			extensionsResult,
@@ -1313,6 +1319,7 @@ async function constructAgentSession(
 			...(workspace !== undefined ? { workspace } : {}),
 		};
 	} catch (error) {
+		await releaseAfterFailure();
 		return rollbackStartup(session.extensionRunner, error instanceof Error ? error : new Error(String(error)));
 	}
 }
