@@ -459,7 +459,7 @@ describe("the focused agent panel the host moves the cursor in", () => {
 		}
 	});
 
-	test("at 200 rows, a change sends the rows that changed, and a cursor move sends only the hint", async () => {
+	test("at 200 rows, a change sends the rows that changed, and a cursor move that keeps the hint sends nothing", async () => {
 		const many = runs(200);
 		const p = await panelPipe(many);
 		try {
@@ -491,8 +491,8 @@ describe("the focused agent panel the host moves the cursor in", () => {
 			assert.ok(tick <= whole * 1.1, `a tick sent ${tick} bytes; the whole list is ${whole}`);
 			// One row's time: that row and its selected copy.
 			assert.ok(oneRow < 2_000, `one row's change sent ${oneRow} bytes`);
-			// The engine hears of the move and repaints only what names the selected row: the hint.
-			assert.ok(move < 1_000, `a cursor move sent ${move} bytes`);
+			// The engine hears of the move; the hint names the same keys for the next running row, so nothing is repainted.
+			assert.equal(move, 0, `a cursor move sent ${move} bytes`);
 		} finally {
 			p.dispose();
 		}

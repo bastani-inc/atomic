@@ -1206,6 +1206,14 @@ export async function showAgentPanel(
 				};
 				/** The whole list the last frame drew, while the host moves the cursor in it. */
 				let shownDocument: typeof listDocument;
+				/** The rows the panel last noted as painted for the host's whole list. */
+				let notedRows: readonly AgentPanelRow[] | undefined;
+				/** What the hint shows depends on: the selected row's keys, and a pending stop or a finished notice. */
+				const hintState = () => {
+					const row = focus.selected();
+					const keysOf = row === undefined ? "main" : isFinishedPanelRow(row) ? "finished" : "active";
+					return `${keysOf}|${focus.pendingStop()?.id ?? ""}|${focus.finishedWhileArmed?.id ?? ""}|${focus.finishedAction()}`;
+				};
 				/** Whether `currentRows` were ranked for the host's whole list (every row's time up to date). */
 				let hostedRows = false;
 				const modelColumn = new ModelColumn(() => {
@@ -1365,6 +1373,7 @@ export async function showAgentPanel(
 					},
 					onHostViewport(state: HostViewportState) {
 						if (shownDocument === undefined) return;
+						const hint = hintState();
 						try {
 							// Against the rows the host was last sent: a key the engine handles next refreshes them first, and
 							// what the host's cursor names and is no longer listed then does nothing.
@@ -1373,8 +1382,8 @@ export async function showAgentPanel(
 						} catch (error) {
 							report(error);
 						}
-						// The hint names what the selected row's keys do.
-						tui.requestRender();
+						// The hint names what the selected row's keys do: the panel draws again only when that changed.
+						if (hintState() !== hint) tui.requestRender();
 					},
 					handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 						if (focus.helpOpen || !isSingleLeftClick(event)) return undefined;
@@ -1423,7 +1432,10 @@ export async function showAgentPanel(
 							shownDocument = undefined;
 							if (whole && Number.isFinite(w) && currentRows.length > 0) {
 								shownDocument = documentFor(w);
-								focus.notePainted(currentRows);
+								if (notedRows !== currentRows) {
+									focus.notePainted(currentRows);
+									notedRows = currentRows;
+								}
 								return [
 									...shownDocument.lines,
 									truncateToWidth(renderAgentPanelHint(focus, w, style, keys), w),
