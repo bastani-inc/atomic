@@ -169,7 +169,7 @@ Follow these workflows for prepared bases, daily snapshots, rollbacks, forks, an
 
 Snapshots save a worktree that `atomic snapshots init` created inside a disk image—they don't save an existing `git clone` checkout. To move uncommitted work in progress, commit and push it first, then pass `--ref BRANCH` when creating the base.
 
-1. Build and upload a prepared repository base image once for your repository and operating system (repeating on identical image bytes reuses the existing base record):
+1. Build and upload a prepared repository base image once for your repository and operating system:
 
    ```bash
    atomic snapshots base create \
@@ -177,7 +177,9 @@ Snapshots save a worktree that `atomic snapshots init` created inside a disk ima
      --ref BRANCH
    ```
 
-   Replace `ORG_NAME` and `REPO_NAME` with your repository owner and name, and `BRANCH` with a branch, tag, or commit SHA (such as `main`). The command prints a `BASE_ID` (for example, `base-9f2a...`).
+   Replace `ORG_NAME` and `REPO_NAME` with your repository owner and name, and `BRANCH` with a branch, tag, or commit SHA (such as `main`). The command shows each step on stderr (creating the image, checking out, hashing, uploading) and prints `created base BASE_ID (...)`, where `BASE_ID` looks like `base-9f2a...`.
+
+   Running the same command again while `BRANCH` still points at the same commit prints `reused base BASE_ID, prepared before from commit COMMIT (...)` with the same `BASE_ID`, on any machine that uses the same snapshot storage and environment hash (by default one per operating system, CPU architecture, and runtime version; set it with `--env-hash`). It still checks out the repository to learn the commit, but doesn't hash or upload another image, so a setup script can run it every time. A new commit, another branch or `--size`, or client-side encryption (`snapshots.encryption.mode: "aes-256-gcm"`) makes a new base.
 
 2. Optional: Pre-warm the local base cache on another machine before opening a session, or verify cached bases on disk:
 

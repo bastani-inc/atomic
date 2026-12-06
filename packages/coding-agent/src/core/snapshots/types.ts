@@ -820,6 +820,39 @@ export interface SnapshotStatusOptions {
 	readonly snapshots?: SnapshotSdkOptions;
 }
 
+/** A step of `prepareSnapshotBase`, in the order they run. */
+export type SnapshotBasePhase =
+	| "copying-image"
+	| "creating-image"
+	| "checking-out"
+	| "running-setup"
+	| "reusing"
+	| "hashing"
+	| "packing"
+	| "uploading"
+	| "caching";
+
+/** Reported to `PrepareSnapshotBaseOptions.onProgress` as each step of preparing a base starts. */
+export interface SnapshotBaseProgress {
+	readonly phase: SnapshotBasePhase;
+	/** The image size for `creating-image`, and the size of the packed base for `uploading`. */
+	readonly bytes?: number;
+	/** The base being reused, for `reusing`. */
+	readonly baseId?: string;
+}
+
+/** What `prepareSnapshotBase` prepared. */
+export interface PrepareSnapshotBaseResult {
+	readonly base: BlockdiffImageBaseRef;
+	/** The base image in this machine's base cache. */
+	readonly localBasePath: string;
+	/**
+	 * True when the base already existed in storage and was returned unchanged: it was prepared before from the same
+	 * repository commit and branch, image size, environment, OS and architecture, or from an identical image.
+	 */
+	readonly reused: boolean;
+}
+
 export interface PrepareSnapshotBaseOptions {
 	/** Repository URL or local Git directory to clone into the fresh base image (optional if `setup` populates the image). */
 	readonly repoUrl?: string;
@@ -838,6 +871,8 @@ export interface PrepareSnapshotBaseOptions {
 	readonly mountController?: SnapshotMountController;
 	readonly agentDir?: string;
 	readonly env?: NodeJS.ProcessEnv;
+	/** Called as each step starts, so a caller can show progress; preparing a base can take minutes. */
+	readonly onProgress?: (progress: SnapshotBaseProgress) => void;
 	readonly signal?: AbortSignal;
 }
 

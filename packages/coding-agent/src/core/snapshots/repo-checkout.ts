@@ -121,11 +121,12 @@ function firstLines(text: string, count = 3): string {
 /**
  * Initialises a repository in `dir`, fetches every branch and tag of `repoUrl`, refuses before checkout when two
  * tracked paths would be one name on `dir`'s filesystem, then checks out `ref` (or the remote's default branch)
- * the way `git clone --branch` would. Returns the checked-out commit, or `undefined` for an empty remote.
+ * the way `git clone --branch` would. Returns the checked-out commit (`undefined` for an empty remote) and the local
+ * branch checked out at it (`undefined` when the commit is checked out detached).
  */
 export async function checkoutBaseRepository(
 	options: CheckoutBaseRepositoryOptions,
-): Promise<{ readonly head: string | undefined }> {
+): Promise<{ readonly head: string | undefined; readonly branch: string | undefined }> {
 	const env: NodeJS.ProcessEnv = { ...(options.env ?? process.env), GIT_TERMINAL_PROMPT: "0" };
 	const fetchEnv: NodeJS.ProcessEnv = { ...env, GIT_REFLOG_ACTION: "fetch origin" };
 	const shownUrl = options.originUrl ?? "the base repository URL";
@@ -229,7 +230,7 @@ export async function checkoutBaseRepository(
 	// Git for Windows records the volume's temporary mount folder as `core.worktree` when it initialises a
 	// repository at a volume root; every later mount of the image is at another folder.
 	await git(["config", "--unset-all", "core.worktree"]);
-	return { head: commit };
+	return { head: commit, branch: commit ? branch : undefined };
 }
 
 async function addVolumeRootExcludes(dir: string): Promise<void> {

@@ -45,6 +45,8 @@ import { checkoutBaseRepository } from "./repo-checkout.js";
 import {
 	type BlockdiffImageBaseRef,
 	baseMetadataObjectKey,
+	type PrepareSnapshotBaseResult,
+	type SnapshotBaseProgress,
 	type SnapshotBlobEncoding,
 	type SnapshotCompressionMode,
 	SnapshotError,
@@ -966,6 +968,10 @@ export async function buildCompactBaseBlobFromLocalImage(
  *    (zstd-compressed by default), uploads `compactKey` first, then publishes `bases/<baseId>.json` LAST.
  * 3. Moves the same private image, read-only (`0444`), into the store's base cache with a full stat stamp,
  *    so the cached image is exactly the one hashed and uploaded.
+ *
+ * With `reuseSameSource`, a repository base is also looked up by its source (see `BaseSource`) right after the
+ * checkout: when `bases/sources/<source digest>.json` names a stored base made from the same source, that base is
+ * cached locally and returned without hashing or uploading this image. A new base records itself there.
  */
 export async function buildAndUploadSnapshotBase(
 	store: SnapshotObjectStore,
@@ -982,10 +988,14 @@ export async function buildAndUploadSnapshotBase(
 		readonly blueprintHash?: string;
 		readonly mountController?: SnapshotMountController;
 		readonly env?: NodeJS.ProcessEnv;
+		/** Look up and record the base made from the same repository source (off under client-side encryption). */
+		readonly reuseSameSource?: boolean;
+		readonly onProgress?: (progress: SnapshotBaseProgress) => void;
 		readonly signal?: AbortSignal;
 	},
-): Promise<{ readonly base: BlockdiffImageBaseRef; readonly localBasePath: string }> {
+): Promise<PrepareSnapshotBaseResult> {
 	const format = platformImageFormat();
+	const progress = (step: SnapshotBaseProgress) => options.onProgress?.(step);
 	const effectiveMaxImageBytes = Math.min(options.maxImageBytes ?? MAX_BASE_IMAGE_BYTES, MAX_BASE_IMAGE_BYTES);
 	if (!options.sourceImagePath && options.imageSizeBytes > effectiveMaxImageBytes) {
 		throw new SnapshotError({
@@ -1001,9 +1011,11 @@ export async function buildAndUploadSnapshotBase(
 	const workDir = await mkdtemp(join(tmpRoot, `base-build-${await tempOwnerName()}-`));
 
 	let head: string | undefined;
+	let branch: string | undefined;
 	try {
 		const imagePath = join(workDir, `base${imageExtensionForFormat(format)}`);
 		if (options.sourceImagePath) {
+			progress({ phase: "copying-image" });
 			await cloneImageReflinkOrCopy(options.sourceImagePath, imagePath, { mode: 0o600 });
 		} else {
 			if (typeof controller.createImage !== "function") {
@@ -1015,6 +1027,7 @@ export async function buildAndUploadSnapshotBase(
 			}
 			const mountPoint = join(workDir, "mnt");
 			await assertImageHostRoom(workDir, options.imageSizeBytes);
+			progress({ phase: "creating-image", bytes: options.imageSizeBytes });
 			await controller.createImage({
 				imagePath,
 				sizeBytes: options.imageSizeBytes,
@@ -1025,6 +1038,7 @@ export async function buildAndUploadSnapshotBase(
 			await controller.mount({ imagePath, mountPoint, format, signal: options.signal });
 			try {
 				if (options.repoUrl) {
+					progress({ phase: "checking-out" });
 					const checkedOut = await checkoutBaseRepository({
 						dir: mountPoint,
 						repoUrl: options.repoUrl,
@@ -1034,8 +1048,10 @@ export async function buildAndUploadSnapshotBase(
 						signal: options.signal,
 					});
 					head = checkedOut.head;
+					branch = checkedOut.branch;
 				}
 				if (options.setup) {
+					progress({ phase: "running-setup" });
 					await options.setup(mountPoint);
 				}
 			} finally {
@@ -1043,8 +1059,44 @@ export async function buildAndUploadSnapshotBase(
 			}
 		}
 
+		const sanitizedRepoUrl = sanitizeBaseRepoUrl(options.repoUrl);
+		const envHash = options.envHash ?? computeDefaultEnvHash(options.blueprintHash);
+		const source: BaseSource | undefined =
+			options.reuseSameSource === true &&
+			!options.sourceImagePath &&
+			sanitizedRepoUrl !== undefined &&
+			head !== undefined &&
+			(options.setup === undefined || options.blueprintHash !== undefined)
+				? {
+						os: process.platform,
+						arch: process.arch,
+						imageFormat: format,
+						imageSizeBytes: options.imageSizeBytes,
+						repoUrl: sanitizedRepoUrl,
+						head,
+						branch: branch ?? null,
+						envHash,
+						blueprintHash: options.blueprintHash ?? null,
+					}
+				: undefined;
+		let staleSourceRecord: SnapshotObjectMeta | undefined;
+		if (source !== undefined) {
+			const found = await findBaseForSource(store, source, options.signal);
+			if (found.base !== undefined) {
+				progress({ phase: "reusing", baseId: found.base.baseId });
+				const cached = await ensureLocalBaseImage(store, found.base, {
+					baseCacheDir: options.baseCacheDir,
+					maxImageBytes: effectiveMaxImageBytes,
+					signal: options.signal,
+				});
+				return { base: found.base, localBasePath: cached.filePath, reused: true };
+			}
+			staleSourceRecord = found.stale;
+		}
+
 		await fdatasyncFile(imagePath);
 		options.signal?.throwIfAborted();
+		progress({ phase: "hashing" });
 		const rawHash = await loadNativeBlockdiff().blockdiffHashSegments(imagePath, BASE_RAW_SEGMENT_BYTES);
 		options.signal?.throwIfAborted();
 		if (rawHash.size > effectiveMaxImageBytes) {
@@ -1061,9 +1113,12 @@ export async function buildAndUploadSnapshotBase(
 
 		const existing = await readBaseRefFromStore(store, baseId, options.signal);
 		let base: BlockdiffImageBaseRef;
+		let reused = existing !== undefined;
 		if (existing !== undefined) {
+			progress({ phase: "reusing", baseId });
 			base = await reuse(existing);
 		} else {
+			progress({ phase: "packing" });
 			const compact = await buildCompactBaseBlobFromLocalImage(
 				imagePath,
 				workDir,
@@ -1071,9 +1126,9 @@ export async function buildAndUploadSnapshotBase(
 				options.signal,
 			);
 			// Upload compact data object FIRST, then base metadata LAST, so a visible base always has its object.
+			progress({ phase: "uploading", bytes: compact.compactBytes });
 			await uploadCompactBaseObject(store, compact, options.signal);
 
-			const sanitizedRepoUrl = sanitizeBaseRepoUrl(options.repoUrl);
 			base = {
 				version: 1,
 				baseId,
@@ -1089,7 +1144,7 @@ export async function buildAndUploadSnapshotBase(
 				compactEncoding: compact.compactEncoding,
 				compactRawSha256: compact.compactRawSha256,
 				compactRawBytes: compact.compactRawBytes,
-				envHash: options.envHash ?? computeDefaultEnvHash(options.blueprintHash),
+				envHash,
 				...(sanitizedRepoUrl ? { repoUrl: sanitizedRepoUrl } : {}),
 				...(head ? { head } : {}),
 				...(options.blueprintHash ? { blueprintHash: options.blueprintHash } : {}),
@@ -1109,9 +1164,14 @@ export async function buildAndUploadSnapshotBase(
 				const winner = await readBaseRefFromStore(store, baseId, options.signal);
 				if (winner === undefined) throw error;
 				base = await reuse(winner);
+				reused = true;
 			}
 		}
+		if (source !== undefined) {
+			await recordBaseForSource(store, source, base.baseId, staleSourceRecord, options.signal);
+		}
 
+		progress({ phase: "caching" });
 		const storeNamespace = (store as { readonly cacheNamespace?: string }).cacheNamespace ?? store.url;
 		const localBasePath = await installHashedBaseImage(
 			imagePath,
@@ -1120,9 +1180,131 @@ export async function buildAndUploadSnapshotBase(
 			{ rawSha256: base.rawSha256, imageBytes: base.imageBytes },
 		);
 
-		return { base, localBasePath };
+		return { base, localBasePath, reused };
 	} finally {
 		await rm(workDir, { recursive: true, force: true }).catch(() => {});
+	}
+}
+
+/**
+ * What a repository base is made from. Two bases with the same source hold the same checkout of the same commit on the
+ * same branch (or detached), in an image of the same requested size and format for the same OS and architecture.
+ */
+interface BaseSource {
+	readonly os: string;
+	readonly arch: string;
+	readonly imageFormat: WorktreeImageFormat;
+	readonly imageSizeBytes: number;
+	/** The repository URL as the base records it, without credentials. */
+	readonly repoUrl: string;
+	readonly head: string;
+	readonly branch: string | null;
+	readonly envHash: string;
+	readonly blueprintHash: string | null;
+}
+
+/** Largest source record read back; a real one is a few hundred bytes. */
+const MAX_SOURCE_RECORD_BYTES = 64 * 1024;
+const SOURCE_FIELDS = [
+	"os",
+	"arch",
+	"imageFormat",
+	"imageSizeBytes",
+	"repoUrl",
+	"head",
+	"branch",
+	"envHash",
+	"blueprintHash",
+] as const satisfies readonly (keyof BaseSource)[];
+
+/** `bases/sources/<sha256 of the source>.json`: the record naming the base made from `source`. */
+function baseSourceRecordKey(source: BaseSource): string {
+	const digest = createHash("sha256")
+		.update(JSON.stringify(["atomic-base-source-v1", ...SOURCE_FIELDS.map((field) => source[field])]))
+		.digest("hex");
+	return `bases/sources/${digest}.json`;
+}
+
+/**
+ * The stored base made from `source`, re-stamped so collection keeps it; or, when the source record names nothing
+ * usable (a deleted base, a missing base object, a record for another source), that record's metadata as `stale`.
+ */
+async function findBaseForSource(
+	store: SnapshotObjectStore,
+	source: BaseSource,
+	signal: AbortSignal | undefined,
+): Promise<{ readonly base?: BlockdiffImageBaseRef; readonly stale?: SnapshotObjectMeta }> {
+	const key = baseSourceRecordKey(source);
+	const meta = await store.head(key, { signal });
+	if (meta === undefined) return {};
+	if (meta.size > MAX_SOURCE_RECORD_BYTES) return { stale: meta };
+	const raw = await store.get(key, { expectedSha256: null, signal });
+	if (raw === undefined) return {};
+	let record: Record<string, unknown>;
+	try {
+		record = JSON.parse(new TextDecoder().decode(raw)) as Record<string, unknown>;
+	} catch {
+		return { stale: meta };
+	}
+	const baseId = record.baseId;
+	if (
+		record.version !== 1 ||
+		typeof baseId !== "string" ||
+		!BASE_ID.test(baseId) ||
+		SOURCE_FIELDS.some((field) => record[field] !== source[field])
+	) {
+		return { stale: meta };
+	}
+	const base = await readBaseRefFromStore(store, baseId, signal);
+	if (
+		base === undefined ||
+		base.repoUrl !== source.repoUrl ||
+		base.head !== source.head ||
+		base.envHash !== source.envHash ||
+		(base.blueprintHash ?? null) !== source.blueprintHash ||
+		base.imageFormat !== source.imageFormat ||
+		base.os !== source.os ||
+		base.arch !== source.arch ||
+		!(await store.touch(base.compactKey, { expectedSha256: base.compactSha256, signal }))
+	) {
+		return { stale: meta };
+	}
+	return { base };
+}
+
+/**
+ * Records `baseId` as the base made from `source`: only where no record exists yet, or in place of the `stale` one
+ * read before, and only if that record is still unchanged. A record another create wrote meanwhile stays.
+ */
+async function recordBaseForSource(
+	store: SnapshotObjectStore,
+	source: BaseSource,
+	baseId: string,
+	stale: SnapshotObjectMeta | undefined,
+	signal: AbortSignal | undefined,
+): Promise<void> {
+	const bytes = new TextEncoder().encode(
+		JSON.stringify({ version: 1, ...source, baseId, createdAt: new Date().toISOString() }),
+	);
+	const put = { sha256: sha256Bytes(bytes), size: bytes.byteLength, contentType: "application/json", signal };
+	const key = baseSourceRecordKey(source);
+	try {
+		if (stale === undefined) {
+			try {
+				await store.putIfAbsent(key, bytes, put);
+			} catch (error) {
+				// A store refuses a second, different record under the key: another create recorded its base first.
+				if ((await store.head(key, { signal })) === undefined) throw error;
+			}
+		} else if (store.putConditional !== undefined && (stale.etag !== undefined || stale.generation !== undefined)) {
+			await store.putConditional(key, bytes, {
+				...put,
+				...(stale.etag !== undefined ? { ifMatchEtag: stale.etag } : {}),
+				...(stale.generation !== undefined ? { ifGenerationMatch: stale.generation } : {}),
+			});
+		}
+	} catch (error) {
+		if (!isSnapshotStoreError(error) || error.code !== "precondition-failed") throw error;
 	}
 }
 

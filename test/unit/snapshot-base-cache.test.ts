@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
 	chmodSync,
+	closeSync,
 	cpSync,
 	existsSync,
 	mkdirSync,
+	openSync,
 	readdirSync,
 	readFileSync,
 	rmSync,
 	statSync,
 	writeFileSync,
+	writeSync,
 } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -35,6 +39,7 @@ import {
 	loadBaseRefFromStore,
 	prepareSnapshotBase,
 	reverifyCachedBaseIfDue,
+	type SnapshotBaseProgress,
 	type SnapshotRestoreProgress,
 	sanitizeBaseRepoUrl,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
@@ -627,5 +632,139 @@ describe("preparing a base", () => {
 			snapshotErrorWith("invalid-setting", 'Base ref "--upload-pack=touch" is not a branch, tag or commit name.'),
 		);
 		assert.equal(mock.mounted.size, 0);
+	});
+});
+
+describe.skipIf(process.platform === "win32")("base create for a repository source it prepared before", () => {
+	/** A mock controller whose new images differ like real file systems do (each gets its own volume ID). */
+	function controllerWithVolumeIds() {
+		const mock = createMockMount();
+		const createImage = mock.controller.createImage!;
+		mock.controller.createImage = async (options) => {
+			await createImage(options);
+			const volumeId = randomBytes(16);
+			const fd = openSync(options.imagePath, "r+");
+			try {
+				writeSync(fd, volumeId, 0, volumeId.length, BLOCK * 2);
+			} finally {
+				closeSync(fd);
+			}
+		};
+		return mock;
+	}
+
+	function gitRepo(root: string) {
+		const repo = join(root, "repo");
+		mkdirSync(repo);
+		const git = (...args: string[]) =>
+			execFileSync(
+				"git",
+				["-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "commit.gpgsign=false", ...args],
+				{ cwd: repo, encoding: "utf8" },
+			).trim();
+		git("init", "-q", "-b", "main");
+		writeFileSync(join(repo, "a.txt"), "one");
+		git("add", ".");
+		git("commit", "-q", "-m", "one");
+		return { repo, git };
+	}
+
+	function baseRecords(sandbox: SnapshotSandbox): string[] {
+		return readdirSync(join(sandbox.storeDir, "bases")).filter((name) => name.endsWith(".json"));
+	}
+
+	test("a second create for the same commit returns the first base without uploading another", async () => {
+		const sandbox = createSnapshotSandbox("atomic-base-reuse-");
+		const { repo, git } = gitRepo(sandbox.root);
+		const common = {
+			imageSizeBytes: IMAGE_BYTES,
+			snapshots: snapshotSettings(sandbox, controllerWithVolumeIds().controller),
+			agentDir: sandbox.agentDir,
+			env: { PATH: process.env.PATH ?? "" },
+			repoUrl: repo,
+			ref: "main",
+		};
+		const firstSteps: string[] = [];
+		const first = await prepareSnapshotBase({ ...common, onProgress: (step) => firstSteps.push(step.phase) });
+		assert.equal(first.reused, false);
+		assert.deepEqual(firstSteps, ["creating-image", "checking-out", "hashing", "packing", "uploading", "caching"]);
+
+		const secondSteps: SnapshotBaseProgress[] = [];
+		const second = await prepareSnapshotBase({ ...common, onProgress: (step) => secondSteps.push(step) });
+		assert.equal(second.reused, true);
+		assert.equal(second.base.baseId, first.base.baseId);
+		assert.equal(second.localBasePath, first.localBasePath);
+		assert.deepEqual(secondSteps, [
+			{ phase: "creating-image", bytes: IMAGE_BYTES },
+			{ phase: "checking-out" },
+			{ phase: "reusing", baseId: first.base.baseId },
+		]);
+		assert.deepEqual(baseRecords(sandbox), [`${first.base.baseId}.json`]);
+
+		writeFileSync(join(repo, "a.txt"), "two");
+		git("commit", "-q", "-am", "two");
+		const third = await prepareSnapshotBase(common);
+		assert.equal(third.reused, false);
+		assert.notEqual(third.base.baseId, first.base.baseId);
+		assert.equal(third.base.head, git("rev-parse", "HEAD"));
+	});
+
+	test("the same commit checked out detached, or in an image of another size, is another source", async () => {
+		const sandbox = createSnapshotSandbox("atomic-base-reuse-other-");
+		const { repo, git } = gitRepo(sandbox.root);
+		const common = {
+			imageSizeBytes: IMAGE_BYTES,
+			snapshots: snapshotSettings(sandbox, controllerWithVolumeIds().controller),
+			agentDir: sandbox.agentDir,
+			env: { PATH: process.env.PATH ?? "" },
+			repoUrl: repo,
+		};
+		const onBranch = await prepareSnapshotBase({ ...common, ref: "main" });
+		const detached = await prepareSnapshotBase({ ...common, ref: git("rev-parse", "HEAD") });
+		assert.equal(detached.reused, false);
+		assert.notEqual(detached.base.baseId, onBranch.base.baseId);
+		const smaller = await prepareSnapshotBase({ ...common, ref: "main", imageSizeBytes: IMAGE_BYTES / 2 });
+		assert.equal(smaller.reused, false);
+		assert.notEqual(smaller.base.baseId, onBranch.base.baseId);
+		assert.equal((await prepareSnapshotBase({ ...common, ref: "main" })).base.baseId, onBranch.base.baseId);
+	});
+
+	test("after its base record is deleted, a create makes a new base and the next create reuses that one", async () => {
+		const sandbox = createSnapshotSandbox("atomic-base-reuse-stale-");
+		const { repo } = gitRepo(sandbox.root);
+		const common = {
+			imageSizeBytes: IMAGE_BYTES,
+			snapshots: snapshotSettings(sandbox, controllerWithVolumeIds().controller),
+			agentDir: sandbox.agentDir,
+			env: { PATH: process.env.PATH ?? "" },
+			repoUrl: repo,
+			ref: "main",
+		};
+		const first = await prepareSnapshotBase(common);
+		rmSync(join(sandbox.storeDir, baseMetadataObjectKey(first.base.baseId)));
+		const rebuilt = await prepareSnapshotBase(common);
+		assert.equal(rebuilt.reused, false);
+		assert.notEqual(rebuilt.base.baseId, first.base.baseId);
+		const again = await prepareSnapshotBase(common);
+		assert.equal(again.reused, true);
+		assert.equal(again.base.baseId, rebuilt.base.baseId);
+	});
+
+	test("two creates at once each finish with a base, and later creates reuse one of them", async () => {
+		const sandbox = createSnapshotSandbox("atomic-base-reuse-race-");
+		const { repo } = gitRepo(sandbox.root);
+		const common = {
+			imageSizeBytes: IMAGE_BYTES,
+			snapshots: snapshotSettings(sandbox, controllerWithVolumeIds().controller),
+			agentDir: sandbox.agentDir,
+			env: { PATH: process.env.PATH ?? "" },
+			repoUrl: repo,
+			ref: "main",
+		};
+		const [a, b] = await Promise.all([prepareSnapshotBase(common), prepareSnapshotBase(common)]);
+		const later = await prepareSnapshotBase(common);
+		assert.equal(later.reused, true);
+		assert.ok([a.base.baseId, b.base.baseId].includes(later.base.baseId), later.base.baseId);
+		assert.equal((await prepareSnapshotBase(common)).base.baseId, later.base.baseId);
 	});
 });

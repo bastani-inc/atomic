@@ -13,6 +13,7 @@ const restore = vi.hoisted(() => ({
 	initCalls: 0,
 	saves: [] as Record<string, unknown>[],
 	saveOutcomes: [] as unknown[],
+	baseProgress: [] as unknown[],
 }));
 
 vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (importOriginal) => {
@@ -35,7 +36,10 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 			return restore.saveOutcomes.length > 0 ? restore.saveOutcomes.shift() : answer();
 		},
 		forkSnapshot: answer,
-		prepareSnapshotBase: answer,
+		prepareSnapshotBase: async (options: { onProgress?: (step: unknown) => void }) => {
+			for (const step of restore.baseProgress) options.onProgress?.(step);
+			return answer();
+		},
 		ensureSnapshotBase: answer,
 		listSnapshotGenerations: answer,
 		snapshotHeadInternal: answer,
@@ -106,6 +110,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		restore.outcome = undefined;
 		restore.saves = [];
 		restore.saveOutcomes = [];
+		restore.baseProgress = [];
 		vi.restoreAllMocks();
 		await rm(tempDir, { recursive: true, force: true });
 	});
@@ -436,6 +441,41 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			quick.stdout,
 			"Restored snap-7 (chain wt-a1, generation 3, skipping the unacknowledged head generation 4, base base-1) in 412 ms: Atomic made a quick copy of the base image and applied 1.2 KiB of changes.",
 		);
+	});
+
+	it("base create shows each step on stderr, and says when it reused a base it made before", async () => {
+		restore.baseProgress = [
+			{ phase: "creating-image", bytes: 16 * 1024 * 1024 },
+			{ phase: "checking-out" },
+			{ phase: "reusing", baseId: "base-1" },
+		];
+		const base = { baseId: "base-1", imageFormat: "xfs-raw", compactBytes: 2048, head: "0123456789abcdef0123" };
+		restore.outcome = { base, localBasePath: "/cache/base.img", reused: true };
+		const args = ["base", "create", "--repo", "https://example.com/r.git", "--ref", "main"];
+		const reused = await run(args);
+		assert.equal(reused.code, 0, reused.stderr);
+		assert.equal(
+			reused.stderr,
+			[
+				"Creating a 16 MiB disk image...",
+				"Checking out https://example.com/r.git at main...",
+				"Base base-1 already holds this; reusing it...",
+			].join("\n"),
+		);
+		assert.equal(
+			reused.stdout,
+			"reused base base-1, prepared before from commit 0123456789ab (xfs-raw, 2.0 KiB stored, cached at /cache/base.img)",
+		);
+
+		const json = await run([...args, "--json"]);
+		assert.equal(json.code, 0, json.stderr);
+		assert.equal(json.stderr, "");
+		assert.deepEqual(JSON.parse(json.stdout), { base, localBasePath: "/cache/base.img", reused: true });
+
+		restore.baseProgress = [];
+		restore.outcome = { base, localBasePath: "/cache/base.img", reused: false };
+		const created = await run(args);
+		assert.equal(created.stdout, "created base base-1 (xfs-raw, 2.0 KiB stored, cached at /cache/base.img)");
 	});
 
 	it("a save with nothing changed says so instead of reporting a new snapshot", async () => {

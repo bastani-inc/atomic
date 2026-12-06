@@ -102,6 +102,7 @@ import {
 	type InitSnapshotWorktreeOptions,
 	type ListSnapshotGenerationsOptions,
 	type PrepareSnapshotBaseOptions,
+	type PrepareSnapshotBaseResult,
 	type SaveSnapshotOptions,
 	type SnapshotCheckpointContext,
 	SnapshotError,
@@ -1063,9 +1064,7 @@ const DEFINITE_REFUSAL_CODES: ReadonlySet<string> = new Set([
 	"credentials-expired",
 ]);
 
-export async function prepareSnapshotBase(
-	options: PrepareSnapshotBaseOptions,
-): Promise<{ readonly base: BlockdiffImageBaseRef; readonly localBasePath: string }> {
+export async function prepareSnapshotBase(options: PrepareSnapshotBaseOptions): Promise<PrepareSnapshotBaseResult> {
 	const config = await resolveEffectiveSnapshotConfig({
 		cwd: process.cwd(),
 		agentDir: options.agentDir,
@@ -1095,6 +1094,10 @@ export async function prepareSnapshotBase(
 			blueprintHash: options.blueprintHash,
 			mountController: options.mountController ?? options.snapshots?.mountController,
 			env: options.env,
+			// A source record's name is a digest of the repository and commit that storage can see and guess at; with
+			// client-side encryption, storage learns nothing about either, so bases aren't looked up by source there.
+			reuseSameSource: config.encryption?.mode !== "aes-256-gcm",
+			...(options.onProgress !== undefined ? { onProgress: options.onProgress } : {}),
 			signal: options.signal,
 		});
 	} catch (error) {

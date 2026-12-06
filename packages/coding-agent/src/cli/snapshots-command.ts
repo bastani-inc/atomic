@@ -43,7 +43,7 @@ import {
 	snapshotHeadInternal,
 	snapshotStatusInternal,
 } from "../core/snapshots/index.js";
-import type { SnapshotErrorCode, SnapshotStatusReport } from "../core/snapshots/types.js";
+import type { SnapshotBaseProgress, SnapshotErrorCode, SnapshotStatusReport } from "../core/snapshots/types.js";
 import { projectTrust } from "../core/storage/storage-status.js";
 
 const HELP = `Usage:
@@ -278,6 +278,30 @@ function untrustedProjectMessage(): string {
 		"This project is not trusted, so Atomic won't change its .atomic/settings.json. Open Atomic in this folder " +
 		"and choose to trust the project, or leave out --project to change your global settings."
 	);
+}
+
+/** The stderr line `base create` prints as each step of preparing a base starts. */
+function baseProgressLine(step: SnapshotBaseProgress, repo: string | undefined, ref: string | undefined): string {
+	switch (step.phase) {
+		case "copying-image":
+			return "Copying the source image...";
+		case "creating-image":
+			return `Creating a ${formatBytesHuman(step.bytes ?? 0)} disk image...`;
+		case "checking-out":
+			return `Checking out ${repo ?? "the repository"}${ref !== undefined ? ` at ${ref}` : ""}...`;
+		case "running-setup":
+			return "Running setup in the image...";
+		case "reusing":
+			return `Base ${step.baseId} already holds this; reusing it...`;
+		case "hashing":
+			return "Hashing the image (it reads the whole image, so a large one takes a while)...";
+		case "packing":
+			return "Packing the image for upload...";
+		case "uploading":
+			return `Uploading ${formatBytesHuman(step.bytes ?? 0)}...`;
+		case "caching":
+			return "Caching the base on this machine...";
+	}
 }
 
 /** A duration for people: milliseconds under a second, then seconds with one decimal ("10.2 s"). */
@@ -767,6 +791,9 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 					envHash,
 					agentDir: context.agentDir,
 					env: context.env,
+					...(asJson
+						? {}
+						: { onProgress: (step: SnapshotBaseProgress) => errOut(baseProgressLine(step, repoUrl, ref)) }),
 					snapshots: {
 						...(storageOverride ? { storage: storageOverride } : {}),
 						...(credFileOverride ? { credentialFile: credFileOverride } : {}),
@@ -775,10 +802,11 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 					},
 				});
 				if (asJson) {
-					out(JSON.stringify({ base: res.base, localBasePath: res.localBasePath }, null, 2));
+					out(JSON.stringify({ base: res.base, localBasePath: res.localBasePath, reused: res.reused }, null, 2));
 				} else {
+					const commit = res.base.head !== undefined ? ` from commit ${res.base.head.slice(0, 12)}` : "";
 					out(
-						`created base ${res.base.baseId} (${res.base.imageFormat}, ${formatBytesHuman(res.base.compactBytes)} stored, cached at ${res.localBasePath})`,
+						`${res.reused ? `reused base ${res.base.baseId}, prepared before${commit}` : `created base ${res.base.baseId}`} (${res.base.imageFormat}, ${formatBytesHuman(res.base.compactBytes)} stored, cached at ${res.localBasePath})`,
 					);
 				}
 				return 0;
