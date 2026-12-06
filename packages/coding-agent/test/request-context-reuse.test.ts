@@ -12,6 +12,7 @@ import {
 	ToolPairing,
 } from "../src/core/messages.ts";
 import { buildSessionProjection, SessionManager } from "../src/core/session-manager.ts";
+import { createHarness } from "./suite/harness.ts";
 
 // Each request of a conversation reuses what the previous request built. These tests drive the reuse through random
 // conversations and check after every step that it gives exactly what building everything again gives.
@@ -437,5 +438,27 @@ describe("the work of a request that follows another", () => {
 		read.clear();
 		conversion.convert([...messages, ...longConversation(1, 500)]);
 		expect(read.size).toBe(2);
+	});
+});
+
+describe("a session whose context goes through a projection transform it was given", () => {
+	it("hands the transform messages read anew, so a change it makes does not carry into the next refresh", async () => {
+		const harness = await createHarness({
+			initialContextTransform: (messages) => {
+				for (const message of messages)
+					if (message.role === "custom" && typeof message.content === "string") message.content += " (seen)";
+				return messages;
+			},
+		});
+		try {
+			await harness.sessionManager.appendCustomMessageEntry("notice", "a card", true);
+			const card = () =>
+				harness.session.messages.find((message) => message.role === "custom") as { content: string } | undefined;
+			harness.session.refreshContext();
+			harness.session.refreshContext();
+			expect(card()?.content).toBe("a card (seen)");
+		} finally {
+			await harness.cleanup();
+		}
 	});
 });

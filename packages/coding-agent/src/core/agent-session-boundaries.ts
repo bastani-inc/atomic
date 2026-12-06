@@ -40,18 +40,24 @@ type BoundaryKind = "turn_end" | "agent_before_settle";
  * transform; the durable transcript is never rewritten.
  */
 export function _projectFinalizedMessages(this: AgentSession): AgentMessage[] {
+	const reuse =
+		this._requestContextProjectionTransform === undefined && this._contextProjectionTransform === undefined;
 	return finalizeProjectedMessages(
 		this,
-		projectSessionMessages(this),
+		projectSessionMessages(this, reuse),
 		this._requestContextProjectionTransform,
-		this._requestToolPairing,
+		reuse ? this._requestToolPairing : undefined,
 	);
 }
 
-function projectSessionMessages(session: AgentSession): AgentMessage[] {
+/**
+ * The session's projected messages. With `reuse`, the request's own projection, whose cards and summaries stay the same
+ * objects from one request to the next. A session that hands its context to a projection transform it was given reads
+ * them anew: such a transform may change the messages it gets, and a change must not carry into the next request.
+ */
+function projectSessionMessages(session: AgentSession, reuse: boolean): AgentMessage[] {
 	const manager = session.sessionManager;
-	// The request's own projection, whose cards and summaries stay the same objects from one request to the next.
-	const projection = manager.buildRequestProjection?.() ?? manager.buildSessionProjection();
+	const projection = (reuse ? manager.buildRequestProjection?.() : undefined) ?? manager.buildSessionProjection();
 	for (const entry of projection.entries) {
 		for (const message of entry.messages) session._entryIdsByMessage.set(message, entry.sourceEntry.id);
 	}
@@ -112,12 +118,13 @@ function finalizeMessages(messages: AgentMessage[], inputs: FinalizeInputs): Age
 /** Refresh the public finalized transcript from the canonical session projection. */
 export function _refreshFinalizedContext(this: AgentSession): void {
 	const unpersisted = this.agent.state.messages.filter((message) => this._messagesAwaitingPersistence.has(message));
-	const projected = projectSessionMessages(this);
+	const reuse = this._contextProjectionTransform === undefined;
+	const projected = projectSessionMessages(this, reuse);
 	this.agent.state.messages = finalizeProjectedMessages(
 		this,
 		unpersisted.length === 0 ? projected : [...projected, ...unpersisted],
 		undefined,
-		this._requestToolPairing,
+		reuse ? this._requestToolPairing : undefined,
 		projected.length,
 	);
 }
