@@ -2,8 +2,8 @@
  * The local slot a save or restore writes: one worktree (its state folder of markers) and one target image path at a
  * time.
  *
- * - {@link lockWorktree}: one save, restore, rollback or fork of a worktree at a time, from before it reads the chain
- *   head to its end. {@link lockRestoreSlot}: a restore's target image as well. Both are operating-system advisory locks
+ * - {@link lockWorktree}: one init, save, restore, rollback or fork of a worktree at a time, from before it reads the
+ *   chain head or checks the folder to its end. {@link lockRestoreSlot}: a restore's target image as well. Both are operating-system advisory locks
  *   (`flock` on Unix, `LockFileEx` on Windows) on lock files that are never removed, so the kernel releases them when
  *   their holder dies; a file beside the worktree's lock names the process holding it.
  * - {@link moveNoReplace}: moves a file into place only while nothing is there (`renameat2(RENAME_NOREPLACE)`,
@@ -57,7 +57,7 @@ export function restoreWorktreeLockPath(stateDir: string): string {
 }
 
 /** What holds a worktree's lock. */
-export type WorktreeOperation = "save" | "restore";
+export type WorktreeOperation = "init" | "save" | "restore";
 
 /** The file beside the lock of the worktree whose markers live in `stateDir` that names the process holding it. */
 export function worktreeLockHolderPath(stateDir: string): string {
@@ -98,7 +98,7 @@ async function runningHolder(stateDir: string): Promise<WorktreeLockHolder | und
 			typeof holder.host !== "string" ||
 			!Number.isSafeInteger(holder.pid) ||
 			(holder.started !== undefined && typeof holder.started !== "string") ||
-			(holder.operation !== "save" && holder.operation !== "restore")
+			(holder.operation !== "init" && holder.operation !== "save" && holder.operation !== "restore")
 		) {
 			return undefined;
 		}
@@ -109,9 +109,9 @@ async function runningHolder(stateDir: string): Promise<WorktreeLockHolder | und
 }
 
 /**
- * Takes the lock of the worktree at `mountPoint`, whose markers live in `stateDir`, for one save or restore (a rollback
- * or fork into it is a restore), or refuses with `busy`, naming the process that holds it: one operation changes a
- * worktree at a time, from before it reads the chain head to its end.
+ * Takes the lock of the worktree at `mountPoint`, whose markers live in `stateDir`, for one init, save or restore (a
+ * rollback or fork into it is a restore), or refuses with `busy`, naming the process that holds it: one operation
+ * changes a worktree at a time, from before it reads the chain head or checks the folder to its end.
  */
 export async function lockWorktree(
 	mountPoint: string,
