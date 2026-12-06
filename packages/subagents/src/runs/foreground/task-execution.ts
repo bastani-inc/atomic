@@ -508,6 +508,7 @@ function taskTranscriptSource(
 		...(session.readHistory ? { readHistory: session.readHistory.bind(session) } : {}),
 		...(session.readHistoryChunks ? { readHistoryChunks: session.readHistoryChunks.bind(session) } : {}),
 		...(session.getFallbackEntries ? { getFallbackEntries: session.getFallbackEntries.bind(session) } : {}),
+		...(session.ownThroughId === undefined ? {} : { ownThroughId: session.ownThroughId }),
 		...(session.getEarlierCursor ? { getEarlierCursor: session.getEarlierCursor.bind(session) } : {}),
 		...(session.getEntrySeq ? { getEntrySeq: session.getEntrySeq.bind(session) } : {}),
 		...(session.entryReceipt ? { entryReceipt: session.entryReceipt.bind(session) } : {}),
