@@ -886,6 +886,65 @@ describe("the history search indexer", () => {
 			assert.ok(turns.indexOf(id) <= 2 * fresh.length, `${id} waited too long: ${turns.join(" ")}`);
 	});
 
+	it("forgets the earliest of more than 4,096 sessions that had turns, so its next turn comes ahead as a new session's", async () => {
+		const entries = (id: string, from: number, count: number): SessionEntry[] =>
+			Array.from({ length: count }, (_, index) => ({
+				type: "message",
+				id: `${id}-${from + index}`,
+				parentId: null,
+				timestamp: new Date(BASE + (from + index) * 1000).toISOString(),
+				message: { role: "user", content: `${id} entry ${from + index}`, timestamp: BASE + (from + index) * 1000 },
+			}));
+		const turns: string[] = [];
+		const index = store.searchIndex!;
+		const recording: SessionStore = new Proxy(store, {
+			get(target, key) {
+				if (key === "searchIndex")
+					return new Proxy(index, {
+						get(inner, name) {
+							if (name === "extend")
+								return (...args: Parameters<SessionSearchIndex["extend"]>) => {
+									if (turns.at(-1) !== args[0]) turns.push(args[0]);
+									return inner.extend(...args);
+								};
+							const value = Reflect.get(inner, name, inner);
+							return typeof value === "function" ? value.bind(inner) : value;
+						},
+					});
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const indexedTo = async (id: string, seq: number) => {
+			const started = performance.now();
+			while ((await coverageOf(store, id))?.indexedSeq !== seq) {
+				assert.ok(performance.now() - started < 90_000, `${id} was indexed to entry ${seq}`);
+				await sleep(10);
+			}
+		};
+		const indexing = startHistoryIndexing(recording)!;
+		try {
+			// "earliest" has its turn, then 4,096 more sessions have theirs, so it is the one forgotten.
+			await store.create(header("earliest", BASE), entries("earliest", 1, 2));
+			await indexedTo("earliest", 2);
+			const later = Array.from({ length: 4_096 }, (_, number) => `later${number}`);
+			for (const id of later) await store.create(header(id, BASE), entries(id, 1, 2));
+			await indexedTo(later.at(-1)!, 2);
+			// A turn of a session it remembers, so the next turn may go to a session's first.
+			await store.append(later.at(-1)!, entries(later.at(-1)!, 3, 1), { expectSeq: 2 });
+			await indexedTo(later.at(-1)!, 3);
+			turns.length = 0;
+			// A remembered session saves before the forgotten one, and both wait for the same turns.
+			await store.append(later[0]!, entries(later[0]!, 3, 1), { expectSeq: 2 });
+			await store.append("earliest", entries("earliest", 3, 1), { expectSeq: 2 });
+			await indexedTo(later[0]!, 3);
+			await indexedTo("earliest", 3);
+		} finally {
+			await indexing.stop();
+		}
+		assert.deepEqual(turns, ["earliest", "later0"]);
+	}, 150_000);
+
 	it("catches up older sessions in the background in one process at a time, newest first", async () => {
 		const next = random(37);
 		for (const [index, minute] of [20, 50, 10].entries()) {
