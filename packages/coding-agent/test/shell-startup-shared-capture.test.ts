@@ -1,8 +1,17 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import {
 	type CommandShellSetup,
@@ -81,11 +90,14 @@ function runWith(id: string, setup: CommandShellSetup | undefined, command: stri
 	return `${result.stdout}${result.stderr}`;
 }
 
-/** The replay file a setup's prefix sources. */
-function replayFileOf(setup: CommandShellSetup | undefined): string {
-	const match = /^\. '([^']+)'/.exec(setup?.prefix ?? "");
-	assert.ok(match, `no replay in ${setup?.prefix}`);
-	return match[1] ?? "";
+/** The replay files in session `id`'s own temp directory. */
+function replayFilesOf(id: string): string[] {
+	const dir = join(sandbox, `tmp-${id}`);
+	return existsSync(dir)
+		? readdirSync(dir)
+				.filter((name) => name.startsWith("shell-startup.sh-"))
+				.map((name) => join(dir, name))
+		: [];
 }
 
 describe.runIf(process.platform !== "win32")("sessions that start together share one read of the startup files", () => {
@@ -98,7 +110,7 @@ describe.runIf(process.platform !== "win32")("sessions that start together share
 		assert.equal(reads(), 1);
 		for (const [index, id] of ids.entries()) {
 			assert.equal(runWith(id, setups[index], "greet").trim(), "hello from bashrc");
-			assert.equal(dirname(replayFileOf(setups[index])), join(sandbox, `tmp-${id}`));
+			assert.equal(replayFilesOf(id).length, 1);
 		}
 	});
 
@@ -184,7 +196,8 @@ describe.runIf(process.platform !== "win32")("sessions that start together share
 		await first.dispose();
 
 		assert.equal(reads(), 1);
-		assert.ok(existsSync(replayFileOf(setup)));
+		assert.equal(replayFilesOf("s1").length, 0);
+		assert.equal(replayFilesOf("s2").length, 1);
 		assert.equal(runWith("s2", setup, "greet").trim(), "kept");
 	});
 });
