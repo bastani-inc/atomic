@@ -360,6 +360,87 @@ describe("one save or restore of a worktree at a time", () => {
 	});
 });
 
+describe("init of a worktree another operation is changing", () => {
+	test("init --force of a worktree a save is running on is refused as busy, naming the save", async () => {
+		const env = await savedChain();
+		writeImageBlock(env.imageA, BLOCK * 5, 0xbb);
+		let reached!: () => void;
+		const inside = new Promise<void>((resolve) => {
+			reached = resolve;
+		});
+		let finish!: () => void;
+		const held = new Promise<void>((resolve) => {
+			finish = resolve;
+		});
+		const saving = saveSnapshotInternal({
+			cwd: env.mountA,
+			chain: CHAIN,
+			onBeforeManifestPut: async () => {
+				reached();
+				await held;
+			},
+			...env.common,
+		});
+		await inside;
+		await assert.rejects(
+			initSnapshotWorktree({
+				cwd: env.mountA,
+				baseId: env.prepared.base.baseId,
+				chain: CHAIN,
+				force: true,
+				...env.common,
+			}),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "busy" &&
+				error.retryable === true &&
+				error.message ===
+					`Another save of the worktree at ${env.mountA} is running (atomic, pid ${process.pid}). Wait for it to ` +
+						"finish, then run the command again.",
+		);
+		finish();
+		const saved = await saving;
+		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+		assert.deepEqual(readImageSlice(env.imageA, BLOCK * 5), Buffer.alloc(BLOCK, 0xbb), "init left the image alone");
+	});
+
+	test("init into a folder a restore is mounting is refused as busy, naming the restore", async () => {
+		const env = await savedChain();
+		const mountB = env.sandbox.mount("b");
+		let reached!: () => void;
+		const inside = new Promise<void>((resolve) => {
+			reached = resolve;
+		});
+		let finish!: () => void;
+		const held = new Promise<void>((resolve) => {
+			finish = resolve;
+		});
+		const mount = env.mock.controller.mount.bind(env.mock.controller);
+		env.mock.controller.mount = async (context) => {
+			if (context.mountPoint === mountB) {
+				reached();
+				await held;
+			}
+			return mount(context);
+		};
+		const restoring = restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
+		await inside;
+		await assert.rejects(
+			initSnapshotWorktree({ cwd: mountB, baseId: env.prepared.base.baseId, chain: "c-other", ...env.common }),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "busy" &&
+				error.message ===
+					`Another restore of the worktree at ${mountB} is running (atomic, pid ${process.pid}). Wait for it to ` +
+						"finish, then run the command again.",
+		);
+		finish();
+		const restored = await restoring;
+		assert.equal(restored.status, "restored");
+		assert.equal((await markerOf(env.sandbox, mountB))?.chain, CHAIN);
+	});
+});
+
 describe("saving with an explicit base image", () => {
 	test("refuses a base file that is missing, not a file, the wrong size or the wrong content", async () => {
 		const env = await savedChain();

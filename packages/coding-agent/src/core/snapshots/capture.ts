@@ -98,7 +98,7 @@ import {
 } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import { ensurePrivateStateFolder } from "./private-state.js";
-import { lockWorktreeIfSetUp, publishNewFile, type RestoreSlotLock } from "./restore-slot.js";
+import { lockWorktree, lockWorktreeIfSetUp, publishNewFile, type RestoreSlotLock } from "./restore-slot.js";
 import { type TurnEndSupport, turnEndSupportForWorktree } from "./turn-end.js";
 import {
 	assertValidBaseId,
@@ -1342,6 +1342,7 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 		mountController: options.mountController ?? options.snapshots?.mountController,
 		mountHelper: config.mountHelper,
 	});
+	let worktreeLock: RestoreSlotLock | undefined;
 	const baseStore = await openSnapshotObjectStore(
 		baseStoreOpts ?? toOpenSnapshotObjectStoreOptions(config, options.env),
 	);
@@ -1362,6 +1363,8 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 		});
 
 		const { worktreeId, stateDir } = await resolveWorktreeStateDir(config.imageDir, mountPoint);
+		// No save or restore of the folder runs while init checks it, replaces its image and mounts it.
+		worktreeLock = await lockWorktree(mountPoint, stateDir, "init");
 		const alreadyMounted =
 			typeof controller.isMounted === "function" ? await controller.isMounted(mountPoint) : false;
 		if (!alreadyMounted && options.force !== true) {
@@ -1437,6 +1440,7 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 			baseCacheHit: ensured.cacheHit,
 		};
 	} finally {
+		worktreeLock?.release();
 		await baseStore.close();
 	}
 }
