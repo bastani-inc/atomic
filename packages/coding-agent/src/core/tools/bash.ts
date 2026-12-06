@@ -230,11 +230,24 @@ export interface BashOperations {
 		},
 	) => Promise<SupervisedCommandResult>;
 }
+/** Marks operations that run commands on this machine, where the tool can check a leading `cd`'s folder. */
+const RUNS_COMMANDS_HERE = Symbol("atomic.runsCommandsHere");
+
+/** `operations`, marked as running commands on this machine. Wrapping local operations keeps them local only through this. */
+export function runningCommandsHere<T extends object>(operations: T): T {
+	return Object.assign(operations, { [RUNS_COMMANDS_HERE]: true });
+}
+
+/** Whether a command runs on this machine: no operations, or ones marked by {@link runningCommandsHere}. */
+function runsCommandsHere(operations: object | undefined): boolean {
+	return operations === undefined || RUNS_COMMANDS_HERE in operations;
+}
+
 export function createLocalBashOperations(options?: {
 	shellPath?: string;
 	taskOwner?: SupervisedCommandOwner;
 }): BashOperations {
-	return {
+	return runningCommandsHere({
 		exec: async (command, cwd, { onData, signal, timeout, wait: rawWait, env, pty, heartbeatMs, description }) => {
 			const wait = validateBashWait(rawWait, !!options?.taskOwner);
 			if (timeout !== undefined) validateExplicitTimeoutSeconds(timeout);
@@ -375,7 +388,7 @@ export function createLocalBashOperations(options?: {
 				if (signal) signal.removeEventListener("abort", onAbort);
 			}
 		},
-	};
+	});
 }
 async function isEnterableDirectory(path: string): Promise<boolean> {
 	try {
@@ -587,7 +600,7 @@ export function createBashToolDefinition(
 			// Locally, a `cd` that bash would refuse runs as written so the command fails, or continues, as bash decides.
 			if (
 				strippedExpandedContext &&
-				!options?.operations &&
+				runsCommandsHere(options?.operations) &&
 				!(await isEnterableDirectory(strippedExpandedContext.cwd))
 			)
 				strippedExpandedContext = undefined;
