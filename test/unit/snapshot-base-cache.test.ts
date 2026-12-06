@@ -818,6 +818,38 @@ describe.skipIf(process.platform === "win32")("base create for a repository sour
 		);
 	});
 
+	test("with rebuild, a create whose source record another create changed meanwhile names no replaced base", async () => {
+		const sandbox = createSnapshotSandbox("atomic-base-rebuild-raced-");
+		const { repo } = gitRepo(sandbox.root);
+		const common = {
+			imageSizeBytes: IMAGE_BYTES,
+			snapshots: snapshotSettings(sandbox, controllerWithVolumeIds().controller),
+			agentDir: sandbox.agentDir,
+			env: { PATH: process.env.PATH ?? "" },
+			repoUrl: repo,
+			ref: "main",
+		};
+		const first = await prepareSnapshotBase(common);
+		const sources = join(sandbox.storeDir, "bases", "sources");
+		const [name] = readdirSync(sources);
+		const recordPath = join(sources, name!);
+		const rebuilt = await prepareSnapshotBase({
+			...common,
+			rebuild: true,
+			onProgress: (step) => {
+				// Another create rewrites the source's record while this one uploads its base.
+				if (step.phase !== "uploading") return;
+				const record = JSON.parse(readFileSync(recordPath, "utf8")) as Record<string, unknown>;
+				writeFileSync(recordPath, JSON.stringify({ ...record, createdAt: "2026-01-01T00:00:00.000Z" }));
+			},
+		});
+		assert.equal(rebuilt.reused, false);
+		assert.equal(rebuilt.replacedBaseId, undefined);
+		// The other create's record stays, so later creates still return the first base.
+		assert.equal((JSON.parse(readFileSync(recordPath, "utf8")) as { baseId: string }).baseId, first.base.baseId);
+		assert.equal((await prepareSnapshotBase(common)).base.baseId, first.base.baseId);
+	});
+
 	test("rebuild refuses a base that is never looked up by its source, before anything is made", async () => {
 		const sandbox = createSnapshotSandbox("atomic-base-rebuild-refused-");
 		const mock = controllerWithVolumeIds();

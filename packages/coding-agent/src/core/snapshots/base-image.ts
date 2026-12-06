@@ -1279,9 +1279,14 @@ export async function buildAndUploadSnapshotBase(
 				reused = true;
 			}
 		}
-		if (source !== undefined) {
-			await recordBaseForSource(store, source, base.baseId, staleSourceRecord, options.signal);
-		}
+		// Name the replaced base only when this create's record took its place: one another create wrote meanwhile stays.
+		const replaced =
+			source !== undefined &&
+			(await recordBaseForSource(store, source, base.baseId, staleSourceRecord, options.signal)) &&
+			replacedBaseId !== undefined &&
+			replacedBaseId !== base.baseId
+				? replacedBaseId
+				: undefined;
 
 		progress({ phase: "caching" });
 		const storeNamespace = (store as { readonly cacheNamespace?: string }).cacheNamespace ?? store.url;
@@ -1296,7 +1301,7 @@ export async function buildAndUploadSnapshotBase(
 			base,
 			localBasePath,
 			reused,
-			...(replacedBaseId !== undefined && replacedBaseId !== base.baseId ? { replacedBaseId } : {}),
+			...(replaced !== undefined ? { replacedBaseId: replaced } : {}),
 		};
 	} finally {
 		await rm(workDir, { recursive: true, force: true }).catch(() => {});
@@ -1411,7 +1416,8 @@ async function findBaseForSource(
 
 /**
  * Records `baseId` as the base made from `source`: only where no record exists yet, or in place of the `stale` one
- * read before, and only if that record is still unchanged. A record another create wrote meanwhile stays.
+ * read before, and only if that record is still unchanged. A record another create wrote meanwhile stays. Returns
+ * whether this call wrote the record.
  */
 async function recordBaseForSource(
 	store: SnapshotObjectStore,
@@ -1419,7 +1425,7 @@ async function recordBaseForSource(
 	baseId: string,
 	stale: SnapshotObjectMeta | undefined,
 	signal: AbortSignal | undefined,
-): Promise<void> {
+): Promise<boolean> {
 	const bytes = new TextEncoder().encode(
 		JSON.stringify({ version: 1, ...source, baseId, createdAt: new Date().toISOString() }),
 	);
@@ -1428,20 +1434,25 @@ async function recordBaseForSource(
 	try {
 		if (stale === undefined) {
 			try {
-				await store.putIfAbsent(key, bytes, put);
+				return (await store.putIfAbsent(key, bytes, put)).created;
 			} catch (error) {
 				// A store refuses a second, different record under the key: another create recorded its base first.
 				if ((await store.head(key, { signal })) === undefined) throw error;
+				return false;
 			}
-		} else if (store.putConditional !== undefined && (stale.etag !== undefined || stale.generation !== undefined)) {
+		}
+		if (store.putConditional !== undefined && (stale.etag !== undefined || stale.generation !== undefined)) {
 			await store.putConditional(key, bytes, {
 				...put,
 				...(stale.etag !== undefined ? { ifMatchEtag: stale.etag } : {}),
 				...(stale.generation !== undefined ? { ifGenerationMatch: stale.generation } : {}),
 			});
+			return true;
 		}
+		return false;
 	} catch (error) {
 		if (!isSnapshotStoreError(error) || error.code !== "precondition-failed") throw error;
+		return false;
 	}
 }
 
