@@ -801,7 +801,7 @@ async function savedFilesAtEntry(
 		requireStorageWhenEnabled: false,
 	});
 	if (!config.active) return undefined;
-	const { stateDir } = await resolveWorktreeStateDir(config.imageDir, session._cwd);
+	const { stateDir } = await resolveWorktreeStateDir(config.imageDir, session._cwd, config);
 	const [marker, stopped] = await Promise.all([readChainMarker(stateDir), readRestoreFilesMarker(stateDir)]);
 	if (marker === undefined) return undefined;
 	const pointer = await filesPointerAt(session, await landingEntryId(session, entryId), marker.chain);
