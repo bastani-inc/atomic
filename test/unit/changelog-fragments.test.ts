@@ -103,6 +103,20 @@ describe("changelog fragments", () => {
 		);
 	});
 
+	test("keeps a changelog's CRLF line ends, also inside a multi-line entry", () => {
+		const crlf = (text: string) => text.replace(/\n/gu, "\r\n");
+		const fragment = parseFragment("### Fixed\r\n\r\n- Second fix\r\n  over two lines\r\n", "a.md");
+		assert.equal(
+			addToUnreleased(crlf(changelog), [fragment]),
+			crlf(
+				changelog.replace(
+					"- Existing fix ([#1](https://example.test/1))\n",
+					"- Existing fix ([#1](https://example.test/1))\n- Second fix\n  over two lines\n",
+				),
+			),
+		);
+	});
+
 	test("fills an empty Unreleased section", () => {
 		const empty = "# Changelog\n\n## [Unreleased]\n\n## [0.10.31] - 2026-12-05\n\n### Fixed\n\n- Released fix\n";
 		assert.equal(

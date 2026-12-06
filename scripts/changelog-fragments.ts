@@ -108,7 +108,9 @@ export function findFragments(root: string): Map<string, string[]> {
  * in SECTIONS order. Text outside `## [Unreleased]` is returned unchanged.
  */
 export function addToUnreleased(changelog: string, fragments: readonly Fragment[]): string {
-	const lines = changelog.split("\n");
+	// A Windows checkout can have CRLF line ends: keep the file's own.
+	const eol = changelog.includes("\r\n") ? "\r\n" : "\n";
+	const lines = changelog.split(eol);
 	const start = lines.indexOf(UNRELEASED);
 	if (start < 0) throw new FragmentError(`the changelog has no "${UNRELEASED}" heading.`);
 	let end = lines.findIndex((line, index) => index > start && line.startsWith("## "));
@@ -140,7 +142,7 @@ export function addToUnreleased(changelog: string, fragments: readonly Fragment[
 				blocks.set(title, []);
 				order.push(title);
 			}
-			blocks.get(title)?.push(...entries);
+			blocks.get(title)?.push(...entries.map((entry) => entry.split("\n").join(eol)));
 		}
 	}
 	const rank = (title: string) => {
@@ -150,7 +152,7 @@ export function addToUnreleased(changelog: string, fragments: readonly Fragment[
 	const sorted = [...order].sort((a, b) => rank(a) - rank(b) || order.indexOf(a) - order.indexOf(b));
 	const rendered = [UNRELEASED, ""];
 	for (const title of sorted) rendered.push(`### ${title}`, "", ...(blocks.get(title) ?? []), "");
-	return [...lines.slice(0, start), ...rendered, ...lines.slice(end)].join("\n");
+	return [...lines.slice(0, start), ...rendered, ...lines.slice(end)].join(eol);
 }
 
 /**
