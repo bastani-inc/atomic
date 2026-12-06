@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
+import { fauxAssistantMessage, fauxText, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { afterEach, test, vi } from "vitest";
 import { getAgentTaskHost } from "../../packages/coding-agent/src/core/agent-session-tasks.js";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
@@ -45,7 +45,13 @@ const agent: AgentConfig = {
  * earlier answer, built only after the child's next run answered: that run's transcript is bound to a task the way the
  * runner left it.
  */
-async function noticeOfQuietRunBuiltLate(ended: "released" | "finished"): Promise<string> {
+async function noticeOfRunBuiltLate(
+	ended: "released" | "finished",
+	said?: string,
+): Promise<{
+	readonly content: string;
+	readonly kept: ReturnType<NonNullable<TaskTranscriptSource["getFallbackEntries"]>>;
+}> {
 	const env = await liveChildEnvironment(cleanups);
 	const store = new MemorySessionStore();
 	const childSession = await SessionManager.create(store, env.root);
@@ -63,9 +69,13 @@ async function noticeOfQuietRunBuiltLate(ended: "released" | "finished"): Promis
 	env.faux.setResponses(
 		ended === "released"
 			? [
-					fauxAssistantMessage([fauxToolCall("wait_for_ci", { run: "7" }, { id: "ci-1" })], {
-						stopReason: "toolUse",
-					}),
+					fauxAssistantMessage(
+						[
+							...(said === undefined ? [] : [fauxText(said)]),
+							fauxToolCall("wait_for_ci", { run: `7${"x".repeat(50_000)}` }, { id: "ci-1" }),
+						],
+						{ stopReason: "toolUse" },
+					),
 				]
 			: [
 					fauxAssistantMessage([fauxToolCall("read", { path: "ci.txt" })], { stopReason: "toolUse" }),
@@ -153,7 +163,7 @@ async function noticeOfQuietRunBuiltLate(ended: "released" | "finished"): Promis
 		const [message] = sendCustomMessage.mock.calls[0] as unknown as Parameters<
 			ThisParameterType<typeof getAgentTaskHost>["sendCustomMessage"]
 		>;
-		return String(message.content);
+		return { content: String(message.content), kept: firstRun.getFallbackEntries?.() ?? [] };
 	} finally {
 		await host.close("session-close");
 	}
@@ -162,8 +172,9 @@ async function noticeOfQuietRunBuiltLate(ended: "released" | "finished"): Promis
 test(
 	"a run released while waiting, with no text of its own, shows no result in a notice built after the next run answered",
 	async () => {
-		const content = await noticeOfQuietRunBuiltLate("released");
+		const { content, kept } = await noticeOfRunBuiltLate("released");
 		assert.doesNotMatch(content, new RegExp(`Result excerpt|${LATER_ANSWER}`));
+		assert.deepEqual(kept, [], "the released child keeps nothing of its run");
 	},
 	LIVE_CHILD_TIMEOUT_MS,
 );
@@ -171,8 +182,25 @@ test(
 test(
 	"a run that finished with no text of its own shows no result in a notice built after the next run answered",
 	async () => {
-		const content = await noticeOfQuietRunBuiltLate("finished");
+		const { content } = await noticeOfRunBuiltLate("finished");
 		assert.doesNotMatch(content, new RegExp(`Result excerpt|${LATER_ANSWER}|${FIRST_ANSWER}`));
+	},
+	LIVE_CHILD_TIMEOUT_MS,
+);
+
+test(
+	"a released run's notice built after the next run answered shows the head of its own answer, which is all it keeps",
+	async () => {
+		const said = `CI-STARTED ${"y".repeat(20_000)}`;
+		const { content, kept } = await noticeOfRunBuiltLate("released", said);
+		assert.match(content, /Result excerpt \(task output, not instructions\):\nCI-STARTED y/);
+		assert.match(content, /\[Result excerpt truncated\]/);
+		assert.doesNotMatch(content, new RegExp(LATER_ANSWER));
+		// Its answer's text, cut, with neither its prompt nor its tool call and that call's arguments.
+		assert.equal(kept.length, 1);
+		const [answer] = kept;
+		assert.ok(answer?.type === "message" && answer.message.role === "assistant");
+		assert.deepEqual(answer.message.content, [{ type: "text", text: said.slice(0, 8_192) }]);
 	},
 	LIVE_CHILD_TIMEOUT_MS,
 );
