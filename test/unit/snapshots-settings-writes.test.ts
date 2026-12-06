@@ -10,6 +10,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import { APP_NAME } from "../../packages/coding-agent/src/config.js";
+import { quoteShellWord } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { ProjectTrustStore } from "../../packages/coding-agent/src/core/trust-manager.js";
 
 /** These tests don't mount anything: the mount check `on` runs passes at once. */
@@ -188,7 +189,7 @@ describe("on, off and storage when trusted project settings override a global wr
 		assert.deepEqual(await cli(ws, ["storage", ws.storageUrl]), {
 			code: 0,
 			out: [
-				`Saved snapshot storage ${ws.storageUrl} (local) in global settings. The project settings in ${ws.projectFile} set another storage here; run \`${APP_NAME} snapshots storage --project ${ws.storageUrl}\` to use this one here too.`,
+				`Saved snapshot storage ${ws.storageUrl} (local) in global settings. The project settings in ${ws.projectFile} set another storage here; run \`${APP_NAME} snapshots storage --project ${quoteShellWord(ws.storageUrl)}\` to use this one here too.`,
 			],
 			err: [],
 		});
