@@ -61,20 +61,24 @@ function addConsumedIntercomMessageId(ids: Set<string>, entry: SessionEntry): vo
 
 /** What {@link ConsumedIntercomMessages} reads of a session. */
 export type ConsumedIntercomMessagesSession = Pick<ExtensionContext["sessionManager"], "getBranch"> &
-	Partial<Pick<ExtensionContext["sessionManager"], "getLeafId" | "getEntry" | "hasFullHistory">>;
+	Partial<Pick<ExtensionContext["sessionManager"], "getSessionId" | "getLeafId" | "hasFullHistory">>;
 
 /**
- * {@link consumedIntercomMessageIds} of a session's current branch, kept up to date as the branch grows. A busy session
- * asks for every arriving message, and again when it hands queued ones out; reading a long branch whole each time
- * stalled it. The branch is read whole once, then only the entries appended since are read: from the leaf back to the
- * leaf of the last answer. A leaf that does not lead back there (the branch moved or reset, or another session took
- * its place) or a change in how much of the session's history is loaded reads the branch whole again.
+ * {@link consumedIntercomMessageIds} of a session's current branch, kept as the branch grows. A busy session asks for
+ * every arriving message, and again when it hands queued ones out; a batch of messages saved together read a long
+ * branch whole once per message. Questions while the leaf stays where it was read nothing. Once the leaf moves, the
+ * branch is read again, and when it still starts with the very entries of the last read, only the entries after them
+ * are checked; anything else (the branch moved or reset, or its history was loaded or repaired) is checked whole.
+ * Another session, or the same handle on another session, starts anew.
  */
 export class ConsumedIntercomMessages {
 	private last:
 		| {
+				readonly session: ConsumedIntercomMessagesSession;
+				readonly sessionId: string | undefined;
 				readonly fullHistory: boolean | undefined;
-				leafId: string | null;
+				leafId: string | null | undefined;
+				branch: readonly SessionEntry[];
 				readonly ids: Set<string>;
 		  }
 		| undefined;
@@ -97,44 +101,36 @@ export class ConsumedIntercomMessages {
 			this.last = undefined;
 			return new Set();
 		}
-		const { getLeafId, getEntry } = session;
-		// A host without these reads (one an in-place update left running) is read whole each time, as before.
-		if (typeof getLeafId !== "function" || typeof getEntry !== "function") {
-			this.last = undefined;
-			return consumedIntercomMessageIds(session.getBranch());
-		}
+		const sessionId = session.getSessionId?.();
 		const fullHistory = session.hasFullHistory?.();
-		const leafId = getLeafId.call(session);
+		// A host without a leaf read (one an in-place update left running) reads the branch for every question, as before.
+		const leafId = session.getLeafId?.();
 		const last = this.last;
-		if (last !== undefined && last.fullHistory === fullHistory) {
-			const appended = entriesAfter((id) => getEntry.call(session, id), leafId, last.leafId);
-			if (appended !== undefined) {
-				for (const entry of appended) addConsumedIntercomMessageId(last.ids, entry);
-				last.leafId = leafId;
-				return last.ids;
-			}
+		const same =
+			last !== undefined &&
+			last.session === session &&
+			last.sessionId === sessionId &&
+			last.fullHistory === fullHistory;
+		if (same && leafId !== undefined && last.leafId === leafId) return last.ids;
+		const branch = session.getBranch();
+		if (same && startsWith(branch, last.branch)) {
+			for (let index = last.branch.length; index < branch.length; index++)
+				addConsumedIntercomMessageId(last.ids, branch[index]!);
+			last.leafId = leafId;
+			last.branch = branch;
+			return last.ids;
 		}
-		const ids = consumedIntercomMessageIds(session.getBranch());
-		this.last = { fullHistory, leafId, ids };
+		const ids = consumedIntercomMessageIds(branch);
+		this.last = { session, sessionId, fullHistory, leafId, branch, ids };
 		return ids;
 	}
 }
 
-/** The entries from `leafId` back to, and not including, `since`; undefined when `since` is not on that path. */
-function entriesAfter(
-	getEntry: (id: string) => SessionEntry | undefined,
-	leafId: string | null,
-	since: string | null,
-): SessionEntry[] | undefined {
-	const entries: SessionEntry[] = [];
-	for (let id = leafId; id !== since; ) {
-		if (id === null) return undefined;
-		const entry = getEntry(id);
-		if (entry === undefined) return undefined;
-		entries.push(entry);
-		id = entry.parentId;
-	}
-	return entries;
+/** Whether `branch` begins with the very entries of `prefix`, in order. */
+function startsWith(branch: readonly SessionEntry[], prefix: readonly SessionEntry[]): boolean {
+	if (branch.length < prefix.length) return false;
+	for (let index = 0; index < prefix.length; index++) if (branch[index] !== prefix[index]) return false;
+	return true;
 }
 
 /** Ids of saved messages handled without a card: a reply recorded by its waiting ask, or an explicit handled record. */

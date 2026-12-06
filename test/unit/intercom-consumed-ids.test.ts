@@ -1,11 +1,11 @@
 /**
  * A busy session queues each arriving Intercom message and asks, for each one and again when it hands queued ones out,
  * which messages its branch already shows. The answer follows the branch as it grows, moves and resets, and a long
- * session is not read whole for every message.
+ * session is not read for every message.
  */
 
 import assert from "node:assert/strict";
-import { SessionManager } from "@bastani/atomic";
+import { type SessionEntry, SessionManager } from "@bastani/atomic";
 import { test, vi } from "vitest";
 import { ConsumedIntercomMessages, consumedIntercomMessageIds } from "../../packages/intercom/durable-inbox.js";
 
@@ -52,34 +52,75 @@ test("the shown messages follow the branch as it grows, moves to an earlier entr
 	}
 });
 
-test("a session that keeps growing is read whole once, not once per arriving message", async () => {
+test("questions while the leaf stays put read nothing, and a grown branch is read once", async () => {
 	const manager = SessionManager.inMemory("/project");
 	for (let index = 0; index < SESSION_ENTRIES; index++) {
 		await manager.appendMessage({ role: "user", content: `turn ${index}`, timestamp: index });
 	}
 	const shown = new ConsumedIntercomMessages(() => manager);
 	const reads = vi.spyOn(manager, "getBranch");
-	for (let arrival = 0; arrival < ARRIVALS; arrival++) {
-		assert.equal(shown.ids().has(`m-${arrival}`), false);
-		await card(manager, `m-${arrival}`);
-		assert.equal(shown.ids().has(`m-${arrival}`), true);
-	}
-	assert.equal(reads.mock.calls.length, 1, "the branch is read whole once, then followed entry by entry");
+	// A batch of messages saved together is admitted one by one with the leaf where the save left it.
+	for (let arrival = 0; arrival < ARRIVALS; arrival++) assert.equal(shown.ids().has(`m-${arrival}`), false);
+	assert.equal(reads.mock.calls.length, 1, "the branch is read once for the whole batch");
+	await card(manager, "m-0");
+	for (let arrival = 0; arrival < ARRIVALS; arrival++) assert.equal(shown.ids().has("m-0"), true);
+	assert.equal(reads.mock.calls.length, 2, "a grown branch is read once more");
 });
 
-test("another session in the same place is read anew", async () => {
-	const first = SessionManager.inMemory("/project");
-	const second = SessionManager.inMemory("/project");
-	await card(first, "m-first");
-	await card(second, "m-second");
-	let current = first;
+/** A session whose branch is whatever `branch` says, as the session manager's own branch reads give it. */
+function scripted(sessionId: string, leafId: string, branch: () => SessionEntry[]) {
+	return { getSessionId: () => sessionId, getLeafId: () => leafId, hasFullHistory: () => true, getBranch: branch };
+}
+
+function shownCard(id: string, entryId: string, parentId: string | null): SessionEntry {
+	return {
+		type: "custom_message",
+		id: entryId,
+		parentId,
+		timestamp: new Date(0).toISOString(),
+		customType: "intercom_message",
+		content: `body ${id}`,
+		display: true,
+		details: { message: { id } },
+	};
+}
+
+test("another session is read anew, even with the same leaf id", () => {
+	const first = scripted("first", "leaf", () => [shownCard("m-first", "leaf", null)]);
+	const second = scripted("second", "leaf", () => [shownCard("m-second", "leaf", null)]);
+	let current: ReturnType<typeof scripted> = first;
 	const shown = new ConsumedIntercomMessages(() => current);
 	assert.deepEqual(sorted(shown.ids()), ["m-first"]);
 	current = second;
 	assert.deepEqual(sorted(shown.ids()), ["m-second"]);
+	// One handle that now holds another session.
+	let sessionId = "first";
+	let entries = [shownCard("m-first", "leaf", null)];
+	const handle = { ...first, getSessionId: () => sessionId, getBranch: () => entries };
+	const reused = new ConsumedIntercomMessages(() => handle);
+	assert.deepEqual(sorted(reused.ids()), ["m-first"]);
+	sessionId = "second";
+	entries = [shownCard("m-second", "leaf", null)];
+	assert.deepEqual(sorted(reused.ids()), ["m-second"]);
 });
 
-test("a session without leaf and entry reads is read whole each time, as before", async () => {
+test("a branch that no longer starts with the entries last read is read whole", () => {
+	const root = shownCard("m-root", "root", null);
+	const leaf = shownCard("m-leaf", "leaf", "root");
+	// The session's own branch read decides the path: here the leaf's recorded parent is not the entry before it.
+	let leafId = "leaf";
+	let branch: SessionEntry[] = [root, leaf];
+	const session = { ...scripted("s", "leaf", () => branch), getLeafId: () => leafId };
+	const shown = new ConsumedIntercomMessages(() => session);
+	assert.deepEqual(sorted(shown.ids()), ["m-leaf", "m-root"]);
+	const repaired = shownCard("m-repaired", "repaired", null);
+	const next = shownCard("m-next", "next", "leaf");
+	leafId = "next";
+	branch = [repaired, leaf, next];
+	assert.deepEqual(sorted(shown.ids()), ["m-leaf", "m-next", "m-repaired"]);
+});
+
+test("a session without a leaf read is read whole each time, as before", async () => {
 	const manager = SessionManager.inMemory("/project");
 	await card(manager, "m-1");
 	const session = { getBranch: () => manager.getBranch() };
