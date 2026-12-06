@@ -162,7 +162,7 @@ describe("client-side encrypted snapshot storage names objects without revealing
 				error instanceof SnapshotStoreError &&
 				error.code === "invalid-setting" &&
 				/earlier version of Atomic/u.test(error.message) &&
-				/new snapshot storage location/u.test(error.hint),
+				/new, empty snapshots\.storage location/u.test(error.hint),
 		);
 	});
 
@@ -255,5 +255,34 @@ describe("client-side encrypted snapshot storage names objects without revealing
 		const again = await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
 		assert.equal(again.created, true);
 		assert.deepEqual(await store.get(dataObjectKey(sha)), payload);
+	});
+
+	it("refuses another spelling of a protected namespace, which a store that ignores case would resolve to it", async () => {
+		const root = join(tempDir, "store");
+		const store = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(13));
+		const payload = bytes("plaintext someone tries to slip past the encryption");
+		const sha = sha256Bytes(payload);
+		const stored = store.storedObjectKey(dataObjectKey(sha));
+		const refused = (error: unknown) => error instanceof SnapshotStoreError && error.code === "invalid-key";
+		for (const key of [
+			stored.toUpperCase().replace(/[0-9A-F]{64}$/u, (name) => name.toLowerCase()),
+			`Data/Keyed/${stored.slice("data/keyed/".length)}`,
+			`data/SHA256/${sha.slice(0, 2)}/${sha}`,
+			"Manifests/snap-x.json",
+			"BASES/base-x.json",
+		]) {
+			await assert.rejects(
+				() => store.putIfAbsent(key, payload, { sha256: sha, size: payload.byteLength }),
+				refused,
+			);
+			await assert.rejects(() => store.get(key), refused);
+			await assert.rejects(() => store.getToFile(key, join(tempDir, "out.bin")), refused);
+			await assert.rejects(() => store.touch(key), refused);
+			await assert.rejects(() => store.head(key), refused);
+		}
+		assert.deepEqual(
+			(await filesUnder(root)).filter((name) => !name.startsWith(".")),
+			[],
+		);
 	});
 });

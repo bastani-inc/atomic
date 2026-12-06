@@ -374,7 +374,7 @@ export function decryptSnapshotPayload(
 	if (startsWithBytes(envelope, EARLIER_ENVELOPE_MAGIC)) {
 		mismatch(
 			`Snapshot object "${key}" was encrypted by an earlier version of Atomic, which stored encrypted objects under names this version doesn't read`,
-			"Point snapshots.storage at a new snapshot storage location, or empty this one, and save again.",
+			"Start over on a new, empty snapshots.storage location: prepare the base there with `atomic snapshots base create`, start a worktree from it with `atomic snapshots init`, and copy your files into it.",
 		);
 	}
 	if (envelope.byteLength < HEADER_BYTES) {
@@ -486,9 +486,27 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 	/**
 	 * Refuses reading or writing an object by its stored name, `data/keyed/...`: only listing, deleting and reading
 	 * its metadata may name it so, as collection does. Through that name an object would be read or written without
-	 * encryption.
+	 * encryption. Also refuses any spelling of Atomic's namespaces other than lowercase ASCII.
 	 */
 	private refuseStoredName(key: string, operation: string): void {
+		// A store whose file system ignores case (macOS, Windows) or folds Unicode would resolve `DATA/Keyed/...`,
+		// `Manifests/...` or `data/SHA256/...` to a protected object while the routing below didn't see it as one:
+		// Atomic's own namespaces are lowercase ASCII, so any other spelling of them is refused outright.
+		const [namespace = "", kind] = key.split("/");
+		if (
+			!/^[a-z0-9._-]*$/u.test(namespace) ||
+			(namespace === "data" && kind !== undefined && !/^[a-z0-9._-]*$/u.test(kind))
+		) {
+			throw new SnapshotStoreError({
+				code: "invalid-key",
+				storageUrl: this.url,
+				key,
+				operation,
+				summary: `"${key}" spells a snapshot storage namespace in other than lowercase ASCII`,
+				hint: "Name objects as Atomic does: data/sha256/..., manifests/..., bases/..., heads/... and locks/..., in lowercase.",
+				retryable: false,
+			});
+		}
 		if (!key.startsWith(KEYED_DATA_OBJECT_PREFIX)) return;
 		throw new SnapshotStoreError({
 			code: "invalid-key",
@@ -743,7 +761,9 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		});
 	}
 
-	head(key: string, options?: { readonly signal?: AbortSignal }): Promise<SnapshotObjectMeta | undefined> {
+	async head(key: string, options?: { readonly signal?: AbortSignal }): Promise<SnapshotObjectMeta | undefined> {
+		// Collection reads a keyed name's metadata, so only another spelling of a namespace is refused here.
+		if (!key.startsWith(KEYED_DATA_OBJECT_PREFIX)) this.refuseStoredName(key, "head");
 		return this.inner.head(this.storedObjectKey(key), options);
 	}
 
