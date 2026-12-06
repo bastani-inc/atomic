@@ -987,14 +987,13 @@ describe("quiescing an image for a save", () => {
 		);
 	});
 
+	// A controller that copies the image itself (Atomic's Windows controller, through a shadow copy) needs no quick copy
+	// of the image folder: see snapshot-windows-shadow-copy.test.ts.
 	test("refuses to pause a mounted worktree whose image folder cannot make a quick copy", async () => {
 		const { context, calls } = setup();
 		const probe = await probeQuickImageCopy(dirname(context.imagePath));
 		if (probe.supported) return;
-		for (const parts of [
-			{ freeze: true, thaw: true },
-			{ checkpoint: true, release: true },
-		]) {
+		for (const parts of [{ freeze: true, thaw: true }]) {
 			calls.length = 0;
 			await assert.rejects(
 				withQuiescedImage(
