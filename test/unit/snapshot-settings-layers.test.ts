@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
+import { CONFIG_DIR_NAMES } from "../../packages/coding-agent/src/config.js";
 import { resolveEffectiveSnapshotConfig } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { ProjectTrustStore } from "../../packages/coding-agent/src/core/trust-manager.ts";
 import { createSnapshotSandbox, removeSnapshotSandboxes } from "../helpers/snapshot-image-fixtures.js";
 
 afterEach(() => {
@@ -136,5 +139,37 @@ describe("snapshot settings passed by the SDK, the command line and RPC", () => 
 			(error: { code?: string; name?: string }) =>
 				error.name === "SnapshotError" && error.code === "invalid-setting",
 		);
+	});
+});
+
+describe("snapshot settings of a project's settings file", () => {
+	test("count only in a trusted project, and a file without them leaves the result the same either way", async () => {
+		const { sandbox, cwd, base } = setup();
+		writeFileSync(
+			join(sandbox.agentDir, "settings.json"),
+			JSON.stringify({ snapshots: { on: true, storage: sandbox.storeUrl, chain: "global-chain" } }),
+		);
+		const files = {
+			none: undefined,
+			"other settings": JSON.stringify({ theme: "dark" }),
+			"snapshot settings": JSON.stringify({ snapshots: { chain: "project-chain" } }),
+			unreadable: "{",
+			"not an object": "[]",
+		};
+		for (const dir of CONFIG_DIR_NAMES) {
+			for (const [file, content] of Object.entries(files)) {
+				for (const trusted of [true, false]) {
+					rmSync(cwd, { recursive: true, force: true });
+					mkdirSync(join(cwd, dir), { recursive: true });
+					if (content !== undefined) writeFileSync(join(cwd, dir, "settings.json"), content);
+					new ProjectTrustStore(sandbox.agentDir).set(cwd, trusted);
+
+					const config = await resolveEffectiveSnapshotConfig(base);
+
+					const expected = file === "snapshot settings" && trusted ? "project-chain" : "global-chain";
+					assert.equal(config.chain, expected, `${dir}/settings.json with ${file}, trusted: ${trusted}`);
+				}
+			}
+		}
 	});
 });

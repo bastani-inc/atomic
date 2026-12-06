@@ -16,7 +16,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BlockdiffActiveEngine } from "@bastani/atomic-natives";
-import { getAgentDir } from "../../config.js";
+import { getAgentDir, getProjectConfigPaths } from "../../config.js";
+import { parseJsonFileContent } from "../../utils/json.ts";
 import { SettingsManager } from "../settings-manager.ts";
 import {
 	DEFAULT_SNAPSHOT_GRACE_SECONDS,
@@ -378,6 +379,34 @@ async function projectTrustAsync(cwd: string, agentDir: string): Promise<boolean
 	return globalOnly.getDefaultProjectTrust() === "always";
 }
 
+/**
+ * Whether a project settings file of `cwd` sets snapshot settings, or can't be read or parsed to tell. Project trust only
+ * decides whether those settings count, so a project without any needs no trust lookup, which reads every folder above
+ * `cwd` (a subagent's start pays it for every child).
+ */
+async function projectMaySetSnapshots(cwd: string): Promise<boolean> {
+	const files = await Promise.all(
+		getProjectConfigPaths(cwd, "settings.json").map(async (path): Promise<boolean> => {
+			let text: string;
+			try {
+				text = await readFile(path, "utf8");
+			} catch (error) {
+				const code = (error as NodeJS.ErrnoException).code;
+				return code !== "ENOENT" && code !== "ENOTDIR";
+			}
+			try {
+				const settings = parseJsonFileContent(text);
+				return (
+					typeof settings !== "object" || settings === null || Array.isArray(settings) || "snapshots" in settings
+				);
+			} catch {
+				return true;
+			}
+		}),
+	);
+	return files.includes(true);
+}
+
 /** Whether snapshot settings may come from `cwd`'s `.atomic/settings.json`: the project layer is allowed and trusted. */
 async function projectSettingsTrusted(cwd: string, agentDir: string, env: NodeJS.ProcessEnv): Promise<boolean> {
 	const allowedSources = parseAllowedSettingsSources(env);
@@ -418,7 +447,9 @@ async function loadSnapshotSettingLayers(options: EffectiveSnapshotConfigOptions
 		allowedSources === undefined || allowedSources.has("global") || allowedSources.has("project");
 	let settings: SettingsManager;
 	if (readDiskSettings) {
-		const trusted = await projectSettingsTrusted(options.cwd, agentDir, env);
+		// Without project snapshot settings the project layer adds nothing here, trusted or not.
+		const trusted =
+			(await projectMaySetSnapshots(options.cwd)) && (await projectSettingsTrusted(options.cwd, agentDir, env));
 		settings = await SettingsManager.createAsync(options.cwd, agentDir, { projectTrusted: trusted });
 	} else {
 		settings = SettingsManager.inMemory();
