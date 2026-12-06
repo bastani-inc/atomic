@@ -11,13 +11,15 @@ use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
 	FILE_CREATE, FILE_DIRECTORY_FILE, FILE_DIRECTORY_INFORMATION, FILE_LINK_INFORMATION,
 	FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT,
-	FILE_SYNCHRONOUS_IO_NONALERT, FileDirectoryInformation, FileLinkInformation, NtCreateFile,
-	NtQueryDirectoryFile, NtSetInformationFile,
+	FILE_RENAME_INFORMATION, FILE_RENAME_POSIX_SEMANTICS, FILE_SYNCHRONOUS_IO_NONALERT,
+	FileDirectoryInformation, FileLinkInformation, FileRenameInformation, FileRenameInformationEx,
+	NtCreateFile, NtQueryDirectoryFile, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
 	HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, OBJ_CASE_INSENSITIVE, STATUS_ACCESS_DENIED,
 	STATUS_DELETE_PENDING, STATUS_DIRECTORY_NOT_EMPTY, STATUS_FILE_IS_A_DIRECTORY,
-	STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE, STATUS_NOT_A_DIRECTORY, STATUS_NOT_SAME_DEVICE,
+	STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE,
+	STATUS_NOT_A_DIRECTORY, STATUS_NOT_SAME_DEVICE, STATUS_NOT_SUPPORTED,
 	STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND,
 	STATUS_OBJECT_PATH_NOT_FOUND, STATUS_PRIVILEGE_NOT_HELD, STATUS_SHARING_VIOLATION,
 	STATUS_STOPPED_ON_SYMLINK, UNICODE_STRING,
@@ -28,10 +30,10 @@ use windows_sys::Win32::Storage::FileSystem::{
 	FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
 	FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
 	FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-	FILE_READ_DATA, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-	FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FileBasicInfo, FileDispositionInfo,
-	FileDispositionInfoEx, FileIdInfo, FileRenameInfo, FileRenameInfoEx, GetFileInformationByHandle,
-	GetFileInformationByHandleEx, OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle,
+	FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+	FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FileBasicInfo, FileDispositionInfo,
+	FileDispositionInfoEx, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+	OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 
@@ -45,8 +47,6 @@ const REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 const REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 /// `SYMLINK_FLAG_RELATIVE`.
 const SYMLINK_RELATIVE: u32 = 1;
-/// `FILE_RENAME_FLAG_POSIX_SEMANTICS`: the name is gone from the folder at once, as on Linux.
-const RENAME_POSIX_SEMANTICS: u32 = 2;
 const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
 /// 100-nanosecond intervals between 1601-01-01 and 1970-01-01.
 const EPOCH_DIFFERENCE_100NS: i128 = 116_444_736_000_000_000;
@@ -525,37 +525,43 @@ impl Folder {
 	pub fn move_into(&self, name: &str, to: &Folder, to_name: &str) -> FolderResult<()> {
 		let handle = open_relative(self.raw(), name, DELETE | FILE_READ_ATTRIBUTES, FILE_OPEN, 0, 0)?;
 		let target = to.raw();
-		let buffer = with_name::<FILE_RENAME_INFO>(to_name, |info, bytes| {
-			info.Anonymous.Flags = RENAME_POSIX_SEMANTICS;
-			info.RootDirectory = target;
-			info.FileNameLength = bytes;
+		// `SetFileInformationByHandle` turns the new name into a full path from the current folder, which a rename
+		// relative to `target` can't take (it fails with ERROR_INVALID_PARAMETER): the rename goes to the file system
+		// directly, as `link_into` does.
+		let rename = |class, fill: &dyn Fn(&mut FILE_RENAME_INFORMATION)| -> FolderResult<NTSTATUS> {
+			let buffer = with_name::<FILE_RENAME_INFORMATION>(to_name, |info, bytes| {
+				fill(info);
+				info.RootDirectory = target;
+				info.FileNameLength = bytes;
+			})?;
+			let mut io_status = IO_STATUS_BLOCK::default();
+			// SAFETY: `buffer` holds a FILE_RENAME_INFORMATION followed by the name.
+			Ok(unsafe {
+				NtSetInformationFile(
+					raw(&handle),
+					&mut io_status,
+					buffer.as_ptr().cast(),
+					(buffer.len() * 8) as u32,
+					class,
+				)
+			})
+		};
+		// POSIX semantics: the old name is gone from its folder at once, as on Linux.
+		let status = rename(FileRenameInformationEx, &|info| {
+			info.Anonymous.Flags = FILE_RENAME_POSIX_SEMANTICS
 		})?;
-		let length = (buffer.len() * 8) as u32;
-		// SAFETY: `buffer` holds a FILE_RENAME_INFO followed by the name.
-		if unsafe {
-			SetFileInformationByHandle(raw(&handle), FileRenameInfoEx, buffer.as_ptr().cast(), length)
-		} != 0
-		{
+		if status >= 0 {
 			return Ok(());
 		}
-		let error = io::Error::last_os_error();
-		if error.raw_os_error() != Some(87) {
-			return Err(win32_error(error));
+		if !matches!(
+			status,
+			STATUS_INVALID_INFO_CLASS | STATUS_NOT_SUPPORTED | STATUS_INVALID_PARAMETER
+		) {
+			return Err(status_error(status));
 		}
 		// Before Windows 10 1709 there is no extended rename; the classic one with ReplaceIfExists FALSE never replaces.
-		let buffer = with_name::<FILE_RENAME_INFO>(to_name, |info, bytes| {
-			info.Anonymous.ReplaceIfExists = 0;
-			info.RootDirectory = target;
-			info.FileNameLength = bytes;
-		})?;
-		// SAFETY: as above.
-		if unsafe {
-			SetFileInformationByHandle(raw(&handle), FileRenameInfo, buffer.as_ptr().cast(), length)
-		} == 0
-		{
-			return Err(last_error());
-		}
-		Ok(())
+		let status = rename(FileRenameInformation, &|info| info.Anonymous.ReplaceIfExists = 0)?;
+		if status < 0 { Err(status_error(status)) } else { Ok(()) }
 	}
 
 	pub fn link_into(&self, name: &str, to: &Folder, to_name: &str) -> FolderResult<()> {
