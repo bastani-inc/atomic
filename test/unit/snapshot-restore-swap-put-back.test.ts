@@ -166,6 +166,34 @@ describe("a restore that must put the worktree's image back only puts back and m
 		assert.equal(await readRestoreMarker(env.stateDir), undefined);
 	});
 
+	test("a failed mount that wrote to a first image restored into a folder keeps that image, and reports only the failure", async () => {
+		const env = await behindHeadWorktree();
+		const workC = join(dirname(env.workB), "work-c");
+		mkdirSync(workC, { recursive: true });
+		const message = "Mounting a disk image needs administrator rights on this machine.";
+		const controller = env.mount.controller;
+		const mount = controller.mount.bind(controller);
+		let written: Buffer | undefined;
+		let imageC = "";
+		controller.mount = async (request) => {
+			if (written !== undefined) return mount(request);
+			imageC = request.imagePath;
+			editWorktree(imageC, workC, BLOCK * 3, 0x5e);
+			written = readFileSync(imageC);
+			throw new SnapshotError({ code: "privileges", message, retryable: false });
+		};
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: workC, chain: CHAIN, ...env.common }),
+			(error) => error instanceof SnapshotError && error.code === "privileges" && error.message === message,
+		);
+
+		assert.ok(written !== undefined, "the new image was mounted");
+		assert.deepEqual(readFileSync(imageC), written, "the image the mount wrote to is kept");
+		assert.deepEqual(backupsBeside(imageC), []);
+		assert.equal(env.mount.mounted.has(resolve(workC)), false);
+	});
+
 	test("a file that took the moved-aside image's name is neither put in its place nor mounted", async () => {
 		const env = await behindHeadWorktree();
 		let backup = "";
