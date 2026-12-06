@@ -235,6 +235,27 @@ describe("docs facts check", () => {
 			]);
 		});
 
+		it("checks the flags in the first column of an Option or Flag table, not of other tables", () => {
+			const doc: DocFile = {
+				path: `${DOCS}/reference/cli.md`,
+				text: [
+					"| Option | Description |",
+					"| --- | --- |",
+					"| `--json`, `-j` | JSON output |",
+					"| `--no-toolz`, `-nt` | Disable every tool |",
+					"| `--old-flag` | Removed in 0.11 |",
+					"",
+					"| Option or variable | Description |",
+					"| --- | --- |",
+					"| `--ref <ref>` | An installer flag |",
+				].join("\n"),
+			};
+			const toolFacts = facts({ cliFlags: new Set(["--json", "--no-tools"]) });
+			assert.deepEqual(only(checkDocs(toolFacts, [doc]), "flag"), [
+				"4: `--no-toolz` is not parsed by any atomic command. Did you mean `--no-tools`?",
+			]);
+		});
+
 		it("checks a flag on the continuation line of a shell command", () => {
 			const doc: DocFile = {
 				path: `${DOCS}/storage.md`,

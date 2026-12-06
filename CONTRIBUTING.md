@@ -36,7 +36,7 @@ If you change a doc, or a setting, flag, environment variable, RPC command, or s
 
 ### Check docs against the code
 
-The docs facts check fails when a doc names a setting, `atomic` command or flag, environment variable, RPC command, slash command, extension event, keybinding, npm script, or repository path that the code doesn't have. It also fails when the code has a setting, environment variable, RPC command, or extension event that no doc names. It reads files as text and needs no build or network.
+The docs facts check fails when a doc names a setting, `atomic` command or flag, environment variable, RPC command, slash command, extension event, keybinding, npm script, or repository path that the code doesn't have. It also fails when the code has a setting, environment variable, RPC command, or extension event that no doc names. It checks flags in `atomic` commands, in code blocks and inline code, and in the first column of tables headed **Option** or **Flag**. It reads files as text and needs no build or network.
 
 Before you begin, install Bun 1.4.5 or later, as [Atomic development setup](DEV_SETUP.md) describes.
 
@@ -48,10 +48,10 @@ Before you begin, install Bun 1.4.5 or later, as [Atomic development setup](DEV_
 
    This runs the changelog mirror check, the link check, and the docs facts check. To run only the docs facts check, run `bun run scripts/check-docs-facts.ts` from `packages/coding-agent`.
 
-2. Fix each problem the check prints. Each line names the file and line, the check, the name that doesn't match, and the closest known name when there is one:
+2. Fix each problem the check prints. Each line names the file and line, the check, the name that doesn't match, and the closest known name when there is one. For example, a misspelled flag in the CLI reference's options table prints:
 
    ```text
-   packages/coding-agent/docs/settings.md:61: [setting coverage] `thinkingBudgets.low` is a settings key this page doesn't name. Name `low` in the `thinkingBudgets` row, or add it with the reason to docs-facts-exceptions.json (undocumentedSettings).
+   packages/coding-agent/docs/reference/cli.md:127: [flag] `--no-toolz` is not parsed by any atomic command. Did you mean `--no-tools`?
    ```
 
    Fix the doc when it's wrong, and fix the code when it lacks what the doc describes. A problem about a name that no doc mentions points at the code that defines or reads the name.

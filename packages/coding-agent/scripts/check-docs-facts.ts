@@ -6,7 +6,7 @@
  * source reads appears in the docs. It reads files as text and needs no build or network.
  *
  * Commands are read from shell code blocks and inline code that start with `atomic` (after any `NAME=value`
- * assignments), up to a pipe or command list. Not checked: commands run through another program (`npx`, `bunx`,
+ * assignments), up to a pipe or command list; flags also from the first column of tables headed "Option" or "Flag". Not checked: commands run through another program (`npx`, `bunx`,
  * `xargs`), inside `$(…)`, or built from shell variables; flag values; the meaning of prose around them; and, on the
  * docs site, `npm run` without `--workspace`, which is the reader's own project. Variables read only by tests,
  * including Rust code that only test builds compile (items and module files under a `cfg` that needs `test`), don't
@@ -579,6 +579,28 @@ function checkCommands(context: Context, doc: DocFile, line: Line): void {
 	}
 }
 
+/** Flags in the first column of a table headed "Option" or "Flag", as in the CLI reference, are `atomic` flags. */
+function checkFlagTables(context: Context, doc: DocFile, lines: readonly Line[]): void {
+	const { facts, exempt } = context;
+	for (const table of tablesOf(lines)) {
+		if (!/^(?:options?|flags?)$/i.test(table.header[0] ?? "")) continue;
+		for (const row of table.rows) {
+			if (REMOVAL_WORDS.test(row.cells.join(" "))) continue;
+			for (const span of codeSpans(row.cells[0] ?? "")) {
+				const flag = /^(--[a-z][a-z0-9]*(?:-[a-z0-9]+)*)(?:[=\s]|$)/.exec(span)?.[1];
+				if (flag === undefined || facts.cliFlags.has(flag) || exempt.covers("flags", flag)) continue;
+				report(
+					context,
+					doc.path,
+					row.line,
+					"flag",
+					`\`${flag}\` is not parsed by any atomic command.${didYouMean(flag, facts.cliFlags)}`,
+				);
+			}
+		}
+	}
+}
+
 function checkEnvVars(context: Context, doc: DocFile, line: Line): void {
 	if (REMOVAL_WORDS.test(line.text)) return;
 	const { facts, exempt } = context;
@@ -887,6 +909,7 @@ export function checkDocs(
 		if (doc.path === `${DOCS_DIR}/slash-commands.md`) checkSlashCommands(context, doc, lines);
 		if (doc.path === `${DOCS_DIR}/extensions/events.md`) checkEvents(context, doc, lines);
 		checkKeybindings(context, doc, lines);
+		checkFlagTables(context, doc, lines);
 		for (const line of lines) {
 			checkCommands(context, doc, line);
 			checkEnvVars(context, doc, line);
