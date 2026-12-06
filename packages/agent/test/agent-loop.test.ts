@@ -1505,6 +1505,7 @@ describe("agentLoop with AgentMessage", () => {
 		const lateSteering = createUserMessage("late steering");
 		const requests: AgentMessage[][] = [];
 		const takenBefore: number[] = [];
+		const preparedAgain: Array<boolean | undefined> = [];
 		let requestPreparations = 0;
 		const config: AgentLoopConfig = {
 			model: createModel(),
@@ -1514,8 +1515,9 @@ describe("agentLoop with AgentMessage", () => {
 				takenBefore.push(taken);
 				return queued.splice(0);
 			},
-			prepareRequest: () => {
+			prepareRequest: (request) => {
 				requestPreparations++;
+				preparedAgain.push(request.again);
 				// The steer is accepted after this request's context was built, before it is sent.
 				if (requestPreparations === 1) queued.push(lateSteering);
 			},
@@ -1544,6 +1546,7 @@ describe("agentLoop with AgentMessage", () => {
 		expect(requests).toHaveLength(1);
 		expect(requests[0]!.filter((message) => message === lateSteering)).toHaveLength(1);
 		expect(requestPreparations).toBe(2);
+		expect(preparedAgain).toEqual([undefined, true]);
 		expect(takenBefore).toEqual([0, 1]);
 	});
 

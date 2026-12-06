@@ -138,7 +138,7 @@ Each provider turn follows this exact sequence:
 ```text
 selected input events
 -> prepareRequest          (before every request, including turn 1)
--> late steering           (steers queued meanwhile join this request; prepareRequest runs again)
+-> late steering           (steers queued meanwhile join this request; prepareRequest runs again, up to 3 times)
 -> provider response
 -> tool results
 -> finishTurn              (before turn_end; decides continue / end / default)
@@ -152,7 +152,7 @@ The following table summarizes the three turn lifecycle hooks:
 
 | Hook | When it runs | Return shape | Use it for |
 | --- | --- | --- | --- |
-| `prepareRequest` | Immediately before every conversational provider request (including the first), after pending messages emit; doesn't poll queues itself. A steer queued while it ran joins the same request: on an `Agent`, every such steer in `"all"` steering mode, and in one-at-a-time mode one when the boundary took no message. The steer emits its message events, and `prepareRequest` runs again. Steering the boundary held back waits for the next one, as before. | `AgentRequestUpdate` (`{ context?, model?, thinkingLevel? }`) or `undefined` | Installing canonical persisted context, model, or thinking level for the request. |
+| `prepareRequest` | Immediately before every conversational provider request (including the first), after pending messages emit; doesn't poll queues itself. A steer queued while it ran joins the same request: on an `Agent`, every such steer in `"all"` steering mode, and in one-at-a-time mode one when the boundary took no message. The steer emits its message events, and `prepareRequest` runs again for the same request, with `again: true`. This happens at most 3 times per request; a steer queued after the last time waits for the next boundary, as does steering the boundary held back. | `AgentRequestUpdate` (`{ context?, model?, thinkingLevel? }`) or `undefined` | Installing canonical persisted context, model, or thinking level for the request. |
 | `finishTurn` | After the assistant message and all tool results finalize, before `turn_end` (runs on normal, error, and aborted responses). | `{ action: "continue" } \| { action: "end" } \| undefined` | Stopping a run immediately after `turn_end` without polling queues (`"end"`), or guaranteeing one more request on a normal response (`"continue"`), except after a run of identical failed calls (see [Repeated failures](#repeated-failures)). |
 | `prepareNextTurn` / `prepareNextTurnWithContext` | After `turn_end` only when the loop starts another turn, immediately before the next turn begins. | `AgentLoopTurnUpdate` (`{ context?, messages?, model?, thinkingLevel? }`) or `undefined` | Swapping context, model, or thinking level, or appending lifecycle-emitted `messages` between turns (for example, post-turn compaction). |
 

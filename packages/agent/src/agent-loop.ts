@@ -228,12 +228,13 @@ async function runLoop(
 			}
 			pendingMessages = [];
 
-			const prepareRequest = async () => {
+			const prepareRequest = async (again: boolean) => {
 				const requestUpdate = await config.prepareRequest?.(
 					{
 						context: currentContext,
 						model: config.model,
 						thinkingLevel: config.reasoning ?? "off",
+						...(again ? { again } : {}),
 					},
 					signal,
 				);
@@ -251,7 +252,7 @@ async function runLoop(
 					};
 				}
 			};
-			await prepareRequest();
+			await prepareRequest(false);
 			// Steering accepted while the request was prepared joins it, rather than missing it for the next boundary.
 			for (let pass = 0; pass < LATE_STEERING_PASSES && config.getSteeringMessagesBeforeRequest; pass++) {
 				const late = await config.getSteeringMessagesBeforeRequest(taken);
@@ -263,7 +264,7 @@ async function runLoop(
 					newMessages.push(message);
 				}
 				taken += late.length;
-				await prepareRequest();
+				await prepareRequest(true);
 			}
 
 			// Stream assistant response
