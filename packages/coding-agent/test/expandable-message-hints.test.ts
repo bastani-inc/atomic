@@ -1,7 +1,7 @@
 import { getKeybindings, setKeybindings, type TUI, type TuiMouseEvent } from "@bastani/atomic-tui";
 import { afterEach, beforeAll, describe, expect, test } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
-import { renderTodoResult } from "../src/core/tools/todos-render.ts";
+import { createTodoToolDefinition } from "../src/core/tools/todos.ts";
 import { BashExecutionComponent } from "../src/modes/interactive/components/bash-execution.ts";
 import { BranchSummaryMessageComponent } from "../src/modes/interactive/components/branch-summary-message.ts";
 import { CompactionBoundaryMessageComponent } from "../src/modes/interactive/components/compaction-boundary-message.ts";
@@ -112,7 +112,8 @@ describe("unbound expandable message hints", () => {
 		expect(collapsedBash).toContain("line 25");
 		noExpandAffordance(collapsedBash);
 
-		const todo = renderTodoResult(
+		// The todo tool's block, as its shared tool-block renderer draws it in the transcript.
+		const todo = createTodoToolDefinition(process.cwd()).renderResult!(
 			{
 				content: [{ type: "text", text: "todo" }],
 				details: {
@@ -129,9 +130,24 @@ describe("unbound expandable message hints", () => {
 			},
 			{ expanded: false, isPartial: false },
 			theme,
+			{
+				args: {},
+				toolCallId: "call",
+				invalidate: () => {},
+				lastComponent: undefined,
+				state: {},
+				cwd: process.cwd(),
+				executionStarted: true,
+				argsComplete: true,
+				isPartial: false,
+				expanded: false,
+				showImages: false,
+				isError: false,
+				durationMs: 1,
+			} as never,
 		);
 		const collapsedTodo = stripAnsi(todo.render(120).join("\n"));
-		expect(collapsedTodo).toContain("Investigate");
+		expect(collapsedTodo).toContain("TODO-abcdef12");
 		noExpandAffordance(collapsedTodo);
 	});
 });

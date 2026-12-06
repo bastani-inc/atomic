@@ -1,15 +1,14 @@
 import { constants as fsConstants } from "node:fs";
 import { open as fsOpen, stat as fsStat } from "node:fs/promises";
-import { join, relative, resolve as resolvePath, sep } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@bastani/atomic-agent-core";
 import { type Static, Type } from "@bastani/atomic-ai/utils/typebox/index";
 import { Value } from "@bastani/atomic-ai/utils/typebox/value";
-import { Text } from "@bastani/atomic-tui";
-import { isPathInside } from "../../utils/path-inside.ts";
+import { formatPathRelativeToCwdOrAbsolute } from "../../utils/paths.ts";
 import { experimentalToolSamplingProperty } from "../experimental.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import type { WaitPolicy } from "../tasks/contracts.js";
-import { withBuiltinToolBlockRenderers } from "./builtin-renderers.js";
+import { withBuiltinToolBlockRenderers, withoutBlockRenderers } from "./builtin-renderers.js";
 import { literalPathLike, normalizePathLikeInput, splitPathLikeGlob } from "./glob-path-utils.ts";
 import { createGrepToolDefinition, type GrepToolOptions } from "./grep.ts";
 import { originalHistoryNote } from "./history-search-wire.js";
@@ -23,7 +22,6 @@ import {
 	waitForHistoryTask,
 } from "./history-tasks.ts";
 import { pathExists, resolveToCwdAsync } from "./path-utils.ts";
-import { invalidArgText, shortenPath, str } from "./render-utils.ts";
 import {
 	type InternalResourceContext,
 	isInternalUrl,
@@ -41,7 +39,7 @@ import { buildSearchDetails, type SearchToolDetails } from "./search-details.ts"
 import { filterSearchOutputByLineRange, type SearchLineRange, splitLineRangeSelector } from "./search-line-ranges.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, formatSize, truncateHead } from "./truncate.ts";
-import { isPlainObject, observationWaitSchema, showsAsWait, waitableCallIntent } from "./wait-args.js";
+import { isPlainObject, observationWaitSchema, waitableCallIntent } from "./wait-args.js";
 
 export type { SearchToolDetails } from "./search-details.ts";
 
@@ -451,12 +449,6 @@ function isVirtualSearchTarget(target: SearchTarget | undefined): boolean {
 	return !!(target?.archive || target?.sqlite || target?.internal);
 }
 
-function displaySearchPath(absolutePath: string, cwd: string): string {
-	const relativePath = relative(cwd, absolutePath);
-	const displayPath = relativePath && isPathInside(cwd, absolutePath) ? relativePath : absolutePath;
-	return displayPath.split(sep).join("/");
-}
-
 /** Rewrite grep's search-root-relative paths in `text` so every row names its file relative to `cwd`. */
 async function cwdRelativeSearchOutput(text: string, cwd: string, targetPath: string): Promise<string> {
 	const groups = groupSearchOutput(text);
@@ -469,7 +461,7 @@ async function cwdRelativeSearchOutput(text: string, cwd: string, targetPath: st
 	for (const group of groups) {
 		const rootPath = targetIsFile ? searchRoot : join(searchRoot, group.path);
 		const absolutePath = (await pathExists(rootPath)) ? rootPath : resolvePath(cwd, group.path);
-		displayPaths.set(group.path, displaySearchPath(absolutePath, cwd));
+		displayPaths.set(group.path, formatPathRelativeToCwdOrAbsolute(absolutePath, cwd));
 	}
 	return text
 		.split("\n")
@@ -603,39 +595,6 @@ function dedupeRenderedSearchOutput(content: string): string {
 		out.push(line);
 	}
 	return out.join("\n");
-}
-function formatSearchCall(
-	args:
-		| {
-				pattern?: string;
-				path?: string;
-				paths?: string | string[] | null;
-				glob?: string;
-				limit?: number;
-				action?: string;
-				id?: string;
-		  }
-		| undefined,
-	theme: typeof import("../../modes/interactive/theme/theme.js").theme,
-): string {
-	if (showsAsWait(args, "pattern", HistoryTaskRegistry.isTaskId)) {
-		return `${theme.fg("toolTitle", theme.bold("search wait"))} ${theme.fg("accent", str(args?.id) || "...")}`;
-	}
-	const pattern = str(args?.pattern);
-	const rawPaths = Array.isArray(args?.paths) ? args.paths.join(", ") : args?.paths;
-	const rawPath = str(args?.path ?? rawPaths);
-	const path = rawPath !== null ? shortenPath(rawPath || ".") : null;
-	const glob = str(args?.glob);
-	const limit = args?.limit;
-	const invalidArg = invalidArgText(theme);
-	let text =
-		theme.fg("toolTitle", theme.bold("search")) +
-		" " +
-		(pattern === null ? invalidArg : theme.fg("accent", `/${pattern || ""}/`)) +
-		theme.fg("toolOutput", ` in ${path === null ? invalidArg : path}`);
-	if (glob) text += theme.fg("toolOutput", ` (${glob})`);
-	if (limit !== undefined) text += theme.fg("toolOutput", ` limit ${limit}`);
-	return text;
 }
 
 export function createSearchToolDefinition(
@@ -1014,7 +973,7 @@ export function createSearchToolDefinition(
 		};
 	};
 	return withBuiltinToolBlockRenderers<ToolDefinition<typeof searchSchema, SearchToolDetails | undefined>>({
-		...grepDefinition,
+		...withoutBlockRenderers(grepDefinition),
 		name: "search",
 		label: "search",
 		description:
@@ -1044,11 +1003,6 @@ export function createSearchToolDefinition(
 					run: (callSignal) => runSearch(toolCallId, params, callSignal, onUpdate, ctx),
 				}),
 			);
-		},
-		renderCall(args, theme, context) {
-			const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-			text.setText(formatSearchCall(args, theme));
-			return text;
 		},
 	});
 }

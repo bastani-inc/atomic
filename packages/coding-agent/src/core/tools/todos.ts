@@ -15,7 +15,6 @@ import type { ToolDefinition } from "../extensions/types.ts";
 import { withBuiltinToolBlockRenderers } from "./builtin-renderers.js";
 import { executeTodoToolAction } from "./todos-execute.ts";
 import { getTodosDirLabel } from "./todos-paths.ts";
-import { renderTodoCall, renderTodoResult } from "./todos-render.ts";
 import { TodoParams, type TodoToolDetails } from "./todos-types.ts";
 
 export type { TodoToolDetails } from "./todos-types.ts";
@@ -44,7 +43,5 @@ export function createTodoToolDefinition(
 		parameters: TodoParams,
 		promptGuidelines: [...todoToolSystemPromptContribution.guidelines],
 		execute: (_toolCallId, params, _signal, _onUpdate, ctx) => executeTodoToolAction(params, ctx),
-		renderCall: renderTodoCall,
-		renderResult: renderTodoResult,
 	});
 }

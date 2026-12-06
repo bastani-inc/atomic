@@ -3,21 +3,18 @@ import path, { type PlatformPath } from "node:path";
 import type { AgentTool } from "@bastani/atomic-agent-core";
 import { type Static, Type } from "@bastani/atomic-ai/utils/typebox/index";
 import { type LongTimeout, setLongTimeout } from "@bastani/atomic-timers";
-import { Text } from "@bastani/atomic-tui";
 import { Minimatch } from "minimatch";
-import { parenthesizedKeyHint } from "../../modes/interactive/components/keybinding-hints.js";
 import { createChildProcessEnvironment } from "../../utils/child-process.ts";
 import { spawnHostProcess } from "../../utils/host-spawn.ts";
 import { attachLineReader } from "../../utils/lines.ts";
 import type { ManagedToolError } from "../../utils/managed-tool-errors.ts";
 import { ensureTool } from "../../utils/tools-manager.ts";
 import { experimentalToolSamplingProperty } from "../experimental.ts";
-import type { ExtensionContext, ToolDefinition, ToolRenderResultOptions } from "../extensions/types.ts";
+import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import { withBuiltinToolBlockRenderers } from "./builtin-renderers.js";
 import { FileToolAbortedError } from "./file-tool-errors.ts";
 import { literalPathLike, normalizePathLikeInput, splitPathLikeGlob } from "./glob-path-utils.ts";
 import { pathExists, resolveToCwdAsync } from "./path-utils.ts";
-import { getTextOutput } from "./render-utils.ts";
 import { type InternalResourceContext, isInternalUrl, resolveInternalSelector } from "./resource-selectors.ts";
 import { loadNativeSearchBinding } from "./search-native.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -388,59 +385,7 @@ export interface FindToolOptions {
 	/** Custom operations for find. Default: local filesystem plus fd */
 	operations?: FindOperations;
 }
-function stripTrailingForwardSlashes(value: string): string {
-	let end = value.length;
-	while (end > 0 && value[end - 1] === "/") end--;
-	return value.slice(0, end);
-}
 
-function formatFindCall(
-	args: { paths?: string[]; limit?: number } | undefined,
-	theme: typeof import("../../modes/interactive/theme/theme.js").theme,
-): string {
-	const paths = Array.isArray(args?.paths)
-		? args.paths
-				.map((item) => (splitPathLikeGlob(item).glob ? item : `${stripTrailingForwardSlashes(item)}/**/*`))
-				.join(", ")
-		: "<paths>";
-	let text = `${theme.fg("toolTitle", theme.bold("find"))} ${theme.fg("accent", paths)}`;
-	if (args?.limit !== undefined) text += theme.fg("toolOutput", ` (limit ${args.limit})`);
-	return text;
-}
-function formatFindResult(
-	result: {
-		content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
-		details?: FindToolDetails;
-	},
-	options: ToolRenderResultOptions,
-	theme: typeof import("../../modes/interactive/theme/theme.js").theme,
-	showImages: boolean,
-): string {
-	const output = getTextOutput(result, showImages).trim();
-	let text = "";
-	if (output) {
-		const lines = output.split("\n");
-		const maxLines = options.expanded ? lines.length : 20;
-		const displayLines = lines.slice(0, maxLines);
-		const remaining = lines.length - maxLines;
-		text += `\n${displayLines.map((line) => theme.fg("toolOutput", line)).join("\n")}`;
-		if (remaining > 0) {
-			text +=
-				theme.fg("muted", "\n... ") + parenthesizedKeyHint("app.tools.expand", "Expand", `${remaining} more lines`);
-		}
-	}
-	const resultLimit = result.details?.resultLimitReached;
-	const truncation = result.details?.truncation;
-	const timedOut = result.details?.timedOut;
-	if (resultLimit || truncation?.truncated || timedOut) {
-		const warnings: string[] = [];
-		if (resultLimit) warnings.push(`${resultLimit} results limit`);
-		if (timedOut) warnings.push("timeout");
-		if (truncation?.truncated) warnings.push(`${formatSize(truncation.maxBytes ?? DEFAULT_MAX_BYTES)} limit`);
-		text += `\n${theme.fg("warning", `[Truncated: ${warnings.join(", ")}]`)}`;
-	}
-	return text;
-}
 export function createFindToolDefinition(
 	cwd: string,
 	options?: FindToolOptions,
@@ -864,16 +809,6 @@ export function createFindToolDefinition(
 					}
 				})();
 			});
-		},
-		renderCall(args, theme, context) {
-			const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-			text.setText(formatFindCall(args, theme));
-			return text;
-		},
-		renderResult(result, options, theme, context) {
-			const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-			text.setText(formatFindResult(result, options, theme, context.showImages));
-			return text;
 		},
 	});
 }
