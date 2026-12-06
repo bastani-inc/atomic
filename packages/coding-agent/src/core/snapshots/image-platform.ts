@@ -2357,47 +2357,138 @@ function unescapeMountInfoPath(path: string): string {
 	return path.replace(/\\([0-7]{3})/gu, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
 }
 
+/** Undoes the escapes a property list writes for `&`, `<`, `>`, `"` and `'`. */
+function unescapePlistText(text: string): string {
+	return text
+		.replace(/&lt;/gu, "<")
+		.replace(/&gt;/gu, ">")
+		.replace(/&quot;/gu, '"')
+		.replace(/&apos;/gu, "'")
+		.replace(/&amp;/gu, "&");
+}
+
 /**
- * Detaches the read-only copy of `imagePath` still attached at `folder` (`attachImageReadOnly` attached it there, and
- * the process that did ended before it could detach it). Nothing happens when nothing is attached there; anything else
- * attached there, or a `folder` that is a link, is refused rather than detached. On macOS and Windows a copy still
- * attached is refused too: only an empty folder passes.
+ * The disk images `hdiutil info -plist` lists as attached, each with its devices (the whole disk first) and the folders
+ * its volumes are mounted at. Within one image's entry `image-path` comes before `system-entities`, which holds its
+ * `dev-entry` and `mount-point` values.
  */
-export async function detachLeftoverReadOnlyCopy(folder: string, imagePath: string): Promise<void> {
+export function attachedDiskImages(
+	plist: string,
+): Array<{ readonly imagePath: string; readonly devices: string[]; readonly mountPoints: string[] }> {
+	return plist
+		.split("<key>image-path</key>")
+		.slice(1)
+		.flatMap((chunk) => {
+			const imagePath = /^\s*<string>([^<]*)<\/string>/u.exec(chunk)?.[1];
+			if (imagePath === undefined) return [];
+			const values = (key: string) =>
+				[...chunk.matchAll(new RegExp(`<key>${key}</key>\\s*<string>([^<]*)</string>`, "gu"))].map((match) =>
+					unescapePlistText(match[1]!),
+				);
+			return [
+				{
+					imagePath: unescapePlistText(imagePath),
+					devices: values("dev-entry"),
+					mountPoints: values("mount-point"),
+				},
+			];
+		});
+}
+
+/** The command a person runs to detach a copy Atomic left attached at `folder` from `imagePath`. */
+export function detachCopyCommand(
+	folder: string,
+	imagePath: string,
+	platform: NodeJS.Platform = process.platform,
+): string {
+	if (platform === "darwin") return `hdiutil detach ${quoteShellWord(folder, platform)}`;
+	if (platform === "win32") return `Dismount-DiskImage -ImagePath ${quoteShellWord(imagePath, platform)}`;
+	return `sudo umount ${quoteShellWord(folder, platform)}`;
+}
+
+/**
+ * Detaches the read-only copy of `imagePath` that `attachImageReadOnly` attached at `folder` and that is still
+ * attached because the process that attached it ended first. Returns whether it detached one; nothing happens when
+ * nothing is attached there. Anything else attached there, or a `folder` that is a link, is refused (an error saying
+ * so) rather than detached:
+ *
+ * - Linux: exactly one read-only file system mounted at the folder, from a loop device backed by `imagePath`.
+ * - macOS: `hdiutil info` shows `imagePath` attached, and nothing else is mounted at the folder.
+ * - Windows: Windows lists `imagePath` as attached; the folder's mount of it is removed, then the image detached.
+ */
+export async function detachLeftoverReadOnlyCopy(
+	folder: string,
+	imagePath: string,
+	format: WorktreeImageFormat,
+): Promise<boolean> {
 	const here = await lstat(folder).catch(() => undefined);
-	if (here === undefined) return;
-	if (!here.isDirectory()) throw new Error(`"${folder}" isn't a folder, so Atomic leaves it as it is.`);
-	if (process.platform !== "linux") {
-		// Only an empty folder with nothing attached goes; anything still attached stays for a person to detach.
-		const parent = await stat(dirname(folder));
-		if (here.dev !== parent.dev || (await readdir(folder)).length > 0) {
-			throw new Error(`"${folder}" still holds a copy, so Atomic leaves it attached.`);
-		}
-		return;
-	}
+	if (here === undefined) return false;
+	const refuse = (what: string): never => {
+		throw new Error(`"${folder}" ${what}, so Atomic leaves it attached.`);
+	};
+	if (!here.isDirectory()) refuse("isn't a plain folder");
+	const image = await lstat(imagePath).catch(() => undefined);
+	if (image !== undefined && !image.isFile()) refuse(`has a link, not a copy file, at "${imagePath}" beside it`);
 	const mountPoint = join(await realpath(dirname(folder)), basename(folder));
+	const expectedImage = join(await realpath(dirname(imagePath)), basename(imagePath));
+	if (format === "apfs-sparseimage") {
+		const info = await runCommandAsync("hdiutil", ["info", "-plist"]);
+		if (info.exitCode !== 0) refuse(`can't be checked (hdiutil info: ${info.stderr.trim() || info.stdout.trim()})`);
+		const images = attachedDiskImages(info.stdout);
+		const ours = images.find((attached) => attached.imagePath === imagePath || attached.imagePath === expectedImage);
+		const other = images.find(
+			(attached) =>
+				attached !== ours && (attached.mountPoints.includes(mountPoint) || attached.mountPoints.includes(folder)),
+		);
+		if (other !== undefined) refuse(`holds "${other.imagePath}", not the copy a restore attached there`);
+		if (ours === undefined) return false;
+		// The whole disk, so every volume of the copy goes.
+		const device = ours.devices[0] ?? ours.mountPoints[0];
+		if (device === undefined) refuse("shows the copy attached without a device to detach");
+		const detached = await runCommandAsync("hdiutil", ["detach", device!]);
+		if (detached.exitCode !== 0) {
+			const forced = await runCommandAsync("hdiutil", ["detach", "-force", device!]);
+			if (forced.exitCode !== 0) refuse(`couldn't be detached (${forced.stderr.trim() || forced.stdout.trim()})`);
+		}
+		return true;
+	}
+	if (format === "vhdx-ntfs") {
+		const powershell = (script: string) =>
+			runCommandAsync("powershell.exe", [
+				"-NoProfile",
+				"-NonInteractive",
+				"-ExecutionPolicy",
+				"Bypass",
+				"-Command",
+				script,
+			]);
+		const state = await powershell(
+			`$di = Get-DiskImage -ImagePath ${psEscapeSingle(imagePath)} -ErrorAction SilentlyContinue; if ($di -and $di.Attached) { 'ATTACHED' }`,
+		);
+		if (state.exitCode !== 0) refuse(`can't be checked (${state.stderr.trim() || state.stdout.trim()})`);
+		if (!state.stdout.includes("ATTACHED")) return false;
+		const detached = await powershell(windowsDetachReadOnlyScript(imagePath, folder));
+		if (detached.exitCode !== 0) refuse(`couldn't be detached (${detached.stderr.trim() || detached.stdout.trim()})`);
+		return true;
+	}
 	const mounts = (await readFile("/proc/self/mountinfo", "utf8"))
 		.split("\n")
 		.map((line) => line.split(" "))
 		.filter((fields) => fields.length > 4 && unescapeMountInfoPath(fields[4]!) === mountPoint);
-	if (mounts.length === 0) return;
-	const refuse = (what: string): never => {
-		throw new Error(`"${folder}" ${what}, so Atomic leaves it attached.`);
-	};
+	if (mounts.length === 0) return false;
 	if (mounts.length > 1) refuse("has more than one file system mounted on it");
 	const mount = mounts[0]!;
 	if (!mount[5]!.split(",").includes("ro")) refuse("is mounted writable, not as a read-only copy");
 	const source = mount[mount.indexOf("-") + 2] ?? "";
 	const loop = /^\/dev\/(loop\d+)$/u.exec(source)?.[1];
 	if (loop === undefined) refuse(`holds "${source}", not a restore's copy`);
-	const image = await lstat(imagePath).catch(() => undefined);
-	if (image?.isFile() !== true) refuse(`has no copy file "${imagePath}" beside it`);
-	const expected = join(await realpath(dirname(imagePath)), basename(imagePath));
+	if (image === undefined) refuse(`has no copy file "${imagePath}" beside it`);
 	const backing = (await readFile(`/sys/block/${loop}/loop/backing_file`, "utf8").catch(() => "")).trim();
-	if (backing !== expected && backing !== `${expected} (deleted)`) {
+	if (backing !== expectedImage && backing !== `${expectedImage} (deleted)`) {
 		refuse(`holds "${backing || source}", not the copy "${imagePath}" a restore attached there`);
 	}
 	await runLinuxPrivileged("umount", [mountPoint], `detach the read-only copy left at "${folder}"`);
+	return true;
 }
 
 /** `name (pid N)` for each `HOLDER<tab><pid><tab><name>` line, one per process (the first name found for it). */
