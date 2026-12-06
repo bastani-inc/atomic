@@ -368,22 +368,23 @@ describe("ATOMIC_SNAPSHOTS_SETTINGS_SOURCES that leaves out the file a command w
 });
 
 describe("resolveSnapshotStorageRequest, which reads only snapshots.storage", () => {
-	const GLOBAL = { storage: "file:///global" };
-	const PROJECT = { storage: "file:///project" };
+	// Cloud URLs read the same on every platform; a file:// URL's canonical form depends on the platform's paths.
+	const GLOBAL = { storage: "az://acct/global/p" };
+	const PROJECT = { storage: "az://acct/project/p" };
 
 	test("takes the highest layer that sets it, reading project settings only when they're trusted", () => {
-		const env = { ATOMIC_SNAPSHOTS_STORAGE: "file:///env", ATOMIC_SNAPSHOTS_ENGINE: "bogus" };
+		const env = { ATOMIC_SNAPSHOTS_STORAGE: "az://acct/env/p", ATOMIC_SNAPSHOTS_ENGINE: "bogus" };
 		const input = { globalSettings: GLOBAL, projectSettings: PROJECT };
 		assert.deepEqual(resolveSnapshotStorageRequest({ ...input, projectTrusted: true, env }), {
-			storage: "file:///env",
+			storage: "az://acct/env/p",
 			source: "env",
 		});
 		assert.deepEqual(resolveSnapshotStorageRequest({ ...input, projectTrusted: true, env: {} }), {
-			storage: "file:///project",
+			storage: "az://acct/project/p",
 			source: "project",
 		});
 		assert.deepEqual(resolveSnapshotStorageRequest({ ...input, projectTrusted: false, env: {} }), {
-			storage: "file:///global",
+			storage: "az://acct/global/p",
 			source: "global",
 		});
 		assert.deepEqual(
@@ -392,7 +393,7 @@ describe("resolveSnapshotStorageRequest, which reads only snapshots.storage", ()
 				projectTrusted: true,
 				env: { ...env, ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "user" },
 			}),
-			{ storage: "file:///global", source: "global" },
+			{ storage: "az://acct/global/p", source: "global" },
 		);
 		assert.deepEqual(resolveSnapshotStorageRequest({ env: {} }), { source: "default" });
 	});
