@@ -14,7 +14,8 @@
  * while it follows the latest text, before the scroll samples.
  * Both are timed by the chunk of terminal output that drew them. The event-loop delay of the host and the engine over
  * each window comes from `loop-monitor.mjs`, preloaded into every Atomic process; `--profile-dir` also writes a CPU
- * profile of each process per window (take latencies from a run without it).
+ * profile of each process per window, and `--memory-file` records each process's memory at the end of each window (take
+ * latencies from a run without either).
  *
  *   bun run scripts/perf/view-latency/benchmark.ts --scroll --subagents 100 --shells 0 \
  *     --entries 800 --rows 28 --keys 40 --key-interval-ms 35 --delta-interval-ms 120 \
@@ -53,6 +54,7 @@ interface Options {
 	readonly views: readonly ViewName[];
 	readonly out: string | undefined;
 	readonly profileDir: string | undefined;
+	readonly memoryFile: string | undefined;
 	readonly keep: boolean;
 	readonly scroll: boolean;
 }
@@ -129,6 +131,7 @@ const VALUES = [
 	"views",
 	"out",
 	"profile-dir",
+	"memory-file",
 ] as const;
 
 const USAGE = `Usage: bun run scripts/perf/view-latency/benchmark.ts [options]
@@ -153,6 +156,8 @@ Options:
   --label TEXT              Name of the run in its results (default run)
   --out FILE                Also write the results as JSON to FILE
   --profile-dir DIR         Write a CPU profile of each process per view window to DIR
+  --memory-file FILE        Append each process's memory at the end of each window to FILE, before and after a forced
+                            full garbage collection
   --keep                    Keep the run's temporary folder
   -h, --help                Show this help
 `;
@@ -208,6 +213,7 @@ function parseOptions(argv: readonly string[]): Options | "help" {
 		views,
 		out: values.get("out"),
 		profileDir: values.get("profile-dir"),
+		memoryFile: values.get("memory-file"),
 		keep: flags.has("keep"),
 		scroll,
 	};
@@ -645,11 +651,16 @@ async function main(): Promise<void> {
 	const windowFile = join(root, "window");
 	const loopFile = join(root, "loop.jsonl");
 	if (options.profileDir) mkdirSync(options.profileDir, { recursive: true });
+	if (options.memoryFile) {
+		mkdirSync(dirname(resolve(options.memoryFile)), { recursive: true });
+		writeFileSync(options.memoryFile, "");
+	}
 	const env = benchEnvironment(dirs, {
 		NODE_OPTIONS: `--import=${pathToFileURL(join(scriptDir, "loop-monitor.mjs")).href}`,
 		VIEWLAT_WINDOW_FILE: windowFile,
 		VIEWLAT_LOOP_FILE: loopFile,
 		...(options.profileDir ? { VIEWLAT_PROFILE_DIR: resolve(options.profileDir) } : {}),
+		...(options.memoryFile ? { VIEWLAT_MEMORY_FILE: resolve(options.memoryFile) } : {}),
 	});
 	const screen = new BenchScreen(options.cols, options.rows);
 	const pty = startPty({
