@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { type LongTimeout, setLongTimeout } from "@bastani/atomic-timers";
 import { ENV_SESSION_DIR, isBunBinary } from "../../config.js";
 import { resolvePath } from "../../utils/paths.ts";
-import type { BrokerMultiNodeStatus, IntercomBrokerControl } from "../intercom-broker-control.js";
+import type { BrokerMultiNodeStatus, BrokerProtocolRange, IntercomBrokerControl } from "../intercom-broker-control.js";
 import { selectSessionStorageWithSettings } from "../session-storage.js";
 import { SettingsManager } from "../settings-manager.ts";
 import type { Settings } from "../settings-schema.ts";
@@ -80,6 +80,8 @@ export interface BrokerStatusSection {
 	readonly source?: "env" | "settings";
 	readonly multiNode?: BrokerMultiNodeStatus;
 	readonly multiNodeLine?: string;
+	/** The wire protocol versions the running broker accepts, when it reports them. */
+	readonly protocol?: BrokerProtocolRange;
 	/** Why the broker could not be asked. */
 	readonly error?: string;
 }
@@ -602,7 +604,11 @@ export async function collectStorageStatus(options: StorageStatusOptions): Promi
 	};
 }
 
-async function brokerSection(control: IntercomBrokerControl, agentDir: string): Promise<BrokerStatusSection> {
+/**
+ * Asks the agent directory's Intercom broker about itself, for `atomic storage status` and `atomic intercom status`.
+ * Never throws: a broker that can't be asked is `{ state: "unknown", error }`.
+ */
+export async function brokerSection(control: IntercomBrokerControl, agentDir: string): Promise<BrokerStatusSection> {
 	try {
 		const query = await control.queryIntercomBroker(agentDir);
 		if (query.state === "stopped") return { state: "stopped" };
@@ -618,6 +624,7 @@ async function brokerSection(control: IntercomBrokerControl, agentDir: string): 
 			...(report.storage === undefined ? {} : { source: report.storage.source }),
 			multiNode: report.multiNode,
 			multiNodeLine: control.describeMultiNodeStatus(report.multiNode),
+			...(report.protocol === undefined ? {} : { protocol: report.protocol }),
 		};
 	} catch (error) {
 		return { state: "unknown", error: errorText(error as Error) };

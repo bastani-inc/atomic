@@ -152,3 +152,67 @@ describe("atomic intercom upgrade (#4538)", () => {
 		assert.equal(newer.out.at(-1), "Protocol: 2-3");
 	});
 });
+
+describe("atomic intercom status --json", () => {
+	test("prints a running broker as the storage status broker object", async () => {
+		const broker = control(
+			{ status: "not-running" },
+			{
+				state: "running",
+				report: {
+					pid: 4242,
+					sessions: 3,
+					storage: { digest: "d1", source: "settings" },
+					multiNode: { status: "off" },
+					protocol: { min: 1, max: 2 },
+				},
+			},
+		).control;
+		const { code, out, err } = await intercom(["status", "--json"], broker);
+		assert.equal(code, 0, err.join("\n"));
+		assert.deepEqual(JSON.parse(out.join("\n")), {
+			state: "running",
+			pid: 4242,
+			sessions: 3,
+			matchesCurrent: false,
+			source: "settings",
+			multiNode: { status: "off" },
+			multiNodeLine: "off",
+			protocol: { min: 1, max: 2 },
+		});
+	});
+
+	test("prints a stopped broker", async () => {
+		const { code, out } = await intercom(["status", "--json"], control({ status: "not-running" }).control);
+		assert.equal(code, 0);
+		assert.deepEqual(JSON.parse(out.join("\n")), { state: "stopped" });
+	});
+
+	test("prints why the broker couldn't be asked and exits 1", async () => {
+		const out: string[] = [];
+		const err: string[] = [];
+		const code = await runIntercomCommand(["status", "--json"], {
+			agentDir,
+			log: (line) => out.push(line),
+			error: (line) => err.push(line),
+			loadControl: async () => {
+				throw new Error("the bundled Intercom package is missing");
+			},
+		});
+		assert.equal(code, 1);
+		assert.deepEqual(JSON.parse(out.join("\n")), {
+			state: "unknown",
+			error: "the bundled Intercom package is missing",
+		});
+		assert.deepEqual(err, []);
+	});
+
+	test("help lists the exit codes and keeps the upgrade line installers look for", async () => {
+		const { code, out } = await intercom(["--help"], control({ status: "not-running" }).control);
+		assert.equal(code, 0);
+		const lines = out.join("\n").split("\n");
+		assert.ok(lines.some((line) => line.trim() === "atomic intercom upgrade"));
+		assert.ok(lines.includes("  2  The command or one of its arguments was invalid."));
+		assert.ok(lines.includes("  atomic intercom status --json"));
+	});
+});

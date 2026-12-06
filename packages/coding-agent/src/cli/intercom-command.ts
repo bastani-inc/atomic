@@ -14,7 +14,7 @@ import type {
 import { processStorageEnvironment } from "../core/storage/process-selection.js";
 
 const HELP = `Usage:
-  ${APP_NAME} intercom status
+  ${APP_NAME} intercom status [--json]
   ${APP_NAME} intercom restart
   ${APP_NAME} intercom upgrade
 
@@ -28,7 +28,24 @@ Commands:
   upgrade   Replace a broker that an older ${APP_NAME} started, when that is safe: with no session
             connected it is stopped, and the next session starts this version's broker; with
             sessions connected the next session of this version hands it over without
-            disconnecting them. Installers and \`${APP_NAME} update\` run this for you.`;
+            disconnecting them. Installers and \`${APP_NAME} update\` run this for you.
+
+Options:
+  --json    (status) Print the broker's status as one JSON object, the same object as the
+            "broker" field of \`${APP_NAME} storage status --json\`.
+
+Examples:
+  ${APP_NAME} intercom status
+  ${APP_NAME} intercom status --json
+  ${APP_NAME} intercom restart
+
+Exit codes:
+  0  The command succeeded.
+  1  The broker couldn't be asked, stopped, or replaced.
+  2  The command or one of its arguments was invalid.`;
+
+/** Exit code of a usage mistake: an unknown command or an argument the command doesn't take. */
+const USAGE_EXIT_CODE = 2;
 
 export interface IntercomCommandOptions {
 	readonly agentDir: string;
@@ -93,13 +110,16 @@ export async function runIntercomCommand(args: readonly string[], options: Inter
 		log(HELP);
 		return 0;
 	}
-	if ((command !== "restart" && command !== "status" && command !== "upgrade") || rest.length > 0) {
+	const json = command === "status" && rest.length === 1 && rest[0] === "--json";
+	if ((command !== "restart" && command !== "status" && command !== "upgrade") || (rest.length > 0 && !json)) {
 		error(
-			command === "restart" || command === "status" || command === "upgrade"
+			command === "restart" || command === "upgrade"
 				? `Usage: ${APP_NAME} intercom ${command}`
-				: `Unknown intercom command "${command}". Use "${APP_NAME} intercom --help" for usage.`,
+				: command === "status"
+					? `Usage: ${APP_NAME} intercom status [--json]`
+					: `Unknown intercom command "${command}". Use "${APP_NAME} intercom --help" for usage.`,
 		);
-		return 1;
+		return USAGE_EXIT_CODE;
 	}
 	try {
 		let control: IntercomBrokerControl;
@@ -109,6 +129,12 @@ export async function runIntercomCommand(args: readonly string[], options: Inter
 			control = await loadIntercomBrokerControl();
 		}
 		const { agentDir } = options;
+		if (json) {
+			const { brokerSection } = await import("../core/storage/storage-status.js");
+			const section = await brokerSection(control, agentDir);
+			log(JSON.stringify(section, null, 2));
+			return section.state === "unknown" ? 1 : 0;
+		}
 		if (command === "status") {
 			const query = await control.queryIntercomBroker(agentDir);
 			if (query.state === "stopped") {
@@ -142,7 +168,12 @@ export async function runIntercomCommand(args: readonly string[], options: Inter
 		for (const line of describeBroker(current, control, agentDir)) log(line);
 		return 0;
 	} catch (caught) {
-		error(`Error: ${caught instanceof Error ? caught.message : String(caught)}`);
+		const message = caught instanceof Error ? caught.message : String(caught);
+		if (json) {
+			log(JSON.stringify({ state: "unknown", error: message }, null, 2));
+			return 1;
+		}
+		error(`Error: ${message}`);
 		return 1;
 	}
 }
