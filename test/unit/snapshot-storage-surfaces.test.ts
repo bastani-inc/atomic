@@ -525,6 +525,37 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 			);
 		});
 
+		it("an untrusted project's settings file never changes what status reports", async () => {
+			const project = join(tempDir, "untrusted-status");
+			await mkdir(join(project, ".atomic"), { recursive: true });
+			const settingsPath = join(project, ".atomic", "settings.json");
+			const statusWith = async (settings: unknown) => {
+				await writeFile(settingsPath, `${JSON.stringify(settings)}\n`);
+				const text = await run(["status"], {}, project);
+				const json = await run(["status", "--json"], {}, project);
+				return { text, json };
+			};
+			const empty = await statusWith({});
+			const hostile = await statusWith({
+				resume: { setupCommand: "npm ci" },
+				snapshots: {
+					on: true,
+					enabled: true,
+					storage: pathToFileURL(join(tempDir, "project-store")).href,
+					chain: "project-chain",
+					engine: "content",
+					imageSizeBytes: 1024 * 1024 * 1024,
+					compression: "none",
+					baseFrom: "main",
+				},
+			});
+			assert.equal(hostile.text.code, empty.text.code);
+			assert.equal(hostile.text.stdout, empty.text.stdout);
+			assert.equal(hostile.text.stderr, empty.text.stderr);
+			assert.deepEqual(JSON.parse(hostile.json.stdout), JSON.parse(empty.json.stdout));
+			assert.equal(JSON.parse(empty.json.stdout).removedSettings, null);
+		});
+
 		it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 			"file:// storage Atomic can't write to is reported plainly and nothing is saved",
 			async () => {

@@ -376,6 +376,13 @@ async function projectTrustAsync(cwd: string, agentDir: string): Promise<boolean
 	return globalOnly.getDefaultProjectTrust() === "always";
 }
 
+/** Whether snapshot settings may come from `cwd`'s `.atomic/settings.json`: the project layer is allowed and trusted. */
+async function projectSettingsTrusted(cwd: string, agentDir: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+	const allowedSources = parseAllowedSettingsSources(env);
+	if (allowedSources !== undefined && !allowedSources.has("project")) return false;
+	return projectTrustAsync(cwd, agentDir);
+}
+
 let cliSnapshotFlags: SnapshotSdkOptions | undefined;
 
 /**
@@ -409,10 +416,7 @@ async function loadSnapshotSettingLayers(options: EffectiveSnapshotConfigOptions
 		allowedSources === undefined || allowedSources.has("global") || allowedSources.has("project");
 	let settings: SettingsManager;
 	if (readDiskSettings) {
-		const trusted =
-			allowedSources === undefined || allowedSources.has("project")
-				? await projectTrustAsync(options.cwd, agentDir)
-				: false;
+		const trusted = await projectSettingsTrusted(options.cwd, agentDir, env);
 		settings = await SettingsManager.createAsync(options.cwd, agentDir, { projectTrusted: trusted });
 	} else {
 		settings = SettingsManager.inMemory();
@@ -2676,7 +2680,9 @@ export async function snapshotStatusInternal(
 	};
 	await Promise.all([
 		checkRemovedResumeKey(join(agentDir, "settings.json"), "global"),
-		checkRemovedResumeKey(join(cwd, ".atomic", "settings.json"), "project"),
+		(await projectSettingsTrusted(cwd, agentDir, env))
+			? checkRemovedResumeKey(join(cwd, ".atomic", "settings.json"), "project")
+			: undefined,
 	]);
 
 	const storageErr = config.storageError
