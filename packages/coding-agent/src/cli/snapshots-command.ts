@@ -56,11 +56,11 @@ const HELP = `Usage:
   ${APP_NAME} snapshots base seed <file|baseId> [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots base verify [--all] [--json]
   ${APP_NAME} snapshots init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
-  ${APP_NAME} snapshots save [--worktree <dir>] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--engine <mode>] [--json]
-  ${APP_NAME} snapshots restore [--chain <chain-id>] [--generation <n> | --snapshot <id>] [--force] [--expect <json|str>] [--mount-helper <path>] [--from-chain <chain-id> --new-chain] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
-  ${APP_NAME} snapshots head [--worktree <dir>] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots save [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--engine <mode>] [--json]
+  ${APP_NAME} snapshots restore [--snapshots | --no-snapshots] [--chain <chain-id>] [--generation <n> | --snapshot <id>] [--force] [--expect <json|str>] [--mount-helper <path>] [--from-chain <chain-id> --new-chain] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots head [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots list [--worktree <dir>] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
-  ${APP_NAME} snapshots rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--chain <chain-id>] [--force] [--expect <json|str>] [--mount-helper <path>] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--force] [--expect <json|str>] [--mount-helper <path>] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots fork (--from-chain <chain-id> [--generation <n> | --snapshot <id>] | --new-chain) [--chain <new-chain-id>] [--from-storage <url>] [--from-credential-file <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--into <dir>] [--image <path>] [--verify-base] [--json]
   ${APP_NAME} snapshots collect [--dry-run] [--grace <seconds>] [--no-active-writers] [--storage <url>] [--credential-file <path>] [--json]
 
@@ -110,6 +110,9 @@ Options:
   --from-credential-file <path>  (fork) Credential file for --from-storage; it needs --from-storage.
   --mount-helper <path> Program that mounts and unmounts worktree images (default: snapshots.mountHelper).
   --engine <mode>       (save) How the diff finds changed blocks: auto, metadata-only, or content.
+  --snapshots, --no-snapshots  Turn snapshots on or off for this command only, as they do for an \`${APP_NAME}\`
+                        session. Only the commands that refuse while snapshots are off take them: status, save,
+                        restore, rollback and head.
   --json                Print one JSON document on stdout, errors included: {"error": {"code", "message"}}.
                         A usage mistake has code "usage".
   --snapshots-<name>    --storage, --base-storage, --chain, --credential-file, --base-credential-file,
@@ -1028,9 +1031,12 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 		let baseCredFileOverride: string | undefined;
 		let mountHelperOverride: string | undefined;
 		let engineOverride: "auto" | "metadata-only" | "content" | undefined;
+		let onOverride: boolean | undefined;
 		for (let i = 1; i < args.length; i++) {
 			const arg = args[i]!;
 			if (arg === "--json") asJson = true;
+			else if (arg === "--snapshots") onOverride = true;
+			else if (arg === "--no-snapshots") onOverride = false;
 			else if (arg === "--new-chain") newChain = true;
 			else if (arg === "--force") force = true;
 			else if (arg === "--chain" || arg === "--snapshots-chain") {
@@ -1090,6 +1096,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			agentDir: context.agentDir,
 			env: context.env,
 			cli: {
+				...(onOverride !== undefined ? { on: onOverride } : {}),
 				...(chainOverride !== undefined ? { chain: chainOverride } : {}),
 				...(storageOverride !== undefined ? { storage: storageOverride } : {}),
 				...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),
@@ -1150,6 +1157,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 
 	if (subcommand === "head") {
 		let asJson = false;
+		let onOverride: boolean | undefined;
 		let chainOverride: string | undefined;
 		let storageOverride: string | undefined;
 		let credFileOverride: string | undefined;
@@ -1158,6 +1166,8 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 		for (let i = 1; i < args.length; i++) {
 			const arg = args[i]!;
 			if (arg === "--json") asJson = true;
+			else if (arg === "--snapshots") onOverride = true;
+			else if (arg === "--no-snapshots") onOverride = false;
 			else if (arg === "--chain" || arg === "--snapshots-chain") {
 				chainOverride = parseFlagValue(args, i, arg);
 				i += 1;
@@ -1185,6 +1195,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			agentDir: context.agentDir,
 			env: context.env,
 			cli: {
+				...(onOverride !== undefined ? { on: onOverride } : {}),
 				...(chainOverride !== undefined ? { chain: chainOverride } : {}),
 				...(storageOverride !== undefined ? { storage: storageOverride } : {}),
 				...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),
@@ -1280,6 +1291,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 
 	if (subcommand === "rollback") {
 		let asJson = false;
+		let onOverride: boolean | undefined;
 		let verifyBase = false;
 		let force = false;
 		let chainOverride: string | undefined;
@@ -1296,6 +1308,8 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 		for (let i = 1; i < args.length; i++) {
 			const arg = args[i]!;
 			if (arg === "--json") asJson = true;
+			else if (arg === "--snapshots") onOverride = true;
+			else if (arg === "--no-snapshots") onOverride = false;
 			else if (arg === "--verify-base") verifyBase = true;
 			else if (arg === "--force") force = true;
 			else if (arg === "--chain" || arg === "--snapshots-chain") {
@@ -1366,6 +1380,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				agentDir: context.agentDir,
 				env: context.env,
 				snapshots: {
+					...(onOverride !== undefined ? { on: onOverride } : {}),
 					...(storageOverride !== undefined ? { storage: storageOverride } : {}),
 					...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),
 					...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
@@ -1511,6 +1526,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 
 	if (subcommand === "restore") {
 		let asJson = false;
+		let onOverride: boolean | undefined;
 		let verifyBase = false;
 		let force = false;
 		let newChainFlag = false;
@@ -1529,6 +1545,8 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 		for (let i = 1; i < args.length; i++) {
 			const arg = args[i]!;
 			if (arg === "--json") asJson = true;
+			else if (arg === "--snapshots") onOverride = true;
+			else if (arg === "--no-snapshots") onOverride = false;
 			else if (arg === "--verify-base") verifyBase = true;
 			else if (arg === "--force") force = true;
 			else if (arg === "--new-chain") newChainFlag = true;
@@ -1630,6 +1648,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			agentDir: context.agentDir,
 			env: context.env,
 			cli: {
+				...(onOverride !== undefined ? { on: onOverride } : {}),
 				...(chainOverride !== undefined ? { chain: chainOverride } : {}),
 				...(storageOverride !== undefined ? { storage: storageOverride } : {}),
 				...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),

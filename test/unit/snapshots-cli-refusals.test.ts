@@ -508,6 +508,36 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		);
 	});
 
+	it("--snapshots and --no-snapshots turn snapshots on or off for one save", async () => {
+		const unchanged = {
+			saved: true,
+			partial: false,
+			snapshotId: "snap-1",
+			chain: "wt-a1",
+			generation: 1,
+			baseId: "b1",
+			engine: "content",
+			compression: "zstd",
+			diffDataBytes: 0,
+			uploadedBytes: 0,
+			totalBytes: 4096,
+			unchanged: true,
+			omitted: [],
+			notPreserved: [],
+			ms: 1,
+		};
+		restore.saveOutcomes = [unchanged, unchanged, unchanged];
+		for (const [flags, on] of [
+			[["--snapshots"], true],
+			[["--no-snapshots"], false],
+			[[], undefined],
+		] as const) {
+			const result = await run(["save", ...flags]);
+			assert.equal(result.code, 0, result.stderr);
+			assert.equal((restore.saves.at(-1)?.cli as { on?: boolean } | undefined)?.on, on, flags.join(" "));
+		}
+	});
+
 	it("a save with nothing changed says so instead of reporting a new snapshot", async () => {
 		restore.saveOutcomes = [
 			{
