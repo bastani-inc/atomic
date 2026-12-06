@@ -371,7 +371,16 @@ export async function main(argv: string[], options?: MainOptions) {
 		process.exit(1);
 	}
 	// The session picker draws a full-screen list: without a terminal it would write its screen into a pipe or file.
-	if (parsed.resume && engineEnv.child !== "1" && (process.stdin.isTTY !== true || process.stdout.isTTY !== true)) {
+	// Options that print and exit before any session opens (help, version, model list, export) don't open it.
+	if (
+		parsed.resume &&
+		!parsed.help &&
+		!parsed.version &&
+		parsed.listModels === undefined &&
+		!parsed.export &&
+		engineEnv.child !== "1" &&
+		(process.stdin.isTTY !== true || process.stdout.isTTY !== true)
+	) {
 		console.error(
 			chalk.red(
 				`Error: ${APP_NAME} --resume opens a session picker, so it needs a terminal for its input and output. Without one, continue the latest session in this folder with "${APP_NAME} --continue", or open one by its ID with "${APP_NAME} --session ID".`,

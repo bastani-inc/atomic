@@ -287,6 +287,34 @@ describe("package commands", () => {
 			writeSpy.mockRestore();
 		}
 	});
+	it.each([
+		["--resume", "--version"],
+		["--resume", "--help"],
+	])("lets %s %s print without a terminal", async (...args) => {
+		const stdin = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+		Object.defineProperty(process.stdin, "isTTY", { value: undefined, configurable: true });
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		// Stop at the first exit: the version and help paths end there.
+		const exited = new Error("exited");
+		const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => {
+			throw exited;
+		}) as typeof process.exit);
+
+		try {
+			await expect(main(args)).rejects.toBe(exited);
+
+			expect(exitSpy).toHaveBeenCalledWith(0);
+			expect(errorSpy.mock.calls.map(([line]) => String(line)).join("\n")).not.toContain("opens a session picker");
+			expect(logSpy).toHaveBeenCalled();
+		} finally {
+			if (stdin) Object.defineProperty(process.stdin, "isTTY", stdin);
+			else delete (process.stdin as { isTTY?: boolean }).isTTY;
+			logSpy.mockRestore();
+			errorSpy.mockRestore();
+		}
+	});
 	it("refuses atomic config without a terminal, before reading settings", async () => {
 		const legacy = `${JSON.stringify({ modelRouting: { enabled: true } }, null, 2)}\n`;
 		writeFileSync(join(agentDir, "settings.json"), legacy);
