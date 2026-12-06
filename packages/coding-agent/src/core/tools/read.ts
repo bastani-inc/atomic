@@ -17,6 +17,7 @@ import type {
 	ToolRenderContext,
 	ToolRenderResultOptions,
 } from "../extensions/types.ts";
+import type { WaitPolicy } from "../tasks/contracts.js";
 import { withBuiltinToolBlockRenderers } from "./builtin-renderers.js";
 import { parseConflictBytes, registerConflictBlocks } from "./conflict-registry.ts";
 import {
@@ -80,10 +81,12 @@ const readBaseSchema = Type.Object(
 			description:
 				'File, directory, archive member, SQLite selector, internal resource (skill://, local://, artifact://, conflict://, history://), image, document, or URL to read. Append selectors such as :raw, :conflicts, :N, :A-B, :A+C, or :A-B,C-D to scope output. Required for every read; leave it out only to wait for a background history read (action "wait").',
 		}),
-		wait: Type.Optional({
-			...observationWaitSchema,
-			description: `For history:// calls. ${observationWaitSchema.description}`,
-		}),
+		wait: Type.Optional(
+			Type.Unsafe<WaitPolicy>({
+				...observationWaitSchema,
+				description: `For history:// calls. ${observationWaitSchema.description}`,
+			}),
+		),
 	},
 	{ additionalProperties: false },
 );

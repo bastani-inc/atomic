@@ -71,7 +71,6 @@ describe('a call with a stray action: "wait" and no task ID runs as the call it 
 			paths: "history://sessions/0f0e0d0c-0b0a-4908-8706-050403020100",
 			i: false,
 			gitignore: true,
-			case: true,
 			wait: { kind: "foreground", budgetMs: 10000 },
 		});
 		assert.deepEqual(prepare(search, incidentCalls[1]!), {
@@ -79,7 +78,6 @@ describe('a call with a stray action: "wait" and no task ID runs as the call it 
 			paths: "history://sessions/0f0e0d0c-0b0a-4905-8706-050403020100",
 			i: false,
 			gitignore: true,
-			case: true,
 			wait: { kind: "foreground", budgetMs: 1000 },
 		});
 	});
@@ -231,6 +229,29 @@ describe('a call that names both its work and a task to wait for, without action
 			message,
 			'Invalid shell command: it names both a new call (command) and a task to wait for (id "task-1-0-2"), so it is unclear which you mean. To run bash, leave out action, id and budgetMs: bash({ command: <as before>, timeout: 30 }). To wait for task-1-0-2, send only: bash({ action: "wait", id: "task-1-0-2" }).',
 		);
+	});
+});
+
+describe("a refused call's suggested call is accepted as sent, even with a malformed wait (#7188)", () => {
+	test("the suggestion leaves out a malformed wait and the error names it", () => {
+		assert.equal(
+			rejection(bash, { command: "true", action: "start", wait: "x" }),
+			'Invalid shell command: action must be "wait" or left out; wait must be { kind: "background" }, { kind: "foreground" }, or { budgetMs: 50 } or left out. To run it, leave out action, id and budgetMs: bash({ command: "true" }).',
+		);
+		assert.match(
+			rejection(powershell, { command: "true", action: "call", wait: { budgetMs: -5 } }),
+			/To run it, leave out action, id and budgetMs: powershell\(\{ command: "true" \}\)\.$/,
+		);
+		assert.match(
+			rejection(bash, { command: "true", id: "task-1-0-2", wait: "x" }),
+			/leave out action, id and budgetMs: bash\(\{ command: "true" \}\) \(its wait is left out: wait must be /,
+		);
+		assert.match(
+			rejection(search, { pattern: "TODO", id: "history-3", wait: { kind: "bogus" } }),
+			/leave out action, id and budgetMs: search\(\{ pattern: "TODO" \}\) \(its wait is left out/,
+		);
+		assert.deepEqual(prepare(bash, { command: "true" }), { command: "true" });
+		assert.deepEqual(prepare(search, { pattern: "TODO" }), { pattern: "TODO" });
 	});
 });
 

@@ -3,6 +3,7 @@ import { Text } from "@bastani/atomic-tui";
 import { getEnvValue } from "../../../config.js";
 import { renderDormantIntercomWakeMessage } from "../../../modes/interactive/components/dormant-builtin-messages.js";
 import type { SessionEntry } from "../../session-manager.ts";
+import type { WaitPolicy } from "../../tasks/contracts.js";
 import { observationWaitSchema, prepareObservationWait } from "../../tools/wait-args.js";
 import type { LazyBuiltinController, LazyBuiltinSpec } from "../lazy-builtin.js";
 import { isStaleExtensionContextError } from "../stale-context.ts";
@@ -219,10 +220,10 @@ function prepareIntercomArguments<T>(args: unknown): T {
 	return prepareObservationWait(args, action === "ask" ? "ask wait" : "intercom wait");
 }
 
-const askWaitSchema = {
+const askWaitSchema = Type.Unsafe<WaitPolicy>({
 	...observationWaitSchema,
 	description: `For 'ask'. ${observationWaitSchema.description} The ask stays pending after a yield and its reply arrives later as a message.`,
-};
+});
 
 const askIdSchema = Type.String({
 	description:
