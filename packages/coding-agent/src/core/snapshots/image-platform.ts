@@ -54,6 +54,7 @@ import { removeAtomicCredentials } from "../atomic-credential-variables.ts";
 import { missingToolsError } from "./host-tools.js";
 import { isPathConfinedUnder, MOUNT_HELPER_ID, mountHelperSlotIn, tempOwnerName } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
+import { ensurePrivateStateFolder } from "./private-state.js";
 import {
 	type SnapshotCheckpointContext,
 	SnapshotError,
@@ -129,8 +130,17 @@ export interface QuickImageCopyProbe {
 const quickCopyProbeCache = new Map<string, QuickImageCopyProbe>();
 const NO_REFLINK_ERROR_CODES = new Set(["EOPNOTSUPP", "ENOTSUP", "EXDEV", "EINVAL", "ENOSYS", "ENOTTY"]);
 
+/** The error for a copy whose source is no longer the file the caller checked. */
+function sourceReplacedError(source: string): SnapshotError {
+	return new SnapshotError({
+		code: "not-mounted",
+		message: `"${source}" was replaced by another file while it was being copied; nothing was saved.`,
+		retryable: true,
+	});
+}
+
 /** Device and inode numbers of a file. */
-interface FileIdentity {
+export interface FileIdentity {
 	readonly dev: bigint;
 	readonly ino: bigint;
 }
@@ -141,12 +151,24 @@ interface FileIdentity {
  * (`COPYFILE_FICLONE_FORCE`) on Linux, and an APFS clone of the regular file at `source` (never a link) on macOS, where
  * Node's `copyFile` can't clone. On macOS it returns which file was cloned.
  */
-async function cloneNewFile(source: string, destination: string): Promise<FileIdentity | undefined> {
+async function cloneNewFile(
+	source: string,
+	destination: string,
+	expectSource?: FileIdentity,
+): Promise<FileIdentity | undefined> {
 	if (process.platform !== "darwin") {
 		await copyFile(source, destination, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE_FORCE);
 		return undefined;
 	}
-	const cloned = await loadNativeBlockdiff().cloneFile(source, destination);
+	// The source is opened once without following links, and a file other than `expectSource` is refused before
+	// anything is cloned from it.
+	const cloned = await loadNativeBlockdiff().cloneFile(
+		source,
+		destination,
+		expectSource?.dev.toString(),
+		expectSource?.ino.toString(),
+	);
+	if (cloned.code === "ESTALE") throw sourceReplacedError(source);
 	if (cloned.code !== undefined || cloned.device === undefined || cloned.inode === undefined) {
 		throw Object.assign(new Error(cloned.message ?? `cloning "${source}" failed`), { code: cloned.code ?? "EIO" });
 	}
@@ -579,23 +601,18 @@ export async function renameNewFile(from: string, to: string, signal?: AbortSign
 }
 
 /**
- * Creates a new folder, inside `folder`, that only this process's account can use (mode 0700, checked to be a real
- * folder it owns), for a copy to be made and checked in before it is published by one rename out of it. A killed
+ * Creates a new folder, inside `folder`, for a copy to be made and checked in before it is published by one move out of
+ * it. It is made and checked as a private state folder is (`ensurePrivateStateFolder`): only this account can use it,
+ * no ACL entry grants anyone else access, and no folder above it lets another account rename or replace it. A killed
  * process's folder is removed by the stale sweep (`.atomic-clone-<pid>-<tag>-…`).
  */
 export async function createPrivateCopyFolder(folder: string): Promise<string> {
-	const staging = await mkdtemp(join(folder, `.atomic-clone-${await tempOwnerName()}-`));
-	const st = await lstat(staging);
-	const ownedPrivately =
-		process.platform === "win32" ||
-		((st.mode & 0o077) === 0 && (typeof process.getuid !== "function" || st.uid === process.getuid()));
-	if (!st.isDirectory() || st.isSymbolicLink() || !ownedPrivately) {
+	const staging = join(folder, `.atomic-clone-${await tempOwnerName()}-${randomUUID()}`);
+	try {
+		await ensurePrivateStateFolder(staging);
+	} catch (error) {
 		await rm(staging, { recursive: true, force: true }).catch(() => {});
-		throw new SnapshotError({
-			code: "state-folder-not-private",
-			message: `The folder Atomic made to copy an image in, "${staging}", isn't a private folder of yours; nothing was copied.`,
-			retryable: false,
-		});
+		throw error;
 	}
 	return staging;
 }
@@ -661,18 +678,14 @@ export async function cloneImageReflinkOrCopy(
 	try {
 		let usedReflink = false;
 		try {
-			const cloned = await cloneNewFile(srcPath, copyPath);
+			const cloned = await cloneNewFile(srcPath, copyPath, options.expectSource);
 			usedReflink = true;
 			if (
 				options.expectSource !== undefined &&
 				cloned !== undefined &&
 				(cloned.dev !== options.expectSource.dev || cloned.ino !== options.expectSource.ino)
 			) {
-				throw new SnapshotError({
-					code: "not-mounted",
-					message: `"${srcPath}" was replaced by another file while it was being copied; nothing was saved.`,
-					retryable: true,
-				});
+				throw sourceReplacedError(srcPath);
 			}
 		} catch (reflinkErr) {
 			if (usedReflink || options.requireReflink) throw reflinkErr;
@@ -2430,22 +2443,22 @@ function createLinuxMountController(): SnapshotMountController {
 			signal?.throwIfAborted();
 			await freezeLinuxMount(mountPoint, imagePath);
 			let copyError: unknown;
+			// Only a copy this call published at `clonePath` is ever removed: a refused publish leaves what is there alone.
+			let published = false;
 			try {
 				await fdatasyncFile(imagePath);
 				await cloneImageReflinkOrCopy(imagePath, clonePath, { requireReflink: true, mode: 0o600 });
+				published = true;
 			} catch (error) {
 				copyError = error ?? new Error("point-in-time copy failed");
 			}
 			try {
 				await thawLinuxMount(mountPoint);
 			} catch (thawError) {
-				await unlink(clonePath).catch(() => {});
+				if (published) await unlink(clonePath).catch(() => {});
 				throw thawError;
 			}
-			if (copyError !== undefined) {
-				await unlink(clonePath).catch(() => {});
-				throw copyError;
-			}
+			if (copyError !== undefined) throw copyError;
 			// Replay and cleanly seal the clone's XFS log now that the live worktree is unfrozen,
 			// so stored snapshots never carry a dirty XFS log.
 			try {
@@ -3731,6 +3744,14 @@ export async function sessionProcessIds(): Promise<number[]> {
 	return [process.pid, ...(await ancestorProcessIds())];
 }
 
+/**
+ * What a save tells Atomic's own mount controllers beyond the public checkpoint context: the device and inode of the
+ * image file the worktree was set up with, as its chain record names them, when the record has them.
+ */
+export interface BuiltInCheckpointContext extends SnapshotCheckpointContext {
+	readonly imageIdentity?: FileIdentity;
+}
+
 /** The clone a macOS checkpoint made beside the worktree image; `release` deletes it. */
 interface MacOsCheckpointHandle {
 	readonly clonePath: string;
@@ -3989,13 +4010,18 @@ function createMacOsMountController(): SnapshotMountController {
 			await loadNativeBlockdiff().syncVolume(context.mountPoint);
 			await fdatasyncFile(context.imagePath);
 			context.signal?.throwIfAborted();
-			// The image is copied only as the regular file just checked: a link, or a file swapped in after this check, is
-			// refused (the clone reports which file it cloned).
+			// The image is copied only as the regular file this worktree was set up with, as its record names it: a link,
+			// or another file put at its path after it was mounted, is refused, and so is a file swapped in after this
+			// check (the clone checks the file it opens before cloning it).
 			const image = await lstat(context.imagePath, { bigint: true });
-			if (!image.isFile()) {
+			const recorded = (context as BuiltInCheckpointContext).imageIdentity;
+			if (
+				!image.isFile() ||
+				(recorded !== undefined && (image.dev !== recorded.dev || image.ino !== recorded.ino))
+			) {
 				throw new SnapshotError({
 					code: "not-mounted",
-					message: `The worktree image "${context.imagePath}" is not a regular file; nothing was saved.`,
+					message: `The worktree image "${context.imagePath}" is not the image file this worktree was set up with; nothing was saved.`,
 					retryable: false,
 				});
 			}
@@ -4182,7 +4208,7 @@ export interface QuiescedImageOutcome<T> {
  */
 export async function withQuiescedImage<T>(
 	controller: SnapshotMountController,
-	context: SnapshotCheckpointContext,
+	context: BuiltInCheckpointContext,
 	options: {
 		readonly releaseMount: boolean;
 		readonly keepMountedAfterSave: boolean;
@@ -4717,6 +4743,8 @@ async function diffFrozenCopy<T>(
 	await controller.freeze!({ ...context, signal: undefined });
 	let copyError: unknown;
 	let cleanImageStamp: BackingFileStatStamp | undefined;
+	// Only a copy this call published at `clonePath` is ever removed: a refused publish leaves what is there alone.
+	let published = false;
 	try {
 		await fdatasyncFile(context.imagePath);
 		const copyBudgetMs =
@@ -4732,6 +4760,7 @@ async function diffFrozenCopy<T>(
 					? { requireReflink: true, mode: 0o400 }
 					: { mode: 0o600, signal: copyDeadline.signal },
 			);
+			published = true;
 		} finally {
 			copyDeadline?.clear();
 		}
@@ -4742,7 +4771,7 @@ async function diffFrozenCopy<T>(
 	try {
 		await controller.thaw!({ ...context, signal: undefined });
 	} catch (thawError) {
-		await unlink(clonePath).catch(() => {});
+		if (published) await unlink(clonePath).catch(() => {});
 		if (thawError instanceof SnapshotError) throw thawError;
 		const detail = thawError instanceof Error ? thawError.message : String(thawError);
 		throw new SnapshotError({
@@ -4768,7 +4797,7 @@ async function diffFrozenCopy<T>(
 		const value = await fn({ path: clonePath });
 		return { value, liveStillMounted: true, ...(cleanImageStamp ? { cleanImageStamp } : {}) };
 	} finally {
-		await unlink(clonePath).catch(() => {});
+		if (published) await unlink(clonePath).catch(() => {});
 	}
 }
 

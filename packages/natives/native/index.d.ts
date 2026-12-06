@@ -538,9 +538,10 @@ export type Cleanup =
  * Creates `destination` as an APFS clone of the regular file at `source`, on a worker thread. A link at `source` is
  * refused, `destination` must not exist, and the clone is the caller's own. The source is opened once and cloned
  * through that descriptor, and the clone is checked to be a regular file whose size lies between the source's size
- * just before and just after the clone (a live disk image can grow meanwhile).
+ * just before and just after the clone (a live disk image can grow meanwhile). With `expected_device` and
+ * `expected_inode` (decimal), a source that is another file is refused with `ESTALE` before anything is cloned.
  */
-export declare function cloneFile(source: string, destination: string): Promise<CloneFileOutcome>
+export declare function cloneFile(source: string, destination: string, expectedDevice?: string | undefined | null, expectedInode?: string | undefined | null): Promise<CloneFileOutcome>
 
 /** What `cloneFile` did: the clone was made from the regular file it reports, or it failed for the reason given. */
 export interface CloneFileOutcome {

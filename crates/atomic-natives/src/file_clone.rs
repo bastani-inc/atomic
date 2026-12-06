@@ -25,33 +25,53 @@ pub struct CloneFileOutcome {
 /// Creates `destination` as an APFS clone of the regular file at `source`, on a worker thread. A link at `source` is
 /// refused, `destination` must not exist, and the clone is the caller's own. The source is opened once and cloned
 /// through that descriptor, and the clone is checked to be a regular file whose size lies between the source's size
-/// just before and just after the clone (a live disk image can grow meanwhile).
+/// just before and just after the clone (a live disk image can grow meanwhile). With `expected_device` and
+/// `expected_inode` (decimal), a source that is another file is refused with `ESTALE` before anything is cloned.
 #[napi(js_name = "cloneFile")]
-pub async fn clone_file(source: String, destination: String) -> napi::Result<CloneFileOutcome> {
+pub async fn clone_file(
+	source: String,
+	destination: String,
+	expected_device: Option<String>,
+	expected_inode: Option<String>,
+) -> napi::Result<CloneFileOutcome> {
 	#[cfg(target_os = "macos")]
 	{
-		napi::tokio::task::spawn_blocking(move || match macos::clone(&source, &destination) {
-			Ok(cloned) => CloneFileOutcome {
-				code: None,
-				message: None,
-				device: Some(cloned.device.to_string()),
-				inode: Some(cloned.inode.to_string()),
-				size: Some(cloned.size as f64),
+		let expected = match (expected_device, expected_inode) {
+			(Some(device), Some(inode)) => match (device.parse::<u64>(), inode.parse::<u64>()) {
+				(Ok(device), Ok(inode)) => Some((device, inode)),
+				_ => {
+					return Err(napi::Error::new(
+						napi::Status::InvalidArg,
+						"expected device and inode are decimal numbers",
+					));
+				},
 			},
-			Err((code, error)) => CloneFileOutcome {
-				code: Some(code.to_string()),
-				message: Some(format!("cloning '{source}' to '{destination}': {error}")),
-				device: None,
-				inode: None,
-				size: None,
-			},
+			_ => None,
+		};
+		napi::tokio::task::spawn_blocking(move || {
+			match macos::clone(&source, &destination, expected) {
+				Ok(cloned) => CloneFileOutcome {
+					code: None,
+					message: None,
+					device: Some(cloned.device.to_string()),
+					inode: Some(cloned.inode.to_string()),
+					size: Some(cloned.size as f64),
+				},
+				Err((code, error)) => CloneFileOutcome {
+					code: Some(code.to_string()),
+					message: Some(format!("cloning '{source}' to '{destination}': {error}")),
+					device: None,
+					inode: None,
+					size: None,
+				},
+			}
 		})
 		.await
 		.map_err(|error| napi::Error::new(napi::Status::GenericFailure, error.to_string()))
 	}
 	#[cfg(not(target_os = "macos"))]
 	{
-		let _ = (source, destination);
+		let _ = (source, destination, expected_device, expected_inode);
 		Ok(CloneFileOutcome {
 			code: Some("ENOSYS".to_string()),
 			message: Some("cloneFile is only supported on macOS".to_string()),
@@ -84,12 +104,19 @@ mod macos {
 		OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
 	}
 
-	pub fn clone(source: &str, destination: &str) -> Result<Cloned, (&'static str, io::Error)> {
+	pub fn clone(
+		source: &str,
+		destination: &str,
+		expected: Option<(u64, u64)>,
+	) -> Result<Cloned, (&'static str, io::Error)> {
 		let failed = |error: io::Error| (errno_name(error.raw_os_error()), error);
 		let source_file = open_no_follow(source).map_err(failed)?;
 		let before = source_file.metadata().map_err(failed)?;
 		if !before.file_type().is_file() {
 			return Err(("EFTYPE", io::Error::other("the source is not a regular file")));
+		}
+		if expected.is_some_and(|(device, inode)| (before.dev(), before.ino()) != (device, inode)) {
+			return Err(("ESTALE", io::Error::other("the source is not the file expected")));
 		}
 		let c_destination = CString::new(destination)
 			.map_err(|_| ("EINVAL", io::Error::other("the destination contains a NUL byte")))?;
@@ -169,7 +196,7 @@ mod tests {
 		let source = dir.join("source");
 		let copy = dir.join("clone");
 		std::fs::write(&source, b"blocks").unwrap();
-		let cloned = clone(&source.to_string_lossy(), &copy.to_string_lossy()).unwrap();
+		let cloned = clone(&source.to_string_lossy(), &copy.to_string_lossy(), None).unwrap();
 		let source_meta = std::fs::metadata(&source).unwrap();
 		assert_eq!(
 			(cloned.device, cloned.inode, cloned.size),
@@ -177,21 +204,40 @@ mod tests {
 		);
 		assert_eq!(std::fs::read(&copy).unwrap(), b"blocks");
 
+		// A source that isn't the file the caller expects is refused before anything is cloned.
+		let other = dir.join("other");
+		std::fs::write(&other, b"other").unwrap();
+		let other_meta = std::fs::metadata(&other).unwrap();
+		let expected = Some((other_meta.dev(), other_meta.ino()));
+		let (code, _) =
+			clone(&source.to_string_lossy(), &dir.join("not-this").to_string_lossy(), expected)
+				.err()
+				.unwrap();
+		assert_eq!(code, "ESTALE");
+		assert!(!dir.join("not-this").exists());
+		let source_expected = Some((source_meta.dev(), source_meta.ino()));
+		clone(&source.to_string_lossy(), &dir.join("this").to_string_lossy(), source_expected)
+			.unwrap();
+
 		std::fs::write(dir.join("kept"), b"someone else's").unwrap();
 		let (code, _) =
-			clone(&source.to_string_lossy(), &dir.join("kept").to_string_lossy()).err().unwrap();
+			clone(&source.to_string_lossy(), &dir.join("kept").to_string_lossy(), None).err().unwrap();
 		assert_eq!(code, "EEXIST");
 		assert_eq!(std::fs::read(dir.join("kept")).unwrap(), b"someone else's");
 
 		let link = dir.join("link");
 		std::os::unix::fs::symlink(&source, &link).unwrap();
 		let (code, _) =
-			clone(&link.to_string_lossy(), &dir.join("from-link").to_string_lossy()).err().unwrap();
+			clone(&link.to_string_lossy(), &dir.join("from-link").to_string_lossy(), None)
+				.err()
+				.unwrap();
 		assert_eq!(code, "ELOOP");
 		assert!(!dir.join("from-link").exists());
 
 		let (code, _) =
-			clone(&dir.to_string_lossy(), &dir.join("from-folder").to_string_lossy()).err().unwrap();
+			clone(&dir.to_string_lossy(), &dir.join("from-folder").to_string_lossy(), None)
+				.err()
+				.unwrap();
 		assert_eq!(code, "EFTYPE");
 
 		// A named pipe with no writer is refused at once instead of waiting for one.
@@ -200,7 +246,9 @@ mod tests {
 		// SAFETY: `c_pipe` is NUL-terminated.
 		assert_eq!(unsafe { libc::mkfifo(c_pipe.as_ptr(), 0o600) }, 0);
 		let (code, _) =
-			clone(&pipe.to_string_lossy(), &dir.join("from-pipe").to_string_lossy()).err().unwrap();
+			clone(&pipe.to_string_lossy(), &dir.join("from-pipe").to_string_lossy(), None)
+				.err()
+				.unwrap();
 		assert_eq!(code, "EFTYPE");
 		assert!(!dir.join("from-pipe").exists());
 		std::fs::remove_dir_all(&dir).unwrap();

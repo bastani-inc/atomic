@@ -35,7 +35,12 @@ export interface NativeBlockdiffBinding {
 	/** macOS: writes what is still in memory for the volume holding `path` to its disk, and waits until it is there. */
 	syncVolume(path: string): Promise<void>;
 	/** macOS: creates `destination` as an APFS clone of the regular file at `source`, and says which file it cloned or why it failed. */
-	cloneFile(source: string, destination: string): Promise<CloneFileOutcome>;
+	cloneFile(
+		source: string,
+		destination: string,
+		expectedDevice?: string,
+		expectedInode?: string,
+	): Promise<CloneFileOutcome>;
 	/** Moves `from` to `to` only while nothing is at `to`; `false`, with nothing moved, when something is there. */
 	renameNoReplaceAsync(from: string, to: string): Promise<boolean>;
 }
