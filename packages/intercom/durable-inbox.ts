@@ -1,4 +1,4 @@
-import type { SessionEntry } from "@bastani/atomic";
+import type { ExtensionContext, SessionEntry } from "@bastani/atomic";
 import { isMessage, isSessionInfo } from "./broker/client-message-validation.js";
 import type { RestoredIntercomPeer } from "./session-recovery.js";
 import type { Message, SessionInfo } from "./types.js";
@@ -49,12 +49,92 @@ function inboxRecord(entry: SessionEntry): IntercomInboxRecord | undefined {
 /** Ids of the Intercom messages already written to the session as `intercom_message` cards: the one consume rule. */
 export function consumedIntercomMessageIds(entries: Iterable<SessionEntry>): Set<string> {
 	const ids = new Set<string>();
-	for (const entry of entries) {
-		if (entry.type !== "custom_message" || entry.customType !== "intercom_message") continue;
-		const id = (entry.details as { message?: { id?: string } } | undefined)?.message?.id;
-		if (typeof id === "string") ids.add(id);
-	}
+	for (const entry of entries) addConsumedIntercomMessageId(ids, entry);
 	return ids;
+}
+
+function addConsumedIntercomMessageId(ids: Set<string>, entry: SessionEntry): void {
+	if (entry.type !== "custom_message" || entry.customType !== "intercom_message") return;
+	const id = (entry.details as { message?: { id?: string } } | undefined)?.message?.id;
+	if (typeof id === "string") ids.add(id);
+}
+
+/** What {@link ConsumedIntercomMessages} reads of a session. */
+export type ConsumedIntercomMessagesSession = Pick<ExtensionContext["sessionManager"], "getBranch"> &
+	Partial<Pick<ExtensionContext["sessionManager"], "getLeafId" | "getEntry" | "hasFullHistory">>;
+
+/**
+ * {@link consumedIntercomMessageIds} of a session's current branch, kept up to date as the branch grows. A busy session
+ * asks for every arriving message, and again when it hands queued ones out; reading a long branch whole each time
+ * stalled it. The branch is read whole once, then only the entries appended since are read: from the leaf back to the
+ * leaf of the last answer. A leaf that does not lead back there (the branch moved or reset, or another session took
+ * its place) or a change in how much of the session's history is loaded reads the branch whole again.
+ */
+export class ConsumedIntercomMessages {
+	private last:
+		| {
+				readonly fullHistory: boolean | undefined;
+				leafId: string | null;
+				readonly ids: Set<string>;
+		  }
+		| undefined;
+
+	constructor(private readonly session: () => ConsumedIntercomMessagesSession | undefined) {}
+
+	/** The ids; the set is this object's own and changes with later calls. A session that cannot be read shows none. */
+	ids(): ReadonlySet<string> {
+		try {
+			return this.read();
+		} catch {
+			this.last = undefined;
+			return new Set();
+		}
+	}
+
+	private read(): ReadonlySet<string> {
+		const session = this.session();
+		if (session === undefined) {
+			this.last = undefined;
+			return new Set();
+		}
+		const { getLeafId, getEntry } = session;
+		// A host without these reads (one an in-place update left running) is read whole each time, as before.
+		if (typeof getLeafId !== "function" || typeof getEntry !== "function") {
+			this.last = undefined;
+			return consumedIntercomMessageIds(session.getBranch());
+		}
+		const fullHistory = session.hasFullHistory?.();
+		const leafId = getLeafId.call(session);
+		const last = this.last;
+		if (last !== undefined && last.fullHistory === fullHistory) {
+			const appended = entriesAfter((id) => getEntry.call(session, id), leafId, last.leafId);
+			if (appended !== undefined) {
+				for (const entry of appended) addConsumedIntercomMessageId(last.ids, entry);
+				last.leafId = leafId;
+				return last.ids;
+			}
+		}
+		const ids = consumedIntercomMessageIds(session.getBranch());
+		this.last = { fullHistory, leafId, ids };
+		return ids;
+	}
+}
+
+/** The entries from `leafId` back to, and not including, `since`; undefined when `since` is not on that path. */
+function entriesAfter(
+	getEntry: (id: string) => SessionEntry | undefined,
+	leafId: string | null,
+	since: string | null,
+): SessionEntry[] | undefined {
+	const entries: SessionEntry[] = [];
+	for (let id = leafId; id !== since; ) {
+		if (id === null) return undefined;
+		const entry = getEntry(id);
+		if (entry === undefined) return undefined;
+		entries.push(entry);
+		id = entry.parentId;
+	}
+	return entries;
 }
 
 /** Ids of saved messages handled without a card: a reply recorded by its waiting ask, or an explicit handled record. */
