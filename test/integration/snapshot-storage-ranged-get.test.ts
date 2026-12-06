@@ -5,7 +5,10 @@
  */
 
 import assert from "node:assert/strict";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, it } from "vitest";
 import {
 	dataObjectKey,
@@ -13,6 +16,10 @@ import {
 	SnapshotStoreError,
 	sha256Bytes,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
+import {
+	checkRangedResponse,
+	readRangedBody,
+} from "../../packages/coding-agent/src/core/snapshot-storage/stream-utils.js";
 
 type Backend = "s3" | "azure" | "gcs";
 type Mode =
@@ -24,7 +31,11 @@ type Mode =
 	| "long"
 	| "wrong-range"
 	| "inverted-range"
-	| "no-content-range";
+	| "no-content-range"
+	| "unknown-size"
+	| "short-end"
+	| "late-start"
+	| "unreadable-range";
 
 const OBJECT = Buffer.from(Array.from({ length: 4096 }, (_, i) => (i * 7 + 3) & 0xff));
 const SHA = sha256Bytes(OBJECT);
@@ -39,7 +50,11 @@ async function startRangeServer(backend: Backend) {
 		}
 		const match = /^bytes=(\d+)-(\d+)$/u.exec(String(req.headers["x-ms-range"] ?? req.headers.range ?? ""));
 		if (!match || mode === "ignore") {
-			res.writeHead(200, { "content-length": String(OBJECT.byteLength) });
+			res.writeHead(200, {
+				"content-length": String(OBJECT.byteLength),
+				etag: '"object-v1"',
+				"x-goog-generation": "1",
+			});
 			res.end(OBJECT);
 			return;
 		}
@@ -54,12 +69,28 @@ async function startRangeServer(backend: Backend) {
 			return;
 		}
 		const start = Number(match[1]);
+		if (mode === "unreadable-range") {
+			res.writeHead(206, { "content-length": "1", "content-range": `bytes */${OBJECT.byteLength}` });
+			res.end(OBJECT.subarray(start, start + 1));
+			return;
+		}
 		if (mode === "inverted-range") {
 			res.writeHead(206, { "content-length": "0", "content-range": `bytes ${start}-${start - 1}/${start}` });
 			res.end();
 			return;
 		}
 		const end = Math.min(Number(match[2]), OBJECT.byteLength - 1);
+		if (mode === "unknown-size" || mode === "short-end" || mode === "late-start") {
+			const from = mode === "late-start" ? start + 1 : start;
+			const to = mode === "short-end" ? end - 1 : end;
+			const size = mode === "unknown-size" ? "*" : String(OBJECT.byteLength);
+			res.writeHead(206, {
+				"content-length": String(to - from + 1),
+				"content-range": `bytes ${from}-${to}/${size}`,
+			});
+			res.end(OBJECT.subarray(from, to + 1));
+			return;
+		}
 		const shift = mode === "wrong-range" ? 1 : 0;
 		const slice = OBJECT.subarray(start + shift, end + 1 + shift);
 		const body =
@@ -91,7 +122,11 @@ async function startRangeServer(backend: Backend) {
 	};
 }
 
-function storeOptions(backend: Backend, endpoint: string): Parameters<typeof openSnapshotObjectStore>[0] {
+function storeOptions(
+	backend: Backend,
+	endpoint: string,
+	cacheDir?: string,
+): Parameters<typeof openSnapshotObjectStore>[0] {
 	const target =
 		backend === "s3"
 			? { url: "s3://range-bucket/p", s3: { endpoint, region: "us-east-1", forcePathStyle: true } }
@@ -115,6 +150,7 @@ function storeOptions(backend: Backend, endpoint: string): Parameters<typeof ope
 		env: { AWS_ACCESS_KEY_ID: "test", AWS_SECRET_ACCESS_KEY: "test" },
 		proxyUrl: "none",
 		tuning: { maxRetries: 0 },
+		...(cacheDir === undefined ? {} : { cacheDir, cacheMaxBytes: 0 }),
 	} as Parameters<typeof openSnapshotObjectStore>[0];
 }
 
@@ -217,6 +253,161 @@ describe("snapshot storage ranged get", () => {
 				assert.equal(contradicted.code, "corrupt");
 				assert.match(contradicted.message, /HTTP 200 with a Content-Range/u);
 			});
+
+			it("reads a whole object when asked for no range, and remembers it as checked under the version it was sent", async () => {
+				const { store } = await setup();
+				assert.deepEqual(Buffer.from((await store.get(dataObjectKey(SHA))) ?? []), OBJECT);
+
+				const server = await startRangeServer(backend);
+				cleanups.push(server.close);
+				const cacheDir = await mkdtemp(join(tmpdir(), "ranged-get-memo-"));
+				cleanups.push(() => rm(cacheDir, { recursive: true, force: true }));
+				const remembering = await openSnapshotObjectStore(storeOptions(backend, server.url, cacheDir));
+				cleanups.push(() => remembering.close());
+				assert.deepEqual(Buffer.from((await remembering.get(dataObjectKey(SHA))) ?? []), OBJECT);
+				const records = (
+					await readdir(join(cacheDir, "verified-memo"), { recursive: true, withFileTypes: true }).catch(() => [])
+				).filter((entry) => entry.isFile());
+				assert.equal(records.length, 1, "the version the answer named is remembered as checked");
+			});
+
+			it("accepts a 200 only for a range from byte 0 that covers the whole object, however it is sent", async () => {
+				const { server, store } = await setup();
+				const key = dataObjectKey(SHA);
+				server.setMode("ignore");
+				const exact = await store.get(key, { range: { start: 0, endInclusive: OBJECT.byteLength - 1 } });
+				assert.deepEqual(Buffer.from(exact ?? []), OBJECT, "a range that ends at the last byte");
+
+				const partial = await rejection(store.get(key, { range: { start: 0, endInclusive: 99 } }));
+				assert.equal(partial.code, "corrupt");
+				assert.equal(partial.retryable, false);
+				assert.equal(partial.operation, "get");
+				assert.match(partial.message, /asked for bytes 0-99 but got the whole object \(HTTP 200\)/u);
+				assert.equal(
+					partial.hint,
+					"The storage service or a proxy ignored the Range header. Read the whole object instead, or bypass the proxy.",
+				);
+
+				const late = await rejection(store.get(key, { range: { start: 16, endInclusive: 9999 } }));
+				assert.match(late.message, /asked for bytes 16-9999 but got the whole object \(HTTP 200\)/u);
+
+				server.setMode("ignore-chunked");
+				const chunked = await store.get(key, { range: { start: 0, endInclusive: 9999 } });
+				assert.deepEqual(Buffer.from(chunked ?? []), OBJECT, "a 200 without Content-Length");
+			});
+
+			it("accepts a 206 only for exactly the requested bytes, even one byte or an object of unknown size", async () => {
+				const { server, store } = await setup();
+				const key = dataObjectKey(SHA);
+				const one = await store.get(key, { range: { start: 16, endInclusive: 16 } });
+				assert.deepEqual(Buffer.from(one ?? []), OBJECT.subarray(16, 17));
+
+				server.setMode("unknown-size");
+				const unknown = await store.get(key, { range: { start: 16, endInclusive: 47 } });
+				assert.deepEqual(Buffer.from(unknown ?? []), OBJECT.subarray(16, 48));
+
+				for (const mode of ["short-end", "late-start"] as const) {
+					server.setMode(mode);
+					const other = await rejection(store.get(key, { range: { start: 16, endInclusive: 47 } }));
+					assert.equal(other.code, "corrupt", mode);
+					assert.match(other.message, /asked for bytes 16-47 but got a partial response for other bytes/u, mode);
+					assert.equal(
+						other.hint,
+						"The response was discarded. A proxy may be rewriting Range or Content-Range headers.",
+						mode,
+					);
+				}
+
+				server.setMode("unreadable-range");
+				const unreadable = await rejection(store.get(key, { range: { start: 16, endInclusive: 47 } }));
+				assert.match(unreadable.message, /but got a partial response with an unreadable Content-Range/u);
+			});
+
+			it("says how many bytes a body that runs long was allowed, and that the read can be retried", async () => {
+				const { server, store } = await setup();
+				server.setMode("long");
+				const long = await rejection(store.get(dataObjectKey(SHA), { range: { start: 16, endInclusive: 47 } }));
+				assert.equal(long.retryable, true);
+				assert.equal(long.operation, "get");
+				assert.match(long.message, /for bytes 16-47 returned more than 32 bytes \(expected 32\)/u);
+				assert.equal(long.hint, "The response was discarded. Retry the read.");
+
+				server.setMode("ignore-chunked");
+				const chunked = await rejection(store.get(dataObjectKey(SHA), { range: { start: 0, endInclusive: 99 } }));
+				assert.match(chunked.message, /returned more than 100 bytes \(expected at most 100\)/u);
+			});
 		});
 	}
+
+	describe("checking and reading a ranged answer", () => {
+		const range = { start: 16, endInclusive: 47 };
+		const answer = (
+			status: number,
+			headers: Record<string, string>,
+			body: ReadableStream<Uint8Array> | null = null,
+		) => ({
+			status,
+			headers: new Headers(headers),
+			body,
+		});
+		const chunks = (...parts: number[][]) =>
+			new ReadableStream<Uint8Array>({
+				start(controller) {
+					for (const part of parts) controller.enqueue(new Uint8Array(part));
+					controller.close();
+				},
+			});
+		const corruptWith = (pattern: RegExp) => (error: unknown) =>
+			error instanceof SnapshotStoreError && error.code === "corrupt" && pattern.test(error.message);
+
+		it("refuses any status other than 200 and 206, even with a Content-Range for the requested bytes", () => {
+			assert.throws(
+				() => checkRangedResponse(answer(203, { "content-range": "bytes 16-47/4096" }), range, "s3://b/p", "k"),
+				corruptWith(/asked for bytes 16-47 but got HTTP 203 \(corrupt\)/u),
+			);
+		});
+
+		it("refuses a 200 with a Content-Range when there is no body to cancel, and returns a 200's length", () => {
+			assert.throws(
+				() =>
+					checkRangedResponse(
+						answer(200, { "content-range": "bytes 0-9/4096" }),
+						{ start: 0, endInclusive: 9 },
+						"s3://b/p",
+						"k",
+					),
+				corruptWith(/HTTP 200 with a Content-Range/u),
+			);
+			assert.equal(
+				checkRangedResponse(
+					answer(200, { "content-length": "4096" }),
+					{ start: 0, endInclusive: 9999 },
+					"s3://b/p",
+					"k",
+				),
+				4096,
+			);
+		});
+
+		it("joins a body read in pieces in order, without a signal, and lets go of the stream", async () => {
+			const body = chunks([1, 2], [3], [4, 5, 6]);
+			const bytes = await readRangedBody(body, 6, { start: 0, endInclusive: 5 }, "s3://b/p", "k");
+			assert.deepEqual([...bytes], [1, 2, 3, 4, 5, 6]);
+			assert.equal(body.locked, false);
+		});
+
+		it("returns no bytes for an answer without a body, and limits an unknown length to the range", async () => {
+			assert.deepEqual([...(await readRangedBody(null, 0, range, "s3://b/p", "k"))], []);
+			await assert.rejects(
+				readRangedBody(
+					chunks(Array.from({ length: 20 }, (_, i) => i)),
+					undefined,
+					{ start: 10, endInclusive: 19 },
+					"s3://b/p",
+					"k",
+				),
+				corruptWith(/returned more than 10 bytes \(expected at most 10\)/u),
+			);
+		});
+	});
 });
