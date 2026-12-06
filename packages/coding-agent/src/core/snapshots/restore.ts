@@ -1,6 +1,6 @@
 /**
  * Disk-image worktree restore, rollback (`rollbackSnapshot` / `restore --generation N`),
- * and fork (`forkSnapshot` / `atomic snapshots fork`) on chunked Manifest v3:
+ * and fork (`forkSnapshot` / `atomic snapshots fork`) on layered Manifest v4 (Manifest v3 loads as one layer per bucket):
  *
  * - Refuses cross-OS or mismatched `imageFormat` before touching mounts or chain heads.
  * - Claim-free wakes: waking the current head leaves the store head at generation `G`;

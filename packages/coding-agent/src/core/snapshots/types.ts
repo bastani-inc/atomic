@@ -1,5 +1,5 @@
 /**
- * Public TypeScript types, error class, mount controller hook, and Manifest v3 schema for
+ * Public TypeScript types, error class, mount controller hook, and Manifest v4 schema for
  * Devin-model disk-image worktree snapshots on Cognition's `blockdiff`.
  */
 
@@ -355,7 +355,7 @@ export interface SnapshotCheckpointResult {
 	readonly clonePath?: string;
 	/** Opaque handle passed back to `release` so the helper can clean up its clone. */
 	readonly handle?: unknown;
-	/** Optional opaque host attestation stored verbatim in Manifest v3 and returned in save reports. */
+	/** Optional opaque host attestation stored verbatim in the manifest and returned in save reports. */
 	readonly attestation?: unknown;
 }
 

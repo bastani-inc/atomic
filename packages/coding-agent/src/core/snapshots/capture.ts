@@ -3,10 +3,10 @@
  * (`prepareSnapshotBase`, `ensureSnapshotBase`, `initSnapshotWorktree`), generation history
  * (`listSnapshotGenerations`), read-only chain head (`snapshotHead`), and status (`snapshotStatus`).
  *
- * Manifest v3 stores `.bdiff` range data as fixed logical-bucket content-addressed chunks
- * (default 8 MiB, 4 KiB-aligned, per-chunk zstd level 1) so unchanged regions across generations
- * are stored once, wakes reassemble in parallel for one `blockdiffApply`, and rollback/fork
- * share chunks safely alongside concurrent garbage collection.
+ * Manifest v4 stores `.bdiff` range data in fixed logical buckets (default 8 MiB, 4 KiB-aligned), each a stack of
+ * content-addressed zstd level 1 layers, so a save stores only the blocks that changed since the save before it, wakes
+ * reassemble in parallel for one `blockdiffApply`, and rollback/fork share layers safely alongside concurrent garbage
+ * collection. Manifest v3, one object per bucket, still loads.
  */
 
 import { randomBytes, randomUUID } from "node:crypto";
