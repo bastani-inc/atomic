@@ -34,6 +34,7 @@ const { openSnapshotObjectStore, sha256Bytes, SnapshotStoreError } = await impor
 	"../../packages/coding-agent/src/core/snapshot-storage/index.js"
 );
 const { toSnapshotError } = await import("../../packages/coding-agent/src/core/snapshots/types.js");
+const { probeSnapshotStorage } = await import("../../packages/coding-agent/src/core/snapshot-storage/verify.js");
 
 describe("a full disk under file:// snapshot storage", () => {
 	let tempDir: string;
@@ -67,11 +68,37 @@ describe("a full disk under file:// snapshot storage", () => {
 			failure.summary,
 			`The disk that holds snapshot storage ${pathToFileURL(storeDir).href} is full (ENOSPC), so nothing was saved`,
 		);
-		assert.match(failure.hint ?? "", /`atomic snapshots collect --grace 0 --no-active-writers`/u);
+		assert.equal(
+			failure.hint,
+			"Free space on that disk, then save again. A save that stopped partway leaves the chunks it already stored; " +
+				"`atomic snapshots collect` deletes them once they are older than its grace period (1 hour by default), or right " +
+				"away with `atomic snapshots collect --grace 0 --no-active-writers` while nothing else saves to this storage.",
+		);
 
 		const mapped = toSnapshotError(failure);
 		assert.equal(mapped.code, "no-space");
 		assert.equal(mapped.message, failure.message);
+	});
+
+	it("checking storage on a full disk reports it as no-space with the store's own message", async () => {
+		const storeDir = join(tempDir, "store");
+		const store = await openSnapshotObjectStore({ url: pathToFileURL(storeDir).href });
+		fullDisk.marker = storeDir;
+		fullDisk.on = true;
+		const probe = await probeSnapshotStorage(store);
+		fullDisk.on = false;
+		await store.close();
+		assert.equal(probe.ok, false);
+		assert.equal(probe.canWrite, false);
+		assert.equal(probe.canRead, false);
+		assert.equal(probe.errorCode, "no-space");
+		assert.equal(
+			probe.message,
+			`The disk that holds snapshot storage ${pathToFileURL(storeDir).href} is full (ENOSPC), so nothing was saved (no-space). ` +
+				"Free space on that disk, then save again. A save that stopped partway leaves the chunks it already stored; " +
+				"`atomic snapshots collect` deletes them once they are older than its grace period (1 hour by default), or right " +
+				"away with `atomic snapshots collect --grace 0 --no-active-writers` while nothing else saves to this storage.",
+		);
 	});
 
 	it("a full disk anywhere else names the file Atomic was writing", () => {
