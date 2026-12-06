@@ -550,6 +550,7 @@ describe("atomic snapshots status prints each part of the report", () => {
 			check: { ok: true, latencyMs: 1, message: "ok" },
 			checkError: null,
 			mountCheck: { ok: true, ms: 2, message: "mounted" },
+			leftoverCopies: [],
 		});
 	});
 });

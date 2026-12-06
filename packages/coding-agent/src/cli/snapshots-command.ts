@@ -40,6 +40,7 @@ import {
 	changeFolderCommand,
 	checkpointSnapshotBase,
 	commandInFolder,
+	detachLeftoverRestoreCopies,
 	detachSnapshotImage,
 	ensureSnapshotBaseInternal,
 	fetchSnapshotBase,
@@ -760,7 +761,7 @@ function mountCheckLine(mountCheck: SnapshotMountCheck): string {
 
 function statusJson(
 	status: SnapshotStatusReport,
-	extra: Readonly<Record<"worktree" | "cache" | "check" | "checkError" | "mountCheck", unknown>>,
+	extra: Readonly<Record<"worktree" | "cache" | "check" | "checkError" | "mountCheck" | "leftoverCopies", unknown>>,
 ): Record<string, unknown> {
 	const json: Record<string, unknown> = {};
 	for (const key of STATUS_JSON_KEYS) json[key] = status[key] ?? null;
@@ -1798,6 +1799,12 @@ async function runSnapshotsSubcommand(
 			const { stateDir } = await resolveWorktreeStateDir(liveStatus.imageDir, context.cwd, config);
 			isWorktree = (await readChainMarker(stateDir)) !== undefined;
 		}
+		// Read-only copies a restore of files left attached when its process ended: detached here, as at a session's start.
+		const leftoverCopies = isWorktree
+			? await detachLeftoverRestoreCopies({ cwd: context.cwd, agentDir: context.agentDir, env: context.env }).catch(
+					() => [],
+				)
+			: [];
 
 		let probe: SnapshotStorageProbeResult | undefined;
 		let cacheStats:
@@ -1857,6 +1864,7 @@ async function runSnapshotsSubcommand(
 						check: probe ?? null,
 						checkError: checkError ?? null,
 						mountCheck: mountCheck ?? null,
+						leftoverCopies,
 					}),
 					null,
 					2,
@@ -1907,6 +1915,13 @@ async function runSnapshotsSubcommand(
 			}
 			if (shown.on && shown.quickCopyNote !== undefined) out(shown.quickCopyNote);
 			if (shown.mountHelper) out(`Mount helper: ${shown.mountHelper}`);
+			for (const copy of leftoverCopies) {
+				out(
+					copy.detached
+						? `Detached the read-only copy a stopped restore of files had left at "${copy.folder}".`
+						: `A stopped restore of files left a read-only copy attached at "${copy.folder}": ${copy.problem}`,
+				);
+			}
 			if (shown.behind) {
 				const folder = quoteShellWord(context.cwd);
 				const restore = `${APP_NAME} snapshots restore ${shown.chain !== undefined ? `--chain ${quoteShellWord(shown.chain)} ` : ""}--into ${folder}`;
