@@ -97,6 +97,7 @@ export const POSTGRES_STORAGE_IDENTIFIER_SUFFIXES: readonly string[] = Object.fr
 	"session_meta",
 	"session_open",
 	"session_search_entries",
+	"session_search_lease",
 	"session_search_state",
 	"session_search_texts",
 	"session_search_trgm",
