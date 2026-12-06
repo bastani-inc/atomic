@@ -1,0 +1,411 @@
+import assert from "node:assert/strict";
+import { test } from "vitest";
+import {
+	type CheckName,
+	countNotices,
+	type Evidence,
+	engineThreadShares,
+	exitCodeOf,
+	judge,
+	type NoticeReport,
+	renderSummary,
+	type StoredEntry,
+	slope,
+	type ThreadSample,
+} from "../../scripts/perf/delivery-smoke/checks.js";
+
+const MB = 1048576;
+const RUN_END = Date.parse("2026-12-06T10:10:00.000Z");
+
+const passing: Required<Omit<Evidence, "clockTicksPerSecond">> = {
+	run: {
+		exitedEarly: false,
+		exitCode: null,
+		importsFailed: 0,
+		imported: 60,
+		launched: 95,
+		finished: 65,
+		shells: 896,
+		searches: 349,
+		broadcasts: 5,
+	},
+	engineStarts: [{ at: "2026-12-06T07:55:00.851Z", pid: 7 }],
+	notices: {
+		children: 95,
+		shells: 896,
+		refused: 0,
+		noticesTaken: 890,
+		missing: 0,
+		duplicates: 0,
+		inFlight: 6,
+		childFinishedFirst: 0,
+		unknown: 0,
+		inversions: 0,
+		intents: 990,
+		acks: 990,
+		intentsWithoutAck: 0,
+		acksWithoutIntent: 0,
+		latencyMs: { p50: 40, p99: 120, max: 130 },
+	},
+	steer: { resultAt: 1_000, order: [1, 2, 3], duplicates: 0, firstSeenAfterToolResultMs: 0 },
+	intercom: {
+		parentDuplicates: 0,
+		parentOutOfOrder: 0,
+		childBroadcastDuplicates: 0,
+		childBroadcastOutOfOrder: 0,
+		broadcastsSent: 5,
+		broadcastsSeen: 144,
+		progressNotDelivered: 0,
+	},
+	heap: [
+		{ minute: 3, heapUsedBytes: 151 * MB },
+		{ minute: 4, heapUsedBytes: 149 * MB },
+		{ minute: 5, heapUsedBytes: 152 * MB },
+		{ minute: 6, heapUsedBytes: 154 * MB },
+	],
+	threads: [
+		{ atSeconds: 0, pid: 7, ticks: { MAIN: 0, Worker: 0 } },
+		{ atSeconds: 5, pid: 7, ticks: { MAIN: 100, Worker: 50 } },
+		{ atSeconds: 10, pid: 7, ticks: { MAIN: 200, Worker: 150 } },
+		{ atSeconds: 15, pid: 7, ticks: { MAIN: 300, Worker: 250 } },
+	],
+	searches: { finished: 344, p50PerMinuteMs: [10_391, 5114] },
+};
+
+const evidence = (overrides: Partial<Evidence> = {}): Evidence => ({
+	...passing,
+	clockTicksPerSecond: 100,
+	...overrides,
+});
+const verdicts = (input: Evidence): Record<CheckName, boolean> =>
+	Object.fromEntries(judge(input).map((result) => [result.name, result.pass])) as Record<CheckName, boolean>;
+
+test("a run with every guarantee kept passes every check and exits 0", () => {
+	const results = judge(evidence());
+	assert.deepEqual(
+		results.map((result) => [result.name, result.pass]),
+		[
+			["run", true],
+			["engine", true],
+			["D1", true],
+			["D2", true],
+			["D3", true],
+			["D4", true],
+			["D5", true],
+		],
+	);
+	assert.equal(exitCodeOf(results), 0);
+});
+
+/** For each check: evidence it passes on, evidence it fails on, and the same evidence missing. */
+const variants: Record<CheckName, readonly [Partial<Evidence>, Partial<Evidence>, Partial<Evidence>]> = {
+	run: [{}, { run: { ...passing.run, exitedEarly: true, exitCode: 1 } }, { run: undefined }],
+	engine: [
+		{},
+		{
+			engineStarts: [
+				{ at: "2026-12-06T07:55:00.851Z", pid: 7 },
+				{ at: "2026-12-06T07:58:12.020Z", pid: 9 },
+			],
+		},
+		{ engineStarts: [] },
+	],
+	D1: [{}, { notices: { ...passing.notices, missing: 1 } as NoticeReport }, { notices: undefined }],
+	D2: [{}, { steer: { ...passing.steer, order: [1, 3, 2] } }, { steer: undefined }],
+	D3: [{}, { intercom: { ...passing.intercom, childBroadcastDuplicates: 1 } }, { intercom: undefined }],
+	D4: [
+		{},
+		{
+			heap: [
+				{ minute: 3, heapUsedBytes: 163 * MB },
+				{ minute: 4, heapUsedBytes: 176 * MB },
+				{ minute: 5, heapUsedBytes: 178 * MB },
+				{ minute: 6, heapUsedBytes: 184 * MB },
+			],
+		},
+		{ heap: [] },
+	],
+	D5: [
+		{},
+		{
+			threads: [
+				{ atSeconds: 0, pid: 7, ticks: { MAIN: 0 } },
+				{ atSeconds: 5, pid: 7, ticks: { MAIN: 500 } },
+				{ atSeconds: 10, pid: 7, ticks: { MAIN: 1000 } },
+				{ atSeconds: 15, pid: 7, ticks: { MAIN: 1500 } },
+			],
+		},
+		{ threads: [] },
+	],
+};
+
+test("the smoke exits 1 whenever any check fails or has no data to decide, in every combination", () => {
+	const names = Object.keys(variants) as CheckName[];
+	let combinations = 0;
+	for (let code = 0; code < 3 ** names.length; code++) {
+		const choice = names.map((_, index) => Math.floor(code / 3 ** index) % 3);
+		const input = evidence(Object.assign({}, ...names.map((name, index) => variants[name][choice[index] as number])));
+		const results = verdicts(input);
+		names.forEach((name, index) => {
+			assert.equal(results[name], choice[index] === 0, `${name} with variant ${choice[index]}`);
+		});
+		assert.equal(exitCodeOf(judge(input)), choice.every((value) => value === 0) ? 0 : 1);
+		combinations++;
+	}
+	assert.equal(combinations, 2187);
+});
+
+test("a run that did no work fails instead of passing every check on nothing", () => {
+	const idle = verdicts(
+		evidence({
+			run: { ...passing.run, launched: 0, shells: 0 },
+			notices: { ...passing.notices, shells: 0, noticesTaken: 0 },
+			intercom: { ...passing.intercom, broadcastsSent: 0, broadcastsSeen: 0 },
+			searches: { finished: 0, p50PerMinuteMs: [] },
+		}),
+	);
+	assert.deepEqual([idle.run, idle.D1, idle.D3, idle.D5], [false, false, false, false]);
+	assert.equal(verdicts(evidence({ notices: { error: "no such table: session_entries" } })).D1, false);
+	assert.equal(verdicts(evidence({ run: { ...passing.run, importsFailed: 2 } })).run, false);
+	assert.equal(
+		verdicts(evidence({ run: { ...passing.run, driverError: "timed out waiting for the main chat" } })).run,
+		false,
+	);
+});
+
+test("the heap growth is the least-squares slope from minute 3 on, and needs 3 samples", () => {
+	assert.equal(slope([]), 0);
+	assert.equal(slope([[3, 150]]), 0);
+	assert.equal(
+		slope([
+			[3, 150],
+			[4, 150],
+			[5, 150],
+		]),
+		0,
+	);
+	assert.equal(
+		slope([
+			[3, 151],
+			[4, 149],
+			[5, 152],
+			[6, 154],
+		]),
+		1.2,
+	);
+	assert.equal(
+		slope([
+			[3, 163],
+			[4, 176],
+			[5, 178],
+			[6, 184],
+		]),
+		6.5,
+	);
+	const early = evidence({
+		heap: [{ minute: 1, heapUsedBytes: 20 * MB }, { minute: 2, heapUsedBytes: 120 * MB }, ...passing.heap],
+	});
+	assert.equal(verdicts(early).D4, true, "the first two minutes, while the engine fills its caches, do not count");
+	const short = evidence({ heap: passing.heap.slice(0, 2) });
+	assert.equal(verdicts(short).D4, false);
+	const heapDetail = (input: Evidence): string => judge(input).find((result) => result.name === "D4")?.detail ?? "";
+	assert.match(heapDetail(short), /only 2 heap samples/);
+	assert.match(heapDetail(evidence()), /growth \+1\.2 MB\/min \(bound 3\)/);
+});
+
+test("steers pass only once each, in typed order, within 2 seconds of the tool's result", () => {
+	const steer = (change: Partial<Evidence["steer"] & object>): boolean =>
+		verdicts(evidence({ steer: { ...passing.steer, ...change } })).D2;
+	assert.equal(steer({ firstSeenAfterToolResultMs: 2000 }), true);
+	assert.equal(steer({ firstSeenAfterToolResultMs: 2001 }), false);
+	assert.equal(steer({ firstSeenAfterToolResultMs: -5 }), false);
+	assert.equal(steer({ firstSeenAfterToolResultMs: null }), false);
+	assert.equal(steer({ duplicates: 1 }), false);
+	assert.equal(steer({ order: [1, 2] }), false);
+	assert.equal(steer({ resultAt: null }), false);
+});
+
+test("intercom passes when a sender was told its message was not delivered, but not on a duplicate or a reorder", () => {
+	const intercom = (change: Partial<Evidence["intercom"] & object>): boolean =>
+		verdicts(evidence({ intercom: { ...passing.intercom, ...change } })).D3;
+	assert.equal(intercom({ progressNotDelivered: 3 }), true);
+	assert.equal(intercom({ parentDuplicates: 1 }), false);
+	assert.equal(intercom({ parentOutOfOrder: 1 }), false);
+	assert.equal(intercom({ childBroadcastOutOfOrder: 1 }), false);
+	assert.equal(intercom({ broadcastsSeen: 0 }), false);
+});
+
+test("the engine thread's share is measured from the second sample of the engine sampled most often", () => {
+	const samples: ThreadSample[] = [
+		{ atSeconds: 0, pid: 3, ticks: { MAIN: 9000 } },
+		{ atSeconds: 0, pid: 7, ticks: { MAIN: 0, Worker: 0, HeapHelper: 0 } },
+		{ atSeconds: 5, pid: 7, ticks: { MAIN: 400, Worker: 100, HeapHelper: 900 } },
+		{ atSeconds: 10, pid: 7, ticks: { MAIN: 500, Worker: 300, HeapHelper: 900 } },
+		{ atSeconds: 15, pid: 7, ticks: { MAIN: 600, Worker: 500, HeapHelper: 900 } },
+	];
+	assert.deepEqual(engineThreadShares(samples, 100), { main: 0.2, workers: 0.4, samples: 4 });
+	assert.equal(verdicts(evidence({ threads: samples })).D5, true);
+	assert.equal(verdicts(evidence({ searches: { finished: 0, p50PerMinuteMs: [] } })).D5, false);
+	assert.equal(
+		verdicts(evidence({ threads: samples.slice(0, 3) })).D5,
+		false,
+		"two samples of the engine are too few",
+	);
+});
+
+const MARKER = "SMOKE-DONE";
+const FINISHED = "SMOKE-FINISHED";
+const at = (minute: number, second = 0): string =>
+	`2026-12-06T10:${String(minute).padStart(2, "0")}:${String(second).padStart(2, "0")}.000Z`;
+
+function launch(key: string, seq: number, when: string, callId = `${key}-${seq}`): StoredEntry {
+	return {
+		type: "message",
+		timestamp: when,
+		message: {
+			role: "assistant",
+			content: [
+				{ type: "text", text: "checking" },
+				{
+					type: "toolCall",
+					id: callId,
+					name: "bash",
+					arguments: {
+						command: `sleep 2; echo ${MARKER} ${key} ${seq} $(date +%s%3N)`,
+						wait: { kind: "background" },
+					},
+				},
+			],
+		},
+	} as StoredEntry;
+}
+
+function notice(key: string, seq: number, endedAt: string, takenAt: string): StoredEntry {
+	return {
+		type: "custom_message",
+		customType: "task-completion",
+		timestamp: takenAt,
+		content: `Background command finished.\nOutput:\n${MARKER} ${key} ${seq} ${Date.parse(endedAt)}\n`,
+	};
+}
+
+function finished(key: string, when: string): StoredEntry {
+	return {
+		type: "message",
+		timestamp: when,
+		message: { role: "assistant", content: [{ type: "text", text: `${FINISHED} ${key} after 9 turns.` }] },
+	} as StoredEntry;
+}
+
+const intent = (id: string): StoredEntry => ({
+	type: "custom",
+	customType: "task-completion-intent",
+	data: { completionId: id },
+});
+const ack = (id: string): StoredEntry => ({
+	type: "custom",
+	customType: "task-completion-ack",
+	data: { completionId: id },
+});
+
+test("every launched shell's notice is counted once, and a lost one is missing", () => {
+	const child = [
+		launch("s0g0", 1, at(1)),
+		notice("s0g0", 1, at(1, 3), at(1, 4)),
+		launch("s0g0", 2, at(2)),
+		launch("s0g0", 3, at(3)),
+		notice("s0g0", 3, at(3, 2), at(3, 3)),
+	];
+	const report = countNotices([child], [intent("a"), ack("a")], RUN_END, MARKER, FINISHED);
+	assert.equal(report.shells, 3);
+	assert.equal(report.noticesTaken, 2);
+	assert.equal(report.missing, 1);
+	assert.equal(report.duplicates, 0);
+	assert.deepEqual(report.latencyMs, { p50: 1000, p99: 1000, max: 1000 });
+	assert.equal(verdicts(evidence({ notices: report })).D1, false);
+});
+
+test("a shell launched in the last 2 minutes, or whose subagent finished first, is reported but not missing", () => {
+	const child = [
+		launch("s1g0", 1, at(8, 30)),
+		launch("s2g0", 1, at(2)),
+		finished("s2g0", at(2, 10)),
+		launch("s3g0", 1, at(3)),
+		notice("s3g0", 1, at(3, 1), at(3, 2)),
+	];
+	const report = countNotices([child], [], RUN_END, MARKER, FINISHED);
+	assert.deepEqual([report.missing, report.inFlight, report.childFinishedFirst], [0, 1, 1]);
+	assert.equal(verdicts(evidence({ notices: report })).D1, true);
+});
+
+test("a duplicate, an out-of-order notice, a notice for no launched shell, or an ack with no intent fails", () => {
+	const duplicate = countNotices(
+		[[launch("s0g0", 1, at(1)), notice("s0g0", 1, at(1, 2), at(1, 3)), notice("s0g0", 1, at(1, 2), at(1, 9))]],
+		[],
+		RUN_END,
+		MARKER,
+		FINISHED,
+	);
+	assert.deepEqual([duplicate.duplicates, duplicate.missing], [1, 0]);
+	const reordered = countNotices(
+		[
+			[
+				launch("s0g0", 1, at(1)),
+				launch("s0g0", 2, at(1, 1)),
+				notice("s0g0", 2, at(1, 5), at(1, 6)),
+				notice("s0g0", 1, at(1, 3), at(1, 7)),
+			],
+		],
+		[],
+		RUN_END,
+		MARKER,
+		FINISHED,
+	);
+	assert.equal(reordered.inversions, 1);
+	const phantom = countNotices(
+		[[launch("s0g0", 1, at(1)), notice("s0g0", 1, at(1, 2), at(1, 3)), notice("s0g0", 7, at(1, 4), at(1, 5))]],
+		[],
+		RUN_END,
+		MARKER,
+		FINISHED,
+	);
+	assert.deepEqual([phantom.shells, phantom.unknown, phantom.missing], [1, 1, 0]);
+	const orphanAck = countNotices(
+		[[launch("s0g0", 1, at(1)), notice("s0g0", 1, at(1, 2), at(1, 3))]],
+		[intent("a"), ack("a"), ack("b"), intent("c")],
+		RUN_END,
+		MARKER,
+		FINISHED,
+	);
+	assert.deepEqual([orphanAck.acksWithoutIntent, orphanAck.intentsWithoutAck], [1, 1]);
+	for (const report of [duplicate, reordered, phantom, orphanAck])
+		assert.equal(verdicts(evidence({ notices: report })).D1, false);
+});
+
+test("a launch the command limit refused is left out, so its missing notice is not a loss", () => {
+	const refusal: StoredEntry = {
+		type: "message",
+		timestamp: at(1, 1),
+		message: {
+			role: "toolResult",
+			toolCallId: "s0g0-1",
+			content: [{ type: "text", text: "64 commands are already running in this session" }],
+		},
+	};
+	const report = countNotices([[launch("s0g0", 1, at(1)), refusal]], [], RUN_END, MARKER, FINISHED);
+	assert.deepEqual([report.shells, report.refused, report.missing], [0, 1, 0]);
+});
+
+test("the job summary has one row per check with its verdict and numbers", () => {
+	const results = judge(evidence({ steer: { ...passing.steer, order: [2, 1, 3] } }));
+	const summary = renderSummary(results, {
+		heading: "Delivery smoke",
+		lines: ["Atomic 0.0.0, 20 background subagents."],
+	});
+	const lines = summary.split("\n");
+	assert.equal(lines[0], "## Delivery smoke: FAIL: D2");
+	assert.equal(lines.filter((line) => /^\| (run|engine|D[1-5]) \|/.test(line)).length, 7);
+	assert.match(summary, /\| D2 \| .* \| ❌ FAIL \| order \[2, 1, 3\]/);
+	assert.match(summary, /\| D4 \| .* \| ✅ PASS \| heap after a full collection m3 151 MB/);
+	assert.ok(lines.includes("Atomic 0.0.0, 20 background subagents."));
+});
