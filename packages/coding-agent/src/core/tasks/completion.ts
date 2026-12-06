@@ -584,6 +584,11 @@ interface AdmissionGate {
  * start, then those recorded while their intents were saved. */
 const GATHER_PASSES = 2;
 
+/** How long notices a failed write left waiting wait before they are tried again; doubled each failure in a row. */
+const RETRY_FIRST_MS = 1_000;
+/** The longest wait between two tries. */
+const RETRY_MAX_MS = 30_000;
+
 /** An admission whose notice is not yet saved in the session: the intent is acknowledged once `saved` settles. */
 export type AdmittedTaskCompletion = { readonly saved: Promise<void> } | { readonly failed: true } | undefined;
 
@@ -647,6 +652,15 @@ export class TaskCompletionOutbox {
 	private writingAcknowledgements = false;
 	private delivery: Promise<void> | undefined;
 	private restoredDelivery: Promise<void> | undefined;
+	/**
+	 * The flushes asked for while one of the same kind (restored or not) ran: it tried some notices already, so it runs
+	 * again once it ends.
+	 */
+	private readonly flushAgain = new Set<boolean>();
+	/** The kinds of flush a failed write asks to run again, the timer that runs them, and the failures in a row. */
+	private readonly retrying = new Set<boolean>();
+	private retryTimer: ReturnType<typeof setTimeout> | undefined;
+	private failuresInARow = 0;
 	private readonly session: SessionManager;
 	private readonly isOpen: () => boolean;
 	private readonly admit: (envelope: TaskCompletionEnvelope, restored: boolean) => Promise<AdmittedTaskCompletion>;
@@ -704,9 +718,18 @@ export class TaskCompletionOutbox {
 		if (restored) this.restored.add(envelope.completionId);
 	}
 
+	/**
+	 * Deliver the pending notices. While a flush runs, another one asked for runs once it ends: the running one may have
+	 * found a notice unable to go, as when the transcript waited on a call that has its result now.
+	 */
 	flush(): Promise<void> {
-		this.delivery ??= this.deliver(false).finally(() => {
+		if (this.delivery !== undefined) {
+			this.flushAgain.add(false);
+			return this.delivery;
+		}
+		this.delivery = this.deliver(false).finally(() => {
 			this.delivery = undefined;
+			if (this.flushAgain.delete(false)) void this.flush();
 		});
 		return this.delivery;
 	}
@@ -714,11 +737,38 @@ export class TaskCompletionOutbox {
 	/** Deliver intents an earlier process left unacknowledged; returns how many were delivered. */
 	async flushRestored(): Promise<number> {
 		const own = [...this.restored].filter((id) => this.entries.get(id)?.launchedBy === undefined);
-		this.restoredDelivery ??= this.deliver(true).finally(() => {
-			this.restoredDelivery = undefined;
-		});
+		if (this.restoredDelivery !== undefined) this.flushAgain.add(true);
+		else
+			this.restoredDelivery = this.deliver(true).finally(() => {
+				this.restoredDelivery = undefined;
+				if (this.flushAgain.delete(true)) void this.flushRestored();
+			});
 		await this.restoredDelivery;
 		return own.filter((id) => !this.restored.has(id)).length;
+	}
+
+	/**
+	 * A write or read failed and left notices of a restored (or live) flush waiting: run that flush again later, so they
+	 * go even when nothing else in the session asks for a flush. The wait doubles with each failure in a row, from
+	 * {@link RETRY_FIRST_MS} up to {@link RETRY_MAX_MS}. Once the session is closed, nothing runs.
+	 */
+	private retryLater(restored: boolean): void {
+		this.retrying.add(restored);
+		if (this.retryTimer !== undefined) return;
+		const wait = Math.min(RETRY_FIRST_MS * 2 ** this.failuresInARow, RETRY_MAX_MS);
+		this.failuresInARow++;
+		this.retryTimer = setTimeout(() => {
+			this.retryTimer = undefined;
+			const kinds = [...this.retrying];
+			this.retrying.clear();
+			try {
+				if (!this.isOpen()) return;
+			} catch {
+				return;
+			}
+			for (const kind of kinds) void (kind ? this.flushRestored() : this.flush());
+		}, wait);
+		this.retryTimer.unref?.();
 	}
 
 	/**
@@ -756,8 +806,10 @@ export class TaskCompletionOutbox {
 						await this.session.appendCustomEntries(
 							missing.map((envelope) => ({ customType: "task-completion-intent", data: envelope })),
 						);
+						this.failuresInARow = 0;
 					} catch {
 						unsaved = new Set(missing);
+						this.retryLater(restored);
 					}
 					ready = this.admissibleInOrder(ready, held);
 				}
@@ -776,6 +828,7 @@ export class TaskCompletionOutbox {
 					} catch {
 						// Execution stays terminal. Explicit retry uses this same envelope and identity.
 						this.holdBack(envelope, held);
+						this.retryLater(restored);
 					}
 				}
 				if (alreadyShown.length > 0) {
@@ -791,14 +844,20 @@ export class TaskCompletionOutbox {
 					admittedWhole.push(envelope);
 					continue;
 				}
-				if ("failed" in pending) continue;
+				if ("failed" in pending) {
+					this.retryLater(restored);
+					continue;
+				}
 				const { completionId } = envelope;
 				this.saving.add(completionId);
 				this.restored.delete(completionId);
 				void pending.saved
 					.then(() => this.acknowledge(envelope, restored))
 					// The notice is saved: a later flush acknowledges it without admitting it again.
-					.catch(() => restored && this.restored.add(completionId))
+					.catch(() => {
+						if (restored) this.restored.add(completionId);
+						this.retryLater(restored);
+					})
 					.finally(() => this.saving.delete(completionId));
 			}
 			await this.acknowledgeAll(admittedWhole, restored);
@@ -818,6 +877,7 @@ export class TaskCompletionOutbox {
 			return gate.open;
 		} catch {
 			// Execution stays terminal. Explicit retry uses this same envelope and identity.
+			this.retryLater(this.restored.has(envelope.completionId));
 			return false;
 		}
 	}
@@ -867,6 +927,7 @@ export class TaskCompletionOutbox {
 				return ready.map((envelope, index) => [envelope, admitted[index]]);
 			} catch {
 				// Execution stays terminal. Explicit retry uses these same envelopes and identities.
+				this.retryLater(restored);
 				return [];
 			}
 		}
@@ -876,6 +937,7 @@ export class TaskCompletionOutbox {
 				admitted.push([envelope, await this.admit(envelope, restored)]);
 			} catch {
 				// Execution stays terminal. Explicit retry uses this same envelope and identity.
+				this.retryLater(restored);
 			}
 		}
 		return admitted;
@@ -923,9 +985,13 @@ export class TaskCompletionOutbox {
 						})),
 					);
 				} catch (error) {
-					for (const { acknowledged } of batch) acknowledged.reject(error);
+					for (const { restored, acknowledged } of batch) {
+						acknowledged.reject(error);
+						this.retryLater(restored);
+					}
 					continue;
 				}
+				this.failuresInARow = 0;
 				for (const { envelope, restored, acknowledged } of batch) {
 					try {
 						this.entries.delete(envelope.completionId);

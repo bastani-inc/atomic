@@ -276,4 +276,105 @@ describe("completion notices on a slow store (#7111)", () => {
 			["completion-1"],
 		);
 	});
+
+	test("a notice that waited on the transcript goes once the transcript stops waiting, even while that flush still runs (#7111)", async () => {
+		const { manager } = await slowSession();
+		const gate = { open: false };
+		const admitted: string[] = [];
+		const outbox = new TaskCompletionOutbox(
+			manager,
+			() => true,
+			async (envelope) => {
+				admitted.push(envelope.completionId);
+				return undefined;
+			},
+			() => {},
+			() => gate.open,
+		);
+		const appendCustomEntries = manager.appendCustomEntries.bind(manager);
+		let intentWrites = 0;
+		manager.appendCustomEntries = async (entries) => {
+			if (entries.some(({ customType }) => customType === "task-completion-intent")) {
+				intentWrites++;
+				// A second task finishes while the first notice's record is saved, so the flush goes on after that notice
+				// found the transcript waiting on a call.
+				if (intentWrites === 1) outbox.record(OWNER, receipt(1), "command");
+				// While the flush saves the second record, the call gets its result and the turn resumes: the session asks
+				// for a flush, as it does then.
+				if (intentWrites === 2) {
+					gate.open = true;
+					void outbox.flush();
+				}
+			}
+			return appendCustomEntries(entries);
+		};
+		outbox.record(OWNER, receipt(0), "command");
+		await outbox.flush();
+
+		await vi.waitFor(() => assert.deepEqual(admitted, ["completion-0", "completion-1"]), { timeout: 5_000 });
+		await vi.waitFor(() => assert.deepEqual(pendingTaskCompletionIntents(manager), []), { timeout: 5_000 });
+	});
+
+	test("a notice whose record could not be saved goes later without another flush (#7111)", async () => {
+		const { manager, writes } = await slowSession();
+		const admitted: string[] = [];
+		const outbox = new TaskCompletionOutbox(
+			manager,
+			() => true,
+			async (envelope) => {
+				admitted.push(envelope.completionId);
+				return undefined;
+			},
+		);
+		outbox.record(OWNER, receipt(0), "command");
+		writes.refuse = 1;
+		await outbox.flush();
+		assert.deepEqual(admitted, []);
+
+		// Nothing else happens in the session: no task finishes, and no turn resumes.
+		await vi.waitFor(() => assert.deepEqual(admitted, ["completion-0"]), { timeout: 5_000, interval: 50 });
+		await vi.waitFor(() => assert.deepEqual(pendingTaskCompletionIntents(manager), []), { timeout: 5_000 });
+	});
+
+	test("a notice whose acknowledgement could not be saved is acknowledged later without another flush, and shown once (#7111)", async () => {
+		const { manager } = await slowSession();
+		const admitted: string[] = [];
+		const outbox = new TaskCompletionOutbox(
+			manager,
+			() => true,
+			async (envelope) => {
+				admitted.push(envelope.completionId);
+				await manager.appendCustomMessageEntry(
+					TASK_COMPLETION_MESSAGE_TYPE,
+					"notice",
+					false,
+					{ completionId: envelope.completionId },
+					undefined,
+					undefined,
+					envelope.completionId,
+				);
+				return undefined;
+			},
+		);
+		const appendCustomEntries = manager.appendCustomEntries.bind(manager);
+		let refusals = 1;
+		manager.appendCustomEntries = async (entries) => {
+			if (refusals > 0 && entries.some(({ customType }) => customType === "task-completion-ack")) {
+				refusals--;
+				throw new Error("the store refused the write");
+			}
+			return appendCustomEntries(entries);
+		};
+		outbox.record(OWNER, receipt(0), "command");
+		await outbox.flush();
+		assert.deepEqual(admitted, ["completion-0"]);
+		assert.equal(pendingTaskCompletionIntents(manager).length, 1);
+
+		await vi.waitFor(() => assert.deepEqual(pendingTaskCompletionIntents(manager), []), {
+			timeout: 5_000,
+			interval: 50,
+		});
+		assert.deepEqual(admitted, ["completion-0"], "the notice is not shown again");
+		assert.equal(outbox.pending.length, 0);
+	});
 });
