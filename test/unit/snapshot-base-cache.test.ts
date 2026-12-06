@@ -18,6 +18,7 @@ import {
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
+import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import {
 	openSnapshotObjectStore,
 	type SnapshotObjectStore,
@@ -435,15 +436,49 @@ describe("background re-verification of cached bases", () => {
 		assert.equal(await reverifyCachedBaseIfDue(scoped, base.rawSha256, base.imageFormat, DAY_MS * 1000), "skipped");
 	});
 
+	test("base verify says how many bases are cached, which are due, and how to check the rest now", async () => {
+		const { sandbox } = await preparedBase();
+		const verify = async (args: readonly string[], baseCacheDir: string) => {
+			const lines: string[] = [];
+			const code = await runSnapshotsCommand(["base", "verify", ...args], {
+				cwd: sandbox.root,
+				agentDir: sandbox.agentDir,
+				env: { ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env", ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: baseCacheDir },
+				stdout: (line) => lines.push(line),
+				stderr: (line) => lines.push(line),
+			});
+			assert.equal(code, 0);
+			return lines.join("\n");
+		};
+		const dir = sandbox.baseCacheDir;
+		assert.equal(
+			await verify([], dir),
+			`Checked 0 of 1 cached base image(s) in ${dir}: 0 intact, 0 removed because they no longer matched their recorded hash (they are downloaded again when needed). 1 was checked in the last 24 hours and isn't due yet; run \`atomic snapshots base verify --all\` to check it now.`,
+		);
+		assert.equal(
+			await verify(["--all"], dir),
+			`Checked 1 of 1 cached base image(s) in ${dir}: 1 intact, 0 removed because they no longer matched their recorded hash (they are downloaded again when needed).`,
+		);
+		const empty = join(sandbox.root, "no-bases-yet");
+		assert.equal(await verify([], empty), `No base images are cached in ${empty}.`);
+	});
+
 	test("checks every cached base on demand and counts what it evicts", async () => {
 		const { sandbox, base, prepared } = await preparedBase();
 		assert.deepEqual(await verifyLocalBaseCache(join(sandbox.root, "no-cache-here")), {
+			cached: 0,
 			checked: 0,
 			valid: 0,
 			evicted: 0,
 		});
-		assert.deepEqual(await verifyLocalBaseCache(sandbox.baseCacheDir), { checked: 0, valid: 0, evicted: 0 });
+		assert.deepEqual(await verifyLocalBaseCache(sandbox.baseCacheDir), {
+			cached: 1,
+			checked: 0,
+			valid: 0,
+			evicted: 0,
+		});
 		assert.deepEqual(await verifyLocalBaseCache(sandbox.baseCacheDir, { all: true }), {
+			cached: 1,
 			checked: 1,
 			valid: 1,
 			evicted: 0,
@@ -455,6 +490,7 @@ describe("background re-verification of cached bases", () => {
 		if (process.platform !== "win32") chmodSync(prepared.localBasePath, 0o644);
 		writeImageBlock(prepared.localBasePath, BLOCK, 0x98);
 		assert.deepEqual(await verifyLocalBaseCache(sandbox.baseCacheDir, { all: true }), {
+			cached: 1,
 			checked: 1,
 			valid: 0,
 			evicted: 1,

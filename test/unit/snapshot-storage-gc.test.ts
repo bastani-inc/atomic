@@ -1904,7 +1904,12 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 				(err: unknown) =>
 					err instanceof SnapshotError && err.code === "corrupt" && /1099511627776-byte/.test(err.message),
 			);
-			assert.deepEqual(await verifyLocalBaseCache(cacheRoot, { all: true }), { checked: 0, valid: 0, evicted: 0 });
+			assert.deepEqual(await verifyLocalBaseCache(cacheRoot, { all: true }), {
+				cached: 0,
+				checked: 0,
+				valid: 0,
+				evicted: 0,
+			});
 			assert.deepEqual(
 				(await readdir(cacheRoot)).filter((name) => !name.startsWith(".")),
 				[],
@@ -1960,8 +1965,13 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 				cachedBaseImagePath(dirname(prepared.localBasePath), prepared.base.rawSha256, prepared.base.imageFormat),
 			);
 
-			assert.deepEqual(await verifyLocalBaseCache(cacheRoot), { checked: 0, valid: 0, evicted: 0 });
-			assert.deepEqual(await verifyLocalBaseCache(cacheRoot, { all: true }), { checked: 1, valid: 1, evicted: 0 });
+			assert.deepEqual(await verifyLocalBaseCache(cacheRoot), { cached: 1, checked: 0, valid: 0, evicted: 0 });
+			assert.deepEqual(await verifyLocalBaseCache(cacheRoot, { all: true }), {
+				cached: 1,
+				checked: 1,
+				valid: 1,
+				evicted: 0,
+			});
 
 			if (process.platform !== "win32") await chmod(prepared.localBasePath, 0o644);
 			const handle = await open(prepared.localBasePath, "r+");
@@ -1970,7 +1980,12 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 			} finally {
 				await handle.close();
 			}
-			assert.deepEqual(await verifyLocalBaseCache(cacheRoot, { all: true }), { checked: 1, valid: 0, evicted: 1 });
+			assert.deepEqual(await verifyLocalBaseCache(cacheRoot, { all: true }), {
+				cached: 1,
+				checked: 1,
+				valid: 0,
+				evicted: 1,
+			});
 			await assert.rejects(() => stat(prepared.localBasePath));
 		});
 		it("records a base's Git remote without any credential, dropping a remote it cannot parse safely", () => {

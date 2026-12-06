@@ -665,7 +665,13 @@ async function reverifyCachedBase(
 export async function verifyLocalBaseCache(
 	baseCacheDir: string,
 	options: { readonly all?: boolean; readonly signal?: AbortSignal } = {},
-): Promise<{ readonly checked: number; readonly valid: number; readonly evicted: number }> {
+): Promise<{
+	/** Base images in the cache, whether or not they were due for a check. */
+	readonly cached: number;
+	readonly checked: number;
+	readonly valid: number;
+	readonly evicted: number;
+}> {
 	const entries = await readdir(baseCacheDir, { withFileTypes: true }).catch(() => []);
 	const folders = [
 		baseCacheDir,
@@ -673,6 +679,7 @@ export async function verifyLocalBaseCache(
 			.filter((entry) => entry.isDirectory() && STORE_SCOPE_DIR.test(entry.name))
 			.map((entry) => join(baseCacheDir, entry.name)),
 	];
+	let cached = 0;
 	let checked = 0;
 	let valid = 0;
 	let evicted = 0;
@@ -684,6 +691,7 @@ export async function verifyLocalBaseCache(
 			const stamp = await readBaseStamp(join(folder, name));
 			if (stamp === undefined || stamp.rawSha256 !== rawSha256 || !IMAGE_FORMATS.includes(stamp.imageFormat))
 				continue;
+			cached += 1;
 			const outcome = await reverifyCachedBase(folder, rawSha256, stamp.imageFormat, {
 				nowMs: Date.now(),
 				all: options.all,
@@ -695,7 +703,7 @@ export async function verifyLocalBaseCache(
 			else evicted += 1;
 		}
 	}
-	return { checked, valid, evicted };
+	return { cached, checked, valid, evicted };
 }
 
 /**

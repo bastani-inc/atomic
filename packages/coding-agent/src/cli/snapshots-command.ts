@@ -836,9 +836,15 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			const result = await verifyLocalBaseCache(config.baseCacheDir, { all });
 			if (asJson) {
 				out(JSON.stringify({ baseCacheDir: config.baseCacheDir, ...result }, null, 2));
+			} else if (result.cached === 0) {
+				out(`No base images are cached in ${config.baseCacheDir}.`);
 			} else {
+				const notDue = result.cached - result.checked;
 				out(
-					`Checked ${result.checked} cached base image(s) in ${config.baseCacheDir}: ${result.valid} intact, ${result.evicted} removed because they no longer matched their recorded hash (they are downloaded again when needed).`,
+					`Checked ${result.checked} of ${result.cached} cached base image(s) in ${config.baseCacheDir}: ${result.valid} intact, ${result.evicted} removed because they no longer matched their recorded hash (they are downloaded again when needed).` +
+						(notDue > 0
+							? ` ${notDue} ${notDue === 1 ? "was" : "were"} checked in the last 24 hours and ${notDue === 1 ? "isn't" : "aren't"} due yet; run \`${APP_NAME} snapshots base verify --all\` to check ${notDue === 1 ? "it" : "them"} now.`
+							: ""),
 				);
 			}
 			return 0;
