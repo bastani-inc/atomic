@@ -519,6 +519,14 @@ The following table lists the options and the subcommands that take them:
 
 Passing `--help` or `-h` after `--` (for example `atomic mcp add srv -- cmd --help`) or as the value of a value-taking flag passes through to the command or option instead of printing MCP help. See [MCP shell commands](/mcp-servers#shell-commands).
 
+The following table lists the exit codes of the `atomic mcp` subcommands:
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | The command succeeded. |
+| `1` | The command failed: a server didn't connect or sign in, isn't configured, or `mcp.json` couldn't be written. `list` also exits `1` when any enabled server fails or the configuration has an error. |
+| `2` | The subcommand, an option, or an argument was invalid or missing, such as an unknown option, a malformed `KEY=VALUE`, an HTTP-only option on a stdio server, or `--local` for a server that isn't in the project. Nothing was written. |
+
 ## Storage and Intercom commands
 
 The storage, team, and Intercom subcommands have the following syntax:

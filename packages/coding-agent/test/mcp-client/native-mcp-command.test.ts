@@ -73,6 +73,18 @@ describe("pi mcp", () => {
 		]);
 	});
 
+	it("exits 2 for an unknown command, and lists examples and exit codes in --help", async () => {
+		const unknown = await run(["frobnicate"], servers);
+		expect(unknown.exitCode).toBe(2);
+		expect(unknown.output).toContain('Unknown mcp command "frobnicate".');
+
+		const help = await run(["--help"], undefined);
+		expect(help.exitCode).toBe(0);
+		expect(help.output).toContain("Examples:");
+		expect(help.output).toContain("  atomic mcp login docs");
+		expect(help.output).toContain("  2  The command, an option, or an argument was invalid or missing.");
+	});
+
 	it("rejects unknown servers and servers without OAuth for login and logout", async () => {
 		expect(await run(["login", "nope"], servers)).toMatchObject({
 			exitCode: 1,
@@ -82,7 +94,7 @@ describe("pi mcp", () => {
 			exitCode: 1,
 			output: 'MCP server "fixture" does not use OAuth. Only HTTP servers without an Authorization header do.',
 		});
-		expect((await run(["frobnicate"], servers)).exitCode).toBe(1);
+		expect((await run(["frobnicate"], servers)).exitCode).toBe(2);
 	});
 
 	it("suggests a configured server for a mistyped name", async () => {
@@ -243,7 +255,7 @@ describe("pi mcp", () => {
 			output: 'MCP server "local" does not use OAuth. Only HTTP servers without an Authorization header do.',
 		});
 		expect(await run(["login", "-l", "fixture"], undefined, agentDir)).toMatchObject({
-			exitCode: 1,
+			exitCode: 2,
 			output: `MCP server "fixture" is defined in ${join(agentDir, "mcp.json")}, not in the project; omit --local.`,
 		});
 	});
@@ -335,7 +347,7 @@ describe("pi mcp", () => {
 		];
 		for (const args of cases) {
 			const result = await run(args, undefined);
-			expect(result.exitCode, args.join(" ")).toBe(1);
+			expect(result.exitCode, args.join(" ")).toBe(2);
 			expect(existsSync(join(result.agentDir, "mcp.json"))).toBe(false);
 		}
 	});

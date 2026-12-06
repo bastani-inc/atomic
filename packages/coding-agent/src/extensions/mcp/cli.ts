@@ -90,9 +90,23 @@ Options for add:
 
 Other options:
   --json                  Print the list as JSON
-  --timeout <seconds>     How long login may take in total (default: 300)`;
+  --timeout <seconds>     How long login may take in total (default: 300)
+
+Examples:
+  ${APP_NAME} mcp add docs --url https://mcp.example.com/mcp
+  ${APP_NAME} mcp add files -- npx -y @modelcontextprotocol/server-filesystem .
+  ${APP_NAME} mcp login docs
+  ${APP_NAME} mcp list --json
+
+Exit codes:
+  0  The command succeeded.
+  1  The command failed: a server didn't connect or sign in, isn't configured, or mcp.json couldn't be written.
+  2  The command, an option, or an argument was invalid or missing.`;
 
 const HELP_HINT = chalk.dim(`Use "${APP_NAME} mcp --help" for usage.`);
+
+/** Exit code of a usage mistake: an unknown command or option, a missing or extra argument, or an invalid value. */
+const USAGE_EXIT_CODE = 2;
 
 const DEFAULT_LOGIN_TIMEOUT_SECONDS = 300;
 
@@ -366,6 +380,10 @@ export async function runMcpCommand(args: string[], options: McpCommandOptions):
 			? add(rest, projectConfig, options, log, error)
 			: remove(rest, projectConfig, options, log, error);
 	}
+	if (command !== "list" && command !== "login" && command !== "logout") {
+		error(`Unknown mcp command "${redactOAuthErrorText(command)}".\n${HELP_HINT}`);
+		return USAGE_EXIT_CODE;
+	}
 	const projectTrusted = new ProjectTrustStore(options.agentDir).get(options.cwd) === true;
 	const { loaded, packageOf, overridden } = await loadSessionMcpServers(options, projectTrusted);
 	const untrustedNote =
@@ -414,10 +432,10 @@ async function runServerCommand(
 	switch (command) {
 		case "list": {
 			const parsed = parseOptions(rest, { json: "flag" }, error);
-			if (!parsed) return 1;
+			if (!parsed) return USAGE_EXIT_CODE;
 			if (parsed.positional.length > 0) {
 				error(`Usage: ${APP_NAME} mcp list [--json]\n${HELP_HINT}`);
-				return 1;
+				return USAGE_EXIT_CODE;
 			}
 			return list(
 				loaded,
@@ -439,11 +457,11 @@ async function runServerCommand(
 				command === "login" ? { local: "flag", timeout: "value" } : { local: "flag" },
 				error,
 			);
-			if (!parsed) return 1;
+			if (!parsed) return USAGE_EXIT_CODE;
 			const [name, ...extra] = parsed.positional;
 			if (!name || extra.length > 0) {
 				error(`Usage: ${APP_NAME} mcp ${command} <server> [-l]\n${HELP_HINT}`);
-				return 1;
+				return USAGE_EXIT_CODE;
 			}
 			const entry = loaded.servers.find((server) => server.name === name);
 			if (!entry) {
@@ -459,7 +477,7 @@ async function runServerCommand(
 				error(
 					`MCP server "${name}" is ${fromPackage ? `declared by package ${terminalDisplayText(fromPackage.source)}` : `defined in ${entry.source}`}, not in the project; omit --local.`,
 				);
-				return 1;
+				return USAGE_EXIT_CODE;
 			}
 			const authProvider = getAuthProvider(entry);
 			if (authProvider) {
@@ -490,7 +508,7 @@ async function runServerCommand(
 			const timeout = Number(parsed.values.get("timeout") ?? DEFAULT_LOGIN_TIMEOUT_SECONDS);
 			if (!Number.isFinite(timeout) || timeout <= 0) {
 				error("--timeout must be a positive number of seconds.");
-				return 1;
+				return USAGE_EXIT_CODE;
 			}
 			try {
 				return await login(entry, connection, url, timeout * 1000, options, credentials, log, error);
@@ -500,7 +518,7 @@ async function runServerCommand(
 		}
 		default:
 			error(`Unknown mcp command "${redactOAuthErrorText(command)}".\n${HELP_HINT}`);
-			return 1;
+			return USAGE_EXIT_CODE;
 	}
 }
 
@@ -563,13 +581,13 @@ async function add(
 		error,
 		2,
 	);
-	if (!parsed) return 1;
+	if (!parsed) return USAGE_EXIT_CODE;
 	const { positional, values, lists } = parsed;
 	const [name, ...command] = positional;
 	const url = values.get("url");
 	if (!name || (url === undefined) === (command.length === 0)) {
 		error(usage);
-		return 1;
+		return USAGE_EXIT_CODE;
 	}
 	const value = (option: string) => {
 		const found = values.get(option);
@@ -591,13 +609,13 @@ async function add(
 	);
 	if (misplaced) {
 		error(`--${misplaced} only applies to ${url === undefined ? "HTTP servers (--url)" : "stdio servers"}.`);
-		return 1;
+		return USAGE_EXIT_CODE;
 	}
 
 	let config: Record<string, unknown>;
 	if (typeof url === "string") {
 		const headers = parsePairs("header", lists.get("header"), error);
-		if (!headers) return 1;
+		if (!headers) return USAGE_EXIT_CODE;
 		const bearer = value("bearer-token-env-var");
 		if (bearer !== undefined) headers.Authorization = `Bearer \${${bearer}}`;
 		const port = value("oauth-callback-port");
@@ -615,7 +633,7 @@ async function add(
 		};
 	} else {
 		const env = parsePairs("env", lists.get("env"), error);
-		if (!env) return 1;
+		if (!env) return USAGE_EXIT_CODE;
 		const [executable, ...commandArgs] = command;
 		config = {
 			command: executable,
@@ -626,14 +644,14 @@ async function add(
 	}
 	if (exposure !== undefined) config.exposure = exposure;
 	const toolExposure = parsePairs("tool-exposure", lists.get("tool-exposure"), error, "TOOL=MODE");
-	if (!toolExposure) return 1;
+	if (!toolExposure) return USAGE_EXIT_CODE;
 	if (Object.keys(toolExposure).length > 0) config.toolExposure = toolExposure;
 	const description = value("description");
 	if (description !== undefined) config.description = description;
 	const validated = validateMcpServerConfig(name, config);
 	if (typeof validated === "string") {
 		error(validated);
-		return 1;
+		return USAGE_EXIT_CODE;
 	}
 
 	const project = values.has("local");
@@ -668,11 +686,11 @@ async function remove(
 	error: (line: string) => void,
 ): Promise<number> {
 	const parsed = parseOptions(args, { local: "flag" }, error);
-	if (!parsed) return 1;
+	if (!parsed) return USAGE_EXIT_CODE;
 	const [name, ...extra] = parsed.positional;
 	if (!name || extra.length > 0) {
 		error(`Usage: ${APP_NAME} mcp remove <server> [-l]\n${HELP_HINT}`);
-		return 1;
+		return USAGE_EXIT_CODE;
 	}
 	const project = parsed.values.has("local");
 	const globalConfig = join(options.agentDir, "mcp.json");
