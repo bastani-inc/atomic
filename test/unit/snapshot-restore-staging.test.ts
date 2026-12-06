@@ -406,28 +406,42 @@ async function copyAttachedWorktree() {
 }
 
 describe("an explicit restore or rollback over a worktree a host's controller mounted, with no record of its files", () => {
-	const refusal = (mountPoint: string, generation: number) => (error: unknown) =>
+	/** The refusal, naming the command that forces what was asked: the head, a generation, or a rollback. */
+	const refusal = (mountPoint: string, generation: number, forced: string) => (error: unknown) =>
 		isSnapshotError(error) &&
 		error.code === "chain-conflict" &&
 		error.message ===
 			`"${mountPoint}" holds a worktree of chain "${CHAIN}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ` +
 				"Atomic has no record of its files to compare with. Nothing was restored. " +
-				`To keep any changes, save the worktree first; to discard them and restore generation ${generation}, run \`atomic snapshots restore --force\` (force: true).`;
+				`To keep any changes, save the worktree first; to discard them and restore generation ${generation}, run \`${forced}\` (force: true).`;
 
 	test("refuses at the same head, after another worktree published a new head, and for an older generation, touching nothing", async () => {
 		const { env, common, mountB, copy, calls } = await copyAttachedWorktree();
 		const callsBefore = calls.length;
-		await assert.rejects(restoreSnapshot({ cwd: mountB, chain: CHAIN, ...common }), refusal(mountB, 1));
+		await assert.rejects(
+			restoreSnapshot({ cwd: mountB, chain: CHAIN, ...common }),
+			refusal(mountB, 1, "atomic snapshots restore --force"),
+		);
 
 		// Another worktree publishes generation 2: restoring the edited worktree would replace it.
 		writeImageBlock(env.imageA, BLOCK * 8, 0xdd);
 		const gen2 = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
 		assert.ok(gen2.saved && gen2.generation === 2);
-		await assert.rejects(restoreSnapshot({ cwd: mountB, chain: CHAIN, ...common }), refusal(mountB, 2));
-		await assert.rejects(rollbackSnapshot({ cwd: mountB, chain: CHAIN, to: 1, ...common }), refusal(mountB, 1));
+		await assert.rejects(
+			restoreSnapshot({ cwd: mountB, chain: CHAIN, ...common }),
+			refusal(mountB, 2, "atomic snapshots restore --force"),
+		);
+		await assert.rejects(
+			rollbackSnapshot({ cwd: mountB, chain: CHAIN, to: 1, ...common }),
+			refusal(mountB, 1, "atomic snapshots rollback --generation 1 --force"),
+		);
+		await assert.rejects(
+			rollbackSnapshot({ cwd: mountB, chain: CHAIN, to: env.gen1.snapshotId, ...common }),
+			refusal(mountB, 1, `atomic snapshots rollback --snapshot ${env.gen1.snapshotId} --force`),
+		);
 		await assert.rejects(
 			restoreSnapshot({ cwd: mountB, chain: CHAIN, generation: 1, ...common }),
-			refusal(mountB, 1),
+			refusal(mountB, 1, "atomic snapshots restore --generation 1 --force"),
 		);
 
 		assert.deepEqual(calls.slice(callsBefore), []);

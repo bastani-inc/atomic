@@ -468,8 +468,12 @@ function commandLineText(message: string, typedArgs: readonly string[]): string 
 		];
 		// A callback keeps `$` sequences in the suggested command literal.
 		const suggested = `\`${rerun.join(" ")}\``;
+		// The engine names the restore or rollback it would force: the head, or a generation or snapshot.
 		text = text.replace(
-			new RegExp(String.raw`\x60atomic snapshots restore --force(?: --into ${ENGINE_QUOTED_WORD})?\x60`, "gu"),
+			new RegExp(
+				String.raw`\x60atomic snapshots (?:restore|rollback)(?: --(?:generation|snapshot) ${ENGINE_QUOTED_WORD})? --force(?: --into ${ENGINE_QUOTED_WORD})?\x60`,
+				"gu",
+			),
 			() => suggested,
 		);
 	}

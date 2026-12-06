@@ -183,6 +183,28 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		}
 	}
 
+	it("a refusal naming the restore or rollback to force suggests the command that was run, with --force", async () => {
+		const unconfirmed = (forced: string) =>
+			`"/work/wt" holds a worktree of chain "c1" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ` +
+			`Atomic has no record of its files to compare with. Nothing was restored. To keep any changes, save the worktree first; ` +
+			`to discard them and restore generation 1, run \`${forced}\``;
+		const cases: [string[], string][] = [
+			[["restore", "--chain", "c1"], "atomic snapshots restore --force"],
+			[["restore", "--chain", "c1", "--generation", "1"], "atomic snapshots restore --generation 1 --force"],
+			[["rollback", "--chain", "c1", "--generation", "1"], "atomic snapshots rollback --generation 1 --force"],
+			[["rollback", "--chain", "c1", "--snapshot", "snap-1"], "atomic snapshots rollback --snapshot snap-1 --force"],
+		];
+		for (const [command, forced] of cases) {
+			restore.outcome = new SnapshotError({
+				code: "chain-conflict",
+				message: `${unconfirmed(forced)} (force: true).`,
+			});
+			const plain = await run(command);
+			assert.equal(plain.code, 1);
+			assert.equal(plain.stderr, `Error: ${unconfirmed(`atomic snapshots ${command.join(" ")} --force`)}.`);
+		}
+	});
+
 	for (const command of [
 		["restore", "--chain", "c1"],
 		["rollback", "--chain", "c1", "--generation", "1"],

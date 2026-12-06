@@ -274,6 +274,8 @@ export interface InternalRestoreSnapshotOptions extends RestoreSnapshotOptions {
 	 * restoring it would publish it as a new head. `rollbackSnapshot` and host wakes leave this off.
 	 */
 	readonly refuseOlderGeneration?: boolean;
+	/** Set by `rollbackSnapshot`, so a refusal names the rollback to force rather than a restore. */
+	readonly rollback?: boolean;
 }
 
 /**
@@ -285,19 +287,30 @@ export interface InternalRestoreSnapshotOptions extends RestoreSnapshotOptions {
  */
 /**
  * The refusal of an explicit restore over the worktree at `mountPoint` when Atomic can't compare its files with what
- * it recorded (`why`): nothing tells unsaved edits from none, so nothing is restored unless the caller forces it.
+ * it recorded (`why`): nothing tells unsaved edits from none, so nothing is restored unless the caller forces it. It
+ * names the command that forces what was `asked`: the head, a generation or snapshot, or a rollback to one.
  */
 export function unconfirmedWorktreeError(
 	mountPoint: string,
 	chain: string,
 	generation: number,
 	why: string,
+	asked: { readonly rollback?: boolean; readonly generation?: number; readonly snapshotId?: string },
 ): SnapshotError {
+	const target =
+		asked.snapshotId !== undefined
+			? ["--snapshot", quoteShellWord(asked.snapshotId)]
+			: asked.generation !== undefined
+				? ["--generation", String(asked.generation)]
+				: [];
+	const forced = ["atomic snapshots", asked.rollback === true ? "rollback" : "restore", ...target, "--force"].join(
+		" ",
+	);
 	return new SnapshotError({
 		code: "chain-conflict",
 		message:
 			`"${mountPoint}" holds a worktree of chain "${chain}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ${why} Nothing was restored. ` +
-			`To keep any changes, save the worktree first; to discard them and restore generation ${generation}, run \`atomic snapshots restore --force\` (force: true).`,
+			`To keep any changes, save the worktree first; to discard them and restore generation ${generation}, run \`${forced}\` (force: true).`,
 		retryable: false,
 	});
 }
@@ -323,6 +336,7 @@ export async function rollbackSnapshot(options: RollbackSnapshotOptions): Promis
 		env: options.env,
 		onProgress: options.onProgress,
 		signal: options.signal,
+		rollback: true,
 	});
 }
 
@@ -776,6 +790,7 @@ async function restoreSnapshotAttempt(
 					localMarker.chain,
 					targetGenNumber,
 					"Atomic has no record of its files to compare with.",
+					options,
 				);
 			}
 		}
