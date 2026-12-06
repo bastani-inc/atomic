@@ -267,6 +267,29 @@ pub fn verify_segment_hashes(
 	check_segment_bytes(segment_bytes)?;
 	let file = open_for_hashing(path)?;
 	let size = file_size(&file, path)?;
+	verify_open_file_segments(
+		&file,
+		path,
+		size,
+		expected_sha256,
+		segment_bytes,
+		segment_states,
+		max_threads,
+	)
+}
+
+/// Checks the first `size` bytes of `file`, the length it had when it was opened, against `expected_sha256` from the
+/// written-down states, and reports a mismatch when the file holds bytes past them: a file that grew while it was
+/// checked would otherwise pass as its first `size` bytes.
+fn verify_open_file_segments(
+	file: &File,
+	path: &Path,
+	size: u64,
+	expected_sha256: &str,
+	segment_bytes: u64,
+	segment_states: &[String],
+	max_threads: usize,
+) -> Result<SegmentCheck, BlockdiffError> {
 	let mismatch = SegmentCheck { size, matches: false };
 	let states: Option<Vec<[u32; 8]>> =
 		segment_states.iter().map(|hex| parse_state_hex(hex)).collect();
@@ -298,7 +321,7 @@ pub fn verify_segment_hashes(
 			let end = start.saturating_add(segment_bytes).min(size);
 			let mut state = if index == 0 { INITIAL_STATE } else { states[index - 1] };
 			let outcome =
-				compress_range(&file, path, start, end, &mut state, &mut buf, &failed).map(|tail| {
+				compress_range(file, path, start, end, &mut state, &mut buf, &failed).map(|tail| {
 					if index + 1 < segments {
 						state == states[index]
 					} else {
@@ -324,7 +347,7 @@ pub fn verify_segment_hashes(
 	if let Some(error) = first_error.into_inner().unwrap_or_else(|poison| poison.into_inner()) {
 		return Err(error);
 	}
-	Ok(SegmentCheck { size, matches: !failed.into_inner() })
+	Ok(SegmentCheck { size, matches: !failed.into_inner() && !has_byte_at(file, size, path)? })
 }
 
 #[cfg(test)]
@@ -382,6 +405,53 @@ mod tests {
 		assert!(err.to_string().contains("grew while it was being hashed"), "{err}");
 		let whole = hash_open_file_segments(&opened, file.path(), 1000, 64).unwrap();
 		assert_eq!(whole.sha256, one_stream(&bytes));
+	}
+
+	#[test]
+	fn a_file_checked_against_states_that_holds_bytes_past_its_checked_length_does_not_match() {
+		let bytes = sample(1000);
+		let file = temp_file(&bytes);
+		let opened = File::open(file.path()).unwrap();
+		let prefix = hash_open_file_segments(
+			&File::open(temp_file(&bytes[..999]).path()).unwrap(),
+			file.path(),
+			999,
+			64,
+		)
+		.unwrap();
+		// As if the file had 999 bytes when it was opened and grew by one while it was checked.
+		let grown = verify_open_file_segments(
+			&opened,
+			file.path(),
+			999,
+			&prefix.sha256,
+			64,
+			&prefix.segment_states,
+			4,
+		)
+		.unwrap();
+		assert!(!grown.matches);
+		let whole = hash_file_segments(file.path(), 64).unwrap();
+		let checked = verify_open_file_segments(
+			&opened,
+			file.path(),
+			1000,
+			&whole.sha256,
+			64,
+			&whole.segment_states,
+			4,
+		)
+		.unwrap();
+		assert!(checked.matches);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn an_end_of_file_check_that_cannot_read_reports_the_error_instead_of_retrying() {
+		let dir = std::env::temp_dir();
+		let opened = File::open(&dir).unwrap();
+		let err = hash_open_file_segments(&opened, &dir, 0, 64).unwrap_err();
+		assert!(err.to_string().contains("Failed to read"), "{err}");
 	}
 
 	#[test]
