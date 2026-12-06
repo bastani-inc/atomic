@@ -47,6 +47,7 @@ import {
 	buildCompactBaseBlobFromLocalImage,
 	computeBaseId,
 	ensureLocalBaseImage,
+	invalidRawSha256SegmentStates,
 	loadBaseRefFromStore,
 } from "./base-image.js";
 import { materializeSingleChunkFromBdiff, runBounded, splitBdiffIntoAlignedChunks } from "./bdiff-chunks.js";
@@ -672,6 +673,11 @@ export function validateImageManifestV3(
 			`the image size (${manifest.imageBytes} bytes) differs from its base's (${manifest.base.imageBytes} bytes)`,
 		);
 	}
+	const segmentStatesProblem = invalidRawSha256SegmentStates(
+		manifest.base.rawSha256SegmentStates,
+		manifest.base.imageBytes,
+	);
+	if (segmentStatesProblem !== undefined) failCorrupt(`base.${segmentStatesProblem}`);
 	if (
 		typeof manifest.diff.chunkSizeBytes !== "number" ||
 		!Number.isSafeInteger(manifest.diff.chunkSizeBytes) ||
@@ -2263,6 +2269,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			base: {
 				baseId: effectiveBase.baseId,
 				rawSha256: effectiveBase.rawSha256,
+				...(effectiveBase.rawSha256SegmentStates
+					? { rawSha256SegmentStates: effectiveBase.rawSha256SegmentStates }
+					: {}),
 				imageBytes: effectiveBase.imageBytes,
 				compactKey: effectiveBase.compactKey,
 				compactSha256: effectiveBase.compactSha256,

@@ -330,6 +330,12 @@ export interface BlockdiffImageBaseRef {
 	readonly imageFormat: WorktreeImageFormat;
 	readonly imageBytes: number;
 	readonly rawSha256: string;
+	/**
+	 * SHA-256's running state after every whole GiB of the image before its end (19 states for a 20 GiB image), as 64
+	 * lowercase hex characters each. They let a machine check `rawSha256` on several threads at once; a wrong state
+	 * makes that check fail, so they are never trusted. Bases prepared without them are checked in one pass.
+	 */
+	readonly rawSha256SegmentStates?: readonly string[];
 	readonly compactKey: string;
 	readonly compactSha256: string;
 	readonly compactBytes: number;
@@ -417,6 +423,8 @@ export interface BlockdiffImageManifestV3 {
 	readonly base: {
 		readonly baseId: string;
 		readonly rawSha256: string;
+		/** The base's recorded SHA-256 segment states, copied from its record when it has them. */
+		readonly rawSha256SegmentStates?: readonly string[];
 		readonly imageBytes: number;
 		readonly compactKey: string;
 		readonly compactSha256: string;

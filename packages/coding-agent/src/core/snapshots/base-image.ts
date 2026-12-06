@@ -63,6 +63,10 @@ const IMAGE_FORMATS: readonly string[] = ["xfs-raw", "vhdx-ntfs", "apfs-sparseim
 const BLOB_ENCODINGS: readonly string[] = ["bdiff", "bdiff+zstd"];
 /** Largest prepared base image accepted: 1 TiB. */
 export const MAX_BASE_IMAGE_BYTES = 2 ** 40;
+/** A prepared base records SHA-256's running state at every whole GiB of its image, so a check runs a GiB per thread. */
+export const BASE_RAW_SEGMENT_BYTES = 2 ** 30;
+/** Most threads one base check uses, each reading through its own 1 MiB buffer. */
+const BASE_CHECK_THREADS = 8;
 
 /** Largest no-base `.bdiff` of an `imageBytes` image: its header and range table, plus every data block. */
 function maxCompactRawBytes(imageBytes: number): number {
@@ -77,6 +81,7 @@ type BaseImageFields = Pick<
 	| "imageFormat"
 	| "imageBytes"
 	| "rawSha256"
+	| "rawSha256SegmentStates"
 	| "compactKey"
 	| "compactSha256"
 	| "compactBytes"
@@ -107,6 +112,54 @@ function corruptBase(message: string): SnapshotError {
 	return new SnapshotError({ code: "corrupt", message, retryable: false });
 }
 
+/** How many segment states an `imageBytes` image has: one per whole GiB before its end, so 19 for 20 GiB. */
+function rawSha256SegmentStateCount(imageBytes: number): number {
+	return imageBytes === 0 ? 0 : Math.ceil(imageBytes / BASE_RAW_SEGMENT_BYTES) - 1;
+}
+
+/**
+ * Names what is wrong with a base's recorded segment states, or returns `undefined` when there are none or they are
+ * well formed: exactly one per whole GiB before the image's end, each 64 lowercase hex characters.
+ */
+export function invalidRawSha256SegmentStates(states: unknown, imageBytes: number): string | undefined {
+	if (states === undefined) return undefined;
+	if (!Array.isArray(states)) return "rawSha256SegmentStates is not a list";
+	const expected = rawSha256SegmentStateCount(imageBytes);
+	if (states.length !== expected) {
+		return `rawSha256SegmentStates has ${states.length} states, but a ${imageBytes}-byte image has ${expected}`;
+	}
+	if (!states.every((state) => typeof state === "string" && SHA256_HEX.test(state))) {
+		return "rawSha256SegmentStates holds a value that is not 64 lowercase hex characters";
+	}
+	return undefined;
+}
+
+/**
+ * Whether the image at `path` is `imageBytes` long and SHA-256 of every byte of it is `rawSha256`. With recorded
+ * segment states each GiB is hashed on its own thread from the state at its start and must end on the next one; the
+ * first starts from SHA-256's initial state and the last is padded with the true length, so a wrong state only fails
+ * the check. Without them the image is hashed in one pass.
+ */
+async function baseImageMatches(
+	path: string,
+	base: Pick<BlockdiffImageBaseRef, "imageBytes" | "rawSha256" | "rawSha256SegmentStates">,
+	signal: AbortSignal | undefined,
+): Promise<boolean> {
+	signal?.throwIfAborted();
+	const states = base.rawSha256SegmentStates;
+	const segmentBytes =
+		states === undefined ? Math.max(64, Math.ceil(base.imageBytes / 64) * 64) : BASE_RAW_SEGMENT_BYTES;
+	const checked = await loadNativeBlockdiff().blockdiffVerifySegmentHashes(
+		path,
+		base.rawSha256,
+		segmentBytes,
+		[...(states ?? [])],
+		BASE_CHECK_THREADS,
+	);
+	signal?.throwIfAborted();
+	return checked.size === base.imageBytes && checked.matches;
+}
+
 /** Names the first malformed field of a prepared base, or returns `undefined` when every field is well formed. */
 export function invalidBaseRefField(base: BaseImageFields): string | undefined {
 	if (typeof base.baseId !== "string" || !BASE_ID.test(base.baseId)) return "baseId is not base-<32 hex characters>";
@@ -125,6 +178,8 @@ export function invalidBaseRefField(base: BaseImageFields): string | undefined {
 	if (base.compactRawBytes > maxCompactRawBytes(base.imageBytes)) {
 		return "compactRawBytes is larger than any .bdiff of the image can be";
 	}
+	const statesProblem = invalidRawSha256SegmentStates(base.rawSha256SegmentStates, base.imageBytes);
+	if (statesProblem !== undefined) return statesProblem;
 	if (base.baseId !== computeBaseId(base.imageFormat, base.rawSha256)) {
 		return "baseId does not match its imageFormat and rawSha256";
 	}
@@ -656,6 +711,7 @@ export async function ensureLocalBaseImage(
 		| "imageFormat"
 		| "imageBytes"
 		| "rawSha256"
+		| "rawSha256SegmentStates"
 		| "compactKey"
 		| "compactSha256"
 		| "compactBytes"
@@ -726,8 +782,7 @@ export async function ensureLocalBaseImage(
 		}
 
 		// Stat changed or explicit --verify-base: re-hash to verify integrity.
-		const rehashed = await sha256FileStreaming(destPath, options.signal);
-		if (rehashed.size === base.imageBytes && rehashed.sha256 === base.rawSha256) {
+		if (await baseImageMatches(destPath, base, options.signal)) {
 			await authorizeCacheHit();
 			if (process.platform !== "win32") {
 				await chmod(destPath, 0o444);
@@ -754,9 +809,9 @@ export async function ensureLocalBaseImage(
 	}
 
 	// 2. Cache miss: download compact base .bdiff (verified by compactSha256), decompress on the same
-	// filesystem if zstd (verified by compactRawSha256), check its header against `imageBytes`, and
-	// materialize it with `blockdiffApply`. The .bdiff is already verified byte for byte, so the apply skips
-	// re-hashing the whole image, which is mostly sparse zeros.
+	// filesystem if zstd (verified by compactRawSha256), check its header against `imageBytes`, materialize it
+	// with `blockdiffApply`, and admit it only once SHA-256 of every byte of the image is `rawSha256`: checked a
+	// GiB per thread from the recorded segment states (a 20 GiB image is mostly sparse zeros, ~15 s in one pass).
 	const tmpRoot = join(options.baseCacheDir, ".tmp");
 	await mkdir(tmpRoot, { recursive: true });
 	const workDir = await mkdtemp(join(tmpRoot, `base-dl-${process.pid}-`));
@@ -814,13 +869,12 @@ export async function ensureLocalBaseImage(
 			const applied = await native.blockdiffApply({
 				bdiffInput: rawBdiffPath,
 				targetFile: tempImgPath,
-				verify: true,
+				verify: false,
 			});
-			if (applied.targetSize !== base.imageBytes || applied.targetSha256 !== base.rawSha256) {
+			if (applied.targetSize !== base.imageBytes || !(await baseImageMatches(tempImgPath, base, options.signal))) {
 				throw corruptBase(
-					`Materialized base "${base.baseId}" checksum/size mismatch ` +
-						`(got ${applied.targetSize} bytes / ${applied.targetSha256 ?? "none"}, ` +
-						`expected ${base.imageBytes} bytes / ${base.rawSha256}).`,
+					`Materialized base "${base.baseId}" is not the image its record names (${base.imageBytes} bytes with ` +
+						`SHA-256 ${base.rawSha256}): the base object or its record is damaged. Prepare the base again.`,
 				);
 			}
 			if (process.platform !== "win32") {
@@ -990,7 +1044,9 @@ export async function buildAndUploadSnapshotBase(
 		}
 
 		await fdatasyncFile(imagePath);
-		const rawHash = await sha256FileStreaming(imagePath, options.signal);
+		options.signal?.throwIfAborted();
+		const rawHash = await loadNativeBlockdiff().blockdiffHashSegments(imagePath, BASE_RAW_SEGMENT_BYTES);
+		options.signal?.throwIfAborted();
 		if (rawHash.size > effectiveMaxImageBytes) {
 			throw new SnapshotError({
 				code: "image-too-large",
@@ -1026,6 +1082,7 @@ export async function buildAndUploadSnapshotBase(
 				imageFormat: format,
 				imageBytes: rawHash.size,
 				rawSha256: rawHash.sha256,
+				...(rawHash.segmentStates.length > 0 ? { rawSha256SegmentStates: rawHash.segmentStates } : {}),
 				compactKey: compact.compactKey,
 				compactSha256: compact.compactSha256,
 				compactBytes: compact.compactBytes,

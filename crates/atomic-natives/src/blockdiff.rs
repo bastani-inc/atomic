@@ -14,7 +14,9 @@ use std::sync::{LazyLock, Mutex};
 use blockdiff::{
 	ApplyOptions, BlockdiffError, CapabilityReport, CaptureEngine, CreateOptions, EngineRequest,
 	ViewResult, apply_diff, compute_block_hashes, create_diff, create_diff_from_file, dup_target_fd,
-	format_view, parse_hex_offset, probe_capabilities, view_path,
+	format_view, parse_hex_offset, probe_capabilities,
+	segment_hash::{hash_file_segments, verify_segment_hashes},
+	view_path,
 };
 use napi::bindgen_prelude::{Buffer, Env, JsObjectValue, PromiseRaw, ToNapiValue};
 use napi_derive::napi;
@@ -469,6 +471,74 @@ pub fn blockdiff_block_hashes<'env>(
 			file_sha256: res.file_sha256,
 			block_hashes: Buffer::from(res.block_hashes),
 		})
+	})
+}
+
+/// SHA-256 of a file and its state at every segment boundary inside it (see [`blockdiff_hash_segments`]).
+#[napi(object)]
+pub struct BlockdiffSegmentHashesResult {
+	pub size: i64,
+	pub sha256: String,
+	/// The SHA-256 state after each whole segment before the file's end, as 64 lowercase hex characters.
+	pub segment_states: Vec<String>,
+}
+
+/// What [`blockdiff_verify_segment_hashes`] found.
+#[napi(object)]
+pub struct BlockdiffSegmentCheckResult {
+	pub size: i64,
+	/// True only when SHA-256 of every byte of the file equals the expected digest.
+	pub matches: bool,
+}
+
+fn segment_bytes_u64(segment_bytes: i64) -> Result<u64, BlockdiffError> {
+	u64::try_from(segment_bytes).map_err(|_| {
+		BlockdiffError::invalid_input(format!("segment size {segment_bytes} is negative"))
+	})
+}
+
+/// Hashes a file in one pass on a Tokio blocking thread, returning its SHA-256 and the SHA-256 state at every
+/// `segmentBytes` boundary inside it, so [`blockdiff_verify_segment_hashes`] can later check it on several threads.
+#[napi(js_name = "blockdiffHashSegments")]
+pub fn blockdiff_hash_segments<'env>(
+	env: &'env Env,
+	file_path: String,
+	segment_bytes: i64,
+) -> napi::Result<PromiseRaw<'env, BlockdiffSegmentHashesResult>> {
+	let path = PathBuf::from(file_path);
+	spawn_blockdiff(env, move || {
+		let res = hash_file_segments(&path, segment_bytes_u64(segment_bytes)?)?;
+		Ok(BlockdiffSegmentHashesResult {
+			size: u64_to_i64(res.size, "size")?,
+			sha256: res.sha256,
+			segment_states: res.segment_states,
+		})
+	})
+}
+
+/// Checks that SHA-256 of every byte of a file equals `expectedSha256`, hashing its `segmentBytes` segments on up
+/// to `maxThreads` threads (at most 8, one 1 MiB buffer each) from the states [`blockdiff_hash_segments`] wrote
+/// down. The first segment starts from SHA-256's initial state and the last is padded with the file's true length,
+/// so a wrong, missing, extra or reordered state is a mismatch, never a pass.
+#[napi(js_name = "blockdiffVerifySegmentHashes")]
+pub fn blockdiff_verify_segment_hashes<'env>(
+	env: &'env Env,
+	file_path: String,
+	expected_sha256: String,
+	segment_bytes: i64,
+	segment_states: Vec<String>,
+	max_threads: u32,
+) -> napi::Result<PromiseRaw<'env, BlockdiffSegmentCheckResult>> {
+	let path = PathBuf::from(file_path);
+	spawn_blockdiff(env, move || {
+		let res = verify_segment_hashes(
+			&path,
+			&expected_sha256,
+			segment_bytes_u64(segment_bytes)?,
+			&segment_states,
+			usize::try_from(max_threads).unwrap_or(usize::MAX),
+		)?;
+		Ok(BlockdiffSegmentCheckResult { size: u64_to_i64(res.size, "size")?, matches: res.matches })
 	})
 }
 

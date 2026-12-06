@@ -403,6 +403,12 @@ export interface BlockdiffExtentInfo {
 }
 
 /**
+ * Hashes a file in one pass on a Tokio blocking thread, returning its SHA-256 and the SHA-256 state at every
+ * `segmentBytes` boundary inside it, so [`blockdiff_verify_segment_hashes`] can later check it on several threads.
+ */
+export declare function blockdiffHashSegments(filePath: string, segmentBytes: number): Promise<BlockdiffSegmentHashesResult>
+
+/**
  * Probes the filesystem containing `directory` and returns available blockdiff primitives and
  * the recommended capture engine tier, on a Tokio blocking thread.
  */
@@ -413,6 +419,29 @@ export interface BlockdiffRangeInfo {
   logicalOffset: number
   length: number
 }
+
+/** What [`blockdiff_verify_segment_hashes`] found. */
+export interface BlockdiffSegmentCheckResult {
+  size: number
+  /** True only when SHA-256 of every byte of the file equals the expected digest. */
+  matches: boolean
+}
+
+/** SHA-256 of a file and its state at every segment boundary inside it (see [`blockdiff_hash_segments`]). */
+export interface BlockdiffSegmentHashesResult {
+  size: number
+  sha256: string
+  /** The SHA-256 state after each whole segment before the file's end, as 64 lowercase hex characters. */
+  segmentStates: Array<string>
+}
+
+/**
+ * Checks that SHA-256 of every byte of a file equals `expectedSha256`, hashing its `segmentBytes` segments on up
+ * to `maxThreads` threads (at most 8, one 1 MiB buffer each) from the states [`blockdiff_hash_segments`] wrote
+ * down. The first segment starts from SHA-256's initial state and the last is padded with the file's true length,
+ * so a wrong, missing, extra or reordered state is a mismatch, never a pass.
+ */
+export declare function blockdiffVerifySegmentHashes(filePath: string, expectedSha256: string, segmentBytes: number, segmentStates: Array<string>, maxThreads: number): Promise<BlockdiffSegmentCheckResult>
 
 /**
  * Inspects a `.bdiff` header and ranges, or a regular file's filesystem extents, on a Tokio blocking thread.

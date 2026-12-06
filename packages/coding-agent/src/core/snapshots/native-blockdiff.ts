@@ -9,6 +9,8 @@ import type {
 	BlockdiffCapabilities,
 	BlockdiffCreateOptions,
 	BlockdiffCreateResult,
+	BlockdiffSegmentCheckResult,
+	BlockdiffSegmentHashesResult,
 	MountHelperRequestOptions,
 	MountHelperResponse,
 } from "@bastani/atomic-natives";
@@ -18,6 +20,14 @@ export interface NativeBlockdiffBinding {
 	blockdiffProbe(directory: string): Promise<BlockdiffCapabilities>;
 	blockdiffCreate(options: BlockdiffCreateOptions): Promise<BlockdiffCreateResult>;
 	blockdiffApply(options: BlockdiffApplyOptions): Promise<BlockdiffApplyResult>;
+	blockdiffHashSegments(filePath: string, segmentBytes: number): Promise<BlockdiffSegmentHashesResult>;
+	blockdiffVerifySegmentHashes(
+		filePath: string,
+		expectedSha256: string,
+		segmentBytes: number,
+		segmentStates: string[],
+		maxThreads: number,
+	): Promise<BlockdiffSegmentCheckResult>;
 	mountHelperRequest(options: MountHelperRequestOptions): Promise<MountHelperResponse>;
 	closeNativeFd(fd: number): void;
 }
@@ -32,6 +42,8 @@ export function loadNativeBlockdiff(): NativeBlockdiffBinding {
 		typeof binding.blockdiffProbe !== "function" ||
 		typeof binding.blockdiffCreate !== "function" ||
 		typeof binding.blockdiffApply !== "function" ||
+		typeof binding.blockdiffHashSegments !== "function" ||
+		typeof binding.blockdiffVerifySegmentHashes !== "function" ||
 		typeof binding.mountHelperRequest !== "function" ||
 		typeof binding.closeNativeFd !== "function"
 	) {

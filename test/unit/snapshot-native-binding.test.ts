@@ -15,6 +15,8 @@ const BLOCKDIFF_FUNCTIONS = [
 	"blockdiffProbe",
 	"blockdiffCreate",
 	"blockdiffApply",
+	"blockdiffHashSegments",
+	"blockdiffVerifySegmentHashes",
 	"mountHelperRequest",
 	"closeNativeFd",
 ] as const;
