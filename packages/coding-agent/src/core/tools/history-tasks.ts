@@ -9,7 +9,7 @@ import {
 	type TaskNoticeLine,
 } from "../tasks/completion.js";
 import type { WaitPolicy } from "../tasks/contracts.js";
-import { historyTaskTimeBudget } from "./history-session.js";
+import { historyTaskDeadline } from "./history-session.js";
 import { prepareWaitableToolInput, waitBudgetSchema } from "./wait-args.js";
 
 /**
@@ -19,9 +19,9 @@ import { prepareWaitableToolInput, waitBudgetSchema } from "./wait-args.js";
  */
 export const MAX_ACTIVE_HISTORY_TASKS = 4;
 /**
- * How long a history call that goes on in the background may run in all, from its start: 2 minutes. It then stops as a
- * call whose time budget runs out does, with what it found and a `continue with` URL, so no history task keeps
- * scanning a large store for hours.
+ * How long a history call that goes on in the background may run in all, from its start: 2 minutes, shared by every
+ * URL one `read` or `search` call names. It then stops as a call whose time budget runs out does, with what it found
+ * and a `continue with` URL for each URL it did not finish, so no history task keeps scanning a large store for hours.
  */
 export const BACKGROUND_HISTORY_TIME_MS = 120_000;
 const BACKGROUND_HISTORY_TIME_TEXT = `${BACKGROUND_HISTORY_TIME_MS / 60_000} minutes`;
@@ -35,7 +35,7 @@ const HISTORY_TASK_ID = /^history-\d+$/;
 let lastHistoryTaskNumber = 0;
 
 /** The model-facing rule for history:// calls that outlive their observation budget, shared by `read` and `search`. */
-export const HISTORY_TASK_GUIDELINE = `A history:// read or search waits for its result like bash does: 10 seconds by default, or as set by wait (wait: { kind: "background" } returns at once). If it is still running then, it goes on in the background and returns a task ID, and its result arrives later as a completion notice. It runs for at most ${BACKGROUND_HISTORY_TIME_TEXT} in all, then stops with a "continue with" URL if it has not finished. To wait for that result, call the same tool with only { action: "wait", id } and an optional budgetMs; to stop it, call kill({ id }). Never repeat the call to get its result. Up to ${MAX_ACTIVE_HISTORY_TASKS} run at once in a session; at that limit a new one is refused until one finishes or is stopped.`;
+export const HISTORY_TASK_GUIDELINE = `A history:// read or search waits for its result like bash does: 10 seconds by default, or as set by wait (wait: { kind: "background" } returns at once). If it is still running then, it goes on in the background and returns a task ID, and its result arrives later as a completion notice. It runs for at most ${BACKGROUND_HISTORY_TIME_TEXT} in all, across every history:// path of the call, then stops with a "continue with" URL for each one it has not finished. To wait for that result, call the same tool with only { action: "wait", id } and an optional budgetMs; to stop it, call kill({ id }). Never repeat the call to get its result. Up to ${MAX_ACTIVE_HISTORY_TASKS} run at once in a session; at that limit a new one is refused until one finishes or is stopped.`;
 
 export type HistoryTaskKind = "search" | "read";
 
@@ -227,7 +227,7 @@ export class HistoryTaskRegistry {
 			startedAt: Date.now(),
 			controller,
 			settled: outcomeOf(
-				historyTaskTimeBudget.run(BACKGROUND_HISTORY_TIME_MS, () => call.run(controller.signal)),
+				historyTaskDeadline.run(performance.now() + BACKGROUND_HISTORY_TIME_MS, () => call.run(controller.signal)),
 				controller.signal,
 			),
 			waiters: 0,

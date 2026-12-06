@@ -257,7 +257,12 @@ If the text appears more than once, add nearby lines to `oldText` so it matches 
 Could not find the exact text in example.js. Closest match: lines 2–4. Line 3: oldText has "halt();", file has "start();".
 ```
 
-Reopen the file and copy the exact lines, including their indentation, into `oldText`, then give `newText` the same indentation. Extensions and SDK integrations can branch on the [edit error codes](#edit-and-write-errors) instead of parsing message text.
+To fix it:
+
+1. Reopen the file and copy the exact lines, including their indentation, into `oldText`.
+2. Give `newText` the same indentation.
+
+Extensions and SDK integrations can branch on the [edit error codes](#edit-and-write-errors) instead of parsing message text.
 
 `edit` works on UTF-8 text and keeps the file's line endings and byte order mark if present. To edit a Jupyter notebook (`.ipynb`), use the `# %% [code] cell:N` format shown by `read`; `edit` preserves cell metadata, outputs, and execution counts and shows the notebook preview with the result.
 
@@ -394,7 +399,7 @@ The following call waits up to 15 seconds on a running history search:
 
 Keep the following `search` limits and matching rules in mind:
 
-- **Slow history searches and reads:** On `history://` targets, `wait` works the same as in `bash` and `read`: omitting `wait` waits 10 seconds before yielding, `wait: { kind: "background" }` returns a task ID immediately, and `wait: { kind: "foreground", budgetMs }` waits up to `budgetMs` milliseconds. A history task runs for at most 2 minutes in all, stops with a `continue with` URL if it hasn't finished by then, and returns a completion notice when it ends. You can wait through either `search({ action: "wait", id })` or `read({ action: "wait", id })` (both share the session's history tasks, retaining the 16 most recently finished tasks for late waits) or stop one with `kill({ id })`. A session runs at most four active history searches or reads at once (separate from the 64 shell commands). History tasks are process-local, don't appear in `/tasks`, and cancel without completion notices on session close or `/reload`. See [Slow history searches](/sessions#slow-history-searches).
+- **Slow history searches and reads:** On `history://` targets, `wait` works the same as in `bash` and `read`: omitting `wait` waits 10 seconds before yielding, `wait: { kind: "background" }` returns a task ID immediately, and `wait: { kind: "foreground", budgetMs }` waits up to `budgetMs` milliseconds. A history task runs for at most 2 minutes in all, across every `history://` URL the call names, stops with a `continue with` URL for each URL it hasn't finished by then, and returns a completion notice when it ends. You can wait through either `search({ action: "wait", id })` or `read({ action: "wait", id })` (both share the session's history tasks, retaining the 16 most recently finished tasks for late waits) or stop one with `kill({ id })`. A session runs at most four active history searches or reads at once (separate from the 64 shell commands). History tasks are process-local, don't appear in `/tasks`, and cancel without completion notices on session close or `/reload`. See [Slow history searches](/sessions#slow-history-searches).
 - **Targets and path splitting:** Searches files, directories, globs, archive members, SQLite selectors (`.sqlite`, `.sqlite3`, `.db`, `.db3`), and supported internal URLs (`local://`, `skill://`, `artifact://`, `conflict://`, `history://`, `tool-output://`). Rejects `http://` and `https://`. String `paths` values use the same comma, semicolon, and whitespace splitting rules as `find`; missing paths are skipped when multiple targets are supplied (a single missing target returns an error).
 - **Patterns and case sensitivity:** Whitespace-only patterns are rejected; all other patterns pass verbatim, including inline `(?i)`, `(?m)`, `(?s)`, and `(?x)` flags at the start of patterns on resource-backed selectors. Setting `i: true` or `case: false` enables case-insensitive matching (if both `i: true` and `case: true` are passed, case-insensitive matching wins).
 - **Line selectors:** Line-range selectors work on single files only (directories and globs fail with an error) and restrict matches before adding context lines. Unlike `read`, `search` supports only `:N` (matches only line `N`, not `N`-to-EOF), `:A-B`, `:A..B`, `:A+C`, and comma-separated combinations; open-ended `:N-`, `L`-prefixed `:L5-L10`, and colon `:5:10` forms are rejected.
@@ -448,7 +453,7 @@ The following example shows a scoped merge-approval call:
 }
 ```
 
-A cancelled or unanswered question is not approval. When no interactive question tool is available (for example in non-interactive runs or with `--exclude-tools ask_user_question`), the agent continues autonomously while respecting safety and approval gates.
+A cancelled or unanswered question isn't approval. When no interactive question tool is available (for example in non-interactive runs or with `--exclude-tools ask_user_question`), the agent continues autonomously while respecting safety and approval gates.
 
 ## `codemode`
 

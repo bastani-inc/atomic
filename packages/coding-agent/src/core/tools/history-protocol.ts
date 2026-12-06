@@ -35,7 +35,7 @@ import {
 	formatSearchCursor,
 	type HistoryBudget,
 	HistoryCallBudget,
-	historyTaskTimeBudget,
+	historyTaskDeadline,
 	isHistoryDeadlineError,
 	lineBytes,
 	MULTILINE_WINDOW_NOTE,
@@ -542,7 +542,8 @@ function normalizeInlineSearchRequest(
 export function createHistoryRouter(sources: HistorySources): InternalResourceRouter {
 	const limits: HistoryBudget = { ...DEFAULT_HISTORY_BUDGET, ...sources.budget };
 	const newBudget = (signal: AbortSignal | undefined, noteBytes?: number) => {
-		const timeMs = historyTaskTimeBudget.getStore();
+		const deadline = historyTaskDeadline.getStore();
+		const timeMs = deadline === undefined ? undefined : Math.max(0, deadline - performance.now());
 		return new HistoryCallBudget(
 			timeMs === undefined ? limits : { ...limits, timeMs, timeLimitMs: timeMs },
 			signal,

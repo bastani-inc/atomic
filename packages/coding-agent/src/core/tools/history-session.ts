@@ -52,10 +52,11 @@ export const DEFAULT_HISTORY_BUDGET: HistoryBudget = {
 	scanChars: 32 * 1024 * 1024,
 };
 /**
- * The time limit of the history calls a background history task makes, from each call's start, in place of the
- * router's time budget: no wait goes past it.
+ * The `performance.now()` by which every history call a background history task makes must end: the task's time limit
+ * from when it started, shared by all the URLs one tool call reads or searches. A call that starts later gets only what
+ * is left of it, in place of the router's time budget, and no wait goes past it.
  */
-export const historyTaskTimeBudget = asyncScope<number>();
+export const historyTaskDeadline = asyncScope<number>();
 export const HISTORY_TEXT_FORMAT = 3;
 export const MAX_MATCHES_PER_SESSION = 10;
 

@@ -106,7 +106,7 @@ To start a dev server, file watcher, or tunnel without waiting, pass `wait: { ki
 
 ### Concurrent shell limit
 
-A session runs at most **64** shell commands concurrently, including shells started by its subagents. Commands that are stopping don't count toward the cap. At the limit, new commands are refused until an existing command finishes or stops.
+A session runs at most **64** shell commands concurrently, including shells started by its subagents. Commands that are stopping don't count toward the cap. At the limit, Atomic refuses new commands until an existing command finishes or stops.
 
 ### Shells started by subagents
 
@@ -118,7 +118,7 @@ Subagents can run background `bash` and `powershell` commands. Your main session
 
 ## Background history searches {#background-history-searches}
 
-A `read` or `search` over `history://` uses the same 10-second default watch window and continues in the background as `history-N` for up to 2 minutes in all, then stops with a `continue with` URL. Each session allows up to **4** concurrent `history://` scans (separate from the 64-shell cap). Manage background history scans as follows:
+A `read` or `search` over `history://` uses the same 10-second default watch window and continues in the background as `history-N` for up to 2 minutes in all, across every `history://` URL the call names, then stops with a `continue with` URL for each URL it didn't finish. Each session allows up to **4** concurrent `history://` scans (separate from the 64-shell cap). Manage background history scans as follows:
 
 - Wait for a scan with `read({ action: "wait", id: "history-3" })` or the same call to `search`.
 - Stop a scan with `kill({ id: "history-3" })` (`Ctrl+X Ctrl+K` stops subagents and shells only, not history tasks).
@@ -213,7 +213,7 @@ Background tasks belong to the session that launched them and don't cross betwee
 
 - **Closing a session.** Background shells stop with their process trees when the session closes and don't auto-restart on resume. Running subagents stay resumable and relaunch automatically when you reopen the launching session.
 - **Retention.** `/tasks` lists all of a session's active tasks and normally its **256** most recently finished tasks. When a finished task leaves the list, Atomic deletes its shell output file. Its completion notice stays in the conversation, and a subagent stays resumable with `resume`. Atomic removes finished tasks from the list as follows:
-  - While a session has more than 256 finished tasks, Atomic removes the oldest finished task whose completion notice was delivered. A task whose notice is still waiting stays, so it can outlast newer tasks.
+  - While a session has more than 256 finished tasks, Atomic removes the oldest finished task whose completion notice it has delivered. A task whose notice is still waiting stays, so it can outlast newer tasks.
   - While a session has more than **1,024** finished tasks, Atomic removes the oldest finished task even if its notice is still waiting.
   - After a session closes or reloads, it keeps its finished tasks only until another session closes or reloads.
 - **Cleanup details and SDK contracts.** For Linux cgroup v2 containment (`ATOMIC_TASK_CGROUP=0`), unconfirmed teardown timeouts, and SDK error types, see [Lifetime, retention, and process cleanup](/background-tasks/reference#lifetime-retention-and-cleanup).
@@ -225,8 +225,8 @@ The following table lists common background task errors and how to fix them:
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `kill stops only bash and PowerShell commands and history:// reads or searches; <id> is a subagent. Stop it with subagent({ action: "quit", id: "<id>" }), which keeps it resumable.` | You passed a subagent task ID to `kill`. | Use `subagent({ action: "quit", id: "<id>" })` or `subagent({ action: "pause", id: "<id>" })` instead. |
-| New shell command is refused at the concurrency cap | Your session (including subagents) already has 64 live shell commands running. | Wait for a shell to finish, or stop unused shells with `kill` or `/tasks`. |
-| New `history://` scan is refused | Your session already has 4 live `history://` reads or searches running. | Wait for one to finish, or stop one with `kill({ id: "history-N" })`. |
+| Atomic refuses a new shell command at the concurrency cap | Your session (including subagents) already has 64 live shell commands running. | Wait for a shell to finish, or stop unused shells with `kill` or `/tasks`. |
+| Atomic refuses a new `history://` scan | Your session already has 4 live `history://` reads or searches running. | Wait for one to finish, or stop one with `kill({ id: "history-N" })`. |
 | `TaskEvicted` when waiting on an older shell task | Atomic deleted the task's record and output file under the [retention rules](#lifetime-and-cleanup). | Read the original completion notice in chat, or rerun the command if you need fresh output. |
 | An app or browser opened by `bash`/`powershell` closes right away | Atomic tears down processes a finished shell call left behind (apps on Windows/Linux, `agent-browser` daemon on Windows). | Start it in a background call that stays open (`wait: { kind: "background" }`) and stop that task with `kill` when done. |
 
