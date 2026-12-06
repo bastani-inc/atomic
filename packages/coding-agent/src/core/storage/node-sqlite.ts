@@ -2934,8 +2934,13 @@ function openOnCallerThread(
 async function openOnOwnThread(
 	path: string,
 	readOnly: boolean,
+	busyTimeoutMs: number,
 ): Promise<{ readonly connection: ThreadConnection; readonly location: string | null }> {
-	const { connection, location } = await ThreadConnection.open(path, { readOnly, openAs: sqliteFilePath(path) });
+	const { connection, location } = await ThreadConnection.open(path, {
+		readOnly,
+		openAs: sqliteFilePath(path),
+		busyTimeoutMs,
+	});
 	return { connection, location: ordinarySqlitePath(location) };
 }
 
@@ -2985,7 +2990,7 @@ export async function openNodeSqliteDatabase(
 		// commits never hold this thread (#5376).
 		const opened = isInMemoryDatabase(path)
 			? openOnCallerThread(Database, path, readOnly)
-			: await openOnOwnThread(path, readOnly);
+			: await openOnOwnThread(path, readOnly, busyTimeoutMs);
 		const configured = opened.connection;
 		connection = configured;
 		const exec = (sql: string) => send(configured, { kind: "exec", sql });
