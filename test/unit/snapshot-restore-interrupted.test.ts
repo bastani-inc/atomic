@@ -36,6 +36,7 @@ import {
 	restoreSlotLockPath,
 	restoreWorktreeLockPath,
 } from "../../packages/coding-agent/src/core/snapshots/restore-slot.js";
+import { mountFolderOlderThanRestore } from "../helpers/snapshot-image-fixtures.js";
 
 const IMAGE_BYTES = 16 * 1024 * 1024;
 const BLOCK = 4096;
@@ -149,6 +150,7 @@ async function behindHeadWorktree(hooks: MountHooks = {}) {
 	const init = await initSnapshotWorktree({ cwd: workA, baseId: prepared.base.baseId, chain: CHAIN, ...common });
 	editWorktree(init.imagePath, workA, BLOCK, 0x10);
 	assert.equal((await saveSnapshot({ cwd: workA, chain: CHAIN, ...common })).saved, true);
+	await mountFolderOlderThanRestore(workB);
 	const woke = await restoreSnapshot({ cwd: workB, chain: CHAIN, ...common });
 	if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
 	editWorktree(init.imagePath, workA, BLOCK, 0x20);

@@ -233,6 +233,8 @@ describe("leftovers of crashed processes", () => {
 				`.atomic-restore-prev-${2 ** 22 + 5}-${randomUUID()}${extname(woke.imagePath)}`,
 			);
 			const originalStamp = await readBackingFileStamp(woke.imagePath);
+			// The restore that crashed had detached the worktree before it moved the image aside.
+			env.mock.mounted.delete(mountB);
 			renameSync(woke.imagePath, aside);
 			await writeRestoreMarker(stateDir, {
 				version: 2,
@@ -251,11 +253,9 @@ describe("leftovers of crashed processes", () => {
 			renameSync(join(env.sandbox.storeDir, ...chunkKey.split("/")), join(env.sandbox.root, "parked-chunk"));
 
 			if (marker === "bound") {
-				// The image is put back; with no record of its files, the explicit restore then refuses rather than call it current.
-				await assert.rejects(
-					restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common }),
-					(error) => isSnapshotError(error) && error.code === "chain-conflict",
-				);
+				// The image is put back and mounted again, keeping what it holds.
+				const settled = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
+				assert.equal(settled.status, "current");
 				assert.deepEqual(readFileSync(woke.imagePath), original);
 				assert.equal(existsSync(aside), false);
 				assert.equal(await readRestoreMarker(stateDir), undefined);

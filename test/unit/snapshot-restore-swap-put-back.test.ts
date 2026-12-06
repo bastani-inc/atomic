@@ -46,6 +46,7 @@ const { initSnapshotWorktree, prepareSnapshotBase, restoreSnapshot, SnapshotErro
 const { readRestoreMarker, resolveWorktreeStateDir } = await import(
 	"../../packages/coding-agent/src/core/snapshots/markers.js"
 );
+const { CHANGE_TIME_MARGIN_MS } = await import("../../packages/coding-agent/src/core/snapshots/worktree-changes.js");
 type SnapshotMountController =
 	import("../../packages/coding-agent/src/core/snapshots/index.js").SnapshotMountController;
 
@@ -124,6 +125,9 @@ async function behindHeadWorktree(hooks: { failMount?: (imagePath: string) => bo
 	const init = await initSnapshotWorktree({ cwd: workA, baseId: prepared.base.baseId, chain: CHAIN, ...common });
 	editWorktree(init.imagePath, workA, BLOCK, 0x10);
 	assert.equal((await saveSnapshot({ cwd: workA, chain: CHAIN, ...common })).saved, true);
+	// Older than the restore, as the root of a real mounted image is, so the restore records a listing of its files.
+	mkdirSync(workB, { recursive: true });
+	await new Promise((resolve) => setTimeout(resolve, CHANGE_TIME_MARGIN_MS + 50));
 	const woke = await restoreSnapshot({ cwd: workB, chain: CHAIN, ...common });
 	if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
 	editWorktree(init.imagePath, workA, BLOCK, 0x20);

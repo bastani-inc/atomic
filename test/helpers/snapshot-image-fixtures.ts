@@ -7,6 +7,7 @@ import {
 	type SnapshotMountContext,
 	type SnapshotMountController,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { CHANGE_TIME_MARGIN_MS } from "../../packages/coding-agent/src/core/snapshots/worktree-changes.js";
 
 export const IMAGE_BYTES = 16 * 1024 * 1024;
 export const BLOCK = 4096;
@@ -64,6 +65,16 @@ export function createSnapshotSandbox(prefix = "atomic-snap-"): SnapshotSandbox 
 		imageDir: join(root, "images"),
 		mount: (name) => join(root, `mnt-${name}`),
 	};
+}
+
+/**
+ * Makes `folder` older than a restore about to mount a stand-in image there, as the root of a real mounted image is,
+ * so the restore records a listing of the worktree's files. A folder the stand-in makes as it mounts is newer than the
+ * restore's clock reading, and Atomic records no listing of it.
+ */
+export async function mountFolderOlderThanRestore(folder: string): Promise<void> {
+	mkdirSync(folder, { recursive: true });
+	await new Promise((resolve) => setTimeout(resolve, CHANGE_TIME_MARGIN_MS + 50));
 }
 
 export function removeSnapshotSandboxes(): void {

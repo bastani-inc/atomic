@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	copyFileSync,
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
@@ -11,6 +20,8 @@ import {
 	resolveWorktreeStateDir,
 	restoreSnapshot,
 	restoreSnapshotInternal,
+	rollbackSnapshot,
+	type SnapshotMountController,
 	type SnapshotRestoreProgress,
 	saveSnapshot,
 	snapshotHead,
@@ -136,7 +147,8 @@ describe("restore stages and verifies before replacing the worktree image", () =
 		env.failNext.add(mountB);
 		const callsBefore = env.mock.calls.length;
 
-		const result = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
+		// Nothing records the new worktree's files, so the restore over it is forced.
+		const result = await restoreSnapshot({ cwd: mountB, chain: CHAIN, force: true, ...env.common });
 
 		assert.equal(result.status, "conversation-only");
 		if (result.status !== "conversation-only") throw new Error("unreachable");
@@ -287,6 +299,8 @@ describe("restore protects local work", () => {
 
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		writeImageBlock(woke.imagePath, BLOCK * 8, 0xdd);
+		// Detached: nothing records its files, so its image file decides.
+		env.mock.mounted.delete(mountB);
 		const keep = `Local worktree image "${woke.imagePath}" has unsaved changes or belongs to another state; keeping local files unchanged. Run \`atomic snapshots fork --new-chain\` to save local edits on a new chain, or \`atomic snapshots restore --force\` (force: true) to discard local edits and restore.`;
 
 		await assert.rejects(
@@ -321,6 +335,8 @@ describe("restore protects local work", () => {
 		writeImageBlock(env.imageA, BLOCK * 7, 0xcc);
 		assert.equal((await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common })).saved, true);
 
+		// Detached: nothing records its files, so its image file decides.
+		env.mock.mounted.delete(mountB);
 		const caughtUp = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
 		assert.equal(caughtUp.status, "restored");
 		if (caughtUp.status !== "restored") throw new Error("unreachable");
@@ -352,6 +368,86 @@ describe("restore protects local work", () => {
 	});
 });
 
+/**
+ * A chain at generation 1 and a second worktree restored from it by a host's controller that mounts a private copy of
+ * the image, as a copy-attaching host does: the worktree's edits land in the copy, the image file never moves, and a
+ * detach throws the copy away. Atomic records no listing of its files.
+ */
+async function copyAttachedWorktree() {
+	const env = await savedChain();
+	const copies = new Map<string, string>();
+	const calls: string[] = [];
+	const controller: SnapshotMountController = {
+		...env.mock.controller,
+		async mount(ctx) {
+			calls.push(`mount:${ctx.mountPoint}`);
+			mkdirSync(ctx.mountPoint, { recursive: true });
+			const copy = `${ctx.imagePath}.attached`;
+			copyFileSync(ctx.imagePath, copy);
+			copies.set(ctx.mountPoint, copy);
+		},
+		async unmount(ctx) {
+			calls.push(`unmount:${ctx.mountPoint}`);
+			const copy = copies.get(ctx.mountPoint);
+			if (copy !== undefined) rmSync(copy, { force: true });
+			copies.delete(ctx.mountPoint);
+		},
+		isMounted: async (mountPoint) => copies.has(mountPoint),
+	};
+	const common = { ...env.common, snapshots: { ...env.snapshots, mountController: controller } };
+	const mountB = env.sandbox.mount("b");
+	const woke = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...common });
+	if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+	const marker = await readChainMarker(await stateDirOf(env.sandbox, mountB));
+	assert.equal(marker?.worktreeListingDigest, undefined);
+	const copy = copies.get(mountB)!;
+	writeImageBlock(copy, BLOCK * 6, 0xcc);
+	return { env, common, mountB, copy, calls };
+}
+
+describe("an explicit restore or rollback over a worktree a host's controller mounted, with no record of its files", () => {
+	const refusal = (mountPoint: string, generation: number) => (error: unknown) =>
+		isSnapshotError(error) &&
+		error.code === "chain-conflict" &&
+		error.message ===
+			`"${mountPoint}" holds a worktree of chain "${CHAIN}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ` +
+				"Atomic has no record of its files to compare with. Nothing was restored. " +
+				`To keep any changes, save the worktree first; to discard them and restore generation ${generation}, run \`atomic snapshots restore --force\` (force: true).`;
+
+	test("refuses at the same head, after another worktree published a new head, and for an older generation, touching nothing", async () => {
+		const { env, common, mountB, copy, calls } = await copyAttachedWorktree();
+		const callsBefore = calls.length;
+		await assert.rejects(restoreSnapshot({ cwd: mountB, chain: CHAIN, ...common }), refusal(mountB, 1));
+
+		// Another worktree publishes generation 2: restoring the edited worktree would replace it.
+		writeImageBlock(env.imageA, BLOCK * 8, 0xdd);
+		const gen2 = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.ok(gen2.saved && gen2.generation === 2);
+		await assert.rejects(restoreSnapshot({ cwd: mountB, chain: CHAIN, ...common }), refusal(mountB, 2));
+		await assert.rejects(rollbackSnapshot({ cwd: mountB, chain: CHAIN, to: 1, ...common }), refusal(mountB, 1));
+		await assert.rejects(
+			restoreSnapshot({ cwd: mountB, chain: CHAIN, generation: 1, ...common }),
+			refusal(mountB, 1),
+		);
+
+		assert.deepEqual(calls.slice(callsBefore), []);
+		assert.deepEqual(readImageSlice(copy, BLOCK * 6), Buffer.alloc(BLOCK, 0xcc));
+		assert.equal((await listSnapshotGenerations({ chain: CHAIN, ...env.common })).generations.length, 2);
+	});
+
+	test("--force replaces it with the generation asked for", async () => {
+		const { env, common, mountB, copy } = await copyAttachedWorktree();
+		writeImageBlock(env.imageA, BLOCK * 8, 0xdd);
+		const gen2 = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.ok(gen2.saved && gen2.generation === 2);
+
+		const forced = await restoreSnapshot({ cwd: mountB, chain: CHAIN, force: true, ...common });
+		assert.equal(forced.status, "restored");
+		assert.deepEqual(readImageSlice(copy, BLOCK * 6), Buffer.alloc(BLOCK, 0x00));
+		assert.deepEqual(readImageSlice(copy, BLOCK * 8), Buffer.alloc(BLOCK, 0xdd));
+	});
+});
+
 describe("restore of a worktree that is already current", () => {
 	test("re-creates a missing image instead of reporting it current", async () => {
 		const env = await savedChain();
@@ -362,6 +458,8 @@ describe("restore of a worktree that is already current", () => {
 		assert.equal(opened.status, "current");
 
 		rmSync(woke.imagePath);
+		// The image is gone, and the controller has nothing mounted there.
+		env.mock.mounted.delete(mountB);
 		const again = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
 		assert.equal(again.status, "restored");
 		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xaa));
