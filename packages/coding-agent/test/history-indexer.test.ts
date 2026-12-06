@@ -649,6 +649,30 @@ describe("the history search indexer", () => {
 		assert.equal((await coverageOf(store, "still"))!.indexedSeq, 50);
 	});
 
+	it("indexes a session far behind in turns while other sessions save, without the catch-up", async () => {
+		const next = random(59);
+		await store.create(header("far", BASE), randomSession(next, "far", 9_000, BASE));
+		await store.create(header("near", BASE), randomSession(next, "near", 10, BASE));
+		// Only what this process saves: no catch-up of older sessions runs.
+		const indexing = startHistoryIndexing(store)!;
+		try {
+			await store.append("far", randomSession(next, "far-9000", 1, BASE + 9_000_000), { expectSeq: 9_000 });
+			let near = 10;
+			const started = performance.now();
+			let nearCurrent = 0;
+			while ((await coverageOf(store, "far"))!.indexedSeq < 9_001) {
+				assert.ok(performance.now() - started < 60_000, "the session far behind was indexed");
+				await store.append("near", randomSession(next, `near-${near}`, 1, BASE + near * 1000), { expectSeq: near });
+				near++;
+				await sleep(50);
+				if ((await coverageOf(store, "near"))!.indexedSeq >= near - 1) nearCurrent++;
+			}
+			assert.ok(nearCurrent > 0, "the other session was indexed while the one far behind caught up");
+		} finally {
+			await indexing.stop();
+		}
+	});
+
 	it("catches up older sessions in the background in one process at a time, newest first", async () => {
 		const next = random(37);
 		for (const [index, minute] of [20, 50, 10].entries()) {

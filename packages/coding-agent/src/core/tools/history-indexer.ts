@@ -280,15 +280,13 @@ async function indexSessions(
 
 /** How long after a write its session is indexed, so a burst of writes is indexed together. */
 const WRITE_INDEX_DELAY_MS = 100;
-/** A session written now whose index lags by more entries is left to the background catch-up. */
-const WRITE_INDEX_MAX_LAG = 4_096;
+/**
+ * The most entries one turn indexes of a session this process wrote. A session far behind goes on in its next turn,
+ * after the sessions written before it, so it catches up while they keep theirs current.
+ */
+const WRITE_TURN_ENTRIES = 4_096;
 /** How long the catch-up waits after the last write this process saw before it goes on. */
 const BACKFILL_QUIET_MS = 1_000;
-/**
- * The share of the time the catch-up works on a session this process wrote while its index lagged: after each write
- * it rests four times as long as the write took. Older sessions are paced by cost instead: see `CatchUpPacer`.
- */
-const BACKFILL_REST_FACTOR = 4;
 /** How often a catch-up that finished, or that another process holds, looks again. */
 const BACKFILL_RECHECK_MS = 10 * 60_000;
 /** How long the catch-up waits after it starts, so the session that started it comes up first. */
@@ -364,8 +362,6 @@ export class HistoryIndexing {
 	private readonly reported = new Set<string>();
 	/** Sessions written since they were last indexed. */
 	private readonly written = new Set<string>();
-	/** Sessions written while their index lagged too far: the catch-up takes them first. */
-	private readonly lagging = new Set<string>();
 	private lastWriteAt = Number.NEGATIVE_INFINITY;
 	private writeTimer: ReturnType<typeof setTimeout> | undefined;
 	private writeIndexing: Promise<void> | undefined;
@@ -443,12 +439,11 @@ export class HistoryIndexing {
 			try {
 				const coverage = await this.index.coverage(sessionId, HISTORY_TEXT_FORMAT);
 				if (coverage === undefined) continue;
-				if (coverage.lastSeq - coverage.indexedSeq > WRITE_INDEX_MAX_LAG) {
-					this.lagging.add(sessionId);
-					this.wakeBackfill?.();
-					continue;
-				}
-				await indexSessionHistory(this.store, sessionId, { signal: this.controller.signal });
+				const ended = await indexSessionHistory(this.store, sessionId, {
+					signal: this.controller.signal,
+					untilSeq: coverage.indexedSeq + WRITE_TURN_ENTRIES,
+				});
+				if (ended.outcome === "complete" && ended.indexedSeq < coverage.lastSeq) this.written.add(sessionId);
 			} catch (error) {
 				this.report("index a session this process wrote", error);
 			}
@@ -544,7 +539,7 @@ export class HistoryIndexing {
 				} finally {
 					await this.release();
 				}
-				if (this.lagging.size === 0) await this.rest(BACKFILL_RECHECK_MS);
+				await this.rest(BACKFILL_RECHECK_MS);
 			}
 		} catch (error) {
 			this.report("catch up older sessions", error);
@@ -572,11 +567,6 @@ export class HistoryIndexing {
 			void renewal.finally(() => renewing.delete(renewal));
 		};
 		const renewal = setLongInterval(renew, BACKFILL_LEASE_MS / 4, { ref: false });
-		// Sessions this process wrote while their index lagged rest in proportion to the time each write took.
-		const rest = async (_entries: number, elapsedMs: number) => {
-			await sleepFor(elapsedMs * BACKFILL_REST_FACTOR, { ref: false, signal });
-			await this.quiet(signal);
-		};
 		// Older sessions are paced by cost, and back off while the engine or the machine is busy.
 		const busy = this.options.backOffWhenBusy !== false;
 		const pacer = new CatchUpPacer(
@@ -601,22 +591,14 @@ export class HistoryIndexing {
 			},
 		};
 		try {
-			const lagging = [...this.lagging];
-			this.lagging.clear();
 			await this.quiet(signal);
-			const first = await indexSessions(
-				this.store,
-				lagging.map((sessionId) => ({ sessionId, indexedSeq: 0, lastSeq: 0 })),
-				{ ...sessions, afterWrite: rest },
-			);
-			if (first.stopped) return;
 			const backlog = await historyIndexBacklog(this.index, signal, async () => {
 				await pacer.spend(CATCH_UP_COST_PER_BACKLOG_PAGE);
 				await this.quiet(signal);
 			});
 			await indexSessions(
 				this.store,
-				backlog.filter((item) => !lagging.includes(item.sessionId)),
+				backlog,
 				{ ...sessions, afterWrite: paced },
 			);
 		} catch (error) {
