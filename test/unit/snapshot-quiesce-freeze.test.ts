@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
 	chmodSync,
 	closeSync,
@@ -12,6 +13,7 @@ import {
 	openSync,
 	readdirSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	statfsSync,
 	statSync,
@@ -49,6 +51,7 @@ import {
 	resolveWorktreeStateDir,
 	turnEndSnapshotSupport,
 	withQuiescedImage,
+	writeRestoreMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import {
 	settleListingReads,
@@ -1740,6 +1743,77 @@ describe("what counts as a change on a real XFS mount", () => {
 				assert.equal(readFileSync(join(wt.mountA, "work.txt"), "utf8"), "unsaved");
 			} finally {
 				spawnSync("sudo", ["-n", "umount", editedAt], { stdio: "ignore" });
+				wt.unmountAll();
+			}
+		},
+	);
+
+	test.skipIf(!canMountXfs)(
+		"a restore that crashed after placing its image never deletes that image for its times when it was edited since",
+		async () => {
+			const wt = await xfsWorktree("atomic-crashed-install-xfs-");
+			const editAt = join(wt.root, "edit-mnt");
+			try {
+				writeFileSync(join(wt.mountA, "work.txt"), "first\n");
+				const first = await wt.save();
+				if (!first.saved) throw new Error(first.error.message);
+				const mountB = join(wt.root, "mnt-b");
+				wt.mounts.push(mountB);
+				const woke = await restoreSnapshot({
+					cwd: mountB,
+					chain: "xfs",
+					snapshots: wt.snapshots,
+					agentDir: wt.agentDir,
+					env: {},
+				});
+				if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+				await backgroundListingLanded(wt.snapshots.imageDir, mountB);
+				writeFileSync(join(wt.mountA, "work.txt"), "second\n");
+				const second = await wt.save();
+				if (!second.saved) throw new Error(second.error.message);
+
+				// B as a restore left it that crashed right after it placed its replacement image, which was then mounted and
+				// edited, its times ending up where the restore recorded them (a clock set back to the exact tick).
+				assert.equal(spawnSync("sudo", ["-n", "umount", mountB]).status, 0);
+				const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir, mountB);
+				const backup = join(dirname(woke.imagePath), `.atomic-restore-prev-1-${randomUUID()}.img`);
+				renameSync(woke.imagePath, backup);
+				copyFileSync(backup, woke.imagePath, fsConstants.COPYFILE_FICLONE_FORCE);
+				mkdirSync(editAt);
+				assert.equal(spawnSync("sudo", ["-n", "mount", "-o", "loop,nouuid", woke.imagePath, editAt]).status, 0);
+				spawnSync("sudo", ["-n", "sh", "-c", `printf unsaved > '${join(editAt, "work.txt")}'`]);
+				assert.equal(spawnSync("sudo", ["-n", "umount", editAt]).status, 0);
+				await writeRestoreMarker(stateDir, {
+					version: 2,
+					chain: "xfs",
+					snapshotId: "snap-crashed",
+					generation: second.generation,
+					targetImagePath: woke.imagePath,
+					backupImagePath: backup,
+					phase: "installed",
+					originalStamp: await readBackingFileStamp(backup),
+					originalClean: true,
+					installedStamp: await readBackingFileStamp(woke.imagePath),
+					startedAt: new Date().toISOString(),
+				});
+
+				const retried = await restoreSnapshot({
+					cwd: mountB,
+					chain: "xfs",
+					snapshots: wt.snapshots,
+					agentDir: wt.agentDir,
+					env: {},
+				}).catch((error: unknown) => error);
+				assert.ok(isSnapshotError(retried) && retried.code === "chain-conflict", JSON.stringify(retried));
+				assert.ok(existsSync(backup), "the previous image stays");
+				assert.equal(spawnSync("sudo", ["-n", "mount", "-o", "loop,ro,nouuid", woke.imagePath, editAt]).status, 0);
+				try {
+					assert.equal(readFileSync(join(editAt, "work.txt"), "utf8"), "unsaved");
+				} finally {
+					spawnSync("sudo", ["-n", "umount", editAt]);
+				}
+			} finally {
+				spawnSync("sudo", ["-n", "umount", editAt], { stdio: "ignore" });
 				wt.unmountAll();
 			}
 		},

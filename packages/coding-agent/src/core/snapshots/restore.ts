@@ -18,7 +18,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { chmod, link, lstat, mkdir, mkdtemp, rename, rm, unlink } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import {
 	DEFAULT_SNAPSHOT_GRACE_SECONDS,
@@ -81,6 +81,7 @@ import {
 	clearRestoreMarker,
 	LISTING_STAGING_PREFIX,
 	listingFieldsForMarker,
+	listingStagingImageRecord,
 	listingStagingMountFolder,
 	readChainMarker,
 	readPendingSaveMarker,
@@ -173,6 +174,8 @@ export async function detachedImageShowsListing(
 	let failure: unknown;
 	try {
 		await mkdir(folder, { mode: 0o700 });
+		// Names the one image a later sweep may detach here, should this process be killed while it is attached.
+		await writeFile(listingStagingImageRecord(staging), resolve(imagePath), { mode: 0o600, flag: "wx" });
 		const detach = await attachImageReadOnly(imagePath, format, folder, signal);
 		shown = await worktreeMatchesRecordedListing(folder, expected, { signal }).catch(() => false);
 		try {
@@ -917,7 +920,15 @@ async function restoreSnapshotAttempt(
 				if (backupPath) await unlink(backupPath);
 			} else if (targetImageExists) {
 				const installedStamp = boundMarker.phase === "installed" ? boundMarker.installedStamp : undefined;
+				// Only an image a host owns, whose files Atomic can't read, is taken for this restore's own untouched copy
+				// by its times. On Atomic's own mount nothing records the restored image's files yet, and a write made while
+				// the clock was set back can leave its times as they were, so the image stays and both are named.
+				const hostOwnsImage =
+					options.mountController !== undefined ||
+					options.snapshots?.mountController !== undefined ||
+					Boolean(config.mountHelper);
 				let ownReplacement =
+					hostOwnsImage &&
 					installedStamp !== undefined &&
 					backingFileUnchanged(installedStamp, await readBackingFileStamp(targetImagePath));
 				if (ownReplacement && installedStamp !== undefined) {
