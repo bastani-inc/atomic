@@ -36,13 +36,7 @@ import {
 	toOpenSnapshotObjectStoreOptions,
 } from "../snapshot-storage/index.js";
 import { ensureLocalBaseImage } from "./base-image.js";
-import {
-	bucketDataObjects,
-	flattenBucket,
-	isWholeBucket,
-	reassembleBdiffFromBuckets,
-	runBounded,
-} from "./bdiff-chunks.js";
+import { bucketDataObjects, flattenBucket, reassembleBdiffFromBuckets, runBounded } from "./bdiff-chunks.js";
 import {
 	assertHeadMatchesManifest,
 	assertHistoryRecordMatchesManifest,
@@ -2200,9 +2194,9 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 		await sweepStalePidTempEntries(tmpRoot, "fork-");
 		tempDir = await mkdtemp(join(tmpRoot, `fork-${await tempOwnerName()}-`));
 
-		// The fork's layers are generation 1 of its chain. A fork into another storage location gets each bucket made of
-		// several layers as one layer of the bucket's bytes: earlier layers can hold bytes that later saves replaced, and
-		// those must not reach a store that should hold only the forked generation.
+		// The fork's layers are generation 1 of its chain. A fork into another storage location gets each bucket as one
+		// layer of the bucket's checked bytes: earlier layers can hold bytes that later saves replaced, and a stored object
+		// can hold more than its bucket, and neither may reach a store that should hold only the forked generation.
 		const missingSourceObject = (key: string): SnapshotError =>
 			new SnapshotError({
 				code: "base-unavailable",
@@ -2213,7 +2207,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 		if (!sameStore) {
 			const flatDir = tempDir;
 			await runBounded(
-				sourceManifest.diff.buckets.filter((b) => !isWholeBucket(b)),
+				sourceManifest.diff.buckets,
 				8,
 				async (bucket): Promise<void> => {
 					flattened.set(

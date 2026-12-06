@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { chmodSync, cpSync, existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
@@ -250,6 +251,64 @@ describe("forking a stored generation", () => {
 		});
 		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
 		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xa2));
+	});
+
+	test("a fork into another storage location copies no stored object without checking the bytes it holds", async () => {
+		const env = await twoGenerations();
+		// The source manifest names, for bucket 0, one layer whose stored object holds other bytes than the bucket's.
+		const manifestPath = join(env.sandbox.storeDir, "manifests", `${env.gen2.snapshotId}.json`);
+		const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+		const bucket = manifest.diff.buckets[0];
+		const planted = Buffer.alloc(bucket.rawBytes, 0x5c);
+		const plantedSha256 = createHash("sha256").update(planted).digest("hex");
+		const plantedKey = `data/sha256/${plantedSha256.slice(0, 2)}/${plantedSha256}`;
+		mkdirSync(join(env.sandbox.storeDir, ...plantedKey.split("/").slice(0, -1)), { recursive: true });
+		writeFileSync(join(env.sandbox.storeDir, ...plantedKey.split("/")), planted);
+		const replacedKeys = new Set(bucket.layers.map((l: { dataKey: string }) => l.dataKey));
+		manifest.diff.storedBytes +=
+			planted.byteLength - bucket.layers.reduce((n: number, l: { dataBytes: number }) => n + l.dataBytes, 0);
+		bucket.layers = [
+			{
+				ranges: bucket.ranges,
+				dataKey: plantedKey,
+				dataSha256: plantedSha256,
+				dataBytes: planted.byteLength,
+				encoding: "none",
+				rawSha256: bucket.rawSha256,
+				rawBytes: bucket.rawBytes,
+				generation: manifest.generation,
+			},
+		];
+		manifest.blobs = [...manifest.blobs.filter((k: string) => !replacedKeys.has(k)), plantedKey].sort();
+		const manifestBytes = Buffer.from(JSON.stringify(manifest));
+		writeFileSync(manifestPath, manifestBytes);
+		const headPath = join(env.sandbox.storeDir, "heads", `${SOURCE}.json`);
+		const head = JSON.parse(readFileSync(headPath, "utf8"));
+		head.manifestSha256 = createHash("sha256").update(manifestBytes).digest("hex");
+		writeFileSync(headPath, JSON.stringify(head));
+
+		const otherDir = join(env.sandbox.root, "checked-store");
+		const other = { ...env.snapshots, storage: pathToFileURL(otherDir).toString() };
+		await assert.rejects(
+			forkSnapshot({
+				fromChain: SOURCE,
+				chain: "checked",
+				fromSnapshots: env.snapshots,
+				snapshots: other,
+				agentDir: env.sandbox.agentDir,
+				env: {},
+			}),
+			(error) => isSnapshotError(error) && error.code === "corrupt",
+		);
+		const target = await listSnapshotGenerations({
+			cwd: env.mountA,
+			chain: "checked",
+			snapshots: other,
+			agentDir: env.sandbox.agentDir,
+			env: {},
+		});
+		assert.deepEqual(target.generations, []);
+		assert.equal(existsSync(join(otherDir, ...plantedKey.split("/"))), false);
 	});
 
 	test("re-uses objects already in the target store and reports a missing source object", async () => {
