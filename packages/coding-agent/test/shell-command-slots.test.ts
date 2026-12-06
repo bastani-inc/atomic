@@ -27,12 +27,14 @@ async function until(check: () => boolean, ms = 15_000): Promise<boolean> {
 function harness(slots: CommandSlotSettings, resourceAdmission?: ResourceAdmission) {
 	const dir = mkdtempSync(join(tmpdir(), "atomic-command-slots-"));
 	const settledAfterMs = new Map<string, number>();
+	const notified = new Set<string>();
 	const host = new AgentTaskHost({
 		scope: { kind: "session", sessionId: crypto.randomUUID() },
 		tasks: { wait: { kind: "automatic", commandBudgetMs: 0 } },
 		authorizeLaunch() {},
 		commandSlots: () => slots,
 		onTaskSettled(ref, _receipt, timing) {
+			notified.add(ref.taskId);
 			if (timing) settledAfterMs.set(ref.taskId, timing.elapsedMs);
 		},
 		...(resourceAdmission ? { resourceAdmission } : {}),
@@ -60,6 +62,7 @@ function harness(slots: CommandSlotSettings, resourceAdmission?: ResourceAdmissi
 		supervisor,
 		dir,
 		settledAfterMs,
+		notified,
 		launch,
 		ran,
 		stop,
@@ -665,6 +668,24 @@ test.runIf(posix)("an owner keeps no slot claim for a command that ended (#7111)
 			}),
 			JSON.stringify(taskHostStateSizesForTesting(owner)),
 		);
+	} finally {
+		await run.close();
+	}
+});
+
+test.runIf(posix)("a queued command stopped before it starts has no run time in its notice (#7111)", async () => {
+	const run = harness({ maxShellCommands: 1 });
+	try {
+		await run.launch("first");
+		const queued = await run.launch("never");
+		const queuedId = run.supervisor.taskReference(queued).taskId;
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		await run.stop(queued);
+		const outcome = await run.supervisor.initialObservation(queued, { kind: "foreground", budgetMs: 5_000 });
+		assert.ok(outcome.ok && outcome.value.kind === "settled");
+		assert.equal(run.ran("never"), false);
+		assert.ok(await until(() => run.notified.has(queuedId)), "its notice was given");
+		assert.equal(run.settledAfterMs.get(queuedId), undefined, "it never ran, so it has no run time");
 	} finally {
 		await run.close();
 	}
