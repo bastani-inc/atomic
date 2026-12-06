@@ -684,7 +684,11 @@ export interface SaveSnapshotOptions {
 	readonly baseImagePath?: string;
 	/** Explicit prepared base id when moving a worktree onto a rebuilt base or on first save. */
 	readonly baseId?: string;
-	/** Keep the worktree mounted after `save` (defaults to true for turn-end/manual, false for release). */
+	/**
+	 * Keep the worktree mounted after `save` (defaults to true for turn-end/manual, false for release). A release save
+	 * that keeps it mounted may detach it to save it where no quick copy is possible, and mounts it again before it
+	 * uploads.
+	 */
 	readonly keepMounted?: boolean;
 	/** Optional: hash the entire quiesced target image and store `diff.targetRawSha256` in the manifest. */
 	readonly verifyTarget?: boolean;
