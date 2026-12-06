@@ -383,24 +383,29 @@ async function lifetimes(recorded: readonly number[], from: number, count: numbe
 }
 
 /**
- * How long each of two unanswered CONNECTs, seen by the proxy at `connectAt`, waited before the client gave it up: the
- * first until the client sent the second, which it does only after giving the first up, and the second until the call
- * ended at `endedAt`. (A proxy that doesn't answer a CONNECT doesn't see its client give it up.) The proxy sees each
- * CONNECT a little after the client starts its idle clock, so these may count slightly less than idleTimeoutMs.
+ * Asserts that a call whose `attempts` attempts each waited on a CONNECT the proxy never answered spent at least
+ * idleTimeoutMs on each and ended well before requestTimeoutMs (20 s) could have ended the first, the other way an
+ * attempt could end. The whole call is timed here: Node's HTTP client opens the next CONNECT only once its own timer
+ * has closed the previous one, about half a second after the store gave that attempt up, so the CONNECTs the proxy
+ * sees don't line up with the store's attempts. The call writes no file and checks no hash, so a busy machine adds
+ * little to it.
  */
-function connectLifetimes(connectAt: readonly number[], endedAt: number): number[] {
-	return [connectAt[1]! - connectAt[0]!, endedAt - connectAt[1]!];
+function assertEachAttemptGivenUpAfterIdle(callMs: number, attempts: number): void {
+	assert.ok(
+		callMs >= attempts * IDLE_MS && callMs < REQUEST_TIMEOUT_MS / 2,
+		`${attempts} attempts on unanswered CONNECTs took ${Math.round(callMs)} ms with idleTimeoutMs ${IDLE_MS} and requestTimeoutMs ${REQUEST_TIMEOUT_MS}`,
+	);
 }
 
 /**
- * Asserts that each stalled exchange in `ms` was given up because nothing moved for idleTimeoutMs (at least `lowest`
- * ms after the server saw it stall), and not when requestTimeoutMs (20 s) ran out, the other way it could end. Timed on
+ * Asserts that each stalled exchange in `ms` was given up because nothing moved for idleTimeoutMs (at least that long
+ * after the server saw it stall), and not when requestTimeoutMs (20 s) ran out, the other way it could end. Timed on
  * the server, so a retry's transfer and a busy machine's slower file and connection work don't count.
  */
-function assertGivenUpAfterIdle(ms: readonly number[], what: string, lowest = IDLE_MS): void {
+function assertGivenUpAfterIdle(ms: readonly number[], what: string): void {
 	for (const value of ms) {
 		assert.ok(
-			value >= lowest && value < REQUEST_TIMEOUT_MS / 2,
+			value >= IDLE_MS && value < REQUEST_TIMEOUT_MS / 2,
 			`${what} stayed open ${Math.round(value)} ms with idleTimeoutMs ${IDLE_MS} and requestTimeoutMs ${REQUEST_TIMEOUT_MS}`,
 		);
 	}
@@ -654,12 +659,10 @@ describe("snapshot storage stalled transfers", () => {
 		timeout: TEST_TIMEOUT_MS,
 	}, async () => {
 		let connects = 0;
-		const connectAt: number[] = [];
 		const silentProxy = await listen(
 			(_req, res) => res.destroy(),
 			() => {
 				connects += 1;
-				connectAt.push(performance.now());
 			},
 		);
 		cleanups.push(silentProxy.close);
@@ -678,18 +681,19 @@ describe("snapshot storage stalled transfers", () => {
 		});
 		cleanups.push(() => store.close());
 
+		const startedAt = performance.now();
 		const error = await store.head(dataObjectKey("0".repeat(64))).then(
 			() => undefined,
 			(err: unknown) => err,
 		);
-		const endedAt = performance.now();
+		const callMs = performance.now() - startedAt;
 
 		assert.ok(error instanceof SnapshotStoreError, `expected SnapshotStoreError, got ${String(error)}`);
 		assert.equal(error.code, "unreachable");
 		assert.equal(error.retryable, true);
 		assert.match(error.message, /snapshots\.tuning\.idleTimeoutMs/u);
 		assert.equal(connects, 2, "one CONNECT per attempt");
-		assertGivenUpAfterIdle(connectLifetimes(connectAt, endedAt), "each unanswered CONNECT", IDLE_MS / 2);
+		assertEachAttemptGivenUpAfterIdle(callMs, 2);
 	});
 
 	describe("in the Bun runtime of the released binary", () => {
@@ -821,12 +825,10 @@ describe("snapshot storage stalled transfers", () => {
 			timeout: TEST_TIMEOUT_MS,
 		}, async () => {
 			let connects = 0;
-			const connectAt: number[] = [];
 			const silentProxy = await listen(
 				(_req, res) => res.destroy(),
 				() => {
 					connects += 1;
-					connectAt.push(performance.now());
 				},
 			);
 			cleanups.push(silentProxy.close);
@@ -835,14 +837,13 @@ describe("snapshot storage stalled transfers", () => {
 				store: storeOptions("s3", "https://127.0.0.1:8443", silentProxy.url),
 				op: "head",
 			});
-			const endedAt = performance.now();
 
 			assert.equal(outcome.ok, false);
 			assert.equal(outcome.code, "unreachable");
 			assert.equal(outcome.retryable, true);
 			assert.match(outcome.message ?? "", /snapshots\.tuning\.idleTimeoutMs/u);
 			assert.equal(connects, 2, "one CONNECT per attempt");
-			assertGivenUpAfterIdle(connectLifetimes(connectAt, endedAt), "each unanswered CONNECT", IDLE_MS / 2);
+			assertEachAttemptGivenUpAfterIdle(outcome.ms, 2);
 		});
 
 		it("a body that stalls on every attempt fails with a retryable error naming idleTimeoutMs", {
