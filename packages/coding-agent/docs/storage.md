@@ -401,9 +401,9 @@ After a crash, **never** delete a SQLite `-wal` file by hand—doing so can lose
 
 ## Shared-history forks
 
-A fork in a SQLite or PostgreSQL store points to the parent's stored entries instead of copying them. It stores only the entries it adds or changes.
+A fork reuses the parent's stored entries instead of copying them. It shares each entry it keeps unchanged and in the parent's order, and stores every other entry itself.
 
-This works when the fork and its parent are in the same store, and the store has shared history turned on (see [Older Atomic versions](#older-atomic-versions)). A fork into another store writes a self-contained copy. An entry that the fork carries out of the parent's order is also stored again.
+This works when the fork and its parent are in the same SQLite or PostgreSQL store, and the store has shared history turned on (see [Older Atomic versions](#older-atomic-versions)). A fork into another store writes a self-contained copy.
 
 How much a fork stores depends on how you create it. The following table shows what each kind of fork carries and stores:
 
