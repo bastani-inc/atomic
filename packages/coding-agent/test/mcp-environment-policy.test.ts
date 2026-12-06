@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import type { ShellEnvironmentPolicy } from "../src/core/shell-environment-policy.ts";
-import { contributedMcpServerEntries, loadMcpConfig, type McpServerEnvironment } from "../src/extensions/mcp/config.ts";
+import {
+	contributedMcpServerEntries,
+	loadMcpConfig,
+	loadMcpConfigAsync,
+	type McpServerEnvironment,
+} from "../src/extensions/mcp/config.ts";
 import { createDefaultTransport } from "../src/extensions/mcp/runtime.ts";
 
 let dir: string;
@@ -208,4 +213,38 @@ describe("environmentPolicy in mcp.json", () => {
 			/MCP server "probe" was not started: .*failed to read or parse MCP configuration/,
 		);
 	});
+
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"a global file Atomic can't look up keeps local servers from starting, while a missing one doesn't",
+		async () => {
+			const agentDir = join(dir, "agent");
+			const project = join(dir, "project");
+			writeConfig(join(agentDir, "mcp.json"), { environmentPolicy: { inherit: "core" } });
+			writeConfig(join(project, ".atomic", "mcp.json"), { mcpServers: { local: { command: "local-server" } } });
+			const options = { agentDir, cwd: project, projectTrusted: true };
+			const missing = { ...options, agentDir: join(dir, "no-agent-dir") };
+
+			chmodSync(agentDir, 0o000);
+			let loaded: Awaited<ReturnType<typeof loadMcpConfigAsync>>[];
+			try {
+				loaded = [loadMcpConfig(options), await loadMcpConfigAsync(options)];
+			} finally {
+				chmodSync(agentDir, 0o700);
+			}
+
+			const error = `${join(agentDir, "mcp.json")}: failed to read or parse MCP configuration`;
+			for (const each of loaded) {
+				assert.deepEqual(each.errors, [`${error}; local servers don't start until it is fixed`]);
+				assert.deepEqual(each.environment, { error });
+				assert.deepEqual(
+					each.servers.map((entry) => [entry.name, entry.environment]),
+					[["local", { error }]],
+				);
+			}
+			for (const each of [loadMcpConfig(missing), await loadMcpConfigAsync(missing)]) {
+				assert.deepEqual(each.errors, []);
+				assert.equal(each.environment, undefined);
+			}
+		},
+	);
 });

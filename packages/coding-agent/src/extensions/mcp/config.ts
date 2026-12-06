@@ -240,25 +240,32 @@ function applyParsedConfigFile(
 	}
 }
 
+/**
+ * Only a file that isn't there is absent. One Atomic can't look up (a folder it may not enter), read or parse has a
+ * policy it can't know.
+ */
+function configFileFailed(path: string, error: unknown, state: McpConfigState): void {
+	const code = (error as NodeJS.ErrnoException).code;
+	if (code !== "ENOENT" && code !== "ENOTDIR") policyUnknown(path, "failed to read or parse MCP configuration", state);
+}
+
 function readConfigFileSync(path: string, scope: "global" | "project", state: McpConfigState): void {
-	if (!existsSync(path)) return;
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(stripBom(readFileSync(path, "utf8")));
-	} catch {
-		policyUnknown(path, "failed to read or parse MCP configuration", state);
+	} catch (error) {
+		configFileFailed(path, error, state);
 		return;
 	}
 	applyParsedConfigFile(path, parsed, scope, state);
 }
 
 async function readConfigFile(path: string, scope: "global" | "project", state: McpConfigState): Promise<void> {
-	if (!(await pathExists(path))) return;
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(stripBom(await fsPromises.readFile(path, "utf8")));
-	} catch {
-		policyUnknown(path, "failed to read or parse MCP configuration", state);
+	} catch (error) {
+		configFileFailed(path, error, state);
 		return;
 	}
 	applyParsedConfigFile(path, parsed, scope, state);
