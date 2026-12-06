@@ -89,6 +89,21 @@ const LOOKBEHIND_SYNTAX = /\(\?<[=!]/;
 const LOOKAHEAD_SYNTAX = /\(\?[=!]/;
 const MULTILINE_MODIFIER_SYNTAX = /\(\?[a-ln-zA-Z]*m[a-zA-Z]*(?:-[a-zA-Z]*)?:/;
 const CANDIDATE_PAGE = 64;
+/**
+ * The share of a stretch of entries above which the index's candidates in it are read in order with the rest of the
+ * stretch instead of by name. Measured with 8 searches at a time across 200 indexed sessions of 120 entries, for two
+ * words of a 6,000-word vocabulary that most tool outputs held, p50 and p95 of each search against the same searches
+ * without the index: always by name, +11% and +14%; above 25%, +4% and +5%; above 10%, -2% and +4%; above 5%, +4% and
+ * -3%. A token in 1 of 50 sessions is read by name either way: 23 ms against 151 ms without the index.
+ */
+const IN_ORDER_CANDIDATE_SHARE = 0.1;
+/** How many entries a search reads in order where the candidates are dense, before it asks the index again. */
+const IN_ORDER_SEQS = 1_024;
+
+/** Whether `candidates` of the index in a stretch of `entries` entries are dense enough to read the stretch in order. */
+export function readsInOrder(candidates: number, entries: number): boolean {
+	return candidates > IN_ORDER_CANDIDATE_SHARE * entries;
+}
 const EXTRA_COUNT_SEQS = 500;
 export const SKIPPED_TYPES: readonly string[] = ["custom", "worktree_snapshot"];
 const PREVIEW_CHARS = 72;
@@ -1339,6 +1354,8 @@ class SessionSearcher {
 	private shown = 0;
 	private more = 0;
 	private firstMore: SearchResume | undefined;
+	/** The search reads entries in order through this one, where the index's candidates were dense (`readsInOrder`). */
+	private inOrderThrough: number | undefined;
 	private countedThrough = 0;
 	private coveredFromSeq = 1;
 	private coveredThroughSeq = 0;
@@ -1662,6 +1679,8 @@ class SessionSearcher {
 		const capEnd = this.firstMore !== undefined ? Math.min(end, this.firstMore.seq + EXTRA_COUNT_SEQS) : end;
 		const through = Math.min(capEnd, this.coverage!.indexedSeq);
 		if (pos > through) return { next: Math.min(end, this.coverage!.indexedSeq) + 1 };
+		if (this.inOrderThrough !== undefined && pos <= this.inOrderThrough)
+			return this.scanPage(pos, Math.min(end, this.inOrderThrough));
 		let seqs: readonly number[] | undefined;
 		try {
 			seqs = await budget.race(
@@ -1687,6 +1706,12 @@ class SessionSearcher {
 		if (seqs === undefined) {
 			this.coverage = undefined;
 			return { next: pos };
+		}
+		// Candidates this dense cost more to read by name than their stretch costs to read in order, as a search reads a
+		// session the index doesn't cover: the search reads on in order, and asks the index again further on.
+		if (readsInOrder(seqs.length, (seqs.length < CANDIDATE_PAGE ? through : seqs.at(-1)!) - pos + 1)) {
+			this.inOrderThrough = Math.min(this.coverage!.indexedSeq, pos + IN_ORDER_SEQS - 1);
+			return this.scanPage(pos, Math.min(end, this.inOrderThrough));
 		}
 		this.planReads(seqs);
 		if (budget.spent() === undefined || !this.examined) await this.prematchCandidates(seqs);

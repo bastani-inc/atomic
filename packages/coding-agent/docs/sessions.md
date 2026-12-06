@@ -276,6 +276,8 @@ On SQLite and PostgreSQL storage, Atomic keeps a search index of your session hi
 
 A search also reads the entries that the index doesn't cover yet, so a lack of coverage never leaves a match out; it only makes the search slower. The search's output, scan, and time limits, and its `continue with` URL, work the same either way.
 
+Where the index names more than a tenth of a stretch of entries as possible matches, as for a word that most tool outputs contain, the search reads that stretch in order instead: reading so many entries one by one would cost more than reading them all. It asks the index again after 1,024 entries. The results are the same either way.
+
 #### How the index stays current {#how-the-index-stays-current}
 
 - **New entries:** An interactive Atomic session indexes each entry it saves about a tenth of a second after it saves it. When many sessions save at once, as subagents do, it indexes them in turns: each turn indexes what one session held when its turn started, so a session that keeps saving doesn't hold up the others. A session's first turn comes ahead of the others, but at most every other turn, so a new session is indexed soon even while many others save, and a session far behind still goes on every second turn. Sessions that `atomic -p`, RPC, or the SDK run don't index what they save: the catch-up in an interactive session indexes those entries later, or run `atomic storage index` after a batch of scripted runs.
