@@ -34,7 +34,7 @@ import {
 } from "../src/core/agent-session-runtime.ts";
 import { type AgentWakeClock, AgentWakeDispatcher } from "../src/core/agent-wake-dispatcher.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
-import type { ToolDefinition } from "../src/core/extensions/index.ts";
+import type { ExtensionAPI, ToolDefinition } from "../src/core/extensions/index.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import type { ResourceAdmission } from "../src/core/sdk-types.ts";
@@ -250,6 +250,49 @@ describe("AgentSession.release (#4326)", () => {
 		await refusedAs("queued-messages");
 		session._followUpMessages.length = 0;
 		await h.session.release();
+	});
+});
+
+describe("work in flight when a release begins (#7111)", () => {
+	test("an entry an extension was still saving when release began is written with the released history, not kept in memory", async () => {
+		const inner = new MemorySessionStore(undefined, releasedHistoryFiles(agentDir));
+		let held: PromiseWithResolvers<void> | undefined;
+		const store: SessionStore = Object.assign(Object.create(inner) as MemorySessionStore, {
+			async append(...args: Parameters<MemorySessionStore["append"]>) {
+				// A save that is slow to land: it finishes only after the release has begun.
+				await held?.promise;
+				return inner.append(...args);
+			},
+		});
+		let extension!: ExtensionAPI;
+		const created = await createHarness({
+			sessionManager: await SessionManager.create(store, process.cwd()),
+			extensionFactories: [
+				(pi: ExtensionAPI) => {
+					extension = pi;
+				},
+			],
+		});
+		cleanups.push(() => created.cleanup());
+		created.setResponses([fauxAssistantMessage("hello")]);
+		await created.session.prompt("hi");
+		const sessionId = created.session.sessionId;
+		const NOTE_BYTES = 100_000;
+		held = Promise.withResolvers();
+		const saving = extension.appendEntry("late-note", { text: "n".repeat(NOTE_BYTES) });
+		const releasing = created.session.release();
+		setTimeout(() => held?.resolve(), 50);
+		await releasing;
+		await saving;
+
+		const bytes = inner.historyBytes();
+		assert.ok(bytes.inMemory < NOTE_BYTES, `${bytes.inMemory} bytes of the released session stay in memory`);
+		assert.ok(bytes.onDisk >= NOTE_BYTES, "the late entry was written with the released history");
+		const reopened = await inner.load(sessionId);
+		assert.ok(
+			reopened?.entries.some((entry) => entry.type === "custom" && entry.customType === "late-note"),
+			"the late entry is in the released history",
+		);
 	});
 });
 

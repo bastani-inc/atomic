@@ -597,3 +597,88 @@ fn a_read_only_watcher_that_never_drains_keeps_no_finished_task_7111() {
 	a.dispose_subscription(&reader);
 	a.dispose_subscription(&lease);
 }
+
+/// Finished tasks of owner `owner` that a drain tells a watcher about: a reset's snapshot, or its settlement events.
+fn settled_seen(
+	drained: &SubscriptionDrain,
+	owner: &OwnerLease,
+	seen: &mut std::collections::HashSet<String>,
+) {
+	match &drained.snapshot {
+		Some(snapshot) => {
+			for task in &snapshot.tasks {
+				assert_eq!(
+					task.reference.owner_id,
+					owner.cap.owner_id(),
+					"a reset shows only the watcher's own owner"
+				);
+				if matches!(task.execution, Execution::Settled { .. }) {
+					seen.insert(task.reference.task_id.clone());
+				}
+			}
+		},
+		None => {
+			for event in &drained.events {
+				assert_eq!(
+					event.owner_id,
+					owner.cap.owner_id(),
+					"a drain delivers only the watcher's own owner"
+				);
+				if matches!(event.payload, TaskEvent::TaskSettled { .. }) {
+					seen.insert(event.task_id.clone().unwrap());
+				}
+			}
+		},
+	}
+}
+
+#[test]
+fn two_owners_on_one_overflowing_journal_each_learn_of_every_own_settlement_and_nothing_else_7111()
+{
+	let (a, mine) = owner();
+	let other = another_owner(&a, "other");
+	let (first, _) = a.watch(&mine, None).unwrap();
+	let (second, _) = a.watch(&mine, None).unwrap();
+	let (theirs, _) = a.watch(&other, None).unwrap();
+	let mut seen_first = std::collections::HashSet::new();
+	let mut seen_second = std::collections::HashSet::new();
+	let mut seen_theirs = std::collections::HashSet::new();
+	let mut mine_finished = Vec::new();
+	let mut other_finished = Vec::new();
+	for round in 0..6 {
+		for index in 0..FINISHED_TASK_RETENTION / 2 {
+			mine_finished
+				.push(finished(&a, &mine, &format!("mine-{round}-{index}")).cap.reference().task_id);
+			other_finished
+				.push(finished(&a, &other, &format!("other-{round}-{index}")).cap.reference().task_id);
+		}
+		// The first watcher of each owner drains every round; the second watcher of `mine` only every third round, so
+		// the journal drops events it has not read and it catches up from a snapshot.
+		settled_seen(&a.drain(&first).unwrap(), &mine, &mut seen_first);
+		settled_seen(&a.drain(&theirs).unwrap(), &other, &mut seen_theirs);
+		if round % 3 == 2 {
+			let drained = a.drain(&second).unwrap();
+			assert!(drained.reset, "the slow watcher fell behind the journal");
+			settled_seen(&drained, &mine, &mut seen_second);
+		}
+	}
+	assert!(a.state.lock().unwrap().owners[mine.cap.owner].journal_evicted_through > 0);
+	let retained = retained_ids(&a, &mine);
+	for task in &mine_finished {
+		assert!(seen_first.contains(task), "the first watcher learned of {task}");
+		assert!(
+			seen_second.contains(task) || retained.contains(task),
+			"{task} went only after the slow watcher learned of it"
+		);
+	}
+	for task in &other_finished {
+		assert!(seen_theirs.contains(task), "the other owner's watcher learned of {task}");
+	}
+	assert!(
+		retained.len() < mine_finished.len(),
+		"finished tasks of `mine` were evicted along the way"
+	);
+	for lease in [first, second, theirs] {
+		a.dispose_subscription(&lease);
+	}
+}
