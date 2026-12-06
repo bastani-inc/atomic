@@ -269,7 +269,7 @@ The following table lists the parameters accepted by `contact_supervisor`:
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `reason` | string | `"need_decision"` (blocking), `"interview_request"` (blocking structured questions), or `"progress_update"` (fire-and-forget). |
+| `reason` | string | `"need_decision"` (blocking), `"interview_request"` (blocking structured questions), or `"progress_update"` (expects no reply). |
 | `message` | string | Required for `progress_update`. Optional for `need_decision` (omitting it sends an empty question, so always pass a clear question) and optional note for `interview_request`. |
 | `interview` | object | Required for `interview_request`: `{ title?, description?, questions: [...] }`. |
 
@@ -279,11 +279,11 @@ The following table summarizes how each `reason` behaves:
 | --- | --- | --- |
 | `need_decision` | Waits inside the requesting subagent (up to 10 minutes) for the supervisor's correlated reply, then continues in that same subagent. | The subagent is blocked, uncertain, needs approval, or faces a product, API, or scope decision. |
 | `interview_request` | Waits inside the requesting subagent (up to 10 minutes) for structured answers from the supervisor, then continues in that same subagent. | The subagent needs multiple machine-readable answers in one exchange. |
-| `progress_update` | Fire-and-forget update to the supervisor. Returns immediately without waiting or disrupting siblings. Under multi-node routing, queues automatically (`queued: true`) if the supervisor has no live session and delivers when the supervisor reconnects. | Meaningful progress or unexpected discoveries change the plan. |
+| `progress_update` | Sends an update to the supervisor without waiting for a reply or disrupting siblings. The call returns once the supervisor's session saves the update, which can take up to 2 minutes while that session is busy. If the session doesn't confirm in that time, the result says delivery is uncertain: the update may still arrive, so don't send it again. Under multi-node routing, queues automatically (`queued: true`) if the supervisor has no live session and delivers when the supervisor reconnects. | Meaningful progress or unexpected discoveries change the plan. |
 
 Don't use `contact_supervisor` for routine completion handoffs; return the final subagent result normally. A parent's `subagent({ action: "wait", id })` call yields so the supervisor can reply without cancelling active or queued siblings. If the broker refused a subagent's supervisor authorization when it registered, `contact_supervisor` retries that authorization once on the next call.
 
-The following examples show a blocking decision request and a non-blocking progress update:
+The following examples show a blocking decision request and a progress update, which waits only until the supervisor's session saves it:
 
 ```typescript
 // Blocked subagent asks for guidance
@@ -294,7 +294,7 @@ contact_supervisor({
     "Should I treat 403 as a re-auth trigger or a hard failure?",
 });
 
-// Fire-and-forget progress update
+// Progress update: no reply expected
 contact_supervisor({
   reason: "progress_update",
   message:
