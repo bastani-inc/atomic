@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
@@ -259,9 +268,13 @@ describe("atomic blockdiff CLI", () => {
 			const own = folder("own", 0o755);
 
 			assert.equal(await run(["apply", "snap.bdiff", join("shared", "out.img"), "--base", "base.img"]), 1);
-			assert.ok(err.startsWith("Error (UNSAFE_OUTPUT_FOLDER): "), err);
-			assert.ok(err.includes(`'${shared}' can be changed by other accounts (mode 0777) and isn't sticky`), err);
-			assert.ok(err.includes(`chmod o-w ${shared}`), err);
+			const real = realpathSync(shared);
+			assert.ok(err.startsWith("Error (UNSAFE_OUTPUT_FOLDER): Atomic won't write '"), err);
+			assert.ok(
+				err.includes(`the folder '${real}' can be changed by other accounts (mode 0777) and isn't sticky`),
+				err,
+			);
+			assert.ok(err.includes(`Fix it with: chmod o-w ${real} (or chmod +t ${real} to keep it shared)`), err);
 			assert.deepEqual(readdirSync(shared), []);
 
 			for (const ok of [sticky, own]) {

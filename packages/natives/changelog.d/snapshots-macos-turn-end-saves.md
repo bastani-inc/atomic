@@ -6,4 +6,4 @@
 
 ### Changed
 
-- On Linux and macOS, `blockdiffCreate` and `blockdiffApply` refuse an output folder that other accounts can write unless it is sticky (as `/tmp` is), with the error code `UNSAFE_OUTPUT_FOLDER`, before writing anything there ([#7271](https://github.com/bastani-inc/atomic/pull/7271)).
+- On Linux and macOS, `blockdiffCreate` and `blockdiffApply` write only where the output's folder and every folder above it on its real path are owned by the caller or root and no other account can change them: not writable by other accounts or other group members unless sticky (a group-writable folder of the caller's own private group is fine), and with no access control entry letting another account change it. Otherwise they fail with the error code `UNSAFE_OUTPUT_FOLDER`, naming the folder and the fix, before writing anything ([#7271](https://github.com/bastani-inc/atomic/pull/7271)).

@@ -7,6 +7,7 @@ mod atomic_file;
 pub mod diff;
 pub mod error;
 pub mod format;
+mod output_folder;
 pub mod platform;
 pub mod segment_hash;
 pub mod view;

@@ -808,26 +808,36 @@ async function isUserPrivateGroup(gid: number, uid: number): Promise<boolean> {
 	let answer = false;
 	try {
 		const [passwd, group] = await Promise.all([readFile("/etc/passwd", "utf8"), readFile("/etc/group", "utf8")]);
-		const accounts = passwd
-			.split("\n")
-			.map((line) => line.split(":"))
-			.filter((fields) => fields.length >= 4);
-		const own = accounts.find((fields) => Number(fields[2]) === uid);
-		const groupFields = group
-			.split("\n")
-			.map((line) => line.split(":"))
-			.find((fields) => fields.length >= 4 && Number(fields[2]) === gid);
-		answer =
-			own !== undefined &&
-			Number(own[3]) === gid &&
-			groupFields !== undefined &&
-			groupFields[3]!.trim() === "" &&
-			!accounts.some((fields) => Number(fields[2]) !== uid && Number(fields[3]) === gid);
+		answer = isUserPrivateGroupIn(passwd, group, uid, gid);
 	} catch {
 		answer = false;
 	}
 	privateGroupAnswers.set(key, answer);
 	return answer;
+}
+
+/** A user or group ID field: decimal digits only, or `undefined`. */
+function decimalId(field: string | undefined): number | undefined {
+	return field !== undefined && /^\d+$/u.test(field) ? Number(field) : undefined;
+}
+
+/**
+ * `isUserPrivateGroup`'s rule on the text of /etc/passwd and /etc/group. blockdiff's output-folder check
+ * (crates/blockdiff/src/output_folder.rs) applies the same rule; test/fixtures/user-private-group-vectors.txt holds the
+ * cases both are tested on.
+ */
+export function isUserPrivateGroupIn(passwd: string, group: string, uid: number, gid: number): boolean {
+	const lines = (text: string) => text.split(/\r?\n/u).map((line) => line.split(":"));
+	const accounts = lines(passwd).filter((fields) => fields.length >= 4);
+	const own = accounts.find((fields) => decimalId(fields[2]) === uid);
+	const listed = lines(group).find((fields) => fields.length >= 4 && decimalId(fields[2]) === gid);
+	return (
+		own !== undefined &&
+		decimalId(own[3]) === gid &&
+		listed !== undefined &&
+		listed[3]!.trim() === "" &&
+		!accounts.some((fields) => decimalId(fields[2]) !== uid && decimalId(fields[3]) === gid)
+	);
 }
 
 /** Makes a folder this call created private, in the steps `windowsFix` gives (see there why they are separate runs). */

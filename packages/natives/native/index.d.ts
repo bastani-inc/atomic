@@ -323,8 +323,9 @@ export interface BlockdiffApplyOptions {
   bdiffInput: string
   /**
    * Output path to materialize (written via a temp file in the same folder, which on macOS APFS starts as a clone
-   * of the base, and an atomic rename). On Linux and macOS, a folder other accounts can write must be sticky (as
-   * `/tmp` is); otherwise the call fails with `UNSAFE_OUTPUT_FOLDER`.
+   * of the base, and an atomic rename). On Linux and macOS, its folder and every folder above it must be owned by
+   * you or root and changeable by no other account unless sticky (as `/tmp` is); otherwise the call fails with
+   * `UNSAFE_OUTPUT_FOLDER`.
    */
   targetFile: string
   /** Optional path to the base file. */
@@ -385,8 +386,9 @@ export declare function blockdiffCreate(options: BlockdiffCreateOptions): Promis
 /** Input options for [`blockdiff_create`]. */
 export interface BlockdiffCreateOptions {
   /**
-   * Output path for the `.bdiff` file (written via temp file and atomic rename). On Linux and macOS, a folder
-   * other accounts can write must be sticky (as `/tmp` is); otherwise the call fails with `UNSAFE_OUTPUT_FOLDER`.
+   * Output path for the `.bdiff` file (written via temp file and atomic rename). On Linux and macOS, its folder
+   * and every folder above it must be owned by you or root and changeable by no other account unless sticky (as
+   * `/tmp` is); otherwise the call fails with `UNSAFE_OUTPUT_FOLDER`.
    */
   bdiffOutput: string
   /** Path to the target file to snapshot or compactify. Omit when passing `targetFd`. */

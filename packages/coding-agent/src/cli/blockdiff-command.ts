@@ -63,8 +63,9 @@ Commands:
   apply   Rebuild <target_file> from <bdiff_input> and an optional --base <base_file>.
           Validates the .bdiff header and base file size (and optional SHA-256) before writing,
           builds into a temporary file, syncs it, and renames it atomically into place.
-          On Linux and macOS, create and apply refuse an output folder other accounts can write
-          unless it is sticky (as /tmp is), and write nothing there.
+          On Linux and macOS, create and apply write only where the output's folder and every
+          folder above it are owned by you or root and no other account can change them (a sticky
+          folder such as /tmp is fine); otherwise they name the folder and the fix, and write nothing.
           Refuses a missing --base when header base_size > 0 unless --no-base is passed.
           WARNING: --no-base is a user assertion valid ONLY for self-contained compact diffs created
           without --base (such as upstream blockdiff's no-base output); passing it on a delta diff

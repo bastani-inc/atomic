@@ -878,7 +878,7 @@ mod tests {
 		};
 
 		let kept = TempOutput::clone_next_to(&base_file, &dir.0.join("kept.img"), "apply").unwrap();
-		assert_eq!(kept.path().parent().unwrap(), dir.0);
+		assert_eq!(kept.path().parent().unwrap(), fs::canonicalize(&dir.0).unwrap());
 		let name = kept.path().file_name().unwrap().to_string_lossy().into_owned();
 		assert!(name.starts_with(".blockdiff-apply-"), "{name}");
 		let st = fs::symlink_metadata(kept.path()).unwrap();
