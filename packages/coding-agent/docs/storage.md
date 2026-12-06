@@ -401,19 +401,19 @@ After a crash, **never** delete a SQLite `-wal` file by hand—doing so can lose
 
 ## Shared-history forks
 
-When you fork a session on a SQLite or PostgreSQL store, the fork shares the parent's stored entries instead of copying them. The fork stores only the entries it adds or changes. Every entry it carries unchanged stays in the parent's rows.
+When you fork a session within one SQLite or PostgreSQL store that has shared history turned on (see [Older Atomic versions](#older-atomic-versions)), the fork shares the parent's stored entries instead of copying them. For each entry it carries unchanged and in the parent's order, the fork points to the parent's row. It stores the entries it adds or changes itself. A fork into another store writes a self-contained copy.
 
 What a fork carries, and so what it stores, depends on how you fork:
 
 | How you fork | What the fork carries | What the fork stores of the parent's history |
 | --- | --- | --- |
 | `atomic --fork` | The whole session, with every branch | Nothing |
-| `/fork` or `/clone` | The branch up to the fork point, with labels written again | Only the entries it changes, such as an entry that followed a label |
-| A subagent with `context: "fork"` | The parent's context at the fork point: the entries from the latest compaction on, plus the settings and extension state that context needs | Every entry it adjusts for the child (see the next paragraph) |
+| `/fork` or `/clone` | The branch up to the fork point, with labels written again | Only the entries it changes, such as the entry that followed a label |
+| A subagent with `context: "fork"` | The parent's context at the fork point: mostly the entries from the latest compaction on, plus the settings, extension state, and saved tool outputs that context needs | Every entry it adjusts for the child (see the next paragraph) |
 
-A forked subagent leaves out records that belong to the parent alone, such as Intercom and subagent bookkeeping. It also turns messages that were delivered to the parent into plain context, and links the remaining entries into one chain. Each entry after a left-out record is therefore stored again. In a parent that mixes its conversation with many such records, such as a session that coordinates many subagents, the fork stores most of the parent's context window again. The cost of the fork grows with the size of that context window, not with the whole history, so compacting the parent makes its forks cheaper.
+A forked subagent leaves out records that belong to the parent alone, such as Intercom and subagent bookkeeping, and turns messages that were delivered to the parent into plain context. Leaving out a record changes the parent link of the entry that follows it, so the fork stores that entry again, along with each message it turns into plain context. How many entries a fork stores this way depends on how often the parent's context mixes its conversation with such records. Most of the fork's work is reading and adjusting that context, so its cost grows with the context window rather than with the whole history, and compacting the parent makes its forks cheaper. A fork can still look further back, for example for a saved tool output that its context names.
 
-In one test with 100 other subagents running, the parent's context window held 4,200 to 5,800 entries. Each fork stored 790 to 1,250 of them again, and the forked subagent sent its first model request about 0.9 seconds later than a fresh subagent (2.4 seconds instead of 1.5 seconds, median of 24 launches each). With no other subagents running, the difference was about 40 milliseconds.
+In one test with 100 other subagents running, the parent's context window held 4,200 to 5,800 entries, and each fork stored 790 to 1,250 entries again. The forked subagent sent its first model request about 0.9 seconds later than a fresh subagent (2.4 seconds instead of 1.5 seconds, median of 24 launches each). With no other subagents running, the difference was about 40 milliseconds.
 
 Every kind of fork also has these properties:
 
