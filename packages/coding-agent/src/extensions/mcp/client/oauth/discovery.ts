@@ -6,7 +6,7 @@
 
 import type { McpFetch } from "../auth-provider.js";
 import { LATEST_PROTOCOL_VERSION } from "../protocol/types.js";
-import { OAuthIssuerMismatchError } from "./errors.js";
+import { OAuthInsecureEndpointError, OAuthIssuerMismatchError } from "./errors.js";
 import { redactUrlForDisplay, scrubFetchError } from "./redact.js";
 import {
 	type AuthorizationServerMetadata,
@@ -16,6 +16,30 @@ import {
 	parseAuthorizationServerMetadata,
 	parseProtectedResourceMetadata,
 } from "./types.js";
+
+export function isLoopbackHost(hostname: string): boolean {
+	return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "::1";
+}
+
+/** Authorization server URLs must use https, except on this machine. */
+export function secureEndpoint(value: string | URL): URL {
+	const url = new URL(value);
+	if (url.protocol !== "https:" && !isLoopbackHost(url.hostname)) throw new OAuthInsecureEndpointError(url.href);
+	return url;
+}
+
+/** Every endpoint of authorization server metadata must use https, except on this machine. */
+export function requireSecureEndpoints(metadata: AuthorizationServerMetadata | undefined): void {
+	if (!metadata) return;
+	for (const endpoint of [
+		metadata.issuer,
+		metadata.authorization_endpoint,
+		metadata.token_endpoint,
+		metadata.registration_endpoint,
+	]) {
+		if (endpoint !== undefined) secureEndpoint(endpoint);
+	}
+}
 
 function discard(response: Response | undefined): void {
 	void response?.body?.cancel().catch(() => {});
@@ -135,6 +159,7 @@ export async function discoverAuthorizationServerMetadata(
 	options: { fetch?: McpFetch; protocolVersion?: string; skipIssuerValidation?: boolean; signal?: AbortSignal } = {},
 ): Promise<AuthorizationServerMetadata | undefined> {
 	const fetch = options.fetch ?? globalThis.fetch;
+	secureEndpoint(authorizationServerUrl);
 	for (const { url } of buildAuthorizationServerDiscoveryUrls(authorizationServerUrl)) {
 		const response = await fetchMetadata(
 			url,
@@ -156,6 +181,7 @@ export async function discoverAuthorizationServerMetadata(
 			const trim = (value: string) => (value.endsWith("/") ? value.slice(0, -1) : value);
 			if (trim(metadata.issuer) !== trim(expected)) throw new OAuthIssuerMismatchError(expected, metadata.issuer);
 		}
+		requireSecureEndpoints(metadata);
 		return metadata;
 	}
 	return undefined;
@@ -197,6 +223,7 @@ export async function discoverOAuthServerInfo(
 			);
 		}
 		const metadata = parseAuthorizationServerMetadata(await parseJsonBody(response, "authorization server metadata"));
+		requireSecureEndpoints(metadata);
 		return { authorizationServerUrl: metadata.issuer, authorizationServerMetadata: metadata, resourceMetadata };
 	}
 	const fallbackOrigin = new URL("/", serverUrl);

@@ -309,6 +309,11 @@ describe("native MCP lifecycle safety", () => {
 			serverUrl: server.url,
 			clientInformation: { client_id: "synthetic-client" },
 			tokens: { access_token: "old", refresh_token: "synthetic-refresh", token_type: "Bearer" },
+			issuedBy: {
+				issuer: new URL(server.url).origin,
+				tokenEndpoint: `${new URL(server.url).origin}/token`,
+				resource: server.url,
+			},
 		});
 		const requested = deferred();
 		const release = deferred();

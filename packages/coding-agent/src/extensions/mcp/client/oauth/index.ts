@@ -15,9 +15,11 @@ export {
 } from "./discovery.js";
 export {
 	McpOAuthAuthorizationRequiredError,
+	OAuthAuthorizationServerChangedError,
 	OAuthError,
 	OAuthInsecureEndpointError,
 	OAuthIssuerMismatchError,
+	OAuthRedirectRefusedError,
 	OAuthRegistrationError,
 	OAuthTemporarilyUnavailableError,
 } from "./errors.js";
@@ -50,6 +52,7 @@ export type {
 	OAuthClientInformationFull,
 	OAuthClientInformationMixed,
 	OAuthClientMetadata,
+	OAuthCredentialBinding,
 	OAuthDiscoveryState,
 	OAuthProtectedResourceMetadata,
 	OAuthServerInfo,

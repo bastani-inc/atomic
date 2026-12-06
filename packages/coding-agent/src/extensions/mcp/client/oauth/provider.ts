@@ -3,6 +3,7 @@ import type {
 	AuthorizationServerMetadata,
 	OAuthClientInformationMixed,
 	OAuthClientMetadata,
+	OAuthCredentialBinding,
 	OAuthDiscoveryState,
 	OAuthTokens,
 } from "./types.js";
@@ -16,6 +17,10 @@ export interface McpOAuthState {
 	codeVerifier?: string;
 	oauthState?: string;
 	discovery?: OAuthDiscoveryState;
+	/** Where `clientInformation` and `tokens` were issued; they are sent to no other token endpoint. */
+	issuedBy?: OAuthCredentialBinding;
+	/** Why the credentials were removed: the MCP server named another authorization server. Kept until a sign-in. */
+	authorizationServerChange?: { previous: OAuthCredentialBinding; current: OAuthCredentialBinding };
 }
 
 export interface McpOAuthStateStore {
@@ -93,19 +98,26 @@ export class McpOAuthProvider implements OAuthClientProvider {
 		return this.configuredClient ?? (await this.load()).clientInformation;
 	}
 
-	async saveClientInformation(information: OAuthClientInformationMixed): Promise<void> {
+	async saveClientInformation(
+		information: OAuthClientInformationMixed,
+		binding?: OAuthCredentialBinding,
+	): Promise<void> {
 		if (this.configuredClient) return;
-		await this.update((value) => ({ ...value, clientInformation: information }));
+		await this.update((value) => ({
+			...value,
+			clientInformation: information,
+			...(binding ? { issuedBy: binding } : {}),
+		}));
 	}
 
 	async tokens(): Promise<OAuthTokens | undefined> {
 		return (await this.load()).tokens;
 	}
 
-	async saveTokens(tokens: OAuthTokens): Promise<void> {
+	async saveTokens(tokens: OAuthTokens, binding?: OAuthCredentialBinding): Promise<void> {
 		const expiresAt = tokens.expires_in === undefined ? undefined : Date.now() + tokens.expires_in * 1000;
 		await this.update((value) => {
-			const next: McpOAuthState = { ...value, tokens };
+			const next: McpOAuthState = { ...value, tokens, ...(binding ? { issuedBy: binding } : {}) };
 			if (expiresAt === undefined) delete next.tokensExpireAt;
 			else next.tokensExpireAt = expiresAt;
 			return next;
@@ -137,8 +149,13 @@ export class McpOAuthProvider implements OAuthClientProvider {
 			if (kind === "all" || kind === "verifier") delete next.codeVerifier;
 			if (kind === "all" || kind === "discovery") delete next.discovery;
 			if (kind === "all") delete next.oauthState;
+			if (!next.clientInformation && !next.tokens) delete next.issuedBy;
 			return next;
 		});
+	}
+
+	async credentialBinding(): Promise<OAuthCredentialBinding | undefined> {
+		return (await this.load()).issuedBy;
 	}
 
 	async saveDiscoveryState(discovery: OAuthDiscoveryState): Promise<void> {

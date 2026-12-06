@@ -839,6 +839,8 @@ async function login(
 			error(`MCP server "${name}" failed to connect: ${errorMessage(connection.error ?? "unknown error")}`);
 			return 1;
 		}
+		// Why the saved sign-in stopped working, such as a new authorization server.
+		if (connection.error) error(connection.error);
 	}
 
 	const openUrl = options.openUrl ?? openBrowser;

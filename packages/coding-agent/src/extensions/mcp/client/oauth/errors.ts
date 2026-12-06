@@ -1,4 +1,5 @@
 import { redactOAuthErrorText, redactUrlForDisplay } from "./redact.js";
+import type { OAuthCredentialBinding } from "./types.js";
 
 export class OAuthError extends Error {
 	readonly code: string;
@@ -52,9 +53,29 @@ export class OAuthInsecureEndpointError extends Error {
 
 	constructor(endpoint: string) {
 		const safeEndpoint = redactUrlForDisplay(endpoint);
-		super(`Refusing to send OAuth credentials to non-HTTPS endpoint ${safeEndpoint}`);
+		super(
+			`Refusing to use OAuth endpoint ${safeEndpoint}: authorization servers must use HTTPS unless they run on this machine (localhost, 127.0.0.1, or [::1])`,
+		);
 		this.name = "OAuthInsecureEndpointError";
 		this.endpoint = safeEndpoint;
+	}
+}
+
+/** A token endpoint answered with a redirect. Requests that carry credentials never follow one. */
+export class OAuthRedirectRefusedError extends Error {
+	readonly endpoint: string;
+	/** Where the redirect pointed, without query or credentials; `undefined` without a `Location` header. */
+	readonly location: string | undefined;
+
+	constructor(endpoint: string, location: string | undefined) {
+		const safeEndpoint = redactUrlForDisplay(endpoint);
+		const safeLocation = location === undefined ? undefined : redactUrlForDisplay(location);
+		super(
+			`Refusing to follow a redirect from OAuth token endpoint ${safeEndpoint}${safeLocation ? ` to ${safeLocation}` : ""}: OAuth credentials are sent only to the token endpoint the authorization server names`,
+		);
+		this.name = "OAuthRedirectRefusedError";
+		this.endpoint = safeEndpoint;
+		this.location = safeLocation;
 	}
 }
 
@@ -72,8 +93,36 @@ export class OAuthRegistrationError extends Error {
 }
 
 export class McpOAuthAuthorizationRequiredError extends Error {
-	constructor() {
-		super("MCP OAuth authorization requires user interaction");
+	constructor(message = "MCP OAuth authorization requires user interaction") {
+		super(message);
 		this.name = "McpOAuthAuthorizationRequiredError";
+	}
+}
+
+/**
+ * The MCP server now names another authorization server, token endpoint, or protected resource than the
+ * one that issued the stored credentials. They were discarded without being sent; the user signs in again.
+ */
+export class OAuthAuthorizationServerChangedError extends McpOAuthAuthorizationRequiredError {
+	/** Where the discarded credentials came from. */
+	readonly previous: OAuthCredentialBinding;
+	/** What the MCP server names now. */
+	readonly current: OAuthCredentialBinding;
+
+	constructor(previous: OAuthCredentialBinding, current: OAuthCredentialBinding) {
+		const trim = (url: string) => (url.endsWith("/") ? url.slice(0, -1) : url);
+		const show = (url: string | undefined) => (url === undefined ? "none" : trim(redactUrlForDisplay(url)));
+		const [what, from, to] =
+			trim(previous.issuer) !== trim(current.issuer)
+				? ["authorization server", previous.issuer, current.issuer]
+				: previous.tokenEndpoint !== current.tokenEndpoint
+					? ["token endpoint", previous.tokenEndpoint, current.tokenEndpoint]
+					: ["protected resource", previous.resource, current.resource];
+		super(
+			`The MCP server's OAuth ${what} changed from ${show(from)} to ${show(to)}, so the saved sign-in was removed without being sent to it`,
+		);
+		this.name = "OAuthAuthorizationServerChangedError";
+		this.previous = previous;
+		this.current = current;
 	}
 }

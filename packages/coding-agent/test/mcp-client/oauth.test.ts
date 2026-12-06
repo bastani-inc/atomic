@@ -11,10 +11,12 @@ import {
 	McpOAuthAuthorizationRequiredError,
 	McpOAuthProvider,
 	MemoryOAuthStateStore,
+	OAuthAuthorizationServerChangedError,
 	type OAuthCallbackPage,
 	OAuthCallbackServer,
 	type OAuthClientInformationMixed,
 	type OAuthClientProvider,
+	type OAuthCredentialBinding,
 	type OAuthDiscoveryState,
 	OAuthError,
 	OAuthInsecureEndpointError,
@@ -31,6 +33,8 @@ class TestOAuthProvider implements OAuthClientProvider {
 	readonly clientMetadata;
 	client: OAuthClientInformationMixed | undefined;
 	tokenSet: OAuthTokens | undefined;
+	/** Where `client` and `tokenSet` come from. */
+	binding: OAuthCredentialBinding | undefined;
 	verifier: string | undefined;
 	discovery: OAuthDiscoveryState | undefined;
 	authorizationUrl: URL | undefined;
@@ -54,16 +58,22 @@ class TestOAuthProvider implements OAuthClientProvider {
 		return this.client;
 	}
 
-	saveClientInformation(information: OAuthClientInformationMixed): void {
+	saveClientInformation(information: OAuthClientInformationMixed, binding?: OAuthCredentialBinding): void {
 		this.client = information;
+		this.binding = binding ?? this.binding;
 	}
 
 	tokens(): OAuthTokens | undefined {
 		return this.tokenSet;
 	}
 
-	saveTokens(tokens: OAuthTokens): void {
+	saveTokens(tokens: OAuthTokens, binding?: OAuthCredentialBinding): void {
 		this.tokenSet = tokens;
+		this.binding = binding ?? this.binding;
+	}
+
+	credentialBinding(): OAuthCredentialBinding | undefined {
+		return this.binding;
 	}
 
 	redirectToAuthorization(url: URL): void {
@@ -84,6 +94,7 @@ class TestOAuthProvider implements OAuthClientProvider {
 		if (kind === "all" || kind === "tokens") this.tokenSet = undefined;
 		if (kind === "all" || kind === "verifier") this.verifier = undefined;
 		if (kind === "all" || kind === "discovery") this.discovery = undefined;
+		if (!this.client && !this.tokenSet) this.binding = undefined;
 	}
 
 	saveDiscoveryState(state: OAuthDiscoveryState): void {
@@ -290,7 +301,7 @@ describe("MCP OAuth", () => {
 		},
 	);
 
-	it("refreshes discovery when a later 401 advertises a different metadata URL", async () => {
+	it("discovers again when a later 401 advertises other metadata, and drops a client of another issuer (#7135)", async () => {
 		const requests: string[] = [];
 		let advertised = "a";
 		const origin = await listen(async (request, response, serverOrigin) => {
@@ -325,23 +336,37 @@ describe("MCP OAuth", () => {
 			}
 		});
 		const provider = new TestOAuthProvider("http://127.0.0.1/callback");
-		provider.client = { client_id: "client" };
+		provider.client = { client_id: "client-of-a" };
+		provider.binding = { issuer: `${origin}/a`, tokenEndpoint: `${origin}/a/token`, resource: `${origin}/mcp` };
 		const auth = adaptOAuthProvider(provider);
 		assert.ok(auth.onUnauthorized);
-		for (const name of ["a", "b"]) {
+		const unauthorized = async (name: string) => {
 			advertised = name;
-			await assert.rejects(
-				auth.onUnauthorized({
-					serverUrl: new URL(`${origin}/mcp`),
-					response: await fetch(`${origin}/mcp`),
-					fetch,
-				}),
-				McpOAuthAuthorizationRequiredError,
-			);
-			assert.equal(provider.authorizationUrl?.pathname, `/${name}/authorize`);
-			assert.equal(provider.discovery?.authorizationServerUrl, `${origin}/${name}`);
-			assert.equal(provider.discovery?.resourceMetadataUrl, `${origin}/metadata/${name}`);
-		}
+			return auth.onUnauthorized?.({
+				serverUrl: new URL(`${origin}/mcp`),
+				response: await fetch(`${origin}/mcp`),
+				fetch,
+			});
+		};
+
+		await assert.rejects(unauthorized("a"), McpOAuthAuthorizationRequiredError);
+		assert.equal(provider.authorizationUrl?.pathname, "/a/authorize");
+		assert.equal(provider.authorizationUrl?.searchParams.get("client_id"), "client-of-a");
+		assert.equal(provider.discovery?.resourceMetadataUrl, `${origin}/metadata/a`);
+
+		provider.authorizationUrl = undefined;
+		const error = await unauthorized("b").then(
+			() => assert.fail("the flow should reject"),
+			(error: unknown) => error,
+		);
+		assert.ok(error instanceof OAuthAuthorizationServerChangedError);
+		assert.equal(error.previous.issuer, `${origin}/a`);
+		assert.equal(error.current.issuer, `${origin}/b`);
+		assert.match(error.message, new RegExp(`from ${origin}/a to ${origin}/b`));
+		// The client registered with a is neither sent to b nor kept.
+		assert.equal(provider.authorizationUrl, undefined);
+		assert.equal(provider.client, undefined);
+		assert.equal(provider.discovery, undefined);
 		assert.deepEqual(
 			requests.filter((path) => path !== "/mcp"),
 			[
@@ -404,7 +429,10 @@ describe("MCP OAuth", () => {
 			store,
 			onRedirect: () => {},
 		});
-		await provider.saveTokens({ access_token: "a1", refresh_token: "r1", token_type: "Bearer" });
+		await provider.saveTokens(
+			{ access_token: "a1", refresh_token: "r1", token_type: "Bearer" },
+			{ issuer: origin, tokenEndpoint: `${origin}/token` },
+		);
 		const auth = adaptOAuthProvider(provider);
 		const unauthorized = () => ({
 			response: new Response(null, { status: 401, headers: { "www-authenticate": "Bearer" } }),
@@ -443,6 +471,7 @@ describe("MCP OAuth", () => {
 			response.statusCode = url.pathname === "/token" ? 500 : 404;
 			response.end();
 		});
+		provider.binding = { issuer: origin, tokenEndpoint: `${origin}/token` };
 		const auth = adaptOAuthProvider(provider);
 		assert.ok(auth.onUnauthorized);
 		await assert.rejects(
@@ -527,6 +556,40 @@ describe("MCP OAuth", () => {
 			response.end();
 		});
 		await assert.rejects(discoverAuthorizationServerMetadata(origin), OAuthIssuerMismatchError);
+	});
+
+	it("refuses authorization servers that use plain HTTP away from this machine (#7135)", async () => {
+		const fetched: string[] = [];
+		const recordingFetch = async (input: string | URL) => {
+			fetched.push(String(input));
+			return new Response(null, { status: 404 });
+		};
+		await assert.rejects(
+			discoverAuthorizationServerMetadata("http://as.example", { fetch: recordingFetch }),
+			OAuthInsecureEndpointError,
+		);
+		assert.deepEqual(fetched, [], "its metadata is not even fetched");
+
+		let insecure = "";
+		const origin = await listen(async (_request, response, serverOrigin) => {
+			const metadata: Record<string, string | string[]> = {
+				issuer: serverOrigin,
+				authorization_endpoint: `${serverOrigin}/authorize`,
+				token_endpoint: `${serverOrigin}/token`,
+				registration_endpoint: `${serverOrigin}/register`,
+				response_types_supported: ["code"],
+			};
+			metadata[insecure] = "http://as.example/endpoint";
+			response.setHeader("content-type", "application/json");
+			response.end(JSON.stringify(metadata));
+		});
+		for (const field of ["authorization_endpoint", "token_endpoint", "registration_endpoint"]) {
+			insecure = field;
+			await assert.rejects(discoverAuthorizationServerMetadata(origin), OAuthInsecureEndpointError, field);
+		}
+		// Loopback stays allowed, for servers on this machine.
+		insecure = "unused";
+		assert.equal((await discoverAuthorizationServerMetadata(origin))?.issuer, origin);
 	});
 
 	it("rejects non-HTTP authorization endpoints, which the platform URL handler would launch", async () => {
