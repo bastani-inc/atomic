@@ -5,7 +5,9 @@ import { existsSync, mkdirSync, readdirSync, rmSync, statSync, truncateSync, wri
 import * as fsPromises from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import v8 from "node:v8";
 import { afterEach, describe, it, test, vi } from "vitest";
+import { collectGarbage } from "../../../test/helpers/collect-garbage.js";
 import { useTemporaryAgentDir } from "../../../test/helpers/temporary-agent-dir.js";
 import type { CustomEntry } from "../src/core/session-manager-types.js";
 import { resolveSessionStore } from "../src/core/session-storage.js";
@@ -59,6 +61,8 @@ const rename = vi.mocked(fsPromises.rename);
 const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
 
 const OVERSIZED_ENTRY_BYTES = 8 * 1024 * 1024;
+/** Sessions released one after another on one store: each used to leave its waits on the store until it closed. */
+const RELEASED_SESSIONS = 300;
 const RAW_ENTRY_CHUNK_BYTES = 1024 * 1024;
 
 /** Lets `turns` turns of the event loop pass, enough for file operations already started to finish. */
@@ -571,6 +575,29 @@ describe("a released session's history leaves process memory (#4502)", () => {
 		await store.close();
 		reading();
 		await assert.rejects(loading, (error: Error) => error instanceof StoreClosedError);
+	});
+
+	test("releasing session after session leaves nothing waiting on the store for each release (#7111)", async () => {
+		const store = newStore();
+		await created(store, "first", entries("first", 1));
+		await store.releaseSession("first");
+		const livePromises = async () => {
+			// The file mocks keep every result they returned, promises included.
+			for (const mock of [open, readFile, rm, mkdir, rename]) mock.mockClear();
+			await collectGarbage();
+			return v8.queryObjects(Promise, { format: "count" });
+		};
+		const before = await livePromises();
+		for (let index = 0; index < RELEASED_SESSIONS; index++) {
+			await created(store, `s${index}`, entries(`s${index}`, 1));
+			await store.releaseSession(`s${index}`);
+		}
+		const after = await livePromises();
+		assert.ok(
+			after - before < RELEASED_SESSIONS / 10,
+			`${after - before} more promises stay alive after ${RELEASED_SESSIONS} sessions were released`,
+		);
+		assert.deepEqual((await store.load("s0")).entries, entries("s0", 1));
 	});
 
 	test("releasing a session held in one buffer writes that buffer without copying it", async () => {
