@@ -1,8 +1,8 @@
 /**
  * Preloaded into every Atomic process of a view-latency run (`NODE_OPTIONS=--import <this file>`).
  *
- * Records the event-loop delay of each measurement window and, when `VIEWLAT_PROFILE_DIR` is set, a CPU profile of
- * it. The driver names the current window in `VIEWLAT_WINDOW_FILE`; when the name changes, the finished window's
+ * Records the event-loop delay of each measurement window, the share of it the main thread was busy (`busy`) and the
+ * process's CPU time (`cpuMs`), and, when `VIEWLAT_PROFILE_DIR` is set, a CPU profile of it. The driver names the current window in `VIEWLAT_WINDOW_FILE`; when the name changes, the finished window's
  * percentiles are appended to `VIEWLAT_LOOP_FILE` and its profile is written.
  */
 import { appendFileSync, writeFileSync } from "node:fs";
@@ -27,6 +27,8 @@ if (isMainThread && windowFile && loopFile) {
 	histogram.enable();
 	let label = "";
 	let started = performance.now();
+	let utilization = performance.eventLoopUtilization();
+	let cpu = process.cpuUsage();
 	let profiler;
 	if (profileDir) {
 		const inspector = await import("node:inspector");
@@ -44,6 +46,7 @@ if (isMainThread && windowFile && loopFile) {
 		label = next;
 		const ms = (value) => Math.round((value / 1e6) * 100) / 100;
 		if (finished) {
+			const used = process.cpuUsage(cpu);
 			appendFileSync(
 				loopFile,
 				`${JSON.stringify({
@@ -55,11 +58,15 @@ if (isMainThread && windowFile && loopFile) {
 					p99: ms(histogram.percentile(99)),
 					max: ms(histogram.max),
 					mean: ms(histogram.mean),
+					busy: Math.round(performance.eventLoopUtilization(utilization).utilization * 1000) / 1000,
+					cpuMs: Math.round((used.user + used.system) / 1000),
 				})}\n`,
 			);
 		}
 		histogram.reset();
 		started = performance.now();
+		utilization = performance.eventLoopUtilization();
+		cpu = process.cpuUsage();
 		if (!profiler) return;
 		if (finished) {
 			const { profile } = await post("Profiler.stop");

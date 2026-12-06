@@ -74,6 +74,10 @@ interface LoopWindow {
 	readonly p99: number;
 	readonly max: number;
 	readonly mean: number;
+	/** The share of the window the process's main thread was busy, 0 to 1. */
+	readonly busy: number;
+	/** CPU time the whole process used in the window, in milliseconds. */
+	readonly cpuMs: number;
 }
 
 interface ViewResult {
@@ -467,7 +471,16 @@ class Bench {
 			.filter(Boolean)
 			.map((line) => JSON.parse(line) as LoopWindow & { window: string })
 			.filter((entry) => entry.window === window)
-			.map(({ role, window: name, p50, p99, max, mean }) => ({ role, window: name, p50, p99, max, mean }));
+			.map(({ role, window: name, p50, p99, max, mean, busy, cpuMs }) => ({
+				role,
+				window: name,
+				p50,
+				p99,
+				max,
+				mean,
+				busy,
+				cpuMs,
+			}));
 	}
 
 	streamOnScreen(): string | undefined {
