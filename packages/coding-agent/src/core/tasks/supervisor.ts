@@ -898,11 +898,6 @@ function reportReceipt(value: native.ReportReceipt): C.ReportReceipt {
 	return { reportId: value.reportId, cursor: cursor(value.cursor), disposition: value.disposition };
 }
 /**
- * Projection only: native ordering remains the sole lifecycle authority. Applies the events of one drain past the
- * projection's cursor to one copy of its task list, finding each task through an index, so a drain costs one pass over
- * the records however many events it carries (#7111).
- */
-/**
  * Where each task's record sits in a projection's task list. A drain that applies events to a list hands the map on to
  * the list it makes, so the next drain finds its tasks without searching or indexing every record again (#7111). Only
  * the newest list of a line of drains has a map; a list that dropped evicted records builds one when it is first used.
@@ -943,6 +938,11 @@ function recordsTouched(
 	return records;
 }
 
+/**
+ * Projection only: native ordering remains the sole lifecycle authority. Applies the events of one drain past the
+ * projection's cursor to one copy of its task list, finding each task through the list's positions, so a drain costs
+ * one pass over the records however many events it carries (#7111).
+ */
 function applyEvents(
 	current: C.OwnerSnapshot,
 	events: readonly C.NativeEvent[],
