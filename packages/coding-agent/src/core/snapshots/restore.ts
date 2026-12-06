@@ -1324,10 +1324,15 @@ async function restoreSnapshotAttempt(
 				);
 				let remountedPrev = true;
 				if (wasMounted) {
-					try {
-						await controller.mount({ imagePath: targetImagePath, mountPoint, format: localFormat });
-					} catch {
+					// Read again right before the mount: only the image put back is mounted; otherwise restore.json stays.
+					if (!(await backupStillOurs(targetImagePath))) {
 						remountedPrev = false;
+					} else {
+						try {
+							await controller.mount({ imagePath: targetImagePath, mountPoint, format: localFormat });
+						} catch {
+							remountedPrev = false;
+						}
 					}
 				}
 				if (remountedPrev) {

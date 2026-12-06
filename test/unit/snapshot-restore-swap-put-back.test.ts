@@ -9,6 +9,7 @@ import { afterEach, describe, test, vi } from "vitest";
 const race: {
 	beforeInstallLink?: (src: string, dest: string) => void;
 	beforeMoveAside?: (from: string, to: string) => void;
+	beforeChainMarkerWrite?: () => void;
 } = {};
 
 vi.mock("node:fs/promises", async (original) => {
@@ -28,6 +29,11 @@ vi.mock("node:fs/promises", async (original) => {
 			if (hook && basename(String(to)).startsWith(".atomic-restore-prev-")) {
 				race.beforeMoveAside = undefined;
 				hook(from, to);
+			}
+			const markerHook = race.beforeChainMarkerWrite;
+			if (markerHook && basename(String(to)) === "chain.json") {
+				race.beforeChainMarkerWrite = undefined;
+				markerHook();
 			}
 			return await fs.rename(from, to);
 		},
@@ -51,16 +57,18 @@ const tempDirs: string[] = [];
 afterEach(() => {
 	race.beforeInstallLink = undefined;
 	race.beforeMoveAside = undefined;
+	race.beforeChainMarkerWrite = undefined;
 	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function mountController() {
+function mountController(hooks: { failMount?: (imagePath: string) => boolean } = {}) {
 	const mounted = new Map<string, string>();
 	const controller: SnapshotMountController = {
 		async createImage({ imagePath, sizeBytes }) {
 			writeFileSync(imagePath, Buffer.alloc(sizeBytes, 0));
 		},
 		async mount({ imagePath, mountPoint }) {
+			if (hooks.failMount?.(imagePath)) throw new Error("mount failed");
 			mkdirSync(mountPoint, { recursive: true });
 			mounted.set(resolve(mountPoint), resolve(imagePath));
 		},
@@ -95,12 +103,12 @@ function replaceWithOtherFile(path: string, fill: number): Buffer {
 }
 
 /** Worktree B, restored at generation 1 and mounted, while the chain's head is at generation 2. */
-async function behindHeadWorktree() {
+async function behindHeadWorktree(hooks: { failMount?: (imagePath: string) => boolean } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "snap-put-back-"));
 	tempDirs.push(root);
 	const storeDir = join(root, "store");
 	mkdirSync(storeDir, { recursive: true });
-	const mount = mountController();
+	const mount = mountController(hooks);
 	const snapshots = {
 		on: true,
 		storage: pathToFileURL(storeDir).toString(),
@@ -194,6 +202,32 @@ describe("a restore that must put the worktree's image back only puts back and m
 
 		assert.deepEqual(readFileSync(env.imageB), otherBytes);
 		assert.deepEqual(backupsBeside(env.imageB), []);
+		assert.equal(env.mount.mounted.has(resolve(env.workB)), false);
+		assert.notEqual(await readRestoreMarker(env.stateDir), undefined);
+	});
+
+	test("after a failed mount, the previous image goes back but a file that replaces it before the mount isn't mounted", async () => {
+		let failing = false;
+		let otherBytes: Buffer = Buffer.alloc(0);
+		let imageB = "";
+		const env = await behindHeadWorktree({
+			failMount: () => {
+				if (!failing) return false;
+				failing = false;
+				// Lands after the previous image is back at its path, while the restore records it as clean again.
+				race.beforeChainMarkerWrite = () => {
+					otherBytes = replaceWithOtherFile(imageB, 0x7c);
+				};
+				return true;
+			},
+		});
+		imageB = env.imageB;
+		failing = true;
+
+		await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }).catch(() => undefined);
+
+		assert.ok(otherBytes.length > 0, "the previous image was never put back");
+		assert.deepEqual(readFileSync(env.imageB), otherBytes);
 		assert.equal(env.mount.mounted.has(resolve(env.workB)), false);
 		assert.notEqual(await readRestoreMarker(env.stateDir), undefined);
 	});
