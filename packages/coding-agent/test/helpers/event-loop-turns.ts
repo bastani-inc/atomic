@@ -55,6 +55,19 @@ function measureCpuClockStepMs(): number {
 /** The smallest change the thread CPU clock reports: a scheduler tick (15.6 ms) on Windows, far less elsewhere. */
 export const CPU_CLOCK_STEP_MS = measureCpuClockStepMs();
 
+/**
+ * The lowest per-turn limit this thread's CPU clock can check: `limitMs`, or one clock step where the step is longer.
+ *
+ * A coarse clock can charge a turn shorter than one step a whole step, and the watcher then counts the turn's wall
+ * time, including any time the thread waited off the CPU. On Windows, whose clock moves in 15.6 ms steps, a 12 ms turn
+ * charged one step may hold a few milliseconds of work and a wait for another process, so a reading up to one step can't
+ * show that the turn itself held the event loop past a shorter limit. Work longer than one step is always charged a
+ * step, so it still reads past the returned limit.
+ */
+export function measurableTurnLimitMs(limitMs: number, cpuClockStepMs = CPU_CLOCK_STEP_MS): number {
+	return Math.max(limitMs, cpuClockStepMs);
+}
+
 export interface Interval {
 	readonly start: number;
 	readonly end: number;
