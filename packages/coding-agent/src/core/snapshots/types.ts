@@ -65,6 +65,7 @@ export type SnapshotErrorCode =
 	| "target-not-empty"
 	| "storage-not-found"
 	| "request-rejected"
+	| "no-space"
 	| "io";
 
 export type SnapshotChainConflictDetail = "head-missing" | "head-advanced";
@@ -176,6 +177,7 @@ export function toSnapshotError(error: unknown): SnapshotError {
 			"not-found": "corrupt",
 			"precondition-failed": "chain-conflict",
 			"storage-not-found": "storage-not-found",
+			"no-space": "no-space",
 			"request-rejected": "request-rejected",
 			unsupported: "io",
 		};
@@ -198,6 +200,17 @@ export function toSnapshotError(error: unknown): SnapshotError {
 		}
 		if (nativeCode === "CORRUPT") {
 			return new SnapshotError({ code: "corrupt", message: error.message, retryable: false, cause: error });
+		}
+		if (nativeCode === "ENOSPC" || nativeCode === "EDQUOT") {
+			const path = (error as Error & { path?: unknown }).path;
+			return new SnapshotError({
+				code: "no-space",
+				message:
+					`There's no space left on the disk that holds ${typeof path === "string" ? `"${path}"` : "a file Atomic was writing"} ` +
+					`(${nativeCode}), so nothing was saved. Free space on that disk and try again.`,
+				retryable: false,
+				cause: error,
+			});
 		}
 		if (nativeCode === "EACCES" || nativeCode === "EPERM" || nativeCode === "EROFS") {
 			return new SnapshotError({

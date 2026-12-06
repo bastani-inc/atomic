@@ -173,6 +173,14 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		source: SnapshotByteSource,
 		options: SnapshotPutIfAbsentOptions,
 	): Promise<SnapshotPutIfAbsentResult> {
+		return this.reportFullDisk("putIfAbsent", key, () => this.putIfAbsentOnDisk(key, source, options));
+	}
+
+	private async putIfAbsentOnDisk(
+		key: string,
+		source: SnapshotByteSource,
+		options: SnapshotPutIfAbsentOptions,
+	): Promise<SnapshotPutIfAbsentResult> {
 		const expectedSha256 = assertSha256Hex(options.sha256, this.url);
 		const destPath = await this.resolveConfinedPath(key);
 		const parentDir = dirname(destPath);
@@ -647,6 +655,16 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		nextHead: SnapshotChainHead,
 		options: CompareAndSwapHeadOptions,
 	): Promise<CompareAndSwapHeadResult> {
+		return this.reportFullDisk("compareAndSwapHead", chainId, () =>
+			this.compareAndSwapHeadOnDisk(chainId, nextHead, options),
+		);
+	}
+
+	private async compareAndSwapHeadOnDisk(
+		chainId: string,
+		nextHead: SnapshotChainHead,
+		options: CompareAndSwapHeadOptions,
+	): Promise<CompareAndSwapHeadResult> {
 		options.signal?.throwIfAborted();
 		if (nextHead.generation !== options.expectedHeadGeneration + 1) {
 			throw new SnapshotStoreError({
@@ -717,6 +735,14 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 
 	/** Conditional overwrite matching an existing local ETag (used for encrypted CAS corrupt-key repair). */
 	async putConditional(
+		key: string,
+		source: SnapshotByteSource,
+		options: SnapshotPutIfAbsentOptions & { readonly ifMatchEtag?: string; readonly ifGenerationMatch?: string },
+	): Promise<SnapshotPutIfAbsentResult> {
+		return this.reportFullDisk("putConditional", key, () => this.putConditionalOnDisk(key, source, options));
+	}
+
+	private async putConditionalOnDisk(
 		key: string,
 		source: SnapshotByteSource,
 		options: SnapshotPutIfAbsentOptions & { readonly ifMatchEtag?: string; readonly ifGenerationMatch?: string },
@@ -852,8 +878,32 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		}
 	}
 
+	/** Runs a write, reporting a full disk as `no-space`; any other failure passes through unchanged. */
+	private async reportFullDisk<T>(operation: string, key: string, write: () => Promise<T>): Promise<T> {
+		try {
+			return await write();
+		} catch (error) {
+			throw isErrno(error, "ENOSPC", "EDQUOT") ? this.wrapFsError(operation, key, error) : error;
+		}
+	}
+
 	private wrapFsError(operation: string, key: string, error: unknown): SnapshotStoreError {
 		const errno = (error as NodeJS.ErrnoException | undefined)?.code;
+		if (errno === "ENOSPC" || errno === "EDQUOT") {
+			return new SnapshotStoreError({
+				code: "no-space",
+				storageUrl: this.url,
+				key,
+				operation,
+				summary: `The disk that holds snapshot storage ${this.url} is full (${errno}), so nothing was saved`,
+				hint:
+					"Free space on that disk, then save again. A save that stopped partway leaves the chunks it already stored; " +
+					"`atomic snapshots collect` deletes them once they are older than its grace period (1 hour by default), or right " +
+					"away with `atomic snapshots collect --grace 0 --no-active-writers` while nothing else saves to this storage.",
+				retryable: false,
+				cause: error,
+			});
+		}
 		if (errno === "EACCES" || errno === "EPERM" || errno === "EROFS") {
 			return new SnapshotStoreError({
 				code: "access-denied",

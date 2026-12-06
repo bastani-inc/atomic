@@ -130,6 +130,7 @@ export function snapshotEndpointOrigin(endpoint: string): string {
  * - `invalid-key`: object key, prefix, hash, or identifier is malformed or escapes the configured prefix.
  * - `request-rejected`: the service refused the request for a reason a retry can't fix (an unclassified HTTP 4xx, or 501).
  * - `storage-not-found`: the bucket or container named by the storage URL does not exist or isn't visible.
+ * - `no-space`: the disk that holds `file://` snapshot storage is full.
  * - `invalid-setting`: invalid runtime option or tuning argument (such as non-positive `publishSnapshot` `concurrency` or negative `graceSeconds`).
  * - `size-limit-exceeded`: payload exceeds a backend or credential-mode size limit (such as S3 `aws-presigned` 5 GiB single-PUT limit).
  * - `gc-active`: another collector currently holds a non-expired garbage collection lock.
@@ -152,6 +153,7 @@ export type SnapshotStoreErrorCode =
 	| "size-limit-exceeded"
 	| "request-rejected"
 	| "storage-not-found"
+	| "no-space"
 	| "gc-active"
 	| "conditional-delete-unsupported"
 	| "writer-expired"
