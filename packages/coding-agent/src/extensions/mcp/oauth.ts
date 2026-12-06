@@ -177,6 +177,16 @@ function fingerprint(value: unknown): string {
 	);
 }
 
+/** The credentials of a stored state, as text that compares equal exactly when they are the same. */
+function credentialsOf(state: McpOAuthState | undefined): string {
+	return fingerprint({
+		clientInformation: state?.clientInformation,
+		tokens: state?.tokens,
+		tokensExpireAt: state?.tokensExpireAt,
+		issuedBy: state?.issuedBy,
+	});
+}
+
 /** The stored sign-in changed while a flow worked on it, so the flow wrote nothing. */
 export class McpCredentialsChangedError extends Error {
 	constructor() {
@@ -823,9 +833,11 @@ export async function signInMcpServer(options: {
 			? await authorize(undefined)
 			: await options.store.withRefreshLock(async () => {
 					const locked = store.exclusive();
-					const current = (await locked.load())?.tokens?.access_token;
-					if (current !== stored?.tokens?.access_token) {
-						if (current !== undefined) return true;
+					const current = await locked.load();
+					// Compared whole: another holder may have changed the refresh token or the client and kept the
+					// access token. Then this sign-in's copy is stale and is never refreshed or saved.
+					if (credentialsOf(current) !== credentialsOf(stored)) {
+						if (current?.tokens) return true;
 						forgetCredentials();
 					}
 					return authorize(locked);

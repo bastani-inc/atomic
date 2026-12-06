@@ -8,6 +8,7 @@ import {
 	createMcpAuthProvider,
 	describeSignOut,
 	McpOAuthCredentialStore,
+	type McpOAuthServerStore,
 	signInMcpServer,
 	signOutMcpServer,
 } from "../../src/extensions/mcp/oauth.ts";
@@ -141,6 +142,55 @@ describe("MCP OAuth state written by overlapping holders", () => {
 		const stored = await second.forServer("issues", server.url).load();
 		assert.equal(stored?.clientInformation?.client_id, "client-of-b");
 		assert.equal(stored?.tokens?.access_token, "access-b");
+	});
+
+	it("a sign-in doesn't refresh its copy when another holder changed the refresh token but kept the access token (#7275)", async () => {
+		const { server, first, second } = await signedIn();
+		const store = first.forServer("issues", server.url);
+		let copied!: () => void;
+		const copiedState = new Promise<void>((resolve) => {
+			copied = resolve;
+		});
+		// The sign-in's first read is the copy it works on.
+		const watched: McpOAuthServerStore = {
+			...store,
+			fenced: () => {
+				const fenced = store.fenced();
+				return {
+					load: async () => {
+						const state = await fenced.load();
+						copied();
+						return state;
+					},
+					save: (state) => fenced.save(state),
+					exclusive: () => fenced.exclusive(),
+				};
+			},
+		};
+		let signingIn: Promise<void> | undefined;
+		await store.withRefreshLock(async () => {
+			signingIn = signInMcpServer({
+				serverUrl: server.url,
+				store: watched,
+				settings: {},
+				prompt: {
+					showAuthorizationUrl: () => {
+						throw new Error("the sign-in fell back to the browser");
+					},
+					promptForRedirectUrl: waitForAbort,
+				},
+			});
+			await copiedState;
+			// While the sign-in waits for the lock, another holder saves a new refresh token with the same access token.
+			const current = await second.forServer("issues", server.url).load();
+			assert.ok(current?.tokens);
+			await second
+				.forServer("issues", server.url)
+				.save({ ...current, tokens: { ...current.tokens, refresh_token: "refresh-newer" } });
+		});
+		await signingIn;
+		assert.deepEqual(server.refreshGrants, []);
+		assert.equal((await second.forServer("issues", server.url).load())?.tokens?.refresh_token, "refresh-newer");
 	});
 
 	it("deletes the sign-in before revoking it, so a revocation that never answers leaves nothing stored (#7275)", async () => {
