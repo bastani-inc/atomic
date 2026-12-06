@@ -159,11 +159,14 @@ jobs:
           key: bun-packages-${{ steps.bun.outputs.bun-version }}-linux-x64-${{ hashFiles('package-lock.json') }}
           restore-keys: |
             bun-packages-${{ steps.bun.outputs.bun-version }}-linux-x64-
+      # With --use-staged-natives, build-binaries.sh packs the binding the cache restored, once its build record checks
+      # out, and builds it only on a miss, when the steps above installed Rust. Without the flag it would build the
+      # binding on a hit too, with no Rust installed.
       - name: Build native release binary
         shell: bash
         env:
           BUN_INSTALL_CACHE_DIR: ${{ runner.temp }}/bun-compile-targets
-        run: ./scripts/build-binaries.sh --skip-install --skip-package-build --offline-model-data --platform linux-x64
+        run: ./scripts/build-binaries.sh --use-staged-natives --skip-install --skip-package-build --offline-model-data --platform linux-x64
       - name: Unpack the release archive
         shell: bash
         run: |

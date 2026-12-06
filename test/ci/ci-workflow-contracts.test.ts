@@ -516,3 +516,20 @@ test("contributors, CI and the release build use the one Rust release rust-toolc
 	const install = blueprint.initialize.find((step) => step.uses?.includes("dtolnay/rust-toolchain"));
 	assert.equal(install?.with?.toolchain, release, "the blueprint installs the release rust-toolchain.toml pins");
 });
+
+test("a job that installs Rust only when the native binding cache misses packs the restored binding instead of building it", async () => {
+	const workflows = join(root, ".github", "workflows");
+	for (const name of readDirectorySync(workflows).filter((file) => file.endsWith(".yml"))) {
+		const workflow = parse(await readText(join(workflows, name))) as { jobs?: Record<string, { steps?: unknown[] }> };
+		for (const [job, { steps = [] }] of Object.entries(workflow.jobs ?? {})) {
+			const typed = steps as { uses?: string; if?: string; run?: string }[];
+			const rustOnMiss = typed.some(
+				(step) =>
+					step.uses?.startsWith("dtolnay/rust-toolchain@") && /natives\.outputs\.cache-hit/u.test(step.if ?? ""),
+			);
+			if (!rustOnMiss) continue;
+			for (const step of typed.filter((candidate) => candidate.run?.includes("build-binaries.sh")))
+				assert.match(step.run ?? "", /--use-staged-natives/u, `${name} ${job}: ${step.run}`);
+		}
+	}
+});

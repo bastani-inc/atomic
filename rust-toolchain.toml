@@ -1,6 +1,7 @@
 [toolchain]
 # One Rust release for contributors, CI and the release build: rustup installs it, with these components and
-# targets, the first time cargo runs in this checkout. To move to a newer release, change it here.
+# targets, the first time cargo runs in this checkout. To move to a newer release, change it here and in the Rust
+# install step of .atomic/blueprint.yaml: a CI contract test fails while the two differ.
 channel = "1.100.1"
 components = ["rustfmt", "clippy"]
 targets = [
