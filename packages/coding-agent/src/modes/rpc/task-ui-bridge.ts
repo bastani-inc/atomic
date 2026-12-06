@@ -1,4 +1,10 @@
-import { type TuiMouseEvent, type TuiMouseEventResult, truncateToWidth, visibleWidth } from "@bastani/atomic-tui";
+import {
+	type SelectionRows,
+	type TuiMouseEvent,
+	type TuiMouseEventResult,
+	truncateToWidth,
+	visibleWidth,
+} from "@bastani/atomic-tui";
 import type { AgentSession } from "../../core/agent-session.js";
 import type { ExtensionUIContext } from "../../core/extensions/index.js";
 import {
@@ -302,6 +308,9 @@ export async function showTaskInspector(
 							!closed && mountFullscreen === inspector.fullscreen ? inspector.handleMouse(event) : undefined,
 						paintedRowKey: (row: number): string | undefined =>
 							!closed && mountFullscreen === inspector.fullscreen ? inspector.paintedRowKey(row) : undefined,
+						// A full-screen page draws its rows from row 0 of the mount, as `render` returns them.
+						selectionRows: (): SelectionRows | undefined =>
+							!closed && mountFullscreen && inspector.fullscreen ? inspector.selectionRows() : undefined,
 						hostViewport: (): HostViewportSpec | undefined =>
 							!closed && hostScrollsList() && mountFullscreen === inspector.fullscreen
 								? inspector.hostViewport()

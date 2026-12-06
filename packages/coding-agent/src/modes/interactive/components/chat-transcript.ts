@@ -3,9 +3,14 @@ import {
 	type Container,
 	getKeybindings,
 	type KeybindingsManager,
+	lineRowChanges,
 	matchesKey,
 	type ScrollViewScrollbar,
+	type SelectionRowChange,
+	type SelectionRows,
+	SelectionRowVersions,
 	Spacer,
+	segmentRowChanges,
 	stripTerminalSequences,
 	truncateToWidth,
 	type WheelScrollLines,
@@ -691,6 +696,13 @@ export class ScrollableComponentViewport implements Component {
 	private lastLineCount = 0;
 	private lastComponentSegments: readonly (readonly RowWindowSegment[] | undefined)[] = [];
 	private lastComponentRowCounts: readonly number[] = [];
+	/** The components the last render laid out, and the rows of those it drew whole, for telling what changed. */
+	private lastLaidOut: readonly Component[] = [];
+	private lastComponentLines: readonly (readonly string[] | undefined)[] = [];
+	/** How the stack's rows were renumbered from one render to the next, for a text selection holding them. */
+	private readonly rowVersions = new SelectionRowVersions();
+	/** The last frame drew its scrollbar over the rows' last column. */
+	private barOverText = false;
 	private lastWidth = 0;
 	/** Where the last frame drew content: its first stack row, and the frame rows the pinned prompt took above it. */
 	private lastPaint:
@@ -995,6 +1007,7 @@ export class ScrollableComponentViewport implements Component {
 			const nextAnchorRow = Math.max(0, Math.min(maxScroll, anchorRow + shift));
 			this.scrollFromBottom = maxScroll - nextAnchorRow;
 		}
+		this.noteRowChanges(componentRows, contentWidth);
 		this.lastLineCount = lineCount;
 		this.lastComponentRowCounts = rowCounts;
 		this.lastComponentSegments = segments;
@@ -1058,6 +1071,67 @@ export class ScrollableComponentViewport implements Component {
 		return this.lastPaint === undefined ? undefined : this.readerWindow(this.lastPaint).start;
 	}
 
+	/**
+	 * The stack rows the last frame drew, for a fullscreen text selection: a selection holds stack rows, so it stays on
+	 * the text it selected as the viewport scrolls. The pinned prompt and the jump-to-latest row are no stack rows.
+	 * Undefined before a frame was drawn, and while a host owns the position (the host then knows the rows).
+	 */
+	selectionRows(): SelectionRows | undefined {
+		const paint = this.lastPaint;
+		if (paint === undefined || this.hostOwned) return undefined;
+		const rows: (number | undefined)[] = [];
+		for (let row = 0; row < paint.rows; row++) {
+			const stackRow = paint.start + row - paint.pinRows;
+			rows.push(
+				row >= paint.pinRows && row < paint.pinRows + paint.contentRows && stackRow < paint.lineCount
+					? stackRow
+					: undefined,
+			);
+		}
+		const width = this.lastWidth;
+		return {
+			version: this.rowVersions.version,
+			rows,
+			x: 0,
+			// The text under a scrollbar drawn over it is hidden: it is neither highlighted nor copied from the screen.
+			width: this.barOverText ? Math.max(1, width - 1) : width,
+			changes: (version) => this.rowVersions.changes(version),
+			read: (from, to) =>
+				this.renderVisibleRows(this.measureComponentRows(width), from, to + 1).map(withoutTerminalControl),
+		};
+	}
+
+	/** Record how the stack's rows changed since the last render, so a selection's rows can follow them. */
+	private noteRowChanges(componentRows: readonly ComponentRows[], contentWidth: number): void {
+		const components = this.components;
+		const lines = componentRows.map((rows) => (rows.kind === "static" ? rows.lines : undefined));
+		const previous = {
+			components: this.lastLaidOut,
+			rowCounts: this.lastComponentRowCounts,
+			segments: this.lastComponentSegments,
+			lines: this.lastComponentLines,
+		};
+		this.lastLaidOut = components;
+		this.lastComponentLines = lines;
+		if (this.lastWidth === 0) return;
+		// A host that owns the position holds every row and follows them itself: no row of now maps to later frames.
+		if (this.hostOwned) {
+			this.rowVersions.reset();
+			return;
+		}
+		const changes =
+			this.lastWidth === contentWidth
+				? stackRowChanges(previous, {
+						components,
+						rowCounts: componentRows.map((rows) => rows.rowCount),
+						segments: componentRows.map((rows) => rows.segments),
+						lines,
+					})
+				: undefined;
+		if (changes === undefined) this.rowVersions.reset();
+		else this.rowVersions.record(changes);
+	}
+
 	/** Where the last frame drew the stack's rows; undefined before a frame was drawn, and while a host owns the position. */
 	paintedWindow(): PaintedViewportWindow | undefined {
 		const paint = this.lastPaint;
@@ -1074,6 +1148,9 @@ export class ScrollableComponentViewport implements Component {
 	/** Stop the scrollbar timer and release the last frame's hit-test and anchor state. */
 	dispose(): void {
 		this.lastPaint = undefined;
+		this.lastLaidOut = [];
+		this.lastComponentLines = [];
+		this.rowVersions.reset();
 		this.hostRows = { raw: [], sent: [] };
 		this.hostPinLines = { width: 0, texts: new Map(), lines: new Map() };
 		this.lastComponentSegments = [];
@@ -1194,6 +1271,7 @@ export class ScrollableComponentViewport implements Component {
 		}
 		// Ctrl+Home holds the first row while earlier rows come in: ask again for the first row of the new rows.
 		if (this.pinnedToTop && maxScroll > 0 && lineCount !== this.lastLineCount) this.askHost({ row: 0 }, true);
+		this.noteRowChanges(componentRows, contentWidth);
 		this.lastLineCount = lineCount;
 		this.lastComponentRowCounts = rowCounts;
 		this.lastComponentSegments = segments;
@@ -1382,7 +1460,10 @@ export class ScrollableComponentViewport implements Component {
 		scrollbar: ScrollViewScrollbar,
 		position: { readonly lineCount: number; readonly start: number; readonly maxScroll: number },
 	): string[] {
+		this.barOverText = false;
 		if (width < 2 || !this.scrollbarVisible(scrollbar, position.lineCount, rows.length)) return [...rows];
+		// An `"auto"` bar is drawn over the rows' last column; `"always"` keeps a column of its own.
+		this.barOverText = scrollbar === "auto";
 		return paintScrollbar(rows, width, position, this.scrollbarCells());
 	}
 
@@ -1459,6 +1540,52 @@ export class ScrollableComponentViewport implements Component {
 			return;
 		}
 	}
+}
+
+/** A render's stack: its components, their row counts, the rows of each they identify, and the rows of those drawn whole. */
+interface StackRows {
+	readonly components: readonly Component[];
+	readonly rowCounts: readonly number[];
+	readonly segments: readonly (readonly RowWindowSegment[] | undefined)[];
+	readonly lines: readonly (readonly string[] | undefined)[];
+}
+
+/**
+ * How the rows of `previous` became the rows of `next`, in `previous`'s rows; undefined when nothing can say. A
+ * component that names its rows' items (a transcript's entries) keeps an item's rows through rows added or removed
+ * around it, such as a page of earlier messages read in above. A component drawn whole keeps the rows it begins and
+ * ends with; the same component drawn with more rows grew at its end, as streamed output does.
+ */
+function stackRowChanges(previous: StackRows, next: StackRows): SelectionRowChange[] | undefined {
+	const changes: SelectionRowChange[] = [];
+	const add = (at: number, change: readonly SelectionRowChange[]) => {
+		for (const { at: offset, remove, insert } of change) {
+			if (remove === 0 && insert === 0) continue;
+			changes.push({ at: at + offset, remove, insert });
+		}
+	};
+	let at = 0;
+	const count = Math.max(previous.rowCounts.length, next.rowCounts.length);
+	for (let index = 0; index < count; index++) {
+		const before = previous.rowCounts[index] ?? 0;
+		const after = next.rowCounts[index] ?? 0;
+		const oldSegments = previous.segments[index];
+		const newSegments = next.segments[index];
+		const oldLines = previous.lines[index];
+		const newLines = next.lines[index];
+		const same = previous.components[index] !== undefined && previous.components[index] === next.components[index];
+		if (oldSegments !== undefined && newSegments !== undefined) {
+			const change = segmentRowChanges(oldSegments, newSegments);
+			if (change === undefined) return undefined;
+			add(at, change);
+		} else if (oldLines !== undefined && newLines !== undefined) add(at, lineRowChanges(oldLines, newLines));
+		else if (same) {
+			const kept = Math.min(before, after);
+			add(at, [{ at: kept, remove: before - kept, insert: after - kept }]);
+		} else add(at, [{ at: 0, remove: before, insert: after }]);
+		at += before;
+	}
+	return changes;
 }
 
 /** One rendered frame's row layout, as the viewport measured it. */

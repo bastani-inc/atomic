@@ -2,9 +2,12 @@ import { randomUUID } from "node:crypto";
 import {
 	type Component,
 	isKeyRelease,
+	mapSelectionRow,
 	type OverlayHandle,
 	type OverlayOptions,
 	runAsHintActivation,
+	type SelectionRows,
+	selectionRowsOf,
 	type Terminal,
 	type TUI,
 	TuiMainScreen,
@@ -40,6 +43,8 @@ import {
 	isJsonValue,
 	type JsonValue,
 	parseInteractiveEngineCommand,
+	type SelectionFrameFields,
+	type SelectionRowChangeFields,
 	type SerializableOverlayOptions,
 	serializeInteractiveEngineMessage,
 } from "./protocol.ts";
@@ -90,7 +95,11 @@ interface ActiveComponent {
 		readonly rowKeys: readonly string[] | undefined;
 		/** The viewport the host was given with it, as sent. */
 		readonly viewport?: string;
+		/** The document rows it drew, as sent, without how the document changed. */
+		readonly selection?: string;
 	};
+	/** The document version the last frame sent with selection rows drew; the next one says how it changed since. */
+	selectionVersion?: number;
 	/** The next frame answers a host request and is sent even when it is unchanged. */
 	frameRequested?: boolean;
 	/** The number of the last frame sent; a click on any other frame is dropped. */
@@ -234,14 +243,34 @@ function sameFrame(
 	scrollRequest: WidgetScrollRequest | undefined,
 	rowKeys: readonly string[] | undefined,
 	viewport: string | undefined,
+	selection: string | undefined,
 ): boolean {
-	if (frame.viewport !== viewport) return false;
+	if (frame.viewport !== viewport || frame.selection !== selection) return false;
 	if (frame.lines.length !== lines.length) return false;
 	for (let index = 0; index < lines.length; index++) if (frame.lines[index] !== lines[index]) return false;
 	// The same text drawn for other items is another frame: a click on it must not act on the new item.
 	if ((frame.rowKeys === undefined) !== (rowKeys === undefined)) return false;
 	if (frame.rowKeys && rowKeys && frame.rowKeys.some((key, index) => key !== rowKeys[index])) return false;
 	return JSON.stringify(frame.scrollRequest) === JSON.stringify(scrollRequest);
+}
+
+/** The document rows `rows` drew as runs of `[first rendered row, its document row, rows]`. */
+function selectionRowRuns(rows: SelectionRows): SelectionRowChangeFields[] {
+	const runs: [number, number, number][] = [];
+	rows.rows.forEach((row, at) => {
+		if (row === undefined) return;
+		const last = runs.at(-1);
+		if (last !== undefined && last[0] + last[2] === at && last[1] + last[2] === row) last[2]++;
+		else runs.push([at, row, 1]);
+	});
+	return runs;
+}
+
+/** The selection rows of a frame without how its document changed: what decides whether two frames differ. */
+function selectionKey(selection: SelectionFrameFields | undefined): string | undefined {
+	return selection === undefined
+		? undefined
+		: JSON.stringify([selection.version, selection.x, selection.width, selection.rows]);
 }
 
 /** What `component` reports it drew on each of its `count` rows, when it reports anything. */
@@ -529,6 +558,12 @@ export class EngineCustomUiService {
 					componentId: command.componentId,
 					ackId: command.ackId,
 				});
+			else if (command.type === "engine_custom_selection_read")
+				this.send({
+					type: "engine_custom_selection_rows",
+					componentId: command.componentId,
+					readId: command.readId,
+				});
 			return true;
 		}
 		switch (command.type) {
@@ -702,6 +737,9 @@ export class EngineCustomUiService {
 			case "engine_custom_copy_result":
 				record.terminal.resolveCopy(command.requestId, command.error);
 				break;
+			case "engine_custom_selection_read":
+				this.readSelectionRows(command.componentId, record, command);
+				break;
 			case "engine_custom_dispose":
 				this.disposeComponent(command.componentId, true);
 				break;
@@ -786,14 +824,92 @@ export class EngineCustomUiService {
 		const rowKeys = rowKeysOf(record.component, lines.length);
 		const viewport = this.viewportFrame(record);
 		const viewportKey = viewport === undefined ? undefined : JSON.stringify(viewport);
+		const selection = this.selectionFrame(record, viewport);
+		const selectionRowsKey = selectionKey(selection);
 		if (
 			!requested &&
 			record.lastFrame !== undefined &&
-			sameFrame(record.lastFrame, lines, scrollRequest, rowKeys, viewportKey)
+			sameFrame(record.lastFrame, lines, scrollRequest, rowKeys, viewportKey, selectionRowsKey)
 		)
 			return;
-		record.lastFrame = { lines: [...lines], scrollRequest, rowKeys, viewport: viewportKey };
-		this.sendFrame(componentId, requestId, record, lines, rowKeys);
+		record.lastFrame = {
+			lines: [...lines],
+			scrollRequest,
+			rowKeys,
+			viewport: viewportKey,
+			selection: selectionRowsKey,
+		};
+		this.sendFrame(componentId, requestId, record, lines, rowKeys, selection);
+	}
+
+	/**
+	 * The document rows `record`'s last render drew, for the host's text selection, with how the document changed
+	 * since the last frame sent with rows. None when the host holds the whole document (it knows its rows) or the
+	 * component scrolls no rows of its own.
+	 */
+	private selectionFrame(
+		record: ActiveComponent,
+		viewport: HostViewportFrame | undefined,
+	): SelectionFrameFields | undefined {
+		if (viewport !== undefined) return undefined;
+		let rows: SelectionRows | undefined;
+		try {
+			rows = selectionRowsOf(record.component);
+		} catch {
+			rows = undefined;
+		}
+		if (rows === undefined) return undefined;
+		const sent = record.selectionVersion;
+		const steps = sent === undefined || sent === rows.version ? undefined : rows.changes(sent);
+		return {
+			version: rows.version,
+			x: rows.x,
+			width: rows.width,
+			rows: selectionRowRuns(rows),
+			...(steps === undefined || sent === undefined
+				? {}
+				: {
+						base: sent,
+						steps: steps.map((changes) => changes.map(({ at, remove, insert }) => [at, remove, insert] as const)),
+					}),
+		};
+	}
+
+	/** Answer the host's read of document rows: the rows its selection holds that no frame it has drew. */
+	private readSelectionRows(
+		componentId: string,
+		record: ActiveComponent,
+		read: { readonly readId: number; readonly version: number; readonly from: number; readonly to: number },
+	): void {
+		const answer = (lines?: readonly string[]) =>
+			this.send({
+				type: "engine_custom_selection_rows",
+				componentId,
+				readId: read.readId,
+				...(lines === undefined ? {} : { lines: [...lines] }),
+			});
+		let rows: SelectionRows | undefined;
+		try {
+			rows = selectionRowsOf(record.component);
+		} catch {
+			rows = undefined;
+		}
+		const steps = rows?.changes(read.version);
+		const from = steps === undefined ? undefined : mapSelectionRow(read.from, steps);
+		const to = steps === undefined ? undefined : mapSelectionRow(read.to, steps);
+		// Rows added or removed between the two ends since make other rows: the host's selection no longer holds them.
+		if (rows === undefined || from === undefined || to === undefined || to - from !== read.to - read.from) {
+			answer();
+			return;
+		}
+		let lines: ReturnType<SelectionRows["read"]>;
+		try {
+			lines = rows.read(from, to);
+		} catch {
+			lines = undefined;
+		}
+		if (lines instanceof Promise) lines.then(answer, () => answer());
+		else answer(lines);
 	}
 
 	private rendersWithoutFailure(componentId: string, record: ActiveComponent): boolean {
@@ -827,9 +943,11 @@ export class EngineCustomUiService {
 		record: ActiveComponent,
 		lines: string[],
 		rowKeys = rowKeysOf(record.component, lines.length),
+		selection = this.selectionFrame(record, this.viewportFrame(record)),
 	): void {
 		const scrollRequest = (record.component as ScrollableWidgetComponent).getScrollRequest?.();
 		const viewport = this.viewportFrame(record);
+		record.selectionVersion = selection?.version;
 		// A document the host scrolls is shown at the host's height; it is never placed by a layout.
 		const layout =
 			record.transcript === true && viewport === undefined ? transcriptLayoutOf(record.component) : undefined;
@@ -862,6 +980,7 @@ export class EngineCustomUiService {
 			...(previewSeq !== undefined && previewSeq > 0 ? { previewSeq } : {}),
 			...(scrollRequest ? { scrollRequest } : {}),
 			...(viewport ? { viewport } : {}),
+			...(selection ? { selection } : {}),
 		});
 	}
 

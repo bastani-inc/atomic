@@ -3,6 +3,7 @@ import {
 	getKeybindings,
 	isHintActivation,
 	matchesKey,
+	type SelectionRows,
 	Text,
 	type KeybindingsManager as TuiKeybindingsManager,
 	type TuiMouseEvent,
@@ -272,6 +273,8 @@ export interface TaskTranscriptPage {
 	handleMouse?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
 	/** What the last frame `render` drew on `row`, such as the transcript entry there; undefined when it cannot say. */
 	paintedRowKey?(row: number): string | undefined;
+	/** The document rows the last frame `render` drew, for a text selection (see `Component.selectionRows`). */
+	selectionRows?(): SelectionRows | undefined;
 	/** Ctrl+O was pressed where the page is shown: its blocks follow the tool-output setting again. */
 	toolOutputToggled?(): void;
 	invalidate(): void;
@@ -1026,6 +1029,15 @@ export class TaskAgentTranscriptPage implements TaskTranscriptPage {
 	paintedRowKey(row: number): string | undefined {
 		if (this.hostView !== undefined) return this.hostView.keys[row] || undefined;
 		return row < 0 || row >= this.bodyRows ? undefined : this.chat.bodyRowKey(row);
+	}
+
+	/**
+	 * The transcript rows the last `render` or `renderView` drew at its top, for a text selection; undefined while the
+	 * screen scrolls the transcript itself (it holds every row).
+	 */
+	selectionRows(): SelectionRows | undefined {
+		if (this.hostView !== undefined || this.bodyRows === 0) return undefined;
+		return this.chat.bodySelectionRows();
 	}
 
 	toolOutputToggled(): void {
@@ -2051,6 +2063,10 @@ export class TaskCommandOutputPage implements TaskTranscriptPage {
 	render(width: number, rows: number): string[] {
 		this.viewport.setVisibleRows(Math.max(1, rows));
 		return this.viewport.render(width);
+	}
+
+	selectionRows(): SelectionRows | undefined {
+		return this.viewport.selectionRows();
 	}
 
 	invalidate(): void {

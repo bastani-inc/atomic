@@ -6,6 +6,8 @@ import {
 	matchesKey,
 	type OverlayHandle,
 	type OverlayOptions,
+	type SelectionRows,
+	SelectionRowVersions,
 	stripHintMarkers,
 	type TUI,
 	type TuiMode,
@@ -38,6 +40,7 @@ import type {
 	FrameSplice,
 	InteractiveEngineMessage,
 	JsonValue,
+	SelectionFrameFields,
 	SerializableOverlayOptions,
 } from "./protocol.ts";
 import { RemoteFrameWidthClamp } from "./remote-frame-clamp.ts";
@@ -78,6 +81,9 @@ interface MountedRemoteComponent {
  */
 export const REMOTE_INPUT_REPLY_TIMEOUT_MS = 250;
 
+/** How long a copy waits for the engine to draw selected rows the host holds no frame of. */
+export const REMOTE_SELECTION_READ_TIMEOUT_MS = 5000;
+
 interface PendingInput {
 	resolve: (handled: boolean | undefined) => void;
 	timer: ReturnType<typeof setTimeout>;
@@ -117,6 +123,23 @@ class RemoteComponent implements Component {
 	/** How a viewed subagent's transcript laid out `lines`, and the frame the last `render` returned. */
 	private layout: TranscriptFrameLayout | undefined;
 	private paintedFrameLayout: TranscriptFrameLayout | undefined;
+	/** The document rows the engine said `lines` drew, and the frame the last `render` returned drew. */
+	private selection: SelectionFrameFields | undefined;
+	private paintedSelection: SelectionFrameFields | undefined;
+	/**
+	 * The engine's document versions as its frames told them, each under a version of this process's own, so a
+	 * selection follows its rows from frame to frame; and the engine's version of the last frame that named rows.
+	 */
+	private readonly selectionVersions = new SelectionRowVersions();
+	private engineSelectionVersion: number | undefined;
+	/** This process's version for the frame in `lines`, and for the frame the last `render` returned. */
+	private selectionVersion: number | undefined;
+	private paintedSelectionVersion: number | undefined;
+	/** Reads of document rows waiting for the engine's answer, by number. */
+	private readonly selectionReads = new Map<number, (lines: readonly string[] | undefined) => void>();
+	private selectionReadId = 0;
+	/** The request of the first frame drawn for a new width, until a frame answering it is applied. */
+	private widthChangedAt: number | undefined;
 	/** The number of the last click forwarded to the engine. */
 	private clickId = 0;
 	private dirty = true;
@@ -197,6 +220,8 @@ class RemoteComponent implements Component {
 		this.stream = undefined;
 		this.rowKeys = undefined;
 		this.layout = undefined;
+		this.selection = undefined;
+		this.selectionVersion = undefined;
 		this.scrollRequest = undefined;
 		this.framePreviewSeq = undefined;
 	}
@@ -293,12 +318,17 @@ class RemoteComponent implements Component {
 			this.paintedFrame = undefined;
 			this.paintedRowKeys = undefined;
 			this.paintedFrameLayout = undefined;
+			this.paintedSelection = undefined;
+			this.paintedSelectionVersion = undefined;
+			this.paintedHeldRows = undefined;
 			this.paintedLines = [];
 			this.paintedWidth = width;
 			return [];
 		}
 		this.paintedFrame = this.frame;
 		this.paintedFrameLayout = this.layout;
+		this.paintedSelection = this.selection;
+		this.paintedSelectionVersion = this.selectionVersion;
 		if (this.held.active) return this.paintHeld(width, rows);
 		this.paintedHeldRows = undefined;
 		this.paintedRowKeys = this.rowKeys;
@@ -339,6 +369,81 @@ class RemoteComponent implements Component {
 	/** What the engine component drew on `row` of the frame this host painted, when it names its rows. */
 	paintedRowKey(row: number): string | undefined {
 		return this.paintedRowKeys?.[row];
+	}
+
+	/**
+	 * The document rows the frame this host painted drew, for a text selection: the rows of a document the host scrolls
+	 * itself, or those the engine named for a frame it scrolled. Rows the host holds no frame of are read from the engine.
+	 */
+	selectionRows(): SelectionRows | undefined {
+		if (this.disposed || this.retiredShowing !== undefined) return undefined;
+		if (this.paintedHeldRows !== undefined) return this.held.selectionRows(this.paintedHeldRows, this.paintedWidth);
+		const fields = this.paintedSelection;
+		const version = this.paintedSelectionVersion;
+		if (fields === undefined || version === undefined) return undefined;
+		const rows: (number | undefined)[] = Array.from({ length: this.paintedLines?.length ?? 0 }, () => undefined);
+		for (const [at, row, count] of fields.rows)
+			for (let offset = 0; offset < count && at + offset < rows.length; offset++) rows[at + offset] = row + offset;
+		const versions = this.selectionVersions;
+		return {
+			version,
+			rows,
+			x: fields.x,
+			width: fields.width,
+			changes: (since) => versions.changes(since),
+			read: (from, to) => this.readSelectionRows(fields.version, from, to),
+		};
+	}
+
+	/**
+	 * Take the engine's word on how its document changed since the last frame that named rows: this process's version
+	 * for the frame. A frame whose changes start from another version, or say none, starts over: nothing maps into it.
+	 */
+	private followSelectionVersion(selection: SelectionFrameFields | undefined): number | undefined {
+		const previous = this.engineSelectionVersion;
+		this.engineSelectionVersion = selection?.version;
+		if (selection === undefined) return undefined;
+		if (selection.version !== previous) {
+			if (selection.steps !== undefined && selection.base === previous)
+				this.selectionVersions.recordSteps(
+					selection.steps.map((changes) => changes.map(([at, remove, insert]) => ({ at, remove, insert }))),
+				);
+			else this.selectionVersions.reset();
+		}
+		return this.selectionVersions.version;
+	}
+
+	/** Document rows `from` to `to` of version `version`, as the engine draws them now; undefined if it cannot. */
+	private readSelectionRows(version: number, from: number, to: number): Promise<readonly string[] | undefined> {
+		if (this.disposed) return Promise.resolve(undefined);
+		const readId = ++this.selectionReadId;
+		return new Promise((resolve) => {
+			const timer = setTimeout(() => finish(undefined), REMOTE_SELECTION_READ_TIMEOUT_MS);
+			timer.unref?.();
+			const finish = (lines: readonly string[] | undefined) => {
+				clearTimeout(timer);
+				this.selectionReads.delete(readId);
+				resolve(lines);
+			};
+			this.selectionReads.set(readId, finish);
+			try {
+				this.runtime.sendEngineCommand({
+					type: "engine_custom_selection_read",
+					componentId: this.componentId,
+					readId,
+					version,
+					from,
+					to,
+				});
+			} catch {
+				finish(undefined);
+			}
+		});
+	}
+
+	/** The engine's answer to a read of document rows. */
+	resolveSelectionRows(readId: number, lines: readonly string[] | undefined): void {
+		this.selectionReads.get(readId)?.(lines);
 	}
 
 	/**
@@ -555,6 +660,8 @@ class RemoteComponent implements Component {
 		renderSettings: EngineHostRenderSettings | undefined,
 		renderSettingsKey: string,
 	): void {
+		// The rows of a frame drawn for another width wrap anew: the first frame for this width starts its rows over.
+		if (width !== this.width && this.width !== 0) this.widthChangedAt = this.requestId + 1;
 		this.width = width;
 		this.rows = rows;
 		this.hostMode = hostMode;
@@ -713,6 +820,7 @@ class RemoteComponent implements Component {
 		stream?: string,
 		change?: { readonly base: number; readonly splice?: FrameSplice; readonly hunks?: readonly FrameHunkFields[] },
 		viewport?: HostViewportFrame,
+		selection?: SelectionFrameFields,
 	): void {
 		if (this.disposed || requestId < this.appliedRequestId) return;
 		let lines = frameLines;
@@ -750,12 +858,19 @@ class RemoteComponent implements Component {
 		this.appliedRequestId = requestId;
 		registerKittyImageLines(lines);
 		this.held.frame(lines, rowKeys, viewport, this.getRows(), hunks === undefined ? undefined : rowsChangeOf(hunks));
+		if (this.widthChangedAt !== undefined && requestId >= this.widthChangedAt) {
+			this.widthChangedAt = undefined;
+			this.held.resetSelectionRows();
+		}
+		const selectionVersion = this.followSelectionVersion(selection);
 		if (decision === "accept-staged") {
 			this.lines = lines;
 			this.frame = frame;
 			this.stream = stream;
 			this.rowKeys = rowKeys;
 			this.layout = layout;
+			this.selection = selection;
+			this.selectionVersion = selectionVersion;
 			this.scrollRequest = scrollRequest;
 			this.framePreviewSeq = this.previewGate.kind === "staged" ? this.previewGate.previewSeq : previewSeq;
 			this.onFrame?.();
@@ -767,6 +882,8 @@ class RemoteComponent implements Component {
 		this.stream = stream;
 		this.rowKeys = rowKeys;
 		this.layout = layout;
+		this.selection = selection;
+		this.selectionVersion = selectionVersion;
 		this.scrollRequest = scrollRequest;
 		this.framePreviewSeq = undefined;
 		this.onFrame?.();
@@ -806,6 +923,7 @@ class RemoteComponent implements Component {
 		this.hiddenTimer?.clear();
 		this.scrollbarHideTimer?.clear();
 		for (const requestId of [...this.pendingInputs.keys()]) this.resolveInput(requestId, undefined);
+		for (const finish of [...this.selectionReads.values()]) finish(undefined);
 		if (notifyEngine)
 			this.runtime.sendEngineCommand({ type: "engine_custom_dispose", componentId: this.componentId });
 	}
@@ -819,6 +937,7 @@ export type RemoteTranscriptComponent = Pick<
 	| "handleMouse"
 	| "paintedRowKey"
 	| "paintedLayout"
+	| "selectionRows"
 	| "invalidate"
 	| "prime"
 	| "hostColorDepth"
@@ -1300,6 +1419,7 @@ export class RemoteComponentController {
 						? { base: message.base, splice: message.splice, hunks: message.hunks }
 						: undefined,
 					message.viewport,
+					message.selection,
 				);
 				if (record?.widgetKey !== undefined) this.checkWidgetFrames();
 				// The view the retired panel gave way to draws now: the panel leaves with the same paint.
@@ -1308,6 +1428,9 @@ export class RemoteComponentController {
 			}
 			case "engine_custom_input_result":
 				this.mounted.get(message.componentId)?.component.resolveInput(message.requestId, message.handled);
+				break;
+			case "engine_custom_selection_rows":
+				this.mounted.get(message.componentId)?.component.resolveSelectionRows(message.readId, message.lines);
 				break;
 			case "engine_custom_click_result":
 				this.mounted.get(message.componentId)?.component.resolveClick(message.ackId);
