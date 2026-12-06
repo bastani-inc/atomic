@@ -501,6 +501,9 @@ export interface AgentPanelLineCache {
 interface RowCells {
 	/** Everything these cells and lines were drawn from that the row's object holds, with the width. */
 	readonly drawnFrom: string;
+	/** The width and the last row object they were found to show: the same object at the same width shows the same. */
+	width: number;
+	row: AgentPanelRow;
 	readonly name: string;
 	readonly nameWidth: number;
 	readonly model: string;
@@ -614,12 +617,15 @@ function renderPanel(
 	}
 	for (let i = 0; i < count; i++) {
 		const raw = shown[i]!;
-		const from = cache === undefined ? "" : drawnFrom(raw, width);
 		let cells = cache?.rows.get(raw.id);
-		if (cells === undefined || cells.drawnFrom !== from) {
+		const same = cells !== undefined && cells.row === raw && cells.width === width;
+		const from = cache === undefined || same ? "" : drawnFrom(raw, width);
+		if (cells === undefined || (!same && cells.drawnFrom !== from)) {
 			const name = panelText(raw.name);
 			cells = {
 				drawnFrom: from,
+				width,
+				row: raw,
 				name,
 				nameWidth: cellWidth(name),
 				model: width >= AGENT_PANEL_MODEL_MIN_WIDTH ? panelModelText(raw) : "",
@@ -629,6 +635,8 @@ function renderPanel(
 				lines: new Map(),
 			};
 			cache?.rows.set(raw.id, cells);
+		} else {
+			cells.row = raw;
 		}
 		cellsOf[i] = cells;
 		names[i] = cells.name;
