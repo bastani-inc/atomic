@@ -278,6 +278,7 @@ describe("MCP OAuth credentials stay with the authorization server that issued t
 						return state;
 					},
 					save: (state) => fenced.save(state),
+					exclusive: () => fenced.exclusive(),
 				};
 			},
 		};
@@ -317,7 +318,10 @@ describe("MCP OAuth credentials stay with the authorization server that issued t
 		assert.equal((await run(["login", "issues"])).exitCode, 0);
 		// Rewrite the saved sign-in as 0.10.31 wrote it: the same fields, without `issuedBy`.
 		const states = JSON.parse(readFileSync(authFile, "utf8")) as Record<string, Record<string, unknown>>;
-		for (const state of Object.values(states)) delete state.issuedBy;
+		for (const state of Object.values(states)) {
+			delete state.issuedBy;
+			delete state.revision;
+		}
 		writeFileSync(authFile, JSON.stringify(states));
 		assert.deepEqual(Object.keys(Object.values(states)[0]).sort(), [
 			"clientInformation",
