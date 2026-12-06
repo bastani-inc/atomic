@@ -11,9 +11,11 @@
  * carries one notice. The record and its replay are owner-only files in the session's private temp directory, deleted
  * when the session closes; nothing a startup file prints or defines is logged or added to the session.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { mkdir, open, readFile, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, win32 } from "node:path";
+import { setImmediate } from "node:timers";
 import { setLongTimeout } from "@bastani/atomic-timers";
 import { createChildProcessEnvironment, waitForChildProcess } from "../../utils/child-process.ts";
 import {
@@ -344,6 +346,41 @@ async function captureDefinitions(
 	}
 }
 
+/** Runs a callback in the async context of this module's load, outside every session. */
+const outsideAnySession = AsyncLocalStorage.snapshot();
+
+/** Sessions' replay work waiting for its turn. */
+const replayWork: (() => void)[] = [];
+let replayWorkScheduled = false;
+
+function runReplayWork(): void {
+	replayWork.shift()?.();
+	if (replayWork.length > 0) setImmediate(runReplayWork);
+	else replayWorkScheduled = false;
+}
+
+/**
+ * `work`'s result, worked out in a turn of the event loop of its own, after every earlier session's. Many sessions that
+ * start together finish reading their startup files together; working out every replay at once held the main thread
+ * for over a second at 200 sessions, and now other work runs between them.
+ */
+function inOwnTurn<T>(work: () => T): Promise<T> {
+	const { promise, resolve, reject } = Promise.withResolvers<T>();
+	replayWork.push(() => {
+		try {
+			resolve(work());
+		} catch (error) {
+			reject(error);
+		}
+	});
+	if (!replayWorkScheduled) {
+		replayWorkScheduled = true;
+		// Armed inside a session's async context, the queue would keep that session reachable.
+		outsideAnySession(() => setImmediate(runReplayWork));
+	}
+	return promise;
+}
+
 /**
  * Read the startup files of `target` once and write the replay a command sources. Throws {@link ShellStartupError}
  * when the shell does not finish in time, records nothing, or a replay does not source cleanly in the command's shell.
@@ -402,22 +439,25 @@ export async function loadShellStartup(
 					clean = clean && (await replaysCleanly("bash", target.runnerPath, replayFile, run));
 				}
 			} else {
-				const deferred =
+				const deferredText = await inOwnTurn(() =>
 					target.family === "bash" && deferredBashFunctions(definitions).length > 0
-						? await writePrivateFile(
-								dir,
-								"shell-startup-functions.sh",
-								renderDeferredBashFunctions(definitions, { isolate }),
-							)
-						: undefined;
+						? renderDeferredBashFunctions(definitions, { isolate })
+						: undefined,
+				);
+				const deferred =
+					deferredText === undefined
+						? undefined
+						: await writePrivateFile(dir, "shell-startup-functions.sh", deferredText);
 				if (deferred !== undefined) written.push(deferred);
 				replayFile = await writePrivateFile(
 					dir,
 					"shell-startup.sh",
-					renderBashReplay(definitions, {
-						isolate,
-						...(deferred === undefined ? {} : { deferredFunctionsFile: deferred }),
-					}),
+					await inOwnTurn(() =>
+						renderBashReplay(definitions, {
+							isolate,
+							...(deferred === undefined ? {} : { deferredFunctionsFile: deferred }),
+						}),
+					),
 				);
 				written.push(replayFile);
 				clean =
