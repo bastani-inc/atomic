@@ -13,7 +13,7 @@ import {
 	writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	initSnapshotWorktree,
@@ -109,7 +109,12 @@ function storeObjects(storeDir: string): Map<string, string> {
 		for (const entry of readdirSync(dir, { withFileTypes: true })) {
 			const path = join(dir, entry.name);
 			if (entry.isDirectory()) walk(path);
-			else objects.set(relative(storeDir, path), createHash("sha256").update(readFileSync(path)).digest("hex"));
+			// Keyed like store keys, with "/" on every OS.
+			else
+				objects.set(
+					relative(storeDir, path).split(sep).join("/"),
+					createHash("sha256").update(readFileSync(path)).digest("hex"),
+				);
 		}
 	};
 	walk(storeDir);

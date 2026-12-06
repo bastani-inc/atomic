@@ -25,6 +25,7 @@ import {
 	ancestorProcessIds,
 	heldOnlyBy,
 	noQuickCopyError,
+	quoteShellWord,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	type BackingFileStatStamp,
@@ -914,7 +915,7 @@ describe("quiescing an image for a save", () => {
 				error.message ===
 					`head moved The worktree image "${context.imagePath}" still holds every change, but mounting it again at "${context.mountPoint}" failed: no loop device. ` +
 						"Until it is mounted, that folder is not your worktree: files written there are not saved, and mounting the image hides them. " +
-						`Mount it with \`atomic snapshots restore --chain chain-a --into ${context.mountPoint}\`.`,
+						`Mount it with \`atomic snapshots restore --chain chain-a --into ${quoteShellWord(context.mountPoint)}\`.`,
 		);
 	});
 

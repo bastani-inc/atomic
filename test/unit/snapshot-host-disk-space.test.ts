@@ -261,7 +261,14 @@ describe("a save publishes only an image copy whose file system passed the contr
 		assert.equal(report.saved, false);
 		assert.equal(checked.length, 1);
 		assert.equal(checked[0]?.imagePath, env.imageA);
-		assert.equal(typeof checked[0]?.fd, "number", "the checkpoint's read-only copy is what gets checked");
+		// The checkpoint hands over its read-only copy as an open descriptor, or by its path on Windows.
+		const copy = checked[0];
+		assert.ok(
+			process.platform === "win32"
+				? copy?.path !== undefined && copy.path !== env.imageA && copy.fd === undefined
+				: typeof copy?.fd === "number",
+			`the checkpoint's read-only copy is what gets checked: ${JSON.stringify(copy)}`,
+		);
 		const generations = await listSnapshotGenerations({ cwd: env.mountA, chain: CHAIN, ...env.common });
 		assert.equal(generations.head?.generation, env.gen1.generation, "no generation was published");
 	});

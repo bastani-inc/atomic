@@ -227,10 +227,14 @@ function inProcessMountController(): SnapshotMountController {
 	};
 }
 
+let helpersStarted = 0;
+
 async function startMountHelper(root: string): Promise<string> {
+	// A pipe name is global on Windows: two helpers started in one millisecond must not share one.
+	helpersStarted += 1;
 	const path =
 		process.platform === "win32"
-			? `\\\\.\\pipe\\atomic-snapshots-target-${process.pid}-${Date.now()}`
+			? `\\\\.\\pipe\\atomic-snapshots-target-${process.pid}-${Date.now()}-${helpersStarted}`
 			: join(root, "helper.sock");
 	let clones = 0;
 	const server = createServer((socket) => {
