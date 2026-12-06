@@ -364,17 +364,54 @@ export function jsonSchemasEqual(left: JsonSchema | undefined, right: JsonSchema
 	return canonicalSchema(left) === canonicalSchema(right);
 }
 
+function sameJsonValue(left: unknown, right: unknown): boolean {
+	return left === right || canonicalJson(left) === canonicalJson(right);
+}
+
+/** Whether two parameter schemas compare equal as their {@link toToolDeclaration} copies would. */
+function parametersEqual(left: object, right: object): boolean {
+	if (left === right) return true;
+	const leftJson = JSON.stringify(left);
+	const rightJson = JSON.stringify(right);
+	return leftJson === rightJson || canonicalSchema(JSON.parse(leftJson)) === canonicalSchema(JSON.parse(rightJson));
+}
+
 /**
  * Whether two tools declare the same interface to the model.
  *
- * Both sides go through {@link toToolDeclaration} first: its JSON round-trip drops the
- * schema metadata keys (TypeBox's non-enumerable kind marks) and `undefined` fields that a structural comparison would see.
+ * Both sides compare as their {@link toToolDeclaration} forms would: the JSON round-trip drops the schema metadata
+ * keys (TypeBox's non-enumerable kind marks) and `undefined` fields that a structural comparison would see.
  * Object keys are compared in a canonical order, so a schema rebuilt with its keys in another order, as a server may
  * send it after reconnecting, is not a new definition. A schema's `required` names, its list of `type`s and the names
  * `dependentRequired` or `dependencies` lists form sets and may come in any order; other arrays, such as `enum` values
- * or tuple items, keep their order. This avoids a deep-equal dependency in a browser-safe package.
+ * or tuple items, keep their order. This avoids a deep-equal dependency in a browser-safe package. Every active tool
+ * is compared before every request, so the common case (string name and description, object schemas) serializes each
+ * schema once and copies nothing.
  */
 export function declarationsEqual(left: Tool, right: Tool): boolean {
+	if (
+		typeof left.name !== "string" ||
+		typeof right.name !== "string" ||
+		typeof left.description !== "string" ||
+		typeof right.description !== "string" ||
+		!isSchemaObject(left.parameters) ||
+		!isSchemaObject(right.parameters)
+	) {
+		return declarationsEqualBySerializing(left, right);
+	}
+	return (
+		left.name === right.name &&
+		left.description === right.description &&
+		sameJsonValue(left.constrainedSampling, right.constrainedSampling) &&
+		parametersEqual(left.parameters, right.parameters)
+	);
+}
+
+function isSchemaObject(value: unknown): value is object {
+	return typeof value === "object" && value !== null;
+}
+
+function declarationsEqualBySerializing(left: Tool, right: Tool): boolean {
 	const leftDeclaration = toToolDeclaration(left);
 	const rightDeclaration = toToolDeclaration(right);
 	return (
