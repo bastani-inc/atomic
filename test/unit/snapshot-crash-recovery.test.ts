@@ -20,6 +20,7 @@ import {
 import {
 	pendingSaveMarkerPath,
 	readPendingSaveMarker,
+	tempOwnerTag,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import {
 	BLOCK,
@@ -149,8 +150,8 @@ describe("leftovers of crashed processes", () => {
 	test("a save clears scratch folders of processes that exited and keeps live ones", async () => {
 		const env = await savedChain();
 		const tmpRoot = join(dirname(env.imageA), ".atomic-save-tmp");
-		const dead = `save-${2 ** 22 + 4321}-old`;
-		const live = `save-${process.pid}-busy`;
+		const dead = `save-${2 ** 22 + 4321}-${await tempOwnerTag()}-old`;
+		const live = `save-${process.pid}-${await tempOwnerTag()}-busy`;
 		mkdirSync(join(tmpRoot, dead), { recursive: true });
 		mkdirSync(join(tmpRoot, live), { recursive: true });
 		writeImageBlock(env.imageA, BLOCK * 6, 0xbb);
@@ -159,13 +160,13 @@ describe("leftovers of crashed processes", () => {
 		assert.deepEqual(readdirSync(tmpRoot), [live]);
 	});
 
-	test("a save in one worktree removes what killed processes left in every other worktree folder", async () => {
+	test("a save in one worktree removes what killed processes of this machine left in every other worktree folder", async () => {
 		const env = await savedChain();
 		const mountB = env.sandbox.mount("b");
 		const woke = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
 		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
 		const folderB = dirname(woke.imagePath);
-		const dead = 2 ** 22 + 99;
+		const dead = `${2 ** 22 + 99}-${await tempOwnerTag()}`;
 		const leftovers = [
 			join(folderB, `.atomic-checkpoint-${dead}-x.img`),
 			join(folderB, `.atomic-fscheck-${dead}-x.img`),
@@ -174,9 +175,12 @@ describe("leftovers of crashed processes", () => {
 			join(folderB, ".atomic-restore-tmp", `wake-${dead}-x`, "chunk"),
 			join(env.sandbox.imageDir, ".atomic-fork-tmp", `fork-${dead}-x`, "chunk"),
 		];
+		const foreignTag = (await tempOwnerTag()) === "00000000" ? "11111111" : "00000000";
 		const kept = [
-			join(folderB, `.atomic-checkpoint-${process.pid}-running.img`),
+			join(folderB, `.atomic-checkpoint-${process.pid}-${await tempOwnerTag()}-running.img`),
 			join(folderB, `.atomic-restore-prev-${dead}-aside.img`),
+			join(folderB, `.atomic-checkpoint-${2 ** 22 + 99}-${foreignTag}-another-machine.img`),
+			join(folderB, ".atomic-save-tmp", `save-${2 ** 22 + 99}-${foreignTag}-x`, "chunk"),
 		];
 		for (const path of [...leftovers, ...kept]) {
 			mkdirSync(dirname(path), { recursive: true });
@@ -202,7 +206,7 @@ describe("leftovers of crashed processes", () => {
 		const env = await savedChain();
 		const mountB = env.sandbox.mount("b");
 		const stateDir = await stateDirOf(env.sandbox, mountB);
-		const deadPid = 2 ** 22 + 777;
+		const deadPid = `${2 ** 22 + 777}-${await tempOwnerTag()}`;
 		mkdirSync(join(stateDir, ".atomic-restore-tmp", `wake-${deadPid}-x`), { recursive: true, mode: 0o700 });
 		writeFileSync(join(stateDir, `.atomic-restore-stage-${deadPid}-y.img`), "partial");
 		const restored = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });

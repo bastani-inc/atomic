@@ -9,7 +9,8 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, open, readdir, readFile, realpath, rename, rm, unlink } from "node:fs/promises";
+import { lstat, open, readdir, readFile, readlink, realpath, rename, rm, unlink } from "node:fs/promises";
+import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { BackingFileStatStamp } from "./image-platform.js";
 import { assertPrivateStateFolder, ensurePrivateStateFolder } from "./private-state.js";
@@ -122,7 +123,7 @@ interface MountsIndexFile {
 
 async function writeJsonAtomic(filePath: string, payload: unknown): Promise<void> {
 	await ensurePrivateStateFolder(dirname(filePath));
-	const tmp = join(dirname(filePath), `.atomic-marker-${process.pid}-${randomUUID()}.tmp`);
+	const tmp = join(dirname(filePath), `.atomic-marker-${await tempOwnerName()}-${randomUUID()}.tmp`);
 	const bytes = new TextEncoder().encode(`${JSON.stringify(payload, null, 2)}\n`);
 	const handle = await open(tmp, "wx", 0o600);
 	try {
@@ -345,9 +346,40 @@ function isProcessAlive(pid: number): boolean {
 	}
 }
 
+let ownerTag: Promise<string> | undefined;
+
 /**
- * Reclaims stale temporary directories/files left behind by crashed save or restore processes
- * whose PID is no longer alive (prefix format `<prefix><pid>-...`).
+ * Eight hex characters for this machine and its process ID space: on Linux its machine ID, host name and PID
+ * namespace, elsewhere its host name. Temporary names carry it after the process ID that made them, so a sweep judges
+ * a process ID only where that ID names the same process: never for a file another machine sharing a network folder,
+ * or another container sharing a volume, is still writing.
+ */
+export function tempOwnerTag(): Promise<string> {
+	ownerTag ??= (async () => {
+		const parts = [hostname()];
+		if (process.platform === "linux") {
+			parts.push(
+				await readFile("/etc/machine-id", "utf8").then(
+					(id) => id.trim(),
+					() => "",
+				),
+			);
+			parts.push(await readlink("/proc/self/ns/pid").catch(() => ""));
+		}
+		return createHash("sha256").update(parts.join("\0")).digest("hex").slice(0, 8);
+	})();
+	return ownerTag;
+}
+
+/** What follows a temporary name's prefix for the files this process makes: `<process ID>-<owner tag>`. */
+export async function tempOwnerName(): Promise<string> {
+	return `${process.pid}-${await tempOwnerTag()}`;
+}
+
+/**
+ * Reclaims temporary files and folders (`<prefix><pid>-<owner tag>-...`) that a killed save, restore or download left,
+ * when the process that made them ran on this machine in this process ID space and is no longer running. Entries made
+ * elsewhere, or named without an owner tag, are never removed: their process can't be judged from here.
  */
 export async function sweepStalePidTempEntries(dir: string, prefix: string | readonly string[]): Promise<void> {
 	const prefixes = typeof prefix === "string" ? [prefix] : prefix;
@@ -357,11 +389,12 @@ export async function sweepStalePidTempEntries(dir: string, prefix: string | rea
 	} catch {
 		return;
 	}
+	const tag = await tempOwnerTag();
 	for (const name of names) {
 		const matched = prefixes.find((candidate) => name.startsWith(candidate));
 		if (matched === undefined) continue;
-		const match = name.slice(matched.length).match(/^(\d+)-/u);
-		if (!match) continue;
+		const match = name.slice(matched.length).match(/^(\d+)-([0-9a-f]{8})-/u);
+		if (!match || match[2] !== tag) continue;
 		const pid = Number(match[1]);
 		if (isProcessAlive(pid)) continue;
 		await rm(join(dir, name), { recursive: true, force: true }).catch(() => {});

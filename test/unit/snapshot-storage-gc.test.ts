@@ -46,6 +46,7 @@ import {
 	type SnapshotMountController,
 	saveSnapshot,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { tempOwnerTag } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 
 /** Drops the store's Date header from an object description, as a store that sends none would. */
 function withoutDateHeader(meta: SnapshotObjectMeta | undefined): SnapshotObjectMeta | undefined {
@@ -1744,8 +1745,9 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 			const imageFolder = dirname(init.imagePath);
 			const deadPid = spawnSync(process.execPath, ["-e", ""]).pid;
 			assert.ok(deadPid !== undefined && deadPid > 0);
-			const stagedImage = join(imageFolder, `.atomic-restore-stage-${deadPid}-1.img`);
-			const downloadFolder = join(imageFolder, ".atomic-restore-tmp", `wake-${deadPid}-abc123`);
+			const owner = `${deadPid}-${await tempOwnerTag()}`;
+			const stagedImage = join(imageFolder, `.atomic-restore-stage-${owner}-1.img`);
+			const downloadFolder = join(imageFolder, ".atomic-restore-tmp", `wake-${owner}-abc123`);
 			await mkdir(downloadFolder, { recursive: true });
 			await writeFile(join(downloadFolder, "reassembled.bdiff"), "partial");
 			await writeFile(stagedImage, "partial");
@@ -1762,11 +1764,12 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 			const imageFolder = dirname(init.imagePath);
 			const deadPid = spawnSync(process.execPath, ["-e", ""]).pid;
 			assert.ok(deadPid !== undefined && deadPid > 0);
+			const owner = `${deadPid}-${await tempOwnerTag()}`;
 			const leftovers = [".atomic-checkpoint-", ".atomic-mkfs-", ".atomic-clean-", ".atomic-clone-"].map((prefix) =>
-				join(imageFolder, `${prefix}${deadPid}-1.img`),
+				join(imageFolder, `${prefix}${owner}-1.img`),
 			);
-			leftovers.push(join(imageFolder, `.atomic-marker-${deadPid}-1.tmp`));
-			const running = join(imageFolder, `.atomic-checkpoint-${process.pid}-1.img`);
+			leftovers.push(join(imageFolder, `.atomic-marker-${owner}-1.tmp`));
+			const running = join(imageFolder, `.atomic-checkpoint-${process.pid}-${await tempOwnerTag()}-1.img`);
 			for (const file of [...leftovers, running]) await writeFile(file, "partial");
 
 			const saved = await saveSnapshot(saveOptions);
@@ -1927,14 +1930,15 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 			const storeFolder = dirname(first.localBasePath);
 			const deadPid = spawnSync(process.execPath, ["-e", ""]).pid;
 			assert.ok(deadPid !== undefined && deadPid > 0);
+			const owner = `${deadPid}-${await tempOwnerTag()}`;
 			const leftovers = [
-				join(storeFolder, `.atomic-base-${deadPid}-1.tmp`),
-				join(storeFolder, `.atomic-stamp-${deadPid}-1.tmp`),
-				join(cacheRoot, `.atomic-clone-${deadPid}-1.tmp`),
-				join(cacheRoot, ".tmp", `base-dl-${deadPid}-abc123`, "base.bdiff"),
-				join(cacheRoot, ".tmp", `base-build-${deadPid}-abc123`, "base.img"),
+				join(storeFolder, `.atomic-base-${owner}-1.tmp`),
+				join(storeFolder, `.atomic-stamp-${owner}-1.tmp`),
+				join(cacheRoot, `.atomic-clone-${owner}-1.tmp`),
+				join(cacheRoot, ".tmp", `base-dl-${owner}-abc123`, "base.bdiff"),
+				join(cacheRoot, ".tmp", `base-build-${owner}-abc123`, "base.img"),
 			];
-			const running = join(storeFolder, `.atomic-base-${process.pid}-1.tmp`);
+			const running = join(storeFolder, `.atomic-base-${process.pid}-${await tempOwnerTag()}-1.tmp`);
 			for (const file of [...leftovers, running]) {
 				await mkdir(dirname(file), { recursive: true });
 				await writeFile(file, "partial");
@@ -1944,7 +1948,7 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 			for (const file of leftovers) {
 				await assert.rejects(() => stat(file), /ENOENT/u, file);
 			}
-			await assert.rejects(() => stat(join(cacheRoot, ".tmp", `base-dl-${deadPid}-abc123`)));
+			await assert.rejects(() => stat(join(cacheRoot, ".tmp", `base-dl-${owner}-abc123`)));
 			assert.ok(await stat(running), "a running process's file is kept");
 		});
 

@@ -39,7 +39,7 @@ import {
 	prepareMountFolder,
 	readBackingFileStamp,
 } from "./image-platform.js";
-import { sweepStalePidTempEntries } from "./markers.js";
+import { sweepStalePidTempEntries, tempOwnerName } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import { checkoutBaseRepository } from "./repo-checkout.js";
 import {
@@ -392,7 +392,7 @@ export async function assertRemoteBaseIntact(
 }
 
 async function writeBaseStampAtomic(stampPath: string, stamp: CachedBaseStamp): Promise<void> {
-	const tmp = join(baseCacheDirOf(stampPath), `.atomic-stamp-${process.pid}-${randomUUID()}.tmp`);
+	const tmp = join(baseCacheDirOf(stampPath), `.atomic-stamp-${await tempOwnerName()}-${randomUUID()}.tmp`);
 	const handle = await open(tmp, "wx", 0o600);
 	try {
 		await handle.writeFile(new TextEncoder().encode(`${JSON.stringify(stamp, null, 2)}\n`));
@@ -814,7 +814,7 @@ export async function ensureLocalBaseImage(
 	// GiB per thread from the recorded segment states (a 20 GiB image is mostly sparse zeros, ~15 s in one pass).
 	const tmpRoot = join(options.baseCacheDir, ".tmp");
 	await mkdir(tmpRoot, { recursive: true });
-	const workDir = await mkdtemp(join(tmpRoot, `base-dl-${process.pid}-`));
+	const workDir = await mkdtemp(join(tmpRoot, `base-dl-${await tempOwnerName()}-`));
 	try {
 		options.onProgress?.({
 			phase: "base-download",
@@ -863,7 +863,7 @@ export async function ensureLocalBaseImage(
 		}
 
 		await mkdir(cacheDir, { recursive: true });
-		const tempImgPath = join(cacheDir, `.atomic-base-${process.pid}-${randomUUID()}.tmp`);
+		const tempImgPath = join(cacheDir, `.atomic-base-${await tempOwnerName()}-${randomUUID()}.tmp`);
 		try {
 			const native = loadNativeBlockdiff();
 			const applied = await native.blockdiffApply({
@@ -998,7 +998,7 @@ export async function buildAndUploadSnapshotBase(
 	await sweepDeadBaseCacheTemps(options.baseCacheDir, baseCacheDirForStore(options.baseCacheDir, store.url));
 	const tmpRoot = join(options.baseCacheDir, ".tmp");
 	await mkdir(tmpRoot, { recursive: true });
-	const workDir = await mkdtemp(join(tmpRoot, `base-build-${process.pid}-`));
+	const workDir = await mkdtemp(join(tmpRoot, `base-build-${await tempOwnerName()}-`));
 
 	let head: string | undefined;
 	try {

@@ -45,7 +45,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { createTimeoutSignal, sleepFor } from "@bastani/atomic-timers";
-import { isPathConfinedUnder } from "./markers.js";
+import { isPathConfinedUnder, tempOwnerName } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import {
 	type SnapshotCheckpointContext,
@@ -147,7 +147,7 @@ export async function probeQuickImageCopy(dir: string): Promise<QuickImageCopyPr
 	} catch {
 		// File system type is only used in messages.
 	}
-	const source = join(probeDir, `.atomic-copy-probe-${process.pid}-${randomUUID()}`);
+	const source = join(probeDir, `.atomic-copy-probe-${await tempOwnerName()}-${randomUUID()}`);
 	const copy = `${source}.copy`;
 	let supported = false;
 	let definitive = true;
@@ -432,7 +432,7 @@ export async function cloneImageReflinkOrCopy(
 	} = {},
 ): Promise<{ readonly usedReflink: boolean }> {
 	await mkdir(dirname(destPath), { recursive: true });
-	const tmpPath = join(dirname(destPath), `.atomic-clone-${process.pid}-${randomUUID()}.tmp`);
+	const tmpPath = join(dirname(destPath), `.atomic-clone-${await tempOwnerName()}-${randomUUID()}.tmp`);
 	let usedReflink = false;
 	try {
 		try {
@@ -755,7 +755,7 @@ async function listLinuxMountHolders(mountPoint: string): Promise<string | undef
  * live worktree is unfrozen and running, so stored snapshots always carry a clean filesystem log.
  */
 async function cleanClonedLinuxXfsLog(clonePath: string, signal?: AbortSignal): Promise<void> {
-	const logCleanDir = await mkdtemp(join(dirname(clonePath), `.atomic-logclean-${process.pid}-`));
+	const logCleanDir = await mkdtemp(join(dirname(clonePath), `.atomic-logclean-${await tempOwnerName()}-`));
 	let mounted = false;
 	try {
 		await runLinuxPrivileged(
@@ -1499,7 +1499,7 @@ async function checkLinuxXfsImage(
 	if (!/valuable metadata changes in a log/u.test(`${direct.stdout}${direct.stderr}`)) {
 		throw damagedFileSystemError(xfsRepairFindings(direct));
 	}
-	const replayPath = join(folder, `.atomic-fscheck-${process.pid}-${randomUUID()}.img`);
+	const replayPath = join(folder, `.atomic-fscheck-${await tempOwnerName()}-${randomUUID()}.img`);
 	let replayMount: string | undefined;
 	try {
 		try {
@@ -1562,8 +1562,8 @@ function createLinuxMountController(): SnapshotMountController {
 			}
 			await assertLinuxCanMount();
 			await mkdir(dirname(imagePath), { recursive: true });
-			const mkfsTmp = join(dirname(imagePath), `.atomic-mkfs-${process.pid}-${randomUUID()}.img`);
-			const cleanTmp = join(dirname(imagePath), `.atomic-clean-${process.pid}-${randomUUID()}.img`);
+			const mkfsTmp = join(dirname(imagePath), `.atomic-mkfs-${await tempOwnerName()}-${randomUUID()}.img`);
+			const cleanTmp = join(dirname(imagePath), `.atomic-clean-${await tempOwnerName()}-${randomUUID()}.img`);
 			try {
 				const handle = await open(mkfsTmp, "wx", 0o600);
 				try {
@@ -1701,7 +1701,7 @@ function createLinuxMountController(): SnapshotMountController {
 			await assertLinuxMountPointReadyForFreeze(mountPoint, imagePath);
 			await syncLinuxWorktree({ imagePath, mountPoint, format: "xfs-raw", signal });
 			await fdatasyncFile(imagePath);
-			const clonePath = join(dirname(imagePath), `.atomic-checkpoint-${process.pid}-${randomUUID()}.img`);
+			const clonePath = join(dirname(imagePath), `.atomic-checkpoint-${await tempOwnerName()}-${randomUUID()}.img`);
 			signal?.throwIfAborted();
 			await freezeLinuxMount(mountPoint);
 			let copyError: unknown;
@@ -2851,7 +2851,10 @@ async function diffFrozenCopy<T>(
 	 */
 	fullCopyWithinMs?: number,
 ): Promise<QuiescedImageOutcome<T>> {
-	const clonePath = join(dirname(context.imagePath), `.atomic-checkpoint-${process.pid}-${randomUUID()}.img`);
+	const clonePath = join(
+		dirname(context.imagePath),
+		`.atomic-checkpoint-${await tempOwnerName()}-${randomUUID()}.img`,
+	);
 	// Flush while writers still run so the frozen window only covers the last few writes.
 	await syncLinuxWorktree(context);
 	await fdatasyncFile(context.imagePath);

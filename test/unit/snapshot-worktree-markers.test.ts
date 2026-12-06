@@ -38,6 +38,7 @@ import {
 	pendingSaveMarkerPath,
 	readPendingSaveMarker,
 	sweepStalePidTempEntries,
+	tempOwnerTag,
 	writePendingSaveMarker,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 
@@ -468,37 +469,59 @@ describe("stale temporary entries", () => {
 	test("removes entries left by processes that have exited and keeps live and unrelated ones", async () => {
 		const dir = makeTempDir();
 		const dead = 2 ** 22 + 12345;
+		const tag = await tempOwnerTag();
+		assert.match(tag, /^[0-9a-f]{8}$/u);
 		const names = [
-			`save-${dead}-abc`,
-			`save-${process.pid}-def`,
+			`save-${dead}-${tag}-abc`,
+			`save-${process.pid}-${tag}-def`,
 			"save-notapid-ghi",
 			"save-123",
-			`wake-${dead}-xyz`,
+			`wake-${dead}-${tag}-xyz`,
 			"unrelated",
 		];
 		for (const name of names) mkdirSync(join(dir, name));
-		writeFileSync(join(dir, `save-${dead}-abc`, "partial.bdiff"), "x");
-		writeFileSync(join(dir, `save-${dead}-file.tmp`), "x");
+		writeFileSync(join(dir, `save-${dead}-${tag}-abc`, "partial.bdiff"), "x");
+		writeFileSync(join(dir, `save-${dead}-${tag}-file.tmp`), "x");
 
 		await sweepStalePidTempEntries(dir, "save-");
 
 		assert.deepEqual(
 			readdirSync(dir).sort(),
-			[`save-${process.pid}-def`, "save-123", "save-notapid-ghi", "unrelated", `wake-${dead}-xyz`].sort(),
+			[
+				`save-${process.pid}-${tag}-def`,
+				"save-123",
+				"save-notapid-ghi",
+				"unrelated",
+				`wake-${dead}-${tag}-xyz`,
+			].sort(),
 		);
 		await sweepStalePidTempEntries(join(dir, "missing"), "save-");
+	});
+
+	test("keeps entries another machine or process ID space made, whatever their process ID is here", async () => {
+		const dir = makeTempDir();
+		const dead = 2 ** 22 + 12345;
+		const tag = await tempOwnerTag();
+		const foreign = tag === "00000000" ? "11111111" : "00000000";
+		const names = [`save-${dead}-${foreign}-abc`, `save-${dead}-abc`, `save-${dead}-${tag}-abc`];
+		for (const name of names) mkdirSync(join(dir, name));
+
+		await sweepStalePidTempEntries(dir, "save-");
+
+		assert.deepEqual(readdirSync(dir).sort(), [`save-${dead}-${foreign}-abc`, `save-${dead}-abc`].sort());
 	});
 
 	test.skipIf(process.platform === "win32")(
 		"keeps entries of a live process that belongs to someone else",
 		async () => {
 			const dir = makeTempDir();
-			mkdirSync(join(dir, "save-1-root"));
+			const tag = await tempOwnerTag();
+			mkdirSync(join(dir, `save-1-${tag}-root`));
 			await sweepStalePidTempEntries(dir, "save-");
-			assert.deepEqual(readdirSync(dir), ["save-1-root"]);
-			mkdirSync(join(dir, "save-0-zero"));
+			assert.deepEqual(readdirSync(dir), [`save-1-${tag}-root`]);
+			mkdirSync(join(dir, `save-0-${tag}-zero`));
 			await sweepStalePidTempEntries(dir, "save-");
-			assert.deepEqual(readdirSync(dir), ["save-1-root"]);
+			assert.deepEqual(readdirSync(dir), [`save-1-${tag}-root`]);
 		},
 	);
 });

@@ -85,6 +85,7 @@ import {
 	sweepStaleImageTempFiles,
 	sweepStalePidTempEntries,
 	sweepStaleWorktreeFolders,
+	tempOwnerName,
 	writeChainMarker,
 	writePendingSaveMarker,
 } from "./markers.js";
@@ -1197,7 +1198,7 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 		await assertImageHostRoom(dirname(imagePath), base.imageBytes);
 		const chain = resolveChainKey({ config, mintIfMissing: true });
 		// The chain's disk identity goes into a staged copy, so the worktree's image path only ever holds a whole image.
-		const stagedImagePath = join(dirname(imagePath), `.atomic-clone-${process.pid}-${randomUUID()}.tmp`);
+		const stagedImagePath = join(dirname(imagePath), `.atomic-clone-${await tempOwnerName()}-${randomUUID()}.tmp`);
 		const cloned = await cloneImageReflinkOrCopy(ensured.filePath, stagedImagePath, { mode: 0o600 });
 		try {
 			// Only images Atomic's own controller attaches get the chain's disk identity: a host's controller or mount
@@ -1704,7 +1705,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		await sweepStalePidTempEntries(tmpRoot, "save-");
 		await sweepStaleImageTempFiles([dirname(imagePath), stateDir]);
 		await sweepStaleWorktreeFolders(config.imageDir);
-		tempDir = await mkdtemp(join(tmpRoot, `save-${process.pid}-`));
+		tempDir = await mkdtemp(join(tmpRoot, `save-${await tempOwnerName()}-`));
 
 		if (targetBaseId) {
 			assertValidBaseId(targetBaseId);

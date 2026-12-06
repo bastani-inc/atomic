@@ -40,6 +40,7 @@ import {
 	turnEndSnapshotSupport,
 	withQuiescedImage,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { tempOwnerTag } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 
 const tempDirs: string[] = [];
 
@@ -421,11 +422,12 @@ describe("a release save detaches the worktree only once the snapshot is stored"
 	test("a save removes image copies left in the image folder by a save that crashed", async () => {
 		const mock = fileBackedController({});
 		const { agentDir, snapshots, mountA, imagePath } = await preparedWorktree(mock.controller);
+		const tag = await tempOwnerTag();
 		const deadPid = 4194399;
-		const leftovers = [`.atomic-checkpoint-${deadPid}-a.img`, `.atomic-copy-probe-${deadPid}-b`].map((name) =>
-			join(dirname(imagePath), name),
+		const leftovers = [`.atomic-checkpoint-${deadPid}-${tag}-a.img`, `.atomic-copy-probe-${deadPid}-${tag}-b`].map(
+			(name) => join(dirname(imagePath), name),
 		);
-		const ownCopy = join(dirname(imagePath), `.atomic-checkpoint-${process.pid}-in-use.img`);
+		const ownCopy = join(dirname(imagePath), `.atomic-checkpoint-${process.pid}-${tag}-in-use.img`);
 		for (const path of [...leftovers, ownCopy]) writeFileSync(path, "x");
 
 		const saved = await saveSnapshot({ cwd: mountA, chain: "doc", reason: "release", snapshots, agentDir, env: {} });

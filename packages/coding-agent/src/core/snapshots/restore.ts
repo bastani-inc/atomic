@@ -78,6 +78,7 @@ import {
 	sweepStaleImageTempFiles,
 	sweepStalePidTempEntries,
 	sweepStaleWorktreeFolders,
+	tempOwnerName,
 	type WorktreeChainMarker,
 	type WorktreeRestoreMarker,
 	worktreeIdForMountPoint,
@@ -909,7 +910,7 @@ async function restoreSnapshotAttempt(
 		await mkdir(dirname(targetImagePath), { recursive: true });
 		const tmpRoot = join(dirname(targetImagePath), ".atomic-restore-tmp");
 		await mkdir(tmpRoot, { recursive: true });
-		tempDir = await mkdtemp(join(tmpRoot, `wake-${process.pid}-`));
+		tempDir = await mkdtemp(join(tmpRoot, `wake-${await tempOwnerName()}-`));
 
 		const reassembledBdiffPath = join(tempDir, "reassembled.bdiff");
 		emitProgress({ phase: "diff-download", bytesDone: 0, bytesTotal: manifestToApply.diff.storedBytes });
@@ -944,7 +945,7 @@ async function restoreSnapshotAttempt(
 		emitProgress({ phase: "apply", bytesDone: 0, bytesTotal: manifestToApply.diff.diffDataBytes });
 		stagedImagePath = join(
 			dirname(targetImagePath),
-			`.atomic-restore-stage-${process.pid}-${randomUUID()}${imageExtensionForFormat(localFormat)}`,
+			`.atomic-restore-stage-${await tempOwnerName()}-${randomUUID()}${imageExtensionForFormat(localFormat)}`,
 		);
 		const native = loadNativeBlockdiff();
 		const applied = await native.blockdiffApply({
@@ -1744,7 +1745,7 @@ export async function forkSnapshot(options: ForkSnapshotOptions): Promise<ForkSn
 		await ensurePrivateStateFolder(targetConfig.imageDir);
 		await mkdir(tmpRoot, { recursive: true });
 		await sweepStalePidTempEntries(tmpRoot, "fork-");
-		tempDir = await mkdtemp(join(tmpRoot, `fork-${process.pid}-`));
+		tempDir = await mkdtemp(join(tmpRoot, `fork-${await tempOwnerName()}-`));
 
 		const requiredObjects: { readonly key: string; readonly sha256: string; readonly size: number }[] = [
 			...(hasExternalBaseStore
