@@ -39,6 +39,19 @@ impl OwnerTasks {
 	fn mark_finished(&mut self, ordinal: usize, sequence: u64) {
 		self.finished.push_back((ordinal, sequence));
 	}
+	/// When the oldest finished task a host does not hold would go once every watcher processed it, as
+	/// [`Self::evict_oldest`] chooses it: the event sequence it finished at (#7133).
+	pub fn next_eviction(&self, honor_holds: bool, keep: usize) -> Option<u64> {
+		if self.finished.len() <= keep {
+			return None;
+		}
+		let honor_holds = honor_holds && self.finished.len() <= FINISHED_TASK_HOLD_LIMIT;
+		self
+			.finished
+			.iter()
+			.find(|(ordinal, _)| !(honor_holds && self.records[ordinal].held))
+			.map(|(_, finished_at)| *finished_at)
+	}
 	/// Removes the oldest finished task a host does not hold once more than `keep` are finished, if every watcher
 	/// processed it. Holds count only while `honor_holds` and while at most [`FINISHED_TASK_HOLD_LIMIT`] tasks are
 	/// finished: a closing owner delivers no more notices, and past the limit the oldest finished task goes even held.
@@ -106,10 +119,27 @@ impl State {
 	/// each command's output file goes with its record (#7111). Callers drop the returned records after releasing the
 	/// actor lock: a command's last reference removes its spool.
 	#[must_use]
+	/// Whether `sub`'s next drain, which acknowledges what its previous drain delivered, would let a finished task go
+	/// that its acknowledgement holds back now (#7133).
+	pub fn acknowledgement_frees(&self, sub: &Subscription) -> bool {
+		let owner = &self.owners[sub.cap.owner];
+		if !sub.hold_eviction || sub.acknowledged >= sub.cursor || (owner.state == "closed" && owner.settlements_drained) {
+			return false;
+		}
+		let keep = if owner.superseded { 0 } else { FINISHED_TASK_RETENTION };
+		owner
+			.tasks
+			.next_eviction(owner.state == "open", keep)
+			.is_some_and(|finished_at| sub.acknowledged < finished_at && finished_at <= sub.cursor)
+	}
 	pub fn retire(&mut self, oi: usize) -> Vec<Task> {
+		let keep = if self.owners[oi].superseded { 0 } else { FINISHED_TASK_RETENTION };
+		// Within the retention nothing goes, whatever the watchers processed: skip reading every subscription (#7133).
+		if self.owners[oi].tasks.finished.len() <= keep {
+			return Vec::new();
+		}
 		let observed = self.observed_through(oi);
 		let honor_holds = self.owners[oi].state == "open";
-		let keep = if self.owners[oi].superseded { 0 } else { FINISHED_TASK_RETENTION };
 		let mut evicted = Vec::new();
 		while let Some(task) = self.owners[oi].tasks.evict_oldest(observed, honor_holds, keep) {
 			let reference = task.record.reference.clone();

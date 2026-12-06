@@ -1,0 +1,210 @@
+//! What waking and draining a task watcher costs, and that it delivers what a full scan of the journal would (#7133).
+use super::*;
+
+fn owner(actor: &Actor, session: &str) -> OwnerLease {
+	let scope = OwnerScope::Session { session_id: session.into() };
+	actor.open(&actor.bind(scope.clone()), scope).unwrap()
+}
+fn intent() -> AgentIntent {
+	AgentIntent {
+		kind: AgentTaskKind::Agent,
+		agent: "fake".into(),
+		task: "x".into(),
+		description: None,
+		cwd: None,
+		parent_task_id: None,
+	}
+}
+/// One event of `owner`'s: a task admitted.
+fn admit(actor: &Actor, owner: &OwnerLease, operation: &str) {
+	actor.start(owner, intent(), operation.into()).unwrap();
+}
+fn finish(actor: &Actor, owner: &OwnerLease, operation: &str) {
+	let task = actor.start(owner, intent(), operation.into()).unwrap();
+	let runner = actor.claim(&task).unwrap();
+	actor
+		.outcome(
+			&runner,
+			OutcomeReport {
+				report_id: "done".into(),
+				result: TaskResult::Failed { code: "test".into(), message: "done".into(), output: None, exit_code: None },
+			},
+		)
+		.unwrap();
+	actor.acknowledge_cleanup(&runner, Cleanup::Reaped {}).unwrap();
+}
+fn journal_reads(actor: &Actor) -> usize {
+	actor.state.lock().unwrap().journal_reads.swap(0, Ordering::Relaxed)
+}
+fn journal_full(actor: &Actor) -> bool {
+	let state = actor.state.lock().unwrap();
+	state.journal.len() > 10 && state.owners.iter().any(|owner| owner.journal_evicted_through > 0)
+}
+/// What a drain of `lease` delivers, by a scan of the whole journal as drains read it before (#7133).
+fn scanned(actor: &Actor, lease: &SubscriptionLease) -> Option<Vec<u64>> {
+	let state = actor.state.lock().unwrap();
+	let sub = state.subscriptions.get(&lease.index)?;
+	let oi = lease.cap.owner;
+	if sub.cursor < state.owners[oi].journal_evicted_through || sub.failed {
+		return None;
+	}
+	Some(
+		state
+			.journal
+			.iter()
+			.filter(|(sequence, _, owner, _)| *sequence > sub.cursor && *owner == oi)
+			.map(|(.., event)| event.cursor.sequence.parse_u64().unwrap())
+			.collect(),
+	)
+}
+
+#[test]
+fn a_watcher_with_nothing_new_drains_without_reading_the_journal_7133() {
+	let actor = Actor::new();
+	let busy = owner(&actor, "busy");
+	let idle = owner(&actor, "idle");
+	let (watch, _) = actor.watch(&idle, None).unwrap();
+	for index in 0..2_000 {
+		admit(&actor, &busy, &format!("op-{index}"));
+	}
+	assert!(journal_full(&actor), "the busy owner filled the journal");
+	journal_reads(&actor);
+	for _ in 0..100 {
+		let drained = actor.drain(&watch).unwrap();
+		assert!(drained.events.is_empty() && !drained.reset);
+		assert!(!actor.changed(&watch).unwrap());
+	}
+	assert_eq!(journal_reads(&actor), 0, "an idle watcher's drains read no journal entry");
+}
+
+#[test]
+fn a_drain_reads_only_the_journal_after_its_cursor_7133() {
+	let actor = Actor::new();
+	let busy = owner(&actor, "busy");
+	let watched = owner(&actor, "watched");
+	let (watch, _) = actor.watch(&watched, None).unwrap();
+	for index in 0..2_000 {
+		admit(&actor, &busy, &format!("op-{index}"));
+	}
+	actor.drain(&watch).unwrap();
+	journal_reads(&actor);
+	admit(&actor, &busy, "busy-1");
+	admit(&actor, &watched, "mine");
+	admit(&actor, &busy, "busy-2");
+	assert!(actor.changed(&watch).unwrap());
+	let drained = actor.drain(&watch).unwrap();
+	assert_eq!(drained.events.len(), 1);
+	assert_eq!(
+		journal_reads(&actor),
+		3,
+		"the drain reads the 3 entries after its cursor, not the whole journal"
+	);
+	assert!(!actor.changed(&watch).unwrap());
+}
+
+#[test]
+fn an_event_the_journal_dropped_still_says_the_watcher_has_news_7133() {
+	let actor = Actor::new();
+	let busy = owner(&actor, "busy");
+	let watched = owner(&actor, "watched");
+	let (watch, _) = actor.watch(&watched, None).unwrap();
+	admit(&actor, &watched, "mine");
+	{
+		let state = actor.state.lock().unwrap();
+		assert!(
+			state.latest_event(watch.cap.owner).is_some(),
+			"the journal holds the owner's latest event"
+		);
+	}
+	for index in 0..2_000 {
+		admit(&actor, &busy, &format!("op-{index}"));
+	}
+	let state = actor.state.lock().unwrap();
+	let sub = state.subscriptions.get(&watch.index).unwrap();
+	assert!(state.latest_event(watch.cap.owner).is_none(), "the journal dropped the owner's event");
+	assert!(state.has_news(sub), "the wake loop still wakes the watcher, with no hint");
+	drop(state);
+	assert!(actor.drain(&watch).unwrap().reset, "its drain resets");
+	assert!(!actor.changed(&watch).unwrap());
+}
+
+#[test]
+fn drains_deliver_what_a_full_journal_scan_delivers_7133() {
+	// A seeded walk of events of three owners and drains of two watchers of one of them.
+	let mut seed: u64 = 7133;
+	let mut next = || {
+		seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+		(seed >> 33) as usize
+	};
+	let actor = Actor::new();
+	let owners = [owner(&actor, "a"), owner(&actor, "b"), owner(&actor, "c")];
+	let watches =
+		[actor.watch(&owners[0], None).unwrap().0, actor.watch(&owners[0], None).unwrap().0];
+	let mut delivered = 0;
+	let mut resets = 0;
+	for step in 0..20_000 {
+		match next() % 100 {
+			0 | 1 => {
+				let watch = &watches[next() % 2];
+				let expected = scanned(&actor, watch);
+				let news = actor.changed(watch).unwrap();
+				let drained = actor.drain(watch).unwrap();
+				let got: Vec<u64> = drained
+					.events
+					.iter()
+					.map(|event| event.cursor.sequence.parse_u64().unwrap())
+					.collect();
+				match expected {
+					None => {
+						assert!(drained.reset, "step {step}: a watcher behind the journal resets");
+						resets += 1;
+					},
+					Some(expected) => {
+						assert!(!drained.reset, "step {step}");
+						assert_eq!(got, expected, "step {step}: the same events, in the same order");
+						assert_eq!(
+							news,
+							!got.is_empty(),
+							"step {step}: the check says whether a drain delivers"
+						);
+						delivered += got.len();
+					},
+				}
+			},
+			_ => {
+				let index = next() % 3;
+				admit(&actor, &owners[index], &format!("op-{step}"));
+			},
+		}
+	}
+	assert!(
+		delivered > 1_000 && resets > 10,
+		"the walk delivered events ({delivered}) and resets ({resets})"
+	);
+}
+
+#[test]
+fn a_watcher_is_woken_to_acknowledge_so_finished_tasks_beyond_the_retention_go_7133() {
+	use retention::FINISHED_TASK_RETENTION;
+	let actor = Actor::new();
+	let watched = owner(&actor, "watched");
+	let (watch, _) = actor.watch(&watched, None).unwrap();
+	for index in 0..FINISHED_TASK_RETENTION + 8 {
+		finish(&actor, &watched, &format!("op-{index}"));
+	}
+	let kept = || actor.snapshot(&watched).unwrap().tasks.len();
+	assert!(actor.changed(&watch).unwrap());
+	let delivered = actor.drain(&watch).unwrap();
+	assert!(!delivered.events.is_empty() || delivered.reset, "the finishes are delivered, or a snapshot of them");
+	assert_eq!(kept(), FINISHED_TASK_RETENTION + 8, "nothing goes before the watcher acknowledges them");
+	// Nothing new for the owner, yet its acknowledgement would let the oldest finished tasks go: it is woken for it.
+	assert!(actor.changed(&watch).unwrap(), "the watcher is woken to acknowledge");
+	let mut drains = 0;
+	while actor.changed(&watch).unwrap() && drains < 10 {
+		actor.drain(&watch).unwrap();
+		drains += 1;
+	}
+	assert_eq!(kept(), FINISHED_TASK_RETENTION, "the retention holds once the watcher acknowledged");
+	assert!(!actor.changed(&watch).unwrap(), "and the watcher sleeps");
+	assert!(drains <= 3, "a few drains: acknowledge, deliver the evictions, acknowledge them ({drains})");
+}

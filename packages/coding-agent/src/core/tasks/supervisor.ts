@@ -1042,8 +1042,16 @@ export function quarantinedCleanups(
 function finishedRecords(projection: C.OwnerSnapshot): number {
 	return projection.tasks.filter((task) => task.execution.kind === "settled" && task.cleanup.kind === "reaped").length;
 }
-/** One bounded wake poll per live subscription, including a journal with no retained event. */
+/**
+ * How often a subscription drains on a timer when its native supervisor cannot say whether anything is new, as one
+ * loaded before an in-place update: its wakes miss events the bounded journal already dropped.
+ */
 const RECONCILE_INTERVAL_MS = 25;
+/**
+ * How often a subscription asks its native supervisor whether a drain would deliver anything, behind the native wake
+ * that already reports every new event of its owner (#7133). Asking reads no event, and a drain runs only on news.
+ */
+const NEWS_CHECK_INTERVAL_MS = 1_000;
 const MAX_PENDING_EVENTS = 64;
 export class TaskSubscription {
 	#native: native.TaskSupervisor;
@@ -1110,17 +1118,26 @@ export class TaskSubscription {
 	get failure(): Error | undefined {
 		return this.#failure;
 	}
-	/** Callback payloads are authentic hints; only the journal/snapshot is authoritative. */
-	wake(_hint: native.NativeEvent): void {
+	/** Callback payloads are authentic hints, or none when the journal already dropped the event; only the journal/snapshot is authoritative. */
+	wake(_hint: native.NativeEvent | null): void {
 		this.#resource.runInAsyncScope(() => this.drain());
 	}
 	#arm(): void {
 		if (this.#disposed || this.#timer) return;
-		this.#timer = setTimeout(() => {
-			this.#timer = undefined;
-			this.#resource.runInAsyncScope(() => this.drain());
-			this.#arm();
-		}, RECONCILE_INTERVAL_MS);
+		const changed = (this.#native as Partial<Pick<native.TaskSupervisor, "ownerTasksChanged">>).ownerTasksChanged;
+		this.#timer = setTimeout(
+			() => {
+				this.#timer = undefined;
+				this.#resource.runInAsyncScope(() => {
+					if (typeof changed !== "function") return this.drain();
+					const news = changed.call(this.#native, this.#lease);
+					// A refusal is the drain's to report.
+					if (!news.ok || news.value) this.drain();
+				});
+				this.#arm();
+			},
+			typeof changed === "function" ? NEWS_CHECK_INTERVAL_MS : RECONCILE_INTERVAL_MS,
+		);
 		this.#timer.unref();
 	}
 	drain(): void {

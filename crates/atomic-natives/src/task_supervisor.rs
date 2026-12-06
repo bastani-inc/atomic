@@ -26,6 +26,8 @@ mod task;
 #[cfg(test)]
 mod tests;
 mod waits;
+#[cfg(test)]
+mod watch_tests;
 pub use events::*;
 pub use owner::*;
 pub use process::{
@@ -163,6 +165,9 @@ struct State {
 	/// Recent events of every owner: sequence, accounted size, owner index and event.
 	journal: VecDeque<(u64, usize, usize, NativeEvent)>,
 	journal_bytes: usize,
+	/// Journal entries drains examined, for tests of what a drain costs.
+	#[cfg(test)]
+	journal_reads: std::sync::atomic::AtomicUsize,
 	/// The closed owner trimmed last: the only closed owner that keeps finished tasks (#7111).
 	last_trimmed: Option<usize>,
 	subscriptions: BTreeMap<u64, Subscription>,
@@ -219,8 +224,15 @@ fn environment_actor(env: &Env) -> napi::Result<Arc<Actor>> {
 		Ok(actor)
 	})
 }
-type EventCallback =
-	ThreadsafeFunction<NativeEvent, Unknown<'static>, NativeEvent, Status, false, true, 1>;
+type EventCallback = ThreadsafeFunction<
+	Option<NativeEvent>,
+	Unknown<'static>,
+	Option<NativeEvent>,
+	Status,
+	false,
+	true,
+	1,
+>;
 /// A single serialized native actor is shared by all instances in this environment.
 #[napi(js_name = "TaskSupervisor")]
 pub struct NapiTaskSupervisor {
@@ -600,8 +612,9 @@ impl NapiTaskSupervisor {
 				.and_then(|()| self.actor.acknowledge_cleanup(runner, cleanup)),
 		)
 	}
-	/// The callback wakes a drain. The host must also keep one bounded reconciliation poll
-	/// until disposal/owner closure: an oversized evicted event has no authentic wake payload.
+	/// The callback wakes a drain whenever `ownerTasksChanged` would answer `true`, with
+	/// the owner's latest event as a hint, or `null` when the bounded journal already dropped it (the drain then resets).
+	/// The host may keep a slow safety check with `ownerTasksChanged` until disposal.
 	/// A finished task is evicted only after every watcher processed it, except one opened with
 	/// `{ readOnly: true }`: such a watcher, drained only when its host reads it, never keeps finished tasks past the
 	/// retention and never calls `callback`.
@@ -610,7 +623,7 @@ impl NapiTaskSupervisor {
 		&self,
 		env: Env,
 		owner: &OwnerLease,
-		#[napi(ts_arg_type = "(event: NativeEvent) => void")] callback: EventCallback,
+		#[napi(ts_arg_type = "(event: NativeEvent | null) => void")] callback: EventCallback,
 		cursor: Option<Cursor>,
 		options: Option<WatchOwnerTasksOptions>,
 	) -> DoorValue<NativeTaskSubscription> {
@@ -624,6 +637,13 @@ impl NapiTaskSupervisor {
 			}
 			Ok(NativeTaskSubscription { lease, cursor: snapshot.cursor.clone(), snapshot })
 		})())
+	}
+	/// Whether `lease` should drain now: its owner has an event after its cursor, it fell behind the journal, its last
+	/// wake failed, or the drain's acknowledgement of its last delivery would let a finished task go. Reads no event, so
+	/// a host may ask it often (#7133).
+	#[napi(ts_return_type = "{ok:true,value:boolean}|{ok:false,error:TaskFailure}")]
+	pub fn owner_tasks_changed(&self, env: Env, lease: &SubscriptionLease) -> DoorValue<bool> {
+		DoorValue(self.check(&env, "StaleGeneration").and_then(|()| self.actor.changed(lease)))
 	}
 	#[napi(ts_return_type = "{ok:true,value:SubscriptionDrain}|{ok:false,error:TaskFailure}")]
 	pub fn drain_owner_tasks(
@@ -657,20 +677,11 @@ fn spawn_subscription(actor: &Arc<Actor>, lease: SubscriptionLease, callback: Ev
 				if s.closing {
 					return;
 				}
-				if sub.cursor == s.sequence && !sub.failed {
-					if s.owners[lease.cap.owner].state == "closed" {
-						return;
-					}
-					None
-				} else {
-					// Only this owner's events wake its watcher: other owners' activity leaves it asleep (#7111).
-					s.journal
-						.iter()
-						.rev()
-						.find(|(_, _, owner, _)| *owner == lease.cap.owner)
-						.filter(|(sequence, ..)| sub.failed || *sequence > sub.cursor)
-						.map(|(_, _, _, e)| e.clone())
-				}
+				// Only this owner's events wake its watcher: other owners' activity leaves it asleep (#7111). The owner's
+				// latest sequence says so without reading the journal, and an event the journal already dropped still wakes
+				// it, with no hint: its drain then resets. A closed owner's watcher keeps waking for the evictions its host's
+				// trim makes, until the host disposes it (#7133).
+				if !s.has_news(sub) { None } else { Some(s.latest_event(lease.cap.owner).cloned()) }
 			};
 			let Some(event) = event else {
 				continue;

@@ -210,13 +210,20 @@ export declare class TaskSupervisor {
   /** Private trusted-runner support, not a model/facade domain door. Outcome is not cleanup. */
   acknowledgeTaskCleanup(runner: RunnerLease, cleanup: Cleanup): {ok:true,value:Cleanup}|{ok:false,error:TaskFailure}
   /**
-   * The callback wakes a drain. The host must also keep one bounded reconciliation poll
-   * until disposal/owner closure: an oversized evicted event has no authentic wake payload.
+   * The callback wakes a drain whenever `ownerTasksChanged` would answer `true`, with
+   * the owner's latest event as a hint, or `null` when the bounded journal already dropped it (the drain then resets).
+   * The host may keep a slow safety check with `ownerTasksChanged` until disposal.
    * A finished task is evicted only after every watcher processed it, except one opened with
    * `{ readOnly: true }`: such a watcher, drained only when its host reads it, never keeps finished tasks past the
    * retention and never calls `callback`.
    */
-  watchOwnerTasks(owner: OwnerLease, callback: (event: NativeEvent) => void, cursor?: Cursor | undefined | null, options?: WatchOwnerTasksOptions | undefined | null): {ok:true,value:NativeTaskSubscription}|{ok:false,error:TaskFailure}
+  watchOwnerTasks(owner: OwnerLease, callback: (event: NativeEvent | null) => void, cursor?: Cursor | undefined | null, options?: WatchOwnerTasksOptions | undefined | null): {ok:true,value:NativeTaskSubscription}|{ok:false,error:TaskFailure}
+  /**
+   * Whether `lease` should drain now: its owner has an event after its cursor, it fell behind the journal, its last
+   * wake failed, or the drain's acknowledgement of its last delivery would let a finished task go. Reads no event, so
+   * a host may ask it often (#7133).
+   */
+  ownerTasksChanged(lease: SubscriptionLease): {ok:true,value:boolean}|{ok:false,error:TaskFailure}
   drainOwnerTasks(lease: SubscriptionLease): {ok:true,value:SubscriptionDrain}|{ok:false,error:TaskFailure}
   disposeSubscription(lease: SubscriptionLease): void
 }
