@@ -1608,6 +1608,82 @@ describe("openai-codex streaming", () => {
 		]);
 	});
 
+	it("declares Codex tools in additional_tools items with the model's strict and grammar support (#7188)", async () => {
+		const token = mockToken();
+		const encoder = new TextEncoder();
+		const sse = buildSSEPayload({ status: "completed" });
+		let input: Array<{ type?: string; tools?: Array<{ type?: string; name?: string; strict?: unknown }> }> = [];
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(
+				async () =>
+					new Response(
+						new ReadableStream<Uint8Array>({
+							start(controller) {
+								controller.enqueue(encoder.encode(sse));
+								controller.close();
+							},
+						}),
+						{ status: 200, headers: { "content-type": "text/event-stream" } },
+					),
+			),
+		);
+
+		const model: Model<"openai-codex-responses"> = {
+			id: "gpt-5.5",
+			name: "GPT-5.5",
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			baseUrl: "https://chatgpt.com/backend-api",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 400000,
+			maxTokens: 128000,
+			compat: {
+				supportsMidConvoSystemMessages: true,
+				supportsAdditionalTools: true,
+				supportsStrictMode: false,
+				supportsOpenAIGrammarTools: true,
+			},
+		};
+
+		await streamOpenAICodexResponses(
+			model,
+			normalizeContext({
+				messages: [{ role: "user", content: "Use a tool", timestamp: Date.now() }],
+				tools: [
+					{
+						name: "constrained",
+						description: "Prefers strict sampling",
+						parameters: Type.Object({ value: Type.String() }, { additionalProperties: false }),
+						constrainedSampling: { type: "json_schema", strict: "prefer" },
+					},
+					{
+						name: "grammar",
+						description: "Grammar tool",
+						parameters: Type.Object({ input: Type.String() }, { additionalProperties: false }),
+						constrainedSampling: { type: "grammar", variants: { openai_lark: "start: /[a-z]+/" } },
+					},
+				],
+			}),
+			{
+				apiKey: token,
+				transport: "sse",
+				onPayload: (payload) => {
+					input = (payload as { input: typeof input }).input;
+				},
+			},
+		).result();
+
+		const declared = input.flatMap((item) => (item.type === "additional_tools" ? (item.tools ?? []) : []));
+		expect(declared.map((tool) => [tool.name, tool.type, tool.strict])).toEqual([
+			["constrained", "function", false],
+			["grammar", "custom", undefined],
+		]);
+	});
+
 	it.each(["gpt-5.3-codex", "gpt-5.4", "gpt-5.5"])("clamps %s minimal reasoning effort to low", async (modelId) => {
 		const tempDir = mkdtempSync(join(tmpdir(), "pi-codex-stream-"));
 		process.env.PI_CODING_AGENT_DIR = tempDir;
