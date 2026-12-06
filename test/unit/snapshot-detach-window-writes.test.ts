@@ -345,7 +345,7 @@ describe("files written into a worktree's folder while a save has its image deta
 			await assert.rejects(
 				saveDetaching(w, () => writeAsRoot(w.mountPoint, "late.txt", "written while detached")),
 				(error: Error) =>
-					/the diff finished, but mounting the worktree image .* at .* again failed \(the volume is busy\. Files were written into the worktree's folder while the save had the worktree detached, .* They are kept in ".*\.wt\.written-while-detached-[^"]*", not in the worktree, so saves don't include them: late\.txt\./su.test(
+					/Atomic compared the worktree with its last save, but its image .* didn't come back at .* \(mounting it failed: the volume is busy\)\. Every change is still in the image\. Files were written into the worktree's folder while the save had the worktree detached, .* They are kept in ".*\.wt\.written-while-detached-[^"]*", not in the worktree, so saves don't include them: late\.txt\./su.test(
 						error.message,
 					),
 			);

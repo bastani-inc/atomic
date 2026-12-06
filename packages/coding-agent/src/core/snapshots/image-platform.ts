@@ -2675,13 +2675,45 @@ async function mountKeepingDetachedWrites(
 			const inFolder = (await readdir(context.mountPoint).catch(() => [])).sort();
 			if (inFolder.length > 0) throw folderInUseError(context, written, inFolder, error);
 		}
-		if (written === undefined) throw error;
-		const detail = error instanceof Error ? error.message : String(error);
-		throw new Error(`${detail}. ${writtenWhileDetachedNotice(written)}`, { cause: error });
+		if (written !== undefined && error instanceof Error) writtenBeforeFailedMount.set(error, written);
+		throw error;
 	} finally {
 		await under?.close();
 	}
 	return reportTakenOut(taken, context.mountPoint);
+}
+
+/** What a save had taken out of the folder under the worktree when mounting the worktree again then failed. */
+const writtenBeforeFailedMount = new WeakMap<Error, SnapshotWrittenWhileDetached>();
+
+/** The first line of `error`'s message, short enough to sit in a sentence; the whole error stays the cause. */
+function shortReason(error: unknown): string {
+	const line = (error instanceof Error ? error.message : String(error)).split(/\r?\n/u)[0]!.trim();
+	return line.length > 200 ? `${line.slice(0, 199)}…` : line;
+}
+
+/**
+ * What a person reads when a save detached the worktree, compared it with its last save, and couldn't mount it again
+ * (`reason` says why, briefly): nothing was saved, every change is in the image, what the folder is meanwhile, and the
+ * commands that mount the worktree again, keeping its unsaved changes, and save it.
+ */
+function notMountedAgainMessage(
+	context: SnapshotCheckpointContext,
+	reason: string,
+	written?: SnapshotWrittenWhileDetached,
+): string {
+	const folder = context.mountPoint;
+	const mountAgain = commandInFolder(
+		dirname(folder),
+		`atomic snapshots restore --chain ${quoteShellWord(context.chain)} --into ${quoteShellWord(folder)}`,
+	);
+	return (
+		`Nothing was saved: Atomic compared the worktree with its last save, but its image "${context.imagePath}" didn't come back at "${folder}" (${reason}). ` +
+		"Every change is still in the image. " +
+		(written !== undefined ? `${writtenWhileDetachedNotice(written)} ` : "") +
+		`Until it's mounted again, "${folder}" isn't your worktree: files written there aren't saved, and mounting the image hides them, so move aside anything written there since. ` +
+		`Mount it again with \`${mountAgain}\`, which keeps every unsaved change, then run \`atomic snapshots save --worktree ${quoteShellWord(folder)}\`.`
+	);
 }
 
 /** Refusals to mount a worktree on Windows because something wrote into its folder while a save had it detached. */
@@ -3767,12 +3799,13 @@ async function mountAgainAfterDiff(
 				cause: error,
 			});
 		}
-		const detail = error instanceof Error ? error.message : String(error);
 		throw new SnapshotError({
 			code: "not-mounted",
-			message:
-				`Nothing was saved: the diff finished, but mounting the worktree image "${context.imagePath}" at "${context.mountPoint}" again failed (${detail}). ` +
-				`The image still holds every change. ${notMountedAdvice(context)}`,
+			message: notMountedAgainMessage(
+				context,
+				`mounting it failed: ${shortReason(error)}`,
+				error instanceof Error ? writtenBeforeFailedMount.get(error) : undefined,
+			),
 			retryable: false,
 			cause: error,
 		});
@@ -3781,10 +3814,9 @@ async function mountAgainAfterDiff(
 	if (unconfirmed !== undefined) {
 		throw new SnapshotError({
 			code: "not-mounted",
-			message:
-				`Nothing was saved: the diff finished, but the worktree image "${context.imagePath}" isn't mounted at "${context.mountPoint}" again (${unconfirmed}). ` +
-				`The image still holds every change. ${notMountedAdvice(context)}`,
+			message: notMountedAgainMessage(context, unconfirmed.reason, written),
 			retryable: false,
+			...(unconfirmed.cause !== undefined ? { cause: unconfirmed.cause } : {}),
 		});
 	}
 	return written;
@@ -3799,19 +3831,24 @@ const MOUNT_CONFIRM_DELAYS_MS = [0, 100, 200, 400, 600, 700];
  * registers the folder of a volume it just attached after a delay), so it checks again for about 2 seconds before
  * deciding. A controller that can't tell what is mounted confirms nothing and is taken at its word.
  */
-async function mountUnconfirmed(controller: SnapshotMountController, mountPoint: string): Promise<string | undefined> {
+async function mountUnconfirmed(
+	controller: SnapshotMountController,
+	mountPoint: string,
+): Promise<{ readonly reason: string; readonly cause?: unknown } | undefined> {
 	if (typeof controller.isMounted !== "function") return undefined;
-	let reason = "it still didn't show as mounted after 2 seconds";
+	let unconfirmed: { readonly reason: string; readonly cause?: unknown } = {
+		reason: "it still didn't show as mounted after 2 seconds",
+	};
 	for (const delay of MOUNT_CONFIRM_DELAYS_MS) {
 		if (delay > 0) await sleepFor(delay);
 		try {
 			if (await controller.isMounted(mountPoint)) return undefined;
-			reason = "it still didn't show as mounted after 2 seconds";
+			unconfirmed = { reason: "it still didn't show as mounted after 2 seconds" };
 		} catch (error) {
-			reason = `the mount check couldn't run: ${error instanceof Error ? error.message : String(error)}`;
+			unconfirmed = { reason: `the mount check couldn't run: ${shortReason(error)}`, cause: error };
 		}
 	}
-	return reason;
+	return unconfirmed;
 }
 
 function toQuiesceError(error: unknown): SnapshotError {
@@ -4067,9 +4104,10 @@ export async function remountAfterFailedRelease(
 			return withMoreMessage(error, mountError.message, mountError);
 		}
 		const detail = mountError instanceof Error ? mountError.message : String(mountError);
+		const written = mountError instanceof Error ? writtenBeforeFailedMount.get(mountError) : undefined;
 		return withMoreMessage(
 			error,
-			`The worktree image "${context.imagePath}" still holds every change, but mounting it again at "${context.mountPoint}" failed: ${detail}. ${notMountedAdvice(context)}`,
+			`The worktree image "${context.imagePath}" still holds every change, but mounting it again at "${context.mountPoint}" failed: ${detail}. ${written !== undefined ? `${writtenWhileDetachedNotice(written)} ` : ""}${notMountedAdvice(context)}`,
 			mountError,
 		);
 	}
