@@ -8,6 +8,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, rename, stat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { SnapshotStoreError } from "./errors.js";
 import { assertSha256Hex, type SnapshotByteSource } from "./types.js";
 
@@ -417,6 +418,30 @@ export async function syncDirectoryBestEffort(dirPath: string): Promise<void> {
 	}
 }
 
+/** Waits before each retry of a rename Windows refused while another handle had a file open: about 7 seconds in all. */
+const WINDOWS_HELD_RENAME_RETRY_DELAYS_MS = [10, 20, 50, 100, 200, 500, 1_000, 2_000, 3_000] as const;
+
+/**
+ * Renames `from` to `to`, replacing `to`. On Windows a rename fails with EPERM, EACCES or EBUSY while another handle has
+ * either file open: a reader of the file being replaced (such as a chain head another save or status is reading), or an
+ * antivirus scan or the search indexer holding the new file. They hold it briefly, so the rename is tried again for
+ * about 7 seconds before its error is returned.
+ */
+export async function renameReplacing(from: string, to: string, signal?: AbortSignal): Promise<void> {
+	for (let attempt = 0; ; attempt += 1) {
+		try {
+			await rename(from, to);
+			return;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			const held = process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY");
+			const delay = WINDOWS_HELD_RENAME_RETRY_DELAYS_MS[attempt];
+			if (!held || delay === undefined) throw error;
+			await sleep(delay, undefined, signal ? { signal } : undefined);
+		}
+	}
+}
+
 /**
  * Streams an async iterable of byte chunks to a temporary file beside `destPath`, verifies
  * `expectedSha256` before renaming, fsyncs, and atomically renames into place.
@@ -471,7 +496,7 @@ export async function writeStreamToFileAtomic(
 		}
 		await handle.close();
 		closed = true;
-		await rename(tmpPath, destPath);
+		await renameReplacing(tmpPath, destPath, options.signal);
 		if (shouldSync) {
 			await syncDirectoryBestEffort(dir);
 		}

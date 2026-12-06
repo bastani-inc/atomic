@@ -36,6 +36,7 @@ import {
 	hashFileStreaming,
 	iterateSourceChunks,
 	readFileByteRange,
+	renameReplacing,
 	sha256Bytes,
 	syncDirectoryBestEffort,
 	verifyFileIntegrity,
@@ -447,7 +448,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 				// Re-check before replacing so we only overwrite the observed corrupt file version.
 				const currentStat = await stat(destPath).catch(() => undefined);
 				if (badEtag !== undefined && currentStat !== undefined && formatLocalEtag(currentStat) === badEtag) {
-					await rename(tmpPath, destPath);
+					await renameReplacing(tmpPath, destPath, options.signal);
 					await syncDirectoryBestEffort(parentDir);
 					const verified = await verifyFileIntegrity(destPath, {
 						expectedSha256,
@@ -1077,7 +1078,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 					retryable: false,
 				});
 			}
-			await rename(tmpPath, destPath);
+			await renameReplacing(tmpPath, destPath, options.signal);
 			await syncDirectoryBestEffort(parentDir);
 			const st = await stat(destPath);
 			return {
