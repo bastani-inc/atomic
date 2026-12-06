@@ -42,6 +42,7 @@ import {
 	assertSha256Hex,
 	type CompareAndSwapHeadOptions,
 	type CompareAndSwapHeadResult,
+	isDataObjectKey,
 	KEYED_DATA_OBJECT_PREFIX,
 	type SnapshotByteSource,
 	type SnapshotChainHead,
@@ -453,6 +454,19 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 				retryable: false,
 			});
 		}
+		// Under data/ only a well-formed content address or keyed name is a name: a malformed one would be routed
+		// as an ordinary object and stored under a name holding its plaintext digest.
+		if (namespace === "data" && !isDataObjectKey(key)) {
+			throw new SnapshotStoreError({
+				code: "invalid-key",
+				storageUrl: this.url,
+				key,
+				operation,
+				summary: `"${key}" is not a well-formed data object address`,
+				hint: "Name a data object data/sha256/XX/SHA256, with SHA256 its 64 lowercase hex digits and XX their first two.",
+				retryable: false,
+			});
+		}
 		if (!key.startsWith(KEYED_DATA_OBJECT_PREFIX)) return;
 		throw new SnapshotStoreError({
 			code: "invalid-key",
@@ -708,8 +722,8 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async head(key: string, options?: { readonly signal?: AbortSignal }): Promise<SnapshotObjectMeta | undefined> {
-		// Collection reads a keyed name's metadata, so only another spelling of a namespace is refused here.
-		if (!key.startsWith(KEYED_DATA_OBJECT_PREFIX)) this.refuseStoredName(key, "head");
+		// Collection reads a well-formed keyed name's metadata; every other name is checked as for a read.
+		if (!(key.startsWith(KEYED_DATA_OBJECT_PREFIX) && isDataObjectKey(key))) this.refuseStoredName(key, "head");
 		return this.inner.head(this.storedObjectKey(key), options);
 	}
 
