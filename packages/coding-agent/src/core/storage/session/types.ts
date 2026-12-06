@@ -888,11 +888,15 @@ export interface SessionStore {
 		options?: { readonly limit?: number; readonly backward?: boolean },
 	): Promise<SessionSelectedPage>;
 	/** A local navigation from a stale manager may select a branch as of its original sequence watermark. */
-	/** Read the branch a forked child needs at its captured entry, with the current labels for copied targets. */
+	/**
+	 * Read the branch a forked child needs at its captured entry, with the current labels for copied targets.
+	 * `omitUncopiedRecords` is internal: a subagent fork may leave out the bookkeeping records it never copies (see
+	 * `FORK_UNCOPIED_RECORD_TYPES`); a store may ignore it.
+	 */
 	readForkWindow?(
 		sessionId: string,
 		entryId: string,
-		options?: { readonly archivedReceipts: true },
+		options?: { readonly archivedReceipts: true; readonly omitUncopiedRecords?: true },
 	): Promise<SessionForkWindow | undefined>;
 	readResumeAt?(
 		sessionId: string,

@@ -276,6 +276,28 @@ const ATOMIC_CUSTOM_TYPES = new Set([
 export function isExtensionCustomState(customType: string | undefined): boolean {
 	return !!customType && !ATOMIC_CUSTOM_TYPES.has(customType);
 }
+/**
+ * Bookkeeping records a subagent fork never copies into its child (see `forkContextPath`): a busy parent writes them by
+ * the thousand, so a fork's window read may leave their bodies out. A completion record is still read where a legacy
+ * completion card in the window needs it as display evidence.
+ */
+export const FORK_UNCOPIED_RECORD_TYPES: readonly string[] = Object.freeze([
+	TASK_COMPLETION_INTENT_TYPE,
+	TASK_COMPLETION_ACK_TYPE,
+	"subagent-child",
+	"intercom_ask",
+	"intercom_ask_closed",
+	"intercom_ask_settled",
+	"intercom_control_error",
+	"intercom_inbox",
+	"intercom_inbox_handled",
+	"intercom_received",
+	"intercom_reply_wait",
+	"intercom_result_error",
+	"intercom_sent",
+	"rate-limit-retry",
+	"resume_timings",
+]);
 export function isSessionHistoryEntry(entry: SessionEntry): boolean {
 	if (entry.type === "message") return entry.message?.role !== "system";
 	if (entry.type === "custom") return !isBranchCustomState(entry.customType);
