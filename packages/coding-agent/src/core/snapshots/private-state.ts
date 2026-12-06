@@ -47,6 +47,53 @@ function shellWord(value: string): string {
 	return `'${value.replace(/'/gu, "'\\''")}'`;
 }
 
+/**
+ * The names Windows gives, in English, the accounts and groups a folder's permissions most often grant to others. A
+ * message gives the name with the SID, which is what `icacls` takes on a Windows in any display language.
+ */
+const WELL_KNOWN_WINDOWS_ACCOUNTS: Readonly<Record<string, string>> = {
+	"S-1-1-0": "Everyone",
+	"S-1-5-2": "NT AUTHORITY\\NETWORK",
+	"S-1-5-4": "NT AUTHORITY\\INTERACTIVE",
+	"S-1-5-6": "NT AUTHORITY\\SERVICE",
+	"S-1-5-7": "NT AUTHORITY\\ANONYMOUS LOGON",
+	"S-1-5-11": "NT AUTHORITY\\Authenticated Users",
+	"S-1-5-19": "NT AUTHORITY\\LOCAL SERVICE",
+	"S-1-5-20": "NT AUTHORITY\\NETWORK SERVICE",
+	"S-1-5-32-545": "BUILTIN\\Users",
+	"S-1-5-32-546": "BUILTIN\\Guests",
+	"S-1-5-32-547": "BUILTIN\\Power Users",
+	"S-1-5-32-555": "BUILTIN\\Remote Desktop Users",
+	"S-1-15-2-1": "APPLICATION PACKAGE AUTHORITY\\ALL APPLICATION PACKAGES",
+};
+
+/** The account or group name Windows gives `sid` (LookupAccountSid, through PowerShell), or `undefined`. */
+function lookupWindowsAccountName(sid: string): Promise<string | undefined> {
+	if (process.platform !== "win32" || !/^S-1(-\d+)+$/u.test(sid)) return Promise.resolve(undefined);
+	return new Promise((done) =>
+		execFile(
+			"powershell.exe",
+			[
+				"-NoProfile",
+				"-NonInteractive",
+				"-Command",
+				`(New-Object System.Security.Principal.SecurityIdentifier('${sid}')).Translate([System.Security.Principal.NTAccount]).Value`,
+			],
+			{ windowsHide: true, timeout: 15_000, encoding: "utf8" },
+			(error, stdout) => done(error ? undefined : stdout.trim() || undefined),
+		),
+	);
+}
+
+/**
+ * `sid` as a message names it: with its name, as in `NT AUTHORITY\Authenticated Users, S-1-5-11`, or alone when
+ * Windows has no name for it.
+ */
+export async function windowsAccountLabel(sid: string): Promise<string> {
+	const name = WELL_KNOWN_WINDOWS_ACCOUNTS[sid] ?? (await lookupWindowsAccountName(sid));
+	return name === undefined ? sid : `${name}, ${sid}`;
+}
+
 /** `value` as one PowerShell argument: single-quoted, each single quote doubled. */
 function powershellWord(value: string): string {
 	return `'${value.replace(/'/gu, "''")}'`;
@@ -380,7 +427,7 @@ async function windowsFolderAboveRefusal(path: string, folder: string, st: Stats
 		case "owner":
 			return notPrivate(
 				path,
-				`${at} belongs to another account (${right.sid}), which could rename or replace what it holds`,
+				`${at} belongs to another account or group (${await windowsAccountLabel(right.sid)}), which could rename or replace what it holds`,
 				`${ABOVE_FIX} Or, as an administrator, make Administrators its owner in PowerShell with: icacls ${powershellWord(folder)} /setowner ${powershellWord("*S-1-5-32-544")}`,
 			);
 		default: {
@@ -392,8 +439,8 @@ async function windowsFolderAboveRefusal(path: string, folder: string, st: Stats
 						: `change the permissions of ${at}`;
 			return notPrivate(
 				path,
-				`another account (${right.sid}) can ${action}`,
-				`${ABOVE_FIX} Or remove that account's access in PowerShell (as an administrator if the folder isn't yours) with: icacls ${powershellWord(folder)} /inheritance:d; icacls ${powershellWord(folder)} /remove:g ${powershellWord(`*${right.sid}`)}`,
+				`another account or group (${await windowsAccountLabel(right.sid)}) can ${action}`,
+				`${ABOVE_FIX} Or remove its access in PowerShell (as an administrator if the folder isn't yours) with: icacls ${powershellWord(folder)} /inheritance:d; icacls ${powershellWord(folder)} /remove:g ${powershellWord(`*${right.sid}`)}`,
 			);
 		}
 	}

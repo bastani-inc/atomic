@@ -23,6 +23,7 @@ import {
 	worktreeStateDir,
 	writeChainMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { windowsAccountLabel } from "../../packages/coding-agent/src/core/snapshots/private-state.ts";
 import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
 import {
 	evaluateWindowsDirectoryAbove,
@@ -572,6 +573,15 @@ describe("snapshot state folders are private to this account", () => {
 		assert.equal(evaluateWindowsDirectoryAbove(madeAtTop, true), undefined);
 	});
 
+	test("a Windows refusal names a group the way icacls lists it, with its SID", async () => {
+		assert.equal(await windowsAccountLabel("S-1-5-11"), "NT AUTHORITY\\Authenticated Users, S-1-5-11");
+		assert.equal(await windowsAccountLabel("S-1-1-0"), "Everyone, S-1-1-0");
+		assert.equal(await windowsAccountLabel("S-1-5-32-545"), "BUILTIN\\Users, S-1-5-32-545");
+		assert.equal(await windowsAccountLabel("S-1-5-4"), "NT AUTHORITY\\INTERACTIVE, S-1-5-4");
+		// An account that no longer exists has no name: the SID alone.
+		assert.equal(await windowsAccountLabel("S-1-5-21-1-2-3-1001"), "S-1-5-21-1-2-3-1001");
+	});
+
 	test("on Windows, a right that lets another account remove what a folder above holds, or grant itself that, is refused", () => {
 		const users = "S-1-5-32-545";
 		const authenticated = "S-1-5-11";
@@ -640,7 +650,11 @@ describe("snapshot state folders are private to this account", () => {
 			const imageDir = join(shared, "images");
 			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
 			const refusal = refusalOf(await refusalFrom(writeChainMarker(stateDir, marker(imageDir))), shared);
-			assert.match(refusal.message, /another account \(S-1-5-32-545\) can rename or delete the folder/u);
+			assert.match(
+				refusal.message,
+				/another account or group \(BUILTIN\\Users, S-1-5-32-545\) can rename or delete the folder/u,
+			);
+			assert.match(refusal.message, /\/remove:g '\*S-1-5-32-545'/u, "the icacls command names it by SID");
 			assert.deepEqual(readdirSync(shared), []);
 			const command = /with: (icacls .*)$/u.exec(refusal.message)?.[1];
 			assert.ok(command, refusal.message);
