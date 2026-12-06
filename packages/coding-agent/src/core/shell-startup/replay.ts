@@ -334,16 +334,25 @@ export function renderZshEnvironmentFile(replayFile: string, userZdotdir: string
  */
 const POWERSHELL_ITEMS = "$ExecutionContext.SessionState.InvokeProvider.Item";
 
+/** A caught error still lands in `$Error`: take it back out, so a command's `$Error` starts as it would without this. */
+const POWERSHELL_FORGET_ERROR = "if ($Error.Count) { $Error.RemoveAt(0) }";
+
 function powerShellRemoveLine(drive: "Alias" | "Function", name: string): string {
-	return `try { ${POWERSHELL_ITEMS}.Remove(@(${powerShellQuote(`${drive}:\\${name}`)}), $false, $true, $true) } catch { }`;
+	const path = powerShellQuote(`${drive}:\\${name}`);
+	return `if (${POWERSHELL_ITEMS}.Exists(${path}, $true, $true)) { try { ${POWERSHELL_ITEMS}.Remove(@(${path}), $false, $true, $true) } catch { ${POWERSHELL_FORGET_ERROR} } }`;
 }
 
 function powerShellFunctionLine(fn: ShellFunction, isolate: boolean): string {
 	const keyword = fn.filter ? "filter" : "function";
-	if (POWERSHELL_FUNCTION_NAME.test(fn.name) && !isolate) return `${keyword} global:${fn.name} {${fn.definition}}`;
-	const block = `[ScriptBlock]::Create(${powerShellQuote(fn.definition)})`;
-	const value = fn.filter ? `$($__atomicBlock = ${block}; $__atomicBlock.IsFilter = $true; $__atomicBlock)` : block;
-	return `try { $null = ${POWERSHELL_ITEMS}.Set(@(${powerShellQuote(`Function:\\${fn.name}`)}), ${value}, $true, $true) } catch { }`;
+	if (POWERSHELL_FUNCTION_NAME.test(fn.name)) {
+		const definition = `${keyword} global:${fn.name} {${fn.definition}}`;
+		return isolate
+			? `try { . ([ScriptBlock]::Create(${powerShellQuote(definition)})) } catch { ${POWERSHELL_FORGET_ERROR} }`
+			: definition;
+	}
+	// A script block's IsFilter can't be set from a script; a `process` block runs once per input as a filter's body does.
+	const body = fn.filter ? `process {${fn.definition}}` : fn.definition;
+	return `try { $null = ${POWERSHELL_ITEMS}.Set(@(${powerShellQuote(`Function:\\${fn.name}`)}), [ScriptBlock]::Create(${powerShellQuote(body)}), $true, $true) } catch { ${POWERSHELL_FORGET_ERROR} }`;
 }
 
 /** The script PowerShell runs before each command. */
@@ -356,7 +365,7 @@ export function renderPowerShellReplay(definitions: ShellDefinitions, options: {
 		// A built-in alias the profile changed can be read-only: remove it first, as the profile had to.
 		lines.push(powerShellRemoveLine("Alias", alias.name));
 		lines.push(
-			`try { $null = ${POWERSHELL_ITEMS}.Set(@(${powerShellQuote(`Alias:\\${alias.name}`)}), ${powerShellQuote(alias.value)}, $true, $true) } catch { }`,
+			`try { $null = ${POWERSHELL_ITEMS}.Set(@(${powerShellQuote(`Alias:\\${alias.name}`)}), ${powerShellQuote(alias.value)}, $true, $true) } catch { ${POWERSHELL_FORGET_ERROR} }`,
 		);
 	}
 	return `${lines.join("\n")}\n`;
