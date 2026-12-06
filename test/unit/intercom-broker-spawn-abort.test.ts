@@ -228,10 +228,12 @@ test("a disposed start stops the broker a wrapper command runs as its own child 
 	const brokerScript = `require("node:fs").writeFileSync(${JSON.stringify(markerPath)}, String(process.pid)); setInterval(() => {}, 1000);`;
 	const wrapper = `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(brokerScript)}], { stdio: "ignore" }); setInterval(() => {}, 1000);`;
 	const controller = new AbortController();
+	// The start must still be waiting when the session is disposed: two Node processes start before the broker records
+	// itself, which a loaded runner can take longer than a short startup budget for.
 	const start = spawnBrokerIfNeeded(
 		process.execPath,
 		["-e", wrapper],
-		NEVER_READY_TIMEOUT_MS,
+		READY_TIMEOUT_MS,
 		undefined,
 		controller.signal,
 	);
