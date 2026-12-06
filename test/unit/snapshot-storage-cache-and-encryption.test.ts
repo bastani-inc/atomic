@@ -109,7 +109,7 @@ describe("CachedSnapshotObjectStore and EncryptedSnapshotObjectStore", () => {
 		const keyBytes = new Uint8Array(randomBytes(32));
 		const keyB64 = Buffer.from(keyBytes).toString("base64");
 		const keyFile = join(tempDir, "enc.key");
-		await writeFile(keyFile, keyB64);
+		await writeFile(keyFile, keyB64, { mode: 0o600 });
 
 		assert.deepEqual(
 			await loadSnapshotEncryptionKey({ mode: "aes-256-gcm" }, { [SNAPSHOT_ENCRYPTION_KEY_ENV]: keyB64 }),

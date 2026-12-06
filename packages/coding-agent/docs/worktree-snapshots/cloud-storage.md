@@ -543,7 +543,7 @@ Server-side encryption (SSE) is on by default on every cloud provider:
 
 To encrypt snapshot data chunks, manifests, and prepared base descriptors (`bases/BASE_ID.json`) before they leave the machine, opt in to AES-256-GCM client-side encryption (when enabled, Atomic rejects plaintext base descriptors with no fallback; chain heads remain plaintext—see [What stays visible with client-side encryption](#what-stays-visible-with-client-side-encryption)):
 
-1. Generate a 256-bit key and save it with owner-only permissions:
+1. Generate a 256-bit key and save it with owner-only permissions. On Linux and macOS, Atomic reads the key file only when it's a regular file you own with mode `0600`, not a link. It checks the mode and owner, not ACLs: on macOS, an ACL can still let others read a `0600` file, so check with `ls -le` that the file has none, and remove any with `chmod -N`:
 
    ```bash
    openssl rand -base64 32 > ~/.atomic/agent/snapshot.key
@@ -598,6 +598,7 @@ When client-side encryption is requested and Atomic can't apply it, Atomic store
 - `snapshots.encryption.mode` is missing or isn't `"aes-256-gcm"` or `"sse"`.
 - `"aes-256-gcm"` is set with no key from the SDK, `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, or `snapshots.encryption.keyFile`.
 - The key doesn't decode to exactly 32 bytes, or the key file can't be read.
+- On Linux and macOS, the key file is a symbolic link, isn't a regular file, has a mode other than `0600`, or is owned by another user. The message names the file and the `chmod` or `chown` that fixes it.
 - A key is set while the mode is `"sse"`, so the key would go unused.
 
 A store whose base descriptors or snapshots were written without client-side encryption can't be read with it: Atomic refuses those plaintext objects with no fallback. Use a new storage prefix when you turn client-side encryption on. See [What stays visible with client-side encryption](#what-stays-visible-with-client-side-encryption) for what remains readable in storage and on local disk.
