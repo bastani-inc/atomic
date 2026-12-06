@@ -8,7 +8,7 @@ import {
 	setKeybindings,
 	type TUI,
 } from "@bastani/atomic-tui";
-import { afterEach, beforeEach, describe, test } from "vitest";
+import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import { KeybindingsManager } from "../../packages/coding-agent/src/core/keybindings.ts";
 import {
 	type AgentPanelItem,
@@ -52,6 +52,7 @@ beforeEach(() => {
 afterEach(() => {
 	setKeybindings(previousKeys);
 	resetCapabilitiesCache();
+	vi.useRealTimers();
 });
 
 const UP = "\x1b[A";
@@ -236,6 +237,15 @@ const names = (lines: readonly string[]) =>
 /** The panel lists the newest run first: the name of the row at `index` of `count` runs. */
 const at = (index: number, count = 30) => `a${count - 1 - index}`;
 const rowsFrom = (from: number, to: number) => Array.from({ length: to - from }, (_, index) => ` ${at(from + index)}`);
+
+/**
+ * Stops the clock for a test that compares the host's panel with the in-process one. They read the rows at different
+ * moments, so with the clock running a running row's time can pass a second in one before the other.
+ */
+function stillClock(): void {
+	vi.useFakeTimers({ toFake: ["Date"] });
+	vi.setSystemTime(1_000_000_000_000);
+}
 
 /** The same panel drawn in the host's own process, as without an engine: it moves its own cursor. */
 async function localPanel(
@@ -438,6 +448,7 @@ describe("the focused agent panel the host moves the cursor in", () => {
 	});
 
 	test("a list that fits looks exactly as the panel drawn in the host's own process, at every cursor position", async () => {
+		stillClock();
 		const rows = [
 			run("run:build"),
 			run("run:lint", "input"),
@@ -529,6 +540,7 @@ describe("the focused agent panel the host moves the cursor in", () => {
 	});
 
 	test("a row whose state, time, tokens or task change is drawn anew, as the in-process panel draws it", async () => {
+		stillClock();
 		let rows: AgentPanelItem[] = [run("run:build"), run("run:lint"), run("run:tests"), run("run:docs")];
 		const p = await panelPipe(rows);
 		const local = await localPanel(rows);
