@@ -64,8 +64,8 @@ Confirm that the assistant's reply streams to stdout and `agent.prompt()` resolv
 The agent stores `AgentMessage` objects: standard LLM messages (`system`, `user`, `assistant`, and `toolResult`) plus any custom app-specific message types you declare. Because LLMs accept only standard message roles, `convertToLlm` filters or translates custom messages before each provider request:
 
 ```text
-AgentMessage[] -> transformContext() -> AgentMessage[] -> convertToLlm() -> Message[] -> LLM
-                    (optional)                           (required for custom types)
+AgentMessage[] -> transformContext() (optional) -> AgentMessage[]
+               -> convertToLlm() (custom types) -> Message[] -> LLM
 ```
 
 Each stage has one job:
@@ -107,13 +107,13 @@ prompt("Read config.json")
 ├─ message_update...
 ├─ message_end        { assistantMessage }
 ├─ tool_execution_start  { toolCallId, toolName, args }
-├─ tool_execution_update { partialResult }           // If tool streams updates
+├─ tool_execution_update { partialResult }       // If tool streams updates
 ├─ tool_execution_end    { toolCallId, result, isError, durationMs }
 ├─ message_start/end  { toolResultMessage }
 ├─ turn_end           { message, toolResults: [toolResult] }
 │
-├─ turn_start                                        // Next turn
-├─ message_start      { assistantMessage }           // LLM responds to tool result
+├─ turn_start                                    // Next turn
+├─ message_start      { assistantMessage }       // LLM uses tool result
 ├─ message_update...
 ├─ message_end
 ├─ turn_end
@@ -143,7 +143,7 @@ selected input events
 -> finishTurn              (before turn_end; decides continue / end / default)
 -> turn_end
 -> continuation check
--> prepareNextTurn / prepareNextTurnWithContext (only when starting another turn)
+-> prepareNextTurn / prepareNextTurnWithContext (only before next turn)
 -> next turn OR agent_end
 ```
 
@@ -275,7 +275,8 @@ const agent = new Agent({
   // Dynamic API key resolution (for expiring OAuth tokens; must not throw)
   getApiKey: async (provider) => refreshToken(provider),
 
-  // Transport ("auto" default, "sse", "websocket"), retries, and hooks
+  // Transport ("auto" default, "sse", "websocket", "websocket-cached"),
+  // retries, and hooks
   transport: "auto",
   maxRetryDelayMs: 60_000,
   onPayload: (payload, _model) => payload,
@@ -448,10 +449,15 @@ const readFileTool: AgentTool<typeof readFileParameters> = {
   label: "Read file",
   description: "Read a file's contents",
   parameters: readFileParameters,
-  outputSchema: obj({ path: str(), content: str() }), // Optional structuredContent schema
-  executionMode: "sequential", // Optional override ("sequential" forces the batch sequential)
+  // Optional structuredContent schema
+  outputSchema: obj({ path: str(), content: str() }),
+  // Optional override ("sequential" forces the batch sequential)
+  executionMode: "sequential",
   execute: async (_toolCallId, params, signal, onUpdate) => {
-    onUpdate?.({ content: [{ type: "text", text: "Reading..." }], details: {} });
+    onUpdate?.({
+      content: [{ type: "text", text: "Reading..." }],
+      details: {},
+    });
     const content = await readFile(params.path, { encoding: "utf8", signal });
     return {
       content: [{ type: "text", text: content }],
