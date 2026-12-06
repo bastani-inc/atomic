@@ -678,6 +678,8 @@ interface PendingTask {
 	dispatched: boolean;
 	/** Hands a long task the shared worker as its own once it has run {@link OWN_WORKER_AFTER_MS}. */
 	handOff?: ReturnType<typeof setTimeout>;
+	/** Ends the worker of a native batch its caller stopped waiting for, if it is still busy {@link NATIVE_BATCH_GRACE_MS} later. */
+	grace?: ReturnType<typeof setTimeout>;
 }
 
 /**
@@ -719,6 +721,7 @@ function spawnWorker(): Worker {
 	worker.on("message", (message: WorkerReply) => {
 		const task = worker === activeWorker ? activeTask : ownWorkers.get(worker);
 		if (!task || !message || message.id !== task.id) return;
+		clearTimeout(task.grace);
 		if (worker === activeWorker) activeTask = undefined;
 		else endOwnWorker(worker);
 		if (message.error !== undefined) {
@@ -734,6 +737,7 @@ function spawnWorker(): Worker {
 			killActiveWorker();
 			task = activeTask;
 			activeTask = undefined;
+			clearTimeout(task?.grace);
 		} else {
 			task = ownWorkers.get(worker);
 			if (!task) return;
@@ -837,13 +841,13 @@ function runWorkerTask<Op extends WorkerOp>(
 				if (!mayRunLong(task)) {
 					// The worker finishes the batch soon: its answer then frees it for the next task, and is dropped.
 					task.settle(outcome);
-					const grace = setTimeout(() => {
+					task.grace = setTimeout(() => {
 						if (activeTask !== task) return;
 						activeTask = undefined;
 						killActiveWorker();
 						pumpQueue();
 					}, NATIVE_BATCH_GRACE_MS);
-					grace.unref?.();
+					task.grace.unref?.();
 					return;
 				}
 				activeTask = undefined;

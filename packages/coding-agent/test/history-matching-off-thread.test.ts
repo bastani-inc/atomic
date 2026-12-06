@@ -128,6 +128,49 @@ describe("history:// pattern matching off the engine thread (#7111)", () => {
 		}
 	}, 120_000);
 
+	it("lets go of a native batch its caller stopped waiting for as soon as its worker answers", async () => {
+		const nativePath = nativeSearchBindingPath();
+		assert.ok(nativePath, "the native search engine is installed");
+		const text = "lorem ipsum dolor 12345\n".repeat(400);
+		const options = { pattern: "dolor \\d+", ignoreCase: false, multiline: false, contextBefore: 0, contextAfter: 0 };
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			const controller = new AbortController();
+			const stopped = matchLinesNativeInWorker(text, options, nativePath, 120_000, controller.signal);
+			controller.abort(new Error("stopped by the caller"));
+			await assert.rejects(stopped, /stopped by the caller/);
+			// The next batch runs on the same worker once it has answered the stopped one.
+			const next = await matchLinesNativeInWorker(text, options, nativePath, 120_000);
+			assert.ok("lineNumbers" in next && next.lineNumbers.length === 400);
+			assert.equal(vi.getTimerCount(), 0, "a timer still holds the stopped batch");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("ends the worker of a stopped native batch that has not answered after the grace, and the next batch runs", async () => {
+		const nativePath = nativeSearchBindingPath();
+		assert.ok(nativePath, "the native search engine is installed");
+		const text = "lorem ipsum dolor 12345\n".repeat(400);
+		const options = { pattern: "dolor \\d+", ignoreCase: false, multiline: false, contextBefore: 0, contextAfter: 0 };
+		const ended = vi.spyOn(Worker.prototype, "terminate");
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			const controller = new AbortController();
+			const stopped = matchLinesNativeInWorker(text, options, nativePath, 120_000, controller.signal);
+			controller.abort(new Error("stopped by the caller"));
+			// Ten seconds pass before the engine thread reads the worker's answer.
+			vi.advanceTimersByTime(10_000);
+			await assert.rejects(stopped, /stopped by the caller/);
+			assert.equal(ended.mock.calls.length, 1, "the busy worker is ended once its grace is over");
+			const next = await matchLinesNativeInWorker(text, options, nativePath, 120_000);
+			assert.ok("lineNumbers" in next && next.lineNumbers.length === 400);
+		} finally {
+			vi.useRealTimers();
+			ended.mockRestore();
+		}
+	});
+
 	it("gives exactly the line numbers the engine thread gives, for the same text and pattern", async () => {
 		const native = loadNativeSearchBinding();
 		const nativePath = nativeSearchBindingPath();
