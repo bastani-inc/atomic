@@ -776,6 +776,12 @@ export interface GrepResult {
 }
 
 /**
+ * True when `path` itself (a link is not followed) has an extended POSIX access ACL, false when it has none or its
+ * file system has no POSIX ACLs. Runs on a worker thread. Throws on any other failure, and off Linux.
+ */
+export declare function hasExtendedPosixAcl(path: string): Promise<boolean>
+
+/**
  * Quick check if content matches a pattern.
  *
  * # Arguments

@@ -54,6 +54,7 @@ const EXPECTED_NATIVE_EXPORTS = [
 	"fsyncDescriptor",
 	"glob",
 	"grep",
+	"hasExtendedPosixAcl",
 	"hasMatch",
 	"holdProcessDescendants",
 	"holdWindowsProcessExit",
