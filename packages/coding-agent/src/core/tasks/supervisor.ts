@@ -1,4 +1,5 @@
 import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
+import { appendFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import type { AgentMessage } from "@bastani/atomic-agent-core";
 import type * as native from "@bastani/atomic-natives";
@@ -1108,6 +1109,14 @@ const MAX_PENDING_EVENTS = 256;
 function markDrainUnapplied(actor: native.TaskSupervisor, lease: native.SubscriptionLease): void {
 	(actor as Partial<Pick<native.TaskSupervisor, "markSubscriptionFailed">>).markSubscriptionFailed?.call(actor, lease);
 }
+/** Measurement builds only: one JSON line per subscription reset, to ATOMIC_TASK_RESET_LOG. */
+const TASK_RESET_LOG = process.env.ATOMIC_TASK_RESET_LOG;
+function logTaskReset(kind: string, events: number, queued: number, owner: string): void {
+	if (!TASK_RESET_LOG) return;
+	try {
+		appendFileSync(TASK_RESET_LOG, `${JSON.stringify({ t: Date.now(), kind, events, queued, owner })}\n`);
+	} catch {}
+}
 export class TaskSubscription {
 	#native: native.TaskSupervisor;
 	#lease: native.SubscriptionLease;
@@ -1252,6 +1261,13 @@ export class TaskSubscription {
 		}
 		const overflow = this.#queue.length > MAX_PENDING_EVENTS;
 		const reset = drained.value.reset || overflow;
+		if (reset)
+			logTaskReset(
+				drained.value.reset ? "journal" : "reader",
+				events.length,
+				this.#queue.length,
+				this.#snapshot.ownerId,
+			);
 		if (reset) {
 			this.#queue = [];
 			this.#epoch++;
