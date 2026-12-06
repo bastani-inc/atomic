@@ -344,3 +344,53 @@ describe("a wait-mode error says how to start new work only for a tool that has 
 		}
 	});
 });
+
+describe("the schema a model reads says which fields a call needs and which only a wait takes (#7188)", () => {
+	type Property = { description?: string; type?: string; properties?: Record<string, Property> };
+	const properties = (tool: ToolDefinition) =>
+		(tool.parameters as { properties: Record<string, Property> }).properties;
+
+	test("each tool's main field is required to run it, and left out only to wait", () => {
+		for (const [tool, key] of [
+			[bash, "command"],
+			[powershell, "command"],
+			[read, "path"],
+			[search, "pattern"],
+		] as const) {
+			const field = properties(tool)[key];
+			assert.equal(field?.type, "string", `${tool.name}.${key}`);
+			assert.match(
+				field?.description ?? "",
+				/required (?:to run one|for every (?:read|search))/i,
+				`${tool.name}.${key}`,
+			);
+			assert.match(
+				field?.description ?? "",
+				/leave it out only to wait for a .* \(action "wait"\)\.$/i,
+				`${tool.name}.${key}`,
+			);
+		}
+	});
+
+	test("action, id and budgetMs are for waits only, and a strict provider may send them as null", () => {
+		for (const tool of [bash, powershell, read, search]) {
+			const fields = properties(tool);
+			assert.match(fields.action?.description ?? "", /^Leave out \(or null\) /, `${tool.name}.action`);
+			assert.match(
+				fields.id?.description ?? "",
+				/^Only with action "wait": .* Leave out \(or null\) otherwise\.$/,
+				`${tool.name}.id`,
+			);
+			assert.match(
+				fields.budgetMs?.description ?? "",
+				/^Only with action "wait"[,;] .*leave out \(or null\) otherwise\. /,
+				`${tool.name}.budgetMs`,
+			);
+			assert.match(
+				fields.wait?.properties?.budgetMs?.description ?? "",
+				/Only for foreground; with background, leave it out or use 0\.$/,
+				`${tool.name}.wait.budgetMs`,
+			);
+		}
+	});
+});
