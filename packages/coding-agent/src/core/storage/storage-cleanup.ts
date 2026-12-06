@@ -5,6 +5,7 @@ import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { SqliteDatabase, SqliteExecutor, SqliteRow } from "./database.js";
 import { postgresDialect } from "./dialect.js";
+import { fileIdentityAsync } from "./file-identity.js";
 import * as nodeSqlite from "./node-sqlite.js";
 import { openNodeSqliteDatabase } from "./node-sqlite.js";
 import { POSTGRES_STORAGE_IDENTIFIER_SUFFIXES } from "./prefix.js";
@@ -548,6 +549,8 @@ export async function cleanUpSqliteStore(path: string, options: SqliteCleanupOpt
 	const fileBefore = await sizeOf(file);
 	if (fileBefore === 0) return { kind: "missing", steps: [] };
 	const beforeBytes = await storeBytes(file);
+	// The file this cleanup plans for: a rewrite runs on it, and is refused if another file has taken its place.
+	const identity = await fileIdentityAsync(file);
 	// Removal steps that run need a connection that writes; planning them, and deciding, only read.
 	let writer: SqliteDatabase | undefined;
 	let steps: StorageCleanupStepReport[];
@@ -602,7 +605,8 @@ export async function cleanUpSqliteStore(path: string, options: SqliteCleanupOpt
 	} finally {
 		await writer?.close();
 	}
-	if (method === "rewrite") return { steps, ...(await rewriteSqliteStore(path, beforeBytes, options.onRewrite)) };
+	if (method === "rewrite")
+		return { steps, ...(await rewriteSqliteStore(file, identity, beforeBytes, options.onRewrite)) };
 	// The file shrinks once a checkpoint has copied every step into it; a session still reading older pages delays that.
 	const shrunk = Math.max(0, fileBefore - (await sizeOf(file)));
 	const freedPages = reclaim?.freedPages ?? 0;
@@ -621,18 +625,24 @@ export async function cleanUpSqliteStore(path: string, options: SqliteCleanupOpt
 
 type RewriteOutcome = Exclude<SqliteCleanupOutcome, { kind: "missing" | "planned" }>;
 
-/** The one-time rewrite of {@link cleanUpSqliteStore}, under the store's open lock held exclusively. */
+/**
+ * The one-time rewrite of {@link cleanUpSqliteStore}, of `planned`, the file the cleanup checked (links resolved), under
+ * its open lock held exclusively. Refused as `changed` when another file has taken that file's place (`identity`, its
+ * file identity when the cleanup started), whatever a link that led to it leads to now.
+ */
 async function rewriteSqliteStore(
-	path: string,
+	planned: string,
+	identity: string | undefined,
 	beforeBytes: number,
 	onRewrite: ((rewrite: PlannedRewrite) => void) | undefined,
 ): Promise<RewriteOutcome> {
-	const lock = await storeLocks.takeExclusiveSqliteOpenLock?.(path);
+	const lock = await storeLocks.takeExclusiveSqliteOpenLock?.(planned);
 	if (lock === undefined) return { kind: "unknown-use" };
-	if (lock === null) return { kind: "in-use", processes: await writerProcesses(path) };
+	if (lock === null) return { kind: "in-use", processes: await writerProcesses(planned) };
 	try {
 		// The file the lock is for, links resolved: the open below fails unless it reaches that very file.
 		const file = lock.target;
+		if (file !== planned || lock.file !== identity) return { kind: "changed" };
 		let database: SqliteDatabase;
 		try {
 			database = await openNodeSqliteDatabase(file, { busyTimeoutMs: 2_000, openLockHeld: lock });

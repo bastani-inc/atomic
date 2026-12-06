@@ -10,6 +10,7 @@ import {
 	renameSync,
 	statSync,
 	symlinkSync,
+	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -395,6 +396,57 @@ describe("atomic storage cleanup", () => {
 			writer?.close();
 		}
 	});
+
+	test("a link pointed elsewhere after the plan still rewrites the file the plan checked", async () => {
+		const planned = join(root, "planned.sqlite");
+		const other = join(root, "other.sqlite");
+		await storeWithFreeSpace(planned);
+		await storeWithFreeSpace(other);
+		const otherBytes = readFileSync(other);
+		const link = join(root, "linked.sqlite");
+		symlinkSync(planned, link);
+		const retarget: StorageCleanupStep = {
+			label: "nothing",
+			async plan() {
+				return { count: 0 };
+			},
+			async run() {
+				unlinkSync(link);
+				symlinkSync(other, link);
+				return { count: 0 };
+			},
+		};
+		const result = await cleanUpSqliteStore(link, { steps: [retarget] });
+		assert.equal(result.kind, "cleaned");
+		assert.ok(statSync(planned).size < 2 * MEBIBYTE, `still ${statSync(planned).size} bytes`);
+		assert.deepEqual(readFileSync(other), otherBytes, "the file the link leads to now is as it was");
+	});
+
+	// Windows refuses to rename a file a connection has open.
+	test.skipIf(process.platform === "win32")(
+		"a rewrite is refused, changing nothing, when another file took the planned file's place",
+		async () => {
+			const path = join(root, "sessions.sqlite");
+			const replacement = join(root, "replacement.sqlite");
+			await storeWithFreeSpace(path);
+			await storeWithFreeSpace(replacement);
+			const bytes = readFileSync(replacement);
+			const replace: StorageCleanupStep = {
+				label: "nothing",
+				async plan() {
+					return { count: 0 };
+				},
+				async run() {
+					renameSync(path, join(root, "moved.sqlite"));
+					renameSync(replacement, path);
+					return { count: 0 };
+				},
+			};
+			const result = await cleanUpSqliteStore(path, { steps: [replace] });
+			assert.equal(result.kind, "changed");
+			assert.deepEqual(readFileSync(path), bytes);
+		},
+	);
 
 	test("an open under the lock changes nothing in a file put at the locked path", async () => {
 		const path = join(root, "sessions.sqlite");
