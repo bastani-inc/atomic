@@ -216,7 +216,7 @@ describe("the one notice a session shows about its worktree snapshot when it ope
 			assert.equal(event.report.why, "error");
 			assert.equal(
 				event.notice,
-				`The worktree snapshot was not restored: ${event.report.message} The conversation continues with the files as they are.`,
+				`The worktree snapshot was not restored, and the conversation continues with the files as they are: ${event.report.message}`,
 			);
 		}
 	});

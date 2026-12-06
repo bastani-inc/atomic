@@ -160,7 +160,7 @@ async function openNoticeText(
 		case "no-storage":
 			return report.error?.message ?? report.message;
 		case "error":
-			return `The worktree snapshot was not restored: ${report.message} The conversation continues with the files as they are.`;
+			return `The worktree snapshot was not restored, and the conversation continues with the files as they are: ${report.message}`;
 		default:
 			return report.message;
 	}
@@ -201,7 +201,16 @@ async function isSnapshotWorktree(options: {
 			sdk: options.snapshots,
 			requireStorageWhenEnabled: false,
 		});
-		const { stateDir } = await resolveWorktreeStateDir(config.imageDir, options.cwd);
+		return await hasWorktreeMarker(config.imageDir, options.cwd);
+	} catch {
+		return true;
+	}
+}
+
+/** Whether `imageDir` holds the marker of a worktree mounted at `cwd`; `true` when that can't be read, so a save reports why. */
+async function hasWorktreeMarker(imageDir: string, cwd: string): Promise<boolean> {
+	try {
+		const { stateDir } = await resolveWorktreeStateDir(imageDir, cwd);
 		return (await readChainMarker(stateDir)) !== undefined;
 	} catch {
 		return true;
@@ -233,7 +242,7 @@ export function announceSessionSnapshots(
 }
 
 function saveFailedNotice(error: SnapshotError): string {
-	return `The worktree snapshot was not saved: ${error.message} Atomic tries again after the next turn that changes files.`;
+	return `The worktree snapshot was not saved; Atomic tries again after the next turn that changes files: ${error.message}`;
 }
 
 async function recordSessionSnapshotPointer(
@@ -447,6 +456,7 @@ export async function saveSnapshotAtSessionEnd(
 export async function saveTurnEndSnapshotIfEnabled(this: AgentSession, _message: AssistantMessage): Promise<void> {
 	const internal = this as unknown as AgentSessionInternalSurface;
 	let active = false;
+	let imageDir: string | undefined;
 	try {
 		const config = await resolveEffectiveSnapshotConfig({
 			cwd: internal._cwd,
@@ -456,11 +466,14 @@ export async function saveTurnEndSnapshotIfEnabled(this: AgentSession, _message:
 			requireStorageWhenEnabled: false,
 		});
 		active = config.active;
+		imageDir = config.imageDir;
 	} catch {
 		// Settings that do not resolve were reported when the session opened; nothing is saved.
 	}
 	// Off, or on without valid storage: nothing is written and nothing is repeated; the open notice said why.
-	if (!active) return;
+	if (!active || imageDir === undefined) return;
+	// A folder that isn't a snapshot worktree has nothing to save; the open notice said how to make one.
+	if (!(await hasWorktreeMarker(imageDir, internal._cwd))) return;
 	// Where a save would detach the worktree, or its image folder can't make a quick copy, the session saves when it
 	// sleeps or closes instead; status says so.
 	const turnEnd = await turnEndSnapshotSupport({

@@ -112,8 +112,10 @@ describe("worktree snapshots never stop a session from opening, and say each pro
 		assert.equal(events.length, 1);
 		const [opened] = events;
 		assert.ok(opened?.type === "snapshot_restored");
-		assert.match(opened.notice ?? "", /^The worktree snapshot was not restored: /);
-		assert.match(opened.notice ?? "", /The conversation continues with the files as they are\.$/);
+		assert.equal(
+			opened.notice,
+			`The worktree snapshot was not restored, and the conversation continues with the files as they are: ${snapshotRestore.error?.message}`,
+		);
 		assert.deepEqual(hostNoticeForEvent(opened, undefined), { level: "warning", text: `Warning: ${opened.notice}` });
 	});
 
@@ -183,8 +185,10 @@ describe("worktree snapshots never stop a session from opening, and say each pro
 		const failures = events.filter((event) => event.type === "snapshot_save_failed");
 		assert.equal(failures.length, 1);
 		assert.ok(failures[0]?.type === "snapshot_save_failed");
-		assert.match(failures[0].notice ?? "", /^The worktree snapshot was not saved: /);
-		assert.match(failures[0].notice ?? "", /tries again after the next turn that changes files\.$/);
+		assert.equal(
+			failures[0].notice,
+			`The worktree snapshot was not saved; Atomic tries again after the next turn that changes files: ${first.error.message}`,
+		);
 
 		const manual = await runSessionSnapshotSave(internal, { reason: "manual" });
 		assert.equal(manual.saved, false);
@@ -212,6 +216,49 @@ describe("worktree snapshots never stop a session from opening, and say each pro
 			notice,
 			/`atomic snapshots init --base <baseId> --worktree <empty-folder>` and open Atomic in that folder\.$/,
 		);
+	});
+
+	test("snapshots on in a folder that is not a snapshot worktree: turn ends save nothing and add no notice", async () => {
+		const storageDir = makeTempDir("atomic-snap-open-store-");
+		const checkpoints: string[] = [];
+		const { session, cwd, agentDir, faux } = await openSession({
+			on: true,
+			storage: pathToFileURL(storageDir).href,
+			mountController: {
+				mount: async () => {},
+				unmount: async () => {},
+				checkpoint: async (context) => {
+					checkpoints.push(context.mountPoint);
+					throw new Error("a folder that is not a snapshot worktree has nothing to checkpoint");
+				},
+			},
+		});
+		const events = snapshotEvents(session);
+		announceSessionSnapshots(session);
+		assert.equal(events.length, 1);
+		const storageBefore = filesUnder(storageDir);
+		const agentDirBefore = filesUnder(agentDir);
+		faux.setResponses([
+			fauxAssistantMessage([fauxToolCall("write", { path: join(cwd, "one.txt"), content: "one\n" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage([fauxText("wrote one")]),
+			fauxAssistantMessage([fauxToolCall("write", { path: join(cwd, "two.txt"), content: "two\n" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage([fauxText("wrote two")]),
+		]);
+		await session.prompt("write one");
+		await session.prompt("write two");
+
+		assert.ok(existsSync(join(cwd, "two.txt")), "the session kept working");
+		assert.deepEqual(
+			events.map((event) => event.type),
+			["snapshot_restored"],
+		);
+		assert.deepEqual(checkpoints, []);
+		assert.deepEqual(filesUnder(storageDir), storageBefore);
+		assert.deepEqual(filesUnder(agentDir), agentDirBefore);
 	});
 
 	test("snapshots off: the session opens without a notice and nothing is written", async () => {
