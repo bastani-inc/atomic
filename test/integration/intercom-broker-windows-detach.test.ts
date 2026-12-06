@@ -455,13 +455,15 @@ describe.skipIf(process.platform !== "win32")("Windows direct broker detachment 
 				`process.env.ATOMIC_CODING_AGENT_DIR = ${JSON.stringify(agentDir)};`,
 				"delete process.env.PI_CODING_AGENT_DIR;",
 				'import { spawn } from "node:child_process";',
-				'import { readFileSync, writeFileSync } from "node:fs";',
+				'import { readFileSync, renameSync, writeFileSync } from "node:fs";',
 				`import { spawnBrokerIfNeeded } from ${JSON.stringify(SPAWN_ENTRY)};`,
 				`import { getBrokerPidPath } from ${JSON.stringify(join(INTERCOM_DIR, "broker/paths.ts"))};`,
 				`await spawnBrokerIfNeeded("npx", ["--no-install", "tsx"], 30_000, ${JSON.stringify(INTERCOM_DIR)});`,
 				'const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", windowsHide: true });',
 				`const brokerPid = Number(readFileSync(getBrokerPidPath(${JSON.stringify(agentDir)}), "utf8").trim());`,
-				`writeFileSync(${JSON.stringify(readyFile)}, JSON.stringify({ enginePid: process.pid, brokerPid, otherPid: other.pid }));`,
+				// Written whole under another name, then renamed: the test reads it as soon as it exists.
+				`writeFileSync(${JSON.stringify(`${readyFile}.tmp`)}, JSON.stringify({ enginePid: process.pid, brokerPid, otherPid: other.pid }));`,
+				`renameSync(${JSON.stringify(`${readyFile}.tmp`)}, ${JSON.stringify(readyFile)});`,
 				// Hang deliberately: ignore stdin end so graceful shutdown hits the grace escalation path.
 				"process.stdin.resume();",
 				"setInterval(() => {}, 1000);",
@@ -629,7 +631,9 @@ describe.skipIf(process.platform !== "win32")("Windows direct broker detachment 
 					"    uint style = hwnd != IntPtr.Zero ? (uint)GetWindowLong(hwnd, GWL_STYLE) : 0;",
 					"    bool hasWsVisible = (style & WS_VISIBLE) != 0;",
 					"    bool isWinVis = hwnd != IntPtr.Zero && IsWindowVisible(hwnd);",
-					'    File.WriteAllText(args[0], "{\\"hwnd\\":" + hwnd.ToInt64() + ",\\"styleHex\\":\\"0x" + style.ToString("X8") + "\\",\\"hasWsVisible\\":" + hasWsVisible.ToString().ToLowerInvariant() + ",\\"isWindowVisible\\":" + isWinVis.ToString().ToLowerInvariant() + "}");',
+					// Written whole under another name, then moved: the test reads it as soon as it exists.
+					'    File.WriteAllText(args[0] + ".tmp", "{\\"hwnd\\":" + hwnd.ToInt64() + ",\\"styleHex\\":\\"0x" + style.ToString("X8") + "\\",\\"hasWsVisible\\":" + hasWsVisible.ToString().ToLowerInvariant() + ",\\"isWindowVisible\\":" + isWinVis.ToString().ToLowerInvariant() + "}");',
+					'    File.Move(args[0] + ".tmp", args[0]);',
 					"    return 0;",
 					"  }",
 					"}",
