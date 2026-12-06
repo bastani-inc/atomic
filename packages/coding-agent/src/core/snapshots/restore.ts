@@ -126,27 +126,25 @@ export function localImageUntouched(
 /**
  * The stamp of the detached Windows or macOS image at `imagePath` when its files show it is untouched although its stamp
  * moved (detaching rewrites the image's own bookkeeping): attached read-only at a private folder, it shows exactly the
- * listing recorded for `marker`'s generation, it is the file the marker names, and the attach left it unchanged.
- * `undefined` whenever that can't be shown, so the caller keeps refusing.
+ * listing `expectedDigest`, it is the file `expectedFile` names (same device and inode), and the attach left it
+ * unchanged. `undefined` whenever that can't be shown, so the caller keeps its stricter rule.
  */
-export async function detachedImageShowsRecordedFiles(
+export async function detachedImageShowsListing(
 	imagePath: string,
 	format: WorktreeImageFormat,
-	marker: WorktreeChainMarker,
+	expectedDigest: string | undefined,
+	expectedFile: Pick<BackingFileStatStamp, "dev" | "ino"> | undefined,
 	signal: AbortSignal | undefined,
 ): Promise<BackingFileStatStamp | undefined> {
-	if (marker.worktreeListingDigest === undefined || marker.imageStamp === undefined) return undefined;
-	if (resolve(marker.imagePath) !== resolve(imagePath)) return undefined;
+	if (expectedDigest === undefined || expectedFile === undefined) return undefined;
 	const before = await readBackingFileStamp(imagePath).catch(() => undefined);
-	if (before === undefined || before.dev !== marker.imageStamp.dev || before.ino !== marker.imageStamp.ino) {
-		return undefined;
-	}
+	if (before === undefined || before.dev !== expectedFile.dev || before.ino !== expectedFile.ino) return undefined;
 	const folder = await mkdtemp(join(tmpdir(), "atomic-restore-check-"));
 	let shown = false;
 	try {
 		const detach = await attachImageReadOnly(imagePath, format, folder, signal);
 		try {
-			shown = await worktreeMatchesRecordedListing(folder, marker.worktreeListingDigest, { signal });
+			shown = await worktreeMatchesRecordedListing(folder, expectedDigest, { signal });
 		} finally {
 			await detach();
 		}
@@ -846,8 +844,13 @@ async function restoreSnapshotAttempt(
 						typeof controller.isMounted === "function" &&
 						(await controller.isMounted(mountPoint, targetImagePath))
 					) &&
-					(await detachedImageShowsRecordedFiles(targetImagePath, localFormat, localMarker, options.signal)) !==
-						undefined
+					(await detachedImageShowsListing(
+						targetImagePath,
+						localFormat,
+						localMarker.worktreeListingDigest,
+						localMarker.imageStamp,
+						options.signal,
+					)) !== undefined
 				) {
 					hasUnsavedLocalEdits = false;
 				}
@@ -1146,6 +1149,8 @@ async function restoreSnapshotAttempt(
 
 			// The image the checks below found at the path: only that file is ever moved aside, deleted or mounted again.
 			let checkedStamp: BackingFileStatStamp | undefined;
+			// Set when the image's own files, not its stamp, showed it holds the worktree's recorded generation.
+			let filesShowedCleanStamp: BackingFileStatStamp | undefined;
 			const abortKeepLocal = async (keepMessage: string): Promise<SnapshotRestoreReport> => {
 				let remountOk = true;
 				if (wasMounted && liveTargetExists) {
@@ -1191,8 +1196,17 @@ async function restoreSnapshotAttempt(
 					// Detaching on Windows and macOS rewrites the image's own bookkeeping, so there the files decide, read
 					// from a private read-only attach of the detached image.
 					const shownUntouched =
-						usesBuiltInMount && localMarker !== undefined && localMarker.chain === chain
-							? await detachedImageShowsRecordedFiles(targetImagePath, localFormat, localMarker, options.signal)
+						usesBuiltInMount &&
+						localMarker !== undefined &&
+						localMarker.chain === chain &&
+						resolve(localMarker.imagePath) === resolve(targetImagePath)
+							? await detachedImageShowsListing(
+									targetImagePath,
+									localFormat,
+									localMarker.worktreeListingDigest,
+									localMarker.imageStamp,
+									options.signal,
+								)
 							: undefined;
 					if (shownUntouched === undefined) {
 						return await abortKeepLocal(
@@ -1201,6 +1215,9 @@ async function restoreSnapshotAttempt(
 						);
 					}
 					checkedStamp = shownUntouched;
+					filesShowedCleanStamp = shownUntouched;
+				} else if (filesUnchangedAtUnmount) {
+					filesShowedCleanStamp = flushedStamp;
 				}
 			}
 
@@ -1227,9 +1244,11 @@ async function restoreSnapshotAttempt(
 					? {
 							originalStamp,
 							originalClean:
-								localMarker?.imageStamp !== undefined &&
-								resolve(localMarker.imagePath) === resolve(targetImagePath) &&
-								backingFileUnchanged(localMarker.imageStamp, originalStamp),
+								(filesShowedCleanStamp !== undefined &&
+									sameBackingFile(filesShowedCleanStamp, originalStamp)) ||
+								(localMarker?.imageStamp !== undefined &&
+									resolve(localMarker.imagePath) === resolve(targetImagePath) &&
+									backingFileUnchanged(localMarker.imageStamp, originalStamp)),
 						}
 					: {}),
 				startedAt: restoreTimeIso,
@@ -1365,7 +1384,24 @@ async function restoreSnapshotAttempt(
 					if ((statErr as NodeJS.ErrnoException)?.code !== "ENOENT") return false;
 				}
 				if (liveStamp !== undefined) {
-					if (!localImageUntouched(installedStamp, liveStamp, filesUntouched)) return false;
+					// The restored image's file, as checked: its installed stamp, or what a read-only attach showed.
+					let checkedFile = installedStamp;
+					if (!localImageUntouched(installedStamp, liveStamp, filesUntouched)) {
+						// Detaching on Windows and macOS rewrites the image's own bookkeeping: there its files decide, read
+						// from a private read-only attach, against the listing read right after it was mounted.
+						const shown =
+							usesBuiltInMount && !fenced
+								? await detachedImageShowsListing(
+										targetImagePath,
+										localFormat,
+										mountedListing,
+										installedStamp,
+										options.signal,
+									)
+								: undefined;
+						if (shown === undefined) return false;
+						checkedFile = shown;
+					}
 					// Move it aside under a private name and delete it only once that name holds the checked file.
 					const discardPath = join(
 						dirname(targetImagePath),
@@ -1377,7 +1413,7 @@ async function restoreSnapshotAttempt(
 						return false;
 					}
 					const discarded = await readBackingFileStamp(discardPath).catch(() => undefined);
-					if (discarded === undefined || !sameBackingFile(installedStamp, discarded)) {
+					if (discarded === undefined || !sameBackingFile(checkedFile, discarded)) {
 						await moveNoReplace(discardPath, targetImagePath).catch(() => false);
 						return false;
 					}

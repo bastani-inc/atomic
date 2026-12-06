@@ -44,7 +44,12 @@ import {
 	createDefaultMountController,
 	platformImageFormat,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
-import { detachedImageShowsRecordedFiles } from "../../packages/coding-agent/src/core/snapshots/restore.js";
+import {
+	readChainMarker,
+	readRestoreMarker,
+	resolveWorktreeStateDir,
+} from "../../packages/coding-agent/src/core/snapshots/markers.js";
+import { detachedImageShowsListing } from "../../packages/coding-agent/src/core/snapshots/restore.js";
 import { chainVhdxIdentity, readVhdxIdentity } from "../../packages/coding-agent/src/core/snapshots/vhdx-identity.js";
 
 const tempDirs: string[] = [];
@@ -305,6 +310,72 @@ describe("waking a macOS worktree back in place", () => {
 	);
 });
 
+describe("a macOS restore that fails after mounting", () => {
+	test.skipIf(process.platform !== "darwin")(
+		"puts the previous image back, mounts it again and counts it clean, when the restored image is untouched",
+		async () => {
+			const root = makeTempDir("atomic-macos-rollback-");
+			const repo = makeRepo(root, ["package.json"]);
+			const snapshots = snapshotSettings(root);
+			const agentDir = join(root, "agent");
+			mkdirSync(agentDir, { recursive: true });
+			const prepared = await prepareSnapshotBase({ repoUrl: repo.url, snapshots, agentDir, env: repo.env });
+			const worktree = join(root, "a");
+			const init = await initSnapshotWorktree({
+				cwd: worktree,
+				baseId: prepared.base.baseId,
+				snapshots,
+				agentDir,
+				env: repo.env,
+			});
+			unmountLater(init.imagePath, worktree);
+			const save = () =>
+				saveSnapshot({ cwd: worktree, chain: init.chain, reason: "manual", snapshots, agentDir, env: {} });
+			writeFileSync(join(worktree, "package.json"), '{ "generation": 1 }\n');
+			assert.equal((await save()).saved, true);
+			writeFileSync(join(worktree, "package.json"), '{ "generation": 2 }\n');
+			assert.equal((await save()).saved, true);
+			const { stateDir } = await resolveWorktreeStateDir(snapshots.imageDir, worktree);
+			const markerBefore = await readChainMarker(stateDir);
+
+			// Rolling back to generation 1 publishes it as generation 3 after mounting it; a head folder nothing can
+			// write makes that publish fail after the mount succeeded.
+			const heads = join(root, "store", "heads");
+			let lockedHeads = false;
+			try {
+				const outcome = await restoreSnapshot({
+					cwd: worktree,
+					chain: init.chain,
+					generation: 1,
+					snapshots,
+					agentDir,
+					env: {},
+					onProgress: (progress) => {
+						if (progress.phase === "mount" && !lockedHeads) {
+							chmodSync(heads, 0o555);
+							lockedHeads = true;
+						}
+					},
+				}).catch((error: unknown) => ({ status: "threw" as const, error }));
+				assert.notEqual(outcome.status, "restored");
+			} finally {
+				chmodSync(heads, 0o755);
+			}
+			assert.equal(lockedHeads, true);
+			assert.equal(readFileSync(join(worktree, "package.json"), "utf8"), '{ "generation": 2 }\n');
+			assert.equal(await readRestoreMarker(stateDir), undefined);
+			const markerAfter = await readChainMarker(stateDir);
+			assert.equal(markerAfter?.generation, 2);
+			assert.notDeepEqual(
+				markerAfter?.imageStamp,
+				markerBefore?.imageStamp,
+				"the image put back is marked clean again",
+			);
+		},
+		300_000,
+	);
+});
+
 describe("detaching a macOS worktree image", () => {
 	const format = "apfs-sparseimage" as const;
 
@@ -494,7 +565,13 @@ describe("detaching a macOS worktree image", () => {
 					async () => {
 						// The folder shows nothing, so it can't match the recorded listing: the check says no.
 						assert.equal(
-							await detachedImageShowsRecordedFiles(imagePath, "apfs-sparseimage", marker, undefined),
+							await detachedImageShowsListing(
+								imagePath,
+								"apfs-sparseimage",
+								marker.worktreeListingDigest,
+								marker.imageStamp,
+								undefined,
+							),
 							undefined,
 						);
 					},
