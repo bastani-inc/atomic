@@ -449,6 +449,17 @@ export interface MessageCompanionEntry {
 	readonly data?: SessionJsonValue;
 }
 
+/**
+ * {@link SessionManager.open} on a store, without waiting for a write to the session that runs outside the session's
+ * managers (see `writeInProcess`): only that write opens it this way. Not re-exported by session-manager or the SDK.
+ */
+export let openStoredSession: (
+	store: SessionStore,
+	sessionId: string,
+	cwdOverride?: string,
+	options?: SessionOpenOptions,
+) => Promise<SessionManager>;
+
 /** Private host/builtin bridge, not re-exported by session-manager or the SDK. */
 export let appendOwnedSubagentChildRecord: (
 	manager: SessionManager,
@@ -3607,9 +3618,7 @@ export class SessionManager {
 		if (typeof pathOrStore !== "string") {
 			const store = pathOrStore;
 			const sessionId = directoryOrId!;
-			return openInProcess(store, sessionId, () =>
-				SessionManager.openStored(store, sessionId, cwdOverride, options),
-			);
+			return openInProcess(store, sessionId, () => openStoredSession(store, sessionId, cwdOverride, options));
 		}
 		const path = resolvePath(pathOrStore);
 		const directory = directoryOrId ?? dirname(path);
@@ -3619,27 +3628,23 @@ export class SessionManager {
 		return manager;
 	}
 
-	/**
-	 * @internal {@link open} on a store, without waiting for a write to the session that runs outside the session's
-	 * managers (see `writeInProcess`): only that write opens it this way.
-	 */
-	static async openStored(
-		store: SessionStore,
-		sessionId: string,
-		cwdOverride?: string,
-		options?: SessionOpenOptions,
-	): Promise<SessionManager> {
-		const opened = await readStoredSession(store, sessionId, options);
-		const header = openedHeader(opened);
-		if (header.id !== sessionId) throw new SessionIdMismatchError(sessionId, header.id);
-		const manager = new SessionManager(
-			store,
-			cwdOverride ?? header.cwd,
-			store instanceof JsonlSessionStore ? store.descriptor.location : "",
-		);
-		manager.restoreOpened(opened, store instanceof JsonlSessionStore ? await store.findFile(sessionId) : undefined);
-		if (manager.sessionFile) manager.sessionDir = dirname(manager.sessionFile);
-		return manager;
+	static {
+		openStoredSession = async (store, sessionId, cwdOverride, options) => {
+			const opened = await readStoredSession(store, sessionId, options);
+			const header = openedHeader(opened);
+			if (header.id !== sessionId) throw new SessionIdMismatchError(sessionId, header.id);
+			const manager = new SessionManager(
+				store,
+				cwdOverride ?? header.cwd,
+				store instanceof JsonlSessionStore ? store.descriptor.location : "",
+			);
+			manager.restoreOpened(
+				opened,
+				store instanceof JsonlSessionStore ? await store.findFile(sessionId) : undefined,
+			);
+			if (manager.sessionFile) manager.sessionDir = dirname(manager.sessionFile);
+			return manager;
+		};
 	}
 
 	static async continueRecent(
