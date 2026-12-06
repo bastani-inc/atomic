@@ -336,6 +336,33 @@ describe("completion notices on a slow store (#7111)", () => {
 		await vi.waitFor(() => assert.deepEqual(pendingTaskCompletionIntents(manager), []), { timeout: 5_000 });
 	});
 
+	test("closing the outbox cancels a pending retry, and a write that fails after the close schedules none (#7111)", async () => {
+		const { manager, writes } = await slowSession();
+		const admitted: string[] = [];
+		const outbox = new TaskCompletionOutbox(
+			manager,
+			() => true,
+			async (envelope) => {
+				admitted.push(envelope.completionId);
+				return undefined;
+			},
+		);
+		outbox.record(OWNER, receipt(0), "command");
+		writes.refuse = 1;
+		await outbox.flush();
+		outbox.close();
+		// A write already under way when the outbox closes fails afterwards.
+		outbox.record(OWNER, receipt(1), "command");
+		writes.refuse = 1;
+		const late = outbox.flush();
+		outbox.close();
+		await late;
+		const attempts = writes.count;
+		await delay(2_500);
+		assert.equal(writes.count, attempts, "no retry writes once closed");
+		assert.deepEqual(admitted, []);
+	});
+
 	test("a notice whose acknowledgement could not be saved is acknowledged later without another flush, and shown once (#7111)", async () => {
 		const { manager } = await slowSession();
 		const admitted: string[] = [];

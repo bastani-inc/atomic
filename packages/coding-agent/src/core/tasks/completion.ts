@@ -661,6 +661,8 @@ export class TaskCompletionOutbox {
 	private readonly retrying = new Set<boolean>();
 	private retryTimer: ReturnType<typeof setTimeout> | undefined;
 	private failuresInARow = 0;
+	/** Closed with its session's tasks: no retry runs, or is scheduled, any more. */
+	private closed = false;
 	private readonly session: SessionManager;
 	private readonly isOpen: () => boolean;
 	private readonly admit: (envelope: TaskCompletionEnvelope, restored: boolean) => Promise<AdmittedTaskCompletion>;
@@ -748,11 +750,23 @@ export class TaskCompletionOutbox {
 	}
 
 	/**
+	 * The session's tasks closed, or its task owner is replaced: no retry runs from now on, so nothing keeps this outbox,
+	 * and the session it holds, alive. A write that fails later schedules none either.
+	 */
+	close(): void {
+		this.closed = true;
+		clearTimeout(this.retryTimer);
+		this.retryTimer = undefined;
+		this.retrying.clear();
+	}
+
+	/**
 	 * A write or read failed and left notices of a restored (or live) flush waiting: run that flush again later, so they
 	 * go even when nothing else in the session asks for a flush. The wait doubles with each failure in a row, from
 	 * {@link RETRY_FIRST_MS} up to {@link RETRY_MAX_MS}. Once the session is closed, nothing runs.
 	 */
 	private retryLater(restored: boolean): void {
+		if (this.closed) return;
 		this.retrying.add(restored);
 		if (this.retryTimer !== undefined) return;
 		const wait = Math.min(RETRY_FIRST_MS * 2 ** this.failuresInARow, RETRY_MAX_MS);
