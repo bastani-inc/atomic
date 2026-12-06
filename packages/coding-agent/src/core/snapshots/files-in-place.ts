@@ -49,6 +49,12 @@ export interface TreeSyncReport {
 	 * last save, or while this ran.
 	 */
 	readonly kept: readonly string[];
+	/**
+	 * The private folder at the top of the worktree, when it stayed: it holds, under `kept/` and their own paths, files
+	 * this replaced or removed that it couldn't delete safely. That is every one when `check` found another program
+	 * using the worktree (or failed), and one a program wrote to while it was out of the way whose path is taken again.
+	 */
+	readonly keptIn?: string;
 }
 
 /** Options shared by the tree walks. */
@@ -323,7 +329,8 @@ export async function makeTreeMatch(
 		 * holds the bytes or link target saved there.
 		 */
 		readonly saved?: string;
-		readonly check?: (privateFolder: string) => Promise<void>;
+		/** Returns whether no other program uses the worktree now; see `TreeSyncReport.keptIn`. */
+		readonly check?: (privateFolder: string) => Promise<boolean>;
 	} = {},
 ): Promise<TreeSyncReport> {
 	assertHandleRelativeFilesSupported();
@@ -333,8 +340,6 @@ export async function makeTreeMatch(
 	const movedAside: MovedAside[] = [];
 	/** For a file the source holds under several names: the copy written for the first, kept in the private folder. */
 	const copiesByInode = new Map<string, string>();
-	/** What was linked in at each path, as `lstat` showed it then. */
-	const linkedIn = new Map<string, BigIntStats>();
 	let tempCount = 0;
 	let written = 0;
 	let removed = 0;
@@ -355,7 +360,8 @@ export async function makeTreeMatch(
 			const savedRoot = options.saved === undefined ? undefined : await openFolder(options.saved);
 			await mkdir(inside(destRoot, privateName), { mode: 0o700 });
 			const privateFolder = await openFolder(inside(destRoot, privateName));
-			let leftInPrivateFolder = false;
+			let keptPrivateFolder = false;
+			let alone = false;
 			const tempName = (): string => String(tempCount++);
 
 			/**
@@ -382,31 +388,64 @@ export async function makeTreeMatch(
 			};
 
 			/**
-			 * Puts an entry moved out of the way back at `rel`: where the path is free, or holds what this restore linked
-			 * in there, unchanged. Anything else there stays, and so does this entry, in the private folder.
+			 * Keeps an entry moved out of the way in the private folder, under `kept/` and its own path, instead of
+			 * removing it; the folder then stays and is reported.
+			 */
+			const keepInPrivateFolder = async (asideName: string, rel: string): Promise<void> => {
+				let folder = privateFolder;
+				const opened: FileHandle[] = [];
+				try {
+					for (const segment of [
+						"kept",
+						...parentRel(rel)
+							.split("/")
+							.filter((part) => part !== ""),
+					]) {
+						await mkdir(inside(folder, segment), { mode: 0o700 }).catch((error: unknown) => {
+							if (errorCode(error) !== "EEXIST") throw error;
+						});
+						folder = await openFolder(inside(folder, segment));
+						opened.push(folder);
+					}
+					for (let attempt = 0; ; attempt += 1) {
+						const name = attempt === 0 ? baseName(rel) : `${baseName(rel)}.${attempt}`;
+						try {
+							await link(inside(privateFolder, asideName), inside(folder, name));
+							break;
+						} catch (error) {
+							if (errorCode(error) !== "EEXIST") throw error;
+						}
+					}
+					await unlink(inside(privateFolder, asideName));
+				} finally {
+					for (const handle of opened) await handle.close().catch(() => {});
+				}
+				keptPrivateFolder = true;
+			};
+
+			/**
+			 * Puts an entry moved out of the way back at `rel` where the path is free. Where anything is there by now,
+			 * both stay: that, and this entry in the private folder (see `keepInPrivateFolder`).
 			 */
 			const putBack = async (asideName: string, rel: string): Promise<void> => {
 				kept.add(rel);
 				const asidePath = inside(privateFolder, asideName);
 				const back = await withFolderAt(destRoot, parentRel(rel), async (folder) => {
-					const path = inside(folder, baseName(rel));
-					const there = await lstatBig(path);
-					if (there === undefined) {
-						try {
-							await link(asidePath, path);
-						} catch (error) {
-							if (errorCode(error) === "EEXIST") return false;
-							throw error;
-						}
-						await unlink(asidePath);
-						return true;
+					try {
+						await link(asidePath, inside(folder, baseName(rel)));
+					} catch (error) {
+						if (errorCode(error) === "EEXIST") return false;
+						throw error;
 					}
-					const ours = linkedIn.get(rel);
-					if (ours === undefined || !sameEntry(there, ours)) return false;
-					await rename(asidePath, path);
+					await unlink(asidePath);
 					return true;
+				}).catch((error: unknown) => {
+					// Its folder is gone or was swapped for something else: keep it here rather than follow.
+					if (errorCode(error) === "ENOENT" || (error instanceof SnapshotError && error.code === "busy"))
+						return false;
+					throw error;
 				});
-				if (!back) leftInPrivateFolder = true;
+				if (!back) await keepInPrivateFolder(asideName, rel);
 			};
 
 			/**
@@ -440,7 +479,6 @@ export async function makeTreeMatch(
 			const linkIn = async (temp: string, folder: FileHandle, name: string, rel: string): Promise<boolean> => {
 				try {
 					await link(inside(privateFolder, temp), inside(folder, name));
-					linkedIn.set(rel, await lstat(inside(privateFolder, temp), { bigint: true }));
 					return true;
 				} catch (error) {
 					if (errorCode(error) !== "EEXIST") throw error;
@@ -614,23 +652,24 @@ export async function makeTreeMatch(
 			 * Compares each entry moved out of the way with what was seen when it moved: one a program wrote through a
 			 * handle it still had open goes back to its path and is reported. The rest, and the private folder, go.
 			 */
-			const settleMovedAside = async (): Promise<void> => {
+			/**
+			 * Compares each entry moved out of the way again: a changed one goes back (see `putBack`). Unchanged ones go,
+			 * unless another program may still hold one open (`keepAll`): then they stay in the private folder too.
+			 */
+			const settleMovedAside = async (keepAll: boolean): Promise<void> => {
 				for (const entry of movedAside) {
 					const asidePath = inside(privateFolder, entry.name);
 					if ((await lstatBig(asidePath)) === undefined) continue;
-					if (await unchanged(asidePath, entry.rel, entry.seen)) await unlink(asidePath);
-					else await putBack(entry.name, entry.rel);
+					if (!(await unchanged(asidePath, entry.rel, entry.seen))) await putBack(entry.name, entry.rel);
+					else if (keepAll) await keepInPrivateFolder(entry.name, entry.rel);
+					else await unlink(asidePath);
 				}
 				for (const temp of new Set(copiesByInode.values())) {
 					await unlink(inside(privateFolder, temp)).catch(() => {});
 				}
 				await privateFolder.close().catch(() => {});
 				await savedRoot?.close().catch(() => {});
-				if (leftInPrivateFolder) {
-					kept.add(privateName);
-					return;
-				}
-				await rmdir(inside(destRoot, privateName));
+				if (!keptPrivateFolder) await rmdir(inside(destRoot, privateName));
 			};
 
 			try {
@@ -640,13 +679,18 @@ export async function makeTreeMatch(
 					await destRoot.chmod(permissionBits(sourceTop));
 				}
 				options.onProgress?.(done);
-				await options.check?.(privateName);
+				alone = (await options.check?.(privateName)) ?? true;
 			} catch (error) {
-				await settleMovedAside().catch(() => {});
+				await settleMovedAside(true).catch(() => {});
 				throw error;
 			}
-			await settleMovedAside();
-			return { written, removed, kept: [...kept].sort() };
+			await settleMovedAside(!alone);
+			return {
+				written,
+				removed,
+				kept: [...kept].sort(),
+				...(keptPrivateFolder ? { keptIn: privateName } : {}),
+			};
 		}),
 	);
 }
