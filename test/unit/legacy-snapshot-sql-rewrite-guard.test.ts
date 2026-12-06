@@ -3,7 +3,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
-import type { LegacyEntryRow } from "../../packages/coding-agent/src/core/snapshots/legacy-cleanup.js";
+import {
+	type LegacyEntryRow,
+	sweepLegacySessionInSql,
+} from "../../packages/coding-agent/src/core/snapshots/legacy-cleanup.js";
 import { createLegacySqlSweepAdapter } from "../../packages/coding-agent/src/core/snapshots/legacy-sql-adapter.js";
 import type { SqliteDatabase } from "../../packages/coding-agent/src/core/storage/database.js";
 import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
@@ -100,6 +103,68 @@ describe("replacing a 0.10.31 snapshot entry that is stored in chunks", () => {
 		await db.run("DELETE FROM session_entries WHERE session_id = 's' AND seq = 1");
 		assert.equal(await replace(db, rows), 0);
 		assert.equal(await entryType(db), undefined);
+	});
+});
+
+describe("where the background clearing stands, as an earlier Atomic's progress table records it", () => {
+	async function stateAfter(rows: readonly (readonly [string, number, number])[]) {
+		const db = await legacyDatabase();
+		for (const [source, watermark, through] of rows) {
+			await db.run("INSERT INTO snapshot_index_sources VALUES (?, ?, ?)", source, watermark, through);
+		}
+		return createLegacySqlSweepAdapter(db).readState();
+	}
+
+	test("no walk is in progress until one is recorded", async () => {
+		const state = await stateAfter([]);
+		assert.equal(state.persisted, true);
+		assert.equal(state.cycle, undefined);
+		assert.equal(state.clean, undefined);
+	});
+
+	test("a walk in progress counts the entries it left only when that count is from the same walk", async () => {
+		assert.deepEqual(
+			(
+				await stateAfter([
+					["atomic-legacy-sweep:cycle", 100, 40],
+					["atomic-legacy-sweep:skipped", 100, 3],
+				])
+			).cycle,
+			{ startedAt: 100, cursor: 40, skipped: 3 },
+		);
+		assert.deepEqual(
+			(
+				await stateAfter([
+					["atomic-legacy-sweep:cycle", 100, 40],
+					["atomic-legacy-sweep:skipped", 99, 3],
+				])
+			).cycle,
+			{ startedAt: 100, cursor: 40, skipped: 0 },
+			"a count left by an earlier walk",
+		);
+	});
+
+	test("the last clean walk is reported with its start and end", async () => {
+		assert.deepEqual((await stateAfter([["atomic-legacy-sweep:clean", 50, 60]])).clean, {
+			startedAt: 50,
+			completedAt: 60,
+		});
+	});
+});
+
+describe("clearing a session that holds no old snapshot entry", () => {
+	test("replaces nothing and touches no session", async () => {
+		const db = await legacyDatabase();
+		await db.run(
+			"INSERT INTO session_entries VALUES ('s', 1, 'm1', ?, 0)",
+			JSON.stringify({ type: "message", id: "m1", parentId: null, timestamp: at }),
+		);
+		assert.deepEqual(await sweepLegacySessionInSql(createLegacySqlSweepAdapter(db), "s"), {
+			tombstonedEntries: 0,
+			sessionsTouched: 0,
+			deletedBlobs: 0,
+			touchedSessionIds: [],
+		});
 	});
 });
 
