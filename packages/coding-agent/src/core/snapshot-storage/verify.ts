@@ -10,8 +10,9 @@
 import { randomUUID } from "node:crypto";
 import { SnapshotStoreError } from "./errors.js";
 import { extractManifestDataKeys } from "./gc.js";
+import { sleepAbortable } from "./retry.js";
 import { sha256Bytes } from "./stream-utils.js";
-import type { SnapshotObjectStore } from "./types.js";
+import { type SnapshotObjectStore, snapshotCacheNamespace } from "./types.js";
 
 export const SNAPSHOT_PROBE_KEY = ".atomic-probe";
 
@@ -30,163 +31,280 @@ export interface SnapshotStorageProbeResult {
 	readonly latencyMs: number;
 }
 
+const PROBE_RECORD_FORMAT = "atomic-storage-probe";
+const PROBE_RECORD_MAX_BYTES = 1024;
+/** Write-and-read attempts before the probe reports that it never read its own record back. */
+const PROBE_ATTEMPTS = 3;
+/** Probes of one storage location in this process run one at a time, so they never overwrite each other. */
+const probesInFlight = new Map<string, Promise<unknown>>();
+
+function probeRecord(nonce: string, writtenAt: Date): Uint8Array {
+	return new TextEncoder().encode(
+		`${JSON.stringify({ format: PROBE_RECORD_FORMAT, version: 1, nonce, writtenAt: writtenAt.toISOString() })}\n`,
+	);
+}
+
+/** Reads the nonce of a well-formed probe record (any run's), or undefined for anything else. */
+function parseProbeRecord(bytes: Uint8Array | undefined): { readonly nonce: string } | undefined {
+	if (bytes === undefined || bytes.byteLength > PROBE_RECORD_MAX_BYTES) return undefined;
+	let record: { format?: unknown; version?: unknown; nonce?: unknown; writtenAt?: unknown };
+	try {
+		record = JSON.parse(new TextDecoder().decode(bytes)) as typeof record;
+	} catch {
+		return undefined;
+	}
+	if (
+		record === null ||
+		typeof record !== "object" ||
+		record.format !== PROBE_RECORD_FORMAT ||
+		record.version !== 1 ||
+		typeof record.nonce !== "string" ||
+		typeof record.writtenAt !== "string"
+	) {
+		return undefined;
+	}
+	return Number.isFinite(Date.parse(record.writtenAt)) ? { nonce: record.nonce } : undefined;
+}
+
+/** Waits for another probe to settle, but rejects as soon as this caller's own `signal` aborts. */
+function waitUnlessAborted(running: Promise<unknown>, signal: AbortSignal | undefined): Promise<void> {
+	const settled = running.then(
+		() => undefined,
+		() => undefined,
+	);
+	if (signal === undefined) return settled;
+	signal.throwIfAborted();
+	return new Promise<void>((resolve, reject) => {
+		const onAbort = () => reject(signal.reason);
+		signal.addEventListener("abort", onAbort, { once: true });
+		void settled.then(() => {
+			signal.removeEventListener("abort", onAbort);
+			resolve();
+		});
+	});
+}
+
+function errorDetail(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
 /**
  * Overwrites and reads back one fixed probe object (`.atomic-probe`) under the configured prefix.
  * Needs ONLY read and write on the prefix (zero list, zero delete, zero container calls) so it
- * succeeds under least-privilege `sp=rcw` host credentials.
+ * succeeds under least-privilege `sp=rcw` host credentials. A store without `writeProbe` gets a unique
+ * `.probe/<nonce>` object instead, deleted afterwards.
+ *
+ * The object holds a probe record (format tag, per-run nonce, write time). Only this run's exact record read back
+ * shows the store took the write and served it: anything else is retried twice after a short random pause, which
+ * lets two machines checking one prefix at once both pass, and then reported with both rights and the likely cause.
+ * Every read-back passes `expectedSha256: null`, so no content-addressed cache layer can answer for the store.
  */
 export async function probeSnapshotStorage(
 	store: SnapshotObjectStore,
 	options?: { readonly signal?: AbortSignal },
 ): Promise<SnapshotStorageProbeResult> {
+	const location = snapshotCacheNamespace(store);
+	for (;;) {
+		const running = probesInFlight.get(location);
+		if (running === undefined) break;
+		await waitUnlessAborted(running, options?.signal);
+	}
+	const probe = probeStorageOnce(store, options?.signal);
+	probesInFlight.set(location, probe);
+	try {
+		return await probe;
+	} finally {
+		if (probesInFlight.get(location) === probe) probesInFlight.delete(location);
+	}
+}
+
+async function probeStorageOnce(
+	store: SnapshotObjectStore,
+	signal: AbortSignal | undefined,
+): Promise<SnapshotStorageProbeResult> {
 	const started = performance.now();
-	const token = `atomic-probe-${randomUUID()}`;
-	const payload = new TextEncoder().encode(`${token}\n`);
-	const expectedSha = sha256Bytes(payload);
-
-	let canWrite = false;
-	let writeError: unknown;
+	const result: ProbeResultBuilder = (fields) => ({
+		...fields,
+		storageUrl: store.url,
+		storageType: store.storageType,
+		latencyMs: Math.round(performance.now() - started),
+	});
 	const probeWriter = store as unknown as ProbeWritableStore;
-
-	try {
-		if (typeof probeWriter.writeProbe === "function") {
-			await probeWriter.writeProbe(payload, options?.signal);
-		} else {
-			// Fallback for wrapped or custom stores: create one unique probe object under `.probe/`.
-			const fallbackKey = `.probe/${randomUUID()}`;
-			await store.putIfAbsent(fallbackKey, payload, {
-				sha256: expectedSha,
-				size: payload.byteLength,
-				contentType: "application/octet-stream",
-				signal: options?.signal,
-			});
-			const readBack = await store.get(fallbackKey, { expectedSha256: expectedSha, signal: options?.signal });
-			const ok = readBack !== undefined && sha256Bytes(readBack) === expectedSha;
-			await store.deleteMany([fallbackKey], { signal: options?.signal }).catch(() => {});
-			return {
-				ok,
-				canRead: ok,
-				canWrite: true,
-				storageUrl: store.url,
-				storageType: store.storageType,
-				message: ok
-					? `Storage ${store.url} is reachable (read and write verified).`
-					: `Storage ${store.url} wrote probe object but read-back did not match.`,
-				latencyMs: Math.round(performance.now() - started),
-			};
+	const usesFixedKey = typeof probeWriter.writeProbe === "function";
+	const uniqueKeys: string[] = [];
+	/** The exact bytes of each record this check wrote, by nonce. */
+	const writtenSha = new Map<string, string>();
+	const keyFor = (nonce: string) => (usesFixedKey ? SNAPSHOT_PROBE_KEY : `.probe/${nonce}`);
+	const write = async (nonce: string, writtenAt: Date): Promise<void> => {
+		const payload = probeRecord(nonce, writtenAt);
+		writtenSha.set(nonce, sha256Bytes(payload));
+		if (usesFixedKey) {
+			await probeWriter.writeProbe!(payload, signal);
+			return;
 		}
-		canWrite = true;
-	} catch (error) {
-		writeError = error;
-	}
-
-	// Short-circuit clear container/bucket-missing, credential, or network errors rather than
-	// running a second read that could misreport a missing bucket as "can read, can't write".
-	if (!canWrite && writeError instanceof SnapshotStoreError) {
-		if (
-			writeError.code === "not-found" ||
-			writeError.code === "storage-not-found" ||
-			writeError.code === "request-rejected" ||
-			writeError.code === "credentials-missing" ||
-			writeError.code === "credentials-invalid" ||
-			writeError.code === "credentials-expired" ||
-			writeError.code === "unreachable" ||
-			writeError.code === "throttled"
-		) {
-			return {
-				ok: false,
-				canRead: false,
-				canWrite: false,
-				storageUrl: store.url,
-				storageType: store.storageType,
-				message:
-					writeError.code === "not-found"
-						? `Bucket or container for ${store.url} does not exist (or is not visible to these credentials) (not-found). Create it, or check its name in snapshots.storage.`
-						: writeError.message,
-				errorCode: writeError.code,
-				latencyMs: Math.round(performance.now() - started),
-			};
-		}
-	}
-
-	let canRead = false;
-	let readError: unknown;
-	let matched = false;
-	try {
-		const readBack = await store.get(SNAPSHOT_PROBE_KEY, {
-			expectedSha256: canWrite ? expectedSha : null,
-			signal: options?.signal,
+		uniqueKeys.push(keyFor(nonce));
+		await store.putIfAbsent(keyFor(nonce), payload, {
+			sha256: sha256Bytes(payload),
+			size: payload.byteLength,
+			contentType: "application/octet-stream",
+			signal,
 		});
-		canRead = true;
-		matched = canWrite && readBack !== undefined && sha256Bytes(readBack) === expectedSha;
-	} catch (error) {
-		readError = error;
-	}
-
-	const latencyMs = Math.round(performance.now() - started);
-
-	if (canWrite && canRead && matched) {
-		return {
+	};
+	const read = (nonce: string) => store.get(keyFor(nonce), { expectedSha256: null, signal });
+	const isOwn = (bytes: Uint8Array | undefined, nonce: string) =>
+		bytes !== undefined && sha256Bytes(bytes) === writtenSha.get(nonce);
+	const reachable = () =>
+		result({
 			ok: true,
 			canRead: true,
 			canWrite: true,
-			storageUrl: store.url,
-			storageType: store.storageType,
 			message: `Storage ${store.url} is reachable (read and write verified).`,
-			latencyMs,
-		};
-	}
+		});
 
-	if (canRead && !canWrite) {
-		const code = writeError instanceof SnapshotStoreError ? writeError.code : "unreachable";
-		const detail =
-			code === "access-denied"
-				? store.storageType === "local"
-					? `can read, can't write: directory ${store.url} is not writable (access-denied). Check filesystem permissions.`
-					: `can read, can't write: the credential lacks write (w) permission on ${store.url}`
-				: `can read, can't write: ${writeError instanceof Error ? writeError.message : String(writeError)}`;
-		return {
-			ok: false,
-			canRead: true,
-			canWrite: false,
-			storageUrl: store.url,
-			storageType: store.storageType,
-			message: detail,
-			errorCode: code,
-			latencyMs,
-		};
-	}
+	try {
+		let nonce = randomUUID();
+		let canWrite = false;
+		let writeError: unknown;
+		try {
+			await write(nonce, new Date());
+			canWrite = true;
+		} catch (error) {
+			writeError = error;
+		}
 
-	if (canWrite && !canRead) {
-		const code = readError instanceof SnapshotStoreError ? readError.code : "unreachable";
-		const detail =
-			code === "access-denied"
-				? `can write, can't read: the credential lacks read (r) permission on ${store.url}`
-				: `can write, can't read: ${readError instanceof Error ? readError.message : String(readError)}`;
-		return {
+		// Short-circuit clear container/bucket-missing, credential, or network errors rather than
+		// running a second read that could misreport a missing bucket as "can read, can't write".
+		if (!canWrite && writeError instanceof SnapshotStoreError) {
+			if (
+				writeError.code === "not-found" ||
+				writeError.code === "storage-not-found" ||
+				writeError.code === "request-rejected" ||
+				writeError.code === "credentials-missing" ||
+				writeError.code === "credentials-invalid" ||
+				writeError.code === "credentials-expired" ||
+				writeError.code === "unreachable" ||
+				writeError.code === "throttled"
+			) {
+				return result({
+					ok: false,
+					canRead: false,
+					canWrite: false,
+					message:
+						writeError.code === "not-found"
+							? `Bucket or container for ${store.url} does not exist (or is not visible to these credentials) (not-found). Create it, or check its name in snapshots.storage.`
+							: writeError.message,
+					errorCode: writeError.code,
+				});
+			}
+		}
+
+		let readBack: Uint8Array | undefined;
+		let readError: unknown;
+		let canRead = false;
+		try {
+			readBack = await read(nonce);
+			canRead = true;
+		} catch (error) {
+			readError = error;
+		}
+
+		if (canWrite && canRead) {
+			const otherProbes = new Set<string>();
+			for (let attempt = 1; ; attempt += 1) {
+				if (isOwn(readBack, nonce)) return reachable();
+				const other = parseProbeRecord(readBack);
+				if (other !== undefined && !writtenSha.has(other.nonce)) otherProbes.add(other.nonce);
+				if (attempt === PROBE_ATTEMPTS) break;
+				// Another machine's write can land between this write and read: pause briefly, then write and read again.
+				try {
+					await sleepAbortable(50 + Math.floor(Math.random() * 200), signal);
+				} catch (error) {
+					return recheckFailed(result, store, "waiting to write", error);
+				}
+				nonce = randomUUID();
+				try {
+					await write(nonce, new Date());
+				} catch (error) {
+					return recheckFailed(result, store, "writing", error);
+				}
+				try {
+					readBack = await read(nonce);
+				} catch (error) {
+					return recheckFailed(result, store, "reading", error);
+				}
+			}
+			return result({
+				ok: false,
+				canRead: true,
+				canWrite: true,
+				// Several different records from other checks mean the object keeps changing under other writers.
+				message:
+					otherProbes.size > 1
+						? `Storage ${store.url} accepted every probe write, but other machines' probe records kept replacing it: ` +
+							"another machine is probably checking the same storage at the same time. Run the check again."
+						: `Storage ${store.url} accepted every probe write, but never read one back: a proxy or cache in front of the ` +
+							"storage might be serving stale data, or dropping writes. Run the check again.",
+			});
+		}
+
+		if (canRead && !canWrite) {
+			const code = writeError instanceof SnapshotStoreError ? writeError.code : "unreachable";
+			const detail =
+				code === "access-denied"
+					? store.storageType === "local"
+						? `can read, can't write: directory ${store.url} is not writable (access-denied). Check filesystem permissions.`
+						: `can read, can't write: the credential lacks write (w) permission on ${store.url}`
+					: `can read, can't write: ${errorDetail(writeError)}`;
+			return result({ ok: false, canRead: true, canWrite: false, message: detail, errorCode: code });
+		}
+
+		if (canWrite && !canRead) {
+			return cannotReadResult(result, store, readError);
+		}
+
+		const primary = writeError ?? readError;
+		return result({
 			ok: false,
 			canRead: false,
-			canWrite: true,
-			storageUrl: store.url,
-			storageType: store.storageType,
-			message: detail,
-			errorCode: code,
-			latencyMs,
-		};
+			canWrite: false,
+			message: errorDetail(primary),
+			errorCode: primary instanceof SnapshotStoreError ? primary.code : "unreachable",
+		});
+	} finally {
+		if (uniqueKeys.length > 0) await store.deleteMany(uniqueKeys, { signal }).catch(() => {});
 	}
+}
 
-	const primary = writeError ?? readError;
-	const code = primary instanceof SnapshotStoreError ? primary.code : "unreachable";
-	return {
+type ProbeResultBuilder = (
+	fields: Omit<SnapshotStorageProbeResult, "storageUrl" | "storageType" | "latencyMs">,
+) => SnapshotStorageProbeResult;
+
+function recheckFailed(
+	result: ProbeResultBuilder,
+	store: SnapshotObjectStore,
+	stage: "waiting to write" | "writing" | "reading",
+	error: unknown,
+): SnapshotStorageProbeResult {
+	return result({
 		ok: false,
-		canRead: false,
-		canWrite: false,
-		storageUrl: store.url,
-		storageType: store.storageType,
-		message: primary instanceof Error ? primary.message : String(primary),
-		errorCode: code,
-		latencyMs,
-	};
+		canRead: true,
+		canWrite: true,
+		message: `Storage ${store.url} accepted a write and a read, but ${stage} the probe object again failed: ${errorDetail(error)}`,
+		errorCode: error instanceof SnapshotStoreError ? error.code : "unreachable",
+	});
+}
+
+function cannotReadResult(
+	result: ProbeResultBuilder,
+	store: SnapshotObjectStore,
+	readError: unknown,
+): SnapshotStorageProbeResult {
+	const code = readError instanceof SnapshotStoreError ? readError.code : "unreachable";
+	const detail =
+		code === "access-denied"
+			? `can write, can't read: the credential lacks read (r) permission on ${store.url}`
+			: `can write, can't read: ${errorDetail(readError)}`;
+	return result({ ok: false, canRead: false, canWrite: true, message: detail, errorCode: code });
 }
 
 export interface VerifySnapshotManifestsResult {

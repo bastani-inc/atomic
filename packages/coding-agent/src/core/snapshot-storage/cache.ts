@@ -1,26 +1,46 @@
 /**
  * Content-addressed local read-through disk cache for SnapshotObjectStore.
  *
- * Modeled on kopia's content cache:
- * - Every cached file enters the cache ONLY after a full download to a temporary file,
- *   full SHA-256 verification, fsync, and atomic rename, so every read is checksum-verified.
- * - Range reads on content-addressed objects are served strictly from verified cached bytes.
- * - Corrupt local cache entries are evicted automatically and re-fetched from the origin store.
- * - LRU eviction keeps total cache bytes bounded by `cacheMaxBytes`.
+ * Modeled on kopia's content cache, with restic's one cache space per repository:
+ * - Only content-addressed `data/sha256/<hex>` objects are cached, in one space per storage location,
+ *   `<cacheDir>/stores/<snapshotCacheNamespace(inner)>/`, so stores that share `cacheDir` never read each other's
+ *   entries. Keys and expected digests are validated before any cache path is built.
+ * - An object enters the cache only after a full download to a private staging file and SHA-256 verification,
+ *   followed by an atomic rename. Every read hashes the bytes it serves (full reads, the whole file around a range,
+ *   or the caller's copy); an entry that fails is deleted and fetched again from the origin store.
+ * - LRU eviction keeps the total bytes of every space under `cacheDir` bounded by `cacheMaxBytes`. Caches in one
+ *   process that share `cacheDir` share their accounting; entries a read is using are never evicted, and an object
+ *   larger than `cacheMaxBytes` is served from its staging file and never kept.
  */
 
-import { constants } from "node:fs";
-import { copyFile, mkdir, readdir, readFile, stat, unlink, utimes } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { constants, type Dirent } from "node:fs";
+import {
+	access,
+	copyFile,
+	lstat,
+	mkdir,
+	open,
+	readdir,
+	readFile,
+	rename,
+	stat,
+	unlink,
+	utimes,
+} from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { boundCacheRoot } from "./cache-root.js";
 import { SnapshotStoreError } from "./errors.js";
 import {
 	iterateSourceChunks,
-	readFileByteRange,
+	readFileRangeVerified,
 	sha256Bytes,
+	syncDirectoryBestEffort,
 	verifyFileIntegrity,
 	writeStreamToFileAtomic,
 } from "./stream-utils.js";
 import {
+	assertSha256Hex,
 	type CompareAndSwapHeadOptions,
 	type CompareAndSwapHeadResult,
 	type SnapshotByteSource,
@@ -39,6 +59,8 @@ import {
 	type SnapshotStorageKind,
 	type SnapshotTouchOptions,
 	sha256FromDataObjectKey,
+	snapshotCacheNamespace,
+	validateRelativeKey,
 } from "./types.js";
 
 export const DEFAULT_SNAPSHOT_CACHE_MAX_BYTES = 512 * 1024 * 1024;
@@ -58,45 +80,160 @@ export interface SnapshotCacheStats {
 	readonly misses: number;
 }
 
+/** Outcome of serving a read from this store's cache space; `bypass` means read from the store instead. */
+type CacheUse<T> =
+	| { readonly kind: "used"; readonly value: T }
+	| { readonly kind: "missing" }
+	| { readonly kind: "bypass" }
+	| { readonly kind: "retry" };
+
+/** Where a fill left the object: `kept` at its cache path, `staged` in a staging file deleted after use. */
+type FillOutcome = "kept" | "staged" | "missing";
+
+interface CacheEntry {
+	readonly path: string;
+	readonly size: number;
+	readonly mtimeMs: number;
+}
+
+const HEX64 = /^[0-9a-f]{64}$/u;
+const HEX2 = /^[0-9a-f]{2}$/u;
+/** Downloads and copies in progress; eviction removes ones a crashed process left behind after a day. */
+const STAGING_PREFIXES = [".atomic-fill-", ".atomic-tmp-"] as const;
+const STALE_STAGING_MS = 24 * 60 * 60 * 1000;
+
+/** Bookkeeping shared by every cache in this process that uses the same cache directory. */
+class CacheDirectoryState {
+	/** Files a reader is still using: eviction leaves them alone. */
+	readonly pins = new Map<string, number>();
+	readonly inFlightFills = new Map<string, { readonly staging: string; readonly done: Promise<FillOutcome> }>();
+	estimatedBytes: number | undefined;
+	bytesAddedSinceScan = 0;
+	/** Bytes ever added in this process; a scan compares it before and after to catch fills it didn't list. */
+	bytesAddedTotal = 0;
+	pendingEviction: Promise<number> | undefined;
+}
+
+const cacheDirectoryStates = new Map<string, CacheDirectoryState>();
+
+function cacheDirectoryState(cacheDir: string): CacheDirectoryState {
+	let state = cacheDirectoryStates.get(cacheDir);
+	if (state === undefined) {
+		state = new CacheDirectoryState();
+		cacheDirectoryStates.set(cacheDir, state);
+	}
+	return state;
+}
+
 function isErrno(error: unknown, ...codes: readonly string[]): boolean {
 	const code = (error as NodeJS.ErrnoException | undefined)?.code;
 	return typeof code === "string" && codes.includes(code);
 }
 
+async function readdirIfPresent(dir: string): Promise<Dirent[]> {
+	try {
+		return await readdir(dir, { withFileTypes: true });
+	} catch (error) {
+		if (isErrno(error, "ENOENT", "ENOTDIR")) return [];
+		throw error;
+	}
+}
+
+/** Waits for `promise`, but rejects as soon as this caller's own `signal` aborts. */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+	if (signal === undefined) return promise;
+	signal.throwIfAborted();
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => reject(signal.reason);
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+	});
+}
+
+async function isRealDirectory(path: string): Promise<boolean> {
+	return (await lstat(path).catch(() => undefined))?.isDirectory() ?? false;
+}
+
 export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 	readonly storageType: SnapshotStorageKind;
 	readonly url: string;
+	readonly cacheNamespace?: string;
 	readonly usesHostCredential?: boolean;
 	/** Present only when the wrapped store has one, so probes fall back to put/get/delete otherwise. */
 	readonly writeProbe?: (payload: Uint8Array, signal?: AbortSignal) => Promise<void>;
 	private readonly inner: SnapshotObjectStore;
 	private readonly cacheDir: string;
-	private readonly objectsDir: string;
+	private readonly namespace: string;
 	private readonly cacheMaxBytes: number;
 	private readonly writeThrough: boolean;
+	private readonly shared: CacheDirectoryState;
 	private hits = 0;
 	private misses = 0;
-	private readonly inFlightFills = new Map<string, Promise<boolean>>();
-	private estimatedBytes: number | undefined;
-	private bytesAddedSinceScan = 0;
-	private pendingEviction: Promise<number> | undefined;
-	private evictionNeedsRescan = false;
 
 	constructor(inner: SnapshotObjectStore, options: CachedSnapshotObjectStoreOptions) {
 		this.inner = inner;
 		this.storageType = inner.storageType;
 		this.url = inner.url;
+		this.cacheNamespace = inner.cacheNamespace;
 		this.usesHostCredential = inner.usesHostCredential;
+		const innerWriteProbe = inner.writeProbe;
+		if (typeof innerWriteProbe === "function") {
+			this.writeProbe = (payload, signal) => innerWriteProbe.call(inner, payload, signal);
+		}
 		this.cacheDir = resolve(options.cacheDir);
-		this.objectsDir = join(this.cacheDir, "objects");
+		this.namespace = snapshotCacheNamespace(inner);
 		this.cacheMaxBytes = Math.max(0, options.cacheMaxBytes ?? DEFAULT_SNAPSHOT_CACHE_MAX_BYTES);
 		this.writeThrough = options.writeThrough ?? true;
-		const innerWriteProbe = inner.writeProbe?.bind(inner);
-		if (innerWriteProbe !== undefined) this.writeProbe = innerWriteProbe;
+		this.shared = cacheDirectoryState(this.cacheDir);
 	}
 
-	private cachePathFor(sha256: string): string {
-		return join(this.objectsDir, sha256.slice(0, 2), sha256);
+	/**
+	 * Validates the key and expected digest, then returns the SHA-256 the returned bytes must have
+	 * (`undefined` when the caller passed `null` or the key names no content).
+	 */
+	private requestDigest(key: string, expectedSha256: string | null | undefined): string | undefined {
+		validateRelativeKey(key, this.url);
+		if (expectedSha256 === null) return undefined;
+		if (expectedSha256 !== undefined) return assertSha256Hex(expectedSha256, this.url, key);
+		return sha256FromDataObjectKey(key);
+	}
+
+	/**
+	 * Only content-addressed `data/sha256/<hex>` objects read for the digest their key names are cached: for any
+	 * other key, a cached copy could answer for a key the store doesn't hold, so those reads go to the store.
+	 */
+	private usesCache(key: string, digest: string | undefined): digest is string {
+		return digest !== undefined && this.cacheMaxBytes > 0 && sha256FromDataObjectKey(key) === digest;
+	}
+
+	/**
+	 * Returns the cache file path for `sha256` after checking, on this operation, that the bound cache root and each
+	 * directory level below it are real directories (creating missing levels one at a time). Returns undefined when
+	 * the cache can't be used safely, so the read or write goes to the store: a link planted inside the cache, or a
+	 * cache root replaced after first use, never sends a read, write, or unlink outside it.
+	 */
+	private async entryPath(sha256: string): Promise<string | undefined> {
+		try {
+			const root = await boundCacheRoot(this.cacheDir);
+			if (root === undefined) return undefined;
+			const storesDir = join(root, "stores");
+			const namespaceDir = join(storesDir, this.namespace);
+			const shardDir = join(namespaceDir, sha256.slice(0, 2));
+			for (const level of [storesDir, namespaceDir, shardDir]) {
+				let info = await lstat(level).catch(() => undefined);
+				if (info === undefined) {
+					await mkdir(level, { mode: 0o700 }).catch((error: unknown) => {
+						if (!isErrno(error, "EEXIST")) throw error;
+					});
+					info = await lstat(level);
+				}
+				if (!info.isDirectory()) return undefined;
+			}
+			return join(shardDir, sha256);
+		} catch {
+			// An unusable cache directory only costs the cache: reads go to the store.
+			return undefined;
+		}
 	}
 
 	private async touchCacheEntry(path: string): Promise<void> {
@@ -104,63 +241,145 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		await utimes(path, now, now).catch(() => {});
 	}
 
-	private async readVerifiedCacheFile(sha256: string, key: string, signal?: AbortSignal): Promise<string | undefined> {
-		const path = this.cachePathFor(sha256);
-		let fileSize = 0;
-		try {
-			const st = await stat(path);
-			if (!st.isFile()) return undefined;
-			fileSize = st.size;
-			await verifyFileIntegrity(path, {
-				expectedSha256: sha256,
-				storageUrl: this.url,
-				key,
-				signal,
-			});
-			await this.touchCacheEntry(path);
-			return path;
-		} catch (error) {
-			if (isErrno(error, "ENOENT", "ENOTDIR")) return undefined;
-			if (error instanceof SnapshotStoreError && error.code === "corrupt") {
-				// Evict corrupted local cache file so caller re-fetches clean bytes from origin.
-				await unlink(path).catch(() => {});
-				if (this.estimatedBytes !== undefined && fileSize > 0) {
-					this.estimatedBytes = Math.max(0, this.estimatedBytes - fileSize);
-				}
-				return undefined;
-			}
-			return undefined;
+	private pin(path: string): void {
+		this.shared.pins.set(path, (this.shared.pins.get(path) ?? 0) + 1);
+	}
+
+	/** Drops one pin; the last reader of a staging file deletes it, and the last reader of an entry re-checks the cap. */
+	private async release(path: string, staging: boolean): Promise<void> {
+		const remaining = (this.shared.pins.get(path) ?? 1) - 1;
+		if (remaining > 0) {
+			this.shared.pins.set(path, remaining);
+			return;
+		}
+		this.shared.pins.delete(path);
+		if (staging) {
+			await unlink(path).catch(() => {});
+		} else if (this.shared.estimatedBytes !== undefined && this.shared.estimatedBytes > this.cacheMaxBytes) {
+			// Pinned entries were skipped while in use; bring what is kept back under the cap.
+			await this.evictIfNeeded();
 		}
 	}
 
-	private async ensureCached(key: string, sha256: string, signal?: AbortSignal): Promise<string | undefined> {
-		const existing = await this.readVerifiedCacheFile(sha256, key, signal);
-		if (existing !== undefined) {
-			this.hits += 1;
-			return existing;
+	/**
+	 * Runs `use` on the cache file for `sha256`, filling it from the store on a miss. `use` must verify the bytes it
+	 * serves. When it reports `corrupt`, or the file is unreadable or gone, the entry is dropped and the read starts
+	 * over once; after that the caller reads from the store.
+	 */
+	private async withCachedFile<T>(
+		key: string,
+		sha256: string,
+		signal: AbortSignal | undefined,
+		use: (path: string) => Promise<T>,
+	): Promise<CacheUse<T>> {
+		for (let attempt = 0; attempt < 2; attempt += 1) {
+			const result = await this.tryCachedFile(key, sha256, signal, use);
+			if (result.kind !== "retry") return result;
 		}
-		this.misses += 1;
-		const path = this.cachePathFor(sha256);
-		let pending = this.inFlightFills.get(sha256);
-		if (pending === undefined) {
-			pending = (async () => {
-				await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-				const found = await this.inner.getToFile(key, path, { expectedSha256: sha256, sync: false, signal });
-				if (found) {
-					const st = await stat(path).catch(() => undefined);
-					await this.noteCachedBytesAdded(st?.size ?? 0);
+		return { kind: "bypass" };
+	}
+
+	private async tryCachedFile<T>(
+		key: string,
+		sha256: string,
+		signal: AbortSignal | undefined,
+		use: (path: string) => Promise<T>,
+	): Promise<CacheUse<T>> {
+		const path = await this.entryPath(sha256);
+		if (path === undefined) return { kind: "bypass" };
+		this.pin(path);
+		let staging: string | undefined;
+		try {
+			let servePath = path;
+			if ((await lstat(path).catch(() => undefined))?.isFile()) {
+				this.hits += 1;
+			} else {
+				this.misses += 1;
+				const fill = this.fill(key, sha256, path, signal);
+				staging = fill.staging;
+				this.pin(staging);
+				let outcome: FillOutcome;
+				try {
+					outcome = fill.joined ? await untilAborted(fill.done, signal) : await fill.done;
+				} catch (error) {
+					// A download started by another reader can fail for that reader's own reasons (its cancellation or
+					// credential); this read then starts its own download.
+					if (fill.joined && !signal?.aborted) return { kind: "retry" };
+					throw error;
 				}
-				return found;
-			})().finally(() => {
-				if (this.inFlightFills.get(sha256) === pending) {
-					this.inFlightFills.delete(sha256);
+				// Another reader's "not found" can come from its own credential or view of the store: ask this one's.
+				if (outcome === "missing") return fill.joined ? { kind: "retry" } : { kind: "missing" };
+				if (outcome === "staged") servePath = staging;
+			}
+			try {
+				await access(servePath, constants.R_OK);
+			} catch (error) {
+				// An entry this process can't read is useless: drop it and fetch the object again.
+				if (servePath === path && !isErrno(error, "ENOENT")) await this.dropEntry(path);
+				return { kind: "retry" };
+			}
+			signal?.throwIfAborted();
+			try {
+				const value = await use(servePath);
+				if (servePath === path) await this.touchCacheEntry(path);
+				return { kind: "used", value };
+			} catch (error) {
+				if (error instanceof SnapshotStoreError && error.code === "corrupt") {
+					// The local file changed after it was downloaded: drop it and fetch the object again.
+					if (servePath === path) await this.dropEntry(path);
+					return { kind: "retry" };
 				}
-			});
-			this.inFlightFills.set(sha256, pending);
+				// Another process sharing cacheDir evicted the entry before it was used.
+				if (isErrno(error, "ENOENT")) return { kind: "retry" };
+				throw error;
+			}
+		} finally {
+			if (staging !== undefined) await this.release(staging, true);
+			await this.release(path, false);
 		}
-		const fetched = await pending;
-		if (!fetched) return undefined;
-		return path;
+	}
+
+	private async dropEntry(path: string): Promise<void> {
+		const size = (await lstat(path).catch(() => undefined))?.size ?? 0;
+		await unlink(path).catch(() => {});
+		if (this.shared.estimatedBytes !== undefined) {
+			this.shared.estimatedBytes = Math.max(0, this.shared.estimatedBytes - size);
+		}
+	}
+
+	/**
+	 * Downloads the object into a staging file that eviction never sees, then renames it into the cache when it
+	 * fits under `cacheMaxBytes`. Concurrent reads of one object share a single download.
+	 */
+	private fill(
+		key: string,
+		sha256: string,
+		path: string,
+		signal: AbortSignal | undefined,
+	): { readonly staging: string; readonly done: Promise<FillOutcome>; readonly joined: boolean } {
+		const existing = this.shared.inFlightFills.get(path);
+		if (existing !== undefined) return { ...existing, joined: true };
+		const staging = join(dirname(path), `${STAGING_PREFIXES[0]}${randomUUID()}`);
+		const done = (async (): Promise<FillOutcome> => {
+			const found = await this.inner.getToFile(key, staging, { expectedSha256: sha256, sync: false, signal });
+			if (!found) return "missing";
+			const size = (await stat(staging)).size;
+			// An object over the cap is handed out once from its staging file and never kept.
+			if (size > this.cacheMaxBytes) return "staged";
+			try {
+				await rename(staging, path);
+			} catch {
+				return "staged";
+			}
+			await this.noteCachedBytesAdded(size);
+			return "kept";
+		})().finally(() => {
+			if (this.shared.inFlightFills.get(path)?.done === done) {
+				this.shared.inFlightFills.delete(path);
+			}
+		});
+		this.shared.inFlightFills.set(path, { staging, done });
+		return { staging, done, joined: false };
 	}
 
 	async putIfAbsent(
@@ -168,15 +387,11 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		source: SnapshotByteSource,
 		options: SnapshotPutIfAbsentOptions,
 	): Promise<SnapshotPutIfAbsentResult> {
+		validateRelativeKey(key, this.url);
+		assertSha256Hex(options.sha256, this.url, key);
 		const result = await this.inner.putIfAbsent(key, source, options);
-		if (
-			key !== ".atomic-probe" &&
-			this.writeThrough &&
-			this.cacheMaxBytes > 0 &&
-			options.size <= this.cacheMaxBytes
-		) {
-			const cacheSha = sha256FromDataObjectKey(key) ?? options.sha256;
-			await this.populateCacheBestEffort(key, cacheSha, source, options.signal);
+		if (this.writeThrough && options.size <= this.cacheMaxBytes && this.usesCache(key, options.sha256)) {
+			await this.populateCacheBestEffort(key, options.sha256, source, options.signal);
 		}
 		return result;
 	}
@@ -187,9 +402,10 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		source: SnapshotByteSource,
 		signal?: AbortSignal,
 	): Promise<void> {
-		const path = this.cachePathFor(sha256);
 		try {
-			const existing = await stat(path).catch(() => undefined);
+			const path = await this.entryPath(sha256);
+			if (path === undefined) return;
+			const existing = await lstat(path).catch(() => undefined);
 			if (existing?.isFile()) {
 				await this.touchCacheEntry(path);
 				return;
@@ -211,77 +427,95 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		}
 	}
 
-	head(key: string, options?: { readonly signal?: AbortSignal }): Promise<SnapshotObjectMeta | undefined> {
-		return this.inner.head(key, options);
+	/** Reads from the store without the cache, verifying a full object before slicing a range from it. */
+	private async getFromStore(
+		key: string,
+		digest: string | undefined,
+		options?: SnapshotGetOptions,
+	): Promise<Uint8Array | undefined> {
+		if (options?.range !== undefined && digest !== undefined) {
+			const full = await this.inner.get(key, { expectedSha256: digest, signal: options.signal });
+			if (full === undefined) return undefined;
+			const { start, endInclusive } = options.range;
+			if (start >= full.byteLength) return new Uint8Array(0);
+			return full.subarray(start, Math.min(endInclusive + 1, full.byteLength));
+		}
+		return this.inner.get(key, options);
 	}
 
 	async get(key: string, options?: SnapshotGetOptions): Promise<Uint8Array | undefined> {
-		if (key === ".atomic-probe") {
-			return this.inner.get(key, options);
+		const digest = this.requestDigest(key, options?.expectedSha256);
+		options?.signal?.throwIfAborted();
+		if (!this.usesCache(key, digest)) {
+			return this.getFromStore(key, digest, options);
 		}
-		const cacheSha =
-			options?.expectedSha256 === null ? undefined : (options?.expectedSha256 ?? sha256FromDataObjectKey(key));
-		if (cacheSha === undefined || this.cacheMaxBytes === 0) {
-			if (options?.range !== undefined && cacheSha !== undefined) {
-				// Even with cacheMaxBytes=0, verify full object before slicing range so no unverified byte is returned.
-				const full = await this.inner.get(key, { expectedSha256: cacheSha, signal: options.signal });
-				if (full === undefined) return undefined;
-				const { start, endInclusive } = options.range;
-				if (start >= full.byteLength) return new Uint8Array(0);
-				return full.subarray(start, Math.min(endInclusive + 1, full.byteLength));
+		const result = await this.withCachedFile(key, digest, options?.signal, async (path) => {
+			if (options?.range !== undefined) {
+				return readFileRangeVerified(path, options.range, digest, this.url, key, options.signal);
 			}
-			return this.inner.get(key, options);
-		}
-
-		const cachedPath = await this.ensureCached(key, cacheSha, options?.signal);
-		if (cachedPath === undefined) return undefined;
-
-		if (options?.range !== undefined) {
-			return readFileByteRange(cachedPath, options.range, this.url, key, options.signal);
-		}
-		const raw = await readFile(cachedPath);
-		const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
-		if (sha256Bytes(bytes) !== cacheSha) {
-			await unlink(cachedPath).catch(() => {});
-			throw new SnapshotStoreError({
-				code: "corrupt",
-				storageUrl: this.url,
-				key,
-				operation: "get",
-				summary: `Cached object "${key}" failed SHA-256 verification`,
-				hint: "The corrupt cache entry was removed; retry the read.",
-				retryable: true,
-			});
-		}
-		return bytes;
+			const raw = await readFile(path, { signal: options?.signal });
+			const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+			if (sha256Bytes(bytes) !== digest) {
+				throw new SnapshotStoreError({
+					code: "corrupt",
+					storageUrl: this.url,
+					key,
+					operation: "get",
+					summary: `Cached object "${key}" failed SHA-256 verification`,
+					hint: "The corrupt cache entry was removed; retry the read.",
+					retryable: true,
+				});
+			}
+			return bytes;
+		});
+		if (result.kind === "missing") return undefined;
+		if (result.kind === "used") return result.value;
+		return this.getFromStore(key, digest, options);
 	}
 
 	async getToFile(key: string, destPath: string, options?: SnapshotGetToFileOptions): Promise<boolean> {
-		if (key === ".atomic-probe") {
+		const digest = this.requestDigest(key, options?.expectedSha256);
+		options?.signal?.throwIfAborted();
+		if (!this.usesCache(key, digest)) {
 			return this.inner.getToFile(key, destPath, options);
 		}
-		const cacheSha =
-			options?.expectedSha256 === null ? undefined : (options?.expectedSha256 ?? sha256FromDataObjectKey(key));
-		if (cacheSha === undefined || this.cacheMaxBytes === 0) {
-			return this.inner.getToFile(key, destPath, options);
-		}
-		const cachedPath = await this.ensureCached(key, cacheSha, options?.signal);
-		if (cachedPath === undefined) return false;
-		await mkdir(dirname(destPath), { recursive: true });
-		// Prefer reflink/copy to temp file beside destPath + atomic rename so destPath is never half-written.
-		const tempDest = join(
-			dirname(destPath),
-			`.atomic-cache-copy-${Date.now()}-${Math.random().toString(16).slice(2)}`,
-		);
-		try {
-			await copyFile(cachedPath, tempDest, constants.COPYFILE_FICLONE).catch(() => copyFile(cachedPath, tempDest));
-			const { rename } = await import("node:fs/promises");
-			await rename(tempDest, destPath);
+		const sync = options?.sync !== false;
+		const result = await this.withCachedFile(key, digest, options?.signal, async (path) => {
+			const destDir = dirname(destPath);
+			await mkdir(destDir, { recursive: true });
+			// Reflink or copy beside destPath, verify the copy itself, then rename: destPath only ever holds verified bytes.
+			const tempDest = join(destDir, `.atomic-cache-copy-${randomUUID()}`);
+			try {
+				await copyFile(path, tempDest, constants.COPYFILE_FICLONE).catch(() => copyFile(path, tempDest));
+				await verifyFileIntegrity(tempDest, {
+					expectedSha256: digest,
+					storageUrl: this.url,
+					key,
+					signal: options?.signal,
+				});
+				if (sync) {
+					const handle = await open(tempDest, "r+");
+					try {
+						await handle.sync();
+					} finally {
+						await handle.close();
+					}
+				}
+				await rename(tempDest, destPath);
+			} catch (error) {
+				await unlink(tempDest).catch(() => {});
+				throw error;
+			}
+			if (sync) await syncDirectoryBestEffort(destDir);
 			return true;
-		} catch (error) {
-			await unlink(tempDest).catch(() => {});
-			throw error;
-		}
+		});
+		if (result.kind === "missing") return false;
+		if (result.kind === "used") return result.value;
+		return this.inner.getToFile(key, destPath, options);
+	}
+
+	head(key: string, options?: { readonly signal?: AbortSignal }): Promise<SnapshotObjectMeta | undefined> {
+		return this.inner.head(key, options);
 	}
 
 	listPage(prefix: string, options?: SnapshotListOptions): Promise<SnapshotListPage> {
@@ -343,7 +577,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 
 	/** Scans cache entries and returns current size and hit/miss counters. */
 	async cacheStats(): Promise<SnapshotCacheStats> {
-		const entries = await this.scanCacheEntries();
+		const entries = await this.scanCacheEntries(false);
 		const bytes = entries.reduce((sum, entry) => sum + entry.size, 0);
 		return {
 			dir: this.cacheDir,
@@ -362,37 +596,47 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 	 */
 	private async noteCachedBytesAdded(addedBytes: number): Promise<void> {
 		if (this.cacheMaxBytes <= 0) return;
+		const shared = this.shared;
 		const delta = Math.max(0, addedBytes);
-		if (this.estimatedBytes === undefined) {
+		shared.bytesAddedTotal += delta;
+		if (shared.estimatedBytes === undefined) {
 			await this.evictIfNeeded();
 			return;
 		}
-		this.estimatedBytes += delta;
-		this.bytesAddedSinceScan += delta;
+		shared.estimatedBytes += delta;
+		shared.bytesAddedSinceScan += delta;
 		const periodicResyncBytes = Math.max(4 * 1024 * 1024, Math.floor(this.cacheMaxBytes * 0.2));
-		if (this.estimatedBytes > this.cacheMaxBytes || this.bytesAddedSinceScan >= periodicResyncBytes) {
+		if (shared.estimatedBytes > this.cacheMaxBytes || shared.bytesAddedSinceScan >= periodicResyncBytes) {
 			await this.evictIfNeeded();
 		}
 	}
 
-	/** Evicts oldest cached entries until total disk usage fits within `cacheMaxBytes` (coalescing concurrent calls). */
+	/**
+	 * Evicts the oldest entries of every storage location under `cacheDir` until the total fits within
+	 * `cacheMaxBytes`, skipping entries a read is using. Scans in one process run one at a time; a caller that waited
+	 * for another cache's scan still applies its own cap.
+	 */
 	async evictIfNeeded(): Promise<number> {
 		if (this.cacheMaxBytes <= 0) return 0;
-		if (this.pendingEviction !== undefined) {
-			this.evictionNeedsRescan = true;
-			return this.pendingEviction;
+		const shared = this.shared;
+		if (shared.pendingEviction !== undefined) {
+			while (shared.pendingEviction !== undefined) {
+				await shared.pendingEviction.catch(() => 0);
+			}
+			if (shared.estimatedBytes !== undefined && shared.estimatedBytes <= this.cacheMaxBytes) return 0;
 		}
 		const run = (async (): Promise<number> => {
 			let totalRemoved = 0;
-			for (;;) {
-				this.evictionNeedsRescan = false;
-				const entries = await this.scanCacheEntries();
+			for (let pass = 0; pass < 3; pass += 1) {
+				const addedBefore = shared.bytesAddedTotal;
+				const entries = await this.scanCacheEntries(true);
 				let totalBytes = entries.reduce((sum, entry) => sum + entry.size, 0);
 				if (totalBytes > this.cacheMaxBytes) {
 					const targetBytes = Math.floor(this.cacheMaxBytes * 0.85);
 					entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
 					for (const entry of entries) {
 						if (totalBytes <= targetBytes) break;
+						if (shared.pins.has(entry.path)) continue;
 						try {
 							await unlink(entry.path);
 							totalBytes -= entry.size;
@@ -402,50 +646,54 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 						}
 					}
 				}
-				this.estimatedBytes = Math.max(0, totalBytes);
-				this.bytesAddedSinceScan = 0;
-				if (!this.evictionNeedsRescan || this.estimatedBytes <= this.cacheMaxBytes) {
-					break;
-				}
+				const addedDuringScan = shared.bytesAddedTotal - addedBefore;
+				// Fills that landed after the scan listed their directory aren't in its total: count them, scan again.
+				shared.estimatedBytes = Math.max(0, totalBytes) + addedDuringScan;
+				shared.bytesAddedSinceScan = 0;
+				if (addedDuringScan === 0 || shared.estimatedBytes <= this.cacheMaxBytes) break;
 			}
 			return totalRemoved;
 		})().finally(() => {
-			if (this.pendingEviction === run) {
-				this.pendingEviction = undefined;
+			if (shared.pendingEviction === run) {
+				shared.pendingEviction = undefined;
 			}
 		});
-		this.pendingEviction = run;
+		shared.pendingEviction = run;
 		return run;
 	}
 
-	private async scanCacheEntries(): Promise<
-		{ readonly path: string; readonly size: number; readonly mtimeMs: number }[]
-	> {
-		const entries: { readonly path: string; readonly size: number; readonly mtimeMs: number }[] = [];
-		let shards: import("node:fs").Dirent[];
-		try {
-			shards = await readdir(this.objectsDir, { withFileTypes: true });
-		} catch (error) {
-			if (isErrno(error, "ENOENT", "ENOTDIR")) return entries;
-			throw error;
-		}
-		for (const shard of shards) {
-			if (!shard.isDirectory()) continue;
-			const shardDir = join(this.objectsDir, shard.name);
-			let files: import("node:fs").Dirent[];
-			try {
-				files = await readdir(shardDir, { withFileTypes: true });
-			} catch {
-				continue;
-			}
-			for (const file of files) {
-				if (!file.isFile() || file.name.startsWith(".atomic-tmp-")) continue;
-				const fullPath = join(shardDir, file.name);
-				try {
-					const st = await stat(fullPath);
-					entries.push({ path: fullPath, size: st.size, mtimeMs: st.mtimeMs });
-				} catch {
-					// Ignore races during concurrent eviction.
+	/**
+	 * Lists the cached objects of every storage location under `cacheDir`. Only real directories named like a
+	 * location and a shard, and regular files named like a digest, count; links are never followed. With
+	 * `removeStaleStaging`, staging files a crashed process left behind for over a day are deleted.
+	 */
+	private async scanCacheEntries(removeStaleStaging: boolean): Promise<CacheEntry[]> {
+		const entries: CacheEntry[] = [];
+		const root = await boundCacheRoot(this.cacheDir);
+		if (root === undefined) return entries;
+		const storesDir = join(root, "stores");
+		if (!(await isRealDirectory(storesDir))) return entries;
+		for (const location of await readdirIfPresent(storesDir)) {
+			if (!location.isDirectory() || !HEX64.test(location.name)) continue;
+			const locationDir = join(storesDir, location.name);
+			for (const shard of await readdirIfPresent(locationDir)) {
+				if (!shard.isDirectory() || !HEX2.test(shard.name)) continue;
+				const shardDir = join(locationDir, shard.name);
+				for (const file of await readdirIfPresent(shardDir).catch(() => [])) {
+					if (!file.isFile()) continue;
+					const fullPath = join(shardDir, file.name);
+					const info = await lstat(fullPath).catch(() => undefined);
+					if (!info?.isFile()) continue;
+					if (HEX64.test(file.name) && file.name.startsWith(shard.name)) {
+						entries.push({ path: fullPath, size: info.size, mtimeMs: info.mtimeMs });
+					} else if (
+						removeStaleStaging &&
+						STAGING_PREFIXES.some((prefix) => file.name.startsWith(prefix)) &&
+						!this.shared.pins.has(fullPath) &&
+						Date.now() - info.mtimeMs > STALE_STAGING_MS
+					) {
+						await unlink(fullPath).catch(() => {});
+					}
 				}
 			}
 		}

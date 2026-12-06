@@ -12,6 +12,7 @@ import { findLegacyWorkflowFiles } from "./legacy-workflows.js";
 import { withMandatoryResourceLoader } from "./mandatory-resource-loader.ts";
 import { isTrustedMandatoryRuntimeTool, markTrustedMandatoryRuntimeExtension } from "./mandatory-runtime-tools.ts";
 import type { PathMetadata, ResolvedPaths } from "./package-manager.ts";
+import { collectMcpServerContributions } from "./package-manager-mcp-servers.ts";
 import { hostStoragePackagesRegistered } from "./package-manager-storage-adapters.js";
 import {
 	loadPromptsStageAsync,
@@ -45,7 +46,6 @@ import {
 } from "./resource-loader-extensions.ts";
 import { type ResourceLoaderInternals, resourceInternals } from "./resource-loader-internals.ts";
 import {
-	collectMcpServerContributions,
 	collectPackageAgentFiles,
 	createInheritanceSnapshotProvider,
 	createPackageMcpServerSource,
@@ -201,7 +201,11 @@ export async function loadProjectTrustExtensions(
 		metadataByPath,
 		state.noExtensions || only === "voters",
 	);
-	state.mcpServerContributions = collectMcpServerContributions(resolvedPaths, cliExtensionPaths, builtinPackagePaths);
+	state.mcpServerContributions = collectMcpServerContributions([
+		cliExtensionPaths,
+		resolvedPaths,
+		builtinPackagePaths,
+	]);
 	const packageMcpServerSource = createPackageMcpServerSource(loader);
 	const inheritanceSnapshotProvider = createInheritanceSnapshotProvider(loader);
 	// The builtin Herdr reporter supersedes the installed file integration in a
@@ -432,11 +436,11 @@ export async function prepareDefaultResourceLoaderReload(
 			cliExtensionPaths.legacyWorkflowFiles,
 		);
 		state.packageAgents = await collectPackageAgentFiles(cliExtensionPaths.agents, resolvedPaths.agents);
-		state.mcpServerContributions = collectMcpServerContributions(
-			resolvedPaths,
+		state.mcpServerContributions = collectMcpServerContributions([
 			cliExtensionPaths,
+			resolvedPaths,
 			builtinPackagePaths,
-		);
+		]);
 		const packageMcpServerSource = createPackageMcpServerSource(loader);
 
 		// The builtin Herdr reporter supersedes the installed file integration in a

@@ -66,6 +66,7 @@ import {
 	redactUrlForTransportDisplay,
 } from "./client/oauth/redact.js";
 import {
+	contributedMcpServerEntries,
 	getMcpToolExposure,
 	type LoadedMcpConfig,
 	loadMcpConfigAsync,
@@ -522,43 +523,16 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 
 		/** Servers extensions registered, except names `mcp.json` defines, which take precedence. */
 		const registeredServers = (): { servers: McpServer[]; overridden: string[] } => {
-			const registered: McpServer[] = [];
-			const overriddenNames: string[] = [];
-			const namespaceOwners = new Map<string, { name: string; origin: string }>();
-			for (const contribution of atomic.getMcpServerContributions?.() ?? []) {
-				const { name, config, sourceInfo } = contribution;
-				const source = sourceInfo.path;
-				const hasProviderAuth =
-					"url" in config && typeof config.auth === "object" && config.auth !== null && "provider" in config.auth;
-				if (hasProviderAuth && (contribution.origin === "package" || sourceInfo.origin === "package")) {
-					configErrors.push(
-						`${source}: server "${name}": auth.provider is only allowed for explicit extension registrations`,
-					);
-					continue;
-				}
-				const configured = configuredEntries.find((entry) => mcpNamespace(entry.name) === mcpNamespace(name));
-				if (configured) {
-					overriddenNames.push(
-						`"${name}" registered by ${source} is overridden by "${configured.name}" in ${configured.source}`,
-					);
-					continue;
-				}
-				const namespace = mcpNamespace(name);
-				const owner = namespaceOwners.get(namespace);
-				if (owner) {
-					overriddenNames.push(
-						`"${name}" from ${contribution.origin} is ignored because its MCP namespace conflicts with "${owner.name}" from ${owner.origin}`,
-					);
-					continue;
-				}
-				namespaceOwners.set(namespace, { name, origin: contribution.origin });
-				registered.push({
-					entry: { name, config, source, scope: "extension" },
+			const contributed = contributedMcpServerEntries(atomic.getMcpServerContributions?.() ?? [], configuredEntries);
+			configErrors.push(...contributed.errors);
+			return {
+				servers: contributed.servers.map(({ entry, contribution }) => ({
+					entry,
 					// Who contributed it counts too: the same configuration from another source is a new server.
-					registeredConfig: JSON.stringify([config, sourceInfo.path, contribution.origin]),
-				});
-			}
-			return { servers: registered, overridden: overriddenNames };
+					registeredConfig: JSON.stringify([entry.config, contribution.sourceInfo.path, contribution.origin]),
+				})),
+				overridden: contributed.overridden,
+			};
 		};
 
 		const getCredentials = (runtime: typeof McpRuntime): McpOAuthCredentialStore => {

@@ -383,13 +383,13 @@ atomic mcp login <server> [-l|--local] [--timeout <seconds>]
 atomic mcp logout <server> [-l|--local]
 ```
 
-Configure and check MCP servers and sign in to OAuth servers without starting a session. These commands read `~/.atomic/agent/mcp.json` and, in trusted projects, `.atomic/mcp.json`, without loading extensions. `atomic mcp` commands have no `--approve` flag; in an untrusted project, `.atomic/mcp.json` is ignored with a note advising you to start `atomic` in the project to trust it.
+Configure and check MCP servers and sign in to OAuth servers without starting a session. These commands read `~/.atomic/agent/mcp.json` and, in trusted projects, `.atomic/mcp.json`. `list`, `login`, and `logout` also see the servers that installed packages declare, read-only, without installing a package or loading extensions. `atomic mcp` commands have no `--approve` flag; in an untrusted project, `.atomic/mcp.json` is ignored with a note advising you to start `atomic` in the project to trust it.
 
 | Command | Description |
 | --- | --- |
 | `add <server>` | Add or replace a server entry in `mcp.json`. `--` before `<command>` is optional (option parsing stops after `<server>` and `<command>`, forwarding later flags to the command). Mixing `--url` with a stdio command, or mixing HTTP-only and stdio-only options, exits `1` |
-| `remove <server>` | Remove a server entry from `mcp.json` |
-| `list` | Connect to enabled servers and print state, tools, and errors (exits `1` on config or connection failure) |
+| `remove <server>` | Remove a server entry from `mcp.json`. For a server that a package declares, exits `1` and names the package to remove, or the `mcp.json` entry that would take its place |
+| `list` | Connect to enabled servers, including those that installed packages declare, and print state, tools, and errors (exits `1` on config or connection failure) |
 | `login <server>` | Sign in to an OAuth HTTP server through the browser (or paste the final redirect URL in an interactive terminal when the browser cannot reach the local callback port). Refuses servers backed by `auth.provider` (use `atomic auth login <provider>` instead) and rejects `-l`/`--local` if the server is defined globally |
 | `logout <server>` | Delete stored OAuth credentials for the server |
 
@@ -405,7 +405,9 @@ Configure and check MCP servers and sign in to OAuth servers without starting a 
 | `--oauth-client-secret <secret>` | `add` | OAuth client secret (accepts `${NAME}` or `!command`) |
 | `--oauth-callback-port <port>` | `add` | Fixed local OAuth callback port |
 | `--oauth-client-name <name>` | `add` | Client name sent during dynamic OAuth registration |
+| `--oauth-scope <scopes>` | `add` | OAuth scopes to request at sign-in, separated by spaces (`oauth.scope`) |
 | `--exposure <mode>` | `add` | Tool exposure: `codemode` (default), `deferred`, `direct`, or `hidden` |
+| `--tool-exposure <TOOL=MODE>` | `add` | Exposure of one tool, or of the tools that a name with `*` matches (`toolExposure`); repeatable |
 | `--description <text>` | `add` | Short server description shown in the system prompt |
 | `--json` | `list` | Print the server report as JSON |
 | `--timeout <seconds>` | `login` | Total sign-in timeout in seconds (default `300`) |

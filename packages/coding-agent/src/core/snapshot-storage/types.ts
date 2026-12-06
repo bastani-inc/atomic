@@ -3,6 +3,7 @@
  * for pluggable snapshot object storage.
  */
 
+import { createHash } from "node:crypto";
 import { SnapshotConfigError, type SnapshotConfigSource, SnapshotStoreError } from "./errors.js";
 
 export type SnapshotStorageKind = "local" | "azure" | "s3" | "gcs";
@@ -146,6 +147,12 @@ export interface SnapshotObjectStore {
 	readonly storageType: SnapshotStorageKind;
 	/** Canonical, credential-free URL describing this store and its prefix. */
 	readonly url: string;
+	/**
+	 * What else, besides `storageType` and `url`, identifies the data this store reads: the service endpoint
+	 * of a cloud store, plus a key fingerprint under client-side encryption. Local caches never share entries
+	 * between stores whose `snapshotCacheNamespace` differs.
+	 */
+	readonly cacheNamespace?: string;
 	/** True when configured with a host-supplied, prefix-scoped credential (auto-collect defaults off). */
 	readonly usesHostCredential?: boolean;
 	putIfAbsent(
@@ -402,11 +409,12 @@ const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/u;
 const SAFE_SEGMENT_ID_PATTERN = /^[A-Za-z0-9._-]+$/u;
 
 /** Validates a lowercase 64-hex SHA-256 string. */
-export function assertSha256Hex(sha256: string, storageUrl = ""): string {
-	if (!SHA256_HEX_PATTERN.test(sha256)) {
+export function assertSha256Hex(sha256: string, storageUrl = "", key?: string): string {
+	if (typeof sha256 !== "string" || !SHA256_HEX_PATTERN.test(sha256)) {
 		throw new SnapshotStoreError({
 			code: "invalid-key",
 			storageUrl,
+			...(key !== undefined ? { key } : {}),
 			summary: `Invalid SHA-256 hash "${sha256}"`,
 			hint: "Content hashes must be 64 lowercase hexadecimal characters.",
 			retryable: false,
@@ -450,6 +458,18 @@ export function validateRelativeKey(key: string, storageUrl = ""): string {
 		}
 	}
 	return key;
+}
+
+/**
+ * Names the local cache space of one storage location as 64 lowercase hex characters: the SHA-256 of the
+ * store's `storageType`, `url` and `cacheNamespace`. Stores that differ in any of the three get different names.
+ */
+export function snapshotCacheNamespace(
+	store: Pick<SnapshotObjectStore, "storageType" | "url" | "cacheNamespace">,
+): string {
+	return createHash("sha256")
+		.update(`${store.storageType}\0${store.url}\0${store.cacheNamespace ?? ""}`)
+		.digest("hex");
 }
 
 /** Validates a relative prefix for listing (empty string lists everything under the store's prefix). */
