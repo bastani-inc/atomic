@@ -395,7 +395,7 @@ Moving `snapshots.imageDir` and `snapshots.baseCacheDir` onto an XFS (`reflink=1
    atomic snapshots restore --chain CHAIN_ID --into "$HOME/work/REPO_NAME"
    ```
 
-   Confirm that `atomic snapshots status` prints `on xfs: metadata-only` and no longer prints the `Turn-end snapshots are off` note.
+   Confirm that `atomic snapshots status` prints `on xfs: metadata-only` and `Turn-end snapshots: on`.
 
 ## What is saved and what is left out {#what-is-left-out}
 

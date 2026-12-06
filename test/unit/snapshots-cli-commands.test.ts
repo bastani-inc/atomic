@@ -823,6 +823,10 @@ describe("atomic snapshots status", () => {
 			status.out.join("\n"),
 		);
 		assert.ok(!status.out.some((line) => line.startsWith("Warning:")), status.out.join("\n"));
+		assert.ok(
+			status.out.includes("Turn-end snapshots: on (a turn that changes files is saved when it ends)"),
+			status.out.join("\n"),
+		);
 
 		const cwdB = join(ws.root, "wt-b");
 		const restoredB = await cli(ws, ["restore", "--chain", "c1", "--json"], { cwd: cwdB, env });

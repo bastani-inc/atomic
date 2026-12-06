@@ -544,7 +544,13 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 						`maxDiffBytes ${formatBytesHuman(shown.maxDiffBytes)} (${formatSnapshotSettingSource(shown.maxDiffBytesSource ?? "default", sourcePaths)})`,
 				);
 			}
-			if (shown.on && shown.turnEndNote) out(shown.turnEndNote);
+			if (shown.on) {
+				out(
+					shown.turnEndSupported
+						? "Turn-end snapshots: on (a turn that changes files is saved when it ends)"
+						: `Turn-end snapshots: ${shown.turnEndNote?.replace(/^Turn-end snapshots are /u, "") ?? "off"}`,
+				);
+			}
 			if (shown.mountHelper) out(`Mount helper: ${shown.mountHelper}`);
 			if (shown.behind) {
 				out(
