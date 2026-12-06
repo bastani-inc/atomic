@@ -22,8 +22,8 @@ export interface BoundDirectory {
 	readonly path: string;
 	readonly dev: bigint;
 	readonly ino: bigint;
-	/** Closes the held directory on Linux and macOS. */
-	release(): void;
+	/** Closes the held directory on Linux and macOS; resolves once it is closed. Every call shares the one close. */
+	release(): Promise<void>;
 }
 
 /**
@@ -33,7 +33,7 @@ export interface BoundDirectory {
 export async function bindDirectory(path: string): Promise<BoundDirectory | undefined> {
 	if (process.platform === "win32") {
 		const info = await lstat(path, { bigint: true });
-		return info.isDirectory() ? { path, dev: info.dev, ino: info.ino, release() {} } : undefined;
+		return info.isDirectory() ? { path, dev: info.dev, ino: info.ino, release: () => Promise.resolve() } : undefined;
 	}
 	const fd = await openDirectory(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
 	try {
@@ -43,16 +43,15 @@ export async function bindDirectory(path: string): Promise<BoundDirectory | unde
 			await closeDirectory(fd);
 			return undefined;
 		}
-		let open = true;
+		let closing: Promise<void> | undefined;
 		return {
 			path,
 			dev: held.dev,
 			ino: held.ino,
 			release() {
-				if (!open) return;
-				open = false;
-				// Closing a directory can't fail in a way the caller could act on, and it never blocks the event loop.
-				close(fd, () => {});
+				// A failed close leaves nothing the caller could act on.
+				closing ??= closeDirectory(fd).catch(() => {});
+				return closing;
 			},
 		};
 	} catch (error) {

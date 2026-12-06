@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { pbkdf2 } from "node:crypto";
+import { readdirSync, readlinkSync, realpathSync } from "node:fs";
 import {
 	chmod,
 	lstat,
@@ -16,6 +18,7 @@ import {
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, it } from "vitest";
 import { SnapshotStoreError } from "../../packages/coding-agent/src/core/snapshot-storage/errors.js";
 import {
@@ -347,6 +350,25 @@ describe("local snapshot store keeps every key inside its folder", () => {
 			assert.equal(await realRoot(), 1);
 			await used.close();
 			assert.equal(await realRoot(), 0);
+
+			// close() resolves only once the folder is closed, also while every worker thread is busy: the count is read
+			// without the worker threads, so a close still queued behind them would show.
+			const heldNow = (): number => {
+				const target = realpathSync(rootDir);
+				return readdirSync("/proc/self/fd").filter((fd) => {
+					try {
+						return readlinkSync(`/proc/self/fd/${fd}`) === target;
+					} catch {
+						return false;
+					}
+				}).length;
+			};
+			const held = new LocalSnapshotObjectStore(rootDir);
+			await held.listPage("");
+			const workersBusy = Array.from({ length: 8 }, () => promisify(pbkdf2)("p", "s", 200_000, 32, "sha256"));
+			await held.close();
+			assert.equal(heldNow(), 0, "close() resolves after the folder is closed");
+			await Promise.all(workersBusy);
 
 			// An operation in progress keeps the folder held: close() waits for it to settle before releasing it.
 			const busy = new LocalSnapshotObjectStore(rootDir);

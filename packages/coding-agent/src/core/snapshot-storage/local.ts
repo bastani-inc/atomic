@@ -1225,7 +1225,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		this.closed = true;
 		if (this.activeOperations > 0) await new Promise<void>((resolve) => this.idleWaiters.push(resolve));
 		const bound = await this.rootBinding?.catch(() => undefined);
-		bound?.release();
+		await bound?.release();
 	}
 
 	/** Runs one public operation, counted so that `close()` releases the root folder only once none is in progress. */
