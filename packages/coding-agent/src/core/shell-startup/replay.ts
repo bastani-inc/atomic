@@ -139,7 +139,7 @@ export function renderZshReplay(definitions: ShellDefinitions, options: { isolat
 export function renderZshEnvironmentFile(replayFile: string, userZdotdir: string | undefined): string {
 	return [
 		userZdotdir === undefined ? "unset ZDOTDIR" : `ZDOTDIR=${posixQuote(userZdotdir)}`,
-		'if [[ -r "${ZDOTDIR:-$HOME}/.zshenv" ]]; then . "${ZDOTDIR:-$HOME}/.zshenv"; fi',
+		`if [[ -r "\${ZDOTDIR:-$HOME}/.zshenv" ]]; then . "\${ZDOTDIR:-$HOME}/.zshenv"; fi`,
 		`. ${posixQuote(replayFile)} 2>/dev/null`,
 		"",
 	].join("\n");

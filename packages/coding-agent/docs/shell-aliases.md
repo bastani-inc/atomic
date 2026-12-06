@@ -151,16 +151,22 @@ Keep `shellCommandPrefix` silent and error-free. A syntax error or `exit` in it 
 
 Use the following checks when commands don't get your definitions or behave differently than in your terminal.
 
-### A notice says Atomic couldn't load your startup files
+### A note says commands run without your startup files
 
-When your startup files don't load, commands run without them, and the first command after the failure ends with one notice that names the reason. The notice appears once per session for each shell. Find the reason in the following list:
+When your startup files don't load, commands run without them, and the first command after the failure ends with one note that names the reason, such as:
 
-- **"didn't finish reading your startup files within 10 seconds":** a startup file waits on something, such as a network call, a prompt, or `tmux attach`. Make it faster, or skip it for Atomic with an `ATOMIC_SESSION_ID` check (see [Skip part of a startup file](#skip-part-of-a-startup-file)).
-- **"exited before it recorded what your startup files define":** a startup file runs `exit`, or starts another program with `exec`, such as `exec tmux` or `exec fish`. Skip that line for Atomic with an `ATOMIC_SESSION_ID` check.
-- **"recorded what your startup files define in a form Atomic can't read" or "couldn't load what your startup files define":** a definition doesn't load back in the shell that runs commands. Atomic already retried each definition on its own. Skip the definitions commands don't need with an `ATOMIC_SESSION_ID` check, or [turn off loading](#turn-off-loading).
-- **"could not be started" or "couldn't write its private copy":** Atomic couldn't start your shell, or couldn't write to the session's temporary folder. Check that your shell runs from a terminal and that your temporary folder has free space.
+```text
+Note: commands run without the aliases, functions and PATH from your bash startup files because bash took longer than 10 seconds to start. To fix this, see https://docs.bastani.ai/shell-aliases#troubleshooting.
+```
 
-To stop the notice without fixing the startup file, set `"loadShellStartupFiles": false` (see [Turn off loading](#turn-off-loading)).
+The note appears once per session for each shell. Find the reason in the following list:
+
+- **"took longer than 10 seconds to start":** a startup file waits on something, such as a network call, a prompt, or `tmux attach`. Make it faster, or skip it for Atomic with an `ATOMIC_SESSION_ID` check (see [Skip part of a startup file](#skip-part-of-a-startup-file)).
+- **"exited while starting":** a startup file runs `exit`, or starts another program with `exec`, such as `exec tmux` or `exec fish`. Skip that line for Atomic with an `ATOMIC_SESSION_ID` check.
+- **"Atomic couldn't read what bash recorded" or "bash couldn't load what zsh defines":** a definition doesn't load back in the shell that runs commands. Atomic already retried each definition on its own. Skip the definitions commands don't need with an `ATOMIC_SESSION_ID` check, or [turn off loading](#turn-off-loading).
+- **"couldn't be started" or "Atomic couldn't save its private copy":** Atomic couldn't start your shell, or couldn't write to the session's temporary folder. Check that your shell runs from a terminal and that your temporary folder has free space.
+
+To stop the note without fixing the startup file, set `"loadShellStartupFiles": false` (see [Turn off loading](#turn-off-loading)).
 
 ### The first command of a session is slow
 
