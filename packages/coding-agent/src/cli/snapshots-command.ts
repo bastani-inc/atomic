@@ -61,6 +61,7 @@ import {
 	rollbackSnapshotInternal,
 	SnapshotError,
 	saveSnapshotInternal,
+	saveSnapshotOrDetachToSave,
 	snapshotHeadInternal,
 	snapshotStatusInternal,
 	toSnapshotError,
@@ -2316,12 +2317,12 @@ async function runSnapshotsSubcommand(
 				...helperDirs,
 			},
 		};
-		let saved = await saveSnapshotInternal({ ...saveOptions, reason: "manual" });
-		if (!saved.saved && saved.error.code === "no-quick-copy") {
-			// Without a quick copy the worktree can't stay mounted while it saves: detach it, save, and mount it again,
-			// as a save on macOS or Windows does. When the shell running this or another program keeps the worktree
-			// busy, the save pauses it briefly to copy its image instead, as the save at the end of a session does.
-			saved = await saveSnapshotInternal({ ...saveOptions, reason: "release", keepMounted: true });
+		// Without a quick copy the worktree can't stay mounted while it saves: the save detaches it, saves, and mounts it
+		// again, as a save on macOS or Windows does. When the shell running this or another program keeps the worktree
+		// busy, the save pauses it briefly to copy its image instead, as the save at the end of a session does.
+		const attempt = await saveSnapshotOrDetachToSave(saveSnapshotInternal, { ...saveOptions, reason: "manual" });
+		let saved = attempt.report;
+		if (attempt.detachedToSave) {
 			const shellInside = mountCoversShell(context.cwd);
 			if (!saved.saved && saved.error.code === "busy" && shellInside !== undefined) {
 				saved = {

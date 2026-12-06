@@ -2349,7 +2349,24 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
  * against concurrent garbage collection, and advances the fenced chain head with history.
  */
 export async function saveSnapshot(options: SaveSnapshotOptions): Promise<SnapshotSaveReport> {
-	return saveSnapshotInternal(options);
+	return (await saveSnapshotOrDetachToSave(saveSnapshotInternal, options)).report;
+}
+
+/**
+ * A save made with `save` (`saveSnapshotInternal`), except that a manual save whose worktree image folder can't make
+ * a quick copy (`no-quick-copy`) detaches the worktree, saves it and mounts it again, as a release save that keeps it
+ * mounted does, so the same call saves on every file system. Atomic's CLI, the SDK's `saveSnapshot` and a session's
+ * save all go through it. `detachedToSave` says whether it took that second path.
+ */
+export async function saveSnapshotOrDetachToSave(
+	save: (options: InternalSaveSnapshotOptions) => Promise<SnapshotSaveReport>,
+	options: InternalSaveSnapshotOptions,
+): Promise<{ readonly report: SnapshotSaveReport; readonly detachedToSave: boolean }> {
+	const report = await save(options);
+	if (report.saved || report.error.code !== "no-quick-copy" || (options.reason ?? "manual") !== "manual") {
+		return { report, detachedToSave: false };
+	}
+	return { report: await save({ ...options, reason: "release", keepMounted: true }), detachedToSave: true };
 }
 
 /** `unprotectedFolder` for a save report: the first time Windows wouldn't make the worktree's folder refuse new files. */

@@ -387,7 +387,7 @@ Example request:
 
 Supported options:
 
-- `reason` (optional): `"manual"` (default), `"release"`, or `"turn-end"`.
+- `reason` (optional): `"manual"` (default), `"release"`, or `"turn-end"`. A manual save where the worktree's image folder can't make a quick reflink copy (such as ext4) detaches the worktree, saves, and mounts it again, as `atomic snapshots save` does.
 - `stopBackgroundWork` (optional boolean): when `true`, stops background subagents and shells before capturing.
 - `newChain` (optional boolean): when `true`, starts a fresh chain at generation 1 when the prior chain head is missing (`conflict: "head-missing"`). Always refuses with `chain-conflict` (`conflict: "head-advanced"`) if a live head exists in storage.
 

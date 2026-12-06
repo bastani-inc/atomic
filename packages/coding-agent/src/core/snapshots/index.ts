@@ -51,6 +51,7 @@ export {
 	resolveEffectiveSnapshotsOnRequest,
 	saveSnapshot,
 	saveSnapshotInternal,
+	saveSnapshotOrDetachToSave,
 	setCliSnapshotFlags,
 	snapshotHead,
 	snapshotHeadInternal,
