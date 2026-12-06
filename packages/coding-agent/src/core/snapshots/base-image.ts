@@ -1186,8 +1186,11 @@ export async function buildAndUploadSnapshotBase(
 					}
 				: undefined;
 		let staleSourceRecord: SnapshotObjectMeta | undefined;
+		let replacedBaseId: string | undefined;
 		if (source !== undefined && options.rebuild === true) {
-			staleSourceRecord = await store.head(baseSourceRecordKey(source), { signal: options.signal });
+			const found = await findBaseForSource(store, source, options.signal);
+			replacedBaseId = found.base?.baseId;
+			staleSourceRecord = found.base !== undefined ? found.meta : found.stale;
 		} else if (source !== undefined) {
 			const found = await findBaseForSource(store, source, options.signal);
 			if (found.base !== undefined) {
@@ -1289,7 +1292,12 @@ export async function buildAndUploadSnapshotBase(
 			{ rawSha256: base.rawSha256, imageBytes: base.imageBytes },
 		);
 
-		return { base, localBasePath, reused };
+		return {
+			base,
+			localBasePath,
+			reused,
+			...(replacedBaseId !== undefined && replacedBaseId !== base.baseId ? { replacedBaseId } : {}),
+		};
 	} finally {
 		await rm(workDir, { recursive: true, force: true }).catch(() => {});
 	}
@@ -1342,7 +1350,12 @@ async function findBaseForSource(
 	store: SnapshotObjectStore,
 	source: BaseSource,
 	signal: AbortSignal | undefined,
-): Promise<{ readonly base?: BlockdiffImageBaseRef; readonly stale?: SnapshotObjectMeta }> {
+): Promise<{
+	readonly base?: BlockdiffImageBaseRef;
+	/** The record naming `base`, as read. */
+	readonly meta?: SnapshotObjectMeta;
+	readonly stale?: SnapshotObjectMeta;
+}> {
 	const key = baseSourceRecordKey(source);
 	const meta = await store.head(key, { signal });
 	if (meta === undefined) return {};
@@ -1393,7 +1406,7 @@ async function findBaseForSource(
 	) {
 		return { stale: meta };
 	}
-	return { base };
+	return { base, meta };
 }
 
 /**

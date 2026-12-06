@@ -98,8 +98,9 @@ Commands:
   storage  Validate and save snapshots.storage (az://, abfss://, https://<acct>.blob.core.windows.net/...,
            s3://, gs://, or file://) without storing any credentials.
   base     \`base create\` prepares a disk-image base from a repository (or packages --source-image) and stores it.
-           For a repository source that already has a stored base it returns that base; --rebuild makes a new one,
-           in the current image format, and later creates for that source return it.
+           For a repository source that already has a stored base it returns that base; --rebuild (with --repo)
+           makes a new one, in the current image format, names the base it replaced, and later creates for that
+           source return the new one.
   init     Clone a prepared base image into an empty worktree folder and mount it ready for snapshots. Run it
            from outside that folder (--worktree <dir>), then cd into it.
   save     Quiesce the worktree image, compute chunked .bdiff against its base, upload durably, and
@@ -1446,6 +1447,13 @@ async function runSnapshotsSubcommand(
 					throw new SnapshotsUsageError(`Unknown option for "${APP_NAME} snapshots base create": ${arg}`);
 				}
 			}
+			if (rebuild && (repoUrl === undefined || sourceImagePath !== undefined)) {
+				throw new SnapshotsUsageError(
+					"--rebuild replaces the stored base of a --repo source, so it needs --repo and can't be used with --source-image: " +
+						"a base packaged from --source-image is never looked up by its source, so there is no stored base to replace. " +
+						"Pass --repo <url|path> (with --ref <ref>), or leave --rebuild out",
+				);
+			}
 			try {
 				const res = await prepareSnapshotBaseInternal({
 					repoUrl,
@@ -1470,11 +1478,26 @@ async function runSnapshotsSubcommand(
 					},
 				});
 				if (asJson) {
-					out(JSON.stringify({ base: res.base, localBasePath: res.localBasePath, reused: res.reused }, null, 2));
+					out(
+						JSON.stringify(
+							{
+								base: res.base,
+								localBasePath: res.localBasePath,
+								reused: res.reused,
+								...(res.replacedBaseId !== undefined ? { replacedBaseId: res.replacedBaseId } : {}),
+							},
+							null,
+							2,
+						),
+					);
 				} else {
 					const commit = res.base.head !== undefined ? ` from commit ${res.base.head.slice(0, 12)}` : "";
+					const replaced =
+						res.replacedBaseId !== undefined
+							? `, replacing base ${res.replacedBaseId} for this source; worktrees made from ${res.replacedBaseId} keep using it`
+							: "";
 					out(
-						`${res.reused ? `reused base ${res.base.baseId}, prepared before${commit}` : `created base ${res.base.baseId}`} (${res.base.imageFormat}, ${formatBytesHuman(res.base.compactBytes)} stored, cached at ${res.localBasePath})`,
+						`${res.reused ? `reused base ${res.base.baseId}, prepared before${commit}` : `created base ${res.base.baseId}`} (${res.base.imageFormat}, ${formatBytesHuman(res.base.compactBytes)} stored, cached at ${res.localBasePath})${replaced}`,
 					);
 				}
 				return 0;

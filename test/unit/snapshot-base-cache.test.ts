@@ -801,17 +801,47 @@ describe.skipIf(process.platform === "win32")("base create for a repository sour
 			ref: "main",
 		};
 		const first = await prepareSnapshotBase(common);
+		assert.equal(first.replacedBaseId, undefined);
 		const rebuilt = await prepareSnapshotBase({ ...common, rebuild: true });
 		assert.equal(rebuilt.reused, false);
 		assert.notEqual(rebuilt.base.baseId, first.base.baseId);
+		// It names the base it replaced, so a host knows which worktrees still use the earlier one.
+		assert.equal(rebuilt.replacedBaseId, first.base.baseId);
 		const again = await prepareSnapshotBase(common);
 		assert.equal(again.reused, true);
 		assert.equal(again.base.baseId, rebuilt.base.baseId);
+		assert.equal(again.replacedBaseId, undefined);
 		// The earlier base stays stored for the worktrees made from it.
 		assert.deepEqual(
 			baseRecords(sandbox).sort(),
 			[`${first.base.baseId}.json`, `${rebuilt.base.baseId}.json`].sort(),
 		);
+	});
+
+	test("rebuild refuses a base that is never looked up by its source, before anything is made", async () => {
+		const sandbox = createSnapshotSandbox("atomic-base-rebuild-refused-");
+		const mock = controllerWithVolumeIds();
+		const common = {
+			imageSizeBytes: IMAGE_BYTES,
+			snapshots: snapshotSettings(sandbox, mock.controller),
+			agentDir: sandbox.agentDir,
+			env: { PATH: process.env.PATH ?? "" },
+			rebuild: true,
+		};
+		const source = join(sandbox.root, "source.img");
+		writeFileSync(source, Buffer.alloc(IMAGE_BYTES, 0x20));
+		for (const options of [
+			{ sourceImagePath: source },
+			{ setup: () => {} },
+			{ repoUrl: gitRepo(sandbox.root).repo, setup: () => {} },
+		]) {
+			await assert.rejects(prepareSnapshotBase({ ...common, ...options }), (error: unknown) => {
+				assert.equal((error as { code?: string }).code, "invalid-setting");
+				assert.match((error as Error).message, /rebuild/u);
+				return true;
+			});
+		}
+		assert.deepEqual(mock.calls, []);
 	});
 
 	test("a source record that is malformed, not an object or too large is replaced by the next create's base", async () => {
