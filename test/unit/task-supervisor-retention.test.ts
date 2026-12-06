@@ -580,7 +580,7 @@ test("a read-only watcher is never woken, while a normal one is (#7111)", async 
 	const owner = ok(actor.openTaskOwner(actor.bindHostSession(scope), scope));
 	let readOnlyWakes = 0;
 	let normalWakes = 0;
-	const reader = ok(actor.watchOwnerTasks(owner, () => readOnlyWakes++, undefined, true));
+	const reader = ok(actor.watchOwnerTasks(owner, () => readOnlyWakes++, undefined, { readOnly: true }));
 	const normal = ok(actor.watchOwnerTasks(owner, () => normalWakes++));
 	try {
 		finishNative(actor, owner, "finished");
