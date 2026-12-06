@@ -1438,9 +1438,9 @@ describe("snapshot storage error classification", () => {
 				refusal.summary,
 				'Host snapshot credential (azure-sas) holds no usable SAS: it has no "sig" parameter',
 			);
-			assert.match(
+			assert.equal(
 				refusal.hint,
-				/^Write the SAS query string that Azure returned, for example "sv=\.\.\.&se=\.\.\./u,
+				'Write the whole SAS query string that Azure returned, with its sig parameter, for example "sv=...&se=...&sr=...&sp=...&sig=...".',
 			);
 		});
 
