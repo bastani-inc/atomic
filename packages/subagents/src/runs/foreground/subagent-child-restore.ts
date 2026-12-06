@@ -846,7 +846,7 @@ async function relaunchChild(
 	});
 	await subagentChildClosed(record.runId, record.index);
 	const host = ctx.getAgentTaskHost?.();
-	const queued = record.taskId && host ? takeStoppedQueuedSubagentChild(record.taskId) : undefined;
+	const queued = record.taskId && host ? takeStoppedQueuedSubagentChild(record.taskId, record.childId) : undefined;
 	if (queued && host)
 		return startedFresh(await startQueuedChild(deps, ctx, host, record, queued, hold, release, resume, onAdmitted));
 	const queuedOwnerless = record.taskId && !host ? takeStoppedQueuedOwnerlessChild(record.taskId) : undefined;

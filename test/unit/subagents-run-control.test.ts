@@ -1061,7 +1061,7 @@ for (const action of ["pause", "quit"] as const) {
 		assert.equal(record?.childSessionId, undefined, "the child never started");
 		assert.doesNotMatch(JSON.stringify(record), /capability/, "no supervisor capability is persisted");
 		// Atomic restarts: nothing of the launch is left in this process but the child's records.
-		assert.ok(takeStoppedQueuedSubagentChild(queuedTask));
+		assert.ok(takeStoppedQueuedSubagentChild(queuedTask, childId));
 
 		const resumed = await h.call({ action: "resume", id: childId, message: "also check the docs" });
 		assert.notEqual(resumed.isError, true, text(resumed));
@@ -1103,7 +1103,7 @@ test("a child still queued when Atomic exited is started fresh when its session 
 	await h.closeOwnerAndReopen("session-close");
 	await sleep(50);
 	assert.equal(h.latest("fresh-exit:0")?.state, "running", "closing its owner records nothing terminal");
-	assert.ok(takeStoppedQueuedSubagentChild(queuedTask));
+	assert.ok(takeStoppedQueuedSubagentChild(queuedTask, "fresh-exit:0"));
 
 	const outcomes = await restoreSubagentChildren(h.deps, h.ctx);
 	const outcome = outcomes.find(
@@ -1184,7 +1184,7 @@ test("a forked queued child paused before it started is resumed after a restart 
 	assert.notEqual(paused.isError, true, text(paused));
 	await h.call({ action: "quit", id: `${runId}-sibling:0` });
 	await settled(h, runningTask);
-	assert.ok(takeStoppedQueuedSubagentChild(queuedTask), "Atomic restarts and forgets the queued launch");
+	assert.ok(takeStoppedQueuedSubagentChild(queuedTask, childId), "Atomic restarts and forgets the queued launch");
 
 	const resumed = await h.call({ action: "resume", id: childId });
 	assert.notEqual(resumed.isError, true, text(resumed));
@@ -1261,7 +1261,7 @@ test("a forked queued child whose prepared branch is gone after a restart fails 
 	assert.notEqual(paused.isError, true, text(paused));
 	await h.call({ action: "quit", id: `${runId}-sibling:0` });
 	await settled(h, runningTask);
-	assert.ok(takeStoppedQueuedSubagentChild(queuedTask), "Atomic restarts and forgets the queued launch");
+	assert.ok(takeStoppedQueuedSubagentChild(queuedTask, childId), "Atomic restarts and forgets the queued launch");
 	await h.sessionManager.getSessionStore().delete(forked.getSessionId());
 
 	const resumed = await h.call({ action: "resume", id: childId });
@@ -1315,7 +1315,7 @@ async function resumeQueuedChildAfterRestart(
 	assert.notEqual(paused.isError, true, text(paused));
 	await h.call({ action: "quit", id: `${runId}-sibling:0` });
 	await settled(h, runningTask);
-	assert.ok(takeStoppedQueuedSubagentChild(queuedTask), "Atomic restarts and forgets the queued launch");
+	assert.ok(takeStoppedQueuedSubagentChild(queuedTask, childId), "Atomic restarts and forgets the queued launch");
 	beforeResume?.();
 	const resumed = await h.call({ action: "resume", id: childId });
 	assert.notEqual(resumed.isError, true, text(resumed));
@@ -1505,7 +1505,7 @@ test("a never-started queued child whose inherited model is no longer usable aft
 	await h.call({ action: "pause", id: childId });
 	await h.call({ action: "quit", id: `${runId}-sibling:0` });
 	await settled(h, runningTask);
-	assert.ok(takeStoppedQueuedSubagentChild(queuedTask), "Atomic restarts and forgets the queued launch");
+	assert.ok(takeStoppedQueuedSubagentChild(queuedTask, childId), "Atomic restarts and forgets the queued launch");
 	usableModels(h, [haiku]);
 	ownerSwitchesTo(h, haiku, "low");
 

@@ -138,20 +138,6 @@ function childDetails(
 	};
 }
 
-function liveTaskIds(host: AgentTaskHost | undefined): Set<string> {
-	const watched = host?.watchOwnerTasks();
-	if (!watched?.ok) return new Set();
-	try {
-		return new Set(
-			watched.value.snapshot.tasks
-				.filter((task) => task.execution.kind !== "settled")
-				.map((task) => String(task.ref.taskId)),
-		);
-	} finally {
-		watched.value.dispose();
-	}
-}
-
 /**
  * A child of this session whose records left its context window, as the session's catalog names it: where it stands,
  * without its task, held messages or results. Such a child settled and holds nothing for a later run; an action on it
@@ -693,11 +679,11 @@ async function stopChildren(
 	const deadline = Date.now() + WORKTREE_REPLY_WAIT_MS;
 	const status: SubagentChildStopStatus = action === "pause" ? "paused" : "quit";
 	const host = ctx.getAgentTaskHost?.();
-	const live = liveTaskIds(host);
 	const ownerSessionId = subagentChildOwner(ctx).sessionId;
 	const records = new Map(ownedRecords(ctx));
+	const admitted = liveResumeAdmissions(ctx, ownerSessionId);
 	// The new task is controllable as soon as its resume answers, even if its record is still queued for storage.
-	for (const child of liveResumeAdmissions(ctx, ownerSessionId).values()) {
+	for (const child of admitted.values()) {
 		const observed = readableSubagentChildRecordOf(ownerSessionId, child.childId);
 		if (observed?.taskId === child.taskId) records.set(child.childId, observed);
 		else {
@@ -706,10 +692,12 @@ async function stopChildren(
 				records.set(child.childId, { ...saved, taskId: child.taskId, state: "running", terminalStatus: undefined });
 		}
 	}
-	const isLive = (record: OwnedChild) =>
-		!finishingWorktreeStatus(record) &&
+	// A saved task id names the child's own live task only while that task is admitted for this child: task numbers
+	// restart in each process, so a record from an earlier one can carry the number another task runs as now (#7374).
+	const runsAs = (record: Pick<SubagentChildRecord, "childId" | "taskId">, admissions = admitted) =>
 		record.taskId !== undefined &&
-		(live.has(record.taskId) || isLiveOwnerlessChild(record.taskId));
+		(isLiveOwnerlessChild(record.taskId) || admissions.get(record.childId)?.taskId === record.taskId);
+	const isLive = (record: OwnedChild) => !finishingWorktreeStatus(record) && runsAs(record);
 	const isQueued = (record: OwnedChild) =>
 		record.taskId !== undefined && (isQueuedSubagentChild(record.taskId) || isQueuedOwnerlessChild(record.taskId));
 	let targets: OwnedChild[];
@@ -723,7 +711,9 @@ async function stopChildren(
 		if (targets.length === 0)
 			return controlResult(`No running subagent children to ${action}.`, { action, children: [] });
 	} else {
-		const resolved = resolveRunControlRecord(ctx, records, request.id ?? "");
+		// A task id a child runs as now names that child before a record from an earlier process with the same number.
+		const running = new Map([...records].filter(([, record]) => isLive(record)));
+		const resolved = resolveRunControlRecord(ctx, records, request.id ?? "", running);
 		if (typeof resolved === "string") return errorResult(action, resolved);
 		if (!resolved)
 			return errorResult(action, `Unknown subagent '${request.id}': this session launched no such child.`);
@@ -795,10 +785,7 @@ async function stopChildren(
 			const latest = await stopIdleChild(deps, ctx, record, status);
 			if (latest.state !== "terminal" || latest.terminalStatus !== status) {
 				// A wake or resume ran it again, or it ended first; a run of it live here is stopped like any running child.
-				const running =
-					latest.taskId !== undefined &&
-					(liveTaskIds(host).has(latest.taskId) || isLiveOwnerlessChild(latest.taskId));
-				if (running) await stopLive(latest);
+				if (runsAs(latest, liveResumeAdmissions(ctx, ownerSessionId))) await stopLive(latest);
 				else notRunning(latest);
 				continue;
 			}
