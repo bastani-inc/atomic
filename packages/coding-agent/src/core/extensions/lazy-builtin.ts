@@ -289,12 +289,14 @@ async function dispatchCapturedBusEvent(
 
 /**
  * Run a subscription's release once, and drop it from what the load disposes at its end: a load that subscribes and
- * releases for each piece of work would otherwise keep every release it ever made (#7111).
+ * releases for each piece of work would otherwise keep every release it ever made (#7111). A release that is no longer
+ * listed already ran, here or when the load ended.
  */
 function releaseDisposable(captured: CapturedLazyBuiltin, dispose: (() => void) | undefined): void {
 	if (dispose === undefined) return;
 	const at = captured.disposables.lastIndexOf(dispose);
-	if (at !== -1) captured.disposables.splice(at, 1);
+	if (at === -1) return;
+	captured.disposables.splice(at, 1);
 	dispose();
 }
 

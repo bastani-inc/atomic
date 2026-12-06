@@ -177,6 +177,18 @@ export class EngineRenderService {
 	/** Message rows with a renderer, the one drawn longest ago first (see {@link KEPT_MESSAGE_RENDERERS}). */
 	private readonly drawnMessages = new Set<string>();
 	/**
+	 * Message rows whose renderer went at {@link KEPT_MESSAGE_RENDERERS}, with what drew the frame the host still shows:
+	 * a later change of that renderer must still tell the host to draw the row again.
+	 */
+	private readonly releasedMessages = new Map<
+		string,
+		{
+			readonly customType: string;
+			readonly renderer: MessageRenderer | undefined;
+			readonly runner: AgentSession["extensionRunner"];
+		}
+	>();
+	/**
 	 * Rows the host was told changed and has not asked to draw since. The host asks once it draws the row, and a row it
 	 * does not draw (off screen, or behind another view) is not checked again until then.
 	 */
@@ -232,6 +244,12 @@ export class EngineRenderService {
 				this.disposeRecord(componentId);
 				this.send({ type: "engine_custom_invalidate", componentId, evictCache: true });
 			}
+		}
+		for (const [componentId, released] of this.releasedMessages) {
+			if (!change.messageTypes.has(released.customType) || released.runner !== currentRunner) continue;
+			if (released.renderer === currentRunner.getMessageRenderer(released.customType)) continue;
+			this.releasedMessages.delete(componentId);
+			this.send({ type: "engine_custom_invalidate", componentId, evictCache: true });
 		}
 
 		const candidateToolNames = change.hasToolResolvers ? [...this.toolRecordsByName.keys()] : [...change.toolNames];
@@ -342,6 +360,7 @@ export class EngineRenderService {
 		this.stopRendererWatch = undefined;
 		this.watchedRunner = undefined;
 		for (const id of [...this.records.keys()]) this.disposeRecord(id);
+		this.releasedMessages.clear();
 	}
 
 	private boundSession(): AgentSession {
@@ -598,11 +617,19 @@ export class EngineRenderService {
 		this.drawnMessages.add(componentId);
 		for (const oldest of this.drawnMessages) {
 			if (this.drawnMessages.size <= KEPT_MESSAGE_RENDERERS) break;
+			const record = this.records.get(oldest);
 			this.disposeRecord(oldest);
+			if (record?.kind === "message")
+				this.releasedMessages.set(oldest, {
+					customType: record.customType,
+					renderer: record.resolvedRenderer,
+					runner: record.runner,
+				});
 		}
 	}
 
 	private disposeRecord(id: string): void {
+		this.releasedMessages.delete(id);
 		const record = this.records.get(id);
 		if (!record) return;
 		this.records.delete(id);

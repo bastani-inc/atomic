@@ -4,6 +4,8 @@ import { afterEach, beforeAll, test } from "vitest";
 import { collectGarbage } from "../../../test/helpers/collect-garbage.js";
 import type { AgentSession } from "../src/core/agent-session.js";
 import { setCallbackActivityReporter } from "../src/core/callback-activity.js";
+import type { RendererChange } from "../src/core/extensions/runner.js";
+import type { MessageRenderer } from "../src/core/extensions/types.js";
 import { initTheme } from "../src/modes/interactive/theme/theme.js";
 import { EngineRenderService } from "../src/modes/interactive-engine/engine-render-service.js";
 import {
@@ -30,19 +32,41 @@ afterEach(() => {
 function engine(keepLines: ReadonlySet<string> = new Set()) {
 	const frames = new Map<string, string[]>();
 	const drawnIds = new Set<string>();
+	/** Rows the engine told the host to draw again, with whether the host must drop the frame it keeps. */
+	const invalidated = new Map<string, boolean>();
 	setCallbackActivityReporter({ started() {}, finished() {} });
 	const service = new EngineRenderService((line) => {
 		const message = parseInteractiveEngineMessage(line.trim());
+		if (message?.type === "engine_custom_invalidate")
+			invalidated.set(message.componentId, message.evictCache === true);
 		if (message?.type !== "engine_custom_frame") return;
 		drawnIds.add(message.componentId);
 		if (keepLines.has(message.componentId)) frames.set(message.componentId, message.lines);
 	});
 	services.push(service);
+	let renderer: MessageRenderer | undefined;
+	const listeners = new Set<(change: RendererChange) => void>();
 	service.bindSession({
-		extensionRunner: { getMessageRenderer: () => undefined },
+		extensionRunner: {
+			getMessageRenderer: () => renderer,
+			onRenderersChanged: (listener: (change: RendererChange) => void) => {
+				listeners.add(listener);
+				return () => listeners.delete(listener);
+			},
+		},
 		getToolDefinition: () => undefined,
 		sessionManager: { getCwd: () => "/" },
 	} as unknown as AgentSession);
+	/** An extension registers `next` as the notices' renderer. */
+	const registerRenderer = (next: MessageRenderer) => {
+		renderer = next;
+		const change: RendererChange = {
+			messageTypes: new Set(["task_completion"]),
+			toolNames: new Set(),
+			hasToolResolvers: false,
+		};
+		for (const listener of listeners) listener(change);
+	};
 	const render = (componentId: string, text: string) =>
 		service.handleLine(
 			serializeInteractiveEngineFrame({
@@ -62,7 +86,7 @@ function engine(keepLines: ReadonlySet<string> = new Set()) {
 			await new Promise((resolve) => setTimeout(resolve, 5));
 		}
 	};
-	return { frames, drawnIds, render, drawn };
+	return { frames, drawnIds, invalidated, render, drawn, registerRenderer };
 }
 
 const notice = (index: number) =>
@@ -109,3 +133,15 @@ test("a row asked for again after the engine let its renderer go is drawn as bef
 function index(id: string): number {
 	return Number(id.slice(id.indexOf("_") + 1));
 }
+
+test("a renderer registered after a row's renderer went makes the host draw that row again (#7111)", async () => {
+	const { invalidated, render, drawn, registerRenderer } = engine();
+	const ids = Array.from({ length: 201 }, (_, index) => `row_${index}`);
+	for (const id of ids) render(id, notice(index(id)));
+	await drawn(ids);
+	invalidated.clear();
+	registerRenderer(() => undefined);
+	// The host keeps each row's last frame and asks again only for a row it was told changed.
+	assert.equal(invalidated.get("row_200"), true, "a row that keeps its renderer");
+	assert.equal(invalidated.get("row_0"), true, "the row drawn longest ago, whose renderer went");
+});

@@ -425,6 +425,59 @@ describe("lazy builtin extension mechanism", () => {
 		assert.ok(perCycle < 20, `${perCycle.toFixed(1)} bytes kept per released subscription cycle`);
 	});
 
+	test("releasing a subscription twice releases it from the host once (#7111)", async () => {
+		const spec: LazyBuiltinSpec = {
+			label: "releasing",
+			register(atomic, controller) {
+				atomic.registerTool({
+					name: "release",
+					label: "Release",
+					description: "Subscribes and releases twice",
+					parameters: Type.Object({}),
+					execute: (...args) => controller.executeTool("release", args),
+				});
+			},
+		};
+		const { extension, runner, runtime } = await mountExtension(
+			createLazyBuiltinFactory(spec, async () => (atomic) => {
+				atomic.registerTool({
+					name: "release",
+					label: "Release",
+					description: "Subscribes and releases twice",
+					parameters: Type.Object({}),
+					execute: async () => {
+						const releases = [
+							atomic.events.on("custom:released", () => undefined),
+							atomic.on("turn_start", () => undefined),
+							atomic.onMcpServerContributionsChanged?.(() => undefined),
+						];
+						for (const release of releases) {
+							release?.();
+							release?.();
+						}
+						return { content: [{ type: "text", text: "released" }], details: {} };
+					},
+				});
+			}),
+		);
+		// Counts the subscriptions the host hands out, and the calls of their releases.
+		let hostSubscriptions = 0;
+		let hostReleases = 0;
+		const track = runtime.trackEventBusSubscription;
+		runtime.trackEventBusSubscription = (cleanup) => {
+			hostSubscriptions++;
+			const release = track(cleanup);
+			return () => {
+				hostReleases++;
+				release();
+			};
+		};
+		await runner.emit({ type: "session_start", reason: "startup" });
+		await extension.tools.get("release")!.definition.execute("r", {}, undefined, undefined, runner.createContext());
+		assert.ok(hostSubscriptions >= 2, `${hostSubscriptions} subscriptions reached the host`);
+		assert.equal(hostReleases, hostSubscriptions);
+	});
+
 	test("cleans up partial subscriptions on activation failure and retries cleanly on next trigger", async () => {
 		let attempt = 0;
 		let busListenerCalls = 0;
