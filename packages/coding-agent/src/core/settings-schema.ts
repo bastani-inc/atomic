@@ -205,7 +205,7 @@ const SnapshotSettingsSchema = Type.Object({
 			idleTimeoutMs: Type.Optional(
 				nonNegativeSafeInteger({
 					description:
-						"Longest time a request may receive nothing before it is retried, in milliseconds. Default 30000.",
+						"Longest time a request may stall, sending and receiving nothing, before it is retried, in milliseconds. Default 30000.",
 				}),
 			),
 			multipartConcurrency: Type.Optional(

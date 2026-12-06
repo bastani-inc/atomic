@@ -241,8 +241,8 @@ Every snapshot failure throws or returns a `SnapshotError` with a stable `code`,
 | `credentials-invalid` | `false` | The credential file is empty, malformed JSON, wrong `type` for the storage URL, or has a non-ISO-8601 `expiresAt`. |
 | `credentials-expired` | `true` | The host credential remained expired after one reread and retry. |
 | `access-denied` | `false` | Storage rejected the operation with HTTP `403` outside credential expiry. |
-| `unreachable` | `true` | Network or storage endpoint unreachable after retries. |
-| `throttled` | `true` | Storage returned HTTP `429` or `503` after automatic jittered retries. |
+| `unreachable` | `true` | Network or storage endpoint unreachable after retries, or the request for a cloud identity token (Azure managed identity, AWS instance metadata, or the Google metadata server) timed out or failed on the identity endpoint's side; the message then names the token request. |
+| `throttled` | `true` | Storage returned HTTP `429` or `503` after automatic jittered retries, or the identity endpoint throttled the token request. |
 | `no-chain` | `false` | Standalone `restore` or `head` ran without a local chain marker or configured chain (`--chain` or `ATOMIC_SNAPSHOTS_CHAIN`). |
 | `chain-conflict` | `false` | Carries `conflict`: `"head-advanced"` when another writer advanced the store head (with `headGeneration`, `expectedGeneration`, and `headUpdatedAt`), or when `newChain: true` targets an existing live head; `"head-missing"` when the local marker has generation `>= 1` but storage has no head for that chain. Auto-recover with `newChain: true` only when `conflict === "head-missing"`. |
 | `base-unavailable` | `false` | The requested `baseId`, or an object a generation needs, isn't found in storage. |
