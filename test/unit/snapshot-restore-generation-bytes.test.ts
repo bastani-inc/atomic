@@ -282,4 +282,42 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 			vi.useRealTimers();
 		}
 	}, 120_000);
+
+	// Saved on this Linux machine, then restored as if on macOS.
+	test.skipIf(process.platform !== "linux")(
+		"a snapshot saved on another operating system is not mounted, and the restore goes on conversation-only, saying why",
+		async () => {
+			const root = mkdtempSync(join(tmpdir(), "snap-restore-other-os-"));
+			roots.push(root);
+			const store = join(root, "store");
+			mkdirSync(store, { recursive: true });
+			const a = machineIn(root, store, "a");
+			const prepared = await prepareSnapshotBase({ imageSizeBytes: IMAGE, envHash: "sha256:test", ...a });
+			const init = await initSnapshotWorktree({ ...a, baseId: prepared.base.baseId, chain: "c1" });
+			writeBlock(init.imagePath, 1, 0x11);
+			const saved = await saveSnapshot({ ...a, chain: "c1" });
+			assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+
+			const b = machineIn(root, store, "b");
+			const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+			Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+			let report: Awaited<ReturnType<typeof restoreSnapshot>>;
+			try {
+				report = await restoreSnapshot({ ...b, chain: "c1" });
+			} finally {
+				Object.defineProperty(process, "platform", platform);
+			}
+			assert.equal(report.status, "conversation-only", JSON.stringify(report));
+			if (report.status !== "conversation-only") return;
+			assert.equal(report.why, "os-mismatch");
+			assert.equal(report.error?.code, "os-mismatch");
+			assert.equal(
+				report.message,
+				"This worktree snapshot was created on linux (xfs-raw) and cannot be mounted on darwin (apfs-sparseimage). " +
+					"Continuing conversation-only.",
+			);
+			assert.equal(existsSync(b.cwd), false, "nothing was mounted");
+		},
+		120_000,
+	);
 });
