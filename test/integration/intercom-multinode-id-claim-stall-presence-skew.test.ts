@@ -153,11 +153,15 @@ test(
 		Date.now = () => realDateNow() - 6_000;
 		try {
 			const connecting = performance.now();
-			const joining = harness.connect("a", name, { connectTimeoutMs: BROKER_CONNECT_TIMEOUT_MS });
+			let connectedMs = 0;
 			// The registration's write is parked while the client still waits for its answer.
-			await harness.registrationParked(name);
-			const joined = await joining;
-			const connectedMs = performance.now() - connecting;
+			const [joined] = await Promise.all([
+				harness.connect("a", name, { connectTimeoutMs: BROKER_CONNECT_TIMEOUT_MS }).then((client) => {
+					connectedMs = performance.now() - connecting;
+					return client;
+				}),
+				harness.registrationParked(name),
+			]);
 			Date.now = realDateNow;
 			assert.ok(
 				connectedMs >= PRESENCE_REGISTRATION_BOUND_MS - TIMER_GRANULARITY_MS,
