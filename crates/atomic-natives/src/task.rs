@@ -1,7 +1,7 @@
 use std::{
 	panic::{AssertUnwindSafe, catch_unwind},
 	sync::{
-		Arc,
+		Arc, Mutex,
 		atomic::{AtomicBool, Ordering},
 	},
 	thread,
@@ -14,7 +14,24 @@ use napi::{Error, Result, Task, bindgen_prelude::*};
 pub struct CancelToken {
 	deadline: Option<Instant>,
 	aborted: Arc<AtomicBool>,
+	listener: Arc<Mutex<Option<SignalListener>>>,
 }
+
+/// The listener a call put on its caller's signal, for the call to take off again once it is over: a signal the caller
+/// reuses for many calls would otherwise collect one listener per call.
+struct SignalListener {
+	signal: ObjectRef<false>,
+	listener: FunctionRef<(), ()>,
+}
+
+/// `EventTarget.addEventListener(type, listener, options)`. `FnArgs` spreads the tuple into its three arguments, where
+/// a bare tuple would be passed as one array.
+type AddEventListener<'env> =
+	Function<'env, FnArgs<(&'static str, Function<'env, (), ()>, Object<'env>)>, Unknown<'env>>;
+
+/// `EventTarget.removeEventListener(type, listener)`.
+type RemoveEventListener<'env> =
+	Function<'env, FnArgs<(&'static str, Function<'env, (), ()>)>, Unknown<'env>>;
 
 impl From<()> for CancelToken {
 	fn from((): ()) -> Self {
@@ -27,12 +44,58 @@ impl CancelToken {
 		let token = Self {
 			deadline: timeout_ms.map(|ms| Instant::now() + Duration::from_millis(u64::from(ms))),
 			aborted: Arc::new(AtomicBool::new(false)),
+			listener: Arc::default(),
 		};
-		if let Some(signal) = signal.and_then(|value| AbortSignal::from_unknown(value).ok()) {
-			let aborted = Arc::clone(&token.aborted);
-			signal.on_abort(move || aborted.store(true, Ordering::SeqCst));
+		if let Some(signal) = signal {
+			// A signal that is not an object, or has no `addEventListener`, is ignored, as before.
+			let _ = token.listen(&signal);
 		}
 		token
+	}
+
+	/// Follows the caller's signal with a listener of its own, next to the caller's: napi's `AbortSignal` would assign
+	/// the signal's `onabort` instead, and replace a handler the caller set there. A signal already aborted cancels at
+	/// once.
+	fn listen(&self, signal: &Unknown) -> Result<()> {
+		if signal.get_type()? != ValueType::Object {
+			return Ok(());
+		}
+		let object = signal.coerce_to_object()?;
+		if object.get_named_property::<bool>("aborted").unwrap_or(false) {
+			self.aborted.store(true, Ordering::SeqCst);
+			return Ok(());
+		}
+		let env = Env::from_raw(signal.value().env);
+		let aborted = Arc::clone(&self.aborted);
+		let on_abort = env.create_function_from_closure::<(), (), _>("onAbort", move |_| {
+			aborted.store(true, Ordering::SeqCst);
+			Ok(())
+		})?;
+		let mut options = Object::new(&env)?;
+		options.set_named_property("once", true)?;
+		let listener =
+			SignalListener { signal: object.create_ref()?, listener: on_abort.create_ref()? };
+		let add_event_listener: AddEventListener = object.get_named_property("addEventListener")?;
+		add_event_listener.apply(object, ("abort", on_abort, options).into())?;
+		if let Ok(mut slot) = self.listener.lock() {
+			*slot = Some(listener);
+		}
+		Ok(())
+	}
+
+	/// Takes this call's listener off the caller's signal. Runs on the JavaScript thread once the call is over.
+	pub fn release(&self, env: &Env) -> Result<()> {
+		let Some(SignalListener { signal, listener }) =
+			self.listener.lock().ok().and_then(|mut slot| slot.take())
+		else {
+			return Ok(());
+		};
+		let object = signal.get_value(env)?;
+		let removed = object
+			.get_named_property::<RemoveEventListener>("removeEventListener")
+			.and_then(|remove| remove.apply(object, ("abort", listener.borrow_back(env)?).into()));
+		signal.unref(env)?;
+		removed.map(|_| ())
 	}
 
 	pub fn heartbeat(&self) -> Result<()> {
@@ -97,6 +160,10 @@ where
 
 	fn resolve(&mut self, _env: napi::Env, output: Self::Output) -> Result<Self::JsValue> {
 		Ok(output)
+	}
+
+	fn finally(self, env: napi::Env) -> Result<()> {
+		self.cancel_token.release(&env)
 	}
 }
 
