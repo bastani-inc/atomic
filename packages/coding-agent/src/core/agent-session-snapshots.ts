@@ -30,6 +30,7 @@ import {
 	beginRestoreFiles,
 	changeFolderCommand,
 	commandInFolder,
+	detachLeftoverRestoreCopies,
 	forgetInterruptedRestoreFiles,
 	interruptedRestoreFiles,
 	isLegacySnapshotEntry,
@@ -205,12 +206,14 @@ export async function openSessionSnapshots(options: {
 	}
 	const opened = await openNoticeText(report, options);
 	const interrupted = await interruptedRestoreNotice(report, options);
+	const leftovers =
+		report.status === "restored" || report.status === "current" ? await leftoverCopiesNotice(options) : undefined;
 	const olderFormat =
 		(hasUnsweptLegacySnapshots || hasRemovedLegacyTombstones) &&
 		!(report.status === "conversation-only" && report.why === "older-format")
 			? OLDER_FORMAT_NOTICE
 			: undefined;
-	const notice = [opened, interrupted, olderFormat].filter((line) => line !== undefined).join(" ");
+	const notice = [opened, interrupted, leftovers, olderFormat].filter((line) => line !== undefined).join(" ");
 	if (notice === "") return { report };
 	return (await openNoticeStored(options.sessionManager, report, notice))
 		? { report, notice, noticeStored: true }
@@ -324,6 +327,33 @@ async function interruptedRestoreNotice(
 	const marker = await interruptedRestoreFiles(options).catch(() => undefined);
 	if (marker === undefined) return undefined;
 	return `Restoring this worktree's files to version ${marker.targetGeneration} stopped part way, so some files are from it and some from before; Atomic left them as they are. ${interruptedRestoreChoicesText(marker.previousGeneration)}`;
+}
+
+/**
+ * Detaches the read-only copies of saved versions that restores of files left attached when their process ended, and
+ * returns the line to show about it; `undefined` when there were none.
+ */
+async function leftoverCopiesNotice(options: {
+	readonly cwd: string;
+	readonly agentDir: string;
+	readonly snapshots: SnapshotSdkOptions | undefined;
+}): Promise<string | undefined> {
+	const copies = await detachLeftoverRestoreCopies(options).catch(() => []);
+	const detached = copies.filter((copy) => copy.detached).length;
+	const lines = [
+		...(detached > 0
+			? [
+					`A restore of files that stopped part way had left ${detached === 1 ? "a read-only copy of a saved version" : `${detached} read-only copies of saved versions`} attached; Atomic detached ${detached === 1 ? "it" : "them"}.`,
+				]
+			: []),
+		...copies
+			.filter((copy) => !copy.detached)
+			.map(
+				(copy) =>
+					`A restore of files that stopped part way left a read-only copy attached at "${copy.folder}" that Atomic couldn't detach: ${copy.problem}`,
+			),
+	];
+	return lines.length === 0 ? undefined : lines.join(" ");
 }
 
 /** How a person finishes a restore of files that stopped part way, or goes back to the files from before it. */

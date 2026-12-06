@@ -35,6 +35,7 @@ import {
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import {
 	beginRestoreFiles,
+	detachLeftoverRestoreCopies,
 	interruptedRestoreFiles,
 	restoreFilesInPlace,
 } from "../../packages/coding-agent/src/core/snapshots/restore-files.js";
@@ -308,6 +309,52 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 		assert.equal(existsSync(running), true);
 		assert.equal(existsSync(linked), true);
 		assert.equal(readFileSync(join(outside, "keep.txt"), "utf8"), "outside\n");
+	});
+
+	test("a killed restore's copies named by their records are detached when asked (as a session's start does), and another mount is left with the command that detaches it", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		const tag = await tempOwnerTag();
+		const plantCopy = async (staging: string, attachedImage: string, recordedImage: string) => {
+			const copyDir = join(staging, "target");
+			mkdirSync(join(copyDir, "files"), { recursive: true });
+			copyFileSync(join(stateDir, "worktree.img"), attachedImage);
+			writeFileSync(
+				join(copyDir, "copy.json"),
+				JSON.stringify({ version: 1, format: "xfs-raw", imagePath: recordedImage, folder: join(copyDir, "files") }),
+			);
+			await attachImageReadOnly(attachedImage, "xfs-raw", join(copyDir, "files"));
+			cleanups.push(() => unmount(join(copyDir, "files")));
+		};
+		const named = join(stateDir, `.atomic-restore-files-2147483646-${tag}-AbCdEf`);
+		await plantCopy(named, join(named, "target", "generation.img"), join(named, "target", "generation.img"));
+		// Here the record names one image, but another is attached at its folder.
+		const foreign = join(stateDir, `.atomic-restore-files-2147483645-${tag}-AbCdEf`);
+		mkdirSync(join(foreign, "target"), { recursive: true });
+		await plantCopy(foreign, join(foreign, "other.img"), join(foreign, "target", "generation.img"));
+
+		const leftovers = await detachLeftoverRestoreCopies({
+			cwd: wt.cwd,
+			snapshots: wt.snapshots,
+			agentDir: wt.agentDir,
+			env: {},
+		});
+
+		const foreignFolder = join(foreign, "target", "files");
+		assert.deepEqual(
+			leftovers
+				.map((copy) => ({ folder: copy.folder, detached: copy.detached }))
+				.sort((a, b) => a.folder.localeCompare(b.folder)),
+			[
+				{ folder: foreignFolder, detached: false },
+				{ folder: join(named, "target", "files"), detached: true },
+			].sort((a, b) => a.folder.localeCompare(b.folder)),
+		);
+		assert.equal(existsSync(named), false, "the detached copy's folder is gone");
+		assert.match(leftovers.find((copy) => !copy.detached)?.problem ?? "", /sudo umount/u);
+		assert.equal(existsSync(join(foreignFolder, "app.js")), true, "the other mount is still there");
 	});
 
 	test("a file a running program writes after the first save is kept and reported, never overwritten", async (context) => {

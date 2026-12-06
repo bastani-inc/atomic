@@ -31,7 +31,9 @@ import {
 import { afterEach, describe, test, vi } from "vitest";
 import {
 	assignWorktreeImageIdentity,
+	attachedDiskImages,
 	attachImageReadOnly,
+	detachLeftoverReadOnlyCopy,
 	quoteShellWord,
 	readBackingFileStamp,
 	windowsAttachmentScript,
@@ -207,6 +209,87 @@ function writeBlock(path: string, offset: number, fill: number): void {
 		closeSync(fd);
 	}
 }
+
+describe("read-only copies a killed restore left attached", () => {
+	test("hdiutil's list of attached images gives each image's devices and the folders its volumes are mounted at", () => {
+		const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>framework</key><string>671</string><key>images</key><array>
+<dict><key>autodiskmount</key><true/><key>image-path</key><string>/private/var/a/target/generation.sparseimage</string>
+<key>system-entities</key><array>
+<dict><key>content-hint</key><string>GUID_partition_scheme</string><key>dev-entry</key><string>/dev/disk7</string></dict>
+<dict><key>dev-entry</key><string>/dev/disk7s1</string><key>mount-point</key><string>/private/var/a/target/files</string></dict>
+</array></dict>
+<dict><key>image-path</key><string>/Users/me/R&amp;D &lt;copy&gt;.dmg</string><key>system-entities</key><array>
+<dict><key>dev-entry</key><string>/dev/disk8</string></dict></array></dict>
+</array></dict></plist>`;
+
+		assert.deepEqual(attachedDiskImages(plist), [
+			{
+				imagePath: "/private/var/a/target/generation.sparseimage",
+				devices: ["/dev/disk7", "/dev/disk7s1"],
+				mountPoints: ["/private/var/a/target/files"],
+			},
+			{ imagePath: "/Users/me/R&D <copy>.dmg", devices: ["/dev/disk8"], mountPoints: [] },
+		]);
+	});
+
+	test.skipIf(process.platform !== "darwin")(
+		"on macOS the named copy is detached, and a folder holding another image is left as it is",
+		async () => {
+			const root = makeTempDir("atomic-macos-leftover-");
+			const controller = createDefaultMountController("darwin");
+			const ours = join(root, "copy", "generation.sparseimage");
+			const other = join(root, "other.sparseimage");
+			mkdirSync(join(root, "copy", "files"), { recursive: true });
+			await controller.createImage!({ imagePath: ours, sizeBytes: 64 * 1024 * 1024, format: "apfs-sparseimage" });
+			await controller.createImage!({ imagePath: other, sizeBytes: 64 * 1024 * 1024, format: "apfs-sparseimage" });
+			const folder = join(root, "copy", "files");
+
+			// As a killed restore leaves it: the copy attached read-only, nobody left to detach it.
+			const detachOurs = await attachImageReadOnly(ours, "apfs-sparseimage", folder);
+			cleanups.push(() => detachOurs().catch(() => {}));
+			assert.equal(await detachLeftoverReadOnlyCopy(folder, ours, "apfs-sparseimage"), true);
+			assert.equal(
+				attachedDiskImages(spawnSync("hdiutil", ["info", "-plist"], { encoding: "utf8" }).stdout).some(
+					(image) => image.imagePath === realpathSync.native(ours),
+				),
+				false,
+			);
+			assert.equal(await detachLeftoverReadOnlyCopy(folder, ours, "apfs-sparseimage"), false, "nothing left");
+
+			const detachOther = await attachImageReadOnly(other, "apfs-sparseimage", folder);
+			cleanups.push(() => detachOther().catch(() => {}));
+			await assert.rejects(detachLeftoverReadOnlyCopy(folder, ours, "apfs-sparseimage"), /leaves it attached/u);
+		},
+		120_000,
+	);
+
+	test.skipIf(!isElevatedWindows())(
+		"on Windows the named copy is detached, and nothing else is",
+		{ timeout: 180_000 },
+		async () => {
+			const root = makeTempDir("atomic-windows-leftover-");
+			const controller = createDefaultMountController("win32");
+			const ours = join(root, "copy", "generation.vhdx");
+			mkdirSync(join(root, "copy", "files"), { recursive: true });
+			await controller.createImage!({ imagePath: ours, sizeBytes: 1024 ** 3, format: "vhdx-ntfs" });
+			const folder = join(root, "copy", "files");
+			const attached = () =>
+				spawnSync(
+					"powershell.exe",
+					["-NoProfile", "-Command", "[string](Get-DiskImage -ImagePath $env:ATOMIC_TEST_IMAGE).Attached"],
+					{ encoding: "utf8", env: windowsPowerShellEnvironment({ ...process.env, ATOMIC_TEST_IMAGE: ours }) },
+				).stdout.trim();
+
+			const detachOurs = await attachImageReadOnly(ours, "vhdx-ntfs", folder);
+			cleanups.push(() => detachOurs().catch(() => {}));
+			assert.equal(attached(), "True");
+			assert.equal(await detachLeftoverReadOnlyCopy(folder, ours, "vhdx-ntfs"), true);
+			assert.equal(attached(), "False");
+			assert.equal(await detachLeftoverReadOnlyCopy(folder, ours, "vhdx-ntfs"), false, "nothing left");
+		},
+	);
+});
 
 describe("worktree images on macOS", () => {
 	test.skipIf(process.platform !== "darwin")(
