@@ -309,6 +309,8 @@ export interface StdioTransportOptions {
 	/** The folder of the session the server serves; default `cwd`. */
 	projectCwd?: string;
 	env?: Record<string, string>;
+	/** What the server inherits, before its own `env`. Default: Atomic's environment without Atomic's credentials. */
+	inheritedEnv?: NodeJS.ProcessEnv;
 	inheritEnv?: boolean;
 	stderr?: "pipe" | "inherit";
 	onStderr?: (chunk: string) => void;
@@ -440,7 +442,7 @@ export class StdioTransport extends TransportEvents implements McpTransport {
 		if (this.closed) throw new McpConnectionClosedError();
 		this.started = true;
 		const env = serverEnvironment(
-			this.options.inheritEnv === false ? {} : removeAtomicCredentials(process.env),
+			this.options.inheritEnv === false ? {} : (this.options.inheritedEnv ?? removeAtomicCredentials(process.env)),
 			this.options.env,
 		);
 		const projectCwd = this.options.projectCwd ?? this.options.cwd;

@@ -237,7 +237,7 @@ async function loadSessionMcpServers(
 	} catch (packageError) {
 		errors.push(`installed packages: ${errorMessage(packageError)}`);
 	}
-	const contributed = contributedMcpServerEntries(contributions, loaded.servers);
+	const contributed = contributedMcpServerEntries(contributions, loaded.servers, loaded.environmentPolicy);
 	const packageOf: PackageOfServer = new Map(
 		contributed.servers.map(({ entry, contribution: { sourceInfo } }) => [
 			entry.name,

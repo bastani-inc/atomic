@@ -16,7 +16,7 @@ import {
 	resolveHeadersOrThrowAsync,
 	resolveTemplateConfigValue,
 } from "../../core/resolve-config-value.ts";
-import { noteConfiguredCredential } from "../../core/shell-environment-policy.ts";
+import { applyShellEnvironmentPolicy, noteConfiguredCredential } from "../../core/shell-environment-policy.ts";
 import { sliceTail } from "../../core/tools/truncate.ts";
 import {
 	type AuthProvider,
@@ -269,6 +269,7 @@ export async function createDefaultTransport(
 		args: config.args?.map(expandHome),
 		cwd: resolve(cwd, expandHome(config.cwd ?? ".")),
 		projectCwd: cwd,
+		inheritedEnv: applyShellEnvironmentPolicy(process.env, entry.environmentPolicy),
 		env,
 		stderr: "pipe",
 	});
