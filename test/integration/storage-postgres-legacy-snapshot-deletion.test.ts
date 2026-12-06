@@ -890,17 +890,34 @@ describe.skipIf(postgresSkipReason !== undefined)(
 					await store.entry("s", 1, legacySnapshot("s1", null, iso(Date.now() - 72 * 3_600_000)));
 					const pass = (db: SqliteDatabase) =>
 						sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db, { prefix: "two_" }), {
-							quietWindowMs: 6_000,
+							quietWindowMs: 60 * 60_000,
 						});
-					const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+					// The session's mark, and time passing on the server's clock: the mark moves back, as if set that long ago.
+					const sessionMark = "%:quiet:s";
+					const markedAt = async () => {
+						const row = await a.get<SqliteRow & { watermark: number | string }>(
+							"SELECT watermark FROM two_snapshot_index_sources WHERE source LIKE ?",
+							sessionMark,
+						);
+						return Number(row?.watermark);
+					};
+					const minutesPass = async (minutes: number) => {
+						const moved = await a.run(
+							"UPDATE two_snapshot_index_sources SET watermark = watermark - ? WHERE source LIKE ?",
+							minutes * 60,
+							sessionMark,
+						);
+						assert.equal(Number(moved.changes), 1, "the session has one mark");
+					};
 
-					// A marks the session; B looks 2 s later and finds it unchanged; A looks again 4.1 s after that, more than
-					// the 6 s window after its own mark but less than it after B's look. The server's clock counts whole
-					// seconds, so each gap keeps a margin of most of a second either way.
+					// A marks the session; half the 1 h window later B looks and finds it unchanged, which leaves A's mark
+					// where it was; 61 minutes after A's mark, but 31 after B's look, A looks again and clears it.
 					assert.equal((await pass(a)).tombstonedEntries, 0);
-					await sleep(2_000);
-					assert.equal((await pass(b)).tombstonedEntries, 0);
-					await sleep(4_100);
+					await minutesPass(30);
+					const marked = await markedAt();
+					assert.equal((await pass(b)).tombstonedEntries, 0, "half the window after the mark");
+					assert.equal(await markedAt(), marked, "B's look leaves A's mark as it was");
+					await minutesPass(31);
 					assert.equal((await pass(a)).tombstonedEntries, 1);
 				});
 			},
