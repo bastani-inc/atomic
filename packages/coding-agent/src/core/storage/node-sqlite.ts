@@ -1,15 +1,4 @@
-import {
-	close,
-	existsSync,
-	type FSWatcher,
-	open,
-	readdirSync,
-	realpathSync,
-	statSync,
-	unlinkSync,
-	watch,
-	write,
-} from "node:fs";
+import { close, existsSync, type FSWatcher, open, readdirSync, statSync, unlinkSync, watch, write } from "node:fs";
 import {
 	lstat,
 	mkdir,
@@ -42,6 +31,7 @@ import type {
 	SqliteValue,
 	StorageDescriptor,
 } from "./database.js";
+import { databaseRealPath, databaseRealPathSync } from "./database-real-path.js";
 import { sqliteDialect } from "./dialect.js";
 import {
 	payloadTooLargeKind,
@@ -849,7 +839,7 @@ const SQLITE_FILE_HEADER = "SQLite format 3\0";
 async function prepareReadOnlyWal(filePath: string): Promise<void> {
 	try {
 		// SQLite keeps the WAL beside the file a symbolic link names.
-		const target = await realpath(filePath);
+		const target = await databaseRealPath(filePath);
 		const wal = `${target}-wal`;
 		if (await pathExists(wal)) return;
 		const database = await openFileHandle(target, "r");
@@ -878,7 +868,7 @@ async function prepareReadOnlyWal(filePath: string): Promise<void> {
 
 async function resolveOpenLockTarget(filePath: string, readOnly: boolean): Promise<string | undefined> {
 	try {
-		return await realpath(filePath);
+		return await databaseRealPath(filePath);
 	} catch {
 		if (readOnly) return undefined;
 		await mkdir(dirname(filePath), { recursive: true });
@@ -975,7 +965,7 @@ function acquireOpenLockSync(location: string): HeldOpenLock | undefined {
 	const locks = openLocks();
 	const filePath = sqliteTargetFilePath(location);
 	if (locks === null || filePath === undefined) return undefined;
-	const target = realpathSync(filePath);
+	const target = databaseRealPathSync(filePath);
 	const lockPath = sqliteFilePath(sqliteOpenLockPath(target));
 	let lock: { release(): void } | null;
 	try {
@@ -3057,7 +3047,7 @@ export async function openNodeSqliteDatabase(
 				? connection
 				: heldOpenLock?.target !== undefined && location === targetFile
 					? heldOpenLock.target
-					: await realpath(location);
+					: await databaseRealPath(location);
 		if (typeof identity === "string" && heldOpenLock !== undefined && heldOpenLock.target !== identity) {
 			await releaseOpenLock(heldOpenLock);
 			heldOpenLock = await acquireOpenLock(identity, readOnly, busyTimeoutMs);

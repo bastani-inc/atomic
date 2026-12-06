@@ -1,7 +1,8 @@
-import { realpath, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import type { SqliteDatabase } from "./database.js";
+import { databaseRealPath } from "./database-real-path.js";
 import { wrapNodeSqliteDatabase } from "./node-sqlite.js";
 
 /** A dedicated connection, never a live application's facade. The relaxed space check requires exclusive access across commits. */
@@ -9,7 +10,7 @@ export async function withOfflineSnapshotFile(
 	file: string,
 	move: (database: SqliteDatabase) => Promise<void>,
 ): Promise<void> {
-	const path = await realpath(file);
+	const path = await databaseRealPath(file);
 	async function requireCleanWal() {
 		const wal = await stat(`${path}-wal`).catch((error: NodeJS.ErrnoException) => {
 			if (error.code !== "ENOENT") throw error;

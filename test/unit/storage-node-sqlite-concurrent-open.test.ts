@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdirSync, symlinkSync } from "node:fs";
+import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterAll, afterEach, beforeAll, test } from "vitest";
+import {
+	databaseRealPath,
+	databaseRealPathSync,
+} from "../../packages/coding-agent/src/core/storage/database-real-path.js";
 import {
 	bunExecutable,
 	decodeStream,
@@ -218,3 +222,41 @@ for (const how of ["open", "wrap"] as const) {
 		assert.equal(takesStoreForItself(path), true, "the store is free once the child closed it");
 	});
 }
+
+// Creating a symbolic link to a file needs a privilege on Windows that test runners do not have; there the path is
+// resolved by `realpath` itself.
+test.skipIf(process.platform === "win32")(
+	"a database file's real path is found by following its links, as the system's realpath finds it",
+	async () => {
+		const directory = tempDirectory();
+		mkdirSync(join(directory, "data"));
+		mkdirSync(join(directory, "links"));
+		writeFileSync(join(directory, "data", "store.sqlite"), "");
+		symlinkSync(join(directory, "data"), join(directory, "linked-data"), "dir");
+		// links/first -> second -> ../linked-data/store.sqlite, each relative to the folder it is in.
+		symlinkSync(join("..", "linked-data", "store.sqlite"), join(directory, "links", "second"));
+		symlinkSync("second", join(directory, "links", "first"));
+		symlinkSync(join(directory, "links", "first"), join(directory, "absolute"));
+		symlinkSync("loop-b", join(directory, "links", "loop-a"));
+		symlinkSync("loop-a", join(directory, "links", "loop-b"));
+		for (const path of [
+			join(directory, "data", "store.sqlite"),
+			join(directory, "linked-data", "store.sqlite"),
+			join(directory, "links", "first"),
+			join(directory, "absolute"),
+			join(directory, "links", "..", "links", "second"),
+		]) {
+			const expected = realpathSync.native(path);
+			assert.equal(await databaseRealPath(path), expected, path);
+			assert.equal(databaseRealPathSync(path), expected, path);
+		}
+		for (const [path, code] of [
+			[join(directory, "data", "missing.sqlite"), "ENOENT"],
+			[join(directory, "missing", "store.sqlite"), "ENOENT"],
+			[join(directory, "links", "loop-a"), "ELOOP"],
+		] as const) {
+			await assert.rejects(databaseRealPath(path), { code });
+			assert.throws(() => databaseRealPathSync(path), { code });
+		}
+	},
+);
