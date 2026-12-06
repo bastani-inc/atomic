@@ -121,6 +121,8 @@ export interface QuickImageCopyProbe {
 	readonly dir: string;
 	/** File system type of `dir` when known, for messages. */
 	readonly fsType?: string;
+	/** Why the copy failed, as the error's code (such as `ENOTSUP`), when it did; for messages. */
+	readonly failure?: string;
 }
 
 const quickCopyProbeCache = new Map<string, QuickImageCopyProbe>();
@@ -172,6 +174,7 @@ export async function probeQuickImageCopy(dir: string): Promise<QuickImageCopyPr
 	const copy = `${source}.copy`;
 	let supported = false;
 	let definitive = true;
+	let failure: string | undefined;
 	try {
 		await writeFile(source, Buffer.alloc(4096, 0x61), { flag: "wx", mode: 0o600 });
 		try {
@@ -180,6 +183,7 @@ export async function probeQuickImageCopy(dir: string): Promise<QuickImageCopyPr
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			definitive = code !== undefined && NO_REFLINK_ERROR_CODES.has(code);
+			failure = code;
 		}
 	} catch {
 		definitive = false;
@@ -187,7 +191,12 @@ export async function probeQuickImageCopy(dir: string): Promise<QuickImageCopyPr
 		await unlink(copy).catch(() => {});
 		await unlink(source).catch(() => {});
 	}
-	const result: QuickImageCopyProbe = { supported, dir: probeDir, ...(fsType ? { fsType } : {}) };
+	const result: QuickImageCopyProbe = {
+		supported,
+		dir: probeDir,
+		...(fsType ? { fsType } : {}),
+		...(failure ? { failure } : {}),
+	};
 	if (definitive) quickCopyProbeCache.set(cacheKey, result);
 	return result;
 }
@@ -214,7 +223,7 @@ export const SNAPSHOT_MACOS_DOCS_URL = "https://docs.bastani.ai/worktree-snapsho
 export function noQuickCopyStatusNote(probe: QuickImageCopyProbe, os: NodeJS.Platform = process.platform): string {
 	if (os === "darwin") {
 		return (
-			`Image folder: ${probe.dir}${probe.fsType ? ` (${probe.fsType})` : ""} can't clone files, ` +
+			`Image folder: ${probe.dir}${probe.fsType ? ` (${probe.fsType})` : ""} can't clone files${probe.failure ? ` (${probe.failure})` : ""}, ` +
 			"so there are no turn-end saves: snapshots are saved when the session sleeps or closes. " +
 			`Use a folder on an APFS volume, such as the startup disk, for snapshots.imageDir: see ${SNAPSHOT_MACOS_DOCS_URL}`
 		);
