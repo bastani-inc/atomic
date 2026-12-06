@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import type { TUI } from "@bastani/atomic-tui";
 import { Type } from "typebox";
 import { test } from "vitest";
-import type { ToolDefinition } from "../../packages/coding-agent/src/core/extensions/types.js";
+import { createToolHtmlRenderer } from "../../packages/coding-agent/src/core/export-html/tool-renderer.js";
+import type { ToolDefinition, ToolRenderContext } from "../../packages/coding-agent/src/core/extensions/types.js";
 import { ToolExecutionComponent } from "../../packages/coding-agent/src/modes/interactive/components/tool-execution.js";
-import { initTheme } from "../../packages/coding-agent/src/modes/interactive/theme/theme.js";
+import { initTheme, type Theme } from "../../packages/coding-agent/src/modes/interactive/theme/theme.js";
 import { collectGarbage, trackCollection } from "../helpers/collect-garbage.js";
 
 /** Redraws of one tool row, as a subagent launch card gets one with every frame request while its children run. */
@@ -52,4 +53,69 @@ test("a tool row redrawn many times keeps only its latest components, not every 
 	await collectGarbage();
 	const kept = drawn.uncollected().length;
 	assert.ok(kept <= KEPT_COMPONENTS, `${kept} of ${drawn.created} result components drawn are still kept`);
+});
+
+test("a renderer that freezes its render context still draws, and its context forgets the previous component (#7111)", () => {
+	initTheme("dark");
+	const contexts: ToolRenderContext[] = [];
+	let frame = 0;
+	const definition: ToolDefinition = {
+		name: "frozen",
+		label: "Frozen",
+		description: "A tool whose renderer freezes its context",
+		parameters: Type.Object({}),
+		execute: async () => {
+			throw new Error("Rendering must not execute the tool");
+		},
+		renderResult: (_result, _options, _theme, context) => {
+			Object.freeze(context);
+			contexts.push(context);
+			const label = `frozen ${frame++} ${context.lastComponent === undefined ? "fresh" : "reused"}`;
+			return { render: () => [label], invalidate() {} };
+		},
+	};
+	const row = new ToolExecutionComponent(
+		"frozen",
+		"call-frozen",
+		{},
+		{},
+		definition,
+		{ requestRender() {} } as unknown as TUI,
+		process.cwd(),
+	);
+	row.updateResult({ content: [{ type: "text", text: "first" }], isError: false }, true);
+	row.updateResult({ content: [{ type: "text", text: "second" }], isError: false }, true);
+	assert.match(row.render(80).join("\n"), /frozen 1 reused/);
+	assert.deepEqual(
+		contexts.map((context) => context.lastComponent),
+		[undefined, undefined],
+	);
+});
+
+test("HTML export's render context forgets the previous component once the render call returns (#7111)", () => {
+	const contexts: ToolRenderContext[] = [];
+	const reused: boolean[] = [];
+	const tool: ToolDefinition = {
+		name: "exported",
+		label: "Exported",
+		description: "A tool rendered into HTML",
+		parameters: Type.Object({}),
+		execute: async () => {
+			throw new Error("Rendering must not execute the tool");
+		},
+		renderResult: (_result, _options, _theme, context) => {
+			contexts.push(context);
+			reused.push(context.lastComponent !== undefined);
+			return { render: () => [`exported ${context.toolCallId}`], invalidate() {} };
+		},
+	};
+	const renderer = createToolHtmlRenderer({ getToolRenderers: () => tool, theme: {} as Theme, cwd: process.cwd() });
+	assert.ok(
+		renderer.renderResult("call-html", "exported", [], undefined, false)?.expanded?.includes("exported call-html"),
+	);
+	assert.deepEqual(reused, [false, true], "the expanded render still reuses the collapsed one during its call");
+	assert.deepEqual(
+		contexts.map((context) => context.lastComponent),
+		[undefined, undefined],
+	);
 });

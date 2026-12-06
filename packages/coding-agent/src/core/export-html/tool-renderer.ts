@@ -10,6 +10,7 @@ import { type Component, Text } from "@bastani/atomic-tui";
 import { keyHint, keyText } from "../../modes/interactive/components/keybinding-hints.js";
 import { isToolBlock } from "../../modes/interactive/components/tool-block.ts";
 import type { Theme } from "../../modes/interactive/theme/theme.js";
+import { renderContextWithLastComponent } from "../extensions/render-context.js";
 import type { ToolRenderContext, ToolRenderers } from "../extensions/types.ts";
 import { ansiLinesToHtml, stripAnsiEscapes } from "./ansi-to-html.ts";
 
@@ -74,31 +75,54 @@ export function createToolHtmlRenderer(deps: ToolHtmlRendererDeps): ToolHtmlRend
 		return state;
 	};
 
+	/** A render context whose `lastComponent` the caller forgets once the render call returns (#7111). */
 	const createRenderContext = (
 		toolCallId: string,
 		lastComponent: Component | undefined,
 		expanded: boolean,
 		isPartial: boolean,
 		isError: boolean,
-	): ToolRenderContext => {
-		return {
-			args: renderedArgs.get(toolCallId),
-			toolCallId,
-			invalidate: () => {},
+	): { context: ToolRenderContext; forget(): void } => {
+		return renderContextWithLastComponent(
+			{
+				args: renderedArgs.get(toolCallId),
+				toolCallId,
+				invalidate: () => {},
+				state: getState(toolCallId),
+				cwd,
+				executionStarted: true,
+				argsComplete: true,
+				isPartial,
+				expanded,
+				showImages: false,
+				isError,
+				durationMs: undefined,
+				outputPad: 1,
+				keyText,
+				keyHint,
+			},
 			lastComponent,
-			state: getState(toolCallId),
-			cwd,
-			executionStarted: true,
-			argsComplete: true,
-			isPartial,
-			expanded,
-			showImages: false,
-			isError,
-			durationMs: undefined,
-			outputPad: 1,
-			keyText,
-			keyHint,
-		};
+		);
+	};
+	/** Calls `render` with a context for one render call, and forgets its `lastComponent` once it returns. */
+	const withRenderContext = <T>(
+		toolCallId: string,
+		lastComponent: Component | undefined,
+		options: { expanded: boolean; isPartial: boolean; isError: boolean },
+		render: (context: ToolRenderContext) => T,
+	): T => {
+		const { context, forget } = createRenderContext(
+			toolCallId,
+			lastComponent,
+			options.expanded,
+			options.isPartial,
+			options.isError,
+		);
+		try {
+			return render(context);
+		} finally {
+			forget();
+		}
 	};
 
 	return {
@@ -123,10 +147,12 @@ export function createToolHtmlRenderer(deps: ToolHtmlRendererDeps): ToolHtmlRend
 				}
 				hasCustomCallRenderer = true;
 
-				const component = toolDef.renderCall(
-					args,
-					theme,
-					createRenderContext(toolCallId, renderedCallComponents.get(toolCallId), false, true, false),
+				const renderCall = toolDef.renderCall;
+				const component = withRenderContext(
+					toolCallId,
+					renderedCallComponents.get(toolCallId),
+					{ expanded: false, isPartial: true, isError: false },
+					(context) => renderCall(args, theme, context),
 				);
 				renderedCallComponents.set(toolCallId, component);
 				const rawLines = component.render(width);
@@ -174,22 +200,23 @@ export function createToolHtmlRenderer(deps: ToolHtmlRendererDeps): ToolHtmlRend
 				};
 
 				// Render collapsed
-				const collapsedComponent = toolDef.renderResult(
-					agentToolResult,
-					{ expanded: false, isPartial: false },
-					theme,
-					createRenderContext(toolCallId, renderedResultComponents.get(toolCallId), false, false, isError),
+				const renderResult = toolDef.renderResult;
+				const collapsedComponent = withRenderContext(
+					toolCallId,
+					renderedResultComponents.get(toolCallId),
+					{ expanded: false, isPartial: false, isError },
+					(context) => renderResult(agentToolResult, { expanded: false, isPartial: false }, theme, context),
 				);
 				renderedResultComponents.set(toolCallId, collapsedComponent);
 				const collapsedLines = trimRenderedResultLines(collapsedComponent.render(width));
 				const collapsed = ansiLinesToHtml(collapsedLines);
 
 				// Render expanded
-				const expandedComponent = toolDef.renderResult(
-					agentToolResult,
-					{ expanded: true, isPartial: false },
-					theme,
-					createRenderContext(toolCallId, renderedResultComponents.get(toolCallId), true, false, isError),
+				const expandedComponent = withRenderContext(
+					toolCallId,
+					renderedResultComponents.get(toolCallId),
+					{ expanded: true, isPartial: false, isError },
+					(context) => renderResult(agentToolResult, { expanded: true, isPartial: false }, theme, context),
 				);
 				renderedResultComponents.set(toolCallId, expandedComponent);
 				const expandedLines = trimRenderedResultLines(expandedComponent.render(width));

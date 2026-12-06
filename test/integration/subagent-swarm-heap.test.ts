@@ -199,6 +199,27 @@ async function runUntilFinished(count: number): Promise<void> {
 	}
 }
 
+/**
+ * Wait until every task the session's owner keeps has settled and been cleaned up, and the session is idle: the
+ * children's results and their shells' notices have been handled, so nothing but frames runs afterward.
+ */
+async function settled(): Promise<void> {
+	const host = session.getAgentTaskHost();
+	await vi.waitFor(
+		() => {
+			const unsettled = host
+				.taskRecords()
+				.filter((task) => task.execution.kind !== "settled" || task.cleanup.kind !== "reaped");
+			assert.deepEqual(
+				unsettled.map((task) => task.ref.taskId),
+				[],
+			);
+			assert.equal(session.isStreaming, false);
+		},
+		{ timeout: 120_000, interval: 50 },
+	);
+}
+
 async function measure(): Promise<void> {
 	// Let the children still running settle into the steady swarm the measurement compares.
 	await new Promise((resolve) => setTimeout(resolve, 500));
@@ -258,6 +279,7 @@ beforeAll(async () => {
 	await runUntilFinished(MANY_FINISHED);
 	await measure();
 	await vi.waitFor(() => assert.equal(finished.size, launched), { timeout: 120_000, interval: 50 });
+	await settled();
 	await measure();
 	const idleFrom = frames;
 	await vi.waitFor(() => assert.ok(frames - idleFrom >= IDLE_FRAMES), { timeout: 120_000, interval: 50 });

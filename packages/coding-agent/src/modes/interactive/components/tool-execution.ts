@@ -13,6 +13,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "@bastani/atomic-tui";
+import { renderContextWithLastComponent } from "../../../core/extensions/render-context.js";
 import type { ToolDefinition, ToolRenderContext, ToolRenderers } from "../../../core/extensions/types.ts";
 import type { TaskId, TaskRecord } from "../../../core/tasks/contracts.js";
 import { isBuiltinToolCallRenderer, isBuiltinToolResultRenderer } from "../../../core/tools/builtin-renderers.js";
@@ -96,16 +97,6 @@ function blockStatusMarkPrefix(): RegExp {
 		statusMarkPrefix = new RegExp(`^ *[${marks.replace(/[\\\]^-]/g, "\\$&")}] `, "u");
 	}
 	return statusMarkPrefix;
-}
-
-/**
- * A renderer gets the component it returned last time as `lastComponent`, to reuse during that call. Once the call
- * returns, the context forgets it: a component that keeps the context, as a closure that reads its state does, would
- * otherwise keep the component before it, which kept the one before that, so a card redrawn every frame kept every
- * component it ever drew (#7111).
- */
-function forgetLastComponent(context: ToolRenderContext): void {
-	context.lastComponent = undefined;
 }
 
 export class ToolExecutionComponent extends Container {
@@ -228,32 +219,35 @@ export class ToolExecutionComponent extends Container {
 		return this.toolDefinition.renderShell ?? this.builtInToolDefinition.renderShell ?? "default";
 	}
 
-	private getRenderContext(lastComponent: Component | undefined): ToolRenderContext {
-		return {
-			args: this.args,
-			toolCallId: this.toolCallId,
-			invalidate: () => {
-				if (this.disposed) return;
-				this.invalidate();
-				this.ui.requestRender();
+	/** A render context whose `lastComponent` the caller forgets once the render call returns (#7111). */
+	private getRenderContext(lastComponent: Component | undefined): { context: ToolRenderContext; forget(): void } {
+		return renderContextWithLastComponent(
+			{
+				args: this.args,
+				toolCallId: this.toolCallId,
+				invalidate: () => {
+					if (this.disposed) return;
+					this.invalidate();
+					this.ui.requestRender();
+				},
+				state: this.rendererState,
+				cwd: this.cwd,
+				executionStarted: this.executionStarted,
+				argsComplete: this.argsComplete,
+				isPartial: this.isPartial,
+				expanded: this.expanded,
+				showImages: this.showImages,
+				isError: this.result?.isError ?? false,
+				durationMs: this.isPartial ? undefined : (this.result?.durationMs ?? this.elapsedMs),
+				outputPad: this.outputPad,
+				getTaskRecord: this.taskRecordReader,
+				getElapsedMs: () => this.currentElapsedMs(),
+				getToolDefinition: this.toolRendererReader,
+				keyText,
+				keyHint,
 			},
 			lastComponent,
-			state: this.rendererState,
-			cwd: this.cwd,
-			executionStarted: this.executionStarted,
-			argsComplete: this.argsComplete,
-			isPartial: this.isPartial,
-			expanded: this.expanded,
-			showImages: this.showImages,
-			isError: this.result?.isError ?? false,
-			durationMs: this.isPartial ? undefined : (this.result?.durationMs ?? this.elapsedMs),
-			outputPad: this.outputPad,
-			getTaskRecord: this.taskRecordReader,
-			getElapsedMs: () => this.currentElapsedMs(),
-			getToolDefinition: this.toolRendererReader,
-			keyText,
-			keyHint,
-		};
+		);
 	}
 
 	private createCallFallback(): Component {
@@ -581,7 +575,7 @@ export class ToolExecutionComponent extends Container {
 			call = new Text(presentation.title, 0, 0);
 			this.callRendererComponent = undefined;
 		} else if (callRenderer) {
-			const context = this.getRenderContext(this.callRendererComponent);
+			const { context, forget } = this.getRenderContext(this.callRendererComponent);
 			try {
 				call = callRenderer(this.args, theme, context);
 				this.callRendererComponent = call;
@@ -589,7 +583,7 @@ export class ToolExecutionComponent extends Container {
 				this.callRendererComponent = undefined;
 				call = new Text(theme.fg("toolTitle", theme.bold(this.toolName)), 0, 0);
 			} finally {
-				forgetLastComponent(context);
+				forget();
 			}
 		} else call = this.createCallFallback();
 		let details: Component | undefined;
@@ -598,7 +592,7 @@ export class ToolExecutionComponent extends Container {
 			this.resultRendererComponent = details;
 		} else if (this.result) {
 			if (resultRenderer) {
-				const context = this.getRenderContext(this.resultRendererComponent);
+				const { context, forget } = this.getRenderContext(this.resultRendererComponent);
 				try {
 					details = resultRenderer(
 						{ content: this.result.content, details: this.result.details, terminate: this.result.terminate },
@@ -611,7 +605,7 @@ export class ToolExecutionComponent extends Container {
 					this.resultRendererComponent = undefined;
 					details = new Text(theme.fg("warning", "Result renderer failed"), 0, 0);
 				} finally {
-					forgetLastComponent(context);
+					forget();
 				}
 			} else details = this.createResultFallback();
 		}
