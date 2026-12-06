@@ -90,7 +90,7 @@ Replace the following:
 - `RECORD_FILE`: a file holding the signed record your helper checks for the generation it attaches.
 - `TURN_ID`: your host's ID for the turn the save records.
 - `GENERATION`: the chain head your host last saw (`0` before the first save).
-- `SCAN_FILE`: a `0600` file holding `{"values": ["..."]}`, the values that must never be uploaded.
+- `SCAN_FILE`: a file holding `{"values": ["..."]}`, the values that must never be uploaded (mode `0600` on Linux and macOS).
 
 ## Host commands
 
@@ -178,7 +178,7 @@ A usage mistake exits `2`. With `--json-events` alone it prints one line on stde
 
 ### Scan a save for secrets
 
-`--scan-secrets-file PATH` names a file holding `{"values": ["..."]}`; on Linux and macOS it must be mode `0600`, owned by you, and not a link. Each value must be at least 8 bytes, since a shorter one would match ordinary data, and valid Unicode text, with no half of a surrogate pair (as `\ud800` alone in JSON). Otherwise the save refuses with `invalid-setting` before anything is paused.
+`--scan-secrets-file PATH` names a file holding `{"values": ["..."]}`. On Linux and macOS it must be a regular file with mode `0600`, owned by you, and not a link. On Windows, Atomic checks only that it is a regular file, not its permissions, its owner, or whether it is a link. Each value must be at least 8 bytes, since a shorter one would match ordinary data, and valid Unicode text, with no half of a surrogate pair (as `\ud800` alone in JSON). Otherwise the save refuses with `invalid-setting` before anything is paused.
 
 The scan looks for each value in three encodings: UTF-8, UTF-16LE (how Windows stores most text) and UTF-16BE. Any other form of a value, such as base64, needs its own entry in the list.
 

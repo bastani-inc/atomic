@@ -871,10 +871,11 @@ export interface SaveSnapshotOptions {
 	readonly env?: NodeJS.ProcessEnv;
 	readonly signal?: AbortSignal;
 	/**
-	 * A file listing values that must never be uploaded: JSON `{"values": ["..."]}`, mode 0600, owned by the caller.
-	 * Before any upload, the save reads every changed range of the image (widened so a value crossing a range edge is
-	 * found) and refuses with `secret-in-diff` when a value appears in UTF-8, UTF-16LE or UTF-16BE. A file that can't
-	 * be read or checked refuses with `invalid-setting`. No value is ever printed.
+	 * A file listing values that must never be uploaded: JSON `{"values": ["..."]}`. On Linux and macOS it must be a
+	 * regular file with mode 0600, owned by the caller, and not a link; on Windows only that it is a regular file is
+	 * checked. Before any upload, the save reads every changed range of the image (widened so a value crossing a range
+	 * edge is found) and refuses with `secret-in-diff` when a value appears in UTF-8, UTF-16LE or UTF-16BE. A file that
+	 * can't be read or checked refuses with `invalid-setting`. No value is ever printed.
 	 */
 	readonly scanSecretsFile?: string;
 	/** Called once the point-in-time copy the save reads from exists, before the diff and before any upload. */
