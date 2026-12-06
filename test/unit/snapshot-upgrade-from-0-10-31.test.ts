@@ -3,16 +3,11 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import {
-	type AgentSessionEvent,
-	createAgentSession,
-	SessionManager,
-	SNAPSHOT_POINTER_CUSTOM_TYPE,
-	SqlSessionStore,
-} from "@bastani/atomic";
+import { type AgentSessionEvent, createAgentSession, SessionManager, SqlSessionStore } from "@bastani/atomic";
 import { afterEach, describe, test, vi } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import { announceSessionSnapshots } from "../../packages/coding-agent/src/core/agent-session-snapshots.js";
+import { SNAPSHOT_POINTER_CUSTOM_TYPE } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
 import { createRpcCommandHandler } from "../../packages/coding-agent/src/modes/rpc/rpc-command-handler.js";
 

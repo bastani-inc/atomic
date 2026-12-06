@@ -1027,7 +1027,7 @@ export function createRpcCommandHandler({
 						rpcSnapshotsOverride = nextRpcOverride;
 					}
 					// Sync runtime override into the live AgentSession so turn-end & save_snapshot use rotated credentials.
-					session._setRuntimeSnapshotsOverride?.(
+					(session as unknown as AgentSessionInternalSurface)._setRuntimeSnapshotsOverride?.(
 						Object.keys(rpcSnapshotsOverride).length > 0 ? { ...rpcSnapshotsOverride } : undefined,
 					);
 					const nextState = await checkRpcSnapshotStorage(session, await currentRpcSnapshotsState(session));

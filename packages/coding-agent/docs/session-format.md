@@ -578,7 +578,7 @@ Use a unique `customType` to identify your extension's entries on reload. Atomic
 }
 ```
 
-- `atomic.snapshot`: small worktree snapshot pointer (`SessionSnapshotPointer`: `version`, `snapshotId`, `chain`, `generation`, `storageUrl`, `manifestKey`, `manifestSha256`, `baseId`, `baseRawSha256`, `savedAt`) referencing a disk-image snapshot stored in external [snapshot storage](/worktree-snapshots/cloud-storage). Snapshot data itself never goes into session history.
+- `atomic.snapshot`: small worktree snapshot pointer (fields `version`, `snapshotId`, `chain`, `generation`, `storageUrl`, `manifestKey`, `manifestSha256`, `baseId`, `baseRawSha256`, `savedAt`) referencing a disk-image snapshot stored in external [snapshot storage](/worktree-snapshots/cloud-storage). Snapshot data itself never goes into session history.
 - `atomic.snapshot.removed`: lightweight tombstone that lazily replaces pre-0.11.0 `worktree_snapshot` entries in place while preserving `id`, `parentId`, and `timestamp`.
 - `resume_timings`: records millisecond restore and blueprint durations for `/session snapshot`. `phases` holds only the phases that ran (`fetch`, `reconstruct`, `materialize`, `lfs`, `verify`, `publish`, `seed`), `mode` is `"fresh"`, `"claimed"`, `"seeded"`, `"in-place"`, or `"degraded"`, `fetch` is `"none"`, `"shallow"`, `"full"`, or `"bundle"`, and `exit` is `"ok"`, `"failed"`, or `"timed-out"`. Read it with `latestResumeTimings(sessionManager)` and format it with `formatResumeTimings()`:
 

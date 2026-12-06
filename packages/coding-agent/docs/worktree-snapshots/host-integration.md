@@ -216,22 +216,18 @@ The following table maps each host command to the TypeScript SDK function that d
 
 | Operation | CLI (`atomic snapshots ...`) | TypeScript SDK (`@bastani/atomic`) | RPC command |
 | --- | --- | --- | --- |
-| Cache or verify a base image | `host ensure\|seed\|verify [--all]` | `ensureSnapshotBase`, `verifyLocalBaseCache` | None (CLI) |
+| Cache or verify a base image | `host ensure\|seed\|verify [--all]` | None (CLI) | None (CLI) |
 | Detach one image through the mount helper | `host detach --image PATH --mount-helper PATH` | None (CLI) | None (CLI) |
-| Keep, publish, or release a mount helper's copy of a base | `host checkpoint\|publish\|release` | `checkpointSnapshotBase`, `publishSnapshotBaseFromHandle`, `releaseSnapshotBaseCheckpoint` | None (CLI) |
-| Fetch the base a host expects | `host fetch BASE_ID --expect-raw-sha256 HEX --output PATH` | `fetchSnapshotBase` | None (CLI) |
+| Keep, publish, or release a mount helper's copy of a base | `host checkpoint\|publish\|release` | None (CLI) | None (CLI) |
+| Fetch the base a host expects | `host fetch BASE_ID --expect-raw-sha256 HEX --output PATH` | None (CLI) | None (CLI) |
 | Start, save, restore, or roll back with host checks | `host init\|save\|restore\|rollback` | `initSnapshotWorktree`, `restoreSnapshot`, and `rollbackSnapshot` with `expect`, `expectGeneration`, `headMustBe`, and `expectBase`; `saveSnapshot` with `headMustBe`, `scanSecretsFile`, and `onEvent` | None (CLI) |
 
 ## Run the host steps from the SDK
 
-A pool host that runs worktree images through its own root mount helper builds bases on one machine, wakes and saves worktrees on others, and expects each step to touch only what it names. The following example shows the three host steps, with the same settings a host passes to the CLI as flags or environment variables:
+A pool host that runs worktree images through its own root mount helper builds bases on one machine, wakes and saves worktrees on others, and expects each step to touch only what it names. Bases are built, published, and fetched with the [host commands](#host-commands) only (`atomic snapshots host checkpoint`, `publish`, `release`, and `fetch`); the SDK has no functions for those steps. The following example starts after `host fetch` wrote the base the host expects, and runs the worktree steps with the same settings a host passes to the CLI as flags or environment variables:
 
 ```typescript
 import {
-  checkpointSnapshotBase,
-  publishSnapshotBaseFromHandle,
-  releaseSnapshotBaseCheckpoint,
-  fetchSnapshotBase,
   initSnapshotWorktree,
   saveSnapshot,
   restoreSnapshot,
@@ -250,17 +246,13 @@ const snapshots = {
   chain: "doc-42",
 };
 
-// 1. Build machine: keep the helper's copy of a built image, publish it as a base, then let the helper delete it.
-const { handle } = await checkpointSnapshotBase({ imagePath: "/srv/pool/images/base-job-1.img", snapshots });
-const { base } = await publishSnapshotBaseFromHandle({ handle, repoUrl: "https://github.com/OWNER/REPO.git", snapshots });
-await releaseSnapshotBaseCheckpoint({ handle, snapshots });
-const expectBase = { baseId: base.baseId, rawSha256: base.rawSha256, compactSha256: base.compactSha256 };
+// The base `atomic snapshots host publish` printed and `atomic snapshots host fetch` wrote on this machine.
+const expectBase = { baseId: "BASE_ID", rawSha256: "RAW_SHA256", compactSha256: "COMPACT_SHA256" };
 
-// 2. Fresh machine: fetch exactly that base, then start generation 0 in a slot against the host's signed record.
-await fetchSnapshotBase({ expected: expectBase, output: "/srv/pool/images/base-1.img", snapshots });
+// 1. Start generation 0 in a slot against the host's signed record.
 await initSnapshotWorktree({
   cwd: "/srv/pool/slots/planner-1.root",
-  baseId: base.baseId,
+  baseId: expectBase.baseId,
   expect: SIGNED_RECORD,
   expectGeneration: 0,
   headMustBe: 0,
@@ -268,7 +260,7 @@ await initSnapshotWorktree({
   snapshots,
 });
 
-// 3. After a turn: save generation 1 only, refuse if a launch credential is in the changed data.
+// 2. After a turn: save generation 1 only, refuse if a launch credential is in the changed data.
 const saved = await saveSnapshot({
   cwd: "/srv/pool/slots/planner-1.root",
   turn: "TURN_ID",
@@ -300,11 +292,11 @@ try {
 Replace the following:
 
 - `ACCOUNT_NAME`: your storage account name.
-- `OWNER/REPO`: the repository the base was built from.
+- `BASE_ID`, `RAW_SHA256`, and `COMPACT_SHA256`: the base ID and SHA-256s that `host publish` printed.
 - `SIGNED_RECORD` and `SIGNED_RECORD_OF_GENERATION_1`: the signed records your host's helper checks before it attaches generation 0 and generation 1.
 - `TURN_ID` and `HELPER_BASE_ID`: the host's ID for the turn and the base ID the helper adopted, which the helper signs into the checkpoint.
 
-The CLI runs the same steps with the [host commands](#host-commands): `atomic snapshots host checkpoint`, `publish`, `release`, and `fetch`, then `host init`, `host save`, and `host restore`.
+The CLI runs the same worktree steps with `atomic snapshots host init`, `host save`, and `host restore`.
 
 ## What a host keeps between sleep and wake
 

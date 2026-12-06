@@ -21,16 +21,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-	checkpointSnapshotBase,
 	createAgentSession,
-	ensureSnapshotBase,
 	forkSnapshot,
 	initSnapshotWorktree,
 	isSnapshotError,
 	listSnapshotGenerations,
 	prepareSnapshotBase,
-	publishSnapshotBaseFromHandle,
-	releaseSnapshotBaseCheckpoint,
 	restoreSnapshot,
 	rollbackSnapshot,
 	SnapshotError,
@@ -51,10 +47,14 @@ import {
 import {
 	baseCacheDirForStore,
 	cachedBaseImagePath,
+	checkpointSnapshotBase,
 	computeBaseId,
 	createDefaultMountController,
+	ensureSnapshotBase,
 	PINNED_XFS_MKFS_ARGS,
 	platformImageFormat,
+	publishSnapshotBaseFromHandle,
+	releaseSnapshotBaseCheckpoint,
 	resolveWorktreeStateDir,
 	restoreSnapshotInternal,
 	reverifyCachedBaseIfDue,

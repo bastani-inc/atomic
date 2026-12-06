@@ -7,7 +7,6 @@ import { pathToFileURL } from "node:url";
 import {
 	AuthStorage,
 	createAgentSession,
-	LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
 	ModelRuntime,
 	prepareSessionResume,
 	SessionManager,
@@ -15,7 +14,10 @@ import {
 } from "@bastani/atomic";
 import { fauxAssistantMessage, registerFauxProvider } from "@bastani/atomic-ai/compat";
 import { afterAll, beforeAll, describe, test } from "vitest";
-import { isLegacySnapshotEntry } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import {
+	isLegacySnapshotEntry,
+	LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
 import { bunExecutable, npmSpawnPrefix, sleep } from "../helpers/runtime.js";
 
