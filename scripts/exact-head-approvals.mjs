@@ -18,6 +18,9 @@ const firstLine = (body) => (body ?? "").split("\n", 1)[0];
 const CODE = /^\s*\*\*(approve|changes requested)\*\*/iu;
 const SECURITY = /^\s*security review:\s*\*\*(clean|changes requested)\*\*/iu;
 
+/** The verdict word the anchored `pattern` captured at the start of the review's first line, in lower case. */
+const verdict = (review, pattern) => pattern.exec(firstLine(review.body))?.[1].toLowerCase();
+
 /** The latest counted review whose first line matches `pattern`, in submission order. */
 function latest(reviews, pattern) {
 	const counted = reviews
@@ -46,7 +49,7 @@ export function decide({ head, labels, reviews }) {
 	const reasons = [];
 	const code = latest(reviews, CODE);
 	if (!code) reasons.push("no code review verdict");
-	else if (!/^\s*\*\*approve\*\*/iu.test(firstLine(code.body)))
+	else if (verdict(code, CODE) !== "approve")
 		reasons.push(`the latest code review verdict is not an approval: ${firstLine(code.body)}`);
 	else {
 		const why = notAtHead(code, head, "approval");
@@ -56,7 +59,7 @@ export function decide({ head, labels, reviews }) {
 	const securityScope = labels.includes(SECURITY_LABEL) || security !== undefined;
 	if (securityScope) {
 		if (!security) reasons.push(`labelled ${SECURITY_LABEL} but has no security verdict`);
-		else if (!/\*\*clean\*\*/iu.test(firstLine(security.body)))
+		else if (verdict(security, SECURITY) !== "clean")
 			reasons.push(`the latest security verdict is not clean: ${firstLine(security.body)}`);
 		else {
 			const why = notAtHead(security, head, "security verdict");

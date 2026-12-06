@@ -78,6 +78,18 @@ test("a pull request in security scope needs a clean security verdict on the exa
 		false,
 		"no label and no verdict: out of scope",
 	);
+	assert.equal(
+		decide({
+			head: HEAD,
+			labels: [],
+			reviews: [
+				approve(),
+				review(`Security review: **Changes requested** at \`${HEAD}\`; the earlier **Clean** no longer holds.`),
+			],
+		}).ok,
+		false,
+		"a negative verdict that mentions **Clean** later on its first line is still negative",
+	);
 });
 
 test("a short or missing head never passes", () => {
