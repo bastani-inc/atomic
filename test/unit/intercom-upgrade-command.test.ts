@@ -182,6 +182,36 @@ describe("atomic intercom status --json", () => {
 		});
 	});
 
+	test("prints only the documented fields of what a broker reports", async () => {
+		const report = {
+			pid: 4242,
+			sessions: 1,
+			storage: { digest: "d1", source: "env", url: "postgres://user:secret@db.example/atomic" },
+			multiNode: {
+				status: "on",
+				adapter: "@bastani/atomic-storage-postgres",
+				prefix: "team_",
+				peers: ["node-b", { url: "postgres://user:secret@db.example/atomic" }],
+				connection: "postgres://user:secret@db.example/atomic",
+			},
+			protocol: { min: 1, max: 2, digest: "d1" },
+		} as unknown as Extract<BrokerQuery, { state: "running" }>["report"];
+		const broker = control({ status: "not-running" }, { state: "running", report }).control;
+		const { code, out } = await intercom(["status", "--json"], broker);
+		assert.equal(code, 0);
+		assert.doesNotMatch(out.join("\n"), /secret|d1/);
+		assert.deepEqual(JSON.parse(out.join("\n")), {
+			state: "running",
+			pid: 4242,
+			sessions: 1,
+			matchesCurrent: false,
+			source: "env",
+			multiNode: { status: "on", adapter: "@bastani/atomic-storage-postgres", prefix: "team_", peers: ["node-b"] },
+			multiNodeLine: "off",
+			protocol: { min: 1, max: 2 },
+		});
+	});
+
 	test("prints a stopped broker", async () => {
 		const { code, out } = await intercom(["status", "--json"], control({ status: "not-running" }).control);
 		assert.equal(code, 0);

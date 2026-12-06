@@ -572,7 +572,11 @@ The storage subcommands do the following:
 
 The Intercom subcommands do the following:
 
-- **`atomic intercom status [--json]`:** Shows this machine's Intercom broker status and multi-node routing state. With `--json`, it prints the same object as the `broker` field of `atomic storage status --json`: `state` (`running`, `stopped`, `legacy`, or `unknown`) and, for a running broker, `pid`, `sessions`, `matchesCurrent`, `source`, `multiNode`, `multiNodeLine`, and `protocol`. It exits `1` when the broker can't be asked, with `state` set to `unknown` and the reason in `error`.
+- **`atomic intercom status [--json]`:** Shows this machine's Intercom broker status and multi-node routing state. With `--json`, it prints the same object as the `broker` field of `atomic storage status --json`, described in the following list:
+  - `state` is `running`, `stopped`, `legacy` (a broker that an older Atomic started, with `pid` when known), or `unknown`.
+  - A running broker adds `pid`, `sessions`, `matchesCurrent`, `multiNode`, and `multiNodeLine`, plus `source` (`env` or `settings`) and `protocol` (`min` and `max`) when the broker reports them. `multiNode` holds `status`, and `reason`, `adapter`, `prefix`, and `peers` when the broker reports them.
+  - `state` is `stopped` whenever no broker answers on this machine's broker socket, including when the socket exists but can't be opened, for example because of its permissions.
+  - `state` is `unknown`, with the reason in `error`, when Atomic can't load its Intercom package or the query fails. The command then exits `1`.
 - **`atomic intercom restart`:** Stops the running broker, waits for it to exit, and waits for a reconnecting session to start a new broker. Without connected sessions, the next session that uses Intercom starts one.
 - **`atomic intercom upgrade`:** Replaces an older Atomic version's broker when safe. With no connected sessions, it stops the broker so the next session starts the new version. With connected sessions, it leaves the broker running so the next session of this version hands it over smoothly. Exits `1` only if stopping the broker fails. Installers and `atomic update` run it automatically. See [Upgrading Atomic with sessions running](/intercom/operations#upgrading-atomic-with-sessions-running).
 
