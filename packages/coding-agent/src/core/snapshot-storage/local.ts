@@ -31,6 +31,7 @@ import {
 import * as path from "node:path";
 import { dirname, join, resolve, toNamespacedPath } from "node:path";
 import { createModuleRequire } from "../../utils/module-require.js";
+import { type BoundDirectory, bindDirectory, isSameDirectory } from "./bound-directory.js";
 import { SnapshotStoreError } from "./errors.js";
 import {
 	hashFileStreaming,
@@ -214,7 +215,8 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	readonly url: string;
 	readonly usesHostCredential = false;
 	readonly rootDir: string;
-	private boundRoot?: { readonly path: string; readonly dev: bigint; readonly ino: bigint };
+	private boundRoot?: BoundDirectory;
+	private rootBinding?: Promise<BoundDirectory>;
 
 	constructor(rootDir: string, canonicalUrl?: string) {
 		this.rootDir = resolve(rootDir);
@@ -224,17 +226,16 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 
 	/**
 	 * Returns the real root folder bound at first use after checking that it is still that folder, by its 64-bit device
-	 * and file IDs (ReFS IDs exceed 2^53). A root that was removed, replaced or turned into a link since is refused.
+	 * and file IDs (ReFS IDs exceed 2^53). The bound folder stays open on Linux and macOS until `close()`, so a folder
+	 * created at the same path after it was removed can't take its IDs. A root that was removed, replaced or turned
+	 * into a link since is refused.
 	 */
 	private async ensureRoot(): Promise<string> {
-		const bound = this.boundRoot;
-		if (bound === undefined) {
-			await mkdir(this.rootDir, { recursive: true, mode: 0o700 });
-			const path = await realpath(this.rootDir);
-			const st = await lstat(path, { bigint: true });
-			this.boundRoot = { path, dev: st.dev, ino: st.ino };
-			return path;
-		}
+		this.rootBinding ??= this.bindRoot().catch((error: unknown) => {
+			this.rootBinding = undefined;
+			throw error;
+		});
+		const bound = await this.rootBinding;
 		let st: import("node:fs").BigIntStats;
 		try {
 			st = await lstat(bound.path, { bigint: true });
@@ -242,10 +243,16 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			if (isErrno(error, "ENOENT", "ENOTDIR")) throw this.rootReplacedError();
 			throw error;
 		}
-		if (st.isSymbolicLink() || !st.isDirectory() || st.dev !== bound.dev || st.ino !== bound.ino) {
-			throw this.rootReplacedError();
-		}
+		if (!isSameDirectory(bound, st)) throw this.rootReplacedError();
 		return bound.path;
+	}
+
+	private async bindRoot(): Promise<BoundDirectory> {
+		await mkdir(this.rootDir, { recursive: true, mode: 0o700 });
+		const bound = await bindDirectory(await realpath(this.rootDir));
+		if (bound === undefined) throw this.rootReplacedError();
+		this.boundRoot = bound;
+		return bound;
 	}
 
 	private rootReplacedError(): SnapshotStoreError {
@@ -1102,7 +1109,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async close(): Promise<void> {
-		// Nothing to close for local filesystem handles.
+		this.boundRoot?.release();
 	}
 
 	/**

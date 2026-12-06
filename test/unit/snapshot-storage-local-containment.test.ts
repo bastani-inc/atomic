@@ -284,6 +284,30 @@ describe("local snapshot store keeps every key inside its folder", () => {
 		);
 	});
 
+	it("refuses a root folder that was removed and created again at the same path", async () => {
+		const encoder = new TextEncoder();
+		const payload = encoder.encode("payload");
+		const sha256 = sha256Bytes(payload);
+		const key = dataObjectKey(sha256);
+		const other = encoder.encode("other payload");
+		const otherSha256 = sha256Bytes(other);
+		const isReplacedRoot = (error: unknown): boolean =>
+			error instanceof SnapshotStoreError && error.code === "unreachable" && !error.retryable;
+		const store = new LocalSnapshotObjectStore(rootDir);
+		await store.putIfAbsent(key, payload, { sha256, size: payload.byteLength });
+
+		// On ext4 the new folder usually gets the removed folder's inode number.
+		await rm(rootDir, { recursive: true });
+		await mkdir(rootDir);
+		await assert.rejects(() => store.head(key), isReplacedRoot);
+		await assert.rejects(
+			() => store.putIfAbsent(dataObjectKey(otherSha256), other, { sha256: otherSha256, size: other.byteLength }),
+			isReplacedRoot,
+		);
+		assert.deepEqual(await listTree(rootDir), []);
+		await store.close();
+	});
+
 	it("checks a key's path again after a long upload, before publishing the object", async () => {
 		const outside = join(tempDir, "outside");
 		await mkdir(outside);
