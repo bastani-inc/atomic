@@ -222,7 +222,7 @@ describe("read-only copies a killed restore left attached", () => {
 <dict><key>content-hint</key><string>GUID_partition_scheme</string><key>dev-entry</key><string>/dev/disk7</string></dict>
 <dict><key>dev-entry</key><string>/dev/disk7s1</string><key>mount-point</key><string>/private/var/a/target/files</string></dict>
 </array></dict>
-<dict><key>image-path</key><string>/Users/me/R&amp;D &lt;copy&gt;.dmg</string><key>system-entities</key><array>
+<dict><key>image-path</key><string>/Users/me/R&amp;D &lt;copy&gt; &quot;new&quot; it&apos;s.dmg</string><key>system-entities</key><array>
 <dict><key>dev-entry</key><string>/dev/disk8</string></dict></array></dict>
 </array></dict></plist>`;
 
@@ -232,7 +232,7 @@ describe("read-only copies a killed restore left attached", () => {
 				devices: ["/dev/disk7", "/dev/disk7s1"],
 				mountPoints: ["/private/var/a/target/files"],
 			},
-			{ imagePath: "/Users/me/R&D <copy>.dmg", devices: ["/dev/disk8"], mountPoints: [] },
+			{ imagePath: `/Users/me/R&D <copy> "new" it's.dmg`, devices: ["/dev/disk8"], mountPoints: [] },
 		]);
 	});
 

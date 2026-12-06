@@ -450,8 +450,10 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 			programs: [],
 			ms: 0,
 		};
+		let asked: unknown;
 		Object.assign(session.snapshots, {
-			restoreFiles: async () => {
+			restoreFiles: async (options: unknown) => {
+				asked = options;
 				see("restore_files");
 				return report;
 			},
@@ -468,7 +470,7 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 		});
 
 		for (const command of [
-			{ id: "1", type: "restore_files", generation: 1 },
+			{ id: "1", type: "restore_files", generation: 4 },
 			{ id: "2", type: "navigate_tree", targetId: "e", options: { restoreFiles: true } },
 			{ id: "3", type: "navigate_tree", targetId: "e" },
 			{ id: "4", type: "fork", entryId: "e", restoreFiles: true },
@@ -477,6 +479,7 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 			assert.equal(((await handle(command)) as { success?: boolean } | undefined)?.success, true, command.type);
 		}
 
+		assert.deepEqual(asked, { generation: 4 });
 		assert.deepEqual(seen, [
 			"restore_files: pause",
 			"navigate_tree restoring: pause resume pause",

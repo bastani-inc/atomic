@@ -9,7 +9,9 @@ import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import { MemorySessionStore } from "../src/core/storage/session/memory-session-store.js";
 import { TreeSelectorComponent } from "../src/modes/interactive/components/tree-selector.js";
+import { UserMessageSelectorComponent } from "../src/modes/interactive/components/user-message-selector.js";
 import { InteractiveModeBase } from "../src/modes/interactive/interactive-mode-base.js";
+import "../src/modes/interactive/interactive-model-routing.js";
 import "../src/modes/interactive/interactive-session-routing.js";
 import { initTheme } from "../src/modes/interactive/theme/theme.js";
 
@@ -107,5 +109,72 @@ describe("restoring a point's files from /tree", () => {
 		assert.deepEqual(moves, [
 			{ entryId: first, options: { summarize: false, customInstructions: undefined, restoreFiles: true } },
 		]);
+	});
+
+	test("/fork from a point with saved files forks with them restored, and says how to get the files from before", async () => {
+		initTheme("dark", false);
+		setKeybindings(new KeybindingsManager());
+		const agentDir = mkdtempSync(join(tmpdir(), "atomic-fork-restore-agent-"));
+		tempDirs.push(agentDir);
+		let selector!: UserMessageSelectorComponent;
+		const forks: Array<{ readonly entryId: string; readonly options: unknown }> = [];
+		const shown: string[] = [];
+		const mode = {
+			ensureDeferredStartupComplete: async () => {},
+			session: {
+				_cwd: "/project",
+				_storageAgentDir: agentDir,
+				sessionManager: undefined,
+				getUserMessagesForForking: () => [{ entryId: "entry-1", text: "fork here" }],
+				snapshots: {
+					savedFilesAt: async () => ({
+						generation: 3,
+						snapshotId: "s3",
+						savedAt: "2026-12-06T10:00:00.000Z",
+						isCurrent: false,
+					}),
+				},
+			},
+			runtimeHost: {
+				fork: async (entryId: string, options?: unknown) => {
+					forks.push({ entryId, options });
+					return {
+						cancelled: false,
+						selectedText: "fork here",
+						filesRestored: {
+							status: "restored",
+							generation: 3,
+							previousGeneration: 7,
+							differences: [],
+							programs: [],
+							ms: 1,
+						},
+					};
+				},
+			},
+			ui: { terminal: { rows: 24 }, requestRender() {} },
+			showSelector(create: (done: () => void) => { component: unknown }) {
+				const mounted = create(() => {});
+				assert.ok(mounted.component instanceof UserMessageSelectorComponent);
+				selector = mounted.component;
+			},
+			showExtensionSelector: async (_title: string, options: readonly string[]) => options[1],
+			renderCurrentSessionState() {},
+			editor: { setText() {} },
+			showError: (message: string) => shown.push(`error: ${message}`),
+			showWarning: (message: string) => shown.push(`warning: ${message}`),
+			showStatus: (message: string) => shown.push(`status: ${message}`),
+		} as unknown as InteractiveModeBase;
+
+		await InteractiveModeBase.prototype.showUserMessageSelector.call(mode);
+		await (selector.getMessageList().onSelect as (entryId: string) => Promise<void>)("entry-1");
+
+		assert.deepEqual(forks, [{ entryId: "entry-1", options: { restoreFiles: true } }]);
+		assert.equal(shown[0], "status: Forked to new session");
+		assert.match(shown[1] ?? "", /^status: Restored the files saved as version 3\./u);
+		assert.match(
+			shown[1] ?? "",
+			/saved as version 7 in the session you forked from; to go back to them, switch to it with \/resume/u,
+		);
 	});
 });
