@@ -31,11 +31,10 @@ import {
 import * as path from "node:path";
 import { dirname, join, resolve, toNamespacedPath } from "node:path";
 import { createModuleRequire } from "../../utils/module-require.js";
-import { loadNativeBlockdiff } from "../snapshots/native-blockdiff.js";
 import { type BoundDirectory, bindDirectory, isSameDirectory } from "./bound-directory.js";
 import { SnapshotStoreError } from "./errors.js";
 import {
-	hashFileStreaming,
+	hashFileOffMainThread,
 	iterateSourceChunks,
 	readFileByteRange,
 	renameReplacing,
@@ -83,23 +82,6 @@ const STREAM_CHUNK_BYTES = 1024 * 1024;
 
 function formatLocalEtag(info: { readonly ino: number; readonly size: number; readonly mtimeMs: number }): string {
 	return `"local-${info.ino}-${info.size}-${Math.trunc(info.mtimeMs * 1000)}"`;
-}
-
-/**
- * Returns the SHA-256 of the file at `filePath`, computed on a native thread so that a multi-gigabyte object doesn't
- * hold the main thread. Hashes on the main thread instead when Atomic's native module can't hash the file.
- */
-async function hashFileOffMainThread(filePath: string, sizeBytes: number, signal?: AbortSignal): Promise<string> {
-	let sha256: string | undefined;
-	try {
-		// One segment as long as the file: only its SHA-256 is wanted, not the states at segment boundaries.
-		const segmentBytes = Math.max(64, Math.ceil(sizeBytes / 64) * 64);
-		sha256 = (await loadNativeBlockdiff().blockdiffHashSegments(filePath, segmentBytes)).sha256;
-	} catch {
-		sha256 = undefined;
-	}
-	signal?.throwIfAborted();
-	return sha256 ?? (await hashFileStreaming(filePath, signal)).sha256;
 }
 
 function isErrno(error: unknown, ...codes: readonly string[]): boolean {
@@ -937,7 +919,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			throw this.wrapFsError("touch", key, error);
 		}
 		if (options?.expectedSha256 !== undefined) {
-			const actualSha256 = await hashFileOffMainThread(target, st.size, options.signal);
+			const actualSha256 = (await hashFileOffMainThread(target, options.signal)).sha256;
 			if (actualSha256 !== options.expectedSha256) {
 				throw new SnapshotStoreError({
 					code: "corrupt",
