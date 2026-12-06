@@ -41,6 +41,8 @@ export type TaskAnchor = {
 	followBottom: boolean;
 };
 export type TaskActivity = { cursor: Cursor; report: ActivityReport };
+/** A task's kept activity: each entry as the JSON that was measured, its size in bytes, and their sum. */
+type KeptActivity = { entries: string[]; sizes: number[]; total: number };
 
 function isBackground(observation: TaskRecord["observation"] | undefined): boolean {
 	// Admission starts unobserved; that placeholder is not a background launch.
@@ -52,23 +54,17 @@ function isBackground(observation: TaskRecord["observation"] | undefined): boole
  * only this session's own tasks (its shells, and the subagents it launched), and `ownerTasks` all of the owner's.
  * A view subscription owns neither the owner nor its executions.
  */
-/** `value` with every object and array in it frozen. */
-function deepFreeze<T>(value: T): T {
-	if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
-		for (const child of Object.values(value)) deepFreeze(child);
-		Object.freeze(value);
-	}
-	return value;
-}
-
 export class OwnerTaskStore {
 	private subscription?: TaskSubscription;
 	private listeners = new Set<() => void>();
 	private records = new Map<TaskId, TaskRecord>();
 	private panelRevisionValue = 0;
-	private activity = new Map<TaskId, TaskActivity[]>();
-	/** Each kept activity entry's size as JSON, in bytes, and their sum: what the kept list costs without serializing it again. */
-	private activityBytes = new Map<TaskId, { sizes: number[]; total: number }>();
+	private activity = new Map<TaskId, KeptActivity>();
+	/**
+	 * What `recentActivity` hands out: copies of the kept entries, made when a reader first asks after they changed. A
+	 * reader that changes them changes neither what the store keeps nor its count of their size.
+	 */
+	private activityCopies = new Map<TaskId, TaskActivity[]>();
 	private activityCursors = new Map<TaskId, bigint>();
 	private omittedActivity = new Set<TaskId>();
 	private backgroundIds = new Set<TaskId>();
@@ -151,7 +147,14 @@ export class OwnerTaskStore {
 		return this.supervisor.lookupTask(this.owner, id);
 	}
 	recentActivity(id: TaskId): TaskActivity[] {
-		return [...(this.activity.get(id) ?? [])];
+		const kept = this.activity.get(id);
+		if (kept === undefined) return [];
+		let copies = this.activityCopies.get(id);
+		if (copies === undefined) {
+			copies = JSON.parse(`[${kept.entries.join(",")}]`) as TaskActivity[];
+			this.activityCopies.set(id, copies);
+		}
+		return [...copies];
 	}
 	activityOmitted(id: TaskId): boolean {
 		return this.omittedActivity.has(id);
@@ -326,7 +329,7 @@ export class OwnerTaskStore {
 			this.anchors.delete(id);
 			this.backgroundIds.delete(id);
 			this.activity.delete(id);
-			this.activityBytes.delete(id);
+			this.activityCopies.delete(id);
 			this.activityCursors.delete(id);
 			this.omittedActivity.delete(id);
 		}
@@ -355,25 +358,23 @@ export class OwnerTaskStore {
 		const sequence = BigInt(event.cursor.sequence);
 		if (sequence <= (this.activityCursors.get(id) ?? -1n)) return;
 		this.activityCursors.set(id, sequence);
-		const entries = this.activity.get(id) ?? [];
-		const bytes = this.activityBytes.get(id) ?? { sizes: [], total: 0 };
-		// Kept as a frozen copy of what was measured: the list is never serialized again, so a caller of `recentActivity`
-		// must not be able to change an entry's size behind the count.
+		const kept = this.activity.get(id) ?? { entries: [], sizes: [], total: 0 };
+		// Each report is serialized once, and kept as that JSON: its size cannot change after it was counted.
 		const json = JSON.stringify({ cursor: event.cursor, report: event.payload.activity });
-		entries.push(deepFreeze(JSON.parse(json) as TaskActivity));
 		const size = Buffer.byteLength(json);
-		bytes.sizes.push(size);
-		bytes.total += size;
-		// The kept list's size as JSON, counted from its entries' sizes: brackets and the commas between entries. Each
-		// report is serialized once, not the whole list again for every report (#7133).
-		const listBytes = () => 2 + bytes.total + Math.max(0, bytes.sizes.length - 1);
-		while (entries.length > TASK_ACTIVITY_LIMIT || listBytes() > TASK_ACTIVITY_BYTES) {
-			entries.shift();
-			bytes.total -= bytes.sizes.shift() ?? 0;
+		kept.entries.push(json);
+		kept.sizes.push(size);
+		kept.total += size;
+		// The kept list's size as JSON, counted from its entries' sizes: brackets and the commas between entries, not the
+		// whole list serialized again for every report (#7133).
+		const listBytes = () => 2 + kept.total + Math.max(0, kept.entries.length - 1);
+		while (kept.entries.length > TASK_ACTIVITY_LIMIT || listBytes() > TASK_ACTIVITY_BYTES) {
+			kept.entries.shift();
+			kept.total -= kept.sizes.shift() ?? 0;
 			this.omittedActivity.add(id);
 		}
-		this.activity.set(id, entries);
-		this.activityBytes.set(id, bytes);
+		this.activity.set(id, kept);
+		this.activityCopies.delete(id);
 		this.notify();
 	}
 	private notify(): void {
