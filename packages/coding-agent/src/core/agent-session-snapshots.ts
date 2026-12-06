@@ -17,8 +17,10 @@ import type { AssistantMessage } from "@bastani/atomic-ai/compat";
 import { getAgentDir } from "../config.js";
 import type { AgentSession } from "./agent-session.js";
 import type { AgentSessionInternalSurface } from "./agent-session-methods.ts";
+import type { AgentSessionEvent } from "./agent-session-types.js";
 import { trackChatRecordSave } from "./chat-record-saves.ts";
 import { releaseQuitShutdownHooks, withholdQuitShutdownHooks } from "./extensions/runner.ts";
+import { hostNoticeForEvent, showNoticeWithoutStoring } from "./host-notices.js";
 import type { SessionManager } from "./session-manager.ts";
 import { manifestObjectKey } from "./snapshot-storage/index.js";
 import { trustSnapshotWorktreeForGit } from "./snapshots/git-trust.js";
@@ -59,13 +61,18 @@ import {
 	writtenWhileDetachedNotice,
 } from "./snapshots/index.js";
 import { assertConfinedImagePath, canonicalWorktreePath } from "./snapshots/markers.js";
-import { saveChatRecord } from "./storage/session/chat-records.js";
+import { boundedChatRecord, saveChatRecord } from "./storage/session/chat-records.js";
 import { stopAllBackgroundWork } from "./tasks/stop-all.ts";
 
 /** The outcome of the automatic restore that ran while a session opened, and the line to show about it. */
 export interface SessionSnapshotsOpening {
 	readonly report: SnapshotRestoreReport;
 	readonly notice?: string;
+	/**
+	 * True when the transcript's last line where the conversation is already holds this notice (the session was
+	 * opened before, with the same outcome, and nothing happened since): it's shown again but not stored again.
+	 */
+	readonly noticeStored?: boolean;
 }
 
 /**
@@ -173,7 +180,39 @@ export async function openSessionSnapshots(options: {
 			? OLDER_FORMAT_NOTICE
 			: undefined;
 	const notice = [opened, olderFormat].filter((line) => line !== undefined).join(" ");
-	return notice === "" ? { report } : { report, notice };
+	if (notice === "") return { report };
+	return (await openNoticeStored(options.sessionManager, report, notice))
+		? { report, notice, noticeStored: true }
+		: { report, notice };
+}
+
+/**
+ * Whether the last line the transcript stores where the conversation is now is the line `notice` makes: then an open
+ * with the same outcome shows it without storing a copy. A turn since moves where the conversation is, and a
+ * different notice is a different line, so either is stored. `false` when the transcript can't be read.
+ */
+async function openNoticeStored(
+	sessionManager: SessionManager,
+	report: SnapshotRestoreReport,
+	notice: string,
+): Promise<boolean> {
+	const line = hostNoticeForEvent({ type: "snapshot_restored", report, notice }, undefined);
+	const scope = sessionManager.chatRecordScope();
+	if (line === undefined || scope === undefined) return false;
+	const anchor = sessionManager.getLeafId() ?? "";
+	try {
+		const records = await scope.store.read(scope.owner, [anchor]);
+		const last = records.filter((stored) => stored.anchor === anchor && stored.record.kind === "line").at(-1)?.record;
+		const expected = boundedChatRecord({ kind: "line", ...line });
+		return (
+			last?.kind === "line" &&
+			expected.kind === "line" &&
+			last.level === expected.level &&
+			last.text === expected.text
+		);
+	} catch {
+		return false;
+	}
 }
 
 const OLDER_FORMAT_NOTICE =
@@ -337,11 +376,13 @@ export function announceSessionSnapshots(
 	if (notices === undefined || notices.openAnnounced || notices.open === undefined) return;
 	if (options.onlyWithNotice && notices.open.notice === undefined) return;
 	notices.openAnnounced = true;
-	internal._emit({
+	const event: AgentSessionEvent = {
 		type: "snapshot_restored",
 		report: notices.open.report,
 		...(notices.open.notice !== undefined ? { notice: notices.open.notice } : {}),
-	});
+	};
+	if (notices.open.noticeStored === true) showNoticeWithoutStoring(event);
+	internal._emit(event);
 }
 
 function saveFailedNotice(error: SnapshotError): string {
