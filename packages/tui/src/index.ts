@@ -10,7 +10,6 @@ export {
 	type SlashCommand,
 } from "./autocomplete.ts";
 // Components
-export { setChildProcessEnvironment } from "./child-process-environment.ts";
 // Clickable key hints
 export {
 	bindBundledHintCommands,

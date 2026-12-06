@@ -156,6 +156,10 @@ export function createChildProcessEnvironment(
 	return removeAtomicCredentials(createAtomicProcessEnvironment(overrides, baseEnv));
 }
 
+// The TUI starts programs too (fd, tmux) and cannot import this module: it reads the builder here.
+(globalThis as Record<symbol, unknown>)[Symbol.for("atomic.childProcessEnvironment")] = () =>
+	createChildProcessEnvironment();
+
 /** The environment of one of Atomic's own processes, such as its engine: with Atomic's credentials, to open its storage. */
 export function createAtomicProcessEnvironment(
 	overrides?: NodeJS.ProcessEnv,

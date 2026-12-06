@@ -1,6 +1,6 @@
 import type { ThinkingLevel } from "@bastani/atomic-agent-core";
 import { drainPendingOAuthRotations, normalizeProviderId } from "@bastani/atomic-ai";
-import { setCapabilityOverrides, setChildProcessEnvironment } from "@bastani/atomic-tui";
+import { setCapabilityOverrides } from "@bastani/atomic-tui";
 import chalk from "chalk";
 import { type Args, parseArgs, printHelp } from "./cli/args.ts";
 import { shouldRunFirstTimeSetup } from "./cli/first-time-setup-check.ts";
@@ -152,7 +152,6 @@ import { ENGINE_SHUTDOWN_GRACE_MS } from "./modes/rpc/rpc-client-process.js";
 import { isRpcTransportFailure } from "./modes/rpc/rpc-transport-error.ts";
 import { handlePackageCommandParseOutcome, parsePackageCommand } from "./package-manager-cli-parser.ts";
 import { canonicalizePath, canonicalizePathAsync } from "./utils/canonical-path.ts";
-import { createChildProcessEnvironment } from "./utils/child-process.ts";
 import { deferDeprecationWarnings, loadShownDeprecationNotices } from "./utils/deprecation.js";
 import {
 	readInteractiveEngineBootstrap,
@@ -213,8 +212,6 @@ async function exitAfterCommand(): Promise<void> {
 }
 export async function main(argv: string[], options?: MainOptions) {
 	markLifecycleTiming("main-entry");
-	// The programs the TUI starts, such as fd for file completion, get no credential Atomic keeps for itself.
-	setChildProcessEnvironment(() => createChildProcessEnvironment());
 	// Consume the private engine handshake before anything else: the bootstrap
 	// file carries engine role, host PID, guardian path, and any API key, is read
 	// once, and is unlinked immediately. Nothing engine-only ever reaches the
