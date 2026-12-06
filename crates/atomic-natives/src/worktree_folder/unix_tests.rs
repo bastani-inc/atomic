@@ -159,7 +159,10 @@ fn each_refusal_carries_its_posix_name() {
 	fs::write(scratch.path("file"), "x").unwrap();
 	let root = scratch.folder();
 
-	assert_eq!(code(root.remove("folder", false)), "EISDIR");
+	// Removing a folder as a file is refused: Linux says EISDIR, macOS EPERM. The folder stays either way.
+	let folder_as_file = code(root.remove("folder", false));
+	assert_eq!(folder_as_file, if cfg!(target_os = "macos") { "EPERM" } else { "EISDIR" });
+	assert!(scratch.path("folder/inside").exists());
 	assert_eq!(code(root.remove("folder", true)), "ENOTEMPTY");
 	assert_eq!(code(root.remove("file", true)), "ENOTDIR");
 	assert_eq!(code(root.link_into("folder", &root, "hard-link")), "EPERM");
