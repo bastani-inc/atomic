@@ -33,15 +33,16 @@ import { AGENT_PANEL_WIDGET_KEY } from "../rpc/agent-panel-bridge.ts";
 import { applyFrameChange } from "./frame-change.ts";
 import { HeldViewport, type HostViewportFrame, type HostViewportMove, rowsChangeOf } from "./host-viewport.ts";
 import type { IsolatedInteractiveRuntime } from "./isolated-runtime.js";
-import type {
-	EngineBlockedStatus,
-	EngineHostRenderSettings,
-	FrameHunkFields,
-	FrameSplice,
-	InteractiveEngineMessage,
-	JsonValue,
-	SelectionFrameFields,
-	SerializableOverlayOptions,
+import {
+	type EngineBlockedStatus,
+	type EngineHostRenderSettings,
+	type FrameHunkFields,
+	type FrameSplice,
+	type InteractiveEngineMessage,
+	type JsonValue,
+	MAX_SELECTION_READ_ROWS,
+	type SelectionFrameFields,
+	type SerializableOverlayOptions,
 } from "./protocol.ts";
 import { RemoteFrameWidthClamp } from "./remote-frame-clamp.ts";
 import { TerminalModeController } from "./terminal-mode-controller.ts";
@@ -415,7 +416,8 @@ class RemoteComponent implements Component {
 
 	/** Document rows `from` to `to` of version `version`, as the engine draws them now; undefined if it cannot. */
 	private readSelectionRows(version: number, from: number, to: number): Promise<readonly string[] | undefined> {
-		if (this.disposed) return Promise.resolve(undefined);
+		// More rows than an engine draws for one read: the copy takes the rows on screen, or fails.
+		if (this.disposed || to - from + 1 > MAX_SELECTION_READ_ROWS) return Promise.resolve(undefined);
 		const readId = ++this.selectionReadId;
 		return new Promise((resolve) => {
 			const timer = setTimeout(() => finish(undefined), REMOTE_SELECTION_READ_TIMEOUT_MS);

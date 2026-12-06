@@ -45,7 +45,10 @@ export interface SelectionRows {
 	read(from: number, to: number): readonly string[] | Promise<readonly string[] | undefined> | undefined;
 }
 
-/** Where `row` is after `changes`, or undefined when a change removed it. Changes are in row order and do not overlap. */
+/**
+ * Where `row` is after `changes`, or undefined when a change removed it or it would leave the whole numbers a row can
+ * be. Changes are in row order and do not overlap.
+ */
 export function mapSelectionRowOnce(row: number, changes: readonly SelectionRowChange[]): number | undefined {
 	let shift = 0;
 	for (const change of changes) {
@@ -53,7 +56,8 @@ export function mapSelectionRowOnce(row: number, changes: readonly SelectionRowC
 		if (row < change.at + change.remove) return undefined;
 		shift += change.insert - change.remove;
 	}
-	return row + shift;
+	const mapped = row + shift;
+	return Number.isSafeInteger(mapped) && mapped >= 0 ? mapped : undefined;
 }
 
 /** Where `row` is after each list of `steps` in turn, or undefined when one of them removed it. */

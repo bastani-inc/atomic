@@ -312,6 +312,35 @@ describe("TuiAltScreen selection over scrolled content (#7379)", () => {
 		}
 	});
 
+	it("fails at once to copy a selection over more rows than a copy holds, whatever rows a component names (#7379)", async () => {
+		const { terminal, tui, view, rowOf, copied } = await viewer();
+		const rowsOf = view.selectionRows.bind(view);
+		let huge = false;
+		view.selectionRows = () => {
+			const rows = rowsOf();
+			// The last rendered rows claim to be the end of an enormous document.
+			return huge ? { ...rows, rows: rows.rows.map((row) => (row === 90 ? Number.MAX_SAFE_INTEGER : row)) } : rows;
+		};
+		try {
+			view.top = 85;
+			tui.requestRender();
+			await terminal.waitForRender();
+			terminal.sendInput(press(2, rowOf("88")));
+			huge = true;
+			terminal.sendInput(drag(3, rowOf("91")));
+			terminal.sendInput(release(3, rowOf("91")));
+			const started = performance.now();
+			assert.strictEqual(await tui.copyActiveSelectionToClipboard(), false);
+			assert.ok(performance.now() - started < 1000, "no walk over the rows between");
+			assert.deepStrictEqual(copied, []);
+			tui.requestRender();
+			await terminal.waitForRender();
+			assert.ok(stripTerminalSequences(tui.getScreenLines().join("\n")).includes("Copy failed"));
+		} finally {
+			tui.stop();
+		}
+	});
+
 	it("follows the selected rows when rows are added above them, and ends when its rows are removed (#7379)", async () => {
 		const { terminal, tui, view, rowOf, copy } = await viewer();
 		try {

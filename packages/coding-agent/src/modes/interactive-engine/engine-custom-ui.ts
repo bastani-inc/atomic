@@ -41,6 +41,8 @@ import {
 	type InteractiveEngineMessage,
 	isJsonValue,
 	type JsonValue,
+	MAX_SELECTION_READ_CHARS,
+	MAX_SELECTION_READ_ROWS,
 	MAX_SELECTION_STEP_CHANGES,
 	parseInteractiveEngineCommand,
 	type SelectionFrameFields,
@@ -264,6 +266,18 @@ function selectionRowRuns(rows: SelectionRows): SelectionRowChangeFields[] {
 		else runs.push([at, row, 1]);
 	});
 	return runs;
+}
+
+/** Whether `lines` are the `rows` rows a selection read asked for, within the text a host takes in one answer. */
+function withinSelectionReadBudget(lines: readonly string[], rows: number): boolean {
+	if (lines.length !== rows || rows > MAX_SELECTION_READ_ROWS) return false;
+	let chars = 0;
+	for (const line of lines) {
+		if (typeof line !== "string") return false;
+		chars += line.length;
+		if (chars > MAX_SELECTION_READ_CHARS) return false;
+	}
+	return true;
 }
 
 /** The selection rows of a frame without how its document changed: what decides whether two frames differ. */
@@ -886,12 +900,15 @@ export class EngineCustomUiService {
 		record: ActiveComponent,
 		read: { readonly readId: number; readonly version: number; readonly from: number; readonly to: number },
 	): void {
+		// Rows other than those asked for, or more text than a host takes, are no answer: it is never sent.
 		const answer = (lines?: readonly string[]) =>
 			this.send({
 				type: "engine_custom_selection_rows",
 				componentId,
 				readId: read.readId,
-				...(lines === undefined ? {} : { lines: [...lines] }),
+				...(lines !== undefined && withinSelectionReadBudget(lines, read.to - read.from + 1)
+					? { lines: [...lines] }
+					: {}),
 			});
 		let rows: SelectionRows | undefined;
 		try {

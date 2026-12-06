@@ -107,6 +107,8 @@ function clickTime(): number {
 }
 
 const COPY_ERROR_FLASH_DURATION_MS = 5000;
+/** The most rows a copy of a selection over a component's own document takes. */
+const MAX_FRAME_COPY_ROWS = 1_000_000;
 
 /**
  * Which screen the renderer holds. Entering the alternate screen opens a synchronized update that lasts until the first
@@ -2635,9 +2637,14 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const placed = component ? this.framePlacement(component) : undefined;
 		const rows = placed?.rows ?? (component ? selectionRowsOf(component) : undefined);
 		if (!rows) return undefined;
+		// Rows a component names are whole numbers, but a selection over more than a copy can hold fails at once.
+		const count = end.row - start.row + 1;
+		if (!Number.isSafeInteger(count) || count < 1 || count > MAX_FRAME_COPY_ROWS)
+			throw new Error("the selection is too long to copy; select fewer rows");
 		const compose = (lines: ReadonlyMap<number, string>): string | undefined => {
 			const selected: string[] = [];
-			for (let row = start.row; row <= end.row; row++) {
+			for (let offset = 0; offset < count; offset++) {
+				const row = start.row + offset;
 				const line = lines.get(row);
 				if (line === undefined) throw new Error("the selected rows could not be read; select them again");
 				const columns = this.getSelectionColumns(line, row, selection);
@@ -2675,7 +2682,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		// take text from a frame painted since.
 		const onScreen = drawn();
 		const fromRead = (read: readonly string[] | undefined): Map<number, string> => {
-			if (read === undefined || read.length !== end.row - start.row + 1) return onScreen;
+			if (read === undefined || read.length !== count) return onScreen;
 			return new Map(read.map((line, offset) => [start.row + offset, line]));
 		};
 		const read = rows.read(start.row, end.row);

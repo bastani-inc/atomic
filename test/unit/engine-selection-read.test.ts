@@ -58,7 +58,9 @@ class Document implements Component {
 
 async function engine() {
 	const messages: InteractiveEngineMessage[] = [];
+	const sent: string[] = [];
 	const service = new EngineCustomUiService((line) => {
+		sent.push(line);
 		const message = parseInteractiveEngineMessage(line);
 		if (message) messages.push(message);
 	}, new KeybindingsManager());
@@ -83,7 +85,7 @@ async function engine() {
 		assert.ok(reply && reply.type === "engine_custom_selection_rows", "every read is answered");
 		return reply.lines;
 	};
-	return { service, document, frame, read };
+	return { service, document, frame, read, sent };
 }
 
 describe("an engine answers a selection's read of document rows (#7379)", () => {
@@ -116,6 +118,21 @@ describe("an engine answers a selection's read of document rows (#7379)", () => 
 			e.document.edit(4, 0, ["between"]);
 			assert.equal(await e.read(2, next, 2, 5), undefined, "a row put inside");
 			assert.equal(await e.read(3, -5 + next, 0, 1), undefined, "a version the component does not know");
+		} finally {
+			e.service.dispose();
+		}
+	});
+
+	test("sends no rows other than those asked for, and none past the text budget", async () => {
+		const e = await engine();
+		try {
+			const version = e.frame.selection?.version ?? -1;
+			const read = e.document.selectionRows.bind(e.document);
+			e.document.selectionRows = () => ({ ...read(), read: (from, to) => e.document.lines.slice(from, to + 2) });
+			assert.equal(await e.read(1, version, 2, 4), undefined, "a row more than asked for");
+			e.document.selectionRows = () => ({ ...read(), read: () => ["x".repeat(MAX_SELECTION_READ_CHARS + 1)] });
+			assert.equal(await e.read(2, version, 2, 2), undefined, "more text than a host takes");
+			assert.ok((e.sent.at(-1)?.length ?? 0) < 1000, "the engine never sends it");
 		} finally {
 			e.service.dispose();
 		}
@@ -185,6 +202,31 @@ describe("selection messages stay within their budgets (#7379)", () => {
 		assert.ok(over && over.type === "engine_custom_frame");
 		assert.deepEqual(over.selection?.rows, [[0, 3, 1]]);
 		assert.equal(over.selection?.steps, undefined, "the host starts the rows over");
+	});
+
+	test("a frame naming rows past the whole numbers a row can be names none", () => {
+		const frame = (rows: unknown) =>
+			parseInteractiveEngineMessage(
+				JSON.stringify({
+					type: "engine_custom_frame",
+					componentId: "c",
+					requestId: 1,
+					lines: ["a"],
+					selection: { version: 7, x: 0, width: 10, rows },
+				}),
+			);
+		const safe = frame([[0, 3, 1]]);
+		assert.ok(safe && safe.type === "engine_custom_frame" && safe.selection);
+		const unsafe = frame([[0, Number.MAX_SAFE_INTEGER, 2]]);
+		assert.ok(unsafe && unsafe.type === "engine_custom_frame");
+		assert.equal(unsafe.selection, undefined);
+		assert.equal(
+			mapSelectionRange(Number.MAX_SAFE_INTEGER - 1, Number.MAX_SAFE_INTEGER - 1, [
+				[{ at: 0, remove: 0, insert: 5 }],
+			]),
+			undefined,
+			"no change moves a row past them",
+		);
 	});
 
 	test("a document's version history keeps a bounded number of changes", () => {

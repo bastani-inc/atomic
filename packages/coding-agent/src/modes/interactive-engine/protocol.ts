@@ -1119,11 +1119,11 @@ function frameSpliceFields(value: JsonObject): { base?: number; splice?: FrameSp
 	return rows === value.lines.length ? { base: value.base, hunks } : {};
 }
 
-/** `value` as a run of three whole, non-negative numbers. */
+/** `value` as a run of three whole, non-negative numbers whose sum is still a whole number: no row it derives leaves them. */
 function rowTriple(value: unknown): SelectionRowChangeFields | undefined {
-	return Array.isArray(value) && value.length === 3 && value.every(isCellCount)
-		? [value[0] as number, value[1] as number, value[2] as number]
-		: undefined;
+	if (!Array.isArray(value) || value.length !== 3 || !value.every(isCellCount)) return undefined;
+	const [a, b, c] = value as [number, number, number];
+	return Number.isSafeInteger(a + b + c) ? [a, b, c] : undefined;
 }
 
 /** `value`'s triples, when every one of them is one and there are at most `limit`. */
