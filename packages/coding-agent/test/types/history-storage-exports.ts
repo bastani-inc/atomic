@@ -35,7 +35,13 @@ export const historyIndexBacklogItems = (page: SessionSearchBacklogPage): readon
 	page.items;
 
 export const watchHistoryWrites = (index: SessionSearchIndex): (() => void) | undefined =>
-	index.onWritten?.((sessionId: string, lastSeq: number) => void [sessionId, lastSeq]);
+	index.watchWrites?.({
+		written: (sessionId: string, lastSeq: number) => void [sessionId, lastSeq],
+		closing: async () => {},
+	});
+
+export const historyBackfillLease = async (index: SessionSearchIndex): Promise<boolean | undefined> =>
+	(await index.claimBackfill?.("holder", 60_000)) === true ? index.backfillLeased?.() : undefined;
 
 export const historyIndexSummary = (index: SessionSearchIndex): Promise<SessionSearchIndexSummary> | undefined =>
 	index.summary?.(3);

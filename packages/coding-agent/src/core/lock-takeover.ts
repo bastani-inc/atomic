@@ -88,16 +88,6 @@ function locks(): NativeLocks | null {
 	return nativeLocks;
 }
 
-/**
- * Takes the operating-system advisory lock on the file at `path` (created when missing) without waiting: null when
- * another holder, in this process or another, has it, undefined when the native module has no advisory locks. The
- * kernel releases it when its holder dies.
- */
-export function tryNativeAdvisoryLock(path: string): { release(): void } | null | undefined {
-	const native = locks();
-	return native === null ? undefined : native.tryAdvisoryLock(path, 0);
-}
-
 /** Replaces the native locks for a test: null as without the native module, undefined to load them again. */
 export function setNativeLocksForTesting(value: NativeLocks | null | undefined): void {
 	nativeLocks = value;

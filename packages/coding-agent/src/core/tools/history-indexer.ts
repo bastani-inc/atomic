@@ -1,7 +1,5 @@
-import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 import { setLongTimeout, sleepFor } from "@bastani/atomic-timers";
-import { tryNativeAdvisoryLock } from "../lock-takeover.ts";
 import { SessionNotFoundError, StoreClosedError } from "../storage/session/errors.js";
 import type {
 	SessionEntryAt,
@@ -235,40 +233,43 @@ async function indexSessions(
 
 /** How long after a write its session is indexed, so a burst of writes is indexed together. */
 const WRITE_INDEX_DELAY_MS = 100;
-/** A session written now whose index lags by more entries is left to the background backfill. */
+/** A session written now whose index lags by more entries is left to the background catch-up. */
 const WRITE_INDEX_MAX_LAG = 4_096;
-/** How long the backfill waits after the last write this process saw before it goes on. */
+/** How long the catch-up waits after the last write this process saw before it goes on. */
 const BACKFILL_QUIET_MS = 1_000;
-/** The share of the time the backfill works: after each write it rests four times as long as the write took. */
+/** The share of the time the catch-up works: after each write it rests four times as long as the write took. */
 const BACKFILL_REST_FACTOR = 4;
-/** How often a backfill that finished, or that another process holds, looks again. */
+/** How often a catch-up that finished, or that another process holds, looks again. */
 const BACKFILL_RECHECK_MS = 10 * 60_000;
-/** How long the backfill waits after its first start, so the session it starts with comes up first. */
+/** How long the catch-up waits after it starts, so the session that started it comes up first. */
 const BACKFILL_START_DELAY_MS = 5_000;
+/** How long the catch-up's lease lasts without renewal; it is renewed every third of that while it works. */
+const BACKFILL_LEASE_MS = 60_000;
 
 export interface HistoryIndexingOptions {
 	/**
-	 * The file whose operating-system advisory lock lets one process at a time backfill the store: the sessions the
-	 * index does not cover yet, most recently modified first. No backfill without it.
+	 * Whether to catch up, in the background, the sessions the index does not cover yet, most recently modified first:
+	 * one process at a time does, across every process that shares the store, the one that holds the store's lease.
 	 */
-	readonly backfillLock?: string;
+	readonly backfill?: boolean;
 	/** Told of each failure; indexing goes on. */
 	readonly onError?: (error: Error) => void;
 }
 
 /**
  * Keeps a store's history search index current while this process runs: each session this process writes is
- * indexed about a tenth of a second after the write commits, and, in the process that holds `backfillLock`, the
- * sessions the index does not cover yet are indexed in the background, most recently modified first, at a fifth of
- * the time at most, and only while this process has not written for a second. Entries are parsed and rendered on a
- * worker thread and written by the database's own thread. Undefined for a store whose index is not told of writes.
+ * indexed about a tenth of a second after the write commits, and, with `backfill`, the sessions the index does not
+ * cover yet are indexed in the background, most recently modified first, by one process at a time, at a fifth of the
+ * time at most, and only while this process has not written for a second. Entries are parsed and rendered on a
+ * worker thread and written by the database's own thread. It stops when the store closes, and the store waits for its
+ * writes in progress. Undefined for a store whose index is not told of writes.
  */
 export function startHistoryIndexing(
 	store: SessionStore,
 	options: HistoryIndexingOptions = {},
 ): HistoryIndexing | undefined {
 	const index = store.searchIndex;
-	if (index?.onWritten === undefined || store.readEntryRange === undefined) return undefined;
+	if (index?.watchWrites === undefined || store.readEntryRange === undefined) return undefined;
 	return new HistoryIndexing(store, index, options);
 }
 
@@ -277,32 +278,41 @@ export class HistoryIndexing {
 	private readonly index: SessionSearchIndex;
 	private readonly options: HistoryIndexingOptions;
 	private readonly controller = new AbortController();
-	private readonly unsubscribe: () => void;
+	private readonly unwatch: () => void;
+	/** Who this process is to the catch-up lease. */
+	private readonly holder = randomUUID();
 	/** Sessions written since they were last indexed. */
 	private readonly written = new Set<string>();
-	/** Sessions written while their index lagged too far: the backfill takes them first. */
+	/** Sessions written while their index lagged too far: the catch-up takes them first. */
 	private readonly lagging = new Set<string>();
 	private lastWriteAt = Number.NEGATIVE_INFINITY;
 	private writeTimer: ReturnType<typeof setTimeout> | undefined;
 	private writeIndexing: Promise<void> | undefined;
 	private readonly backfilling: Promise<void> | undefined;
 	private wakeBackfill: (() => void) | undefined;
+	private stopping: Promise<void> | undefined;
 
 	constructor(store: SessionStore, index: SessionSearchIndex, options: HistoryIndexingOptions) {
 		this.store = store;
 		this.index = index;
 		this.options = options;
-		this.unsubscribe = index.onWritten!((sessionId) => this.noteWritten(sessionId));
-		if (options.backfillLock !== undefined) this.backfilling = this.backfill(options.backfillLock);
+		this.unwatch = index.watchWrites!({
+			written: (sessionId) => this.noteWritten(sessionId),
+			closing: () => this.stop(),
+		});
+		if (options.backfill === true) this.backfilling = this.backfill();
 	}
 
-	/** Stops indexing after the writes in progress, and releases the backfill lock. */
-	async stop(): Promise<void> {
-		this.unsubscribe();
-		this.controller.abort(new Error("History indexing stopped"));
-		if (this.writeTimer !== undefined) clearTimeout(this.writeTimer);
-		this.wakeBackfill?.();
-		await Promise.allSettled([this.writeIndexing, this.backfilling]);
+	/** Stops indexing after the writes in progress, and gives up the catch-up lease. */
+	stop(): Promise<void> {
+		this.stopping ??= (async () => {
+			this.unwatch();
+			this.controller.abort(new Error("History indexing stopped"));
+			if (this.writeTimer !== undefined) clearTimeout(this.writeTimer);
+			this.wakeBackfill?.();
+			await Promise.allSettled([this.writeIndexing, this.backfilling]);
+		})();
+		return this.stopping;
 	}
 
 	private get stopped(): boolean {
@@ -372,32 +382,37 @@ export class HistoryIndexing {
 		}
 	}
 
-	private async backfill(lockPath: string): Promise<void> {
-		let lock: { release(): void } | null = null;
+	private async backfill(): Promise<void> {
 		try {
 			await this.rest(BACKFILL_START_DELAY_MS);
 			while (!this.stopped) {
-				lock ??= tryNativeAdvisoryLock(lockPath) ?? null;
-				if (lock === null) {
-					// Another process backfills this store; take over if it ends.
+				if (!(await this.index.claimBackfill?.(this.holder, BACKFILL_LEASE_MS))) {
+					// Another process catches the store up, or none may: look again later.
 					await this.rest(BACKFILL_RECHECK_MS);
 					continue;
 				}
-				await this.backfillOnce();
+				try {
+					await this.backfillOnce();
+				} finally {
+					await this.index.releaseBackfill?.(this.holder);
+				}
 				if (this.lagging.size === 0) await this.rest(BACKFILL_RECHECK_MS);
 			}
 		} catch (error) {
 			if (!this.stopped) this.fail(error);
-		} finally {
-			lock?.release();
 		}
 	}
 
 	private async backfillOnce(): Promise<void> {
 		const signal = this.controller.signal;
+		let claimedAt = performance.now();
 		const pace = async (_entries: number, elapsedMs: number) => {
 			await sleepFor(elapsedMs * BACKFILL_REST_FACTOR, { ref: false, signal });
 			await this.quiet();
+			if (performance.now() - claimedAt < BACKFILL_LEASE_MS / 3) return;
+			if (!(await this.index.claimBackfill?.(this.holder, BACKFILL_LEASE_MS)))
+				throw new Error("The history index catch-up lease went to another process");
+			claimedAt = performance.now();
 		};
 		const lagging = [...this.lagging];
 		this.lagging.clear();
@@ -420,45 +435,22 @@ export class HistoryIndexing {
 const kept = new WeakMap<SessionStore, HistoryIndexing>();
 
 /**
- * Where the lock that lets one process at a time backfill `store`'s index lives: beside a SQLite file, so every
- * process that opens the file finds it, or in `agentDir` for a database elsewhere, named after its location.
- * Undefined for a store with no lasting location.
+ * Keeps `store`'s history search index current, and catches it up in the background, for as long as the store is open
+ * in this process, once per store: see {@link startHistoryIndexing}.
  */
-export function historyIndexLockPath(store: SessionStore, agentDir: string): string | undefined {
-	const { adapter, location } = store.descriptor;
-	const prefix = (store.descriptor as { readonly prefix?: string }).prefix;
-	if (location === "" || location === ":memory:" || location.includes("mode=memory")) return undefined;
-	if (adapter === "node-sqlite" && !location.startsWith("file:"))
-		return `${location}${prefix === undefined ? "" : `-${prefix}`}-search-index.lock`;
-	const key = createHash("sha256")
-		.update(`${adapter}\0${location}\0${prefix ?? ""}`)
-		.digest("hex")
-		.slice(0, 32);
-	return join(agentDir, `search-index-${key}.lock`);
-}
-
-/**
- * Keeps `store`'s history search index current for as long as this process runs, once per store: see
- * {@link startHistoryIndexing}. It stops when the store closes.
- */
-export function keepHistoryIndexed(store: SessionStore, agentDir: string): HistoryIndexing | undefined {
+export function keepHistoryIndexed(store: SessionStore): HistoryIndexing | undefined {
 	const running = kept.get(store);
 	if (running !== undefined) return running;
-	const lock = historyIndexLockPath(store, agentDir);
-	const indexing = startHistoryIndexing(store, lock === undefined ? {} : { backfillLock: lock });
+	const indexing = startHistoryIndexing(store, { backfill: true });
 	if (indexing !== undefined) kept.set(store, indexing);
 	return indexing;
 }
 
 /**
- * Whether a process is backfilling `store`'s index now: `running` when another holder has the lock at `lockPath`,
- * `idle` when none has, `unknown` where this system has no advisory locks to tell.
+ * Whether a process is catching up `store`'s index now: `running` while one holds the lease, `idle` when none does,
+ * `unknown` where the store's index keeps no lease.
  */
-export function historyBackfillState(lockPath: string | undefined): "running" | "idle" | "unknown" {
-	if (lockPath === undefined) return "unknown";
-	const lock = tryNativeAdvisoryLock(lockPath);
-	if (lock === undefined) return "unknown";
-	if (lock === null) return "running";
-	lock.release();
-	return "idle";
+export async function historyBackfillState(store: SessionStore): Promise<"running" | "idle" | "unknown"> {
+	const leased = await store.searchIndex?.backfillLeased?.();
+	return leased === undefined ? "unknown" : leased ? "running" : "idle";
 }

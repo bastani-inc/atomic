@@ -376,7 +376,7 @@ export async function resolveSessionStore(cwd: string, options: SessionStorageOp
 		// An interactive session indexes what it writes for history searches, and catches up older sessions (#7116).
 		if (interactiveEngineStartupEnv().child === "1")
 			void import("./tools/history-indexer.js").then(
-				({ keepHistoryIndexed }) => keepHistoryIndexed(store, agentDir),
+				({ keepHistoryIndexed }) => keepHistoryIndexed(store),
 				() => undefined,
 			);
 		return store;

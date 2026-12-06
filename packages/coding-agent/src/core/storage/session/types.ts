@@ -590,6 +590,14 @@ export interface SessionSearchBacklogPage {
 	readonly next?: string;
 }
 
+/** What a search index tells about writes to its store: see `SessionSearchIndex.watchWrites`. */
+export interface SessionSearchWriteWatcher {
+	/** A write of session `sessionId`, which now ends at entry `lastSeq`, committed. */
+	written(sessionId: string, lastSeq: number): void;
+	/** The store is closing: the store waits for the promise, so the watcher can finish its own index writes. */
+	closing?(): Promise<void>;
+}
+
 /** How much of a store's history the search index covers, counting sessions of more than one entry only. */
 export interface SessionSearchIndexSummary {
 	readonly sessions: number;
@@ -624,11 +632,19 @@ export interface SessionSearchIndex {
 	 */
 	backlog?(format: number, page?: SessionSearchBacklogQuery): Promise<SessionSearchBacklogPage>;
 	/**
-	 * Calls `listener` after each write of a session's entries commits, with the session and its last entry, so new
-	 * entries can be indexed as they are saved. Returns a function that stops the calls. Absent where the index is not
-	 * told of writes.
+	 * Tells `watcher` of each write of a session's entries once it commits, so new entries can be indexed as they are
+	 * saved, and of the store closing. Returns a function that stops it. Absent where the index is not told of writes.
 	 */
-	onWritten?(listener: (sessionId: string, lastSeq: number) => void): () => void;
+	watchWrites?(watcher: SessionSearchWriteWatcher): () => void;
+	/**
+	 * Takes, or renews, the lease that lets one holder at a time, across every process sharing the store, catch up the
+	 * index, for `ttlMs`: true when `holder` has it. Absent where the index keeps no lease.
+	 */
+	claimBackfill?(holder: string, ttlMs: number): Promise<boolean>;
+	/** Gives up the lease `claimBackfill` gave `holder`, if it still has it. */
+	releaseBackfill?(holder: string): Promise<void>;
+	/** Whether a holder has the lease now. */
+	backfillLeased?(): Promise<boolean>;
 	/** How much of the store the index for text format `format` covers. Absent where the index cannot count it. */
 	summary?(format: number): Promise<SessionSearchIndexSummary>;
 }

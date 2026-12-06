@@ -121,7 +121,7 @@ Commands:
            session reads only the entries that can match. Running Atomic sessions index what they
            write as they write it and catch up older sessions in the background, so this only
            finishes that work now. Sessions stay usable meanwhile; Ctrl+C stops it, keeping what it
-           indexed, and the next run goes on from there. Progress goes to stderr.
+           indexed, and the next run goes on from there. Progress goes to stderr, at most every 10 s.
            index status: show how much of the history the index covers and whether a running Atomic
            session is indexing the rest. JSONL and in-memory storage keep no index.
 
@@ -1078,17 +1078,19 @@ async function indexHistory(
 			log(command.json ? JSON.stringify({ index: false, reason }) : reason);
 			return 0;
 		}
-		const [{ historyBackfillState, historyIndexLockPath, indexStoreHistory }, { HISTORY_TEXT_FORMAT }] =
-			await Promise.all([import("../core/tools/history-indexer.js"), import("../core/tools/history-session.js")]);
+		const [{ historyBackfillState, indexStoreHistory }, { HISTORY_TEXT_FORMAT }] = await Promise.all([
+			import("../core/tools/history-indexer.js"),
+			import("../core/tools/history-session.js"),
+		]);
 		if (command.action === "status") {
 			const summary = await index.summary(HISTORY_TEXT_FORMAT);
-			const backfill = historyBackfillState(historyIndexLockPath(store, options.agentDir));
+			const backfill = await historyBackfillState(store);
 			if (command.json) {
 				log(JSON.stringify({ index: true, ...coverageJson(summary), backgroundIndexing: backfill }));
 				return 0;
 			}
 			log(`${coverageLine(summary)} Sessions of one entry are not counted.`);
-			if (backfill === "running") log("Background indexing: an Atomic session is indexing the rest.");
+			if (backfill === "running") log("Background indexing: an Atomic session is indexing the rest now.");
 			else if (summary.completeSessions < summary.sessions)
 				log(`Background indexing: not running. Run \`${APP_NAME} storage index\` to index the rest now.`);
 			return 0;
@@ -1099,22 +1101,28 @@ async function indexHistory(
 		let entries = 0;
 		const failed: string[] = [];
 		let reported = performance.now();
+		// Progress after each write, not each session, so a long session reports as it goes.
+		const report = () => {
+			if (performance.now() - reported < INDEX_PROGRESS_MS) return;
+			reported = performance.now();
+			error(`Indexed ${countFormat.format(entries)} entries in ${plural(sessions, "session")} so far.`);
+		};
 		error("Indexing the sessions modified most recently first. Ctrl+C stops it; the next run goes on from there.");
 		const result = await indexStoreHistory(store, {
 			signal: controller.signal,
+			afterWrite: (written) => {
+				entries += written;
+				report();
+			},
 			onSession: (ended) => {
 				sessions++;
-				entries += ended.addedEntries;
 				if (ended.outcome === "failed") {
 					failed.push(ended.sessionId);
 					error(
 						`Session ${ended.sessionId} could not be indexed: ${errorText(ended.error ?? new Error("unknown error"))}`,
 					);
 				}
-				if (performance.now() - reported >= INDEX_PROGRESS_MS) {
-					reported = performance.now();
-					error(`Indexed ${countFormat.format(entries)} entries in ${plural(sessions, "session")} so far.`);
-				}
+				report();
 			},
 		});
 		const after = await index.summary(HISTORY_TEXT_FORMAT);

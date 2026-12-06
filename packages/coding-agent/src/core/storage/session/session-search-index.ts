@@ -23,6 +23,7 @@ import type {
 	SessionSearchIndex,
 	SessionSearchIndexSummary,
 	SessionSearchText,
+	SessionSearchWriteWatcher,
 } from "./types.js";
 import { yieldTurn } from "./yield-turn.js";
 
@@ -41,6 +42,7 @@ export const SESSION_SEARCH_TABLES = Object.freeze({
 	entries: "search_entries",
 	trigrams: "search_trgm",
 	entriesForget: "entries_search_forget",
+	lease: "search_lease",
 });
 
 /**
@@ -48,7 +50,7 @@ export const SESSION_SEARCH_TABLES = Object.freeze({
  * limit below and its entries table the autovacuum settings below.
  */
 export const SESSION_SEARCH_TUNING_DOMAIN = "session-search-tuning";
-const SESSION_SEARCH_TUNING_REVISION = 1;
+const SESSION_SEARCH_TUNING_REVISION = 2;
 /**
  * The PostgreSQL trigram index's `gin_pending_list_limit`, in kB: 64 MB rather than the server's default 4 MB. An insert
  * that finds the pending list over this limit merges the whole list into the index itself, inside its transaction and
@@ -598,6 +600,8 @@ const postgresTrigrams: TrigramEngine = {
 		const setup = async (tx: SqliteExecutor) => {
 			await tx.exec(`ALTER INDEX ${tables.trigrams} SET (gin_pending_list_limit = ${SEARCH_PENDING_LIST_LIMIT_KB})`);
 			await tx.exec(`ALTER TABLE ${tables.entries} SET (${SEARCH_ENTRIES_AUTOVACUUM})`);
+			// Revision 2: the lease of the background catch-up, which a runtime role may not create itself.
+			await tx.exec(leaseTableSql(dialect, tables));
 		};
 		// Hosts that open a new database at once tune it once: the others wait for it without its lock (#6560).
 		const once = setupOnce.ensureStorageSchemaOnce;
@@ -743,6 +747,12 @@ const postgresTrigrams: TrigramEngine = {
 	},
 };
 
+/** The table of the lease that lets one process at a time catch up a store's index. */
+function leaseTableSql(dialect: StorageDialect, tables: SearchTables): string {
+	const { int, text } = dialect.types;
+	return `CREATE TABLE IF NOT EXISTS ${tables.lease} (name ${text} PRIMARY KEY, holder ${text} NOT NULL, expires_at ${int} NOT NULL)${dialect.tableOptions}`;
+}
+
 function engineFor(dialect: StorageDialect): TrigramEngine {
 	return dialect.name === "postgres" ? postgresTrigrams : sqliteFts;
 }
@@ -771,7 +781,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 	private mayMerge = true;
 	/** The connection the index's queries of a session read on; see `readOn`. */
 	private reads: (sessionId: string) => Promise<SqliteDatabase> | SqliteDatabase = () => this.database;
-	private readonly writtenListeners = new Set<(sessionId: string, lastSeq: number) => void>();
+	private readonly watchers = new Set<SessionSearchWriteWatcher>();
 
 	private constructor(database: SqliteDatabase, sessionTables: SessionTables, tables: SearchTables) {
 		this.database = database;
@@ -833,7 +843,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 									? ""
 									: `; INSERT INTO ${ledger} (domain, version, applied_at) VALUES ('schema:${SESSION_SEARCH_TUNING_DOMAIN}', ${SESSION_SEARCH_TUNING_REVISION}, ${dialect.nowMs}) ON CONFLICT DO NOTHING`;
 							await tx.exec(
-								`CREATE TABLE IF NOT EXISTS ${tables.state} (sid ${rowKey}, session_id ${text} NOT NULL UNIQUE, format ${int} NOT NULL, indexed_seq ${int} NOT NULL, revision ${text} NOT NULL, entry_id ${text} NOT NULL)${dialect.tableOptions}${tuned}`,
+								`CREATE TABLE IF NOT EXISTS ${tables.state} (sid ${rowKey}, session_id ${text} NOT NULL UNIQUE, format ${int} NOT NULL, indexed_seq ${int} NOT NULL, revision ${text} NOT NULL, entry_id ${text} NOT NULL)${dialect.tableOptions}; ${leaseTableSql(dialect, tables)}${tuned}`,
 							);
 							await engine.create(tx, dialect, tables, sessionTables);
 							created = true;
@@ -917,21 +927,79 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 		this.reads = reader;
 	}
 
-	onWritten(listener: (sessionId: string, lastSeq: number) => void): () => void {
-		this.writtenListeners.add(listener);
+	watchWrites(watcher: SessionSearchWriteWatcher): () => void {
+		this.watchers.add(watcher);
 		return () => {
-			this.writtenListeners.delete(listener);
+			this.watchers.delete(watcher);
 		};
 	}
 
-	/** Tells the listeners that a write of session `sessionId`, which now ends at entry `lastSeq`, committed. */
+	/** Tells the watchers that a write of session `sessionId`, which now ends at entry `lastSeq`, committed. */
 	noteWritten(sessionId: string, lastSeq: number): void {
-		for (const listener of this.writtenListeners) {
+		for (const watcher of this.watchers) {
 			try {
-				listener(sessionId, lastSeq);
+				watcher.written(sessionId, lastSeq);
 			} catch {
-				// A listener's failure is its own: the write committed.
+				// A watcher's failure is its own: the write committed.
 			}
+		}
+	}
+
+	/** Tells the watchers that the store is closing, and waits until they have finished their own index writes. */
+	async noteClosing(): Promise<void> {
+		const watchers = [...this.watchers];
+		this.watchers.clear();
+		await Promise.allSettled(watchers.map((watcher) => watcher.closing?.()));
+	}
+
+	/**
+	 * Takes, or renews, the lease that lets one holder at a time catch up this store's index, for `ttlMs` by the
+	 * database's clock: true when `holder` has it now. Every process that shares the database sees the same lease. False
+	 * where the lease cannot be taken, as on a PostgreSQL database whose role may not create its table.
+	 */
+	async claimBackfill(holder: string, ttlMs: number): Promise<boolean> {
+		if (this.database.readOnly === true) return false;
+		const now = this.dialect.nowMs;
+		const claim = async () =>
+			(
+				await this.database.run(
+					`INSERT INTO ${this.tables.lease} (name, holder, expires_at) VALUES ('backfill', ?, ${now} + ?)
+					ON CONFLICT (name) DO UPDATE SET holder = excluded.holder, expires_at = excluded.expires_at
+					WHERE ${this.tables.lease}.holder = excluded.holder OR ${this.tables.lease}.expires_at < ${now}`,
+					holder,
+					ttlMs,
+				)
+			).changes === 1;
+		try {
+			return await claim();
+		} catch {
+			// A store set up before the lease existed: create its table, where this role may.
+			try {
+				await this.database.exec(leaseTableSql(this.dialect, this.tables));
+				return await claim();
+			} catch {
+				return false;
+			}
+		}
+	}
+
+	/** Gives up the backfill lease, if `holder` has it. */
+	async releaseBackfill(holder: string): Promise<void> {
+		await this.database
+			.run(`DELETE FROM ${this.tables.lease} WHERE name = 'backfill' AND holder = ?`, holder)
+			.catch(() => undefined);
+	}
+
+	/** Whether a holder has the backfill lease now: false, too, where no process has taken it yet. */
+	async backfillLeased(): Promise<boolean> {
+		try {
+			const row = await this.database.get(
+				`SELECT holder FROM ${this.tables.lease} WHERE name = 'backfill' AND expires_at > ${this.dialect.nowMs}`,
+			);
+			return row !== undefined;
+		} catch {
+			// No lease table: no process has taken the lease on this store.
+			return false;
 		}
 	}
 

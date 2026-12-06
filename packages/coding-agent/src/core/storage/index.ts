@@ -149,6 +149,7 @@ export type {
 	SessionSearchIndex,
 	SessionSearchIndexSummary,
 	SessionSearchText,
+	SessionSearchWriteWatcher,
 	SessionStateEntry,
 	SessionStore,
 	SessionStoredEntry,

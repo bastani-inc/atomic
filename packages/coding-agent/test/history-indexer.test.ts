@@ -538,42 +538,84 @@ describe("the history search indexer", () => {
 				},
 			]);
 		}
-		const lock = join(dir, "backfill.lock");
-		const order: string[] = [];
-		const index = store.searchIndex!;
-		const watched = new Proxy(store, {
-			get(target, key) {
-				if (key === "searchIndex")
-					return new Proxy(index, {
-						get(inner, name) {
-							if (name === "extend")
-								return (sessionId: string, ...rest: unknown[]) => {
-									if (order.at(-1) !== sessionId) order.push(sessionId);
-									return (inner.extend as (...args: unknown[]) => Promise<boolean>)(sessionId, ...rest);
-								};
-							const value = Reflect.get(inner, name, inner);
-							return typeof value === "function" ? value.bind(inner) : value;
-						},
-					});
-				const value = Reflect.get(target, key, target);
-				return typeof value === "function" ? value.bind(target) : value;
-			},
-		});
-		const first = startHistoryIndexing(watched, { backfillLock: lock })!;
-		const second = startHistoryIndexing(store, { backfillLock: lock })!;
+		// Two processes' connections to one store: the lease in the database lets only one catch it up.
+		const otherDatabase = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
+		const other = await SqlSessionStore.open(otherDatabase);
+		const order = new Map<SessionStore, string[]>();
+		const recording = (target: SessionStore): SessionStore => {
+			const index = target.searchIndex!;
+			const seen: string[] = [];
+			const wrapped = new Proxy(target, {
+				get(base, key) {
+					if (key === "searchIndex")
+						return new Proxy(index, {
+							get(inner, name) {
+								if (name === "extend")
+									return (sessionId: string, ...rest: unknown[]) => {
+										if (seen.at(-1) !== sessionId) seen.push(sessionId);
+										return (inner.extend as (...args: unknown[]) => Promise<boolean>)(sessionId, ...rest);
+									};
+								const value = Reflect.get(inner, name, inner);
+								return typeof value === "function" ? value.bind(inner) : value;
+							},
+						});
+					const value = Reflect.get(base, key, base);
+					return typeof value === "function" ? value.bind(base) : value;
+				},
+			});
+			order.set(wrapped, seen);
+			return wrapped;
+		};
+		const first = startHistoryIndexing(recording(store), { backfill: true })!;
+		const second = startHistoryIndexing(recording(other), { backfill: true })!;
 		try {
 			const started = performance.now();
+			let sawRunning = false;
 			while ((await store.searchIndex!.backlog!(HISTORY_TEXT_FORMAT)).items.length > 0) {
-				assert.ok(performance.now() - started < 30_000, "the backfill finished");
-				await sleep(100);
+				assert.ok(performance.now() - started < 30_000, "the catch-up finished");
+				sawRunning ||= (await historyBackfillState(store)) === "running";
+				await sleep(50);
 			}
-			assert.deepEqual(order, ["old1", "old0", "old2"], "the most recently modified session went first");
-			assert.equal(historyBackfillState(lock), "running", "one of them still holds the backfill");
+			const runs = [...order.values()].filter((seen) => seen.length > 0);
+			assert.deepEqual(runs, [["old1", "old0", "old2"]], "one process indexed the sessions, newest first");
+			assert.ok(sawRunning, "the status showed the catch-up while it ran");
+			while ((await historyBackfillState(store)) !== "idle") {
+				assert.ok(performance.now() - started < 30_000, "the finished catch-up gave up its lease");
+				await sleep(20);
+			}
 			await assertSearchesMatchScans(["old0", "old1", "old2"], ["needle", "latest"]);
 		} finally {
 			await Promise.all([first.stop(), second.stop()]);
+			await other.close();
+			await otherDatabase.close();
 		}
-		assert.equal(historyBackfillState(lock), "idle", "stopping released the backfill");
+	});
+
+	it("stops indexing and gives up the catch-up lease when its store closes", async () => {
+		const next = random(43);
+		await store.create(header("closing", BASE), randomSession(next, "closing", 3_000, BASE));
+		const otherDatabase = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
+		const other = await SqlSessionStore.open(otherDatabase);
+		try {
+			startHistoryIndexing(other, { backfill: true });
+			const started = performance.now();
+			while ((await historyBackfillState(store)) !== "running") {
+				assert.ok(performance.now() - started < 30_000, "the catch-up started");
+				await sleep(20);
+			}
+			await other.close();
+			assert.equal(await historyBackfillState(store), "idle", "closing the store gave up the lease");
+			const stoppedAt = (await coverageOf(store, "closing"))!.indexedSeq;
+			assert.ok(stoppedAt < 3_000, `the catch-up was stopped part way, at ${stoppedAt}`);
+			await sleep(1_500);
+			assert.equal(
+				(await coverageOf(store, "closing"))!.indexedSeq,
+				stoppedAt,
+				"nothing was indexed after the close",
+			);
+		} finally {
+			await otherDatabase.close();
+		}
 	});
 
 	it("indexes again from the start after the text format changes", async () => {

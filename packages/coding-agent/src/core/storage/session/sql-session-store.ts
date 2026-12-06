@@ -4368,6 +4368,8 @@ $grant$`);
 
 	async close(): Promise<void> {
 		this.assertOpen();
+		// What indexes this store's writes finishes its own index writes first.
+		await this.searchIndex?.noteClosing();
 		this.closed = true;
 		this.scopes.clear();
 		this.summaries.clear();
