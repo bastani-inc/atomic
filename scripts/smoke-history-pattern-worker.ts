@@ -15,9 +15,9 @@
  *
  * Usage: bun run scripts/smoke-history-pattern-worker.ts <path-to-atomic-binary>
  *
- * On macOS, where the archive smoke has only Node, run the engine check with
- * `node scripts/smoke-history-pattern-worker.ts <path-to-atomic-binary>`. On Linux, use Bun: its
- * `storage search-session` check imports Atomic's sources, which Node doesn't resolve.
+ * Under Node, as the macOS and Alpine archive smokes run it, `node scripts/smoke-history-pattern-worker.ts
+ * <path-to-atomic-binary>` runs the engine check only: the `storage search-session` check writes its store with
+ * Atomic's sources, which need Bun.
  */
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -193,7 +193,7 @@ function atomicEnv(home: string, tmp: string): Record<string, string> {
 	}
 	return {
 		PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-		SHELL: process.env.SHELL ?? "/bin/bash",
+		SHELL: process.env.SHELL ?? "/bin/sh",
 		LANG: process.env.LANG ?? "C.UTF-8",
 		...kept(["USER", "LOGNAME"]),
 		HOME: home,
@@ -308,14 +308,18 @@ async function main(): Promise<void> {
 		const commandHome = join(dir, "home");
 		const engineHome = join(dir, "engine-home");
 		for (const each of [tmp, commandHome, engineHome]) mkdirSync(each);
-		if (process.platform === "linux") {
+		if (process.platform !== "linux") {
+			console.log(
+				"atomic storage search-session: skipped, as another process's threads are read from /proc on Linux only.",
+			);
+		} else if (process.versions.bun === undefined) {
+			console.log(
+				"atomic storage search-session: skipped, as its store is written with Atomic's sources, which need Bun.",
+			);
+		} else {
 			check(
 				"atomic storage search-session",
 				await searchWithCommand(resolve(binary), dir, atomicEnv(commandHome, tmp)),
-			);
-		} else {
-			console.log(
-				"atomic storage search-session: skipped, as another process's threads are read from /proc on Linux only.",
 			);
 		}
 		check(
