@@ -3,6 +3,7 @@ import { APP_NAME, getEnvValue } from "../../config.js";
 import { createChildProcessEnvironment, waitForChildProcess } from "../../utils/child-process.ts";
 import { getPowerShellConfigAsync, getShellEnvAsync, spawnShellProcess } from "../../utils/shell.ts";
 import { withoutAtomicCredentials } from "../shell-environment-policy.ts";
+import { powerShellQuote } from "../shell-startup/definitions.ts";
 import {
 	type BashOperations,
 	type BashSpawnContext,
@@ -34,15 +35,63 @@ const POWERSHELL_PRESENTATION: ShellToolPresentation = {
 
 const preparePowerShellInput = createShellInputPreparer("powershell");
 
+/** What runs first: no progress records, UTF-8 output, and PowerShell 7's own output as plain text. */
 const SCRIPT_PREFIX =
-	"$ProgressPreference = 'SilentlyContinue'; try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n";
-const WINDOWS_POWERSHELL_EXIT_SUFFIX =
-	'\n;\nif ($?) { exit 0 }\nif (($LASTEXITCODE -eq 0) -and ("$($Error[0].FullyQualifiedErrorId)" -like "NativeCommandError*")) { exit 0 }\nexit 1';
+	"$ProgressPreference = 'SilentlyContinue'; try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}; if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }";
 
-function windowsPowerShellExitSuffix(shell: string, command: string): string {
-	return win32.basename(shell).toLowerCase() === "powershell.exe" && !command.endsWith("`")
-		? WINDOWS_POWERSHELL_EXIT_SUFFIX
-		: "";
+/** How the script ends: Windows PowerShell treats a native command's stderr as a failure, which `exit 0` undoes. */
+const WINDOWS_POWERSHELL_EXIT =
+	'if ($__atomicOk) { exit 0 }; if (($LASTEXITCODE -eq 0) -and ("$($Error[0].FullyQualifiedErrorId)" -like "NativeCommandError*")) { exit 0 }; exit 1';
+const POWERSHELL_EXIT = "if (-not $__atomicOk) { exit 1 }";
+
+/**
+ * The script PowerShell runs for `command`, whose own text starts at `commandStart` after the lines Atomic added.
+ *
+ * The command runs as a script block of its own text, so an error's line numbers count from the command's first line
+ * and the lines around it never appear in an error. Its last statement's success decides the exit code, as when
+ * PowerShell runs the command by itself. A parse error stops it before anything in it runs.
+ */
+function powerShellScript(
+	shell: string,
+	command: string,
+	commandStart: number | undefined,
+	termRestore: string | undefined,
+): string {
+	const windowsPowerShell = win32.basename(shell).toLowerCase() === "powershell.exe";
+	const setup = commandStart === undefined ? "" : command.slice(0, commandStart);
+	const own = commandStart === undefined ? command : command.slice(commandStart);
+	// A final backtick would join the line that records the last statement's success to the command's last line.
+	const text = own.endsWith("`") ? own : `${own}\n$__atomicOk = $?`;
+	// Windows PowerShell shows a thrown parse error at the throw; its message already says where in the command.
+	const parseFailure = windowsPowerShell
+		? "$Host.UI.WriteErrorLine([System.Management.Automation.ParseException]::new($__atomicErrors).Message); exit 1"
+		: "throw [System.Management.Automation.ParseException]::new($__atomicErrors)";
+	return [
+		`${SCRIPT_PREFIX}${termRestore === undefined ? "" : `; ${termRestore}`}\n`,
+		setup,
+		"$__atomicOk = $true; $__atomicErrors = $null; ",
+		`$__atomicAst = [System.Management.Automation.Language.Parser]::ParseInput(${powerShellQuote(text)}, [ref]$null, [ref]$__atomicErrors); `,
+		`if ($__atomicErrors.Count) { ${parseFailure} }; `,
+		"Invoke-Command -NoNewScope -ScriptBlock $__atomicAst.GetScriptBlock(); ",
+		windowsPowerShell ? WINDOWS_POWERSHELL_EXIT : POWERSHELL_EXIT,
+	].join("");
+}
+
+/**
+ * A plain-text launch: `TERM=dumb` while PowerShell 7 starts, so its error view has no colour codes (it ignores
+ * `OutputRendering` for errors), and the user's own `TERM` back before the command runs.
+ */
+function plainTextLaunch(env: NodeJS.ProcessEnv): { env: NodeJS.ProcessEnv; termRestore: string } {
+	const key = Object.keys(env).find((name) => name.toUpperCase() === "TERM");
+	const term = key === undefined ? undefined : env[key];
+	const launch = { ...env };
+	if (key !== undefined) delete launch[key];
+	launch.TERM = "dumb";
+	return {
+		env: launch,
+		termRestore:
+			term === undefined ? "Remove-Item Env:TERM -ErrorAction Ignore" : `$env:TERM = ${powerShellQuote(term)}`,
+	};
 }
 
 export const powershellToolSystemPromptContribution = Object.freeze({
@@ -68,13 +117,17 @@ export function createLocalPowerShellOperations(binding?: {
 			if (options.timeout !== undefined) validateExplicitTimeoutSeconds(options.timeout);
 			if (options.signal?.aborted) throw new Error("aborted");
 			const { shell, args } = await getPowerShellConfigAsync();
-			const script = `${SCRIPT_PREFIX}${command}${windowsPowerShellExitSuffix(shell, command)}`;
 			const pty = !!options.pty && getEnvValue(`${APP_NAME.toUpperCase()}_NO_PTY`) !== "1";
+			// A terminal keeps PowerShell's colours: Atomic strips them from what a PTY command returns.
+			const shellEnv = pty ? options.env : (options.env ?? (await getShellEnvAsync()));
+			const launch = shellEnv === undefined || pty ? undefined : plainTextLaunch(shellEnv);
+			const script = powerShellScript(shell, command, options.commandStart, launch?.termRestore);
 			if (binding?.taskOwner || pty) {
 				// EncodedCommand avoids native argument parsing differences between PowerShell 5 and 7.
 				const encoded = Buffer.from(script, "utf16le").toString("base64");
 				const execution = {
 					...options,
+					...(launch === undefined ? {} : { env: launch.env }),
 					wait,
 					shellConfig: { shell, args: [...args.slice(0, -1), "-EncodedCommand"] },
 					commandDescription: options.description ?? command,
@@ -96,11 +149,10 @@ export function createLocalPowerShellOperations(binding?: {
 					emit(decoder.flush());
 				}
 			}
-			const shellEnv = options.env ?? (await getShellEnvAsync());
 			if (options.signal?.aborted) throw new Error("aborted");
 			const shellProcess = await spawnShellProcess(shell, [...args, script], {
 				cwd,
-				env: withoutAtomicCredentials(createChildProcessEnvironment(undefined, shellEnv)),
+				env: withoutAtomicCredentials(createChildProcessEnvironment(undefined, launch?.env ?? shellEnv)),
 				stdin: "pipe",
 			});
 			const { child } = shellProcess;

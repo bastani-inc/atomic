@@ -20,10 +20,9 @@ import { getPowerShellConfig, isPowerShellAvailable, POWERSHELL_ARGS } from "../
 
 const REAL_POWERSHELL_EXIT_CODES_TIMEOUT_MS = 120_000;
 const REAL_POWERSHELL_PROGRESS_WAIT_MS = 60_000;
-const SCRIPT_PREFIX =
-	"$ProgressPreference = 'SilentlyContinue'; try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n";
-const EXIT_SUFFIX =
-	'\n;\nif ($?) { exit 0 }\nif (($LASTEXITCODE -eq 0) -and ("$($Error[0].FullyQualifiedErrorId)" -like "NativeCommandError*")) { exit 0 }\nexit 1';
+/** Windows PowerShell's exit for a native command whose stderr it counted as a failure, though it exited 0. */
+const NATIVE_STDERR_EXIT =
+	/\$LASTEXITCODE -eq 0\) -and \("\$\(\$Error\[0\]\.FullyQualifiedErrorId\)" -like "NativeCommandError\*"\)\) \{ exit 0 \}/;
 
 const { shellOverride, ptyCalls } = vi.hoisted(() => ({
 	shellOverride: { path: undefined as string | undefined },
@@ -419,34 +418,48 @@ test.skipIf(posixOnly)("decodes CLIXML errors and warnings in owned PowerShell r
 	}
 });
 
-test.skipIf(posixOnly)("appends the exit-code suffix after the user's command for powershell.exe (#4610)", async () => {
-	expect(await spawnedScript("powershell.exe", "git push 2>&1")).toBe(`${SCRIPT_PREFIX}git push 2>&1${EXIT_SUFFIX}`);
+test.skipIf(posixOnly)("only powershell.exe scripts undo a native command's stderr failure (#4610)", async () => {
+	const scripts = [
+		await spawnedScript("powershell.exe", "git push 2>&1"),
+		await spawnedScript("PowerShell.EXE", "Write-Output hi"),
+		await spawnedScript("pwsh.exe", "git push 2>&1"),
+	];
+
+	expect(scripts.map((script) => NATIVE_STDERR_EXIT.test(script))).toEqual([true, true, false]);
+	expect(scripts[0]).toContain("'git push 2>&1\n$__atomicOk = $?'");
 });
 
-test.skipIf(posixOnly)("matches the powershell.exe file name case-insensitively (#4610)", async () => {
-	expect(await spawnedScript("PowerShell.EXE", "Write-Output hi")).toBe(
-		`${SCRIPT_PREFIX}Write-Output hi${EXIT_SUFFIX}`,
-	);
+test.skipIf(posixOnly)(
+	"records the last statement's success only after a command that doesn't end in a backtick (#4610)",
+	async () => {
+		expect(await spawnedScript("powershell.exe", "Write-Output done `")).toContain(
+			"ParseInput('Write-Output done `', ",
+		);
+		expect(await spawnedScript("powershell.exe", "Write-Output `a")).toContain(
+			"ParseInput('Write-Output `a\n$__atomicOk = $?', ",
+		);
+	},
+);
+
+test.skipIf(posixOnly)("a command's own text starts where Atomic's added lines end", async () => {
+	shellOverride.path = installFakeShell("pwsh.exe");
+	let output = "";
+	await createLocalPowerShellOperations().exec("$set = 1\nWrite-Output 'it''s'", process.cwd(), {
+		onData: (data) => {
+			output += data.toString();
+		},
+		commandStart: "$set = 1\n".length,
+	});
+	const script = (JSON.parse(output) as string[]).at(-1) ?? "";
+
+	expect(script).toContain("\n$set = 1\n$__atomicOk = $true; ");
+	expect(script).toContain("ParseInput('Write-Output ''it''''s''\n$__atomicOk = $?', ");
 });
 
-test.skipIf(posixOnly)("leaves pwsh.exe commands unchanged (#4610)", async () => {
-	expect(await spawnedScript("pwsh.exe", "git push 2>&1")).toBe(`${SCRIPT_PREFIX}git push 2>&1`);
-});
-
-test.skipIf(posixOnly)("adds no suffix when a powershell.exe command ends in a backtick (#4610)", async () => {
-	expect(await spawnedScript("powershell.exe", "Write-Output done `")).toBe(`${SCRIPT_PREFIX}Write-Output done \``);
-});
-
-test.skipIf(posixOnly)("keeps a backtick that is not the final character before the suffix (#4610)", async () => {
-	expect(await spawnedScript("powershell.exe", "Write-Output `a")).toBe(
-		`${SCRIPT_PREFIX}Write-Output \`a${EXIT_SUFFIX}`,
-	);
-});
-
-test("encoded PowerShell commands carry the suffix for powershell.exe only (#4610)", async () => {
-	for (const [fileName, expectedSuffix] of [
-		["powershell.exe", EXIT_SUFFIX],
-		["pwsh.exe", ""],
+test("encoded PowerShell commands carry the native stderr exit for powershell.exe only (#4610)", async () => {
+	for (const [fileName, carriesIt] of [
+		["powershell.exe", true],
+		["pwsh.exe", false],
 	] as const) {
 		vi.stubEnv("PI_NO_PTY", "");
 		vi.stubEnv("ATOMIC_NO_PTY", "");
@@ -456,9 +469,9 @@ test("encoded PowerShell commands carry the suffix for powershell.exe only (#461
 		expect(ptyCalls).toHaveLength(1);
 		const call = ptyCalls[0];
 		expect(call.args?.at(-1)).toBe("-EncodedCommand");
-		expect(Buffer.from(call.command, "base64").toString("utf16le")).toBe(
-			`${SCRIPT_PREFIX}git push 2>&1${expectedSuffix}`,
-		);
+		const script = Buffer.from(call.command, "base64").toString("utf16le");
+		expect(NATIVE_STDERR_EXIT.test(script)).toBe(carriesIt);
+		expect(script).toContain("'git push 2>&1\n$__atomicOk = $?'");
 		expect(call.description).toBe("git push 2>&1");
 	}
 });
@@ -466,7 +479,7 @@ test("encoded PowerShell commands carry the suffix for powershell.exe only (#461
 test("silences progress records before anything else runs, for powershell.exe and pwsh.exe (#7007)", async () => {
 	vi.stubEnv("PI_NO_PTY", "");
 	vi.stubEnv("ATOMIC_NO_PTY", "");
-	const scripts: Array<[string, string | undefined, string | undefined]> = [];
+	const scripts: Array<[string, string | undefined]> = [];
 	for (const fileName of ["powershell.exe", "pwsh.exe"]) {
 		shellOverride.path = join("C:\\tools", fileName);
 		ptyCalls.length = 0;
@@ -474,12 +487,13 @@ test("silences progress records before anything else runs, for powershell.exe an
 			onData: () => {},
 			pty: true,
 		});
-		const [firstLine, secondLine] = Buffer.from(ptyCalls[0].command, "base64").toString("utf16le").split("\n");
-		scripts.push([fileName, firstLine.split("; ")[0], secondLine]);
+		const script = Buffer.from(ptyCalls[0].command, "base64").toString("utf16le");
+		expect(script.indexOf("Invoke-WebRequest")).toBeGreaterThan(script.indexOf("\n"));
+		scripts.push([fileName, script.split("; ")[0]]);
 	}
 	expect(scripts).toEqual([
-		["powershell.exe", "$ProgressPreference = 'SilentlyContinue'", "Invoke-WebRequest https://example.com"],
-		["pwsh.exe", "$ProgressPreference = 'SilentlyContinue'", "Invoke-WebRequest https://example.com"],
+		["powershell.exe", "$ProgressPreference = 'SilentlyContinue'"],
+		["pwsh.exe", "$ProgressPreference = 'SilentlyContinue'"],
 	]);
 });
 

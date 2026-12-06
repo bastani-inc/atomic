@@ -99,6 +99,7 @@ async function executeBashOperation(
 				signal: abortController.signal,
 				env: policed,
 				pty: options?.pty,
+				...(prefix ? { commandStart: prefix.length + 1 } : {}),
 				sessionTempDir: resolveSessionTempDirPath(this.sessionManager.getSessionId()),
 			},
 		);

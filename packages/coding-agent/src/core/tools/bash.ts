@@ -217,6 +217,8 @@ export interface BashOperations {
 			heartbeatMs?: number;
 			/** How a task shows the command when `command` carries lines Atomic added before it. */
 			description?: string;
+			/** Where the command's own text starts in `command`, after the lines Atomic added before it. */
+			commandStart?: number;
 		},
 	) => Promise<SupervisedCommandResult>;
 }
@@ -742,6 +744,9 @@ export function createBashToolDefinition(
 						pty: bashCommand.pty,
 						...(bashCommand.heartbeatMs === undefined ? {} : { heartbeatMs: bashCommand.heartbeatMs }),
 						...(commandPrefix ? { description: command } : {}),
+						...(commandPrefix && executionContext.command.startsWith(`${commandPrefix}\n`)
+							? { commandStart: commandPrefix.length + 1 }
+							: {}),
 					});
 					exitCode = result.exitCode;
 					observation = result.observation;
