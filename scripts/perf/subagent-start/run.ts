@@ -270,8 +270,6 @@ try {
 					? times[middle]!
 					: (times[middle - 1]! + times[middle]!) / 2;
 	}
-	log(`median ms from the parent's call to the child's first request: ${JSON.stringify(medians)}`);
-	if (failure !== undefined) log(`incomplete run: ${failure}`);
 	writeFileSync(
 		join(out, "summary.json"),
 		JSON.stringify(
@@ -300,6 +298,9 @@ try {
 	for (let waited = 0; waited < 60_000 && exited === undefined; waited += 500) await sleep(500);
 	if (exited === undefined) child.kill("SIGKILL");
 	await server.close();
+	// The run's result goes last, after the CLI's exit.
+	log(`median ms from the parent's call to the child's first request: ${JSON.stringify(medians)}`);
+	if (failure !== undefined) log(`incomplete run: ${failure}`);
 	// A run that stopped early, or a kind with no probe that reached its child, measured nothing to compare.
 	process.exit(failure !== undefined || Object.values(medians).includes(null) ? 1 : 0);
 }
