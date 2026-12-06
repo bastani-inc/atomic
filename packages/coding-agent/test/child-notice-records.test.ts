@@ -8,7 +8,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, test } from "vitest";
+import v8 from "node:v8";
+import vm from "node:vm";
+import { afterEach, test, vi } from "vitest";
 import { SessionManager } from "../src/core/session-manager.js";
 import type { SessionEntry } from "../src/core/session-manager-types.js";
 import { childSessionNoticeRecords } from "../src/core/tasks/child-notice-records.ts";
@@ -101,3 +103,30 @@ test("a notice record written while the session is opened goes through the manag
 	await resumed.appendCustomEntry("after-resume", {});
 	assert.equal(intents((await store.load(id)).entries), 1);
 });
+
+test("a session opened once and never again leaves no registration behind once its manager is collected", async () => {
+	const { inProcessSessionCount } = await import("../src/core/session-in-process-writers.ts");
+	const store = SessionManager.inMemory(tempRoot()).getSessionStore();
+	const before = inProcessSessionCount();
+	for (let index = 0; index < 50; index++) await SessionManager.create(store, process.cwd());
+	assert.ok(inProcessSessionCount() >= before + 50);
+
+	await vi.waitFor(
+		async () => {
+			collectGarbage();
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			assert.ok(inProcessSessionCount() <= before, `${inProcessSessionCount()} registrations remain`);
+		},
+		{ timeout: 10_000, interval: 50 },
+	);
+});
+
+/** A full collection, which also runs the finalizers of what it frees soon after. */
+function collectGarbage(): void {
+	v8.setFlagsFromString("--expose-gc");
+	try {
+		(vm.runInNewContext("gc") as () => void)();
+	} finally {
+		v8.setFlagsFromString("--no-expose-gc");
+	}
+}
