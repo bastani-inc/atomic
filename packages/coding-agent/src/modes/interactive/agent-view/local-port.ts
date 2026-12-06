@@ -126,7 +126,9 @@ export class LocalAgentViewPort implements AgentViewPort {
 	private currentKey: string;
 	private retained = 0;
 	private disposed = false;
-	private scheduled = false;
+	private updateScheduled = false;
+	private listChanged = false;
+	private readonly requestRenderOf: () => void;
 	private readonly unsubscribeSource: () => void;
 	private readonly unwatch: () => void;
 	private readonly isDismissed: ((taskId: TaskId) => boolean) | undefined;
@@ -140,7 +142,7 @@ export class LocalAgentViewPort implements AgentViewPort {
 		this.agentKey = first?.ref.taskId ?? options.taskId;
 		const requestRender = () => {
 			options.requestRender();
-			this.scheduleStatus();
+			this.scheduleUpdate(false);
 		};
 		this.page = new TaskAgentTranscriptPage(
 			source,
@@ -161,17 +163,17 @@ export class LocalAgentViewPort implements AgentViewPort {
 			onStatus: (listener) => this.subscribe(listener),
 		});
 		this.steering = this.steeringPort.steering;
+		this.requestRenderOf = options.requestRender;
 		// The task list changed: a resumed attempt, a settled run, a removal. The page follows it as the inspector did.
-		this.unsubscribeSource = source.subscribe(() => {
-			if (this.disposed) return;
-			this.page.refresh();
-			this.scheduleStatus();
-			options.requestRender();
-		});
+		// Every event of every subagent changes the list, so the page and the status follow it once per event-loop turn.
+		this.unsubscribeSource = source.subscribe(() => this.scheduleUpdate(true));
 		this.unwatch =
 			options.watch?.(() => {
 				if (this.disposed) return;
-				if (this.publishStatus()) options.requestRender();
+				// A dismissed subagent gives the screen back at once; the panel's other changes wait for this turn's.
+				if (!this.current.gone && (this.page.gone || this.isDismissed?.(this.current.taskId) === true)) {
+					if (this.publishStatus()) options.requestRender();
+				} else this.scheduleUpdate(false);
 			}) ?? (() => {});
 		this.tick = setInterval(() => {
 			if (this.disposed) return;
@@ -232,12 +234,23 @@ export class LocalAgentViewPort implements AgentViewPort {
 		return latestSubagentAttempt(source.tasks, taskId)?.kind === "agent";
 	}
 
-	private scheduleStatus(): void {
-		if (this.scheduled || this.disposed) return;
-		this.scheduled = true;
-		queueMicrotask(() => {
-			this.scheduled = false;
-			this.publishStatus();
+	/**
+	 * Follow a change of the task list (`listChanged`), the panel or the page once this event-loop turn's other changes
+	 * are in: with a hundred subagents streaming, one turn brings many, and reading the status per change kept the engine
+	 * from the keys of the screen showing this subagent.
+	 */
+	private scheduleUpdate(listChanged: boolean): void {
+		if (this.disposed) return;
+		this.listChanged ||= listChanged;
+		if (this.updateScheduled) return;
+		this.updateScheduled = true;
+		setImmediate(() => {
+			this.updateScheduled = false;
+			if (this.disposed) return;
+			const refresh = this.listChanged;
+			this.listChanged = false;
+			if (refresh) this.page.refresh();
+			if (this.publishStatus() || refresh) this.requestRenderOf();
 		});
 	}
 

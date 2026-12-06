@@ -166,6 +166,11 @@ export class EngineRenderService {
 	private readonly messageRecordsByType = new Map<string, Set<string>>();
 	private readonly toolRecordsByName = new Map<string, Set<string>>();
 	private readonly disposedIds = new Set<string>();
+	/**
+	 * Rows the host was told changed and has not asked to draw since. The host asks once it draws the row, and a row it
+	 * does not draw (off screen, or behind another view) is not checked again until then.
+	 */
+	private readonly changedAtHost = new Set<string>();
 	private session: AgentSession | undefined;
 	private watchedRunner: AgentSession["extensionRunner"] | undefined;
 	private stopRendererWatch: (() => void) | undefined;
@@ -279,6 +284,7 @@ export class EngineRenderService {
 		// The row may have been disposed before this render arrived, or while it waited for its turn: rendering it
 		// now would rebuild the record its disposal released.
 		if (this.disposedIds.has(command.componentId)) return;
+		this.changedAtHost.delete(command.componentId);
 		try {
 			const frame = runSynchronousCallback({ kind: "renderer", name }, () => {
 				const draw = () =>
@@ -334,12 +340,17 @@ export class EngineRenderService {
 	}
 
 	private createTerminal(componentId: string): RenderTerminal {
-		return new RenderTerminal(() => this.send({ type: "engine_custom_invalidate", componentId }));
+		return new RenderTerminal(() => {
+			this.changedAtHost.add(componentId);
+			this.send({ type: "engine_custom_invalidate", componentId });
+		});
 	}
 
-	/** A row's headless screen; its repaint checks wait on the background lane. */
+	/** A row's headless screen; its repaint checks wait on the background lane, and for the host to draw the row. */
 	private createScreen(terminal: RenderTerminal, componentId: string): TUI {
-		return new BackgroundRenderTui(terminal, this.backgroundRenders, `check:${componentId}`);
+		return new BackgroundRenderTui(terminal, this.backgroundRenders, `check:${componentId}`, undefined, () =>
+			this.changedAtHost.has(componentId),
+		);
 	}
 
 	private toolRendererScope(command: ToolRenderCommand): ToolRendererScope | undefined {
@@ -573,6 +584,7 @@ export class EngineRenderService {
 		const record = this.records.get(id);
 		if (!record) return;
 		this.records.delete(id);
+		this.changedAtHost.delete(id);
 		if (record.kind === "message") {
 			const msgIds = this.messageRecordsByType.get(record.customType);
 			if (msgIds) {

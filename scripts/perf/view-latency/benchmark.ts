@@ -7,18 +7,20 @@
  * and `--shells` background shells printing a line every 50 ms. Every agent is an endless loop against a loopback
  * `openai-completions` endpoint (`model-server.ts`) that streams a marker in every delta and records when it sent it.
  *
- * Each view is measured for `--keys` keystrokes, one every `--key-interval-ms`:
- * - keystroke-to-paint: from writing a key to the PTY until the screen shows the text typed so far (in `/tasks`,
- *   until the selection moved);
- * - stream-chunk-to-paint: from the endpoint writing a delta until its marker is on screen, for the stream the view
- *   shows.
+ * Each view records `--keys` input-to-paint samples, separated by `--key-interval-ms`. By default chat probes type
+ * into the composer. With `--scroll`, they page through the transcript; the main view keeps its collapsed agent panel
+ * and the focused panel is measured separately. Lists measure selection moves across the viewport. A separate count
+ * records completed terminal frames and emitted model deltas during input. Stream-to-paint measures the visible chat
+ * while it follows the latest text, before the scroll samples.
  * Both are timed by the chunk of terminal output that drew them. The event-loop delay of the host and the engine over
  * each window comes from `loop-monitor.mjs`, preloaded into every Atomic process; `--profile-dir` also writes a CPU
  * profile of each process per window (take latencies from a run without it).
  *
- *   bun run scripts/perf/view-latency/benchmark.ts --label before --out /tmp/viewlat-before.json
+ *   bun run scripts/perf/view-latency/benchmark.ts --scroll --subagents 100 --shells 0 \
+ *     --entries 800 --rows 28 --keys 40 --key-interval-ms 35 --delta-interval-ms 120 \
+ *     --deltas-per-turn 30 --warmup-ms 3500 --label before --out /tmp/viewlat-before.json
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -33,7 +35,7 @@ import { ViewLatencyModelServer } from "./model-server.js";
 import { startPty } from "./pty.js";
 import { BenchScreen } from "./screen.js";
 
-type ViewName = "main" | "subagent" | "panel" | "tasks";
+type ViewName = "main" | "subagent" | "panel" | "panel-list" | "tasks";
 
 interface Options {
 	readonly label: string;
@@ -52,6 +54,7 @@ interface Options {
 	readonly out: string | undefined;
 	readonly profileDir: string | undefined;
 	readonly keep: boolean;
+	readonly scroll: boolean;
 }
 
 interface Stats {
@@ -59,6 +62,7 @@ interface Stats {
 	readonly missed: number;
 	readonly p50: number;
 	readonly p90: number;
+	readonly p95: number;
 	readonly p99: number;
 	readonly max: number;
 }
@@ -76,6 +80,9 @@ interface ViewResult {
 	readonly keystroke: Stats;
 	readonly stream: Stats | undefined;
 	readonly loop: readonly LoopWindow[];
+	readonly paints: number;
+	readonly emittedDeltas: number;
+	readonly inputWindowMs: number;
 }
 
 const KEY_WORD_LENGTH = 16;
@@ -90,7 +97,9 @@ const KEY = {
 	left: `${ESC}[D`,
 	up: `${ESC}[A`,
 	down: `${ESC}[B`,
-	f2: `${ESC}OQ`,
+	pageUp: `${ESC}[5~`,
+	pageDown: `${ESC}[6~`,
+	bottom: `${ESC}[1;5F`,
 	clearLine: "\x15",
 } as const;
 
@@ -98,24 +107,91 @@ const scriptDir = dirname(fileURLToPath(import.meta.url));
 const now = (): number => performance.now();
 const sleep = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
 
-function parseOptions(argv: readonly string[]): Options {
-	const value = (name: string): string | undefined => {
-		const index = argv.indexOf(`--${name}`);
-		return index >= 0 ? argv[index + 1] : undefined;
-	};
-	const number = (name: string, fallback: number): number => {
-		const raw = value(name);
+const VIEW_NAMES: readonly ViewName[] = ["main", "subagent", "panel", "panel-list", "tasks"];
+const FLAGS = ["scroll", "keep"] as const;
+const VALUES = [
+	"label",
+	"repo",
+	"entries",
+	"subagents",
+	"shells",
+	"keys",
+	"key-interval-ms",
+	"delta-interval-ms",
+	"deltas-per-turn",
+	"cols",
+	"rows",
+	"warmup-ms",
+	"views",
+	"out",
+	"profile-dir",
+] as const;
+
+const USAGE = `Usage: bun run scripts/perf/view-latency/benchmark.ts [options]
+
+Starts a built Atomic CLI in a pseudo-terminal with a loopback model, launches background subagents and shells, and
+measures key-to-paint latency in each view. Prints VIEWLAT-RESULT {...} and exits 0 when every view finished.
+
+Options:
+  --repo DIR                Built Atomic checkout to run (default: this checkout); needs packages/coding-agent/dist/cli.js
+  --scroll                  Page through chats and move through lists instead of typing into the prompt
+  --views LIST              Comma-separated views from ${VIEW_NAMES.join(", ")}
+                            (default: main,panel-list,tasks,subagent with --scroll, else main,subagent,panel,tasks)
+  --subagents N             Background subagents to launch (default 2)
+  --shells N                Background shells to launch (default 2)
+  --entries N               Entries in the seeded session (default 10000)
+  --keys N                  Samples per view (default 160)
+  --key-interval-ms N       Pause between keys (default 60)
+  --delta-interval-ms N     Pause between a stream's model deltas (default 30)
+  --deltas-per-turn N       Model deltas before each streaming turn's tool call (default 60)
+  --cols N, --rows N        Terminal size (default 160 x 48)
+  --warmup-ms N             Wait after the load starts before the first view (default 8000)
+  --label TEXT              Name of the run in its results (default run)
+  --out FILE                Also write the results as JSON to FILE
+  --profile-dir DIR         Write a CPU profile of each process per view window to DIR
+  --keep                    Keep the run's temporary folder
+  -h, --help                Show this help
+`;
+
+class UsageError extends Error {}
+
+function parseOptions(argv: readonly string[]): Options | "help" {
+	if (argv.includes("-h") || argv.includes("--help")) return "help";
+	const values = new Map<string, string>();
+	const flags = new Set<string>();
+	for (let index = 0; index < argv.length; index++) {
+		const arg = argv[index] ?? "";
+		const name = arg.startsWith("--") ? arg.slice(2) : undefined;
+		if (name !== undefined && (FLAGS as readonly string[]).includes(name)) {
+			flags.add(name);
+			continue;
+		}
+		if (name === undefined || !(VALUES as readonly string[]).includes(name))
+			throw new UsageError(`Unknown argument: ${arg}`);
+		const given = argv[index + 1];
+		if (given === undefined || given.startsWith("--")) throw new UsageError(`${arg} needs a value`);
+		values.set(name, given);
+		index++;
+	}
+	const number = (name: (typeof VALUES)[number], fallback: number): number => {
+		const raw = values.get(name);
 		if (raw === undefined) return fallback;
 		const parsed = Number(raw);
-		if (!Number.isFinite(parsed) || parsed < 0) throw new Error(`--${name} needs a non-negative number`);
+		if (!Number.isFinite(parsed) || parsed < 0) throw new UsageError(`--${name} needs a non-negative number`);
 		return parsed;
 	};
-	const views = (value("views") ?? "main,subagent,panel,tasks").split(",") as ViewName[];
+	const scroll = flags.has("scroll");
+	const views = (values.get("views") ?? (scroll ? "main,panel-list,tasks,subagent" : "main,subagent,panel,tasks"))
+		.split(",")
+		.map((view) => {
+			if (!(VIEW_NAMES as readonly string[]).includes(view))
+				throw new UsageError(`Unknown view: ${view}. Choose from ${VIEW_NAMES.join(", ")}.`);
+			return view as ViewName;
+		});
 	return {
-		label: value("label") ?? "run",
-		repo: resolve(value("repo") ?? join(scriptDir, "..", "..", "..")),
+		label: values.get("label") ?? "run",
+		repo: resolve(values.get("repo") ?? join(scriptDir, "..", "..", "..")),
 		entries: number("entries", 10_000),
-
 		subagents: number("subagents", 2),
 		shells: number("shells", 2),
 		keys: number("keys", 160),
@@ -126,9 +202,10 @@ function parseOptions(argv: readonly string[]): Options {
 		rows: number("rows", 48),
 		warmupMs: number("warmup-ms", 8_000),
 		views,
-		out: value("out"),
-		profileDir: value("profile-dir"),
-		keep: argv.includes("--keep"),
+		out: values.get("out"),
+		profileDir: values.get("profile-dir"),
+		keep: flags.has("keep"),
+		scroll,
 	};
 }
 
@@ -143,6 +220,7 @@ function stats(samples: readonly number[], missed: number): Stats {
 		missed,
 		p50: at(0.5),
 		p90: at(0.9),
+		p95: at(0.95),
 		p99: at(0.99),
 		max: Math.round((sorted.at(-1) ?? Number.NaN) * 10) / 10,
 	};
@@ -162,15 +240,23 @@ const includes =
 const TASK_LIST_HINT = "space peek";
 const PANEL_HINT = "back to prompt";
 
-function panelSubagentSelected(lines: readonly string[]): boolean {
-	return lines.some((line) => line.startsWith("❯ ") && line.includes(SUBAGENT_NAME));
+function selectedAgent(lines: readonly string[]): string | undefined {
+	for (const line of lines) {
+		const match = /^\s*∀ .*\bVL-STREAM (u\d+)\b/.exec(line);
+		if (match) return match[1];
+	}
+	return undefined;
 }
 
-/** The title of the selected `/tasks` row, without its status and clock, which change on their own. */
-function selectedTaskTitle(lines: readonly string[]): string | undefined {
+function transcriptPosition(lines: readonly string[], stream: string): number | undefined {
+	const marker = new RegExp(`\\bZQ${stream}x([0-9a-z]{5})\\b`);
 	for (const line of lines) {
-		const match = /^ ❯ (.+?)\s{3,}(.+?)(?:\s{2,}|$)/.exec(line);
-		if (match) return `${match[1]} ${match[2]}`;
+		const seed = /\bTurn (\d+)\b/.exec(line);
+		if (seed?.[1] !== undefined) return Number(seed[1]);
+		const launch = /\bAgent\([^)]*\bVL-STREAM u(\d+)\)/.exec(line);
+		if (launch?.[1] !== undefined && stream === "m") return Number(launch[1]) + 36 ** 5;
+		const delta = marker.exec(line);
+		if (delta?.[1] !== undefined) return Number.parseInt(delta[1], 36) + 2 * 36 ** 5;
 	}
 	return undefined;
 }
@@ -259,25 +345,58 @@ class Bench {
 	}
 
 	async moveTaskSelection(keys: number): Promise<{ samples: number[]; missed: number }> {
+		let step = 0;
+		let down = true;
+		return this.repeatMoves(keys, () => {
+			if (step === Math.max(1, Math.min(this.options.subagents - 2, 24))) {
+				down = !down;
+				step = 0;
+			}
+			step++;
+			const before = selectedAgent(this.screen.lines());
+			return this.moveToPaint(down ? KEY.down : KEY.up, (lines) => {
+				const after = selectedAgent(lines);
+				return after !== undefined && after !== before;
+			});
+		});
+	}
+
+	async followStream(stream: string): Promise<void> {
+		this.writeKey(KEY.bottom);
+		const marker = new RegExp(`\\bZQ${stream}x[0-9a-z]{5}\\b`);
+		await this.screen.waitFor(
+			(lines) => !includes("jump to bottom")(lines) && lines.some((line) => marker.test(line)),
+			15_000,
+			`the live stream ${stream} at the bottom`,
+		);
+	}
+
+	async scrollTranscript(keys: number, stream: string): Promise<{ samples: number[]; missed: number }> {
+		const move = (up: boolean) => {
+			const before = transcriptPosition(this.screen.lines(), stream);
+			return this.moveToPaint(up ? KEY.pageUp : KEY.pageDown, (lines) => {
+				const after = transcriptPosition(lines, stream);
+				return after !== undefined && (before === undefined ? up : up ? after < before : after > before);
+			});
+		};
+		for (let page = 0; page < 2; page++) {
+			if ((await move(true)) === undefined) {
+				throw new Error(
+					`Could not scroll away from the live stream ${stream} on page ${page + 1}\n${this.screen.text()}`,
+				);
+			}
+		}
+		return this.repeatMoves(keys, (index) => move(index % 2 === 0));
+	}
+
+	private async repeatMoves(
+		keys: number,
+		move: (index: number) => Promise<number | undefined>,
+	): Promise<{ samples: number[]; missed: number }> {
 		const samples: number[] = [];
 		let missed = 0;
 		for (let index = 0; index < keys; index++) {
-			const before = selectedTaskTitle(this.screen.lines());
-			const sentAt = now();
-			this.writeKey(index % 2 === 0 ? KEY.down : KEY.up);
-			const moved = await new Promise<number | undefined>((done) => {
-				const timer = setTimeout(() => {
-					unsubscribe();
-					done(undefined);
-				}, PROBE_TIMEOUT_MS);
-				const unsubscribe = this.screen.subscribe((lines, atMs) => {
-					const title = selectedTaskTitle(lines);
-					if (title === undefined || title === before) return;
-					clearTimeout(timer);
-					unsubscribe();
-					done(atMs - sentAt);
-				});
-			});
+			const moved = await move(index);
 			if (moved === undefined) missed++;
 			else samples.push(moved);
 			await sleep(this.options.keyIntervalMs);
@@ -285,8 +404,29 @@ class Bench {
 		return { samples, missed };
 	}
 
+	private moveToPaint(key: string, changed: (lines: readonly string[]) => boolean): Promise<number | undefined> {
+		return new Promise((resolve) => {
+			const timer = setTimeout(() => {
+				unsubscribe();
+				resolve(undefined);
+			}, PROBE_TIMEOUT_MS);
+			const unsubscribe = this.screen.subscribe((lines, atMs) => {
+				if (atMs < sentAt || !changed(lines)) return;
+				clearTimeout(timer);
+				unsubscribe();
+				resolve(atMs - sentAt);
+			});
+			const sentAt = now();
+			this.writeKey(key);
+		});
+	}
+
+	workCounts(): { paints: number; emittedDeltas: number } {
+		return { paints: this.screen.paints, emittedDeltas: this.server.markers.size };
+	}
+
 	/** Records the paint of every marker of `stream` sent after the call, until the returned stop function runs. */
-	watchStream(stream: string | undefined): () => { samples: number[]; missed: number } {
+	watchStream(stream: string | undefined, graceMs = 2_000): () => { samples: number[]; missed: number } {
 		if (stream === undefined) return () => ({ samples: [], missed: 0 });
 		const since = now();
 		const painted = new Map<string, number>();
@@ -304,7 +444,7 @@ class Bench {
 		});
 		return () => {
 			unsubscribe();
-			const until = now() - 2_000;
+			const until = now() - graceMs;
 			let missed = 0;
 			for (const [marker, emitted] of this.server.markers) {
 				if (emitted.stream === stream && emitted.atMs >= since && emitted.atMs < until && !painted.has(marker)) {
@@ -345,15 +485,26 @@ class Bench {
 async function measureView(bench: Bench, view: ViewName, options: Options, screen: BenchScreen): Promise<ViewResult> {
 	await enterView(bench, view, screen);
 	await sleep(1_500);
-	const stream = view === "main" ? "m" : view === "tasks" ? undefined : bench.streamOnScreen();
-	if (view !== "tasks" && stream === undefined) throw new Error(`no stream is painted in the ${view} view`);
+	const list = view === "tasks" || view === "panel-list";
+	const stream = list ? undefined : view === "main" ? "m" : bench.streamOnScreen();
+	if (!list && stream === undefined) throw new Error(`no stream is painted in the ${view} view`);
 	const window = `${options.label}-${view}`;
 	bench.setWindow(window);
 	await sleep(300);
-	const stopStream = bench.watchStream(stream);
-	const keys =
-		view === "tasks" ? await bench.moveTaskSelection(options.keys) : await bench.typeIntoComposer(options.keys);
-	const streamed = stopStream();
+	if (options.scroll && stream !== undefined) await bench.followStream(stream);
+	const stopStream = bench.watchStream(stream, options.scroll ? 500 : undefined);
+	if (options.scroll && stream !== undefined) await sleep(2_500);
+	const streamedBeforeScroll = options.scroll ? stopStream() : undefined;
+	const before = bench.workCounts();
+	const startedAt = now();
+	const keys = list
+		? await bench.moveTaskSelection(options.keys)
+		: options.scroll && stream !== undefined
+			? await bench.scrollTranscript(options.keys, stream)
+			: await bench.typeIntoComposer(options.keys);
+	const inputWindowMs = Math.round(now() - startedAt);
+	const after = bench.workCounts();
+	const streamed = streamedBeforeScroll ?? stopStream();
 	bench.setWindow(`${window}-leave`);
 	await sleep(400);
 	await leaveView(bench, view, screen);
@@ -361,6 +512,9 @@ async function measureView(bench: Bench, view: ViewName, options: Options, scree
 		keystroke: stats(keys.samples, keys.missed),
 		stream: stream === undefined ? undefined : stats(streamed.samples, streamed.missed),
 		loop: bench.loopWindows(window),
+		paints: after.paints - before.paints,
+		emittedDeltas: after.emittedDeltas - before.emittedDeltas,
+		inputWindowMs,
 	};
 }
 
@@ -373,18 +527,21 @@ async function enterView(bench: Bench, view: ViewName, screen: BenchScreen): Pro
 			await screen.waitFor(includes(TASK_LIST_HINT), 15_000, "the task list");
 			await sleep(500);
 			bench.writeKey(KEY.enter);
-			await screen.waitFor(includes("← tasks"), 15_000, "the subagent chat");
+			await screen.waitFor(includes("← main chat"), 15_000, "the subagent chat");
 			return;
 		case "panel":
+		case "panel-list":
 			bench.writeKey(KEY.down);
 			await screen.waitFor(includes(PANEL_HINT), 15_000, "the agent panel");
-			for (let row = 0; row < 8 && !panelSubagentSelected(screen.lines()); row++) {
+			for (let row = 0; row < 8 && selectedAgent(screen.lines()) === undefined; row++) {
 				bench.writeKey(KEY.down);
 				await sleep(300);
 			}
-			if (!panelSubagentSelected(screen.lines())) throw new Error("no subagent row in the agent panel");
-			bench.writeKey(KEY.enter);
-			await screen.waitFor(includes("← main chat"), 15_000, "the subagent chat opened from the agent panel");
+			if (selectedAgent(screen.lines()) === undefined) throw new Error("no subagent row in the agent panel");
+			if (view === "panel") {
+				bench.writeKey(KEY.enter);
+				await screen.waitFor(includes("← main chat"), 15_000, "the subagent chat opened from the agent panel");
+			}
 			return;
 		case "tasks":
 			await bench.submit("/tasks");
@@ -399,15 +556,20 @@ async function leaveView(bench: Bench, view: ViewName, screen: BenchScreen): Pro
 			return;
 		case "subagent":
 			bench.writeKey(KEY.left);
-			await screen.waitFor(includes(TASK_LIST_HINT), 15_000, "the task list after the subagent chat");
-			await sleep(300);
+			await screen.waitFor((lines) => !includes("← main chat")(lines), 15_000, "leaving the subagent chat");
+			if (!includes(TASK_LIST_HINT)(screen.lines())) return;
 			bench.writeKey(KEY.escape);
 			await screen.waitFor((lines) => !includes(TASK_LIST_HINT)(lines), 15_000, "the main chat");
 			return;
 		case "panel":
 			bench.writeKey(KEY.left);
-			await screen.waitFor(includes(PANEL_HINT), 15_000, "the agent panel after the subagent chat");
-			await sleep(300);
+			await screen.waitFor((lines) => !includes("← main chat")(lines), 15_000, "leaving the subagent chat");
+			if (includes(PANEL_HINT)(screen.lines())) {
+				bench.writeKey(KEY.escape);
+				await screen.waitFor((lines) => !includes(PANEL_HINT)(lines), 15_000, "the main chat");
+			}
+			return;
+		case "panel-list":
 			bench.writeKey(KEY.escape);
 			await screen.waitFor((lines) => !includes(PANEL_HINT)(lines), 15_000, "the main chat");
 			return;
@@ -418,8 +580,34 @@ async function leaveView(bench: Bench, view: ViewName, screen: BenchScreen): Pro
 	}
 }
 
+/** The options, or none after printing help or a usage error. */
+function optionsOrUsage(argv: readonly string[]): Options | undefined {
+	let parsed: Options | "help";
+	try {
+		parsed = parseOptions(argv);
+	} catch (error) {
+		if (!(error instanceof UsageError)) throw error;
+		process.stderr.write(`${error.message}\n\n${USAGE}`);
+		process.exitCode = 2;
+		return undefined;
+	}
+	if (parsed === "help") {
+		process.stdout.write(USAGE);
+		return undefined;
+	}
+	if (!existsSync(join(parsed.repo, "packages", "coding-agent", "dist", "cli.js"))) {
+		process.stderr.write(
+			`No built CLI in ${parsed.repo}: run \`npm ci --ignore-scripts && npm run build\` there, or pass --repo DIR.\n\n${USAGE}`,
+		);
+		process.exitCode = 2;
+		return undefined;
+	}
+	return parsed;
+}
+
 async function main(): Promise<void> {
-	const options = parseOptions(process.argv.slice(2));
+	const options = optionsOrUsage(process.argv.slice(2));
+	if (options === undefined) return;
 	const root = mkdtempSync(join(tmpdir(), "atomic-viewlat-"));
 	const dirs = createDirectories(root);
 	const distIndex = join(options.repo, "packages", "coding-agent", "dist", "index.js");
@@ -494,7 +682,12 @@ async function main(): Promise<void> {
 		subagents: options.subagents,
 		shells: options.shells,
 		keys: options.keys,
+		interaction: options.scroll ? "scroll" : "typing",
 		keyIntervalMs: options.keyIntervalMs,
+		deltaIntervalMs: options.deltaIntervalMs,
+		deltasPerTurn: options.deltasPerTurn,
+		cols: options.cols,
+		rows: options.rows,
 		results,
 	};
 	const text = `${JSON.stringify(summary, null, 2)}\n`;

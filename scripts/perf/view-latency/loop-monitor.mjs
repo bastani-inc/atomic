@@ -17,11 +17,12 @@ const profileDir = process.env.VIEWLAT_PROFILE_DIR;
 
 if (isMainThread && windowFile && loopFile) {
 	const entry = process.argv[1] ?? "";
-	const role = process.argv.includes("rpc")
-		? "engine"
-		: /cli\.(?:js|ts)$/.test(entry)
-			? "host"
-			: `other:${entry.split(/[\\/]/).slice(-2).join("/")}`;
+	const role =
+		process.argv.includes("rpc") || process.argv.includes("--internal-engine-prewarm")
+			? "engine"
+			: /cli\.(?:js|ts)$/.test(entry)
+				? "host"
+				: `other:${entry.split(/[\\/]/).slice(-2).join("/")}`;
 	const histogram = monitorEventLoopDelay({ resolution: 2 });
 	histogram.enable();
 	let label = "";

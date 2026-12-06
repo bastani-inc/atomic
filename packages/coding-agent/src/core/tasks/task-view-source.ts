@@ -720,7 +720,7 @@ export function ownerTaskViewSource(store: OwnerTaskStore): TaskViewSource {
 			);
 		},
 		taskReadOnlyReason(id) {
-			const record = store.tasks.find((candidate) => candidate.ref.taskId === id);
+			const record = store.sessionTask(id);
 			if (record === undefined) return "This task is no longer kept; its chat is read-only.";
 			if (record.kind !== "agent" || record.execution.kind !== "settled") return undefined;
 			const resumer = taskResumer(store.supervisor);
@@ -733,7 +733,7 @@ export function ownerTaskViewSource(store: OwnerTaskStore): TaskViewSource {
 			// subagent can end before it takes the message; it then resumes with it, once it has finished. (A resume that
 			// a wake won runs as a new task, which the chat sends the message to again.)
 			for (let attempt = 0; ; attempt++) {
-				const record = store.tasks.find((candidate) => candidate.ref.taskId === id);
+				const record = store.sessionTask(id);
 				const resumer = taskResumer(store.supervisor);
 				if (record?.kind === "agent" && record.execution.kind === "settled" && resumer !== undefined) {
 					const reason = resumer.readOnlyReason(id);
@@ -835,7 +835,7 @@ const ENDED_TASK_SETTLE_WAIT_MS = 10_000;
 /** Whether the agent task finishes within {@link ENDED_TASK_SETTLE_WAIT_MS}, once its execution has ended. */
 function agentTaskSettles(store: OwnerTaskStore, id: TaskId): Promise<boolean> {
 	const settled = () => {
-		const record = store.tasks.find((candidate) => candidate.ref.taskId === id);
+		const record = store.sessionTask(id);
 		return record?.kind === "agent" && record.execution.kind === "settled";
 	};
 	store.drain();
