@@ -3,6 +3,7 @@ name: scratch p5 macos (temporary)
 on:
   push:
     branches: [test/rt-1206-prb]
+    paths-ignore: [scratch-p5/src-ref, .github/workflows/scratch-p5-src.yml]
   workflow_dispatch:
 
 permissions:
