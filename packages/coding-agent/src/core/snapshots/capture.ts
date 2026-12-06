@@ -713,7 +713,9 @@ export function validateImageManifestV3(
 	) {
 		failCorrupt("base size fields must be bounded non-negative integers");
 	}
-	if (manifest.imageBytes !== manifest.base.imageBytes) {
+	// A raw image keeps its base's size. A sparse bundle (macOS) or dynamic disk file (Windows) grows as the worktree
+	// fills, so only the 1 TiB bound applies to it.
+	if (manifest.imageFormat === "xfs-raw" && manifest.imageBytes !== manifest.base.imageBytes) {
 		failCorrupt(
 			`the image size (${manifest.imageBytes} bytes) differs from its base's (${manifest.base.imageBytes} bytes)`,
 		);
@@ -2032,7 +2034,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		const rawBdiffSha256 = created.bdiffSha256 ?? (await sha256FileStreaming(rawBdiffPath, options.signal)).sha256;
 		const rawBdiffBytes = created.bdiffFileBytes;
 
-		if (created.targetSize !== baseRef.imageBytes) {
+		// Only a raw image must keep its base's size; a sparse bundle or dynamic disk file grows as the worktree fills.
+		if (format === "xfs-raw" && created.targetSize !== baseRef.imageBytes) {
 			throw new SnapshotError({
 				code: "wrong-base",
 				message:

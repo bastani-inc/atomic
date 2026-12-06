@@ -21,6 +21,7 @@ import { pathToFileURL } from "node:url";
 import { zstdCompressSync } from "node:zlib";
 import { afterAll, beforeAll, describe, test } from "vitest";
 import { dataObjectKey } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
+import { platformImageFormat } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	ensureSnapshotBase,
 	forkSnapshot,
@@ -474,16 +475,20 @@ describe("claimed sizes on a fresh machine", () => {
 		assert.equal(existsSync(join(c.b, "mnt")), false, "the worktree was mounted");
 	});
 
-	test("a manifest whose image size differs from its base's is refused as corrupt before an image is created", async () => {
-		const c = new HostileCase({ warmCache: true });
-		c.gen2.imageBytes = 64 * 1024 * MIB;
-		c.commit();
-		const { value, error } = await outcomeOf(runOperation(c, "restore"));
-		assert.ok(error instanceof SnapshotError, `restore returned ${value?.status}`);
-		assertCorruptNamingRecord(error, "image size differs from the base");
-		assert.equal(existsSync(join(c.b, "mnt")), false, "the worktree was mounted");
-		assert.deepEqual(imageFiles(join(c.b, "images")), [], "an image was created");
-	});
+	// Only a raw image keeps its base's size; a macOS sparse bundle or a Windows dynamic disk file grows as it fills.
+	test.skipIf(platformImageFormat() !== "xfs-raw")(
+		"a raw image manifest whose size differs from its base's is refused as corrupt before an image is created",
+		async () => {
+			const c = new HostileCase({ warmCache: true });
+			c.gen2.imageBytes = 64 * 1024 * MIB;
+			c.commit();
+			const { value, error } = await outcomeOf(runOperation(c, "restore"));
+			assert.ok(error instanceof SnapshotError, `restore returned ${value?.status}`);
+			assertCorruptNamingRecord(error, "image size differs from the base");
+			assert.equal(existsSync(join(c.b, "mnt")), false, "the worktree was mounted");
+			assert.deepEqual(imageFiles(join(c.b, "images")), [], "an image was created");
+		},
+	);
 
 	test("a manifest claiming more than 1 TiB is refused as corrupt even when its base agrees", async () => {
 		const c = new HostileCase({ warmCache: true });
