@@ -1,3 +1,4 @@
+import { type LongTimeout, setLongTimeout } from "@bastani/atomic-timers";
 import { graphemeAt } from "../../utils/terminal-text.ts";
 import { splitFallbackModel } from "../fallback-models.ts";
 import { formatModelLabel, formatModelReferenceLabel } from "../model-label.ts";
@@ -659,7 +660,7 @@ export class TaskCompletionOutbox {
 	private readonly flushAgain = new Set<boolean>();
 	/** The kinds of flush a failed write asks to run again, the timer that runs them, and the failures in a row. */
 	private readonly retrying = new Set<boolean>();
-	private retryTimer: ReturnType<typeof setTimeout> | undefined;
+	private retryTimer: LongTimeout | undefined;
 	private failuresInARow = 0;
 	/** Closed with its session's tasks: no retry runs, or is scheduled, any more. */
 	private closed = false;
@@ -755,7 +756,7 @@ export class TaskCompletionOutbox {
 	 */
 	close(): void {
 		this.closed = true;
-		clearTimeout(this.retryTimer);
+		this.retryTimer?.clear();
 		this.retryTimer = undefined;
 		this.retrying.clear();
 	}
@@ -771,18 +772,21 @@ export class TaskCompletionOutbox {
 		if (this.retryTimer !== undefined) return;
 		const wait = Math.min(RETRY_FIRST_MS * 2 ** this.failuresInARow, RETRY_MAX_MS);
 		this.failuresInARow++;
-		this.retryTimer = setTimeout(() => {
-			this.retryTimer = undefined;
-			const kinds = [...this.retrying];
-			this.retrying.clear();
-			try {
-				if (!this.isOpen()) return;
-			} catch {
-				return;
-			}
-			for (const kind of kinds) void (kind ? this.flushRestored() : this.flush());
-		}, wait);
-		this.retryTimer.unref?.();
+		this.retryTimer = setLongTimeout(
+			() => {
+				this.retryTimer = undefined;
+				const kinds = [...this.retrying];
+				this.retrying.clear();
+				try {
+					if (!this.isOpen()) return;
+				} catch {
+					return;
+				}
+				for (const kind of kinds) void (kind ? this.flushRestored() : this.flush());
+			},
+			wait,
+			{ ref: false },
+		);
 	}
 
 	/**
