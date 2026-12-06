@@ -24,10 +24,12 @@ import {
 import { awaitFirstContent, PROMPT_SLOT_HOLD_MS } from "../interactive/components/prompt-slot.ts";
 import { isSingleLeftClick } from "../interactive/components/single-click.ts";
 import { AGENT_PANEL_WIDGET_KEY } from "../rpc/agent-panel-bridge.ts";
+import { applyFrameChange } from "./frame-change.ts";
 import type { IsolatedInteractiveRuntime } from "./isolated-runtime.js";
 import type {
 	EngineBlockedStatus,
 	EngineHostRenderSettings,
+	FrameSplice,
 	InteractiveEngineMessage,
 	JsonValue,
 	SerializableOverlayOptions,
@@ -100,6 +102,8 @@ class RemoteComponent implements Component {
 	private appliedRequestId = 0;
 	/** The engine's number for the frame in `lines`, and for the frame the last `render` returned. */
 	private frame: number | undefined;
+	/** The engine's stream the frame in `lines` belongs to, which a frame sent as a change must name too. */
+	private stream: string | undefined;
 	private paintedFrame: number | undefined;
 	/** What the engine component drew on each row of `lines`, and of the frame the last `render` returned. */
 	private rowKeys: readonly string[] | undefined;
@@ -170,6 +174,7 @@ class RemoteComponent implements Component {
 	private clearBufferedFrame(): void {
 		this.lines = [];
 		this.frame = undefined;
+		this.stream = undefined;
 		this.rowKeys = undefined;
 		this.layout = undefined;
 		this.scrollRequest = undefined;
@@ -415,6 +420,7 @@ class RemoteComponent implements Component {
 			rows,
 			hostMode,
 			...(renderSettings === undefined ? {} : { renderSettings }),
+			frameDiffs: true,
 		});
 	}
 
@@ -543,14 +549,38 @@ class RemoteComponent implements Component {
 
 	applyFrame(
 		requestId: number,
-		lines: string[],
+		frameLines: string[],
 		scrollRequest?: WidgetScrollRequest,
 		frame?: number,
-		rowKeys?: readonly string[],
+		frameRowKeys?: readonly string[],
 		layout?: TranscriptFrameLayout,
 		previewSeq?: number,
+		stream?: string,
+		change?: { readonly base: number; readonly splice: FrameSplice },
 	): void {
 		if (this.disposed || requestId < this.appliedRequestId) return;
+		let lines = frameLines;
+		let rowKeys = frameRowKeys;
+		if (change !== undefined) {
+			// A change applies only to the frame it was made to; anything else asks for the whole frame again.
+			const changed =
+				stream !== undefined && stream === this.stream && change.base === this.frame
+					? applyFrameChange(
+							{ lines: this.lines, rowKeys: this.rowKeys },
+							{
+								splice: change.splice,
+								lines: frameLines,
+								rowKeys: frameRowKeys ? [...frameRowKeys] : undefined,
+							},
+						)
+					: undefined;
+			if (changed === undefined) {
+				this.requestRemoteRender();
+				return;
+			}
+			lines = changed.lines;
+			rowKeys = changed.rowKeys;
+		}
 		const decision = classifyWidgetFrame(this.previewGate, previewSeq);
 		if (decision === "drop") {
 			if (requestId === this.requestId) {
@@ -564,6 +594,7 @@ class RemoteComponent implements Component {
 		if (decision === "accept-staged") {
 			this.lines = lines;
 			this.frame = frame;
+			this.stream = stream;
 			this.rowKeys = rowKeys;
 			this.layout = layout;
 			this.scrollRequest = scrollRequest;
@@ -574,6 +605,7 @@ class RemoteComponent implements Component {
 		if (this.hiddenUpTo !== undefined && requestId > this.hiddenUpTo) this.showFramesAgain();
 		this.lines = lines;
 		this.frame = frame;
+		this.stream = stream;
 		this.rowKeys = rowKeys;
 		this.layout = layout;
 		this.scrollRequest = scrollRequest;
@@ -1103,6 +1135,10 @@ export class RemoteComponentController {
 					message.rowKeys,
 					message.layout,
 					message.previewSeq,
+					message.stream,
+					message.base !== undefined && message.splice !== undefined
+						? { base: message.base, splice: message.splice }
+						: undefined,
 				);
 				if (record?.widgetKey !== undefined) this.checkWidgetFrames();
 				// The view the retired panel gave way to draws now: the panel leaves with the same paint.
