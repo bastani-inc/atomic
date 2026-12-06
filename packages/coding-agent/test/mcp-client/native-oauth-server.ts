@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { LATEST_PROTOCOL_VERSION } from "../../src/extensions/mcp/client/index.js";
 
 /** How a revocation endpoint answers. */
-export type RevocationMode = "ok" | "503" | "refresh-only" | { redirect: string };
+export type RevocationMode = "ok" | "503" | "refresh-only" | "stall" | { redirect: string };
 
 /** A 503 answer, a dropped connection, or no answer at all. */
 export type RefreshFailure = "503" | "network error" | "stall";
@@ -167,6 +167,8 @@ export async function startOAuthMcpServer(
 					response.writeHead(307, { location: revocation.redirect }).end();
 					return;
 				}
+				// Accepts the request and never answers, like an unresponsive server.
+				if (revocation === "stall") return;
 				if (revocation === "503") {
 					response.writeHead(503, { "content-type": "text/plain" }).end("Service Unavailable");
 					return;
