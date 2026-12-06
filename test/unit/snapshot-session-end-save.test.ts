@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -63,8 +63,11 @@ const saved = (generation: number) => ({
 	ms: 1,
 });
 
-async function session(options: { readonly on?: boolean } = {}) {
-	const cwd = makeTempDir("atomic-session-end-cwd-");
+async function session(options: { readonly on?: boolean; readonly folder?: string } = {}) {
+	const cwd = options.folder
+		? join(makeTempDir("atomic-session-end-cwd-"), options.folder)
+		: makeTempDir("atomic-session-end-cwd-");
+	mkdirSync(cwd, { recursive: true });
 	const agentDir = makeTempDir("atomic-session-end-agent-");
 	const faux = registerFauxProvider();
 	cleanups.push(() => faux.unregister());
@@ -140,6 +143,25 @@ describe("the save a session makes when its person ends it", () => {
 		assert.equal(events.length, 1);
 		assert.ok(events[0]?.type === "snapshot_save_failed");
 		assert.equal(events[0].notice, expected);
+	});
+
+	test("the command in the notice works for a worktree whose path has spaces", async () => {
+		const { cwd, session: s } = await session({ folder: "my work" });
+		store.outcomes = [
+			{
+				saved: false,
+				omitted: [],
+				error: new SnapshotError({ code: "busy", message: "Busy.", retryable: true }),
+				ms: 1,
+			},
+		];
+
+		const outcome = await saveSnapshotAtSessionEnd(s);
+
+		assert.ok(
+			outcome?.notice?.endsWith(`\`cd ${dirname(cwd)} && atomic snapshots save --worktree "${cwd}"\`.`),
+			outcome?.notice,
+		);
 	});
 
 	test("any other failure is reported once as it is", async () => {

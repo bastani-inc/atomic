@@ -26,6 +26,7 @@ import {
 	isLegacySnapshotEntry,
 	LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
 	lowDiskSpaceNotice,
+	quoteShellWord,
 	readChainMarker,
 	resolveEffectiveSnapshotConfig,
 	resolveWorktreeStateDir,
@@ -393,7 +394,7 @@ export async function closeSessionWithSnapshots(
 function sessionEndSaveFailedNotice(cwd: string, error: SnapshotError): string {
 	const notice = `The worktree snapshot was not saved when the session ended: ${error.message}`;
 	if (error.code !== "busy") return notice;
-	return `${notice} To save it, leave the worktree in your shell, then run \`cd ${dirname(cwd)} && atomic snapshots save --worktree ${cwd}\`.`;
+	return `${notice} To save it, leave the worktree in your shell, then run \`cd ${quoteShellWord(dirname(cwd))} && atomic snapshots save --worktree ${quoteShellWord(cwd)}\`.`;
 }
 
 /**

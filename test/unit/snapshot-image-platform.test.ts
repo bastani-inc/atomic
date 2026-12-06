@@ -1045,6 +1045,27 @@ describe("quiescing an image for a save", () => {
 		);
 	});
 
+	test("a failure right after the detach, before the diff, mounts the worktree again", async () => {
+		for (const keepMountedAfterSave of [true, false]) {
+			const { context, calls } = setup();
+			rmSync(context.imagePath);
+			await assert.rejects(
+				withQuiescedImage(
+					recorder(calls, { isMounted: true }),
+					context,
+					{ releaseMount: !keepMountedAfterSave, keepMountedAfterSave, allowDetach: true },
+					async () => "never",
+				),
+				(error) => isSnapshotError(error) && error.message.startsWith(`Could not flush "${context.imagePath}"`),
+			);
+			assert.deepEqual(
+				calls.map((c) => c[0]),
+				["unmount", "mount"],
+				keepMountedAfterSave ? "a save that keeps it mounted" : "a release save",
+			);
+		}
+	});
+
 	test("flushes the image before diffing it by path", async () => {
 		const { context } = setup();
 		rmSync(context.imagePath);

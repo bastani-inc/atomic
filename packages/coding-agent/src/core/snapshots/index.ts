@@ -74,6 +74,7 @@ export {
 	type QuickImageCopyProbe,
 	type QuiescedImageOutcome,
 	type QuiescedImageTarget,
+	quoteShellWord,
 	readBackingFileStamp,
 	readFdStatStamp,
 	remountAfterFailedRelease,

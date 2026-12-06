@@ -695,17 +695,27 @@ async function runLinuxPrivileged(
 	const fullArgs = prefix.length > 0 ? [...prefix.slice(1), command, ...args] : [...args];
 	const res = await runCommandAsync(cmd, fullArgs, { signal, ...(cwd ? { cwd } : {}) });
 	if (res.exitCode !== 0) {
-		const msg = res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`;
-		if (/operation not permitted|permission denied|must be superuser|a password is required/iu.test(msg)) {
-			throw linuxPrivilegesError(action, msg);
-		}
-		throw new SnapshotError({
-			code: "io",
-			message: `Failed to ${action}: ${msg}`,
-			retryable: false,
-		});
+		throw linuxCommandFailure(action, res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`);
 	}
 	return res;
+}
+
+/** The error for a privileged Linux command that failed with `detail`. */
+function linuxCommandFailure(action: string, detail: string, cause?: unknown): SnapshotError {
+	if (/operation not permitted|permission denied|must be superuser|a password is required/iu.test(detail)) {
+		return linuxPrivilegesError(action, detail);
+	}
+	return new SnapshotError({
+		code: "io",
+		message: `Failed to ${action}: ${detail}`,
+		retryable: false,
+		...(cause !== undefined ? { cause } : {}),
+	});
+}
+
+/** `value` as one word for a POSIX shell: bare when that is safe, double-quoted otherwise. */
+export function quoteShellWord(value: string): string {
+	return /^[\w./:@=+-]+$/u.test(value) ? value : `"${value.replace(/(["\\$`])/gu, "\\$1")}"`;
 }
 
 async function listLinuxMountHolders(mountPoint: string): Promise<string | undefined> {
@@ -887,84 +897,118 @@ export async function remountLinuxReadWrite(mountPoint: string): Promise<void> {
 const LINUX_THAW_TIMEOUT_MS = 30_000;
 
 /**
- * A process that unfreezes a worktree if the process that froze it stops first. It waits for its input to close and
- * then runs its command (`fsfreeze --unfreeze`), unless it read `thawed` before. However a process ends (SIGKILL, the
- * out-of-memory killer, a crash), the system closes that input, so a worktree it froze resumes at once. The guard runs
- * in its own session from `/`, so a signal to the freezing process's group or a closed terminal doesn't stop it, and
+ * The process that freezes a worktree and unfreezes it again if the process that asked for the freeze stops first. It
+ * runs `<command> --freeze <mount point>`, reports `frozen`, then waits for its input to close, and runs
+ * `<command> --unfreeze <mount point>` unless it read `thawed` before. The freeze and the decision to undo it happen in
+ * this one process, in that order: however the asking process ends (SIGKILL, the out-of-memory killer, a crash), even
+ * while the freeze is still running, the system closes that input and the worktree resumes once the freeze is done. It
+ * runs in its own session from `/`, so a signal to the asking process's group or a closed terminal doesn't stop it, and
  * it never keeps the worktree busy.
  */
-export interface UnfreezeGuard {
+export interface FreezeGuard {
 	readonly pid: number;
-	/** The worktree was unfrozen: the guard exits without running its command. */
+	/** The worktree was unfrozen: the guard exits without unfreezing it. */
 	disarm(): void;
-	/** The guard runs its command now, for a worktree that may still be frozen. */
+	/** The guard unfreezes the worktree now, for a worktree that may still be frozen. */
 	fire(): void;
 }
 
-const UNFREEZE_GUARD_SCRIPT = 'IFS= read -r line; [ "$line" = thawed ] || exec "$@"';
+const FREEZE_GUARD_SCRIPT = [
+	"trap '' PIPE",
+	"mount_point=$1; shift",
+	'"$@" --freeze "$mount_point" || exit $?',
+	"echo frozen",
+	"IFS= read -r line",
+	'[ "$line" = thawed ] || exec "$@" --unfreeze "$mount_point"',
+].join("\n");
 
-/** Starts an {@link UnfreezeGuard} that runs `command` unless it is disarmed. */
-export async function startUnfreezeGuard(command: readonly string[]): Promise<UnfreezeGuard> {
-	const child = spawn("/bin/sh", ["-c", UNFREEZE_GUARD_SCRIPT, "atomic-unfreeze-guard", ...command], {
+/**
+ * Freezes `mountPoint` through a {@link FreezeGuard} that runs `command` (for example `sudo -n fsfreeze`). Resolves
+ * once the worktree is frozen. When the freeze fails, rejects with the command's error text; an aborted `signal`
+ * stops waiting, and the guard unfreezes the worktree once its freeze is done.
+ */
+export async function freezeUnderGuard(
+	mountPoint: string,
+	command: readonly string[],
+	signal?: AbortSignal,
+): Promise<FreezeGuard> {
+	signal?.throwIfAborted();
+	const child = spawn("/bin/sh", ["-c", FREEZE_GUARD_SCRIPT, "atomic-freeze-guard", mountPoint, ...command], {
 		cwd: "/",
 		detached: true,
-		stdio: ["pipe", "ignore", "ignore"],
+		stdio: ["pipe", "pipe", "pipe"],
 	});
-	try {
-		await new Promise<void>((started, failed) => {
-			child.once("spawn", started);
-			child.once("error", failed);
-		});
-	} catch (error) {
-		throw new SnapshotError({
-			code: "io",
-			message: `Didn't pause the worktree: the process that resumes it if this save stops can't start (${error instanceof Error ? error.message : String(error)}).`,
-			retryable: false,
-			cause: error,
-		});
-	}
 	const input = child.stdin!;
 	input.on("error", () => {});
-	// The guard must never keep this process running; when this process ends, its input closes and the guard acts.
-	child.unref();
-	(input as unknown as { unref?: () => void }).unref?.();
 	const finish = (line: string) => {
 		if (!input.writableEnded) input.end(line);
 	};
-	return { pid: child.pid!, disarm: () => finish("thawed\n"), fire: () => finish("") };
+	const guard: FreezeGuard = { pid: child.pid ?? -1, disarm: () => finish("thawed\n"), fire: () => finish("") };
+	let errorText = "";
+	child.stderr!.on("data", (chunk: Buffer) => {
+		errorText += chunk.toString("utf8");
+	});
+	const errorTextRead = new Promise<void>((done) => child.stderr!.once("close", done));
+	let onAbort: (() => void) | undefined;
+	try {
+		await new Promise<void>((frozen, failed) => {
+			let output = "";
+			onAbort = () => failed(signal?.reason ?? new Error("Aborted"));
+			signal?.addEventListener("abort", onAbort, { once: true });
+			child.stdout!.on("data", (chunk: Buffer) => {
+				output += chunk.toString("utf8");
+				if (output.includes("frozen\n")) frozen();
+			});
+			child.once("error", failed);
+			child.once("exit", (code) => {
+				void errorTextRead.then(() => failed(new Error(errorText.trim() || `exit ${code ?? 1}`)));
+			});
+		});
+	} catch (error) {
+		// Closing the guard's input makes it unfreeze the worktree if its freeze went through after all.
+		guard.fire();
+		throw error;
+	} finally {
+		if (onAbort) signal?.removeEventListener("abort", onAbort);
+		child.stdout!.destroy();
+		child.stderr!.destroy();
+	}
+	// The guard must never keep this process running; when this process ends, its input closes and the guard acts.
+	child.unref();
+	(input as unknown as { unref?: () => void }).unref?.();
+	return guard;
 }
 
 /** The guards of worktrees this process froze and has not unfrozen yet, by mount point. */
-const linuxUnfreezeGuards = new Map<string, UnfreezeGuard>();
+const linuxFreezeGuards = new Map<string, FreezeGuard>();
 
 /**
- * Freezes `mountPoint` after starting the guard that unfreezes it if this process stops before
- * {@link thawLinuxMount}. Refuses with `busy` when the worktree is already frozen.
+ * Freezes `mountPoint` through a guard that unfreezes it if this process stops before {@link thawLinuxMount}, even
+ * while the freeze is still running. Refuses with `busy` when the worktree is already frozen.
  */
 async function freezeLinuxMount(mountPoint: string, signal?: AbortSignal): Promise<void> {
 	const prefix = await linuxNeedsPrivilegePrefix();
-	if (prefix === null) throw linuxPrivilegesError(`freeze "${mountPoint}"`);
-	const guard = await startUnfreezeGuard([...prefix, "fsfreeze", "--unfreeze", mountPoint]);
+	const action = `freeze "${mountPoint}"`;
+	if (prefix === null) throw linuxPrivilegesError(action);
+	let guard: FreezeGuard;
 	try {
-		await runLinuxPrivileged("fsfreeze", ["--freeze", mountPoint], `freeze "${mountPoint}"`, signal);
+		guard = await freezeUnderGuard(mountPoint, [...prefix, "fsfreeze"], signal);
 	} catch (error) {
-		// Stopped partway, the freeze may have happened, so the guard unfreezes; refused, nothing was frozen here.
-		if (signal?.aborted) guard.fire();
-		else guard.disarm();
+		if (signal?.aborted) throw error;
 		const detail = error instanceof Error ? error.message : String(error);
-		if (error instanceof SnapshotError && /resource busy|ebusy/iu.test(detail)) {
+		if (/resource busy|ebusy/iu.test(detail)) {
 			throw new SnapshotError({
 				code: "busy",
 				message:
 					`The worktree at "${mountPoint}" is already paused, so this save can't pause it: another save may be running, or one stopped while it was paused. ` +
-					`If no save is running, run \`sudo fsfreeze --unfreeze ${mountPoint}\` to resume writes, then save again.`,
+					`If no save is running, run \`sudo fsfreeze --unfreeze ${quoteShellWord(mountPoint)}\` to resume writes, then save again.`,
 				retryable: true,
 				cause: error,
 			});
 		}
-		throw error;
+		throw linuxCommandFailure(action, detail, error);
 	}
-	linuxUnfreezeGuards.set(resolve(mountPoint), guard);
+	linuxFreezeGuards.set(resolve(mountPoint), guard);
 }
 
 /**
@@ -973,8 +1017,8 @@ async function freezeLinuxMount(mountPoint: string, signal?: AbortSignal): Promi
  * and the freeze's guard tries once more.
  */
 async function thawLinuxMount(mountPoint: string): Promise<void> {
-	const guard = linuxUnfreezeGuards.get(resolve(mountPoint));
-	linuxUnfreezeGuards.delete(resolve(mountPoint));
+	const guard = linuxFreezeGuards.get(resolve(mountPoint));
+	linuxFreezeGuards.delete(resolve(mountPoint));
 	let lastError: unknown;
 	for (let attempt = 0; attempt < 2; attempt += 1) {
 		try {
@@ -1636,8 +1680,8 @@ function createLinuxMountController(): SnapshotMountController {
 
 		async thaw({ mountPoint }) {
 			if (!(await isLinuxMountPointMounted(mountPoint))) {
-				linuxUnfreezeGuards.get(resolve(mountPoint))?.disarm();
-				linuxUnfreezeGuards.delete(resolve(mountPoint));
+				linuxFreezeGuards.get(resolve(mountPoint))?.disarm();
+				linuxFreezeGuards.delete(resolve(mountPoint));
 				return;
 			}
 			await thawLinuxMount(mountPoint);
@@ -2606,7 +2650,7 @@ export async function withQuiescedImage<T>(
 
 /** The command that mounts the worktree's own image at its folder again. */
 function mountAgainCommand(context: SnapshotCheckpointContext): string {
-	return `\`atomic snapshots restore --chain ${context.chain} --into ${context.mountPoint}\``;
+	return `\`atomic snapshots restore --chain ${quoteShellWord(context.chain)} --into ${quoteShellWord(context.mountPoint)}\``;
 }
 
 /** What a person needs to know while the worktree folder is not its mounted image. */
@@ -2786,8 +2830,15 @@ async function detachForDiff(
 			retryable: true,
 		});
 	}
-	await fdatasyncFile(context.imagePath);
-	const cleanImageStamp = await markImageClean(context.imagePath);
+	// From here on the worktree is detached: a failure mounts it again, or says that it couldn't.
+	let cleanImageStamp: BackingFileStatStamp;
+	try {
+		await fdatasyncFile(context.imagePath);
+		cleanImageStamp = await markImageClean(context.imagePath);
+	} catch (error) {
+		if (!wasMounted) throw toQuiesceError(error);
+		throw await remountAfterFailedRelease(controller, context, toQuiesceError(error));
+	}
 	const forcedWhileInUse = detached?.forcedWhileInUse;
 	return { cleanImageStamp, ...(forcedWhileInUse?.length ? { forcedWhileInUse } : {}), detached: wasMounted };
 }
