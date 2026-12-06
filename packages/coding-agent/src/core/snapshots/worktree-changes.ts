@@ -189,8 +189,14 @@ export async function worktreeMatchesRecordedListing(
  * starting a save is older than the content the save fixes by more than the margin.
  */
 export async function waitOutChangeTimeMargin(startedAtMs: number): Promise<void> {
-	// `Date.now()` drops the fraction of its millisecond, so a write made just before `startedAtMs` was read can carry a
-	// change time up to 1 ms later than it: wait that millisecond too, so the write is older than the margin.
-	const remaining = startedAtMs + CHANGE_TIME_MARGIN_MS + 1 - Date.now();
+	const remaining = startedAtMs + CHANGE_TIME_MARGIN_MS + FILE_TIME_LEAD_MS - Date.now();
 	if (remaining > 0) await sleepFor(remaining);
 }
+
+/**
+ * How much later than `Date.now()` read right after a write that write's change time can be: `Date.now()` drops the
+ * fraction of its millisecond, and on Windows the file system's clock ran up to 2.9 ms ahead of it (NTFS, ReFS and
+ * Dev Drive, Windows Server 2025). A save waits this long beyond the margin, so a write made before it starts is
+ * always older than the margin.
+ */
+const FILE_TIME_LEAD_MS = 20;
