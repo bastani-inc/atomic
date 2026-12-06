@@ -60,6 +60,13 @@ async function countingRowsFor(database: SqliteDatabase, ms: number): Promise<nu
 	return Math.ceil((sample * ms) / Math.max(fastest, 0.1));
 }
 
+/** History page reads seen: on the store's own connection, on its readers, and how many are under way now. */
+interface PageReads {
+	writer: number;
+	readers: number;
+	underWay: number;
+}
+
 /**
  * `database`, whose history page reads first keep its connection busy for `rows` counted rows; its readers too.
  * `reads` counts the page reads on `database` itself (`writer`) and on its readers (`readers`).
@@ -67,8 +74,8 @@ async function countingRowsFor(database: SqliteDatabase, ms: number): Promise<nu
 function withSlowPageReads(
 	database: SqliteDatabase,
 	rows: number,
-	reads = { writer: 0, readers: 0 },
-	connection: keyof typeof reads = "writer",
+	reads: PageReads = { writer: 0, readers: 0, underWay: 0 },
+	connection: "writer" | "readers" = "writer",
 ): SqliteDatabase {
 	return new Proxy(database, {
 		get(target, key) {
@@ -76,7 +83,12 @@ function withSlowPageReads(
 				return async <T extends SqliteRow>(sql: string, ...params: readonly SqliteValue[]) => {
 					if (sql.includes("sized AS (")) {
 						reads[connection]++;
-						await target.get(countingRows(rows));
+						reads.underWay++;
+						try {
+							await target.get(countingRows(rows));
+						} finally {
+							reads.underWay--;
+						}
 					}
 					return target.all<T>(sql, ...params);
 				};
@@ -111,7 +123,7 @@ describe("history:// reads beside appends (#7111)", () => {
 	it("keeps appends fast while many history searches read slow pages", async () => {
 		const raw = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
 		const rows = await countingRowsFor(raw, SLOW_READ_MS);
-		const reads = { writer: 0, readers: 0 };
+		const reads: PageReads = { writer: 0, readers: 0, underWay: 0 };
 		const store = await SqlSessionStore.open(withSlowPageReads(raw, rows, reads));
 		try {
 			await store.create(
@@ -129,15 +141,22 @@ describe("history:// reads beside appends (#7111)", () => {
 			const searches = Array.from({ length: SEARCHES }, () =>
 				router.search!("history://sessions/searched", request("\\d{7}q")),
 			);
-			// Let every search queue its first page reads.
-			await new Promise((resolve) => setTimeout(resolve, 2 * SLOW_READ_MS));
+			// The appends are measured only once a slow page read is under way.
+			for (const deadline = performance.now() + 10_000; reads.underWay === 0; ) {
+				assert.ok(performance.now() < deadline, "no history page read started");
+				await new Promise((resolve) => setTimeout(resolve, 5));
+			}
 			const took: number[] = [];
+			let besideReads = 0;
 			for (let seq = 2; seq <= APPENDS + 1; seq++) {
 				const started = performance.now();
+				const readsAtStart = reads.underWay;
 				await store.append("live", [message(seq, `appended ${seq}`)], { expectSeq: seq - 1 });
 				took.push(performance.now() - started);
+				if (readsAtStart > 0 && reads.underWay > 0) besideReads++;
 			}
 			await Promise.all(searches);
+			assert.equal(besideReads, APPENDS, "every append is measured while a slow page read is under way");
 			assert.equal(reads.writer, 0, "no history page read runs on the connection that appends");
 			assert.ok(reads.readers > 0, "the searches read their pages on a reader");
 			const slowest = Math.max(...took);
