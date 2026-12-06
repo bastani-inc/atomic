@@ -145,19 +145,23 @@ test(
 		assert.equal(harness.multiNodeRouting, true);
 		const peer = await harness.connect("b", unique("peer"));
 		const name = unique("skew-a2");
-		// The write that records the registration stays parked until the broker answers, so the broker answers when its
-		// presence bound has passed: how long it waited is the bound it used. A busy runner only makes that wait longer.
+		// The write that records the registration stays parked until the broker answers, so the broker answers only when
+		// its presence bound has passed. The connection as a whole therefore takes at least that bound; a busy runner only
+		// makes it longer. A broker that cut the wait short, by whatever the clock skew is, answers sooner.
 		harness.holdRegistration(name);
 		const realDateNow = Date.now;
 		Date.now = () => realDateNow() - 6_000;
 		try {
 			const connecting = performance.now();
-			const joined = await harness.connect("a", name, { connectTimeoutMs: BROKER_CONNECT_TIMEOUT_MS });
-			const waitedMs = performance.now() - connecting;
+			const joining = harness.connect("a", name, { connectTimeoutMs: BROKER_CONNECT_TIMEOUT_MS });
+			// The registration's write is parked while the client still waits for its answer.
+			await harness.registrationParked(name);
+			const joined = await joining;
+			const connectedMs = performance.now() - connecting;
 			Date.now = realDateNow;
 			assert.ok(
-				waitedMs >= PRESENCE_REGISTRATION_BOUND_MS - TIMER_GRANULARITY_MS,
-				`answered after ${Math.round(waitedMs)} ms, short of the ${PRESENCE_REGISTRATION_BOUND_MS} ms presence wait, with +6 s clock skew`,
+				connectedMs >= PRESENCE_REGISTRATION_BOUND_MS - TIMER_GRANULARITY_MS,
+				`the connection was answered after ${Math.round(connectedMs)} ms, within the ${PRESENCE_REGISTRATION_BOUND_MS} ms presence wait, with +6 s clock skew`,
 			);
 			// The write goes on in the background: once it lands, peers list the session and reach it.
 			harness.releaseRegistration();
