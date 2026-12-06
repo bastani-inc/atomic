@@ -1266,6 +1266,34 @@ function promptAndAnswer(manager: SessionManager, inheritedThroughId: string | n
 	return [...(prompt ? [prompt] : []), ...(answer ? [answer] : [])];
 }
 
+/**
+ * The most of a released run's answer its child keeps: more than a completion notice shows of a result (8,000
+ * characters), so the notice still says when it cut it.
+ */
+const RELEASED_ANSWER_CHARS = 8_192;
+
+/**
+ * The answer of the run that released its child, as its notice shows it: the text of its last answer, cut to
+ * {@link RELEASED_ANSWER_CHARS}, with none of its tool calls; undefined when the run wrote no text. A released child
+ * keeps nothing else of its history in memory: only the prefix it keeps is read, and it is kept as a copy of its own,
+ * not a slice or join that would hold on to the answer's whole text.
+ */
+function releasedAnswer(manager: SessionManager, inheritedThroughId: string | null): SessionEntry | undefined {
+	const answer = promptAndAnswer(manager, inheritedThroughId).at(-1);
+	if (answer?.type !== "message" || answer.message.role !== "assistant") return undefined;
+	let prefix = "";
+	let first = true;
+	for (const block of answer.message.content) {
+		if (block.type !== "text") continue;
+		if (!first) prefix += "\n";
+		first = false;
+		prefix += block.text.slice(0, Math.max(0, RELEASED_ANSWER_CHARS - prefix.length));
+		if (prefix.length >= RELEASED_ANSWER_CHARS) break;
+	}
+	const text = Buffer.from(prefix.slice(0, RELEASED_ANSWER_CHARS), "utf16le").toString("utf16le");
+	return { ...answer, message: { ...answer.message, content: [{ type: "text", text }] } };
+}
+
 /** Why a finished child's saved history could not be read, as a task view shows it. */
 async function historyUnavailable(sessionFile: string | undefined, cause?: unknown): Promise<string> {
 	if (sessionFile !== undefined && !(await pathExists(sessionFile)))
@@ -1585,13 +1613,19 @@ function releasedIntercomId(manager: SessionManager): { intercomId: string } | R
 }
 
 /**
- * What a released child keeps for task inspection: its session id and commands. Its history is in its session store,
- * which a task view reads when asked, the same way it reads a finished child's, without reopening the session: reading
- * it never wakes the child.
+ * What a released child keeps for task inspection: its session id and commands, and the text of the answer of the run
+ * that released it, as its notice shows it ({@link releasedAnswer}). Its history is in its session store, which a task
+ * view reads when asked, the same way it reads a finished child's, without reopening the session: reading it never
+ * wakes the child. Read after the child wakes, that history also holds what its next run wrote.
  */
-function releasedTranscript(manager: SessionManager, commands: TranscriptCommands | undefined): TranscriptSource {
+function releasedTranscript(
+	manager: SessionManager,
+	commands: TranscriptCommands | undefined,
+	inherited: string | null,
+): TranscriptSource {
 	const sessionId = manager.getSessionId();
 	const sessionFile = manager.getSessionFile();
+	const answer = releasedAnswer(manager, inherited);
 	const store =
 		sessionFile === undefined && typeof manager.getSessionStore === "function"
 			? manager.getSessionStore()
@@ -1600,6 +1634,7 @@ function releasedTranscript(manager: SessionManager, commands: TranscriptCommand
 		getSessionId: () => sessionId,
 		...(sessionFile === undefined ? {} : { getSessionFile: () => sessionFile }),
 		getEntries: () => [],
+		getFallbackEntries: () => (answer === undefined ? [] : [answer]),
 		...(store !== undefined
 			? {
 					readHistory: (options) => readSessionHistory(store, sessionId, options),
@@ -3712,7 +3747,7 @@ export class SubagentControlRuntime {
 				const commands = await keptCommands;
 				taskHooks?.bindTranscript?.(
 					releasedAttempt
-						? releasedTranscript(transcriptManager, commands)
+						? releasedTranscript(transcriptManager, commands, openedThroughId)
 						: settledTranscript(transcriptManager, commands, openedThroughId, unsavedAnswer),
 				);
 			};

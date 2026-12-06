@@ -130,7 +130,10 @@ export type TaskTranscriptSource = Pick<SessionManager, "getSessionId" | "getEnt
 	/** Saved history, without hydrating the task's session. Its cursors fence the generation and original watermark. */
 	readHistory?: SessionManager["readHistory"];
 	readHistoryChunks?: SessionManager["readHistoryChunks"];
-	/** The task's own retained prompt/answer if its saved session disappears. */
+	/**
+	 * The task's own prompt and answer, as its run left them when it ended: what its completion notice shows, and what is
+	 * shown if its saved session disappears. Its history read later may hold what a later run of the same session wrote.
+	 */
 	getFallbackEntries?: TaskTranscriptSource["getEntries"];
 
 	/** Cursor leading from the live context to its preceding saved branch. */

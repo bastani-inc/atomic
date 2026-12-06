@@ -111,8 +111,11 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 		if (task?.kind === "command" && !task.wasBackground) return undefined;
 		const lease = task ? host?.resolveTask(envelope.taskId) : undefined;
 		const source = lease?.ok ? taskTranscriptSource(lease.value) : undefined;
+		// A run that ended keeps its own prompt and answer as it left them: its notice shows that answer, never what a later
+		// run of the same session wrote by the time the notice is built, as a resume while the notice waited.
+		const settledOwn = source?.ok ? source.value.session.getFallbackEntries?.() : undefined;
 		// A finished child keeps its history in its session store, not in memory (#5186).
-		const ownEntries = lease?.ok ? await loadTaskOwnTranscriptEntries(lease.value) : undefined;
+		const ownEntries = settledOwn ?? (lease?.ok ? await loadTaskOwnTranscriptEntries(lease.value) : undefined);
 		const response = ownEntries
 			? ownEntries
 					.slice()
