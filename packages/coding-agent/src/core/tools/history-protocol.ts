@@ -628,6 +628,12 @@ interface WindowStop {
 export const KEYS_MODE_SESSIONS = 2_048;
 /** The most sessions one call's choice passes over. */
 const WINDOW_WALK = 65_536;
+/**
+ * How long one call's choice of sessions goes on asking the store for more, once it has asked once: past it, the call
+ * searches what it found and continues after the last session it passed over. A rare pattern over a large store then
+ * takes a few quick calls instead of one slow one.
+ */
+const WINDOW_WALK_MS = 40;
 /** Sessions one question to the store about which may hold a match names. */
 const MATCH_CHUNK = 256;
 
@@ -1016,6 +1022,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 				}),
 			);
 			if (first !== undefined && first.total > KEYS_MODE_SESSIONS) {
+				const walkStarted = performance.now();
 				const offset = pinned ? Math.max(0, first.start - 1) : first.start;
 				const sessions: WindowSession[] = pinned ? [{ id: target.session!, key: target.after, place: offset }] : [];
 				let page = first;
@@ -1038,6 +1045,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 						page.end >= page.total ||
 						page.last === undefined ||
 						walked >= WINDOW_WALK ||
+						performance.now() - walkStarted >= WINDOW_WALK_MS ||
 						budget.spent() !== undefined
 					)
 						break;
@@ -1128,8 +1136,13 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 		let end = restFrom;
 		let verdicts: ReadonlyMap<string, SessionMatchVerdict> | undefined;
 		let keptThrough = restFrom;
+		const walkStarted = performance.now();
 		while (end < keys.length && sessions.length - (pinned ? 1 : 0) < room) {
-			if (end - restFrom >= WINDOW_WALK || (end > restFrom && budget.spent() !== undefined)) break;
+			if (
+				end - restFrom >= WINDOW_WALK ||
+				(end > restFrom && (budget.spent() !== undefined || performance.now() - walkStarted >= WINDOW_WALK_MS))
+			)
+				break;
 			if (filter && end >= keptThrough) {
 				keptThrough = Math.min(keys.length, end + MATCH_CHUNK);
 				const ids = keys.slice(end, keptThrough).map((key) => key.id);
