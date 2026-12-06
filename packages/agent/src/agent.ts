@@ -590,6 +590,10 @@ export class Agent {
 
 	private createLoopConfig(options: { skipInitialSteeringPoll?: boolean } = {}): AgentLoopConfig {
 		let skipInitialSteeringPoll = options.skipInitialSteeringPoll === true;
+		// A run started from a queued steer already took that steer for its first request.
+		let startedFromSteer = options.skipInitialSteeringPoll === true;
+		/** Whether steering stayed queued after this boundary's poll: it waits for the next boundary, as before. */
+		let steeringHeld = false;
 		return {
 			model: this._state.model,
 			reasoning: this._state.thinkingLevel === "off" ? undefined : this._state.thinkingLevel,
@@ -622,11 +626,27 @@ export class Agent {
 			getSteeringMessages: async () => {
 				if (skipInitialSteeringPoll) {
 					skipInitialSteeringPoll = false;
+					steeringHeld = this.steeringQueue.hasItems();
 					return [];
 				}
-				return this.takeQueued(this.steeringSelection());
+				const taken = this.takeQueued(this.steeringSelection());
+				steeringHeld = this.steeringQueue.hasItems();
+				return taken;
 			},
-			getFollowUpMessages: async () => this.takeQueued(this.followUpPollSelection()),
+			// A steer accepted while the request was prepared joins it: every queued one in "all" mode, and in
+			// one-at-a-time mode one only when this boundary took none, so one message still costs one request. Steering
+			// this boundary held back, behind a user's message or for one at a time, keeps waiting for the next one.
+			getSteeringMessagesBeforeRequest: async (taken) => {
+				const took = taken + (startedFromSteer ? 1 : 0);
+				startedFromSteer = false;
+				if (steeringHeld) return [];
+				return this.steeringQueue.mode === "all" || took === 0 ? this.takeQueued(this.steeringSelection()) : [];
+			},
+			getFollowUpMessages: async () => {
+				const taken = this.takeQueued(this.followUpPollSelection());
+				steeringHeld = this.steeringQueue.hasItems();
+				return taken;
+			},
 		};
 	}
 

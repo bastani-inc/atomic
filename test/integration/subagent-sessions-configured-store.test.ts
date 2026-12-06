@@ -46,6 +46,19 @@ afterEach(async () => {
 	vi.unstubAllEnvs();
 });
 
+/**
+ * The text of the newest user message since the last answer that `pattern` matches, or "": a notice queued while the
+ * request was prepared joins that request after the prompt it answers.
+ */
+function newestPrompt(messages: Parameters<FauxResponseFactory>[0]["messages"], pattern: RegExp): string {
+	for (let index = messages.length - 1; index >= 0 && messages[index]!.role !== "assistant"; index--) {
+		const message = messages[index]!;
+		if (message.role === "user" && pattern.test(JSON.stringify(message.content)))
+			return JSON.stringify(message.content);
+	}
+	return "";
+}
+
 /** The parent delegates once, with `launch` as the subagent call's arguments; the child answers. */
 function scriptedModel(launch: JsonObject): FauxResponseFactory {
 	return (context) => {
@@ -53,8 +66,8 @@ function scriptedModel(launch: JsonObject): FauxResponseFactory {
 			(message) => message.role === "user" && JSON.stringify(message.content).includes("Delegate the answer"),
 		);
 		if (!parent) return fauxAssistantMessage(CHILD_ANSWER);
-		const last = context.messages.at(-1);
-		const resume = last?.role === "user" ? /RESUME ([\w-]+:\d+)/.exec(JSON.stringify(last.content)) : null;
+		const prompt = newestPrompt(context.messages, /RESUME [\w-]+:\d+|Delegate the answer/);
+		const resume = /RESUME ([\w-]+:\d+)/.exec(prompt);
 		if (resume)
 			return fauxAssistantMessage(
 				[
@@ -67,9 +80,8 @@ function scriptedModel(launch: JsonObject): FauxResponseFactory {
 				],
 				{ stopReason: "toolUse" },
 			);
-		if (last?.role !== "user" || !JSON.stringify(last.content).includes("Delegate the answer"))
-			return fauxAssistantMessage("done");
-		const fork: JsonObject = JSON.stringify(last.content).includes("with a fork") ? { context: "fork" } : {};
+		if (!prompt.includes("Delegate the answer")) return fauxAssistantMessage("done");
+		const fork: JsonObject = prompt.includes("with a fork") ? { context: "fork" } : {};
 		const call = launch.tasks
 			? { ...launch, ...fork }
 			: { agent: "helper-store", task: "Answer.", ...launch, ...fork };
