@@ -824,21 +824,19 @@ function pathExists(path: string): Promise<boolean> {
 	);
 }
 
-/** The 16 bytes a SQLite database file starts with. */
-const SQLITE_FILE_HEADER = "SQLite format 3\0";
-
 /** What a read-only connection reads once it is open: the schema, which a WAL-mode file reads through its WAL. */
 const READ_ONLY_PROBE = "SELECT 1 FROM sqlite_master LIMIT 1";
+
+/** SQLITE_CANTOPEN, the primary code, with which Apple's SQLite refuses a WAL-mode file without its `-wal`. */
+const SQLITE_CANTOPEN = 14;
 
 /**
  * Sets a read-only connection's busy timeout and reads the file once. The last connection to close a WAL-mode file
  * cleanly removes its `-wal` and `-shm`. Stock SQLite, which Node bundles and the macOS binary ships, creates both again
  * for the next read-only connection; Apple's, which Bun uses on macOS otherwise, creates the `-shm` but not the `-wal`,
  * and fails that first read with SQLITE_CANTOPEN (code 14), so `atomic storage status` reported a store that
- * `atomic storage import` had just written as unavailable. Then, and only then, the `-wal` is created
- * (`prepareReadOnlyWal`) and the read tried again. Creating it means reading the file's header outside SQLite, and
- * closing that descriptor would end every SQLite lock this process holds on the file, with stock SQLite; Apple's keeps
- * its locks through such a close.
+ * `atomic storage import` had just written as unavailable. Only after that refusal is the `-wal` created
+ * (`prepareReadOnlyWal`) and the read tried once more; any other failure, and the second, are the open's.
  */
 async function configureReadOnly(
 	exec: (sql: string) => unknown,
@@ -849,47 +847,39 @@ async function configureReadOnly(
 		await exec(`PRAGMA busy_timeout=${busyTimeoutMs}; ${READ_ONLY_PROBE}`);
 		return;
 	} catch (error) {
-		if (filePath === undefined || !isSqliteCantOpen(error) || !(await prepareReadOnlyWal(filePath))) throw error;
+		if (filePath === undefined || sqliteCode(error) !== SQLITE_CANTOPEN || !(await prepareReadOnlyWal(filePath)))
+			throw error;
 	}
 	await exec(READ_ONLY_PROBE);
 }
 
-/** SQLITE_CANTOPEN, including its extended codes, on the error or on a cause it wraps. */
-function isSqliteCantOpen(error: unknown): boolean {
+/** The SQLite result code on the error or on a cause it wraps, as node:sqlite gives it. */
+function sqliteCode(error: unknown): number | undefined {
 	const seen = new Set<object>();
 	for (let cause = error; typeof cause === "object" && cause !== null && !seen.has(cause); ) {
 		seen.add(cause);
 		const code = (cause as { errcode?: unknown }).errcode;
-		if (typeof code === "number") return (code & 0xff) === 14;
+		if (typeof code === "number") return code;
 		cause = (cause as { cause?: unknown }).cause;
 	}
-	return false;
+	return undefined;
 }
 
 /**
- * Creates the missing `-wal` of a WAL-mode database file for a read-only connection that could not read the file
- * without it (see `configureReadOnly`), as SQLite creates it for a writer; whether it did. An empty `-wal` is a WAL
- * without frames. Nothing is created for a database in another journal mode, which would read a `-wal` as its WAL, nor
- * when the file cannot be read: the open then reports what it finds. The `-wal` takes the database file's permissions,
- * as SQLite gives it.
+ * Creates the missing `-wal` of a WAL-mode database file for a read-only connection that SQLite refused for the lack
+ * of it (see `configureReadOnly`), as SQLite creates it for a writer; whether it did. The database file itself is never
+ * opened, since closing that descriptor would end every SQLite lock this process holds on it: that the file is in WAL
+ * mode is read from its `-shm`, which SQLite creates only to open a WAL, as the refused connection just did. An empty
+ * `-wal` is a WAL without frames; it takes the database file's permissions, as SQLite gives it. Nothing is created when
+ * the `-wal` exists, when there is no `-shm`, or when a file cannot be read: the open then fails as SQLite failed it.
  */
 async function prepareReadOnlyWal(filePath: string): Promise<boolean> {
 	try {
 		// SQLite keeps the WAL beside the file a symbolic link names.
 		const target = await databaseRealPath(filePath);
 		const wal = `${target}-wal`;
-		if (await pathExists(wal)) return false;
-		const database = await openFileHandle(target, "r");
-		const header = Buffer.alloc(20);
-		let mode: number;
-		try {
-			await database.read(header, 0, header.length, 0);
-			mode = (await database.stat()).mode & 0o777;
-		} finally {
-			await database.close();
-		}
-		// Read and write format versions 2 mark a WAL-mode database.
-		if (header.toString("latin1", 0, 16) !== SQLITE_FILE_HEADER || header[18] !== 2 || header[19] !== 2) return false;
+		if ((await pathExists(wal)) || !(await pathExists(`${target}-shm`))) return false;
+		const mode = (await stat(target)).mode & 0o777;
 		// Appending creates the file without emptying one a writer made meanwhile.
 		const created = await openFileHandle(wal, "a", mode);
 		try {
@@ -900,7 +890,7 @@ async function prepareReadOnlyWal(filePath: string): Promise<boolean> {
 		}
 		return true;
 	} catch {
-		// The open reports the file's state itself.
+		// The open reports SQLite's refusal.
 		return false;
 	}
 }

@@ -7,6 +7,8 @@ import {
 	databaseRealPath,
 	databaseRealPathSync,
 } from "../../packages/coding-agent/src/core/storage/database-real-path.js";
+import { StorageUnavailableError } from "../../packages/coding-agent/src/core/storage/errors.js";
+import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
 import {
 	bunExecutable,
 	decodeStream,
@@ -18,11 +20,13 @@ import {
 	spawnProcess,
 	spawnSyncCollect,
 } from "../helpers/runtime.js";
+import { interceptConnectionRequests, type RequestInterception } from "../helpers/sqlite-connection-requests.js";
 
 const fixture = join(moduleDir(import.meta.url), "../fixtures/sqlite-store-open-child.ts");
 const repoRoot = resolve(import.meta.dirname, "../..");
 const directories: string[] = [];
 const running: SpawnedProcess[] = [];
+const interceptions: RequestInterception[] = [];
 
 /** Downloading SQLite on a cold cache and compiling it, under CI load. */
 const LIBRARY_BUILD_TIMEOUT_MS = 300_000;
@@ -53,6 +57,7 @@ afterAll(() => {
 });
 
 afterEach(async () => {
+	for (const interception of interceptions.splice(0)) interception.restore();
 	for (const child of running.splice(0)) {
 		child.kill();
 		await child.exited.catch(() => {});
@@ -226,6 +231,74 @@ for (const how of ["open", "wrap"] as const) {
 	});
 }
 
+/**
+ * Makes the first read of every read-only open fail as Apple's SQLite fails it for a WAL-mode file without its `-wal`:
+ * SQLITE_CANTOPEN (code 14), after creating the `-shm` (#6622) when `createsShm` says so. Later reads run as usual.
+ */
+function refuseFirstReadOnlyRead(path: string, createsShm: boolean): void {
+	let refused = false;
+	interceptions.push(
+		interceptConnectionRequests((request, send) => {
+			if (refused || request.kind !== "exec" || !request.sql.includes("FROM sqlite_master")) return send(request);
+			refused = true;
+			if (createsShm) writeFileSync(`${path}-shm`, "");
+			return Promise.reject(
+				Object.assign(new Error("unable to open database file"), {
+					code: "ERR_SQLITE_ERROR",
+					errcode: 14,
+					errstr: "unable to open database file",
+				}),
+			);
+		}),
+	);
+}
+
+/** Whether another process gets the write lock of the file at `path` at once. */
+function writeLockFreeElsewhere(path: string): boolean {
+	const script = `const { DatabaseSync } = require("node:sqlite");
+const database = new DatabaseSync(process.argv[1]);
+database.exec("PRAGMA busy_timeout = 0");
+try { database.exec("BEGIN IMMEDIATE"); database.exec("ROLLBACK"); process.stdout.write("free"); }
+catch (error) { process.stdout.write(error.errcode === 5 ? "busy" : String(error)); }
+database.close();`;
+	const result = spawnSyncCollect([process.execPath, "-e", script, path]);
+	const answer = result.stdout.toString();
+	assert.ok(answer === "free" || answer === "busy", answer + result.stderr.toString());
+	return answer === "free";
+}
+
+test("a read-only open refused for a WAL-mode store's missing -wal creates the -wal and reads the store", async () => {
+	const path = storeWithOneRow();
+	refuseFirstReadOnlyRead(path, true);
+	const reader = await openNodeSqliteDatabase(path, { readOnly: true });
+	try {
+		assert.equal(existsSync(`${path}-wal`), true);
+		assert.deepEqual(await reader.get("SELECT COUNT(*) AS count FROM items"), { count: 1 });
+	} finally {
+		await reader.close();
+	}
+});
+
+test("a read-only open refused for another reason fails as SQLite failed it, and leaves this process's locks in place", async () => {
+	const path = join(tempDirectory(), "store.sqlite");
+	// A connection of this process in the middle of a write, in the rollback journal: no -wal, no -shm.
+	const writer = new DatabaseSync(path);
+	try {
+		writer.exec("CREATE TABLE items (pid INTEGER NOT NULL); BEGIN IMMEDIATE; INSERT INTO items VALUES (1)");
+		refuseFirstReadOnlyRead(path, false);
+		await assert.rejects(openNodeSqliteDatabase(path, { readOnly: true }), (error: unknown) => {
+			assert.ok(error instanceof StorageUnavailableError);
+			assert.equal((error.cause as { errcode?: unknown }).errcode, 14);
+			return true;
+		});
+		assert.equal(existsSync(`${path}-wal`), false, "no -wal beside a store that isn't in WAL mode");
+		assert.equal(writeLockFreeElsewhere(path), false, "another process took the write lock this process holds");
+	} finally {
+		writer.exec("ROLLBACK");
+		writer.close();
+	}
+});
+
 // Creating a symbolic link to a file needs a privilege on Windows that test runners do not have; there the path is
 // resolved by `realpath` itself.
 test.skipIf(process.platform === "win32")(
@@ -248,6 +321,8 @@ test.skipIf(process.platform === "win32")(
 		symlinkSync(at("links", "first"), at("absolute"));
 		// links/through -> jump/../store.sqlite: jump is data/inner, so this is data/store.sqlite, not links/store.sqlite.
 		symlinkSync(["jump", "..", "store.sqlite"].join(sep), at("links", "through"));
+		// links/past-file -> store.sqlite/../store.sqlite: links/store.sqlite is a file, so nothing is inside it.
+		symlinkSync(["store.sqlite", "..", "store.sqlite"].join(sep), at("links", "past-file"));
 		symlinkSync("loop-b", at("links", "loop-a"));
 		symlinkSync("loop-a", at("links", "loop-b"));
 		const dataStore = at("data", "store.sqlite");
@@ -267,14 +342,6 @@ test.skipIf(process.platform === "win32")(
 			assert.equal(await databaseRealPath(path), expected, path);
 			assert.equal(databaseRealPathSync(path), expected, path);
 		}
-		// Under Bun, whose `realpath` drops `link/..` before it follows `link`, the same.
-		const child = startChild(["resolve", ...cases.map(([path]) => path)]);
-		const { code, output } = await child.finish();
-		assert.equal(code, 0, output);
-		assert.deepEqual(
-			JSON.parse(output),
-			cases.map(([, expected]) => [expected, expected]),
-		);
 		// On a volume that ignores case, as macOS's do by default, another spelling of the file resolves to the name its
 		// folder lists, as realpath gives it.
 		const respelled = at("data", "STORE.sqlite");
@@ -282,13 +349,29 @@ test.skipIf(process.platform === "win32")(
 			assert.equal(await databaseRealPath(respelled), dataStore);
 			assert.equal(databaseRealPathSync(respelled), dataStore);
 		}
-		for (const [path, code] of [
+		const failures = [
 			[at("data", "missing.sqlite"), "ENOENT"],
 			[at("missing", "store.sqlite"), "ENOENT"],
 			[at("links", "loop-a"), "ELOOP"],
-		] as const) {
-			await assert.rejects(databaseRealPath(path), { code });
-			assert.throws(() => databaseRealPathSync(path), { code });
+			// A file, or a link to one, on the way to something else: the system refuses to look inside it.
+			[at("data", "store.sqlite", "x"), "ENOTDIR"],
+			[at("data", "store.sqlite", "..", "store.sqlite"), "ENOTDIR"],
+			[at("links", "first", ".."), "ENOTDIR"],
+			[`${at("data", "store.sqlite")}${sep}`, "ENOTDIR"],
+			[at("links", "past-file"), "ENOTDIR"],
+		] as const;
+		for (const [path, code] of failures) {
+			assert.throws(() => realpathSync.native(path), { code }, `the system refuses ${path}`);
+			await assert.rejects(databaseRealPath(path), { code }, path);
+			assert.throws(() => databaseRealPathSync(path), { code }, path);
 		}
+		// Under Bun, whose `realpath` drops `link/..` before it follows `link`, the same paths and the same failures.
+		const child = startChild(["resolve", ...cases.map(([path]) => path), ...failures.map(([path]) => path)]);
+		const { code, output } = await child.finish();
+		assert.equal(code, 0, output);
+		assert.deepEqual(JSON.parse(output), [
+			...cases.map(([, expected]) => [expected, expected]),
+			...failures.map(([, failure]) => [failure, failure]),
+		]);
 	},
 );
