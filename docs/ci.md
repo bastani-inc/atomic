@@ -38,7 +38,7 @@ Draft PRs skip the work jobs and do not report `test (all platforms)`. Keep the 
 
 The `main` ruleset requires the merge queue. The queue squash merges pull requests in groups of up to five. For each pull request it builds a commit on a `gh-readonly-queue/main/*` branch that holds `main`, the pull requests ahead of it and this pull request: the exact tree `main` gets if they merge. A group merges only when every one of its commits passes the required `test (all platforms)` check: every job of `test.yml`, run on the queue commit with the same runners as a pull request.
 
-The [Approvals](../.github/workflows/approvals.yml) workflow reports `approvals (exact head)`: whether the pull request has an approval of its exact head commit, and a clean security review of that commit when it is in security review scope. It's a report, not a required check: a workflow file that a pull request can edit can't be the gate for that pull request's own approval. Check it before you queue a pull request. It counts a review only from an account in the `REVIEWERS` list of `scripts/exact-head-approvals.mjs`, and only when the review's first line names the full head commit:
+The [Approvals](../.github/workflows/approvals.yml) workflow reports `approvals (exact head)`: whether the pull request has an approval of its exact head commit, and a clean security review of that commit when it is in security review scope. It's a report, not a required check: a workflow file that a pull request can edit can't be the gate for that pull request's own approval. Before you queue a pull request, verify its exact-head verdicts yourself (step 1 below). It counts a review only from an account in the `REVIEWERS` list of `scripts/exact-head-approvals.mjs`, and only when the review's first line names the full head commit:
 
 - A code review verdict starts with `**APPROVE**` or `**Changes requested**`. The latest one must be `**APPROVE**`.
 - A security review verdict starts with `Security review:` followed by `**Clean**` or `**Changes requested**`. A pull request is in security review scope when it has the `security` label or any security verdict, and then the latest security verdict must be `**Clean**`.
@@ -48,7 +48,7 @@ The workflow reads its rule from `scripts/exact-head-approvals.mjs` on the base 
 
 To land an approved pull request, add it to the queue:
 
-1. Check that the pull request's head passed `test (all platforms)` and `approvals (exact head)`. The queue only requires the first; you check the second.
+1. Check that the pull request's head passed `test (all platforms)`, and read its reviews yourself: the latest code review verdict must be `**APPROVE**` naming the full head commit, plus a `**Clean**` security verdict naming it when the pull request is in security review scope. The `approvals (exact head)` report helps you find them; it is not proof, because the pull request controls the workflow that produces it.
 2. Add the pull request to the queue:
 
    ```sh
