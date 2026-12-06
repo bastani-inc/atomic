@@ -29,6 +29,8 @@ export interface BashExecutorOptions {
 	env?: NodeJS.ProcessEnv;
 	/** Run with PTY handling when supported by the operations backend */
 	pty?: boolean;
+	/** Where the command's own text starts in `command`, after the lines Atomic added before it. */
+	commandStart?: number;
 	/**
 	 * Session-scoped directory for the overflow log. Defaults to the active
 	 * session's temp directory so the log is reaped with that session.
@@ -195,6 +197,7 @@ export async function executeBashWithOperations(
 			signal: options?.signal,
 			env: options?.env,
 			pty: options?.pty,
+			...(options?.commandStart === undefined ? {} : { commandStart: options.commandStart }),
 		});
 
 		flushOutput();
