@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "vitest";
 import { powerShellQuote, type ShellDefinitions } from "../src/core/shell-startup/definitions.ts";
+import { explainMissingCommands } from "../src/core/shell-startup/hint.ts";
 import { mergePathList, renderPowerShellReplay } from "../src/core/shell-startup/replay.ts";
 import {
 	type CommandShellSetup,
@@ -197,6 +198,27 @@ describe.runIf(editions.length > 0 && canWriteProfiles).each(suites)("PowerShell
 		const result = run(shell, "greet you; 1, 2 | Add-One; from-profile-path", await load(shell));
 
 		assert.equal(result.output, "hello you\n2\n3\nfound on the profile PATH\n");
+	});
+
+	test("an alias for a profile function that a new shell can't find says what works", async () => {
+		writeProfile(shell, "function Get-Greeting { 'hello' }\nSet-Alias gg Get-Greeting\n");
+		const loaded = await load(shell);
+		const nested = `& ${powerShellQuote(shell)} -NoProfile -Command gg`;
+		const failed = run(shell, nested, loaded);
+
+		const lines = await explainMissingCommands(
+			loaded.definitions,
+			nested,
+			failed.output,
+			failed.status ?? 0,
+			"powershell",
+		);
+
+		assert.notEqual(failed.status, 0);
+		assert.deepEqual(lines, [
+			"`gg` is an alias for `Get-Greeting`, which is also defined only in your PowerShell profile; aliases apply only to commands PowerShell runs itself, and the shell that couldn't find `gg` doesn't have `Get-Greeting` either. Run `gg` as its own command, where Atomic loads your PowerShell profile.",
+		]);
+		assert.equal(run(shell, "gg", loaded).output, "hello\n");
 	});
 
 	test("a built-in alias the profile removes stays removed, so the profile's function of that name runs", async () => {

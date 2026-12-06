@@ -217,7 +217,7 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		await files.dispose();
 	});
 
-	test("an alias for another startup-file function says that function is missing there too", async () => {
+	test("an alias for another startup-file function says that function is missing there too, and what works", async () => {
 		bashrc("greet() { echo hi; }\nalias gg=greet\n");
 		const files = startupFiles();
 		const setup = await files.prepare("bash", undefined);
@@ -226,7 +226,7 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 
 		assert.equal(
 			lines[0],
-			"`gg` is an alias for `greet`, which is also defined only in your interactive shell; aliases expand only at the start of a command the shell reads, not after `sudo`, `xargs` or `timeout`, or in a new shell, and the shell that couldn't find `gg` doesn't have `greet` either.",
+			"`gg` is an alias for `greet`, which is also defined only in your interactive shell; aliases expand only at the start of a command the shell reads, not after `sudo`, `xargs` or `timeout`, or in a new shell, and the shell that couldn't find `gg` doesn't have `greet` either. Run `gg` as its own command, where Atomic loads your startup files.",
 		);
 		await files.dispose();
 	});

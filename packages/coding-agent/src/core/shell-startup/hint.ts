@@ -169,7 +169,7 @@ async function describeName(
 			(definitions.functions.some((candidate) => candidate.name === target) ||
 				definitions.aliases.some((candidate) => candidate.name === target));
 		if (definedHere && SHOWABLE_ALIAS_VALUE.test(target))
-			return `\`${name}\` is an alias for \`${target}\`, which is also defined only in ${where}; ${startOnly}, and the shell that couldn't find \`${name}\` doesn't have \`${target}\` either.`;
+			return `\`${name}\` is an alias for \`${target}\`, which is also defined only in ${where}; ${startOnly}, and the shell that couldn't find \`${name}\` doesn't have \`${target}\` either. Run \`${name}\` as its own command, where Atomic loads ${definitions.family === "powershell" ? "your PowerShell profile" : "your startup files"}.`;
 		if (definedHere)
 			return `\`${name}\` is an alias in ${where} for something else defined only there; ${startOnly}. Run \`alias ${name}\` to see what it runs.`;
 		return SHOWABLE_ALIAS_VALUE.test(value)
