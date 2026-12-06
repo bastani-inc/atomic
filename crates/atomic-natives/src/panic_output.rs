@@ -450,6 +450,7 @@ mod tests {
 		let output = command.output().unwrap();
 		let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
 		let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+		eprintln!("DIAG scenario {scenario:?}: status {:?}\nDIAG stdout {stdout:?}\nDIAG stderr {stderr:?}", output.status);
 		(output.status.success() && stdout.contains("1 passed"), stdout, stderr)
 	}
 
@@ -646,14 +647,17 @@ mod tests {
 		struct PanicsWhenDropped;
 		impl Drop for PanicsWhenDropped {
 			fn drop(&mut self) {
+				eprintln!("DIAG destructor runs, panicking: {}", std::thread::panicking());
 				panic!("the destructor's panic")
 			}
 		}
+		eprintln!("DIAG cleanup scenario starts");
 		set_panic_output(PanicOutput::Buffer);
 		let _ = panic::catch_unwind(|| {
 			let _dropped_while_unwinding = PanicsWhenDropped;
 			panic!("the first panic")
 		});
+		eprintln!("DIAG cleanup scenario returned without aborting");
 	}
 
 	const SWITCHING_THREADS: usize = 4;
