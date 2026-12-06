@@ -14,6 +14,7 @@ import {
 	readRestoreMarker,
 	resolveWorktreeStateDir,
 	restoreSnapshot,
+	restoreSnapshotInternal,
 	saveSnapshot,
 	saveSnapshotInternal,
 	snapshotHead,
@@ -30,6 +31,7 @@ import {
 	createSnapshotSandbox,
 	type MockMountOptions,
 	prepareTestBase,
+	readImageSlice,
 	removeSnapshotSandboxes,
 	type SnapshotSandbox,
 	snapshotSettings,
@@ -331,5 +333,46 @@ describe("restore size limit", () => {
 
 		const listed = await listSnapshotGenerations({ cwd: env.mountA, chain: CHAIN, ...env.common });
 		assert.equal(listed.head?.generation, 1);
+	});
+});
+
+describe("an explicit restore of a worktree that already holds the head", () => {
+	test("answers current when nothing changed, refuses over unsaved edits naming both fixes, and with force restores the head", async () => {
+		const env = await savedChain();
+		const stateDir = await stateDirOf(env.sandbox, env.mountA);
+		assert.notEqual((await readChainMarker(stateDir))?.worktreeListingDigest, undefined);
+
+		const clean = await restoreSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(clean.status, "current");
+
+		writeFileSync(join(env.mountA, "unsaved.txt"), "edit");
+		writeImageBlock(env.imageA, BLOCK * 4, 0x55);
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common }),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "chain-conflict" &&
+				error.message.includes("has unsaved changes; nothing was restored") &&
+				error.message.includes("`atomic snapshots fork --new-chain`") &&
+				error.message.includes(`\`atomic snapshots restore --force --into "${env.mountA}"\``),
+		);
+		assert.equal(readFileSync(join(env.mountA, "unsaved.txt"), "utf8"), "edit");
+		assert.equal(readImageSlice(env.imageA, BLOCK * 4)[0], 0x55);
+
+		// Opening a session over the same worktree keeps it as it is.
+		const opened = await restoreSnapshotInternal({
+			cwd: env.mountA,
+			chain: CHAIN,
+			allowOverwrite: false,
+			...env.common,
+		});
+		assert.equal(opened.status, "current");
+		assert.equal(readImageSlice(env.imageA, BLOCK * 4)[0], 0x55);
+
+		const forced = await restoreSnapshot({ cwd: env.mountA, chain: CHAIN, force: true, ...env.common });
+		assert.equal(forced.status, "restored");
+		if (forced.status !== "restored") return;
+		assert.equal(forced.generation, 1);
+		assert.equal(readImageSlice(forced.imagePath, BLOCK * 4)[0], 0xaa);
 	});
 });

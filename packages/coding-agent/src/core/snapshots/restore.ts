@@ -798,13 +798,35 @@ async function restoreSnapshotAttempt(
 					signal: options.signal,
 				});
 			}
-			return {
-				status: "current",
-				snapshotId: headManifest.snapshotId,
-				chain,
-				generation: headState.head.generation,
-				baseId: headManifest.base.baseId,
-			};
+			// An explicit restore answers `current` when the files are those the head recorded. Over unsaved edits it refuses,
+			// or with force restores the head over them below. Opening a session (allowOverwrite: false) keeps the worktree
+			// as it is, and so does a restore without force when no listing was recorded to compare with.
+			const recordedListing = localMarker?.worktreeListingDigest;
+			const filesAsRecorded =
+				recordedListing !== undefined &&
+				(await worktreeMatchesRecordedListing(mountPoint, recordedListing, filesCheck));
+			if (
+				options.allowOverwrite === false ||
+				filesAsRecorded ||
+				(recordedListing === undefined && options.force !== true)
+			) {
+				return {
+					status: "current",
+					snapshotId: headManifest.snapshotId,
+					chain,
+					generation: headState.head.generation,
+					baseId: headManifest.base.baseId,
+				};
+			}
+			if (options.force !== true) {
+				throw new SnapshotError({
+					code: "chain-conflict",
+					message:
+						`"${mountPoint}" already holds generation ${headState.head.generation} of chain "${chain}", and it has unsaved changes; nothing was restored. ` +
+						`Run \`atomic snapshots fork --new-chain\` in that folder to keep them on a new chain, or \`atomic snapshots restore --force --into "${mountPoint}"\` (force: true) to discard them and restore generation ${headState.head.generation}.`,
+					retryable: false,
+				});
+			}
 		}
 
 		// Protect non-empty unmounted target directories from being hidden by a fresh mount unless `force: true`.
