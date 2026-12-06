@@ -2910,8 +2910,9 @@ export async function probeWindowsShadowCopy(
 
 /**
  * PowerShell that deletes a shadow copy a save made but couldn't delete (the process was killed or the machine lost
- * power): the one with `shadowId` when the save recorded it, otherwise the client-accessible shadow copies of the
- * drive holding `imagePath` that were made within two minutes after `startedAt`.
+ * power): a shadow copy of the drive holding `imagePath` made the way a save makes them (client-accessible, without
+ * VSS writers, so never a System Restore point or a backup tool's copy) within two minutes after `startedAt`, and
+ * with `shadowId` when the save recorded it.
  */
 export function windowsLeftoverShadowCleanupScript(imagePath: string, startedAt: string, shadowId?: string): string {
 	return [
@@ -2921,7 +2922,7 @@ export function windowsLeftoverShadowCleanupScript(imagePath: string, startedAt:
 		`$from = [DateTimeOffset]::Parse(${psEscapeSingle(startedAt)}).LocalDateTime.AddSeconds(-5)`,
 		"$to = $from.AddSeconds(125)",
 		"$volume = (Get-Volume -DriveLetter ([System.IO.Path]::GetPathRoot($img)).Substring(0, 1)).Path",
-		"Get-CimInstance -ClassName Win32_ShadowCopy | Where-Object { if ($id) { $_.ID -eq $id } else { $_.VolumeName -eq $volume -and $_.ClientAccessible -and $_.InstallDate -ge $from -and $_.InstallDate -le $to } } | Remove-CimInstance",
+		"Get-CimInstance -ClassName Win32_ShadowCopy | Where-Object { $_.VolumeName -eq $volume -and $_.ClientAccessible -and $_.NoWriters -and $_.InstallDate -ge $from -and $_.InstallDate -le $to -and (-not $id -or $_.ID -eq $id) } | Remove-CimInstance",
 	].join("; ");
 }
 
