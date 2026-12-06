@@ -159,6 +159,43 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		await files.dispose();
 	});
 
+	test("variables the startup files export reach commands, so functions that need them work", async () => {
+		mkdirSync(join(home, "t", "bin"), { recursive: true });
+		executable(join(home, "t", "bin", "tool"), '#!/bin/sh\necho "tool ran in $(basename "$PWD")"\n');
+		mkdirSync(join(sandbox, "project"));
+		bashrc(
+			[
+				'export TOOL_HOME="$HOME/t"',
+				'tool() { "$TOOL_HOME/bin/tool" "$@"; }',
+				// Like fnm's `cd` wrapper: it fails when the variable its setup exported is missing.
+				'tool_cd() { builtin cd "$@" && [ -n "$TOOL_HOME" ]; }',
+				"alias cd=tool_cd",
+				"export ATOMIC_SESSION_ID=from-rc",
+				"unset DROPPED_BY_RC",
+				"",
+			].join("\n"),
+		);
+		const started = () => ({ ...environment(), ATOMIC_SESSION_ID: "session", DROPPED_BY_RC: "1" });
+		const files = new ShellStartupFiles({
+			enabled: () => true,
+			tempDir: () => sessionTemp,
+			cwd: () => sandbox,
+			env: async () => started(),
+		});
+		const setup = await files.prepare("bash", undefined);
+		const env = started();
+		setup?.applyEnvironment(env);
+
+		const result = spawnSync(
+			"/bin/bash",
+			["-c", `${setup?.prefix}\ncd project && tool && echo "$ATOMIC_SESSION_ID \${DROPPED_BY_RC-unset}"`],
+			{ env, cwd: sandbox, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+		);
+
+		assert.equal(`${result.stdout}${result.stderr}`, "tool ran in project\nsession unset\n");
+		await files.dispose();
+	});
+
 	test("what startup files print never reaches a command's output", async () => {
 		bashrc('echo "rc stdout SECRET-MARKER"\necho "rc stderr SECRET-MARKER" >&2\nalias hi="echo hi"\n');
 		const files = startupFiles();
@@ -247,12 +284,14 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 			127,
 		);
 		const hidden = await setup!.explain("sudo deploy", "sudo: deploy: command not found\n", 127);
+		const viaSudo = await setup!.explain("sudo -n python --version", "sudo: python: command not found\n", 1);
 
 		assert.equal(result.status, 127);
 		assert.match(
 			lines[0] ?? "",
 			/^`python` is an alias for `python3` in your interactive shell; .* run `python3` there instead\.$/,
 		);
+		assert.deepEqual(viaSudo, lines);
 		assert.match(functionLines[0] ?? "", /^`mkcd` is a function in your interactive shell;/);
 		assert.doesNotMatch(hidden.join("\n"), /TOKEN|abc/);
 		assert.match(hidden[0] ?? "", /^`deploy` is an alias in your interactive shell;.*Run `alias deploy`/);

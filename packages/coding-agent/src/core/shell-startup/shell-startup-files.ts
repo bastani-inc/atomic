@@ -290,7 +290,9 @@ async function captureDefinitions(
 	}
 	if (text === "") throw new ShellStartupError(`${name} exited while starting`);
 	try {
-		return target.family === "powershell" ? parsePowerShellCapture(text) : parsePosixCapture(target.family, text);
+		return target.family === "powershell"
+			? parsePowerShellCapture(text)
+			: parsePosixCapture(target.family, text, options.env);
 	} catch {
 		throw new ShellStartupError(`Atomic couldn't read what ${name} recorded`);
 	}
@@ -367,13 +369,66 @@ export async function loadShellStartup(
 	}
 }
 
+/** The key `env` uses for `name`: Windows names ignore case. */
+function environmentKey(env: NodeJS.ProcessEnv, name: string): string {
+	if (process.platform !== "win32") return name;
+	return Object.keys(env).find((candidate) => candidate.toLowerCase() === name.toLowerCase()) ?? name;
+}
+
 function setEnvironmentList(env: NodeJS.ProcessEnv, name: string, captured: string | undefined): void {
 	if (captured === undefined) return;
 	const windows = process.platform === "win32";
-	const key =
-		(windows ? Object.keys(env).find((candidate) => candidate.toLowerCase() === name.toLowerCase()) : name) ?? name;
+	const key = environmentKey(env, name);
 	const merged = mergePathList(captured, env[key], windows ? ";" : ":", windows);
 	if (merged !== undefined) env[key] = merged;
+}
+
+/**
+ * Variables a command never takes from the startup files: Atomic's own, the search paths merged above, and those that
+ * describe one interactive shell (its directory, nesting level, prompt, history, terminal size).
+ */
+const KEPT_VARIABLES = new Set(
+	[
+		"PATH",
+		"PSModulePath",
+		"PWD",
+		"OLDPWD",
+		"SHLVL",
+		"_",
+		"PS1",
+		"PS2",
+		"PS3",
+		"PS4",
+		"PROMPT",
+		"RPROMPT",
+		"PROMPT_COMMAND",
+		"HISTFILE",
+		"HISTSIZE",
+		"HISTFILESIZE",
+		"HISTCONTROL",
+		"HISTIGNORE",
+		"HISTTIMEFORMAT",
+		"SAVEHIST",
+		"COLUMNS",
+		"LINES",
+		"TERM",
+		"ZDOTDIR",
+		"BASH_ENV",
+		"ENV",
+	].map((name) => name.toLowerCase()),
+);
+
+/** Whether a command takes `name` as the startup files left it. */
+export function takesStartupVariable(name: string): boolean {
+	const lower = name.toLowerCase();
+	return !KEPT_VARIABLES.has(lower) && !lower.startsWith("atomic_") && !lower.startsWith("pi_");
+}
+
+function applyStartupVariables(env: NodeJS.ProcessEnv, definitions: ShellDefinitions): void {
+	for (const variable of definitions.environment)
+		if (takesStartupVariable(variable.name)) env[environmentKey(env, variable.name)] = variable.value;
+	for (const name of definitions.removedEnvironment)
+		if (takesStartupVariable(name)) delete env[environmentKey(env, name)];
 }
 
 type Entry =
@@ -477,6 +532,7 @@ export class ShellStartupFiles {
 		return {
 			...(loaded.target.runner === "zsh" ? {} : { prefix: replayPrefix(loaded.target.runner, loaded.replayFile) }),
 			applyEnvironment: (env) => {
+				applyStartupVariables(env, loaded.definitions);
 				if (loaded.target.runner === "zsh") env.ZDOTDIR = dirname(loaded.replayFile);
 				setEnvironmentList(env, "PATH", loaded.definitions.path);
 				if (loaded.target.family === "powershell")

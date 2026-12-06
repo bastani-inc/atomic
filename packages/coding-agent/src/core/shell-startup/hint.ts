@@ -151,8 +151,8 @@ async function describeName(
 
 /**
  * The lines to add to a failed command's result: one per missing name the interactive shell defines (at most three),
- * or none. bash and zsh report a missing command with exit code 127; PowerShell with a CommandNotFoundException.
- * Names come from what the output reports and from what `command` hands to `sudo`, `timeout`, `xargs` and the like.
+ * or none. Names come from a shell's or a program's report of a name it could not run, on any failing exit, and on
+ * exit code 127 also from what `command` hands to `sudo`, `timeout`, `xargs` and the like.
  */
 export async function explainMissingCommands(
 	definitions: ShellDefinitions,
@@ -162,17 +162,20 @@ export async function explainMissingCommands(
 	commandShell: "bash" | "zsh" | "powershell",
 ): Promise<string[]> {
 	const powershell = commandShell === "powershell";
-	if (exitCode === 0 || (!powershell && exitCode !== 127)) return [];
+	if (exitCode === 0) return [];
+	// Any failure can carry a report: `sudo: python: command not found` exits with 1.
 	const reported = missingCommandNames(output, powershell);
-	// A launched name counts only as an alias or function: as a file on PATH it would have been found.
-	const launched = powershell
-		? []
-		: launchedCommandNames(command).filter(
-				(name) =>
-					!reported.includes(name) &&
-					(definitions.aliases.some((alias) => alias.name === name) ||
-						definitions.functions.some((fn) => fn.name === name)),
-			);
+	// A launched name counts only as an alias or function: as a file on PATH it would have been found. Only a shell's
+	// own "not found" status (127) says the launch itself failed.
+	const launched =
+		powershell || exitCode !== 127
+			? []
+			: launchedCommandNames(command).filter(
+					(name) =>
+						!reported.includes(name) &&
+						(definitions.aliases.some((alias) => alias.name === name) ||
+							definitions.functions.some((fn) => fn.name === name)),
+				);
 	const lines: string[] = [];
 	for (const name of [...reported, ...launched]) {
 		if (lines.length === MAX_EXPLAINED_NAMES) break;

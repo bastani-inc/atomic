@@ -50,6 +50,15 @@ export interface ShellDefinitions {
 	readonly removedAliases: readonly string[];
 	/** PowerShell functions the profiles removed. */
 	readonly removedFunctions: readonly string[];
+	/** Environment variables the startup files set or changed, with their new values. */
+	readonly environment: readonly ShellVariable[];
+	/** Environment variables the startup files removed. */
+	readonly removedEnvironment: readonly string[];
+}
+
+export interface ShellVariable {
+	readonly name: string;
+	readonly value: string;
 }
 
 /** `value` as one single-quoted bash or zsh word. */
@@ -79,6 +88,12 @@ export function bashCaptureScript(outFile: string, options: { windows: boolean }
 		`\\builtin shopt -p | while \\builtin read -r _ __atomic_flag __atomic_name; do \\builtin printf 'option\\0%s\\0%s\\0' "$__atomic_name" "$__atomic_flag"; done`,
 		`\\builtin enable -n | while \\builtin read -r _ _ __atomic_name; do \\builtin printf 'disabled\\0%s\\0\\0' "$__atomic_name"; done`,
 		`\\builtin declare -F | while \\builtin read -r _ _ __atomic_name; do \\builtin printf 'function\\0%s\\0' "$__atomic_name"; \\builtin declare -f -- "$__atomic_name"; \\builtin printf '\\0'; done`,
+		// Git Bash rewrites path-like variables for its own programs, so on Windows only PATH (above) is carried.
+		...(options.windows
+			? []
+			: [
+					`\\builtin compgen -e | while \\builtin read -r __atomic_name; do \\builtin printf 'export\\0%s\\0%s\\0' "$__atomic_name" "\${!__atomic_name}"; done`,
+				]),
 		`} >| ${posixQuote(outFile)}`,
 	].join("\n");
 }
@@ -103,6 +118,7 @@ export function zshCaptureScript(outFile: string): string {
 		`for __atomic_name __atomic_value in "\${(@)__atomic_default_options}"; do \\builtin print -rn -- default$'\\0'"$__atomic_name"$'\\0'"$__atomic_value"$'\\0'; done`,
 		`for __atomic_name in "\${(@)fpath}"; do \\builtin print -rn -- fpath$'\\0'$'\\0'"$__atomic_name"$'\\0'; done`,
 		`for __atomic_name in "\${(@k)functions}"; do \\builtin print -rn -- function$'\\0'"$__atomic_name"$'\\0'; \\builtin functions -- "$__atomic_name"; \\builtin print -rn -- $'\\0'; done`,
+		`for __atomic_name in "\${(@k)parameters[(R)*export*]}"; do \\builtin print -rn -- export$'\\0'"$__atomic_name"$'\\0'"\${(P)__atomic_name}"$'\\0'; done`,
 		`} >| ${posixQuote(outFile)}`,
 	].join("\n");
 }
@@ -116,18 +132,22 @@ export function powerShellCaptureScript(outFile: string): string {
 	return [
 		"$__atomicAliases = @{}; foreach ($__atomicItem in (Microsoft.PowerShell.Utility\\Get-Alias)) { $__atomicAliases[$__atomicItem.Name] = $__atomicItem.Definition }",
 		"$__atomicFunctions = @{}; foreach ($__atomicItem in (Microsoft.PowerShell.Management\\Get-ChildItem -LiteralPath Function:)) { $__atomicFunctions[$__atomicItem.Name] = $__atomicItem.Definition }",
+		"$__atomicEnvironment = @{}; foreach ($__atomicItem in [System.Environment]::GetEnvironmentVariables().GetEnumerator()) { $__atomicEnvironment[[string]$__atomicItem.Key] = [string]$__atomicItem.Value }",
 		"foreach ($__atomicProfile in @($PROFILE.AllUsersAllHosts, $PROFILE.AllUsersCurrentHost, $PROFILE.CurrentUserAllHosts, $PROFILE.CurrentUserCurrentHost)) {",
 		"  if ($__atomicProfile -and (Microsoft.PowerShell.Management\\Test-Path -LiteralPath $__atomicProfile)) { try { . $__atomicProfile | Microsoft.PowerShell.Core\\Out-Null } catch { } }",
 		"}",
 		"$ErrorActionPreference = 'Continue'",
 		"Microsoft.PowerShell.Core\\Set-StrictMode -Off",
-		"$__atomicRecord = [ordered]@{ path = $env:PATH; modulePath = $env:PSModulePath; aliases = @(); removedAliases = @(); functions = @(); removedFunctions = @() }",
+		"$__atomicRecord = [ordered]@{ path = $env:PATH; modulePath = $env:PSModulePath; aliases = @(); removedAliases = @(); functions = @(); removedFunctions = @(); environment = @(); removedEnvironment = @() }",
 		"$__atomicNow = @{}",
 		"foreach ($__atomicItem in (Microsoft.PowerShell.Utility\\Get-Alias)) { $__atomicNow[$__atomicItem.Name] = 1; if ($__atomicItem.Module) { continue }; if (-not $__atomicAliases.ContainsKey($__atomicItem.Name) -or $__atomicAliases[$__atomicItem.Name] -ne $__atomicItem.Definition) { $__atomicRecord.aliases += ,@($__atomicItem.Name, $__atomicItem.Definition) } }",
 		"foreach ($__atomicName in $__atomicAliases.Keys) { if (-not $__atomicNow.ContainsKey($__atomicName)) { $__atomicRecord.removedAliases += ,$__atomicName } }",
 		"$__atomicNow = @{}",
 		"foreach ($__atomicItem in (Microsoft.PowerShell.Management\\Get-ChildItem -LiteralPath Function:)) { $__atomicNow[$__atomicItem.Name] = 1; if ($__atomicItem.Module) { continue }; if (-not $__atomicFunctions.ContainsKey($__atomicItem.Name) -or $__atomicFunctions[$__atomicItem.Name] -ne $__atomicItem.Definition) { $__atomicRecord.functions += ,@($__atomicItem.Name, $__atomicItem.Definition, [string][bool]$__atomicItem.ScriptBlock.IsFilter) } }",
 		"foreach ($__atomicName in $__atomicFunctions.Keys) { if (-not $__atomicNow.ContainsKey($__atomicName)) { $__atomicRecord.removedFunctions += ,$__atomicName } }",
+		"$__atomicNow = @{}",
+		"foreach ($__atomicItem in [System.Environment]::GetEnvironmentVariables().GetEnumerator()) { $__atomicName = [string]$__atomicItem.Key; $__atomicNow[$__atomicName] = 1; if (-not $__atomicEnvironment.ContainsKey($__atomicName) -or $__atomicEnvironment[$__atomicName] -cne [string]$__atomicItem.Value) { $__atomicRecord.environment += ,@($__atomicName, [string]$__atomicItem.Value) } }",
+		"foreach ($__atomicName in $__atomicEnvironment.Keys) { if (-not $__atomicNow.ContainsKey($__atomicName)) { $__atomicRecord.removedEnvironment += ,$__atomicName } }",
 		`[System.IO.File]::WriteAllText(${powerShellQuote(outFile)}, (Microsoft.PowerShell.Utility\\ConvertTo-Json -InputObject $__atomicRecord -Depth 5 -Compress))`,
 	].join("\n");
 }
@@ -145,6 +165,8 @@ function emptyDefinitions(family: ShellFamily): {
 	functionPath: string[];
 	removedAliases: string[];
 	removedFunctions: string[];
+	environment: ShellVariable[];
+	removedEnvironment: string[];
 } {
 	return {
 		family,
@@ -157,6 +179,8 @@ function emptyDefinitions(family: ShellFamily): {
 		functionPath: [],
 		removedAliases: [],
 		removedFunctions: [],
+		environment: [],
+		removedEnvironment: [],
 	};
 }
 
@@ -204,15 +228,28 @@ export function parseBashAliasListing(text: string): ShellAlias[] {
 
 const BASH_ON = "-s";
 
-/** Parse what {@link bashCaptureScript} or {@link zshCaptureScript} wrote. */
-export function parsePosixCapture(family: "bash" | "zsh", record: string): ShellDefinitions {
+/** A name a POSIX shell can export; other entries of a process's environment pass through untouched. */
+const VARIABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Parse what {@link bashCaptureScript} or {@link zshCaptureScript} wrote. `started` is the environment the shell
+ * started with: the variables the startup files set, changed or removed are the difference.
+ */
+export function parsePosixCapture(
+	family: "bash" | "zsh",
+	record: string,
+	started: NodeJS.ProcessEnv = {},
+): ShellDefinitions {
 	const fields = record.split("\0");
 	// Every record is three NUL-terminated fields, so the text ends with a NUL and splits to one empty tail.
 	if (fields.length % 3 !== 1 || fields[fields.length - 1] !== "") throw new ShellCaptureFormatError("record");
 	const definitions = emptyDefinitions(family);
 	const userOptions = new Map<string, boolean>();
 	const defaultOptions = new Map<string, boolean>();
+	const exported = new Map<string, string>();
+	let sawExports = false;
 	for (let index = 0; index + 2 < fields.length; index += 3) {
+		if (fields[index] === "export") sawExports = true;
 		const kind = fields[index]!;
 		const name = fields[index + 1]!;
 		const value = fields[index + 2]!;
@@ -248,6 +285,9 @@ export function parsePosixCapture(family: "bash" | "zsh", record: string): Shell
 			case "function":
 				definitions.functions.push({ name, definition: value });
 				break;
+			case "export":
+				exported.set(name, value);
+				break;
 			default:
 				throw new ShellCaptureFormatError(`record kind ${kind}`);
 		}
@@ -255,6 +295,14 @@ export function parsePosixCapture(family: "bash" | "zsh", record: string): Shell
 	for (const [name, on] of userOptions) {
 		if (defaultOptions.get(name) !== on) definitions.options.push({ name, on });
 	}
+	for (const [name, value] of exported) {
+		if (started[name] !== value) definitions.environment.push({ name, value });
+	}
+	// A record without exports (Git Bash) says nothing about removals.
+	if (sawExports)
+		for (const name of Object.keys(started)) {
+			if (VARIABLE_NAME.test(name) && !exported.has(name)) definitions.removedEnvironment.push(name);
+		}
 	return definitions;
 }
 
@@ -301,5 +349,10 @@ export function parsePowerShellCapture(record: string): ShellDefinitions {
 	}
 	definitions.removedAliases.push(...stringList(fields.removedAliases));
 	definitions.removedFunctions.push(...stringList(fields.removedFunctions));
+	for (const row of rows(fields.environment)) {
+		const [name, value] = row;
+		if (name !== undefined && value !== undefined) definitions.environment.push({ name, value });
+	}
+	definitions.removedEnvironment.push(...stringList(fields.removedEnvironment));
 	return definitions;
 }

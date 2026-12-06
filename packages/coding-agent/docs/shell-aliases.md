@@ -27,14 +27,15 @@ Commands get the following definitions from your startup files:
 - **Aliases and functions:** every alias and function your startup files define.
 - **Shell options:** options that change how bash reads a command, such as `extglob`, `globstar`, or `nullglob`, and builtins turned off with `enable -n`. From zsh, every option your startup files change, except options about how the shell started, job control, and line editing.
 - **`PATH`:** the directories your startup files put on `PATH` come first, followed by the directories already on the command's `PATH`, so Atomic's own tools stay reachable. In PowerShell, `PSModulePath` is merged the same way.
+- **Environment variables:** variables your startup files set, change, or remove, such as `NVM_DIR` or `JAVA_HOME`, so functions that need them work as in your terminal. On native Windows, the `bash` tool takes only `PATH` from Git Bash.
 - **Removed PowerShell aliases:** aliases and functions your profile removes stay removed, such as the built-in `curl` alias of Windows PowerShell 5.1.
 
 Commands don't get the following:
 
-- **Other environment variables:** commands get the environment Atomic started with, so a variable you export in the terminal you start Atomic from is already there.
+- **Atomic's own variables and per-shell variables:** variables that start with `ATOMIC_` or `PI_` keep Atomic's values. Variables that describe one interactive shell, such as `PWD`, `SHLVL`, `PS1`, `PROMPT_COMMAND`, `HISTFILE`, `COLUMNS`, and `TERM`, keep the command's values.
 - **Prompt and editing setup:** prompts, completions, key bindings, and history settings.
 
-A command that sets its own `PATH`, such as `PATH=/opt/tools/bin:$PATH make`, still uses that value, because the command runs after the record loads.
+A variable that the model passes with a command still wins, and so does a command that sets its own `PATH`, such as `PATH=/opt/tools/bin:$PATH make`, because both apply after the record loads.
 
 ## Which startup files Atomic reads
 
@@ -125,8 +126,8 @@ Atomic adds at most three such lines to a command's result. For a function, the 
 Atomic treats your startup files as yours, the same way your terminal does, and keeps what they produce private:
 
 - **What startup files print:** anything a startup file prints while Atomic reads it is discarded. It never reaches a command's output, the session, or a log.
-- **Where the record lives:** Atomic keeps its record of your definitions in files only your account can read, in the session's private temporary folder, and deletes them when the session closes.
-- **What commands can see:** your aliases and functions are visible to commands, as in your terminal: `alias` and `type` print them, and the model can run those commands. Keep secrets out of aliases and functions, or define those only when `ATOMIC_SESSION_ID` is unset (see [Skip part of a startup file](#skip-part-of-a-startup-file)).
+- **Where the record lives:** Atomic keeps its record of your aliases, functions, and options in files only your account can read, in the session's private temporary folder, and deletes them when the session closes. It reads the variables your startup files export from a private file that it deletes right away, and keeps them in memory only.
+- **What commands can see:** your aliases, functions, and exported variables are visible to commands, as in your terminal: `alias`, `type`, and `env` print them, and the model can run those commands. Keep secrets out of startup files, or set them only when `ATOMIC_SESSION_ID` is unset (see [Skip part of a startup file](#skip-part-of-a-startup-file)).
 - **What the not-found line shows:** it never prints a function's body or your `PATH`. It shows an alias's value only when the value has no `=`, `$`, quotes, or backquotes and is 80 characters or shorter; otherwise it tells you to run `alias NAME` to see it.
 
 ## Run shell code before every command
