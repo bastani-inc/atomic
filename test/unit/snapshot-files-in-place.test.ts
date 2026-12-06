@@ -733,6 +733,103 @@ describe("making a live worktree hold an earlier version's files in place", () =
 		assert.equal(statSync(live).mode & 0o777, 0o750);
 	});
 
+	test.skipIf(!posix)(
+		"a folder whose permissions a program changes while its files are restored keeps them",
+		async () => {
+			const earlier = folder("atomic-files-earlier-");
+			const live = folder("atomic-files-live-");
+			write(join(earlier, "dir/a.txt"), "v1\n");
+			write(join(live, "dir/a.txt"), "v2\n", 1_800_000_000);
+			chmodSync(join(earlier, "dir"), 0o755);
+			chmodSync(join(live, "dir"), 0o755);
+
+			const report = await makeTreeMatch(earlier, live, {
+				saved: savedCopy(live),
+				keep: (relPath) => {
+					if (relPath === "dir/a.txt") chmodSync(join(live, "dir"), 0o700);
+					return false;
+				},
+			});
+
+			assert.equal(statSync(join(live, "dir")).mode & 0o777, 0o700, "the program's change stays");
+			assert.ok(report.kept.includes("dir"));
+			assert.equal(readFileSync(join(live, "dir/a.txt"), "utf8"), "v1\n");
+		},
+	);
+
+	test.skipIf(!posix)(
+		"a link's name taken by a program right before the link is made is left to the program",
+		async () => {
+			const earlier = folder("atomic-files-earlier-");
+			const live = folder("atomic-files-live-");
+			symlinkSync("target", join(earlier, "current"));
+			write(join(earlier, "app.js"), "v1\n");
+
+			const report = await makeTreeMatch(earlier, live, {
+				saved: savedCopy(live),
+				keep: (relPath) => {
+					if (relPath === "current") write(join(live, "current"), "made by a program\n");
+					return false;
+				},
+			});
+
+			assert.deepEqual(report.kept, ["current"]);
+			assert.equal(readFileSync(join(live, "current"), "utf8"), "made by a program\n");
+			assert.equal(report.written, 1, "app.js only");
+		},
+	);
+
+	test.skipIf(!posix)("each link made counts as written", async () => {
+		const earlier = folder("atomic-files-earlier-");
+		const live = folder("atomic-files-live-");
+		symlinkSync("a", join(earlier, "first"));
+		symlinkSync("b", join(earlier, "second"));
+
+		const report = await makeTreeMatch(earlier, live, { saved: savedCopy(live), keep: () => false });
+
+		assert.equal(report.written, 2);
+		assert.equal(readlinkSync(join(live, "second")), "b");
+	});
+
+	test.skipIf(!unprivileged)(
+		"a folder Atomic may not open fails the restore with that reason, not as a swapped folder",
+		async () => {
+			const earlier = folder("atomic-files-earlier-");
+			const live = folder("atomic-files-live-");
+			write(join(earlier, "dir/a.txt"), "v1\n");
+			write(join(live, "dir/a.txt"), "v2\n", 1_800_000_000);
+			const saved = savedCopy(live);
+			chmodSync(join(live, "dir"), 0o000);
+
+			try {
+				await assert.rejects(
+					makeTreeMatch(earlier, live, { saved, keep: () => false }),
+					(error: { code?: string }) => error.code === "EACCES",
+				);
+				chmodSync(live, 0o000);
+				await assert.rejects(
+					makeTreeMatch(earlier, live, { saved, keep: () => false }),
+					(error: { code?: string }) => error.code === "EACCES",
+				);
+			} finally {
+				chmodSync(live, 0o755);
+				chmodSync(join(live, "dir"), 0o755);
+			}
+		},
+	);
+
+	test("differences skip the named private folder only at the top of the worktree", async () => {
+		const earlier = folder("atomic-files-earlier-");
+		const live = folder("atomic-files-live-");
+		mkdirSync(join(earlier, "sub"));
+		write(join(live, ".atomic-restore-files-x/kept.txt"), "private\n");
+		write(join(live, "sub/.atomic-restore-files-x"), "a file of the person's\n");
+
+		assert.deepEqual(await treeDifferences(earlier, live, { skipTop: ".atomic-restore-files-x" }), [
+			"sub/.atomic-restore-files-x",
+		]);
+	});
+
 	test("differences name a folder that is a file, other folder permissions, another link target and another size", async () => {
 		const earlier = folder("atomic-files-earlier-");
 		const live = folder("atomic-files-live-");

@@ -73,8 +73,11 @@ vi.mock("../../packages/coding-agent/src/core/tasks/stop-all.ts", async (importO
 const { SnapshotError, changeFolderCommand, commandInFolder, quoteShellWord } = await import(
 	"../../packages/coding-agent/src/core/snapshots/index.js"
 );
-const { beginSessionRestoreFiles, saveSnapshotAtSessionEnd } = await import(
+const { beginSessionRestoreFiles, openSessionSnapshots, saveSnapshotAtSessionEnd } = await import(
 	"../../packages/coding-agent/src/core/agent-session-snapshots.js"
+);
+const { readRestoreFilesMarker, resolveWorktreeStateDir, writeChainMarker, writeRestoreFilesMarker } = await import(
+	"../../packages/coding-agent/src/core/snapshots/markers.js"
 );
 
 const tempDirs: string[] = [];
@@ -484,7 +487,7 @@ describe("the save a session makes when its person ends it", () => {
 	});
 
 	test("a save that had to detach the worktree from under its shell says how to see the worktree again", async () => {
-		const { cwd, session: s } = await session({ folder: "my work" });
+		const { cwd, session: s, snapshotEvents } = await session({ folder: "my work" });
 		store.outcomes = [{ ...saved(5), forcedWhileInUse: ["zsh (pid 2365)"] }];
 
 		const outcome = await saveSnapshotAtSessionEnd(s);
@@ -494,6 +497,10 @@ describe("the save a session makes when its person ends it", () => {
 			outcome?.notice,
 			`Your shell is still in the folder the worktree was detached from to save it; run \`${changeFolderCommand(cwd)}\` to see the worktree again.`,
 		);
+		// Said once, after the screen stopped: the saved event carries no second copy with "after you quit".
+		const savedEvents = snapshotEvents().filter((event) => event.type === "snapshot_saved");
+		assert.equal(savedEvents.length, 1);
+		assert.equal(savedEvents[0]?.type === "snapshot_saved" ? savedEvents[0].notice : "", undefined);
 	});
 
 	test("a save that found files written into the worktree while it was detached says where they are kept", async () => {
@@ -604,6 +611,55 @@ describe("the save a session makes when its person ends it", () => {
 			),
 			outcome?.notice,
 		);
+	});
+
+	test("an open that brings the worktree back from storage forgets a stopped restore of files; one that finds it as it was reports it", async () => {
+		const cwd = makeTempDir("atomic-open-stopped-restore-cwd-");
+		const agentDir = makeTempDir("atomic-open-stopped-restore-agent-");
+		const snapshots = {
+			on: true,
+			storage: pathToFileURL(makeTempDir("atomic-open-stopped-restore-store-")).href,
+			imageDir: makeTempDir("atomic-open-stopped-restore-images-"),
+		};
+		const { stateDir } = await resolveWorktreeStateDir(snapshots.imageDir, cwd);
+		// The worktree's record of its chain, which the stopped restore must belong to.
+		await writeChainMarker(stateDir, {
+			version: 2,
+			chain: "c",
+			generation: 3,
+			snapshotId: "s3",
+			baseId: "b",
+			baseRawSha256: "a".repeat(64),
+			manifestSha256: "",
+			imagePath: join(snapshots.imageDir, "worktree.img"),
+		} as Parameters<typeof writeChainMarker>[1]);
+		const stopped = {
+			version: 1 as const,
+			chain: "c",
+			targetGeneration: 2,
+			previousGeneration: 1,
+			startedAt: new Date().toISOString(),
+		};
+		const open = () =>
+			openSessionSnapshots({
+				cwd,
+				agentDir,
+				sessionManager: SessionManager.inMemory(cwd),
+				snapshots,
+				signal: undefined,
+			});
+		const opened = { snapshotId: "s3", chain: "c", generation: 3, baseId: "b" };
+
+		await writeRestoreFilesMarker(stateDir, stopped);
+		store.openOutcome = { status: "current", ...opened };
+		const current = await open();
+		assert.match(current.notice ?? "", /to version 2 stopped part way/u);
+		assert.deepEqual(await readRestoreFilesMarker(stateDir), stopped, "kept until the person finishes or goes back");
+
+		store.openOutcome = { status: "restored", ...opened };
+		const restored = await open();
+		assert.doesNotMatch(restored.notice ?? "", /stopped part way/u);
+		assert.equal(await readRestoreFilesMarker(stateDir), undefined, "the files are a saved version, whole");
 	});
 
 	test("a cause the session reported when it opened is not reported again when it ends", async () => {
