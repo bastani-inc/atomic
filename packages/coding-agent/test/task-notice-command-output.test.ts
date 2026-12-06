@@ -7,7 +7,12 @@ import type { SessionManager } from "../src/core/session-manager.js";
 import type { AgentTaskHost } from "../src/core/tasks/agent-adapter.js";
 import { pendingTaskCompletionIntents, TASK_COMPLETION_MESSAGE_TYPE } from "../src/core/tasks/completion.js";
 import type { OperationId, TaskId } from "../src/core/tasks/contracts.js";
-import { type SettledShell, SettledShells } from "../src/core/tasks/settled-shells.js";
+import {
+	type SettledShell,
+	SettledShellPool,
+	SettledShells,
+	SHELL_OUTPUT_NOT_KEPT,
+} from "../src/core/tasks/settled-shells.js";
 import type { BashToolDetails } from "../src/core/tools/bash.js";
 import { createHarness, type Harness } from "./suite/harness.js";
 
@@ -155,6 +160,53 @@ test("a foreground shell whose record is evicted before its notice would be buil
 	assert.deepEqual(noticeTexts(sessionManager), [], "its tool call already returned the result");
 });
 
+test("a shell notice whose output was dropped past the memory budget, with its task gone, says the output was not kept", async () => {
+	const harness = await chat();
+	harness.setResponses([fauxAssistantMessage("Noted.")]);
+	const { session, sessionManager } = harness;
+	const host = session.getAgentTaskHost();
+	const id = await startBackground(session);
+	const held = holdIntentSaves(sessionManager);
+	// Past the budget the store keeps only the command; the owner has removed the task too.
+	vi.spyOn(SettledShells.prototype, "read").mockReturnValue(undefined);
+	vi.spyOn(SettledShells.prototype, "droppedCommand").mockReturnValue(command);
+	await finish(session, id);
+	await held.saving;
+	evict(host, id);
+	held.release();
+
+	await vi.waitFor(() => assert.equal(noticeTexts(sessionManager).length, 1), { timeout: 15_000 });
+	await vi.waitFor(() => assert.equal(harness.faux.state.callCount, 1), { timeout: 15_000 });
+	await session.agent.waitForIdle();
+	const [notice] = noticeTexts(sessionManager);
+	assert.ok(notice?.includes("Output not kept"), `the notice says its output was not kept: ${notice}`);
+	assert.ok(notice?.includes(command.slice(0, 20)), `the notice names the command: ${notice}`);
+});
+
+test("a shell notice lets go of its kept output once it is handed over, before it is acknowledged", async () => {
+	const harness = await chat();
+	harness.setResponses([fauxAssistantMessage("Noted.")]);
+	const { session, sessionManager } = harness;
+	const internal = session as unknown as AgentSessionInternalSurface;
+	const acknowledging = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const append = sessionManager.appendCustomEntries.bind(sessionManager);
+	vi.spyOn(sessionManager, "appendCustomEntries").mockImplementation(async (entries) => {
+		if (entries.some((entry) => entry.customType === "task-completion-ack")) {
+			acknowledging.resolve();
+			await release.promise;
+		}
+		return append(entries);
+	});
+	await finish(session, await startBackground(session));
+	await acknowledging.promise;
+
+	assert.equal(noticeTexts(sessionManager).length, 1, "the notice is in the transcript");
+	assert.equal(internal._settledShells?.kept, 0, "its output is no longer kept while its acknowledgement waits");
+	release.resolve();
+	await session.agent.waitForIdle();
+});
+
 test("once shell notices are delivered or skipped, nothing is kept for them", async () => {
 	const harness = await chat();
 	harness.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("Noted.")));
@@ -201,13 +253,33 @@ test.each([
 			await reads[index]!.promise;
 			await Promise.resolve();
 		}
-		await vi.waitFor(() => assert.equal(shells.size, 2));
+		await vi.waitFor(() => assert.equal(shells.droppedCommand("settled-2"), "t2"));
 
 		assert.deepEqual(await shells.read("settled-0"), shell("t0", "12345678"));
 		assert.deepEqual(await shells.read("settled-1"), shell("t1", "12345678"));
 		assert.equal(shells.read("settled-2"), undefined);
 	},
 );
+
+test("the shell output kept across every session of a process stays within the process budget", async () => {
+	const pool = new SettledShellPool(20);
+	const first = new SettledShells(100, pool);
+	const second = new SettledShells(100, pool);
+	first.keep("first-0", Promise.resolve(shell("t0", "12345678")));
+	await first.read("first-0");
+	second.keep("second-0", Promise.resolve(shell("t1", "12345678")));
+	await second.read("second-0");
+	second.keep("second-1", Promise.resolve(shell("t2", "12345678")));
+	await vi.waitFor(() => assert.equal(second.read("second-1"), undefined));
+
+	assert.equal(pool.used, 20);
+	assert.deepEqual(await first.read("first-0"), shell("t0", "12345678"));
+	assert.deepEqual(await second.read("second-0"), shell("t1", "12345678"));
+	assert.equal(second.droppedCommand("second-1"), "t2", "the dropped shell keeps its command for its notice");
+	second.forget("second-1");
+	assert.equal(second.droppedCommand("second-1"), undefined);
+	assert.ok(SHELL_OUTPUT_NOT_KEPT.startsWith("Output not kept"));
+});
 
 test("a delivered shell notice lets go of its output, and a failed read keeps nothing", async () => {
 	const shells = new SettledShells();
