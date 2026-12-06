@@ -173,6 +173,41 @@ describe("converting failures into snapshot errors", () => {
 		assert.equal(toSnapshotError(storeError("throttled")).conflict, undefined);
 	});
 
+	test("a read stopped because the object changed under it is a retryable I/O error, not a chain conflict", () => {
+		for (const operation of ["head", "get", "getToFile", "list"]) {
+			const changed = toSnapshotError(
+				new SnapshotStoreError({
+					code: "precondition-failed",
+					storageUrl: "az://acct/container/prefix",
+					key: "data/sha256/6e/6ea6edf8",
+					operation,
+					summary: `Precondition failed during ${operation}`,
+					hint: "The target object already exists or its ETag changed concurrently.",
+				}),
+			);
+			assert.equal(changed.code, "io", operation);
+			assert.equal(changed.retryable, true, operation);
+			assert.equal(changed.conflict, undefined, operation);
+			assert.equal(
+				changed.message,
+				'"data/sha256/6e/6ea6edf8" in snapshot storage changed while Atomic was reading it, so the read stopped. ' +
+					"Run the command again.",
+				operation,
+			);
+		}
+		const headWrite = toSnapshotError(
+			new SnapshotStoreError({
+				code: "precondition-failed",
+				storageUrl: "az://acct/container/prefix",
+				operation: "compareAndSwapHead",
+				summary: "Precondition failed during compareAndSwapHead",
+				hint: "Another writer moved the head.",
+			}),
+		);
+		assert.equal(headWrite.code, "chain-conflict");
+		assert.equal(headWrite.conflict, "head-advanced");
+	});
+
 	test("native blockdiff failures name a wrong base or a corrupt diff, and other errors become plain I/O errors", () => {
 		const sizeMismatch = toSnapshotError(nativeError("BASE_SIZE_MISMATCH", "base is 4096 bytes, expected 8192"));
 		assert.equal(sizeMismatch.code, "wrong-base");

@@ -160,6 +160,12 @@ export function cannotWriteMessage(path: unknown, reason: string): string {
 	);
 }
 
+/**
+ * Storage operations that only read. A precondition that fails during one means the object changed while it was read
+ * (a save elsewhere re-stamped it, for example), not that another machine moved a chain's head.
+ */
+const STORE_READ_OPERATIONS: ReadonlySet<string> = new Set(["head", "get", "getToFile", "list"]);
+
 /** Converts storage, config, native blockdiff, or OS errors into the unified `SnapshotError` contract. */
 export function toSnapshotError(error: unknown): SnapshotError {
 	if (error instanceof SnapshotError) return error;
@@ -172,6 +178,16 @@ export function toSnapshotError(error: unknown): SnapshotError {
 		});
 	}
 	if (isSnapshotStoreError(error)) {
+		if (error.code === "precondition-failed" && STORE_READ_OPERATIONS.has(error.operation ?? "")) {
+			return new SnapshotError({
+				code: "io",
+				message:
+					`${error.key === undefined ? "An object" : `"${error.key}"`} in snapshot storage changed while Atomic was ` +
+					"reading it, so the read stopped. Run the command again.",
+				retryable: true,
+				cause: error,
+			});
+		}
 		const codeMap: Record<string, SnapshotErrorCode> = {
 			"credentials-missing": "credentials-missing",
 			"credentials-invalid": "credentials-invalid",
