@@ -67,29 +67,37 @@ jobs:
         with:
           node-version-file: package.json
           package-manager-cache: false
-      - name: Week for the native bindings cache key
-        id: week
+      # Every Rust step below runs the release rust-toolchain.toml pins, for the host only: RUSTUP_TOOLCHAIN skips
+      # the cross-compile targets and editor components the file lists for contributors.
+      - name: Rust release from rust-toolchain.toml
+        id: rust-release
         shell: bash
-        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+        run: |
+          release="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          test -n "$release"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "RUSTUP_TOOLCHAIN=$release" >> "$GITHUB_ENV"
       - name: Restore native bindings built from these sources
         id: natives
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: packages/natives/native/*.node
-          key: atomic-natives-linux-x64-${{ steps.week.outputs.week }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
+          path: |
+            packages/natives/native/*.node
+            packages/natives/native/*.node.build.json
+          key: atomic-natives-linux-x64-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
       - id: rust
         if: steps.natives.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         continue-on-error: true
         timeout-minutes: 4
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust-release.outputs.release }}
       - name: Retry Rust toolchain install
         if: steps.rust.outcome == 'failure'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         timeout-minutes: 4
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust-release.outputs.release }}
       - name: Configure Namespace dependency and Rust build cache
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
@@ -151,11 +159,14 @@ jobs:
           key: bun-packages-${{ steps.bun.outputs.bun-version }}-linux-x64-${{ hashFiles('package-lock.json') }}
           restore-keys: |
             bun-packages-${{ steps.bun.outputs.bun-version }}-linux-x64-
+      # With --use-staged-natives, build-binaries.sh packs the binding the cache restored, once its build record checks
+      # out, and builds it only on a miss, when the steps above installed Rust. Without the flag it would build the
+      # binding on a hit too, with no Rust installed.
       - name: Build native release binary
         shell: bash
         env:
           BUN_INSTALL_CACHE_DIR: ${{ runner.temp }}/bun-compile-targets
-        run: ./scripts/build-binaries.sh --skip-install --skip-package-build --offline-model-data --platform linux-x64
+        run: ./scripts/build-binaries.sh --use-staged-natives --skip-install --skip-package-build --offline-model-data --platform linux-x64
       - name: Unpack the release archive
         shell: bash
         run: |
