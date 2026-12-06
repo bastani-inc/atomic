@@ -10,7 +10,22 @@ import { openSnapshotObjectStore } from "../../packages/coding-agent/src/core/sn
 import { sha256Bytes } from "../../packages/coding-agent/src/core/snapshot-storage/stream-utils.js";
 import { dataObjectKey } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
 
-const hooks = vi.hoisted(() => ({ afterUtimes: undefined as (() => void) | undefined }));
+const hooks = vi.hoisted(() => ({
+	afterUtimes: undefined as (() => void) | undefined,
+	nativeModuleMissing: false,
+}));
+
+vi.mock("../../packages/coding-agent/src/core/snapshots/native-blockdiff.js", async (importOriginal) => {
+	const original =
+		await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/native-blockdiff.js")>();
+	return {
+		...original,
+		loadNativeBlockdiff() {
+			if (hooks.nativeModuleMissing) throw new Error("Cannot find module '@bastani/atomic-natives'");
+			return original.loadNativeBlockdiff();
+		},
+	};
+});
 
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const original = await importOriginal<typeof import("node:fs/promises")>();
@@ -44,6 +59,7 @@ describe("touching an object in a file:// store", () => {
 	beforeEach(async () => {
 		dir = await mkdtemp(join(tmpdir(), "atomic-local-touch-"));
 		hooks.afterUtimes = undefined;
+		hooks.nativeModuleMissing = false;
 	});
 
 	afterEach(async () => {
@@ -57,22 +73,36 @@ describe("touching an object in a file:// store", () => {
 			agentDir: join(dir, "agent"),
 		});
 
-	it("refuses bytes that changed right after an earlier touch set the object's times, from a new store too", async () => {
+	async function storedObject() {
 		const store = await open();
 		const bytes = new TextEncoder().encode("the bytes of a stored base object ".repeat(64));
 		const sha256 = sha256Bytes(bytes);
 		const key = dataObjectKey(sha256);
 		await store.putIfAbsent(key, bytes, { sha256, size: bytes.byteLength });
-		const path = join(dir, "store", ...key.split("/"));
+		return { store, sha256, key, path: join(dir, "store", ...key.split("/")) };
+	}
 
+	const refusesChangedBytes = (error: unknown) =>
+		error instanceof SnapshotStoreError &&
+		error.code === "corrupt" &&
+		/Checksum mismatch touching/u.test(error.message);
+
+	for (const nativeModuleMissing of [false, true]) {
+		it(`re-stamps an intact object and refuses a changed one${nativeModuleMissing ? " without Atomic's native module" : ""}`, async () => {
+			hooks.nativeModuleMissing = nativeModuleMissing;
+			const { store, sha256, key, path } = await storedObject();
+			assert.equal(await store.touch(key, { expectedSha256: sha256 }), true);
+			flipByte(path, 10);
+			await assert.rejects(store.touch(key, { expectedSha256: sha256 }), refusesChangedBytes);
+		});
+	}
+
+	it("refuses bytes that changed right after an earlier touch set the object's times, from a new store too", async () => {
+		const { store, sha256, key, path } = await storedObject();
 		hooks.afterUtimes = () => flipByte(path, 10);
 		assert.equal(await store.touch(key, { expectedSha256: sha256 }), true);
 		assert.equal(hooks.afterUtimes, undefined, "the bytes changed during the first touch");
 
-		const refusesChangedBytes = (error: unknown) =>
-			error instanceof SnapshotStoreError &&
-			error.code === "corrupt" &&
-			/Checksum mismatch touching/u.test(error.message);
 		await assert.rejects((await open()).touch(key, { expectedSha256: sha256 }), refusesChangedBytes);
 		await assert.rejects(store.touch(key, { expectedSha256: sha256 }), refusesChangedBytes);
 	});
