@@ -116,6 +116,20 @@ export function loadNativeSearchBinding(): NativeBinding | null {
 	}
 }
 
+let cachedBindingPath: string | false | null = null;
+
+/** The file a worker thread loads to run the same native search engine; `undefined` where it cannot be found. */
+export function nativeSearchBindingPath(): string | undefined {
+	if (cachedBindingPath === null) {
+		try {
+			cachedBindingPath = createModuleRequire(import.meta.url).resolve("@bastani/atomic-natives");
+		} catch {
+			cachedBindingPath = false;
+		}
+	}
+	return cachedBindingPath || undefined;
+}
+
 export function invalidateNativeSearchCache(path?: string): void {
 	loadNativeSearchBinding()?.invalidateFsScanCache?.(path ?? null);
 }

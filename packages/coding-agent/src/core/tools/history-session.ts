@@ -20,13 +20,14 @@ import { nextHistoryTurn } from "./history-pacer.ts";
 import {
 	type MultilineSpan,
 	matchLinesInWorker,
+	matchLinesNativeInWorker,
 	matchMultilineInWorker,
 	renderRawEntryInWorker,
 	type WorkerOutlineInfo,
 } from "./history-regex-worker.js";
 import { entryLines, timestamp } from "./history-transcript.js";
 import { formatSearchTextLine, type InternalSearchRequest, normalizeSearchPattern } from "./resource-selectors.ts";
-import { loadNativeSearchBinding } from "./search-native.ts";
+import { loadNativeSearchBinding, type NativeTextSearchOptions, nativeSearchBindingPath } from "./search-native.ts";
 
 export interface HistoryBudget {
 	readonly bytes: number;
@@ -61,6 +62,12 @@ export const HISTORY_TEXT_FORMAT = 3;
 export const MAX_MATCHES_PER_SESSION = 10;
 
 const SLICE_MS = 2;
+/**
+ * The longest a batch of lines may take the native search engine on this thread before the search matches its later
+ * batches on a pattern worker. Literal and simple patterns take a hundredth of it on 64 KB; patterns with Unicode classes,
+ * such as `\d`, can take several milliseconds, which every other history call and session would wait for.
+ */
+const NATIVE_ON_THREAD_MS = 0.5;
 const PROGRESS_FLOOR_MS = 250;
 const STORE_WAIT_MIN_MS = 15;
 const NOTE_RESERVE_BYTES = 600;
@@ -89,6 +96,9 @@ const WINDOW_CUT_LINE = "\u0001";
 const utf8Decoder = new TextDecoder();
 
 export type BudgetStop = "byte" | "row" | "scan" | "time";
+
+/** Set once a pattern worker could not load the native search engine: batches then stay on this thread. */
+let nativeWorkerUnavailable = false;
 
 export class HistoryDeadlineError extends Error {
 	constructor() {
@@ -1289,6 +1299,8 @@ class SessionSearcher {
 	private readonly checkpoints: SearchCheckpoint[] = [];
 	private windowCut = false;
 	private windowRowsLeft = WINDOW_MAX_SEQS + 2 * CONTEXT_SPAN_SEQS;
+	/** Whether a batch took the native engine longer than {@link NATIVE_ON_THREAD_MS} here: later ones go to a worker. */
+	private nativeOffThread = false;
 
 	constructor(search: SessionSearchRequest) {
 		this.search = search;
@@ -1792,18 +1804,33 @@ class SessionSearcher {
 			const joined = lines.join("\n");
 			const safeText = this.engine === "native-only" ? joined.replaceAll("\0", "\ufffd") : joined;
 			if (!safeText.includes("\0")) {
-				try {
-					const native = loadNativeSearchBinding()?.search?.(safeText, {
-						pattern: this.normalized.pattern,
-						ignoreCase: this.ignoreCase,
-						multiline: false,
-						contextBefore: 0,
-						contextAfter: 0,
-					});
-					if (native && !native.error) {
-						return native.matches.map((match) => match.lineNumber - 1);
-					}
-				} catch {}
+				const options: NativeTextSearchOptions = {
+					pattern: this.normalized.pattern,
+					ignoreCase: this.ignoreCase,
+					multiline: false,
+					contextBefore: 0,
+					contextAfter: 0,
+				};
+				const nativePath = this.nativeOffThread ? nativeSearchBindingPath() : undefined;
+				const offThread =
+					nativePath === undefined || nativeWorkerUnavailable
+						? undefined
+						: await matchLinesNativeInWorker(safeText, options, nativePath, budget.remainingMs(), budget.signal);
+				if (offThread !== undefined && "timedOut" in offThread) return "timedOut";
+				if (offThread !== undefined && "lineNumbers" in offThread)
+					return offThread.lineNumbers.map((lineNumber) => lineNumber - 1);
+				if (offThread !== undefined && "unavailable" in offThread) nativeWorkerUnavailable = true;
+				if (offThread === undefined || "unavailable" in offThread) {
+					try {
+						const started = performance.now();
+						const native = loadNativeSearchBinding()?.search?.(safeText, options);
+						// A pattern this slow on this thread is matched on a pattern worker from the next batch on.
+						if (performance.now() - started > NATIVE_ON_THREAD_MS) this.nativeOffThread = true;
+						if (native && !native.error) {
+							return native.matches.map((match) => match.lineNumber - 1);
+						}
+					} catch {}
+				}
 			}
 			if (this.engine === "native-only") return [];
 		}
