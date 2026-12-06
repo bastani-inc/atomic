@@ -124,7 +124,7 @@ The following RPC commands manage worktree snapshots for the active session:
 | `rollback_snapshot` | Restores an earlier generation (`to`: generation number or snapshot ID) and publishes a new head at `head + 1` after mount succeeds. |
 | `fork_snapshot` | Starts generation 1 of a new chain from a stored generation (`fromChain`) or the current local worktree (`newChain: true`). |
 
-Atomic streams three snapshot events over stdout: `snapshot_saved` (with optional `notice` once per session if free disk space drops below `lowDiskSpace`), `snapshot_save_failed` (emitted once per error code with optional `notice` and `report.error` including `code`, `message`, `retryable`, and optional `conflict`), and `snapshot_restored` (emitted once per session after subscribing with the open restore report and optional `notice`). See [Worktree snapshots reference](/worktree-snapshots/reference) for exact request and response schemas.
+Atomic streams three snapshot events over stdout: `snapshot_saved` (with optional `notice` once per session if free disk space drops below `lowDiskSpace`, or when a save detached the worktree from under the shell that started Atomic), `snapshot_save_failed` (emitted once per error code with optional `notice` and `report.error` including `code`, `message`, `retryable`, and optional `conflict`), and `snapshot_restored` (emitted once per session after subscribing with the open restore report and optional `notice`). See [Worktree snapshots reference](/worktree-snapshots/reference) for exact request and response schemas.
 
 ## Shutdown and signals
 

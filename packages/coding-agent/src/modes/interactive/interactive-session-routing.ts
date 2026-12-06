@@ -4,6 +4,7 @@ import {
 	interruptedRestoreChoicesText,
 	type RestoreFilesAfter,
 	restoreFilesResultText,
+	sessionSnapshotWorktree,
 } from "../../core/agent-session-snapshots.js";
 import type { FilesRestoreError } from "../../core/agent-session-tree.ts";
 import { isResumeFailure } from "../../core/resume/failure.ts";
@@ -11,10 +12,11 @@ import { acquireLiveSessionClaim } from "../../core/session-claims.js";
 import type { SessionInfo } from "../../core/session-manager.ts";
 import { SessionAlreadyOpenError } from "../../core/session-manager-errors.js";
 import { createSessionId } from "../../core/session-manager-validation.ts";
-import type { RestoreFilesReport } from "../../core/snapshots/index.js";
+import { commandInFolder, quoteShellWord, type RestoreFilesReport } from "../../core/snapshots/index.js";
 import { canonicalizePathAsync } from "../../utils/paths.ts";
 import { loadOnDemand } from "../../utils/updated-install.ts";
-import { withHostProjectTrustPrompt } from "../interactive-engine/extension-ui-bridge.ts";
+import { leaveWorktreeFolder, returnToWorktreeFolder } from "../interactive-engine/engine-folder.ts";
+import { runsInteractiveEngine, withHostProjectTrustPrompt } from "../interactive-engine/extension-ui-bridge.ts";
 import { promptHandle } from "./agent-view/agent-drafts.ts";
 import { mountIdleStatus } from "./components/idle-status.ts";
 import { awaitFirstContent } from "./components/prompt-slot.ts";
@@ -78,6 +80,38 @@ export function showFilesRestoreOutcome(
 				? `The files weren't restored, and nothing in the worktree changed: ${message.replace(/\.?$/u, ".")} To try again, open /tree, select the point you went to, and choose Restore files.`
 				: `Restoring the files stopped part way: ${message.replace(/\.?$/u, ".")} Some files are from the restored version and some from before. ${interruptedRestoreChoicesText(previousGeneration, after)}`,
 		);
+	}
+}
+
+/**
+ * Runs `restore`, a move that restores files, with the terminal UI out of the worktree while the restore's saves detach
+ * it (macOS and Windows): it stops watching git there and, when an engine runs the session, leaves the folder, since
+ * either keeps Windows from detaching it. Afterwards it goes back in once the worktree is mounted again, and says so
+ * when it isn't.
+ */
+export async function outsideWorktreeWhileRestoring<T>(
+	mode: InteractiveModeBase,
+	restore: () => Promise<T>,
+): Promise<T> {
+	const worktree = await sessionSnapshotWorktree(mode.session);
+	if (worktree?.saveMayDetach !== true) return await restore();
+	mode.footerDataProvider.pauseGitWatching();
+	// A session in this process moves it out of the folder for each save itself; an engine's host leaves on its own.
+	const left = runsInteractiveEngine(mode.runtimeHost) && leaveWorktreeFolder(worktree);
+	try {
+		return await restore();
+	} finally {
+		if (!left || (await returnToWorktreeFolder({ checkMount: true })) === "back") {
+			mode.footerDataProvider.resumeGitWatching();
+		} else {
+			const mountAgain = commandInFolder(
+				dirname(worktree.folder),
+				`atomic snapshots restore --chain ${quoteShellWord(worktree.chain)} --into ${quoteShellWord(worktree.folder)}`,
+			);
+			mode.showWarning(
+				`Atomic can't confirm that the worktree at "${worktree.folder}" is mounted again after restoring files. To mount it again, quit Atomic and run \`${mountAgain}\`.`,
+			);
+		}
 	}
 }
 
@@ -268,9 +302,10 @@ InteractiveModeBase.prototype.showTreeSelector = async function (
 						return;
 					}
 					try {
-						showFilesRestoreOutcome(this, await this.session.navigateTree(entryId, { restoreFiles: true }), {
-							here: this.sessionManager.getCwd(),
-						});
+						const result = await outsideWorktreeWhileRestoring(this, () =>
+							this.session.navigateTree(entryId, { restoreFiles: true }),
+						);
+						showFilesRestoreOutcome(this, result, { here: this.sessionManager.getCwd() });
 					} catch (error) {
 						this.showError(error instanceof Error ? error.message : String(error));
 					}
@@ -353,11 +388,13 @@ InteractiveModeBase.prototype.showTreeSelector = async function (
 
 				try {
 					await this.ensureDeferredStartupComplete();
-					const result = await this.session.navigateTree(entryId, {
-						summarize: wantsSummary,
-						customInstructions,
-						...(restoreFiles ? { restoreFiles } : {}),
-					});
+					const move = () =>
+						this.session.navigateTree(entryId, {
+							summarize: wantsSummary,
+							customInstructions,
+							...(restoreFiles ? { restoreFiles } : {}),
+						});
+					const result = restoreFiles ? await outsideWorktreeWhileRestoring(this, move) : await move();
 
 					if (result.aborted) {
 						// Summarization aborted - re-show tree selector with same selection
