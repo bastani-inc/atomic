@@ -723,19 +723,41 @@ export class TaskCompletionOutbox {
 		return this.legacy.has(envelope.completionId) ? undefined : envelope.launchedBy;
 	}
 
-	/** Saves `entries` for each session of `envelopes` in one write per session, in order; the first failure rejects. */
+	/**
+	 * Saves `entries` for each session of `envelopes` in one write per session, and resolves with the envelopes whose
+	 * write failed. The writes go together: writes to many sessions share the store's commits, as one write did when
+	 * every record was in this session (#7111).
+	 */
 	private async appendBySession(
 		envelopes: readonly TaskCompletionEnvelope[],
 		entry: (envelope: TaskCompletionEnvelope) => { readonly customType: string; readonly data?: unknown },
-	): Promise<void> {
-		const bySession = new Map<string | undefined, TaskCompletionEnvelope[]>();
-		for (const envelope of envelopes) {
-			const key = this.recordsKey(envelope);
+	): Promise<ReadonlySet<TaskCompletionEnvelope>> {
+		const unsaved = new Set<TaskCompletionEnvelope>();
+		await Promise.all(
+			[...this.bySession(envelopes, (envelope) => envelope)].map(async ([key, group]) => {
+				try {
+					await (await this.records(key)).appendCustomEntries(group.map(entry));
+				} catch {
+					for (const envelope of group) unsaved.add(envelope);
+				}
+			}),
+		);
+		return unsaved;
+	}
+
+	/** `items` by the session that keeps the records of each one's envelope, in order. */
+	private bySession<T>(
+		items: readonly T[],
+		envelopeOf: (item: T) => TaskCompletionEnvelope,
+	): Map<string | undefined, T[]> {
+		const bySession = new Map<string | undefined, T[]>();
+		for (const item of items) {
+			const key = this.recordsKey(envelopeOf(item));
 			const group = bySession.get(key);
-			if (group === undefined) bySession.set(key, [envelope]);
-			else group.push(envelope);
+			if (group === undefined) bySession.set(key, [item]);
+			else group.push(item);
 		}
-		for (const [key, group] of bySession) await (await this.records(key)).appendCustomEntries(group.map(entry));
+		return bySession;
 	}
 	private readonly entries = new Map<string, TaskCompletionEnvelope>();
 	private readonly restored = new Set<string>();
@@ -1019,17 +1041,15 @@ export class TaskCompletionOutbox {
 	private async settleInterruptedFallbacks(): Promise<void> {
 		if (this.replaced.size > 0) {
 			const replaced = [...this.replaced.values()];
-			try {
-				await this.appendBySession(replaced, ({ completionId }) => ({
-					customType: "task-completion-ack",
-					data: { completionId },
-				}));
-				for (const { completionId } of replaced) {
-					this.replaced.delete(completionId);
-					this.legacy.delete(completionId);
-				}
-			} catch {
-				// They stay for a later flush; none of them is delivered meanwhile.
+			const unsaved = await this.appendBySession(replaced, ({ completionId }) => ({
+				customType: "task-completion-ack",
+				data: { completionId },
+			}));
+			// Those whose write failed stay for a later flush; none of them is delivered meanwhile.
+			for (const envelope of replaced) {
+				if (unsaved.has(envelope)) continue;
+				this.replaced.delete(envelope.completionId);
+				this.legacy.delete(envelope.completionId);
 			}
 		}
 		for (const envelope of [...this.unconfirmed.values()]) {
@@ -1086,18 +1106,14 @@ export class TaskCompletionOutbox {
 					(envelope) =>
 						!recordsBySession.get(this.recordsKey(envelope))!.hasTaskCompletionIntent(envelope.completionId),
 				);
-				let unsaved = new Set<TaskCompletionEnvelope>();
+				let unsaved: ReadonlySet<TaskCompletionEnvelope> = new Set();
 				if (missing.length > 0) {
-					try {
-						await this.appendBySession(missing, (envelope) => ({
-							customType: "task-completion-intent",
-							data: envelope,
-						}));
-						this.failuresInARow = 0;
-					} catch {
-						unsaved = new Set(missing);
-						this.retryLater(restored);
-					}
+					unsaved = await this.appendBySession(missing, (envelope) => ({
+						customType: "task-completion-intent",
+						data: envelope,
+					}));
+					if (unsaved.size === 0) this.failuresInARow = 0;
+					else this.retryLater(restored);
 					ready = this.admissibleInOrder(ready, held);
 				}
 				// Saved, they wait for a later flush, or the next open of a closed session (#5079).
@@ -1322,58 +1338,56 @@ export class TaskCompletionOutbox {
 		try {
 			while (this.acknowledging.length > 0) {
 				const batch = this.acknowledging.splice(0);
-				// Each session's acknowledgements go to the session that keeps its notice records, in one write (#7111).
-				const bySession = new Map<string | undefined, typeof batch>();
-				for (const item of batch) {
-					const key = this.recordsKey(item.envelope);
-					const group = bySession.get(key);
-					if (group === undefined) bySession.set(key, [item]);
-					else group.push(item);
-				}
-				for (const [key, group] of bySession) {
-					// A command's notice acknowledges, in the same write, the interrupted-by-a-restart one saved for it. Until
-					// then its own intent names that one, which a later open acknowledges instead of delivering it.
-					const replacing = group.flatMap(({ envelope }) => {
-						const key = commandKey(envelope.ownerId, envelope.taskId);
-						const fallbackId = this.fallbacks.get(key);
-						return fallbackId !== undefined && fallbackId === envelope.fallbackId ? [{ key, fallbackId }] : [];
-					});
-					try {
-						await (await this.records(key)).appendCustomEntries([
-							...group.map(({ envelope }) => ({
-								customType: "task-completion-ack",
-								data: { completionId: envelope.completionId },
-							})),
-							...replacing.map(({ fallbackId }) => ({
-								customType: "task-completion-ack",
-								data: { completionId: fallbackId },
-							})),
-						]);
-						for (const { key, fallbackId } of replacing)
-							if (this.fallbacks.get(key) === fallbackId) this.fallbacks.delete(key);
-					} catch (error) {
-						for (const { restored, acknowledged } of group) {
-							acknowledged.reject(error);
-							this.retryLater(restored);
-						}
-						continue;
-					}
-					this.failuresInARow = 0;
-					for (const { envelope, restored, acknowledged } of group) {
+				// Each session's acknowledgements go to the session that keeps its notice records, in one write, and the
+				// writes to many sessions go together, sharing the store's commits (#7111).
+				await Promise.all(
+					[...this.bySession(batch, ({ envelope }) => envelope)].map(async ([key, group]) => {
+						// A command's notice acknowledges, in the same write, the interrupted-by-a-restart one saved for it.
+						// Until then its own intent names that one, which a later open acknowledges instead of delivering it.
+						const replacing = group.flatMap(({ envelope }) => {
+							const command = commandKey(envelope.ownerId, envelope.taskId);
+							const fallbackId = this.fallbacks.get(command);
+							return fallbackId !== undefined && fallbackId === envelope.fallbackId
+								? [{ key: command, fallbackId }]
+								: [];
+						});
 						try {
-							this.entries.delete(envelope.completionId);
-							this.recorded.delete(envelope.completionId);
-							this.restored.delete(envelope.completionId);
-							this.legacy.delete(envelope.completionId);
-							this.noteDelivered(envelope);
-							if (restored) this.restoredDelivered(envelope);
-							else this.delivered(envelope);
-							acknowledged.resolve();
+							await (await this.records(key)).appendCustomEntries([
+								...group.map(({ envelope }) => ({
+									customType: "task-completion-ack",
+									data: { completionId: envelope.completionId },
+								})),
+								...replacing.map(({ fallbackId }) => ({
+									customType: "task-completion-ack",
+									data: { completionId: fallbackId },
+								})),
+							]);
+							for (const { key: command, fallbackId } of replacing)
+								if (this.fallbacks.get(command) === fallbackId) this.fallbacks.delete(command);
 						} catch (error) {
-							acknowledged.reject(error);
+							for (const { restored, acknowledged } of group) {
+								acknowledged.reject(error);
+								this.retryLater(restored);
+							}
+							return;
 						}
-					}
-				}
+						this.failuresInARow = 0;
+						for (const { envelope, restored, acknowledged } of group) {
+							try {
+								this.entries.delete(envelope.completionId);
+								this.recorded.delete(envelope.completionId);
+								this.restored.delete(envelope.completionId);
+								this.legacy.delete(envelope.completionId);
+								this.noteDelivered(envelope);
+								if (restored) this.restoredDelivered(envelope);
+								else this.delivered(envelope);
+								acknowledged.resolve();
+							} catch (error) {
+								acknowledged.reject(error);
+							}
+						}
+					}),
+				);
 			}
 		} finally {
 			this.writingAcknowledgements = false;
