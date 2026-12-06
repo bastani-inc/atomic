@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { BigIntStats } from "node:fs";
 import { open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isLegacySnapshotEntry, LEGACY_SNAPSHOT_ENTRY_TYPE, tombstoneLegacyEntry } from "./legacy-cleanup.js";
@@ -114,12 +115,22 @@ export async function sweepLegacySessionInJsonl(
 }
 
 /**
- * The file in a JSONL session directory where the background cleanup records that every session file whose status last
- * changed (`ctime`) before `cleanBeforeMs` holds no old snapshot entry, so later passes read only files changed since.
- * A file's status time moves on every write, rename and timestamp change, so a file copied in with an old modification
- * time is still read. It also keeps the cleanup's first look at each file with old entries (`looks`).
+ * The file in a JSONL session directory where the background cleanup records the session files it found holding no old
+ * snapshot entry, each with the stamp it had then (`clean`, see {@link jsonlStatStamp}), so later passes skip a file
+ * only while its stamp is exactly that one. Any change of the file, a rename into its place, or a copy with old times
+ * gives it another stamp, so it is read again; no clock decides that a file is unchanged. It also keeps the cleanup's
+ * first look at each file with old entries (`looks`).
  */
 export const LEGACY_JSONL_SWEEP_MARKER = ".legacy-snapshot-sweep.json";
+
+/**
+ * A session file's stamp from one `stat` (with `bigint: true`): its device, inode, size, and modification and
+ * status-change times in nanoseconds. Every write, truncation, rename into place and change of its times gives the file
+ * another stamp.
+ */
+export function jsonlStatStamp(st: BigIntStats): string {
+	return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+}
 
 /**
  * The background cleanup's mark of a session file as it found it: the file's token then (see {@link jsonlFileToken}) and
@@ -133,7 +144,8 @@ export interface LegacyJsonlLook {
 }
 
 export interface LegacyJsonlSweepMarker {
-	readonly cleanBeforeMs: number;
+	/** Stamps of files found holding no old entry, by the file's path relative to the session directory. */
+	readonly clean: Readonly<Record<string, string>>;
 	/** First looks, by the file's path relative to the session directory. */
 	readonly looks: Readonly<Record<string, LegacyJsonlLook>>;
 }
@@ -152,22 +164,18 @@ function isLook(value: unknown): value is LegacyJsonlLook {
 export async function readLegacyJsonlSweepMarker(directory: string): Promise<LegacyJsonlSweepMarker> {
 	try {
 		const parsed = JSON.parse(await readFile(join(directory, LEGACY_JSONL_SWEEP_MARKER), "utf8")) as {
-			cleanBeforeMs?: unknown;
+			clean?: unknown;
 			looks?: unknown;
 		};
-		const looks =
-			typeof parsed.looks === "object" && parsed.looks !== null
-				? Object.fromEntries(Object.entries(parsed.looks).filter(([, look]) => isLook(look)))
-				: {};
+		const entries = (value: unknown) => (typeof value === "object" && value !== null ? Object.entries(value) : []);
 		return {
-			cleanBeforeMs:
-				typeof parsed.cleanBeforeMs === "number" && Number.isFinite(parsed.cleanBeforeMs)
-					? parsed.cleanBeforeMs
-					: 0,
-			looks,
+			clean: Object.fromEntries(
+				entries(parsed.clean).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+			),
+			looks: Object.fromEntries(entries(parsed.looks).filter(([, look]) => isLook(look))),
 		};
 	} catch {
-		return { cleanBeforeMs: 0, looks: {} };
+		return { clean: {}, looks: {} };
 	}
 }
 

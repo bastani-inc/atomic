@@ -30,6 +30,7 @@ import {
 import {
 	jsonlFileToken,
 	jsonlMayHoldLegacyEntries,
+	jsonlStatStamp,
 	readLegacyJsonlSweepMarker,
 	sweepLegacySessionInJsonl,
 	writeLegacyJsonlSweepMarker,
@@ -2645,10 +2646,10 @@ export class JsonlSessionStore implements SessionStore {
 		const nowMs = options.nowMs ?? Date.now();
 		if (maxSessions <= 0) return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0 };
 
-		// Files whose status last changed before the marker were found free of old snapshot entries by an earlier pass.
-		const passStartMs = Date.now();
 		const marker = await readLegacyJsonlSweepMarker(this.directory);
-		const cleanBeforeMs = marker.cleanBeforeMs;
+		// Files an earlier pass found holding no old snapshot entry, with the stamp each had then: one is skipped only while
+		// its stamp is exactly that one, so any change, whatever the clocks say, makes a pass read it again.
+		const clean = new Map(Object.entries(marker.clean));
 		// A file is quiet once a look at least the quiet window after its mark, on this machine's clock, finds it unchanged,
 		// and two looks of this process at least the look interval apart on its monotonic clock found it so too. The mark
 		// is shared by every process and replaced only when the file changes. The file's modification time is the
@@ -2660,20 +2661,41 @@ export class JsonlSessionStore implements SessionStore {
 		let sessionsTouched = 0;
 		let scannedFiles = 0;
 		let complete = true;
-		let unverifiedFromMs = Number.POSITIVE_INFINITY;
+		let unverified = false;
 		const visited = new Set<string>();
+		/**
+		 * Records `path` as holding no old entry with the stamp it had before it was read, while it still has that stamp
+		 * and its status changed more than two seconds before the read began: a file system that keeps coarse times could
+		 * otherwise give a write made later in the same tick the same stamp. A file not recorded is read again next pass.
+		 */
+		const recordClean = async (key: string, path: string, before: BigIntStats, readStartMs: number) => {
+			const after = await stat(path, { bigint: true }).catch(() => undefined);
+			const stamp = jsonlStatStamp(before);
+			if (
+				after !== undefined &&
+				jsonlStatStamp(after) === stamp &&
+				before.ctimeNs <= BigInt(Math.floor(readStartMs - 2_000)) * 1_000_000n
+			) {
+				clean.set(key, stamp);
+			}
+		};
 		for (const path of allPaths) {
 			if (this.closed) {
 				complete = false;
 				break;
 			}
-			const st = await stat(path).catch(() => undefined);
-			if (!st || st.ctimeMs < cleanBeforeMs) continue;
+			const st = await stat(path, { bigint: true }).catch(() => undefined);
+			if (!st) continue;
+			const key = relative(this.directory, path);
+			if (clean.get(key) === jsonlStatStamp(st)) {
+				visited.add(key);
+				continue;
+			}
 			if (sessionsTouched >= maxSessions) {
 				complete = false;
 				break;
 			}
-			const key = relative(this.directory, path);
+			clean.delete(key);
 			visited.add(key);
 			const token = await jsonlFileToken(path);
 			if (token === undefined) continue;
@@ -2683,11 +2705,13 @@ export class JsonlSessionStore implements SessionStore {
 			if (seen === undefined || seen.token !== token) this.legacyLooksSeen.set(key, { token, monoMs: monoNow });
 			if (look === undefined || look.token !== token) {
 				scannedFiles += 1;
+				const readStartMs = Date.now();
 				if (await jsonlMayHoldLegacyEntries(path)) {
 					looks.set(key, { token, atMs: nowMs });
-					unverifiedFromMs = Math.min(unverifiedFromMs, st.ctimeMs);
+					unverified = true;
 				} else {
 					looks.delete(key);
+					await recordClean(key, path, st, readStartMs);
 				}
 				continue;
 			}
@@ -2697,11 +2721,12 @@ export class JsonlSessionStore implements SessionStore {
 				seen.token !== token ||
 				monoNow - seen.monoMs < lookIntervalMs
 			) {
-				unverifiedFromMs = Math.min(unverifiedFromMs, st.ctimeMs);
+				unverified = true;
 				continue;
 			}
 			scannedFiles += 1;
 			looks.delete(key);
+			const readStartMs = Date.now();
 			const res = await this.run(
 				async () => {
 					await this.closeKept(path);
@@ -2720,28 +2745,24 @@ export class JsonlSessionStore implements SessionStore {
 				{ kind: "stripes", stripes: sortedStripesForPaths([path]), create: false },
 			);
 			if (res.skippedReason === "within-quiet-window" || res.skippedReason === "lock-unavailable") {
-				unverifiedFromMs = Math.min(unverifiedFromMs, st.ctimeMs);
+				unverified = true;
 			}
+			// A rewrite that found no old entry leaves the file as it was: it holds none.
+			if (res.skippedReason === "no-legacy-entries") await recordClean(key, path, st, readStartMs);
 			if (res.rewritten) {
 				tombstonedEntries += res.tombstonedEntries;
 				sessionsTouched += 1;
 			}
 		}
-		// A pass that read every file forgets looks at files that are gone or found clean.
-		if (complete) for (const key of [...looks.keys()]) if (!visited.has(key)) looks.delete(key);
-		let done = false;
-		let nextCleanBeforeMs = cleanBeforeMs;
-		if (complete && !this.closed) {
-			// Two seconds below the pass's start covers file systems that keep coarse timestamps.
-			nextCleanBeforeMs = Math.max(cleanBeforeMs, Math.min(passStartMs - 2_000, unverifiedFromMs));
-			done = tombstonedEntries === 0 && unverifiedFromMs === Number.POSITIVE_INFINITY;
+		// A pass that read every file forgets what it recorded of files that are gone.
+		if (complete) {
+			for (const key of [...looks.keys()]) if (!visited.has(key)) looks.delete(key);
+			for (const key of [...clean.keys()]) if (!visited.has(key)) clean.delete(key);
 		}
-		const nextLooks = Object.fromEntries(looks);
-		if (
-			!this.closed &&
-			(nextCleanBeforeMs > cleanBeforeMs || JSON.stringify(nextLooks) !== JSON.stringify(marker.looks))
-		) {
-			await writeLegacyJsonlSweepMarker(this.directory, { cleanBeforeMs: nextCleanBeforeMs, looks: nextLooks });
+		const done = complete && !this.closed && tombstonedEntries === 0 && !unverified;
+		const next = { clean: Object.fromEntries(clean), looks: Object.fromEntries(looks) };
+		if (!this.closed && JSON.stringify(next) !== JSON.stringify(marker)) {
+			await writeLegacyJsonlSweepMarker(this.directory, next);
 		}
 		return { tombstonedEntries, sessionsTouched, deletedBlobs: 0, scannedRows: scannedFiles, done };
 	}
