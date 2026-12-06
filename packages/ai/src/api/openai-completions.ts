@@ -460,8 +460,8 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 			if (nextParams !== undefined) {
 				params = nextParams as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming;
 			}
-			// The JSON of the request as the SDK would encode it, reusing the conversation's previous request's JSON for
-			// each unchanged message.
+			// The bytes of the request as the SDK would encode it, reusing the conversation's previous request's encoding
+			// of each unchanged message.
 			const body = options?.[requestBodyEncoding]?.encode(params, "messages");
 			const requestOptions = {
 				...sdkTimerBackstop(options?.timeoutMs),
