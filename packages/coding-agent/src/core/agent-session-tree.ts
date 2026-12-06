@@ -5,14 +5,18 @@ import type { SessionBeforeTreeResult, TreePreparation } from "./extensions/inde
 import { redactSessionErrorText } from "./request-secret-redaction.ts";
 import { assertSessionOpen } from "./session-lifecycle-work.ts";
 import type { BranchSummaryEntry } from "./session-manager.ts";
+import { saveSessionNameIfChanged } from "./session-manager-core.ts";
 import { SessionHistoryNotLoadedError } from "./session-manager-errors.js";
 import { createSummarizationRetryCallbacks } from "./summarization-retry.ts";
 
 export async function setSessionName(this: AgentSession, name: string): Promise<void> {
 	// Naming the session what it is already called saves nothing and changes nothing: a subagent's start names its
-	// session from more than one place, and each save waits for the session database (#7133).
-	if (name.trim() !== "" && name.trim() === this.sessionManager.getSessionName()) return;
-	await this.sessionManager.appendSessionInfo(name);
+	// session from more than one place, and each save waits for the session database (#7133). The manager decides behind
+	// the session's earlier writes, so an overlapping rename still ends on the name set last.
+	const saveIfChanged = this.sessionManager[saveSessionNameIfChanged];
+	if (typeof saveIfChanged === "function") {
+		if (!(await saveIfChanged.call(this.sessionManager, name))) return;
+	} else await this.sessionManager.appendSessionInfo(name);
 	const event = { type: "session_info_changed", name: this.sessionManager.getSessionName() } as const;
 	this._emit(event);
 	void this._extensionRunner.emit(event);
