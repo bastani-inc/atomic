@@ -1316,6 +1316,8 @@ jobs:
         run: |
           cargo test --locked -p blockdiff -- --nocapture
           cargo test --locked -p atomic-natives --lib blockdiff -- --nocapture
+      - name: Rust worktree folder handle tests
+        run: cargo test --locked -p atomic-natives --lib worktree_folder
       - name: Install dependencies
         run: npm ci --ignore-scripts
       # The disk-image snapshot suite imports @bastani/atomic, so this job builds what the unit-tests job builds before
