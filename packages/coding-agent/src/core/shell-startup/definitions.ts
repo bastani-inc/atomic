@@ -106,9 +106,10 @@ export function bashCaptureScript(outFile: string, options: { windows: boolean }
 export function zshCaptureScript(outFile: string): string {
 	return [
 		"\\builtin unset HISTFILE",
-		`__atomic_user_options=("\${(@kv)options}")`,
+		// `[@]`: with the user's KSH_ARRAYS on, a bare `${(@kv)options}` is the first value alone.
+		`__atomic_user_options=("\${(@kv)options[@]}")`,
 		"\\builtin emulate -R zsh",
-		`__atomic_default_options=("\${(@kv)options}")`,
+		`__atomic_default_options=("\${(@kv)options[@]}")`,
 		"{",
 		`\\builtin print -rn -- path$'\\0'$'\\0'"$PATH"$'\\0'`,
 		`for __atomic_name __atomic_value in "\${(@kv)aliases}"; do \\builtin print -rn -- alias$'\\0'"$__atomic_name"$'\\0'"$__atomic_value"$'\\0'; done`,

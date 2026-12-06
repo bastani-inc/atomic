@@ -9,7 +9,8 @@
 import { constants } from "node:fs";
 import { access } from "node:fs/promises";
 import { delimiter, join } from "node:path";
-import type { ShellDefinitions } from "./definitions.ts";
+import type { ShellAlias, ShellDefinitions } from "./definitions.ts";
+import { translateZshAlias } from "./replay.ts";
 
 /** How each tool and shell reports, on one line, a name it could not run. Each pattern's first group is the name. */
 const NOT_FOUND_PATTERNS: readonly RegExp[] = [
@@ -121,6 +122,17 @@ function shellLabel(definitions: ShellDefinitions): string {
 	return definitions.family === "powershell" ? "your PowerShell profile" : "your interactive shell";
 }
 
+/** `alias cp='nocorrect cp'` from zsh runs `cp` itself in bash: the alias is not why a name was missed. */
+function aliasRunsItself(
+	definitions: ShellDefinitions,
+	alias: ShellAlias,
+	commandShell: "bash" | "zsh" | "powershell",
+): boolean {
+	if (definitions.family !== "zsh" || commandShell !== "bash") return false;
+	const translation = translateZshAlias(alias.name, alias.value);
+	return translation.kind === "alias" && translation.value.trim() === alias.name;
+}
+
 /** One line about `name`, or undefined when the interactive shell does not define it. */
 async function describeName(
 	definitions: ShellDefinitions,
@@ -129,19 +141,34 @@ async function describeName(
 ): Promise<string | undefined> {
 	const where = shellLabel(definitions);
 	const alias = definitions.aliases.find((candidate) => candidate.name === name);
-	if (alias !== undefined) {
+	// What bash runs for a zsh alias: its command without zsh's `nocorrect` or `noglob`, or zsh itself.
+	const translation =
+		alias !== undefined && definitions.family === "zsh" && commandShell === "bash"
+			? translateZshAlias(name, alias.value)
+			: undefined;
+	if (alias !== undefined && !aliasRunsItself(definitions, alias, commandShell)) {
 		const startOnly =
 			commandShell === "powershell"
 				? "aliases apply only to commands PowerShell runs itself"
 				: "aliases expand only at the start of a command the shell reads, not after `sudo`, `xargs` or `timeout`, or in a new shell";
-		return SHOWABLE_ALIAS_VALUE.test(alias.value)
-			? `\`${name}\` is an alias for \`${alias.value}\` in ${where}; ${startOnly}, so run \`${alias.value}\` there instead.`
+		if (translation?.kind === "zsh")
+			return `\`${name}\` is an alias in ${where} for a command only zsh has; Atomic runs it through zsh, and ${startOnly}.`;
+		const value = translation?.kind === "alias" ? translation.value.trim() : alias.value;
+		return SHOWABLE_ALIAS_VALUE.test(value)
+			? `\`${name}\` is an alias for \`${value}\` in ${where}; ${startOnly}, so run \`${value}\` there instead.`
 			: `\`${name}\` is an alias in ${where}; ${startOnly}. Run \`alias ${name}\` to see what it runs.`;
 	}
 	if (definitions.functions.some((candidate) => candidate.name === name))
 		return `\`${name}\` is a function in ${where}; functions run only in the shell that defines them, not under \`sudo\`, \`xargs\` or \`timeout\`, or in a new shell.`;
 	if (definitions.globalAliases.some((candidate) => candidate.name === name))
 		return `\`${name}\` is a zsh global alias in ${where}; bash commands can't use zsh global aliases.`;
+	const dot = name.lastIndexOf(".");
+	const suffix =
+		dot > 0 ? definitions.suffixAliases.find((candidate) => candidate.name === name.slice(dot + 1)) : undefined;
+	if (suffix !== undefined)
+		return SHOWABLE_ALIAS_VALUE.test(suffix.value)
+			? `\`${name}\` opens with \`${suffix.value}\` through a zsh suffix alias in ${where}; bash commands can't use suffix aliases, so run \`${suffix.value} ${name}\` instead.`
+			: `\`${name}\` opens through a zsh suffix alias for \`.${suffix.name}\` files in ${where}; bash commands can't use suffix aliases. Run \`alias -s\` in zsh to see what it runs.`;
 	if (definitions.path !== undefined) {
 		const found = await findOnPath(name, definitions.path);
 		if (found !== undefined) return `\`${name}\` is \`${found}\` on the PATH of ${where}.`;
@@ -173,7 +200,9 @@ export async function explainMissingCommands(
 			: launchedCommandNames(command).filter(
 					(name) =>
 						!reported.includes(name) &&
-						(definitions.aliases.some((alias) => alias.name === name) ||
+						(definitions.aliases.some(
+							(alias) => alias.name === name && !aliasRunsItself(definitions, alias, commandShell),
+						) ||
 							definitions.functions.some((fn) => fn.name === name)),
 				);
 	const lines: string[] = [];

@@ -79,9 +79,177 @@ function aliasLine(command: "alias" | "alias -g" | "alias -s", name: string, val
 	return `${command} -- ${posixQuote(`${name}=${value}`)}${isolate ? " 2>/dev/null" : ""}`;
 }
 
+/**
+ * bash's builtins and reserved words. A zsh function with one of these names stays out of bash: run in a child zsh, a
+ * `cd` or `export` would change that child instead of the command's own shell, and bash's builtin already does the job.
+ */
+const BASH_BUILTINS_AND_RESERVED_WORDS = new Set([
+	"!",
+	".",
+	":",
+	"[",
+	"[[",
+	"]]",
+	"{",
+	"}",
+	"alias",
+	"bg",
+	"bind",
+	"break",
+	"builtin",
+	"caller",
+	"case",
+	"cd",
+	"command",
+	"compgen",
+	"complete",
+	"compopt",
+	"continue",
+	"coproc",
+	"declare",
+	"dirs",
+	"disown",
+	"do",
+	"done",
+	"echo",
+	"elif",
+	"else",
+	"enable",
+	"esac",
+	"eval",
+	"exec",
+	"exit",
+	"export",
+	"false",
+	"fc",
+	"fg",
+	"fi",
+	"for",
+	"function",
+	"getopts",
+	"hash",
+	"help",
+	"history",
+	"if",
+	"in",
+	"jobs",
+	"kill",
+	"let",
+	"local",
+	"logout",
+	"mapfile",
+	"popd",
+	"printf",
+	"pushd",
+	"pwd",
+	"read",
+	"readarray",
+	"readonly",
+	"return",
+	"select",
+	"set",
+	"shift",
+	"shopt",
+	"source",
+	"suspend",
+	"test",
+	"then",
+	"time",
+	"times",
+	"trap",
+	"true",
+	"type",
+	"typeset",
+	"ulimit",
+	"umask",
+	"unalias",
+	"unset",
+	"until",
+	"wait",
+	"while",
+]);
+
+/**
+ * zsh builtins and reserved words bash has no command for. An alias that runs one of them runs in zsh instead, where
+ * it means what it means at the user's prompt. (`which` and `log` are left out: bash finds the programs of those names.)
+ */
+const ZSH_ONLY_COMMANDS = new Set([
+	"autoload",
+	"bindkey",
+	"bye",
+	"chdir",
+	"disable",
+	"echotc",
+	"echoti",
+	"emulate",
+	"end",
+	"float",
+	"foreach",
+	"functions",
+	"getln",
+	"integer",
+	"limit",
+	"print",
+	"private",
+	"pushln",
+	"r",
+	"rehash",
+	"repeat",
+	"sched",
+	"setopt",
+	"ttyctl",
+	"unfunction",
+	"unhash",
+	"unlimit",
+	"unsetopt",
+	"vared",
+	"whence",
+	"where",
+	"zcompile",
+	"zformat",
+	"zle",
+	"zmodload",
+	"zparseopts",
+	"zregexparse",
+	"zstyle",
+]);
+
+/**
+ * zsh's precommand modifiers bash has no word for. `nocorrect` only turns off spelling correction at the prompt and
+ * `noglob` only stops filename generation, so the command after them is what runs: `alias cp='nocorrect cp'`.
+ */
+const ZSH_PRECOMMAND_MODIFIERS = /^\s*(?:(?:nocorrect|noglob|-)\s+)+/;
+
+/** A name bash accepts for an alias: no blank, quote, `/`, `$`, backquote, `=` or operator character. */
+const BASH_ALIAS_NAME = /^[^\s/$`'"\\;|&()<>=]+$/;
+
+/** The command word an alias value starts with, when it is a plain word. */
+const LEADING_COMMAND_WORD = /^\s*([^\s;|&<>()]+)/;
+
 /** Whether a zsh function gets a bash function that runs it: completion functions (`_name`) are not commands. */
 export function isTrampolinedZshFunction(name: string): boolean {
-	return !name.startsWith("_") && BASH_FUNCTION_NAME.test(name);
+	return !name.startsWith("_") && BASH_FUNCTION_NAME.test(name) && !BASH_BUILTINS_AND_RESERVED_WORDS.has(name);
+}
+
+/** What a zsh alias becomes for bash: an alias of the same command, a function that expands it in zsh, or nothing. */
+export type ZshAliasTranslation =
+	| { readonly kind: "alias"; readonly value: string }
+	| { readonly kind: "zsh" }
+	| { readonly kind: "none" };
+
+/**
+ * Translate one zsh alias for bash. Precommand modifiers bash lacks are dropped (`nocorrect cp` runs `cp`); an alias
+ * whose command only zsh has (`print`, `whence`) expands in zsh; anything else stays a bash alias with the same text.
+ */
+export function translateZshAlias(name: string, value: string): ZshAliasTranslation {
+	if (!BASH_ALIAS_NAME.test(name)) return { kind: "none" };
+	const stripped = value.replace(ZSH_PRECOMMAND_MODIFIERS, "");
+	if (stripped.trim() === "") return { kind: "none" };
+	const command = LEADING_COMMAND_WORD.exec(stripped)?.[1];
+	if (command !== undefined && ZSH_ONLY_COMMANDS.has(command)) {
+		return isTrampolinedZshFunction(name) ? { kind: "zsh" } : { kind: "none" };
+	}
+	return { kind: "alias", value: stripped };
 }
 
 /** The file bash sources before each command. */
@@ -95,21 +263,35 @@ export function renderBashReplay(definitions: ShellDefinitions, options: BashRep
 		if (definitions.disabledBuiltins.length > 0)
 			lines.push(`enable -n ${definitions.disabledBuiltins.map(posixQuote).join(" ")} 2>/dev/null`);
 		for (const fn of definitions.functions) lines.push(definitionLine(fn.definition, options.isolate));
-	} else if (options.zsh !== undefined) {
-		const zsh = posixQuote(options.zsh.shell);
-		const replayFile = posixQuote(options.zsh.replayFile);
-		for (const fn of definitions.functions) {
-			if (!isTrampolinedZshFunction(fn.name)) continue;
-			// zsh -c's first argument after the script is $0: the replay file, sourced before the function runs.
-			lines.push(
-				definitionLine(
-					`${fn.name}() { ${zsh} -f -c '. "$0"; "$@"' ${replayFile} ${posixQuote(fn.name)} "$@"; }`,
+		for (const alias of definitions.aliases) lines.push(aliasLine("alias", alias.name, alias.value, options.isolate));
+		return `${lines.join("\n")}\n`;
+	}
+	const zsh = options.zsh;
+	// A bash function that runs `script` in zsh after its replay, with the function's name and arguments as "$@".
+	const trampoline = (name: string, script: string) =>
+		zsh === undefined
+			? undefined
+			: definitionLine(
+					`${name}() { ${posixQuote(zsh.shell)} -f -c ${posixQuote(script)} ${posixQuote(zsh.replayFile)} ${posixQuote(name)} "$@"; }`,
 					options.isolate,
-				),
-			);
+				);
+	for (const fn of definitions.functions) {
+		if (!isTrampolinedZshFunction(fn.name)) continue;
+		// zsh -c's first argument after the script is $0: the replay file, sourced before the function runs.
+		const line = trampoline(fn.name, '. "$0"; "$@"');
+		if (line !== undefined) lines.push(line);
+	}
+	// A user who turned off zsh's ALIASES option never has an alias expanded; bash shouldn't either.
+	const aliasesOn = !definitions.options.some((option) => option.name === "aliases" && !option.on);
+	for (const alias of aliasesOn ? definitions.aliases : []) {
+		const translation = translateZshAlias(alias.name, alias.value);
+		if (translation.kind === "alias") lines.push(aliasLine("alias", alias.name, translation.value, options.isolate));
+		else if (translation.kind === "zsh") {
+			// zsh expands an alias only in text it parses, so the arguments go through `eval` as "$@", never as text.
+			const line = trampoline(alias.name, '. "$0"; __atomic_alias=$1; shift; eval "$__atomic_alias \\"\\$@\\""');
+			if (line !== undefined) lines.push(line);
 		}
 	}
-	for (const alias of definitions.aliases) lines.push(aliasLine("alias", alias.name, alias.value, options.isolate));
 	return `${lines.join("\n")}\n`;
 }
 
