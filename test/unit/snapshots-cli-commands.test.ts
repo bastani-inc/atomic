@@ -1645,7 +1645,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		mkdirSync(worktree, { recursive: true });
 		const unusable = (flag: string) =>
 			new RegExp(
-				`^Error \\(bad-storage-url\\): Snapshots are turned on by --snapshots, but the snapshot storage from ${flag} can't be used, so no snapshots are being saved: Unsupported snapshot storage URL scheme \\(bad-storage-url\\)\\. To turn snapshots off instead: leave out --snapshots\\. `,
+				`^Error \\(bad-storage-url\\): Snapshots are turned on by --snapshots, but the snapshot storage from ${flag} can't be used, so no snapshots are being saved: Unsupported snapshot storage URL scheme\\. To turn snapshots off instead: leave out --snapshots\\. `,
 				"u",
 			);
 		for (const flag of ["--storage", "--snapshots-storage"]) {
