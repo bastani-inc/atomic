@@ -1791,7 +1791,7 @@ export class TaskSupervisor {
 			deferred: true,
 			released: false,
 			start: () => {
-				void this.#startQueuedCommand(claim);
+				this.#startQueuedCommand(claim).catch(() => endCommandClaim(claim));
 			},
 		};
 		const granted = environment.commandSlots.enqueue(claim.session, claim);
