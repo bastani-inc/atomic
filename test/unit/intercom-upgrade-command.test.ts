@@ -196,7 +196,10 @@ describe("atomic intercom status --json", () => {
 			},
 			protocol: { min: 1, max: 2, digest: "d1" },
 		} as unknown as Extract<BrokerQuery, { state: "running" }>["report"];
-		const broker = control({ status: "not-running" }, { state: "running", report }).control;
+		const broker: IntercomBrokerControl = {
+			...control({ status: "not-running" }, { state: "running", report }).control,
+			describeMultiNodeStatus: (multiNode) => `${multiNode.status}, ${multiNode.peers?.length ?? 0} peer(s)`,
+		};
 		const { code, out } = await intercom(["status", "--json"], broker);
 		assert.equal(code, 0);
 		assert.doesNotMatch(out.join("\n"), /secret|d1/);
@@ -207,7 +210,7 @@ describe("atomic intercom status --json", () => {
 			matchesCurrent: false,
 			source: "env",
 			multiNode: { status: "on", adapter: "@bastani/atomic-storage-postgres", prefix: "team_", peers: ["node-b"] },
-			multiNodeLine: "off",
+			multiNodeLine: "on, 1 peer(s)",
 			protocol: { min: 1, max: 2 },
 		});
 	});

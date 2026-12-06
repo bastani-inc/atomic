@@ -631,14 +631,15 @@ export async function brokerSection(control: IntercomBrokerControl, agentDir: st
 			return query.pid === undefined ? { state: "legacy" } : { state: "legacy", pid: query.pid };
 		const { report } = query;
 		const expected = control.expectedBrokerStorage(agentDir, processStorageEnvironment());
+		const multiNode = multiNodeFields(report.multiNode);
 		return {
 			state: "running",
 			pid: report.pid,
 			sessions: report.sessions,
 			matchesCurrent: report.storage?.digest === expected?.digest,
 			...(report.storage === undefined ? {} : { source: report.storage.source }),
-			multiNode: multiNodeFields(report.multiNode),
-			multiNodeLine: control.describeMultiNodeStatus(report.multiNode),
+			multiNode,
+			multiNodeLine: control.describeMultiNodeStatus(multiNode),
 			...(report.protocol === undefined ? {} : { protocol: { min: report.protocol.min, max: report.protocol.max } }),
 		};
 	} catch (error) {
