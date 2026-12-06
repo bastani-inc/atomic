@@ -26,6 +26,7 @@ import {
 } from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
 import {
+	assertUnmountedFolder,
 	attachImageReadOnly,
 	detachLeftoverReadOnlyCopy,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
@@ -703,6 +704,71 @@ describe("detaching a read-only copy a killed restore left attached", () => {
 			await assert.rejects(detachLeftoverReadOnlyCopy(copy.folder, copy.image, "xfs-raw"), message, what);
 			assert.equal(mounted(copy.folder), before, `${what}: still attached`);
 		}
+	});
+
+	test("a copy whose file was replaced at the same path since it was attached is still detached", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		const folder = join(stateDir, "replaced", "files");
+		const image = join(stateDir, "replaced", "generation.img");
+		mkdirSync(folder, { recursive: true });
+		copyFileSync(join(stateDir, "worktree.img"), image);
+		await attachImageReadOnly(image, "xfs-raw", folder);
+		cleanups.push(() => unmount(folder));
+		// The attached file is unlinked and another one takes its name: the kernel shows the backing file as "(deleted)".
+		rmSync(image);
+		writeFileSync(image, "another file\n");
+
+		assert.equal(await detachLeftoverReadOnlyCopy(folder, image, "xfs-raw"), true);
+		assert.equal(mounted(folder), 0);
+	});
+
+	test("a folder with anything mounted at it is never treated as an empty folder", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const root = mkdtempSync(join(xfsRoot, "atomic-unmounted-check-"));
+		tempDirs.push(root);
+		const folder = join(root, "files");
+		mkdirSync(folder);
+		await assertUnmountedFolder(folder);
+		mountAt(folder, ["-t", "tmpfs", "atomic-test"]);
+
+		await assert.rejects(assertUnmountedFolder(folder), /has something mounted at it, so Atomic leaves it/u);
+	});
+
+	test("a copy record that names an image outside its own copy folder is ignored", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		const staging = join(stateDir, `.atomic-restore-files-2147483642-${await tempOwnerTag()}-AbCdEf`);
+		const copyDir = join(staging, "target");
+		mkdirSync(join(copyDir, "files"), { recursive: true });
+		// The record points one folder up, at an image that is attached at the copy's folder.
+		const outside = join(staging, "outside.img");
+		copyFileSync(join(stateDir, "worktree.img"), outside);
+		writeFileSync(
+			join(copyDir, "copy.json"),
+			JSON.stringify({ version: 1, format: "xfs-raw", imagePath: outside, folder: join(copyDir, "files") }),
+		);
+		await attachImageReadOnly(outside, "xfs-raw", join(copyDir, "files"));
+		cleanups.push(() => unmount(join(copyDir, "files")));
+
+		const leftovers = await detachLeftoverRestoreCopies({
+			cwd: wt.cwd,
+			snapshots: wt.snapshots,
+			agentDir: wt.agentDir,
+			env: {},
+		});
+
+		assert.deepEqual(
+			leftovers.map((copy) => copy.detached),
+			[false],
+		);
+		assert.match(leftovers[0]?.problem ?? "", /has no copy file ".*target\/generation\.img" beside it/u);
+		assert.equal(mounted(join(copyDir, "files")), 1, "still attached");
 	});
 
 	test("a folder that isn't a plain folder, or a copy file that is a link, is left as it is", async () => {
