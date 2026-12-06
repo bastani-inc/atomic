@@ -490,6 +490,14 @@ export interface SessionPageQuery {
 	readonly signal?: AbortSignal;
 }
 
+/** What `SessionStore.matchSessions` tells of one session. */
+export interface SessionMatchVerdict {
+	/** False when the search index rules the session out. */
+	readonly mayMatch: boolean;
+	/** As `SessionPageItem.indexed`. */
+	readonly indexed: boolean;
+}
+
 /** One session of a `SessionPage`. */
 export interface SessionPageItem {
 	readonly position: SessionPagePosition;
@@ -994,15 +1002,16 @@ export interface SessionStore {
 	 */
 	listPage?(query: SessionPageQuery): Promise<SessionPage | undefined>;
 	/**
-	 * Of `sessionIds`, the sessions in the store that may hold a match of `match`, as `SessionPageQuery.match` keeps
-	 * them, each with `SessionPageItem.indexed`. Resolves `undefined` when the store
-	 * cannot tell, so every session may hold a match. Absent where the store keeps no search index.
+	 * What the search index tells of each of `sessionIds` that the store holds: whether it may hold a match of `match`,
+	 * as `SessionPageQuery.match` keeps sessions, and `SessionPageItem.indexed`. A session the answer leaves out, such as
+	 * one the store doesn't hold, may hold a match. Resolves `undefined` when the store cannot tell. Absent where the
+	 * store keeps no search index.
 	 */
 	matchSessions?(
 		sessionIds: readonly string[],
 		match: SessionPageMatch,
 		signal?: AbortSignal,
-	): Promise<ReadonlyMap<string, boolean> | undefined>;
+	): Promise<ReadonlyMap<string, SessionMatchVerdict> | undefined>;
 	findMostRecent(query: {
 		readonly cwd: string;
 		readonly includeInternal?: boolean;

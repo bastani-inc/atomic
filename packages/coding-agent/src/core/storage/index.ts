@@ -137,6 +137,7 @@ export type {
 	SessionHistoryPage,
 	SessionHistoryReadOptions,
 	SessionHistoryTotals,
+	SessionMatchVerdict,
 	SessionPage,
 	SessionPageItem,
 	SessionPageMatch,

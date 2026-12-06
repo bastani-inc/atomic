@@ -28,6 +28,7 @@ import type {
 	SessionEntryRange,
 	SessionEntrySizes,
 	SessionListQuery,
+	SessionPageQuery,
 	SessionRecordHeader,
 	SessionResume,
 	SessionSearchIndex,
@@ -78,6 +79,10 @@ export class LegacySessionStore implements SessionStore {
 	readonly readScanPage?: SessionStore["readScanPage"];
 	readonly readSnapshotCut?: SessionStore["readSnapshotCut"];
 	readonly readBranchSnapshotMetadata?: SessionStore["readBranchSnapshotMetadata"];
+	readonly listPage?: SessionStore["listPage"];
+	readonly matchSessions?: SessionStore["matchSessions"];
+	/** Legacy sessions found in the database: a conversion is never undone, and a deletion is recorded apart. */
+	private readonly convertedLegacy = new Set<string>();
 
 	constructor(inner: SessionStore, options: { readonly legacyDirectory: string; readonly databasePath: string }) {
 		this.inner = inner;
@@ -146,6 +151,14 @@ export class LegacySessionStore implements SessionStore {
 				return readEntryRange.call(inner, sessionId, query);
 			};
 		if (searchIndex !== undefined) this.searchIndex = searchIndex;
+		const { listPage, matchSessions } = inner;
+		// The database's pages hold no legacy session it has not converted yet: such a scope is listed whole, by `list`.
+		if (listPage !== undefined)
+			this.listPage = async (query) =>
+				(await this.legacyUnconverted(query)) ? undefined : listPage.call(inner, query);
+		// A legacy session the database doesn't hold is left out of the answer, so it may hold a match.
+		if (matchSessions !== undefined)
+			this.matchSessions = (sessionIds, match, signal) => matchSessions.call(inner, sessionIds, match, signal);
 		const forwardedBlob = this.getBlob;
 		inheritForkScope(this, inner, (field) =>
 			(
@@ -388,6 +401,18 @@ export class LegacySessionStore implements SessionStore {
 			deletions?.then((database) => database.close()).catch(() => {}),
 		]);
 		await this.inner.close();
+	}
+
+	/** Whether a legacy session in `query`'s scope is not in the database yet. */
+	private async legacyUnconverted(query: SessionPageQuery): Promise<boolean> {
+		for await (const file of this.legacyFiles(query.cwd === undefined ? {} : { cwd: query.cwd })) {
+			const id = file.header.id;
+			if (id === query.exclude || this.convertedLegacy.has(id)) continue;
+			query.signal?.throwIfAborted();
+			if ((await this.inner.readHeader(id)) === undefined) return true;
+			this.convertedLegacy.add(id);
+		}
+		return false;
 	}
 
 	/** A damaged legacy session stays in its original file; opening it must not publish that damage in SQLite. */

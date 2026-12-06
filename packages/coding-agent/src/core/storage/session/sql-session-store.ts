@@ -172,6 +172,7 @@ import type {
 	SessionForkStream,
 	SessionHistoryItem,
 	SessionListQuery,
+	SessionMatchVerdict,
 	SessionOpenMarker,
 	SessionOpenMarkerAge,
 	SessionOpenMarkerStore,
@@ -4491,12 +4492,12 @@ $grant$`);
 		return { total: Number(head.total), start, items, end, ...(last === undefined ? {} : { last }) };
 	}
 
-	/** Of `sessionIds`, those that may hold a match of `match`: see `SessionStore.matchSessions`. */
+	/** What the search index tells of each of `sessionIds`: see `SessionStore.matchSessions`. */
 	async matchSessions(
 		sessionIds: readonly string[],
 		match: SessionPageMatch,
 		signal?: AbortSignal,
-	): Promise<ReadonlyMap<string, boolean> | undefined> {
+	): Promise<ReadonlyMap<string, SessionMatchVerdict> | undefined> {
 		this.assertOpen();
 		signal?.throwIfAborted();
 		const index = this.searchIndex;
@@ -4511,7 +4512,9 @@ $grant$`);
 		);
 		const rows = await database.all<SessionMatchRow>(statement.sql, ...statement.params);
 		signal?.throwIfAborted();
-		return new Map(rows.map((row) => [row.id, Number(row.covered) === 1]));
+		return new Map(
+			rows.map((row) => [row.id, { mayMatch: Number(row.kept) === 1, indexed: Number(row.covered) === 1 }]),
+		);
 	}
 
 	/**

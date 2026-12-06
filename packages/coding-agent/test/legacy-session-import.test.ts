@@ -28,6 +28,8 @@ import { LegacySessionStore } from "../src/core/storage/session/legacy-session-s
 import { MemorySessionStore } from "../src/core/storage/session/memory-session-store.js";
 import { SESSION_SUMMARY_TEXT_CHARS } from "../src/core/storage/session/session-summary.ts";
 import type { SessionStore } from "../src/core/storage/session/types.js";
+import { indexStoreHistory } from "../src/core/tools/history-indexer.js";
+import { createHistoryRouter } from "../src/core/tools/history-protocol.js";
 import { createSessionManager } from "../src/main-session.js";
 import { runCliProcess } from "./cli-test-helpers.js";
 import { TestSqliteDatabase } from "./helpers/sqlite.js";
@@ -1161,6 +1163,55 @@ describe("legacy JSONL sessions in the default store", () => {
 			);
 		});
 		assert.equal(await SessionManager.findById(cwd, ids.stage), undefined);
+	});
+
+	it("searches a legacy session the database doesn't hold yet, and pages the default store once it holds every one", async () => {
+		writeLegacy(fixtures.v4);
+		await withDefaultStore(async (store) => {
+			const base = Date.parse("2026-11-01T00:00:00.000Z");
+			const message = (id: string, parentId: string | null, content: string, at: number) =>
+				({
+					type: "message",
+					id,
+					parentId,
+					timestamp: new Date(at).toISOString(),
+					message: { role: "user", content, timestamp: at },
+				}) as SessionEntry;
+			for (let n = 0; n < 30; n++) {
+				const at = base + n * 60_000;
+				const id = `paged-${String(n).padStart(2, "0")}`;
+				await store.create({ id, version: 4, cwd, createdAt: new Date(at).toISOString() }, [
+					message(`p${n}-1`, null, n === 0 ? "the only kumquat here" : `nothing ${n}`, at),
+					message(`p${n}-2`, `p${n}-1`, "more", at + 1_000),
+				]);
+			}
+			await indexStoreHistory(store);
+			const router = createHistoryRouter({ cwd, sessionStore: () => store });
+			const search = async (pattern: string) =>
+				(await router.search!("history://sessions", {
+					pattern,
+					ignoreCase: false,
+					literal: false,
+					contextBefore: 0,
+					contextAfter: 0,
+				}))!;
+			// The legacy session is listed only by a full listing, and the index has no word of it: it is still searched.
+			assert.equal(await store.listPage!({ cwd, limit: 1 }), undefined);
+			assert.match(
+				await search("alpha\\.6 session"),
+				new RegExp(`^history://sessions/${ids.v4}:\\d+: .*alpha\\.6 session`, "m"),
+			);
+			const listed = await search("kumquat");
+			assert.match(listed, /^history:\/\/sessions\/paged-00:1: the only kumquat here$/m);
+			assert.doesNotMatch(listed, /continue with/);
+			// Opened, it is in the database: the store then pages the scope.
+			await store.load(ids.v4);
+			await indexStoreHistory(store);
+			assert.notEqual(await store.listPage!({ cwd, limit: 1 }), undefined);
+			const paged = await search("kumquat");
+			assert.match(paged, /^history:\/\/sessions\/paged-00:1: the only kumquat here$/m);
+			assert.doesNotMatch(paged, /continue with/);
+		});
 	});
 
 	it("lets --session and --continue reach imported sessions", async () => {

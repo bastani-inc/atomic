@@ -286,10 +286,17 @@ A search also reads the entries that the index doesn't cover yet, so a lack of c
 
 #### How searches across sessions use the index {#searches-across-sessions}
 
-A search of `history://sessions` uses the index to find the sessions that can hold a match before it reads any of them. It reads the sessions one page at a time from an index of the sessions table, so it doesn't list every session of the project first. These details describe what you see and what it costs:
+On a SQLite or PostgreSQL store, a search of `history://sessions` uses the index to find the sessions that can hold a match before it reads any of them. It reads only those sessions, newest activity first, and the sessions that the index rules out don't count toward the page's 25. How the search finds the sessions of a page depends on how many sessions the project has:
 
-- **Coverage line:** It says how many sessions the index ruled out and how many the search read without the index, for example `searched sessions 1-180 of 6308 (172 ruled out by the search index, 3 not fully indexed)`. A session isn't fully indexed while the index doesn't reach its last entry; the search reads those entries within the 32 MiB per-call limit.
-- **Sessions table index:** The first `history://sessions` read or search on a store adds three indexes to its sessions table, once. On a store of 75,000 sessions this takes from under a second to about 5 seconds, depending on how much of the table is in memory, and other writes to the store wait meanwhile.
+- **Up to 2,048 sessions:** The search reads every session's place in the newest-first order from an index of the sessions table, without reading the sessions themselves.
+- **More than 2,048 sessions:** The search reads one page of sessions at a time from that index, starting after the last session the previous page covered, and never lists the whole project.
+- **When the search lists every session:** A store that holds a session whose times aren't in the form `2026-11-01T09:30:00.000Z`, or a default store with [legacy JSONL sessions](#session-storage) that Atomic hasn't imported yet, still lists every session of the project, as JSONL, in-memory, and custom stores without `listPage` always do. The index still rules out the sessions it covers.
+
+What you see and what it costs:
+
+- **Coverage line:** It says how many sessions the index ruled out and how many the search read without the index, for example `searched sessions 1-180 of 6308 (172 ruled out by the search index, 3 not fully indexed)`. A session isn't fully indexed while the index doesn't reach its last entry; the search reads those entries within the 32 MiB per-call limit. The numbers count the sessions as they are when each page is read, so they shift when sessions are added between pages; the `continue with` URL still starts after the right session.
+- **Sessions that change while you follow a chain:** A `continue with` URL starts after the last session its page covered. If a session's newest message time changes before you follow the URL, the session can move across that point: the chain then skips it, or, if its time moved back, searches it again. Sessions that don't change are each searched once. In a project of up to 2,048 sessions, a URL that carries the first page's order (`&o=`) keeps that order instead.
+- **Sessions table index:** The first `history://sessions` read or search on a store adds three indexes to its sessions table, once. On a store of 75,000 sessions this takes from under a second to about 5 seconds, depending on how much of the table is in memory, and other writes to the store wait meanwhile. A store opened read-only doesn't add them; its searches read the sessions table without them, more slowly.
 - **PostgreSQL roles:** Only the owner role adds those indexes, when it runs `atomic storage migrate` or reads `history://sessions`. Until then, `history://sessions` reads the sessions table without them, more slowly.
 
 #### How the catch-up stays out of your way {#catch-up-pacing}

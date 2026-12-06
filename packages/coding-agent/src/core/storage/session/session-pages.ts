@@ -290,13 +290,14 @@ export function sessionMatchPageStatement(
 	return { sql: `WITH ${ctes.join(",\n")}\n${tail.sql}`, params: [...params, ...tail.params] };
 }
 
-/** A row of a match statement: one kept session. */
+/** A row of a match statement: one session the store holds. */
 export type SessionMatchRow = SqliteRow & {
 	readonly id: string;
 	readonly covered: number | bigint | boolean | null;
+	readonly kept: number | bigint | boolean | null;
 };
 
-/** One statement that keeps, of the sessions `ids`, those `filter` keeps. */
+/** One statement that tells, of each of the sessions `ids` the store holds, whether `filter` keeps it. */
 export function sessionMatchStatement(
 	dialect: StorageDialect,
 	tables: PageTables,
@@ -309,7 +310,7 @@ export function sessionMatchStatement(
 	);
 	return {
 		sql: `WITH ${ctes.join(",\n")}
-			SELECT w.id, (w.last_seq <= 1 OR ${filter.covered.sql}) AS covered FROM asked AS w LEFT JOIN ${filter.state} AS st ON st.session_id = w.id WHERE ${filter.keep.sql}`,
+			SELECT w.id, (w.last_seq <= 1 OR ${filter.covered.sql}) AS covered, (${filter.keep.sql}) AS kept FROM asked AS w LEFT JOIN ${filter.state} AS st ON st.session_id = w.id`,
 		params: [
 			...filter.ctes.flatMap((cte) => cte.params),
 			JSON.stringify(ids),

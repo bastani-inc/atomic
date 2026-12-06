@@ -19,6 +19,7 @@ import { resolvePath } from "../../utils/paths.ts";
 import type { SessionEntry } from "../session-manager-types.ts";
 import { isCanonicalTime } from "../storage/session/session-pages.js";
 import type {
+	SessionMatchVerdict,
 	SessionPageMatch,
 	SessionPagePosition,
 	SessionRecordHeader,
@@ -1125,7 +1126,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 		const room = target.limit - (pinned ? 1 : 0);
 		const filter = match !== undefined && store.matchSessions !== undefined;
 		let end = restFrom;
-		let kept: ReadonlyMap<string, boolean> | undefined;
+		let verdicts: ReadonlyMap<string, SessionMatchVerdict> | undefined;
 		let keptThrough = restFrom;
 		while (end < keys.length && sessions.length - (pinned ? 1 : 0) < room) {
 			if (end - restFrom >= WINDOW_WALK || (end > restFrom && budget.spent() !== undefined)) break;
@@ -1133,22 +1134,23 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 				keptThrough = Math.min(keys.length, end + MATCH_CHUNK);
 				const ids = keys.slice(end, keptThrough).map((key) => key.id);
 				if (end > restFrom) await budget.pace();
-				kept = await budget.race(store.matchSessions!(ids, match, budget.storeSignal));
+				verdicts = await budget.race(store.matchSessions!(ids, match, budget.storeSignal));
 				budget.takeRows(1);
 			}
 			const key = keys[end]!;
 			end++;
 			if (pinned && key.id === target.session) continue;
-			if (filter && kept !== undefined && !kept.has(key.id)) continue;
+			// Only a session the index rules out is passed over: one the store doesn't answer for may hold a match.
+			if (verdicts?.get(key.id)?.mayMatch === false) continue;
 			sessions.push({
 				id: key.id,
 				key,
 				place: end - 1,
-				...(filter ? { indexed: kept?.get(key.id) === true } : {}),
+				...(filter ? { indexed: verdicts?.get(key.id)?.indexed === true } : {}),
 			});
 		}
 		// Sessions the store already ruled out after the last one kept are covered too: the next call starts after them.
-		while (filter && kept !== undefined && end < keptThrough && !kept.has(keys[end]!.id)) end++;
+		while (end < keptThrough && verdicts?.get(keys[end]!.id)?.mayMatch === false) end++;
 		return {
 			total: keys.length,
 			offset,

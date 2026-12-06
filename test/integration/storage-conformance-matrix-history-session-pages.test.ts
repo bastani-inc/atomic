@@ -309,7 +309,15 @@ for (const backend of storageBackends) {
 					}
 					assert.equal(passed, listed.length);
 					const asked = await store.matchSessions!(listed, match);
-					assert.deepEqual([...kept].sort(), [...asked!.keys()].sort(), pattern.pattern);
+					assert.deepEqual([...asked!.keys()].sort(), [...listed].sort(), "an answer for each session");
+					assert.deepEqual(
+						[...kept].sort(),
+						[...asked!]
+							.filter(([, verdict]) => verdict.mayMatch)
+							.map(([id]) => id)
+							.sort(),
+						pattern.pattern,
+					);
 					for (const id of listed) {
 						const coverage = await store.searchIndex!.coverage(id, HISTORY_TEXT_FORMAT);
 						const indexed = coverage !== undefined && coverage.indexedSeq === coverage.lastSeq;
@@ -406,6 +414,8 @@ test("a page that the index thinned names what it ruled out, and keeps its searc
 		assert.ok(originalHistoryNote(line) !== undefined, "the wire check accepts the line");
 		assert.match(first, /^history:\/\/sessions\/kept-08:\d+: only-here-marker in kept-08$/m);
 		const second = (await router.search!(continuation(first)!, request("only-here-marker")))!;
+		// Copied with the `]` that closes its line, the continuation names the same position.
+		assert.equal(await router.search!(`${continuation(first)!}]`, request("only-here-marker")), second);
 		assert.match(second, /^history:\/\/sessions\/kept-03:\d+: only-here-marker in kept-03$/m);
 		assert.equal(continuation(second), undefined, second);
 	});

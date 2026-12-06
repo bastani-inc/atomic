@@ -2,6 +2,7 @@ import type {
 	SessionEntriesPage,
 	SessionEntriesQuery,
 	SessionEntryAt,
+	SessionMatchVerdict,
 	SessionPage,
 	SessionPageItem,
 	SessionPageMatch,
@@ -64,7 +65,7 @@ export const sessionsThatMayMatch = (
 	store: SessionStore,
 	items: readonly SessionPageItem[],
 	match: SessionPageMatch,
-): Promise<ReadonlyMap<string, boolean> | undefined> | undefined =>
+): Promise<ReadonlyMap<string, SessionMatchVerdict> | undefined> | undefined =>
 	store.matchSessions?.(
 		items.map((item) => item.position.id),
 		match,

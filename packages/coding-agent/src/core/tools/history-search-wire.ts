@@ -69,7 +69,8 @@ export function expandSearchUrl(url: string): { url: string; state: string } | u
 		if (active === undefined || delta === undefined || !Number.isSafeInteger(active + delta)) return invalid();
 		params.set("after", `${active}.${active + delta}${match[3] ?? ""}`);
 		params.delete("o");
-		return { url: `${path}?${params}`, state: field.replace(/!+$/, "") };
+		// A URL copied with the `]` that closes its note still names the same position: no position holds a `]`.
+		return { url: `${path}?${params}`, state: field.replace(/\]$/, "").replace(/!+$/, "") };
 	}
 	return undefined;
 }
