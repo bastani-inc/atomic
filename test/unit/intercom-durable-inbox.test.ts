@@ -184,16 +184,30 @@ test("resume replays only unshown saved messages, once each, in the order they a
 		receivedAt,
 	});
 	const entries = [
-		inboxEntry(record("third", 30)),
 		inboxEntry(record("first", 10)),
-		inboxEntry(record("shown", 5)),
+		inboxEntry(record("shown", 15)),
 		shownEntry("shown"),
 		inboxEntry(record("second", 20)),
 		inboxEntry(record("first", 40)),
+		inboxEntry(record("third", 30)),
 	];
 	assert.deepEqual(
 		unconsumedIntercomInbox(entries).map((entry) => entry.message.id),
 		["first", "second", "third"],
+	);
+});
+
+test("resume replays saved messages in the order they were saved, even when the clock went back between saves", () => {
+	const record = (id: string, receivedAt: number): IntercomInboxRecord => ({
+		message: message(id),
+		from: peer,
+		receivedAt,
+	});
+	// The machine's clock was set back an hour between the first save and the second.
+	const entries = [inboxEntry(record("earlier", 7_200_000)), inboxEntry(record("later", 3_600_000))];
+	assert.deepEqual(
+		unconsumedIntercomInbox(entries).map((entry) => entry.message.id),
+		["earlier", "later"],
 	);
 });
 

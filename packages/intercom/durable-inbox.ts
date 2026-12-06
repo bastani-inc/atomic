@@ -80,8 +80,10 @@ export function savedIntercomMessageIds(entries: Iterable<SessionEntry>): Set<st
 
 /**
  * Saved messages that never became an `intercom_message` card and were not otherwise handled, once each, in the
- * order they arrived. `taken` names the messages the session took in entries a resumed window left out (#6168): the
- * window can keep a reply's saved arrival without the entry that took it.
+ * order they arrived. That is the order they were saved: a session saves its arrivals in order. Their saved times
+ * come from the machine's clock, which can be set back, so they do not decide it. `taken` names the messages the
+ * session took in entries a resumed window left out (#6168): the window can keep a reply's saved arrival without the
+ * entry that took it.
  */
 export function unconsumedIntercomInbox(
 	entries: Iterable<SessionEntry>,
@@ -97,7 +99,7 @@ export function unconsumedIntercomInbox(
 		if (record === undefined || consumed.has(record.message.id) || records.has(record.message.id)) continue;
 		records.set(record.message.id, record);
 	}
-	return [...records.values()].sort((left, right) => left.receivedAt - right.receivedAt);
+	return [...records.values()];
 }
 
 export interface DurableInboxOptions {
