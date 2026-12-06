@@ -845,7 +845,12 @@ describe("the history search indexer", () => {
 					startHistoryIndexing(store, { backfill: true, onError: (error) => errors.push(error.message) });
 					// A write, so the indexing of written sessions runs too.
 					await faulty.append("f1", randomSession(next, "f1-more", 3, BASE + 100_000), { expectSeq: 60 });
-					await sleep(7_000);
+					// Until the failing call has run and failed, however slow the machine. Ending the watch fails only as the store
+					// closes, and a release may too: those are given the catch-up's start and first pass.
+					const atClose = call === "releaseBackfill" || (call === "watchWrites" && how === "rejects");
+					const waiting = performance.now();
+					while (!atClose && errors.length === 0 && performance.now() - waiting < 30_000) await sleep(100);
+					if (atClose) await sleep(7_000);
 					const closedIn = performance.now();
 					await faulty.close();
 					const closeMs = performance.now() - closedIn;
@@ -881,7 +886,7 @@ describe("the history search indexer", () => {
 		} finally {
 			process.off("unhandledRejection", onUnhandled);
 		}
-	}, 60_000);
+	}, 120_000);
 
 	it("stops once, even when ending its watch reports that the store already closed", async () => {
 		const index = store.searchIndex!;

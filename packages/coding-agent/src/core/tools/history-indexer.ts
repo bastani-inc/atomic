@@ -440,7 +440,9 @@ export class HistoryIndexing {
 		try {
 			await this.index.releaseBackfill?.(this.holder);
 		} catch (error) {
-			this.report("give up the catch-up lease", error);
+			// Reported even while stopping, when the release is last: the lease then runs out within a minute instead.
+			if (error instanceof StoreClosedError) return;
+			reportOnce(this.options, this.reported, "give up the catch-up lease", error);
 		}
 	}
 
