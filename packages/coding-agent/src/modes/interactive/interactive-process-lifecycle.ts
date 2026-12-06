@@ -379,7 +379,6 @@ async function saveWorktreeSnapshotAtQuit(
 		onSaving: () => write(process.stdout, chalk.dim("Saving the worktree snapshot…")),
 		// The terminal UI's engine runs this session; it holds the worktree only as its current folder, and steps out of
 		// it for the save.
-		runtimeProcessIds: [...gracefullyStoppedEnginePids(mode.runtimeHost)],
 		engine: interactiveEngineFolder(mode.runtimeHost),
 	}).catch((error: unknown) => {
 		const detail = error instanceof Error ? error.message : String(error);

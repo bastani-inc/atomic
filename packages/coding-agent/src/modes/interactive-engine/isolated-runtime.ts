@@ -597,13 +597,13 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 	async setStopAllNotice(text: string | undefined): Promise<void> {
 		await this.client.requestInternal({ type: "set_stop_all_notice", ...(text === undefined ? {} : { text }) });
 	}
-	/** Asks the engine to move its current folder out of the worktree `folder`; whether it moved. */
-	async leaveWorktreeFolder(folder: string): Promise<boolean> {
-		return (await this.client.requestInternal<{ left: boolean }>({ type: "leave_worktree_folder", folder })).left;
+	/** Asks the engine to move its current folder out of its session's worktree; whether it moved. */
+	async leaveWorktreeFolder(): Promise<boolean> {
+		return (await this.client.requestInternal<{ left: boolean }>({ type: "leave_worktree_folder" })).left;
 	}
-	/** Asks the engine to move back into the folder {@link leaveWorktreeFolder} left. */
-	async returnToWorktreeFolder(): Promise<void> {
-		await this.client.requestInternal({ type: "return_to_worktree_folder" });
+	/** Asks the engine to move back into the folder {@link leaveWorktreeFolder} left; whether it moved back. */
+	async returnToWorktreeFolder(): Promise<boolean> {
+		return (await this.client.requestInternal<{ returned: boolean }>({ type: "return_to_worktree_folder" })).returned;
 	}
 	/** The engine owns the session's tasks, so it stops them. */
 	async stopAllBackgroundWork(): Promise<StopAllBackgroundOutcome> {

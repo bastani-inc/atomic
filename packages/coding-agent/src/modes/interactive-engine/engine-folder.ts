@@ -1,40 +1,49 @@
 /**
  * The interactive engine's current folder while the terminal UI saves the worktree at the end of a session.
  *
- * On macOS and Windows that save detaches the worktree, and an engine whose current folder is inside it keeps it in
- * use. The host asks the engine to step out (`leave_worktree_folder`) right before the save and back
- * (`return_to_worktree_folder`) right after it, whether the save worked or not.
+ * That save may detach the worktree, and an engine whose current folder is inside it keeps it in use. Right before the
+ * save the host asks the engine to step out of its own session's worktree (`leave_worktree_folder`), and right after
+ * it, whether the save worked or not, to step back (`return_to_worktree_folder`). The engine steps back only once the
+ * folder shows the worktree's own image again. Otherwise (the worktree couldn't be mounted again) it stays in the folder
+ * that holds the worktree, so nothing it does while it shuts down lands in the bare folder, where the next mount would
+ * hide it.
  */
 
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { dirname, relative, resolve } from "node:path";
+import type { SessionWorktreeFolder } from "../../core/agent-session-snapshots.ts";
+import { isPathConfinedUnder } from "../../core/snapshots/markers.js";
 
-let returnTo: string | undefined;
+let away: { readonly from: string; readonly worktree: SessionWorktreeFolder } | undefined;
 
 function isSameOrInside(folder: string, path: string): boolean {
-	const inside = relative(resolve(folder), resolve(path));
-	return inside === "" || (!inside.startsWith("..") && !isAbsolute(inside));
+	return relative(resolve(folder), resolve(path)) === "" || isPathConfinedUnder(folder, path);
 }
 
 /**
- * Moves this process's current folder to the folder that holds `folder`, when it is `folder` or inside it, and
- * remembers where it was. Returns whether it moved.
+ * Moves this process's current folder to the folder that holds `worktree`, when it is the worktree's folder or inside
+ * it, and remembers where it was. Returns whether it moved.
  */
-export function leaveWorktreeFolder(folder: string): boolean {
+export function leaveWorktreeFolder(worktree: SessionWorktreeFolder | undefined): boolean {
 	const current = process.cwd();
-	if (!isSameOrInside(folder, current)) return false;
-	process.chdir(dirname(resolve(folder)));
-	returnTo = current;
+	if (worktree === undefined || !isSameOrInside(worktree.folder, current)) return false;
+	process.chdir(dirname(resolve(worktree.folder)));
+	away = { from: current, worktree };
 	return true;
 }
 
-/** Moves this process back to the folder {@link leaveWorktreeFolder} left, if it left one and the folder is there. */
-export function returnToWorktreeFolder(): void {
-	const target = returnTo;
-	returnTo = undefined;
-	if (target === undefined) return;
+/**
+ * Moves this process back to the folder {@link leaveWorktreeFolder} left, once that folder shows the worktree's own
+ * image again. Returns whether it moved back.
+ */
+export async function returnToWorktreeFolder(): Promise<boolean> {
+	const left = away;
+	away = undefined;
+	if (left === undefined) return false;
+	if (!(await left.worktree.showsWorktreeImage().catch(() => false))) return false;
 	try {
-		process.chdir(target);
+		process.chdir(left.from);
+		return true;
 	} catch {
-		// The worktree isn't there (it couldn't be mounted again): the engine stays in the folder that holds it.
+		return false;
 	}
 }

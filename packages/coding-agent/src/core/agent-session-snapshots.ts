@@ -12,7 +12,7 @@
  * again at the next turn end, so rotated credentials or a store that comes back are picked up.
  */
 
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 import type { AssistantMessage } from "@bastani/atomic-ai/compat";
 import { getAgentDir } from "../config.js";
 import type { AgentSession } from "./agent-session.js";
@@ -31,12 +31,14 @@ import {
 	quoteShellWord,
 	readChainMarker,
 	resolveEffectiveSnapshotConfig,
+	resolveMountController,
 	resolveWorktreeStateDir,
 	restoreSnapshotInternal,
 	type SessionSnapshotPointer,
 	SNAPSHOT_POINTER_CUSTOM_TYPE,
 	SnapshotError,
 	type SnapshotErrorCode,
+	type SnapshotMountController,
 	type SnapshotRestoreReport,
 	type SnapshotSaveReason,
 	type SnapshotSaveReport,
@@ -47,7 +49,9 @@ import {
 	snapshotStatusInternal,
 	toSnapshotError,
 	turnEndSnapshotSupport,
+	worktreeIdForMountPoint,
 } from "./snapshots/index.js";
+import { assertConfinedImagePath, canonicalWorktreePath } from "./snapshots/markers.js";
 import { stopAllBackgroundWork } from "./tasks/stop-all.ts";
 
 /** The outcome of the automatic restore that ran while a session opened, and the line to show about it. */
@@ -470,10 +474,63 @@ function sessionEndSaveFailedNotice(cwd: string, error: SnapshotError): string {
 	return `${notice} To save it, leave the worktree in your shell, then run \`${commandInFolder(dirname(cwd), `atomic snapshots save --worktree ${quoteShellWord(cwd)}`)}\`.`;
 }
 
-/** The terminal UI's engine, as the save at the end of its session asks it to step out of the worktree and back. */
+/**
+ * The terminal UI's engine, as the save at the end of its session asks it to step out of its session's worktree and
+ * back. Each says whether the engine moved.
+ */
 export interface SessionEngineFolder {
-	leaveWorktreeFolder(folder: string): Promise<boolean>;
-	returnToWorktreeFolder(): Promise<void>;
+	leaveWorktreeFolder(): Promise<boolean>;
+	returnToWorktreeFolder(): Promise<boolean>;
+}
+
+/** A session's snapshot worktree: its folder, and whether that folder shows the worktree's own image. */
+export interface SessionWorktreeFolder {
+	readonly folder: string;
+	showsWorktreeImage(): Promise<boolean>;
+}
+
+/**
+ * The snapshot worktree this session saves: the session's folder while snapshots are active and the folder is a snapshot
+ * worktree, `undefined` otherwise.
+ */
+export async function sessionSnapshotWorktree(session: AgentSession): Promise<SessionWorktreeFolder | undefined> {
+	const internal = session as unknown as AgentSessionInternalSurface;
+	const folder = resolve(internal._cwd);
+	try {
+		const config = await resolveEffectiveSnapshotConfig({
+			cwd: folder,
+			agentDir: internal._storageAgentDir,
+			sdk: internal._snapshotsOptions,
+			rpc: internal._rpcSnapshotsOverride,
+			requireStorageWhenEnabled: false,
+		});
+		if (!config.active) return undefined;
+		const marker = await readChainMarker((await resolveWorktreeStateDir(config.imageDir, folder)).stateDir);
+		if (marker === undefined) return undefined;
+		const imagePath = await assertConfinedImagePath(config.imageDir, marker.imagePath);
+		const controller = resolveMountController({
+			mountController: internal._snapshotsOptions?.mountController,
+			mountHelper: config.mountHelper,
+		});
+		return { folder, showsWorktreeImage: () => isImageMountedAt(controller, folder, imagePath) };
+	} catch {
+		return undefined;
+	}
+}
+
+/** Whether `imagePath` is the image mounted at `folder`. */
+async function isImageMountedAt(
+	controller: SnapshotMountController,
+	folder: string,
+	imagePath: string,
+): Promise<boolean> {
+	if (typeof controller.mountedImagePath === "function") {
+		const mounted = await controller.mountedImagePath(folder);
+		if (mounted === undefined) return false;
+		const [actual, expected] = await Promise.all([canonicalWorktreePath(mounted), canonicalWorktreePath(imagePath)]);
+		return worktreeIdForMountPoint(actual) === worktreeIdForMountPoint(expected);
+	}
+	return typeof controller.isMounted === "function" ? await controller.isMounted(folder, imagePath) : false;
 }
 
 /**
@@ -490,13 +547,9 @@ export async function saveSnapshotAtSessionEnd(
 	options: {
 		readonly onSaving?: () => void;
 		/**
-		 * Atomic's own processes that run this session besides this one, such as the terminal UI's interactive engine,
-		 * whose current folder is the worktree: like this process, they don't stop the save.
-		 */
-		readonly runtimeProcessIds?: readonly number[];
-		/**
 		 * The process that runs this session for the terminal UI. Its current folder is the worktree, so it steps out of
-		 * it for the save and back after, whether the save worked or not.
+		 * it for the save and back after, whether the save worked or not. An engine that can't step out keeps using the
+		 * worktree, like any other program.
 		 */
 		readonly engine?: SessionEngineFolder;
 	} = {},
@@ -531,21 +584,15 @@ export async function saveSnapshotAtSessionEnd(
 	const failureNotice = (error: SnapshotError) =>
 		reported.has(error.code) ? undefined : sessionEndSaveFailedNotice(internal._cwd, error);
 	// On macOS and Windows the save detaches the worktree, and the shell that started Atomic is usually inside it,
-	// holding only its current folder there: Atomic (this process and its own runtime processes, such as the terminal
-	// UI's engine) and the processes that started it don't stop this save. The session's background work stops first
-	// (stopBackgroundWork), and any program still using the worktree, a command Atomic started included, does. Linux
-	// saves such a worktree without detaching it.
+	// holding only its current folder there: this process and the processes that started it don't stop this save. The
+	// session's background work stops first (stopBackgroundWork), and any program still using the worktree, a command
+	// Atomic started and an engine that couldn't step out included, does. Linux saves such a worktree without detaching
+	// it.
 	const forceWhenOnlyHeldBy =
 		process.platform === "darwin" || process.platform === "win32"
-			? [
-					...(await sessionProcessIds().catch(() => [process.pid, process.ppid])),
-					...(options.runtimeProcessIds ?? []),
-				]
+			? await sessionProcessIds().catch(() => [process.pid, process.ppid])
 			: undefined;
-	// An engine that can't step out (an earlier version) still holds the worktree; the save then says so.
-	const engineLeft = options.engine
-		? await options.engine.leaveWorktreeFolder(internal._cwd).catch(() => false)
-		: false;
+	const engineLeft = options.engine ? await options.engine.leaveWorktreeFolder().catch(() => false) : false;
 	let report: SnapshotSaveReport;
 	try {
 		report = await runSessionSnapshotSave(internal, {
@@ -556,7 +603,8 @@ export async function saveSnapshotAtSessionEnd(
 			failureNotice,
 		});
 	} finally {
-		if (engineLeft) await options.engine?.returnToWorktreeFolder().catch(() => {});
+		// The engine moves back only once the folder shows the worktree again; otherwise it shuts down from outside it.
+		if (engineLeft) await options.engine?.returnToWorktreeFolder().catch(() => false);
 	}
 	if (report.saved) {
 		// The shell that started Atomic still has the folder underneath the worktree as its current folder.

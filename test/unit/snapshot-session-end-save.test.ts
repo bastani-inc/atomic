@@ -142,15 +142,12 @@ describe("the save a session makes when its person ends it", () => {
 		const { session: s } = await session();
 		store.outcomes = [saved(4)];
 
-		// The terminal UI passes its engine: Atomic's own process that runs the session, with the worktree as its folder.
-		const engine = 424242;
-		await saveSnapshotAtSessionEnd(s, { runtimeProcessIds: [engine] });
+		await saveSnapshotAtSessionEnd(s);
 
 		const letGo = store.saves[0]?.forceWhenOnlyHeldBy as readonly number[] | undefined;
 		if (process.platform === "darwin" || process.platform === "win32") {
 			assert.ok(letGo?.includes(process.pid), "Atomic's own process");
 			assert.ok(letGo?.includes(process.ppid), "the process that started it");
-			assert.ok(letGo?.includes(engine), "the engine that runs the session");
 		} else {
 			assert.equal(letGo, undefined, "Linux saves a busy worktree without detaching it");
 		}
@@ -158,7 +155,7 @@ describe("the save a session makes when its person ends it", () => {
 
 	test("the terminal UI's engine steps out of the worktree for the save and back in after, also when the save fails", async () => {
 		for (const outcome of ["saved", "failed"] as const) {
-			const { cwd, session: s } = await session();
+			const { session: s } = await session();
 			store.order = [];
 			store.outcomes = [
 				outcome === "saved"
@@ -166,12 +163,13 @@ describe("the save a session makes when its person ends it", () => {
 					: { saved: false, omitted: [], error: new SnapshotError({ code: "busy", message: "Busy." }), ms: 1 },
 			];
 			const engine = {
-				async leaveWorktreeFolder(folder: string) {
-					store.order.push(`leave ${folder === cwd ? "the worktree" : folder}`);
+				async leaveWorktreeFolder() {
+					store.order.push("leave the worktree");
 					return true;
 				},
 				async returnToWorktreeFolder() {
 					store.order.push("return");
+					return true;
 				},
 			};
 
@@ -185,9 +183,12 @@ describe("the save a session makes when its person ends it", () => {
 		}
 	});
 
-	test("an engine that couldn't step out isn't asked to step back", async () => {
+	test("an engine that couldn't step out still keeps the worktree in use, and isn't asked to step back", async () => {
 		const { session: s } = await session();
-		store.outcomes = [saved(7)];
+		store.outcomes = [saved(7), saved(8)];
+		await saveSnapshotAtSessionEnd(s);
+		const withoutEngine = store.saves[0]?.forceWhenOnlyHeldBy;
+
 		let returned = false;
 		await saveSnapshotAtSessionEnd(s, {
 			engine: {
@@ -196,10 +197,17 @@ describe("the save a session makes when its person ends it", () => {
 				},
 				returnToWorktreeFolder: async () => {
 					returned = true;
+					return true;
 				},
 			},
 		});
-		assert.equal(store.saves.length, 1, "the save still runs");
+
+		assert.equal(store.saves.length, 2, "the save still runs");
+		assert.deepEqual(
+			store.saves[1]?.forceWhenOnlyHeldBy,
+			withoutEngine,
+			"the save lets go of no more processes than without an engine, so the engine stops a detach",
+		);
 		assert.equal(returned, false);
 	});
 

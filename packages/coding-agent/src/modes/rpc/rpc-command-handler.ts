@@ -6,7 +6,7 @@ import type { KeyId } from "@bastani/atomic-tui";
 import type { AgentSession } from "../../core/agent-session.js";
 import type { AgentSessionInternalSurface } from "../../core/agent-session-methods.ts";
 import { type AgentSessionRuntime, HOST_STARTED_SESSION } from "../../core/agent-session-runtime.ts";
-import { recordSessionSnapshotCheck } from "../../core/agent-session-snapshots.js";
+import { recordSessionSnapshotCheck, sessionSnapshotWorktree } from "../../core/agent-session-snapshots.js";
 import { THINKING_LEVELS } from "../../core/agent-session-types.js";
 import { asyncScope } from "../../core/async-scope.ts";
 import { runCallback } from "../../core/callback-activity.ts";
@@ -404,11 +404,26 @@ export function createRpcCommandHandler({
 				return createRpcSuccessResponse(id, command.type, await stopAllBackgroundWork(session));
 			}
 			case "leave_worktree_folder": {
-				return createRpcSuccessResponse(id, command.type, { left: leaveWorktreeFolder(command.folder) });
+				if (!isInteractiveEngineChild()) {
+					return createRpcErrorResponse(
+						id,
+						command.type,
+						"Leaving the worktree folder requires an interactive host",
+					);
+				}
+				return createRpcSuccessResponse(id, command.type, {
+					left: leaveWorktreeFolder(await sessionSnapshotWorktree(session)),
+				});
 			}
 			case "return_to_worktree_folder": {
-				returnToWorktreeFolder();
-				return createRpcSuccessResponse(id, command.type);
+				if (!isInteractiveEngineChild()) {
+					return createRpcErrorResponse(
+						id,
+						command.type,
+						"Returning to the worktree folder requires an interactive host",
+					);
+				}
+				return createRpcSuccessResponse(id, command.type, { returned: await returnToWorktreeFolder() });
 			}
 			case "prompt": {
 				const finishCommand = beginCommand?.();
