@@ -15,7 +15,6 @@ import { taskTranscriptEnvironment } from "../helpers/task-transcript-environmen
 import { stripVTControlCharacters } from "../helpers/visible-text.ts";
 import { makeTestTui } from "../support/fake-tui.js";
 
-const DOWN = "\x1b[B";
 const ENTER = "\r";
 const SPACE = " ";
 const REASON =
@@ -92,7 +91,8 @@ test.runIf(process.platform !== "win32")(
 				() => environment,
 			);
 			try {
-				for (const key of [DOWN, SPACE, ENTER]) {
+				// The queued shell by its name, whatever order the list shows the two in.
+				for (const key of ["/", ..."test suite", ENTER, SPACE, ENTER]) {
 					inspector.handleInput(key);
 					await settle();
 				}
@@ -100,6 +100,7 @@ test.runIf(process.platform !== "win32")(
 					.renderViewport(200, 40)
 					.map((line) => stripVTControlCharacters(line).trimEnd())
 					.join("\n");
+				assert.match(text, /bash › test suite/, "the queued shell's detail is open");
 				assert.match(text, /Waiting for a command slot/);
 				assert.match(text, /Why it waits/);
 				assert.ok(text.includes(REASON), text);
