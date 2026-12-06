@@ -84,28 +84,32 @@ Link the run from the PR if the change depends on macOS validation.
 
 ### Delivery smoke
 
-The `delivery-smoke (linux-x64)` job builds the Linux release archive with the same steps as `release-archive`, then runs [the delivery smoke](../scripts/perf/delivery-smoke/README.md) on the archive's binary: 20 background subagents for 10 minutes against a scripted loopback model with a 65,536-token context window, which the main session fills and compacts. The job fails when a shell notice, steer, or Intercom message is lost, duplicated, or out of order, when the engine restarts, when the main session never compacts, when the engine's memory grows more than 3.5 MB a minute, or when history matching takes more than 50% of the engine's own thread. Its job summary shows each check's verdict and numbers, and the `delivery-smoke-out` artifact holds the run's records for 14 days.
+The `delivery-smoke (linux-x64)`, `delivery-smoke (windows-x64)`, and `delivery-smoke (darwin-arm64)` jobs each build their platform's release archive with the same steps as `release-archive`, then run [the delivery smoke](../scripts/perf/delivery-smoke/README.md) on the archive's binary: 20 background subagents for 10 minutes against a scripted loopback model with a 65,536-token context window, which the main session fills and compacts. The job fails when a shell notice, steer, or Intercom message is lost, duplicated, or out of order, when the engine restarts, when the main session never compacts, when the engine's memory grows more than 3.5 MB a minute, or when history matching takes more than 50% of the engine's own thread. Each job's summary shows each check's verdict and numbers, and its `delivery-smoke-out-PLATFORM` artifact, such as `delivery-smoke-out-windows-x64`, holds the run's records for 14 days.
+
+Every platform reports every check with the same bounds. Only `D5` reads the engine's threads with each platform's own tools: on Linux the worker threads that match history show by name, and on macOS and Windows the engine's other threads show together as `other threads`. See [What each platform reports](../scripts/perf/delivery-smoke/README.md#what-each-platform-reports).
 
 A check that fails on `main` because of a known bug with an open fix is listed in `EXPECTED_FAILURES` in [`checks.ts`](../scripts/perf/delivery-smoke/checks.ts). The job passes while each listed check fails, and fails when one of them passes. The change that fixes the bug removes its entry: see [Checks expected to fail](../scripts/perf/delivery-smoke/README.md#checks-expected-to-fail).
 
-The job runs at 03:23 UTC every night on `main` and when a maintainer dispatches it. It never runs as a pull request check. It runs on `namespace-profile-atomic-ci-linux-amd64-8x16` and takes about 15 minutes. A failed nightly run means that a guarantee broke on `main`, or that a listed bug was fixed without removing its entry: read the run's job summary, then reproduce the failure with the README's steps on the commit it ran.
+The job runs at 03:23 UTC every night on `main` and when a maintainer dispatches it. It never runs as a pull request check. The jobs run at the same time, on `namespace-profile-atomic-ci-linux-amd64-8x16`, `namespace-profile-atomic-ci-windows-amd64-8x16`, and `namespace-profile-atomic-ci-macos-arm64-6x14`, and each takes about 15 minutes. A failed nightly run means that a guarantee broke on `main`, or that a listed bug was fixed without removing its entry: read the run's job summary, then reproduce the failure with the README's steps on the commit it ran.
 
 To run the smoke on a branch, for example before you merge a change that could affect these guarantees or a change to the smoke itself, dispatch it:
 
 ```sh
-gh workflow run delivery-smoke.yml --ref BRANCH_NAME -f children=20 -f minutes=10 -f context_window=65536
+gh workflow run delivery-smoke.yml --ref BRANCH_NAME -f children=20 -f minutes=10 -f context_window=65536 -f platform=all
 ```
 
-Replace `BRANCH_NAME` with your branch. `children` takes 1 to 200, `minutes` takes 6 to 120, so that the build and the run finish within the job's 150-minute limit, and `context_window` takes 32,768 to 10,000,000 tokens. To download a run's records, run `gh run download RUN_ID -n delivery-smoke-out`, replacing `RUN_ID` with the run's ID.
+Replace `BRANCH_NAME` with your branch. `children` takes 1 to 200, `minutes` takes 6 to 120, so that the build and the run finish within the job's 150-minute limit, and `context_window` takes 32,768 to 10,000,000 tokens. `platform` takes `all`, `linux-x64`, `windows-x64`, or `darwin-arm64`. To download a run's records, run `gh run download RUN_ID -n delivery-smoke-out-PLATFORM`, replacing `RUN_ID` with the run's ID and `PLATFORM` with one of the platforms.
+
+To test a published release's binaries instead of building them, add its tag, for example `-f release=v0.11.0`. Each job then downloads that release's archive for its platform and skips the build.
 
 Before a release, dispatch the [release gate](../scripts/perf/delivery-smoke/README.md#run-the-release-gate) on the release candidate's ref: 100 subagents for 90 minutes with a 200,000-token window, whose `D4` row gates the release, and the same run with a 1,000,000-token window, which is reported only:
 
 ```sh
-gh workflow run delivery-smoke.yml --ref RELEASE_REF -f children=100 -f minutes=90 -f context_window=200000
-gh workflow run delivery-smoke.yml --ref RELEASE_REF -f children=100 -f minutes=90 -f context_window=1000000
+gh workflow run delivery-smoke.yml --ref RELEASE_REF -f children=100 -f minutes=90 -f context_window=200000 -f platform=linux-x64
+gh workflow run delivery-smoke.yml --ref RELEASE_REF -f children=100 -f minutes=90 -f context_window=1000000 -f platform=linux-x64
 ```
 
-Replace `RELEASE_REF` with the release candidate's branch or tag. Each run takes about 100 minutes, and the second starts when the first ends, because the workflow runs one job at a time for each ref.
+Replace `RELEASE_REF` with the release candidate's branch or tag. The gate runs on Linux, where its bound was measured. Each run takes about 100 minutes, and the second starts when the first ends, because the workflow runs one run at a time for each ref.
 
 ## Runners
 
