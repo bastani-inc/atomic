@@ -4368,9 +4368,9 @@ $grant$`);
 
 	async close(): Promise<void> {
 		this.assertOpen();
-		// What indexes this store's writes finishes its own index writes first.
-		await this.searchIndex?.noteClosing();
 		this.closed = true;
+		// What indexes this store's writes finishes its index writes in progress before the store goes; it reads no more.
+		await this.searchIndex?.noteClosing();
 		this.scopes.clear();
 		this.summaries.clear();
 		// Notes whose fingerprint is still to take go with the store: their entries are copied by a fork (#6560).

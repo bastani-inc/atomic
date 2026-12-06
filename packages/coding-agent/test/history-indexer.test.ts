@@ -618,6 +618,91 @@ describe("the history search indexer", () => {
 		}
 	});
 
+	it("writes nothing more once another process has taken the catch-up lease", async () => {
+		const next = random(47);
+		await store.create(header("taken", BASE), randomSession(next, "taken", 1_000, BASE));
+		const otherDatabase = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
+		const other = await SqlSessionStore.open(otherDatabase);
+		let reached!: () => void;
+		let release!: () => void;
+		const atRead = new Promise<void>((resolve) => {
+			reached = resolve;
+		});
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let held = false;
+		// The catch-up's first page read waits, as a slow disk or a paused process would make it.
+		const slow = new Proxy(other, {
+			get(target, key) {
+				if (key === "readEntryRange")
+					return async (...args: Parameters<NonNullable<SessionStore["readEntryRange"]>>) => {
+						if (!held) {
+							held = true;
+							reached();
+							await gate;
+						}
+						return target.readEntryRange(...args);
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const indexing = startHistoryIndexing(slow, { backfill: true })!;
+		try {
+			await atRead;
+			assert.equal(await historyBackfillState(store), "running");
+			// Another process takes the lease, as it may once the holder has not renewed it in time.
+			await database.run("UPDATE session_search_lease SET holder = 'another', expires_at = expires_at + 600000");
+			release();
+			const started = performance.now();
+			// The holder's writes are refused in their own transactions, and it stops looking for more work.
+			await sleep(1_500);
+			assert.equal(
+				(await coverageOf(store, "taken"))!.indexedSeq,
+				0,
+				"nothing was written after the lease was taken",
+			);
+			assert.equal(
+				(await database.get<{ holder: string }>("SELECT holder FROM session_search_lease"))?.holder,
+				"another",
+				"the old holder did not take the lease back",
+			);
+			assert.ok(performance.now() - started < 5_000);
+		} finally {
+			release();
+			await indexing.stop();
+			await other.close();
+			await otherDatabase.close();
+		}
+	});
+
+	it("closes the store even when a write watcher fails, and tells every other watcher", async () => {
+		const index = store.searchIndex!;
+		const told: string[] = [];
+		index.watchWrites!({
+			written: () => {},
+			closing: () => {
+				told.push("first");
+				throw new Error("a watcher that fails");
+			},
+		});
+		index.watchWrites!({
+			written: () => {},
+			closing: async () => {
+				told.push("second");
+			},
+		});
+		await store.close();
+		assert.deepEqual(told, ["first", "second"]);
+		await assert.rejects(store.readHeader("anything"), /closed/i);
+		assert.equal(
+			index.watchWrites!({ written: () => assert.fail("no watcher is added after the close") }) instanceof Function,
+			true,
+		);
+		store = await SqlSessionStore.open(database);
+	});
+
 	it("indexes again from the start after the text format changes", async () => {
 		const next = random(41);
 		await store.create(header("format", BASE), randomSession(next, "format", 400, BASE));

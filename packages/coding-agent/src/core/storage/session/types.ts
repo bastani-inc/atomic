@@ -563,6 +563,8 @@ export interface SessionSearchExtendOptions {
 	readonly generation?: string;
 	readonly revision?: string;
 	readonly signal?: AbortSignal;
+	/** Write only while this holder has the backfill lease (`claimBackfill`), checked in each write's transaction. */
+	readonly lease?: string;
 }
 
 /** A session whose search index does not reach its last entry yet. */

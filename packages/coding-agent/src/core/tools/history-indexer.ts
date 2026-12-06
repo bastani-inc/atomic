@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { setLongTimeout, sleepFor } from "@bastani/atomic-timers";
+import { setLongInterval, setLongTimeout, sleepFor } from "@bastani/atomic-timers";
 import { SessionNotFoundError, StoreClosedError } from "../storage/session/errors.js";
 import type {
 	SessionEntryAt,
@@ -41,6 +41,8 @@ export interface SessionIndexResult {
 export interface HistoryIndexOptions {
 	/** Stops indexing after the write in progress; what was written stays. */
 	readonly signal?: AbortSignal;
+	/** Writes only while this holder has the index's backfill lease: see `SessionSearchIndex.claimBackfill`. */
+	readonly lease?: string;
 	/**
 	 * Called after each write the index took, with the entries it added and how long reading, rendering and writing
 	 * them took. The indexer waits for it before the next read, so it can keep the indexer to a share of the machine.
@@ -112,6 +114,7 @@ export async function indexSessionHistory(
 				generation: coverage.generation,
 				revision: coverage.revision,
 				...(options.signal === undefined ? {} : { signal: options.signal }),
+				...(options.lease === undefined ? {} : { lease: options.lease }),
 			});
 			lastSeq = Math.max(lastSeq, page.lastSeq);
 			if (extended) {
@@ -243,7 +246,7 @@ const BACKFILL_REST_FACTOR = 4;
 const BACKFILL_RECHECK_MS = 10 * 60_000;
 /** How long the catch-up waits after it starts, so the session that started it comes up first. */
 const BACKFILL_START_DELAY_MS = 5_000;
-/** How long the catch-up's lease lasts without renewal; it is renewed every third of that while it works. */
+/** How long the catch-up's lease lasts without renewal; it is renewed every quarter of that while it holds it. */
 const BACKFILL_LEASE_MS = 60_000;
 
 export interface HistoryIndexingOptions {
@@ -373,62 +376,74 @@ export class HistoryIndexing {
 		this.wakeBackfill = undefined;
 	}
 
-	/** Waits until this process has not written for {@link BACKFILL_QUIET_MS}. */
-	private async quiet(): Promise<void> {
+	/** Waits until this process has not written for {@link BACKFILL_QUIET_MS}, or rejects when `signal` aborts. */
+	private async quiet(signal: AbortSignal): Promise<void> {
 		for (;;) {
+			signal.throwIfAborted();
 			const since = performance.now() - this.lastWriteAt;
-			if (since >= BACKFILL_QUIET_MS || this.stopped) return;
-			await sleepFor(BACKFILL_QUIET_MS - since, { ref: false, signal: this.controller.signal });
+			if (since >= BACKFILL_QUIET_MS) return;
+			await sleepFor(BACKFILL_QUIET_MS - since, { ref: false, signal });
 		}
 	}
 
 	private async backfill(): Promise<void> {
-		try {
-			await this.rest(BACKFILL_START_DELAY_MS);
-			while (!this.stopped) {
-				if (!(await this.index.claimBackfill?.(this.holder, BACKFILL_LEASE_MS))) {
-					// Another process catches the store up, or none may: look again later.
-					await this.rest(BACKFILL_RECHECK_MS);
-					continue;
-				}
-				try {
-					await this.backfillOnce();
-				} finally {
-					await this.index.releaseBackfill?.(this.holder);
-				}
-				if (this.lagging.size === 0) await this.rest(BACKFILL_RECHECK_MS);
+		await this.rest(BACKFILL_START_DELAY_MS);
+		while (!this.stopped) {
+			if (!(await this.index.claimBackfill?.(this.holder, BACKFILL_LEASE_MS))) {
+				// Another process catches the store up, or none may: look again later.
+				await this.rest(BACKFILL_RECHECK_MS);
+				continue;
 			}
-		} catch (error) {
-			if (!this.stopped) this.fail(error);
+			try {
+				await this.backfillOnce();
+			} catch (error) {
+				if (!this.stopped) this.fail(error);
+			} finally {
+				await this.index.releaseBackfill?.(this.holder);
+			}
+			if (this.lagging.size === 0) await this.rest(BACKFILL_RECHECK_MS);
 		}
 	}
 
 	private async backfillOnce(): Promise<void> {
-		const signal = this.controller.signal;
-		let claimedAt = performance.now();
+		// The pass ends as soon as the lease is lost; every write it makes checks the lease in its own transaction too.
+		const lost = new AbortController();
+		const signal = AbortSignal.any([this.controller.signal, lost.signal]);
+		const renew = async () => {
+			if (signal.aborted) return;
+			if (!(await this.index.claimBackfill?.(this.holder, BACKFILL_LEASE_MS)))
+				lost.abort(new Error("Another process took the history index catch-up lease"));
+		};
+		const renewal = setLongInterval(() => void renew(), BACKFILL_LEASE_MS / 4, { ref: false });
 		const pace = async (_entries: number, elapsedMs: number) => {
 			await sleepFor(elapsedMs * BACKFILL_REST_FACTOR, { ref: false, signal });
-			await this.quiet();
-			if (performance.now() - claimedAt < BACKFILL_LEASE_MS / 3) return;
-			if (!(await this.index.claimBackfill?.(this.holder, BACKFILL_LEASE_MS)))
-				throw new Error("The history index catch-up lease went to another process");
-			claimedAt = performance.now();
+			await this.quiet(signal);
 		};
-		const lagging = [...this.lagging];
-		this.lagging.clear();
-		await this.quiet();
-		const backlog = await historyIndexBacklog(this.index, signal, () => pace(0, 10));
-		const order = [
-			...lagging.map((sessionId) => ({ sessionId, indexedSeq: 0, lastSeq: 0 })),
-			...backlog.filter((item) => !lagging.includes(item.sessionId)),
-		];
-		await indexSessions(this.store, order, {
-			signal,
-			afterWrite: pace,
-			onSession: (ended) => {
-				if (ended.error !== undefined) this.fail(ended.error);
-			},
-		});
+		try {
+			const lagging = [...this.lagging];
+			this.lagging.clear();
+			await this.quiet(signal);
+			const backlog = await historyIndexBacklog(this.index, signal, () => pace(0, 10));
+			const order = [
+				...lagging.map((sessionId) => ({ sessionId, indexedSeq: 0, lastSeq: 0 })),
+				...backlog.filter((item) => !lagging.includes(item.sessionId)),
+			];
+			await indexSessions(this.store, order, {
+				signal,
+				lease: this.holder,
+				afterWrite: pace,
+				onSession: (ended) => {
+					if (ended.error !== undefined) this.fail(ended.error);
+					// Writes refused again and again may mean the lease is gone: find out before the next session.
+					if (ended.outcome === "contended") void renew();
+				},
+			});
+		} catch (error) {
+			// A lost lease ends the pass; the next one starts with a new claim.
+			if (!lost.signal.aborted) throw error;
+		} finally {
+			renewal.clear();
+		}
 	}
 }
 

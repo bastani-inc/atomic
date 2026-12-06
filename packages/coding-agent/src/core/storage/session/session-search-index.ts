@@ -782,6 +782,8 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 	/** The connection the index's queries of a session read on; see `readOn`. */
 	private reads: (sessionId: string) => Promise<SqliteDatabase> | SqliteDatabase = () => this.database;
 	private readonly watchers = new Set<SessionSearchWriteWatcher>();
+	/** Set once the store's close began: no watcher is added after it. */
+	private closing = false;
 
 	private constructor(database: SqliteDatabase, sessionTables: SessionTables, tables: SearchTables) {
 		this.database = database;
@@ -928,6 +930,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 	}
 
 	watchWrites(watcher: SessionSearchWriteWatcher): () => void {
+		if (this.closing) return () => {};
 		this.watchers.add(watcher);
 		return () => {
 			this.watchers.delete(watcher);
@@ -945,11 +948,19 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 		}
 	}
 
-	/** Tells the watchers that the store is closing, and waits until they have finished their own index writes. */
+	/**
+	 * Tells the watchers that the store is closing, and waits until they have finished their own index writes. A
+	 * watcher's failure stops neither the others nor the close, and no watcher is added after the close began.
+	 */
 	async noteClosing(): Promise<void> {
+		this.closing = true;
 		const watchers = [...this.watchers];
 		this.watchers.clear();
-		await Promise.allSettled(watchers.map((watcher) => watcher.closing?.()));
+		await Promise.allSettled(
+			watchers.map(async (watcher) => {
+				await watcher.closing?.();
+			}),
+		);
 	}
 
 	/**
@@ -980,6 +991,23 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 			} catch {
 				return false;
 			}
+		}
+	}
+
+	/**
+	 * Whether `holder` has the backfill lease, read inside the write transaction `tx` and, on PostgreSQL, locked until it
+	 * ends, so a write that holder makes commits only while the lease is still its own. True without a holder.
+	 */
+	private async holdsLease(tx: SqliteExecutor, holder: string | undefined): Promise<boolean> {
+		if (holder === undefined) return true;
+		try {
+			const row = await tx.get(
+				`SELECT holder FROM ${this.tables.lease} WHERE name = 'backfill' AND holder = ? AND expires_at > ${this.dialect.nowMs}${this.dialect.lockClause("update")}`,
+				holder,
+			);
+			return row !== undefined;
+		} catch {
+			return false;
 		}
 	}
 
@@ -1102,6 +1130,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 			let backlog = false;
 			const extended = await this.writeTransaction(sessionId, async (tx) => {
 				options?.signal?.throwIfAborted();
+				if (!(await this.holdsLease(tx, options?.lease))) return false;
 				const row = await tx.get<CoverageRow>(
 					`SELECT s.last_seq, s.revision AS session_revision, st.sid, st.format, st.indexed_seq, st.revision AS generation, st.entry_id AS whole_seqs
 					FROM ${this.sessionTables.sessions} s LEFT JOIN ${this.tables.state} st ON st.session_id = s.id
@@ -1157,6 +1186,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 		}
 		const started = await this.writeTransaction(sessionId, async (tx) => {
 			options?.signal?.throwIfAborted();
+			if (!(await this.holdsLease(tx, options?.lease))) return undefined;
 			const row = await tx.get<CoverageRow>(
 				`SELECT s.last_seq, s.revision AS session_revision, st.sid, st.format, st.indexed_seq, st.revision AS generation, st.entry_id AS whole_seqs
 				FROM ${this.sessionTables.sessions} s LEFT JOIN ${this.tables.state} st ON st.session_id = s.id
@@ -1185,6 +1215,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 		await yieldTurn();
 		const lockAndCheck = async (tx: SqliteExecutor): Promise<boolean> => {
 			options?.signal?.throwIfAborted();
+			if (!(await this.holdsLease(tx, options?.lease))) return false;
 			const locked = await tx.run(
 				`UPDATE ${this.tables.state} SET indexed_seq = indexed_seq WHERE sid = ? AND session_id = ? AND format = ? AND indexed_seq = ? AND revision = ?`,
 				sid,
@@ -1232,6 +1263,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 				sessionId,
 			);
 			if (!session || Number(session.last_seq) < throughSeq) return false;
+			if (!(await this.holdsLease(tx, options?.lease))) return false;
 			const published = await tx.run(
 				`UPDATE ${this.tables.state} SET indexed_seq = ?, entry_id = ? WHERE sid = ? AND session_id = ? AND format = ? AND indexed_seq = ? AND revision = ?`,
 				throughSeq,
