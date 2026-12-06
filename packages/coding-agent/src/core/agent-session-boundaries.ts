@@ -23,7 +23,12 @@ import {
 } from "./compaction/index.ts";
 import { uniquifyToolCallIds } from "./context-tool-pairing.js";
 import type { AgentActivityOutcome, BoundaryContextPreview, SessionBoundaryDraft } from "./extensions/index.js";
-import { convertToLlm, deferMessagesInterleavedWithToolBatch, repairOrphanToolResults } from "./messages.ts";
+import {
+	convertToLlm,
+	deferMessagesInterleavedWithToolBatch,
+	repairOrphanToolResults,
+	type ToolPairing,
+} from "./messages.ts";
 import type { SessionEntry, SessionManager } from "./session-manager.ts";
 
 type BoundaryKind = "turn_end" | "agent_before_settle";
@@ -35,7 +40,12 @@ type BoundaryKind = "turn_end" | "agent_before_settle";
  * transform; the durable transcript is never rewritten.
  */
 export function _projectFinalizedMessages(this: AgentSession): AgentMessage[] {
-	return finalizeProjectedMessages(this, projectSessionMessages(this), this._requestContextProjectionTransform);
+	return finalizeProjectedMessages(
+		this,
+		projectSessionMessages(this),
+		this._requestContextProjectionTransform,
+		this._requestToolPairing,
+	);
 }
 
 function projectSessionMessages(session: AgentSession): AgentMessage[] {
@@ -58,11 +68,15 @@ export function finalizeProjectedMessages(
 	session: AgentSession,
 	messages: AgentMessage[],
 	requestTransform?: (messages: AgentMessage[]) => AgentMessage[],
+	pairing?: ToolPairing,
+	settled?: number,
 ): AgentMessage[] {
 	return finalizeMessages(messages, {
 		repairTrailing: !session.isStreaming,
 		inFlightToolCallIds: session._reissuedToolCallIds,
 		transform: requestTransform ?? sessionProjectionTransform(session),
+		pairing,
+		settled,
 	});
 }
 
@@ -77,15 +91,19 @@ interface FinalizeInputs {
 	readonly repairTrailing: boolean;
 	readonly inFlightToolCallIds: ReadonlySet<string>;
 	readonly transform: ((messages: AgentMessage[]) => AgentMessage[]) | undefined;
+	/** Resumes the previous call's pairing when the messages extend that call's. */
+	readonly pairing?: ToolPairing;
+	/** How many of the messages are saved, so not changed in place any more; the rest are paired again every time. */
+	readonly settled?: number;
 }
 
 function finalizeMessages(messages: AgentMessage[], inputs: FinalizeInputs): AgentMessage[] {
 	// Unique ids first: deferral and repair pair results with calls by id (#5056). While a run is active the loop owns
 	// pairing for the in-flight tool batch.
-	const repaired = repairOrphanToolResults(deferMessagesInterleavedWithToolBatch(uniquifyToolCallIds(messages)), {
-		repairTrailing: inputs.repairTrailing,
-		inFlightToolCallIds: inputs.inFlightToolCallIds,
-	});
+	const options = { repairTrailing: inputs.repairTrailing, inFlightToolCallIds: inputs.inFlightToolCallIds };
+	const repaired = inputs.pairing
+		? inputs.pairing.pair(messages, options, inputs.settled)
+		: repairOrphanToolResults(deferMessagesInterleavedWithToolBatch(uniquifyToolCallIds(messages)), options);
 	return inputs.transform ? inputs.transform(repaired) : repaired;
 }
 
@@ -96,6 +114,9 @@ export function _refreshFinalizedContext(this: AgentSession): void {
 	this.agent.state.messages = finalizeProjectedMessages(
 		this,
 		unpersisted.length === 0 ? projected : [...projected, ...unpersisted],
+		undefined,
+		this._requestToolPairing,
+		projected.length,
 	);
 }
 

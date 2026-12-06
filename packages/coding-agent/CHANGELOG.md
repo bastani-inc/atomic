@@ -28,6 +28,7 @@
 
 ### Fixed
 
+- Each model request builds its context from what the previous request built, instead of from the whole conversation again. A subagent forked from a long conversation used to project, pair and convert all of it on every turn; now a turn costs about what it adds. With 200 subagents streaming, building those contexts took the engine 66 ms of every 2.5 s instead of 300 ms ([#7205](https://github.com/bastani-inc/atomic/pull/7205))
 - The engine checks the subagents its host shows once per change to the task list instead of twice, which halves that work when many background subagents report progress ([#7161](https://github.com/bastani-inc/atomic/pull/7161))
 - An event that no extension listens to, such as each streamed `message_update` of a model reply, no longer goes through the extension dispatch. With 200 subagents streaming, the engine handled about 5% more model output in the same time, and its slowest event-loop delays fell from 45–69 ms to 32–53 ms ([#7184](https://github.com/bastani-inc/atomic/pull/7184))
 - `atomic -p` prints the answer of a run that waits for a subagent, not a reply to that subagent's completion notice. When `subagent wait` had already returned the subagent's result, its notice still started one more turn after the answer ("nothing new to add"), and print mode printed that reply. The notice now joins the chat without starting a turn, and print mode skips notices that arrive after the answer ([#7177](https://github.com/bastani-inc/atomic/issues/7177))

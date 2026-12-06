@@ -126,41 +126,66 @@ function needsToolCallRename(ids: readonly string[], used: ReadonlySet<string>):
  * Messages that need no change are returned as the same objects.
  */
 export function uniquifyToolCallIds<TMessage extends AgentMessage>(messages: TMessage[]): TMessage[] {
-	const used = new Set<string>();
-	let renamedResultIds: Map<string, string[]> | undefined;
-	let changed = false;
-	let turn = 0;
-	const uniquified = messages.map((message): TMessage => {
-		if (message.role === "assistant") {
-			turn++;
-			renamedResultIds = undefined;
-			const ids = rawToolCallIds(message);
-			if (!needsToolCallRename(ids, used)) {
-				for (const id of ids) used.add(id);
-				return message;
-			}
-			const pairing = new Map<string, string[]>();
-			const content = (message as { content: unknown[] }).content.map((block) => {
-				if (!isToolCallWithOptionalId(block)) return block;
-				const original = block.id ?? "";
-				const id = original !== "" && !used.has(original) ? original : uniqueToolCallId(original, turn, used);
-				used.add(id);
-				pairing.set(original, [...(pairing.get(original) ?? []), id]);
-				return id === block.id ? block : { ...block, id };
-			});
-			renamedResultIds = pairing;
-			changed = true;
-			return { ...message, content } as TMessage;
+	const state = newUniquifyState();
+	const uniquified = messages.map((message) => uniquifyNext(state, message));
+	return state.changed ? uniquified : messages;
+}
+
+/** What {@link uniquifyToolCallIds} knows after some messages: the ids taken, the latest turn's renames and its number. */
+export interface UniquifyState {
+	readonly used: Set<string>;
+	/** Each renamed id of the latest assistant message, by original id, in call order; its results take them in turn. */
+	renamed: Map<string, string[]> | undefined;
+	turn: number;
+	/** Whether any message so far came out changed. */
+	changed: boolean;
+}
+
+export function newUniquifyState(): UniquifyState {
+	return { used: new Set(), renamed: undefined, turn: 0, changed: false };
+}
+
+/** A copy of `state` that later messages can advance without changing `state`. */
+export function copyUniquifyState(state: UniquifyState): UniquifyState {
+	return {
+		used: new Set(state.used),
+		renamed: state.renamed && new Map([...state.renamed].map(([original, ids]) => [original, [...ids]])),
+		turn: state.turn,
+		changed: state.changed,
+	};
+}
+
+/** `message` as {@link uniquifyToolCallIds} returns it after the messages `state` has seen; advances `state`. */
+export function uniquifyNext<TMessage extends AgentMessage>(state: UniquifyState, message: TMessage): TMessage {
+	const { used } = state;
+	if (message.role === "assistant") {
+		state.turn++;
+		state.renamed = undefined;
+		const ids = rawToolCallIds(message);
+		if (!needsToolCallRename(ids, used)) {
+			for (const id of ids) used.add(id);
+			return message;
 		}
-		if (message.role !== "toolResult" || !renamedResultIds) return message;
-		const rawToolCallId = (message as { toolCallId?: unknown }).toolCallId;
-		if (rawToolCallId !== undefined && typeof rawToolCallId !== "string") return message;
-		const toolCallId = rawToolCallId ?? "";
-		const id = renamedResultIds.get(toolCallId)?.shift();
-		if (id === undefined || id === toolCallId) return message;
-		return { ...message, toolCallId: id } as TMessage;
-	});
-	return changed ? uniquified : messages;
+		const pairing = new Map<string, string[]>();
+		const content = (message as { content: unknown[] }).content.map((block) => {
+			if (!isToolCallWithOptionalId(block)) return block;
+			const original = block.id ?? "";
+			const id = original !== "" && !used.has(original) ? original : uniqueToolCallId(original, state.turn, used);
+			used.add(id);
+			pairing.set(original, [...(pairing.get(original) ?? []), id]);
+			return id === block.id ? block : { ...block, id };
+		});
+		state.renamed = pairing;
+		state.changed = true;
+		return { ...message, content } as TMessage;
+	}
+	if (message.role !== "toolResult" || !state.renamed) return message;
+	const rawToolCallId = (message as { toolCallId?: unknown }).toolCallId;
+	if (rawToolCallId !== undefined && typeof rawToolCallId !== "string") return message;
+	const toolCallId = rawToolCallId ?? "";
+	const id = state.renamed.get(toolCallId)?.shift();
+	if (id === undefined || id === toolCallId) return message;
+	return { ...message, toolCallId: id } as TMessage;
 }
 
 /**

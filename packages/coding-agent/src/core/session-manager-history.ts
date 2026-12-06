@@ -350,6 +350,57 @@ export function buildSessionProjection(
 	return { entries: projected, messages: projected.flatMap((entry) => entry.messages), thinkingLevel, model };
 }
 
+/** Whether the messages `entry` contributes depend on it alone, never on entries after it or on what it follows. */
+function projectsAlone(entry: SessionEntry): boolean {
+	switch (entry.type) {
+		case "message":
+		case "thinking_level_change":
+		case "model_change":
+		case "usage":
+		case "label":
+		case "session_info":
+		case "branch_summary":
+			return true;
+		// A completion's intent and its legacy notice are read together across the branch.
+		case "custom":
+			return entry.customType !== "task-completion-intent";
+		case "custom_message":
+			return entry.customType !== "task-completion";
+		default:
+			return false;
+	}
+}
+
+/**
+ * The model projection of a branch that continues `projection`'s branch with `appended`, the same as projecting the
+ * longer branch again: each appended entry adds its own messages, and the latest model and thinking level it records.
+ * Undefined when an appended entry can change what earlier entries contribute, such as a compaction, a context edit
+ * or a task completion's record, or when a context edit targets an appended entry (`editedIds`).
+ */
+export function extendModelProjection(
+	projection: SessionProjection,
+	appended: readonly SessionEntry[],
+	editedIds: ReadonlySet<string>,
+): SessionProjection | undefined {
+	if (!appended.every(projectsAlone) || appended.some((entry) => editedIds.has(entry.id))) return undefined;
+	const entries = projection.entries.slice();
+	const messages = projection.messages.slice();
+	let { thinkingLevel, model } = projection;
+	for (const sourceEntry of normalizeDerivedSessionEntries(appended)) {
+		const contributed = projectContextEntry(sourceEntry, undefined, "model");
+		entries.push({ sourceEntry, messages: contributed });
+		messages.push(...contributed);
+		if (sourceEntry.type === "thinking_level_change") {
+			thinkingLevel = sourceEntry.thinkingLevel;
+		} else if (sourceEntry.type === "model_change") {
+			model = { provider: sourceEntry.provider, modelId: sourceEntry.modelId };
+		} else if (sourceEntry.type === "message" && sourceEntry.message.role === "assistant") {
+			model = { provider: sourceEntry.message.provider, modelId: sourceEntry.message.model };
+		}
+	}
+	return { entries, messages, thinkingLevel, model };
+}
+
 /**
  * Build the session context from entries using tree traversal.
  * If leafId is provided, walks from that entry to root.
