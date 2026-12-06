@@ -15,7 +15,8 @@ describe("the commands snapshot messages print", () => {
 		assert.equal(quoteShellWord("D:\\work\\repo", "win32"), "D:\\work\\repo");
 		assert.equal(quoteShellWord("D:\\work\\my repo", "win32"), "'D:\\work\\my repo'");
 		assert.equal(quoteShellWord("D:\\$env:x\\it's", "win32"), "'D:\\$env:x\\it''s'");
-		assert.equal(quoteShellWord("-x", "win32"), "'-x'");
+		assert.equal(quoteShellWord("--grace", "win32"), "--grace");
+		assert.equal(quoteShellWord("--%", "win32"), "'--%'");
 		// PowerShell reads the typographic single quotes as quote marks too.
 		assert.equal(
 			quoteShellWord("D:\\it\u2019s \u2018x\u2019", "win32"),

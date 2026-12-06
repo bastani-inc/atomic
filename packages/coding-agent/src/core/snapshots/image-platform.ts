@@ -787,7 +787,10 @@ function linuxCommandFailure(action: string, detail: string, cause?: unknown): S
 export function quoteShellWord(value: string, platform: NodeJS.Platform = process.platform): string {
 	if (platform === "win32") {
 		// PowerShell also reads the typographic single quotes U+2018 to U+201B as quote marks; each is doubled the same way.
-		return /^[\w.\\/:][\w.\\/:-]*$/u.test(value) ? value : `'${value.replace(/['\u2018-\u201b]/gu, "$&$&")}'`;
+		// A flag stays bare: PowerShell passes `--grace` to a program as it is. `--%` alone would stop its parsing.
+		return /^[\w.\\/:-]+$/u.test(value) && value !== "--%"
+			? value
+			: `'${value.replace(/['\u2018-\u201b]/gu, "$&$&")}'`;
 	}
 	return /^[\w./:@=+-]+$/u.test(value) ? value : `"${value.replace(/(["\\$`])/gu, "\\$1")}"`;
 }
@@ -2145,8 +2148,7 @@ export async function attachImageReadOnly(
 				{ signal: abort },
 			);
 		// As on macOS, a failed or stopped attach is undone before the failure is reported.
-		const undoPartialAttach = () =>
-			powershell(windowsDetachReadOnlyScript(imagePath, folder)).catch(() => undefined);
+		const undoPartialAttach = () => powershell(windowsDetachReadOnlyScript(imagePath, folder)).catch(() => undefined);
 		let res: CommandResult;
 		try {
 			res = await powershell(windowsAttachReadOnlyScript(imagePath, folder), signal);

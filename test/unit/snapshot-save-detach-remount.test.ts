@@ -13,7 +13,7 @@ import {
 	saveSnapshot,
 } from "@bastani/atomic";
 import { afterEach, describe, test, vi } from "vitest";
-import { probeQuickImageCopy } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
+import { probeQuickImageCopy, quoteShellWord } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
 
 /** While set, the file system under this folder reports 5 MiB free, as a full disk does. */
 const imageDisk = vi.hoisted(() => ({ fullUnder: undefined as string | undefined }));
@@ -151,7 +151,7 @@ async function worktree(controller: SnapshotMountController, folder = "work") {
 	return { cwd, edit, save, saveAt, generations, quickCopy, root };
 }
 
-const restoreCommand = (cwd: string) => `\`atomic snapshots restore --chain doc --into ${cwd}\``;
+const restoreCommand = (cwd: string) => `\`atomic snapshots restore --chain doc --into ${quoteShellWord(cwd)}\``;
 
 describe("a save that detaches a worktree it keeps mounted", () => {
 	test("mounts the worktree again after saving, as a save run from outside the worktree does", async (context) => {
@@ -236,7 +236,7 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 		);
 		assert.ok(
 			report.error.message.includes(
-				`then mount the worktree again from outside it with \`atomic snapshots restore --chain doc --into "${cwd}"\`.`,
+				`then mount the worktree again from outside it with \`atomic snapshots restore --chain doc --into ${quoteShellWord(cwd)}\`.`,
 			),
 			report.error.message,
 		);
@@ -255,7 +255,7 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 			assert.match(report.error.message, /^The worktree at ".*my work" isn't mounted: a save that released it/u);
 			assert.ok(
 				report.error.message.endsWith(
-					`mount the worktree again with \`atomic snapshots restore --chain doc --into "${cwd}"\`.`,
+					`mount the worktree again with \`atomic snapshots restore --chain doc --into ${quoteShellWord(cwd)}\`.`,
 				),
 				report.error.message,
 			);
