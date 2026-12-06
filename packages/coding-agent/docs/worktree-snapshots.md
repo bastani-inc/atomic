@@ -259,7 +259,7 @@ Atomic verifies the cached base's size and SHA-256 and checks every downloaded c
 - If your local image already has unsaved edits (or belongs to an unowned target), automatic session open keeps your local files untouched (`kept`), and explicit `atomic snapshots restore` refuses and suggests `atomic snapshots fork --new-chain` or `--force`.
 - To discard unsaved local edits intentionally, pass `--force`: `atomic snapshots restore --force --into "$HOME/work/REPO_NAME"`, or `atomic snapshots rollback --generation N --force --worktree "$HOME/work/REPO_NAME"`.
 
-Restoring over a worktree or rolling it back replaces its mounted image, so run these commands from outside the worktree. If your shell is inside it, Atomic refuses with `busy` before changing anything and prints the exact command to run from the parent folder (`cd PARENT_DIR && atomic snapshots ...` on Linux and macOS, or the PowerShell command `Set-Location -LiteralPath 'PARENT_DIR'; atomic snapshots ...` on Windows).
+Restoring over a worktree or rolling it back replaces its mounted image, so run these commands from outside the worktree. If your shell is inside it, Atomic refuses with `busy` before changing anything and prints the exact command to run from the parent folder (`cd PARENT_DIR && atomic snapshots ...` on Linux and macOS, or the PowerShell command `Set-Location -LiteralPath 'PARENT_DIR' -ErrorAction Stop; atomic snapshots ...` on Windows).
 
 To list all retained generations and roll a worktree back to an earlier generation, run the following commands from outside the worktree:
 
