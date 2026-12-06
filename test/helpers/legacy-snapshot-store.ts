@@ -1,4 +1,4 @@
-import type { SqliteDatabase } from "../../packages/coding-agent/src/core/storage/database.js";
+import type { SqliteDatabase, SqliteExecutor } from "../../packages/coding-agent/src/core/storage/database.js";
 
 /** The session tables of a 0.11 SQLite store and the snapshot tables a 0.10.31 build left beside them. */
 export const LEGACY_SNAPSHOT_SQLITE_SCHEMA = `
@@ -75,7 +75,7 @@ export function blobHash(n: number): string {
 }
 
 export async function insertLegacySession(
-	db: SqliteDatabase,
+	db: SqliteExecutor,
 	id: string,
 	modifiedAt: string,
 	options: { readonly lastSeq?: number } = {},
@@ -95,7 +95,7 @@ export async function insertLegacySession(
 	);
 }
 
-export async function insertMessageEntry(db: SqliteDatabase, sessionId: string, seq: number): Promise<void> {
+export async function insertMessageEntry(db: SqliteExecutor, sessionId: string, seq: number): Promise<void> {
 	const id = `${sessionId}-e${seq}`;
 	await db.run(
 		"INSERT INTO session_entries VALUES (?, ?, ?, ?, 0)",
@@ -114,7 +114,7 @@ export async function insertMessageEntry(db: SqliteDatabase, sessionId: string, 
 
 /** A 0.10.31 git-format snapshot entry naming `hashes`, indexed in the records table as 0.10.31's trigger does. */
 export async function insertLegacySnapshotEntry(
-	db: SqliteDatabase,
+	db: SqliteExecutor,
 	sessionId: string,
 	seq: number,
 	hashes: readonly string[],

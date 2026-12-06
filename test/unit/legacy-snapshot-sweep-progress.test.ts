@@ -680,14 +680,17 @@ describe("removing a session's snapshot data from older versions when it is used
 	test("every old entry of a session longer than many pages is removed in one sweep", async () => {
 		const db = await openLegacyStore();
 		try {
-			await insertLegacySession(db, "long", new Date().toISOString(), { lastSeq: 300 });
-			for (let seq = 1; seq <= 300; seq += 1) {
-				if (seq % 3 === 0) await insertLegacySnapshotEntry(db, "long", seq, [blobHash(seq)]);
-				else await insertMessageEntry(db, "long", seq);
-			}
-			// Two rows a page: far more pages than any fixed cap on one sweep would allow.
-			const result = await sweepLegacySessionInSql(createLegacySqlSweepAdapter(db), "long", { scanLimit: 2 });
-			assert.equal(result.tombstonedEntries, 100);
+			// One transaction for the whole session, as a store writes it: one commit to wait for, not one per entry.
+			await db.transaction(async (tx) => {
+				await insertLegacySession(tx, "long", new Date().toISOString(), { lastSeq: 96 });
+				for (let seq = 1; seq <= 96; seq += 1) {
+					if (seq % 3 === 0) await insertLegacySnapshotEntry(tx, "long", seq, [blobHash(seq)]);
+					else await insertMessageEntry(tx, "long", seq);
+				}
+			});
+			// A row a page: 96 pages, half again as many as the 64 an earlier sweep stopped at.
+			const result = await sweepLegacySessionInSql(createLegacySqlSweepAdapter(db), "long", { scanLimit: 1 });
+			assert.equal(result.tombstonedEntries, 32);
 			assert.equal(await countLegacyEntries(db), 0);
 			assert.equal(await countRows(db, "snapshot_session_records"), 0);
 			assert.equal(await countRows(db, "snapshot_session_refs"), 0);
@@ -695,7 +698,7 @@ describe("removing a session's snapshot data from older versions when it is used
 			const kept = await db.all<{ seq: number; entry_json: string }>(
 				"SELECT seq, entry_json FROM session_entries WHERE session_id = 'long' AND seq % 3 <> 0 ORDER BY seq",
 			);
-			assert.equal(kept.length, 200);
+			assert.equal(kept.length, 64);
 			assert.ok(kept.every((row) => JSON.parse(row.entry_json).type === "message"));
 		} finally {
 			await db.close();
