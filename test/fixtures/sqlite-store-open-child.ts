@@ -10,8 +10,8 @@
 //     lock, and starts opening the store meanwhile; prints "opening" once the open has found its file, waits for a
 //     line, commits, waits for the open, and prints how many rows `items` has. hold <path> read opens the store
 //     read-only instead, prints "opening" once that open has finished, waits for a line, commits and closes.
-//   refused-read <path>: opens the store read-only with its first read refused with SQLITE_CANTOPEN, as Apple's SQLite
-//     refuses a WAL-mode file without its `-wal`, and prints "opened <rows>" or "failed <SQLite code>".
+//   read-only <path>: opens the store read-only and prints "opened <rows of items>", "failed <SQLite code>" when the
+//     open fails, or "opened, then failed <SQLite code>" when its first read does.
 //   resolve <path>...: prints, as one JSON array, each path's real path as `databaseRealPath` and
 //     `databaseRealPathSync` find it under Bun (or the error code), one `[async, sync]` pair per path.
 import { existsSync } from "node:fs";
@@ -27,10 +27,9 @@ import {
 	openNodeSqliteDatabase,
 	wrapNodeSqliteDatabase,
 } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
-import { interceptConnectionRequests } from "../helpers/sqlite-connection-requests.js";
 
 const [mode, path, how] = process.argv.slice(2);
-if (path === undefined) throw new Error("usage: sqlite-store-open-child.ts create|reopen|hold|resolve <path> [option]");
+if (path === undefined) throw new Error("usage: sqlite-store-open-child.ts create|reopen|hold|read-only|resolve <path> [option]");
 const binaryDir = process.env.ATOMIC_TEST_SQLITE_BINARY_DIR;
 if (binaryDir)
 	useBundledSqlite(binaryDir, (message) => {
@@ -121,25 +120,20 @@ if (mode === "create") {
 			await database.close();
 		}
 	}
-} else if (mode === "refused-read") {
-	let refused = false;
-	interceptConnectionRequests((request, send) => {
-		if (refused || request.kind !== "exec" || !request.sql.includes("FROM sqlite_master")) return send(request);
-		refused = true;
-		return Promise.reject(
-			Object.assign(new Error("unable to open database file"), {
-				code: "ERR_SQLITE_ERROR",
-				errcode: 14,
-				errstr: "unable to open database file",
-			}),
-		);
-	});
+} else if (mode === "read-only") {
+	let reader: SqliteDatabase;
 	try {
-		const reader = await openNodeSqliteDatabase(path, { readOnly: true });
-		say(`opened ${await countItems(reader)}`);
-		await reader.close();
+		reader = await openNodeSqliteDatabase(path, { readOnly: true });
 	} catch (error) {
 		say(`failed ${String(((error as { cause?: { errcode?: unknown } }).cause ?? {}).errcode)}`);
+		process.exit(0);
+	}
+	try {
+		say(`opened ${await countItems(reader)}`);
+	} catch (error) {
+		say(`opened, then failed ${String(((error as { cause?: { errcode?: unknown } }).cause ?? {}).errcode)}`);
+	} finally {
+		await reader.close();
 	}
 } else if (mode === "resolve") {
 	const outcome = async (resolve: () => string | Promise<string>) => {

@@ -2,7 +2,6 @@ import { close, existsSync, type FSWatcher, open, readdirSync, statSync, unlinkS
 import {
 	lstat,
 	mkdir,
-	open as openFileHandle,
 	readdir,
 	readFile,
 	realpath,
@@ -822,76 +821,6 @@ function pathExists(path: string): Promise<boolean> {
 		() => true,
 		() => false,
 	);
-}
-
-/** What a read-only connection reads once it is open: the schema, which a WAL-mode file reads through its WAL. */
-const READ_ONLY_PROBE = "SELECT 1 FROM sqlite_master LIMIT 1";
-
-/** SQLITE_CANTOPEN, the plain code, with which Apple's SQLite refuses a WAL-mode file without its `-wal`. */
-const SQLITE_CANTOPEN = 14;
-
-/**
- * Sets a read-only connection's busy timeout and reads the file once. The last connection to close a WAL-mode file
- * cleanly removes its `-wal` and `-shm`. Stock SQLite, which Node bundles and the macOS binary ships, creates both again
- * for the next read-only connection; Apple's, which Bun uses on macOS otherwise, does not create the `-wal` and fails
- * that first read with SQLITE_CANTOPEN (code 14), so `atomic storage status` reported a store that
- * `atomic storage import` had just written as unavailable. Only after that refusal is the `-wal` created
- * (`prepareReadOnlyWal`); the connection's next read, the caller's own, then reads through it, with no extra request to
- * the connection's thread. Any other failure is the open's.
- */
-async function configureReadOnly(
-	exec: (sql: string) => unknown,
-	busyTimeoutMs: number,
-	filePath: string | undefined,
-): Promise<void> {
-	try {
-		await exec(`PRAGMA busy_timeout=${busyTimeoutMs}; ${READ_ONLY_PROBE}`);
-	} catch (error) {
-		if (filePath === undefined || sqliteCode(error) !== SQLITE_CANTOPEN || !(await prepareReadOnlyWal(filePath)))
-			throw error;
-	}
-}
-
-/** The SQLite result code on the error or on a cause it wraps, as node:sqlite gives it. */
-function sqliteCode(error: unknown): number | undefined {
-	const seen = new Set<object>();
-	for (let cause = error; typeof cause === "object" && cause !== null && !seen.has(cause); ) {
-		seen.add(cause);
-		const code = (cause as { errcode?: unknown }).errcode;
-		if (typeof code === "number") return code;
-		cause = (cause as { cause?: unknown }).cause;
-	}
-	return undefined;
-}
-
-/**
- * Creates the missing `-wal` of a WAL-mode database file for a read-only connection that SQLite refused for the lack
- * of it (see `configureReadOnly`), as SQLite creates it for a writer; whether the connection can read on. Only Apple's SQLite refuses
- * such a read, so this runs only under Bun on macOS, the one runtime that loads it, and only for a refusal with the
- * plain SQLITE_CANTOPEN code at the first read: a file in another journal mode needs no `-wal` and isn't refused for
- * one. The database file itself is never opened, since closing that descriptor would end every SQLite lock this
- * process holds on it. The `-wal` is created exclusively, so whatever is at its path already, a link included, is
- * neither opened nor changed here but left for SQLite to read; only the file this call created takes the database
- * file's permissions, as SQLite gives them. An empty `-wal` is a WAL without frames. Anywhere else, and when a file
- * cannot be read or created, the open fails as SQLite failed it.
- */
-async function prepareReadOnlyWal(filePath: string): Promise<boolean> {
-	if (process.platform !== "darwin" || process.versions.bun === undefined) return false;
-	try {
-		// SQLite keeps the WAL beside the file a symbolic link names.
-		const target = await databaseRealPath(filePath);
-		const mode = (await stat(target)).mode & 0o777;
-		const created = await openFileHandle(`${target}-wal`, "wx", mode);
-		try {
-			if (((await created.stat()).mode & 0o777) !== mode) await created.chmod(mode);
-		} finally {
-			await created.close();
-		}
-		return true;
-	} catch (error) {
-		// Something is at the `-wal`'s path already: SQLite reads it on the next attempt.
-		return (error as NodeJS.ErrnoException).code === "EEXIST";
-	}
 }
 
 async function resolveOpenLockTarget(filePath: string, readOnly: boolean): Promise<string | undefined> {
@@ -3064,7 +2993,7 @@ export async function openNodeSqliteDatabase(
 		// open waits for the file system's threads: they need nothing of each other.
 		const settings = Promise.resolve(
 			readOnly
-				? configureReadOnly(exec, busyTimeoutMs, isInMemoryDatabase(path) ? undefined : targetFile)
+				? exec(`PRAGMA busy_timeout=${busyTimeoutMs}`)
 				: configureConnection(exec, busyTimeoutMs, "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON"),
 		);
 		settings.catch(() => {});

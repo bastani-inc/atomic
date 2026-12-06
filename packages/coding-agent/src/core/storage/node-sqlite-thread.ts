@@ -128,10 +128,43 @@ function table(rows) {
 	return { columns, values: rows.map((row) => columns.map((column) => value(row[column]))) };
 }
 
+// Apple's SQLite, which Bun loads on macOS unless Atomic ships its own, refuses the first read of a WAL-mode file whose
+// -wal the last connection to close removed, with SQLITE_CANTOPEN (code 14), where stock SQLite creates the -wal. So
+// there a read-only open reads once, and on that refusal creates the empty -wal, as SQLite creates a writer's:
+// exclusively, so whatever is at its path already, a link included, is neither opened nor changed but left to SQLite,
+// and with the database file's permissions on the file it created. Then it reads again, and a second refusal is the
+// open's. The database file itself is never opened outside SQLite: closing that descriptor would end every SQLite lock
+// this process holds on it. Any other failure of the first read is left to the reads that follow, as without it.
+const REFUSES_MISSING_WAL = process.platform === "darwin" && process.versions.bun !== undefined;
+const FIRST_READ = "SELECT 1 FROM sqlite_master LIMIT 1";
+
+function readFirst(location) {
+	try {
+		database.exec(FIRST_READ);
+		return;
+	} catch (error) {
+		if (error?.errcode !== 14) return;
+		try {
+			const mode = statSync(location).mode & 0o777;
+			const created = fs.openSync(location + "-wal", "wx", mode);
+			try {
+				if ((fs.fstatSync(created).mode & 0o777) !== mode) fs.fchmodSync(created, mode);
+			} finally {
+				fs.closeSync(created);
+			}
+		} catch (creating) {
+			if (creating?.code !== "EEXIST") throw error;
+		}
+	}
+	database.exec(FIRST_READ);
+}
+
 const handlers = {
 	open: (request) => {
 		database = new DatabaseSync(request.path, { readOnly: request.readOnly });
 		const location = database.location();
+		if (request.readOnly && REFUSES_MISSING_WAL && typeof location === "string" && location.length > 0)
+			readFirst(location);
 		if (!request.readOnly && typeof location === "string" && location.length > 0) {
 			walPath = location + "-wal";
 			lastWalSize = -1n;

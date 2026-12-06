@@ -16,8 +16,6 @@ import {
 	databaseRealPath,
 	databaseRealPathSync,
 } from "../../packages/coding-agent/src/core/storage/database-real-path.js";
-import { StorageUnavailableError } from "../../packages/coding-agent/src/core/storage/errors.js";
-import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
 import {
 	bunExecutable,
 	decodeStream,
@@ -29,13 +27,11 @@ import {
 	spawnProcess,
 	spawnSyncCollect,
 } from "../helpers/runtime.js";
-import { interceptConnectionRequests, type RequestInterception } from "../helpers/sqlite-connection-requests.js";
 
 const fixture = join(moduleDir(import.meta.url), "../fixtures/sqlite-store-open-child.ts");
 const repoRoot = resolve(import.meta.dirname, "../..");
 const directories: string[] = [];
 const running: SpawnedProcess[] = [];
-const interceptions: RequestInterception[] = [];
 
 /** Downloading SQLite on a cold cache and compiling it, under CI load. */
 const LIBRARY_BUILD_TIMEOUT_MS = 300_000;
@@ -66,7 +62,6 @@ afterAll(() => {
 });
 
 afterEach(async () => {
-	for (const interception of interceptions.splice(0)) interception.restore();
 	for (const child of running.splice(0)) {
 		child.kill();
 		await child.exited.catch(() => {});
@@ -82,10 +77,13 @@ interface Child {
 	finish(): Promise<{ readonly code: number; readonly output: string }>;
 }
 
-/** Starts one process of `sqlite-store-open-child.ts` under Bun, the runtime Atomic ships on, with its SQLite. */
-function startChild(args: readonly string[]): Child {
+/**
+ * Starts one process of `sqlite-store-open-child.ts` under Bun, the runtime Atomic ships on, with the SQLite the binary
+ * ships, or with the one Bun loads on its own (the system's, on macOS) when `systemSqlite` says so.
+ */
+function startChild(args: readonly string[], { systemSqlite = false } = {}): Child {
 	const child = spawnProcess([bunExecutable(), fixture, ...args], {
-		env: { ...process.env, ATOMIC_TEST_SQLITE_BINARY_DIR: binaryDir },
+		env: { ...process.env, ATOMIC_TEST_SQLITE_BINARY_DIR: systemSqlite ? undefined : binaryDir },
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "pipe",
@@ -240,70 +238,14 @@ for (const how of ["open", "wrap"] as const) {
 	});
 }
 
-/**
- * Makes the first read of every read-only open fail with SQLITE_CANTOPEN (code 14), as Apple's SQLite fails it for a
- * WAL-mode file without its `-wal` (#6622). Later reads run as usual.
- */
-function refuseFirstReadOnlyRead(): void {
-	let refused = false;
-	interceptions.push(
-		interceptConnectionRequests((request, send) => {
-			if (refused || request.kind !== "exec" || !request.sql.includes("FROM sqlite_master")) return send(request);
-			refused = true;
-			return Promise.reject(
-				Object.assign(new Error("unable to open database file"), {
-					code: "ERR_SQLITE_ERROR",
-					errcode: 14,
-					errstr: "unable to open database file",
-				}),
-			);
-		}),
-	);
-}
-
-/** Whether another process gets the write lock of the file at `path` at once. */
-function writeLockFreeElsewhere(path: string): boolean {
-	const script = `const { DatabaseSync } = require("node:sqlite");
-const database = new DatabaseSync(process.argv[1]);
-database.exec("PRAGMA busy_timeout = 0");
-try { database.exec("BEGIN IMMEDIATE"); database.exec("ROLLBACK"); process.stdout.write("free"); }
-catch (error) { process.stdout.write(error.errcode === 5 ? "busy" : String(error)); }
-database.close();`;
-	const result = spawnSyncCollect([process.execPath, "-e", script, path]);
-	const answer = result.stdout.toString();
-	assert.ok(answer === "free" || answer === "busy", answer + result.stderr.toString());
-	return answer === "free";
-}
-
-// Under Bun on macOS a refused read creates the missing -wal: storage-status-closed-wal.test.ts and
-// macos-bundled-sqlite.test.ts cover that with Apple's SQLite. This process runs under Node, where nothing is created.
-test("a read-only open SQLite refuses fails as SQLite failed it, creating nothing and leaving this process's locks in place", async () => {
-	const path = join(tempDirectory(), "store.sqlite");
-	// A connection of this process in the middle of a write, in the rollback journal: no -wal, no -shm.
-	const writer = new DatabaseSync(path);
-	try {
-		writer.exec("CREATE TABLE items (pid INTEGER NOT NULL); BEGIN IMMEDIATE; INSERT INTO items VALUES (1)");
-		refuseFirstReadOnlyRead();
-		await assert.rejects(openNodeSqliteDatabase(path, { readOnly: true }), (error: unknown) => {
-			assert.ok(error instanceof StorageUnavailableError);
-			assert.equal((error.cause as { errcode?: unknown }).errcode, 14);
-			return true;
-		});
-		assert.equal(existsSync(`${path}-wal`), false, "no -wal was created");
-		assert.equal(writeLockFreeElsewhere(path), false, "another process took the write lock this process holds");
-	} finally {
-		writer.exec("ROLLBACK");
-		writer.close();
-	}
-});
-
-// Only under Bun on macOS, where Bun loads Apple's SQLite unless Atomic ships its own, does a refused read create the -wal.
+// Apple's SQLite, which Bun loads on macOS unless Atomic ships its own, refuses to read a WAL-mode store whose last
+// connection removed its -wal on closing; stock SQLite creates the -wal itself.
 test.skipIf(process.platform !== "darwin")(
-	"under Bun on macOS, a read-only open refused for a WAL-mode store's missing -wal creates it and reads the store",
+	"with Apple's SQLite, a read-only open of a cleanly closed WAL-mode store creates its -wal and reads the store",
 	async () => {
 		const path = storeWithOneRow();
 		chmodSync(path, 0o640);
-		const { code, output } = await startChild(["refused-read", path]).finish();
+		const { code, output } = await startChild(["read-only", path], { systemSqlite: true }).finish();
 		assert.equal(code, 0, output);
 		assert.equal(output, "opened 1\n");
 		const wal = lstatSync(`${path}-wal`);
@@ -313,13 +255,14 @@ test.skipIf(process.platform !== "darwin")(
 );
 
 test.skipIf(process.platform !== "darwin")(
-	"under Bun on macOS, a refused read-only open leaves whatever is at the -wal's path to SQLite, never following a link there",
+	"with Apple's SQLite, a read-only open refused with something already at the -wal's path fails, leaving it as it was",
 	async () => {
 		const path = storeWithOneRow();
 		const elsewhere = join(dirname(path), "elsewhere");
 		symlinkSync(elsewhere, `${path}-wal`);
-		const { code, output } = await startChild(["refused-read", path]).finish();
+		const { code, output } = await startChild(["read-only", path], { systemSqlite: true }).finish();
 		assert.equal(code, 0, output);
+		assert.match(output, /^failed \d+\n$/, "the open reports SQLite's refusal");
 		assert.equal(existsSync(elsewhere), false, "nothing was created where the link points");
 		assert.equal(lstatSync(`${path}-wal`).isSymbolicLink(), true, "the link is still there");
 	},
