@@ -155,9 +155,9 @@ describe("environmentPolicy in mcp.json", () => {
 		const loaded = loadMcpConfig({ agentDir, cwd: project, projectTrusted: true });
 
 		assert.equal(loaded.errors.length, 1);
-		assert.match(
-			loaded.errors[0] ?? "",
-			/\.atomic\/mcp\.json: environmentPolicy\.inherit must be "all", "core" or "none"/,
+		assert.equal(
+			loaded.errors[0],
+			`${join(project, ".atomic", "mcp.json")}: environmentPolicy.inherit must be "all", "core" or "none"; local servers don't start until it is fixed`,
 		);
 		await assert.rejects(
 			serverSees(undefined, NAMES, loaded.environment),
