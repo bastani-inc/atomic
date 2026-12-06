@@ -9,7 +9,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, open, readdir, readFile, readlink, realpath, rename, rm, unlink } from "node:fs/promises";
+import { lstat, open, readdir, readFile, readlink, realpath, rename, rm, rmdir, unlink } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { BackingFileStatStamp } from "./image-platform.js";
@@ -400,6 +400,7 @@ export async function sweepStalePidTempEntries(
 		return;
 	}
 	const tag = await tempOwnerTag();
+	const realDir = await realpath(dir).catch(() => resolve(dir));
 	for (const name of names) {
 		const matched = prefixes.find((candidate) => name.startsWith(candidate));
 		if (matched === undefined) continue;
@@ -408,8 +409,40 @@ export async function sweepStalePidTempEntries(
 		const pid = Number(match[1]);
 		if (isProcessAlive(pid)) continue;
 		if (options.keep !== undefined && (await options.keep(join(dir, name)))) continue;
+		if (matched === MOUNT_STAGING_PREFIX) {
+			// A folder a copy was mounted in is only ever removed folder by folder: removing one that still holds a
+			// mount fails instead of reaching into the copy.
+			await rmdir(join(dir, name, "mnt")).catch(() => {});
+			await rmdir(join(dir, name)).catch(() => {});
+			continue;
+		}
+		// Read right before removing: without the list of mounts nothing shows that the entry holds no mounted copy.
+		const mountPoints = process.platform === "linux" ? await readLinuxMountPoints().catch(() => undefined) : [];
+		if (mountPoints === undefined) continue;
+		const entry = join(realDir, name);
+		if (mountPoints.some((mountPoint) => mountPoint === entry || mountPoint.startsWith(`${entry}${sep}`))) continue;
 		await rm(join(dir, name), { recursive: true, force: true }).catch(() => {});
 	}
+}
+
+/** The prefix of the private folders a save mounts a copy of a worktree image in to replay its log. */
+const MOUNT_STAGING_PREFIX = ".atomic-logclean-";
+
+/**
+ * The mount points `/proc/self/mountinfo` lists. Throws when it can't be read or lists none (every Linux system has a
+ * root mount), so a caller never mistakes a missing list for "nothing is mounted".
+ */
+export async function readLinuxMountPoints(): Promise<string[]> {
+	const mountInfo = await readFile("/proc/self/mountinfo", "utf8");
+	const mountPoints = mountInfo
+		.split("\n")
+		.map((line) => line.split(" ")[4])
+		.filter((field): field is string => field !== undefined && field !== "")
+		.map((field) =>
+			field.replace(/\\([0-7]{3})/gu, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8))),
+		);
+	if (mountPoints.length === 0) throw new Error("/proc/self/mountinfo lists no mounts");
+	return mountPoints;
 }
 
 const IMAGE_TEMP_PREFIXES = [
@@ -418,7 +451,7 @@ const IMAGE_TEMP_PREFIXES = [
 	".atomic-mkfs-",
 	".atomic-clean-",
 	".atomic-copy-probe-",
-	".atomic-logclean-",
+	MOUNT_STAGING_PREFIX,
 	".atomic-marker-",
 	".atomic-fscheck-",
 ] as const;

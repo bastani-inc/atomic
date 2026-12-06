@@ -13,6 +13,7 @@ import {
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
@@ -21,6 +22,7 @@ import {
 	readClock,
 	readListingToRecord,
 	readWorktreeListing,
+	readWorktreeListingInProcess,
 	waitOutChangeTimeMargin,
 	worktreeMatchesRecordedListing,
 } from "../../packages/coding-agent/src/core/snapshots/worktree-changes.js";
@@ -164,4 +166,132 @@ describe("what counts as a change to a mounted worktree", () => {
 		assert.equal(await readListingToRecord(root, readBeforeAStepBack), undefined);
 		assert.ok(CHANGE_TIME_MARGIN_MS < 30_000);
 	});
+});
+
+const hasNativeWalk = process.platform === "linux" || process.platform === "darwin";
+
+/** Names whose JavaScript (UTF-16) order differs from their UTF-8 byte order, and other names a walk must keep exact. */
+const awkwardNames = [
+	"x\u{E000}",
+	"x\u{1F600}",
+	"x\u{FFFD}",
+	"x\u{10000}",
+	"café",
+	"name with spaces",
+	"tab\tname",
+	"back\\slash",
+	"Z",
+	"a",
+	"\u{FEFF}starts-with-a-byte-order-mark",
+];
+
+/** A worktree with many folders and files, hard links, links with odd targets, several modes and awkward names. */
+function makeWideWorktree(): string {
+	const root = mkdtempSync(join(tmpdir(), "atomic-worktree-wide-"));
+	tempDirs.push(root);
+	for (let folder = 0; folder < 40; folder += 1) {
+		const dir = join(root, `pkg-${folder}`, "lib", folder % 3 === 0 ? "deep/er" : "");
+		mkdirSync(dir, { recursive: true });
+		for (let file = 0; file < 50; file += 1) writeFileSync(join(dir, `f${file}.js`), "x".repeat(file * 7));
+	}
+	mkdirSync(join(root, "awkward"));
+	for (const name of awkwardNames) writeFileSync(join(root, "awkward", name), name);
+	mkdirSync(join(root, "empty"));
+	linkSync(join(root, "pkg-1", "lib", "f3.js"), join(root, "hard-link.js"));
+	symlinkSync("pkg-2/lib/f4.js", join(root, "relative-link"));
+	symlinkSync("/nowhere/at/all", join(root, "dangling-link"));
+	symlinkSync("caf\u00e9/\u{1F600}", join(root, "unicode-link"));
+	symlinkSync("pkg-3", join(root, "folder-link"));
+	chmodSync(join(root, "pkg-4", "lib", "f1.js"), 0o755);
+	chmodSync(join(root, "pkg-5"), 0o700);
+	mkdirSync(join(root, "pkg-6", ".fseventsd"), { recursive: true });
+	writeFileSync(join(root, "pkg-6", ".fseventsd", "kept"), "a skipped name below the top is listed");
+	mkdirSync(join(root, ".fseventsd"));
+	writeFileSync(join(root, ".fseventsd", "log"), "0");
+	mkdirSync(join(root, "lost+found"));
+	return root;
+}
+
+describe.runIf(hasNativeWalk)("the native listing walk", () => {
+	test("is built into this Atomic", () => {
+		const binding = createRequire(import.meta.url)("@bastani/atomic-natives") as { worktreeListing?: unknown };
+		assert.equal(
+			typeof binding.worktreeListing,
+			"function",
+			"the native module has no worktreeListing: rebuild it with `npm run build --workspace packages/natives`",
+		);
+	});
+
+	test("lists exactly what the in-process walk lists, for each platform's volume folders", async () => {
+		const root = makeWideWorktree();
+		for (const os of ["linux", "darwin", "win32"] as const) {
+			const native = await readWorktreeListing(root, { os });
+			const inProcess = await readWorktreeListingInProcess(root, { os });
+			assert.equal(native.digest, inProcess.digest, os);
+			assert.equal(native.newestCtimeNs, inProcess.newestCtimeNs, os);
+		}
+		assert.notEqual(
+			(await readWorktreeListing(root, { os: "linux" })).digest,
+			(await readWorktreeListing(root, { os: "darwin" })).digest,
+		);
+	});
+
+	test("sees every change the in-process walk sees", async () => {
+		const root = makeWideWorktree();
+		const before = await readWorktreeListing(root);
+		writeFileSync(join(root, "pkg-7", "lib", "f9.js"), "y".repeat(9 * 7));
+		const after = await readWorktreeListing(root);
+		assert.notEqual(after.digest, before.digest);
+		assert.equal(after.digest, (await readWorktreeListingInProcess(root)).digest);
+		assert.ok(after.newestCtimeNs >= before.newestCtimeNs);
+	});
+
+	test("orders any mix of names the way the in-process walk does", async () => {
+		const root = mkdtempSync(join(tmpdir(), "atomic-worktree-names-"));
+		tempDirs.push(root);
+		const alphabet = ["a", "Z", "0", "-", ".", "é", "\u{E000}", "\u{FFFD}", "\u{10000}", "\u{1F600}", "\u{FF5E}"];
+		let seed = 7;
+		const next = (): number => {
+			seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+			return seed;
+		};
+		const names = new Set<string>();
+		while (names.size < 300) {
+			const length = 1 + (next() % 6);
+			let name = "";
+			for (let i = 0; i < length; i += 1) name += alphabet[next() % alphabet.length];
+			if (name !== "." && name !== "..") names.add(name);
+		}
+		for (const name of names) writeFileSync(join(root, name), name);
+		const native = await readWorktreeListing(root);
+		assert.equal(native.digest, (await readWorktreeListingInProcess(root)).digest);
+	});
+
+	test.runIf(typeof process.getuid === "function" && process.getuid() !== 0)(
+		"fails, like the in-process walk, on a folder it can't read",
+		async () => {
+			const root = makeWideWorktree();
+			chmodSync(join(root, "pkg-9"), 0o000);
+			try {
+				await assert.rejects(readWorktreeListing(root));
+				await assert.rejects(readWorktreeListingInProcess(root));
+			} finally {
+				chmodSync(join(root, "pkg-9"), 0o755);
+			}
+		},
+	);
+
+	test.runIf(process.platform === "linux")(
+		"fails, like the in-process walk, on a name that isn't UTF-8, even beside a valid name that looks the same",
+		async () => {
+			const root = makeWideWorktree();
+			writeFileSync(join(root, "pkg-8", "lib", "f\u{FFFD}."), "the valid lookalike");
+			writeFileSync(
+				Buffer.concat([Buffer.from(join(root, "pkg-8", "lib")), Buffer.from([0x2f, 0x66, 0xff, 0x2e])]),
+				"",
+			);
+			await assert.rejects(readWorktreeListing(root));
+			await assert.rejects(readWorktreeListingInProcess(root));
+		},
+	);
 });
