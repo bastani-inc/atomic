@@ -174,6 +174,26 @@ describe("a host's storage key and base store key, each from its own file", () =
 		},
 	);
 
+	it("refuses an SDK base key of null as it refuses encryption: null, naming baseEncryption", () => {
+		assert.throws(
+			() =>
+				resolveSnapshotStorageConfig({
+					sdk: {
+						storage: storage(),
+						baseStorage: baseStorage(),
+						baseEncryption: null as unknown as undefined,
+					},
+					env: {},
+				}),
+			(error: unknown) =>
+				error instanceof SnapshotConfigError &&
+				error.code === "invalid-setting" &&
+				error.source === "sdk" &&
+				error.field === "baseEncryption" &&
+				/leave the base key out/u.test(error.message),
+		);
+	});
+
 	it("refuses a base key with no base store to use it on", () => {
 		assert.throws(
 			() =>

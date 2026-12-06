@@ -222,8 +222,9 @@ Host options (only these commands take them; the same commands without \`host\` 
                         snapshot storage with the 32-byte key in this file (client-side "aes-256-gcm").
   --base-encryption-key-file <path>  (the same commands, with a base store: --base-storage) Encrypt and decrypt the
                         base store's prepared bases with the 32-byte key in this file; without it they use the
-                        --encryption-key-file key. Each key file is read only when it is a regular file you own with
-                        mode 0600, not a link. Either flag next to ATOMIC_SNAPSHOTS_ENCRYPTION_KEY refuses.
+                        --encryption-key-file key. On Linux and macOS each key file is read only when it is a regular
+                        file you own with mode 0600, not a link; on Windows it must be a regular file, and a link to
+                        one is followed. Either flag next to ATOMIC_SNAPSHOTS_ENCRYPTION_KEY refuses.
 
 The other options are those of \`${APP_NAME} snapshots --help\`.
 

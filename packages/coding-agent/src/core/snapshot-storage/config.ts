@@ -782,10 +782,14 @@ function resolveBaseEncryption(
 			`Pass keys one way only: in files (--encryption-key-file, --base-encryption-key-file) or in ${SNAPSHOT_ENCRYPTION_KEY_ENV}, not both.`,
 		);
 	}
-	const encryption = layer.data!.baseEncryption as Partial<SnapshotEncryptionOptions>;
-	const hasKeyFile = typeof encryption.keyFile === "string" && encryption.keyFile.trim() !== "";
-	if (encryption.mode !== "aes-256-gcm" || (!hasKeyFile && !(encryption.key instanceof Uint8Array))) {
-		refuse(
+	const encryption = layer.data!.baseEncryption as Partial<SnapshotEncryptionOptions> | null;
+	const hasKeyFile = typeof encryption?.keyFile === "string" && encryption.keyFile.trim() !== "";
+	if (
+		encryption === null ||
+		encryption.mode !== "aes-256-gcm" ||
+		(!hasKeyFile && !(encryption.key instanceof Uint8Array))
+	) {
+		return refuse(
 			`${field} must be client-side encryption ("aes-256-gcm") with a key file or the key's bytes`,
 			'Pass { mode: "aes-256-gcm", keyFile } or { mode: "aes-256-gcm", key }, or leave the base key out.',
 		);
