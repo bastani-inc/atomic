@@ -57,6 +57,8 @@ function isBackground(observation: TaskRecord["observation"] | undefined): boole
 export class OwnerTaskStore {
 	private subscription?: TaskSubscription;
 	private listeners = new Set<() => void>();
+	/** The one listener call that activity reports since the last call are waiting for. */
+	private pendingActivityNotify?: ReturnType<typeof setImmediate>;
 	private records = new Map<TaskId, TaskRecord>();
 	private panelRevisionValue = 0;
 	private activity = new Map<TaskId, KeptActivity>();
@@ -183,6 +185,7 @@ export class OwnerTaskStore {
 	dispose(): void {
 		this.subscription?.dispose();
 		this.subscription = undefined;
+		this.cancelActivityNotify();
 	}
 	setTurnInterrupted(id: TaskId, interrupted: boolean): void {
 		const record = this.records.get(id);
@@ -375,9 +378,27 @@ export class OwnerTaskStore {
 		}
 		this.activity.set(id, kept);
 		this.activityCopies.delete(id);
-		this.notify();
+		this.notifyActivity();
+	}
+	/**
+	 * Activity reports arrive in bursts, one per streamed delta of every running task, and a listener such as the agent
+	 * view registry looks at every task each time it is called. So the reports of one turn of the event loop share one
+	 * listener call, made on the next turn, unless another change calls the listeners sooner.
+	 */
+	private notifyActivity(): void {
+		this.pendingActivityNotify ??= setImmediate(() => {
+			this.pendingActivityNotify = undefined;
+			this.notify();
+		});
+	}
+	private cancelActivityNotify(): void {
+		if (this.pendingActivityNotify === undefined) return;
+		clearImmediate(this.pendingActivityNotify);
+		this.pendingActivityNotify = undefined;
 	}
 	private notify(): void {
+		// Listeners read the store's current state, so this call also covers activity reports waiting for theirs.
+		this.cancelActivityNotify();
 		for (const listener of this.listeners) listener();
 	}
 }
