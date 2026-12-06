@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "vitest";
-import type { ShellDefinitions } from "../src/core/shell-startup/definitions.ts";
+import { powerShellQuote, type ShellDefinitions } from "../src/core/shell-startup/definitions.ts";
 import { mergePathList, renderPowerShellReplay } from "../src/core/shell-startup/replay.ts";
 import {
 	loadShellStartup,
@@ -146,8 +146,7 @@ function load(shell: string, env = environment()) {
 	return loadShellStartup(target(shell), { dir: sessionTemp, cwd: sandbox, env });
 }
 
-const toolsOnPath = () =>
-	`$env:PATH = ${JSON.stringify(tools).replaceAll('"', "'")} + [IO.Path]::PathSeparator + $env:PATH`;
+const toolsOnPath = () => `$env:PATH = ${powerShellQuote(tools)} + [IO.Path]::PathSeparator + $env:PATH`;
 
 describe.runIf(editions.length > 0 && canWriteProfiles).each(suites)("PowerShell profile (%s)", (shell) => {
 	test("aliases, functions, filters and PATH entries from the profile work in commands", async () => {

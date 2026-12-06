@@ -3,7 +3,8 @@
  *
  * The rendered file only defines things: options, disabled builtins, functions and aliases (and zsh's `fpath`). It
  * assigns no environment variable, so a command's own variables, Atomic's included, are never changed by it. PATH is
- * merged into the command's environment by {@link mergePathList} instead, where an explicit value still wins.
+ * merged into the command's environment by {@link mergePathList} instead, where an explicit value still wins. The one
+ * exception is Git Bash, where {@link pathOrderLine} only reorders entries the command's PATH already has.
  */
 import { posixQuote, powerShellQuote, type ShellDefinitions, type ShellFunction } from "./definitions.ts";
 
@@ -41,8 +42,12 @@ const BASH_REPLAYED_OPTIONS = new Set([
 	"xpg_echo",
 ]);
 
-/** zsh options that describe how the shell was started or what its prompt does; a command's shell keeps its own. */
+/**
+ * zsh options that describe how the shell was started or what its prompt does; a command's shell keeps its own. So does
+ * `unset`: with the user's `NO_UNSET`, a command reading a variable that only the terminal set (unexported) would stop.
+ */
 const ZSH_KEPT_OPTIONS = new Set([
+	"unset",
 	"interactive",
 	"login",
 	"monitor",
@@ -326,6 +331,21 @@ export function translateZshAlias(name: string, value: string, context?: ZshAlia
 	return { kind: "alias", value: stripped };
 }
 
+/**
+ * Git's `bin\\bash.exe` puts its own `/mingw64/bin` and `/usr/bin` before the PATH it is given, so a tool the user's
+ * `~/.bashrc` put first would lose to Git's copy. This line moves each recorded entry the command's PATH has back to
+ * the front, in the recorded order; an entry the command's PATH lacks stays out.
+ */
+export function pathOrderLine(posixPath: string): string {
+	const entries = posixPath
+		.split(":")
+		.filter((entry) => entry !== "")
+		.reverse()
+		.map(posixQuote)
+		.join(" ");
+	return `__atomic_path=":$PATH:"; for __atomic_entry in ${entries}; do case "$__atomic_path" in *":$__atomic_entry:"*) __atomic_path=":$__atomic_entry\${__atomic_path/":$__atomic_entry:"/:}" ;; esac; done; PATH="\${__atomic_path:1:\${#__atomic_path}-2}"; unset __atomic_path __atomic_entry`;
+}
+
 /** The file bash sources before each command. */
 export function renderBashReplay(definitions: ShellDefinitions, options: BashReplayOptions): string {
 	const lines = ["unalias -a", "shopt -s expand_aliases"];
@@ -339,6 +359,7 @@ export function renderBashReplay(definitions: ShellDefinitions, options: BashRep
 		for (const fn of definitions.functions) lines.push(definitionLine(fn.definition, options.isolate));
 		for (const alias of definitions.aliases)
 			if (!isPromptingAlias(alias.value)) lines.push(aliasLine("alias", alias.name, alias.value, options.isolate));
+		if (definitions.posixPath !== undefined) lines.push(pathOrderLine(definitions.posixPath));
 		return `${lines.join("\n")}\n`;
 	}
 	const zsh = options.zsh;

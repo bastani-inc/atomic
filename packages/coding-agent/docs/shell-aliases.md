@@ -33,6 +33,7 @@ Commands get the following definitions from your startup files:
 Commands don't get the following:
 
 - **Atomic's own variables and per-shell variables:** variables that start with `ATOMIC_` or `PI_` keep Atomic's values. Variables that describe one interactive shell, such as `PWD`, `SHLVL`, `PS1`, `PROMPT_COMMAND`, `HISTFILE`, `COLUMNS`, and `TERM`, keep the command's values.
+- **Shell variables that aren't exported:** a variable that a startup file sets without `export`, or that a PowerShell profile sets with `$script:` or `$global:`, stays in your terminal. A function that reads one sees it empty.
 - **Prompt and editing setup:** prompts, completions, key bindings, and history settings.
 
 A variable that the model passes with a command still wins, and so does a command that sets its own `PATH`, such as `PATH=/opt/tools/bin:$PATH make`, because both apply after the record loads.
@@ -58,12 +59,12 @@ PowerShell profiles run under your own execution policy, as in your terminal: a 
 
 Commands run in bash by default. When your login shell is zsh, Atomic carries your zsh definitions over:
 
-- **Aliases:** zsh aliases become bash aliases. zsh's `nocorrect` and `noglob` at the start of an alias are dropped, so `alias cp='nocorrect cp'` runs `cp`. An alias for a command only zsh has, such as `alias say='print -r --'`, runs in zsh. If you turned off zsh's `ALIASES` option, bash gets no aliases either.
-- **Functions:** each zsh function becomes a bash function that starts zsh, loads your definitions there, and runs the function with its arguments. Because the function runs in its own zsh, a `cd` or `export` inside it doesn't change the rest of the command. Completion functions, whose names start with `_`, are left out.
-- **Names bash keeps:** a zsh function or alias named after a bash builtin or keyword, such as a `cd` wrapper, isn't carried over, so `cd build && rm -rf out` still runs in `build`.
-- **Global and suffix aliases:** zsh global aliases (`alias -g`) and suffix aliases (`alias -s`) have no bash form, so bash commands can't use them.
+- **Aliases:** zsh aliases become bash aliases. zsh's `nocorrect`, `noglob`, and `-` are dropped, so `alias cp='nocorrect cp'` runs `cp`. bash still expands patterns in the arguments of a `noglob` alias, which only matters when a pattern matches files. An alias for a command only zsh has, such as `whence` or `print`, runs through zsh. If you turned off zsh's `ALIASES` option, bash gets no aliases either.
+- **Functions:** each zsh function becomes a bash function that starts zsh, loads your definitions there, and runs the function with its arguments. A zsh function runs in its own zsh, so it can't change the command's folder or variables: `mkcd build` makes the folder, but the next command still runs where it was. Completion functions that zsh hasn't loaded yet are left out.
+- **Names bash keeps:** a zsh function named after one of bash's builtins or keywords, such as a `cd` wrapper, isn't carried over, and neither is an alias with such a name that leads to a zsh function, such as `alias cd=z`. bash's own `cd` runs, so `cd build && rm -rf out` runs in `build`.
+- **Global and suffix aliases:** global aliases (`alias -g`) and suffix aliases (`alias -s`) stay with zsh. When a command fails because of one, the result says which program to run instead.
 
-Arguments of a `noglob` alias still expand as file patterns in bash, so quote a pattern you pass to it. If you set [`shellPath`](/settings#shell) to zsh, commands run in zsh itself and get every definition, global and suffix aliases included.
+If you set [`shellPath`](/settings#shell) to zsh, commands run in zsh itself and get every definition, global and suffix aliases included.
 
 ## Confirm that your aliases load
 
@@ -174,9 +175,15 @@ To stop the note without fixing the startup file, set `"loadShellStartupFiles": 
 
 The first command waits while your shell reads its startup files, for at most 10 seconds. Tools that set themselves up at shell start, such as version managers, can take seconds. Skip the parts commands don't need with an `ATOMIC_SESSION_ID` check.
 
-### A command prompts or behaves differently than you expect
+### An alias would prompt or behaves differently than you expect
 
-An alias that changes a common command applies to Atomic's commands too. For example, with `alias rm='rm -i'`, `rm` asks before each deletion, and the command waits for an answer or skips the file. With `alias ls=eza`, `ls` prints a different format. To run the command itself instead of the alias, put `command` in front of it, such as `command rm build.log`, or define such aliases only for your terminal with an `ATOMIC_SESSION_ID` check.
+A command can't answer a prompt, so Atomic leaves out aliases that would ask: aliases that add `-i`, `-I`, or `--interactive` to `rm`, `cp`, `mv`, or `ln`, such as RHEL's `alias rm='rm -i'`, and aliases that run `read`. The first command of the session ends with one note that lists them:
+
+```text
+Note: Atomic skipped these aliases from your bash startup files because they would prompt and commands can't answer: cp='cp -i', mv='mv -i', rm='rm -i'.
+```
+
+Every other alias applies to Atomic's commands, as in your terminal. For example, with `alias ls=eza`, `ls` prints `eza`'s format. To run the command itself instead of an alias or function, put `command` in front of it, such as `command ls -la`, or define the alias only for your terminal with an `ATOMIC_SESSION_ID` check.
 
 ### A name works in your terminal but not in commands
 

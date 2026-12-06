@@ -43,8 +43,9 @@ function bashrc(text: string): void {
 }
 
 function fakePython3(): void {
-	writeFileSync(join(bin, "python3"), '#!/bin/sh\necho "python3 read:"; cat\n');
-	chmodSync(join(bin, "python3"), 0o755);
+	// A name no system has: on macOS the login shell's path_helper puts /usr/bin, with its own python3, first.
+	writeFileSync(join(bin, "test-python3"), '#!/bin/sh\necho "test-python3 read:"; cat\n');
+	chmodSync(join(bin, "test-python3"), 0o755);
 }
 
 function bashTool(session: AgentSession) {
@@ -62,21 +63,21 @@ const HEREDOC = "python - <<'PY'\nprint('hi')\nPY";
 describe.runIf(process.platform !== "win32")("a session's commands and the user's shell startup files", () => {
 	test("the model's bash tool and ! both run the report's python heredoc through ~/.bash_aliases", async () => {
 		fakePython3();
-		writeFileSync(join(home, ".bash_aliases"), "alias python=python3\n");
+		writeFileSync(join(home, ".bash_aliases"), "alias python=test-python3\n");
 		bashrc("[ -f ~/.bash_aliases ] && . ~/.bash_aliases\n");
 		harness = await createHarness({ cwd: sandbox });
 
 		const fromTool = await bashTool(harness.session).execute("heredoc", { command: HEREDOC });
 		const fromUser = await harness.session.executeBash(HEREDOC);
 
-		assert.equal(text(fromTool), "python3 read:\nprint('hi')\n");
+		assert.equal(text(fromTool), "test-python3 read:\nprint('hi')\n");
 		assert.equal(fromUser.exitCode, 0);
-		assert.equal(fromUser.output, "python3 read:\nprint('hi')\n");
+		assert.equal(fromUser.output, "test-python3 read:\nprint('hi')\n");
 	});
 
 	test("with loadShellStartupFiles off, commands run without the startup files", async () => {
 		fakePython3();
-		bashrc("alias python=python3\n");
+		bashrc("alias python=test-python3\n");
 		harness = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: false } });
 
 		const result = await harness.session.executeBash("type python >/dev/null 2>&1 && echo defined || echo missing");
@@ -86,14 +87,14 @@ describe.runIf(process.platform !== "win32")("a session's commands and the user'
 
 	test("a name the alias can't reach gets one line saying what it stands for", async () => {
 		fakePython3();
-		bashrc("alias python=python3\n");
+		bashrc("alias python=test-python3\n");
 		harness = await createHarness({ cwd: sandbox });
 
 		const result = await bashTool(harness.session).execute("launched", { command: "env python -V" });
 
 		assert.match(
 			text(result),
-			/Command exited with code 127\n`python` is an alias for `python3` in your interactive shell; aliases expand only at the start of a command/,
+			/Command exited with code 127\n`python` is an alias for `test-python3` in your interactive shell; aliases expand only at the start of a command/,
 		);
 	});
 

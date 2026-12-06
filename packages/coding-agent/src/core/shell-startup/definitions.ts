@@ -32,6 +32,8 @@ export interface ShellDefinitions {
 	readonly family: ShellFamily;
 	/** PATH as the shell left it, in the form a child process's environment takes (Windows form under Git Bash). */
 	readonly path?: string;
+	/** Under Git Bash, PATH as bash spells it (`/c/Users/...`), in the user's order. */
+	readonly posixPath?: string;
 	/** PowerShell's PSModulePath as the profiles left it. */
 	readonly modulePath?: string;
 	/** bash `shopt` options, or zsh options that differ from zsh's defaults. */
@@ -76,8 +78,10 @@ export function powerShellQuote(value: string): string {
  * function the startup files define cannot stand in for it, and the whole record is written before anything else.
  */
 export function bashCaptureScript(outFile: string, options: { windows: boolean }): string {
+	// Git Bash also records PATH as it spells it, so a command can put the entries back in the user's order after
+	// Git's bash.exe launcher puts its own directories first.
 	const path = options.windows
-		? `\\builtin printf 'path\\0\\0%s\\0' "$(\\builtin command cygpath -wp "$PATH")"`
+		? `\\builtin printf 'path\\0\\0%s\\0' "$(\\builtin command cygpath -wp "$PATH")"; \\builtin printf 'posixpath\\0\\0%s\\0' "$PATH"`
 		: `\\builtin printf 'path\\0\\0%s\\0' "$PATH"`;
 	return [
 		"\\builtin set +eu",
@@ -158,6 +162,7 @@ export function powerShellCaptureScript(outFile: string): string {
 function emptyDefinitions(family: ShellFamily): {
 	family: ShellFamily;
 	path?: string;
+	posixPath?: string;
 	modulePath?: string;
 	options: ShellOption[];
 	disabledBuiltins: string[];
@@ -259,6 +264,9 @@ export function parsePosixCapture(
 		switch (kind) {
 			case "path":
 				definitions.path = value;
+				break;
+			case "posixpath":
+				definitions.posixPath = value;
 				break;
 			case "aliases":
 				definitions.aliases.push(...parseBashAliasListing(value));

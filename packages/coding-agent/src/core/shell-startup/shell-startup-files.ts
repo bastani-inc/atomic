@@ -329,7 +329,8 @@ async function captureDefinitions(
 	try {
 		return target.family === "powershell"
 			? parsePowerShellCapture(text)
-			: parsePosixCapture(target.family, text, options.env);
+			: // The shell started with what every child process gets (such as AI_AGENT), not only what the session passes.
+				parsePosixCapture(target.family, text, createChildProcessEnvironment(undefined, options.env));
 	} catch {
 		throw new ShellStartupError(`Atomic couldn't read what ${name} recorded`);
 	}

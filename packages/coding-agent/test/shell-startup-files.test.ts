@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "vitest";
 import { posixQuote } from "../src/core/shell-startup/definitions.ts";
+import { renderBashReplay } from "../src/core/shell-startup/replay.ts";
 import {
 	type CommandShellSetup,
 	loadShellStartup,
@@ -391,6 +392,38 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		await files.dispose();
 	});
 });
+
+test.runIf(process.platform !== "win32")(
+	"under Git Bash the recorded PATH order comes back in front of the launcher's directories",
+	() => {
+		const replay = renderBashReplay(
+			{
+				family: "bash",
+				posixPath: "/c/Users/me/bin:/usr/bin:/c/tools",
+				options: [],
+				disabledBuiltins: [],
+				functions: [],
+				aliases: [],
+				globalAliases: [],
+				suffixAliases: [],
+				functionPath: [],
+				removedAliases: [],
+				removedFunctions: [],
+				environment: [],
+				removedEnvironment: [],
+			},
+			{ isolate: false },
+		);
+		// What Git's bin\bash.exe hands bash: its own directories first, then the merged PATH.
+		const result = spawnSync("/bin/bash", ["-c", `${replay}\nprintf %s "$PATH"`], {
+			env: { PATH: "/mingw64/bin:/usr/bin:/c/Users/me/bin:/c/model/bin" },
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+
+		assert.equal(result.stdout, "/c/Users/me/bin:/usr/bin:/mingw64/bin:/c/model/bin");
+	},
+);
 
 test("posixQuote keeps every byte of a value", () => {
 	for (const value of ["", "plain", "it's", "'", "a\nb", "$HOME `x` \\"]) {
