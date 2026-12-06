@@ -6,11 +6,16 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
 import {
 	initSnapshotWorktree,
+	listSnapshotGenerations,
 	prepareSnapshotBase,
+	quoteShellWord,
+	readChainMarker,
+	resolveWorktreeStateDir,
 	restoreSnapshot,
 	SnapshotError,
 	type SnapshotMountController,
 	saveSnapshot,
+	writeChainMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { mountFolderOlderThanRestore } from "../helpers/snapshot-image-fixtures.js";
 
@@ -205,6 +210,30 @@ describe("a restore installs the new image only where nothing else is at its pat
 		const error = await refusal(restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }));
 		assert.equal(error.code, "privileges");
 		assert.equal(error.message, message);
+	});
+
+	test("a worktree behind the head whose record keeps no image stamp counts as changed when its files changed", async () => {
+		const env = await behindHead();
+		const { stateDir } = await resolveWorktreeStateDir(env.common.snapshots.imageDir, env.workB);
+		const recorded = await readChainMarker(stateDir);
+		assert.ok(recorded?.imageStamp && recorded.worktreeListingDigest, "the restore recorded the image and its files");
+		const { imageStamp: _dropped, ...withoutStamp } = recorded;
+		await writeChainMarker(stateDir, withoutStamp);
+		writeFileSync(join(env.workB, "notes.txt"), "written after the restore\n");
+		const before = readFileSync(env.imageB);
+
+		const error = await refusal(restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }));
+		const head = (await listSnapshotGenerations({ cwd: env.workB, chain: CHAIN, ...env.common })).head;
+		assert.equal(error.code, "chain-conflict");
+		assert.equal(
+			error.message,
+			`Local worktree image "${env.imageB}" has unsaved changes or belongs to another state; keeping local files ` +
+				`unchanged. Chain "${CHAIN}" moved on to generation 2 (saved ${head?.updatedAt} from another worktree or ` +
+				"machine) since this worktree's generation 1. Run `atomic snapshots fork --new-chain --worktree " +
+				`${quoteShellWord(env.workB)}\` to save local edits on a new chain, or \`atomic snapshots restore --chain ` +
+				`${CHAIN} --into ${quoteShellWord(env.workB)} --force\` (force: true) to discard local edits and restore.`,
+		);
+		assert.deepEqual(readFileSync(env.imageB), before);
 	});
 
 	test("forced, it replaces the existing image there", async () => {
