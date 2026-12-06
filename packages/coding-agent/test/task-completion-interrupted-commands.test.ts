@@ -1,7 +1,7 @@
 /** A background command whose process ends before it settles gets one notice: interrupted by a restart (#7111). */
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -269,7 +269,16 @@ test.skipIf(process.platform === "win32")(
 		const sessionDir = join(root, "sessions");
 		const ready = await killHostWithRunningCommand(root, sessionDir);
 
-		const other = spawn(process.execPath, ["--import", RESOLVE_TS_SOURCES_URL, ANOTHER_PROCESS, root], {
+		// An output file two days old, of a process that doesn't run: the other process's cleanup removes it, which shows
+		// the cleanup has run over this directory before the session reopens.
+		const expired = join(
+			temporary,
+			`atomic-command-${2_000_000_000 + Math.floor(Math.random() * 100_000_000)}-task-0.1-ff`,
+		);
+		writeFileSync(expired, "old output\n");
+		const twoDaysAgo = (Date.now() - 2 * 24 * 60 * 60 * 1000) / 1000;
+		utimesSync(expired, twoDaysAgo, twoDaysAgo);
+		const other = spawn(process.execPath, ["--import", RESOLVE_TS_SOURCES_URL, ANOTHER_PROCESS, root, expired], {
 			cwd: REPOSITORY,
 			stdio: ["ignore", "ignore", "pipe"],
 		});
