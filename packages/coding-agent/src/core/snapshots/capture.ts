@@ -478,11 +478,20 @@ async function loadSnapshotSettingLayers(options: EffectiveSnapshotConfigOptions
 	} else {
 		settings = SettingsManager.inMemory();
 	}
-	const cliInput = sdkOptionsToRawInput(options.cli ?? cliSnapshotFlags);
+	// The chain a call names goes in its caller's layer: the CLI's flags layer for Atomic's CLI, so a filter of settings
+	// sources keeps it with the other flags, and the SDK's otherwise, or when the SDK layer names a chain of its own,
+	// which it overrides as before.
+	const chainInCli =
+		options.chainOverride !== undefined && options.cli !== undefined && options.sdk?.chain === undefined;
+	const cliInput = sdkOptionsToRawInput(
+		chainInCli ? { ...options.cli, chain: options.chainOverride } : (options.cli ?? cliSnapshotFlags),
+	);
 	const sdkInput = sdkOptionsToRawInput(options.sdk);
 	const rpcInput = sdkOptionsToRawInput(options.rpc);
 	const sdkWithChain: RawSnapshotSettingsInput | undefined =
-		options.chainOverride !== undefined ? { ...(sdkInput ?? {}), chain: options.chainOverride } : sdkInput;
+		options.chainOverride !== undefined && !chainInCli
+			? { ...(sdkInput ?? {}), chain: options.chainOverride }
+			: sdkInput;
 	return {
 		settings,
 		overrides: {
@@ -1023,6 +1032,11 @@ export function appendGenerationHistory(
 	return combined;
 }
 
+/** What Atomic's own CLI passes besides the SDK options: its flags, a settings layer of their own. */
+export interface SnapshotCliLayerOptions {
+	readonly cli?: SnapshotSdkOptions;
+}
+
 /**
  * Lists every retained generation on a chain (`atomic snapshots list --json`), requiring only
  * hot-path read permissions (no `list` permission needed).
@@ -1032,11 +1046,22 @@ export async function listSnapshotGenerations(options: ListSnapshotGenerationsOp
 	readonly head?: SnapshotHeadSummary;
 	readonly generations: readonly SnapshotGenerationRecord[];
 }> {
+	return listSnapshotGenerationsInternal(options);
+}
+
+export async function listSnapshotGenerationsInternal(
+	options: ListSnapshotGenerationsOptions & SnapshotCliLayerOptions = {},
+): Promise<{
+	readonly chain: string;
+	readonly head?: SnapshotHeadSummary;
+	readonly generations: readonly SnapshotGenerationRecord[];
+}> {
 	const cwd = resolve(options.cwd ?? process.cwd());
 	const config = await resolveEffectiveSnapshotConfig({
 		cwd,
 		agentDir: options.agentDir,
 		env: options.env,
+		cli: options.cli,
 		sdk: options.snapshots,
 		chainOverride: options.chain,
 		requireStorageWhenEnabled: false,
@@ -1279,10 +1304,17 @@ function baseInEarlierStorageError(
 }
 
 export async function prepareSnapshotBase(options: PrepareSnapshotBaseOptions): Promise<PrepareSnapshotBaseResult> {
+	return prepareSnapshotBaseInternal(options);
+}
+
+export async function prepareSnapshotBaseInternal(
+	options: PrepareSnapshotBaseOptions & SnapshotCliLayerOptions,
+): Promise<PrepareSnapshotBaseResult> {
 	const config = await resolveEffectiveSnapshotConfig({
 		cwd: process.cwd(),
 		agentDir: options.agentDir,
 		env: options.env,
+		cli: options.cli,
 		sdk: options.snapshots,
 		requireStorageWhenEnabled: false,
 	});
@@ -1339,10 +1371,17 @@ export async function prepareSnapshotBase(options: PrepareSnapshotBaseOptions): 
 export async function ensureSnapshotBase(
 	options: EnsureSnapshotBaseOptions,
 ): Promise<{ readonly base: BlockdiffImageBaseRef; readonly localBasePath: string; readonly cacheHit: boolean }> {
+	return ensureSnapshotBaseInternal(options);
+}
+
+export async function ensureSnapshotBaseInternal(
+	options: EnsureSnapshotBaseOptions & SnapshotCliLayerOptions,
+): Promise<{ readonly base: BlockdiffImageBaseRef; readonly localBasePath: string; readonly cacheHit: boolean }> {
 	const config = await resolveEffectiveSnapshotConfig({
 		cwd: process.cwd(),
 		agentDir: options.agentDir,
 		env: options.env,
+		cli: options.cli,
 		sdk: options.snapshots,
 		requireStorageWhenEnabled: false,
 	});
@@ -1387,11 +1426,25 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 	readonly usedReflink: boolean;
 	readonly baseCacheHit: boolean;
 }> {
+	return initSnapshotWorktreeInternal(options);
+}
+
+export async function initSnapshotWorktreeInternal(
+	options: InitSnapshotWorktreeOptions & SnapshotCliLayerOptions,
+): Promise<{
+	readonly chain: string;
+	readonly base: BlockdiffImageBaseRef;
+	readonly imagePath: string;
+	readonly mountPoint: string;
+	readonly usedReflink: boolean;
+	readonly baseCacheHit: boolean;
+}> {
 	const mountPoint = resolve(options.cwd);
 	const config = await resolveEffectiveSnapshotConfig({
 		cwd: mountPoint,
 		agentDir: options.agentDir,
 		env: options.env,
+		cli: options.cli,
 		sdk: options.snapshots,
 		chainOverride: options.chain,
 		requireStorageWhenEnabled: false,

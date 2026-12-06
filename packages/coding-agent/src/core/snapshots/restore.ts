@@ -50,6 +50,7 @@ import {
 	recordedImagePath,
 	resolveChainKey,
 	resolveEffectiveSnapshotConfig,
+	type SnapshotCliLayerOptions,
 	saveSnapshotInternal,
 	validateImageManifestV3,
 } from "./capture.js";
@@ -321,6 +322,12 @@ export async function restoreSnapshot(options: RestoreSnapshotOptions): Promise<
 
 /** Convenience wrapper for explicit rollback to an earlier (or later) generation or snapshotId. */
 export async function rollbackSnapshot(options: RollbackSnapshotOptions): Promise<SnapshotRestoreReport> {
+	return rollbackSnapshotInternal(options);
+}
+
+export async function rollbackSnapshotInternal(
+	options: RollbackSnapshotOptions & SnapshotCliLayerOptions,
+): Promise<SnapshotRestoreReport> {
 	return restoreSnapshotInternal({
 		cwd: options.cwd,
 		chain: options.chain,
@@ -331,6 +338,7 @@ export async function rollbackSnapshot(options: RollbackSnapshotOptions): Promis
 		verifyBase: options.verifyBase,
 		force: options.force,
 		snapshots: options.snapshots,
+		cli: options.cli,
 		mountController: options.mountController,
 		agentDir: options.agentDir,
 		env: options.env,
@@ -1908,12 +1916,30 @@ async function restoreSnapshotAttempt(
  *    into generation 1 of a brand-new chain — the one-step recovery after `head-advanced`.
  */
 /** `forkSnapshot` options only the CLI uses. */
-export interface InternalForkSnapshotOptions extends ForkSnapshotOptions {
+export interface InternalForkSnapshotOptions extends ForkSnapshotOptions, SnapshotCliLayerOptions {
+	/** The flags naming the storage to fork from, a settings layer of their own as `cli` is for the target. */
+	readonly fromCli?: SnapshotSdkOptions;
 	/**
 	 * For `newChain`: detach the worktree to save it and mount it again, as a save run from outside the worktree does,
 	 * where its image folder can't make a quick copy.
 	 */
 	readonly detachToSave?: boolean;
+}
+
+/**
+ * The settings a fork sets for the save or restore it runs, in the layer its caller's settings came in: the CLI's flags
+ * layer for Atomic's CLI, the SDK's otherwise, so a filter of settings sources keeps them with the caller's own.
+ */
+function withForkSettings(
+	options: InternalForkSnapshotOptions,
+	values: SnapshotSdkOptions,
+): { readonly snapshots?: SnapshotSdkOptions; readonly cli?: SnapshotSdkOptions } {
+	return options.cli !== undefined
+		? {
+				cli: { ...options.cli, ...values },
+				...(options.snapshots !== undefined ? { snapshots: options.snapshots } : {}),
+			}
+		: { snapshots: { ...(options.snapshots ?? {}), ...values } };
 }
 
 export async function forkSnapshot(options: ForkSnapshotOptions): Promise<ForkSnapshotReport> {
@@ -1939,6 +1965,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 			cwd,
 			agentDir: options.agentDir,
 			env: options.env,
+			cli: options.cli,
 			sdk: options.snapshots,
 			chainOverride: options.chain,
 			requireStorageWhenEnabled: false,
@@ -1955,7 +1982,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 				: { reason: "manual" as const }),
 			imagePath: options.imagePath,
 			baseImagePath: options.baseImagePath,
-			snapshots: { ...(options.snapshots ?? {}), on: true, chain: targetChain },
+			...withForkSettings(options, { on: true, chain: targetChain }),
 			mountController: options.mountController,
 			agentDir: options.agentDir,
 			env: options.env,
@@ -1982,6 +2009,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 		cwd,
 		agentDir: options.agentDir,
 		env: options.env,
+		cli: options.cli,
 		sdk: options.snapshots,
 		chainOverride: options.chain,
 		requireStorageWhenEnabled: false,
@@ -1998,15 +2026,17 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 		);
 	}
 
-	const sourceConfig = options.fromSnapshots
-		? await resolveEffectiveSnapshotConfig({
-				cwd,
-				agentDir: options.agentDir,
-				env: options.env,
-				sdk: options.fromSnapshots,
-				requireStorageWhenEnabled: false,
-			})
-		: targetConfig;
+	const sourceConfig =
+		options.fromSnapshots || options.fromCli
+			? await resolveEffectiveSnapshotConfig({
+					cwd,
+					agentDir: options.agentDir,
+					env: options.env,
+					cli: options.fromCli,
+					sdk: options.fromSnapshots,
+					requireStorageWhenEnabled: false,
+				})
+			: targetConfig;
 	if (!sourceConfig.storage) {
 		throw toSnapshotError(snapshotStorageError(sourceConfig));
 	}
@@ -2278,7 +2308,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 				imagePath: options.imagePath,
 				expect: options.expect,
 				verifyBase: options.verifyBase,
-				snapshots: { ...(options.snapshots ?? {}), on: true, storage: targetConfig.storage },
+				...withForkSettings(options, { on: true, storage: targetConfig.storage }),
 				mountController: options.mountController,
 				agentDir: options.agentDir,
 				env: options.env,

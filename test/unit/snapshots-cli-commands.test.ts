@@ -1574,6 +1574,41 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		assert.ok(!message.includes(worktree), message);
 	});
 
+	test("with only environment variables and flags as sources, every command reads the storage its flags name", async () => {
+		const ws = newWorkspace("atomic-cli-flags-only-");
+		const env = { ...ws.env, ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env,flags" };
+		const missing = join(ws.root, "missing-credential.json");
+		const named = `Host snapshot credential file "${missing}" does not exist`;
+		const cloud = "az://acct/container/prefix";
+		const source = join(ws.root, "source.img");
+		writeSparseImage(source);
+		const fork = ["fork", "--from-chain", "c1", "--chain", "c2", "--into", join(ws.root, "fork")];
+		for (const args of [
+			["list", "--storage", cloud, "--chain", "c1", "--credential-file", missing],
+			["base", "create", "--source-image", source, "--storage", cloud, "--credential-file", missing],
+			["base", "ensure", UNKNOWN_BASE, "--storage", cloud, "--credential-file", missing],
+			["base", "seed", UNKNOWN_BASE, "--storage", cloud, "--credential-file", missing],
+			["rollback", "--chain", "c1", "--generation", "1", "--storage", cloud, "--credential-file", missing],
+			["init", "--base", UNKNOWN_BASE, "--storage", cloud, "--credential-file", missing],
+			[...fork, "--storage", cloud, "--credential-file", missing],
+			[...fork, "--storage", ws.storageUrl, "--from-storage", cloud, "--from-credential-file", missing],
+		]) {
+			const result = await cli(ws, args, { env: { ...env, ATOMIC_SNAPSHOTS: "1" } });
+			assert.equal(result.code, 1, args.join(" "));
+			assert.ok(result.err[0]?.includes(named), `${args.join(" ")}: ${result.err.join("\n")}`);
+		}
+
+		// The list command a restore of an empty chain prints runs as printed.
+		const refused = await cli(ws, ["restore", "--chain", "c9", "--storage", ws.storageUrl], {
+			env: { ...env, ATOMIC_SNAPSHOTS: "1" },
+		});
+		assert.equal(refused.code, 1);
+		const printed = /`atomic snapshots (list [^`]+)`/u.exec(refused.err[0] ?? "")?.[1];
+		assert.equal(printed, `list --chain c9 --storage ${ws.storageUrl}`);
+		const listed = await cli(ws, printed.split(" "), { env });
+		assert.deepEqual(listed, { code: 0, out: ["no generations found on chain c9"], err: [] });
+	});
+
 	test("credential file flags reach cloud storage on every command that opens it", async () => {
 		const ws = newWorkspace("atomic-cli-cred-flags-");
 		const env = { ...ws.env };
