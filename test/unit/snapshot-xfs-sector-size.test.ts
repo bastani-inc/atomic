@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { closeSync, openSync, readSync, rmSync, truncateSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { closeSync, mkdirSync, openSync, readSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
@@ -18,8 +18,12 @@ import {
 	snapshotSettings,
 	writeImageBlock,
 } from "../helpers/snapshot-image-fixtures.js";
+import { startStandInMountHelper } from "../helpers/stand-in-mount-helper.js";
 
-afterEach(() => {
+const cleanups: (() => Promise<void> | void)[] = [];
+
+afterEach(async () => {
+	for (const cleanup of cleanups.splice(0)) await cleanup();
 	removeSnapshotSandboxes();
 });
 
@@ -68,6 +72,9 @@ function sameBytes(a: string, b: string): boolean {
 	}
 }
 
+/** The options an image made before 4 KiB sectors was formatted with: without -s, which gives a file 512-byte sectors. */
+const FORMER_MKFS_ARGS = PINNED_XFS_MKFS_ARGS.filter((_, i, all) => all[i] !== "-s" && all[i - 1] !== "-s");
+
 describe.skipIf(!hasMkfsXfs)("XFS sector size of worktree images", () => {
 	test("a new image is formatted with 4 KiB sectors, so a mount helper's loop device can use direct I/O", () => {
 		const sandbox = createSnapshotSandbox("atomic-xfs-sectors-");
@@ -79,11 +86,9 @@ describe.skipIf(!hasMkfsXfs)("XFS sector size of worktree images", () => {
 	test("a worktree on an image made with 512-byte sectors still saves and restores byte for byte", async () => {
 		const sandbox = createSnapshotSandbox("atomic-xfs-sectors-");
 		const mock = createMockMount();
-		// Images made before 4 KiB sectors were formatted without -s, which gives a file 512-byte sectors.
-		const formerArgs = PINNED_XFS_MKFS_ARGS.filter((_, i, all) => all[i] !== "-s" && all[i - 1] !== "-s");
 		const controller = {
 			...mock.controller,
-			createImage: async ({ imagePath }: { readonly imagePath: string }) => mkfsXfs(imagePath, formerArgs),
+			createImage: async ({ imagePath }: { readonly imagePath: string }) => mkfsXfs(imagePath, FORMER_MKFS_ARGS),
 		};
 		const snapshots = snapshotSettings(sandbox, controller, { imageSizeBytes: XFS_IMAGE_BYTES });
 		const common = { snapshots, agentDir: sandbox.agentDir, env: {} };
@@ -108,4 +113,81 @@ describe.skipIf(!hasMkfsXfs)("XFS sector size of worktree images", () => {
 		assert.equal(xfsSectorSize(restoredImage), 512);
 		assert.ok(sameBytes(init.imagePath, restoredImage), "the restored image holds the saved bytes");
 	});
+
+	test.skipIf(process.platform !== "linux")(
+		"an unchanged repository source keeps its stored 512-byte base, which a worktree attaches through the mount helper",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-xfs-sectors-");
+			const repo = join(sandbox.root, "repo");
+			mkdirSync(repo);
+			const git = (...args: string[]) =>
+				execFileSync(
+					"git",
+					["-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "commit.gpgsign=false", ...args],
+					{ cwd: repo },
+				);
+			git("init", "-q", "-b", "main");
+			writeFileSync(join(repo, "a.txt"), "one");
+			git("add", ".");
+			git("commit", "-q", "-m", "one");
+			const createWith = (args: readonly string[]) => {
+				const mock = createMockMount();
+				return {
+					...mock.controller,
+					createImage: async ({ imagePath }: { readonly imagePath: string }) => mkfsXfs(imagePath, args),
+				};
+			};
+			const create = (args: readonly string[]) =>
+				prepareSnapshotBase({
+					repoUrl: repo,
+					ref: "main",
+					imageSizeBytes: XFS_IMAGE_BYTES,
+					snapshots: snapshotSettings(sandbox, createWith(args), { imageSizeBytes: XFS_IMAGE_BYTES }),
+					agentDir: sandbox.agentDir,
+					env: { PATH: process.env.PATH ?? "" },
+				});
+			// A base made before 4 KiB sectors, recorded for its source.
+			const former = await create(FORMER_MKFS_ARGS);
+			assert.equal(xfsSectorSize(former.localBasePath), 512);
+			// This build would format a new base with 4 KiB sectors, but the source hasn't changed: it gets the stored base.
+			const again = await create(PINNED_XFS_MKFS_ARGS);
+			assert.equal(again.reused, true);
+			assert.equal(again.base.baseId, former.base.baseId);
+			assert.equal(xfsSectorSize(again.localBasePath), 512);
+
+			const images = join(sandbox.root, "helper-images");
+			const slots = join(sandbox.root, "slots");
+			mkdirSync(images);
+			mkdirSync(slots);
+			const helper = await startStandInMountHelper({
+				root: sandbox.root,
+				images,
+				slots,
+				onCleanup: (cleanup) => cleanups.push(cleanup),
+			});
+			await initSnapshotWorktree({
+				cwd: join(slots, "planner-1.root"),
+				baseId: again.base.baseId,
+				chain: "sectors-512-helper",
+				snapshots: {
+					on: true,
+					storage: sandbox.storeUrl,
+					baseCacheDir: sandbox.baseCacheDir,
+					imageDir: sandbox.imageDir,
+					imageSizeBytes: XFS_IMAGE_BYTES,
+					compression: "zstd" as const,
+					mountHelper: helper.path,
+					mountHelperImageDir: images,
+					mountHelperSlotDir: slots,
+				},
+				agentDir: sandbox.agentDir,
+				env: {},
+			});
+			assert.deepEqual(
+				helper.requests.map((request) => [request.op, request.imageId]),
+				[["attach", "planner-1"]],
+			);
+			assert.equal(xfsSectorSize(join(images, "planner-1.img")), 512);
+		},
+	);
 });
