@@ -717,6 +717,9 @@ export class TaskCompletionOutbox {
 	 */
 	private async deliver(restored: boolean): Promise<void> {
 		const attempted = new Set<string>();
+		// The sessions (a subagent's launchedBy, or undefined for this session) one of whose notices waits for a later
+		// flush in this one: their later notices wait too, so each session gets its notices in the order they were recorded.
+		const held = new Set<string | undefined>();
 		for (;;) {
 			let ready: TaskCompletionEnvelope[] = [];
 			let found = false;
@@ -736,31 +739,36 @@ export class TaskCompletionOutbox {
 				// The missing intents are saved in one write, so a slow store costs one write, not one per intent (#7111).
 				// A write that fails saves none of them: they wait for a later flush.
 				const missing = fresh.filter(({ completionId }) => !this.session.hasTaskCompletionIntent(completionId));
-				let saved = fresh;
+				let unsaved = new Set<TaskCompletionEnvelope>();
 				if (missing.length > 0) {
 					try {
 						await this.session.appendCustomEntries(
 							missing.map((envelope) => ({ customType: "task-completion-intent", data: envelope })),
 						);
 					} catch {
-						const unsaved = new Set(missing);
-						saved = fresh.filter((envelope) => !unsaved.has(envelope));
+						unsaved = new Set(missing);
 					}
-					ready = this.admissible(ready);
+					ready = this.admissibleInOrder(ready, held);
+				}
+				const saved: TaskCompletionEnvelope[] = [];
+				for (const envelope of fresh) {
+					if (unsaved.has(envelope)) held.add(envelope.launchedBy);
+					else if (!held.has(envelope.launchedBy)) saved.push(envelope);
 				}
 				// Saved, they wait for a later flush, or the next open of a closed session (#5079).
 				const alreadyShown: TaskCompletionEnvelope[] = [];
-				for (const envelope of this.admissible(saved)) {
+				for (const envelope of this.admissibleInOrder(saved, held)) {
 					try {
 						if (this.noticeSaved(envelope.completionId)) alreadyShown.push(envelope);
 						else ready.push(envelope);
 					} catch {
 						// Execution stays terminal. Explicit retry uses this same envelope and identity.
+						held.add(envelope.launchedBy);
 					}
 				}
 				if (alreadyShown.length > 0) {
 					await this.acknowledgeAll(alreadyShown, restored);
-					ready = this.admissible(ready);
+					ready = this.admissibleInOrder(ready, held);
 				}
 			}
 			if (!found) return;
@@ -786,22 +794,34 @@ export class TaskCompletionOutbox {
 	}
 
 	/**
-	 * Those of `envelopes` that may be admitted now. Each await may change that, so it is read again after each one, once
-	 * for all of them rather than once per notice: reading it walks the transcript (#7111). A notice for a subagent's
-	 * shell goes to that subagent's session, never into this transcript, so a call this transcript awaits does not hold it.
+	 * Those of `envelopes`, in order, that may be admitted now. Each await may change that, so it is read again after
+	 * each one, once for all of them rather than once per notice: reading it walks the transcript (#7111). A notice for a
+	 * subagent's shell goes to that subagent's session, never into this transcript, so a call this transcript awaits does
+	 * not hold it. A notice that may not be admitted holds its session's later ones, which keeps each session's order.
 	 */
-	private admissible(envelopes: readonly TaskCompletionEnvelope[]): TaskCompletionEnvelope[] {
+	private admissibleInOrder(
+		envelopes: readonly TaskCompletionEnvelope[],
+		held: Set<string | undefined>,
+	): TaskCompletionEnvelope[] {
 		let open: boolean | undefined;
-		return envelopes.filter((envelope) => {
+		const admissible: TaskCompletionEnvelope[] = [];
+		for (const envelope of envelopes) {
+			if (held.has(envelope.launchedBy)) continue;
+			let now: boolean;
 			try {
-				if (envelope.launchedBy !== undefined) return this.isOpen();
-				open ??= this.isOpen() && this.canAdmit();
-				return open;
+				if (envelope.launchedBy !== undefined) now = this.isOpen();
+				else {
+					open ??= this.isOpen() && this.canAdmit();
+					now = open;
+				}
 			} catch {
 				// Execution stays terminal. Explicit retry uses this same envelope and identity.
-				return false;
+				now = false;
 			}
-		});
+			if (now) admissible.push(envelope);
+			else held.add(envelope.launchedBy);
+		}
+		return admissible;
 	}
 
 	/**
