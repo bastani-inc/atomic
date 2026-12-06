@@ -100,13 +100,12 @@ export async function indexSessionHistory(
 ): Promise<SessionIndexResult> {
 	const index = store.searchIndex;
 	let addedEntries = 0;
-	const result = (outcome: SessionIndexOutcome, indexedSeq: number, lastSeq: number, error?: Error) => ({
+	const result = (outcome: SessionIndexOutcome, indexedSeq: number, lastSeq: number) => ({
 		sessionId,
 		outcome,
 		indexedSeq,
 		lastSeq,
 		addedEntries,
-		...(error === undefined ? {} : { error }),
 	});
 	if (index === undefined || store.readEntryRange === undefined) return result("skipped", 0, 0);
 	let indexedSeq = 0;
