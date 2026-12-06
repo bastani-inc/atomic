@@ -57,6 +57,7 @@ import {
 	type SnapshotDeleteFailure,
 	type SnapshotDeleteManyResult,
 	type SnapshotDeleteTarget,
+	type SnapshotFolderId,
 	type SnapshotGetOptions,
 	type SnapshotGetToFileOptions,
 	type SnapshotListOptions,
@@ -1230,6 +1231,12 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			await unlink(tmpPath).catch(() => {});
 			throw error;
 		}
+	}
+
+	async rootFolderId(): Promise<SnapshotFolderId> {
+		await this.ensureRoot();
+		const { dev, ino } = this.boundRoot!;
+		return { dev, ino };
 	}
 
 	/** Overwrites and reads back one fixed probe object under the root without listing or deleting. */

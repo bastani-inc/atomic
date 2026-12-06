@@ -571,6 +571,11 @@ export interface CollectSnapshotStoreGarbageOptions {
 	readonly graceSeconds?: number;
 	/** Report candidates without acquiring locks or deleting anything. */
 	readonly dryRun?: boolean;
+	/**
+	 * Chains to treat as removed, for a dry run only: as if they had no head and none of their manifests, which is
+	 * what `removeSnapshotChain` leaves. A collection that deletes refuses it.
+	 */
+	readonly excludeChains?: ReadonlySet<string>;
 	/** Additional data keys (or sha256 hashes) that must be preserved regardless of manifests. */
 	readonly extraPinnedKeys?: ReadonlySet<string>;
 	/** Operator GC lock TTL in seconds. Default 900 s. */
@@ -816,6 +821,16 @@ export async function collectSnapshotStoreGarbage(
 		});
 	}
 	const dryRun = options.dryRun === true;
+	if (!dryRun && options.excludeChains !== undefined && options.excludeChains.size > 0) {
+		throw new SnapshotStoreError({
+			code: "invalid-setting",
+			storageUrl: store.url,
+			operation: "collectGarbage",
+			summary: "excludeChains is for dry runs only",
+			hint: "Pass dryRun: true with excludeChains, or remove the chain's head first.",
+			retryable: false,
+		});
+	}
 	if (!dryRun && options.noActiveWriters !== true && graceSeconds < MIN_SAFE_SNAPSHOT_GRACE_SECONDS) {
 		throw new SnapshotStoreError({
 			code: "invalid-setting",
@@ -1189,6 +1204,7 @@ export async function collectSnapshotStoreGarbage(
 			//    and collect EVERY manifest key reachable from head + head.history[].
 			for (const headMeta of headMetas) {
 				options.signal?.throwIfAborted();
+				if (options.excludeChains?.has(HEAD_OBJECT_KEY.exec(headMeta.key)![1]!)) continue;
 				const rawHead = await store.get(headMeta.key, { signal: options.signal });
 				if (rawHead === undefined) {
 					throw corruptMark(headMeta.key, `Chain head "${headMeta.key}" vanished during garbage collection`);
@@ -1239,6 +1255,8 @@ export async function collectSnapshotStoreGarbage(
 				options.signal?.throwIfAborted();
 				const entry = await readManifestCached(meta.key);
 				if (entry === undefined) continue;
+				// A dry run for removing a chain: the removal deletes that chain's manifests with its head.
+				if (entry.chain !== undefined && options.excludeChains?.has(entry.chain)) continue;
 				const pastGrace = graceSeconds === 0 || meta.lastModified.getTime() <= manifestGraceCutoffMs;
 				const liveChainHeadGen = entry.chain !== undefined ? liveHeadGenByChain.get(entry.chain) : undefined;
 				const supersededByLiveHead =

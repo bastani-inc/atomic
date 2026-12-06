@@ -117,7 +117,9 @@ describe.each(SURFACES)("$name --help, the parser and its reference page agree",
 		for (const [command, line] of help) {
 			const prefix = [...surface.words, ...command.split(" "), ...(POSITIONAL[command] ?? [])];
 			for (const [option, takesValue] of everyOption) {
-				const listed = line.options.get(option) ?? line.options.get(ALIASES[option] ?? "");
+				// `remove` is newer than the --snapshots-<name> spellings, which are on their way out: it takes only the plain names.
+				const listed =
+					line.options.get(option) ?? (command === "remove" ? undefined : line.options.get(ALIASES[option] ?? ""));
 				const args = [
 					...prefix,
 					option,
@@ -136,13 +138,16 @@ describe.each(SURFACES)("$name --help, the parser and its reference page agree",
 
 	it("--help names every exit status, and the user help the --snapshots-<name> spellings", async () => {
 		const text = (await run([...surface.words, "--help"])).stdout;
-		assert.match(text, /Exit status: 0 done, 1 failed, 2 usage mistake/u);
-		if (surface.words.length > 0) return;
+		if (surface.words.length > 0) {
+			assert.match(text, /Exit status: 0 done, 1 failed, 2 usage mistake/u);
+			return;
+		}
 		for (const alias of Object.keys(ALIASES)) {
 			assert.ok(text.includes(alias.replace("--snapshots-", "--")), alias);
 		}
 		assert.match(text, /--snapshots-<name>/u);
-		assert.match(text, /Exit status: 0 done, 1 failed, 2 usage mistake, 3 /u);
+		assert.match(text, /\nExit codes:\n {2}0 {2}Done, a dry run included\.\n {2}1 {2}Failed/u);
+		assert.match(text, /\n {2}2 {2}Usage mistake[^\n]*\n {2}3 {2}collect deleted nothing/u);
 	});
 });
 

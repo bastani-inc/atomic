@@ -54,6 +54,7 @@ import {
 	type SnapshotDeleteManyResult,
 	type SnapshotDeleteTarget,
 	type SnapshotEncryptionOptions,
+	type SnapshotFolderId,
 	type SnapshotGetOptions,
 	type SnapshotGetToFileOptions,
 	type SnapshotListOptions,
@@ -497,6 +498,8 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 	readonly dataObjectPrefix = KEYED_DATA_OBJECT_PREFIX;
 	/** The key ID of the configured key, as 16 hex characters: what error messages name instead of the key. */
 	readonly keyFingerprint: string;
+	/** Present only when the wrapped store has one: the folder of a local store. */
+	readonly rootFolderId?: () => Promise<SnapshotFolderId>;
 	private readonly inner: SnapshotObjectStore;
 	private readonly encryptionKey: Uint8Array;
 	private readonly keys: SnapshotEncryptionKeys;
@@ -520,6 +523,10 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		const innerWriteProbe = inner.writeProbe;
 		if (typeof innerWriteProbe === "function") {
 			this.writeProbe = (payload, signal) => innerWriteProbe.call(inner, payload, signal);
+		}
+		const innerRootFolderId = inner.rootFolderId;
+		if (typeof innerRootFolderId === "function") {
+			this.rootFolderId = () => innerRootFolderId.call(inner);
 		}
 		this.encryptionKey = new Uint8Array(encryptionKey);
 		// Plaintext cached under one key must never answer a store opened with another key or none.
