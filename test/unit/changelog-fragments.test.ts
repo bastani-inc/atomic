@@ -1,5 +1,15 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -188,6 +198,45 @@ describe("changelog fragments", () => {
 				assert.equal(existsSync(join(root, "packages", name, "changelog.d", "x.md")), false, name);
 			}
 			assert.deepEqual(collectFragments(root), []);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("a collect whose rename over one package's changelog fails finishes the earlier ones, leaves that one as it was, and finishes on the next run", () => {
+		const root = mkdtempSync(join(tmpdir(), "atomic-changelog-fragments-"));
+		try {
+			for (const name of ["a-first", "b-second"]) {
+				mkdirSync(join(root, "packages", name, "changelog.d"), { recursive: true });
+				writeFileSync(join(root, "packages", name, "CHANGELOG.md"), changelog);
+				writeFileSync(join(root, "packages", name, "changelog.d", "x.md"), `### Fixed\n\n- From ${name}\n`);
+			}
+			// As when an editor or antivirus holds b-second's changelog open: replacing it fails once.
+			let failed = false;
+			const files = {
+				writeFile: (path: string, text: string) => writeFileSync(path, text),
+				rename: (from: string, to: string) => {
+					if (!failed && to.includes("b-second")) {
+						failed = true;
+						throw Object.assign(new Error(`EBUSY: resource busy or locked, rename '${from}' -> '${to}'`), {
+							code: "EBUSY",
+						});
+					}
+					renameSync(from, to);
+				},
+			};
+			assert.throws(() => collectFragments(root, files), /EBUSY/u);
+			assert.equal(existsSync(join(root, "packages", "a-first", "changelog.d", "x.md")), false);
+			assert.match(readFileSync(join(root, "packages", "a-first", "CHANGELOG.md"), "utf8"), /- From a-first\n/u);
+			assert.equal(readFileSync(join(root, "packages", "b-second", "CHANGELOG.md"), "utf8"), changelog);
+			assert.ok(existsSync(join(root, "packages", "b-second", "changelog.d", "x.md")));
+			assert.deepEqual(readdirSync(join(root, "packages", "b-second")).sort(), ["CHANGELOG.md", "changelog.d"]);
+
+			assert.deepEqual(collectFragments(root, files), ["packages/b-second/changelog.d/x.md"]);
+			for (const name of ["a-first", "b-second"]) {
+				const text = readFileSync(join(root, "packages", name, "CHANGELOG.md"), "utf8");
+				assert.equal(text.split(`- From ${name}\n`).length - 1, 1, name);
+			}
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
