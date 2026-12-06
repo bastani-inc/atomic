@@ -897,13 +897,44 @@ function reportReceipt(value: native.ReportReceipt): C.ReportReceipt {
 		throw new Error("Invalid report disposition");
 	return { reportId: value.reportId, cursor: cursor(value.cursor), disposition: value.disposition };
 }
-/** Tasks a drain finds by searching its records before it indexes them. */
-const INDEXED_LOOKUPS = 32;
 /**
  * Projection only: native ordering remains the sole lifecycle authority. Applies the events of one drain past the
  * projection's cursor to one copy of its task list, finding each task through an index, so a drain costs one pass over
  * the records however many events it carries (#7111).
  */
+/**
+ * Where each task's record sits in a projection's task list. A drain that applies events to a list hands the map on to
+ * the list it makes, so the next drain finds its tasks without searching or indexing every record again (#7111). Only
+ * the newest list of a line of drains has a map; a list that dropped evicted records builds one when it is first used.
+ */
+const listPositions = new WeakMap<readonly C.TaskRecord[], Map<string, number>>();
+
+function positionsOf(tasks: readonly C.TaskRecord[]): Map<string, number> {
+	let positions = listPositions.get(tasks);
+	if (positions === undefined) {
+		positions = new Map();
+		for (let at = 0; at < tasks.length; at++) positions.set(tasks[at]!.ref.taskId, at);
+		listPositions.set(tasks, positions);
+	}
+	return positions;
+}
+
+/** The records of a projection that a drain's events name, or every record when the events change the whole owner. */
+function recordsTouched(projection: C.OwnerSnapshot, events: readonly C.NativeEvent[]): readonly C.TaskRecord[] {
+	const ids = new Set<string>();
+	for (const { payload } of events) {
+		if (payload.kind === "owner-closing" || payload.kind === "owner-closed") return projection.tasks;
+		ids.add(payload.kind === "task-admitted" ? payload.task.ref.taskId : payload.ref.taskId);
+	}
+	const positions = positionsOf(projection.tasks);
+	const records: C.TaskRecord[] = [];
+	for (const id of ids) {
+		const at = positions.get(id);
+		if (at !== undefined) records.push(projection.tasks[at]!);
+	}
+	return records;
+}
+
 function applyEvents(
 	current: C.OwnerSnapshot,
 	events: readonly C.NativeEvent[],
@@ -913,7 +944,6 @@ function applyEvents(
 	let last = current.cursor;
 	let tasks: (C.TaskRecord | undefined)[] | undefined;
 	let positions: Map<string, number> | undefined;
-	let lookups = 0;
 	let evicted = false;
 	for (const value of events) {
 		if (BigInt(value.cursor.sequence) <= BigInt(last.sequence)) continue;
@@ -934,21 +964,14 @@ function applyEvents(
 			state = "closed";
 			continue;
 		}
+		// The list starts as a copy of the current one, so the current list's positions hold for it.
+		positions ??= positionsOf(current.tasks);
 		if (change.kind === "task-admitted") {
 			list.push(change.task);
-			positions?.set(change.task.ref.taskId, list.length - 1);
+			positions.set(change.task.ref.taskId, list.length - 1);
 			continue;
 		}
-		// A drain of a few events finds them by search; one of many indexes the records once.
-		if (positions === undefined && ++lookups > INDEXED_LOOKUPS) {
-			positions = new Map();
-			for (let at = 0; at < list.length; at++) {
-				const task = list[at];
-				if (task !== undefined) positions.set(task.ref.taskId, at);
-			}
-		}
-		const index =
-			positions?.get(change.ref.taskId) ?? list.findIndex((task) => task?.ref.taskId === change.ref.taskId);
+		const index = positions.get(change.ref.taskId) ?? -1;
 		if (index < 0) throw new Error("Native delta references a task absent from its snapshot");
 		if (change.kind === "task-evicted") {
 			// Removed once, after the whole drain: positions stay valid meanwhile.
@@ -1016,12 +1039,13 @@ function applyEvents(
 		list[index] = timedRecord(task, launches);
 	}
 	if (tasks === undefined) return current;
-	return {
-		...current,
-		state,
-		cursor: last,
-		tasks: evicted ? tasks.filter((task): task is C.TaskRecord => task !== undefined) : (tasks as C.TaskRecord[]),
-	};
+	const next = evicted ? tasks.filter((task): task is C.TaskRecord => task !== undefined) : (tasks as C.TaskRecord[]);
+	if (positions !== undefined) {
+		// The map now describes the new list; the old list builds its own if it is ever used again.
+		listPositions.delete(current.tasks);
+		if (!evicted) listPositions.set(next, positions);
+	}
+	return { ...current, state, cursor: last, tasks: next };
 }
 /**
  * Every quarantined cleanup a drain shows, in its events first: a quarantine confirmed again before the drain is gone
@@ -1053,7 +1077,19 @@ const RECONCILE_INTERVAL_MS = 25;
  * a drain runs only on news.
  */
 const NEWS_CHECK_INTERVAL_MS = 1_000;
-const MAX_PENDING_EVENTS = 64;
+/**
+ * The least time between two drains a wake starts. Each drain that finds events copies the owner's task list and runs
+ * every consumer's reconciliation over it, so under a swarm's steady stream of events a drain per wake cost the engine
+ * thread in proportion to tasks times events (#7111); spaced drains take the events in batches instead.
+ */
+const WAKE_DRAIN_SPACING_MS = 50;
+/** How often an owner's own reconciliation looks at every record, besides the records each drain's events name. */
+const FULL_RECONCILE_INTERVAL_MS = 1_000;
+/**
+ * The most events a subscription queues for a reader of its events; past it, the reader's iterator ends at a reset. A
+ * drain spaced by {@link WAKE_DRAIN_SPACING_MS} takes the events of 50 ms at once, more than a drain per wake did.
+ */
+const MAX_PENDING_EVENTS = 256;
 /**
  * Makes the next drain of `lease` reset after its host could not apply a drain, as a wake whose callback threw does.
  * A native module loaded before an in-place update may lack the mark: its subscription then misses those events.
@@ -1067,14 +1103,20 @@ export class TaskSubscription {
 	#launches: LaunchMetadata;
 	#resource = new AsyncResource("TaskSubscription");
 	#timer?: ReturnType<typeof setTimeout>;
+	/** A drain a wake asked for, held until {@link WAKE_DRAIN_SPACING_MS} after the last drain. */
+	#wakeTimer?: ReturnType<typeof setTimeout>;
+	#lastDrainAt = Number.NEGATIVE_INFINITY;
 	#queue: C.NativeEvent[] = [];
 	#epoch = 0;
 	#next?: (value: IteratorResult<C.NativeEvent>) => void;
 	#disposed = false;
 	#snapshot: C.OwnerSnapshot;
 	#cursor: C.Cursor;
-	/** Reconciliation supplements the RFC snapshot/cursor/iterable contract with the events it applied. */
-	onReconcile: (snapshot: C.OwnerSnapshot, events: readonly C.NativeEvent[]) => void = () => {};
+	/**
+	 * Reconciliation supplements the RFC snapshot/cursor/iterable contract with the events it applied. `reset` is true
+	 * when the drain replaced the snapshot, whose changes then have no events.
+	 */
+	onReconcile: (snapshot: C.OwnerSnapshot, events: readonly C.NativeEvent[], reset?: boolean) => void = () => {};
 	#onDispose: () => void;
 	/** Whether native wakes report every change of the owner, as `watchOwnerTaskChanges` does. */
 	#wakesOnEveryChange: boolean;
@@ -1132,7 +1174,17 @@ export class TaskSubscription {
 	}
 	/** Callback payloads are authentic hints, or none when the journal already dropped the event; only the journal/snapshot is authoritative. */
 	wake(_hint: native.NativeEvent | null): void {
-		this.#resource.runInAsyncScope(() => this.drain());
+		if (this.#disposed || this.#wakeTimer) return;
+		const wait = this.#lastDrainAt + WAKE_DRAIN_SPACING_MS - performance.now();
+		if (wait <= 0) {
+			this.#resource.runInAsyncScope(() => this.drain());
+			return;
+		}
+		this.#wakeTimer = setTimeout(() => {
+			this.#wakeTimer = undefined;
+			this.#resource.runInAsyncScope(() => this.drain());
+		}, wait);
+		this.#wakeTimer.unref();
 	}
 	#arm(): void {
 		if (this.#disposed || this.#timer) return;
@@ -1159,6 +1211,7 @@ export class TaskSubscription {
 	}
 	drain(): void {
 		if (this.#disposed) return;
+		this.#lastDrainAt = performance.now();
 		const drained = this.#native.drainOwnerTasks(this.#lease);
 		if (!drained.ok) {
 			this.dispose();
@@ -1188,7 +1241,13 @@ export class TaskSubscription {
 		}
 		if (drained.value.snapshot || events.length) {
 			try {
-				this.#resource.runInAsyncScope(this.onReconcile, undefined, this.#snapshot, events);
+				this.#resource.runInAsyncScope(
+					this.onReconcile,
+					undefined,
+					this.#snapshot,
+					events,
+					drained.value.snapshot !== undefined,
+				);
 			} catch (error) {
 				this.#failure = new Error(rejectionMessage(error));
 			}
@@ -1212,6 +1271,8 @@ export class TaskSubscription {
 		this.#disposed = true;
 		if (this.#timer) clearTimeout(this.#timer);
 		this.#timer = undefined;
+		if (this.#wakeTimer) clearTimeout(this.#wakeTimer);
+		this.#wakeTimer = undefined;
 		this.#native.disposeSubscription(this.#lease);
 		if (clear) this.#queue = [];
 		this.#next?.({ done: true, value: undefined });
@@ -1328,9 +1389,16 @@ export class TaskSupervisor {
 				this.#ownerIds.set(id, owner);
 				const watched = this.watchOwnerTasks(owner);
 				if (!watched.ok) throw new Error(watched.error.message);
-				watched.value.onReconcile = (projection, events) => {
+				// A drain looks at the records its events name, and at every record when the drain reset the snapshot, the
+				// owner is closing, or a second has passed since the last full look (#7111).
+				let fullAt = Number.NEGATIVE_INFINITY;
+				watched.value.onReconcile = (projection, events, reset = true) => {
 					if (projection.state === "closed") this.#ownerIds.delete(projection.ownerId);
-					for (const record of projection.tasks) {
+					const now = performance.now();
+					const full = reset || projection.state !== "open" || now - fullAt >= FULL_RECONCILE_INTERVAL_MS;
+					if (full) fullAt = now;
+					const records = full ? projection.tasks : recordsTouched(projection, events);
+					for (const record of records) {
 						const cause =
 							record.execution.kind === "cancelling"
 								? record.execution.cause
@@ -1342,17 +1410,25 @@ export class TaskSupervisor {
 						if (task) this.#task(task).controller.abort(cause);
 					}
 					let failure: Error | undefined;
-					for (const record of projection.tasks) {
+					for (const record of records) {
 						if (record.cleanup.kind === "reaped") this.#releasePermit(ownerState, record.ref.taskId);
 						if (record.cleanup.kind === "quarantined" || record.cleanup.kind === "failed")
 							ownerState.unconfirmedCleanups.set(record.ref.taskId, record.cleanup.resources);
 						else ownerState.unconfirmedCleanups.delete(record.ref.taskId);
 					}
-					const retained = new Set(projection.tasks.map((record) => record.ref.taskId));
-					for (const [taskId, task] of [...ownerState.tasks])
-						if (!retained.has(taskId)) this.#forgetEvictedTask(ownerState, taskId, task);
+					if (full) {
+						const retained = new Set(projection.tasks.map((record) => record.ref.taskId));
+						for (const [taskId, task] of [...ownerState.tasks])
+							if (!retained.has(taskId)) this.#forgetEvictedTask(ownerState, taskId, task);
+					} else {
+						for (const { payload } of events) {
+							if (payload.kind !== "task-evicted") continue;
+							const task = ownerState.tasks.get(payload.ref.taskId);
+							if (task) this.#forgetEvictedTask(ownerState, payload.ref.taskId, task);
+						}
+					}
 					this.#notifyAdmissionWatchers(ownerState);
-					for (const { ref, resources } of quarantinedCleanups(projection, events)) {
+					for (const { ref, resources } of quarantinedCleanups({ ...projection, tasks: [...records] }, events)) {
 						if (ownerState.quarantinedTasks.has(ref.taskId)) continue;
 						ownerState.quarantinedTasks.add(ref.taskId);
 						try {
@@ -1361,7 +1437,7 @@ export class TaskSupervisor {
 							failure ??= new Error(rejectionMessage(error));
 						}
 					}
-					for (const record of projection.tasks) {
+					for (const record of records) {
 						if (
 							record.execution.kind !== "settled" ||
 							ownerState.settledTasks.has(record.ref.taskId) ||
