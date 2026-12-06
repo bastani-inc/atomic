@@ -38,6 +38,7 @@ export type GhPrVerification = {
 };
 
 export const DEFAULT_RELEASE_DOCS_BASE_BRANCH = "main";
+const RELEASE_DOCS_REPOSITORY = "bastani-inc/atomic";
 
 const repoRoot = (): string => process.cwd();
 
@@ -202,15 +203,28 @@ export const findMissingOrEmptyUpdateArtifacts = (artifacts: readonly UpdateArti
 
 export const verifyReleaseDocsPr = (
 	currentBranch: string,
+	expectedHead: string,
 	baseBranch = DEFAULT_RELEASE_DOCS_BASE_BRANCH,
 	cwd = repoRoot(),
 	runner: CommandRunner = runCommandResult,
 ): GhPrVerification => {
+	if (!/^[0-9a-f]{40}$/u.test(expectedHead)) {
+		return { ok: false, error: true, summary: "Expected a full lowercase SHA for the commit pushed for this PR." };
+	}
+	const head = runner("git", ["rev-parse", "HEAD"], cwd);
+	if (!head.ok || !/^[0-9a-f]{40}$/u.test(head.output)) {
+		return { ok: false, error: true, summary: `Unable to read the local HEAD to verify the docs PR: ${head.output}` };
+	}
+	if (head.output !== expectedHead) {
+		return { ok: false, summary: `Local HEAD is ${head.output}, not the pushed docs commit ${expectedHead}.` };
+	}
 	const result = runner(
 		"gh",
 		[
 			"pr",
 			"list",
+			"--repo",
+			RELEASE_DOCS_REPOSITORY,
 			"--head",
 			currentBranch,
 			"--base",
@@ -218,11 +232,9 @@ export const verifyReleaseDocsPr = (
 			"--state",
 			"open",
 			"--json",
-			"url,headRefName,baseRefName,state",
+			"url,headRefName,headRefOid,headRepository,baseRefName,state",
 			"--limit",
-			"1",
-			"--jq",
-			".[0]",
+			"100",
 		],
 		cwd,
 	);
@@ -238,13 +250,16 @@ export const verifyReleaseDocsPr = (
 	type GhPrRecord = {
 		url?: string;
 		headRefName?: string;
+		headRefOid?: string;
+		headRepository?: { nameWithOwner?: string };
 		baseRefName?: string;
 		state?: string;
 	};
 
-	let parsed: GhPrRecord | null;
+	let parsed: GhPrRecord[];
 	try {
-		parsed = JSON.parse(result.output || "null") as GhPrRecord | null;
+		parsed = JSON.parse(result.output) as GhPrRecord[];
+		if (!Array.isArray(parsed)) throw new Error("Expected a list of pull requests.");
 	} catch (error) {
 		const detail = error instanceof Error ? error.message : String(error);
 		return {
@@ -254,21 +269,27 @@ export const verifyReleaseDocsPr = (
 		};
 	}
 
-	const ok =
-		parsed !== null &&
-		parsed.headRefName === currentBranch &&
-		parsed.baseRefName === baseBranch &&
-		parsed.state === "OPEN" &&
-		typeof parsed.url === "string" &&
-		parsed.url.length > 0;
-
-	const url = parsed?.url;
+	const matches = parsed.filter(
+		(pr) =>
+			pr?.headRefName === currentBranch &&
+			pr.headRefOid === expectedHead &&
+			pr.headRepository?.nameWithOwner === RELEASE_DOCS_REPOSITORY &&
+			pr.baseRefName === baseBranch &&
+			pr.state === "OPEN" &&
+			typeof pr.url === "string" &&
+			pr.url.length > 0,
+	);
+	const [match] = matches;
+	if (matches.length !== 1 || !match?.url) {
+		return {
+			ok: false,
+			summary: `Expected one open PR in ${RELEASE_DOCS_REPOSITORY} from ${currentBranch} at ${expectedHead} to ${baseBranch}; found ${matches.length}.`,
+		};
+	}
 	return {
-		ok,
-		url,
-		summary: ok
-			? `Verified open PR ${url} from ${currentBranch} to ${baseBranch}.`
-			: `gh did not return an open PR matching head=${currentBranch} and base=${baseBranch}: ${result.output || "null"}`,
+		ok: true,
+		url: match.url,
+		summary: `Verified open PR ${match.url} from ${currentBranch} to ${baseBranch}.`,
 	};
 };
 
