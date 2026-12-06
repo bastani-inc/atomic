@@ -183,7 +183,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 				const plain = await run(command);
 				assert.equal(plain.code, 1);
 				assert.equal(plain.stdout, "");
-				assert.equal(plain.stderr, `Error: ${expected}`);
+				assert.equal(plain.stderr, `Error (${refusal.code}): ${expected}`);
 				assert.doesNotMatch(plain.stderr, /force: true/u);
 
 				const json = await run([...command, "--json"]);
@@ -214,7 +214,10 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			});
 			const plain = await run(command);
 			assert.equal(plain.code, 1);
-			assert.equal(plain.stderr, `Error: ${unconfirmed(`atomic snapshots ${command.join(" ")} --force`)}.`);
+			assert.equal(
+				plain.stderr,
+				`Error (chain-conflict): ${unconfirmed(`atomic snapshots ${command.join(" ")} --force`)}.`,
+			);
 		}
 	});
 
@@ -436,7 +439,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			vi.spyOn(process, "cwd").mockReturnValue(worktree);
 			restore.outcome = { status: "current", snapshotId: "s", chain: "c1", generation: 1, baseId: "b" };
 			const expected = (command: string) =>
-				`Error: Your shell is inside the worktree ${worktree}, so its image can't be detached for this. Run it from outside instead: \`cd ${dirname(worktree)} && atomic snapshots ${command}\`.`;
+				`Error (busy): Your shell is inside the worktree ${worktree}, so its image can't be detached for this. Run it from outside instead: \`cd ${dirname(worktree)} && atomic snapshots ${command}\`.`;
 
 			const rollback = await runSnapshotsCommand(["rollback", "--chain", "c1", "--generation", "1"], {
 				cwd: worktree,
@@ -460,7 +463,10 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			assert.equal(restored, 1);
 			const error = (JSON.parse(json.join("\n")) as { error: { code: string; message: string } }).error;
 			assert.equal(error.code, "busy");
-			assert.equal(`Error: ${error.message}`, expected(`restore --chain c1 --json --into ${worktree}`));
+			assert.equal(
+				`Error (${error.code}): ${error.message}`,
+				expected(`restore --chain c1 --json --into ${worktree}`),
+			);
 		},
 	);
 

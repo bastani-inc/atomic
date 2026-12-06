@@ -166,6 +166,11 @@ function parseGenerationValue(args: readonly string[], index: number, flag: stri
 	return Number(raw);
 }
 
+/** An error's human line: `Error (code): message`, or `Error: message` for an error without a stable code. */
+function errorLine(code: string, message: string): string {
+	return code === "error" ? `Error: ${message}` : `Error (${code}): ${message}`;
+}
+
 function errorPayload(error: unknown): {
 	readonly code: string;
 	readonly message: string;
@@ -504,7 +509,7 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 		const payload = errorPayload(error);
 		const message = commandLineText(payload.message, args);
 		if (args.includes("--json")) out(JSON.stringify({ error: { ...payload, message } }, null, 2));
-		else errOut(`Error: ${message}`);
+		else errOut(errorLine(payload.code, message));
 		return 1;
 	}
 }
@@ -530,7 +535,7 @@ async function runSnapshotsSubcommand(
 	const reportFailure = (error: unknown, asJson: boolean): number => {
 		const payload = errorPayload(error);
 		if (asJson) out(cliJson({ error: payload }));
-		else errOut(`Error: ${cliText(payload.message)}`);
+		else errOut(errorLine(payload.code, cliText(payload.message)));
 		return 1;
 	};
 

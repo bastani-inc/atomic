@@ -1174,7 +1174,7 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 			`Chain never-saved has no snapshots in ${ws.storageUrl}, so nothing was restored. Check the chain ID ` +
 			"(`atomic snapshots list --chain never-saved`) and snapshots.storage.";
 		const none = await cli(ws, ["restore", "--chain", "never-saved"], { cwd: join(ws.root, "wt-f"), env });
-		assert.deepEqual(none, { code: 1, out: [], err: [`Error: ${nothing}`] });
+		assert.deepEqual(none, { code: 1, out: [], err: [`Error (no-chain): ${nothing}`] });
 		const noneJson = await cli(ws, ["restore", "--json", "--chain", "never-saved", "--into", join(ws.root, "wt-f")], {
 			env,
 		});
@@ -1213,7 +1213,7 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 		assert.equal(elsewhere.code, 1, elsewhere.out.join("\n"));
 		assert.deepEqual(elsewhere.out, []);
 		assert.deepEqual(elsewhere.err, [
-			`Error: Generation 1 is older than the head of chain c1 (generation 2), and restore only brings back the head; nothing was restored and the chain was not changed. To look at generation 1, or keep working from it on a new chain, run \`atomic snapshots fork --from-chain c1 --generation 1 --into ${quoteShellWord(cwdB)}\`. To move chain c1 back to it on purpose, run \`atomic snapshots rollback --generation 1 --worktree <worktree>\`.`,
+			`Error (generation-not-head): Generation 1 is older than the head of chain c1 (generation 2), and restore only brings back the head; nothing was restored and the chain was not changed. To look at generation 1, or keep working from it on a new chain, run \`atomic snapshots fork --from-chain c1 --generation 1 --into ${quoteShellWord(cwdB)}\`. To move chain c1 back to it on purpose, run \`atomic snapshots rollback --generation 1 --worktree <worktree>\`.`,
 		]);
 		const elsewhereJson = await cli(ws, ["restore", "--json", "--chain", "c1", "--generation", "1", "--into", cwdB], {
 			env,
@@ -2073,7 +2073,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		assert.deepEqual(forkFailure, {
 			code: 1,
 			out: [],
-			err: ['Error: Source chain "never-saved" has no snapshots to fork.'],
+			err: ['Error (base-unavailable): Source chain "never-saved" has no snapshots to fork.'],
 		});
 		const forkFailureJson = await cli(
 			ws,
