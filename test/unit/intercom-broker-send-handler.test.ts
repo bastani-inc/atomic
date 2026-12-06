@@ -1700,3 +1700,68 @@ test("a retry whose earlier attempt's record could not be saved is told the outc
 	);
 	assert.equal(writes.filter(({ socket }) => socket === recipientSocket).length, 1);
 });
+
+test("a send whose recipient leaves the sender's group while its delivery record commits is refused, not forwarded, and can be sent again", async () => {
+	const { mkdtempSync, rmSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const { setSessionGroups } = await import("../../packages/intercom/broker/group-membership.js");
+	const dir = mkdtempSync(join(tmpdir(), "intercom-send-reach-"));
+	const cache = new DeliveredMessageCache(undefined, undefined, join(dir, "delivered.sqlite"));
+	try {
+		const senderSocket = {} as net.Socket;
+		const recipientSocket = {} as net.Socket;
+		const sender = session("sender", "sender", senderSocket);
+		const recipient = session("recipient", "recipient", recipientSocket);
+		const sessions = new Map([
+			[sender.info.id, sender],
+			[recipient.info.id, recipient],
+		]);
+		const writes: Array<{ socket: net.Socket; message: BrokerMessage }> = [];
+		const send = () =>
+			handleBrokerSend(
+				senderSocket,
+				{ type: "send", to: "recipient", message: message("moved") },
+				sender.info.id,
+				sessions,
+				cache,
+				(socket, outgoing) => {
+					writes.push({ socket, message: outgoing });
+					return true;
+				},
+				new SupervisorChannelCache(),
+				new PendingQuestionIndex(),
+			);
+		const received = () =>
+			writes.flatMap(({ socket, message: frame }) =>
+				socket === recipientSocket && frame.type === "message" ? [frame.message.id] : [],
+			);
+		const answers = () =>
+			writes.flatMap(({ socket, message: frame }) =>
+				socket === senderSocket && "messageId" in frame ? [frame] : [],
+			);
+
+		send();
+		// The recipient leaves the group the send was checked against while its record is being saved.
+		setSessionGroups(recipient.info, new Set(["elsewhere"]));
+		await cache.durable();
+		assert.deepEqual(received(), [], "nothing reaches a recipient the sender no longer reaches");
+		const refused = answers()[0];
+		assert.equal(refused?.type, "delivery_failed");
+		assert.match(refused?.type === "delivery_failed" ? refused.reason : "", /different intercom group/);
+
+		// Nothing went out, so the same message can be sent again once the recipient is back in reach.
+		setSessionGroups(recipient.info, new Set(["default"]));
+		send();
+		await cache.durable();
+		assert.deepEqual(received(), ["moved"]);
+		await cache.durable();
+		assert.deepEqual(
+			answers().map((frame) => frame.type),
+			["delivery_failed", "delivered"],
+		);
+	} finally {
+		cache.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

@@ -1181,7 +1181,26 @@ export function handleBrokerSend(
 		});
 		return;
 	}
+	// A send allowed because the sender reaches the recipient's groups: checked again as it is forwarded, after its
+	// record is durable, since a session can leave a group meanwhile without ending its connection.
+	const allowedByReach = !bypass && !crossesGroups;
 	const forward = (): void => {
+	if (sessions.get(target.info.id) !== target) {
+		// The recipient's registration ended or was replaced while the record was saved: nothing is written to it.
+		failDelivery();
+		return;
+	}
+	if (allowedByReach && !reachesSession(fromSession, target.info)) {
+		if (reservation === "recorded") deliveredMessages.forget(message.id, signature);
+		if (message.replyTo !== undefined) pendingQuestions.unmarkReplied(fromSession.info.id, target.info.id, message.replyTo);
+		write(socket, {
+			type: "delivery_failed",
+			messageId: message.id,
+			attemptId,
+			reason: fromSession.reach !== undefined ? outsideReachReason(fromSession.reach) : "Target session is in a different intercom group",
+		});
+		return;
+	}
 	if (message.expectsReply === true && clientMessage.resolveReplyTarget === true && attemptId !== undefined)
 		write(socket, { type: "question_target", messageId: message.id, attemptId, sessionId: target.info.id });
     // Taken as the message is handed over: its receipt opens nothing once every registration of the sender ended since,
