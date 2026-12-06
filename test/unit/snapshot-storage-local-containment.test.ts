@@ -1,5 +1,18 @@
 import assert from "node:assert/strict";
-import { chmod, lstat, mkdir, mkdtemp, readdir, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import {
+	chmod,
+	lstat,
+	mkdir,
+	mkdtemp,
+	readdir,
+	readlink,
+	realpath,
+	rename,
+	rm,
+	symlink,
+	unlink,
+	writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { join } from "node:path";
@@ -307,6 +320,35 @@ describe("local snapshot store keeps every key inside its folder", () => {
 		assert.deepEqual(await listTree(rootDir), []);
 		await store.close();
 	});
+
+	it.skipIf(process.platform !== "linux")(
+		"releases the root folder when closed during its first use, and refuses operations after close",
+		async () => {
+			const realRoot = async (): Promise<number> => {
+				const target = await realpath(rootDir);
+				let held = 0;
+				for (const fd of await readdir("/proc/self/fd")) {
+					if ((await readlink(`/proc/self/fd/${fd}`).catch(() => "")) === target) held += 1;
+				}
+				return held;
+			};
+			const isClosed = (error: unknown): boolean =>
+				error instanceof SnapshotStoreError && error.code === "unreachable" && !error.retryable;
+			const store = new LocalSnapshotObjectStore(rootDir);
+			const listing = store.listPage("");
+			await store.close();
+			await assert.rejects(listing, isClosed);
+			assert.equal(await realRoot(), 0, "close() releases a folder bound by an operation still starting");
+			await assert.rejects(() => store.head(dataObjectKey("a".repeat(64))), isClosed);
+			assert.equal(await realRoot(), 0, "an operation after close() opens nothing");
+
+			const used = new LocalSnapshotObjectStore(rootDir);
+			await used.listPage("");
+			assert.equal(await realRoot(), 1);
+			await used.close();
+			assert.equal(await realRoot(), 0);
+		},
+	);
 
 	it("checks a key's path again after a long upload, before publishing the object", async () => {
 		const outside = join(tempDir, "outside");

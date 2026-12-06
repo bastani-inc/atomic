@@ -217,6 +217,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	readonly rootDir: string;
 	private boundRoot?: BoundDirectory;
 	private rootBinding?: Promise<BoundDirectory>;
+	private closed = false;
 
 	constructor(rootDir: string, canonicalUrl?: string) {
 		this.rootDir = resolve(rootDir);
@@ -231,11 +232,14 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	 * into a link since is refused.
 	 */
 	private async ensureRoot(): Promise<string> {
+		if (this.closed) throw this.closedError();
 		this.rootBinding ??= this.bindRoot().catch((error: unknown) => {
 			this.rootBinding = undefined;
 			throw error;
 		});
 		const bound = await this.rootBinding;
+		// close() may have released the folder while it was being bound; it is no longer pinned.
+		if (this.closed) throw this.closedError();
 		let st: import("node:fs").BigIntStats;
 		try {
 			st = await lstat(bound.path, { bigint: true });
@@ -253,6 +257,16 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		if (bound === undefined) throw this.rootReplacedError();
 		this.boundRoot = bound;
 		return bound;
+	}
+
+	private closedError(): SnapshotStoreError {
+		return new SnapshotStoreError({
+			code: "unreachable",
+			storageUrl: this.url,
+			summary: `Local snapshot storage folder ${this.rootDir} was used after its store was closed`,
+			hint: "Open the store again with openSnapshotObjectStore() to keep using it.",
+			retryable: false,
+		});
 	}
 
 	private rootReplacedError(): SnapshotStoreError {
@@ -1108,8 +1122,11 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		}
 	}
 
+	/** Releases the bound root folder, waiting for a first use still binding it; later operations are refused. */
 	async close(): Promise<void> {
-		this.boundRoot?.release();
+		this.closed = true;
+		const bound = await this.rootBinding?.catch(() => undefined);
+		bound?.release();
 	}
 
 	/**
