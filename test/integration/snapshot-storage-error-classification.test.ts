@@ -1382,7 +1382,7 @@ describe("snapshot storage error classification", () => {
 			const permissionsStore = await openAzure(permissions.url);
 			const refused = described(await rejection(() => permissionsStore.get("manifests/a.json")));
 			assert.equal(refused.code, "access-denied");
-			assert.equal(refused.summary, `The snapshot credential was refused during get on ${target}`);
+			assert.equal(refused.summary, `The snapshot credential was refused while reading ${target}`);
 			assert.equal(
 				refused.hint,
 				"The credential is not expired, so check that its prefix scope and permissions match snapshots.storage.",
