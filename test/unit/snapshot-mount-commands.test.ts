@@ -733,6 +733,35 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 			snapshotErrorWith("io", `Failed to mount VHDX "${imagePath}" at "${mountPoint}": FOREIGN\tD:\\other`),
 		);
 	});
+
+	test("a detach that another program interrupts by opening the image is busy, names that program, and says nothing was saved", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const controller = createDefaultMountController("win32");
+		const context = { imagePath: "C:\\images\\wt.vhdx", mountPoint: "C:\\work\\wt", format: "vhdx-ntfs" as const };
+
+		respond("powershell.exe", { code: 9, stdout: "IMAGE_IN_USE\nHOLDER\t4242\tbackup.exe\n" });
+		await assert.rejects(
+			controller.unmount(context),
+			snapshotErrorWith(
+				"busy",
+				'Nothing was saved: Windows couldn\'t finish detaching the worktree at "C:\\work\\wt", because another program (backup.exe (pid 4242)) opened its image "C:\\images\\wt.vhdx" meanwhile. Close that program, such as a backup or sync tool, then save again.',
+				true,
+			),
+		);
+		// The script tells a sharing violation by its HRESULT, which reads the same in every display language.
+		assert.ok(lastScript().includes("-like 'HRESULT 0x80070020,*'"), lastScript());
+		assert.ok(lastScript().includes("[AtomicWorktreeVolume]::Holders(@($img))"), lastScript());
+
+		respond("powershell.exe", { code: 9, stdout: "IMAGE_IN_USE\n" });
+		await assert.rejects(
+			controller.unmount(context),
+			snapshotErrorWith(
+				"busy",
+				'Nothing was saved: Windows couldn\'t finish detaching the worktree at "C:\\work\\wt", because another program opened its image "C:\\images\\wt.vhdx" meanwhile. Close that program, such as a backup or sync tool, then save again.',
+				true,
+			),
+		);
+	});
 });
 
 describe.skipIf(process.platform === "win32")("macOS mount controller commands", () => {
