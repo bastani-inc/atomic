@@ -950,6 +950,76 @@ export const legacyBackgroundSweepCases: readonly LegacySweepCase[] = [
 		},
 	},
 	{
+		name: "a long entry written in place of the one a pass read, with the same id and number of chunks, keeps its chunks",
+		async run(open) {
+			const store = await open();
+			const now = Date.now();
+			await store.session("s", iso(now - 72 * HOUR_MS));
+			await store.entry("s", 1, legacySnapshot("s1", null, T, { big: "a".repeat(80) }), { chunked: true });
+			await store.entry("s", 2, legacySnapshot("s2", "s1", T));
+			// Same id and parent, so the same stub in the entry's row, and two chunks again; only the chunks differ.
+			const replacement = legacySnapshot("s1", null, T, { snapshotId: "snap-new", big: "b".repeat(80) });
+			const full = Buffer.from(JSON.stringify(replacement), "utf8");
+			const middle = Math.floor(full.byteLength / 2);
+			// Between the pass's read and its rewrite of the first entry, a writer replaces that entry.
+			let replaced = false;
+			const replaceFirst = async (tx: SqliteExecutor) => {
+				replaced = true;
+				await tx.run(`UPDATE ${store.table("entries")} SET chunks = 2 WHERE session_id = ? AND seq = ?`, "s", 1);
+				await tx.run(`DELETE FROM ${store.table("entryChunks")} WHERE session_id = ? AND seq = ?`, "s", 1);
+				for (const [idx, part] of [full.subarray(0, middle), full.subarray(middle)].entries()) {
+					await tx.run(
+						`INSERT INTO ${store.table("entryChunks")} (session_id, seq, idx, data) VALUES (?, ?, ?, ?)`,
+						"s",
+						1,
+						idx,
+						new Uint8Array(part),
+					);
+				}
+			};
+			const entries = store.table("entries");
+			const touchesEntry = (sql: string) =>
+				sql.startsWith(`UPDATE ${entries} SET entry_json`) ||
+				sql.startsWith(`SELECT entry_id, entry_json, chunks FROM ${entries}`);
+			const hookedTx = (tx: SqliteExecutor): SqliteExecutor => ({
+				exec: (sql) => tx.exec(sql),
+				get: async (sql, ...params) => {
+					if (!replaced && touchesEntry(sql)) await replaceFirst(tx);
+					return tx.get(sql, ...params);
+				},
+				all: (sql, ...params) => tx.all(sql, ...params),
+				run: async (sql, ...params) => {
+					if (!replaced && touchesEntry(sql)) await replaceFirst(tx);
+					return tx.run(sql, ...params);
+				},
+			});
+			const hookedDb: SqliteDatabase = Object.assign(Object.create(Object.getPrototypeOf(store.db)), store.db, {
+				transaction: <R>(fn: (tx: SqliteExecutor) => Promise<R>, options?: SqliteTransactionOptions) =>
+					store.db.transaction((tx) => fn(hookedTx(tx)), options),
+			});
+			const hooked = createLegacySqlSweepAdapter(hookedDb, { prefix: store.prefix });
+			const pass = () => sweepLegacySnapshotsBackgroundInSql(hooked, { quietWindowMs: 0, lookIntervalMs: 0 });
+			assert.equal((await pass()).tombstonedEntries, 0, "the first look");
+
+			const result = await pass();
+			assert.equal(replaced, true);
+			assert.equal(result.tombstonedEntries, 1, "only the entry still as read is replaced");
+			assert.deepEqual(await store.entryAt("s", 1), { type: "worktree_snapshot", id: "s1", parentId: null });
+			const chunks = await store.rows<SqliteRow & { idx: number | string; data: Uint8Array }>(
+				"entryChunks",
+				"session_id = ? AND seq = ?",
+				"s",
+				1,
+			);
+			const written = chunks
+				.sort((a, b) => Number(a.idx) - Number(b.idx))
+				.map((chunk) => Buffer.from(chunk.data).toString("utf8"))
+				.join("");
+			assert.deepEqual(JSON.parse(written), replacement);
+			assert.deepEqual(await store.entryAt("s", 2), tombstone("s2", "s1", T));
+		},
+	},
+	{
 		name: "a session is cleared once the quiet window has passed on the database clock between two looks that find it unchanged",
 		async run(open) {
 			const store = await open();

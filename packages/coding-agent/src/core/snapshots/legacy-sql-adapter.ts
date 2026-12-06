@@ -260,9 +260,10 @@ export function createLegacySqlSweepAdapter(
 			for (const row of rows) {
 				const seq = Number(row.seq);
 				let rawJson = row.entry_json;
+				let chunkedJson: string | null | undefined;
 				if (hasEntryChunksTable && Number(row.chunks ?? 0) > 0) {
-					const reassembled = await reassembleChunkedEntryJson(tx, tEntryChunks, row.session_id, seq);
-					if (reassembled !== undefined) rawJson = reassembled;
+					chunkedJson = (await reassembleChunkedEntryJson(tx, tEntryChunks, row.session_id, seq)) ?? null;
+					if (chunkedJson !== null) rawJson = chunkedJson;
 				}
 				let parsed: unknown;
 				try {
@@ -278,7 +279,12 @@ export function createLegacySqlSweepAdapter(
 					id: typeof obj.id === "string" ? obj.id : row.entry_id,
 					parentId: typeof obj.parentId === "string" ? obj.parentId : null,
 					timestamp: typeof obj.timestamp === "string" ? obj.timestamp : new Date(0).toISOString(),
-					stored: { entryId: row.entry_id, json: row.entry_json, chunks: Number(row.chunks ?? 0) },
+					stored: {
+						entryId: row.entry_id,
+						json: row.entry_json,
+						chunks: Number(row.chunks ?? 0),
+						...(chunkedJson === undefined ? {} : { chunkedJson }),
+					},
 				});
 			}
 			return matched;
@@ -288,6 +294,26 @@ export function createLegacySqlSweepAdapter(
 		const rewriteEntryToTombstone = async (row: LegacyEntryRow, tombstoneJson: string): Promise<boolean> => {
 			const hasChunks = await entriesHasChunks();
 			const stored = row.stored;
+			// A chunked entry's row holds only a stub of its id and type, which an entry written in its place with the same
+			// id keeps: its chunks are compared too, with the row locked on PostgreSQL, so a writer replacing the entry
+			// either finished before they are read, and they differ, or waits until this transaction commits.
+			if (stored?.chunkedJson !== undefined) {
+				const current = await tx.get<SqliteRow & { entry_id: string; entry_json: string; chunks: number | string }>(
+					`SELECT entry_id, entry_json, chunks FROM ${tEntries} WHERE session_id = ? AND seq = ? LIMIT 1${dialect.lockClause("update")}`,
+					row.sessionId,
+					row.seq,
+				);
+				if (
+					current === undefined ||
+					current.entry_id !== stored.entryId ||
+					current.entry_json !== stored.json ||
+					Number(current.chunks) !== stored.chunks ||
+					((await reassembleChunkedEntryJson(tx, tEntryChunks, row.sessionId, row.seq)) ?? null) !==
+						stored.chunkedJson
+				) {
+					return false;
+				}
+			}
 			const result = await tx.run(
 				`UPDATE ${tEntries} SET entry_json = ?${hasChunks ? ", chunks = 0" : ""} WHERE session_id = ? AND seq = ?${
 					stored === undefined ? "" : ` AND entry_id = ? AND entry_json = ?${hasChunks ? " AND chunks = ?" : ""}`
