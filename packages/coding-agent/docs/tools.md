@@ -106,7 +106,7 @@ The following call waits up to 15 seconds on a running history task:
 When you read a past session, leaving out `wait` or using `wait: { kind: "foreground" }` waits up to 10 seconds by default. If the read takes longer, it keeps running and returns a task ID. Use `wait: { kind: "background" }` to get a task ID right away, or `wait: { budgetMs: 5000 }` to wait up to five seconds (string decimals such as `"5000"` also work). Passing `null` for optional fields is the same as leaving them out.
 
 <Note>
-Background `history-N` tasks are process-local: unlike shell tasks, they don't appear in `/tasks`, and they cancel without a completion notice if the session closes or `/reload` runs. See [Slow history searches](/sessions#slow-history-searches) and [Background tasks](/background-tasks).
+Background `history-N` tasks are process-local: unlike shell tasks, they don't appear in `/tasks`, and they cancel without a completion notice if the session closes or `/reload` runs. `/reload` also stops the session's background shells. See [Slow history searches](/sessions#slow-history-searches) and [Background tasks](/background-tasks).
 </Note>
 
 Reading a directory returns a depth-2 tree sorted by most-recent modification time (with sizes and ages). It prunes `.git` and `node_modules` and caps each child directory at 12 entries while preserving the oldest shown entry with an elision marker.
