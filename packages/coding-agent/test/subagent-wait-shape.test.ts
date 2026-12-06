@@ -72,6 +72,10 @@ test("a subagent wait leaves out the fields a wait doesn't use, a launch with a 
 			prepare(tool, { action: "wait", agent: "worker", task: "Review the diff", id: "", budgetMs: 1000 }),
 			{ agent: "worker", task: "Review the diff" },
 		);
+		assert.deepEqual(
+			prepare(tool, { action: "wait", tasks: [{ agent: "worker", task: "Review the diff" }], id: "" }),
+			{ tasks: [{ agent: "worker", task: "Review the diff" }] },
+		);
 		assert.match(rejection(tool, { action: "wait", agent: "worker" }), /^Invalid subagent wait: id is required\. /);
 		// action: "wait" and a task ID both ask for the wait; the launch fields beside them are left out.
 		assert.deepEqual(
@@ -98,11 +102,13 @@ test("a subagent call with a task ID and no action waits, or is refused when it 
 		);
 		// An explicit management action keeps its own meaning, and a launch with a blank id launches.
 		assert.deepEqual(prepare(tool, { action: "status", id: "task-1-0-2" }), { action: "status", id: "task-1-0-2" });
-		assert.deepEqual(prepare(tool, { agent: "worker", task: "Review the diff", id: "" }), {
-			agent: "worker",
-			task: "Review the diff",
-			id: "",
-		});
+		for (const id of ["", "   "]) {
+			assert.deepEqual(prepare(tool, { agent: "worker", task: "Review the diff", id }), {
+				agent: "worker",
+				task: "Review the diff",
+				id,
+			});
+		}
 	}
 });
 

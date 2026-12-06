@@ -323,7 +323,11 @@ function ambiguousError(
  * The error for a wait without a usable task ID, or with an `action` other than "wait". It names every problem at
  * once and shows the call that starts the tool's own work.
  */
-function waitModeError(args: Record<string, unknown>, spec: WaitActionSpec, startCall: string): Error | undefined {
+function waitModeError(
+	args: Record<string, unknown>,
+	spec: WaitActionSpec,
+	startCall: string | undefined,
+): Error | undefined {
 	const problems: string[] = [];
 	if (Object.hasOwn(args, "action") && args.action !== "wait") problems.push('action must be "wait"');
 	if (!Object.hasOwn(args, "id") || isBlank(args.id)) problems.push("id is required");
@@ -331,7 +335,8 @@ function waitModeError(args: Record<string, unknown>, spec: WaitActionSpec, star
 	// A budget alone is checked where the wait is prepared, which names its own fix.
 	if (problems.length === 0) return undefined;
 	if (!isValidWaitActionBudget(args.budgetMs)) problems.push(`budgetMs must be ${BUDGET_FORMS}`);
-	return new Error(`Invalid ${spec.waitLabel}: ${problems.join("; ")}. ${waitUsage(spec)} ${startCall}`);
+	const usage = startCall === undefined ? waitUsage(spec) : `${waitUsage(spec)} ${startCall}`;
+	return new Error(`Invalid ${spec.waitLabel}: ${problems.join("; ")}. ${usage}`);
 }
 
 /**
@@ -356,9 +361,9 @@ export function prepareWaitAction<T extends object>(args: T, spec: WaitActionSpe
 		throw ambiguousError(given, spec, spec.waitLabel, launchKeys, "new work");
 	}
 	const startCall =
-		callKeys.size > 0 && spec.toolName !== undefined
+		callKeys.size > 0
 			? `To start new work instead, leave out action, id and budgetMs and pass ${[...callKeys].join(" or ")}.`
-			: "";
+			: undefined;
 	const error = waitModeError(given, spec, startCall);
 	if (error) throw error;
 	const known = new Set(spec.knownKeys ?? []);
