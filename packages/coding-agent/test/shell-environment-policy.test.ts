@@ -260,6 +260,27 @@ describe.runIf(process.platform !== "win32")("a session's commands under shellEn
 		});
 	}
 
+	test.runIf(process.platform === "linux")(
+		"a variable the policy drops never reaches the shell that launches a command, so the loader never sees it",
+		async () => {
+			const savedDebug = process.env.LD_DEBUG;
+			harness = await createHarness({
+				cwd: sandbox,
+				settings: { loadShellStartupFiles: false, shellEnvironmentPolicy: { exclude: ["LD_DEBUG"] } },
+			});
+			try {
+				// glibc's loader prints to stderr for every program a process with LD_DEBUG starts.
+				process.env.LD_DEBUG = "libs";
+				const result = await bashTool(harness.session).execute("probe", { command: `echo "$\{LD_DEBUG-unset}"` });
+
+				assert.equal(text(result), "unset\n");
+			} finally {
+				if (savedDebug === undefined) delete process.env.LD_DEBUG;
+				else process.env.LD_DEBUG = savedDebug;
+			}
+		},
+	);
+
 	test("includeOnly keeps only its matches, and Atomic's session variables still come after it", async () => {
 		harness = await createHarness({
 			cwd: sandbox,
