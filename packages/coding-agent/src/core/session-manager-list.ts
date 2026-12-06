@@ -2,7 +2,7 @@ import type { AgentMessage } from "@bastani/atomic-agent-core";
 import type { Message, TextContent } from "@bastani/atomic-ai/compat";
 import type { Stats } from "fs";
 import { readdir, readFile, stat } from "fs/promises";
-import { basename, dirname, join } from "path";
+import { basename, join } from "path";
 import { getSessionsDir } from "../config.js";
 import { yieldToEventLoopIfSlow } from "../utils/event-loop.ts";
 import { pathExists as exists } from "../utils/path-exists.ts";
@@ -335,16 +335,15 @@ export async function listProjectSessions(
 	signal?: AbortSignal,
 ): Promise<SessionInfo[]> {
 	const dir = sessionDir ? normalizePath(sessionDir) : await getDefaultSessionDirAsync(cwd);
-	// The default folder holds this cwd's sessions only. The folder earlier versions gave this cwd, read with it, and any
-	// other folder can hold other projects' sessions too (#7101): those list the sessions recorded for this cwd.
+	// The default folder is read with the folder earlier versions gave this cwd (#7101). Any folder can hold other
+	// projects' sessions, the earlier one by its name and any other by a caller's choice: only this cwd's are listed.
 	const earlier = sessionDir === undefined ? getLegacySessionDirPath(cwd) : getLegacySessionDirFor(dir, cwd);
-	const filtered = (session: SessionInfo) => earlier === undefined || dirname(session.path) === earlier;
 	const matchesCwd = createSessionCwdMatcherAsync(resolvePath(cwd));
 	const matching = new Set<string>();
 	const inspect = async (session: SessionInfo) => {
-		if (filtered(session) && (await matchesCwd(resolvePath(session.cwd)))) matching.add(session.path);
+		if (await matchesCwd(resolvePath(session.cwd))) matching.add(session.path);
 	};
-	const include = (session: SessionInfo) => !filtered(session) || matching.has(session.path);
+	const include = (session: SessionInfo) => matching.has(session.path);
 	const progress: SessionListProgress | undefined = onProgress
 		? (loaded, total, partial) => onProgress(loaded, total, partial?.filter(include))
 		: undefined;

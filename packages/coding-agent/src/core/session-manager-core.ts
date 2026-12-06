@@ -3611,15 +3611,20 @@ export class SessionManager {
 		const found = await SessionManager.findByIdIn(cwd, id, sessionDir);
 		// A session saved before #7101 can be in the folder earlier versions gave `cwd`.
 		const earlier = sessionDir === undefined ? undefined : getLegacySessionDirFor(sessionDir, cwd);
-		if (found !== undefined || earlier === undefined || !(await pathExists(earlier))) return found;
-		return SessionManager.findByIdIn(cwd, id, earlier);
+		return found !== undefined || earlier === undefined ? found : SessionManager.findByIdIn(cwd, id, earlier);
 	}
 
 	private static async findByIdIn(cwd: string, id: string, sessionDir?: string): Promise<string | undefined> {
+		// A lookup leaves a missing folder missing.
+		if (sessionDir !== undefined && !(await pathExists(sessionDir))) return undefined;
 		const store =
 			sessionDir === undefined
 				? await resolveSessionStore(cwd)
-				: await JsonlSessionStore.open(sessionDir, { exactDirectory: true, scanExisting: false });
+				: await JsonlSessionStore.open(sessionDir, {
+						exactDirectory: true,
+						scanExisting: false,
+						createDirectory: false,
+					});
 		try {
 			const header = await store.readHeader(id);
 			if (

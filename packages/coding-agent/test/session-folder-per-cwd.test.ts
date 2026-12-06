@@ -43,8 +43,13 @@ describe("session folder names (#7101)", () => {
 			assert.ok(folder !== "." && folder !== ".." && Buffer.byteLength(folder) <= 180, cwd);
 			const key = getPathComparisonKey(resolvePath(cwd));
 			const seen = folderByKey.get(key);
+			// On Windows two spellings of one path keep their own case, which names the same directory.
 			if (seen === undefined) folderByKey.set(key, folder);
-			else assert.equal(folder, seen, `${cwd} names the same directory as an earlier path`);
+			else
+				assert.ok(
+					pathsEqual(path, join(dirname(path), seen)),
+					`${cwd} names the same directory as an earlier path`,
+				);
 			const owner = keyByFolder.get(folder.toLowerCase());
 			assert.ok(owner === undefined || owner === key, `${cwd} and ${owner} share ${folder}`);
 			keyByFolder.set(folder.toLowerCase(), key);
@@ -190,8 +195,19 @@ describe("one session folder per project (#7101)", () => {
 		await other.getSessionStore().close();
 		assert.equal(await SessionManager.findById(cwdA, "a-old", getDefaultSessionDirPath(cwdA)), pathA);
 		assert.equal(await SessionManager.findById(cwdA, "b-old", getDefaultSessionDirPath(cwdA)), undefined);
+		assert.deepEqual(ids(await SessionManager.list(cwdA, getDefaultSessionDirPath(cwdA))), ["a-old"]);
 
 		assert.deepEqual(files(earlier), before);
+		// Reading created no folder either.
+		assert.equal(existsSync(getDefaultSessionDirPath(cwdA)), false);
+		assert.equal(existsSync(getDefaultSessionDirPath(cwdB)), false);
+	});
+
+	it("lists only the project's own sessions from its folder when another project saved one there", async () => {
+		await save(getDefaultSessionDirPath(cwdA), cwdA, "a-own", 1_000);
+		await save(getDefaultSessionDirPath(cwdA), cwdB, "b-in-a", 2_000);
+		assert.deepEqual(ids(await SessionManager.list(cwdA, getDefaultSessionDirPath(cwdA))), ["a-own"]);
+		assert.equal(await SessionManager.findById(cwdA, "b-in-a", getDefaultSessionDirPath(cwdA)), undefined);
 	});
 
 	it("continues a newer session in the project's own folder over an older one in the earlier folder", async () => {
