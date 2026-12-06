@@ -61,7 +61,7 @@ const respond: FauxResponseFactory = (context, _options, _state, model) => {
 			[fauxToolCall("subagent", { agent: "notice-worker", task: "Do the task", wait: { kind: "background" } })],
 			{ stopReason: "toolUse" },
 		);
-	const resume = /RESUME (\S+) (\S+)/.exec(prompt);
+	const resume = /RESUME (\S+) ([A-Z-]+)/.exec(prompt);
 	if (resume)
 		return fauxAssistantMessage(
 			[
