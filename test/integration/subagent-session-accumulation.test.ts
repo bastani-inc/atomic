@@ -45,13 +45,14 @@ const MANY_FINISHED = 200;
 /** Each child reads this file twice: about 128 KiB of history a finished child kept in memory before the fix. */
 const FILE_BYTES = 64 * 1024;
 /**
- * The heap each finished child may still hold, measured from 50 to 200 finished. A finished child keeps its task record
- * and launch metadata, the activity reports its owner keeps for the task, the commands its chat offers, and the
- * supervising session's own entries about it: 5 to 9 KiB here, on Linux and Windows alike. One that kept its whole
- * history would hold about 55 KiB here; before the fix a child also kept the text of every skill file it loaded, about
- * 250 KiB here.
+ * The heap each finished child may still hold, measured from 50 to 200 finished, while its owner still keeps its record
+ * (the last 256 finished tasks, #4385). A finished child keeps its task record and launch metadata, the activity reports
+ * its owner keeps for the task, its own prompt, answer and session id, and the supervising session's own entries and
+ * messages about it: 41 to 45 KiB here. Its chat's commands are one copy shared with every child that had the same
+ * ones; a copy for each child cost about 22 KiB more. One that kept its whole history would hold about 92 KiB here, and
+ * before #5186 a child also kept the text of every skill file it loaded, about 250 KiB here.
  */
-const RETAINED_BYTES_PER_FINISHED_CHILD = 24 * 1024;
+const RETAINED_BYTES_PER_FINISHED_CHILD = 56 * 1024;
 /** Timers the 150 children finished between the two measurements may leave pending; before the fix, one each. */
 const PENDING_TIMERS_GROWTH = 16;
 /**
@@ -149,10 +150,20 @@ function keepBytecode(): () => void {
 	return () => v8.setFlagsFromString("--flush-bytecode");
 }
 
+/**
+ * A full collection that also frees what V8 keeps only until it is short of memory, as a heap snapshot's does. An ordinary
+ * one left 6 to 8 MB of it in place at the first measurement and V8 dropped it during the children that followed, so the
+ * difference between the two measurements left out most of what those children kept: it read 8 to 25 KiB a child,
+ * depending on the machine, where they kept about 65.
+ */
 function collectGarbage(): void {
 	v8.setFlagsFromString("--expose-gc");
 	try {
-		(vm.runInNewContext("gc") as () => void)();
+		(vm.runInNewContext("gc") as (options: object) => void)({
+			type: "major",
+			execution: "sync",
+			flavor: "last-resort",
+		});
 	} finally {
 		v8.setFlagsFromString("--no-expose-gc");
 	}
