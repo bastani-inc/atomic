@@ -8,7 +8,7 @@ This page is for developers who run Atomic on macOS, Linux, Windows Subsystem fo
 
 ## How Atomic loads your startup files
 
-Atomic runs each command in a new non-interactive shell, which doesn't read your startup files on its own. On the first command of a session, Atomic starts your shell once the way your terminal does, lets it read its startup files, and records what they define. Every later command in that session loads the record first, which adds a few milliseconds.
+Atomic runs each command in a new non-interactive shell, which doesn't read your interactive startup files on its own (a zsh that runs commands still reads `.zshenv`; see [zsh definitions in bash commands](#zsh-definitions-in-bash-commands)). On the first command of a session, Atomic starts your shell once the way your terminal does, lets it read its startup files, and records what they define. Every later command in that session loads the record first, which adds a few milliseconds.
 
 For example, with `alias python=python3` in `~/.bash_aliases`, the following command runs `python3`, as it does in your terminal:
 
@@ -66,7 +66,7 @@ Commands run in bash by default. When your login shell is zsh, Atomic carries yo
 - **`NO_UNSET`:** your `setopt NO_UNSET` stays in your terminal, because a variable your `.zshrc` sets without `export` isn't carried: a command that reads one gets an empty value instead of stopping with "parameter not set".
 - **Global and suffix aliases:** global aliases (`alias -g`) and suffix aliases (`alias -s`) stay with zsh. When a command fails because of one, the result says which program to run instead.
 
-If you set [`shellPath`](/settings#shell) to zsh, commands run in zsh itself and get every definition, global and suffix aliases included.
+If you set [`shellPath`](/settings#shell) to zsh, commands run in zsh itself and get every definition, global and suffix aliases included. zsh also reads your `.zshenv` before each of those commands, as it does for every zsh command, so anything `.zshenv` prints appears in each command's output.
 
 ## Confirm that your aliases load
 
@@ -129,7 +129,7 @@ Atomic adds at most three such lines to a command's result. For a function, the 
 
 Atomic treats your startup files as yours, the same way your terminal does, and keeps what they produce private:
 
-- **What startup files print:** anything a startup file prints while Atomic reads it is discarded. It never reaches a command's output, the session, or a log.
+- **What startup files print:** anything a startup file prints while Atomic reads it is discarded. It never reaches a command's output, the session, or a log. The one file that can still print into commands is `.zshenv` when [`shellPath`](/settings#shell) runs commands in zsh, because zsh reads it before every command.
 - **Where the record lives:** Atomic keeps its record of your aliases, functions, and options in files only your account can read, in the session's private temporary folder, and deletes them when the session closes. It reads the variables your startup files export from a private file that it deletes right away, and keeps them in memory only.
 - **What commands can see:** your aliases, functions, and exported variables are visible to commands, as in your terminal: `alias`, `type`, and `env` print them, and the model can run those commands. Keep secrets out of startup files, or set them only when `ATOMIC_SESSION_ID` is unset (see [Skip part of a startup file](#skip-part-of-a-startup-file)).
 - **What the not-found line shows:** it never prints a function's body or your `PATH`. It shows an alias's value only when the value has no `=`, `$`, quotes, or backquotes and is 80 characters or shorter; otherwise it tells you to run `alias NAME` to see it.

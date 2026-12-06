@@ -150,8 +150,7 @@ interface RunOptions {
 async function runShell(shell: string, args: readonly string[], options: RunOptions): Promise<RunResult> {
 	const notRun = { stdout: "", stderr: "", exitCode: null };
 	if (options.signal?.aborted) return { ...notRun, timedOut: false, aborted: true };
-	const remaining = options.deadline - Date.now();
-	if (remaining <= 0) return { ...notRun, timedOut: true, aborted: false };
+	if (options.deadline - Date.now() <= 0) return { ...notRun, timedOut: true, aborted: false };
 	let process_: ShellProcess;
 	try {
 		process_ = await spawnShellProcess(shell, args, {
@@ -176,11 +175,13 @@ async function runShell(shell: string, args: readonly string[], options: RunOpti
 	child.stderr?.on("data", keep("stderr"));
 	const waitAbort = new AbortController();
 	let timedOut = false;
-	const timer = setLongTimeout(() => {
+	const expire = () => {
 		timedOut = true;
 		waitAbort.abort();
 		process_.stop();
-	}, remaining).unref();
+	};
+	// Measured once the shell exists: on Windows, starting it also waits for its output streams to connect.
+	const timer = setLongTimeout(expire, options.deadline - Date.now()).unref();
 	const onAbort = () => {
 		waitAbort.abort();
 		process_.stop();
@@ -467,6 +468,10 @@ const KEPT_VARIABLES = new Set(
 		"ZDOTDIR",
 		"BASH_ENV",
 		"ENV",
+		// bash takes its `set -o` and `shopt` state from these before the replay runs; the replay chooses options.
+		"SHELLOPTS",
+		"BASHOPTS",
+		"BASH_XTRACEFD",
 	].map((name) => name.toLowerCase()),
 );
 

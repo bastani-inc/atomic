@@ -201,6 +201,16 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		await files.dispose();
 	});
 
+	test("shell options a startup file exports don't turn on tracing in commands", async () => {
+		bashrc("set -x\nshopt -s nullglob\nexport SHELLOPTS BASHOPTS\nalias hi='echo hi'\n");
+		const files = startupFiles();
+
+		const result = runWith(await files.prepare("bash", undefined), "hi; echo *.none");
+
+		assert.equal(result.output, "hi\n\n");
+		await files.dispose();
+	});
+
 	test("what startup files print never reaches a command's output", async () => {
 		bashrc('echo "rc stdout SECRET-MARKER"\necho "rc stderr SECRET-MARKER" >&2\nalias hi="echo hi"\n');
 		const files = startupFiles();
