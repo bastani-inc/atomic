@@ -186,8 +186,9 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 			const ownerState = store.snapshot?.state;
 			const present = new Set<TaskId>();
 			const liveSessions = new Set<string>();
-			for (const task of store.tasks) {
-				if (task.kind !== "agent") continue;
+			// The session's subagents only: going through its shells, which can number tens of thousands, on every store
+			// change was most of the engine's work with hundreds of subagents running.
+			for (const task of store.agentTasks) {
 				const taskId = task.ref.taskId;
 				present.add(taskId);
 				const existing = tracked.get(taskId);

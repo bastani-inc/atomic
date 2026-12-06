@@ -60,6 +60,8 @@ export class OwnerTaskStore {
 	/** The one listener call that activity reports since the last call are waiting for. */
 	private pendingActivityNotify?: ReturnType<typeof setImmediate>;
 	private records = new Map<TaskId, TaskRecord>();
+	/** The subagents this session launched, in the order `tasks` lists them, kept as records come and go. */
+	private readonly sessionAgentIds = new Set<TaskId>();
 	private panelRevisionValue = 0;
 	private activity = new Map<TaskId, KeptActivity>();
 	/**
@@ -105,6 +107,15 @@ export class OwnerTaskStore {
 			this,
 			this.tasks.filter((task) => this.inBackground(task)),
 		);
+	}
+	/**
+	 * The subagents this session launched: the agent tasks of `tasks`, in its order, found without going through the
+	 * shells, which can number tens of thousands.
+	 */
+	get agentTasks(): TaskRecord[] {
+		const agents: TaskRecord[] = [];
+		for (const id of this.sessionAgentIds) agents.push(this.records.get(id)!);
+		return agents;
 	}
 	/** Every task of the owner, including the shells subagents running in it launched. */
 	get ownerTasks(): TaskRecord[] {
@@ -276,6 +287,9 @@ export class OwnerTaskStore {
 				}
 			}
 			this.records.set(task.ref.taskId, record);
+			if (record.kind === "agent" && belongsToSession(record, undefined))
+				this.sessionAgentIds.add(record.ref.taskId);
+			else this.sessionAgentIds.delete(record.ref.taskId);
 			if (record.parentTaskId !== undefined && record.execution.kind !== "settled")
 				this.runningChildIds.add(record.ref.taskId);
 			else this.runningChildIds.delete(record.ref.taskId);
@@ -325,6 +339,7 @@ export class OwnerTaskStore {
 			this.turnInterruptedIds.delete(id);
 			this.resumedTurns.delete(id);
 			this.records.delete(id);
+			this.sessionAgentIds.delete(id);
 			this.runningChildIds.delete(id);
 			this.panelRevisionValue++;
 			this.elapsedClocks.delete(id);
