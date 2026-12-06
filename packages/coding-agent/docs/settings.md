@@ -549,6 +549,7 @@ If your `settings.json` contains snapshot or resume settings removed in 0.11.0, 
 - **`snapshots.pool` (`maxIdlePerRepository`):** Worktree images live under `snapshots.imageDir`.
 - **`snapshots.autoCollect`, `snapshots.collectIntervalSeconds`:** Run `atomic snapshots collect` on an external schedule.
 - **`snapshots.graceSeconds`:** Pass `--grace SECONDS` to `atomic snapshots collect`.
+- **`snapshots.engine`:** Atomic picks how a save finds changed blocks for each file system; `atomic snapshots status` shows the one it uses.
 - **`resume.setupCommand`:** Move setup commands into `.atomic/blueprint.yaml` under `maintenance`.
 
 See [Save and restore worktree snapshots](/worktree-snapshots), [Store snapshots in the cloud](/worktree-snapshots/cloud-storage), and [Worktree snapshots reference](/worktree-snapshots/reference).
