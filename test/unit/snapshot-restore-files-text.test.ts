@@ -81,7 +81,7 @@ describe("what a person reads after restoring a point's files", () => {
 		assert.deepEqual(shown, [
 			`status: ${restoreFilesResultText(restored)}`,
 			`warning: ${restoreFilesResultText({ ...restored, status: "restored-with-differences", differences: ["app.js"] })}`,
-			"error: The files weren't restored, and nothing in the worktree changed: The worktree is in use. To try again, open /tree, select the point you went to, and choose Restore files.",
+			"error: The files weren't restored: The worktree is in use. To try again, open /tree, select the point you went to, and choose Restore files.",
 			"error: Restoring the files stopped part way: Disk full. Some files are from the restored version and some from before. To finish it, open /tree, select the point you went to, and choose Restore files. Your files from before are saved as version 7; to go back to them, open /tree, select where you were, and choose Restore files.",
 		]);
 	});
