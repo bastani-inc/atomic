@@ -115,7 +115,7 @@ describe("forking a stored generation", () => {
 			...env.common,
 			snapshots: { ...env.snapshots, chain: undefined },
 		});
-		assert.match(forked.chain, /^wt-[0-9a-f]{16}$/u);
+		assert.match(forked.chain, /^chain-[0-9a-f]{16}$/u);
 	});
 
 	test("refuses to overwrite a chain that already exists and to fork an empty chain", async () => {
@@ -280,7 +280,7 @@ describe("forking local worktree edits", () => {
 			...env.common,
 			snapshots: { ...env.snapshots, chain: undefined },
 		});
-		assert.match(minted.chain, /^wt-[0-9a-f]{16}$/u);
+		assert.match(minted.chain, /^chain-[0-9a-f]{16}$/u);
 		assert.deepEqual(minted.forkedFrom, { chain: "rescue", generation: 1, snapshotId: forked.snapshotId });
 	});
 

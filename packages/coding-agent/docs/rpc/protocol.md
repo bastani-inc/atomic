@@ -375,7 +375,7 @@ Supported options and response:
 - `fromChain` (optional string): source chain to fork from.
 - `newChain` (optional boolean): when `true` without `fromChain`, saves the current local worktree image as generation 1 of a new chain.
 - `generation` / `snapshotId` (optional): specific source generation or snapshot ID to fork.
-- `chain` (optional string): target chain ID (mints a random `wt-HEX` ID when omitted).
+- `chain` (optional string): target chain ID (mints a random `chain-HEX` ID when omitted).
 - Returns `data` matching `ForkSnapshotReport`.
 
 #### get_usage

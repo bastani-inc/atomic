@@ -217,10 +217,10 @@ When you quit Atomic (`/quit`) or an `atomic -p` run ends inside a snapshot work
 
 Replace `REPO_NAME` with your worktree folder name (on Windows, pass a full path such as `C:\Users\USERNAME\work\REPO_NAME`, replacing `USERNAME` with your Windows user name). On Windows and macOS, passing `--force` detaches the image even while programs are using the folder—those programs then keep dead file handles (reads and writes fail until restarted), the saved image is crash-consistent, and `atomic snapshots save --force` prints the cut-off programs (`name (pid N)`) on stderr (`--force` has no effect on Linux).
 
-On the first standalone save without a configured chain, Atomic mints a random per-worktree chain ID (`wt-HEX`) and prints the exact restore command to use on another machine:
+On the first standalone save without a configured chain, Atomic mints a random per-worktree chain ID (`chain-HEX`) and prints the exact restore command to use on another machine:
 
 ```text
-saved snap-01j... on chain wt-7c3f... generation 1 (metadata-only), 4.2 KiB uploaded; restore elsewhere with: atomic snapshots restore --chain wt-7c3f...
+saved snap-01j... on chain chain-7c3f... generation 1 (metadata-only), 4.2 KiB uploaded; restore elsewhere with: atomic snapshots restore --chain chain-7c3f...
 ```
 
 A save reports success only after every changed chunk, the manifest, and the chain head are durably stored and checksum-verified. If a machine fails mid-save, the previous completed generation remains the active head. Saving a mounted worktree in which no file changed since the last save returns `unchanged: true` with zero bytes uploaded and the same generation, without pausing the worktree. A file counts as changed when it was written, created, deleted, renamed, or had its mode, owner, or links changed; reads, and the bookkeeping a filesystem writes when Atomic pauses, detaches, or mounts the image, don't count. The folders an operating system keeps at the top of a volume (`System Volume Information` and `$RECYCLE.BIN` on Windows; `.fseventsd`, `.Spotlight-V100`, `.Trashes`, and `.TemporaryItems` on macOS) are ignored.
@@ -275,7 +275,7 @@ atomic snapshots fork \
   --chain EXPERIMENT_CHAIN
 ```
 
-Replace `CHAIN_ID` with your source chain ID and `EXPERIMENT_CHAIN` with a new chain ID of your choice, such as `wt-experiment-1` (chain IDs may contain ASCII letters, digits, `.`, `_`, and `-`, and can't be `.` or `..`).
+Replace `CHAIN_ID` with your source chain ID and `EXPERIMENT_CHAIN` with a new chain ID of your choice, such as `experiment-1` (chain IDs may contain ASCII letters, digits, `.`, `_`, and `-`, and can't be `.` or `..`).
 
 When two machines share one chain without a coordinator (such as two laptops):
 

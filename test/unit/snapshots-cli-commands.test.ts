@@ -1570,7 +1570,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		writeImageBlock(a.imagePath, 4096 * 5, 0x64);
 		const minted = await cli(ws, ["save", "--json", "--new-chain"], { env });
 		assert.equal(minted.code, 0, minted.out.join("\n"));
-		assert.match(String(json(minted).chain), /^wt-[0-9a-f]{16}$/u);
+		assert.match(String(json(minted).chain), /^chain-[0-9a-f]{16}$/u);
 		assert.equal(json(minted).generation, 1);
 	});
 

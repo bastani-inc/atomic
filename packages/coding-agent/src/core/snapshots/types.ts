@@ -770,7 +770,7 @@ export interface ForkSnapshotOptions {
 	readonly newChain?: boolean;
 	/** Optional source storage/credentials when forking across storage prefixes (e.g., two prefix-scoped SAS tokens). */
 	readonly fromSnapshots?: SnapshotSdkOptions;
-	/** Target chain id (optional: mints a random `wt-<16-hex>` chain id when omitted). */
+	/** Target chain id (optional: mints a random `chain-<16-hex>` chain id when omitted). */
 	readonly chain?: string;
 	/** Optional local worktree directory to materialize and mount the forked chain into (or read from when `newChain: true`). */
 	readonly cwd?: string;

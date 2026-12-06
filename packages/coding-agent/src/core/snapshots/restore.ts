@@ -1575,7 +1575,7 @@ async function restoreSnapshotAttempt(
 /**
  * Forks either:
  * 1. A stored generation from `options.fromChain` into a brand-new chain (`options.chain` or
- *    minted `wt-<16-hex>`), leaving the source chain untouched (supporting same-store and
+ *    minted `chain-<16-hex>`), leaving the source chain untouched (supporting same-store and
  *    cross-prefix / two-credential forks safely alongside concurrent garbage collection); OR
  * 2. This worktree's current local image state (`options.newChain: true` without `options.fromChain`)
  *    into generation 1 of a brand-new chain — the one-step recovery after `head-advanced`.

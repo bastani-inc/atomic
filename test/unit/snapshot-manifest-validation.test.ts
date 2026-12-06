@@ -210,14 +210,16 @@ describe("chain key choice", () => {
 
 	test("mints a fresh chain id only when allowed and when the marker is set aside", () => {
 		const minted = resolveChainKey({ config: {}, markerChain: "marker", forceNewRandom: true, mintIfMissing: true });
-		assert.match(minted, /^wt-[0-9a-f]{16}$/u);
-		assert.match(resolveChainKey({ config: {}, markerChain: "  ", mintIfMissing: true }), /^wt-[0-9a-f]{16}$/u);
+		assert.match(minted, /^chain-[0-9a-f]{16}$/u);
+		assert.match(resolveChainKey({ config: {}, markerChain: "  ", mintIfMissing: true }), /^chain-[0-9a-f]{16}$/u);
 		assert.equal(
 			resolveChainKey({ config: {}, defaultChain: "session", forceNewRandom: true, mintIfMissing: true }),
 			"session",
 		);
-		assert.match(mintWorktreeChainId(), /^wt-[0-9a-f]{16}$/u);
+		assert.match(mintWorktreeChainId(), /^chain-[0-9a-f]{16}$/u);
 		assert.notEqual(mintWorktreeChainId(), mintWorktreeChainId());
+		// Image folders under snapshots.imageDir are named `wt-<24 hex>`; a chain ID never looks like one.
+		assert.doesNotMatch(mintWorktreeChainId(), /^wt-/u);
 	});
 
 	test("explains how to pick a chain when none is known and minting is not allowed", () => {

@@ -300,9 +300,12 @@ export function assertHistoryRecordMatchesManifest(
 	}
 }
 
-/** Generates a random per-worktree chain identifier persisted in `chain.json`. */
+/**
+ * Generates a random per-worktree chain identifier persisted in `chain.json`: `chain-` and 16 hex characters, a
+ * prefix of its own so it never reads like a worktree's image folder (`wt-` and 24 hex characters).
+ */
 export function mintWorktreeChainId(): string {
-	return `wt-${randomBytes(8).toString("hex")}`;
+	return `chain-${randomBytes(8).toString("hex")}`;
 }
 
 /**
@@ -310,7 +313,7 @@ export function mintWorktreeChainId(): string {
  *   1. Configured layer (`rpc > sdk > cli > env > project > global`)
  *   2. Existing worktree marker chain (`chain.json`) unless `forceNewRandom` is set (keeps one history per worktree across sessions)
  *   3. Optional session-scoped `defaultChain` (lowest-priority default for `AgentSession` on a worktree with no chain yet)
- *   4. On `save` only (`mintIfMissing: true`), mints a fresh random `wt-<hex>` id for this worktree
+ *   4. On `save` only (`mintIfMissing: true`), mints a fresh random `chain-<hex>` id for this worktree
  */
 export function resolveChainKey(options: {
 	readonly config: Pick<ResolvedSnapshotStorageConfig, "chain">;
