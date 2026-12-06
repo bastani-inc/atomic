@@ -17,7 +17,7 @@ import { fauxAssistantMessage, registerFauxProvider } from "@bastani/atomic-ai/c
 import { afterAll, beforeAll, describe, test } from "vitest";
 import { isLegacySnapshotEntry } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
-import { bunExecutable, sleep } from "../helpers/runtime.js";
+import { bunExecutable, npmSpawnPrefix, sleep } from "../helpers/runtime.js";
 
 const COMPAT_INSTALL_TIMEOUT_MS = 180_000;
 const COMPAT_TEST_TIMEOUT_MS = 120_000;
@@ -54,9 +54,11 @@ function runWith01031(scriptBody: string, cwd: string): string {
 beforeAll(() => {
 	const dir = mkdtempSync(join(tmpdir(), "atomic-01031-compat-pkg-"));
 	try {
+		const [npm, ...npmArgs] = npmSpawnPrefix();
 		execFileSync(
-			"npm",
+			npm!,
 			[
+				...npmArgs,
 				"install",
 				"--no-save",
 				"--no-audit",
@@ -520,7 +522,7 @@ const ctx = (prepared.status === "ready" ? prepared.sessionManager : sm).buildSe
 const userTexts = ctx.messages.filter((m) => m.role === "user").map((m) => typeof m.content === "string" ? m.content : "");
 await store.close();
 await db.close();
-const notices = prepared.status === "ready" ? prepared.notices.map((n) => JSON.stringify(n).slice(0, 300)) : [];
+const notices = prepared.status === "ready" ? prepared.notices.map((n) => JSON.stringify(n)) : [];
 console.log(JSON.stringify({ status: prepared.status, userTexts, notices }));
 `,
 				dir,

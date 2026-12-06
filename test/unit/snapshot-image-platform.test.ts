@@ -276,10 +276,14 @@ describe("backing file stamps", () => {
 		const path = join(dir, "image.img");
 		writeFileSync(path, Buffer.alloc(8192, 1));
 		const fd = openSync(path, "r");
-		openFds.push(fd);
-
 		const byPath = await readBackingFileStamp(path);
-		const byFd = await readFdStatStamp(fd);
+		let byFd: Awaited<ReturnType<typeof readFdStatStamp>>;
+		try {
+			byFd = await readFdStatStamp(fd);
+		} finally {
+			// Windows refuses to replace a file that is still open, as the replacement below does.
+			closeSync(fd);
+		}
 		assert.deepEqual(byFd, byPath);
 		const st = statSync(path, { bigint: true });
 		assert.deepEqual(byPath, {
@@ -392,9 +396,13 @@ describe("image cloning", () => {
 		return { path, size };
 	}
 
-	test.skipIf(process.platform === "win32")("keeps a sparse image sparse and byte-identical", async () => {
+	test.skipIf(process.platform === "win32")("keeps a sparse image sparse and byte-identical", async (context) => {
 		const dir = makeTempDir();
 		const src = sparseSource(dir);
+		// A file system that keeps no holes (as on the macOS runners) stores even the source in full.
+		const sourceAllocated = statSync(src.path).blocks * 512;
+		if (sourceAllocated >= 1024 * 1024)
+			context.skip(`this file system stored the sparse source in full (${sourceAllocated} bytes)`);
 		const dest = join(dir, "copy.img");
 		await cloneImageReflinkOrCopy(src.path, dest);
 		assert.deepEqual(readFileSync(dest), readFileSync(src.path));

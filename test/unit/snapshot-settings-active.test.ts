@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, test } from "vitest";
 import {
 	type RawSnapshotSettingsInput,
@@ -7,7 +10,8 @@ import {
 	snapshotStorageError,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 
-const VALID_STORAGE = "file:///srv/snapshots";
+/** An absolute local folder as a file URL on any OS (`file:///srv/...` names no drive on Windows, so it is not one). */
+const VALID_STORAGE = pathToFileURL(join(tmpdir(), "snapshots")).href;
 const INVALID_STORAGE = "postgres://db.example/snapshots";
 
 /** The layers that can set snapshot settings, highest first. */

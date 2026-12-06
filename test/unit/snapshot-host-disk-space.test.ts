@@ -11,6 +11,7 @@ import {
 	openSync,
 	readdirSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 	writeSync,
 } from "node:fs";
@@ -168,7 +169,14 @@ describe("a save warns when the disk under the worktree image is running out", (
 		if (!report.saved) return;
 		assert.ok(report.lowDiskSpace, "the report carries the warning");
 		assert.equal(report.lowDiskSpace.freeBytes, 0);
-		assert.ok(report.lowDiskSpace.neededBytes > GIB, "the image's remaining size plus the 1 GiB spare");
+		// What the image may still take is its size less what it already holds on disk: none on a file system that
+		// keeps no holes in a sparse file (as on the macOS runners), most of it where it does.
+		const image = statSync(env.imageA);
+		assert.equal(
+			report.lowDiskSpace.neededBytes,
+			Math.max(0, image.size - image.blocks * 512) + GIB,
+			"the image's remaining size plus the 1 GiB spare",
+		);
 		assert.ok(env.imageA.startsWith(report.lowDiskSpace.dir));
 	});
 

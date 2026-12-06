@@ -3,8 +3,10 @@ import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
+	imageExtensionForFormat,
 	initSnapshotWorktree,
 	isSnapshotError,
+	platformImageFormat,
 	readChainMarker,
 	readRestoreMarker,
 	resolveWorktreeStateDir,
@@ -112,7 +114,7 @@ describe("restore re-checks the worktree right before replacing it", () => {
 		const env = await savedChain();
 		const mountC = env.sandbox.mount("c");
 		const stateDir = await stateDirOf(env.sandbox, mountC);
-		const target = join(stateDir, "worktree.img");
+		const target = join(stateDir, `worktree${imageExtensionForFormat(platformImageFormat())}`);
 		env.hooks.onUnmount = (mountPoint) => {
 			if (mountPoint === mountC) writeFileSync(target, "someone else's file");
 		};

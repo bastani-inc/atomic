@@ -5,9 +5,11 @@ import { dirname, extname, join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import { readBackingFileStamp } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
+	imageExtensionForFormat,
 	initSnapshotWorktree,
 	isSnapshotError,
 	listSnapshotGenerations,
+	platformImageFormat,
 	readChainMarker,
 	readRestoreMarker,
 	resolveWorktreeStateDir,
@@ -324,7 +326,7 @@ describe("restore size limit", () => {
 			`Snapshot "${env.gen1.snapshotId}" needs ${manifest.diff.diffDataBytes} diff bytes (${manifest.diff.storedBytes} stored), exceeding snapshots.maxDiffBytes (${manifest.diff.diffDataBytes - 1} bytes, sdk). Raise snapshots.maxDiffBytes to restore it.`,
 		);
 		const stateDir = await stateDirOf(env.sandbox, mountE);
-		assert.equal(existsSync(join(stateDir, "worktree.img")), false);
+		assert.equal(existsSync(join(stateDir, `worktree${imageExtensionForFormat(platformImageFormat())}`)), false);
 		assert.equal(await readRestoreMarker(stateDir), undefined);
 
 		const listed = await listSnapshotGenerations({ cwd: env.mountA, chain: CHAIN, ...env.common });
