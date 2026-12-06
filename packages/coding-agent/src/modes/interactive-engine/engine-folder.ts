@@ -4,9 +4,9 @@
  * That save may detach the worktree, and an engine whose current folder is inside it keeps it in use. Right before the
  * save the host asks the engine to step out of its own session's worktree (`leave_worktree_folder`), and right after
  * it, whether the save worked or not, to step back (`return_to_worktree_folder`). The engine steps back only once the
- * folder shows the worktree's own image again. Otherwise (the worktree couldn't be mounted again) it stays in the folder
- * that holds the worktree and doesn't run its extensions' shutdown hooks, so nothing they write lands in the bare folder,
- * where the next mount would hide it, or next to it.
+ * folder shows the worktree's own image again. From the moment it leaves until it is back, a quit runs only Atomic's own
+ * extensions' shutdown hooks, so nothing the others write lands in the bare folder, where the next mount would hide it,
+ * or next to it; when the worktree couldn't be mounted again, it stays that way.
  */
 
 import { dirname, relative, resolve } from "node:path";

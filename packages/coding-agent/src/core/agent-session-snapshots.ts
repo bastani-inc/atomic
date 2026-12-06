@@ -17,6 +17,7 @@ import type { AssistantMessage } from "@bastani/atomic-ai/compat";
 import { getAgentDir } from "../config.js";
 import type { AgentSession } from "./agent-session.js";
 import type { AgentSessionInternalSurface } from "./agent-session-methods.ts";
+import { withholdQuitShutdownHooks } from "./extensions/runner.ts";
 import type { SessionManager } from "./session-manager.ts";
 import { manifestObjectKey } from "./snapshot-storage/index.js";
 import { trustSnapshotWorktreeForGit } from "./snapshots/git-trust.js";
@@ -475,21 +476,24 @@ function sessionEndSaveFailedNotice(cwd: string, error: SnapshotError): string {
 }
 
 /**
- * What the person sees when the worktree isn't mounted after the save at the end of the session: what failed, that the
- * extensions' shutdown hooks were skipped, and the command that mounts the worktree again.
+ * What the person sees when the worktree isn't mounted after the save at the end of the session: that the shutdown
+ * hooks of the extensions they added were skipped, and the command that mounts the worktree again.
  */
-async function worktreeNotBackNotice(session: AgentSession, report: SnapshotSaveReport): Promise<string> {
+async function hooksSkippedNotice(session: AgentSession, report: SnapshotSaveReport): Promise<string> {
 	const internal = session as unknown as AgentSessionInternalSurface;
 	const folder = resolve(internal._cwd);
-	const what = report.saved
-		? `The worktree snapshot was saved, but the worktree at "${folder}" isn't mounted afterwards.`
-		: `The worktree snapshot was not saved when the session ended, and the worktree at "${folder}" isn't mounted: ${report.error.message}`;
 	const chain = (await sessionSnapshotWorktree(session))?.chain ?? (report.saved ? report.chain : undefined);
 	const mountAgain =
 		chain === undefined
 			? ""
 			: ` Mount it again with \`${commandInFolder(dirname(folder), `atomic snapshots restore --chain ${quoteShellWord(chain)} --into ${quoteShellWord(folder)}`)}\`.`;
-	return `${what} Extension shutdown hooks were skipped, so nothing they write lands in the folder underneath it or next to it.${mountAgain}`;
+	return `The worktree at "${folder}" isn't mounted after the save, so the shutdown hooks of extensions you added were skipped: nothing they write lands in the folder underneath it or next to it.${mountAgain}`;
+}
+
+/** Whether the session's worktree shows its own image; `true` when that can't be told. */
+async function sessionWorktreeMounted(session: AgentSession): Promise<boolean> {
+	const worktree = await sessionSnapshotWorktree(session);
+	return worktree === undefined || (await worktree.showsWorktreeImage().catch(() => false));
 }
 
 /**
@@ -554,7 +558,9 @@ async function isImageMountedAt(
 		const [actual, expected] = await Promise.all([canonicalWorktreePath(mounted), canonicalWorktreePath(imagePath)]);
 		return worktreeIdForMountPoint(actual) === worktreeIdForMountPoint(expected);
 	}
-	return typeof controller.isMounted === "function" ? await controller.isMounted(folder, imagePath) : false;
+	// A controller that can't tell (a mount helper keeps the worktree mounted while it saves) counts it as mounted, as the
+	// save itself does.
+	return typeof controller.isMounted === "function" ? await controller.isMounted(folder, imagePath) : true;
 }
 
 /**
@@ -582,10 +588,11 @@ export async function saveSnapshotAtSessionEnd(
 			readonly report: SnapshotSaveReport;
 			readonly notice?: string;
 			/**
-			 * The worktree isn't mounted after the save, and the engine, outside it, won't run its extensions' shutdown
-			 * hooks; `notice` says so, with the command that mounts the worktree again.
+			 * The worktree isn't mounted after the save, so the session (and the engine, outside it) runs only Atomic's own
+			 * extensions' shutdown hooks when it quits: the line that says so, with the command that mounts the worktree
+			 * again. `notice` then is the one message for the person, with what failed.
 			 */
-			readonly shutdownHooksSkipped?: true;
+			readonly shutdownHooksSkipped?: string;
 	  }
 	| undefined
 > {
@@ -629,7 +636,7 @@ export async function saveSnapshotAtSessionEnd(
 			: undefined;
 	const engineLeft = options.engine ? await options.engine.leaveWorktreeFolder().catch(() => false) : false;
 	let report: SnapshotSaveReport;
-	let engineOutside = false;
+	let engineBack: boolean | undefined;
 	try {
 		report = await runSessionSnapshotSave(internal, {
 			reason: "release",
@@ -639,12 +646,26 @@ export async function saveSnapshotAtSessionEnd(
 			failureNotice,
 		});
 	} finally {
-		// The engine moves back only once the folder shows the worktree again. Otherwise it stays outside it and skips its
-		// extensions' shutdown hooks.
-		if (engineLeft) engineOutside = (await options.engine?.returnToWorktreeFolder().catch(() => undefined)) === false;
+		// The engine moves back only once the folder shows the worktree again; until then only Atomic's own extensions'
+		// shutdown hooks run in it.
+		if (engineLeft) engineBack = await options.engine?.returnToWorktreeFolder().catch(() => undefined);
 	}
-	if (engineOutside) {
-		return { report, notice: await worktreeNotBackNotice(session, report), shutdownHooksSkipped: true };
+	// The worktree isn't mounted after the save: the engine couldn't come back into it or, where this process runs the
+	// session itself (`atomic -p`) or the engine's answer was lost, the folder doesn't show the worktree's image.
+	const notMounted =
+		engineBack === false ||
+		((options.engine === undefined || (engineLeft && engineBack === undefined)) &&
+			!(await sessionWorktreeMounted(session)));
+	if (notMounted) {
+		withholdQuitShutdownHooks(session.extensionRunner);
+		const skipped = await hooksSkippedNotice(session, report);
+		return {
+			report,
+			notice: report.saved
+				? skipped
+				: `The worktree snapshot was not saved when the session ended: ${report.error.message} ${skipped}`,
+			shutdownHooksSkipped: skipped,
+		};
 	}
 	if (report.saved) {
 		// The shell that started Atomic still has the folder underneath the worktree as its current folder.

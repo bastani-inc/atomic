@@ -6,10 +6,19 @@ import { pathToFileURL } from "node:url";
 import { type AgentSessionEvent, AuthStorage, createAgentSession, ModelRuntime, SessionManager } from "@bastani/atomic";
 import { registerFauxProvider } from "@bastani/atomic-ai/compat";
 import { afterEach, describe, test, vi } from "vitest";
+import type { InlineExtension } from "../../packages/coding-agent/src/core/extensions/types.ts";
+import { DefaultResourceLoader } from "../../packages/coding-agent/src/core/resource-loader.js";
+import { SettingsManager } from "../../packages/coding-agent/src/core/settings-manager.js";
+import type { SnapshotMountController } from "../../packages/coding-agent/src/core/snapshots/index.js";
 
 const store = vi.hoisted(() => ({
 	order: [] as string[],
 	worktree: true,
+	/** The image the stand-in mount controller reports at the worktree's folder after the save. */
+	mounted: true,
+	imagePath: "",
+	/** The shutdown hooks that ran: `own` for Atomic's own extension, `added` for one the person added. */
+	hooks: [] as string[],
 	saves: [] as Record<string, unknown>[],
 	outcomes: [] as unknown[],
 	openOutcome: undefined as unknown,
@@ -19,7 +28,8 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 	const actual = await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/index.js")>();
 	return {
 		...actual,
-		readChainMarker: async () => (store.worktree ? { chain: "c", snapshotId: "previous" } : undefined),
+		readChainMarker: async () =>
+			store.worktree ? { chain: "c", snapshotId: "previous", imagePath: store.imagePath } : undefined,
 		restoreSnapshotInternal: async (...args: Parameters<typeof actual.restoreSnapshotInternal>) =>
 			store.openOutcome ?? actual.restoreSnapshotInternal(...args),
 		saveSnapshotInternal: async (options: Record<string, unknown>) => {
@@ -53,6 +63,8 @@ afterEach(async () => {
 	while (cleanups.length > 0) await cleanups.pop()!();
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 	store.worktree = true;
+	store.mounted = true;
+	store.hooks = [];
 	store.saves = [];
 	store.outcomes = [];
 	store.openOutcome = undefined;
@@ -83,12 +95,39 @@ const saved = (generation: number) => ({
 	ms: 1,
 });
 
-async function session(options: { readonly on?: boolean; readonly folder?: string } = {}) {
+/** An extension of Atomic's own and one the person added, each recording when its shutdown hook runs. */
+const shutdownRecorders: InlineExtension[] = [
+	{
+		name: "atomic-own",
+		bundled: true,
+		factory: (atomic) => {
+			atomic.on("session_shutdown", () => {
+				store.hooks.push("own");
+			});
+		},
+	},
+	(atomic) => {
+		atomic.on("session_shutdown", () => {
+			store.hooks.push("added");
+		});
+	},
+];
+
+async function session(
+	options: { readonly on?: boolean; readonly folder?: string; readonly extensions?: readonly InlineExtension[] } = {},
+) {
 	const cwd = options.folder
 		? join(makeTempDir("atomic-session-end-cwd-"), options.folder)
 		: makeTempDir("atomic-session-end-cwd-");
 	mkdirSync(cwd, { recursive: true });
 	const agentDir = makeTempDir("atomic-session-end-agent-");
+	const imageDir = makeTempDir("atomic-session-end-images-");
+	store.imagePath = join(imageDir, "worktree.img");
+	const mountController: SnapshotMountController = {
+		mount: async () => assert.fail("the save is a stand-in"),
+		unmount: async () => assert.fail("the save is a stand-in"),
+		mountedImagePath: async (folder) => (folder === cwd && store.mounted ? store.imagePath : undefined),
+	};
 	const faux = registerFauxProvider();
 	cleanups.push(() => faux.unregister());
 	const authStorage = AuthStorage.inMemory();
@@ -99,15 +138,31 @@ async function session(options: { readonly on?: boolean; readonly folder?: strin
 	});
 	const model = faux.getModel();
 	modelRuntime.registerProvider(model.provider, { baseUrl: model.baseUrl, api: model.api, models: [{ ...model }] });
+	const settingsManager = SettingsManager.inMemory();
+	const resourceLoader = new DefaultResourceLoader({
+		cwd,
+		agentDir,
+		settingsManager,
+		builtinPackagePaths: [],
+		extensionFactories: [...(options.extensions ?? [])],
+	});
+	await resourceLoader.reload();
 	const created = await createAgentSession({
 		cwd,
 		agentDir,
+		settingsManager,
+		resourceLoader,
 		sessionManager: SessionManager.inMemory(cwd),
 		modelRuntime,
 		model,
 		tools: [],
 		builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
-		snapshots: { on: options.on ?? true, storage: pathToFileURL(makeTempDir("atomic-session-end-store-")).href },
+		snapshots: {
+			on: options.on ?? true,
+			storage: pathToFileURL(makeTempDir("atomic-session-end-store-")).href,
+			imageDir,
+			mountController,
+		},
 	});
 	cleanups.push(() => created.session.dispose());
 	const events: AgentSessionEvent[] = [];
@@ -195,24 +250,48 @@ describe("the save a session makes when its person ends it", () => {
 			leaveWorktreeFolder: async () => true,
 			returnToWorktreeFolder: async () => false,
 		};
-		const mountAgain = `Mount it again with \`${commandInFolder(dirname(cwd), `atomic snapshots restore --chain c --into ${quoteShellWord(cwd)}`)}\`.`;
 		const skipped =
-			"Extension shutdown hooks were skipped, so nothing they write lands in the folder underneath it or next to it.";
+			`The worktree at "${cwd}" isn't mounted after the save, so the shutdown hooks of extensions you added were skipped: ` +
+			"nothing they write lands in the folder underneath it or next to it. " +
+			`Mount it again with \`${commandInFolder(dirname(cwd), `atomic snapshots restore --chain c --into ${quoteShellWord(cwd)}`)}\`.`;
 
 		const failed = await saveSnapshotAtSessionEnd(s, { engine: engineOutside });
-		assert.equal(failed?.shutdownHooksSkipped, true);
-		assert.equal(
-			failed?.notice,
-			`The worktree snapshot was not saved when the session ended, and the worktree at "${cwd}" isn't mounted: ${failure} ${skipped} ${mountAgain}`,
-		);
+		assert.equal(failed?.shutdownHooksSkipped, skipped);
+		assert.equal(failed?.notice, `The worktree snapshot was not saved when the session ended: ${failure} ${skipped}`);
 
 		const savedAnyway = await saveSnapshotAtSessionEnd(s, { engine: engineOutside });
 		assert.equal(savedAnyway?.report.saved, true);
-		assert.equal(savedAnyway?.shutdownHooksSkipped, true);
-		assert.equal(
-			savedAnyway?.notice,
-			`The worktree snapshot was saved, but the worktree at "${cwd}" isn't mounted afterwards. ${skipped} ${mountAgain}`,
-		);
+		assert.equal(savedAnyway?.shutdownHooksSkipped, skipped);
+		assert.equal(savedAnyway?.notice, skipped);
+	});
+
+	test("at the end of `atomic -p`, a worktree that isn't mounted after the save runs only Atomic's own shutdown hooks, and says so", async () => {
+		const { cwd, session: s } = await session({ extensions: shutdownRecorders });
+		const failure = `Nothing was saved: mounting the worktree image again at "${cwd}" after the diff failed (no loop device).`;
+		store.outcomes = [
+			{ saved: false, omitted: [], error: new SnapshotError({ code: "not-mounted", message: failure }), ms: 1 },
+		];
+		// The save detached the worktree and couldn't mount it again.
+		store.mounted = false;
+
+		const ended = await saveSnapshotAtSessionEnd(s);
+		assert.ok(ended?.shutdownHooksSkipped?.includes("the shutdown hooks of extensions you added were skipped"));
+		assert.ok(ended?.shutdownHooksSkipped?.includes("atomic snapshots restore --chain c --into"));
+
+		await s.dispose();
+		assert.deepEqual(store.hooks, ["own"], "Atomic's own extension's hook runs; the added one's doesn't");
+	});
+
+	test("at the end of `atomic -p`, a worktree mounted after the save runs every shutdown hook and says nothing more", async () => {
+		const { session: s } = await session({ extensions: shutdownRecorders });
+		store.outcomes = [saved(10)];
+
+		const ended = await saveSnapshotAtSessionEnd(s);
+		assert.equal(ended?.shutdownHooksSkipped, undefined);
+		assert.equal(ended?.notice, undefined);
+
+		await s.dispose();
+		assert.deepEqual([...store.hooks].sort(), ["added", "own"]);
 	});
 
 	test("an engine that couldn't step out still keeps the worktree in use, and isn't asked to step back", async () => {

@@ -501,8 +501,10 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 			return undefined;
 		});
 		// A failure's notice reaches the session's listeners; a saved worktree's note (the shell must `cd` back into
-		// it) goes to stderr here.
-		if (ended?.report.saved && ended.notice !== undefined) console.error(ended.notice);
+		// it) goes to stderr here, as does the line saying a worktree that isn't mounted after the save kept the shutdown
+		// hooks of extensions the person added from running.
+		if (ended?.shutdownHooksSkipped !== undefined) console.error(`Warning: ${ended.shutdownHooksSkipped}`);
+		else if (ended?.report.saved && ended.notice !== undefined) console.error(ended.notice);
 		stopAnnouncing();
 		// Keep the signal handlers until disposal is done: without one, a signal would kill the
 		// process mid-dispose.

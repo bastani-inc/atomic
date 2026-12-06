@@ -13,7 +13,7 @@ import { runCallback } from "../../core/callback-activity.ts";
 import { CompactionConfigError } from "../../core/compaction/errors.js";
 import { setDebugSetting } from "../../core/debug-setting.ts";
 import { DecisionConfigError, DecisionError } from "../../core/decision/errors.js";
-import { withholdQuitShutdownHooks } from "../../core/extensions/runner.ts";
+import { releaseQuitShutdownHooks, withholdQuitShutdownHooks } from "../../core/extensions/runner.ts";
 import { KeybindingsManager } from "../../core/keybindings.ts";
 import type { SessionTrustDecisions } from "../../core/project-trust-state.ts";
 import {
@@ -412,9 +412,12 @@ export function createRpcCommandHandler({
 						"Leaving the worktree folder requires an interactive host",
 					);
 				}
-				return createRpcSuccessResponse(id, command.type, {
-					left: leaveWorktreeFolder(await sessionSnapshotWorktree(session)),
-				});
+				const worktree = await sessionSnapshotWorktree(session);
+				const left = leaveWorktreeFolder(worktree);
+				// From now until it is back in the mounted worktree, a quit (the host gone, a signal) runs only Atomic's own
+				// extensions' shutdown hooks: the others would run from the folder that holds the worktree.
+				if (left) withholdQuitShutdownHooks(session.extensionRunner);
+				return createRpcSuccessResponse(id, command.type, { left });
 			}
 			case "return_to_worktree_folder": {
 				if (!isInteractiveEngineChild()) {
@@ -425,8 +428,8 @@ export function createRpcCommandHandler({
 					);
 				}
 				const where = await returnToWorktreeFolder();
-				// The worktree's folder isn't the worktree: the shutdown hooks would run from the folder that holds it.
-				if (where === "outside") withholdQuitShutdownHooks(session.extensionRunner);
+				// Only back in the mounted worktree do all shutdown hooks run again.
+				if (where === "back") releaseQuitShutdownHooks(session.extensionRunner);
 				return createRpcSuccessResponse(id, command.type, { returned: where === "back" });
 			}
 			case "prompt": {

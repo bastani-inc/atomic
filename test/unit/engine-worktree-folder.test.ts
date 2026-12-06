@@ -161,27 +161,43 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 	 * An RPC handler over a session in `cwd` with snapshots on, whose images live in its own folder, and with an
 	 * extension that counts the times its shutdown hook runs.
 	 */
-	async function handlerFor(cwd: string) {
+	async function handlerFor(cwd: string, options: { readonly controllerTellsMounts?: boolean } = {}) {
 		const imageDir = tempDir("atomic-engine-folder-images-");
 		const agentDir = tempDir("atomic-engine-folder-agent-");
 		const mountController: SnapshotMountController = {
 			mount: async () => assert.fail("not mounted here"),
 			unmount: async () => assert.fail("not detached here"),
-			mountedImagePath: async (mountPoint) => (mountPoint === cwd ? state.mountedImage : undefined),
+			...(options.controllerTellsMounts === false
+				? {}
+				: {
+						mountedImagePath: async (mountPoint: string) => (mountPoint === cwd ? state.mountedImage : undefined),
+					}),
 		};
 		const settingsManager = SettingsManager.inMemory();
-		const hooks = { shutdown: 0 };
-		const countShutdowns: InlineExtension = (atomic) => {
-			atomic.on("session_shutdown", () => {
-				hooks.shutdown++;
-			});
-		};
+		/** The shutdown hooks that ran: `own` for Atomic's own extension, `added` for one the person added. */
+		const hooks: string[] = [];
+		const recorders: InlineExtension[] = [
+			{
+				name: "atomic-own",
+				bundled: true,
+				factory: (atomic) => {
+					atomic.on("session_shutdown", () => {
+						hooks.push("own");
+					});
+				},
+			},
+			(atomic) => {
+				atomic.on("session_shutdown", () => {
+					hooks.push("added");
+				});
+			},
+		];
 		const resourceLoader = new DefaultResourceLoader({
 			cwd,
 			agentDir,
 			settingsManager,
 			builtinPackagePaths: [],
-			extensionFactories: [countShutdowns],
+			extensionFactories: recorders,
 		});
 		await resourceLoader.reload();
 		const { session } = await createAgentSession({
@@ -264,10 +280,10 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 		assert.equal(process.cwd(), inside);
 
 		await quit();
-		assert.equal(hooks.shutdown, 1);
+		assert.deepEqual([...hooks].sort(), ["added", "own"]);
 	});
 
-	test("after a save that couldn't mount the worktree again, the engine stays out and skips its shutdown hooks", async () => {
+	test("after a save that couldn't mount the worktree again, the engine stays out and runs only Atomic's own shutdown hooks", async () => {
 		state.engine = true;
 		const { parent, folder, inside } = worktree();
 		const { handle, hooks, quit, imagePath } = await handlerFor(folder);
@@ -282,6 +298,40 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 		assert.equal(process.cwd(), parent);
 
 		await quit();
-		assert.equal(hooks.shutdown, 0, "no extension's shutdown hook runs from the folder that holds the worktree");
+		assert.deepEqual(
+			hooks,
+			["own"],
+			"no added extension's shutdown hook runs from the folder that holds the worktree",
+		);
+	});
+
+	test("with a mount controller that can't tell what is mounted (a mount helper's), the engine comes back", async () => {
+		state.engine = true;
+		const { folder, inside } = worktree();
+		const { handle, hooks, quit, imagePath } = await handlerFor(folder, { controllerTellsMounts: false });
+		state.marker = { imagePath, chain: "c" };
+		process.chdir(inside);
+
+		assert.deepEqual(dataOf(await handle({ id: "l", type: "leave_worktree_folder" })), { left: true });
+		assert.deepEqual(dataOf(await handle({ id: "r", type: "return_to_worktree_folder" })), { returned: true });
+		assert.equal(process.cwd(), inside);
+
+		await quit();
+		assert.deepEqual([...hooks].sort(), ["added", "own"]);
+	});
+
+	test("an engine that left and is never asked back (its host is gone) runs only Atomic's own shutdown hooks", async () => {
+		state.engine = true;
+		const { parent, folder, inside } = worktree();
+		const { handle, hooks, quit, imagePath } = await handlerFor(folder);
+		state.marker = { imagePath, chain: "c" };
+		state.mountedImage = imagePath;
+		process.chdir(inside);
+
+		assert.deepEqual(dataOf(await handle({ id: "l", type: "leave_worktree_folder" })), { left: true });
+		assert.equal(process.cwd(), parent);
+
+		await quit();
+		assert.deepEqual(hooks, ["own"]);
 	});
 });

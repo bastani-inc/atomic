@@ -162,23 +162,36 @@ export { emitProjectTrustEvent } from "./runner-project-trust.ts";
 const quitHooksWithheld = new WeakSet<ExtensionRunner>();
 
 /**
- * Keeps `extensionRunner`'s `session_shutdown` handlers from running when its session quits: the session's snapshot
- * worktree couldn't be mounted again, so its folder is the bare folder underneath, where the next mount would hide
- * what they write, and this process's current folder is the one that holds it.
+ * Keeps the `session_shutdown` handlers of `extensionRunner`'s extensions other than Atomic's own from running when its
+ * session quits: the session's snapshot worktree isn't mounted (or this process has stepped out of it), so its folder
+ * is the bare folder underneath, where the next mount would hide what they write, and this process's current folder
+ * may be the one that holds it. Atomic's own extensions' handlers write nothing there, and still run.
  */
 export function withholdQuitShutdownHooks(extensionRunner: ExtensionRunner): void {
 	quitHooksWithheld.add(extensionRunner);
 }
 
+/** Lets every extension's `session_shutdown` handlers run again when the session quits. */
+export function releaseQuitShutdownHooks(extensionRunner: ExtensionRunner): void {
+	quitHooksWithheld.delete(extensionRunner);
+}
+
+/** The extensions whose handlers `event` reaches: at a withheld quit, only Atomic's own. */
+function shutdownAudience(extensionRunner: ExtensionRunner, extensions: Extension[], event: RunnerEmitEvent) {
+	if (event.type !== "session_shutdown" || event.reason !== "quit" || !quitHooksWithheld.has(extensionRunner)) {
+		return extensions;
+	}
+	return extensions.filter((extension) => extension.sourceInfo.configurationOrigin === "bundled");
+}
+
 /**
  * Helper function to emit session_shutdown event to extensions.
- * Returns true if the event was emitted, false if there were no handlers or they were withheld.
+ * Returns true if the event was emitted, false if there were no handlers.
  */
 export async function emitSessionShutdownEvent(
 	extensionRunner: ExtensionRunner,
 	event: SessionShutdownEvent,
 ): Promise<boolean> {
-	if (event.reason === "quit" && quitHooksWithheld.has(extensionRunner)) return false;
 	if (extensionRunner.hasHandlers("session_shutdown")) {
 		const failures: Error[] = [];
 		const unsubscribe = extensionRunner.onError((failure) => {
@@ -1124,7 +1137,7 @@ export class ExtensionRunner {
 		const observerFailures: Error[] = [];
 		const dispatch = () =>
 			runGenericHandlers(
-				this.extensions,
+				shutdownAudience(this, this.extensions, event),
 				this.createContext(),
 				event,
 				(error) => {
