@@ -404,7 +404,7 @@ describe("the background clearing of a JSONL store's old snapshot entries", () =
 			const t0 = Date.now();
 			await store.sweepLegacyBackground({ nowMs: t0, lookIntervalMs: 0 });
 			const marker = JSON.parse(readFileSync(join(directory, MARKER), "utf8")) as {
-				cleanBeforeMs: number;
+				clean: Record<string, string>;
 				looks: Record<string, unknown>;
 			};
 			const broken = sessionFile(directory, "broken").slice(directory.length + 1);
@@ -431,7 +431,7 @@ describe("the background clearing of a JSONL store's old snapshot entries", () =
 			for (const atMs of ['"yesterday"', "-1e999"]) {
 				writeFileSync(
 					join(directory, MARKER),
-					`{"cleanBeforeMs":0,"looks":{"${key}":{"token":"${token}","atMs":${atMs}}}}`,
+					`{"clean":{},"looks":{"${key}":{"token":"${token}","atMs":${atMs}}}}`,
 				);
 				const result = await store.sweepLegacyBackground({ nowMs: t0, lookIntervalMs: 0 });
 				assert.equal(result.tombstonedEntries, 0, `a first look at ${atMs}`);
@@ -439,16 +439,23 @@ describe("the background clearing of a JSONL store's old snapshot entries", () =
 			assert.ok(holdsOldEntry(directory, "s"));
 		});
 
-		test("a record whose time isn't a finite number is read as no record, and one with no list of looks keeps its time", async () => {
+		test("a record that isn't well formed is read as none, so its files are read again, and one with no list of looks keeps its clean files", async () => {
 			const directory = folder();
 			const store = await open(directory);
-			await createSession(store, "s");
-			const tomorrow = Date.now() + DAY_MS;
+			await createSession(store, "s", false);
+			await sleep(COARSE_TIMESTAMP_MS);
+			assert.equal((await store.sweepLegacyBackground({ lookIntervalMs: 0 })).scannedRows, 1);
+			const { clean } = JSON.parse(readFileSync(join(directory, MARKER), "utf8")) as {
+				clean: Record<string, string>;
+			};
+			const [file] = Object.keys(clean);
+			assert.ok(file !== undefined, "the file was recorded clean");
 			for (const [marker, filesRead] of [
-				['{"cleanBeforeMs":"99999999999999","looks":{}}', 1],
-				['{"cleanBeforeMs":1e999,"looks":{}}', 1],
-				[`{"cleanBeforeMs":${tomorrow},"looks":null}`, 0],
-				[`{"cleanBeforeMs":${tomorrow}}`, 0],
+				[JSON.stringify({ clean }), 0],
+				[JSON.stringify({ clean, looks: null }), 0],
+				[JSON.stringify({ clean: { [file]: 1 }, looks: {} }), 1],
+				['{"clean":null,"looks":{}}', 1],
+				["not a record", 1],
 			] as const) {
 				writeFileSync(join(directory, MARKER), marker);
 				const result = await store.sweepLegacyBackground({ lookIntervalMs: 0 });
