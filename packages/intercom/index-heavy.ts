@@ -1154,12 +1154,14 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
           message,
           generation: messageGeneration,
           surface: () => {
+            // The surfaced message goes with the messages its sender queued before it, never ahead of them. They leave
+            // the queue now, as the owner claims them: their delivery waits for its place in line, and `onDelivered`
+            // and an idle flush that come first must not find them queued, or nothing would ever deliver them.
+            const surfaced = pendingIdleMessages.takeFromSenderThrough(entry);
+            if (surfaced.length === 0) return;
+            if (pendingIdleMessages.size === 0) clearInboundFlushTimer();
             void inboundOrder
               .run(async () => {
-                // The surfaced message goes with the messages its sender queued before it, never ahead of them.
-                const surfaced = pendingIdleMessages.takeFromSenderThrough(entry);
-                if (surfaced.length === 0) return;
-                if (pendingIdleMessages.size === 0) clearInboundFlushTimer();
                 for (const earlier of surfaced.slice(0, -1)) {
                   await retryStableDelivery({
                     deliver: () => sendIncomingMessage(earlier, "prelude", messageGeneration, false),
