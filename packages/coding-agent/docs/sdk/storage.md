@@ -102,7 +102,7 @@ Confirm that running Option 1 creates `./sessions.sqlite` and exits cleanly afte
 
 ### JSONL directory
 
-Selection objects (`{ kind: "jsonl", dir }`) open `JsonlSessionStore.open(dir, { exactDirectory: true })`, writing flat `<timestamp>_<key>.jsonl` files directly inside `dir` (matching `--session-dir`). Calling `JsonlSessionStore.open(dir)` directly defaults `exactDirectory` to `false`, which creates per-working-directory subdirectories (`--<encoded-cwd>--/*.jsonl`). Pass `{ exactDirectory: true }` when you want both paths to read the same layout:
+Selection objects (`{ kind: "jsonl", dir }`) open `JsonlSessionStore.open(dir, { exactDirectory: true })`, writing flat `<timestamp>_<key>.jsonl` files directly inside `dir` (matching `--session-dir`). Calling `JsonlSessionStore.open(dir)` directly defaults `exactDirectory` to `false`, which creates per-working-directory subdirectories (`--<encoded-cwd>--<cwd-hash>/*.jsonl`, see [File location](/session-format#file-location)). Pass `{ exactDirectory: true }` when you want both paths to read the same layout:
 
 ```typescript
 import { createAgentSession, JsonlSessionStore } from "@bastani/atomic";

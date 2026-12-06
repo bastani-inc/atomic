@@ -609,7 +609,7 @@ ${chalk.bold("Examples:")}
   ${APP_NAME} --exclude-tools ask_user_question
 
   # Export a session file to HTML
-  ${APP_NAME} --export ~/${CONFIG_DIR_NAME}/agent/sessions/--path--/session.jsonl
+  ${APP_NAME} --export ~/${CONFIG_DIR_NAME}/agent/sessions/--path--1a2b3c4d5e6f/session.jsonl
   ${APP_NAME} --export session.jsonl output.html
 
 ${chalk.bold("Environment Variables:")}
