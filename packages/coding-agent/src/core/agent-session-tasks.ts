@@ -42,7 +42,7 @@ import { flushTaskCompletionMessages } from "./tasks/completion-ordering.js";
 import type * as C from "./tasks/contracts.js";
 import { TASK_HEARTBEAT_MESSAGE_TYPE, type TaskHeartbeatDelivery } from "./tasks/heartbeat.js";
 import { bindOwnerTaskStore, OwnerTaskStore } from "./tasks/owner-store.js";
-import { type SettledShell, SettledShells } from "./tasks/settled-shells.js";
+import { type SettledShell, SettledShells, SHELL_OUTPUT_NOT_KEPT } from "./tasks/settled-shells.js";
 import { loadTaskOwnTranscriptEntries, taskTranscriptSource } from "./tasks/supervisor.js";
 import type { SupervisedCommandOwner } from "./tools/bash-pty-native.js";
 import { HistoryTaskRegistry } from "./tools/history-tasks.ts";
@@ -138,16 +138,21 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 		// A command a restart interrupted has no record: what it wrote before is in the file its process left (#7111).
 		else if (task === undefined && envelope.interruptedByRestart) output = await interruptedCommandOutput(envelope);
 		else if (kept !== undefined) output = kept.output;
+		// Settled in this process, its output dropped past a memory budget and its task gone: the notice says so.
+		const dropped =
+			task === undefined && kept === undefined ? settledShells.droppedCommand(envelope.completionId) : undefined;
+		if (dropped !== undefined) output = SHELL_OUTPUT_NOT_KEPT;
+		const shown = kept ?? (dropped === undefined ? undefined : { title: dropped });
 		const completionSource = source?.ok ? source.value.session.completionSource : undefined;
 		return {
 			envelope,
 			message: taskCompletionMessage(
 				envelope,
-				task ?? (kept === undefined ? undefined : { kind: "command", title: kept.title }),
+				task ?? (shown === undefined ? undefined : { kind: "command", title: shown.title }),
 				output,
 				completionSource?.intercomTarget,
 			),
-			hasTask: task !== undefined || kept !== undefined,
+			hasTask: task !== undefined || shown !== undefined,
 			completionSource,
 		};
 	};
@@ -172,6 +177,11 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 			else launched.set(launcher, [...(launched.get(launcher) ?? []), notice]);
 		}
 		const host = this._agentTaskHost;
+		const handedOver = () => {
+			for (const [index, envelope] of envelopes.entries())
+				settledShells.handedOver(envelope.completionId, admitted[index], envelope.launchedBy !== undefined);
+			return admitted;
+		};
 		for (const [launcher, notices] of launched) {
 			if (host === undefined) throw new Error("Task owner is closed");
 			for (const notice of notices)
@@ -179,7 +189,7 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 					saved: deliverToLaunchingSession(host, launcher, notice.envelope.taskId, notice.message),
 				};
 		}
-		if (own.length === 0) return admitted;
+		if (own.length === 0) return handedOver();
 		try {
 			for (const notice of own) {
 				if (notice.completionSource === undefined) continue;
@@ -227,7 +237,7 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 		} catch {
 			for (const notice of own) admitted[envelopes.indexOf(notice.envelope)] = { failed: true };
 		}
-		return admitted;
+		return handedOver();
 	};
 	/** Which notice a delivery report is about, and the subagent it is for when it is not for this session. */
 	const overdueNotice = (envelope: TaskCompletionEnvelope): DeliveryReportItem => {
