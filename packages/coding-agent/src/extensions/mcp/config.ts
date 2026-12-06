@@ -50,6 +50,7 @@ import {
 	writeSettingsFile,
 	writeSettingsFileAsync,
 } from "../../core/settings-storage.ts";
+import type { ShellEnvironmentPolicy } from "../../core/shell-environment-policy.ts";
 import { pathExists } from "../../core/tools/path-utils.ts";
 import { stripBom } from "../../utils/text.ts";
 
@@ -81,12 +82,19 @@ export interface McpServerEntry {
 	scope?: "global" | "project" | "extension";
 	/** Project `mcp.json` with an override of this global server's `enabled`, `exposure`, or `toolExposure`. */
 	override?: string;
+	/** Which of Atomic's environment variables a local server inherits: `mcp.json`'s `environmentPolicy`. */
+	environmentPolicy?: ShellEnvironmentPolicy;
 }
 
 export interface LoadedMcpConfig {
 	servers: McpServerEntry[];
 	/** Activate the codemode tool when `codemode` servers connect. Default: true. */
 	autoEnableCodemode?: boolean;
+	/**
+	 * Which of Atomic's environment variables local servers inherit, shaped like the `shellEnvironmentPolicy` setting:
+	 * the project `mcp.json`'s, else the global one's. Default: all of them but Atomic's own credentials.
+	 */
+	environmentPolicy?: ShellEnvironmentPolicy;
 	/**
 	 * The global file's servers each extension package may call with `atomic.callMcpTool()`, from the global
 	 * `mcp.json`'s `extensionAccess`, keyed by the package's entry in `packages` of the user's settings. None by default.
@@ -113,8 +121,26 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 interface McpConfigState {
 	servers: Map<string, McpServerEntry>;
 	autoEnableCodemode?: boolean;
+	environmentPolicy?: ShellEnvironmentPolicy;
 	extensionAccess?: Record<string, string[]>;
 	errors: string[];
+}
+
+const isStringList = (value: unknown): value is string[] =>
+	Array.isArray(value) && value.every((item) => typeof item === "string");
+
+/** `value` as an environment policy, or undefined when it has another shape or other keys. */
+function environmentPolicyOf(value: unknown): ShellEnvironmentPolicy | undefined {
+	if (!isRecord(value)) return undefined;
+	const { inherit, ignoreDefaultExcludes, exclude, set, includeOnly, ...rest } = value;
+	if (Object.keys(rest).length > 0) return undefined;
+	if (inherit !== undefined && inherit !== "all" && inherit !== "core" && inherit !== "none") return undefined;
+	if (ignoreDefaultExcludes !== undefined && typeof ignoreDefaultExcludes !== "boolean") return undefined;
+	if (exclude !== undefined && !isStringList(exclude)) return undefined;
+	if (includeOnly !== undefined && !isStringList(includeOnly)) return undefined;
+	if (set !== undefined && !(isRecord(set) && Object.values(set).every((item) => typeof item === "string")))
+		return undefined;
+	return value as ShellEnvironmentPolicy;
 }
 
 function applyParsedConfigFile(
@@ -130,6 +156,14 @@ function applyParsedConfigFile(
 	}
 	if (typeof parsed.autoEnableCodemode === "boolean") state.autoEnableCodemode = parsed.autoEnableCodemode;
 	else if (parsed.autoEnableCodemode !== undefined) errors.push(`${path}: autoEnableCodemode must be a boolean`);
+	if (parsed.environmentPolicy !== undefined) {
+		const policy = environmentPolicyOf(parsed.environmentPolicy);
+		if (policy === undefined)
+			errors.push(
+				`${path}: environmentPolicy must be an object with inherit ("all", "core" or "none"), ignoreDefaultExcludes (a boolean), exclude and includeOnly (lists of patterns), and set (an object of strings)`,
+			);
+		else state.environmentPolicy = policy;
+	}
 	if (parsed.extensionAccess !== undefined) {
 		const access = parsed.extensionAccess;
 		if (scope !== "global") {
@@ -206,9 +240,13 @@ async function readConfigFile(path: string, scope: "global" | "project", state: 
 }
 
 function finalizeLoadedMcpConfig(state: McpConfigState, projectConfig: string | undefined): LoadedMcpConfig {
+	const { environmentPolicy } = state;
 	return {
-		servers: [...state.servers.values()],
+		servers: [...state.servers.values()].map((entry) =>
+			environmentPolicy ? { ...entry, environmentPolicy } : entry,
+		),
 		...(state.autoEnableCodemode === undefined ? {} : { autoEnableCodemode: state.autoEnableCodemode }),
+		...(environmentPolicy === undefined ? {} : { environmentPolicy }),
 		...(state.extensionAccess === undefined ? {} : { extensionAccess: state.extensionAccess }),
 		errors: state.errors,
 		...(projectConfig ? { projectConfig } : {}),
@@ -227,6 +265,7 @@ function finalizeLoadedMcpConfig(state: McpConfigState, projectConfig: string | 
 export function contributedMcpServerEntries(
 	contributions: readonly McpServerContribution[],
 	configured: readonly McpServerEntry[],
+	environmentPolicy?: ShellEnvironmentPolicy,
 ): {
 	servers: { entry: McpServerEntry; contribution: McpServerContribution }[];
 	overridden: string[];
@@ -264,7 +303,10 @@ export function contributedMcpServerEntries(
 			continue;
 		}
 		namespaceOwners.set(namespace, { name, origin: contribution.origin });
-		servers.push({ entry: { name, config, source, scope: "extension" }, contribution });
+		servers.push({
+			entry: { name, config, source, scope: "extension", ...(environmentPolicy ? { environmentPolicy } : {}) },
+			contribution,
+		});
 	}
 	return { servers, overridden, errors };
 }
