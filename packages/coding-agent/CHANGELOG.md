@@ -66,6 +66,7 @@
 - `atomic --help` lists `codemode` among the default tools in its opening line and marks every tool that starts enabled with `(default)` under Built-in Tool Names, matching the CLI reference ([#7088](https://github.com/bastani-inc/atomic/pull/7088))
 - On Windows, closing an MCP server that runs over stdio no longer starts its fallback kill command in Atomic's own working folder when no safe folder could be confirmed in time, for example when that folder is on a slow or offline network share. The kill command now runs in a local folder chosen from the paths alone, such as `C:\Windows` or the system drive's root, and never on a network share ([#7092](https://github.com/bastani-inc/atomic/pull/7092))
 - Fixed the snapshot storage read-through cache so stores that share a cache directory never read each other's objects, malformed object keys and SHA-256 digests are refused before any cache file is touched, and objects larger than `snapshots.cacheMaxBytes` download instead of failing with `ENOENT` ([#7064](https://github.com/bastani-inc/atomic/pull/7064))
+- A long session with many background tasks stays responsive as tasks finish. Delivering a finished task's notice used to reread the whole session history once for every notice still waiting to be delivered, so each finish took longer as the session grew, and a session that ran tens of thousands of tasks could keep Atomic busy until it stopped responding. Notices are still delivered once each, in the same order ([#7111](https://github.com/bastani-inc/atomic/issues/7111))
 
 ## [0.10.31] - 2026-12-05
 

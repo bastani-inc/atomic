@@ -707,24 +707,25 @@ export class TaskCompletionOutbox {
 		const attempted = new Set<string>();
 		for (;;) {
 			const ready: TaskCompletionEnvelope[] = [];
+			// Whether intents may be admitted now. Only an await lets it change, so it is read again after each one, not
+			// once per intent: reading it walks the transcript (#7111).
+			let admits: boolean | undefined;
 			for (const envelope of this.entries.values()) {
 				if (this.saving.has(envelope.completionId) || attempted.has(envelope.completionId)) continue;
 				if (this.restored.has(envelope.completionId) !== restored) continue;
 				attempted.add(envelope.completionId);
 				try {
-					const persisted = this.session
-						.getEntries()
-						.some(
-							(entry) =>
-								entry.type === "custom" &&
-								entry.customType === "task-completion-intent" &&
-								(entry.data as TaskCompletionEnvelope | undefined)?.completionId === envelope.completionId,
-						);
-					if (!persisted) await this.session.appendCustomEntry("task-completion-intent", envelope);
+					if (!this.session.hasTaskCompletionIntent(envelope.completionId)) {
+						admits = undefined;
+						await this.session.appendCustomEntry("task-completion-intent", envelope);
+					}
 					// Saved, it waits for a later flush, or the next open of a closed session (#5079); the rest are saved too.
-					if (!this.isOpen() || !this.canAdmit()) continue;
-					if (this.noticeSaved(envelope.completionId)) await this.acknowledge(envelope, restored);
-					else ready.push(envelope);
+					admits ??= this.isOpen() && this.canAdmit();
+					if (!admits) continue;
+					if (this.noticeSaved(envelope.completionId)) {
+						admits = undefined;
+						await this.acknowledge(envelope, restored);
+					} else ready.push(envelope);
 				} catch {
 					// Execution stays terminal. Explicit retry uses this same envelope and identity.
 				}
@@ -782,14 +783,9 @@ export class TaskCompletionOutbox {
 
 	/** Whether the notice of a completion is in this session, as when a process ended before acknowledging it. */
 	private noticeSaved(completionId: string): boolean {
-		if (this.session.getAdmissionKeys?.().has(completionId)) return true;
-		return this.session.getEntries().some(
-			(entry) =>
-				entry.type === "custom_message" &&
-				// A notice admitted with others carries the batch's key; each names its own completion.
-				(entry.stageAdmissionKey === completionId ||
-					(entry.customType === TASK_COMPLETION_MESSAGE_TYPE &&
-						(entry.details as { completionId?: unknown } | undefined)?.completionId === completionId)),
+		return (
+			this.session.getAdmissionKeys?.().has(completionId) === true ||
+			this.session.hasTaskCompletionNotice(completionId)
 		);
 	}
 

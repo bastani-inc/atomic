@@ -971,6 +971,17 @@ export class SessionManager {
 	getAdmissionKeys(): Pick<SessionKeyDigests, "has"> {
 		return this.admissionKeys;
 	}
+	/** @internal Whether a held entry is the saved intent of the completion `completionId`, without a history copy. */
+	hasTaskCompletionIntent(completionId: string): boolean {
+		return this.historyIndex.hasCompletionIntent(this.fileEntries, completionId);
+	}
+	/**
+	 * @internal Whether a held custom message was admitted under `completionId` or is the task notice of that
+	 * completion, without a history copy. Notices of earlier windows are in {@link getAdmissionKeys}.
+	 */
+	hasTaskCompletionNotice(completionId: string): boolean {
+		return this.historyIndex.hasCompletionNotice(this.fileEntries, completionId);
+	}
 	async findEntrySeq(id: string): Promise<number | undefined> {
 		const held = this.entrySeqs.get(id);
 		if (held !== undefined) return held;
