@@ -469,7 +469,126 @@ export function renderAgentPanelRows(
 	options: AgentPanelRenderOptions = {},
 ): string[] {
 	if (rows.length === 0) return [];
-	const { shown, showMain, hiddenAbove, hiddenBelow } = panelWindow(rows, options);
+	const lines: string[] = [];
+	renderPanel(rows, panelWindow(rows, options), width, style, options, (line) => lines.push(line));
+	return lines;
+}
+
+/** What a line of the panel's whole document draws. */
+export type AgentPanelLineKind =
+	| { readonly kind: "row"; readonly id: string; readonly selected: boolean }
+	| { readonly kind: "more"; readonly side: "above" | "below" };
+
+export interface AgentPanelDocumentOptions
+	extends Omit<AgentPanelRenderOptions, "selectedId" | "scroll" | "hiddenAbove" | "hiddenBelow"> {
+	/** Stands for the number of rows hidden in the `↑ N more` and `+N more` lines, which whoever scrolls fills in. */
+	readonly moreCount: string;
+	/** The lines drawn for each row before: a row drawn again in the same columns and look reuses its line. */
+	readonly lineCache?: AgentPanelLineCache;
+}
+
+/**
+ * What the panel drew for each row, by row id: its cells, and its lines by the columns and look they were drawn in.
+ * A row's object changes whenever its elapsed time does, every millisecond; what it shows changes far less often.
+ * `palette` is the colours the lines were drawn in: other colours, such as another theme's, draw every line anew.
+ */
+export interface AgentPanelLineCache {
+	palette: string;
+	readonly rows: Map<string, RowCells>;
+}
+
+/** A row's columns at a width, before they are fitted to the panel's column widths, and the lines drawn from them. */
+interface RowCells {
+	/** Everything these cells and lines were drawn from that the row's object holds, with the width. */
+	readonly drawnFrom: string;
+	readonly name: string;
+	readonly nameWidth: number;
+	readonly model: string;
+	readonly task: string;
+	readonly right: string;
+	readonly queued: string | undefined;
+	readonly lines: Map<string, string>;
+}
+
+export function agentPanelLineCache(): AgentPanelLineCache {
+	return { palette: "", rows: new Map() };
+}
+
+/** The colours `style` draws in now, as the escape codes around one character in each. */
+export function agentPanelPalette(style: AgentPanelStyle): string {
+	return [
+		style.accent("x"),
+		style.bold("x"),
+		style.dim("x"),
+		style.error("x"),
+		style.muted("x"),
+		style.success("x"),
+		style.text("x"),
+		style.warning("x"),
+	].join("");
+}
+
+/** What a row's cells and lines show of `row` at `width`: the same text means the same cells. */
+function drawnFrom(row: AgentPanelRow, width: number): string {
+	const elapsed = row.elapsedMs === undefined ? "" : formatPanelElapsed(row.elapsedMs);
+	return `${width}\u0000${row.kind}\u0000${row.state}\u0000${row.name}\u0000${row.task}\u0000${row.model ?? ""}\u0000${row.thinking ?? ""}\u0000${row.queued ?? ""}\u0000${row.waitingOn ?? ""}\u0000${row.tokens ?? ""}\u0000${elapsed}`;
+}
+
+/** The most looks a row keeps lines for: its plain and selected look, in two layouts. */
+const CACHED_LOOKS = 4;
+
+/**
+ * The focused panel's whole list, for a viewer that scrolls it and moves its cursor itself: the main row when it
+ * leads, every row, each followed by itself as it looks selected, and the `↑ N more` and `+N more` lines with
+ * `moreCount` for their numbers. `kinds` says what each line draws. The columns fit every row, not only those shown.
+ */
+export function renderAgentPanelDocument(
+	rows: readonly AgentPanelRow[],
+	width: number,
+	style: AgentPanelStyle,
+	options: AgentPanelDocumentOptions,
+): { readonly lines: string[]; readonly kinds: AgentPanelLineKind[] } {
+	const lines: string[] = [];
+	const kinds: AgentPanelLineKind[] = [];
+	if (rows.length === 0) return { lines, kinds };
+	const layout = { shown: rows, showMain: options.showMain ?? true, hiddenAbove: 0, hiddenBelow: 0 };
+	renderPanel(
+		rows,
+		layout,
+		width,
+		style,
+		options,
+		(line, kind) => {
+			lines.push(line);
+			kinds.push(kind);
+		},
+		options.moreCount,
+		options.lineCache,
+	);
+	return { lines, kinds };
+}
+
+/**
+ * Draw `layout`'s lines through `emit`. With `moreCount`, every row is drawn twice, as it looks and as it looks
+ * selected, and both `more` lines are drawn with `moreCount` for their numbers; without it, as `options` selects.
+ */
+function renderPanel(
+	rows: readonly AgentPanelRow[],
+	layout: ReturnType<typeof panelWindow>,
+	width: number,
+	style: AgentPanelStyle,
+	options: AgentPanelRenderOptions,
+	emitLine: (line: string, kind: AgentPanelLineKind) => void,
+	moreCount?: string,
+	cache?: AgentPanelLineCache,
+): void {
+	let lastLine = "";
+	const emit = (line: string, kind: AgentPanelLineKind) => {
+		lastLine = line;
+		emitLine(line, kind);
+	};
+	const { shown, showMain, hiddenAbove, hiddenBelow } = layout;
+	const both = moreCount !== undefined;
 	const count = shown.length;
 	const names = new Array<string>(count);
 	const nameWidths = new Array<number>(count);
@@ -480,19 +599,47 @@ export function renderAgentPanelRows(
 	let nameWidth = 4;
 	let modelWidth = 0;
 	const nested = (row: AgentPanelRow) => options.nestShells === true && row.kind === "shell";
+	const cellsOf = new Array<RowCells | undefined>(count);
+	if (cache !== undefined) {
+		const palette = agentPanelPalette(style);
+		if (palette !== cache.palette) {
+			cache.rows.clear();
+			cache.palette = palette;
+		}
+		// Rows no longer listed leave the cache once it holds twice as many as the list.
+		if (cache.rows.size > 2 * count + 16) {
+			const listed = new Set(shown.map((row) => row.id));
+			for (const id of cache.rows.keys()) if (!listed.has(id)) cache.rows.delete(id);
+		}
+	}
 	for (let i = 0; i < count; i++) {
 		const raw = shown[i]!;
-		const cleanName = panelText(raw.name);
-		const w = cellWidth(cleanName);
-		names[i] = cleanName;
-		nameWidths[i] = w;
+		const from = cache === undefined ? "" : drawnFrom(raw, width);
+		let cells = cache?.rows.get(raw.id);
+		if (cells === undefined || cells.drawnFrom !== from) {
+			const name = panelText(raw.name);
+			cells = {
+				drawnFrom: from,
+				name,
+				nameWidth: cellWidth(name),
+				model: width >= AGENT_PANEL_MODEL_MIN_WIDTH ? panelModelText(raw) : "",
+				task: panelText(raw.task),
+				right: rightColumn(raw, width),
+				queued: Number.isSafeInteger(raw.queued) && (raw.queued ?? 0) > 0 ? ` · ${raw.queued} queued` : undefined,
+				lines: new Map(),
+			};
+			cache?.rows.set(raw.id, cells);
+		}
+		cellsOf[i] = cells;
+		names[i] = cells.name;
+		nameWidths[i] = cells.nameWidth;
 		// A nested row's name starts after its indent, and ends in the same column as the others.
-		const span = nested(raw) ? w + NESTED_INDENT : w;
+		const span = nested(raw) ? cells.nameWidth + NESTED_INDENT : cells.nameWidth;
 		if (span > nameWidth) nameWidth = Math.min(span, 14);
-		models[i] = width >= AGENT_PANEL_MODEL_MIN_WIDTH ? panelModelText(raw) : "";
-		tasks[i] = panelText(raw.task);
-		rights[i] = rightColumn(raw, width);
-		queues[i] = Number.isSafeInteger(raw.queued) && (raw.queued ?? 0) > 0 ? ` · ${raw.queued} queued` : undefined;
+		models[i] = cells.model;
+		tasks[i] = cells.task;
+		rights[i] = cells.right;
+		queues[i] = cells.queued;
 	}
 	const modelColumn = options.modelColumn;
 	// The widest label as the rows report it: a label still waiting for its level counts for whether any column fits.
@@ -525,9 +672,9 @@ export function renderAgentPanelRows(
 	if (modelColumn !== undefined) modelWidth = modelColumn.column(width, modelWidth, fits, widest);
 	else if (modelWidth > 0 && !fits(modelWidth)) modelWidth = 0;
 	const viewing = options.viewedId !== undefined;
-	const lines: string[] = [];
 	const line = (
 		id: string,
+		selected: boolean,
 		glyphText: string,
 		name: string,
 		knownNameWidth: number,
@@ -538,13 +685,14 @@ export function renderAgentPanelRows(
 		model?: string,
 		indent = 0,
 	) => {
+		const push = (text: string) => emit(text, { kind: "row", id, selected });
 		// Columns 0-1 hold only the selection cursor.
-		const cursor = options.selectedId === id ? style.accent(style.bold("∀ ")) : "  ";
+		const cursor = selected ? style.accent(style.bold("∀ ")) : "  ";
 		const lead = indent > 0 ? `${cursor}${" ".repeat(indent)}` : cursor;
 		const paint = (text: string) => paintRow(style, tone, text);
 		if (width < 40) {
 			const shortName = fitToWidth(name, Math.max(1, width - 5 - indent)).text;
-			return lines.push(clampLine(`${lead}${glyphText} ${paint(shortName)}`, width));
+			return push(clampLine(`${lead}${glyphText} ${paint(shortName)}`, width));
 		}
 		const room = nameWidth - indent;
 		const fittedName = knownNameWidth <= room ? { text: name, width: knownNameWidth } : fitToWidth(name, room);
@@ -569,35 +717,52 @@ export function renderAgentPanelRows(
 		const pad = Math.max(1, width - fixed - fittedTask.width - rightWidth);
 		const rightText = paint(shownRight) + (shownQueued === undefined ? "" : style.warning(shownQueued));
 		const full = `${lead}${glyphText} ${paint(head)}  ${modelCell}${paint(fittedTask.text)}${" ".repeat(pad)}${rightText}`;
-		lines.push(clampLine(full, width));
+		push(clampLine(full, width));
 	};
+	/** The selections to draw a row in: both, or whether `options` selects it. */
+	const selections = (id: string): readonly boolean[] => (both ? [false, true] : [options.selectedId === id]);
 	if (showMain) {
-		const tone = rowTone(!viewing, false, options.selectedId === AGENT_PANEL_MAIN_ID);
-		line(AGENT_PANEL_MAIN_ID, mainGlyph(style, tone), "main", 4, "", "", tone);
+		for (const selected of selections(AGENT_PANEL_MAIN_ID)) {
+			const tone = rowTone(!viewing, false, selected);
+			line(AGENT_PANEL_MAIN_ID, selected, mainGlyph(style, tone), "main", 4, "", "", tone);
+		}
 	}
-	if (hiddenAbove > 0) lines.push(style.dim(truncateToWidth(`  ↑ ${hiddenAbove} more`, width)));
+	if (both || hiddenAbove > 0)
+		emit(style.dim(truncateToWidth(`  ↑ ${moreCount ?? hiddenAbove} more`, width)), { kind: "more", side: "above" });
 	for (let i = 0; i < count; i++) {
 		const raw = shown[i]!;
-		const tone = rowTone(
-			viewing && options.viewedId === raw.id,
-			options.faded?.(raw) === true,
-			options.selectedId === raw.id,
-		);
-		line(
-			raw.id,
-			glyph(raw, style, tone),
-			names[i]!,
-			nameWidths[i]!,
-			tasks[i]!,
-			rights[i]!,
-			tone,
-			queues[i],
-			models[i],
-			nested(raw) ? NESTED_INDENT : 0,
-		);
+		for (const selected of selections(raw.id)) {
+			const tone = rowTone(viewing && options.viewedId === raw.id, options.faded?.(raw) === true, selected);
+			const look =
+				cache === undefined
+					? ""
+					: `${width}|${nameWidth}|${modelWidth}|${models[i]}|${tone}|${selected ? 1 : 0}|${nested(raw) ? 1 : 0}`;
+			const drawn = cache === undefined ? undefined : cellsOf[i]!.lines.get(look);
+			if (drawn !== undefined) {
+				emit(drawn, { kind: "row", id: raw.id, selected });
+				continue;
+			}
+			line(
+				raw.id,
+				selected,
+				glyph(raw, style, tone),
+				names[i]!,
+				nameWidths[i]!,
+				tasks[i]!,
+				rights[i]!,
+				tone,
+				queues[i],
+				models[i],
+				nested(raw) ? NESTED_INDENT : 0,
+			);
+			if (cache === undefined) continue;
+			const looks = cellsOf[i]!.lines;
+			if (looks.size >= CACHED_LOOKS) looks.clear();
+			looks.set(look, lastLine);
+		}
 	}
-	if (hiddenBelow > 0) lines.push(style.dim(truncateToWidth(`  +${hiddenBelow} more`, width)));
-	return lines;
+	if (both || hiddenBelow > 0)
+		emit(style.dim(truncateToWidth(`  +${moreCount ?? hiddenBelow} more`, width)), { kind: "more", side: "below" });
 }
 
 /** Which rows `renderAgentPanelRows` draws for `options`, and the lines it adds around them. */
@@ -725,6 +890,25 @@ export class AgentPanelFocus {
 	private finishedAcknowledged = false;
 	private readonly paintedFinished = new Map<string, boolean>();
 	private selectionMovedUnseen = false;
+	/** The key each listed row's line goes by in the panel's whole document, by row id; `main` for the main row. */
+	private readonly itemKeys = new Map<string, string>();
+	/** The row id each item key names. */
+	private readonly itemIds = new Map<string, string>();
+	/** Whether the host moves the cursor and scrolls (the panel's whole document is drawn for it). */
+	private hostMoves = false;
+	/**
+	 * The item key under the host's cursor as the host last said, or as this panel last asked of it. While its row is
+	 * listed, it is the selection.
+	 */
+	private hostCursor: string | undefined;
+	/** The host's count of its own cursor moves, as it last said. */
+	private hostSeq = 0;
+	private requestVersion = 0;
+	/**
+	 * The last position asked of the host: the host takes each version once, unless the reader moved since. A move the
+	 * reader makes before it is sent withdraws it.
+	 */
+	hostRequest: { readonly version: number; readonly cursor: string; readonly top?: string } | undefined;
 	/** Whether the main-chat row leads the list; without it, ↑ on the first row returns to the prompt. */
 	get showMain(): boolean {
 		return panelShowsMain(this.rows);
@@ -751,6 +935,7 @@ export class AgentPanelFocus {
 			ids.add(row.id);
 			return true;
 		});
+		this.keyItems();
 		const armed = this.stopConfirm.pending();
 		const settled = rows.find((row) => row.id === armed && isFinishedPanelRow(row));
 		if (settled !== undefined) {
@@ -763,7 +948,13 @@ export class AgentPanelFocus {
 		) {
 			this.finishedWhileArmed = undefined;
 		}
-		if (this.selectedId !== AGENT_PANEL_MAIN_ID) {
+		// The host shows the cursor: the selection is the row under it while that row is listed.
+		const followed = this.hostMoves && this.hostCursor !== undefined ? this.itemIds.get(this.hostCursor) : undefined;
+		const selectedBefore = this.selectedId;
+		if (followed !== undefined) {
+			this.selectedId = followed;
+			this.syncSelectedKey();
+		} else if (this.selectedId !== AGENT_PANEL_MAIN_ID) {
 			const exact = this.rows.find((row) => row.id === this.selectedId);
 			if (exact !== undefined) {
 				this.selectedKey = panelItemStableKey(exact);
@@ -784,6 +975,90 @@ export class AgentPanelFocus {
 			if (mainWasShown) this.selectionMovedUnseen = true;
 		}
 		this.keepInView();
+		// The selection moved here, off a row the host no longer lists: the host is asked to show it.
+		if (this.hostMoves && followed === undefined && this.selectedId !== selectedBefore) this.askHost();
+	}
+
+	/**
+	 * Give each listed row its item key, which never passes to another row: `stable:` and the subagent's own key while
+	 * it is the only listed row with it (so the cursor stays on a subagent whose run starts again under a new id), else
+	 * `row:` and its row id. A key the host still shows for a row that left names no row, never the next row with a
+	 * like key.
+	 */
+	private keyItems(): void {
+		this.itemKeys.clear();
+		this.itemIds.clear();
+		if (this.showMain) {
+			this.itemKeys.set(AGENT_PANEL_MAIN_ID, AGENT_PANEL_MAIN_ID);
+			this.itemIds.set(AGENT_PANEL_MAIN_ID, AGENT_PANEL_MAIN_ID);
+		}
+		const sharing = new Map<string, number>();
+		for (const row of this.rows) {
+			const stable = panelItemStableKey(row);
+			if (stable !== row.id) sharing.set(stable, (sharing.get(stable) ?? 0) + 1);
+		}
+		for (const row of this.rows) {
+			const stable = panelItemStableKey(row);
+			const key = stable !== row.id && sharing.get(stable) === 1 ? `stable:${stable}` : `row:${row.id}`;
+			this.itemKeys.set(row.id, key);
+			this.itemIds.set(key, row.id);
+		}
+	}
+
+	/** The key the line of row `id` goes by in the panel's whole document; `main` for the main row. */
+	itemKey(id: string): string | undefined {
+		return this.itemKeys.get(id);
+	}
+
+	/** The row id an item key of the panel's whole document names, while that row is listed. */
+	itemId(key: string): string | undefined {
+		return this.itemIds.get(key);
+	}
+
+	/**
+	 * Whether the host moves the cursor and scrolls the panel's whole document. When it starts to, it is asked to show
+	 * the selection with the rows from the scroll position on top.
+	 */
+	setHostMoves(on: boolean): void {
+		if (on === this.hostMoves) return;
+		this.hostMoves = on;
+		if (on) this.askHost(true);
+	}
+
+	/** Ask the host to put the cursor on the selection (and the row at the scroll position on top). */
+	private askHost(withTop = false): void {
+		const cursor = this.itemKey(this.selectedId);
+		if (cursor === undefined) return;
+		const top = withTop ? this.itemKey(this.rows[this.scroll]?.id ?? "") : undefined;
+		this.hostRequest = { version: ++this.requestVersion, cursor, ...(top === undefined ? {} : { top }) };
+		this.hostCursor = cursor;
+	}
+
+	/**
+	 * Where the host's cursor is, as it says after it moved and before each key or click it hands over: the selection
+	 * is the row under it. A move the reader made there disarms a stop and clears a notice, as an arrow key here does.
+	 * When the row under it is no longer listed, the next open or stop does nothing: it would act on another row.
+	 */
+	followHost(cursorKey: string | undefined, seq: number, scrollTop: number): void {
+		if (seq > this.hostSeq) {
+			this.hostSeq = seq;
+			this.stopConfirm.reset();
+			this.finishedWhileArmed = undefined;
+			this.selectionMovedUnseen = false;
+			// A position asked of the host before this move would undo it once sent: the reader's move wins.
+			this.hostRequest = undefined;
+		}
+		this.scroll = scrollTop;
+		if (cursorKey === undefined) return;
+		this.hostCursor = cursorKey;
+		const id = this.itemIds.get(cursorKey);
+		if (id === undefined) {
+			this.selectionMovedUnseen = true;
+			return;
+		}
+		this.selectedId = id;
+		this.syncSelectedKey();
+		this.selectionMovedUnseen = false;
 	}
 	/** Snapshot the panel's stable selection key, order keys, and scroll offset before leaving for a nested detail view. */
 	captureAnchor(id = this.selectedId): ListSelectionAnchor {
@@ -875,6 +1150,14 @@ export class AgentPanelFocus {
 		this.keepInView();
 	}
 	handleInput(data: string, is: (data: string, key: string) => boolean): boolean {
+		const selected = this.selectedId;
+		const handled = this.handleKey(data, is);
+		// A move made here, such as ↓ on the last row wrapping to the first, is asked of the host that shows the cursor.
+		if (this.hostMoves && this.selectedId !== selected) this.askHost();
+		return handled;
+	}
+
+	private handleKey(data: string, is: (data: string, key: string) => boolean): boolean {
 		if (this.helpOpen) {
 			this.stopConfirm.reset();
 			this.finishedWhileArmed = undefined;

@@ -46,14 +46,18 @@ import {
 	AGENT_PANEL_IDLE_ROWS,
 	AGENT_PANEL_MAIN_ID,
 	AgentPanelFocus,
+	type AgentPanelLineKind,
 	AgentPanelModel,
 	type AgentPanelRow,
 	type AgentPanelStyle,
 	agentPanelKeys,
+	agentPanelLineCache,
+	agentPanelPalette,
 	agentPanelRowIdAtLine,
 	isActivePanelRow,
 	isFinishedPanelRow,
 	panelTaskId,
+	renderAgentPanelDocument,
 	renderAgentPanelHint,
 	renderAgentPanelRows,
 } from "../interactive/components/agent-panel.ts";
@@ -70,6 +74,15 @@ import {
 import { isPhysicalCtrlC } from "../interactive/interactive-key-identity.ts";
 import { getGlobalTheme } from "../interactive/theme/global-theme.ts";
 import { theme } from "../interactive/theme/theme.js";
+import {
+	type HostViewportSpec,
+	type HostViewportState,
+	hostOwnsViewport,
+	OVERFLOW_ABOVE_ROW,
+	OVERFLOW_BELOW_ROW,
+	OVERFLOW_COUNT,
+	SELECTED_ROW_PREFIX,
+} from "../interactive-engine/host-viewport.ts";
 import { showTaskInspector, type TaskInspectorUi } from "./task-ui-bridge.js";
 
 export interface AgentPanelCounts {
@@ -1052,8 +1065,12 @@ export async function showAgentPanel(
 	const bridge = agentViewBridge(session);
 	/** The shown subagent's row, as the last ranking found it. */
 	let focusViewed: string | undefined;
-	const focusedRows = (scroll: number) => {
-		const ranking = rankPanelSession(session, { start: Math.max(0, scroll), limit: AGENT_PANEL_FOCUSED_ROWS });
+	/** The ranked rows, with their times brought up to date in the window from `scroll`, or in every row. */
+	const focusedRows = (scroll: number, every = false) => {
+		const ranking = rankPanelSession(
+			session,
+			every ? {} : { start: Math.max(0, scroll), limit: AGENT_PANEL_FOCUSED_ROWS },
+		);
 		focusViewed = ranking.viewed;
 		return ranking.rows;
 	};
@@ -1092,8 +1109,84 @@ export async function showAgentPanel(
 				let cachedRowLines: string[] = [];
 				let materializedScroll = initialScroll;
 				let tick: ReturnType<typeof setInterval> | undefined;
+				/**
+				 * Whether the host moves the cursor and scrolls: then the panel draws its whole list, every row also as it
+				 * looks selected, and the host shows the rows that fit. Only under an engine whose host does that, and not
+				 * while the keys overlay is open.
+				 */
+				const hosted = () => hostOwnsViewport(tui) && !focus.helpOpen;
+				/** Each row's lines in the whole list: a refresh draws only the rows that changed. */
+				const lineCache = agentPanelLineCache();
+				/** The whole list as last drawn for the host, with what each line draws, and the inputs it was drawn from. */
+				let listDocument:
+					| {
+							readonly lines: readonly string[];
+							readonly rowKeys: readonly string[];
+							readonly kinds: readonly AgentPanelLineKind[];
+							readonly spec: Omit<HostViewportSpec, "request">;
+							readonly rows: readonly AgentPanelRow[];
+							readonly width: number;
+							readonly main: boolean;
+							readonly viewed: string | undefined;
+							readonly faded: string;
+							readonly palette: string;
+					  }
+					| undefined;
+				/** The whole list's lines and keys for `width`, drawn again only when what it shows changed. */
+				const documentFor = (width: number) => {
+					const main = focus.showMain;
+					const fadedRows = currentRows.flatMap((row, index) => (faded(row) ? [index] : [])).join(",");
+					const palette = agentPanelPalette(style);
+					if (
+						listDocument?.rows === currentRows &&
+						listDocument.width === width &&
+						listDocument.main === main &&
+						listDocument.viewed === focusViewed &&
+						listDocument.faded === fadedRows &&
+						listDocument.palette === palette
+					)
+						return listDocument;
+					const drawn = renderAgentPanelDocument(currentRows, width, style, {
+						faded,
+						showMain: main,
+						modelColumn,
+						moreCount: OVERFLOW_COUNT,
+						lineCache,
+						...focusMarks(),
+					});
+					const rowKeys = drawn.kinds.map((kind) => {
+						if (kind.kind === "more") return kind.side === "above" ? OVERFLOW_ABOVE_ROW : OVERFLOW_BELOW_ROW;
+						const key = focus.itemKey(kind.id) ?? "";
+						return kind.selected ? `${SELECTED_ROW_PREFIX}${key}` : key;
+					});
+					const head = main ? 3 : 1;
+					listDocument = {
+						lines: drawn.lines,
+						rowKeys,
+						kinds: drawn.kinds,
+						spec: {
+							head,
+							foot: 2,
+							// The main row, the rows the panel shows at once, and the hint; the "more" rows come on top.
+							height: (main ? 1 : 0) + AGENT_PANEL_FOCUSED_ROWS + 1,
+							keys: { cursorUp: ["up"], cursorDown: ["down"], cursorFirst: ["home"], cursorLast: ["end"] },
+						},
+						rows: currentRows,
+						width,
+						main,
+						viewed: focusViewed,
+						faded: fadedRows,
+						palette,
+					};
+					return listDocument;
+				};
+				/** The whole list the last frame drew, while the host moves the cursor in it. */
+				let shownDocument: typeof listDocument;
+				/** Whether `currentRows` were ranked for the host's whole list (every row's time up to date). */
+				let hostedRows = false;
 				const modelColumn = new ModelColumn(() => {
 					cachedRows = undefined;
+					listDocument = undefined;
 					tui.requestRender();
 				});
 				const finish = () => {
@@ -1165,10 +1258,11 @@ export async function showAgentPanel(
 				focus.enter(selectId, initialAnchor);
 				const refreshRows = () => {
 					materializedScroll = focus.scroll;
-					currentRows = focusedRows(materializedScroll);
+					hostedRows = hosted();
+					currentRows = focusedRows(materializedScroll, hostedRows);
 					if (currentRows.length === 0 && materializedScroll > 0) {
 						materializedScroll = 0;
-						currentRows = focusedRows(0);
+						currentRows = focusedRows(0, hostedRows);
 					}
 					focus.update(currentRows);
 					// The last row left by itself (it finished, or nothing is active any more): the focus goes back
@@ -1217,18 +1311,50 @@ export async function showAgentPanel(
 					invalidate() {
 						cachedRows = undefined;
 						cachedRowLines = [];
+						listDocument = undefined;
+						lineCache.rows.clear();
 					},
 					/** The id of the row last drawn on `row`, so a click on a row whose item changed is not taken. */
 					paintedRowKey(row: number): string | undefined {
+						if (shownDocument !== undefined) return shownDocument.rowKeys[row];
 						if (paintedFocus === undefined) return undefined;
 						const { rows, ...view } = paintedFocus;
 						return agentPanelRowIdAtLine(rows, view, row);
 					},
+					hostViewport(): HostViewportSpec | undefined {
+						if (shownDocument === undefined) return undefined;
+						const request = focus.hostRequest;
+						return request === undefined ? shownDocument.spec : { ...shownDocument.spec, request };
+					},
+					onHostViewport(state: HostViewportState) {
+						if (shownDocument === undefined) return;
+						try {
+							// The rows the host's cursor names are the ones listed now.
+							if (dirty) {
+								dirty = false;
+								refreshRows();
+							}
+							focus.followHost(state.cursorKey, state.seq, state.scrollTop);
+							syncTick();
+						} catch (error) {
+							report(error);
+						}
+						// The hint names what the selected row's keys do.
+						tui.requestRender();
+					},
 					handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-						if (focus.helpOpen || paintedFocus === undefined || !isSingleLeftClick(event)) return undefined;
-						// The rows the reader saw: the panel's rows can change before it paints them again.
-						const { rows, ...view } = paintedFocus;
-						const id = agentPanelRowIdAtLine(rows, view, event.y);
+						if (focus.helpOpen || !isSingleLeftClick(event)) return undefined;
+						let id: string | undefined;
+						if (shownDocument !== undefined) {
+							// The host sends the row of the whole list it showed there.
+							const kind = shownDocument.kinds[Math.floor(event.y)];
+							id = kind?.kind === "row" ? kind.id : undefined;
+						} else {
+							if (paintedFocus === undefined) return undefined;
+							// The rows the reader saw: the panel's rows can change before it paints them again.
+							const { rows, ...view } = paintedFocus;
+							id = agentPanelRowIdAtLine(rows, view, event.y);
+						}
 						if (id === undefined) return undefined;
 						try {
 							focus.click(id);
@@ -1242,12 +1368,24 @@ export async function showAgentPanel(
 					render(width: number) {
 						try {
 							const w = +width;
-							if (dirty || materializedScroll !== focus.scroll) {
+							const whole = hosted();
+							focus.setHostMoves(whole);
+							// The whole list is ranked once per change; the window is ranked again as it scrolls.
+							if (dirty || (!whole && materializedScroll !== focus.scroll) || whole !== hostedRows) {
 								dirty = false;
 								refreshRows();
 								syncTick();
 							}
 							paintedFocus = undefined;
+							shownDocument = undefined;
+							if (whole && Number.isFinite(w) && currentRows.length > 0) {
+								shownDocument = documentFor(w);
+								focus.notePainted(currentRows);
+								return [
+									...shownDocument.lines,
+									truncateToWidth(renderAgentPanelHint(focus, w, style, keys), w),
+								];
+							}
 							if (focus.helpOpen)
 								return renderNavKeyOverlay(
 									"keys · agents",
@@ -1324,7 +1462,7 @@ export async function showAgentPanel(
 							return true;
 						}
 						try {
-							if (dirty || materializedScroll !== focus.scroll) {
+							if (dirty || (!hostedRows && materializedScroll !== focus.scroll)) {
 								dirty = false;
 								refreshRows();
 							}

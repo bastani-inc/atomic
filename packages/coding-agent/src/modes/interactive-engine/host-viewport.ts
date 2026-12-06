@@ -20,6 +20,15 @@ import { frameChange } from "./frame-change.ts";
 /** Starts the key of a row that draws an item as it looks under the cursor. */
 export const SELECTED_ROW_PREFIX = "\u0001";
 
+/**
+ * The keys of a head row and a foot row the host shows only while body items are hidden above, and below, the scrolled
+ * rows shown, such as `↑ 3 more`. They take no scrolled rows. A document that fills its height never shows them.
+ */
+export const OVERFLOW_ABOVE_ROW = "\u0002above";
+export const OVERFLOW_BELOW_ROW = "\u0002below";
+/** Stands once in an overflow row's text, outside any escape sequence, for the count of items hidden there. */
+export const OVERFLOW_COUNT = "\u0002";
+
 /** Starts the key of a row that draws an item pinned above the scrolled rows. */
 export const PINNED_ROW_PREFIX = "\u0003";
 
@@ -81,9 +90,17 @@ export interface ViewPin {
 export interface ViewDocument {
 	readonly lines: readonly string[];
 	readonly rowKeys: readonly string[] | undefined;
-	/** Frame rows of the head and the foot. */
+	/** Frame rows of the head and the foot, without the rows that draw a head item selected and the overflow rows. */
 	readonly head: readonly number[];
 	readonly foot: readonly number[];
+	/**
+	 * The items of the head (a run of head rows with one key), which never scroll: `first` counts in `head`. The cursor
+	 * stands on those drawn selected too, before any body item.
+	 */
+	readonly headItems: readonly ViewItem[];
+	/** The frame rows keyed {@link OVERFLOW_ABOVE_ROW} in the head and {@link OVERFLOW_BELOW_ROW} in the foot. */
+	readonly above?: number;
+	readonly below?: number;
 	/** Frame rows shown above the foot while the reader is above the end. */
 	readonly away: readonly number[];
 	/** Pinned rows, by their item's first body row. */
@@ -103,6 +120,50 @@ export interface ViewportPosition {
 	readonly end: boolean;
 	/** The key of the item the cursor stands on. */
 	readonly cursor?: string;
+}
+
+/**
+ * The head's rows: those painted when no head item is selected, its items (runs of rows with one key) with the rows
+ * that draw them selected, and its overflow row.
+ */
+function headOf(
+	rowKeys: readonly string[] | undefined,
+	rows: number,
+): { head: number[]; headItems: ViewItem[]; above?: number } {
+	const head: number[] = [];
+	const items: ViewItem[] = [];
+	const selected = new Map<string, number[]>();
+	let above: number | undefined;
+	let run: { key: string; first: number; count: number } | undefined;
+	const close = () => {
+		if (run && run.key !== "") items.push({ ...run });
+		run = undefined;
+	};
+	for (let row = 0; row < rows; row++) {
+		const key = rowKeys?.[row] ?? "";
+		if (key === OVERFLOW_ABOVE_ROW && above === undefined) {
+			above = row;
+			close();
+			continue;
+		}
+		if (key.startsWith(SELECTED_ROW_PREFIX)) {
+			const item = key.slice(SELECTED_ROW_PREFIX.length);
+			selected.set(item, [...(selected.get(item) ?? []), row]);
+			continue;
+		}
+		if (run?.key !== key) {
+			close();
+			run = { key, first: head.length, count: 0 };
+		}
+		run.count++;
+		head.push(row);
+	}
+	close();
+	const headItems = items.map((item) => {
+		const rows = selected.get(item.key);
+		return rows ? { ...item, selected: rows } : item;
+	});
+	return { head, headItems, ...(above === undefined ? {} : { above }) };
 }
 
 export function viewDocument(
@@ -169,11 +230,21 @@ export function viewDocument(
 			}),
 		),
 	].sort((left, right) => left - right);
+	const top = headOf(rowKeys, head);
+	const footRows: number[] = [];
+	let below: number | undefined;
+	for (let row = lines.length - foot; row < lines.length; row++) {
+		if (rowKeys?.[row] === OVERFLOW_BELOW_ROW && below === undefined) below = row;
+		else footRows.push(row);
+	}
 	return {
 		lines,
 		rowKeys,
-		head: Array.from({ length: head }, (_, row) => row),
-		foot: Array.from({ length: foot }, (_, row) => lines.length - foot + row),
+		head: top.head,
+		foot: footRows,
+		headItems: top.headItems,
+		...(top.above === undefined ? {} : { above: top.above }),
+		...(below === undefined ? {} : { below }),
 		away: Array.from({ length: away }, (_, row) => bodyEnd + row),
 		pins,
 		marks,
@@ -209,35 +280,79 @@ function pinAt(document: ViewDocument, top: number): ViewPin | undefined {
 	return pin !== undefined && top - pin.first > pin.offset ? pin : undefined;
 }
 
-export function paintHostViewport(document: ViewDocument, position: ViewportPosition, height: number): PaintedViewport {
-	const rows: number[] = [...document.head];
+/** `rows[at]`, or the row drawing it selected when `cursor` is the item there. */
+function rowUnder(rows: readonly number[], at: number, cursor: ViewItem | undefined): number {
+	const within = cursor === undefined ? -1 : at - cursor.first;
+	const selected = cursor?.selected;
+	return selected !== undefined && within >= 0 && within < cursor!.count ? (selected[within] ?? rows[at]!) : rows[at]!;
+}
+
+/** How many body items are hidden entirely above, and below, the `shown` body rows from `top`. */
+function hiddenItems(document: ViewDocument, top: number, shown: number): { above: number; below: number } {
+	const end = top + shown;
+	let above = 0;
+	let below = 0;
+	for (const item of document.items) {
+		if (item.first + item.count <= top) above++;
+		else if (item.first >= end) below++;
+	}
+	return { above, below };
+}
+
+/** An overflow row's text with its count in. */
+function overflowLine(line: string, count: number): string {
+	return line.replace(OVERFLOW_COUNT, String(count));
+}
+
+/**
+ * The head (a head item under the cursor drawn selected), the `↑` overflow row while items are hidden above, the
+ * scrolled rows (with the pinned row and away rows of a transcript), the `+` overflow row while items are hidden below,
+ * and the foot. `overflow` false leaves the overflow rows out (a document that fills its height).
+ */
+export function paintHostViewport(
+	document: ViewDocument,
+	position: ViewportPosition,
+	height: number,
+	overflow = true,
+): PaintedViewport {
+	const headCursor = headItemOf(document, position.cursor);
+	const rows: number[] = document.head.map((_, at) => rowUnder(document.head, at, headCursor));
 	const shown = bodyHeight(document, height);
 	const last = Math.max(0, document.body.length - shown);
 	const top = Math.max(0, Math.min(position.top, last));
 	// Above the end, the away rows take the last rows shown, and a pinned row the first (as the chat's viewport does).
 	const away = top < last && shown > 1 ? document.away.slice(0, shown - 1) : [];
 	const pin = top < last && top > 0 && shown - away.length > 2 ? pinAt(document, top) : undefined;
-	if (pin !== undefined) rows.push(pin.row);
 	const content = shown - away.length - (pin === undefined ? 0 : 1);
-	const cursor = cursorItem(document, position.cursor);
-	for (let row = top; row < Math.min(document.body.length, top + content); row++) {
-		const selected = cursor?.selected;
-		const within = cursor === undefined ? -1 : row - cursor.first;
-		rows.push(
-			selected !== undefined && within >= 0 && within < cursor!.count
-				? (selected[within] ?? document.body[row]!)
-				: document.body[row]!,
-		);
+	const hidden = overflow ? hiddenItems(document, top, Math.min(content, document.body.length - top)) : undefined;
+	const counted = new Map<number, string>();
+	if (document.above !== undefined && hidden !== undefined && hidden.above > 0) {
+		rows.push(document.above);
+		counted.set(document.above, overflowLine(document.lines[document.above] ?? "", hidden.above));
 	}
+	if (pin !== undefined) rows.push(pin.row);
+	const cursor = cursorItem(document, position.cursor);
+	for (let row = top; row < Math.min(document.body.length, top + content); row++)
+		rows.push(rowUnder(document.body, row, cursor));
 	const scrolled = rows.length - document.head.length;
+	if (document.below !== undefined && hidden !== undefined && hidden.below > 0) {
+		rows.push(document.below);
+		counted.set(document.below, overflowLine(document.lines[document.below] ?? "", hidden.below));
+	}
 	rows.push(...away, ...document.foot);
-	return withoutCutImages({ lines: rows.map((row) => document.lines[row] ?? ""), rows, scrolled }, document);
+	const lines = rows.map((row) => counted.get(row) ?? document.lines[row] ?? "");
+	return withoutCutImages({ lines, rows, scrolled }, document);
 }
 
-/** The item the cursor stands on, when the document has it. */
+/** The body item the cursor stands on, when the document has it. */
 function cursorItem(document: ViewDocument, key: string | undefined): ViewItem | undefined {
 	const index = key === undefined ? undefined : document.itemAt.get(key);
 	return index === undefined ? undefined : document.items[index];
+}
+
+/** The head item the cursor stands on, when the document has it. */
+function headItemOf(document: ViewDocument, key: string | undefined): ViewItem | undefined {
+	return key === undefined ? undefined : document.headItems.find((item) => item.key === key);
 }
 
 /** Moves the host makes itself, when the component names a key for them. */
@@ -331,7 +446,12 @@ export function moveHostViewport(
 
 /** The items the cursor can stand on: those the component drew selected too. */
 function selectableItems(document: ViewDocument): ViewItem[] {
-	return document.items.filter((item) => item.selected !== undefined);
+	return [...document.headItems, ...document.items].filter((item) => item.selected !== undefined);
+}
+
+/** Where `item` is for a page move: its first body row, or just above the body for a head item. */
+function pageRow(document: ViewDocument, item: ViewItem): number {
+	return document.headItems.includes(item) ? -1 : item.first;
 }
 
 function moveCursor(
@@ -358,7 +478,7 @@ function moveCursor(
 	const at = position.cursor === undefined ? -1 : items.findIndex((item) => item.key === position.cursor);
 	let next: ViewItem | undefined;
 	// The first or last item, or a page past the rows held, is among the rows the component did not send: its move.
-	if (move === "cursorFirst") next = ends.before ? undefined : items[0];
+	if (move === "cursorFirst") next = ends.before && !document.headItems.includes(items[0]!) ? undefined : items[0];
 	else if (move === "cursorLast") next = ends.after ? undefined : items.at(-1);
 	else if (at < 0) next = undefined;
 	else if (move === "cursorDown") next = items[at + 1];
@@ -369,16 +489,19 @@ function moveCursor(
 		const past = target < 0 ? ends.before : target >= items.length ? ends.after : false;
 		next = past ? undefined : items[Math.max(0, Math.min(items.length - 1, target))];
 	} else if (move === "cursorPageDown") {
-		const target = items[at]!.first + shown;
+		const target = pageRow(document, items[at]!) + shown;
 		const later = items.slice(at + 1);
 		next =
 			ends.after && target >= document.body.length
 				? undefined
-				: (later.filter((item) => item.first <= target).at(-1) ?? later[0]);
+				: (later.filter((item) => pageRow(document, item) <= target).at(-1) ?? later[0]);
 	} else {
-		const target = items[at]!.first - shown;
+		const target = pageRow(document, items[at]!) - shown;
 		const earlier = items.slice(0, at);
-		next = ends.before && target < 0 ? undefined : (earlier.find((item) => item.first >= target) ?? earlier.at(-1));
+		next =
+			ends.before && target < 0
+				? undefined
+				: (earlier.find((item) => pageRow(document, item) >= target) ?? earlier.at(-1));
 	}
 	// Off either end: the component decides what that does (close the list, read more).
 	if (next === undefined) return undefined;
@@ -393,6 +516,8 @@ function showItem(
 	shown: number,
 	ends: HostViewportEnds,
 ): ViewportPosition {
+	// A head item is always shown: the body stays where it is.
+	if (document.headItems.includes(item)) return position;
 	const last = Math.max(0, document.body.length - shown);
 	let top = position.top;
 	if (item.first < top || item.count > shown) top = item.first;
@@ -500,12 +625,13 @@ function rebaseCursor(
 ): string | undefined {
 	const selectable = selectableItems(next);
 	if (selectable.length === 0) return undefined;
-	const kept = cursor === undefined ? undefined : next.itemAt.get(cursor);
-	if (kept !== undefined && next.items[kept]!.selected !== undefined) return cursor;
+	if (cursor !== undefined && selectable.some((item) => item.key === cursor)) return cursor;
 	const was = cursor === undefined ? undefined : previous.itemAt.get(cursor);
 	if (was === undefined) return selectable[0]!.key;
+	// A body item's place is in the body: the cursor goes to a body item there, into the head only when none is left.
 	const row = bodyRowAtOrAfter(next, rowAfter(previous.body[previous.items[was]!.first]!, changed()));
-	return (selectable.find((item) => item.first >= row) ?? selectable.at(-1)!).key;
+	const body = selectable.filter((item) => !next.headItems.includes(item));
+	return (body.find((item) => item.first >= row) ?? body.at(-1) ?? selectable.at(-1)!).key;
 }
 
 /** A position the component asks the host for: a row at the top, an item under the cursor, or the end. */
@@ -707,8 +833,7 @@ function requestedPosition(
 		const top = Math.min(document.items[topIndex]!.first, last);
 		next = { ...next, top, end: ends.follow === true && top >= last };
 	}
-	const cursorIndex = request.cursor === undefined ? undefined : document.itemAt.get(request.cursor);
-	const cursor = cursorIndex === undefined ? undefined : document.items[cursorIndex]!;
+	const cursor = cursorItem(document, request.cursor) ?? headItemOf(document, request.cursor);
 	if (cursor?.selected !== undefined) next = showItem(document, { ...next, cursor: cursor.key }, cursor, shown, ends);
 	return next;
 }
@@ -802,7 +927,8 @@ export class HeldViewport {
 	 */
 	paint(rows: number, width = 0): PaintedViewport {
 		const height = this.height(rows);
-		let painted = paintHostViewport(this.document, this.position, height);
+		// A document that fills its height never paints more than it: it shows no overflow rows.
+		let painted = paintHostViewport(this.document, this.position, height, this.spec?.fill !== true);
 		const missing = this.spec?.fill === true ? height - painted.lines.length : 0;
 		if (missing > 0) {
 			const at = this.document.head.length + (painted.scrolled ?? 0);
