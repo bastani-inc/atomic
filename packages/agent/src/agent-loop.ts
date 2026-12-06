@@ -280,6 +280,7 @@ async function runLoop(
 
 			const toolResults: ToolResultMessage[] = [];
 			hasMoreToolCalls = false;
+			let stopRunAfterTurn = false;
 			if (toolCalls.length > 0) {
 				// A "length" stop means the output was cut off by the token limit, so
 				// every tool call in the message may carry truncated arguments. Fail
@@ -290,6 +291,7 @@ async function runLoop(
 						: await executeToolCalls(currentContext, message, config, signal, emit);
 				toolResults.push(...executedToolBatch.messages);
 				hasMoreToolCalls = !executedToolBatch.terminate;
+				stopRunAfterTurn = executedToolBatch.stopRun;
 
 				for (const result of toolResults) {
 					currentContext.messages.push(result);
@@ -306,7 +308,7 @@ async function runLoop(
 			const decision = await config.finishTurn?.(lastCompletedTurn, signal);
 			await emit({ type: "turn_end", message, toolResults });
 
-			if (decision?.action === "end") {
+			if (decision?.action === "end" || stopRunAfterTurn) {
 				await emit({ type: "agent_end", messages: newMessages });
 				return;
 			}
@@ -540,7 +542,7 @@ async function failToolCallsFromTruncatedMessage(
 		await emitToolResultMessage(toolResultMessage, emit);
 		messages.push(toolResultMessage);
 	}
-	return { messages, terminate: false };
+	return { messages, terminate: false, stopRun: false };
 }
 
 /**
@@ -566,6 +568,7 @@ async function executeToolCalls(
 type ExecutedToolCallBatch = {
 	messages: ToolResultMessage[];
 	terminate: boolean;
+	stopRun: boolean;
 };
 
 async function executeToolCallsSequential(
@@ -578,6 +581,7 @@ async function executeToolCallsSequential(
 ): Promise<ExecutedToolCallBatch> {
 	const finalizedCalls: FinalizedToolCallOutcome[] = [];
 	const messages: ToolResultMessage[] = [];
+	const repeatedFailures: RepeatedFailureStop = { stopsRun: false };
 
 	for (const toolCall of toolCalls) {
 		await emit({
@@ -595,6 +599,7 @@ async function executeToolCallsSequential(
 				{ toolCall, result: preparation.result, isError: preparation.isError },
 				preparation.failureCause,
 				signal,
+				repeatedFailures,
 			);
 		} else {
 			const executed = await executePreparedToolCall(preparation, signal, emitToolExecutionUpdate(toolCall, emit));
@@ -603,6 +608,7 @@ async function executeToolCallsSequential(
 				await finalizeExecutedToolCall(currentContext, assistantMessage, preparation, executed, config, signal),
 				"environment",
 				signal,
+				repeatedFailures,
 			);
 		}
 
@@ -620,6 +626,7 @@ async function executeToolCallsSequential(
 	return {
 		messages,
 		terminate: shouldTerminateToolBatch(finalizedCalls),
+		stopRun: repeatedFailures.stopsRun,
 	};
 }
 
@@ -632,6 +639,7 @@ async function executeToolCallsParallel(
 	emit: AgentEventSink,
 ): Promise<ExecutedToolCallBatch> {
 	const finalizedCalls: FinalizedToolCallEntry[] = [];
+	const repeatedFailures: RepeatedFailureStop = { stopsRun: false };
 
 	for (const toolCall of toolCalls) {
 		await emit({
@@ -648,6 +656,7 @@ async function executeToolCallsParallel(
 				{ toolCall, result: preparation.result, isError: preparation.isError },
 				preparation.failureCause,
 				signal,
+				repeatedFailures,
 			);
 			await emitToolExecutionEnd(finalized, emit);
 			finalizedCalls.push(finalized);
@@ -673,6 +682,7 @@ async function executeToolCallsParallel(
 				await finalizeExecutedToolCall(currentContext, assistantMessage, preparation, executed, config, signal),
 				"environment",
 				signal,
+				repeatedFailures,
 			);
 			await emitToolExecutionEnd(finalized, emit);
 			return finalized;
@@ -695,6 +705,7 @@ async function executeToolCallsParallel(
 	return {
 		messages,
 		terminate: shouldTerminateToolBatch(orderedFinalizedCalls),
+		stopRun: repeatedFailures.stopsRun,
 	};
 }
 
@@ -831,14 +842,19 @@ async function prepareToolCall(
 	}
 }
 
+type RepeatedFailureStop = { stopsRun: boolean };
+
 function noteRepeatedFailure(
 	context: AgentContext,
 	outcome: FinalizedToolCallOutcome,
 	cause: ToolFailureCause | "aborted",
 	signal: AbortSignal | undefined,
+	repeatedFailures: RepeatedFailureStop,
 ): FinalizedToolCallOutcome {
 	if (cause === "aborted" || signal?.aborted) return outcome;
-	return withRepeatedFailureNote(context.messages, outcome, cause);
+	const noted = withRepeatedFailureNote(context.messages, outcome, cause);
+	if (noted.stopsRun) repeatedFailures.stopsRun = true;
+	return noted.outcome;
 }
 
 function emitToolExecutionUpdate(toolCall: AgentToolCall, emit: AgentEventSink): ToolUpdateSink {

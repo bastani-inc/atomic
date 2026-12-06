@@ -10,11 +10,14 @@ import { obj, str } from "@bastani/atomic-schema";
 import { describe, expect, it } from "vitest";
 import { agentLoop } from "../src/agent-loop.ts";
 import {
+	countFailuresInARow,
 	countRepeatedFailures,
 	REPEATED_FAILURE_BLOCK_AFTER,
 	REPEATED_FAILURE_NOTE_AFTER,
+	REPEATED_FAILURE_STOP_AFTER,
 	REPEATED_FAILURE_WINDOW,
 	repeatedFailureNote,
+	repeatedFailureStopNote,
 	withRepeatedFailureNote,
 } from "../src/repeated-tool-failures.ts";
 import type { AgentContext, AgentLoopConfig, AgentMessage, AgentTool, AgentToolCall } from "../src/types.ts";
@@ -78,6 +81,16 @@ async function runCalls(
 	config: Partial<AgentLoopConfig> = {},
 	history: AgentMessage[] = [],
 ): Promise<ToolResultMessage[]> {
+	return (await runCallsCountingRequests(calls, tools, config, history)).results;
+}
+
+/** {@link runCalls}, also returning how many responses the loop asked the model for. */
+async function runCallsCountingRequests(
+	calls: Array<{ name: string; arguments: JsonObject }>,
+	tools: AgentTool<any>[],
+	config: Partial<AgentLoopConfig> = {},
+	history: AgentMessage[] = [],
+): Promise<{ results: ToolResultMessage[]; requests: number }> {
 	let response = 0;
 	const streamFn = () => {
 		const stream = createAssistantMessageEventStream();
@@ -102,7 +115,10 @@ async function runCalls(
 	for await (const _event of stream) {
 		// drain
 	}
-	return (await stream.result()).filter((message): message is ToolResultMessage => message.role === "toolResult");
+	const results = (await stream.result()).filter(
+		(message): message is ToolResultMessage => message.role === "toolResult",
+	);
+	return { results, requests: response };
 }
 
 const valueSchema = obj({ value: str() });
@@ -112,6 +128,7 @@ describe("repeated tool failure note", () => {
 		expect(REPEATED_FAILURE_NOTE_AFTER).toBe(2);
 		expect(REPEATED_FAILURE_BLOCK_AFTER).toBe(4);
 		expect(REPEATED_FAILURE_WINDOW).toBe(64);
+		expect(REPEATED_FAILURE_STOP_AFTER).toBe(25);
 	});
 
 	it("words the note by where the call failed and how often", () => {
@@ -178,7 +195,7 @@ describe("repeated tool failure note", () => {
 					if (index % callsPerResponse === 0) messages.push(assistant([]));
 					const response = messages.findLast((message) => message.role === "assistant") as AssistantMessage;
 					response.content = [...response.content.filter((part) => part.type === "toolCall"), call];
-					const outcome = withRepeatedFailureNote(
+					const { outcome } = withRepeatedFailureNote(
 						messages,
 						{
 							toolCall: call,
@@ -463,6 +480,264 @@ describe("repeated tool failure note", () => {
 			["e1", false, 1],
 		]);
 		expect(echoed).toBe(1);
+	});
+
+	it("words the note that stops the agent by where the call failed", () => {
+		expect(repeatedFailureStopNote(25, "arguments")).toBe(
+			"This exact call failed the same way 25 times in a row and was not run, so the agent stopped after the tool calls of this response. The error above says what to change; change the call before trying it again.",
+		);
+		expect(repeatedFailureStopNote(25, "environment")).toBe(
+			"This exact call failed the same way 25 times in a row, so the agent stopped after the tool calls of this response. The error above says what to change. To wait for something to become ready, run one command that retries with a pause.",
+		);
+	});
+
+	it("counts failures in a row only up to the first other result or user message, for every short transcript", () => {
+		type Item = "same" | "same-reordered" | "other-arguments" | "other-error" | "other-tool" | "success" | "user";
+		const items: Item[] = [
+			"same",
+			"same-reordered",
+			"other-arguments",
+			"other-error",
+			"other-tool",
+			"success",
+			"user",
+		];
+		const limit = 4;
+		const expected = (history: Item[]) => {
+			let streak = 0;
+			for (let index = history.length - 1; index >= 0 && streak < limit - 1; index--) {
+				if (history[index] !== "same" && history[index] !== "same-reordered") break;
+				streak++;
+			}
+			return 1 + streak;
+		};
+		const query: AgentToolCall = { type: "toolCall", id: "query", name: "t", arguments: { x: 1, y: [1, 2] } };
+		let checked = 0;
+		const visit = (history: Item[]) => {
+			for (const callsPerResponse of [1, 2]) {
+				const messages: AgentMessage[] = [];
+				let openResponse: AssistantMessage | undefined;
+				let callsInResponse = 0;
+				history.forEach((item, index) => {
+					if (item === "user") {
+						messages.push({ role: "user", content: "again", timestamp: 0 });
+						openResponse = undefined;
+						return;
+					}
+					const call: AgentToolCall = {
+						type: "toolCall",
+						id: `c${index}`,
+						name: item === "other-tool" ? "u" : "t",
+						arguments:
+							item === "other-arguments"
+								? { x: 2 }
+								: item === "same-reordered"
+									? { y: [1, 2], x: 1 }
+									: { x: 1, y: [1, 2] },
+					};
+					if (!openResponse || callsInResponse >= callsPerResponse) {
+						openResponse = assistant([]);
+						openResponse.content = [];
+						messages.push(openResponse);
+						callsInResponse = 0;
+					}
+					openResponse.content = [...openResponse.content, call];
+					callsInResponse++;
+					const text = item === "other-error" ? "other" : item === "success" ? "fine" : "boom";
+					messages.push(toolResult(call, text, item !== "success"));
+				});
+				expect(countFailuresInARow(messages, query, "boom", limit)).toBe(expected(history));
+				checked++;
+			}
+			if (history.length === 6) return;
+			for (const item of items) visit([...history, item]);
+		};
+		visit([]);
+		expect(checked).toBe(2 * ((7 ** 7 - 1) / 6));
+	});
+
+	it("stops the agent after 25 identical failures in a row, once the 25th call has run", async () => {
+		let runs = 0;
+		const tool: AgentTool<typeof valueSchema> = {
+			name: "probe",
+			label: "Probe",
+			description: "Probe a server",
+			parameters: valueSchema,
+			async execute() {
+				runs++;
+				throw new Error("connection refused");
+			},
+		};
+		const calls = Array.from({ length: 30 }, () => ({ name: "probe", arguments: { value: "localhost:3000" } }));
+		const { results, requests } = await runCallsCountingRequests(calls, [tool]);
+
+		expect(runs).toBe(25);
+		expect(requests).toBe(25);
+		expect(texts(results[23])[1]).toContain("24 times. The error above says what to change;");
+		expect(texts(results[24])).toEqual([
+			"connection refused",
+			"This exact call failed the same way 25 times in a row, so the agent stopped after the tool calls of this response. The error above says what to change. To wait for something to become ready, run one command that retries with a pause.",
+		]);
+	});
+
+	it("stops the agent after 25 identical argument rejections in a row without running the tool", async () => {
+		let runs = 0;
+		const tool: AgentTool<typeof valueSchema> = {
+			name: "echo",
+			label: "Echo",
+			description: "Echo",
+			parameters: valueSchema,
+			async execute() {
+				runs++;
+				return { content: [{ type: "text", text: "ran" }], details: {} };
+			},
+		};
+		const calls = Array.from({ length: 30 }, () => ({ name: "echo", arguments: { other: "x" } }));
+		const { results, requests } = await runCallsCountingRequests(calls, [tool]);
+
+		expect(runs).toBe(0);
+		expect(requests).toBe(25);
+		expect(texts(results[24])[1]).toBe(
+			"This exact call failed the same way 25 times in a row and was not run, so the agent stopped after the tool calls of this response. The error above says what to change; change the call before trying it again.",
+		);
+	});
+
+	it("keeps going through a poll that succeeds on its 25th try and through ten requested retries", async () => {
+		let polls = 0;
+		const server: AgentTool<typeof valueSchema> = {
+			name: "probe",
+			label: "Probe",
+			description: "Probe a server",
+			parameters: valueSchema,
+			async execute() {
+				polls++;
+				if (polls < 25) throw new Error("connection refused");
+				return { content: [{ type: "text", text: "up" }], details: {} };
+			},
+		};
+		const poll = await runCallsCountingRequests(
+			Array.from({ length: 25 }, () => ({ name: "probe", arguments: { value: "localhost:3000" } })),
+			[server],
+		);
+		expect(polls).toBe(25);
+		expect(poll.requests).toBe(26);
+		expect(poll.results[24].isError).toBe(false);
+
+		let reads = 0;
+		const reader: AgentTool<typeof valueSchema> = {
+			name: "cat",
+			label: "Cat",
+			description: "Read a file",
+			parameters: valueSchema,
+			async execute() {
+				reads++;
+				throw new Error("No such file or directory");
+			},
+		};
+		const retries = await runCallsCountingRequests(
+			Array.from({ length: 10 }, () => ({ name: "cat", arguments: { value: "missing.txt" } })),
+			[reader],
+		);
+		expect(reads).toBe(10);
+		expect(retries.requests).toBe(11);
+		expect(retries.results.every((result) => !texts(result).join("\n").includes("stopped"))).toBe(true);
+	});
+
+	it("stops after a response whose other calls succeed, in both execution modes, whatever finishTurn asks", async () => {
+		for (const toolExecution of ["sequential", "parallel"] as const) {
+			let probes = 0;
+			let reads = 0;
+			const tools: AgentTool<any>[] = [
+				{
+					name: "probe",
+					label: "Probe",
+					description: "Probe a server",
+					parameters: valueSchema,
+					async execute() {
+						probes++;
+						throw new Error("connection refused");
+					},
+				},
+				{
+					name: "read",
+					label: "Read",
+					description: "Read",
+					parameters: valueSchema,
+					async execute() {
+						reads++;
+						return { content: [{ type: "text", text: "contents" }], details: {} };
+					},
+				},
+			];
+			const probe = (id: string): AgentToolCall => ({
+				type: "toolCall",
+				id,
+				name: "probe",
+				arguments: { value: "localhost:3000" },
+			});
+			const responses = [
+				...Array.from({ length: 24 }, (_, index) => assistant([probe(`p${index}`)])),
+				assistant([probe("p24"), { type: "toolCall", id: "r1", name: "read", arguments: { value: "notes.md" } }]),
+				assistant([probe("p25")]),
+				assistant([]),
+			];
+			let requests = 0;
+			const streamFn = () => {
+				const stream = createAssistantMessageEventStream();
+				queueMicrotask(() => {
+					const message = responses[requests++];
+					stream.push({ type: "done", reason: message.stopReason === "toolUse" ? "toolUse" : "stop", message });
+				});
+				return stream;
+			};
+			const stream = agentLoop(
+				[{ role: "user", content: "go", timestamp: 0 }],
+				{ messages: [], tools },
+				{ model, convertToLlm, toolExecution, finishTurn: async () => ({ action: "continue" }) },
+				undefined,
+				streamFn,
+			);
+			for await (const _event of stream) {
+				// drain
+			}
+			const results = (await stream.result()).filter(
+				(message): message is ToolResultMessage => message.role === "toolResult",
+			);
+
+			expect(requests).toBe(25);
+			expect(probes).toBe(25);
+			expect(reads).toBe(1);
+			expect(results.map((result) => result.toolCallId).slice(-2)).toEqual(["p24", "r1"]);
+			expect(texts(results.at(-2) as ToolResultMessage)[1]).toBe(
+				"This exact call failed the same way 25 times in a row, so the agent stopped after the tool calls of this response. The error above says what to change. To wait for something to become ready, run one command that retries with a pause.",
+			);
+			expect(texts(results.at(-1) as ToolResultMessage)).toEqual(["contents"]);
+		}
+	});
+
+	it("doesn't stop the agent when another call breaks the run of identical failures", async () => {
+		let runs = 0;
+		const tool: AgentTool<typeof valueSchema> = {
+			name: "probe",
+			label: "Probe",
+			description: "Probe a server",
+			parameters: valueSchema,
+			async execute() {
+				runs++;
+				throw new Error("connection refused");
+			},
+		};
+		const calls = Array.from({ length: 30 }, (_, index) => ({
+			name: "probe",
+			arguments: { value: index === 14 ? "localhost:3001" : "localhost:3000" },
+		}));
+		const { results, requests } = await runCallsCountingRequests(calls, [tool]);
+
+		expect(runs).toBe(30);
+		expect(requests).toBe(31);
+		expect(texts(results[29])[1]).toBe(
+			"This exact call failed the same way 29 times. The error above says what to change; repeat it unchanged only if something it depends on has changed.",
+		);
 	});
 
 	it("caps the count at the window plus the failing call", () => {
