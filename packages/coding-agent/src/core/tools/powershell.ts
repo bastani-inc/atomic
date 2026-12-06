@@ -13,6 +13,7 @@ import {
 	bashToolSystemPromptContribution,
 	createBashToolDefinition,
 	createShellInputPreparer,
+	runningCommandsHere,
 	type ShellToolPresentation,
 	validateExplicitTimeoutSeconds,
 } from "./bash.js";
@@ -62,7 +63,7 @@ export interface PowerShellToolOptions
 export function createLocalPowerShellOperations(binding?: {
 	taskOwner?: SupervisedCommandOwner;
 }): PowerShellOperations {
-	return {
+	return runningCommandsHere({
 		exec: async (command, cwd, options) => {
 			const wait = validateBashWait(options.wait, !!binding?.taskOwner);
 			if (options.timeout !== undefined) validateExplicitTimeoutSeconds(options.timeout);
@@ -142,7 +143,7 @@ export function createLocalPowerShellOperations(binding?: {
 				options.signal?.removeEventListener("abort", onAbort);
 			}
 		},
-	};
+	});
 }
 export function createPowerShellToolDefinition(cwd: string, options: PowerShellToolOptions = {}) {
 	const definition = createBashToolDefinition(
