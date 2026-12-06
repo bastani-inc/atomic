@@ -1,4 +1,5 @@
-import { open, readdir } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open, readdir } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentTaskHost } from "./agent-adapter.js";
@@ -47,6 +48,8 @@ export async function commandOutputExcerpt(
 /**
  * The end of the output a background command wrote before a restart interrupted it, read from the output file its
  * process left behind on this host; undefined when there is none, as when it never started or its file was cleaned up.
+ * The temporary directory is shared: only a regular file of this user, opened without following a link, is read, so a
+ * link or a pipe put in its place is never followed or waited on.
  */
 export async function interruptedCommandOutput(
 	envelope: TaskCompletionEnvelope,
@@ -59,9 +62,15 @@ export async function interruptedCommandOutput(
 		const prefix = `atomic-command-${launcher.pid}-${envelope.taskId}.`;
 		const name = (await readdir(directory)).find((candidate) => candidate.startsWith(prefix));
 		if (name === undefined) return undefined;
-		const file = await open(join(directory, name), "r");
+		const path = join(directory, name);
+		const listed = await lstat(path);
+		const owner = process.getuid?.();
+		if (!listed.isFile() || (owner !== undefined && listed.uid !== owner)) return undefined;
+		const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
 		try {
-			const { size } = await file.stat();
+			const opened = await file.stat();
+			if (!opened.isFile() || opened.dev !== listed.dev || opened.ino !== listed.ino) return undefined;
+			const { size } = opened;
 			const start = Math.max(0, size - COMMAND_DETAIL_TAIL_BYTES);
 			const bytes = Buffer.alloc(size - start);
 			const { bytesRead } = await file.read(bytes, 0, bytes.length, start);

@@ -1,8 +1,8 @@
 /** A background command whose process ends before it settles gets one notice: interrupted by a restart (#7111). */
 import assert from "node:assert/strict";
-import { type ChildProcess, spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
@@ -16,6 +16,7 @@ import {
 	type TaskCompletionEnvelope,
 	TaskCompletionOutbox,
 } from "../src/core/tasks/completion.js";
+import { interruptedCommandOutput } from "../src/core/tasks/completion-message.js";
 import type { Generation, OwnerId, Sequence, SettlementReceipt, TaskId } from "../src/core/tasks/contracts.js";
 import { createTestResourceLoader } from "./utilities.js";
 
@@ -229,3 +230,48 @@ test(
 	},
 	HOST_TIMEOUT_MS,
 );
+
+describe("the output shown with a command a restart interrupted (#7111)", () => {
+	/** An interrupted command's envelope, as a process with `pid` on this host saved it. */
+	function interrupted(pid: number, taskId: string): TaskCompletionEnvelope {
+		return {
+			completionId: `restart-interrupted:${pid}:${OWNER}:${taskId}`,
+			ownerId: OWNER,
+			taskId: taskId as TaskId,
+			terminalSequence: "0" as Sequence,
+			result: { kind: "cancelled", cause: "shutdown" },
+			display: false,
+			taskKind: "command",
+			interruptedByRestart: true,
+			launcher: { token: `${pid}-dddddddddddddddd`, pid, host: hostname() },
+		};
+	}
+
+	/** A file named like the output file of `taskId` of a process with `pid`, made by `make`, removed afterwards. */
+	function outputFile(pid: number, taskId: string, make: (path: string) => void): void {
+		const path = join(tmpdir(), `atomic-command-${pid}-${taskId}.1765000000000-${"0".repeat(32)}`);
+		make(path);
+		cleanups.push(() => rmSync(path, { force: true }));
+	}
+
+	test("is the end of the file the command's process wrote", async () => {
+		const pid = 2_000_000_000 + Math.floor(Math.random() * 100_000_000);
+		outputFile(pid, "task-1-0-7", (path) => writeFileSync(path, "building\nalmost done\n"));
+		const output = await interruptedCommandOutput(interrupted(pid, "task-1-0-7"));
+		assert.equal(output?.text, "building\nalmost done\n");
+	});
+
+	test("is not read through a link or from a pipe put in the file's place", async () => {
+		const secret = join(mkdtempSync(join(tmpdir(), "interrupted-secret-")), "secret.txt");
+		writeFileSync(secret, "not the command's output\n");
+		cleanups.push(() => rmSync(join(secret, ".."), { recursive: true, force: true }));
+		const linked = 2_000_000_000 + Math.floor(Math.random() * 100_000_000);
+		outputFile(linked, "task-1-0-8", (path) => symlinkSync(secret, path));
+		assert.equal(await interruptedCommandOutput(interrupted(linked, "task-1-0-8")), undefined);
+
+		if (process.platform === "win32") return;
+		const piped = linked + 1;
+		outputFile(piped, "task-1-0-9", (path) => execFileSync("mkfifo", [path]));
+		assert.equal(await interruptedCommandOutput(interrupted(piped, "task-1-0-9")), undefined);
+	});
+});
