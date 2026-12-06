@@ -57,8 +57,10 @@ export async function runAuthLogin(args: string[], options: AuthLoginOptions): P
 	}
 	const { provider } = resolution;
 	if (!terminal.interactive) {
-		terminal.error(`"${AUTH_LOGIN_USAGE}" requires an interactive terminal`);
-		return 1;
+		terminal.error(
+			`"${AUTH_LOGIN_USAGE}" requires an interactive terminal. Without one, set the provider's API key environment variable instead, such as ANTHROPIC_API_KEY.`,
+		);
+		return 2;
 	}
 
 	const authType = selectAuthType(provider, request.apiKey);

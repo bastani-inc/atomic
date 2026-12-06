@@ -265,6 +265,28 @@ describe("package commands", () => {
 			errorSpy.mockRestore();
 		}
 	});
+	it("refuses atomic --resume without a terminal instead of drawing its picker into the output", async () => {
+		const stdin = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+		Object.defineProperty(process.stdin, "isTTY", { value: undefined, configurable: true });
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const writeSpy = vi.spyOn(process.stdout, "write");
+
+		try {
+			await main(["--resume"]);
+
+			expect(process.exit).toHaveBeenCalledWith(2);
+			expect(errorSpy.mock.calls.map(([line]) => String(line)).join("\n")).toContain(
+				'atomic --resume opens a session picker, so it needs a terminal for its input and output. Without one, continue the latest session in this folder with "atomic --continue", or open one by its ID with "atomic --session ID".',
+			);
+			// Only the empty write that drains stdout before exiting.
+			expect(writeSpy.mock.calls.filter(([chunk]) => String(chunk) !== "")).toEqual([]);
+		} finally {
+			if (stdin) Object.defineProperty(process.stdin, "isTTY", stdin);
+			else delete (process.stdin as { isTTY?: boolean }).isTTY;
+			errorSpy.mockRestore();
+			writeSpy.mockRestore();
+		}
+	});
 	it("refuses atomic config without a terminal, before reading settings", async () => {
 		const legacy = `${JSON.stringify({ modelRouting: { enabled: true } }, null, 2)}\n`;
 		writeFileSync(join(agentDir, "settings.json"), legacy);
@@ -276,7 +298,7 @@ describe("package commands", () => {
 		try {
 			await expect(main(["config"])).resolves.toBeUndefined();
 
-			expect(process.exitCode).toBe(1);
+			expect(process.exitCode).toBe(2);
 			expect(errorSpy.mock.calls.map(([line]) => String(line)).join("\n")).toContain(
 				"atomic config opens an interactive picker, so it needs a terminal",
 			);
@@ -298,7 +320,7 @@ describe("package commands", () => {
 			const help = logSpy.mock.calls.map(([message]) => String(message)).join("\n");
 			expect(help).toContain("Exit codes:");
 			expect(help).toContain("0  The command succeeded.");
-			expect(help).toContain("2  An option or argument was invalid or missing.");
+			expect(help).toContain("2  An option or argument was invalid or missing");
 			expect(help).toContain("Examples:");
 		} finally {
 			logSpy.mockRestore();

@@ -6,6 +6,7 @@ import { type Args, parseArgs, printHelp } from "./cli/args.ts";
 import { shouldRunFirstTimeSetup } from "./cli/first-time-setup-check.ts";
 import { createProjectTrustContext, ignoredProjectSettingsWarning } from "./cli/project-trust.ts";
 import {
+	APP_NAME,
 	ENV_DEBUG,
 	ENV_OFFLINE,
 	ENV_SESSION_DIR,
@@ -368,6 +369,17 @@ export async function main(argv: string[], options?: MainOptions) {
 		if (!(error instanceof StorageConfigError)) throw error;
 		console.error(chalk.red(`Error: ${error.message}`));
 		process.exit(1);
+	}
+	// The session picker draws a full-screen list: without a terminal it would write its screen into a pipe or file.
+	if (parsed.resume && engineEnv.child !== "1" && (process.stdin.isTTY !== true || process.stdout.isTTY !== true)) {
+		console.error(
+			chalk.red(
+				`Error: ${APP_NAME} --resume opens a session picker, so it needs a terminal for its input and output. Without one, continue the latest session in this folder with "${APP_NAME} --continue", or open one by its ID with "${APP_NAME} --session ID".`,
+			),
+		);
+		process.exitCode = 2;
+		await exitAfterCommand();
+		return;
 	}
 	if (parsed.debug) setEnvValue(ENV_DEBUG, "1");
 	if (engineEnv.child === "1" && engineEnv.apiKey) parsed.apiKey = engineEnv.apiKey;

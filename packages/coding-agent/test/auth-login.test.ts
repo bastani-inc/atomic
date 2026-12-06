@@ -235,9 +235,9 @@ describe("atomic auth login", () => {
 	test("requires an interactive terminal after checking the arguments", async () => {
 		const { modelRuntime } = await setup(bothMethods);
 		const terminal = scriptedTerminal([], false);
-		assert.equal(await run([PROVIDER_ID], modelRuntime, terminal), 1);
+		assert.equal(await run([PROVIDER_ID], modelRuntime, terminal), 2);
 		assert.deepEqual(terminal.errors, [
-			'"atomic auth login <provider> [--api-key] [--no-browser]" requires an interactive terminal',
+			`"atomic auth login <provider> [--api-key] [--no-browser]" requires an interactive terminal. Without one, set the provider's API key environment variable instead, such as ANTHROPIC_API_KEY.`,
 		]);
 	});
 

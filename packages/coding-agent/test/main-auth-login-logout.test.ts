@@ -176,9 +176,9 @@ describe("atomic auth login and logout from main", () => {
 
 		const exit = await runMain(["auth", "login", "openai", "--offline"]);
 
-		assert.equal(exit.code, 1);
+		assert.equal(exit.code, 2);
 		assert.deepEqual(stderr, [
-			'"atomic auth login <provider> [--api-key] [--no-browser]" requires an interactive terminal\n',
+			`"atomic auth login <provider> [--api-key] [--no-browser]" requires an interactive terminal. Without one, set the provider's API key environment variable instead, such as ANTHROPIC_API_KEY.\n`,
 		]);
 		assert.deepEqual(sigintListeners(), listeners);
 	});

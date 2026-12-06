@@ -431,7 +431,7 @@ export async function handleConfigCommand(
 				`Error: ${APP_NAME} config opens an interactive picker, so it needs a terminal for its input and output. To change which resources load without one, edit the "packages", "extensions", "skills", "prompts", and "themes" settings in ~/${CONFIG_DIR_NAME}/agent/settings.json (or ${CONFIG_DIR_NAME}/settings.json in the project).`,
 			),
 		);
-		process.exitCode = 1;
+		process.exitCode = PACKAGE_COMMAND_USAGE_EXIT_CODE;
 		return true;
 	}
 	const cwd = process.cwd();

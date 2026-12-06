@@ -44,8 +44,8 @@ export function getPackageCommandUsage(command: PackageCommand): string {
 /** The exit codes every package command and `config` lists in its help. */
 export const PACKAGE_COMMAND_EXIT_CODES = `Exit codes:
   0  The command succeeded.
-  1  The command failed, the project isn't trusted for a project-local change, or config has no terminal.
-  2  An option or argument was invalid or missing.`;
+  1  The command failed, or the project isn't trusted for a project-local change.
+  2  An option or argument was invalid or missing, or config has no terminal.`;
 
 /** Exit code of a usage mistake (unknown option, missing or unexpected argument, conflicting options). */
 export const PACKAGE_COMMAND_USAGE_EXIT_CODE = 2;
