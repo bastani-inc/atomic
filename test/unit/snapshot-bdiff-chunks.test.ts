@@ -133,7 +133,7 @@ async function splitIntoChunks(
 		chunks: plan.buckets.map((p) => ({
 			chunk: chunkOf(p.bucket),
 			filePath: p.newLayers[0]?.filePath,
-			reusedFromHead: p.reusedFromHead,
+			reusedFromHead: p.newLayers.length === 0,
 		})),
 	};
 }

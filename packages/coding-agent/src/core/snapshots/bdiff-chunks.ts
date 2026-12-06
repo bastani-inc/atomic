@@ -274,8 +274,6 @@ export interface PlannedBucket {
 	readonly bucket: BlockdiffManifestBucket;
 	/** Layers this save adds, each with the file that holds its stored bytes. */
 	readonly newLayers: readonly { readonly layer: BlockdiffManifestLayer; readonly filePath: string }[];
-	/** True when every layer comes from the head generation's bucket, already in storage. */
-	readonly reusedFromHead: boolean;
 }
 
 interface BucketSlice {
@@ -456,12 +454,12 @@ export async function planBucketLayers(
 					sameRanges(head.ranges, ranges) &&
 					!rangesOverlapWindow(delta.changed, bucketStart, bucketStart + chunkSize)
 				) {
-					return { bucket: head, newLayers: [], reusedFromHead: true };
+					return { bucket: head, newLayers: [] };
 				}
 				const rawBuf = await readSlices(handle, slices, rawBytes);
 				const rawSha256 = createHash("sha256").update(rawBuf).digest("hex");
 				if (head && head.rawSha256 === rawSha256 && head.rawBytes === rawBytes && sameRanges(head.ranges, ranges)) {
-					return { bucket: head, newLayers: [], reusedFromHead: true };
+					return { bucket: head, newLayers: [] };
 				}
 				if (
 					head &&
@@ -493,7 +491,6 @@ export async function planBucketLayers(
 						return {
 							bucket: { bucket, ranges, rawSha256, rawBytes, layers: [...head.layers, patch.layer] },
 							newLayers: [patch],
-							reusedFromHead: false,
 						};
 					}
 				}
@@ -506,7 +503,6 @@ export async function planBucketLayers(
 				return {
 					bucket: { bucket, ranges, rawSha256, rawBytes, layers: [full.layer] },
 					newLayers: [full],
-					reusedFromHead: false,
 				};
 			},
 			options.signal,
@@ -631,7 +627,6 @@ export async function compactPlannedBuckets(
 				compacted.set(p.bucket.bucket, {
 					bucket: { ...p.bucket, layers: [whole.layer] },
 					newLayers: [whole],
-					reusedFromHead: false,
 				});
 			},
 			options.signal,
