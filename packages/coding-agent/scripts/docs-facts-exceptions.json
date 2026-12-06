@@ -1,7 +1,8 @@
 {
 	"env": {
 		"ATOMIC_DB_PASSWORD": "An example name for the environment variable a storage adapter's secret reads; the reader chooses it.",
-		"ATOMIC_DB_URL": "An example GitHub Actions variable name in the team setup guide; the reader chooses it."
+		"ATOMIC_DB_URL": "An example GitHub Actions variable name in the team setup guide; the reader chooses it.",
+		"ATOMIC_USAGE_NOT_SAVED": "The code of the process warning a closing session store emits when it stops waiting for usage figures to save; not an environment variable."
 	},
 	"internalEnv": {
 		"ATOMIC_BUNDLED_BUILD": "Internal, not for users: the release build sets it in the compiled binary.",
