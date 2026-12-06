@@ -1039,7 +1039,8 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 
 	/**
 	 * Records, for `ttlMs` by the database's clock, that the catch-up of `holder` is paused while its session saves
-	 * entries (a row of the lease table, `backfill:paused`), or with `paused` false removes the record.
+	 * entries (a row of the lease table, `backfill:paused`), or with `paused` false removes the record. Only the holder
+	 * of the live lease records a pause, and a holder removes only its own record.
 	 */
 	async markBackfillPaused(holder: string, paused: boolean, ttlMs: number): Promise<void> {
 		if (!paused) {
@@ -1049,11 +1050,18 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 			);
 			return;
 		}
+		// Only while `holder` has the live lease, checked in the same statement, so an old holder's late write never
+		// replaces the record of the holder that has the lease now.
+		const now = this.dialect.nowMs;
 		await this.database.run(
-			`INSERT INTO ${this.tables.lease} (name, holder, expires_at) VALUES ('backfill:paused', ?, ${this.dialect.nowMs} + ?)
+			`INSERT INTO ${this.tables.lease} (name, holder, expires_at)
+			SELECT 'backfill:paused', ?, ${now} + ? WHERE EXISTS (
+				SELECT 1 FROM ${this.tables.lease} WHERE name = 'backfill' AND holder = ? AND expires_at > ${now}
+			)
 			ON CONFLICT (name) DO UPDATE SET holder = excluded.holder, expires_at = excluded.expires_at`,
 			holder,
 			ttlMs,
+			holder,
 		);
 	}
 

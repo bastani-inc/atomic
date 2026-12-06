@@ -621,6 +621,23 @@ describe("the history search indexer", () => {
 		}
 	});
 
+	it("keeps the new holder's pause record when an old holder's late write arrives", async () => {
+		const index = store.searchIndex!;
+		assert.equal(await index.claimBackfill!("old", 60_000), true);
+		// The old holder's lease runs out, and another process takes it.
+		await database.run("UPDATE session_search_lease SET expires_at = 0 WHERE name = 'backfill'");
+		assert.equal(await index.claimBackfill!("new", 60_000), true);
+		await index.markBackfillPaused!("new", true, 60_000);
+		assert.equal(await index.backfillPaused!(), true);
+		// The old holder's writes, delayed until now.
+		await index.markBackfillPaused!("old", true, 60_000);
+		assert.equal(await index.backfillPaused!(), true, "the new holder's pause stands");
+		await index.markBackfillPaused!("old", false, 60_000);
+		assert.equal(await index.backfillPaused!(), true, "the old holder can't clear it either");
+		await index.markBackfillPaused!("new", false, 60_000);
+		assert.equal(await index.backfillPaused!(), false);
+	});
+
 	it("stops indexing and gives up the catch-up lease when its store closes", async () => {
 		const next = random(43);
 		await store.create(header("closing", BASE), randomSession(next, "closing", 3_000, BASE));
