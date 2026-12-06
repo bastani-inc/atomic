@@ -166,7 +166,7 @@ It works on Linux only, and only on ext4, XFS, btrfs, or tmpfs, for the output f
 | `--expect-generation N` | `init`, `restore`, `rollback` | The generation the record names. Any other generation refuses with `chain-conflict` before anything is mounted. `init` accepts only `0`. |
 | `--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]` | `init`, `restore`, `rollback` | Refuses with `wrong-base` before any image is made unless the base (for `restore` and `rollback`, the base of the generation restored) is exactly this one. |
 | `--turn TURN_ID`, `--helper-base-id HELPER_BASE_ID` | `save` | Go into the helper's `checkpoint`: your host's ID for the turn, and the base ID the helper knows the worktree's base by. |
-| `--scan-secrets-file PATH` | `save` | Refuses with `secret-in-diff` before any upload when a listed value appears, in UTF-8, UTF-16LE or UTF-16BE, in a changed part of the image. See [Scan a save for secrets](#scan-a-save-for-secrets). |
+| `--scan-secrets-file PATH` | `save` | Refuses with `secret-in-diff` before any upload when a listed value appears, in UTF-8, UTF-16LE, UTF-16BE, base64 or base64url, in a changed part of the image. See [Scan a save for secrets](#scan-a-save-for-secrets). |
 | `--json-events` | `save` | Prints one `{"type":"event","event":"checkpoint-captured",...}` line once the copy being saved exists, then one `{"type":"result",...}` line, which is always the last. |
 | `--mount-helper-image-dir DIR`, `--mount-helper-slot-dir DIR` | `init`, `save`, `restore`, `rollback` | The helper's folders. See [Mount helper slots](#mount-helper-slots). |
 
@@ -180,7 +180,7 @@ A usage mistake exits `2`. With `--json-events` alone it prints one line on stde
 
 `--scan-secrets-file PATH` names a file holding `{"values": ["..."]}`. On Linux and macOS it must be a regular file with mode `0600`, owned by you, and not a link. On Windows, Atomic checks only that it is a regular file, not its permissions, its owner, or whether it is a link. Each value must be at least 8 bytes, since a shorter one would match ordinary data, and valid Unicode text, with no half of a surrogate pair (as `\ud800` alone in JSON). Otherwise the save refuses with `invalid-setting` before anything is paused.
 
-The scan looks for each value in three encodings: UTF-8, UTF-16LE (how Windows stores most text) and UTF-16BE. Any other form of a value, such as base64, needs its own entry in the list.
+The scan looks for each value in five encodings: UTF-8, UTF-16LE (how Windows stores most text), UTF-16BE, and base64 and base64url of its UTF-8 bytes, as in HTTP Basic authentication, Docker and Kubernetes secrets, or JWTs. It finds base64 text whatever the value's byte offset in the encoded data, as long as the text isn't broken across lines (as in PEM or email). Any other form of a value, such as hex, needs its own entry in the list.
 
 When a listed value appears in a changed part of the image, the save refuses with `secret-in-diff`, uploads nothing, and leaves the head where it was. The message names the value's position in the list, the encoding it was found in, and its byte offset, never the value.
 

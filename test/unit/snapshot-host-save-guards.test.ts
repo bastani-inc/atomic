@@ -279,6 +279,33 @@ describe("scanning the changed ranges of an image", () => {
 		});
 	}
 
+	// The tildes put "+" in every standard base64 group of the value and "-" in every base64url one, so a copy in one
+	// alphabet is found only by that alphabet's form.
+	const ENCODED = "tok~~~~~~~~~~~~~~~en";
+	for (const alphabet of ["base64", "base64url"] as const) {
+		for (const before of ["", "u", "us"]) {
+			test(`finds a value inside ${alphabet} text when ${before.length} encoded bytes come before it in its group of three`, async () => {
+				const sandbox = createSnapshotSandbox();
+				const image = join(sandbox.root, "encoded.img");
+				const size = 4 * BLOCK;
+				writeFileSync(image, Buffer.alloc(size, 0x20));
+				const text = Buffer.from(`${before}${ENCODED}:rest`).toString(alphabet);
+				writeBytes(image, BLOCK + 100, Buffer.from(text, "latin1"));
+				const error = await assertNoSecretsInChangedRanges({
+					source: { path: image },
+					ranges: [{ offset: BLOCK, length: BLOCK }],
+					size,
+					values: [Buffer.from("unrelated-value"), Buffer.from(ENCODED)],
+				}).then(
+					() => undefined,
+					(e: unknown) => toSnapshotError(e),
+				);
+				assert.equal(error?.code, "secret-in-diff");
+				assert.match(error?.message ?? "", new RegExp(`value #2 \\(${alphabet}\\) in changed data`, "u"));
+			});
+		}
+	}
+
 	test("ignores a value that lies wholly in unchanged bytes next to a changed range", async () => {
 		const sandbox = createSnapshotSandbox();
 		const image = join(sandbox.root, "edge.img");
