@@ -678,3 +678,19 @@ test("the approvals check runs for pull requests, their reviews and merge queue 
 	);
 	assert.match(jobs[0].steps?.at(-1)?.run ?? "", /^node scripts\/exact-head-approvals\.mjs$/u);
 });
+
+test("Mintlify's dependencies wait out the same release age as the lockfile's", async () => {
+	const npmrc = await readText(join(root, ".npmrc"));
+	const days = Number(/^min-release-age=(\d+)$/mu.exec(npmrc)?.[1]);
+	assert.ok(days > 0, ".npmrc sets min-release-age in days");
+	const files = [".github/workflows/test.yml", ".atomic/blueprint.yaml"];
+	for (const file of files) {
+		const runs = [...(await readText(join(root, file))).matchAll(/\bbunx\b[^\n`]*?\bmintlify@/gu)].map(
+			(match) => match[0],
+		);
+		assert.ok(runs.length > 0, `${file} runs mintlify through bunx`);
+		for (const run of runs) {
+			assert.match(run, new RegExp(`--minimum-release-age=${days * 86_400}(?!\\d)`, "u"), `${file}: ${run}`);
+		}
+	}
+});
