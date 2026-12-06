@@ -217,7 +217,7 @@ Remote catalogs persist locally so later runtimes can restore them without a net
 
 A running session exposes the runtime it uses as `session.modelRuntime`, so you can add a provider to a live session without creating a new runtime. For example, `session.modelRuntime.registerProvider("acme", { ... })` makes the provider's models available to that session's model selection and compaction.
 
-`registerProvider()`, `registerNativeProvider()`, and `unregisterProvider()` return at once and refresh the catalog from cache in the background while checking provider credentials. `await modelRuntime.whenRegistrationRefreshesSettled()` resolves when no registration refresh is running, including refreshes started while you wait.
+`registerProvider()`, `registerNativeProvider()`, and `unregisterProvider()` return immediately and refresh the catalog from cache in the background while checking provider credentials. `await modelRuntime.whenRegistrationRefreshesSettled()` resolves when no registration refresh is running, including refreshes started while you wait.
 
 ### API keys and OAuth
 
@@ -516,8 +516,8 @@ A detachable call follows its message's `concurrency` ordering before starting. 
 
 Without a detachment policy, detachable calls run inline. A host using persistent storage enables detachment with `session.setToolDetachment({ afterMs })`, where `afterMs` is any finite number from `0` to `MAX_TOOL_DETACHMENT_AFTER_MS` (`2,147,483,647`):
 
-- **Inline vs. detached:** Calls finishing within `afterMs` complete inline. Calls still running detach: the turn's other results save, the detached call remains pending, and `prompt()` resolves so the host can release or dispose of the session.
-- **Interrupts:** Once a turn is interrupted, inline calls no longer detach (even if marked ready in the same tick). They keep their result if they stop within `ATOMIC_TOOL_ABORT_GRACE_MS` (default 10 s); otherwise they record `Operation aborted` and later outcomes are discarded. Queued calls fail immediately with `Operation aborted`. Calls that detached before the interrupt are unaffected and remain available from `takeDetachedToolCalls()`.
+- **Inline versus detached:** Calls finishing within `afterMs` complete inline. Calls still running detach: the turn's other results save, the detached call remains pending, and `prompt()` resolves so the host can release or dispose of the session.
+- **Interrupts:** After a turn is interrupted, inline calls no longer detach (even if marked ready in the same tick). They keep their result if they stop within `ATOMIC_TOOL_ABORT_GRACE_MS` (default 10 s); otherwise they record `Operation aborted` and later outcomes are discarded. Queued calls fail immediately with `Operation aborted`. Calls that detached before the interrupt are unaffected and remain available from `takeDetachedToolCalls()`.
 - **`session.takeDetachedToolCalls()`:** Returns each detached call once as a `DetachedToolCall` (`toolCallId`, `toolName`, non-rejecting `result` promise, `abort(reason)`). Calls whose turn the transcript has moved past are cancelled, dropped, and logged as `stale-detached-call`. Thrown errors become `isError` results; errors with a string `code` populate `details.error` through `toJSON()` (or a fallback object with `serialization: "fallback"` if `toJSON()` throws). Unrecordable payloads record a call error instead, while session-store failures still reject resume.
 - **`session.resumeDetachedTurn(results, onRecorded?)`:** On a reopened session, records each result after its call (invoking optional `onRecorded(toolCallIds)` after they're recorded) and continues the turn without a new user message after every detachable call of that turn has a result. You can supply results across multiple calls; until the last arrives, `hasPendingDetachedTurn()` stays `true`. Duplicate, already-answered, or stale results are ignored (stale ones log `stale-detached-call`), while results for nonexistent calls throw `unknown-tool-call`. Calling with no new results continues a turn whose calls already have results.
 - **`session.isWaitingOnDetachedResults()`:** Reports whether the transcript still awaits a detached result. While waiting under a detachment policy, nothing starts a turn on the idle session (including subagent notices, steering, follow-ups, and post-compaction continuations); held custom messages are persisted and replayed after `resumeDetachedTurn()` continues the turn. Do not call `prompt()` while waiting on results.
@@ -639,11 +639,11 @@ const { session } = await createAgentSession({ resourceLoader: loader });
 
 #### Reload lifecycle and resource ownership {#reload-lifecycle-and-resource-ownership}
 
-- **Transactional vs. ordinary reload:** When `/reload` (or `session.reload()`) runs transactionally, Atomic loads and initializes the next extension generation before retiring the previous one. If the reload fails, the previous generation stays active; in an ordinary (non-transactional) reload, failure leaves extensions unloaded. Both clean up newly acquired resources and report cleanup failures through an `AggregateError` tagged with `code: "ShutdownFailed"`.
+- **Transactional versus ordinary reload:** When `/reload` (or `session.reload()`) runs transactionally, Atomic loads and initializes the next extension generation before retiring the previous one. If the reload fails, the previous generation stays active; in an ordinary (non-transactional) reload, failure leaves extensions unloaded. Both clean up newly acquired resources and report cleanup failures through an `AggregateError` tagged with `code: "ShutdownFailed"`.
 - **Background tasks across reload:** `session.reload()` reloads settings and extensions, not processes. It keeps the session's task owner, so the reloaded generation's `ctx.getAgentTaskHost()` reaches the tasks started before the reload:
   - Background shells keep running. The `bash`, `powershell`, and `kill` tools take the task IDs they had before the reload, and completion notices arrive after the reload.
   - Commands whose start was requested before the reload continue. Everything else is stopped before it starts:
-    - A launch while the reload runs, including a subagent's shell, is refused with an error whose `code` is `SessionReloading`. Launch again once `session.reload()` resolves.
+    - A launch while the reload runs, including a subagent's shell, is refused with an error whose `code` is `SessionReloading`. Launch again after `session.reload()` resolves.
     - A launch that was still waiting for its process permit from your `resourceAdmission` when the reload began fails with `SessionReloading` and starts nothing.
     - A shell command still queued for a slot settles as `{ kind: "cancelled", cause: "owner-close", reload: true }`.
   - Each running subagent is quit through the extension that launched it, the way `subagent({ action: "quit", id })` quits it. It settles with `cause: "quit"` and `reload: true` and stays resumable. A subagent that no extension quits is cancelled with `cause: "owner-close"` and `reload: true`.
@@ -885,7 +885,7 @@ for await (const page of sessionManager.readHistory()) {
 const entry = await sessionManager.readEntry("entry-id");
 ```
 
-`sessionManager.loadFullHistory()` and `{ history: "full" }` on `SessionManager.open()`, `openSessionById()`, `continueRecent()`, `switchSession()`, and `rehydrate()` load every stored entry across every branch into memory so `getEntries()` and `getTree()` cover the whole session. Use them only when you need all entries loaded in memory at once.
+`sessionManager.loadFullHistory()` and `{ history: "full" }` on `SessionManager.open()`, `openSessionById()`, `continueRecent()`, `switchSession()`, and `rehydrate()` load every stored entry across every branch into memory so `getEntries()` and `getTree()` cover the whole session. Use them only when you need all entries loaded in memory at the same time.
 
 #### Session stores and claims
 
@@ -1120,7 +1120,7 @@ interface LoadExtensionsResult {
 
 ## AgentSession and AgentSessionRuntime
 
-### Prompting options
+### Prompt options {#prompting-options}
 
 `session.prompt(text, options?)` accepts:
 
@@ -1135,7 +1135,7 @@ interface LoadExtensionsResult {
 
 Always `await session.dispose()`. Disposal seals new admission immediately and waits for active work, extension shutdown handlers, pending settings writes, pending notice-line saves, lease release, and up to 5 seconds for in-flight extension transpile-cache writes started by that session.
 
-Once `dispose()` resolves, nothing the session started is still writing to its session store, so you can delete a caller-owned store directory right afterward. Extension transpile-cache writes get 5 seconds: one still unfinished then is logged to debug output and finishes in the background, so deleting `agentDir` right after `dispose()` can race it.
+After `dispose()` resolves, nothing the session started is still writing to its session store, so you can delete a caller-owned store directory right afterward. Extension transpile-cache writes get 5 seconds: one still unfinished then is logged to debug output and finishes in the background, so deleting `agentDir` right after `dispose()` can race it.
 
 - Concurrent `dispose()` calls share one promise.
 - Disposal failures reject with an `AggregateError` tagged with `code: "ShutdownFailed"` (not an exported class); inspect `error.errors` for individual component failures. A failed close still leaves the session closed.
@@ -1740,7 +1740,7 @@ An owner keeps its 256 most recently finished tasks (`FINISHED_TASK_RETENTION`),
 - Beyond 256 finished tasks, the oldest finished task is evicted, emitting `task-evicted` on `watchOwnerTasks` and omitting it from later snapshots.
 - While open or closing, a finished task is evicted only after live owner subscriptions have drained it. Reading records with `host.taskRecords(ids?)` doesn't hold tasks back. Atomic sessions also hold each finished task until its completion notice is delivered.
 - Holds count only while an owner has at most 1,024 finished tasks. Past that, the oldest finished task is evicted even while held, so notices that are never delivered can't keep records and output files. Atomic still delivers such a notice, built from its saved result.
-- Custom hosts can hold and release finished records with `retainTaskRecord(taskId)` and `releaseTaskRecord(taskId)` on `AgentTaskHost`. Hold from `onTaskSettled` if needed, because `retainTaskRecord` returns `{ ok: false, error: { code: "TaskEvicted", ... } }` once a task is evicted.
+- Custom hosts can hold and release finished records with `retainTaskRecord(taskId)` and `releaseTaskRecord(taskId)` on `AgentTaskHost`. Hold from `onTaskSettled` if needed, because `retainTaskRecord` returns `{ ok: false, error: { code: "TaskEvicted", ... } }` after a task is evicted.
 - When `host.close(cause)` runs, newly settled tasks stay available until `onTaskSettled` finishes for all of them; closing then trims the closed owner to its 256 most recent finished tasks and sends subscriptions the final retained set before stopping.
 - Only the owner closed last keeps its finished tasks. When another owner in the same process closes, Atomic evicts the earlier closed owner's finished tasks and deletes their shell output files.
 - A subscription takes a full snapshot only when events of its own owner fell out of the supervisor's bounded event journal. Other owners' activity doesn't make it read every record again.
