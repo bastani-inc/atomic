@@ -85,9 +85,21 @@ export async function startOAuthMcpServer(
 	let acceptOther: ((token: string) => boolean) | undefined;
 	let basicClient: BasicClient | undefined;
 	const tokenAuthorizations: (string | null)[] = [];
+	/** The Basic credentials of refused requests, which `invalid_client` answers quote when `echoRefusedClients` is on. */
+	const refusedCredentials: string[] = [];
+	let echoRefused = false;
 	const rejectsClient = (request: IncomingMessage, response: ServerResponse): boolean => {
 		if (!basicClient || basicClientMatches(request.headers.authorization, basicClient)) return false;
-		json(response, 401, { error: "invalid_client" }, { "www-authenticate": 'Basic realm="oauth"' });
+		refusedCredentials.push((request.headers.authorization ?? "").replace(/^Basic /, ""));
+		json(
+			response,
+			401,
+			{
+				error: "invalid_client",
+				...(echoRefused ? { error_description: `unknown client: ${refusedCredentials.join(", ")}` } : {}),
+			},
+			{ "www-authenticate": 'Basic realm="oauth"' },
+		);
 		return true;
 	};
 
@@ -312,6 +324,10 @@ export async function startOAuthMcpServer(
 		 */
 		requireBasicClient: (client: BasicClient | undefined) => {
 			basicClient = client;
+		},
+		/** `invalid_client` answers quote the Base64 Basic credentials of every request refused so far. */
+		echoRefusedClients: () => {
+			echoRefused = true;
 		},
 		/** The `Authorization` header of each token request, in the order they arrived. */
 		tokenAuthorizations,

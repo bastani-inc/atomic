@@ -336,6 +336,20 @@ function basicAuthorizations(client: OAuthClientInformation): [string] | [string
 	return encoded === asConfigured ? [encoded] : [encoded, asConfigured];
 }
 
+/**
+ * The `client_secret_basic` header a refused request falls back to, if any, and the secrets that every form carries,
+ * so the error of either attempt is scrubbed of both.
+ */
+interface BasicFallback {
+	header?: string;
+	secrets: string[];
+}
+
+function basicFallback(client: OAuthClientInformation): BasicFallback {
+	const forms = basicAuthorizations(client);
+	return { header: forms[1], secrets: forms.flatMap((form) => extractHeaderSecrets("authorization", form)) };
+}
+
 /** Sends once more with `fallback` as the `Authorization` header when the server refuses the client (`invalid_client`). */
 async function withBasicFallback<T>(
 	headers: Headers,
@@ -418,7 +432,7 @@ async function tokenRequest(
 	const url = secureEndpoint(tokenEndpointUrl(authorizationServerUrl, options.metadata));
 	const headers = new Headers({ Accept: "application/json", "content-type": "application/x-www-form-urlencoded" });
 	if (options.resource) params.set("resource", options.resource);
-	let fallback: string | undefined;
+	let basic: BasicFallback = { secrets: [] };
 	if (options.addClientAuthentication) {
 		await options.addClientAuthentication(headers, params, url, options.metadata);
 	} else {
@@ -427,9 +441,11 @@ async function tokenRequest(
 			options.metadata?.token_endpoint_auth_methods_supported ?? [],
 		);
 		applyClientAuthentication(method, options.clientInformation, headers, params);
-		if (method === "client_secret_basic") fallback = basicAuthorizations(options.clientInformation)[1];
+		if (method === "client_secret_basic") basic = basicFallback(options.clientInformation);
 	}
-	return withBasicFallback(headers, fallback, () => sendTokenRequest(url, options, headers, params));
+	return withBasicFallback(headers, basic.header, () =>
+		sendTokenRequest(url, options, headers, params, basic.secrets),
+	);
 }
 
 async function sendTokenRequest(
@@ -437,8 +453,9 @@ async function sendTokenRequest(
 	options: TokenRequestOptions,
 	headers: Headers,
 	params: URLSearchParams,
+	basicSecrets: string[],
 ): Promise<OAuthTokens> {
-	const requestSecrets = tokenRequestSecrets(options, headers, params);
+	const requestSecrets = [...tokenRequestSecrets(options, headers, params), ...basicSecrets];
 	let response: Response;
 	try {
 		// A redirect would carry the body (refresh token, code, client secret) to wherever it points.
@@ -587,8 +604,11 @@ export async function revokeToken(endpoint: string | URL, options: RevocationReq
 	const method = revocationAuthMethod(options.clientInformation, options.authMethods);
 	if (!method) throw new Error(UNSUPPORTED_REVOCATION_AUTH);
 	applyClientAuthentication(method, options.clientInformation, headers, params);
-	const fallback = method === "client_secret_basic" ? basicAuthorizations(options.clientInformation)[1] : undefined;
-	return withBasicFallback(headers, fallback, () => sendRevocationRequest(url, options, headers, params));
+	const basic: BasicFallback =
+		method === "client_secret_basic" ? basicFallback(options.clientInformation) : { secrets: [] };
+	return withBasicFallback(headers, basic.header, () =>
+		sendRevocationRequest(url, options, headers, params, basic.secrets),
+	);
 }
 
 async function sendRevocationRequest(
@@ -596,8 +616,9 @@ async function sendRevocationRequest(
 	options: RevocationRequestOptions,
 	headers: Headers,
 	params: URLSearchParams,
+	basicSecrets: string[],
 ): Promise<void> {
-	const secrets: string[] = [options.token];
+	const secrets: string[] = [options.token, ...basicSecrets];
 	if (options.clientInformation.client_secret) secrets.push(options.clientInformation.client_secret);
 	headers.forEach((value, name) => {
 		if (!NON_SECRET_TOKEN_HEADERS.has(name.toLowerCase())) secrets.push(...extractHeaderSecrets(name, value));

@@ -156,4 +156,43 @@ describe("client_secret_basic credentials are form-encoded as RFC 6749 §2.3.1 s
 		assert.match(result.stderr, /invalid_client/);
 		assert.deepEqual(server.tokenAuthorizations, [basic("confidential:s3cret")]);
 	});
+
+	/** Each form of the secret, and the `Basic` credentials of both attempts that carry it. */
+	const secretForms = [
+		"s3c:r=t&x+y/z",
+		"s3c%3Ar%3Dt%26x%2By%2Fz",
+		Buffer.from("conf%2Bid:s3c%3Ar%3Dt%26x%2By%2Fz").toString("base64"),
+		Buffer.from("conf+id:s3c:r=t&x+y/z").toString("base64"),
+	];
+
+	it("keeps both forms of the secret out of a refused sign-in's error (#7241)", async () => {
+		const { server, run } = await configured(
+			{ clientId: "conf+id", clientSecret: "s3c:r=t&x+y/z", decoding: "as-sent" },
+			{ clientId: "conf+id", clientSecret: "rotated", decoding: "as-sent" },
+		);
+		server.echoRefusedClients();
+
+		const result = await run(["login", "issues"]);
+		assert.notEqual(result.exitCode, 0);
+		assert.equal(server.tokenAuthorizations.length, 2);
+		assert.match(result.stderr, /unknown client/);
+		for (const form of secretForms) assert.ok(!result.stderr.includes(form), `stderr shows ${form}`);
+	});
+
+	it("keeps both forms of the secret out of a refused revocation's warning (#7241)", async () => {
+		const { server, run } = await configured({
+			clientId: "conf+id",
+			clientSecret: "s3c:r=t&x+y/z",
+			decoding: "as-sent",
+		});
+		assert.equal((await run(["login", "issues"])).exitCode, 0);
+		server.offerRevocation("ok");
+		server.requireBasicClient({ clientId: "conf+id", clientSecret: "rotated", decoding: "as-sent" });
+		server.echoRefusedClients();
+
+		const result = await run(["logout", "issues"]);
+		assert.match(result.stderr, /didn't revoke the sign-in \(unknown client/);
+		assert.equal(server.revocations.length, 2);
+		for (const form of secretForms) assert.ok(!result.stderr.includes(form), `stderr shows ${form}`);
+	});
 });
