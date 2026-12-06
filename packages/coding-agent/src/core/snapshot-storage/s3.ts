@@ -47,6 +47,7 @@ import {
 } from "./retry.js";
 import {
 	boundedTransferConcurrency,
+	checkRangedResponse,
 	collectStreamVerified,
 	computeAdaptivePartBytes,
 	downloadRangesToFileAtomic,
@@ -57,6 +58,7 @@ import {
 	parseHttpDate,
 	RangeDownloadUnsupportedError,
 	readByteSourceToBuffer,
+	readRangedBody,
 	type SourceChunk,
 	sha256Bytes,
 	stripEtagQuotes,
@@ -2720,12 +2722,23 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		const presign = await this.isPresignedMode(options?.signal);
 		try {
 			const consume = async (res: Response, reqSignal: AbortSignal) => {
-				const bytes = await collectStreamVerified(webStreamToAsyncIterable(res.body), {
-					expectedSha256,
-					storageUrl: this.url,
-					key,
-					signal: reqSignal,
-				});
+				const range = options?.range;
+				const bytes =
+					range === undefined
+						? await collectStreamVerified(webStreamToAsyncIterable(res.body), {
+								expectedSha256,
+								storageUrl: this.url,
+								key,
+								signal: reqSignal,
+							})
+						: await readRangedBody(
+								res.body,
+								checkRangedResponse(res, range, this.url, key),
+								range,
+								this.url,
+								key,
+								reqSignal,
+							);
 				return { bytes, etag: res.headers.get("etag") ?? undefined };
 			};
 			const { bytes, etag } =

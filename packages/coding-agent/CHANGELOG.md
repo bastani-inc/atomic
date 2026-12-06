@@ -17,6 +17,7 @@
 
 ### Fixed
 
+- A ranged snapshot storage read (`get` with `range`) fails with `corrupt` when the server or a proxy ignores the range, sends fewer bytes, or names other bytes in `Content-Range`. It used to return those bytes, and ranged reads skip the SHA-256 check ([#7093](https://github.com/bastani-inc/atomic/pull/7093))
 - `agent.state.errorMessage` shows the same rate-limit or Codex sign-in guidance as the reply in the session's events. Before, while an extension's hook for an earlier event was still running, the state kept the provider's own text instead ([#7067](https://github.com/bastani-inc/atomic/pull/7067))
 - A compaction whose compactor model fails no longer names that model's API key in the reason it records, when the key was saved with a trailing newline or space. The key is trimmed before it is masked, as the request sends it, and masked in its common encodings too ([#7065](https://github.com/bastani-inc/atomic/pull/7065))
 - `models.classify()` and `models.generateImages()` in codemode scripts no longer return or show the credentials a failed request was sent with. Their `errorMessage`, an image call's typed `error`, a classifier's `code`, and the error shown for the call in the codemode result replace the provider's API key, credential headers, and other text shaped like a credential with `[redacted]` before the script or the session sees them ([#7065](https://github.com/bastani-inc/atomic/pull/7065))
