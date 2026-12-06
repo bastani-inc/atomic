@@ -1151,10 +1151,14 @@ async function indexHistory(
 		if (result.stopped) return 130;
 		return failed.length > 0 ? 1 : 0;
 	} finally {
-		clearInterval(keepAlive);
 		process.off("SIGINT", stop);
 		process.off("SIGTERM", stop);
-		await store.close();
+		try {
+			await store.close();
+		} finally {
+			// Held through the close, so a close that fails still reports its failure and sets the exit code.
+			clearInterval(keepAlive);
+		}
 	}
 }
 
