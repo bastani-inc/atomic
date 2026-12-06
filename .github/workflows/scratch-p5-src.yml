@@ -51,6 +51,8 @@ jobs:
         run: |
           mkdir -p ../out
           sw_vers > ../out/host.txt; uname -m >> ../out/host.txt
+          for d in "${TMPDIR:-/tmp}" "$PWD" "$HOME"; do dev=$(df "$d" | tail -n 1 | awk '{print $1}'); echo "== $d on $dev ($(df -h "$d" | tail -n 1 | awk '{print $2, $4}'))"; diskutil info "$dev" | grep -E "File System Personality|Encrypted|FileVault|Device Location|Solid State|Protocol|APFS Container Reference|Volume Name|Mount Point"; done >> ../out/host.txt 2>&1
+          cat ../out/host.txt
           cargo test --locked -p blockdiff --lib -- --nocapture > ../out/cargo-blockdiff.txt 2>&1; echo "exit=$?" >> ../out/cargo-blockdiff.txt
           cargo test --locked -p atomic-natives --lib file_sync > ../out/cargo-natives-file-sync.txt 2>&1; echo "exit=$?" >> ../out/cargo-natives-file-sync.txt
           tail -n 5 ../out/cargo-blockdiff.txt ../out/cargo-natives-file-sync.txt
