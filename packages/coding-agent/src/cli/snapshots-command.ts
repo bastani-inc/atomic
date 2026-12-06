@@ -165,10 +165,22 @@ export interface SnapshotsCommandContext {
 	readonly confirm?: (question: string) => Promise<boolean>;
 }
 
-async function confirmOnTerminal(question: string): Promise<boolean> {
-	const rl = createInterface({ input: process.stdin, output: process.stdout });
+/**
+ * Asks `question` with a `[y/N]` hint and reads one answer: `y` or `yes` (any case) is yes; anything else, an empty
+ * line, Ctrl+D or Ctrl+C is no.
+ */
+export async function confirmOnTerminal(
+	question: string,
+	streams: { readonly input: NodeJS.ReadableStream; readonly output: NodeJS.WritableStream } = {
+		input: process.stdin,
+		output: process.stdout,
+	},
+): Promise<boolean> {
+	const rl = createInterface({ input: streams.input, output: streams.output });
+	// Input that ends before a line is answered (Ctrl+D, a closed pipe) is a no, not a question left waiting.
+	const ended = new Promise<string>((resolve) => rl.once("close", () => resolve("")));
 	try {
-		return /^y(es)?$/iu.test((await rl.question(`${question} [y/N] `)).trim());
+		return /^y(es)?$/iu.test((await Promise.race([rl.question(`${question} [y/N] `), ended])).trim());
 	} catch {
 		// Ctrl+D or Ctrl+C at the question is a no.
 		return false;
@@ -2064,7 +2076,8 @@ async function runSnapshotsSubcommand(
 			);
 		}
 		const confirm =
-			context.confirm ?? (process.stdin.isTTY && process.stdout.isTTY && !asJson ? confirmOnTerminal : undefined);
+			context.confirm ??
+			(process.stdin.isTTY && process.stdout.isTTY && !asJson ? (q: string) => confirmOnTerminal(q) : undefined);
 		if (!dryRun && !yes && confirm === undefined) {
 			throw new SnapshotsUsageError(
 				`"${APP_NAME} snapshots remove" can't be undone and there is no terminal to confirm it on: run it with --dry-run to see what it removes, then with --yes`,

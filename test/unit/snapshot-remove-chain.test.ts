@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
-import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
+import { confirmOnTerminal, runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import {
 	collectSnapshotStoreGarbage,
 	LocalSnapshotObjectStore,
@@ -373,6 +374,37 @@ describe("atomic snapshots remove", () => {
 		assert.equal(
 			(await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation,
 			3,
+		);
+	});
+
+	test("typing n at the question removes nothing and exits 1; only y or yes removes", async () => {
+		const answer = async (typed: string | undefined) => {
+			const input = new PassThrough();
+			const output = new PassThrough();
+			output.resume();
+			const asked = confirmOnTerminal("Remove chain source-chain?", { input, output });
+			if (typed === undefined) input.end();
+			else input.write(`${typed}\n`);
+			return await asked;
+		};
+		for (const typed of ["n", "N", "no", "", "maybe", undefined])
+			assert.equal(await answer(typed), false, String(typed));
+		for (const typed of ["y", "Y", "yes", " YES "]) assert.equal(await answer(typed), true, typed);
+
+		const env = await twoChains();
+		const input = new PassThrough();
+		const output = new PassThrough();
+		output.resume();
+		const declined = await cli(env, ["--chain", SOURCE], (question) => {
+			const asked = confirmOnTerminal(question, { input, output });
+			input.write("n\n");
+			return asked;
+		});
+		assert.equal(declined.code, 1);
+		assert.match(declined.stdout, /Nothing was removed\.$/u);
+		assert.equal(
+			(await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation,
+			2,
 		);
 	});
 
