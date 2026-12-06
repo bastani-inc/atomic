@@ -337,13 +337,12 @@ mod tests {
 		}
 		assert!(super::MATCHERS.lock().unwrap().len() <= super::CACHED_MATCHERS);
 		// Each pattern built is kept, beside the others, for the next batch to use.
-		let kept_as =
-			|pattern: &str, ignore_case: bool| {
-				super::MATCHERS.lock().unwrap().iter().any(|((cached, case, lines), _)| {
-					cached == pattern && *case == ignore_case && *lines
-				})
-			};
-		let kept = |pattern: &str| kept_as(pattern, false);
+		let kept_as = |pattern: &str, ignore_case: bool, multiline: bool| {
+			super::MATCHERS.lock().unwrap().iter().any(|((cached, case, lines), _)| {
+				cached == pattern && *case == ignore_case && *lines == multiline
+			})
+		};
+		let kept = |pattern: &str| kept_as(pattern, false, true);
 		for pattern in ["kept-a", "kept-b", "kept-c"] {
 			super::cached_matcher(pattern, false, true).unwrap();
 			assert!(kept(pattern), "{pattern} is cached");
@@ -354,7 +353,15 @@ mod tests {
 		);
 		// The same pattern built with other options is kept beside it, as a matcher of its own.
 		super::cached_matcher("kept-a", true, true).unwrap();
-		assert!(kept_as("kept-a", true) && kept("kept-a"), "kept-a is cached with each case option");
+		assert!(
+			kept_as("kept-a", true, true) && kept("kept-a"),
+			"kept-a is cached with each case option"
+		);
+		super::cached_matcher("kept-a", false, false).unwrap();
+		assert!(
+			kept_as("kept-a", false, false) && kept("kept-a"),
+			"kept-a is cached with each multi-line option"
+		);
 	}
 
 	#[test]
