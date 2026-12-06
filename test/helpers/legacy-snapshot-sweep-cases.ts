@@ -384,8 +384,18 @@ function secondsAgo(now: number, ms: number): number {
 	return Math.floor((now - ms) / 1000);
 }
 
-function background(store: LegacyStoreFixture, options: BackgroundOptions): Promise<LegacySqlSweepResult> {
-	return sweepLegacySnapshotsBackgroundInSql(sweepAdapter(store), options);
+/** A background pass; with no quiet window given, a session is quiet once a later look finds it unchanged. */
+function background(store: LegacyStoreFixture, options: BackgroundOptions = {}): Promise<LegacySqlSweepResult> {
+	return sweepLegacySnapshotsBackgroundInSql(sweepAdapter(store), { quietWindowMs: 0, ...options });
+}
+
+/**
+ * A background pass that only looks: it records its first look at each session with old entries and replaces none of
+ * them. A pass after it replaces the old entries of the sessions it finds unchanged.
+ */
+async function look(store: LegacyStoreFixture, options: BackgroundOptions = {}): Promise<void> {
+	const looked = await background(store, options);
+	assert.equal(looked.tombstonedEntries, 0, "a first look at a session replaces none of its entries");
 }
 
 async function legacyEntriesLeft(store: LegacyStoreFixture, sessionId: string): Promise<number> {
@@ -546,7 +556,13 @@ export async function sweepStoreOfShape(open: OpenLegacyStore, shape: LegacySche
 	const adapter = sweepAdapter(store);
 	const blobsBefore = store.has("blobs") ? await store.blobHashes() : [];
 
-	const first = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: now });
+	const sweep = () => sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: now, quietWindowMs: 0 });
+	if (store.has("entries")) {
+		assert.equal((await sweep()).tombstonedEntries, 0, "a first look replaces no entry");
+		// Someone uses the recent session after that look; the old one stays as it was.
+		await store.entry("recent", 2, message("r2", "r1", T));
+	}
+	const first = await sweep();
 	const direct = await sweepLegacySessionInSql(adapter, "old");
 
 	if (!store.has("entries")) {
@@ -562,17 +578,13 @@ export async function sweepStoreOfShape(open: OpenLegacyStore, shape: LegacySche
 	}
 
 	const hasSessions = store.has("sessions");
-	assert.equal(first.tombstonedEntries, (store.shape.entriesWithoutChunks ? 1 : 2) + (hasSessions ? 0 : 1));
+	assert.equal(first.tombstonedEntries, store.shape.entriesWithoutChunks ? 1 : 2);
 	assert.deepEqual(first.touchedSessionIds, hasSessions ? ["old"] : []);
 	assert.equal(direct.tombstonedEntries, 0);
 	assert.deepEqual(await store.entryAt("old", 1), message("m1", null, T));
 	assert.deepEqual(await store.entryAt("old", 2), tombstone("w2", "m1", T));
-	assert.equal(
-		await isLegacyAt(store, "recent", 1),
-		hasSessions,
-		"a session used within the quiet window keeps its entry",
-	);
-	if (store.has("blobs") && hasSessions) {
+	assert.equal(await isLegacyAt(store, "recent", 1), true, "a session used since the last look keeps its entry");
+	if (store.has("blobs")) {
 		assert.deepEqual(await store.blobHashes(), blobsBefore, "no blob goes while a walk left an old entry in place");
 	}
 	if (hasSessions) {
@@ -585,30 +597,25 @@ export async function sweepStoreOfShape(open: OpenLegacyStore, shape: LegacySche
 	if (store.has("sessionRefs")) {
 		assert.deepEqual(
 			await seqs(store, "sessionRefs", "old"),
-			hasSessions ? [9] : [],
-			"a ref row naming no old entry goes once a walk ends clean",
+			[9],
+			"a ref row naming no old entry waits for a clean walk",
 		);
-		if (hasSessions && !store.shape.refsWithoutPrevSeq) {
+		if (!store.shape.refsWithoutPrevSeq) {
 			const [left] = await store.rows<SqliteRow & { prev_seq: number | null }>("sessionRefs", "session_id = 'old'");
 			assert.equal(left?.prev_seq, null);
 		}
 	}
 
-	const later = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: now + 48 * HOUR_MS });
-	assert.equal(later.tombstonedEntries, hasSessions ? 1 : 0);
+	const later = await sweep();
+	assert.equal(later.tombstonedEntries, 1);
 	assert.equal(await legacyEntriesLeft(store, "old"), 0);
 	assert.equal(await legacyEntriesLeft(store, "recent"), 0);
 	if (store.has("blobs")) {
 		const blobs = await store.blobHashes();
 		assert.equal(blobs.includes(hash("9")), false, "an old blob nothing pins goes after a clean walk");
-		if (hasSessions) {
-			if (store.has("runRefs")) assert.equal(blobs.includes(hash("4")), true, "kept: a run refers to it");
-			if (store.has("carriedRefs"))
-				assert.equal(blobs.includes(hash("5")), true, "kept: a carried ref refers to it");
-			if (store.has("sessionRecords")) assert.equal(blobs.includes(hash("6")), true, "kept: a record refers to it");
-		} else {
-			assert.deepEqual(blobs, [], "pins go with the last old entry, and their blobs a clean walk later");
-		}
+		if (store.has("runRefs")) assert.equal(blobs.includes(hash("4")), true, "kept: a run refers to it");
+		if (store.has("carriedRefs")) assert.equal(blobs.includes(hash("5")), true, "kept: a carried ref refers to it");
+		if (store.has("sessionRecords")) assert.equal(blobs.includes(hash("6")), true, "kept: a record refers to it");
 		if (store.has("blobChunks")) {
 			const chunkHashes = (await store.rows<SqliteRow & { hash: string }>("blobChunks")).map((row) => row.hash);
 			assert.deepEqual([...new Set(chunkHashes)].sort(), blobs);
@@ -638,6 +645,7 @@ export const legacyBackgroundSweepCases: readonly LegacySweepCase[] = [
 			await store.blob(hash("0"), secondsAgo(now, 10 * 60_000));
 			await store.blob(hash("e"), 0, 1);
 			const indexed = await store.sessionRow("indexed");
+			await look(store);
 
 			const first = await background(store, { nowMs: now });
 
@@ -760,6 +768,7 @@ export const legacyBackgroundSweepCases: readonly LegacySweepCase[] = [
 					iso(now - 72 * HOUR_MS),
 				);
 				await store.blob(hash("9"), secondsAgo(now, 3 * HOUR_MS));
+				await look(store);
 				const steps: (number | boolean | undefined)[][] = [];
 				for (let pass = 0; pass < 5; pass += 1) {
 					const result = await background(store, { nowMs: now, scanPageSize: 1, maxScanPages: 1 });
@@ -788,9 +797,13 @@ export const legacyBackgroundSweepCases: readonly LegacySweepCase[] = [
 				await store.entry("old", 1, legacySnapshot("o1", null, T));
 				await store.entry("old", 2, message("m2", "o1", T));
 				await store.blob(hash("9"), secondsAgo(now, 3 * HOUR_MS));
+				await look(store);
+				// Someone uses the recent session after that look; the old one stays as it was.
+				await store.entry("recent", 2, message("r2", "r1", T));
 
+				// One walk, a row per pass: the recent session is looked at again and left, the old one is cleared.
 				let deleted = 0;
-				for (let pass = 0; pass < 6; pass += 1) {
+				for (let pass = 0; pass < 5; pass += 1) {
 					deleted += (await background(store, { nowMs: now, scanPageSize: 1, maxScanPages: 1 })).deletedBlobs;
 				}
 				assert.equal(deleted, 0);
@@ -800,7 +813,7 @@ export const legacyBackgroundSweepCases: readonly LegacySweepCase[] = [
 				let tombstonedLater = 0;
 				let deletedLater = 0;
 				for (let pass = 0; pass < 3; pass += 1) {
-					const later = await background(store, { nowMs: now + 48 * HOUR_MS });
+					const later = await background(store);
 					tombstonedLater += later.tombstonedEntries;
 					deletedLater += later.deletedBlobs;
 				}
@@ -810,19 +823,49 @@ export const legacyBackgroundSweepCases: readonly LegacySweepCase[] = [
 		},
 	},
 	{
-		name: "a session last used exactly a quiet window ago keeps its old entries; one used a moment earlier does not",
+		name: "a session is cleared once a later look finds it and its forks unchanged, whatever times its writers recorded",
 		async run(open) {
 			const store = await open();
 			const now = Date.now();
-			await seedSession(store, "edge", [legacySnapshot("e1", null, T)], iso(now - LEGACY_SWEEP_QUIET_WINDOW_MS));
-			await seedSession(store, "past", [legacySnapshot("p1", null, T)], iso(now - LEGACY_SWEEP_QUIET_WINDOW_MS - 1));
-			await seedSession(store, "short", [legacySnapshot("s1", null, T)], iso(now - 2_000));
+			// Writers whose clocks run a day ahead of this machine's and a day behind it.
+			await seedSession(store, "ahead", [legacySnapshot("a1", null, T)], iso(now + 26 * HOUR_MS));
+			await seedSession(store, "behind", [legacySnapshot("b1", null, T)], iso(now - 26 * HOUR_MS));
+			await seedSession(store, "active", [legacySnapshot("c1", null, T)], iso(now - 26 * HOUR_MS));
+			const daily = (nowMs: number) =>
+				sweepLegacySnapshotsBackgroundInSql(sweepAdapter(store), {
+					nowMs,
+					quietWindowMs: LEGACY_SWEEP_QUIET_WINDOW_MS,
+				});
 
-			const result = await background(store, { nowMs: now });
-			assert.deepEqual(result.touchedSessionIds, ["past"]);
+			// With a day's window and this machine's clock a day ahead, neither the first look nor one moments later, with
+			// the clock moved on another day, replaces anything: no day has passed between the looks.
+			assert.equal((await daily(now + 26 * HOUR_MS)).tombstonedEntries, 0);
+			assert.equal((await daily(now + 52 * HOUR_MS)).tombstonedEntries, 0);
 
-			const shortWindow = await background(store, { nowMs: now, quietWindowMs: 1_000 });
-			assert.deepEqual([...(shortWindow.touchedSessionIds ?? [])].sort(), ["edge", "short"]);
+			// The active session's writer, its clock a day behind, adds an entry and stamps the session with that time.
+			await store.entry("active", 2, legacySnapshot("c2", "c1", iso(now - 26 * HOUR_MS)));
+			await store.touchSession("active", iso(now - 26 * HOUR_MS));
+			const next = await background(store, { nowMs: now + 26 * HOUR_MS });
+			assert.deepEqual([...(next.touchedSessionIds ?? [])].sort(), ["ahead", "behind"]);
+			assert.equal(await legacyEntriesLeft(store, "active"), 2, "a session written since the last look is kept");
+
+			const after = await background(store, { nowMs: now + 26 * HOUR_MS });
+			assert.deepEqual(after.touchedSessionIds, ["active"]);
+		},
+	},
+	{
+		name: "a session is cleared once the quiet window has passed on the database clock between two looks that find it unchanged",
+		async run(open) {
+			const store = await open();
+			await seedSession(store, "s", [legacySnapshot("s1", null, T)], iso(Date.now()));
+			const pass = async () =>
+				(await sweepLegacySnapshotsBackgroundInSql(sweepAdapter(store), { quietWindowMs: 2_000 }))
+					.tombstonedEntries;
+
+			assert.equal(await pass(), 0);
+			assert.equal(await pass(), 0, "less than the window since the first look");
+			await new Promise((resolve) => setTimeout(resolve, 3_100));
+			assert.equal(await pass(), 1);
 		},
 	},
 	{
@@ -836,6 +879,7 @@ export const legacyBackgroundSweepCases: readonly LegacySweepCase[] = [
 			await store.session("writer", iso(now - 72 * HOUR_MS));
 			await store.messages("writer", 1, 3, T);
 			for (const digit of ["1", "5", "9"]) await store.blob(hash(digit), oldSec);
+			await look(store);
 			const base = sweepAdapter(store);
 			let wrote = false;
 			const adapter: LegacySweepSqlAdapter = {
@@ -855,14 +899,14 @@ export const legacyBackgroundSweepCases: readonly LegacySweepCase[] = [
 				},
 			};
 
-			const result = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: now });
+			const result = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: now, quietWindowMs: 0 });
 			assert.equal(result.tombstonedEntries, 1);
 			assert.equal(result.deletedBlobs, 2);
 			assert.deepEqual(await store.blobHashes(), [hash("5")]);
 
-			const next = await sweepLegacySnapshotsBackgroundInSql(sweepAdapter(store), { nowMs: now });
+			const next = await background(store, { nowMs: now });
 			assert.equal(next.deletedBlobs, 0);
-			assert.equal(await legacyEntriesLeft(store, "writer"), 1);
+			assert.equal(await legacyEntriesLeft(store, "writer"), 1, "the writer's session got its first look only now");
 			assert.deepEqual(await store.blobHashes(), [hash("5")]);
 		},
 	},
@@ -875,6 +919,7 @@ export const legacyBackgroundSweepCases: readonly LegacySweepCase[] = [
 			await store.blob(hash("9"), secondsAgo(now, 3 * HOUR_MS));
 			const claimedAt = Math.floor(now / 1000);
 			await setLease(store, claimedAt, "other-host");
+			await look(store);
 
 			const result = await background(store, { nowMs: now });
 
@@ -1082,12 +1127,15 @@ export const legacyBackgroundSweepCases: readonly LegacySweepCase[] = [
 			await seedSession(store, "busy", [legacySnapshot("b1", null, T)], iso(now - 72 * HOUR_MS));
 			await store.session("new-fork", iso(now - 60_000));
 			await store.insert("forkSegments", { session_id: "new-fork", idx: 0, source_id: "busy" });
+			await look(store);
+			// The fork of "busy" is used after that look: a reader of its entries.
+			await store.touchSession("new-fork", iso(now - 72 * HOUR_MS));
 
 			const result = await background(store, { nowMs: now });
 
 			assert.equal(await legacyEntriesLeft(store, "orphaned"), 0);
 			assert.equal(await legacyEntriesLeft(store, "parent"), 0);
-			assert.equal(await legacyEntriesLeft(store, "busy"), 1, "a fork used within the quiet window still reads it");
+			assert.equal(await legacyEntriesLeft(store, "busy"), 1, "a fork used since the last look still reads it");
 			assert.equal(result.tombstonedEntries, 2);
 		},
 	},
@@ -1098,6 +1146,7 @@ export const legacyBackgroundSweepCases: readonly LegacySweepCase[] = [
 			const now = Date.now();
 			for (const id of ["a", "b", "c"])
 				await seedSession(store, id, [legacySnapshot(`${id}1`, null, T)], iso(now - 72 * HOUR_MS));
+			await look(store);
 
 			const result = await background(store, { nowMs: now, scanPageSize: 2, maxScanPages: 1 });
 

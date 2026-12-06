@@ -175,6 +175,8 @@ function sweptOnce(observed: ObservedStore, id: string): Promise<void> {
 
 describe("when pre-0.11 snapshot entries are cleared", () => {
 	test("opening a session writes nothing; its first prompt sweeps it once; one background pass follows later", async () => {
+		// The pass leaves the unopened session for a later look, so passes keep coming; one per minute here.
+		setLegacyBackgroundSweepTimingForTesting({ delayMs: DELAY_MS, minIntervalMs: 60_000 });
 		const observed = await observedStore();
 		await observed.db.exec(
 			"CREATE TABLE snapshot_collection (id INTEGER PRIMARY KEY, claimed_at INTEGER, holder TEXT, finished_at INTEGER)",
@@ -192,11 +194,13 @@ describe("when pre-0.11 snapshot entries are cleared", () => {
 		assert.equal(await entryTypeAt(observed, "active"), LEGACY_SNAPSHOT_TOMBSTONE_TYPE);
 
 		runLegacySweepAfterFirstPrompt(surface(active));
-		await waitFor(
-			async () => (await entryTypeAt(observed, "unopened")) === LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
-			"the background pass",
-		);
+		await waitFor(() => observed.backgroundPasses.finished === 1, "the background pass");
 		await sleep(SETTLE_MS);
+		assert.equal(
+			await entryTypeAt(observed, "unopened"),
+			"worktree_snapshot",
+			"a background pass's first look at a session replaces none of its entries",
+		);
 		assert.deepEqual(observed.sessionSweeps, ["active"]);
 		assert.equal(observed.backgroundPasses.started, 1);
 	});

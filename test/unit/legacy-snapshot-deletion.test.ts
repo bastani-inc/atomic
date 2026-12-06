@@ -447,10 +447,11 @@ describe("lazy removal of snapshot data from 0.10.31", () => {
 				assert.equal(state.epoch, expectedEpoch);
 			}
 
-			// 2. The background pass leaves s-recent alone inside the 24h quiet window. A walk that left an old entry in
-			// place deletes no blob, so every blob stays, the unreferenced old one included.
+			// 2. The background pass's first look leaves s-recent alone: it is cleared only once a look at least the quiet
+			// window later finds it unchanged. A walk that left an old entry in place deletes no blob, so every blob
+			// stays, the unreferenced old one included.
 			const bg1 = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs });
-			assert.equal(bg1.tombstonedEntries, 0, "s-recent must be skipped within 24h quiet window");
+			assert.equal(bg1.tombstonedEntries, 0, "s-recent must be kept on the first look");
 			assert.equal(bg1.deletedBlobs, 0, "no blob goes while an old entry is left in place");
 			assert.equal(bg1.done, false);
 			const blobsAfterBg1 = (
@@ -458,10 +459,11 @@ describe("lazy removal of snapshot data from 0.10.31", () => {
 			).map((r) => r.hash);
 			assert.deepEqual(blobsAfterBg1, [sharedHash, orphanOldHash, orphanFreshHash, chunkedOnlyHash]);
 
-			// 3. Once 25 hours pass, the next walk tombstones s-recent's chunked entry and ends clean: the blobs stored
-			// more than the grace before it began go, whatever referenced them before; the fresh orphan stays.
+			// 3. A later look that finds s-recent unchanged (here with no quiet window) tombstones its chunked entry and
+			// ends clean: the blobs stored more than the grace before it began go, whatever referenced them before; the
+			// fresh orphan stays.
 			const futureMs = nowMs + LEGACY_SWEEP_QUIET_WINDOW_MS + 7200_000;
-			const bg2 = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: futureMs });
+			const bg2 = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: futureMs, quietWindowMs: 0 });
 			assert.equal(bg2.tombstonedEntries, 1);
 			assert.equal(bg2.deletedBlobs, 3);
 			assert.equal(bg2.done, false, "the fresh blob is still stored");
@@ -473,7 +475,11 @@ describe("lazy removal of snapshot data from 0.10.31", () => {
 			assert.deepEqual(await db.all("SELECT 1 FROM snapshot_run_state"), []);
 
 			// 4. With no grace left, the fresh orphan goes too and the store is done.
-			const bg3 = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: futureMs, graceSeconds: 0 });
+			const bg3 = await sweepLegacySnapshotsBackgroundInSql(adapter, {
+				nowMs: futureMs,
+				quietWindowMs: 0,
+				graceSeconds: 0,
+			});
 			assert.equal(bg3.deletedBlobs, 1);
 			assert.equal(bg3.done, true);
 			assert.deepEqual(await db.all<{ hash: string }>("SELECT hash FROM snapshot_blobs"), []);
@@ -648,6 +654,15 @@ describe("lazy removal of snapshot data from 0.10.31", () => {
 			setLegacyBackgroundSweepTimingForTesting({ delayMs: 25, minIntervalMs: 60_000 });
 			try {
 				const store = await SqlSessionStore.open(db);
+				let backgroundPasses = 0;
+				const sweepBackground = store.sweepLegacyBackground.bind(store);
+				store.sweepLegacyBackground = async (options) => {
+					try {
+						return await sweepBackground(options);
+					} finally {
+						backgroundPasses += 1;
+					}
+				};
 				const nowMs = Date.now();
 				const oldIso = new Date(nowMs - LEGACY_SWEEP_QUIET_WINDOW_MS - 3_600_000).toISOString();
 				const recentIso = new Date(nowMs - 60_000).toISOString();
@@ -802,20 +817,29 @@ describe("lazy removal of snapshot data from 0.10.31", () => {
 						0,
 					);
 
-					// The background pass tombstones the session nobody opened for over 24h, leaves the recent one alone, and
-					// so deletes no blob yet.
-					await waitForTombstone(oldUnopenedId);
+					// The background pass that follows takes its first look at the sessions nobody opened: it replaces none of
+					// their entries, however old their times, and so deletes no blob.
+					for (let attempt = 0; attempt < 200 && backgroundPasses === 0; attempt += 1) await sleep(25);
+					assert.equal(backgroundPasses, 1);
+					assert.equal((await entryAt(oldUnopenedId)).type, "worktree_snapshot");
+					assert.equal((await entryAt(recentUnopenedId)).type, "worktree_snapshot");
+					const blobsLeft = async () =>
+						(await db.all<{ hash: string }>("SELECT hash FROM snapshot_blobs ORDER BY hash ASC")).map(
+							(r) => r.hash,
+						);
+					assert.deepEqual(await blobsLeft(), [oldBlobHash, recentBlobHash]);
+
+					// An older client keeps using the recent session, stamping it with its clock a day behind. A later look (here
+					// with no quiet window) finds the other session unchanged and clears it, and keeps the recent one.
+					await db.run("UPDATE session_sessions SET modified_at = ? WHERE id = ?", oldIso, recentUnopenedId);
+					const next = await store.sweepLegacyBackground({ quietWindowMs: 0 });
+					assert.equal(next.tombstonedEntries, 1);
 					assert.equal((await entryAt(oldUnopenedId)).customType, LEGACY_SNAPSHOT_TOMBSTONE_TYPE);
 					assert.equal((await entryAt(recentUnopenedId)).type, "worktree_snapshot");
-					const remainingBlobs = (
-						await db.all<{ hash: string }>("SELECT hash FROM snapshot_blobs ORDER BY hash ASC")
-					).map((r) => r.hash);
-					assert.deepEqual(remainingBlobs, [oldBlobHash, recentBlobHash]);
+					assert.deepEqual(await blobsLeft(), [oldBlobHash, recentBlobHash]);
 
-					// A day later the recent session is quiet as well: a pass removes its entry and then every old blob.
-					const later = await store.sweepLegacyBackground!({
-						nowMs: Date.now() + LEGACY_SWEEP_QUIET_WINDOW_MS + 3_600_000,
-					});
+					// The look after that finds the recent session unchanged too: its entry goes, then every old blob.
+					const later = await store.sweepLegacyBackground({ quietWindowMs: 0 });
 					assert.equal(later.tombstonedEntries, 1);
 					assert.equal((await entryAt(recentUnopenedId)).customType, LEGACY_SNAPSHOT_TOMBSTONE_TYPE);
 					assert.deepEqual(await db.all("SELECT hash FROM snapshot_blobs"), []);
