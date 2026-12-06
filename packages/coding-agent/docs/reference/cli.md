@@ -490,7 +490,7 @@ The following table describes each subcommand:
 
 | Command | Description |
 | --- | --- |
-| `add <server>` | Add or replace a server entry in `mcp.json`. `--` before `<command>` is optional (option parsing stops after `<server>` and `<command>`, forwarding later flags to the command). Mixing `--url` with a stdio command, or mixing HTTP-only and stdio-only options, exits `1` |
+| `add <server>` | Add or replace a server entry in `mcp.json`. `--` before `<command>` is optional (option parsing stops after `<server>` and `<command>`, forwarding later flags to the command). Mixing `--url` with a stdio command, or mixing HTTP-only and stdio-only options, exits `2` |
 | `remove <server>` | Remove a server entry from `mcp.json`. For a server that a package declares, exits `1` and names the package to remove, or the `mcp.json` entry that would take its place |
 | `list` | Connect to enabled servers, including those that installed packages declare, and print state, tools, and errors (exits `1` on config or connection failure) |
 | `login <server>` | Sign in to an OAuth HTTP server through the browser (or paste the final redirect URL in an interactive terminal when the browser cannot reach the local callback port). Refuses servers backed by `auth.provider` (use `atomic auth login <provider>` instead) and rejects `-l`/`--local` if the server is defined globally |
@@ -525,7 +525,7 @@ The following table lists the exit codes of the `atomic mcp` subcommands:
 | --- | --- |
 | `0` | The command succeeded. |
 | `1` | The command failed: a server didn't connect or sign in, isn't configured, or `mcp.json` couldn't be written. `list` also exits `1` when any enabled server fails or the configuration has an error. |
-| `2` | The subcommand, an option, or an argument was invalid or missing, such as an unknown option, a malformed `KEY=VALUE`, an HTTP-only option on a stdio server, or `--local` for a server that isn't in the project. Nothing was written. |
+| `2` | The subcommand, an option, or an argument was invalid or missing, such as an unknown option, a malformed `KEY=VALUE`, an HTTP-only option on a stdio server, or a `--local` that doesn't match where the server is defined (`--local` for a global server, or none for a project server). Nothing was written. |
 
 ## Storage and Intercom commands
 

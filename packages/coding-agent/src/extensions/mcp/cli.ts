@@ -463,6 +463,11 @@ async function runServerCommand(
 				error(`Usage: ${APP_NAME} mcp ${command} <server> [-l]\n${HELP_HINT}`);
 				return USAGE_EXIT_CODE;
 			}
+			const timeout = Number(parsed.values.get("timeout") ?? DEFAULT_LOGIN_TIMEOUT_SECONDS);
+			if (!Number.isFinite(timeout) || timeout <= 0) {
+				error("--timeout must be a positive number of seconds.");
+				return USAGE_EXIT_CODE;
+			}
 			const entry = loaded.servers.find((server) => server.name === name);
 			if (!entry) {
 				const names = loaded.servers.map((server) => server.name);
@@ -504,11 +509,6 @@ async function runServerCommand(
 				const { message, warning } = describeSignOut(name, result);
 				(warning ? error : log)(message);
 				return 0;
-			}
-			const timeout = Number(parsed.values.get("timeout") ?? DEFAULT_LOGIN_TIMEOUT_SECONDS);
-			if (!Number.isFinite(timeout) || timeout <= 0) {
-				error("--timeout must be a positive number of seconds.");
-				return USAGE_EXIT_CODE;
 			}
 			try {
 				return await login(entry, connection, url, timeout * 1000, options, credentials, log, error);
@@ -714,7 +714,7 @@ async function remove(
 		error(
 			`No ${scope} MCP server named "${name}" in ${path}. It is defined in ${other.source}${other.scope === "project" ? "; use --local" : "; omit --local"}.`,
 		);
-		return 1;
+		return USAGE_EXIT_CODE;
 	}
 	const projectTrusted = new ProjectTrustStore(options.agentDir).get(options.cwd) === true;
 	const declared = (await loadPackageMcpServers(options, projectTrusted).catch(() => [])).find(

@@ -85,6 +85,17 @@ describe("pi mcp", () => {
 		expect(help.output).toContain("  2  The command, an option, or an argument was invalid or missing.");
 	});
 
+	it("checks --timeout before looking up the server, and exits 2 for --local that doesn't match the server", async () => {
+		for (const name of ["missing", "fixture"]) {
+			const result = await run(["login", name, "--timeout", "nope"], servers);
+			expect(result.exitCode, name).toBe(2);
+			expect(result.output, name).toBe("--timeout must be a positive number of seconds.");
+		}
+		const globalWithLocal = await run(["remove", "fixture", "--local"], servers);
+		expect(globalWithLocal.exitCode).toBe(2);
+		expect(globalWithLocal.output).toContain("omit --local");
+	});
+
 	it("rejects unknown servers and servers without OAuth for login and logout", async () => {
 		expect(await run(["login", "nope"], servers)).toMatchObject({
 			exitCode: 1,
@@ -359,7 +370,7 @@ describe("pi mcp", () => {
 		expect(readConfig(projectConfig)).toEqual({ mcpServers: { local: { command: "node", args: ["server.js"] } } });
 
 		const wrongScope = await run(["remove", "local"], undefined, added.agentDir);
-		expect(wrongScope.exitCode).toBe(1);
+		expect(wrongScope.exitCode).toBe(2);
 		expect(wrongScope.output).toContain(`It is defined in ${projectConfig}; use --local.`);
 
 		const removed = await run(["remove", "local", "--local"], undefined, added.agentDir);
