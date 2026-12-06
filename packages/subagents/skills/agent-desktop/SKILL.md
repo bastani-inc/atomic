@@ -76,10 +76,12 @@ agent-desktop snapshot -i --app "<app>"        # interactive elements with refs
 agent-desktop find --app "<app>" --role button --name "<label>"   # matching elements with refs, no full tree
 agent-desktop click '@s8f3k2p9:e12' --wait-for "<role>:<text>"   # act, then return the snapshot showing the result
 agent-desktop set-value '@s8f3k2p9:e4' "<text>"  # replaces the whole value; the headless route
-agent-desktop type '@s8f3k2p9:e4' "<text>"       # inserts text at the caret and keeps the rest
+agent-desktop type '@s8f3k2p9:e4' "<text>"       # inserts text at the caret and keeps the rest; on Windows, focus it first
 agent-desktop get '@s8f3k2p9:e4' --property value
 agent-desktop close-app "<app>"                # a save prompt keeps the app open; see --force below
 ```
+
+On Windows, `type` and `press` don't move keyboard focus. A `type` fails with "Target element lost focus before physical input delivery" unless its element already has focus, and `press` sends its key to whatever control has focus. Where headed mode is allowed, run `focus '<ref>' --headed` on the element first, then `type` or `press`. Headless, write the value with `set-value` instead.
 
 In Atomic, an app that a bash or PowerShell call launches on Windows or Linux ends when that call finishes, so the next call reports `APP_NOT_FOUND` or `STALE_REF`. Apps that `launch` opens on macOS survive. To keep an app open across calls, launch it from a call that stays open in the background, act on it from later calls, and stop that task with `kill` when you are done, which also ends the app:
 
