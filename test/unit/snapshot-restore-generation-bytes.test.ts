@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
 import {
 	initSnapshotWorktree,
+	listSnapshotGenerations,
 	prepareSnapshotBase,
 	restoreSnapshot,
 	rollbackSnapshot,
@@ -120,5 +121,32 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 		const restored = await restoreSnapshot({ ...machineIn(root, store, "c"), chain: "c1", generation: 1 });
 		assert.ok(restored.status === "restored", JSON.stringify(restored));
 		assert.deepEqual(blockBytes(restored.imagePath, 4), [0, 0x11, 0, 0]);
+	}, 120_000);
+
+	test("a rollback keeps only as many generations as the chain keeps, the new one included", async () => {
+		const root = mkdtempSync(join(tmpdir(), "snap-rollback-kept-"));
+		roots.push(root);
+		const store = join(root, "store");
+		mkdirSync(store, { recursive: true });
+		const keeping = (name: string) => {
+			const machine = machineIn(root, store, name);
+			return { ...machine, snapshots: { ...machine.snapshots, keepGenerations: 3 } };
+		};
+		const a = keeping("a");
+		const prepared = await prepareSnapshotBase({ imageSizeBytes: IMAGE, envHash: "sha256:test", ...a });
+		const init = await initSnapshotWorktree({ ...a, baseId: prepared.base.baseId, chain: "c1" });
+		for (let generation = 1; generation <= 3; generation += 1) {
+			writeBlock(init.imagePath, generation, 0x10 + generation);
+			const saved = await saveSnapshot({ ...a, chain: "c1" });
+			assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+		}
+
+		const rolledBack = await rollbackSnapshot({ ...keeping("b"), chain: "c1", to: 2 });
+		assert.equal(rolledBack.status, "restored", JSON.stringify(rolledBack));
+		const listed = await listSnapshotGenerations({ ...keeping("c"), chain: "c1" });
+		assert.deepEqual(
+			listed.generations.map((g) => g.generation),
+			[2, 3, 4],
+		);
 	}, 120_000);
 });
