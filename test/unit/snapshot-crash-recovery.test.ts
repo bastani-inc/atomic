@@ -287,7 +287,7 @@ describe("mounting a fresh image over a folder that has files", () => {
 		const busy = env.sandbox.mount("busy");
 		mkdirSync(busy, { recursive: true });
 		writeFileSync(join(busy, "notes.txt"), "keep me");
-		const notEmpty = `The folder "${busy}" is not empty (notes.txt), and a worktree image mounted there would hide those files. Empty the folder or choose another one (an SDK host can pass force: true to mount over it anyway).`;
+		const notEmpty = `The folder "${busy}" is not empty (notes.txt), and a worktree image mounted there would hide those files. Empty the folder or choose another one, or pass --force (force: true in the SDK) to mount over it anyway.`;
 
 		await assert.rejects(
 			initSnapshotWorktree({ cwd: busy, baseId: env.prepared.base.baseId, chain: "other", ...env.common }),

@@ -195,8 +195,8 @@ export async function assertMountPointEmptyBeforeFreshMount(
 		throw new SnapshotError({
 			code: "target-not-empty",
 			message: options.released
-				? `The worktree folder "${mountPoint}" has files that were written after the worktree was released (${sample}${suffix}); mounting its image again would hide them, and they aren't in any snapshot. Move them out of the folder, then open the session or run the restore again (an SDK host can pass force: true to mount over them anyway).`
-				: `The folder "${mountPoint}" is not empty (${sample}${suffix}), and a worktree image mounted there would hide those files. Empty the folder or choose another one (an SDK host can pass force: true to mount over it anyway).`,
+				? `The worktree folder "${mountPoint}" has files that were written after the worktree was released (${sample}${suffix}); mounting its image again would hide them, and they aren't in any snapshot. Move them out of the folder, then open the session or run the restore again, or pass --force (force: true in the SDK) to mount over them anyway.`
+				: `The folder "${mountPoint}" is not empty (${sample}${suffix}), and a worktree image mounted there would hide those files. Empty the folder or choose another one, or pass --force (force: true in the SDK) to mount over it anyway.`,
 			retryable: false,
 		});
 	}

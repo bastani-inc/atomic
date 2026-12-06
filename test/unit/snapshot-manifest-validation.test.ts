@@ -183,7 +183,7 @@ describe("mounting over an existing directory", () => {
 				isSnapshotError(error) &&
 				error.code === "target-not-empty" &&
 				error.message ===
-					`The folder "${dir}" is not empty (a.txt, b.txt, c.txt), and a worktree image mounted there would hide those files. Empty the folder or choose another one (an SDK host can pass force: true to mount over it anyway).`,
+					`The folder "${dir}" is not empty (a.txt, b.txt, c.txt), and a worktree image mounted there would hide those files. Empty the folder or choose another one, or pass --force (force: true in the SDK) to mount over it anyway.`,
 		);
 		writeFileSync(join(dir, "d.txt"), "x");
 		writeFileSync(join(dir, "e.txt"), "x");

@@ -87,7 +87,7 @@ const THROWN_REFUSALS = [
 	{
 		code: "target-not-empty",
 		message:
-			'The folder "/work/repo" is not empty (my-work.txt), and a worktree image mounted there would hide those files. Empty the folder or choose another one (an SDK host can pass force: true to mount over it anyway).',
+			'The folder "/work/repo" is not empty (my-work.txt), and a worktree image mounted there would hide those files. Empty the folder or choose another one, or pass --force (force: true in the SDK) to mount over it anyway.',
 	},
 ] as const;
 
@@ -182,7 +182,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			assert.equal(error.code, "target-not-empty");
 			assert.equal(
 				error.message,
-				`The folder "${folder}" is not empty (my-work.txt), and a worktree image mounted there would hide those files. Empty the folder or choose another one (an SDK host can pass force: true to mount over it anyway).`,
+				`The folder "${folder}" is not empty (my-work.txt), and a worktree image mounted there would hide those files. Empty the folder or choose another one, or pass --force (force: true in the SDK) to mount over it anyway.`,
 			);
 			return true;
 		});
