@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, test, vi } from "vitest";
 import { BROKER_CONNECT_TIMEOUT_MS } from "../../packages/intercom/broker/client.js";
+import { openSqlKnownSessionStore } from "../../packages/intercom/broker/sql-known-session-store.js";
 import {
+	TWO_BROKER_STORAGE_PREFIX,
 	type TwoBrokerClient,
 	TwoBrokerHarness,
 	twoBrokerHarnessStartTimeoutMs,
@@ -15,7 +17,7 @@ import {
  * A broker answers a registration within a bound, also while the shared storage is slow or failing, and writes the
  * session's id there after it; until then another broker cannot see that the id is taken. So each test first waits for
  * the other broker to list the session, which it does only once the session's id is written, and, for a session that
- * left, for that broker to list another session of the first broker but no longer this one.
+ * left, for the shared storage to show that the first broker gave its id up.
  */
 
 /** Spawning a real broker process is the structural cost of this suite. */
@@ -71,18 +73,20 @@ test(
 	async () => {
 		assert.equal(harness.multiNodeRouting, true);
 		const observer = await harness.connect("b", unique("observer"));
-		const neighbour = await harness.connect("a", unique("neighbour"));
 		const original = await harness.connect("a", unique("returning"));
 		const id = original.sessionId;
 		await listedBy(observer, id);
 		await original.client.disconnect({ resumable: true });
 		original.disconnected = true;
-		// The first broker gives the id up before it ends the session's presence there. A list that shows another session
-		// of that broker read its sessions from the shared storage.
-		await vi.waitFor(async () => {
-			const listed = await idsListedBy(observer);
-			assert.ok(listed.includes(neighbour.sessionId) && !listed.includes(id), `${id} has not left yet`);
-		}, WAIT);
+		// The first broker has given the id up in the shared storage.
+		const knownSessions = await openSqlKnownSessionStore({
+			database: await harness.openSharedStorage("b"),
+			prefix: TWO_BROKER_STORAGE_PREFIX,
+		});
+		await vi.waitFor(
+			async () => assert.equal(await knownSessions.owners?.ownerOf(id), undefined, `${id} is still owned`),
+			WAIT,
+		);
 
 		const back = await harness.connect("b", original.name, {
 			returnAddress: original.returnAddress,
