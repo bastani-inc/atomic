@@ -31,7 +31,7 @@ function useClock(): void {
 }
 
 /** A main session with a UI that stays busy until a test says otherwise, recording each batch it is sent. */
-async function busyMainSession() {
+async function busyMainSession(options: { readonly batchSend?: boolean } = {}) {
 	let idle = false;
 	const handlers = new Map<string, Array<(event: object, ctx: ExtensionContext) => void | Promise<void>>>();
 	let inbound!: Parameters<NonNullable<IntercomExtensionTestOverrides["captureInboundHandler"]>>[0];
@@ -51,7 +51,7 @@ async function busyMainSession() {
 		getSessionName: () => undefined,
 		sendMessage: (message: { details?: { message?: { id?: string } } }, options?: SendMessagesOptions) =>
 			record([message], options),
-		sendMessages: record,
+		...(options.batchSend === false ? {} : { sendMessages: record }),
 		events: createEventBus(),
 	};
 	intercomHeavy(pi as never, {
@@ -189,6 +189,32 @@ test("a sender's waiting messages reach a busy main session in the order they ar
 			!shown.includes("later") || shown.indexOf("earlier") < shown.indexOf("later"),
 			"never the later one first",
 		);
+	} finally {
+		await session.close();
+	}
+});
+
+test("without a batch send, a busy main session still gets each held message at its next step, in order (D3)", async () => {
+	useClock();
+	const session = await busyMainSession({ batchSend: false });
+	try {
+		const start = Date.now();
+		session.receive(subagent(1), update("a1", start));
+		session.receive(subagent(2), update("b1", start));
+		session.receive(subagent(1), update("a2", start));
+		await vi.advanceTimersByTimeAsync(BUSY_SESSION_WAIT_BOUND_MS + 2_000);
+
+		assert.deepEqual(
+			session.batches.map(({ ids }) => ids),
+			[["a1"], ["b1"], ["a2"]],
+			"each held message once, in the order it arrived",
+		);
+		for (const batch of session.batches) {
+			// A follow-up is read only once the session would stop, which a session that keeps taking steering never does.
+			assert.equal(batch.options?.deliverAs, undefined, "read at the session's next step");
+			assert.equal(batch.options?.persistWhenStreaming, true, "saved as a card while the session works");
+			assert.notEqual(batch.options?.triggerTurn, true, "it starts no turn of its own");
+		}
 	} finally {
 		await session.close();
 	}

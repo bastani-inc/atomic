@@ -795,7 +795,11 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     await retryStableDelivery({
       deliver: () => typeof atomic.sendMessages === "function"
         ? Promise.resolve(atomic.sendMessages(messages, options))
-        : Promise.all(entries.map((entry) => sendIncomingMessage(entry, "prelude", generation, false))).then(() => {}),
+        // Without a batch send, each one goes the same way, in arrival order; a "prelude" never starts a turn itself.
+        : entries.reduce<Promise<void>>(
+            (sent, entry) => sent.then(() => sendIncomingMessage(entry, "prelude", generation, false)),
+            Promise.resolve(),
+          ),
       isCurrent: () => Boolean(getLiveContext(ctx, generation)),
     }).catch(() => {});
   }
