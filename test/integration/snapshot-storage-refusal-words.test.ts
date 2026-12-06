@@ -185,6 +185,34 @@ describe("a list the service answers as not found, without saying the bucket is 
 });
 
 describe("requests the service keeps rate-limiting", () => {
+	test("S3 says it throttled the read, naming the object and the code it answered, or its HTTP status without one", async () => {
+		const slowDown = await s3(
+			await serverAnswering((_req, res) => {
+				res.writeHead(503, { "content-type": "application/xml" });
+				res.end("<Error><Code>SlowDown</Code><Message>unused</Message></Error>");
+			}),
+		);
+		const coded = await storeErrorOf(() => slowDown.get("manifests/a.json"));
+		assert.equal(coded.code, "throttled");
+		assert.equal(
+			coded.summary,
+			'S3 throttled requests while reading "manifests/a.json" under s3://worded-bucket/prefix (SlowDown)',
+		);
+
+		const bare = await s3(
+			await serverAnswering((_req, res) => {
+				res.writeHead(429);
+				res.end();
+			}),
+		);
+		const uncoded = await storeErrorOf(() => bare.get("manifests/a.json"));
+		assert.equal(uncoded.code, "throttled");
+		assert.equal(
+			uncoded.summary,
+			'S3 throttled requests while reading "manifests/a.json" under s3://worded-bucket/prefix (429)',
+		);
+	});
+
 	test("Google Cloud Storage says it throttled the read, naming the object and the HTTP status", async () => {
 		const store = await gcs(
 			await serverAnswering((_req, res) => {
