@@ -21,6 +21,9 @@ async function sqliteStore() {
 	const dir = await mkdtemp(join(tmpdir(), "fork-records-"));
 	dirs.push(dir);
 	const database = await openNodeSqliteDatabase(join(dir, "sessions.db"));
+	// These tests check what a fork copies, not what survives a crash: commits don't wait for the disk, which on a
+	// busy Windows machine made the eight-parent test take most of its 30 s.
+	await database.exec("PRAGMA synchronous=OFF");
 	const store = await SqlSessionStore.open(database);
 	// Windows can't remove a database file that is still open.
 	const close = async () => {
