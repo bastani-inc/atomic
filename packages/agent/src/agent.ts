@@ -1,5 +1,5 @@
-import {
 import { appendFileSync } from "node:fs";
+import {
 	type AssistantMessage,
 	type ClientIdentity,
 	createInitialSystemMessage,

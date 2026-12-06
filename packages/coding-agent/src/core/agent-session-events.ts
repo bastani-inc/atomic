@@ -1,5 +1,5 @@
-import type { AgentEvent, AgentMessage } from "@bastani/atomic-agent-core";
 import { d3Probe } from "./d3-probe.ts";
+import type { AgentEvent, AgentMessage } from "@bastani/atomic-agent-core";
 import type { AssistantMessage, Message, TextContent, ToolResultMessage } from "@bastani/atomic-ai/compat";
 import { cleanupSessionResources } from "@bastani/atomic-ai/compat";
 import { isPostToolPreflightFailure } from "./agent-session-auto-compaction.ts";
