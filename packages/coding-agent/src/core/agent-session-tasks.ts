@@ -11,7 +11,8 @@ import type { DeliveryReportItem } from "./agent-session-types.js";
 import { getExtensionRuntimeEventBus } from "./extensions/loader-core.js";
 import { MessageAdmissionBoundary } from "./message-admission.js";
 import { sessionGenerationClosing } from "./session-lifecycle-work.ts";
-import { AgentTaskHost } from "./tasks/agent-adapter.js";
+import { sessionOpenProcessMarker, sessionProcessRuns } from "./session-open-markers.js";
+import { AgentTaskHost, type CommandInBackground } from "./tasks/agent-adapter.js";
 import {
 	type ChildTaskCompletionRoute,
 	childHeartbeatTarget,
@@ -33,6 +34,7 @@ import {
 	COMMAND_OUTPUT_UNAVAILABLE,
 	type CommandOutputExcerpt,
 	commandOutputExcerpt,
+	interruptedCommandOutput,
 	taskCompletionMessage,
 } from "./tasks/completion-message.js";
 import type { TaskCompletionSource } from "./tasks/completion-ordering.js";
@@ -133,6 +135,8 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 		if (kept !== undefined && kept.output.text !== COMMAND_OUTPUT_UNAVAILABLE) output = kept.output;
 		else if (task?.kind === "command" && lease?.ok && host)
 			output = await commandOutputExcerpt(host, lease.value, task);
+		// A command a restart interrupted has no record: what it wrote before is in the file its process left (#7111).
+		else if (task === undefined && envelope.interruptedByRestart) output = await interruptedCommandOutput(envelope);
 		else if (kept !== undefined) output = kept.output;
 		const completionSource = source?.ok ? source.value.session.completionSource : undefined;
 		return {
@@ -265,6 +269,13 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 			},
 			recovered: (envelope, waitedMs) =>
 				this._emit({ type: "delivery_recovered", ...overdueNotice(envelope), waitedMs }),
+			// A background command's notice is saved while it runs, for this process to end first; it is delivered
+			// once the process it names no longer runs (#7111).
+			launcher: sessionOpenProcessMarker(),
+			launcherRuns: (launcher) =>
+				sessionProcessRuns(launcher, this.sessionManager.getSessionId(), {
+					store: this.sessionManager.getSessionStore(),
+				}),
 		},
 	);
 	this._taskCompletionOutbox = outbox;
@@ -296,6 +307,8 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 				throw new Error("Task owner is closed");
 			if (isSubagentChildSession(this)) throw new Error("Subagent delegation is not available inside a subagent");
 		},
+		onCommandBackground: (ref: C.NativeTaskRef, command: CommandInBackground) =>
+			outbox.saveInterruptedFallback(ref.ownerId, ref.taskId, command),
 		onTaskFinishing: (
 			...[ref, receipt, until]: Parameters<
 				NonNullable<import("./tasks/supervisor.js").TrustedTaskHost["onTaskFinishing"]>

@@ -342,6 +342,7 @@ export function createChildCommandTaskOwner(
 					routes.launchedByChild(taskId, childId) ||
 					host.taskRecords(new Set([taskId]))[0]?.launchedBy === childId,
 				onCommandStarted: (taskId) => routes.recordLaunch(taskId, childId),
+				onCommandBackground: (taskId) => host.noteCommandInBackground(taskId),
 				launchOrigin: "subagent-child",
 				// The child's session, not the owner's, takes their notices and lists them.
 				launchedBy: childId,

@@ -1,0 +1,338 @@
+/** A background command whose process ends before it settles gets one notice: interrupted by a restart (#7111). */
+import assert from "node:assert/strict";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, test, vi } from "vitest";
+import { createAgentSession } from "../src/core/sdk.js";
+import { SessionManager } from "../src/core/session-manager.js";
+import { SettingsManager } from "../src/core/settings-manager.js";
+import { MemorySessionStore } from "../src/core/storage/session/memory-session-store.js";
+import type { SessionOpenMarker } from "../src/core/storage/session/types.js";
+import {
+	pendingTaskCompletionIntents,
+	type TaskCompletionEnvelope,
+	TaskCompletionOutbox,
+} from "../src/core/tasks/completion.js";
+import { interruptedCommandOutput } from "../src/core/tasks/completion-message.js";
+import type { Generation, OwnerId, Sequence, SettlementReceipt, TaskId } from "../src/core/tasks/contracts.js";
+import { createTestResourceLoader } from "./utilities.js";
+
+const FIXTURE = fileURLToPath(new URL("./fixtures/interrupted-command-host.ts", import.meta.url));
+const REPOSITORY = fileURLToPath(new URL("../../../", import.meta.url));
+// Atomic's sources import `.js` specifiers that name `.ts` files; this hook resolves them directly under Node.
+const RESOLVE_TS_SOURCES = `import { registerHooks } from "node:module";
+registerHooks({ resolve(specifier, context, nextResolve) {
+	try { return nextResolve(specifier, context); }
+	catch (error) { if (/^\\.\\.?\\//.test(specifier) && specifier.endsWith(".js")) return nextResolve(specifier.slice(0, -3) + ".ts", context); throw error; }
+} });`;
+const RESOLVE_TS_SOURCES_URL = `data:text/javascript,${encodeURIComponent(RESOLVE_TS_SOURCES)}`;
+/** Loading an agent session in a new Node process. */
+const HOST_TIMEOUT_MS = 120_000;
+
+const spawnedChildren: ChildProcess[] = [];
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+	for (const child of spawnedChildren.splice(0))
+		if (child.exitCode === null && child.signalCode === null) {
+			const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+			child.kill("SIGKILL");
+			await exited;
+		}
+	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+const OWNER = "owner-1-0" as OwnerId;
+const TASK = "task-1-0-3" as TaskId;
+const earlier: SessionOpenMarker = { token: "101-aaaaaaaaaaaaaaaa", pid: 101, host: "this-host" };
+const later: SessionOpenMarker = { token: "202-bbbbbbbbbbbbbbbb", pid: 202, host: "this-host" };
+
+function settled(taskId: TaskId, completionId: string): SettlementReceipt {
+	return {
+		taskId,
+		cursor: { generation: "1" as Generation, sequence: "9" as Sequence },
+		result: { kind: "completed", exitCode: 0 },
+		completionId,
+	};
+}
+
+/** The outbox of one process on `manager`: what it admits, and whether the earlier process still runs. */
+function processOutbox(manager: SessionManager, launcher: SessionOpenMarker, earlierRuns = false) {
+	const admitted: TaskCompletionEnvelope[] = [];
+	const outbox = new TaskCompletionOutbox(
+		manager,
+		() => true,
+		async (envelope) => {
+			admitted.push(envelope);
+			return undefined;
+		},
+		() => {},
+		() => true,
+		() => {},
+		{ launcher, launcherRuns: async (marker) => earlierRuns && marker.token === earlier.token },
+	);
+	return { outbox, admitted };
+}
+
+async function session(): Promise<SessionManager> {
+	return SessionManager.create(new MemorySessionStore(), process.cwd());
+}
+
+describe("a background command whose process ends before it settles (#7111)", () => {
+	test("gets one notice in the next process, interrupted by a restart, and none after that", async () => {
+		const manager = await session();
+		const first = processOutbox(manager, earlier);
+		await first.outbox.saveInterruptedFallback(OWNER, TASK, { title: "npm run dev", launchedBy: "subagent-1" });
+		// The process ends here, the command with it.
+
+		const next = processOutbox(manager, later);
+		await next.outbox.flushRestored();
+		assert.equal(next.admitted.length, 1);
+		const [notice] = next.admitted;
+		assert.equal(notice!.interruptedByRestart, true);
+		assert.equal(notice!.title, "npm run dev");
+		assert.equal(notice!.launchedBy, "subagent-1", "it goes to the subagent that launched the command");
+		assert.deepEqual(pendingTaskCompletionIntents(manager), []);
+
+		const third = processOutbox(manager, { ...later, token: "303-cccccccccccccccc", pid: 303 });
+		await third.outbox.flushRestored();
+		assert.deepEqual(third.admitted, []);
+	});
+
+	test("gets no restart notice while the process that runs it still runs", async () => {
+		const manager = await session();
+		await processOutbox(manager, earlier).outbox.saveInterruptedFallback(OWNER, TASK, { title: "sleep 600" });
+
+		const other = processOutbox(manager, later, true);
+		await other.outbox.flushRestored();
+		assert.deepEqual(other.admitted, []);
+		assert.equal(pendingTaskCompletionIntents(manager).length, 1, "it is kept for when that process ends");
+	});
+
+	test("that settles gets only its own notice, whatever order the two are saved in", async () => {
+		// Saved while it runs, then replaced by its own intent when it settles.
+		const replaced = await session();
+		const first = processOutbox(replaced, earlier);
+		await first.outbox.saveInterruptedFallback(OWNER, TASK, { title: "make" });
+		first.outbox.record(OWNER, settled(TASK, "completion-task-1-0-3-a"), "command");
+		await first.outbox.flush();
+		assert.deepEqual(
+			first.admitted.map(({ completionId }) => completionId),
+			["completion-task-1-0-3-a"],
+		);
+		assert.deepEqual(pendingTaskCompletionIntents(replaced), []);
+
+		// It settled and its own intent was saved before the restart notice was: the next process only acknowledges it.
+		const late = await session();
+		const racing = processOutbox(late, earlier);
+		racing.outbox.record(OWNER, settled(TASK, "completion-task-1-0-3-b"), "command");
+		await racing.outbox.flush();
+		await racing.outbox.saveInterruptedFallback(OWNER, TASK, { title: "make" });
+		const next = processOutbox(late, later);
+		await next.outbox.flushRestored();
+		assert.deepEqual(next.admitted, []);
+		assert.deepEqual(pendingTaskCompletionIntents(late), []);
+	});
+
+	test("saves no restart notice once its own intent is saved", async () => {
+		const manager = await session();
+		const first = processOutbox(manager, earlier);
+		first.outbox.record(OWNER, settled(TASK, "completion-task-1-0-3-c"), "command");
+		await first.outbox.flush();
+		await first.outbox.saveInterruptedFallback(OWNER, TASK, { settledCompletionId: "completion-task-1-0-3-c" });
+		assert.equal(
+			manager
+				.getEntries()
+				.filter((entry) => entry.type === "custom" && entry.customType === "task-completion-intent").length,
+			1,
+		);
+	});
+});
+
+/** The notices of commands a restart interrupted that `manager` holds. */
+function interruptedNotices(manager: SessionManager): string[] {
+	return manager
+		.getEntries()
+		.flatMap((entry) =>
+			entry.type === "custom_message" &&
+			entry.customType === "task-completion" &&
+			String((entry.details as { completionId?: unknown } | undefined)?.completionId).startsWith(
+				"restart-interrupted:",
+			)
+				? [typeof entry.content === "string" ? entry.content : JSON.stringify(entry.content)]
+				: [],
+		);
+}
+
+/** Reopens the session saved in `file`, as Atomic does after it restarted, and runs its recovery. */
+async function reopen(root: string, sessionDir: string, file: string): Promise<SessionManager> {
+	const manager = await SessionManager.open(file, sessionDir, root);
+	const { session } = await createAgentSession({
+		cwd: root,
+		agentDir: root,
+		sessionManager: manager,
+		settingsManager: SettingsManager.inMemory(),
+		resourceLoader: createTestResourceLoader(),
+		tools: ["bash", "powershell"],
+	});
+	cleanups.push(async () => {
+		await session.closeSessionTasks();
+		session.dispose();
+	});
+	await session.startPendingRecovery("resume");
+	return manager;
+}
+
+test(
+	"a background command running when Atomic is killed gets one notice with its output when the session reopens (#7111)",
+	async () => {
+		const root = mkdtempSync(join(tmpdir(), "interrupted-command-"));
+		cleanups.push(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+		const sessionDir = join(root, "sessions");
+		const child = spawn(process.execPath, ["--import", RESOLVE_TS_SOURCES_URL, FIXTURE, root, sessionDir], {
+			cwd: REPOSITORY,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		spawnedChildren.push(child);
+		const ended = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+		let errors = "";
+		child.stderr.on("data", (chunk: Buffer) => {
+			errors += chunk.toString();
+		});
+		const ready = await new Promise<{ file: string; taskId: string }>((resolve, reject) => {
+			let output = "";
+			child.stdout.on("data", (chunk: Buffer) => {
+				output += chunk.toString();
+				const line = output
+					.split("\n")
+					.find((candidate, index, lines) => index < lines.length - 1 && candidate.startsWith("{"));
+				if (line !== undefined) resolve(JSON.parse(line) as { file: string; taskId: string });
+			});
+			child.once("exit", (code, signal) =>
+				reject(new Error(`the host ended before it was ready (code=${code}, signal=${signal}): ${errors}`)),
+			);
+		});
+		child.kill("SIGKILL");
+		await ended;
+
+		const reopened = await reopen(root, sessionDir, ready.file);
+		await vi.waitFor(() => assert.equal(interruptedNotices(reopened).length, 1), { timeout: 10_000 });
+		const [notice] = interruptedNotices(reopened);
+		assert.match(notice!, /interrupted by a restart/);
+		// Where file owners cannot be read, as on Windows, the output file is not trusted and no output is shown.
+		// The notice's first line names the command, whose text holds "second line" too: the output is what follows
+		// the excerpt heading.
+		if (process.platform === "win32") assert.doesNotMatch(notice!, /Result excerpt/);
+		else
+			assert.match(
+				notice!,
+				/Result excerpt[\s\S]*second line/,
+				"it shows what the command wrote before the restart",
+			);
+		assert.deepEqual(pendingTaskCompletionIntents(reopened), []);
+
+		const again = await reopen(root, sessionDir, ready.file);
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		assert.equal(interruptedNotices(again).length, 1, "a later reopen shows it no second time");
+	},
+	HOST_TIMEOUT_MS,
+);
+
+test("a background command whose restart notice cannot be saved still returns its task id, then gets its one notice (#7111)", async () => {
+	const root = mkdtempSync(join(tmpdir(), "interrupted-command-refused-"));
+	cleanups.push(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+	const manager = SessionManager.inMemory(root);
+	const { session } = await createAgentSession({
+		cwd: root,
+		agentDir: root,
+		sessionManager: manager,
+		settingsManager: SettingsManager.inMemory(),
+		resourceLoader: createTestResourceLoader(),
+		tools: ["bash", "powershell"],
+	});
+	cleanups.push(async () => {
+		await session.closeSessionTasks();
+		session.dispose();
+	});
+	const appendCustomEntries = manager.appendCustomEntries.bind(manager);
+	let refused = false;
+	manager.appendCustomEntries = async (entries) => {
+		if (!refused && entries.some(({ data }) => (data as { interruptedByRestart?: unknown })?.interruptedByRestart)) {
+			refused = true;
+			throw new Error("the store refused the write");
+		}
+		return appendCustomEntries(entries);
+	};
+	const shell = process.platform === "win32" ? "powershell" : "bash";
+	const command = shell === "powershell" ? "Start-Sleep -Seconds 1; Write-Output 'done'" : "sleep 1; printf done";
+	const tool = session.agent.state.tools.find((item) => item.name === shell)!;
+	const result = await tool.execute("launch", { command, wait: { kind: "background" } });
+	const taskId = (result.details as { observation?: { taskId?: string } }).observation?.taskId;
+	assert.ok(taskId, "the model gets the task id");
+	assert.equal(refused, true);
+
+	const notices = () =>
+		manager
+			.getEntries()
+			.filter(
+				(entry) =>
+					entry.type === "custom_message" &&
+					entry.customType === "task-completion" &&
+					(entry.details as { taskId?: string }).taskId === taskId,
+			);
+	await vi.waitFor(() => assert.equal(notices().length, 1), { timeout: 20_000, interval: 50 });
+	await new Promise((resolve) => setTimeout(resolve, 200));
+	assert.equal(notices().length, 1);
+	assert.doesNotMatch(
+		String((notices()[0]!.details as { completionId?: string }).completionId),
+		/^restart-interrupted:/,
+		"its own notice, not a restart one",
+	);
+});
+
+describe("the output shown with a command a restart interrupted (#7111)", () => {
+	/** An interrupted command's envelope, as a process with `pid` on this host saved it. */
+	function interrupted(pid: number, taskId: string): TaskCompletionEnvelope {
+		return {
+			completionId: `restart-interrupted:${pid}:${OWNER}:${taskId}`,
+			ownerId: OWNER,
+			taskId: taskId as TaskId,
+			terminalSequence: "0" as Sequence,
+			result: { kind: "cancelled", cause: "shutdown" },
+			display: false,
+			taskKind: "command",
+			interruptedByRestart: true,
+			launcher: { token: `${pid}-dddddddddddddddd`, pid, host: hostname() },
+		};
+	}
+
+	/** A file named like the output file of `taskId` of a process with `pid`, made by `make`, removed afterwards. */
+	function outputFile(pid: number, taskId: string, make: (path: string) => void): void {
+		const path = join(tmpdir(), `atomic-command-${pid}-${taskId}.1765000000000-${"0".repeat(32)}`);
+		make(path);
+		cleanups.push(() => rmSync(path, { force: true }));
+	}
+
+	test.skipIf(process.platform === "win32")("is the end of the file the command's process wrote", async () => {
+		const pid = 2_000_000_000 + Math.floor(Math.random() * 100_000_000);
+		outputFile(pid, "task-1-0-7", (path) => writeFileSync(path, "building\nalmost done\n"));
+		const output = await interruptedCommandOutput(interrupted(pid, "task-1-0-7"));
+		assert.equal(output?.text, "building\nalmost done\n");
+	});
+
+	test("is not read through a link or from a pipe put in the file's place", async () => {
+		const secret = join(mkdtempSync(join(tmpdir(), "interrupted-secret-")), "secret.txt");
+		writeFileSync(secret, "not the command's output\n");
+		cleanups.push(() => rmSync(join(secret, ".."), { recursive: true, force: true }));
+		const linked = 2_000_000_000 + Math.floor(Math.random() * 100_000_000);
+		outputFile(linked, "task-1-0-8", (path) => symlinkSync(secret, path));
+		assert.equal(await interruptedCommandOutput(interrupted(linked, "task-1-0-8")), undefined);
+
+		if (process.platform === "win32") return;
+		const piped = linked + 1;
+		outputFile(piped, "task-1-0-9", (path) => execFileSync("mkfifo", [path]));
+		assert.equal(await interruptedCommandOutput(interrupted(piped, "task-1-0-9")), undefined);
+	});
+});

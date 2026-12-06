@@ -3,6 +3,7 @@ import { graphemeAt } from "../../utils/terminal-text.ts";
 import { splitFallbackModel } from "../fallback-models.ts";
 import { formatModelLabel, formatModelReferenceLabel } from "../model-label.ts";
 import type { SessionManager } from "../session-manager.ts";
+import type { SessionOpenMarker } from "../storage/session/types.js";
 import { cancelReasonText, formatTimeoutSeconds } from "./cancel-reason.js";
 import { type OmissionSpan, taskOutcomeStatus } from "./command-output.js";
 import type { OwnerId, Sequence, SettlementReceipt, TaskId, TaskRecord, TaskResult } from "./contracts.js";
@@ -32,7 +33,24 @@ export type TaskCompletionEnvelope = {
 	launchedBy?: string;
 	/** How long a command ran, from its launch to its settlement; its notice line shows it. */
 	elapsedMs?: number;
+	/** The command's title, saved where no task record can give it: with the notice of a command a restart interrupted. */
+	title?: string;
+	/**
+	 * Saved while a background command runs: the process that runs it. This intent is then its notice should that
+	 * process end before the command settles; the command's own intent names it in `fallbackId` and replaces it.
+	 */
+	launcher?: SessionOpenMarker;
+	/** The interrupted-by-a-restart intent this command's own intent replaces, saved or not. */
+	fallbackId?: string;
 };
+
+/**
+ * The completion id of the notice a background command gets when the process that runs it, named by its session marker
+ * token, ends before the command settles. Task ids restart with each process; the token tells the processes apart.
+ */
+export function interruptedCommandCompletionId(processToken: string, ownerId: OwnerId, taskId: TaskId): string {
+	return `restart-interrupted:${processToken}:${ownerId}:${taskId}`;
+}
 
 /** The structured delivery identity of a settled task's completion notice. */
 export function taskCompletionEnvelope(
@@ -105,12 +123,13 @@ function savedSubject(title: string): string {
 
 /** The line of a finished task's notice: what it is, its name, how it ended, and how long it ran. */
 export function taskNoticeLine(
-	envelope: Pick<TaskCompletionEnvelope, "result" | "taskKind" | "elapsedMs" | "interruptedByRestart">,
+	envelope: Pick<TaskCompletionEnvelope, "result" | "taskKind" | "elapsedMs" | "interruptedByRestart" | "title">,
 	task?: Partial<Pick<TaskRecord, "kind" | "title" | "metrics">>,
 ): TaskNoticeLine {
 	const kind = task?.kind ?? envelope.taskKind;
 	const result = envelope.result;
-	const subject = task?.title ? savedSubject(task.title) : undefined;
+	const title = task?.title ?? envelope.title;
+	const subject = title ? savedSubject(title) : undefined;
 	const facts = {
 		...(subject ? { subject } : {}),
 		...((task?.metrics?.elapsedMs ?? envelope.elapsedMs) === undefined
@@ -536,8 +555,9 @@ export function formatTaskCompletion(
 										? "stopped"
 										: `stopped (${stopReason})`
 									: outcome;
+	const title = task?.title ?? envelope.title;
 	const lines = [
-		`${label} ${status}${task?.title ? `: ${savedSubject(task.title)}` : "."}`,
+		`${label} ${status}${title ? `: ${savedSubject(title)}` : "."}`,
 		`Task: ${envelope.taskId} · Owner: ${envelope.ownerId}`,
 	];
 	const ranOn = ranOnModelLine(task);
@@ -560,7 +580,9 @@ export function formatTaskCompletion(
 		waitingOn
 			? `Nothing stopped it: it was released while waiting on ${waitingOn}, and it wakes by itself when that finishes and goes on with its task. Nothing needs to be done meanwhile; its next notice reports what it did.`
 			: interruptedByRestart
-				? "Atomic restarted, so this command no longer runs and its result and output were not kept. If its result is still needed, run the command again."
+				? output?.trim()
+					? "Atomic restarted, so this command no longer runs and its result was not kept; the excerpt above is the end of its output before the restart. If its result is still needed, run the command again."
+					: "Atomic restarted, so this command no longer runs and its result and output were not kept. If its result is still needed, run the command again."
 				: interruptedByPause
 					? "A pause interrupted this command before it finished; the user did not stop it for good. When work resumes, redo or continue the interrupted step as needed, re-running the command if its result is still needed."
 					: pausedUnknownKind
@@ -616,6 +638,15 @@ export interface TaskCompletionOutboxOptions {
 	readonly overdue?: (envelope: TaskCompletionEnvelope, waitedMs: number) => boolean | undefined;
 	/** Told once a notice reported to `overdue` is delivered, with how long it waited in all. */
 	readonly recovered?: (envelope: TaskCompletionEnvelope, waitedMs: number) => void;
+	/** This process, as background commands' saved notices name the process that runs them. */
+	readonly launcher?: SessionOpenMarker;
+	/** Whether the process a saved background command names still runs, and so still runs the command. */
+	readonly launcherRuns?: (launcher: SessionOpenMarker) => Promise<boolean>;
+}
+
+/** A background command, by its owner and task, as this process names it. */
+function commandKey(ownerId: OwnerId, taskId: TaskId): string {
+	return `${ownerId}\0${taskId}`;
 }
 
 /**
@@ -694,6 +725,14 @@ export class TaskCompletionOutbox {
 	/** The pending notices reported overdue. */
 	private readonly reportedOverdue = new Set<string>();
 	private overdueCheck: LongTimeout | undefined;
+	private readonly launcher: SessionOpenMarker | undefined;
+	private readonly launcherRuns: (launcher: SessionOpenMarker) => Promise<boolean>;
+	/** The interrupted-by-a-restart intents this process saved for its background commands still running, by command. */
+	private readonly fallbacks = new Map<string, string>();
+	/** Saved interrupted-by-a-restart intents of other processes, kept until their process is known to have ended. */
+	private readonly unconfirmed = new Map<string, TaskCompletionEnvelope>();
+	/** Saved interrupted-by-a-restart intents whose command's own intent was saved too: they only need acknowledging. */
+	private readonly replaced = new Map<string, TaskCompletionEnvelope>();
 
 	constructor(
 		session: SessionManager,
@@ -713,12 +752,25 @@ export class TaskCompletionOutbox {
 		this.admitBatch = options.admitBatch;
 		this.overdue = options.overdue;
 		this.recovered = options.recovered;
+		this.launcher = options.launcher;
+		this.launcherRuns = options.launcherRuns ?? (async () => false);
 		this.adoptSavedIntents();
 	}
-	/** Take in, as restored, the intents saved in the session since this outbox opened it (#5079). */
+	/**
+	 * Take in, as restored, the intents saved in the session since this outbox opened it (#5079). The interrupted-by-a-
+	 * restart intent of a background command waits for {@link flushRestored} to learn that its process ended; one whose
+	 * command's own intent was saved is only acknowledged, and this process's own are its commands still running.
+	 */
 	adoptSavedIntents(): void {
-		for (const envelope of pendingTaskCompletionIntents(this.session)) {
+		const { pending, replaced } = pendingTaskCompletions(this.session);
+		for (const envelope of pending) {
 			if (this.entries.has(envelope.completionId)) continue;
+			if (envelope.launcher !== undefined) {
+				if (replaced.has(envelope.completionId)) this.replaced.set(envelope.completionId, envelope);
+				else if (envelope.launcher.token !== this.launcher?.token)
+					this.unconfirmed.set(envelope.completionId, envelope);
+				continue;
+			}
 			const handoff = TaskCompletionOutbox.finishing.get(envelope.completionId);
 			if (handoff) {
 				handoff.reopen = new WeakRef(this);
@@ -742,6 +794,10 @@ export class TaskCompletionOutbox {
 	record(ownerId: OwnerId, receipt: SettlementReceipt, taskKind?: TaskRecord["kind"], restored = false): void {
 		if (this.entries.has(receipt.completionId)) return;
 		const envelope = taskCompletionEnvelope(ownerId, receipt, taskKind);
+		// A command's own intent names the interrupted-by-a-restart one it replaces, whether or not that one was saved:
+		// the two can be saved in either order.
+		if (taskKind === "command" && this.launcher !== undefined)
+			envelope.fallbackId = interruptedCommandCompletionId(this.launcher.token, ownerId, receipt.taskId);
 		this.entries.set(envelope.completionId, envelope);
 		this.recorded.set(envelope.completionId, this.nextRecordOrder++);
 		this.noteWaiting(envelope.completionId);
@@ -764,8 +820,53 @@ export class TaskCompletionOutbox {
 		return this.delivery;
 	}
 
+	/**
+	 * Saves, while the background command `taskId` of `ownerId` runs, the notice it gets should this process end first:
+	 * interrupted by a restart. Its own intent, once it settles, names it and so replaces it; the acknowledgement of its
+	 * own notice acknowledges this one too. Nothing is saved for a command whose own intent `settledCompletionId` was
+	 * saved already. A write that fails is not retried and never fails the caller: the command still goes on.
+	 */
+	async saveInterruptedFallback(
+		ownerId: OwnerId,
+		taskId: TaskId,
+		command: { readonly title?: string; readonly launchedBy?: string; readonly settledCompletionId?: string },
+	): Promise<void> {
+		const launcher = this.launcher;
+		if (launcher === undefined) return;
+		if (
+			command.settledCompletionId !== undefined &&
+			this.session.hasTaskCompletionIntent(command.settledCompletionId)
+		)
+			return;
+		const completionId = interruptedCommandCompletionId(launcher.token, ownerId, taskId);
+		// Known before it is written: the command's own notice, acknowledged from now on, acknowledges it too.
+		this.fallbacks.set(commandKey(ownerId, taskId), completionId);
+		const envelope: TaskCompletionEnvelope = {
+			completionId,
+			ownerId,
+			taskId,
+			terminalSequence: "0" as Sequence,
+			result: { kind: "cancelled", cause: "shutdown" },
+			display: false,
+			taskKind: "command",
+			interruptedByRestart: true,
+			launcher,
+			...(command.title === undefined ? {} : { title: command.title.slice(0, 240) }),
+			...(command.launchedBy === undefined ? {} : { launchedBy: command.launchedBy }),
+		};
+		try {
+			await this.session.appendCustomEntries([{ customType: "task-completion-intent", data: envelope }]);
+		} catch {
+			// The command goes on, and its own notice comes when it settles; only a restart before then leaves it
+			// without one, as before.
+			const key = commandKey(ownerId, taskId);
+			if (this.fallbacks.get(key) === completionId) this.fallbacks.delete(key);
+		}
+	}
+
 	/** Deliver intents an earlier process left unacknowledged; returns how many were delivered. */
 	async flushRestored(): Promise<number> {
+		await this.settleInterruptedFallbacks();
 		const own = [...this.restored].filter((id) => this.entries.get(id)?.launchedBy === undefined);
 		if (this.restoredDelivery !== undefined) this.flushAgain.add(true);
 		else
@@ -816,6 +917,37 @@ export class TaskCompletionOutbox {
 			wait,
 			{ ref: false },
 		);
+	}
+
+	/**
+	 * The interrupted-by-a-restart intents saved by other processes: acknowledged when their command's own intent was
+	 * saved too, delivered when their process no longer runs, and kept for a later flush while it does.
+	 */
+	private async settleInterruptedFallbacks(): Promise<void> {
+		if (this.replaced.size > 0) {
+			const replaced = [...this.replaced.values()];
+			try {
+				await this.session.appendCustomEntries(
+					replaced.map(({ completionId }) => ({ customType: "task-completion-ack", data: { completionId } })),
+				);
+				for (const { completionId } of replaced) this.replaced.delete(completionId);
+			} catch {
+				// They stay for a later flush; none of them is delivered meanwhile.
+			}
+		}
+		for (const envelope of [...this.unconfirmed.values()]) {
+			let runs: boolean;
+			try {
+				runs = await this.launcherRuns(envelope.launcher!);
+			} catch {
+				continue;
+			}
+			if (runs || this.unconfirmed.get(envelope.completionId) !== envelope) continue;
+			this.unconfirmed.delete(envelope.completionId);
+			if (this.entries.has(envelope.completionId)) continue;
+			this.entries.set(envelope.completionId, envelope);
+			this.restored.add(envelope.completionId);
+		}
 	}
 
 	/**
@@ -1084,13 +1216,26 @@ export class TaskCompletionOutbox {
 		try {
 			while (this.acknowledging.length > 0) {
 				const batch = this.acknowledging.splice(0);
+				// A command's notice acknowledges, in the same write, the interrupted-by-a-restart one saved for it. Until
+				// then its own intent names that one, which a later open acknowledges instead of delivering it.
+				const replacing = batch.flatMap(({ envelope }) => {
+					const key = commandKey(envelope.ownerId, envelope.taskId);
+					const fallbackId = this.fallbacks.get(key);
+					return fallbackId !== undefined && fallbackId === envelope.fallbackId ? [{ key, fallbackId }] : [];
+				});
 				try {
-					await this.session.appendCustomEntries(
-						batch.map(({ envelope }) => ({
+					await this.session.appendCustomEntries([
+						...batch.map(({ envelope }) => ({
 							customType: "task-completion-ack",
 							data: { completionId: envelope.completionId },
 						})),
-					);
+						...replacing.map(({ fallbackId }) => ({
+							customType: "task-completion-ack",
+							data: { completionId: fallbackId },
+						})),
+					]);
+					for (const { key, fallbackId } of replacing)
+						if (this.fallbacks.get(key) === fallbackId) this.fallbacks.delete(key);
 				} catch (error) {
 					for (const { restored, acknowledged } of batch) {
 						acknowledged.reject(error);
@@ -1126,18 +1271,30 @@ export class TaskCompletionOutbox {
 export function pendingTaskCompletionIntents(
 	session: Pick<SessionManager, "getEntries"> & Partial<Pick<SessionManager, "getSessionRecoveryState">>,
 ): TaskCompletionEnvelope[] {
+	return pendingTaskCompletions(session).pending;
+}
+
+/**
+ * {@link pendingTaskCompletionIntents}, and the interrupted-by-a-restart intents that a command's own saved intent
+ * replaces, pending or not.
+ */
+function pendingTaskCompletions(
+	session: Pick<SessionManager, "getEntries"> & Partial<Pick<SessionManager, "getSessionRecoveryState">>,
+): { readonly pending: TaskCompletionEnvelope[]; readonly replaced: ReadonlySet<string> } {
 	const acknowledged = session.getSessionRecoveryState?.().acknowledgedIntentIds;
 	const settled = acknowledged?.length ? new Set(acknowledged) : undefined;
 	const pending = new Map<string, TaskCompletionEnvelope>();
+	const replaced = new Set<string>();
 	for (const entry of session.getEntries()) {
 		if (entry.type !== "custom") continue;
 		if (entry.customType === "task-completion-intent") {
-			if (settled?.has(entry.id)) continue;
 			const envelope = entry.data as TaskCompletionEnvelope;
+			if (envelope.fallbackId !== undefined) replaced.add(envelope.fallbackId);
+			if (settled?.has(entry.id)) continue;
 			pending.set(envelope.completionId, envelope);
 		} else if (entry.customType === "task-completion-ack") {
 			pending.delete((entry.data as { completionId: string }).completionId);
 		}
 	}
-	return [...pending.values()];
+	return { pending: [...pending.values()], replaced };
 }

@@ -89,6 +89,11 @@ export interface SupervisedCommandOwner {
 	/** Narrow a shared owner to the tasks this binding launched. */
 	ownsTask?: (taskId: TaskId) => boolean;
 	onCommandStarted?: (taskId: TaskId) => void;
+	/**
+	 * The command goes on in the background, its task id about to reach the model: resolves once the owner saved the
+	 * notice it gets should Atomic end before it settles (#7111).
+	 */
+	onCommandBackground?: (taskId: TaskId) => Promise<void>;
 	/** The task that launches these commands in the owner: a subagent running shells in its parent's owner. */
 	parentTaskId?: TaskId;
 	/** Who launches through this binding; omitted, the owner's own session. */
@@ -325,6 +330,8 @@ export async function executeSupervisedCommand(
 		if (!result.ok) throw new Error(result.error.message);
 		if (result.value.kind === "yielded") {
 			await drain();
+			// A notice for a restart that could not be saved never keeps the task id from the model: the command goes on.
+			await context.onCommandBackground?.(context.supervisor.taskReference(task).taskId).catch(() => {});
 			return { exitCode: null, observation: result.value };
 		}
 		while (await drain()) {

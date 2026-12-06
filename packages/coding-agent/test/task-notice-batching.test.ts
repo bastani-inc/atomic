@@ -61,10 +61,16 @@ function noticeEntries(harness: Harness) {
 		.filter((entry) => entry.type === "custom_message" && entry.customType === TASK_COMPLETION_MESSAGE_TYPE);
 }
 
+/** How many notices were acknowledged, leaving out those saved in case Atomic stopped while a shell ran. */
 function acknowledged(harness: Harness): number {
 	return harness.sessionManager
 		.getEntries()
-		.filter((entry) => entry.type === "custom" && entry.customType === "task-completion-ack").length;
+		.filter(
+			(entry) =>
+				entry.type === "custom" &&
+				entry.customType === "task-completion-ack" &&
+				!String((entry.data as { completionId?: unknown }).completionId).startsWith("restart-interrupted:"),
+		).length;
 }
 
 /** The task ids a model request carried in its task notices. */

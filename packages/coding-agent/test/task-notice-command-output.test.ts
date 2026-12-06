@@ -5,7 +5,7 @@ import type { AgentSession } from "../src/core/agent-session.js";
 import type { AgentSessionInternalSurface } from "../src/core/agent-session-methods.js";
 import type { SessionManager } from "../src/core/session-manager.js";
 import type { AgentTaskHost } from "../src/core/tasks/agent-adapter.js";
-import { TASK_COMPLETION_MESSAGE_TYPE } from "../src/core/tasks/completion.js";
+import { pendingTaskCompletionIntents, TASK_COMPLETION_MESSAGE_TYPE } from "../src/core/tasks/completion.js";
 import type { OperationId, TaskId } from "../src/core/tasks/contracts.js";
 import { type SettledShell, SettledShells } from "../src/core/tasks/settled-shells.js";
 import type { BashToolDetails } from "../src/core/tools/bash.js";
@@ -168,14 +168,13 @@ test("once shell notices are delivered or skipped, nothing is kept for them", as
 		});
 	for (let index = 0; index < 2; index++) await finish(session, await startBackground(session));
 
+	// Every notice record is acknowledged, whether its notice was delivered or skipped. A background shell may also save
+	// a record for a restart to deliver, which its own notice acknowledges, so the acknowledgements are not counted.
 	await vi.waitFor(
-		() =>
-			assert.equal(
-				sessionManager
-					.getEntries()
-					.filter((entry) => entry.type === "custom" && entry.customType === "task-completion-ack").length,
-				4,
-			),
+		() => {
+			assert.equal(noticeTexts(sessionManager).length, 2);
+			assert.deepEqual(pendingTaskCompletionIntents(sessionManager), []);
+		},
 		{ timeout: 15_000 },
 	);
 	await session.agent.waitForIdle();

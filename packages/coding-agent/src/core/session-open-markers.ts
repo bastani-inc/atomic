@@ -302,6 +302,26 @@ setForkCopyRefusalNote((fields) => {
 	reportDebugAsync("storage", "fork-copy-refused", fields).catch(() => {});
 });
 
+/** This process as its session markers name it, for records that must later tell whether it still runs. */
+export function sessionOpenProcessMarker(): SessionOpenMarker {
+	return ownMarker();
+}
+
+/**
+ * Whether the process `marker` names still runs, judged as a holder of `sessionId` is judged: one of this host while a
+ * process with its pid and start runs, one of another host while a fresh marker of `sessionId` carries its token.
+ */
+export async function sessionProcessRuns(
+	marker: SessionOpenMarker,
+	sessionId: string,
+	options: { readonly store?: SessionStore; readonly agentDir?: string } = {},
+): Promise<boolean> {
+	if (marker.host === hostname()) return holderRuns({ ...marker, ageMs: 0 });
+	if (!VALID_SESSION_ID.test(sessionId)) return false;
+	const markers = markersFor(options.store, options.agentDir ?? getAgentDir());
+	return (await markers.list(sessionId)).some((listed) => listed.token === marker.token && listed.ageMs <= STALE_MS);
+}
+
 /**
  * A running session, in another process or in this one, that has `sessionId` of `store` open, or undefined when none
  * does. Stale markers are removed.
