@@ -4,7 +4,14 @@
 
 ### Added
 
+- `TaskSupervisor.watchOwnerTasks(owner, callback, cursor?, options?)` takes `{ readOnly: true }` for a watcher that a host drains only when it reads it, such as an index of an owner's records. Such a watcher never keeps finished tasks past the retention and never calls `callback`. Without options, a watcher works as before ([#7111](https://github.com/bastani-inc/atomic/issues/7111)).
 - Added async blockdiff bindings (`blockdiffProbe`, `blockdiffCreate`, `blockdiffApply`, `blockdiffView`, and `blockdiffBlockHashes`) backed by the vendored `crates/blockdiff` crate (derived from [CognitionAI/blockdiff](https://github.com/CognitionAI/blockdiff) at commit `8d10a60bfb31a9dd773843395e9ab3d7bb6dff9c`; see `NOTICE`). Supports probe-verified metadata-only CoW diffs on Linux XFS (`reflink=1`) and btrfs and portable 4 KiB content diffs on macOS, Windows, and other Linux filesystems using the same `BDIFFv1\0` format, with strict streaming header/range validation, base size and optional SHA-256 verification, `--verify` read-back hashing, `--no-base` compact interop, hole-aware sparse apply, typed `error.code` rejections, and crash-atomic temporary-file creation and rename.
+
+### Fixed
+
+- An owner ignores `retainTaskRecord()` holds once it has more than 1,024 finished tasks and evicts the oldest finished task even while held. Before, holds of completion notices that were never delivered kept every record and its command output file ([#7111](https://github.com/bastani-inc/atomic/issues/7111)).
+- Only the closed owner trimmed last with `trimClosedTaskOwner()` keeps its 256 newest finished tasks. Trimming another closed owner evicts the earlier one's finished tasks and deletes their command output files. Before, every closed owner kept them until the process exited ([#7111](https://github.com/bastani-inc/atomic/issues/7111)).
+- A watcher drains a full snapshot only when events of its own owner fell out of the 64 KB event journal, and its callback runs only for its own owner's new events. Before, any owner's burst of events reset every watcher of every owner ([#7111](https://github.com/bastani-inc/atomic/issues/7111)).
 
 ## [0.10.28] - 2026-12-03
 

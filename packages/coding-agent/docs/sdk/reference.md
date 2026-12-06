@@ -4,6 +4,8 @@ sidebarTitle: "SDK API"
 description: "Complete API reference for Atomic SDK session options, model scoping, session stores, resource loaders, run modes, task supervision, and exports."
 ---
 
+This reference is for developers who embed Atomic with the `@bastani/atomic` package. It lists the options of `createAgentSession` and `createAgentSessionRuntime`, the session, storage and task-supervision APIs, their errors, and the package's exports. To build extensions, see the [Extension API reference](/extensions/api-reference). To drive Atomic from another process, see [Drive Atomic over RPC](/rpc).
+
 ## Subscription usage
 
 Use `getSubscriptionUsage()` in a script or app to see how much of your accounts' allowances you've used — including Claude, OpenAI Codex, Sign in with ChatGPT (`openai`), GitHub Copilot, Kimi For Coding, Z.AI, Z.AI Coding CN, xAI, and OpenRouter — without starting a chat. It returns the exact same report as `atomic usage --json` and the `get_usage` RPC command, including pay-per-token API-key accounts.
@@ -149,7 +151,7 @@ If no model is provided:
 
 > See [examples/sdk/02-custom-model.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/sdk/02-custom-model.ts)
 
-#### Resolving `model: "auto"`
+#### Resolve `model: "auto"` {#resolving-model-auto}
 
 `resolveAutoModel({ settings, availableModels, sessionModel?, sessionThinkingLevel?, thinkingLevel? })` returns the `{ model, thinkingLevel }` that subagents run for `model: "auto"`, or `undefined` when there is none. It makes no model request. It picks the configured default model (`settings.defaultProvider` and `settings.defaultModel`) when it is in `availableModels`, at `thinkingLevel`, else that model's `modelThinkingLevels` entry, else `defaultThinkingLevel`, else `medium`. Without one it returns `sessionModel` at `thinkingLevel`, else `sessionThinkingLevel`. The level is clamped to what the model supports.
 
@@ -165,7 +167,7 @@ if (auto) {
 }
 ```
 
-#### Resolving scoped models
+#### Resolve scoped models {#resolving-scoped-models}
 
 `resolveModelScopeFromModels(patterns, models)` and `resolveModelScopeWithDiagnostics(patterns, modelRuntime)` expand `--models` / `enabledModels` pattern arrays into `{ scopedModels, diagnostics }`. Each pattern resolves in three stages:
 
@@ -325,7 +327,7 @@ const { session } = await createAgentSession({
 });
 ```
 
-#### Checking tool status
+#### Check tool status {#checking-tool-status}
 
 `session.getToolStatus()` explains a session's tools: where the selection came from, every registered tool with its exposure, owner, and active state, why inactive tools are off and how to enable them, excluded names, and missing names with typo suggestions. `formatToolStatus()` renders the report as plain text.
 
@@ -375,7 +377,7 @@ When `bash` is enabled, commands run through the configured shell with the Atomi
 
 Completed `bash` calls return `structuredContent` shaped as `{ output, truncated, full_output_path?, exit_code, wall_time_seconds }`, including nonzero exits. Programmatic callers receive up to 1 MiB of captured output plus an omission marker when truncated; larger outputs keep their head and tail and include `full_output_path`. This cap limits captured output rather than serialized JSON size. Model-facing text keeps normal truncation limits, and running or background observations keep their task lifecycle format.
 
-#### Waiting for existing shell tasks
+#### Wait for existing shell tasks {#waiting-for-existing-shell-tasks}
 
 Both Bash and PowerShell factories accept `{ action: "wait", id: taskId, budgetMs: 1000 }` with a trusted `taskOwner` binding without executing a command. Narrow `BashToolInput` and `PowerShellToolInput` by `action` before reading `command`.
 
@@ -903,7 +905,7 @@ await sm.createBranchedSession(leafId);       // Extract path to new file
 
 > See [examples/sdk/11-sessions.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/sdk/11-sessions.ts) and [Session Format](/session-format)
 
-#### Resuming on another machine
+#### Resume on another machine {#resuming-on-another-machine}
 
 `runtime.switchSession()` prepares a session recorded on another machine before opening it: a matching checkout stays as is, while a missing or drifted checkout is restored into a fresh worktree (see [Resume on any machine](/guides/resume-on-any-machine)).
 
@@ -1033,7 +1035,7 @@ Key `DefaultResourceLoader` discovery options:
 
 Package MCP servers discovered by `DefaultResourceLoader` connect through the bundled MCP client extension and register their tools as `mcp__<server>__<tool>` (defaulting to `codemode` exposure). Extensions can also register MCP servers dynamically with `atomic.registerMcpServer(name, config)` and inspect the merged package and extension list via `atomic.getMcpServerContributions()` (or subscribe with `atomic.onMcpServerContributionsChanged(listener)`). Custom `ResourceLoader` implementations can provide `getMcpServerContributions()` returning `McpServerContribution[]`; return only contributions allowed by your loader's trust policy. Normal MCP configuration overrides still apply. See [MCP servers](/mcp-servers) for connection and tool invocation.
 
-### Copying extension handlers in `extensionsOverride`
+### Copy extension handlers in `extensionsOverride` {#copying-extension-handlers-in-extensionsoverride}
 
 If your `extensionsOverride` callback clones an extension object without changing its `resources_discover` handler, copy the handler map directly instead of wrapping each handler in a new closure:
 
@@ -1099,7 +1101,7 @@ interface LoadExtensionsResult {
 
 Always `await session.dispose()`. Disposal seals new admission immediately and waits for active work, extension shutdown handlers, pending settings writes, pending notice-line saves, lease release, and up to 5 seconds for in-flight extension transpile-cache writes started by that session.
 
-Once `dispose()` resolves, nothing the session started is still writing to its session store or extension transpile cache, so deleting `agentDir` or a caller-owned store directory right afterward will not race. (Transpile-cache writes still unfinished after 5 seconds are logged to debug output and left to finish asynchronously.)
+Once `dispose()` resolves, nothing the session started is still writing to its session store, so you can delete a caller-owned store directory right afterward. Extension transpile-cache writes get 5 seconds: one still unfinished then is logged to debug output and finishes in the background, so deleting `agentDir` right after `dispose()` can race it.
 
 - Concurrent `dispose()` calls share one promise.
 - Disposal failures reject with an `AggregateError` tagged with `code: "ShutdownFailed"` (not an exported class); inspect `error.errors` for individual component failures. A failed close still leaves the session closed.
@@ -1135,7 +1137,7 @@ Beyond the core methods shown in [Driving a session](/sdk#driving-a-session), `A
 
 ## Managed tools and Git
 
-### Resolving Git {#resolving-git}
+### Resolve Git {#resolving-git}
 
 Atomic runs Git 2.30.0 or newer (`GIT_MINIMUM_VERSION`) from `PATH`, and otherwise a portable Git downloaded into `<agentDir>/bin/git` (default `~/.atomic/agent/bin/git`; see [Git](/getting-started/installation#git)). Use the same resolver for your own Git commands:
 
@@ -1326,7 +1328,7 @@ SDK callers working with `SessionManager`, `SessionStore`, `AgentSessionRuntime`
 | Class | When | Key fields |
 |---|---|---|
 | `SessionAlreadyOpenError` | Resuming a session claimed by another live process (CLI exit code `SESSION_ALREADY_OPEN_EXIT_CODE = 75`) | `sessionId`, `pid`, `host`, `exitCode` |
-| `SessionOpenElsewhereError` | Attempting to delete a session currently open in another live process | `sessionId`, `pid`, `host` |
+| `SessionOpenElsewhereError` | Attempting to delete a session that is open in another live process | `sessionId`, `pid`, `host` |
 | `SessionConflictError` | Optimistic concurrency (`expectSeq`) mismatch after another process appended to the session | `sessionId`, `expectedSeq`, `actualSeq` |
 | `SessionDeletedError` | Mutating a session that was deleted from its store | `sessionId` |
 | `SessionNotFoundError` | Opening, reading, or appending a session ID that does not exist in the store | `sessionId` |
@@ -1697,11 +1699,11 @@ An owner keeps its 256 most recently finished tasks (`FINISHED_TASK_RETENTION`),
 
 - Queued, running, stopping, quarantined-cleanup, and failed-cleanup tasks are never evicted.
 - Beyond 256 finished tasks, the oldest finished task is evicted, emitting `task-evicted` on `watchOwnerTasks` and omitting it from later snapshots.
-- While open or closing, a finished task is evicted only after live owner subscriptions have drained it. Reading records with `taskRecords()` doesn't hold tasks back. Atomic sessions also hold each finished task until its completion notice is delivered.
-- Holds keep an owner's finished tasks up to 1,024 at most. Past that, the oldest finished task is evicted even while held, so notices that are never delivered can't keep records and output files forever. Its notice is still delivered, built from its saved result.
+- While open or closing, a finished task is evicted only after live owner subscriptions have drained it. Reading records with `host.taskRecords(ids?)` doesn't hold tasks back. Atomic sessions also hold each finished task until its completion notice is delivered.
+- Holds count only while an owner has at most 1,024 finished tasks. Past that, the oldest finished task is evicted even while held, so notices that are never delivered can't keep records and output files. Atomic still delivers such a notice, built from its saved result.
 - Custom hosts can hold and release finished records with `retainTaskRecord(taskId)` and `releaseTaskRecord(taskId)` on `AgentTaskHost`. Hold from `onTaskSettled` if needed, because `retainTaskRecord` returns `{ ok: false, error: { code: "TaskEvicted", ... } }` once a task is evicted.
 - When `host.close(cause)` runs, newly settled tasks stay available until `onTaskSettled` finishes for all of them; closing then trims the closed owner to its 256 most recent finished tasks and sends subscriptions the final retained set before stopping.
-- Only the owner closed last keeps its finished tasks. When another owner in the same process closes, the earlier closed owner's finished tasks are evicted and their shell output files are deleted.
+- Only the owner closed last keeps its finished tasks. When another owner in the same process closes, Atomic evicts the earlier closed owner's finished tasks and deletes their shell output files.
 - A subscription takes a full snapshot only when events of its own owner fell out of the supervisor's bounded event journal. Other owners' activity doesn't make it read every record again.
 - A settled wait registered before eviction still returns its outcome. Operation replay reuses a task only while it is retained; afterward the same operation starts a new task.
 

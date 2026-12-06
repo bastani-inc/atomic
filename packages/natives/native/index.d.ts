@@ -212,10 +212,11 @@ export declare class TaskSupervisor {
   /**
    * The callback wakes a drain. The host must also keep one bounded reconciliation poll
    * until disposal/owner closure: an oversized evicted event has no authentic wake payload.
-   * A finished task is evicted only after every watcher processed it, except one opened with `readOnly`: such a
-   * watcher, read only when its host asks, never keeps finished tasks past the retention and never calls `callback`.
+   * A finished task is evicted only after every watcher processed it, except one opened with
+   * `{ readOnly: true }`: such a watcher, drained only when its host reads it, never keeps finished tasks past the
+   * retention and never calls `callback`.
    */
-  watchOwnerTasks(owner: OwnerLease, callback: (event: NativeEvent) => void, cursor?: Cursor | undefined | null, readOnly?: boolean | undefined | null): {ok:true,value:NativeTaskSubscription}|{ok:false,error:TaskFailure}
+  watchOwnerTasks(owner: OwnerLease, callback: (event: NativeEvent) => void, cursor?: Cursor | undefined | null, options?: WatchOwnerTasksOptions | undefined | null): {ok:true,value:NativeTaskSubscription}|{ok:false,error:TaskFailure}
   drainOwnerTasks(lease: SubscriptionLease): {ok:true,value:SubscriptionDrain}|{ok:false,error:TaskFailure}
   disposeSubscription(lease: SubscriptionLease): void
 }
@@ -1289,6 +1290,15 @@ export declare function trySharedAdvisoryLockAsync(path: string, waitMs: number)
 export type WaitOutcome =
   | { kind: 'settled'; taskId: string; result: TaskResult }
   | { kind: 'yielded'; taskId: string; waitId: string; reason: YieldReason }
+
+/** How [`TaskSupervisor::watch_owner_tasks`] watches an owner. */
+export interface WatchOwnerTasksOptions {
+  /**
+   * Watch without holding back eviction and without wake callbacks: the host drains the watcher only when it
+   * reads it, as an on-demand index of the owner's records does. Default `false`.
+   */
+  readOnly?: boolean
+}
 
 /**
  * On Linux and macOS, has the host-death guardian SIGKILL running child process `pid`, and the processes below it in

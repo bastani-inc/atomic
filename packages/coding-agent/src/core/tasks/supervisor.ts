@@ -2165,7 +2165,9 @@ export class TaskSupervisor {
 	#recordIndex(state: OwnerState): C.OwnerSnapshot | undefined {
 		if (!state.recordIndex) {
 			// Read only when asked, it never keeps finished tasks past the retention (#7111).
-			const watched = outsideAnyTask(() => this.#native.watchOwnerTasks(state.native, ignoreWake, undefined, true));
+			const watched = outsideAnyTask(() =>
+				this.#native.watchOwnerTasks(state.native, ignoreWake, undefined, { readOnly: true }),
+			);
 			if (!watched.ok) return undefined;
 			state.recordIndex = { lease: watched.value.lease, snapshot: snapshot(watched.value.snapshot, state.launches) };
 		}

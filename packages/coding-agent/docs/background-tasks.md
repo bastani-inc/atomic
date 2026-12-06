@@ -212,7 +212,10 @@ To change the global default, set [`tasks.heartbeatMs`](/settings#tasks) in `set
 Background tasks belong to the session that launched them and don't cross between sessions:
 
 - **Closing a session.** Background shells stop with their process trees when the session closes and don't auto-restart on resume. Running subagents stay resumable and relaunch automatically when you reopen the launching session.
-- **Retention.** Each session keeps its **256** most recently finished tasks in `/tasks` alongside all active tasks. Older finished tasks are evicted from `/tasks` after their completion notices are delivered; conversation notices stay intact and subagent sessions remain resumable with `resume`, while evicted shell output files are deleted. Even while completion notices are still waiting to be delivered, a session evicts its oldest finished tasks beyond **1,024**. After a session closes or reloads, only the most recently closed session keeps its finished tasks and their output files.
+- **Retention.** `/tasks` lists all of a session's active tasks and normally its **256** most recently finished tasks. When a finished task leaves the list, Atomic deletes its shell output file. Its completion notice stays in the conversation, and a subagent stays resumable with `resume`. Atomic removes finished tasks from the list as follows:
+  - While a session has more than 256 finished tasks, Atomic removes the oldest finished task whose completion notice was delivered. A task whose notice is still waiting stays, so it can outlast newer tasks.
+  - While a session has more than **1,024** finished tasks, Atomic removes the oldest finished task even if its notice is still waiting.
+  - After a session closes or reloads, it keeps its finished tasks only until another session closes or reloads.
 - **Cleanup details and SDK contracts.** For Linux cgroup v2 containment (`ATOMIC_TASK_CGROUP=0`), unconfirmed teardown timeouts, and SDK error types, see [Lifetime, retention, and process cleanup](/background-tasks/reference#lifetime-retention-and-cleanup).
 
 ## Troubleshoot background tasks
@@ -224,7 +227,7 @@ The following table lists common background task errors and how to fix them:
 | `kill stops only bash and PowerShell commands and history:// reads or searches; <id> is a subagent. Stop it with subagent({ action: "quit", id: "<id>" }), which keeps it resumable.` | You passed a subagent task ID to `kill`. | Use `subagent({ action: "quit", id: "<id>" })` or `subagent({ action: "pause", id: "<id>" })` instead. |
 | New shell command is refused at the concurrency cap | Your session (including subagents) already has 64 live shell commands running. | Wait for a shell to finish, or stop unused shells with `kill` or `/tasks`. |
 | New `history://` scan is refused | Your session already has 4 live `history://` reads or searches running. | Wait for one to finish, or stop one with `kill({ id: "history-N" })`. |
-| `TaskEvicted` when waiting on an older shell task | More than 256 finished tasks completed after it, so its record and output file were evicted. | Read the original completion notice in chat or rerun the command if you need fresh output. |
+| `TaskEvicted` when waiting on an older shell task | Atomic deleted the task's record and output file under the [retention rules](#lifetime-and-cleanup). | Read the original completion notice in chat, or rerun the command if you need fresh output. |
 | An app or browser opened by `bash`/`powershell` closes right away | Atomic tears down processes a finished shell call left behind (apps on Windows/Linux, `agent-browser` daemon on Windows). | Start it in a background call that stays open (`wait: { kind: "background" }`) and stop that task with `kill` when done. |
 
 ## Next steps

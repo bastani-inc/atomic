@@ -138,6 +138,14 @@ impl WaitLease {
 		self.id()
 	}
 }
+/// How [`TaskSupervisor::watch_owner_tasks`] watches an owner.
+#[napi(object, object_to_js = false)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WatchOwnerTasksOptions {
+	/// Watch without holding back eviction and without wake callbacks: the host drains the watcher only when it
+	/// reads it, as an on-demand index of the owner's records does. Default `false`.
+	pub read_only: Option<bool>,
+}
 #[napi(object, object_from_js = false)]
 pub struct NativeTaskSubscription {
 	pub lease: SubscriptionLease,
@@ -594,8 +602,9 @@ impl NapiTaskSupervisor {
 	}
 	/// The callback wakes a drain. The host must also keep one bounded reconciliation poll
 	/// until disposal/owner closure: an oversized evicted event has no authentic wake payload.
-	/// A finished task is evicted only after every watcher processed it, except one opened with `readOnly`: such a
-	/// watcher, read only when its host asks, never keeps finished tasks past the retention and never calls `callback`.
+	/// A finished task is evicted only after every watcher processed it, except one opened with
+	/// `{ readOnly: true }`: such a watcher, drained only when its host reads it, never keeps finished tasks past the
+	/// retention and never calls `callback`.
 	#[napi(ts_return_type = "{ok:true,value:NativeTaskSubscription}|{ok:false,error:TaskFailure}")]
 	pub fn watch_owner_tasks(
 		&self,
@@ -603,11 +612,11 @@ impl NapiTaskSupervisor {
 		owner: &OwnerLease,
 		#[napi(ts_arg_type = "(event: NativeEvent) => void")] callback: EventCallback,
 		cursor: Option<Cursor>,
-		read_only: Option<bool>,
+		options: Option<WatchOwnerTasksOptions>,
 	) -> DoorValue<NativeTaskSubscription> {
 		DoorValue((|| {
 			self.check(&env, "EnvironmentClosing")?;
-			let read_only = read_only == Some(true);
+			let read_only = options.and_then(|options| options.read_only) == Some(true);
 			let (lease, snapshot) = self.actor.watch_with(owner, cursor, !read_only)?;
 			// Nothing drains a read-only watcher on a wake: waking it would repeat the same event every poll (#7111).
 			if !read_only {
