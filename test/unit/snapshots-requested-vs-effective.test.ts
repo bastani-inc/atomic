@@ -495,7 +495,7 @@ describe("snapshots turned on without usable storage save nothing", () => {
 	});
 
 	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
-		"set_snapshots checks the storage it turns on, and storage that refuses writes is reported and not active",
+		"set_snapshots checks the storage it turns on and reports a refusal in check, leaving the state get_state reports",
 		async () => {
 			const ws = newWorkspace("atomic-r2-rpc-check-");
 			const { session } = await openSession(ws, { on: false } as unknown as SnapshotSdkOptions);
@@ -517,13 +517,18 @@ describe("snapshots turned on without usable storage save nothing", () => {
 					storage: pathToFileURL(join(readOnly, "snapshots")).href,
 				} as never);
 				assert.ok(refused?.success && refused.command === "set_snapshots", JSON.stringify(refused));
-				const data = refused.data as SwitchReport & { check?: { ok: boolean; code?: string; message: string } };
+				const { check, ...data } = refused.data as SwitchReport & {
+					check?: { ok: boolean; code?: string; message: string };
+				};
+				assert.equal(check?.ok, false);
+				assert.equal(check?.code, "access-denied");
+				assert.match(check?.message ?? "", /permission denied|Permission denied|can't write/u);
 				assert.equal(data.on, true);
-				assert.equal(data.active, false);
-				assert.equal(data.check?.ok, false);
-				assert.equal(data.check?.code, "access-denied");
-				assert.equal(data.configError?.code, "access-denied");
-				assert.equal(data.configError?.message, data.check?.message);
+				assert.equal(data.active, true);
+				assert.equal(data.configError, undefined);
+				const state = await handler({ id: "s", type: "get_state" } as never);
+				assert.ok(state?.success && state.command === "get_state", JSON.stringify(state));
+				assert.deepEqual(state.data.snapshots, data, "get_state reports the same state");
 			} finally {
 				chmodSync(readOnly, 0o755);
 			}

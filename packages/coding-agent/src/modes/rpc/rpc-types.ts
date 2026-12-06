@@ -439,8 +439,9 @@ export interface RpcSnapshotsState {
 }
 
 /**
- * What `set_snapshots` returns: the session's snapshot state, and, when snapshots are active, the result of writing and
- * reading back one test object in the storage, as `atomic snapshots status --check` does.
+ * What `set_snapshots` returns: the session's snapshot state, the same as `get_state.snapshots`, and, when snapshots are
+ * active, the result of writing and reading back one test object in the storage, as `atomic snapshots status --check`
+ * does. A failed check doesn't change `active`: the next save tries the storage again and reports what it finds.
  */
 export interface RpcSetSnapshotsResult extends RpcSnapshotsState {
 	readonly check?: {

@@ -42,10 +42,8 @@ import {
 	resolveEffectiveSnapshotsOnRequest,
 	resolveWorktreeStateDir,
 	rollbackSnapshot,
-	type SnapshotErrorCode,
 	type SnapshotSdkOptions,
 	toSnapshotError,
-	UNUSABLE_STORAGE_ERROR_CODES,
 } from "../../core/snapshots/index.js";
 import { firstHistoryCursor } from "../../core/storage/session/history-pages.js";
 import { SESSION_HISTORY_SCAN_ENTRIES } from "../../core/storage/session/types.js";
@@ -248,8 +246,9 @@ export function createRpcCommandHandler({
 	};
 	/**
 	 * Writes and reads back one test object in the session's snapshot storage, as `atomic snapshots status --check`
-	 * does, giving up after {@link SET_SNAPSHOTS_CHECK_MS}. A refusal that means nothing can be saved until the settings
-	 * change also marks the state inactive, with the reason in `configError`.
+	 * does, giving up after {@link SET_SNAPSHOTS_CHECK_MS}. The result is reported in `check` only: `active` and
+	 * `configError` keep describing the settings, as `get_state.snapshots` does, because storage that refuses now (an
+	 * access grant that hasn't reached the storage service yet, say) can accept the next save without new settings.
 	 */
 	const checkRpcSnapshotStorage = async (
 		session: AgentSession,
@@ -277,14 +276,6 @@ export function createRpcCommandHandler({
 		} catch (error) {
 			const failure = toSnapshotError(error);
 			check = { ok: false, code: failure.code, message: failure.message };
-		}
-		if (!check.ok && check.code !== undefined && UNUSABLE_STORAGE_ERROR_CODES.has(check.code)) {
-			return {
-				...state,
-				active: false,
-				configError: { code: check.code as SnapshotErrorCode, message: check.message },
-				check,
-			};
 		}
 		return { ...state, check };
 	};
