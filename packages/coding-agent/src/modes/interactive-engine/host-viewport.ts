@@ -228,19 +228,23 @@ function moveCursor(
 	if (items.length === 0) return undefined;
 	const at = position.cursor === undefined ? -1 : items.findIndex((item) => item.key === position.cursor);
 	let next: ViewItem | undefined;
-	if (move === "cursorFirst") next = items[0];
-	else if (move === "cursorLast") next = items.at(-1);
+	// The first or last item, or a page past the rows held, is among the rows the component did not send: its move.
+	if (move === "cursorFirst") next = ends.before ? undefined : items[0];
+	else if (move === "cursorLast") next = ends.after ? undefined : items.at(-1);
 	else if (at < 0) next = undefined;
 	else if (move === "cursorDown") next = items[at + 1];
 	else if (move === "cursorUp") next = items[at - 1];
 	else if (move === "cursorPageDown") {
 		const target = items[at]!.first + shown;
 		const later = items.slice(at + 1);
-		next = later.filter((item) => item.first <= target).at(-1) ?? later[0];
+		next =
+			ends.after && target >= document.body.length
+				? undefined
+				: (later.filter((item) => item.first <= target).at(-1) ?? later[0]);
 	} else {
 		const target = items[at]!.first - shown;
 		const earlier = items.slice(0, at);
-		next = earlier.find((item) => item.first >= target) ?? earlier.at(-1);
+		next = ends.before && target < 0 ? undefined : (earlier.find((item) => item.first >= target) ?? earlier.at(-1));
 	}
 	// Off either end: the component decides what that does (close the list, read more).
 	if (next === undefined) return undefined;

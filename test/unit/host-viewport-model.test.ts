@@ -107,6 +107,24 @@ describe("host viewport", () => {
 		assert.equal(moveHostViewport(list, { top: 0, end: false, cursor: "item-4" }, 10, "cursorPageDown"), undefined);
 	});
 
+	test("a cursor move to items the component did not send goes to the engine: first, last, or a page past the edge", () => {
+		// 30 items held, with more before and after them.
+		const list = document(30, { selectable: () => true });
+		const at = (cursor: string) => ({ top: 0, end: false, cursor });
+		const both = { before: true, after: true };
+		assert.equal(moveHostViewport(list, at("item-5"), 10, "cursorFirst", both), undefined);
+		assert.equal(moveHostViewport(list, at("item-5"), 10, "cursorLast", both), undefined);
+		// A page that ends inside the held items is the host's; one that would pass an edge with more beyond is not.
+		assert.equal(moveHostViewport(list, at("item-5"), 10, "cursorPageDown", both)?.cursor, "item-13");
+		assert.equal(moveHostViewport(list, at("item-25"), 10, "cursorPageDown", both), undefined);
+		assert.equal(moveHostViewport(list, at("item-20"), 10, "cursorPageUp", both)?.cursor, "item-12");
+		assert.equal(moveHostViewport(list, at("item-3"), 10, "cursorPageUp", both), undefined);
+		// With nothing beyond, the same moves stop at the held ends.
+		assert.equal(moveHostViewport(list, at("item-5"), 10, "cursorLast")?.cursor, "item-29");
+		assert.equal(moveHostViewport(list, at("item-25"), 10, "cursorPageDown")?.cursor, "item-29");
+		assert.equal(moveHostViewport(list, at("item-3"), 10, "cursorPageUp")?.cursor, "item-0");
+	});
+
 	describe("after the component's rows change", () => {
 		/** A document from explicit body items: each `[key, rows]`, every item selectable. */
 		function items(list: readonly (readonly [string, number])[]) {
