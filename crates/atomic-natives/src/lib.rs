@@ -26,6 +26,7 @@ pub mod subagent_control;
 pub mod task;
 pub mod task_supervisor;
 pub mod temporary_file;
+pub mod worktree_folder;
 pub mod worktree_listing;
 
 #[macro_export]

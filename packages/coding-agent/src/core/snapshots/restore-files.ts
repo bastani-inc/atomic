@@ -17,7 +17,6 @@ import { snapshotStorageError } from "../snapshot-storage/index.js";
 import { resolveEffectiveSnapshotConfig } from "./capture.js";
 import {
 	changedBetween,
-	inPlaceFilesSupported,
 	type KeepCheck,
 	keepChangedSince,
 	makeTreeMatch,
@@ -32,7 +31,6 @@ import {
 	detachLeftoverReadOnlyCopy,
 	imageMayBeAttached,
 	programsUsingWorktree,
-	quoteShellWord,
 } from "./image-platform.js";
 import {
 	clearRestoreFilesMarker,
@@ -151,25 +149,6 @@ async function resolveWorktree(options: {
 		});
 	}
 	return { cwd, config, stateDir, chain: marker.chain };
-}
-
-const SYSTEM_NAMES: Partial<Record<NodeJS.Platform, string>> = { darwin: "macOS", win32: "Windows" };
-
-/**
- * Restoring in place changes every file through a handle on its folder, so a folder swapped for a link can't lead a
- * write outside the worktree; Atomic has those handle operations only on Linux so far.
- */
-function assertInPlaceRestoreAvailable(cwd: string, generation: number): void {
-	if (inPlaceFilesSupported()) return;
-	const rollback = commandInFolder(
-		dirname(cwd),
-		`atomic snapshots rollback --generation ${generation} --worktree ${quoteShellWord(cwd)}`,
-	);
-	throw new SnapshotError({
-		code: "os-mismatch",
-		message: `Restoring files while the worktree stays open isn't available on ${SYSTEM_NAMES[process.platform] ?? process.platform} yet, so nothing changed. To make the worktree hold version ${generation}'s files, quit Atomic (it saves your current files first), then run \`${rollback}\`.`,
-		retryable: false,
-	});
 }
 
 const STAGING_PREFIX = ".atomic-restore-files-";
@@ -349,7 +328,14 @@ async function syncFromGeneration(options: {
 						signal: options.signal,
 						skipTop: privateFolder,
 					});
-					programs = await programsUsingWorktree(options.cwd);
+					// On Windows the programs holding a moved file are found by asking about those files.
+					const moved =
+						process.platform === "win32"
+							? (await readdir(join(options.cwd, privateFolder)).catch(() => [] as string[])).map((name) =>
+									join(options.cwd, privateFolder, name),
+								)
+							: [];
+					programs = await programsUsingWorktree(options.cwd, moved);
 					return programs.length === 0;
 				},
 			});
@@ -439,7 +425,6 @@ export async function beginRestoreFiles(options: RestoreFilesOptions): Promise<P
 			retryable: false,
 		});
 	}
-	assertInPlaceRestoreAvailable(resolve(options.cwd), options.generation);
 	const { cwd, config, stateDir, chain } = await resolveWorktree(options);
 	await assertGenerationStored({
 		config,

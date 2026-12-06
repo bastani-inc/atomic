@@ -789,8 +789,7 @@ impl Actor {
 				match resource.active() {
 					Ok(0)
 						if exited
-							&& stdout_eof
-							&& stderr_eof
+							&& stdout_eof && stderr_eof
 							&& resource.pty.as_mut().is_none_or(PseudoConsole::reaped) =>
 					{
 						break;

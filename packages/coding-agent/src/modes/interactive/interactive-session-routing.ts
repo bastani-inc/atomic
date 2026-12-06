@@ -11,7 +11,7 @@ import { acquireLiveSessionClaim } from "../../core/session-claims.js";
 import type { SessionInfo } from "../../core/session-manager.ts";
 import { SessionAlreadyOpenError } from "../../core/session-manager-errors.js";
 import { createSessionId } from "../../core/session-manager-validation.ts";
-import { inPlaceFilesSupported, type RestoreFilesReport } from "../../core/snapshots/index.js";
+import type { RestoreFilesReport } from "../../core/snapshots/index.js";
 import { canonicalizePathAsync } from "../../utils/paths.ts";
 import { loadOnDemand } from "../../utils/updated-install.ts";
 import { withHostProjectTrustPrompt } from "../interactive-engine/extension-ui-bridge.ts";
@@ -51,7 +51,6 @@ import { showSessionNotices } from "./session-notices.ts";
  * ones. Keeping the current files is the default and what Esc chooses.
  */
 export async function askToRestoreFiles(mode: InteractiveModeBase, entryId: string): Promise<boolean> {
-	if (!inPlaceFilesSupported()) return false;
 	const saved = await mode.session.snapshots?.savedFilesAt?.(entryId).catch(() => undefined);
 	if (saved === undefined || saved.isCurrent) return false;
 	const restore = `Restore files (version ${saved.generation}, saved ${new Date(saved.savedAt).toLocaleString()})`;
