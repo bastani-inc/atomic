@@ -37,7 +37,14 @@ import {
 import { describeSessionParentRepairs } from "../core/storage/session/parent-links.js";
 import type { SessionSearchIndexSummary, SessionStore } from "../core/storage/session/types.js";
 import { SESSION_FORMAT_VERSION } from "../core/storage/session/types.js";
-import type { DiskNeed, RewriteDuration, StorageCleanupStepReport } from "../core/storage/storage-cleanup.js";
+import type {
+	DiskNeed,
+	PlannedRewrite,
+	PostgresCleanup,
+	RewriteDuration,
+	SqliteCleanup,
+	StorageCleanupStepReport,
+} from "../core/storage/storage-cleanup.js";
 import {
 	collectStorageStatus,
 	type DomainStatus,
@@ -816,8 +823,23 @@ export function readableBytes(bytes: number): string {
 	return `${Math.round(bytes)} B`;
 }
 
+/** What a one-time rewrite says before it starts. */
+export function rewriteStartMessage(path: string, rewrite: PlannedRewrite): string {
+	return `This is a one-time step: ${APP_NAME} rewrites ${path} (${readableBytes(rewrite.liveBytes)} of data) without its ${readableBytes(rewrite.freeBytes)} of free space, and sets it up so that later cleanups run while sessions keep it open. It may take ${durationRange(rewrite.duration)}; ${APP_NAME} can't open the store until it finishes. Stopped early, the store stays as it was.`;
+}
+
+/** What a running rewrite says each minute. */
+export function rewriteProgressMessage(path: string, minutes: number, duration: RewriteDuration): string {
+	return `Still rewriting ${path}: ${plural(minutes, "minute")} so far (estimated: ${durationRange(duration)}).`;
+}
+
+/** What online steps say about their progress. */
+export function onlineProgressMessage(freedPages: number, totalPages: number): string {
+	return `Returned ${Math.floor((freedPages / Math.max(1, totalPages)) * 100)}% of the free space so far.`;
+}
+
 /** The range a rewrite may take, from a fast disk to a slow one: "under a minute", "about 3 minutes", "4 to 12 minutes". */
-function durationRange({ fastestSeconds, slowestSeconds }: RewriteDuration): string {
+export function durationRange({ fastestSeconds, slowestSeconds }: RewriteDuration): string {
 	if (slowestSeconds < 60) return "under a minute";
 	const [unit, name] = slowestSeconds >= 90 * 60 ? [3600, "hour"] : [60, "minute"];
 	const low = Math.max(1, Math.ceil(fastestSeconds / unit));
@@ -934,58 +956,81 @@ async function cleanUpSessionStorage(
 			dryRun: command.dryRun,
 			...(selection.prefix === undefined ? {} : { prefix: selection.prefix }),
 			onRewrite: (rewrite) => {
-				output.diagnostic(
-					`This is a one-time step: ${APP_NAME} rewrites ${path} (${readableBytes(rewrite.liveBytes)} of data) without its ${readableBytes(rewrite.freeBytes)} of free space, and sets it up so that later cleanups run while sessions keep it open. It may take ${durationRange(rewrite.duration)}; ${APP_NAME} can't open the store until it finishes. Stopped early, the store stays as it was.`,
-				);
+				output.diagnostic(rewriteStartMessage(path, rewrite));
 				const started = Date.now();
 				heartbeat = setInterval(() => {
 					const minutes = Math.round((Date.now() - started) / 60_000);
-					output.diagnostic(
-						`Still rewriting ${path}: ${plural(minutes, "minute")} so far (estimated: ${durationRange(rewrite.duration)}).`,
-					);
+					output.diagnostic(rewriteProgressMessage(path, minutes, rewrite.duration));
 				}, REWRITE_HEARTBEAT_MS);
 				heartbeat.unref?.();
 			},
 			onProgress: ({ freedPages, totalPages }) => {
 				if (Date.now() - lastProgress < ONLINE_PROGRESS_MS) return;
 				lastProgress = Date.now();
-				output.diagnostic(
-					`Returned ${Math.floor((freedPages / Math.max(1, totalPages)) * 100)}% of the free space so far.`,
-				);
+				output.diagnostic(onlineProgressMessage(freedPages, totalPages));
 			},
 		});
 	} finally {
 		if (heartbeat !== undefined) clearInterval(heartbeat);
 	}
-	for (const line of stepLines(result.steps, command.dryRun)) output.report(line);
+	const described = describeSqliteCleanup(result, path, storage, command.dryRun);
+	for (const line of described.report) output.report(line);
+	for (const line of described.diagnostics) output.diagnostic(line);
+	return output.finish(described.exitCode, described.json);
+}
+
+/** What `atomic storage cleanup` says about a cleanup: lines for stdout, lines for stderr, its exit code and its JSON report. */
+export interface CleanupReport {
+	readonly report: readonly string[];
+	readonly diagnostics: readonly string[];
+	readonly exitCode: number;
+	readonly json: Readonly<Record<string, unknown>>;
+}
+
+/** What `atomic storage cleanup` says about `result`, a cleanup or dry run of the SQLite store at `path`. */
+export function describeSqliteCleanup(
+	result: SqliteCleanup,
+	path: string,
+	storage: string,
+	dryRun: boolean,
+): CleanupReport {
+	const report = stepLines(result.steps, dryRun);
+	const diagnostics: string[] = [];
 	const json = { storage, location: path, ...result };
 	const notCleaned = `${path} was not cleaned up, and nothing changed`;
-	const refused = (line: string) => {
-		output.diagnostic(line);
-		return output.finish(STORAGE_CLEANUP_EXIT_CODES.refused, json);
-	};
+	const refused = (line: string): CleanupReport => ({
+		report,
+		diagnostics: [line],
+		exitCode: STORAGE_CLEANUP_EXIT_CODES.refused,
+		json,
+	});
 	switch (result.kind) {
 		case "missing":
-			output.report(`There is no session store at ${path} yet; there is nothing to clean up.`);
-			return output.finish(STORAGE_CLEANUP_EXIT_CODES.done, json);
+			report.push(`There is no session store at ${path} yet; there is nothing to clean up.`);
+			return { report, diagnostics, exitCode: STORAGE_CLEANUP_EXIT_CODES.done, json };
 		case "planned": {
-			if (result.method === "none") output.report(`${path} has no free space to return to the disk.`);
+			if (result.method === "none") report.push(`${path} has no free space to return to the disk.`);
 			else if (result.method === "online")
-				output.report(
+				report.push(
 					`Would return the ${readableBytes(result.freeBytes)} of free space inside ${path} to the disk, in small steps while sessions keep it open.`,
 				);
 			else {
-				output.report(
+				report.push(
 					`Would rewrite ${path} once (SQLite VACUUM): it keeps ${readableBytes(result.liveBytes)} of data and ${readableBytes(result.freeBytes)} of free space. This one-time step also sets it up so that later cleanups run while sessions keep it open. It may take ${result.duration === undefined ? "a while" : durationRange(result.duration)}, and ${APP_NAME} can't open the store until it finishes.`,
 				);
 				if (result.processes.length > 0)
-					output.report(
+					report.push(
 						`It would be refused now: ${describeProcesses(result.processes)}. Quit those sessions and stop other ${APP_NAME} commands that use the store first.`,
 					);
-				for (const need of result.shortfall) output.report(`It would be refused now: ${describeShortfall(need)}.`);
+				for (const need of result.shortfall) report.push(`It would be refused now: ${describeShortfall(need)}.`);
 			}
-			output.report(freedLine(result.freeBytes, true));
-			return output.finish(STORAGE_CLEANUP_EXIT_CODES.done, { ...json, wouldFreeBytes: result.freeBytes });
+			report.push(freedLine(result.freeBytes, true));
+			return {
+				report,
+				diagnostics,
+				exitCode: STORAGE_CLEANUP_EXIT_CODES.done,
+				json: { ...json, wouldFreeBytes: result.freeBytes },
+			};
 		}
 		case "in-use":
 			return refused(
@@ -1008,47 +1053,48 @@ async function cleanUpSessionStorage(
 				`${notCleaned}: another process is writing to it. Run the same command again when no other process uses it.`,
 			);
 		case "disk-full":
-			output.diagnostic(
+			diagnostics.push(
 				`The disk filled up while ${path} was rewritten, so SQLite undid the rewrite and nothing changed. Run \`${APP_NAME} storage cleanup --dry-run\` to see the space it needs, free some, then run the same command again.`,
 			);
-			return output.finish(STORAGE_CLEANUP_EXIT_CODES.failed, json);
+			return { report, diagnostics, exitCode: STORAGE_CLEANUP_EXIT_CODES.failed, json };
 		case "cleaned":
 			break;
 	}
 	const freed = Math.max(0, result.beforeBytes - result.afterBytes);
 	if (result.method === "rewrite")
-		output.report(
+		report.push(
 			`Rewrote ${path} without its free space; later cleanups of this store run while sessions keep it open.`,
 		);
 	else if (result.method === "online" && result.remainingBytes > 0)
-		output.report(`Returned part of the free space inside ${path} to the disk.`);
-	else if (result.method === "online") output.report(`Returned the free space inside ${path} to the disk.`);
-	else output.report(`${path} had no free space to return to the disk.`);
+		report.push(`Returned part of the free space inside ${path} to the disk.`);
+	else if (result.method === "online") report.push(`Returned the free space inside ${path} to the disk.`);
+	else report.push(`${path} had no free space to return to the disk.`);
 	if (result.rowOrderReset)
-		output.report(
+		report.push(
 			`SQLite renumbered rows while rewriting the store, so the cleanup of snapshot data from older versions and the session entry-links index start their progress over; they do so in the background.`,
 		);
-	output.report(freedLine(freed, false));
+	report.push(freedLine(freed, false));
 	const cleaned = { ...json, freedBytes: freed };
 	if (result.remainingBytes > 0) {
-		output.diagnostic(
+		diagnostics.push(
 			result.stopped === "aborted"
 				? `The cleanup stopped early, so ${readableBytes(result.remainingBytes)} of free space is still inside ${path}. Run the same command again to return it.`
 				: `Other sessions kept ${path} busy, so the cleanup stopped after waiting 10 seconds for a turn, and ${readableBytes(result.remainingBytes)} of free space is still inside it. Run the same command again when the store is less busy.`,
 		);
-		return output.finish(STORAGE_CLEANUP_EXIT_CODES.failed, cleaned);
+		return { report, diagnostics, exitCode: STORAGE_CLEANUP_EXIT_CODES.failed, json: cleaned };
 	}
-	if (result.pendingBytes === 0) return output.finish(STORAGE_CLEANUP_EXIT_CODES.done, cleaned);
+	if (result.pendingBytes === 0)
+		return { report, diagnostics, exitCode: STORAGE_CLEANUP_EXIT_CODES.done, json: cleaned };
 	if (result.method === "rewrite") {
-		output.diagnostic(
+		diagnostics.push(
 			`Another process is still reading ${path}, so its write-ahead log ${path}-wal keeps ${readableBytes(result.pendingBytes)} of old pages. They return to the disk when that reader has finished and the last connection to the store closes, or when you run the same command again after the reader has finished.`,
 		);
-		return output.finish(STORAGE_CLEANUP_EXIT_CODES.failed, cleaned);
+		return { report, diagnostics, exitCode: STORAGE_CLEANUP_EXIT_CODES.failed, json: cleaned };
 	}
-	output.report(
+	report.push(
 		`Another ${readableBytes(result.pendingBytes)} returns to the disk at the store's next checkpoint, once no session still reads the old pages.`,
 	);
-	return output.finish(STORAGE_CLEANUP_EXIT_CODES.done, cleaned);
+	return { report, diagnostics, exitCode: STORAGE_CLEANUP_EXIT_CODES.done, json: cleaned };
 }
 
 /** `storage cleanup` on PostgreSQL: plain VACUUM of Atomic's tables, never VACUUM FULL. */
@@ -1075,11 +1121,17 @@ async function cleanUpPostgresSessions(
 	} finally {
 		await opened.close();
 	}
-	for (const line of stepLines(result.steps, dryRun)) output.report(line);
-	const storage = describeStorageSelection(selection);
+	const described = describePostgresCleanup(result, describeStorageSelection(selection), dryRun);
+	for (const line of described.report) output.report(line);
+	return output.finish(described.exitCode, described.json);
+}
+
+/** What `atomic storage cleanup` says about `result`, a VACUUM or dry run of the PostgreSQL store `storage` describes. */
+export function describePostgresCleanup(result: PostgresCleanup, storage: string, dryRun: boolean): CleanupReport {
+	const report = stepLines(result.steps, dryRun);
 	if (result.tables.length === 0) {
-		output.report(`${storage} holds no ${APP_NAME} tables yet; there is nothing to clean up.`);
-		return output.finish(STORAGE_CLEANUP_EXIT_CODES.done, { storage, kind: "nothing" });
+		report.push(`${storage} holds no ${APP_NAME} tables yet; there is nothing to clean up.`);
+		return { report, diagnostics: [], exitCode: STORAGE_CLEANUP_EXIT_CODES.done, json: { storage, kind: "nothing" } };
 	}
 	const vacuumed = result.tables.filter((table) => table.mayVacuum);
 	const skipped = result.tables.filter((table) => !table.mayVacuum);
@@ -1090,23 +1142,28 @@ async function cleanUpPostgresSessions(
 			0,
 		),
 	);
-	output.report(
+	report.push(
 		`${dryRun ? "Would run" : "Ran"} VACUUM (ANALYZE) on ${plural(vacuumed.length, `${APP_NAME} table`)} in ${storage}: ${readableBytes(result.beforeBytes)} in all, with about ${readableBytes(deadBytes)} in deleted rows. Plain VACUUM makes that space reusable while other sessions keep reading and writing; it returns to the disk only the empty pages at the end of a table. ${APP_NAME} never runs VACUUM FULL, which locks each table while it rewrites it: that is the database operator's call.`,
 	);
 	if (skipped.length > 0)
-		output.report(
+		report.push(
 			`Skipped ${plural(skipped.length, "table")} this role may not VACUUM (its owner, the database's owner and a superuser may, and from PostgreSQL 17 a role with MAINTAIN): ${skipped.map((table) => table.name).join(", ")}.`,
 		);
 	const freed = Math.max(0, result.beforeBytes - result.afterBytes);
-	if (!dryRun) output.report(freedLine(freed, false));
-	return output.finish(STORAGE_CLEANUP_EXIT_CODES.done, {
-		storage,
-		kind: dryRun ? "planned" : "cleaned",
-		method: "vacuum",
-		...result,
-		deadBytes,
-		...(dryRun ? {} : { freedBytes: freed }),
-	});
+	if (!dryRun) report.push(freedLine(freed, false));
+	return {
+		report,
+		diagnostics: [],
+		exitCode: STORAGE_CLEANUP_EXIT_CODES.done,
+		json: {
+			storage,
+			kind: dryRun ? "planned" : "cleaned",
+			method: "vacuum",
+			...result,
+			deadBytes,
+			...(dryRun ? {} : { freedBytes: freed }),
+		},
+	};
 }
 
 /**
