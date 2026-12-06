@@ -863,7 +863,10 @@ export class AgentPanelFocus {
 	/** The host's count of its own cursor moves, as it last said. */
 	private hostSeq = 0;
 	private requestVersion = 0;
-	/** The last position asked of the host: the host takes each version once, unless the reader moved since. */
+	/**
+	 * The last position asked of the host: the host takes each version once, unless the reader moved since. A move the
+	 * reader makes before it is sent withdraws it.
+	 */
 	hostRequest: { readonly version: number; readonly cursor: string; readonly top?: string } | undefined;
 	/** Whether the main-chat row leads the list; without it, ↑ on the first row returns to the prompt. */
 	get showMain(): boolean {
@@ -991,6 +994,8 @@ export class AgentPanelFocus {
 			this.stopConfirm.reset();
 			this.finishedWhileArmed = undefined;
 			this.selectionMovedUnseen = false;
+			// A position asked of the host before this move would undo it once sent: the reader's move wins.
+			this.hostRequest = undefined;
 		}
 		this.scroll = scrollTop;
 		if (cursorKey === undefined) return;

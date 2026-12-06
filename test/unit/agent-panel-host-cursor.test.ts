@@ -463,4 +463,27 @@ describe("the focused agent panel the host moves the cursor in", () => {
 			p.dispose();
 		}
 	});
+
+	test("a move the reader makes while the engine moves the selection is not undone", async () => {
+		const rows = runs(5);
+		const p = await panelPipe(rows);
+		try {
+			await p.paint();
+			await p.key(DOWN);
+			await p.key(DOWN);
+			await p.paint();
+			// The engine follows the reader to the third row. Then the reader moves up while the engine is busy,
+			// and the engine sees the third row leave before it hears of that move.
+			p.hold(true);
+			await p.key(UP);
+			await p.paint();
+			p.set(rows.filter((row) => row.id !== `run:${at(2, 5)}`));
+			await Promise.resolve();
+			p.hold(false);
+			const painted = names(await p.paint());
+			assert.equal(painted.filter((line) => line.startsWith(">")).join(), `>${at(1, 5)}`);
+		} finally {
+			p.dispose();
+		}
+	});
 });
