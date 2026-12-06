@@ -926,6 +926,7 @@ mod tests {
 			setup_changed: Condvar::new(),
 			worker: Mutex::new(None),
 			finished: AtomicBool::new(false),
+			deferred: AtomicBool::new(false),
 		});
 		let error = match spawn(&command, true) {
 			Ok(_) => panic!("assignment failure launched command"),
