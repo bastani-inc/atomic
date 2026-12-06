@@ -62,6 +62,7 @@ import {
 	withFastModelVariants,
 } from "./fast-model-variants.ts";
 import { ModelConfig } from "./model-config.ts";
+import { refreshRetryingSuperseded } from "./model-refresh-retry.ts";
 import { POST_LOGOUT_AUTH_CHECK_TIMEOUT_MS } from "./model-refresh-timeout.ts";
 import {
 	addRuntimeApiKeyProvider,
@@ -1248,7 +1249,7 @@ export class ModelRuntime implements Models {
 					this.recordAvailabilityCredentials([providerId]);
 					return;
 				}
-				const result = await this.refresh({ providers: [providerId] });
+				const result = await refreshRetryingSuperseded(this, { providers: [providerId] });
 				this.assertCredentialRefreshSucceeded(providerId, result);
 				// A concurrent catalog refresh can supersede this provider's availability
 				// publication. The committed credential must still be visible when save returns.
@@ -1290,7 +1291,7 @@ export class ModelRuntime implements Models {
 			this.bumpUsageAuthGeneration(providerId);
 			this.markCatalogInputsChanged();
 			await this.synchronizeCredentialState(providerId, "removeRuntimeApiKey", undefined, async () => {
-				const result = await this.refresh({ allowNetwork: this.modelNetworkEnabled, signal });
+				const result = await refreshRetryingSuperseded(this, { allowNetwork: this.modelNetworkEnabled, signal });
 				this.assertCredentialRefreshSucceeded(providerId, result, signal);
 			});
 		});

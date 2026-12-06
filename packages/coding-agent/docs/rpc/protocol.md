@@ -690,6 +690,8 @@ Refresh provider model catalogs and return the updated catalog plus any per-prov
 
 All options (`timeoutMs`, `force`, `allowNetwork`) are optional.
 
+When another refresh of the session's models replaces a provider's read before it finishes, as registering a provider does, Atomic reads that provider again, up to 3 times in all, so `errors` lists only reads that failed.
+
 Response:
 
 ```json

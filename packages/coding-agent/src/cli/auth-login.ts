@@ -1,6 +1,7 @@
 import type { AuthInteraction, AuthPrompt, AuthType, Provider } from "@bastani/atomic-ai";
 import { replaceControlCharacters } from "@bastani/atomic-tui";
 import { APP_NAME, getAuthPath } from "../config.js";
+import { refreshRetryingSuperseded } from "../core/model-refresh-retry.ts";
 import { CredentialSynchronizationError, type ModelRuntime } from "../core/model-runtime.js";
 import { isOAuthLoginCancelled } from "../core/oauth-login.ts";
 import { resolveProviderReference } from "../core/provider-matching.js";
@@ -232,7 +233,7 @@ async function refreshProviderCatalog(
 		terminal.write(`Skipped the ${provider.name} model catalog refresh; ${APP_NAME} refreshes it on next start.`);
 	};
 	try {
-		const result = await modelRuntime.refresh({
+		const result = await refreshRetryingSuperseded(modelRuntime, {
 			providers: [provider.id],
 			signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
 		});
