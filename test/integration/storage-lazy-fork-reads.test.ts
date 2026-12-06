@@ -344,15 +344,25 @@ async function ownSeqs(scope: { connect(): Promise<SqliteDatabase> }, prefix: st
 	return rows.map((row) => Number(row.seq));
 }
 
-/** The median of `runs` timings of `read`, in milliseconds. */
-async function medianMs(runs: number, read: () => Promise<unknown>): Promise<number> {
-	const times: number[] = [];
-	for (let run = 0; run < runs; run++) {
-		const start = performance.now();
-		await read();
-		times.push(performance.now() - start);
-	}
-	return times.sort((a, b) => a - b)[Math.floor(runs / 2)]!;
+/**
+ * The median of `runs` timings of each of `reads`, in milliseconds. The reads take turns, one of each per round, so a
+ * stretch of load on the host slows each of them alike rather than only the ones measured during it.
+ */
+async function interleavedMediansMs<Name extends string>(
+	runs: number,
+	reads: Record<Name, () => Promise<unknown>>,
+): Promise<Record<Name, number>> {
+	const names = Object.keys(reads) as Name[];
+	const times = Object.fromEntries(names.map((name) => [name, [] as number[]])) as Record<Name, number[]>;
+	for (let run = 0; run < runs; run++)
+		for (const name of names) {
+			const start = performance.now();
+			await reads[name]();
+			times[name].push(performance.now() - start);
+		}
+	return Object.fromEntries(
+		names.map((name) => [name, times[name].sort((a, b) => a - b)[Math.floor(runs / 2)]!]),
+	) as Record<Name, number>;
 }
 
 const SEEDS = [11, 12, 13];
@@ -550,12 +560,12 @@ for (const backend of storageBackends) {
 						assert.deepEqual(entries, made);
 						await store.create(header("own"), entries);
 						const runs = 7;
-						const timings = {
-							loadOwn: await medianMs(runs, () => store.load("own")),
-							loadFork: await medianMs(runs, () => store.load("d50")),
-							tailOwn: await medianMs(runs, () => store.readTail("own", 491)),
-							tailFork: await medianMs(runs, () => store.readTail("d50", 491)),
-						};
+						const timings = await interleavedMediansMs(runs, {
+							loadOwn: () => store.load("own"),
+							loadFork: () => store.load("d50"),
+							tailOwn: () => store.readTail("own", 491),
+							tailFork: () => store.readTail("d50", 491),
+						});
 						const report = `${backend.name}: load own ${timings.loadOwn.toFixed(1)} ms, fork ${timings.loadFork.toFixed(1)} ms; tail own ${timings.tailOwn.toFixed(1)} ms, fork ${timings.tailFork.toFixed(1)} ms`;
 						if (process.env.ATOMIC_TEST_LAZY_FORK_TIMINGS)
 							appendFileSync(process.env.ATOMIC_TEST_LAZY_FORK_TIMINGS, `${report}\n`);
