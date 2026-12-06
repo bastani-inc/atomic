@@ -591,7 +591,7 @@ describe("snapshot storage stalled transfers", () => {
 			assert.ok(error instanceof SnapshotStoreError, `expected SnapshotStoreError, got ${String(error)}`);
 			assert.equal(error.code, "unreachable");
 			assert.equal(error.retryable, true);
-			assert.match(error.message, /no data sent or received for 1000 ms/u);
+			assert.match(error.message, /sent and received nothing for 1000 ms/u);
 			assert.match(error.message, /snapshots\.tuning\.idleTimeoutMs/u);
 			assert.equal(server.seen.get, 2);
 			assert.ok(ms < 2 * (IDLE_MS + 1000) + MARGIN_MS, `took ${Math.round(ms)} ms for two stalled attempts`);

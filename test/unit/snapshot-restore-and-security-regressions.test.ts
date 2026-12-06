@@ -402,7 +402,7 @@ describe("snapshot restore, fork, security, and platform regressions", () => {
 		// Replace the mounted backing path with an unrelated image while keeping the marker at head.
 		const unrelatedImage = join(root, "unrelated.img");
 		writeFileSync(unrelatedImage, Buffer.alloc(4096, 0xaa));
-		backingByMount.set(resolve(workA), unrelatedImage);
+		backingByMount.set(realpathSync(workA), unrelatedImage);
 
 		await assert.rejects(
 			() => restoreSnapshot({ cwd: workA, chain: "c1", agentDir, env: {}, snapshots }),
