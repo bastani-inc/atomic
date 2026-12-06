@@ -16,6 +16,13 @@ const workers = vi.hoisted((): FakeWorker[] => []);
 /** Longer than a task with no time limit runs on the shared worker before it gets that worker to itself. */
 const HAND_OFF_WAIT_MS = 400;
 
+// These tests are about how tasks wait for the one shared pattern worker a machine with three cores runs.
+vi.mock("node:os", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:os")>();
+	const availableParallelism = () => 3;
+	return { ...actual, availableParallelism, default: { ...actual, availableParallelism } };
+});
+
 vi.mock("node:worker_threads", async () => {
 	const { EventEmitter } = await import("node:events");
 	class Worker extends EventEmitter {
