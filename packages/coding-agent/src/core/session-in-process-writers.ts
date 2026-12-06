@@ -9,6 +9,15 @@ import type { SessionStore } from "./storage/session/types.js";
 const opened = new Map<string, WeakRef<object>[]>();
 const opening = new Map<string, Set<Promise<unknown>>>();
 const writing = new Map<string, Promise<unknown>>();
+/** Forgets a manager once it is collected, so a session opened once and never again leaves nothing behind. */
+const collected = new FinalizationRegistry<{ readonly id: string; readonly manager: WeakRef<object> }>(
+	({ id, manager }) => {
+		const managers = opened.get(id)?.filter((held) => held !== manager);
+		if (managers === undefined) return;
+		if (managers.length === 0) opened.delete(id);
+		else opened.set(id, managers);
+	},
+);
 
 function key(store: SessionStore, sessionId: string): string {
 	const { adapter, location, prefix } = store.descriptor;
@@ -45,7 +54,14 @@ export async function openInProcess<T extends object>(
 /** `manager`, which this process created or opened on `sessionId` of `store`, is the newest open on it. */
 export function noteOpenedInProcess(store: SessionStore, sessionId: string, manager: object): void {
 	const id = key(store, sessionId);
-	opened.set(id, [...held(id), new WeakRef(manager)]);
+	const reference = new WeakRef(manager);
+	opened.set(id, [...held(id), reference]);
+	collected.register(manager, { id, manager: reference });
+}
+
+/** @internal How many sessions this process holds a manager registration for; counted by tests. */
+export function inProcessSessionCount(): number {
+	return opened.size;
 }
 
 /** The managers still held on `id`, oldest first. */
