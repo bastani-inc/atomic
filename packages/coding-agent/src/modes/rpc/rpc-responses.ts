@@ -7,12 +7,12 @@ import { SessionAlreadyOpenError } from "../../core/session-manager-errors.js";
 import { isSnapshotConfigError, isSnapshotStoreError } from "../../core/snapshot-storage/errors.js";
 import { isSnapshotError, toSnapshotError } from "../../core/snapshots/types.js";
 import { SessionDuplicateEntryError, SessionInvalidParentError } from "../../core/storage/session/parent-links.js";
-import type { RpcCommand, RpcExtensionUIRequest, RpcResponse, RpcShutdownErrorEvent } from "./rpc-types.ts";
+import type { EngineRpcCommand, RpcExtensionUIRequest, RpcResponse, RpcShutdownErrorEvent } from "./rpc-types.ts";
 
 export type RpcOutputRecord = RpcResponse | RpcExtensionUIRequest | object;
 export type RpcOutput = (obj: RpcOutputRecord) => void;
 
-export function createRpcSuccessResponse<T extends RpcCommand["type"]>(
+export function createRpcSuccessResponse<T extends EngineRpcCommand["type"]>(
 	id: string | undefined,
 	command: T,
 	data?: object | null,

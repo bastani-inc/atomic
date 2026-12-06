@@ -3,7 +3,7 @@ import type { RpcCommandHandler } from "./rpc-command-handler.ts";
 import type { RpcPendingExtensionRequests } from "./rpc-extension-ui.ts";
 import { isRpcExtensionUIResponse, isRpcInterruptCommand } from "./rpc-input-scheduler.ts";
 import { createRpcErrorResponse, formatRpcErrorMessage, type RpcOutput } from "./rpc-responses.ts";
-import type { RpcCommand, RpcResponse } from "./rpc-types.ts";
+import type { EngineRpcCommand, EngineRpcResponse } from "./rpc-types.ts";
 
 interface RpcInputLineHandlerOptions {
 	output: RpcOutput;
@@ -34,7 +34,7 @@ function getCommandIdentity(command: unknown): CommandIdentity {
 	return { id, type };
 }
 
-function cancelsPendingCommand(interrupt: RpcCommand, pending: RpcCommand): boolean {
+function cancelsPendingCommand(interrupt: EngineRpcCommand, pending: EngineRpcCommand): boolean {
 	if (interrupt.type === "abort") return pending.type === "prompt";
 	if (interrupt.type === "abort_compaction") return pending.type === "compact";
 	if (interrupt.type === "abort_bash") {
@@ -55,7 +55,7 @@ export function createRpcInputLineHandler({
 	handleInteractiveEngineLine,
 	announceRequestAccepted,
 }: RpcInputLineHandlerOptions): (line: string) => Promise<void> {
-	const pendingAdmissions = new Set<{ command: RpcCommand; cancelled: boolean }>();
+	const pendingAdmissions = new Set<{ command: EngineRpcCommand; cancelled: boolean }>();
 	return async (line: string): Promise<void> => {
 		if (handleInteractiveEngineLine?.(line)) return;
 		let parsed: unknown;
@@ -78,7 +78,7 @@ export function createRpcInputLineHandler({
 			return;
 		}
 
-		const command = parsed as RpcCommand;
+		const command = parsed as EngineRpcCommand;
 		const finishCommand = beginCommand?.();
 		try {
 			const identity = getCommandIdentity(command);
@@ -99,7 +99,7 @@ export function createRpcInputLineHandler({
 					cancelledBeforeExecution = pending.cancelled;
 				}
 			}
-			let response: RpcResponse | undefined;
+			let response: EngineRpcResponse | undefined;
 			try {
 				if (cancelledBeforeExecution) throw new Error("Request cancelled before execution");
 				response = await handleCommand(command);

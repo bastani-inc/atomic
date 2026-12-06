@@ -78,9 +78,9 @@ import {
 	type RpcOutput,
 } from "./rpc-responses.ts";
 import type {
-	RpcCommand,
+	EngineRpcCommand,
+	EngineRpcResponse,
 	RpcPersistedModelDefaults,
-	RpcResponse,
 	RpcSessionState,
 	RpcSetSnapshotsResult,
 	RpcSlashCommand,
@@ -95,7 +95,7 @@ export function sessionLoadCommandId(): string | undefined {
 	return commandId.getStore();
 }
 
-export type RpcCommandHandler = (command: RpcCommand) => Promise<RpcResponse | undefined>;
+export type RpcCommandHandler = (command: EngineRpcCommand) => Promise<EngineRpcResponse | undefined>;
 
 export type ManagedRpcCommandHandler = RpcCommandHandler & { disposeActiveBash(): Promise<void> };
 
@@ -180,7 +180,7 @@ function projectTrustState(
 		: { projectTrusted: session.settingsManager.isProjectTrusted?.() === true };
 }
 
-function canRunBeforeOptionalResources(command: RpcCommand): boolean {
+function canRunBeforeOptionalResources(command: EngineRpcCommand): boolean {
 	switch (command.type) {
 		case "abort":
 		case "abort_bash":
@@ -363,7 +363,10 @@ export function createRpcCommandHandler({
 		await fallbackShortcutKeybindings.reloadAsync();
 		return fallbackShortcutKeybindings.getEffectiveConfig();
 	};
-	const runCommand = async (command: RpcCommand, phase?: SessionLoadPhase): Promise<RpcResponse | undefined> => {
+	const runCommand = async (
+		command: EngineRpcCommand,
+		phase?: SessionLoadPhase,
+	): Promise<EngineRpcResponse | undefined> => {
 		const id = command.id;
 		const retryFailedResources = command.type === "reload" && shouldRetryResources?.() === true;
 		if (command.type !== "prompt" && !retryFailedResources && !canRunBeforeOptionalResources(command)) {
@@ -1541,13 +1544,13 @@ export function createRpcCommandHandler({
 				const unknownCommand = command as { type: string };
 				// Background compaction was removed; its commands still succeed so older clients keep working.
 				if (REMOVED_NO_OP_COMMANDS.has(unknownCommand.type)) {
-					return { id, type: "response", command: unknownCommand.type, success: true } as RpcResponse;
+					return { id, type: "response", command: unknownCommand.type, success: true } as EngineRpcResponse;
 				}
 				return createRpcErrorResponse(id, unknownCommand.type, `Unknown command: ${unknownCommand.type}`);
 			}
 		}
 	};
-	const runLoadCommand = async (command: RpcCommand, target: string) => {
+	const runLoadCommand = async (command: EngineRpcCommand, target: string) => {
 		const { id } = command;
 		const load = startSessionLoad(target, (event) => output(id === undefined ? event : { ...event, id }));
 		try {
@@ -1565,7 +1568,7 @@ export function createRpcCommandHandler({
 			throw error;
 		}
 	};
-	const handleCommand = ((command: RpcCommand) => {
+	const handleCommand = ((command: EngineRpcCommand) => {
 		switch (command.type) {
 			case "new_session":
 				return runLoadCommand(command, runtimeHost.cwd);
