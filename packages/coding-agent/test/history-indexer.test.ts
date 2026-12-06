@@ -6,7 +6,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, beforeEach, describe, it } from "vitest";
 import { runStorageCommand } from "../src/cli/storage-command.js";
 import type { SessionEntry } from "../src/core/session-manager-types.js";
-import type { SqliteDatabase } from "../src/core/storage/database.js";
+import type { SqliteDatabase, SqliteExecutor, SqliteValue } from "../src/core/storage/database.js";
 import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.js";
 import { completeSessionForkStream } from "../src/core/storage/session/branch-fork-source.js";
 import { StoreClosedError } from "../src/core/storage/session/errors.js";
@@ -394,8 +394,9 @@ describe("the history search indexer", () => {
 		]);
 		assert.equal((await indexSessionHistory(store, "sizes")).outcome, "complete");
 		// 60,000 characters in parts of 4,096 with 512 more of overlap: parts start every 4,096 characters until one
-		// reaches the end, at the 15th. Longer entries are one part of up to 1,048,576 characters.
-		assert.deepEqual(await partsPerEntry("sizes"), { 1: 15, 2: 1, 3: 1, 4: 1 });
+		// reaches the end, at the 15th. Longer entries are in parts of 262,144 characters with the same overlap: 70,000
+		// characters fit in one, and 600,000 take three, starting at 0, 262,144 and 524,288.
+		assert.deepEqual(await partsPerEntry("sizes"), { 1: 15, 2: 1, 3: 3, 4: 1 });
 		await assertSearchesMatchScans(["sizes"], ["dolor sit", "short question"]);
 	});
 
@@ -424,6 +425,36 @@ describe("the history search indexer", () => {
 			true,
 		);
 		assert.deepEqual(await partsPerEntry("whole"), { 1: 2, 2: 2, 3: 1 });
+	});
+
+	it("reads up to 262,144 characters of stored entries for each index write", async () => {
+		const user = (id: string, seq: number): SessionEntry => ({
+			type: "message",
+			id: `${id}-${seq}`,
+			parentId: null,
+			timestamp: new Date(BASE + seq * 1000).toISOString(),
+			message: { role: "user", content: `entry ${seq} ${"lorem ipsum ".repeat(166)}`, timestamp: BASE + seq * 1000 },
+		});
+		const writes = async (id: string, entries: number) => {
+			await store.create(
+				header(id, BASE),
+				Array.from({ length: entries }, (_, index) => user(id, index + 1)),
+			);
+			const seen: number[] = [];
+			const indexed = await indexSessionHistory(store, id, {
+				afterWrite: (written) => {
+					seen.push(written);
+				},
+			});
+			assert.equal(indexed.outcome, "complete");
+			return seen;
+		};
+		// Entries of about 2,100 stored characters: 100 of them, about 210,000 characters, are read and written at once,
+		// and 200, about 420,000, take two pages.
+		assert.deepEqual(await writes("one-page", 100), [100]);
+		const two = await writes("two-pages", 200);
+		assert.equal(two.length, 2, `200 entries took ${two.length} writes: ${two.join(", ")}`);
+		assert.equal(two[0]! + two[1]!, 200);
 	});
 
 	it("resumes where a stopped run left off, and its watermark only moves forward", async () => {
@@ -1427,6 +1458,99 @@ describe("the history search indexer", () => {
 		} finally {
 			await indexing.stop();
 		}
+	});
+
+	it("waits while its own session saves entries, and catches up once it is quiet", async () => {
+		const next = random(59);
+		await store.create(header("older", BASE), randomSession(next, "older", 2_000, BASE));
+		await store.create(header("active", BASE), randomSession(next, "active", 2, BASE));
+		const indexing = startHistoryIndexing(store, { backfill: true, backOffWhenBusy: false })!;
+		try {
+			let written = 2;
+			const started = performance.now();
+			// A turn every 300 ms for 8 s: the catch-up, which starts after 5 s, waits for a second without saves.
+			while (performance.now() - started < 8_000) {
+				await store.append("active", randomSession(next, `active-${written}`, 1, BASE + written * 1000), {
+					expectSeq: written,
+				});
+				written++;
+				await sleep(300);
+			}
+			assert.equal((await coverageOf(store, "older"))!.indexedSeq, 0, "nothing of the older session while saving");
+			assert.equal((await coverageOf(store, "active"))!.indexedSeq, written, "the saving session stays indexed");
+			const quiet = performance.now();
+			while ((await coverageOf(store, "older"))!.indexedSeq < 2_000) {
+				assert.ok(performance.now() - quiet < 20_000, "the catch-up went on once the saves stopped");
+				await sleep(100);
+			}
+		} finally {
+			await indexing.stop();
+		}
+	});
+
+	it("keeps each index write short: a bounded share of text and of merge steps per transaction", async () => {
+		const next = random(67);
+		const log = Array.from({ length: 30_000 }, (_, i) => `[build] module ${i % 50}: compiled in ${i % 97} ms`).join(
+			"\n",
+		);
+		assert.ok(log.length > 1_000_000);
+		await store.create(header("long-log", BASE), [
+			...randomSession(next, "long-log", 200, BASE),
+			{
+				type: "message",
+				id: "long-log-big",
+				parentId: null,
+				timestamp: new Date(BASE).toISOString(),
+				message: {
+					role: "toolResult",
+					toolCallId: "c",
+					toolName: "bash",
+					content: [{ type: "text", text: log }],
+					isError: false,
+					timestamp: BASE,
+				},
+			} as SessionEntry,
+		]);
+		// Each statement of a transaction through `run`, so its merge steps and inserted text can be counted.
+		const transactions: { merges: number; chars: number }[] = [];
+		const counted = new Proxy(database, {
+			get(target, key) {
+				if (key === "transaction")
+					return <T>(
+						body: (tx: SqliteExecutor) => Promise<T>,
+						options?: Parameters<SqliteDatabase["transaction"]>[1],
+					) =>
+						target.transaction((tx) => {
+							const seen = { merges: 0, chars: 0 };
+							transactions.push(seen);
+							const run = (sql: string, ...params: readonly SqliteValue[]) => {
+								if (sql.includes("'merge'")) seen.merges++;
+								else if (sql.includes("session_search_fts (rowid, body)"))
+									seen.chars += String(params[params.length - 1]).length;
+								return tx.run(sql, ...params);
+							};
+							return body(
+								new Proxy(tx, { get: (inner, name) => (name === "run" ? run : Reflect.get(inner, name)) }),
+							);
+						}, options);
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const countedStore = await SqlSessionStore.open(counted);
+		try {
+			assert.equal((await indexSessionHistory(countedStore, "long-log")).outcome, "complete");
+		} finally {
+			await countedStore.close();
+		}
+		const writes = transactions.filter((seen) => seen.chars > 0);
+		assert.ok(writes.length > 0);
+		assert.ok(Math.max(...transactions.map((seen) => seen.merges)) <= 16, "at most 16 merge steps per transaction");
+		assert.ok(
+			Math.max(...writes.map((seen) => seen.chars)) <= 262_144 + 512,
+			`at most 262,144 characters per transaction, and a part of a long entry no longer: ${Math.max(...writes.map((seen) => seen.chars))}`,
+		);
+		await assertSearchesMatchScans(["long-log"], ["module 49: compiled in 96 ms", "needle"]);
 	});
 
 	it("indexes again from the start after the text format changes", async () => {
