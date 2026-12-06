@@ -215,7 +215,9 @@ export declare class TaskSupervisor {
    * no watcher of this kind. `watchOwnerTaskChanges` wakes for those too.
    * A finished task is evicted only after every watcher processed it, except one opened with
    * `{ readOnly: true }`: such a watcher, drained only when its host reads it, never keeps finished tasks past the
-   * retention and never calls `callback`.
+   * retention and never calls `callback`. Past 1,024 finished tasks a watcher whose callback returned 100 wakes in a
+   * row without draining it no longer counts either. A host of this kind that stops its reconciliation poll gets no
+   * wake for events the journal dropped, so its watcher never counts as stopped and can keep every finished task.
    */
   watchOwnerTasks(owner: OwnerLease, callback: (event: NativeEvent) => void, cursor?: Cursor | undefined | null, options?: WatchOwnerTasksOptions | undefined | null): {ok:true,value:NativeTaskSubscription}|{ok:false,error:TaskFailure}
   /**

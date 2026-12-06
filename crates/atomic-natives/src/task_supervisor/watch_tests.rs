@@ -406,3 +406,115 @@ fn a_forged_stale_or_disposed_lease_cannot_mark_a_watcher_failed() {
 	assert_eq!(refusal(actor.mark_failed(&watch)).as_deref(), Some("OwnerClosed"));
 	assert_eq!(refusal(actor.mark_failed(&watch)), refusal(actor.drain(&watch)));
 }
+
+/// `n` wakes of `lease` whose callback returns without draining it, as a host that stopped draining.
+fn wakes_return_without_draining(actor: &Actor, lease: &SubscriptionLease, n: u32) {
+	for _ in 0..n {
+		actor.wake_returned(lease);
+	}
+}
+
+#[test]
+fn a_watcher_that_stops_draining_keeps_at_most_the_hold_limit_of_finished_tasks() {
+	use retention::FINISHED_TASK_HOLD_LIMIT;
+	let actor = Actor::new();
+	let mine = owner(&actor, "mine");
+	// A watcher whose host stopped draining it, as a stuck consumer or a leaked subscription: its wakes return
+	// without a drain.
+	let (stuck, _) = actor.watch(&mine, None).unwrap();
+	wakes_return_without_draining(&actor, &stuck, events::STOPPED_AFTER_IDLE_WAKES);
+	for index in 0..FINISHED_TASK_HOLD_LIMIT + 500 {
+		let _ = finish(&actor, &mine, &format!("op-{index}"));
+	}
+	assert_eq!(
+		actor.snapshot(&mine).unwrap().tasks.len(),
+		FINISHED_TASK_HOLD_LIMIT,
+		"past the limit the oldest finished tasks go, though the stopped watcher processed none of them"
+	);
+	// The watcher learns what went when it drains again: a reset to the tasks kept.
+	let drained = actor.drain(&stuck).unwrap();
+	assert!(drained.reset);
+	assert_eq!(drained.snapshot.unwrap().tasks.len(), FINISHED_TASK_HOLD_LIMIT);
+}
+
+#[test]
+fn a_watcher_whose_wakes_have_not_returned_keeps_every_finish_it_has_not_processed() {
+	use retention::FINISHED_TASK_HOLD_LIMIT;
+	let actor = Actor::new();
+	let mine = owner(&actor, "mine");
+	// A watcher that is drained but behind, as on a busy event loop where its wakes have not run yet: one wake short
+	// of counting as stopped, and many finishes behind.
+	let (behind, _) = actor.watch(&mine, None).unwrap();
+	wakes_return_without_draining(&actor, &behind, events::STOPPED_AFTER_IDLE_WAKES - 1);
+	for index in 0..FINISHED_TASK_HOLD_LIMIT + 500 {
+		let _ = finish(&actor, &mine, &format!("op-{index}"));
+	}
+	assert_eq!(
+		actor.snapshot(&mine).unwrap().tasks.len(),
+		FINISHED_TASK_HOLD_LIMIT + 500,
+		"nothing goes before the watcher processed it"
+	);
+	// Its drain resets the count of wakes it left idle: idle wakes after it start again from none.
+	let _ = actor.drain(&behind).unwrap();
+	wakes_return_without_draining(&actor, &behind, events::STOPPED_AFTER_IDLE_WAKES - 1);
+	let _ = finish(&actor, &mine, "one-more");
+	assert!(actor.snapshot(&mine).unwrap().tasks.len() > FINISHED_TASK_HOLD_LIMIT + 500);
+	// Once its drains acknowledge them, the finished tasks go down to the retention.
+	let _ = actor.drain(&behind).unwrap();
+	let _ = actor.drain(&behind).unwrap();
+	assert_eq!(actor.snapshot(&mine).unwrap().tasks.len(), retention::FINISHED_TASK_RETENTION);
+}
+
+#[test]
+fn a_watcher_whose_callback_drains_it_on_every_wake_never_counts_as_stopped() {
+	use retention::FINISHED_TASK_HOLD_LIMIT;
+	let actor = Actor::new();
+	let mine = owner(&actor, "mine");
+	let (drained, _) = actor.watch(&mine, None).unwrap();
+	// Each wake's callback drains the watcher before it returns, many more times than a stopped one may idle.
+	for _ in 0..2 * events::STOPPED_AFTER_IDLE_WAKES {
+		let _ = actor.drain(&drained).unwrap();
+		actor.wake_returned(&drained);
+	}
+	// A burst of finishes past the limit between two of its drains: none goes before it processed it.
+	for index in 0..FINISHED_TASK_HOLD_LIMIT + 500 {
+		let _ = finish(&actor, &mine, &format!("op-{index}"));
+	}
+	assert_eq!(actor.snapshot(&mine).unwrap().tasks.len(), FINISHED_TASK_HOLD_LIMIT + 500);
+}
+
+#[test]
+fn a_watcher_that_keeps_draining_has_processed_every_finish_before_its_task_goes() {
+	use std::collections::HashMap;
+	let actor = Actor::new();
+	let mine = owner(&actor, "mine");
+	let (watch, _) = actor.watch(&mine, None).unwrap();
+	// The drain that delivered each task's finish. A drain acknowledges what the one before it delivered, so a task
+	// may go only once a later drain acknowledged its finish: its eviction then reaches the watcher two drains later.
+	let mut finished_in: HashMap<String, usize> = HashMap::new();
+	let mut evictions = 0;
+	for drain in 0..120 {
+		for index in 0..10 {
+			let _ = finish(&actor, &mine, &format!("op-{drain}-{index}"));
+		}
+		let drained = actor.drain(&watch).unwrap();
+		assert!(!drained.reset, "drain {drain}: a watcher that keeps draining is never reset");
+		for event in &drained.events {
+			match &event.payload {
+				TaskEvent::CleanupChanged { reference, .. } => {
+					finished_in.insert(reference.task_id.clone(), drain);
+				},
+				TaskEvent::TaskEvicted { reference } => {
+					let finished = finished_in[&reference.task_id];
+					assert!(
+						finished + 2 <= drain,
+						"drain {drain}: a task goes only after the watcher acknowledged its finish (drain {finished})"
+					);
+					evictions += 1;
+				},
+				_ => {},
+			}
+		}
+	}
+	assert!(evictions > 500, "finished tasks beyond the retention went ({evictions})");
+}
