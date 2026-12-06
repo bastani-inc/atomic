@@ -138,7 +138,7 @@ describe("platform image formats", () => {
 		});
 		assert.deepEqual(supportsTurnEndSnapshots("darwin", undefined, undefined, "/run/helper.sock"), {
 			supported: false,
-			note: hostCannot,
+			note: "Turn-end snapshots are off on macOS with a mount helper (snapshots.mountHelper): snapshots are saved when the session ends or when you run `atomic snapshots save`.",
 		});
 		assert.deepEqual(supportsTurnEndSnapshots("linux", base, undefined, "/run/helper.sock"), {
 			supported: false,
