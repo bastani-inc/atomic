@@ -81,6 +81,12 @@ function writeAtOffset(filePath: string, offset: number, fillByte: number, lengt
 	writeFileSync(filePath, data);
 }
 
+/** An edit made through a mounted worktree: the image's bytes change, and so does a file in the folder. */
+function editWorktree(imagePath: string, mountPoint: string, offset: number, fillByte: number): void {
+	writeAtOffset(imagePath, offset, fillByte);
+	writeFileSync(join(mountPoint, "edited.txt"), `${offset}:${fillByte}\n`);
+}
+
 afterEach(() => {
 	while (tempDirs.length > 0) {
 		const dir = tempDirs.pop()!;
@@ -130,7 +136,7 @@ describe("snapshot restore, fork, security, and platform regressions", () => {
 			env: {},
 			snapshots,
 		});
-		writeAtOffset(init.imagePath, 4096, 0x33);
+		editWorktree(init.imagePath, linkWork, 4096, 0x33);
 
 		const saved1 = await saveSnapshot({ cwd: linkWork, chain: "sym-chain", agentDir, env: {}, snapshots });
 		assert.equal(saved1.saved, true);
@@ -192,11 +198,11 @@ describe("snapshot restore, fork, security, and platform regressions", () => {
 			env: {},
 			snapshots,
 		});
-		writeAtOffset(init.imagePath, 4096, 0x11);
+		editWorktree(init.imagePath, workA, 4096, 0x11);
 		const s1 = await saveSnapshot({ cwd: workA, chain: "c1", agentDir, env: {}, snapshots });
 		assert.equal(s1.saved, true);
 
-		writeAtOffset(init.imagePath, 4096, 0x22);
+		editWorktree(init.imagePath, workA, 4096, 0x22);
 		const s2 = await saveSnapshot({ cwd: workA, chain: "c1", agentDir, env: {}, snapshots });
 		assert.equal(s2.saved, true);
 
@@ -260,7 +266,7 @@ describe("snapshot restore, fork, security, and platform regressions", () => {
 			env: {},
 			snapshots,
 		});
-		writeAtOffset(init.imagePath, 4096, 0x44);
+		editWorktree(init.imagePath, workA, 4096, 0x44);
 		const s1 = await saveSnapshot({ cwd: workA, chain: "c1", agentDir, env: {}, snapshots });
 		assert.equal(s1.saved, true);
 
@@ -311,14 +317,14 @@ describe("snapshot restore, fork, security, and platform regressions", () => {
 			env: {},
 			snapshots,
 		});
-		writeAtOffset(init.imagePath, 4096, 0x10);
+		editWorktree(init.imagePath, workA, 4096, 0x10);
 		assert.equal((await saveSnapshot({ cwd: workA, chain: "c1", agentDir, env: {}, snapshots })).saved, true);
 
 		const wake1 = await restoreSnapshot({ cwd: workB, chain: "c1", agentDir, env: {}, snapshots });
 		assert.equal(wake1.status, "restored");
 
 		// Advance remote head on workA so workB is behind head.
-		writeAtOffset(init.imagePath, 4096, 0x20);
+		editWorktree(init.imagePath, workA, 4096, 0x20);
 		assert.equal((await saveSnapshot({ cwd: workA, chain: "c1", agentDir, env: {}, snapshots })).saved, true);
 
 		// Simulate a crash right after writing the pre-swap `staged` restore marker on workB.
@@ -336,7 +342,7 @@ describe("snapshot restore, fork, security, and platform regressions", () => {
 		assert.equal((await readRestoreMarker(stateDir))?.phase, "staged");
 
 		// Now edit workB's local image (unsaved local work) and retry restore WITHOUT --force.
-		writeAtOffset(workBImagePath, 8192, 0x77);
+		editWorktree(workBImagePath, workB, 8192, 0x77);
 		const beforeBytes = readFileSync(workBImagePath);
 
 		await assert.rejects(
@@ -381,7 +387,7 @@ describe("snapshot restore, fork, security, and platform regressions", () => {
 			env: {},
 			snapshots,
 		});
-		writeAtOffset(init.imagePath, 4096, 0x55);
+		editWorktree(init.imagePath, workA, 4096, 0x55);
 		assert.equal((await saveSnapshot({ cwd: workA, chain: "c1", agentDir, env: {}, snapshots })).saved, true);
 
 		// Replace the mounted backing path with an unrelated image while keeping the marker at head.
@@ -431,7 +437,7 @@ describe("snapshot restore, fork, security, and platform regressions", () => {
 			env: {},
 			snapshots,
 		});
-		writeAtOffset(init.imagePath, 4096, 0x66);
+		editWorktree(init.imagePath, workA, 4096, 0x66);
 		assert.equal((await saveSnapshot({ cwd: workA, chain: "c1", agentDir, env: {}, snapshots })).saved, true);
 
 		const unhandled: unknown[] = [];
@@ -513,7 +519,7 @@ describe("snapshot restore, fork, security, and platform regressions", () => {
 			env: {},
 			snapshots: splitSnapshots,
 		});
-		writeAtOffset(init.imagePath, 4096, 0x88);
+		editWorktree(init.imagePath, workA, 4096, 0x88);
 
 		// Truncate the compact base object in external base storage while the local base cache stays warm.
 		const compactDiskPath = join(baseStoreDir, prepared.base.compactKey);

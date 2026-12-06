@@ -62,6 +62,12 @@ function writeAtOffset(filePath: string, offset: number, fillByte: number, lengt
 	writeFileSync(filePath, data);
 }
 
+/** An edit made through a mounted worktree: the image's bytes change, and so does a file in the folder. */
+function editWorktree(imagePath: string, mountPoint: string, offset: number, fillByte: number): void {
+	writeAtOffset(imagePath, offset, fillByte);
+	writeFileSync(join(mountPoint, "edited.txt"), `${offset}:${fillByte}\n`);
+}
+
 afterEach(() => {
 	while (tempDirs.length > 0) {
 		const dir = tempDirs.pop()!;
@@ -104,7 +110,7 @@ describe("snapshot security, encryption, bounds, and GC mark hardening", () => {
 			env: {},
 			snapshots,
 		});
-		writeAtOffset(init.imagePath, 4096, 0xaa);
+		editWorktree(init.imagePath, join(root, "work-a"), 4096, 0xaa);
 		const saved = await saveSnapshot({
 			cwd: join(root, "work-a"),
 			chain: "enc-chain",
@@ -300,10 +306,10 @@ describe("snapshot security, encryption, bounds, and GC mark hardening", () => {
 			env: {},
 			snapshots,
 		});
-		writeAtOffset(init.imagePath, 4096, 0x11);
+		editWorktree(init.imagePath, join(root, "work-a"), 4096, 0x11);
 		const s1 = await saveSnapshot({ cwd: join(root, "work-a"), chain: "c1", agentDir, env: {}, snapshots });
 		assert.equal(s1.saved, true);
-		writeAtOffset(init.imagePath, 4096, 0x22);
+		editWorktree(init.imagePath, join(root, "work-a"), 4096, 0x22);
 		const s2 = await saveSnapshot({ cwd: join(root, "work-a"), chain: "c1", agentDir, env: {}, snapshots });
 		assert.equal(s2.saved, true);
 		if (!s1.saved || !s2.saved) return;
