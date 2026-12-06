@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { chmodSync, cpSync, existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { zstdDecompressSync } from "node:zlib";
 import { afterEach, describe, test } from "vitest";
 import {
 	forkSnapshot,
@@ -45,6 +46,13 @@ async function twoGenerations() {
 	const gen2 = await saveSnapshot({ cwd: mountA, chain: SOURCE, ...common });
 	if (!gen2.saved) throw gen2.error;
 	return { sandbox, mock, snapshots, common, prepared, mountA, imageA: initA.imagePath, gen1, gen2 };
+}
+
+/** Every file under `root`, at any depth. */
+function storedFiles(root: string): string[] {
+	return readdirSync(root, { recursive: true, withFileTypes: true })
+		.filter((entry) => entry.isFile())
+		.map((entry) => join(entry.parentPath, entry.name));
 }
 
 function forkTempLeftovers(imageDir: string): string[] {
@@ -198,6 +206,49 @@ describe("forking a stored generation", () => {
 		});
 		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
 		assert.equal(woke.baseCacheHit, false);
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xa2));
+	});
+
+	test("a fork into another storage location copies none of the bytes that later saves replaced", async () => {
+		const env = await twoGenerations();
+		const replaced = Buffer.alloc(BLOCK, 0xa1);
+		const holds = (root: string, bytes: Buffer): boolean =>
+			storedFiles(root).some((file) => {
+				const stored = readFileSync(file);
+				const zstd = stored.subarray(0, 4).equals(Buffer.from([0x28, 0xb5, 0x2f, 0xfd]));
+				return (zstd ? zstdDecompressSync(stored) : stored).includes(bytes);
+			});
+		// Generation 2 stores only its new block 4 and keeps generation 1's block 4 below it.
+		assert.equal(holds(join(env.sandbox.storeDir, "data"), replaced), true);
+
+		const otherDir = join(env.sandbox.root, "fresh-store");
+		const other = { ...env.snapshots, storage: pathToFileURL(otherDir).toString() };
+		const forked = await forkSnapshot({
+			fromChain: SOURCE,
+			chain: "elsewhere",
+			fromSnapshots: env.snapshots,
+			snapshots: other,
+			agentDir: env.sandbox.agentDir,
+			env: {},
+		});
+
+		assert.equal(holds(join(otherDir, "data"), replaced), false);
+		const manifest = JSON.parse(readFileSync(join(otherDir, "manifests", `${forked.snapshotId}.json`), "utf8")) as {
+			diff: { buckets: { layers: { generation: number }[] }[] };
+		};
+		for (const bucket of manifest.diff.buckets)
+			assert.deepEqual(
+				bucket.layers.map((l) => l.generation),
+				[1],
+			);
+		const woke = await restoreSnapshot({
+			cwd: env.sandbox.mount("w"),
+			chain: "elsewhere",
+			snapshots: other,
+			agentDir: env.sandbox.agentDir,
+			env: {},
+		});
+		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
 		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xa2));
 	});
 

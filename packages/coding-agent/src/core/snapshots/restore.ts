@@ -36,7 +36,13 @@ import {
 	toOpenSnapshotObjectStoreOptions,
 } from "../snapshot-storage/index.js";
 import { ensureLocalBaseImage } from "./base-image.js";
-import { bucketDataObjects, reassembleBdiffFromBuckets, runBounded } from "./bdiff-chunks.js";
+import {
+	bucketDataObjects,
+	flattenBucket,
+	isWholeBucket,
+	reassembleBdiffFromBuckets,
+	runBounded,
+} from "./bdiff-chunks.js";
 import {
 	assertHeadMatchesManifest,
 	assertHistoryRecordMatchesManifest,
@@ -101,6 +107,8 @@ import {
 } from "./restore-slot.js";
 import {
 	type BlockdiffImageManifest,
+	type BlockdiffManifestBucket,
+	type BlockdiffManifestLayer,
 	type ForkSnapshotOptions,
 	type ForkSnapshotReport,
 	type RestoreSnapshotOptions,
@@ -2192,6 +2200,42 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 		await sweepStalePidTempEntries(tmpRoot, "fork-");
 		tempDir = await mkdtemp(join(tmpRoot, `fork-${await tempOwnerName()}-`));
 
+		// The fork's layers are generation 1 of its chain. A fork into another storage location gets each bucket made of
+		// several layers as one layer of the bucket's bytes: earlier layers can hold bytes that later saves replaced, and
+		// those must not reach a store that should hold only the forked generation.
+		const missingSourceObject = (key: string): SnapshotError =>
+			new SnapshotError({
+				code: "base-unavailable",
+				message: `Cannot fork chain "${options.fromChain}" generation ${sourceRecord.generation}: source object "${key}" is missing (it may have been pruned; retry the fork).`,
+				retryable: true,
+			});
+		const flattened = new Map<number, { readonly layer: BlockdiffManifestLayer; readonly filePath: string }>();
+		if (!sameStore) {
+			const flatDir = tempDir;
+			await runBounded(
+				sourceManifest.diff.buckets.filter((b) => !isWholeBucket(b)),
+				8,
+				async (bucket): Promise<void> => {
+					flattened.set(
+						bucket.bucket,
+						await flattenBucket(sourceStore, bucket, {
+							tempDir: flatDir,
+							compression: targetConfig.compression,
+							generation: 1,
+							signal: options.signal,
+							missingObjectError: missingSourceObject,
+						}),
+					);
+				},
+				options.signal,
+			);
+		}
+		const forkBuckets: BlockdiffManifestBucket[] = sourceManifest.diff.buckets.map((b) => {
+			const flat = flattened.get(b.bucket);
+			return { ...b, layers: flat ? [flat.layer] : b.layers.map((l) => ({ ...l, generation: 1 })) };
+		});
+		const flattenedFiles = new Map([...flattened.values()].map((f) => [f.layer.dataKey, f.filePath]));
+
 		const requiredObjects: { readonly key: string; readonly sha256: string; readonly size: number }[] = [
 			...(hasExternalBaseStore
 				? []
@@ -2202,7 +2246,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 							size: sourceManifest.base.compactBytes,
 						},
 					]),
-			...bucketDataObjects(sourceManifest.diff.buckets),
+			...bucketDataObjects(forkBuckets),
 		];
 		const uniqueObjects = [...new Map(requiredObjects.map((o) => [o.key, o])).values()];
 
@@ -2233,19 +2277,22 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 					});
 					return;
 				}
+				const flatPath = flattenedFiles.get(obj.key);
+				if (flatPath !== undefined) {
+					blobsToPublish.push({
+						sha256: obj.sha256,
+						size: obj.size,
+						source: { filePath: flatPath, size: obj.size },
+					});
+					return;
+				}
 				// Missing from target prefix: fetch & verify exact SHA-256 from source store, aborting if missing!
 				const tmpObjPath = join(tempDir!, `obj-${randomUUID()}.tmp`);
 				const found = await sourceStore.getToFile(obj.key, tmpObjPath, {
 					expectedSha256: obj.sha256,
 					signal: options.signal,
 				});
-				if (!found) {
-					throw new SnapshotError({
-						code: "base-unavailable",
-						message: `Cannot fork chain "${options.fromChain}" generation ${sourceRecord.generation}: source object "${obj.key}" is missing (it may have been pruned; retry the fork).`,
-						retryable: true,
-					});
-				}
+				if (!found) throw missingSourceObject(obj.key);
 				blobsToPublish.push({
 					sha256: obj.sha256,
 					size: obj.size,
@@ -2271,11 +2318,17 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 			createdAt,
 			forkedFrom,
 			history: [],
-			blobs: hasExternalBaseStore
-				? bucketDataObjects(sourceManifest.diff.buckets)
-						.map((o) => o.key)
-						.sort()
-				: sourceManifest.blobs,
+			diff: {
+				...sourceManifest.diff,
+				buckets: forkBuckets,
+				storedBytes: forkBuckets.reduce((sum, b) => sum + b.layers.reduce((s, l) => s + l.dataBytes, 0), 0),
+			},
+			blobs: [
+				...new Set([
+					...(hasExternalBaseStore ? [] : [sourceManifest.base.compactKey]),
+					...bucketDataObjects(forkBuckets).map((o) => o.key),
+				]),
+			].sort(),
 		};
 		validateImageManifest(forkedManifest, forkedSnapshotId);
 		const forkedManifestBytes = new TextEncoder().encode(JSON.stringify(forkedManifest));

@@ -70,6 +70,19 @@ describe("block digests kept for the head generation", () => {
 		}
 	});
 
+	test("a header that is JSON but not an object reads as no digests", async () => {
+		const dir = stateDir();
+		const path = join(dir, BLOCK_DIGESTS_FILENAME);
+		const body = Buffer.concat([digest("a"), digest("b"), digest("c")]);
+		for (const json of ["null", "7", '"snap-3"', "[]", "true"]) {
+			const header = Buffer.from(json, "utf8");
+			const length = Buffer.alloc(4);
+			length.writeUInt32LE(header.byteLength);
+			writeFileSync(path, Buffer.concat([Buffer.from("ATBLKD1\n", "ascii"), length, header, body]));
+			assert.equal(await readBlockDigests(dir, binding, ranges), undefined, json);
+		}
+	});
+
 	test("counts a partial last block as a block", () => {
 		assert.equal(blockCountOf([]), 0);
 		assert.equal(blockCountOf(ranges), 3);

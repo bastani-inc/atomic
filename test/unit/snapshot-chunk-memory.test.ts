@@ -71,7 +71,7 @@ describe("reassembling stored chunks", () => {
 					targetSize: 4 * chunkSize,
 					baseSize: 4 * chunkSize,
 					chunkSizeBytes: chunkSize,
-					buckets: chunks.map(bucketFromV3Chunk),
+					buckets: chunks.map((c) => bucketFromV3Chunk(c, 1)),
 					outBdiffPath: join(root, "out.bdiff"),
 				});
 				const growth = residentBytes("VmHWM") - rssBefore;

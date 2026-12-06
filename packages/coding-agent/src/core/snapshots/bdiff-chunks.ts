@@ -220,6 +220,36 @@ function sameRanges(a: readonly ImageRange[], b: readonly ImageRange[]): boolean
 	return a.length === b.length && a.every((r, i) => r.offset === b[i]!.offset && r.length === b[i]!.length);
 }
 
+/** True when every layer range ends inside an image of `imageBytes` bytes, and only a range ending at its end is partial. */
+function layersFitImage(layers: readonly BlockdiffManifestLayer[], imageBytes: number): boolean {
+	return layers.every((l) =>
+		l.ranges.every(
+			(r) =>
+				r.offset + r.length <= imageBytes && (r.length % BLOCK_SIZE === 0 || r.offset + r.length === imageBytes),
+		),
+	);
+}
+
+/**
+ * True when a layer added on top of the bucket's first layer was stored at or before `oldestKeptGeneration`. The
+ * bytes such a layer replaced are needed only by generations that are no longer kept, so the bucket is stored whole
+ * again and the generations still kept stop naming them.
+ */
+export function bucketCompactionDue(
+	bucket: BlockdiffManifestBucket,
+	oldestKeptGeneration: number | undefined,
+): boolean {
+	return (
+		oldestKeptGeneration !== undefined && bucket.layers.slice(1).some((l) => l.generation <= oldestKeptGeneration)
+	);
+}
+
+/** True when the bucket is one layer holding exactly its ranges: its stored object holds only the bucket's bytes. */
+export function isWholeBucket(bucket: BlockdiffManifestBucket): boolean {
+	const only = bucket.layers.length === 1 ? bucket.layers[0]! : undefined;
+	return only !== undefined && only.rawSha256 === bucket.rawSha256 && sameRanges(only.ranges, bucket.ranges);
+}
+
 function rangesOverlapWindow(ranges: readonly ImageRange[], start: number, end: number): boolean {
 	let lo = 0;
 	let hi = ranges.length;
@@ -307,7 +337,12 @@ async function readSlices(handle: FileHandle, slices: readonly BucketSlice[], ra
 async function storeLayer(
 	raw: Buffer,
 	ranges: readonly ImageRange[],
-	options: { readonly tempDir: string; readonly compression: SnapshotCompressionMode; readonly label: string },
+	options: {
+		readonly tempDir: string;
+		readonly compression: SnapshotCompressionMode;
+		readonly label: string;
+		readonly generation: number;
+	},
 ): Promise<{ readonly layer: BlockdiffManifestLayer; readonly filePath: string }> {
 	const rawSha256 = createHash("sha256").update(raw).digest("hex");
 	const stored =
@@ -328,6 +363,7 @@ async function storeLayer(
 			encoding: options.compression === "zstd" ? "zstd" : "none",
 			rawSha256,
 			rawBytes: raw.byteLength,
+			generation: options.generation,
 		},
 		filePath,
 	};
@@ -360,6 +396,10 @@ function cutPieces(rawBuf: Buffer, slices: readonly BucketSlice[], pieces: reado
  *   while it stays within {@link MAX_BUCKET_LAYERS} layers and its added layers hold no more than the bucket itself.
  * - Otherwise a bucket is read; one whose bytes and ranges equal the head bucket's is kept, any other is stored as one
  *   layer holding every range.
+ * - A head bucket is kept or added to only when its layers' ranges are valid ranges of this image: after the image
+ *   grows or shrinks, a bucket whose layers end past the new size, or end in a partial block before it, is stored again.
+ * - A head bucket that {@link bucketCompactionDue} names gets no added layer: a changed one is stored as one layer.
+ *   So does every bucket when this generation is itself the oldest kept, since its added layer would be due at once.
  */
 export async function planBucketLayers(
 	rawBdiffPath: string,
@@ -370,6 +410,10 @@ export async function planBucketLayers(
 		/** The head generation's buckets, when they were cut at the same `chunkSizeBytes`. */
 		readonly headBuckets?: readonly BlockdiffManifestBucket[];
 		readonly delta?: SnapshotDiffDelta;
+		/** The generation this save publishes; new layers record it. */
+		readonly generation: number;
+		/** The oldest generation still kept once this save is published, when `snapshots.keepGenerations` prunes older ones. */
+		readonly oldestKeptGeneration?: number;
 		readonly concurrency?: number;
 		readonly signal?: AbortSignal;
 	},
@@ -404,7 +448,8 @@ export async function planBucketLayers(
 			async ([bucket, slices]): Promise<PlannedBucket> => {
 				const ranges = slices.map((s) => s.range);
 				const rawBytes = slices.reduce((sum, s) => sum + s.range.length, 0);
-				const head = headByBucket.get(bucket);
+				const listed = headByBucket.get(bucket);
+				const head = listed && layersFitImage(listed.layers, header.targetSize) ? listed : undefined;
 				const bucketStart = bucket * chunkSize;
 				if (
 					delta &&
@@ -420,7 +465,13 @@ export async function planBucketLayers(
 				if (head && head.rawSha256 === rawSha256 && head.rawBytes === rawBytes && sameRanges(head.ranges, ranges)) {
 					return { bucket: head, newLayers: [], reusedFromHead: true, read: true };
 				}
-				if (head && delta && head.layers.length < MAX_BUCKET_LAYERS) {
+				if (
+					head &&
+					delta &&
+					head.layers.length < MAX_BUCKET_LAYERS &&
+					!bucketCompactionDue(head, options.oldestKeptGeneration) &&
+					!(options.oldestKeptGeneration !== undefined && options.generation <= options.oldestKeptGeneration)
+				) {
 					const merged = mergeRanges(ranges);
 					const covered = mergeRanges(
 						head.layers
@@ -439,6 +490,7 @@ export async function planBucketLayers(
 							tempDir: options.tempDir,
 							compression: options.compression,
 							label: String(bucket),
+							generation: options.generation,
 						});
 						return {
 							bucket: { bucket, ranges, rawSha256, rawBytes, layers: [...head.layers, patch.layer] },
@@ -452,6 +504,7 @@ export async function planBucketLayers(
 					tempDir: options.tempDir,
 					compression: options.compression,
 					label: String(bucket),
+					generation: options.generation,
 				});
 				return {
 					bucket: { bucket, ranges, rawSha256, rawBytes, layers: [full.layer] },
@@ -495,6 +548,7 @@ export async function materializeFullBucketLayer(
 		readonly chunkSizeBytes: number;
 		readonly tempDir: string;
 		readonly compression: SnapshotCompressionMode;
+		readonly generation: number;
 	},
 ): Promise<{ readonly layer: BlockdiffManifestLayer; readonly filePath: string }> {
 	const header = await readBdiffHeader(rawBdiffPath);
@@ -526,11 +580,118 @@ export async function materializeFullBucketLayer(
 		tempDir: options.tempDir,
 		compression: options.compression,
 		label: `rebuilt-${bucket.bucket}`,
+		generation: options.generation,
 	});
 }
 
-/** A Manifest v3 chunk read as a bucket with one layer. */
-export function bucketFromV3Chunk(chunk: BlockdiffManifestChunk): BlockdiffManifestBucket {
+/**
+ * Stores whole again, as one layer read from `rawBdiffPath`, every planned bucket kept from the head that
+ * {@link bucketCompactionDue} names. A save calls it once it knows it publishes a new generation, so a save that
+ * changes nothing reads nothing for it.
+ */
+export async function compactPlannedBuckets(
+	rawBdiffPath: string,
+	planned: readonly PlannedBucket[],
+	options: {
+		readonly chunkSizeBytes: number;
+		readonly tempDir: string;
+		readonly compression: SnapshotCompressionMode;
+		readonly generation: number;
+		readonly oldestKeptGeneration: number | undefined;
+		readonly concurrency?: number;
+		readonly signal?: AbortSignal;
+	},
+): Promise<PlannedBucket[]> {
+	const due = planned.filter((p) => bucketCompactionDue(p.bucket, options.oldestKeptGeneration));
+	if (due.length === 0) return [...planned];
+	const slicesByBucket = sliceBucketsOf(await readBdiffHeader(rawBdiffPath), options.chunkSizeBytes);
+	const compacted = new Map<number, PlannedBucket>();
+	const handle = await open(rawBdiffPath, "r");
+	try {
+		await runBounded(
+			due,
+			options.concurrency ?? 16,
+			async (p): Promise<void> => {
+				const slices = slicesByBucket.get(p.bucket.bucket) ?? [];
+				const ranges = slices.map((s) => s.range);
+				const rawBytes = slices.reduce((sum, s) => sum + s.range.length, 0);
+				const rawBuf =
+					sameRanges(ranges, p.bucket.ranges) && rawBytes === p.bucket.rawBytes
+						? await readSlices(handle, slices, rawBytes)
+						: undefined;
+				if (!rawBuf || createHash("sha256").update(rawBuf).digest("hex") !== p.bucket.rawSha256) {
+					throw new SnapshotError({
+						code: "changed-during-save",
+						message: `Bucket ${p.bucket.bucket} of the snapshot diff changed while it was saved; nothing was published.`,
+						retryable: true,
+					});
+				}
+				const whole = await storeLayer(rawBuf, ranges, {
+					tempDir: options.tempDir,
+					compression: options.compression,
+					label: `compacted-${p.bucket.bucket}`,
+					generation: options.generation,
+				});
+				compacted.set(p.bucket.bucket, {
+					bucket: { ...p.bucket, layers: [whole.layer] },
+					newLayers: [whole],
+					reusedFromHead: false,
+					read: true,
+				});
+			},
+			options.signal,
+		);
+	} finally {
+		await handle.close();
+	}
+	return planned.map((p) => compacted.get(p.bucket.bucket) ?? p);
+}
+
+/**
+ * Composes one bucket's layers, downloaded from `store`, into the bucket's bytes and stores them as one layer holding
+ * exactly the bucket's ranges: an object that holds no byte the bucket's own generation doesn't have.
+ */
+export async function flattenBucket(
+	store: SnapshotObjectStore,
+	bucket: BlockdiffManifestBucket,
+	options: {
+		readonly tempDir: string;
+		readonly compression: SnapshotCompressionMode;
+		readonly generation: number;
+		readonly signal?: AbortSignal;
+		readonly missingObjectError?: (key: string) => SnapshotError;
+	},
+): Promise<{ readonly layer: BlockdiffManifestLayer; readonly filePath: string }> {
+	const composedPath = join(options.tempDir, `flatten-${bucket.bucket}-${randomUUID()}.raw`);
+	const handle = await open(composedPath, "w+", 0o600);
+	const rawBuf = Buffer.alloc(bucket.rawBytes);
+	try {
+		await writeBucket(handle, 0, bucket, {
+			store,
+			scratchDir: options.tempDir,
+			...(options.signal ? { signal: options.signal } : {}),
+			...(options.missingObjectError ? { missingObjectError: options.missingObjectError } : {}),
+		});
+		let readTotal = 0;
+		while (readTotal < bucket.rawBytes) {
+			const { bytesRead } = await handle.read(rawBuf, readTotal, bucket.rawBytes - readTotal, readTotal);
+			if (bytesRead === 0) break;
+			readTotal += bytesRead;
+		}
+	} finally {
+		await handle.close();
+		await unlink(composedPath).catch(() => {});
+	}
+	return await storeLayer(rawBuf, bucket.ranges, {
+		tempDir: options.tempDir,
+		compression: options.compression,
+		label: `flat-${bucket.bucket}`,
+		generation: options.generation,
+	});
+}
+
+/** A Manifest v3 chunk of the manifest of `generation`, read as a bucket with one layer. */
+export function bucketFromV3Chunk(chunk: BlockdiffManifestChunk, generation: number): BlockdiffManifestBucket {
 	return {
 		bucket: chunk.bucket,
 		ranges: chunk.ranges,
@@ -545,6 +706,7 @@ export function bucketFromV3Chunk(chunk: BlockdiffManifestChunk): BlockdiffManif
 				encoding: chunk.encoding,
 				rawSha256: chunk.rawSha256,
 				rawBytes: chunk.rawBytes,
+				generation,
 			},
 		],
 	};
@@ -649,12 +811,18 @@ function startsOf(ranges: readonly BlockdiffChunkRange[]): number[] {
  * layers in order, each checked against its stored and uncompressed SHA-256, and writes the blocks each holds that lie
  * in the bucket's ranges, later layers over earlier ones. A bucket made of several layers is then read back and checked
  * against its `rawSha256`; a single layer holding exactly the bucket's ranges was already checked on the way in.
+ * A layer missing from storage fails with `missingObjectError` when given, or as `corrupt`.
  */
 export async function writeBucket(
 	output: FileHandle,
 	destOffset: number,
 	bucket: BlockdiffManifestBucket,
-	context: { readonly store: SnapshotObjectStore; readonly scratchDir: string; readonly signal?: AbortSignal },
+	context: {
+		readonly store: SnapshotObjectStore;
+		readonly scratchDir: string;
+		readonly signal?: AbortSignal;
+		readonly missingObjectError?: (key: string) => SnapshotError;
+	},
 ): Promise<void> {
 	const bucketStarts = startsOf(bucket.ranges);
 	for (const layer of bucket.layers) {
@@ -697,22 +865,17 @@ export async function writeBucket(
 			context.signal,
 		);
 		if (!found) {
-			throw new SnapshotError({
-				code: "corrupt",
-				message: `Snapshot chunk "${layer.dataKey}" (bucket ${bucket.bucket}) is missing from storage.`,
-				retryable: false,
-			});
+			throw (
+				context.missingObjectError?.(layer.dataKey) ??
+				new SnapshotError({
+					code: "corrupt",
+					message: `Snapshot chunk "${layer.dataKey}" (bucket ${bucket.bucket}) is missing from storage.`,
+					retryable: false,
+				})
+			);
 		}
 	}
-	const only = bucket.layers.length === 1 ? bucket.layers[0]! : undefined;
-	if (
-		only &&
-		only.rawSha256 === bucket.rawSha256 &&
-		only.ranges.length === bucket.ranges.length &&
-		only.ranges.every((r, i) => r.offset === bucket.ranges[i]!.offset && r.length === bucket.ranges[i]!.length)
-	) {
-		return;
-	}
+	if (isWholeBucket(bucket)) return;
 	const check = createHash("sha256");
 	const readBuf = Buffer.allocUnsafe(Math.min(CHECK_READ_BYTES, Math.max(4096, bucket.rawBytes)));
 	let checked = 0;
@@ -907,7 +1070,12 @@ export function assertBucketShape(bucket: BlockdiffManifestBucket, prevBucket: n
 		throw corruptBucket(bucket.bucket, `rawBytes (${bucket.rawBytes}) does not match its ranges (${sumLen})`);
 	}
 	let layerRawTotal = 0;
+	let previousGeneration = 1;
 	for (const l of bucket.layers) {
+		if (!Number.isSafeInteger(l.generation) || l.generation < previousGeneration) {
+			throw corruptBucket(bucket.bucket, `has layers out of generation order (${String(l.generation)})`);
+		}
+		previousGeneration = l.generation;
 		const layerLen = assertSortedRangesInBucket(bucket.bucket, l.ranges, bucketStart, bucketEnd, "layer");
 		if (l.ranges.length === 0 || layerLen !== l.rawBytes) {
 			throw corruptBucket(bucket.bucket, `has a layer whose rawBytes (${l.rawBytes}) does not match its ranges`);

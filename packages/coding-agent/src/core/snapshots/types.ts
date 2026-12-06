@@ -477,6 +477,8 @@ export interface BlockdiffManifestLayer {
 	readonly rawSha256: string;
 	/** Uncompressed byte length: the sum of the range lengths. */
 	readonly rawBytes: number;
+	/** The generation of this chain whose save stored the layer (generation 1 for every layer of a fork). */
+	readonly generation: number;
 }
 
 /**

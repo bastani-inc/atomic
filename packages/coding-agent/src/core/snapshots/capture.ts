@@ -54,7 +54,9 @@ import {
 import {
 	bucketDataObjects,
 	bucketFromV3Chunk,
+	compactPlannedBuckets,
 	diffContentSha256,
+	isWholeBucket,
 	materializeFullBucketLayer,
 	mergeRanges,
 	planBucketLayers,
@@ -982,7 +984,7 @@ function validateManifestDiff(
 			const sum = validRangesBytes(chunk.ranges, start, end, manifest.imageBytes);
 			if (sum === undefined) failCorrupt("chunk range is misaligned, overlapping, or out of bucket/image bounds");
 			if (sum !== chunk.rawBytes) failCorrupt("chunk rawBytes does not match sum of range lengths");
-			buckets.push(bucketFromV3Chunk(chunk));
+			buckets.push(bucketFromV3Chunk(chunk, manifest.generation));
 		}
 	} else {
 		buckets = [];
@@ -1008,9 +1010,19 @@ function validateManifestDiff(
 				failCorrupt(`a bucket must have 1 to ${MAX_BUCKET_LAYERS} layers`);
 			}
 			let layerRawTotal = 0;
+			let previousGeneration = 1;
 			for (const layer of bucket.layers as Partial<BlockdiffManifestLayer>[]) {
 				const problem = storedObjectProblem(layer, chunkSizeBytes);
 				if (problem !== undefined) failCorrupt(`layer entry ${problem}`);
+				if (
+					typeof layer.generation !== "number" ||
+					!Number.isSafeInteger(layer.generation) ||
+					layer.generation < previousGeneration ||
+					layer.generation > manifest.generation
+				) {
+					failCorrupt("a layer's generation is out of order or newer than the manifest");
+				}
+				previousGeneration = layer.generation as number;
 				const layerSum = validRangesBytes(layer.ranges, start, end, manifest.imageBytes);
 				if (layerSum === undefined)
 					failCorrupt("layer range is misaligned, overlapping, or out of bucket/image bounds");
@@ -2543,12 +2555,17 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		const delta = headDigests
 			? deltaFromBlockDigests(diffHeader.ranges, diffDigests, headRanges, headDigests)
 			: undefined;
+		// With snapshots.keepGenerations, the generations older than the last keepGenerations are pruned by this save.
+		const oldestKeptGeneration =
+			config.keepGenerations !== undefined ? nextGenNumber - config.keepGenerations + 1 : undefined;
 		const plan = await planBucketLayers(rawBdiffPath, {
 			tempDir,
 			chunkSizeBytes: config.chunkSizeBytes,
 			compression: config.compression,
 			...(headBuckets ? { headBuckets } : {}),
 			...(delta ? { delta } : {}),
+			generation: nextGenNumber,
+			...(oldestKeptGeneration !== undefined ? { oldestKeptGeneration } : {}),
 			concurrency: 16,
 			signal: options.signal,
 		});
@@ -2662,11 +2679,26 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			}
 		}
 
-		if (plan.totalStoredBytes > config.maxDiffBytes) {
+		// This save publishes a new generation: a bucket whose added layers replaced bytes that only generations no longer
+		// kept need is stored whole again.
+		const plannedBuckets = await compactPlannedBuckets(rawBdiffPath, plan.buckets, {
+			chunkSizeBytes: config.chunkSizeBytes,
+			tempDir,
+			compression: config.compression,
+			generation: nextGenNumber,
+			oldestKeptGeneration,
+			concurrency: 16,
+			signal: options.signal,
+		});
+		const plannedStoredBytes = plannedBuckets.reduce(
+			(sum, p) => sum + p.bucket.layers.reduce((layerSum, l) => layerSum + l.dataBytes, 0),
+			0,
+		);
+		if (plannedStoredBytes > config.maxDiffBytes) {
 			throw new SnapshotError({
 				code: "image-too-large",
 				message:
-					`Chunked snapshot diff is ${formatBytesHuman(plan.totalStoredBytes)}, exceeding snapshots.maxDiffBytes ` +
+					`Chunked snapshot diff is ${formatBytesHuman(plannedStoredBytes)}, exceeding snapshots.maxDiffBytes ` +
 					`(${formatBytesHuman(config.maxDiffBytes)}, ${config.maxDiffBytesSource}). Raise snapshots.maxDiffBytes to allow larger snapshots.`,
 				retryable: false,
 			});
@@ -2740,10 +2772,10 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 
 		// 2. Layers re-stamp / upload. Every layer kept from an earlier generation is re-stamped; a bucket with a layer no
 		// longer in storage is stored again as one layer read from this diff.
-		const finalBuckets: BlockdiffManifestBucket[] = plan.buckets.map((p) => p.bucket);
-		const newLayerKeys = new Set(plan.buckets.flatMap((p) => p.newLayers.map((n) => n.layer.dataKey)));
+		const finalBuckets: BlockdiffManifestBucket[] = plannedBuckets.map((p) => p.bucket);
+		const newLayerKeys = new Set(plannedBuckets.flatMap((p) => p.newLayers.map((n) => n.layer.dataKey)));
 		const keptLayers = new Map<string, BlockdiffManifestLayer>();
-		for (const p of plan.buckets) {
+		for (const p of plannedBuckets) {
 			for (const l of p.bucket.layers) if (!newLayerKeys.has(l.dataKey)) keptLayers.set(l.dataKey, l);
 		}
 		const missingLayerKeys = new Set<string>();
@@ -2767,7 +2799,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		);
 		const rebuiltBuckets = new Set<number>();
 		await runBounded(
-			plan.buckets
+			plannedBuckets
 				.map((p, idx) => ({ p, idx }))
 				.filter(({ p }) => p.bucket.layers.some((l) => missingLayerKeys.has(l.dataKey))),
 			16,
@@ -2776,6 +2808,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					chunkSizeBytes: config.chunkSizeBytes,
 					tempDir: tempDir!,
 					compression: config.compression,
+					generation: nextGenNumber,
 				});
 				finalBuckets[idx] = { ...p.bucket, layers: [rebuilt.layer] };
 				rebuiltBuckets.add(idx);
@@ -2783,7 +2816,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			},
 			options.signal,
 		);
-		for (const [idx, p] of plan.buckets.entries()) {
+		for (const [idx, p] of plannedBuckets.entries()) {
 			if (rebuiltBuckets.has(idx)) continue;
 			for (const n of p.newLayers) addBlobToPublish(n.layer.dataSha256, n.layer.dataBytes, n.filePath);
 		}
@@ -2798,16 +2831,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				stampMs,
 				rebuildPath: async () => {
 					// A layer holding a whole unchanged bucket is rebuilt from this diff; a patch layer holds older bytes.
-					const whole = finalBuckets.find(
-						(b) =>
-							b.layers.length === 1 &&
-							b.layers[0]!.dataKey === key &&
-							b.layers[0]!.rawSha256 === b.rawSha256 &&
-							b.layers[0]!.ranges.length === b.ranges.length &&
-							b.layers[0]!.ranges.every(
-								(r, i) => r.offset === b.ranges[i]!.offset && r.length === b.ranges[i]!.length,
-							),
-					);
+					const whole = finalBuckets.find((b) => isWholeBucket(b) && b.layers[0]!.dataKey === key);
 					if (!whole) {
 						throw new SnapshotError({
 							code: "unreachable",
@@ -2820,6 +2844,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							chunkSizeBytes: config.chunkSizeBytes,
 							tempDir: tempDir!,
 							compression: layer.encoding,
+							generation: layer.generation,
 						})
 					).filePath;
 				},

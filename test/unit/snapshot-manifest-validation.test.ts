@@ -825,6 +825,12 @@ describe("stored manifest validation", () => {
 		const { store, manifest } = await realManifests();
 		const diff = manifest.diff as { buckets: Json[] };
 		const layerKeys = [...new Set(diff.buckets.flatMap((b) => (b.layers as Json[]).map((l) => l.dataKey as string)))];
+		// A fork is generation 1 of its chain, and so is every layer it names.
+		const generationOne = patch(
+			manifest,
+			"diff.buckets",
+			diff.buckets.map((b) => ({ ...b, layers: (b.layers as Json[]).map((l) => ({ ...l, generation: 1 })) })),
+		);
 		const accepted: Json[] = [
 			patch(manifest, "history", undefined),
 			patch(manifest, "history", []),
@@ -834,7 +840,7 @@ describe("stored manifest validation", () => {
 			patch(manifest, "base.envHash", "e".repeat(256)),
 			patch(manifest, "blobs", [...layerKeys].reverse()),
 			patch(manifest, "rolledBackFromGeneration", 1),
-			patch(patch(patch(manifest, "history", undefined), "generation", 1), "forkedFrom", {
+			patch(patch(patch(generationOne, "history", undefined), "generation", 1), "forkedFrom", {
 				chain: "other-chain",
 				generation: 4,
 				snapshotId: "snap-x",
