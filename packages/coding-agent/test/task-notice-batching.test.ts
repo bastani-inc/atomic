@@ -149,12 +149,16 @@ test("a partial batch write still delivers every saved notice to the model (#534
 		await host.observeAgentLaunch(started.value.taskId, { kind: "background" });
 	};
 	for (const name of ["a", "b", "c"]) await start(name);
-	const manager = harness.sessionManager;
-	const append = manager.appendCustomMessageEntry.bind(manager);
+	// The first store write that carries notices fails. Notices admitted together share that write, so it saves none
+	// of them; on a store that saves them one at a time it saves those before the failed one.
+	const store = harness.sessionManager.getSessionStore();
+	const append = store.append.bind(store);
 	let noticeWrites = 0;
-	vi.spyOn(manager, "appendCustomMessageEntry").mockImplementation(async (...args) => {
-		if (args[0] === TASK_COMPLETION_MESSAGE_TYPE && ++noticeWrites === 2)
-			throw new Error("SQLITE_BUSY: database is locked");
+	vi.spyOn(store, "append").mockImplementation(async (...args) => {
+		const carriesNotice = args[1].some(
+			(entry) => entry.type === "custom_message" && entry.customType === TASK_COMPLETION_MESSAGE_TYPE,
+		);
+		if (carriesNotice && ++noticeWrites === 1) throw new Error("SQLITE_BUSY: database is locked");
 		return append(...args);
 	});
 

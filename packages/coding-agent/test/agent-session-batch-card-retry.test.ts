@@ -52,18 +52,43 @@ async function childHarness(sessionManager: SessionManager): Promise<Harness> {
 	return harness;
 }
 
-function failThirdCardOnce(manager: SessionManager): Error {
-	const append = manager.appendCustomMessageEntry.bind(manager);
-	const failure = new SessionConflictError(manager.getSessionId(), 0, 1);
+/**
+ * Fail, once, the store write that carries the third card. A batch saves its cards in one write, so that write carries
+ * all of them and saves none; cards saved one by one lose only the third.
+ */
+function failThirdCardWriteOnce(manager: SessionManager): Error {
+	const store = manager.getSessionStore();
+	const append = store.append.bind(store);
+	const failure = new Error("SQLITE_BUSY: database is locked");
 	let failed = false;
-	vi.spyOn(manager, "appendCustomMessageEntry").mockImplementation(async (...args) => {
-		if (args[0] === CARD_TYPE && args[1] === CONTENTS[2] && !failed) {
+	vi.spyOn(store, "append").mockImplementation(async (...args) => {
+		const carriesThird = args[1].some(
+			(entry) => entry.type === "custom_message" && entry.customType === CARD_TYPE && entry.content === CONTENTS[2],
+		);
+		if (carriesThird && !failed) {
 			failed = true;
 			throw failure;
 		}
 		return append(...args);
 	});
 	return failure;
+}
+
+/**
+ * Save the batch's first two cards, without their model-facing turns, as a version that saved a batch's cards one at a
+ * time left them when the third card's write failed: each card under the key its place in the batch gives it.
+ */
+async function saveFirstTwoCards(manager: SessionManager): Promise<void> {
+	for (const [index, content] of CONTENTS.slice(0, 2).entries())
+		await manager.appendCustomMessageEntry(
+			CARD_TYPE,
+			content,
+			true,
+			undefined,
+			true,
+			{ delivery: "steer" },
+			`${sharedOptions.stageAdmissionKey}#${index}`,
+		);
 }
 
 function assertCardsSavedOnce(manager: SessionManager): void {
@@ -105,11 +130,11 @@ async function assertNoReplayOnReopen(
 	}
 }
 
-test("a shared-key batch retries its third-card write without duplicating an earlier card or model input (#5318)", async () => {
+test("a shared-key batch whose card write failed is retried without duplicating a card or model input (#5318)", async () => {
 	const store = new MemorySessionStore();
 	const manager = await SessionManager.create(store, process.cwd());
 	const harness = await childHarness(manager);
-	const failure = failThirdCardOnce(manager);
+	const failure = failThirdCardWriteOnce(manager);
 	await assert.rejects(harness.session.sendCustomMessages(messages, sharedOptions), (error) => error === failure);
 	await harness.session.sendCustomMessages(messages, sharedOptions);
 	assertCardsSavedOnce(manager);
@@ -123,9 +148,7 @@ test("a shared-key batch retries its third-card write without duplicating an ear
 test("reopening a partially saved batch admits its missing card without replaying completed prefix cards (#5318)", async () => {
 	const store = new MemorySessionStore();
 	const manager = await SessionManager.create(store, process.cwd());
-	const first = await childHarness(manager);
-	const failure = failThirdCardOnce(manager);
-	await assert.rejects(first.session.sendCustomMessages(messages, sharedOptions), (error) => error === failure);
+	await saveFirstTwoCards(manager);
 	const reopened = await childHarness(await SessionManager.open(store, manager.getSessionId()));
 	answerMessages(reopened);
 	assert.equal((await reopened.session.startPendingRecovery()).replayed, 2, "the saved prefix remains recoverable");
@@ -177,7 +200,7 @@ async function sendDetachedBatch(harness: Harness): Promise<unknown> {
 test("an unprotected batch waiting on detached results rejects a failed card admission instead of acknowledging it (#5318)", async () => {
 	const manager = SessionManager.inMemory();
 	const harness = await detachedHarness(manager);
-	const failure = failThirdCardOnce(manager);
+	const failure = failThirdCardWriteOnce(manager);
 	assert.equal(await sendDetachedBatch(harness), failure, "the producer must see the rejected admission");
 });
 
@@ -185,7 +208,7 @@ test("retrying a detached batch schedules one model-facing reconciliation per sa
 	const store = new MemorySessionStore();
 	const manager = await SessionManager.create(store, process.cwd());
 	const harness = await detachedHarness(manager);
-	failThirdCardOnce(manager);
+	failThirdCardWriteOnce(manager);
 	await sendDetachedBatch(harness);
 	assert.deepEqual(
 		manager
@@ -193,7 +216,8 @@ test("retrying a detached batch schedules one model-facing reconciliation per sa
 			.flatMap((entry) =>
 				entry.type === "custom_message" && entry.customType === CARD_TYPE ? [entry.content] : [],
 			),
-		CONTENTS.slice(0, 2),
+		[],
+		"the failed write saved none of the batch's cards",
 	);
 	assertConsumedOnce(harness, []);
 	assert.equal(await sendDetachedBatch(harness), undefined);
@@ -278,6 +302,22 @@ test("concurrent retries of the same protected batch save and reconcile each car
 	} finally {
 		unsubscribe();
 	}
+});
+
+test("two overlapping batch retries, at once after a failed write, save each card once (#5318)", async () => {
+	const store = new MemorySessionStore();
+	const manager = await SessionManager.create(store, process.cwd());
+	const harness = await childHarness(manager);
+	const keys = { triggerTurn: true, persistWhenStreaming: true, stageAdmissionKeys: ["k0", "k1", "k2"] };
+	const failure = failThirdCardWriteOnce(manager);
+	await assert.rejects(harness.session.sendCustomMessages(messages, keys), (error) => error === failure);
+	// Each retry reads the store again for the failed write before it writes. The second reads it before the first has
+	// written, so it must see that the first is writing its cards rather than save them a second time.
+	await Promise.all([
+		harness.session.sendCustomMessages(messages, keys),
+		harness.session.sendCustomMessages(messages.slice(0, 2), { ...keys, stageAdmissionKeys: ["k0", "k1"] }),
+	]);
+	assertCardsSavedOnce(manager);
 });
 
 test.each(["single", "batch"] as const)(
@@ -378,9 +418,7 @@ test.each(["held", "protected"] as const)(
 test("an ordinary batch retry after reopening skips a saved prefix without losing its unsaved tail (#5318)", async () => {
 	const store = new MemorySessionStore();
 	const manager = await SessionManager.create(store, process.cwd());
-	const first = await childHarness(manager);
-	const failure = failThirdCardOnce(manager);
-	await assert.rejects(first.session.sendCustomMessages(messages, sharedOptions), (error) => error === failure);
+	await saveFirstTwoCards(manager);
 	const reopened = await childHarness(await SessionManager.open(store, manager.getSessionId()));
 	const contexts: string[] = [];
 	reopened.setResponses(
@@ -568,7 +606,7 @@ test("reopening a partial excluded batch displays only its missing card on retry
 	const store = new MemorySessionStore();
 	const manager = await SessionManager.create(store, process.cwd());
 	const first = await childHarness(manager);
-	const failure = failThirdCardOnce(manager);
+	const failure = failThirdCardWriteOnce(manager);
 	const options = { ...sharedOptions, excludeFromContext: true };
 	await assert.rejects(first.session.sendCustomMessages(messages, options), (error) => error === failure);
 	const reopened = await childHarness(await SessionManager.open(store, manager.getSessionId()));

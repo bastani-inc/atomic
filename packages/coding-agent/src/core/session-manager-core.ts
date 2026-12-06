@@ -2670,6 +2670,45 @@ export class SessionManager {
 		});
 	}
 
+	/**
+	 * @internal Append `entries` as custom message entries along the leaf, in order, in one store write: the session holds
+	 * all of them or none. Returns their ids. A caller with many cards pays one write, not one per card (#7111).
+	 */
+	appendCustomMessageEntries(
+		entries: readonly {
+			readonly customType: string;
+			readonly content: string | (TextContent | ImageContent)[];
+			readonly display: boolean;
+			readonly details?: unknown;
+			readonly excludeFromContext?: boolean;
+			readonly protectedReconciliation?: { delivery: "steer" | "followUp" };
+			readonly stageAdmissionKey?: string;
+		}[],
+	): Promise<string[]> {
+		return this.runAppend(async () => {
+			if (entries.length === 0) return [];
+			const prepared: SessionEntry[] = [];
+			const ids = new Set<string>();
+			const taken = { has: (id: string) => ids.has(id) || this.byId.has(id), preferFullIds: !this.hasFullHistory() };
+			for (const entry of entries) {
+				const created = createCustomMessageEntry(
+					entry.customType,
+					entry.content,
+					entry.display,
+					entry.details,
+					entry.excludeFromContext,
+					entry.protectedReconciliation,
+					taken,
+					prepared.at(-1)?.id ?? this.leafId,
+					entry.stageAdmissionKey,
+				);
+				ids.add(created.id);
+				prepared.push(created);
+			}
+			return (await this._appendEntries(prepared)).map((entry) => entry.id);
+		});
+	}
+
 	async readEntry(id: string): Promise<SessionEntry | undefined> {
 		const held = this.byId.get(id);
 		if (held) return held;
