@@ -489,10 +489,11 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 		assert.deepEqual(readdirSync(join(dir, "images")), ["base.img"]);
 	});
 
-	test("formats with the older options before xfsprogs 5.19 and the pinned ones from it, asking mkfs once per process", async () => {
+	test("chooses the format arguments by the reported xfsprogs version, before 5.19 or from it, asking mkfs once per process", async () => {
 		assert.equal(await fakesAnswer(), true);
 		const dir = makeTempDir();
-		// What xfsprogs before 5.19 understands: no `-i nrext64=0`.
+		// The arguments for a version before 5.19: the pinned ones without `nrext64=0`, which 5.19 added. This checks
+		// which arguments are chosen, not that every older mkfs understands them.
 		const older = [
 			"-f",
 			"-q",
