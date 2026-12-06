@@ -22,12 +22,18 @@ import { ensurePrivateStateFolder } from "./private-state.js";
 import { SnapshotError } from "./types.js";
 
 export interface RestoreSlotLock {
+	/** Releases the lock once what it keeps about its holder is gone. */
+	release(): Promise<void>;
+}
+
+/** An operating-system advisory lock, released at once. */
+interface NativeLock {
 	release(): void;
 }
 
 interface NativeRestoreSlot {
 	renameNoReplaceAsync(from: string, to: string): Promise<boolean>;
-	tryAdvisoryLockAsync(path: string, waitMs: number): Promise<RestoreSlotLock | null>;
+	tryAdvisoryLockAsync(path: string, waitMs: number): Promise<NativeLock | null>;
 }
 
 let cachedNative: NativeRestoreSlot | undefined;
@@ -68,7 +74,7 @@ interface WorktreeLockHolder extends ProcessRecord {
 	readonly operation: WorktreeOperation;
 }
 
-async function tryLockFile(lockPath: string, target: string): Promise<RestoreSlotLock | null> {
+async function tryLockFile(lockPath: string, target: string): Promise<NativeLock | null> {
 	await ensurePrivateStateFolder(dirname(lockPath));
 	try {
 		return await nativeRestoreSlot().tryAdvisoryLockAsync(lockPath, 0);
@@ -85,7 +91,7 @@ async function tryLockFile(lockPath: string, target: string): Promise<RestoreSlo
 async function lockFile(lockPath: string, target: string, busyMessage: string): Promise<RestoreSlotLock> {
 	const lock = await tryLockFile(lockPath, target);
 	if (lock === null) throw new SnapshotError({ code: "busy", message: busyMessage, retryable: true });
-	return lock;
+	return { release: async () => lock.release() };
 }
 
 /** The process the holder file of `stateDir` names, while it may still run. */
@@ -142,10 +148,11 @@ export async function lockWorktree(
 	// Only a refusal reads it, to say who holds the worktree, and names the process only while it may still run.
 	await writeFile(holderPath, JSON.stringify(holder), { mode: 0o600 }).catch(() => {});
 	return {
-		release() {
-			// Removed as the lock is released, so it never names a process that holds the worktree no longer. Should the
-			// removal land after the next holder wrote its own, a refusal meanwhile names no process.
-			void unlink(holderPath).catch(() => {});
+		async release() {
+			// Removed before the lock is released, so it never names a process that holds the worktree no longer, and the
+			// next holder's file, written once it holds the lock, is never the one removed. Between the two, a refusal names
+			// no process; a process killed there releases the lock with it.
+			await unlink(holderPath).catch(() => {});
 			lock.release();
 		},
 	};
@@ -184,13 +191,13 @@ export async function lockRestoreSlot(
 			`Another restore into "${targetImagePath}" is running. Wait for it to finish, then retry.`,
 		);
 		return {
-			release() {
-				imageLock.release();
-				worktreeLock?.release();
+			async release() {
+				await imageLock.release();
+				await worktreeLock?.release();
 			},
 		};
 	} catch (error) {
-		worktreeLock?.release();
+		await worktreeLock?.release();
 		throw error;
 	}
 }

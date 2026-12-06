@@ -1563,7 +1563,7 @@ export async function initSnapshotWorktreeInternal(
 			baseCacheHit: ensured.cacheHit,
 		};
 	} finally {
-		worktreeLock?.release();
+		await worktreeLock?.release();
 		await baseStore.close();
 	}
 }
@@ -2934,7 +2934,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
 		if (baseStore && baseStore !== store) await baseStore.close().catch(() => {});
 		if (store) await store.close().catch(() => {});
-		worktreeLock?.release();
+		await worktreeLock?.release();
 	}
 }
 
