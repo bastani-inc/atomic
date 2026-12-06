@@ -16,7 +16,7 @@ on:
         default: 20
         type: number
       minutes:
-        description: Length of the run in minutes (6-120)
+        description: Length of the run in minutes (6-30)
         required: true
         default: 10
         type: number
@@ -39,10 +39,27 @@ jobs:
     name: delivery-smoke (linux-x64)
     if: ${{ github.repository == 'bastani-inc/atomic' && !github.event.pull_request.draft }}
     runs-on: namespace-profile-atomic-ci-linux-amd64-8x16;overrides.cache-tag=bastani-inc.atomic.ci.delivery-smoke.linux-amd64
-    # The release-archive build (1 to 3 minutes warm, up to about 10 on a cold native cache) plus a 10-minute run with
-    # its import and teardown (about 11 minutes), with room for a longer dispatched run.
-    timeout-minutes: 45
+    # The release-archive build (1 to 3 minutes warm, up to about 15 on a cold native cache), setup, and the run with
+    # its import and teardown (the run's minutes plus about 1): a dispatched run of up to 30 minutes still finishes and
+    # publishes its verdict.
+    timeout-minutes: 60
     steps:
+      # Checked before the build, so a dispatch the job can't finish fails at once. smoke.ts checks both again.
+      - name: Check the dispatch inputs
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          CHILDREN: ${{ inputs.children }}
+          MINUTES: ${{ inputs.minutes }}
+        run: |
+          if ! [[ "$CHILDREN" =~ ^[0-9]+$ ]] || (( CHILDREN < 1 || CHILDREN > 200 )); then
+            echo "::error::children must be a whole number from 1 to 200, not $CHILDREN"
+            exit 1
+          fi
+          if ! [[ "$MINUTES" =~ ^[0-9]+$ ]] || (( MINUTES < 6 || MINUTES > 30 )); then
+            echo "::error::minutes must be a whole number from 6 to 30 in CI, not $MINUTES: the job stops after 60 minutes, build included"
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

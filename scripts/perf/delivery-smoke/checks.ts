@@ -81,7 +81,7 @@ export interface SteerEvidence {
 	readonly firstSeenAfterToolResultMs: number | null;
 }
 
-export interface IntercomEvidence {
+export interface IntercomEvidence extends IntercomLoss {
 	readonly parentDuplicates: number;
 	readonly parentOutOfOrder: number;
 	readonly childBroadcastDuplicates: number;
@@ -90,6 +90,62 @@ export interface IntercomEvidence {
 	readonly broadcastsSeen: number;
 	/** Progress messages whose sender was told they were not delivered: allowed, since the sender knows. */
 	readonly progressNotDelivered: number;
+}
+
+/** D3: how long a message may take to arrive while its recipient keeps working. */
+export const DELIVERY_WINDOW_MS = 60_000;
+/** D3: a subagent that started this soon before a broadcast may not be one of its recipients yet. */
+export const RECIPIENT_MARGIN_MS = 10_000;
+
+/** What the scripted model saw of the Intercom traffic: what was sent, and what each recipient's transcript held. */
+export interface IntercomTraffic {
+	readonly broadcasts: readonly { readonly seq: number; readonly sentAt: number }[];
+	readonly children: readonly {
+		readonly firstRequestAt: number;
+		readonly lastRequestAt: number;
+		readonly broadcastsSeen: ReadonlySet<number>;
+	}[];
+	readonly progress: readonly {
+		readonly id: string;
+		readonly sentAt: number;
+		readonly reportedNotDelivered: boolean;
+	}[];
+	readonly parentLastRequestAt: number;
+	readonly progressSeenByParent: ReadonlySet<string>;
+}
+
+export interface IntercomLoss {
+	readonly broadcastsExpected: number;
+	readonly broadcastsMissing: number;
+	readonly progressExpected: number;
+	readonly progressMissing: number;
+}
+
+/**
+ * Messages that never arrived. A broadcast is expected in a subagent's transcript when the subagent started at least
+ * {@link RECIPIENT_MARGIN_MS} before it was sent and still sent a request {@link DELIVERY_WINDOW_MS} or more after.
+ * A progress message is expected in the main session's transcript when the main session sent a request
+ * {@link DELIVERY_WINDOW_MS} or more after it, unless its sender was told it wasn't delivered.
+ */
+export function countIntercomLoss(traffic: IntercomTraffic): IntercomLoss {
+	let broadcastsExpected = 0;
+	let broadcastsMissing = 0;
+	for (const broadcast of traffic.broadcasts) {
+		for (const child of traffic.children) {
+			if (child.firstRequestAt > broadcast.sentAt - RECIPIENT_MARGIN_MS) continue;
+			if (child.lastRequestAt < broadcast.sentAt + DELIVERY_WINDOW_MS) continue;
+			broadcastsExpected++;
+			if (!child.broadcastsSeen.has(broadcast.seq)) broadcastsMissing++;
+		}
+	}
+	let progressExpected = 0;
+	let progressMissing = 0;
+	for (const message of traffic.progress) {
+		if (message.reportedNotDelivered || traffic.parentLastRequestAt < message.sentAt + DELIVERY_WINDOW_MS) continue;
+		progressExpected++;
+		if (!traffic.progressSeenByParent.has(message.id)) progressMissing++;
+	}
+	return { broadcastsExpected, broadcastsMissing, progressExpected, progressMissing };
 }
 
 export interface HeapSample {
@@ -231,23 +287,26 @@ function checkSteers(steer: SteerEvidence | undefined, bounds: Bounds): CheckRes
 }
 
 function checkIntercom(intercom: IntercomEvidence | undefined): CheckResult {
-	const title = "Intercom messages arrive once each, in order";
+	const title = "Intercom messages arrive, once each and in order";
 	if (intercom === undefined) return { name: "D3", title, pass: false, detail: "no intercom counts were recorded" };
 	const faults =
 		intercom.parentDuplicates +
 		intercom.parentOutOfOrder +
 		intercom.childBroadcastDuplicates +
-		intercom.childBroadcastOutOfOrder;
-	const pass = faults === 0 && intercom.broadcastsSent > 0 && intercom.broadcastsSeen > 0;
+		intercom.childBroadcastOutOfOrder +
+		intercom.broadcastsMissing +
+		intercom.progressMissing;
+	const pass = faults === 0 && intercom.broadcastsExpected > 0 && intercom.progressExpected > 0;
 	return {
 		name: "D3",
 		title,
 		pass,
 		detail:
-			`broadcasts sent ${intercom.broadcastsSent}, seen by subagents ${intercom.broadcastsSeen}; ` +
-			`progress messages duplicated ${intercom.parentDuplicates}, out of order ${intercom.parentOutOfOrder}; ` +
-			`broadcasts duplicated ${intercom.childBroadcastDuplicates}, out of order ${intercom.childBroadcastOutOfOrder}; ` +
-			`allowed: sends reported not delivered ${intercom.progressNotDelivered}`,
+			`broadcasts sent ${intercom.broadcastsSent}, due at subagents ${intercom.broadcastsExpected}, ` +
+			`missing ${intercom.broadcastsMissing}, duplicated ${intercom.childBroadcastDuplicates}, ` +
+			`out of order ${intercom.childBroadcastOutOfOrder}; progress messages due at the main session ` +
+			`${intercom.progressExpected}, missing ${intercom.progressMissing}, duplicated ${intercom.parentDuplicates}, ` +
+			`out of order ${intercom.parentOutOfOrder}; allowed: sends reported not delivered ${intercom.progressNotDelivered}`,
 	};
 }
 
@@ -267,12 +326,13 @@ function checkHeap(samples: readonly HeapSample[], bounds: Bounds): CheckResult 
 	const points = samples
 		.filter((sample) => sample.minute >= HEAP_FIRST_MINUTE)
 		.map((sample) => [sample.minute, sample.heapUsedBytes / 1048576] as const);
-	if (points.length < 3)
+	const minutes = new Set(points.map(([minute]) => minute)).size;
+	if (minutes < 3)
 		return {
 			name: "D4",
 			title,
 			pass: false,
-			detail: `only ${points.length} heap samples after a full collection from minute ${HEAP_FIRST_MINUTE} on; 3 are needed`,
+			detail: `heap samples after a full collection in only ${minutes} different minutes from minute ${HEAP_FIRST_MINUTE} on; 3 are needed`,
 		};
 	const growth = slope(points);
 	return {
@@ -285,24 +345,40 @@ function checkHeap(samples: readonly HeapSample[], bounds: Bounds): CheckResult 
 	};
 }
 
+export interface ThreadShares {
+	/** Samples of the engine process sampled most often. */
+	readonly samples: number;
+	/** Seconds between the second and the last of those samples. */
+	readonly spanSeconds: number;
+	/** The engine's own thread (`MAIN`), as a share of one core; undefined unless both ends measured it. */
+	readonly main: number | undefined;
+	/** The worker threads (named `Worker`), as a share of one core. */
+	readonly workers: number;
+}
+
 /**
- * The CPU of the engine's own thread (`MAIN`) and of its worker threads (named `Worker`), as shares of one core,
- * between the second and the last sample of the process sampled most often.
+ * The CPU of the engine's own thread and of its worker threads between the second and the last sample of the engine
+ * process sampled most often.
  */
-export function engineThreadShares(
-	samples: readonly ThreadSample[],
-	clockTicksPerSecond: number,
-): { main: number; workers: number; samples: number } | undefined {
-	if (samples.length === 0) return undefined;
+export function engineThreadShares(samples: readonly ThreadSample[], clockTicksPerSecond: number): ThreadShares {
 	const perPid = new Map<number, ThreadSample[]>();
 	for (const sample of samples) perPid.set(sample.pid, [...(perPid.get(sample.pid) ?? []), sample]);
-	const engine = [...perPid.values()].reduce((most, next) => (next.length > most.length ? next : most));
-	if (engine.length < 3) return { main: Number.NaN, workers: Number.NaN, samples: engine.length };
+	const engine = [...perPid.values()].reduce<ThreadSample[]>(
+		(most, next) => (next.length > most.length ? next : most),
+		[],
+	);
+	if (engine.length < 3) return { samples: engine.length, spanSeconds: 0, main: undefined, workers: 0 };
 	const from = engine[1] as ThreadSample;
 	const to = engine[engine.length - 1] as ThreadSample;
-	const span = Math.max(to.atSeconds - from.atSeconds, 1) * clockTicksPerSecond;
-	const used = (name: string): number => ((to.ticks[name] ?? 0) - (from.ticks[name] ?? 0)) / span;
-	return { main: used("MAIN"), workers: used("Worker"), samples: engine.length };
+	const spanSeconds = to.atSeconds - from.atSeconds;
+	const used = (name: string): number | undefined => {
+		const start = from.ticks[name];
+		const end = to.ticks[name];
+		return start === undefined || end === undefined || spanSeconds <= 0
+			? undefined
+			: (end - start) / (spanSeconds * clockTicksPerSecond);
+	};
+	return { samples: engine.length, spanSeconds, main: used("MAIN"), workers: used("Worker") ?? 0 };
 }
 
 function checkEngineThread(
@@ -313,12 +389,14 @@ function checkEngineThread(
 ): CheckResult {
 	const title = "History searches leave the engine's own thread mostly free in the built binary";
 	const shares = engineThreadShares(samples, clockTicksPerSecond);
-	if (shares === undefined || shares.samples < 3)
+	if (shares.samples < 3)
+		return { name: "D5", title, pass: false, detail: `only ${shares.samples} engine thread samples; 3 are needed` };
+	if (shares.main === undefined)
 		return {
 			name: "D5",
 			title,
 			pass: false,
-			detail: `only ${shares?.samples ?? 0} engine thread samples; 3 are needed`,
+			detail: `no measurement of the engine's own thread over ${shares.spanSeconds} s between its samples`,
 		};
 	const finished = searches?.finished ?? 0;
 	return {

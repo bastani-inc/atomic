@@ -17,6 +17,7 @@
 import { appendFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import type { IntercomTraffic } from "./checks.js";
 
 /** Marks a subagent's system prompt, so a request can be told from the main session's. */
 export const CHILD_ROLE = "SMOKECHILDROLE";
@@ -59,9 +60,11 @@ interface ChildState {
 	/** Shell seq -> when it should end (ms). */
 	readonly pending: Map<number, number>;
 	searchSentAt?: number;
-	progressCall?: { id: string; sentAt: number };
+	progressCall?: { id: string; messageId: string };
 	/** Duplicate and out-of-order broadcasts already counted for this subagent. */
 	broadcastFaults: { duplicates: number; outOfOrder: number };
+	/** Every broadcast in this subagent's transcript, by sequence number. */
+	broadcastsSeen: ReadonlySet<number>;
 	searchPattern?: string;
 	continueUrl?: string;
 	pages: number;
@@ -154,6 +157,10 @@ export class SmokeModelServer {
 		order: number[];
 		duplicates: number;
 	};
+	private readonly broadcastsSent: { seq: number; sentAt: number }[] = [];
+	private readonly progressSent = new Map<string, { sentAt: number; reportedNotDelivered: boolean }>();
+	private progressSeenByParent: ReadonlySet<string> = new Set();
+	private parentLastRequestAt = 0;
 	private parentPrevLen = 0;
 	private parentRequests = 0;
 	private lastBroadcastAt = 0;
@@ -214,6 +221,21 @@ export class SmokeModelServer {
 		const done = this.window;
 		this.window = newWindow();
 		return done;
+	}
+
+	/** D3: what was sent over Intercom and what each recipient's transcript held, for `countIntercomLoss`. */
+	intercomTraffic(): IntercomTraffic {
+		return {
+			broadcasts: [...this.broadcastsSent],
+			children: [...this.children.values()].map((child) => ({
+				firstRequestAt: child.bornAt,
+				lastRequestAt: child.lastRequestAt,
+				broadcastsSeen: child.broadcastsSeen,
+			})),
+			progress: [...this.progressSent].map(([id, sent]) => ({ id, ...sent })),
+			parentLastRequestAt: this.parentLastRequestAt,
+			progressSeenByParent: this.progressSeenByParent,
+		};
 	}
 
 	/** The steer probe's tool call is running: the driver may type its steers now. */
@@ -314,6 +336,7 @@ export class SmokeModelServer {
 				lastRequestAt: now,
 				pending: new Map(),
 				broadcastFaults: { duplicates: 0, outOfOrder: 0 },
+				broadcastsSeen: new Set(),
 				pages: 0,
 				historyTasks: new Map(),
 			};
@@ -331,6 +354,8 @@ export class SmokeModelServer {
 			if (answer !== undefined) {
 				this.window.progressAnswers++;
 				if (answer.isError || !/\bsent\b|delivered/i.test(answer.text)) {
+					const sent = this.progressSent.get(child.progressCall.messageId);
+					if (sent !== undefined) sent.reportedNotDelivered = true;
 					this.window.progressNotDelivered++;
 					if (this.window.progressNotDeliveredSamples.length < 4)
 						this.window.progressNotDeliveredSamples.push(answer.text.slice(0, 300));
@@ -390,7 +415,9 @@ export class SmokeModelServer {
 				reason: "progress_update",
 				message: `${PROGRESS} ${key} ${turn} ${Date.now()}`,
 			});
-			child.progressCall = { id: call.id, sentAt: Date.now() };
+			const messageId = `${key}:${turn}`;
+			this.progressSent.set(messageId, { sentAt: Date.now(), reportedNotDelivered: false });
+			child.progressCall = { id: call.id, messageId };
 			calls.push(call);
 		}
 		if (turn % this.options.searchEvery === Math.floor(this.options.searchEvery / 2)) {
@@ -443,6 +470,7 @@ export class SmokeModelServer {
 			}
 			last.set(match[1] ?? "", Math.max(before ?? 0, turn));
 		}
+		this.progressSeenByParent = seen;
 	}
 
 	/** The main session's broadcasts in a subagent's transcript: once each, in order. */
@@ -467,6 +495,7 @@ export class SmokeModelServer {
 			duplicates: Math.max(duplicates, child.broadcastFaults.duplicates),
 			outOfOrder: Math.max(outOfOrder, child.broadcastFaults.outOfOrder),
 		};
+		child.broadcastsSeen = seen;
 	}
 
 	private scanSteers(messages: string, tail: string, now: number): void {
@@ -492,6 +521,7 @@ export class SmokeModelServer {
 
 	private parent(body: string, response: ServerResponse, model: string): void {
 		const now = Date.now();
+		this.parentLastRequestAt = now;
 		this.parentRequests++;
 		this.totals.parentRequests++;
 		this.window.requests.parent++;
@@ -550,6 +580,7 @@ export class SmokeModelServer {
 			this.lastBroadcastAt = now;
 			this.broadcastSeq++;
 			this.totals.broadcasts++;
+			this.broadcastsSent.push({ seq: this.broadcastSeq, sentAt: now });
 			this.calls(response, model, [
 				this.toolCall("intercom", {
 					action: "send",

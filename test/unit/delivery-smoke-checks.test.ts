@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "vitest";
 import {
 	type CheckName,
+	countIntercomLoss,
 	countNotices,
 	type Evidence,
 	engineThreadShares,
@@ -56,6 +57,10 @@ const passing: Required<Omit<Evidence, "clockTicksPerSecond">> = {
 		broadcastsSent: 5,
 		broadcastsSeen: 144,
 		progressNotDelivered: 0,
+		broadcastsExpected: 120,
+		broadcastsMissing: 0,
+		progressExpected: 90,
+		progressMissing: 0,
 	},
 	heap: [
 		{ minute: 3, heapUsedBytes: 151 * MB },
@@ -160,7 +165,7 @@ test("a run that did no work fails instead of passing every check on nothing", (
 		evidence({
 			run: { ...passing.run, launched: 0, shells: 0 },
 			notices: { ...passing.notices, shells: 0, noticesTaken: 0 },
-			intercom: { ...passing.intercom, broadcastsSent: 0, broadcastsSeen: 0 },
+			intercom: { ...passing.intercom, broadcastsSent: 0, broadcastsSeen: 0, broadcastsExpected: 0 },
 			searches: { finished: 0, p50PerMinuteMs: [] },
 		}),
 	);
@@ -208,8 +213,13 @@ test("the heap growth is the least-squares slope from minute 3 on, and needs 3 s
 	assert.equal(verdicts(early).D4, true, "the first two minutes, while the engine fills its caches, do not count");
 	const short = evidence({ heap: passing.heap.slice(0, 2) });
 	assert.equal(verdicts(short).D4, false);
+	const oneMinute = evidence({
+		heap: [3, 3, 3].map((minute, index) => ({ minute, heapUsedBytes: (150 + 40 * index) * MB })),
+	});
+	assert.equal(verdicts(oneMinute).D4, false, "three samples from one minute measure no growth over time");
 	const heapDetail = (input: Evidence): string => judge(input).find((result) => result.name === "D4")?.detail ?? "";
-	assert.match(heapDetail(short), /only 2 heap samples/);
+	assert.match(heapDetail(short), /in only 2 different minutes/);
+	assert.match(heapDetail(oneMinute), /in only 1 different minutes/);
 	assert.match(heapDetail(evidence()), /growth \+1\.2 MB\/min \(bound 3\)/);
 });
 
@@ -232,7 +242,38 @@ test("intercom passes when a sender was told its message was not delivered, but 
 	assert.equal(intercom({ parentDuplicates: 1 }), false);
 	assert.equal(intercom({ parentOutOfOrder: 1 }), false);
 	assert.equal(intercom({ childBroadcastOutOfOrder: 1 }), false);
-	assert.equal(intercom({ broadcastsSeen: 0 }), false);
+	assert.equal(intercom({ broadcastsMissing: 1 }), false);
+	assert.equal(intercom({ progressMissing: 1 }), false);
+	assert.equal(intercom({ broadcastsExpected: 0 }), false);
+	assert.equal(intercom({ progressExpected: 0 }), false);
+});
+
+test("a broadcast or progress message that never arrives while its recipient keeps working is missing", () => {
+	const t = 1_000_000;
+	const loss = countIntercomLoss({
+		broadcasts: [
+			{ seq: 1, sentAt: t },
+			{ seq: 2, sentAt: t + 60_000 },
+		],
+		children: [
+			// Started well before both broadcasts and kept working: both are due, the second never arrived.
+			{ firstRequestAt: t - 30_000, lastRequestAt: t + 200_000, broadcastsSeen: new Set([1]) },
+			// Started 5 s before the first broadcast: not yet a recipient of it; the second is due and arrived.
+			{ firstRequestAt: t - 5_000, lastRequestAt: t + 200_000, broadcastsSeen: new Set([2]) },
+			// Stopped 30 s after the second broadcast: only the first is due.
+			{ firstRequestAt: t - 30_000, lastRequestAt: t + 90_000, broadcastsSeen: new Set([1]) },
+		],
+		progress: [
+			{ id: "s0g0:12", sentAt: t, reportedNotDelivered: false },
+			{ id: "s1g0:12", sentAt: t, reportedNotDelivered: false },
+			{ id: "s2g0:12", sentAt: t, reportedNotDelivered: true },
+			{ id: "s3g0:12", sentAt: t + 150_000, reportedNotDelivered: false },
+		],
+		parentLastRequestAt: t + 180_000,
+		progressSeenByParent: new Set(["s0g0:12"]),
+	});
+	assert.deepEqual(loss, { broadcastsExpected: 4, broadcastsMissing: 1, progressExpected: 2, progressMissing: 1 });
+	assert.equal(verdicts(evidence({ intercom: { ...passing.intercom, ...loss } })).D3, false);
 });
 
 test("the engine thread's share is measured from the second sample of the engine sampled most often", () => {
@@ -243,8 +284,20 @@ test("the engine thread's share is measured from the second sample of the engine
 		{ atSeconds: 10, pid: 7, ticks: { MAIN: 500, Worker: 300, HeapHelper: 900 } },
 		{ atSeconds: 15, pid: 7, ticks: { MAIN: 600, Worker: 500, HeapHelper: 900 } },
 	];
-	assert.deepEqual(engineThreadShares(samples, 100), { main: 0.2, workers: 0.4, samples: 4 });
+	assert.deepEqual(engineThreadShares(samples, 100), { samples: 4, spanSeconds: 10, main: 0.2, workers: 0.4 });
 	assert.equal(verdicts(evidence({ threads: samples })).D5, true);
+	const workersOnly = samples.map((sample) => ({ ...sample, ticks: { Worker: sample.ticks.Worker ?? 0 } }));
+	assert.equal(
+		verdicts(evidence({ threads: workersOnly })).D5,
+		false,
+		"no measurement of the engine thread is not 0%",
+	);
+	const sameMoment = samples.map((sample) => ({ ...sample, atSeconds: 5 }));
+	assert.equal(
+		verdicts(evidence({ threads: sameMoment })).D5,
+		false,
+		"samples with no time between them measure nothing",
+	);
 	assert.equal(verdicts(evidence({ searches: { finished: 0, p50PerMinuteMs: [] } })).D5, false);
 	assert.equal(
 		verdicts(evidence({ threads: samples.slice(0, 3) })).D5,

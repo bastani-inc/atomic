@@ -28,6 +28,7 @@ import { fileURLToPath } from "node:url";
 import { startPty } from "../view-latency/pty.js";
 import { BenchScreen } from "../view-latency/screen.js";
 import {
+	countIntercomLoss,
 	countNotices,
 	type Evidence,
 	exitCodeOf,
@@ -617,6 +618,7 @@ const evidence: Evidence = {
 	steer,
 	intercom: {
 		...server.faults,
+		...countIntercomLoss(server.intercomTraffic()),
 		broadcastsSent: server.totals.broadcasts,
 		broadcastsSeen: windows.reduce((sum, window) => sum + window.broadcastLatency.length, 0),
 		progressNotDelivered: windows.reduce((sum, window) => sum + window.progressNotDelivered, 0),

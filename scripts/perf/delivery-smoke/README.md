@@ -61,7 +61,7 @@ Each run reports seven checks. A check that doesn't have the data to decide fail
 | `engine` | One engine process serves the whole run. A second engine start means the first one stopped, and every subagent it ran restarted. | Exactly 1 start |
 | `D1` | Every background shell's completion notice reaches the subagent that started it: none missing, none duplicated, none for a shell that no subagent started, and none out of the order the shells ended in. Every acknowledgement in the main session has its matching intent. | 0 of each |
 | `D2` | Three steers typed into the main chat during a foreground tool call arrive once each, in the order typed, at the next tool boundary. | `STEER-1` within 2,000 ms of the tool's result |
-| `D3` | The main session's broadcasts reach each subagent once and in order, and the subagents' progress messages reach the main session once and in order. | 0 duplicates or reorders |
+| `D3` | The main session's broadcasts reach each subagent, and the subagents' progress messages reach the main session: none missing, none duplicated, and none out of order. | 0 of each |
 | `D4` | The engine's heap after a full garbage collection, sampled once a minute from minute 3, doesn't grow. | At most 3 MB a minute |
 | `D5` | History searches finish, and their matching leaves the engine's own thread mostly free. | At most 50% of one core |
 
@@ -69,6 +69,7 @@ Some outcomes are reported but don't fail a check:
 
 - `D1` doesn't count a notice as missing when its shell started within the last 2 minutes of the run, or when its subagent finished before the notice arrived.
 - `D1` leaves out a launch that the per-session command limit refused, because that shell never ran.
+- `D3` expects a broadcast only at a subagent that started at least 10 seconds before it and still sent a request 60 seconds or more after it. It expects a progress message only when the main session sent a request 60 seconds or more after it.
 - `D3` accepts a send whose sender was told that it wasn't delivered.
 
 Each bound sits between what good and broken builds measured on the CI runner, with 20 subagents for 10 minutes. Builds that keep the guarantees grew their heap by 1.4 to 1.7 MB a minute and used 23% to 24% of a core on the engine's thread. Builds with a known heap leak grew by 4.8 to 5.3 MB a minute, and a build that matched history on the engine's thread used 80% of a core. A smaller machine or another `--children` value can move these numbers.

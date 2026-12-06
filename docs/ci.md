@@ -86,7 +86,7 @@ To run the smoke on a branch before you merge a change that could affect these g
 gh workflow run delivery-smoke.yml --ref BRANCH_NAME -f children=20 -f minutes=10
 ```
 
-Replace `BRANCH_NAME` with your branch. `children` takes 1 to 200 and `minutes` takes 6 to 120. To download a run's records, run `gh run download RUN_ID -n delivery-smoke-out`, replacing `RUN_ID` with the run's ID.
+Replace `BRANCH_NAME` with your branch. `children` takes 1 to 200 and `minutes` takes 6 to 30, so that the build and the run finish within the job's 60-minute limit. To download a run's records, run `gh run download RUN_ID -n delivery-smoke-out`, replacing `RUN_ID` with the run's ID.
 
 ## Runners
 
