@@ -76,12 +76,12 @@ export const SEARCH_PART_CHARS = 4_096;
 export const SEARCH_PART_OVERLAP = 512;
 export const MAX_INDEXED_ENTRY_CHARS = 8 * 1024 * 1024;
 /**
- * An entry whose text is longer than this many characters is indexed in parts of {@link LARGE_PART_CHARS}, not of
- * {@link SEARCH_PART_CHARS}: a long tool output repeats most of its three-character sequences, which each small part
- * would hold again, so the index holds them about once per entry instead.
+ * An entry whose text is longer than this many characters (UTF-16 code units) is indexed in parts of
+ * {@link LARGE_PART_CHARS}, not of {@link SEARCH_PART_CHARS}: a long tool output repeats most of its three-character
+ * sequences, which each small part would hold again, so the index holds them once per large part instead.
  */
 export const LARGE_ENTRY_CHARS = 64 * 1024;
-/** The characters of one part of an entry longer than {@link LARGE_ENTRY_CHARS}: one index write each. */
+/** The characters (UTF-16 code units) of one part of an entry longer than {@link LARGE_ENTRY_CHARS}. */
 export const LARGE_PART_CHARS = 1024 * 1024;
 /** The most sessions one page of {@link SqlSessionSearchIndex.backlog} reads. */
 export const SEARCH_BACKLOG_PAGE = 2_048;
