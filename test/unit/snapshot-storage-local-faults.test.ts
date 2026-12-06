@@ -138,6 +138,39 @@ describe("local snapshot store under slow writers and failing file calls", () =>
 		assert.equal((await store.getHead(chainId))?.head.generation, 3);
 	});
 
+	it("gives up waiting for the chain head lock after the usual time even when the wall clock steps back two hours", {
+		timeout: 60_000,
+	}, async () => {
+		const store = new LocalSnapshotObjectStore(rootDir);
+		await store.compareAndSwapHead(chainId, chainHead(1, "seed"), { expectedHeadGeneration: 0 });
+		const slowRead = gate();
+		faults.readFile = async (path) => {
+			if (!path.endsWith(headFile)) return;
+			faults.readFile = undefined;
+			await slowRead.hold();
+		};
+		const slow = store.compareAndSwapHead(chainId, chainHead(2, "slow"), { expectedHeadGeneration: 1 });
+		await slowRead.reached;
+		const realNow = Date.now.bind(Date);
+		let readings = 0;
+		// The waiting writer's first reading of the wall clock is the real time; every later one is two hours behind it.
+		const steppedBack = vi
+			.spyOn(Date, "now")
+			.mockImplementation(() => (readings++ === 0 ? realNow() : realNow() - 2 * 60 * 60 * 1000));
+		const started = performance.now();
+		try {
+			await assert.rejects(
+				() => store.compareAndSwapHead(chainId, chainHead(2, "fast"), { expectedHeadGeneration: 1 }),
+				(error: unknown) => error instanceof SnapshotStoreError && /Timed out waiting/u.test(error.message),
+			);
+		} finally {
+			steppedBack.mockRestore();
+			slowRead.release();
+			await slow;
+		}
+		assert.ok(performance.now() - started < 20_000, `waited ${Math.round(performance.now() - started)} ms`);
+	});
+
 	it("lets the next writer in at once when the process holding the chain head lock is killed", async () => {
 		const store = new LocalSnapshotObjectStore(rootDir);
 		await store.compareAndSwapHead(chainId, chainHead(1, "seed"), { expectedHeadGeneration: 0 });

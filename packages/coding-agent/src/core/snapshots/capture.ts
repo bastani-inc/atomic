@@ -1744,7 +1744,6 @@ async function lowDiskSpaceOf(imagePath: string): Promise<{ readonly lowDiskSpac
 
 export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions): Promise<SnapshotSaveReport> {
 	const started = performance.now();
-	const startedAtMs = Date.now();
 	const mountPoint = resolve(options.cwd);
 
 	let config: ResolvedSnapshotStorageConfig;
@@ -2206,7 +2205,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// the caller made before this save older than that moment.
 		let fixedAt: Awaited<ReturnType<typeof readClock>> | undefined;
 		if (!preMountedRawOnly) {
-			await waitOutChangeTimeMargin(startedAtMs);
+			await waitOutChangeTimeMargin(started);
 			fixedAt = await readClock();
 		}
 		const quiescedOutcome = await (preMountedRawOnly
