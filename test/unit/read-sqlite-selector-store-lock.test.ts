@@ -41,7 +41,12 @@ beforeAll(() => {
 			process.arch === "arm64" ? "arm64" : "x64",
 			join(binaryDir, "lib", "libsqlite3.dylib"),
 		],
-		{ cwd: repoRoot, timeout: LIBRARY_BUILD_TIMEOUT_MS },
+		{
+			cwd: repoRoot,
+			timeout: LIBRARY_BUILD_TIMEOUT_MS,
+			// A download of its own: another test file builds the library at the same moment, into the shared cache.
+			env: { ...process.env, ATOMIC_SQLITE_CACHE_DIR: join(binaryDir, "cache") },
+		},
 	);
 	assert.equal(built.exitCode, 0, built.stderr.toString());
 }, LIBRARY_BUILD_TIMEOUT_MS);
