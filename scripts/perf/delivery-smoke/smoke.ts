@@ -618,6 +618,17 @@ try {
 				timestamp: record.timestamp,
 			};
 		};
+		// Which entries the main session's final leaf reaches: the transcript the model is sent.
+		type Node = { id?: string; parentId?: string | null; type?: string; customType?: string; timestamp?: string };
+		const nodes = sessions.parent as unknown as Node[];
+		const byId = new Map(nodes.filter((node) => node.id).map((node) => [node.id as string, node]));
+		const onPath = new Set<string>();
+		for (let node = nodes.at(-1); node?.id !== undefined && !onPath.has(node.id); node = byId.get(node.parentId ?? "")) onPath.add(node.id);
+		const childrenOf = new Map<string, Node[]>();
+		for (const node of nodes) {
+			const parent = node.parentId ?? "";
+			childrenOf.set(parent, [...(childrenOf.get(parent) ?? []), node]);
+		}
 		const rows = missing.map((message) => {
 			const [key, turn] = message.id.split(":");
 			const needle = `SMOKE-PROGRESS ${key} ${turn}`;
@@ -644,6 +655,24 @@ try {
 				childEntriesAfterCall: callAt < 0 ? undefined : childTexts.length - callAt - 1,
 				childTail: childTexts.slice(-3).map((text) => text.slice(0, 300)),
 				childAnswer: childAnswer?.slice(0, 600),
+				cards: nodes
+					.filter((node) => node.type === "custom_message" && JSON.stringify(node).includes(needle))
+					.map((node) => ({
+						id: node.id,
+						parentId: node.parentId,
+						onFinalPath: node.id !== undefined && onPath.has(node.id),
+						parentOnFinalPath: node.parentId != null && onPath.has(node.parentId),
+						siblings: (childrenOf.get(node.parentId ?? "") ?? []).map((sibling) => ({
+							id: sibling.id,
+							type: sibling.type,
+							customType: sibling.customType,
+							onFinalPath: sibling.id !== undefined && onPath.has(sibling.id),
+							timestamp: sibling.timestamp,
+						})),
+						children: (childrenOf.get(node.id ?? "") ?? []).length,
+						excludeFromContext: (node as Record<string, unknown>).excludeFromContext,
+						timestamp: node.timestamp,
+					})),
 				parentTexts: sessions.parent
 					.map((entry) => JSON.stringify(entry))
 					.filter((text) => text.includes(needle))
@@ -652,7 +681,18 @@ try {
 		});
 		writeFileSync(
 			join(out, "d3-tail-probe.json"),
-			JSON.stringify({ missing: rows.length, inParent: rows.filter((row) => row.inParent).length, rows }, null, 1),
+			JSON.stringify(
+				{
+					missing: rows.length,
+					inParent: rows.filter((row) => row.inParent).length,
+					cardsOffPath: rows.filter((row) => row.cards.some((card) => !card.onFinalPath)).length,
+					pathLength: onPath.size,
+					entries: nodes.length,
+					rows,
+				},
+				null,
+				1,
+			),
 		);
 	} catch (error) {
 		writeFileSync(join(out, "d3-tail-probe.json"), JSON.stringify({ error: String(error) }));
