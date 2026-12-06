@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- On Windows, the panic messages `setPanicOutput("buffer")` kept are printed to standard error when a panic in a destructor, while another panic unwinds, ends the process. The C++ runtime ends such a process before Rust reports the panic as one that cannot unwind, so the messages were lost ([#7132](https://github.com/bastani-inc/atomic/pull/7132))
 - An owner ignores `retainTaskRecord()` holds once it has more than 1,024 finished tasks and evicts the oldest finished task even while held. Before, holds of completion notices that were never delivered kept every record and its command output file ([#7111](https://github.com/bastani-inc/atomic/issues/7111)).
 - Only the closed owner trimmed last with `trimClosedTaskOwner()` keeps its 256 newest finished tasks. Trimming another closed owner evicts the earlier one's finished tasks and deletes their command output files. Before, every closed owner kept them until the process exited ([#7111](https://github.com/bastani-inc/atomic/issues/7111)).
 - A watcher drains a full snapshot only when events of its own owner fell out of the 64 KB event journal, and its callback runs only for its own owner's new events. Before, any owner's burst of events reset every watcher of every owner ([#7111](https://github.com/bastani-inc/atomic/issues/7111)).

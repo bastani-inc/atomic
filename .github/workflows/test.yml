@@ -248,6 +248,22 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: stable
         run: cargo test --locked -p blockdiff --lib -- --nocapture
+      # static-checks runs the native module's panic output tests on Linux. Windows ends a destructor's panic during
+      # unwinding in the C++ runtime instead, which only a Windows run exercises: this one runs when the native crate or
+      # the lock file changed since the base.
+      - name: Rust panic output tests (Windows, when the native crate changed)
+        if: matrix.binary_platform == 'windows-x64'
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -n "$BASE_SHA" ] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null \
+            && git diff --quiet "$BASE_SHA" HEAD -- crates/atomic-natives Cargo.lock; then
+            echo "crates/atomic-natives and Cargo.lock are unchanged since $BASE_SHA: panic output tests skipped"
+          else
+            cargo test --locked -p atomic-natives --lib panic_output
+          fi
       - name: Unit tests
         env:
           # The skill-creator tests that need PyYAML fail instead of skipping when it is missing.
