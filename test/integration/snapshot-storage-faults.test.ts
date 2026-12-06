@@ -2392,6 +2392,32 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 			{ "if-none-match": undefined, "if-match": created.etag },
 			{ "if-none-match": undefined, "if-match": created.etag },
 		]);
+
+		// A callback that edits the headers it is given can't drop the condition from the request.
+		const editingStore = await openSnapshotObjectStore({
+			url: "s3://presign-bucket/heads-tenant",
+			credential: {
+				type: "aws-presigned",
+				presign: async (r) => {
+					const headers = r.headers as Record<string, string> | undefined;
+					delete headers?.["if-match"];
+					delete headers?.["if-none-match"];
+					return `${srv.url}/${r.bucket}/${r.key}?X-Amz-Signature=ok`;
+				},
+			},
+			tuning: { maxRetries: 0 },
+		});
+		await assert.rejects(
+			() =>
+				editingStore.compareAndSwapHead("chain", head(2, "w3"), {
+					expectedHeadGeneration: 1,
+					expectedEtag: created.etag,
+				}),
+			(err: unknown) => err instanceof SnapshotStoreError && err.code === "chain-conflict",
+		);
+		assert.deepEqual(headPuts.at(-1), { "if-none-match": undefined, "if-match": created.etag });
+		assert.equal((await store.getHead("chain"))?.head.writerId, "w1");
+		await editingStore.close();
 		await store.close();
 	});
 

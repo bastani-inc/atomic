@@ -879,13 +879,19 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 								retryable: false,
 							});
 						}
-						const signedUrl = await this.presignOrRefuse(presign, requestSpec, operation, key);
+						// The callback gets its own copy, so editing it can't change the headers sent, such as a write's condition.
 						const headers: Record<string, string> = {
 							...(requestSpec.headers ?? {}),
 							...(options?.contentLength !== undefined
 								? { "content-length": String(options.contentLength) }
 								: {}),
 						};
+						const signedUrl = await this.presignOrRefuse(
+							presign,
+							{ ...requestSpec, ...(requestSpec.headers ? { headers: { ...requestSpec.headers } } : {}) },
+							operation,
+							key,
+						);
 						const body = options?.bodyFactory?.();
 						const init: Record<string, unknown> = {
 							method: requestSpec.method,
