@@ -560,6 +560,32 @@ When overriding a built-in tool, keep these rules in mind:
   - `todo`: `TodoToolDetails` (`createTodoToolDefinition`)
   - `write`, `kill`, and `ask_user_question`: `createWriteToolDefinition`, `createKillToolDefinition`, and `createAskUserQuestionToolDefinition`
 
+### Keep render state in an override {#render-state-in-an-override}
+
+The built-in tool definitions keep no render state of their own, so `context.state` in their renderers has the type `unknown`. If your override's `renderCall` or `renderResult` keeps state between renders of one call, declare that state's type and pass it as the third type argument of `ToolDefinition`:
+
+```typescript
+import { type BashToolDetails, createBashToolDefinition, type ToolDefinition } from "@bastani/atomic";
+import { Text } from "@bastani/atomic-tui";
+
+// The state your own renderers keep for one call.
+interface BashRenderState {
+  startedAt?: number;
+}
+
+const builtin = createBashToolDefinition(process.cwd());
+
+export const bash: ToolDefinition<typeof builtin.parameters, BashToolDetails | undefined, BashRenderState> = {
+  ...builtin,
+  renderCall(_args, theme, context) {
+    context.state.startedAt ??= Date.now();
+    return new Text(theme.fg("toolTitle", "bash"), 0, 0);
+  },
+};
+```
+
+The same applies to `createPowerShellToolDefinition` (with `PowerShellToolDetails`) and `createEditToolDefinition` (with `EditToolDetails`).
+
 ## Remote execution
 
 Built-in tools accept pluggable operations objects for SSH, containers, and sandboxes:
