@@ -3149,6 +3149,28 @@ function notMountedAdvice(context: SnapshotCheckpointContext): string {
 	);
 }
 
+/**
+ * The folder where the volume that holds `path` is mounted: a drive root such as `C:\` or `/`, or the folder another
+ * volume is mounted at, as Windows' GetVolumePathName finds it. It is the highest folder above `path` on the same
+ * device. `undefined` when `path` can't be read.
+ */
+export async function volumeMountFolder(path: string): Promise<string | undefined> {
+	let current = resolve(path);
+	let device: number | bigint;
+	try {
+		device = (await stat(current)).dev;
+	} catch {
+		return undefined;
+	}
+	for (;;) {
+		const parent = dirname(current);
+		if (parent === current) return current;
+		const parentStats = await stat(parent).catch(() => undefined);
+		if (parentStats === undefined || parentStats.dev !== device) return current;
+		current = parent;
+	}
+}
+
 /** Free space under which the disk holding a worktree image counts as full: writes to the image fail there. */
 export const FULL_IMAGE_DISK_BYTES = 256 * 1024 * 1024;
 
@@ -3163,7 +3185,13 @@ async function worktreeNotMountedError(context: SnapshotCheckpointContext): Prom
 		() => undefined,
 	);
 	if (freeBytes !== undefined && freeBytes < FULL_IMAGE_DISK_BYTES) {
-		const disk = process.platform === "win32" ? parse(context.imagePath).root : `the disk that holds ${imageFolder}`;
+		const volume = await volumeMountFolder(imageFolder);
+		const disk =
+			volume === undefined
+				? `the disk that holds ${imageFolder}`
+				: volume === parse(volume).root
+					? volume
+					: `the volume mounted at ${volume}`;
 		return new SnapshotError({
 			code: "not-mounted",
 			message:

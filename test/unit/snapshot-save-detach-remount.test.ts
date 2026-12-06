@@ -15,8 +15,14 @@ import {
 import { afterEach, describe, test, vi } from "vitest";
 import { probeQuickImageCopy, quoteShellWord } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
 
-/** While set, the file system under this folder reports 5 MiB free, as a full disk does. */
-const imageDisk = vi.hoisted(() => ({ fullUnder: undefined as string | undefined }));
+/**
+ * While `fullUnder` is set, the file system under that folder reports 5 MiB free, as a full disk does. While
+ * `volumeAt` is set, that folder and everything under it is another device, as a volume mounted at a folder is.
+ */
+const imageDisk = vi.hoisted(() => ({
+	fullUnder: undefined as string | undefined,
+	volumeAt: undefined as string | undefined,
+}));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
@@ -26,13 +32,20 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 		if (full === undefined || !String(args[0]).startsWith(full)) return real;
 		return { ...real, bavail: Math.floor((5 * 1024 * 1024) / Number(real.bsize)) };
 	}) as typeof actual.statfs;
-	return { ...actual, default: { ...actual, statfs }, statfs };
+	const stat = (async (...args: Parameters<typeof actual.stat>) => {
+		const real = await actual.stat(...args);
+		const volume = imageDisk.volumeAt;
+		if (volume === undefined || !String(args[0]).startsWith(volume)) return real;
+		return Object.assign(Object.create(Object.getPrototypeOf(real)), real, { dev: 424242 });
+	}) as typeof actual.stat;
+	return { ...actual, default: { ...actual, statfs, stat }, statfs, stat };
 });
 
 const tempDirs: string[] = [];
 
 afterEach(() => {
 	imageDisk.fullUnder = undefined;
+	imageDisk.volumeAt = undefined;
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
@@ -238,6 +251,23 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 			report.error.message.includes(
 				`then mount the worktree again from outside it with \`atomic snapshots restore --chain doc --into ${quoteShellWord(cwd)}\`.`,
 			),
+			report.error.message,
+		);
+	});
+
+	test("a full disk that is a volume mounted at a folder is named by that folder, not the drive above it", async () => {
+		const mock = fakeMounts();
+		const { cwd, save, root } = await worktree(mock.controller, "my work");
+		mock.mounted.delete(cwd);
+		const volume = join(root, "images");
+		imageDisk.fullUnder = volume;
+		imageDisk.volumeAt = volume;
+
+		const report = await save({ reason: "manual", keepMounted: true });
+		if (report.saved) throw new Error("saved a worktree that was not mounted");
+		assert.equal(report.error.code, "not-mounted");
+		assert.ok(
+			report.error.message.includes(`Free space on the volume mounted at ${volume}, then mount the worktree again`),
 			report.error.message,
 		);
 	});
