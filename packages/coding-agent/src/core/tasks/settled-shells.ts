@@ -1,10 +1,15 @@
+import { COMMAND_DETAIL_TAIL_BYTES } from "./command-output.js";
 import type { CommandOutputExcerpt } from "./completion-message.js";
 
 /** A background shell's command and the end of its output, as its notice shows them. */
 export type SettledShell = { readonly title: string; readonly output: CommandOutputExcerpt };
 
-/** How much shell output, in characters, the waiting notices of one session keep in memory. */
-export const SETTLED_SHELL_OUTPUT_BUDGET = 16 * 1024 * 1024;
+/**
+ * How much shell output, in characters, the waiting notices of one task owner keep in memory: as many full output
+ * tails as the owner holds finished tasks for waiting notices. The in-process subagents of a session run their shells
+ * in its owner, so they share it.
+ */
+export const SETTLED_SHELL_OUTPUT_BUDGET = 1024 * COMMAND_DETAIL_TAIL_BYTES;
 
 /**
  * What each shell's completion notice needs, read when the shell settles, for the notices still waiting. Under load a
@@ -47,6 +52,11 @@ export class SettledShells {
 	/** What was kept for the notice of `completionId`, once its read finished; undefined when nothing was. */
 	read(completionId: string): Promise<SettledShell | undefined> | undefined {
 		return this.#reads.get(completionId);
+	}
+
+	/** How many waiting notices this keeps anything for. */
+	get size(): number {
+		return this.#reads.size + this.#foreground.size;
 	}
 
 	ranInForeground(completionId: string): boolean {

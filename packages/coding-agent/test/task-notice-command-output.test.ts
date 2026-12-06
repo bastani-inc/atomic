@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { fauxAssistantMessage } from "@bastani/atomic-ai/compat";
 import { afterEach, test, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.js";
+import type { AgentSessionInternalSurface } from "../src/core/agent-session-methods.js";
 import type { SessionManager } from "../src/core/session-manager.js";
 import type { AgentTaskHost } from "../src/core/tasks/agent-adapter.js";
 import { TASK_COMPLETION_MESSAGE_TYPE } from "../src/core/tasks/completion.js";
@@ -152,6 +153,34 @@ test("a foreground shell whose record is evicted before its notice would be buil
 		{ timeout: 15_000 },
 	);
 	assert.deepEqual(noticeTexts(sessionManager), [], "its tool call already returned the result");
+});
+
+test("once shell notices are delivered or skipped, nothing is kept for them", async () => {
+	const harness = await chat();
+	harness.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("Noted.")));
+	const { session, sessionManager } = harness;
+	const internal = session as unknown as AgentSessionInternalSurface;
+	const shellTool = session.agent.state.tools.find((tool) => tool.name === shellName);
+	assert.ok(shellTool, `${shellName} is registered`);
+	for (let index = 0; index < 2; index++)
+		await shellTool.execute(`run-${index}`, {
+			command: process.platform === "win32" ? `Write-Output 'fg ${index}'` : `printf 'fg ${index}'`,
+		});
+	for (let index = 0; index < 2; index++) await finish(session, await startBackground(session));
+
+	await vi.waitFor(
+		() =>
+			assert.equal(
+				sessionManager
+					.getEntries()
+					.filter((entry) => entry.type === "custom" && entry.customType === "task-completion-ack").length,
+				4,
+			),
+		{ timeout: 15_000 },
+	);
+	await session.agent.waitForIdle();
+	assert.equal(noticeTexts(sessionManager).length, 2, "only the background shells have notices");
+	assert.equal(internal._settledShells?.size, 0);
 });
 
 function shell(title: string, text: string): SettledShell {

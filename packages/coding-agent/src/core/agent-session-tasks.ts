@@ -55,6 +55,7 @@ export function replaceSessionTaskOwner(session: AgentSession): void {
 	session._agentTaskHost = undefined;
 	session._taskAdmission = undefined;
 	session._taskCompletionOutbox = undefined;
+	session._settledShells = undefined;
 }
 
 export function childCommandTaskHost(session: AgentSession): AgentTaskHost {
@@ -89,6 +90,7 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 	);
 	this._taskAdmission = admission;
 	const settledShells = new SettledShells();
+	this._settledShells = settledShells;
 	/** A settled task's notice, read from the owner's snapshot; undefined for a foreground shell, which has none. */
 	const prepare = async (envelope: TaskCompletionEnvelope): Promise<PreparedNotice | undefined> => {
 		// Foreground shell results already return through their tool call. Do not

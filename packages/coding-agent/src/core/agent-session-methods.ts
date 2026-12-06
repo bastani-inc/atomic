@@ -810,6 +810,7 @@ export interface AgentSessionInternalSurface extends AgentSessionMethodSurface, 
 	_resourceAdmission: import("./sdk-types.ts").ResourceAdmission | undefined;
 	_childTaskWaits: import("./tasks/child-command-owner.js").ChildTaskWaits;
 	_taskCompletionOutbox: import("./tasks/completion.js").TaskCompletionOutbox | undefined;
+	_settledShells: import("./tasks/settled-shells.js").SettledShells | undefined;
 	_taskAdmission: import("./message-admission.js").MessageAdmissionBoundary | undefined;
 	_historyTasks: import("./tools/history-tasks.ts").HistoryTaskRegistry | undefined;
 }
