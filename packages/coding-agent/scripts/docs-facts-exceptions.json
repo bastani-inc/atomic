@@ -33,8 +33,8 @@
 		"ATOMIC_SNAPSHOTS_CREDENTIAL_FILE": "Not for users: only the snapshot storage settings resolver (resolveSnapshotStorageConfig) reads it, and no command, SDK function or RPC command calls that resolver, so setting it changes nothing.",
 		"ATOMIC_SNAPSHOTS_ENGINE": "Not for users: only the snapshot storage settings resolver (resolveSnapshotStorageConfig) reads it, and no command, SDK function or RPC command calls that resolver, so setting it changes nothing.",
 		"ATOMIC_SNAPSHOTS_STORAGE": "Not for users: only the snapshot storage settings resolver (resolveSnapshotStorageConfig) reads it, and no command, SDK function or RPC command calls that resolver, so setting it changes nothing.",
-		"ATOMIC_SUBAGENT_INTERCOM_SESSION_NAME": "Internal, not for users: a parent session passes it to the subagents it starts.",
-		"ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET": "Internal, not for users: a parent session passes it to the subagents it starts.",
+		"ATOMIC_SUBAGENT_INTERCOM_SESSION_NAME": "Not for users: the Intercom extension still reads it at startup, but nothing in Atomic sets it, because the subagent runner no longer passes settings to subagents through environment variables.",
+		"ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET": "Not for users: the Intercom extension still reads it at startup, but nothing in Atomic sets it, because the subagent runner no longer passes settings to subagents through environment variables.",
 		"ATOMIC_UPDATE_ARCHIVE": "Internal, not for users: atomic update passes the downloaded archive to the Windows helper it starts.",
 		"ATOMIC_UPDATE_INSTALLER": "Internal, not for users: atomic update passes the installer path to the Windows helper it starts.",
 		"PI_GREP_WORKERS": "Internal, not for users: a tuning override of the native search worker count."
