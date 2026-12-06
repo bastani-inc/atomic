@@ -453,7 +453,7 @@ The following example shows a scoped merge-approval call:
 }
 ```
 
-A cancelled or unanswered question isn't approval. When no interactive question tool is available (for example in non-interactive runs or with `--exclude-tools ask_user_question`), the agent continues autonomously while respecting safety and approval gates.
+A cancelled or unanswered question is not approval. When no interactive question tool is available (for example in non-interactive runs or with `--exclude-tools ask_user_question`), the agent continues autonomously while respecting safety and approval gates.
 
 ## `codemode`
 
