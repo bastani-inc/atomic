@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -308,6 +309,37 @@ describe("client-side encrypted snapshot storage names objects without revealing
 				error.code === "corrupt" &&
 				/does not match the checksum/u.test(error.message),
 		);
+	});
+
+	it("names a damaged local file by the folder the store reads, in a remove command its shell takes literally", async () => {
+		// A folder a URL would read differently (#, %20), with a typographic apostrophe and shell metacharacters.
+		const root = join(tempDir, "store #1 %20 it\u2019s $HOME;echo x");
+		const store = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(17));
+		const payload = bytes("a chunk in an awkwardly named folder");
+		const sha = sha256Bytes(payload);
+		await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+		const path = join(root, ...store.storedObjectKey(dataObjectKey(sha)).split("/"));
+		const damaged = await readFile(path);
+		damaged[damaged.byteLength - 1] ^= 0xff;
+		await writeFile(path, damaged);
+		const refusal = await store
+			.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength })
+			.then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+		assert.ok(refusal instanceof SnapshotStoreError && refusal.message.includes(path), String(refusal));
+		const command = /Remove it with `(.+?)`, then run/u.exec(refusal.message)?.[1];
+		assert.ok(command !== undefined, refusal.message);
+		// The command, pasted into the shell it is for, removes exactly that file.
+		const shell =
+			process.platform === "win32"
+				? spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], { encoding: "utf8" })
+				: spawnSync("sh", ["-c", command], { encoding: "utf8" });
+		assert.equal(shell.status, 0, `${shell.stdout}${shell.stderr}`);
+		await assert.rejects(readFile(path), (error: NodeJS.ErrnoException) => error.code === "ENOENT");
+		const again = await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+		assert.equal(again.created, true);
 	});
 
 	it("refuses, and never overwrites, a data object whose stored copy names another key ID, naming both key IDs", async () => {

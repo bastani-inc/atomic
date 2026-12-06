@@ -34,13 +34,14 @@ import { constants as fsConstants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { quoteShellWord } from "../../utils/shell-word.js";
 import {
 	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
 	SnapshotConfigError,
 	type SnapshotConfigSource,
 	SnapshotStoreError,
 } from "./errors.js";
+import { LocalSnapshotObjectStore } from "./local.js";
 import { readByteSourceToBuffer, sha256Bytes, writeStreamToFileAtomic } from "./stream-utils.js";
 import {
 	assertSha256Hex,
@@ -861,12 +862,11 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 	 */
 	private unrepairedDamage(key: string): SnapshotStoreError {
 		const stored = this.storedObjectKey(key);
-		if (this.inner.storageType === "local") {
-			const path = join(fileURLToPath(this.inner.url), ...stored.split("/"));
-			const remove =
-				process.platform === "win32"
-					? `Remove-Item -LiteralPath '${path.replaceAll("'", "''")}'`
-					: `rm ${shellWord(path)}`;
+		// The file's path from the folder the local store reads, never decoded from a URL, which may spell the folder
+		// in a way a URL reads differently.
+		if (this.inner instanceof LocalSnapshotObjectStore) {
+			const path = join(this.inner.rootDir, ...stored.split("/"));
+			const remove = `${process.platform === "win32" ? "Remove-Item -LiteralPath" : "rm --"} ${quoteShellWord(path)}`;
 			return new SnapshotStoreError({
 				code: "corrupt",
 				storageUrl: this.url,
@@ -882,7 +882,10 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 			storageUrl: this.url,
 			key,
 			operation: "putIfAbsent",
-			summary: `Snapshot object "${key}" is damaged under this store's key, but the store didn't say which version of it was read, so Atomic doesn't overwrite it`,
+			summary:
+				this.inner.storageType === "local"
+					? `Snapshot object "${key}" is damaged under this store's key. Local snapshot storage doesn't repair stored objects, so nothing was overwritten`
+					: `Snapshot object "${key}" is damaged under this store's key, but the store didn't say which version of it was read, so Atomic doesn't overwrite it`,
 			hint: `Delete "${stored}" from ${this.url}, then run the save again.`,
 			retryable: false,
 		});
