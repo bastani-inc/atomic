@@ -16,6 +16,8 @@ export interface CheckResult {
 	readonly title: string;
 	readonly pass: boolean;
 	readonly detail: string;
+	/** D4 only: the heap growth it judged, in MB per minute, when it had the samples to fit one. */
+	readonly heapGrowth?: number;
 }
 
 export interface Bounds {
@@ -200,6 +202,8 @@ export function countIntercomLoss(traffic: IntercomTraffic): IntercomLoss {
 
 export interface HeapSample {
 	readonly minute: number;
+	/** When the engine took the sample, in ms since the epoch. */
+	readonly at: number;
 	readonly heapUsedBytes: number;
 }
 
@@ -232,11 +236,15 @@ export interface Evidence {
 	readonly clockTicksPerSecond: number;
 	/** The background subagents the run kept running: D4's bound scales with them. */
 	readonly children: number;
+	/** When the main session compacted, in ms since the epoch: D4 fits its growth between these. */
+	readonly compactionTimes: readonly number[];
+	/** D4's growth on earlier nightly runs, oldest first, in MB per minute: see {@link heapTrendLimit}. */
+	readonly heapHistory: readonly number[];
 	readonly searches?: SearchEvidence;
 }
 
 export function judge(evidence: Evidence, bounds: Bounds = DEFAULT_BOUNDS): CheckResult[] {
-	const heap = checkHeap(evidence.heap, bounds, evidence.children);
+	const heap = checkHeap(evidence, bounds);
 	return [
 		checkRun(evidence.run),
 		checkEngine(evidence.engineStarts),
@@ -429,12 +437,52 @@ export function slope(points: readonly (readonly [number, number])[]): number {
 	return points.reduce((sum, [x, y]) => sum + (x - meanX) * (y - meanY), 0) / spread;
 }
 
-function checkHeap(samples: readonly HeapSample[], bounds: Bounds, subagents: number): CheckResult {
+/**
+ * The growth of `y` over `x` within segments, pooled: each segment's own mean is taken out before the fit, so a drop
+ * between segments (the heap a compaction frees) never counts as negative growth. With one segment it is the ordinary
+ * least-squares slope. Undefined when no segment has two different `x`.
+ */
+export function slopeWithinSegments(points: readonly { x: number; y: number; segment: number }[]): number | undefined {
+	const segments = new Map<number, { x: number; y: number }[]>();
+	for (const point of points) segments.set(point.segment, [...(segments.get(point.segment) ?? []), point]);
+	let covariance = 0;
+	let spread = 0;
+	for (const members of segments.values()) {
+		const meanX = members.reduce((sum, point) => sum + point.x, 0) / members.length;
+		const meanY = members.reduce((sum, point) => sum + point.y, 0) / members.length;
+		for (const point of members) {
+			covariance += (point.x - meanX) * (point.y - meanY);
+			spread += (point.x - meanX) ** 2;
+		}
+	}
+	return spread === 0 ? undefined : covariance / spread;
+}
+
+/** Nightly runs that set the trend D4 compares a night's growth with. */
+export const HEAP_TREND_NIGHTS = 7;
+
+/**
+ * The most a nightly run's D4 growth may be, given the growth of earlier nights (oldest first): 50% above the median
+ * of the last 7, and at least 0.5 MB a minute above it, so a median near zero doesn't fail on noise. Undefined until
+ * there are 7 nights.
+ */
+export function heapTrendLimit(history: readonly number[]): { median: number; limit: number } | undefined {
+	if (history.length < HEAP_TREND_NIGHTS) return undefined;
+	const last = [...history.slice(-HEAP_TREND_NIGHTS)].sort((a, b) => a - b);
+	const median = last[Math.floor(HEAP_TREND_NIGHTS / 2)] as number;
+	return { median, limit: Math.max(median * 1.5, median + 0.5) };
+}
+
+function checkHeap(evidence: Evidence, bounds: Bounds): CheckResult {
 	const title = "The engine's memory does not grow with time or finished work";
-	const points = samples
-		.filter((sample) => sample.minute >= bounds.heapFromMinute)
-		.map((sample) => [sample.minute, sample.heapUsedBytes / 1048576] as const);
-	const minutes = new Set(points.map(([minute]) => minute)).size;
+	const samples = evidence.heap.filter((sample) => sample.minute >= bounds.heapFromMinute);
+	const compactions = [...evidence.compactionTimes].sort((a, b) => a - b);
+	const points = samples.map((sample) => ({
+		x: sample.minute,
+		y: sample.heapUsedBytes / 1048576,
+		segment: compactions.filter((at) => at <= sample.at).length,
+	}));
+	const minutes = new Set(points.map((point) => point.x)).size;
 	if (minutes < 3)
 		return {
 			name: "D4",
@@ -442,18 +490,38 @@ function checkHeap(samples: readonly HeapSample[], bounds: Bounds, subagents: nu
 			pass: false,
 			detail: `heap samples after a full collection in only ${minutes} different minutes from minute ${bounds.heapFromMinute} on; 3 are needed`,
 		};
-	const growth = slope(points);
-	const bound = heapBound(bounds, subagents);
+	const growth = slopeWithinSegments(points);
+	const segments = new Set(points.map((point) => point.segment)).size;
+	if (growth === undefined)
+		return {
+			name: "D4",
+			title,
+			pass: false,
+			detail: `the main session compacted between every two heap samples, so no growth can be fitted between compactions`,
+		};
+	const bound = heapBound(bounds, evidence.children);
+	const trend = heapTrendLimit(evidence.heapHistory);
 	const shown = points.length <= 12 ? points : [...points.slice(0, 4), undefined, ...points.slice(-4)];
 	const signed = (value: number): string => `${value >= 0 ? "+" : ""}${value.toFixed(1)}`;
+	const trendText =
+		trend === undefined
+			? evidence.heapHistory.length > 0
+				? `; ${evidence.heapHistory.length} of ${HEAP_TREND_NIGHTS} nights recorded for the trend`
+				: ""
+			: growth > trend.limit
+				? `; ${signed(growth)} MB/min is more than 50% above the median of the last ${HEAP_TREND_NIGHTS} nights, ${signed(trend.median)} MB/min (limit ${signed(trend.limit)})`
+				: `; median of the last ${HEAP_TREND_NIGHTS} nights ${signed(trend.median)} MB/min (limit ${signed(trend.limit)})`;
 	return {
 		name: "D4",
 		title,
-		pass: growth <= bound,
+		pass: growth <= bound && (trend === undefined || growth <= trend.limit),
+		heapGrowth: growth,
 		detail:
-			`heap after a full collection ${shown.map((point) => (point === undefined ? "…" : `m${point[0]} ${point[1].toFixed(0)} MB`)).join(", ")}; ` +
-			`growth ${signed(growth)} MB/min from minute ${bounds.heapFromMinute} ` +
-			`(bound ${bound.toFixed(1)}: ${bounds.heapMbPerMinutePer100Subagents} per 100 subagents, and at least that for fewer)`,
+			`heap after a full collection ${shown.map((point) => (point === undefined ? "…" : `m${point.x} ${point.y.toFixed(0)} MB`)).join(", ")}; ` +
+			`growth ${signed(growth)} MB/min from minute ${bounds.heapFromMinute}` +
+			(segments > 1 ? `, fitted between the main session's ${segments - 1} compactions` : "") +
+			` (bound ${bound.toFixed(1)}: ${bounds.heapMbPerMinutePer100Subagents} per 100 subagents, and at least that for fewer)` +
+			trendText,
 	};
 }
 
