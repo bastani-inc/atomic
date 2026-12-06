@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
@@ -8,6 +8,7 @@ import {
 	BLOCK_DIGESTS_FILENAME,
 	blockCountOf,
 	deltaFromBlockDigests,
+	forgetBlockDigests,
 	readBlockDigests,
 	writeBlockDigests,
 } from "../../packages/coding-agent/src/core/snapshots/block-digests.js";
@@ -70,17 +71,29 @@ describe("block digests kept for the head generation", () => {
 		}
 	});
 
-	test("a header that is JSON but not an object reads as no digests", async () => {
+	test("a header that is not JSON, or JSON but not an object, reads as no digests", async () => {
 		const dir = stateDir();
 		const path = join(dir, BLOCK_DIGESTS_FILENAME);
 		const body = Buffer.concat([digest("a"), digest("b"), digest("c")]);
-		for (const json of ["null", "7", '"snap-3"', "[]", "true"]) {
+		for (const json of ["{", "null", "7", '"snap-3"', "[]", "true"]) {
 			const header = Buffer.from(json, "utf8");
 			const length = Buffer.alloc(4);
 			length.writeUInt32LE(header.byteLength);
 			writeFileSync(path, Buffer.concat([Buffer.from("ATBLKD1\n", "ascii"), length, header, body]));
 			assert.equal(await readBlockDigests(dir, binding, ranges), undefined, json);
 		}
+	});
+
+	test("forgetting removes the file, and a write that can't put its file in place leaves no temporary file", async () => {
+		const dir = stateDir();
+		await forgetBlockDigests(dir);
+		await writeBlockDigests(dir, binding, Buffer.concat([digest("a"), digest("b"), digest("c")]));
+		await forgetBlockDigests(dir);
+		assert.deepEqual(readdirSync(dir), []);
+
+		mkdirSync(join(dir, BLOCK_DIGESTS_FILENAME));
+		await assert.rejects(writeBlockDigests(dir, binding, Buffer.concat([digest("a"), digest("b"), digest("c")])));
+		assert.deepEqual(readdirSync(dir), [BLOCK_DIGESTS_FILENAME]);
 	});
 
 	test("counts a partial last block as a block", () => {

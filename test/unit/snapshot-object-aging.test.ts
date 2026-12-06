@@ -101,6 +101,78 @@ describe("objects shared with earlier generations that age while a save or rollb
 		assert.deepEqual(readImageSlice(woke.imagePath, FAR), Buffer.alloc(BLOCK, 0xcc));
 	});
 
+	test("a save stores again the whole bucket whose kept layer aged away, and not another bucket's bytes", async () => {
+		const env = await savedChain();
+		writeImageBlock(env.imageA, FAR, 0xcc);
+		const gen2 = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		if (!gen2.saved) throw gen2.error;
+		const farLayer = manifestChunks(env.sandbox, gen2.snapshotId).find((c) => c.bucket === 1)!;
+		// Bucket 0 gets a second layer, so bucket 1 is the only bucket that is still one whole layer.
+		writeImageBlock(env.imageA, BLOCK * 5, 0xab);
+		vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
+		const saved = await saveSnapshotInternal({
+			cwd: env.mountA,
+			chain: CHAIN,
+			onBeforeManifestPut: () => {
+				vi.setSystemTime(Date.now() + TWO_HOURS_MS);
+				rmSync(objectPath(env.sandbox, farLayer.dataKey));
+			},
+			...env.common,
+		});
+		vi.useRealTimers();
+		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+
+		const woke = await restoreSnapshot({ cwd: env.sandbox.mount("fresh"), chain: CHAIN, ...env.common });
+		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xaa));
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 5), Buffer.alloc(BLOCK, 0xab));
+		assert.deepEqual(readImageSlice(woke.imagePath, FAR), Buffer.alloc(BLOCK, 0xcc));
+	});
+
+	test("a save whose kept patch layer aged away stops before moving the head, and the next save stores its bucket anew", async () => {
+		const env = await savedChain();
+		writeImageBlock(env.imageA, BLOCK * 5, 0xab);
+		const gen2 = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		if (!gen2.saved) throw gen2.error;
+		const manifest = JSON.parse(
+			readFileSync(join(env.sandbox.storeDir, "manifests", `${gen2.snapshotId}.json`), "utf8"),
+		) as { diff: { buckets: { layers: { dataKey: string }[] }[] } };
+		const patch = manifest.diff.buckets[0]!.layers[1]!.dataKey;
+		writeImageBlock(env.imageA, FAR, 0xcc);
+		vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
+		const stopped = await saveSnapshotInternal({
+			cwd: env.mountA,
+			chain: CHAIN,
+			onBeforeManifestPut: () => {
+				vi.setSystemTime(Date.now() + TWO_HOURS_MS);
+				rmSync(objectPath(env.sandbox, patch));
+			},
+			...env.common,
+		});
+		vi.useRealTimers();
+		assert.equal(stopped.saved, false);
+		if (stopped.saved) throw new Error("unreachable");
+		assert.equal(stopped.error.code, "unreachable");
+		assert.equal(stopped.error.retryable, true);
+		assert.equal(
+			stopped.error.message,
+			`Stored layer "${patch}" was deleted before this save committed; save again to store its bucket anew.`,
+		);
+		assert.equal(
+			(await listSnapshotGenerations({ cwd: env.mountA, chain: CHAIN, ...env.common })).head?.generation,
+			2,
+		);
+
+		const again = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		if (!again.saved) throw again.error;
+		const woke = await restoreSnapshot({ cwd: env.sandbox.mount("fresh"), chain: CHAIN, ...env.common });
+		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		assert.equal(woke.generation, 3);
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xaa));
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 5), Buffer.alloc(BLOCK, 0xab));
+		assert.deepEqual(readImageSlice(woke.imagePath, FAR), Buffer.alloc(BLOCK, 0xcc));
+	});
+
 	test("a rollback stops before moving the head when an object it needs vanished meanwhile", async () => {
 		const env = await savedChain();
 		writeImageBlock(env.imageA, BLOCK * 4, 0xbb);

@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
-import { openSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
+import {
+	collectSnapshotStoreGarbage,
+	openSnapshotObjectStore,
+} from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import {
 	assertBucketShape,
 	compactPlannedBuckets,
@@ -16,10 +19,14 @@ import {
 import { BLOCK_DIGESTS_FILENAME } from "../../packages/coding-agent/src/core/snapshots/block-digests.js";
 import { validateImageManifest } from "../../packages/coding-agent/src/core/snapshots/capture.js";
 import {
+	forkSnapshot,
 	initSnapshotWorktree,
 	isSnapshotError,
+	listSnapshotGenerations,
+	prepareSnapshotBase,
 	resolveWorktreeStateDir,
 	restoreSnapshot,
+	rollbackSnapshot,
 	saveSnapshot,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import type { BlockdiffManifestBucket } from "../../packages/coding-agent/src/core/snapshots/types.js";
@@ -27,6 +34,7 @@ import {
 	BLOCK,
 	createMockMount,
 	createSnapshotSandbox,
+	IMAGE_BYTES,
 	prepareTestBase,
 	readImageSlice,
 	removeSnapshotSandboxes,
@@ -252,6 +260,19 @@ describe("flattening a bucket for another storage location", () => {
 					signal: AbortSignal.abort(),
 				}),
 			);
+			// Each layer is intact, but together they don't give the bucket's bytes.
+			await assert.rejects(
+				flattenBucket(
+					store,
+					{ ...bucket, rawSha256: sha(base) },
+					{ tempDir: dir, compression: "none", generation: 1 },
+				),
+				(error) =>
+					isSnapshotError(error) &&
+					error.code === "corrupt" &&
+					error.message ===
+						`Snapshot bucket 0 SHA-256 mismatch after applying its layers (expected ${sha(base)}, got ${sha(expected)}).`,
+			);
 		} finally {
 			await store.close();
 		}
@@ -259,7 +280,8 @@ describe("flattening a bucket for another storage location", () => {
 });
 
 const CHAIN = "edges-chain";
-async function savedChain() {
+/** Generation 1 of a chain whose worktree changed block 4 (and, with `secondBucket`, a block of the next bucket). */
+async function savedChain(options: { readonly secondBucket?: boolean } = {}) {
 	const sandbox = createSnapshotSandbox("atomic-layer-edges-");
 	const mock = createMockMount({});
 	const snapshots = snapshotSettings(sandbox, mock.controller);
@@ -268,17 +290,29 @@ async function savedChain() {
 	const mountA = sandbox.mount("a");
 	const init = await initSnapshotWorktree({ cwd: mountA, baseId: prepared.base.baseId, chain: CHAIN, ...common });
 	writeImageBlock(init.imagePath, BLOCK * 4, 0xaa);
+	if (options.secondBucket === true) writeImageBlock(init.imagePath, 8 * 1024 * 1024 + BLOCK, 0xba);
 	const gen1 = await saveSnapshot({ cwd: mountA, chain: CHAIN, ...common });
 	if (!gen1.saved) throw gen1.error;
 	return { sandbox, common, mountA, imageA: init.imagePath, gen1 };
+}
+
+/** Every data object under a `file://` store's folder, as its storage key. */
+function storedDataKeys(storeDir: string): string[] {
+	const root = join(storeDir, "data");
+	if (!existsSync(root)) return [];
+	return readdirSync(root, { recursive: true, withFileTypes: true })
+		.filter((entry) => entry.isFile())
+		.map((entry) => relative(storeDir, join(entry.parentPath, entry.name)).split(sep).join("/"))
+		.sort();
 }
 const manifestOf = (env: Awaited<ReturnType<typeof savedChain>>, snapshotId: string) =>
 	JSON.parse(readFileSync(join(env.sandbox.storeDir, "manifests", `${snapshotId}.json`), "utf8"));
 
 describe("the stored manifest of a save", () => {
 	test("lists its objects sorted, and the strict check names what is wrong", async () => {
-		const env = await savedChain();
+		const env = await savedChain({ secondBucket: true });
 		const manifest = manifestOf(env, env.gen1.snapshotId);
+		assert.equal(manifest.blobs.length, 3);
 		assert.deepEqual(manifest.blobs, [...manifest.blobs].sort());
 		const corrupt = (patch: (m: typeof manifest) => void, detail: string) => {
 			const copy = structuredClone(manifest);
@@ -307,6 +341,115 @@ describe("the stored manifest of a save", () => {
 				})),
 			};
 		}, "chunk range is misaligned, overlapping, or out of bucket/image bounds");
+	});
+});
+
+describe("collecting a store whose head names a manifest that is null", () => {
+	test("refuses as corrupt, naming the manifest, and deletes nothing", async () => {
+		const env = await savedChain();
+		const manifestPath = join(env.sandbox.storeDir, "manifests", `${env.gen1.snapshotId}.json`);
+		writeFileSync(manifestPath, "null");
+		const headPath = join(env.sandbox.storeDir, "heads", `${CHAIN}.json`);
+		writeFileSync(
+			headPath,
+			JSON.stringify({ ...JSON.parse(readFileSync(headPath, "utf8")), manifestSha256: sha(Buffer.from("null")) }),
+		);
+		const before = storedDataKeys(env.sandbox.storeDir);
+		const store = await openSnapshotObjectStore({ url: pathToFileURL(env.sandbox.storeDir).toString() });
+		try {
+			await assert.rejects(
+				collectSnapshotStoreGarbage(store, { graceSeconds: 0, noActiveWriters: true }),
+				(error: unknown) =>
+					error instanceof Error &&
+					error.message ===
+						`Snapshot manifest "manifests/${env.gen1.snapshotId}.json" must be a JSON object (corrupt). Aborted garbage collection so objects referenced by an unreadable manifest are never deleted.`,
+			);
+		} finally {
+			await store.close();
+		}
+		assert.deepEqual(storedDataKeys(env.sandbox.storeDir), before);
+	});
+});
+
+describe("a chain whose base is in separate base storage", () => {
+	test("a rollback and a fork list only their data objects, sorted, and the fork restores", async () => {
+		const sandbox = createSnapshotSandbox("atomic-layer-split-");
+		const mock = createMockMount({});
+		const baseStorage = pathToFileURL(join(sandbox.root, "base-store")).toString();
+		const prepared = await prepareSnapshotBase({
+			imageSizeBytes: IMAGE_BYTES,
+			snapshots: snapshotSettings(sandbox, mock.controller, { storage: baseStorage }),
+			agentDir: sandbox.agentDir,
+			env: {},
+		});
+		const common = {
+			snapshots: snapshotSettings(sandbox, mock.controller, { baseStorage }),
+			agentDir: sandbox.agentDir,
+			env: {},
+		};
+		const mount = sandbox.mount("a");
+		const init = await initSnapshotWorktree({ cwd: mount, baseId: prepared.base.baseId, chain: CHAIN, ...common });
+		writeImageBlock(init.imagePath, BLOCK * 4, 0xaa);
+		writeImageBlock(init.imagePath, 8 * 1024 * 1024 + BLOCK, 0xba);
+		const gen1 = await saveSnapshot({ cwd: mount, chain: CHAIN, ...common });
+		if (!gen1.saved) throw gen1.error;
+		writeImageBlock(init.imagePath, BLOCK * 4, 0xab);
+		const gen2 = await saveSnapshot({ cwd: mount, chain: CHAIN, ...common });
+		if (!gen2.saved) throw gen2.error;
+		const listsItsData = (snapshotId: string) => {
+			const manifest = JSON.parse(readFileSync(join(sandbox.storeDir, "manifests", `${snapshotId}.json`), "utf8"));
+			const data = (manifest.diff.buckets as { layers: { dataKey: string }[] }[]).flatMap((b) =>
+				b.layers.map((l) => l.dataKey),
+			);
+			assert.deepEqual(manifest.blobs, [...new Set(data)].sort());
+			assert.equal(manifest.blobs.includes(prepared.base.compactKey), false);
+		};
+
+		const rolled = await rollbackSnapshot({ cwd: mount, chain: CHAIN, to: 1, ...common });
+		if (rolled.status !== "restored") throw new Error(`unexpected ${rolled.status}`);
+		const listed = await listSnapshotGenerations({ cwd: mount, chain: CHAIN, ...common });
+		assert.equal(listed.head?.generation, 3);
+		listsItsData(listed.head!.snapshotId);
+
+		const forked = await forkSnapshot({ fromChain: CHAIN, chain: "split-copy", generation: 2, ...common });
+		listsItsData(forked.snapshotId);
+		const woke = await restoreSnapshot({ cwd: sandbox.mount("b"), chain: "split-copy", ...common });
+		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xab));
+		assert.deepEqual(readImageSlice(woke.imagePath, 8 * 1024 * 1024 + BLOCK), Buffer.alloc(BLOCK, 0xba));
+	});
+});
+
+describe("the size limit of a save with layers", () => {
+	test("counts every stored layer, not only the diff, against snapshots.maxDiffBytes", async () => {
+		const sandbox = createSnapshotSandbox("atomic-layer-limit-");
+		const mock = createMockMount({});
+		const snapshots = snapshotSettings(sandbox, mock.controller, { compression: "none" });
+		const common = { snapshots, agentDir: sandbox.agentDir, env: {} };
+		const prepared = await prepareTestBase(sandbox, mock.controller);
+		const mount = sandbox.mount("a");
+		const init = await initSnapshotWorktree({ cwd: mount, baseId: prepared.base.baseId, chain: CHAIN, ...common });
+		for (const block of [4, 5, 6]) writeImageBlock(init.imagePath, BLOCK * block, 0xaa);
+		const gen1 = await saveSnapshot({ cwd: mount, chain: CHAIN, ...common });
+		if (!gen1.saved) throw gen1.error;
+		// The next diff is 16 KiB (a 4 KiB header and three blocks); its bucket stores three blocks plus a patch of two.
+		for (const block of [4, 5]) writeImageBlock(init.imagePath, BLOCK * block, 0xab);
+		const limited = await saveSnapshot({
+			cwd: mount,
+			chain: CHAIN,
+			...common,
+			snapshots: { ...snapshots, maxDiffBytes: 4 * BLOCK },
+		});
+		assert.equal(limited.saved, false);
+		if (limited.saved) throw new Error("unreachable");
+		assert.equal(limited.error.code, "image-too-large");
+		assert.match(
+			limited.error.message,
+			/^Chunked snapshot diff is .+, exceeding snapshots\.maxDiffBytes \(.+, sdk\)\. Raise snapshots\.maxDiffBytes to allow larger snapshots\.$/u,
+		);
+		assert.equal((await listSnapshotGenerations({ cwd: mount, chain: CHAIN, ...common })).head?.generation, 1);
+		const allowed = await saveSnapshot({ cwd: mount, chain: CHAIN, ...common });
+		assert.equal(allowed.saved && allowed.generation, 2);
 	});
 });
 
@@ -339,5 +482,73 @@ describe("saving with block digests and kept layers", () => {
 		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xaa));
 		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 5), Buffer.alloc(BLOCK, 0xab));
 		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 6), Buffer.alloc(BLOCK, 0xac));
+		// The patch layer planned on top of the missing layer is not uploaded: every stored object is named by a manifest.
+		const named = new Set(
+			[env.gen1.snapshotId, gen2.snapshotId, gen3.snapshotId].flatMap((id) => manifestOf(env, id).blobs as string[]),
+		);
+		assert.deepEqual(
+			storedDataKeys(env.sandbox.storeDir).filter((key) => !named.has(key)),
+			[],
+		);
+	});
+});
+
+describe("forking a layered generation into other storage", () => {
+	test("stores each bucket as one layer of its composed bytes, which the other storage restores alone", async () => {
+		const env = await savedChain();
+		writeImageBlock(env.imageA, BLOCK * 5, 0xab);
+		const gen2 = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		if (!gen2.saved) throw gen2.error;
+		const source = manifestOf(env, gen2.snapshotId).diff.buckets[0];
+		assert.equal(source.layers.length, 2);
+
+		const otherDir = join(env.sandbox.root, "other-store");
+		const other = { ...env.common.snapshots, storage: pathToFileURL(otherDir).toString() };
+		const forked = await forkSnapshot({
+			fromChain: CHAIN,
+			chain: "moved",
+			fromSnapshots: env.common.snapshots,
+			snapshots: other,
+			agentDir: env.sandbox.agentDir,
+			env: {},
+		});
+		const target = JSON.parse(readFileSync(join(otherDir, "manifests", `${forked.snapshotId}.json`), "utf8"));
+		const layers = target.diff.buckets[0].layers as { dataKey: string }[];
+		assert.equal(layers.length, 1);
+		for (const l of source.layers as { dataKey: string }[]) assert.notEqual(layers[0]!.dataKey, l.dataKey);
+		assert.deepEqual(storedDataKeys(otherDir), [...target.blobs].sort());
+
+		rmSync(env.sandbox.storeDir, { recursive: true, force: true });
+		const woke = await restoreSnapshot({
+			cwd: env.sandbox.mount("far"),
+			chain: "moved",
+			snapshots: { ...other, baseCacheDir: join(env.sandbox.root, "far-bases") },
+			agentDir: env.sandbox.agentDir,
+			env: {},
+		});
+		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xaa));
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 5), Buffer.alloc(BLOCK, 0xab));
+	});
+
+	test("stops and names the object when the source storage lost one it must copy", async () => {
+		const env = await savedChain();
+		const compactKey = manifestOf(env, env.gen1.snapshotId).base.compactKey as string;
+		rmSync(join(env.sandbox.storeDir, ...compactKey.split("/")));
+		await assert.rejects(
+			forkSnapshot({
+				fromChain: CHAIN,
+				chain: "moved",
+				fromSnapshots: env.common.snapshots,
+				snapshots: { ...env.common.snapshots, storage: pathToFileURL(join(env.sandbox.root, "other")).toString() },
+				agentDir: env.sandbox.agentDir,
+				env: {},
+			}),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "base-unavailable" &&
+				error.message ===
+					`Cannot fork chain "${CHAIN}" generation 1: source object "${compactKey}" is missing (it may have been pruned; retry the fork).`,
+		);
 	});
 });
