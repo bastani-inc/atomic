@@ -4,14 +4,23 @@
 // `create` and `apply`. ReFS retrieval-pointer block mapping stays disabled in shipped builds
 // until full write-flush + divergence verification passes across the Windows chaos matrix.
 
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
-use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::{ERROR_SHARING_VIOLATION, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::{
-	GetDiskFreeSpaceW, GetVolumeInformationByHandleW, GetVolumePathNameW,
+	FILE_ATTRIBUTE_SPARSE_FILE, FILE_SHARE_READ, GetDiskFreeSpaceW, GetVolumeInformationByHandleW,
+	GetVolumePathNameW,
+};
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::{
+	DUPLICATE_EXTENTS_DATA, FSCTL_DUPLICATE_EXTENTS_TO_FILE, FSCTL_GET_INTEGRITY_INFORMATION,
+	FSCTL_GET_INTEGRITY_INFORMATION_BUFFER, FSCTL_SET_INTEGRITY_INFORMATION,
+	FSCTL_SET_INTEGRITY_INFORMATION_BUFFER, FSCTL_SET_SPARSE,
 };
 
 use crate::atomic_file::TempOutput;
@@ -104,6 +113,202 @@ pub fn view_file_extents(_path: &Path) -> Result<Vec<FileExtent>, BlockdiffError
 	))
 }
 
+/// `FILE_SUPPORTS_BLOCK_REFCOUNTING` from winnt.h: the volume can share clusters between files (ReFS, Dev Drive).
+const FILE_SUPPORTS_BLOCK_REFCOUNTING: u32 = 0x0800_0000;
+
+/// Clones `source` into the new file `destination` on the same volume with `FSCTL_DUPLICATE_EXTENTS_TO_FILE`,
+/// so both share the source's clusters and no data is copied (ReFS and Dev Drive block cloning).
+///
+/// The source is opened denying writers for the whole clone: while another handle has it open for writing (an
+/// attached VHDX, for example), the open fails and nothing is created. Returns `Ok(false)` without creating
+/// anything when the source's volume can't share clusters (NTFS). `destination` must not exist; a clone that fails
+/// part way removes it. The steps follow Microsoft's block-cloning rules: the destination is sparse while clusters
+/// are cloned, carries the source's integrity-stream setting, has the source's length, and each call clones less
+/// than 4 GiB ending on a cluster boundary.
+pub fn clone_file(source: &Path, destination: &Path) -> Result<bool, BlockdiffError> {
+	let src =
+		OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(source).map_err(|error| {
+			if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) {
+				BlockdiffError::io(
+					format!("'{}' is open for writing, so it can't be cloned", source.display()),
+					error,
+				)
+			} else {
+				BlockdiffError::io(format!("open '{}'", source.display()), error)
+			}
+		})?;
+	if volume_flags(&src, source)? & FILE_SUPPORTS_BLOCK_REFCOUNTING == 0 {
+		return Ok(false);
+	}
+	let integrity = integrity_information(&src).map_err(|error| {
+		BlockdiffError::io(format!("read the integrity setting of '{}'", source.display()), error)
+	})?;
+	let cluster = u64::from(integrity.ClusterSizeInBytes);
+	if cluster == 0 || !cluster.is_power_of_two() {
+		return Ok(false);
+	}
+	let metadata = src
+		.metadata()
+		.map_err(|error| BlockdiffError::io(format!("stat '{}'", source.display()), error))?;
+	let length = metadata.len();
+	let source_sparse = metadata.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE != 0;
+
+	let dest = OpenOptions::new()
+		.read(true)
+		.write(true)
+		.create_new(true)
+		.share_mode(0)
+		.open(destination)
+		.map_err(|error| BlockdiffError::io(format!("create '{}'", destination.display()), error))?;
+	let cloned = (|| -> io::Result<()> {
+		set_sparse(&dest, true)?;
+		// Dev Drive may refuse the setting; the clone then says whether the volume needed it.
+		let _ = set_integrity_information(&dest, &integrity);
+		dest.set_len(length)?;
+		let end = length.div_ceil(cluster) * cluster;
+		let most = (4u64 << 30) - cluster;
+		let mut offset = 0u64;
+		while offset < end {
+			let count = most.min(end - offset);
+			duplicate_extents(&src, &dest, offset, count)?;
+			offset += count;
+		}
+		if !source_sparse {
+			set_sparse(&dest, false)?;
+		}
+		Ok(())
+	})();
+	if let Err(error) = cloned {
+		drop(dest);
+		let _ = fs::remove_file(destination);
+		return Err(BlockdiffError::io(
+			format!("block-clone '{}' to '{}'", source.display(), destination.display()),
+			error,
+		));
+	}
+	Ok(true)
+}
+
+fn volume_flags(file: &File, path: &Path) -> Result<u32, BlockdiffError> {
+	let mut flags = 0u32;
+	// SAFETY: the handle stays open for the call; only the flags out-parameter is written.
+	let ok = unsafe {
+		GetVolumeInformationByHandleW(
+			file.as_raw_handle() as HANDLE,
+			std::ptr::null_mut(),
+			0,
+			std::ptr::null_mut(),
+			std::ptr::null_mut(),
+			&mut flags,
+			std::ptr::null_mut(),
+			0,
+		)
+	};
+	if ok == 0 {
+		return Err(BlockdiffError::io(
+			format!("read the volume flags of '{}'", path.display()),
+			io::Error::last_os_error(),
+		));
+	}
+	Ok(flags)
+}
+
+fn control(
+	file: &File,
+	code: u32,
+	input: *const core::ffi::c_void,
+	input_len: usize,
+	output: *mut core::ffi::c_void,
+	output_len: usize,
+) -> io::Result<()> {
+	let mut returned = 0u32;
+	// SAFETY: the buffers are valid for the lengths given and outlive the synchronous call; the handle stays open.
+	let ok = unsafe {
+		DeviceIoControl(
+			file.as_raw_handle() as HANDLE,
+			code,
+			input,
+			input_len as u32,
+			output,
+			output_len as u32,
+			&mut returned,
+			std::ptr::null_mut(),
+		)
+	};
+	if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+fn set_sparse(file: &File, sparse: bool) -> io::Result<()> {
+	let flag: u8 = u8::from(sparse);
+	control(
+		file,
+		FSCTL_SET_SPARSE,
+		(&raw const flag).cast(),
+		size_of::<u8>(),
+		std::ptr::null_mut(),
+		0,
+	)
+}
+
+fn integrity_information(file: &File) -> io::Result<FSCTL_GET_INTEGRITY_INFORMATION_BUFFER> {
+	let mut info = FSCTL_GET_INTEGRITY_INFORMATION_BUFFER {
+		ChecksumAlgorithm: 0,
+		Reserved: 0,
+		Flags: 0,
+		ChecksumChunkSizeInBytes: 0,
+		ClusterSizeInBytes: 0,
+	};
+	control(
+		file,
+		FSCTL_GET_INTEGRITY_INFORMATION,
+		std::ptr::null(),
+		0,
+		(&raw mut info).cast(),
+		size_of::<FSCTL_GET_INTEGRITY_INFORMATION_BUFFER>(),
+	)?;
+	Ok(info)
+}
+
+fn set_integrity_information(
+	file: &File,
+	from: &FSCTL_GET_INTEGRITY_INFORMATION_BUFFER,
+) -> io::Result<()> {
+	let info = FSCTL_SET_INTEGRITY_INFORMATION_BUFFER {
+		ChecksumAlgorithm: from.ChecksumAlgorithm,
+		Reserved: 0,
+		Flags: from.Flags,
+	};
+	control(
+		file,
+		FSCTL_SET_INTEGRITY_INFORMATION,
+		(&raw const info).cast(),
+		size_of::<FSCTL_SET_INTEGRITY_INFORMATION_BUFFER>(),
+		std::ptr::null_mut(),
+		0,
+	)
+}
+
+fn duplicate_extents(source: &File, dest: &File, offset: u64, count: u64) -> io::Result<()> {
+	let to_i64 = |value: u64| {
+		i64::try_from(value)
+			.map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset out of range"))
+	};
+	let data = DUPLICATE_EXTENTS_DATA {
+		FileHandle: source.as_raw_handle() as HANDLE,
+		SourceFileOffset: to_i64(offset)?,
+		TargetFileOffset: to_i64(offset)?,
+		ByteCount: to_i64(count)?,
+	};
+	control(
+		dest,
+		FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+		(&raw const data).cast(),
+		size_of::<DUPLICATE_EXTENTS_DATA>(),
+		std::ptr::null_mut(),
+		0,
+	)
+}
+
 #[cfg(test)]
 mod tests {
 	use std::fs::{self, OpenOptions};
@@ -188,6 +393,84 @@ mod tests {
 			rw.set_readonly(false);
 			let _ = fs::set_permissions(&target, rw);
 		}
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	/// A new folder for one clone test: under `ATOMIC_BLOCKDIFF_REFS_DIR` (a folder on ReFS or a Dev Drive) when it is
+	/// set, else under the temporary folder. Also says whether the folder is meant to block-clone.
+	fn clone_test_dir(name: &str) -> (std::path::PathBuf, bool) {
+		let refs = std::env::var_os("ATOMIC_BLOCKDIFF_REFS_DIR").map(std::path::PathBuf::from);
+		let on_refs = refs.is_some();
+		let dir = refs
+			.unwrap_or_else(std::env::temp_dir)
+			.join(format!("atomic-blockdiff-clone-{name}-{}", std::process::id()));
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		(dir, on_refs)
+	}
+
+	fn pattern(len: usize) -> Vec<u8> {
+		(0..len).map(|i| (i * 31 % 251) as u8).collect()
+	}
+
+	#[test]
+	fn clone_file_shares_the_whole_file_where_the_volume_can_and_creates_nothing_elsewhere() {
+		let (dir, on_refs) = clone_test_dir("copy");
+		let source = dir.join("image.vhdx");
+		// Not a whole number of clusters: the last clone call runs past the end of the file.
+		let bytes = pattern(3 * 65_536 + 12_345);
+		fs::write(&source, &bytes).unwrap();
+		let dest = dir.join("clone.vhdx");
+
+		let cloned = clone_file(&source, &dest).unwrap();
+
+		if on_refs {
+			assert!(cloned, "ATOMIC_BLOCKDIFF_REFS_DIR is on a volume that can't block-clone");
+		}
+		if cloned {
+			assert_eq!(fs::read(&dest).unwrap(), bytes);
+			// The clone is a file of its own: writing it leaves the source as it was.
+			fs::write(&dest, b"changed").unwrap();
+			assert_eq!(fs::read(&source).unwrap(), bytes);
+		} else {
+			assert!(!dest.exists());
+		}
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn clone_file_refuses_a_source_another_handle_has_open_for_writing() {
+		let (dir, _) = clone_test_dir("writer");
+		let source = dir.join("image.vhdx");
+		fs::write(&source, pattern(65_536)).unwrap();
+		let writer = OpenOptions::new().write(true).open(&source).unwrap();
+		let dest = dir.join("clone.vhdx");
+
+		let err = clone_file(&source, &dest).unwrap_err();
+
+		assert_eq!(err.code(), "IO");
+		assert!(err.to_string().contains("is open for writing"), "{err}");
+		assert!(!dest.exists());
+		drop(writer);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn clone_file_never_replaces_an_existing_file() {
+		let (dir, on_refs) = clone_test_dir("exists");
+		let source = dir.join("image.vhdx");
+		fs::write(&source, pattern(65_536)).unwrap();
+		let dest = dir.join("clone.vhdx");
+		fs::write(&dest, b"keep").unwrap();
+
+		let outcome = clone_file(&source, &dest);
+
+		if on_refs {
+			assert_eq!(outcome.unwrap_err().code(), "IO");
+		} else {
+			assert!(!matches!(outcome, Ok(true)));
+		}
+		assert_eq!(fs::read(&dest).unwrap(), b"keep");
 		let _ = fs::remove_dir_all(&dir);
 	}
 }
