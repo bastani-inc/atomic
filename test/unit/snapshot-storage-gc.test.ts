@@ -27,6 +27,7 @@ import {
 	type SnapshotDeleteTarget,
 	type SnapshotObjectMeta,
 	type SnapshotObjectStore,
+	sha256FromDataObjectKey,
 } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
 import {
 	cachedBaseImagePath,
@@ -2270,6 +2271,41 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 			);
 		});
 
+		it("builds a base while a save on another machine re-stamps its compact object", async () => {
+			const storeRoot = join(tempDir, "store");
+			const prepared = await prepareTestBase(tempDir, storeRoot);
+			const local = new LocalSnapshotObjectStore(storeRoot);
+			// A cloud store reads a large object in ranges. A save elsewhere re-stamps the object's metadata, which gives it
+			// a new version with the same bytes: a download with a SHA-256 to check finishes anyway, but one without has to
+			// keep every range on the version it started with, so it fails with precondition-failed.
+			const restampedWhileRead: SnapshotObjectStore = Object.assign(Object.create(local) as SnapshotObjectStore, {
+				async getToFile(key: string, destPath: string, options?: Parameters<SnapshotObjectStore["getToFile"]>[2]) {
+					const digest =
+						options?.expectedSha256 === null
+							? undefined
+							: (options?.expectedSha256 ?? sha256FromDataObjectKey(key));
+					if (digest === undefined) {
+						throw new SnapshotStoreError({
+							code: "precondition-failed",
+							storageUrl: local.url,
+							key,
+							operation: "getToFile",
+							summary: `Precondition failed during getToFile on "${key}"`,
+							hint: "The object's version changed while it was read.",
+							retryable: false,
+						});
+					}
+					return local.getToFile(key, destPath, options);
+				},
+			});
+
+			const built = await ensureLocalBaseImage(restampedWhileRead, prepared.base, {
+				baseCacheDir: join(tempDir, "fresh-bases"),
+			});
+			assert.equal(built.cacheHit, false);
+			assert.equal((await stat(built.filePath)).size, prepared.base.imageBytes);
+		});
+
 		it("refuses a compact base object whose stored bytes changed, before building any image", async () => {
 			const storeRoot = join(tempDir, "store");
 			const prepared = await prepareTestBase(tempDir, storeRoot);
@@ -2289,7 +2325,7 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 					err instanceof SnapshotError &&
 					err.code === "corrupt" &&
 					err.message.includes(
-						`not the ${prepared.base.compactBytes} bytes with SHA-256 ${prepared.base.compactSha256}`,
+						`doesn't match the ${prepared.base.compactBytes} bytes with SHA-256 ${prepared.base.compactSha256}`,
 					),
 			);
 			assert.deepEqual(

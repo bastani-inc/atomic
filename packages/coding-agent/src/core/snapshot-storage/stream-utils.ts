@@ -10,6 +10,7 @@ import { mkdir, open, rename, stat, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { sleepFor } from "@bastani/atomic-timers";
 import { createModuleRequire } from "../../utils/module-require.js";
+import { loadNativeBlockdiff } from "../snapshots/native-blockdiff.js";
 import { SnapshotStoreError } from "./errors.js";
 import { assertSha256Hex, type SnapshotByteSource } from "./types.js";
 
@@ -336,6 +337,28 @@ export async function* iterateSourceChunks(
 }
 
 /** Computes streaming SHA-256 and byte length of a file on disk without buffering it in memory. */
+/** One segment longer than any file, so the native hasher returns only the whole file's SHA-256. */
+const WHOLE_FILE_SEGMENT_BYTES = 2 ** 53 - 64;
+
+/**
+ * Returns the SHA-256 and length of the file at `filePath`, hashed on a native thread so that a multi-gigabyte file
+ * doesn't hold the main thread. Hashes on the main thread instead when Atomic's native module can't hash the file.
+ */
+export async function hashFileOffMainThread(
+	filePath: string,
+	signal?: AbortSignal,
+): Promise<{ readonly sha256: string; readonly bytes: number }> {
+	let hashed: { readonly sha256: string; readonly bytes: number } | undefined;
+	try {
+		const result = await loadNativeBlockdiff().blockdiffHashSegments(filePath, WHOLE_FILE_SEGMENT_BYTES);
+		hashed = { sha256: result.sha256, bytes: result.size };
+	} catch {
+		hashed = undefined;
+	}
+	signal?.throwIfAborted();
+	return hashed ?? hashFileStreaming(filePath, signal);
+}
+
 export async function hashFileStreaming(
 	filePath: string,
 	signal?: AbortSignal,
@@ -381,7 +404,7 @@ export async function verifyFileIntegrity(
 	},
 ): Promise<{ readonly sha256: string; readonly bytes: number }> {
 	assertExpectedSha256(options);
-	const actual = await hashFileStreaming(filePath, options.signal);
+	const actual = await hashFileOffMainThread(filePath, options.signal);
 	if (options.expectedSize !== undefined && actual.bytes !== options.expectedSize) {
 		throw new SnapshotStoreError({
 			code: "corrupt",
