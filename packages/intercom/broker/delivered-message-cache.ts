@@ -104,9 +104,16 @@ function parseStoredMessage(row: Record<string, unknown> | undefined): Delivered
 	};
 }
 
-/** A send whose delivery record could not be saved was not forwarded: sending it again is safe. */
+/** A new send whose delivery record could not be saved was not forwarded: sending it again is safe. */
 export const DELIVERY_NOT_RECORDED_REASON =
 	"Intercom could not save this message's delivery record, so it was not sent; send it again";
+
+/**
+ * A send that may have reached its recipient (forwarded now or by an earlier attempt) whose record could not be saved:
+ * its outcome is uncertain, and sending it again could deliver it twice.
+ */
+export const DELIVERY_NOT_CONFIRMED_REASON =
+	"Intercom could not save the record that this message reached its recipient, so it may or may not have arrived; check with the recipient before you send it again";
 
 /** Authority-key path derived without introducing another user setting. */
 export function getDeliveredMessageAuthorityKeyPath(storagePath: string): string {
