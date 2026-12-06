@@ -22,6 +22,7 @@ import {
 	isUnnamedHolderRefusal,
 	quoteShellWord,
 	runCommandAsync,
+	unprotectedWorktreeFolder,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 
 /** The AppArmor label this process seems to run under while a test sets it; otherwise the machine's own. */
@@ -530,7 +531,10 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 		assert.ok(lastScript().includes(`$mp = '${mountPoint.replace(/'/gu, "''")}\\'`));
 
 		await controller.unmount({ imagePath, mountPoint, format: "vhdx-ntfs" });
-		const unmountScript = lastScript();
+		// After the detach the folder's refusal of new entries is set again (see below): the detach is the call before.
+		const unmountScript = calls()
+			.filter((call) => call[0] === "powershell.exe" && call[6]!.includes("Dismount-DiskImage"))
+			.at(-1)![6]!;
 		assert.ok(unmountScript.includes(`$mp = '${mountPoint.replace(/'/gu, "''")}\\'`), unmountScript);
 		assert.ok(unmountScript.includes("Dismount-DiskImage -ImagePath $img"), unmountScript);
 	});
@@ -541,25 +545,55 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 		const controller = createDefaultMountController("win32");
 		const imagePath = join(dir, "image.vhdx");
 		const mountPoint = join(dir, "wt");
-		const deny = ["icacls.exe", mountPoint, "/deny", "*S-1-1-0:(OI)(CI)(WD,AD)"];
-		const tools = () => calls().map((call) => (call[0] === "powershell.exe" ? ["powershell.exe"] : call));
+		/** Each PowerShell call, as "deny" (the script that refuses new entries, then reads the folder's rules back) or "other". */
+		const scripts = () =>
+			calls()
+				.filter((call) => call[0] === "powershell.exe")
+				.map((call) =>
+					call[6]!.includes("icacls.exe") && call[6]!.includes("'*S-1-1-0:(OI)(CI)(WD,AD)'") ? "deny" : "other",
+				);
+		respond("powershell.exe", { stdout: "DENIED\n" });
 
 		await controller.mount({ imagePath, mountPoint, format: "vhdx-ntfs" });
-		assert.deepEqual(tools(), [deny, ["powershell.exe"]], "refused before the image is mounted, and kept");
+		assert.deepEqual(scripts(), ["deny", "other"], "refused before the image is mounted, and kept");
+		const denyScript = calls().find((call) => call[6]?.includes("icacls.exe"))![6]!;
+		assert.ok(denyScript.includes("Get-Acl -LiteralPath $mp"), "the folder's rules are read back");
+		assert.ok(denyScript.includes("Translate([System.Security.Principal.SecurityIdentifier]).Value -eq 'S-1-1-0'"));
 
 		// A folder an earlier version mounted at gets it when the worktree is detached.
 		clearCalls();
 		await controller.unmount({ imagePath, mountPoint, format: "vhdx-ntfs" });
-		assert.deepEqual(tools(), [["powershell.exe"], deny]);
+		assert.deepEqual(scripts(), ["other", "deny"]);
 
 		clearCalls();
 		await controller.prepareMountPoint!(mountPoint);
-		assert.deepEqual(tools(), [deny]);
+		assert.deepEqual(scripts(), ["deny"]);
 		assert.equal(
-			calls().some((call) => call[0] === "icacls.exe" && call.includes("/remove:d")),
+			calls().some((call) => call.some((arg) => arg.includes("/remove:d"))),
 			false,
 			"never lifted",
 		);
+		assert.equal(unprotectedWorktreeFolder(mountPoint), undefined);
+	});
+
+	test("a folder Windows won't make refuse new files is still mounted, and says why once", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("win32");
+		const imagePath = join(dir, "image.vhdx");
+		const mountPoint = join(dir, "wt");
+		respond("powershell.exe", { stdout: "NOT_DENIED\ticacls exited 5: Access is denied.\n" });
+
+		await controller.mount({ imagePath, mountPoint, format: "vhdx-ntfs" });
+		assert.equal(
+			calls().filter((call) => call[0] === "powershell.exe").length,
+			2,
+			"the mount went ahead after the refusal couldn't be set",
+		);
+		assert.equal(unprotectedWorktreeFolder(mountPoint), "icacls exited 5: Access is denied.");
+		assert.equal(unprotectedWorktreeFolder(mountPoint), undefined, "said once");
+		await controller.unmount({ imagePath, mountPoint, format: "vhdx-ntfs" });
+		assert.equal(unprotectedWorktreeFolder(mountPoint), undefined, "and not again for the same folder");
 	});
 
 	test("a detach Windows refused leaves the folder as it was", async () => {

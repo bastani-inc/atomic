@@ -90,6 +90,7 @@ import {
 	renameNewFile,
 	resolveMountController,
 	supportsTurnEndSnapshots,
+	unprotectedWorktreeFolder,
 	withQuiescedImage,
 	worktreeNotMountedMessage,
 } from "./image-platform.js";
@@ -1901,6 +1902,15 @@ export async function saveSnapshot(options: SaveSnapshotOptions): Promise<Snapsh
 	return saveSnapshotInternal(options);
 }
 
+/** `unprotectedFolder` for a save report: the first time Windows wouldn't make the worktree's folder refuse new files. */
+function unprotectedFolderOf(mountPoint: string | undefined): {
+	readonly unprotectedFolder?: { readonly folder: string; readonly reason: string };
+} {
+	if (mountPoint === undefined) return {};
+	const reason = unprotectedWorktreeFolder(mountPoint);
+	return reason === undefined ? {} : { unprotectedFolder: { folder: mountPoint, reason } };
+}
+
 /**
  * `lowDiskSpace` for a save report when the disk holding the worktree image no longer has room for the image to
  * reach its full size plus the spare (see `measureImageHostSpace`); empty when it does or can't be measured.
@@ -2433,6 +2443,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					...(headManifest.attestation !== undefined ? { attestation: headManifest.attestation } : {}),
 					omitted: [],
 					notPreserved: [],
+					...unprotectedFolderOf(mountPoint),
 					...(await lowDiskSpaceOf(imagePath)),
 					ms: Math.round(performance.now() - started),
 				};
@@ -2704,6 +2715,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					...("writtenWhileDetached" in quiescedOutcome && quiescedOutcome.writtenWhileDetached
 						? { writtenWhileDetached: quiescedOutcome.writtenWhileDetached }
 						: {}),
+					...unprotectedFolderOf(mountPoint),
 					...(await lowDiskSpaceOf(imagePath)),
 					ms: Math.round(performance.now() - started),
 				};
@@ -3123,6 +3135,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			...("writtenWhileDetached" in quiescedOutcome && quiescedOutcome.writtenWhileDetached
 				? { writtenWhileDetached: quiescedOutcome.writtenWhileDetached }
 				: {}),
+			...unprotectedFolderOf(mountPoint),
 			...(await lowDiskSpaceOf(imagePath)),
 			ms: Math.round(performance.now() - started),
 		};
