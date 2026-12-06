@@ -508,6 +508,43 @@ describe("background removal of snapshot data from older versions", () => {
 		}
 	});
 
+	test("a blob stored while a whole walk ran is removed only after a later whole walk, never after one that read only new rows", async () => {
+		const db = await openLegacyStore();
+		try {
+			const quietIso = new Date(Date.now() - 2 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString();
+			for (const id of ["a", "b"]) {
+				await insertLegacySession(db, id, quietIso);
+				await insertMessageEntry(db, id, 1);
+				await insertMessageEntry(db, id, 2);
+			}
+			await insertLegacyBlob(db, blobHash(1), Math.floor(Date.now() / 1000));
+			const pass = (maxScanPages: number) =>
+				sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), {
+					graceSeconds: 1,
+					scanPageSize: 2,
+					maxScanPages,
+				});
+
+			// A whole walk over three passes, the later two more than three seconds after the blob was stored.
+			assert.equal((await pass(1)).scannedRows, 2);
+			await sleep(3_100);
+			assert.equal((await pass(1)).scannedRows, 2);
+			assert.equal((await pass(1)).deletedBlobs, 0);
+			// The next walk reads only rows added since: it ends clean at once, but proves nothing about older rows.
+			const incremental = await pass(1);
+			assert.equal(incremental.scannedRows, 0);
+			assert.equal(incremental.deletedBlobs, 0);
+			assert.equal(await countRows(db, "snapshot_blobs"), 1);
+			// A whole walk that began after the blob was stored removes it.
+			const whole = await pass(3);
+			assert.equal(whole.scannedRows, 4);
+			assert.equal(whole.deletedBlobs, 1);
+			assert.equal(await countRows(db, "snapshot_blobs"), 0);
+		} finally {
+			await db.close();
+		}
+	});
+
 	test("an old entry written into the row order of deleted rows keeps its blob, on SQLite where row orders are reused", async () => {
 		const db = await openLegacyStore();
 		try {
