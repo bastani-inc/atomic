@@ -156,6 +156,17 @@ function environmentPolicyOf(value: unknown): ShellEnvironmentPolicy | string {
 	return value as ShellEnvironmentPolicy;
 }
 
+/**
+ * A file whose environment policy can't be known: a policy of the wrong shape, or a file Atomic can't read or parse.
+ * Local servers then don't start, rather than start with more of the environment than the file may allow; servers
+ * reached over HTTP are not affected.
+ */
+function policyUnknown(path: string, problem: string, state: McpConfigState): void {
+	const error = `${path}: ${problem}`;
+	state.errors.push(`${error}; local servers don't start until it is fixed`);
+	state.environmentError ??= error;
+}
+
 function applyParsedConfigFile(
 	path: string,
 	parsed: unknown,
@@ -163,19 +174,20 @@ function applyParsedConfigFile(
 	state: McpConfigState,
 ): void {
 	const { servers, errors } = state;
-	if (!isRecord(parsed) || (parsed.mcpServers !== undefined && !isRecord(parsed.mcpServers))) {
-		errors.push(`${path}: expected an object with an "mcpServers" object`);
+	if (!isRecord(parsed)) {
+		policyUnknown(path, 'expected an object with an "mcpServers" object', state);
 		return;
 	}
+	// The server list's own error leaves the file's other settings, its environment policy above all, in force.
+	const serverList = parsed.mcpServers === undefined || isRecord(parsed.mcpServers) ? parsed.mcpServers : undefined;
+	if (parsed.mcpServers !== undefined && serverList === undefined)
+		errors.push(`${path}: expected an object with an "mcpServers" object`);
 	if (typeof parsed.autoEnableCodemode === "boolean") state.autoEnableCodemode = parsed.autoEnableCodemode;
 	else if (parsed.autoEnableCodemode !== undefined) errors.push(`${path}: autoEnableCodemode must be a boolean`);
 	if (parsed.environmentPolicy !== undefined) {
 		const policy = environmentPolicyOf(parsed.environmentPolicy);
-		if (typeof policy === "string") {
-			const error = `${path}: ${policy}`;
-			errors.push(`${error}; local servers don't start until it is fixed`);
-			state.environmentError ??= error;
-		} else state.environmentPolicies.push(policy);
+		if (typeof policy === "string") policyUnknown(path, policy, state);
+		else state.environmentPolicies.push(policy);
 	}
 	if (parsed.extensionAccess !== undefined) {
 		const access = parsed.extensionAccess;
@@ -194,7 +206,7 @@ function applyParsedConfigFile(
 			);
 		}
 	}
-	for (const [name, value] of Object.entries(parsed.mcpServers ?? {})) {
+	for (const [name, value] of Object.entries(serverList ?? {})) {
 		if (scope === "project" && isRecord(value) && isOverride(value)) {
 			const base = servers.get(name);
 			const extra = Object.keys(value).filter((key) => !OVERRIDE_KEYS.includes(key));
@@ -234,7 +246,7 @@ function readConfigFileSync(path: string, scope: "global" | "project", state: Mc
 	try {
 		parsed = JSON.parse(stripBom(readFileSync(path, "utf8")));
 	} catch {
-		state.errors.push(`${path}: failed to read or parse MCP configuration`);
+		policyUnknown(path, "failed to read or parse MCP configuration", state);
 		return;
 	}
 	applyParsedConfigFile(path, parsed, scope, state);
@@ -246,7 +258,7 @@ async function readConfigFile(path: string, scope: "global" | "project", state: 
 	try {
 		parsed = JSON.parse(stripBom(await fsPromises.readFile(path, "utf8")));
 	} catch {
-		state.errors.push(`${path}: failed to read or parse MCP configuration`);
+		policyUnknown(path, "failed to read or parse MCP configuration", state);
 		return;
 	}
 	applyParsedConfigFile(path, parsed, scope, state);

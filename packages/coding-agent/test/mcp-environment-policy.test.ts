@@ -164,4 +164,48 @@ describe("environmentPolicy in mcp.json", () => {
 			/MCP server "probe" was not started: .*environmentPolicy\.inherit/,
 		);
 	});
+
+	test("a global policy still applies when the global file's server list is invalid", async () => {
+		const agentDir = join(dir, "agent");
+		const project = join(dir, "project");
+		writeConfig(join(agentDir, "mcp.json"), {
+			environmentPolicy: { inherit: "core" },
+			mcpServers: ["not", "an object"],
+		});
+		writeConfig(join(project, ".atomic", "mcp.json"), { mcpServers: { local: { command: "local-server" } } });
+
+		const loaded = loadMcpConfig({ agentDir, cwd: project, projectTrusted: true });
+
+		assert.deepEqual(loaded.errors, [
+			`${join(agentDir, "mcp.json")}: expected an object with an "mcpServers" object`,
+		]);
+		assert.deepEqual(
+			loaded.servers.map((entry) => [entry.name, entry.environment]),
+			[["local", { policies: [{ inherit: "core" }] }]],
+		);
+		const seen = await serverSees(undefined, NAMES, loaded.environment);
+		assert.equal(seen.MCP_POLICY_TEST_ORDINARY, null);
+	});
+
+	test("a file Atomic can't read or parse keeps local servers from starting, since its policy is unknown", async () => {
+		const agentDir = join(dir, "agent");
+		const project = join(dir, "project");
+		mkdirSync(agentDir, { recursive: true });
+		writeFileSync(join(agentDir, "mcp.json"), '{ "environmentPolicy": { "inherit": "core" }, ');
+		writeConfig(join(project, ".atomic", "mcp.json"), { mcpServers: { local: { command: "local-server" } } });
+
+		const loaded = loadMcpConfig({ agentDir, cwd: project, projectTrusted: true });
+
+		assert.deepEqual(loaded.errors, [
+			`${join(agentDir, "mcp.json")}: failed to read or parse MCP configuration; local servers don't start until it is fixed`,
+		]);
+		assert.deepEqual(
+			loaded.servers.map((entry) => [entry.name, entry.environment]),
+			[["local", { error: `${join(agentDir, "mcp.json")}: failed to read or parse MCP configuration` }]],
+		);
+		await assert.rejects(
+			serverSees(undefined, NAMES, loaded.environment),
+			/MCP server "probe" was not started: .*failed to read or parse MCP configuration/,
+		);
+	});
 });
