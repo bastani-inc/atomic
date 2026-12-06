@@ -39,6 +39,7 @@ Confirm the following prerequisites before configuring a provider:
 - Atomic 0.11.0 or later installed on every machine that saves or restores snapshots.
 - Permission to create a bucket, container, or local directory and assign a least-privilege role or policy.
 - Your cloud CLI installed (`az`, `aws`, or `gcloud`) if you plan to use the cloud's ambient credential chain.
+- To [test locally with an emulator](#test-locally-with-an-emulator): Docker, and the Azure CLI for Azurite or the AWS CLI for MinIO, which create the container or bucket.
 
 ## Configure a storage provider {#quick-setup-by-provider}
 
@@ -131,7 +132,7 @@ Atomic works with flat-namespace Azure Blob accounts and ADLS Gen2 accounts, inc
    atomic snapshots status --check
    ```
 
-   Confirm that `atomic snapshots status --check` prints `Check: ok` and exits `0`.
+   Confirm that `atomic snapshots status --check` prints `Storage check: ok` and `Mount check: ok`, then `Check: ok` on its last line, and exits `0`.
 
 ### Configure Amazon S3
 
@@ -209,7 +210,7 @@ Amazon S3 turns on AES-256 server-side encryption (SSE-S3) by default for every 
    atomic snapshots status --check
    ```
 
-   Confirm that `atomic snapshots status --check` prints `Check: ok` and exits `0`.
+   Confirm that `atomic snapshots status --check` prints `Storage check: ok` and `Mount check: ok`, then `Check: ok` on its last line, and exits `0`.
 
 ### Configure S3-compatible stores
 
@@ -337,7 +338,7 @@ Google Cloud Storage turns on Google-managed AES-256 server-side encryption on e
    atomic snapshots status --check
    ```
 
-   Confirm that `atomic snapshots status --check` prints `Check: ok` and exits `0`.
+   Confirm that `atomic snapshots status --check` prints `Storage check: ok` and `Mount check: ok`, then `Check: ok` on its last line, and exits `0`.
 
 ### Configure a local directory (`file://`)
 
@@ -658,6 +659,8 @@ You can test cloud snapshot storage locally without a cloud account by running A
 
 <Tabs>
   <Tab title="Azurite (Azure Blob)">
+    This tab creates the container with the Azure CLI (`az`); see [Install the Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli).
+
     Start Azurite, create the container, and verify access:
 
     ```bash
@@ -673,6 +676,15 @@ You can test cloud snapshot storage locally without a cloud account by running A
     ```
   </Tab>
   <Tab title="MinIO (S3-compatible)">
+    This tab creates the bucket with the AWS CLI. Install it first: `brew install awscli` on macOS, `winget install -e --id Amazon.AWSCLI` on Windows, or AWS's installer on Linux:
+
+    ```bash
+    curl -o awscliv2.zip https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip
+    unzip awscliv2.zip && sudo ./aws/install
+    ```
+
+    On Linux you can run it in a container instead of installing it: replace the `aws s3 mb` line below with `docker run --rm --network host -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_REGION amazon/aws-cli s3 mb s3://atomic-snapshots --endpoint-url http://127.0.0.1:9000`.
+
     Start MinIO, create the bucket, and verify access:
 
     ```bash
