@@ -89,6 +89,16 @@ export function bashEvalFile(file: string): string {
 	return `builtin eval "$(< ${posixQuote(file)})"`;
 }
 
+/**
+ * `body` run with bash's xtrace off, then on again if it was. A command's shell traces from its first line when its
+ * environment asks for it (`SHELLOPTS=xtrace`), and `BASH_XTRACEFD` can send the trace past the stderr that the loads
+ * silence. A traced load would print the whole replay, its aliases and function bodies included
+ * (`+ builtin eval $'…'`). Only the `set +x` that turns tracing off is traced.
+ */
+export function bashUntraced(body: string): string {
+	return `case $- in *x*) set +x; __atomic_trace=x ;; *) __atomic_trace= ;; esac; ${body}; case $__atomic_trace in x) unset __atomic_trace; set -x ;; *) unset __atomic_trace ;; esac`;
+}
+
 function definitionLine(definition: string, isolate: boolean): string {
 	return isolate ? `eval ${posixQuote(definition)} 2>/dev/null` : definition;
 }
@@ -508,10 +518,10 @@ export function renderBashReplay(definitions: ShellDefinitions, options: BashRep
 			);
 		// The loader removes itself first: a stub its file does not replace then fails, instead of calling itself. It fails
 		// when its file can't be read, as `.` would (`eval` of nothing succeeds), and reads the file once, so a file removed
-		// in between can't turn into an empty success.
+		// in between can't turn into an empty success. It reads untraced, as the replay is (see {@link bashUntraced}).
 		if (file !== undefined && deferred.size > 0)
 			lines.push(
-				`${loader}() { unset -f ${loader}; local __atomic_functions; { __atomic_functions=$(< ${posixQuote(file)}) && builtin eval "$__atomic_functions"; } 2>/dev/null; }`,
+				`${loader}() { unset -f ${loader}; local __atomic_functions __atomic_trace= __atomic_status; case $- in *x*) set +x; __atomic_trace=x ;; esac; { __atomic_functions=$(< ${posixQuote(file)}) && builtin eval "$__atomic_functions"; } 2>/dev/null; __atomic_status=$?; [[ $__atomic_trace != x ]] || set -x; return $__atomic_status; }`,
 			);
 		const on = definitions.options.filter((option) => option.on && BASH_REPLAYED_OPTIONS.has(option.name));
 		const off = definitions.options.filter((option) => !option.on && BASH_REPLAYED_OPTIONS.has(option.name));

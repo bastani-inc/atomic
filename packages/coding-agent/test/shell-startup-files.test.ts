@@ -476,6 +476,41 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		await files.dispose();
 	});
 
+	test("a command traced from its first line traces none of the definitions it loads, and stays traced", async () => {
+		bashrc(
+			[
+				"unset -f command_not_found_handle",
+				"alias quiet='echo ALIAS-MARKER'",
+				"never() { echo TOP-MARKER; }",
+				'_h_helper() { echo "deferred ran"; }',
+				"_unused_helper() { echo DEFERRED-MARKER; }",
+				'run() { "_$1_helper"; }',
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+		const env = environment();
+		setup?.applyEnvironment(env);
+		// The trace goes to stdout, past the stderr each load silences.
+		Object.assign(env, { SHELLOPTS: "xtrace", BASH_XTRACEFD: "1" });
+
+		const result = spawnSync("/bin/bash", ["-c", `${setup?.prefix}\ntrue; run h`], {
+			env,
+			cwd: sandbox,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+
+		assert.equal(result.status, 0, `${result.stdout}${result.stderr}`);
+		for (const marker of ["ALIAS-MARKER", "TOP-MARKER", "DEFERRED-MARKER"])
+			assert.ok(!result.stdout.includes(marker), `${marker} traced:\n${result.stdout}`);
+		assert.match(result.stdout, /^\+ true$/m);
+		assert.match(result.stdout, /^deferred ran$/m);
+		assert.match(result.stdout, /^\++ echo 'deferred ran'$/m);
+		await files.dispose();
+	});
+
 	test("what startup files print never reaches a command's output", async () => {
 		bashrc('echo "rc stdout SECRET-MARKER"\necho "rc stderr SECRET-MARKER" >&2\nalias hi="echo hi"\n');
 		const files = startupFiles();
