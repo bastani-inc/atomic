@@ -357,6 +357,36 @@ fn trimming_an_owner_that_is_not_closed_keeps_its_records_4385() {
 }
 
 #[test]
+fn trimming_an_open_owner_leaves_the_closed_owner_trimmed_before_it_alone_7111() {
+	let (a, closed) = owner();
+	let kept = finished(&a, &closed, "closed-op");
+	a.begin_close(&closed).unwrap();
+	a.trim_closed(&closed).unwrap();
+	let open = another_owner(&a, "still-open");
+	finished(&a, &open, "open-op");
+	// A trim of an owner that is not closed does nothing: the closed owner keeps its finished tasks.
+	a.trim_closed(&open).unwrap();
+	assert!(a.task_ref(&kept).is_ok(), "the closed owner was not superseded by an open one");
+	assert_eq!(retained_ids(&a, &closed).len(), 1);
+}
+
+#[test]
+fn trimming_a_superseded_owner_again_keeps_the_owner_that_superseded_it_7111() {
+	let (a, first) = owner();
+	finished(&a, &first, "first-op");
+	a.begin_close(&first).unwrap();
+	a.trim_closed(&first).unwrap();
+	let second = another_owner(&a, "second");
+	let kept = finished(&a, &second, "second-op");
+	a.begin_close(&second).unwrap();
+	a.trim_closed(&second).unwrap();
+	// The first owner is superseded: trimming it again changes nothing, and the second keeps its tasks.
+	a.trim_closed(&first).unwrap();
+	assert!(a.task_ref(&kept).is_ok(), "the owner that superseded it keeps its finished tasks");
+	assert!(retained_ids(&a, &first).is_empty());
+}
+
+#[test]
 fn canonical_ordinals_parse_only_their_own_prefix() {
 	let ordinal = |text: &str| JsString::from(text).canonical_ordinal("task-1-0-");
 	assert_eq!(ordinal("task-1-0-0"), Some(0));
