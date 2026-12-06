@@ -28,6 +28,7 @@ import { PeerDisconnectedError } from "./peer-disconnect-routing.js";
 import { describeMultiNodeStatus } from "./broker/broker-status.js";
 import { appendEntryUnlessReleased, intercomCallMayDetach } from "./detachable-calls.js";
 import { prepareIntercomArguments, unknownIntercomActionMessage } from "./intercom-arguments.js";
+import { outcomeUnknownResult, undeliveredText } from "./send-outcome-text.js";
 import { requestParentAskHandoff } from "./parent-ask-handoff.js";
 import { ReleasedReplyHandoff, type ReplyWait, type ReplyWaitAdmission } from "./reply-waiter.ts";
 import { prepareReleasedReplyWait, releasedReplyHandoffResult } from "./released-reply-wait.js";
@@ -830,17 +831,19 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
               const retained = retainInconclusiveRetry(retryIdentities, retryIdentity);
               retryIdentity = undefined;
               const errorText = result.reason ?? "Session may not exist or has disconnected.";
+              const unknown = outcomeUnknownResult(result);
               return {
                 content: [{
                   type: "text",
-                  text: `Message to "${to}" was not delivered: ${errorText}`,
+                  text: undeliveredText("Message", to, errorText, unknown),
                 }],
                 isError: true,
                 details: retryToken === undefined
-                  ? { messageId: result.id, delivered: false, reason: result.reason }
+                  ? { messageId: result.id, delivered: false, reason: result.reason, ...(unknown ? { outcome: "unknown" as const } : {}) }
                   : {
                       delivered: false,
                       reason: result.reason,
+                      ...(unknown ? { outcome: "unknown" as const } : {}),
                       ...(retained.retryToken === undefined ? {} : { retryToken: retained.retryToken }),
                     },
               };
@@ -1141,14 +1144,16 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
               const retained = retainInconclusiveRetry(retryIdentities, retryIdentity);
               retryIdentity = undefined;
               const errorText = sendResult.reason ?? "Session may not exist or has disconnected.";
-              wait?.cancel(new Error(`Message to "${to}" was not delivered: ${errorText}`));
+              const unknown = outcomeUnknownResult(sendResult);
+              const text = undeliveredText("Message", to, errorText, unknown);
+              wait?.cancel(new Error(text));
               return {
                 content: [{
                   type: "text",
-                  text: `Message to "${to}" was not delivered: ${errorText}`,
+                  text,
                 }],
                 isError: true,
-                details: retryErrorDetails(retained.retryToken),
+                details: { ...retryErrorDetails(retained.retryToken), ...(unknown ? { outcome: "unknown" as const } : {}) },
               };
             }
             askDelivered = true;
@@ -1404,18 +1409,21 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
               const closed = route.expectsReply
                 ? await closeRefusedAsk(atomic, activeReplyTracker(), toolSessionId, route.messageId, result)
                 : undefined;
+              const unknown = outcomeUnknownResult(result);
+              const outcome = unknown ? { outcome: "unknown" as const } : {};
               return {
                 content: [{
                   type: "text",
-                  text: `Reply to "${displayTarget}" was not delivered: ${errorText}${closed === undefined ? "" : `\n${closed}`}`,
+                  text: `${undeliveredText("Reply", displayTarget, errorText, unknown)}${closed === undefined ? "" : `\n${closed}`}`,
                 }],
                 isError: true,
                 details: retryToken === undefined
-                  ? { messageId: result.id, delivered: false, reason: result.reason, ...retryLater, ...(closed === undefined ? {} : { askClosed: true }) }
+                  ? { messageId: result.id, delivered: false, reason: result.reason, ...retryLater, ...outcome, ...(closed === undefined ? {} : { askClosed: true }) }
                   : {
                       delivered: false,
                       reason: result.reason,
                       ...retryLater,
+                      ...outcome,
                       ...(closed === undefined ? {} : { askClosed: true }),
                       ...(retained.retryToken === undefined ? {} : { retryToken: retained.retryToken }),
                     },

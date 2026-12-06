@@ -2145,6 +2145,7 @@ class IntercomBroker {
       messageId,
       ...attempt,
       reason: outcome === "uncertain" ? UNCERTAIN_RECEIPT_REASON : releasedAskerReplyRefusal(pending.childName),
+      ...(outcome === "uncertain" ? { outcomeUnknown: true as const } : {}),
     });
   }
 

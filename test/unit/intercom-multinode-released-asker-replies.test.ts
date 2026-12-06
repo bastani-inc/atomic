@@ -860,6 +860,7 @@ describe("replies to released askers across nodes (#4386)", () => {
 			messageId: sent.id,
 			attemptId: sent.attemptId,
 			reason: UNCERTAIN_RECEIPT_REASON,
+			outcomeUnknown: true,
 		});
 		const another = reply(replier, child.info.id, questionId);
 		b.router.routeSend(another.request);

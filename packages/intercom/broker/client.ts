@@ -1340,12 +1340,14 @@ export class IntercomClient extends EventEmitter {
 		}
 		// #4997, #5101: carried apart from the wire `reasonCode`, so older clients, which validate it, are not refused it.
 		const routeUnavailable = brokerMessage.routeUnavailable === true && reasonCode === undefined;
+		const outcomeUnknown = brokerMessage.outcomeUnknown === true && reasonCode === undefined && !routeUnavailable;
 		const result: SendResult = {
 			id: messageId,
 			delivered: false,
 			reason,
 			...(reasonCode === undefined ? {} : { reasonCode }),
 			...(routeUnavailable ? { reasonCode: "route_unavailable" as const } : {}),
+			...(outcomeUnknown ? { reasonCode: "outcome_unknown" as const } : {}),
 			...(releasedReplyError === undefined ? {} : { error: rehydrateIntercomReleasedReplyError(releasedReplyError) }),
 			...(hostedSessionError === undefined ? {} : { error: rehydrateIntercomHostedSessionError(hostedSessionError) }),
 			...(recipientError === undefined

@@ -5554,7 +5554,7 @@ export class MultiNodeRouter {
 			return true;
 		}
 		if (delivered === "uncertain") {
-			this.fail(
+			this.failOutcomeUnknown(
 				request,
 				"Intercom cannot prove whether this reserved operation reached its recipient; refusing redelivery",
 			);
@@ -6442,6 +6442,8 @@ export class MultiNodeRouter {
 							messageId: waiter.messageId,
 							attemptId: waiter.attemptId,
 							reason: row.failureReason ?? "Session not found",
+							// The recipient's broker could not learn whether its recipient saved it.
+							...(row.failureReason === UNCERTAIN_RECEIPT_REASON ? { outcomeUnknown: true as const } : {}),
 						});
 					} else if (row.state === "queued" && row.claimAttempts === 0 && !waiter.queued) {
 						// Not awaited: its reads must not hold back the other senders' outcomes.
@@ -6609,6 +6611,7 @@ export class MultiNodeRouter {
 			messageId: waiter.messageId,
 			attemptId: waiter.attemptId,
 			reason: UNCERTAIN_RECEIPT_REASON,
+			outcomeUnknown: true,
 		});
 	}
 
@@ -6948,6 +6951,17 @@ export class MultiNodeRouter {
 			attemptId: request.attemptId,
 			reason,
 			...(reasonCode === undefined ? {} : { reasonCode }),
+		});
+	}
+
+	/** The message, or an earlier attempt of it, may have reached its recipient: its sender hears the outcome is unknown. */
+	private failOutcomeUnknown(request: RemoteSendRequest, reason: string): void {
+		this.host.write(request.socket, {
+			type: "delivery_failed",
+			messageId: request.message.id,
+			attemptId: request.attemptId,
+			reason,
+			outcomeUnknown: true,
 		});
 	}
 

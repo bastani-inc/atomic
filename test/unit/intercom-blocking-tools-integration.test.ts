@@ -68,7 +68,16 @@ interface FixtureOptions {
 	onSupervisorSend?: () => void;
 	supervisorSendGate?: Promise<void>;
 	/** What the broker answered the supervisor send; delivered by default. */
-	supervisorSendResult?: { delivered: boolean; queued?: true; reason?: string; target?: string; position?: number };
+	supervisorSendResult?: {
+		delivered: boolean;
+		queued?: true;
+		reason?: string;
+		reasonCode?: string;
+		target?: string;
+		position?: number;
+	};
+	/** What the broker answered an ordinary send; delivered by default. */
+	sendResult?: { delivered: boolean; reason?: string; reasonCode?: string };
 }
 
 function fixture(kind: "intercom" | "supervisor", options: FixtureOptions = {}) {
@@ -109,7 +118,7 @@ function fixture(kind: "intercom" | "supervisor", options: FixtureOptions = {}) 
 			options.onSend?.();
 			await options.sendGate;
 
-			return { id: message.messageId ?? "sent", delivered: true };
+			return { id: message.messageId ?? "sent", ...(options.sendResult ?? { delivered: true }) };
 		},
 		async sendToSupervisor(
 			to: string,
@@ -787,6 +796,44 @@ describe("registered blocking intercom tools", () => {
 		);
 		assert.equal(failed.isError, true);
 		assert.equal(failed.content[0]?.text, 'Message to "parent" was not delivered: Session not found');
+	});
+
+	test("a send or progress update whose message may have reached its recipient reports its outcome unknown and says not to send it again", async () => {
+		const reason = "The recipient did not confirm that it saved the message in time; it may still save and show it.";
+		const uncertain = { delivered: false, reason, reasonCode: "outcome_unknown" };
+		const send = fixture("intercom", { sendResult: uncertain });
+		const sent = (await send.tool.execute(
+			"call",
+			{ action: "send", to: "parent", message: "Update" },
+			undefined,
+			undefined,
+			context,
+		)) as unknown as { content: Array<{ text: string }>; isError: boolean; details: { outcome?: string } };
+		const ask = fixture("intercom", { sendResult: uncertain });
+		const asked = (await ask.tool.execute(
+			"call",
+			{ action: "ask", to: "parent", message: "Which file?" },
+			undefined,
+			undefined,
+			context,
+		)) as unknown as { content: Array<{ text: string }>; isError: boolean; details: { outcome?: string } };
+		const progress = fixture("supervisor", { supervisorSendResult: uncertain });
+		const updated = (await progress.tool.execute(
+			"call",
+			{ reason: "progress_update", message: "Halfway" },
+			undefined,
+			undefined,
+			context,
+		)) as unknown as { content: Array<{ text: string }>; isError: boolean; details: { outcome?: string } };
+		for (const result of [sent, asked, updated]) {
+			assert.equal(result.isError, true);
+			assert.equal(result.details.outcome, "unknown");
+			const text = result.content[0]?.text ?? "";
+			assert.doesNotMatch(text, /was not delivered/);
+			assert.match(text, /^Message to "parent": outcome unknown, it may still arrive\. /);
+			assert.match(text, /it may still save and show it/);
+			assert.match(text, /Check with the recipient before sending it again, because a new send is a new message\.$/);
+		}
 	});
 
 	test("contact_supervisor need_decision queued for a supervisor without a live session waits for its reply (#4639)", async () => {
