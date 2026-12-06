@@ -10,6 +10,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import { APP_NAME } from "../../packages/coding-agent/src/config.js";
+import { resolveSnapshotStorageRequest } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import { quoteShellWord } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { ProjectTrustStore } from "../../packages/coding-agent/src/core/trust-manager.js";
 
@@ -363,6 +364,47 @@ describe("ATOMIC_SNAPSHOTS_SETTINGS_SOURCES that leaves out the file a command w
 			err: [projectRefusal("user,project", ", or leave out --project to change your global settings")],
 		});
 		assert.equal(existsSync(ws.projectFile), false);
+	});
+});
+
+describe("resolveSnapshotStorageRequest, which reads only snapshots.storage", () => {
+	const GLOBAL = { storage: "file:///global" };
+	const PROJECT = { storage: "file:///project" };
+
+	test("takes the highest layer that sets it, reading project settings only when they're trusted", () => {
+		const env = { ATOMIC_SNAPSHOTS_STORAGE: "file:///env", ATOMIC_SNAPSHOTS_ENGINE: "bogus" };
+		const input = { globalSettings: GLOBAL, projectSettings: PROJECT };
+		assert.deepEqual(resolveSnapshotStorageRequest({ ...input, projectTrusted: true, env }), {
+			storage: "file:///env",
+			source: "env",
+		});
+		assert.deepEqual(resolveSnapshotStorageRequest({ ...input, projectTrusted: true, env: {} }), {
+			storage: "file:///project",
+			source: "project",
+		});
+		assert.deepEqual(resolveSnapshotStorageRequest({ ...input, projectTrusted: false, env: {} }), {
+			storage: "file:///global",
+			source: "global",
+		});
+		assert.deepEqual(
+			resolveSnapshotStorageRequest({
+				...input,
+				projectTrusted: true,
+				env: { ...env, ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "user" },
+			}),
+			{ storage: "file:///global", source: "global" },
+		);
+		assert.deepEqual(resolveSnapshotStorageRequest({ env: {} }), { source: "default" });
+	});
+
+	test("gives a value that isn't a storage URL as its error, not as a storage", () => {
+		const request = resolveSnapshotStorageRequest({
+			globalSettings: GLOBAL,
+			env: { ATOMIC_SNAPSHOTS_STORAGE: "postgres://user:s3cret@db.example/snapshots" },
+		});
+		assert.equal(request.source, "env");
+		assert.equal(request.storage, undefined);
+		assert.equal(request.storageError?.code, "bad-storage-url");
 	});
 });
 
