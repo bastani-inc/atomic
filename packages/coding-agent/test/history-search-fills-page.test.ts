@@ -147,13 +147,21 @@ describe("history:// searches of one session fill their page", () => {
 		);
 		assert.match(lines[0]!, new RegExp(`continue with history://sessions/many\\?cursor=3\\.${shownInEntry}\\]$`));
 		const router = createHistoryRouter({ cwd: PROJECT, sessionStore: () => store });
-		// The read starts at the first matching line the page didn't show.
-		const read = /; read (\S+) for them\]$/.exec(lines.at(-1)!)![1]!;
-		const entry = (await router.read!(read, {})) ?? "";
-		assert.match(entry, /^# session many entries 3-3 of 5\n/);
-		assert.equal(
-			entry.split("\n")[1],
-			`step ${shownInEntry + 1}: needle found in packages/app/src/module-${shownInEntry}.ts while the release build checked its output`,
+		// Followed as written, through the read's own continue URLs, the note's URL reads exactly the lines not shown.
+		const read: string[] = [];
+		for (let url: string | undefined = /; read (\S+) for them\]$/.exec(lines.at(-1)!)![1]; url !== undefined; ) {
+			const page = (await router.read!(url, {})) ?? "";
+			assert.match(page, /^# session many entries 3-3 of 5\n/);
+			read.push(...page.split("\n").filter((line) => line.startsWith("step ")));
+			url = /continue with (history:\/\/\S+?)\]$/m.exec(page)?.[1];
+		}
+		assert.deepEqual(
+			read,
+			Array.from(
+				{ length: 400 - shownInEntry },
+				(_, index) =>
+					`step ${shownInEntry + index + 1}: needle found in packages/app/src/module-${shownInEntry + index}.ts while the release build checked its output`,
+			),
 		);
 	});
 
