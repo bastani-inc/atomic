@@ -1,4 +1,4 @@
-import { lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync, type Stats } from "node:fs";
 import { lstat, readlink, realpath } from "node:fs/promises";
 import { constants } from "node:os";
 import { basename, dirname, join, parse, resolve, sep } from "node:path";
@@ -16,23 +16,42 @@ function components(path: string): string[] {
 	return path.split(sep === "\\" ? /[\\/]/ : "/");
 }
 
-/** Whether `path` is a symbolic link, or undefined when it or one of its parents is missing. */
-function lstatIsLink(path: string): boolean | undefined {
+/** `path`'s own entry, or undefined when it or one of its parents is missing. */
+function lstatEntry(path: string): Stats | undefined {
 	try {
-		return lstatSync(path).isSymbolicLink();
+		return lstatSync(path);
 	} catch (error) {
 		if (isMissing(error)) return undefined;
 		throw error;
 	}
 }
 
-async function lstatIsLinkAsync(path: string): Promise<boolean | undefined> {
+async function lstatEntryAsync(path: string): Promise<Stats | undefined> {
 	try {
-		return (await lstat(path)).isSymbolicLink();
+		return await lstat(path);
 	} catch (error) {
 		if (isMissing(error)) return undefined;
 		throw error;
 	}
+}
+
+/** Whether `path` is a symbolic link, or undefined when it or one of its parents is missing. */
+function lstatIsLink(path: string): boolean | undefined {
+	return lstatEntry(path)?.isSymbolicLink();
+}
+
+async function lstatIsLinkAsync(path: string): Promise<boolean | undefined> {
+	return (await lstatEntryAsync(path))?.isSymbolicLink();
+}
+
+/**
+ * Whether `realpath` is kept off an existing entry, which then keeps its own name under its folder's real path. Bun's
+ * `realpath` opens what it resolves, and closing that descriptor ends every POSIX lock the process holds on the file,
+ * such as SQLite's on a store this process has open. A folder holds no such locks, and Windows locks belong to the
+ * handle that took them, so both are resolved as `realpath` spells them.
+ */
+function keepsOwnName(entry: Stats): boolean {
+	return process.platform !== "win32" && !entry.isDirectory();
 }
 
 /**
@@ -40,8 +59,9 @@ async function lstatIsLinkAsync(path: string): Promise<boolean | undefined> {
  * write through `path` would land. The walk goes one component at a time with `lstat`, follows each link it meets by
  * walking that link's target the same way, and applies `..` only to the directory already resolved before it, so a
  * target such as `dir-link/../file` climbs out of the link's real directory. Components that do not exist keep their
- * spelling; the existing part, which then holds no links, is spelled as `realpath` spells it. More than
- * `MAX_SYMLINK_HOPS` links fail with `ELOOP`; any error other than a missing component is rethrown.
+ * spelling; the existing part, which then holds no links, is spelled as `realpath` spells it, except that a file at its
+ * end keeps its own name (see `keepsOwnName`). More than `MAX_SYMLINK_HOPS` links fail with `ELOOP`; any error other
+ * than a missing component is rethrown.
  */
 export function resolvePhysicalPath(path: string): string {
 	const absolute = resolve(path);
@@ -69,15 +89,20 @@ export function resolvePhysicalPath(path: string): string {
 	return normalizeExisting(resolved);
 }
 
-/** `path`, whose existing part holds no links, with that part spelled as `realpath` spells it. */
+/** `path`, whose existing part holds no links, with that part spelled as `realpath` spells it (see `keepsOwnName`). */
 function normalizeExisting(path: string): string {
 	const missing: string[] = [];
 	let existing = path;
-	while (lstatIsLink(existing) === undefined) {
+	let entry = lstatEntry(existing);
+	while (entry === undefined) {
 		missing.unshift(basename(existing));
 		existing = dirname(existing);
+		entry = lstatEntry(existing);
 	}
-	return join(realpathSync.native(existing), ...missing);
+	const real = keepsOwnName(entry)
+		? join(realpathSync.native(dirname(existing)), basename(existing))
+		: realpathSync.native(existing);
+	return join(real, ...missing);
 }
 
 export async function resolvePhysicalPathAsync(path: string): Promise<string> {
@@ -109,9 +134,14 @@ export async function resolvePhysicalPathAsync(path: string): Promise<string> {
 async function normalizeExistingAsync(path: string): Promise<string> {
 	const missing: string[] = [];
 	let existing = path;
-	while ((await lstatIsLinkAsync(existing)) === undefined) {
+	let entry = await lstatEntryAsync(existing);
+	while (entry === undefined) {
 		missing.unshift(basename(existing));
 		existing = dirname(existing);
+		entry = await lstatEntryAsync(existing);
 	}
-	return join(await realpath(existing), ...missing);
+	const real = keepsOwnName(entry)
+		? join(await realpath(dirname(existing)), basename(existing))
+		: await realpath(existing);
+	return join(real, ...missing);
 }

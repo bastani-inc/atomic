@@ -1,4 +1,5 @@
-import { mkdir, open, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { isBuiltin } from "node:module";
 import { dirname, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
@@ -97,8 +98,48 @@ export function isUrlLike(value: string): boolean {
 type SqliteValue = SqliteSelectorValue;
 type SqliteDatabase = SqliteSelectorConnection;
 const SQLITE_HEADER = "SQLite format 3\0";
+/** SQLite's primary result code for a file that is not a database. */
+const SQLITE_NOTADB = 26;
+/** How many files' answers `existingSqliteFile` remembers; one read asks up to three times about one file. */
+const SQLITE_ANSWERS_KEPT = 64;
+/** Answers by path, each valid while the file's identity, size and times are those it was asked with. */
+const sqliteAnswers = new Map<string, { readonly version: string; readonly database: boolean }>();
+/**
+ * Whether `path` is a SQLite database, or undefined when nothing is there. SQLite answers, through a read-only
+ * connection of the selector's own: SQLite locks a database with POSIX record locks, and closing any descriptor of the
+ * file ends every such lock the process holds on it, so reading the header with a descriptor of this module's would
+ * end the locks of the process's own store connection when an agent reads that store. SQLite shares one record of the
+ * file among the process's connections and keeps a closed connection's descriptor open while another one holds a lock.
+ * A lock that keeps the connection from reading means the file is a database. An empty file is not one, as its header
+ * says, though SQLite would open it as an empty database.
+ */
 async function existingSqliteFile(path: string): Promise<boolean | undefined> {
 	if (!(await pathExists(path))) return undefined;
+	const stats = await stat(path);
+	if (!stats.isFile() || stats.size === 0) return false;
+	// Without node:sqlite no connection of this process can hold a lock to end, and none can answer.
+	if (!isBuiltin("node:sqlite")) return sqliteHeaderAt(path);
+	const version = `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeMs}:${stats.ctimeMs}`;
+	const known = sqliteAnswers.get(path);
+	if (known?.version === version) return known.database;
+	const database = await sqliteAnswersSchemaVersion(path);
+	sqliteAnswers.delete(path);
+	sqliteAnswers.set(path, { version, database });
+	if (sqliteAnswers.size > SQLITE_ANSWERS_KEPT) sqliteAnswers.delete(sqliteAnswers.keys().next().value as string);
+	return database;
+}
+async function sqliteAnswersSchemaVersion(path: string): Promise<boolean> {
+	const connection = await SqliteSelectorConnection.open(path, { readonly: true });
+	try {
+		await connection.all("pragma schema_version");
+		return true;
+	} catch (error) {
+		return ((error as { errcode?: number }).errcode ?? 0) % 256 !== SQLITE_NOTADB;
+	} finally {
+		await connection.close();
+	}
+}
+async function sqliteHeaderAt(path: string): Promise<boolean> {
 	const file = await open(path, "r");
 	try {
 		const header = Buffer.alloc(SQLITE_HEADER.length);
