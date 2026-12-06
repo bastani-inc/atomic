@@ -402,6 +402,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		for (const command of suggested) {
 			restore.outcome = new SnapshotError({ code: "io", message: "engine not reached in this test" });
 			const args = command
+				.replace(/--generation \$\{[^}]*\}/g, "--generation 1")
 				.replace(/\$\{[^}]*\}/g, join(tempDir, "worktree"))
 				.replace(/<url>|file:\/\/\$HOME\/atomic-snapshots/g, storageUrl)
 				.replace(/<baseId>|\bX\b/g, "b1")
