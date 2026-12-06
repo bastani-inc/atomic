@@ -70,7 +70,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshot-storage/index.js", async 
 });
 
 const { runSnapshotsCommand } = await import("../../packages/coding-agent/src/cli/snapshots-command.js");
-const { SnapshotError } = await import("../../packages/coding-agent/src/core/snapshots/index.js");
+const { quoteShellWord, SnapshotError } = await import("../../packages/coding-agent/src/core/snapshots/index.js");
 const { SnapshotStoreError } = await import("../../packages/coding-agent/src/core/snapshot-storage/index.js");
 const { assertMountPointEmptyBeforeFreshMount } = await import(
 	"../../packages/coding-agent/src/core/snapshots/capture.js"
@@ -647,6 +647,42 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		assert.equal(restore.forks[0]?.detachToSave, undefined);
 		assert.equal(restore.forks[1]?.detachToSave, true);
 		assert.equal(restore.forks[1]?.cwd, join(tempDir, "wt"));
+	});
+
+	it("a fork whose files can't be put in the folder it was given exits 1 and says how to finish", async () => {
+		const into = join(tempDir, "forked");
+		const fullDisk = "Not enough free disk space for a 20 GiB worktree image in /images/ops.";
+		const halfForked = {
+			chain: "c2",
+			generation: 1,
+			snapshotId: "snap-f1",
+			baseId: "base-1",
+			forkedFrom: { chain: "c1", generation: 1, snapshotId: "snap-1" },
+			restored: {
+				status: "conversation-only",
+				why: "error",
+				message: fullDisk,
+				error: new SnapshotError({ code: "image-too-large", message: fullDisk }),
+			},
+			ms: 646,
+		};
+		restore.forkOutcomes = [halfForked];
+		const text = await run(["fork", "--from-chain", "c1", "--generation", "1", "--into", into]);
+		assert.equal(text.code, 1);
+		assert.equal(text.stdout, "");
+		assert.equal(
+			text.stderr,
+			`Error (image-too-large): Forked chain c1 generation 1 to the new chain c2 (snap-f1), but its files couldn't be put in ${into}: ${fullDisk} Fix that, then run \`atomic snapshots restore --chain c2 --into ${quoteShellWord(into)}\`.`,
+		);
+
+		restore.forkOutcomes = [halfForked];
+		const json = await run(["fork", "--json", "--from-chain", "c1", "--generation", "1", "--into", into]);
+		assert.equal(json.code, 1);
+		assert.equal(JSON.parse(json.stdout).restored.status, "conversation-only");
+
+		restore.forkOutcomes = [{ ...halfForked, restored: { status: "restored" } }];
+		const placed = await run(["fork", "--from-chain", "c1", "--generation", "1", "--into", into]);
+		assert.equal(placed.code, 0, placed.stderr);
 	});
 
 	it.skipIf(process.platform === "win32")(

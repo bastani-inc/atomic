@@ -29,6 +29,7 @@ import {
 	changeFolderCommand,
 	commandInFolder,
 	ensureSnapshotBase,
+	type ForkSnapshotReport,
 	forkSnapshot,
 	forkSnapshotInternal,
 	formatBytesHuman,
@@ -364,6 +365,24 @@ function forkBusyError(error: SnapshotError, args: readonly string[], worktree: 
 		retryable: error.retryable,
 		cause: error,
 	});
+}
+
+/**
+ * A fork that published its new chain but couldn't put that chain's files in the folder it was given (a full disk, for
+ * example): the error line to print, which says what happened and how to finish, or nothing when the files are there.
+ */
+function forkFilesNotPlaced(
+	forked: ForkSnapshotReport,
+	folder: string,
+	text: (message: string) => string,
+): string | undefined {
+	const restored = forked.restored;
+	if (restored?.status !== "conversation-only") return undefined;
+	return (
+		`Error (${restored.error?.code ?? restored.why}): Forked chain ${forked.forkedFrom.chain} generation ${forked.forkedFrom.generation} ` +
+		`to the new chain ${forked.chain} (${forked.snapshotId}), but its files couldn't be put in ${folder}: ${text(restored.message)} ` +
+		`Fix that, then run \`${APP_NAME} snapshots restore --chain ${forked.chain} --into ${quoteShellWord(folder)}\`.`
+	);
 }
 
 function untrustedProjectMessage(): string {
@@ -1736,8 +1755,13 @@ async function runSnapshotsSubcommand(
 				if (!newChainFlag || !isSnapshotError(error) || error.code !== "no-quick-copy") throw error;
 				forked = await fork(true);
 			}
+			const notPlaced = forkFilesNotPlaced(forked, resolve(context.cwd, intoDir ?? "."), cliText);
 			if (asJson) {
 				out(cliJson(forked));
+				if (notPlaced !== undefined) return 1;
+			} else if (notPlaced !== undefined) {
+				errOut(notPlaced);
+				return 1;
 			} else if (newChainFlag) {
 				const from = forked.forkedFrom;
 				const edits =
@@ -1856,12 +1880,14 @@ async function runSnapshotsSubcommand(
 						...(mountHelperOverride !== undefined ? { mountHelper: mountHelperOverride } : {}),
 					},
 				});
+				const notPlaced = forkFilesNotPlaced(forked, resolve(context.cwd, intoDir ?? "."), cliText);
 				if (asJson) out(cliJson(forked));
+				else if (notPlaced !== undefined) errOut(notPlaced);
 				else
 					out(
 						`forked ${forked.forkedFrom.chain} gen ${forked.forkedFrom.generation} -> new chain ${forked.chain} (${forked.snapshotId})`,
 					);
-				return 0;
+				return notPlaced === undefined ? 0 : 1;
 			} catch (error) {
 				return reportFailure(error, asJson);
 			}
