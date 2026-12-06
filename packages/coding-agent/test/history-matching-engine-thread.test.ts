@@ -39,10 +39,14 @@ function withoutSearchIndex(store: SessionStore): SessionStore {
 	});
 }
 
+/** Where `performance.now()` starts when a test sets the clock itself: past any time this process has seen. */
+const SET_CLOCK_START = 1_000_000;
+
 /**
  * Runs `run` with a search of a session of `entries`, and counts where its batches matched. Each match on the engine
  * thread really runs, but the clock sees it take `matchMs`: the thread a batch goes to then depends on what the rule
- * says of that duration, not on how busy this machine is.
+ * says of that duration, not on how busy this machine is. With `clock: "set"`, the clock moves only by those durations
+ * and by what the test sets through `setClock`, so durations add up exactly.
  */
 async function withSession(
 	entries: readonly SessionEntry[],
@@ -50,7 +54,9 @@ async function withSession(
 	run: (
 		search: (pattern: string) => Promise<string>,
 		counts: () => { onEngineThread: number; onWorker: number },
+		setClock: (ms: number) => void,
 	) => Promise<void>,
+	clock: "shifted" | "set" = "shifted",
 ) {
 	const dir = mkdtempSync(join(tmpdir(), "atomic-history-on-thread-"));
 	const raw = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
@@ -60,11 +66,15 @@ async function withSession(
 	const search = binding.search.bind(binding);
 	const now = performance.now.bind(performance);
 	let shift = 0;
-	const clock = vi.spyOn(performance, "now").mockImplementation(() => now() + shift);
+	let setTime = SET_CLOCK_START;
+	const clockSpy = vi
+		.spyOn(performance, "now")
+		.mockImplementation(clock === "set" ? () => setTime : () => now() + shift);
 	const onEngineThread = vi.spyOn(binding, "search").mockImplementation((...args: Parameters<typeof search>) => {
 		const started = now();
 		const result = search(...args);
 		shift += matchMs - (now() - started);
+		setTime += matchMs;
 		return result;
 	});
 	const sent = vi.spyOn(Worker.prototype, "postMessage");
@@ -86,15 +96,21 @@ async function withSession(
 				contextBefore: 0,
 				contextAfter: 0,
 			})) ?? "";
-		await run(search, () => ({
-			onEngineThread: onEngineThread.mock.calls.length,
-			onWorker: sent.mock.calls.filter(
-				([request]) => (request as { op?: string } | undefined)?.op === "native-lines",
-			).length,
-		}));
+		await run(
+			search,
+			() => ({
+				onEngineThread: onEngineThread.mock.calls.length,
+				onWorker: sent.mock.calls.filter(
+					([request]) => (request as { op?: string } | undefined)?.op === "native-lines",
+				).length,
+			}),
+			(ms) => {
+				setTime = ms;
+			},
+		);
 	} finally {
 		onEngineThread.mockRestore();
-		clock.mockRestore();
+		clockSpy.mockRestore();
 		sent.mockRestore();
 		await store.close();
 		await raw.close();
@@ -122,6 +138,33 @@ describe("the thread that matches a history search's batches (#7111)", () => {
 			assert.equal(after.onWorker - before.onWorker, 0, "no batch went to a worker");
 		});
 	}, 60_000);
+
+	it("keeps searches on the engine thread until their matching takes a tenth of a second, and again a second after its first", async () => {
+		// 24 entries of about 4 KB: two 64 KB batches a search, each taking 0.5 ms on the engine thread, which is not
+		// slow, so neither leaves the thread for a slow pattern.
+		const entries = Array.from({ length: 24 }, (_, index) =>
+			message(
+				index + 1,
+				`${index + 1 === 10 ? "dolor 98765 found\n" : ""}${"lorem ipsum dolor 12345 sit amet\n".repeat(120)}`,
+			),
+		);
+		await withSession(
+			entries,
+			0.5,
+			async (search, counts, setClock) => {
+				// The share's window starts at the first batch, at SET_CLOCK_START; 100 searches then take 100 ms of it.
+				for (let index = 0; index < 100; index++)
+					assert.equal(await search("dolor 98765"), "history://sessions/s:10: dolor 98765 found");
+				assert.deepEqual(counts(), { onEngineThread: 200, onWorker: 0 }, "100 ms of matching, all on the thread");
+				await search("dolor 98765");
+				assert.deepEqual(counts(), { onEngineThread: 200, onWorker: 2 }, "the share is spent: both batches go out");
+				setClock(SET_CLOCK_START + 1_000);
+				await search("dolor 98765");
+				assert.deepEqual(counts(), { onEngineThread: 202, onWorker: 2 }, "a new window, a second after the first");
+			},
+			"set",
+		);
+	}, 120_000);
 
 	it("sends a slow pattern's batches to a worker from the one after its first", async () => {
 		// Several batches, each taking 5 ms on the engine thread as the clock sees it.
