@@ -1,8 +1,10 @@
 import type { ModelsRefreshOptions, ModelsRefreshResult } from "@bastani/atomic-ai";
+import { refreshRetryingSuperseded } from "../../core/model-refresh-retry.ts";
 import type { ModelRuntime } from "../../core/model-runtime.js";
 import { raceWithAbortSignal } from "../../utils/abort.js";
 
-type ModelCatalogRuntime = Pick<ModelRuntime, "refresh" | "isNetworkRefreshEnabled" | "readCatalogInputsKey">;
+type ModelCatalogRuntime = Pick<ModelRuntime, "refresh" | "isNetworkRefreshEnabled" | "readCatalogInputsKey"> &
+	Partial<Pick<ModelRuntime, "whenRegistrationRefreshesSettled">>;
 
 /**
  * The whole-catalog options interactive refreshes vary. `providers` and `force`
@@ -77,7 +79,7 @@ class ModelCatalogRefreshCoordinator {
 		if (!shared) {
 			const controller = new AbortController();
 			let created!: ActiveModelCatalogRefresh;
-			const operation = modelRuntime.refresh({ ...options, signal: controller.signal });
+			const operation = refreshRetryingSuperseded(modelRuntime, { ...options, signal: controller.signal });
 			const promise = raceWithAbortSignal(operation, controller.signal).finally(() => {
 				if (active.get(key) === created) active.delete(key);
 			});

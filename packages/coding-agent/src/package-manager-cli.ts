@@ -27,6 +27,7 @@ import {
 import { parseConfigCommand } from "./config-command-parser.ts";
 import { AuthStorage } from "./core/auth-storage.ts";
 import type { InlineExtension } from "./core/extensions/types.ts";
+import { refreshRetryingSuperseded } from "./core/model-refresh-retry.ts";
 import { ModelRuntime } from "./core/model-runtime.js";
 import { DefaultPackageManager } from "./core/package-manager.ts";
 import { isOfflineModeEnabled } from "./core/package-manager-env.ts";
@@ -116,7 +117,11 @@ export async function refreshModelCatalogs(
 			if ("provider" in registration) modelRuntime.registerNativeProvider(registration.provider);
 			else modelRuntime.registerProvider(registration.name, registration.config);
 		}
-		const refresh = modelRuntime.refresh({ allowNetwork: true, force: true, signal: controller.signal });
+		const refresh = refreshRetryingSuperseded(modelRuntime, {
+			allowNetwork: true,
+			force: true,
+			signal: controller.signal,
+		});
 		const result = await Promise.race([refresh, aborted]);
 		if (!result || result.aborted) throw new Error("Model catalog refresh timed out.");
 		const failures: string[] = [];

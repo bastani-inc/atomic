@@ -12,6 +12,7 @@ import { CompactionConfigError } from "../../core/compaction/errors.js";
 import { setDebugSetting } from "../../core/debug-setting.ts";
 import { DecisionConfigError, DecisionError } from "../../core/decision/errors.js";
 import { KeybindingsManager } from "../../core/keybindings.ts";
+import { refreshRetryingSuperseded } from "../../core/model-refresh-retry.ts";
 import type { SessionTrustDecisions } from "../../core/project-trust-state.ts";
 import {
 	findQueuedMessages,
@@ -567,7 +568,7 @@ export function createRpcCommandHandler({
 					const refresh = (async () => {
 						await session.modelRuntime.reloadCredentials({ refreshAvailability: false });
 						if (controller?.signal.aborted) return { aborted: true, errors: new Map<string, Error>() };
-						return session.modelRuntime.refresh({
+						return refreshRetryingSuperseded(session.modelRuntime, {
 							allowNetwork: command.allowNetwork,
 							force: command.force,
 							signal: controller?.signal,

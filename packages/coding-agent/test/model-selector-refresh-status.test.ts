@@ -75,6 +75,24 @@ describe("model selector catalog refresh status", () => {
 		expect(refreshed).toContain("Model catalogs refreshed.");
 	});
 
+	it("reads a catalog again and shows no warning when another refresh replaced its read", async () => {
+		const calls: Array<readonly string[] | undefined> = [];
+		const superseded = Object.assign(new Error("The model list of configured wasn't read."), { code: "superseded" });
+		const selector = createSelector(async (options) => {
+			calls.push(options?.providers);
+			return {
+				aborted: false,
+				errors: calls.length === 1 ? new Map([["configured", superseded]]) : new Map(),
+			};
+		});
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		const rendered = await renderedAfterWork(selector);
+
+		expect(calls).toEqual([undefined, ["configured"]]);
+		expect(rendered).toContain("Model catalogs refreshed.");
+		expect(rendered).not.toContain("Could not refresh");
+	});
+
 	it("shows selection and cancel hints without a save-default shortcut", async () => {
 		const selector = createSelector(async () => ({ aborted: false, errors: new Map() }));
 		const rendered = await renderedAfterWork(selector);

@@ -1,5 +1,6 @@
 import { InMemoryCredentialStore } from "@bastani/atomic-ai";
 import { describe, expect, test } from "vitest";
+import { refreshModelCatalogs } from "../src/modes/interactive/model-catalog-refresh.ts";
 import { createInMemoryModelRegistry, getModelRuntime } from "./model-runtime-test-utils.js";
 
 function holdFirstRead() {
@@ -12,10 +13,13 @@ function holdFirstRead() {
 		release = resolve;
 	});
 	let held = false;
+	let networkReads = 0;
 	return {
 		reading,
 		release,
+		networkReads: () => networkReads,
 		refreshModels: async ({ allowNetwork, signal }: { allowNetwork: boolean; signal: AbortSignal }) => {
+			if (allowNetwork) networkReads++;
 			if (allowNetwork && !held) {
 				held = true;
 				markReading();
@@ -66,6 +70,26 @@ describe("a model list read that another refresh of the runtime replaces", () =>
 
 		await expect(saved).resolves.toBeUndefined();
 		expect(runtime.hasConfiguredAuth("listed-catalog")).toBe(true);
+		listed.release();
+		await runtime.whenRegistrationRefreshesSettled();
+	});
+
+	test("reads the list again, with no warning, when a registration replaces the app's catalog refresh", async () => {
+		const registry = await createInMemoryModelRegistry(new InMemoryCredentialStore());
+		const runtime = getModelRuntime(registry);
+		const listed = holdFirstRead();
+		registry.registerProvider("listed-catalog", { apiKey: "listed-key", refreshModels: listed.refreshModels });
+		await runtime.whenRegistrationRefreshesSettled();
+
+		const refreshed = refreshModelCatalogs(runtime, { allowNetwork: true, signal: new AbortController().signal });
+		await listed.reading;
+		registry.registerProvider("other-catalog", { apiKey: "other-key", refreshModels: async () => [] });
+		const result = await refreshed;
+
+		expect(result.aborted).toBe(false);
+		expect(result.errors.has("listed-catalog")).toBe(false);
+		expect([...result.errors.values()].filter((error) => "code" in error && error.code === "superseded")).toEqual([]);
+		expect(listed.networkReads()).toBe(2);
 		listed.release();
 		await runtime.whenRegistrationRefreshesSettled();
 	});
