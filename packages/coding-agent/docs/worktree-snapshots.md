@@ -306,6 +306,30 @@ When two machines share one chain without a coordinator (such as two laptops):
    atomic snapshots fork --new-chain --worktree "$HOME/work/REPO_NAME"
    ```
 
+### Start programs again after a wake {#start-programs-again-after-a-wake}
+
+A wake brings back everything on disk: your edits, untracked files, build outputs, and installed dependencies. It doesn't bring back running programs. Dev servers, file watchers, and simulators that were running before the session slept are stopped, and you start them again after the wake.
+
+When a session opens and Atomic restores its worktree from a snapshot (or finds the files that session saved already in place), extensions receive [`session_start`](/extensions/events#session_start) with `reason: "resume"`. A session opened for the first time receives `reason: "startup"`, as it does when snapshots are off.
+
+To start a dev server again on every wake, save the following extension as `.atomic/extensions/restart-dev-server.ts` in the repository:
+
+```typescript
+import { spawn } from "node:child_process";
+import type { ExtensionAPI } from "@bastani/atomic";
+
+export default function (atomic: ExtensionAPI) {
+  atomic.on("session_start", (event, ctx) => {
+    if (event.reason !== "resume") return;
+    const server = spawn("npm run dev", { cwd: ctx.cwd, shell: true, detached: true, stdio: "ignore" });
+    server.unref();
+    ctx.ui.notify("Started the dev server again after the wake (npm run dev).", "info");
+  });
+}
+```
+
+Replace `npm run dev` with the command that starts your program. Project extensions load only after you trust the project (`/trust`); to use the extension in every repository, save it in `~/.atomic/agent/extensions/` instead.
+
 ## Operating system and filesystem summary
 
 The following table summarizes snapshot support across operating systems. For full platform details (Windows VHDX ACLs, `NETWORK SERVICE` volume roots, antivirus rename retries, `path-collision`, macOS Case-sensitive APFS, and Linux containers/overlayfs), see [Platform details and state-folder security](/worktree-snapshots/reference#platform-details):
@@ -488,7 +512,7 @@ Because snapshots operate on the mounted worktree disk image, everything inside 
 | --- | --- | --- |
 | **Files inside the worktree image** | Yes | Tracked files, untracked files, gitignored build outputs, installed dependencies inside the image, local Git commits, file permissions, executable bits, symlinks, and submodules inside the image. |
 | **Windows local-account file ACLs** | No (per-machine SIDs don't resolve elsewhere) | Inherited permissions (default) work everywhere. Custom per-file ACLs restricted to a local account of the saving machine don't resolve on another machine; reset with `icacls PATH /reset /T` after wake. |
-| **Running processes and memory** | No | Snapshots cover the worktree disk image, not the whole machine or running processes; dev servers, watchers, and shell processes must be restarted after a wake (for example through `.atomic/blueprint.yaml` or extension `session_start` hooks). |
+| **Running processes and memory** | No | Snapshots cover the worktree disk image, not the whole machine or running processes; dev servers, watchers, and shell processes must be restarted after a wake (for example through `.atomic/blueprint.yaml`, or an extension: see [Start programs again after a wake](#start-programs-again-after-a-wake)). |
 | **Files outside the worktree image** | No | Global Atomic state (`~/.atomic/agent/`), home directory files outside the mounted image, and host-injected credentials kept outside the image aren't captured. |
 
 <Warning>

@@ -114,6 +114,27 @@ export function snapshotsMayBeOnAfterOpen(open: SessionSnapshotsOpening | undefi
 	return !(report.status === "conversation-only" && (report.why === "snapshots-off" || report.why === "no-storage"));
 }
 
+/**
+ * Whether opening this session brought back files it saved earlier: its worktree was restored from a snapshot, or
+ * was already holding them. Running programs never survive that, so `session_start` reports it as a resume.
+ */
+export function reopenedFromSnapshot(
+	open: SessionSnapshotsOpening | undefined,
+	sessionManager: Pick<SessionManager, "getEntries">,
+): boolean {
+	const status = open?.report.status;
+	return (
+		(status === "restored" || status === "current") &&
+		sessionManager
+			.getEntries()
+			.some(
+				(entry) =>
+					entry.type === "message" ||
+					(entry.type === "custom" && entry.customType === SNAPSHOT_POINTER_CUSTOM_TYPE),
+			)
+	);
+}
+
 export function createSessionSnapshotNotices(open: SessionSnapshotsOpening | undefined): SessionSnapshotNotices {
 	const report = open?.report;
 	return {

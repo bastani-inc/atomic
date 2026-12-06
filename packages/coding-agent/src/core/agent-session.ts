@@ -35,6 +35,7 @@ import {
 	closeSessionWithSnapshots,
 	createSessionSnapshotNotices,
 	createSessionSnapshotsHandle,
+	reopenedFromSnapshot,
 	saveTurnEndSnapshotIfEnabled,
 	setRuntimeSnapshotsOverride,
 	snapshotsMayBeOnAfterOpen,
@@ -447,7 +448,7 @@ class AgentSessionBase {
 		this._baseToolsOverride = config.baseToolsOverride;
 		this._sessionStartEvent = config.sessionStartEvent ?? {
 			type: "session_start",
-			reason: "startup",
+			reason: reopenedFromSnapshot(config.snapshotOpening, config.sessionManager) ? "resume" : "startup",
 			...(interactiveEngineStartupEnv().restarted ? { engineRestart: true as const } : {}),
 		};
 		this._workspace = config.workspace;
