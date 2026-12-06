@@ -544,9 +544,12 @@ function sliceGroupLinesByMatchCount(lines: readonly string[], matchLimit: numbe
 	return output;
 }
 function formatSearchGroups(groups: SearchOutputGroup[], limit: number, perFileLimit = 20): string {
+	// A history:// session's matches are already bounded by its search's byte budget, and continue from its last match.
 	return groups
 		.slice(0, Math.max(0, limit))
-		.flatMap((group) => sliceGroupLinesByMatchCount(group.lines, perFileLimit))
+		.flatMap((group) =>
+			group.path.startsWith("history://") ? group.lines : sliceGroupLinesByMatchCount(group.lines, perFileLimit),
+		)
 		.join("\n");
 }
 
