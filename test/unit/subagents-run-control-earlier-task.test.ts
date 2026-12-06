@@ -183,6 +183,45 @@ test("run control refuses a task ID that two children's saved records name as th
 	assert.equal(h.latest("second:0")?.terminalStatus, "paused");
 });
 
+test(
+	"pause refuses a task ID two saved records name while a resumed child's new record is still unsaved, as status does (#7374)",
+	async () => {
+		const h = harness();
+		const { record, taskId: firstTask } = await h.launch("unsaved-resume");
+		await h.call({ action: "pause", id: record.childId });
+		await settled(h, firstTask);
+		await h.waitForLatest(record.childId, (latest) => latest.terminalStatus === "paused");
+		// Before a restart, another child last ran as the number this child had before its resume.
+		await childOfEarlierProcess(h, "before:0", ["task-9-9-1", firstTask], "ok");
+		// This child's records of its next task wait, as a save queued behind others does.
+		const saves = Promise.withResolvers<void>();
+		const append = h.sessionManager.appendCustomEntry.bind(h.sessionManager);
+		h.sessionManager.appendCustomEntry = (async (type: string, data?: unknown) => {
+			const child = data as SubagentChildRecord | undefined;
+			if (type === SUBAGENT_CHILD_RECORD_TYPE && child?.childId === record.childId && child.taskId !== firstTask)
+				await saves.promise;
+			return append(type, data);
+		}) as typeof h.sessionManager.appendCustomEntry;
+		try {
+			h.resumedRunsWait = true;
+			const secondTask = resumedTaskId(await h.call({ action: "resume", id: record.childId }));
+			assert.equal(h.latest(record.childId)?.taskId, firstTask, "its new record is not saved yet");
+
+			const paused = await h.call({ action: "pause", id: firstTask });
+			assert.equal(paused.isError, true, text(paused));
+			assert.equal(
+				text(paused),
+				`2 children ran as task ${firstTask}; target one by its child id: ${record.childId}, before:0.`,
+			);
+			assert.notEqual(taskExecutionKind(h, secondTask), "settled", "its running task keeps running");
+			assert.equal(h.latest("before:0")?.terminalStatus, "ok");
+		} finally {
+			saves.resolve();
+		}
+	},
+	LAUNCH_QUIT_RESUME_TIMEOUT_MS,
+);
+
 test("run control by an earlier task ID never reaches a child another session launched (#7374)", async () => {
 	const h = harness();
 	// A fork copies its original session's child records; those children stay the original's.

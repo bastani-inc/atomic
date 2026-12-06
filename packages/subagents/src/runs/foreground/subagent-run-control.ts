@@ -517,8 +517,8 @@ function ranAsManyChildren(taskId: string, childIds: readonly string[]): string 
 /**
  * The child `resume`, `pause` or `quit` targets: one {@link resolveRecord} finds, or else the child that ran earlier as
  * task `id`, which the action reaches as it does by child id: on its current task (#7374). `wait` is not run control and
- * keeps observing the task it names. A task id more than one child ran as, as its saved latest task with no live child
- * running as it, or else as an earlier task, names none of them.
+ * keeps observing the task it names. A task id more than one child ran as, as the latest task its `saved` records name
+ * with no live child running as it, or else as an earlier task, names none of them.
  */
 function resolveRunControlRecord<
 	T extends Pick<SubagentChildRecord, "childId" | "runId" | "taskId" | "intercomTarget">,
@@ -527,10 +527,11 @@ function resolveRunControlRecord<
 	records: ReadonlyMap<string, T>,
 	id: string,
 	live?: ReadonlyMap<string, T>,
+	saved: ReadonlyMap<string, Pick<SubagentChildRecord, "childId" | "taskId">> = records,
 ): T | string | undefined {
 	const target = id.trim();
-	const saved = savedChildrenOfTask(records, live, target);
-	if (saved.length > 1) return ranAsManyChildren(target, saved);
+	const savedAs = savedChildrenOfTask(saved, live, target);
+	if (savedAs.length > 1) return ranAsManyChildren(target, savedAs);
 	const resolved = resolveRecord(records, id, live);
 	if (resolved !== undefined) return resolved;
 	const childIds = [...new Set(childIdsOfEarlierTask(ctx, target))];
@@ -734,7 +735,9 @@ async function stopChildren(
 	} else {
 		// A task id a child runs as now names that child before a record from an earlier process with the same number.
 		const running = new Map([...records].filter(([, record]) => isLive(record)));
-		const resolved = resolveRunControlRecord(ctx, records, request.id ?? "", running);
+		// The saved records decide a task id two children name, as status decides it, not the copies a resumed child's
+		// unsaved new task id was written over.
+		const resolved = resolveRunControlRecord(ctx, records, request.id ?? "", running, ownedRecords(ctx));
 		if (typeof resolved === "string") return errorResult(action, resolved);
 		if (!resolved)
 			return errorResult(action, `Unknown subagent '${request.id}': this session launched no such child.`);
