@@ -9,7 +9,7 @@ This guide gives you a clear mental model of how Atomic runs tasks, manages conv
 To jump straight into installation and a first task instead, see [Quickstart](/quickstart).
 
 <Warning>
-**Tools run with your OS permissions.** Atomic checks **project trust** before loading repository settings, instructions, extensions, skills, subagents, or MCP servers, but project trust is not a sandbox. Enabled tools and extensions execute with your operating-system user permissions. Review [Security](/security) and [Containerization](/containerization) before running Atomic on untrusted code or unattended automation.
+**Tools run with your operating-system (OS) permissions.** Atomic checks **project trust** before loading repository settings, instructions, extensions, skills, subagents, or MCP servers, but project trust isn't a sandbox. Enabled tools and extensions execute with your OS user permissions. Review [Security](/security) and [Containerization](/containerization) before running Atomic on untrusted code or unattended automation.
 </Warning>
 
 ## The agent turn loop
@@ -30,7 +30,7 @@ When you send a prompt, Atomic runs a turn loop:
   </Step>
 </Steps>
 
-### Guide or stop a running turn
+### Guide or stop an active turn
 
 You don't have to wait for a run to finish before redirecting Atomic:
 
@@ -59,7 +59,7 @@ Atomic places stable instructions first and changing metadata last so providers 
 2. **Built-in documentation pointers:** Locations of Atomic's local guides so the agent can check Atomic features accurately when asked.
 3. **Project instructions:** Discovered `AGENTS.override.md`, `AGENTS.md`, or `CLAUDE.md` files loaded from your global config down through ancestor directories to your working directory. See [Add project instructions](/getting-started/project-instructions).
 4. **Skill catalog:** Short descriptions of available skills. Full `SKILL.md` instructions load on demand only when you run `/skill:<name>` or the agent reads the skill.
-5. **Session metadata:** The active model and thinking level, current working directory, session folder, and current date.
+5. **Session metadata:** The active model and thinking level, current working directory, current date, and—when session memory guidance is active—the session folder.
 
 ### Conversation history and input expansion
 
@@ -69,15 +69,15 @@ On each turn, Atomic builds the message history from your active branch:
 - **Clean active history:** Atomic replays entries from the most recent compaction boundary forward and omits failed attempts that Atomic already recovered from (while keeping them in raw history for inspection).
 - **Extension hooks:** Extensions can inspect or adjust input and context before a request leaves Atomic.
 
-## Sessions, branching, and snapshots
+## Sessions, branches, and snapshots
 
 Because every session is a tree of entries, you can explore alternatives without overwriting earlier work:
 
 - **Branch in place (`/tree`):** Jump back to any earlier turn and continue from there inside the same session.
-- **Fork or clone (`/fork`, `/clone`):** Start a new session from an earlier user message (`/fork`) or copy your active branch (`/clone`).
+- **Fork or clone (`/fork`, `/clone`):** Start a separate session from an earlier user message (`/fork`) or copy your active branch (`/clone`).
 - **Subagent sessions:** [Subagents](/subagents) run in child sessions—either fresh or forked from your conversation—saved in the same store so you can inspect, resume, and export them alongside your main session.
 - **Session storage:** By default, Atomic keeps conversations in a local SQLite database (`~/.atomic/workflows/journal.sqlite`) with fast search and session history recall. You can switch to per-session JSONL files or a shared PostgreSQL database to resume sessions across machines. See [Session storage](/storage).
-- **Worktree snapshots:** Snapshots are opt-in and off by default on fresh installs and after upgrading from 0.10.x. When requested on with an explicit, valid `snapshots.storage` URL (`az://`, `s3://`, `gs://`, or `file://`), Atomic saves chunked disk-image diffs against a prepared repository base in external snapshot storage—never in SQLite or PostgreSQL—and restores the worktree image on the same OS alongside `.atomic/blueprint.yaml` setup steps (see [Save and restore worktree snapshots](/worktree-snapshots) and [Resume on any machine](/guides/resume-on-any-machine)). When snapshots are requested on without valid storage, no snapshot is taken anywhere and the session continues normally with one plain notice.
+- **Worktree snapshots:** Snapshots are opt-in and off by default on fresh installs and after upgrading from 0.10.x. When requested on with an explicit, valid `snapshots.storage` URL (such as `az://`, `s3://`, `gs://`, or `file://`), Atomic saves chunked disk-image diffs against a prepared repository base in external snapshot storage—never in SQLite or PostgreSQL—and restores the worktree image on the same OS alongside `.atomic/blueprint.yaml` setup steps (see [Save and restore worktree snapshots](/worktree-snapshots) and [Resume on any machine](/guides/resume-on-any-machine)). When snapshots are requested on without valid storage, no snapshot is taken anywhere and the session continues normally with one plain notice.
 
 ## Context limits and compaction
 
@@ -85,7 +85,7 @@ Every model has a finite context window. When your active conversation nears tha
 
 - **Memory compaction (default):** Clears the active context window with no extra model call and points the agent to exact session history (`history://`). On the next turn, the agent searches and reads exact earlier turns on demand instead of relying on a lossy summary.
 - **Custom compaction models:** Sends the active context once to a dedicated remote compactor (such as built-in Morph or your own endpoint) and falls back automatically to memory compaction if that endpoint fails or times out.
-- **Branch summaries:** When `/tree` switches away from a branch, Atomic can optionally summarize the abandoned branch and attach that summary at your new position.
+- **Branch summaries:** When `/tree` switches away from a branch, Atomic can optionally summarize the abandoned branch and attach that summary at your target position.
 
 See [Manage context and compaction](/compaction) for details and configuration.
 
@@ -115,9 +115,9 @@ For lighter customization without writing TypeScript, use [skills](/skills), [pr
 
 Before loading repository-controlled files, Atomic checks a **project trust** decision for your working directory:
 
-- **Blocked until trusted:** Project `settings.json`, extensions, skills, prompt templates, themes, subagents, `mcp.json`, `blueprint.yaml`, `SYSTEM.md`, `APPEND_SYSTEM.md`, and project or ancestor instruction files (`AGENTS.md` and `CLAUDE.md`).
+- **Blocked until trusted:** Project `settings.json`, extensions, skills, prompt templates, themes, subagents, `mcp.json`, `blueprint.yaml`, `SYSTEM.md`, `APPEND_SYSTEM.md`, and project or ancestor instruction files (`AGENTS.override.md`, `AGENTS.md`, and `CLAUDE.md`).
 - **Always loaded:** Your global configuration and global instruction files in `~/.atomic/agent/`.
-- **Not a sandbox:** Project trust controls which repository files Atomic loads automatically—it does not restrict what enabled tools (`bash`, `read`, `edit`, `write`) or loaded extensions can access on your machine. Use `/trust` to update saved decisions, `--approve` (`-a`) or `--no-approve` (`-na`) for one-run CLI overrides, and containers when you need OS-level isolation.
+- **Not a sandbox:** Project trust controls which repository files Atomic loads automatically—it doesn't restrict what enabled tools (`bash`, `read`, `edit`, `write`) or loaded extensions can access on your machine. Use `/trust` to update saved decisions, `--approve` (`-a`) or `--no-approve` (`-na`) for one-run CLI overrides, and containers when you need OS-level isolation.
 
 ## Next steps
 
