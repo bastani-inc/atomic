@@ -83,6 +83,7 @@ export {
 	remountAfterFailedRelease,
 	resolveMountController,
 	runCommandAsync,
+	sessionProcessIds,
 	supportsTurnEndSnapshots,
 	withQuiescedImage,
 } from "./image-platform.js";

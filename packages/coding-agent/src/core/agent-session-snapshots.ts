@@ -23,7 +23,6 @@ import { trustSnapshotWorktreeForGit } from "./snapshots/git-trust.js";
 import {
 	type AgentSessionCloseOptions,
 	type AgentSessionSnapshotsHandle,
-	ancestorProcessIds,
 	changeFolderCommand,
 	commandInFolder,
 	isLegacySnapshotEntry,
@@ -43,6 +42,7 @@ import {
 	type SnapshotSaveReport,
 	type SnapshotSdkOptions,
 	saveSnapshotInternal,
+	sessionProcessIds,
 	snapshotHeadInternal,
 	snapshotStatusInternal,
 	toSnapshotError,
@@ -513,11 +513,11 @@ export async function saveSnapshotAtSessionEnd(
 	const failureNotice = (error: SnapshotError) =>
 		reported.has(error.code) ? undefined : sessionEndSaveFailedNotice(internal._cwd, error);
 	// On macOS and Windows the save detaches the worktree, and the shell that started Atomic is usually inside it,
-	// holding only its current folder there: those processes (and Atomic's own) don't stop this save, unlike any
-	// other program. Linux saves such a worktree without detaching it.
+	// holding only its current folder there: those processes (any launcher between them, and Atomic's own processes)
+	// don't stop this save, unlike any other program. Linux saves such a worktree without detaching it.
 	const forceWhenOnlyHeldBy =
 		process.platform === "darwin" || process.platform === "win32"
-			? [process.pid, ...(await ancestorProcessIds().catch(() => []))]
+			? await sessionProcessIds().catch(() => [process.pid, process.ppid])
 			: undefined;
 	const report = await runSessionSnapshotSave(internal, {
 		reason: "release",

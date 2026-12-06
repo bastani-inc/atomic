@@ -676,6 +676,50 @@ describe("the built-in Linux checkpoint on a real XFS mount", () => {
 	);
 });
 
+describe("resuming a paused worktree on a real XFS mount", () => {
+	test.skipIf(!canMountXfs)(
+		"resumes the file system it paused even after its folder was unmounted or shows another image",
+		async () => {
+			const root = makeTempDir("atomic-thaw-original-", xfsRoot);
+			const controller = createDefaultMountController("linux");
+			const mine = join(root, "mine.img");
+			const other = join(root, "other.img");
+			const mountPoint = join(root, "wt");
+			for (const imagePath of [mine, other]) {
+				await controller.createImage!({ imagePath, sizeBytes: 512 * 1024 * 1024, format: "xfs-raw" });
+			}
+			mkdirSync(mountPoint);
+			const asRoot = (command: string, args: readonly string[], timeout?: number) =>
+				typeof process.getuid === "function" && process.getuid() === 0
+					? spawnSync(command, args, { stdio: "ignore", ...(timeout ? { timeout } : {}) })
+					: spawnSync("sudo", ["-n", command, ...args], { stdio: "ignore", ...(timeout ? { timeout } : {}) });
+			const context = { imagePath: mine, mountPoint, format: "xfs-raw" as const };
+			for (const afterPause of ["unmounted", "replaced"] as const) {
+				await controller.mount({ imagePath: mine, mountPoint, format: "xfs-raw" });
+				// The test keeps its own handle to the paused file system, to write through it once it is resumed.
+				const original = openSync(mountPoint, "r");
+				try {
+					await controller.freeze!(context);
+					asRoot("umount", ["-l", mountPoint]);
+					if (afterPause === "replaced") asRoot("mount", ["-o", "loop,nouuid", other, mountPoint]);
+
+					await controller.thaw!(context);
+
+					// Pausing again only works on a file system that isn't paused, and never waits for one that is.
+					const paused = `/proc/${process.pid}/fd/${original}`;
+					const probe = asRoot("fsfreeze", ["--freeze", paused], 5_000);
+					if (probe.status === 0) asRoot("fsfreeze", ["--unfreeze", paused]);
+					assert.equal(probe.status, 0, `the paused file system is resumed when its folder is ${afterPause}`);
+				} finally {
+					asRoot("fsfreeze", ["--unfreeze", `/proc/${process.pid}/fd/${original}`]);
+					closeSync(original);
+					if (afterPause === "replaced") asRoot("umount", [mountPoint]);
+				}
+			}
+		},
+	);
+});
+
 describe("a folder that changes while a save gets ready to pause it", () => {
 	test.skipIf(!canMountXfs)("is not paused when it shows another image by the time the pause starts", async () => {
 		const root = makeTempDir("atomic-swapped-mount-", xfsRoot);

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import {
 	chmodSync,
 	closeSync,
@@ -24,8 +25,10 @@ import { afterEach, describe, test } from "vitest";
 import {
 	ancestorProcessIds,
 	heldOnlyBy,
+	holdersOutside,
 	noQuickCopyError,
 	quoteShellWord,
+	sessionProcessIds,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	type BackingFileStatStamp,
@@ -1111,6 +1114,26 @@ describe("letting the shells that started Atomic go when a session's last save d
 		assert.equal(ancestors[0], process.ppid);
 		assert.equal(ancestors.includes(process.pid), false);
 		assert.equal(new Set(ancestors).size, ancestors.length);
+	});
+
+	test("a session's processes are this one, the ones that started it, and the ones it started", async () => {
+		const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10_000)"], { stdio: "ignore" });
+		try {
+			await new Promise((started) => child.once("spawn", started));
+			const ids = await sessionProcessIds();
+			assert.equal(ids[0], process.pid);
+			assert.ok(ids.includes(process.ppid), "the process that started this one");
+			assert.ok(ids.includes(child.pid!), "a process this one started");
+		} finally {
+			child.kill();
+		}
+	});
+
+	test("a refusal names the programs that are not Atomic or a shell that started it", () => {
+		assert.deepEqual(holdersOutside(["zsh (pid 3748)", "vim (pid 4100)", "unknown"], [3748, 3750]), [
+			"vim (pid 4100)",
+			"unknown",
+		]);
 	});
 });
 

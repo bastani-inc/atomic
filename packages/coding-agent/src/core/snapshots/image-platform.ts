@@ -1815,11 +1815,9 @@ function createLinuxMountController(): SnapshotMountController {
 		},
 
 		async thaw({ mountPoint }) {
-			if (!(await isLinuxMountPointMounted(mountPoint))) {
-				linuxFreezeGuards.get(resolve(mountPoint))?.disarm();
-				linuxFreezeGuards.delete(resolve(mountPoint));
-				return;
-			}
+			// What this process paused is resumed through the guard's own handle to it, whatever the folder shows now
+			// (unmounted, or another file system mounted over it); without a guard, only a mounted folder can be paused.
+			if (!linuxFreezeGuards.has(resolve(mountPoint)) && !(await isLinuxMountPointMounted(mountPoint))) return;
 			await thawLinuxMount(mountPoint);
 		},
 
@@ -2423,40 +2421,65 @@ async function macOsVolumeHolders(mountPoint: string, limit = 6): Promise<string
  * process and only processes in `pids`. An entry without a process ID never counts as one of them.
  */
 export function heldOnlyBy(holders: readonly string[], pids: readonly number[]): boolean {
-	if (holders.length === 0) return false;
+	return holders.length > 0 && holdersOutside(holders, pids).length === 0;
+}
+
+/** The entries of `holders` that are not one of `pids` (an entry without a process ID never is). */
+export function holdersOutside(holders: readonly string[], pids: readonly number[]): string[] {
 	const allowed = new Set(pids);
-	return holders.every((holder) => {
+	return holders.filter((holder) => {
 		const pid = /\(pid (\d+)\)$/u.exec(holder)?.[1];
-		return pid !== undefined && allowed.has(Number(pid));
+		return pid === undefined || !allowed.has(Number(pid));
 	});
+}
+
+/** Every process's parent, from one listing of the process table (empty when it can't be read). */
+async function readParentProcessIds(): Promise<Map<number, number>> {
+	const parentOf = new Map<number, number>();
+	const listed =
+		process.platform === "win32"
+			? await runCommandAsync("powershell.exe", [
+					"-NoProfile",
+					"-NonInteractive",
+					"-Command",
+					'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }',
+				]).catch(() => undefined)
+			: // An absolute path first: a session can run with a PATH that doesn't list /bin.
+				await runCommandAsync("/bin/ps", ["-A", "-o", "pid=,ppid="])
+					.catch(() => runCommandAsync("ps", ["-A", "-o", "pid=,ppid="]))
+					.catch(() => undefined);
+	for (const line of listed?.stdout.split(/\r?\n/u) ?? []) {
+		const [pid, parent] = line.trim().split(/\s+/u).map(Number);
+		if (Number.isInteger(pid) && Number.isInteger(parent)) parentOf.set(pid!, parent!);
+	}
+	return parentOf;
 }
 
 /** The processes that started this one, nearest first: its parent, that one's parent, and so on (at most 32). */
 export async function ancestorProcessIds(): Promise<number[]> {
+	return ancestorsIn(await readParentProcessIds());
+}
+
+function ancestorsIn(parentOf: ReadonlyMap<number, number>): number[] {
 	const ids: number[] = [];
-	if (process.platform === "win32") {
-		const listed = await runCommandAsync("powershell.exe", [
-			"-NoProfile",
-			"-NonInteractive",
-			"-Command",
-			'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId)`t$($_.ParentProcessId)" }',
-		]).catch(() => undefined);
-		const parentOf = new Map<number, number>();
-		for (const line of listed?.stdout.split(/\r?\n/u) ?? []) {
-			const [pid, parent] = line.trim().split("\t").map(Number);
-			if (Number.isInteger(pid) && Number.isInteger(parent)) parentOf.set(pid!, parent!);
-		}
-		for (let pid = process.ppid; pid > 0 && !ids.includes(pid) && ids.length < 32; pid = parentOf.get(pid) ?? 0) {
-			ids.push(pid);
-		}
-		return ids;
-	}
-	for (let pid = process.ppid; pid > 1 && !ids.includes(pid) && ids.length < 32; ) {
+	for (let pid = process.ppid; pid > 1 && !ids.includes(pid) && ids.length < 32; pid = parentOf.get(pid) ?? 0) {
 		ids.push(pid);
-		const listed = await runCommandAsync("ps", ["-o", "ppid=", "-p", String(pid)]).catch(() => undefined);
-		const parent = Number.parseInt(listed?.stdout.trim() ?? "", 10);
-		if (!Number.isInteger(parent)) break;
-		pid = parent;
+	}
+	return ids;
+}
+
+/**
+ * This process, the processes that started it (the shell and terminal it runs in, and any launcher between) and the
+ * processes it started: the ones that may keep a worktree busy without stopping the save that ends a session.
+ */
+export async function sessionProcessIds(): Promise<number[]> {
+	const parentOf = await readParentProcessIds();
+	const ids = [process.pid, ...ancestorsIn(parentOf)];
+	const childrenOf = new Map<number, number[]>();
+	for (const [pid, parent] of parentOf) childrenOf.set(parent, [...(childrenOf.get(parent) ?? []), pid]);
+	for (let next = [process.pid]; next.length > 0; ) {
+		next = next.flatMap((pid) => childrenOf.get(pid) ?? []).filter((pid) => !ids.includes(pid));
+		ids.push(...next);
 	}
 	return ids;
 }
@@ -2626,6 +2649,7 @@ function createMacOsMountController(): SnapshotMountController {
 			}
 			// When only the processes the caller lets go hold the worktree (the shells that started Atomic, which only
 			// have their current folder there), detach anyway, as `force` does.
+			let otherHolders: readonly string[] = [];
 			if (!force && forceWhenOnlyHeldBy?.length && isBusy(res.stderr.trim() || res.stdout.trim())) {
 				const everyHolder = await macOsVolumeHolders(mountPoint, Number.POSITIVE_INFINITY);
 				if (heldOnlyBy(everyHolder, forceWhenOnlyHeldBy)) {
@@ -2635,6 +2659,7 @@ function createMacOsMountController(): SnapshotMountController {
 					}
 					res = forced;
 				}
+				otherHolders = holdersOutside(everyHolder, forceWhenOnlyHeldBy);
 			}
 			restoreEscapedCwd();
 			const detail = res.stderr.trim() || res.stdout.trim();
@@ -2647,7 +2672,11 @@ function createMacOsMountController(): SnapshotMountController {
 			}
 			if (isBusy(detail)) {
 				if (summary.length === 0) summary = await macOsVolumeHolders(mountPoint);
-				const holders = summary.length > 0 ? ` Open processes: ${summary.join(", ")}.` : "";
+				const holders =
+					(summary.length > 0 ? ` Open processes: ${summary.join(", ")}.` : "") +
+					(otherHolders.length > 0
+						? ` Not Atomic or a shell that started it: ${otherHolders.slice(0, 6).join(", ")}.`
+						: "");
 				throw new SnapshotError({
 					code: "busy",
 					message: `Cannot detach macOS worktree image at "${mountPoint}" because it is busy (tried ${attempts} times over ${waitedSeconds(attempts)} seconds).${holders} Close shells or editors inside the worktree or run \`atomic snapshots save --worktree "${mountPoint}"\` from outside the worktree and retry; to detach anyway, run \`atomic snapshots save --force\` (those programs then lose their open files). (${detail})`,
