@@ -165,7 +165,7 @@ The following table lists every `/mcp` slash command:
 | --- | --- |
 | `/mcp` | Opens the manager in the terminal user interface (TUI), or prints status outside the TUI. |
 | `/mcp login [server]` | Signs in with OAuth. |
-| `/mcp logout [server]` | Removes stored OAuth credentials. |
+| `/mcp logout [server]` | Revokes the OAuth sign-in at the authorization server when it offers revocation, then removes the stored credentials. See [Sign out of an MCP server](#sign-out-of-an-mcp-server). |
 | `/mcp reconnect [server]` | Reconnects a server and refreshes its tools. |
 
 Tab completion suggests subcommands and eligible server names. When you omit `<server>`, Atomic selects the only eligible server automatically or prompts you to choose. `/mcp login` requires an interactive UI; run `atomic mcp login` in your shell before unattended runs.
@@ -281,7 +281,7 @@ Follow these steps to sign in to an OAuth-protected MCP server:
   </Step>
 </Steps>
 
-Atomic registers dynamic OAuth clients as `atomic`, stores tokens in `~/.atomic/agent/mcp-auth.json`, refreshes tokens proactively 30 seconds before expiry (with cross-process refresh locking), and reconnects the server after sign-in. To remove stored credentials, run `/mcp logout <server>` or `atomic mcp logout <server>`.
+Atomic registers dynamic OAuth clients as `atomic`, stores tokens in `~/.atomic/agent/mcp-auth.json`, refreshes tokens proactively 30 seconds before expiry (with cross-process refresh locking), and reconnects the server after sign-in. To sign out, see [Sign out of an MCP server](#sign-out-of-an-mcp-server).
 
 Each saved sign-in records where it comes from: the issuer of the authorization server, its token endpoint, and the protected resource it was granted for. Atomic sends the saved client registration and refresh token only to that token endpoint.
 
@@ -317,6 +317,30 @@ Configure pre-registered OAuth fields as follows:
 - `callbackUrl`: specifies another registered redirect URI (HTTP on `localhost`, `127.0.0.1`, or `[::1]`, with no `?` query string or `#` fragment). If `callbackUrl` omits a port, Atomic adds `callbackPort` or picks a free port; if both specify ports, they must match.
 - `oauth.clientName`: use when a server requires a specific dynamic client registration name (sign out before signing in again after changing it).
 - `oauth.scope`: use when a server doesn't advertise required scopes; later scope requests merge with it.
+
+### Sign out of an MCP server
+
+Signing out ends the sign-in at the authorization server too, when that server offers token revocation (RFC 7009), so the saved tokens stop working everywhere, not only on this machine.
+
+To sign out of an MCP server:
+
+1. Run `/mcp logout <server>` inside Atomic, choose **Sign out** for the server in `/mcp`, or run `atomic mcp logout <server>` in your shell.
+2. Read the message. Atomic revokes the refresh token and then the access token at the revocation endpoint that the authorization server's metadata advertises, and then deletes the stored credentials:
+
+   ```text
+   Signed out of MCP server "example" and revoked its sign-in at https://auth.example.com.
+   ```
+
+Atomic deletes the stored credentials in every case. When it can't revoke the sign-in, the message says why and the sign-in may stay valid at the authorization server until it expires:
+
+| Message says | What happened | What you can do |
+| --- | --- | --- |
+| `doesn't offer token revocation` | The authorization server's metadata advertises no `revocation_endpoint`. | Revoke Atomic's access in your account settings at the authorization server. |
+| `didn't revoke the sign-in (REASON)` | The revocation request failed, for example with an HTTP error, a timeout, or a redirect, which Atomic doesn't follow. | Revoke Atomic's access in your account settings at the authorization server. |
+| `Its OAuth authorization server is now NEW, not OLD` | The authorization server's metadata, or the document that `oauth.authServerMetadataUrl` names, no longer matches the server that issued the sign-in, so Atomic sent the tokens nowhere. | Revoke Atomic's access in your account settings at `OLD`. |
+| `An older version of Atomic saved this sign-in` | The sign-in doesn't record which authorization server issued it, so Atomic sent it nowhere. | Revoke Atomic's access in your account settings with the server's provider. |
+
+`atomic mcp logout` exits `0` once the stored credentials are deleted and prints these warnings on standard error. Confirm that `atomic mcp list` shows the server as `needs sign-in`.
 
 ### Sign in again after the authorization server changes
 
@@ -375,7 +399,7 @@ Atomic enforces the following OAuth protections:
 - Atomic rejects authorization server metadata whose `issuer` differs from the issuer that Atomic discovered it from.
 - Atomic sends a saved client registration or refresh token only to the token endpoint that issued it, and the authorization code of a sign-in only to the token endpoint the sign-in started with. If the authorization server, its token endpoint, or the protected resource changes, or a saved sign-in doesn't record where it comes from, Atomic removes it unsent and asks you to sign in again; see [Sign in again after the authorization server changes](#sign-in-again-after-the-authorization-server-changes).
 - Each sign-in discovers the authorization server again, so you sign in where the MCP server points now.
-- Token and registration requests never follow redirects. If a token endpoint answers with a redirect, the refresh or sign-in fails, your saved tokens stay, and the error names only the origin the redirect pointed to. Authorization metadata follows redirects only within the origin Atomic requested it from.
+- Token, revocation, and registration requests never follow redirects. If a token endpoint answers with a redirect, the refresh or sign-in fails, your saved tokens stay, and the error names only the origin the redirect pointed to. Authorization metadata follows redirects only within the origin Atomic requested it from.
 - Authorization server issuers, metadata documents, and authorization, token, and registration endpoints must use HTTPS, except HTTP on `localhost`, `127.0.0.1`, or `[::1]`.
 - An empty refresh token never overwrites a stored refresh token, and a missing or null `expires_in` doesn't expire the access token immediately.
 

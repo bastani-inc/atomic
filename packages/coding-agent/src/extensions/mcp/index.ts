@@ -1272,13 +1272,25 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			return undefined;
 		};
 
-		const signOut = async (server: McpServer): Promise<boolean> => {
+		/** Revoke the grant where the server allows it, delete the stored credentials, and say what happened. */
+		const signOut = async (ctx: ExtensionContext, server: McpServer): Promise<void> => {
+			const name = server.entry.name;
 			const connection = server.connection;
 			const url = connection?.oauthUrl;
-			if (!connection || !url) return false;
-			const removed = await getCredentials(await loadMcpRuntime()).removeAsync(server.entry.name, url);
+			if (!connection || !url) {
+				notifyMcp(ctx.ui, `No stored credentials for MCP server "${name}".`, "info");
+				return;
+			}
+			const runtime = await loadMcpRuntime();
+			const result = await runtime.signOutMcpServer({
+				name,
+				serverUrl: url,
+				credentials: getCredentials(runtime),
+				settings: () => connection.oauthSettings(),
+			});
 			await connection.signOut();
-			return removed;
+			const { message, warning } = runtime.describeSignOut(name, result);
+			notifyMcp(ctx.ui, message, warning ? "warning" : "info");
 		};
 
 		const reconnect = async (server: McpServer): Promise<string | undefined> => {
@@ -1409,7 +1421,11 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 					items.push({ value: "reconnect", label: "Reconnect" });
 				}
 				if (state === "connected" && connection?.oauthUrl) {
-					items.push({ value: "signout", label: "Sign out", description: "deletes the stored credentials" });
+					items.push({
+						value: "signout",
+						label: "Sign out",
+						description: "revokes and deletes the stored credentials",
+					});
 				}
 				items.push({ value: "exposure", label: "Exposure", description: exposureOf(entry) });
 				items.push({ value: "disable", label: "Disable", description: saved });
@@ -1536,7 +1552,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 					});
 					break;
 				case "signout":
-					await signOut(server);
+					await signOut(ctx, server);
 					break;
 				case "tools":
 					await showTools(ui, server);
@@ -2048,14 +2064,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 					case "logout": {
 						const server = await pickServer(name, ctx, oauthPick);
 						if (!server) return;
-						const removed = await signOut(server);
-						notifyMcp(
-							ctx.ui,
-							removed
-								? `Signed out of MCP server "${server.entry.name}".`
-								: `No stored credentials for MCP server "${server.entry.name}".`,
-							"info",
-						);
+						await signOut(ctx, server);
 						return;
 					}
 					case "reconnect": {

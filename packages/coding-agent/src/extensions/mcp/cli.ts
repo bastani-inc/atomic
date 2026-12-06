@@ -37,11 +37,13 @@ import {
 } from "./config.ts";
 import {
 	createDefaultTransport,
+	describeSignOut,
 	McpOAuthCredentialStore,
 	McpServerConnection,
 	McpServerLog,
 	McpSignInCancelledError,
 	signInMcpServer,
+	signOutMcpServer,
 } from "./runtime.ts";
 
 const HELP = `${chalk.bold("Usage:")}
@@ -61,7 +63,7 @@ Commands:
   remove <server>         Remove a server from mcp.json
   list                    Show state, tools, and errors (exits 1 on failure)
   login <server>          Sign in through the browser
-  logout <server>         Delete the stored OAuth credentials
+  logout <server>         Revoke the OAuth sign-in at the server, if it offers that, and delete it
 
 Options for add, remove, login, and logout:
   -l, --local             Use ${CONFIG_DIR_NAME}/mcp.json in the current project instead of the global file
@@ -473,8 +475,16 @@ async function runServerCommand(
 				return 1;
 			}
 			if (command === "logout") {
-				const removed = await credentials.removeAsync(name, url);
-				log(removed ? `Signed out of MCP server "${name}".` : `No stored credentials for MCP server "${name}".`);
+				// Revokes the grant at the authorization server when it can, then deletes the stored credentials.
+				// Exits 0 once they're deleted; a grant that may stay valid at the server is a warning on stderr.
+				const result = await signOutMcpServer({
+					name,
+					serverUrl: url,
+					credentials,
+					settings: () => connection.oauthSettings(),
+				});
+				const { message, warning } = describeSignOut(name, result);
+				(warning ? error : log)(message);
 				return 0;
 			}
 			const timeout = Number(parsed.values.get("timeout") ?? DEFAULT_LOGIN_TIMEOUT_SECONDS);

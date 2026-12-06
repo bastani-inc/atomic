@@ -26,6 +26,9 @@ export interface AuthorizationServerMetadata {
 	client_id_metadata_document_supported?: boolean;
 	/** Whether authorization responses carry an `iss` parameter (RFC 9207). */
 	authorization_response_iss_parameter_supported?: boolean;
+	/** Token revocation endpoint (RFC 7009). */
+	revocation_endpoint?: string;
+	revocation_endpoint_auth_methods_supported?: string[];
 	[key: string]: unknown;
 }
 
@@ -190,6 +193,11 @@ export function parseAuthorizationServerMetadata(value: unknown): AuthorizationS
 			typeof input.authorization_response_iss_parameter_supported === "boolean"
 				? input.authorization_response_iss_parameter_supported
 				: undefined,
+		revocation_endpoint: optionalUrl(input.revocation_endpoint, "revocation endpoint"),
+		revocation_endpoint_auth_methods_supported: optionalStrings(
+			input.revocation_endpoint_auth_methods_supported,
+			"revocation_endpoint_auth_methods_supported",
+		),
 	});
 }
 

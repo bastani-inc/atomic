@@ -62,21 +62,21 @@ export class OAuthInsecureEndpointError extends Error {
 }
 
 /**
- * An OAuth endpoint answered with a redirect that is not followed: any redirect of a token request, which
- * carries credentials, or a redirect of authorization metadata to another origin.
+ * An OAuth endpoint answered with a redirect that is not followed: any redirect of a token or revocation
+ * request, which carries credentials, or a redirect of authorization metadata to another origin.
  */
 export class OAuthRedirectRefusedError extends Error {
 	readonly endpoint: string;
 	/** The origin the redirect pointed to; its path and query may echo secrets, so they are left out. */
 	readonly redirectOrigin: string | undefined;
 
-	constructor(endpoint: string, location: string | undefined, kind: "token" | "metadata" = "token") {
+	constructor(endpoint: string, location: string | undefined, kind: "token" | "revocation" | "metadata" = "token") {
 		const safeEndpoint = redactUrlForDisplay(endpoint);
 		const origin = location && URL.canParse(location) ? new URL(location).origin : undefined;
 		const redirectOrigin = origin && origin !== "null" ? origin : undefined;
 		super(
-			kind === "token"
-				? `Refusing to follow a redirect from OAuth token endpoint ${safeEndpoint}${redirectOrigin ? ` to ${redirectOrigin}` : ""}: OAuth credentials are sent only to the token endpoint the authorization server names`
+			kind !== "metadata"
+				? `Refusing to follow a redirect from OAuth ${kind} endpoint ${safeEndpoint}${redirectOrigin ? ` to ${redirectOrigin}` : ""}: OAuth credentials are sent only to the ${kind} endpoint the authorization server names`
 				: `Refusing to follow a redirect of OAuth metadata from ${safeEndpoint}${redirectOrigin ? ` to ${redirectOrigin}` : ""}: metadata is read only from the origin it was requested from`,
 		);
 		this.name = "OAuthRedirectRefusedError";

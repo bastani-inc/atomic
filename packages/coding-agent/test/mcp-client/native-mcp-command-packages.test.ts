@@ -151,7 +151,9 @@ describe("atomic mcp with servers that installed packages declare", () => {
 		});
 		expect(await run(["logout", "issues"], agentDir, { credentials: credentials() })).toEqual({
 			exitCode: 0,
-			output: 'Signed out of MCP server "issues".',
+			output: expect.stringMatching(
+				/^Signed out of MCP server "issues"\. Its authorization server .* doesn't offer token revocation/,
+			),
 		});
 		expect(await credentials().tokensAsync("issues", server.url)).toBeUndefined();
 	});

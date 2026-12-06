@@ -43,6 +43,9 @@ export async function startOAuthMcpServer(
 	let challengeMetadataUrl: string | undefined;
 	let authorizationServers: string[] | undefined;
 	let tokenRedirect: string | undefined;
+	/** How the revocation endpoint answers; without one, the metadata advertises none. */
+	let revocation: "ok" | "503" | { redirect: string } | undefined;
+	const revocations: { token: string; hint: string | null; clientId: string | null }[] = [];
 	let acceptOther: ((token: string) => boolean) | undefined;
 
 	const issueTokens = () => {
@@ -115,6 +118,7 @@ export async function startOAuthMcpServer(
 					response_types_supported: ["code"],
 					code_challenge_methods_supported: ["S256"],
 					token_endpoint_auth_methods_supported: ["none"],
+					...(revocation ? { revocation_endpoint: `${origin}/revoke` } : {}),
 				});
 			case "/register": {
 				const metadata = JSON.parse(await readBody(request)) as Record<string, unknown>;
@@ -130,6 +134,23 @@ export async function startOAuthMcpServer(
 				redirect.searchParams.set("state", url.searchParams.get("state") ?? "");
 				if (options.iss) redirect.searchParams.set("iss", options.iss);
 				response.writeHead(302, { location: redirect.href }).end();
+				return;
+			}
+			case "/revoke": {
+				const params = new URLSearchParams(await readBody(request));
+				const token = params.get("token") ?? "";
+				revocations.push({ token, hint: params.get("token_type_hint"), clientId: params.get("client_id") });
+				if (typeof revocation === "object") {
+					response.writeHead(307, { location: revocation.redirect }).end();
+					return;
+				}
+				if (revocation === "503") {
+					response.writeHead(503, { "content-type": "text/plain" }).end("Service Unavailable");
+					return;
+				}
+				refreshTokens.delete(token);
+				validTokens.delete(token);
+				response.writeHead(200).end();
 				return;
 			}
 			case "/token": {
@@ -214,6 +235,12 @@ export async function startOAuthMcpServer(
 		acceptTokens: (accept: ((token: string) => boolean) | undefined) => {
 			acceptOther = accept;
 		},
+		/** Advertise a revocation endpoint (RFC 7009) that revokes, fails with 503, or redirects; `undefined` advertises none. */
+		offerRevocation: (mode: "ok" | "503" | { redirect: string } | undefined) => {
+			revocation = mode;
+		},
+		/** Revocation requests, in the order they arrived. */
+		revocations,
 		/** Token requests are answered with a 307 redirect to `url`. */
 		redirectTokenRequests: (url: string | undefined) => {
 			tokenRedirect = url;
