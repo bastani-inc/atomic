@@ -321,8 +321,14 @@ function revocationAuthMethod(
 	return undefined;
 }
 
-function unsupportedRevocationAuth(methods: string[] | undefined): string {
-	return `the revocation endpoint takes only ${(methods ?? []).join(", ") || "no"} client authentication, which Atomic doesn't use with a client secret, so nothing was sent`;
+/** Says why without quoting the server's method names, which are text the server chose. */
+const UNSUPPORTED_REVOCATION_AUTH =
+	"the revocation endpoint takes neither client_secret_basic nor client_secret_post, so nothing was sent";
+
+/** `client_secret_basic` as RFC 6749 §2.3.1 specifies it: each field form-encoded before they are joined. */
+function revocationBasicAuthorization(client: OAuthClientInformation): string {
+	const encode = (value: string) => new URLSearchParams({ value }).toString().slice("value=".length);
+	return `Basic ${Buffer.from(`${encode(client.client_id)}:${encode(client.client_secret ?? "")}`).toString("base64")}`;
 }
 
 /**
@@ -544,16 +550,18 @@ export interface RevocationRequestOptions {
 }
 
 /**
- * Revokes one token at a revocation endpoint (RFC 7009), authenticating the client as at the token endpoint.
- * Resolves once the server answers 200; throws otherwise. Never follows a redirect.
+ * Revokes one token at a revocation endpoint (RFC 7009), authenticating the client the way the endpoint takes
+ * (see `authMethods`). Resolves once the server answers 200; throws otherwise. Never follows a redirect.
  */
 export async function revokeToken(endpoint: string | URL, options: RevocationRequestOptions): Promise<void> {
 	const url = secureEndpoint(endpoint);
 	const headers = new Headers({ Accept: "application/json", "content-type": "application/x-www-form-urlencoded" });
 	const params = new URLSearchParams({ token: options.token, token_type_hint: options.tokenTypeHint });
 	const method = revocationAuthMethod(options.clientInformation, options.authMethods);
-	if (!method) throw new Error(unsupportedRevocationAuth(options.authMethods));
-	applyClientAuthentication(method, options.clientInformation, headers, params);
+	if (!method) throw new Error(UNSUPPORTED_REVOCATION_AUTH);
+	if (method === "client_secret_basic")
+		headers.set("Authorization", revocationBasicAuthorization(options.clientInformation));
+	else applyClientAuthentication(method, options.clientInformation, headers, params);
 	const secrets: string[] = [options.token];
 	if (options.clientInformation.client_secret) secrets.push(options.clientInformation.client_secret);
 	headers.forEach((value, name) => {
@@ -673,7 +681,7 @@ export async function revokeStoredGrant(options: {
 	if (!revocation) return { outcome: "not-offered", issuer };
 	// Nothing is sent when the client can't authenticate the way the endpoint takes.
 	if (!revocationAuthMethod(client, revocation.authMethods))
-		return { outcome: "failed", issuer, reason: unsupportedRevocationAuth(revocation.authMethods) };
+		return { outcome: "failed", issuer, reason: UNSUPPORTED_REVOCATION_AUTH };
 	const endpoint = revocation.endpoint;
 	const request = {
 		clientInformation: client,

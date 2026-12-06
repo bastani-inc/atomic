@@ -248,15 +248,16 @@ describe("atomic mcp logout revokes the sign-in at the authorization server (#72
 	});
 
 	it("authenticates with Basic at a revocation endpoint that names no methods, whatever the token endpoint takes", async () => {
+		// Reserved characters: RFC 6749 §2.3.1 form-encodes each field before joining them with a colon.
 		const { server, run } = await signedIn({
-			clientId: "confidential",
-			clientSecret: "s3cret",
+			clientId: "conf:id +1",
+			clientSecret: "s3c:r=t&x+y/z",
 			tokenAuth: ["client_secret_post"],
 		});
 		server.offerRevocation("ok");
 		const result = await run(["logout", "issues"]);
 		assert.match(result.stdout, /and revoked its sign-in/);
-		const basic = `Basic ${Buffer.from("confidential:s3cret").toString("base64")}`;
+		const basic = `Basic ${Buffer.from("conf%3Aid+%2B1:s3c%3Ar%3Dt%26x%2By%2Fz").toString("base64")}`;
 		assert.deepEqual(
 			server.revocations.map(({ clientSecret, authorization }) => ({ clientSecret, authorization })),
 			[
@@ -270,14 +271,16 @@ describe("atomic mcp logout revokes the sign-in at the authorization server (#72
 		const { server, origin, run, stored } = await signedIn({
 			clientId: "confidential",
 			clientSecret: "s3cret",
-			revocationAuth: ["private_key_jwt"],
+			// The method names are the server's text; one of them echoes the saved refresh token.
+			revocationAuth: ["private_key_jwt", "refresh-1"],
 		});
 		server.offerRevocation("ok");
 		const result = await run(["logout", "issues"]);
 		assert.equal(
 			result.stderr,
-			`Signed out of MCP server "issues", but ${origin} didn't revoke the sign-in (the revocation endpoint takes only private_key_jwt client authentication, which Atomic doesn't use with a client secret, so nothing was sent), so it may stay valid there until it expires. To end it now, revoke Atomic's access in your account settings at ${origin}.`,
+			`Signed out of MCP server "issues", but ${origin} didn't revoke the sign-in (the revocation endpoint takes neither client_secret_basic nor client_secret_post, so nothing was sent), so it may stay valid there until it expires. To end it now, revoke Atomic's access in your account settings at ${origin}.`,
 		);
+		assert.ok(!result.stderr.includes("refresh-1"));
 		assert.deepEqual(server.revocations, []);
 		assert.equal(stored(), undefined);
 	});
