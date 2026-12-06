@@ -89,6 +89,14 @@ describe("the notice a session shows when it opens", () => {
 		const cwd = makeTempDir("atomic-open-notice-off-");
 		assert.equal((await openNotice(SessionManager.inMemory(cwd), cwd, { on: false })).notice, undefined);
 
+		const otherCustom = SessionManager.inMemory(cwd);
+		await otherCustom.appendCustomEntry("some-extension.state", { value: 1 });
+		assert.equal(
+			(await openNotice(otherCustom, cwd, { on: false })).notice,
+			undefined,
+			"another custom entry is not a saved snapshot",
+		);
+
 		const saved = SessionManager.inMemory(cwd);
 		await saved.appendCustomEntry(SNAPSHOT_POINTER_CUSTOM_TYPE, { snapshotId: "s-1" });
 		assert.equal((await openNotice(saved, cwd, { on: false })).notice, OFF);
