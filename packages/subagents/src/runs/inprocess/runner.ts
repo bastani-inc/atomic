@@ -1275,15 +1275,22 @@ const RELEASED_ANSWER_CHARS = 8_192;
 /**
  * The answer of the run that released its child, as its notice shows it: the text of its last answer, cut to
  * {@link RELEASED_ANSWER_CHARS}, with none of its tool calls; undefined when the run wrote no text. A released child
- * keeps nothing else of its history in memory.
+ * keeps nothing else of its history in memory: only the prefix it keeps is read, and it is kept as a copy of its own,
+ * not a slice or join that would hold on to the answer's whole text.
  */
 function releasedAnswer(manager: SessionManager, inheritedThroughId: string | null): SessionEntry | undefined {
 	const answer = promptAndAnswer(manager, inheritedThroughId).at(-1);
 	if (answer?.type !== "message" || answer.message.role !== "assistant") return undefined;
-	const text = answer.message.content
-		.flatMap((block) => (block.type === "text" ? [block.text] : []))
-		.join("\n")
-		.slice(0, RELEASED_ANSWER_CHARS);
+	let prefix = "";
+	let first = true;
+	for (const block of answer.message.content) {
+		if (block.type !== "text") continue;
+		if (!first) prefix += "\n";
+		first = false;
+		prefix += block.text.slice(0, Math.max(0, RELEASED_ANSWER_CHARS - prefix.length));
+		if (prefix.length >= RELEASED_ANSWER_CHARS) break;
+	}
+	const text = Buffer.from(prefix.slice(0, RELEASED_ANSWER_CHARS), "utf16le").toString("utf16le");
 	return { ...answer, message: { ...answer.message, content: [{ type: "text", text }] } };
 }
 
