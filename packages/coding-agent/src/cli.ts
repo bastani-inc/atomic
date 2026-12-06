@@ -22,12 +22,7 @@ import {
 	flushPersistentCompileCache,
 } from "./utils/compile-cache.ts";
 import { warmCompileCache } from "./utils/compile-cache-warmup-host.ts";
-import {
-	endWithRelaunchingParent,
-	headlessHeapRelaunchArgs,
-	isHeadlessInvocation,
-	relaunchWithHeap,
-} from "./utils/heap-relaunch.ts";
+import { headlessHeapRelaunchArgs, isHeadlessInvocation, relaunchWithHeap } from "./utils/heap-relaunch.ts";
 import { noteInheritedHangup } from "./utils/inherited-hangup.js";
 import {
 	hasInteractiveEngineBootstrapArg,
@@ -77,8 +72,6 @@ if (args[0] === "--version" || args[0] === "-v") {
 
 // A run without a terminal started under `nohup` keeps SIGHUP ignored; read that before anything listens for it.
 if (!prewarmedEngine && isHeadlessInvocation(args, terminal)) noteInheritedHangup();
-// A run that relaunchWithHeap started ends when the process that started it does.
-endWithRelaunchingParent();
 const heapArgs = prewarmedEngine ? [] : headlessHeapRelaunchArgs(args);
 if (heapArgs.length > 0) {
 	relaunchWithHeap(heapArgs, args);

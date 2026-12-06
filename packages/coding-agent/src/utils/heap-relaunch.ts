@@ -29,11 +29,14 @@ export function isHeadlessInvocation(args: readonly string[], terminal: Terminal
 /**
  * Heap flags a headless run on Node should be relaunched with, or none. Interactive sessions size their engine
  * child instead, and a process that was already relaunched or started with an explicit heap size keeps its own.
+ * A process that {@link relaunchWithHeap} started also begins to follow its parent here: see
+ * {@link endWithRelaunchingParent}.
  */
 export function headlessHeapRelaunchArgs(args: readonly string[]): string[] {
 	const terminal = { stdinIsTTY: process.stdin.isTTY === true, stdoutIsTTY: process.stdout.isTTY === true };
 	if (process.env[HEAP_RELAUNCHED_ENV] !== undefined) {
 		delete process.env[HEAP_RELAUNCHED_ENV];
+		endWithRelaunchingParent();
 		return [];
 	}
 	if (!isHeadlessInvocation(args, terminal) || commandLineSetsHeapSize(process.execArgv)) return [];
@@ -85,7 +88,7 @@ export function relaunchWithHeap(heapArgs: readonly string[], args: readonly str
  * gone, so its SIGTERM handlers run (a snapshot save stops before it moves the chain head). Does nothing in any other
  * process. The lifeline never keeps this process running.
  */
-export function endWithRelaunchingParent(): void {
+function endWithRelaunchingParent(): void {
 	if (process.env[HEAP_RELAUNCH_LIFELINE_ENV] !== String(LIFELINE_FD)) return;
 	delete process.env[HEAP_RELAUNCH_LIFELINE_ENV];
 	let lifeline: Socket;

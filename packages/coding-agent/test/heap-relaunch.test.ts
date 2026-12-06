@@ -111,11 +111,11 @@ describe("headless heap relaunch when the parent dies", () => {
 			// The parent relaunches this script; the child waits on a timer, as a save waits on the network.
 			writeFileSync(
 				script,
-				`import { endWithRelaunchingParent, relaunchWithHeap } from ${JSON.stringify(moduleUrl)};
+				`import { headlessHeapRelaunchArgs, relaunchWithHeap } from ${JSON.stringify(moduleUrl)};
 				if (process.env.ATOMIC_INTERNAL_HEAP_RELAUNCHED === undefined) {
 					relaunchWithHeap(["--max-old-space-size=256"], []);
 				} else {
-					endWithRelaunchingParent();
+					headlessHeapRelaunchArgs(["--print", "hi"]);
 					process.on("SIGTERM", () => { process.stdout.write("child stopped\\n"); process.exit(0); });
 					setInterval(() => {}, 60_000);
 					process.stdout.write("child " + process.pid + "\\n");
