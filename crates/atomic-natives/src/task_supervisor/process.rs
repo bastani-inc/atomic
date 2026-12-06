@@ -104,6 +104,10 @@ impl PartialEq for CommandIntent {
 const PROCESS_TERM_GRACE: Duration = Duration::from_millis(250);
 const PROCESS_DRAIN_GRACE: Duration = Duration::from_secs(2);
 const PROCESS_POLL: Duration = Duration::from_millis(5);
+/// The longest a running command's worker sleeps with nothing to do (#7111). Output, the leader's exit and every host
+/// request (input, resize, stop, background) wake it at once; this only bounds a wake-up that something missed.
+#[cfg(unix)]
+const PROCESS_IDLE_WAIT: Duration = Duration::from_secs(1);
 pub(super) const PROCESS_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 /// How long quarantined cleanup still has once its owner closes or its task is stopped, before it fails as unconfirmed.
 const PROCESS_QUARANTINE_GRACE: Duration = Duration::from_secs(15);
@@ -165,8 +169,19 @@ pub(super) struct CommandTask {
 	reused_group: std::sync::atomic::AtomicI32,
 	#[cfg(all(test, unix))]
 	loop_iterations: std::sync::atomic::AtomicUsize,
+	/// Wakes the worker from its wait when a host request changes what it must do (#7111). Open only while the
+	/// worker runs: a finished command keeps no descriptors for it, however long its record is kept.
+	#[cfg(unix)]
+	wake: Mutex<Option<WakePipe>>,
 }
 impl CommandTask {
+	/// Tells the worker that something it acts on changed: queued input, a resize, a stop or the background flag.
+	pub(super) fn wake(&self) {
+		#[cfg(unix)]
+		if let Some(wake) = self.wake.lock().unwrap().as_ref() {
+			wake.wake();
+		}
+	}
 	#[cfg(unix)]
 	fn termination_grace(&self) -> Duration {
 		self
@@ -397,6 +412,8 @@ impl Actor {
 			reused_group: std::sync::atomic::AtomicI32::new(0),
 			#[cfg(all(test, unix))]
 			loop_iterations: std::sync::atomic::AtomicUsize::new(0),
+			#[cfg(unix)]
+			wake: Mutex::new(None),
 		});
 		let record = TaskRecord {
 			reference: reference.clone(),
@@ -454,7 +471,14 @@ impl Actor {
 		let resource = command.clone();
 		let runner = RunnerLease { cap: cap.clone() };
 		let spawn = std::thread::Builder::new().name("task-command".into()).spawn(move || {
+			// Opened before the worker first looks at its state, so a request it has not seen yet finds the pipe.
+			#[cfg(unix)]
+			{
+				*resource.wake.lock().unwrap() = WakePipe::new().ok();
+			}
 			actor.run_command(&runner, &resource);
+			#[cfg(unix)]
+			drop(resource.wake.lock().unwrap().take());
 			resource.output.lock().unwrap().settle();
 			let mut worker = resource.worker.lock().unwrap();
 			resource.finished.store(true, Ordering::Release);
@@ -915,7 +939,23 @@ impl Actor {
 					.filter(|(fd, eof)| *fd >= 0 && !*eof && setup_failure.is_none())
 					.map(|(fd, _)| *fd)
 					.collect();
-				group.wait(PROCESS_POLL, &readable);
+				// Sleep until something happens (#7111): output, the leader's exit, a host request on the wake pipe
+				// or the execution deadline. Without a way to see the exit, or with input the command has not taken
+				// yet, keep the short poll.
+				// Only this worker closes the pipe, after the loop, so its descriptor stays valid through the wait.
+				let wake = command.wake.lock().unwrap().as_ref().map(WakePipe::fd);
+				let timeout = if wake.is_some()
+					&& group.watches_exit()
+					&& !command.input.lock().unwrap().has_pending()
+				{
+					idle_wait(command.intent.execution_timeout_ms, started.elapsed())
+				} else {
+					PROCESS_POLL
+				};
+				group.wait(timeout, &readable, wake);
+				if let Some(wake) = command.wake.lock().unwrap().as_ref() {
+					wake.drain();
+				}
 			} else {
 				std::thread::sleep(if quarantined && expires.is_none() {
 					PROCESS_QUARANTINE_POLL
@@ -1165,6 +1205,9 @@ struct ProcessGroup {
 	reaped: bool,
 	#[cfg(target_os = "linux")]
 	pidfd: Option<std::os::fd::OwnedFd>,
+	/// Readable once the leader exits (a pidfd on Linux, a kqueue watching it on macOS), so a wait can sleep until
+	/// then (#7111). None where the system offers neither, or after a wait found the descriptor unusable.
+	exit: Option<std::os::fd::OwnedFd>,
 	/// The rest of the command's session (#5057).
 	tree: session::Tree,
 }
@@ -1177,8 +1220,13 @@ impl ProcessGroup {
 			reaped: false,
 			#[cfg(target_os = "linux")]
 			pidfd: group_pidfd(pid),
+			exit: exit_descriptor(pid),
 			tree: session::Tree::new(pid),
 		}
+	}
+	/// Whether a wait wakes when the leader exits.
+	fn watches_exit(&self) -> bool {
+		self.exit.is_some()
 	}
 	/// Signals every member of the group and every other process of the command's session (#5057), with kill(2)'s
 	/// result for a group: Ok if any member accepted it.
@@ -1216,31 +1264,141 @@ impl ProcessGroup {
 			cgroup.remove();
 		}
 	}
-	/// Waits up to `timeout` for the leader to exit (where a pidfd shows it) or for one of `output` to be readable.
-	fn wait(&self, timeout: Duration, output: &[std::os::fd::RawFd]) {
+	/// Waits up to `timeout` for the leader to exit, for one of `output` to be readable, or for `wake` to be written.
+	fn wait(
+		&mut self,
+		timeout: Duration,
+		output: &[std::os::fd::RawFd],
+		wake: Option<std::os::fd::RawFd>,
+	) {
+		use std::os::fd::AsRawFd;
 		let mut polled: Vec<libc::pollfd> =
 			output.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
-		#[cfg(target_os = "linux")]
-		if let Some(pidfd) = &self.pidfd {
-			use std::os::fd::AsRawFd;
-			polled.push(libc::pollfd { fd: pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-		}
+		polled.extend(wake.map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }));
+		let exit = self.exit.as_ref().map(|exit| {
+			polled.push(libc::pollfd { fd: exit.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+			polled.len() - 1
+		});
 		if polled.is_empty() {
 			std::thread::sleep(timeout);
 			return;
 		}
 		let started = Instant::now();
-		let ready = unsafe {
-			libc::poll(
-				polled.as_mut_ptr(),
-				polled.len() as libc::nfds_t,
-				timeout.as_millis() as libc::c_int,
-			)
-		};
-		// A descriptor poll cannot watch must not turn the wait into a busy loop.
-		if ready < 0 || polled.iter().any(|entry| entry.revents & libc::POLLNVAL != 0) {
-			std::thread::sleep(timeout.saturating_sub(started.elapsed()));
+		// Rounded up, so a deadline less than a millisecond away does not spin through zero-length polls.
+		let millis = timeout.as_micros().div_ceil(1000).min(libc::c_int::MAX as u128) as libc::c_int;
+		let ready = unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, millis) };
+		// A descriptor poll cannot watch must not turn the wait into a busy loop, nor hide an exit: an exit
+		// descriptor that poll refuses is dropped, so later waits fall back to the short poll.
+		if exit.is_some_and(|at| polled[at].revents & libc::POLLNVAL != 0) {
+			self.exit = None;
 		}
+		if ready < 0 || polled.iter().any(|entry| entry.revents & libc::POLLNVAL != 0) {
+			std::thread::sleep(timeout.min(PROCESS_POLL).saturating_sub(started.elapsed()));
+		}
+	}
+}
+/// A descriptor that becomes readable when `pid` exits, which `poll` can watch (#7111): a pidfd on Linux 5.3 and
+/// later, a kqueue registered for the process's exit on macOS. Must be opened while `pid` is unreaped.
+#[cfg(target_os = "linux")]
+fn exit_descriptor(pid: libc::pid_t) -> Option<std::os::fd::OwnedFd> {
+	use std::os::fd::FromRawFd;
+	// pidfd_open always sets close-on-exec.
+	let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_long, 0 as libc::c_long) };
+	(fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as std::os::fd::RawFd) })
+}
+#[cfg(target_os = "macos")]
+fn exit_descriptor(pid: libc::pid_t) -> Option<std::os::fd::OwnedFd> {
+	use std::os::fd::{AsRawFd, FromRawFd};
+	let fd = unsafe { libc::kqueue() };
+	if fd < 0 {
+		return None;
+	}
+	let queue = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+	if unsafe { libc::fcntl(queue.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+		return None;
+	}
+	let change = libc::kevent {
+		ident: pid as libc::uintptr_t,
+		filter: libc::EVFILT_PROC,
+		flags: libc::EV_ADD | libc::EV_ONESHOT,
+		fflags: libc::NOTE_EXIT,
+		data: 0,
+		udata: std::ptr::null_mut(),
+	};
+	let registered = unsafe {
+		libc::kevent(queue.as_raw_fd(), &change, 1, std::ptr::null_mut(), 0, std::ptr::null())
+	};
+	// A leader that already exited cannot be registered; the short poll then sees its exit at once.
+	(registered == 0).then_some(queue)
+}
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn exit_descriptor(_pid: libc::pid_t) -> Option<std::os::fd::OwnedFd> {
+	None
+}
+/// How long an idle worker may sleep: the safety tick, or less when the execution timeout comes sooner. Any
+/// timeout the host may pass works, including ones far beyond what a `Duration` holds.
+#[cfg(unix)]
+fn idle_wait(execution_timeout_ms: Option<f64>, elapsed: Duration) -> Duration {
+	let Some(budget) = execution_timeout_ms else {
+		return PROCESS_IDLE_WAIT;
+	};
+	let left_ms = budget - elapsed.as_secs_f64() * 1000.0;
+	if left_ms < PROCESS_IDLE_WAIT.as_secs_f64() * 1000.0 {
+		Duration::from_secs_f64(left_ms.max(0.0) / 1000.0)
+	} else {
+		PROCESS_IDLE_WAIT
+	}
+}
+/// A non-blocking pipe that wakes a command's worker from its wait: writers add a byte, the worker drains them (#7111).
+#[cfg(unix)]
+pub(super) struct WakePipe {
+	read: std::os::fd::OwnedFd,
+	write: std::os::fd::OwnedFd,
+}
+#[cfg(unix)]
+impl WakePipe {
+	fn new() -> io::Result<Self> {
+		use std::os::fd::FromRawFd;
+		let mut fds = [0 as libc::c_int; 2];
+		#[cfg(target_os = "linux")]
+		let created = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+		#[cfg(not(target_os = "linux"))]
+		let created = unsafe { libc::pipe(fds.as_mut_ptr()) };
+		if created < 0 {
+			return Err(io::Error::last_os_error());
+		}
+		let pipe = unsafe {
+			Self {
+				read: std::os::fd::OwnedFd::from_raw_fd(fds[0]),
+				write: std::os::fd::OwnedFd::from_raw_fd(fds[1]),
+			}
+		};
+		#[cfg(not(target_os = "linux"))]
+		for fd in [&pipe.read, &pipe.write] {
+			use std::os::fd::AsRawFd;
+			make_nonblocking(fd)?;
+			if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+				return Err(io::Error::last_os_error());
+			}
+		}
+		Ok(pipe)
+	}
+	fn fd(&self) -> std::os::fd::RawFd {
+		use std::os::fd::AsRawFd;
+		self.read.as_raw_fd()
+	}
+	/// A full pipe already holds a wake-up, so a write that would block is dropped.
+	fn wake(&self) {
+		use std::os::fd::AsRawFd;
+		let byte = 1u8;
+		unsafe { libc::write(self.write.as_raw_fd(), (&raw const byte).cast(), 1) };
+	}
+	fn drain(&self) {
+		use std::os::fd::AsRawFd;
+		let mut buffer = [0u8; 64];
+		while unsafe { libc::read(self.read.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) }
+			> 0
+		{}
 	}
 }
 /// A pidfd of the leader that can signal its whole group, or None where it cannot: before Linux 6.9, which
@@ -3573,6 +3731,96 @@ mod tests {
 		}
 		assert_eq!(kept, 3, "the latest closed owner keeps its finished commands' output");
 		assert_eq!(left, 0, "a later close removes every output file of the owner closed before it");
+	}
+
+	/// Waits until `done` holds, failing after `within`; returns how long it took.
+	#[cfg(unix)]
+	fn within(within: Duration, what: &str, done: impl Fn() -> bool) -> Duration {
+		let started = Instant::now();
+		while !done() {
+			assert!(started.elapsed() < within, "{what} took longer than {within:?}");
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		started.elapsed()
+	}
+	// #7111: a running command's worker woke every 5 ms (about 200 passes a second) to look for output, exit and host
+	// requests. It now sleeps until one of them happens.
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	#[test]
+	fn an_idle_command_worker_sleeps_until_input_a_stop_or_exit_wakes_it_7111() {
+		// Well under the one-second safety tick, so passing within it shows the wake, not the tick.
+		let prompt = PROCESS_IDLE_WAIT / 2;
+		let (actor, owner) = command_owner();
+		let task = actor.start_command(&owner, pipe_intent("cat"), "idle-cat".into()).unwrap();
+		let command = actor.command_resource(&task).unwrap();
+		within(prompt, "starting", || {
+			matches!(actor.snapshot(&owner).unwrap().tasks[0].execution, Execution::Running {})
+		});
+		std::thread::sleep(Duration::from_millis(100));
+		// The worker's wake pipe, by inode: a descriptor number may be reused once it is closed.
+		let wake_inode = {
+			let wake = command.wake.lock().unwrap();
+			let fd = wake.as_ref().expect("a running worker has its wake pipe").fd();
+			let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+			assert_eq!(unsafe { libc::fstat(fd, &mut stat) }, 0);
+			stat.st_ino
+		};
+		let before = command.loop_iterations.load(Ordering::Acquire);
+		std::thread::sleep(PROCESS_IDLE_WAIT);
+		let idle = command.loop_iterations.load(Ordering::Acquire) - before;
+		assert!(idle <= 3, "an idle worker made {idle} passes in {PROCESS_IDLE_WAIT:?}");
+		// Input wakes it: the bytes reach `cat` and come back at once.
+		let stdin = actor.stdin_lease(&task).unwrap();
+		actor
+			.input(&stdin, "hello".into(), InputData::Bytes { bytes: b"hello\n".to_vec().into() })
+			.unwrap();
+		within(prompt, "echoing input", || command.output.lock().unwrap().byte_count >= 6);
+		// A stop wakes it: it signals `cat` and settles without waiting for a tick.
+		let cancelled = actor.cancel(&task, CancelCause::User).unwrap();
+		assert_eq!(cancelled.decision, "cancellation-requested");
+		within(prompt + PROCESS_TERM_GRACE, "stopping", || {
+			matches!(actor.snapshot(&owner).unwrap().tasks[0].execution, Execution::Settled { .. })
+		});
+		// The exit of a silent command wakes it too.
+		let quiet = actor.start_command(&owner, pipe_intent("sleep 0.2"), "quiet".into()).unwrap();
+		let quiet_command = actor.command_resource(&quiet).unwrap();
+		within(Duration::from_millis(200) + prompt, "seeing the exit", || {
+			quiet_command.finished.load(Ordering::Acquire)
+		});
+		// Finished commands keep their records but none of their wake pipes' descriptors.
+		within(prompt, "the first worker ending", || command.finished.load(Ordering::Acquire));
+		assert!(command.wake.lock().unwrap().is_none());
+		assert!(quiet_command.wake.lock().unwrap().is_none());
+		#[cfg(target_os = "linux")]
+		{
+			let open_wake_ends = std::fs::read_dir("/proc/self/fd")
+				.unwrap()
+				.filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+				.filter(|target| target.to_string_lossy() == format!("pipe:[{wake_inode}]"))
+				.count();
+			assert_eq!(open_wake_ends, 0, "a finished command kept its wake pipe open");
+		}
+		#[cfg(not(target_os = "linux"))]
+		let _ = wake_inode;
+		assert_eq!(actor.snapshot(&owner).unwrap().tasks.len(), 2, "both records are still kept");
+		actor.shutdown();
+	}
+	// #7111: the idle wait is bounded by the execution timeout, which may be any number the host passes.
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	#[test]
+	fn a_command_with_a_timeout_beyond_any_duration_runs_and_settles_7111() {
+		for budget in [1e300, f64::MAX] {
+			let (actor, owner) = command_owner();
+			let intent =
+				CommandIntent { execution_timeout_ms: Some(budget), ..pipe_intent("printf done") };
+			actor.start_command(&owner, intent, "far".into()).unwrap();
+			let record = settled_record(&actor, &owner);
+			assert!(
+				matches!(record.execution, Execution::Settled { result: TaskResult::Completed { .. } }),
+				"{budget}: {record:?}"
+			);
+			actor.shutdown();
+		}
 	}
 
 	#[test]

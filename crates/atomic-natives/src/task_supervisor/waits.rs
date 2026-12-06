@@ -86,6 +86,7 @@ impl Actor {
 			if designation.is_some() {
 				if let Some(command) = &s.owners[oi].tasks[ti].command {
 					command.background.store(false, Ordering::Release);
+					command.wake();
 				}
 				let observation = HostObservation::Foreground { wait_id: lease.id() };
 				s.owners[oi].tasks[ti].record.observation = observation.clone();
@@ -121,6 +122,7 @@ impl Actor {
 			&& let Some(command) = &s.owners[oi].tasks[ti].command
 		{
 			command.background.store(true, Ordering::Release);
+			command.wake();
 		}
 		drop(record);
 		drop(s);
