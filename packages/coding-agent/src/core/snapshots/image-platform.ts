@@ -2638,6 +2638,9 @@ export async function withQuiescedImage<T>(
 		}
 	}
 
+	// A save that may detach (a release save, such as the one that ends a session) trims the worktree's free space
+	// once, also where a quick copy keeps it mounted, so blocks of deleted files stop growing the image.
+	if (options.allowDetach) await trimLinuxWorktree(context);
 	const hasFreeze = typeof controller.freeze === "function" && typeof controller.thaw === "function";
 	let quickCopy: QuickImageCopyProbe | undefined;
 	if (hasFreeze || typeof controller.checkpoint === "function") {
@@ -2653,7 +2656,7 @@ export async function withQuiescedImage<T>(
 	if (typeof controller.isMounted === "function" && !(await controller.isMounted(context.mountPoint))) {
 		throw worktreeNotMountedError(context);
 	}
-	await trimLinuxWorktree(context);
+	if (!options.allowDetach) await trimLinuxWorktree(context);
 	let detached: Awaited<ReturnType<typeof detachForDiff>>;
 	try {
 		detached = await detachForDiff(controller, context);

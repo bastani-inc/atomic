@@ -331,7 +331,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 	});
 
 	it.skipIf(process.platform === "win32")(
-		"save without a quick copy from inside the worktree is refused with the command to run from outside",
+		"save without a quick copy from inside the worktree saves while the shell stays there",
 		async () => {
 			const worktree = join(tempDir, "wt");
 			await mkdir(worktree);
@@ -346,13 +346,64 @@ describe("atomic snapshots restore and rollback refusals", () => {
 					}),
 					ms: 1,
 				},
+				{
+					saved: true,
+					partial: false,
+					snapshotId: "s3",
+					chain: "c1",
+					generation: 3,
+					baseId: "b",
+					engine: "content",
+					compression: "zstd",
+					diffDataBytes: 1,
+					uploadedBytes: 1,
+					totalBytes: 1,
+					unchanged: false,
+					omitted: [],
+					notPreserved: [],
+					ms: 1,
+				},
+			];
+			const result = await run(["save"], worktree);
+			assert.equal(result.code, 0, result.stderr);
+			assert.deepEqual(
+				restore.saves.map((options) => [options.reason, options.keepMounted]),
+				[
+					["manual", undefined],
+					["release", true],
+				],
+			);
+			assert.match(result.stdout, /^saved s3 on chain c1 generation 3/);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"save from inside a worktree it can't save without detaching says why and gives the command to run from outside",
+		async () => {
+			const worktree = join(tempDir, "wt");
+			await mkdir(worktree);
+			vi.spyOn(process, "cwd").mockReturnValue(worktree);
+			const busy =
+				`Cannot unmount "${worktree}" because it is busy. Saving it without detaching it failed too: copying its ` +
+				"3.0 GiB image didn't finish within 10 s of pausing the worktree.";
+			restore.saveOutcomes = [
+				{
+					saved: false,
+					omitted: [],
+					error: new SnapshotError({
+						code: "no-quick-copy",
+						message: "Can't save while the worktree is mounted.",
+					}),
+					ms: 1,
+				},
+				{ saved: false, omitted: [], error: new SnapshotError({ code: "busy", message: busy }), ms: 1 },
 			];
 			const result = await run(["save"], worktree);
 			assert.equal(result.code, 1);
-			assert.equal(restore.saves.length, 1);
+			assert.equal(restore.saves.length, 2);
 			assert.equal(
 				result.stderr,
-				`Error: Your shell is inside the worktree ${worktree}, so its image can't be detached for this. Run it from outside instead: \`cd ${tempDir} && atomic snapshots save --worktree ${worktree}\`.`,
+				`Error (busy): ${busy} Your shell is inside the worktree; to save it from outside instead, run \`cd ${tempDir} && atomic snapshots save --worktree ${worktree}\`.`,
 			);
 		},
 	);

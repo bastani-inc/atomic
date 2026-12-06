@@ -82,6 +82,9 @@ Commands:
            advance the fenced chain head. Pass --new-chain to recover when a head is missing.
            On macOS and Windows a save detaches the image and refuses while programs use the worktree;
            pass --force to detach anyway (those programs lose their open files and fail their writes).
+           On Linux without quick copies (ext4, XFS without reflink) a save detaches the image and mounts it
+           again; while your shell or another program is inside the worktree it pauses the worktree instead,
+           for at most 10 seconds, to copy its image.
   restore  Download the verified base + chunks, apply onto a reflink clone of the base, and mount.
            Pass --generation <n> to restore a specific generation, or --from-chain <chain-id> --new-chain to fork.
            Pass --force to replace a local image that has unsaved changes.
@@ -256,13 +259,18 @@ function shellQuote(value: string): string {
  * which keeps the image busy. It gives the command to run from the parent folder instead.
  */
 function shellInsideWorktreeError(subcommand: string, args: readonly string[], dirFlag: string, worktree: string) {
-	const rest = args.slice(1).map(shellQuote).join(" ");
-	const command = `${APP_NAME} snapshots ${subcommand}${rest ? ` ${rest}` : ""} ${dirFlag} ${shellQuote(worktree)}`;
 	return new SnapshotError({
 		code: "busy",
-		message: `Your shell is inside the worktree ${worktree}, so its image can't be detached for this. Run it from outside instead: \`cd ${shellQuote(dirname(worktree))} && ${command}\`.`,
+		message: `Your shell is inside the worktree ${worktree}, so its image can't be detached for this. Run it from outside instead: \`${commandFromOutside(subcommand, args, dirFlag, worktree)}\`.`,
 		retryable: false,
 	});
+}
+
+/** The command that runs `subcommand` with `args` on `worktree` from the folder that holds it. */
+function commandFromOutside(subcommand: string, args: readonly string[], dirFlag: string, worktree: string): string {
+	const rest = args.slice(1).map(shellQuote).join(" ");
+	const command = `${APP_NAME} snapshots ${subcommand}${rest ? ` ${rest}` : ""} ${dirFlag} ${shellQuote(worktree)}`;
+	return `cd ${shellQuote(dirname(worktree))} && ${command}`;
 }
 
 function untrustedProjectMessage(): string {
@@ -1060,11 +1068,21 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 		let report = await saveSnapshotInternal({ ...saveOptions, reason: "manual" });
 		if (!report.saved && report.error.code === "no-quick-copy") {
 			// Without a quick copy the worktree can't stay mounted while it saves: detach it, save, and mount it again,
-			// as a save on macOS or Windows does. The shell running this must be outside the worktree for that.
-			if (mountCoversShell(context.cwd) !== undefined) {
-				return reportFailure(shellInsideWorktreeError("save", args, "--worktree", resolve(context.cwd)), asJson);
-			}
+			// as a save on macOS or Windows does. When the shell running this or another program keeps the worktree
+			// busy, the save pauses it briefly to copy its image instead, as the save at the end of a session does.
 			report = await saveSnapshotInternal({ ...saveOptions, reason: "release", keepMounted: true });
+			const shellInside = mountCoversShell(context.cwd);
+			if (!report.saved && report.error.code === "busy" && shellInside !== undefined) {
+				report = {
+					...report,
+					error: new SnapshotError({
+						code: "busy",
+						message: `${report.error.message} Your shell is inside the worktree; to save it from outside instead, run \`${commandFromOutside("save", args, "--worktree", shellInside)}\`.`,
+						retryable: report.error.retryable,
+						cause: report.error,
+					}),
+				};
+			}
 		}
 		if (asJson) {
 			out(JSON.stringify(report, null, 2));
