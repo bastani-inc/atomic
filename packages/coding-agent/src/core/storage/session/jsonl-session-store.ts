@@ -104,9 +104,9 @@ import {
 	childCatalogCut,
 	foldSessionResume,
 	foreignResumeIds,
-	isSessionResumeIndex,
 	latestCompactionOf,
 	readEarlierCompletionIntents,
+	resumeIndexAt,
 	resumeIndexNeedsRefold,
 	type SessionResumeIndex,
 	selectedPagePlan,
@@ -5171,12 +5171,8 @@ async function readSidecar(path: string): Promise<JsonlIndex | undefined> {
 		return undefined;
 	const spans = decodeDeltas(stored.spans);
 	const ids = decodeIdHashes(stored.ids);
-	if (
-		spans.length % 2 !== 0 ||
-		ids?.length !== spans.length / 2 ||
-		!isSessionResumeIndex(stored.index, spans.length / 2)
-	)
-		return undefined;
+	const index = spans.length % 2 === 0 ? resumeIndexAt(stored.index, spans.length / 2) : undefined;
+	if (index === undefined || ids?.length !== spans.length / 2) return undefined;
 	const synced = stored.synced === true;
 	const prefixHash =
 		typeof stored.prefixHash === "string" && /^[0-9a-f]{64}$/.test(stored.prefixHash) ? stored.prefixHash : undefined;
@@ -5213,8 +5209,8 @@ async function readSidecar(path: string): Promise<JsonlIndex | undefined> {
 		torn: stored.torn,
 		spans,
 		ids,
-		index: stored.index,
-		fork: validForkIndex(stored.fork, stored.index.seq),
+		index,
+		fork: validForkIndex(stored.fork, index.seq),
 		sidecarSize: stored.size,
 	};
 }

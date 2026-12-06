@@ -9,11 +9,13 @@ import {
 import { isDetachedReceipt, parentLinkDisposition, recordedSessionBranch } from "./parent-links.js";
 import {
 	branchRanges,
+	closedIntents,
 	completionIdOf,
-	intentForAcknowledgement,
+	completionRecordOf,
 	isBranchCustomState,
 	isExtensionCustomState,
 	latestCompactionOf,
+	type ReadCompletionRecords,
 	type SessionResumeIndex,
 } from "./session-resume.js";
 import type { SessionForkWindow, SessionRecordHeader, SessionSnapshot, SessionStoredEntry } from "./types.js";
@@ -145,8 +147,6 @@ export async function locateFork(
 	const jumps: Array<readonly [number, number, number]> = [];
 	const states: number[] = [],
 		extensions: number[] = [];
-	const waitingAcks = new Map<string, number>(),
-		acks: Array<readonly [number, number]> = [];
 	let labels = false,
 		bindings = false,
 		damagedHistoryLinks = index.damagedHistoryLinks;
@@ -160,23 +160,6 @@ export async function locateFork(
 			const m = page[i]!;
 			if (unindexed && m.type === "label") labels = true;
 			const ancestor = leaf ? m.seq === nextSeq : m.id === entryId;
-			// Reconstruct only links for acknowledgements on the selected window. An intervening sibling
-			// intent or acknowledgement consumes the association; it never becomes the child's evidence.
-			if (unindexed && m.completionId !== undefined) {
-				if (m.customType === "task-completion-ack") {
-					const inWindow =
-						!point ||
-						(point.boundary?.first
-							? first < 0
-							: point.boundary?.covered !== undefined && covered < 0 && point.boundary.covered !== m.id);
-					if (ancestor && inWindow) waitingAcks.set(m.completionId, m.seq);
-					else waitingAcks.delete(m.completionId);
-				} else if (m.customType === "task-completion-intent") {
-					const ack = waitingAcks.get(m.completionId);
-					if (ancestor && ack !== undefined) acks.push([m.seq, ack]);
-					waitingAcks.delete(m.completionId);
-				}
-			}
 			if (!ancestor) continue;
 			if (nameSeq === undefined && m.type === "session_info") nameSeq = m.seq;
 			if (summarySeq === undefined && (m.type === "session_summary" || m.type === "branch_summary"))
@@ -236,7 +219,6 @@ export async function locateFork(
 			jumps: jumps.reverse(),
 			compactions,
 			state,
-			acks: unindexed ? acks.sort((a, b) => a[1] - b[1]) : index.acks,
 			nameSeq,
 			summarySeq: summarySeq ?? undefined,
 			...(unindexed ? { extensionState: extensions.reverse() } : {}),
@@ -251,14 +233,48 @@ export function fullForkWindow(snapshot: SessionSnapshot, entryId: string): Sess
 	return { ...snapshot, entries: path, labels: snapshot.entries.filter((e): e is LabelEntry => e.type === "label") };
 }
 
+/**
+ * The intent each acknowledgement `rows` holds of a completion in `ids` closed, by the acknowledgement's seq: the latest
+ * record of the same completion before it, on any branch, when that record is an intent. Scans the session's
+ * completion records only when `rows` holds such an acknowledgement.
+ */
+async function closedIntentsOf(
+	rows: readonly SessionStoredEntry[],
+	ids: ReadonlyMap<string, unknown>,
+	scan: ScanForkRecords,
+): Promise<ReadonlyMap<number, number>> {
+	const acks = new Map<number, string>();
+	for (const { entry, seq } of rows) {
+		const record = completionRecordOf(entry, seq);
+		if (record?.kind === "ack" && ids.has(record.completionId)) acks.set(seq, record.completionId);
+	}
+	if (!acks.size) return new Map();
+	const closing = closedIntents(acks);
+	for await (const record of completionRecordsOf(scan)(closing.through + 1)) closing.add(record);
+	return closing.closed;
+}
+
+/** The completion records `scan` finds before a seq, on every branch, in seq order. */
+export function completionRecordsOf(scan: ScanForkRecords): ReadCompletionRecords {
+	return async function* (before) {
+		if (before <= 1) return;
+		for await (const m of scan([[1, before - 1]], ["task-completion-intent", "task-completion-ack"]))
+			if (m.completionId !== undefined)
+				yield {
+					seq: m.seq,
+					kind: m.customType === "task-completion-intent" ? "intent" : "ack",
+					completionId: m.completionId,
+				};
+	};
+}
+
 /** The retained acknowledgement makes this one older row inert on both live and tail reopens. */
 async function earlierStopEvidence(
-	index: SessionResumeIndex,
 	rows: readonly SessionStoredEntry[],
 	before: (seq: number) => boolean,
 	readMany: (seqs: readonly number[]) => Promise<readonly SessionStoredEntry[]>,
+	scan: ScanForkRecords,
 ): Promise<SessionStoredEntry[]> {
-	if (!index.acks.length) return [];
 	const cards = new Map<string, Array<{ entry: SessionEntry; target: LegacyCompletionTarget }>>();
 	for (const { entry } of rows) {
 		const target = legacyCompletionTarget(entry);
@@ -268,6 +284,8 @@ async function earlierStopEvidence(
 		cards.set(target.id, group);
 	}
 	if (!cards.size) return [];
+	const closed = await closedIntentsOf(rows, cards, scan);
+	if (!closed.size) return [];
 	const candidates = new Map<string, number | null>();
 	for (const { entry, seq } of rows) {
 		const id = completionIdOf(entry);
@@ -276,7 +294,7 @@ async function earlierStopEvidence(
 			cards.delete(id);
 			candidates.delete(id);
 		} else if (entry.customType === "task-completion-ack") {
-			const intent = intentForAcknowledgement(index, seq);
+			const intent = closed.get(seq);
 			if (intent !== undefined && before(intent))
 				candidates.set(id, candidates.has(id) && candidates.get(id) !== intent ? null : intent);
 		}
@@ -301,12 +319,11 @@ const settledDisplayRows = new WeakMap<readonly SessionEntry[], ReadonlySet<stri
 export function forkDisplayEvidence(entries: readonly SessionEntry[]): ReadonlySet<string> | undefined {
 	return settledDisplayRows.get(entries);
 }
-function keepSettledDisplayEvidence(
-	index: SessionResumeIndex,
+async function keepSettledDisplayEvidence(
 	rows: readonly SessionStoredEntry[],
 	entries: SessionEntry[],
-) {
-	if (!index.acks.length) return;
+	scan: ScanForkRecords,
+): Promise<void> {
 	const cards = new Map<string, Array<{ entry: SessionEntry; target: LegacyCompletionTarget; seq: number }>>();
 	for (const row of rows) {
 		const target = legacyCompletionTarget(row.entry);
@@ -316,6 +333,8 @@ function keepSettledDisplayEvidence(
 		cards.set(target.id, group);
 	}
 	if (!cards.size) return;
+	const closed = await closedIntentsOf(rows, cards, scan);
+	if (!closed.size) return;
 	const bySeq = new Map(rows.map((row) => [row.seq, row.entry]));
 	const ids = new Set<string>();
 	for (const { entry: ack, seq } of rows) {
@@ -323,7 +342,7 @@ function keepSettledDisplayEvidence(
 		const id = completionIdOf(ack);
 		const yes = id && cards.get(id);
 		if (!yes) continue;
-		const at = intentForAcknowledgement(index, seq);
+		const at = closed.get(seq);
 		const intent = at === undefined ? undefined : bySeq.get(at);
 		if (
 			at !== undefined &&
@@ -436,7 +455,7 @@ export async function indexedForkWindow(
 			}
 		}
 		if (!archived) {
-			for (const row of await earlierStopEvidence(index, rows, onEarlierBranch, readMany)) rows.push(row);
+			for (const row of await earlierStopEvidence(rows, onEarlierBranch, readMany, scan)) rows.push(row);
 			if (nameSeq) keep.add(nameSeq);
 			if (summarySeq) keep.add(summarySeq);
 			// The branch-state index contains tool policies, codemode writes, snapshots, explicit thinking/model changes and
@@ -525,7 +544,7 @@ export async function indexedForkWindow(
 			if (entry?.type === "label") labels.set(target, entry);
 		}
 	}
-	if (options?.archivedReceipts) keepSettledDisplayEvidence(index, rows, entries);
+	if (options?.archivedReceipts) await keepSettledDisplayEvidence(rows, entries, scan);
 	return {
 		header,
 		entries,

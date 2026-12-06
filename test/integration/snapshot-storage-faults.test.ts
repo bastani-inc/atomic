@@ -2379,7 +2379,10 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 					},
 				),
 			(err: unknown) =>
-				err instanceof SnapshotStoreError && err.retryable && /rejected them on a part/u.test(err.summary),
+				err instanceof SnapshotStoreError &&
+				err.code === "request-rejected" &&
+				err.retryable &&
+				/rejected them on a part/u.test(err.summary),
 		);
 		await streamStore.close();
 	});

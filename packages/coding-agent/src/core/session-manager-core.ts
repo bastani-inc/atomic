@@ -1637,8 +1637,13 @@ export class SessionManager {
 			reconciledCardIds: _reconciled,
 			intercomTakenIds: _taken,
 			answeredInboundIds: _answered,
+			acknowledgedIntentIds: priorAcknowledged,
 			...carried
 		} = this.recoveryState;
+		// #7133: an intent either window knew the session acknowledged in entries it leaves out, if this window keeps it.
+		const acknowledgedIntentIds = [
+			...new Set([...(priorAcknowledged ?? []), ...(resume.recovery.acknowledgedIntentIds ?? [])]),
+		].filter((id) => keep.has(id));
 		this.recoveryState = {
 			...carried,
 			intercomDeliveredIds: [
@@ -1652,6 +1657,7 @@ export class SessionManager {
 				entries.filter((entry) => keep.has(entry.id)),
 				witnessedIn(priorRecovery, resume.recovery),
 			),
+			...(acknowledgedIntentIds.length > 0 ? { acknowledgedIntentIds } : {}),
 		};
 		const start = this.entrySeqs.get(resume.branch[0]!.entry.id)!;
 		const leaf = this.leafId;

@@ -9,12 +9,12 @@ Atomic is a coding agent that runs in your terminal. Point it at a repository an
 Use this page to install Atomic in one step or jump straight to the guide that matches what you want to do.
 
 <Warning>
-**Permissions and project trust.** Atomic's tools and extensions run with your operating-system user permissions. **Project trust** controls which repository settings, instructions, extensions, skills, subagents, and MCP servers Atomic loads automatically, but it is not a sandbox. Review [Security](/security) and [Containerization](/containerization) before running Atomic on untrusted code or unattended automation.
+**Permissions and project trust.** Atomic's tools and extensions run with your operating-system user permissions. **Project trust** controls which repository settings, instructions, extensions, skills, subagents, and Model Context Protocol (MCP) servers Atomic loads automatically, but it isn't a sandbox. Review [Security](/security) and [Containerization](/containerization) before running Atomic on untrusted code or unattended automation.
 </Warning>
 
 ## Install Atomic
 
-Run the native installer for your operating system (inside your WSL terminal if you use WSL):
+Run the native installer for your operating system. If you use Windows Subsystem for Linux (WSL), run it in your WSL terminal:
 
 <Tabs>
   <Tab title="macOS, Linux, WSL">

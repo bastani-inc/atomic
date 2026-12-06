@@ -110,13 +110,17 @@ import {
 import {
 	branchRanges,
 	childCatalogCut,
+	completionRecordOf,
 	foldSessionResume,
 	foreignResumeIds,
 	isSessionResumeIndex,
 	isUpgradableSessionResumeIndex,
 	latestCompactionOf,
 	RESUME_UPGRADE_SOURCES,
+	type ReadCompletionRecords,
 	readEarlierCompletionIntents,
+	resumeIndexAt,
+	type SessionCompletionRecord,
 	type SessionResumeIndex,
 	selectedPagePlan,
 	sessionResumeFrom,
@@ -361,12 +365,9 @@ type StoredSummaryState = SessionSummaryState & {
 	readonly epoch?: string;
 };
 
+/** The saved index of a session whose last entry is `seq`, in this version's format (see `resumeIndexAt`). */
 function windowIndex(state: StoredSummaryState, seq: number): SessionResumeIndex | undefined {
-	return isSessionResumeIndex(state.windowResume, seq)
-		? state.windowResume
-		: isSessionResumeIndex(state.resume, seq)
-			? state.resume
-			: undefined;
+	return resumeIndexAt(state.windowResume, seq) ?? resumeIndexAt(state.resume, seq);
 }
 
 /** An older client rebuilds summary_state.resume in its own format. Do not evict that valid projection
@@ -6731,8 +6732,68 @@ $grant$`);
 		const branch: SessionStoredEntry[] = ranges.flat();
 		const resume = sessionResumeFrom(index, header, branch, state, leaf?.entry_id ?? null, plan.children);
 		if (resume.compaction)
-			await readEarlierCompletionIntents(index, resume, (seqs) => this.readSeqs(tx, sessionId, seqs));
+			await readEarlierCompletionIntents(
+				index,
+				resume,
+				(seqs) => this.readSeqs(tx, sessionId, seqs),
+				this.completionRecords(tx, sessionId),
+			);
 		return resume;
+	}
+
+	/**
+	 * The task completion records of session `sessionId` in transaction `tx`, through its view (#6560), found by their
+	 * custom type without reading other entries' payloads; a chunked custom entry is read whole (#7133).
+	 */
+	private completionRecords(tx: SqliteExecutor, sessionId: string): ReadCompletionRecords {
+		const store = this;
+		const { dialect } = this;
+		const customType = dialect.jsonText("entry_json", "customType");
+		const completionId = `CASE WHEN ${dialect.jsonAtIsText({ column: "entry_json" }, "data", "completionId")} THEN ${dialect.jsonText("entry_json", "data", "completionId")} END`;
+		const kinds = JSON.stringify(["task-completion-intent", "task-completion-ack"]);
+		return async function* (before: number): AsyncGenerator<SessionCompletionRecord> {
+			const tables = await store.viewTables(tx, sessionId);
+			for (let after = 0; after < before - 1; ) {
+				const through =
+					tables.segments === undefined ? before - 1 : Math.min(before - 1, after + SCAN_SELECT_WINDOW);
+				const view = store.entriesView(tables, sessionId, after, through);
+				const rows = await tx.all<
+					SqliteRow & { seq: number; chunks: number; kind: string | null; completion_id: string | null }
+				>(
+					withForkViews(
+						[view],
+						`SELECT seq,chunks,${customType} AS kind,${completionId} AS completion_id FROM ${view.name}
+						WHERE session_id=? AND seq > ? AND seq <= ? AND ${dialect.jsonText("entry_json", "type")}='custom'
+						AND (chunks>0 OR ${inJsonList(dialect, customType)}) ORDER BY seq LIMIT ${SESSION_READ_FETCH.max}`,
+					),
+					...view.params,
+					sessionId,
+					after,
+					through,
+					kinds,
+				);
+				const chunked = rows.filter((row) => Number(row.chunks) > 0).map((row) => Number(row.seq));
+				const whole = new Map(
+					(chunked.length ? await store.readSeqs(tx, sessionId, chunked) : []).map((row) => [row.seq, row.entry]),
+				);
+				for (const row of rows) {
+					const seq = Number(row.seq);
+					const entry = whole.get(seq);
+					const record: SessionCompletionRecord | undefined = entry
+						? completionRecordOf(entry, seq)
+						: row.completion_id !== null &&
+								(row.kind === "task-completion-intent" || row.kind === "task-completion-ack")
+							? {
+									seq,
+									kind: row.kind === "task-completion-intent" ? "intent" : "ack",
+									completionId: row.completion_id,
+								}
+							: undefined;
+					if (record) yield record;
+				}
+				after = rows.length < SESSION_READ_FETCH.max ? through : Number(rows.at(-1)!.seq);
+			}
+		};
 	}
 
 	async findLatestCompaction(sessionId: string, leafId?: string): Promise<SessionCompactionPoint | undefined> {

@@ -41,6 +41,8 @@ export type TaskAnchor = {
 	followBottom: boolean;
 };
 export type TaskActivity = { cursor: Cursor; report: ActivityReport };
+/** A task's kept activity: each entry as the JSON that was measured, its size in bytes, and their sum. */
+type KeptActivity = { entries: string[]; sizes: number[]; total: number };
 
 function isBackground(observation: TaskRecord["observation"] | undefined): boolean {
 	// Admission starts unobserved; that placeholder is not a background launch.
@@ -57,7 +59,12 @@ export class OwnerTaskStore {
 	private listeners = new Set<() => void>();
 	private records = new Map<TaskId, TaskRecord>();
 	private panelRevisionValue = 0;
-	private activity = new Map<TaskId, TaskActivity[]>();
+	private activity = new Map<TaskId, KeptActivity>();
+	/**
+	 * What `recentActivity` hands out: copies of the kept entries, made when a reader first asks after they changed. A
+	 * reader that changes them changes neither what the store keeps nor its count of their size.
+	 */
+	private activityCopies = new Map<TaskId, TaskActivity[]>();
 	private activityCursors = new Map<TaskId, bigint>();
 	private omittedActivity = new Set<TaskId>();
 	private backgroundIds = new Set<TaskId>();
@@ -140,7 +147,14 @@ export class OwnerTaskStore {
 		return this.supervisor.lookupTask(this.owner, id);
 	}
 	recentActivity(id: TaskId): TaskActivity[] {
-		return [...(this.activity.get(id) ?? [])];
+		const kept = this.activity.get(id);
+		if (kept === undefined) return [];
+		let copies = this.activityCopies.get(id);
+		if (copies === undefined) {
+			copies = JSON.parse(`[${kept.entries.join(",")}]`) as TaskActivity[];
+			this.activityCopies.set(id, copies);
+		}
+		return [...copies];
 	}
 	activityOmitted(id: TaskId): boolean {
 		return this.omittedActivity.has(id);
@@ -315,6 +329,7 @@ export class OwnerTaskStore {
 			this.anchors.delete(id);
 			this.backgroundIds.delete(id);
 			this.activity.delete(id);
+			this.activityCopies.delete(id);
 			this.activityCursors.delete(id);
 			this.omittedActivity.delete(id);
 		}
@@ -343,13 +358,23 @@ export class OwnerTaskStore {
 		const sequence = BigInt(event.cursor.sequence);
 		if (sequence <= (this.activityCursors.get(id) ?? -1n)) return;
 		this.activityCursors.set(id, sequence);
-		const entries = this.activity.get(id) ?? [];
-		entries.push({ cursor: event.cursor, report: event.payload.activity });
-		while (entries.length > TASK_ACTIVITY_LIMIT || Buffer.byteLength(JSON.stringify(entries)) > TASK_ACTIVITY_BYTES) {
-			entries.shift();
+		const kept = this.activity.get(id) ?? { entries: [], sizes: [], total: 0 };
+		// Each report is serialized once, and kept as that JSON: its size cannot change after it was counted.
+		const json = JSON.stringify({ cursor: event.cursor, report: event.payload.activity });
+		const size = Buffer.byteLength(json);
+		kept.entries.push(json);
+		kept.sizes.push(size);
+		kept.total += size;
+		// The kept list's size as JSON, counted from its entries' sizes: brackets and the commas between entries, not the
+		// whole list serialized again for every report (#7133).
+		const listBytes = () => 2 + kept.total + Math.max(0, kept.entries.length - 1);
+		while (kept.entries.length > TASK_ACTIVITY_LIMIT || listBytes() > TASK_ACTIVITY_BYTES) {
+			kept.entries.shift();
+			kept.total -= kept.sizes.shift() ?? 0;
 			this.omittedActivity.add(id);
 		}
-		this.activity.set(id, entries);
+		this.activity.set(id, kept);
+		this.activityCopies.delete(id);
 		this.notify();
 	}
 	private notify(): void {

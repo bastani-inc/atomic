@@ -218,16 +218,22 @@ export class TaskHeartbeatMonitor {
 			if (task.execution.kind !== "running") continue;
 			const id = task.ref.taskId;
 			running.add(id);
-			const key = activityKey(task);
 			const entry = this.tracked.get(id);
 			if (entry) {
-				entry.record = task;
-				if (key !== entry.activityKey || reported.has(id)) {
-					entry.activityKey = key;
-					entry.lastActivityAt = at;
+				// A record the snapshot did not change is the same object, with the same activity: only a changed one is
+				// serialized again, not every running task's on every reconcile (#7133).
+				if (entry.record !== task) {
+					entry.record = task;
+					const key = activityKey(task);
+					if (key !== entry.activityKey) {
+						entry.activityKey = key;
+						entry.lastActivityAt = at;
+					}
 				}
+				if (reported.has(id)) entry.lastActivityAt = at;
 				continue;
 			}
+			const key = activityKey(task);
 			const intervalMs = this.resolveInterval(task);
 			this.tracked.set(id, {
 				taskId: id,

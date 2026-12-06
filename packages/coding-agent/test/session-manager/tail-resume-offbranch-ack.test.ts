@@ -87,8 +87,32 @@ async function ackOnSibling(manager: SessionManager): Promise<void> {
 	await message(manager, "a2");
 }
 
+/** Save c1's intent, acknowledge it, and continue from the entry between the two. */
+async function rewoundBetween(manager: SessionManager): Promise<void> {
+	await message(manager, "root");
+	await manager.appendCustomEntry("task-completion-intent", intent("c1", "first"));
+	const a1 = await message(manager, "a1");
+	await manager.appendCustomEntry("task-completion-ack", { completionId: "c1" });
+	await manager.recordBranch(a1);
+	await message(manager, "a2");
+}
+
+/** Save c1's intent on the branch that stays open, save it again on a sibling branch and acknowledge it there. */
+async function savedAgainOnSibling(manager: SessionManager): Promise<void> {
+	const root = await message(manager, "root");
+	await manager.appendCustomEntry("task-completion-intent", intent("c1", "first"));
+	const a1 = await message(manager, "a1");
+	await manager.recordBranch(root);
+	await manager.appendCustomEntry("task-completion-intent", intent("c1", "first"));
+	await manager.appendCustomEntry("task-completion-ack", { completionId: "c1" });
+	await manager.recordBranch(a1);
+	await message(manager, "a2");
+}
+
 const layouts: Record<string, (manager: SessionManager) => Promise<void>> = {
 	"without a compaction": ackOnSibling,
+	"after continuing from between the intent and its acknowledgement": rewoundBetween,
+	"after saving the intent again on the sibling branch (#7133)": savedAgainOnSibling,
 	"after a compaction boundary": async (manager) => {
 		await message(manager, "earlier");
 		const kept = await message(manager, "kept");
