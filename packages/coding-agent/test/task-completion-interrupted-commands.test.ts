@@ -222,8 +222,15 @@ test(
 		const [notice] = interruptedNotices(reopened);
 		assert.match(notice!, /interrupted by a restart/);
 		// Where file owners cannot be read, as on Windows, the output file is not trusted and no output is shown.
-		if (process.platform === "win32") assert.doesNotMatch(notice!, /second line/);
-		else assert.match(notice!, /second line/, "it shows what the command wrote before the restart");
+		// The notice's first line names the command, whose text holds "second line" too: the output is what follows
+		// the excerpt heading.
+		if (process.platform === "win32") assert.doesNotMatch(notice!, /Result excerpt/);
+		else
+			assert.match(
+				notice!,
+				/Result excerpt[\s\S]*second line/,
+				"it shows what the command wrote before the restart",
+			);
 		assert.deepEqual(pendingTaskCompletionIntents(reopened), []);
 
 		const again = await reopen(root, sessionDir, ready.file);
@@ -232,6 +239,58 @@ test(
 	},
 	HOST_TIMEOUT_MS,
 );
+
+test("a background command whose restart notice cannot be saved still returns its task id, then gets its one notice (#7111)", async () => {
+	const root = mkdtempSync(join(tmpdir(), "interrupted-command-refused-"));
+	cleanups.push(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+	const manager = SessionManager.inMemory(root);
+	const { session } = await createAgentSession({
+		cwd: root,
+		agentDir: root,
+		sessionManager: manager,
+		settingsManager: SettingsManager.inMemory(),
+		resourceLoader: createTestResourceLoader(),
+		tools: ["bash", "powershell"],
+	});
+	cleanups.push(async () => {
+		await session.closeSessionTasks();
+		session.dispose();
+	});
+	const appendCustomEntries = manager.appendCustomEntries.bind(manager);
+	let refused = false;
+	manager.appendCustomEntries = async (entries) => {
+		if (!refused && entries.some(({ data }) => (data as { interruptedByRestart?: unknown })?.interruptedByRestart)) {
+			refused = true;
+			throw new Error("the store refused the write");
+		}
+		return appendCustomEntries(entries);
+	};
+	const shell = process.platform === "win32" ? "powershell" : "bash";
+	const command = shell === "powershell" ? "Start-Sleep -Seconds 1; Write-Output 'done'" : "sleep 1; printf done";
+	const tool = session.agent.state.tools.find((item) => item.name === shell)!;
+	const result = await tool.execute("launch", { command, wait: { kind: "background" } });
+	const taskId = (result.details as { observation?: { taskId?: string } }).observation?.taskId;
+	assert.ok(taskId, "the model gets the task id");
+	assert.equal(refused, true);
+
+	const notices = () =>
+		manager
+			.getEntries()
+			.filter(
+				(entry) =>
+					entry.type === "custom_message" &&
+					entry.customType === "task-completion" &&
+					(entry.details as { taskId?: string }).taskId === taskId,
+			);
+	await vi.waitFor(() => assert.equal(notices().length, 1), { timeout: 20_000, interval: 50 });
+	await new Promise((resolve) => setTimeout(resolve, 200));
+	assert.equal(notices().length, 1);
+	assert.doesNotMatch(
+		String((notices()[0]!.details as { completionId?: string }).completionId),
+		/^restart-interrupted:/,
+		"its own notice, not a restart one",
+	);
+});
 
 describe("the output shown with a command a restart interrupted (#7111)", () => {
 	/** An interrupted command's envelope, as a process with `pid` on this host saved it. */

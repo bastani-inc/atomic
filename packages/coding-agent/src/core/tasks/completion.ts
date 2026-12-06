@@ -824,7 +824,7 @@ export class TaskCompletionOutbox {
 	 * Saves, while the background command `taskId` of `ownerId` runs, the notice it gets should this process end first:
 	 * interrupted by a restart. Its own intent, once it settles, names it and so replaces it; the acknowledgement of its
 	 * own notice acknowledges this one too. Nothing is saved for a command whose own intent `settledCompletionId` was
-	 * saved already.
+	 * saved already. A write that fails is not retried and never fails the caller: the command still goes on.
 	 */
 	async saveInterruptedFallback(
 		ownerId: OwnerId,
@@ -854,7 +854,14 @@ export class TaskCompletionOutbox {
 			...(command.title === undefined ? {} : { title: command.title.slice(0, 240) }),
 			...(command.launchedBy === undefined ? {} : { launchedBy: command.launchedBy }),
 		};
-		await this.session.appendCustomEntries([{ customType: "task-completion-intent", data: envelope }]);
+		try {
+			await this.session.appendCustomEntries([{ customType: "task-completion-intent", data: envelope }]);
+		} catch {
+			// The command goes on, and its own notice comes when it settles; only a restart before then leaves it
+			// without one, as before.
+			const key = commandKey(ownerId, taskId);
+			if (this.fallbacks.get(key) === completionId) this.fallbacks.delete(key);
+		}
 	}
 
 	/** Deliver intents an earlier process left unacknowledged; returns how many were delivered. */

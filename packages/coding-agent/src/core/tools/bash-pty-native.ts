@@ -330,7 +330,8 @@ export async function executeSupervisedCommand(
 		if (!result.ok) throw new Error(result.error.message);
 		if (result.value.kind === "yielded") {
 			await drain();
-			await context.onCommandBackground?.(context.supervisor.taskReference(task).taskId);
+			// A notice for a restart that could not be saved never keeps the task id from the model: the command goes on.
+			await context.onCommandBackground?.(context.supervisor.taskReference(task).taskId).catch(() => {});
 			return { exitCode: null, observation: result.value };
 		}
 		while (await drain()) {
