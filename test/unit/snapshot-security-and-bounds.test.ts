@@ -19,7 +19,7 @@ import {
 	ensureLocalBaseImage,
 	forkSnapshot,
 	initSnapshotWorktree,
-	prepareSnapshotBase,
+	prepareSnapshotBaseInternal as prepareSnapshotBase,
 	restoreSnapshot,
 	rollbackSnapshot,
 	SnapshotError,

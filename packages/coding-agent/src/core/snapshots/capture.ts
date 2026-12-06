@@ -129,6 +129,7 @@ import {
 	type InitSnapshotWorktreeOptions,
 	isSnapshotError,
 	type ListSnapshotGenerationsOptions,
+	type PreparedSnapshotBase,
 	type PrepareSnapshotBaseOptions,
 	type PrepareSnapshotBaseResult,
 	type SaveSnapshotOptions,
@@ -145,6 +146,7 @@ import {
 	type SnapshotSdkOptions,
 	type SnapshotStatusOptions,
 	type SnapshotStatusReport,
+	snapshotBaseSummary,
 	toSnapshotError,
 } from "./types.js";
 import {
@@ -1396,12 +1398,13 @@ async function storageChangedHeadMissing(where: {
 }
 
 export async function prepareSnapshotBase(options: PrepareSnapshotBaseOptions): Promise<PrepareSnapshotBaseResult> {
-	return prepareSnapshotBaseInternal(options);
+	const prepared = await prepareSnapshotBaseInternal(options);
+	return { ...prepared, base: snapshotBaseSummary(prepared.base) };
 }
 
 export async function prepareSnapshotBaseInternal(
 	options: PrepareSnapshotBaseOptions & SnapshotCliLayerOptions,
-): Promise<PrepareSnapshotBaseResult> {
+): Promise<PreparedSnapshotBase> {
 	if (
 		options.rebuild === true &&
 		(!options.repoUrl ||

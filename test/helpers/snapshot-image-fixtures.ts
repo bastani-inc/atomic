@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-	prepareSnapshotBase,
+	prepareSnapshotBaseInternal as prepareSnapshotBase,
 	type SnapshotMountContext,
 	type SnapshotMountController,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";

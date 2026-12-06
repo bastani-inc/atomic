@@ -1059,8 +1059,44 @@ export interface SnapshotBaseProgress {
 }
 
 /** What `prepareSnapshotBase` prepared. */
+/**
+ * A prepared base, as `prepareSnapshotBase` reports it: what identifies the base and its image. Pass `baseId` to
+ * `initSnapshotWorktree`, and `baseId` with `rawSha256` as `expectBase` to check a host gets exactly this base.
+ */
+export interface SnapshotBaseSummary {
+	readonly baseId: string;
+	readonly os: NodeJS.Platform;
+	readonly arch: string;
+	readonly imageFormat: WorktreeImageFormat;
+	/** The size of the base's disk image, in bytes. */
+	readonly imageBytes: number;
+	/** SHA-256 of the whole disk image, as 64 lowercase hex characters. */
+	readonly rawSha256: string;
+	/** The repository the base was cloned from, when `repoUrl` was given. */
+	readonly repoUrl?: string;
+	/** The commit the base was cloned at, when it was cloned from a repository. */
+	readonly head?: string;
+	/** When the base was prepared, as an ISO 8601 timestamp. */
+	readonly createdAt: string;
+}
+
+/** The summary of a stored base record: the fields of {@link SnapshotBaseSummary}, nothing about how it is stored. */
+export function snapshotBaseSummary(base: BlockdiffImageBaseRef): SnapshotBaseSummary {
+	return {
+		baseId: base.baseId,
+		os: base.os,
+		arch: base.arch,
+		imageFormat: base.imageFormat,
+		imageBytes: base.imageBytes,
+		rawSha256: base.rawSha256,
+		...(base.repoUrl !== undefined ? { repoUrl: base.repoUrl } : {}),
+		...(base.head !== undefined ? { head: base.head } : {}),
+		createdAt: base.createdAt,
+	};
+}
+
 export interface PrepareSnapshotBaseResult {
-	readonly base: BlockdiffImageBaseRef;
+	readonly base: SnapshotBaseSummary;
 	/** The base image in this machine's base cache. */
 	readonly localBasePath: string;
 	/**
@@ -1073,6 +1109,11 @@ export interface PrepareSnapshotBaseResult {
 	 * create changed the record meanwhile, since that record stays. Worktrees made from the replaced base keep using it.
 	 */
 	readonly replacedBaseId?: string;
+}
+
+/** {@link PrepareSnapshotBaseResult} with the whole stored base record, for the CLI and Atomic's own callers. */
+export interface PreparedSnapshotBase extends Omit<PrepareSnapshotBaseResult, "base"> {
+	readonly base: BlockdiffImageBaseRef;
 }
 
 export interface PrepareSnapshotBaseOptions {
