@@ -159,14 +159,26 @@ export type {
 } from "./runner-handlers.ts";
 export { emitProjectTrustEvent } from "./runner-project-trust.ts";
 
+const quitHooksWithheld = new WeakSet<ExtensionRunner>();
+
+/**
+ * Keeps `extensionRunner`'s `session_shutdown` handlers from running when its session quits: the session's snapshot
+ * worktree couldn't be mounted again, so its folder is the bare folder underneath, where the next mount would hide
+ * what they write, and this process's current folder is the one that holds it.
+ */
+export function withholdQuitShutdownHooks(extensionRunner: ExtensionRunner): void {
+	quitHooksWithheld.add(extensionRunner);
+}
+
 /**
  * Helper function to emit session_shutdown event to extensions.
- * Returns true if the event was emitted, false if there were no handlers.
+ * Returns true if the event was emitted, false if there were no handlers or they were withheld.
  */
 export async function emitSessionShutdownEvent(
 	extensionRunner: ExtensionRunner,
 	event: SessionShutdownEvent,
 ): Promise<boolean> {
+	if (event.reason === "quit" && quitHooksWithheld.has(extensionRunner)) return false;
 	if (extensionRunner.hasHandlers("session_shutdown")) {
 		const failures: Error[] = [];
 		const unsubscribe = extensionRunner.onError((failure) => {

@@ -173,14 +173,46 @@ describe("the save a session makes when its person ends it", () => {
 				},
 			};
 
-			await saveSnapshotAtSessionEnd(s, { engine });
+			const ended = await saveSnapshotAtSessionEnd(s, { engine });
 
 			assert.deepEqual(
 				store.order,
 				["leave the worktree", "stop background work", "save", "return"],
 				`when the save ${outcome === "saved" ? "works" : "fails"}`,
 			);
+			assert.equal(ended?.shutdownHooksSkipped, undefined, "an engine that came back runs its shutdown hooks");
 		}
+	});
+
+	test("when the worktree couldn't be mounted again, one message says what failed, that shutdown hooks were skipped, and how to mount it", async () => {
+		const { cwd, session: s } = await session({ folder: "my work" });
+		const failure = `Nothing was saved: mounting the worktree image again at "${cwd}" after the diff failed (no loop device).`;
+		store.outcomes = [
+			{ saved: false, omitted: [], error: new SnapshotError({ code: "not-mounted", message: failure }), ms: 1 },
+			saved(9),
+		];
+		const engineOutside = {
+			leaveWorktreeFolder: async () => true,
+			returnToWorktreeFolder: async () => false,
+		};
+		const mountAgain = `Mount it again with \`${commandInFolder(dirname(cwd), `atomic snapshots restore --chain c --into ${quoteShellWord(cwd)}`)}\`.`;
+		const skipped =
+			"Extension shutdown hooks were skipped, so nothing they write lands in the folder underneath it or next to it.";
+
+		const failed = await saveSnapshotAtSessionEnd(s, { engine: engineOutside });
+		assert.equal(failed?.shutdownHooksSkipped, true);
+		assert.equal(
+			failed?.notice,
+			`The worktree snapshot was not saved when the session ended, and the worktree at "${cwd}" isn't mounted: ${failure} ${skipped} ${mountAgain}`,
+		);
+
+		const savedAnyway = await saveSnapshotAtSessionEnd(s, { engine: engineOutside });
+		assert.equal(savedAnyway?.report.saved, true);
+		assert.equal(savedAnyway?.shutdownHooksSkipped, true);
+		assert.equal(
+			savedAnyway?.notice,
+			`The worktree snapshot was saved, but the worktree at "${cwd}" isn't mounted afterwards. ${skipped} ${mountAgain}`,
+		);
 	});
 
 	test("an engine that couldn't step out still keeps the worktree in use, and isn't asked to step back", async () => {

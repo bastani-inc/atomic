@@ -4,14 +4,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
-import { AgentSession } from "../../packages/coding-agent/src/core/agent-session.ts";
 import { AgentSessionRuntime } from "../../packages/coding-agent/src/core/agent-session-runtime.ts";
 import type { SessionWorktreeFolder } from "../../packages/coding-agent/src/core/agent-session-snapshots.ts";
+import type { InlineExtension } from "../../packages/coding-agent/src/core/extensions/types.ts";
+import { DefaultResourceLoader } from "../../packages/coding-agent/src/core/resource-loader.js";
+import { createAgentSession } from "../../packages/coding-agent/src/core/sdk.js";
+import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
+import { SettingsManager } from "../../packages/coding-agent/src/core/settings-manager.js";
 import type { SnapshotMountController } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { getFixtureModel } from "../helpers/catalog-model-fixtures.ts";
 
 const state = vi.hoisted(() => ({
 	engine: false,
-	marker: undefined as { readonly imagePath: string } | undefined,
+	marker: undefined as { readonly imagePath: string; readonly chain: string } | undefined,
 	mountedImage: undefined as string | undefined,
 }));
 
@@ -23,6 +28,14 @@ vi.mock("../../packages/coding-agent/src/utils/interactive-engine-env.ts", async
 vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (importOriginal) => ({
 	...(await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/index.js")>()),
 	readChainMarker: async () => state.marker,
+	// The session opens on the worktree as it is.
+	restoreSnapshotInternal: async () => ({
+		status: "current",
+		snapshotId: "s1",
+		chain: "c",
+		generation: 1,
+		baseId: "b",
+	}),
 }));
 
 const { leaveWorktreeFolder, returnToWorktreeFolder } = await import(
@@ -32,8 +45,10 @@ const { createRpcCommandHandler } = await import("../../packages/coding-agent/sr
 
 const startedIn = process.cwd();
 const tempDirs: string[] = [];
+const cleanups: (() => Promise<void>)[] = [];
 
 afterEach(async () => {
+	while (cleanups.length > 0) await cleanups.pop()!();
 	await returnToWorktreeFolder();
 	process.chdir(startedIn);
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
@@ -58,7 +73,7 @@ function worktree(): { readonly parent: string; readonly folder: string; readonl
 
 /** A worktree whose folder shows its own image while `mounted()` says so. */
 function standIn(folder: string, mounted: () => boolean = () => true): SessionWorktreeFolder {
-	return { folder, showsWorktreeImage: async () => mounted() };
+	return { folder, chain: "c", showsWorktreeImage: async () => mounted() };
 }
 
 describe("the terminal UI's engine stepping out of the worktree for the last save", () => {
@@ -69,7 +84,7 @@ describe("the terminal UI's engine stepping out of the worktree for the last sav
 		assert.equal(leaveWorktreeFolder(standIn(folder)), true);
 		assert.equal(process.cwd(), parent);
 
-		assert.equal(await returnToWorktreeFolder(), true);
+		assert.equal(await returnToWorktreeFolder(), "back");
 		assert.equal(process.cwd(), inside);
 	});
 
@@ -90,7 +105,7 @@ describe("the terminal UI's engine stepping out of the worktree for the last sav
 		for (const outside of [parent, sibling]) {
 			process.chdir(outside);
 			assert.equal(leaveWorktreeFolder(standIn(folder)), false, outside);
-			assert.equal(await returnToWorktreeFolder(), false);
+			assert.equal(await returnToWorktreeFolder(), "never-left");
 			assert.equal(process.cwd(), outside);
 		}
 	});
@@ -110,8 +125,18 @@ describe("the terminal UI's engine stepping out of the worktree for the last sav
 		// The save detached the worktree and couldn't mount it again: the bare folder is there, the worktree isn't.
 		mounted = false;
 
-		assert.equal(await returnToWorktreeFolder(), false);
+		assert.equal(await returnToWorktreeFolder(), "outside");
 		assert.equal(process.cwd(), parent, "nothing the engine does from here on lands in the bare folder");
+	});
+
+	test("comes back to the worktree's own folder when the folder it was in inside it is gone", async () => {
+		const { folder, inside } = worktree();
+		process.chdir(inside);
+		assert.equal(leaveWorktreeFolder(standIn(folder)), true);
+		rmSync(inside, { recursive: true, force: true });
+
+		assert.equal(await returnToWorktreeFolder(), "back");
+		assert.equal(process.cwd(), folder);
 	});
 
 	test("stays in the folder that holds the worktree when the worktree's folder is gone", async () => {
@@ -120,7 +145,7 @@ describe("the terminal UI's engine stepping out of the worktree for the last sav
 		assert.equal(leaveWorktreeFolder(standIn(folder)), true);
 		rmSync(folder, { recursive: true, force: true });
 
-		assert.equal(await returnToWorktreeFolder(), false);
+		assert.equal(await returnToWorktreeFolder(), "outside");
 		assert.equal(process.cwd(), parent);
 	});
 });
@@ -132,29 +157,57 @@ function dataOf(response: unknown): unknown {
 }
 
 describe("the RPC commands that step the engine out of the worktree and back", () => {
-	/** An RPC handler over a session in `cwd` with snapshots on, whose images live in `imageDir`. */
-	function handlerFor(cwd: string) {
+	/**
+	 * An RPC handler over a session in `cwd` with snapshots on, whose images live in its own folder, and with an
+	 * extension that counts the times its shutdown hook runs.
+	 */
+	async function handlerFor(cwd: string) {
 		const imageDir = tempDir("atomic-engine-folder-images-");
+		const agentDir = tempDir("atomic-engine-folder-agent-");
 		const mountController: SnapshotMountController = {
 			mount: async () => assert.fail("not mounted here"),
 			unmount: async () => assert.fail("not detached here"),
 			mountedImagePath: async (mountPoint) => (mountPoint === cwd ? state.mountedImage : undefined),
 		};
-		const session = Object.create(AgentSession.prototype, {
-			_cwd: { value: cwd },
-			_storageAgentDir: { value: tempDir("atomic-engine-folder-agent-") },
-			_snapshotsOptions: {
-				value: {
-					on: true,
-					storage: pathToFileURL(tempDir("atomic-engine-folder-store-")).href,
-					imageDir,
-					mountController,
-				},
+		const settingsManager = SettingsManager.inMemory();
+		const hooks = { shutdown: 0 };
+		const countShutdowns: InlineExtension = (atomic) => {
+			atomic.on("session_shutdown", () => {
+				hooks.shutdown++;
+			});
+		};
+		const resourceLoader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			builtinPackagePaths: [],
+			extensionFactories: [countShutdowns],
+		});
+		await resourceLoader.reload();
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			model: getFixtureModel("anthropic", "claude-sonnet-4-5")!,
+			settingsManager,
+			sessionManager: SessionManager.inMemory(cwd),
+			resourceLoader,
+			builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
+			snapshots: {
+				on: true,
+				storage: pathToFileURL(tempDir("atomic-engine-folder-store-")).href,
+				imageDir,
+				mountController,
 			},
-			_rpcSnapshotsOverride: { value: undefined },
-		}) as AgentSession;
+		});
+		let disposed = false;
+		const quit = async () => {
+			if (disposed) return;
+			disposed = true;
+			await session.dispose();
+		};
+		cleanups.push(quit);
 		const runtimeHost = Object.create(AgentSessionRuntime.prototype, {
-			services: { value: { agentDir: "/fixture" } },
+			services: { value: { agentDir } },
 		}) as AgentSessionRuntime;
 		const handle = createRpcCommandHandler({
 			runtimeHost,
@@ -162,13 +215,13 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 			rebindSession: async () => {},
 			output: () => {},
 		});
-		return { handle, imagePath: join(imageDir, "worktree.img") };
+		return { handle, hooks, quit, imagePath: join(imageDir, "worktree.img") };
 	}
 
 	test("a process that isn't the terminal UI's engine refuses both and keeps its folder", async () => {
 		const { folder, inside } = worktree();
-		const { handle, imagePath } = handlerFor(folder);
-		state.marker = { imagePath };
+		const { handle, imagePath } = await handlerFor(folder);
+		state.marker = { imagePath, chain: "c" };
 		state.mountedImage = imagePath;
 		process.chdir(inside);
 
@@ -183,7 +236,9 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 	test("the engine steps out of its own session's worktree, never a folder the request names", async () => {
 		state.engine = true;
 		const elsewhere = worktree();
-		const { handle } = handlerFor(join(elsewhere.parent, "not-a-worktree"));
+		const notAWorktree = join(elsewhere.parent, "not-a-worktree");
+		mkdirSync(notAWorktree);
+		const { handle } = await handlerFor(notAWorktree);
 		process.chdir(elsewhere.inside);
 
 		const leave = await handle({
@@ -195,24 +250,38 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 		assert.equal(process.cwd(), elsewhere.inside);
 	});
 
-	test("the engine comes back after a save that mounted the worktree again, and stays out after one that couldn't", async () => {
+	test("after a save that mounted the worktree again, the engine comes back and its shutdown hooks run", async () => {
 		state.engine = true;
-		for (const remounted of [true, false]) {
-			const { parent, folder, inside } = worktree();
-			const { handle, imagePath } = handlerFor(folder);
-			state.marker = { imagePath };
-			state.mountedImage = imagePath;
-			process.chdir(inside);
+		const { parent, folder, inside } = worktree();
+		const { handle, hooks, quit, imagePath } = await handlerFor(folder);
+		state.marker = { imagePath, chain: "c" };
+		state.mountedImage = imagePath;
+		process.chdir(inside);
 
-			const leave = await handle({ id: "l", type: "leave_worktree_folder" });
-			assert.deepEqual(dataOf(leave), { left: true });
-			assert.equal(process.cwd(), parent);
+		assert.deepEqual(dataOf(await handle({ id: "l", type: "leave_worktree_folder" })), { left: true });
+		assert.equal(process.cwd(), parent);
+		assert.deepEqual(dataOf(await handle({ id: "r", type: "return_to_worktree_folder" })), { returned: true });
+		assert.equal(process.cwd(), inside);
 
-			state.mountedImage = remounted ? imagePath : undefined;
-			const back = await handle({ id: "r", type: "return_to_worktree_folder" });
-			assert.deepEqual(dataOf(back), { returned: remounted });
-			assert.equal(process.cwd(), remounted ? inside : parent);
-			process.chdir(startedIn);
-		}
+		await quit();
+		assert.equal(hooks.shutdown, 1);
+	});
+
+	test("after a save that couldn't mount the worktree again, the engine stays out and skips its shutdown hooks", async () => {
+		state.engine = true;
+		const { parent, folder, inside } = worktree();
+		const { handle, hooks, quit, imagePath } = await handlerFor(folder);
+		state.marker = { imagePath, chain: "c" };
+		state.mountedImage = imagePath;
+		process.chdir(inside);
+
+		assert.deepEqual(dataOf(await handle({ id: "l", type: "leave_worktree_folder" })), { left: true });
+		// The save detached the worktree and couldn't mount it again: the bare folder is there, the worktree isn't.
+		state.mountedImage = undefined;
+		assert.deepEqual(dataOf(await handle({ id: "r", type: "return_to_worktree_folder" })), { returned: false });
+		assert.equal(process.cwd(), parent);
+
+		await quit();
+		assert.equal(hooks.shutdown, 0, "no extension's shutdown hook runs from the folder that holds the worktree");
 	});
 });

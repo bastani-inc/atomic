@@ -401,7 +401,9 @@ async function saveWorktreeSnapshotAtQuit(
 			chalk.dim(`Saved the worktree snapshot: generation ${report.generation} on chain ${report.chain}.`),
 		);
 	}
-	if (report.saved && notice !== undefined) write(process.stdout, notice);
+	// A worktree that isn't mounted afterwards is a failure even after a save: its notice goes with the errors.
+	if (report.saved && notice !== undefined)
+		write(saved.shutdownHooksSkipped ? process.stderr : process.stdout, notice);
 }
 
 /** Keep genuine disposal failures out of the uncaught-exception path; only a summary belongs on the terminal. */

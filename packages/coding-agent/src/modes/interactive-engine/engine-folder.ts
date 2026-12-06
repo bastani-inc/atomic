@@ -5,8 +5,8 @@
  * save the host asks the engine to step out of its own session's worktree (`leave_worktree_folder`), and right after
  * it, whether the save worked or not, to step back (`return_to_worktree_folder`). The engine steps back only once the
  * folder shows the worktree's own image again. Otherwise (the worktree couldn't be mounted again) it stays in the folder
- * that holds the worktree, so nothing it does while it shuts down lands in the bare folder, where the next mount would
- * hide it.
+ * that holds the worktree and doesn't run its extensions' shutdown hooks, so nothing they write lands in the bare folder,
+ * where the next mount would hide it, or next to it.
  */
 
 import { dirname, relative, resolve } from "node:path";
@@ -32,18 +32,22 @@ export function leaveWorktreeFolder(worktree: SessionWorktreeFolder | undefined)
 }
 
 /**
- * Moves this process back to the folder {@link leaveWorktreeFolder} left, once that folder shows the worktree's own
- * image again. Returns whether it moved back.
+ * Moves this process back to the folder {@link leaveWorktreeFolder} left (or the worktree's own folder, when that one
+ * is gone), once the worktree's folder shows its own image again: `back`. `outside` when it stays in the folder that
+ * holds the worktree, and `never-left` when it hadn't left.
  */
-export async function returnToWorktreeFolder(): Promise<boolean> {
+export async function returnToWorktreeFolder(): Promise<"back" | "outside" | "never-left"> {
 	const left = away;
 	away = undefined;
-	if (left === undefined) return false;
-	if (!(await left.worktree.showsWorktreeImage().catch(() => false))) return false;
-	try {
-		process.chdir(left.from);
-		return true;
-	} catch {
-		return false;
+	if (left === undefined) return "never-left";
+	if (!(await left.worktree.showsWorktreeImage().catch(() => false))) return "outside";
+	for (const folder of [left.from, left.worktree.folder]) {
+		try {
+			process.chdir(folder);
+			return "back";
+		} catch {
+			// The folder it was in is gone: the worktree's own folder.
+		}
 	}
+	return "outside";
 }

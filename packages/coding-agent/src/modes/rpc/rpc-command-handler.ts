@@ -13,6 +13,7 @@ import { runCallback } from "../../core/callback-activity.ts";
 import { CompactionConfigError } from "../../core/compaction/errors.js";
 import { setDebugSetting } from "../../core/debug-setting.ts";
 import { DecisionConfigError, DecisionError } from "../../core/decision/errors.js";
+import { withholdQuitShutdownHooks } from "../../core/extensions/runner.ts";
 import { KeybindingsManager } from "../../core/keybindings.ts";
 import type { SessionTrustDecisions } from "../../core/project-trust-state.ts";
 import {
@@ -423,7 +424,10 @@ export function createRpcCommandHandler({
 						"Returning to the worktree folder requires an interactive host",
 					);
 				}
-				return createRpcSuccessResponse(id, command.type, { returned: await returnToWorktreeFolder() });
+				const where = await returnToWorktreeFolder();
+				// The worktree's folder isn't the worktree: the shutdown hooks would run from the folder that holds it.
+				if (where === "outside") withholdQuitShutdownHooks(session.extensionRunner);
+				return createRpcSuccessResponse(id, command.type, { returned: where === "back" });
 			}
 			case "prompt": {
 				const finishCommand = beginCommand?.();

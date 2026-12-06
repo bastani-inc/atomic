@@ -475,6 +475,24 @@ function sessionEndSaveFailedNotice(cwd: string, error: SnapshotError): string {
 }
 
 /**
+ * What the person sees when the worktree isn't mounted after the save at the end of the session: what failed, that the
+ * extensions' shutdown hooks were skipped, and the command that mounts the worktree again.
+ */
+async function worktreeNotBackNotice(session: AgentSession, report: SnapshotSaveReport): Promise<string> {
+	const internal = session as unknown as AgentSessionInternalSurface;
+	const folder = resolve(internal._cwd);
+	const what = report.saved
+		? `The worktree snapshot was saved, but the worktree at "${folder}" isn't mounted afterwards.`
+		: `The worktree snapshot was not saved when the session ended, and the worktree at "${folder}" isn't mounted: ${report.error.message}`;
+	const chain = (await sessionSnapshotWorktree(session))?.chain ?? (report.saved ? report.chain : undefined);
+	const mountAgain =
+		chain === undefined
+			? ""
+			: ` Mount it again with \`${commandInFolder(dirname(folder), `atomic snapshots restore --chain ${quoteShellWord(chain)} --into ${quoteShellWord(folder)}`)}\`.`;
+	return `${what} Extension shutdown hooks were skipped, so nothing they write lands in the folder underneath it or next to it.${mountAgain}`;
+}
+
+/**
  * The terminal UI's engine, as the save at the end of its session asks it to step out of its session's worktree and
  * back. Each says whether the engine moved.
  */
@@ -483,9 +501,10 @@ export interface SessionEngineFolder {
 	returnToWorktreeFolder(): Promise<boolean>;
 }
 
-/** A session's snapshot worktree: its folder, and whether that folder shows the worktree's own image. */
+/** A session's snapshot worktree: its folder, its chain, and whether that folder shows the worktree's own image. */
 export interface SessionWorktreeFolder {
 	readonly folder: string;
+	readonly chain: string;
 	showsWorktreeImage(): Promise<boolean>;
 }
 
@@ -507,12 +526,17 @@ export async function sessionSnapshotWorktree(session: AgentSession): Promise<Se
 		if (!config.active) return undefined;
 		const marker = await readChainMarker((await resolveWorktreeStateDir(config.imageDir, folder)).stateDir);
 		if (marker === undefined) return undefined;
-		const imagePath = await assertConfinedImagePath(config.imageDir, marker.imagePath);
 		const controller = resolveMountController({
 			mountController: internal._snapshotsOptions?.mountController,
 			mountHelper: config.mountHelper,
 		});
-		return { folder, showsWorktreeImage: () => isImageMountedAt(controller, folder, imagePath) };
+		return {
+			folder,
+			chain: marker.chain,
+			// An image path outside the image folder is no image of this worktree.
+			showsWorktreeImage: async () =>
+				isImageMountedAt(controller, folder, await assertConfinedImagePath(config.imageDir, marker.imagePath)),
+		};
 	} catch {
 		return undefined;
 	}
@@ -553,7 +577,18 @@ export async function saveSnapshotAtSessionEnd(
 		 */
 		readonly engine?: SessionEngineFolder;
 	} = {},
-): Promise<{ readonly report: SnapshotSaveReport; readonly notice?: string } | undefined> {
+): Promise<
+	| {
+			readonly report: SnapshotSaveReport;
+			readonly notice?: string;
+			/**
+			 * The worktree isn't mounted after the save, and the engine, outside it, won't run its extensions' shutdown
+			 * hooks; `notice` says so, with the command that mounts the worktree again.
+			 */
+			readonly shutdownHooksSkipped?: true;
+	  }
+	| undefined
+> {
 	const internal = session as unknown as AgentSessionInternalSurface;
 	// Sessions that did not open through createAgentSession (stand-ins for a remote engine) save nothing here.
 	if (internal._snapshotNotices === undefined) return undefined;
@@ -594,6 +629,7 @@ export async function saveSnapshotAtSessionEnd(
 			: undefined;
 	const engineLeft = options.engine ? await options.engine.leaveWorktreeFolder().catch(() => false) : false;
 	let report: SnapshotSaveReport;
+	let engineOutside = false;
 	try {
 		report = await runSessionSnapshotSave(internal, {
 			reason: "release",
@@ -603,8 +639,12 @@ export async function saveSnapshotAtSessionEnd(
 			failureNotice,
 		});
 	} finally {
-		// The engine moves back only once the folder shows the worktree again; otherwise it shuts down from outside it.
-		if (engineLeft) await options.engine?.returnToWorktreeFolder().catch(() => false);
+		// The engine moves back only once the folder shows the worktree again. Otherwise it stays outside it and skips its
+		// extensions' shutdown hooks.
+		if (engineLeft) engineOutside = (await options.engine?.returnToWorktreeFolder().catch(() => undefined)) === false;
+	}
+	if (engineOutside) {
+		return { report, notice: await worktreeNotBackNotice(session, report), shutdownHooksSkipped: true };
 	}
 	if (report.saved) {
 		// The shell that started Atomic still has the folder underneath the worktree as its current folder.
