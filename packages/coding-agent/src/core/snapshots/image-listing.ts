@@ -11,7 +11,7 @@ import { dirname, join, resolve } from "node:path";
 import {
 	attachImageReadOnly,
 	attachPrivateLinuxCopy,
-	imageAttachedAnywhere,
+	imageAttachedAfterDetach,
 	isStillAttachedError,
 	type SavedContentListing,
 	stageLinuxImageCopy,
@@ -79,7 +79,7 @@ async function readListingInStaging(
 	// An attach that failed part way can leave the image attached with no folder showing it (Windows attaches the disk
 	// before it adds the folder path, Linux can keep a loop device): after a failure, only an image known to be detached
 	// lets the caller go on, and the staging folder (with any copy and the record of what it attached) stays until then.
-	if (failure !== undefined && (await imageAttachedAnywhere(imagePath, format)) !== false) {
+	if (failure !== undefined && (await imageAttachedAfterDetach(imagePath, format)) !== false) {
 		throw stillAttachedError(imagePath, format, folder, failure);
 	}
 	if (!(await removeListingStaging(staging))) throw stillAttachedError(imagePath, format, folder, failure);

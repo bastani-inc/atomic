@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import { processStartTokenAsync } from "../../packages/coding-agent/src/core/process-start-token.js";
 import {
 	attachImageReadOnly,
+	imageAttachedAfterDetach,
 	readWindowsAttachment,
 	windowsRefuseNewEntriesScript,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
@@ -1854,3 +1855,32 @@ describe.skipIf(process.platform !== "linux")("attaching a Linux worktree image 
 		);
 	});
 });
+
+describe.skipIf(process.platform !== "linux")(
+	"an image whose loop device Linux releases just after its unmount",
+	() => {
+		afterEach(() => {
+			sysBlock.loops = undefined;
+		});
+
+		test("counts as detached once the device goes, and as attached while it stays", async () => {
+			const image = "/images/wt/.atomic-listing-1-x/copy.img";
+			sysBlock.loops = { loop7: { path: image } };
+			const goes = setTimeout(() => {
+				sysBlock.loops = { loop7: { code: "ENOENT" } };
+			}, 150);
+			const started = performance.now();
+			try {
+				assert.equal(await imageAttachedAfterDetach(image, "xfs-raw"), false);
+			} finally {
+				clearTimeout(goes);
+			}
+			assert.ok(performance.now() - started >= 100, "it looked again until the device went");
+
+			sysBlock.loops = { loop7: { path: image } };
+			const stays = performance.now();
+			assert.equal(await imageAttachedAfterDetach(image, "xfs-raw", 200), true);
+			assert.ok(performance.now() - stays >= 200);
+		});
+	},
+);

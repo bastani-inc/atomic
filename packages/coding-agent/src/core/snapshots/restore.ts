@@ -70,7 +70,7 @@ import {
 	backingFileUnchanged,
 	defaultMountHelperImagePath,
 	detachStaleListingAttach,
-	imageAttachedAnywhere,
+	imageAttachedAfterDetach,
 	imageExtensionForFormat,
 	isStillAttachedError,
 	markImageClean,
@@ -193,7 +193,7 @@ export async function detachedImageShowsListing(
 	}
 	// An attach that failed part way can leave the image attached with no folder showing it: the staging folder stays
 	// until the system says the image isn't attached.
-	if (failure !== undefined && (await imageAttachedAnywhere(imagePath, format)) !== false) {
+	if (failure !== undefined && (await imageAttachedAfterDetach(imagePath, format)) !== false) {
 		throw stillAttachedError(imagePath, format, folder, failure);
 	}
 	// Only an empty folder that is no longer a mount point can be removed.

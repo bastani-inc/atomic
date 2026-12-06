@@ -1691,6 +1691,9 @@ export async function initSnapshotWorktreeInternal(
 			inBackground: listingBeforeMount.inBackground,
 			cancel: listingBeforeMount.cancel,
 		});
+		// A save that stopped before it recorded its generation here left a pending marker for the image this init
+		// replaced: it no longer describes this worktree, so no later save or restore adopts it.
+		await clearPendingSaveMarker(stateDir);
 
 		await writeChainMarker(stateDir, {
 			version: 2,

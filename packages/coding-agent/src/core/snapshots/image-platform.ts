@@ -2942,6 +2942,23 @@ export async function detachStaleListingAttach(staging: string): Promise<void> {
 }
 
 /**
+ * {@link imageAttachedAnywhere}, waiting up to `withinMs` for an attach that is going away to go: after an unmount,
+ * Linux releases the loop device in the background, so for a moment it can still show the image.
+ */
+export async function imageAttachedAfterDetach(
+	imagePath: string,
+	format: WorktreeImageFormat,
+	withinMs = 2_000,
+): Promise<boolean | undefined> {
+	const started = performance.now();
+	for (;;) {
+		const attached = await imageAttachedAnywhere(imagePath, format);
+		if (attached !== true || performance.now() - started >= withinMs) return attached;
+		await sleepFor(50);
+	}
+}
+
+/**
  * Whether the disk image at `imagePath` is attached anywhere on this machine: a Linux loop device backed by it, an
  * `hdiutil` attach of it on macOS, or `Get-DiskImage` on Windows. `undefined` when that can't be told.
  */
