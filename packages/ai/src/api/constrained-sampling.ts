@@ -74,7 +74,18 @@ function schemaAllowsNull(schema: unknown): boolean {
 	return Array.isArray(schema.anyOf) && schema.anyOf.some((variant) => schemaAllowsNull(variant));
 }
 
-function makeJsonSchemaNodeStrict(schema: unknown, profile: StrictJsonSchemaProfile | undefined): void {
+function nullableProperty(property: JsonSchemaObject): JsonSchemaObject {
+	const { description, ...branch } = property;
+	return {
+		...(description === undefined ? {} : { description }),
+		anyOf: [branch, { type: "null" }],
+	};
+}
+
+function makeJsonSchemaNodeStrict(
+	schema: unknown,
+	profile: StrictJsonSchemaProfile | undefined,
+): asserts schema is JsonSchemaObject {
 	if (!isJsonSchemaObject(schema)) {
 		throw new UnsupportedStrictJsonSchemaError("boolean schemas are unsupported");
 	}
@@ -145,7 +156,7 @@ function makeJsonSchemaNodeStrict(schema: unknown, profile: StrictJsonSchemaProf
 	for (const [key, property] of Object.entries(properties)) {
 		makeJsonSchemaNodeStrict(property, profile);
 		if (!required.has(key) && !schemaAllowsNull(property)) {
-			properties[key] = { anyOf: [property, { type: "null" }] };
+			properties[key] = nullableProperty(property);
 		}
 	}
 	schema.required = propertyNames;
