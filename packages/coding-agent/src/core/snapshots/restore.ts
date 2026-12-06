@@ -289,7 +289,7 @@ export interface InternalRestoreSnapshotOptions extends RestoreSnapshotOptions {
 /**
  * The refusal of an explicit restore over the worktree at `mountPoint` when Atomic can't compare its files with what
  * it recorded (`why`): nothing tells unsaved edits from none, so nothing is restored unless the caller forces it. It
- * names the command that forces what was `asked`: the head, a generation or snapshot, or a rollback to one.
+ * names the command that forces what was `asked` on that folder: the head, a generation or snapshot, or a rollback to one.
  */
 export function unconfirmedWorktreeError(
 	mountPoint: string,
@@ -304,9 +304,15 @@ export function unconfirmedWorktreeError(
 			: asked.generation !== undefined
 				? ["--generation", String(asked.generation)]
 				: [];
-	const forced = ["atomic snapshots", asked.rollback === true ? "rollback" : "restore", ...target, "--force"].join(
-		" ",
-	);
+	// The folder is named, so the command forces the same worktree from any folder it is run in.
+	const folder = [asked.rollback === true ? "--worktree" : "--into", quoteShellWord(mountPoint)];
+	const forced = [
+		"atomic snapshots",
+		asked.rollback === true ? "rollback" : "restore",
+		...target,
+		...folder,
+		"--force",
+	].join(" ");
 	return new SnapshotError({
 		code: "chain-conflict",
 		message:

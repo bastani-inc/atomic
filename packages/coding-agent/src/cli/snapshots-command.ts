@@ -484,7 +484,7 @@ function commandLineText(message: string, typedArgs: readonly string[]): string 
 		// The engine names the restore or rollback it would force: the head, or a generation or snapshot.
 		text = text.replace(
 			new RegExp(
-				String.raw`\x60atomic snapshots (?:restore|rollback)(?: --chain ${ENGINE_QUOTED_WORD})?(?: --(?:generation|snapshot) ${ENGINE_QUOTED_WORD})?(?: --into ${ENGINE_QUOTED_WORD})? --force(?: --into ${ENGINE_QUOTED_WORD})?\x60`,
+				String.raw`\x60atomic snapshots (?:restore|rollback)(?: --chain ${ENGINE_QUOTED_WORD})?(?: --(?:generation|snapshot) ${ENGINE_QUOTED_WORD})?(?: --(?:into|worktree) ${ENGINE_QUOTED_WORD})? --force(?: --into ${ENGINE_QUOTED_WORD})?\x60`,
 				"gu",
 			),
 			() => suggested,

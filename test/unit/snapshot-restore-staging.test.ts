@@ -473,7 +473,7 @@ describe("an explicit restore or rollback over a worktree a host's controller mo
 		const callsBefore = calls.length;
 		await assert.rejects(
 			restoreSnapshot({ cwd: mountB, chain: CHAIN, ...common }),
-			refusal(mountB, 1, "atomic snapshots restore --force"),
+			refusal(mountB, 1, `atomic snapshots restore --into ${quoteShellWord(mountB)} --force`),
 		);
 
 		// Another worktree publishes generation 2: restoring the edited worktree would replace it.
@@ -482,19 +482,23 @@ describe("an explicit restore or rollback over a worktree a host's controller mo
 		assert.ok(gen2.saved && gen2.generation === 2);
 		await assert.rejects(
 			restoreSnapshot({ cwd: mountB, chain: CHAIN, ...common }),
-			refusal(mountB, 2, "atomic snapshots restore --force"),
+			refusal(mountB, 2, `atomic snapshots restore --into ${quoteShellWord(mountB)} --force`),
 		);
 		await assert.rejects(
 			rollbackSnapshot({ cwd: mountB, chain: CHAIN, to: 1, ...common }),
-			refusal(mountB, 1, "atomic snapshots rollback --generation 1 --force"),
+			refusal(mountB, 1, `atomic snapshots rollback --generation 1 --worktree ${quoteShellWord(mountB)} --force`),
 		);
 		await assert.rejects(
 			rollbackSnapshot({ cwd: mountB, chain: CHAIN, to: env.gen1.snapshotId, ...common }),
-			refusal(mountB, 1, `atomic snapshots rollback --snapshot ${env.gen1.snapshotId} --force`),
+			refusal(
+				mountB,
+				1,
+				`atomic snapshots rollback --snapshot ${env.gen1.snapshotId} --worktree ${quoteShellWord(mountB)} --force`,
+			),
 		);
 		await assert.rejects(
 			restoreSnapshot({ cwd: mountB, chain: CHAIN, generation: 1, ...common }),
-			refusal(mountB, 1, "atomic snapshots restore --generation 1 --force"),
+			refusal(mountB, 1, `atomic snapshots restore --generation 1 --into ${quoteShellWord(mountB)} --force`),
 		);
 
 		assert.deepEqual(calls.slice(callsBefore), []);
@@ -609,7 +613,7 @@ describe("restore of a worktree that is already current", () => {
 				error.message ===
 					`"${mountB}" holds a worktree of chain "${CHAIN}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ` +
 						"Atomic has no record of its files to compare with. Nothing was restored. " +
-						"To keep any changes, save the worktree first; to discard them and restore generation 1, run `atomic snapshots restore --force` (force: true).",
+						`To keep any changes, save the worktree first; to discard them and restore generation 1, run \`atomic snapshots restore --into ${quoteShellWord(mountB)} --force\` (force: true).`,
 		);
 		assert.deepEqual(env.mock.calls.slice(callsBefore), []);
 		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 6), Buffer.alloc(BLOCK, 0xcc));

@@ -202,10 +202,25 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			`Atomic has no record of its files to compare with. Nothing was restored. To keep any changes, save the worktree first; ` +
 			`to discard them and restore generation 1, run \`${forced}\``;
 		const cases: [string[], string][] = [
-			[["restore", "--chain", "c1"], "atomic snapshots restore --force"],
-			[["restore", "--chain", "c1", "--generation", "1"], "atomic snapshots restore --generation 1 --force"],
-			[["rollback", "--chain", "c1", "--generation", "1"], "atomic snapshots rollback --generation 1 --force"],
-			[["rollback", "--chain", "c1", "--snapshot", "snap-1"], "atomic snapshots rollback --snapshot snap-1 --force"],
+			[["restore", "--chain", "c1"], "atomic snapshots restore --into /work/wt --force"],
+			[
+				["restore", "--chain", "c1", "--generation", "1"],
+				"atomic snapshots restore --generation 1 --into /work/wt --force",
+			],
+			[
+				["rollback", "--chain", "c1", "--generation", "1"],
+				"atomic snapshots rollback --generation 1 --worktree /work/wt --force",
+			],
+			[
+				["rollback", "--chain", "c1", "--snapshot", "snap-1"],
+				"atomic snapshots rollback --snapshot snap-1 --worktree /work/wt --force",
+			],
+			// Run from another folder, the command names the worktree it was given, so the rerun forces that one.
+			[["restore", "--chain", "c1", "--into", "/work/wt"], "atomic snapshots restore --into /work/wt --force"],
+			[
+				["rollback", "--chain", "c1", "--generation", "1", "--worktree", "/work/wt"],
+				"atomic snapshots rollback --generation 1 --worktree /work/wt --force",
+			],
 		];
 		for (const [command, forced] of cases) {
 			restore.outcome = new SnapshotError({
