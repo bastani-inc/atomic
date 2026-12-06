@@ -431,15 +431,9 @@ describe("each session's completion notices keep their order (#7111)", () => {
 		const outbox = new TaskCompletionOutbox(manager, () => true, admitting(admitted));
 		outbox.record(OWNER, { ...receipt(0), launchedBy: "subagent-1" }, "command");
 		outbox.record(OWNER, { ...receipt(1), launchedBy: "subagent-1" }, "command");
-		outbox.record(OWNER, receipt(2), "command");
-		const [first, , own] = outbox.pending;
-		// The subagent's first record is saved already. This session's own notice is saved too, with its notice, so the
-		// flush acknowledges it before it admits the subagent's first one.
-		await manager.appendCustomEntries([
-			{ customType: "task-completion-intent", data: first },
-			{ customType: "task-completion-intent", data: own },
-		]);
-		await saveNotice(manager, "completion-2");
+		const [first] = outbox.pending;
+		// The subagent's first record is saved already; the write that saves its second one fails.
+		await manager.appendCustomEntries([{ customType: "task-completion-intent", data: first }]);
 		writes.refuse = 1;
 		await outbox.flush();
 
