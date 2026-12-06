@@ -19,8 +19,12 @@ const BASE = Date.parse("2026-11-01T00:00:00.000Z");
 const SLOW_READ_MS = 30;
 const SEARCHES = 10;
 const APPENDS = 20;
-/** The longest an append may take while the searches run: well under one queue of their slow reads. */
-const APPEND_LIMIT_MS = 3 * SLOW_READ_MS;
+/**
+ * The longest an append may take while the searches run: one queue of their slow reads, which an append waiting for
+ * them would take at least. Appends alone have taken up to 145 ms on a Windows host, so a tighter limit measures that
+ * host, not the reads; that no read runs where the appends run is checked directly.
+ */
+const APPEND_LIMIT_MS = SEARCHES * SLOW_READ_MS;
 
 function header(id: string) {
 	return { id, version: SESSION_FORMAT_VERSION, createdAt: new Date(BASE).toISOString(), cwd: PROJECT };
@@ -56,17 +60,28 @@ async function countingRowsFor(database: SqliteDatabase, ms: number): Promise<nu
 	return Math.ceil((sample * ms) / Math.max(fastest, 0.1));
 }
 
-/** `database`, whose history page reads first keep its connection busy for `rows` counted rows; its readers too. */
-function withSlowPageReads(database: SqliteDatabase, rows: number): SqliteDatabase {
+/**
+ * `database`, whose history page reads first keep its connection busy for `rows` counted rows; its readers too.
+ * `reads` counts the page reads on `database` itself (`writer`) and on its readers (`readers`).
+ */
+function withSlowPageReads(
+	database: SqliteDatabase,
+	rows: number,
+	reads = { writer: 0, readers: 0 },
+	connection: keyof typeof reads = "writer",
+): SqliteDatabase {
 	return new Proxy(database, {
 		get(target, key) {
 			if (key === "all")
 				return async <T extends SqliteRow>(sql: string, ...params: readonly SqliteValue[]) => {
-					if (sql.includes("sized AS (")) await target.get(countingRows(rows));
+					if (sql.includes("sized AS (")) {
+						reads[connection]++;
+						await target.get(countingRows(rows));
+					}
 					return target.all<T>(sql, ...params);
 				};
 			if (key === "openReader" && target.openReader !== undefined)
-				return async () => withSlowPageReads(await target.openReader!(), rows);
+				return async () => withSlowPageReads(await target.openReader!(), rows, reads, "readers");
 			const value = Reflect.get(target, key, target);
 			return typeof value === "function" ? value.bind(target) : value;
 		},
@@ -96,7 +111,8 @@ describe("history:// reads beside appends (#7111)", () => {
 	it("keeps appends fast while many history searches read slow pages", async () => {
 		const raw = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
 		const rows = await countingRowsFor(raw, SLOW_READ_MS);
-		const store = await SqlSessionStore.open(withSlowPageReads(raw, rows));
+		const reads = { writer: 0, readers: 0 };
+		const store = await SqlSessionStore.open(withSlowPageReads(raw, rows, reads));
 		try {
 			await store.create(
 				header("searched"),
@@ -122,6 +138,8 @@ describe("history:// reads beside appends (#7111)", () => {
 				took.push(performance.now() - started);
 			}
 			await Promise.all(searches);
+			assert.equal(reads.writer, 0, "no history page read runs on the connection that appends");
+			assert.ok(reads.readers > 0, "the searches read their pages on a reader");
 			const slowest = Math.max(...took);
 			assert.ok(
 				slowest < APPEND_LIMIT_MS,
