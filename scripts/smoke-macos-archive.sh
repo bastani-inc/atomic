@@ -2,7 +2,8 @@
 #
 # Smokes a macOS release archive on a Mac: the binary starts, and `atomic storage status` shows it runs the SQLite
 # library the archive ships (scripts/bundled-sqlite.json) rather than the system's, and opens a cleanly closed SQLite
-# store read-only, which the system's SQLite refused (#6622).
+# store read-only, which the system's SQLite refused (#6622). Then it checks that history searches match on a pattern
+# worker (scripts/smoke-history-pattern-worker.ts).
 #
 # Usage:
 #   ./scripts/smoke-macos-archive.sh <atomic-darwin-*.tar.gz> <arm64|x86_64>
@@ -56,3 +57,7 @@ grep -q "^  connection:  ok (" <<<"$output" || { echo "The cleanly closed store 
 if grep -q "could not load its own SQLite library" <<<"$output"; then
     exit 1
 fi
+
+# The binary loads the native search engine and its worker script differently from the source build. The x86_64 binary
+# runs under Rosetta when the script starts it.
+node "$root/scripts/smoke-history-pattern-worker.ts" "$atomic"

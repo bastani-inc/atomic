@@ -707,6 +707,9 @@ jobs:
           # a binding without it falls back to a directory mutex that a paused process can lose.
           bun scripts/smoke-native-locks.mjs $binding
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The binary loads the native search engine and its worker script differently from the source build.
+          bun run scripts/smoke-history-pattern-worker.ts $atomic
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $cwd = Join-Path $env:RUNNER_TEMP "atomic-windows-cwd"
           New-Item -ItemType Directory -Force -Path $cwd | Out-Null
           Push-Location $cwd
@@ -826,6 +829,10 @@ jobs:
           # #5193: the advisory lock and no-replace rename work under musl libc, not only load.
           docker run --rm --platform "${{ matrix.docker_platform }}" -v "$smoke:/smoke:ro" -v "$PWD/scripts:/scripts:ro" node:22-alpine \
             node /scripts/smoke-native-locks.mjs /smoke/atomic/node_modules/@bastani/atomic-natives
+          # The binary loads the native search engine and its worker script differently from the source build. Node runs
+          # the check's engine part, as on macOS.
+          docker run --rm --platform "${{ matrix.docker_platform }}" -v "$smoke:/smoke:ro" -v "$PWD/scripts:/scripts:ro" node:22-alpine \
+            node --experimental-strip-types /scripts/smoke-history-pattern-worker.ts /smoke/atomic/atomic
 
   build:
     name: Build release payload
