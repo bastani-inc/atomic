@@ -1,0 +1,266 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, test } from "vitest";
+import { posixQuote } from "../src/core/shell-startup/definitions.ts";
+import {
+	type CommandShellSetup,
+	loadShellStartup,
+	replayPrefix,
+	SHELL_STARTUP_TIMEOUT_MS,
+	ShellStartupFiles,
+	type ShellStartupTarget,
+} from "../src/core/shell-startup/shell-startup-files.ts";
+
+let sandbox: string;
+let home: string;
+let bin: string;
+let sessionTemp: string;
+let savedShell: string | undefined;
+
+beforeEach(() => {
+	sandbox = realpathSync(mkdtempSync(join(tmpdir(), "shell-startup-")));
+	home = join(sandbox, "home");
+	bin = join(sandbox, "bin");
+	sessionTemp = join(sandbox, "session-tmp");
+	mkdirSync(home);
+	mkdirSync(bin);
+	savedShell = process.env.SHELL;
+	process.env.SHELL = "/bin/bash";
+});
+
+afterEach(() => {
+	if (savedShell === undefined) delete process.env.SHELL;
+	else process.env.SHELL = savedShell;
+	rmSync(sandbox, { recursive: true, force: true });
+});
+
+function executable(path: string, body: string): void {
+	writeFileSync(path, body);
+	chmodSync(path, 0o755);
+}
+
+function environment(): NodeJS.ProcessEnv {
+	return { HOME: home, PATH: `${bin}:/usr/bin:/bin`, TERM: "dumb", LANG: "C.UTF-8" };
+}
+
+/** `~/.bashrc` read by the shell as the user's terminal starts it: through `~/.profile` on a login shell. */
+function bashrc(text: string): void {
+	writeFileSync(join(home, ".bashrc"), text);
+	writeFileSync(join(home, ".profile"), "[ -f ~/.bashrc ] && . ~/.bashrc\n");
+}
+
+function startupFiles(enabled = () => true): ShellStartupFiles {
+	return new ShellStartupFiles({
+		enabled,
+		tempDir: () => sessionTemp,
+		cwd: () => sandbox,
+		env: async () => environment(),
+	});
+}
+
+/** Run `command` the way the bash tool does: the setup's prefix on its own line, then the command. */
+function runWith(setup: CommandShellSetup | undefined, command: string): { output: string; status: number | null } {
+	const env = environment();
+	setup?.applyEnvironment(env);
+	const script = setup?.prefix === undefined ? command : `${setup.prefix}\n${command}`;
+	// Input from /dev/null as the tool gives it: bash reads ~/.bashrc itself when its input is a socket, as Node's pipes are.
+	const result = spawnSync("/bin/bash", ["-c", script], {
+		env,
+		cwd: sandbox,
+		encoding: "utf8",
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	return { output: `${result.stdout}${result.stderr}`, status: result.status };
+}
+
+const bash: ShellStartupTarget = { family: "bash", source: "/bin/bash", runner: "bash", runnerPath: "/bin/bash" };
+
+describe.runIf(process.platform !== "win32")("bash startup files", () => {
+	test("the python heredoc from the report runs through the alias in ~/.bash_aliases", async () => {
+		executable(join(bin, "python3"), '#!/bin/sh\necho "python3 read:"; cat\n');
+		writeFileSync(join(home, ".bash_aliases"), "alias python=python3\n");
+		bashrc("[ -f ~/.bash_aliases ] && . ~/.bash_aliases\n");
+		const command = "python - <<'PY'\nprint('hi')\nPY";
+
+		const loaded = await loadShellStartup(bash, { dir: sessionTemp, cwd: sandbox, env: environment() });
+		const env = environment();
+		const result = spawnSync("/bin/bash", ["-c", `${replayPrefix("bash", loaded.replayFile)}\n${command}`], {
+			env,
+			cwd: sandbox,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+
+		assert.equal(result.status, 0, `${result.stdout}${result.stderr}`);
+		assert.equal(`${result.stdout}${result.stderr}`, "python3 read:\nprint('hi')\n");
+	});
+
+	test("a function, a PATH directory and an extglob option from ~/.bashrc work in commands", async () => {
+		mkdirSync(join(home, "tools"));
+		executable(join(home, "tools", "from-rc-path"), "#!/bin/sh\necho found on the rc PATH\n");
+		bashrc(
+			[
+				"shopt -s extglob",
+				'greet() { echo "hello $1"; }',
+				"is_number() { [[ $1 == +([0-9]) ]]; }",
+				'export PATH="$HOME/tools:$PATH"',
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+
+		const setup = await files.prepare("bash", undefined);
+		const result = runWith(setup, "greet you && from-rc-path && is_number 42 && echo 42 is a number");
+
+		assert.equal(result.output, "hello you\nfound on the rc PATH\n42 is a number\n");
+		await files.dispose();
+	});
+
+	test("names resolve as in the interactive shell: alias before function before builtin before PATH", async () => {
+		executable(join(bin, "tool"), "#!/bin/sh\necho tool on PATH\n");
+		bashrc(
+			[
+				"both() { echo function loses; }",
+				"alias both='echo alias wins'",
+				"tool() { echo function before PATH; }",
+				"alias chain='greet '",
+				"greet() { echo hello; }",
+				"enable -n echo",
+				"",
+			].join("\n"),
+		);
+		const names = ["both", "tool", "chain", "greet", "echo", "printf"];
+		const interactive = spawnSync("/bin/bash", ["-i", "-c", names.map((name) => `type ${name}`).join("; ")], {
+			env: environment(),
+			cwd: sandbox,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		assert.match(interactive.stdout, /chain is aliased to `greet '/);
+		const files = startupFiles();
+
+		const replayed = runWith(await files.prepare("bash", undefined), names.map((name) => `type ${name}`).join("; "));
+
+		assert.equal(replayed.output, interactive.stdout);
+		await files.dispose();
+	});
+
+	test("what startup files print never reaches a command's output", async () => {
+		bashrc('echo "rc stdout SECRET-MARKER"\necho "rc stderr SECRET-MARKER" >&2\nalias hi="echo hi"\n');
+		const files = startupFiles();
+
+		const result = runWith(await files.prepare("bash", undefined), "hi");
+
+		assert.equal(result.output, "hi\n");
+		await files.dispose();
+	});
+
+	test("startup files that read input, the terminal or write history neither wait nor change history", async () => {
+		writeFileSync(join(home, ".bash_history"), "earlier command\n");
+		bashrc(
+			[
+				"HISTFILE=~/.bash_history",
+				"read -r answer",
+				"read -r password < /dev/tty",
+				'alias after="echo still loaded"',
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+
+		const result = runWith(await files.prepare("bash", undefined), "after");
+
+		assert.equal(result.output, "still loaded\n");
+		assert.equal(readFileSync(join(home, ".bash_history"), "utf8"), "earlier command\n");
+		await files.dispose();
+	});
+
+	test(
+		"startup files that never finish leave commands as they were, with one notice",
+		async () => {
+			bashrc("alias late='echo late'\nsleep 600\n");
+			const files = startupFiles();
+			const started = Date.now();
+
+			const first = await files.prepare("bash", undefined);
+			const second = await files.prepare("bash", undefined);
+
+			assert.ok(Date.now() - started < SHELL_STARTUP_TIMEOUT_MS + 5_000);
+			assert.equal(first?.prefix, undefined);
+			assert.match(first?.notice ?? "", /didn't finish reading your startup files within 10 seconds/);
+			assert.equal(second, undefined);
+			assert.equal(runWith(first, "echo plain").output, "plain\n");
+			await files.dispose();
+		},
+		SHELL_STARTUP_TIMEOUT_MS * 3,
+	);
+
+	test("with the setting off nothing is read and commands run as before", async () => {
+		bashrc("alias hi='echo hi'\n");
+		const files = startupFiles(() => false);
+
+		assert.equal(await files.prepare("bash", undefined), undefined);
+		assert.equal(existsSync(sessionTemp), false);
+		await files.dispose();
+	});
+
+	test("the files are owner-only and the session's close deletes them", async () => {
+		bashrc("alias hi='echo hi'\n");
+		const files = startupFiles();
+		await files.prepare("bash", undefined);
+		const written = readdirSync(sessionTemp);
+
+		assert.ok(written.length > 0);
+		for (const name of written) assert.equal(statSync(join(sessionTemp, name)).mode & 0o777, 0o600);
+		await files.dispose();
+		assert.deepEqual(readdirSync(sessionTemp), []);
+	});
+
+	test("a name used where aliases don't apply gets a line saying what it stands for", async () => {
+		executable(join(bin, "python3"), "#!/bin/sh\necho python3\n");
+		bashrc('alias python=python3\nmkcd() { mkdir -p "$1" && cd "$1"; }\nalias deploy=\'TOKEN=abc ./deploy\'\n');
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, "timeout 5 python -V");
+		const lines = await setup!.explain("timeout 5 python -V", result.output, result.status ?? 0);
+		const functionLines = await setup!.explain(
+			"echo x | xargs mkcd",
+			"xargs: mkcd: No such file or directory\n",
+			127,
+		);
+		const hidden = await setup!.explain("sudo deploy", "sudo: deploy: command not found\n", 127);
+
+		assert.equal(result.status, 127);
+		assert.match(
+			lines[0] ?? "",
+			/^`python` is an alias for `python3` in your interactive shell; .* run `python3` there instead\.$/,
+		);
+		assert.match(functionLines[0] ?? "", /^`mkcd` is a function in your interactive shell;/);
+		assert.doesNotMatch(hidden.join("\n"), /TOKEN|abc/);
+		assert.match(hidden[0] ?? "", /^`deploy` is an alias in your interactive shell;.*Run `alias deploy`/);
+		assert.deepEqual(await setup!.explain("nosuch", "bash: line 1: nosuch: command not found\n", 127), []);
+		await files.dispose();
+	});
+});
+
+test("posixQuote keeps every byte of a value", () => {
+	for (const value of ["", "plain", "it's", "'", "a\nb", "$HOME `x` \\"]) {
+		const result = spawnSync("/bin/sh", ["-c", `printf %s ${posixQuote(value)}`], { encoding: "utf8" });
+		assert.equal(result.stdout, value);
+	}
+});

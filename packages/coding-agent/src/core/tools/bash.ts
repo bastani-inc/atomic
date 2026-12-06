@@ -16,6 +16,7 @@ import {
 } from "../../utils/child-process.ts";
 import { getShellConfigAsync, getShellEnvAsync, spawnShellProcess } from "../../utils/shell.ts";
 import type { ExtensionContext, ToolDefinition, ToolRenderResultOptions } from "../extensions/types.ts";
+import type { CommandShellSetup } from "../shell-startup/shell-startup-files.ts";
 import { formatTimeoutSeconds } from "../tasks/cancel-reason.js";
 import { MAX_LIVE_COMMANDS } from "../tasks/command-capacity.ts";
 import type { WaitPolicy } from "../tasks/contracts.js";
@@ -196,6 +197,8 @@ export interface BashOperations {
 			pty?: boolean;
 			/** Task heartbeat cadence for a supervised command; `0` disables. Omitted uses the owner default. */
 			heartbeatMs?: number;
+			/** How a task shows the command when `command` carries lines Atomic added before it. */
+			description?: string;
 		},
 	) => Promise<SupervisedCommandResult>;
 }
@@ -204,7 +207,7 @@ export function createLocalBashOperations(options?: {
 	taskOwner?: SupervisedCommandOwner;
 }): BashOperations {
 	return {
-		exec: async (command, cwd, { onData, signal, timeout, wait: rawWait, env, pty, heartbeatMs }) => {
+		exec: async (command, cwd, { onData, signal, timeout, wait: rawWait, env, pty, heartbeatMs, description }) => {
 			const wait = validateBashWait(rawWait, !!options?.taskOwner);
 			if (timeout !== undefined) validateExplicitTimeoutSeconds(timeout);
 			if (pty && getEnvValue(`${APP_NAME.toUpperCase()}_NO_PTY`) !== "1") {
@@ -216,6 +219,7 @@ export function createLocalBashOperations(options?: {
 						wait,
 						env,
 						heartbeatMs,
+						commandDescription: description,
 						shellPath: options?.shellPath,
 						taskOwner: options?.taskOwner,
 					});
@@ -246,6 +250,7 @@ export function createLocalBashOperations(options?: {
 						wait,
 						env,
 						heartbeatMs,
+						commandDescription: description,
 						shellPath: options.shellPath,
 						taskOwner: options.taskOwner,
 					},
@@ -376,6 +381,11 @@ export interface BashToolOptions {
 	/** Expose the execution-time Atomic session snapshot and PI compatibility aliases. Default: true. */
 	exposeSessionEnvironment?: boolean;
 	readonly commandPrefix?: string | Promise<string | undefined>;
+	/**
+	 * What the user's interactive shell defines (aliases, functions, PATH), loaded once per session and applied to each
+	 * local command; undefined runs commands without it. Never set for commands that run somewhere else.
+	 */
+	shellStartup?: (signal?: AbortSignal) => Promise<CommandShellSetup | undefined>;
 	/** Override shell executable resolution for local bash operations. */
 	shellPath?: string;
 	/** Dialect for generated internal-URL path literals. Defaults to POSIX; does not select the executable. */
@@ -545,8 +555,14 @@ export function createBashToolDefinition(
 				!(await isEnterableDirectory(strippedExpandedContext.cwd))
 			)
 				strippedExpandedContext = undefined;
+			// Loaded on the first command, then reused: the user's aliases, functions and PATH come first, so the
+			// configured prefix can still change them.
+			const shellStartup = await options?.shellStartup?.(signal);
+			if (signal?.aborted) throw new Error("Command aborted");
 			// Read per command: a blueprint build that ran behind the first turn writes its `$ENVRC` after the tool exists.
-			const commandPrefix = await options?.commandPrefix;
+			const commandPrefix = [shellStartup?.prefix, await options?.commandPrefix]
+				.filter((part): part is string => part !== undefined && part !== "")
+				.join("\n");
 			const resolvedCommand = commandPrefix ? `${commandPrefix}\n${expandedCommand}` : expandedCommand;
 			const spawnContext = await resolveSpawnContext(resolvedCommand, requestedCwd, sessionEnvironment, spawnHook);
 			const strippedCdContext = strippedExpandedContext
@@ -559,6 +575,11 @@ export function createBashToolDefinition(
 						spawnHook,
 					)
 				: undefined;
+			shellStartup?.applyEnvironment(spawnContext.env);
+			if (strippedCdContext) shellStartup?.applyEnvironment(strippedCdContext.env);
+			const shellNotice = shellStartup?.notice;
+			/** The notice, after everything else the result says. */
+			const withShellNotice = (text: string) => (shellNotice === undefined ? text : appendStatus(text, shellNotice));
 			let expandedEnv: NodeJS.ProcessEnv | undefined;
 			if (bashCommand.env) {
 				expandedEnv = {};
@@ -688,6 +709,7 @@ export function createBashToolDefinition(
 						env: executionContext.env,
 						pty: bashCommand.pty,
 						...(bashCommand.heartbeatMs === undefined ? {} : { heartbeatMs: bashCommand.heartbeatMs }),
+						...(commandPrefix ? { description: command } : {}),
 					});
 					exitCode = result.exitCode;
 					observation = result.observation;
@@ -696,20 +718,21 @@ export function createBashToolDefinition(
 					const snapshot = await finishOutput();
 					const { text } = formatOutput(snapshot, "");
 					if (err instanceof Error && err.message === "aborted") {
-						throw new Error(appendStatus(text, "Command aborted"));
+						throw new Error(withShellNotice(appendStatus(text, "Command aborted")));
 					}
 					if (err instanceof ShellTimeoutError) {
-						throw new Error(appendStatus(text, err.describe()), { cause: err });
+						throw new Error(withShellNotice(appendStatus(text, err.describe())), { cause: err });
 					}
 					// Custom BashOperations, the PTY and the PowerShell backends report a timeout as `timeout:<seconds>`.
 					if (err instanceof Error && err.message.startsWith("timeout:")) {
 						const timeoutSecs = err.message.split(":")[1];
-						throw new Error(appendStatus(text, `Command timed out after ${timeoutSecs} seconds`), {
-							cause: err,
-						});
+						throw new Error(
+							withShellNotice(appendStatus(text, `Command timed out after ${timeoutSecs} seconds`)),
+							{ cause: err },
+						);
 					}
 					if (isChildProcessExitStatusUnknownError(err)) {
-						throw new Error(appendStatus(text, err.message), { cause: err });
+						throw new Error(withShellNotice(appendStatus(text, err.message)), { cause: err });
 					}
 					throw err;
 				}
@@ -720,13 +743,15 @@ export function createBashToolDefinition(
 						content: [
 							{
 								type: "text",
-								text: appendStatus(outputText, stillRunningReceipt(observation.taskId, timeout)),
+								text: withShellNotice(
+									appendStatus(outputText, stillRunningReceipt(observation.taskId, timeout)),
+								),
 							},
 						],
 						details: { ...withTiming(details), observation },
 					};
 				if (exitCode === null) {
-					throw new Error(appendStatus(outputText, "Command terminated without an exit code"));
+					throw new Error(withShellNotice(appendStatus(outputText, "Command terminated without an exit code")));
 				}
 				const fullOutput = await output.readFullOutput(STRUCTURED_OUTPUT_MAX_BYTES);
 				const structuredContent = {
@@ -739,15 +764,18 @@ export function createBashToolDefinition(
 					wall_time_seconds: Math.round((Date.now() - startedAt) / 100) / 10,
 				};
 				if (exitCode !== 0) {
+					// A name the user's interactive shell defines but this command could not run gets one line each.
+					const missing = (await shellStartup?.explain(command, snapshot.content, exitCode)) ?? [];
+					const status = [`Command exited with code ${exitCode}`, ...missing].join("\n");
 					return {
-						content: [{ type: "text", text: appendStatus(outputText, `Command exited with code ${exitCode}`) }],
+						content: [{ type: "text", text: withShellNotice(appendStatus(outputText, status)) }],
 						details: { ...withTiming(details), exitCode },
 						isError: true,
 						structuredContent,
 					};
 				}
 				return {
-					content: [{ type: "text", text: outputText }],
+					content: [{ type: "text", text: withShellNotice(outputText) }],
 					details: withTiming(details),
 					structuredContent,
 				};
