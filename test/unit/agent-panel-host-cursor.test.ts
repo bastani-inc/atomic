@@ -204,10 +204,18 @@ const rowsFrom = (from: number, to: number) => Array.from({ length: to - from },
 
 /** The same panel drawn in the host's own process, as without an engine: it moves its own cursor. */
 async function localPanel(
-	items: AgentPanelItem[],
-): Promise<{ paint(): string[]; key(data: string): void; close(): void }> {
+	initial: AgentPanelItem[],
+): Promise<{ paint(): string[]; key(data: string): void; set(items: AgentPanelItem[]): void; close(): void }> {
+	let items = initial;
+	const listeners = new Set<() => void>();
 	const hub = new AgentPanelSourceHub();
-	hub.register({ items: () => items, subscribe: () => () => {} });
+	hub.register({
+		items: () => items,
+		subscribe: (listener) => {
+			listeners.add(listener);
+			return () => listeners.delete(listener);
+		},
+	});
 	const session = { extensionRunner: { getAgentPanelSourceHub: () => hub } };
 	let panel: { handleInput(data: string): void; render(width: number): string[] } | undefined;
 	let finish = () => {};
@@ -234,6 +242,10 @@ async function localPanel(
 	return {
 		paint: () => panel!.render(100).map((line) => stripVTControlCharacters(line).trimEnd()),
 		key: (data) => panel!.handleInput(data),
+		set(next) {
+			items = next;
+			for (const listener of [...listeners]) listener();
+		},
 		close: () => finish(),
 	};
 }
@@ -484,6 +496,34 @@ describe("the focused agent panel the host moves the cursor in", () => {
 			assert.equal(painted.filter((line) => line.startsWith(">")).join(), `>${at(1, 5)}`);
 		} finally {
 			p.dispose();
+		}
+	});
+
+	test("a row whose state, time, tokens or task change is drawn anew, as the in-process panel draws it", async () => {
+		let rows: AgentPanelItem[] = [run("run:build"), run("run:lint"), run("run:tests"), run("run:docs")];
+		const p = await panelPipe(rows);
+		const local = await localPanel(rows);
+		const steps: ((row: AgentPanelItem) => AgentPanelItem)[] = [
+			(row) => (row.id === "run:build" ? { ...row, state: "input" } : row),
+			(row) => (row.id === "run:lint" ? { ...row, tokens: 12_345 } : row),
+			(row) => (row.id === "run:tests" ? { ...row, state: "stopped" } : row),
+			(row) => (row.id === "run:docs" ? { ...row, elapsedMs: 75_000 } : row),
+			(row) => (row.id === "run:docs" ? { ...row, task: "write the release notes", queued: 3 } : row),
+			(row) => (row.id === "run:build" ? { ...row, state: "waiting", waitingOn: "lint" } : row),
+		];
+		try {
+			await p.key(DOWN);
+			local.key(DOWN);
+			for (const [index, step] of steps.entries()) {
+				rows = rows.map(step);
+				p.set(rows);
+				local.set(rows);
+				await sleep(5);
+				assert.deepEqual(await p.paint(), local.paint(), `after change ${index + 1}`);
+			}
+		} finally {
+			p.dispose();
+			local.close();
 		}
 	});
 });

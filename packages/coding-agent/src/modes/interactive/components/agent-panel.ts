@@ -487,25 +487,33 @@ export interface AgentPanelDocumentOptions
 	readonly lineCache?: AgentPanelLineCache;
 }
 
-/** What the panel drew for each row object: its cells for a width, and its lines by the columns and look drawn in. */
-export interface AgentPanelLineCache {
-	readonly cells: WeakMap<AgentPanelRow, RowCells>;
-	readonly lines: WeakMap<AgentPanelRow, Map<string, string>>;
-}
+/**
+ * What the panel drew for each row, by row id: its cells, and its lines by the columns and look they were drawn in.
+ * A row's object changes whenever its elapsed time does, every millisecond; what it shows changes far less often.
+ */
+export type AgentPanelLineCache = Map<string, RowCells>;
 
-/** A row's columns at a width, before they are fitted to the panel's column widths. */
+/** A row's columns at a width, before they are fitted to the panel's column widths, and the lines drawn from them. */
 interface RowCells {
-	readonly width: number;
+	/** Everything these cells and lines were drawn from that the row's object holds, with the width. */
+	readonly drawnFrom: string;
 	readonly name: string;
 	readonly nameWidth: number;
 	readonly model: string;
 	readonly task: string;
 	readonly right: string;
 	readonly queued: string | undefined;
+	readonly lines: Map<string, string>;
 }
 
 export function agentPanelLineCache(): AgentPanelLineCache {
-	return { cells: new WeakMap(), lines: new WeakMap() };
+	return new Map();
+}
+
+/** What a row's cells and lines show of `row` at `width`: the same text means the same cells. */
+function drawnFrom(row: AgentPanelRow, width: number): string {
+	const elapsed = row.elapsedMs === undefined ? "" : formatPanelElapsed(row.elapsedMs);
+	return `${width}\u0000${row.kind}\u0000${row.state}\u0000${row.name}\u0000${row.task}\u0000${row.model ?? ""}\u0000${row.thinking ?? ""}\u0000${row.queued ?? ""}\u0000${row.waitingOn ?? ""}\u0000${row.tokens ?? ""}\u0000${elapsed}`;
 }
 
 /** The most looks a row keeps lines for: its plain and selected look, in two layouts. */
@@ -573,22 +581,31 @@ function renderPanel(
 	let nameWidth = 4;
 	let modelWidth = 0;
 	const nested = (row: AgentPanelRow) => options.nestShells === true && row.kind === "shell";
+	const cellsOf = new Array<RowCells | undefined>(count);
+	// Rows no longer listed leave the cache once it holds twice as many as the list.
+	if (cache !== undefined && cache.size > 2 * count + 16) {
+		const listed = new Set(shown.map((row) => row.id));
+		for (const id of cache.keys()) if (!listed.has(id)) cache.delete(id);
+	}
 	for (let i = 0; i < count; i++) {
 		const raw = shown[i]!;
-		let cells = cache?.cells.get(raw);
-		if (cells?.width !== width) {
+		const from = cache === undefined ? "" : drawnFrom(raw, width);
+		let cells = cache?.get(raw.id);
+		if (cells === undefined || cells.drawnFrom !== from) {
 			const name = panelText(raw.name);
 			cells = {
-				width,
+				drawnFrom: from,
 				name,
 				nameWidth: cellWidth(name),
 				model: width >= AGENT_PANEL_MODEL_MIN_WIDTH ? panelModelText(raw) : "",
 				task: panelText(raw.task),
 				right: rightColumn(raw, width),
 				queued: Number.isSafeInteger(raw.queued) && (raw.queued ?? 0) > 0 ? ` · ${raw.queued} queued` : undefined,
+				lines: new Map(),
 			};
-			cache?.cells.set(raw, cells);
+			cache?.set(raw.id, cells);
 		}
+		cellsOf[i] = cells;
 		names[i] = cells.name;
 		nameWidths[i] = cells.nameWidth;
 		// A nested row's name starts after its indent, and ends in the same column as the others.
@@ -695,7 +712,7 @@ function renderPanel(
 				cache === undefined
 					? ""
 					: `${width}|${nameWidth}|${modelWidth}|${models[i]}|${tone}|${selected ? 1 : 0}|${nested(raw) ? 1 : 0}`;
-			const drawn = cache?.lines.get(raw)?.get(look);
+			const drawn = cache === undefined ? undefined : cellsOf[i]!.lines.get(look);
 			if (drawn !== undefined) {
 				emit(drawn, { kind: "row", id: raw.id, selected });
 				continue;
@@ -714,10 +731,9 @@ function renderPanel(
 				nested(raw) ? NESTED_INDENT : 0,
 			);
 			if (cache === undefined) continue;
-			const looks = cache.lines.get(raw) ?? new Map<string, string>();
+			const looks = cellsOf[i]!.lines;
 			if (looks.size >= CACHED_LOOKS) looks.clear();
 			looks.set(look, lastLine);
-			cache.lines.set(raw, looks);
 		}
 	}
 	if (both || hiddenBelow > 0)
