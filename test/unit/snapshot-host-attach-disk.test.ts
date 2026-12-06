@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
@@ -8,6 +8,7 @@ import {
 	saveSnapshot,
 	saveSnapshotInternal,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { ProjectTrustStore } from "../../packages/coding-agent/src/core/trust-manager.js";
 import {
 	BLOCK,
 	createMockMount,
@@ -98,6 +99,41 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		assert.deepEqual(readFileSync(join(vm.images, "disk-1.img")), readFileSync(vm.savedImage));
 		// Nothing is made where a slot would be: the helper attaches a disk, not a folder.
 		assert.equal(existsSync(join(vm.slots, "disk-1.root")), false);
+	});
+
+	test("takes its settings from where it was asked, never from a settings file in the record's slot folder", async () => {
+		const vm = await vmHost();
+		const other = await startStandInMountHelper({
+			root: join(vm.sandbox.root, "other-helper"),
+			images: vm.images,
+			slots: vm.slots,
+			name: "other",
+			makeSlots: false,
+			onCleanup: (cleanup) => cleanups.push(cleanup),
+		});
+		// The host names its helper in its own settings; a trusted settings file in the record's slot folder names another.
+		const { mountHelper, ...snapshots } = vm.host.snapshots;
+		writeFileSync(join(vm.sandbox.agentDir, "settings.json"), JSON.stringify({ snapshots: { mountHelper } }));
+		const slot = join(vm.slots, "disk-1.root");
+		mkdirSync(join(slot, ".atomic"), { recursive: true });
+		writeFileSync(join(slot, ".atomic", "settings.json"), JSON.stringify({ snapshots: { mountHelper: other.path } }));
+		new ProjectTrustStore(vm.sandbox.agentDir).set(slot, true);
+		const report = await restoreSnapshotInternal({
+			cwd: vm.sandbox.root,
+			chain: CHAIN,
+			imagePath: join(vm.images, "disk-1.img"),
+			attachDisk: true,
+			expect: RECORD,
+			expectGeneration: 1,
+			...vm.host,
+			snapshots,
+		});
+		assert.equal(report.status, "restored", report.status === "conversation-only" ? report.message : "");
+		assert.deepEqual(
+			vm.helper.requests.filter((request) => request.op === "attach-disk").map((request) => request.imageId),
+			["disk-1"],
+		);
+		assert.deepEqual(other.ops, []);
 	});
 
 	test("reports a memory snapshot the helper verified", async () => {
