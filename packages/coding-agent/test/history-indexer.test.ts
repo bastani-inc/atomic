@@ -501,7 +501,7 @@ describe("the history search indexer", () => {
 		const missing = await run("--storage", JSON.stringify({ path: join(dir, "none.sqlite") }));
 		assert.equal(missing.code, 0);
 		assert.deepEqual(missing.out, [`${join(dir, "none.sqlite")} does not exist yet, so there is nothing to index.`]);
-		assert.equal((await run("extra")).code, 1);
+		assert.equal((await run("extra")).code, 2, "a usage mistake");
 	});
 
 	it("indexes what this process writes within a second of the write, without a search", async () => {

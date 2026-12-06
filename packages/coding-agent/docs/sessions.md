@@ -277,7 +277,7 @@ A search also reads the entries that the index doesn't cover yet, so a lack of c
 
 #### How the index stays current {#how-the-index-stays-current}
 
-- **New entries:** An interactive Atomic session indexes each entry it saves about a tenth of a second after it saves it.
+- **New entries:** An interactive Atomic session indexes each entry it saves about a tenth of a second after it saves it. Sessions that `atomic -p`, RPC, or the SDK run don't index what they save: the catch-up in an interactive session indexes those entries later, or run `atomic storage index` after a batch of scripted runs.
 - **Older sessions:** One interactive Atomic session at a time catches up the sessions that the index doesn't cover yet, the most recently modified first. A lease in the store decides which session does this, so on a shared PostgreSQL database one session across all machines does it. After a restart, the catch-up continues where it stopped.
 - **Your session, far behind:** When your session saves entries while its own index lags by more than 4,096 entries, the catch-up indexes your session before older ones.
 - **PostgreSQL roles:** The owner role creates the lease's table when it opens the database or runs `atomic storage migrate`. Until then, sessions that connect with a runtime role index only the entries they save.
@@ -285,7 +285,7 @@ A search also reads the entries that the index doesn't cover yet, so a lack of c
 
 #### How the catch-up stays out of your way {#catch-up-pacing}
 
-The catch-up of older sessions runs at low priority, and slows down further while your session or the machine is busy, so it doesn't slow your work. Indexing the entries your session saves isn't slowed down.
+The catch-up of older sessions runs at low priority, and slows down further while your session or the machine is busy, so it doesn't slow your work. Indexing the entries that your interactive session saves isn't slowed down.
 
 The catch-up paces itself by cost, as PostgreSQL's autovacuum does. It adds up the cost of each write it makes, and each time the total reaches 200, it sleeps. Listing a page of the sessions it has yet to index costs a full 200. The following constants in `history-catch-up-pacing.ts` set the pace:
 

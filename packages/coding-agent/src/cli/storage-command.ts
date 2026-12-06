@@ -118,9 +118,9 @@ Commands:
            after writing part of it, it names what was and was not written; run it again to finish.
   index    Index every session the history search index does not cover yet, the sessions modified
            most recently first, then print how much of the history it covers. A search of an indexed
-           session reads only the entries that can match. Running Atomic sessions index what they
-           write as they write it and catch up older sessions in the background, so this only
-           finishes that work now. Sessions stay usable meanwhile; Ctrl+C stops it, keeping what it
+           session reads only the entries that can match. Interactive Atomic sessions index what they
+           save as they save it and catch up older sessions in the background, so this only finishes
+           that work now; sessions run with -p, RPC or the SDK are indexed by that catch-up or by this. Sessions stay usable meanwhile; Ctrl+C stops it, keeping what it
            indexed, and the next run goes on from there. Progress goes to stderr, at most every 10 s.
            index status: show how much of the history the index covers and whether a running Atomic
            session is indexing the rest. JSONL and in-memory storage keep no index.
@@ -569,8 +569,16 @@ async function joinStorage(
 export async function runStorageCommand(args: readonly string[], options: StorageCommandOptions): Promise<number> {
 	const log = options.log ?? ((line: string) => console.log(line));
 	const error = options.error ?? ((line: string) => console.error(line));
+	let command: StorageCommand;
 	try {
-		const command = parseStorageCommand(args);
+		command = parseStorageCommand(args);
+	} catch (caught) {
+		if (!(caught instanceof StorageCommandError)) throw caught;
+		// A usage mistake: an unknown command or option, or a missing or malformed argument.
+		error(caught.message);
+		return 2;
+	}
+	try {
 		if (command.kind === "help") {
 			log(HELP);
 			return 0;
