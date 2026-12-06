@@ -13,6 +13,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "@bastani/atomic-tui";
+import { renderContextWithLastComponent } from "../../../core/extensions/render-context.js";
 import type { ToolDefinition, ToolRenderContext, ToolRenderers } from "../../../core/extensions/types.ts";
 import type { TaskId, TaskRecord } from "../../../core/tasks/contracts.js";
 import { isBuiltinToolCallRenderer, isBuiltinToolResultRenderer } from "../../../core/tools/builtin-renderers.js";
@@ -218,32 +219,35 @@ export class ToolExecutionComponent extends Container {
 		return this.toolDefinition.renderShell ?? this.builtInToolDefinition.renderShell ?? "default";
 	}
 
-	private getRenderContext(lastComponent: Component | undefined): ToolRenderContext {
-		return {
-			args: this.args,
-			toolCallId: this.toolCallId,
-			invalidate: () => {
-				if (this.disposed) return;
-				this.invalidate();
-				this.ui.requestRender();
+	/** A render context whose `lastComponent` the caller forgets once the render call returns (#7111). */
+	private getRenderContext(lastComponent: Component | undefined): { context: ToolRenderContext; forget(): void } {
+		return renderContextWithLastComponent(
+			{
+				args: this.args,
+				toolCallId: this.toolCallId,
+				invalidate: () => {
+					if (this.disposed) return;
+					this.invalidate();
+					this.ui.requestRender();
+				},
+				state: this.rendererState,
+				cwd: this.cwd,
+				executionStarted: this.executionStarted,
+				argsComplete: this.argsComplete,
+				isPartial: this.isPartial,
+				expanded: this.expanded,
+				showImages: this.showImages,
+				isError: this.result?.isError ?? false,
+				durationMs: this.isPartial ? undefined : (this.result?.durationMs ?? this.elapsedMs),
+				outputPad: this.outputPad,
+				getTaskRecord: this.taskRecordReader,
+				getElapsedMs: () => this.currentElapsedMs(),
+				getToolDefinition: this.toolRendererReader,
+				keyText,
+				keyHint,
 			},
 			lastComponent,
-			state: this.rendererState,
-			cwd: this.cwd,
-			executionStarted: this.executionStarted,
-			argsComplete: this.argsComplete,
-			isPartial: this.isPartial,
-			expanded: this.expanded,
-			showImages: this.showImages,
-			isError: this.result?.isError ?? false,
-			durationMs: this.isPartial ? undefined : (this.result?.durationMs ?? this.elapsedMs),
-			outputPad: this.outputPad,
-			getTaskRecord: this.taskRecordReader,
-			getElapsedMs: () => this.currentElapsedMs(),
-			getToolDefinition: this.toolRendererReader,
-			keyText,
-			keyHint,
-		};
+		);
 	}
 
 	private createCallFallback(): Component {
@@ -571,12 +575,15 @@ export class ToolExecutionComponent extends Container {
 			call = new Text(presentation.title, 0, 0);
 			this.callRendererComponent = undefined;
 		} else if (callRenderer) {
+			const { context, forget } = this.getRenderContext(this.callRendererComponent);
 			try {
-				call = callRenderer(this.args, theme, this.getRenderContext(this.callRendererComponent));
+				call = callRenderer(this.args, theme, context);
 				this.callRendererComponent = call;
 			} catch {
 				this.callRendererComponent = undefined;
 				call = new Text(theme.fg("toolTitle", theme.bold(this.toolName)), 0, 0);
+			} finally {
+				forget();
 			}
 		} else call = this.createCallFallback();
 		let details: Component | undefined;
@@ -585,17 +592,20 @@ export class ToolExecutionComponent extends Container {
 			this.resultRendererComponent = details;
 		} else if (this.result) {
 			if (resultRenderer) {
+				const { context, forget } = this.getRenderContext(this.resultRendererComponent);
 				try {
 					details = resultRenderer(
 						{ content: this.result.content, details: this.result.details, terminate: this.result.terminate },
 						{ expanded: this.expanded, isPartial: this.isPartial },
 						theme,
-						this.getRenderContext(this.resultRendererComponent),
+						context,
 					);
 					this.resultRendererComponent = details;
 				} catch {
 					this.resultRendererComponent = undefined;
 					details = new Text(theme.fg("warning", "Result renderer failed"), 0, 0);
+				} finally {
+					forget();
 				}
 			} else details = this.createResultFallback();
 		}

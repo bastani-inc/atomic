@@ -639,7 +639,7 @@ atomic.registerTool({
 
 - `args`: Current tool call arguments.
 - `state`: Shared row-local state across `renderCall` and `renderResult`.
-- `lastComponent`: Previously returned component for that slot, if any.
+- `lastComponent`: Previously returned component for that slot, if any. Read it during the call: once the call returns, the context no longer holds it, so a component you return can keep `context` without keeping every component drawn before it.
 - `invalidate()`: Requests a rerender of this tool row.
 - `toolCallId`, `cwd`, `executionStarted`, `argsComplete`, `isPartial`, `expanded`, `showImages`, and `isError`.
 - `durationMs`: Recorded execution time of the final result (`undefined` while running, when skipped, or on older saved results).
@@ -722,7 +722,7 @@ Follow these practices for fast, predictable tool renderers:
 - Use `Text` with padding `(0, 0)` because the default `Box` adds padding.
 - Handle `isPartial` for streaming progress and `expanded` for details on demand (`Ctrl+O` switches all blocks; clicking switches one block).
 - Read `context.args` in `renderResult` instead of copying arguments into `context.state`.
-- Reuse `context.lastComponent` when updating the same component across renders.
+- Reuse `context.lastComponent` when updating the same component across renders. Read it before you return; later reads see `undefined`.
 - Use `renderShell: "self"` only when you need custom outer framing, padding, and background.
 
 ### Fallback
