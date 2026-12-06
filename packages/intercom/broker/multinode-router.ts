@@ -1,7 +1,6 @@
 import { OFFLINE_SESSION_TARGET } from "./held-reply-targets.js";
 import { createHash, randomUUID } from "node:crypto";
 import { hostname } from "node:os";
-import { isStorageTransientError, isStorageWriteLockTimeoutError } from "@bastani/atomic/storage";
 import { normalizeGroup } from "../group.js";
 import { isAgentRecipient, NON_AGENT_RECIPIENT_REFUSAL, TERMINAL_CHILD_ASK_REFUSAL } from "../recipient-purpose.js";
 import {
@@ -999,10 +998,16 @@ function offlineHost(hostBrokerId: string | undefined): Pick<OutboxEnqueueReques
 /**
  * Whether a failed outbox enqueue shows that it wrote no row: the database refused it before it applied anything, or it
  * never got the write lock. Any other failure, such as a connection lost while the commit was on its way, may have
- * written the row.
+ * written the row. The broker loads no package, so it knows the storage errors by name, as the storage module's own
+ * guards know a copy of them from another module instance.
  */
 function enqueueWroteNothing(error: unknown): boolean {
-	return (isStorageTransientError(error) && error.outcome === "not-applied") || isStorageWriteLockTimeoutError(error);
+	if (!(error instanceof Error)) return false;
+	const { outcome, code } = error as { readonly outcome?: unknown; readonly code?: unknown };
+	return (
+		(error.name === "StorageTransientError" && outcome === "not-applied") ||
+		(error.name === "StorageWriteLockTimeoutError" && code === "write-lock-timeout")
+	);
 }
 
 function queuedFrame(messageId: string, attemptId: string | undefined, position: number): BrokerOutboundFrame {
