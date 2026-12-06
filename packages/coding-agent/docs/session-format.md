@@ -4,7 +4,7 @@ sidebarTitle: "Session format"
 description: "Format-4 JSONL session schema, message and entry types, context rebuilding rules, and the SessionManager API."
 ---
 
-This reference describes format-4 JSONL files used by explicit JSONL stores and session exports. Sessions default to local SQLite; see [Session storage](/sessions#session-storage), [Storage](/storage), and [SDK session storage](/sdk/storage) to choose or open a store.
+This reference describes format-4 JSONL files used by explicit JSONL stores and session exports. Use it when you read or write session files yourself, open a `JsonlSessionStore`, or call `SessionManager` from the SDK. Sessions default to local SQLite; see [Session storage](/sessions#session-storage), [Storage](/storage), and [SDK session storage](/sdk/storage) to choose or open a store.
 
 In JSONL, each line is a JSON object with a `type` field. Session entries form a tree through `id` and `parentId`.
 
@@ -21,8 +21,14 @@ JSONL stores use one of two directory layouts depending on `exactDirectory`:
 ```
 
 - **Flat layout (`exactDirectory: true`).** `sessions.storage.dir`, `--session-dir`, `ATOMIC_SESSIONS_STORAGE`, SDK `{ kind: "jsonl", dir }`, `SessionManager` string-directory overloads, and `JsonlSessionStore.open(dir, { exactDirectory: true })` write files directly inside `<dir>` and do not scan subdirectories.
-- **Nested layout (`exactDirectory: false`).** Legacy `~/.atomic/agent/sessions` and direct `JsonlSessionStore.open(dir)` calls (where `exactDirectory` defaults to `false`) group files into a per-project subdirectory named `--<encoded-cwd>--<cwd-hash>`. Both parts come from the resolved working directory, lowercased on Windows so that every spelling of one directory gets one folder. `<encoded-cwd>` is that path without its leading separator, with `/`, `\` and `:` replaced by `-`; the name keeps at most its first 160 UTF-8 bytes. `<cwd-hash>` is the first 12 hex characters of the path's SHA-256, so `/work/a-b`, `/work/a/b` and `/work/a:b` get separate folders. A symlink and its target are separate paths, so they get separate folders. `getDefaultSessionDirPath(cwd)` returns this folder under `~/.atomic/agent/sessions`.
-- **Folders from earlier versions.** Earlier versions named the folder `--<encoded-cwd>--` from the path as spelled, uncut and with its case, which distinct working directories could share, or `--<sha256-of-cwd>--` when that name was longer than 180 bytes. Their files stay where they are and remain readable. A nested store reads every project folder and filters sessions by their recorded `cwd`. `SessionManager.list(cwd, dir)`, `continueRecent(cwd, dir)` and `findById(cwd, id, dir)` with `dir` set to `getDefaultSessionDirPath(cwd)` also read the earlier `--<encoded-cwd>--` folder, keeping only sessions recorded for `cwd`.
+- **Nested layout (`exactDirectory: false`).** The legacy `~/.atomic/agent/sessions` folder and direct `JsonlSessionStore.open(dir)` calls (where `exactDirectory` defaults to `false`) keep each project's files in a subdirectory named `--<encoded-cwd>--<cwd-hash>`, such as `--work-a-b--812eaaeb954a` for `/work/a-b`. Both parts come from the resolved working directory, lowercased on Windows, so every spelling of one directory gets one folder:
+  - `<encoded-cwd>` is that path without its leading separator, with `/`, `\`, and `:` replaced by `-` and cut to at most 160 UTF-8 bytes.
+  - `<cwd-hash>` is the first 12 hex characters of the path's SHA-256, so `/work/a-b`, `/work/a/b`, and `/work/a:b` get separate folders.
+
+  A symlink and its target are separate paths, so they get separate folders. `getDefaultSessionDirPath(cwd)` returns the folder of `cwd` under `~/.atomic/agent/sessions`; call it instead of building the name yourself.
+- **Folders from earlier versions.** Earlier versions named a project folder `--<encoded-cwd>--` from the path as spelled, with no length limit, so distinct working directories could share it. A nested store used `--<sha256-of-cwd>--` instead when that name was longer than 180 bytes. These folders and their files stay where they are:
+  - A nested store reads every project folder and filters sessions by their recorded `cwd`.
+  - `SessionManager.list(cwd, dir)`, `continueRecent(cwd, dir)`, and `findById(cwd, id, dir)` with `dir` set to `getDefaultSessionDirPath(cwd)` also read the earlier `--<encoded-cwd>--` folder. `SessionManager.list(cwd, dir)` lists only sessions recorded for `cwd`, from every folder it reads.
 
 Do not mix both layouts on the same directory. Files stored in project folders are invisible to `exactDirectory: true` stores. In both layouts, each filename combines the session creation timestamp and the 64-character hex SHA-256 hash of the session ID.
 
