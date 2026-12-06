@@ -41,6 +41,12 @@ async function callDirect(h: Harness, args: Parameters<typeof fauxToolCall>[1], 
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+/** The status line of a child that is live: starting until its first turn, then running (see the start-gated tests). */
+function liveIdentity(childId: string, ids: string): RegExp {
+	const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	return new RegExp(`- childId ${literal(childId)} \\(worker, (?:starting|running)\\) · ${literal(ids)}`);
+}
+
 test("a group: true batch reports the one auto-generated group its children joined, at launch and in status", async () => {
 	release = Promise.withResolvers<void>();
 	const h = await createHarness({
@@ -97,11 +103,12 @@ test("a direct launch names its child id and group, and status by that child id 
 		const firstTask: string = launch.observation.taskId;
 
 		const starting = await callDirect(h, { action: "status", id: launch.childId });
-		assert.ok(
-			starting.includes(
-				`- childId ${launch.childId} (worker, running) · taskId ${firstTask} · intercomTarget ${launch.intercomTarget} · intercomGroup reviewers`,
-			),
+		assert.match(
 			starting,
+			liveIdentity(
+				launch.childId,
+				`taskId ${firstTask} · intercomTarget ${launch.intercomTarget} · intercomGroup reviewers`,
+			),
 		);
 
 		await callDirect(h, { action: "pause", id: launch.childId });
@@ -110,11 +117,12 @@ test("a direct launch names its child id and group, and status by that child id 
 		assert.ok(secondTask && secondTask !== firstTask, resumed);
 
 		const current = await callDirect(h, { action: "status", id: launch.childId });
-		assert.ok(
-			current.includes(
-				`- childId ${launch.childId} (worker, running) · taskId ${secondTask} · intercomTarget ${launch.intercomTarget} · intercomGroup reviewers`,
-			),
+		assert.match(
 			current,
+			liveIdentity(
+				launch.childId,
+				`taskId ${secondTask} · intercomTarget ${launch.intercomTarget} · intercomGroup reviewers`,
+			),
 		);
 		assert.ok(!current.includes(`taskId ${firstTask}`), current);
 
@@ -167,11 +175,12 @@ test("status by a task id names the child that runs as it now, never an older ch
 		await earlier("0e0e0e01", taskId);
 
 		const current = await callDirect(h, { action: "status", id: taskId });
-		assert.ok(
-			current.includes(
-				`- childId ${launch.childId} (worker, running) · taskId ${taskId} · intercomTarget ${launch.intercomTarget} · intercomGroup current-team`,
-			),
+		assert.match(
 			current,
+			liveIdentity(
+				launch.childId,
+				`taskId ${taskId} · intercomTarget ${launch.intercomTarget} · intercomGroup current-team`,
+			),
 		);
 		assert.doesNotMatch(current, /0e0e0e01|earlier-team/);
 		const [host] = JSON.parse(current.split("\n").at(-1)!);

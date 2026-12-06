@@ -11,6 +11,7 @@ import {
 import { subagentChildIdOfPath } from "../inprocess/control-registry.js";
 import { inheritedIntercomGroup } from "../shared/intercom-group.js";
 import type { SubagentAttemptReason } from "./attempt-notice.js";
+import { subagentStartStatus } from "../shared/start-progress.js";
 import {
 	isLiveOwnerlessChild,
 	isQueuedOwnerlessChild,
@@ -540,7 +541,12 @@ export async function subagentStatusChildren(ctx: ExtensionContext, id?: string)
 		const tree = saved && hasManagedWorktree(saved) && saved.taskId === record.taskId ? saved : undefined;
 		let state: string;
 		if (tree && finishingWorktreeStatus(tree)) state = "finishing";
-		else if ("ownerSessionId" in record) state = isQueuedSubagentChild(record.taskId) ? "starting" : "running";
+		// A child that has not started its first turn is starting, never merely running.
+		else if ("ownerSessionId" in record)
+			state =
+				isQueuedSubagentChild(record.taskId) || subagentStartStatus(record.taskId) !== undefined
+					? "starting"
+					: "running";
 		else if (record.state === "running")
 			state = subagentChildRestoring(owner, record.childId) ? "starting" : "awaiting-resume";
 		else if (stoppedAs(record) || record.terminalStatus === "interrupted") state = "awaiting-resume";

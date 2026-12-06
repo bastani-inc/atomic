@@ -362,6 +362,7 @@ async function childIdentity(
 			child.taskId && `taskId ${child.taskId}`,
 			child.intercomTarget && `intercomTarget ${child.intercomTarget}`,
 			child.intercomGroup && `intercomGroup ${child.intercomGroup}`,
+			child.resumeCall && `resume it with { action: "resume", id: "${child.childId}", message? }`,
 		]
 			.filter(Boolean)
 			.join(" · "),

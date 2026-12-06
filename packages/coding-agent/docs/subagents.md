@@ -201,7 +201,7 @@ subagent({ action: "status", id: "CHILD_ID" });
 Replace the following:
 
 - `TASK_ID`: The `taskId` returned by the launch or by the latest `status` (for example `task-1-0-2`).
-- `CHILD_ID`: The `childId` returned by the launch (for example `1a2b3c4d:0`). `status` with a child ID lists the subagent's current `taskId`, `intercomTarget`, and `intercomGroup` under **Children**.
+- `CHILD_ID`: The `childId` returned by the launch (for example `1a2b3c4d:0`). `status` with a child ID lists the subagent under **Children** with its state (for example `starting`, `running`, or `completed`), its current `taskId`, `intercomTarget`, and `intercomGroup`, and the `resume` call when it can be resumed. It reads the subagent's saved records, so it answers while the subagent starts and after you reopen the session.
 
 Keep these launch and wait behaviors in mind:
 
