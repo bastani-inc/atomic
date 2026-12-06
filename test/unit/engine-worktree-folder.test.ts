@@ -22,6 +22,8 @@ const state = vi.hoisted(() => ({
 	mountCheckWaits: undefined as Promise<void> | undefined,
 	/** Called when the next question what is mounted is asked. */
 	onMountCheck: undefined as (() => void) | undefined,
+	/** Whether asking the controller what is mounted fails. */
+	mountCheckFails: false,
 }));
 
 vi.mock("../../packages/coding-agent/src/utils/interactive-engine-env.ts", async (importOriginal) => ({
@@ -68,6 +70,7 @@ afterEach(async () => {
 	state.mountedImage = undefined;
 	state.mountCheckWaits = undefined;
 	state.onMountCheck = undefined;
+	state.mountCheckFails = false;
 });
 
 function tempDir(prefix: string): string {
@@ -238,6 +241,7 @@ async function handlerFor(
 						const wait = state.mountCheckWaits;
 						state.mountCheckWaits = undefined;
 						if (wait !== undefined) await wait;
+						if (state.mountCheckFails) throw new Error("the mount table can't be read");
 						return mountPoint === cwd ? state.mountedImage : undefined;
 					},
 				}
@@ -885,6 +889,20 @@ describe("the terminal UI stepping out of the worktree while files are restored"
 		assert.deepEqual(watching, ["pause"]);
 		assert.equal(warnings.length, 1);
 		assert.match(warnings[0]!, /atomic snapshots restore --chain c --into /u);
+	});
+
+	test("when Atomic can't check that the worktree is mounted again, it gives the mount command and leaves git watching off", async () => {
+		const { folder, inside } = worktree();
+		process.chdir(inside);
+		const { mode, watching, warnings } = await terminalUi(folder, "in-process");
+
+		await outsideWorktreeWhileRestoring(mode, async () => {
+			state.mountCheckFails = true;
+		});
+
+		assert.deepEqual(watching, ["pause"]);
+		assert.equal(warnings.length, 1);
+		assert.match(warnings[0]!, /can't confirm that the worktree at .* is mounted again/u);
 	});
 
 	test("a move that restored nothing and left the worktree unmounted still gets the mount command once", async () => {
