@@ -91,4 +91,59 @@ describe("history pattern workers in a built binary", () => {
 			["zephyr-meadow7 here"],
 		);
 	});
+
+	it("match on the engine thread when no worker can load the native engine, and say once which path the workers tried", async () => {
+		const executable = join(root, process.platform === "win32" ? "atomic.exe" : "atomic");
+		writeFileSync(executable, "");
+		Object.defineProperty(process, "execPath", { value: executable, configurable: true, writable: false });
+		runtime.compiled = true;
+		const { clearDeprecationWarningsForTests, setDeprecationWarningSink } = await import(
+			"../src/utils/deprecation.js"
+		);
+		const { openNodeSqliteDatabase } = await import("../src/core/storage/node-sqlite.js");
+		const { SqlSessionStore } = await import("../src/core/storage/session/sql-session-store.js");
+		const { SESSION_FORMAT_VERSION } = await import("../src/core/storage/session/types.js");
+		const { createHistoryRouter } = await import("../src/core/tools/history-protocol.js");
+		clearDeprecationWarningsForTests();
+		const warnings: string[] = [];
+		const stopWarnings = setDeprecationWarningSink((message) => warnings.push(message));
+		const raw = await openNodeSqliteDatabase(join(root, "sessions.sqlite"));
+		const store = await SqlSessionStore.open(raw);
+		try {
+			const cwd = join(root, "project");
+			const at = Date.parse("2026-11-01T00:00:00.000Z");
+			await store.create(
+				{ id: "s", version: SESSION_FORMAT_VERSION, createdAt: new Date(at).toISOString(), cwd },
+				["first line", "zephyr-meadow7 here", "last line"].map((text, index) => ({
+					type: "message" as const,
+					id: `e${index + 1}`,
+					parentId: index === 0 ? null : `e${index}`,
+					timestamp: new Date(at + index * 1000).toISOString(),
+					message: { role: "user" as const, content: text, timestamp: at + index * 1000 },
+				})),
+			);
+			const router = createHistoryRouter({ cwd, sessionStore: () => store, budget: { timeMs: 60_000 } });
+			for (let search = 0; search < 2; search++) {
+				const text = await router.search!("history://sessions/s", {
+					pattern: "zephyr-me\\w+",
+					ignoreCase: false,
+					literal: false,
+					contextBefore: 0,
+					contextAfter: 0,
+				});
+				assert.match(text ?? "", /^history:\/\/sessions\/s:2: zephyr-meadow7 here$/m);
+			}
+			assert.equal(warnings.length, 1, JSON.stringify(warnings));
+			assert.match(warnings[0]!, /engine's own thread/);
+			assert.ok(
+				warnings[0]!.includes(join(root, "node_modules", "@bastani", "atomic-natives")),
+				`the warning names the path the workers tried: ${warnings[0]}`,
+			);
+		} finally {
+			stopWarnings();
+			clearDeprecationWarningsForTests();
+			await store.close();
+			await raw.close();
+		}
+	});
 });
