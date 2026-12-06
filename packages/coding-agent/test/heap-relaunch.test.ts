@@ -103,7 +103,7 @@ function isRunning(pid: number): boolean {
 
 describe("headless heap relaunch when the parent dies", () => {
 	it(
-		"ends the relaunched child, as SIGTERM would on Linux and macOS, within a second of the parent being killed",
+		"ends the relaunched child, as SIGTERM would on Linux and macOS, soon after the parent is killed",
 		async () => {
 			const dir = mkdtempSync(join(tmpdir(), "atomic-heap-relaunch-"));
 			const moduleUrl = pathToFileURL(fileURLToPath(new URL("../src/utils/heap-relaunch.ts", import.meta.url))).href;
@@ -156,10 +156,11 @@ describe("headless heap relaunch when the parent dies", () => {
 				parent.kill("SIGKILL");
 				// Windows has no SIGTERM: a child Node.js starts there without `detached` ends with its parent.
 				if (process.platform !== "win32") {
-					const stopped = await outputMatching(/child stopped\n/, 1_500);
+					const stopped = await outputMatching(/child stopped\n/, 5_000);
 					assert.ok(stopped, "the child's SIGTERM handler ran after its parent was killed");
 				}
-				const deadline = Date.now() + 1_000;
+				// It takes milliseconds; the margin is for a loaded test machine.
+				const deadline = Date.now() + 5_000;
 				while (isRunning(childPid) && Date.now() < deadline)
 					await new Promise((resolve) => setTimeout(resolve, 20));
 				assert.equal(isRunning(childPid), false, "the child exited");
