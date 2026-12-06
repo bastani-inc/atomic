@@ -285,6 +285,11 @@ const WRITE_INDEX_DELAY_MS = 100;
  * after the sessions written before it, so it catches up while they keep theirs current.
  */
 const WRITE_TURN_ENTRIES = 4_096;
+/**
+ * The most sessions this process remembers having given a turn. A session it forgot that saves again has its next turn
+ * ahead, as a new session does.
+ */
+const TURNED_SESSIONS = 4_096;
 /** How long the catch-up waits after the last write this process saw before it goes on. */
 const BACKFILL_QUIET_MS = 1_000;
 /** How often a catch-up that finished, or that another process holds, looks again. */
@@ -360,8 +365,14 @@ export class HistoryIndexing {
 	private readonly holder = randomUUID();
 	/** What already failed and was reported. */
 	private readonly reported = new Set<string>();
-	/** Sessions written since they were last indexed. */
+	/** Sessions written since their last turn of indexing what they saved, in the order written. */
 	private readonly written = new Set<string>();
+	/** Sessions written that haven't had a turn yet, in the order written. */
+	private readonly fresh = new Set<string>();
+	/** The last {@link TURNED_SESSIONS} sessions this process gave a turn, the most recent last. */
+	private readonly turned = new Set<string>();
+	/** Whether the last turn went to a session's first. */
+	private firstTurnLast = false;
 	private lastWriteAt = Number.NEGATIVE_INFINITY;
 	private writeTimer: ReturnType<typeof setTimeout> | undefined;
 	private writeIndexing: Promise<void> | undefined;
@@ -418,14 +429,15 @@ export class HistoryIndexing {
 
 	private noteWritten(sessionId: string): void {
 		if (this.stopped) return;
-		this.written.add(sessionId);
+		(this.turned.has(sessionId) || this.written.has(sessionId) ? this.written : this.fresh).add(sessionId);
 		this.lastWriteAt = performance.now();
 		if (this.writeTimer !== undefined || this.writeIndexing !== undefined) return;
 		this.writeTimer = setTimeout(() => {
 			this.writeTimer = undefined;
 			this.writeIndexing = this.indexWritten().finally(() => {
 				this.writeIndexing = undefined;
-				if (this.written.size > 0 && !this.stopped) this.noteWritten(this.written.values().next().value!);
+				const next = this.fresh.values().next().value ?? this.written.values().next().value;
+				if (next !== undefined && !this.stopped) this.noteWritten(next);
 			});
 		}, WRITE_INDEX_DELAY_MS);
 		this.writeTimer.unref?.();
@@ -433,9 +445,8 @@ export class HistoryIndexing {
 
 	/** Indexes the sessions this process wrote. Never rejects. */
 	private async indexWritten(): Promise<void> {
-		while (this.written.size > 0 && !this.stopped) {
-			const sessionId = this.written.values().next().value!;
-			this.written.delete(sessionId);
+		while ((this.fresh.size > 0 || this.written.size > 0) && !this.stopped) {
+			const sessionId = this.nextTurn();
 			try {
 				const coverage = await this.index.coverage(sessionId, HISTORY_TEXT_FORMAT);
 				if (coverage === undefined) continue;
@@ -448,6 +459,23 @@ export class HistoryIndexing {
 				this.report("index a session this process wrote", error);
 			}
 		}
+	}
+
+	/**
+	 * The session whose turn is next: the earliest written that hasn't had a turn yet, but at most every other turn, so
+	 * a session written earlier and still behind, such as a parent session that many new subagent sessions report to,
+	 * goes on every second turn under a burst of new sessions. Otherwise the earliest written.
+	 */
+	private nextTurn(): string {
+		const first = this.fresh.size > 0 && (!this.firstTurnLast || this.written.size === 0);
+		const queue = first ? this.fresh : this.written;
+		const sessionId = queue.values().next().value!;
+		queue.delete(sessionId);
+		this.firstTurnLast = first;
+		this.turned.delete(sessionId);
+		this.turned.add(sessionId);
+		if (this.turned.size > TURNED_SESSIONS) this.turned.delete(this.turned.values().next().value!);
+		return sessionId;
 	}
 
 	/** Waits `ms`, or less when woken or stopped. */
