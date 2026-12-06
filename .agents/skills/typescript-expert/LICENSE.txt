@@ -16,7 +16,8 @@ Atomic modified the skill: it reordered the SKILL.md frontmatter and added prove
 re-aligned the SKILL.md migration table, and removed the unused sys and os imports from
 scripts/ts_diagnostic.py. Atomic also corrected the compiler examples and the bundled
 configuration, removed references to specialists it does not bundle, and updated the diagnostic
-to recognize npm workspaces and identify tools by their exact package names.
+to recognize npm workspaces and identify tools by their exact package names. It added a "Use when"
+clause to the description, which names the tasks the skill covers.
 
 Agentic Awesome Skills, LICENSE:
 

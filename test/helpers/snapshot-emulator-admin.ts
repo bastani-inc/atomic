@@ -233,3 +233,57 @@ export async function ensureMinioBucket(
 		throw new Error(`MinIO createBucket failed (${res.status}): ${await res.text()}`);
 	}
 }
+
+/** Enables default SSE-KMS (`aws:kms`) encryption on a MinIO bucket using native SigV4 (zero SDK). */
+export async function enableMinioBucketKmsDefault(
+	minioBaseUrl: string,
+	bucketName: string,
+	kmsMasterKeyId: string,
+	creds: { readonly accessKeyId?: string; readonly secretAccessKey?: string; readonly region?: string } = {},
+): Promise<void> {
+	const accessKeyId = creds.accessKeyId ?? "minioadmin";
+	const secretAccessKey = creds.secretAccessKey ?? "minioadmin";
+	const region = creds.region ?? "us-east-1";
+	const body =
+		`<?xml version="1.0" encoding="UTF-8"?>` +
+		`<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault>` +
+		`<SSEAlgorithm>aws:kms</SSEAlgorithm><KMSMasterKeyID>${kmsMasterKeyId}</KMSMasterKeyID>` +
+		`</ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>`;
+	const payloadHash = createHash("sha256").update(body, "utf8").digest("hex");
+	const rawUrl = `${minioBaseUrl.replace(/\/+$/u, "")}/${encodeURIComponent(bucketName)}?encryption=`;
+	const url = new URL(rawUrl);
+	const now = new Date();
+	const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/gu, "");
+	const dateStamp = amzDate.slice(0, 8);
+	const canonicalHeaders = `content-type:application/xml\nhost:${url.host}\nx-amz-content-sha256:${payloadHash}\nx-amz-date:${amzDate}\n`;
+	const signedHeaders = "content-type;host;x-amz-content-sha256;x-amz-date";
+	const canonicalRequest = ["PUT", url.pathname, "encryption=", canonicalHeaders, signedHeaders, payloadHash].join(
+		"\n",
+	);
+	const scope = `${dateStamp}/${region}/s3/aws4_request`;
+	const stringToSign = [
+		"AWS4-HMAC-SHA256",
+		amzDate,
+		scope,
+		createHash("sha256").update(canonicalRequest, "utf8").digest("hex"),
+	].join("\n");
+	const kDate = createHmac("sha256", `AWS4${secretAccessKey}`).update(dateStamp, "utf8").digest();
+	const kRegion = createHmac("sha256", kDate).update(region, "utf8").digest();
+	const kService = createHmac("sha256", kRegion).update("s3", "utf8").digest();
+	const kSigning = createHmac("sha256", kService).update("aws4_request", "utf8").digest();
+	const sig = createHmac("sha256", kSigning).update(stringToSign, "utf8").digest("hex");
+
+	const res = await fetch(rawUrl, {
+		method: "PUT",
+		headers: {
+			"content-type": "application/xml",
+			"x-amz-date": amzDate,
+			"x-amz-content-sha256": payloadHash,
+			authorization: `AWS4-HMAC-SHA256 Credential=${accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${sig}`,
+		},
+		body,
+	});
+	if (!res.ok) {
+		throw new Error(`MinIO putBucketEncryption failed (${res.status}): ${await res.text()}`);
+	}
+}

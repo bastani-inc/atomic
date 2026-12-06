@@ -270,7 +270,7 @@ export async function publishSnapshot(
 	const concurrency = options.concurrency ?? DEFAULT_PUBLISH_CONCURRENCY;
 	if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
 		throw new SnapshotStoreError({
-			code: "invalid-key",
+			code: "invalid-setting",
 			storageUrl: store.url,
 			operation: "publishSnapshot",
 			summary: `Invalid publishSnapshot concurrency value ${String(concurrency)}`,
@@ -503,7 +503,7 @@ export async function collectSnapshotStoreGarbage(
 	const graceSeconds = options.graceSeconds ?? DEFAULT_SNAPSHOT_GRACE_SECONDS;
 	if (!Number.isSafeInteger(graceSeconds) || graceSeconds < 0) {
 		throw new SnapshotStoreError({
-			code: "invalid-key",
+			code: "invalid-setting",
 			storageUrl: store.url,
 			operation: "collectGarbage",
 			summary: `Invalid graceSeconds value ${String(graceSeconds)}`,

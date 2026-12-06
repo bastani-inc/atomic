@@ -985,7 +985,7 @@ export default function (atomic: ExtensionAPI) {
 The call resolves with the server's `tools/call` result: `content` blocks, `structuredContent`, and `isError`. From a streamable HTTP server's result marked `isError`, Atomic keeps only the text blocks and `structuredContent`, with the credentials it sent removed, as it does from that server's JSON-RPC errors. The call follows these rules:
 
 - Your extension can call only the servers it registers or its package declares. Names that differ only in `-` and `_` are the same name, and the session's server of that name must be your own: another package that declared one first keeps it.
-- When a user or trusted-project `mcp.json` entry with the same normalized name takes the server's place, the call is refused, even when the entry points at the same endpoint. That entry holds the user's own configuration and credentials, which no package or extension was given. The model's calls still go to the entry. A user can let a package that their user settings install call a server of the global `mcp.json` with that file's `extensionAccess` (see [Let an extension call a server you configured](/mcp-servers#let-an-extension-call-a-server-you-configured)).
+- When a user or trusted-project `mcp.json` entry with the same normalized name takes the server's place, the call is refused, even when the entry points at the same endpoint. That entry holds your own configuration and credentials, which no package or extension receives. The model's calls still go to the entry. You can let a package installed in your user settings call a server in your global `mcp.json` with that file's `extensionAccess` (see [Let an extension call a server you configured](/mcp-servers#let-an-extension-call-a-server-you-configured)).
 - The tool's `exposure` and `toolExposure` don't apply: they decide what the model sees, not what your extension calls.
 - The call waits for the server's connection attempt, then fails as the model's call of the same tool would.
 - `signal` cancels the call, including the wait for the connection. The call then rejects with an error named `AbortError` and the message `MCP request aborted`, whatever the signal's reason.
@@ -1003,7 +1003,7 @@ Each refusal Atomic raises has a `code`. Branch on the code, not the message:
 | `McpSignInRequired` | The server needs a sign-in that Atomic doesn't hold. | `MCP server "NAME" requires sign-in. Run /mcp to sign in.`, or `Run /login PROVIDER to sign in.` for a server that uses a provider's credentials with `auth.provider` |
 | `McpRequestTimedOut` | The server didn't answer within its `timeout`. | `MCP request timed out after MSms`, for example `MCP request timed out after 60000ms` |
 
-In these messages, `NAME` is the server's name, `PATH` is your extension's path, `SOURCE` is your package's entry in `packages` of the user's settings, `PROVIDER` is the provider that `auth.provider` names, and `MS` is the server's timeout in milliseconds. When no grant can help, the second sentence of the `McpServerNotGranted` message says why instead: the server comes from the project's `mcp.json`, or your extension doesn't come from a package the user's settings install.
+In these messages, `NAME` is the server's name, `PATH` is your extension's path, `SOURCE` is your package's entry in `packages` of your user settings, `PROVIDER` is the provider that `auth.provider` names, and `MS` is the server's timeout in milliseconds. When no grant can help, the second sentence of the `McpServerNotGranted` message says why instead: the server comes from the project's `mcp.json`, or your extension doesn't come from a package installed in your user settings.
 
 A JSON-RPC error from the server carries the server's message, its numeric JSON-RPC `code`, and its `data`, with the credentials Atomic sent removed from each. A network failure carries the network's message and no `code`.
 
@@ -1014,7 +1014,7 @@ This scope stops an extension from reaching another extension's or package's ser
 Uncaught extension errors behave as follows:
 
 - Atomic logs uncaught errors in most event handlers and keeps the session open.
-- In interactive mode, an error thrown in `session_start` or `resources_discover` displays once with the extension's path and error while keeping the session open and the extension loaded. In print mode (`-p`), standalone RPC mode (`--mode rpc`), and SDK sessions, startup fails with `ExtensionStartupError` naming each failing extension.
+- In interactive mode, an error thrown in `session_start` or `resources_discover` appears once with the extension's path and error while keeping the session open and the extension loaded. In print mode (`-p`), standalone RPC mode (`--mode rpc`), and SDK sessions, startup fails with `ExtensionStartupError` naming each failing extension.
 - If a `tool_call` handler throws an error, Atomic blocks the tool call and reports the error to the model instead of running the tool.
 - If a `user_bash` handler throws an error (or returns an invalid result shape), Atomic re-throws the error and stops the `!` command.
 - Atomic collects uncaught errors from `session_shutdown` handlers into an `AggregateError("Extension shutdown failed")` with `code: "ShutdownFailed"` and re-throws it.

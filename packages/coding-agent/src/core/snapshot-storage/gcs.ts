@@ -41,12 +41,15 @@ import { type ResolvedProxyConfig, resolveSnapshotProxy } from "./proxy.js";
 import {
 	attachRetryAfterMs,
 	createRequestAbortScope,
+	isIdleTimeoutError,
 	isTransientNetworkError,
 	parseRetryAfterMs,
+	readErrorResponseText,
 	withSnapshotRetry,
 } from "./retry.js";
 import {
 	Crc32cHasher,
+	checkRangedResponse,
 	collectStreamVerified,
 	computeAdaptivePartBytes,
 	crc32cBase64Bytes,
@@ -57,6 +60,7 @@ import {
 	parseHttpDate,
 	RangeDownloadUnsupportedError,
 	readByteSourceToBuffer,
+	readRangedBody,
 	sha256Bytes,
 	writeStreamToFileAtomic,
 } from "./stream-utils.js";
@@ -421,7 +425,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				return await consume(res, reqSignal);
 			}
 
-			const bodyText = await res.text().catch(() => "");
+			const bodyText = await readErrorResponseText(res, reqSignal);
 			const err = new Error(parseGcsErrorMessage(bodyText, res.status)) as GcsHttpError;
 			(err as { statusCode?: number }).statusCode = res.status;
 			(err as { retryAfter?: string }).retryAfter = res.headers.get("retry-after") ?? undefined;
@@ -471,6 +475,18 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				operation,
 				summary: `GCS snapshot storage ${operation} timed out after ${this.tuning.requestTimeoutMs} ms`,
 				hint: "Check network connectivity or raise snapshots.tuning.requestTimeoutMs.",
+				retryable: true,
+				cause: error,
+			});
+		}
+		if (isIdleTimeoutError(error)) {
+			return new SnapshotStoreError({
+				code: "unreachable",
+				storageUrl: this.url,
+				key,
+				operation,
+				summary: `GCS snapshot storage ${operation} stalled: no data sent or received for ${this.tuning.idleTimeoutMs} ms`,
+				hint: "Check network connectivity or raise snapshots.tuning.idleTimeoutMs.",
 				retryable: true,
 				cause: error,
 			});
@@ -1146,7 +1162,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 								return { kind: "done" as const, committedEnd: chunkEnd, body, date: resDate };
 							}
 							lastChunkFailureWasHttpStatus = true;
-							const errBody = await res.text().catch(() => "");
+							const errBody = await readErrorResponseText(res, reqSignal);
 							const err = new Error(parseGcsErrorMessage(errBody, res.status)) as GcsHttpError;
 							(err as { statusCode?: number }).statusCode = res.status;
 							(err as { retryAfter?: string }).retryAfter = res.headers.get("retry-after") ?? undefined;
@@ -1596,15 +1612,26 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				"GET",
 				this.objectJsonUrl(fullName, { alt: "media" }),
-				async (res, reqSignal) => ({
-					bytes: await collectStreamVerified(webStreamToAsyncIterable(res.body), {
-						expectedSha256,
-						storageUrl: this.url,
-						key,
-						signal: reqSignal,
-					}),
-					generation: res.headers.get("x-goog-generation") ?? undefined,
-				}),
+				async (res, reqSignal) => {
+					const range = options?.range;
+					const bytes =
+						range === undefined
+							? await collectStreamVerified(webStreamToAsyncIterable(res.body), {
+									expectedSha256,
+									storageUrl: this.url,
+									key,
+									signal: reqSignal,
+								})
+							: await readRangedBody(
+									res.body,
+									checkRangedResponse(res, range, this.url, key),
+									range,
+									this.url,
+									key,
+									reqSignal,
+								);
+					return { bytes, generation: res.headers.get("x-goog-generation") ?? undefined };
+				},
 				{
 					headers: rangeHeader ? { range: rangeHeader } : undefined,
 					signal: options?.signal,

@@ -60,7 +60,7 @@ Encode thinking effort directly on concrete model strings: `model: claude-sonnet
 | --- | --- |
 | `"Unknown agent"` | Run `subagent({ action: "list" })` and check scope/package prefix (`package.name`). |
 | `"Subagent delegation is not available inside a subagent"` | Execute inline; only the top-level parent can delegate or control runs. |
-| `"Session manager did not return a session file"` | Persist the session before using `context: "fork"`, or use `context: "fresh"`. |
+| `Cannot fork subagent session "<id>": no_leaf` | The parent has no settled turn to fork from yet. Fork after the parent's first completed turn, or use `context: "fresh"`. |
 | `"Already waiting for a supervisor reply"` | Only one blocking `contact_supervisor` call runs at a time per child; ordinary peer asks coexist up to `maxPendingAsks` (default 6). |
 | Parallel output-path conflict | Give each parallel task a distinct `output` path or set `output: false`. |
 | Worktree launch fails | Start from a clean git working tree with matching `cwd`. |

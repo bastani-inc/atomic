@@ -33,6 +33,7 @@ import {
 	azuriteCommitRawBlockList,
 	azuritePutRawBlob,
 	azuriteStageRawBlock,
+	enableMinioBucketKmsDefault,
 	ensureAzuriteContainer,
 	ensureMinioBucket,
 	generateAzuriteContainerSas,
@@ -68,6 +69,240 @@ async function startHttpServer(
 				server.close((err) => (err ? reject(err) : resolve()));
 			}),
 	};
+}
+
+interface KmsChecksumS3Object {
+	data: Buffer;
+	etag: string;
+	sha256: string;
+	checksumSha256?: string;
+}
+
+interface KmsChecksumS3Server {
+	readonly url: string;
+	readonly close: () => Promise<void>;
+	readonly objects: Map<string, KmsChecksumS3Object>;
+	readonly counts: {
+		creates: number;
+		createsWithChecksum: number;
+		uploadParts: number;
+		partsWithChecksum: number;
+		singlePuts: number;
+		singlePutsWithoutChecksum: number;
+		gets: number;
+	};
+}
+
+interface KmsChecksumS3Options {
+	/** Whether UploadPart echoes `x-amz-checksum-sha256` in its response. */
+	readonly echoPartChecksum: boolean;
+	/** A value UploadPart echoes in place of the part's real checksum. */
+	readonly echoedPartChecksumOverride?: string;
+	/** `unsupported`: UploadPart answers a checksum header with HTTP 400 saying the header is not supported. */
+	readonly partChecksumHeader?: "validate" | "unsupported";
+	/**
+	 * `invalid`: a single-part PUT answers a checksum header with HTTP 400 InvalidRequest; `bad-digest`: with BadDigest
+	 * whose message also says "unsupported".
+	 */
+	readonly singlePutChecksumHeader?: "validate" | "invalid" | "bad-digest" | "not-implemented-mismatch";
+	/** Whether GET responses leave out the ETag header. */
+	readonly omitGetEtag?: boolean;
+	/** Runs when CompleteMultipartUpload arrives; a returned string is sent as the HTTP 200 body instead. */
+	readonly onComplete?: (path: string) => string | undefined;
+}
+
+function compositeSha256(data: Uint8Array, partBytes: number): string {
+	const composite = createHash("sha256");
+	let parts = 0;
+	for (let offset = 0; offset < data.byteLength; offset += partBytes) {
+		composite.update(
+			createHash("sha256")
+				.update(data.subarray(offset, offset + partBytes))
+				.digest(),
+		);
+		parts += 1;
+	}
+	return `${composite.digest("base64")}-${parts}`;
+}
+
+/** S3 mock with an SSE-KMS bucket default that validates SHA-256 checksums like AWS. */
+async function startKmsChecksumS3Server(options: KmsChecksumS3Options): Promise<KmsChecksumS3Server> {
+	const objects = new Map<string, KmsChecksumS3Object>();
+	const uploads = new Map<
+		string,
+		{ checksum: boolean; parts: Map<number, { data: Buffer; checksumSha256?: string }> }
+	>();
+	const counts = {
+		creates: 0,
+		createsWithChecksum: 0,
+		uploadParts: 0,
+		partsWithChecksum: 0,
+		singlePuts: 0,
+		singlePutsWithoutChecksum: 0,
+		gets: 0,
+	};
+	let seq = 0;
+	const kmsEtag = (seed: string) => `"${createHash("md5").update(`kms-${seed}-${++seq}`).digest("hex")}"`;
+	const xmlError = (res: ServerResponse, status: number, code: string, message: string) => {
+		res.writeHead(status, { "content-type": "application/xml" });
+		res.end(`<Error><Code>${code}</Code><Message>${message}</Message></Error>`);
+	};
+
+	const srv = await startHttpServer(async (req, res) => {
+		const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
+		const path = parsed.pathname;
+		const uploadId = parsed.searchParams.get("uploadId");
+		const kmsHeaders = { "x-amz-server-side-encryption": "aws:kms", date: new Date().toUTCString() };
+		const sentChecksum = req.headers["x-amz-checksum-sha256"];
+		if (req.method === "POST" && parsed.searchParams.has("uploads")) {
+			await readBody(req);
+			const checksum = req.headers["x-amz-checksum-algorithm"] === "SHA256";
+			counts.creates += 1;
+			if (checksum) counts.createsWithChecksum += 1;
+			const id = `kms-checksum-up-${++seq}`;
+			uploads.set(id, { checksum, parts: new Map() });
+			res.writeHead(200, { "content-type": "application/xml", ...kmsHeaders });
+			res.end(`<InitiateMultipartUploadResult><UploadId>${id}</UploadId></InitiateMultipartUploadResult>`);
+			return;
+		}
+		if (req.method === "PUT" && uploadId !== null) {
+			counts.uploadParts += 1;
+			const body = await readBody(req);
+			const upload = uploads.get(uploadId);
+			if (!upload) return xmlError(res, 404, "NoSuchUpload", "The specified upload does not exist.");
+			if (typeof sentChecksum === "string") {
+				counts.partsWithChecksum += 1;
+				if (options.partChecksumHeader === "unsupported") {
+					return xmlError(res, 400, "InvalidArgument", "The x-amz-checksum-sha256 header is not supported.");
+				}
+			} else if (upload.checksum) {
+				return xmlError(
+					res,
+					400,
+					"InvalidRequest",
+					"Checksum Type mismatch occurred, expected checksum Type: sha256, actual checksum Type: null",
+				);
+			}
+			const actual = createHash("sha256").update(body).digest("base64");
+			if (typeof sentChecksum === "string" && sentChecksum !== actual) {
+				return xmlError(res, 400, "BadDigest", "The SHA256 you specified did not match the calculated checksum.");
+			}
+			const partNumber = Number(parsed.searchParams.get("partNumber"));
+			const checksumSha256 = typeof sentChecksum === "string" ? actual : undefined;
+			upload.parts.set(partNumber, { data: body, checksumSha256 });
+			res.writeHead(200, {
+				etag: kmsEtag(`part-${partNumber}`),
+				...(checksumSha256 && options.echoPartChecksum
+					? { "x-amz-checksum-sha256": options.echoedPartChecksumOverride ?? checksumSha256 }
+					: {}),
+				...kmsHeaders,
+			});
+			res.end();
+			return;
+		}
+		if (req.method === "POST" && uploadId !== null) {
+			const completeXml = (await readBody(req)).toString("utf8");
+			const upload = uploads.get(uploadId);
+			if (!upload) return xmlError(res, 404, "NoSuchUpload", "The specified upload does not exist.");
+			const replacement = options.onComplete?.(path);
+			if (replacement !== undefined) {
+				res.writeHead(200, { "content-type": "application/xml", ...kmsHeaders });
+				res.end(replacement);
+				return;
+			}
+			const sorted = [...upload.parts.entries()].sort((a, b) => a[0] - b[0]);
+			for (const [partNumber, part] of sorted) {
+				if (part.checksumSha256 === undefined) continue;
+				const listed = completeXml.match(
+					new RegExp(`<PartNumber>${partNumber}</PartNumber>.*?<ChecksumSHA256>([^<]*)</ChecksumSHA256>`, "u"),
+				)?.[1];
+				if (listed !== part.checksumSha256) {
+					return xmlError(
+						res,
+						400,
+						"InvalidPart",
+						`The complete request must include the checksum for each part. It was missing for part ${partNumber}.`,
+					);
+				}
+			}
+			const data = Buffer.concat(sorted.map(([, part]) => part.data));
+			const composite = createHash("sha256");
+			for (const [, part] of sorted) composite.update(Buffer.from(part.checksumSha256 ?? "", "base64"));
+			const checksumSha256 = sorted.every(([, part]) => part.checksumSha256 !== undefined)
+				? `${composite.digest("base64")}-${sorted.length}`
+				: undefined;
+			const etag = kmsEtag(`object-${uploadId}`).replace(/"$/u, `-${sorted.length}"`);
+			objects.set(path, { data, etag, sha256: sha256Bytes(new Uint8Array(data)), checksumSha256 });
+			uploads.delete(uploadId);
+			res.writeHead(200, { "content-type": "application/xml", etag, ...kmsHeaders });
+			res.end(
+				`<CompleteMultipartUploadResult><ETag>${etag}</ETag>${checksumSha256 ? `<ChecksumSHA256>${checksumSha256}</ChecksumSHA256>` : ""}</CompleteMultipartUploadResult>`,
+			);
+			return;
+		}
+		if (req.method === "DELETE" && uploadId !== null) {
+			uploads.delete(uploadId);
+			res.writeHead(204);
+			res.end();
+			return;
+		}
+		if (req.method === "PUT") {
+			counts.singlePuts += 1;
+			const body = await readBody(req);
+			if (typeof sentChecksum !== "string") {
+				counts.singlePutsWithoutChecksum += 1;
+			} else if (options.singlePutChecksumHeader === "invalid") {
+				return xmlError(res, 400, "InvalidRequest", "Value for x-amz-checksum-sha256 header is invalid.");
+			} else if (options.singlePutChecksumHeader === "bad-digest") {
+				return xmlError(res, 400, "BadDigest", "The checksum you sent is unsupported for this content.");
+			} else if (options.singlePutChecksumHeader === "not-implemented-mismatch") {
+				return xmlError(
+					res,
+					501,
+					"NotImplemented",
+					"The x-amz-checksum-sha256 you sent does not match the payload.",
+				);
+			}
+			const etag = kmsEtag("single");
+			objects.set(path, {
+				data: body,
+				etag,
+				sha256: String(req.headers["x-amz-meta-sha256"] ?? ""),
+				...(typeof sentChecksum === "string"
+					? { checksumSha256: createHash("sha256").update(body).digest("base64") }
+					: {}),
+			});
+			res.writeHead(200, { etag, ...kmsHeaders });
+			res.end();
+			return;
+		}
+		if (req.method === "HEAD" || req.method === "GET") {
+			const obj = objects.get(path);
+			if (!obj) {
+				res.writeHead(404, { "content-type": "application/xml" });
+				res.end(req.method === "GET" ? "<Error><Code>NoSuchKey</Code></Error>" : undefined);
+				return;
+			}
+			res.writeHead(200, {
+				"content-length": String(obj.data.byteLength),
+				...(req.method === "GET" && options.omitGetEtag ? {} : { etag: obj.etag }),
+				"x-amz-meta-sha256": obj.sha256,
+				...(obj.checksumSha256 ? { "x-amz-checksum-sha256": obj.checksumSha256 } : {}),
+				"last-modified": new Date().toUTCString(),
+				...kmsHeaders,
+			});
+			if (req.method === "GET") {
+				counts.gets += 1;
+				res.end(obj.data);
+			} else {
+				res.end();
+			}
+			return;
+		}
+		res.writeHead(404);
+		res.end();
+	});
+	return { ...srv, objects, counts };
 }
 
 describe("Snapshot storage fault injection, resumed multipart, credential rotation, and tenant isolation", () => {
@@ -1389,7 +1624,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		serversToClose.push(srv.close);
 
 		const store = await openSnapshotObjectStore({
-			url: "az://devstoreaccount1/snapshots/c1",
+			url: "az://devstoreaccount1/snapshots/content-bound",
 			azure: { endpoint: srv.url },
 			credential: { type: "azure-sas", sas: "sv=2025-01-05&sp=rcw&sig=OK", expiresAt: "2099-01-01T00:00:00Z" },
 			tuning: { multipartThresholdBytes: 64 * 1024, multipartPartBytes: 7 * 16 * 1024 },
@@ -1406,7 +1641,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		const first = await store.putIfAbsent(key, bytes, { sha256: sha, size: bytes.byteLength });
 		assert.equal(first.created, true);
 		assert.equal(getBlockListCalls, 0, "Azure multipart must never call getBlockList");
-		const stored = blobs.get(`/snapshots/c1/${key}`);
+		const stored = blobs.get(`/snapshots/content-bound/${key}`);
 		assert.ok(stored);
 		assert.equal(sha256Bytes(new Uint8Array(stored.data)), sha);
 
@@ -1418,7 +1653,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 
 		// Corrupt the stored bytes while keeping forged matching Content-MD5 and x-ms-meta-sha256.
 		// Azure Put Block List doesn't validate Content-MD5; dedupe MUST verify bytes and repair via If-Match!
-		blobs.set(`/snapshots/c1/${key}`, {
+		blobs.set(`/snapshots/content-bound/${key}`, {
 			data: Buffer.alloc(bytes.byteLength, 0xfe),
 			etag: '"forged-md5-etag"',
 			md5: createHash("md5").update(bytes).digest("base64"), // forged MD5 matching valid bytes!
@@ -1426,56 +1661,110 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		});
 		const repaired = await store.putIfAbsent(key, bytes, { sha256: sha, size: bytes.byteLength });
 		assert.equal(repaired.created, true, "forged-MD5 corrupt blob must be caught via streaming SHA-256 and repaired");
-		assert.equal(sha256Bytes(new Uint8Array(blobs.get(`/snapshots/c1/${key}`)!.data)), sha);
+		assert.equal(sha256Bytes(new Uint8Array(blobs.get(`/snapshots/content-bound/${key}`)!.data)), sha);
 		await store.close();
 	});
 
-	it("S3: handles SSE-KMS and DSSE-KMS default buckets without kmsKeyId config and HEAD-first dedupes multipart blobs", async () => {
-		const objects = new Map<string, { data: Buffer; etag: string; sha256?: string; sse: string }>();
-		const parts = new Map<number, Buffer>();
+	it("S3: handles SSE-KMS and DSSE-KMS default buckets without kmsKeyId config, verifies per-part x-amz-checksum-sha256 with 0 read-back bytes, and falls back to read-back when checksums are unsupported", async () => {
+		const objects = new Map<
+			string,
+			{ data: Buffer; etag: string; sha256?: string; sse: string; checksumSha256?: string }
+		>();
+		const parts = new Map<string, Map<number, { data: Buffer; checksumSha256?: string }>>();
 		let uploadPartRequests = 0;
+		let getRequests = 0;
+		let downloadedBytes = 0;
+		let checksumAlgorithmSupported = true;
+		let uploadSeq = 0;
 
 		const srv = await startHttpServer(async (req, res) => {
 			const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
 			const key = parsed.pathname;
+			const uploadId = parsed.searchParams.get("uploadId");
 			if (req.method === "POST" && parsed.searchParams.has("uploads")) {
+				const requestedAlgo = req.headers["x-amz-checksum-algorithm"];
+				if (requestedAlgo !== undefined && !checksumAlgorithmSupported) {
+					res.writeHead(501, { "content-type": "application/xml" });
+					res.end("<Error><Code>NotImplemented</Code><Message>Checksum algorithm not supported</Message></Error>");
+					return;
+				}
+				const id = `kms-up-${++uploadSeq}`;
+				parts.set(id, new Map());
 				res.writeHead(200, {
 					"content-type": "application/xml",
 					"x-amz-server-side-encryption": "aws:kms",
+					...(requestedAlgo ? { "x-amz-checksum-algorithm": String(requestedAlgo) } : {}),
 					date: new Date().toUTCString(),
 				});
-				res.end("<InitiateMultipartUploadResult><UploadId>kms-up-1</UploadId></InitiateMultipartUploadResult>");
+				res.end(`<InitiateMultipartUploadResult><UploadId>${id}</UploadId></InitiateMultipartUploadResult>`);
 				return;
 			}
-			if (req.method === "PUT" && parsed.searchParams.get("uploadId") === "kms-up-1") {
+			if (req.method === "PUT" && uploadId !== null) {
 				uploadPartRequests += 1;
 				const partNum = Number(parsed.searchParams.get("partNumber"));
-				parts.set(partNum, await readBody(req));
+				const body = await readBody(req);
+				const hdrChecksum = req.headers["x-amz-checksum-sha256"];
+				let echoedChecksum: string | undefined;
+				if (typeof hdrChecksum === "string") {
+					const actual = createHash("sha256").update(body).digest("base64");
+					if (actual !== hdrChecksum) {
+						res.writeHead(400, { "content-type": "application/xml" });
+						res.end(
+							"<Error><Code>XAmzContentChecksumMismatch</Code><Message>The provided x-amz-checksum header does not match.</Message></Error>",
+						);
+						return;
+					}
+					echoedChecksum = actual;
+				}
+				parts.get(uploadId)?.set(partNum, { data: body, checksumSha256: echoedChecksum });
 				// Non-MD5 KMS ETag (32 hex chars that do NOT equal MD5 of plaintext!)
 				res.writeHead(200, {
 					etag: `"${"1".repeat(31)}${partNum}"`,
 					"x-amz-server-side-encryption": "aws:kms",
+					...(echoedChecksum ? { "x-amz-checksum-sha256": echoedChecksum } : {}),
 					date: new Date().toUTCString(),
 				});
 				res.end();
 				return;
 			}
-			if (req.method === "POST" && parsed.searchParams.get("uploadId") === "kms-up-1") {
+			if (req.method === "POST" && uploadId !== null) {
 				await readBody(req);
-				const full = Buffer.concat([...parts.entries()].sort((a, b) => a[0] - b[0]).map(([, b]) => b));
-				const etag = `"${"f".repeat(32)}-${parts.size}"`;
-				objects.set(key, { data: full, etag, sha256: sha256Bytes(new Uint8Array(full)), sse: "aws:kms" });
+				const partMap = parts.get(uploadId) ?? new Map();
+				const sorted = [...partMap.entries()].sort((a, b) => a[0] - b[0]);
+				const full = Buffer.concat(sorted.map(([, p]) => p.data));
+				const etag = `"${"f".repeat(32)}-${sorted.length}"`;
+				let compositeChecksumSha256: string | undefined;
+				if (sorted.length > 0 && sorted.every(([, p]) => p.checksumSha256 !== undefined)) {
+					const comp = createHash("sha256");
+					for (const [, p] of sorted) comp.update(Buffer.from(p.checksumSha256!, "base64"));
+					compositeChecksumSha256 = `${comp.digest("base64")}-${sorted.length}`;
+				}
+				objects.set(key, {
+					data: full,
+					etag,
+					sha256: sha256Bytes(new Uint8Array(full)),
+					sse: "aws:kms",
+					checksumSha256: compositeChecksumSha256,
+				});
 				res.writeHead(200, {
 					"content-type": "application/xml",
 					"x-amz-server-side-encryption": "aws:kms",
+					...(compositeChecksumSha256 ? { "x-amz-checksum-sha256": compositeChecksumSha256 } : {}),
 					etag,
 					date: new Date().toUTCString(),
 				});
-				res.end(`<CompleteMultipartUploadResult><ETag>${etag}</ETag></CompleteMultipartUploadResult>`);
+				res.end(
+					`<CompleteMultipartUploadResult><ETag>${etag}</ETag>${compositeChecksumSha256 ? `<ChecksumSHA256>${compositeChecksumSha256}</ChecksumSHA256>` : ""}</CompleteMultipartUploadResult>`,
+				);
 				return;
 			}
 			if (req.method === "PUT") {
 				const body = await readBody(req);
+				const hdrChecksum = req.headers["x-amz-checksum-sha256"];
+				const echoedChecksum =
+					typeof hdrChecksum === "string" && checksumAlgorithmSupported
+						? createHash("sha256").update(body).digest("base64")
+						: undefined;
 				// Server encrypts with aws:kms:dsse by bucket default -> ETag is NOT MD5 of plaintext!
 				const etag = `"${"a".repeat(32)}"`;
 				objects.set(key, {
@@ -1483,10 +1772,12 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 					etag,
 					sha256: String(req.headers["x-amz-meta-sha256"] ?? ""),
 					sse: "aws:kms:dsse",
+					checksumSha256: echoedChecksum,
 				});
 				res.writeHead(200, {
 					etag,
 					"x-amz-server-side-encryption": "aws:kms:dsse",
+					...(echoedChecksum ? { "x-amz-checksum-sha256": echoedChecksum } : {}),
 					date: new Date().toUTCString(),
 				});
 				res.end();
@@ -1504,11 +1795,17 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 					etag: obj.etag,
 					"x-amz-server-side-encryption": obj.sse,
 					...(obj.sha256 ? { "x-amz-meta-sha256": obj.sha256 } : {}),
+					...(obj.checksumSha256 ? { "x-amz-checksum-sha256": obj.checksumSha256 } : {}),
 					"last-modified": new Date().toUTCString(),
 					date: new Date().toUTCString(),
 				});
-				if (req.method === "GET") res.end(obj.data);
-				else res.end();
+				if (req.method === "GET") {
+					getRequests += 1;
+					downloadedBytes += obj.data.byteLength;
+					res.end(obj.data);
+				} else {
+					res.end();
+				}
 				return;
 			}
 			res.writeHead(404);
@@ -1518,7 +1815,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 
 		// Notice: NO kmsKeyId configured in options.s3! Bucket default SSE-KMS/DSSE-KMS must still succeed!
 		const store = await openSnapshotObjectStore({
-			url: "s3://kms-default-bucket/p1",
+			url: "s3://kms-default-bucket/prefix",
 			s3: { endpoint: srv.url, region: "us-east-1", forcePathStyle: true },
 			env: { AWS_ACCESS_KEY_ID: "testkey", AWS_SECRET_ACCESS_KEY: "testsecret", AWS_REGION: "us-east-1" },
 			tuning: {
@@ -1527,7 +1824,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 			},
 		});
 
-		// 1. Single-shot put on DSSE-KMS default bucket
+		// 1. Single-shot put on DSSE-KMS default bucket (server validates x-amz-checksum-sha256 -> 0 GET bytes!)
 		const small = new TextEncoder().encode("sse-dsse-kms-default-bucket-payload");
 		const smallSha = sha256Bytes(small);
 		const smallRes = await store.putIfAbsent(dataObjectKey(smallSha), small, {
@@ -1535,8 +1832,9 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 			size: small.byteLength,
 		});
 		assert.equal(smallRes.created, true);
+		assert.equal(downloadedBytes, 0);
 
-		// 2. Multipart put on SSE-KMS default bucket
+		// 2. Multipart put on SSE-KMS default bucket with per-part x-amz-checksum-sha256 -> 0 read-back bytes!
 		const large = new Uint8Array(S3_MIN_MULTIPART_PART_BYTES + 4096);
 		for (let i = 0; i < large.length; i += 4096) large[i] = (i >>> 12) & 0xff;
 		const largeSha = sha256Bytes(large);
@@ -1544,12 +1842,342 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		const mpRes = await store.putIfAbsent(largeKey, large, { sha256: largeSha, size: large.byteLength });
 		assert.equal(mpRes.created, true);
 		assert.equal(uploadPartRequests, 2);
+		assert.equal(getRequests, 0, "SSE-KMS multipart with server-validated SHA-256 checksums must download 0 bytes");
+		assert.equal(downloadedBytes, 0);
 
-		// 3. Second putIfAbsent hits HEAD first and uploads zero parts.
+		// 3. Second putIfAbsent hits HEAD first and uploads zero parts (and downloads 0 bytes).
 		const dedup = await store.putIfAbsent(largeKey, large, { sha256: largeSha, size: large.byteLength });
 		assert.equal(dedup.created, false);
 		assert.equal(uploadPartRequests, 2, "HEAD-first dedupe must upload zero multipart parts");
+		assert.equal(downloadedBytes, 0);
 		await store.close();
+
+		// 4. Fallback when an S3-compatible server does NOT support checksum headers (501 NotImplemented):
+		//    must fall back to streaming SHA-256 read-back to prove SSE-KMS multipart integrity!
+		checksumAlgorithmSupported = false;
+		const noChecksumStore = await openSnapshotObjectStore({
+			url: "s3://kms-default-bucket/no-checksum",
+			s3: { endpoint: srv.url, region: "us-east-1", forcePathStyle: true },
+			env: { AWS_ACCESS_KEY_ID: "testkey", AWS_SECRET_ACCESS_KEY: "testsecret", AWS_REGION: "us-east-1" },
+			tuning: {
+				multipartThresholdBytes: S3_MIN_MULTIPART_PART_BYTES,
+				multipartPartBytes: S3_MIN_MULTIPART_PART_BYTES,
+			},
+		});
+		const fallbackPayload = new Uint8Array(S3_MIN_MULTIPART_PART_BYTES + 8192);
+		for (let i = 0; i < fallbackPayload.length; i += 4096) fallbackPayload[i] = ((i >>> 12) + 7) & 0xff;
+		const fallbackSha = sha256Bytes(fallbackPayload);
+		const fbRes = await noChecksumStore.putIfAbsent(dataObjectKey(fallbackSha), fallbackPayload, {
+			sha256: fallbackSha,
+			size: fallbackPayload.byteLength,
+		});
+		assert.equal(fbRes.created, true);
+		assert.equal(
+			downloadedBytes,
+			fallbackPayload.byteLength,
+			"SSE-KMS server without checksum support must still verify via full streaming read-back",
+		);
+		await noChecksumStore.close();
+	});
+
+	it("S3: dedupes an SSE-KMS multipart object uploaded with another part size of the same part count by reading it back, never as corrupt", async () => {
+		const srv = await startKmsChecksumS3Server({ echoPartChecksum: true });
+		serversToClose.push(srv.close);
+
+		const openWithPartBytes = (multipartPartBytes: number) =>
+			openSnapshotObjectStore({
+				url: "s3://part-size-bucket/prefix",
+				s3: { endpoint: srv.url, region: "us-east-1", forcePathStyle: true },
+				env: { AWS_ACCESS_KEY_ID: "testkey", AWS_SECRET_ACCESS_KEY: "testsecret", AWS_REGION: "us-east-1" },
+				tuning: { multipartThresholdBytes: S3_MIN_MULTIPART_PART_BYTES, multipartPartBytes },
+			});
+
+		// 9 MiB is 2 parts at 6 MiB (6 + 3) and 2 parts at 5 MiB (5 + 4): same part count, different composite checksum.
+		const payload = new Uint8Array(9 * 1024 * 1024);
+		for (let i = 0; i < payload.length; i += 4096) payload[i] = (i >>> 12) & 0xff;
+		const sha = sha256Bytes(payload);
+		const key = dataObjectKey(sha);
+
+		const writer = await openWithPartBytes(6 * 1024 * 1024);
+		const created = await writer.putIfAbsent(key, payload, { sha256: sha, size: payload.byteLength });
+		assert.equal(created.created, true);
+		assert.equal(srv.counts.uploadParts, 2);
+		assert.equal(srv.counts.gets, 0, "the writer verifies its own upload from the composite checksum");
+		await writer.close();
+
+		const deduper = await openWithPartBytes(5 * 1024 * 1024);
+		const deduped = await deduper.putIfAbsent(key, payload, { sha256: sha, size: payload.byteLength });
+		assert.equal(deduped.created, false, "a valid object uploaded with another part size must be reused");
+		assert.equal(srv.counts.uploadParts, 2, "dedupe must not re-upload or repair a valid object");
+		assert.equal(srv.counts.gets, 1, "the composite checksum from another part size is checked by one read-back");
+		await deduper.close();
+	});
+
+	it("S3: lists each part's SHA-256 checksum in CompleteMultipartUpload when the server validates part checksums without echoing them", async () => {
+		const srv = await startKmsChecksumS3Server({ echoPartChecksum: false });
+		serversToClose.push(srv.close);
+		const store = await openSnapshotObjectStore({
+			url: "s3://no-echo-bucket/prefix",
+			s3: { endpoint: srv.url, region: "us-east-1", forcePathStyle: true },
+			env: { AWS_ACCESS_KEY_ID: "testkey", AWS_SECRET_ACCESS_KEY: "testsecret", AWS_REGION: "us-east-1" },
+			tuning: {
+				multipartThresholdBytes: S3_MIN_MULTIPART_PART_BYTES,
+				multipartPartBytes: S3_MIN_MULTIPART_PART_BYTES,
+			},
+		});
+		const payload = new Uint8Array(S3_MIN_MULTIPART_PART_BYTES + 4096);
+		for (let i = 0; i < payload.length; i += 4096) payload[i] = ((i >>> 12) + 3) & 0xff;
+		const sha = sha256Bytes(payload);
+		const res = await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+		assert.equal(res.created, true);
+		assert.equal(srv.counts.uploadParts, 2);
+		assert.equal(srv.counts.gets, 0, "the composite checksum verifies the commit without a read-back");
+		await store.close();
+	});
+
+	const openKmsChecksumStore = (
+		srv: KmsChecksumS3Server,
+		prefix: string,
+		multipartPartBytes = S3_MIN_MULTIPART_PART_BYTES,
+	) =>
+		openSnapshotObjectStore({
+			url: `s3://kms-checksum-bucket/${prefix}`,
+			s3: { endpoint: srv.url, region: "us-east-1", forcePathStyle: true },
+			env: { AWS_ACCESS_KEY_ID: "testkey", AWS_SECRET_ACCESS_KEY: "testsecret", AWS_REGION: "us-east-1" },
+			tuning: {
+				multipartThresholdBytes: S3_MIN_MULTIPART_PART_BYTES,
+				multipartPartBytes,
+				maxRetries: 2,
+				retryBaseDelayMs: 5,
+				retryMaxDelayMs: 20,
+			},
+		});
+
+	const patternedPayload = (size: number, seed: number) => {
+		const payload = new Uint8Array(size);
+		for (let i = 0; i < payload.length; i += 4096) payload[i] = ((i >>> 12) + seed) & 0xff;
+		return payload;
+	};
+
+	it("S3: never verifies a replaced object with the checksum that CompleteMultipartUpload reported for the upload it replaced", async () => {
+		const replacementEtags: readonly ((completed: string) => string)[] = [
+			() => '"0123456789abcdef0123456789abcdef"',
+			(completed) => completed.toUpperCase(),
+			(completed) => `W/${completed}`,
+		];
+		for (const [index, replacementEtag] of replacementEtags.entries()) {
+			let replaced = false;
+			const srv = await startKmsChecksumS3Server({ echoPartChecksum: true });
+			serversToClose.push(srv.close);
+			const store = await openKmsChecksumStore(srv, `replaced-${index}`);
+			const payload = patternedPayload(S3_MIN_MULTIPART_PART_BYTES + 4096, 11 + index);
+			const sha = sha256Bytes(payload);
+			const key = dataObjectKey(sha);
+			const path = `/kms-checksum-bucket/replaced-${index}/${key}`;
+			const setObject = srv.objects.set.bind(srv.objects);
+			srv.objects.set = (objectPath, obj) => {
+				setObject(objectPath, obj);
+				if (objectPath === path && !replaced) {
+					replaced = true;
+					// Another writer replaces the object right after this upload completes: same size and metadata,
+					// different bytes, no checksum, and an ETag that differs only in case or strength, or entirely.
+					setObject(objectPath, {
+						data: Buffer.alloc(obj.data.byteLength, 0x5a),
+						etag: replacementEtag(obj.etag),
+						sha256: obj.sha256,
+					});
+				}
+				return srv.objects;
+			};
+
+			const res = await store.putIfAbsent(key, payload, { sha256: sha, size: payload.byteLength });
+			assert.equal(res.created, true);
+			assert.ok(srv.counts.gets >= 1, `replacement ${index}: read back, not verified by the old checksum`);
+			assert.equal(
+				sha256Bytes(new Uint8Array(srv.objects.get(path)!.data)),
+				sha,
+				`replacement ${index}: payload kept`,
+			);
+			await store.close();
+		}
+	});
+
+	it("S3: dedupe never accepts a composite checksum computed from a source that is not the expected bytes", async () => {
+		const srv = await startKmsChecksumS3Server({ echoPartChecksum: true });
+		serversToClose.push(srv.close);
+		const store = await openKmsChecksumStore(srv, "stale-source");
+		const expected = patternedPayload(S3_MIN_MULTIPART_PART_BYTES + 4096, 21);
+		const sha = sha256Bytes(expected);
+		const key = dataObjectKey(sha);
+		const staleSource = patternedPayload(expected.byteLength, 22);
+		// The stored object claims the expected SHA-256 in its metadata but holds the stale source bytes.
+		srv.objects.set(`/kms-checksum-bucket/stale-source/${key}`, {
+			data: Buffer.from(staleSource),
+			etag: '"fedcba9876543210fedcba9876543210-2"',
+			sha256: sha,
+			checksumSha256: compositeSha256(staleSource, S3_MIN_MULTIPART_PART_BYTES),
+		});
+
+		await assert.rejects(
+			() => store.putIfAbsent(key, staleSource, { sha256: sha, size: staleSource.byteLength }),
+			(err: unknown) => err instanceof SnapshotStoreError && err.code === "corrupt",
+		);
+		assert.equal(srv.counts.gets, 1, "the stored bytes are read back instead of trusting the composite checksum");
+		await store.close();
+	});
+
+	it("S3: a CompleteMultipartUpload answered with HTTP 200 and a PreconditionFailed error dedupes the object that won", async () => {
+		const errorBodies = [
+			"<Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold</Message></Error>",
+			'<?xml version="1.0" encoding="UTF-8"?>\n<Error xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold</Message></Error>',
+			'<s3:Error xmlns:s3="http://s3.amazonaws.com/doc/2006-03-01/"><s3:Code>PreconditionFailed</s3:Code><s3:Message>At least one of the pre-conditions you specified did not hold</s3:Message></s3:Error>',
+		];
+		for (const [index, errorBody] of errorBodies.entries()) {
+			const payload = patternedPayload(9 * 1024 * 1024, 31 + index);
+			const sha = sha256Bytes(payload);
+			const key = dataObjectKey(sha);
+			const path = `/kms-checksum-bucket/lost-create-${index}/${key}`;
+			const srv = await startKmsChecksumS3Server({
+				echoPartChecksum: true,
+				onComplete: (completePath) => {
+					if (completePath !== path || srv.objects.has(path)) return undefined;
+					// Another writer created the same bytes with 6 MiB parts first.
+					srv.objects.set(path, {
+						data: Buffer.from(payload),
+						etag: '"00112233445566778899aabbccddeeff-2"',
+						sha256: sha,
+						checksumSha256: compositeSha256(payload, 6 * 1024 * 1024),
+					});
+					return errorBody;
+				},
+			});
+			serversToClose.push(srv.close);
+			const store = await openKmsChecksumStore(srv, `lost-create-${index}`, 5 * 1024 * 1024);
+
+			const res = await store.putIfAbsent(key, payload, { sha256: sha, size: payload.byteLength });
+			assert.equal(res.created, false, `error body ${index}: the object that won the create is reused`);
+			assert.equal(srv.counts.uploadParts, 2, `error body ${index}: no part is uploaded again`);
+			assert.equal(srv.counts.gets, 1, `error body ${index}: the winner is checked by one read-back`);
+			await store.close();
+		}
+	});
+
+	it("S3: retries a CompleteMultipartUpload answered with HTTP 200 and no result document", async () => {
+		let completes = 0;
+		const srv = await startKmsChecksumS3Server({
+			echoPartChecksum: true,
+			onComplete: () => (++completes === 1 ? "" : undefined),
+		});
+		serversToClose.push(srv.close);
+		const store = await openKmsChecksumStore(srv, "empty-complete");
+		const payload = patternedPayload(S3_MIN_MULTIPART_PART_BYTES + 4096, 51);
+		const sha = sha256Bytes(payload);
+
+		const res = await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+		assert.equal(res.created, true);
+		assert.equal(completes, 2, "the empty answer is retried");
+		assert.equal(srv.counts.uploadParts, 2, "the retry completes the same parts");
+		await store.close();
+	});
+
+	it("S3: keeps text that a server sends out of checksum and completion errors", async () => {
+		// A value shaped exactly like a base64 SHA-256 that isn't the part's checksum, and an undocumented error code.
+		const digestShaped = Buffer.alloc(32, "CANARY").toString("base64");
+		const unknownCode = "CanaryCode123";
+		const echo = await startKmsChecksumS3Server({ echoPartChecksum: true, echoedPartChecksumOverride: digestShaped });
+		serversToClose.push(echo.close);
+		const payload = patternedPayload(S3_MIN_MULTIPART_PART_BYTES + 4096, 71);
+		const sha = sha256Bytes(payload);
+		const echoStore = await openKmsChecksumStore(echo, "echo-text");
+		await assert.rejects(
+			() => echoStore.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength }),
+			(err: unknown) =>
+				err instanceof SnapshotStoreError && err.code === "corrupt" && !String(err.message).includes(digestShaped),
+		);
+		await echoStore.close();
+
+		const complete = await startKmsChecksumS3Server({
+			echoPartChecksum: true,
+			onComplete: () => `<Error><Code>${unknownCode}</Code><Message>${digestShaped}</Message></Error>`,
+		});
+		serversToClose.push(complete.close);
+		const completeStore = await openKmsChecksumStore(complete, "complete-text");
+		await assert.rejects(
+			() => completeStore.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength }),
+			(err: unknown) => {
+				const text = `${String(err)} ${String((err as { cause?: unknown }).cause)}`;
+				return err instanceof SnapshotStoreError && !text.includes(digestShaped) && !text.includes(unknownCode);
+			},
+		);
+		await completeStore.close();
+	});
+
+	it("S3: restarts a multipart upload without checksums when a part rejects the checksum header that the upload accepted", async () => {
+		const srv = await startKmsChecksumS3Server({ echoPartChecksum: true, partChecksumHeader: "unsupported" });
+		serversToClose.push(srv.close);
+		const payload = patternedPayload(S3_MIN_MULTIPART_PART_BYTES + 4096, 41);
+		const sha = sha256Bytes(payload);
+
+		const store = await openKmsChecksumStore(srv, "part-rejects-checksum");
+		const res = await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+		assert.equal(res.created, true);
+		assert.equal(srv.counts.createsWithChecksum, 1);
+		assert.equal(srv.counts.creates, 2, "the upload restarts once, without checksums");
+		assert.equal(srv.counts.gets, 1, "an upload without checksums on an SSE-KMS bucket is verified by one read-back");
+		await store.close();
+
+		async function* once(): AsyncIterable<Uint8Array> {
+			yield payload;
+		}
+		const streamStore = await openKmsChecksumStore(srv, "part-rejects-checksum-stream");
+		await assert.rejects(
+			() =>
+				streamStore.putIfAbsent(
+					dataObjectKey(sha),
+					{ stream: once(), size: payload.byteLength },
+					{
+						sha256: sha,
+						size: payload.byteLength,
+					},
+				),
+			(err: unknown) =>
+				err instanceof SnapshotStoreError && err.retryable && /rejected them on a part/u.test(err.summary),
+		);
+		await streamStore.close();
+	});
+
+	it("S3: reports no ETag for a dedupe verified by a read-back that returned none", async () => {
+		const srv = await startKmsChecksumS3Server({ echoPartChecksum: true, omitGetEtag: true });
+		serversToClose.push(srv.close);
+		const payload = patternedPayload(9 * 1024 * 1024, 61);
+		const sha = sha256Bytes(payload);
+		const key = dataObjectKey(sha);
+		const writer = await openKmsChecksumStore(srv, "no-get-etag", 6 * 1024 * 1024);
+		await writer.putIfAbsent(key, payload, { sha256: sha, size: payload.byteLength });
+		await writer.close();
+
+		const deduper = await openKmsChecksumStore(srv, "no-get-etag", 5 * 1024 * 1024);
+		const deduped = await deduper.putIfAbsent(key, payload, { sha256: sha, size: payload.byteLength });
+		assert.equal(deduped.created, false);
+		assert.equal(srv.counts.gets, 1);
+		assert.equal(deduped.etag, undefined, "the read-back verified a version it could not name");
+		await deduper.close();
+	});
+
+	it("S3: keeps the checksum on when the server rejects it as invalid or as a digest mismatch rather than unsupported", async () => {
+		for (const answer of ["invalid", "bad-digest", "not-implemented-mismatch"] as const) {
+			const srv = await startKmsChecksumS3Server({ echoPartChecksum: true, singlePutChecksumHeader: answer });
+			serversToClose.push(srv.close);
+			const store = await openKmsChecksumStore(srv, `rejected-checksum-${answer}`);
+			const payload = new TextEncoder().encode(`single-part payload whose checksum the server rejects: ${answer}`);
+			const sha = sha256Bytes(payload);
+
+			await assert.rejects(() =>
+				store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength }),
+			);
+			assert.equal(srv.counts.singlePutsWithoutChecksum, 0, `${answer}: never repeated without the checksum`);
+			await store.close();
+		}
 	});
 
 	it("S3 presigned: sends checksum, streams filePath, retries 503, refreshes expired 401, verifies post-finalize, and enforces 5 GiB limit", async () => {
@@ -1659,7 +2287,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		assert.equal(injected503Once, true, "presigned client must retry 503 via withSnapshotRetry");
 		assert.deepEqual(await store.get(key, { expectedSha256: sha }), fileBytes);
 
-		// >5 GiB must fail immediately with a clear limit error
+		// >5 GiB must fail immediately with size-limit-exceeded (not invalid-key)
 		await assert.rejects(
 			() =>
 				store.putIfAbsent(
@@ -1667,7 +2295,8 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 					{ filePath: srcFile, size: 6 * 1024 * 1024 * 1024 },
 					{ sha256: "1".repeat(64), size: 6 * 1024 * 1024 * 1024 },
 				),
-			(err: unknown) => err instanceof SnapshotStoreError && /5 GiB/.test(err.summary),
+			(err: unknown) =>
+				err instanceof SnapshotStoreError && err.code === "size-limit-exceeded" && /5 GiB/.test(err.summary),
 		);
 		await store.close();
 	});
@@ -1684,11 +2313,11 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 			const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
 			if (req.method === "POST" && parsed.searchParams.get("uploadType") === "resumable") {
 				await readBody(req);
-				res.writeHead(200, { location: `${srv.url}/upload-session/m5`, date: new Date().toUTCString() });
+				res.writeHead(200, { location: `${srv.url}/upload-session/resumable-308`, date: new Date().toUTCString() });
 				res.end();
 				return;
 			}
-			if (req.method === "PUT" && parsed.pathname === "/upload-session/m5") {
+			if (req.method === "PUT" && parsed.pathname === "/upload-session/resumable-308") {
 				const range = String(req.headers["content-range"] ?? "");
 				if (range === "bytes */*") {
 					res.writeHead(308, {
@@ -1736,7 +2365,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 				res.writeHead(200, { "content-type": "application/json", date: new Date().toUTCString() });
 				res.end(
 					JSON.stringify({
-						etag: '"m5-e1"',
+						etag: '"gcs-308-e1"',
 						generation: "10",
 						metageneration: "1",
 						size: String(received.byteLength),
@@ -1752,7 +2381,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		serversToClose.push(srv.close);
 
 		const store = await openSnapshotObjectStore({
-			url: "gs://m5-bucket/p1",
+			url: "gs://resumable-308-bucket/prefix",
 			gcs: { endpoint: srv.url },
 			credential: { type: "gcs-token", accessToken: "tok", expiresAt: "2099-01-01T00:00:00Z" },
 			tuning: {
@@ -1798,7 +2427,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 					return;
 				}
 				const body = await readBody(req);
-				const etag = `"p1-${count}"`;
+				const etag = `"stall-${count}"`;
 				blobs.set(key, { data: body, etag, sha256: String(req.headers["x-ms-meta-sha256"] ?? "") });
 				res.writeHead(201, { etag, "last-modified": new Date().toUTCString(), date: new Date().toUTCString() });
 				res.end();
@@ -1829,7 +2458,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		serversToClose.push(srv.close);
 
 		const store = await openSnapshotObjectStore({
-			url: "az://devstoreaccount1/snapshots/p1-perf",
+			url: "az://devstoreaccount1/snapshots/stall-retry",
 			azure: { endpoint: srv.url },
 			credential: { type: "azure-sas", sas: "sv=2025-01-05&sp=rcw&sig=OK", expiresAt: "2099-01-01T00:00:00Z" },
 			tuning: {
@@ -1843,7 +2472,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 
 		const durationsMs: number[] = [];
 		for (let i = 0; i < 6; i++) {
-			const data = new TextEncoder().encode(`p1-fast-retry-object-${i}`);
+			const data = new TextEncoder().encode(`stall-retry-object-${i}`);
 			const sha = sha256Bytes(data);
 			const t0 = performance.now();
 			const res = await store.putIfAbsent(dataObjectKey(sha), data, { sha256: sha, size: data.byteLength });
@@ -1865,7 +2494,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 			"exports.DefaultAzureCredential = class { async getToken() { return null; } };",
 		);
 		const proxiedAz = await openSnapshotObjectStore({
-			url: "az://myaccount/mycontainer/p1",
+			url: "az://myaccount/mycontainer/imds-proxy",
 			agentDir: pkgRoot,
 			env: { HTTPS_PROXY: "http://127.0.0.1:8888" },
 		});
@@ -1980,7 +2609,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		serversToClose.push(server.close);
 
 		const store = await openSnapshotObjectStore({
-			url: "s3://n1-bucket/prefix",
+			url: "s3://list-parts-bucket/prefix",
 			s3: { endpoint: server.url, region: "us-east-1", forcePathStyle: true },
 			env: { AWS_ACCESS_KEY_ID: "test", AWS_SECRET_ACCESS_KEY: "test" },
 			tuning: {
@@ -2130,7 +2759,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		});
 		serversToClose.push(azServer.close);
 
-		const cacheDir = join(tempDir, "n2-cache");
+		const cacheDir = join(tempDir, "verified-memo-cache");
 		const blob50 = Buffer.alloc(50 * 1024 * 1024, 0x51);
 		blob50[0] = 0x77;
 		const sha50 = sha256Bytes(blob50);
@@ -2138,7 +2767,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 
 		const openAz = () =>
 			openSnapshotObjectStore({
-				url: "az://acct/cont/n2",
+				url: "az://acct/cont/verified-memo",
 				azure: { endpoint: `${azServer.url}/acct` },
 				credential: { type: "azure-sas", sas: "sv=2023-11-03&sp=rcw&sig=test" },
 				cacheDir,
@@ -2170,7 +2799,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		assert.equal(azGetBytes, 0, "save after touch() must still download 0 bytes");
 
 		// Tamper with stored blob (same 50 MiB size, same sha256 metadata, corrupted bytes + NEW ETag!)
-		const fullKeyPath = `/acct/cont/n2/${key50}`;
+		const fullKeyPath = `/acct/cont/verified-memo/${key50}`;
 		const metaEntry = azMeta.get(fullKeyPath)!;
 		metaEntry.fillByte = 0xee;
 		metaEntry.etag = '"az-etag-tampered"';
@@ -2217,7 +2846,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		serversToClose.push(s3Server.close);
 
 		const coldS3 = await openSnapshotObjectStore({
-			url: "s3://n2-bucket/cold",
+			url: "s3://verified-memo-bucket/cold",
 			s3: { endpoint: s3Server.url, region: "us-east-1", forcePathStyle: true },
 			env: { AWS_ACCESS_KEY_ID: "test", AWS_SECRET_ACCESS_KEY: "test" },
 			tuning: { multipartThresholdBytes: 6 * 1024 * 1024, multipartPartBytes: 6 * 1024 * 1024 },
@@ -2297,7 +2926,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		serversToClose.push(server.close);
 
 		const store = await openSnapshotObjectStore({
-			url: "az://acct/cont/n3",
+			url: "az://acct/cont/uncommitted-fallback",
 			azure: { endpoint: `${server.url}/acct` },
 			credential: { type: "azure-sas", sas: "sv=2023-11-03&sp=rcw&sig=test" },
 			tuning: { multipartThresholdBytes: 64 * 1024, multipartPartBytes: 64 * 1024 },
@@ -2306,7 +2935,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		// 1. Replayable { filePath } above multipartThresholdBytes (<= 5000 MiB): falls back to single Put Blob!
 		const payload = Buffer.alloc(200 * 1024, 0x2a);
 		const sha = sha256Bytes(payload);
-		const filePath = join(tempDir, "n3-fallback.bin");
+		const filePath = join(tempDir, "uncommitted-fallback.bin");
 		await writeFile(filePath, payload);
 		const r = await store.putIfAbsent(
 			dataObjectKey(sha),
@@ -2346,7 +2975,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		await store.close();
 	});
 
-	it("S3 presigned: streams large 64 MiB non-file AsyncIterable with bounded memory and aborts mismatched streams", async () => {
+	it("S3 presigned: streams large 64 MiB non-file AsyncIterable with bounded bytes in flight and aborts mismatched streams", async () => {
 		const totalSize = 64 * 1024 * 1024;
 		const chunkSize = 64 * 1024;
 		const chunkCount = totalSize / chunkSize;
@@ -2423,7 +3052,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		serversToClose.push(server.close);
 
 		const store = await openSnapshotObjectStore({
-			url: "s3://n4-bucket/presigned-stream",
+			url: "s3://presigned-stream-bucket/presigned-stream",
 			s3: { endpoint: server.url, region: "us-east-1", forcePathStyle: true },
 			credential: {
 				type: "aws-presigned",
@@ -2432,10 +3061,10 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 			tuning: { multipartThresholdBytes: 5 * 1024 * 1024, multipartPartBytes: 5 * 1024 * 1024 },
 		});
 
-		// 1. Stream a 64 MiB non-file AsyncIterable: verify BOTH that the server receives bytes while
-		//    streaming (never whole-stream buffered before PUT!) AND that memory stays strictly bounded!
-		const baselineAb = process.memoryUsage().arrayBuffers;
-		let peakAbDelta = 0;
+		// 1. Stream a 64 MiB non-file AsyncIterable: the server receives bytes while the source is still
+		//    producing, and the bytes produced but not yet received stay bounded. Counting those bytes, rather
+		//    than process-wide ArrayBuffer memory, keeps the check independent of when the garbage collector runs.
+		let peakInFlightBytes = 0;
 		let yieldedBytes = 0;
 		let serverSeenMidStream = 0;
 		async function* bigStream(): AsyncIterable<Uint8Array> {
@@ -2443,10 +3072,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 				if (i === Math.floor(chunkCount / 2)) {
 					serverSeenMidStream = serverReceivedBytes;
 				}
-				if (i % 64 === 0) {
-					const delta = process.memoryUsage().arrayBuffers - baselineAb;
-					if (delta > peakAbDelta) peakAbDelta = delta;
-				}
+				peakInFlightBytes = Math.max(peakInFlightBytes, yieldedBytes - serverReceivedBytes);
 				yieldedBytes += chunkSize;
 				yield unitChunk;
 			}
@@ -2469,8 +3095,8 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 			`expected streaming PUT (server must receive bytes before stream finishes; got ${serverSeenMidStream} at halfway)`,
 		);
 		assert.ok(
-			peakAbDelta < 40 * 1024 * 1024,
-			`expected bounded memory while streaming 64 MiB non-file source, peak arrayBuffers delta was ${Math.round(peakAbDelta / (1024 * 1024))} MiB`,
+			peakInFlightBytes < 32 * 1024 * 1024,
+			`expected at most 32 MiB produced but not yet received while streaming a 64 MiB source, saw ${Math.round(peakInFlightBytes / (1024 * 1024))} MiB`,
 		);
 
 		// 2. Non-file stream whose actual SHA-256 does not match options.sha256 must fail with `corrupt` and not commit!
@@ -2506,7 +3132,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 
 			if (req.method === "POST" && url.searchParams.has("uploads")) {
 				await readBody(req);
-				const id = `r1-up-${uploads.size + 1}`;
+				const id = `mid-drop-up-${uploads.size + 1}`;
 				uploads.set(id, new Map());
 				res.writeHead(200, { "content-type": "application/xml" });
 				res.end(`<InitiateMultipartUploadResult><UploadId>${id}</UploadId></InitiateMultipartUploadResult>`);
@@ -2589,7 +3215,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		serversToClose.push(server.close);
 
 		const store = await openSnapshotObjectStore({
-			url: "s3://r1-bucket/terminated",
+			url: "s3://mid-body-drop-bucket/terminated",
 			s3: { endpoint: server.url, region: "us-east-1", forcePathStyle: true },
 			env: { AWS_ACCESS_KEY_ID: "test", AWS_SECRET_ACCESS_KEY: "test" },
 			tuning: {
@@ -3025,75 +3651,100 @@ if (liveGcsUrl || liveMinioUrl || liveAzuriteUrl) {
 				//    Writer B uploads with 7u part size -> content-bound block IDs never reuse Writer A's stale block,
 				//    and a forged-MD5 Put Block List corrupt blob is caught by streaming SHA-256 and repaired via If-Match!
 				const u = 64 * 1024;
-				const c1Bytes = new Uint8Array(20 * u);
-				for (let i = 0; i < c1Bytes.length; i += 193) c1Bytes[i] = (i * 23) & 0xff;
-				const c1Sha = sha256Bytes(c1Bytes);
-				const c1Key = dataObjectKey(c1Sha);
-				const c1Blob = `rcw-faults/${c1Key}`;
-				const staleSlice = c1Bytes.subarray(12 * u, 18 * u);
+				const staleBlockBytes = new Uint8Array(20 * u);
+				for (let i = 0; i < staleBlockBytes.length; i += 193) staleBlockBytes[i] = (i * 23) & 0xff;
+				const staleBlockSha = sha256Bytes(staleBlockBytes);
+				const staleBlockKey = dataObjectKey(staleBlockSha);
+				const staleBlockBlob = `rcw-faults/${staleBlockKey}`;
+				const staleSlice = staleBlockBytes.subarray(12 * u, 18 * u);
 				const stalePart3Id = Buffer.from(
 					`at-00000003-${createHash("md5").update(staleSlice).digest("hex")}`,
 					"utf8",
 				).toString("base64");
-				await azuriteStageRawBlock(endpoint, containerName, c1Blob, stalePart3Id, staleSlice);
+				await azuriteStageRawBlock(endpoint, containerName, staleBlockBlob, stalePart3Id, staleSlice);
 
-				const c1Store = await openSnapshotObjectStore({
+				const staleBlockStore = await openSnapshotObjectStore({
 					url: `az://${AZURITE_ACCOUNT_NAME}/${containerName}/rcw-faults`,
 					azure: { endpoint: `${endpoint}/${AZURITE_ACCOUNT_NAME}` },
 					credential: { type: "azure-sas", sas: rcwSas, expiresAt: expiresAt.toISOString() },
 					tuning: { multipartThresholdBytes: 4 * u, multipartPartBytes: 7 * u },
 				});
-				const c1Put = await c1Store.putIfAbsent(c1Key, c1Bytes, { sha256: c1Sha, size: c1Bytes.byteLength });
-				assert.equal(c1Put.created, true);
-				assert.deepEqual(await c1Store.get(c1Key, { expectedSha256: c1Sha }), c1Bytes);
+				const staleBlockPut = await staleBlockStore.putIfAbsent(staleBlockKey, staleBlockBytes, {
+					sha256: staleBlockSha,
+					size: staleBlockBytes.byteLength,
+				});
+				assert.equal(staleBlockPut.created, true);
+				assert.deepEqual(
+					await staleBlockStore.get(staleBlockKey, { expectedSha256: staleBlockSha }),
+					staleBlockBytes,
+				);
 
 				// Forge a corrupt Put Block List blob with matching Content-MD5 and x-ms-meta-sha256!
 				const forgedBlk = Buffer.from(`at-00000001-${"f".repeat(32)}`, "utf8").toString("base64");
 				await azuriteStageRawBlock(
 					endpoint,
 					containerName,
-					c1Blob,
+					staleBlockBlob,
 					forgedBlk,
-					new Uint8Array(c1Bytes.byteLength).fill(0x99),
+					new Uint8Array(staleBlockBytes.byteLength).fill(0x99),
 				);
-				await azuriteCommitRawBlockList(endpoint, containerName, c1Blob, [forgedBlk], {
-					"x-ms-blob-content-md5": createHash("md5").update(c1Bytes).digest("base64"),
-					"x-ms-meta-sha256": c1Sha,
+				await azuriteCommitRawBlockList(endpoint, containerName, staleBlockBlob, [forgedBlk], {
+					"x-ms-blob-content-md5": createHash("md5").update(staleBlockBytes).digest("base64"),
+					"x-ms-meta-sha256": staleBlockSha,
 				});
-				const c1Repaired = await c1Store.putIfAbsent(c1Key, c1Bytes, { sha256: c1Sha, size: c1Bytes.byteLength });
-				assert.equal(c1Repaired.created, true, "forged-MD5 Azure Put Block List must be repaired via If-Match");
-				assert.deepEqual(await c1Store.get(c1Key, { expectedSha256: c1Sha }), c1Bytes);
+				const forgedRepaired = await staleBlockStore.putIfAbsent(staleBlockKey, staleBlockBytes, {
+					sha256: staleBlockSha,
+					size: staleBlockBytes.byteLength,
+				});
+				assert.equal(forgedRepaired.created, true, "forged-MD5 Azure Put Block List must be repaired via If-Match");
+				assert.deepEqual(
+					await staleBlockStore.get(staleBlockKey, { expectedSha256: staleBlockSha }),
+					staleBlockBytes,
+				);
 
 				// 4. Leftover uncommitted block with a different 12-byte ID length on live Azurite:
 				//    causes Put Block to return HTTP 400 InvalidBlobOrBlock; fallback to single Put Blob clears the
 				//    uncommitted list under sp=rcw SAS (zero DELETE!) and succeeds; > 5000 MiB reports `corrupt`.
-				const n3Bytes = new Uint8Array(10 * u);
-				for (let i = 0; i < n3Bytes.length; i += 173) n3Bytes[i] = (i * 29) & 0xff;
-				const n3Sha = sha256Bytes(n3Bytes);
-				const n3Key = dataObjectKey(n3Sha);
-				const n3Blob = `rcw-faults/${n3Key}`;
+				const incompatBytes = new Uint8Array(10 * u);
+				for (let i = 0; i < incompatBytes.length; i += 173) incompatBytes[i] = (i * 29) & 0xff;
+				const incompatSha = sha256Bytes(incompatBytes);
+				const incompatKey = dataObjectKey(incompatSha);
+				const incompatBlob = `rcw-faults/${incompatKey}`;
 				const legacyShortId = Buffer.from("legacy-id-12", "utf8").toString("base64");
-				await azuriteStageRawBlock(endpoint, containerName, n3Blob, legacyShortId, new Uint8Array(1024).fill(0xaa));
-				const n3Put = await c1Store.putIfAbsent(n3Key, n3Bytes, { sha256: n3Sha, size: n3Bytes.byteLength });
-				assert.equal(n3Put.created, true, "fallback to single Put Blob must clear incompatible uncommitted blocks");
-				assert.deepEqual(await c1Store.get(n3Key, { expectedSha256: n3Sha }), n3Bytes);
-
-				const n3OverKey = dataObjectKey("d".repeat(64));
 				await azuriteStageRawBlock(
 					endpoint,
 					containerName,
-					`rcw-faults/${n3OverKey}`,
+					incompatBlob,
+					legacyShortId,
+					new Uint8Array(1024).fill(0xaa),
+				);
+				const incompatPut = await staleBlockStore.putIfAbsent(incompatKey, incompatBytes, {
+					sha256: incompatSha,
+					size: incompatBytes.byteLength,
+				});
+				assert.equal(
+					incompatPut.created,
+					true,
+					"fallback to single Put Blob must clear incompatible uncommitted blocks",
+				);
+				assert.deepEqual(await staleBlockStore.get(incompatKey, { expectedSha256: incompatSha }), incompatBytes);
+
+				const overLimitKey = dataObjectKey("d".repeat(64));
+				await azuriteStageRawBlock(
+					endpoint,
+					containerName,
+					`rcw-faults/${overLimitKey}`,
 					legacyShortId,
 					new Uint8Array(1024).fill(0xbb),
 				);
-				async function* n3OverStream(): AsyncIterable<Uint8Array> {
+				async function* overLimitStream(): AsyncIterable<Uint8Array> {
 					yield new Uint8Array(7 * u).fill(0x22);
 				}
 				await assert.rejects(
 					() =>
-						c1Store.putIfAbsent(
-							n3OverKey,
-							{ stream: n3OverStream(), size: 5000 * 1024 * 1024 + 4096 },
+						staleBlockStore.putIfAbsent(
+							overLimitKey,
+							{ stream: overLimitStream(), size: 5000 * 1024 * 1024 + 4096 },
 							{
 								sha256: "d".repeat(64),
 								size: 5000 * 1024 * 1024 + 4096,
@@ -3106,8 +3757,97 @@ if (liveGcsUrl || liveMinioUrl || liveAzuriteUrl) {
 						/5000 MiB/.test(err.summary),
 				);
 
-				await c1Store.close();
+				await staleBlockStore.close();
 				await proxiedStore.close();
+			});
+		}
+
+		const liveMinioKmsKeyId = process.env.ATOMIC_TEST_MINIO_KMS_KEY_ID?.trim();
+		if (liveMinioUrl && liveMinioKmsKeyId) {
+			it("MinIO SSE-KMS default bucket: per-part x-amz-checksum-sha256 verifies multipart upload and cold dedupe with 0 bytes downloaded", async () => {
+				const endpoint = liveMinioUrl.replace(/\/+$/u, "");
+				const bucket = `atomic-kms-default-${Date.now()}`;
+				await ensureMinioBucket(endpoint, bucket);
+				await enableMinioBucketKmsDefault(endpoint, bucket, liveMinioKmsKeyId);
+
+				let getCalls = 0;
+				let downloadedBytes = 0;
+				let sawKmsSseOnHead = false;
+				let sawCompositeSha256OnHead = false;
+				const target = new URL(endpoint);
+				const countingProxy = await startHttpServer(async (req, res) => {
+					const method = req.method ?? "GET";
+					const path = req.url ?? "/";
+					const upReq = httpRequest(
+						{
+							hostname: target.hostname,
+							port: Number(target.port || 80),
+							method,
+							path,
+							headers: { ...req.headers },
+						},
+						(upRes) => {
+							if (method === "HEAD" && upRes.statusCode === 200) {
+								if (upRes.headers["x-amz-server-side-encryption"] === "aws:kms") sawKmsSseOnHead = true;
+								if (typeof upRes.headers["x-amz-checksum-sha256"] === "string") sawCompositeSha256OnHead = true;
+							}
+							if (method === "GET") {
+								getCalls += 1;
+								upRes.on("data", (chunk: Buffer) => {
+									downloadedBytes += chunk.byteLength;
+								});
+							}
+							res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+							upRes.pipe(res);
+						},
+					);
+					upReq.on("error", (err) => {
+						if (!res.headersSent) res.writeHead(502);
+						res.end(err.message);
+					});
+					req.pipe(upReq);
+				});
+				closers.push(countingProxy.close);
+
+				const openKmsStore = () =>
+					openSnapshotObjectStore({
+						url: `s3://${bucket}/kms-checksum`,
+						s3: { endpoint: countingProxy.url, region: "us-east-1", forcePathStyle: true },
+						env: { AWS_ACCESS_KEY_ID: "minioadmin", AWS_SECRET_ACCESS_KEY: "minioadmin" },
+						tuning: {
+							multipartThresholdBytes: S3_MIN_MULTIPART_PART_BYTES,
+							multipartPartBytes: S3_MIN_MULTIPART_PART_BYTES,
+						},
+					});
+
+				const payload = Buffer.alloc(2 * S3_MIN_MULTIPART_PART_BYTES + 4096, 0x67);
+				for (let i = 0; i < payload.length; i += 4096) payload[i] = (i >>> 12) & 0xff;
+				const sha = sha256Bytes(payload);
+				const key = dataObjectKey(sha);
+
+				// 1. Multipart upload onto real MinIO SSE-KMS default bucket (no kmsKeyId in client config):
+				//    must download 0 bytes because per-part x-amz-checksum-sha256 + composite ChecksumSHA256 proves integrity!
+				const writer = await openKmsStore();
+				const putRes = await writer.putIfAbsent(key, payload, { sha256: sha, size: payload.byteLength });
+				assert.equal(putRes.created, true);
+				assert.equal(sawKmsSseOnHead, true, "expected MinIO bucket default x-amz-server-side-encryption: aws:kms");
+				assert.equal(sawCompositeSha256OnHead, true, "expected MinIO composite x-amz-checksum-sha256 on HEAD");
+				assert.equal(getCalls, 0, "SSE-KMS multipart upload with per-part SHA-256 must perform 0 GETs");
+				assert.equal(downloadedBytes, 0, "SSE-KMS multipart upload with per-part SHA-256 must download 0 bytes");
+				await writer.close();
+
+				// 2. Cold store (fresh instance, no cacheDir / no memo) deduping the 10 MiB SSE-KMS blob also downloads 0 bytes!
+				const coldReader = await openKmsStore();
+				const dedupRes = await coldReader.putIfAbsent(key, payload, { sha256: sha, size: payload.byteLength });
+				assert.equal(dedupRes.created, false);
+				assert.equal(getCalls, 0, "cold SSE-KMS dedupe must confirm composite x-amz-checksum-sha256 with 0 GETs");
+				assert.equal(downloadedBytes, 0, "cold SSE-KMS dedupe must download 0 bytes");
+
+				// 3. Explicit GET reads back exact verified plaintext bytes from KMS-encrypted bucket.
+				const got = await coldReader.get(key, { expectedSha256: sha });
+				assert.deepEqual(got, new Uint8Array(payload));
+				assert.equal(downloadedBytes, payload.byteLength);
+				await coldReader.close();
 			});
 		}
 

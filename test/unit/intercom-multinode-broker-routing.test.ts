@@ -1813,10 +1813,11 @@ test("unwritten tail release, shutdown, and stores lacking releaseClaims each pr
 		assert.ok(currentOwner !== undefined);
 		await owners.retireBroker(currentOwner.brokerId);
 		vi.advanceTimersByTime(BROKER_LEASE_RENEW_INTERVAL_MS);
-		// Wait for B's renewal to observe the lost owner and mark the registration fenced.
-		const bRenewSpy = vi.spyOn(b!.opened.state.outbox, "renewClaims");
-		await vi.waitFor(() => assert.equal(bRenewSpy.mock.calls.length, 1), { timeout: CROSS_NODE_WAIT_MS });
-		bRenewSpy.mockRestore();
+		// B's owner renewal, its own round on the same interval, finds the id lost and fences this registration. Waiting
+		// for the other round's claim renewal instead let the departure below come first on a slow runner.
+		await vi.waitFor(() => assert.ok(b!.fenced.includes(recipient), "B fenced the registration"), {
+			timeout: CROSS_NODE_WAIT_MS,
+		});
 
 		const outbox = b!.opened.state.outbox;
 		const releaseManySpy = vi.spyOn(outbox, "releaseClaims");

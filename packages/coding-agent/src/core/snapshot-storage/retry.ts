@@ -8,6 +8,7 @@
 
 import { setLongTimeout } from "@bastani/atomic-timers";
 import { SnapshotStoreError } from "./errors.js";
+import { SNAPSHOT_IDLE_TIMEOUT_CODE } from "./optional-sdk.js";
 import type { SnapshotStorageTuning } from "./types.js";
 
 export interface SnapshotRetryOptions {
@@ -163,6 +164,29 @@ function collectErrorChain(error: unknown): { readonly codes: string[]; readonly
 		cur = obj.cause;
 	}
 	return { codes, messages };
+}
+
+const IDLE_TIMEOUT_CODES = new Set([SNAPSHOT_IDLE_TIMEOUT_CODE, "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"]);
+
+/**
+ * Recognizes an idle timeout: no response headers or body bytes arrived, or the server stopped reading the request
+ * body, for `idleTimeoutMs` (from `snapshotHttpFetch` or from undici's own timers).
+ */
+export function isIdleTimeoutError(error: unknown): boolean {
+	return collectErrorChain(error).codes.some((code) => IDLE_TIMEOUT_CODES.has(code));
+}
+
+/**
+ * Reads an error response's body for its error code. When the body is cut off by an idle timeout or an abort, the
+ * failure is rethrown so the attempt is classified by it, not by a status code whose body never arrived.
+ */
+export async function readErrorResponseText(res: Response, signal?: AbortSignal): Promise<string> {
+	try {
+		return await res.text();
+	} catch (error) {
+		if (isIdleTimeoutError(error) || signal?.aborted) throw error;
+		return "";
+	}
 }
 
 /**

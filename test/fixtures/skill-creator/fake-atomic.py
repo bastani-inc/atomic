@@ -1,6 +1,10 @@
 """A stand-in for `atomic -p` used by the skill-creator script tests. No model, no network.
 
-It waits FAKE_ATOMIC_STARTUP seconds when set, records how it was started in
+Started with `--mode rpc`, it answers each get_commands request on standard input with the skills
+FAKE_ATOMIC_SKILLS (a JSON object of command name -> SKILL.md path, such as {"sample@builtin": ...})
+names, records how it was started in FAKE_ATOMIC_LOG/<pid>.rpc, and exits.
+
+Otherwise it waits FAKE_ATOMIC_STARTUP seconds when set, records how it was started in
 FAKE_ATOMIC_LOG/<pid>.json, then plays the scenario that
 FAKE_ATOMIC_PLAN (a JSON object of prompt -> scenario) or FAKE_ATOMIC_SCENARIO names:
 
@@ -72,7 +76,8 @@ args = sys.argv[1:]
 prompt = sys.stdin.buffer.read().decode("utf-8")
 plan = json.loads(os.environ.get("FAKE_ATOMIC_PLAN", "{}"))
 scenario = plan.get(prompt, os.environ.get("FAKE_ATOMIC_SCENARIO", "read-skill"))
-skill_dir = Path(args[args.index("--skill") + 1]) if "--skill" in args else None
+# The candidate: the last --skill, after the skills a query lists beside it.
+skill_dir = Path(args[len(args) - args[::-1].index("--skill")]) if "--skill" in args else None
 record = {
     "pid": os.getpid(),
     "ppid": os.getppid(),
@@ -123,6 +128,19 @@ def hold() -> None:
     while True:
         time.sleep(1)
 
+
+if "--mode" in args and args[args.index("--mode") + 1 :][:1] == ["rpc"]:
+    requests = [json.loads(line) for line in prompt.splitlines() if line.strip()]
+    (log / f"{os.getpid()}.rpc").write_text(
+        json.dumps({"pid": os.getpid(), "args": args, "cwd": os.getcwd(), "requests": requests}), encoding="utf-8"
+    )
+    skills = json.loads(os.environ.get("FAKE_ATOMIC_SKILLS", "{}"))
+    for request in requests:
+        if request.get("type") == "get_commands":
+            commands = [{"name": "session-name", "source": "extension", "sourceInfo": {"path": "/extension.ts"}}]
+            commands += [{"name": f"skill:{name}", "source": "skill", "sourceInfo": {"path": path}} for name, path in skills.items()]
+            emit({"id": request.get("id"), "type": "response", "command": "get_commands", "success": True, "data": {"commands": commands}})
+    sys.exit(0)
 
 save()
 emit({"type": "session", "version": 4})

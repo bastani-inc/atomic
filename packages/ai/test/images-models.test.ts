@@ -8,6 +8,7 @@ import {
 	getModelType,
 	hasApi,
 	isModelType,
+	type ModelsRequestAuth,
 	type Provider,
 } from "../src/models.ts";
 import { InMemoryModelsStore } from "../src/models-store.ts";
@@ -257,6 +258,53 @@ describe("Models with image models", () => {
 			SHARED: "request",
 		});
 		expect(calls[0].options?.headers).toEqual({ "x-base": "1", "x-extra": "2" });
+	});
+
+	it("shows observeRequestAuth copies of the key, headers and env the request is sent with, model headers included", async () => {
+		const models = createModels();
+		models.setProvider(
+			createProvider({
+				id: "p1",
+				auth: {
+					apiKey: {
+						name: "Test key",
+						resolve: async () => ({
+							auth: { apiKey: "provider-key", headers: { "x-base": "1" } },
+							env: { PROVIDER_ONLY: "provider" },
+						}),
+					},
+				},
+				models: [{ ...imageModel("p1", "model-a"), headers: { "x-model-key": "model-key" } }],
+				images: {
+					"test-images": {
+						generateImages: async (model, _context, options) => {
+							calls.push({ model, options });
+							return okResult(model);
+						},
+					},
+				},
+			}),
+		);
+		const model = models.getModelOfType("image", "p1", "model-a")!;
+		const calls: GenerateCall[] = [];
+		const observed: ModelsRequestAuth[] = [];
+
+		await models.generateImages(model, context, {
+			transformHeaders: (headers) => ({ ...headers, "x-extra": "2" }),
+			observeRequestAuth: (auth) => {
+				observed.push(auth);
+				(auth.headers as Record<string, string>)["x-changed"] = "by observer";
+			},
+		});
+
+		expect(observed).toEqual([
+			{
+				apiKey: "provider-key",
+				headers: { "x-model-key": "model-key", "x-base": "1", "x-extra": "2", "x-changed": "by observer" },
+				env: { PROVIDER_ONLY: "provider" },
+			},
+		]);
+		expect(calls[0].options?.headers).not.toHaveProperty("x-changed");
 	});
 
 	it("returns error results instead of rejecting", async () => {

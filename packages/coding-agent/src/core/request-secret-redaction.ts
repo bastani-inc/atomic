@@ -9,6 +9,8 @@ const SENSITIVE_NAME = /auth|key|token|secret|password|passwd|cookie|credential|
  * `x-use-auth`, are settings, and masking them would hide the same word everywhere in an error.
  */
 const MIN_LIKELY_SECRET_LENGTH = 8;
+/** What a request's error says instead of its text when one of its credentials is too short to mask. */
+export const WITHHELD_ERROR_TEXT = "error text not shown: the request's credential is too short to hide in it";
 /** How many finished requests' credentials a session's errors are still checked for, beyond the running ones'. */
 const REMEMBERED_FINISHED_REQUESTS = 16;
 
@@ -23,7 +25,7 @@ function valueAndCredentials(value: string): string[] {
  * The credentials one provider request is sent with, trimmed as the request sends them: its API key and the value
  * of each credential header such as `Authorization` (with the credentials after its scheme), whatever their length,
  * and the values of 8 characters or more of other headers and environment variables whose name looks like a
- * credential's. Values shorter than 4 characters are never masked (see `redactSecretValues`).
+ * credential's. Values shorter than 4 characters are never masked by value (see {@link hasUnmaskableSecret}).
  */
 export function requestSecrets(
 	apiKey: string | undefined,
@@ -80,6 +82,14 @@ function maskStandalone(text: string, secrets: readonly string[]): string {
 		}
 	}
 	return masked;
+}
+
+/**
+ * Whether `secrets` holds a credential too short to mask by value. Such a credential could appear in an error in any
+ * encoding, so the error's text cannot be shown at all.
+ */
+export function hasUnmaskableSecret(secrets: readonly string[]): boolean {
+	return secrets.some((secret) => secret.length < MIN_MASKED_SECRET_LENGTH);
 }
 
 /**

@@ -260,13 +260,13 @@ const agent = new Agent({
   // Queue drain modes: "one-at-a-time" (default) or "all"
   steeringMode: "one-at-a-time",
   followUpMode: "one-at-a-time",
-  // Optional predicate moving matching queued messages ahead of non-priority items
+  // Optional predicate that moves matching queued messages first
   prioritizeQueuedMessage: (message) => message.role === "system",
 
   // Session ID for provider prompt caching
   sessionId: "session-123",
 
-  // Client identity merged over DEFAULT_AGENT_IDENTITY ({ attribution: ATOMIC_ATTRIBUTION })
+  // Client identity merged over DEFAULT_AGENT_IDENTITY
   // Pass { attribution: null } to omit attribution headers
   identity: {
     attribution: { name: "my-app", url: "https://my-app.example" },
@@ -275,18 +275,18 @@ const agent = new Agent({
   // Dynamic API key resolution (for expiring OAuth tokens; must not throw)
   getApiKey: async (provider) => refreshToken(provider),
 
-  // Transport ("auto" default, "sse", or "websocket"), retry cap, and inspection hooks
+  // Transport ("auto" default, "sse", "websocket"), retries, and hooks
   transport: "auto",
   maxRetryDelayMs: 60_000,
   onPayload: (payload, _model) => payload,
   onResponse: (_response) => {},
   onProviderStreamEvent: (_event) => {},
 
-  // Rewrite a failed reply's error text before agent state and listeners see it,
+  // Rewrite a failed reply's error text before state and listeners see it,
   // for example to remove a credential the provider repeated
   redactErrorText: (text) => text.replaceAll(apiKey, "[redacted]"),
 
-  // Tool execution mode ("parallel" default, or "sequential") and unknown-tool error text
+  // Tool mode ("parallel" default, or "sequential") and unknown-tool text
   toolExecution: "parallel",
   unknownToolMessage: (toolName) => `Tool "${toolName}" isn't available.`,
 
@@ -372,8 +372,10 @@ agent.state.thinkingLevel = "medium";
 agent.state.tools = [myTool];
 agent.sessionId = "session-123";
 agent.thinkingBudgets = { minimal: 128, low: 512, medium: 1024, high: 2048 };
+agent.redactErrorText = (text) => text.replaceAll(apiKey, "[redacted]");
+agent.redactReplyErrorText(assistantMessage); // Redacts error text in place
 const hasQueued = agent.hasQueuedMessages();
-const queued = agent.peekQueuedMessages(); // Inspects next batch without consuming
+const queued = agent.peekQueuedMessages(); // Inspects without consuming
 const steering = agent.peekSteeringMessages();
 agent.reset();
 
@@ -608,7 +610,9 @@ The following table maps common runtime errors to their cause and fix:
 | Loop never ends when using `finishTurn` | Your `finishTurn` callback returned `{ action: "continue" }` unconditionally. | Return `{ action: "continue" }` only while your stop condition isn't met, and return `undefined` (or `{ action: "end" }`) to stop. |
 | `Connection closed by proxy server before the response completed` | Your proxy SSE endpoint closed the stream without emitting a `done` or `error` event. | Ensure `POST /api/stream` always flushes a terminal `done` or `error` SSE event before closing the response. |
 
-## Next steps
+## What's next
+
+Explore these companion packages to build a complete integration:
 
 - Learn provider catalogs, auth, streaming, and custom providers in [`@bastani/atomic-ai`](/libraries/ai).
 - Run sandboxed tool scripts with [`@bastani/atomic-codemode`](/libraries/codemode).
