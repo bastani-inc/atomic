@@ -4,7 +4,7 @@
 import { execSync } from "node:child_process";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { agentDirOf, cellEnv, firstJson, log, mkdirSync, newCli, runCli, sleep } from "./lib.mjs";
+import { IS_WIN, agentDirOf, cellEnv, firstJson, log, mkdirSync, newCli, releaseWorktree, runCli, sleep } from "./lib.mjs";
 
 const cfg = JSON.parse(readFileSync(process.argv[2], "utf8").replace(/^\uFEFF/, ""));
 const cli = newCli();
@@ -69,6 +69,7 @@ try {
 	}
 	out.clockRestored = new Date().toISOString();
 }
+if (IS_WIN) out.releaseA = releaseWorktree(W, cellEnv(join(cfg.root, "home-A"), cfg.env ?? {}));
 const r = B(["snapshots", "restore", "--chain", String(chain), "--into", W2, "--json"]);
 out.restoreB = { rc: r.rc, generation: r.j?.generation, status: r.j?.status };
 try {

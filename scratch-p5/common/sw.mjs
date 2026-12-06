@@ -120,8 +120,8 @@ if (phase === "sleep") {
 	const sv = A(["snapshots", "save", "--worktree", W2, "--json"]);
 	L(`${sv.rc === 0 && sv.j?.saved !== false ? "ok" : "FAIL"} ${cfg.label} gen2 save on B rc=${sv.rc} ms=${sv.ms} gen=${sv.j?.generation} uploaded=${sv.j?.uploadedBytes}`);
 } else if (phase === "wake2") {
-	const W3 = join(cfg.root, "wt-A2");
-	rmSync(W3, { recursive: true, force: true });
+	// Wake back on A in place: restore gen 2 into A's own worktree folder (still attached at gen 1, no unsaved edits).
+	const W3 = join(cfg.root, "wt-A1");
 	const chain = JSON.parse(readFileSync(join(cfg.out, `sw-${cfg.label}-gen2.json`), "utf8")).chain;
 	const r = A(["snapshots", "restore", "--chain", chain, "--into", W3, "--json"]);
 	L(`${r.rc === 0 ? "ok" : "FAIL"} ${cfg.label} wake2 restore rc=${r.rc} ms=${r.ms} gen=${r.j?.generation}`);

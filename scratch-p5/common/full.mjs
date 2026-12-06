@@ -6,7 +6,7 @@ import { randomBytes } from "node:crypto";
 import { closeSync, openSync, readFileSync, rmSync, statfsSync, truncateSync, unlinkSync, writeFileSync, writeSync, fsyncSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { agentDirOf, cellEnv, diffDigests, digestTree, firstJson, log, mkdirSync, newCli, runCli, sleep } from "./lib.mjs";
+import { IS_WIN, agentDirOf, cellEnv, diffDigests, digestTree, firstJson, log, mkdirSync, newCli, releaseWorktree, runCli, sleep } from "./lib.mjs";
 
 const cfg = JSON.parse(readFileSync(process.argv[2], "utf8").replace(/^\uFEFF/, ""));
 const only = process.argv[3];
@@ -72,11 +72,13 @@ function lastGen(f, W) {
 }
 
 function compareRestore(cell, W, chain, snapB) {
+	const a0 = digestTree(W);
+	if (IS_WIN) releaseWorktree(W, cellEnv(join(cfg.root, cell, "home-A"), cfg.env ?? {}));
 	const B = mk(cell, "home-B", snapB);
 	const W2 = join(cfg.root, cell, "wt-B");
 	const r = B(["snapshots", "restore", "--chain", String(chain), "--into", W2, "--json"]);
 	if (r.rc !== 0) return { restoreRc: r.rc, code: r.j?.error?.code ?? r.j?.code };
-	const a = digestTree(W);
+	const a = a0;
 	const b = digestTree(W2);
 	return { restoreRc: 0, generation: r.j?.generation, treeEqual: a.sha256 === b.sha256, diff: a.sha256 === b.sha256 ? undefined : diffDigests(a, b, 10) };
 }

@@ -64,6 +64,7 @@ end)
   R=$B/end; rm -rf $R; mkdir -p $R
   echo "{ \"label\": \"macos-$(uname -m)\", \"root\": \"$R\", \"out\": \"$OUT\", \"port\": 18997, \"storage\": \"file://$R/store\", \"settings\": { \"imageDir\": \"$R/images\", \"baseCacheDir\": \"$R/bases\" }, \"env\": {}, \"repo\": \"$REPO\", \"ref\": \"main\", \"bigGiB\": 2 }" > $R/cfg.json
   node $S/end.mjs $R/cfg.json ;;
+openover) bash "$S/openover.sh" $B/openover "$OUT/openover-macos-$(uname -m).txt" ;;
 newuser) P5_OUTDIR=$OUT bash "$(dirname "$0")/../linux/newuser.sh" "$HEAD" ;;
 *) echo "unknown step $STEP"; exit 2 ;;
 esac

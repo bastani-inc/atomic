@@ -3,7 +3,8 @@ import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, statSync, writeFileSync, appendFileSync } from "node:fs";
 import { homedir, platform } from "node:os";
-import { join, relative, sep } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 
 export const IS_WIN = platform() === "win32";
 export const IS_MAC = platform() === "darwin";
@@ -252,6 +253,13 @@ export function startFakeAi(here, port, logFile) {
 			p.kill();
 		} catch {}
 	};
+}
+
+/** Detaches a worktree the way an SDK host's release save does (session.close({ snapshots: "save" })). */
+export function releaseWorktree(cwd, env) {
+	const code = `const { saveSnapshot } = await import(${JSON.stringify(pathToFileURL(join(globalRoot(), "@bastani", "atomic", "dist", "index.js")).href)}); const r = await saveSnapshot({ cwd: ${JSON.stringify(cwd)}, reason: "release" }); console.log(JSON.stringify({ saved: r.saved, generation: r.generation, unchanged: r.unchanged, code: r.error?.code, message: r.error?.message }));`;
+	const r = spawnSync(process.execPath, ["--input-type=module", "-e", code], { cwd: dirname(cwd), env, encoding: "utf8", timeout: 900000, windowsHide: true });
+	return (r.stdout || r.stderr || "").trim().slice(-600);
 }
 
 export async function sleep(msDelay) {
