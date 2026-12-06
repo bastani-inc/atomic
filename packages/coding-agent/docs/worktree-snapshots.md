@@ -19,15 +19,20 @@ This page is a task guide for day-to-day workflows. For cloud storage setup, rol
 
 ## How disk-image snapshots work
 
-A worktree snapshot saves the state of a workspace's disk image so Atomic can recreate that exact directory later on the same machine or on a fresh machine running the same operating system. Atomic snapshots the mounted worktree disk image rather than the whole machine or running processes; after a wake, dev servers, watchers, and background shells must be restarted (you can automate startup through `.atomic/blueprint.yaml` or extension `session_start` hooks). Snapshots save a worktree that `atomic snapshots init` created inside a disk image; they don't save an ordinary `git clone` checkout. To move work in progress into a snapshot-backed worktree, commit and push it first, then create a prepared base from that branch (`--ref BRANCH`).
+Disk-image worktree snapshots follow the block-diff model introduced by Cognition's open-source [blockdiff](https://github.com/CognitionAI/blockdiff) ([design post](https://cognition.com/blog/blockdiff)):
 
-Three layers keep snapshot transfers small:
+1. **One prepared base image per repository and OS:** Atomic builds one shared sparse disk image holding a checkout and installed dependencies, stores it once as a compact `.bdiff`, and caches a verified read-only copy on each machine running that OS.
+2. **Copy-on-write worktrees:** Initializing or restoring a worktree makes a copy-on-write copy of the cached base image so each worktree gets its own writable disk image without duplicating unchanged blocks.
+3. **Block-level diffs (`BDIFFv1`):** Each save compares the worktree image against its base using Cognition's open `BDIFFv1` format, groups changed 4 KiB blocks into 8 MiB zstd-compressed chunks, and uploads only new chunks.
+4. **Stacked generations and compare-and-swap heads:** Every save adds a new generation without erasing earlier ones (so rollbacks and forks never alter prior history) and advances the chain head atomically by compare-and-swap (CAS), preventing two machines from silently overwriting each other.
 
-1. **Host operating system:** Stays separate and read-only; Atomic never snapshots the host OS.
-2. **Prepared repository base:** One shared sparse disk image per repository and OS holding a checkout and installed dependencies, downloaded once and cached read-only on each machine.
-3. **Per-session diffs:** Compact 8 MiB zstd-compressed `.bdiff` chunks recording only changed 4 KiB blocks relative to the base.
+Atomic differs from whole-VM snapshot systems in three intentional ways:
 
-Disk-image snapshots use the block-level diff format from Cognition's open-source [blockdiff](https://github.com/CognitionAI/blockdiff) ([design post](https://cognition.com/blog/blockdiff)).
+- **Per-worktree images, not whole machines or processes:** Atomic snapshots only the mounted worktree disk image, leaving the host OS and your home directory separate; after a wake, dev servers, watchers, and background shells must be restarted (you can automate startup through `.atomic/blueprint.yaml` or extension `session_start` hooks).
+- **Opt-in by default:** Snapshots stay off on fresh installs and after upgrading from Atomic 0.10.x until you turn them on with an explicit `snapshots.storage` location, so Atomic never creates disk images or uploads workspace files unasked.
+- **Same-OS restore only:** Because each disk image carries a native filesystem (`xfs-raw` on Linux, `vhdx-ntfs` on Windows, `apfs-sparseimage` on macOS) for byte-for-byte fidelity, a snapshot restores only on the same operating system (`os-mismatch` continues conversation-only).
+
+Snapshots save a worktree that `atomic snapshots init` created inside a disk image; they don't save an ordinary `git clone` checkout. To move work in progress into a snapshot-backed worktree, commit and push it first, then create a prepared base from that branch (`--ref BRANCH`).
 
 **Session storage** (SQLite or PostgreSQL) keeps conversations and a small pointer to each snapshot. **Snapshot storage** (`snapshots.storage`) keeps prepared bases, chunked diffs, manifests, and chain heads. Snapshot data never goes into SQLite or PostgreSQL.
 
@@ -359,7 +364,7 @@ Follow these steps to use worktree snapshots inside a Docker or Podman container
 
 4. Inside the container, run `atomic snapshots status --check`. Confirm that it prints `Mount check: ok` and `Check: ok`.
 
-Without access to loop devices, the check fails and says why, for example `Mount check: failed (12 ms) — Atomic can't mount worktree images here: Linux disk-image snapshots mount the worktree from a disk image, which needs a loop device (/dev/loop-control) and the CAP_SYS_ADMIN capability; …`, followed by the exact flags above. It says so too when the container has `/dev/loop-control` but not the loop devices, or when its AppArmor profile blocks mounts; `init`, `restore`, and the other commands that mount refuse with `privileges` and the same flags. Without `xfsprogs`, the check names the missing programs and the command that installs them on the container's distribution.
+Without access to loop devices, the check fails and says why, for example `Mount check: failed (12 ms) — Atomic can't mount worktree images here: Linux disk-image snapshots mount the worktree from a disk image, which needs a loop device (/dev/loop-control) and the CAP_SYS_ADMIN capability; …`, followed by the exact flags from the preceding steps. It says so too when the container has `/dev/loop-control` but not the loop devices, or when its AppArmor profile blocks mounts; `init`, `restore`, and the other commands that mount refuse with `privileges` and the same flags. Without `xfsprogs`, the check names the missing programs and the command that installs them on the container's distribution.
 
 ### Who can change the snapshot state folders {#state-folder-security}
 
@@ -382,9 +387,22 @@ Overlayfs, the root file system of most containers, is accepted on the same owne
 
 If you don't trust whoever can write the layers, set `snapshots.imageDir` to a folder on a local volume. Then whoever can write the volume's folder on the host can change the state folders: for a named Docker volume, the host's root account; for a bind mount, whoever that host folder's permissions let in (in a container without a user namespace, that includes the host account with your user ID).
 
-### Faster Linux saves with an XFS (`reflink=1`) image directory {#faster-linux-saves}
+### Use a reflink file system for your snapshot folders {#reflink-folders}
 
-Moving `snapshots.imageDir` and `snapshots.baseCacheDir` onto an XFS (`reflink=1`) volume unlocks **automatic turn-end saves during the session** and `metadata-only` diffs because Atomic can reflink-clone the frozen image in milliseconds instead of detaching or reading every block.
+Use **XFS (`reflink=1`)** or **btrfs** for `snapshots.imageDir` and `snapshots.baseCacheDir` on Linux—the same copy-on-write filesystems that Docker, containerd, and Incus recommend for their storage.
+
+On a filesystem without reflink copies (such as stock ext4 or XFS formatted with `reflink=0`), Atomic falls back with two real costs:
+
+- **No automatic turn-end saves:** Saves happen only at session end (`/quit` or the end of `atomic -p`), on release or close, or when you run `atomic snapshots save`.
+- **Slower saves and restores:** Every save detaches and copies the worktree image (or pauses up to 10 seconds to copy when busy), and every restore copies the whole base image rather than cloning it in milliseconds—taking about **51.5 seconds instead of 2.5 seconds** for a 1 GB worktree with its base cached.
+
+When `snapshots.imageDir` can't make quick copies on Linux, `atomic snapshots status` prints this fallback cost and links directly here:
+
+```text
+Image folder: /home/me/.atomic/agent/snapshot-images (ext4) can't make quick copies, so there are no turn-end saves and a restore copies the whole image: about 51.5 s instead of 2.5 s for a 1 GB worktree with its base cached. Use XFS (reflink=1) or btrfs for snapshots.imageDir: see https://docs.bastani.ai/worktree-snapshots#reflink-folders
+```
+
+To move your snapshot folders onto XFS (`reflink=1`) or btrfs:
 
 1. If you already have snapshot worktrees under the current `snapshots.imageDir`, save each one and record its chain ID before moving `snapshots.imageDir` (moving `snapshots.imageDir` leaves earlier worktrees mounted from the old folder, and Atomic doesn't save them until you restore them under the new one; `status`, `save`, and a session opened there say whose image folder they belong to and give the restore command):
 
@@ -394,11 +412,11 @@ Moving `snapshots.imageDir` and `snapshots.baseCacheDir` onto an XFS (`reflink=1
    sudo umount "$HOME/work/REPO_NAME"
    ```
 
-2. Format and mount an XFS (`reflink=1`) volume using either a spare disk or a sparse loop file on your existing disk:
+2. Mount an XFS (`reflink=1`) or btrfs filesystem at `/mnt/atomic-snapshots`. Use a spare disk or partition for everyday use, or try a root-owned loop file to test on an existing ext4 machine:
 
    <Tabs>
-     <Tab title="Option A: Spare disk">
-       Replace `/dev/nvme1n1` with your unmounted spare disk:
+     <Tab title="Option A: Spare disk or partition (recommended)">
+       Format an unmounted spare disk or partition (replace `/dev/nvme1n1` with your device) with XFS (`reflink=1`) and mount it (or mount an existing btrfs partition):
 
        ```bash
        sudo mkfs.xfs -m reflink=1 /dev/nvme1n1
@@ -406,8 +424,8 @@ Moving `snapshots.imageDir` and `snapshots.baseCacheDir` onto an XFS (`reflink=1
        sudo mount /dev/nvme1n1 /mnt/atomic-snapshots
        ```
      </Tab>
-     <Tab title="Option B: Sparse loop file">
-       Create and mount a 50 GiB sparse XFS loop file on an existing ext4 disk. Keep the file in a folder only root can change: the kernel reads the file system from it, so anyone who can write the file can hand the kernel a damaged file system.
+     <Tab title="Option B: Loop file (for a quick trial)">
+       To try reflink saves on an existing ext4 disk without repartitioning, create a 50 GiB sparse XFS loop file in a root-owned folder (never in `$HOME`). The kernel reads the filesystem from this file, so keeping it owned by `root` (`0600`) inside a `0700` root-owned folder stops other processes from handing the kernel a damaged filesystem:
 
        ```bash
        sudo install -d -m 0700 -o root -g root /var/lib/atomic
@@ -415,16 +433,23 @@ Moving `snapshots.imageDir` and `snapshots.baseCacheDir` onto an XFS (`reflink=1
        sudo chmod 0600 /var/lib/atomic/images.xfs
        sudo mkfs.xfs -m reflink=1 /var/lib/atomic/images.xfs
        sudo mkdir -p /mnt/atomic-snapshots
-       sudo mount -o loop,nosuid,nodev,noatime /var/lib/atomic/images.xfs /mnt/atomic-snapshots
+       sudo mount -o loop,nosuid,nodev,noatime \
+         /var/lib/atomic/images.xfs /mnt/atomic-snapshots
        ```
 
        Confirm that `sudo stat -c '%U %a' /var/lib/atomic/images.xfs` prints `root 600` and `findmnt -n -o SOURCE,FSTYPE /mnt/atomic-snapshots` prints a `/dev/loop` device and `xfs`.
+
+       Optional: To keep the trial mount across reboots without risking a boot failure if the file is removed, add a line with `nofail` to `/etc/fstab`:
+
+       ```text
+       /var/lib/atomic/images.xfs /mnt/atomic-snapshots xfs loop,nosuid,nodev,noatime,nofail 0 0
+       ```
 
        The disk that holds `/var/lib/atomic` fills as your worktrees fill, and when it is full the worktrees' writes are lost without an error. Atomic checks that disk's free space too (see "Free disk space for the image" in [What snapshots cost](#what-snapshots-cost)), so keep room on it for the images' full size.
      </Tab>
    </Tabs>
 
-3. Set ownership to your user and create the `images` and `bases` subdirectories (keeping both on the same XFS filesystem lets `init` and `restore` reflink-clone bases directly):
+3. Set ownership to your user and create the `images` and `bases` subdirectories (keeping both on the same XFS or btrfs filesystem lets `init` and `restore` reflink-clone bases directly):
 
    ```bash
    sudo chown -R "$USER:$USER" /mnt/atomic-snapshots
@@ -449,7 +474,7 @@ Moving `snapshots.imageDir` and `snapshots.baseCacheDir` onto an XFS (`reflink=1
    atomic snapshots status --worktree "$HOME/work/REPO_NAME"
    ```
 
-   Confirm that `atomic snapshots status` prints `on xfs: metadata-only` and `Turn-end snapshots: on`. The turn-end line appears only for a snapshot worktree, so pass `--worktree` (or run it inside the worktree); for a worktree you set up after the move with `atomic snapshots init`, check that one the same way.
+   Confirm that `atomic snapshots status` prints `on xfs: metadata-only` (or `on btrfs: metadata-only`) and `Turn-end snapshots: on`. The turn-end line appears only for a snapshot worktree, so pass `--worktree` (or run it inside the worktree); for a worktree you set up after the move with `atomic snapshots init`, check that one the same way.
 
 ## What is saved and what is left out {#what-is-left-out}
 
@@ -466,12 +491,39 @@ Because snapshots operate on the mounted worktree disk image, everything inside 
 Because a disk-image snapshot captures every file inside the mounted worktree image, keep secrets and cloud credentials outside the worktree directory (and never inside `settings.json` or `snapshots.storage`). For optional client-side AES-256-GCM encryption, see [Configure encryption](/worktree-snapshots/cloud-storage#configure-encryption) and [What stays visible with client-side encryption](/worktree-snapshots/cloud-storage#what-stays-visible-with-client-side-encryption).
 </Warning>
 
+### Keep package caches inside the worktree (optional)
+
+Package managers normally store download caches in your home directory, which sits outside the worktree disk image. If you want warm download caches to travel inside your worktree snapshots across fresh machines, opt in by pointing cache-only environment variables into a gitignored folder inside the worktree through `.atomic/blueprint.yaml` (appending `KEY=VALUE` lines to `"$ENVRC"` exports them to later blueprint steps and to the session's shell tools; see [Set the environment up with a blueprint](/guides/resume-on-any-machine#set-the-environment-up-with-a-blueprint)):
+
+```yaml
+runs-on: [linux, macos, windows]
+initialize:
+  - name: Keep package download caches inside the worktree
+    run: |
+      CACHE_DIR="$PWD/.atomic-cache"
+      mkdir -p "$CACHE_DIR"/{npm,pip,uv,nuget,go/mod,go/build}
+      cat <<EOF >> "$ENVRC"
+      npm_config_cache=$CACHE_DIR/npm
+      PIP_CACHE_DIR=$CACHE_DIR/pip
+      UV_CACHE_DIR=$CACHE_DIR/uv
+      NUGET_PACKAGES=$CACHE_DIR/nuget
+      GOMODCACHE=$CACHE_DIR/go/mod
+      GOCACHE=$CACHE_DIR/go/build
+      EOF
+```
+
+Add `.atomic-cache/` to `.gitignore` (or `.git/info/exclude`) so cached packages don't show as untracked files in `git status`.
+
+To keep Cargo's downloaded crate cache (`registry/` and `git/`) inside the worktree too, create `$CACHE_DIR/cargo` and add `CARGO_HOME=$CACHE_DIR/cargo` only if you authenticate registries through environment variables (`CARGO_REGISTRY_TOKEN`) rather than `cargo login`, so no credentials file is ever written inside `$CACHE_DIR/cargo`.
+
+Never point credential-bearing tool homes or config files into the worktree—keep `~/.npmrc`, `~/.cargo/credentials` / `~/.cargo/credentials.toml`, `~/.docker`, `~/.ssh`, and cloud CLI directories (`~/.aws`, `~/.azure`, `~/.config/gcloud`) in your home directory outside the worktree.
+
 ## What snapshots cost
 
 Worktree snapshots use both local disk space and external object storage:
 
 - **Local disk space:** New sparse worktree images default to a virtual size of `20 GiB` (`snapshots.imageSizeBytes`), while actual disk usage stays proportional to written data. Atomic caches prepared bases in `snapshots.baseCacheDir` (default `~/.atomic/agent/snapshot-bases`) and cloud objects in `snapshots.cacheDir` (default cap `512 MiB`).
-- **Free disk space for the image:** `init`, `restore`, `fork --into`, and `base create` refuse with `image-too-large` unless the disk holding `snapshots.imageDir` has room for the image at its full size plus `1 GiB` spare. A save reports `lowDiskSpace` (and a session warns once) if free space drops below what the image can still take. On macOS and Windows, a save also refuses with `no-space` before it detaches the worktree when that disk can't take what the save may write (up to the image's used size, at most `snapshots.maxDiffBytes`) plus `1 GiB` spare, and says how much it needs and how much is free; nothing is saved or detached. When `snapshots.imageDir` is stored in a file on another disk (a loop file, as in [Option B of Faster Linux saves](#faster-linux-saves)), that disk fills as the worktrees fill, and when it is full the worktrees' writes are lost without an error. Atomic checks that disk too: the refusals and the warning name it and the file. On Linux a save also refuses with `no-space` when that disk can't take what the save may write plus `1 GiB` spare.
+- **Free disk space for the image:** `init`, `restore`, `fork --into`, and `base create` refuse with `image-too-large` unless the disk holding `snapshots.imageDir` has room for the image at its full size plus `1 GiB` spare. A save reports `lowDiskSpace` (and a session warns once) if free space drops below what the image can still take. On macOS and Windows, a save also refuses with `no-space` before it detaches the worktree when that disk can't take what the save may write (up to the image's used size, at most `snapshots.maxDiffBytes`) plus `1 GiB` spare, and says how much it needs and how much is free; nothing is saved or detached. When `snapshots.imageDir` is stored in a file on another disk (a trial loop file, as in [Option B of Use a reflink file system for your snapshot folders](#reflink-folders)), that disk fills as the worktrees fill, and when it is full the worktrees' writes are lost without an error. Atomic checks that disk too: the refusals and the warning name it and the file. On Linux a save also refuses with `no-space` when that disk can't take what the save may write plus `1 GiB` spare.
 - **When the disk fills anyway:** On Linux, XFS stops on the first out-of-space metadata write and Atomic publishes nothing while a write error is on record (checking every copy with `xfs_repair -n`). Free space, close programs using the worktree, unmount (`sudo umount DIR`), and from the parent folder run `atomic snapshots restore --into DIR` (then `cd DIR`) to save what the disk holds, or `atomic snapshots restore --force --into DIR` to discard edits since the last save. On Windows, a full image disk causes Windows to detach the image so the folder looks empty; `save` reports the full disk—free space on that drive, then run `atomic snapshots restore --chain CHAIN_ID --into DIR` from outside the folder.
 - **When snapshot storage is full:** A full disk under `file://` snapshot storage fails `save` with `no-space` without changing earlier saves. Free space, then save again; run `atomic snapshots collect` (or `atomic snapshots collect --grace 0 --no-active-writers` while nothing saves) to delete chunks left by a stopped save.
 - **Cloud storage and transfer:** Only changed 4 KiB blocks grouped into 8 MiB zstd-compressed chunks upload, capped at `4 GiB` per diff (`snapshots.maxDiffBytes`) and deduplicated by SHA-256. Keep storage in the same cloud region as your machines to avoid egress charges.
