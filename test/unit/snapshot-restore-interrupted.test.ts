@@ -466,6 +466,34 @@ describe("a restore records as saved only what the restored generation holds", (
 	});
 });
 
+describe("a released worktree's image never hides files written into its folder", () => {
+	test("a restore of the current head refuses to mount over them, and mounts over them only when forced", async () => {
+		const env = await behindHeadWorktree();
+		const workC = join(env.root, "work-c");
+		const woke = await restoreSnapshot({ cwd: workC, chain: CHAIN, ...env.common });
+		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		const released = await saveSnapshot({ cwd: workC, chain: CHAIN, reason: "release", ...env.common });
+		assert.equal(released.saved, true, released.saved ? "" : released.error.message);
+		assert.equal(env.mount.mounted.has(resolve(workC)), false, "the release detached the worktree");
+		writeFileSync(join(workC, "notes.txt"), "written after the release\n");
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: workC, chain: CHAIN, ...env.common }),
+			(error) =>
+				error instanceof SnapshotError &&
+				error.code === "target-not-empty" &&
+				error.message.includes("notes.txt") &&
+				error.message.includes("written after the worktree was released"),
+		);
+		assert.equal(env.mount.mounted.has(resolve(workC)), false, "nothing was mounted over the file");
+		assert.equal(readFileSync(join(workC, "notes.txt"), "utf8"), "written after the release\n");
+
+		const forced = await restoreSnapshot({ cwd: workC, chain: CHAIN, force: true, ...env.common });
+		assert.equal(forced.status, "current");
+		assert.equal(env.mount.mounted.has(resolve(workC)), true);
+	});
+});
+
 describe("one restore into an image at a time", () => {
 	test("a second restore into the same image while one runs is refused as busy and changes nothing", async () => {
 		const held = gate();

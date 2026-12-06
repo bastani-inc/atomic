@@ -5,6 +5,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	symlinkSync,
 	truncateSync,
@@ -55,22 +56,30 @@ function createInMemoryMountController(options?: {
 	readonly backingByMount?: Map<string, string>;
 }): SnapshotMountController {
 	const mounted = options?.backingByMount ?? new Map<string, string>();
+	// A mount table names the folder by its real path, whatever path reached it.
+	const key = (mountPoint: string): string => {
+		try {
+			return realpathSync(mountPoint);
+		} catch {
+			return resolve(mountPoint);
+		}
+	};
 	return {
 		async createImage({ imagePath, sizeBytes }) {
 			writeFileSync(imagePath, Buffer.alloc(sizeBytes, 0));
 		},
 		async mount({ imagePath, mountPoint }) {
 			mkdirSync(mountPoint, { recursive: true });
-			mounted.set(resolve(mountPoint), resolve(imagePath));
+			mounted.set(key(mountPoint), resolve(imagePath));
 		},
 		async unmount({ mountPoint }) {
-			mounted.delete(resolve(mountPoint));
+			mounted.delete(key(mountPoint));
 		},
 		async isMounted(mountPoint) {
-			return mounted.has(resolve(mountPoint));
+			return mounted.has(key(mountPoint));
 		},
 		async mountedImagePath(mountPoint) {
-			return mounted.get(resolve(mountPoint));
+			return mounted.get(key(mountPoint));
 		},
 	};
 }

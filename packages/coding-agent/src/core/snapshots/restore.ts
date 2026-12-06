@@ -725,6 +725,8 @@ async function restoreSnapshotAttempt(
 				confirmedMounted = await controller.isMounted(mountPoint, targetImagePath);
 			}
 			if (!confirmedMounted) {
+				// Files written into the folder while the worktree was released would vanish under the mount.
+				if (options.force !== true) await assertMountPointEmptyBeforeFreshMount(mountPoint, { released: true });
 				// Mounting writes bookkeeping into the image, so its stamp no longer matches the marker's; the marker
 				// keeps its clean stamp and file listing, and the listing tells that bookkeeping from a write.
 				await prepareMountFolder(controller, mountPoint);
@@ -746,13 +748,13 @@ async function restoreSnapshotAttempt(
 		}
 
 		// Protect non-empty unmounted target directories from being hidden by a fresh mount unless `force: true`.
-		if (!targetImageExists && options.force !== true) {
+		if (options.force !== true) {
 			const alreadyMounted =
 				typeof controller.isMounted === "function"
 					? await controller.isMounted(mountPoint, targetImagePath)
 					: false;
 			if (!alreadyMounted) {
-				await assertMountPointEmptyBeforeFreshMount(mountPoint);
+				await assertMountPointEmptyBeforeFreshMount(mountPoint, { released: targetImageExists });
 			}
 		}
 
@@ -1149,11 +1151,18 @@ async function restoreSnapshotAttempt(
 			await writeRestoreMarker(stateDir, swappingMarker);
 
 			const stagedPath = stagedImagePath!;
+			// The file moved aside, as found right after the move: only that file is ever put back or deleted.
+			let backupStamp: BackingFileStatStamp | undefined;
+			const backupStillOurs = async (path: string): Promise<boolean> => {
+				const now = await readBackingFileStamp(path).catch(() => undefined);
+				return backupStamp !== undefined && now !== undefined && sameBackingFile(backupStamp, now);
+			};
 			if (liveTargetExists) {
 				backupImagePath = plannedBackupPath;
 				await rename(targetImagePath, backupImagePath);
+				const movedStamp = await readBackingFileStamp(backupImagePath).catch(() => undefined);
+				backupStamp = movedStamp;
 				if (checkedStamp !== undefined) {
-					const movedStamp = await readBackingFileStamp(backupImagePath).catch(() => undefined);
 					if (movedStamp === undefined || !sameBackingFile(checkedStamp, movedStamp)) {
 						// The path changed between the check and the move: put that file back and touch nothing else.
 						if (await moveNoReplace(backupImagePath, targetImagePath).catch(() => false)) {
@@ -1279,7 +1288,13 @@ async function restoreSnapshotAttempt(
 				}
 				const prevPath = backupImagePath;
 				if (!prevPath) return true;
+				// Put back only the file that was moved aside, and mount it only once the path holds it.
+				if (!(await backupStillOurs(prevPath))) return false;
 				if (!(await moveNoReplace(prevPath, targetImagePath).catch(() => false))) return false;
+				if (!(await backupStillOurs(targetImagePath))) {
+					await moveNoReplace(targetImagePath, prevPath).catch(() => false);
+					return false;
+				}
 				backupImagePath = undefined;
 				localMarker = await readoptCleanOriginal(stateDir, targetImagePath, installedMarker, localMarker).catch(
 					() => localMarker,
@@ -1501,12 +1516,18 @@ async function restoreSnapshotAttempt(
 				updatedAt: isOlderThanHead ? restoreTimeIso : manifestToApply.createdAt,
 			});
 			await registerMountBinding(config.imageDir, mountPoint, worktreeId);
-			// The previous image is deleted only once the chain marker durably records the restored one.
+			// The previous image is deleted only once the chain marker durably records the restored one, and only while
+			// its name still holds the file moved aside; otherwise restore.json keeps naming it, so the next open reports it.
+			let backupKept = false;
 			if (backupImagePath) {
-				await unlink(backupImagePath).catch(() => {});
+				if (await backupStillOurs(backupImagePath)) {
+					await unlink(backupImagePath).catch(() => {});
+				} else {
+					backupKept = true;
+				}
 				backupImagePath = undefined;
 			}
-			await clearRestoreMarker(stateDir);
+			if (!backupKept) await clearRestoreMarker(stateDir);
 
 			return {
 				status: "restored",

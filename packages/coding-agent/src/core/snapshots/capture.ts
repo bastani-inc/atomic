@@ -174,8 +174,14 @@ function isSafeShortString(value: unknown, maxLen: number): value is string {
 	return typeof value === "string" && value.length > 0 && value.length <= maxLen;
 }
 
-/** Refuses mounting a fresh worktree image over a non-empty unmounted directory so existing files are not hidden. */
-export async function assertMountPointEmptyBeforeFreshMount(mountPoint: string): Promise<void> {
+/**
+ * Refuses mounting a worktree image over a non-empty unmounted directory so existing files are not hidden: a fresh
+ * image, or (`released`) the image of a worktree whose folder someone wrote to after the worktree was released.
+ */
+export async function assertMountPointEmptyBeforeFreshMount(
+	mountPoint: string,
+	options: { readonly released?: boolean } = {},
+): Promise<void> {
 	let entries: string[];
 	try {
 		entries = await readdir(mountPoint);
@@ -187,7 +193,9 @@ export async function assertMountPointEmptyBeforeFreshMount(mountPoint: string):
 		const suffix = entries.length > 3 ? ` (+${entries.length - 3} more)` : "";
 		throw new SnapshotError({
 			code: "target-not-empty",
-			message: `The folder "${mountPoint}" is not empty (${sample}${suffix}), and a worktree image mounted there would hide those files. Empty the folder or choose another one (an SDK host can pass force: true to mount over it anyway).`,
+			message: options.released
+				? `The worktree folder "${mountPoint}" has files that were written after the worktree was released (${sample}${suffix}); mounting its image again would hide them, and they aren't in any snapshot. Move them out of the folder, then open the session or run the restore again (an SDK host can pass force: true to mount over them anyway).`
+				: `The folder "${mountPoint}" is not empty (${sample}${suffix}), and a worktree image mounted there would hide those files. Empty the folder or choose another one (an SDK host can pass force: true to mount over it anyway).`,
 			retryable: false,
 		});
 	}
