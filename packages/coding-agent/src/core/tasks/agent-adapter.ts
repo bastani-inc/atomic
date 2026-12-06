@@ -67,6 +67,28 @@ export function returnedSettlementsOf(result: object): C.TaskId[] {
 	return Array.isArray(taskIds) ? taskIds.filter((taskId): taskId is C.TaskId => typeof taskId === "string") : [];
 }
 
+/**
+ * The key under which a checking view of a supervisor names the supervisor it views. Registries keyed by supervisor, such
+ * as the task resumers, look through a view to it. A symbol from the global registry: an extension and its host can
+ * load separate copies of this module.
+ */
+const VIEWED_SUPERVISOR = Symbol.for("atomic.task-supervisor.viewed.v1");
+
+/** A view of `supervisor` whose every method runs `check` first and throws what it throws. */
+function checkedSupervisor(supervisor: TaskSupervisor, check: () => void): TaskSupervisor {
+	return new Proxy(supervisor, {
+		get(target, property) {
+			if (property === VIEWED_SUPERVISOR) return target;
+			const value = Reflect.get(target, property, target);
+			if (typeof value !== "function") return value;
+			return (...args: unknown[]) => {
+				check();
+				return value.apply(target, args);
+			};
+		},
+	});
+}
+
 /** How many returned settlements a host remembers until their notices arrive (#7177). */
 const MAX_RETURNED_SETTLEMENTS = 1024;
 
@@ -328,12 +350,15 @@ export class AgentTaskHost {
 	}
 
 	/**
-	 * This owner as a holder whose authority can end first sees it: every use runs `check` first and throws what it throws,
-	 * also a use of its `ownerBinding` owner. An extension generation holds its session's owner this way, so the owner
-	 * outlives a reload while what the retired generation kept of it stops working.
+	 * This owner as a holder whose authority can end first sees it: every use runs `check` first and throws what it throws.
+	 * That covers its methods and its `ownerBinding`: the owner capability there, and its supervisor, whose every call
+	 * checks first, so a task capability it handed out is no use once the check fails either. An extension generation holds
+	 * its session's owner this way, so the owner outlives a reload while what the retired generation kept of it stops
+	 * working.
 	 */
 	boundTo(check: () => void): AgentTaskHost {
 		const bound: AgentTaskHost = Object.create(this);
+		const supervisor = this.supervisor;
 		const checked =
 			<A extends unknown[], R>(operation: (...args: A) => R) =>
 			(...args: A): R => {
@@ -341,7 +366,8 @@ export class AgentTaskHost {
 				return operation(...args);
 			};
 		Object.defineProperties(bound, {
-			owner: { value: this.supervisor.deriveOwnerLease(this.owner, check) },
+			owner: { value: supervisor.deriveOwnerLease(this.owner, check) },
+			supervisor: { value: checkedSupervisor(supervisor, check) },
 			// What changes the owner's own state changes it on the owner, not on this view of it.
 			updateBinding: {
 				value: checked((binding: Omit<AgentTaskHostBinding, "scope">) => this.updateBinding(binding)),
