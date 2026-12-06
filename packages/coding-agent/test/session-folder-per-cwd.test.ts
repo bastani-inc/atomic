@@ -88,6 +88,8 @@ describe("session folder names (#7101)", () => {
 			const others = ["D:\\Work\\a-b", "\\\\server\\share\\a-b", "C:\\Work\\a-b-"].map(sessionFolderName);
 			const all = [sessionFolderName("C:\\Work\\a-b"), sessionFolderName("C:\\Work\\a\\b"), ...others];
 			assert.equal(new Set(all.map((name) => name.toLowerCase())).size, all.length);
+			// A spelling the platform resolves to the same path names the same folder.
+			assert.equal(sessionFolderName("C:\\Work\\.\\x\\..\\a-b\\"), "--C--Work-a-b--c7dbe9b93b51");
 		});
 
 		it.runIf(process.platform === "win32")("names one directory for a path in any case or separators", () => {

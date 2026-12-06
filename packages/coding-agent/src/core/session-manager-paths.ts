@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "fs";
 import { access, mkdir } from "fs/promises";
-import { join } from "path";
+import { join, posix, win32 } from "path";
 import { getAgentDir as getDefaultAgentDir } from "../config.js";
 import { getPathComparisonKey, pathsEqual, resolvePath } from "../utils/paths.ts";
 
@@ -36,7 +36,9 @@ function cutToBytes(text: string, bytes: number): string {
  */
 export function sessionFolderName(resolvedCwd: string): string {
 	const hash = createHash("sha256").update(getPathComparisonKey(resolvedCwd)).digest("hex").slice(0, CWD_HASH_CHARS);
-	return `--${cutToBytes(readableCwd(resolvedCwd), READABLE_CWD_BYTES)}--${hash}`;
+	// The readable part comes from the path the key is made from, so spellings of one path differ in case at most.
+	const path = (process.platform === "win32" ? win32 : posix).resolve(resolvedCwd);
+	return `--${cutToBytes(readableCwd(path), READABLE_CWD_BYTES)}--${hash}`;
 }
 
 /**
