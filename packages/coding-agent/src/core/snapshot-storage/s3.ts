@@ -4,9 +4,10 @@
  *
  * Authentication:
  * - Host `aws-session` credential: signs with STS session credentials via native SigV4 (ZERO SDKs).
- * - Host `aws-presigned` credential: executes presigned PUT/GET/HEAD/DELETE via plain HTTP with
- *   streaming `{ filePath }` uploads, `x-amz-checksum-sha256`, post-finalize verification,
- *   retry + expiry refresh, and an explicit 5 GiB single-PUT limit check.
+ * - Host `aws-presigned` credential: executes presigned PUT/GET/HEAD via plain HTTP (object uploads,
+ *   reads, conditional chain head writes, and same-key copies for `touch`) with streaming
+ *   `{ filePath }` uploads, `x-amz-checksum-sha256`, post-finalize verification, retry + expiry
+ *   refresh, and an explicit 5 GiB single-PUT limit check. Listing and deleting need SigV4 credentials.
  * - Direct env credentials (`AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY`): signs natively with
  *   SigV4 (ZERO SDKs — works out of the box for MinIO, R2, B2, and AWS env vars).
  * - Ambient AWS credential chain (profiles, SSO, IRSA, ECS, EC2 IMDSv2): lazily loads optional
@@ -592,9 +593,19 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		return {};
 	}
 
-	private async resolveAwsCredentials(signal?: AbortSignal): Promise<AwsResolvedCredentials> {
+	private async resolveAwsCredentials(operation: string, signal?: AbortSignal): Promise<AwsResolvedCredentials> {
 		if (this.hostCredentials !== undefined) {
 			const cred = await this.hostCredentials.get(signal);
+			if (cred.type === "aws-presigned") {
+				throw new SnapshotStoreError({
+					code: "credentials-missing",
+					storageUrl: this.url,
+					operation,
+					summary: `S3 ${operation} needs a request signed with an access key, which an aws-presigned credential can't provide`,
+					hint: "aws-presigned covers object uploads, reads, chain head writes, and touches. Use aws-session credentials to list or delete objects, as garbage collection does.",
+					retryable: false,
+				});
+			}
 			if (cred.type !== "aws-session") {
 				throw new SnapshotStoreError({
 					code: "credentials-missing",
@@ -689,7 +700,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				for (;;) {
 					const scope = createRequestAbortScope(this.tuning.requestTimeoutMs, options?.signal);
 					try {
-						const creds = await this.resolveAwsCredentials(scope.signal);
+						const creds = await this.resolveAwsCredentials(operation, scope.signal);
 						const bodyBytes =
 							options?.body === undefined
 								? undefined
@@ -810,6 +821,31 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		);
 	}
 
+	/** Calls the host's presign callback; a callback that throws ends the operation instead of being retried. */
+	private async presignOrRefuse(
+		presign: (req: S3PresignRequest) => Promise<string>,
+		requestSpec: S3PresignRequest,
+		operation: string,
+		key: string | undefined,
+	): Promise<string> {
+		try {
+			return await presign(requestSpec);
+		} catch (error) {
+			if (error instanceof SnapshotStoreError) throw error;
+			const reason = error instanceof Error ? error.message : String(error);
+			throw new SnapshotStoreError({
+				code: "access-denied",
+				storageUrl: this.url,
+				key,
+				operation,
+				summary: `The aws-presigned callback did not sign ${requestSpec.method} "${requestSpec.key}" in bucket "${requestSpec.bucket}": ${reason}`,
+				hint: "Make the host's presign callback sign PUT, GET and HEAD requests, with the headers it is given, for every key under this storage URL. Atomic does not retry a request whose presign callback throws.",
+				retryable: false,
+				cause: error,
+			});
+		}
+	}
+
 	/** Executes a presigned S3 HTTP request + response-body consumption with full retry, timeout, credential rotation, and error mapping. */
 	private async sendPresignedRequestWithBody<T>(
 		operation: string,
@@ -843,7 +879,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 								retryable: false,
 							});
 						}
-						const signedUrl = await presign(requestSpec);
+						const signedUrl = await this.presignOrRefuse(presign, requestSpec, operation, key);
 						const headers: Record<string, string> = {
 							...(requestSpec.headers ?? {}),
 							...(options?.contentLength !== undefined
@@ -3173,6 +3209,20 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		};
 
 		const shaForMemo = shaMeta ?? sha256FromDataObjectKey(key);
+		const presign = await this.isPresignedMode(options?.signal);
+		const sendCopy = (headers: Record<string, string>) =>
+			presign !== undefined
+				? this.sendPresignedRequestWithBody(
+						"touch",
+						key,
+						{ method: "PUT", bucket: this.parsed.bucket, key: fullKey, headers },
+						async (res) => ({ headers: res.headers, text: await res.text() }),
+						{ signal: options?.signal },
+					)
+				: this.sendS3TextRequest("touch", key, "PUT", this.buildObjectUrl(fullKey), {
+						headers: { ...headers, ...this.sseHeaders() },
+						signal: options?.signal,
+					});
 		try {
 			if (raw.size <= S3_SINGLE_COPY_MAX_BYTES) {
 				const copyHeaders: Record<string, string> = {
@@ -3180,13 +3230,9 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 					"x-amz-metadata-directive": "REPLACE",
 					...(raw.etag !== undefined ? { "x-amz-copy-source-if-match": raw.etag } : {}),
 					...metaHeaders,
-					...this.sseHeaders(),
 				};
 				try {
-					const copyRes = await this.sendS3TextRequest("touch", key, "PUT", this.buildObjectUrl(fullKey), {
-						headers: copyHeaders,
-						signal: options?.signal,
-					});
+					const copyRes = await sendCopy(copyHeaders);
 					const newEtag = extractXmlTag(copyRes.text, "ETag") ?? copyRes.headers.get("etag") ?? undefined;
 					if (shaForMemo !== undefined && raw.etag !== undefined) {
 						await this.verifiedMemo.rotateToken(key, shaForMemo, raw.size, raw.etag, newEtag);
@@ -3200,14 +3246,22 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 					) {
 						const fallbackHeaders: Record<string, string> = { ...copyHeaders };
 						delete fallbackHeaders["x-amz-copy-source-if-match"];
-						await this.sendS3TextRequest("touch", key, "PUT", this.buildObjectUrl(fullKey), {
-							headers: fallbackHeaders,
-							signal: options?.signal,
-						});
+						await sendCopy(fallbackHeaders);
 						return true;
 					}
 					throw copyErr;
 				}
+			}
+			if (presign !== undefined) {
+				throw new SnapshotStoreError({
+					code: "size-limit-exceeded",
+					storageUrl: this.url,
+					key,
+					operation: "touch",
+					summary: `Touching "${key}" (${raw.size} bytes) needs a multipart copy, which aws-presigned mode can't sign`,
+					hint: "S3 copies less than 5 GiB in one request. Use aws-session credentials to touch larger objects.",
+					retryable: false,
+				});
 			}
 			// Objects > 5 GiB exceed S3's single CopyObject limit; re-stamp via multipart UploadPartCopy.
 			const initRes = await this.sendS3TextRequest(
@@ -3360,15 +3414,27 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 			"content-type": "application/json",
 			"content-md5": md5Base64Bytes(payload),
 			...(options.expectedHeadGeneration === 0 ? { "if-none-match": "*" } : { "if-match": options.expectedEtag! }),
-			...this.sseHeaders(),
 		};
 
 		try {
-			const res = await this.sendS3Request("compareAndSwapHead", key, "PUT", this.buildObjectUrl(fullKey), {
-				headers,
-				body: payload,
-				signal: options.signal,
-			});
+			const presign = await this.isPresignedMode(options.signal);
+			const res =
+				presign !== undefined
+					? await this.sendPresignedRequest(
+							"compareAndSwapHead",
+							key,
+							{ method: "PUT", bucket: this.parsed.bucket, key: fullKey, headers },
+							{
+								contentLength: payload.byteLength,
+								bodyFactory: () => payload as unknown as RequestInit["body"],
+								signal: options.signal,
+							},
+						)
+					: await this.sendS3Request("compareAndSwapHead", key, "PUT", this.buildObjectUrl(fullKey), {
+							headers: { ...headers, ...this.sseHeaders() },
+							body: payload,
+							signal: options.signal,
+						});
 			return {
 				etag: res.headers.get("etag") ?? undefined,
 				storeNow: parseHttpDate(res.headers.get("date") ?? undefined) ?? this.lastResponseDate,
