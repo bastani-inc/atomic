@@ -1,3 +1,6 @@
+import { open, readdir } from "node:fs/promises";
+import { hostname, tmpdir } from "node:os";
+import { join } from "node:path";
 import type { AgentTaskHost } from "./agent-adapter.js";
 import type { TaskCompletionMessage } from "./child-command-owner.js";
 import { COMMAND_DETAIL_TAIL_BYTES, type OmissionSpan, readTaskOutputTail } from "./command-output.js";
@@ -39,6 +42,43 @@ export async function commandOutputExcerpt(
 		// A missing output never drops the notice.
 	}
 	return { text: COMMAND_OUTPUT_UNAVAILABLE, omissions: [] };
+}
+
+/**
+ * The end of the output a background command wrote before a restart interrupted it, read from the output file its
+ * process left behind on this host; undefined when there is none, as when it never started or its file was cleaned up.
+ */
+export async function interruptedCommandOutput(
+	envelope: TaskCompletionEnvelope,
+): Promise<CommandOutputExcerpt | undefined> {
+	const launcher = envelope.launcher;
+	if (envelope.interruptedByRestart !== true || launcher === undefined || launcher.host !== hostname())
+		return undefined;
+	try {
+		const directory = tmpdir();
+		const prefix = `atomic-command-${launcher.pid}-${envelope.taskId}.`;
+		const name = (await readdir(directory)).find((candidate) => candidate.startsWith(prefix));
+		if (name === undefined) return undefined;
+		const file = await open(join(directory, name), "r");
+		try {
+			const { size } = await file.stat();
+			const start = Math.max(0, size - COMMAND_DETAIL_TAIL_BYTES);
+			const bytes = Buffer.alloc(size - start);
+			const { bytesRead } = await file.read(bytes, 0, bytes.length, start);
+			let skip = 0;
+			// A tail that starts inside a character starts after it.
+			while (start > 0 && skip < Math.min(3, bytesRead) && (bytes[skip]! & 0xc0) === 0x80) skip++;
+			const text = bytes.toString("utf8", skip, bytesRead);
+			if (!text.trim()) return undefined;
+			const omitted = start > 0 ? "[Earlier output omitted]\n" : "";
+			return { text: omitted + text, omissions: omitted ? [{ start: 0, end: omitted.length }] : [] };
+		} finally {
+			await file.close();
+		}
+	} catch {
+		// A missing output never drops the notice.
+		return undefined;
+	}
 }
 
 /** The model-facing completion notice of a settled task, with its structured envelope in the details. */

@@ -10,6 +10,7 @@ import type { SubagentChildPolicy } from "../src/core/extensions/index.js";
 import { createAgentSession } from "../src/core/sdk.js";
 import type { CreateAgentSessionOptions } from "../src/core/sdk-types.js";
 import { SessionManager } from "../src/core/session-manager.js";
+import type { SessionEntry } from "../src/core/session-manager-types.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import { childDeliveryCount, childLaunchCount, keptChildNoticeCount } from "../src/core/tasks/child-command-owner.js";
 import { TASK_COMPLETION_MESSAGE_TYPE } from "../src/core/tasks/completion.js";
@@ -154,14 +155,21 @@ function completionNotices(session: AgentSession, taskId: TaskId): number {
 		).length;
 }
 
+/** The intent of the completion of the shell `taskId`, not the one saved in case Atomic stopped while it ran. */
+function isCompletionIntent(entry: SessionEntry, taskId: TaskId): boolean {
+	const data =
+		entry.type === "custom" ? (entry.data as { taskId?: string; launcher?: unknown } | undefined) : undefined;
+	return (
+		entry.type === "custom" &&
+		entry.customType === "task-completion-intent" &&
+		data?.taskId === taskId &&
+		data.launcher === undefined
+	);
+}
+
 function acknowledgedBy(owner: AgentSession, taskId: TaskId): boolean {
 	const entries = owner.sessionManager.getEntries();
-	const intent = entries.find(
-		(entry) =>
-			entry.type === "custom" &&
-			entry.customType === "task-completion-intent" &&
-			(entry.data as { taskId?: string } | undefined)?.taskId === taskId,
-	);
+	const intent = entries.find((entry) => isCompletionIntent(entry, taskId));
 	const completionId = intent?.type === "custom" ? (intent.data as { completionId: string }).completionId : undefined;
 	return entries.some(
 		(entry) =>
@@ -500,14 +508,7 @@ async function resumeChild(parent: AgentSession, root: string, child: AgentSessi
 }
 
 function intentRecorded(owner: AgentSession, taskId: TaskId): boolean {
-	return owner.sessionManager
-		.getEntries()
-		.some(
-			(entry) =>
-				entry.type === "custom" &&
-				entry.customType === "task-completion-intent" &&
-				(entry.data as { taskId?: string } | undefined)?.taskId === taskId,
-		);
+	return owner.sessionManager.getEntries().some((entry) => isCompletionIntent(entry, taskId));
 }
 
 test("a subagent's shell notice reaches only that subagent: while it runs, and when it runs again after it ended", async () => {
