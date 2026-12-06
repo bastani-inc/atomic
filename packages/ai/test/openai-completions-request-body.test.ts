@@ -17,6 +17,12 @@ const model: Model<"openai-completions"> = {
 	maxTokens: 1_000,
 };
 
+const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
+/** A request body as text: bytes must be valid UTF-8, so equal text means equal bytes. */
+function bodyText(body: unknown): string {
+	return body instanceof Uint8Array ? strictUtf8.decode(body) : String(body);
+}
+
 interface Sent {
 	body: string;
 	contentType: string | null;
@@ -26,7 +32,7 @@ interface Sent {
 function recordingFetch(sent: Sent[]): FetchFunction {
 	return vi.fn<FetchFunction>(async (_input, init) => {
 		const headers = new Headers(init?.headers);
-		sent.push({ body: String(init?.body), contentType: headers.get("content-type") });
+		sent.push({ body: bodyText(init?.body), contentType: headers.get("content-type") });
 		const events = [
 			{ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: null }] },
 			{ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
@@ -160,7 +166,7 @@ describe("openai-completions request body", () => {
 			expect(new Set(plain.map((request) => request.contentType))).toEqual(new Set(["application/json"]));
 		}
 		expect(encode).toHaveBeenCalledTimes(12 * 12);
-		expect(encode.mock.results.every((result) => typeof result.value === "string")).toBe(true);
+		expect(encode.mock.results.every((result) => result.value instanceof Uint8Array)).toBe(true);
 	});
 
 	test("a payload hook that edits an earlier message in place is sent as edited", async () => {

@@ -1,17 +1,22 @@
 /**
- * The JSON body of a model request, encoded the way `JSON.stringify` encodes it, with the previous request's encoding
- * of each unchanged element of one list reused.
+ * The JSON body of a model request, as the UTF-8 bytes of what `JSON.stringify` gives, with the previous request's
+ * encoding of each unchanged element of one list reused.
  *
  * A conversation sends its whole history with every request, so most of a request's `messages` (or `input`) are the
- * previous request's, again. A {@link RequestBodyEncoding} keeps the JSON of each element of the last body it
+ * previous request's, again. A {@link RequestBodyEncoding} keeps the UTF-8 bytes of each element of the last body it
  * encoded, with a private snapshot of the element's content at that time. An element of the next body that matches
- * the snapshot at the same position reuses that JSON; any other element is encoded again. The body is the same,
- * byte for byte, as `JSON.stringify(body)`.
+ * the snapshot at the same position reuses those bytes; any other element is encoded again. The body is the same,
+ * byte for byte, as `new TextEncoder().encode(JSON.stringify(body))`: `JSON.stringify` writes a lone surrogate as an
+ * escape, so every part is well-formed text, and the parts meet at ASCII punctuation, so encoding them one by one
+ * gives the bytes of encoding them together. Building the bytes this way also spares sending them the encoding of
+ * the whole body as text.
  *
  * The snapshot is the reuse condition, not the element's object identity: an element changed in place after it was
  * encoded, by a payload hook or anyone else, no longer matches and is encoded again. Only plain data takes part:
- * plain objects and arrays without `toJSON`, strings, numbers, booleans, `null` and `undefined`. An element holding
- * anything else is encoded again every time, and a body or list that is not plain data is not encoded here at all.
+ * plain objects and arrays without `toJSON`, strings, numbers, booleans, `null` and `undefined`, read through their
+ * enumerable properties, which must be data properties or getters that answer the same each time (a body with a
+ * getter that changes its answer has no single JSON to match). An element holding anything else is encoded again
+ * every time, and a body or list that is not plain data is not encoded here at all.
  */
 
 /** @internal The key of the {@link RequestBodyEncoding} that travels with a request's stream options. */
@@ -32,10 +37,16 @@ const UNSUPPORTED: unique symbol = Symbol("unsupported");
 type Snapshot = unknown[];
 
 interface EncodedElement {
-	readonly json: string;
-	/** The element's content when `json` was encoded; undefined when the element is encoded again every time. */
+	/** The UTF-8 bytes of the element's JSON. */
+	readonly bytes: Uint8Array<ArrayBuffer>;
+	/** The element's content when `bytes` were encoded; undefined when the element is encoded again every time. */
 	readonly snapshot: Snapshot | undefined;
 }
+
+const utf8 = new TextEncoder();
+const LIST_OPEN = 0x5b;
+const LIST_SEPARATOR = 0x2c;
+const LIST_CLOSE = 0x5d;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
@@ -122,22 +133,24 @@ export class RequestBodyEncoding {
 	#elements: EncodedElement[] = [];
 
 	/**
-	 * `JSON.stringify(body)`, reusing the previous body's JSON for each element of `body[listKey]` that is unchanged
-	 * at the same position. Undefined when `body` or its list is not plain data, or `body` cannot be encoded as JSON;
-	 * encode it the usual way then.
+	 * The UTF-8 bytes of `JSON.stringify(body)`, reusing the previous body's bytes for each element of
+	 * `body[listKey]` that is unchanged at the same position. Undefined when `body` or its list is not plain data, or
+	 * `body` cannot be encoded as JSON; encode it the usual way then.
 	 */
-	encode(body: unknown, listKey: string): string | undefined {
+	encode(body: unknown, listKey: string): Uint8Array<ArrayBuffer> | undefined {
 		if (!isPlainObject(body)) return undefined;
 		const list = body[listKey];
 		if (!isPlainArray(list)) return undefined;
 		try {
 			const previous = this.#listKey === listKey ? this.#elements : [];
 			const elements: EncodedElement[] = [];
+			let listBytes = 2 + Math.max(0, list.length - 1);
 			for (let index = 0; index < list.length; index++) {
 				const item = list[index];
 				const kept = previous[index];
 				if (kept?.snapshot !== undefined && matches(item, kept.snapshot)) {
 					elements.push(kept);
+					listBytes += kept.bytes.length;
 					continue;
 				}
 				// An array element's own `toJSON` is called with its index, which encoding it alone would not pass.
@@ -147,18 +160,33 @@ export class RequestBodyEncoding {
 				}
 				const content = typeof item === "object" && item !== null ? snapshot(item, SNAPSHOT_DEPTH) : UNSUPPORTED;
 				// `JSON.stringify` gives undefined for a function, a symbol or undefined, which a list encodes as null.
-				const json = JSON.stringify(item) ?? "null";
-				elements.push({ json, snapshot: content === UNSUPPORTED ? undefined : (content as Snapshot) });
+				const bytes = utf8.encode(JSON.stringify(item) ?? "null");
+				elements.push({ bytes, snapshot: content === UNSUPPORTED ? undefined : (content as Snapshot) });
+				listBytes += bytes.length;
 			}
 			const marker = listMarker();
 			const markerJson = JSON.stringify(marker);
 			const shell = JSON.stringify({ ...body, [listKey]: marker });
 			const at = shell.indexOf(markerJson);
-			const encodedList = `[${elements.map((element) => element.json).join(",")}]`;
 			this.#listKey = listKey;
 			this.#elements = elements;
-			if (at === -1 || shell.indexOf(markerJson, at + 1) !== -1) return JSON.stringify(body);
-			return shell.slice(0, at) + encodedList + shell.slice(at + markerJson.length);
+			// Content that holds the marker can only make the marker ambiguous, which encodes the body as a whole.
+			if (at === -1 || shell.indexOf(markerJson, at + 1) !== -1) return utf8.encode(JSON.stringify(body));
+			const head = utf8.encode(shell.slice(0, at));
+			const tail = utf8.encode(shell.slice(at + markerJson.length));
+			const encoded = new Uint8Array(head.length + listBytes + tail.length);
+			encoded.set(head, 0);
+			let offset = head.length;
+			encoded[offset++] = LIST_OPEN;
+			for (let index = 0; index < elements.length; index++) {
+				if (index > 0) encoded[offset++] = LIST_SEPARATOR;
+				const bytes = elements[index]!.bytes;
+				encoded.set(bytes, offset);
+				offset += bytes.length;
+			}
+			encoded[offset++] = LIST_CLOSE;
+			encoded.set(tail, offset);
+			return encoded;
 		} catch {
 			this.#forget();
 			return undefined;

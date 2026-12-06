@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { RequestBodyEncoding } from "../src/utils/request-body/encoding.ts";
 
+const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
+/** The text of encoded bytes, which must be valid UTF-8: equal text then means equal bytes. */
+function text(bytes: Uint8Array | undefined): string | undefined {
+	return bytes === undefined ? undefined : strictUtf8.decode(bytes);
+}
+
 /** A small seeded generator, so a failing sequence can be replayed. */
 function random(seed: number) {
 	let state = seed >>> 0;
@@ -160,7 +166,7 @@ describe("RequestBodyEncoding", () => {
 			for (let step = 0; step < 120; step++) {
 				change(rng, body);
 				const expected = JSON.stringify(body);
-				const actual = encoding.encode(body, "messages");
+				const actual = text(encoding.encode(body, "messages"));
 				if (actual === undefined) continue;
 				encoded++;
 				expect(actual, `seed ${seed} step ${step}`).toBe(expected);
@@ -186,16 +192,16 @@ describe("RequestBodyEncoding", () => {
 			"reply",
 		]);
 		stringify.mockRestore();
-		expect(body).toBe(JSON.stringify(next));
+		expect(text(body)).toBe(JSON.stringify(next));
 	});
 
 	test("a message changed in place after it was encoded is encoded again", () => {
 		const encoding = new RequestBodyEncoding();
 		const message = { role: "user", content: [{ type: "text", text: "before" }] };
 		const body = { model: "gpt", messages: [message] };
-		expect(encoding.encode(body, "messages")).toBe(JSON.stringify(body));
+		expect(text(encoding.encode(body, "messages"))).toBe(JSON.stringify(body));
 		message.content[0]!.text = "after";
-		expect(encoding.encode(body, "messages")).toContain('"text":"after"');
+		expect(text(encoding.encode(body, "messages"))).toContain('"text":"after"');
 	});
 
 	test("a body or list that is not plain data is left to JSON.stringify", () => {
@@ -205,6 +211,60 @@ describe("RequestBodyEncoding", () => {
 		expect(encoding.encode({ model: "gpt", messages: [], toJSON: () => ({}) }, "messages")).toBeUndefined();
 		expect(encoding.encode({ model: "gpt", messages: [{ big: 1n }] }, "messages")).toBeUndefined();
 		const nested = { model: "gpt", messages: [{ role: "user", at: new Date(0) }] };
-		expect(encoding.encode(nested, "messages")).toBe(JSON.stringify(nested));
+		expect(text(encoding.encode(nested, "messages"))).toBe(JSON.stringify(nested));
+	});
+
+	test("elements that stop being plain data after they were encoded are not reused", () => {
+		const encoding = new RequestBodyEncoding();
+		const element = { role: "user", content: "hi" };
+		const body = { model: "gpt", messages: [element, { role: "user", content: "there" }] };
+		expect(text(encoding.encode(body, "messages"))).toBe(JSON.stringify(body));
+		Object.setPrototypeOf(
+			element,
+			class {
+				toJSON() {
+					return "custom";
+				}
+			}.prototype,
+		);
+		expect(encoding.encode(body, "messages")).toBeUndefined();
+		for (const prototype of [Object.prototype, Array.prototype] as Array<{ toJSON?: () => unknown }>) {
+			const fresh = new RequestBodyEncoding();
+			const plain = { model: "gpt", messages: [{ role: "user", content: ["a", "b"] }] };
+			expect(text(fresh.encode(plain, "messages"))).toBe(JSON.stringify(plain));
+			prototype.toJSON = () => "polluted";
+			try {
+				const again = text(fresh.encode(plain, "messages"));
+				if (again !== undefined) expect(again).toBe(JSON.stringify(plain));
+			} finally {
+				delete prototype.toJSON;
+			}
+		}
+	});
+
+	test("key order, sparse lists, NaN and text split at element boundaries encode as JSON.stringify does", () => {
+		const encoding = new RequestBodyEncoding();
+		const sparse = [1, , 3];
+		const named = Object.assign([1, 2], { extra: "ignored" });
+		const bodies = [
+			{
+				model: "gpt",
+				messages: [
+					{ "10": 1, "2": 2, a: 3 },
+					{ b: 1, "1": 2 },
+				],
+			},
+			{ model: "gpt", messages: [sparse, named, [Number.NaN, -0, Number.POSITIVE_INFINITY]] },
+			{ model: "gpt", messages: ["\ud83d", "\ude00", "😀", { text: "end \ud83d" }, { text: "\ude00 start" }] },
+		];
+		for (const body of bodies) {
+			for (let round = 0; round < 2; round++) {
+				const encoded = encoding.encode(body, "messages");
+				expect(encoded).toBeDefined();
+				expect(Buffer.from(encoded!).equals(Buffer.from(new TextEncoder().encode(JSON.stringify(body))))).toBe(
+					true,
+				);
+			}
+		}
 	});
 });

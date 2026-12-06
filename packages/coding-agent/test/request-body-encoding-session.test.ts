@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import v8 from "node:v8";
+import vm from "node:vm";
 import { RequestBodyEncoding } from "@bastani/atomic-ai/utils/request-body/encoding";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { writeFileEnsuringDir } from "../../../test/helpers/runtime.js";
@@ -26,7 +28,32 @@ afterEach(() => {
 	rmSync(tempDir, { recursive: true, force: true });
 });
 
-test("each session encodes its requests with its own encoding, reusing its earlier requests' messages", async () => {
+function resolveCollect(): () => void {
+	const existing = (globalThis as { gc?: () => void }).gc;
+	if (typeof existing === "function") return existing;
+	v8.setFlagsFromString("--expose-gc");
+	try {
+		return vm.runInNewContext("gc") as () => void;
+	} finally {
+		v8.setFlagsFromString("--no-expose-gc");
+	}
+}
+
+const collect = resolveCollect();
+
+/** Whether `released` is collected once collections and the finalizers they schedule have settled. */
+async function collected(released: WeakRef<object>): Promise<boolean> {
+	for (let round = 0; round < 10; round++) {
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		collect();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		if (released.deref() === undefined) return true;
+	}
+	return false;
+}
+
+/** Sessions on one OpenAI Chat Completions model whose requests the test records. */
+async function openSessions() {
 	const baseUrl = "https://encoding.example/v1";
 	const modelsPath = join(tempDir, "models.json");
 	await writeFileEnsuringDir(
@@ -43,13 +70,13 @@ test("each session encodes its requests with its own encoding, reusing its earli
 	assert.ok(model, registry.getError());
 	const sent: string[] = [];
 	vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
-		sent.push(String(init?.body));
+		const body = init?.body;
+		sent.push(body instanceof Uint8Array ? new TextDecoder().decode(body) : String(body));
 		return new Response(
 			`data: {"id":"r","choices":[{"index":0,"delta":{"content":"reply ${sent.length}"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n`,
 			{ headers: { "content-type": "text/event-stream" } },
 		);
 	});
-	const encode = vi.spyOn(RequestBodyEncoding.prototype, "encode");
 	const open = async () => {
 		const { session } = await createAgentSession({
 			cwd: tempDir,
@@ -64,6 +91,12 @@ test("each session encodes its requests with its own encoding, reusing its earli
 		sessions.push(session);
 		return session;
 	};
+	return { sent, open };
+}
+
+test("each session encodes its requests with its own encoding, reusing its earlier requests' messages", async () => {
+	const { sent, open } = await openSessions();
+	const encode = vi.spyOn(RequestBodyEncoding.prototype, "encode");
 	const first = await open();
 	const second = await open();
 	await first.prompt("one");
@@ -76,11 +109,24 @@ test("each session encodes its requests with its own encoding, reusing its earli
 	expect(two).toBe(one);
 	expect(three).not.toBe(one);
 	// What each request sent is what the encoding produced, and it parses as the conversation so far.
-	expect(encode.mock.results.map((result) => result.value)).toEqual(sent);
+	expect(encode.mock.results.map((result) => new TextDecoder().decode(result.value as Uint8Array))).toEqual(sent);
 	const contents = (body: string) =>
 		(JSON.parse(body) as { messages: Array<{ role: string; content: string | Array<{ text?: string }> }> }).messages
 			.filter((message) => message.role === "user" || message.role === "assistant")
 			.map(({ content }) => (typeof content === "string" ? content : content.map((part) => part.text).join("")));
 	expect(contents(sent[1]!)).toEqual(["one", "reply 1", "two"]);
 	expect(contents(sent[2]!)).toEqual(["three"]);
+});
+
+test("a session's encoding, with the messages it keeps, is released with the session", async () => {
+	const { open } = await openSessions();
+	const encode = vi.spyOn(RequestBodyEncoding.prototype, "encode");
+	let session: AgentSession | undefined = await open();
+	await session.prompt("one");
+	const encoding = new WeakRef(encode.mock.contexts[0] as object);
+	encode.mockRestore();
+	session.dispose();
+	sessions.splice(sessions.indexOf(session), 1);
+	session = undefined;
+	expect(await collected(encoding)).toBe(true);
 });
