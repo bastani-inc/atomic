@@ -152,6 +152,8 @@ async function storeWith(entries: readonly SessionEntry[]): Promise<{ store: Sql
 
 test("a page of entries is read with the session's watermark in one statement (#6560)", async () => {
 	const { store } = await storeWith(thread(12));
+	// The first page read opens the store's reader connection, which history reads use beside its writes.
+	await store.readEntryRange("s1", { fromSeq: 1, toSeq: 1 });
 	const requests = recordRequests();
 	const page = await store.readEntryRange("s1", { fromSeq: 3, toSeq: 50 });
 	const { sent } = requests.take();

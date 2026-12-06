@@ -40,6 +40,10 @@ export async function startOAuthMcpServer(
 	let issued = 0;
 	let origin = "";
 	let refreshFailure: { mode: RefreshFailure; remaining: number } | undefined;
+	let challengeMetadataUrl: string | undefined;
+	let authorizationServers: string[] | undefined;
+	let tokenRedirect: string | undefined;
+	let acceptOther: ((token: string) => boolean) | undefined;
 
 	const issueTokens = () => {
 		issued++;
@@ -56,11 +60,11 @@ export async function startOAuthMcpServer(
 			response.writeHead(request.method === "GET" ? 405 : 200).end();
 			return;
 		}
-		if (!token || !validTokens.has(token)) {
+		if (!token || !(validTokens.has(token) || acceptOther?.(token))) {
 			log.push(`401 ${token ?? "none"}`);
 			response
 				.writeHead(401, {
-					"www-authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`,
+					"www-authenticate": `Bearer resource_metadata="${challengeMetadataUrl ?? `${origin}/.well-known/oauth-protected-resource/mcp`}"`,
 				})
 				.end();
 			return;
@@ -98,7 +102,10 @@ export async function startOAuthMcpServer(
 			case "/mcp":
 				return handleMcp(request, response);
 			case "/.well-known/oauth-protected-resource/mcp":
-				return json(response, 200, { resource: `${origin}/mcp`, authorization_servers: [origin] });
+				return json(response, 200, {
+					resource: `${origin}/mcp`,
+					authorization_servers: authorizationServers ?? [origin],
+				});
 			case "/.well-known/oauth-authorization-server":
 				return json(response, 200, {
 					issuer: origin,
@@ -126,6 +133,11 @@ export async function startOAuthMcpServer(
 				return;
 			}
 			case "/token": {
+				if (tokenRedirect) {
+					await readBody(request);
+					response.writeHead(307, { location: tokenRedirect }).end();
+					return;
+				}
 				const params = new URLSearchParams(await readBody(request));
 				if (params.get("grant_type") === "authorization_code") {
 					const challenge = challenges.get(params.get("code") ?? "");
@@ -190,6 +202,22 @@ export async function startOAuthMcpServer(
 		expireAccessTokens: () => validTokens.clear(),
 		/** Simulates a revoked grant: refreshes fail with `invalid_grant`. */
 		revokeRefreshTokens: () => refreshTokens.clear(),
+		/** The `resource_metadata` URL that 401 challenges name; the server's own by default. */
+		challengeWith: (url: string | undefined) => {
+			challengeMetadataUrl = url;
+		},
+		/** The authorization servers the server's own resource metadata names; itself by default. */
+		nameAuthorizationServers: (servers: string[] | undefined) => {
+			authorizationServers = servers;
+		},
+		/** The MCP endpoint also accepts access tokens `accept` approves, such as ones another server issued. */
+		acceptTokens: (accept: ((token: string) => boolean) | undefined) => {
+			acceptOther = accept;
+		},
+		/** Token requests are answered with a 307 redirect to `url`. */
+		redirectTokenRequests: (url: string | undefined) => {
+			tokenRedirect = url;
+		},
 		/** The next `times` refresh grants fail with `mode`; refresh tokens stay valid. */
 		failRefreshes: (mode: RefreshFailure, times = Number.POSITIVE_INFINITY) => {
 			refreshFailure = { mode, remaining: times };

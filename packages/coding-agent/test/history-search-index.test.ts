@@ -51,19 +51,23 @@ function countingDatabase(database: SqliteDatabase): { database: SqliteDatabase;
 			return rows;
 		},
 	});
-	const counted: SqliteDatabase = new Proxy(database, {
-		get(target, key) {
-			if (key === "get" || key === "all") return wrap(target)[key];
-			if (key === "transaction")
-				return <T>(
-					body: (tx: SqliteExecutor) => Promise<T>,
-					options?: Parameters<SqliteDatabase["transaction"]>[1],
-				) => target.transaction((tx) => body(wrap(tx)), options);
-			const value = Reflect.get(target, key, target);
-			return typeof value === "function" ? value.bind(target) : value;
-		},
-	});
-	return { database: counted, entryRows: () => entryRows };
+	// History reads run on the store's reader connection, so its readers count their rows too.
+	const count = (inner: SqliteDatabase): SqliteDatabase =>
+		new Proxy(inner, {
+			get(target, key) {
+				if (key === "get" || key === "all") return wrap(target)[key];
+				if (key === "transaction")
+					return <T>(
+						body: (tx: SqliteExecutor) => Promise<T>,
+						options?: Parameters<SqliteDatabase["transaction"]>[1],
+					) => target.transaction((tx) => body(wrap(tx)), options);
+				if (key === "openReader" && target.openReader !== undefined)
+					return async () => count(await target.openReader!());
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+	return { database: count(database), entryRows: () => entryRows };
 }
 
 function request(pattern: string): InternalSearchRequest {
@@ -90,24 +94,28 @@ describe("history:// search index (#5250)", () => {
 		const gate = new Promise<void>((resolve) => {
 			release = resolve;
 		});
-		const database = new Proxy(raw, {
-			get(target, key) {
-				if (key === "all")
-					return async (sql: string, ...params: readonly SqliteValue[]) => {
-						if (sql.includes("GROUP BY seq, set_id")) {
-							windows++;
-							if (windows === 1) {
-								started();
-								await gate;
+		// Candidate windows run on the store's reader connection, so its readers count them too.
+		const counting = (inner: SqliteDatabase): SqliteDatabase =>
+			new Proxy(inner, {
+				get(target, key) {
+					if (key === "all")
+						return async (sql: string, ...params: readonly SqliteValue[]) => {
+							if (sql.includes("GROUP BY seq, set_id")) {
+								windows++;
+								if (windows === 1) {
+									started();
+									await gate;
+								}
 							}
-						}
-						return target.all(sql, ...params);
-					};
-				const value = Reflect.get(target, key, target);
-				return typeof value === "function" ? value.bind(target) : value;
-			},
-		});
-		const store = await SqlSessionStore.open(database);
+							return target.all(sql, ...params);
+						};
+					if (key === "openReader" && target.openReader !== undefined)
+						return async () => counting(await target.openReader!());
+					const value = Reflect.get(target, key, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+		const store = await SqlSessionStore.open(counting(raw));
 		try {
 			const count = 8193;
 			await store.create(

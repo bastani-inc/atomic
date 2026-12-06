@@ -911,7 +911,10 @@ export class SqlSessionStore implements SessionStore {
 		});
 		this.cwdMatcher = cwdMatcher;
 		this.legacyBlobData = legacyBlobData;
-		if (searchIndex !== undefined) this.searchIndex = searchIndex;
+		if (searchIndex !== undefined) {
+			this.searchIndex = searchIndex;
+			searchIndex.readOn((sessionId) => this.readerFor(sessionId));
+		}
 		registerHistorySnapshot(this, (sessionId, project) => {
 			this.assertOpen();
 			validateSessionText("sessionId", sessionId);
@@ -1566,12 +1569,25 @@ export class SqlSessionStore implements SessionStore {
 	 * connection, as every read ran before readers, and the next read tries to open one again.
 	 */
 	private readerDatabase(): Promise<SqliteDatabase> | SqliteDatabase {
+		// A closed store opens no reader: none of its shutdown would close it.
+		this.assertOpen();
 		if (this.database.openReader === undefined) return this.database;
 		this.reader ??= this.database.openReader().catch((error: Error) => {
 			this.reader = undefined;
 			throw error;
 		});
 		return this.reader.catch(() => this.database);
+	}
+
+	/**
+	 * The connection a read of session `sessionId` outside a transaction runs on: the reader, beside the store's writes,
+	 * once every write of the session this store started has settled, so the read sees them as a read on the writer
+	 * would have.
+	 */
+	private async readerFor(sessionId: string): Promise<SqliteDatabase> {
+		const unfinished = this.unfinishedWrites.get(sessionId);
+		if (unfinished !== undefined) await Promise.all(unfinished);
+		return this.readerDatabase();
 	}
 
 	/**
@@ -3597,6 +3613,10 @@ $grant$`);
 		const fitted = query.seqs === undefined ? "" : " AND (p.before_chars = 0 OR p.before_chars + p.bytes <= ?)";
 		const maxChars =
 			query.maxChars !== undefined && query.maxChars <= 0 ? 0 : (query.maxChars ?? Number.MAX_SAFE_INTEGER);
+		// The page is read on the store's reader connection, beside its writes: a burst of history searches would otherwise
+		// queue ahead of every append on the one connection that writes (#7111). It still sees every write of the session
+		// this store started before it.
+		const database = await this.readerFor(sessionId);
 		// The session's watermark and the page up to it, in one statement and so one snapshot: a read each, in turn, cost
 		// a search a second round trip for every page it reads (#6560). The session's row, joined to a page that may be
 		// empty, is a row with no entry; no row at all is a session that does not exist. The page reads the session's
@@ -3605,7 +3625,7 @@ $grant$`);
 			sessionId,
 			(tables) => {
 				const view = this.entriesView(tables, sessionId, fromSeq - 1, Math.min(query.toSeq, FORK_VIEW_END));
-				return this.database.all<
+				return database.all<
 					SqliteRow & {
 						forked?: number;
 						last_seq: number | bigint;
@@ -3681,14 +3701,7 @@ $grant$`);
 			const seq = Number(row.seq);
 			const chunks = Number(row.chunks);
 			if (chunks > 0) {
-				const rawChunks = await this.readRawEntryChunks(
-					this.database,
-					undefined,
-					sessionId,
-					seq,
-					chunks,
-					query.signal,
-				);
+				const rawChunks = await this.readRawEntryChunks(database, undefined, sessionId, seq, chunks, query.signal);
 				const bytes = rawChunks.reduce((total, chunk) => total + chunk.byteLength, 0);
 				if (bytes > largeBytes) entries.push({ seq, entry: STUB_ENTRY, rawChunks });
 				else {
@@ -3697,7 +3710,7 @@ $grant$`);
 				}
 			} else if (row.entry_json === null) {
 				if (row.entry_type !== null && skippedSet?.has(row.entry_type)) continue;
-				const rawChunks = await this.readInlineEntryBytes(sessionId, seq);
+				const rawChunks = await this.readInlineEntryBytes(database, sessionId, seq);
 				entries.push({ seq, entry: STUB_ENTRY, rawChunks });
 			} else {
 				const parsed = JSON.parse(row.entry_json) as SessionEntry;
@@ -6850,13 +6863,13 @@ $grant$`);
 		}
 	}
 
-	/** The JSON bytes of the entry stored whole at view seq `seq`, read outside a transaction. */
-	private async readInlineEntryBytes(sessionId: string, seq: number): Promise<Uint8Array[]> {
+	/** The JSON bytes of the entry stored whole at view seq `seq`, read outside a transaction on `database`. */
+	private async readInlineEntryBytes(database: SqliteDatabase, sessionId: string, seq: number): Promise<Uint8Array[]> {
 		const sqlite = this.dialect.name === "sqlite";
 		const row = await this.outsideTransaction(
 			(tables) => {
 				const view = this.entriesView(tables, sessionId, seq - 1, seq);
-				return this.database.get<SqliteRow & { data: Uint8Array | string }>(
+				return database.get<SqliteRow & { data: Uint8Array | string }>(
 					withForkViews(
 						[view],
 						`SELECT ${sqlite ? "CAST(entry_json AS BLOB)" : "entry_json"} AS data FROM ${view.name}`,

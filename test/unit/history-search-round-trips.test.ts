@@ -394,6 +394,8 @@ test("multi-window candidates on SQLite batch the first window and continue subs
 		);
 	}
 
+	// The first index read opens the store's reader connection, which history reads use beside its writes.
+	await index.coverage("multi-win", HISTORY_TEXT_FORMAT);
 	// Single-literal exceeding CANDIDATE_ROWS (256): 1 batched read + 1 follow-up window = 2 waits.
 	const single = await measureWaits(() => index.candidates("multi-win", [["dense-token"]], 1, count, 300));
 	const expectedSingle = await sequentialSqliteCandidates(database, "multi-win", [["dense-token"]], 1, count, 300);

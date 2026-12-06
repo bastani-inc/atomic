@@ -9,16 +9,23 @@ import { isObject } from "../protocol/jsonrpc.js";
 import {
 	discoverAuthorizationServerMetadata,
 	discoverOAuthServerInfo,
+	isLoopbackHost,
 	parseWwwAuthenticate,
+	requireSecureEndpoints,
+	secureEndpoint,
 	selectResource,
 } from "./discovery.js";
 import {
 	McpOAuthAuthorizationRequiredError,
+	OAuthAuthorizationServerChangedError,
+	OAuthCredentialsDiscardedError,
 	OAuthError,
 	OAuthInsecureEndpointError,
 	OAuthIssuerMismatchError,
+	OAuthRedirectRefusedError,
 	OAuthRegistrationError,
 	OAuthTemporarilyUnavailableError,
+	UNRECORDED_ISSUER_REASON,
 } from "./errors.js";
 import {
 	extractHeaderSecrets,
@@ -35,6 +42,7 @@ import {
 	type OAuthClientInformationFull,
 	type OAuthClientInformationMixed,
 	type OAuthClientMetadata,
+	type OAuthCredentialBinding,
 	type OAuthDiscoveryState,
 	type OAuthTokens,
 	parseClientInformation,
@@ -61,12 +69,25 @@ export interface OAuthClientProvider {
 	clientMetadataDocument?(metadata: AuthorizationServerMetadata | undefined): OAuthClientMetadataDocument | undefined;
 	state?(): string | Promise<string>;
 	clientInformation(): OAuthClientInformationMixed | undefined | Promise<OAuthClientInformationMixed | undefined>;
-	saveClientInformation?(information: OAuthClientInformationMixed): void | Promise<void>;
+	/** Saves the client with where it was registered, in one write. */
+	saveClientInformation?(
+		information: OAuthClientInformationMixed,
+		binding?: OAuthCredentialBinding,
+	): void | Promise<void>;
 	tokens(): OAuthTokens | undefined | Promise<OAuthTokens | undefined>;
-	saveTokens(tokens: OAuthTokens): void | Promise<void>;
+	/** Saves the tokens with where they were issued, in one write. */
+	saveTokens(tokens: OAuthTokens, binding?: OAuthCredentialBinding): void | Promise<void>;
+	/** Where the stored client and tokens come from. Without one, they are discarded before any request. */
+	credentialBinding?(): OAuthCredentialBinding | undefined | Promise<OAuthCredentialBinding | undefined>;
 	redirectToAuthorization(url: URL): void | Promise<void>;
-	saveCodeVerifier(verifier: string): void | Promise<void>;
+	/** Saves the PKCE verifier with where its authorization request was sent, in one write. */
+	saveCodeVerifier(verifier: string, binding?: OAuthCredentialBinding): void | Promise<void>;
 	codeVerifier(): string | Promise<string>;
+	/**
+	 * Where the pending authorization request was sent. Its code is exchanged only there; without one,
+	 * no code is exchanged.
+	 */
+	authorizationBinding?(): OAuthCredentialBinding | undefined | Promise<OAuthCredentialBinding | undefined>;
 	addClientAuthentication?: AddClientAuthentication;
 	invalidateCredentials?(kind: "all" | "client" | "tokens" | "verifier" | "discovery"): void | Promise<void>;
 	saveDiscoveryState?(state: OAuthDiscoveryState): void | Promise<void>;
@@ -89,6 +110,8 @@ export interface OAuthFlowOptions {
 	/** Aborts every request of the flow. Requests have no time limit of their own; combine with a timeout as needed. */
 	signal?: AbortSignal;
 	skipIssuerValidation?: boolean;
+	/** Discover the authorization server again instead of using the saved discovery, as a new sign-in does. */
+	rediscover?: boolean;
 	/**
 	 * Go straight to the authorization redirect instead of refreshing stored tokens, for example when the
 	 * server asks for scopes the current grant lacks (a refresh keeps the old scope).
@@ -108,23 +131,13 @@ export interface TokenRequestOptions {
 	signal?: AbortSignal;
 }
 
-function loopback(hostname: string): boolean {
-	return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "::1";
-}
-
 function applicationType(redirectUris: readonly string[]): "native" | "web" {
 	const native = redirectUris.some((uri) => {
 		if (!URL.canParse(uri)) return false;
 		const url = new URL(uri);
-		return (url.protocol !== "http:" && url.protocol !== "https:") || loopback(url.hostname);
+		return (url.protocol !== "http:" && url.protocol !== "https:") || isLoopbackHost(url.hostname);
 	});
 	return native ? "native" : "web";
-}
-
-function secureEndpoint(value: string | URL): URL {
-	const url = new URL(value);
-	if (url.protocol !== "https:" && !loopback(url.hostname)) throw new OAuthInsecureEndpointError(url.href);
-	return url;
 }
 
 function selectClientAuthMethod(information: OAuthClientInformationMixed, supported: string[]): ClientAuthMethod {
@@ -260,12 +273,74 @@ function responseBodySecrets(value: unknown, depth = 0): string[] {
 	return secrets;
 }
 
+function tokenEndpointUrl(
+	authorizationServerUrl: string | URL,
+	metadata: AuthorizationServerMetadata | undefined,
+): URL {
+	return new URL(metadata?.token_endpoint ?? new URL("/token", authorizationServerUrl));
+}
+
+/** Where credentials obtained from this authorization server come from. */
+function credentialBinding(
+	authorizationServerUrl: string | URL,
+	metadata: AuthorizationServerMetadata | undefined,
+	resource: string | undefined,
+): OAuthCredentialBinding {
+	return {
+		issuer: metadata?.issuer ?? String(authorizationServerUrl),
+		tokenEndpoint: tokenEndpointUrl(authorizationServerUrl, metadata).href,
+		...(resource === undefined ? {} : { resource }),
+	};
+}
+
+/** Issuers compare without a trailing slash, as discovery validates them. */
+function sameBinding(a: OAuthCredentialBinding, b: OAuthCredentialBinding): boolean {
+	const issuer = (value: string) => {
+		const href = URL.canParse(value) ? new URL(value).href : value;
+		return href.endsWith("/") ? href.slice(0, -1) : href;
+	};
+	const endpoint = (value: string) => (URL.canParse(value) ? new URL(value).href : value);
+	return (
+		issuer(a.issuer) === issuer(b.issuer) &&
+		endpoint(a.tokenEndpoint) === endpoint(b.tokenEndpoint) &&
+		a.resource === b.resource
+	);
+}
+
+/**
+ * Stored credentials go only to the token endpoint that issued them. When the authorization server, its
+ * token endpoint, or the protected resource differs, or the credentials don't record where they come from,
+ * they are discarded unsent and the user signs in again (OAuth 2.0 Security Best Current Practice, RFC 9700).
+ * A provider that can't discard them keeps them, but they are still not sent.
+ */
+async function checkCredentialBinding(provider: OAuthClientProvider, current: OAuthCredentialBinding): Promise<void> {
+	const tokens = await provider.tokens();
+	const client = await provider.clientInformation();
+	if (!tokens && !client) return;
+	const bound = await provider.credentialBinding?.();
+	if (bound && sameBinding(bound, current)) return;
+	if (!provider.invalidateCredentials) {
+		if (bound) throw new OAuthAuthorizationServerChangedError(bound, current);
+		throw new OAuthCredentialsDiscardedError(UNRECORDED_ISSUER_REASON);
+	}
+	if (bound) {
+		await provider.invalidateCredentials("all");
+		throw new OAuthAuthorizationServerChangedError(bound, current);
+	}
+	// The pending sign-in (PKCE verifier and where it started) stays: it has its own check.
+	await provider.invalidateCredentials("tokens");
+	await provider.invalidateCredentials("client");
+	// A client the user configured stays, and goes on to sign in; saved tokens or a registered client don't.
+	if (tokens || (await provider.clientInformation())?.client_id !== client?.client_id)
+		throw new OAuthCredentialsDiscardedError(UNRECORDED_ISSUER_REASON);
+}
+
 async function tokenRequest(
 	authorizationServerUrl: string | URL,
 	options: TokenRequestOptions,
 	params: URLSearchParams,
 ): Promise<OAuthTokens> {
-	const url = secureEndpoint(options.metadata?.token_endpoint ?? new URL("/token", authorizationServerUrl));
+	const url = secureEndpoint(tokenEndpointUrl(authorizationServerUrl, options.metadata));
 	const headers = new Headers({ Accept: "application/json", "content-type": "application/x-www-form-urlencoded" });
 	if (options.resource) params.set("resource", options.resource);
 	if (options.addClientAuthentication) {
@@ -284,14 +359,24 @@ async function tokenRequest(
 	const requestSecrets = tokenRequestSecrets(options, headers, params);
 	let response: Response;
 	try {
+		// A redirect would carry the body (refresh token, code, client secret) to wherever it points.
 		response = await (options.fetch ?? globalThis.fetch)(url, {
 			method: "POST",
 			headers,
 			body: params,
+			redirect: "manual",
 			signal: options.signal,
 		});
 	} catch (error) {
 		throw scrubFetchError(error, requestSecrets);
+	}
+	if (response.status >= 300 && response.status < 400) {
+		void response.body?.cancel().catch(() => {});
+		const location = response.headers.get("location");
+		throw new OAuthRedirectRefusedError(
+			url.href,
+			location && URL.canParse(location, url.href) ? new URL(location, url).href : undefined,
+		);
 	}
 	const text = await response.text();
 	let value: unknown;
@@ -350,6 +435,7 @@ export async function registerClient(
 					options.clientMetadata.application_type ?? applicationType(options.clientMetadata.redirect_uris),
 				...(options.scope ? { scope: options.scope } : {}),
 			}),
+			redirect: "manual",
 			signal: options.signal,
 		});
 	} catch (error) {
@@ -433,8 +519,9 @@ export function stepUpScope(granted: string | undefined, challenged: string | un
 
 async function runFlow(provider: OAuthClientProvider, options: OAuthFlowOptions): Promise<OAuthFlowResult> {
 	const metadataUrl = options.authorizationServerMetadataUrl && secureEndpoint(options.authorizationServerMetadataUrl);
+	const saved = await provider.discoveryState?.();
 	// With a configured metadata URL, discovery is not cached, so changing the URL applies at once.
-	let cached = metadataUrl ? undefined : await provider.discoveryState?.();
+	let cached = metadataUrl || options.rediscover ? undefined : saved;
 	if (options.resourceMetadataUrl && options.resourceMetadataUrl.href !== cached?.resourceMetadataUrl)
 		cached = undefined;
 	const discovered = cached?.authorizationServerUrl
@@ -456,6 +543,20 @@ async function runFlow(provider: OAuthClientProvider, options: OAuthFlowOptions)
 				skipIssuerValidation: options.skipIssuerValidation,
 				signal: options.signal,
 			});
+	const metadata = discovered.authorizationServerMetadata;
+	// Discovery checks these too; a discovery saved by an earlier version may not have been.
+	secureEndpoint(discovered.authorizationServerUrl);
+	requireSecureEndpoints(metadata);
+	const resource = selectResource(options.serverUrl, discovered.resourceMetadata);
+	const binding = credentialBinding(discovered.authorizationServerUrl, metadata, resource);
+	if (options.authorizationCode) {
+		// A code goes only to the token endpoint of the authorization request that produced it, even when
+		// discovery or a configured metadata document changed while the browser was open.
+		const started = await provider.authorizationBinding?.();
+		if (!started) throw new Error("This sign-in did not record where it started; sign in again");
+		if (!sameBinding(started, binding)) throw new OAuthAuthorizationServerChangedError(started, binding, "sign-in");
+	}
+	await checkCredentialBinding(provider, binding);
 	if (!metadataUrl) {
 		await provider.saveDiscoveryState?.({
 			...discovered,
@@ -464,8 +565,6 @@ async function runFlow(provider: OAuthClientProvider, options: OAuthFlowOptions)
 				: {}),
 		});
 	}
-	const metadata = discovered.authorizationServerMetadata;
-	const resource = selectResource(options.serverUrl, discovered.resourceMetadata);
 	// `||`, not `??`: an empty scope (for example from `scopes_supported: []`) falls through to the next source.
 	const scope =
 		options.scope || discovered.resourceMetadata?.scopes_supported?.join(" ") || provider.clientMetadata.scope;
@@ -486,7 +585,7 @@ async function runFlow(provider: OAuthClientProvider, options: OAuthFlowOptions)
 			fetch: options.fetch,
 			signal: options.signal,
 		});
-		await provider.saveClientInformation(client);
+		await provider.saveClientInformation(client, binding);
 	}
 	const redirectUrl = clientDocument?.redirectUrl ?? provider.redirectUrl;
 	const tokenOptions: TokenRequestOptions = {
@@ -512,7 +611,7 @@ async function runFlow(provider: OAuthClientProvider, options: OAuthFlowOptions)
 		});
 		// A response without `scope` grants the requested scope (RFC 6749 §5.1). Recorded so a step-up can
 		// keep it. Callers pass the options of the authorization request, so `scope` is what was requested.
-		await provider.saveTokens(withScope(tokens, scope));
+		await provider.saveTokens(withScope(tokens, scope), binding);
 		return "AUTHORIZED";
 	}
 	const existing = options.skipRefresh ? undefined : await provider.tokens();
@@ -523,10 +622,15 @@ async function runFlow(provider: OAuthClientProvider, options: OAuthFlowOptions)
 				refreshToken: existing.refresh_token,
 			});
 			// A refresh without `scope` keeps the scope of the grant (RFC 6749 §6).
-			await provider.saveTokens(withScope(tokens, existing.scope));
+			await provider.saveTokens(withScope(tokens, existing.scope), binding);
 			return "AUTHORIZED";
 		} catch (error) {
-			if (options.signal?.aborted || error instanceof OAuthInsecureEndpointError) throw error;
+			if (
+				options.signal?.aborted ||
+				error instanceof OAuthInsecureEndpointError ||
+				error instanceof OAuthRedirectRefusedError
+			)
+				throw error;
 			// The grant may still be valid: keep it, and the pending PKCE state, for another attempt.
 			if (isTransientTokenFailure(error)) throw new OAuthTemporarilyUnavailableError(error);
 			if (error instanceof OAuthError && error.code !== "server_error") throw error;
@@ -541,7 +645,7 @@ async function runFlow(provider: OAuthClientProvider, options: OAuthFlowOptions)
 		state,
 		resource,
 	});
-	await provider.saveCodeVerifier(authorization.codeVerifier);
+	await provider.saveCodeVerifier(authorization.codeVerifier, binding);
 	await provider.redirectToAuthorization(authorization.authorizationUrl);
 	return "REDIRECT";
 }

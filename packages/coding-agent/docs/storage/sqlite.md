@@ -107,6 +107,7 @@ Handle behavior:
 - File-backed handles execute statements off the main event-loop thread so lock waits and disk syncs do not block your application.
 - Each connection caches up to 256 prepared statements.
 - `openReader()` opens a dedicated read-only connection that sees the latest commit without waiting behind writes. Closing the main handle closes its readers.
+- The SQLite session store opens one reader per store and runs `history://` page reads and search index queries on it, so history searches don't queue ahead of appends. A page read still sees every write that the store started for that session before the read.
 - All file handles targeting the same database on the machine share the same first-come-first-served writer queue.
 
 `wrapNodeSqliteDatabase(connection)` adapts an existing Node.js `DatabaseSync` instance. It runs on the calling thread, does not cache prepared statements, and leaves your underlying connection open on `close()`. Do not interleave raw `DatabaseSync` calls with wrapper calls.
