@@ -460,6 +460,60 @@ describe("local snapshot store replacing a file Windows holds open", () => {
 		assert.equal(await readFile(join(rootDir, "manifests", "m"), "utf8"), "second writer's manifest");
 	});
 
+	it("a conditional overwrite checks again after a refused native rename, before Node's rename", async () => {
+		const store = new LocalSnapshotObjectStore(rootDir);
+		const original = Buffer.from("original manifest");
+		const put = await store.putIfAbsent("manifests/m", original, {
+			sha256: sha256Bytes(original),
+			size: original.byteLength,
+		});
+		const first = Buffer.from("first writer's manifest");
+		const second = Buffer.from("second writer's manifest");
+		let raced = false;
+		natives.renameReplacingAsync = async (from) => {
+			nativeRenames.push(from);
+			if (!raced && from.includes(".put-")) {
+				// While the first writer's native rename is under way, a second writer commits over the same version.
+				raced = true;
+				await store.putConditional("manifests/m", second, {
+					sha256: sha256Bytes(second),
+					size: second.byteLength,
+					ifMatchEtag: put.etag,
+				});
+			}
+			return false;
+		};
+
+		await assert.rejects(
+			store.putConditional("manifests/m", first, {
+				sha256: sha256Bytes(first),
+				size: first.byteLength,
+				ifMatchEtag: put.etag,
+			}),
+			(error: unknown) => error instanceof SnapshotStoreError && error.code === "precondition-failed",
+		);
+		assert.equal(await readFile(join(rootDir, "manifests", "m"), "utf8"), "second writer's manifest");
+	});
+
+	it("a destination the native rename refuses outright is not renamed by Node's rename either", async () => {
+		const store = new LocalSnapshotObjectStore(rootDir);
+		await store.compareAndSwapHead(chainId, chainHead(1, "writer"), { expectedHeadGeneration: 0 });
+		natives.renameReplacingAsync = async () => {
+			throw new Error("the destination's folder is a link, junction or other reparse point, or not a folder");
+		};
+		const nodeRenames: string[] = [];
+		faults.rename = (source) => {
+			nodeRenames.push(source);
+		};
+
+		await assert.rejects(store.compareAndSwapHead(chainId, chainHead(2, "writer"), { expectedHeadGeneration: 1 }));
+		assert.deepEqual(
+			nodeRenames.filter((source) => source.includes(`${sep}heads${sep}`)),
+			[],
+		);
+		assert.equal((await store.getHead(chainId))?.head.generation, 1);
+	});
+
 	it("a repair of a corrupt object held back keeps the copy another writer put in place meanwhile", async () => {
 		const store = new LocalSnapshotObjectStore(rootDir);
 		const payload = Buffer.from("chunk bytes");

@@ -463,3 +463,20 @@ fn refuses_without_moving_anything_while_a_holder_keeps_others_from_deleting_the
 	assert_eq!(fs::read(&from).unwrap(), b"next");
 	assert_eq!(fs::read(&to).unwrap(), b"held");
 }
+
+#[cfg(windows)]
+#[test]
+fn refuses_a_destination_whose_folder_is_a_junction_and_moves_nothing() {
+	let dir = scratch();
+	let (real, link) = (dir.join("real"), dir.join("link"));
+	fs::create_dir(&real).unwrap();
+	let made =
+		Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&real).output().unwrap();
+	assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+	let from = dir.join("next.json");
+	fs::write(&from, b"next").unwrap();
+
+	assert!(rename_replacing(&from, &link.join("head.json")).is_err());
+	assert_eq!(fs::read(&from).unwrap(), b"next");
+	assert!(!real.join("head.json").exists());
+}

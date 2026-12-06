@@ -7,7 +7,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, rename, stat, unlink } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { sleepFor } from "@bastani/atomic-timers";
 import { createModuleRequire } from "../../utils/module-require.js";
 import { SnapshotStoreError } from "./errors.js";
@@ -425,8 +425,9 @@ let replaceWhileOpen: ((from: string, to: string) => Promise<boolean>) | null | 
 /**
  * On Windows, renames `from` to `to` with POSIX semantics, replacing a file at `to` that readers have open: they keep
  * the file they opened. Node's `rename` there is `MoveFileExW`, which refuses while any handle has `to` open, so a busy
- * reader could keep a writer out for good. `false` when the native module is missing or the file system or a holder
- * refuses it; the caller then uses `rename`.
+ * reader could keep a writer out for good. `false` when the native module is missing or the system refuses it; the
+ * caller then uses `rename`, which reports a failure in its own terms. It rejects, and nothing may be renamed, when the
+ * destination's folder is a junction or other reparse point.
  */
 async function renameWhileOpenOnWindows(from: string, to: string): Promise<boolean> {
 	if (replaceWhileOpen === undefined) {
@@ -442,7 +443,7 @@ async function renameWhileOpenOnWindows(from: string, to: string): Promise<boole
 			replaceWhileOpen = null;
 		}
 	}
-	return replaceWhileOpen === null ? false : replaceWhileOpen(from, to).catch(() => false);
+	return replaceWhileOpen === null ? false : replaceWhileOpen(resolve(from), resolve(to));
 }
 
 /** Waits before each retry of a rename Windows refused while another handle had a file open: about 7 seconds in all. */
@@ -468,7 +469,11 @@ export async function renameReplacing(
 	const { signal, beforeEachAttempt } = options;
 	for (let attempt = 0; ; attempt += 1) {
 		if (beforeEachAttempt !== undefined && !(await beforeEachAttempt())) return false;
-		if (process.platform === "win32" && (await renameWhileOpenOnWindows(from, to))) return true;
+		if (process.platform === "win32") {
+			if (await renameWhileOpenOnWindows(from, to)) return true;
+			// The refused native rename took time of its own: check again right before Node's rename.
+			if (beforeEachAttempt !== undefined && !(await beforeEachAttempt())) return false;
+		}
 		try {
 			await rename(from, to);
 			return true;

@@ -1195,8 +1195,8 @@ export declare function renameNoReplaceAsync(from: string, to: string): Promise<
 
 /**
  * Renames `from` to `to`, replacing a file at `to` even while other handles have it open, on a worker thread: `false`,
- * with nothing moved, when the file system or a holder refuses that (see `rename_replacing`). Throws on any other
- * failure.
+ * with nothing moved, when the system refuses it (see `rename_replacing`), and the caller then renames by other
+ * means. Throws when the rename must not happen at all, such as a destination folder that is a junction.
  */
 export declare function renameReplacingAsync(from: string, to: string): Promise<boolean>
 
