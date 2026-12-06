@@ -40,7 +40,7 @@ export interface NoticeLineSpec {
 	readonly label: string;
 	/** Its name, quoted after the label; shortened first when the line is too narrow. */
 	readonly subject?: string;
-	/** How it ended: `completed (exit code 0)`, `finished`, `failed (exit code 1)`, `was stopped by the user`. */
+	/** How it ended: `completed (exit code 0)`, `finished`, `failed (exit code 1)`, `was stopped`. */
 	readonly outcome: string;
 	/** Dim facts after the outcome, joined with ` · `: a duration, a stage, a token count. */
 	readonly meta?: readonly string[];

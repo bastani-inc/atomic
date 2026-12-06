@@ -53,7 +53,7 @@ When a background task finishes or stops, Atomic adds one notice line to the lau
 
 ```text
  ● Background command "npm run build" completed (exit code 0) · 3m 2s
- ◯ Task "Sleep 300 seconds in background" was stopped by the user
+ ◯ Background command "Sleep 300 seconds in background" was stopped
  ● debugger finished · 1h 31m
    ⎿  Authentication starts in …
       (ctrl+o for the full result)

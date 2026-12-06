@@ -10,7 +10,7 @@ export class FakeOwnerTaskStore extends OwnerTaskStore {
 	private fakeRecords: TaskRecord[];
 	private fakeRevision = 1;
 	private readonly fakeListeners = new Set<() => void>();
-	/** The tasks stopped through this store, in order. A stopped shell settles as stopped by the user. */
+	/** The tasks stopped through this store, in order. A stopped shell settles as stopped on request (cause `user`). */
 	readonly cancelled: string[] = [];
 	constructor(records: TaskRecord[]) {
 		const supervisor = {
