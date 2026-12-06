@@ -1,0 +1,222 @@
+import assert from "node:assert/strict";
+import { closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+	initSnapshotWorktree,
+	listSnapshotGenerations,
+	prepareSnapshotBase,
+	type SnapshotMountContext,
+	type SnapshotMountController,
+	saveSnapshot,
+} from "@bastani/atomic";
+import { afterEach, describe, test } from "vitest";
+import { probeQuickImageCopy } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+/**
+ * A mount hook shaped like the built-in Linux one (it can pause the worktree) that keeps the image in a plain file
+ * and records which folders are "mounted".
+ */
+function fakeMounts(options: { readonly checkpoint?: boolean } = {}) {
+	const mounted = new Set<string>();
+	const calls: string[] = [];
+	const mountFails = { next: false };
+	const controller: SnapshotMountController = {
+		async createImage({ imagePath, sizeBytes }) {
+			const fd = openSync(imagePath, "w");
+			try {
+				writeSync(fd, Buffer.alloc(4096, 0x11), 0, 4096, 0);
+				writeSync(fd, Buffer.from("END!"), 0, 4, sizeBytes - 4);
+			} finally {
+				closeSync(fd);
+			}
+		},
+		async mount({ mountPoint }: SnapshotMountContext) {
+			calls.push("mount");
+			if (mountFails.next) throw new Error("mount: wrong fs type");
+			mkdirSync(mountPoint, { recursive: true });
+			mounted.add(mountPoint);
+		},
+		async unmount({ mountPoint }: SnapshotMountContext) {
+			calls.push("unmount");
+			mounted.delete(mountPoint);
+		},
+		async isMounted(mountPoint) {
+			return mounted.has(mountPoint);
+		},
+		async freeze() {
+			calls.push("freeze");
+		},
+		async thaw() {
+			calls.push("thaw");
+		},
+	};
+	if (options.checkpoint) {
+		controller.checkpoint = async ({ imagePath }) => {
+			calls.push("checkpoint");
+			const clonePath = `${imagePath}.ckpt`;
+			copyFileSync(imagePath, clonePath);
+			return { clonePath, handle: clonePath };
+		};
+		controller.release = async ({ handle }) => {
+			rmSync(String(handle), { force: true });
+		};
+	}
+	return { controller, mounted, calls, mountFails };
+}
+
+async function worktree(controller: SnapshotMountController) {
+	const root = mkdtempSync(join(tmpdir(), "atomic-detach-remount-"));
+	tempDirs.push(root);
+	const agentDir = join(root, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	const storeDir = join(root, "store");
+	mkdirSync(storeDir, { recursive: true });
+	const snapshots = {
+		on: true,
+		storage: pathToFileURL(storeDir).toString(),
+		baseCacheDir: join(root, "bases"),
+		imageDir: join(root, "images"),
+		imageSizeBytes: 16 * 1024 * 1024,
+		chunkSizeBytes: 1024 * 1024,
+		compression: "none" as const,
+		mountController: controller,
+	};
+	const prepared = await prepareSnapshotBase({
+		imageSizeBytes: snapshots.imageSizeBytes,
+		envHash: "sha256:detach-remount-test",
+		snapshots,
+		agentDir,
+		env: {},
+	});
+	const cwd = join(root, "work");
+	const init = await initSnapshotWorktree({
+		cwd,
+		baseId: prepared.base.baseId,
+		chain: "doc",
+		snapshots,
+		agentDir,
+		env: {},
+	});
+	// A write in the worktree: its bytes land in the image, and the file shows in the mounted folder.
+	const edit = (offset: number, byte: number) => {
+		const fd = openSync(init.imagePath, "r+");
+		try {
+			writeSync(fd, Buffer.alloc(4096, byte), 0, 4096, offset);
+		} finally {
+			closeSync(fd);
+		}
+		writeFileSync(join(cwd, `edit-${offset}`), String(byte));
+	};
+	const save = (extra: { readonly reason?: "manual" | "release" | "turn-end"; readonly keepMounted?: boolean }) =>
+		saveSnapshot({ cwd, chain: "doc", snapshots, agentDir, env: {}, ...extra });
+	const generations = async () =>
+		(await listSnapshotGenerations({ chain: "doc", snapshots, agentDir, env: {} })).generations.map(
+			(generation) => generation.generation,
+		);
+	const quickCopy = (await probeQuickImageCopy(dirname(init.imagePath))).supported;
+	return { cwd, edit, save, generations, quickCopy };
+}
+
+const restoreCommand = (cwd: string) => `\`atomic snapshots restore --chain doc --into ${cwd}\``;
+
+describe("a save that detaches a worktree it keeps mounted", () => {
+	test("mounts the worktree again after saving, as a save run from outside the worktree does", async (context) => {
+		const mock = fakeMounts();
+		const { cwd, edit, save, generations, quickCopy } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		edit(8192, 0xaa);
+		const before = mock.calls.length;
+
+		const first = await save({ reason: "release", keepMounted: true });
+		assert.equal(first.saved, true, first.saved ? "" : first.error.message);
+		assert.ok(mock.mounted.has(cwd), "the folder is the mounted worktree again");
+		assert.deepEqual(mock.calls.slice(before), ["unmount", "mount"], "detached for the diff, then mounted again");
+		assert.deepEqual(await generations(), [1]);
+
+		edit(12288, 0xab);
+		const second = await save({ reason: "release", keepMounted: true });
+		assert.equal(second.saved, true, second.saved ? "" : second.error.message);
+		assert.ok(mock.mounted.has(cwd));
+		assert.deepEqual(await generations(), [1, 2]);
+	});
+
+	test("says the folder is not the worktree, and how to mount it, when mounting it again fails", async (context) => {
+		const mock = fakeMounts();
+		const { cwd, edit, save, generations, quickCopy } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		edit(8192, 0xbb);
+		mock.mountFails.next = true;
+
+		const report = await save({ reason: "release", keepMounted: true });
+		if (report.saved) throw new Error("a save that could not mount the worktree again reported success");
+		assert.equal(report.error.code, "not-mounted");
+		assert.ok(report.error.message.includes(`again at "${cwd}"`), report.error.message);
+		assert.ok(report.error.message.includes("that folder is not your worktree"), report.error.message);
+		assert.ok(report.error.message.includes(restoreCommand(cwd)), report.error.message);
+		assert.deepEqual(await generations(), [], "nothing is stored while the worktree is left unmounted");
+	});
+
+	test("refuses, without mounting anything, while the folder is not the mounted worktree", async (context) => {
+		const mock = fakeMounts();
+		const { cwd, edit, save, generations, quickCopy } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		edit(8192, 0xcc);
+		mock.mounted.delete(cwd);
+		const before = mock.calls.length;
+
+		const report = await save({ reason: "release", keepMounted: true });
+		if (report.saved) throw new Error("saved a worktree that was not mounted");
+		assert.equal(report.error.code, "not-mounted");
+		assert.ok(report.error.message.includes(restoreCommand(cwd)), report.error.message);
+		assert.deepEqual(mock.calls.slice(before), [], "the image is never mounted over the bare folder");
+		assert.deepEqual(await generations(), []);
+	});
+
+	test("a turn-end or manual save never detaches a worktree whose image folder can't make a quick copy", async (context) => {
+		const mock = fakeMounts();
+		const { cwd, edit, save, generations, quickCopy } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		edit(8192, 0xdd);
+		const before = mock.calls.length;
+
+		for (const reason of ["turn-end", "manual"] as const) {
+			const report = await save({ reason });
+			if (report.saved) throw new Error(`a ${reason} save detached the worktree`);
+			assert.equal(report.error.code, "no-quick-copy");
+		}
+		assert.deepEqual(mock.calls.slice(before), []);
+		assert.ok(mock.mounted.has(cwd));
+		assert.deepEqual(await generations(), []);
+	});
+
+	test("a release save that does not keep the worktree mounted still leaves it detached", async () => {
+		const mock = fakeMounts();
+		const { cwd, edit, save, generations } = await worktree(mock.controller);
+		edit(8192, 0xee);
+
+		const report = await save({ reason: "release" });
+		assert.equal(report.saved, true, report.saved ? "" : report.error.message);
+		assert.equal(mock.mounted.has(cwd), false);
+		assert.deepEqual(await generations(), [1]);
+	});
+
+	test("a host that copies the image itself never detaches a worktree kept mounted", async () => {
+		const mock = fakeMounts({ checkpoint: true });
+		const { cwd, edit, save } = await worktree(mock.controller);
+		edit(8192, 0xcc);
+		const before = mock.calls.length;
+
+		const report = await save({ reason: "release", keepMounted: true });
+		assert.equal(report.saved, true, report.saved ? "" : report.error.message);
+		assert.ok(mock.mounted.has(cwd));
+		assert.deepEqual(mock.calls.slice(before), ["checkpoint"]);
+	});
+});

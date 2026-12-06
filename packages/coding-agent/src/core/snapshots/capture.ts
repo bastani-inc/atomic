@@ -1764,8 +1764,11 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			localBasePath = built.localBasePath;
 		}
 
-		const releaseMount = options.reason === "release" || options.keepMounted === false;
+		// A release save leaves the worktree detached unless its caller keeps it mounted; then, like a save a person
+		// runs from outside the worktree, it may still detach it to diff it where no quick copy is possible, and
+		// mounts it again.
 		const keepMountedAfterSave = options.keepMounted ?? options.reason !== "release";
+		const releaseMount = !keepMountedAfterSave;
 
 		// Nothing in the worktree changed since the head generation's content was fixed: skip the pause, the
 		// diff and the upload, so an idle worktree does not add a generation (pausing, detaching and mounting
@@ -1899,7 +1902,12 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						...(options.force ? { force: true } : {}),
 						signal: options.signal,
 					},
-					{ releaseMount, keepMountedAfterSave, strictCheckpoint: hasExplicitCheckpointHost },
+					{
+						releaseMount,
+						keepMountedAfterSave,
+						strictCheckpoint: hasExplicitCheckpointHost,
+						allowDetach: options.reason === "release",
+					},
 					async (target) => {
 						if (target.fd !== undefined) {
 							const pre = await readFdStatStamp(target.fd);
@@ -1959,7 +1967,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			fixedAt !== undefined && liveStillMounted
 				? readListingToRecord(mountPoint, fixedAt, { signal: options.signal }).catch(() => undefined)
 				: Promise.resolve(undefined);
-		if (releaseMount && !preMountedRawOnly && !liveStillMounted) {
+		if (releaseMount && "detachedForDiff" in quiescedOutcome && quiescedOutcome.detachedForDiff === true) {
 			releaseDismount = { imagePath, mountPoint, format, chain, generation: nextGenNumber, baseId: baseRef.baseId };
 		}
 		const fallbackReason = created.fallbackReason;

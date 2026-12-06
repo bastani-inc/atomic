@@ -2376,6 +2376,11 @@ export interface QuiescedImageOutcome<T> {
 	readonly cleanImageStamp?: BackingFileStatStamp;
 	/** Programs that were using the worktree when a forced detach went ahead anyway. */
 	readonly forcedWhileInUse?: readonly string[];
+	/**
+	 * Whether this call found the worktree mounted and detached it, and left it detached. Only then does a
+	 * failure later in the save mount it again: a save never mounts an image that was not mounted when it began.
+	 */
+	readonly detachedForDiff?: boolean;
 }
 
 /**
@@ -2385,14 +2390,22 @@ export interface QuiescedImageOutcome<T> {
  * - Host checkpoint (`strictCheckpoint`: a mount helper, or a `mountController` with `checkpoint`):
  *   the host copies the image; its copy is released right after `fn`. The live mount is never
  *   detached here, so callers detach on release only after publication succeeded.
- * - Release without a host checkpoint: detaches the image (verified with `isMounted`), syncs it and
- *   diffs it in place. If `fn` fails the image is mounted again; after a successful `fn` the caller
- *   remounts with `remountAfterFailedRelease` when publication fails.
- * - Continuing session with `freeze`/`thaw` (the built-in Linux controller, or a host controller
- *   without `checkpoint`): needs the image folder to make a quick (reflink) copy; flushes while
- *   writers run, freezes only around `fdatasync` + that copy, and diffs the copy. Without a quick
- *   copy it fails with `no-quick-copy` before anything is paused.
- * - Otherwise (macOS, Windows): detaches, diffs, and mounts again when `keepMountedAfterSave`.
+ * - A save that leaves the worktree detached (`releaseMount`, or `keepMountedAfterSave` false) without a
+ *   host checkpoint: detaches the image (verified with `isMounted`), syncs it and diffs it in place. If
+ *   `fn` fails the image is mounted again; after a successful `fn` the caller remounts with
+ *   `remountAfterFailedRelease` when publication fails, if `detachedForDiff` says this call detached it.
+ * - A save that keeps the worktree mounted, with `freeze`/`thaw` (the built-in Linux controller, or a
+ *   host controller without `checkpoint`): when the image folder can make a quick (reflink) copy,
+ *   flushes while writers run, freezes only around `fdatasync` + that copy, and diffs the copy.
+ *   Without a quick copy it detaches, diffs and mounts again when `allowDetach` is set (a save at the
+ *   end of a session, or one a person runs from outside the worktree), and otherwise fails with
+ *   `no-quick-copy` before anything is paused or detached.
+ * - Otherwise (macOS, Windows): detaches, diffs, and mounts again.
+ *
+ * A save that keeps the worktree mounted and detaches it returns only once the worktree is mounted
+ * again; if that fails, it throws a `not-mounted` error that says the folder is not the worktree and
+ * how to mount it. It refuses to start when the worktree is not mounted, so it never mounts the image
+ * over files written into the bare folder.
  */
 export async function withQuiescedImage<T>(
 	controller: SnapshotMountController,
@@ -2401,6 +2414,8 @@ export async function withQuiescedImage<T>(
 		readonly releaseMount: boolean;
 		readonly keepMountedAfterSave: boolean;
 		readonly strictCheckpoint?: boolean;
+		/** Whether a save that keeps the worktree mounted may detach it when no quick copy is possible. */
+		readonly allowDetach?: boolean;
 	},
 	fn: (target: QuiescedImageTarget) => Promise<T>,
 ): Promise<QuiescedImageOutcome<T>> {
@@ -2412,8 +2427,8 @@ export async function withQuiescedImage<T>(
 		return { value, liveStillMounted: true, ...(cleanImageStamp ? { cleanImageStamp } : {}) };
 	}
 
-	if (options.releaseMount) {
-		const { cleanImageStamp, forcedWhileInUse } = await detachForDiff(controller, context);
+	if (options.releaseMount || !options.keepMountedAfterSave) {
+		const { cleanImageStamp, forcedWhileInUse, detached } = await detachForDiff(controller, context);
 		try {
 			await checkImageCopy(controller, context, { path: context.imagePath });
 			return {
@@ -2421,8 +2436,10 @@ export async function withQuiescedImage<T>(
 				liveStillMounted: false,
 				cleanImageStamp,
 				...(forcedWhileInUse ? { forcedWhileInUse } : {}),
+				detachedForDiff: detached,
 			};
 		} catch (error) {
+			if (!detached) throw toQuiesceError(error);
 			throw await remountAfterFailedRelease(controller, context, toQuiesceError(error));
 		}
 	}
@@ -2430,30 +2447,79 @@ export async function withQuiescedImage<T>(
 	const hasFreeze = typeof controller.freeze === "function" && typeof controller.thaw === "function";
 	if (hasFreeze || typeof controller.checkpoint === "function") {
 		const quickCopy = await probeQuickImageCopy(dirname(context.imagePath));
-		if (!quickCopy.supported) throw noQuickCopyError(quickCopy);
-		if (hasFreeze) return await diffFrozenCopy(controller, context, fn);
-		const value = await diffCheckpointCopy(controller, context, fn);
-		return { value, liveStillMounted: true };
+		if (quickCopy.supported) {
+			if (hasFreeze) return await diffFrozenCopy(controller, context, fn);
+			const value = await diffCheckpointCopy(controller, context, fn);
+			return { value, liveStillMounted: true };
+		}
+		if (!options.allowDetach) throw noQuickCopyError(quickCopy);
 	}
 
+	if (typeof controller.isMounted === "function" && !(await controller.isMounted(context.mountPoint))) {
+		throw worktreeNotMountedError(context);
+	}
 	const { cleanImageStamp, forcedWhileInUse } = await detachForDiff(controller, context);
 	let value: T;
 	try {
 		await checkImageCopy(controller, context, { path: context.imagePath });
 		value = await fn({ path: context.imagePath });
 	} catch (error) {
-		if (!options.keepMountedAfterSave) throw error;
 		throw await remountAfterFailedRelease(controller, context, toQuiesceError(error));
 	}
-	if (options.keepMountedAfterSave) {
-		await controller.mount({ ...context, signal: undefined });
-	}
+	await mountAgainAfterDiff(controller, context);
 	return {
 		value,
-		liveStillMounted: options.keepMountedAfterSave,
+		liveStillMounted: true,
 		cleanImageStamp,
 		...(forcedWhileInUse ? { forcedWhileInUse } : {}),
 	};
+}
+
+/** The command that mounts the worktree's own image at its folder again. */
+function mountAgainCommand(context: SnapshotCheckpointContext): string {
+	return `\`atomic snapshots restore --chain ${context.chain} --into ${context.mountPoint}\``;
+}
+
+/** What a person needs to know while the worktree folder is not its mounted image. */
+function notMountedAdvice(context: SnapshotCheckpointContext): string {
+	return (
+		"Until it is mounted, that folder is not your worktree: files written there are not saved, and mounting the image hides them. " +
+		`Mount it with ${mountAgainCommand(context)}.`
+	);
+}
+
+/** The refusal for a save that keeps the worktree mounted while its folder is not the mounted image. */
+function worktreeNotMountedError(context: SnapshotCheckpointContext): SnapshotError {
+	return new SnapshotError({
+		code: "not-mounted",
+		message:
+			`The worktree image "${context.imagePath}" is not mounted at "${context.mountPoint}", so nothing there can be saved. ` +
+			`Move aside anything written in that folder since it was detached, then mount it with ${mountAgainCommand(context)}.`,
+		retryable: false,
+	});
+}
+
+/**
+ * Mounts the worktree image again after a save detached it to diff it, ignoring the caller's abort signal,
+ * and confirms the mount when the controller can tell. Throws `not-mounted` with what to do when it fails.
+ */
+async function mountAgainAfterDiff(controller: SnapshotMountController, context: SnapshotCheckpointContext) {
+	try {
+		await controller.mount({ ...context, signal: undefined });
+		if (typeof controller.isMounted === "function" && !(await controller.isMounted(context.mountPoint))) {
+			throw new Error("the folder is still not mounted afterwards");
+		}
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		throw new SnapshotError({
+			code: "not-mounted",
+			message:
+				`Nothing was saved: mounting the worktree image "${context.imagePath}" again at "${context.mountPoint}" after the diff failed (${detail}). ` +
+				`The image still holds every change. ${notMountedAdvice(context)}`,
+			retryable: false,
+			cause: error,
+		});
+	}
 }
 
 function toQuiesceError(error: unknown): SnapshotError {
@@ -2574,8 +2640,15 @@ function stampMarkedClean(stamp: BackingFileStatStamp): boolean {
 async function detachForDiff(
 	controller: SnapshotMountController,
 	context: SnapshotCheckpointContext,
-): Promise<{ readonly cleanImageStamp: BackingFileStatStamp; readonly forcedWhileInUse?: readonly string[] }> {
+): Promise<{
+	readonly cleanImageStamp: BackingFileStatStamp;
+	readonly forcedWhileInUse?: readonly string[];
+	/** Whether the worktree was mounted (as far as the controller can tell) and this call detached it. */
+	readonly detached: boolean;
+}> {
 	if (typeof controller.verifyMountIdentity === "function") await controller.verifyMountIdentity(context);
+	const wasMounted =
+		typeof controller.isMounted === "function" ? await controller.isMounted(context.mountPoint) : true;
 	const detached = await controller.unmount(context);
 	if (typeof controller.isMounted === "function" && (await controller.isMounted(context.mountPoint))) {
 		throw new SnapshotError({
@@ -2587,7 +2660,7 @@ async function detachForDiff(
 	await fdatasyncFile(context.imagePath);
 	const cleanImageStamp = await markImageClean(context.imagePath);
 	const forcedWhileInUse = detached?.forcedWhileInUse;
-	return { cleanImageStamp, ...(forcedWhileInUse?.length ? { forcedWhileInUse } : {}) };
+	return { cleanImageStamp, ...(forcedWhileInUse?.length ? { forcedWhileInUse } : {}), detached: wasMounted };
 }
 
 /**
@@ -2633,7 +2706,7 @@ export async function remountAfterFailedRelease(
 		const detail = mountError instanceof Error ? mountError.message : String(mountError);
 		return new SnapshotError({
 			code: error.code,
-			message: `${error.message} The worktree image "${context.imagePath}" still holds every change, but mounting it again at "${context.mountPoint}" failed: ${detail}`,
+			message: `${error.message} The worktree image "${context.imagePath}" still holds every change, but mounting it again at "${context.mountPoint}" failed: ${detail}. ${notMountedAdvice(context)}`,
 			retryable: error.retryable,
 			...(error.conflict !== undefined ? { conflict: error.conflict } : {}),
 			...(error.headGeneration !== undefined ? { headGeneration: error.headGeneration } : {}),

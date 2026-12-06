@@ -907,7 +907,9 @@ describe("quiescing an image for a save", () => {
 				error.conflict === "head-advanced" &&
 				error.headGeneration === 4 &&
 				error.message ===
-					`head moved The worktree image "${context.imagePath}" still holds every change, but mounting it again at "${context.mountPoint}" failed: no loop device`,
+					`head moved The worktree image "${context.imagePath}" still holds every change, but mounting it again at "${context.mountPoint}" failed: no loop device. ` +
+						"Until it is mounted, that folder is not your worktree: files written there are not saved, and mounting the image hides them. " +
+						`Mount it with \`atomic snapshots restore --chain chain-a --into ${context.mountPoint}\`.`,
 		);
 	});
 
@@ -1038,7 +1040,8 @@ describe("quiescing an image for a save", () => {
 		);
 		assert.deepEqual(
 			releasedFailCalls.map((c) => c[0]),
-			["unmount"],
+			["unmount", "mount"],
+			"a save that fails leaves the worktree mounted, as it found it",
 		);
 	});
 
