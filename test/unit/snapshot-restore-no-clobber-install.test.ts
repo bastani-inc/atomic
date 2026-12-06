@@ -177,6 +177,25 @@ describe("a restore installs the new image only where nothing else is at its pat
 		);
 	});
 
+	test("a current worktree whose folder has another image mounted by the time it is confirmed is refused", async () => {
+		const env = await behindHead();
+		const current = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, force: true, ...env.common });
+		assert.equal(current.status, "restored", JSON.stringify(current));
+		const other = join(env.root, "other.img");
+		const controller = env.common.snapshots.mountController;
+		const reported = controller.mountedImagePath!.bind(controller);
+		let asked = 0;
+		// The first look finds the worktree's own image; by the second, another one is mounted there.
+		controller.mountedImagePath = async (folder) => (++asked >= 2 ? other : reported(folder));
+		const error = await refusal(restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }));
+		assert.equal(error.code, "chain-conflict");
+		assert.equal(
+			error.message,
+			`Mount point "${env.workB}" is currently mounted from "${other}" instead of "${env.imageB}"; refusing to treat it ` +
+				"as current or overwrite it.",
+		);
+	});
+
 	test("forced, it replaces the existing image there", async () => {
 		const env = await behindHead();
 		io.linkInto = { matches: (path) => path === env.imageB, code: "ENOTSUP" };
