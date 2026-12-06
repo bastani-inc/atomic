@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { getEventListeners } from "node:events";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { zstdCompressSync } from "node:zlib";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import {
 	dataObjectKey,
 	openSnapshotObjectStore,
@@ -21,6 +21,30 @@ import {
 	isSnapshotError,
 	reassembleBdiffFromChunks,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+
+const hooks = vi.hoisted(() => ({ shortWrites: false }));
+
+/** Opens the reassembled diff through a handle that writes at most 1000 bytes a call when a test asks for it. */
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const original = await importOriginal<typeof import("node:fs/promises")>();
+	return {
+		...original,
+		async open(...args: Parameters<typeof original.open>) {
+			const handle = await original.open(...args);
+			if (args[1] !== "w" || !hooks.shortWrites) return handle;
+			return new Proxy(handle, {
+				get(target, property) {
+					if (property === "write") {
+						return (buffer: Buffer, offset: number, length: number, position: number) =>
+							target.write(buffer, offset, Math.min(length, 1000), position);
+					}
+					const value = Reflect.get(target, property, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+		},
+	};
+});
 
 const dirs: string[] = [];
 const stores: SnapshotObjectStore[] = [];
@@ -232,6 +256,27 @@ describe("reassembling chunks for a caller that cancels", () => {
 			new Promise((resolve) => setTimeout(() => resolve("still downloading"), 2000)),
 		]);
 		assert.equal(outcome, reason);
+	});
+
+	test("writes every chunk byte in place even when each write takes only part of it", async () => {
+		const dir = tempDir();
+		const { store, chunk } = await oneChunkBdiff(dir);
+		const out = join(dir, "out.bdiff");
+		hooks.shortWrites = true;
+		try {
+			await reassembleBdiffFromChunks(store, {
+				targetSize: 2 * KIB4,
+				baseSize: 2 * KIB4,
+				chunkSizeBytes: 2 * KIB4,
+				chunks: [chunk],
+				outBdiffPath: out,
+			});
+		} finally {
+			hooks.shortWrites = false;
+		}
+		const written = readFileSync(out);
+		assert.equal(written.subarray(0, 8).toString("latin1"), "BDIFFv1\0");
+		assert.deepEqual(written.subarray(KIB4), Buffer.alloc(KIB4, 7));
 	});
 
 	test("lets go of the caller's signal when it finishes", async () => {
