@@ -1518,6 +1518,8 @@ test("restoring a compacted forked child keeps launch-relative model changes wit
 	await h.sessionManager.appendModelChange(sonnet.provider, sonnet.id);
 	await h.sessionManager.appendThinkingLevelChange("high");
 	const forked = await forkFromParentConversation(h);
+	// The child's run starts on this session (#7133), so its leaf moves on: the launch leaf is the one handed over.
+	const launchLeafId = forked.getLeafId();
 	let childId: string | undefined;
 	const original = SessionManager.prototype.loadFullHistory;
 	const hydrate = vi.spyOn(SessionManager.prototype, "loadFullHistory").mockImplementation(function (
@@ -1535,7 +1537,7 @@ test("restoring a compacted forked child keeps launch-relative model changes wit
 			async () => {
 				const record = h.latest("compacted-model:0");
 				assert.ok(record?.childSessionId);
-				assert.equal(record.launchLeafId, forked.getLeafId());
+				assert.equal(record.launchLeafId, launchLeafId);
 				const source = record.childSessionFile
 					? await SessionManager.open(record.childSessionFile, undefined, record.cwd)
 					: await SessionManager.open(h.sessionManager.getSessionStore(), record.childSessionId, record.cwd);
@@ -1644,6 +1646,9 @@ test("launching and restoring subagent children tolerate a SessionManager withou
 		await h.sessionManager.appendModelChange(sonnet.provider, sonnet.id);
 		await h.sessionManager.appendThinkingLevelChange("high");
 		const forked = await forkFromParentConversation(h);
+		// The child's run starts on this session (#7133), so its leaf moves on: the launch point is the one handed over.
+		const launchLeafId = forked.getLeafId();
+		const launchLeafSeq = forked.getEntries().length;
 		const forkedRestarted = await restoreStartedChild(
 			h,
 			"no-entry-seq-forked",
@@ -1652,8 +1657,8 @@ test("launching and restoring subagent children tolerate a SessionManager withou
 			async () => {
 				const record = h.latest("no-entry-seq-forked:0");
 				assert.ok(record?.childSessionId);
-				assert.equal(record.launchLeafId, forked.getLeafId());
-				assert.equal(record.launchLeafSeq, forked.getEntries().length);
+				assert.equal(record.launchLeafId, launchLeafId);
+				assert.equal(record.launchLeafSeq, launchLeafSeq);
 				const source = record.childSessionFile
 					? await SessionManager.open(record.childSessionFile, undefined, record.cwd)
 					: await SessionManager.open(h.sessionManager.getSessionStore(), record.childSessionId, record.cwd);

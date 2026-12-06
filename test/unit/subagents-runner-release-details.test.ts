@@ -130,14 +130,11 @@ test(
 	LIVE_CHILD_TIMEOUT_MS,
 );
 
-/** A manager whose store does not hold its session, so reopening it fails before any session exists. */
-async function sessionNotInItsStore(root: string): Promise<SessionManager> {
-	const saved = await SessionManager.create(new MemorySessionStore(), root);
-	const elsewhere = await SessionManager.create(new MemorySessionStore(), root);
-	return Object.assign(Object.create(saved) as SessionManager, {
-		getSessionStore: () => elsewhere.getSessionStore(),
-		getSessionId: () => saved.getSessionId(),
-	});
+/** A store that cannot create a session, so a child launched in it fails before any session exists. */
+class StoreThatCannotCreate extends MemorySessionStore {
+	override async create(): Promise<never> {
+		throw new Error("the store cannot create a session");
+	}
 }
 
 test("a child that never opened its session binds no transcript and still returns its failure (#4326)", async () => {
@@ -150,8 +147,7 @@ test("a child that never opened its session binds no transcript and still return
 		cwd: root,
 		runId: "no-session",
 		sessionDir: join(root, "sessions"),
-		sessionManager: await sessionNotInItsStore(root),
-		resumeSession: true,
+		sessionStore: new StoreThatCannotCreate(),
 		taskExecution: {
 			...transcriptHooks(bound, pending),
 			clearExtensionStatuses: () => void cleared.push(1),

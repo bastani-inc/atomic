@@ -594,7 +594,8 @@ export interface TaskCompletionOutboxOptions {
  * Intents restored from an earlier process wait for `flushRestored()`; they never ride a live flush.
  * `delivered` runs once the notice of an envelope recorded live by this process is admitted and acknowledged, and
  * `restoredDelivered` once a restored one is: one restored from session history may come from an earlier process.
- * While `canAdmit()` is false an intent is saved but not admitted; a later flush admits it. While `isOpen()` is false,
+ * While `canAdmit()` is false an intent is saved but not admitted; a later flush admits it. That holds only this
+ * session's own notices: a subagent's (`launchedBy`) goes to the subagent's session whatever `canAdmit()` says. While `isOpen()` is false,
  * as for the tasks a session's close cancels, it is saved for the next open of the session (#5079).
  * An intent is acknowledged only once its notice is saved in the session (#5047): an admission that leaves the notice
  * waiting in memory returns `saved`, and the acknowledgement waits for it. A notice already saved, as when a process
@@ -720,8 +721,12 @@ export class TaskCompletionOutbox {
 						await this.session.appendCustomEntry("task-completion-intent", envelope);
 					}
 					// Saved, it waits for a later flush, or the next open of a closed session (#5079); the rest are saved too.
-					admits ??= this.isOpen() && this.canAdmit();
-					if (!admits) continue;
+					// A notice for a subagent's shell goes to that subagent's session, never into this transcript, so a call
+					// this transcript awaits does not hold it (#7111).
+					if (envelope.launchedBy === undefined) {
+						admits ??= this.isOpen() && this.canAdmit();
+						if (!admits) continue;
+					} else if (!this.isOpen()) continue;
 					if (this.noticeSaved(envelope.completionId)) {
 						admits = undefined;
 						await this.acknowledge(envelope, restored);

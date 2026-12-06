@@ -700,6 +700,11 @@ const EMPTY_STATS: AttemptStats = {
 };
 
 const CAPACITY_RETRY_INITIAL_DELAY_MS = 5;
+/**
+ * Session managers a launcher handed to a child that an attempt already started on. Only the first attempt starts on the
+ * handed manager; any later attempt of the child reopens the session from the store (#7133).
+ */
+const adoptedHandedSessions = new WeakSet<SessionManager>();
 const INTERRUPTED_ENVELOPE = "Interrupted";
 const CAPACITY_RETRY_MAX_DELAY_MS = 100;
 
@@ -2706,9 +2711,19 @@ export class SubagentControlRuntime {
 				typeof admitted.sessionManager.getEntrySeq === typeof SessionManager.prototype.getEntrySeq;
 			const openOptions =
 				typeof SessionManager.prototype.getEntrySeq === "function" ? ({ history: "tail" } as const) : undefined;
+			// The first attempt starts on the session its launcher handed over, a fork it just created or a resumed session
+			// it just reopened, instead of reading the same history back from the store (#7133). A later attempt of the
+			// child reopens it: the earlier attempt wrote to the session through its own copy.
+			const handed = admitted.sessionManager;
+			const adoptHanded =
+				canReopenFromStore &&
+				handed !== undefined &&
+				!adoptedHandedSessions.has(handed) &&
+				resolve(handed.getCwd()) === resolve(admitted.policy.cwd);
+			if (adoptHanded) adoptedHandedSessions.add(handed);
 			// A session it opens, or creates in its parent's store, needs no directory; only a session file of its own does.
 			const opening = admitted.sessionManager
-				? canReopenFromStore
+				? canReopenFromStore && !adoptHanded
 					? SessionManager.open(
 							admitted.sessionManager.getSessionStore(),
 							admitted.sessionManager.getSessionId(),

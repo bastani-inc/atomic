@@ -1,4 +1,3 @@
-import { setImmediate } from "node:timers";
 import { createTimeoutSignal } from "@bastani/atomic-timers";
 import { asyncScope } from "../async-scope.ts";
 import type { SessionEntry } from "../session-manager-types.ts";
@@ -17,6 +16,7 @@ import type {
 	SessionStore,
 } from "../storage/session/types.js";
 import { isMultilineSearchPattern, type LiteralQuery } from "./history-literals.js";
+import { nextHistoryTurn } from "./history-pacer.ts";
 import {
 	type MultilineSpan,
 	matchLinesInWorker,
@@ -32,14 +32,31 @@ export interface HistoryBudget {
 	readonly bytes: number;
 	readonly rows: number;
 	readonly timeMs: number;
+	/**
+	 * Characters of entry text after which one search call stops, across every session it searches: it stops once the
+	 * page or index match it is on brings what it matched to this or more. Absent, it has no limit. Entries the search
+	 * index rules out are never matched, so they cost nothing.
+	 */
+	readonly scanChars?: number;
+	/**
+	 * A limit from the call's start that no wait goes past: not even a store wait the call makes before it has made
+	 * progress, which may otherwise take up to `timeMs` more. Absent, there is none.
+	 */
+	readonly timeLimitMs?: number;
 }
 
-export const DEFAULT_HISTORY_BUDGET: HistoryBudget = { bytes: 40_000, rows: 250_000, timeMs: 3_000 };
+export const DEFAULT_HISTORY_BUDGET: HistoryBudget = {
+	bytes: 40_000,
+	rows: 250_000,
+	timeMs: 3_000,
+	scanChars: 32 * 1024 * 1024,
+};
 /**
- * The time budget of the history calls a background history task makes, in place of the router's own:
- * `Number.POSITIVE_INFINITY`, as such a task has no time limit.
+ * The `performance.now()` by which every history call a background history task makes must end: the task's time limit
+ * from when it started, shared by all the URLs one tool call reads or searches. A call that starts later gets only what
+ * is left of it, in place of the router's time budget, and no wait goes past it.
  */
-export const historyTaskTimeBudget = asyncScope<number>();
+export const historyTaskDeadline = asyncScope<number>();
 export const HISTORY_TEXT_FORMAT = 3;
 export const MAX_MATCHES_PER_SESSION = 10;
 
@@ -71,7 +88,7 @@ const WINDOW_CUT_LINE = "\u0001";
 
 const utf8Decoder = new TextDecoder();
 
-export type BudgetStop = "byte" | "row" | "time";
+export type BudgetStop = "byte" | "row" | "scan" | "time";
 
 export class HistoryDeadlineError extends Error {
 	constructor() {
@@ -84,10 +101,6 @@ export function isHistoryDeadlineError<T>(error: T): boolean {
 	return error instanceof HistoryDeadlineError;
 }
 
-export function yieldTurn(): Promise<void> {
-	return new Promise((resolve) => setImmediate(resolve));
-}
-
 export class HistoryCallBudget {
 	readonly signal: AbortSignal | undefined;
 	private reservedBytes: number;
@@ -95,16 +108,23 @@ export class HistoryCallBudget {
 	private readonly clearCallTimer: () => void;
 	private readonly timeMs: number;
 	private readonly deadline: number;
+	/** The `performance.now()` that no wait goes past; see {@link HistoryBudget.timeLimitMs}. */
+	private readonly limit: number;
 	private floor: { readonly until: number; readonly signal: AbortSignal; clear(): void } | undefined;
 	private bytesLeft: number;
 	private rowsLeft: number;
+	private scanLeft: number;
 	private sliceStart = performance.now();
 
 	constructor(budget: HistoryBudget, signal: AbortSignal | undefined, noteBytes = NOTE_RESERVE_BYTES) {
 		signal?.throwIfAborted();
 		this.signal = signal;
-		this.timeMs = Math.max(STORE_WAIT_MIN_MS, budget.timeMs);
+		this.timeMs = Math.min(
+			Math.max(STORE_WAIT_MIN_MS, budget.timeMs),
+			budget.timeLimitMs ?? Number.POSITIVE_INFINITY,
+		);
 		this.deadline = performance.now() + budget.timeMs;
+		this.limit = performance.now() + (budget.timeLimitMs ?? Number.POSITIVE_INFINITY);
 		const timeout = createTimeoutSignal(this.timeMs);
 		this.callSignal = this.withCaller(timeout.signal);
 		this.clearCallTimer = timeout.clear;
@@ -115,6 +135,12 @@ export class HistoryCallBudget {
 		this.bytesLeft = Math.max(1, budget.bytes - reserve);
 		this.reservedBytes = budget.bytes - this.bytesLeft;
 		this.rowsLeft = budget.rows;
+		this.scanLeft = budget.scanChars ?? Number.POSITIVE_INFINITY;
+	}
+
+	/** Whether the call's time limit ran out before it began: it then reads nothing. */
+	expired(): boolean {
+		return performance.now() >= this.limit;
 	}
 
 	get storeSignal(): AbortSignal {
@@ -122,7 +148,7 @@ export class HistoryCallBudget {
 	}
 
 	holdProgressFloor(): void {
-		const floorMs = Math.max(PROGRESS_FLOOR_MS, this.timeMs);
+		const floorMs = Math.min(Math.max(PROGRESS_FLOOR_MS, this.timeMs), Math.max(0, this.limit - performance.now()));
 		const until = performance.now() + floorMs;
 		this.floor?.clear();
 		const timeout = createTimeoutSignal(floorMs);
@@ -147,10 +173,17 @@ export class HistoryCallBudget {
 		return this.floor === undefined ? this.deadline : Math.max(this.deadline, this.floor.until);
 	}
 
+	/** Waits for the call's next turn once its slice of work has run {@link SLICE_MS}. */
 	async pace(): Promise<void> {
 		this.signal?.throwIfAborted();
 		if (performance.now() - this.sliceStart < SLICE_MS) return;
-		await yieldTurn();
+		await this.takeTurn();
+	}
+
+	/** Waits for the call's next turn in the line of every history call in the process, and starts a new slice. */
+	async takeTurn(): Promise<void> {
+		this.signal?.throwIfAborted();
+		await nextHistoryTurn(this.signal);
 		this.signal?.throwIfAborted();
 		this.sliceStart = performance.now();
 	}
@@ -196,6 +229,7 @@ export class HistoryCallBudget {
 
 	spent(): BudgetStop | undefined {
 		if (this.rowsLeft <= 0) return "row";
+		if (this.scanLeft <= 0) return "scan";
 		if (performance.now() >= this.deadline || (!this.signal?.aborted && this.storeSignal.aborted)) return "time";
 		return undefined;
 	}
@@ -207,6 +241,11 @@ export class HistoryCallBudget {
 
 	takeRows(rows: number): void {
 		this.rowsLeft -= rows;
+	}
+
+	/** Charges `chars` characters of entry text a search matched. */
+	takeScan(chars: number): void {
+		this.scanLeft -= chars;
 	}
 
 	releaseReserve(): void {
@@ -268,8 +307,8 @@ export function entryPager(store: SessionStore, sessionId: string): EntryPager {
 			`history:// cannot read session ${sessionId}: its session store (${store.descriptor.adapter}) does not implement SessionStore.readEntryRange`,
 		);
 	}
-	const read = (query: SessionEntriesQuery, budget: HistoryCallBudget) =>
-		budget.race(
+	const read = async (query: SessionEntriesQuery, budget: HistoryCallBudget) => {
+		const page = await budget.race(
 			store.readEntryRange!(sessionId, {
 				...query,
 				largeEntryBytes: LARGE_ENTRY_BYTES,
@@ -277,6 +316,10 @@ export function entryPager(store: SessionStore, sessionId: string): EntryPager {
 				signal: budget.storeSignal,
 			}),
 		);
+		// The store answered on a turn of its own: render and match the page on the call's turn.
+		await budget.takeTurn();
+		return page;
+	};
 	return {
 		page: (fromSeq, toSeq, budget, maxChars = PAGE_CHARS) => read({ fromSeq, toSeq, maxChars }, budget),
 		pick: (seqs, budget) =>
@@ -1472,8 +1515,8 @@ class SessionSearcher {
 			if (loaded !== null) {
 				const matched = await this.matchSingleEntryLines(loaded);
 				if (matched === "timedOut") return this.timeoutOnEntry(seq);
-				if (matched.length > 0) {
-					const units: EntryMatchUnit[] = matched.map((line) => ({
+				if (matched.lines.length > 0) {
+					const units: EntryMatchUnit[] = matched.lines.map((line) => ({
 						startLine: line,
 						endSeq: seq,
 						endLine: line,
@@ -1481,6 +1524,7 @@ class SessionSearcher {
 					const stop = await this.emitUnits(loaded, units);
 					if (stop !== undefined) return { stop };
 				}
+				budget.takeScan(matched.chars);
 			}
 			this.markExamined();
 			await budget.pace();
@@ -1633,6 +1677,8 @@ class SessionSearcher {
 				this.coveredThroughSeq = entry.seq;
 				this.countedThrough = entry.seq;
 			}
+			// Charged once the page's matches are shown, so they show with the context lines an unbounded search shows.
+			budget.takeScan(pageMatches.chars);
 		}
 		this.coveredThroughSeq = page.throughSeq;
 		this.countedThrough = page.throughSeq;
@@ -1686,19 +1732,23 @@ class SessionSearcher {
 		return timedOut ? "timedOut" : "ok";
 	}
 
-	private async matchSingleEntryLines(entry: RenderedEntry): Promise<number[] | "timedOut"> {
+	private async matchSingleEntryLines(
+		entry: RenderedEntry,
+	): Promise<{ readonly lines: number[]; readonly chars: number } | "timedOut"> {
 		const res = await this.matchBatchEntries([entry]);
 		if (res.timedOutAtSeq !== undefined) return "timedOut";
-		return res.bySeq.get(entry.seq) ?? [];
+		return { lines: res.bySeq.get(entry.seq) ?? [], chars: res.chars };
 	}
 
+	/** Matches the lines of `entries`; `chars` counts the characters it matched, for the scan budget. */
 	private async matchBatchEntries(
 		entries: readonly RenderedEntry[],
-	): Promise<{ readonly bySeq: Map<number, number[]>; readonly timedOutAtSeq?: number }> {
+	): Promise<{ readonly bySeq: Map<number, number[]>; readonly chars: number; readonly timedOutAtSeq?: number }> {
 		const bySeq = new Map<number, number[]>();
 		let batchLines: string[] = [];
 		let batchMeta: { seq: number; line: number }[] = [];
 		let batchChars = 0;
+		let chars = 0;
 
 		const flush = async (): Promise<number | undefined> => {
 			if (batchLines.length === 0) return undefined;
@@ -1724,15 +1774,16 @@ class SessionSearcher {
 				const text = entry.lineAt(line);
 				if (batchLines.length > 0 && batchChars + text.length > REGEX_BATCH_CHARS) {
 					const timedOutSeq = await flush();
-					if (timedOutSeq !== undefined) return { bySeq, timedOutAtSeq: timedOutSeq };
+					if (timedOutSeq !== undefined) return { bySeq, chars, timedOutAtSeq: timedOutSeq };
 				}
 				batchLines.push(text);
 				batchMeta.push({ seq: entry.seq, line });
 				batchChars += text.length + 1;
+				chars += text.length + 1;
 			}
 		}
 		const timedOutSeq = await flush();
-		return { bySeq, ...(timedOutSeq === undefined ? {} : { timedOutAtSeq: timedOutSeq }) };
+		return { bySeq, chars, ...(timedOutSeq === undefined ? {} : { timedOutAtSeq: timedOutSeq }) };
 	}
 
 	private async evaluateLineBatch(lines: readonly string[]): Promise<readonly number[] | "timedOut"> {
@@ -1902,6 +1953,7 @@ class SessionSearcher {
 					if (stop !== undefined) return stop;
 				}
 			}
+			budget.takeScan(ownedChars);
 			sliceStart = sliceEnd + 1;
 			await budget.pace();
 		}

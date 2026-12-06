@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { afterEach, test, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.js";
 import { replaceSessionTaskOwner } from "../src/core/agent-session-tasks.js";
@@ -502,6 +503,32 @@ test("a subagent's shell notice reaches only that subagent: while it runs, and w
 	await vi.waitFor(() => assert.ok(acknowledgedBy(parent, afterEnd)), { timeout: 10000 });
 	assert.equal(completionNotices(parent, afterEnd), 0);
 	assert.equal(keptChildNoticeCount(parent.getAgentTaskHost(), childId), 0);
+});
+
+test("a subagent gets its shell's notice while its parent waits on a detached call, and the parent's own notice waits (#7111)", async () => {
+	const root = tempRoot();
+	const parent = await newSession(root);
+	const { child } = await childOf(parent, root);
+	// The parent's transcript ends on a call of a detachable tool with no result yet, as while it waits on its subagents.
+	await parent.sessionManager.appendMessage(
+		fauxAssistantMessage(fauxToolCall("bash", { action: "wait" }, { id: "parent-wait" }), {
+			stopReason: "toolUse",
+		}),
+	);
+	assert.equal(parent.isWaitingOnDetachedResults(), true);
+
+	const parentShell = await startBackground(parent, nativeShell);
+	const childShell = await startBackground(child, nativeShell);
+	await release(parent, parentShell);
+	await vi.waitFor(() => assert.ok(intentRecorded(parent, parentShell)), { timeout: 10000 });
+	await release(parent, childShell);
+	await vi.waitFor(() => assert.equal(completionNotices(child, childShell), 1), { timeout: 10000 });
+	await vi.waitFor(() => assert.ok(acknowledgedBy(parent, childShell)), { timeout: 10000 });
+
+	assert.equal(completionNotices(parent, childShell), 0, "the subagent's notice never enters the parent's transcript");
+	assert.equal(completionNotices(parent, parentShell), 0, "the parent's own notice waits for the call's result");
+	assert.equal(acknowledgedBy(parent, parentShell), false);
+	assert.equal(parent.isWaitingOnDetachedResults(), true);
 });
 
 test("child shells outlive the child session in the parent's owner", async () => {

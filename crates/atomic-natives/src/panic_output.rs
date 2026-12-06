@@ -6,6 +6,11 @@
 //! synchronous export there, so the process aborts, and the unwinder fails before std reports the panic as one that
 //! cannot unwind. The few panics napi-rs catches on that thread, in finalizers and threadsafe-function callbacks, print
 //! too. So does a panic std reports as unable to unwind, and every panic of a `panic = "abort"` build.
+//!
+//! On Windows a panic out of a destructor that runs while another panic unwinds ends the process in the C++ runtime's
+//! `terminate()`, before std can report it as one that cannot unwind, so no panic says the process aborts. A thread
+//! whose panic is buffered sets its own `terminate()` handler, which writes the buffered messages to standard error,
+//! waiting at most [`TERMINATE_FLUSH_WAIT`] for them, before it ends the process as the handler before it would.
 use std::{
 	backtrace::{Backtrace, BacktraceStatus},
 	cell::Cell,
@@ -71,8 +76,8 @@ pub fn set_panic_output(mode: PanicOutput) {
 			if prints_regardless(info) {
 				ROUTER.flush(&mut io::stderr());
 				print(info);
-			} else {
-				ROUTER.route(|| describe(info), || print(info));
+			} else if ROUTER.route(|| describe(info), || print(info)) {
+				keep_buffer_through_terminate();
 			}
 		}));
 	});
@@ -89,6 +94,62 @@ pub fn take_panic_messages() -> Vec<String> {
 
 static ROUTER: Router = Router::new();
 
+/// After this thread's panic went to the buffer: on Windows, makes the thread's `terminate()` write the buffer first.
+fn keep_buffer_through_terminate() {
+	#[cfg(windows)]
+	terminate_flush::install_on_this_thread();
+}
+
+/// How long a `terminate()` handler waits for the buffered messages to be written before it ends the process: standard
+/// error can be a pipe nobody reads, or locked by a thread that will not run again.
+#[cfg(windows)]
+const TERMINATE_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Writes the buffered messages to standard error when the C++ runtime ends the process (see the module's comment).
+#[cfg(windows)]
+mod terminate_flush {
+	use std::{cell::Cell, io, sync::mpsc, thread};
+
+	pub(super) type TerminateHandler = Option<unsafe extern "C" fn()>;
+
+	unsafe extern "C" {
+		/// The C runtime's: sets this thread's `terminate()` handler and returns the one it replaces.
+		pub(super) fn set_terminate(handler: TerminateHandler) -> TerminateHandler;
+	}
+
+	thread_local! {
+		/// The handler this thread had before [`on_terminate`], once it is installed.
+		static PREVIOUS: Cell<Option<TerminateHandler>> = const { Cell::new(None) };
+	}
+
+	/// Makes this thread's `terminate()` write the buffered messages first. A thread installs it once.
+	pub(super) fn install_on_this_thread() {
+		if PREVIOUS.with(Cell::get).is_some() {
+			return;
+		}
+		// SAFETY: `on_terminate` never returns, as a terminate handler must not.
+		let previous = unsafe { set_terminate(Some(on_terminate)) };
+		PREVIOUS.with(|cell| cell.set(Some(previous)));
+	}
+
+	unsafe extern "C" fn on_terminate() {
+		// Another thread writes, so a stuck lock or a pipe nobody reads costs at most the wait, never the abort.
+		let (done, finished) = mpsc::channel();
+		let writer = thread::Builder::new().name("panic-output-flush".to_owned()).spawn(move || {
+			super::ROUTER.flush(&mut io::stderr());
+			let _ = done.send(());
+		});
+		if writer.is_ok() {
+			let _ = finished.recv_timeout(super::TERMINATE_FLUSH_WAIT);
+		}
+		if let Some(Some(previous)) = PREVIOUS.with(Cell::get) {
+			// SAFETY: the C runtime's own handler, or one the host set, both of which end the process.
+			unsafe { previous() };
+		}
+		std::process::abort();
+	}
+}
+
 struct Router {
 	buffering: AtomicBool,
 	messages: Mutex<VecDeque<String>>,
@@ -104,9 +165,9 @@ impl Router {
 		}
 	}
 
-	/// Prints a panic or buffers its message, whichever the mode says when the panic gets here. It never waits for the
-	/// buffer: a message the buffer is too busy to take is counted as dropped.
-	fn route(&self, message: impl FnOnce() -> String, print: impl FnOnce()) {
+	/// Prints a panic or buffers its message, whichever the mode says when the panic gets here, and says whether it went
+	/// to the buffer. It never waits for the buffer: a message the buffer is too busy to take is counted as dropped.
+	fn route(&self, message: impl FnOnce() -> String, print: impl FnOnce()) -> bool {
 		if self.buffering.load(Ordering::SeqCst) {
 			let message = bounded(message());
 			match self.try_lock() {
@@ -118,17 +179,18 @@ impl Router {
 						self.dropped.fetch_add(1, Ordering::SeqCst);
 					}
 					messages.push_back(message);
-					return;
+					return true;
 				},
 				Some(_) => {},
 				None if self.buffering.load(Ordering::SeqCst) => {
 					self.dropped.fetch_add(1, Ordering::SeqCst);
-					return;
+					return true;
 				},
 				None => {},
 			}
 		}
 		print();
+		false
 	}
 
 	fn set_buffering(&self, buffering: bool) {
@@ -213,9 +275,10 @@ fn bounded(mut message: String) -> String {
 mod tests {
 	use std::{
 		collections::HashSet,
-		process::Command,
+		io::Read,
+		process::{Command, Stdio},
 		sync::{Barrier, mpsc},
-		time::Duration,
+		time::{Duration, Instant},
 	};
 
 	use super::*;
@@ -453,6 +516,50 @@ mod tests {
 		(output.status.success() && stdout.contains("1 passed"), stdout, stderr)
 	}
 
+	/// Runs `scenario` as [`scenario_output`] does, and returns how its process ended if it did within `limit`, ending it
+	/// if not.
+	fn scenario_ends_within(scenario: &str, limit: Duration) -> Option<std::process::ExitStatus> {
+		let mut command = Command::new(std::env::current_exe().unwrap());
+		command
+			.args(["--exact", "panic_output::tests::panic_output_scenario", "--nocapture"])
+			.env(SCENARIO, scenario)
+			.env("RUST_BACKTRACE", "0")
+			.env_remove("RUST_LIB_BACKTRACE")
+			.stdout(Stdio::null())
+			.stderr(Stdio::piped());
+		#[cfg(unix)]
+		unsafe {
+			std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+				let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+				if libc::setrlimit(libc::RLIMIT_CORE, &none) == 0 {
+					Ok(())
+				} else {
+					Err(std::io::Error::last_os_error())
+				}
+			});
+		}
+		let mut child = command.spawn().unwrap();
+		let mut stderr = child.stderr.take().unwrap();
+		let reading = thread::spawn(move || {
+			let mut text = String::new();
+			let _ = stderr.read_to_string(&mut text);
+		});
+		let deadline = Instant::now() + limit;
+		let ended = loop {
+			if let Some(status) = child.try_wait().unwrap() {
+				break Some(status);
+			}
+			if Instant::now() >= deadline {
+				let _ = child.kill();
+				let _ = child.wait();
+				break None;
+			}
+			thread::sleep(Duration::from_millis(50));
+		};
+		let _ = reading.join();
+		ended
+	}
+
 	fn run_scenario(scenario: &str) -> (String, String) {
 		let (passed, stdout, stderr) = scenario_output(scenario, false);
 		assert!(passed, "{stdout}\n{stderr}");
@@ -491,6 +598,9 @@ mod tests {
 			Ok("js thread") => js_thread_panic(),
 			Ok("ffi abort") => aborting_at_an_ffi_boundary(),
 			Ok("cleanup abort") => aborting_in_cleanup(),
+			Ok("cleanup abort, held") => aborting_in_cleanup_while_held(),
+			#[cfg(windows)]
+			Ok("terminate handler") => terminate_handler_after_caught_panics(),
 			Ok(other) => panic!("unknown scenario {other}"),
 			Err(_) => {},
 		}
@@ -643,17 +753,57 @@ mod tests {
 	}
 
 	fn aborting_in_cleanup() {
+		set_panic_output(PanicOutput::Buffer);
+		panicking_in_cleanup();
+	}
+
+	fn panicking_in_cleanup() {
 		struct PanicsWhenDropped;
 		impl Drop for PanicsWhenDropped {
 			fn drop(&mut self) {
 				panic!("the destructor's panic")
 			}
 		}
-		set_panic_output(PanicOutput::Buffer);
 		let _ = panic::catch_unwind(|| {
 			let _dropped_while_unwinding = PanicsWhenDropped;
 			panic!("the first panic")
 		});
+	}
+
+	/// [`aborting_in_cleanup`] while another thread holds what writing the buffered messages needs and never lets go:
+	/// standard error on Windows, where a `terminate()` handler writes them, and the buffer elsewhere, where Rust's own
+	/// hook then prints its abort report to standard error.
+	fn aborting_in_cleanup_while_held() {
+		set_panic_output(PanicOutput::Buffer);
+		let (held, ready) = mpsc::channel();
+		thread::spawn(move || {
+			let _stderr = cfg!(windows).then(|| io::stderr().lock());
+			let _buffer = cfg!(not(windows)).then(|| ROUTER.messages.lock());
+			held.send(()).unwrap();
+			loop {
+				thread::park();
+			}
+		});
+		ready.recv().unwrap();
+		panicking_in_cleanup();
+	}
+
+	/// Prints whether a caught panic changed this thread's `terminate()` handler, printed and then buffered.
+	#[cfg(windows)]
+	fn terminate_handler_after_caught_panics() {
+		let current = || {
+			// SAFETY: the handler read is put back at once.
+			let handler = unsafe { terminate_flush::set_terminate(None) };
+			unsafe { terminate_flush::set_terminate(handler) };
+			handler.map(|handler| handler as usize)
+		};
+		set_panic_output(PanicOutput::Stderr);
+		let before = current();
+		let _ = panic::catch_unwind(|| panic!("a printed panic"));
+		println!("printed panic kept the handler: {}", current() == before);
+		set_panic_output(PanicOutput::Buffer);
+		let _ = panic::catch_unwind(|| panic!("a buffered panic"));
+		println!("buffered panic set a handler: {}", current() != before);
 	}
 
 	const SWITCHING_THREADS: usize = 4;
@@ -753,16 +903,32 @@ mod tests {
 		assert!(!stderr.contains("buffered after"), "{stderr}");
 	}
 
+	/// std reports the destructor's panic as one that cannot unwind, then aborts. On Windows the C++ runtime ends the
+	/// process before std can, so no such report follows; the buffered messages are written as it aborts.
+	#[test]
+	fn a_panic_in_a_destructor_while_unwinding_ends_the_process_while_a_thread_holds_what_printing_needs()
+	 {
+		let status = scenario_ends_within("cleanup abort, held", Duration::from_secs(30));
+		let status = status.expect("the process did not end within 30 s");
+		assert!(!status.success(), "the process ended as if nothing had failed: {status}");
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn only_a_buffered_panic_sets_its_threads_terminate_handler() {
+		let (stdout, _) = run_scenario("terminate handler");
+		assert!(stdout.contains("printed panic kept the handler: true"), "{stdout}");
+		assert!(stdout.contains("buffered panic set a handler: true"), "{stdout}");
+	}
+
 	#[test]
 	fn a_panic_in_a_destructor_while_unwinding_prints_the_buffer_before_the_abort() {
 		let (_, stderr) = aborting_scenario("cleanup abort");
-		assert_printed_in_order(
-			&stderr,
-			&[
-				"\nthe first panic\n".to_owned(),
-				"\nthe destructor's panic\n".to_owned(),
-				"\npanic in a destructor during cleanup\n".to_owned(),
-			],
-		);
+		let mut printed =
+			vec!["\nthe first panic\n".to_owned(), "\nthe destructor's panic\n".to_owned()];
+		if cfg!(not(windows)) {
+			printed.push("\npanic in a destructor during cleanup\n".to_owned());
+		}
+		assert_printed_in_order(&stderr, &printed);
 	}
 }

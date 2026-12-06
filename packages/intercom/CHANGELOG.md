@@ -6,6 +6,7 @@ All notable changes to Atomic's Intercom extension, `@bastani/intercom`, are doc
 
 ### Fixed
 
+- With brokers on several machines sharing storage, the sends a sender's broker held for a released subagent are handed to it in the order they were held. When the subagent came back while that broker was checking its held sends, a later held send could be handed on before an earlier one, such as an ask overtaking the message sent just before it ([#7124](https://github.com/bastani-inc/atomic/pull/7124))
 - The bundled `intercom` skill's cmux example starts a side-by-side peer session with `cmux new-split right --command 'cd /path/to/repo && atomic'`. The old example sent the command to a surface named `right`, which cmux doesn't accept because `--surface` takes a surface ID ([#7084](https://github.com/bastani-inc/atomic/pull/7084))
 
 ## [0.10.31] - 2026-12-05
