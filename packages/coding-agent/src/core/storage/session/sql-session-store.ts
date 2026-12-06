@@ -136,11 +136,12 @@ import { sharedHistorySwitchHost } from "./shared-history-switch.js";
 import * as captureHeadingsIndex from "./snapshot-capture-index.js";
 import { noteSnapshotGeneration, registerArchiveLoad } from "./snapshot-generation.ts";
 import { type SqlSessionChatRecords, sqlChatRecords } from "./sql-chat-records.js";
-import { dropStoredNotes, storedEntryNotes, storedRows } from "./stored-entries.js";
+import { dropStoredNotes, residentStoredRows, storedEntryNotes, storedRows } from "./stored-entries.js";
 import type {
 	ChildDisplayLaunch,
 	ForkArchiveSource,
 	OversizedSessionEntry,
+	ResidentSessionRows,
 	SessionBlob,
 	SessionBranchPageCut,
 	SessionBranchSnapshotMetadata,
@@ -6860,7 +6861,11 @@ $grant$`);
 			return seqs.length > limit ? { seqs: seqs.slice(0, limit), nextAfterSeq: seqs[limit - 1]! } : { seqs };
 		});
 	}
-	async readForkWindow(sessionId: string, entryId: string, options?: { readonly archivedReceipts: true }) {
+	async readForkWindow(
+		sessionId: string,
+		entryId: string,
+		options?: { readonly archivedReceipts: true; readonly resident?: ResidentSessionRows },
+	) {
 		this.assertOpen();
 		validateSessionText("sessionId", sessionId);
 		const { indexedForkWindow, forkMetadata, byteMetadata, locateFork } = await import("./fork-window.js");
@@ -7100,12 +7105,21 @@ $grant$`);
 							SESSION_READ_FETCH.max,
 						);
 				const labelBody = `CASE WHEN chunks=0 AND ${this.dialect.textByteLength("entry_json")}<=512 THEN entry_json END`;
+				// Rows a live manager of the session holds in this generation, as the session stores them, are taken from it
+				// instead of read (#7133): the same rows, without reading and sending them.
+				const held = options?.resident;
+				const resident =
+					held !== undefined && held.epoch === generation
+						? residentStoredRows(sessionId, generation, (seq) => held.entry(seq))
+						: undefined;
 				return indexedForkWindow(
 					header,
 					selected.index,
 					selected.leaf,
-					(lo, hi) => this.readRows(tx, sessionId, { from: lo, through: hi }, undefined, generation),
-					(seqs) => this.readSeqs(tx, sessionId, seqs, generation),
+					async (lo, hi) =>
+						(await resident?.read(Array.from({ length: hi - lo + 1 }, (_, index) => lo + index))) ??
+						this.readRows(tx, sessionId, { from: lo, through: hi }, undefined, generation),
+					async (seqs) => (await resident?.read(seqs)) ?? this.readSeqs(tx, sessionId, seqs, generation),
 					metadata,
 					async function* (ranges, kinds, types = []) {
 						const filters: string[] = [];

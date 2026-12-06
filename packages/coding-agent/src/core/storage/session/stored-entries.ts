@@ -1,4 +1,5 @@
 import type { SessionEntry } from "../../session-manager-types.ts";
+import { yieldSessionTurn } from "./types.js";
 
 /**
  * What this process knows a session stores (#6560): for each seq a store read or wrote in the session's current
@@ -263,20 +264,27 @@ export class StoredRows {
 			print ??= fingerprintRange(json, OFFSET_A, OFFSET_B, 0, json.length);
 			return print;
 		};
-		const at = (seq: number): boolean => {
-			const page = pageOf(this.notes, seq);
-			if (page === undefined) return false;
-			const slot = seq & (PAGE_SEQS - 1);
-			if (slot * 3 >= page.prints.length || page.prints[slot * 3] !== json.length) return false;
-			const stored = page.jsons?.[slot];
-			if (stored !== undefined) return stored === json;
-			const [a, b] = fingerprint();
-			return page.prints[slot * 3 + 1] === a && page.prints[slot * 3 + 2] === b;
-		};
-		if (at(after + 1)) return after + 1;
+		if (this.stores(after + 1, json, fingerprint)) return after + 1;
 		const [a] = fingerprint();
-		for (const seq of this.seqsByPrint().get(a) ?? []) if (seq > after && at(seq)) return seq;
+		for (const seq of this.seqsByPrint().get(a) ?? [])
+			if (seq > after && this.stores(seq, json, fingerprint)) return seq;
 		return undefined;
+	}
+
+	/** Whether the session stores `json` at `seq`, as far as this process knows; `fingerprint` is that of `json`. */
+	stores(
+		seq: number,
+		json: string,
+		fingerprint = () => fingerprintRange(json, OFFSET_A, OFFSET_B, 0, json.length),
+	): boolean {
+		const page = pageOf(this.notes, seq);
+		if (page === undefined) return false;
+		const slot = seq & (PAGE_SEQS - 1);
+		if (slot * 3 >= page.prints.length || page.prints[slot * 3] !== json.length) return false;
+		const stored = page.jsons?.[slot];
+		if (stored !== undefined) return stored === json;
+		const [a, b] = fingerprint();
+		return page.prints[slot * 3 + 1] === a && page.prints[slot * 3 + 2] === b;
 	}
 
 	/** {@link bySeqPrint}, every fingerprint of the session taken first. */
@@ -309,4 +317,41 @@ export class StoredRows {
 /** The seq at which session `sessionId` stores `entry` unchanged in generation `epoch`, if this process knows one. */
 export function storedSeqOf(entry: SessionEntry, sessionId: string, epoch: string | undefined): number | undefined {
 	return storedRows(sessionId, epoch)?.seqOf(entry, 0);
+}
+
+/** Characters of entry JSON a resident read encodes and checks between yields to the event loop. */
+const RESIDENT_READ_SLICE = 256 * 1024;
+
+/**
+ * A reader of session `sessionId`'s rows in generation `epoch` from the entries a live manager of it holds, `entry` by
+ * seq, in place of a read of the store (#7133). It answers only when it holds every seq asked for and this process
+ * knows the session stores each of those entries as it holds them, its JSON the one noted for that seq; then it answers
+ * with new entries parsed from that JSON, as a read of the store does, so a caller shares no object with the manager.
+ * Otherwise it answers undefined, and the caller reads the store. It yields to the event loop as it goes.
+ */
+export function residentStoredRows(
+	sessionId: string,
+	epoch: string,
+	entry: (seq: number) => SessionEntry | undefined,
+): { read(seqs: readonly number[]): Promise<{ seq: number; entry: SessionEntry }[] | undefined> } {
+	return {
+		async read(seqs) {
+			const rows: { seq: number; entry: SessionEntry }[] = [];
+			let encoded = 0;
+			for (const seq of seqs) {
+				const held = entry(seq);
+				const stored = held === undefined ? undefined : storedRows(sessionId, epoch);
+				if (held === undefined || stored === undefined) return undefined;
+				const json = JSON.stringify(held);
+				if (!stored.stores(seq, json)) return undefined;
+				rows.push({ seq, entry: JSON.parse(json) as SessionEntry });
+				encoded += json.length;
+				if (encoded >= RESIDENT_READ_SLICE) {
+					encoded = 0;
+					await yieldSessionTurn();
+				}
+			}
+			return rows;
+		},
+	};
 }

@@ -78,6 +78,12 @@ export interface SessionStoredEntry {
 	readonly entry: SessionEntry;
 }
 
+/** @internal The entries a live manager of a session holds in one of its generations, by seq (see `readForkWindow`). */
+export interface ResidentSessionRows {
+	readonly epoch: string;
+	entry(seq: number): SessionEntry | undefined;
+}
+
 export const SESSION_HISTORY_PAGE_BYTES = 1024 * 1024;
 export const SESSION_HISTORY_CHUNK_BYTES = 64 * 1024;
 export const SESSION_HISTORY_PAGE_ENTRIES = 64;
@@ -804,7 +810,15 @@ export interface SessionStore {
 	readForkWindow?(
 		sessionId: string,
 		entryId: string,
-		options?: { readonly archivedReceipts: true },
+		options?: {
+			readonly archivedReceipts: true;
+			/**
+			 * @internal The entries a live manager of the session holds: a first-party store may take a row from them
+			 * instead of reading it, where it finds the session in that generation and knows it stores that entry as given
+			 * (#7133). The window is the same either way, and any other store ignores it.
+			 */
+			readonly resident?: ResidentSessionRows;
+		},
 	): Promise<SessionForkWindow | undefined>;
 	readResumeAt?(
 		sessionId: string,

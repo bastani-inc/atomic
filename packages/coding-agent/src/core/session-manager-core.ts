@@ -156,6 +156,7 @@ import {
 } from "./storage/session/snapshot-records.js";
 import type {
 	OversizedSessionEntry,
+	ResidentSessionRows,
 	SessionBlob,
 	SessionForkRow,
 	SessionForkStream,
@@ -3050,7 +3051,23 @@ export class SessionManager {
 			this.lastSeq,
 			leafId,
 			options?.internal,
+			new WeakRef(this),
 		);
+	}
+
+	/**
+	 * The entries this manager holds of session `sessionId` of `store`, by seq, in its current generation: rows a read of
+	 * the fork window may take instead of reading them, where the store knows it stores each as held (#7133).
+	 */
+	private residentRows(store: SessionStore, sessionId: string): ResidentSessionRows | undefined {
+		const epoch = this.historyEpoch;
+		if (this.store !== store || this.sessionId !== sessionId || epoch === undefined) return undefined;
+		const bySeq = new Map<number, SessionEntry>();
+		for (const entry of this.getEntries()) {
+			const seq = this.entrySeqs.get(entry.id);
+			if (seq !== undefined) bySeq.set(seq, entry);
+		}
+		return { epoch, entry: (seq) => bySeq.get(seq) };
 	}
 
 	/** Open a child at the committed fork point supplied by an SDK caller. */
@@ -3067,11 +3084,17 @@ export class SessionManager {
 		watermark: number | undefined,
 		leafId: string,
 		internal?: boolean,
+		parent?: WeakRef<SessionManager>,
 	): () => Promise<SessionManager> {
 		return async () => {
 			const bounded = store.readForkWindow;
+			// The rows the parent's manager still holds need not be read (#7133).
+			const resident = parent?.deref()?.residentRows(store, sessionId);
 			const window = bounded
-				? await bounded.call(store, sessionId, leafId, { archivedReceipts: true })
+				? await bounded.call(store, sessionId, leafId, {
+						archivedReceipts: true,
+						...(resident === undefined ? {} : { resident }),
+					})
 				: (await import("./storage/session/fork-window.js")).fullForkWindow(await store.load(sessionId), leafId);
 			if (!window || !leafId) throw new SessionEntryError(leafId, "missing");
 			if (window.header.id !== sessionId) throw new SessionIdMismatchError(sessionId, window.header.id);
