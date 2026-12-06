@@ -674,7 +674,39 @@ describe("docs facts check on a small repository", () => {
 				"mod helpers;",
 				"",
 				"mod shipped_mod;",
+				"",
+				"mod parent;",
+				"mod helper;",
+				"mod shared;",
+				"mod inner_only;",
+				"",
+				"#[cfg(test)]",
+				'#[path = "shared.rs"]',
+				"mod shared_alias;",
+				"",
+				"pub fn pick(flag: bool) -> u32 {",
+				"\t#[cfg(test)]",
+				"\tlet value = if flag {",
+				"\t\t1",
+				"\t} else {",
+				'\t\tstd::env::var("ATOMIC_FIXTURE_LET_ELSE_TEST").map_or(2, |_| 3)',
+				"\t};",
+				"\t#[cfg(not(test))]",
+				"\tlet value = 4;",
+				"\tvalue",
+				"}",
 			].join("\n"),
+		);
+		write("crates/fixture/src/parent.rs", "#[cfg(test)]\nmod helper;\n");
+		write(
+			"crates/fixture/src/parent/helper.rs",
+			'fn nested() { let _ = std::env::var("ATOMIC_FIXTURE_NESTED_TEST"); }\n',
+		);
+		write("crates/fixture/src/helper.rs", 'pub fn f() { let _ = std::env::var("ATOMIC_FIXTURE_SIBLING"); }\n');
+		write("crates/fixture/src/shared.rs", 'pub fn f() { let _ = std::env::var("ATOMIC_FIXTURE_SHARED"); }\n');
+		write(
+			"crates/fixture/src/inner_only.rs",
+			'#![cfg(test)]\nfn inner() { let _ = std::env::var("ATOMIC_FIXTURE_INNER_TEST"); }\n',
 		);
 		write(
 			"crates/fixture/src/probe_checks.rs",
@@ -715,7 +747,9 @@ describe("docs facts check on a small repository", () => {
 			"ATOMIC_FIXTURE_MOD_SHIPPED",
 			"ATOMIC_FIXTURE_PROBE",
 			"ATOMIC_FIXTURE_ROOT",
+			"ATOMIC_FIXTURE_SHARED",
 			"ATOMIC_FIXTURE_SHIPPED",
+			"ATOMIC_FIXTURE_SIBLING",
 			"ATOMIC_FIXTURE_TAIL",
 		]);
 		assert.ok(real.envNames.has("ATOMIC_FIXTURE_MARKER"), "a variable Atomic sets is a known name");
@@ -737,6 +771,9 @@ describe("docs facts check on a small repository", () => {
 			"ATOMIC_FIXTURE_PATH_TEST",
 			"ATOMIC_FIXTURE_HELPER_TEST",
 			"ATOMIC_FIXTURE_DEEP_TEST",
+			"ATOMIC_FIXTURE_NESTED_TEST",
+			"ATOMIC_FIXTURE_LET_ELSE_TEST",
+			"ATOMIC_FIXTURE_INNER_TEST",
 		]) {
 			assert.ok(!real.envReads.has(name), `${name} is read only by tests`);
 			assert.ok(real.testEnvVars.has(name), `${name} is a test variable`);
