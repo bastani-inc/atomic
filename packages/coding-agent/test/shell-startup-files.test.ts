@@ -363,8 +363,12 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		const setup = await files.prepare("bash", undefined);
 
 		const result = runWith(setup, 'FUNCNEST=20; set -u; run a; echo "status $?"');
+		const probe = "__atomic_load_functions; run a; __atomic_load_functions";
+		const theirs = runWith(setup, probe);
 
 		assert.equal(result.output, "a\nstatus 0\n");
+		assert.equal(theirs.output, "not-atomic\na\nnot-atomic\n");
+		assert.equal(theirs.output, interactiveOutput(probe));
 		await files.dispose();
 	});
 
