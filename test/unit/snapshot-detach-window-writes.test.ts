@@ -298,6 +298,24 @@ describe("files written into a worktree's folder while a save has its image deta
 		assert.deepEqual(readdirSync(root).sort(), ["worktree.img", "wt"]);
 	});
 
+	test.runIf(posix && !asRoot)(
+		"a newer file the save can't read leaves the worktree's own file in place and stays in the side folder",
+		async () => {
+			const w = worktree();
+			writeFileSync(join(w.image, "notes.md"), "the worktree's own");
+			utimesSync(join(w.image, "notes.md"), new Date(0), new Date(0));
+			await w.mount();
+			const outcome = await saveDetaching(w, () => {
+				writeAsRoot(w.mountPoint, "notes.md", "newer, but unreadable");
+				chmodSync(join(w.mountPoint, "notes.md"), 0o000);
+			});
+			assert.equal(readFileSync(join(w.mountPoint, "notes.md"), "utf8"), "the worktree's own");
+			assert.deepEqual(readdirSync(w.mountPoint), ["notes.md"], "no half-copied file left in the worktree");
+			assert.deepEqual(outcome.writtenWhileDetached?.keptIn?.entries, ["notes.md"]);
+			assert.deepEqual(w.hidden(), []);
+		},
+	);
+
 	test("a controller that can't say whether the image is mounted touches nothing in the folder", async () => {
 		const w = worktree();
 		await w.mount();
