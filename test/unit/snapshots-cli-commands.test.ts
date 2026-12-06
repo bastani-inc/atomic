@@ -1896,7 +1896,12 @@ describe("atomic snapshots flags reach the operation they name", () => {
 			env: saveEnv,
 		});
 		assert.equal(newChain.code, 0, newChain.err.join("\n"));
-		assert.match(newChain.out[0]!, exactly(`forked \\S+ gen \\d+ -> new chain c4 \\(\\S+ in ${MS}\\)`));
+		assert.match(
+			newChain.out[0]!,
+			exactly(
+				`Saved this worktree's current files(, edits since generation \\d+ of chain \\S+ included,)? as generation 1 of the new chain c4 \\(\\S+ in ${MS}\\)\\. This worktree now saves to c4; restore it elsewhere with: atomic snapshots restore --chain c4 --into <empty-folder>`,
+			),
+		);
 		const c4 = json<{ generations: { generation: number }[] }>(
 			await cli(ws, ["list", "--json", "--chain", "c4", "--storage", ws.storageUrl], { env }),
 		);

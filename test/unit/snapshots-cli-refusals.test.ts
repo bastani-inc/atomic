@@ -600,6 +600,10 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		];
 		const result = await run(["fork", "--new-chain", "--worktree", join(tempDir, "wt")]);
 		assert.equal(result.code, 0, result.stderr);
+		assert.equal(
+			result.stdout,
+			"Saved this worktree's current files, edits since generation 3 of chain wt-a1 included, as generation 1 of the new chain chain-new (snap-9 in 1.2 s). This worktree now saves to chain-new; restore it elsewhere with: atomic snapshots restore --chain chain-new --into <empty-folder>",
+		);
 		assert.equal(restore.forks.length, 2);
 		assert.equal(restore.forks[0]?.detachToSave, undefined);
 		assert.equal(restore.forks[1]?.detachToSave, true);

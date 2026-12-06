@@ -1620,6 +1620,16 @@ async function runSnapshotsSubcommand(
 			}
 			if (asJson) {
 				out(cliJson(forked));
+			} else if (newChainFlag) {
+				const from = forked.forkedFrom;
+				const edits =
+					from.generation > 0
+						? `, edits since generation ${from.generation} of chain ${from.chain} included,`
+						: "";
+				out(
+					`Saved this worktree's current files${edits} as generation 1 of the new chain ${forked.chain} (${forked.snapshotId} in ${formatDuration(forked.ms)}). ` +
+						`This worktree now saves to ${forked.chain}; restore it elsewhere with: ${APP_NAME} snapshots restore --chain ${forked.chain} --into <empty-folder>`,
+				);
 			} else {
 				out(
 					`forked ${forked.forkedFrom.chain} gen ${forked.forkedFrom.generation} -> new chain ${forked.chain} (${forked.snapshotId} in ${formatDuration(forked.ms)})`,
