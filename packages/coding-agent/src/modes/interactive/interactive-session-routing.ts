@@ -77,7 +77,7 @@ export function showFilesRestoreOutcome(
 		const { message, previousGeneration } = result.filesRestoreError;
 		mode.showError(
 			previousGeneration === undefined
-				? `The files weren't restored, and nothing in the worktree changed: ${message.replace(/\.?$/u, ".")} To try again, open /tree, select the point you went to, and choose Restore files.`
+				? `The files weren't restored: ${message.replace(/\.?$/u, ".")} To try again, open /tree, select the point you went to, and choose Restore files.`
 				: `Restoring the files stopped part way: ${message.replace(/\.?$/u, ".")} Some files are from the restored version and some from before. ${interruptedRestoreChoicesText(previousGeneration, after)}`,
 		);
 	}
