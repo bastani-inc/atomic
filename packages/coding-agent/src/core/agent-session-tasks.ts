@@ -331,7 +331,13 @@ export function _getCommandTaskOwner(this: AgentSession): SupervisedCommandOwner
 		deliver: async (message) => {
 			const admission = this._subagentPolicy?.messageAdmission;
 			if (!admission) throw new Error("Subagent execution cannot accept messages");
-			await admission.run(() => this.sendCustomMessage(message, { triggerTurn: true, persistWhenStreaming: true }));
+			await admission.run(() =>
+				// A notice this session already holds, as when Atomic stopped after this session saved it and before its
+				// launcher acknowledged it, is not shown again (#7111).
+				this.sessionManager.hasTaskCompletionNotice(message.details.completionId)
+					? Promise.resolve()
+					: this.sendCustomMessage(message, { triggerTurn: true, persistWhenStreaming: true }),
+			);
 		},
 		heartbeat: {
 			isAvailable: canAcceptHeartbeat,
