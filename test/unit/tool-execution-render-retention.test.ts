@@ -246,3 +246,122 @@ test("a renderer's invalidate redraws its row until the row is disposed", () => 
 	invalidate();
 	assert.equal(requested, before + 1, "a disposed row ignores its renderer's requests");
 });
+
+test("a renderer's invalidate makes its row draw what the renderer draws now (#7111)", () => {
+	initTheme("dark");
+	let label = "first";
+	let invalidate: (() => void) | undefined;
+	const tool: ToolDefinition = {
+		name: "relabel",
+		label: "Relabel",
+		description: "A tool whose result changes what it draws",
+		parameters: Type.Object({}),
+		execute: async () => {
+			throw new Error("Rendering must not execute the tool");
+		},
+		renderResult: (_result, _options, _theme, context) => {
+			invalidate = context.invalidate;
+			// The component draws the label it was built with: only a new render call draws a new one.
+			const drawn = `label ${label}`;
+			return { render: () => [drawn], invalidate() {} };
+		},
+	};
+	const row = new ToolExecutionComponent(
+		"relabel",
+		"call-relabel",
+		{},
+		{},
+		tool,
+		{ requestRender() {} } as unknown as TUI,
+		process.cwd(),
+	);
+	row.updateResult({ content: [{ type: "text", text: "done" }], isError: false }, false);
+	assert.match(row.render(80).join("\n"), /label first/);
+	label = "second";
+	assert.ok(invalidate, "the renderer got its context");
+	invalidate();
+	assert.match(row.render(80).join("\n"), /label second/);
+});
+
+test("a renderer's context says how long the row has run, and a row with no result yet is no error (#7111)", () => {
+	initTheme("dark");
+	const calls: ToolRenderContext[] = [];
+	const results: ToolRenderContext[] = [];
+	const tool: ToolDefinition = {
+		name: "timed",
+		label: "Timed",
+		description: "A tool whose renderers read the row's timing",
+		parameters: Type.Object({}),
+		execute: async () => {
+			throw new Error("Rendering must not execute the tool");
+		},
+		renderCall: (_args, _theme, context) => {
+			calls.push(context);
+			return { render: () => ["call"], invalidate() {} };
+		},
+		renderResult: (_result, _options, _theme, context) => {
+			results.push(context);
+			return { render: () => ["result"], invalidate() {} };
+		},
+	};
+	const row = new ToolExecutionComponent(
+		"timed",
+		"call-timed",
+		{},
+		{},
+		tool,
+		{ requestRender() {} } as unknown as TUI,
+		process.cwd(),
+	);
+	row.markExecutionStarted();
+	row.render(80);
+	const running = calls.at(-1);
+	assert.ok(running, "the call renderer drew the running row");
+	assert.equal(running.isError, false, "a row with no result yet is no error");
+	assert.equal(typeof running.getElapsedMs?.(), "number", "a running row has run for some time");
+	// A result that does not say how long it took: the row's own elapsed time stands in.
+	row.updateResult({ content: [{ type: "text", text: "done" }], isError: false }, false);
+	row.render(80);
+	const finished = results.at(-1);
+	assert.ok(finished, "the result renderer drew the finished row");
+	assert.equal(typeof finished.durationMs, "number");
+});
+
+test("a call renderer's context forgets the previous component once the render call returns (#7111)", () => {
+	initTheme("dark");
+	const contexts: ToolRenderContext[] = [];
+	const reused: boolean[] = [];
+	const tool: ToolDefinition = {
+		name: "recall",
+		label: "Recall",
+		description: "A tool whose call renderer keeps its context",
+		parameters: Type.Object({}),
+		execute: async () => {
+			throw new Error("Rendering must not execute the tool");
+		},
+		renderCall: (_args, _theme, context) => {
+			contexts.push(context);
+			reused.push(context.lastComponent !== undefined);
+			return { render: () => ["call"], invalidate() {} };
+		},
+	};
+	const row = new ToolExecutionComponent(
+		"recall",
+		"call-recall",
+		{},
+		{},
+		tool,
+		{ requestRender() {} } as unknown as TUI,
+		process.cwd(),
+	);
+	row.render(80);
+	row.markExecutionStarted();
+	row.render(80);
+	assert.ok(contexts.length >= 2, "the call renderer drew twice");
+	assert.equal(reused.at(-1), true, "the render call itself gets the previous component");
+	assert.deepEqual(
+		contexts.map((context) => context.lastComponent),
+		contexts.map(() => undefined),
+		"no context the renderer kept still holds a component once its call returned",
+	);
+});
