@@ -348,8 +348,10 @@ A restore whose process was killed can also leave its read-only copies of saved 
 
 #### How it differs by operating system
 
+Restoring files works the same way on Linux, macOS, and Windows, except for how Atomic finds the programs using the worktree and a few limits of each system:
+
 - **Linux:** Atomic finds the programs using the worktree in `/proc`.
-- **macOS:** Atomic asks `lsof` which programs have a file, their current folder or their program on the worktree's volume. The saves before and after the restore detach the worktree for a moment, as every save on macOS does.
+- **macOS:** Atomic asks `lsof` which programs have a file, their current folder, or their program on the worktree's volume. The saves before and after the restore detach the worktree for a moment, as every save on macOS does.
 - **Windows:** Atomic finds programs whose program file is in the worktree and, through the Restart Manager, programs holding its most recently written files or any file the restore moved out of the way. Windows also refuses to move a file a program opened without allowing that; Atomic leaves that file as it is and lists it. Making a link needs Developer Mode or an administrator account; a link Atomic can't make is listed as a difference. The saves before and after the restore detach the worktree for a moment, as every save on Windows does.
 
 ### Start programs again after a wake {#start-programs-again-after-a-wake}
