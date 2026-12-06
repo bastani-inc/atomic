@@ -3,6 +3,7 @@ import { open as fsOpen, stat as fsStat } from "node:fs/promises";
 import { join, relative, resolve as resolvePath, sep } from "node:path";
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@bastani/atomic-agent-core";
 import { type Static, Type } from "@bastani/atomic-ai/utils/typebox/index";
+import { Value } from "@bastani/atomic-ai/utils/typebox/value";
 import { Text } from "@bastani/atomic-tui";
 import { isPathInside } from "../../utils/path-inside.ts";
 import { experimentalToolSamplingProperty } from "../experimental.ts";
@@ -91,14 +92,31 @@ const searchSchema = Type.Unsafe<SearchCallInput | SearchWaitInput>({
 	required: [],
 });
 const searchOptionalCallKeys = Object.keys(searchBaseSchema.properties).filter((key) => key !== "pattern");
+const BooleanFlag = Type.Boolean();
+
+/** A flag as the schema validator reads a Boolean: `0`, `"FALSE"` and `"0"` are false, `1` and `"TRUE"` are true. */
+function booleanFlag(value: unknown): unknown {
+	return Value.Convert(BooleanFlag, value);
+}
+
 /**
- * `i` is the one case flag the schema lists. Models that still send the older `case` keep working: `case: false`
- * (or `"false"`) asks for a case-insensitive search, as `i: true` does, and any other `case` changes nothing.
+ * `i` is the one case flag the schema lists. Models that still send the older `case` keep working as before: a
+ * `case` the validator reads as false asks for a case-insensitive search, as `i: true` does, and one it reads as true
+ * changes nothing. A malformed `i` is kept, so the schema still refuses it, and a `case` that isn't a Boolean is
+ * refused here.
  */
 function withCaseAsI(args: unknown): unknown {
 	if (!isPlainObject(args) || !Object.hasOwn(args, "case")) return args;
-	const { case: caseSensitive, ...rest } = args;
-	return caseSensitive === false || caseSensitive === "false" ? { ...rest, i: true } : rest;
+	const { case: legacyCase, ...rest } = args;
+	if (legacyCase === undefined || legacyCase === null) return rest;
+	const caseSensitive = booleanFlag(legacyCase);
+	if (typeof caseSensitive !== "boolean") {
+		throw new Error(
+			"Invalid search call: case must be true or false. search lists i instead: pass i: true for a case-insensitive search.",
+		);
+	}
+	if (caseSensitive) return rest;
+	return rest.i == null || typeof booleanFlag(rest.i) === "boolean" ? { ...rest, i: true } : rest;
 }
 const prepareSearchInput = (args: unknown): SearchToolInput =>
 	prepareHistoryAwareInput<SearchToolInput>(withCaseAsI(args), "search", "pattern", searchOptionalCallKeys);

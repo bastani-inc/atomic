@@ -2,7 +2,8 @@ import { mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { validateToolArguments } from "@bastani/atomic-ai";
+import { Type, validateToolArguments } from "@bastani/atomic-ai";
+import { Value } from "@bastani/atomic-ai/utils/typebox/value";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createFindToolDefinition } from "../src/core/tools/find.js";
 import { createGrepToolDefinition } from "../src/core/tools/grep.js";
@@ -57,15 +58,64 @@ describe("find and search builtins", () => {
 				arguments: search.prepareArguments!(args) as Record<string, unknown>,
 			});
 		expect(prepare({ pattern: "hello", case: false })).toEqual({ pattern: "hello", i: true });
-		expect(prepare({ pattern: "hello", case: "false" })).toEqual({ pattern: "hello", i: true });
+		expect(prepare({ pattern: "hello", case: 0 })).toEqual({ pattern: "hello", i: true });
+		expect(prepare({ pattern: "hello", case: "FALSE" })).toEqual({ pattern: "hello", i: true });
 		expect(prepare({ pattern: "hello", i: false, case: false })).toEqual({ pattern: "hello", i: true });
 		expect(prepare({ pattern: "hello", case: true })).toEqual({ pattern: "hello" });
-		expect(prepare({ pattern: "hello", i: true, case: true })).toEqual({ pattern: "hello", i: true });
+		expect(prepare({ pattern: "hello", i: true, case: "TRUE" })).toEqual({ pattern: "hello", i: true });
 		expect(prepare({ pattern: "hello", case: null })).toEqual({ pattern: "hello" });
+		// case never hides a malformed i, and a case that isn't a Boolean is refused with the flag to use.
+		expect(() => prepare({ pattern: "hello", i: "bogus", case: false })).toThrow(/i/);
+		expect(() => prepare({ pattern: "hello", case: "yes" })).toThrow(
+			"Invalid search call: case must be true or false. search lists i instead: pass i: true for a case-insensitive search.",
+		);
 		const run = async (args: Record<string, unknown>) => textOutput(await search.execute("case-flag", prepare(args)));
 		expect(await run({ pattern: "hello", i: true })).toContain("Hello there");
 		expect(await run({ pattern: "hello", case: false })).toContain("Hello there");
 		expect(await run({ pattern: "hello", case: true })).not.toContain("Hello there");
+	});
+
+	it("reads every i and case pair the way the schema with case did (#7188)", () => {
+		const search = createSearchToolDefinition(testDir);
+		// The old contract: the validator converted both flags to Booleans, refused any it couldn't, and the search
+		// ignored case when i was true or case was false.
+		const asBoolean = (value: unknown) => (value == null ? undefined : Value.Convert(Type.Boolean(), value));
+		const before = (i: unknown, legacyCase: unknown): boolean | "refused" => {
+			const [iFlag, caseFlag] = [asBoolean(i), asBoolean(legacyCase)];
+			if (
+				(iFlag !== undefined && typeof iFlag !== "boolean") ||
+				(caseFlag !== undefined && typeof caseFlag !== "boolean")
+			)
+				return "refused";
+			return iFlag === true || caseFlag === false;
+		};
+		const after = (args: Record<string, unknown>): boolean | "refused" => {
+			try {
+				const prepared = validateToolArguments(search, {
+					type: "toolCall",
+					id: "case-pairs",
+					name: "search",
+					arguments: search.prepareArguments!(args) as Record<string, unknown>,
+				}) as { i?: boolean };
+				return prepared.i === true;
+			} catch {
+				return "refused";
+			}
+		};
+		const ABSENT = Symbol("absent");
+		const values = [ABSENT, null, true, false, 0, 1, "true", "false", "TRUE", "FALSE", "0", "1", "bogus", ""];
+		const changed: string[] = [];
+		for (const i of values) {
+			for (const legacyCase of values) {
+				const args: Record<string, unknown> = { pattern: "hello" };
+				if (i !== ABSENT) args.i = i;
+				if (legacyCase !== ABSENT) args.case = legacyCase;
+				const expected = before(i === ABSENT ? undefined : i, legacyCase === ABSENT ? undefined : legacyCase);
+				const actual = after(args);
+				if (actual !== expected) changed.push(`${JSON.stringify(args)}: ${expected} -> ${actual}`);
+			}
+		}
+		expect(changed).toEqual([]);
 	});
 
 	it("custom find operations can return exact remote file paths", async () => {
