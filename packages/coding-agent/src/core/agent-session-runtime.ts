@@ -10,6 +10,8 @@ import type { AgentSessionInternalSurface } from "./agent-session-methods.ts";
 import { onSessionClose } from "./agent-session-release.ts";
 import { type AtomicOAuthLoginCallbacks, loginRuntimeOAuthProvider } from "./agent-session-runtime-auth.ts";
 import type { AgentSessionRuntimeDiagnostic, AgentSessionServices } from "./agent-session-services.ts";
+import { saveRestoredFiles } from "./agent-session-snapshots.js";
+import { finishFilesRestore, type NavigateTreeResult, prepareFilesRestore } from "./agent-session-tree.ts";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-types.js";
 import { asyncScope } from "./async-scope.ts";
 import { reportDebugAsync } from "./debug.ts";
@@ -924,8 +926,15 @@ export class AgentSessionRuntime {
 		options?: {
 			position?: "before" | "at";
 			withSession?: (ctx: ReplacedSessionContext) => Promise<void>;
+			/**
+			 * If true and the forked point has saved files that differ from the current ones, also restores the worktree's
+			 * files to that point, after saving the current files in this session. If false or absent, no file changes.
+			 */
+			restoreFiles?: boolean;
 		},
-	): Promise<{ cancelled: boolean; selectedText?: string }> {
+	): Promise<
+		{ cancelled: boolean; selectedText?: string } & Pick<NavigateTreeResult, "filesRestored" | "filesRestoreError">
+	> {
 		return this.replace(this.session.sessionId, async (phase, claim) => {
 			const position = options?.position ?? "before";
 			const beforeResult = await this.emitBeforeFork(entryId, { position });
@@ -933,6 +942,12 @@ export class AgentSessionRuntime {
 			if (beforeResult.cancelled) {
 				return { cancelled: true };
 			}
+			// The current files are saved in this session before it is replaced by the fork.
+			const filesRestore = await prepareFilesRestore(
+				this.session as unknown as AgentSessionInternalSurface,
+				entryId,
+				options?.restoreFiles,
+			);
 			phase(position === "at" ? "Cloning session" : "Forking session");
 			let targetLeafId: string | null;
 			let selectedText: string | undefined;
@@ -976,7 +991,12 @@ export class AgentSessionRuntime {
 				}),
 				options?.withSession,
 			);
-			return { cancelled: false, selectedText };
+			const forked = this.session as unknown as AgentSessionInternalSurface;
+			const restored =
+				filesRestore.error !== undefined
+					? { filesRestoreError: filesRestore.error }
+					: await finishFilesRestore(filesRestore.pending, () => saveRestoredFiles(forked));
+			return { cancelled: false, selectedText, ...restored };
 		});
 	}
 

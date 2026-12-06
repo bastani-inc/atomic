@@ -274,6 +274,8 @@ export type RpcCommand =
 			type: "rollback_snapshot";
 			chain?: string;
 	  } & import("../../core/snapshots/types.js").SnapshotRollbackTarget)
+	| { id?: string; type: "get_saved_files"; entryId: string }
+	| { id?: string; type: "restore_files"; generation: number }
 	| {
 			id?: string;
 			type: "fork_snapshot";
@@ -314,7 +316,7 @@ export type RpcCommand =
 			startedSession?: boolean;
 	  }
 	| { id?: string; type: "import_session"; inputPath: string; cwdOverride?: string }
-	| { id?: string; type: "fork"; entryId: string }
+	| { id?: string; type: "fork"; entryId: string; restoreFiles?: boolean }
 	| { id?: string; type: "clone" }
 	| { id?: string; type: "get_fork_messages" }
 	| { id?: string; type: "get_entries"; since?: string }
@@ -336,7 +338,13 @@ export type RpcCommand =
 			id?: string;
 			type: "navigate_tree";
 			targetId: string;
-			options?: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string };
+			options?: {
+				summarize?: boolean;
+				customInstructions?: string;
+				replaceInstructions?: boolean;
+				label?: string;
+				restoreFiles?: boolean;
+			};
 	  }
 	| { id?: string; type: "set_label"; entryId: string; label?: string }
 	| { id?: string; type: "reload" }
@@ -709,6 +717,20 @@ export type RpcResponse =
 	| {
 			id?: string;
 			type: "response";
+			command: "get_saved_files";
+			success: true;
+			data: { saved: import("../../core/snapshots/types.js").SavedFilesAtEntry | null };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "restore_files";
+			success: true;
+			data: import("../../core/snapshots/types.js").RestoreFilesReport;
+	  }
+	| {
+			id?: string;
+			type: "response";
 			command: "fork_snapshot";
 			success: true;
 			data: import("../../core/snapshots/types.js").ForkSnapshotReport;
@@ -746,7 +768,13 @@ export type RpcResponse =
 			success: true;
 			data: { cancelled: boolean; notices?: readonly RpcResumeNotice[] };
 	  }
-	| { id?: string; type: "response"; command: "fork"; success: true; data: { text: string; cancelled: boolean } }
+	| {
+			id?: string;
+			type: "response";
+			command: "fork";
+			success: true;
+			data: { text: string; cancelled: boolean } & RpcFilesRestoreOutcome;
+	  }
 	| { id?: string; type: "response"; command: "clone"; success: true; data: { cancelled: boolean } }
 	| {
 			id?: string;
@@ -797,7 +825,12 @@ export type RpcResponse =
 			type: "response";
 			command: "navigate_tree";
 			success: true;
-			data: { cancelled: boolean; aborted?: boolean; editorText?: string; summaryEntry?: BranchSummaryEntry };
+			data: {
+				cancelled: boolean;
+				aborted?: boolean;
+				editorText?: string;
+				summaryEntry?: BranchSummaryEntry;
+			} & RpcFilesRestoreOutcome;
 	  }
 	| { id?: string; type: "response"; command: "set_label"; success: true; data: { entryId: string } }
 	| { id?: string; type: "response"; command: "reload"; success: true }
@@ -995,3 +1028,9 @@ export type RpcExtensionUIResponse =
 // ============================================================================
 
 export type RpcCommandType = RpcCommand["type"];
+
+/** What `restoreFiles` did on `navigate_tree` or `fork`: one of these when it was asked for and there was something to restore. */
+export interface RpcFilesRestoreOutcome {
+	filesRestored?: import("../../core/snapshots/types.js").RestoreFilesReport;
+	filesRestoreError?: import("../../core/agent-session-tree.js").FilesRestoreError;
+}

@@ -181,6 +181,13 @@ export {
 	rollbackSnapshotInternal,
 } from "./restore.js";
 export {
+	beginRestoreFiles,
+	finishInterruptedRestoreFiles,
+	interruptedRestoreFiles,
+	type PendingRestoreFiles,
+	restoreFilesInPlace,
+} from "./restore-files.js";
+export {
 	type AgentSessionCloseOptions,
 	type AgentSessionSnapshotsHandle,
 	type BlockdiffActiveEngine,
@@ -205,8 +212,12 @@ export {
 	type PreparedSnapshotBase,
 	type PrepareSnapshotBaseOptions,
 	type PrepareSnapshotBaseResult,
+	type RestoreFilesPhase,
+	type RestoreFilesProgress,
+	type RestoreFilesReport,
 	type RestoreSnapshotOptions,
 	type RollbackSnapshotOptions,
+	type SavedFilesAtEntry,
 	type SaveSnapshotOptions,
 	type SessionSnapshotPointer,
 	SNAPSHOT_POINTER_CUSTOM_TYPE,

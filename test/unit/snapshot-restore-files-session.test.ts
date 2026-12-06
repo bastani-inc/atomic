@@ -1,0 +1,201 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+	type AgentSession,
+	AuthStorage,
+	createAgentSession,
+	initSnapshotWorktree,
+	ModelRuntime,
+	prepareSnapshotBase,
+	SessionManager,
+	type SnapshotSdkOptions,
+} from "@bastani/atomic";
+import { registerFauxProvider } from "@bastani/atomic-ai/compat";
+import { afterEach, describe, test } from "vitest";
+import { announceSessionSnapshots } from "../../packages/coding-agent/src/core/agent-session-snapshots.js";
+import {
+	readChainMarker,
+	resolveWorktreeStateDir,
+	writeRestoreFilesMarker,
+} from "../../packages/coding-agent/src/core/snapshots/markers.js";
+
+const IMAGE_BYTES = 512 * 1024 * 1024;
+const cleanups: Array<() => void | Promise<void>> = [];
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+	while (cleanups.length > 0) await cleanups.pop()!();
+	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+function linuxXfsRoot(): string | undefined {
+	const xfsRoot = process.env.ATOMIC_BLOCKDIFF_XFS_DIR;
+	if (process.platform !== "linux" || !xfsRoot) return undefined;
+	const canSudo =
+		(typeof process.getuid === "function" && process.getuid() === 0) ||
+		spawnSync("sudo", ["-n", "true"], { stdio: "ignore" }).status === 0;
+	return canSudo ? xfsRoot : undefined;
+}
+
+function unmount(mountPoint: string): void {
+	const root = typeof process.getuid === "function" && process.getuid() === 0;
+	spawnSync(root ? "umount" : "sudo", root ? [mountPoint] : ["-n", "umount", mountPoint], { stdio: "ignore" });
+}
+
+interface Workspace {
+	readonly root: string;
+	readonly cwd: string;
+	readonly agentDir: string;
+	readonly sessionDir: string;
+	readonly snapshots: SnapshotSdkOptions;
+}
+
+async function snapshotWorktree(xfsRoot: string): Promise<Workspace> {
+	const root = mkdtempSync(join(xfsRoot, "atomic-restore-files-session-"));
+	tempDirs.push(root);
+	const cwd = join(root, "worktree");
+	const agentDir = join(root, "agent");
+	const sessionDir = join(root, "sessions");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(sessionDir, { recursive: true });
+	const snapshots: SnapshotSdkOptions = {
+		on: true,
+		storage: pathToFileURL(join(root, "store")).toString(),
+		baseCacheDir: join(root, "bases"),
+		imageDir: join(root, "images"),
+		imageSizeBytes: IMAGE_BYTES,
+	};
+	const prepared = await prepareSnapshotBase({
+		imageSizeBytes: IMAGE_BYTES,
+		setup: (mp) => writeFileSync(join(mp, "README.md"), "base\n"),
+		snapshots,
+		agentDir,
+		env: {},
+	});
+	await initSnapshotWorktree({ cwd, baseId: prepared.base.baseId, snapshots, agentDir, env: {} });
+	cleanups.push(() => unmount(cwd));
+	return { root, cwd, agentDir, sessionDir, snapshots };
+}
+
+async function openSession(ws: Workspace, sessionManager: SessionManager): Promise<AgentSession> {
+	const faux = registerFauxProvider();
+	cleanups.push(() => faux.unregister());
+	const credentials = AuthStorage.inMemory();
+	await credentials.modify(faux.getModel().provider, async () => ({ type: "api_key", key: "faux-key" }));
+	const modelRuntime = await ModelRuntime.create({ credentials, modelsPath: join(ws.agentDir, "models.json") });
+	const model = faux.getModel();
+	modelRuntime.registerProvider(model.provider, { baseUrl: model.baseUrl, api: model.api, models: [{ ...model }] });
+	const { session } = await createAgentSession({
+		cwd: ws.cwd,
+		agentDir: ws.agentDir,
+		modelRuntime,
+		model,
+		noTools: "all",
+		builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
+		sessionManager,
+		snapshots: ws.snapshots,
+	});
+	cleanups.push(() => session.dispose().catch(() => {}));
+	return session;
+}
+
+async function saved(session: AgentSession): Promise<number> {
+	const report = await session.snapshots.save({ reason: "manual" });
+	if (!report.saved) throw report.error;
+	return report.generation;
+}
+
+/** A session in a real worktree with two turns, each followed by a save: version 1 then version 2. */
+async function sessionWithTwoSavedTurns(ws: Workspace) {
+	const sessionManager = await SessionManager.create(ws.cwd, ws.sessionDir);
+	const session = await openSession(ws, sessionManager);
+	await sessionManager.appendMessage({ role: "user", content: "write version one", timestamp: 1 });
+	writeFileSync(join(ws.cwd, "app.js"), "v1\n");
+	assert.equal(await saved(session), 1);
+	const secondPrompt = await sessionManager.appendMessage({
+		role: "user",
+		content: "write version two",
+		timestamp: 2,
+	});
+	writeFileSync(join(ws.cwd, "app.js"), "v2\n");
+	assert.equal(await saved(session), 2);
+	return { session, sessionManager, secondPrompt };
+}
+
+describe("going back in a conversation and restoring that point's files", () => {
+	test("the saved files at a prompt are those from before it, and restoring them moves both the conversation and the files", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const ws = await snapshotWorktree(xfsRoot);
+		const { session, sessionManager, secondPrompt } = await sessionWithTwoSavedTurns(ws);
+
+		const offer = await session.snapshots.savedFilesAt(secondPrompt);
+		assert.equal(offer?.generation, 1);
+		assert.equal(offer?.isCurrent, false);
+		const leaf = sessionManager.getLeafId();
+		assert.ok(leaf !== null);
+		assert.equal((await session.snapshots.savedFilesAt(leaf))?.isCurrent, true);
+
+		const result = await session.navigateTree(secondPrompt, { restoreFiles: true });
+
+		assert.equal(result.cancelled, false);
+		assert.equal(result.filesRestoreError, undefined);
+		assert.equal(result.filesRestored?.status, "restored");
+		assert.equal(result.filesRestored?.generation, 1);
+		assert.equal(readFileSync(join(ws.cwd, "app.js"), "utf8"), "v1\n");
+		assert.equal(result.editorText, "write version two");
+		const previous = result.filesRestored?.previousGeneration;
+		assert.equal(
+			(await session.snapshots.savedFilesAt(leaf))?.generation,
+			previous,
+			"the files from before are reachable from where the conversation was",
+		);
+	});
+
+	test("without restoreFiles, moving the conversation leaves the files alone", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const ws = await snapshotWorktree(xfsRoot);
+		const { session, secondPrompt } = await sessionWithTwoSavedTurns(ws);
+
+		const result = await session.navigateTree(secondPrompt);
+
+		assert.equal(result.filesRestored, undefined);
+		assert.equal(readFileSync(join(ws.cwd, "app.js"), "utf8"), "v2\n");
+	});
+
+	test("a restore that stopped part way is finished when the session opens again, and the notice says how to go back", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const ws = await snapshotWorktree(xfsRoot);
+		const { session, sessionManager } = await sessionWithTwoSavedTurns(ws);
+		const sessionFile = sessionManager.getSessionFile();
+		assert.ok(sessionFile !== undefined);
+		await session.dispose();
+		const { stateDir } = await resolveWorktreeStateDir(ws.snapshots.imageDir!, ws.cwd);
+		const chain = (await readChainMarker(stateDir))!.chain;
+		await writeRestoreFilesMarker(stateDir, {
+			version: 1,
+			chain,
+			targetGeneration: 1,
+			previousGeneration: 2,
+			startedAt: new Date().toISOString(),
+		});
+
+		const reopened = await openSession(ws, await SessionManager.open(sessionFile, ws.sessionDir));
+		const notices: string[] = [];
+		reopened.subscribe((event) => {
+			if (event.type === "snapshot_restored" && event.notice !== undefined) notices.push(event.notice);
+		});
+		announceSessionSnapshots(reopened);
+
+		assert.equal(readFileSync(join(ws.cwd, "app.js"), "utf8"), "v1\n");
+		assert.equal(notices.length, 1);
+		assert.match(notices[0]!, /stopped part way, so Atomic finished it now/);
+		assert.match(notices[0]!, /saved as version 2/);
+		assert.match(notices[0]!, /open \/tree, select where you were, and choose Restore files/);
+	});
+});
