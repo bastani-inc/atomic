@@ -9,7 +9,7 @@
 
 import { execFile } from "node:child_process";
 import type { Stats } from "node:fs";
-import { lstat, mkdir, readFile, readlink, realpath, statfs } from "node:fs/promises";
+import { lstat, mkdir, readFile, readlink, realpath, rmdir, statfs } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createModuleRequire } from "../../utils/module-require.js";
@@ -203,19 +203,20 @@ async function posixFolderRefusal(path: string, st: Stats): Promise<SnapshotErro
 			`Fix it with: sudo chown "$(id -u)" ${shellWord(path)} && chmod go-w ${shellWord(path)}`,
 		);
 	}
-	const groupWriteIsPrivate = (st.mode & 0o020) !== 0 && uid !== undefined && (await isUserPrivateGroup(st.gid, uid));
-	if ((st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && !groupWriteIsPrivate)) {
+	const mode = (st.mode & 0o777).toString(8).padStart(4, "0");
+	if ((st.mode & 0o002) !== 0) {
 		return notPrivate(
 			path,
-			`other accounts can write it (mode ${(st.mode & 0o777).toString(8).padStart(4, "0")})`,
+			`other accounts can write it (mode ${mode})`,
 			`Fix it with: chmod go-w ${shellWord(path)}`,
 		);
 	}
-	if (groupWriteIsPrivate) {
-		const hidden = await hiddenGroupGrants(path);
-		if (hidden !== undefined) {
-			return notPrivate(path, `its access control list ${hidden}`, `Fix it with: chmod g-w ${shellWord(path)}`);
-		}
+	if ((st.mode & 0o020) !== 0) {
+		return notPrivate(
+			path,
+			`it is group-writable (mode ${mode}; ${UMASK_002_NOTE})`,
+			`Fix it with: chmod g-w ${shellWord(path)}`,
+		);
 	}
 	if (process.platform === "darwin") {
 		const grant = await macosAclGrant(path, true);
@@ -346,25 +347,20 @@ async function posixFolderAboveRefusal(
 		);
 	}
 	if (st.isSymbolicLink()) return undefined;
-	const sticky = (st.mode & 0o1000) !== 0;
-	const groupWriteIsPrivate = (st.mode & 0o020) !== 0 && st.uid === uid && (await isUserPrivateGroup(st.gid, uid));
-	const othersCanWrite = (st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && !groupWriteIsPrivate);
-	if (othersCanWrite && !sticky) {
-		return notPrivate(
-			path,
-			`other accounts can write ${which} (mode ${(st.mode & 0o777).toString(8).padStart(4, "0")}), so they could rename or replace it`,
-			`Fix it with: chmod go-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
-		);
-	}
-	if (groupWriteIsPrivate && !sticky) {
-		const hidden = await hiddenGroupGrants(folder);
-		if (hidden !== undefined) {
+	const mode = (st.mode & 0o777).toString(8).padStart(4, "0");
+	switch (folderAboveProblem(st.mode, st.uid, uid)) {
+		case "others-can-write":
 			return notPrivate(
 				path,
-				`the access control list of ${which} ${hidden}`,
+				`other accounts can write ${which} (mode ${mode}), so they could rename or replace it`,
+				`Fix it with: chmod go-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
+			);
+		case "group-can-write":
+			return notPrivate(
+				path,
+				`${which} is group-writable and not sticky (mode ${mode}; ${UMASK_002_NOTE}), so the other members of its group could rename or replace it`,
 				`Fix it with: chmod g-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
 			);
-		}
 	}
 	if (process.platform === "darwin") {
 		const grant = await macosAclGrant(folder, false);
@@ -460,22 +456,6 @@ async function hasExtendedAttribute(folder: string, name: string): Promise<boole
 	return binding.hasExtendedAttribute(folder, name);
 }
 
-/**
- * Linux shows an access control list's mask, not the owning group's rights, in a folder's group bits, so named user
- * and group entries can let other accounts write a folder whose bits look like the user's private group's. Says what
- * such entries on `folder` allow (or that they couldn't be checked), or returns `undefined` when it has none.
- */
-async function hiddenGroupGrants(folder: string): Promise<string | undefined> {
-	if (process.platform !== "linux") return undefined;
-	let extended: boolean;
-	try {
-		extended = await hasExtendedAttribute(folder, "system.posix_acl_access");
-	} catch (error) {
-		return `could not be read (${error instanceof Error ? error.message : String(error)})`;
-	}
-	return extended ? "names other accounts or groups, and its group bits let them write" : undefined;
-}
-
 const ZFS = 0x2fc12fc1;
 const OVERLAYFS = 0x794c7630;
 /**
@@ -533,12 +513,25 @@ const LOCAL_DISK_FIX =
 const MACOS_FILE_SYSTEMS = new Set(["apfs", "hfs"]);
 const WINDOWS_FILE_SYSTEMS = new Set(["NTFS", "ReFS"]);
 
+/** Removes every access control entry of a folder this process just made, through Atomic's native module. */
+async function clearAccessList(folder: string): Promise<void> {
+	const binding = createModuleRequire(import.meta.url)("@bastani/atomic-natives") as {
+		clearAccessList?: (path: string) => Promise<void>;
+	};
+	if (typeof binding.clearAccessList !== "function") {
+		throw new Error("this build of Atomic can't clear a folder's access control list; reinstall Atomic");
+	}
+	await binding.clearAccessList(folder);
+}
+
 interface NativeFileSystemBinding {
-	fileSystemOf?: (path: string) => Promise<{ name: string; local: boolean }>;
+	fileSystemOf?: (path: string) => Promise<{ name: string; local: boolean; ignoresOwnership?: boolean }>;
 }
 
 /** The file system holding `folder` on macOS or Windows, through Atomic's native module. */
-async function nativeFileSystemOf(folder: string): Promise<{ name: string; local: boolean }> {
+async function nativeFileSystemOf(
+	folder: string,
+): Promise<{ name: string; local: boolean; ignoresOwnership?: boolean }> {
 	const binding = createModuleRequire(import.meta.url)("@bastani/atomic-natives") as NativeFileSystemBinding;
 	if (typeof binding.fileSystemOf !== "function") {
 		throw new Error("this build of Atomic can't read file systems; reinstall Atomic");
@@ -558,7 +551,7 @@ function isNetworkSharePath(path: string): boolean {
  * "is on an NFS file system".
  *
  * - Linux: the statfs type must be a local file system Atomic knows (and ZFS must carry no NFSv4 access control list).
- * - macOS: the file system must be marked local and be APFS or HFS+.
+ * - macOS: the file system must be marked local, be APFS or HFS+, and not be mounted to ignore ownership.
  * - Windows: the folder's volume must be a local drive (not a network drive or share) formatted NTFS or ReFS.
  */
 async function foreignFileSystem(folder: string): Promise<string | undefined> {
@@ -581,7 +574,7 @@ async function foreignFileSystem(folder: string): Promise<string | undefined> {
 	}
 	if (process.platform !== "darwin" && process.platform !== "win32") return undefined;
 	if (isNetworkSharePath(folder)) return "is on a network share";
-	const { name, local } = await nativeFileSystemOf(folder);
+	const { name, local, ignoresOwnership } = await nativeFileSystemOf(folder);
 	if (!local) {
 		return process.platform === "win32"
 			? `is on a network drive${name === "" ? "" : ` (${name})`}`
@@ -590,11 +583,14 @@ async function foreignFileSystem(folder: string): Promise<string | undefined> {
 	if (!(process.platform === "win32" ? WINDOWS_FILE_SYSTEMS : MACOS_FILE_SYSTEMS).has(name)) {
 		return `is on a file system that doesn't keep the permissions Atomic checks (${name})`;
 	}
+	if (ignoresOwnership === true) {
+		return 'is on a volume that ignores ownership ("Ignore ownership on this volume" in Finder\'s Get Info), so who owns it means nothing';
+	}
 	return undefined;
 }
 
 /** An overlay mount as /proc/self/mountinfo lists it: where it is mounted, the folder of it mounted there, its layers. */
-interface OverlayMount {
+export interface OverlayMount {
 	mountPoint: string;
 	root: string;
 	layers: string[];
@@ -605,8 +601,12 @@ function unescapeMountInfo(text: string): string {
 	return text.replace(/\\([0-7]{3})/gu, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
 }
 
-/** The overlay mounts in mountinfo `text`, with their lower, data-only and upper layer folders. */
-function overlayMounts(text: string): OverlayMount[] {
+/**
+ * The overlay mounts in mountinfo `text`, with their lower, data-only and upper layer folders. blockdiff's output-folder
+ * check (`overlay::mounts` in crates/blockdiff/src/output_folder.rs) reads them the same way;
+ * test/fixtures/overlay-mountinfo-vectors.txt holds the cases both are tested on.
+ */
+export function overlayMounts(text: string): OverlayMount[] {
 	const mounts: OverlayMount[] = [];
 	for (const line of text.split("\n")) {
 		const separator = line.indexOf(" - ");
@@ -665,14 +665,35 @@ async function overlayLayerRefusal(
 	const inside = join(mount.root, relative(mount.mountPoint, real));
 	for (const layer of mount.layers) {
 		if (!isAbsolute(layer)) continue;
+		// The layer as its path leads here now, links followed. A path that leads nowhere here (a container's, or a link
+		// to nothing) is not visible: the merged folder's own permissions are what can be checked.
+		let resolvedLayer: string;
 		try {
-			if (!(await lstat(layer)).isDirectory()) continue;
-		} catch {
-			continue;
+			resolvedLayer = await realpath(layer);
+			if (!(await lstat(resolvedLayer)).isDirectory()) continue;
+		} catch (error) {
+			if (errorCode(error) === "ENOENT") continue;
+			return cannotCheck(path, layer, error);
+		}
+		// Named through links: every folder and link on the way as written must be stable too, so nobody else can point
+		// the path elsewhere.
+		if (resolvedLayer !== layer) {
+			for (let above = layer; ; above = dirname(above)) {
+				let st: Stats;
+				try {
+					st = await lstat(above);
+				} catch (error) {
+					return cannotCheck(path, above, error);
+				}
+				const which = `the folder "${above}" on the way to an overlay layer behind it`;
+				const refusal = await posixFolderAboveRefusal(path, above, st, which, checking);
+				if (refusal !== undefined) return refusal;
+				if (dirname(above) === above) break;
+			}
 		}
 		let missing = false;
 		let first = true;
-		for (let counterpart = resolve(join(layer, inside)); ; counterpart = dirname(counterpart)) {
+		for (let counterpart = resolve(join(resolvedLayer, inside)); ; counterpart = dirname(counterpart)) {
 			let st: Stats | undefined;
 			try {
 				st = await lstat(counterpart);
@@ -698,8 +719,8 @@ async function overlayLayerRefusal(
 
 /**
  * Why another account could add a name to `folder` (its lstat `st`), even where the sticky bit stops it renaming
- * others' names, or `undefined` when none can: it is writable by other accounts or a group that isn't the user's own,
- * or that group's write hides access control entries. A read-only file system lets nobody add names through the mount.
+ * others' names, or `undefined` when none can: it is writable by other accounts or by its group (also the user's own
+ * private group; see {@link folderAboveProblem}). A read-only file system lets nobody add names through the mount.
  */
 async function addsNamesRefusal(
 	path: string,
@@ -708,24 +729,22 @@ async function addsNamesRefusal(
 	which: string,
 ): Promise<SnapshotError | undefined> {
 	if (READ_ONLY_LINUX_FILE_SYSTEMS.has((await statfs(folder)).type)) return undefined;
-	const uid = process.getuid?.();
-	const groupWriteIsPrivate =
-		(st.mode & 0o020) !== 0 && uid !== undefined && st.uid === uid && (await isUserPrivateGroup(st.gid, uid));
-	if ((st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && !groupWriteIsPrivate)) {
+	const mode = (st.mode & 0o7777).toString(8).padStart(4, "0");
+	if ((st.mode & 0o002) !== 0) {
 		return notPrivate(
 			path,
-			`other accounts can add entries to ${which} (mode ${(st.mode & 0o7777).toString(8).padStart(4, "0")})`,
+			`other accounts can add entries to ${which} (mode ${mode})`,
 			`Fix it with: chmod go-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
 		);
 	}
-	const hidden = groupWriteIsPrivate ? await hiddenGroupGrants(folder) : undefined;
-	return hidden === undefined
-		? undefined
-		: notPrivate(
-				path,
-				`the access control list of ${which} ${hidden}`,
-				`Fix it with: chmod g-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
-			);
+	if ((st.mode & 0o020) !== 0) {
+		return notPrivate(
+			path,
+			`the other members of its group can add entries to ${which}, which is group-writable (mode ${mode}; ${UMASK_002_NOTE})`,
+			`Fix it with: chmod g-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
+		);
+	}
+	return undefined;
 }
 
 /** A macOS access control entry granting another account a right to change a folder, as `ls -le` prints it. */
@@ -793,41 +812,26 @@ async function macosAclGrant(folder: string, itself: boolean): Promise<MacosAclG
 	return undefined;
 }
 
-const privateGroupAnswers = new Map<string, boolean>();
+/** Why a group-writable folder exists at all, for the refusal that names it. */
+const UMASK_002_NOTE = "a shell with umask 002, the Ubuntu default, creates folders like this";
+
+/** Why a folder fails {@link folderAboveProblem}'s rule. */
+export type FolderPermissionProblem = "owned-by-another" | "others-can-write" | "group-can-write";
 
 /**
- * True when `gid` is `uid`'s own private group, as on Debian and Ubuntu where each user gets a group of the same name
- * and the default umask leaves new folders group-writable: it is `uid`'s primary group, it lists no members, and no
- * other account has it as its primary group. Judged from /etc/passwd and /etc/group (the rule Debian's OpenSSH applies
- * to StrictModes); a group known only to a directory service is not treated as private.
+ * The permission rule every folder above a state folder must meet, and every folder on the way to a blockdiff output
+ * (`folder_problem` in crates/blockdiff/src/output_folder.rs; test/fixtures/folder-permission-vectors.txt holds the
+ * cases both are tested on): owned by this account (`me`) or root, and writable by other accounts or by the other
+ * members of its group only when it is sticky. A group-writable folder is refused even when the group is the account's
+ * own private group: telling that nobody else is in a group would mean trusting every source of group membership the
+ * system has, and `chmod g-w` fixes such a folder.
  */
-async function isUserPrivateGroup(gid: number, uid: number): Promise<boolean> {
-	const key = `${uid}:${gid}`;
-	const known = privateGroupAnswers.get(key);
-	if (known !== undefined) return known;
-	let answer = false;
-	try {
-		const [passwd, group] = await Promise.all([readFile("/etc/passwd", "utf8"), readFile("/etc/group", "utf8")]);
-		const accounts = passwd
-			.split("\n")
-			.map((line) => line.split(":"))
-			.filter((fields) => fields.length >= 4);
-		const own = accounts.find((fields) => Number(fields[2]) === uid);
-		const groupFields = group
-			.split("\n")
-			.map((line) => line.split(":"))
-			.find((fields) => fields.length >= 4 && Number(fields[2]) === gid);
-		answer =
-			own !== undefined &&
-			Number(own[3]) === gid &&
-			groupFields !== undefined &&
-			groupFields[3]!.trim() === "" &&
-			!accounts.some((fields) => Number(fields[2]) !== uid && Number(fields[3]) === gid);
-	} catch {
-		answer = false;
-	}
-	privateGroupAnswers.set(key, answer);
-	return answer;
+export function folderAboveProblem(mode: number, owner: number, me: number): FolderPermissionProblem | undefined {
+	if (owner !== 0 && owner !== me) return "owned-by-another";
+	if ((mode & 0o1000) !== 0) return undefined;
+	if ((mode & 0o002) !== 0) return "others-can-write";
+	if ((mode & 0o020) !== 0) return "group-can-write";
+	return undefined;
 }
 
 /** Makes a folder this call created private, in the steps `windowsFix` gives (see there why they are separate runs). */
@@ -849,6 +853,33 @@ async function restrictWindowsFolder(path: string): Promise<void> {
 		(rule) => rule.allow && rule.sid !== after.currentSid && !TRUSTED_WINDOWS_SIDS.has(rule.sid),
 	);
 	if (others.length > 0) await run(["/remove:g", ...new Set(others.map((rule) => `*${rule.sid}`))]);
+}
+
+/**
+ * Creates `folder`, which must not exist yet, private to this account inside an existing folder, with no access
+ * control entry of its own (none taken from the folder it is in), and checks it as a state folder is checked
+ * (`assertPrivateStateFolder`: owner, ACL entries, and every folder above it). Fails with the
+ * `mkdir` error, `EEXIST` included, when it can't create the folder itself, and then changes nothing. When the folder
+ * it created fails the check, it is removed only while it is still empty, and nothing inside it is ever removed.
+ */
+export async function createPrivateFolder(folder: string): Promise<void> {
+	const path = resolve(folder);
+	await mkdir(path, { mode: PRIVATE_FOLDER_MODE });
+	try {
+		if (process.platform === "win32") await restrictWindowsFolder(path);
+		// A new folder takes access control entries from the folder it is made in (a Linux default ACL, macOS
+		// inheritable entries), and one that only lets another account search it is enough to open a file inside: drop
+		// them all, so only the folder's mode decides.
+		else if (process.platform === "linux" || process.platform === "darwin") {
+			await clearAccessList(path).catch((error: unknown) => {
+				throw cannotCheck(path, path, error instanceof Error ? error.message : error);
+			});
+		}
+		if (!(await assertPrivateStateFolder(path))) throw cannotCheck(path, path, "ENOENT");
+	} catch (error) {
+		await rmdir(path).catch(() => {});
+		throw error;
+	}
 }
 
 /**

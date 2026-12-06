@@ -1,0 +1,48 @@
+# Cases for reading overlay mounts from /proc/self/mountinfo, shared by the TypeScript state-folder check
+# (private-state.ts, overlayMounts) and blockdiff's output-folder check (crates/blockdiff/src/output_folder.rs,
+# overlay::mounts), so the two can't drift.
+#
+# Each case starts with "case NAME", then "line MOUNTINFO_LINE" lines, then one "mount MOUNT_POINT|ROOT|LAYER|..." line
+# per overlay mount the lines hold (none when they hold none), and ends with "end".
+
+case lower-and-upper
+line 61 22 0:52 / /base/merged rw,relatime shared:30 - overlay overlay rw,lowerdir=/base/lower,upperdir=/base/upper,workdir=/base/work
+mount /base/merged|/|/base/lower|/base/upper
+end
+
+case several-lower-layers-and-a-data-only-one
+line 61 22 0:52 / /m rw - overlay overlay rw,lowerdir=/l1:/l2::/d1,upperdir=/u,workdir=/w
+mount /m|/|/l1|/l2|/d1|/u
+end
+
+case a-colon-inside-a-layer-name
+line 61 22 0:52 / /m rw - overlay overlay rw,lowerdir=/base/lo\134:w:/l2,upperdir=/u,workdir=/w
+mount /m|/|/base/lo:w|/l2|/u
+end
+
+case escaped-spaces-in-the-mount-point-and-a-layer
+line 61 22 0:52 / /base/my\040merged rw - overlay overlay rw,lowerdir=/base/low\040er,upperdir=/u,workdir=/w
+mount /base/my merged|/|/base/low er|/u
+end
+
+case layers-given-one-by-one
+line 61 22 0:52 / /m rw - overlay overlay rw,lowerdir+=/l1,lowerdir+=/l2,datadir+=/d1,upperdir=/u,workdir=/w
+mount /m|/|/l1|/l2|/d1|/u
+end
+
+case a-mount-of-a-folder-inside-the-overlay
+line 61 22 0:52 /sub /mnt rw - overlay overlay rw,lowerdir=/l,upperdir=/u,workdir=/w
+mount /mnt|/sub|/l|/u
+end
+
+case a-layer-named-by-a-relative-path-is-kept-as-written
+line 61 22 0:52 / /m rw - overlay overlay rw,lowerdir=l:/abs,upperdir=/u,workdir=/w
+mount /m|/|l|/abs|/u
+end
+
+case other-file-systems-are-not-overlays
+line 22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+line 61 22 0:52 / /m rw - overlay overlay rw,lowerdir=/l,upperdir=/u,workdir=/w
+line malformed line without a separator
+mount /m|/|/l|/u
+end

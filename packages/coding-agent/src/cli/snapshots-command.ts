@@ -94,8 +94,10 @@ Commands:
            from outside that folder (--worktree <dir>), then cd into it.
   save     Quiesce the worktree image, compute chunked .bdiff against its base, upload durably, and
            advance the fenced chain head. Pass --new-chain to recover when a head is missing.
-           On macOS and Windows a save detaches the image and refuses while programs use the worktree;
-           pass --force to detach anyway (those programs lose their open files and fail their writes).
+           On macOS a save clones the mounted image (APFS) and diffs the clone, so the worktree stays mounted.
+           On Windows, and on macOS where the image folder can't clone files, a save detaches the image and
+           refuses while programs use the worktree; pass --force to detach anyway (those programs lose their
+           open files and fail their writes).
            On Linux without quick copies (ext4, XFS without reflink) a save detaches the image and mounts it
            again; while your shell or another program is inside the worktree it pauses the worktree instead,
            for at most 10 seconds, to copy its image.
@@ -1334,7 +1336,8 @@ async function runSnapshotsSubcommand(
 
 		if (force) {
 			errOut(
-				"--force detaches the worktree even if programs are using it; those programs lose their open files and fail their writes.",
+				"--force: where this save detaches the worktree (on Windows, or on macOS when the image folder can't clone files), it detaches it even if programs are using it, and those programs lose their open files and fail their writes." +
+					" A save from a clone or a quick copy doesn't detach the worktree, so --force changes nothing there.",
 			);
 		}
 		const saveOptions = {

@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
@@ -224,4 +233,55 @@ describe("atomic blockdiff CLI", () => {
 		);
 		assert.ok(err.includes("Error (BASE_HASH_MISMATCH):"));
 	});
+
+	test.skipIf(process.platform === "win32")(
+		"apply refuses an output folder other accounts can change unless it is sticky, and writes nothing there",
+		async () => {
+			const dir = makeDir("atomic-blockdiff-folders-");
+			const baseBytes = Buffer.alloc(8192, 0x31);
+			const targetBytes = Buffer.alloc(8192, 0x39);
+			writeFileSync(join(dir, "base.img"), baseBytes);
+			writeFileSync(join(dir, "target.img"), targetBytes);
+			let err = "";
+			const run = (args: string[]) => {
+				err = "";
+				return runBlockdiffCommand(args, {
+					cwd: dir,
+					stdout: () => {},
+					stderr: (text) => {
+						err += text;
+					},
+				});
+			};
+			assert.equal(
+				await run(["create", "snap.bdiff", "target.img", "--base", "base.img", "--engine", "content"]),
+				0,
+			);
+			const folder = (name: string, mode: number) => {
+				const path = join(dir, name);
+				mkdirSync(path);
+				chmodSync(path, mode);
+				return path;
+			};
+			const shared = folder("shared", 0o777);
+			const sticky = folder("sticky", 0o1777);
+			const own = folder("own", 0o755);
+
+			assert.equal(await run(["apply", "snap.bdiff", join("shared", "out.img"), "--base", "base.img"]), 1);
+			const real = realpathSync(shared);
+			assert.ok(err.startsWith("Error (UNSAFE_OUTPUT_FOLDER): Atomic won't write '"), err);
+			assert.ok(
+				err.includes(`the folder '${real}' can be changed by other accounts (mode 0777) and isn't sticky`),
+				err,
+			);
+			assert.ok(err.includes(`Fix it with: chmod o-w ${real} (or chmod +t ${real} to keep it shared)`), err);
+			assert.deepEqual(readdirSync(shared), []);
+
+			for (const ok of [sticky, own]) {
+				assert.equal(await run(["apply", "snap.bdiff", join(ok, "out.img"), "--base", "base.img"]), 0, err);
+				assert.deepEqual(readFileSync(join(ok, "out.img")), targetBytes);
+				assert.deepEqual(readdirSync(ok), ["out.img"]);
+			}
+		},
+	);
 });

@@ -63,6 +63,8 @@ function canReflinkIn(dir: string): boolean {
 	const source = join(dir, `.quiesce-test-probe-${process.pid}-${Math.random().toString(16).slice(2)}`);
 	try {
 		writeFileSync(source, Buffer.alloc(4096, 0x61));
+		// Node's copy can't clone on macOS; `cp -c` makes the APFS clone (`clonefile`) a save makes there.
+		if (process.platform === "darwin") return spawnSync("cp", ["-c", source, `${source}.copy`]).status === 0;
 		copyFileSync(source, `${source}.copy`, fsConstants.COPYFILE_FICLONE_FORCE);
 		return true;
 	} catch {
@@ -192,7 +194,13 @@ describe("a save pauses the worktree only for a point-in-time copy of its disk i
 			assert.ok(isSnapshotError(error), String(error));
 			assert.equal(error.code, "no-quick-copy");
 			assert.ok(error.message.includes(dir), error.message);
-			assert.match(error.message, /XFS \(formatted with reflink=1\) or btrfs/u);
+			// The fix names what makes a quick copy here: an APFS clone on macOS, a reflink elsewhere.
+			assert.match(
+				error.message,
+				process.platform === "darwin"
+					? /a folder on an APFS volume/u
+					: /XFS \(formatted with reflink=1\) or btrfs/u,
+			);
 			assert.deepEqual(events, [], "nothing is paused or detached");
 			assert.equal(diffed, false);
 		},
@@ -286,7 +294,9 @@ describe("turn-end snapshots follow the image folder's quick copy", () => {
 			assert.equal(status.quickCopy, false);
 			assert.match(
 				status.quickCopyNote ?? "",
-				/^Image folder: .+ can't make quick copies, so there are no turn-end saves and a restore copies the whole image: about 51\.5 s instead of 2\.5 s for a 1 GB worktree with its base cached\. Use XFS \(reflink=1\) or btrfs for snapshots\.imageDir: see https:\/\/docs\.bastani\.ai\/worktree-snapshots#reflink-folders$/u,
+				process.platform === "darwin"
+					? /^Image folder: .+ can't clone files( \([A-Z]+\))?, so there are no turn-end saves: snapshots are saved when the session sleeps or closes\. Use a folder on an APFS volume, such as the startup disk, for snapshots\.imageDir: see https:\/\/docs\.bastani\.ai\/worktree-snapshots#macos-turn-end-saves$/u
+					: /^Image folder: .+ can't make quick copies, so there are no turn-end saves and a restore copies the whole image: about 51\.5 s instead of 2\.5 s for a 1 GB worktree with its base cached\. Use XFS \(reflink=1\) or btrfs for snapshots\.imageDir: see https:\/\/docs\.bastani\.ai\/worktree-snapshots#reflink-folders$/u,
 			);
 		},
 	);

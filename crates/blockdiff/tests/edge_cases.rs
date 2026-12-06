@@ -23,6 +23,9 @@ impl TestDir {
 			std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
 		));
 		fs::create_dir_all(&dir).unwrap();
+		// Private, whatever the umask: output folders other members of its group can write are refused.
+		#[cfg(unix)]
+		std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
 		Self(dir)
 	}
 
@@ -623,12 +626,25 @@ fn engine_fallback_reasons_name_the_missing_capability() {
 	let clone =
 		select_engine(TargetOs::Windows, "ReFS", &ready, EngineRequest::CloneBase).unwrap_err();
 	assert!(clone.to_string().contains("clone-base is not available on windows"));
-	assert!(
-		select_engine(TargetOs::MacOs, "apfs", &ready, EngineRequest::Auto)
-			.unwrap()
-			.1
-			.unwrap()
-			.starts_with("macOS uses the content engine")
+	assert_eq!(
+		select_engine(TargetOs::MacOs, "apfs", &ready, EngineRequest::Auto).unwrap(),
+		(CaptureEngine::MetadataOnly, None)
+	);
+	assert_eq!(
+		select_engine(TargetOs::MacOs, "hfs", &ready, EngineRequest::Auto).unwrap().1.unwrap(),
+		"filesystem 'hfs' is not APFS; using content diffing"
+	);
+	assert_eq!(
+		select_engine(
+			TargetOs::MacOs,
+			"apfs",
+			&ProbeFacts { rewrite_verified: false, ..ready },
+			EngineRequest::Auto
+		)
+		.unwrap()
+		.1
+		.unwrap(),
+		"APFS did not verify clone block sharing and divergence on this volume; using content diffing"
 	);
 }
 

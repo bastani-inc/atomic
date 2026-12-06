@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
@@ -299,6 +299,20 @@ describe.skipIf(process.platform !== "linux")("snapshot state folders on Linux f
 		assert.deepEqual(readdirSync(merged), []);
 	});
 
+	test("on a host, a layer named through a link is checked where the link leads", async () => {
+		const base = tempRoot();
+		for (const layer of ["real-lower", "upper", "work"]) mkdirSync(join(base, layer), { mode: 0o700 });
+		chmodSync(join(base, "real-lower"), 0o777);
+		symlinkSync(join(base, "real-lower"), join(base, "lower"));
+		const merged = overlayAt(base, { lower: join(base, "lower"), upper: join(base, "upper") });
+		const imageDir = join(merged, "images");
+		await refusalNaming(
+			writeChainMarker(worktreeStateDir(imageDir, WORKTREE_ID), marker(imageDir)),
+			`other accounts can write the overlay layer folder "${join(base, "real-lower")}" behind it (mode 0777)`,
+		);
+		assert.deepEqual(readdirSync(merged), []);
+	});
+
 	test("on a host, an overlay whose layer folders are private is accepted", async () => {
 		const base = tempRoot();
 		for (const layer of ["lower", "upper", "work"]) mkdirSync(join(base, layer), { mode: 0o700 });
@@ -363,6 +377,31 @@ test.skipIf(process.platform !== "darwin")(
 		);
 		assert.match(message, /above it is on a file system that doesn't keep the permissions Atomic checks \(msdos\)/u);
 		assert.ok(!readdirSync(mount).includes("images"), "a folder was created on the refused file system");
+	},
+);
+
+test.skipIf(process.platform !== "darwin")(
+	"on macOS, a state folder on a volume mounted to ignore ownership is refused before anything is created",
+	async () => {
+		const root = tempRoot();
+		const image = join(root, "owners-off.dmg");
+		execFileSync("hdiutil", ["create", "-size", "32m", "-fs", "APFS", "-volname", "ATOMICOWNERS", image], {
+			stdio: ["ignore", "ignore", "pipe"],
+		});
+		const mount = join(root, "mnt");
+		mkdirSync(mount);
+		// Finder's "Ignore ownership on this volume": every file reads as owned by whoever looks.
+		execFileSync("hdiutil", ["attach", "-nobrowse", "-owners", "off", "-mountpoint", mount, image], {
+			stdio: ["ignore", "ignore", "pipe"],
+		});
+		mounts.push(mount);
+		const imageDir = join(mount, "images");
+		const message = await refusalFrom(
+			writeChainMarker(worktreeStateDir(imageDir, WORKTREE_ID), marker(imageDir)),
+			mount,
+		);
+		assert.match(message, /above it is on a volume that ignores ownership/u);
+		assert.ok(!readdirSync(mount).includes("images"), "a folder was created on the refused volume");
 	},
 );
 

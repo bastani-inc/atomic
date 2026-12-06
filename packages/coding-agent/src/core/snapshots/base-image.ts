@@ -585,11 +585,12 @@ export async function admitLocalBaseImage(
 	format: WorktreeImageFormat,
 	expected: { readonly rawSha256: string; readonly imageBytes: number },
 ): Promise<string> {
-	await mkdir(baseCacheDir, { recursive: true });
+	await mkdir(baseCacheDir, { recursive: true, mode: 0o700 });
 	const destPath = cachedBaseImagePath(baseCacheDir, expected.rawSha256, format);
 	const stampPath = cachedBaseStampPath(baseCacheDir, expected.rawSha256);
 
-	await cloneImageReflinkOrCopy(sourceImagePath, destPath, { mode: 0o444 });
+	// The cache entry is named by its content, so one already there holds the same bytes and is replaced.
+	await cloneImageReflinkOrCopy(sourceImagePath, destPath, { mode: 0o444, replace: true });
 	if (process.platform !== "win32") {
 		await chmod(destPath, 0o444);
 	}
@@ -612,7 +613,7 @@ async function installHashedBaseImage(
 	format: WorktreeImageFormat,
 	expected: { readonly rawSha256: string; readonly imageBytes: number },
 ): Promise<string> {
-	await mkdir(baseCacheDir, { recursive: true });
+	await mkdir(baseCacheDir, { recursive: true, mode: 0o700 });
 	const destPath = cachedBaseImagePath(baseCacheDir, expected.rawSha256, format);
 	if (process.platform !== "win32") {
 		await chmod(privateImagePath, 0o444);
@@ -854,7 +855,7 @@ export async function ensureLocalBaseImage(
 	// with `blockdiffApply`, and admit it only once SHA-256 of every byte of the image is `rawSha256`: checked a
 	// GiB per thread from the recorded segment states (a 20 GiB image is mostly sparse zeros, ~15 s in one pass).
 	const tmpRoot = join(options.baseCacheDir, ".tmp");
-	await mkdir(tmpRoot, { recursive: true });
+	await mkdir(tmpRoot, { recursive: true, mode: 0o700 });
 	const workDir = await mkdtemp(join(tmpRoot, `base-dl-${await tempOwnerName()}-`));
 	try {
 		options.onProgress?.({
@@ -903,7 +904,7 @@ export async function ensureLocalBaseImage(
 			);
 		}
 
-		await mkdir(cacheDir, { recursive: true });
+		await mkdir(cacheDir, { recursive: true, mode: 0o700 });
 		const tempImgPath = join(cacheDir, `.atomic-base-${await tempOwnerName()}-${randomUUID()}.tmp`);
 		try {
 			const native = loadNativeBlockdiff();
@@ -1046,7 +1047,7 @@ export async function buildAndUploadSnapshotBase(
 	const controller = options.mountController ?? createDefaultMountController();
 	await sweepDeadBaseCacheTemps(options.baseCacheDir, baseCacheDirForStore(options.baseCacheDir, store.url));
 	const tmpRoot = join(options.baseCacheDir, ".tmp");
-	await mkdir(tmpRoot, { recursive: true });
+	await mkdir(tmpRoot, { recursive: true, mode: 0o700 });
 	const workDir = await mkdtemp(join(tmpRoot, `base-build-${await tempOwnerName()}-`));
 
 	let head: string | undefined;

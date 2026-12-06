@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import {
 	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	realpathSync,
 	rmSync,
 	symlinkSync,
@@ -12,7 +14,11 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
-import { sweepStaleWorktreeFolders, tempOwnerTag } from "../../packages/coding-agent/src/core/snapshots/markers.js";
+import {
+	sweepStaleImageTempFiles,
+	sweepStaleWorktreeFolders,
+	tempOwnerTag,
+} from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
 
 const tempDirs: string[] = [];
@@ -57,5 +63,48 @@ describe.skipIf(process.platform === "win32")("sweeping stale temporary files in
 		await sweepStaleWorktreeFolders(images);
 		assert.ok(existsSync(behindLink), "a file behind a worktree-named link was removed");
 		assert.ok(!existsSync(ownStale), "a stale entry in a worktree folder was kept");
+	});
+
+	test("a copy folder a killed process left is removed only while it is private and holds nothing but its one copy", async () => {
+		const base = realpathSync(mkdtempSync(join(tmpdir(), "atomic-sweep-copy-")));
+		tempDirs.push(base);
+		const images = join(base, "images");
+		mkdirSync(images, { mode: 0o700 });
+		// A process ID no live process has, and this account's owner tag: each entry below is a dead process's.
+		const stale = `.atomic-clone-4194000-${await tempOwnerTag()}-`;
+		const folder = (name: string, files: Record<string, string>) => {
+			mkdirSync(join(images, name), { mode: 0o700 });
+			for (const [file, content] of Object.entries(files)) writeFileSync(join(images, name, file), content);
+			return name;
+		};
+		const onlyCopy = folder(`${stale}${randomUUID()}`, { "copy.img": "copy" });
+		const withMore = folder(`${stale}${randomUUID()}`, { "copy.img": "copy", "notes.txt": "yours" });
+		const twoCopies = folder(`${stale}${randomUUID()}`, { "copy.img": "copy", "copy.vhdx": "yours" });
+		const othersCanWrite = folder(`${stale}${randomUUID()}`, { "copy.img": "copy" });
+		chmodSync(join(images, othersCanWrite), 0o777);
+		const otherName = folder(`${stale}not-a-copy-folder`, { "copy.img": "copy" });
+		const withFolder = `${stale}${randomUUID()}`;
+		mkdirSync(join(images, withFolder, "copy.img"), { recursive: true });
+		writeFileSync(join(images, withFolder, "copy.img", "inside.txt"), "yours");
+		// A single temporary image file of the same prefix is unlinked, never removed as a folder.
+		const file = `${stale}${randomUUID()}.tmp`;
+		writeFileSync(join(images, file), "stale copy");
+		const victim = join(base, "victim");
+		mkdirSync(victim, { mode: 0o700 });
+		writeFileSync(join(victim, "copy.img"), "yours");
+		const link = `${stale}${randomUUID()}`;
+		symlinkSync(victim, join(images, link));
+
+		await sweepStaleImageTempFiles([images]);
+
+		assert.deepEqual(readdirSync(images).sort(), [otherName, othersCanWrite, twoCopies, withFolder, withMore].sort());
+		assert.deepEqual(readdirSync(join(images, twoCopies)).sort(), ["copy.img", "copy.vhdx"]);
+		assert.deepEqual(readdirSync(join(images, othersCanWrite)), ["copy.img"]);
+		assert.deepEqual(readdirSync(join(images, withMore)).sort(), ["copy.img", "notes.txt"]);
+		assert.deepEqual(readdirSync(join(images, otherName)), ["copy.img"]);
+		assert.ok(existsSync(join(images, withFolder, "copy.img", "inside.txt")));
+		assert.deepEqual(readdirSync(victim), ["copy.img"], "the sweep followed a link named like a copy folder");
+		assert.ok(!existsSync(join(images, onlyCopy)));
+		assert.ok(!existsSync(join(images, file)));
 	});
 });

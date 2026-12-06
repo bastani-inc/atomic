@@ -29,6 +29,7 @@ import {
 	heldOnlyBy,
 	holdersOutside,
 	noQuickCopyError,
+	noQuickCopyStatusNote,
 	quoteShellWord,
 	sessionProcessIds,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
@@ -122,8 +123,10 @@ describe("platform image formats", () => {
 		const unknown =
 			"Turn-end snapshots are off: Atomic couldn't check whether the folder that holds this worktree's disk image can make a quick copy. Snapshots are saved when the session sleeps or closes.";
 		const noCopy = `Turn-end snapshots are off for this worktree: the folder that holds its disk image (/img, ext4) can't make a quick copy, so a save would pause the worktree until the whole diff finished. Snapshots are saved when the session sleeps or closes. For snapshots at every turn end, ${fix}.`;
-		const detachOs =
-			"Turn-end snapshots are off on macOS and Windows: saving needs the worktree image detached, so snapshots are saved when the session ends or when you run `atomic snapshots save`.";
+		const noClone =
+			"Turn-end snapshots are off for this worktree: the folder that holds its disk image (/img, hfs) can't clone files, so a save would have to detach the worktree. Snapshots are saved when the session sleeps or closes. For snapshots at every turn end, set snapshots.imageDir to a folder on an APFS volume, such as the startup disk.";
+		const detachWindows =
+			"Turn-end snapshots are off on Windows: saving needs the worktree image detached, so snapshots are saved when the session ends or when you run `atomic snapshots save`.";
 		const hostCannot =
 			"Turn-end snapshots are off: the host's mount controller can't copy or pause the worktree image while it is mounted, so snapshots are saved when the session ends or when you run `atomic snapshots save`.";
 
@@ -135,7 +138,7 @@ describe("platform image formats", () => {
 		});
 		assert.deepEqual(supportsTurnEndSnapshots("darwin", undefined, undefined, "/run/helper.sock"), {
 			supported: false,
-			note: detachOs,
+			note: "Turn-end snapshots are off on macOS with a mount helper (snapshots.mountHelper): snapshots are saved when the session ends or when you run `atomic snapshots save`.",
 		});
 		assert.deepEqual(supportsTurnEndSnapshots("linux", base, undefined, "/run/helper.sock"), {
 			supported: false,
@@ -150,12 +153,19 @@ describe("platform image formats", () => {
 			supported: false,
 			note: hostCannot,
 		});
-		for (const os of ["darwin", "win32"] as const) {
-			assert.deepEqual(supportsTurnEndSnapshots(os), { supported: false, note: detachOs });
-			assert.deepEqual(supportsTurnEndSnapshots(os, undefined, quick), { supported: false, note: detachOs });
-		}
+		assert.deepEqual(supportsTurnEndSnapshots("win32"), { supported: false, note: detachWindows });
+		assert.deepEqual(supportsTurnEndSnapshots("win32", undefined, quick), { supported: false, note: detachWindows });
+		assert.deepEqual(supportsTurnEndSnapshots("darwin", undefined, quick), { supported: true });
+		assert.deepEqual(supportsTurnEndSnapshots("darwin"), { supported: false, note: unknown });
+		assert.deepEqual(
+			supportsTurnEndSnapshots("darwin", undefined, { supported: false, dir: "/img", fsType: "hfs" }),
+			{
+				supported: false,
+				note: noClone,
+			},
+		);
 		assert.equal(supportsTurnEndSnapshots("win32", createDefaultMountController("win32")).supported, false);
-		assert.equal(supportsTurnEndSnapshots("darwin", createDefaultMountController("darwin")).supported, false);
+		assert.equal(supportsTurnEndSnapshots("darwin", createDefaultMountController("darwin")).supported, true);
 		assert.equal(supportsTurnEndSnapshots("darwin", createDefaultMountController("linux"), quick).supported, true);
 		assert.deepEqual(supportsTurnEndSnapshots(), supportsTurnEndSnapshots(process.platform));
 	});
@@ -422,7 +432,7 @@ describe("image cloning", () => {
 		assert.deepEqual(tempLeftovers(join(dir, "nested", "deeper")), []);
 
 		writeFileSync(src, Buffer.alloc(4096, 9));
-		const readOnly = await cloneImageReflinkOrCopy(src, dest, { mode: 0o444 });
+		const readOnly = await cloneImageReflinkOrCopy(src, dest, { mode: 0o444, replace: true });
 		assert.equal(typeof readOnly.usedReflink, "boolean");
 		assert.deepEqual(readFileSync(dest), Buffer.alloc(4096, 9));
 		if (process.platform !== "win32") assert.equal(statSync(dest).mode & 0o777, 0o444);
@@ -818,6 +828,7 @@ describe("quiescing an image for a save", () => {
 		calls: Call[],
 		parts: Partial<Record<"checkpoint" | "release" | "freeze" | "thaw" | "isMounted", unknown>> & {
 			readonly checkpointResult?: object;
+			readonly checkpointError?: unknown;
 			readonly releaseError?: unknown;
 			readonly thawError?: unknown;
 			readonly mountError?: unknown;
@@ -840,6 +851,7 @@ describe("quiescing an image for a save", () => {
 		if (parts.checkpoint) {
 			controller.checkpoint = async (ctx) => {
 				calls.push(["checkpoint", ctx.chain, ctx.generation, ctx.baseId]);
+				if (parts.checkpointError !== undefined) throw parts.checkpointError;
 				return parts.checkpointResult ?? {};
 			};
 		}
@@ -1015,25 +1027,123 @@ describe("quiescing an image for a save", () => {
 		const { context, calls } = setup();
 		const probe = await probeQuickImageCopy(dirname(context.imagePath));
 		if (probe.supported) return;
-		for (const parts of [
-			{ freeze: true, thaw: true },
-			{ checkpoint: true, release: true },
-		]) {
-			calls.length = 0;
-			await assert.rejects(
-				withQuiescedImage(
-					recorder(calls, parts),
-					context,
-					{ releaseMount: false, keepMountedAfterSave: true },
-					async () => 1,
-				),
-				(error) =>
-					isSnapshotError(error) &&
-					error.code === "no-quick-copy" &&
-					error.message === noQuickCopyError(probe).message,
-			);
-			assert.deepEqual(calls, []);
-		}
+		await assert.rejects(
+			withQuiescedImage(
+				recorder(calls, { freeze: true, thaw: true }),
+				context,
+				{ releaseMount: false, keepMountedAfterSave: true },
+				async () => 1,
+			),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "no-quick-copy" &&
+				error.message === noQuickCopyError(probe).message,
+		);
+		assert.deepEqual(calls, []);
+	});
+
+	test("a controller that can only clone detaches to save where its image folder can't clone", async () => {
+		const { context, calls } = setup();
+		if ((await probeQuickImageCopy(dirname(context.imagePath))).supported) return;
+		mkdirSync(context.mountPoint);
+		const result = await withQuiescedImage(
+			recorder(calls, { checkpoint: true, release: true }),
+			context,
+			{ releaseMount: false, keepMountedAfterSave: true },
+			async (target) => {
+				calls.push(["diff", target]);
+				return "saved";
+			},
+		);
+		assert.equal(result.value, "saved");
+		assert.deepEqual(calls, [["unmount"], ["diff", { path: context.imagePath }], ["mount", undefined]]);
+	});
+
+	test("a save that keeps the worktree mounted diffs the controller's clone and never detaches it", async () => {
+		const { context, calls } = setup();
+		if (!(await probeQuickImageCopy(dirname(context.imagePath))).supported) return;
+		const controller = recorder(calls, {
+			checkpoint: true,
+			release: true,
+			isMounted: true,
+			checkpointResult: { clonePath: "/images/.atomic-checkpoint-1.sparseimage", handle: "clone-1" },
+		});
+		const before = await readBackingFileStamp(context.imagePath);
+		const result = await withQuiescedImage(
+			controller,
+			context,
+			{ releaseMount: false, keepMountedAfterSave: true },
+			async (target) => {
+				calls.push(["diff", target]);
+				return "saved";
+			},
+		);
+		assert.deepEqual(result, { value: "saved", liveStillMounted: true, cleanImageStamp: before });
+		assert.deepEqual(calls, [
+			["checkpoint", "chain-a", 5, "base-a"],
+			["diff", { path: "/images/.atomic-checkpoint-1.sparseimage" }],
+			["release", { fd: undefined, handle: "clone-1" }],
+		]);
+	});
+
+	test("when the clone fails, a save that may detach saves the detached image, and any other save fails", async () => {
+		const { context, calls } = setup();
+		if (!(await probeQuickImageCopy(dirname(context.imagePath))).supported) return;
+		mkdirSync(context.mountPoint);
+		const cloneFails = {
+			checkpoint: true,
+			release: true,
+			isMounted: true,
+			checkpointError: new Error("clone failed"),
+		};
+
+		const atSessionEnd = await withQuiescedImage(
+			recorder(calls, cloneFails),
+			context,
+			{ releaseMount: false, keepMountedAfterSave: true, allowDetach: true },
+			async (target) => {
+				calls.push(["diff", target]);
+				return "saved";
+			},
+		);
+		assert.equal(atSessionEnd.value, "saved");
+		assert.equal(atSessionEnd.liveStillMounted, true);
+		assert.deepEqual(
+			calls.map((c) => c[0]),
+			["checkpoint", "unmount", "diff", "mount"],
+		);
+		assert.deepEqual(calls[2], ["diff", { path: context.imagePath }]);
+
+		const atTurnEnd: Call[] = [];
+		await assert.rejects(
+			withQuiescedImage(
+				recorder(atTurnEnd, cloneFails),
+				context,
+				{ releaseMount: false, keepMountedAfterSave: true },
+				async () => "never",
+			),
+			/clone failed/u,
+		);
+		assert.deepEqual(
+			atTurnEnd.map((c) => c[0]),
+			["checkpoint"],
+		);
+
+		const otherImage: Call[] = [];
+		const notMounted = new SnapshotError({ code: "not-mounted", message: "another image", retryable: false });
+		await assert.rejects(
+			withQuiescedImage(
+				recorder(otherImage, { ...cloneFails, checkpointError: notMounted }),
+				context,
+				{ releaseMount: false, keepMountedAfterSave: true, allowDetach: true },
+				async () => "never",
+			),
+			(error) => error === notMounted,
+		);
+		assert.deepEqual(
+			otherImage.map((c) => c[0]),
+			["checkpoint"],
+		);
 	});
 
 	test.skipIf(!process.env.ATOMIC_BLOCKDIFF_XFS_DIR)(
@@ -1401,9 +1511,17 @@ describe("quick copy probe", () => {
 		assert.equal(probe.dir, dir);
 	});
 
+	test("on macOS, the status line names why the image folder can't clone files", () => {
+		assert.equal(
+			noQuickCopyStatusNote({ supported: false, dir: "/Volumes/Old", fsType: "hfs", failure: "ENOTSUP" }, "darwin"),
+			"Image folder: /Volumes/Old (hfs) can't clone files (ENOTSUP), so there are no turn-end saves: snapshots are saved when the session sleeps or closes. " +
+				"Use a folder on an APFS volume, such as the startup disk, for snapshots.imageDir: see https://docs.bastani.ai/worktree-snapshots#macos-turn-end-saves",
+		);
+	});
+
 	test("explains how to get saves at any time", () => {
 		const fix = "set snapshots.imageDir to a folder on XFS (formatted with reflink=1) or btrfs";
-		assert.deepEqual(noQuickCopyError({ supported: false, dir: "/img", fsType: "ext4" }).toJSON(), {
+		assert.deepEqual(noQuickCopyError({ supported: false, dir: "/img", fsType: "ext4" }, "linux").toJSON(), {
 			name: "SnapshotError",
 			code: "no-quick-copy",
 			retryable: false,
@@ -1412,6 +1530,12 @@ describe("quick copy probe", () => {
 				"so saving now would pause every write in the worktree until the whole diff finished. Snapshots of this worktree are saved when its session sleeps or closes. " +
 				`To save at any time, ${fix}.`,
 		});
+		assert.equal(
+			noQuickCopyError({ supported: false, dir: "/img", fsType: "hfs" }, "darwin").message,
+			"Can't save while the worktree is mounted: the folder that holds its disk image (/img, hfs) can't clone files, " +
+				"so saving now would have to detach the worktree. Snapshots of this worktree are saved when its session sleeps or closes. " +
+				"To save at any time, set snapshots.imageDir to a folder on an APFS volume, such as the startup disk.",
+		);
 		assert.match(noQuickCopyError({ supported: false, dir: "/img" }).message, /\(\/img, unknown file system\)/u);
 		assert.match(
 			noQuickCopyError(undefined).message,

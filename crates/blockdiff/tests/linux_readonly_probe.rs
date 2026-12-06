@@ -18,6 +18,9 @@ fn unique(root: &Path, name: &str) -> PathBuf {
 		std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
 	));
 	fs::create_dir_all(&dir).unwrap();
+	// Private, whatever the umask: output folders other members of its group can write are refused.
+	#[cfg(unix)]
+	std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
 	dir
 }
 
@@ -35,6 +38,9 @@ fn block_maps_are_probed_beside_the_output_when_the_target_directory_is_read_onl
 	let root = unique(Path::new(&xfs), "case");
 	let ro = root.join("ro");
 	fs::create_dir_all(&ro).unwrap();
+	// Private, whatever the umask: output folders other members of its group can write are refused.
+	#[cfg(unix)]
+	std::fs::set_permissions(&ro, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
 	let base = ro.join("base");
 	let data: Vec<u8> = (0..16 * BLOCK_SIZE as usize).map(|i| (i % 251) as u8).collect();
 	write_synced(&base, &data);
@@ -65,6 +71,9 @@ fn block_maps_are_probed_beside_the_output_when_the_target_directory_is_read_onl
 
 	let out_dir = root.join("out");
 	fs::create_dir_all(&out_dir).unwrap();
+	// Private, whatever the umask: output folders other members of its group can write are refused.
+	#[cfg(unix)]
+	std::fs::set_permissions(&out_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
 
 	let beside_output = out_dir.join("a.bdiff");
 	let made = create_diff(&CreateOptions {

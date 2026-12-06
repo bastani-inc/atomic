@@ -9,7 +9,8 @@
  *   `Mount-DiskImage`/`Dismount-DiskImage` + `Add-PartitionAccessPath` (no Hyper-V PowerShell
  *   module required), dismounted on release/sleep.
  * - macOS (`apfs-sparseimage`): single-file APFS `.sparseimage` via `hdiutil create/attach/detach`
- *   (unprivileged), detached on release/sleep.
+ *   (unprivileged), checkpointed while mounted by flushing the volume and cloning the image file (`clonefile`),
+ *   detached on release/sleep.
  *
  * Hosts that run Atomic unprivileged supply either:
  * - an in-process SDK `SnapshotMountController`, OR
@@ -27,6 +28,7 @@ import {
 	copyFile,
 	cp,
 	type FileHandle,
+	link,
 	lstat,
 	mkdir,
 	mkdtemp,
@@ -43,14 +45,15 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, parse, resolve } from "node:path";
+import { basename, dirname, extname, join, parse, resolve } from "node:path";
 import { promisify } from "node:util";
 import { createTimeoutSignal, sleepFor } from "@bastani/atomic-timers";
 import { createChildProcessEnvironment } from "../../utils/child-process.ts";
 import { removeAtomicCredentials } from "../atomic-credential-variables.ts";
 import { missingToolsError } from "./host-tools.js";
-import { isPathConfinedUnder, tempOwnerName } from "./markers.js";
+import { COPY_FOLDER_PREFIX, copyFolderFileName, isPathConfinedUnder, tempOwnerName } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
+import { createPrivateFolder } from "./private-state.js";
 import {
 	type SnapshotCheckpointContext,
 	SnapshotError,
@@ -119,10 +122,57 @@ export interface QuickImageCopyProbe {
 	readonly dir: string;
 	/** File system type of `dir` when known, for messages. */
 	readonly fsType?: string;
+	/** Why the copy failed, as the error's code (such as `ENOTSUP`), when it did; for messages. */
+	readonly failure?: string;
 }
 
 const quickCopyProbeCache = new Map<string, QuickImageCopyProbe>();
 const NO_REFLINK_ERROR_CODES = new Set(["EOPNOTSUPP", "ENOTSUP", "EXDEV", "EINVAL", "ENOSYS", "ENOTTY"]);
+
+/** The error for a copy whose source is no longer the file the caller checked. */
+function sourceReplacedError(source: string): SnapshotError {
+	return new SnapshotError({
+		code: "not-mounted",
+		message: `"${source}" was replaced by another file while it was being copied; nothing was saved.`,
+		retryable: true,
+	});
+}
+
+/** Device and inode numbers of a file. */
+export interface FileIdentity {
+	readonly dev: bigint;
+	readonly ino: bigint;
+}
+
+/**
+ * Creates `destination`, which must not exist, as a copy-on-write copy of `source` that shares all of its blocks, or
+ * fails with the cause's `code` (`EEXIST` when `destination` exists, and then leaves it alone): a reflink copy
+ * (`COPYFILE_FICLONE_FORCE`) on Linux, and an APFS clone of the regular file at `source` (never a link) on macOS, where
+ * Node's `copyFile` can't clone. On macOS it returns which file was cloned.
+ */
+async function cloneNewFile(
+	source: string,
+	destination: string,
+	expectSource?: FileIdentity,
+): Promise<FileIdentity | undefined> {
+	if (process.platform !== "darwin") {
+		await copyFile(source, destination, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE_FORCE);
+		return undefined;
+	}
+	// The source is opened once without following links, and a file other than `expectSource` is refused before
+	// anything is cloned from it.
+	const cloned = await loadNativeBlockdiff().cloneFile(
+		source,
+		destination,
+		expectSource?.dev.toString(),
+		expectSource?.ino.toString(),
+	);
+	if (cloned.code === "ESTALE") throw sourceReplacedError(source);
+	if (cloned.code !== undefined || cloned.device === undefined || cloned.inode === undefined) {
+		throw Object.assign(new Error(cloned.message ?? `cloning "${source}" failed`), { code: cloned.code ?? "EIO" });
+	}
+	return { dev: BigInt(cloned.device), ino: BigInt(cloned.inode) };
+}
 
 async function nearestExistingDir(dir: string): Promise<string> {
 	let current = resolve(dir);
@@ -156,14 +206,16 @@ export async function probeQuickImageCopy(dir: string): Promise<QuickImageCopyPr
 	const copy = `${source}.copy`;
 	let supported = false;
 	let definitive = true;
+	let failure: string | undefined;
 	try {
 		await writeFile(source, Buffer.alloc(4096, 0x61), { flag: "wx", mode: 0o600 });
 		try {
-			await copyFile(source, copy, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE_FORCE);
+			await cloneNewFile(source, copy);
 			supported = true;
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			definitive = code !== undefined && NO_REFLINK_ERROR_CODES.has(code);
+			failure = code;
 		}
 	} catch {
 		definitive = false;
@@ -171,7 +223,12 @@ export async function probeQuickImageCopy(dir: string): Promise<QuickImageCopyPr
 		await unlink(copy).catch(() => {});
 		await unlink(source).catch(() => {});
 	}
-	const result: QuickImageCopyProbe = { supported, dir: probeDir, ...(fsType ? { fsType } : {}) };
+	const result: QuickImageCopyProbe = {
+		supported,
+		dir: probeDir,
+		...(fsType ? { fsType } : {}),
+		...(failure ? { failure } : {}),
+	};
 	if (definitive) quickCopyProbeCache.set(cacheKey, result);
 	return result;
 }
@@ -181,13 +238,28 @@ function describeImageFolder(probe: QuickImageCopyProbe | undefined): string {
 	return `the folder that holds its disk image (${probe.dir}, ${probe.fsType ?? "unknown file system"})`;
 }
 
-const QUICK_COPY_FIX = "set snapshots.imageDir to a folder on XFS (formatted with reflink=1) or btrfs";
+/** What makes the image folder able to copy the image quickly: reflink on Linux, clones on macOS. */
+function quickCopyFix(os: NodeJS.Platform = process.platform): string {
+	return os === "darwin"
+		? "set snapshots.imageDir to a folder on an APFS volume, such as the startup disk"
+		: "set snapshots.imageDir to a folder on XFS (formatted with reflink=1) or btrfs";
+}
 
 /** The guide's section on putting snapshot folders on a file system that makes quick (reflink) copies. */
 export const SNAPSHOT_REFLINK_DOCS_URL = "https://docs.bastani.ai/worktree-snapshots#reflink-folders";
 
+/** The guide's section on turn-end saves on macOS. */
+export const SNAPSHOT_MACOS_DOCS_URL = "https://docs.bastani.ai/worktree-snapshots#macos-turn-end-saves";
+
 /** What an image folder that can't make quick copies costs, and the fix, in the one line `status` prints. */
-export function noQuickCopyStatusNote(probe: QuickImageCopyProbe): string {
+export function noQuickCopyStatusNote(probe: QuickImageCopyProbe, os: NodeJS.Platform = process.platform): string {
+	if (os === "darwin") {
+		return (
+			`Image folder: ${probe.dir}${probe.fsType ? ` (${probe.fsType})` : ""} can't clone files${probe.failure ? ` (${probe.failure})` : ""}, ` +
+			"so there are no turn-end saves: snapshots are saved when the session sleeps or closes. " +
+			`Use a folder on an APFS volume, such as the startup disk, for snapshots.imageDir: see ${SNAPSHOT_MACOS_DOCS_URL}`
+		);
+	}
 	return (
 		`Image folder: ${probe.dir}${probe.fsType ? ` (${probe.fsType})` : ""} can't make quick copies, ` +
 		"so there are no turn-end saves and a restore copies the whole image: about 51.5 s instead of 2.5 s for a 1 GB worktree with its base cached. " +
@@ -195,15 +267,26 @@ export function noQuickCopyStatusNote(probe: QuickImageCopyProbe): string {
 	);
 }
 
+/** Why an image folder without quick copies stops a save that keeps the worktree mounted. */
+function quickCopyMissing(os: NodeJS.Platform, save: "a save would" | "saving now would"): string {
+	return os === "darwin"
+		? `can't clone files, so ${save} have to detach the worktree`
+		: save === "a save would"
+			? "can't make a quick copy, so a save would pause the worktree until the whole diff finished"
+			: "can't make a quick copy, so saving now would pause every write in the worktree until the whole diff finished";
+}
+
 /** The error for a save that would keep the worktree mounted where its image folder can't make a quick copy. */
-export function noQuickCopyError(probe: QuickImageCopyProbe | undefined): SnapshotError {
+export function noQuickCopyError(
+	probe: QuickImageCopyProbe | undefined,
+	os: NodeJS.Platform = process.platform,
+): SnapshotError {
 	return new SnapshotError({
 		code: "no-quick-copy",
 		message:
-			`Can't save while the worktree is mounted: ${describeImageFolder(probe)} can't make a quick copy, ` +
-			"so saving now would pause every write in the worktree until the whole diff finished. " +
+			`Can't save while the worktree is mounted: ${describeImageFolder(probe)} ${quickCopyMissing(os, "saving now would")}. ` +
 			"Snapshots of this worktree are saved when its session sleeps or closes. " +
-			`To save at any time, ${QUICK_COPY_FIX}.`,
+			`To save at any time, ${quickCopyFix(os)}.`,
 		retryable: false,
 	});
 }
@@ -213,9 +296,9 @@ export function noQuickCopyError(probe: QuickImageCopyProbe | undefined): Snapsh
  *
  * A turn-end save may pause the worktree only for a point-in-time copy of its disk image:
  * - a host `mountController` with `checkpoint`, or a mount helper, makes that copy itself;
- * - the built-in Linux controller, or a host controller with only `freeze`/`thaw`, needs the
- *   image folder to make a quick (reflink) copy, so pass the folder's `quickCopy` probe;
- * - macOS and Windows have to detach the image to save it, so turn-end snapshots are off.
+ * - the built-in Linux and macOS controllers, or a host controller with only `freeze`/`thaw`, need the
+ *   image folder to make a quick copy (reflink on Linux, a clone on macOS), so pass the folder's `quickCopy` probe;
+ * - Windows has to detach the image to save it, so turn-end snapshots are off.
  */
 export function supportsTurnEndSnapshots(
 	os: NodeJS.Platform = process.platform,
@@ -229,10 +312,10 @@ export function supportsTurnEndSnapshots(
 	if (!controller && mountHelper && os === "linux") {
 		return { supported: true };
 	}
-	const freezesInPlace = controller
+	const copiesWhileMounted = controller
 		? typeof controller.freeze === "function" && typeof controller.thaw === "function"
-		: os === "linux";
-	if (freezesInPlace) {
+		: os === "linux" || (os === "darwin" && !mountHelper);
+	if (copiesWhileMounted) {
 		if (quickCopy?.supported) return { supported: true };
 		if (!quickCopy) {
 			return {
@@ -243,16 +326,21 @@ export function supportsTurnEndSnapshots(
 		return {
 			supported: false,
 			note:
-				`Turn-end snapshots are off for this worktree: ${describeImageFolder(quickCopy)} can't make a quick copy, ` +
-				"so a save would pause the worktree until the whole diff finished. " +
+				`Turn-end snapshots are off for this worktree: ${describeImageFolder(quickCopy)} ${quickCopyMissing(os, "a save would")}. ` +
 				"Snapshots are saved when the session sleeps or closes. " +
-				`For snapshots at every turn end, ${QUICK_COPY_FIX}.`,
+				`For snapshots at every turn end, ${quickCopyFix(os)}.`,
 		};
 	}
-	if (os === "darwin" || os === "win32") {
+	if (os === "win32") {
 		return {
 			supported: false,
-			note: "Turn-end snapshots are off on macOS and Windows: saving needs the worktree image detached, so snapshots are saved when the session ends or when you run `atomic snapshots save`.",
+			note: "Turn-end snapshots are off on Windows: saving needs the worktree image detached, so snapshots are saved when the session ends or when you run `atomic snapshots save`.",
+		};
+	}
+	if (os === "darwin" && !controller && mountHelper) {
+		return {
+			supported: false,
+			note: "Turn-end snapshots are off on macOS with a mount helper (snapshots.mountHelper): snapshots are saved when the session ends or when you run `atomic snapshots save`.",
 		};
 	}
 	return {
@@ -512,8 +600,55 @@ export async function renameNewFile(from: string, to: string, signal?: AbortSign
 }
 
 /**
+ * Creates a new folder, inside `folder`, for a copy to be made and checked in before it is published by one move out of
+ * it. This call creates it (never adopting one that exists) and checks it as a private state folder is
+ * (`createPrivateFolder`): only this account can use it, no ACL entry grants anyone else access, and no folder above it
+ * lets another account rename or replace it. It holds only the copy (`copyFolderFileName`); a killed process's folder
+ * is removed by the stale sweep while it holds nothing else.
+ */
+export async function createPrivateCopyFolder(folder: string): Promise<string> {
+	const staging = join(folder, `${COPY_FOLDER_PREFIX}${await tempOwnerName()}-${randomUUID()}`);
+	await createPrivateFolder(staging);
+	return staging;
+}
+
+/**
+ * Moves the finished copy at `from` to `to` without replacing anything already at `to` (a hard link on Linux and
+ * macOS, which fails when the name is taken; a move that doesn't replace on Windows). The copy's own folder is
+ * removed afterwards by the caller.
+ */
+async function publishWithoutReplacing(from: string, to: string, signal?: AbortSignal): Promise<void> {
+	const taken = () =>
+		new SnapshotError({
+			code: "io",
+			message: `Something appeared at "${to}" while Atomic was copying an image there; it was left as it is and nothing was copied over it. Run the command again.`,
+			retryable: true,
+		});
+	if (process.platform === "win32") {
+		const moved = await retryWhileWindowsHoldsNewFile(
+			from,
+			to,
+			() => loadNativeBlockdiff().renameNoReplaceAsync(from, to),
+			signal,
+		);
+		if (!moved) throw taken();
+		return;
+	}
+	try {
+		await link(from, to);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") throw taken();
+		throw error;
+	}
+}
+
+/**
  * Clones `srcPath` to `destPath` atomically, preferring zero-copy CoW reflink (`COPYFILE_FICLONE`)
- * when supported by the host filesystem so XFS `reflink=1` / btrfs share 100% of extents.
+ * when supported by the host filesystem so XFS `reflink=1` / btrfs share 100% of extents, and an APFS
+ * clone on macOS. The copy is made and checked inside a new private folder beside `destPath`
+ * (`createPrivateCopyFolder`), its mode is set through a descriptor opened without following links, and it
+ * leaves that folder only by being published at `destPath`, which never replaces a file already there unless
+ * `replace` is set (a cache entry named by its content). A failed call removes that folder and nothing else.
  */
 export async function cloneImageReflinkOrCopy(
 	srcPath: string,
@@ -523,78 +658,94 @@ export async function cloneImageReflinkOrCopy(
 		readonly mode?: number;
 		/** Stops a full copy partway (the partial copy is removed); a reflink copy is too quick to need it. */
 		readonly signal?: AbortSignal;
+		/**
+		 * The file the clone must come from. A clone that reports another file (on macOS, where the clone names its
+		 * source) is refused, so a path swapped after the caller checked it is never copied.
+		 */
+		readonly expectSource?: FileIdentity;
+		/** Replace a file already at `destPath` (only for a name that says what the file holds, such as a digest). */
+		readonly replace?: boolean;
 	} = {},
 ): Promise<{ readonly usedReflink: boolean }> {
-	await mkdir(dirname(destPath), { recursive: true });
-	const tmpPath = join(dirname(destPath), `.atomic-clone-${await tempOwnerName()}-${randomUUID()}.tmp`);
-	let usedReflink = false;
+	await mkdir(dirname(destPath), { recursive: true, mode: 0o700 });
+	const staging = await createPrivateCopyFolder(dirname(destPath));
+	const copyPath = join(staging, copyFolderFileName(extname(destPath)));
 	try {
+		let usedReflink = false;
 		try {
-			await copyFile(srcPath, tmpPath, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE_FORCE);
+			const cloned = await cloneNewFile(srcPath, copyPath, options.expectSource);
 			usedReflink = true;
-		} catch (reflinkErr) {
-			if (options.requireReflink) {
-				throw reflinkErr;
+			if (
+				options.expectSource !== undefined &&
+				cloned !== undefined &&
+				(cloned.dev !== options.expectSource.dev || cloned.ino !== options.expectSource.ino)
+			) {
+				throw sourceReplacedError(srcPath);
 			}
-			await unlink(tmpPath).catch(() => {});
+		} catch (reflinkErr) {
+			if (usedReflink || options.requireReflink) throw reflinkErr;
 			// Preserve sparse holes on non-reflink filesystems (ext4, XFS reflink=0, tmpfs, APFS, NTFS)
 			// so a 20 GiB sparse image never balloons to 20 GiB of zero blocks on disk or RAM.
 			let copiedSparse = false;
 			if (process.platform === "linux") {
-				const cp = await runCommandAsync("cp", ["--sparse=always", "--reflink=auto", srcPath, tmpPath], {
+				const cp = await runCommandAsync("cp", ["--sparse=always", "--reflink=auto", srcPath, copyPath], {
 					...(options.signal ? { signal: options.signal } : {}),
 				}).catch(() => undefined);
 				options.signal?.throwIfAborted();
-				if (cp && cp.exitCode === 0) {
-					copiedSparse = true;
-				} else {
-					await unlink(tmpPath).catch(() => {});
-				}
+				copiedSparse = cp?.exitCode === 0;
 			}
 			if (!copiedSparse) {
-				await copyFileSparsePortable(srcPath, tmpPath, options.signal);
+				await rm(copyPath, { force: true });
+				const dst = await open(copyPath, "wx", 0o600);
+				try {
+					await copyFileSparsePortable(srcPath, dst, options.signal);
+				} finally {
+					await dst.close();
+				}
 			}
 		}
 		if (process.platform !== "win32") {
-			await chmod(tmpPath, options.mode ?? 0o600);
+			const handle = await open(copyPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+			try {
+				if (!(await handle.stat()).isFile()) throw new Error(`"${copyPath}" is not the copy this save made`);
+				await handle.chmod(options.mode ?? 0o600);
+			} finally {
+				await handle.close();
+			}
 		}
-		await renameNewFile(tmpPath, destPath, options.signal);
+		if (options.replace) await renameNewFile(copyPath, destPath, options.signal);
+		else await publishWithoutReplacing(copyPath, destPath, options.signal);
 		return { usedReflink };
-	} catch (error) {
-		await unlink(tmpPath).catch(() => {});
-		throw error;
+	} finally {
+		await rm(staging, { recursive: true, force: true }).catch(() => {});
 	}
 }
 
-async function copyFileSparsePortable(srcPath: string, dstPath: string, signal?: AbortSignal): Promise<void> {
+/** Copies `srcPath` into `dst`, an empty file the caller opened for writing, writing only the blocks that aren't all zeros. */
+async function copyFileSparsePortable(srcPath: string, dst: FileHandle, signal?: AbortSignal): Promise<void> {
 	const src = await open(srcPath, "r");
 	try {
 		const st = await src.stat();
-		const dst = await open(dstPath, "wx", 0o600);
-		try {
-			await dst.truncate(st.size);
-			const buf = Buffer.allocUnsafe(1024 * 1024);
-			let offset = 0;
-			while (offset < st.size) {
-				signal?.throwIfAborted();
-				const want = Math.min(buf.length, st.size - offset);
-				const { bytesRead } = await src.read(buf, 0, want, offset);
-				if (bytesRead === 0) break;
-				const slice = buf.subarray(0, bytesRead);
-				let allZero = true;
-				for (let i = 0; i < bytesRead; i += 1) {
-					if (slice[i] !== 0) {
-						allZero = false;
-						break;
-					}
+		await dst.truncate(st.size);
+		const buf = Buffer.allocUnsafe(1024 * 1024);
+		let offset = 0;
+		while (offset < st.size) {
+			signal?.throwIfAborted();
+			const want = Math.min(buf.length, st.size - offset);
+			const { bytesRead } = await src.read(buf, 0, want, offset);
+			if (bytesRead === 0) break;
+			const slice = buf.subarray(0, bytesRead);
+			let allZero = true;
+			for (let i = 0; i < bytesRead; i += 1) {
+				if (slice[i] !== 0) {
+					allZero = false;
+					break;
 				}
-				if (!allZero) {
-					await dst.write(slice, 0, bytesRead, offset);
-				}
-				offset += bytesRead;
 			}
-		} finally {
-			await dst.close();
+			if (!allZero) {
+				await dst.write(slice, 0, bytesRead, offset);
+			}
+			offset += bytesRead;
 		}
 	} finally {
 		await src.close();
@@ -1893,7 +2044,7 @@ function createLinuxMountController(): SnapshotMountController {
 				});
 			}
 			await assertLinuxCanMount();
-			await mkdir(dirname(imagePath), { recursive: true });
+			await mkdir(dirname(imagePath), { recursive: true, mode: 0o700 });
 			const mkfsTmp = join(dirname(imagePath), `.atomic-mkfs-${await tempOwnerName()}-${randomUUID()}.img`);
 			const cleanTmp = join(dirname(imagePath), `.atomic-clean-${await tempOwnerName()}-${randomUUID()}.img`);
 			try {
@@ -2035,22 +2186,22 @@ function createLinuxMountController(): SnapshotMountController {
 			signal?.throwIfAborted();
 			await freezeLinuxMount(mountPoint, imagePath);
 			let copyError: unknown;
+			// Only a copy this call published at `clonePath` is ever removed: a refused publish leaves what is there alone.
+			let published = false;
 			try {
 				await fdatasyncFile(imagePath);
 				await cloneImageReflinkOrCopy(imagePath, clonePath, { requireReflink: true, mode: 0o600 });
+				published = true;
 			} catch (error) {
 				copyError = error ?? new Error("point-in-time copy failed");
 			}
 			try {
 				await thawLinuxMount(mountPoint);
 			} catch (thawError) {
-				await unlink(clonePath).catch(() => {});
+				if (published) await unlink(clonePath).catch(() => {});
 				throw thawError;
 			}
-			if (copyError !== undefined) {
-				await unlink(clonePath).catch(() => {});
-				throw copyError;
-			}
+			if (copyError !== undefined) throw copyError;
 			// Replay and cleanly seal the clone's XFS log now that the live worktree is unfrozen,
 			// so stored snapshots never carry a dirty XFS log.
 			try {
@@ -2924,7 +3075,7 @@ function createWindowsMountController(): SnapshotMountController {
 					retryable: false,
 				});
 			}
-			await mkdir(dirname(imagePath), { recursive: true });
+			await mkdir(dirname(imagePath), { recursive: true, mode: 0o700 });
 			const script = windowsCreateImageScript(imagePath, sizeBytes);
 			await runPs(script, `create VHDX "${imagePath}"`, signal);
 		},
@@ -3191,6 +3342,19 @@ export async function sessionProcessIds(): Promise<number[]> {
 	return [process.pid, ...(await ancestorProcessIds())];
 }
 
+/**
+ * What a save tells Atomic's own mount controllers beyond the public checkpoint context: the device and inode of the
+ * image file the worktree was set up with, as its chain record names them, when the record has them.
+ */
+export interface BuiltInCheckpointContext extends SnapshotCheckpointContext {
+	readonly imageIdentity?: FileIdentity;
+}
+
+/** The clone a macOS checkpoint made beside the worktree image; `release` deletes it. */
+interface MacOsCheckpointHandle {
+	readonly clonePath: string;
+}
+
 function createMacOsMountController(): SnapshotMountController {
 	const escapedCwdByMount = new Map<string, string>();
 	return {
@@ -3202,7 +3366,7 @@ function createMacOsMountController(): SnapshotMountController {
 					retryable: false,
 				});
 			}
-			await mkdir(dirname(imagePath), { recursive: true });
+			await mkdir(dirname(imagePath), { recursive: true, mode: 0o700 });
 			// The size goes in 512-byte sectors: hdiutil reads `-size` the way mkfile(8) does, where a `b` suffix means
 			// 512-byte blocks, so `-size <bytes>b` made every volume 512 times the configured size.
 			const create = (): Promise<CommandResult> =>
@@ -3425,6 +3589,86 @@ function createMacOsMountController(): SnapshotMountController {
 			}
 			return devices;
 		},
+
+		async checkpoint(context) {
+			// Only the image this folder shows is copied, so the volume flushed below is the worktree's own.
+			const shown = await this.mountedImagePath!(context.mountPoint);
+			const expected = await realpath(context.imagePath).catch(() => resolve(context.imagePath));
+			if (shown === undefined || shown !== expected) {
+				throw new SnapshotError({
+					code: "not-mounted",
+					message: worktreeNotMountedMessage(context),
+					retryable: false,
+				});
+			}
+			context.signal?.throwIfAborted();
+			// The image is copied only as the regular file this worktree was set up with, as its record names it (device and
+			// inode). Without that record nothing ties the path to the mounted image, so no copy is made: the save reports
+			// `no-quick-copy`, and a save that may detach the worktree detaches it instead, which records the image. A link, a
+			// pipe or another file at the path is refused: the file is opened once without following links or waiting, and
+			// checked before it is flushed through that descriptor. The descriptor stays open until the clone is made, so the
+			// clone, which opens the file again and refuses one with another device or inode, copies the file flushed here.
+			const recorded = (context as BuiltInCheckpointContext).imageIdentity;
+			if (recorded === undefined) {
+				throw new SnapshotError({
+					code: "no-quick-copy",
+					message:
+						`Can't save while the worktree is mounted: the worktree's record doesn't identify its image "${context.imagePath}", ` +
+						`so Atomic can't confirm that file is the one mounted at "${context.mountPoint}" and doesn't copy it. ` +
+						"The save when the session sleeps or closes detaches the worktree, saves it and records its image; turn-end saves " +
+						`work again after that. To record it now, run \`atomic snapshots save --worktree ${quoteShellWord(context.mountPoint)}\`, ` +
+						"which detaches the worktree, saves it and mounts it again.",
+					retryable: false,
+				});
+			}
+			const notTheImage = () =>
+				new SnapshotError({
+					code: "not-mounted",
+					message: `The worktree image "${context.imagePath}" is not the image file this worktree was set up with; nothing was saved.`,
+					retryable: false,
+				});
+			const image = await open(
+				context.imagePath,
+				fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+			).catch((error: unknown) => {
+				if ((error as NodeJS.ErrnoException).code === "ELOOP") throw notTheImage();
+				throw flushError(context.imagePath, error);
+			});
+			let clonePath: string;
+			try {
+				const st = await image.stat({ bigint: true });
+				if (!st.isFile() || st.dev !== recorded.dev || st.ino !== recorded.ino) throw notTheImage();
+				// Every write that finished in the worktree reaches the image file, and the file reaches the disk. The clone
+				// is then the image at one instant, as a power cut would leave it: APFS mounts it at its last consistent
+				// state. Nothing here writes to the image or into the worktree.
+				await loadNativeBlockdiff().syncVolume(context.mountPoint);
+				await image
+					.datasync()
+					.catch(() => image.sync())
+					.catch((error: unknown) => {
+						throw flushError(context.imagePath, error);
+					});
+				context.signal?.throwIfAborted();
+				clonePath = join(
+					dirname(context.imagePath),
+					`.atomic-checkpoint-${await tempOwnerName()}-${randomUUID()}.sparseimage`,
+				);
+				await cloneImageReflinkOrCopy(context.imagePath, clonePath, {
+					requireReflink: true,
+					mode: 0o400,
+					expectSource: recorded,
+				});
+			} finally {
+				await image.close();
+			}
+			return { clonePath, handle: { clonePath } satisfies MacOsCheckpointHandle };
+		},
+
+		async release({ handle }) {
+			const clonePath = (handle as MacOsCheckpointHandle | undefined)?.clonePath;
+			if (clonePath !== undefined) await unlink(clonePath).catch(() => {});
+		},
+
 		async isMounted(mountPoint: string): Promise<boolean> {
 			return (await this.mountedImagePath!(mountPoint)) !== undefined;
 		},
@@ -3562,7 +3806,11 @@ export interface QuiescedImageOutcome<T> {
  *   Without a quick copy it detaches, diffs and mounts again when `allowDetach` is set (a save at the
  *   end of a session, or one a person runs from outside the worktree), and otherwise fails with
  *   `no-quick-copy` before anything is paused or detached.
- * - Otherwise (macOS, Windows): detaches, diffs, and mounts again.
+ * - A save that keeps the worktree mounted, with the built-in macOS controller's `checkpoint`: when the
+ *   image folder can clone files, diffs a clone of the image and never detaches it. When the clone or its
+ *   diff fails, a save with `allowDetach` detaches, diffs and mounts again; any other save fails. Without
+ *   clones it detaches, diffs and mounts again, as below.
+ * - Otherwise (Windows): detaches, diffs, and mounts again.
  *
  * A save that keeps the worktree mounted and detaches it returns only once the worktree is mounted
  * again; if that fails, it throws a `not-mounted` error that says the folder is not the worktree and
@@ -3571,7 +3819,7 @@ export interface QuiescedImageOutcome<T> {
  */
 export async function withQuiescedImage<T>(
 	controller: SnapshotMountController,
-	context: SnapshotCheckpointContext,
+	context: BuiltInCheckpointContext,
 	options: {
 		readonly releaseMount: boolean;
 		readonly keepMountedAfterSave: boolean;
@@ -3629,10 +3877,23 @@ export async function withQuiescedImage<T>(
 		quickCopy = await probeQuickImageCopy(dirname(context.imagePath));
 		if (quickCopy.supported) {
 			if (hasFreeze) return await diffFrozenCopy(controller, context, fn);
-			const value = await diffCheckpointCopy(controller, context, fn);
-			return { value, liveStillMounted: true };
+			// As for a host checkpoint: a stamp read before the copy may only make a later restore treat the image as
+			// changed, never as unchanged when it is not.
+			const cleanImageStamp = await readBackingFileStamp(context.imagePath).catch(() => undefined);
+			try {
+				const value = await diffCheckpointCopy(controller, context, fn);
+				return { value, liveStillMounted: true, ...(cleanImageStamp ? { cleanImageStamp } : {}) };
+			} catch (error) {
+				// A save that may detach the worktree (the one that ends a session) still saves it by detaching it when
+				// the copy or its diff fails; any other save fails, and publishes nothing. A folder that doesn't show the
+				// worktree's image is never detached.
+				const notMounted = error instanceof SnapshotError && error.code === "not-mounted";
+				if (!options.allowDetach || notMounted || context.signal?.aborted) throw error;
+			}
+		} else if (!options.allowDetach && hasFreeze) {
+			// Without a quick copy, a controller that can only detach (the built-in macOS one) saves as it always did.
+			throw noQuickCopyError(quickCopy);
 		}
-		if (!options.allowDetach) throw noQuickCopyError(quickCopy);
 	}
 
 	if (!options.allowDetach) await trimLinuxWorktree(context);
@@ -4007,6 +4268,8 @@ async function diffFrozenCopy<T>(
 	await controller.freeze!({ ...context, signal: undefined });
 	let copyError: unknown;
 	let cleanImageStamp: BackingFileStatStamp | undefined;
+	// Only a copy this call published at `clonePath` is ever removed: a refused publish leaves what is there alone.
+	let published = false;
 	try {
 		await fdatasyncFile(context.imagePath);
 		const copyBudgetMs =
@@ -4022,6 +4285,7 @@ async function diffFrozenCopy<T>(
 					? { requireReflink: true, mode: 0o400 }
 					: { mode: 0o600, signal: copyDeadline.signal },
 			);
+			published = true;
 		} finally {
 			copyDeadline?.clear();
 		}
@@ -4032,7 +4296,7 @@ async function diffFrozenCopy<T>(
 	try {
 		await controller.thaw!({ ...context, signal: undefined });
 	} catch (thawError) {
-		await unlink(clonePath).catch(() => {});
+		if (published) await unlink(clonePath).catch(() => {});
 		if (thawError instanceof SnapshotError) throw thawError;
 		const detail = thawError instanceof Error ? thawError.message : String(thawError);
 		throw new SnapshotError({
@@ -4058,7 +4322,7 @@ async function diffFrozenCopy<T>(
 		const value = await fn({ path: clonePath });
 		return { value, liveStillMounted: true, ...(cleanImageStamp ? { cleanImageStamp } : {}) };
 	} finally {
-		await unlink(clonePath).catch(() => {});
+		if (published) await unlink(clonePath).catch(() => {});
 	}
 }
 

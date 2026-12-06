@@ -2,6 +2,7 @@ pub mod advisory_lock;
 pub mod blockdiff;
 pub mod directory_security;
 pub mod extended_attribute;
+pub mod file_clone;
 pub mod file_sync;
 pub mod file_system;
 pub mod fs_cache;
