@@ -41,7 +41,7 @@ import {
 	initSnapshotWorktree,
 	platformImageFormat,
 	prepareSnapshotBase,
-	restoreSnapshot,
+	restoreSnapshotInternal,
 	SnapshotError,
 	type SnapshotMountController,
 	saveSnapshot,
@@ -2105,7 +2105,7 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 			await writeFile(join(downloadFolder, "reassembled.bdiff"), "partial");
 			await writeFile(stagedImage, "partial");
 
-			const restored = await restoreSnapshot(saveOptions);
+			const restored = await restoreSnapshotInternal({ ...saveOptions, allowOverwrite: false });
 			assert.equal(restored.status, "current");
 			await assert.rejects(() => stat(stagedImage), /ENOENT/u);
 			await assert.rejects(() => stat(downloadFolder), /ENOENT/u);

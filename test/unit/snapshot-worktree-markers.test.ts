@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import {
+	chmodSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -8,6 +10,7 @@ import {
 	rmSync,
 	statSync,
 	symlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -35,8 +38,10 @@ import {
 	assertConfinedImagePath,
 	clearPendingSaveMarker,
 	isPathConfinedUnder,
+	listingFieldsForMarker,
 	pendingSaveMarkerPath,
 	readPendingSaveMarker,
+	recordedListingOf,
 	sweepStalePidTempEntries,
 	tempOwnerTag,
 	writePendingSaveMarker,
@@ -265,6 +270,265 @@ describe("worktree chain marker", () => {
 		rmSync(chainMarkerPath(stateDir));
 		mkdirSync(chainMarkerPath(stateDir));
 		await assert.rejects(readChainMarker(stateDir), (error: NodeJS.ErrnoException) => error.code === "EISDIR");
+	});
+});
+
+describe("the listing a chain marker records", () => {
+	const fixedAt = { wallMs: 1_800_000_000_000, monotonicMs: 1000, bootId: "boot-a" };
+	const recorded = { digest: "e".repeat(64), fixedAt };
+
+	test("is the digest and moment a save recorded, and unknown when either is missing or not well formed", async () => {
+		const stateDir = makeStateDir();
+		const marker = chainMarker({ worktreeListingDigest: recorded.digest, worktreeListingFixedAt: fixedAt });
+		assert.deepEqual(await recordedListingOf(stateDir, marker), recorded);
+		const unknown: Partial<Record<string, unknown>>[] = [
+			{ worktreeListingDigest: recorded.digest },
+			{ worktreeListingDigest: recorded.digest, worktreeListingFixedAt: null },
+			{ worktreeListingDigest: recorded.digest, worktreeListingFixedAt: { ...fixedAt, wallMs: "now" } },
+			{ worktreeListingDigest: "E".repeat(64), worktreeListingFixedAt: fixedAt },
+			{ worktreeListingDigest: 7, worktreeListingFixedAt: fixedAt },
+			{ backgroundListing: null },
+			{ backgroundListing: "mount-1" },
+			{ backgroundListing: { snapshotId: "snap-1" } },
+		];
+		for (const fields of unknown) {
+			const variant = { ...chainMarker(), ...fields } as unknown as WorktreeChainMarker;
+			assert.equal(await recordedListingOf(stateDir, variant), undefined, JSON.stringify(fields));
+		}
+		assert.equal(await recordedListingOf(stateDir, undefined), undefined);
+	});
+
+	test("read in the background after a mount: awaited while it runs, then read back only for that mount and generation", async () => {
+		const stateDir = makeStateDir();
+		let finishRead: (listing: typeof recorded) => void = () => {};
+		const read = new Promise<typeof recorded>((resolveRead) => {
+			finishRead = resolveRead;
+		});
+		const fields = await listingFieldsForMarker(stateDir, "snap-1", read, { inBackground: true });
+		const readId = fields.backgroundListing?.readId;
+		assert.equal(typeof readId, "string");
+		assert.deepEqual(fields, { backgroundListing: { snapshotId: "snap-1", readId } });
+		const marker = chainMarker(fields);
+
+		const whileReading = recordedListingOf(stateDir, marker);
+		finishRead(recorded);
+		assert.deepEqual(await whileReading, recorded);
+		assert.deepEqual(await recordedListingOf(stateDir, marker), recorded);
+
+		// Another process sees what the read left in the worktree's state folder.
+		const file = JSON.parse(readFileSync(join(stateDir, `background-listing-${readId}.json`), "utf8"));
+		assert.deepEqual(file, { version: 1, snapshotId: "snap-1", readId, ...recorded });
+
+		// Only for the generation and the mount the marker names.
+		assert.equal(await recordedListingOf(stateDir, chainMarker({ ...fields, snapshotId: "snap-2" })), undefined);
+		assert.equal(
+			await recordedListingOf(
+				stateDir,
+				chainMarker({
+					backgroundListing: { snapshotId: "snap-1", readId: "00000000-0000-4000-8000-000000000000" },
+				}),
+			),
+			undefined,
+		);
+		// A listing the marker records itself comes first.
+		const saved = { digest: "f".repeat(64), fixedAt };
+		assert.deepEqual(
+			await recordedListingOf(
+				stateDir,
+				chainMarker({ ...fields, worktreeListingDigest: saved.digest, worktreeListingFixedAt: fixedAt }),
+			),
+			saved,
+		);
+	});
+
+	test("a save stops a background read still running: nothing from that read is recorded, and a wait gets nothing", async () => {
+		const stateDir = makeStateDir();
+		let finishRead: (listing: typeof recorded) => void = () => {};
+		const read = new Promise<typeof recorded>((resolveRead) => {
+			finishRead = resolveRead;
+		});
+		let stopped = 0;
+		const fields = await listingFieldsForMarker(stateDir, "snap-1", read, {
+			inBackground: true,
+			cancel: () => {
+				stopped += 1;
+			},
+		});
+		const marker = chainMarker(fields);
+		const waiting = recordedListingOf(stateDir, marker);
+
+		assert.equal(await recordedListingOf(stateDir, marker, { whileRead: "stop" }), undefined);
+		assert.equal(stopped, 1);
+		// The read ends after it was stopped: what it found is not kept.
+		finishRead(recorded);
+		assert.equal(await waiting, undefined);
+		assert.equal(await recordedListingOf(stateDir, marker), undefined);
+		assert.deepEqual(readdirSync(stateDir), []);
+	});
+
+	test("a read that lands after a newer one never replaces the newer one's listing", async () => {
+		const stateDir = makeStateDir();
+		let finishOlder: (listing: typeof recorded) => void = () => {};
+		const older = new Promise<typeof recorded>((resolveRead) => {
+			finishOlder = resolveRead;
+		});
+		const olderFields = await listingFieldsForMarker(stateDir, "snap-1", older, { inBackground: true });
+		const newer = { digest: "f".repeat(64), fixedAt };
+		const newerFields = await listingFieldsForMarker(stateDir, "snap-1", Promise.resolve(newer), {
+			inBackground: true,
+		});
+		const marker = chainMarker(newerFields);
+		assert.deepEqual(await recordedListingOf(stateDir, marker), newer);
+		finishOlder(recorded);
+		assert.deepEqual(await recordedListingOf(stateDir, chainMarker(olderFields)), recorded);
+		assert.deepEqual(await recordedListingOf(stateDir, marker), newer, "the newer read's listing stays");
+		// A newer read that never gets its marker written (a save that failed) leaves the current listing in place.
+		await writeChainMarker(stateDir, marker);
+		await listingFieldsForMarker(stateDir, "snap-2", new Promise(() => {}), { inBackground: true });
+		assert.deepEqual(await recordedListingOf(stateDir, marker), newer);
+		// Writing the marker that replaces it retires the replaced marker's listing.
+		await writeChainMarker(
+			stateDir,
+			chainMarker({ snapshotId: "snap-2", worktreeListingDigest: newer.digest, worktreeListingFixedAt: fixedAt }),
+		);
+		const newerReadId = newerFields.backgroundListing?.readId;
+		assert.equal(existsSync(join(stateDir, `background-listing-${newerReadId}.json`)), false);
+	});
+
+	test("a read whose marker was replaced before it ended leaves no file behind", async () => {
+		const stateDir = makeStateDir();
+		let finishRead: (listing: typeof recorded) => void = () => {};
+		const read = new Promise<typeof recorded>((resolveRead) => {
+			finishRead = resolveRead;
+		});
+		const fields = await listingFieldsForMarker(stateDir, "snap-1", read, { inBackground: true });
+		await writeChainMarker(stateDir, chainMarker(fields));
+		await writeChainMarker(
+			stateDir,
+			chainMarker({ snapshotId: "snap-2", worktreeListingDigest: recorded.digest, worktreeListingFixedAt: fixedAt }),
+		);
+		finishRead(recorded);
+		assert.equal(await recordedListingOf(stateDir, chainMarker(fields)), undefined);
+		assert.deepEqual(
+			readdirSync(stateDir).filter((name) => name.startsWith("background-listing-")),
+			[],
+		);
+	});
+
+	test("a listing another process's read left long after its marker was replaced goes with a later marker", async () => {
+		const stateDir = makeStateDir();
+		// What a read in another process wrote after a newer marker had replaced the one that named it.
+		const late = join(stateDir, "background-listing-11111111-1111-4111-8111-111111111111.json");
+		writeFileSync(late, JSON.stringify({ version: 1 }));
+		const fields = await listingFieldsForMarker(stateDir, "snap-3", Promise.resolve(recorded), {
+			inBackground: true,
+		});
+		const marker = chainMarker({ ...fields, snapshotId: "snap-3" });
+		await writeChainMarker(stateDir, marker);
+		assert.ok(existsSync(late), "a recent file may belong to a marker about to be written");
+		const anHourAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+		utimesSync(late, anHourAgo, anHourAgo);
+		await writeChainMarker(stateDir, marker);
+		assert.equal(existsSync(late), false);
+		assert.deepEqual(await recordedListingOf(stateDir, marker), recorded);
+
+		// A save's pending marker, which a restart adopts, keeps the listing it names however old it is.
+		const pendingFields = await listingFieldsForMarker(stateDir, "snap-4", Promise.resolve(recorded), {
+			inBackground: true,
+		});
+		const pendingMarker = chainMarker({ ...pendingFields, snapshotId: "snap-4" });
+		await recordedListingOf(stateDir, pendingMarker);
+		await writePendingSaveMarker(stateDir, pendingMarker);
+		const pendingFile = join(stateDir, `background-listing-${pendingFields.backgroundListing?.readId}.json`);
+		utimesSync(pendingFile, anHourAgo, anHourAgo);
+		await writeChainMarker(stateDir, marker);
+		assert.ok(existsSync(pendingFile));
+		assert.deepEqual(await recordedListingOf(stateDir, pendingMarker), recorded);
+	});
+
+	test("a listing the replaced chain marker and the pending marker both name stays until neither does", async () => {
+		const stateDir = makeStateDir();
+		// A save that stopped after writing the chain marker and before clearing its pending marker: both name its listing.
+		const fields = await listingFieldsForMarker(stateDir, "snap-5", Promise.resolve(recorded), {
+			inBackground: true,
+		});
+		const interrupted = chainMarker({ ...fields, snapshotId: "snap-5" });
+		await recordedListingOf(stateDir, interrupted);
+		await writePendingSaveMarker(stateDir, interrupted);
+		await writeChainMarker(stateDir, interrupted);
+		const file = join(stateDir, `background-listing-${fields.backgroundListing?.readId}.json`);
+		assert.ok(existsSync(file));
+
+		// A marker for another generation replaces the chain marker while the pending marker still names the listing.
+		const replacement = chainMarker({ snapshotId: "" });
+		await writeChainMarker(stateDir, replacement);
+		assert.ok(existsSync(file), "the pending marker still names it");
+		assert.deepEqual(await recordedListingOf(stateDir, interrupted), recorded);
+
+		// Once nothing names it, a later write's sweep removes it.
+		await clearPendingSaveMarker(stateDir);
+		const anHourAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+		utimesSync(file, anHourAgo, anHourAgo);
+		await writeChainMarker(stateDir, replacement);
+		assert.equal(existsSync(file), false);
+	});
+
+	test("no listing is removed while a marker that may name it can't be read", async () => {
+		const stateDir = makeStateDir();
+		const fields = await listingFieldsForMarker(stateDir, "snap-6", Promise.resolve(recorded), {
+			inBackground: true,
+		});
+		const named = chainMarker({ ...fields, snapshotId: "snap-6" });
+		await recordedListingOf(stateDir, named);
+		await writeChainMarker(stateDir, named);
+		const file = join(stateDir, `background-listing-${fields.backgroundListing?.readId}.json`);
+
+		// A pending marker that isn't one Atomic would adopt (here an older version) may still name the listing.
+		writeFileSync(pendingSaveMarkerPath(stateDir), JSON.stringify({ ...named, version: 1 }));
+		await writeChainMarker(stateDir, chainMarker({ snapshotId: "" }));
+		assert.ok(existsSync(file), "the malformed pending marker still names it");
+
+		// One that can't be parsed at all: nothing is removed, not even an old file nothing else names.
+		const orphan = join(stateDir, "background-listing-22222222-2222-4222-8222-222222222222.json");
+		writeFileSync(orphan, JSON.stringify({ version: 1 }));
+		const anHourAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+		utimesSync(orphan, anHourAgo, anHourAgo);
+		writeFileSync(pendingSaveMarkerPath(stateDir), "{ half a marker");
+		await writeChainMarker(stateDir, chainMarker({ snapshotId: "" }));
+		assert.ok(existsSync(file));
+		assert.ok(existsSync(orphan));
+
+		await clearPendingSaveMarker(stateDir);
+		await writeChainMarker(stateDir, chainMarker({ snapshotId: "" }));
+		assert.equal(existsSync(orphan), false);
+	});
+
+	test("a background read that finds nothing to record leaves the listing unknown", async () => {
+		const stateDir = makeStateDir();
+		const fields = await listingFieldsForMarker(stateDir, "snap-1", Promise.resolve(undefined), {
+			inBackground: true,
+		});
+		assert.equal(await recordedListingOf(stateDir, chainMarker(fields)), undefined);
+		assert.deepEqual(readdirSync(stateDir), []);
+		const failed = await listingFieldsForMarker(stateDir, "snap-1", Promise.reject(new Error("read failed")), {
+			inBackground: true,
+		});
+		assert.equal(await recordedListingOf(stateDir, chainMarker(failed)), undefined);
+	});
+
+	test("read before the mount finished: the marker records it directly", async () => {
+		const stateDir = makeStateDir();
+		assert.deepEqual(
+			await listingFieldsForMarker(stateDir, "snap-1", Promise.resolve(recorded), { inBackground: false }),
+			{
+				worktreeListingDigest: recorded.digest,
+				worktreeListingFixedAt: fixedAt,
+			},
+		);
+		assert.deepEqual(
+			await listingFieldsForMarker(stateDir, "snap-1", Promise.resolve(undefined), { inBackground: false }),
+			{},
+		);
 	});
 });
 
@@ -497,6 +761,69 @@ describe("stale temporary entries", () => {
 		);
 		await sweepStalePidTempEntries(join(dir, "missing"), "save-");
 	});
+
+	test("removes a listing folder a killed process left only once nothing is attached in it", async () => {
+		const dir = makeTempDir();
+		const dead = 2 ** 22 + 12345;
+		const tag = await tempOwnerTag();
+		const detached = join(dir, `.atomic-listing-${dead}-${tag}-aaaaaa`);
+		const attached = join(dir, `.atomic-listing-${dead}-${tag}-bbbbbb`);
+		const live = join(dir, `.atomic-listing-${process.pid}-${tag}-cccccc`);
+		for (const staging of [detached, attached, live]) {
+			// Private, as `mkdtemp` makes it.
+			mkdirSync(join(staging, "mnt"), { recursive: true, mode: 0o700 });
+			writeFileSync(join(staging, "copy.img"), "copy");
+		}
+		// What a volume still attached at `mnt` shows: a folder that can't be removed.
+		writeFileSync(join(attached, "mnt", "README.md"), "attached");
+		const reclaimed: string[] = [];
+
+		await sweepStalePidTempEntries(dir, ".atomic-listing-", {
+			reclaimStaleAttach: async (staging) => {
+				reclaimed.push(staging);
+			},
+		});
+
+		assert.deepEqual(reclaimed.sort(), [attached, detached].sort());
+		assert.equal(existsSync(detached), false);
+		assert.deepEqual(readdirSync(attached).sort(), ["copy.img", "mnt"]);
+		assert.deepEqual(readdirSync(live).sort(), ["copy.img", "mnt"]);
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"never enters a listing folder that is a link, a file, or a folder other accounts can change",
+		async () => {
+			const dir = makeTempDir();
+			const elsewhere = makeTempDir();
+			const dead = 2 ** 22 + 12345;
+			const tag = await tempOwnerTag();
+			// A link to another folder that holds what a listing folder would.
+			mkdirSync(join(elsewhere, "mnt"), { mode: 0o700 });
+			writeFileSync(join(elsewhere, "copy.img"), "not ours to remove");
+			const link = join(dir, `.atomic-listing-${dead}-${tag}-link`);
+			symlinkSync(elsewhere, link);
+			// A folder others can write to: anyone could have put a link in it.
+			const open = join(dir, `.atomic-listing-${dead}-${tag}-open`);
+			mkdirSync(join(open, "mnt"), { recursive: true });
+			chmodSync(open, 0o777);
+			writeFileSync(join(open, "copy.img"), "copy");
+			const file = join(dir, `.atomic-listing-${dead}-${tag}-file`);
+			writeFileSync(file, "a file, not a folder");
+			const reclaimed: string[] = [];
+
+			await sweepStalePidTempEntries(dir, ".atomic-listing-", {
+				reclaimStaleAttach: async (staging) => {
+					reclaimed.push(staging);
+				},
+			});
+
+			assert.deepEqual(reclaimed, []);
+			assert.deepEqual(readdirSync(elsewhere).sort(), ["copy.img", "mnt"]);
+			assert.ok(existsSync(link));
+			assert.deepEqual(readdirSync(open).sort(), ["copy.img", "mnt"]);
+			assert.ok(existsSync(file));
+		},
+	);
 
 	test("keeps entries another machine or process ID space made, whatever their process ID is here", async () => {
 		const dir = makeTempDir();
