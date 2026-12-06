@@ -1908,7 +1908,8 @@ async function runSnapshotsSubcommand(
 
 		if (force) {
 			errOut(
-				"--force detaches the worktree even if programs are using it; those programs lose their open files and fail their writes.",
+				"--force: where this save detaches the worktree (on Windows, or on macOS when the image folder can't clone files), it detaches it even if programs are using it, and those programs lose their open files and fail their writes." +
+					" A save from a clone or a quick copy doesn't detach the worktree, so --force changes nothing there.",
 			);
 		}
 		const saveOptions = {

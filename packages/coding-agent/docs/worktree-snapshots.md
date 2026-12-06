@@ -336,19 +336,19 @@ On macOS, Atomic saves your worktree at the end of each turn while it stays moun
 
 1. **Flush:** Atomic writes everything the worktree's volume still holds in memory to its disk image (`.sparseimage`) and waits until the image file is on disk.
 2. **Clone:** Atomic clones the image file beside it with an APFS clone (`clonefile`). A clone copies no data, because it shares the image's blocks, so it takes milliseconds: 12 ms on Apple silicon and 86 ms on an Intel Mac for a 1.1 GB image.
-3. **Diff:** Atomic compares where the clone and the base image store each block (`F_LOG2PHYS_EXT`). Blocks the two files share are unchanged, so Atomic reads only the blocks your work changed, writes them in the `BDIFFv1` format, uploads them, and then deletes the clone.
+3. **Diff:** Atomic compares where the clone and the cached base image store each block (`F_LOG2PHYS_EXT`). Blocks the two files share are unchanged, so Atomic reads only the blocks that differ, plus any region both files report as empty, which it checks reads as zeros. It writes the changed blocks in the `BDIFFv1` format, uploads them, and then deletes the clone. This needs the base cached on the same volume as the image, which the default folders are, because `init` and `restore` make each worktree image as a clone of that base. With `snapshots.baseCacheDir` on another volume, Atomic compares the two images' contents instead, which reads both in full.
 
 Your tools can keep writing while the save runs. The clone holds the worktree as it was at one instant, the way a power cut would leave a disk, and APFS opens it at its last consistent state when you restore it. This is the crash-consistent copy that [Amazon EBS snapshots](https://docs.aws.amazon.com/ebs/latest/userguide/ebs-creating-snapshot.html) make of a disk in use, and the same APFS clone that [Tart](https://github.com/cirruslabs/tart) uses to copy virtual machine disks. The diff follows [Cognition's blockdiff design](https://cognition.com/blog/blockdiff), which compares the block maps of two files instead of reading them; Atomic applies it to an APFS clone on macOS and to a reflink copy on Linux. A save never writes to the mounted image or inside the worktree.
 
 A restore on macOS starts from a clone of the cached base image too, so a worktree you restore keeps sharing the base's blocks and its next save stays fast.
 
-Turn-end saves need no setup: they're on when `snapshots.imageDir` and `snapshots.baseCacheDir` are on the same APFS volume. The default folders under `~/.atomic/agent` are on the startup disk, which is APFS. To confirm that turn-end saves are on for a worktree, run:
+Turn-end saves need no setup: they're on when `snapshots.imageDir` is on a volume that can clone files, as every APFS volume can. The default folders under `~/.atomic/agent` are on the startup disk, which is APFS. To confirm that turn-end saves are on for a worktree, run:
 
 ```bash
 atomic snapshots status --worktree "$HOME/work/REPO_NAME"
 ```
 
-Replace `REPO_NAME` with your worktree folder name. Confirm that the output includes `Turn-end snapshots: on`. The `Engine` line normally ends with `on apfs: metadata-only`. If it ends with `on apfs: content` instead, saves still run at every turn end and never detach the worktree, but each save reads the whole image to find what changed, and the save's report says why in `fallbackReason`.
+Replace `REPO_NAME` with your worktree folder name. Confirm that the output includes `Turn-end snapshots: on`. The `Engine` line normally ends with `on apfs: metadata-only`. If it ends with `on apfs: content` instead, or a save's report has a `fallbackReason`, saves still run at every turn end and never detach the worktree, but each save reads the whole image and its base to find what changed.
 
 When a turn-end save fails, for example because the clone fails, Atomic saves nothing for that turn, shows one notice per cause, and keeps working. The worktree is still saved when the session sleeps or closes, as it is on Windows; that save clones the image too, and detaches the worktree to save it only when the clone fails. A clone that a stopped save leaves behind is deleted by the next save.
 
