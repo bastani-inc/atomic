@@ -226,6 +226,12 @@ export type InteractiveEngineMessage =
 			 * answers the moves this names itself (#7111).
 			 */
 			viewport?: HostViewportFrame;
+			/**
+			 * This frame as several changes to frame `base`, in row order: each hunk's `count` rows of `lines` (and
+			 * `rowKeys`) take the place of its `remove` rows from its `at`. Sent instead of `splice` only to a host that
+			 * takes them (`frameHunks`).
+			 */
+			hunks?: FrameHunkFields[];
 	  }
 	| { type: "engine_custom_input_result"; componentId: string; requestId: number; handled: boolean }
 	| { type: "engine_custom_click_result"; componentId: string; ackId: number }
@@ -329,6 +335,13 @@ function parseEngineHostRenderSettings(value: unknown): EngineHostRenderSettings
 }
 
 /** The rows a frame sent as a change replaces in the frame it changes. */
+/** One of several runs of rows a frame sent as a change replaces in the frame it changes. */
+export interface FrameHunkFields {
+	readonly at: number;
+	readonly remove: number;
+	readonly count: number;
+}
+
 export interface FrameSplice {
 	readonly at: number;
 	readonly remove: number;
@@ -353,6 +366,8 @@ export type InteractiveEngineCommand =
 			colorDepth?: number;
 			/** The host applies frames sent as changes to the frame it holds (`base`, `splice`). */
 			frameDiffs?: true;
+			/** The host also applies frames sent as several changes at once (`hunks`). */
+			frameHunks?: true;
 			/**
 			 * The host owns the viewport of a component whose frames carry `viewport`. Such a component draws its whole
 			 * document only for a host that says so, and the rows that fit otherwise.
@@ -864,7 +879,7 @@ export function parseInteractiveEngineMessage(line: string): InteractiveEngineMe
 				Array.isArray(value.lines) &&
 				value.lines.every((entry) => typeof entry === "string") &&
 				// A change whose base or splice is unreadable is no frame at all: its rows alone are not the frame.
-				(value.base === undefined && value.splice === undefined
+				(value.base === undefined && value.splice === undefined && value.hunks === undefined
 					? true
 					: frameSpliceFields(value).base !== undefined)
 				? {
@@ -1020,12 +1035,30 @@ function viewportStateField(value: unknown): { viewport?: HostViewportState } {
 	return viewport === undefined ? {} : { viewport };
 }
 
-/** A frame's change fields, when they are whole: a base frame number and a splice inside it. */
-function frameSpliceFields(value: JsonObject): { base?: number; splice?: FrameSplice } {
+/**
+ * A frame's change fields, when they are whole: a base frame number and either one splice, or hunks in row order, each
+ * after the rows the one before it replaces, whose counts add up to the frame's rows.
+ */
+function frameSpliceFields(value: JsonObject): { base?: number; splice?: FrameSplice; hunks?: FrameHunkFields[] } {
+	if (!isCellCount(value.base)) return {};
 	const splice = value.splice;
-	if (!isCellCount(value.base) || !isJsonObject(splice) || !isCellCount(splice.at) || !isCellCount(splice.remove))
-		return {};
-	return { base: value.base, splice: { at: splice.at, remove: splice.remove } };
+	if (value.hunks === undefined) {
+		if (!isJsonObject(splice) || !isCellCount(splice.at) || !isCellCount(splice.remove)) return {};
+		return { base: value.base, splice: { at: splice.at, remove: splice.remove } };
+	}
+	if (splice !== undefined || !Array.isArray(value.hunks) || !Array.isArray(value.lines)) return {};
+	const hunks: FrameHunkFields[] = [];
+	let after = 0;
+	let rows = 0;
+	for (const hunk of value.hunks) {
+		if (!isJsonObject(hunk) || !isCellCount(hunk.at) || !isCellCount(hunk.remove) || !isCellCount(hunk.count))
+			return {};
+		if (hunk.at < after) return {};
+		after = hunk.at + hunk.remove;
+		rows += hunk.count;
+		hunks.push({ at: hunk.at, remove: hunk.remove, count: hunk.count });
+	}
+	return rows === value.lines.length ? { base: value.base, hunks } : {};
 }
 
 function layoutField(value: unknown): { layout?: TranscriptFrameLayout } {
@@ -1094,6 +1127,7 @@ export function parseInteractiveEngineCommand(line: string): InteractiveEngineCo
 			...(hostMode === undefined ? {} : { hostMode }),
 			...(value.frameDiffs === true ? { frameDiffs: true as const } : {}),
 			...(value.hostViewports === true ? { hostViewports: true as const } : {}),
+			...(value.frameHunks === true ? { frameHunks: true as const } : {}),
 			...(isJsonObject(value.held) && typeof value.held.stream === "string" && isCellCount(value.held.frame)
 				? { held: { stream: value.held.stream, frame: value.held.frame } }
 				: {}),

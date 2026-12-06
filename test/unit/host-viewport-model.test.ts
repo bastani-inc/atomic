@@ -6,6 +6,7 @@ import {
 	moveHostViewport,
 	paintHostViewport,
 	rebaseHostViewport,
+	rowsChangeOf,
 	SELECTED_ROW_PREFIX,
 	viewDocument,
 } from "../../packages/coding-agent/src/modes/interactive-engine/host-viewport.ts";
@@ -187,6 +188,16 @@ describe("host viewport", () => {
 				top: 6,
 				end: false,
 			});
+		});
+
+		test("a change sent as hunks replaces the rows from its first hunk's to its last's, as one splice would", () => {
+			const hunks = [
+				{ at: 5, remove: 2, count: 2 },
+				{ at: 13, remove: 6, count: 4 },
+			];
+			assert.deepEqual(rowsChangeOf(hunks), { at: 5, remove: 14, insert: 12 });
+			assert.deepEqual(rowsChangeOf([{ at: 3, remove: 1, count: 4 }]), { at: 3, remove: 1, insert: 4 });
+			assert.deepEqual(rowsChangeOf([]), { at: 0, remove: 0, insert: 0 });
 		});
 
 		test("the cursor keeps its item, or takes the item the change put in its place, or the last one", () => {
