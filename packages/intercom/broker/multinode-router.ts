@@ -5026,7 +5026,6 @@ export class MultiNodeRouter {
 		}
 		const { owner, frame } = decision;
 		const digest = crossNodeDigest(request.signature);
-		this.mayHaveSaved.add(request.clientMessage);
 		const enqueued = await this.state.outbox
 			.enqueue({
 				targetIdentity: owner.identity,
@@ -5052,6 +5051,9 @@ export class MultiNodeRouter {
 			this.fail(request, outboxFullReason(enqueued));
 			return;
 		}
+		// #4386: an enqueue that failed gave the question back, as a reply that left no row; one that wrote its row may
+		// deliver it from here on.
+		this.mayHaveSaved.add(request.clientMessage);
 		await this.answerExistingRow(request, { ...owner, groups: new Set(), gates: {} }, digest, enqueued.row);
 	}
 
