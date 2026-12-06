@@ -350,6 +350,82 @@ fn verify_open_file_segments(
 	Ok(SegmentCheck { size, matches: !failed.into_inner() && !has_byte_at(file, size, path)? })
 }
 
+/// Bytes of a file's 4 KiB blocks that [`block_digests`] hashes per thread, one run at a time.
+const BLOCK_DIGEST_RUN: u64 = 4 * 1024 * 1024;
+
+/// The SHA-256 of every 4 KiB block of the file at `path` from byte `start` to its end, the last block possibly
+/// partial, as concatenated 32-byte digests. Runs of blocks are hashed on up to `max_threads` threads
+/// (at most [`MAX_SEGMENT_THREADS`]); each digest depends only on its own block.
+pub fn block_digests(
+	path: &Path,
+	start: u64,
+	max_threads: usize,
+) -> Result<Vec<u8>, BlockdiffError> {
+	const BLOCK: u64 = 4096;
+	let file = File::open(path).map_err(|err| {
+		BlockdiffError::io(format!("Failed to open '{}' for block hashing", path.display()), err)
+	})?;
+	let size = file
+		.metadata()
+		.map_err(|err| BlockdiffError::io(format!("Failed to stat '{}'", path.display()), err))?
+		.len();
+	if start > size {
+		return Err(BlockdiffError::invalid_input(format!(
+			"block hashing starts at byte {start}, past the end of '{}' ({size} bytes)",
+			path.display()
+		)));
+	}
+	let blocks = (size - start).div_ceil(BLOCK);
+	let mut digests = vec![
+		0u8;
+		usize::try_from(blocks.saturating_mul(32)).map_err(|_| {
+			BlockdiffError::invalid_input("block digests exceed memory capacity")
+		})?
+	];
+	let blocks_per_run = BLOCK_DIGEST_RUN / BLOCK;
+	let runs = blocks.div_ceil(blocks_per_run);
+	let threads = max_threads
+		.clamp(1, MAX_SEGMENT_THREADS)
+		.min(std::thread::available_parallelism().map_or(1, usize::from))
+		.min(usize::try_from(runs).unwrap_or(usize::MAX).max(1));
+	let slots: Vec<Mutex<&mut [u8]>> =
+		digests.chunks_mut((blocks_per_run * 32) as usize).map(Mutex::new).collect();
+	let next = AtomicUsize::new(0);
+	let failed = AtomicBool::new(false);
+	let first_error: Mutex<Option<BlockdiffError>> = Mutex::new(None);
+	let hash_runs = || {
+		let mut buf = vec![0u8; BLOCK_DIGEST_RUN as usize];
+		loop {
+			let run = next.fetch_add(1, Ordering::Relaxed);
+			if run >= slots.len() || failed.load(Ordering::Relaxed) {
+				return;
+			}
+			let from = start + run as u64 * BLOCK_DIGEST_RUN;
+			let len = (size - from).min(BLOCK_DIGEST_RUN) as usize;
+			if let Err(error) = read_exact_at(&file, &mut buf[..len], from, path) {
+				failed.store(true, Ordering::Relaxed);
+				first_error.lock().unwrap_or_else(|poison| poison.into_inner()).get_or_insert(error);
+				return;
+			}
+			let mut slot = slots[run].lock().unwrap_or_else(|poison| poison.into_inner());
+			for (digest, block) in slot.chunks_mut(32).zip(buf[..len].chunks(BLOCK as usize)) {
+				digest.copy_from_slice(&<sha2::Sha256 as sha2::Digest>::digest(block));
+			}
+		}
+	};
+	std::thread::scope(|scope| {
+		for _ in 1..threads {
+			scope.spawn(hash_runs);
+		}
+		hash_runs();
+	});
+	if let Some(error) = first_error.into_inner().unwrap_or_else(|poison| poison.into_inner()) {
+		return Err(error);
+	}
+	drop(slots);
+	Ok(digests)
+}
+
 #[cfg(test)]
 mod tests {
 	use std::io::Write;
@@ -357,6 +433,26 @@ mod tests {
 	use sha2::{Digest, Sha256};
 
 	use super::*;
+
+	#[test]
+	fn block_digests_match_one_sha256_per_block_from_any_start_and_thread_count() {
+		let bytes: Vec<u8> = (0..(9 * 1024 * 1024 + 4096 * 3 + 17))
+			.map(|i: u32| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+			.collect();
+		let file = temp_file(&bytes);
+		for start in [0usize, 4096, 8192 + 100, bytes.len() - 17, bytes.len()] {
+			let expected: Vec<u8> =
+				bytes[start..].chunks(4096).flat_map(|b| Sha256::digest(b).to_vec()).collect();
+			for threads in [1, 3, 16] {
+				assert_eq!(
+					block_digests(file.path(), start as u64, threads).unwrap(),
+					expected,
+					"start {start} threads {threads}"
+				);
+			}
+		}
+		assert!(block_digests(file.path(), bytes.len() as u64 + 1, 4).is_err());
+	}
 
 	fn temp_file(bytes: &[u8]) -> tempfile_lite::TempFile {
 		let file = tempfile_lite::TempFile::new();
