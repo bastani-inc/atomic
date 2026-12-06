@@ -28,7 +28,9 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 	};
 });
 
-const { SnapshotError } = await import("../../packages/coding-agent/src/core/snapshots/index.js");
+const { SnapshotError, changeFolderCommand, commandInFolder, quoteShellWord } = await import(
+	"../../packages/coding-agent/src/core/snapshots/index.js"
+);
 const { saveSnapshotAtSessionEnd } = await import("../../packages/coding-agent/src/core/agent-session-snapshots.js");
 
 const tempDirs: string[] = [];
@@ -145,7 +147,7 @@ describe("the save a session makes when its person ends it", () => {
 		assert.equal(outcome?.report.saved, true);
 		assert.equal(
 			outcome?.notice,
-			`Your shell is still in the folder the worktree was detached from to save it; run \`cd "${cwd}"\` to see the worktree again.`,
+			`Your shell is still in the folder the worktree was detached from to save it; run \`${changeFolderCommand(cwd)}\` to see the worktree again.`,
 		);
 	});
 
@@ -169,7 +171,7 @@ describe("the save a session makes when its person ends it", () => {
 		const expected =
 			`The worktree snapshot was not saved when the session ended: Cannot unmount "${cwd}" because it is busy. ` +
 			"Active processes holding the mount: bash (4242). To save it, leave the worktree in your shell, then run " +
-			`\`cd ${dirname(cwd)} && atomic snapshots save --worktree ${cwd}\`.`;
+			`\`${commandInFolder(dirname(cwd), `atomic snapshots save --worktree ${cwd}`)}\`.`;
 		assert.equal(outcome?.notice, expected);
 		const events = snapshotEvents();
 		assert.equal(events.length, 1);
@@ -191,7 +193,9 @@ describe("the save a session makes when its person ends it", () => {
 		const outcome = await saveSnapshotAtSessionEnd(s);
 
 		assert.ok(
-			outcome?.notice?.endsWith(`\`cd ${dirname(cwd)} && atomic snapshots save --worktree "${cwd}"\`.`),
+			outcome?.notice?.endsWith(
+				`\`${commandInFolder(dirname(cwd), `atomic snapshots save --worktree ${quoteShellWord(cwd)}`)}\`.`,
+			),
 			outcome?.notice,
 		);
 	});

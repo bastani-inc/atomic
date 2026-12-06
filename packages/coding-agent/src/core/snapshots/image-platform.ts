@@ -721,13 +721,33 @@ function linuxCommandFailure(action: string, detail: string, cause?: unknown): S
 }
 
 /**
- * `value` as one word for the shell a person pastes a command into on `platform`: bare when that is safe, double-quoted
- * otherwise. On Windows a backslash stays as it is (cmd.exe and PowerShell take it literally, and cmd.exe would keep
- * single quotes as part of the word); elsewhere `"`, `\\`, `$` and backticks are escaped for a POSIX shell.
+ * `value` as one word for the shell a person pastes a command into on `platform`: bare when that is safe, otherwise
+ * quoted so the shell takes it literally. Windows commands are for PowerShell (Windows PowerShell 5.1 and PowerShell 7),
+ * where a single-quoted word is literal, `$` and backticks included, and a `'` inside it is doubled. Elsewhere it is a
+ * POSIX shell's double-quoted word with `"`, `\\`, `$` and backticks escaped.
  */
 export function quoteShellWord(value: string, platform: NodeJS.Platform = process.platform): string {
-	if (platform === "win32") return /^[\w./\\:@=+~-]+$/u.test(value) ? value : `"${value.replace(/"/gu, '""')}"`;
+	if (platform === "win32") {
+		return /^[\w.\\/:][\w.\\/:-]*$/u.test(value) ? value : `'${value.replace(/'/gu, "''")}'`;
+	}
 	return /^[\w./:@=+-]+$/u.test(value) ? value : `"${value.replace(/(["\\$`])/gu, "\\$1")}"`;
+}
+
+/**
+ * The command that makes `folder` the shell's current folder: `cd DIR`, or on Windows PowerShell's
+ * `Set-Location -LiteralPath`, which also changes the drive and takes `[` and `]` in a name literally.
+ */
+export function changeFolderCommand(folder: string, platform: NodeJS.Platform = process.platform): string {
+	const word = quoteShellWord(folder, platform);
+	return platform === "win32" ? `Set-Location -LiteralPath ${word}` : `cd ${word}`;
+}
+
+/**
+ * `command` run from `folder`: `cd DIR && COMMAND`, or on Windows `Set-Location -LiteralPath 'DIR'; COMMAND`, because
+ * Windows PowerShell 5.1 has no `&&`.
+ */
+export function commandInFolder(folder: string, command: string, platform: NodeJS.Platform = process.platform): string {
+	return `${changeFolderCommand(folder, platform)}${platform === "win32" ? ";" : " &&"} ${command}`;
 }
 
 /**

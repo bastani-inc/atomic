@@ -24,6 +24,8 @@ import {
 	type AgentSessionCloseOptions,
 	type AgentSessionSnapshotsHandle,
 	ancestorProcessIds,
+	changeFolderCommand,
+	commandInFolder,
 	isLegacySnapshotEntry,
 	LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
 	lowDiskSpaceNotice,
@@ -430,7 +432,7 @@ export async function closeSessionWithSnapshots(
 function sessionEndSaveFailedNotice(cwd: string, error: SnapshotError): string {
 	const notice = `The worktree snapshot was not saved when the session ended: ${error.message}`;
 	if (error.code !== "busy") return notice;
-	return `${notice} To save it, leave the worktree in your shell, then run \`cd ${quoteShellWord(dirname(cwd))} && atomic snapshots save --worktree ${quoteShellWord(cwd)}\`.`;
+	return `${notice} To save it, leave the worktree in your shell, then run \`${commandInFolder(dirname(cwd), `atomic snapshots save --worktree ${quoteShellWord(cwd)}`)}\`.`;
 }
 
 /**
@@ -494,7 +496,7 @@ export async function saveSnapshotAtSessionEnd(
 		return report.forcedWhileInUse?.length
 			? {
 					report,
-					notice: `Your shell is still in the folder the worktree was detached from to save it; run \`cd ${quoteShellWord(internal._cwd)}\` to see the worktree again.`,
+					notice: `Your shell is still in the folder the worktree was detached from to save it; run \`${changeFolderCommand(internal._cwd)}\` to see the worktree again.`,
 				}
 			: { report };
 	}

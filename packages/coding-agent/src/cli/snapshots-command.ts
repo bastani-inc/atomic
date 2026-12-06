@@ -26,6 +26,8 @@ import {
 } from "../core/snapshot-storage/index.js";
 import { verifyLocalBaseCache } from "../core/snapshots/base-image.js";
 import {
+	changeFolderCommand,
+	commandInFolder,
 	ensureSnapshotBase,
 	forkSnapshot,
 	formatBytesHuman,
@@ -266,7 +268,7 @@ function commandFromOutside(subcommand: string, args: readonly string[], dirFlag
 		.map((arg) => quoteShellWord(arg))
 		.join(" ");
 	const command = `${APP_NAME} snapshots ${subcommand}${rest ? ` ${rest}` : ""} ${dirFlag} ${quoteShellWord(worktree)}`;
-	return `cd ${quoteShellWord(dirname(worktree))} && ${command}`;
+	return commandInFolder(dirname(worktree), command);
 }
 
 function untrustedProjectMessage(): string {
@@ -983,7 +985,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 		const shellInside = mountCoversShell(context.cwd);
 		if (shellInside !== undefined) {
 			errOut(
-				`Error: Atomic would mount the worktree image over ${shellInside}, the folder your shell is in. Your shell would keep showing the empty folder underneath, and edits made there would never be saved. Run it from another folder instead: \`cd .. && ${APP_NAME} snapshots init --base ${baseId} --worktree ${context.cwd}\`, then \`cd ${context.cwd}\`.`,
+				`Error: Atomic would mount the worktree image over ${shellInside}, the folder your shell is in. Your shell would keep showing the empty folder underneath, and edits made there would never be saved. Run it from another folder instead: \`${commandInFolder(dirname(context.cwd), `${APP_NAME} snapshots init --base ${quoteShellWord(baseId)} --worktree ${quoteShellWord(context.cwd)}`)}\`, then \`${changeFolderCommand(context.cwd)}\`.`,
 			);
 			return 1;
 		}
@@ -1669,7 +1671,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				const covered = mountCoversShell(intoDir ?? context.cwd);
 				if (covered !== undefined) {
 					out(
-						`Run \`cd "${covered}"\` before you edit: your shell is still in the folder the restored image now covers.`,
+						`Run \`${changeFolderCommand(covered)}\` before you edit: your shell is still in the folder the restored image now covers.`,
 					);
 				}
 				return 0;

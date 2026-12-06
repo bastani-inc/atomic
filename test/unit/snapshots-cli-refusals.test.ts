@@ -208,7 +208,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 				stderr.join("\n"),
 				/^Error: Atomic would mount the worktree image over .*, the folder your shell is in\./,
 			);
-			assert.match(stderr.join("\n"), /`cd \.\. && atomic snapshots init --base b1 --worktree .*`, then `cd .*`\.$/);
+			assert.match(stderr.join("\n"), /`cd \S+ && atomic snapshots init --base b1 --worktree .*`, then `cd .*`\.$/);
 		},
 	);
 
