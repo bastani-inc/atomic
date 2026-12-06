@@ -33,7 +33,7 @@ import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:
 import { constants as fsConstants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { userInfo } from "node:os";
-import { quoteShellWord } from "../../utils/shell-word.js";
+import { quoteShellWord } from "../../utils/shell-word.ts";
 import {
 	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
 	SnapshotConfigError,
