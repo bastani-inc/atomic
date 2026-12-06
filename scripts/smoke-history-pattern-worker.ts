@@ -3,15 +3,22 @@
  * than on the thread that runs the engine. The source build and the compiled binary load the native search engine and
  * the worker script differently, so a test of the source build alone cannot show the binary does the same.
  *
- * The script writes a store of one session whose text keeps the regex engine off its fast path, runs
- * `atomic storage search-session` on it, and reads each thread's CPU time from /proc while the search runs. Matching
- * the whole session takes over a second of CPU; the check passes when the threads named `Worker` used more of it than
- * the main thread did.
+ * The script searches one session whose text keeps the regex engine off its fast path, twice:
+ *
+ * - with `atomic storage search-session` on a store file that holds the session;
+ * - from an extension in Atomic's engine, after the native search engine's package is registered as a runtime module,
+ *   as Atomic registers its own packages once a built-in extension loads. Resolving the package then answers with its
+ *   name instead of its file, which no pattern worker can load (#7111). The command above loads no extension, so it
+ *   never meets that.
+ *
+ * For each search it reads the CPU time of each of the process's threads from /proc while the search runs. Matching the
+ * whole session takes over a second of CPU; a check passes when the threads named `Worker` used more of it than the
+ * main thread did.
  *
  * Usage: bun run scripts/smoke-history-pattern-worker.ts <path-to-atomic-binary>
  */
-import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { type ChildProcess, spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -20,13 +27,21 @@ const LINES_PER_ENTRY = 2_000;
 /** Text with a non-ASCII letter: the pattern's word boundary then takes the regex engine's slower path. */
 const LINE = "lörem ipsum dolor 12345\n";
 const PATTERN = "\\w+\\b \\d{7}q";
-const MATCH = `history://sessions/slow:${ENTRIES}: code 1234567q`;
+const SESSION_ID = "slow";
+const MATCH = `history://sessions/${SESSION_ID}:${ENTRIES}: code 1234567q`;
+const BASE = Date.parse("2026-11-01T00:00:00.000Z");
+const STORAGE = resolve(import.meta.dir, "..", "packages/coding-agent/src/core/storage");
 const SAMPLE_MS = 20;
 const TIMEOUT_MS = 120_000;
 
 interface ThreadTime {
 	readonly name: string;
 	readonly ticks: number;
+}
+
+interface SearchTimes {
+	readonly mainMs: number;
+	readonly workerMs: number;
 }
 
 /** Each live thread's CPU time in clock ticks (user + system), read from /proc/<pid>/task/<tid>/stat. */
@@ -50,32 +65,193 @@ function threadTimes(pid: number): Map<string, ThreadTime> {
 	return times;
 }
 
+/** The CPU time each thread of `pid` used from `from` to `to`, the last time each was seen, split as main and workers. */
+function searchTimes(
+	pid: number,
+	from: ReadonlyMap<string, ThreadTime>,
+	to: ReadonlyMap<string, ThreadTime>,
+): SearchTimes {
+	const msPerTick = 1000 / 100;
+	let mainMs = 0;
+	let workerMs = 0;
+	for (const [tid, { name, ticks }] of to) {
+		const used = (ticks - (from.get(tid)?.ticks ?? 0)) * msPerTick;
+		if (tid === String(pid)) mainMs += used;
+		else if (name === "Worker") workerMs += used;
+	}
+	return { mainMs, workerMs };
+}
+
+async function sessionHeader(cwd: string) {
+	const { SESSION_FORMAT_VERSION } = await import(join(STORAGE, "session/types.ts"));
+	return { id: SESSION_ID, version: SESSION_FORMAT_VERSION, createdAt: new Date(BASE).toISOString(), cwd };
+}
+
+function sessionEntries() {
+	return Array.from({ length: ENTRIES }, (_, index) => ({
+		type: "message",
+		id: `e${index + 1}`,
+		parentId: index === 0 ? null : `e${index}`,
+		timestamp: new Date(BASE + (index + 1) * 1000).toISOString(),
+		message: {
+			role: "user",
+			content: `${index + 1 === ENTRIES ? "code 1234567q\n" : ""}${LINE.repeat(LINES_PER_ENTRY)}`,
+			timestamp: BASE + (index + 1) * 1000,
+		},
+	}));
+}
+
 async function createStore(file: string, cwd: string): Promise<void> {
-	const root = resolve(import.meta.dir, "..", "packages/coding-agent/src/core/storage");
-	const { openNodeSqliteDatabase } = await import(join(root, "node-sqlite.ts"));
-	const { SqlSessionStore } = await import(join(root, "session/sql-session-store.ts"));
-	const { SESSION_FORMAT_VERSION } = await import(join(root, "session/types.ts"));
-	const base = Date.parse("2026-11-01T00:00:00.000Z");
+	const { openNodeSqliteDatabase } = await import(join(STORAGE, "node-sqlite.ts"));
+	const { SqlSessionStore } = await import(join(STORAGE, "session/sql-session-store.ts"));
 	const raw = await openNodeSqliteDatabase(file);
 	const store = await SqlSessionStore.open(raw);
 	try {
-		await store.create(
-			{ id: "slow", version: SESSION_FORMAT_VERSION, createdAt: new Date(base).toISOString(), cwd },
-			Array.from({ length: ENTRIES }, (_, index) => ({
-				type: "message",
-				id: `e${index + 1}`,
-				parentId: null,
-				timestamp: new Date(base + (index + 1) * 1000).toISOString(),
-				message: {
-					role: "user",
-					content: `${index + 1 === ENTRIES ? "code 1234567q\n" : ""}${LINE.repeat(LINES_PER_ENTRY)}`,
-					timestamp: base + (index + 1) * 1000,
-				},
-			})),
-		);
+		await store.create(await sessionHeader(cwd), sessionEntries());
 	} finally {
 		await store.close();
 		await raw.close();
+	}
+}
+
+/** An extension that, when its session starts, searches the session and says when it starts and what it found. */
+function searchExtension(resultFile: string): string {
+	return `import { appendFileSync } from "node:fs";
+import { createRequire } from "node:module";
+
+const RESULT = ${JSON.stringify(resultFile)};
+const write = (record) => appendFileSync(RESULT, JSON.stringify(record) + "\\n");
+
+export default function (atomic) {
+	// Register the native search engine's package as a runtime module, as Atomic does with its own packages once a
+	// built-in extension loads, so the search below meets what a search in such a session meets.
+	const natives = createRequire("file://" + process.execPath)("@bastani/atomic-natives");
+	Bun.plugin({
+		name: "pattern-worker-smoke",
+		setup(build) {
+			build.module("@bastani/atomic-natives", () => ({ exports: natives, loader: "object" }));
+		},
+	});
+	atomic.on("session_start", async (_event, ctx) => {
+		write({ phase: "start", pid: process.pid });
+		try {
+			const text = await ctx.internalResourceRouter.search(${JSON.stringify(`history://sessions/${SESSION_ID}`)}, {
+				pattern: ${JSON.stringify(PATTERN)},
+				ignoreCase: false,
+				literal: false,
+				contextBefore: 0,
+				contextAfter: 0,
+			});
+			write({ phase: "done", text: String(text) });
+		} catch (error) {
+			write({ phase: "done", error: String(error?.stack ?? error) });
+		}
+	});
+}
+`;
+}
+
+function collectOutput(child: ChildProcess): () => string {
+	let output = "";
+	child.stdout?.on("data", (chunk: Buffer) => {
+		output += chunk.toString("utf8");
+	});
+	child.stderr?.on("data", (chunk: Buffer) => {
+		output += chunk.toString("utf8");
+	});
+	return () => output;
+}
+
+/** `close` comes after the process exits and its output streams end; a binary that could not start emits `error`. */
+function exitCode(child: ChildProcess): Promise<number | null> {
+	return new Promise<number | null>((done, fail) => {
+		child.once("error", fail);
+		child.once("close", (code) => done(code));
+	});
+}
+
+async function searchWithCommand(binary: string, dir: string, home: string): Promise<SearchTimes> {
+	const file = join(dir, "sessions.sqlite");
+	await createStore(file, dir);
+	const child = spawn(binary, ["storage", "search-session", file, SESSION_ID, PATTERN], {
+		cwd: dir,
+		env: { ...process.env, HOME: home, USERPROFILE: home, ATOMIC_OFFLINE: "1", ATOMIC_TELEMETRY: "0" },
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	const output = collectOutput(child);
+	const last = new Map<string, ThreadTime>();
+	const sampler = setInterval(() => {
+		if (child.pid === undefined) return;
+		for (const [tid, time] of threadTimes(child.pid)) last.set(tid, time);
+	}, SAMPLE_MS);
+	const timeout = setTimeout(() => child.kill("SIGKILL"), TIMEOUT_MS);
+	const code = await exitCode(child).finally(() => {
+		clearInterval(sampler);
+		clearTimeout(timeout);
+	});
+	if (code !== 0 || !output().includes(MATCH)) {
+		throw new Error(`The search exited ${code} without the expected match ${JSON.stringify(MATCH)}:\n${output()}`);
+	}
+	return searchTimes(child.pid!, new Map(), last);
+}
+
+async function searchInEngine(binary: string, dir: string, home: string): Promise<SearchTimes> {
+	const env = { ...process.env, HOME: home, USERPROFILE: home, ATOMIC_OFFLINE: "1", ATOMIC_TELEMETRY: "0" };
+	const exported = join(dir, "session.jsonl");
+	writeFileSync(
+		exported,
+		`${[{ type: "session", ...(await sessionHeader(dir)) }, ...sessionEntries()].map((line) => JSON.stringify(line)).join("\n")}\n`,
+	);
+	const importer = spawn(binary, ["--import", exported], { cwd: dir, env, stdio: ["ignore", "pipe", "pipe"] });
+	const imported = collectOutput(importer);
+	const importCode = await exitCode(importer);
+	if (importCode !== 0) throw new Error(`Importing the session exited ${importCode}:\n${imported()}`);
+
+	const resultFile = join(dir, "engine-search.jsonl");
+	const extensions = join(home, ".atomic", "agent", "extensions");
+	mkdirSync(extensions, { recursive: true });
+	writeFileSync(join(extensions, "pattern-worker-smoke.js"), searchExtension(resultFile));
+	const child = spawn(binary, ["--mode", "rpc"], { cwd: dir, env, stdio: ["pipe", "pipe", "pipe"] });
+	const output = collectOutput(child);
+	const records = (): { phase: string; pid?: number; text?: string; error?: string }[] =>
+		existsSync(resultFile)
+			? readFileSync(resultFile, "utf8")
+					.split("\n")
+					.filter(Boolean)
+					.map((line) => JSON.parse(line))
+			: [];
+	let engine: number | undefined;
+	let from: Map<string, ThreadTime> | undefined;
+	const last = new Map<string, ThreadTime>();
+	const sampler = setInterval(() => {
+		const seen = records();
+		engine ??= seen.find((record) => record.phase === "start")?.pid;
+		if (engine === undefined) return;
+		for (const [tid, time] of threadTimes(engine)) last.set(tid, time);
+		from ??= new Map(last);
+		// The engine ends once its input does, after its session's handlers have run.
+		if (seen.some((record) => record.phase === "done")) child.stdin?.end();
+	}, SAMPLE_MS);
+	const timeout = setTimeout(() => child.kill("SIGKILL"), TIMEOUT_MS);
+	const code = await exitCode(child).finally(() => {
+		clearInterval(sampler);
+		clearTimeout(timeout);
+	});
+	const done = records().find((record) => record.phase === "done");
+	if (!done?.text?.includes(MATCH)) {
+		throw new Error(
+			`The engine's search, exited ${code}, did not find ${JSON.stringify(MATCH)}: ${JSON.stringify(done)}\n${output()}`,
+		);
+	}
+	return searchTimes(engine!, from ?? new Map(), last);
+}
+
+function check(label: string, { mainMs, workerMs }: SearchTimes): void {
+	console.log(`${label}: main thread ${mainMs} ms, worker threads ${workerMs} ms of CPU.`);
+	if (workerMs <= mainMs) {
+		throw new Error(
+			`${label}: the binary matched the slow pattern on its main thread: ${mainMs} ms there, ${workerMs} ms on worker threads.`,
+		);
 	}
 }
 
@@ -90,49 +266,12 @@ async function main(): Promise<void> {
 	}
 	const dir = mkdtempSync(join(tmpdir(), "atomic-pattern-worker-smoke-"));
 	try {
-		const home = join(dir, "home");
-		mkdirSync(home);
-		const file = join(dir, "sessions.sqlite");
-		await createStore(file, dir);
-		const child = spawn(resolve(binary), ["storage", "search-session", file, "slow", PATTERN], {
-			cwd: dir,
-			env: { ...process.env, HOME: home, USERPROFILE: home, ATOMIC_OFFLINE: "1", ATOMIC_TELEMETRY: "0" },
-			stdio: ["ignore", "pipe", "pipe"],
-		});
-		let output = "";
-		child.stdout.on("data", (chunk: Buffer) => {
-			output += chunk.toString("utf8");
-		});
-		child.stderr.on("data", (chunk: Buffer) => {
-			output += chunk.toString("utf8");
-		});
-		const last = new Map<string, ThreadTime>();
-		const sampler = setInterval(() => {
-			if (child.pid === undefined) return;
-			for (const [tid, time] of threadTimes(child.pid)) last.set(tid, time);
-		}, SAMPLE_MS);
-		const timeout = setTimeout(() => child.kill("SIGKILL"), TIMEOUT_MS);
-		// `close` comes after the process exits and its output streams end; a binary that could not start emits `error`.
-		const code = await new Promise<number | null>((done, fail) => {
-			child.once("error", fail);
-			child.once("close", (exitCode) => done(exitCode));
-		}).finally(() => {
-			clearInterval(sampler);
-			clearTimeout(timeout);
-		});
-		if (code !== 0 || !output.includes(MATCH)) {
-			throw new Error(`The search exited ${code} without the expected match ${JSON.stringify(MATCH)}:\n${output}`);
-		}
-		const msPerTick = 1000 / 100;
-		const mainMs = (last.get(String(child.pid))?.ticks ?? 0) * msPerTick;
-		let workerMs = 0;
-		for (const { name, ticks } of last.values()) if (name === "Worker") workerMs += ticks * msPerTick;
-		console.log(`Main thread ${mainMs} ms, worker threads ${workerMs} ms of CPU.`);
-		if (workerMs <= mainMs) {
-			throw new Error(
-				`The binary matched the slow pattern on its main thread: ${mainMs} ms there, ${workerMs} ms on worker threads.`,
-			);
-		}
+		const commandHome = join(dir, "home");
+		mkdirSync(commandHome);
+		check("atomic storage search-session", await searchWithCommand(resolve(binary), dir, commandHome));
+		const engineHome = join(dir, "engine-home");
+		mkdirSync(engineHome);
+		check("A search in the engine", await searchInEngine(resolve(binary), dir, engineHome));
 		console.log("The binary matched the slow pattern on a pattern worker.");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
