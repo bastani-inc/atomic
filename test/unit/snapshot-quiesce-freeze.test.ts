@@ -588,6 +588,58 @@ describe("pausing and trimming on a real XFS mount", () => {
 	);
 });
 
+describe("a save that keeps a Linux worktree mounted", () => {
+	test.skipIf(!canMountXfs || spawnSync("which", ["fstrim"], { stdio: "ignore" }).status !== 0)(
+		"trims its image first only when deleted files take a lot of room in it",
+		async () => {
+			const root = makeTempDir("atomic-wasteful-image-", xfsRoot);
+			const controller = createDefaultMountController("linux");
+			const imagePath = join(root, "worktree.img");
+			const mountPoint = join(root, "wt");
+			await controller.createImage!({ imagePath, sizeBytes: 1024 * 1024 * 1024, format: "xfs-raw" });
+			mkdirSync(mountPoint);
+			await controller.mount({ imagePath, mountPoint, format: "xfs-raw" });
+			const context = {
+				imagePath,
+				mountPoint,
+				format: "xfs-raw" as const,
+				chain: "waste",
+				generation: 1,
+				baseId: "b",
+			};
+			const save = () =>
+				withQuiescedImage(
+					controller,
+					context,
+					{ releaseMount: false, keepMountedAfterSave: true },
+					async (target) => target.path,
+				);
+			const writeAndDelete = (megabytes: number) => {
+				writeFileSync(join(mountPoint, "deleted.bin"), Buffer.alloc(megabytes * 1024 * 1024, 7));
+				spawnSync("sync");
+				rmSync(join(mountPoint, "deleted.bin"));
+				spawnSync("sync");
+			};
+			try {
+				writeAndDelete(32);
+				const littleWaste = statSync(imagePath).blocks;
+				await save();
+				assert.ok(statSync(imagePath).blocks >= littleWaste, "a little waste is left alone");
+
+				writeAndDelete(400);
+				const muchWaste = statSync(imagePath).blocks;
+				await save();
+				assert.ok(
+					statSync(imagePath).blocks * 512 < muchWaste * 512 - 300 * 1024 * 1024,
+					"blocks of a large deleted file are trimmed out before the copy",
+				);
+			} finally {
+				await controller.unmount({ imagePath, mountPoint, format: "xfs-raw" });
+			}
+		},
+	);
+});
+
 describe("the built-in Linux checkpoint on a real XFS mount", () => {
 	test.skipIf(!canMountXfs)(
 		"hands back a read-only copy of the worktree's image and removes it on release",

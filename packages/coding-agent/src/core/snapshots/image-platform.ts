@@ -2776,6 +2776,7 @@ export async function withQuiescedImage<T>(
 	// A save that may detach (a release save, such as the one that ends a session) trims the worktree's free space
 	// once, also where a quick copy keeps it mounted, so blocks of deleted files stop growing the image.
 	if (options.allowDetach) await trimLinuxWorktree(context);
+	else await trimLinuxWorktreeIfWasteful(context);
 	const hasFreeze = typeof controller.freeze === "function" && typeof controller.thaw === "function";
 	let quickCopy: QuickImageCopyProbe | undefined;
 	if (hasFreeze || typeof controller.checkpoint === "function") {
@@ -2853,6 +2854,25 @@ async function trimLinuxWorktree(context: SnapshotCheckpointContext): Promise<vo
 	} finally {
 		await root.close().catch(() => {});
 	}
+}
+
+/** How much more room the image takes than its file system uses before a save that keeps it mounted trims it first. */
+const TRIM_WHEN_FREED_BYTES = 256 * 1024 * 1024;
+
+/**
+ * Trims a Linux worktree before a save that keeps it mounted when its image holds much more than its file system uses:
+ * blocks of files deleted inside it, which would otherwise be read and stored as changed (for example a large file
+ * deleted after a save failed for its size). Without that much waste no privileged call runs.
+ */
+async function trimLinuxWorktreeIfWasteful(context: SnapshotCheckpointContext): Promise<void> {
+	if (process.platform !== "linux") return;
+	const [image, fileSystem] = await Promise.all([
+		lstat(context.imagePath).catch(() => undefined),
+		statfs(context.mountPoint).catch(() => undefined),
+	]);
+	if (image === undefined || fileSystem === undefined) return;
+	const used = (fileSystem.blocks - fileSystem.bfree) * fileSystem.bsize;
+	if (image.blocks * 512 - used >= TRIM_WHEN_FREED_BYTES) await trimLinuxWorktree(context);
 }
 
 /**
