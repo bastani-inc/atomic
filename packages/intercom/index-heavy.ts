@@ -101,7 +101,7 @@ import {
 } from "./incoming-message-delivery.js";
 import { busySessionDeliveryOptions, InboundIdleQueue, planIdleBatch } from "./inbound-idle-queue.js";
 import {
-  consumedIntercomMessageIds,
+  ConsumedIntercomMessages,
   DurableInbox,
   INTERCOM_INBOX_ENTRY,
   INTERCOM_INBOX_HANDLED_ENTRY,
@@ -379,8 +379,10 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
       return [];
     }
   }
-  // #3761: a message counts as shown once its `intercom_message` card is on the session branch.
-  const pendingIdleMessages = new InboundIdleQueue(() => consumedIntercomMessageIds(sessionBranch()));
+  // #3761: a message counts as shown once its `intercom_message` card is on the session branch. Asked for every arriving
+  // message, so the branch is followed as it grows instead of read whole each time.
+  const shownMessages = new ConsumedIntercomMessages(() => runtimeContext?.sessionManager);
+  const pendingIdleMessages = new InboundIdleQueue(() => shownMessages.ids());
   /** Every path that writes an arriving message to the session takes its place here, in arrival order. */
   const inboundOrder = new InboundAdmissionOrder();
   /** Whether this session is saved, so it can be resumed: anything but an in-memory (`--no-session`) store. */
