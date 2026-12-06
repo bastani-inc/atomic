@@ -1280,8 +1280,9 @@ function deviceNumbers(dev: bigint): { readonly major: bigint; readonly minor: b
 /**
  * The loop devices this container was given, each with whether the host uses it. A `/dev/loopN` name proves nothing
  * (a container's device mappings can rename a device, and a plain file can have that name), so each must be a block
- * device, and its device number is looked up in the host's `/sys/dev/block`. There, a loop device in use has a backing
- * file and one not in use has none. `busy` is `undefined` when sysfs doesn't show it as a loop device, or can't be read.
+ * device, and its device number is looked up in the host's `/sys/dev/block`. There, a loop device in use has a
+ * `loop/backing_file`. One not in use has no `loop` folder at all, the same as a block device that isn't a loop device,
+ * so anything but a backing file leaves `busy` `undefined`: only devices all shown in use count as all in use.
  */
 async function containerLoopDevices(): Promise<readonly { readonly index: number; readonly busy?: boolean }[]> {
 	const names = await readdir("/dev").catch(() => [] as string[]);
@@ -1292,17 +1293,9 @@ async function containerLoopDevices(): Promise<readonly { readonly index: number
 		const device = await stat(`/dev/${name}`, { bigint: true }).catch(() => undefined);
 		if (device === undefined || !device.isBlockDevice()) continue;
 		const { major, minor } = deviceNumbers(device.rdev);
-		const loopDir = `/sys/dev/block/${major}:${minor}/loop`;
-		const busy = await readFile(`${loopDir}/backing_file`, "utf8").then(
+		const busy = await readFile(`/sys/dev/block/${major}:${minor}/loop/backing_file`, "utf8").then(
 			(backing) => (backing.trim() !== "" ? true : undefined),
-			async (error: NodeJS.ErrnoException) =>
-				error.code === "ENOENT" &&
-				(await stat(loopDir).then(
-					(folder) => folder.isDirectory(),
-					() => false,
-				))
-					? false
-					: undefined,
+			() => undefined,
 		);
 		loops.push({ index: Number(index), ...(busy !== undefined ? { busy } : {}) });
 	}

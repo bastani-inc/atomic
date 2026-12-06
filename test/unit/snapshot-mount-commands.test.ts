@@ -41,12 +41,12 @@ const sysBlock = vi.hoisted(() => ({
 
 /**
  * While a test sets them: the `/dev/loopN` entries a container seems to have (a block device with its major and minor
- * numbers, or a plain file of that name), and what the host's `/sys/dev/block/MAJOR:MINOR/loop` shows for each device
- * number (a backing file when in use, `unbound` when not, or an error code). A number not listed has no sysfs entry.
+ * numbers, or a plain file of that name), and the host's `/sys/dev/block/MAJOR:MINOR/loop/backing_file` for each device
+ * number in use (or an error code reading it). As in Linux, a loop device not in use has no `loop` folder: not listed.
  */
 const devFolder = vi.hoisted(() => ({
 	loops: undefined as Record<string, { block: [number, number] } | { file: true }> | undefined,
-	sysfs: {} as Record<string, { backing: string } | "unbound" | { code: string }>,
+	sysfs: {} as Record<string, { backing: string } | { code: string }>,
 }));
 
 // The commands run through fake tools, so the Linux controller's host check must see a host that can loop-mount images
@@ -72,11 +72,11 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 		if (sys === null) return undefined;
 		const entry = devFolder.sysfs[sys[1]!];
 		if (entry === undefined) return notFound(path);
-		if (typeof entry === "object" && "code" in entry) {
+		if ("code" in entry) {
 			return Promise.reject(Object.assign(new Error(`${entry.code}: ${path}`), { code: entry.code }));
 		}
 		if (sys[2] === undefined) return Promise.resolve({ isDirectory: () => true, isBlockDevice: () => false });
-		return entry === "unbound" ? notFound(path) : Promise.resolve(`${entry.backing}\n`);
+		return Promise.resolve(`${entry.backing}\n`);
 	};
 	const stat = ((path: Parameters<typeof actual.stat>[0], ...rest: unknown[]) =>
 		containerDevice(String(path)) ??
@@ -396,9 +396,10 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 				controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
 				snapshotErrorWith("privileges", someHave("/dev/loop0 to /dev/loop1")),
 			);
-			// One the host shows not in use, among devices that aren't in a row.
+			// One the host doesn't use, among devices that aren't in a row: Linux shows it with no `loop` folder, which
+			// can't be told from a device that isn't a loop device, so it isn't counted as in use.
 			devFolder.loops = { loop0: { block: [7, 0] }, loop2: { block: [7, 2] } };
-			devFolder.sysfs = { "7:0": { backing: "/var/lib/images/a.img" }, "7:2": "unbound" };
+			devFolder.sysfs = { "7:0": { backing: "/var/lib/images/a.img" } };
 			await assert.rejects(
 				controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
 				snapshotErrorWith("privileges", someHave("/dev/loop0, /dev/loop2")),
