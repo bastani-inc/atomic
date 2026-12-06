@@ -3,6 +3,9 @@ import { test } from "vitest";
 // The setup-hook failure contract executes a bash-shebang script directly,
 // which Windows cannot spawn; the error-path contract runs on unix jobs.
 const unixTest = process.platform === "win32" ? test.skip : test;
+// Each launch and its cleanup start about 14 git processes. On loaded Windows CI these tests took 5-8 s at the median
+// and up to 11.8 s; the same per-process tail took the ~45-process worktree-release tests past 30 s.
+const REPEATED_LAUNCH_TIMEOUT_MS = 60_000;
 
 import assert from "node:assert/strict";
 import {
@@ -87,114 +90,166 @@ test("worktrees in a repository without an origin remote are created without ask
 	}
 });
 
-test("a repository whose origin/HEAD is not set asks its remote for the default branch once per session", async () => {
-	const { root, repo } = await createRepository();
-	const remote = join(root, "origin.git");
-	const setups: Awaited<ReturnType<typeof createSubagentWorktrees>>[] = [];
-	try {
-		await runGitChecked(root, ["init", "--bare", "-b", "main", remote]);
-		await runGitChecked(repo, ["remote", "add", "origin", remote]);
-		// A remote added to an existing repository has no origin/HEAD: only a clone, or a fetch that is allowed to, sets it.
-		await runGitChecked(repo, ["config", "remote.origin.followRemoteHEAD", "never"]);
-		await runGitChecked(repo, ["push", "-q", "origin", "main"]);
-		await runGitChecked(repo, ["fetch", "-q", "origin"]);
-		const defaultBranchCommit = (await runGitChecked(repo, ["rev-parse", "origin/main"])).trim();
-		// The checkout moves past the remote's default branch, so a base taken from HEAD would differ.
-		await runGitChecked(repo, ["commit", "--no-gpg-sign", "--allow-empty", "-m", "local"]);
-		assert.equal((await runGit(repo, ["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])).status, 1);
+test(
+	"a repository whose origin/HEAD is not set asks its remote for the default branch once per session",
+	async () => {
+		const { root, repo } = await createRepository();
+		const remote = join(root, "origin.git");
+		const setups: Awaited<ReturnType<typeof createSubagentWorktrees>>[] = [];
+		try {
+			await runGitChecked(root, ["init", "--bare", "-b", "main", remote]);
+			await runGitChecked(repo, ["remote", "add", "origin", remote]);
+			// A remote added to an existing repository has no origin/HEAD: only a clone, or a fetch that is allowed to, sets it.
+			await runGitChecked(repo, ["config", "remote.origin.followRemoteHEAD", "never"]);
+			await runGitChecked(repo, ["push", "-q", "origin", "main"]);
+			await runGitChecked(repo, ["fetch", "-q", "origin"]);
+			const defaultBranchCommit = (await runGitChecked(repo, ["rev-parse", "origin/main"])).trim();
+			// The checkout moves past the remote's default branch, so a base taken from HEAD would differ.
+			await runGitChecked(repo, ["commit", "--no-gpg-sign", "--allow-empty", "-m", "local"]);
+			assert.equal((await runGit(repo, ["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])).status, 1);
 
-		const first = await gitCommandsDuring(root, () => createSubagentWorktrees(repo, "origin/first", 1));
-		setups.push(first.result);
-		const second = await gitCommandsDuring(root, () => createSubagentWorktrees(repo, "origin/second", 1));
-		setups.push(second.result);
+			const first = await gitCommandsDuring(root, () => createSubagentWorktrees(repo, "origin/first", 1));
+			setups.push(first.result);
+			const second = await gitCommandsDuring(root, () => createSubagentWorktrees(repo, "origin/second", 1));
+			setups.push(second.result);
 
-		assert.equal(first.result.baseCommit, defaultBranchCommit);
-		assert.equal(second.result.baseCommit, defaultBranchCommit);
-		assert.equal(first.commands.filter((name) => name === "upload-pack").length, 1);
-		assert.deepEqual(
-			second.commands.filter((name) => name === "upload-pack"),
-			[],
-			"the remote's answer is kept for the repository, not asked again for every run",
-		);
-	} finally {
-		for (const setup of setups) await cleanupSubagentWorktrees(setup);
-		rmSync(root, { recursive: true, force: true });
-	}
-});
+			assert.equal(first.result.baseCommit, defaultBranchCommit);
+			assert.equal(second.result.baseCommit, defaultBranchCommit);
+			assert.equal(first.commands.filter((name) => name === "upload-pack").length, 1);
+			assert.deepEqual(
+				second.commands.filter((name) => name === "upload-pack"),
+				[],
+				"the remote's answer is kept for the repository, not asked again for every run",
+			);
+		} finally {
+			for (const setup of setups) await cleanupSubagentWorktrees(setup);
+			rmSync(root, { recursive: true, force: true });
+		}
+	},
+	REPEATED_LAUNCH_TIMEOUT_MS,
+);
 
-test("a remote that gave no default branch is asked again by the next run", async () => {
-	const { root, repo } = await createRepository();
-	const remote = join(root, "origin.git");
-	const setups: Awaited<ReturnType<typeof createSubagentWorktrees>>[] = [];
-	const head = async () => (await runGitChecked(repo, ["rev-parse", "HEAD"])).trim();
-	try {
-		await runGitChecked(repo, ["remote", "add", "origin", remote]);
-		await runGitChecked(repo, ["config", "remote.origin.followRemoteHEAD", "never"]);
-		// The remote does not exist yet: the query fails.
-		const unreachable = await createSubagentWorktrees(repo, "retry/unreachable", 1);
-		setups.push(unreachable);
-		assert.equal(unreachable.baseCommit, await head());
+test(
+	"a remote that gave no default branch is asked again by the next run",
+	async () => {
+		const { root, repo } = await createRepository();
+		const remote = join(root, "origin.git");
+		const setups: Awaited<ReturnType<typeof createSubagentWorktrees>>[] = [];
+		const head = async () => (await runGitChecked(repo, ["rev-parse", "HEAD"])).trim();
+		try {
+			await runGitChecked(repo, ["remote", "add", "origin", remote]);
+			await runGitChecked(repo, ["config", "remote.origin.followRemoteHEAD", "never"]);
+			// The remote does not exist yet: the query fails.
+			const unreachable = await createSubagentWorktrees(repo, "retry/unreachable", 1);
+			setups.push(unreachable);
+			assert.equal(unreachable.baseCommit, await head());
 
-		// An empty remote answers, but names no default branch ("HEAD branch: (unknown)").
-		await runGitChecked(root, ["init", "--bare", "-b", "main", remote]);
-		const empty = await createSubagentWorktrees(repo, "retry/empty", 1);
-		setups.push(empty);
-		assert.equal(empty.baseCommit, await head());
+			// An empty remote answers, but names no default branch ("HEAD branch: (unknown)").
+			await runGitChecked(root, ["init", "--bare", "-b", "main", remote]);
+			const empty = await createSubagentWorktrees(repo, "retry/empty", 1);
+			setups.push(empty);
+			assert.equal(empty.baseCommit, await head());
 
-		await runGitChecked(repo, ["push", "-q", "origin", "main"]);
-		const defaultBranchCommit = (await runGitChecked(repo, ["rev-parse", "origin/main"])).trim();
-		await runGitChecked(repo, ["commit", "--no-gpg-sign", "--allow-empty", "-m", "local"]);
-		const reachable = await createSubagentWorktrees(repo, "retry/reachable", 1);
-		setups.push(reachable);
-		assert.equal(reachable.baseCommit, defaultBranchCommit);
-	} finally {
-		for (const setup of setups) await cleanupSubagentWorktrees(setup);
-		rmSync(root, { recursive: true, force: true });
-	}
-});
+			await runGitChecked(repo, ["push", "-q", "origin", "main"]);
+			const defaultBranchCommit = (await runGitChecked(repo, ["rev-parse", "origin/main"])).trim();
+			await runGitChecked(repo, ["commit", "--no-gpg-sign", "--allow-empty", "-m", "local"]);
+			const reachable = await createSubagentWorktrees(repo, "retry/reachable", 1);
+			setups.push(reachable);
+			assert.equal(reachable.baseCommit, defaultBranchCommit);
+		} finally {
+			for (const setup of setups) await cleanupSubagentWorktrees(setup);
+			rmSync(root, { recursive: true, force: true });
+		}
+	},
+	REPEATED_LAUNCH_TIMEOUT_MS,
+);
 
-test("a default branch the origin remote gave is kept only while that remote is the origin", async () => {
-	const { root, repo } = await createRepository();
-	const first = join(root, "first.git");
-	const second = join(root, "second.git");
-	const setups: Awaited<ReturnType<typeof createSubagentWorktrees>>[] = [];
-	try {
-		await runGitChecked(root, ["init", "--bare", "-b", "main", first]);
-		await runGitChecked(repo, ["remote", "add", "origin", first]);
-		await runGitChecked(repo, ["config", "remote.origin.followRemoteHEAD", "never"]);
-		await runGitChecked(repo, ["push", "-q", "origin", "main"]);
-		const firstDefault = (await runGitChecked(repo, ["rev-parse", "origin/main"])).trim();
-		// The second remote's default branch is `trunk`, one commit past the first's.
-		await runGitChecked(repo, ["commit", "--no-gpg-sign", "--allow-empty", "-m", "trunk"]);
-		const secondDefault = (await runGitChecked(repo, ["rev-parse", "HEAD"])).trim();
-		await runGitChecked(root, ["init", "--bare", "-b", "trunk", second]);
-		await runGitChecked(repo, ["push", "-q", second, "HEAD:refs/heads/trunk"]);
-		await runGitChecked(repo, ["commit", "--no-gpg-sign", "--allow-empty", "-m", "local"]);
-		const head = (await runGitChecked(repo, ["rev-parse", "HEAD"])).trim();
+test(
+	"a default branch the origin remote gave is kept only while that remote is the origin",
+	async () => {
+		const { root, repo } = await createRepository();
+		const first = join(root, "first.git");
+		const second = join(root, "second.git");
+		const setups: Awaited<ReturnType<typeof createSubagentWorktrees>>[] = [];
+		try {
+			await runGitChecked(root, ["init", "--bare", "-b", "main", first]);
+			await runGitChecked(repo, ["remote", "add", "origin", first]);
+			await runGitChecked(repo, ["config", "remote.origin.followRemoteHEAD", "never"]);
+			await runGitChecked(repo, ["push", "-q", "origin", "main"]);
+			const firstDefault = (await runGitChecked(repo, ["rev-parse", "origin/main"])).trim();
+			// The second remote's default branch is `trunk`, one commit past the first's.
+			await runGitChecked(repo, ["commit", "--no-gpg-sign", "--allow-empty", "-m", "trunk"]);
+			const secondDefault = (await runGitChecked(repo, ["rev-parse", "HEAD"])).trim();
+			await runGitChecked(root, ["init", "--bare", "-b", "trunk", second]);
+			await runGitChecked(repo, ["push", "-q", second, "HEAD:refs/heads/trunk"]);
+			await runGitChecked(repo, ["commit", "--no-gpg-sign", "--allow-empty", "-m", "local"]);
+			const head = (await runGitChecked(repo, ["rev-parse", "HEAD"])).trim();
 
-		const fromFirst = await createSubagentWorktrees(repo, "origin/first", 1);
-		setups.push(fromFirst);
-		assert.equal(fromFirst.baseCommit, firstDefault);
+			const fromFirst = await createSubagentWorktrees(repo, "origin/first", 1);
+			setups.push(fromFirst);
+			assert.equal(fromFirst.baseCommit, firstDefault);
 
-		await runGitChecked(repo, ["remote", "set-url", "origin", second]);
-		const fromSecond = await createSubagentWorktrees(repo, "origin/second", 1);
-		setups.push(fromSecond);
-		assert.equal(fromSecond.baseCommit, secondDefault, "a new origin URL is asked for its own default branch");
+			await runGitChecked(repo, ["remote", "set-url", "origin", second]);
+			const fromSecond = await createSubagentWorktrees(repo, "origin/second", 1);
+			setups.push(fromSecond);
+			assert.equal(fromSecond.baseCommit, secondDefault, "a new origin URL is asked for its own default branch");
 
-		await runGitChecked(repo, ["remote", "remove", "origin"]);
-		const withoutOrigin = await gitCommandsDuring(root, () => createSubagentWorktrees(repo, "origin/removed", 1));
-		setups.push(withoutOrigin.result);
-		assert.equal(withoutOrigin.result.baseCommit, head);
-		assert.deepEqual(
-			withoutOrigin.commands.filter((name) => name === "fetch" || name === "upload-pack"),
-			[],
-			"a removed origin is neither asked nor fetched from: Git would read `origin` as a path",
-		);
-	} finally {
-		for (const setup of setups) await cleanupSubagentWorktrees(setup);
-		rmSync(root, { recursive: true, force: true });
-	}
-});
+			await runGitChecked(repo, ["remote", "remove", "origin"]);
+			const withoutOrigin = await gitCommandsDuring(root, () => createSubagentWorktrees(repo, "origin/removed", 1));
+			setups.push(withoutOrigin.result);
+			assert.equal(withoutOrigin.result.baseCommit, head);
+			assert.deepEqual(
+				withoutOrigin.commands.filter((name) => name === "fetch" || name === "upload-pack"),
+				[],
+				"a removed origin is neither asked nor fetched from: Git would read `origin` as a path",
+			);
+		} finally {
+			for (const setup of setups) await cleanupSubagentWorktrees(setup);
+			rmSync(root, { recursive: true, force: true });
+		}
+	},
+	REPEATED_LAUNCH_TIMEOUT_MS,
+);
+
+test(
+	"a launch still creates its worktrees after the remote's default branch changed under a stale origin/HEAD",
+	async () => {
+		const { root, repo } = await createRepository();
+		const remote = join(root, "origin.git");
+		const setups: Awaited<ReturnType<typeof createSubagentWorktrees>>[] = [];
+		try {
+			await runGitChecked(root, ["init", "--bare", "-b", "master", remote]);
+			await runGitChecked(repo, ["remote", "add", "origin", remote]);
+			await runGitChecked(repo, ["push", "-q", "origin", "main:master"]);
+			await runGitChecked(repo, ["remote", "set-head", "origin", "master"]);
+			const oldDefault = (await runGitChecked(repo, ["rev-parse", "origin/master"])).trim();
+			await runGitChecked(repo, ["commit", "--no-gpg-sign", "--allow-empty", "-m", "local"]);
+			const head = (await runGitChecked(repo, ["rev-parse", "HEAD"])).trim();
+			// The remote renames its default branch; a fetch keeps the existing origin/HEAD.
+			await runGitChecked(remote, ["branch", "-m", "master", "main"]);
+			await runGitChecked(repo, ["fetch", "-q", "origin"]);
+			assert.equal(
+				(await runGitChecked(repo, ["symbolic-ref", "refs/remotes/origin/HEAD"])).trim(),
+				"refs/remotes/origin/master",
+			);
+
+			const stale = await createSubagentWorktrees(repo, "stale/kept", 1);
+			setups.push(stale);
+			assert.equal(stale.baseCommit, oldDefault, "origin/HEAD still names origin/master, which is still there");
+
+			// Pruning removes origin/master and leaves origin/HEAD pointing at nothing.
+			await runGitChecked(repo, ["fetch", "-q", "--prune", "origin"]);
+			assert.equal((await runGit(repo, ["rev-parse", "-q", "--verify", "refs/remotes/origin/master"])).status, 1);
+			const dangling = await createSubagentWorktrees(repo, "stale/dangling", 1);
+			setups.push(dangling);
+			assert.equal(dangling.baseCommit, head);
+		} finally {
+			for (const setup of setups) await cleanupSubagentWorktrees(setup);
+			rmSync(root, { recursive: true, force: true });
+		}
+	},
+	REPEATED_LAUNCH_TIMEOUT_MS,
+);
 
 test("subagent worktrees use the same linked-invocation lifecycle", async () => {
 	const { root, repo } = await createRepository();
