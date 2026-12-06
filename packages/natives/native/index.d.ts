@@ -323,7 +323,11 @@ export declare function blockdiffApply(options: BlockdiffApplyOptions): Promise<
 export interface BlockdiffApplyOptions {
   /** Path to the `.bdiff` file to apply. */
   bdiffInput: string
-  /** Output path to materialize (written via temp file and atomic rename). */
+  /**
+   * Output path to materialize (written via a temp file in the same folder, which on macOS APFS starts as a clone
+   * of the base, and an atomic rename). On Linux and macOS, a folder other accounts can write must be sticky (as
+   * `/tmp` is); otherwise the call fails with `UNSAFE_OUTPUT_FOLDER`.
+   */
   targetFile: string
   /** Optional path to the base file. */
   baseFile?: string
@@ -392,7 +396,10 @@ export declare function blockdiffCreate(options: BlockdiffCreateOptions): Promis
 
 /** Input options for [`blockdiff_create`]. */
 export interface BlockdiffCreateOptions {
-  /** Output path for the `.bdiff` file (written via temp file and atomic rename). */
+  /**
+   * Output path for the `.bdiff` file (written via temp file and atomic rename). On Linux and macOS, a folder
+   * other accounts can write must be sticky (as `/tmp` is); otherwise the call fails with `UNSAFE_OUTPUT_FOLDER`.
+   */
   bdiffOutput: string
   /** Path to the target file to snapshot or compactify. Omit when passing `targetFd`. */
   targetFile?: string

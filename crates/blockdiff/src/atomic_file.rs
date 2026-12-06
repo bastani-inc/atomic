@@ -34,6 +34,7 @@ impl TempOutput {
 	/// sibling `.blockdiff-*-<pid>-*.tmp` files whose owner process has exited.
 	pub fn create_next_to(final_path: &Path, tag: &str) -> Result<Self, BlockdiffError> {
 		let parent = parent_dir_of(final_path);
+		check_output_folder(parent, final_path)?;
 		reap_stale_siblings(parent);
 
 		#[cfg(target_os = "linux")]
@@ -50,6 +51,7 @@ impl TempOutput {
 	/// Creates a named unique mode-0600 file in the same directory as `final_path` with `O_CREAT | O_EXCL`.
 	pub fn create_named_next_to(final_path: &Path, tag: &str) -> Result<Self, BlockdiffError> {
 		let parent = parent_dir_of(final_path);
+		check_output_folder(parent, final_path)?;
 		let pid = std::process::id();
 
 		for _ in 0..128 {
@@ -89,12 +91,11 @@ impl TempOutput {
 	}
 
 	/// Creates the temporary file as an APFS clone of `source`, sharing all of its blocks until either file is written,
-	/// owned by this process with mode 0600, beside `final_path`, as [`TempOutput::create_next_to`] creates a file there.
-	/// Like every temporary output, it is published and removed by name, so `final_path`'s folder must be one no other
-	/// account can change: Atomic's restore checks it as a private state folder before it locks the restore there. The
-	/// clone is made under a new name that fails when taken, made writable through a descriptor opened without following
-	/// links, and reopened for writing only as that same file. Returns `Unsupported` where the volume can't clone
-	/// (another volume, or a file system without clones), so the caller copies instead.
+	/// owned by this process with mode 0600, beside `final_path`, as [`TempOutput::create_next_to`] creates a file there,
+	/// and in the same folders only (see [`check_output_folder`]). The clone is made under a new name that fails when
+	/// taken, made writable through a descriptor opened without following links, and reopened for writing only as that
+	/// same file. Returns `Unsupported` where the volume can't clone (another volume, or a file system without clones),
+	/// so the caller copies instead.
 	#[cfg(target_os = "macos")]
 	pub fn clone_next_to(
 		source: &File,
@@ -110,6 +111,7 @@ impl TempOutput {
 		const CLONE_NOOWNERCOPY: u32 = 0x0002;
 
 		let parent = parent_dir_of(final_path);
+		check_output_folder(parent, final_path)?;
 		reap_stale_siblings(parent);
 		let pid = std::process::id();
 		for _ in 0..128 {
@@ -519,6 +521,37 @@ fn link_o_tmpfile_into_place(file: &File, final_path: &Path) -> Result<(), Block
 	))
 }
 
+/// Refuses `parent`, the folder the output `final_path` is written in, when other accounts can write it and it isn't
+/// sticky. Every output is made under a temporary name in that folder and published, or removed, by name: in such a
+/// folder another account could rename or replace those files between the steps. In a sticky folder, such as `/tmp`,
+/// only an entry's owner can rename or remove it, and a folder only its owner (and group) can write is the owner's
+/// to manage, as for `cp`. Snapshot callers check their folders further (owner, ACL entries and the folders above).
+/// The folder is read as every later step reaches it, links followed. Windows relies on the exclusive create and the
+/// checks of the file opened.
+#[cfg(unix)]
+fn check_output_folder(parent: &Path, final_path: &Path) -> Result<(), BlockdiffError> {
+	use std::os::unix::fs::MetadataExt;
+
+	let mode = std::fs::metadata(parent)
+		.map_err(|err| {
+			BlockdiffError::io(format!("Failed to check folder '{}'", parent.display()), err)
+		})?
+		.mode();
+	if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+		return Err(BlockdiffError::UnsafeOutputFolder {
+			folder: parent.to_path_buf(),
+			output: final_path.to_path_buf(),
+			mode: mode & 0o7777,
+		});
+	}
+	Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_output_folder(_parent: &Path, _final_path: &Path) -> Result<(), BlockdiffError> {
+	Ok(())
+}
+
 pub fn parent_dir_of(path: &Path) -> &Path {
 	match path.parent() {
 		Some(p) if !p.as_os_str().is_empty() => p,
@@ -642,5 +675,46 @@ mod tests {
 		assert_eq!(std::fs::read(&final_existing).unwrap(), b"previous-good-data");
 
 		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn an_output_folder_other_accounts_can_change_is_refused_unless_it_is_sticky() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let root = std::env::temp_dir()
+			.join(format!("atomic-blockdiff-output-folder-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&root);
+		for (name, mode, allowed) in
+			[("shared", 0o777, false), ("sticky", 0o1777, true), ("private", 0o755, true)]
+		{
+			let folder = root.join(name);
+			std::fs::create_dir_all(&folder).unwrap();
+			std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+			let output = folder.join("out.img");
+			for made in [
+				TempOutput::create_next_to(&output, "apply"),
+				TempOutput::create_named_next_to(&output, "apply"),
+			] {
+				match made {
+					Ok(temp) => {
+						assert!(allowed, "{name}: a temporary output was made");
+						drop(temp);
+					},
+					Err(err) => {
+						assert!(!allowed, "{name}: {err}");
+						assert_eq!(err.code(), "UNSAFE_OUTPUT_FOLDER");
+						let message = err.to_string();
+						assert!(message.contains("isn't sticky"), "{message}");
+						assert!(
+							message.contains(&format!("chmod o-w {}", folder.display())),
+							"{message}"
+						);
+					},
+				}
+			}
+			assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0, "{name}: something was left");
+		}
+		std::fs::remove_dir_all(&root).unwrap();
 	}
 }

@@ -55,12 +55,16 @@ Commands:
   create  Create a block-level diff (.bdiff) from <target_file>, optionally against --base <base_file>.
           Without --base, compactifies a sparse file by storing only its non-zero blocks (base_size=0).
           On probe-verified Linux XFS (reflink=1) and btrfs, create operates on filesystem metadata
-          and reflinks changed blocks without reading file data; macOS, Windows, and other Linux
-          filesystems use portable 4 KiB content diffing. Pass --verify to read back and SHA-256 hash
-          the output before publishing so unreadable storage blocks fail immediately.
+          and reflinks changed blocks without reading file data; on probe-verified macOS APFS it
+          compares where the files store each block and reads only blocks stored in different places.
+          Windows, macOS HFS+, and other Linux filesystems use portable 4 KiB content diffing. Pass
+          --verify to read back and SHA-256 hash the output before publishing so unreadable storage
+          blocks fail immediately.
   apply   Rebuild <target_file> from <bdiff_input> and an optional --base <base_file>.
           Validates the .bdiff header and base file size (and optional SHA-256) before writing,
           builds into a temporary file, syncs it, and renames it atomically into place.
+          On Linux and macOS, create and apply refuse an output folder other accounts can write
+          unless it is sticky (as /tmp is), and write nothing there.
           Refuses a missing --base when header base_size > 0 unless --no-base is passed.
           WARNING: --no-base is a user assertion valid ONLY for self-contained compact diffs created
           without --base (such as upstream blockdiff's no-base output); passing it on a delta diff
@@ -74,7 +78,8 @@ Options:
   --base <path>                 Base file to diff against (create) or apply onto (apply)
   --no-base                     (apply) Apply without a base when header base_size == target_size
                                 (ONLY for self-contained compact diffs created without --base)
-  --engine <mode>               (create) auto (default), metadata-only (Linux XFS reflink=1 / btrfs),
+  --engine <mode>               (create) auto (default), metadata-only (Linux XFS reflink=1 / btrfs,
+                                macOS APFS),
                                 or content (clone-base is reserved and unavailable in this release)
   --verify                      (create, apply) Read back and SHA-256 hash the output before publishing
   --verbose                     (create) Print detailed engine selection and fallback diagnostics
