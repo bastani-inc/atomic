@@ -908,7 +908,23 @@ function systemGitSignature(candidate: string, stats: BigIntStats): string {
 	]);
 }
 
-function inspectSystemGitCandidate(candidate: string, plat: string): SystemGitCandidate | undefined {
+/**
+ * How a PATH lookup treats a failure to read a candidate it can't classify, such as EIO: `throw` surfaces it when
+ * Atomic picks the git it runs; `skip` treats the candidate as no git, as a shell's own PATH search does.
+ */
+type UnreadableCandidate = "throw" | "skip";
+
+/** A candidate that fails with these is never a git anyone can run: no permission, or a symbolic link loop. */
+function isUnusableCandidateFailure(error: unknown): boolean {
+	const code = errnoCode(error);
+	return code === "EACCES" || code === "EPERM" || code === "ELOOP";
+}
+
+function inspectSystemGitCandidate(
+	candidate: string,
+	plat: string,
+	unreadable: UnreadableCandidate = "throw",
+): SystemGitCandidate | undefined {
 	try {
 		const stats = statSync(candidate, { bigint: true, throwIfNoEntry: false });
 		if (stats?.isFile() !== true || (plat !== "win32" && (stats.mode & 0o111n) === 0n)) return undefined;
@@ -917,7 +933,7 @@ function inspectSystemGitCandidate(candidate: string, plat: string): SystemGitCa
 			signature: systemGitSignature(candidate, stats),
 		};
 	} catch (error) {
-		if (errnoCode(error) === "EACCES" || errnoCode(error) === "EPERM") return undefined;
+		if (unreadable === "skip" || isUnusableCandidateFailure(error)) return undefined;
 		throw error;
 	}
 }
@@ -925,6 +941,7 @@ function inspectSystemGitCandidate(candidate: string, plat: string): SystemGitCa
 async function inspectSystemGitCandidateAsync(
 	candidate: string,
 	plat: string,
+	unreadable: UnreadableCandidate = "throw",
 ): Promise<SystemGitCandidate | undefined> {
 	try {
 		const stats = await stat(candidate, { bigint: true }).catch((error: unknown) => {
@@ -937,7 +954,7 @@ async function inspectSystemGitCandidateAsync(
 			signature: systemGitSignature(candidate, stats),
 		};
 	} catch (error) {
-		if (errnoCode(error) === "EACCES" || errnoCode(error) === "EPERM") return undefined;
+		if (unreadable === "skip" || isUnusableCandidateFailure(error)) return undefined;
 		throw error;
 	}
 }
@@ -946,13 +963,18 @@ async function inspectSystemGitCandidateAsync(
  * The first git in an absolute PATH directory, ignoring Atomic's own portable copy. Empty and relative entries name
  * the working directory, which may be an untrusted repository, so they are never searched.
  */
-function findSystemGit(pathValue: string, portableRoot: string, plat: string): SystemGitCandidate | undefined {
+function findSystemGit(
+	pathValue: string,
+	portableRoot: string,
+	plat: string,
+	unreadable: UnreadableCandidate = "throw",
+): SystemGitCandidate | undefined {
 	const executable = plat === "win32" ? "git.exe" : "git";
 	for (const entry of pathValue.split(delimiter)) {
 		if (!isAbsolute(entry)) continue;
 		const directory = resolve(entry);
 		if (isWithin(directory, portableRoot)) continue;
-		const candidate = inspectSystemGitCandidate(join(directory, executable), plat);
+		const candidate = inspectSystemGitCandidate(join(directory, executable), plat, unreadable);
 		if (candidate !== undefined) return candidate;
 	}
 	return undefined;
@@ -962,13 +984,14 @@ async function findSystemGitAsync(
 	pathValue: string,
 	portableRoot: string,
 	plat: string,
+	unreadable: UnreadableCandidate = "throw",
 ): Promise<SystemGitCandidate | undefined> {
 	const executable = plat === "win32" ? "git.exe" : "git";
 	for (const entry of pathValue.split(delimiter)) {
 		if (!isAbsolute(entry)) continue;
 		const directory = resolve(entry);
 		if (isWithin(directory, portableRoot)) continue;
-		const candidate = await inspectSystemGitCandidateAsync(join(directory, executable), plat);
+		const candidate = await inspectSystemGitCandidateAsync(join(directory, executable), plat, unreadable);
 		if (candidate !== undefined) return candidate;
 	}
 	return undefined;
@@ -993,29 +1016,15 @@ function rememberSystemGit(key: string, candidate: SystemGitCandidate | undefine
 	}
 }
 
-/** False when the remembered git is gone or can't be checked; the caller then scans PATH again. */
-function rememberedGitUsable(path: string, plat: string): boolean {
-	try {
-		return inspectSystemGitCandidate(path, plat) !== undefined;
-	} catch {
-		return false;
-	}
-}
-
-async function rememberedGitUsableAsync(path: string, plat: string): Promise<boolean> {
-	try {
-		return (await inspectSystemGitCandidateAsync(path, plat)) !== undefined;
-	} catch {
-		return false;
-	}
-}
-
-/** Whether any git is on PATH; the same answer as {@link findSystemGit}, checking the git it found last first. */
+/**
+ * Whether any git is on PATH, as a shell's own PATH search sees it: a candidate that can't be read counts as no git.
+ * The same answer as a full scan, checking the git it found last first.
+ */
 function hasSystemGit(pathValue: string, portableRoot: string, plat: string): boolean {
 	const key = systemGitMemoKey(pathValue, portableRoot, plat);
 	const remembered = systemGitOnPathMemo.get(key);
-	if (remembered !== undefined && rememberedGitUsable(remembered, plat)) return true;
-	const candidate = findSystemGit(pathValue, portableRoot, plat);
+	if (remembered !== undefined && inspectSystemGitCandidate(remembered, plat, "skip") !== undefined) return true;
+	const candidate = findSystemGit(pathValue, portableRoot, plat, "skip");
 	rememberSystemGit(key, candidate);
 	return candidate !== undefined;
 }
@@ -1023,8 +1032,10 @@ function hasSystemGit(pathValue: string, portableRoot: string, plat: string): bo
 async function hasSystemGitAsync(pathValue: string, portableRoot: string, plat: string): Promise<boolean> {
 	const key = systemGitMemoKey(pathValue, portableRoot, plat);
 	const remembered = systemGitOnPathMemo.get(key);
-	if (remembered !== undefined && (await rememberedGitUsableAsync(remembered, plat))) return true;
-	const candidate = await findSystemGitAsync(pathValue, portableRoot, plat);
+	if (remembered !== undefined && (await inspectSystemGitCandidateAsync(remembered, plat, "skip")) !== undefined) {
+		return true;
+	}
+	const candidate = await findSystemGitAsync(pathValue, portableRoot, plat, "skip");
 	rememberSystemGit(key, candidate);
 	return candidate !== undefined;
 }

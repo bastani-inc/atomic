@@ -827,18 +827,21 @@ describe("git resolution (#4322)", () => {
 		},
 	);
 
-	it.each(["EACCES", "EPERM"])("skips a PATH directory that fails with %s and reaches a later git", (code) => {
-		const denied = join(tempDir, "no-search");
-		const systemGit = makeSystemGit("2.43.0");
-		usePath(denied, join(systemGit, ".."));
-		const actualStat = mocks.actualFs!.statSync as (path: string, options?: object) => unknown;
-		mocks.statSync.mockImplementation((path: string, options?: object) => {
-			if (String(path).startsWith(denied)) throw Object.assign(new Error(`${code}: search denied`), { code });
-			return actualStat(path, options);
-		});
-		assert.equal(tools.resolveGitSync().path, systemGit);
-		assert.deepEqual(tools.getGitStatus(), { source: "system", version: "2.43.0", path: systemGit });
-	});
+	it.each(["EACCES", "EPERM", "ELOOP"])(
+		"skips a PATH directory that fails with %s and reaches a later git",
+		(code) => {
+			const denied = join(tempDir, "no-search");
+			const systemGit = makeSystemGit("2.43.0");
+			usePath(denied, join(systemGit, ".."));
+			const actualStat = mocks.actualFs!.statSync as (path: string, options?: object) => unknown;
+			mocks.statSync.mockImplementation((path: string, options?: object) => {
+				if (String(path).startsWith(denied)) throw Object.assign(new Error(`${code}: search denied`), { code });
+				return actualStat(path, options);
+			});
+			assert.equal(tools.resolveGitSync().path, systemGit);
+			assert.deepEqual(tools.getGitStatus(), { source: "system", version: "2.43.0", path: systemGit });
+		},
+	);
 
 	it("does not hide an unexpected stat failure on a PATH directory", () => {
 		const broken = join(tempDir, "broken");
@@ -1673,6 +1676,51 @@ describe("agent shell PATH (#4322)", () => {
 			chmodSync(first, 0o644);
 			assert.equal(await lookup(process.env), undefined);
 			chmodSync(second, 0o644);
+			assert.equal((await lookup(process.env))?.pathEntry, join(provisionedExecutable(), ".."));
+		},
+	);
+
+	it.skipIf(isWindows).each(shellEnvironmentLookups)(
+		"treats a git that is a symbolic link loop as no git, whether or not a %s lookup remembers a later git",
+		async (_mode, lookup) => {
+			makeProvisionedGit();
+			const loopDir = join(tempDir, "loop");
+			mkdirSync(loopDir, { recursive: true });
+			const later = writeGit(join(tempDir, "later"), "git", 0o755, "2.43.0");
+			usePath(loopDir, join(later, ".."));
+			assert.equal(await lookup(process.env), undefined);
+
+			symlinkSync("git", join(loopDir, "git"));
+			assert.equal(await lookup(process.env), undefined);
+			tools.resetGitProvisionStateForTest();
+			assert.equal(await lookup(process.env), undefined);
+
+			rmSync(later);
+			assert.equal((await lookup(process.env))?.pathEntry, join(provisionedExecutable(), ".."));
+			tools.resetGitProvisionStateForTest();
+			assert.equal((await lookup(process.env))?.pathEntry, join(provisionedExecutable(), ".."));
+		},
+	);
+
+	it.each(shellEnvironmentLookups)(
+		"keeps a %s shell lookup working past a PATH directory that fails with EIO, before and after it remembers a git",
+		async (_mode, lookup) => {
+			makeProvisionedGit();
+			const broken = join(tempDir, "broken");
+			const systemGit = makeSystemGit("2.43.0");
+			usePath(broken, join(systemGit, ".."));
+			assert.equal(await lookup(process.env), undefined);
+
+			const actualStat = mocks.actualFs!.statSync as (path: string, options?: object) => unknown;
+			mocks.statSync.mockImplementation((path: string, options?: object) => {
+				if (String(path).startsWith(broken)) throw Object.assign(new Error("EIO: disk gone"), { code: "EIO" });
+				return actualStat(path, options);
+			});
+			assert.equal(await lookup(process.env), undefined);
+			tools.resetGitProvisionStateForTest();
+			assert.equal(await lookup(process.env), undefined);
+
+			rmSync(systemGit);
 			assert.equal((await lookup(process.env))?.pathEntry, join(provisionedExecutable(), ".."));
 		},
 	);
