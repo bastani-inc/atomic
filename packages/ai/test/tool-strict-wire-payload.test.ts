@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.ts";
 import { makeStrictJsonSchema } from "../src/api/constrained-sampling.ts";
+import { stream as streamGoogle } from "../src/api/google-generative-ai.ts";
 import { streamSimple } from "../src/compat.ts";
 import type { Api, Context, Model, Tool } from "../src/types.ts";
+import { normalizeContext } from "../src/utils/transcript.ts";
 
 const CODEX_TOKEN = `aaa.${Buffer.from(
 	JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
@@ -256,7 +258,7 @@ describe("tool strictness on the wire", () => {
 			["google/gemini-4-argon", getFixtureModel("google", "gemini-4-argon")],
 			["google-vertex/gemini-4-argon", getFixtureModel("google-vertex", "gemini-4-argon")],
 		])(
-			"validates calls only when a tool resolved strict, and keeps the other tools' authored schemas, for %s",
+			"selects VALIDATED mode only when a tool resolved strict, and keeps the other tools' authored schemas, for %s",
 			async (_name, model) => {
 				const withStrict = await captureWire(model);
 				const wire = byName(withStrict);
@@ -277,7 +279,29 @@ describe("tool strictness on the wire", () => {
 			},
 		);
 
-		it("never validates calls on a Gemini model before 3", async () => {
+		it("lets the Google toolChoice any select ANY even when a tool is strict", async () => {
+			const model = getFixtureModel("google", "gemini-4-argon");
+			let payload: Payload | undefined;
+			await streamGoogle(
+				{ ...model, baseUrl: "http://127.0.0.1:9" },
+				normalizeContext({ messages: [{ role: "user", content: "Read the file", timestamp: 0 }], tools }),
+				{
+					apiKey: "test-key",
+					toolChoice: "any",
+					onPayload: (request) => {
+						payload = request as Payload;
+						throw new Error("payload captured");
+					},
+				},
+			).result();
+			const wire = wireTools(model.api, payload ?? {});
+
+			expect(wire.googleMode).toBe("ANY");
+			expect(byName(wire).prefers_strict?.parameters).toEqual(strictReadSchema);
+			expect(byName(wire).plain?.parameters).toEqual(readSchema);
+		});
+
+		it("never selects VALIDATED mode on a Gemini model before 3", async () => {
 			const withStrict = await captureWire(getFixtureModel("google", "gemini-2.5-flash"));
 
 			expect(withStrict.googleMode).toBeUndefined();

@@ -704,7 +704,9 @@ Tools can request `{ type: "json_schema", strict: "prefer" | "require" }` or `{ 
 
 On the OpenAI Responses APIs (`openai-responses`, which GitHub Copilot's GPT models use, `azure-openai-responses`, and `openai-codex-responses`), Atomic sends every function tool that it doesn't make strict with `strict: false`. These backends treat a tool without the field as strict and require every optional property, so the model would have to fill fields it doesn't need.
 
-The other APIs never make a tool strict without saying so. Chat Completions sends `strict: false` where `compat.supportsStrictMode` allows the field and leaves it out elsewhere, and Mistral always sends it. Anthropic and Bedrock Converse add `strict: true` only to strict tools and treat a missing field as not strict. Gemini validates calls only when at least one tool is strict, and every other tool keeps its own schema.
+The other APIs never make a tool strict without saying so. Chat Completions sends `strict: false` where `compat.supportsStrictMode` allows the field and leaves it out elsewhere, and Mistral always sends it. Anthropic and Bedrock Converse add `strict: true` only to strict tools and treat a missing field as not strict.
+
+Gemini has no per-tool `strict` field and sets one function-calling mode for the whole request. A `toolChoice` of `"none"` or `"any"` selects `NONE` or `ANY`. Otherwise, on Gemini 3 and later, Atomic selects `VALIDATED` when at least one tool is strict, and that mode covers calls to every tool in the request. Only the strict tools get the strict schema; the other tools keep their own schema.
 
 Strict mode lists every property as required, so Atomic sends an optional property as nullable (`{ anyOf: [schema, { type: "null" }] }`). The property's `description` stays on the property itself, where the model reads it, not inside the wrapped schema.
 
