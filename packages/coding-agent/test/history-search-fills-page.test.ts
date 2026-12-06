@@ -132,7 +132,7 @@ describe("history:// searches of one session fill their page", () => {
 		assert.equal(new Set(shown).size, 404);
 		assert.match(
 			outputs[0]!,
-			/^history:\/\/sessions\/many:0: \[\+\d+ more in entry 3; read history:\/\/sessions\/many:3-3 for them\]$/m,
+			/^history:\/\/sessions\/many:0: \[\+\d+ more in entry 3; read history:\/\/sessions\/many\?cursor=3\.\d+:3-3 for them\]$/m,
 		);
 	});
 
@@ -143,13 +143,18 @@ describe("history:// searches of one session fill their page", () => {
 		assert.ok(shownInEntry > 0 && shownInEntry < 400, `${shownInEntry} of entry 3's lines on the first page`);
 		assert.equal(
 			lines.at(-1),
-			`history://sessions/many:0: [+${400 - shownInEntry} more in entry 3; read history://sessions/many:3-3 for them]`,
+			`history://sessions/many:0: [+${400 - shownInEntry} more in entry 3; read history://sessions/many?cursor=3.${shownInEntry + 1}:3-3 for them]`,
 		);
 		assert.match(lines[0]!, new RegExp(`continue with history://sessions/many\\?cursor=3\\.${shownInEntry}\\]$`));
 		const router = createHistoryRouter({ cwd: PROJECT, sessionStore: () => store });
-		const entry = (await router.read!("history://sessions/many:3-3", {})) ?? "";
+		// The read starts at the first matching line the page didn't show.
+		const read = /; read (\S+) for them\]$/.exec(lines.at(-1)!)![1]!;
+		const entry = (await router.read!(read, {})) ?? "";
 		assert.match(entry, /^# session many entries 3-3 of 5\n/);
-		assert.match(entry, /\nstep 1: needle found in packages\/app\/src\/module-0\.ts while/);
+		assert.equal(
+			entry.split("\n")[1],
+			`step ${shownInEntry + 1}: needle found in packages/app/src/module-${shownInEntry}.ts while the release build checked its output`,
+		);
 	});
 
 	it("answers with the index exactly as a scan does", async () => {

@@ -1271,8 +1271,11 @@ export interface SessionSearchResult {
 	readonly windowCut: boolean;
 	readonly skipped?: number;
 	readonly stopped?: { readonly reason: BudgetStop; readonly resume: SearchResume };
-	/** Where the byte budget ran out among the matching lines of entry `seq`, after one of them: how many it didn't show. */
-	readonly moreInEntry?: { readonly seq: number; readonly lines: number };
+	/**
+	 * Where the byte budget ran out among the matching lines of entry `seq`, after one of them: how many it didn't show,
+	 * and the entry's line, from 0, where the first of them is.
+	 */
+	readonly moreInEntry?: { readonly seq: number; readonly lines: number; readonly line: number };
 }
 
 export interface SessionSearchRequest {
@@ -2346,7 +2349,11 @@ class SessionSearcher {
 		/** A byte stop at `resume`; among this entry's matching lines, after one of them, it notes how many it didn't show. */
 		const byteStop = (resume: SearchResume) => {
 			if (!this.multiline && resume.seq === seq && resume.matchIndex > 0)
-				this.moreInEntry = { seq, lines: units.length - resume.matchIndex };
+				this.moreInEntry = {
+					seq,
+					lines: units.length - resume.matchIndex,
+					line: units[resume.matchIndex]!.startLine,
+				};
 			return { reason: "byte" as const, resume };
 		};
 

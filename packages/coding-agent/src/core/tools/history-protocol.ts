@@ -40,6 +40,7 @@ import {
 	type BudgetStop,
 	cutTextToUtf8Bytes,
 	DEFAULT_HISTORY_BUDGET,
+	formatReadCursor,
 	formatSearchCursor,
 	HISTORY_TEXT_FORMAT,
 	type HistoryBudget,
@@ -275,9 +276,10 @@ function withQuery(base: string, parts: readonly (string | undefined)[], ranges?
 function moreInEntryLine(
 	id: string,
 	target: HistoryTarget,
-	more: { readonly seq: number; readonly lines: number },
+	more: { readonly seq: number; readonly lines: number; readonly line: number },
 ): string {
-	const read = sessionUrl(id, target, undefined, [{ start: more.seq, end: more.seq }]);
+	// Reads the entry from the first of those lines on.
+	const read = sessionUrl(id, target, formatReadCursor(more.seq, more.line, 0), [{ start: more.seq, end: more.seq }]);
 	return `${sessionUrl(id, target)}:0: [+${more.lines} more in entry ${more.seq}; read ${read} for them]`;
 }
 
@@ -287,7 +289,7 @@ function moreInEntryLine(
  */
 function moreInEntryReserve(id: string, target: HistoryTarget): number {
 	const widest = Number.MAX_SAFE_INTEGER;
-	const bytes = lineBytes(moreInEntryLine(id, target, { seq: widest, lines: widest }));
+	const bytes = lineBytes(moreInEntryLine(id, target, { seq: widest, lines: widest, line: widest }));
 	return bytes <= NOTE_RESERVE_BYTES ? bytes : 0;
 }
 
