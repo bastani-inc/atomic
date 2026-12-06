@@ -53,7 +53,7 @@ Use these pointer and scroll interactions while reading the transcript:
 
 - **Expand or collapse one block:** Click any expandable block (tool calls, grouped summaries, `!` shell blocks, finished-agent cards, or compaction boundaries) to toggle it without changing other blocks. Press `Ctrl+O` to toggle all blocks at once.
 - **Click key hints:** Click key hints below the prompt, in dialogs, or in `/tasks` to trigger that action without losing your draft.
-- **Scroll and jump back:** Scroll with your mouse wheel, or hold `Alt+wheel` to scroll five times faster when your terminal forwards `Alt` with wheel events. While scrolled up, the current turn's prompt stays pinned at the top and a `↓ jump to bottom · ctrl+end` pill appears above the editor.
+- **Scroll and jump back:** Scroll with your mouse wheel, or hold `Alt+wheel` to scroll five times faster when your terminal forwards `Alt` with wheel events. While scrolled up, the current turn's prompt stays pinned at the top, and a pill above the editor reads `↓ jump to bottom · ctrl+end`, or `↓ N new messages · ctrl+end` once messages arrive. Click the pill or press `ctrl+end` to return to the end.
 
 See [Transcript scrolling and mouse](/keybindings#transcript-scrolling-and-mouse) for mouse selection, auto-copy, right-click paste, and paging shortcuts.
 

@@ -165,7 +165,7 @@ Local copy (for `/copy` and mouse auto-copy) requires a working clipboard utilit
 
 Actions under `tui.altScreen.*` scroll the fullscreen transcript viewport above the prompt editor. For mouse clicks, text selection, auto-copy, and `ask_user_question` dialog controls, see [Transcript navigation and mouse controls](#transcript-scrolling-and-mouse).
 
-While the main editor has focus, `home` and `end` stay with the editor, `ctrl+home` and `ctrl+end` jump to the transcript top and bottom, `pageUp` and `pageDown` scroll the transcript, and `ctrl+pageUp` and `ctrl+pageDown` scroll the editor. Focused overlays and scrollable lists (autocomplete, `/settings`, `/model`) capture scrolling keys first.
+While the main editor has focus, `home` and `end` stay with the editor, `ctrl+home` and `ctrl+end` jump to the transcript top and bottom, `pageUp` and `pageDown` scroll the transcript, and `ctrl+pageUp` and `ctrl+pageDown` scroll the editor. Focused overlays and scrollable lists (autocomplete, `/settings`, `/model`) capture scrolling keys first. In a subagent's chat, a question the subagent asks with more than 10 choices captures `pageUp` and `pageDown` for its list; `ctrl+home` and `ctrl+end` still move the transcript.
 
 The following table compares how shared navigation keys route based on focus:
 
@@ -188,8 +188,8 @@ The following table lists all `tui.altScreen.*` viewport actions:
 | `tui.altScreen.halfPageDown` | None | Scrolls the transcript down by half a page. |
 | `tui.altScreen.lineUp` | None | Scrolls the transcript up by one line. |
 | `tui.altScreen.lineDown` | None | Scrolls the transcript down by one line. |
-| `tui.altScreen.previousPrompt` | `ctrl+shift+up`, `ctrl+up` (`ctrl+up` alone on Windows and WSL) | Jumps to the previous message turn (user or assistant message). |
-| `tui.altScreen.nextPrompt` | `ctrl+shift+down`, `ctrl+down` (`ctrl+down` alone on Windows and WSL) | Jumps to the next message turn (user or assistant message). |
+| `tui.altScreen.previousPrompt` | `ctrl+shift+up`, `ctrl+up` (`ctrl+up` alone on Windows and WSL) | Jumps to the previous message you sent or reply that calls no tools. |
+| `tui.altScreen.nextPrompt` | `ctrl+shift+down`, `ctrl+down` (`ctrl+down` alone on Windows and WSL) | Jumps to the next message you sent or reply that calls no tools. |
 | `tui.altScreen.top` | `ctrl+home` | Scrolls to the beginning of the transcript. |
 | `tui.altScreen.bottom` | `ctrl+end` | Scrolls to the end of the transcript and follows output. |
 
@@ -356,7 +356,7 @@ The following mouse interactions work across the fullscreen TUI:
 
 - **Expandable blocks:** Single-click any expandable block (title, preview, `... +N lines`, or its inline `(ctrl+o to expand)` hint) to expand or collapse that block on `main` or a subagent. This includes grouped-call summaries, finished-agent cards, `!` shell blocks, Intercom messages, task notices, skill blocks, branch summaries, and compaction boundaries. Single clicks wait 0.5 seconds after release so double-clicks, triple-clicks, and drags select text without folding blocks; clicking a link opens the link. A block keeps its clicked state until `Ctrl+O` resets every block together (thinking blocks expand or collapse separately with `Ctrl+T`).
 - **Key hints:** Click a key hint under the prompt, at the bottom of `/tasks`, in dialogs or pickers, in the `?` overlay, or inside notices to trigger that key for the active view. In multi-key hints (`pgup/pgdn scroll`, `↑↓ select`, `1-4 pick`), click the specific key; clicking the trailing label triggers the last key. Slash-command hints such as `/tasks to manage` run the command while preserving your prompt draft, and empty-prompt keys (`?`, `↓`) work when clicked even if the editor holds text. Dragging across a hint selects text; hints behind an open dialog stay inactive.
-- **Mouse wheel and selection:** The mouse wheel scrolls the region under the pointer (and scrolls the transcript when over the editor or footer). Hold `Alt` while scrolling to move five times as far when your terminal forwards Alt with wheel events. While scrolled up, a centered `↓ jump to bottom · ctrl+end` pill appears above the editor and the active turn's opening prompt stays pinned at the top. Viewed subagent transcripts and `/tasks` shell views scroll independently without moving `main`.
+- **Mouse wheel and selection:** The mouse wheel scrolls the region under the pointer (and scrolls the transcript when over the editor or footer). Hold `Alt` while scrolling to move five times as far when your terminal forwards Alt with wheel events. While scrolled up, the active turn's opening prompt stays pinned at the top, and a centered pill above the editor reads `↓ jump to bottom · ctrl+end`, or `↓ N new messages · ctrl+end` once messages arrive. Click the pill or press `ctrl+end` to return to the end. Viewed subagent transcripts and `/tasks` shell views scroll independently without moving `main`.
 - **Auto-copy and Windows right-click paste:** Drag to select characters, double-click for a word or path, and triple-click for a line. Selection copies automatically unless `fullscreenCopyOnSelect` is `false`. On native Windows, pressing the secondary mouse button pastes clipboard text into the focused component, except inside VS Code's integrated terminal (`TERM_PROGRAM=vscode`). See [Clipboard and mouse behavior](/terminal-setup#clipboard-and-mouse-behavior).
 
 ### Dialog controls (`ask_user_question`)
