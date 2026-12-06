@@ -14,7 +14,10 @@
  *   CPU time of each of that process's threads from /proc. That command loads no extension.
  *
  * Usage: bun run scripts/smoke-history-pattern-worker.ts <path-to-atomic-binary>
- *    or: node scripts/smoke-history-pattern-worker.ts <path-to-atomic-binary>
+ *
+ * On macOS, where the archive smoke has only Node, run the engine check with
+ * `node scripts/smoke-history-pattern-worker.ts <path-to-atomic-binary>`. On Linux, use Bun: its
+ * `storage search-session` check imports Atomic's sources, which Node doesn't resolve.
  */
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
