@@ -293,6 +293,7 @@ An earlier layer can still hold bytes that a later layer replaced, such as a fil
 
 - **Without `snapshots.keepGenerations`:** Every generation is kept, so the bytes stay with the history that had them.
 - **With `snapshots.keepGenerations`:** When a save prunes the last generation that had the replaced bytes, it stores that region as one new layer, so the new generation and the ones after it don't name the old layer. After every generation that names the old layer is pruned, `atomic snapshots collect` deletes it.
+- **Fork in the same storage:** The fork reuses the forked generation's stored layers, so it keeps naming any replaced bytes they hold until its own generations are pruned the same way. Its layers have `generation: 1`.
 - **Fork from other storage (`fromSnapshots`, `--from-storage`):** The fork checks each region's bytes against its `rawSha256` and stores them as one new layer, so the target storage gets only the forked generation's bytes and none of the bytes that the source chain's later layers replaced.
 
 Local machine state lives outside the mounted worktree so guest processes can't overwrite markers or cached bases:

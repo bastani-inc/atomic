@@ -629,7 +629,7 @@ atomic snapshots collect --grace 600 --no-active-writers
 Garbage collection follows these safety rules:
 
 - **Marks all live references:** Collection scans all chain heads, every retained generation in each chain's history, and every published prepared base (`bases/BASE_ID.json`), keeping every referenced chunk and compact base object alive.
-- **Prunes superseded manifests:** Collection removes superseded version-3 manifests past the grace window when their chain's live head is newer, while preserving every active generation's manifest.
+- **Prunes superseded manifests:** Collection removes superseded version-3 and version-4 manifests past the grace window when their chain's live head is newer, while preserving every active generation's manifest.
 - **Respects server clocks and the grace window:** Object ages, re-stamps, and collection locks use the storage service's clock, not the local machine's clock. Passing `--grace` under `1800` seconds (including `0`, half the 3600-second default) requires `--no-active-writers` (SDK `noActiveWriters: true`), an assertion by the caller that no snapshot save runs against this storage during collection (`--dry-run` doesn't require `--no-active-writers`).
 - **Retiring unused prepared bases:** Because published bases in `bases/` are kept live even before any snapshot uses them, retire an old prepared base by deleting its `bases/BASE_ID.json` metadata object (replace `BASE_ID` with the base identifier). The next `collect` run removes its compact data object after no manifest references it.
 
