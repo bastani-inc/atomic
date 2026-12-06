@@ -1,10 +1,20 @@
 //! Removes command output spools left behind by Atomic processes that have exited (#3313).
-use std::{fs, path::Path, sync::Once, time::UNIX_EPOCH};
+use std::{
+	fs,
+	path::{Path, PathBuf},
+	sync::Once,
+	time::{SystemTime, UNIX_EPOCH},
+};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
 
 const SPOOL_PREFIX: &str = "atomic-command-";
 /// A process started this long after a spool was last written cannot have written it.
 const PID_REUSE_SLACK_SECS: u64 = 2;
+/// How long a spool whose owner exited stays after its last write, so a session reopened after a crash can still show
+/// the end of the output of a command the crash stopped, even when another Atomic process sweeps first.
+const ENDED_OWNER_KEEP_SECS: u64 = 24 * 60 * 60;
+/// The most bytes of such spools kept, newest first: a crashed command's output can be large.
+const ENDED_OWNER_KEEP_BYTES: u64 = 64 * 1024 * 1024;
 
 static SWEEP: Once = Once::new();
 
@@ -53,7 +63,9 @@ pub(super) fn sweep_orphaned_spools(directory: &Path, current_pid: u32) -> usize
 /// Removes the spools in `directory` whose owner has exited, reading process
 /// liveness from `system`. When the process table cannot be read, no owner can
 /// be confirmed dead, so every spool is kept for a later sweep: removing one
-/// could delete the output of a command that is still running.
+/// could delete the output of a command that is still running. Of the spools
+/// whose owner exited, the newest written within [`ENDED_OWNER_KEEP_SECS`] stay,
+/// up to [`ENDED_OWNER_KEEP_BYTES`] in all.
 fn sweep_spools_with(
 	directory: &Path,
 	current_pid: u32,
@@ -65,7 +77,7 @@ fn sweep_spools_with(
 	let Ok(entries) = fs::read_dir(directory) else {
 		return 0;
 	};
-	let mut removed = 0;
+	let mut orphaned: Vec<(PathBuf, u64, u64)> = Vec::new();
 	for entry in entries.flatten() {
 		let name = entry.file_name();
 		let Some(pid) = name.to_str().and_then(spool_owner_pid) else {
@@ -85,9 +97,22 @@ fn sweep_spools_with(
 			.ok()
 			.and_then(|time| time.duration_since(UNIX_EPOCH).ok())
 			.map_or(0, |elapsed| elapsed.as_secs());
-		if spool_is_orphaned(live_process_start(&mut system, pid), last_written)
-			&& fs::remove_file(entry.path()).is_ok()
+		if spool_is_orphaned(live_process_start(&mut system, pid), last_written) {
+			orphaned.push((entry.path(), last_written, metadata.len()));
+		}
+	}
+	let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
+	orphaned.sort_by_key(|&(_, last_written, _)| std::cmp::Reverse(last_written));
+	let mut kept_bytes = 0u64;
+	let mut removed = 0;
+	for (path, last_written, length) in orphaned {
+		if now < last_written.saturating_add(ENDED_OWNER_KEEP_SECS)
+			&& kept_bytes.saturating_add(length) <= ENDED_OWNER_KEEP_BYTES
 		{
+			kept_bytes += length;
+			continue;
+		}
+		if fs::remove_file(path).is_ok() {
 			removed += 1;
 		}
 	}
@@ -97,7 +122,6 @@ fn sweep_spools_with(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use std::time::SystemTime;
 
 	#[test]
 	fn owner_pid_is_parsed_only_from_spool_names() {
@@ -117,23 +141,12 @@ mod tests {
 
 	#[test]
 	fn sweep_removes_dead_process_spools_and_keeps_live_ones() {
-		let directory = std::env::temp_dir().join(format!(
-			"atomic-spool-sweep-{}-{}",
-			std::process::id(),
-			SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
-		));
-		fs::create_dir_all(&directory).unwrap();
-		let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" })
-			.args(if cfg!(windows) { &["/C", "exit"][..] } else { &[][..] })
-			.spawn()
-			.unwrap();
-		let dead_pid = child.id();
-		child.wait().unwrap();
-		let dead = directory.join(format!("{SPOOL_PREFIX}{dead_pid}-task-0.1-ff"));
+		let directory = scratch_directory("dead");
+		let dead = directory.join(format!("{SPOOL_PREFIX}{}-task-0.1-ff", dead_pid()));
 		let own = directory.join(format!("{SPOOL_PREFIX}{}-task-0.1-ff", std::process::id()));
 		let unrelated = directory.join("atomic-command-frozen.1-ff");
 		for path in [&dead, &own, &unrelated] {
-			fs::write(path, b"output").unwrap();
+			spool_last_written(path, 6, 48);
 		}
 		let removed = sweep_orphaned_spools(&directory, std::process::id());
 		let dead_exists = dead.exists();
@@ -144,6 +157,71 @@ mod tests {
 		assert!(!dead_exists, "spool of an exited process was kept");
 		assert!(own_exists, "sweep removed the current process's spool");
 		assert!(unrelated_exists, "sweep removed a file it does not own");
+	}
+
+	fn dead_pid() -> u32 {
+		let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" })
+			.args(if cfg!(windows) { &["/C", "exit"][..] } else { &[][..] })
+			.spawn()
+			.unwrap();
+		let pid = child.id();
+		child.wait().unwrap();
+		pid
+	}
+
+	fn scratch_directory(label: &str) -> std::path::PathBuf {
+		let directory = std::env::temp_dir().join(format!(
+			"atomic-spool-sweep-{label}-{}-{}",
+			std::process::id(),
+			SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+		));
+		fs::create_dir_all(&directory).unwrap();
+		directory
+	}
+
+	fn spool_last_written(path: &Path, length: u64, hours_ago: u64) {
+		let file = fs::File::create(path).unwrap();
+		file.set_len(length).unwrap();
+		file
+			.set_modified(SystemTime::now() - std::time::Duration::from_secs(hours_ago * 60 * 60))
+			.unwrap();
+	}
+
+	#[test]
+	fn a_crashed_process_output_file_survives_another_process_sweep_for_a_day() {
+		let directory = scratch_directory("crashed");
+		let pid = dead_pid();
+		let recent = directory.join(format!("{SPOOL_PREFIX}{pid}-task-1.1-ff"));
+		let day_old = directory.join(format!("{SPOOL_PREFIX}{pid}-task-2.1-ff"));
+		spool_last_written(&recent, 6, 0);
+		spool_last_written(&day_old, 6, 25);
+		let removed = sweep_orphaned_spools(&directory, std::process::id());
+		let recent_exists = recent.exists();
+		let day_old_exists = day_old.exists();
+		fs::remove_dir_all(&directory).unwrap();
+		assert!(recent_exists, "sweep removed the output file of a process that just ended");
+		assert!(
+			!day_old_exists,
+			"sweep kept an ended process's output file last written over a day ago"
+		);
+		assert_eq!(removed, 1);
+	}
+
+	#[test]
+	fn ended_processes_output_files_kept_for_the_day_stay_under_64_mib_newest_first() {
+		let directory = scratch_directory("budget");
+		let pid = dead_pid();
+		let newest = directory.join(format!("{SPOOL_PREFIX}{pid}-task-1.1-ff"));
+		let older = directory.join(format!("{SPOOL_PREFIX}{pid}-task-2.1-ff"));
+		let oldest_small = directory.join(format!("{SPOOL_PREFIX}{pid}-task-3.1-ff"));
+		spool_last_written(&newest, 40 << 20, 1);
+		spool_last_written(&older, 40 << 20, 2);
+		spool_last_written(&oldest_small, 4 << 10, 3);
+		let removed = sweep_orphaned_spools(&directory, std::process::id());
+		let kept = [newest.exists(), older.exists(), oldest_small.exists()];
+		fs::remove_dir_all(&directory).unwrap();
+		assert_eq!(kept, [true, false, true], "kept [newest 40 MiB, older 40 MiB, oldest 4 KiB]");
+		assert_eq!(removed, 1);
 	}
 
 	#[test]
