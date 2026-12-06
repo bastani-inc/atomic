@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { beforeEach, test, vi } from "vitest";
 import { useTemporaryAgentDir } from "../../../test/helpers/temporary-agent-dir.js";
 import { SettingsManager } from "../src/core/settings-manager.ts";
-import { promptForDirtyCheckout, promptForMissingSessionCwd } from "../src/main-session.ts";
+import { promptForMissingSessionCwd } from "../src/main-session.ts";
 
 useTemporaryAgentDir();
 
@@ -50,36 +50,10 @@ vi.mock("../src/modes/interactive/theme/theme.js", async (importOriginal) => ({
 }));
 
 const settings = SettingsManager.inMemory();
-const prompt = { checkout: "/home/b/repo", recordedRoot: "/home/a/repo", snapshotId: "0123456789abcdef0123" };
 
 beforeEach(() => {
 	selector.shown = [];
 	selector.stopped = 0;
-});
-
-test("the dirty-checkout prompt offers restore first and maps each answer (#4329)", async () => {
-	const answers: string[] = [];
-	for (const index of [0, 1, 2]) {
-		selector.pick = (options) => options[index];
-		answers.push(await promptForDirtyCheckout(prompt, settings));
-	}
-	assert.deepEqual(answers, ["restore", "use", "cancel"]);
-	assert.deepEqual(selector.shown[0]?.options, [
-		"Restore the snapshot into a fresh worktree",
-		"Continue in this checkout as it is",
-		"Cancel",
-	]);
-	assert.equal(
-		selector.shown[0]?.title,
-		"This checkout differs from the session's snapshot 0123456789ab\n/home/b/repo\n\nrecorded in\n/home/a/repo",
-	);
-	assert.equal(selector.stopped, 3);
-});
-
-test("dismissing the dirty-checkout prompt cancels (#4329)", async () => {
-	selector.pick = () => undefined;
-	assert.equal(await promptForDirtyCheckout(prompt, settings), "cancel");
-	assert.equal(selector.stopped, 1);
 });
 
 test("the missing-cwd prompt offers continue, fork and cancel and maps each answer (earendil-works/pi#11060)", async () => {

@@ -1212,7 +1212,8 @@ jobs:
           mnt="$RUNNER_TEMP/blockdiff-xfs-mnt"
           rm -f "$img"
           mkdir -p "$mnt"
-          truncate -s 512M "$img"
+          # Room for a few 512 MiB worktree images: a new image needs its full size plus 1 GiB free.
+          truncate -s 4G "$img"
           mkfs.xfs -m reflink=1 -f "$img"
           if ! sudo mount -o loop "$img" "$mnt"; then
             echo "Loopback XFS mount failed; diagnostics:" >&2
@@ -1249,7 +1250,7 @@ jobs:
         run: npm run build
       - name: Node, CLI, quick-copy and disk-image snapshot tests on loopback XFS
         run: |
-          npm run test:unit -- test/unit/blockdiff-native.test.ts test/unit/snapshot-quiesce-freeze.test.ts test/unit/worktree-snapshots-blockdiff.test.ts
+          npm run test:unit -- test/unit/blockdiff-native.test.ts test/unit/snapshot-quiesce-freeze.test.ts test/unit/worktree-snapshots-blockdiff.test.ts test/unit/snapshot-host-disk-space.test.ts
           npx --workspace=@bastani/atomic vitest --run test/blockdiff-command.test.ts
       - name: Unmount loopback XFS
         if: always()
