@@ -1693,5 +1693,10 @@ test("a retry whose earlier attempt's record could not be saved is told the outc
 		answers[1]?.type === "delivery_failed" ? answers[1].reason : "",
 		/may or may not have arrived; check with the recipient/,
 	);
+	assert.equal(
+		answers[1]?.type === "delivery_failed" ? answers[1].outcomeUnknown : undefined,
+		true,
+		"the sender's tool reports the outcome as unknown, not as not delivered",
+	);
 	assert.equal(writes.filter(({ socket }) => socket === recipientSocket).length, 1);
 });
