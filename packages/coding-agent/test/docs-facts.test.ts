@@ -31,6 +31,9 @@ function facts(overrides: Partial<CodeFacts> = {}): CodeFacts {
 		envReads: new Map(),
 		envNames: new Set(),
 		testEnvVars: new Set(),
+		scriptEnvVars: new Set(),
+		generatedPaths: new Map(),
+		gitignore: [],
 		legacyAliased: new Set(),
 		exportedConstants: new Set(),
 		definedAt: new Map(),
@@ -464,6 +467,64 @@ describe("docs facts check", () => {
 		});
 	});
 
+	describe("build outputs and build script variables", () => {
+		const codeFacts = facts({
+			npmScripts: new Map([["root", new Set(["build"])]]),
+			fileExists: (file) => ["CONTRIBUTING.md", "scripts/build-binaries.sh"].includes(file),
+			generatedPaths: new Map([
+				["packages/*/dist", { command: "npm run build", line: 2 }],
+				["packages/coding-agent/binaries", { command: "./scripts/build-binaries.sh", line: 3 }],
+			]),
+			gitignore: ["dist/", "packages/*/dist/", "packages/coding-agent/binaries/"],
+			scriptEnvVars: new Set(["ATOMIC_FIXTURE_REBUILD"]),
+		});
+
+		it("lets contributor docs name a build output that a checkout doesn't have yet, and a path under it", () => {
+			const doc: DocFile = {
+				path: "DEV_SETUP.md",
+				text: "Run `npm run build`; it writes `packages/coding-agent/dist`, `packages/ai/dist/index.js` and `packages/coding-agent/binaries`. A typo: `packages/coding-agent/dits`.\n",
+			};
+			assert.deepEqual(only(checkDocs(codeFacts, [doc]), "path"), [
+				"1: `packages/coding-agent/dits` doesn't exist in the repository.",
+			]);
+		});
+
+		it("checks that each build output is one Git ignores and that its command exists", () => {
+			const broken = facts({
+				...codeFacts,
+				generatedPaths: new Map([
+					["packages/*/dist", { command: "npm run bild", line: 2 }],
+					["packages/coding-agent/out", { command: "./scripts/build-binaries.sh", line: 3 }],
+					["packages/coding-agent/binaries", { command: "./scripts/build-binaris.sh", line: 4 }],
+				]),
+			});
+			assert.deepEqual(
+				checkDocs(broken, [])
+					.filter((finding) => finding.check === "generated path")
+					.map((finding) => `${finding.file}:${finding.line}: ${finding.message}`),
+				[
+					"packages/coding-agent/scripts/docs-facts-generated-paths.json:2: `npm run bild` names no script in package.json. Did you mean `npm run build`?",
+					"packages/coding-agent/scripts/docs-facts-generated-paths.json:3: `packages/coding-agent/out` isn't in .gitignore, so it isn't a build output. Add it to .gitignore if a build creates it, or remove it here.",
+					"packages/coding-agent/scripts/docs-facts-generated-paths.json:4: `./scripts/build-binaris.sh` doesn't exist in the repository.",
+				],
+			);
+		});
+
+		it("lets contributor docs, but not user docs, name a variable that only a build script reads", () => {
+			const contributing: DocFile = {
+				path: "CONTRIBUTING.md",
+				text: "Set `ATOMIC_FIXTURE_REBUILD=1` to rebuild.\n",
+			};
+			const userDoc: DocFile = { path: `${DOCS}/build.md`, text: "Set `ATOMIC_FIXTURE_REBUILD=1` to rebuild.\n" };
+			assert.deepEqual(
+				checkDocs(codeFacts, [contributing, userDoc])
+					.filter((finding) => finding.check === "env")
+					.map((finding) => finding.file),
+				[`${DOCS}/build.md`],
+			);
+		});
+	});
+
 	describe("npm scripts and repository paths", () => {
 		const codeFacts = facts({
 			npmScripts: new Map([
@@ -797,6 +858,12 @@ describe("docs facts check on a small repository", () => {
 			'pub fn read() { let _ = std::env::var("ATOMIC_FIXTURE_MOD_SHIPPED"); }\n',
 		);
 		write("install.ps1", '[Environment]::SetEnvironmentVariable("ATOMIC_FIXTURE_REFRESH", $null, "User")\n');
+		write("scripts/build.mjs", "const force = process.env.ATOMIC_FIXTURE_BUILD_FORCE;\n");
+		write(".gitignore", "node_modules/\npackages/*/dist/\n");
+		write(
+			"packages/coding-agent/scripts/docs-facts-generated-paths.json",
+			JSON.stringify({ "packages/*/dist": "npm run build" }, null, "\t"),
+		);
 		write(
 			"packages/coding-agent/src/modes/rpc/rpc-types.ts",
 			'export type RpcCommand =\n\t| { type: "prompt" }\n\t| ViewCommand\n\nexport type Other = string;\n',
@@ -864,6 +931,14 @@ describe("docs facts check on a small repository", () => {
 			"crates/fixture/src/lib.rs:50",
 			"a build without tests compiles an item under any(test, feature)",
 		);
+	});
+
+	it("reads the variables build scripts read, the build outputs it may name, and .gitignore", () => {
+		const real = collectCodeFacts(root);
+		assert.ok(real.scriptEnvVars.has("ATOMIC_FIXTURE_BUILD_FORCE"));
+		assert.ok(!real.envReads.has("ATOMIC_FIXTURE_BUILD_FORCE"), "a build script isn't the shipped source");
+		assert.deepEqual([...real.generatedPaths], [["packages/*/dist", { command: "npm run build", line: 2 }]]);
+		assert.deepEqual(real.gitignore, ["node_modules/", "packages/*/dist/"]);
 	});
 
 	it("knows exported constants that look like variables, and where settings, RPC commands and events are defined", () => {

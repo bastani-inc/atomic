@@ -1,0 +1,4 @@
+{
+	"packages/*/dist": "npm run build",
+	"packages/coding-agent/binaries": "./scripts/build-binaries.sh"
+}
