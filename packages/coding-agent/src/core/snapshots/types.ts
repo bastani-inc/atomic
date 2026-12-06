@@ -439,6 +439,7 @@ export interface BlockdiffChunkRange {
 	readonly length: number;
 }
 
+/** One stored object of a Manifest v3 chunk: every range of its 8 MiB bucket in a single object. */
 export interface BlockdiffManifestChunk {
 	/** Logical alignment bucket index (`Math.floor(ranges[0].offset / chunkSizeBytes)`). */
 	readonly bucket: number;
@@ -457,6 +458,46 @@ export interface BlockdiffManifestChunk {
 	/** Exact uncompressed byte length (`sum(r.length for r in ranges)`). */
 	readonly rawBytes: number;
 }
+
+/**
+ * One stored object of a bucket: the bytes of `ranges`, in range order. A bucket's first layer holds every range the
+ * bucket had when that layer was written; each later layer holds only the 4 KiB blocks that changed since.
+ */
+export interface BlockdiffManifestLayer {
+	/** Sorted, non-overlapping image ranges inside the bucket whose bytes this object holds. */
+	readonly ranges: readonly BlockdiffChunkRange[];
+	/** Content-addressed storage key `data/sha256/<2>/<dataSha256>`. */
+	readonly dataKey: string;
+	/** SHA-256 of the stored bytes (compressed if `encoding === "zstd"`). */
+	readonly dataSha256: string;
+	/** Byte length of the stored object. */
+	readonly dataBytes: number;
+	readonly encoding: SnapshotCompressionMode;
+	/** SHA-256 of the uncompressed bytes of `ranges`, concatenated in range order. */
+	readonly rawSha256: string;
+	/** Uncompressed byte length: the sum of the range lengths. */
+	readonly rawBytes: number;
+}
+
+/**
+ * One fixed `chunkSizeBytes` region of the image in a Manifest v4 snapshot. Its bytes are its layers applied in order:
+ * a later layer replaces the blocks it holds, and blocks outside `ranges` are ignored.
+ */
+export interface BlockdiffManifestBucket {
+	/** Logical bucket index: the bucket covers `[bucket * chunkSizeBytes, (bucket + 1) * chunkSizeBytes)`. */
+	readonly bucket: number;
+	/** Sorted, non-overlapping image ranges where the image differs from its base. */
+	readonly ranges: readonly BlockdiffChunkRange[];
+	/** SHA-256 of the bucket's bytes for `ranges`, concatenated in range order, after every layer is applied. */
+	readonly rawSha256: string;
+	/** The sum of the range lengths. */
+	readonly rawBytes: number;
+	/** One to {@link MAX_BUCKET_LAYERS} stored objects, applied in order. Together they cover every block of `ranges`. */
+	readonly layers: readonly BlockdiffManifestLayer[];
+}
+
+/** Most layers a bucket keeps before a save stores the whole bucket again as one layer. */
+export const MAX_BUCKET_LAYERS = 8;
 
 export interface SnapshotGenerationRecord {
 	readonly generation: number;
@@ -486,14 +527,8 @@ export interface SnapshotHeadSummary {
 	readonly attestation?: unknown;
 }
 
-/**
- * Manifest v3 stored at `manifests/<snapshotId>.json` for a chunked disk-image `.bdiff` snapshot.
- *
- * Stable read-only top-level host fields: `version`, `chain`, `snapshotId`, `generation`, `baseId`,
- * `createdAt`, `os`, `arch`, `imageFormat`, and opaque `attestation`.
- */
-export interface BlockdiffImageManifestV3 {
-	readonly version: 3;
+/** Fields shared by every manifest version. */
+interface BlockdiffImageManifestCommon {
 	readonly chain?: string;
 	readonly snapshotId: string;
 	readonly generation: number;
@@ -522,6 +557,25 @@ export interface BlockdiffImageManifestV3 {
 		readonly head?: string;
 		readonly blueprintHash?: string;
 	};
+	readonly engine: BlockdiffActiveEngine;
+	readonly rolledBackFromGeneration?: number;
+	readonly forkedFrom?: {
+		readonly chain: string;
+		readonly generation: number;
+		readonly snapshotId: string;
+	};
+	/** Chronological history of prior generations on this chain (all retained unless `snapshots.keepGenerations` is set). */
+	readonly history?: readonly SnapshotGenerationRecord[];
+	/** Every referenced `data/sha256/...` object key (the base's compact key, then every chunk or layer key) for GC mark. */
+	readonly blobs: readonly string[];
+}
+
+/**
+ * Manifest v3 stored at `manifests/<snapshotId>.json` by earlier builds: one stored object per 8 MiB bucket. Atomic
+ * still reads it, as a Manifest v4 whose buckets each have one layer.
+ */
+export interface BlockdiffImageManifestV3 extends BlockdiffImageManifestCommon {
+	readonly version: 3;
 	readonly diff: {
 		readonly chunkSizeBytes: number;
 		readonly chunks: readonly BlockdiffManifestChunk[];
@@ -532,17 +586,29 @@ export interface BlockdiffImageManifestV3 {
 		/** Optional full SHA-256 of the quiesced target image (populated when `verifyTarget: true`). */
 		readonly targetRawSha256?: string;
 	};
-	readonly engine: BlockdiffActiveEngine;
-	readonly rolledBackFromGeneration?: number;
-	readonly forkedFrom?: {
-		readonly chain: string;
-		readonly generation: number;
-		readonly snapshotId: string;
+}
+
+/**
+ * Manifest v4 stored at `manifests/<snapshotId>.json` for a chunked disk-image snapshot.
+ *
+ * Stable read-only top-level host fields: `version`, `chain`, `snapshotId`, `generation`, `baseId`,
+ * `createdAt`, `os`, `arch`, `imageFormat`, and opaque `attestation`.
+ */
+export interface BlockdiffImageManifest extends BlockdiffImageManifestCommon {
+	readonly version: 4;
+	readonly diff: {
+		readonly chunkSizeBytes: number;
+		readonly buckets: readonly BlockdiffManifestBucket[];
+		readonly rangeCount: number;
+		/** The sum of every bucket's `rawBytes`. */
+		readonly diffDataBytes: number;
+		/** The sum of every layer's `dataBytes`, a layer shared by two buckets counted for each. */
+		readonly storedBytes: number;
+		/** SHA-256 over the image and base sizes and every bucket's index, ranges and `rawSha256`; see `diffContentSha256`. */
+		readonly contentSha256: string;
+		/** Optional full SHA-256 of the quiesced target image (populated when `verifyTarget: true`). */
+		readonly targetRawSha256?: string;
 	};
-	/** Chronological history of prior generations on this chain (all retained unless `snapshots.keepGenerations` is set). */
-	readonly history?: readonly SnapshotGenerationRecord[];
-	/** Every referenced `data/sha256/...` object key (`[base.compactKey, ...chunks.map(c => c.dataKey)]`) for GC mark. */
-	readonly blobs: readonly string[];
 }
 
 /** Free space on the disk that holds a worktree image, and the space the image may still take there. */

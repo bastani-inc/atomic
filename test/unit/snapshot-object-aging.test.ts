@@ -36,11 +36,12 @@ function objectPath(sandbox: SnapshotSandbox, key: string): string {
 	return join(sandbox.storeDir, ...key.split("/"));
 }
 
+/** Each bucket of a stored manifest with the key of its first stored layer. */
 function manifestChunks(sandbox: SnapshotSandbox, snapshotId: string): { bucket: number; dataKey: string }[] {
 	const manifest = JSON.parse(readFileSync(join(sandbox.storeDir, "manifests", `${snapshotId}.json`), "utf8")) as {
-		diff: { chunks: { bucket: number; dataKey: string }[] };
+		diff: { buckets: { bucket: number; layers: { dataKey: string }[] }[] };
 	};
-	return manifest.diff.chunks;
+	return manifest.diff.buckets.map((b) => ({ bucket: b.bucket, dataKey: b.layers[0]!.dataKey }));
 }
 
 async function savedChain() {

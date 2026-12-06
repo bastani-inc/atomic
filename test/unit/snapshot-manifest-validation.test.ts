@@ -16,13 +16,13 @@ import {
 } from "../../packages/coding-agent/src/core/snapshots/capture.js";
 import {
 	appendGenerationHistory,
-	type BlockdiffImageManifestV3,
+	type BlockdiffImageManifest,
 	buildHeadSummary,
 	extractChainHistory,
 	formatHeadAdvancedMessage,
 	initSnapshotWorktree,
 	isSnapshotError,
-	loadImageManifestV3,
+	loadImageManifest,
 	mintWorktreeChainId,
 	resolveChainKey,
 	type SnapshotGenerationRecord,
@@ -152,7 +152,7 @@ describe("chain head records", () => {
 	});
 
 	test("check that a head and its manifest agree", () => {
-		const manifest = { snapshotId: "snap-1", generation: 2, chain: "c1" } as unknown as BlockdiffImageManifestV3;
+		const manifest = { snapshotId: "snap-1", generation: 2, chain: "c1" } as unknown as BlockdiffImageManifest;
 		assertHeadMatchesManifest("c1", { generation: 2, snapshotId: "snap-1" }, manifest);
 		assertHeadMatchesManifest("c1", { generation: 2, snapshotId: "snap-1" }, {
 			...manifest,
@@ -290,7 +290,7 @@ describe("chain history helpers", () => {
 			{ generation: 2, snapshotId: "snap-2" },
 			{ generation: 3, snapshotId: "snap-3" },
 		],
-	} as unknown as BlockdiffImageManifestV3;
+	} as unknown as BlockdiffImageManifest;
 
 	test("append the head to its recorded history without repeating it", () => {
 		const history = extractChainHistory(manifest, 3, DIGEST);
@@ -319,7 +319,7 @@ describe("chain history helpers", () => {
 			attestation: { sig: "s" },
 			rolledBackFromGeneration: 1,
 			forkedFrom: { chain: "other", generation: 4, snapshotId: "snap-o" },
-		} as unknown as BlockdiffImageManifestV3;
+		} as unknown as BlockdiffImageManifest;
 		const only = extractChainHistory(decorated, 7, DIGEST);
 		assert.equal(only.length, 1);
 		assert.deepEqual(only[0]!.attestation, { sig: "s" });
@@ -338,7 +338,7 @@ describe("chain history helpers", () => {
 			updatedAt: "t",
 		});
 		assert.deepEqual(
-			buildHeadSummary(headState, { ...manifest, attestation: { a: 1 } } as BlockdiffImageManifestV3).attestation,
+			buildHeadSummary(headState, { ...manifest, attestation: { a: 1 } } as BlockdiffImageManifest).attestation,
 			{ a: 1 },
 		);
 	});
@@ -347,7 +347,12 @@ describe("chain history helpers", () => {
 describe("stored manifest validation", () => {
 	type Json = Record<string, unknown>;
 
-	async function realManifest(): Promise<{ readonly store: SnapshotObjectStore; readonly manifest: Json }> {
+	/** Two saves: the first stores each bucket whole, the second adds a layer with only the block it changed. */
+	async function realManifests(): Promise<{
+		readonly store: SnapshotObjectStore;
+		readonly manifest: Json;
+		readonly first: Json;
+	}> {
 		const sandbox = createSnapshotSandbox("atomic-manifest-");
 		const mock = createMockMount();
 		const snapshots = snapshotSettings(sandbox, mock.controller);
@@ -375,12 +380,38 @@ describe("stored manifest validation", () => {
 			env: {},
 		});
 		if (!saved.saved) throw saved.error;
-		const manifest = JSON.parse(
-			readFileSync(join(sandbox.storeDir, "manifests", `${saved.snapshotId}.json`), "utf8"),
-		) as Json;
+		const read = (id: string): Json =>
+			JSON.parse(readFileSync(join(sandbox.storeDir, "manifests", `${id}.json`), "utf8")) as Json;
 		const store = await openSnapshotObjectStore({ url: sandbox.storeUrl, cacheMaxBytes: 0 });
 		stores.push(store);
-		return { store, manifest };
+		return { store, manifest: read(saved.snapshotId), first: read(first.snapshotId) };
+	}
+
+	/** The manifest an earlier build wrote for the same snapshot: one stored object per bucket, under `diff.chunks`. */
+	function asEarlierManifest(manifest: Json): Json {
+		const diff = manifest.diff as Json & { buckets: Json[] };
+		const { buckets, contentSha256: _digest, ...rest } = diff;
+		return {
+			...manifest,
+			version: 3,
+			diff: {
+				...rest,
+				rawBdiffSha256: "c".repeat(64),
+				chunks: buckets.map((b) => {
+					const [layer] = b.layers as Json[];
+					return {
+						bucket: b.bucket,
+						ranges: b.ranges,
+						dataKey: layer!.dataKey,
+						dataSha256: layer!.dataSha256,
+						dataBytes: layer!.dataBytes,
+						encoding: layer!.encoding,
+						rawSha256: b.rawSha256,
+						rawBytes: b.rawBytes,
+					};
+				}),
+			},
+		};
 	}
 
 	let counter = 0;
@@ -406,64 +437,145 @@ describe("stored manifest validation", () => {
 	}
 
 	test("loads a manifest written by a real save, by id and by digest", async () => {
-		const { store, manifest } = await realManifest();
+		const { store, manifest } = await realManifests();
 		const { id, sha } = await put(store, manifest);
-		const loaded = await loadImageManifestV3(store, id, sha);
+		const loaded = await loadImageManifest(store, id, sha);
 		assert.equal(loaded.snapshotId, id);
+		assert.equal(loaded.version, 4);
 		assert.equal(loaded.generation, 2);
 		assert.equal(((loaded.history ?? []) as unknown[]).length, 1);
-		assert.equal((await loadImageManifestV3(store, id)).snapshotId, id);
+		assert.equal((await loadImageManifest(store, id)).snapshotId, id);
+	});
+
+	test("stores a small change to a bucket as a layer holding only the changed block", async () => {
+		const { manifest, first } = await realManifests();
+		const bucketOf = (m: Json): Json => (m.diff as { buckets: Json[] }).buckets[0]!;
+		const before = bucketOf(first);
+		const after = bucketOf(manifest);
+		assert.deepEqual(before.ranges, [{ offset: BLOCK * 3, length: BLOCK }]);
+		assert.equal((before.layers as Json[]).length, 1);
+		assert.deepEqual(after.ranges, [
+			{ offset: BLOCK * 3, length: BLOCK },
+			{ offset: BLOCK * 5, length: BLOCK },
+		]);
+		const layers = after.layers as Json[];
+		assert.equal(layers.length, 2);
+		assert.deepEqual(layers[0], (before.layers as Json[])[0]);
+		assert.deepEqual(layers[1]!.ranges, [{ offset: BLOCK * 5, length: BLOCK }]);
+		assert.equal(layers[1]!.rawBytes, BLOCK);
+		// The other bucket did not change, so the second save names the same stored object for it.
+		assert.deepEqual(
+			(manifest.diff as { buckets: Json[] }).buckets[1],
+			(first.diff as { buckets: Json[] }).buckets[1],
+		);
+	});
+
+	test("reads a manifest an earlier build wrote, as buckets of one layer each", async () => {
+		const { store, first } = await realManifests();
+		const earlier = asEarlierManifest(first);
+		const { id } = await put(store, earlier);
+		const loaded = await loadImageManifest(store, id);
+		assert.equal(loaded.version, 4);
+		const current = first.diff as { buckets: Json[]; contentSha256: string };
+		assert.deepEqual(loaded.diff.buckets, current.buckets);
+		assert.equal(loaded.diff.contentSha256, current.contentSha256);
+		assert.deepEqual(loaded.blobs, first.blobs);
+
+		const chunks = (earlier.diff as { chunks: Json[] }).chunks;
+		const entry = "chunk entry has an invalid digest, key namespace, encoding, or size";
+		const cases: [string, Json, string][] = [
+			["chunks not list", patch(earlier, "diff.chunks", {}), "does not match chunked disk-image schema v3"],
+			[
+				"raw bdiff digest",
+				patch(earlier, "diff.rawBdiffSha256", "zz"),
+				"diff header fields are invalid or out of bounds",
+			],
+			[
+				"chunk key",
+				patch(earlier, "diff.chunks", [{ ...chunks[0], dataKey: "data/sha256/zz/x" }, ...chunks.slice(1)]),
+				entry,
+			],
+			[
+				"chunk order",
+				patch(earlier, "diff.chunks", [chunks[0], chunks[0]]),
+				"buckets are not in strictly increasing order",
+			],
+			[
+				"chunk raw bytes sum",
+				patch(earlier, "diff.chunks", [
+					{ ...chunks[0], rawBytes: (chunks[0]!.rawBytes as number) + BLOCK },
+					...chunks.slice(1),
+				]),
+				"chunk rawBytes does not match sum of range lengths",
+			],
+		];
+		for (const [label, variant, detail] of cases) {
+			const put1 = await put(store, variant);
+			await assert.rejects(
+				loadImageManifest(store, put1.id),
+				corrupt(unusableManifest(put1.id, `its manifest is invalid (${detail})`)),
+				label,
+			);
+		}
 	});
 
 	test("refuses a bad digest argument, a missing manifest and text that is not JSON", async () => {
-		const { store, manifest } = await realManifest();
+		const { store, manifest } = await realManifests();
 		const { id } = await put(store, manifest);
 		await assert.rejects(
-			loadImageManifestV3(store, id, "XYZ"),
+			loadImageManifest(store, id, "XYZ"),
 			corrupt(unusableManifest(id, "the manifest checksum recorded for it is not a SHA-256 digest")),
 		);
-		await assert.rejects(loadImageManifestV3(store, id, "b".repeat(64)));
+		await assert.rejects(loadImageManifest(store, id, "b".repeat(64)));
 		await assert.rejects(
-			loadImageManifestV3(store, "../manifests/x"),
+			loadImageManifest(store, "../manifests/x"),
 			corrupt('Invalid snapshot identifier "../manifests/x".'),
 		);
 		await assert.rejects(
-			loadImageManifestV3(store, "snap-never-written"),
+			loadImageManifest(store, "snap-never-written"),
 			corrupt(unusableManifest("snap-never-written", "its manifest is missing from storage")),
 		);
 		const notJson = await put(store, "{ not json");
 		await assert.rejects(
-			loadImageManifestV3(store, notJson.id),
+			loadImageManifest(store, notJson.id),
 			corrupt(unusableManifest(notJson.id, "its manifest is not valid JSON")),
 		);
 	});
 
 	test("refuses manifests that break the schema, digests, keys or bounds", async () => {
-		const { store, manifest } = await realManifest();
-		const diff = manifest.diff as { chunks: Json[]; chunkSizeBytes: number; rangeCount: number };
-		const chunk0 = diff.chunks[0]!;
-		const ranges0 = chunk0.ranges as { offset: number; length: number }[];
+		const { store, manifest } = await realManifests();
+		const diff = manifest.diff as { buckets: Json[]; chunkSizeBytes: number; rangeCount: number };
+		const bucket0 = diff.buckets[0]!;
+		const layers0 = bucket0.layers as Json[];
+		const layer0 = layers0[0]!;
+		const ranges0 = bucket0.ranges as { offset: number; length: number }[];
 		const history0 = (manifest.history as Json[])[0]!;
 		const base = manifest.base as Json;
 		const imageBytes = manifest.imageBytes as number;
-		const schema = "does not match chunked disk-image schema v3";
+		const schema = "does not match chunked disk-image schema v4";
 		const baseDigests = "base digest fields must be 64-character lowercase hex SHA-256 strings";
 		const baseSizes = "base size fields must be bounded non-negative integers";
 		const diffHeader = "diff header fields are invalid or out of bounds";
-		const chunkEntry = "chunk entry has invalid bucket, digest, key namespace, encoding, or size bounds";
-		const chunkRange = "chunk range is misaligned, overlapping, or out of bucket/image bounds";
-		const totals = "manifest diff totals or rangeCount do not match chunks";
-		const blobs = "blobs must list exactly the referenced chunk keys (and optional base compact key)";
+		const order = "buckets are not in strictly increasing order";
+		const bucketEntry = "bucket entry has an invalid digest or size";
+		const bucketRange = "bucket range is misaligned, overlapping, or out of bucket/image bounds";
+		const layerCount = "a bucket must have 1 to 8 layers";
+		const layerEntry = "layer entry has an invalid digest, key namespace, encoding, or size";
+		const layerRange = "layer range is misaligned, overlapping, or out of bucket/image bounds";
+		const totals = "manifest diff totals or rangeCount do not match its buckets";
+		const blobs = "blobs must list exactly the referenced layer keys (and optional base compact key)";
 		const historyEntry =
 			"history entry has invalid generation order, identifiers, sizes, timestamp, or manifestSha256";
 		const forked = "forkedFrom must name a valid source chain, generation, and snapshotId";
 		const rolledBack = "rolledBackFromGeneration must be an integer generation older than this manifest";
-		const withChunk = (changes: Json): Json =>
-			patch(manifest, "diff.chunks", [{ ...chunk0, ...changes }, ...diff.chunks.slice(1)]);
-		const withRanges = (ranges: unknown): Json => withChunk({ ranges });
+		const withBucket = (changes: Json): Json =>
+			patch(manifest, "diff.buckets", [{ ...bucket0, ...changes }, ...diff.buckets.slice(1)]);
+		const withRanges = (ranges: unknown): Json => withBucket({ ranges });
+		const withLayers = (layers: unknown): Json => withBucket({ layers });
+		const withLayer = (changes: Json): Json => withLayers([{ ...layer0, ...changes }, ...layers0.slice(1)]);
 		const withHistory = (changes: Json): Json => patch(manifest, "history", [{ ...history0, ...changes }]);
-		const chunkKeys = diff.chunks.map((c) => c.dataKey as string);
-		const bucketStart = (chunk0.bucket as number) * diff.chunkSizeBytes;
+		const layerKeys = [...new Set(diff.buckets.flatMap((b) => (b.layers as Json[]).map((l) => l.dataKey as string)))];
+		const bucketStart = (bucket0.bucket as number) * diff.chunkSizeBytes;
 
 		const cases: [string, Json, string][] = [
 			["version", patch(manifest, "version", 2), schema],
@@ -487,7 +599,7 @@ describe("stored manifest validation", () => {
 			["no base", patch(manifest, "base", undefined), schema],
 			["base text", patch(manifest, "base", "base"), schema],
 			["no diff", patch(manifest, "diff", undefined), schema],
-			["chunks not list", patch(manifest, "diff.chunks", {}), schema],
+			["buckets not list", patch(manifest, "diff.buckets", {}), schema],
 			[
 				"base id invalid",
 				patch(patch(manifest, "base.baseId", "../b"), "baseId", "../b"),
@@ -537,7 +649,8 @@ describe("stored manifest validation", () => {
 			["chunk size text", patch(manifest, "diff.chunkSizeBytes", "4096"), diffHeader],
 			["range count", patch(manifest, "diff.rangeCount", -1), diffHeader],
 			["range count text", patch(manifest, "diff.rangeCount", "1"), diffHeader],
-			["raw bdiff digest", patch(manifest, "diff.rawBdiffSha256", "zz"), diffHeader],
+			["content digest", patch(manifest, "diff.contentSha256", "zz"), diffHeader],
+			["content digest missing", patch(manifest, "diff.contentSha256", undefined), diffHeader],
 			["target digest", patch(manifest, "diff.targetRawSha256", "B".repeat(64)), diffHeader],
 			["target digest number", patch(manifest, "diff.targetRawSha256", 3), diffHeader],
 			["diff data bytes", patch(manifest, "diff.diffDataBytes", -1), diffHeader],
@@ -545,60 +658,91 @@ describe("stored manifest validation", () => {
 			["diff data bytes past image", patch(manifest, "diff.diffDataBytes", imageBytes + 1), diffHeader],
 			["stored bytes", patch(manifest, "diff.storedBytes", 0.5), diffHeader],
 			["stored bytes negative", patch(manifest, "diff.storedBytes", -3), diffHeader],
-			["chunk null", patch(manifest, "diff.chunks", [null]), chunkEntry],
-			["chunk bucket text", withChunk({ bucket: "0" }), chunkEntry],
-			["chunk bucket order", patch(manifest, "diff.chunks", [chunk0, chunk0]), chunkEntry],
-			["chunk data digest", withChunk({ dataSha256: "Q".repeat(64) }), chunkEntry],
-			["chunk raw digest", withChunk({ rawSha256: 1 }), chunkEntry],
-			["chunk key", withChunk({ dataKey: `data/sha256/zz/${chunk0.dataSha256 as string}` }), chunkEntry],
-			["chunk encoding", withChunk({ encoding: "gzip" }), chunkEntry],
-			["chunk data bytes", withChunk({ dataBytes: -1 }), chunkEntry],
-			["chunk data bytes text", withChunk({ dataBytes: "1" }), chunkEntry],
-			["chunk zstd empty", withChunk({ dataBytes: 0 }), chunkEntry],
+			["bucket null", patch(manifest, "diff.buckets", [null]), "bucket entry is not an object"],
+			["bucket index text", withBucket({ bucket: "0" }), order],
+			["bucket order", patch(manifest, "diff.buckets", [bucket0, bucket0]), order],
 			[
-				"chunk zstd too large",
-				withChunk({ dataBytes: (chunk0.rawBytes as number) + Math.floor((chunk0.rawBytes as number) / 128) + 513 }),
-				chunkEntry,
+				"bucket past image",
+				withBucket({ bucket: imageBytes / diff.chunkSizeBytes + 5 }),
+				"a bucket lies outside imageBytes",
 			],
-			[
-				"chunk stored differs when not compressed",
-				withChunk({ encoding: "none", dataBytes: (chunk0.rawBytes as number) + 1 }),
-				chunkEntry,
-			],
-			["chunk raw bytes", withChunk({ rawBytes: 1.5 }), chunkEntry],
-			["chunk raw bytes negative", withChunk({ rawBytes: -1 }), chunkEntry],
-			["chunk raw bytes past bucket", withChunk({ rawBytes: diff.chunkSizeBytes + 4096 }), chunkEntry],
-			["chunk ranges missing", withChunk({ ranges: undefined }), chunkEntry],
-			["chunk ranges empty", withRanges([]), chunkEntry],
-			[
-				"chunk bucket past image",
-				withChunk({ bucket: imageBytes / diff.chunkSizeBytes + 5 }),
-				"chunk bucket lies outside imageBytes",
-			],
-			["range null", withRanges([null]), chunkRange],
-			["range offset text", withRanges([{ ...ranges0[0], offset: "0" }]), chunkRange],
-			["range before bucket", withRanges([{ offset: bucketStart - 4096, length: 4096 }]), chunkRange],
-			["range offset unaligned", withRanges([{ ...ranges0[0], offset: ranges0[0]!.offset + 1 }]), chunkRange],
-			["range length zero", withRanges([{ ...ranges0[0], length: 0 }]), chunkRange],
-			["range length text", withRanges([{ ...ranges0[0], length: "1" }]), chunkRange],
-			["range length short", withRanges([{ ...ranges0[0], length: 100 }]), chunkRange],
+			["bucket digest", withBucket({ rawSha256: "Q".repeat(64) }), bucketEntry],
+			["bucket raw bytes", withBucket({ rawBytes: 1.5 }), bucketEntry],
+			["bucket raw bytes past bucket", withBucket({ rawBytes: diff.chunkSizeBytes + 4096 }), bucketEntry],
+			["bucket ranges missing", withBucket({ ranges: undefined }), bucketRange],
+			["bucket ranges empty", withRanges([]), bucketRange],
+			["range null", withRanges([null]), bucketRange],
+			["range offset text", withRanges([{ ...ranges0[0], offset: "0" }]), bucketRange],
+			["range before bucket", withRanges([{ offset: bucketStart - 4096, length: 4096 }]), bucketRange],
+			["range offset unaligned", withRanges([{ ...ranges0[0], offset: ranges0[0]!.offset + 1 }]), bucketRange],
+			["range length zero", withRanges([{ ...ranges0[0], length: 0 }]), bucketRange],
+			["range length short", withRanges([{ ...ranges0[0], length: 100 }]), bucketRange],
 			[
 				"range overlap",
 				withRanges([
 					{ offset: ranges0[0]!.offset, length: 8192 },
 					{ offset: ranges0[0]!.offset + 4096, length: 4096 },
 				]),
-				chunkRange,
+				bucketRange,
 			],
 			[
 				"range past bucket",
 				withRanges([{ offset: bucketStart + diff.chunkSizeBytes - 4096, length: 8192 }]),
-				chunkRange,
+				bucketRange,
 			],
 			[
-				"raw bytes sum",
-				withChunk({ rawBytes: (chunk0.rawBytes as number) + 4096 }),
-				"chunk rawBytes does not match sum of range lengths",
+				"bucket raw bytes sum",
+				withBucket({ rawBytes: (bucket0.rawBytes as number) + 4096 }),
+				"bucket rawBytes does not match sum of range lengths",
+			],
+			["layers missing", withBucket({ layers: undefined }), layerCount],
+			["layers empty", withLayers([]), layerCount],
+			["nine layers", withLayers(Array.from({ length: 9 }, () => layer0)), layerCount],
+			["layer null", withLayers([null]), "layer entry is not an object"],
+			["layer data digest", withLayer({ dataSha256: "Q".repeat(64) }), layerEntry],
+			["layer raw digest", withLayer({ rawSha256: 1 }), layerEntry],
+			["layer key", withLayer({ dataKey: `data/sha256/zz/${layer0.dataSha256 as string}` }), layerEntry],
+			["layer encoding", withLayer({ encoding: "gzip" }), layerEntry],
+			["layer data bytes", withLayer({ dataBytes: -1 }), layerEntry],
+			["layer zstd empty", withLayer({ dataBytes: 0 }), layerEntry],
+			[
+				"layer zstd too large",
+				withLayer({ dataBytes: (layer0.rawBytes as number) + Math.floor((layer0.rawBytes as number) / 128) + 513 }),
+				layerEntry,
+			],
+			[
+				"layer stored differs when not compressed",
+				withLayer({ encoding: "none", dataBytes: (layer0.rawBytes as number) + 1 }),
+				layerEntry,
+			],
+			["layer raw bytes past bucket", withLayer({ rawBytes: diff.chunkSizeBytes + 4096 }), layerEntry],
+			["layer ranges empty", withLayer({ ranges: [] }), layerRange],
+			[
+				"layer range outside bucket",
+				withLayer({ ranges: [{ offset: bucketStart + diff.chunkSizeBytes, length: 4096 }] }),
+				layerRange,
+			],
+			[
+				"layer raw bytes sum",
+				withLayer({ rawBytes: (layer0.rawBytes as number) + 4096 }),
+				"layer rawBytes does not match sum of range lengths",
+			],
+			[
+				"layers hold too much",
+				withLayers(
+					Array.from({ length: 3 }, () => ({
+						...layer0,
+						ranges: [{ offset: bucketStart, length: diff.chunkSizeBytes }],
+						rawBytes: diff.chunkSizeBytes,
+					})),
+				),
+				"a bucket's layers hold more than twice chunkSizeBytes",
+			],
+			["block no layer holds", withLayers(layers0.slice(0, 1)), "a bucket has blocks that no layer holds"],
+			[
+				"content digest of other content",
+				withBucket({ rawSha256: "d".repeat(64) }),
+				"diff.contentSha256 does not match its buckets",
 			],
 			[
 				"total raw bytes",
@@ -613,9 +757,9 @@ describe("stored manifest validation", () => {
 			["total range count", patch(manifest, "diff.rangeCount", diff.rangeCount + 1), totals],
 			["blobs missing", patch(manifest, "blobs", undefined), "blobs must be an array of canonical data keys"],
 			["blobs numbers", patch(manifest, "blobs", [1]), "blobs must be an array of canonical data keys"],
-			["blobs short", patch(manifest, "blobs", chunkKeys.slice(1)), blobs],
-			["blobs extra", patch(manifest, "blobs", [...chunkKeys, `data/sha256/00/${"0".repeat(64)}`]), blobs],
-			["blobs repeated", patch(manifest, "blobs", [...chunkKeys, chunkKeys[0]]), blobs],
+			["blobs short", patch(manifest, "blobs", layerKeys.slice(1)), blobs],
+			["blobs extra", patch(manifest, "blobs", [...layerKeys, `data/sha256/00/${"0".repeat(64)}`]), blobs],
+			["blobs repeated", patch(manifest, "blobs", [...layerKeys, layerKeys[0]]), blobs],
 			["rolled back zero", patch(manifest, "rolledBackFromGeneration", 0), rolledBack],
 			["rolled back same", patch(manifest, "rolledBackFromGeneration", manifest.generation), rolledBack],
 			["rolled back text", patch(manifest, "rolledBackFromGeneration", "1"), rolledBack],
@@ -662,7 +806,7 @@ describe("stored manifest validation", () => {
 		for (const [label, variant, detail] of cases) {
 			const { id } = await put(store, variant);
 			await assert.rejects(
-				loadImageManifestV3(store, id),
+				loadImageManifest(store, id),
 				corrupt(unusableManifest(id, `its manifest is invalid (${detail})`)),
 				label,
 			);
@@ -671,16 +815,16 @@ describe("stored manifest validation", () => {
 		const wrongId = await put(store, manifest);
 		const renamed = await put(store, JSON.stringify({ ...manifest, snapshotId: wrongId.id }));
 		await assert.rejects(
-			loadImageManifestV3(store, renamed.id),
+			loadImageManifest(store, renamed.id),
 			corrupt(unusableManifest(renamed.id, `its manifest is invalid (${schema})`)),
 		);
 		assert.ok(base);
 	});
 
 	test("accepts the optional fields at their edges", async () => {
-		const { store, manifest } = await realManifest();
-		const diff = manifest.diff as { chunks: Json[] };
-		const chunkKeys = diff.chunks.map((c) => c.dataKey as string);
+		const { store, manifest } = await realManifests();
+		const diff = manifest.diff as { buckets: Json[] };
+		const layerKeys = [...new Set(diff.buckets.flatMap((b) => (b.layers as Json[]).map((l) => l.dataKey as string)))];
 		const accepted: Json[] = [
 			patch(manifest, "history", undefined),
 			patch(manifest, "history", []),
@@ -688,7 +832,7 @@ describe("stored manifest validation", () => {
 			patch(manifest, "diff.targetRawSha256", undefined),
 			patch(manifest, "base.compactBytes", 0),
 			patch(manifest, "base.envHash", "e".repeat(256)),
-			patch(manifest, "blobs", [...chunkKeys].reverse()),
+			patch(manifest, "blobs", [...layerKeys].reverse()),
 			patch(manifest, "rolledBackFromGeneration", 1),
 			patch(patch(patch(manifest, "history", undefined), "generation", 1), "forkedFrom", {
 				chain: "other-chain",
@@ -698,7 +842,7 @@ describe("stored manifest validation", () => {
 		];
 		for (const variant of accepted) {
 			const { id } = await put(store, variant);
-			assert.equal((await loadImageManifestV3(store, id)).snapshotId, id);
+			assert.equal((await loadImageManifest(store, id)).snapshotId, id);
 		}
 	});
 });

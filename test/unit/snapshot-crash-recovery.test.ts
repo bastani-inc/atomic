@@ -247,9 +247,9 @@ describe("leftovers of crashed processes", () => {
 				...(marker !== "no-backup" ? { backupImagePath: aside } : {}),
 			});
 			const manifest = readJson(join(env.sandbox.storeDir, "manifests", `${env.gen1.snapshotId}.json`)) as {
-				diff: { chunks: { dataKey: string }[] };
+				diff: { buckets: { layers: { dataKey: string }[] }[] };
 			};
-			const chunkKey = manifest.diff.chunks[0]!.dataKey;
+			const chunkKey = manifest.diff.buckets[0]!.layers[0]!.dataKey;
 			renameSync(join(env.sandbox.storeDir, ...chunkKey.split("/")), join(env.sandbox.root, "parked-chunk"));
 
 			if (marker === "bound") {

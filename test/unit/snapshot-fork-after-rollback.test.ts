@@ -20,7 +20,7 @@ import {
 	forkSnapshot,
 	initSnapshotWorktree,
 	listSnapshotGenerations,
-	loadImageManifestV3,
+	loadImageManifest,
 	prepareSnapshotBase,
 	restoreSnapshot,
 	rollbackSnapshot,
@@ -283,7 +283,7 @@ async function manifestsThatDoNotLoad(storeDir: string): Promise<string[]> {
 				.update(readFileSync(join(storeDir, "manifests", name)))
 				.digest("hex");
 			try {
-				const manifest = await loadImageManifestV3(store, snapshotId, digest);
+				const manifest = await loadImageManifest(store, snapshotId, digest);
 				if (manifest.forkedFrom !== undefined && (manifest.generation !== 1 || (manifest.history ?? []).length > 0))
 					failures.push(`${snapshotId} records a fork on generation ${manifest.generation}`);
 				if (manifest.rolledBackFromGeneration !== undefined && manifest.forkedFrom !== undefined)

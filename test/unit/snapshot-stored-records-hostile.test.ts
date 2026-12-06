@@ -12,10 +12,7 @@ import {
 	type SnapshotObjectStore,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import { computeBaseId } from "../../packages/coding-agent/src/core/snapshots/base-image.js";
-import {
-	listSnapshotGenerations,
-	loadImageManifestV3,
-} from "../../packages/coding-agent/src/core/snapshots/capture.js";
+import { listSnapshotGenerations, loadImageManifest } from "../../packages/coding-agent/src/core/snapshots/capture.js";
 import {
 	assertConfinedImagePath,
 	canonicalWorktreePath,
@@ -89,8 +86,107 @@ function rangesInBucket(rng: Rng, start: number, end: number): { offset: number;
 	return ranges;
 }
 
+/** A stored object holding the bytes of `ranges`, with random digests, sized like one save writes. */
+function storedObject(rng: Rng, ranges: { offset: number; length: number }[]): Json {
+	const rawBytes = ranges.reduce((sum, r) => sum + r.length, 0);
+	const encoding = pick(rng, ["zstd", "none"]);
+	const dataSha256 = hex(rng);
+	return {
+		ranges,
+		dataKey: dataObjectKey(dataSha256),
+		dataSha256,
+		dataBytes: encoding === "none" ? rawBytes : 1 + int(rng, zstdBound(rawBytes)),
+		encoding,
+		rawSha256: hex(rng),
+		rawBytes,
+	};
+}
+
+/** One to three layers that together hold every range of the chunk's bucket, patches holding at most one chunk size. */
+function layersFor(rng: Rng, chunk: Json, chunkSizeBytes: number): Json[] {
+	const ranges: { offset: number; length: number }[] = chunk.ranges;
+	const left = ranges.length > 1 && rng() < 0.2 ? int(rng, ranges.length) : -1;
+	const layers = [
+		storedObject(
+			rng,
+			ranges.filter((_, i) => i !== left),
+		),
+	];
+	let patchBytes = 0;
+	const patches = left >= 0 ? 1 + int(rng, 2) : int(rng, 3);
+	for (let n = 0; n < patches; n += 1) {
+		const subset = ranges.filter((_, i) => i === left || rng() < 0.4);
+		const picked = subset.length > 0 ? subset : [ranges[int(rng, ranges.length)]!];
+		const bytes = picked.reduce((sum, r) => sum + r.length, 0);
+		if (patchBytes + bytes > chunkSizeBytes) break;
+		patchBytes += bytes;
+		layers.push(storedObject(rng, picked));
+	}
+	if (left >= 0 && layers.length === 1) layers.push(storedObject(rng, [ranges[left]!]));
+	return layers;
+}
+
+/** The digest a Manifest v4 records over its diff, computed here from its definition. */
+function contentDigest(chunkSizeBytes: number, imageBytes: number, baseImageBytes: number, buckets: Json[]): string {
+	const hash = createHash("sha256");
+	const u64 = (n: number): Buffer => {
+		const b = Buffer.alloc(8);
+		b.writeBigUInt64LE(BigInt(n));
+		return b;
+	};
+	hash.update("atomic snapshot diff\0");
+	hash.update(u64(chunkSizeBytes));
+	hash.update(u64(imageBytes));
+	hash.update(u64(baseImageBytes));
+	hash.update(u64(buckets.length));
+	for (const b of buckets) {
+		hash.update(u64(b.bucket));
+		hash.update(u64(b.rawBytes));
+		hash.update(Buffer.from(b.rawSha256, "hex"));
+		hash.update(u64(b.ranges.length));
+		for (const r of b.ranges) {
+			hash.update(u64(r.offset));
+			hash.update(u64(r.length));
+		}
+	}
+	return hash.digest("hex");
+}
+
+/** The Manifest v4 a Manifest v3 is read as: each chunk becomes a bucket with one layer. */
+function readAsCurrent(m: Json): Json {
+	if (m.version !== 3) return m;
+	const { chunks, rawBdiffSha256: _digest, ...diff } = m.diff;
+	const buckets = chunks.map((c: Json) => ({
+		bucket: c.bucket,
+		ranges: c.ranges,
+		rawSha256: c.rawSha256,
+		rawBytes: c.rawBytes,
+		layers: [
+			{
+				ranges: c.ranges,
+				dataKey: c.dataKey,
+				dataSha256: c.dataSha256,
+				dataBytes: c.dataBytes,
+				encoding: c.encoding,
+				rawSha256: c.rawSha256,
+				rawBytes: c.rawBytes,
+			},
+		],
+	}));
+	return {
+		...m,
+		version: 4,
+		diff: {
+			...diff,
+			buckets,
+			contentSha256: contentDigest(m.diff.chunkSizeBytes, m.imageBytes, m.base.imageBytes, buckets),
+		},
+	};
+}
+
 /** Builds a manifest that follows every rule in `manifestProblems`, shaped like the ones `save` writes. */
 function validManifest(rng: Rng): Json {
+	const version = rng() < 0.3 ? 3 : 4;
 	const chunkSizeBytes = BLOCK * pick(rng, [1, 2, 4, 16, 2048]);
 	const chunkBlocks = chunkSizeBytes / BLOCK;
 	const bucketCount = 1 + int(rng, 10);
@@ -155,8 +251,16 @@ function validManifest(rng: Rng): Json {
 				: rng() < 0.5
 					? { attestation: { checkpointOf: `c1@${generation}` } }
 					: {};
+	const buckets = chunks.map((c) => ({
+		bucket: c.bucket,
+		ranges: c.ranges,
+		rawSha256: c.rawSha256,
+		rawBytes: c.rawBytes,
+		layers: layersFor(rng, c, chunkSizeBytes),
+	}));
+	const layerKeys = buckets.flatMap((b) => b.layers.map((l: Json) => l.dataKey));
 	return {
-		version: 3,
+		version,
 		chain: "c1",
 		snapshotId: `snap-${hex(rng, 32)}`,
 		generation,
@@ -169,17 +273,22 @@ function validManifest(rng: Rng): Json {
 		base,
 		diff: {
 			chunkSizeBytes,
-			chunks,
+			...(version === 3 ? { chunks } : { buckets }),
 			rangeCount: chunks.reduce((sum, c) => sum + c.ranges.length, 0),
 			diffDataBytes: chunks.reduce((sum, c) => sum + c.rawBytes, 0),
-			storedBytes: chunks.reduce((sum, c) => sum + c.dataBytes, 0),
-			rawBdiffSha256: hex(rng),
+			storedBytes:
+				version === 3
+					? chunks.reduce((sum, c) => sum + c.dataBytes, 0)
+					: buckets.reduce((sum, b) => sum + b.layers.reduce((n: number, l: Json) => n + l.dataBytes, 0), 0),
+			...(version === 3
+				? { rawBdiffSha256: hex(rng) }
+				: { contentSha256: contentDigest(chunkSizeBytes, imageBytes, imageBytes, buckets) }),
 			...(rng() < 0.5 ? { targetRawSha256: hex(rng) } : {}),
 		},
 		engine: pick(rng, ENGINES),
 		...(history.length > 0 ? { history } : {}),
 		...lineage,
-		blobs: [...new Set([base.compactKey, ...chunks.map((c) => c.dataKey)])].sort(),
+		blobs: [...new Set([base.compactKey, ...(version === 3 ? chunks.map((c) => c.dataKey) : layerKeys)])].sort(),
 	};
 }
 
@@ -200,7 +309,7 @@ function manifestProblems(m: Json, requestedId: string): string[] {
 		problems.push(rule);
 	};
 	if (!isObject(m)) return ["the manifest is a JSON object"];
-	if (m.version !== 3) fail("version is 3");
+	if (m.version !== 3 && m.version !== 4) fail("version is 3 or 4");
 	if (m.snapshotId !== requestedId) fail("snapshotId is the requested snapshot");
 	if (!isCount(m.generation) || m.generation < 1) fail("generation is a whole number of 1 or more");
 	if (m.chain !== undefined && !isStoredId(m.chain)) fail("chain is a valid chain id");
@@ -241,11 +350,14 @@ function manifestProblems(m: Json, requestedId: string): string[] {
 	const chunkSize = diff.chunkSizeBytes;
 	const chunkSizeOk = isCount(chunkSize) && chunkSize >= BLOCK && chunkSize % BLOCK === 0;
 	if (!chunkSizeOk) fail("diff.chunkSizeBytes is a positive multiple of 4096");
-	if (!isDigest(diff.rawBdiffSha256)) fail("diff.rawBdiffSha256 is a SHA-256 digest");
+	const v3 = m.version === 3;
+	if (v3 && !isDigest(diff.rawBdiffSha256)) fail("diff.rawBdiffSha256 is a SHA-256 digest");
+	if (!v3 && !isDigest(diff.contentSha256)) fail("diff.contentSha256 is a SHA-256 digest");
 	if (diff.targetRawSha256 !== undefined && !isDigest(diff.targetRawSha256))
 		fail("diff.targetRawSha256 is a SHA-256 digest when present");
-	if (!Array.isArray(diff.chunks)) {
-		fail("diff.chunks is a list");
+	const entries = v3 ? diff.chunks : diff.buckets;
+	if (!Array.isArray(entries)) {
+		fail(v3 ? "diff.chunks is a list" : "diff.buckets is a list");
 		return problems;
 	}
 	let previousBucket = -1;
@@ -254,61 +366,129 @@ function manifestProblems(m: Json, requestedId: string): string[] {
 	let rawTotal = 0;
 	let storedTotal = 0;
 	const dataKeys: string[] = [];
-	for (const chunk of diff.chunks) {
-		if (!isObject(chunk)) {
-			fail("each chunk is an object");
+	const diffProblemsBefore = problems.length;
+	/** Rules of the ranges of a chunk, bucket or layer; returns their total, or NaN. */
+	const checkRanges = (o: Json, what: string, bucketStart: number, bucketEnd: number): number => {
+		if (!Array.isArray(o.ranges) || o.ranges.length === 0) {
+			fail(`each ${what} has at least one range`);
+			return Number.NaN;
+		}
+		let rawSum = 0;
+		let end0 = -1;
+		for (const range of o.ranges) {
+			if (!isObject(range) || !isCount(range.offset) || !isCount(range.length) || range.length < 1) {
+				fail("each range has a whole-number offset and a positive length");
+				rawSum = Number.NaN;
+				continue;
+			}
+			const end = range.offset + range.length;
+			if (range.offset % BLOCK !== 0) fail("range offsets are 4096-aligned");
+			if (range.length % BLOCK !== 0 && end !== m.imageBytes)
+				fail("range lengths are 4096-aligned unless the range ends the image");
+			if (!(range.offset >= bucketStart && end <= bucketEnd)) fail(`each range lies inside its ${what} bucket`);
+			if (range.offset < end0) fail(`a ${what}'s ranges are sorted and do not overlap`);
+			end0 = Math.max(end0, end);
+			rawSum += range.length;
+		}
+		if (o.rawBytes !== rawSum) fail(`${what}.rawBytes is the sum of its range lengths`);
+		if (!isCount(o.rawBytes)) fail(`${what}.rawBytes is a whole number`);
+		if (!isDigest(o.rawSha256)) fail(`${what}.rawSha256 is a SHA-256 digest`);
+		return rawSum;
+	};
+	/** Rules of one stored object (a v3 chunk or a v4 layer); returns its ranges' total, or NaN. */
+	const checkObject = (o: Json, what: string, bucketStart: number, bucketEnd: number): number => {
+		const rawSum = checkRanges(o, what, bucketStart, bucketEnd);
+		if (!isDigest(o.dataSha256)) fail(`${what}.dataSha256 is a SHA-256 digest`);
+		else if (o.dataKey !== dataObjectKey(o.dataSha256)) fail(`${what}.dataKey is the data key of its dataSha256`);
+		if (typeof o.dataKey === "string") dataKeys.push(o.dataKey);
+		if (!isCount(o.dataBytes)) {
+			fail(`${what}.dataBytes is a whole number`);
+		} else {
+			storedTotal += o.dataBytes;
+			if (o.encoding === "none") {
+				if (o.dataBytes !== o.rawBytes) fail(`an uncompressed ${what} stores exactly rawBytes`);
+			} else if (o.encoding === "zstd") {
+				if (!isCount(o.rawBytes) || o.dataBytes < 1 || o.dataBytes > zstdBound(o.rawBytes))
+					fail(`a zstd ${what} stores at most the zstd bound of rawBytes`);
+			} else {
+				fail(`${what}.encoding is zstd or none`);
+			}
+		}
+		return rawSum;
+	};
+	for (const entry of entries) {
+		if (!isObject(entry)) {
+			fail("each bucket is an object");
 			continue;
 		}
-		if (!isCount(chunk.bucket) || chunk.bucket <= previousBucket) fail("chunk buckets strictly increase from 0");
-		else previousBucket = chunk.bucket;
-		const bucketStart = isCount(chunk.bucket) && chunkSizeOk ? chunk.bucket * chunkSize : Number.NaN;
+		if (!isCount(entry.bucket) || entry.bucket <= previousBucket) fail("buckets strictly increase from 0");
+		else previousBucket = entry.bucket;
+		const bucketStart = isCount(entry.bucket) && chunkSizeOk ? entry.bucket * chunkSize : Number.NaN;
 		const bucketEnd = imageBytesOk ? Math.min(bucketStart + chunkSize, m.imageBytes) : Number.NaN;
-		if (!(bucketStart < bucketEnd)) fail("each chunk bucket lies inside the image");
-		if (!Array.isArray(chunk.ranges) || chunk.ranges.length === 0) {
-			fail("each chunk has at least one range");
-		} else {
-			let rawSum = 0;
-			for (const range of chunk.ranges) {
+		if (!(bucketStart < bucketEnd)) fail("each bucket lies inside the image");
+		if (Array.isArray(entry.ranges)) {
+			for (const range of entry.ranges) {
 				rangeCount += 1;
-				if (!isObject(range) || !isCount(range.offset) || !isCount(range.length) || range.length < 1) {
-					fail("each range has a whole-number offset and a positive length");
-					continue;
+				if (isObject(range) && isCount(range.offset) && isCount(range.length)) {
+					if (range.offset < previousEnd) fail("ranges are sorted and do not overlap");
+					previousEnd = Math.max(previousEnd, range.offset + range.length);
 				}
-				const end = range.offset + range.length;
-				if (range.offset % BLOCK !== 0) fail("range offsets are 4096-aligned");
-				if (range.length % BLOCK !== 0 && end !== m.imageBytes)
-					fail("range lengths are 4096-aligned unless the range ends the image");
-				if (!(range.offset >= bucketStart && end <= bucketEnd)) fail("each range lies inside its chunk bucket");
-				if (range.offset < previousEnd) fail("ranges are sorted and do not overlap");
-				previousEnd = Math.max(previousEnd, end);
-				rawSum += range.length;
 			}
-			if (chunk.rawBytes !== rawSum) fail("chunk.rawBytes is the sum of its range lengths");
 		}
-		if (!isCount(chunk.rawBytes)) fail("chunk.rawBytes is a whole number");
-		else rawTotal += chunk.rawBytes;
-		if (!isDigest(chunk.rawSha256)) fail("chunk.rawSha256 is a SHA-256 digest");
-		if (!isDigest(chunk.dataSha256)) fail("chunk.dataSha256 is a SHA-256 digest");
-		else if (chunk.dataKey !== dataObjectKey(chunk.dataSha256))
-			fail("chunk.dataKey is the data key of chunk.dataSha256");
-		if (typeof chunk.dataKey === "string") dataKeys.push(chunk.dataKey);
-		if (!isCount(chunk.dataBytes)) {
-			fail("chunk.dataBytes is a whole number");
+		if (v3) {
+			checkObject(entry, "chunk", bucketStart, bucketEnd);
 		} else {
-			storedTotal += chunk.dataBytes;
-			if (chunk.encoding === "none") {
-				if (chunk.dataBytes !== chunk.rawBytes) fail("an uncompressed chunk stores exactly rawBytes");
-			} else if (chunk.encoding === "zstd") {
-				if (!isCount(chunk.rawBytes) || chunk.dataBytes < 1 || chunk.dataBytes > zstdBound(chunk.rawBytes))
-					fail("a zstd chunk stores at most the zstd bound of rawBytes");
+			const bucketRaw = checkRanges(entry, "bucket", bucketStart, bucketEnd);
+			if (!isCount(entry.rawBytes) || entry.rawBytes > chunkSize) fail("bucket.rawBytes is at most the chunk size");
+			if (!Array.isArray(entry.layers) || entry.layers.length < 1 || entry.layers.length > 8) {
+				fail("a bucket has 1 to 8 layers");
 			} else {
-				fail("chunk.encoding is zstd or none");
+				let layerTotal = 0;
+				const held: [number, number][] = [];
+				for (const layer of entry.layers) {
+					if (!isObject(layer)) {
+						fail("each layer is an object");
+						continue;
+					}
+					layerTotal += checkObject(layer, "layer", bucketStart, bucketEnd);
+					if (Array.isArray(layer.ranges)) {
+						for (const r of layer.ranges) {
+							if (isObject(r) && isCount(r.offset) && isCount(r.length))
+								held.push([r.offset, r.offset + r.length]);
+						}
+					}
+				}
+				if (!(layerTotal <= 2 * chunkSize)) fail("a bucket's layers hold at most twice the chunk size");
+				if (Number.isFinite(bucketRaw) && Array.isArray(entry.ranges)) {
+					held.sort((x, y) => x[0] - y[0]);
+					const merged: [number, number][] = [];
+					for (const [a, b] of held) {
+						const last = merged[merged.length - 1];
+						if (last && a <= last[1]) last[1] = Math.max(last[1], b);
+						else merged.push([a, b]);
+					}
+					for (const r of entry.ranges) {
+						if (!merged.some(([a, b]) => a <= r.offset && r.offset + r.length <= b))
+							fail("every block of a bucket is held by a layer");
+					}
+				}
 			}
 		}
+		if (isCount(entry.rawBytes)) rawTotal += entry.rawBytes;
 	}
 	if (diff.rangeCount !== rangeCount) fail("diff.rangeCount counts every range");
-	if (diff.diffDataBytes !== rawTotal) fail("diff.diffDataBytes is the sum of chunk rawBytes");
-	if (diff.storedBytes !== storedTotal) fail("diff.storedBytes is the sum of chunk dataBytes");
+	if (diff.diffDataBytes !== rawTotal) fail("diff.diffDataBytes is the sum of bucket rawBytes");
+	if (diff.storedBytes !== storedTotal) fail("diff.storedBytes is the sum of stored object sizes");
+	if (
+		!v3 &&
+		problems.length === diffProblemsBefore &&
+		imageBytesOk &&
+		isObject(m.base) &&
+		isCount(m.base.imageBytes)
+	) {
+		if (diff.contentSha256 !== contentDigest(chunkSize, m.imageBytes, m.base.imageBytes, entries))
+			fail("diff.contentSha256 is the digest of its buckets");
+	}
 
 	if (m.history !== undefined) {
 		if (!Array.isArray(m.history)) {
@@ -362,7 +542,7 @@ function manifestProblems(m: Json, requestedId: string): string[] {
 		m.blobs.length !== expectedBlobs.size ||
 		!m.blobs.every((key: unknown) => typeof key === "string" && expectedBlobs.has(key))
 	)
-		fail("blobs lists exactly the base object and the chunk objects");
+		fail("blobs lists exactly the base object and the stored objects");
 	return [...new Set(problems)];
 }
 
@@ -439,10 +619,32 @@ function parentOf(root: Json, path: (string | number)[]): Json {
 
 /** Applies one random hostile change to `m` and returns a plain description of it. */
 function mutateManifest(rng: Rng, m: Json): string {
-	const chunks: Json[] = Array.isArray(m?.diff?.chunks) ? m.diff.chunks : [];
+	const chunks: Json[] = Array.isArray(m?.diff?.chunks)
+		? m.diff.chunks
+		: Array.isArray(m?.diff?.buckets)
+			? m.diff.buckets
+			: [];
 	const picked = chunks.length > 0 ? pick(rng, chunks) : undefined;
 	const chunk = isObject(picked) && Array.isArray(picked.ranges) && isObject(picked.ranges[0]) ? picked : undefined;
-	const kind = int(rng, 12);
+	const layers: Json[] | undefined =
+		Array.isArray(chunk?.layers) && chunk.layers.length > 0 ? chunk.layers : undefined;
+	const object = layers ? pick(rng, layers) : chunk;
+	const kind = int(rng, 13);
+	if (kind === 12 && layers) {
+		const op = pick(rng, ["drop", "nine", "shift", "grow", "reorder", "empty"]);
+		const layer = pick(rng, layers);
+		if (op === "drop") layers.splice(layers.indexOf(layer), 1);
+		if (op === "nine") while (layers.length < 9) layers.push(JSON.parse(JSON.stringify(layer)));
+		if (op === "shift" && isObject(layer) && Array.isArray(layer.ranges) && isObject(layer.ranges[0]))
+			layer.ranges[0].offset += pick(rng, [BLOCK, -BLOCK, m.diff.chunkSizeBytes]);
+		if (op === "grow" && isObject(layer) && Array.isArray(layer.ranges) && isObject(layer.ranges[0])) {
+			layer.ranges[0].length += BLOCK;
+			if (rng() < 0.5) layer.rawBytes += BLOCK;
+		}
+		if (op === "reorder") layers.reverse();
+		if (op === "empty" && chunk) chunk.layers = [];
+		return `layers ${op}`;
+	}
 	if (kind <= 3) {
 		const paths = allPaths(m);
 		const path = pick(rng, paths);
@@ -507,11 +709,12 @@ function mutateManifest(rng: Rng, m: Json): string {
 		m.diff[field] += pick(rng, [1, -1, BLOCK, 2 ** 30]);
 		return `change diff.${field}`;
 	}
-	if (kind === 7 && chunk) {
+	if (kind === 7 && isObject(object)) {
 		const field = pick(rng, ["dataBytes", "encoding"]);
-		if (field === "dataBytes") chunk.dataBytes = pick(rng, [chunk.dataBytes + 1, zstdBound(chunk.rawBytes) + 1, 0]);
-		else chunk.encoding = chunk.encoding === "zstd" ? "none" : "zstd";
-		return `change chunk ${field}`;
+		if (field === "dataBytes")
+			object.dataBytes = pick(rng, [object.dataBytes + 1, zstdBound(object.rawBytes) + 1, 0]);
+		else object.encoding = object.encoding === "zstd" ? "none" : "zstd";
+		return `change stored object ${field}`;
 	}
 	if (kind === 8) {
 		const op = pick(rng, ["snapshotId", "generation", "chain", "baseId"]);
@@ -526,8 +729,8 @@ function mutateManifest(rng: Rng, m: Json): string {
 	}
 	if (kind === 9) {
 		const op = pick(rng, ["chunk-key", "compact-key", "history-key", "blobs"]);
-		if (op === "chunk-key" && chunk)
-			chunk.dataKey = pick(rng, [dataObjectKey(hex(rng)), "heads/c1.json", "manifests/x.json"]);
+		if (op === "chunk-key" && isObject(object))
+			object.dataKey = pick(rng, [dataObjectKey(hex(rng)), "heads/c1.json", "manifests/x.json"]);
 		if (op === "compact-key" && isObject(m.base))
 			m.base.compactKey = pick(rng, [dataObjectKey(hex(rng)), "heads/c1.json"]);
 		if (op === "history-key" && Array.isArray(m.history) && m.history.length > 0) {
@@ -609,8 +812,8 @@ describe("stored snapshot manifests from storage", () => {
 				);
 				const text = JSON.stringify(manifest);
 				const digest = writeStoredManifest(storeRoot, manifest.snapshotId, text);
-				const loaded = await loadImageManifestV3(store, manifest.snapshotId, digest);
-				assert.deepEqual(loaded, manifest, `seed ${SEED} run ${run}`);
+				const loaded = await loadImageManifest(store, manifest.snapshotId, digest);
+				assert.deepEqual(loaded, readAsCurrent(manifest), `seed ${SEED} run ${run}`);
 			}
 		} finally {
 			await store.close();
@@ -632,7 +835,7 @@ describe("stored snapshot manifests from storage", () => {
 				const digest = writeStoredManifest(storeRoot, requestedId, text);
 				const problems = manifestProblems(stored, requestedId);
 				try {
-					await loadImageManifestV3(store, requestedId, digest);
+					await loadImageManifest(store, requestedId, digest);
 					if (problems.length > 0) {
 						for (const problem of problems) failures.push({ run, detail: `loaded although "${problem}" fails` });
 					}
@@ -661,7 +864,7 @@ describe("stored snapshot manifests from storage", () => {
 		try {
 			for (const id of ["", ".", "..", "../x", "a/b", "a".repeat(70_000), "\u0000", "snap-1/../../heads/c1"]) {
 				await assert.rejects(
-					() => loadImageManifestV3(store, id, "0".repeat(64)),
+					() => loadImageManifest(store, id, "0".repeat(64)),
 					(error: unknown) => error instanceof SnapshotError && error.code === "corrupt",
 					`snapshot id ${JSON.stringify(id.slice(0, 20))}`,
 				);
