@@ -424,7 +424,12 @@ export function sameBackingFile(recorded: BackingFileStatStamp, live: BackingFil
 export async function cloneImageReflinkOrCopy(
 	srcPath: string,
 	destPath: string,
-	options: { readonly requireReflink?: boolean; readonly mode?: number } = {},
+	options: {
+		readonly requireReflink?: boolean;
+		readonly mode?: number;
+		/** Stops a full copy partway (the partial copy is removed); a reflink copy is too quick to need it. */
+		readonly signal?: AbortSignal;
+	} = {},
 ): Promise<{ readonly usedReflink: boolean }> {
 	await mkdir(dirname(destPath), { recursive: true });
 	const tmpPath = join(dirname(destPath), `.atomic-clone-${process.pid}-${randomUUID()}.tmp`);
@@ -442,9 +447,10 @@ export async function cloneImageReflinkOrCopy(
 			// so a 20 GiB sparse image never balloons to 20 GiB of zero blocks on disk or RAM.
 			let copiedSparse = false;
 			if (process.platform === "linux") {
-				const cp = await runCommandAsync("cp", ["--sparse=always", "--reflink=auto", srcPath, tmpPath]).catch(
-					() => undefined,
-				);
+				const cp = await runCommandAsync("cp", ["--sparse=always", "--reflink=auto", srcPath, tmpPath], {
+					...(options.signal ? { signal: options.signal } : {}),
+				}).catch(() => undefined);
+				options.signal?.throwIfAborted();
 				if (cp && cp.exitCode === 0) {
 					copiedSparse = true;
 				} else {
@@ -452,7 +458,7 @@ export async function cloneImageReflinkOrCopy(
 				}
 			}
 			if (!copiedSparse) {
-				await copyFileSparsePortable(srcPath, tmpPath);
+				await copyFileSparsePortable(srcPath, tmpPath, options.signal);
 			}
 		}
 		if (process.platform !== "win32") {
@@ -466,7 +472,7 @@ export async function cloneImageReflinkOrCopy(
 	}
 }
 
-async function copyFileSparsePortable(srcPath: string, dstPath: string): Promise<void> {
+async function copyFileSparsePortable(srcPath: string, dstPath: string, signal?: AbortSignal): Promise<void> {
 	const src = await open(srcPath, "r");
 	try {
 		const st = await src.stat();
@@ -476,6 +482,7 @@ async function copyFileSparsePortable(srcPath: string, dstPath: string): Promise
 			const buf = Buffer.allocUnsafe(1024 * 1024);
 			let offset = 0;
 			while (offset < st.size) {
+				signal?.throwIfAborted();
 				const want = Math.min(buf.length, st.size - offset);
 				const { bytesRead } = await src.read(buf, 0, want, offset);
 				if (bytesRead === 0) break;
@@ -1656,12 +1663,13 @@ function createLinuxMountController(): SnapshotMountController {
 					}
 				}
 			}
+			// List the holders before going back into the worktree, so this process is never named as one of them.
+			const holders = await listLinuxMountHolders(mountPoint);
 			if (escapedFrom) {
 				try {
 					process.chdir(escapedFrom);
 				} catch {}
 			}
-			const holders = await listLinuxMountHolders(mountPoint);
 			const detail = holders
 				? ` Active processes holding the mount: ${holders}.`
 				: " Another process (such as an open shell or running command) still has files or its working directory inside the worktree.";
@@ -2618,8 +2626,9 @@ export async function withQuiescedImage<T>(
 	}
 
 	const hasFreeze = typeof controller.freeze === "function" && typeof controller.thaw === "function";
+	let quickCopy: QuickImageCopyProbe | undefined;
 	if (hasFreeze || typeof controller.checkpoint === "function") {
-		const quickCopy = await probeQuickImageCopy(dirname(context.imagePath));
+		quickCopy = await probeQuickImageCopy(dirname(context.imagePath));
 		if (quickCopy.supported) {
 			if (hasFreeze) return await diffFrozenCopy(controller, context, fn);
 			const value = await diffCheckpointCopy(controller, context, fn);
@@ -2631,7 +2640,14 @@ export async function withQuiescedImage<T>(
 	if (typeof controller.isMounted === "function" && !(await controller.isMounted(context.mountPoint))) {
 		throw worktreeNotMountedError(context);
 	}
-	const { cleanImageStamp, forcedWhileInUse } = await detachForDiff(controller, context);
+	let detached: Awaited<ReturnType<typeof detachForDiff>>;
+	try {
+		detached = await detachForDiff(controller, context);
+	} catch (error) {
+		if (!hasFreeze || !(error instanceof SnapshotError) || error.code !== "busy") throw error;
+		return await diffBoundedFullCopy(controller, context, fn, error, quickCopy);
+	}
+	const { cleanImageStamp, forcedWhileInUse } = detached;
 	let value: T;
 	try {
 		await checkImageCopy(controller, context, { path: context.imagePath });
@@ -2651,6 +2667,52 @@ export async function withQuiescedImage<T>(
 /** The command that mounts the worktree's own image at its folder again. */
 function mountAgainCommand(context: SnapshotCheckpointContext): string {
 	return `\`atomic snapshots restore --chain ${quoteShellWord(context.chain)} --into ${quoteShellWord(context.mountPoint)}\``;
+}
+
+/**
+ * The longest a save pauses a worktree to copy its whole image, when programs keep the worktree too busy to detach and
+ * its image folder can't make a quick copy.
+ */
+export const BOUNDED_FULL_COPY_MS = 10_000;
+
+/**
+ * Saves a worktree that programs keep too busy to detach, where its image folder can't make a quick copy: pauses it
+ * only while a full copy of its image is made, for at most {@link BOUNDED_FULL_COPY_MS}, resumes it, and diffs the
+ * copy. When there is no room for the copy, or it takes longer, nothing is saved and the busy refusal says why.
+ */
+async function diffBoundedFullCopy<T>(
+	controller: SnapshotMountController,
+	context: SnapshotCheckpointContext,
+	fn: (target: QuiescedImageTarget) => Promise<T>,
+	busy: SnapshotError,
+	quickCopy: QuickImageCopyProbe | undefined,
+): Promise<QuiescedImageOutcome<T>> {
+	const refuse = (why: string, cause?: unknown) =>
+		new SnapshotError({
+			code: "busy",
+			message: `${busy.message} Saving it without detaching it failed too: ${why}`,
+			retryable: true,
+			cause: cause ?? busy,
+		});
+	const usedBytes = (await lstat(context.imagePath)).blocks * 512;
+	const folder = await statfs(dirname(context.imagePath));
+	const freeBytes = folder.bavail * folder.bsize;
+	if (freeBytes < usedBytes + IMAGE_HOST_SPARE_BYTES) {
+		throw refuse(
+			`a copy of its image needs ${formatBytesHuman(usedBytes + IMAGE_HOST_SPARE_BYTES)} free in ${describeImageFolder(quickCopy)}, and ${formatBytesHuman(freeBytes)} is free.`,
+		);
+	}
+	try {
+		return await diffFrozenCopy(controller, context, fn, BOUNDED_FULL_COPY_MS);
+	} catch (error) {
+		if (error instanceof Error && error.name === "TimeoutError") {
+			throw refuse(
+				`copying its ${formatBytesHuman(usedBytes)} image took longer than ${BOUNDED_FULL_COPY_MS / 1000} s, the longest a save pauses a worktree, so it was resumed and nothing was saved.`,
+				error,
+			);
+		}
+		throw error;
+	}
 }
 
 /** What a person needs to know while the worktree folder is not its mounted image. */
@@ -2753,6 +2815,8 @@ async function diffFrozenCopy<T>(
 	controller: SnapshotMountController,
 	context: SnapshotCheckpointContext,
 	fn: (target: QuiescedImageTarget) => Promise<T>,
+	/** Copy the whole image, for at most this long, where the image folder can't make a quick copy. */
+	fullCopyWithinMs?: number,
 ): Promise<QuiescedImageOutcome<T>> {
 	const clonePath = join(dirname(context.imagePath), `.atomic-checkpoint-${process.pid}-${randomUUID()}.img`);
 	// Flush while writers still run so the frozen window only covers the last few writes.
@@ -2764,7 +2828,13 @@ async function diffFrozenCopy<T>(
 	let cleanImageStamp: BackingFileStatStamp | undefined;
 	try {
 		await fdatasyncFile(context.imagePath);
-		await cloneImageReflinkOrCopy(context.imagePath, clonePath, { requireReflink: true, mode: 0o400 });
+		await cloneImageReflinkOrCopy(
+			context.imagePath,
+			clonePath,
+			fullCopyWithinMs === undefined
+				? { requireReflink: true, mode: 0o400 }
+				: { mode: 0o400, signal: AbortSignal.timeout(fullCopyWithinMs) },
+		);
 		cleanImageStamp = await markImageClean(context.imagePath);
 	} catch (error) {
 		copyError = error ?? new Error("point-in-time copy failed");

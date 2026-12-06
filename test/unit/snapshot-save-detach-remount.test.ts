@@ -7,6 +7,7 @@ import {
 	initSnapshotWorktree,
 	listSnapshotGenerations,
 	prepareSnapshotBase,
+	SnapshotError,
 	type SnapshotMountContext,
 	type SnapshotMountController,
 	saveSnapshot,
@@ -28,6 +29,7 @@ function fakeMounts(options: { readonly checkpoint?: boolean } = {}) {
 	const mounted = new Set<string>();
 	const calls: string[] = [];
 	const mountFails = { next: false };
+	const busy = { holders: undefined as string | undefined };
 	const controller: SnapshotMountController = {
 		async createImage({ imagePath, sizeBytes }) {
 			const fd = openSync(imagePath, "w");
@@ -46,6 +48,13 @@ function fakeMounts(options: { readonly checkpoint?: boolean } = {}) {
 		},
 		async unmount({ mountPoint }: SnapshotMountContext) {
 			calls.push("unmount");
+			if (busy.holders !== undefined) {
+				throw new SnapshotError({
+					code: "busy",
+					message: `Cannot unmount "${mountPoint}" because it is busy. Active processes holding the mount: ${busy.holders}.`,
+					retryable: true,
+				});
+			}
 			mounted.delete(mountPoint);
 		},
 		async isMounted(mountPoint) {
@@ -69,7 +78,7 @@ function fakeMounts(options: { readonly checkpoint?: boolean } = {}) {
 			rmSync(String(handle), { force: true });
 		};
 	}
-	return { controller, mounted, calls, mountFails };
+	return { controller, mounted, calls, mountFails, busy };
 }
 
 async function worktree(controller: SnapshotMountController) {
@@ -178,6 +187,21 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 		assert.ok(report.error.message.includes(restoreCommand(cwd)), report.error.message);
 		assert.deepEqual(mock.calls.slice(before), [], "the image is never mounted over the bare folder");
 		assert.deepEqual(await generations(), []);
+	});
+
+	test("saves a worktree programs keep too busy to detach by pausing it only while its image is copied", async (context) => {
+		const mock = fakeMounts();
+		const { cwd, edit, save, generations, quickCopy } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		edit(8192, 0xd0);
+		mock.busy.holders = "bash (4242)";
+		const before = mock.calls.length;
+
+		const report = await save({ reason: "release", keepMounted: true });
+		assert.equal(report.saved, true, report.saved ? "" : report.error.message);
+		assert.deepEqual(mock.calls.slice(before), ["unmount", "freeze", "thaw"]);
+		assert.ok(mock.mounted.has(cwd), "the worktree never left its folder");
+		assert.deepEqual(await generations(), [1]);
 	});
 
 	test("a turn-end or manual save never detaches a worktree whose image folder can't make a quick copy", async (context) => {

@@ -1084,6 +1084,22 @@ describe("quiescing an image for a save", () => {
 	});
 });
 
+describe("copying a worktree image", () => {
+	test("a full copy stopped by its deadline leaves nothing behind", async (context) => {
+		const dir = makeTempDir();
+		if ((await probeQuickImageCopy(dir)).supported) context.skip();
+		const source = join(dir, "worktree.img");
+		writeFileSync(source, Buffer.alloc(4 * 1024 * 1024, 7));
+		const late = new DOMException("The operation timed out.", "TimeoutError");
+
+		await assert.rejects(
+			cloneImageReflinkOrCopy(source, join(dir, "copy.img"), { signal: AbortSignal.abort(late) }),
+			(error) => error === late,
+		);
+		assert.deepEqual(readdirSync(dir), ["worktree.img"]);
+	});
+});
+
 describe("quick copy probe", () => {
 	test("answers for the nearest existing folder and leaves nothing behind", async () => {
 		const dir = makeTempDir();
