@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setLongInterval, setLongTimeout, sleepFor } from "@bastani/atomic-timers";
 import { reportDebugAsync } from "../debug.ts";
 import { SessionNotFoundError, StoreClosedError } from "../storage/session/errors.js";
-import type { SqlSearchExtendOptions } from "../storage/session/session-search-index.js";
+import { type SqlSearchExtendOptions, SqlSessionSearchIndex } from "../storage/session/session-search-index.js";
 import type {
 	SessionEntryAt,
 	SessionSearchBacklogItem,
@@ -154,13 +154,15 @@ export async function indexSessionHistory(
 			const texts = await searchTextsInWorker(page.entries.map(rawItem), SKIPPED_TYPES, options.signal);
 			if (!worthIndexing(page.lastSeq, texts)) return result("skipped", indexedSeq, page.lastSeq);
 			const throughSeq = page.throughSeq;
-			// `mergeBacklog` is the built-in index's: another store's index ignores it.
+			// `mergeBacklog` is the built-in index's own option: another store's index gets the options every index takes.
 			const extendOptions: SqlSearchExtendOptions = {
 				generation: coverage.generation,
 				revision: coverage.revision,
 				...(options.signal === undefined ? {} : { signal: options.signal }),
 				...(options.lease === undefined ? {} : { lease: options.lease }),
-				...(options.mergeBacklog === undefined ? {} : { mergeBacklog: options.mergeBacklog }),
+				...(options.mergeBacklog === undefined || !(index instanceof SqlSessionSearchIndex)
+					? {}
+					: { mergeBacklog: options.mergeBacklog }),
 			};
 			const extended = await index.extend(
 				sessionId,

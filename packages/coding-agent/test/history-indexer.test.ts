@@ -1702,6 +1702,46 @@ describe("the history search indexer", () => {
 		await assertSearchesMatchScans(["saving"], ["needle", "gamma\\d+"]);
 	});
 
+	it("gives a store's own search index only the options every index takes", async () => {
+		const next = random(79);
+		await store.create(header("own-index", BASE), randomSession(next, "own-index", 20, BASE));
+		const index = store.searchIndex!;
+		// An index of another implementation, which delegates to this one: it records the options each write passes.
+		const passed: string[][] = [];
+		const own = Object.fromEntries(
+			Object.getOwnPropertyNames(Object.getPrototypeOf(index))
+				.filter((name) => name !== "constructor" && typeof Reflect.get(index, name) === "function")
+				.map((name) => [name, (...args: unknown[]) => Reflect.apply(Reflect.get(index, name), index, args)]),
+		) as unknown as SessionSearchIndex;
+		const extend = own.extend.bind(own);
+		own.extend = (...args: Parameters<SessionSearchIndex["extend"]>) => {
+			passed.push(Object.keys(args[5] ?? {}));
+			return extend(...args);
+		};
+		const ownStore: SessionStore = new Proxy(store, {
+			get(target, key) {
+				if (key === "searchIndex") return own;
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const indexing = startHistoryIndexing(ownStore)!;
+		try {
+			await store.append("own-index", randomSession(next, "own-index-more", 2, BASE + 20_000), { expectSeq: 20 });
+			const started = performance.now();
+			while ((await coverageOf(store, "own-index"))!.indexedSeq < 22) {
+				assert.ok(performance.now() - started < 20_000, "the saves were indexed");
+				await sleep(20);
+			}
+		} finally {
+			await indexing.stop();
+		}
+		assert.ok(passed.length > 0, "the indexing wrote through the store's own index");
+		for (const keys of passed)
+			for (const key of keys)
+				assert.ok(["generation", "revision", "signal", "lease"].includes(key), `passed ${key}`);
+	});
+
 	it("indexes again from the start after the text format changes", async () => {
 		const next = random(41);
 		await store.create(header("format", BASE), randomSession(next, "format", 400, BASE));
