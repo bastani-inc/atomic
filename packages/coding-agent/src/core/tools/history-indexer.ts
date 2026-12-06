@@ -9,6 +9,7 @@ import type {
 	SessionSearchText,
 	SessionStore,
 } from "../storage/session/types.js";
+import { CATCH_UP_COST_PER_BACKLOG_PAGE, CatchUpPacer, catchUpCost } from "./history-catch-up-pacing.ts";
 import { type RawEntryItem, searchTextsInWorker } from "./history-regex-worker.js";
 import { HISTORY_TEXT_FORMAT, LARGE_ENTRY_BYTES, PAGE_CHARS, SKIPPED_TYPES } from "./history-session.js";
 
@@ -45,10 +46,21 @@ export interface HistoryIndexOptions {
 	/** Writes only while this holder has the index's backfill lease: see `SessionSearchIndex.claimBackfill`. */
 	readonly lease?: string;
 	/**
-	 * Called after each write the index took, with the entries it added and how long reading, rendering and writing
-	 * them took. The indexer waits for it before the next read, so it can keep the indexer to a share of the machine.
+	 * Called after each write the index took, with the entries it added, how long reading, rendering and writing them
+	 * took, and the characters of search text it added. The indexer waits for it before the next read, so it can keep
+	 * the indexer to a share of the machine.
 	 */
-	readonly afterWrite?: (entries: number, elapsedMs: number) => Promise<void> | void;
+	readonly afterWrite?: (entries: number, elapsedMs: number, chars: number) => Promise<void> | void;
+}
+
+/** The characters of search text `texts` holds, in all their parts. */
+function searchTextChars(texts: readonly SessionSearchText[]): number {
+	let chars = 0;
+	for (const item of texts) {
+		chars += item.text?.length ?? 0;
+		for (const part of item.parts ?? []) chars += part.length;
+	}
+	return chars;
 }
 
 /** False for a session of one entry that fits in one part: a search reads it as fast as the index would answer. */
@@ -123,7 +135,7 @@ export async function indexSessionHistory(
 				addedEntries += entries;
 				indexedSeq = throughSeq;
 				refused = 0;
-				await options.afterWrite?.(entries, performance.now() - started);
+				await options.afterWrite?.(entries, performance.now() - started, searchTextChars(texts));
 				continue;
 			}
 			// Another writer moved the index, or the session was rewritten or deleted: go on from what the index holds now.
@@ -241,7 +253,10 @@ const WRITE_INDEX_DELAY_MS = 100;
 const WRITE_INDEX_MAX_LAG = 4_096;
 /** How long the catch-up waits after the last write this process saw before it goes on. */
 const BACKFILL_QUIET_MS = 1_000;
-/** The share of the time the catch-up works: after each write it rests four times as long as the write took. */
+/**
+ * The share of the time the catch-up works on a session this process wrote while its index lagged: after each write
+ * it rests four times as long as the write took. Older sessions are paced by cost instead: see `CatchUpPacer`.
+ */
 const BACKFILL_REST_FACTOR = 4;
 /** How often a catch-up that finished, or that another process holds, looks again. */
 const BACKFILL_RECHECK_MS = 10 * 60_000;
@@ -266,8 +281,9 @@ export interface HistoryIndexingOptions {
 /**
  * Keeps a store's history search index current while this process runs: each session this process writes is
  * indexed about a tenth of a second after the write commits, and, with `backfill`, the sessions the index does not
- * cover yet are indexed in the background, most recently modified first, by one process at a time, at a fifth of the
- * time at most, and only while this process has not written for a second. Entries are parsed and rendered on a
+ * cover yet are indexed in the background, most recently modified first, by one process at a time, paced by cost and
+ * backing off while the engine or the machine is busy (`CatchUpPacer`), and only while this process has not written
+ * for a second. Entries are parsed and rendered on a
  * worker thread and written by the database's own thread. It stops when the store closes, and the store waits for its
  * writes in progress. A failure of the store or its index is reported through `onError` and never thrown or left
  * unhandled. Undefined for a store whose index is not told of writes, or that refused to tell this process.
@@ -492,29 +508,49 @@ export class HistoryIndexing {
 			void renewal.finally(() => renewing.delete(renewal));
 		};
 		const renewal = setLongInterval(renew, BACKFILL_LEASE_MS / 4, { ref: false });
-		const pace = async (_entries: number, elapsedMs: number) => {
+		// Sessions this process wrote while their index lagged rest in proportion to the time each write took.
+		const rest = async (_entries: number, elapsedMs: number) => {
 			await sleepFor(elapsedMs * BACKFILL_REST_FACTOR, { ref: false, signal });
 			await this.quiet(signal);
+		};
+		// Older sessions are paced by cost, and back off while the engine or the machine is busy.
+		const pacer = new CatchUpPacer(async (ms) => {
+			const started = performance.now();
+			await sleepFor(ms, { ref: false, signal });
+			return performance.now() - started;
+		});
+		const paced = async (entries: number, _elapsedMs: number, chars: number) => {
+			await pacer.spend(catchUpCost(entries, chars));
+			await this.quiet(signal);
+		};
+		const sessions = {
+			signal,
+			lease: this.holder,
+			onSession: (ended: SessionIndexResult) => {
+				if (ended.error !== undefined) this.report("catch up a session", ended.error);
+				// Writes refused again and again may mean the lease is gone: find out before the next session.
+				if (ended.outcome === "contended") renew();
+			},
 		};
 		try {
 			const lagging = [...this.lagging];
 			this.lagging.clear();
 			await this.quiet(signal);
-			const backlog = await historyIndexBacklog(this.index, signal, () => pace(0, 10));
-			const order = [
-				...lagging.map((sessionId) => ({ sessionId, indexedSeq: 0, lastSeq: 0 })),
-				...backlog.filter((item) => !lagging.includes(item.sessionId)),
-			];
-			await indexSessions(this.store, order, {
-				signal,
-				lease: this.holder,
-				afterWrite: pace,
-				onSession: (ended) => {
-					if (ended.error !== undefined) this.report("catch up a session", ended.error);
-					// Writes refused again and again may mean the lease is gone: find out before the next session.
-					if (ended.outcome === "contended") renew();
-				},
+			const first = await indexSessions(
+				this.store,
+				lagging.map((sessionId) => ({ sessionId, indexedSeq: 0, lastSeq: 0 })),
+				{ ...sessions, afterWrite: rest },
+			);
+			if (first.stopped) return;
+			const backlog = await historyIndexBacklog(this.index, signal, async () => {
+				await pacer.spend(CATCH_UP_COST_PER_BACKLOG_PAGE);
+				await this.quiet(signal);
 			});
+			await indexSessions(
+				this.store,
+				backlog.filter((item) => !lagging.includes(item.sessionId)),
+				{ ...sessions, afterWrite: paced },
+			);
 		} catch (error) {
 			// A lost lease ends the pass; the next one starts with a new claim.
 			if (!lost.signal.aborted) throw error;
