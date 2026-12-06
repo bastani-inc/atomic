@@ -9,6 +9,7 @@ import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.js";
 import { MemorySessionStore } from "../src/core/storage/session/memory-session-store.js";
 import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.js";
 import { SESSION_FORMAT_VERSION, type SessionStore } from "../src/core/storage/session/types.js";
+import { indexStoreHistory } from "../src/core/tools/history-indexer.js";
 import { createHistoryRouter } from "../src/core/tools/history-protocol.js";
 import { HISTORY_TEXT_FORMAT } from "../src/core/tools/history-session.js";
 import type { InternalSearchRequest } from "../src/core/tools/resource-selectors.js";
@@ -79,8 +80,7 @@ describe("history:// search context shows each line once", () => {
 		database = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
 		sql = await SqlSessionStore.open(database);
 		await sql.create(header, ENTRIES);
-		// A search indexes the entries it reads, so the searches after it use the index.
-		await search(sql, "history://sessions/c", 0, 0);
+		assert.equal((await indexStoreHistory(sql)).stopped, false);
 		assert.equal((await sql.searchIndex!.coverage("c", HISTORY_TEXT_FORMAT))?.indexedSeq, ENTRIES.length);
 		memory = new MemorySessionStore();
 		await memory.create(header, ENTRIES);
