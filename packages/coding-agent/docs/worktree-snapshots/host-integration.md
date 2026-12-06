@@ -166,7 +166,7 @@ It works on Linux only, and only on ext4, XFS, btrfs, or tmpfs, for the output f
 | `--expect-generation N` | `init`, `restore`, `rollback` | The generation the record names. Any other generation refuses with `chain-conflict` before anything is mounted. `init` accepts only `0`. |
 | `--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]` | `init`, `restore`, `rollback` | Refuses with `wrong-base` before any image is made unless the base (for `restore` and `rollback`, the base of the generation restored) is exactly this one. |
 | `--turn TURN_ID`, `--helper-base-id HELPER_BASE_ID` | `save` | Go into the helper's `checkpoint`: your host's ID for the turn, and the base ID the helper knows the worktree's base by. |
-| `--scan-secrets-file PATH` | `save` | Refuses with `secret-in-diff` before any upload when a listed value appears, in UTF-8, UTF-16LE or UTF-16BE, in a changed part of the image. See [Scan a save for secrets](#scan-a-save-for-secrets). |
+| `--scan-secrets-file PATH` | `save`, `publish` | Refuses with `secret-in-diff` before any upload when a listed value appears, in UTF-8, UTF-16LE or UTF-16BE: for `save`, in a changed part of the image; for `publish`, anywhere in the base image. See [Scan a save for secrets](#scan-a-save-for-secrets) and [Scan a base for secrets](#scan-a-base-for-secrets). |
 | `--json-events` | `save` | Prints one `{"type":"event","event":"checkpoint-captured",...}` line once the copy being saved exists, then one `{"type":"result",...}` line, which is always the last. |
 | `--mount-helper-image-dir DIR`, `--mount-helper-slot-dir DIR` | `init`, `save`, `restore`, `rollback` | The helper's folders. See [Mount helper slots](#mount-helper-slots). |
 
@@ -186,11 +186,11 @@ When a listed value appears in a changed part of the image, the save refuses wit
 
 Deleting the file that holds the value doesn't clear it: the file's bytes stay in the image's free space, where the next save finds them again. Overwrite the value in place, or trim the worktree's free space (for example `fstrim` on its mount), then save again with the same scan.
 
-A save with `--scan-secrets-file` that would also upload a new base refuses with `invalid-setting`, because the scan reads only what changed against the base.
+A save with `--scan-secrets-file` that would also upload a new base refuses with `invalid-setting`, because the scan reads only what changed against the base. Publish the base first, with `host publish --scan-secrets-file` for a mount helper's copy (see [Scan a base for secrets](#scan-a-base-for-secrets)) or with `atomic snapshots base create`, then save with `--base BASE_ID`.
 
 ### Scan a base for secrets
 
-`host publish --scan-secrets-file PATH` takes the same file as a save, with the same rules. Atomic reads the file first, so a file it can't use refuses with `invalid-setting` before the store or the helper is asked anything. A relative path is read from the folder you run the command in.
+`host publish --scan-secrets-file PATH` takes the same file as a save, with the same rules (see [Scan a save for secrets](#scan-a-save-for-secrets)): `{"values": ["..."]}`, mode `0600` on Linux and macOS, owned by you, not a link, and each value at least 8 bytes. Atomic reads the file first, so a file it can't use refuses with `invalid-setting` before the store or the helper is asked anything. A relative path is read from the folder you run the command in.
 
 Before anything is stored, Atomic reads every byte of the image through the helper's descriptor, holes included, and looks for each value in the same three encodings as a save: UTF-8, UTF-16LE and UTF-16BE. When a listed value appears anywhere in the image, the publish refuses with `secret-in-diff`: nothing is uploaded, and no base record is written or answered, even for bytes published before without a scan. The message names the value's position in the list, the encoding it was found in, and its byte offset, never the value.
 
