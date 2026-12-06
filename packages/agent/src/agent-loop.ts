@@ -19,6 +19,7 @@ import {
 	toToolDeclaration,
 	validateToolArguments,
 } from "@bastani/atomic-ai";
+import { type ToolFailureCause, withRepeatedFailureNote } from "./repeated-tool-failures.ts";
 import { assistantRequestIds } from "./request-identity.js";
 import { getDefaultStreamFn } from "./stream-fn.ts";
 import type {
@@ -589,19 +590,18 @@ async function executeToolCallsSequential(
 		const preparation = await prepareToolCall(currentContext, assistantMessage, toolCall, config, signal);
 		let finalized: FinalizedToolCallOutcome;
 		if (preparation.kind === "immediate") {
-			finalized = {
-				toolCall,
-				result: preparation.result,
-				isError: preparation.isError,
-			};
+			finalized = noteRepeatedFailure(
+				currentContext,
+				{ toolCall, result: preparation.result, isError: preparation.isError },
+				preparation.failureCause,
+				signal,
+			);
 		} else {
 			const executed = await executePreparedToolCall(preparation, signal, emitToolExecutionUpdate(toolCall, emit));
-			finalized = await finalizeExecutedToolCall(
+			finalized = noteRepeatedFailure(
 				currentContext,
-				assistantMessage,
-				preparation,
-				executed,
-				config,
+				await finalizeExecutedToolCall(currentContext, assistantMessage, preparation, executed, config, signal),
+				"environment",
 				signal,
 			);
 		}
@@ -643,11 +643,12 @@ async function executeToolCallsParallel(
 
 		const preparation = await prepareToolCall(currentContext, assistantMessage, toolCall, config, signal);
 		if (preparation.kind === "immediate") {
-			const finalized = {
-				toolCall,
-				result: preparation.result,
-				isError: preparation.isError,
-			} satisfies FinalizedToolCallOutcome;
+			const finalized = noteRepeatedFailure(
+				currentContext,
+				{ toolCall, result: preparation.result, isError: preparation.isError },
+				preparation.failureCause,
+				signal,
+			);
 			await emitToolExecutionEnd(finalized, emit);
 			finalizedCalls.push(finalized);
 			if (signal?.aborted) {
@@ -667,12 +668,10 @@ async function executeToolCallsParallel(
 				return finalized;
 			}
 			const executed = await executePreparedToolCall(preparation, signal, emitToolExecutionUpdate(toolCall, emit));
-			const finalized = await finalizeExecutedToolCall(
+			const finalized = noteRepeatedFailure(
 				currentContext,
-				assistantMessage,
-				preparation,
-				executed,
-				config,
+				await finalizeExecutedToolCall(currentContext, assistantMessage, preparation, executed, config, signal),
+				"environment",
 				signal,
 			);
 			await emitToolExecutionEnd(finalized, emit);
@@ -710,6 +709,7 @@ type ImmediateToolCallOutcome = {
 	kind: "immediate";
 	result: AgentToolResult<any>;
 	isError: boolean;
+	failureCause: ToolFailureCause | "aborted";
 };
 
 type ExecutedToolCallOutcome = {
@@ -759,12 +759,23 @@ async function prepareToolCall(
 			kind: "immediate",
 			result: createErrorToolResult(config.unknownToolMessage?.(toolCall.name) ?? `Tool ${toolCall.name} not found`),
 			isError: true,
+			failureCause: "environment",
+		};
+	}
+
+	let validatedArgs: unknown;
+	try {
+		validatedArgs = validateToolArguments(tool, prepareToolCallArguments(tool, toolCall));
+	} catch (error) {
+		return {
+			kind: "immediate",
+			result: createErrorToolResult(error instanceof Error ? error.message : String(error)),
+			isError: true,
+			failureCause: "arguments",
 		};
 	}
 
 	try {
-		const preparedToolCall = prepareToolCallArguments(tool, toolCall);
-		const validatedArgs = validateToolArguments(tool, preparedToolCall);
 		if (config.beforeToolCall) {
 			const beforeResult = await config.beforeToolCall(
 				{
@@ -780,6 +791,7 @@ async function prepareToolCall(
 					kind: "immediate",
 					result: createErrorToolResult("Operation aborted"),
 					isError: true,
+					failureCause: "aborted",
 				};
 			}
 			if (beforeResult?.block) {
@@ -791,6 +803,7 @@ async function prepareToolCall(
 					kind: "immediate",
 					result,
 					isError: true,
+					failureCause: "environment",
 				};
 			}
 		}
@@ -799,6 +812,7 @@ async function prepareToolCall(
 				kind: "immediate",
 				result: createErrorToolResult("Operation aborted"),
 				isError: true,
+				failureCause: "aborted",
 			};
 		}
 		return {
@@ -812,8 +826,19 @@ async function prepareToolCall(
 			kind: "immediate",
 			result: createErrorToolResult(error instanceof Error ? error.message : String(error)),
 			isError: true,
+			failureCause: "environment",
 		};
 	}
+}
+
+function noteRepeatedFailure(
+	context: AgentContext,
+	outcome: FinalizedToolCallOutcome,
+	cause: ToolFailureCause | "aborted",
+	signal: AbortSignal | undefined,
+): FinalizedToolCallOutcome {
+	if (cause === "aborted" || signal?.aborted) return outcome;
+	return withRepeatedFailureNote(context.messages, outcome, cause);
 }
 
 function emitToolExecutionUpdate(toolCall: AgentToolCall, emit: AgentEventSink): ToolUpdateSink {
