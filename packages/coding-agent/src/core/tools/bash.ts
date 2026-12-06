@@ -575,7 +575,8 @@ export function createBashToolDefinition(
 			// Loaded on the first command, then reused: the user's aliases, functions and PATH come first, so the
 			// configured prefix can still change them.
 			const shellStartup = await options?.shellStartup?.(signal);
-			if (signal?.aborted) throw new Error("Command aborted");
+			if (signal?.aborted)
+				throw new Error(shellStartup?.notice ? `Command aborted\n\n${shellStartup.notice}` : "Command aborted");
 			// Read per command: a blueprint build that ran behind the first turn writes its `$ENVRC` after the tool exists.
 			const commandPrefix = [shellStartup?.prefix, await options?.commandPrefix]
 				.filter((part): part is string => part !== undefined && part !== "")

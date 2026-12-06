@@ -37,10 +37,15 @@ async function executeBashOperation(
 	const controllers = this._bashAbortControllers.get(requestKey) ?? new Set<AbortController>();
 	controllers.add(abortController);
 	this._bashAbortControllers.set(requestKey, controllers);
-	const cancelBeforeStart = async (): Promise<BashResult> => {
+	const cancelBeforeStart = async (notice?: string): Promise<BashResult> => {
 		controllers.delete(abortController);
 		if (controllers.size === 0) this._bashAbortControllers.delete(requestKey);
-		const cancelled: BashResult = { output: "", exitCode: undefined, cancelled: true, truncated: false };
+		const cancelled: BashResult = {
+			output: notice === undefined ? "" : `${notice}\n`,
+			exitCode: undefined,
+			cancelled: true,
+			truncated: false,
+		};
 		if (options?.recordResult !== false) await this.recordBashResult(command, cancelled, options);
 		return cancelled;
 	};
@@ -67,7 +72,8 @@ async function executeBashOperation(
 		.filter((part): part is string => part !== undefined && part !== "")
 		.join("\n");
 	const env = { ...(await getShellEnvAsync()) };
-	if (abortController.signal.aborted) return cancelBeforeStart();
+	// The note about a failed load is shown once, so a command cancelled here still shows it.
+	if (abortController.signal.aborted) return cancelBeforeStart(shellStartup?.notice);
 	const shellPath = this.settingsManager.getShellPath();
 	const resolvedCommand = prefix ? `${prefix}\n${command}` : command;
 	shellStartup?.applyEnvironment(env);
