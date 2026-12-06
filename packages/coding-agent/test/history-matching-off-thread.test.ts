@@ -153,6 +153,7 @@ describe("history:// pattern matching off the engine thread (#7111)", () => {
 		assert.ok(nativePath, "the native search engine is installed");
 		const text = "lorem ipsum dolor 12345\n".repeat(400);
 		const options = { pattern: "dolor \\d+", ignoreCase: false, multiline: false, contextBefore: 0, contextAfter: 0 };
+		const ended = vi.spyOn(Worker.prototype, "terminate");
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 		try {
 			const controller = new AbortController();
@@ -163,10 +164,38 @@ describe("history:// pattern matching off the engine thread (#7111)", () => {
 			const next = await matchLinesNativeInWorker(text, options, nativePath, 120_000);
 			assert.ok("lineNumbers" in next && next.lineNumbers.length === 400);
 			assert.equal(vi.getTimerCount(), 0, "a timer still holds the stopped batch");
+			assert.equal(ended.mock.calls.length, 0, "a worker finishing a short batch was ended rather than kept");
+		} finally {
+			vi.useRealTimers();
+			ended.mockRestore();
+		}
+	});
+
+	it("runs a batch that waited behind a stopped one once the grace ends the worker that never answered", async () => {
+		const nativePath = nativeSearchBindingPath();
+		assert.ok(nativePath, "the native search engine is installed");
+		const text = "lorem ipsum dolor 12345\n".repeat(400);
+		const options = { pattern: "dolor \\d+", ignoreCase: false, multiline: false, contextBefore: 0, contextAfter: 0 };
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		let next: ReturnType<typeof matchLinesNativeInWorker> | undefined;
+		try {
+			const controller = new AbortController();
+			const stopped = matchLinesNativeInWorker(text, options, nativePath, 120_000, controller.signal);
+			// Queued behind the batch the worker is matching.
+			next = matchLinesNativeInWorker(text, options, nativePath, 120_000);
+			controller.abort(new Error("stopped by the caller"));
+			// The grace passes before the worker's answer is read: the worker is ended, and the waiting batch goes on.
+			vi.advanceTimersByTime(10_000);
+			await assert.rejects(stopped, /stopped by the caller/);
 		} finally {
 			vi.useRealTimers();
 		}
-	});
+		const outcome = await Promise.race([
+			next!,
+			new Promise<"stuck">((resolve) => setTimeout(() => resolve("stuck"), 10_000).unref()),
+		]);
+		assert.ok(typeof outcome === "object" && "lineNumbers" in outcome && outcome.lineNumbers.length === 400);
+	}, 30_000);
 
 	it("ends the worker of a stopped native batch that has not answered after the grace, and the next batch runs", async () => {
 		const nativePath = nativeSearchBindingPath();

@@ -336,5 +336,41 @@ mod tests {
 			assert!(matcher.is_match(format!("ax{index}yb").as_bytes()).unwrap());
 		}
 		assert!(super::MATCHERS.lock().unwrap().len() <= super::CACHED_MATCHERS);
+		// Each pattern built is kept, beside the others, for the next batch to use.
+		let kept_as = |pattern: &str, ignore_case: bool, multiline: bool| {
+			super::MATCHERS.lock().unwrap().iter().any(|((cached, case, lines), _)| {
+				cached == pattern && *case == ignore_case && *lines == multiline
+			})
+		};
+		let kept = |pattern: &str| kept_as(pattern, false, true);
+		for pattern in ["kept-a", "kept-b", "kept-c"] {
+			super::cached_matcher(pattern, false, true).unwrap();
+			assert!(kept(pattern), "{pattern} is cached");
+		}
+		assert!(
+			kept("kept-a") && kept("kept-b"),
+			"a new pattern does not push out the ones before it"
+		);
+		// The same pattern built with other options is kept beside it, as a matcher of its own.
+		super::cached_matcher("kept-a", true, true).unwrap();
+		assert!(
+			kept_as("kept-a", true, true) && kept("kept-a"),
+			"kept-a is cached with each case option"
+		);
+		super::cached_matcher("kept-a", false, false).unwrap();
+		assert!(
+			kept_as("kept-a", false, false) && kept("kept-a"),
+			"kept-a is cached with each multi-line option"
+		);
+	}
+
+	#[test]
+	fn a_pattern_with_an_unbalanced_parenthesis_matches_it_literally() {
+		use grep_matcher::Matcher;
+		for build in [super::build_matcher, super::cached_matcher] {
+			let matcher = build("fetchProvider(", false, false).unwrap();
+			assert!(matcher.is_match(b"await fetchProvider(config)").unwrap());
+			assert!(!matcher.is_match(b"await fetchProvider").unwrap());
+		}
 	}
 }
