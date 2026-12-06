@@ -14,6 +14,7 @@ import type {
 } from "../../packages/coding-agent/src/core/storage/node-sqlite-thread.js";
 import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
 import { SESSION_FORMAT_VERSION } from "../../packages/coding-agent/src/core/storage/session/types.js";
+import { indexSessionHistory } from "../../packages/coding-agent/src/core/tools/history-indexer.js";
 import { createHistoryRouter } from "../../packages/coding-agent/src/core/tools/history-protocol.js";
 import { HISTORY_TEXT_FORMAT } from "../../packages/coding-agent/src/core/tools/history-session.js";
 import type { InternalSearchRequest } from "../../packages/coding-agent/src/core/tools/resource-selectors.js";
@@ -84,7 +85,9 @@ function search(pattern: string): InternalSearchRequest {
 }
 
 /** What every search below finds, building the index on the first. */
+/** Indexes the long session, then searches it. */
 async function searches(store: SqlSessionStore): Promise<string[]> {
+	assert.equal((await indexSessionHistory(store, "long")).outcome, "complete");
 	const router = createHistoryRouter({
 		cwd: PROJECT,
 		sessionStore: () => store,
@@ -232,7 +235,7 @@ test("the history:// search index sends each page of entries with its merge step
 	await searches(store);
 	const coverage = await store.searchIndex?.coverage("long", HISTORY_TEXT_FORMAT);
 	const { perTransaction, ftsPerTransaction } = traffic.stop();
-	assert.equal(coverage?.indexedSeq, ENTRIES, "the search indexed the whole session");
+	assert.equal(coverage?.indexedSeq, ENTRIES, "the indexer indexed the whole session");
 	assert.ok(perTransaction.length > 10, `the build wrote in ${perTransaction.length} transactions`);
 	assert.equal(Math.max(...ftsPerTransaction), 1, "a transaction sent its merge steps and inserts in one request");
 	assert.ok(

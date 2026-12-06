@@ -14,6 +14,7 @@ import {
 	type SessionSearchIndex,
 	type SessionStore,
 } from "../../packages/coding-agent/src/core/storage/session/types.js";
+import { indexSessionHistory } from "../../packages/coding-agent/src/core/tools/history-indexer.js";
 import { createHistoryRouter } from "../../packages/coding-agent/src/core/tools/history-protocol.js";
 import { HISTORY_TEXT_FORMAT } from "../../packages/coding-agent/src/core/tools/history-session.js";
 import type { InternalSearchRequest } from "../../packages/coding-agent/src/core/tools/resource-selectors.js";
@@ -287,7 +288,8 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL history search rou
 				);
 				const router = createHistoryRouter({ cwd: PROJECT, sessionStore: () => store });
 				const req = searchRequest("needle-text");
-				// Warm up the search index and connection pool.
+				// Index the session, and warm up the connection pool.
+				assert.equal((await indexSessionHistory(store, "s")).outcome, "complete");
 				assert.match((await router.search?.("history://sessions/s", req)) ?? "", /s:81: alpha needle-text omega/);
 				const cov = await index.coverage("s", HISTORY_TEXT_FORMAT);
 				assert.ok(cov?.generation);
@@ -454,13 +456,8 @@ for (const backend of storageBackends) {
 						createHistoryRouter({ cwd: PROJECT, sessionStore: () => s, budget: { bytes, rows, timeMs: 60_000 } });
 					const seqStore = sequentialIndexStore(store, database, scope.prefix);
 
-					// Warm index on non-multi-win sessions via search.
-					for (const id of ["empty", "short", "updated", "parent", "forked"]) {
-						await routerFor(store, 1_000_000, 10_000_000).search?.(
-							`history://sessions/${id}`,
-							searchRequest("alpha"),
-						);
-					}
+					// Index the non-multi-win sessions.
+					for (const id of ["empty", "short", "updated", "parent", "forked"]) await indexSessionHistory(store, id);
 					// Append mid-history unindexed tail to "updated".
 					const prevCov = await index.coverage("updated", HISTORY_TEXT_FORMAT);
 					assert.ok(prevCov?.generation);
@@ -511,10 +508,7 @@ for (const backend of storageBackends) {
 					// Replace "updated" mid-history and verify stale generation returns undefined, then re-index.
 					await store.replace("updated", header("updated", 3_000), makeEntries(40, "upd-rep"), { expectSeq: 80 });
 					assert.equal(await index.candidates("updated", [["alpha"]], 1, 40, 64, prevCov.generation), undefined);
-					await routerFor(store, 1_000_000, 10_000_000).search?.(
-						"history://sessions/updated",
-						searchRequest("alpha"),
-					);
+					await indexSessionHistory(store, "updated");
 
 					// End-to-end paged history:// search equivalence against sequential two-step candidates.
 					let continuations = 0;

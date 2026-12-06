@@ -520,6 +520,12 @@ export interface SessionEntriesQuery {
 	 * take it past `maxChars`, unless that entry comes first.
 	 */
 	readonly seqs?: readonly number[];
+	/**
+	 * Return every entry as `rawChunks`, its stored JSON as bytes, with a placeholder `entry`, so a reader that renders
+	 * entries on another thread does not parse them on its own. Entries of `skipTypes` may still be returned. A store
+	 * may ignore it and return parsed entries.
+	 */
+	readonly raw?: boolean;
 	readonly signal?: AbortSignal;
 }
 
@@ -557,6 +563,50 @@ export interface SessionSearchExtendOptions {
 	readonly generation?: string;
 	readonly revision?: string;
 	readonly signal?: AbortSignal;
+	/** Write only while this holder has the backfill lease (`claimBackfill`), checked in each write's transaction. */
+	readonly lease?: string;
+}
+
+/** A session whose search index does not reach its last entry yet. */
+export interface SessionSearchBacklogItem {
+	readonly sessionId: string;
+	/** The last entry the index covers, 0 when it covers none or was built for another text format. */
+	readonly indexedSeq: number;
+	readonly lastSeq: number;
+	/** When the session last changed, as an ISO 8601 timestamp. */
+	readonly modifiedAt: string;
+}
+
+/** Which page of the backlog to read: the sessions after `after`, by id. */
+export interface SessionSearchBacklogQuery {
+	/** The `next` of the previous page; the first page when absent. */
+	readonly after?: string;
+	/** The most sessions the page reads, whether or not they are in the backlog. */
+	readonly limit?: number;
+}
+
+export interface SessionSearchBacklogPage {
+	/** The sessions of the page the index does not cover through their last entry, by id. */
+	readonly items: readonly SessionSearchBacklogItem[];
+	/** Where the next page starts; absent on the last page. */
+	readonly next?: string;
+}
+
+/** What a search index tells about writes to its store: see `SessionSearchIndex.watchWrites`. */
+export interface SessionSearchWriteWatcher {
+	/** A write of session `sessionId`, which now ends at entry `lastSeq`, committed. */
+	written(sessionId: string, lastSeq: number): void;
+	/** The store is closing: the store waits for the promise, so the watcher can finish its own index writes. */
+	closing?(): Promise<void>;
+}
+
+/** How much of a store's history the search index covers, counting sessions of more than one entry only. */
+export interface SessionSearchIndexSummary {
+	readonly sessions: number;
+	readonly entries: number;
+	/** Sessions the index covers through their last entry. */
+	readonly completeSessions: number;
+	readonly indexedEntries: number;
 }
 
 export interface SessionSearchIndex {
@@ -578,6 +628,39 @@ export interface SessionSearchIndex {
 		generation?: string,
 		signal?: AbortSignal,
 	): Promise<readonly number[] | undefined>;
+	/**
+	 * One page of the sessions of more than one entry whose index for text format `format` does not reach their last
+	 * entry, in id order. Each page reads a bounded part of the store. Absent where the index cannot list them.
+	 */
+	backlog?(format: number, page?: SessionSearchBacklogQuery): Promise<SessionSearchBacklogPage>;
+	/**
+	 * Tells `watcher` of each write of a session's entries once it commits, so new entries can be indexed as they are
+	 * saved, and of the store closing. Returns a function that stops it. Absent where the index is not told of writes.
+	 */
+	watchWrites?(watcher: SessionSearchWriteWatcher): () => void;
+	/**
+	 * Takes, or renews, the lease that lets one holder at a time, across every process sharing the store, catch up the
+	 * index, for `ttlMs`: true when `holder` has it. Absent where the index keeps no lease.
+	 */
+	claimBackfill?(holder: string, ttlMs: number): Promise<boolean>;
+	/**
+	 * Extends the lease `holder` still has, live, by `ttlMs`: true when it did. Never takes a lease that is another
+	 * holder's, ran out, or was given up.
+	 */
+	renewBackfill?(holder: string, ttlMs: number): Promise<boolean>;
+	/** Gives up the lease `claimBackfill` gave `holder`, if it still has it. */
+	releaseBackfill?(holder: string): Promise<void>;
+	/** Whether a holder has the lease now. */
+	backfillLeased?(): Promise<boolean>;
+	/**
+	 * Records, for `ttlMs`, that the catch-up of `holder` is paused while its session saves entries, or with `paused`
+	 * false that it goes on, so `atomic storage index status` can tell a paused catch-up from a stuck or finished one.
+	 */
+	markBackfillPaused?(holder: string, paused: boolean, ttlMs: number): Promise<void>;
+	/** Whether the holder of the lease has recorded that its catch-up is paused. */
+	backfillPaused?(): Promise<boolean>;
+	/** How much of the store the index for text format `format` covers. Absent where the index cannot count it. */
+	summary?(format: number): Promise<SessionSearchIndexSummary>;
 }
 
 /** The most candidates one task-reference duplicate query takes. */

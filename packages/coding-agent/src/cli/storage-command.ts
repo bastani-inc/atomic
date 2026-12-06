@@ -36,7 +36,7 @@ import {
 	selectStorage,
 } from "../core/storage/selection.js";
 import { describeSessionParentRepairs } from "../core/storage/session/parent-links.js";
-import type { SessionStore } from "../core/storage/session/types.js";
+import type { SessionSearchIndexSummary, SessionStore } from "../core/storage/session/types.js";
 import { SESSION_FORMAT_VERSION } from "../core/storage/session/types.js";
 import {
 	collectStorageStatus,
@@ -62,6 +62,8 @@ export { STORAGE_TOKEN_FILE };
 const JOIN_USAGE = `${APP_NAME} storage join <url> [--token-file <path> | --password-file <path> | --auth azure|aws|gcp]
                             [--prefix <prefix>]`;
 
+const INDEX_USAGE = `${APP_NAME} storage index [status] [--json] [--storage <json> | --storage-file <path>]`;
+
 const MIGRATE_USAGE = `${APP_NAME} storage migrate [--db <url> [--password-file <path> | --token-file <path> | --auth azure|aws|gcp]]
                             [--prefix <prefix>] [--snapshot-cleanup status|enable|disable]`;
 
@@ -75,6 +77,7 @@ const HELP = `Usage:
   ${APP_NAME} storage export <dir> [--sessions] [--limit <n>] [--since <time>]
                               [--storage <json> | --storage-file <path>]
   ${APP_NAME} storage import <dir> [--sessions] [--storage <json> | --storage-file <path>]
+  ${INDEX_USAGE}
 
 Commands:
   status   Show, for sessions and Intercom, the selected storage and where the
@@ -113,9 +116,17 @@ Commands:
            first, so a malformed or unsupported file changes nothing. Importing again adds
            nothing; a newer export of a session adds its later entries. If the import fails
            after writing part of it, it names what was and was not written; run it again to finish.
+  index    Index every session the history search index does not cover yet, the sessions modified
+           most recently first, then print how much of the history it covers. A search of an indexed
+           session reads only the entries that can match. Interactive Atomic sessions index what they
+           save as they save it and catch up older sessions in the background, so this only finishes
+           that work now; sessions run with -p, RPC or the SDK are indexed by that catch-up or by this. Sessions stay usable meanwhile; Ctrl+C stops it, keeping what it
+           indexed, and the next run goes on from there. Progress goes to stderr, at most every 10 s.
+           index status: show how much of the history the index covers and whether a running Atomic
+           session is indexing the rest. JSONL and in-memory storage keep no index.
 
 Options:
-  --json                Print the status as JSON
+  --json                status, index: print the result as JSON
   --token-file <path>   A password or token file another process keeps fresh (a Vault agent, a
                         workload-identity sidecar); its path is saved and it is read for every new connection
   --password-file <path>
@@ -131,12 +142,12 @@ Options:
   --limit <n>           export: at most n sessions, most recently modified first
   --since <time>        export: only sessions modified at or after <time>, a date such as
                         2026-11-01 or a date and time such as 2026-11-01T09:30:00Z
-  --storage <json>      export, import: read from or write to this storage instead of the one selected
+  --storage <json>      export, import, index: use this storage instead of the one selected
                         here, given in the form of the \`storage\` setting, for example
                         {"path":"/path/to/journal.sqlite"} or an adapter with its options and secrets.
                         A shared database named this way is exported from and imported into: use it to
                         move sessions between stores
-  --storage-file <path> export, import: as --storage, from a JSON file, for example the \`storage\`
+  --storage-file <path> export, import, index: as --storage, from a JSON file, for example the \`storage\`
                         value of another machine's settings`;
 
 const HELP_HINT = `Use "${APP_NAME} storage --help" for usage.`;
@@ -177,7 +188,8 @@ export type StorageCommand =
 			/** `--since`, in milliseconds since the epoch. */
 			readonly since?: number;
 	  } & NamedStorage)
-	| ({ readonly kind: "import"; readonly directory: string } & NamedStorage);
+	| ({ readonly kind: "import"; readonly directory: string } & NamedStorage)
+	| ({ readonly kind: "index"; readonly action: "build" | "status"; readonly json: boolean } & NamedStorage);
 
 /** The storage an export reads or an import writes, named with `--storage` or `--storage-file` instead of selected. */
 export interface NamedStorage {
@@ -208,7 +220,7 @@ export function parseStorageCommand(args: readonly string[]): StorageCommand {
 	let json = false;
 	for (let index = 0; index < rest.length; index++) {
 		const arg = rest[index]!;
-		if (command === "status" && arg === "--json") {
+		if ((command === "status" || command === "index") && arg === "--json") {
 			json = true;
 			continue;
 		}
@@ -219,7 +231,8 @@ export function parseStorageCommand(args: readonly string[]): StorageCommand {
 			(command === "migrate" && (arg === "--db" || arg === "--snapshot-cleanup")) ||
 			(command === "move-snapshot-chunks" && arg === "--prefix") ||
 			(command === "export" && (arg === "--limit" || arg === "--since")) ||
-			((command === "export" || command === "import") && (arg === "--storage" || arg === "--storage-file"))
+			((command === "export" || command === "import" || command === "index") &&
+				(arg === "--storage" || arg === "--storage-file"))
 		) {
 			const value = rest[++index];
 			if (value === undefined) throw new StorageCommandError(`${arg} needs a value.`);
@@ -322,6 +335,12 @@ export function parseStorageCommand(args: readonly string[]): StorageCommand {
 		if (directory === undefined || extra.length > 0)
 			throw new StorageCommandError(`Usage: ${APP_NAME} storage import <dir> [--sessions]`);
 		return { kind: "import", directory, ...named };
+	}
+	if (command === "index") {
+		const [action = "build", ...extra] = positional;
+		if ((action !== "build" && action !== "status") || extra.length > 0)
+			throw new StorageCommandError(`Usage: ${INDEX_USAGE}`);
+		return { kind: "index", action, json, ...named };
 	}
 	throw new StorageCommandError(`Unknown storage command "${command}".\n${HELP_HINT}`);
 }
@@ -551,7 +570,16 @@ export async function runStorageCommand(args: readonly string[], options: Storag
 	const log = options.log ?? ((line: string) => console.log(line));
 	const error = options.error ?? ((line: string) => console.error(line));
 	try {
-		const command = parseStorageCommand(args);
+		let command: StorageCommand;
+		try {
+			command = parseStorageCommand(args);
+		} catch (caught) {
+			if (!(caught instanceof StorageCommandError)) throw caught;
+			// A usage mistake: an unknown command or option, or a missing or malformed argument. A storage setting the
+			// arguments name that is not valid, such as a URL with a password in it, fails as other errors do.
+			error(caught.message);
+			return 2;
+		}
 		if (command.kind === "help") {
 			log(HELP);
 			return 0;
@@ -571,6 +599,7 @@ export async function runStorageCommand(args: readonly string[], options: Storag
 		if (command.kind === "migrate") return await migrate(command, options, log);
 		if (command.kind === "export") return await exportSessionFiles(command, options, log);
 		if (command.kind === "import") return await importSessionFiles(command, options, log, error);
+		if (command.kind === "index") return await indexHistory(command, options, log, error);
 		return await joinStorage(command, options, (...lines) => {
 			for (const line of lines) log(line);
 		});
@@ -971,6 +1000,178 @@ async function importSessionFiles(
 		return 0;
 	} finally {
 		await sessionStore(sessions)?.close();
+	}
+}
+
+/** The session store `atomic storage index` indexes, or why there is nothing to index. */
+async function storeToIndex(
+	options: StorageCommandOptions,
+	named: StorageSelection | undefined,
+): Promise<{ readonly store: SessionStore } | { readonly nothing: string }> {
+	if (named !== undefined) {
+		if (named.kind !== "sqlite" && named.kind !== "adapter")
+			return { nothing: `${describeStorageSelection(named)} keeps no sessions, so there is nothing to index.` };
+		if (named.kind === "sqlite" && !existsSync(named.path))
+			return { nothing: `${named.path} does not exist yet, so there is nothing to index.` };
+		return {
+			store: await new StorageProvider().openSessionStore(named, { agentDir: options.agentDir, domain: "sessions" }),
+		};
+	}
+	const settings = SettingsManager.create(options.cwd, options.agentDir, {
+		projectTrusted: projectTrust(options.cwd, options.agentDir),
+	}).getSettings();
+	const storageOptions = { agentDir: options.agentDir, settings };
+	const selection = selectSessionStorageWithSettings(options.cwd, storageOptions);
+	if (!("load" in selection)) {
+		if (
+			selection.kind === "memory" ||
+			selection.kind === "jsonl" ||
+			(selection.kind === "sqlite" && selection.path === ":memory:")
+		)
+			return {
+				nothing: `Sessions here use ${describeStorageSelection(selection)}, which keeps no search index: history searches read every entry.`,
+			};
+		if (selection.kind === "sqlite" && !existsSync(resolve(options.cwd, selection.path)))
+			return { nothing: "No sessions are stored here yet, so there is nothing to index." };
+	}
+	return { store: await resolveSessionStore(options.cwd, storageOptions) };
+}
+
+const countFormat = new Intl.NumberFormat("en-US");
+
+function coveragePercent(summary: SessionSearchIndexSummary): number {
+	return summary.entries === 0 ? 100 : Math.floor((summary.indexedEntries / summary.entries) * 1000) / 10;
+}
+
+function coverageLine(summary: SessionSearchIndexSummary): string {
+	return `Search index: ${countFormat.format(summary.completeSessions)} of ${countFormat.format(summary.sessions)} sessions complete, ${countFormat.format(summary.indexedEntries)} of ${countFormat.format(summary.entries)} entries indexed (${coveragePercent(summary)}%).`;
+}
+
+/** The coverage as `--json` prints it. */
+function coverageJson(summary: SessionSearchIndexSummary) {
+	return {
+		sessions: summary.sessions,
+		completeSessions: summary.completeSessions,
+		entries: summary.entries,
+		indexedEntries: summary.indexedEntries,
+		percent: coveragePercent(summary),
+	};
+}
+
+/** How often `atomic storage index` reports its progress. */
+const INDEX_PROGRESS_MS = 10_000;
+
+/**
+ * `atomic storage index`: indexes every session the history search index does not cover through its last entry, most
+ * recently modified first. Ctrl+C stops it after the write in progress; what it wrote stays. `atomic storage index
+ * status` shows the coverage and whether a running Atomic session is indexing the rest.
+ */
+async function indexHistory(
+	command: Extract<StorageCommand, { kind: "index" }>,
+	options: StorageCommandOptions,
+	log: (line: string) => void,
+	error: (line: string) => void,
+): Promise<number> {
+	const opened = await storeToIndex(options, namedSelection(command, options.cwd));
+	if ("nothing" in opened) {
+		log(command.json ? JSON.stringify({ index: false, reason: opened.nothing }) : opened.nothing);
+		return 0;
+	}
+	const { store } = opened;
+	const controller = new AbortController();
+	const stop = () => controller.abort(new Error("Stopped"));
+	// The threads that read, render and write the index do not keep the process alive by themselves: this does, until
+	// the command ends.
+	const keepAlive = setInterval(() => {}, 60_000);
+	try {
+		const index = store.searchIndex;
+		if (index?.backlog === undefined || index.summary === undefined) {
+			const reason = `${store.descriptor.location} keeps no search index: history searches read every entry.`;
+			log(command.json ? JSON.stringify({ index: false, reason }) : reason);
+			return 0;
+		}
+		const [{ historyBackfillState, indexStoreHistory }, { HISTORY_TEXT_FORMAT }] = await Promise.all([
+			import("../core/tools/history-indexer.js"),
+			import("../core/tools/history-session.js"),
+		]);
+		if (command.action === "status") {
+			const summary = await index.summary(HISTORY_TEXT_FORMAT);
+			const backfill = await historyBackfillState(store);
+			if (command.json) {
+				log(JSON.stringify({ index: true, ...coverageJson(summary), backgroundIndexing: backfill }));
+				return 0;
+			}
+			log(`${coverageLine(summary)} Sessions of one entry are not counted.`);
+			if (backfill === "running") log("Background indexing: an Atomic session is indexing the rest now.");
+			else if (backfill === "paused")
+				log(
+					"Background indexing: paused while the Atomic session that does it is busy saving entries; it goes on when that session has a second without saves.",
+				);
+			else if (summary.completeSessions < summary.sessions)
+				log(`Background indexing: not running. Run \`${APP_NAME} storage index\` to index the rest now.`);
+			return 0;
+		}
+		process.once("SIGINT", stop);
+		process.once("SIGTERM", stop);
+		let sessions = 0;
+		let entries = 0;
+		const failed: string[] = [];
+		let reported = performance.now();
+		// Progress after each write, not each session, so a long session reports as it goes.
+		const report = () => {
+			if (performance.now() - reported < INDEX_PROGRESS_MS) return;
+			reported = performance.now();
+			error(`Indexed ${countFormat.format(entries)} entries in ${plural(sessions, "session")} so far.`);
+		};
+		error("Indexing the sessions modified most recently first. Ctrl+C stops it; the next run goes on from there.");
+		const result = await indexStoreHistory(store, {
+			signal: controller.signal,
+			afterWrite: (written) => {
+				entries += written;
+				report();
+			},
+			onSession: (ended) => {
+				sessions++;
+				if (ended.outcome === "failed") {
+					failed.push(ended.sessionId);
+					error(
+						`Session ${ended.sessionId} could not be indexed: ${errorText(ended.error ?? new Error("unknown error"))}`,
+					);
+				}
+				report();
+			},
+		});
+		const after = await index.summary(HISTORY_TEXT_FORMAT);
+		if (command.json)
+			log(
+				JSON.stringify({
+					index: true,
+					indexedSessions: result.sessions,
+					indexedEntries: result.addedEntries,
+					stopped: result.stopped,
+					failedSessions: failed,
+					coverage: coverageJson(after),
+				}),
+			);
+		else {
+			log(
+				result.stopped
+					? `Stopped after indexing ${countFormat.format(result.addedEntries)} entries in ${plural(result.sessions, "session")}. Run it again to go on.`
+					: `Indexed ${countFormat.format(result.addedEntries)} entries in ${plural(result.sessions, "session")}.`,
+			);
+			log(coverageLine(after));
+		}
+		if (result.stopped) return 130;
+		return failed.length > 0 ? 1 : 0;
+	} finally {
+		process.off("SIGINT", stop);
+		process.off("SIGTERM", stop);
+		try {
+			await store.close();
+		} finally {
+			// Held through the close, so a close that fails still reports its failure and sets the exit code.
+			clearInterval(keepAlive);
+		}
 	}
 }
 

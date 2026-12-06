@@ -1,0 +1,1029 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { afterEach, beforeEach, describe, it } from "vitest";
+import { runStorageCommand } from "../src/cli/storage-command.js";
+import type { SessionEntry } from "../src/core/session-manager-types.js";
+import type { SqliteDatabase } from "../src/core/storage/database.js";
+import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.js";
+import { completeSessionForkStream } from "../src/core/storage/session/branch-fork-source.js";
+import { StoreClosedError } from "../src/core/storage/session/errors.js";
+import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.js";
+import {
+	SESSION_FORMAT_VERSION,
+	type SessionRecordHeader,
+	type SessionSearchIndex,
+	type SessionSearchWriteWatcher,
+	type SessionStore,
+} from "../src/core/storage/session/types.js";
+import {
+	historyBackfillState,
+	indexSessionHistory,
+	indexStoreHistory,
+	startHistoryIndexing,
+} from "../src/core/tools/history-indexer.js";
+import { createHistoryRouter } from "../src/core/tools/history-protocol.js";
+import { HISTORY_TEXT_FORMAT } from "../src/core/tools/history-session.js";
+import type { InternalSearchRequest } from "../src/core/tools/resource-selectors.js";
+
+const PROJECT = resolve("/projects/history-indexer");
+const BASE = Date.parse("2026-11-01T00:00:00.000Z");
+/** A search budget no test search reaches, so each search answers in one call. */
+const WIDE_BUDGET = { bytes: 8_000_000, rows: 50_000_000, timeMs: 120_000 };
+
+function random(seed: number): () => number {
+	let state = seed >>> 0;
+	return () => {
+		state = (state + 0x6d2b79f5) >>> 0;
+		let t = state;
+		t = Math.imul(t ^ (t >>> 15), t | 1);
+		t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+	};
+}
+
+const WORDS = [
+	"alpha",
+	"Beta",
+	"gamma42",
+	"délta",
+	"STRASSE",
+	"straße",
+	"ΣΟΦΙΑ",
+	"σοφίας",
+	"naïve",
+	"日本語テキスト",
+	"emoji🙂ok",
+	"x_y-z",
+	"path/to/file.ts",
+	"error:",
+	"TODO",
+	"needle",
+	"hay",
+	"0x1F",
+	"camelCaseName",
+	"tab\there",
+];
+
+function words(next: () => number, count: number): string {
+	const out: string[] = [];
+	for (let i = 0; i < count; i++) out.push(WORDS[Math.floor(next() * WORDS.length)]!);
+	return out.join(next() < 0.1 ? "\n" : " ");
+}
+
+function header(id: string, createdAt: number): SessionRecordHeader {
+	return { id, version: SESSION_FORMAT_VERSION, createdAt: new Date(createdAt).toISOString(), cwd: PROJECT };
+}
+
+/** A random entry of the kinds a history search renders, and some it skips. */
+function randomEntry(next: () => number, id: string, at: number): SessionEntry {
+	const timestamp = new Date(at).toISOString();
+	const base = { id, parentId: null, timestamp };
+	const kind = next();
+	if (kind < 0.25)
+		return {
+			...base,
+			type: "message",
+			message: { role: "user", content: words(next, 3 + Math.floor(next() * 30)), timestamp: at },
+		};
+	if (kind < 0.45)
+		return {
+			...base,
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{ type: "text", text: words(next, 5 + Math.floor(next() * 60)) },
+					{ type: "toolCall", id: `${id}-call`, name: "bash", arguments: { command: words(next, 4) } },
+				],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "test",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "toolUse",
+				timestamp: at,
+			},
+		} as SessionEntry;
+	if (kind < 0.7) {
+		// Tool output: escape sequences, carriage returns, a NUL, lines longer than a rendered line, several index parts.
+		const size = next() < 0.15 ? 3_000 + Math.floor(next() * 4_000) : 5 + Math.floor(next() * 80);
+		let text = words(next, size);
+		if (next() < 0.3) text = `\u001b[31m${text}\u001b[0m\rprogress 50%\rdone ${words(next, 2)}`;
+		if (next() < 0.05) text += " before\u0000after";
+		return {
+			...base,
+			type: "message",
+			message: {
+				role: "toolResult",
+				toolCallId: `${id}-call`,
+				toolName: "bash",
+				content: [{ type: "text", text }],
+				isError: false,
+				timestamp: at,
+			},
+		} as SessionEntry;
+	}
+	if (kind < 0.8)
+		return {
+			...base,
+			type: "message",
+			message: {
+				role: "bashExecution",
+				command: words(next, 3),
+				output: words(next, 10 + Math.floor(next() * 40)),
+				exitCode: 0,
+				cancelled: false,
+				truncated: false,
+				timestamp: at,
+			},
+		} as SessionEntry;
+	if (kind < 0.9)
+		return { ...base, type: "custom", customType: "filler", data: { note: words(next, 6) } } as SessionEntry;
+	return {
+		...base,
+		type: "compaction",
+		summary: words(next, 20),
+		firstKeptEntryId: id,
+		tokensBefore: 10,
+	} as SessionEntry;
+}
+
+function randomSession(next: () => number, id: string, count: number, start: number): SessionEntry[] {
+	return Array.from({ length: count }, (_, index) => randomEntry(next, `${id}-e${index + 1}`, start + index * 1000));
+}
+
+function search(pattern: string, ignoreCase = false, contextBefore = 0, contextAfter = 0): InternalSearchRequest {
+	return { pattern, ignoreCase, literal: false, contextBefore, contextAfter };
+}
+
+/** The same store without its search index: every search scans every entry. */
+function withoutIndex(store: SessionStore): SessionStore {
+	return new Proxy(store, {
+		get(target, key) {
+			if (key === "searchIndex") return undefined;
+			const value = Reflect.get(target, key, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+}
+
+/** The store with its index's candidate lookups counted, so a test knows the index answered. */
+function countingCandidates(store: SessionStore): { store: SessionStore; lookups: () => number } {
+	let lookups = 0;
+	const index = store.searchIndex!;
+	const counted: SessionSearchIndex = new Proxy(index, {
+		get(target, key) {
+			if (key === "candidates")
+				return (...args: Parameters<SessionSearchIndex["candidates"]>) => {
+					lookups++;
+					return target.candidates(...args);
+				};
+			const value = Reflect.get(target, key, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+	const wrapped = new Proxy(store, {
+		get(target, key) {
+			if (key === "searchIndex") return counted;
+			const value = Reflect.get(target, key, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+	return { store: wrapped, lookups: () => lookups };
+}
+
+async function coverageOf(store: SessionStore, id: string) {
+	return store.searchIndex!.coverage(id, HISTORY_TEXT_FORMAT);
+}
+
+/** Literal and regular-expression searches drawn from the texts the sessions hold, and some that match nothing. */
+function patterns(next: () => number): { readonly pattern: string; readonly ignoreCase: boolean }[] {
+	const out: { pattern: string; ignoreCase: boolean }[] = [];
+	for (const word of WORDS) {
+		const chars = Array.from(word);
+		const start = Math.floor(next() * Math.max(1, chars.length - 3));
+		const piece = chars.slice(start, start + 3 + Math.floor(next() * 5)).join("");
+		out.push({ pattern: piece.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&"), ignoreCase: next() < 0.4 });
+	}
+	out.push(
+		{ pattern: "needle\\s+hay", ignoreCase: false },
+		{ pattern: "gamma\\d+", ignoreCase: false },
+		{ pattern: "(?i)σοφια|straße", ignoreCase: false },
+		{ pattern: "STRASSE", ignoreCase: true },
+		{ pattern: "ΣΟΦΊΑΣ", ignoreCase: true },
+		{ pattern: "tool result bash", ignoreCase: false },
+		{ pattern: "\\[tool call\\] bash", ignoreCase: false },
+		{ pattern: "progress 50%", ignoreCase: false },
+		{ pattern: "done alpha", ignoreCase: false },
+		{ pattern: "before\u0000after", ignoreCase: false },
+		{ pattern: "^## 2026-11-01T00:0\\d", ignoreCase: false },
+		{ pattern: "filler", ignoreCase: false },
+		{ pattern: "absent-literal-xyz", ignoreCase: false },
+		{ pattern: "camelCase(Name|Thing)", ignoreCase: true },
+	);
+	return out;
+}
+
+describe("the history search indexer", () => {
+	let dir: string;
+	let database: SqliteDatabase;
+	let store: SqlSessionStore;
+	beforeEach(async () => {
+		dir = mkdtempSync(join(tmpdir(), "atomic-history-indexer-"));
+		database = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
+		store = await SqlSessionStore.open(database);
+	});
+	afterEach(async () => {
+		await store.close();
+		await database.close();
+		rmSync(dir, { recursive: true, force: true });
+	});
+
+	it("builds an index whose searches return exactly what a scan of every entry returns", async () => {
+		const next = random(0x5eed1d);
+		const ids: string[] = [];
+		for (let session = 0; session < 5; session++) {
+			const id = `differential-${session}`;
+			ids.push(id);
+			await store.create(
+				header(id, BASE + session),
+				randomSession(next, id, 40 + Math.floor(next() * 260), BASE + session * 1_000_000),
+			);
+		}
+		const indexed = await indexStoreHistory(store);
+		assert.equal(indexed.stopped, false);
+		for (const id of ids) {
+			const coverage = await coverageOf(store, id);
+			assert.equal(coverage?.indexedSeq, coverage?.lastSeq, `${id} is indexed through its last entry`);
+		}
+		const { store: counted, lookups } = countingCandidates(store);
+		const withIndex = createHistoryRouter({ cwd: PROJECT, sessionStore: () => counted, budget: WIDE_BUDGET });
+		const scanning = createHistoryRouter({
+			cwd: PROJECT,
+			sessionStore: () => withoutIndex(store),
+			budget: WIDE_BUDGET,
+		});
+		let compared = 0;
+		let found = 0;
+		for (const { pattern, ignoreCase } of patterns(next)) {
+			for (const id of ids) {
+				const context = next() < 0.3 ? 1 : 0;
+				const request = search(pattern, ignoreCase, context, context);
+				const url = `history://sessions/${id}`;
+				const expected = (await scanning.search?.(url, request)) ?? "";
+				const actual = (await withIndex.search?.(url, request)) ?? "";
+				assert.equal(actual, expected, `search ${JSON.stringify(pattern)} (ignoreCase ${ignoreCase}) in ${id}`);
+				compared++;
+				if (/:\d+: /.test(expected)) found++;
+			}
+		}
+		assert.ok(found > compared / 3, `${found} of ${compared} searches found something`);
+		assert.ok(lookups() > compared / 2, `the index answered ${lookups()} of ${compared} searches`);
+		for (const id of ids) {
+			const coverage = await coverageOf(store, id);
+			assert.equal(coverage?.indexedSeq, coverage?.lastSeq, `searching left ${id}'s index whole`);
+		}
+	});
+
+	/** Searches every session in `ids` for each of `searches` with and without the index; both must answer alike. */
+	async function assertSearchesMatchScans(ids: readonly string[], searches: readonly string[]): Promise<void> {
+		const withIndex = createHistoryRouter({ cwd: PROJECT, sessionStore: () => store, budget: WIDE_BUDGET });
+		const scanning = createHistoryRouter({
+			cwd: PROJECT,
+			sessionStore: () => withoutIndex(store),
+			budget: WIDE_BUDGET,
+		});
+		for (const pattern of searches)
+			for (const id of ids) {
+				const url = `history://sessions/${id}`;
+				const expected = (await scanning.search?.(url, search(pattern))) ?? "";
+				assert.equal((await withIndex.search?.(url, search(pattern))) ?? "", expected, `${pattern} in ${id}`);
+			}
+	}
+
+	it("resumes where a stopped run left off, and its watermark only moves forward", async () => {
+		const next = random(7);
+		await store.create(header("long", BASE), randomSession(next, "long", 1_200, BASE));
+		const seen: number[] = [];
+		const controller = new AbortController();
+		const first = await indexStoreHistory(store, {
+			signal: controller.signal,
+			afterWrite: async () => {
+				seen.push((await coverageOf(store, "long"))!.indexedSeq);
+				if (seen.length === 2) controller.abort(new Error("stop"));
+			},
+		});
+		assert.equal(first.stopped, true);
+		const stoppedAt = (await coverageOf(store, "long"))!.indexedSeq;
+		assert.ok(stoppedAt > 0 && stoppedAt < 1_200, `the first run stopped part way, at ${stoppedAt}`);
+		assert.equal(stoppedAt, first.addedEntries, "what the first run reported is what the index holds");
+		const second = await indexStoreHistory(store, {
+			afterWrite: async () => {
+				seen.push((await coverageOf(store, "long"))!.indexedSeq);
+			},
+		});
+		assert.equal(second.addedEntries, 1_200 - stoppedAt, "the second run indexed only the entries the first did not");
+		assert.deepEqual(
+			seen,
+			[...seen].sort((a, b) => a - b),
+			"each write moved the watermark forward",
+		);
+		assert.equal((await coverageOf(store, "long"))!.indexedSeq, 1_200);
+		assert.equal((await indexStoreHistory(store)).sessions, 0, "a third run finds nothing to do");
+		await assertSearchesMatchScans(["long"], ["needle", "gamma\\d+", "σοφίας"]);
+	});
+
+	it("indexes the sessions modified most recently first", async () => {
+		const next = random(11);
+		const modified = [3, 1, 4, 2];
+		for (const [index, minute] of modified.entries()) {
+			const at = BASE + minute * 60_000;
+			await store.create(header(`s${index}`, BASE), [
+				...randomSession(next, `s${index}`, 5, BASE),
+				{
+					type: "message",
+					id: `s${index}-last`,
+					parentId: null,
+					timestamp: new Date(at).toISOString(),
+					message: { role: "user", content: "latest", timestamp: at },
+				},
+			]);
+		}
+		const order: string[] = [];
+		await indexStoreHistory(store, { onSession: (result) => order.push(result.sessionId) });
+		assert.deepEqual(order, ["s2", "s0", "s3", "s1"]);
+	});
+
+	it("follows entries appended while it indexes", async () => {
+		const next = random(13);
+		await store.create(header("live", BASE), randomSession(next, "live", 600, BASE));
+		let appended = 600;
+		const result = await indexSessionHistory(store, "live", {
+			afterWrite: async () => {
+				if (appended >= 900) return;
+				await store.append("live", randomSession(next, `live-${appended}`, 100, BASE + appended * 1000), {
+					expectSeq: appended,
+				});
+				appended += 100;
+			},
+		});
+		assert.equal(result.outcome, "complete");
+		assert.equal(result.indexedSeq, 900);
+		assert.equal((await coverageOf(store, "live"))!.indexedSeq, 900);
+		await assertSearchesMatchScans(["live"], ["needle", "emoji🙂ok", "tool result bash"]);
+	});
+
+	it("starts again when the session is rewritten while it indexes, and keeps no text of the old version", async () => {
+		const next = random(17);
+		await store.create(header("rewritten", BASE), randomSession(next, "rewritten", 700, BASE));
+		const replacement = Array.from({ length: 400 }, (_, index) => ({
+			type: "message" as const,
+			id: `new-${index}`,
+			parentId: null,
+			timestamp: new Date(BASE + index).toISOString(),
+			message: {
+				role: "user" as const,
+				content: `replacement ${index} ${index % 7 === 0 ? "needle" : ""}`,
+				timestamp: BASE,
+			},
+		}));
+		let rewritten = false;
+		const result = await indexSessionHistory(store, "rewritten", {
+			afterWrite: async () => {
+				if (rewritten) return;
+				rewritten = true;
+				await store.replace("rewritten", header("rewritten", BASE), replacement, { expectSeq: 700 });
+			},
+		});
+		assert.equal(result.outcome, "complete");
+		assert.equal((await coverageOf(store, "rewritten"))!.indexedSeq, 400);
+		// "gamma" and "alpha" occur only in the old version: an index that kept its text would offer stale candidates,
+		// which a search filters out, but must still answer exactly as a scan does.
+		await assertSearchesMatchScans(["rewritten"], ["needle", "replacement 39\\b", "gamma", "alpha"]);
+	});
+
+	it("leaves no index behind for a session deleted while it indexes", async () => {
+		const next = random(19);
+		await store.create(header("doomed", BASE), randomSession(next, "doomed", 700, BASE));
+		const result = await indexSessionHistory(store, "doomed", {
+			afterWrite: async () => {
+				await store.delete("doomed");
+			},
+		});
+		assert.equal(result.outcome, "gone");
+		assert.equal(await coverageOf(store, "doomed"), undefined);
+		assert.deepEqual((await store.searchIndex!.backlog!(HISTORY_TEXT_FORMAT)).items, []);
+	});
+
+	it("keeps a fork's index right when the session it was forked from changes", async () => {
+		const next = random(23);
+		await store.create(header("parent", BASE), randomSession(next, "parent", 300, BASE));
+		const head = await store.readEntrySizes!("parent", 1, 0);
+		await store.createFork!(header("fork", BASE + 1), completeSessionForkStream("parent", head.epoch, 200), {
+			store,
+			sessionId: "parent",
+			epoch: head.epoch,
+			hashes: [],
+			receipts: new Map(),
+		});
+		await store.append("fork", randomSession(next, "fork", 50, BASE + 10_000_000), { expectSeq: 200 });
+		await indexStoreHistory(store);
+		assert.equal((await coverageOf(store, "fork"))!.indexedSeq, 250);
+		await store.replace("parent", header("parent", BASE), randomSession(next, "parent-v2", 20, BASE), {
+			expectSeq: 300,
+		});
+		assert.equal((await coverageOf(store, "fork"))!.indexedSeq, 250, "the fork's own index stands");
+		await assertSearchesMatchScans(["fork", "parent"], ["needle", "gamma\\d+", "STRASSE"]);
+		await store.delete("parent");
+		await assertSearchesMatchScans(["fork"], ["needle", "日本語", "x_y-z"]);
+	});
+
+	it("`atomic storage index` indexes a store another connection has open and reports its coverage", async () => {
+		const next = random(29);
+		await store.create(header("cli-a", BASE), randomSession(next, "cli-a", 300, BASE));
+		await store.create(header("cli-b", BASE), randomSession(next, "cli-b", 20, BASE));
+		await store.create(header("cli-one", BASE), randomSession(next, "cli-one", 1, BASE));
+		const run = async (...args: string[]) => {
+			const out: string[] = [];
+			const errors: string[] = [];
+			const code = await runStorageCommand(["index", ...args], {
+				cwd: dir,
+				agentDir: join(dir, "agent"),
+				log: (line) => out.push(line),
+				error: (line) => errors.push(line),
+			});
+			return { code, out, errors };
+		};
+		const storage = JSON.stringify({ path: join(dir, "sessions.sqlite") });
+		const status = await run("status", "--storage", storage);
+		assert.deepEqual(status.out, [
+			"Search index: 0 of 2 sessions complete, 0 of 320 entries indexed (0%). Sessions of one entry are not counted.",
+			"Background indexing: not running. Run `atomic storage index` to index the rest now.",
+		]);
+		const first = await run("--storage", storage);
+		assert.equal(first.code, 0);
+		assert.deepEqual(first.errors, [
+			"Indexing the sessions modified most recently first. Ctrl+C stops it; the next run goes on from there.",
+		]);
+		assert.deepEqual(first.out, [
+			"Indexed 320 entries in 2 sessions.",
+			"Search index: 2 of 2 sessions complete, 320 of 320 entries indexed (100%).",
+		]);
+		assert.equal((await coverageOf(store, "cli-a"))!.indexedSeq, 300);
+		const again = await run("--json", "--storage", storage);
+		assert.deepEqual(JSON.parse(again.out.join("\n")), {
+			index: true,
+			indexedSessions: 0,
+			indexedEntries: 0,
+			stopped: false,
+			failedSessions: [],
+			coverage: { sessions: 2, completeSessions: 2, entries: 320, indexedEntries: 320, percent: 100 },
+		});
+		const statusJson = await run("status", "--json", "--storage", storage);
+		assert.deepEqual(JSON.parse(statusJson.out.join("\n")), {
+			index: true,
+			sessions: 2,
+			completeSessions: 2,
+			entries: 320,
+			indexedEntries: 320,
+			percent: 100,
+			backgroundIndexing: "idle",
+		});
+		const missing = await run("--storage", JSON.stringify({ path: join(dir, "none.sqlite") }));
+		assert.equal(missing.code, 0);
+		assert.deepEqual(missing.out, [`${join(dir, "none.sqlite")} does not exist yet, so there is nothing to index.`]);
+		assert.equal((await run("extra")).code, 2, "a usage mistake");
+	});
+
+	it("indexes what this process writes within a second of the write, without a search", async () => {
+		const next = random(31);
+		const indexing = startHistoryIndexing(store)!;
+		try {
+			await store.create(header("written", BASE), randomSession(next, "written", 50, BASE));
+			for (let appended = 50; appended < 250; appended += 50) {
+				await store.append("written", randomSession(next, `written-${appended}`, 50, BASE + appended * 1000), {
+					expectSeq: appended,
+				});
+			}
+			const started = performance.now();
+			while ((await coverageOf(store, "written"))!.indexedSeq < 250) {
+				assert.ok(performance.now() - started < 1_000, "the writes were indexed within a second");
+				await sleep(20);
+			}
+			await assertSearchesMatchScans(["written"], ["needle", "gamma\\d+", "STRASSE"]);
+		} finally {
+			await indexing.stop();
+		}
+	});
+
+	it("catches up older sessions in the background in one process at a time, newest first", async () => {
+		const next = random(37);
+		for (const [index, minute] of [20, 50, 10].entries()) {
+			const at = BASE + minute * 60_000;
+			await store.create(header(`old${index}`, BASE), [
+				...randomSession(next, `old${index}`, 300, BASE),
+				{
+					type: "message",
+					id: `old${index}-last`,
+					parentId: null,
+					timestamp: new Date(at).toISOString(),
+					message: { role: "user", content: "latest", timestamp: at },
+				},
+			]);
+		}
+		// Two processes' connections to one store: the lease in the database lets only one catch it up.
+		const otherDatabase = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
+		const other = await SqlSessionStore.open(otherDatabase);
+		const order = new Map<SessionStore, string[]>();
+		const recording = (target: SessionStore): SessionStore => {
+			const index = target.searchIndex!;
+			const seen: string[] = [];
+			const wrapped = new Proxy(target, {
+				get(base, key) {
+					if (key === "searchIndex")
+						return new Proxy(index, {
+							get(inner, name) {
+								if (name === "extend")
+									return (sessionId: string, ...rest: unknown[]) => {
+										if (seen.at(-1) !== sessionId) seen.push(sessionId);
+										return (inner.extend as (...args: unknown[]) => Promise<boolean>)(sessionId, ...rest);
+									};
+								const value = Reflect.get(inner, name, inner);
+								return typeof value === "function" ? value.bind(inner) : value;
+							},
+						});
+					const value = Reflect.get(base, key, base);
+					return typeof value === "function" ? value.bind(base) : value;
+				},
+			});
+			order.set(wrapped, seen);
+			return wrapped;
+		};
+		const first = startHistoryIndexing(recording(store), { backfill: true, backOffWhenBusy: false })!;
+		const second = startHistoryIndexing(recording(other), { backfill: true, backOffWhenBusy: false })!;
+		try {
+			const started = performance.now();
+			let sawRunning = false;
+			while ((await store.searchIndex!.backlog!(HISTORY_TEXT_FORMAT)).items.length > 0) {
+				assert.ok(performance.now() - started < 30_000, "the catch-up finished");
+				sawRunning ||= (await historyBackfillState(store)) === "running";
+				await sleep(50);
+			}
+			const runs = [...order.values()].filter((seen) => seen.length > 0);
+			assert.deepEqual(runs, [["old1", "old0", "old2"]], "one process indexed the sessions, newest first");
+			assert.ok(sawRunning, "the status showed the catch-up while it ran");
+			while ((await historyBackfillState(store)) !== "idle") {
+				assert.ok(performance.now() - started < 30_000, "the finished catch-up gave up its lease");
+				await sleep(20);
+			}
+			await assertSearchesMatchScans(["old0", "old1", "old2"], ["needle", "latest"]);
+		} finally {
+			await Promise.all([first.stop(), second.stop()]);
+			await other.close();
+			await otherDatabase.close();
+		}
+	});
+
+	it("shows the catch-up as paused while its session keeps saving, and not once the saves stop", async () => {
+		const next = random(103);
+		await store.create(header("older", BASE), randomSession(next, "older", 2_000, BASE));
+		await store.create(header("active", BASE), randomSession(next, "active", 2, BASE));
+		const indexing = startHistoryIndexing(store, { backfill: true, backOffWhenBusy: false })!;
+		try {
+			let written = 2;
+			const started = performance.now();
+			// A turn every 300 ms: the catch-up, which takes the lease after 5 s, waits for a second without saves.
+			while ((await historyBackfillState(store)) !== "paused") {
+				assert.ok(performance.now() - started < 30_000, "the status showed the catch-up paused");
+				await store.append("active", randomSession(next, `active-${written}`, 1, BASE + written * 1000), {
+					expectSeq: written,
+				});
+				written++;
+				await sleep(300);
+			}
+			assert.equal((await coverageOf(store, "older"))!.indexedSeq, 0, "nothing of the older session while saving");
+			const quiet = performance.now();
+			while ((await historyBackfillState(store)) === "paused") {
+				assert.ok(performance.now() - quiet < 10_000, "the catch-up went on once the saves stopped");
+				await sleep(100);
+			}
+		} finally {
+			await indexing.stop();
+		}
+	});
+
+	it("keeps the new holder's pause record when an old holder's late write arrives", async () => {
+		const index = store.searchIndex!;
+		assert.equal(await index.claimBackfill!("old", 60_000), true);
+		// The old holder's lease runs out, and another process takes it.
+		await database.run("UPDATE session_search_lease SET expires_at = 0 WHERE name = 'backfill'");
+		assert.equal(await index.claimBackfill!("new", 60_000), true);
+		await index.markBackfillPaused!("new", true, 60_000);
+		assert.equal(await index.backfillPaused!(), true);
+		// The old holder's writes, delayed until now.
+		await index.markBackfillPaused!("old", true, 60_000);
+		assert.equal(await index.backfillPaused!(), true, "the new holder's pause stands");
+		await index.markBackfillPaused!("old", false, 60_000);
+		assert.equal(await index.backfillPaused!(), true, "the old holder can't clear it either");
+		await index.markBackfillPaused!("new", false, 60_000);
+		assert.equal(await index.backfillPaused!(), false);
+	});
+
+	it("stops indexing and gives up the catch-up lease when its store closes", async () => {
+		const next = random(43);
+		await store.create(header("closing", BASE), randomSession(next, "closing", 3_000, BASE));
+		const otherDatabase = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
+		const other = await SqlSessionStore.open(otherDatabase);
+		try {
+			startHistoryIndexing(other, { backfill: true, backOffWhenBusy: false });
+			const started = performance.now();
+			while ((await historyBackfillState(store)) !== "running") {
+				assert.ok(performance.now() - started < 30_000, "the catch-up started");
+				await sleep(20);
+			}
+			await other.close();
+			assert.equal(await historyBackfillState(store), "idle", "closing the store gave up the lease");
+			const stoppedAt = (await coverageOf(store, "closing"))!.indexedSeq;
+			assert.ok(stoppedAt < 3_000, `the catch-up was stopped part way, at ${stoppedAt}`);
+			await sleep(1_500);
+			assert.equal(
+				(await coverageOf(store, "closing"))!.indexedSeq,
+				stoppedAt,
+				"nothing was indexed after the close",
+			);
+		} finally {
+			await otherDatabase.close();
+		}
+	});
+
+	it("writes nothing more once another process has taken the catch-up lease", async () => {
+		const next = random(47);
+		await store.create(header("taken", BASE), randomSession(next, "taken", 1_000, BASE));
+		const otherDatabase = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
+		const other = await SqlSessionStore.open(otherDatabase);
+		let reached!: () => void;
+		let release!: () => void;
+		const atRead = new Promise<void>((resolve) => {
+			reached = resolve;
+		});
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let held = false;
+		// The catch-up's first page read waits, as a slow disk or a paused process would make it.
+		const slow = new Proxy(other, {
+			get(target, key) {
+				if (key === "readEntryRange")
+					return async (...args: Parameters<NonNullable<SessionStore["readEntryRange"]>>) => {
+						if (!held) {
+							held = true;
+							reached();
+							await gate;
+						}
+						return target.readEntryRange(...args);
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const indexing = startHistoryIndexing(slow, { backfill: true, backOffWhenBusy: false })!;
+		try {
+			await atRead;
+			assert.equal(await historyBackfillState(store), "running");
+			// Another process takes the lease, as it may once the holder has not renewed it in time.
+			await database.run("UPDATE session_search_lease SET holder = 'another', expires_at = expires_at + 600000");
+			release();
+			const started = performance.now();
+			// The holder's writes are refused in their own transactions, and it stops looking for more work.
+			await sleep(1_500);
+			assert.equal(
+				(await coverageOf(store, "taken"))!.indexedSeq,
+				0,
+				"nothing was written after the lease was taken",
+			);
+			assert.equal(
+				(await database.get<{ holder: string }>("SELECT holder FROM session_search_lease"))?.holder,
+				"another",
+				"the old holder did not take the lease back",
+			);
+			assert.ok(performance.now() - started < 5_000);
+		} finally {
+			release();
+			await indexing.stop();
+			await other.close();
+			await otherDatabase.close();
+		}
+	});
+
+	it("renews only a live lease of its own, so a late renewal never brings a released lease back", async () => {
+		const index = store.searchIndex!;
+		assert.equal(await index.renewBackfill!("a", 60_000), false, "no lease to renew");
+		assert.equal(await index.claimBackfill!("a", 60_000), true);
+		assert.equal(await index.renewBackfill!("b", 60_000), false, "another holder's lease");
+		assert.equal(await index.renewBackfill!("a", 60_000), true);
+		await index.releaseBackfill!("a");
+		assert.equal(await index.renewBackfill!("a", 60_000), false, "a released lease");
+		assert.equal(await index.backfillLeased!(), false);
+		assert.equal(await index.claimBackfill!("b", 1), true);
+		await sleep(20);
+		assert.equal(await index.renewBackfill!("b", 60_000), false, "a lease that ran out");
+		assert.equal(await index.claimBackfill!("a", 60_000), true, "a lease that ran out can be taken");
+	});
+
+	it("waits for a renewal in flight before it gives the lease up as its store closes", async () => {
+		const next = random(53);
+		await store.create(header("renewing", BASE), randomSession(next, "renewing", 600, BASE));
+		const otherDatabase = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
+		const other = await SqlSessionStore.open(otherDatabase);
+		let reached!: () => void;
+		let release!: () => void;
+		const atRenewal = new Promise<void>((resolve) => {
+			reached = resolve;
+		});
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const index = other.searchIndex!;
+		// Every write is refused, so the catch-up checks its lease at once; that renewal is slow to answer.
+		const slowRenewal = new Proxy(other, {
+			get(target, key) {
+				if (key === "searchIndex")
+					return new Proxy(index, {
+						get(inner, name) {
+							if (name === "extend") return async () => false;
+							if (name === "renewBackfill")
+								return async (holder: string, ttlMs: number) => {
+									reached();
+									await gate;
+									return inner.renewBackfill(holder, ttlMs);
+								};
+							const value = Reflect.get(inner, name, inner);
+							return typeof value === "function" ? value.bind(inner) : value;
+						},
+					});
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		startHistoryIndexing(slowRenewal, { backfill: true, backOffWhenBusy: false });
+		try {
+			await atRenewal;
+			let closed = false;
+			const closing = other.close().then(() => {
+				closed = true;
+			});
+			await sleep(200);
+			assert.equal(closed, false, "the close waits for the renewal in flight");
+			release();
+			await closing;
+			assert.equal(await historyBackfillState(store), "idle", "the close gave the lease up after the renewal");
+			await sleep(500);
+			assert.equal(await historyBackfillState(store), "idle", "no late renewal brought it back");
+		} finally {
+			release();
+			await otherDatabase.close();
+		}
+	});
+
+	it("closes the store even when a write watcher fails, and tells every other watcher", async () => {
+		const index = store.searchIndex!;
+		const told: string[] = [];
+		index.watchWrites!({
+			written: () => {},
+			closing: () => {
+				told.push("first");
+				throw new Error("a watcher that fails");
+			},
+		});
+		index.watchWrites!({
+			written: () => {},
+			closing: async () => {
+				told.push("second");
+			},
+		});
+		await store.close();
+		assert.deepEqual(told, ["first", "second"]);
+		await assert.rejects(store.readHeader("anything"), /closed/i);
+		assert.equal(
+			index.watchWrites!({ written: () => assert.fail("no watcher is added after the close") }) instanceof Function,
+			true,
+		);
+		store = await SqlSessionStore.open(database);
+	});
+
+	it("reports a failing store once, leaves nothing unhandled, and still closes, whichever call fails", async () => {
+		type Call =
+			| "watchWrites"
+			| "claimBackfill"
+			| "renewBackfill"
+			| "releaseBackfill"
+			| "backlog"
+			| "coverage"
+			| "extend"
+			| "readEntryRange";
+		const calls: readonly Call[] = [
+			"watchWrites",
+			"claimBackfill",
+			"renewBackfill",
+			"releaseBackfill",
+			"backlog",
+			"coverage",
+			"extend",
+			"readEntryRange",
+		];
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => unhandled.push(reason);
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			const cases = calls.flatMap((call) => (["throws", "rejects"] as const).map((how) => ({ call, how })));
+			const results = await Promise.all(
+				cases.map(async ({ call, how }) => {
+					const file = join(dir, `fault-${call}-${how}.sqlite`);
+					const setupDatabase = await openNodeSqliteDatabase(file);
+					const setup = await SqlSessionStore.open(setupDatabase);
+					const next = random(call.length * 7 + how.length);
+					for (const id of ["f1", "f2"]) await setup.create(header(id, BASE), randomSession(next, id, 60, BASE));
+					const faultDatabase = await openNodeSqliteDatabase(file);
+					const faulty = await SqlSessionStore.open(faultDatabase);
+					const fail = (): never => {
+						throw new Error(`the store failed its ${call}`);
+					};
+					const failing = (original: (...args: never[]) => unknown) =>
+						how === "throws"
+							? () => fail()
+							: call === "watchWrites"
+								? // A watch that the store accepted but whose end fails.
+									(...args: never[]) => {
+										original(...args);
+										return () => fail();
+									}
+								: async () => fail();
+					const index = faulty.searchIndex!;
+					const faultyIndex = new Proxy(index, {
+						get(inner, name) {
+							const value = Reflect.get(inner, name, inner);
+							const bound = typeof value === "function" ? value.bind(inner) : value;
+							if (name === call) return failing(bound);
+							// Writes refused, so the catch-up checks its lease at once and the renewal runs.
+							if (call === "renewBackfill" && name === "extend") return async () => false;
+							return bound;
+						},
+					});
+					const store = new Proxy(faulty, {
+						get(target, key) {
+							if (key === "searchIndex") return faultyIndex;
+							const value = Reflect.get(target, key, target);
+							const bound = typeof value === "function" ? value.bind(target) : value;
+							return key === call ? failing(bound) : bound;
+						},
+					});
+					const errors: string[] = [];
+					startHistoryIndexing(store, {
+						backfill: true,
+						backOffWhenBusy: false,
+						onError: (error) => errors.push(error.message),
+					});
+					// A write, so the indexing of written sessions runs too.
+					await faulty.append("f1", randomSession(next, "f1-more", 3, BASE + 100_000), { expectSeq: 60 });
+					// Until the failing call has run and failed, however slow the machine. Ending the watch fails only as the store
+					// closes, and a release may too: those are given the catch-up's start and first pass.
+					const atClose = call === "releaseBackfill" || (call === "watchWrites" && how === "rejects");
+					const waiting = performance.now();
+					while (!atClose && errors.length === 0 && performance.now() - waiting < 30_000) await sleep(100);
+					if (atClose) await sleep(7_000);
+					const closedIn = performance.now();
+					await faulty.close();
+					const closeMs = performance.now() - closedIn;
+					const lease = await setupDatabase
+						.get<{ left: number }>(
+							"SELECT expires_at - CAST(round((julianday('now') - 2440587.5) * 86400000) AS INTEGER) AS left FROM session_search_lease WHERE name = 'backfill'",
+						)
+						.catch(() => undefined);
+					await faultDatabase.close();
+					await setup.close();
+					await setupDatabase.close();
+					return { call, how, errors, closeMs, leaseLeftMs: lease?.left };
+				}),
+			);
+			await sleep(100);
+			assert.deepEqual(unhandled, [], "no failure was left unhandled");
+			for (const { call, how, errors, closeMs, leaseLeftMs } of results) {
+				const label = `${call} ${how}`;
+				assert.ok(closeMs < 5_000, `${label}: the store closed in ${closeMs} ms`);
+				assert.ok(
+					leaseLeftMs === undefined || leaseLeftMs <= 60_000,
+					`${label}: the lease is gone or runs out within a minute (${leaseLeftMs} ms left)`,
+				);
+				assert.ok(errors.length >= 1, `${label}: the failure was reported`);
+				assert.equal(
+					new Set(errors).size,
+					errors.length,
+					`${label}: each failure was reported once: ${errors.join(" | ")}`,
+				);
+				for (const message of errors)
+					assert.match(message, /^History search indexing could not [a-z' -]+: the store failed its \w+$/, label);
+			}
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
+	}, 120_000);
+
+	it("stops once, even when ending its watch reports that the store already closed", async () => {
+		const index = store.searchIndex!;
+		let unwatched = 0;
+		const watching = new Proxy(store, {
+			get(target, key) {
+				if (key === "searchIndex")
+					return new Proxy(index, {
+						get(inner, name) {
+							if (name === "watchWrites")
+								return (watcher: SessionSearchWriteWatcher) => {
+									const stopWatching = inner.watchWrites(watcher);
+									return () => {
+										unwatched++;
+										stopWatching();
+										throw new StoreClosedError(target.descriptor);
+									};
+								};
+							const value = Reflect.get(inner, name, inner);
+							return typeof value === "function" ? value.bind(inner) : value;
+						},
+					});
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const indexing = startHistoryIndexing(watching, { backfill: true, backOffWhenBusy: false })!;
+		const first = indexing.stop();
+		assert.equal(indexing.stop(), first, "a second stop returns the first one's promise");
+		await first;
+		assert.equal(unwatched, 1, "the watch ended once");
+	});
+
+	it("stops when giving up the lease finds the store closed", async () => {
+		const next = random(61);
+		await store.create(header("released", BASE), randomSession(next, "released", 40, BASE));
+		const index = store.searchIndex!;
+		let releases = 0;
+		const closedOnRelease = new Proxy(store, {
+			get(target, key) {
+				if (key === "searchIndex")
+					return new Proxy(index, {
+						get(inner, name) {
+							if (name === "releaseBackfill")
+								return async () => {
+									releases++;
+									throw new StoreClosedError(target.descriptor);
+								};
+							const value = Reflect.get(inner, name, inner);
+							return typeof value === "function" ? value.bind(inner) : value;
+						},
+					});
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const indexing = startHistoryIndexing(closedOnRelease, { backfill: true, backOffWhenBusy: false })!;
+		try {
+			const started = performance.now();
+			while (releases === 0) {
+				assert.ok(performance.now() - started < 30_000, "the pass ended and gave up its lease");
+				await sleep(50);
+			}
+			await sleep(200);
+			// A stopped indexing no longer follows writes.
+			await store.create(header("after", BASE), randomSession(next, "after", 40, BASE));
+			await sleep(1_000);
+			assert.equal((await coverageOf(store, "after"))!.indexedSeq, 0, "the indexing stopped");
+		} finally {
+			await indexing.stop();
+		}
+	});
+
+	it("indexes again from the start after the text format changes", async () => {
+		const next = random(41);
+		await store.create(header("format", BASE), randomSession(next, "format", 400, BASE));
+		await indexStoreHistory(store);
+		assert.equal((await coverageOf(store, "format"))!.indexedSeq, 400);
+		// An index built for another text format is forgotten the first time the current one reads it.
+		assert.equal((await store.searchIndex!.coverage("format", HISTORY_TEXT_FORMAT + 1))!.indexedSeq, 0);
+		assert.deepEqual(
+			(await store.searchIndex!.backlog!(HISTORY_TEXT_FORMAT)).items.map((item) => [
+				item.sessionId,
+				item.indexedSeq,
+			]),
+			[["format", 0]],
+		);
+		assert.equal((await indexStoreHistory(store)).addedEntries, 400);
+		await assertSearchesMatchScans(["format"], ["needle", "\\[tool call\\] bash", "progress 50%"]);
+	});
+});

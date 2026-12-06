@@ -4,6 +4,7 @@ import type { SessionEntry } from "../../packages/coding-agent/src/core/session-
 import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
 import type { SessionEntriesQuery, SessionStore } from "../../packages/coding-agent/src/core/storage/session/types.js";
 import { SESSION_FORMAT_VERSION } from "../../packages/coding-agent/src/core/storage/session/types.js";
+import { indexSessionHistory } from "../../packages/coding-agent/src/core/tools/history-indexer.js";
 import { createHistoryRouter } from "../../packages/coding-agent/src/core/tools/history-protocol.js";
 import type { InternalSearchRequest } from "../../packages/coding-agent/src/core/tools/resource-selectors.js";
 import { storageBackends } from "../helpers/storage-backends.js";
@@ -178,14 +179,7 @@ for (const backend of storageBackends) {
 						budget: { bytes, rows, timeMs: TIME_MS },
 					});
 				// Index every session first, so both searches below take the index's candidates.
-				for (const id of ids)
-					await router(sql, 1_000_000, 10_000_000).search?.(`history://sessions/${id}`, {
-						pattern: "alpha",
-						ignoreCase: false,
-						literal: false,
-						contextBefore: 0,
-						contextAfter: 0,
-					});
+				for (const id of ids) await indexSessionHistory(sql, id);
 				let compared = 0;
 				let cut = 0;
 				for (const id of ids) {

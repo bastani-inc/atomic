@@ -1,18 +1,11 @@
 import { createTimeoutSignal } from "@bastani/atomic-timers";
 import { asyncScope } from "../async-scope.ts";
 import type { SessionEntry } from "../session-manager-types.ts";
-import {
-	MAX_INDEXED_ENTRY_CHARS,
-	SEARCH_PART_CHARS,
-	SEARCH_PART_OVERLAP,
-	splitSearchTextParts,
-} from "../storage/session/session-search-index.js";
 import type {
 	SessionEntriesPage,
 	SessionEntriesQuery,
 	SessionEntryAt,
 	SessionSearchIndex,
-	SessionSearchText,
 	SessionStore,
 } from "../storage/session/types.js";
 import { isMultilineSearchPattern, type LiteralQuery } from "./history-literals.js";
@@ -78,8 +71,8 @@ const PAGE_SEQS = 256;
 const OUTLINE_PAGE_SEQS = 32;
 const LOOKAHEAD_PAGE_SEQS = 32;
 const WINDOW_MAX_SEQS = PAGE_SEQS;
-const PAGE_CHARS = 64 * 1024;
-const LARGE_ENTRY_BYTES = 256 * 1024;
+export const PAGE_CHARS = 64 * 1024;
+export const LARGE_ENTRY_BYTES = 256 * 1024;
 const UTF8_SCAN_SLICE_BYTES = 256 * 1024;
 const REGEX_BATCH_CHARS = 64 * 1024;
 export const MATCH_SPAN_CHARS = 16 * 1024;
@@ -90,7 +83,7 @@ const LOOKAHEAD_SYNTAX = /\(\?[=!]/;
 const MULTILINE_MODIFIER_SYNTAX = /\(\?[a-ln-zA-Z]*m[a-zA-Z]*(?:-[a-zA-Z]*)?:/;
 const CANDIDATE_PAGE = 64;
 const EXTRA_COUNT_SEQS = 500;
-const SKIPPED_TYPES: readonly string[] = ["custom", "worktree_snapshot"];
+export const SKIPPED_TYPES: readonly string[] = ["custom", "worktree_snapshot"];
 const PREVIEW_CHARS = 72;
 
 export const MULTILINE_WINDOW_NOTE = `multi-line matches are searched up to ${MATCH_SPAN_CHARS / 1024} KB of text or ${WINDOW_MAX_SEQS} entries past where they start, so a longer match is not shown`;
@@ -396,28 +389,17 @@ export function oneLine(text: string, limit: number): string {
 export interface RenderedEntry {
 	readonly seq: number;
 	readonly lineCount: number;
-	readonly oversized: boolean;
 	lineAt(index: number): string;
 	sliceLines(startLine: number, endLine: number): string[];
-	searchParts(budget: HistoryCallBudget): Promise<string[]>;
 }
 
 function smallRenderedEntry(seq: number, lines: readonly string[]): RenderedEntry {
-	const totalChars = lines.reduce((sum, line) => sum + line.length + 1, 0);
 	return {
 		seq,
 		lineCount: lines.length,
-		oversized: totalChars > MAX_INDEXED_ENTRY_CHARS,
 		lineAt: (index) => lines[index] ?? "",
 		sliceLines: (startLine, endLine) => lines.slice(startLine, endLine + 1),
-		searchParts: async () => (lines.length === 0 ? [] : splitSearchTextParts(lines.join("\n"))),
 	};
-}
-
-function utf8BoundaryBackward(bytes: Uint8Array, pos: number): number {
-	let at = Math.min(pos, bytes.byteLength);
-	while (at > 0 && at > pos - 4 && (bytes[at]! & 0xc0) === 0x80) at--;
-	return at;
 }
 
 async function largeRenderedEntry(seq: number, utf8: Uint8Array, budget: HistoryCallBudget): Promise<RenderedEntry> {
@@ -441,7 +423,6 @@ async function largeRenderedEntry(seq: number, utf8: Uint8Array, budget: History
 	return {
 		seq,
 		lineCount: lineStarts.length,
-		oversized: utf8.byteLength > MAX_INDEXED_ENTRY_CHARS,
 		lineAt,
 		sliceLines(startLine, endLine) {
 			const clampedStart = Math.max(0, startLine);
@@ -450,21 +431,6 @@ async function largeRenderedEntry(seq: number, utf8: Uint8Array, budget: History
 			const out: string[] = [];
 			for (let i = clampedStart; i <= clampedEnd; i++) out.push(lineAt(i));
 			return out;
-		},
-		async searchParts(callBudget) {
-			const stepBytes = SEARCH_PART_CHARS * 3;
-			const overlapBytes = SEARCH_PART_OVERLAP * 3;
-			const parts: string[] = [];
-			for (let start = 0; start < utf8.byteLength; ) {
-				const rawEnd = Math.min(utf8.byteLength, start + stepBytes + overlapBytes);
-				const end = rawEnd < utf8.byteLength ? utf8BoundaryBackward(utf8, rawEnd) : rawEnd;
-				parts.push(...splitSearchTextParts(utf8Decoder.decode(utf8.subarray(start, end))));
-				if (end >= utf8.byteLength) break;
-				const nextStart = utf8BoundaryBackward(utf8, start + stepBytes);
-				start = nextStart > start ? nextStart : end;
-				await callBudget.pace();
-			}
-			return parts;
 		},
 	};
 }
@@ -1302,7 +1268,6 @@ class SessionSearcher {
 	private readonly lookbehind: boolean;
 	private examined = false;
 	private coverage: { indexedSeq: number; lastSeq: number; generation?: string; revision?: string } | undefined;
-	private indexing = false;
 	private lastSeq = 0;
 	private startTimedOut = false;
 	private readonly lines: string[] = [];
@@ -1400,7 +1365,6 @@ class SessionSearcher {
 				this.coverage = undefined;
 			}
 		}
-		this.indexing = this.coverage !== undefined;
 		if (this.coverage !== undefined) {
 			this.lastSeq = this.coverage.lastSeq;
 			return;
@@ -1537,7 +1501,6 @@ class SessionSearcher {
 		await budget.pace();
 		if (seqs === undefined) {
 			this.coverage = undefined;
-			this.indexing = false;
 			return { next: pos };
 		}
 		this.planReads(seqs);
@@ -1664,11 +1627,6 @@ class SessionSearcher {
 			if (entry.lineCount > 0) rendered.push(entry);
 		}
 		for (let s = prevSeq + 1; s <= page.throughSeq; s++) this.rememberEntry(s, null);
-		if ((await this.extendIndex(pos, page.throughSeq, rendered)) === "timedOut") {
-			if (this.emittedAny || this.coveredThroughSeq >= this.coveredFromSeq) {
-				return { stop: { reason: "time", resume: { seq: pos, matchIndex: 0 } } };
-			}
-		}
 		if (this.multiline) {
 			let chargedThrough = pos - 1;
 			for (const entry of rendered) {
@@ -1721,51 +1679,6 @@ class SessionSearcher {
 		this.markExamined();
 		await budget.pace();
 		return { next: page.throughSeq + 1 };
-	}
-
-	private async extendIndex(
-		pos: number,
-		throughSeq: number,
-		rendered: readonly RenderedEntry[],
-	): Promise<"ok" | "timedOut"> {
-		if (!this.indexing || this.coverage === undefined || pos !== this.coverage.indexedSeq + 1) return "ok";
-		const texts: SessionSearchText[] = [];
-		for (const entry of rendered) {
-			if (entry.lineCount === 0) continue;
-			if (entry.oversized) {
-				texts.push({ seq: entry.seq, oversized: true });
-			} else {
-				texts.push({ seq: entry.seq, parts: await entry.searchParts(this.search.budget) });
-			}
-		}
-		if (this.lastSeq <= 1 && texts.every((item) => !item.oversized && (item.parts?.length ?? 0) <= 1)) return "ok";
-		let timedOut = false;
-		const extended = await this.search.budget
-			.race(
-				this.index!.extend(
-					this.search.place.sessionId,
-					HISTORY_TEXT_FORMAT,
-					this.coverage.indexedSeq,
-					throughSeq,
-					texts,
-					{
-						generation: this.coverage.generation,
-						revision: this.coverage.revision,
-						signal: this.search.budget.storeSignal,
-					},
-				),
-			)
-			.catch((error) => {
-				if (this.search.budget.signal?.aborted) throw error;
-				if (isHistoryDeadlineError(error)) timedOut = true;
-				return false;
-			});
-		if (extended) {
-			this.coverage.indexedSeq = throughSeq;
-			return "ok";
-		}
-		this.indexing = false;
-		return timedOut ? "timedOut" : "ok";
 	}
 
 	private async matchSingleEntryLines(

@@ -7,6 +7,7 @@ import type { SessionEntry } from "../src/core/session-manager-types.js";
 import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.js";
 import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.js";
 import { SESSION_FORMAT_VERSION, type SessionRecordHeader } from "../src/core/storage/session/types.js";
+import { indexSessionHistory } from "../src/core/tools/history-indexer.js";
 import { createHistoryRouter } from "../src/core/tools/history-protocol.js";
 import { HISTORY_TEXT_FORMAT } from "../src/core/tools/history-session.js";
 import type { InternalSearchRequest } from "../src/core/tools/resource-selectors.js";
@@ -68,6 +69,7 @@ describe("indexed history searches find what an unindexed scan finds (#5250)", (
 				const router = createHistoryRouter({ cwd: PROJECT, sessionStore: () => store });
 				const scanned = (await router.search?.("history://sessions/p", request(pattern))) ?? "";
 				assert.match(scanned, /history:\/\/sessions\/p:1: /);
+				await indexSessionHistory(store, "p");
 				assert.equal((await store.searchIndex?.coverage("p", HISTORY_TEXT_FORMAT))?.indexedSeq, 2);
 				assert.equal((await router.search?.("history://sessions/p", request(pattern))) ?? "", scanned);
 			} finally {

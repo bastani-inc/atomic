@@ -555,6 +555,9 @@ const LISTING_CWD_PAGE = 2_000;
 const LISTING_SCAN_ROWS = 256;
 /** Stored project spellings a paced listing resolves at once; each is a chain of file system calls. */
 const LISTING_CWD_MATCHES = 64;
+/** Encodes the stored JSON of entries a `raw` read returns as bytes. */
+const rawEntryEncoder = new TextEncoder();
+
 const STUB_ENTRY: SessionEntry = {
 	type: "custom",
 	id: "",
@@ -1619,7 +1622,11 @@ export class SqlSessionStore implements SessionStore {
 		const writes = this.unfinishedWrites.get(sessionId) ?? new Set<Promise<void>>();
 		this.unfinishedWrites.set(sessionId, writes);
 		const settled = write.then(
-			() => {},
+			(written) => {
+				// The session's new entries can be indexed for history searches now.
+				const lastSeq = (written as { readonly lastSeq?: unknown } | undefined)?.lastSeq;
+				if (typeof lastSeq === "number") this.searchIndex?.noteWritten(sessionId, lastSeq);
+			},
 			() => {},
 		);
 		writes.add(settled);
@@ -3887,7 +3894,7 @@ $grant$`);
 			if (chunks > 0) {
 				const rawChunks = await this.readRawEntryChunks(database, undefined, sessionId, seq, chunks, query.signal);
 				const bytes = rawChunks.reduce((total, chunk) => total + chunk.byteLength, 0);
-				if (bytes > largeBytes) entries.push({ seq, entry: STUB_ENTRY, rawChunks });
+				if (bytes > largeBytes || query.raw === true) entries.push({ seq, entry: STUB_ENTRY, rawChunks });
 				else {
 					const parsed = JSON.parse(Buffer.concat(rawChunks).toString("utf8")) as SessionEntry;
 					if (!skippedSet?.has(parsed.type)) entries.push({ seq, entry: parsed });
@@ -3896,6 +3903,8 @@ $grant$`);
 				if (row.entry_type !== null && skippedSet?.has(row.entry_type)) continue;
 				const rawChunks = await this.readInlineEntryBytes(database, sessionId, seq);
 				entries.push({ seq, entry: STUB_ENTRY, rawChunks });
+			} else if (query.raw === true) {
+				entries.push({ seq, entry: STUB_ENTRY, rawChunks: [rawEntryEncoder.encode(row.entry_json)] });
 			} else {
 				const parsed = JSON.parse(row.entry_json) as SessionEntry;
 				if (!skippedSet?.has(parsed.type)) entries.push({ seq, entry: parsed });
@@ -4360,6 +4369,8 @@ $grant$`);
 	async close(): Promise<void> {
 		this.assertOpen();
 		this.closed = true;
+		// What indexes this store's writes finishes its index writes in progress before the store goes; it reads no more.
+		await this.searchIndex?.noteClosing();
 		this.scopes.clear();
 		this.summaries.clear();
 		// Notes whose fingerprint is still to take go with the store: their entries are copied by a fork (#6560).

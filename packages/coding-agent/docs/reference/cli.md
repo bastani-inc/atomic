@@ -483,6 +483,7 @@ atomic storage move-snapshot-chunks <sqlite-file> [--prefix <prefix>]
 atomic storage search-session <sqlite-file> <session-id> <pattern> [cursor]
 atomic storage export <dir> [--sessions] [--limit <n>] [--since <time>] [--storage <json> | --storage-file <path>]
 atomic storage import <dir> [--sessions] [--storage <json> | --storage-file <path>]
+atomic storage index [status] [--json] [--storage <json> | --storage-file <path>]  # History search index coverage
 atomic team status [--json]                                          # Profile in effect plus the storage report
 atomic intercom status                                               # This machine's Intercom broker and multi-node state
 atomic intercom restart                                              # Replace the broker so it reads the current selection
@@ -490,6 +491,8 @@ atomic intercom upgrade                                              # Replace a
 ```
 
 ### Storage commands
+
+Every `atomic storage` command exits `2` on a usage mistake, such as an unknown command or option, or a missing or malformed argument, after it prints what is wrong. A storage setting in the arguments that is not valid, such as a URL with a password in it, exits `1`, as other failures do.
 
 The storage subcommands do the following:
 
@@ -505,6 +508,9 @@ The storage subcommands do the following:
 - **`atomic storage export <dir>` and `atomic storage import <dir>`:** Export writes sessions to `<dir>/sessions/<sessionId>.jsonl` (compatible with `atomic --import`), skipping identical files and deleting nothing; `--limit <n>` requires a positive integer (`>= 1`) and exports the `n` most recently modified sessions, while `--since <time>` requires a parseable date or timestamp (such as `2026-11-01` or `2026-11-01T09:30:00Z`). Import validates every file in `<dir>/sessions` before writing, then adds new sessions and newer entries for existing sessions; partial failures list what was and was not written so you can rerun safely.
   - `--sessions` is an optional no-op compatibility flag (both commands always transfer sessions).
   - **Both** `export` and `import` refuse in-memory storage, and **both** refuse a selected shared PostgreSQL database unless you explicitly target it with `--storage <json>` or `--storage-file <path>`.
+- **`atomic storage index [status] [--json] [--storage <json> | --storage-file <path>]`:** Shows how much of your history the [history search index](/sessions#history-search-index) covers, or indexes the rest, in the selected store or the one that `--storage` or `--storage-file` names (local SQLite or shared PostgreSQL). Counts include only sessions with more than one entry, because a search reads a one-entry session directly. JSONL and in-memory storage keep no index, so both forms say so and exit `0`.
+  - `atomic storage index status` prints the coverage, for example `Search index: 348 of 71,201 sessions complete, 2,060,590 of 19,036,033 entries indexed (10.8%).`, and whether an interactive Atomic session holds the store's lease to index the rest right now. With `--json` it prints `{"index": true, "sessions", "completeSessions", "entries", "indexedEntries", "percent", "backgroundIndexing"}`, where `backgroundIndexing` is `running`, `paused` (the session that catches up waits for its own saves to stop, as it does while it runs many subagents), or `idle` (`unknown` for a custom store whose index keeps no lease).
+  - `atomic storage index` indexes every session the index does not cover yet, the most recently modified first, then prints what it indexed and the coverage. Progress goes to stderr after a write, at most once every 10 seconds. Sessions stay readable and writable while it runs. Ctrl+C stops it after the write in progress and exits `130`; what it indexed stays, and the next run goes on from there. Interactive sessions index what they save as they save it; sessions run with `atomic -p`, RPC or the SDK are indexed by an interactive session's catch-up, or by this command. It exits `1` when a session could not be indexed (it names the session on stderr and goes on with the others). With `--json` it prints `{"index": true, "indexedSessions", "indexedEntries", "stopped", "failedSessions", "coverage"}`.
 
 <Note>
 **libSQL:** Atomic 0.10.11 and later don't support libSQL (`libsql://`, `https://`, `http://`, `wss://`, `ws://`, or `file:` URLs in `storage join`). Passing a libSQL URL to `storage join`, or running `atomic team join` or `atomic team leave`, exits `1`. See [Moving off libSQL](/storage#moving-off-libsql).
