@@ -662,7 +662,19 @@ export class SessionManager {
 		this.appendHalt = undefined;
 	}
 
+	/**
+	 * Runs `operation` after the mutations queued before it, once the start entries a hold still holds are written (see
+	 * {@link holdStartWrites}): a mutation that is not an append may replace the session's history or store.
+	 */
 	private runMutation<T>(operation: () => Promise<T>): Promise<T> {
+		return this.runAppend(async () => {
+			await this.writeHeldStartEntries();
+			return operation();
+		});
+	}
+
+	/** Runs an append after the mutations queued before it; its entries may be held, or written with held ones. */
+	private runAppend<T>(operation: () => Promise<T>): Promise<T> {
 		const result = this.mutation.then(operation);
 		this.mutation = result.then(
 			() => {},
@@ -1640,16 +1652,17 @@ export class SessionManager {
 	 * entries, in the same order, with the same parents.
 	 *
 	 * A write that fails while it carries held entries stops every later append of this manager with that failure: the
-	 * session it holds then runs ahead of the store, which a reopen reads. A crash leaves the store without the entries
-	 * still held, as a crash before their appends did. A Postgres store keeps writing each append at once, through its
-	 * retries of a connection that drops; there the release does nothing.
+	 * session it holds then runs ahead of the store, which a reopen reads. A mutation that is not an append, such as one
+	 * that moves the manager to another session or store or reads its session again, writes the held entries first. A
+	 * crash leaves the store without the entries still held, as a crash before their appends did. A Postgres store keeps
+	 * writing each append at once, through its retries of a connection that drops; there the release does nothing.
 	 */
 	holdStartWrites(): () => Promise<void> {
 		if (this.startWrites !== undefined || this.store.descriptor.adapter === "postgres") return async () => {};
 		const hold: StartWrites = { store: this.store, sessionId: this.sessionId, entries: [], fromSeq: this.lastSeq };
 		this.startWrites = hold;
 		return () =>
-			this.runMutation(async () => {
+			this.runAppend(async () => {
 				if (this.startWrites !== hold) return;
 				try {
 					await this.writeStartEntries(hold, []);
@@ -1670,6 +1683,12 @@ export class SessionManager {
 	 * session this manager moved away from are written to that session on their own; those of a session deleted from
 	 * its store are dropped, as its appends are (#4971).
 	 */
+	/** Writes the start entries a hold still holds, before a mutation that is not an append. */
+	private async writeHeldStartEntries(): Promise<void> {
+		const hold = this.startWrites;
+		if (hold !== undefined && hold.entries.length > 0) await this.writeStartEntries(hold, []);
+	}
+
 	private async writeStartEntries(
 		hold: StartWrites,
 		entries: readonly SessionEntry[],
@@ -2035,7 +2054,7 @@ export class SessionManager {
 		model: { readonly provider: string; readonly modelId: string } | undefined,
 		thinkingLevel: string,
 	): Promise<void> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			const modelEntry =
 				model === undefined
 					? undefined
@@ -2057,7 +2076,7 @@ export class SessionManager {
 		message: Message | CustomMessage | BashExecutionMessage,
 		options?: { readonly queuedMessageId?: string },
 	): Promise<string> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			const entry = createMessageEntry(message, this.byId, this.leafId, options?.queuedMessageId);
 			const companion = this.messageCompanions.get(message);
 			this.messageCompanions.delete(message);
@@ -2090,7 +2109,7 @@ export class SessionManager {
 
 	/** Append a thinking level change as child of current leaf, then advance leaf. Returns entry id. */
 	appendThinkingLevelChange(thinkingLevel: string): Promise<string> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			const entry = createThinkingLevelChangeEntry(thinkingLevel, this.byId, this.leafId);
 			return (await this._appendEntry(entry)).id;
 		});
@@ -2098,7 +2117,7 @@ export class SessionManager {
 
 	/** Record auxiliary model usage without adding it to the LLM context. */
 	appendUsage(kind: string, provider: string, model: string, usage: Usage, note?: string): Promise<UsageEntry> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			const entry: UsageEntry = {
 				type: "usage",
 				id: generateId(this.byId),
@@ -2119,7 +2138,7 @@ export class SessionManager {
 	 * fallback made the change.
 	 */
 	appendModelChange(provider: string, modelId: string, fallback?: ModelFallbackRecord): Promise<string> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			const entry = createModelChangeEntry(provider, modelId, this.byId, this.leafId, fallback);
 			return (await this._appendEntry(entry)).id;
 		});
@@ -2292,7 +2311,7 @@ export class SessionManager {
 
 	/** Append a branch-local edit to an earlier model-visible entry. */
 	appendContextEdit(targetId: string, replacement: ContextEditEntry["replacement"]): Promise<string> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			if (
 				replacement !== null &&
 				(typeof replacement !== "object" ||
@@ -2372,7 +2391,7 @@ export class SessionManager {
 
 	static {
 		appendOwnedSubagentChildRecord = (manager, ownerId, data, live) =>
-			manager.runMutation(async () => {
+			manager.runAppend(async () => {
 				if (typeof data?.childId !== "string" || data.owner?.sessionId !== ownerId)
 					throw new Error("Cannot save a subagent-child record belonging to another owner.");
 				const refusal = `Cannot save subagent-child record: session ${ownerId} no longer owns its writer.`;
@@ -2391,7 +2410,7 @@ export class SessionManager {
 
 	/** Append a custom entry (for extensions) as child of current leaf, then advance leaf. Returns entry id. */
 	appendCustomEntry<T = SessionJsonValue>(customType: string, data?: T): Promise<string> {
-		return this.runMutation(() => this.appendCustomEntryAtLeaf(customType, data));
+		return this.runAppend(() => this.appendCustomEntryAtLeaf(customType, data));
 	}
 
 	/**
@@ -2401,7 +2420,7 @@ export class SessionManager {
 	appendCustomEntries(
 		entries: readonly { readonly customType: string; readonly data?: unknown }[],
 	): Promise<string[]> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			if (entries.length === 0) return [];
 			const prepared: SessionEntry[] = [];
 			const ids = new Set<string>();
@@ -2421,7 +2440,7 @@ export class SessionManager {
 	 * leaves only a blob of this session. Rejects with `blobs-unsupported` when the store holds no blobs.
 	 */
 	appendToolOutputBlob(toolCallId: string, data: Uint8Array): Promise<SessionBlob> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			const { putBlob } = this.store;
 			if (putBlob === undefined) {
 				throw new SessionBlobError("blobs-unsupported", {
@@ -2456,7 +2475,7 @@ export class SessionManager {
 		capturedAt?: string,
 		precondition?: () => void,
 	): Promise<string> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			precondition?.();
 			if (snapshot !== undefined && snapshot.id !== snapshotId) {
 				throw new WorkspaceConfigError("sdk", "snapshot", "a snapshot whose id is snapshotId");
@@ -2586,7 +2605,7 @@ export class SessionManager {
 	 * writes. Resolves whether it saved an entry (#7133).
 	 */
 	[saveSessionNameIfChanged](name: string): Promise<boolean> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			const trimmed = name.trim();
 			if (trimmed !== "" && trimmed === this.getSessionName()) return false;
 			await this._appendEntry(createSessionInfoEntry(name, this.byId, this.leafId));
@@ -2596,7 +2615,7 @@ export class SessionManager {
 
 	/** Append a session info entry (e.g., display name). Returns entry id. */
 	appendSessionInfo(name: string): Promise<string> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			const entry = createSessionInfoEntry(name, this.byId, this.leafId);
 			return (await this._appendEntry(entry)).id;
 		});
@@ -2604,7 +2623,7 @@ export class SessionManager {
 
 	/** Append a generated resume summary anchored to the message it describes. Returns entry id. */
 	appendSessionSummary(summary: string, summarizedThroughId: string, usage?: Usage): Promise<string> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			await this.requireEntryExists(summarizedThroughId);
 			const entry = createSessionSummaryEntry(summary, summarizedThroughId, usage, this.byId, this.leafId);
 			return (await this._appendEntry(entry)).id;
@@ -2635,7 +2654,7 @@ export class SessionManager {
 		protectedReconciliation?: { delivery: "steer" | "followUp" },
 		stageAdmissionKey?: string,
 	): Promise<string> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			const entry = createCustomMessageEntry(
 				customType,
 				content,
@@ -2750,7 +2769,7 @@ export class SessionManager {
 
 	/** Set or clear a label on an entry. */
 	appendLabelChange(targetId: string, label: string | undefined): Promise<string> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			await this.requireEntryExists(targetId);
 			const entry = await this._appendEntry(createLabelEntry(targetId, label, this.byId, this.leafId));
 			if (label) {
