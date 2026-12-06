@@ -9,6 +9,7 @@ import { stream as streamGoogle } from "../src/api/google-generative-ai.ts";
 import { stream as streamVertex } from "../src/api/google-vertex.ts";
 import { getApiProvider, getApiProviders } from "../src/compat.ts";
 import type { AssistantMessage, AssistantMessageEventStream, KnownApi, Model, StreamOptions } from "../src/types.ts";
+import { isStreamDeadlineFailure, STREAM_DEADLINE_DIAGNOSTIC } from "../src/utils/stream-deadline-failure.ts";
 import { normalizeContext } from "../src/utils/transcript.ts";
 
 /**
@@ -86,6 +87,8 @@ async function settle(
 function assertDeadlineError(message: AssistantMessage): void {
 	assert.equal(message.stopReason, "error");
 	assert.match(message.errorMessage ?? "", /stream deadline exceeded/);
+	// Retry classification reads this diagnostic, not the wording (#7467).
+	assert.ok(isStreamDeadlineFailure(message), `no ${STREAM_DEADLINE_DIAGNOSTIC} diagnostic: ${message.errorMessage}`);
 }
 
 function testModel<TApi extends KnownApi>(

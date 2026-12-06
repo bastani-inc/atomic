@@ -15,7 +15,9 @@ import type {
 	TranscriptContext,
 } from "../types.ts";
 import { combineAbortSignals } from "../utils/abort-signals.ts";
+import { formatDurationText } from "../utils/duration-text.ts";
 import { appendProviderResponseFailureDiagnostic, truncateErrorText } from "../utils/error-body.ts";
+import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure.ts";
 import { recordTlsCertificateRefusal, transportFetch } from "../utils/tls-certificate.ts";
 import { getProviderRetryAfterMs } from "../utils/retry-hints.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
@@ -195,6 +197,7 @@ export const stream: StreamFunction<"mistral-conversations", MistralOptions> = (
 			output.errorMessage = formatMistralError(error);
 			appendProviderResponseFailureDiagnostic(output, error);
 			recordTlsCertificateRefusal(output, error);
+			recordStreamDeadlineFailure(output, streamDeadline, error);
 			output.retryAfterMs = error instanceof Error ? getProviderRetryAfterMs(error) : undefined;
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
@@ -387,7 +390,7 @@ async function readMistralErrorBody(
 			text += decoder.decode(value, { stream: true });
 		}
 		if (requestSignal?.aborted) throw requestSignal.reason;
-		return `Mistral error response body timed out after ${timeoutMs}ms`;
+		return `Mistral error response body timed out after ${formatDurationText(timeoutMs)}`;
 	} finally {
 		combinedSignal.signal?.removeEventListener("abort", onAbort);
 		clear();

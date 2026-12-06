@@ -1,6 +1,7 @@
 import type { ThinkingLevel } from "@bastani/atomic-agent-core";
 import type { Api, AssistantMessage, Model } from "@bastani/atomic-ai/compat";
 import { clampThinkingLevel, isContextOverflow, modelsAreEqual } from "@bastani/atomic-ai/compat";
+import { formatDurationText } from "@bastani/atomic-ai/utils/duration-text";
 import { DEFAULT_MAX_RETRY_DELAY_MS } from "@bastani/atomic-ai/utils/provider-retry";
 import { withProviderTimeout } from "@bastani/atomic-ai/utils/provider-waits/timeout";
 import { sleep } from "../utils/sleep.ts";
@@ -138,11 +139,10 @@ export function rateLimitGuidance(
 	const summary = `Provider rate limit reached${http429 ? " (HTTP 429)" : ""}.`;
 	const overCap = overCapServerRetryDelay(message, capMs);
 	if (overCap !== undefined) {
-		const cap = capMs % 1000 === 0 ? `${capMs / 1000}s` : `${capMs}ms`;
-		return `${summary} The ${Math.ceil(overCap / 1000)}s wait exceeds the configured ${cap} retry limit. Switch models or try again after the rate limit resets.`;
+		return `${summary} The ${formatDurationText(overCap, "up")} wait exceeds the configured ${formatDurationText(capMs, "down")} retry limit. Switch models or try again after the rate limit resets.`;
 	}
-	const seconds = message.retryAfterMs !== undefined ? Math.ceil(message.retryAfterMs / 1000) : 0;
-	return `${summary} Switch models or try again ${seconds > 0 ? `in ${seconds}s` : "after the rate limit resets"}.`;
+	const waitMs = message.retryAfterMs !== undefined && message.retryAfterMs > 0 ? message.retryAfterMs : undefined;
+	return `${summary} Switch models or try again ${waitMs !== undefined ? `in ${formatDurationText(waitMs, "up")}` : "after the rate limit resets"}.`;
 }
 
 /** Whether an assistant error may advance the configured fallback chain. */

@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { formatDurationText } from "@bastani/atomic-ai/utils/duration-text";
 
 const DEFAULT_HUGGING_FACE_URL = "https://huggingface.co";
 const QUANTIZATION_PATTERN =
@@ -89,7 +90,9 @@ export class HuggingFaceClient {
 				const delay =
 					Number(response.headers.get("retry-after")) || parseRateLimitDelay(response.headers.get("ratelimit"));
 				throw new Error(
-					delay ? `Hugging Face rate limit reached; retry in ${delay}s` : "Hugging Face rate limit reached",
+					delay
+						? `Hugging Face rate limit reached; retry in ${formatDurationText(delay * 1000, "up")}`
+						: "Hugging Face rate limit reached",
 				);
 			}
 			throw new Error(payloadError(payload, fallback));

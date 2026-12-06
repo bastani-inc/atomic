@@ -1,4 +1,5 @@
 import type { Api, AssistantMessage, Model, RetryDeadline, StreamOptions } from "@bastani/atomic-ai";
+import { formatDurationText } from "@bastani/atomic-ai/utils/duration-text";
 import { DEFAULT_MAX_RETRY_DELAY_MS, ProviderRetryTransport } from "@bastani/atomic-ai/utils/provider-retry";
 import {
 	readBoundedErrorBody,
@@ -70,11 +71,10 @@ export class ProviderCooldownRefusal extends Error {
 	readonly retryAfterMs: number;
 
 	constructor(retryAfterMs: number, serverError: boolean, retryCapMs: number) {
-		const seconds = Math.ceil(retryAfterMs / 1000);
-		const cap = retryCapMs % 1000 === 0 ? `${retryCapMs / 1000}s` : `${retryCapMs}ms`;
+		const wait = formatDurationText(retryAfterMs, "up");
 		const reason = serverError
-			? `An earlier server error asked to wait ${seconds}s more, longer than the configured ${cap} retry limit. Switch models or try again later.`
-			: `Rate limited: an earlier response asked to wait ${seconds}s more.`;
+			? `An earlier server error asked to wait ${wait} more, longer than the configured ${formatDurationText(retryCapMs, "down")} retry limit. Switch models or try again later.`
+			: `Rate limited: an earlier response asked to wait ${wait} more.`;
 		super(`${serverError ? "503 Service Unavailable" : "429 Too Many Requests"}: ${reason}`);
 		this.name = "ProviderCooldownRefusal";
 		this.status = serverError ? 503 : 429;
@@ -213,7 +213,8 @@ async function waitForAdmission(
 	const deadline = retryExpiresFirst ? retryAt : admissionAt;
 	const retryError = retryExpiresFirst ? new RetryDeadlineError() : undefined;
 	const expire = () => {
-		if (!signal.aborted) controller.abort(retryError ?? new Error(`Provider admission timed out after ${timeout}ms`));
+		if (!signal.aborted)
+			controller.abort(retryError ?? new Error(`Provider admission timed out after ${formatDurationText(timeout)}`));
 	};
 	const check = () => {
 		if (performance.now() >= deadline) expire();

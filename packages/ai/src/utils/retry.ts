@@ -3,6 +3,7 @@ import type { AssistantMessage, RetryDeadline } from "../types.ts";
 import { DEFAULT_MAX_RETRY_DELAY_MS } from "./provider-retry.ts";
 import { isProviderQuotaCode, isProviderQuotaExhaustionText, responsesDiagnosticCode } from "./responses-errors/codes.ts";
 import { retryDeadlineReached, sleepForRetry } from "./retry-sleep.ts";
+import { isStreamDeadlineFailure } from "./stream-deadline-failure.ts";
 import { getTlsCertificateRefusal } from "./tls-certificate.ts";
 
 function buildProviderErrorPattern(patterns: readonly string[]): RegExp {
@@ -279,7 +280,8 @@ export async function retryAssistantCall(
  * restarted.
  *
  * A GitHub Copilot failure carries its typed error, whose `retryable` decides. A request refused for its TLS
- * certificate (a `provider_tls_certificate_refused` diagnostic) is never retried.
+ * certificate (a `provider_tls_certificate_refused` diagnostic) is never retried. An attempt that its stream deadline
+ * ended (a `provider_stream_deadline` diagnostic) is always retryable, whatever its message says.
  *
  * This does not implement retry policy. Callers should first handle context
  * overflow separately, then apply their own retry budget, backoff, and reporting
@@ -294,6 +296,7 @@ export function isRetryableAssistantError(message: RetryFailure): boolean {
 	}
 	const copilotError = getGitHubCopilotError(message);
 	if (copilotError !== undefined) return copilotError.retryable;
+	if (isStreamDeadlineFailure(message)) return true;
 	const errorMessage = message.errorMessage;
 	if (isProviderQuotaExhaustionText(errorMessage)) return false;
 	return RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage);

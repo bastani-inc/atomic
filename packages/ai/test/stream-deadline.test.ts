@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage } from "../src/providers/faux.ts";
+import type { AssistantMessage } from "../src/types.ts";
 import { isRetryableAssistantError, type RetryPolicy, retryAssistantCall } from "../src/utils/retry.ts";
 import {
 	createStreamDeadline,
@@ -8,6 +9,12 @@ import {
 	StreamDeadlineError,
 	withStreamDeadline,
 } from "../src/utils/stream-deadline.ts";
+import {
+	isStreamDeadlineFailure,
+	recordStreamDeadlineFailure,
+	STREAM_DEADLINE_DIAGNOSTIC,
+	STREAM_DEADLINE_ERROR_CODE,
+} from "../src/utils/stream-deadline-failure.ts";
 
 /** The exact wrapper text GitHub Copilot reports on `transport: "auto"` (#2553). */
 const copilotZlibMessage = "Library error: zlib error: incorrect header check";
@@ -160,6 +167,47 @@ describe("stream deadline (#2553)", () => {
 		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage: message }))).toBe(
 			true,
 		);
+	});
+
+	it("says how long it waited in words and which setting waits longer (#7467)", () => {
+		expect(new StreamDeadlineError(DEFAULT_STREAM_DEADLINE_MS).message).toBe(
+			"Provider stream timed out after 5 minutes without progress (stream deadline exceeded; raise streamDeadlineMs to wait longer)",
+		);
+		expect(new StreamDeadlineError(90_000).message).toContain("after 1m 30s without progress");
+	});
+
+	it("retries a deadline failure by its diagnostic, whatever the message says (#7467)", () => {
+		const failure = (): AssistantMessage =>
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "The provider went quiet for a while" });
+		const unrecorded = failure();
+		expect(isRetryableAssistantError(unrecorded)).toBe(false);
+
+		const byHandle = failure();
+		recordStreamDeadlineFailure(byHandle, { abortedByDeadline: true, deadlineMs: 300_000 }, new Error("aborted"));
+		expect(isStreamDeadlineFailure(byHandle)).toBe(true);
+		expect(isRetryableAssistantError(byHandle)).toBe(true);
+		expect(byHandle.diagnostics?.[0]).toMatchObject({
+			type: STREAM_DEADLINE_DIAGNOSTIC,
+			error: { name: "StreamDeadlineError", code: STREAM_DEADLINE_ERROR_CODE },
+			details: { deadlineMs: 300_000 },
+		});
+
+		const byCause = failure();
+		recordStreamDeadlineFailure(
+			byCause,
+			{ abortedByDeadline: false, deadlineMs: undefined },
+			new Error("Provider onProviderStreamEvent hook stalled", { cause: new StreamDeadlineError(45_000) }),
+		);
+		expect(byCause.diagnostics?.[0]?.details).toEqual({ deadlineMs: 45_000 });
+		expect(isRetryableAssistantError(byCause)).toBe(true);
+
+		const otherFailure = failure();
+		recordStreamDeadlineFailure(otherFailure, { abortedByDeadline: false, deadlineMs: 300_000 }, new Error("reset"));
+		expect(otherFailure.diagnostics).toBeUndefined();
+
+		const aborted = fauxAssistantMessage("", { stopReason: "aborted" });
+		recordStreamDeadlineFailure(aborted, { abortedByDeadline: true, deadlineMs: 300_000 }, new Error("aborted"));
+		expect(aborted.diagnostics).toBeUndefined();
 	});
 
 	it("closes the source iterator when the deadline fires so the underlying request is torn down", async () => {

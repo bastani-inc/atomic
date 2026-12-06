@@ -58,6 +58,7 @@ import { appendAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
 import { assertSupportedDocumentMimeType } from "../utils/document-input.ts";
 import { type InlineImageMimeType, inlineImageMimeType, unsupportedImagePlaceholder } from "../utils/inline-images.ts";
 import { normalizeProviderError } from "../utils/error-body.ts";
+import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure.ts";
 import {
 	recordProxyConnectionFailure,
 	recordTlsCertificateRefusal,
@@ -455,6 +456,7 @@ export const stream: StreamFunction<"bedrock-converse-stream", BedrockOptions> =
 			if (output.stopReason === "error") {
 				appendBedrockFailureDiagnostic(output, error, responseRequestId);
 				recordTlsCertificateRefusal(output, error);
+				recordStreamDeadlineFailure(output, streamDeadline, error);
 			}
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();

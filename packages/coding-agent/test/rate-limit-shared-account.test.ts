@@ -32,7 +32,7 @@ const backupId = "backup-model";
 const settleWithinMs = 10_000;
 const cliTimeoutMs = 60_000;
 const capGuidance =
-	/Provider rate limit reached \(HTTP 429\)\. The 1198[01]s wait exceeds the configured 60s retry limit\./;
+	/Provider rate limit reached \(HTTP 429\)\. The 3h 20m wait exceeds the configured 1 minute retry limit\./;
 
 function reply(response: ServerResponse, model: string): void {
 	const frames = [
@@ -282,8 +282,10 @@ test("after a server error asks for 360s, other models on the account fail at on
 	const failure = parent.lastAssistant();
 	assert.equal(failure.stopReason, "error");
 	assert.ok(failure.retryAfterMs !== undefined && failure.retryAfterMs > 300_000 && failure.retryAfterMs <= 360_000);
-	const seconds = Math.ceil(failure.retryAfterMs / 1000);
-	assert.match(failure.errorMessage ?? "", new RegExp(`^503 Service Unavailable: .*\\b${seconds}s\\b`));
+	assert.match(
+		failure.errorMessage ?? "",
+		/^503 Service Unavailable: .*\basked to wait (?:5m \d{1,2}s|6 minutes) more, longer than the configured 1 minute retry limit\b/,
+	);
 	assert.doesNotMatch(failure.errorMessage ?? "", /rate.?limit/i);
 	assert.equal(normalizeModelFailureSignal(failure).kind, "provider_unavailable");
 	assert.equal(

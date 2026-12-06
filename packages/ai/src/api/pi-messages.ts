@@ -33,7 +33,8 @@ import { ServerSentEventDecoder } from "../utils/sse.ts";
 import { admitFetch } from "../utils/request-admission.ts";
 import { withBoundedProviderHooks } from "../utils/provider-stream-hooks.ts";
 import { fetchWithResponseTimeout } from "../utils/provider-waits/timeout.ts";
-import { createStreamDeadline } from "../utils/stream-deadline.ts";
+import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure.ts";
+import { createStreamDeadline, type StreamDeadlineHandle } from "../utils/stream-deadline.ts";
 import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
 import { recordTlsCertificateRefusal, transportFetch } from "../utils/tls-certificate.ts";
 import { ownedSlice } from "../utils/text.ts";
@@ -345,7 +346,12 @@ function parsePiMessagesEvent(sseData: string): PiMessagesEvent | undefined {
 	return data && data !== "[DONE]" ? (JSON.parse(data) as PiMessagesEvent) : undefined;
 }
 
-function createErrorEvent(model: Model<"pi-messages">, error: unknown, aborted: boolean): AssistantMessageEvent {
+function createErrorEvent(
+	model: Model<"pi-messages">,
+	error: unknown,
+	aborted: boolean,
+	streamDeadline: StreamDeadlineHandle,
+): AssistantMessageEvent {
 	const reason = aborted ? "aborted" : "error";
 	const assistantMessage: AssistantMessage = {
 		role: "assistant",
@@ -369,6 +375,7 @@ function createErrorEvent(model: Model<"pi-messages">, error: unknown, aborted: 
 		);
 	}
 	recordTlsCertificateRefusal(assistantMessage, error);
+	recordStreamDeadlineFailure(assistantMessage, streamDeadline, error);
 
 	return { type: "error", reason, error: assistantMessage };
 }
@@ -459,7 +466,7 @@ export const stream: StreamFunction<"pi-messages", PiMessagesOptions> = (
 
 			throw new Error(`${model.provider} stream ended without a terminal event`);
 		} catch (error) {
-			eventStream.push(createErrorEvent(model, error, options?.signal?.aborted ?? false));
+			eventStream.push(createErrorEvent(model, error, options?.signal?.aborted ?? false, streamDeadline));
 		} finally {
 			streamDeadline.cleanup();
 		}

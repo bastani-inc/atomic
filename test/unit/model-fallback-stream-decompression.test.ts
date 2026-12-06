@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
+import { StreamDeadlineError } from "@bastani/atomic-ai";
+import {
+	STREAM_DEADLINE_DIAGNOSTIC,
+	STREAM_DEADLINE_ERROR_CODE,
+} from "@bastani/atomic-ai/utils/stream-deadline-failure";
 import { describe, test } from "vitest";
 import {
 	isRetryableModelFailure,
+	isRetryableSameModelFailure,
 	normalizeModelFailureSignal,
 } from "../../packages/coding-agent/src/core/model-fallback-failures.js";
 
@@ -40,6 +46,32 @@ describe("stream decompression fallback (#2553)", () => {
 		const message = "Provider stream timed out after 300000ms without a new event (stream deadline exceeded)";
 		assert.equal(normalizeModelFailureSignal({ message }).kind, "transport_error");
 		assert.equal(isRetryableModelFailure({ message }), true);
+	});
+
+	test("the stream deadline's own message, with the deadline in words, is a fallbackable transport error (#7467)", () => {
+		const message = new StreamDeadlineError(300_000).message;
+		assert.equal(normalizeModelFailureSignal({ message }).kind, "transport_error");
+		assert.equal(isRetryableModelFailure({ message }), true);
+	});
+
+	test("a recorded stream deadline is a transport error whatever its message says (#7467)", () => {
+		const errorMessage = "The provider went quiet for a while";
+		const failure = {
+			role: "assistant",
+			stopReason: "error",
+			errorMessage,
+			diagnostics: [
+				{
+					type: STREAM_DEADLINE_DIAGNOSTIC,
+					timestamp: 1,
+					error: { name: "StreamDeadlineError", message: errorMessage, code: STREAM_DEADLINE_ERROR_CODE },
+					details: { deadlineMs: 300_000 },
+				},
+			],
+		};
+		assert.equal(normalizeModelFailureSignal(failure).kind, "transport_error");
+		assert.equal(isRetryableModelFailure(failure), true);
+		assert.equal(isRetryableSameModelFailure(failure), true);
 	});
 
 	test("an assistant error message carrying the zlib text is fallbackable", () => {

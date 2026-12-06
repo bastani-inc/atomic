@@ -17,6 +17,7 @@ import { getProviderRetryAfterMs } from "../utils/retry-hints.ts";
 import { RetryDeadlineError } from "../utils/retry-sleep.ts";
 import { withBoundedProviderHooks } from "../utils/provider-stream-hooks.ts";
 import { sdkTimerBackstop } from "../utils/sdk-timeout.js";
+import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure.ts";
 import { createStreamDeadline } from "../utils/stream-deadline.ts";
 import { recordThinkingOffFallback } from "../utils/thinking-off.ts";
 import { recordTlsCertificateRefusal, transportFetch } from "../utils/tls-certificate.ts";
@@ -165,6 +166,7 @@ export const stream: StreamFunction<"azure-openai-responses", AzureOpenAIRespons
 			output.errorMessage = formatAzureOpenAIError(error);
 			appendProviderResponseFailureDiagnostic(output, error, responsesProviderErrorCode(error));
 			recordTlsCertificateRefusal(output, error);
+			recordStreamDeadlineFailure(output, streamDeadline, error);
 			output.retryAfterMs = error instanceof Error ? getProviderRetryAfterMs(error) : undefined;
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();

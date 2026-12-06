@@ -31,6 +31,7 @@ import { getProviderRetryAfterMs, getRetryAfterMs } from "../utils/retry-hints.t
 import { RetryDeadlineError } from "../utils/retry-sleep.ts";
 import { withBoundedProviderHooks } from "../utils/provider-stream-hooks.ts";
 import { sdkTimerBackstop } from "../utils/sdk-timeout.js";
+import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure.ts";
 import { createStreamDeadline } from "../utils/stream-deadline.ts";
 import { recordThinkingOffFallback } from "../utils/thinking-off.ts";
 import { recordTlsCertificateRefusal } from "../utils/tls-certificate.ts";
@@ -364,6 +365,7 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 			}
 			appendProviderResponseFailureDiagnostic(output, error, providerCode);
 			recordTlsCertificateRefusal(output, error);
+			recordStreamDeadlineFailure(output, streamDeadline, error);
 			if (model.provider === "github-copilot") recordGitHubCopilotFailure(output, error, streamAttempt.snapshot());
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();

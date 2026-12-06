@@ -20,6 +20,7 @@ import {
 	createAssistantMessageDiagnostic,
 	formatThrownValue,
 } from "../utils/diagnostics.ts";
+import { formatDurationText } from "../utils/duration-text.ts";
 import {
 	appendProviderResponseFailureDiagnostic,
 	formatProviderError,
@@ -40,6 +41,7 @@ import {
 import { getProviderRetryAfterMs, getRetryAfterMs } from "../utils/retry-hints.ts";
 import { RetryDeadlineError, retryDeadlineReached, sleepForRetry } from "../utils/retry-sleep.ts";
 import { ServerSentEventDecoder } from "../utils/sse.ts";
+import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure.ts";
 import { createStreamDeadline, StreamDeadlineError, type StreamDeadlineHandle } from "../utils/stream-deadline.ts";
 import { getSystemMessageText } from "../utils/text.ts";
 import { recordThinkingOffFallback } from "../utils/thinking-off.ts";
@@ -169,7 +171,7 @@ function validateRetryDelayMs(delayMs: number, response: Response, options?: Str
 	if (maxRetryDelayMs > 0 && delayMs > maxRetryDelayMs) {
 		throw Object.assign(
 			new RetryDelayExceededError(
-				`Server requested ${Math.ceil(delayMs / 1000)}s retry delay (max: ${Math.ceil(maxRetryDelayMs / 1000)}s)`,
+				`Server requested a retry delay of ${formatDurationText(delayMs, "up")} (max: ${formatDurationText(maxRetryDelayMs, "down")})`,
 			),
 			{ status: response.status, retryAfterMs: delayMs },
 		);
@@ -573,6 +575,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 			appendProviderResponseFailureDiagnostic(output, error, errorCode);
 			// Codex's own error events, protocol errors and stream event callbacks are not the connection's TLS (#6114).
 			if (!isCodexNonTransportError(error)) recordTlsCertificateRefusal(output, error);
+			recordStreamDeadlineFailure(output, streamDeadline, error);
 			output.retryAfterMs = error instanceof Error ? getProviderRetryAfterMs(error) : undefined;
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
@@ -1243,7 +1246,7 @@ async function connectWebSocket(
 
 		if (connectTimeoutMs > 0) {
 			timeout = setLongTimeout(() => {
-				fail(new Error(`WebSocket connect timeout after ${connectTimeoutMs}ms`), "connect_timeout");
+				fail(new Error(`WebSocket connect timeout after ${formatDurationText(connectTimeoutMs)}`), "connect_timeout");
 			}, connectTimeoutMs);
 		}
 		if (signal?.aborted) {
@@ -1693,7 +1696,7 @@ async function processWebSocketStream(
 		keepConnection = false;
 		if (error instanceof StreamDeadlineError) {
 			closeWebSocketSilently(socket, 1000, "idle_timeout");
-			throw new Error(`WebSocket idle timeout after ${error.deadlineMs}ms`);
+			throw new Error(`WebSocket idle timeout after ${formatDurationText(error.deadlineMs)}`);
 		}
 		throw error;
 	} finally {
@@ -1724,10 +1727,13 @@ function parseErrorResponse(
 			const kind = responsesErrorKind(code);
 			if (kind === "quota_exhausted" || (kind === undefined && response.status === 429)) {
 				const plan = err.plan_type ? ` (${err.plan_type.toLowerCase()} plan)` : "";
-				const mins = err.resets_at
-					? Math.max(0, Math.round((err.resets_at * 1000 - Date.now()) / 60000))
-					: undefined;
-				const when = mins !== undefined ? ` Try again in ~${mins} min.` : "";
+				const resetInMs = err.resets_at ? err.resets_at * 1000 - Date.now() : undefined;
+				const when =
+					resetInMs === undefined
+						? ""
+						: resetInMs > 0
+							? ` Try again in ${formatDurationText(resetInMs, "up")}.`
+							: " Try again now.";
 				friendlyMessage = `You have hit your ChatGPT usage limit${plan}.${when}`.trim();
 			}
 			message = err.message || friendlyMessage || message;
