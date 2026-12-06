@@ -2957,7 +2957,21 @@ function createWindowsMountController(): SnapshotMountController {
 		return res;
 	};
 
+	// The worktree's own folder (what it shows while the image is detached) refuses new files and folders for
+	// everyone, from before the image is first mounted there and for good: Windows' counterpart of the read-only folder
+	// on macOS and Linux. A program writing into the worktree by path while it is detached (during a save, after one
+	// that ended a session, or after a crash) gets "Access is denied" instead of writing where mounting the image again
+	// would hide it. The volume mounts at the folder all the same, and inside the mounted worktree its own permissions
+	// apply. An elevated Administrator whose backup and restore privileges are turned on can still write there; a save
+	// keeps what it finds beside the worktree.
+	const refuseNewEntries = (mountPoint: string): Promise<unknown> =>
+		runCommandAsync("icacls.exe", [mountPoint, "/deny", "*S-1-1-0:(OI)(CI)(WD,AD)"]).catch(() => undefined);
+
 	const prepareMountPoint = async (mountPoint: string): Promise<void> => {
+		await prepareFolder(mountPoint);
+		await refuseNewEntries(mountPoint);
+	};
+	const prepareFolder = async (mountPoint: string): Promise<void> => {
 		try {
 			if ((await stat(mountPoint)).isDirectory()) return;
 		} catch {
@@ -3087,6 +3101,7 @@ function createWindowsMountController(): SnapshotMountController {
 				throw windowsCommandFailure(`dismount VHDX "${imagePath}"`, res);
 			}
 			if (movedOff) cwdToRestoreByMount.set(resolve(mountPoint).toUpperCase(), previousCwd);
+			await refuseNewEntries(mountPoint);
 			return holders.length > 0 ? { forcedWhileInUse: holders } : undefined;
 		},
 
