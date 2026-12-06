@@ -5,7 +5,7 @@ A process keeps every module it has loaded and loads the rest from the installat
 of a published release holds and loads: for `@bastani/atomic` and the packages of its own it depends on, each package's
 exports map, the export names of each JavaScript file, the files its code imports on demand or starts as a worker, the
 files the CLI has loaded before it loads anything on demand (`startup`), and the files every running process has loaded
-(`running`). `scripts/in-place-update-exports.mjs` writes and reads them. This directory is not published.
+(`running`). `scripts/in-place-update-exports.mjs` writes and reads them. This directory isn't published.
 
 What reads them:
 
@@ -33,23 +33,23 @@ What reads them:
   to the packed build and imports every file the release imports on demand: each loads or says to restart, and the
   modules a session loads for its own work load, unless `allowed.json` lists the subpath they fail on for that
   release. It also updates a running process of the build itself to a later release whose code for some of the modules
-  it loads on demand cannot load there: its own call sites say to restart. `test/integration/in-place-update-e2e.test.ts`
+  it loads on demand can't load there: its own call sites say to restart. `test/integration/in-place-update-e2e.test.ts`
   runs it on the build.
 - The release workflow runs both on the packed release. The export check also covers the newest release published
-  before it and the newest stable one. For releases before 0.10.5 (`GUARDED_SINCE`), it fails when either is not
+  before it and the newest stable one. For releases before 0.10.5 (`GUARDED_SINCE`), it fails when either isn't
   recorded here (those releases need build-time gates); from 0.10.5 onward, an unrecorded one is downloaded from npm
   and checked automatically without needing a committed JSON snapshot first.
 
 `allowed.json` lists, by release, the package subpaths this build may import although that release's exports map
-lacks them, each with why no process of that release meets them. The test fails once nothing imports one any more.
+lacks them, each with why no process of that release meets them. The test fails after nothing imports one any more.
 
 `retired.json` lists modules (`modules`) and exports on kept entries (`exports`) intentionally removed across a
 breaking release. For retired modules, `split-dist.mjs` emits build-time restart-only gates solely for pre-0.10.5
 unguarded releases (`< GUARDED_SINCE`) so running processes receive a restart message instead of crashing and never
-execute legacy code; guarded releases (`>= 0.10.5`) self-guard at call sites and receive no files. `checkRelease`
+run legacy code; guarded releases (`>= 0.10.5`) self-guard at call sites and receive no files. `checkRelease`
 still fails for any removed module or export omitted from `retired.json`.
 
-Record a release once it is published:
+Record a release after it is published:
 
 ```sh
 node scripts/in-place-update-exports.mjs record --published 0.10.4 > packages/coding-agent/in-place-update/0.10.4.json

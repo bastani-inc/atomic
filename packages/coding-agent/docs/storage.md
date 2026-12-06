@@ -365,7 +365,7 @@ Search indexing limits differ by search surface:
 
 If a single database value still exceeds the backend's limit (~1 GB per value on local SQLite and PostgreSQL), the write fails with `StoragePayloadTooLargeError` (not retryable). Reduce the value size or raise the limit on a custom backend.
 
-For what happens to pre-0.11.0 worktree snapshots in existing session databases, see [Pre-0.11.0 git-format snapshot data](#pre-0110-git-format-snapshot-data).
+For what happens to pre-0.11.0 worktree snapshots in existing session databases, see [Pre-0.11.0 Git-format snapshot data](#pre-0110-git-format-snapshot-data).
 
 ## Upgrading older stores
 
@@ -376,9 +376,9 @@ Some Atomic releases perform one-way store layout upgrades that earlier versions
 
 Upgrade all machines sharing a database together.
 
-### Pre-0.11.0 git-format snapshot data
+### Pre-0.11.0 Git-format snapshot data {#pre-0110-git-format-snapshot-data}
 
-Atomic 0.11.0 moves worktree snapshots to external object storage (`snapshots.storage`) using disk-image blockdiff; snapshot data no longer lives in SQLite or PostgreSQL, and worktree snapshots stay off by default after upgrading until you configure `snapshots.storage` and turn them on. Old git-format `worktree_snapshot` entries in existing session stores are lazily replaced in place with lightweight tombstones after your first prompt without affecting conversations, and unreferenced legacy blobs are swept automatically after a 24-hour quiet window and grace period. The retired `atomic storage move-snapshot-chunks` command is no longer needed; manage snapshot storage with `atomic snapshots storage` and `atomic snapshots collect`.
+Atomic 0.11.0 moves worktree snapshots to external object storage (`snapshots.storage`) using disk-image blockdiff; snapshot data no longer lives in SQLite or PostgreSQL, and worktree snapshots stay off by default after upgrading until you configure `snapshots.storage` and turn them on. Old Git-format `worktree_snapshot` entries in existing session stores are lazily replaced in place with lightweight tombstones after your first prompt without affecting conversations, and unreferenced legacy blobs are swept automatically after a 24-hour quiet window and grace period. The retired `atomic storage move-snapshot-chunks` command is no longer needed; manage snapshot storage with `atomic snapshots storage` and `atomic snapshots collect`.
 
 <Warning>
 After a crash, **never** delete a SQLite `-wal` file by hand—doing so can lose committed data or corrupt the database. Open the database with Atomic or SQLite first so WAL recovery completes cleanly.

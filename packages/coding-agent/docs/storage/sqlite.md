@@ -8,6 +8,8 @@ By default, Atomic stores sessions in a local SQLite file on your machine with n
 
 ## Where the file lives
 
+The following table maps each SQLite storage setting to its file path:
+
 | Setting | File path |
 | --- | --- |
 | Default (nothing set) | `~/.atomic/workflows/journal.sqlite` |
@@ -85,19 +87,19 @@ try {
 - `exec`, `run`, `get`, and `all` are asynchronous. `run` returns `{ changes }`, `get` returns one row or `undefined`, and `all` returns an array of rows.
 - Bindings use positional `?` placeholders accepting `null`, `number`, `bigint`, `string`, or `Uint8Array`. Atomic copies `Uint8Array` arguments on call. Integers return as `number` when within safe integer range and `bigint` otherwise.
 - Strings containing U+0000 fail before execution with `StorageInvalidTextError` (`reason: "nul-character"`). Encode such text as JSON (`JSON.stringify`) or store it as a `Uint8Array`.
-- Inside `database.transaction(callback)`, use **only** the `transaction` handle passed to the callback. Calling methods on the outer `database` inside the callback deadlocks waiting for the active transaction. The transaction handle expires once the callback settles.
+- Inside `database.transaction(callback)`, use **only** the `transaction` handle passed to the callback. Calling methods on the outer `database` inside the callback deadlocks waiting for the active transaction. The transaction handle expires after the callback settles.
 - Throwing inside the callback rolls back the transaction. Failed commits reject with `StorageUnavailableError`; failed rollbacks reject with `StorageRollbackError` (`cause` and `rollbackCause`).
 - `close()` drains accepted work and is idempotent. Calls made after `close()` reject with `StoreClosedError`.
 
 ### Options
 
-`openNodeSqliteDatabase(path, options?)` creates parent directories automatically. Pass `":memory:"` for an in-memory database.
+`openNodeSqliteDatabase(path, options?)` creates parent directories automatically. Pass `":memory:"` for an in-memory database. The following table lists the supported options:
 
 | Option | Default | What it does |
 | --- | --- | --- |
 | `readOnly` | `false` | Opens an existing file read-only without creating it or changing its journal mode. |
 | `busyTimeoutMs` | `5000` | SQLite busy wait timeout for locks held by another connection (ms). |
-| `lockWaitMs` | `30000` | Maximum time a write transaction waits in the writer queue while no other write commits before throwing `StorageWriteLockTimeoutError` (ms). Can also be overridden per transaction via `{ lockWaitMs }`. |
+| `lockWaitMs` | `30000` | Maximum time a write transaction waits in the writer queue while no other write commits before throwing `StorageWriteLockTimeoutError` (ms). Can also be overridden per transaction with `{ lockWaitMs }`. |
 | `groupCommitHoldMs` | `100` | Window for grouping consecutive queued transactions in one process before yielding the write lock to other processes (ms). `0` commits each transaction individually. Exported as `DEFAULT_GROUP_COMMIT_HOLD_MS`. |
 
 Handle behavior:

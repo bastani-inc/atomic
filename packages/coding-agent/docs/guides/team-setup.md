@@ -118,7 +118,7 @@ CI runners don't need a `settings.json` file. Configure shared session storage a
 
 | Variable | Value |
 | --- | --- |
-| `ATOMIC_STORAGE` | `{"adapter":"@bastani/atomic-storage-postgres","options":{"url":"<postgres-url>"},"secrets":{"password":{"env":"ATOMIC_DB_PASSWORD"}}}` (add `"prefix"` when your team uses one) |
+| `ATOMIC_STORAGE` | `{"adapter":"@bastani/atomic-storage-postgres","options":{"url":"POSTGRES_URL"},"secrets":{"password":{"env":"ATOMIC_DB_PASSWORD"}}}` (add `"prefix"` when your team uses one) |
 | `ATOMIC_DB_PASSWORD` | Database password, read only when opening a store |
 | `ATOMIC_INTERCOM_GROUP` | Optional per-run group isolating one CI job or swarm from others |
 
@@ -223,6 +223,7 @@ In the agent job, restore those cache entries before running Atomic:
 ```
 
 Runner cache keys follow these rules:
+
 - Keys hash lockfiles, `keyFiles`, `resume.cache`, the repository blueprint, OS, architecture, and Atomic version; `restore-keys` falls back to the newest older cache for incremental updates.
 - `cache-key` skips paths that might hold credentials and warns on stderr while keeping `$GITHUB_OUTPUT` clean. Skip `stores` steps when `stores-key` is empty so `actions/cache` never receives an empty `path`.
 
