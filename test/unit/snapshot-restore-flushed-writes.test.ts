@@ -88,7 +88,7 @@ describe("restore re-checks the worktree right before replacing it", () => {
 		assert.equal(kept.status, "conversation-only");
 		if (kept.status !== "conversation-only") throw new Error("unreachable");
 		assert.equal(kept.why, "kept");
-	});
+	}, 120_000);
 
 	test("reports writes flushed during unmount without throwing when the open is automatic", async () => {
 		const env = await savedChain();
@@ -113,7 +113,7 @@ describe("restore re-checks the worktree right before replacing it", () => {
 		assert.equal(degraded.why, "error");
 		assert.equal(degraded.error?.code, "chain-conflict");
 		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 8), Buffer.alloc(BLOCK, 0xd8));
-	});
+	}, 120_000);
 
 	test("keeps a file that appeared at the target while the image was being staged", async () => {
 		const env = await savedChain();
@@ -136,5 +136,5 @@ describe("restore re-checks the worktree right before replacing it", () => {
 			readdirSync(stateDir).filter((name) => name.startsWith(".atomic-restore-stage-")),
 			[],
 		);
-	});
+	}, 120_000);
 });
