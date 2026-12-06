@@ -403,14 +403,14 @@ After a crash, **never** delete a SQLite `-wal` file by hand—doing so can lose
 
 A fork reuses the parent's stored entries instead of copying them. It shares each entry it keeps unchanged and in the parent's order, and stores every other entry itself.
 
-This works when the fork and its parent are in the same SQLite or PostgreSQL store, and the store has shared history turned on (see [Older Atomic versions](#older-atomic-versions)). A fork into another store writes a self-contained copy.
+This works when the fork and its parent are in the same SQLite or PostgreSQL store, and the store has been upgraded for shared history. SQLite stores upgrade automatically; a PostgreSQL store needs `atomic storage migrate` once (see [Older Atomic versions](#older-atomic-versions)). A fork into another store writes a self-contained copy.
 
 How much a fork stores depends on how you create it. The following table shows what each kind of fork carries and stores:
 
 | How you fork | What the fork carries | What the fork stores of the parent's history |
 | --- | --- | --- |
 | `atomic --fork` | The whole session, with every branch | None of it |
-| `/fork` or `/clone` | The branch up to the fork point | Only the entries it changes, such as the entry that follows a label. It also writes the branch's labels again. |
+| `/fork` or `/clone` | The branch up to the fork point | Only the entries it changes, such as the entry that follows a [label](/session-format#labelentry) (a bookmark set on an entry). It also writes the branch's labels again. |
 | A subagent with `context: "fork"` | The parent's context at the fork point | Every entry it adjusts for the child. See [Forked subagents](#forked-subagents). |
 
 Every kind of fork also has these properties:
@@ -435,7 +435,7 @@ The fork stores each entry it adjusts. Leaving out a record changes the link of 
 
 Most of the fork's work grows with the size of the parent's context, not of its whole history. Compacting the parent makes its forks cheaper. A fork can still read older history, for example a saved tool output that its context names.
 
-In one test, 100 other subagents were running, and the parent's context held 4,200 to 5,800 entries. Each fork stored 790 to 1,250 entries again, less than a third of the context. The forked subagent sent its first model request about 0.9 seconds later than a fresh subagent: 2.4 seconds instead of 1.5 seconds (median of 24 launches each). With no other subagents running, the difference was about 40 milliseconds.
+In one test (Atomic 0.10.32-alpha.1 on Linux), 100 other subagents were running, and the parent's context held 4,200 to 5,800 entries. Each fork stored 790 to 1,250 entries again, less than a third of the context. The forked subagent sent its first model request about 0.9 seconds later than a fresh subagent: 2.4 seconds instead of 1.5 seconds (median of 24 launches each). With no other subagents running, the difference was about 40 milliseconds.
 
 ### Older Atomic versions {#older-atomic-versions}
 
