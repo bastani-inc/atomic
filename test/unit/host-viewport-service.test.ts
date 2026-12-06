@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import { type Component, resetCapabilitiesCache, setCapabilities, type TUI } from "@bastani/atomic-tui";
+import {
+	type Component,
+	resetCapabilitiesCache,
+	runAsHintActivation,
+	setCapabilities,
+	type TUI,
+} from "@bastani/atomic-tui";
 import { afterEach, beforeAll, describe, test } from "vitest";
 import { KeybindingsManager } from "../../packages/coding-agent/src/core/keybindings.ts";
 import { initTheme } from "../../packages/coding-agent/src/modes/interactive/theme/theme.ts";
@@ -291,6 +297,30 @@ describe("a viewport the host owns", () => {
 				[ENTER, DOWN],
 				"the arrow went to the engine, after the key before it",
 			);
+		} finally {
+			p.dispose();
+		}
+	});
+
+	test("a key a clicked hint sent keeps saying so while it waits behind a forwarded key", async () => {
+		const list = new ListComponent();
+		list.items = items(30);
+		const p = await pipe(list);
+		try {
+			painted(p);
+			p.holdCommands(true);
+			const enter = p.host().handleInput(ENTER);
+			const help = runAsHintActivation(() => p.host().handleInput("?"));
+			p.holdCommands(false);
+			await enter;
+			await help;
+			const sentKeys = sent(p, "engine_custom_input").map((command) =>
+				command.type === "engine_custom_input" ? { data: command.data, hint: command.hint === true } : undefined,
+			);
+			assert.deepEqual(sentKeys, [
+				{ data: ENTER, hint: false },
+				{ data: "?", hint: true },
+			]);
 		} finally {
 			p.dispose();
 		}

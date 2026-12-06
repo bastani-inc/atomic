@@ -136,8 +136,12 @@ class RemoteComponent implements Component {
 	/** The frame row each row of the last paint showed, while the host owns the viewport (-1: a blank fill row). */
 	private paintedHeldRows: readonly number[] | undefined;
 	/** Keys typed while a forwarded key waits for its frame: answered in order once it is here (or its wait ends). */
-	private readonly queuedKeys: { readonly data: string; readonly resolve: (handled: boolean | undefined) => void }[] =
-		[];
+	private readonly queuedKeys: {
+		readonly data: string;
+		/** Sent by a click on a key hint: read when the key came, as the click's activation has ended by its turn. */
+		readonly hint: boolean;
+		readonly resolve: (handled: boolean | undefined) => void;
+	}[] = [];
 	private wheel: { readonly accelerator: WheelScrollAccelerator; readonly lines: number | "auto" } | undefined;
 
 	private readonly componentId: string;
@@ -403,11 +407,13 @@ class RemoteComponent implements Component {
 		if (this.disposed || this.retiredShowing !== undefined) return Promise.resolve(undefined);
 		if (this.held.active) {
 			// A key after one the engine has not answered acts on what that one leads to: it waits its turn.
-			if (this.pendingInputs.size > 0 || this.queuedKeys.length > 0)
-				return new Promise((resolve) => this.queuedKeys.push({ data, resolve }));
+			if (this.pendingInputs.size > 0 || this.queuedKeys.length > 0) {
+				const hint = isHintActivation();
+				return new Promise((resolve) => this.queuedKeys.push({ data, hint, resolve }));
+			}
 			if (this.moveHeld(data)) return Promise.resolve(true);
 		}
-		return this.forwardInput(data);
+		return this.forwardInput(data, isHintActivation());
 	}
 
 	/** Make the viewport move `data` names here, and paint it; false when it is not one the host makes now. */
@@ -449,14 +455,15 @@ class RemoteComponent implements Component {
 	/** Keys that waited for a forwarded key's frame, in order: here while the host can, else forwarded (and waiting). */
 	private releaseQueuedKeys(): void {
 		while (this.pendingInputs.size === 0 && this.queuedKeys.length > 0) {
-			const { data, resolve } = this.queuedKeys.shift()!;
+			const { data, hint, resolve } = this.queuedKeys.shift()!;
 			if (this.disposed || this.retiredShowing !== undefined) resolve(undefined);
 			else if (this.held.active && this.moveHeld(data)) resolve(true);
-			else void this.forwardInput(data).then(resolve);
+			else void this.forwardInput(data, hint).then(resolve);
 		}
 	}
 
-	private forwardInput(data: string): Promise<boolean | undefined> {
+	/** Send `data` to the engine; `hint` when a click on a key hint sent it. */
+	private forwardInput(data: string, hint: boolean): Promise<boolean | undefined> {
 		const requestId = ++this.inputRequestId;
 		const frameRequestId = this.width > 0 ? this.requestId + 1 : undefined;
 		const result = new Promise<boolean | undefined>((resolve) => {
@@ -471,7 +478,7 @@ class RemoteComponent implements Component {
 				componentId: this.componentId,
 				requestId,
 				data,
-				...(isHintActivation() ? { hint: true as const } : {}),
+				...(hint ? { hint: true as const } : {}),
 				...(viewport === undefined ? {} : { viewport }),
 			});
 		} catch {
