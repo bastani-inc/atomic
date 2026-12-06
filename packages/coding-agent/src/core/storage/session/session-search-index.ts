@@ -763,6 +763,8 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 	private merging: Promise<void> | undefined;
 	/** False once a merge found that this role may not merge the pending list, which autovacuum then merges. */
 	private mayMerge = true;
+	/** The connection the index's queries read on; see `readOn`. */
+	private reads: () => Promise<SqliteDatabase> | SqliteDatabase = () => this.database;
 
 	private constructor(database: SqliteDatabase, sessionTables: SessionTables, tables: SearchTables) {
 		this.database = database;
@@ -899,8 +901,16 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 		await tx.exec("RELEASE SAVEPOINT atomic_session_search_forget");
 	}
 
+	/**
+	 * Runs the index's read queries (`coverage`, `candidates`) on the connection `reader` gives, such as a store's reader
+	 * connection beside its writes; writes stay on the database the index opened on.
+	 */
+	readOn(reader: () => Promise<SqliteDatabase> | SqliteDatabase): void {
+		this.reads = reader;
+	}
+
 	async coverage(sessionId: string, format: number): Promise<SessionSearchCoverage | undefined> {
-		const row = await this.database.get<CoverageRow>(
+		const row = await (await this.reads()).get<CoverageRow>(
 			`SELECT s.last_seq, s.revision AS session_revision, st.sid, st.format, st.indexed_seq, st.revision AS generation
 			FROM ${this.sessionTables.sessions} s
 			LEFT JOIN ${this.tables.state} st ON st.session_id = s.id
@@ -1175,8 +1185,9 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 		const sets = normalizeSets(anyOf);
 		const cappedTo = Math.min(toSeq, SEQ_SPACE - 1);
 		const sqlFrom = Math.max(0, fromSeq);
+		const database = await this.reads();
 		if (sets.length === 0 || limit <= 0 || sqlFrom > cappedTo) {
-			const state = await this.database.get<SearchStateRow>(stateStatement.sql, ...stateStatement.params);
+			const state = await database.get<SearchStateRow>(stateStatement.sql, ...stateStatement.params);
 			signal?.throwIfAborted();
 			if (!state) return generation !== undefined ? undefined : [];
 			const indexedSeq = Number(state.indexed_seq);
@@ -1189,7 +1200,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 			return mergeCandidateSeqs([], wholeSeqs, limit);
 		}
 		const firstWindow = this.engine.firstCandidatesWindow(this.tables, sessionId, sets, sqlFrom, cappedTo, limit);
-		const initial = await this.database.transaction<{
+		const initial = await database.transaction<{
 			readonly state: SearchStateRow | undefined;
 			readonly rows: readonly SeqRow[];
 		}>(
@@ -1216,7 +1227,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 		const through = Math.min(cappedTo, indexedSeq);
 		if (fromSeq > through) return [];
 		const engineSeqs = await this.engine.candidatesFromFirstWindow(
-			this.database,
+			database,
 			this.tables,
 			Number(state.sid),
 			sets,
