@@ -14,6 +14,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdir, open, readFile, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, win32 } from "node:path";
+import { setLongTimeout } from "@bastani/atomic-timers";
 import { createChildProcessEnvironment, waitForChildProcess } from "../../utils/child-process.ts";
 import {
 	getPowerShellConfigAsync,
@@ -175,12 +176,11 @@ async function runShell(shell: string, args: readonly string[], options: RunOpti
 	child.stderr?.on("data", keep("stderr"));
 	const waitAbort = new AbortController();
 	let timedOut = false;
-	const timer = setTimeout(() => {
+	const timer = setLongTimeout(() => {
 		timedOut = true;
 		waitAbort.abort();
 		process_.stop();
-	}, remaining);
-	timer.unref?.();
+	}, remaining).unref();
 	const onAbort = () => {
 		waitAbort.abort();
 		process_.stop();
@@ -203,7 +203,7 @@ async function runShell(shell: string, args: readonly string[], options: RunOpti
 			aborted: options.signal?.aborted === true,
 		};
 	} finally {
-		clearTimeout(timer);
+		timer.clear();
 		options.signal?.removeEventListener("abort", onAbort);
 		// What the startup files started for an interactive session is not needed once they have been read.
 		process_.stop();
