@@ -132,7 +132,7 @@ Atomic works with flat-namespace Azure Blob accounts and ADLS Gen2 accounts, inc
    atomic snapshots status --check
    ```
 
-   Confirm that `atomic snapshots status --check` prints `Storage check: ok` and `Mount check: ok`, then `Check: ok` on its last line, and exits `0`.
+   Confirm that `atomic snapshots status --check` prints `Check: ok` and exits `0`.
 
 ### Configure Amazon S3
 
@@ -210,7 +210,7 @@ Amazon S3 turns on AES-256 server-side encryption (SSE-S3) by default for every 
    atomic snapshots status --check
    ```
 
-   Confirm that `atomic snapshots status --check` prints `Storage check: ok` and `Mount check: ok`, then `Check: ok` on its last line, and exits `0`.
+   Confirm that `atomic snapshots status --check` prints `Check: ok` and exits `0`.
 
 ### Configure S3-compatible stores
 
@@ -266,6 +266,8 @@ Use an `s3://BUCKET_NAME/PREFIX` URL together with `snapshots.s3` endpoint setti
        ```
   </Tab>
   <Tab title="MinIO">
+    MinIO no longer publishes community binaries: its downloads answer `410 Gone`. To run a MinIO server yourself, use its container image, as in [Test locally with an emulator](#test-locally-with-an-emulator).
+
     1. Set `"forcePathStyle": true` for MinIO in `~/.atomic/agent/settings.json`:
 
        ```json
@@ -338,7 +340,7 @@ Google Cloud Storage turns on Google-managed AES-256 server-side encryption on e
    atomic snapshots status --check
    ```
 
-   Confirm that `atomic snapshots status --check` prints `Storage check: ok` and `Mount check: ok`, then `Check: ok` on its last line, and exits `0`.
+   Confirm that `atomic snapshots status --check` prints `Check: ok` and exits `0`.
 
 ### Configure a local directory (`file://`)
 
@@ -676,6 +678,8 @@ You can test cloud snapshot storage locally without a cloud account by running A
     ```
   </Tab>
   <Tab title="MinIO (S3-compatible)">
+    MinIO no longer publishes community binaries (its downloads answer `410 Gone`), so this tab runs MinIO from a container image. On a machine without a container runtime, such as GitHub's macOS runners or a Windows VM without Docker, test with a cloud bucket or with `file://` storage instead.
+
     This tab creates the bucket with the AWS CLI. Install it first: `brew install awscli` on macOS, `winget install -e --id Amazon.AWSCLI` on Windows, or AWS's installer on Linux:
 
     ```bash
@@ -683,7 +687,12 @@ You can test cloud snapshot storage locally without a cloud account by running A
     unzip awscliv2.zip && sudo ./aws/install
     ```
 
-    On Linux you can run it in a container instead of installing it: replace the `aws s3 mb` line below with `docker run --rm --network host -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_REGION amazon/aws-cli s3 mb s3://atomic-snapshots --endpoint-url http://127.0.0.1:9000`.
+    On Linux you can run the AWS CLI from its container image instead of installing it: replace the `aws s3 mb` line below with:
+
+    ```bash
+    docker run --rm --network host -e AWS_ACCESS_KEY_ID=minioadmin -e AWS_SECRET_ACCESS_KEY=minioadmin \
+      -e AWS_REGION=us-east-1 amazon/aws-cli s3 mb s3://atomic-snapshots --endpoint-url http://127.0.0.1:9000
+    ```
 
     Start MinIO, create the bucket, and verify access:
 

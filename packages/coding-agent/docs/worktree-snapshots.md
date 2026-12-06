@@ -83,7 +83,7 @@ In the following copy-paste examples, replace `ACCOUNT_NAME` with your Azure sto
        atomic snapshots status --check
        ```
 
-       `--check` writes and reads back one object in the storage, then makes, mounts, detaches, and deletes a small test disk image in `snapshots.imageDir`. Confirm that it prints `Storage check: ok` and `Mount check: ok`, then `Check: ok` on its last line, and exits `0`. If it prints `Mount check: failed`, that line names what's missing and how to fix it; in a container, see [Run snapshots in a container](#containers). `atomic snapshots on` runs the same checks and prints a warning for each one that fails.
+       `--check` writes and reads back one object in the storage, then makes, mounts, detaches, and deletes a small test disk image in `snapshots.imageDir`. Confirm that it prints `Check: ok` and exits `0`. If it prints `Mount check: failed`, that line names what's missing and how to fix it; in a container, see [Run snapshots in a container](#containers). `atomic snapshots on` runs the same checks and prints a warning for each one that fails.
 
     3. Optional: Override settings for one run without editing `settings.json`, or turn snapshots off later:
 
@@ -368,7 +368,7 @@ Follow these steps to use worktree snapshots inside a Docker or Podman container
    }
    ```
 
-4. Inside the container, run `atomic snapshots status --check`. Confirm that it prints `Storage check: ok` and `Mount check: ok`, then `Check: ok` on its last line.
+4. Inside the container, run `atomic snapshots status --check`. Confirm that it prints `Mount check: ok` and `Check: ok`.
 
 Without access to loop devices, the check fails and says why, for example `Mount check: failed (12 ms) - Linux disk-image snapshots mount the worktree from a disk image, which needs a loop device (/dev/loop-control) and the CAP_SYS_ADMIN capability; …`, followed by the exact flags from the preceding steps. It says so too when the container has `/dev/loop-control` but not the loop devices, or when its AppArmor profile blocks mounts; `init`, `restore`, and the other commands that mount refuse with `privileges` and the same flags. Without `xfsprogs`, the check names the missing programs and the command that installs them on the container's distribution.
 
