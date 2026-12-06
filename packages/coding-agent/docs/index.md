@@ -14,7 +14,7 @@ Use this page to install Atomic in one step or jump straight to the guide that m
 
 ## Install Atomic
 
-Run the native installer for your operating system (inside your Windows Subsystem for Linux (WSL) terminal if you use WSL):
+Run the native installer for your operating system. If you use Windows Subsystem for Linux (WSL), run it in your WSL terminal:
 
 <Tabs>
   <Tab title="macOS, Linux, WSL">

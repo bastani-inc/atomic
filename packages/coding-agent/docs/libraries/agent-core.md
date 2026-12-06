@@ -65,7 +65,7 @@ The agent stores `AgentMessage` objects: standard LLM messages (`system`, `user`
 
 ```text
 AgentMessage[] -> transformContext() (optional) -> AgentMessage[]
-               -> convertToLlm() (custom types) -> Message[] -> LLM
+  -> convertToLlm() (required for custom types) -> Message[] -> LLM
 ```
 
 Each stage has one job:
@@ -143,7 +143,7 @@ selected input events
 -> finishTurn              (before turn_end; decides continue / end / default)
 -> turn_end
 -> continuation check
--> prepareNextTurn / prepareNextTurnWithContext (only before next turn)
+-> prepareNextTurn / prepareNextTurnWithContext (only if another turn starts)
 -> next turn OR agent_end
 ```
 
