@@ -8,11 +8,15 @@ const BUDGET_FORMS = 'a finite non-negative number or a plain decimal string suc
 
 export const waitBudgetSchema = {
 	...Type.Number({ minimum: 0 }),
-	description: `How long to wait, in milliseconds. Use ${BUDGET_FORMS}. Leave it out to wait the default time.`,
+	description: "How long to wait, in milliseconds, such as 5000. Leave it out to wait the default time.",
 };
 
-export const observationWaitSchema = {
-	...Type.Unsafe<WaitPolicy>({
+/**
+ * A tool's `wait` field. Built with `Type.Unsafe`, so `Type.Optional(observationWaitSchema)` keeps TypeBox's optional
+ * marker out of the JSON sent to providers. A copy with another description needs `Type.Unsafe` again.
+ */
+export const observationWaitSchema = Object.assign(
+	Type.Unsafe<WaitPolicy>({
 		type: "object",
 		properties: {
 			kind: { type: "string", enum: ["background", "foreground"] },
@@ -23,9 +27,11 @@ export const observationWaitSchema = {
 		},
 		additionalProperties: false,
 	}),
-	description:
-		'How long to wait for a result. Waiting never stops the work. Leave this out or use { kind: "foreground" } to wait the default time (usually 10 seconds). Use { kind: "background" } to return without waiting, or { budgetMs: 50 } to wait up to 50 milliseconds. A budget without kind means foreground.',
-};
+	{
+		description:
+			'How long to wait for a result. Waiting never stops the work. Leave this out or use { kind: "foreground" } to wait the default time (usually 10 seconds). Use { kind: "background" } to return without waiting, or { budgetMs: 50 } to wait up to 50 milliseconds. A budget without kind means foreground.',
+	},
+);
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);

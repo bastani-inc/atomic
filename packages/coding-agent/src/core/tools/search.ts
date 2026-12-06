@@ -7,6 +7,7 @@ import { Text } from "@bastani/atomic-tui";
 import { isPathInside } from "../../utils/path-inside.ts";
 import { experimentalToolSamplingProperty } from "../experimental.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
+import type { WaitPolicy } from "../tasks/contracts.js";
 import { withBuiltinToolBlockRenderers } from "./builtin-renderers.js";
 import { literalPathLike, normalizePathLikeInput, splitPathLikeGlob } from "./glob-path-utils.ts";
 import { createGrepToolDefinition, type GrepToolOptions } from "./grep.ts";
@@ -76,10 +77,12 @@ const searchBaseSchema = Type.Object(
 				Type.Null(),
 			]),
 		),
-		wait: Type.Optional({
-			...observationWaitSchema,
-			description: `For history:// calls. ${observationWaitSchema.description}`,
-		}),
+		wait: Type.Optional(
+			Type.Unsafe<WaitPolicy>({
+				...observationWaitSchema,
+				description: `For history:// calls. ${observationWaitSchema.description}`,
+			}),
+		),
 	},
 	{ additionalProperties: false },
 );

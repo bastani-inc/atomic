@@ -259,10 +259,12 @@ const ControlOverrides = Type.Object({
 
 const SubagentParams = Type.Object(
 	{
-		budgetMs: Type.Optional({
-			...waitBudgetSchema,
-			description: `For action 'wait' only; a wait reads only action, id and budgetMs. ${waitBudgetSchema.description} The task keeps running when the wait ends.`,
-		}),
+		budgetMs: Type.Optional(
+			Type.Unsafe<number>({
+				...waitBudgetSchema,
+				description: `For action 'wait' only; a wait reads only action, id and budgetMs. ${waitBudgetSchema.description} The task keeps running when the wait ends.`,
+			}),
+		),
 		heartbeatMs: Type.Optional(heartbeatSchema("each child; a task's own wins")),
 		agent: Type.Optional(
 			Type.String({ description: "Agent name (SINGLE mode) or target for management get/update/delete" }),
