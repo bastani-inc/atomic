@@ -528,8 +528,11 @@ export interface HostViewportSpec extends HostViewportShape, HostViewportEnds, H
 	readonly fill?: true;
 	/** The keys of each move the host makes itself: keybinding ids (`tui.select.up`) or key names (`pageUp`). */
 	readonly keys: Readonly<Partial<Record<HostViewportMove, readonly string[]>>>;
-	/** Rows a wheel step scrolls, or `"auto"` to follow the wheel's speed; the host leaves the wheel alone without it. */
-	readonly wheel?: number | "auto";
+	/**
+	 * Rows a wheel step scrolls, `"auto"` to follow the wheel's speed, or `"cursor"` to move the cursor one item a step,
+	 * as a list's own wheel does; the host leaves the wheel alone without it.
+	 */
+	readonly wheel?: number | "auto" | "cursor";
 	readonly request?: HostViewportRequest;
 	/**
 	 * A scrollbar in the last column of the scrolled rows: always, or for a moment after the reader's position changes
@@ -630,7 +633,7 @@ export function parseHostViewportFrame(value: unknown): HostViewportFrame | unde
 	const height = count(record.height);
 	const away = count(record.away);
 	const cursorPage = count(record.cursorPage);
-	const wheel = record.wheel === "auto" ? "auto" : count(record.wheel);
+	const wheel = record.wheel === "auto" || record.wheel === "cursor" ? record.wheel : count(record.wheel);
 	const request = record.request as Record<string, unknown> | undefined;
 	const version = count(request?.version);
 	const seen = count(request?.seen);

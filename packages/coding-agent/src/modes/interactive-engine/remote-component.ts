@@ -478,6 +478,7 @@ class RemoteComponent implements Component {
 		const lines = this.held.wheel;
 		const wheel = lines === undefined ? undefined : parseWheelReport(data);
 		if (lines === undefined || wheel === undefined) return undefined;
+		if (lines === "cursor") return wheel.direction < 0 ? "cursorUp" : "cursorDown";
 		if (this.wheel?.lines !== lines) this.wheel = { accelerator: new WheelScrollAccelerator(lines), lines };
 		const step = this.wheel.accelerator.next(wheel.direction, performance.now());
 		// Alt+wheel moves several steps at once, as the transcript's own viewport does.

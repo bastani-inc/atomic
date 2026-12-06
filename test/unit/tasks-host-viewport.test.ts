@@ -44,6 +44,9 @@ const PAGE_DOWN = "\x1b[6~";
 const HOME = "\x1b[H";
 const END = "\x1b[F";
 const ENTER = "\r";
+/** Wheel steps as the terminal reports them (SGR mouse), over the list. */
+const WHEEL_UP = "\x1b[<64;10;5M";
+const WHEEL_DOWN = "\x1b[<65;10;5M";
 const LEFT = "\x1b[D";
 
 let previousKeys: ReturnType<typeof getKeybindings>;
@@ -224,7 +227,7 @@ function seeded(seed: number): () => number {
 }
 
 describe("/tasks list a host scrolls", () => {
-	test("the host moves the cursor down the list with no key sent to the engine, even while the engine is busy", async () => {
+	test("the host moves the cursor down the list, by key and by wheel, with nothing sent to the engine while it is busy", async () => {
 		const tasks = await isolated(new FakeOwnerTaskStore(shells(30)));
 		try {
 			const first = cursorRow(await tasks.painted());
@@ -232,11 +235,11 @@ describe("/tasks list a host scrolls", () => {
 			const seen = [first];
 			tasks.holdCommands(true);
 			for (let press = 0; press < 20; press++) {
-				await tasks.key(DOWN);
+				await tasks.key(press % 4 === 3 ? WHEEL_DOWN : DOWN);
 				seen.push(cursorRow(plain(tasks.mounts[0]!.component.render(100)))!);
 			}
 			assert.equal(tasks.inputs(), 0, "no key reached the engine");
-			assert.equal(new Set(seen).size, 21, `each Down moved to another row: ${seen.join(" ")}`);
+			assert.equal(new Set(seen).size, 21, `each Down and wheel step moved to another row: ${seen.join(" ")}`);
 			tasks.holdCommands(false);
 		} finally {
 			await tasks.dispose();
@@ -252,7 +255,20 @@ describe("/tasks list a host scrolls", () => {
 			const tasks = await isolated(new FakeOwnerTaskStore(records));
 			const local = await inProcess(new FakeOwnerTaskStore(records));
 			const random = seeded(seed);
-			const keys = [UP, DOWN, DOWN, DOWN, PAGE_UP, PAGE_DOWN, PAGE_DOWN, HOME, END];
+			const keys = [
+				UP,
+				DOWN,
+				DOWN,
+				DOWN,
+				PAGE_UP,
+				PAGE_DOWN,
+				PAGE_DOWN,
+				HOME,
+				END,
+				WHEEL_UP,
+				WHEEL_DOWN,
+				WHEEL_DOWN,
+			];
 			try {
 				assert.deepEqual(seen(await tasks.painted()), seen(local.painted()), "the list opens the same");
 				for (let press = 0; press < 80; press++) {

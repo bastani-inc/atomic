@@ -289,7 +289,7 @@ const HOST_LIST_MARGIN = 25;
 const HOST_LIST_EDGE = 12;
 /** The rows a page key moves the selection by, as the list always has. */
 const LIST_PAGE_ROWS = 10;
-/** The keys of the moves the host makes itself, as the list's own keys make them. The wheel stays the list's. */
+/** The keys of the moves the host makes itself, as the list's own keys make them. */
 const HOST_LIST_KEYS: HostViewportSpec["keys"] = {
 	cursorUp: ["up"],
 	cursorDown: ["down"],
@@ -1401,6 +1401,8 @@ export class TaskInspector implements Component {
 			height: frame.height,
 			keys: HOST_LIST_KEYS,
 			cursorPage: LIST_PAGE_ROWS,
+			// A wheel step moves the selection one row, as the list's own wheel does.
+			wheel: "cursor",
 			...(from > 0 ? { before: true } : {}),
 			...(to < entries ? { after: true } : {}),
 		};
