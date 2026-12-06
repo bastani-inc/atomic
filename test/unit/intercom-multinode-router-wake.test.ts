@@ -24,6 +24,7 @@ import {
 	SESSION_ID_OWNER_SAFE_MS,
 	type SessionIdClaim,
 	type SessionIdGrant,
+	SHARED_STORAGE_UNAVAILABLE_REASON,
 	type UnansweredSessionIdClaim,
 } from "../../packages/intercom/broker/multinode-router.js";
 import {
@@ -1487,6 +1488,30 @@ describe("released child sends queued across faults (#4401)", () => {
 		written.resolve();
 		await flush();
 		assert.deepEqual(senderNode.dispatched, [first.id, second.id]);
+	});
+
+	test("a send held for a released child before the shared storage stopped answering is told its outcome is unknown, and reaches the child when it is back", async () => {
+		const shared = await cluster();
+		const ownerNode = await startNode(shared);
+		const { senderNode, owner, sender, child } = await ownerSenderAndChild(shared, ownerNode);
+
+		// The hold is saved, and the database stops answering as the broker asks the owner to wake the child.
+		vi.spyOn(senderNode.state.reservations, "requestWake").mockRejectedValueOnce(
+			new Error("Connection terminated unexpectedly"),
+		);
+		const sent = remoteSend(sender, CHILD, true);
+		senderNode.router.routeSend(sent.request);
+		await flush();
+		const answer = framesOf(sender).find(
+			(frame) => frame.type === "delivery_failed" && frame.messageId === sent.id,
+		) as { reason?: string; outcomeUnknown?: true } | undefined;
+		assert.ok(answer, "the sender is answered");
+		assert.notEqual(answer.reason, SHARED_STORAGE_UNAVAILABLE_REASON, "not told that nothing was sent");
+		assert.equal(answer.outcomeUnknown, true);
+
+		await wakeAndRegister(ownerNode, owner, child);
+		await flush();
+		assert.deepEqual(senderNode.dispatched, [sent.id], "the held message is handed on to the child after all");
 	});
 
 	test("a held send handed on waits behind its sender's earlier send still held for the child's next restore (#4326)", async () => {
