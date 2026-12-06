@@ -9,7 +9,7 @@ import { makeTempDirectory, removeTempDirectory } from "../helpers/runtime.js";
 
 const EXPECTED_WAL_AUTO_CHECKPOINT = 10_000;
 const EXPECTED_JOURNAL_SIZE_LIMIT = 4 * 1024 * 1024;
-/** One commit of a 3 KiB row writes a few 4 KiB WAL pages, so peak WAL stays tightly bounded above the 4 MiB limit. */
+/** One commit of 30 rows of 3 KiB writes about 120 KiB of WAL pages, so peak WAL stays tightly bounded above 4 MiB. */
 const SUSTAINED_WAL_PEAK_CAP_BYTES = EXPECTED_JOURNAL_SIZE_LIMIT + 512 * 1024;
 /**
  * Upper bound on a passive checkpoint running while another connection holds BEGIN IMMEDIATE: PASSIVE never invokes
@@ -17,6 +17,19 @@ const SUSTAINED_WAL_PEAK_CAP_BYTES = EXPECTED_JOURNAL_SIZE_LIMIT + 512 * 1024;
  */
 const PASSIVE_UNDER_WRITE_LOCK_BUDGET_MS = 2_500;
 const ROW_PAYLOAD = "x".repeat(3000);
+/**
+ * Every commit waits for the disk (`synchronous=FULL`), which takes milliseconds on Windows and far longer when the disk
+ * is busy. So the tests that need a WAL of several MiB write it in about 100 commits of many rows, not in hundreds of
+ * one-row commits: the WAL grows by about as much, with a tenth of the waits.
+ */
+async function commitRows(database: SqliteDatabase, rows: number, owner?: string): Promise<void> {
+	await database.transaction(async (tx) => {
+		for (let row = 0; row < rows; row++)
+			await (owner === undefined
+				? tx.run("INSERT INTO items (body) VALUES (?)", ROW_PAYLOAD)
+				: tx.run("INSERT INTO items (owner, body) VALUES (?, ?)", owner, ROW_PAYLOAD));
+	});
+}
 
 const cleanups: (() => Promise<void> | void)[] = [];
 
@@ -62,11 +75,13 @@ test("the write-ahead log stays bounded near 4 MiB under sustained appends witho
 	const writer = await open(path);
 	await writer.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT NOT NULL)");
 
-	// ~900 commits of 3 KiB rows produce ~11 MiB of WAL frames, well past 4 MiB and well below the 10000-page safety net.
-	const commits = 900;
+	// 100 commits of 30 rows of 3 KiB produce ~12 MiB of WAL frames, well past 4 MiB and well below the 10000-page
+	// safety net: the WAL is folded and shrunk back several times.
+	const commits = 100;
+	const rowsPerCommit = 30;
 	let peakBytes = 0;
 	for (let index = 0; index < commits; index++) {
-		await writer.transaction((tx) => tx.run("INSERT INTO items (body) VALUES (?)", ROW_PAYLOAD));
+		await commitRows(writer, rowsPerCommit);
 		const size = walBytes(path);
 		if (size > peakBytes) peakBytes = size;
 	}
@@ -76,7 +91,7 @@ test("the write-ahead log stays bounded near 4 MiB under sustained appends witho
 	);
 	assert.equal(
 		Number((await writer.get<SqliteRow & { count: number }>("SELECT count(*) AS count FROM items"))?.count),
-		commits,
+		commits * rowsPerCommit,
 	);
 });
 
@@ -105,10 +120,11 @@ test("after a long reader holding a snapshot ends, subsequent commits fold and s
 	});
 	await readerHolding;
 
-	const commitsDuringReader = 600;
-	for (let index = 0; index < commitsDuringReader; index++) {
-		await writer.transaction((tx) => tx.run("INSERT INTO items (body) VALUES (?)", ROW_PAYLOAD));
-	}
+	// 100 commits of 20 rows grow the WAL to ~9 MiB while the reader keeps it from being folded.
+	const commitsDuringReader = 100;
+	const rowsPerCommit = 20;
+	const rowsDuringReader = commitsDuringReader * rowsPerCommit;
+	for (let index = 0; index < commitsDuringReader; index++) await commitRows(writer, rowsPerCommit);
 	const peakWithReader = walBytes(path);
 	assert.ok(
 		peakWithReader > EXPECTED_JOURNAL_SIZE_LIMIT + 2 * 1024 * 1024,
@@ -118,7 +134,7 @@ test("after a long reader holding a snapshot ends, subsequent commits fold and s
 	// Reads while the WAL is unchanged must succeed without altering the held WAL.
 	assert.equal(
 		Number((await writer.get<SqliteRow & { count: number }>("SELECT count(*) AS count FROM items"))?.count),
-		commitsDuringReader + 1,
+		rowsDuringReader + 1,
 	);
 
 	releaseReader();
@@ -132,7 +148,7 @@ test("after a long reader holding a snapshot ends, subsequent commits fold and s
 	);
 	assert.equal(
 		Number((await writer.get<SqliteRow & { count: number }>("SELECT count(*) AS count FROM items"))?.count),
-		commitsDuringReader + 1,
+		rowsDuringReader + 1,
 	);
 	assert.deepEqual(await writer.get("SELECT 1 AS ok"), { ok: 1 });
 	assert.equal(
@@ -160,7 +176,7 @@ test("after a long reader holding a snapshot ends, subsequent commits fold and s
 	);
 	assert.equal(
 		Number((await writer.get<SqliteRow & { count: number }>("SELECT count(*) AS count FROM items"))?.count),
-		commitsDuringReader + 3,
+		rowsDuringReader + 3,
 	);
 });
 
@@ -268,23 +284,16 @@ test("concurrent writers sharing the writer queue stay conflict-free and keep th
 	const writerB = await open(path);
 	await writerA.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, body TEXT NOT NULL)");
 
-	const perWriter = 300;
-	await Promise.all([
-		(async () => {
-			for (let index = 0; index < perWriter; index++) {
-				await writerA.transaction((tx) =>
-					tx.run("INSERT INTO items (owner, body) VALUES (?, ?)", "A", ROW_PAYLOAD),
-				);
-			}
-		})(),
-		(async () => {
-			for (let index = 0; index < perWriter; index++) {
-				await writerB.transaction((tx) =>
-					tx.run("INSERT INTO items (owner, body) VALUES (?, ?)", "B", ROW_PAYLOAD),
-				);
-			}
-		})(),
-	]);
+	// Each writer commits 300 rows in 60 commits of 5, their commits and checkpoints interleaving.
+	const commitsPerWriter = 60;
+	const rowsPerCommit = 5;
+	const perWriter = commitsPerWriter * rowsPerCommit;
+	await Promise.all(
+		["A", "B"].map(async (owner) => {
+			const writer = owner === "A" ? writerA : writerB;
+			for (let index = 0; index < commitsPerWriter; index++) await commitRows(writer, rowsPerCommit, owner);
+		}),
+	);
 
 	// Drain any post-response passive checkpoints on both worker threads, then run two quiet commits so that even if
 	// the last concurrent PASSIVE hit SQLITE_BUSY from the other worker's checkpoint, the first quiet commit folds
