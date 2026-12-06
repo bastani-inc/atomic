@@ -108,8 +108,16 @@ export function findFragments(root: string): Map<string, string[]> {
  * in SECTIONS order. Text outside `## [Unreleased]` is returned unchanged.
  */
 export function addToUnreleased(changelog: string, fragments: readonly Fragment[]): string {
-	// A Windows checkout can have CRLF line ends: keep the file's own.
-	const eol = changelog.includes("\r\n") ? "\r\n" : "\n";
+	// A Windows checkout can have CRLF line ends: keep the file's own. A file that mixes them is refused, because
+	// splitting it on either one could join a released heading to the line before it.
+	const crlf = (changelog.match(/\r\n/gu) ?? []).length;
+	const lf = (changelog.match(/\n/gu) ?? []).length;
+	if (crlf > 0 && crlf !== lf) {
+		throw new FragmentError("the changelog mixes CRLF and LF line ends; give it one kind before collecting.");
+	}
+	if (/\r(?!\n)/u.test(changelog))
+		throw new FragmentError("the changelog has a carriage return that doesn't end a line.");
+	const eol = crlf > 0 ? "\r\n" : "\n";
 	const lines = changelog.split(eol);
 	const start = lines.indexOf(UNRELEASED);
 	if (start < 0) throw new FragmentError(`the changelog has no "${UNRELEASED}" heading.`);

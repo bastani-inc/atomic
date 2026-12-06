@@ -117,6 +117,34 @@ describe("changelog fragments", () => {
 		);
 	});
 
+	test("refuses a changelog that mixes CRLF and LF line ends, and collect then writes nothing", () => {
+		const fragment = parseFragment("### Fixed\n\n- New fix\n", "a.md");
+		const mixed = changelog.replace(/\n/gu, "\r\n").replace("\r\n## [0.10.31]", "\n## [0.10.31]");
+		assert.throws(
+			() => addToUnreleased(mixed, [fragment]),
+			(error: unknown) => error instanceof FragmentError && /mixes CRLF and LF line ends/u.test(error.message),
+		);
+		assert.throws(
+			() => addToUnreleased("## [Unreleased]\r\n\rx\r\n", [fragment]),
+			/carriage return that doesn't end a line/u,
+		);
+		const root = mkdtempSync(join(tmpdir(), "atomic-changelog-fragments-"));
+		try {
+			mkdirSync(join(root, "packages", "demo", "changelog.d"), { recursive: true });
+			writeFileSync(join(root, "packages", "demo", "CHANGELOG.md"), mixed);
+			writeFileSync(join(root, "packages", "demo", "changelog.d", "a.md"), "### Fixed\n\n- New fix\n");
+			assert.match(
+				checkFragments(root).problems.join("\n"),
+				/packages\/demo\/CHANGELOG\.md: the changelog mixes CRLF and LF/u,
+			);
+			assert.throws(() => collectFragments(root), FragmentError);
+			assert.equal(readFileSync(join(root, "packages", "demo", "CHANGELOG.md"), "utf8"), mixed);
+			assert.ok(existsSync(join(root, "packages", "demo", "changelog.d", "a.md")));
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	test("fills an empty Unreleased section", () => {
 		const empty = "# Changelog\n\n## [Unreleased]\n\n## [0.10.31] - 2026-12-05\n\n### Fixed\n\n- Released fix\n";
 		assert.equal(
