@@ -18,6 +18,7 @@ import { runInNewContext } from "node:vm";
 import { describe, test } from "vitest";
 import { DefaultResourceLoader } from "../../packages/coding-agent/src/core/resource-loader.js";
 import { SettingsManager } from "../../packages/coding-agent/src/core/settings-manager.js";
+import { parseFrontmatter } from "../../packages/coding-agent/src/utils/frontmatter.js";
 import { createGitEnvironment } from "../../packages/coding-agent/src/utils/git-env.js";
 import { clearSkillCache, resolveSkills } from "../../packages/subagents/src/agents/skills.js";
 import { moduleDir, spawnSyncCollect } from "../helpers/runtime.js";
@@ -671,12 +672,18 @@ describe("synced upstream skill trees", () => {
 	test("ships the one-file pstack why and how of cursor/plugins bf0c7cd8, model-loadable, with how's subagent call in Atomic's words", () => {
 		// cursor/plugins #1236 collapsed why and how into one file each. Body SHA-256 of pstack/skills/<name>/SKILL.md at
 		// bf0c7cd80abdbf7fe47b634978a7d1b4071f71a7, after the frontmatter. Upstream marks both disable-model-invocation;
-		// Atomic doesn't, so the model can load them, as no-comments loads skill://why. how runs its one read-only explainer
-		// with Atomic's subagent tool instead of Cursor's Task tool.
-		const atomicExplainer =
-			'Run one `codebase-analyzer` in fresh context, with `subagent({ agent: "codebase-analyzer", task, context: "fresh" })`, so it explores and explains in one pass with read-only tools.';
+		// Atomic doesn't, so both stay in the skills list the model chooses from. how runs its one read-only explainer with
+		// Atomic's subagent tool instead of Cursor's Task tool, checks that the codebase-analyzer it would run can't write
+		// (a project agent of that name replaces the bundled one), and explains directly when it can't delegate.
+		const atomicExplainer = [
+			"Run one read-only explainer in fresh context that explores and explains in one pass.",
+			'First check with `subagent({ action: "get", agent: "codebase-analyzer" })` that its tools can\'t change anything (no `edit`, `write`, or `bash`): a project agent of the same name replaces the bundled one.',
+			'If so, run `subagent({ agent: "codebase-analyzer", task, context: "fresh" })`.',
+			"If it can write, or no `subagent` tool is available, as inside a subagent, explore and explain yourself without changing anything.",
+			"Give the explainer, or follow yourself, the user's question and this brief:",
+		].join(" ");
 		const cursorExplainer =
-			"Spawn one Task subagent with `subagent_type: generalPurpose` and `readonly: true` that explores and explains in one pass.";
+			"Spawn one Task subagent with `subagent_type: generalPurpose` and `readonly: true` that explores and explains in one pass. Give it the user's question and this brief:";
 		const oneFile: ReadonlyArray<
 			readonly [name: string, bodySha256: string, adaptations: ReadonlyArray<readonly [string, string]>]
 		> = [
@@ -697,7 +704,10 @@ describe("synced upstream skill trees", () => {
 			}
 			assert.equal(sha256(upstreamBody.replace(/^\n/u, "")), bodySha256, `${name} body drifted from upstream`);
 			assert.match(frontmatter, new RegExp(`^name: ${name}$`, "mu"));
-			assert.equal(/^disable-model-invocation:/mu.test(frontmatter), false, `${name} stays loadable by the model`);
+			const parsed = parseFrontmatter<{ "disable-model-invocation"?: unknown }>(
+				canonicalText(readFileSync(join(skillRoot, "SKILL.md"))),
+			).frontmatter;
+			assert.notEqual(parsed["disable-model-invocation"], true, `${name} stays in the model's skills list`);
 			for (const [key, value] of [
 				["github-repo", "https://github.com/cursor/plugins"],
 				["github-path", `pstack/skills/${name}`],
