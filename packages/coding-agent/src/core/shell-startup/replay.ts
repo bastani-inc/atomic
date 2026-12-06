@@ -435,6 +435,25 @@ export function renderBashReplay(definitions: ShellDefinitions, options: BashRep
 	return `${lines.join("\n")}\n`;
 }
 
+/**
+ * Whether the replay gives the shell that runs commands a `cd` of the startup files: an alias or a function it defines,
+ * left out where the replay leaves it out (a prompting alias, or a zsh `cd` that bash keeps as its own builtin).
+ */
+export function replayDefinesCd(definitions: ShellDefinitions, runner: "bash" | "zsh" | "powershell"): boolean {
+	if (definitions.family === "powershell")
+		return [...definitions.aliases, ...definitions.functions].some((item) => item.name.toLowerCase() === "cd");
+	const alias = definitions.aliases.find((item) => item.name === "cd" && !isPromptingAlias(item.value));
+	if (runner === "zsh")
+		return (
+			alias !== undefined ||
+			definitions.functions.some((fn) => fn.name === "cd" && !isUnloadedCompletionFunction(fn.name, fn.definition))
+		);
+	if (definitions.family === "bash")
+		return alias !== undefined || replayedBashFunctions(definitions).some((fn) => fn.name === "cd");
+	const aliasesOn = !definitions.options.some((option) => option.name === "aliases" && !option.on);
+	return aliasesOn && alias !== undefined && translateZshAlias("cd", alias.value, definitions).kind === "alias";
+}
+
 /** The file zsh sources: before each command when zsh runs commands, and before running one of the user's functions. */
 export function renderZshReplay(definitions: ShellDefinitions, options: { isolate: boolean }): string {
 	const lines = ["unalias -m '*' 2>/dev/null", "unalias -gm '*' 2>/dev/null", "unalias -sm '*' 2>/dev/null"];

@@ -45,6 +45,7 @@ import {
 	renderPowerShellReplay,
 	renderZshEnvironmentFile,
 	renderZshReplay,
+	replayDefinesCd,
 } from "./replay.ts";
 
 /** How long the user's shell gets to read its startup files, and a replay to be checked. */
@@ -78,6 +79,8 @@ export interface CommandShellSetup {
 	readonly notice?: string;
 	/** Lines for a failed command's result about missing names the interactive shell defines. */
 	explain(command: string, output: string, exitCode: number): Promise<string[]>;
+	/** The startup files define `cd` as an alias or a function, so a command's leading `cd` runs as the user's. */
+	readonly definesCd?: boolean;
 }
 
 /** Loaded replay files for one target. */
@@ -647,6 +650,7 @@ export class ShellStartupFiles {
 			},
 			explain: (command, output, exitCode) =>
 				explainMissingCommands(loaded.definitions, command, output, exitCode, loaded.target.runner),
+			...(replayDefinesCd(loaded.definitions, loaded.target.runner) ? { definesCd: true } : {}),
 		};
 	}
 

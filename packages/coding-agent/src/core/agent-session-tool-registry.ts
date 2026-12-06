@@ -19,7 +19,7 @@ import {
 	isToolActivatable,
 	activatesOnRegistration as toolActivatesOnRegistration,
 } from "./tool-selection.ts";
-import { createLocalBashOperations } from "./tools/bash.js";
+import { createLocalBashOperations, runningCommandsHere } from "./tools/bash.js";
 import { createHistoryRouter } from "./tools/history-protocol.ts";
 import { createToolDefinitionsFor, defaultToolSelectionFor } from "./tools/index.js";
 import { rejectMalformedToolArguments } from "./tools/malformed-tool-arguments.ts";
@@ -311,10 +311,11 @@ export function _buildRuntime(
 						get taskOwner() {
 							return getTaskOwner();
 						},
-						operations: {
+						// Local operations, bound to the owner of each call: a leading `cd` to a missing folder runs as written.
+						operations: runningCommandsHere({
 							exec: (command, cwd, options) =>
 								createLocalBashOperations({ shellPath, taskOwner: getTaskOwner() }).exec(command, cwd, options),
-						},
+						}),
 						// Resolved per execution so bash spill files follow the live
 						// transcript session across fork/branch/resume.
 						sessionTempDir: () => resolveSessionTempDirPath(this.sessionManager.getSessionId()),
@@ -325,10 +326,10 @@ export function _buildRuntime(
 						get taskOwner() {
 							return getTaskOwner();
 						},
-						operations: {
+						operations: runningCommandsHere({
 							exec: (command, cwd, options) =>
 								createLocalPowerShellOperations({ taskOwner: getTaskOwner() }).exec(command, cwd, options),
-						},
+						}),
 					},
 					kill: {
 						taskOwner: getTaskOwner,
