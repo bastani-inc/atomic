@@ -5,7 +5,7 @@ import { useTemporaryAgentDir } from "../../../test/helpers/temporary-agent-dir.
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 import { showResumeNotices } from "../src/modes/interactive/interactive-startup.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
-import { missingGit } from "./helpers/missing-git.ts";
+import { SessionAlreadyOpenError } from "../src/core/session-manager-errors.ts";
 
 useTemporaryAgentDir();
 
@@ -114,7 +114,7 @@ test("/resume shows a resume failure and stays open, but hands any other failure
 	assert.deepEqual(fatal, [["Failed to resume session", failure]]);
 	assert.deepEqual(errors, []);
 
-	failure = missingGit();
+	failure = new SessionAlreadyOpenError("abc", { pid: 4242, host: "node-a" });
 	assert.deepEqual(await handleResumeSession.call(host, "abc"), { cancelled: true });
 	assert.deepEqual(errors, [failure.message]);
 	assert.equal(fatal.length, 1);
