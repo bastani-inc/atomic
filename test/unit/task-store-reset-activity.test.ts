@@ -74,3 +74,55 @@ test("a task store that reads its owner's tasks again from a snapshot marks the 
 		for (const finish of finishers) finish();
 	}
 });
+
+test("a task store keeps every activity report when drains come faster than its event reader takes them (#7111)", async () => {
+	const scope: C.OwnerScope = { kind: "session", sessionId: randomUUID() };
+	const supervisor = new TaskSupervisor();
+	const contexts: FakeRunnerContext[] = [];
+	const finish = Promise.withResolvers<void>();
+	const host = supervisor.bindHostSession({
+		scope,
+		authorizeLaunch() {},
+		createRunner(context) {
+			contexts.push(context);
+			return {
+				result: finish.promise.then(() => ({ kind: "failed" as const, code: "Done", message: "done" })),
+				cleanup: finish.promise.then(() => ({ kind: "reaped" as const })),
+			};
+		},
+	});
+	const owner = value(supervisor.openTaskOwner(host, scope));
+	const store = new OwnerTaskStore(supervisor, owner);
+	value(store.connect());
+	try {
+		value(
+			await supervisor.startAgentTask(
+				owner,
+				{ kind: "agent", agent: "worker", task: "work" },
+				randomUUID() as C.OperationId,
+			),
+		);
+		for (let waited = 0; contexts.length < 1 && waited < 2_000; waited += 10) await sleep(10);
+		const context = contexts[0]!;
+		const task = context.ref.taskId as C.TaskId;
+		store.drain();
+		// Drains one after another with no turn of the event loop between them, as a busy engine makes: the store's
+		// event reader cannot take their events before the next drain, and the subscription resets it.
+		let report = 0;
+		for (let drain = 0; drain < 4; drain++) {
+			for (let index = 0; index < 3; index++)
+				value(
+					context.reportActivity({
+						reportId: `r-${report++}`,
+						change: { kind: "action", tool: "bash", text: `step ${report}` },
+					}),
+				);
+			store.drain();
+		}
+		assert.equal(store.recentActivity(task).length, report, "every report is kept");
+		assert.equal(store.activityOmitted(task), false, "nothing was lost");
+	} finally {
+		store.dispose();
+		finish.resolve();
+	}
+});
