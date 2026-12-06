@@ -373,6 +373,8 @@ export class HistoryIndexing {
 	private readonly turned = new Set<string>();
 	/** Whether the last turn went to a session's first. */
 	private firstTurnLast = false;
+	/** The session the last turn went to. */
+	private lastTurn: string | undefined;
 	private lastWriteAt = Number.NEGATIVE_INFINITY;
 	private writeTimer: ReturnType<typeof setTimeout> | undefined;
 	private writeIndexing: Promise<void> | undefined;
@@ -467,11 +469,18 @@ export class HistoryIndexing {
 	 * goes on every second turn under a burst of new sessions. Otherwise the earliest written.
 	 */
 	private nextTurn(): string {
-		const first = this.fresh.size > 0 && (!this.firstTurnLast || this.written.size === 0);
+		// After a first turn the earliest written session goes, unless that is the session that just had its turn: one
+		// far behind then waits for the next first turn, instead of taking two turns in a row ahead of it.
+		const first =
+			this.fresh.size > 0 &&
+			(!this.firstTurnLast ||
+				this.written.size === 0 ||
+				this.written.values().next().value === this.lastTurn);
 		const queue = first ? this.fresh : this.written;
 		const sessionId = queue.values().next().value!;
 		queue.delete(sessionId);
 		this.firstTurnLast = first;
+		this.lastTurn = sessionId;
 		this.turned.delete(sessionId);
 		this.turned.add(sessionId);
 		if (this.turned.size > TURNED_SESSIONS) this.turned.delete(this.turned.values().next().value!);
