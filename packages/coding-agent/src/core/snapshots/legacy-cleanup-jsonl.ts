@@ -20,10 +20,15 @@ export async function jsonlFileToken(sessionFilePath: string): Promise<string | 
 	return st === undefined ? undefined : `${st.ino}:${st.size}:${st.mtimeNs}`;
 }
 
-/** Whether a session file may hold an old snapshot entry: the bytes the sweep looks for are in it. */
-export async function jsonlMayHoldLegacyEntries(sessionFilePath: string): Promise<boolean> {
+/**
+ * Whether a session file may hold an old snapshot entry: the bytes the sweep looks for are in it. `undefined` when the
+ * file can't be read, so nothing is known of what it holds.
+ */
+export async function jsonlMayHoldLegacyEntries(sessionFilePath: string): Promise<boolean | undefined> {
 	const content = await readFile(sessionFilePath).catch(() => undefined);
-	return content !== undefined && content.indexOf(Buffer.from(`"${LEGACY_SNAPSHOT_ENTRY_TYPE}"`, "utf8")) !== -1;
+	return content === undefined
+		? undefined
+		: content.indexOf(Buffer.from(`"${LEGACY_SNAPSHOT_ENTRY_TYPE}"`, "utf8")) !== -1;
 }
 
 /**

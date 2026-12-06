@@ -31,6 +31,7 @@ import {
 	jsonlFileToken,
 	jsonlMayHoldLegacyEntries,
 	jsonlStatStamp,
+	LEGACY_JSONL_SWEEP_MARKER,
 	readLegacyJsonlSweepMarker,
 	sweepLegacySessionInJsonl,
 	writeLegacyJsonlSweepMarker,
@@ -2664,20 +2665,40 @@ export class JsonlSessionStore implements SessionStore {
 		let unverified = false;
 		const visited = new Set<string>();
 		/**
-		 * Records `path` as holding no old entry with the stamp it had before it was read, while it still has that stamp
-		 * and its status changed more than two seconds before the read began: a file system that keeps coarse times could
-		 * otherwise give a write made later in the same tick the same stamp. A file not recorded is read again next pass.
+		 * The session folder's file system time, from the change time of a file written there, taken once, after the pass
+		 * read the first file it may record and before it reads any later one. `undefined` when no file can be written.
 		 */
-		const recordClean = async (key: string, path: string, before: BigIntStats, readStartMs: number) => {
+		let folderTime: Promise<bigint | undefined> | undefined;
+		const folderTimeNs = () => {
+			folderTime ??= (async () => {
+				const probe = join(this.directory, `${LEGACY_JSONL_SWEEP_MARKER}.${process.pid}-${randomUUID()}.clock`);
+				try {
+					await writeFile(probe, "", { flag: "wx", mode: 0o600 });
+					return (await stat(probe, { bigint: true })).ctimeNs;
+				} catch {
+					return undefined;
+				} finally {
+					await unlink(probe).catch(() => {});
+				}
+			})();
+			return folderTime;
+		};
+		/**
+		 * Records `path`, just read, as holding no old entry with the stamp it had before the read, while it still has that
+		 * stamp and its status changed more than two seconds before the folder's file system time: a file system that keeps
+		 * coarse times could otherwise give a later write in the same tick the same stamp. Both times come from the file
+		 * system, so this process's clock never decides. A file not recorded is read again next pass.
+		 */
+		const recordClean = async (key: string, path: string, before: BigIntStats) => {
 			const after = await stat(path, { bigint: true }).catch(() => undefined);
 			const stamp = jsonlStatStamp(before);
-			if (
-				after !== undefined &&
-				jsonlStatStamp(after) === stamp &&
-				before.ctimeNs <= BigInt(Math.floor(readStartMs - 2_000)) * 1_000_000n
-			) {
-				clean.set(key, stamp);
+			if (after === undefined || jsonlStatStamp(after) !== stamp) {
+				// The file changed or went away while it was read: what was read may not be what it holds.
+				unverified = true;
+				return;
 			}
+			const folderNow = await folderTimeNs();
+			if (folderNow !== undefined && before.ctimeNs < folderNow - 2_000_000_000n) clean.set(key, stamp);
 		};
 		for (const path of allPaths) {
 			if (this.closed) {
@@ -2705,13 +2726,16 @@ export class JsonlSessionStore implements SessionStore {
 			if (seen === undefined || seen.token !== token) this.legacyLooksSeen.set(key, { token, monoMs: monoNow });
 			if (look === undefined || look.token !== token) {
 				scannedFiles += 1;
-				const readStartMs = Date.now();
-				if (await jsonlMayHoldLegacyEntries(path)) {
+				const mayHold = await jsonlMayHoldLegacyEntries(path);
+				if (mayHold === undefined) {
+					// A file that can't be read may hold old entries: it is neither recorded nor left for good.
+					unverified = true;
+				} else if (mayHold) {
 					looks.set(key, { token, atMs: nowMs });
 					unverified = true;
 				} else {
 					looks.delete(key);
-					await recordClean(key, path, st, readStartMs);
+					await recordClean(key, path, st);
 				}
 				continue;
 			}
@@ -2726,7 +2750,6 @@ export class JsonlSessionStore implements SessionStore {
 			}
 			scannedFiles += 1;
 			looks.delete(key);
-			const readStartMs = Date.now();
 			const res = await this.run(
 				async () => {
 					await this.closeKept(path);
@@ -2748,7 +2771,7 @@ export class JsonlSessionStore implements SessionStore {
 				unverified = true;
 			}
 			// A rewrite that found no old entry leaves the file as it was: it holds none.
-			if (res.skippedReason === "no-legacy-entries") await recordClean(key, path, st, readStartMs);
+			if (res.skippedReason === "no-legacy-entries") await recordClean(key, path, st);
 			if (res.rewritten) {
 				tombstonedEntries += res.tombstonedEntries;
 				sessionsTouched += 1;
