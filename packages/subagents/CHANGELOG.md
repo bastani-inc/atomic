@@ -8,7 +8,7 @@
 
 ### Changed
 
-- The bundled `why` and `how` skills follow their one-file upstream versions. `why` answers from the record: it reads the commits and pull request discussions that introduced the code and each later change, cites what the authors wrote, marks its own inferences, and says what the record doesn't answer. `how` runs one read-only `codebase-analyzer` that explores and explains in a single pass, and presents its answer; it no longer has a separate critique mode. Both still load when a question matches, and `no-comments` still loads `skill://why`. They use about 40% fewer tokens for `why` and about half as many for `how`. The `teach` skill no longer asks `why` to narrow its sweep, since `why` has no sweep to narrow.
+- The bundled `why` and `how` skills follow their one-file upstream versions. `why` answers from the record: it reads the commits that introduced the code and each later change, and their pull request discussions when it can reach them (a signed-in `gh` or a GitHub MCP server), cites what the authors wrote, marks its own inferences, and says what the record doesn't answer. `how` runs one read-only `codebase-analyzer` that explores and explains in a single pass, and presents its answer; it no longer has a separate critique mode. Both still load when a question matches, and `no-comments` still loads `skill://why`. In a comparison on five questions about this repository, they used about 40% fewer tokens for `why` and about half as many for `how`. The `teach` skill no longer asks `why` to narrow its sweep, since `why` has no sweep to narrow.
 
 ### Fixed
 
