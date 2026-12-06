@@ -132,22 +132,20 @@ fn check_block_map_describes_bytes(
 	Ok(())
 }
 
-/// Clones a 4-block probe file with a hole in the image folder's volume, then requires that a pristine clone maps
-/// exactly like its source (holes included) and that rewriting one block of the clone moves exactly that block.
+/// Clones a 4-block probe file in the image folder's volume, then requires that its block map covers the whole file,
+/// that a pristine clone maps exactly like its source, and that rewriting one block of the clone moves exactly that
+/// block. Holes are not probed: some APFS volumes fill a gap a write leaves instead of keeping a hole, and every region
+/// a diff skips as a hole in both files is read back and must be zero (`check_skipped_holes_read_zero`).
 fn probe_dir_uncached(dir: &Path) -> Option<ProbeFacts> {
 	let anchor = dir.join(".blockdiff-probe");
 	let probe_len = BLOCK_SIZE * 4;
 	let src = TempOutput::create_next_to(&anchor, "probe-src").ok()?;
 	let block = |fill: u8| vec![fill; BLOCK_SIZE as usize];
-	src.file().write_all_at(&block(0x5A), 0).ok()?;
-	src.file().write_all_at(&block(0x6B), BLOCK_SIZE).ok()?;
-	src.file().write_all_at(&block(0x7C), 3 * BLOCK_SIZE).ok()?;
-	let block_map = read_extents(src.file(), src.path(), probe_len).is_ok_and(|extents| {
-		extents.iter().map(|e| e.length).sum::<u64>() == 3 * BLOCK_SIZE
-			&& !extents.iter().any(|e| {
-				e.logical_offset < 3 * BLOCK_SIZE && e.logical_offset + e.length > 2 * BLOCK_SIZE
-			})
-	});
+	for (index, fill) in [0x5Au8, 0x6B, 0x7C, 0x8D].into_iter().enumerate() {
+		src.file().write_all_at(&block(fill), index as u64 * BLOCK_SIZE).ok()?;
+	}
+	let block_map = read_extents(src.file(), src.path(), probe_len)
+		.is_ok_and(|extents| extents.iter().map(|e| e.length).sum::<u64>() == probe_len);
 	let dst = match TempOutput::clone_next_to(src.file(), &anchor, "probe-dst") {
 		Ok(dst) => dst,
 		Err(BlockdiffError::Unsupported { .. }) => {
