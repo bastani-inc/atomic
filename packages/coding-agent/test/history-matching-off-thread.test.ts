@@ -310,17 +310,17 @@ describe("history:// pattern matching off the engine thread (#7111)", () => {
 			message: unknown,
 			transfer?: readonly Transferable[],
 		) {
-			if ((message as { op?: string } | undefined)?.op === "native-lines") throw new Error("the worker refused it");
+			const op = (message as { op?: string } | undefined)?.op;
+			if (op === "native-lines" || op === "match-entries") throw new Error("the worker refused it");
 			return send.call(this, message, transfer as never);
 		});
 		try {
 			await withSlowSession(async (search) => {
 				assert.equal(await search(), SLOW_MATCHES);
 			});
-			assert.ok(
-				refused.mock.calls.some(([message]) => (message as { op?: string } | undefined)?.op === "native-lines"),
-				"the search tried a worker",
-			);
+			const tried = new Set(refused.mock.calls.map(([message]) => (message as { op?: string } | undefined)?.op));
+			assert.ok(tried.has("match-entries"), "the search tried a worker for its pages");
+			assert.ok(tried.has("native-lines"), "the search tried a worker for its slow batches");
 		} finally {
 			refused.mockRestore();
 		}
