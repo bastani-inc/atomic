@@ -458,8 +458,8 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL legacy 0.10.31 sna
 				await db.run(`DELETE FROM ${prefix}snapshot_run_refs`);
 				await db.run(`DELETE FROM ${prefix}snapshot_carried_refs`);
 
-				// 2. Background pass at nowMs: s-recent is inside the 24h quiet window, so its entry stays, and a walk
-				// that left an old entry in place deletes no blob.
+				// 2. Background pass at nowMs: its first look at s-recent keeps its entry, and a walk that left an old entry in
+				// place deletes no blob.
 				const bg1 = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs });
 				assert.equal(bg1.tombstonedEntries, 0);
 				assert.equal(bg1.deletedBlobs, 0);
@@ -478,15 +478,17 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL legacy 0.10.31 sna
 				const futureMs = nowMs + LEGACY_SWEEP_QUIET_WINDOW_MS + 7_200_000;
 				const small = await sweepLegacySnapshotsBackgroundInSql(adapter, {
 					nowMs: futureMs,
+					quietWindowMs: 0,
 					scanPageSize: 1,
 					maxScanPages: 1,
 				});
 				assert.equal(small.scannedRows, 1);
 				assert.equal(small.deletedBlobs, 0);
 
-				// 4. The rest of the walk, after the quiet window: it tombstones s-recent's chunked entry keeping its
-				// timestamp, ends clean, and deletes every blob stored more than the grace before it began.
-				const bg2 = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: futureMs });
+				// 4. The rest of the walk, which finds s-recent unchanged since the first look (here with no quiet window): it
+				// tombstones s-recent's chunked entry keeping its timestamp, ends clean, and deletes every blob stored more
+				// than the grace before it began.
+				const bg2 = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: futureMs, quietWindowMs: 0 });
 				assert.equal(bg2.tombstonedEntries, 1);
 				assert.equal(bg2.deletedBlobs, 3);
 				assert.deepEqual(
@@ -789,10 +791,16 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL legacy snapshot sw
 						await raw?.connect();
 						await raw?.query("SET search_path TO atomic");
 
+						// A first look at the session; a later look that finds it unchanged clears its old entries (here with no
+						// quiet window).
+						const look = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: now });
+						assert.equal(look.tombstonedEntries, 0);
+						const pass = () => sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: now, quietWindowMs: 0 });
+
 						// 1. The pass rewrites only the entry it selected, and deletes the blob only that entry named. The
 						// snapshot saved meanwhile keeps its entry, record, ref and blob.
 						pending.beforeTombstone = () => startSave(2, fresh);
-						const first = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: now });
+						const first = await pass();
 						await settle();
 						assert.equal(pending.beforeTombstone, undefined, "the save started inside the pass");
 						assert.equal(first.tombstonedEntries, 1);
@@ -803,26 +811,29 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL legacy snapshot sw
 						assert.equal(await store.count("sessionRefs", "seq = 2"), 1);
 						assert.deepEqual(await store.blobHashes(), [fresh]);
 
-						// 2. A day later the pass clears that entry and deletes an old blob nothing names, which the older
-						// client re-uses in a save it starts just before the delete. A 0.10.31 save waits, so the blob goes
-						// and the save stores it again; a save that lands first refreshes and pins it, and the delete keeps it.
+						// 2. The next pass finds the session changed by that save and only looks again, and then deletes an old
+						// blob nothing names, which the older client re-uses in a save it starts just before the delete. A
+						// 0.10.31 save waits, so the blob goes and the save stores it again; a save that lands first refreshes
+						// and pins it, and the delete keeps it.
 						await store.blob(reused, threeHoursAgo);
 						pending.beforeBlobDelete = () => startSave(3, reused);
-						const second = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: now + 25 * hourMs });
+						const second = await pass();
 						await settle();
 						assert.equal(pending.beforeBlobDelete, undefined, "the save started inside the blob deletion");
-						assert.equal(second.tombstonedEntries, 1);
+						assert.equal(second.tombstonedEntries, 0);
 						assert.equal(second.deletedBlobs, writer === "0.10.31" ? 1 : 0);
-						assert.equal((await store.entryAt("s", 2)).customType, LEGACY_SNAPSHOT_TOMBSTONE_TYPE);
+						assert.equal((await store.entryAt("s", 2)).type, "worktree_snapshot");
 						assert.equal((await store.entryAt("s", 3)).type, "worktree_snapshot");
 						assert.equal(await store.count("sessionRecords", "seq = 3"), 1);
 						assert.deepEqual(await store.blobHashes(), [fresh, reused].sort());
 
-						// 3. The next pass clears the newest entry too, and keeps the blobs the saves stored until their
-						// grace has passed.
-						const third = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: now + 50 * hourMs });
-						assert.equal(third.tombstonedEntries, 1);
-						assert.equal(third.deletedBlobs, 0);
+						// 3. The session changed again since that look, so the next pass looks again; the one after finds it
+						// unchanged and clears both new entries, keeping the blobs the saves stored until their grace has passed.
+						assert.equal((await pass()).tombstonedEntries, 0);
+						const fourth = await pass();
+						assert.equal(fourth.tombstonedEntries, 2);
+						assert.equal(fourth.deletedBlobs, 0);
+						assert.equal((await store.entryAt("s", 2)).customType, LEGACY_SNAPSHOT_TOMBSTONE_TYPE);
 						assert.equal((await store.entryAt("s", 3)).customType, LEGACY_SNAPSHOT_TOMBSTONE_TYPE);
 						assert.deepEqual(await store.blobHashes(), [fresh, reused].sort());
 

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { SqliteDatabase, SqliteExecutor, SqliteRow } from "../storage/database.js";
 import { dialectOf, type StorageDialect } from "../storage/dialect.js";
 import { renderStorageIdentifiers, validateStoragePrefix } from "../storage/prefix.js";
@@ -39,6 +40,11 @@ export const LEGACY_SWEEP_STATE_SOURCES = Object.freeze({
 });
 
 const LEGACY_SWEEP_STATE_PREFIX = "atomic-legacy-sweep:";
+/**
+ * The row of the sweep state that holds the background pass's first look at a session with old entries, as it is now:
+ * `watermark` is the database time of that look and `backfilled_through` the session's mark then (see `sessionMark`).
+ */
+const LEGACY_SWEEP_QUIET_PREFIX = `${LEGACY_SWEEP_STATE_PREFIX}quiet:`;
 
 /** How many old entries one page transaction replaces at most, which bounds how long it holds the write lock. */
 const LEGACY_ENTRIES_PER_TRANSACTION = 32;
@@ -53,8 +59,21 @@ interface MemorySweepState {
 	/** Where the walk in progress began; undefined when not recorded, which also starts it over. */
 	start?: number;
 	clean?: { startedAt: number; completedAt: number };
+	/** First looks at sessions with old entries, by session: the database time and the session's mark then. */
+	quiet?: Map<string, QuietLook>;
 	/** Pages of this process run one after another, as the progress row's lock orders them across processes. */
 	queue?: Promise<unknown>;
+}
+
+/** A background pass's first look at a session as it is now: the database time and the session's mark then. */
+interface QuietLook {
+	readonly at: number;
+	readonly mark: number;
+}
+
+/** A mark of `parts`: 52 bits of their SHA-256, which a database integer column and a JavaScript number both hold. */
+function markOf(parts: readonly unknown[]): number {
+	return Number.parseInt(createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 13), 16);
 }
 
 /** Where a database without the old progress table keeps the sweep's place: for the life of this process only. */
@@ -454,6 +473,26 @@ export function createLegacySqlSweepAdapter(
 		};
 	};
 
+	/** The recorded first looks at `sessionIds`, by session. */
+	const readFirstLooks = async (
+		tx: SqliteExecutor,
+		sessionIds: readonly string[],
+	): Promise<Map<string, QuietLook>> => {
+		if (sessionIds.length === 0) return new Map();
+		const rows = await tx.all<
+			SqliteRow & { source: string; watermark: number | string; backfilled_through: number | string }
+		>(
+			`SELECT source, watermark, backfilled_through FROM ${tSources} WHERE source IN (${sessionIds.map(() => "?").join(", ")})`,
+			...sessionIds.map((id) => `${LEGACY_SWEEP_QUIET_PREFIX}${id}`),
+		);
+		return new Map(
+			rows.map((row) => [
+				row.source.slice(LEGACY_SWEEP_QUIET_PREFIX.length),
+				{ at: Number(row.watermark), mark: Number(row.backfilled_through) },
+			]),
+		);
+	};
+
 	const upsertSource = async (tx: SqliteExecutor, source: string, watermark: number, through: number) => {
 		await tx.run(
 			`INSERT INTO ${tSources} (source, watermark, backfilled_through) VALUES (?, ?, ?)
@@ -472,10 +511,13 @@ export function createLegacySqlSweepAdapter(
 	const scanPage = async (
 		memory: MemorySweepState,
 		pageSize: number,
-		quietBeforeIso: string,
+		quietWindowSeconds: number,
 		maxEntries: number,
 	): Promise<LegacyCyclePage> => {
 		let nextMemory: MemorySweepState | undefined;
+		/** First looks this page records, kept in memory once it commits when the database has no progress table. */
+		const looked = new Map<string, QuietLook>();
+		let forgetLooks = false;
 		const page = await runWriteTransaction(async (tx): Promise<LegacyCyclePage> => {
 			const persisted = await tableExists(tx, dialect, tSources);
 			let state: MemorySweepState;
@@ -545,26 +587,53 @@ export function createLegacySqlSweepAdapter(
 					bySession.set(row.session_id, list);
 				}
 				const hasSessions = await tableExists(tx, dialect, tSessions);
-				const hasSegments = hasSessions && (await tableExists(tx, dialect, tForkSegments));
+				const hasSegments = await tableExists(tx, dialect, tForkSegments);
+				/**
+				 * What any write to the session, or to a fork that reads its entries, changes: each one's latest entry and the
+				 * modification time it records. A time only tells that something may have changed; it never tells how long
+				 * ago, since the machine that wrote it may keep another time than this one.
+				 */
+				const sessionMark = async (sessionId: string): Promise<number> => {
+					const readers = hasSegments
+						? await tx.all<SqliteRow & { session_id: string }>(
+								`SELECT DISTINCT session_id FROM ${tForkSegments} WHERE source_id = ? ORDER BY session_id`,
+								sessionId,
+							)
+						: [];
+					const parts: unknown[] = [];
+					for (const id of [sessionId, ...readers.map((reader) => reader.session_id)]) {
+						const last = await tx.get<SqliteRow & { seq: number | string }>(
+							`SELECT seq FROM ${tEntries} WHERE session_id = ? ORDER BY seq DESC LIMIT 1`,
+							id,
+						);
+						const own = hasSessions
+							? await tx.get<SqliteRow & { modified_at: string | null }>(
+									`SELECT modified_at FROM ${tSessions} WHERE id = ?`,
+									id,
+								)
+							: undefined;
+						parts.push(id, last === undefined ? null : Number(last.seq), own?.modified_at ?? null);
+					}
+					return markOf(parts);
+				};
+				const firstLooks = persisted
+					? await readFirstLooks(tx, [...bySession.keys()])
+					: (memory.quiet ?? new Map());
+				let lookedAt: number | undefined;
 				for (const [sessionId, sessionRows] of bySession) {
 					const legacy = await sweepTx.legacyRowsOf(sessionRows);
 					if (legacy.length === 0) continue;
-					let quiet = true;
-					if (hasSessions) {
-						const own = await tx.get<SqliteRow & { modified_at: string }>(
-							`SELECT modified_at FROM ${tSessions} WHERE id = ?`,
-							sessionId,
-						);
-						if (own !== undefined && !(own.modified_at < quietBeforeIso)) quiet = false;
-						if (quiet && hasSegments) {
-							const reader = await tx.get(
-								`SELECT 1 AS active FROM ${tForkSegments} f JOIN ${tSessions} s ON s.id = f.session_id
-									 WHERE f.source_id = ? AND s.modified_at >= ? LIMIT 1`,
-								sessionId,
-								quietBeforeIso,
-							);
-							if (reader !== undefined) quiet = false;
-						}
+					// A session is quiet once two looks, at least the quiet window apart on the database clock, find it unchanged.
+					// The first look at a session as it is now is recorded with that clock and never moved while it stays so.
+					lookedAt ??= await dbNowSeconds(tx);
+					const mark = await sessionMark(sessionId);
+					const first = firstLooks.get(sessionId);
+					let quiet = false;
+					if (first === undefined || first.mark !== mark) {
+						if (persisted) await upsertSource(tx, `${LEGACY_SWEEP_QUIET_PREFIX}${sessionId}`, lookedAt, mark);
+						else looked.set(sessionId, { at: lookedAt, mark });
+					} else {
+						quiet = lookedAt - first.at >= quietWindowSeconds;
 					}
 					if (!quiet) {
 						skipped += legacy.length;
@@ -584,6 +653,12 @@ export function createLegacySqlSweepAdapter(
 			let recordClean = false;
 			if (ended) {
 				clean = skippedInCycle === 0;
+				// A walk that left nothing in place has no session it waits to see quiet.
+				if (clean) {
+					if (persisted)
+						await tx.run(`DELETE FROM ${tSources} WHERE source LIKE ?`, `${LEGACY_SWEEP_QUIET_PREFIX}%`);
+					else forgetLooks = true;
+				}
 				// Only a walk of the whole table proves no old entry was left when it began: on SQLite a new row can
 				// take the order of a deleted newest row, behind where an earlier walk ended.
 				recordClean = clean && walkStart === 0;
@@ -644,6 +719,9 @@ export function createLegacySqlSweepAdapter(
 			memory.skipped = nextMemory.skipped;
 			memory.start = nextMemory.start;
 			if (nextMemory.clean) memory.clean = nextMemory.clean;
+			memory.quiet ??= new Map();
+			for (const [sessionId, look] of looked) memory.quiet.set(sessionId, look);
+			if (forgetLooks) memory.quiet.clear();
 		}
 		return page;
 	};
@@ -672,10 +750,10 @@ export function createLegacySqlSweepAdapter(
 			});
 		},
 
-		async scanCyclePage({ pageSize, quietBeforeIso, maxEntries }): Promise<LegacyCyclePage> {
+		async scanCyclePage({ pageSize, quietWindowSeconds, maxEntries }): Promise<LegacyCyclePage> {
 			const memory = memoryStateOf(database, prefix);
 			const turn = (memory.queue ?? Promise.resolve()).then(() =>
-				scanPage(memory, pageSize, quietBeforeIso, Math.max(1, maxEntries ?? LEGACY_ENTRIES_PER_TRANSACTION)),
+				scanPage(memory, pageSize, quietWindowSeconds, Math.max(1, maxEntries ?? LEGACY_ENTRIES_PER_TRANSACTION)),
 			);
 			memory.queue = turn.catch(() => {});
 			return turn;

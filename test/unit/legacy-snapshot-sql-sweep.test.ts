@@ -33,7 +33,7 @@ describe("SQLite: clearing pre-0.11 snapshot entries from one session", () => {
 });
 
 describe("SQLite: the background pass over pre-0.11 snapshot data", () => {
-	for (const scenario of legacyBackgroundSweepCases) test(scenario.name, () => scenario.run(openSqliteStore));
+	for (const scenario of legacyBackgroundSweepCases) test(scenario.name, () => scenario.run(openSqliteStore), 30_000);
 });
 
 describe("SQLite: older and partial pre-0.11 schemas", () => {

@@ -9,7 +9,11 @@ export const LEGACY_SNAPSHOT_TOMBSTONE_TYPE = "atomic.snapshot.removed";
  */
 export const LEGACY_SNAPSHOT_ENTRY_TYPE = "worktree_snapshot";
 
-/** Mixed-version quiet window: background sweep skips sessions modified within the last 24 hours. */
+/**
+ * Mixed-version quiet window: the background sweep replaces a session's old entries only after two of its looks, at
+ * least this long apart on the database clock, found the session unchanged. JSONL stores compare a session file's
+ * modification time with this machine's clock.
+ */
 export const LEGACY_SWEEP_QUIET_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 /** Default grace period (seconds) before Phase 2 deletes an unreferenced legacy blob row. */
@@ -87,7 +91,11 @@ export interface LegacySweepSqlAdapter {
 	readState(): Promise<LegacySweepState>;
 	scanCyclePage(options: {
 		readonly pageSize: number;
-		readonly quietBeforeIso: string;
+		/**
+		 * How long, in whole seconds of the database clock, two looks at a session must lie apart, both finding it
+		 * unchanged, before its old entries are replaced.
+		 */
+		readonly quietWindowSeconds: number;
 		/** At most this many old entries replaced in one transaction; the page ends after the last of them. */
 		readonly maxEntries?: number;
 	}): Promise<LegacyCyclePage>;
@@ -116,6 +124,10 @@ export interface LegacySqlSweepResult {
 }
 
 export interface LegacyBackgroundSweepOptions {
+	/**
+	 * JSONL stores: this machine's time, which a session file's modification time is compared with. SQL stores measure
+	 * the quiet window on the database clock between two of their own looks, and don't read it.
+	 */
 	readonly nowMs?: number;
 	readonly quietWindowMs?: number;
 	readonly graceSeconds?: number;
@@ -181,8 +193,11 @@ export async function sweepLegacySessionInSql(
 
 /**
  * One budgeted background pass over a SQL store. The pass walks the entries table in row order from where the last pass
- * stopped, a page per transaction, tombstoning old snapshot entries of sessions nobody used in the quiet window and
- * counting the ones it leaves. A walk that reaches the end without leaving any is clean: every old entry that existed
+ * stopped, a page per transaction, tombstoning old snapshot entries of sessions that stayed unchanged for the quiet window
+ * and counting the ones it leaves. A session is quiet when two looks, at least the quiet window apart on the database
+ * clock, found its latest entry, its recorded modification time, and those of the forks that read it unchanged: times
+ * the sessions record come from the clocks of the machines that wrote them, so they only ever tell that something may
+ * have changed. A walk that reaches the end without leaving any is clean: every old entry that existed
  * when it began is gone, and an older build that writes one later refreshes the blobs it names first, so blobs stored
  * at least the grace period before that walk began, and named by no record, run or carried reference, are deleted in
  * batches, each blob re-checked by its own delete. After a clean walk the next one reads only rows added since, so once
@@ -192,7 +207,6 @@ export async function sweepLegacySnapshotsBackgroundInSql(
 	sql: LegacySweepSqlAdapter,
 	options: LegacyBackgroundSweepOptions = {},
 ): Promise<LegacySqlSweepResult> {
-	const nowMs = options.nowMs ?? Date.now();
 	const quietWindowMs = options.quietWindowMs ?? LEGACY_SWEEP_QUIET_WINDOW_MS;
 	const graceSeconds = options.graceSeconds ?? LEGACY_BLOB_GRACE_SECONDS;
 	const maxBlobsPerPass = options.maxBlobsPerPass ?? 1024;
@@ -212,9 +226,9 @@ export async function sweepLegacySnapshotsBackgroundInSql(
 	let endedClean = false;
 	const touched = new Set<string>();
 	const sessionsWithTombstones = new Set<string>();
-	const quietBeforeIso = new Date(nowMs - quietWindowMs).toISOString();
+	const quietWindowSeconds = Math.max(0, Math.ceil(quietWindowMs / 1000));
 	for (let page = 0; page < maxScanPages; page += 1) {
-		const step = await timed(() => sql.scanCyclePage({ pageSize: scanPageSize, quietBeforeIso, maxEntries }));
+		const step = await timed(() => sql.scanCyclePage({ pageSize: scanPageSize, quietWindowSeconds, maxEntries }));
 		scannedRows += step.scannedRows;
 		tombstonedEntries += step.tombstonedEntries;
 		for (const id of step.touchedSessionIds) touched.add(id);

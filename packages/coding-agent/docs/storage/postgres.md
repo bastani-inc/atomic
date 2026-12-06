@@ -114,7 +114,7 @@ Running `atomic storage migrate` on an already up-to-date database is a no-op.
 
 ### Pre-0.11.0 snapshot cleanup compatibility {#enable-faster-worktree-snapshot-cleanup}
 
-Existing PostgreSQL databases upgraded from Atomic 0.10.x—including databases where an earlier Atomic enabled the retired `--snapshot-cleanup` mode—continue working without changes for normal session writes and lazy cleanup of pre-0.11.0 snapshot data (old `worktree_snapshot` entries are replaced in place with tombstones after a session's first prompt, and unreferenced legacy blobs sweep in the background after a 24-hour quiet window). Worktree snapshots stay off by default after upgrading until you configure `snapshots.storage` and turn them on.
+Existing PostgreSQL databases upgraded from Atomic 0.10.x—including databases where an earlier Atomic enabled the retired `--snapshot-cleanup` mode—continue working without changes for normal session writes and lazy cleanup of pre-0.11.0 snapshot data (old `worktree_snapshot` entries are replaced in place with tombstones after a session's first prompt, and unreferenced legacy blobs sweep in the background once a session has stayed unchanged for 24 hours, measured on the database server's clock between two looks, so older clients on machines with other clocks never lose a session they are using). Worktree snapshots stay off by default after upgrading until you configure `snapshots.storage` and turn them on.
 
 ### Share one database between teams
 
