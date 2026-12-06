@@ -524,8 +524,12 @@ export function ownerTaskViewSource(store: OwnerTaskStore): TaskViewSource {
 		taskDetailText(id, signal) {
 			const task = lease(id);
 			if (!task.ok) return {};
-			const place = store.supervisor.commandSlotPlace(task.value);
-			if (place) return { queued: queuedReason(place) };
+			// A shell command still waiting for a free command slot: why it waits is all there is to read.
+			const record = store.getTask(id);
+			if (record?.kind === "command" && record.execution.kind === "queued") {
+				const place = store.supervisor.commandSlotPlace(task.value);
+				if (place) return { queued: queuedReason(place) };
+			}
 			const source = taskTranscriptSource(task.value);
 			if (source.ok) {
 				const { session, inheritedThroughId } = source.value;
