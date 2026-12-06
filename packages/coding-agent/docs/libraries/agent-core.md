@@ -260,7 +260,7 @@ const agent = new Agent({
   // Queue drain modes: "one-at-a-time" (default) or "all"
   steeringMode: "one-at-a-time",
   followUpMode: "one-at-a-time",
-  // Optional predicate moving matching queued messages ahead
+  // Optional predicate that moves matching queued messages first
   prioritizeQueuedMessage: (message) => message.role === "system",
 
   // Session ID for provider prompt caching
@@ -275,7 +275,7 @@ const agent = new Agent({
   // Dynamic API key resolution (for expiring OAuth tokens; must not throw)
   getApiKey: async (provider) => refreshToken(provider),
 
-  // Transport ("auto", "sse", or "websocket"), retry cap, and hooks
+  // Transport ("auto" default, "sse", "websocket"), retries, and hooks
   transport: "auto",
   maxRetryDelayMs: 60_000,
   onPayload: (payload, _model) => payload,
