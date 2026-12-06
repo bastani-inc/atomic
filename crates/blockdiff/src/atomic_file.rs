@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::BlockdiffError;
+use crate::output_folder::checked_output_folder;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -24,6 +25,9 @@ pub struct TempOutput {
 	unnamed: bool,
 	file: Option<File>,
 	persisted: bool,
+	/// The real path of the folder the output is written in, as [`checked_output_folder`] checked it; every step
+	/// after the check, publishing included, goes through this path.
+	folder: PathBuf,
 }
 
 impl TempOutput {
@@ -33,25 +37,34 @@ impl TempOutput {
 	/// files behind; falls back to a unique mode-0600 `O_CREAT | O_EXCL` file and reaps stale
 	/// sibling `.blockdiff-*-<pid>-*.tmp` files whose owner process has exited.
 	pub fn create_next_to(final_path: &Path, tag: &str) -> Result<Self, BlockdiffError> {
-		let parent = parent_dir_of(final_path);
-		check_output_folder(parent, final_path)?;
-		reap_stale_siblings(parent);
+		let folder = checked_output_folder(final_path)?;
+		reap_stale_siblings(&folder);
 
 		#[cfg(target_os = "linux")]
 		{
-			if let Some(file) = try_open_o_tmpfile(parent) {
-				let label = parent.join(format!(".blockdiff-{tag}-tmpfile"));
-				return Ok(Self { path: label, unnamed: true, file: Some(file), persisted: false });
+			if let Some(file) = try_open_o_tmpfile(&folder) {
+				let label = folder.join(format!(".blockdiff-{tag}-tmpfile"));
+				return Ok(Self {
+					path: label,
+					unnamed: true,
+					file: Some(file),
+					persisted: false,
+					folder,
+				});
 			}
 		}
 
-		Self::create_named_next_to(final_path, tag)
+		Self::create_named_in(folder, tag)
 	}
 
 	/// Creates a named unique mode-0600 file in the same directory as `final_path` with `O_CREAT | O_EXCL`.
+	#[cfg(test)]
 	pub fn create_named_next_to(final_path: &Path, tag: &str) -> Result<Self, BlockdiffError> {
-		let parent = parent_dir_of(final_path);
-		check_output_folder(parent, final_path)?;
+		Self::create_named_in(checked_output_folder(final_path)?, tag)
+	}
+
+	fn create_named_in(folder: PathBuf, tag: &str) -> Result<Self, BlockdiffError> {
+		let parent = folder.as_path();
 		let pid = std::process::id();
 
 		for _ in 0..128 {
@@ -72,6 +85,7 @@ impl TempOutput {
 						unnamed: false,
 						file: Some(file),
 						persisted: false,
+						folder,
 					});
 				},
 				Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -92,7 +106,7 @@ impl TempOutput {
 
 	/// Creates the temporary file as an APFS clone of `source`, sharing all of its blocks until either file is written,
 	/// owned by this process with mode 0600, beside `final_path`, as [`TempOutput::create_next_to`] creates a file there,
-	/// and in the same folders only (see [`check_output_folder`]). The clone is made under a new name that fails when
+	/// and in the same folders only (see [`checked_output_folder`]). The clone is made under a new name that fails when
 	/// taken, made writable through a descriptor opened without following links, and reopened for writing only as that
 	/// same file. Returns `Unsupported` where the volume can't clone (another volume, or a file system without clones),
 	/// so the caller copies instead.
@@ -110,8 +124,8 @@ impl TempOutput {
 		/// `<sys/clonefile.h>`: the clone is owned by the caller, not by the source's owner.
 		const CLONE_NOOWNERCOPY: u32 = 0x0002;
 
-		let parent = parent_dir_of(final_path);
-		check_output_folder(parent, final_path)?;
+		let folder = checked_output_folder(final_path)?;
+		let parent = folder.as_path();
 		reap_stale_siblings(parent);
 		let pid = std::process::id();
 		for _ in 0..128 {
@@ -174,7 +188,7 @@ impl TempOutput {
 			return match opened {
 				Ok(file) => {
 					let _ = file.try_lock();
-					Ok(Self { path: candidate, file: Some(file), persisted: false })
+					Ok(Self { path: candidate, file: Some(file), persisted: false, folder })
 				},
 				Err(err) => {
 					let _ = std::fs::remove_file(&candidate);
@@ -232,6 +246,10 @@ impl TempOutput {
 	where
 		F: FnOnce(&mut File, &Path) -> Result<Option<String>, BlockdiffError>,
 	{
+		// Published in the folder checked when this output was created, under `final_path`'s name.
+		let final_path = &self.folder.join(final_path.file_name().ok_or_else(|| {
+			BlockdiffError::invalid_input(format!("'{}' doesn't name a file", final_path.display()))
+		})?);
 		let mut file = self.file.take().expect("TempOutput file still open before persist");
 		#[cfg(unix)]
 		{
@@ -519,37 +537,6 @@ fn link_o_tmpfile_into_place(file: &File, final_path: &Path) -> Result<(), Block
 		format!("Failed to allocate staging link in '{}'", parent.display()),
 		io::Error::new(io::ErrorKind::AlreadyExists, "exhausted staging link attempts"),
 	))
-}
-
-/// Refuses `parent`, the folder the output `final_path` is written in, when other accounts can write it and it isn't
-/// sticky. Every output is made under a temporary name in that folder and published, or removed, by name: in such a
-/// folder another account could rename or replace those files between the steps. In a sticky folder, such as `/tmp`,
-/// only an entry's owner can rename or remove it, and a folder only its owner (and group) can write is the owner's
-/// to manage, as for `cp`. Snapshot callers check their folders further (owner, ACL entries and the folders above).
-/// The folder is read as every later step reaches it, links followed. Windows relies on the exclusive create and the
-/// checks of the file opened.
-#[cfg(unix)]
-fn check_output_folder(parent: &Path, final_path: &Path) -> Result<(), BlockdiffError> {
-	use std::os::unix::fs::MetadataExt;
-
-	let mode = std::fs::metadata(parent)
-		.map_err(|err| {
-			BlockdiffError::io(format!("Failed to check folder '{}'", parent.display()), err)
-		})?
-		.mode();
-	if mode & 0o002 != 0 && mode & 0o1000 == 0 {
-		return Err(BlockdiffError::UnsafeOutputFolder {
-			folder: parent.to_path_buf(),
-			output: final_path.to_path_buf(),
-			mode: mode & 0o7777,
-		});
-	}
-	Ok(())
-}
-
-#[cfg(not(unix))]
-fn check_output_folder(_parent: &Path, _final_path: &Path) -> Result<(), BlockdiffError> {
-	Ok(())
 }
 
 pub fn parent_dir_of(path: &Path) -> &Path {

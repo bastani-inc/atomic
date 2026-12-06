@@ -20,9 +20,10 @@ pub enum BlockdiffError {
 	BaseHashMismatch { expected: String, actual: String },
 	/// A source file has unsafe or unsupported extent flags (for example `DELALLOC` or `DATA_INLINE`).
 	UnsafeFileState { offset: u64, flag: &'static str, message: &'static str },
-	/// The folder an output is written in can be changed by other accounts and isn't sticky (`mode` has `o+w` and no
-	/// sticky bit), so another account could rename or replace the output's temporary file there.
-	UnsafeOutputFolder { folder: PathBuf, output: PathBuf, mode: u32 },
+	/// Another account could rename or replace the output's temporary file or the output: `folder`, the folder it is
+	/// written in or one above it, breaks the output-folder rule. `problem` says how (for example "can be changed by
+	/// other accounts (mode 0777) and isn't sticky"), and `fix`, when there is one, the command that fixes it.
+	UnsafeOutputFolder { folder: PathBuf, output: PathBuf, problem: String, fix: Option<String> },
 	/// Invalid arguments supplied by the caller.
 	InvalidInput { reason: String },
 	/// Another handle has a file open in a way that stops the operation, such as writing a file to be cloned.
@@ -89,14 +90,22 @@ impl fmt::Display for BlockdiffError {
 			Self::UnsafeFileState { offset, flag, message } => {
 				write!(f, "Unsafe file state: extent at offset {offset:#x} has {flag} flag. {message}.")
 			},
-			Self::UnsafeOutputFolder { folder, output, mode } => write!(
-				f,
-				"'{}' can be changed by other accounts (mode {mode:04o}) and isn't sticky, so Atomic won't write '{}' \
-				 there; choose another folder or run: chmod o-w {}",
-				folder.display(),
-				output.display(),
-				shell_word(&folder.to_string_lossy())
-			),
+			Self::UnsafeOutputFolder { folder, output, problem, fix } => {
+				write!(
+					f,
+					"Atomic won't write '{}': the folder '{}' {problem}, so another account could move or replace the \
+					 files Atomic writes under it. ",
+					output.display(),
+					folder.display()
+				)?;
+				match fix {
+					Some(fix) => write!(f, "Fix it with: {fix}, or choose another folder."),
+					None => write!(
+						f,
+						"Choose a folder you own instead, in folders that you or root own all the way up."
+					),
+				}
+			},
 			Self::InvalidInput { reason } => write!(f, "Invalid input: {reason}"),
 			Self::InUse { reason } => write!(f, "In use: {reason}"),
 			Self::Io { context, source } => write!(f, "{context}: {source}"),
@@ -105,7 +114,8 @@ impl fmt::Display for BlockdiffError {
 }
 
 /// `value` as one POSIX shell word: bare when that is safe, otherwise single-quoted.
-fn shell_word(value: &str) -> String {
+#[cfg(unix)]
+pub(crate) fn shell_word(value: &str) -> String {
 	if !value.is_empty()
 		&& value.chars().all(|c| c.is_ascii_alphanumeric() || "_./:@=+-".contains(c))
 	{
