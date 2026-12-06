@@ -370,9 +370,16 @@ function parseGenerationValue(args: readonly string[], index: number, flag: stri
 	return Number(raw);
 }
 
-/** An error's human line: `Error (code): message`, or `Error: message` for an error without a stable code. */
+/**
+ * An error's human line: `Error (code): message`, or `Error: message` for an error without a stable code. Storage and
+ * settings errors carry their code in their own message (`summary (code). hint`); the line names it once, in front.
+ */
 function errorLine(code: string, message: string): string {
-	return code === "error" ? `Error: ${message}` : `Error (${code}): ${message}`;
+	if (code === "error") return `Error: ${message}`;
+	const marker = ` (${code})`;
+	const at = message.indexOf(marker);
+	const text = at === -1 ? message : message.slice(0, at) + message.slice(at + marker.length);
+	return `Error (${code}): ${text}`;
 }
 
 function errorPayload(error: unknown): Record<string, unknown> & { readonly code: string; readonly message: string } {
@@ -903,7 +910,7 @@ async function runSnapshotsSubcommand(
 			`Fix that, then run \`${mount}\`.`;
 		const code = unmounted.error?.code ?? unmounted.why;
 		if (asJson) out(cliJson({ ...forked, error: { code, message } }));
-		else errOut(`Error (${code}): ${message}`);
+		else errOut(errorLine(code, message));
 		return 1;
 	};
 
@@ -1994,7 +2001,7 @@ async function runSnapshotsSubcommand(
 			if (report.writtenWhileDetached) errOut(`Warning: ${writtenWhileDetachedNotice(report.writtenWhileDetached)}`);
 			return 0;
 		}
-		errOut(`Error (${report.error.code}): ${cliText(report.error.message)}`);
+		errOut(errorLine(report.error.code, cliText(report.error.message)));
 		return 1;
 	}
 
@@ -2285,7 +2292,7 @@ async function runSnapshotsSubcommand(
 			}
 			errOut(
 				report.status === "conversation-only"
-					? `Error (${report.error?.code ?? report.why}): ${cliText(report.message)}`
+					? errorLine(report.error?.code ?? report.why, cliText(report.message))
 					: `Rollback status: ${report.status}`,
 			);
 			return 1;
@@ -2700,7 +2707,7 @@ async function runSnapshotsSubcommand(
 				out(`no snapshots found${report.chain ? ` for chain ${report.chain}` : ""}`);
 				return 0;
 			case "conversation-only":
-				errOut(`Error (${report.error?.code ?? report.why}): ${cliText(report.message)}`);
+				errOut(errorLine(report.error?.code ?? report.why, cliText(report.message)));
 				return 1;
 		}
 	}

@@ -112,9 +112,18 @@ const THROWN_REFUSALS = [
 	{
 		code: "credentials-missing",
 		message: "No AWS/S3 credentials found for s3://bucket/prefix (credentials-missing).",
+		line: "No AWS/S3 credentials found for s3://bucket/prefix.",
 	},
-	{ code: "access-denied", message: "Storage refused the request (access-denied)." },
-	{ code: "unreachable", message: "Snapshot storage could not be reached (unreachable)." },
+	{
+		code: "access-denied",
+		message: "Storage refused the request (access-denied).",
+		line: "Storage refused the request.",
+	},
+	{
+		code: "unreachable",
+		message: "Snapshot storage could not be reached (unreachable).",
+		line: "Snapshot storage could not be reached.",
+	},
 	{ code: "restore-incomplete", message: "An earlier restore of this worktree did not finish." },
 	{
 		code: "target-not-empty",
@@ -126,7 +135,12 @@ const THROWN_REFUSALS = [
 /** Every reason a restore can come back conversation-only instead of restoring. */
 const REPORTED_REFUSALS = [
 	{ why: "snapshots-off", code: undefined, message: "Worktree snapshots are turned off." },
-	{ why: "no-storage", code: "no-storage", message: "No snapshot storage is set (no-storage)." },
+	{
+		why: "no-storage",
+		code: "no-storage",
+		message: "No snapshot storage is set (no-storage).",
+		line: "No snapshot storage is set.",
+	},
 	{ why: "os-mismatch", code: "os-mismatch", message: "This worktree snapshot was created on darwin." },
 	{ why: "kept", code: undefined, message: "The local image was kept because it has unsaved changes." },
 ] as const;
@@ -193,7 +207,9 @@ describe("atomic snapshots restore and rollback refusals", () => {
 				const plain = await run(command);
 				assert.equal(plain.code, 1);
 				assert.equal(plain.stdout, "");
-				assert.equal(plain.stderr, `Error (${refusal.code}): ${expected}`);
+				// The human line names the code once, in front; a message that carries its own code drops it.
+				const shown = onCommandLine[command[0]!]!("line" in refusal ? refusal.line : refusal.message);
+				assert.equal(plain.stderr, `Error (${refusal.code}): ${shown}`);
 				assert.doesNotMatch(plain.stderr, /force: true/u);
 
 				const json = await run([...command, "--json"]);
@@ -387,7 +403,10 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			};
 			const plain = await run(["restore", "--chain", "c1"]);
 			assert.equal(plain.code, 1);
-			assert.equal(plain.stderr, `Error (${refusal.code ?? refusal.why}): ${refusal.message}`);
+			assert.equal(
+				plain.stderr,
+				`Error (${refusal.code ?? refusal.why}): ${"line" in refusal ? refusal.line : refusal.message}`,
+			);
 			assert.doesNotMatch(plain.stderr, /\n\s+at /);
 
 			const json = await run(["restore", "--chain", "c1", "--json"]);
