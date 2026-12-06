@@ -65,7 +65,7 @@ Options:
                     folder, or an earlier smoke's --out, which the smoke empties first
   --children N      Background subagents to keep running, 1-200 (default 20)
   --minutes N       Length of the run in minutes, 6-120 (default 10)
-  --seed N          Seed for the imported history and the model's choices (default 1)
+  --seed N          Seed for the imported history and the model's choices, 0-2147483647 (default 1)
   --keep            Keep the run's temporary folder (the Atomic home and the imported sessions)
   -h, --help        Show this help
 `;
@@ -114,7 +114,7 @@ function parseOptions(argv: readonly string[]): Options | "help" {
 		out: resolve(out),
 		children: integer("children", 20, 1, 200),
 		minutes: integer("minutes", 10, 6, 120),
-		seed: integer("seed", 1, 0, 2 ** 31),
+		seed: integer("seed", 1, 0, 2 ** 31 - 1),
 		keep,
 	};
 }
@@ -426,9 +426,10 @@ const pty = startPty({
 });
 screen.onReply((data) => pty.write(data));
 let exited: { code: number | null } | undefined;
+let stopping = false;
 void pty.exited.then((code) => {
 	exited = { code };
-	log(`atomic exited with ${code}`);
+	if (!stopping) log(`atomic exited early with status ${code}`);
 });
 
 const KEY = { enter: "\r", clearLine: "\x15" } as const;
@@ -523,6 +524,12 @@ try {
 			intercomFaults: server.faults,
 			totals: server.totals,
 		});
+		const live = server.liveChildren(60_000);
+		const searchesFinished = windows.reduce((sum, w) => sum + w.searchDone.length, 0);
+		log(
+			`minute ${minute}/${options.minutes}: ${live} subagent${live === 1 ? "" : "s"} live, ` +
+				`${server.totals.shells} shells, ${searchesFinished} searches finished`,
+		);
 		if (relaunch.count > 0 && relaunch.oldestMs > 120_000) {
 			pty.write(KEY.clearLine);
 			pty.write(NUDGE_PROMPT);
@@ -544,6 +551,8 @@ const endedAt = Date.now();
 const exitedEarly = exited;
 
 clearInterval(sampler);
+stopping = true;
+if (exitedEarly === undefined) log("stopping Atomic: the run has ended");
 pty.kill();
 await Promise.race([pty.exited, sleep(5000)]);
 await server.close();

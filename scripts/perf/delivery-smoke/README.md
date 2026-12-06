@@ -36,7 +36,7 @@ You need:
      --out /tmp/atomic-smoke-out
    ```
 
-   The run takes about 11 minutes. It prints its progress, then one line for each check.
+   The run takes about 11 minutes. It prints a progress line each minute, then one line for each check.
 
 4. Confirm that the smoke passed:
 
