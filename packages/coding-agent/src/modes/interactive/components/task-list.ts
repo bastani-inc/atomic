@@ -62,7 +62,8 @@ function statusRank(task: TaskRecord): number {
 /**
  * Sections list running work first, then stopping, queued, failed, cancelled and completed tasks.
  * Within a status, the latest launch comes first; settled tasks use the latest settlement when known,
- * and fall back to launch order when their settlement sequences tie.
+ * and fall back to launch order when their settlement sequences tie. Queued tasks come in the order they start:
+ * the earliest launch first.
  */
 export function taskListSections(
 	tasks: readonly TaskRecord[],
@@ -76,7 +77,11 @@ export function taskListSections(
 			return settledB > settledA ? 1 : -1;
 		return (launchOrder.get(b.ref.taskId) ?? 0) - (launchOrder.get(a.ref.taskId) ?? 0);
 	};
-	const ordered = [...tasks].sort((a, b) => statusRank(a) - statusRank(b) || newerFirst(a, b));
+	const ordered = [...tasks].sort(
+		(a, b) =>
+			statusRank(a) - statusRank(b) ||
+			(a.execution.kind === "queued" && b.execution.kind === "queued" ? -newerFirst(a, b) : newerFirst(a, b)),
+	);
 	return (["agent", "command"] as const).flatMap((kind) => {
 		const selected = ordered.filter((task) => task.kind === kind);
 		return selected.length ? [{ title: kind === "agent" ? "Agents" : "Shells", tasks: selected }] : [];

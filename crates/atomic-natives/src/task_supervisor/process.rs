@@ -134,6 +134,10 @@ pub struct CommandResourceOptions {
 	pub termination_grace_ms: Option<f64>,
 	pub keep_background_on_exit: Option<bool>,
 	pub retain_record_on_start: Option<bool>,
+	/// Admit the command without starting it: it stays queued, with no process and no worker thread, until
+	/// `releaseCommandTask` starts it or it is cancelled. The host's shell-command slots use it to queue launches over
+	/// their limit (#7111).
+	pub defer_start: Option<bool>,
 }
 
 pub(super) struct CommandTask {
@@ -147,6 +151,8 @@ pub(super) struct CommandTask {
 	setup_changed: Condvar,
 	worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 	finished: AtomicBool,
+	/// Admitted with `defer_start` and not started yet: no worker, no process, no setup to wait for.
+	deferred: AtomicBool,
 	#[cfg(unix)]
 	retained: Mutex<Option<FailedProcess>>,
 	#[cfg(unix)]
@@ -176,6 +182,13 @@ pub(super) struct CommandTask {
 }
 impl CommandTask {
 	/// Tells the worker that something it acts on changed: queued input, a resize, a stop or the background flag.
+	/// A deferred command that settled without starting (cancelled, or its owner closed): nothing will run for it.
+	pub(super) fn settle_unstarted(&self) {
+		if self.deferred.swap(false, Ordering::AcqRel) {
+			self.output.lock().unwrap_or_else(std::sync::PoisonError::into_inner).settle();
+			self.finished.store(true, Ordering::Release);
+		}
+	}
 	pub(super) fn wake(&self) {
 		#[cfg(unix)]
 		if let Some(wake) = self.wake.lock().unwrap().as_ref() {
@@ -344,6 +357,10 @@ impl Actor {
 				state.owners[oi].tasks[existing].held = true;
 			}
 			drop(state);
+			// A deferred command has no setup until it is released.
+			if command.deferred.load(Ordering::Acquire) {
+				return Ok(lease);
+			}
 			if let Err(error) = command.await_setup() {
 				if options.retain_record_on_start == Some(true) {
 					let _ = self.release_record(&lease);
@@ -374,6 +391,7 @@ impl Actor {
 			byte_count: "0".into(),
 			omitted_ranges: vec![],
 		};
+		let deferred = options.defer_start == Some(true);
 		let command = Arc::new(CommandTask {
 			intent: intent.clone(),
 			options: options.clone(),
@@ -394,6 +412,7 @@ impl Actor {
 			setup_changed: Condvar::new(),
 			worker: Mutex::new(None),
 			finished: AtomicBool::new(false),
+			deferred: AtomicBool::new(deferred),
 			#[cfg(unix)]
 			retained: Mutex::new(None),
 			#[cfg(unix)]
@@ -454,7 +473,8 @@ impl Actor {
 				parent_task_id: None,
 			},
 			record: record.clone(),
-			claimed: true,
+			// A deferred command is claimed when it is released, so a cancel before then settles it at once.
+			claimed: !deferred,
 			finishing: false,
 			directory_tail: false,
 			activities: VecDeque::new(),
@@ -467,6 +487,47 @@ impl Actor {
 		});
 		state.emit(oi, Some(reference.task_id), TaskEvent::TaskAdmitted { task: record });
 		drop(state);
+		if deferred {
+			return Ok(TaskLease { cap });
+		}
+		self.spawn_command_worker(&cap, &command);
+		let lease = TaskLease { cap };
+		if let Err(error) = command.await_setup() {
+			if options.retain_record_on_start == Some(true) {
+				let _ = self.release_record(&lease);
+			}
+			return Err(error);
+		}
+		Ok(lease)
+	}
+	/// Starts a command admitted with `defer_start`: its worker spawns the process as for one started at once. Refused
+	/// with `RunnerUnavailable` for a command that is not deferred, already released, cancelled or settled, and with
+	/// `OwnerClosing` once its owner closes. Returns once the worker is spawned; a setup failure settles the task.
+	pub(super) fn release_command(self: &Arc<Self>, task: &TaskLease) -> Door<()> {
+		let command = {
+			let mut state = self.state.lock().unwrap();
+			let (oi, ti) = state.task(self.id, &task.cap, "UnknownTask")?;
+			if state.closing || state.owners[oi].state != "open" {
+				return Err(fail("OwnerClosing"));
+			}
+			let t = &mut state.owners[oi].tasks[ti];
+			let Some(command) = t.command.clone() else {
+				return Err(fail("RunnerUnavailable"));
+			};
+			if t.claimed
+				|| t.cancel_cause.is_some()
+				|| !matches!(t.record.execution, Execution::Queued {})
+				|| !command.deferred.swap(false, Ordering::AcqRel)
+			{
+				return Err(fail("RunnerUnavailable"));
+			}
+			t.claimed = true;
+			command
+		};
+		self.spawn_command_worker(&task.cap, &command);
+		Ok(())
+	}
+	fn spawn_command_worker(self: &Arc<Self>, cap: &Cap, command: &Arc<CommandTask>) {
 		let actor = self.clone();
 		let resource = command.clone();
 		let runner = RunnerLease { cap: cap.clone() };
@@ -491,20 +552,10 @@ impl Actor {
 					*slot = Some(worker);
 				}
 			},
-			Err(error) => self.command_spawn_failed(
-				&RunnerLease { cap: cap.clone() },
-				&command,
-				error.to_string(),
-			),
+			Err(error) => {
+				self.command_spawn_failed(&RunnerLease { cap: cap.clone() }, command, error.to_string())
+			},
 		}
-		let lease = TaskLease { cap };
-		if let Err(error) = command.await_setup() {
-			if options.retain_record_on_start == Some(true) {
-				let _ = self.release_record(&lease);
-			}
-			return Err(error);
-		}
-		Ok(lease)
 	}
 	fn command_spawn_failed(&self, runner: &RunnerLease, command: &CommandTask, message: String) {
 		let _ = self.runner_outcome(
@@ -2035,6 +2086,127 @@ mod tests {
 		store.background();
 		store.append(b"later");
 		assert!(!marker.exists(), "entropy failure executed command");
+	}
+	fn deferred() -> CommandResourceOptions {
+		CommandResourceOptions { defer_start: Some(true), ..CommandResourceOptions::default() }
+	}
+	fn marker_path(actor: &Actor, name: &str) -> std::path::PathBuf {
+		std::env::temp_dir().join(format!(
+			"atomic-deferred-{name}-{}-{}",
+			std::process::id(),
+			actor.id
+		))
+	}
+	// #7111: a launch over the host's shell-command limit is admitted queued and runs nothing until it is released.
+	#[cfg(unix)]
+	#[test]
+	fn a_deferred_command_stays_queued_and_runs_nothing_until_released() {
+		let (actor, owner) = command_owner();
+		let marker = marker_path(&actor, "release");
+		let _ = std::fs::remove_file(&marker);
+		let lease = actor
+			.start_command_configured(
+				&owner,
+				pipe_intent(&format!("printf ran > '{}'; echo done", marker.display())),
+				"deferred".into(),
+				deferred(),
+			)
+			.unwrap();
+		std::thread::sleep(Duration::from_millis(200));
+		let record = actor.snapshot(&owner).unwrap().tasks[0].clone();
+		assert!(matches!(record.execution, Execution::Queued {}), "{record:?}");
+		assert!(!marker.exists(), "a deferred command ran before it was released");
+		// Launching the same operation again returns the same queued task at once.
+		let again = actor
+			.start_command_configured(
+				&owner,
+				pipe_intent(&format!("printf ran > '{}'; echo done", marker.display())),
+				"deferred".into(),
+				deferred(),
+			)
+			.unwrap();
+		assert_eq!(again.cap, lease.cap);
+		actor.release_command(&lease).unwrap();
+		let record = settled_record(&actor, &owner);
+		assert!(
+			matches!(&record.execution, Execution::Settled { result: TaskResult::Completed { .. } }),
+			"{record:?}"
+		);
+		assert!(marker.exists(), "the released command did not run");
+		let _ = std::fs::remove_file(&marker);
+		assert_eq!(
+			actor.release_command(&lease).err().map(|error| error.code),
+			Some("RunnerUnavailable".into()),
+			"a command is released once"
+		);
+	}
+	#[cfg(unix)]
+	#[test]
+	fn a_deferred_command_cancelled_before_release_settles_cancelled_without_running() {
+		let (actor, owner) = command_owner();
+		let marker = marker_path(&actor, "cancel");
+		let _ = std::fs::remove_file(&marker);
+		let lease = actor
+			.start_command_configured(
+				&owner,
+				pipe_intent(&format!("printf ran > '{}'", marker.display())),
+				"deferred-cancel".into(),
+				deferred(),
+			)
+			.unwrap();
+		actor.cancel(&lease, CancelCause::User).unwrap();
+		let record = settled_record(&actor, &owner);
+		assert!(
+			matches!(&record.execution, Execution::Settled { result: TaskResult::Cancelled { .. } }),
+			"{record:?}"
+		);
+		assert!(matches!(record.cleanup, Cleanup::Reaped {}));
+		assert_eq!(
+			actor.release_command(&lease).err().map(|error| error.code),
+			Some("RunnerUnavailable".into()),
+			"a cancelled command cannot be released"
+		);
+		std::thread::sleep(Duration::from_millis(200));
+		assert!(!marker.exists(), "a cancelled deferred command ran");
+		let command = actor.state.lock().unwrap().owners[0].tasks[0].command.clone().unwrap();
+		assert!(
+			command.join_until(Instant::now() + Duration::from_millis(100)),
+			"its worker counts as done"
+		);
+	}
+	#[cfg(unix)]
+	#[test]
+	fn closing_an_owner_settles_its_deferred_commands_without_running_them() {
+		let (actor, owner) = command_owner();
+		let marker = marker_path(&actor, "close");
+		let _ = std::fs::remove_file(&marker);
+		let lease = actor
+			.start_command_configured(
+				&owner,
+				pipe_intent(&format!("printf ran > '{}'", marker.display())),
+				"deferred-close".into(),
+				deferred(),
+			)
+			.unwrap();
+		actor.begin_close(&owner).unwrap();
+		let receipt = actor
+			.close_receipt(&owner)
+			.unwrap()
+			.expect("an owner with only a deferred command closes at once");
+		assert!(
+			matches!(
+				&receipt.tasks[0].execution,
+				Execution::Settled { result: TaskResult::Cancelled { .. } }
+			),
+			"{:?}",
+			receipt.tasks[0].execution
+		);
+		assert_eq!(
+			actor.release_command(&lease).err().map(|error| error.code),
+			Some("OwnerClosing".into())
+		);
+		std::thread::sleep(Duration::from_millis(200));
+		assert!(!marker.exists(), "a deferred command ran after its owner closed");
 	}
 	fn command_owner() -> (Arc<Actor>, OwnerLease) {
 		let actor = Actor::new();

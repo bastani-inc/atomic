@@ -9,6 +9,7 @@ import type {
 	ThinkingBudgetsSettings,
 } from "./settings-types.ts";
 import type { ShellEnvironmentPolicy } from "./shell-environment-policy.ts";
+import type { CommandSlotSettings } from "./tasks/command-slots.ts";
 
 interface SettingsManagerResourceAccessors {
 	getHideThinkingBlock(): boolean;
@@ -33,6 +34,8 @@ interface SettingsManagerResourceAccessors {
 	getTaskHeartbeatMs(): number;
 	/** Whether a heartbeat arriving after an interrupt starts a turn in the idle chat. */
 	getTaskHeartbeatWakesIdleSession(): boolean;
+	/** `tasks.maxShellCommands` and `tasks.maxShellCommandsPerSession` when set to whole numbers of at least 1. */
+	getTaskCommandSlotSettings(): CommandSlotSettings;
 	getNpmCommand(): string[] | undefined;
 	setNpmCommand(command: string[] | undefined): void;
 	getCollapseChangelog(): boolean;
@@ -160,6 +163,18 @@ const resourceAccessors: SettingsManagerResourceAccessors = {
 		return typeof value === "number" && Number.isFinite(value) && (value === 0 || value >= 60_000)
 			? value
 			: SETTINGS_DEFAULTS.tasks.heartbeatMs;
+	},
+
+	getTaskCommandSlotSettings() {
+		const tasks = settingsInternals(this).settings.tasks;
+		const whole = (value: unknown) =>
+			typeof value === "number" && Number.isSafeInteger(value) && value >= 1 ? value : undefined;
+		const maxShellCommands = whole(tasks?.maxShellCommands);
+		const maxShellCommandsPerSession = whole(tasks?.maxShellCommandsPerSession);
+		return {
+			...(maxShellCommands === undefined ? {} : { maxShellCommands }),
+			...(maxShellCommandsPerSession === undefined ? {} : { maxShellCommandsPerSession }),
+		};
 	},
 
 	getTaskHeartbeatWakesIdleSession() {

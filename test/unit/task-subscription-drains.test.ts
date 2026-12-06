@@ -7,7 +7,6 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import * as native from "@bastani/atomic-natives";
 import { test, vi } from "vitest";
-import { MAX_LIVE_COMMANDS } from "../../packages/coding-agent/src/core/tasks/command-capacity.js";
 import type * as C from "../../packages/coding-agent/src/core/tasks/contracts.js";
 import { FINISHED_TASK_RETENTION } from "../../packages/coding-agent/src/core/tasks/eviction-error.js";
 import {
@@ -93,8 +92,6 @@ test.runIf(process.platform !== "win32")(
 		try {
 			let started = 0;
 			while (started < COMMANDS) {
-				// A session runs at most MAX_LIVE_COMMANDS commands at once: on a busy machine, earlier rounds may still run.
-				await until(() => started - settled.length <= MAX_LIVE_COMMANDS - ROUND);
 				const round = await Promise.all(
 					Array.from({ length: Math.min(ROUND, COMMANDS - started) }, (_, index) =>
 						start(index % 3 === 0 ? "sleep 0.02" : "true"),

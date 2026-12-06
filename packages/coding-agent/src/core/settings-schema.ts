@@ -336,6 +336,20 @@ const TaskSettingsSchema = Type.Object({
 			default: SETTINGS_DEFAULTS.tasks.heartbeatWakesIdleSession,
 		}),
 	),
+	maxShellCommands: Type.Optional(
+		Type.Integer({
+			minimum: 1,
+			description:
+				"How many shell commands Atomic runs at once, across its sessions and their subagents. A command launched past it waits in a queue and starts by itself when one ends. Unset, it is four per CPU, at least 32, within the system's open-file and process limits.",
+		}),
+	),
+	maxShellCommandsPerSession: Type.Optional(
+		Type.Integer({
+			minimum: 1,
+			description:
+				"How many of those shell commands one session, or one subagent, runs at once, so commands that never end (dev servers, watchers) cannot hold every slot. Unset, half of maxShellCommands.",
+		}),
+	),
 });
 
 function codemodeMode(options?: TSchemaOptions) {

@@ -105,9 +105,23 @@ Shell backgrounding follows three key rules:
 
 To start a dev server, file watcher, or tunnel without waiting, pass `wait: { kind: "background" }`. It runs with no time limit until you stop it with `kill` or `/tasks`, it exits on its own, or the session ends. Pass `heartbeatMs: 0` if you don't want periodic heartbeat check-ins. When the session closes or Atomic exits, background servers stop with their child processes and don't restart automatically on resume.
 
-### Concurrent shell limit
+### Shell command slots
 
-A session runs at most **64** shell commands concurrently, including shells started by its subagents. Commands that are stopping don't count toward the cap. At the limit, Atomic refuses new commands until an existing command finishes or stops.
+Atomic runs a limited number of shell commands at once, counting every session's and every subagent's shells together. A command you launch while all slots are taken waits in a queue and starts by itself when a running command ends. Atomic never stops a running command to make room, and commands that are stopping don't hold a slot.
+
+A queued command works like any other shell task:
+
+- It has its task ID at once, and the tool result says why it waits, for example `Command is queued (task task-1-0-7): 320 shell commands are running, the most Atomic runs at once (sized for this machine; tasks.maxShellCommands changes it). It starts by itself when one ends; kill stops it before it starts.`
+- `bash({ action: "wait", id })` waits for it to start and finish, and `kill({ id })` removes it from the queue without running it.
+- Its `timeout` counts from when it starts, not from when you launched it.
+- `/tasks` marks it **queued**, and its detail says **Waiting for a command slot**.
+
+Slots are shared fairly:
+
+- **Limit.** By default Atomic runs four commands per CPU, at least 32, within the system's open-file and process limits. To set the limit yourself, set [`tasks.maxShellCommands`](/settings#tasks).
+- **Share per session.** One session, or one subagent, runs at most half of the limit at once by default, so dev servers and watchers that never end can't hold every slot. To change the share, set [`tasks.maxShellCommandsPerSession`](/settings#tasks).
+- **Order.** Freed slots go to waiting sessions in turn, and each session's commands start in the order it launched them.
+- **Queue size.** A session queues at most 1,024 commands. A launch past that fails with a message that says how to free room.
 
 ### Shells started by subagents
 
@@ -120,7 +134,7 @@ Subagents can run background `bash` and `powershell` commands. Your main session
 
 ## Background history searches {#background-history-searches}
 
-A `read` or `search` over `history://` uses the same 10-second default watch window and continues in the background as `history-N` for up to 2 minutes in all, across every `history://` URL the call names, then stops with a `continue with` URL for each URL it didn't finish. Each session allows up to **4** concurrent `history://` scans (separate from the 64-shell cap). Manage background history scans as follows:
+A `read` or `search` over `history://` uses the same 10-second default watch window and continues in the background as `history-N` for up to 2 minutes in all, across every `history://` URL the call names, then stops with a `continue with` URL for each URL it didn't finish. Each session allows up to **4** concurrent `history://` scans (separate from the [shell command slots](#shell-command-slots)). Manage background history scans as follows:
 
 - Wait for a scan with `read({ action: "wait", id: "TASK_ID" })` or the same call to `search`, where `TASK_ID` is the scan's `history-N` task ID.
 - Stop a scan with `kill({ id: "TASK_ID" })` (`Ctrl+X Ctrl+K` stops subagents and shells only, not history tasks).
@@ -230,7 +244,8 @@ The following table lists common background task errors and how to fix them:
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `kill stops only bash and PowerShell commands and history:// reads or searches; <id> is a subagent. Stop it with subagent({ action: "quit", id: "<id>" }), which keeps it resumable.` | You passed a subagent task ID to `kill`. | Use `subagent({ action: "quit", id: "<id>" })` or `subagent({ action: "pause", id: "<id>" })` instead. |
-| Atomic refuses a new shell command at the concurrency cap | Your session (including subagents) already has 64 live shell commands running. | Wait for a shell to finish, or stop unused shells with `kill` or `/tasks`. |
+| A shell command says `Command is queued (task ...)` and doesn't start | Atomic already runs as many shell commands as `tasks.maxShellCommands` allows, or this session or subagent already runs its share (`tasks.maxShellCommandsPerSession`). | Wait: it starts by itself when one ends. To start it sooner, stop a shell you no longer need with `kill` or `/tasks`. A raised setting applies after Atomic restarts. `/reload` reads it too, but it also stops this session's background shells, queued ones included. |
+| `1024 commands from this session are already waiting for a free command slot` | This session queued 1,024 shell commands, the most one session queues. | Stop commands you no longer need with `kill` or `/tasks`, then run the command again. |
 | Atomic refuses a new `history://` scan | Your session already has 4 live `history://` reads or searches running. | Wait for one to finish, or stop one with `kill({ id: "history-N" })`. |
 | The footer says a notice has waited over 60 s | The session or subagent the notice is for is not taking messages yet. For example, it is waiting on a tool call's result, it is paused, or the session store is slow to save. | Let the session or subagent finish its current call, or continue a paused subagent. The notice arrives once, in order, and the line clears. |
 | `TaskEvicted` when waiting on an older shell task | Atomic deleted the task's record and output file under the [retention rules](#lifetime-and-cleanup). | Read the original completion notice in chat, or rerun the command if you need fresh output. |

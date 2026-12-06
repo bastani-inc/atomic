@@ -875,6 +875,10 @@ impl State {
 			self.set_cleanup(oi, ti, Cleanup::Draining {});
 		}
 		if !claimed {
+			// A deferred command never started: nothing runs for it, so its worker is done before it began.
+			if let Some(command) = &self.owners[oi].tasks[ti].command {
+				command.settle_unstarted();
+			}
 			self.settle(oi, ti, TaskResult::Cancelled { cause, output: None });
 			self.set_cleanup(oi, ti, Cleanup::Reaped {});
 		}
