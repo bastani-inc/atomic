@@ -769,7 +769,7 @@ Skills are reusable expert instructions and process modules. Atomic can select a
 | `teach` | Combine `how` and `why` to explain a change or subsystem plainly at your pace. |
 | `technical-documentation` | Write, review, or audit developer docs such as READMEs, guides, API references, CLI help, and release notes, following Google's developer documentation style guide (wondelai/skills, MIT). |
 | `tmux` | Drive and verify terminal applications in `tmux` (or `psmux` on Windows). |
-| `why` | Investigate design rationale, trade-offs, and history across source control, issues, and docs. |
+| `why` | Explain why code is the way it is from its commits and pull request discussions, with citations. |
 | `workflow` | Organize multi-step work or [convert an earlier workflow into a reusable skill](./packages/coding-agent/docs/orchestration/migrating-workflows.md). |
 
 ### 3. Specialized subagents

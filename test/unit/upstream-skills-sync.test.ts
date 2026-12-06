@@ -18,6 +18,7 @@ import { runInNewContext } from "node:vm";
 import { describe, test } from "vitest";
 import { DefaultResourceLoader } from "../../packages/coding-agent/src/core/resource-loader.js";
 import { SettingsManager } from "../../packages/coding-agent/src/core/settings-manager.js";
+import { parseFrontmatter } from "../../packages/coding-agent/src/utils/frontmatter.js";
 import { createGitEnvironment } from "../../packages/coding-agent/src/utils/git-env.js";
 import { clearSkillCache, resolveSkills } from "../../packages/subagents/src/agents/skills.js";
 import { moduleDir, spawnSyncCollect } from "../helpers/runtime.js";
@@ -622,11 +623,9 @@ describe("synced upstream skill trees", () => {
 
 	test("ships the pstack teach and bro bodies of cursor/plugins main 35a90942", () => {
 		// Body SHA-256 of cursor/plugins pstack/skills/<name>/SKILL.md at that commit, after the frontmatter. The pstack
-		// skills record the upstream commit in github-tree-sha. how, why and no-comments are Atomic adaptations and are not
-		// pinned here. teach keeps the sentence upstream dropped when it collapsed `why` into a single pass (#1236), drops the
-		// removed `unslop` skill reference, and names codemode's image generation, since Atomic has no image-generation tool.
-		const teachKeepsWhyNarrow =
-			"Keep `why` narrow by default since its full sweep is slow: put the narrowing in the ask itself (a scoped question, git plus a source or two) so `why` records the skipped categories per its own contract, and widen it only when the reasons are the point.";
+		// skills record the upstream commit in github-tree-sha. no-comments is an Atomic adaptation and is not pinned here;
+		// how and why are pinned in the next test. teach drops the removed `unslop` skill reference and names codemode's
+		// image generation, since Atomic has no image-generation tool.
 		const pstack: ReadonlyArray<
 			readonly [name: string, bodySha256: string, adaptations: ReadonlyArray<readonly [string, string]>]
 		> = [
@@ -634,7 +633,6 @@ describe("synced upstream skill trees", () => {
 				"teach",
 				"e8d8607040e6824f0fcd20c168b416b2f835c0611079d22a281b4447c04dc4b6",
 				[
-					[` ${teachKeepsWhyNarrow}`, ""],
 					[
 						"Write every response in plain spoken English",
 						"Write every response through the **unslop** skill, in plain spoken English",
@@ -669,6 +667,59 @@ describe("synced upstream skill trees", () => {
 			assert.deepEqual(collectFiles(skillRoot, [], skillRoot), ["LICENSE.txt", "SKILL.md"]);
 		}
 		assert.equal(existsSync(join(subagentSkills, "unslop")), false, "unslop skill must be removed");
+	});
+
+	test("ships the one-file pstack why and how of cursor/plugins bf0c7cd8, model-loadable, with how's subagent call in Atomic's words", () => {
+		// cursor/plugins #1236 collapsed why and how into one file each. Body SHA-256 of pstack/skills/<name>/SKILL.md at
+		// bf0c7cd80abdbf7fe47b634978a7d1b4071f71a7, after the frontmatter. Upstream marks both disable-model-invocation;
+		// Atomic doesn't, so both stay in the skills list the model chooses from. how runs its one read-only explainer with
+		// Atomic's subagent tool instead of Cursor's Task tool, runs codebase-analyzer only when its tools are all on a read-only
+		// list (a project agent of that name replaces the bundled one), and explains directly otherwise.
+		const atomicExplainer = [
+			"Run one read-only explainer in fresh context that explores and explains in one pass:",
+			"",
+			'1. Check with `subagent({ action: "get", agent: "codebase-analyzer" })` that every tool it lists is on this read-only list: `read`, `search`, `find`, `ls`, `todo`, `intercom`. A project agent of the same name replaces the bundled one.',
+			'2. If every listed tool is on the list, run `subagent({ agent: "codebase-analyzer", task, context: "fresh" })` with the user\'s question and the brief below.',
+			"3. If it lists another tool or no tools, or no `subagent` tool is available, as inside a subagent, explore and explain yourself without changing anything, following the same brief.",
+			"",
+			"The brief:",
+		].join("\n");
+		const cursorExplainer =
+			"Spawn one Task subagent with `subagent_type: generalPurpose` and `readonly: true` that explores and explains in one pass. Give it the user's question and this brief:";
+		const oneFile: ReadonlyArray<
+			readonly [name: string, bodySha256: string, adaptations: ReadonlyArray<readonly [string, string]>]
+		> = [
+			["why", "6f36587a152bc3afe72573f702808746711f8049ceaec7f0ae0aca6241a24d8b", []],
+			[
+				"how",
+				"7dee13dd810cd33042b3e5afe622e5cc008b98191e84709028f2928c2bb3cfa9",
+				[[atomicExplainer, cursorExplainer]],
+			],
+		];
+		for (const [name, bodySha256, adaptations] of oneFile) {
+			const skillRoot = join(subagentSkills, name);
+			const { frontmatter, body } = splitFrontmatter(canonicalText(readFileSync(join(skillRoot, "SKILL.md"))));
+			let upstreamBody = body;
+			for (const [atomicText, upstreamText] of adaptations) {
+				assert.ok(upstreamBody.includes(atomicText), `${name} must keep its documented adaptation`);
+				upstreamBody = upstreamBody.replace(atomicText, upstreamText);
+			}
+			assert.equal(sha256(upstreamBody.replace(/^\n/u, "")), bodySha256, `${name} body drifted from upstream`);
+			assert.match(frontmatter, new RegExp(`^name: ${name}$`, "mu"));
+			const parsed = parseFrontmatter<{ "disable-model-invocation"?: unknown }>(
+				canonicalText(readFileSync(join(skillRoot, "SKILL.md"))),
+			).frontmatter;
+			assert.notEqual(parsed["disable-model-invocation"], true, `${name} stays in the model's skills list`);
+			for (const [key, value] of [
+				["github-repo", "https://github.com/cursor/plugins"],
+				["github-path", `pstack/skills/${name}`],
+				["github-ref", "refs/heads/main"],
+				["github-tree-sha", "bf0c7cd80abdbf7fe47b634978a7d1b4071f71a7"],
+			] as const) {
+				assert.ok(frontmatter.split("\n").includes(`    ${key}: ${value}`), `${name} ${key}`);
+			}
+			assert.deepEqual(collectFiles(skillRoot, [], skillRoot), ["LICENSE.txt", "SKILL.md"]);
+		}
 	});
 
 	test("ships the humanlayer/skills show-me body with only its documented opener adaptation", () => {

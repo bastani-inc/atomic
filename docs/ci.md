@@ -4,6 +4,8 @@ This guide is for maintainers who change or debug Atomic's GitHub Actions workfl
 
 ## Workflow overview
 
+The repository has the following workflows:
+
 - [Tests](../.github/workflows/test.yml) runs on pushes to `main` and when a pull request opens, gets a push, reopens or changes draft status. It runs tests and archive smoke checks on Linux and Windows, and the root unit and integration suites on macOS.
 - [Cancel closed pull request runs](../.github/workflows/cancel-closed-pr-runs.yml) runs when a pull request closes, including after a merge. The `cancel` job stops queued and running `test.yml` runs for that PR without checking out its code.
 - [CodeQL](../.github/workflows/codeql.yml) runs once a week and on manual dispatch, not on pull requests. The `analyze` job runs the `security-and-quality` query suite across GitHub Actions, JavaScript and TypeScript, Python, and Rust. Keep both GitHub's CodeQL default setup and GitHub Code Quality default setup disabled so neither runs dynamic scans on pull requests or conflicts with this workflow's uploads.
@@ -14,13 +16,15 @@ This guide is for maintainers who change or debug Atomic's GitHub Actions workfl
 
 ## Tests
 
+`test.yml` runs the following work jobs:
+
 - `unit-tests` and `integration-tests` run the root suites on Linux, Windows and macOS (Apple silicon). The Linux unit job on the newest Node.js also runs the release's in-place update check on the build (see [Release pipeline](#release-pipeline)).
 - `agent-suite` runs the coding-agent suite on Linux and Windows.
 - `packages-suite` runs the AI and other compiled workspace packages' suites on Linux and Windows.
 - `storage-conformance` runs the database-backed suites on Linux.
 - `release-archive` builds and smoke tests the Linux and Windows archives without publishing them.
 - `static-checks` runs `npm run check`, documentation checks, script and CI contract tests, installer smoke tests, Rust formatting and lints (`cargo fmt --all --check` and `cargo clippy --locked --workspace --all-targets -- -D warnings`), and the native module's panic output tests (`cargo test --locked -p atomic-natives --lib panic_output`). The Windows `unit-tests` job runs those tests too when `crates/atomic-natives` or `Cargo.lock` changed since the base commit, because Windows ends a destructor's panic during unwinding in the C++ runtime instead of in Rust. The other native Rust tests run only through the [macOS test dispatch](#macos-test-dispatch). `rust-toolchain.toml` follows `stable`, and CI checks with the newest stable release. If CI's rustfmt or clippy rejects code that your local hooks accepted, run `rustup update stable`.
-- `blockdiff-xfs` runs on GitHub-hosted `ubuntu-24.04` (where VM loop devices are available), waits for `model-data` so it can build `@bastani/atomic`, mounts a loopback XFS filesystem (`mkfs.xfs -m reflink=1`), and runs the `blockdiff` crate tests, the `atomic-natives` blockdiff binding tests, the Node/CLI blockdiff tests, and `test/unit/worktree-snapshots-blockdiff.test.ts` (including loop-mounted XFS save and wake tests) against it.
+- `blockdiff-xfs` runs on GitHub-hosted `ubuntu-24.04` (where VM loop devices are available), waits for `model-data` so it can build `@bastani/atomic`, mounts a loopback XFS filesystem (`mkfs.xfs -m reflink=1`), and runs the `blockdiff` crate tests, the Rust tests of the `atomic-natives` blockdiff bindings, the Node and CLI blockdiff tests, and `test/unit/worktree-snapshots-blockdiff.test.ts` (including loop-mounted XFS save and wake tests) against it.
 
 The `test (all platforms)` check requires every work job to pass. Keep `always()` so the gate reports failures. If you rename a required check, add its replacement and update the ruleset before removing the old name.
 
@@ -37,9 +41,11 @@ Use the [development setup commands](../DEV_SETUP.md#test) to run a suite locall
 Vitest starts longer files first using `test/helpers/test-file-durations.json`. To refresh the record, download diagnostics from several recent runs, then update the weights:
 
 ```sh
-gh run download "$run_id" -p 'test-diagnostics-*-linux-x64*' -p 'test-diagnostics-*-windows-x64*' -D "/tmp/test-reports/$run_id"
+gh run download RUN_ID -p 'test-diagnostics-*-linux-x64*' -p 'test-diagnostics-*-windows-x64*' -D /tmp/test-reports/RUN_ID
 bun run scripts/test-file-durations.ts /tmp/test-reports/*/*/*.json
 ```
+
+Replace `RUN_ID` with the ID of a recent `test.yml` run, and repeat the download for each run before you update the weights.
 
 ### Per-job time limits
 
@@ -55,18 +61,20 @@ The same job starts Azurite, MinIO, and `fake-gcs-server` for the snapshot stora
 
 ### macOS test dispatch
 
-Every pull request runs the root unit and integration suites on macOS. The coding-agent suite and the native Rust tests do not run there, so a maintainer can run specific tests on the chosen branch. Pick `unit`, `integration`, or `agent` and provide space-separated `.test.ts` paths from that project's directory: `test/unit/`, `test/integration/`, or `packages/coding-agent/test/`.
+Every pull request runs the root unit and integration suites on macOS. The coding-agent suite and the native Rust tests do not run there, so a maintainer can run specific tests on the chosen branch. Pick `unit`, `integration`, or `agent` and provide space-separated `.test.ts` paths from that project's directory: `test/unit/`, `test/integration/`, or `packages/coding-agent/test/`. For example, to run one root unit test file, run the following command:
 
 ```sh
-gh workflow run macos-tests.yml --ref "$branch" \
+gh workflow run macos-tests.yml --ref BRANCH \
   -f project=unit \
   -f tests="test/unit/changelog.test.ts"
 ```
 
+Replace `BRANCH` with the branch to test.
+
 For Rust unit tests in `atomic-natives`, set `project=native` and pass one Cargo test name filter:
 
 ```sh
-gh workflow run macos-tests.yml --ref "$branch" \
+gh workflow run macos-tests.yml --ref BRANCH \
   -f project=native \
   -f tests=externally_terminated_group
 ```
@@ -118,7 +126,7 @@ The Windows cross-builds use `$HOME/.cache/cargo-xwin/v1-17` for the CRT and Win
 
 ## Release pipeline
 
-Follow the [publish-release skill](../.agents/skills/publish-release/SKILL.md) to prepare a changelog-only PR, check the exact head and merge it. Keep `main` and other protected release bases at `0.0.0`. Cut the release from the verified base once its CI passes. For example:
+Follow the [publish-release skill](../.agents/skills/publish-release/SKILL.md) to prepare a changelog-only PR, check the exact head and merge it. Keep `main` and other protected release bases at `0.0.0`. Cut the release from the verified base after its CI passes. For example:
 
 ```sh
 bun run scripts/cut-release.ts 0.9.10 --base main --push --yes
@@ -145,7 +153,7 @@ npm run docs:check --workspace=@bastani/atomic
 
 The first command updates `packages/coding-agent/docs/changelog.mdx`. Review and commit it with the notes. Release pull requests may change package changelogs and this generated page, but no other files.
 
-When the page is current, `docs:check` prints `changelog.mdx matches CHANGELOG.md.` and checks the site's links. If the page is out of date, run the first command again instead of editing it by hand. Do the same if a docs change moves or removes a page that a release summary links to, and commit the regenerated page if it changes.
+When the page is current, `docs:check` prints `changelog.mdx matches CHANGELOG.md.`, checks the site's links, and checks that the docs name only settings, commands, and variables the code has (see [Check docs against the code](../CONTRIBUTING.md#check-docs-against-the-code)). If the page is out of date, run the first command again instead of editing it by hand. Do the same if a docs change moves or removes a page that a release summary links to, and commit the regenerated page if it changes.
 
 The site uses the files on `main`, so new notes can appear before the release is available on npm and GitHub. If publication fails, follow the [release recovery steps](#recovering-a-failed-publication). If the release is abandoned, open a pull request to revert both the notes and the generated page. Do not move or delete a release tag.
 
@@ -159,7 +167,7 @@ A tag push starts `publish.yml` directly. Recover a failed release before cuttin
 
 ### Dry run
 
-A dry run builds and smokes every release archive from a branch, without a tag, and stages or publishes nothing. It runs the native artifacts (with the macOS SQLite library), the payload build and every smoke job, including `macos-binary-smoke`, then stops before `stage-github-release`. It does not wait for a publication or hold one up. Pass the branch as `source_ref` and its package version as `tag`. That version is `0.0.0` on `main`, so the dry run skips the release notes and the in-place update checks, which need a released version.
+A dry run builds and smokes every release archive from a branch, without a tag, and stages or publishes nothing. It runs the native artifacts (with the macOS SQLite library), the payload build and every smoke job, including `macos-binary-smoke`, then stops before `stage-github-release`. It does not wait for a publication or hold one up. Pass the branch as `source_ref` and its package version as `tag`. That version is `0.0.0` on `main`, so the dry run skips the release notes and the in-place update checks, which need a released version. To start a dry run from `main`, run the following command:
 
 ```sh
 gh workflow run publish.yml --ref main -f tag=0.0.0 -f source_ref=main -f dry_run=true
@@ -167,23 +175,29 @@ gh workflow run publish.yml --ref main -f tag=0.0.0 -f source_ref=main -f dry_ru
 
 ### Recovering a failed publication
 
-1. Start with **Re-run failed jobs** on the failed run. A successfully staged draft stays in place, and npm skips versions it already serves.
+1. Start with **Re-run failed jobs** on the failed run. A successfully staged draft stays in place, and npm skips versions it already serves. To rerun the failed jobs from a terminal, run the following command:
 
    ```sh
-   gh run rerun "$run_id" --failed
+   gh run rerun RUN_ID --failed
    ```
 
-2. If GitHub has no draft or public release and the workflow needs no fix, dispatch a full run at the original tag. It rebuilds and stages the draft again.
+   Replace `RUN_ID` with the ID of the failed `publish.yml` run.
+
+2. If GitHub has no draft or public release and the workflow needs no fix, dispatch a full run at the original tag. It rebuilds and stages the draft again. Run the following command:
 
    ```sh
-   gh workflow run publish.yml --ref "$tag" -f tag="$tag"
+   gh workflow run publish.yml --ref TAG -f tag=TAG
    ```
 
-3. If recovery needs a workflow fix, dispatch from the reviewed branch with the fix and pass the original tag. `--ref` selects the workflow definition. Leave `source_ref` unset so the original tag selects the source. An explicit `source_ref` must resolve to the same tag commit.
+   Replace `TAG` with the release tag, such as `0.9.10`.
+
+3. If recovery needs a workflow fix, dispatch from the reviewed branch with the fix and pass the original tag. `--ref` selects the workflow definition. Leave `source_ref` unset so the original tag selects the source. An explicit `source_ref` must resolve to the same tag commit. Run the following command:
 
    ```sh
-   gh workflow run publish.yml --ref "$fixed_branch" -f tag="$tag"
+   gh workflow run publish.yml --ref FIXED_BRANCH -f tag=TAG
    ```
+
+   Replace `FIXED_BRANCH` with the reviewed branch that has the workflow fix, and `TAG` with the original release tag.
 
    If this dispatch stages a new draft, continue from that run instead of rerunning an older one.
 

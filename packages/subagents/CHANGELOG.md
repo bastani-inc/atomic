@@ -6,6 +6,10 @@
 
 - Added the bundled `technical-documentation` skill, from wondelai/skills. Use it to write, review, or audit developer docs such as READMEs, guides, tutorials, API references, CLI help text, and release notes: it checks each page against Google's developer documentation style guide, scores it out of 10, and lists the edits that fix every failed check. The model loads it when a docs task matches, or you can run `/skill:technical-documentation`. If you already keep your own `technical-documentation` skill in a project or user skills folder, yours still wins; run `/skill:technical-documentation@builtin` for the bundled one ([#7070](https://github.com/bastani-inc/atomic/pull/7070))
 
+### Changed
+
+- The bundled `why` and `how` skills follow their one-file upstream versions. `why` answers from the record: it reads the commits that introduced the code and each later change, and their pull request discussions when it can reach them (a signed-in `gh` or a GitHub MCP server), cites what the authors wrote, marks its own inferences, and says what the record doesn't answer. `how` runs one read-only `codebase-analyzer` that explores and explains in a single pass, and presents its answer; it no longer has a separate critique mode. Both still load when a question matches, and `no-comments` still loads `skill://why`. In a comparison on five questions about this repository, they used about 40% fewer tokens for `why` and about half as many for `how`. The `teach` skill no longer asks `why` to narrow its sweep, since `why` has no sweep to narrow.
+
 ### Fixed
 
 - A session that launches many subagents now keeps one copy of the commands its finished children's chats offer (their skills, prompt templates and extension commands), shared by every child that had the same ones, instead of a copy for each child. Each finished child the session still lists now takes about 20 KiB less memory, nearly a third less than before ([#7108](https://github.com/bastani-inc/atomic/pull/7108))

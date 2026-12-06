@@ -1158,7 +1158,7 @@ jobs:
         run: npm --workspace=@bastani/atomic-tui --workspace=@bastani/atomic-agent-core --workspace=@bastani/atomic-codemode run build && npm --workspace=@bastani/atomic-tui --workspace=@bastani/atomic-agent-core run build:bundle
       - name: Check
         run: npm run check
-      - name: Docs link validation
+      - name: Docs checks (changelog mirror, links, docs facts)
         working-directory: packages/coding-agent
         run: npm run docs:check
       # Repository scripts that Node can run are tested with Node's own runner

@@ -29,7 +29,7 @@ import {
 import { serviceTierWarnings } from "../core/service-tier-warnings.ts";
 import { formatAppendRecoveryNotice } from "../core/session-append-recovery.js";
 import { isSessionLoadEvent, subscribeToLiveSessionLoads } from "../core/session-load-events.js";
-import { ranOnModelLine } from "../core/tasks/completion.js";
+import { ranOnModelLine, TASK_COMPLETION_MESSAGE_TYPE } from "../core/tasks/completion.js";
 import { reportDiagnostics } from "../main-stdio.ts";
 import { stripTerminalControls } from "../utils/ansi.js";
 import { startedWithHangupIgnored } from "../utils/inherited-hangup.js";
@@ -68,13 +68,29 @@ function isSessionSaveError(error: ExtensionError): boolean {
  * The messages that end the run. A compaction that ran after the last turn leaves only its boundary message in
  * context; the turn's answer or failure is then read from the session's branch, where it is kept.
  */
-function messagesBeforeTrailingBoundary(session: AgentSession): readonly AgentMessage[] {
-	const messages = session.state.messages;
+function messagesBeforeTrailingBoundary(session: AgentSession, runStart: number): readonly AgentMessage[] {
+	const messages = withoutTrailingNotices(session.state.messages, runStart);
 	const last = messages[messages.length - 1];
 	if (last?.role !== "custom" || last.customType !== "compaction") return messages;
 	return session.sessionManager
 		.getBranch()
 		.flatMap((entry) => (entry.type === "message" && entry.message.role !== "system" ? [entry.message] : []));
+}
+
+/**
+ * `messages` without the background task notices after this run's last reply. A notice that arrives after the answer,
+ * as when a tool call already returned the task's result, is not the answer: the run prints the reply before it
+ * (#7177). Notices with no reply of this run before them stay.
+ */
+function withoutTrailingNotices(messages: readonly AgentMessage[], runStart: number): readonly AgentMessage[] {
+	let end = messages.length;
+	while (end > runStart) {
+		const message = messages[end - 1]!;
+		if (message.role !== "custom" || message.customType !== TASK_COMPLETION_MESSAGE_TYPE) break;
+		end--;
+	}
+	if (end === messages.length || end <= runStart || messages[end - 1]?.role !== "assistant") return messages;
+	return messages.slice(0, end);
 }
 
 /** Whether `message` is a model reply that failed or was aborted. */
@@ -408,7 +424,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		}
 
 		const state = session.state;
-		const finalMessages = messagesBeforeTrailingBoundary(session);
+		const finalMessages = messagesBeforeTrailingBoundary(session, runStart);
 		const sessionLast = finalMessages[finalMessages.length - 1];
 		// A command's own answer in the session the run ends in is what its messages and their turns saved there, not a
 		// message another sender saved after it.

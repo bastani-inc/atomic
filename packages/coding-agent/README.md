@@ -27,6 +27,8 @@ Full documentation: [docs.bastani.ai](https://docs.bastani.ai/) | Contributing: 
 
 ## Table of contents
 
+This README covers the following topics:
+
 - [Quick start](#quick-start)
 - [Providers and models](#providers-and-models)
 - [Interactive mode](#interactive-mode)
@@ -107,13 +109,13 @@ Replace the following:
 
 - `API_KEY`: Your Anthropic API key.
 
-To sign in with an existing subscription or browser login instead, start Atomic and run `/login`:
+To sign in with an existing subscription or browser sign-in instead, start Atomic and run `/login`:
 
 ```bash
 atomic
 ```
 
-In the editor, enter `/login` and choose your provider. To confirm your credentials before starting a session, run `atomic auth check --provider <provider>` (or `--model <model>`).
+In the editor, enter `/login` and choose your provider. To confirm your credentials before starting a session, run `atomic auth check --provider PROVIDER`, replacing `PROVIDER` with a provider ID such as `anthropic`. To check the provider of one model instead, pass `--model MODEL`, replacing `MODEL` with a model ID.
 
 By default, Atomic loads built-in coding tools (`read`, `bash`, `kill`, `edit`, `write`, `find`, `search`, `ask_user_question`, `todo`, `codemode`, plus `powershell` on native Windows when available). The `edit` tool performs exact-text replacement without requiring an earlier `read`. For tool details, see [Built-in tools](docs/tools.md).
 
@@ -459,7 +461,7 @@ atomic config [-l]                              # Enable or disable resources
 Keep these details in mind when managing packages:
 
 - Pass `-l` for project-local installs (`.atomic/git/` and `.atomic/npm/`; global Git installs live in `~/.atomic/agent/git/`).
-- `atomic update --extensions` and `--all` skip pinned `@ref` Git packages. Run `atomic install git:<host>/<org>/<repo>@<ref>` to move to another ref.
+- `atomic update --extensions` and `--all` skip pinned `@ref` Git packages. To move a package to another ref, run `atomic install git:HOST/ORG/REPO@REF`, replacing `HOST/ORG/REPO` with the package's Git path and `REF` with the branch, tag, or commit.
 - Git packages install runtime dependencies automatically using `npm`, `bun`, or `pnpm` (you can wrap your package manager through `npmCommand` in `settings.json`).
 
 Declare resources under the `atomic` key in `package.json` (the legacy `pi` key also works), or rely on convention directories (`extensions/`, `skills/`, `prompts/`, `themes/`):
@@ -545,36 +547,27 @@ atomic [options] [--] [@files...] [messages...]
 
 ### Subcommands
 
-The following subcommands manage packages, authentication, integrations, storage, usage, and blueprints:
+A subcommand does one job and exits without starting a session. `atomic --help` lists the following subcommands:
 
-```bash
-# Packages and resources
-atomic install <source> [-l]         # Install package (-l for project-local)
-atomic remove <source> [-l]          # Remove package (alias: uninstall)
-atomic update [source|self|atomic]   # Update Atomic or one package
-atomic update --all                  # Update Atomic and packages
-atomic update --extensions           # Update packages only
-atomic update --models               # Refresh authenticated model catalogs
-atomic update --self                 # Update Atomic only
-atomic update --self --force         # Reinstall Atomic even if current
-atomic update --extension <source>   # Update one package
-atomic list                          # List installed packages
-atomic config [-l]                   # Enable or disable package resources
-
-# Credentials, usage, integrations, and storage
-atomic auth <command>                # login, logout, check, print-api-key,
-                                     # print-bearer-token
-atomic usage [--json]                # Show usage for signed-in accounts
-atomic mcp <command>                 # add, remove, list, login, logout
-atomic storage <command>             # status, join, migrate, export, import,
-                                     # move-snapshot-chunks, search-session
-atomic team status [--json]          # Show the storage layout in effect
-atomic intercom <command>            # status, restart, upgrade
-atomic blueprint <command>           # cache-key, prebuild
-atomic blockdiff <command>           # create, apply, inspect, probe
+```text
+  atomic install <source> [-l]     Install a package (-l: this project only)
+  atomic remove <source> [-l]      Remove a package (uninstall is an alias)
+  atomic update [source] [--all]   Update the CLI, a package, or everything (--all)
+  atomic list                      List installed packages
+  atomic config [-l]               Turn extensions, skills, prompts, and themes on or off
+  atomic auth <command>            Sign in or out, check a provider, or print a credential
+  atomic usage [--json]            Show usage for signed-in accounts
+  atomic mcp <command>             Configure MCP servers, check connections, and sign in
+  atomic storage <command>         Check and set up session storage; export and import sessions
+  atomic team status [--json]      Show the storage layout in effect (individual, team, ci, or custom)
+  atomic intercom <command>        Show, restart, or upgrade this machine's Intercom broker
+  atomic blueprint cache-key       Print cache keys and paths for a runner's cache action (actions/cache)
+  atomic blueprint prebuild        Prebuild a repository into an idle worktree for later resume
+  atomic blockdiff <command>       Create, apply, inspect, or probe block-level file diffs (.bdiff)
+  atomic <command> --help          Show help for a command
 ```
 
-Run `atomic <command> --help` for full subcommand options, or see [CLI reference](docs/reference/cli.md).
+For each subcommand's options and exit codes, see [CLI reference](docs/reference/cli.md#subcommands).
 
 ### Modes
 
@@ -583,7 +576,7 @@ The following flags select the execution mode:
 | Flag | Description |
 | --- | --- |
 | *(default)* | Interactive fullscreen TUI. |
-| `-p`, `--print` | Print the response and exit (merges piped stdin separated by a newline from prompt text). |
+| `-p`, `--print` | Print the response and exit (puts piped stdin before the prompt text). |
 | `--mode json` | Stream events as JSON lines ([JSON event stream](docs/json.md)). |
 | `--mode rpc` | JSON-RPC over stdin and stdout ([RPC mode](docs/rpc.md)). |
 | `--export <file> [output]` | Export a session to HTML. |
@@ -756,7 +749,7 @@ Shell commands (`bash` and `powershell`) receive an execution-time session snaps
 Use these checks to resolve common installation, authentication, and trust issues:
 
 - **`atomic: command not found` after installing:** Open a new terminal or add the install directory printed by the installer to your `PATH`. See [Install Atomic](https://docs.bastani.ai/getting-started/installation).
-- **No models available or authentication errors:** Run `atomic auth check --provider <provider>` (or `--model <model>`) to verify credentials, or start `atomic` and run `/login`. See [Providers](docs/providers.md).
+- **No models available or authentication errors:** Run `atomic auth check --provider PROVIDER`, replacing `PROVIDER` with a provider ID such as `anthropic`, to verify credentials, or start `atomic` and run `/login`. See [Providers](docs/providers.md).
 - **Project extensions, skills, or `.atomic/settings.json` aren't loading:** Run `/trust` inside the project or start with `atomic --approve` for a single run. See [Security](docs/security.md).
 - **Working offline or behind a restricted network:** Pass `--offline` or set `ATOMIC_OFFLINE=1` to skip update checks and telemetry.
 

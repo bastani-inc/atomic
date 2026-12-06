@@ -44,11 +44,32 @@ const runners = asyncScope<RunnerHandoff>();
 const outsideAnySession = AsyncLocalStorage.snapshot();
 
 /** Internal trusted-host seam. Bind actual host identity, never model-supplied scope. */
+/**
+ * @internal The key under which a tool result names the task settlements it hands the model, as the subagent tool's
+ * `wait` and launch results do (#7177). It is a symbol: no tool's ordinary details can carry it, and it never reaches
+ * the transcript or RPC. A copy of the result made with spread keeps it.
+ */
+export const RETURNED_SETTLEMENTS = Symbol.for("atomic.tool-result.returned-settlements.v1");
+
+/** The settlements `result` names under {@link RETURNED_SETTLEMENTS}; none when it names none. */
+export function returnedSettlementsOf(result: object): C.TaskId[] {
+	const taskIds = (result as Record<symbol, unknown>)[RETURNED_SETTLEMENTS];
+	return Array.isArray(taskIds) ? taskIds.filter((taskId): taskId is C.TaskId => typeof taskId === "string") : [];
+}
+
+/** How many returned settlements a host remembers until their notices arrive (#7177). */
+const MAX_RETURNED_SETTLEMENTS = 1024;
+
 export class AgentTaskHost {
 	private readonly supervisor = new TaskSupervisor();
 	private readonly owner;
 	private binding: AgentTaskHostBinding;
 	private readonly messageWaits = new Set<WaitLease>();
+	/**
+	 * The completions whose settled result a tool call returned to the model, oldest first; see
+	 * {@link noteSettlementReturned}. At most {@link MAX_RETURNED_SETTLEMENTS} are kept.
+	 */
+	private readonly returnedSettlements = new Set<string>();
 	private readonly heartbeats: TaskHeartbeatMonitor;
 	/** Whether this owner has launched anything; owners that never do pay nothing for heartbeats. */
 	private launched = false;
@@ -144,6 +165,31 @@ export class AgentTaskHost {
 		return task.ok ? this.supervisor.retainTaskRecord(task.value) : task;
 	}
 	/** Ends a {@link retainTaskRecord} hold; a task this owner no longer keeps is left alone. */
+	/**
+	 * @internal A tool call's final result, as the model receives it, carried the settled result of `taskId`, as
+	 * `subagent wait` does. That settlement's completion notice then joins the transcript without starting a turn of its
+	 * own: the model already has the result (#7177). The mark names the settlement, so it never affects a later one.
+	 */
+	noteSettlementReturned(taskId: C.TaskId): void {
+		const task = this.resolveTask(taskId);
+		const completionId = task.ok ? this.supervisor.taskCompletionId(task.value) : undefined;
+		if (completionId === undefined) return;
+		this.returnedSettlements.delete(completionId);
+		this.returnedSettlements.add(completionId);
+		if (this.returnedSettlements.size > MAX_RETURNED_SETTLEMENTS)
+			this.returnedSettlements.delete(this.returnedSettlements.values().next().value!);
+	}
+
+	/** @internal Whether a tool call returned the settled result whose completion is `completionId` to the model. */
+	settlementReturned(completionId: string): boolean {
+		return this.returnedSettlements.has(completionId);
+	}
+
+	/** @internal The notice of `completionId` was delivered: its mark is no longer needed. */
+	forgetSettlementReturned(completionId: string): void {
+		this.returnedSettlements.delete(completionId);
+	}
+
 	releaseTaskRecord(taskId: C.TaskId): void {
 		const task = this.resolveTask(taskId);
 		if (task.ok) this.supervisor.releaseTaskRecord(task.value);

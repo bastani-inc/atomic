@@ -162,9 +162,15 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 			// A restored notice, or one whose task is gone, joins the transcript without starting a turn. So does the notice of
 			// a subagent released while it waits: it wakes by itself and nothing is asked of this session, which reads the
 			// notice with its next turn. Notices admitted together reach the model in one request, which they start as one turn.
+			// Nor does the notice of a task whose result a tool call already returned to the model (#7177).
 			const live =
 				!restored &&
-				own.some((notice) => notice.hasTask && releasedWaitingOn(notice.envelope.result) === undefined);
+				own.some(
+					(notice) =>
+						notice.hasTask &&
+						releasedWaitingOn(notice.envelope.result) === undefined &&
+						host?.settlementReturned(notice.envelope.completionId) !== true,
+				);
 			const options = {
 				triggerTurn: live,
 				...(live ? { persistWhenStreaming: true } : {}),
@@ -200,11 +206,13 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 		// notice is built from (#4385).
 		(envelope) => {
 			forgetChildDelivery(host, envelope.completionId, envelope.taskId);
+			host.forgetSettlementReturned(envelope.completionId);
 			host.releaseTaskRecord(envelope.taskId);
 		},
 		() => !waitsOnDetachedResults(this),
 		(envelope) => {
 			forgetChildDelivery(host, envelope.completionId);
+			host.forgetSettlementReturned(envelope.completionId);
 			releaseDeliveredTaskRecord(host, envelope);
 		},
 		{ admitBatch },

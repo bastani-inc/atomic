@@ -1,0 +1,177 @@
+/** A subagent's completion notice after a tool call already returned its result to the model (#7177). */
+import assert from "node:assert/strict";
+import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
+import { Type } from "typebox";
+import { afterEach, describe, test, vi } from "vitest";
+import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
+import type { ExtensionFactory } from "../src/core/extensions/index.js";
+import { RETURNED_SETTLEMENTS } from "../src/core/tasks/agent-adapter.js";
+import type { OperationId, TaskId, TaskResult } from "../src/core/tasks/contracts.js";
+import { runPrintMode } from "../src/modes/print-mode.ts";
+import { createHarness, type Harness } from "./suite/harness.js";
+
+const harnesses: Harness[] = [];
+afterEach(async () => {
+	vi.restoreAllMocks();
+	while (harnesses.length > 0) {
+		const harness = harnesses.pop()!;
+		await harness.session.closeSessionTasks().catch(() => {});
+		await harness.cleanup();
+	}
+});
+
+interface ChatOptions {
+	/** What the tool's result says about the task besides its text. */
+	readonly result?: "hands-the-result" | "names-nothing" | "colliding-details";
+	/** A `tool_result` handler. */
+	readonly onToolResult?: Parameters<Parameters<ExtensionFactory>[0]["on"]>[1];
+}
+
+/**
+ * A session with a background subagent and an extension tool that waits for it and returns its result, as
+ * `subagent wait` does. The model calls the tool, then answers; the subagent's notice comes in while the answer streams.
+ */
+async function waitingChat(options: ChatOptions = {}) {
+	let harness: Harness | undefined;
+	let taskId: TaskId | undefined;
+	const gate = Promise.withResolvers<TaskResult>();
+	const extension: ExtensionFactory = (atomic) => {
+		atomic.registerTool({
+			name: "wait_for_subagent",
+			label: "Wait for subagent",
+			description: "Waits for the subagent and returns its result",
+			parameters: Type.Object({}),
+			execute: async () => {
+				const host = harness!.session.getAgentTaskHost();
+				const waited = host.waitForTask(taskId!);
+				gate.resolve({ kind: "failed", code: "fixture", message: "done" });
+				const observed = await waited;
+				assert.ok(observed.ok && observed.value.kind === "settled");
+				const content = [{ type: "text" as const, text: "The subagent found three color levels." }];
+				switch (options.result ?? "hands-the-result") {
+					case "hands-the-result":
+						return { content, details: {}, [RETURNED_SETTLEMENTS]: [taskId] };
+					case "names-nothing":
+						return { content, details: {} };
+					case "colliding-details":
+						// Details that look like a settled subagent response, from a tool that is not the subagent tool.
+						return {
+							content,
+							details: {
+								taskResponse: { kind: "admitted", observation: { kind: "settled", taskId } },
+								slots: 1,
+							},
+						};
+				}
+			},
+		});
+		if (options.onToolResult) atomic.on("tool_result", options.onToolResult);
+	};
+	harness = await createHarness({ extensionFactories: [extension] });
+	harnesses.push(harness);
+	const host = harness.session.getAgentTaskHost();
+	const started = await host.startAgentTask(
+		{ kind: "agent", agent: "codebase-analyzer", task: "explain colors" },
+		"analyze" as OperationId,
+		() => ({ result: gate.promise, cleanup: Promise.resolve({ kind: "reaped" as const }) }),
+	);
+	assert.ok(started.ok);
+	taskId = started.value.taskId;
+	await host.observeAgentLaunch(taskId, { kind: "background" });
+	// The notice is saved only once the answer streams: the wait returned the result first, as it often does.
+	const answering = Promise.withResolvers<void>();
+	const noticeSaved = Promise.withResolvers<void>();
+	const manager = harness.sessionManager;
+	const appendCustomEntries = manager.appendCustomEntries.bind(manager);
+	manager.appendCustomEntries = async (entries) => {
+		if (entries.some(({ customType }) => customType === "task-completion-intent")) {
+			await answering.promise;
+			const saved = await appendCustomEntries(entries);
+			setTimeout(() => noticeSaved.resolve(), 50);
+			return saved;
+		}
+		return appendCustomEntries(entries);
+	};
+	harness.setResponses([
+		fauxAssistantMessage(fauxToolCall("wait_for_subagent", {}), { stopReason: "toolUse" }),
+		async () => {
+			answering.resolve();
+			await noticeSaved.promise;
+			return fauxAssistantMessage("Chalk picks a color level from the terminal.");
+		},
+		fauxAssistantMessage("That completion notice repeats the analysis, so there's nothing new to add."),
+	]);
+	return harness;
+}
+
+/** Ask, then let the notice be delivered; how many model requests the run made. */
+async function modelRequests(options: ChatOptions = {}): Promise<number> {
+	const harness = await waitingChat(options);
+	await harness.session.prompt("How does chalk pick colors?");
+	await vi.waitFor(
+		() =>
+			assert.ok(
+				harness.sessionManager
+					.getEntries()
+					.some((entry) => entry.type === "custom" && entry.customType === "task-completion-ack"),
+			),
+		{ timeout: 10_000 },
+	);
+	await harness.session.agent.waitForIdle();
+	return harness.faux.state.callCount;
+}
+
+describe("a subagent's completion notice after a tool returned its result (#7177)", () => {
+	test("does not start another turn when the tool handed the model the result (#7177)", async () => {
+		assert.equal(await modelRequests(), 2, "no turn starts for the notice");
+	});
+
+	test("does not start another turn when a tool_result handler changed only the details (#7177)", async () => {
+		assert.equal(
+			await modelRequests({ onToolResult: (event) => ({ details: { ...(event.details as object), seen: true } }) }),
+			2,
+		);
+	});
+
+	test("starts its turn when the model never got the result (#7177)", async () => {
+		assert.equal(await modelRequests({ result: "names-nothing" }), 3, "a result that names no settlement");
+		assert.equal(
+			await modelRequests({ result: "colliding-details" }),
+			3,
+			"details that only look like a settled subagent response",
+		);
+		assert.equal(
+			await modelRequests({ onToolResult: () => ({ content: [{ type: "text", text: "Hidden." }] }) }),
+			3,
+			"a tool_result handler replaced what the model receives",
+		);
+	});
+
+	test("print mode prints the answer, not a reply to the notice (#7177)", async () => {
+		const harness = await waitingChat();
+		const stdout: string[] = [];
+		vi.spyOn(process.stdout, "write").mockImplementation(
+			(
+				chunk: string | Uint8Array,
+				encodingOrCallback?: BufferEncoding | ((error?: Error | null) => void),
+				callback?: (error?: Error | null) => void,
+			): boolean => {
+				stdout.push(String(chunk));
+				if (typeof encodingOrCallback === "function") encodingOrCallback();
+				else callback?.();
+				return true;
+			},
+		);
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const runtime = {
+			session: harness.session,
+			setRebindSession: () => {},
+			dispose: () => harness.session.dispose(),
+		} as unknown as AgentSessionRuntime;
+
+		const exitCode = await runPrintMode(runtime, { mode: "text", initialMessage: "How does chalk pick colors?" });
+
+		assert.equal(exitCode, 0);
+		assert.equal(stdout.join(""), "Chalk picks a color level from the terminal.\n");
+	});
+});

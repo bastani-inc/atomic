@@ -53,14 +53,14 @@ describe("parseArgs", () => {
 			try {
 				printHelp();
 				const help = output.mock.calls.map(([text]) => String(text)).join("\n");
+				assert.match(help, /storage <command>\s+Check and set up session storage; export and import sessions/);
 				assert.match(
 					help,
-					/storage <command>\s+Show storage selections and connectivity, or join a shared database/,
+					/team status \[--json\]\s+Show the storage layout in effect \(individual, team, ci, or custom\)/,
 				);
-				assert.match(help, /team <command>\s+Show the storage layout in effect \(individual, team, ci or custom\)/);
 				assert.doesNotMatch(help, /worker <command>|\/worker\/|workflow/i);
-				assert.match(help, /intercom <command>\s+Show or restart this machine's Intercom broker/);
-				assert.match(help, /<command> --help\s+Show help for .*\/storage\/team\/intercom/);
+				assert.match(help, /intercom <command>\s+Show, restart, or upgrade this machine's Intercom broker/);
+				assert.match(help, /<command> --help\s+Show help for a command/);
 				assert.doesNotMatch(help, /ATOMIC_PROFILE|ATOMIC_TEAM_|libSQL|team join/);
 			} finally {
 				output.mockRestore();
