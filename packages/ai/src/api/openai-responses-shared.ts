@@ -409,7 +409,10 @@ export interface ConvertResponsesMessagesOptions {
 }
 
 export interface ConvertResponsesToolsOptions {
-	/** Send every JSON-schema tool strict; `false`, `null` or leaving it out sends strict only a tool whose constrained sampling resolves to strict. */
+	/**
+	 * Send every JSON-schema tool strict when `supportsStrictMode` allows it; `false`, `null` or leaving it out sends
+	 * strict only a tool whose constrained sampling resolves to strict.
+	 */
 	strict?: boolean | null;
 	supportsStrictMode?: boolean;
 	supportsOpenAIGrammarTools?: boolean;
@@ -727,7 +730,8 @@ export function convertResponsesTools(tools: readonly Tool[], options?: ConvertR
 		}
 
 		const constrainedStrict = resolveJsonSchemaStrictSampling(tool, supportsStrictMode);
-		const strict = constrainedStrict ?? defaultStrict;
+		// Never strict where the endpoint says strict mode is unsupported, even when `options.strict` asks for it.
+		const strict = supportsStrictMode && (constrainedStrict ?? defaultStrict);
 		// Always say whether the tool is strict: a Responses backend treats a function tool with no `strict` (or
 		// `strict: null`) as strict and then requires every property, so a model must fill each optional one (#7188).
 		return {
