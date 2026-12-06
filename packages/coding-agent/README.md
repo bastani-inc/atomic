@@ -560,6 +560,7 @@ A subcommand does one job and exits without starting a session. `atomic --help` 
   atomic mcp <command>             Configure MCP servers, check connections, and sign in
   atomic storage <command>         Check and set up session storage; export and import sessions; free disk space
   atomic intercom <command>        Show, restart, or upgrade this machine's Intercom broker
+  atomic snapshots <command>       Save, restore, and roll back worktree snapshots
   atomic blueprint cache-key       Print cache keys and paths for a runner's cache action (actions/cache)
   atomic <command> --help          Show help for a command
 ```
