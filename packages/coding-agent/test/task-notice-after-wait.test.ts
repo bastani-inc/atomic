@@ -6,6 +6,7 @@ import { afterEach, describe, test, vi } from "vitest";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
 import type { ExtensionFactory } from "../src/core/extensions/index.js";
 import { RETURNED_SETTLEMENTS, returnedSettlementsOf } from "../src/core/tasks/agent-adapter.js";
+import { TASK_COMPLETION_MESSAGE_TYPE } from "../src/core/tasks/completion.js";
 import type { OperationId, TaskId, TaskResult } from "../src/core/tasks/contracts.js";
 import { runPrintMode } from "../src/modes/print-mode.ts";
 import { createHarness, type Harness } from "./suite/harness.js";
@@ -99,6 +100,18 @@ async function waitingChat(options: ChatOptions = {}) {
 	const noticeSaved = Promise.withResolvers<void>();
 	const manager = harness.sessionManager;
 	const appendCustomEntries = manager.appendCustomEntries.bind(manager);
+	admissions.length = 0;
+	const session = harness.session;
+	const sendCustomMessages = session.sendCustomMessages.bind(session);
+	session.sendCustomMessages = (messages, sendOptions) => {
+		admissions.push(messages.filter((message) => message.customType === TASK_COMPLETION_MESSAGE_TYPE).length);
+		return sendCustomMessages(messages, sendOptions);
+	};
+	const sendCustomMessage = session.sendCustomMessage.bind(session);
+	session.sendCustomMessage = (message, sendOptions) => {
+		if (message.customType === TASK_COMPLETION_MESSAGE_TYPE) admissions.push(1);
+		return sendCustomMessage(message, sendOptions);
+	};
 	manager.appendCustomEntries = async (entries) => {
 		if (entries.some(({ customType }) => customType === "task-completion-intent")) {
 			await answering.promise;
@@ -119,6 +132,9 @@ async function waitingChat(options: ChatOptions = {}) {
 	]);
 	return harness;
 }
+
+/** How many completion notices each admission of the last chat carried, in order. */
+const admissions: number[] = [];
 
 /** Ask, then let the notice be delivered; how many model requests the run made. */
 async function modelRequests(options: ChatOptions = {}): Promise<number> {
@@ -150,8 +166,11 @@ describe("a subagent's completion notice after a tool returned its result (#7177
 	});
 
 	test("starts a turn when a notice that comes with it is of a result the model never got (#7177)", async () => {
-		// The waited subagent's notice and the other one's are admitted together after the wait returned the first.
-		assert.ok((await modelRequests({ unwaited: true })) > 2, "the other subagent's notice starts a turn");
+		// The waited subagent's notice and the other one's are admitted together after the wait returned the first: one
+		// write saves both intents, and that one admission starts a turn because of the other subagent's notice.
+		const requests = await modelRequests({ unwaited: true });
+		assert.deepEqual(admissions, [2], "both notices are admitted together");
+		assert.ok(requests > 2, "the other subagent's notice starts a turn");
 	});
 
 	test("takes from a tool result only the task ids it names (#7177)", () => {
