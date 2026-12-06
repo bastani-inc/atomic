@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import v8 from "node:v8";
 import { Type } from "@bastani/atomic-ai";
 import { afterEach, describe, test } from "vitest";
+import { collectGarbage } from "../../../test/helpers/collect-garbage.js";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { getBuiltinPackageLocations } from "../src/core/builtin-packages.ts";
 import { canonicalEventBusFor, createEventBus } from "../src/core/event-bus.js";
@@ -372,6 +374,55 @@ describe("lazy builtin extension mechanism", () => {
 		const resB = await callB;
 		assert.deepEqual(resB.content, [{ type: "text", text: "ran:B" }]);
 		assert.equal(loadCalls, 1);
+	});
+
+	test("an extension that subscribes and releases for each piece of work keeps nothing of the released ones (#7111)", async () => {
+		const heapUsed = () =>
+			v8
+				.getHeapSpaceStatistics()
+				.filter((space) => !/code|trusted/.test(space.space_name))
+				.reduce((sum, space) => sum + space.space_used_size, 0);
+		const spec: LazyBuiltinSpec = {
+			label: "churning",
+			register(atomic, controller) {
+				atomic.registerTool({
+					name: "churn",
+					label: "Churn",
+					description: "Subscribes and releases",
+					parameters: Type.Object({}),
+					execute: (...args) => controller.executeTool("churn", args),
+				});
+			},
+		};
+		const { extension, runner } = await mountExtension(
+			createLazyBuiltinFactory(spec, async () => (atomic) => {
+				atomic.registerTool({
+					name: "churn",
+					label: "Churn",
+					description: "Subscribes and releases",
+					parameters: Type.Object({ times: Type.Number() }),
+					execute: async (_id, params) => {
+						// A subscription per piece of work, as a launch or a turn takes one, released when it ends.
+						for (let index = 0; index < (params as { times: number }).times; index++) {
+							atomic.events.on(`custom:work-${index % 64}`, () => undefined)();
+							atomic.on("turn_start", () => undefined)();
+							atomic.onMcpServerContributionsChanged?.(() => undefined)();
+						}
+						return { content: [{ type: "text", text: "churned" }], details: {} };
+					},
+				});
+			}),
+		);
+		await runner.emit({ type: "session_start", reason: "startup" });
+		const churn = (times: number) =>
+			extension.tools.get("churn")!.definition.execute("c", { times }, undefined, undefined, runner.createContext());
+		await churn(1_000);
+		await collectGarbage();
+		const before = heapUsed();
+		await churn(20_000);
+		await collectGarbage();
+		const perCycle = (heapUsed() - before) / 20_000;
+		assert.ok(perCycle < 20, `${perCycle.toFixed(1)} bytes kept per released subscription cycle`);
 	});
 
 	test("cleans up partial subscriptions on activation failure and retries cleanly on next trigger", async () => {

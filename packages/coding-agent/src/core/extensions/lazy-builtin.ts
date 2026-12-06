@@ -287,6 +287,17 @@ async function dispatchCapturedBusEvent(
 	}
 }
 
+/**
+ * Run a subscription's release once, and drop it from what the load disposes at its end: a load that subscribes and
+ * releases for each piece of work would otherwise keep every release it ever made (#7111).
+ */
+function releaseDisposable(captured: CapturedLazyBuiltin, dispose: (() => void) | undefined): void {
+	if (dispose === undefined) return;
+	const at = captured.disposables.lastIndexOf(dispose);
+	if (at !== -1) captured.disposables.splice(at, 1);
+	dispose();
+}
+
 function disposeCapturedResources(captured: CapturedLazyBuiltin): void {
 	for (const dispose of captured.disposables.splice(0).reverse()) {
 		try {
@@ -433,7 +444,7 @@ function createCaptureProxy(
 					if (idx !== -1) current.splice(idx, 1);
 					if (current.length === 0) captured.eventHandlers.delete(channel);
 				}
-				hostUnsub?.();
+				releaseDisposable(captured, hostUnsub);
 			};
 		},
 	};
@@ -525,7 +536,7 @@ function createCaptureProxy(
 					}
 					const unsub = target.onMcpServerContributionsChanged!(listener);
 					captured.disposables.push(unsub);
-					return unsub;
+					return () => releaseDisposable(captured, unsub);
 				};
 			}
 			if (prop === "on") {
@@ -546,7 +557,7 @@ function createCaptureProxy(
 							if (idx !== -1) current.splice(idx, 1);
 							if (current.length === 0) captured.handlers.delete(event);
 						}
-						hostUnsub?.();
+						releaseDisposable(captured, hostUnsub);
 					};
 				};
 			}
