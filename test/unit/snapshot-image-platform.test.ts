@@ -1395,8 +1395,8 @@ describe("letting the shells that started Atomic go when a session's last save d
 		assert.equal(new Set(ancestors).size, ancestors.length);
 	});
 
-	test.skipIf(process.platform !== "linux")(
-		"the processes that started this one are each one's parent in turn, up to the first process of the system (at most 32)",
+	(process.platform === "linux" ? test : test.skip)(
+		`the processes that started this one are each one's parent in turn, up to the first process of the system (at most 32)${process.platform === "linux" ? "" : " (skipped off Linux: it reads the parents from /proc)"}`,
 		async () => {
 			// The kernel's own record of each process's parent, read without `ps`.
 			const parentOf = (pid: number): number => {
@@ -1411,8 +1411,8 @@ describe("letting the shells that started Atomic go when a session's last save d
 		},
 	);
 
-	test.skipIf(process.platform === "win32")(
-		"finds the processes that started this one with a PATH that lists no folder",
+	(process.platform === "win32" ? test.skip : test)(
+		`finds the processes that started this one with a PATH that lists no folder${process.platform === "win32" ? " (skipped on Windows, where the process table comes from powershell.exe on PATH)" : ""}`,
 		async () => {
 			const savedPath = process.env.PATH;
 			process.env.PATH = "";

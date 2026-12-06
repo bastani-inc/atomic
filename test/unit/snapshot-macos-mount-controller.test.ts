@@ -39,6 +39,13 @@ vi.mock("@bastani/atomic-timers", async (importOriginal) => {
 
 const BUSY = "hdiutil: couldn't unmount disk4 - Resource busy";
 
+/** The fake hdiutil, lsof and mount are shell scripts, which Windows can't run as commands. */
+function posixDescribe(title: string, body: () => void): void {
+	if (process.platform === "win32")
+		describe.skip(`${title} (skipped on Windows: the fake commands are shell scripts)`, body);
+	else describe(title, body);
+}
+
 let fakes: FakeCommands;
 const tempDirs: string[] = [];
 
@@ -93,7 +100,7 @@ function advice(mountPoint: string): string {
 	return `Close shells or editors inside the worktree or run \`atomic snapshots save --worktree ${quoteShellWord(mountPoint)}\` from outside the worktree and retry; to detach anyway, run \`atomic snapshots save --force\` (those programs then lose their open files).`;
 }
 
-describe.skipIf(process.platform === "win32")("creating a worktree image with the built-in macOS controller", () => {
+posixDescribe("creating a worktree image with the built-in macOS controller", () => {
 	test("asks hdiutil again while macOS reports the new disk busy, after 1 s and then 2 s", async () => {
 		const dir = makeTempDir();
 		const { imagePath } = context(dir);
@@ -203,7 +210,7 @@ describe.skipIf(process.platform === "win32")("creating a worktree image with th
 	});
 });
 
-describe.skipIf(process.platform === "win32")("mounting a worktree image with the built-in macOS controller", () => {
+posixDescribe("mounting a worktree image with the built-in macOS controller", () => {
 	test("a stopped mount attaches nothing", async () => {
 		const dir = makeTempDir();
 
@@ -243,7 +250,7 @@ describe.skipIf(process.platform === "win32")("mounting a worktree image with th
 	});
 });
 
-describe.skipIf(process.platform === "win32")("detaching a worktree image with the built-in macOS controller", () => {
+posixDescribe("detaching a worktree image with the built-in macOS controller", () => {
 	test("a stopped detach runs nothing", async () => {
 		const dir = makeTempDir();
 
@@ -558,7 +565,7 @@ describe.skipIf(process.platform === "win32")("detaching a worktree image with t
 	});
 });
 
-describe.skipIf(process.platform === "win32")("what the built-in macOS controller says is mounted", () => {
+posixDescribe("what the built-in macOS controller says is mounted", () => {
 	/** `hdiutil info` as macOS prints it: a header, then one block per attached image. */
 	function hdiutilInfo(images: readonly { readonly path: string; readonly mountPoint?: string }[]): string {
 		const header = "framework       : 671.100.4\ndriver          : 671.100.4\n";
@@ -673,7 +680,7 @@ describe.skipIf(process.platform === "win32")("what the built-in macOS controlle
 	});
 });
 
-describe.skipIf(process.platform === "win32")("attaching a macOS worktree image read-only to check it", () => {
+posixDescribe("attaching a macOS worktree image read-only to check it", () => {
 	test("attaches the image read-only at the folder, and the returned function detaches it", async () => {
 		const dir = makeTempDir();
 		const image = join(dir, "wt.sparseimage");

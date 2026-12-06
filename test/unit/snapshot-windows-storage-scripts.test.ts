@@ -23,9 +23,16 @@ import {
 
 // The Windows scripts run unchanged under PowerShell 7 against a stand-in for the storage commands, so these checks run
 // on every operating system that has `pwsh`; the Windows test lane runs the same scripts against Windows itself.
-const pwshTest = pwshExecutable === undefined ? describe.skip : describe;
+function pwshTest(title: string, body: () => void): void {
+	if (pwshExecutable === undefined) describe.skip(`${title} (skipped: PowerShell 7, pwsh, isn't on PATH)`, body);
+	else describe(title, body);
+}
 /** Only off Windows can the stand-in answer that the script doesn't run elevated. */
-const notElevatedTest = process.platform === "win32" ? test.skip : test;
+function notElevatedTest(title: string, body: () => void): void {
+	if (process.platform === "win32")
+		test.skip(`${title} (skipped on Windows, which answers the Administrator check itself)`, body);
+	else test(title, body);
+}
 
 const IMG = "C:\\atomic\\images\\wt.vhdx";
 const MP = "C:\\src\\repo";
