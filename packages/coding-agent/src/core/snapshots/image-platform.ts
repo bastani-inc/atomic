@@ -19,7 +19,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants, fstat as fstatCallback } from "node:fs";
 import {
 	appendFile,
@@ -264,6 +264,8 @@ export async function runCommandAsync(
 		readonly cwd?: string;
 		readonly env?: NodeJS.ProcessEnv;
 		readonly signal?: AbortSignal;
+		/** Descriptors the command inherits as its fd 3, 4, …, for example to read a file through `/dev/fd/3`. */
+		readonly inheritFds?: readonly number[];
 	} = {},
 ): Promise<CommandResult> {
 	return new Promise((resolvePromise, rejectPromise) => {
@@ -274,13 +276,13 @@ export async function runCommandAsync(
 		const child = spawn(command, args, {
 			cwd: options.cwd,
 			env: options.env ?? process.env,
-			stdio: ["ignore", "pipe", "pipe"],
+			stdio: ["ignore", "pipe", "pipe", ...(options.inheritFds ?? [])],
 			windowsHide: true,
 		});
 		const stdoutChunks: Buffer[] = [];
 		const stderrChunks: Buffer[] = [];
-		child.stdout.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
-		child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+		child.stdout?.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
+		child.stderr?.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
 
 		const onAbort = (): void => {
 			child.kill("SIGTERM");
@@ -1017,7 +1019,7 @@ export async function assertImageHostRoom(dir: string, imageBytes: number): Prom
 }
 
 /** A write error the worktree's file system reported, recorded so later saves of the same mount see it too. */
-interface WorktreeWriteErrorRecord {
+export interface WorktreeWriteErrorRecord {
 	readonly version: 1;
 	/** Mount ID (from /proc/self/mountinfo) of the mount the error happened on; mounting again clears the record. */
 	readonly mountId: string;
@@ -1025,8 +1027,82 @@ interface WorktreeWriteErrorRecord {
 	readonly detail: string;
 }
 
-function writeErrorRecordPath(imagePath: string): string {
-	return `${imagePath}.write-error.json`;
+/**
+ * Where write-error records are kept, most reliable first: memory-backed folders that a full disk can't refuse
+ * (the record only has to outlive the mount, which a reboot ends anyway), then the image's own folder.
+ */
+export function worktreeWriteErrorDirs(imagePath: string): readonly string[] {
+	const owner = typeof process.getuid === "function" ? String(process.getuid()) : "user";
+	return [
+		join("/dev/shm", `atomic-${owner}`, "worktree-write-errors"),
+		...(process.env.XDG_RUNTIME_DIR ? [join(process.env.XDG_RUNTIME_DIR, "atomic", "worktree-write-errors")] : []),
+		join(dirname(imagePath), ".atomic-write-errors"),
+	];
+}
+
+function writeErrorRecordName(imagePath: string): string {
+	return `${createHash("sha256").update(resolve(imagePath)).digest("hex")}.json`;
+}
+
+/** Makes `dir` (mode 0700) and checks that it is a real folder this user owns that nobody else can open. */
+async function privateRecordDir(dir: string): Promise<boolean> {
+	await mkdir(dir, { recursive: true, mode: 0o700 }).catch(() => {});
+	const st = await lstat(dir).catch(() => undefined);
+	if (!st?.isDirectory()) return false;
+	if (typeof process.getuid === "function" && st.uid !== process.getuid()) return false;
+	return (st.mode & 0o077) === 0;
+}
+
+/**
+ * Records a write error for the mount of `imagePath` in the first folder of `dirs` that takes it; returns whether
+ * one did.
+ */
+export async function persistWorktreeWriteError(
+	imagePath: string,
+	record: WorktreeWriteErrorRecord,
+	dirs: readonly string[] = worktreeWriteErrorDirs(imagePath),
+): Promise<boolean> {
+	for (const dir of dirs) {
+		if (!(await privateRecordDir(dir))) continue;
+		const target = join(dir, writeErrorRecordName(imagePath));
+		const temp = `${target}.${process.pid}-${randomUUID()}.tmp`;
+		try {
+			await writeFile(temp, `${JSON.stringify(record)}\n`, { mode: 0o600, flag: "wx" });
+			await rename(temp, target);
+			return true;
+		} catch {
+			await unlink(temp).catch(() => {});
+		}
+	}
+	return false;
+}
+
+async function readWorktreeWriteErrors(
+	imagePath: string,
+	dirs: readonly string[],
+): Promise<readonly WorktreeWriteErrorRecord[]> {
+	const records: WorktreeWriteErrorRecord[] = [];
+	for (const dir of dirs) {
+		const raw = await readFile(join(dir, writeErrorRecordName(imagePath)), "utf8").catch(() => undefined);
+		if (raw === undefined) continue;
+		try {
+			const parsed = JSON.parse(raw) as Partial<WorktreeWriteErrorRecord>;
+			if (parsed.version === 1 && typeof parsed.mountId === "string" && typeof parsed.detail === "string") {
+				records.push({ version: 1, mountId: parsed.mountId, at: String(parsed.at ?? ""), detail: parsed.detail });
+			}
+		} catch {
+			// An unreadable record can't name a mount; it is removed with the rest.
+		}
+	}
+	return records;
+}
+
+/** Forgets every write error recorded for `imagePath`: a fresh mount replays the log and shows what the disk holds. */
+export async function clearWorktreeWriteErrors(
+	imagePath: string,
+	dirs: readonly string[] = worktreeWriteErrorDirs(imagePath),
+): Promise<void> {
+	for (const dir of dirs) await unlink(join(dir, writeErrorRecordName(imagePath))).catch(() => {});
 }
 
 /** The mount ID and source of the mount at `mountPoint`, from /proc/self/mountinfo; undefined when nothing is mounted there. */
@@ -1064,29 +1140,25 @@ function worktreeWriteError(mountPoint: string, record: WorktreeWriteErrorRecord
  * A record from an earlier mount is removed: mounting again replays the file system's log and shows what
  * the disk holds.
  */
-export async function assertNoWorktreeWriteErrorSinceMount(imagePath: string, mountPoint: string): Promise<void> {
+export async function assertNoWorktreeWriteErrorSinceMount(
+	imagePath: string,
+	mountPoint: string,
+	dirs: readonly string[] = worktreeWriteErrorDirs(imagePath),
+): Promise<void> {
 	if (process.platform !== "linux") return;
-	const recordPath = writeErrorRecordPath(imagePath);
-	const raw = await readFile(recordPath, "utf8").catch(() => undefined);
-	if (raw === undefined) return;
-	let record: WorktreeWriteErrorRecord | undefined;
-	try {
-		const parsed = JSON.parse(raw) as Partial<WorktreeWriteErrorRecord>;
-		if (parsed.version === 1 && typeof parsed.mountId === "string" && typeof parsed.detail === "string") {
-			record = { version: 1, mountId: parsed.mountId, at: String(parsed.at ?? ""), detail: parsed.detail };
-		}
-	} catch {
-		record = undefined;
-	}
+	const records = await readWorktreeWriteErrors(imagePath, dirs);
+	if (records.length === 0) return;
 	const mounted = await readLinuxMountIdentity(mountPoint);
-	if (record && mounted && mounted.id === record.mountId) throw worktreeWriteError(mountPoint, record);
-	await unlink(recordPath).catch(() => {});
+	const current = mounted ? records.find((record) => record.mountId === mounted.id) : undefined;
+	if (current) throw worktreeWriteError(mountPoint, current);
+	await clearWorktreeWriteErrors(imagePath, dirs);
 }
 
 /**
  * Pushes the mounted worktree's completed writes into its image (`sync -f`). A write error the file system
- * reports is recorded beside the image and fails this save and every later save of the same mount: the kernel
- * reports such an error to only one caller, so recording it keeps a later save from publishing incomplete files.
+ * reports is recorded (see `worktreeWriteErrorDirs`) and fails this save and every later save of the same mount:
+ * the kernel reports such an error to only one caller, so recording it keeps a later save from publishing
+ * incomplete files. When no record can be kept, the file system is stopped instead, which fails every later flush.
  * Returns whether the flush ran.
  */
 async function syncLinuxWorktree(context: SnapshotMountContext): Promise<boolean> {
@@ -1105,10 +1177,13 @@ async function syncLinuxWorktree(context: SnapshotMountContext): Promise<boolean
 		at: new Date().toISOString(),
 		detail,
 	};
-	if (mounted) {
-		await writeFile(writeErrorRecordPath(context.imagePath), `${JSON.stringify(record)}\n`, { mode: 0o600 }).catch(
-			() => {},
-		);
+	if (mounted && !(await persistWorktreeWriteError(context.imagePath, record))) {
+		// Nowhere to keep the record: stop the file system instead, so every later flush fails until it is mounted again.
+		await runLinuxPrivileged(
+			"xfs_io",
+			["-x", "-c", "shutdown", context.mountPoint],
+			"stop the worktree's file system",
+		).catch(() => {});
 	}
 	throw worktreeWriteError(context.mountPoint, record);
 }
@@ -1131,9 +1206,20 @@ async function stopXfsOnFullDisk(mountPoint: string, signal?: AbortSignal): Prom
 const XFS_REPAIR_FINDING =
 	/^(?!Phase|\s*- |No modify flag|ALERT|ignored because|which may be resolved|Expect spurious)\S.*/u;
 
-/** Runs `xfs_repair -n` (report only, never write) on an XFS image file. */
-async function xfsRepairReport(imagePath: string, signal?: AbortSignal): Promise<CommandResult> {
-	return await runCommandAsync("xfs_repair", ["-n", "-f", imagePath], { signal }).catch((error) => {
+/**
+ * Runs `xfs_repair -n` (report only, never write) on an XFS image file, or on an open descriptor, which the command
+ * inherits as its fd 3 (it can't open this process's `/proc/self/fd/N`).
+ */
+async function xfsRepairReport(
+	target: { readonly path: string } | { readonly fd: number },
+	signal?: AbortSignal,
+): Promise<CommandResult> {
+	const viaFd = "fd" in target;
+	const path = viaFd ? "/dev/fd/3" : target.path;
+	return await runCommandAsync("xfs_repair", ["-n", "-f", path], {
+		signal,
+		...(viaFd ? { inheritFds: [target.fd] } : {}),
+	}).catch((error) => {
 		if (signal?.aborted) throw error;
 		throw new SnapshotError({
 			code: "io",
@@ -1167,9 +1253,12 @@ async function checkLinuxXfsImage(
 	folder: string,
 	signal?: AbortSignal,
 ): Promise<void> {
-	const source = target.path ?? (target.fd !== undefined ? `/proc/self/fd/${target.fd}` : undefined);
-	if (!source) return;
-	const direct = await xfsRepairReport(source, signal);
+	// The same copy the diff reads: the descriptor when there is one, else the path.
+	const checked =
+		target.fd !== undefined ? { fd: target.fd } : target.path !== undefined ? { path: target.path } : undefined;
+	if (!checked) return;
+	const source = "fd" in checked ? `/proc/self/fd/${checked.fd}` : checked.path;
+	const direct = await xfsRepairReport(checked, signal);
 	if (direct.exitCode === 0) return;
 	if (!/valuable metadata changes in a log/u.test(`${direct.stdout}${direct.stderr}`)) {
 		throw damagedFileSystemError(xfsRepairFindings(direct));
@@ -1198,7 +1287,7 @@ async function checkLinuxXfsImage(
 			throw damagedFileSystemError(`a copy of it can't be mounted: ${detail}`);
 		}
 		await runLinuxPrivileged("umount", [replayMount], "unmount the checked copy of the worktree image");
-		const replayed = await xfsRepairReport(replayPath, signal);
+		const replayed = await xfsRepairReport({ path: replayPath }, signal);
 		if (replayed.exitCode !== 0) throw damagedFileSystemError(xfsRepairFindings(replayed));
 	} finally {
 		if (replayMount) {
@@ -1285,6 +1374,7 @@ function createLinuxMountController(): SnapshotMountController {
 				signal,
 			);
 			await stopXfsOnFullDisk(mountPoint, signal);
+			await clearWorktreeWriteErrors(imagePath);
 			if (typeof process.getuid === "function" && typeof process.getgid === "function" && process.getuid() !== 0) {
 				const uid = process.getuid();
 				const gid = process.getgid();
