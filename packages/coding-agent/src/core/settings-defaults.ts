@@ -5,7 +5,7 @@ const DEFAULT_MAX_AGENT_RETRY_DELAY_MS = 60_000;
 export const SETTINGS_DEFAULTS = {
 	decisionModel: "",
 	transport: "auto",
-	steeringMode: "one-at-a-time",
+	steeringMode: "all",
 	followUpMode: "one-at-a-time",
 	compaction: {
 		enabled: true,

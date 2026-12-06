@@ -169,6 +169,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 	const agent = new Agent({
 		streamFn: streamSimple,
 		finishTurn: options.finishTurn,
+		// As createAgentSession does: the session's settings decide how many queued messages a turn takes.
+		steeringMode: settingsManager.getSteeringMode(),
+		followUpMode: settingsManager.getFollowUpMode(),
 		getApiKey: () => (withConfiguredAuth ? "faux-key" : undefined),
 		initialState: {
 			model,

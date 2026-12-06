@@ -277,7 +277,7 @@ Atomic writes these keys automatically in global `settings.json`. Leave them unc
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `steeringMode` | string | `"one-at-a-time"` | Steering message delivery: `"one-at-a-time"` or `"all"` |
+| `steeringMode` | string | `"all"` | How many queued steering messages the agent's next request takes: `"all"` takes every one queued by then, in the order sent; `"one-at-a-time"` takes the oldest and leaves the rest for the requests after it |
 | `followUpMode` | string | `"one-at-a-time"` | Follow-up message delivery: `"one-at-a-time"` or `"all"` |
 | `transport` | string | `"auto"` | Multi-transport provider preference: `"auto"`, `"websocket-cached"`, `"websocket"`, or `"sse"` (legacy boolean `websockets` migrates here) |
 | `websocketConnectTimeoutMs` | number or string | `15000` | WebSocket handshake timeout (ms, duration string, or `"disabled"`/`0`) |

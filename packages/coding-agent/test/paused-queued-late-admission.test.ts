@@ -34,7 +34,7 @@ describe("paused queue late admission gate", () => {
 				});
 				return fauxAssistantMessage("interrupted");
 			},
-			...Array.from({ length: 7 }, (_, index) => fauxAssistantMessage(`handled ${index}`)),
+			...Array.from({ length: 6 }, (_, index) => fauxAssistantMessage(`handled ${index}`)),
 		]);
 
 		const active = harness.session.prompt("start then pause");
@@ -138,8 +138,7 @@ describe("paused queue late admission gate", () => {
 				});
 				return fauxAssistantMessage("interrupted");
 			},
-			fauxAssistantMessage("resume"),
-			fauxAssistantMessage("held queue"),
+			fauxAssistantMessage("resume with the held queue"),
 		]);
 
 		const active = harness.session.prompt("interleave start");
@@ -153,7 +152,7 @@ describe("paused queue late admission gate", () => {
 		const resume = harness.session.resumeQueuedMessages();
 		await Promise.all([harness.session.abort(), active, interrupt, resume]);
 
-		expect(harness.getPendingResponseCount()).toBe(2);
+		expect(harness.getPendingResponseCount()).toBe(1);
 		expect(harness.session.queuedMessagesPaused).toBe(false);
 
 		await harness.session.prompt("resume interleave");
