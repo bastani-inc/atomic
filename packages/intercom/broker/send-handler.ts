@@ -1045,6 +1045,9 @@ export function handleBrokerSend(
             : fromSession.reach !== undefined
               ? outsideReachReason(fromSession.reach)
               : "Target session is in a different intercom group",
+        // A retry whose earlier attempt may have reached the recipient before it left the sender's reach: this refusal
+        // says nothing about that attempt.
+        ...(deliveredMatch === "uncertain" ? { outcomeUnknown: true as const } : {}),
       });
       return;
     }

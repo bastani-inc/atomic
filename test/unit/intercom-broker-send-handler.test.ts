@@ -1904,3 +1904,54 @@ for (const retried of [false, true])
 					: "the ask is still unanswered: its reply never went out",
 			);
 		});
+
+test("a retry whose recipient left the sender's reach before it arrived is refused, and told the outcome is unknown when an earlier attempt may have arrived", async () => {
+	const { setSessionGroups } = await import("../../packages/intercom/broker/group-membership.js");
+	const cache = new DeliveredMessageCache();
+	const senderSocket = {} as net.Socket;
+	const recipientSocket = {} as net.Socket;
+	const sender = session("sender-moved", "sender", senderSocket, "stable-sender");
+	const recipient: BrokerConnectedSession = {
+		...session("recipient-moved", "recipient", recipientSocket, "stable-recipient"),
+		acknowledgesReceipt: true,
+	};
+	const sessions = new Map<string, BrokerConnectedSession>([
+		[sender.info.id, sender],
+		[recipient.info.id, recipient],
+	]);
+	const writes: Array<{ socket: net.Socket; message: BrokerMessage }> = [];
+	const send = () =>
+		handleBrokerSend(
+			senderSocket,
+			{ type: "send", to: recipient.info.id, message: message("moved-retry", "maybe delivered already") },
+			sender.info.id,
+			sessions,
+			cache,
+			(socket, outgoing) => {
+				writes.push({ socket, message: outgoing });
+				return true;
+			},
+			new SupervisorChannelCache(),
+			new PendingQuestionIndex(),
+			undefined,
+			undefined,
+			new RecipientReceipts<BrokerConnectedSession>(10_000, 20),
+		);
+	// The first attempt is written to the recipient, which never confirms that it saved it.
+	send();
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(writes.filter(({ socket }) => socket === recipientSocket).length, 1);
+	writes.length = 0;
+	// The recipient leaves the sender's reach before the retry arrives.
+	setSessionGroups(recipient.info, new Set(["elsewhere"]));
+	send();
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.deepEqual(
+		writes.filter(({ socket }) => socket === recipientSocket),
+		[],
+		"the retry is not written to a recipient outside the sender's reach",
+	);
+	const answer = writes.find(({ socket }) => socket === senderSocket)?.message;
+	assert.equal(answer?.type, "delivery_failed", JSON.stringify(answer));
+	assert.equal(answer?.type === "delivery_failed" ? answer.outcomeUnknown : undefined, true, JSON.stringify(answer));
+});
