@@ -18,6 +18,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { prepareSnapshotBase, type SnapshotMountController } from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
+import { sanitizeBaseRepoUrl } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import {
 	checkoutBaseRepository,
 	findPathCollisions,
@@ -502,13 +503,27 @@ describe("what a base checkout says when it can't fetch", () => {
 		},
 	);
 
-	test("treats a remote helper's transport::address spelling as carrying credentials", async () => {
-		const helper = "https::https://user:s3cret-password@127.0.0.1:9/team/repo.git?sig=s3cret-sig";
-		const shown = await fetchRefusal(helper, undefined);
-		assert.match(
-			shown,
-			/^Failed to fetch base repository \(URL not shown\): git exited with \d+; what Git printed isn't shown because the repository URL carries credentials$/u,
-		);
+	test("treats a remote helper's transport::address spelling, and a query on user@host:path, as carrying credentials", async () => {
+		for (const [repoUrl, heading] of [
+			["https::https://user:s3cret-password@127.0.0.1:9/team/repo.git?sig=s3cret-sig", "(URL not shown)"],
+			["https::https://127.0.0.1:9/team/repo.git?sig=s3cret-sig", "(URL not shown)"],
+			["git@127.0.0.1:team/repo.git?token=s3cret-token", '"git@127.0.0.1:team/repo.git"'],
+		] as const) {
+			// The URL recorded as origin is the one the base records: what sanitizeBaseRepoUrl keeps of it.
+			const shown = await fetchRefusal(repoUrl, sanitizeBaseRepoUrl(repoUrl), {
+				...gitEnv(makeTempDir("atomic-fetch-helper-")),
+				GIT_SSH_COMMAND: "false",
+			});
+			assert.match(
+				shown,
+				new RegExp(
+					`^Failed to fetch base repository ${heading.replace(/[()]/gu, "\\$&")}: git exited with \\d+; what Git printed isn't shown because the repository URL carries credentials$`,
+					"u",
+				),
+				repoUrl,
+			);
+			assert.doesNotMatch(shown, /s3cret/u, repoUrl);
+		}
 	});
 
 	test("refuses a URL or ref with a control character without quoting it, before running Git", async () => {

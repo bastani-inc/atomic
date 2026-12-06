@@ -717,6 +717,8 @@ describe("atomic snapshots restore and rollback refusals", () => {
 				"https://example.com/team/r.git",
 			],
 			["https::https://user:s3cret-password@example.com/r.git", "the repository"],
+			["https::https://example.com/r.git?sig=s3cret-sig", "the repository"],
+			["git@example.com:team/r.git?token=s3cret-token", "git@example.com:team/r.git"],
 		] as const) {
 			const created = await run(["base", "create", "--repo", repo, "--ref", "main"]);
 			assert.equal(created.code, 0, created.stderr);

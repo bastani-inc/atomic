@@ -151,7 +151,11 @@ function urlLocation(url: string): string | undefined {
  * fragment, which may still carry a token under a name no filter knows. `undefined` when it can't be shown.
  */
 export function displayedRepoUrl(origin: string | undefined): string | undefined {
-	if (origin === undefined || !HAS_SCHEME.test(origin)) return origin;
+	if (origin === undefined) return undefined;
+	if (!HAS_SCHEME.test(origin)) {
+		// A remote helper's `transport::address` is a URL Git reads its own way; a path or `user@host:path` loses its query.
+		return origin.includes("::") ? undefined : origin.replace(/[?#].*$/su, "");
+	}
 	try {
 		const parsed = new URL(origin);
 		parsed.username = "";
