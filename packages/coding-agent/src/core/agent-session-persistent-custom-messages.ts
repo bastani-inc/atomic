@@ -26,6 +26,17 @@ export interface ProtectedStreamingCustomMessage {
 	phase: ProtectedPhase;
 }
 
+/**
+ * The admission each hidden reconciliation came in with, when it brought several: the agent takes them together, so
+ * cards admitted together while a run streams cost one turn, not one each (#7111).
+ */
+const reconciliationBatches = new WeakMap<object, object>();
+
+/** The batch the agent takes `message` with; see {@link reconciliationBatches}. */
+export function protectedReconciliationBatch(message: object): object | undefined {
+	return reconciliationBatches.get(message);
+}
+
 function protectedMessages(session: AgentSession): ProtectedStreamingCustomMessage[] {
 	session._protectedStreamingCustomMessages ??= [];
 	return session._protectedStreamingCustomMessages;
@@ -361,6 +372,10 @@ function registerProtectedAdmission(
 	const cards = unread.map((entry) => entry.card);
 	if (owner._disposed) return { owner, cards, reconciliations: [] };
 	const reconciliations = unread.map((entry) => entry.reconciliation);
+	if (reconciliations.length > 1) {
+		const batch = {};
+		for (const reconciliation of reconciliations) reconciliationBatches.set(reconciliation, batch);
+	}
 	protectedMessages(owner).push(
 		...reconciliations.map((message) => ({ message, delivery, phase: "queued" as const })),
 	);

@@ -143,6 +143,11 @@ export interface AgentOptions {
 	 * queued priority follow-up holds other steering until it is delivered. Without it, both lanes are first in, first out.
 	 */
 	prioritizeQueuedMessage?: (message: AgentMessage) => boolean;
+	/**
+	 * The batch a queued message belongs to, if any. A one-at-a-time queue delivers the message at its head together
+	 * with the queued messages right after it of the same batch, so a batch queued at once costs one turn.
+	 */
+	queuedMessageBatch?: (message: AgentMessage) => object | undefined;
 	sessionId?: string;
 	thinkingBudgets?: ThinkingBudgets;
 	transport?: Transport;
@@ -165,10 +170,16 @@ class PendingMessageQueue {
 	private messages: AgentMessage[] = [];
 	public mode: QueueMode;
 	private readonly isPriority: (message: AgentMessage) => boolean;
+	private readonly batchOf: (message: AgentMessage) => object | undefined;
 
-	constructor(mode: QueueMode, isPriority: (message: AgentMessage) => boolean) {
+	constructor(
+		mode: QueueMode,
+		isPriority: (message: AgentMessage) => boolean,
+		batchOf: (message: AgentMessage) => object | undefined = () => undefined,
+	) {
 		this.mode = mode;
 		this.isPriority = isPriority;
+		this.batchOf = batchOf;
 	}
 
 	enqueue(message: AgentMessage): void {
@@ -192,14 +203,22 @@ class PendingMessageQueue {
 
 	peek(): AgentMessage[] {
 		if (this.mode === "all") return this.messages.slice();
-		const first = this.messages[0];
-		return first ? [first] : [];
+		return this.messages.slice(0, this.headBatchLength(this.messages.length));
 	}
 
 	peekPriority(): AgentMessage[] {
 		const priorityCount = this.messages.findIndex((queued) => !this.isPriority(queued));
 		const available = priorityCount === -1 ? this.messages.length : priorityCount;
-		return this.messages.slice(0, this.mode === "all" ? available : Math.min(1, available));
+		return this.messages.slice(0, this.mode === "all" ? available : this.headBatchLength(available));
+	}
+
+	/** How many of the first `available` messages one-at-a-time delivery takes: the head and the rest of its batch. */
+	private headBatchLength(available: number): number {
+		if (available === 0) return 0;
+		const batch = this.batchOf(this.messages[0]!);
+		let length = 1;
+		if (batch !== undefined) while (length < available && this.batchOf(this.messages[length]!) === batch) length++;
+		return length;
 	}
 
 	drain(): AgentMessage[] {
@@ -276,6 +295,8 @@ export class Agent {
 	public onQueuedMessagesTaken?: (messages: readonly AgentMessage[]) => void;
 	/** See {@link AgentOptions.prioritizeQueuedMessage}. */
 	public prioritizeQueuedMessage?: (message: AgentMessage) => boolean;
+	/** See {@link AgentOptions.queuedMessageBatch}. */
+	public queuedMessageBatch?: (message: AgentMessage) => object | undefined;
 	private activeRun?: ActiveRun;
 	/** Session identifier forwarded to providers for cache-aware backends. */
 	public sessionId?: string;
@@ -311,9 +332,11 @@ export class Agent {
 		this.prepareNextTurn = runtimeOptions.prepareNextTurn;
 		this.prepareNextTurnWithContext = runtimeOptions.prepareNextTurnWithContext;
 		const isPriority = (message: AgentMessage) => this.prioritizeQueuedMessage?.(message) === true;
-		this.steeringQueue = new PendingMessageQueue(runtimeOptions.steeringMode ?? "one-at-a-time", isPriority);
-		this.followUpQueue = new PendingMessageQueue(runtimeOptions.followUpMode ?? "one-at-a-time", isPriority);
+		const batchOf = (message: AgentMessage) => this.queuedMessageBatch?.(message);
+		this.steeringQueue = new PendingMessageQueue(runtimeOptions.steeringMode ?? "one-at-a-time", isPriority, batchOf);
+		this.followUpQueue = new PendingMessageQueue(runtimeOptions.followUpMode ?? "one-at-a-time", isPriority, batchOf);
 		this.prioritizeQueuedMessage = runtimeOptions.prioritizeQueuedMessage;
+		this.queuedMessageBatch = runtimeOptions.queuedMessageBatch;
 		this.sessionId = runtimeOptions.sessionId;
 		this.thinkingBudgets = runtimeOptions.thinkingBudgets;
 		this.transport = runtimeOptions.transport ?? "auto";

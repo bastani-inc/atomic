@@ -12,6 +12,7 @@ import {
 	hasUncertainCustomMessageWrite,
 	isProtectedStreamingCustomMessage,
 	markCustomMessageDisplayed,
+	protectedReconciliationBatch,
 	recordFailedCustomMessageWrite,
 	refreshFailedCustomMessageWrites,
 	restoreProtectedStreamingCustomMessages,
@@ -329,6 +330,8 @@ function takenReceipt(session: AgentSession, occurrence: QueuedOccurrence): Queu
  */
 export function installQueuedMessageTaking(session: AgentSession): void {
 	session.agent.prioritizeQueuedMessage = (message) => message.role === "user";
+	// The hidden turns of cards admitted together are taken together: one model request for the batch (#7111).
+	session.agent.queuedMessageBatch = protectedReconciliationBatch;
 	session.agent.onQueuedMessagesTaken = (messages) => {
 		const taken: QueuedOccurrence[] = [];
 		for (const message of messages) {
