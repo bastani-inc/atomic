@@ -221,24 +221,54 @@ describe("saving a mounted Windows worktree through a shadow copy", () => {
 		);
 		assert.equal(
 			parse(
-				windowsLeftoverShadowCleanupScript("C:\\images\\wt.vhdx", "{6E1E8B6A-2D4C-4C59-9B87-6E0D4F1B3A11}", {
-					pid: 4242,
-					startedAt: new Date(0).toISOString(),
-				}),
-			),
-			"",
-		);
-		assert.equal(
-			parse(
 				windowsCheckpointImageScript("C:\\images\\wt.vhdx", "C:\\wt", {
-					markerPath: "C:\\images\\.wt.vhdx.shadow.json",
-					startedAt: new Date(0).toISOString(),
-					pid: 4242,
+					markerPath: "C:\\images\\.wt.vhdx.shadow.4242-x.json",
+					owner: { pid: 4242, started: "w:133800000000000000" },
 				}),
 			),
 			"",
 		);
 	});
+
+	test.skipIf(process.platform !== "win32" || powershell === undefined)(
+		"a shadow copy left for an image on a volume mounted in a folder is judged by that volume, not the drive around it",
+		() => {
+			const root = makeTempDir("atomic-vss-nested-");
+			const volumeFolder = join(root, "vol");
+			mkdirSync(join(volumeFolder, "images"), { recursive: true });
+			const imagePath = join(volumeFolder, "images", "wt.vhdx");
+			writeFileSync(imagePath, "image");
+			const id = "{6E1E8B6A-2D4C-4C59-9B87-6E0D4F1B3A11}";
+			/** Runs the cleanup with stand-ins for Windows' storage and shadow copy commands. */
+			const cleanup = (shadowVolume: string): string => {
+				const standIns = [
+					`function Get-Partition { @([pscustomobject]@{ Name = 'outer'; AccessPaths = @('${root.slice(0, 3)}', '\\\\?\\Volume{outer}\\') }, [pscustomobject]@{ Name = 'nested'; AccessPaths = @('${volumeFolder}\\', '\\\\?\\Volume{nested}\\') }) }`,
+					"function Get-Volume { param($Partition) [pscustomobject]@{ Path = ('\\\\?\\Volume{' + $Partition.Name + '}\\'); DriveType = 'Fixed'; FileSystemType = 'NTFS' } }",
+					`function Get-CimInstance { param($ClassName) [pscustomobject]@{ ID = '${id}'; VolumeName = '${shadowVolume}'; ClientAccessible = $true; NoWriters = $true } }`,
+					"function Remove-CimInstance { process { } }",
+				].join("; ");
+				const res = spawnSync(
+					powershell!,
+					["-NoProfile", "-NonInteractive", "-Command", "Invoke-Expression $env:ATOMIC_TEST_SCRIPT"],
+					{
+						encoding: "utf8",
+						env: {
+							...process.env,
+							ATOMIC_TEST_SCRIPT: `${standIns}; ${windowsLeftoverShadowCleanupScript(imagePath, id)}`,
+						},
+					},
+				);
+				assert.equal(res.status, 0, res.stderr);
+				return res.stdout.trim();
+			};
+			assert.equal(cleanup("\\\\?\\Volume{nested}\\"), "DELETED");
+			assert.equal(
+				cleanup("\\\\?\\Volume{outer}\\"),
+				"KEPT",
+				"a shadow copy of the drive around it isn't the image's",
+			);
+		},
+	);
 
 	test.skipIf(!isElevatedWindows())(
 		"on elevated Windows, a worktree a program is running from saves without being detached",
@@ -304,6 +334,13 @@ describe("saving a mounted Windows worktree through a shadow copy", () => {
 					baseId: prepared.base.baseId,
 				};
 				const leftover = await controller.checkpoint!(copyContext);
+				// As if the save that made it had been killed: its record names a process that ended.
+				const ended = spawnSync(process.execPath, ["-e", "0"]).pid;
+				const leftoverHandle = leftover.handle as { readonly shadowId: string; readonly marker: string };
+				writeFileSync(
+					leftoverHandle.marker,
+					JSON.stringify({ pid: ended, started: "w:1", shadowId: leftoverHandle.shadowId }),
+				);
 				const next = await controller.checkpoint!(copyContext);
 				await controller.release!({ handle: next.handle });
 				const leftoverId = (leftover.handle as { readonly shadowId: string }).shadowId;
