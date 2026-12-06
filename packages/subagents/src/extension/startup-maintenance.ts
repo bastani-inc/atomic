@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import type { ExtensionContext } from "@bastani/atomic";
+import { type ExtensionContext, getDefaultSessionDirPath } from "@bastani/atomic";
 import { cleanupOldSubagentRuntimeDirs } from "../runs/inprocess/runtime-support/temp-cleanup.js";
 import { cleanupAllArtifactDirs, cleanupOldArtifacts, getArtifactsDir } from "../shared/artifacts.js";
 import type { SubagentState } from "../shared/types.js";
@@ -74,12 +74,16 @@ export function createSubagentStartupMaintenance(
 			const sessionDir = ctx.sessionManager.getSessionDir();
 			if (!sessionDir) return;
 			const parent = path.dirname(sessionDir);
-			const safeCwd = `--${path
-				.resolve(ctx.cwd)
-				.replace(/^[/\\]/, "")
-				.replace(/[/\\:]/g, "-")}--`;
+			// The project's folder under another agent directory, as named now or by versions before #7101.
+			const projectFolders = [
+				path.basename(getDefaultSessionDirPath(ctx.cwd, path.dirname(parent))),
+				`--${path
+					.resolve(ctx.cwd)
+					.replace(/^[/\\]/, "")
+					.replace(/[/\\:]/g, "-")}--`,
+			];
 			contextSessionsRoots =
-				path.basename(parent) === "sessions" && path.basename(sessionDir) === safeCwd ? [parent] : [];
+				path.basename(parent) === "sessions" && projectFolders.includes(path.basename(sessionDir)) ? [parent] : [];
 		} catch {
 			// A stale or partial context leaves cleanup on the last validated root.
 		}

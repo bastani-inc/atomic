@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@bastani/atomic";
 import { afterEach, describe, test, vi } from "vitest";
+import { getDefaultSessionDirPath } from "../../packages/coding-agent/src/core/session-manager-paths.ts";
 import { createSubagentStartupMaintenance } from "../../packages/subagents/src/extension/startup-maintenance.ts";
 import type { SubagentState } from "../../packages/subagents/src/shared/types.ts";
 
@@ -142,11 +143,15 @@ afterEach(() => {
 });
 
 describe("agentDir isolation of the global artifact scan", () => {
-	test("scans only the context-provided sessions root, never the global roots", async () => {
+	// The project's folder as named now, and as versions before #7101 named it.
+	test.each([
+		["its own folder", basename(getDefaultSessionDirPath(CWD))],
+		["the folder earlier versions used", SAFE_CWD],
+	])("scans only the context-provided sessions root from %s, never the global roots", async (_name, folder) => {
 		const globalDir = makeAgentDirWithStaleArtifacts("atomic-isolation-global-", "session-g");
 		process.env[AGENT_DIR_ENV] = globalDir.agentDir;
-		const isolated = makeAgentDirWithStaleArtifacts("atomic-isolation-agent-", SAFE_CWD);
-		const sessionDir = join(isolated.agentDir, "sessions", SAFE_CWD);
+		const isolated = makeAgentDirWithStaleArtifacts("atomic-isolation-agent-", folder);
+		const sessionDir = join(isolated.agentDir, "sessions", folder);
 
 		const { maintenance, runStartupScan } = makeMaintenance(join(isolated.agentDir, "results"));
 		try {

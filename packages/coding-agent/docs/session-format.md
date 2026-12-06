@@ -17,13 +17,14 @@ JSONL stores use one of two directory layouts depending on `exactDirectory`:
 <dir>/<timestamp>_<sha256-of-id>.jsonl
 
 # Nested per-project layout (exactDirectory: false)
-<dir>/--<encoded-cwd>--/<timestamp>_<sha256-of-id>.jsonl
+<dir>/--<encoded-cwd>--<cwd-hash>/<timestamp>_<sha256-of-id>.jsonl
 ```
 
 - **Flat layout (`exactDirectory: true`).** `sessions.storage.dir`, `--session-dir`, `ATOMIC_SESSIONS_STORAGE`, SDK `{ kind: "jsonl", dir }`, `SessionManager` string-directory overloads, and `JsonlSessionStore.open(dir, { exactDirectory: true })` write files directly inside `<dir>` and do not scan subdirectories.
-- **Nested layout (`exactDirectory: false`).** Legacy `~/.atomic/agent/sessions` and direct `JsonlSessionStore.open(dir)` calls (where `exactDirectory` defaults to `false`) group files into a per-project subdirectory named `--<encoded-cwd>--`, falling back to `--<sha256-of-cwd>--` when the encoded directory name exceeds 180 UTF-8 bytes.
+- **Nested layout (`exactDirectory: false`).** Legacy `~/.atomic/agent/sessions` and direct `JsonlSessionStore.open(dir)` calls (where `exactDirectory` defaults to `false`) group files into a per-project subdirectory named `--<encoded-cwd>--<cwd-hash>`. `<encoded-cwd>` is the resolved working directory without its leading separator, with `/`, `\` and `:` replaced by `-`; the name keeps at most its first 160 UTF-8 bytes. `<cwd-hash>` is the first 12 hex characters of the SHA-256 of the resolved working directory (lowercased on Windows), so `/work/a-b`, `/work/a/b` and `/work/a:b` get separate folders. A symlink and its target are separate paths, so they get separate folders. `getDefaultSessionDirPath(cwd)` returns this folder under `~/.atomic/agent/sessions`.
+- **Folders from earlier versions.** Earlier versions named the folder `--<encoded-cwd>--`, which distinct working directories could share, or `--<sha256-of-cwd>--` when that name was longer than 180 bytes. Their files stay where they are and remain readable. A nested store reads every project folder and filters sessions by their recorded `cwd`. `SessionManager.list(cwd, dir)`, `continueRecent(cwd, dir)` and `findById(cwd, id, dir)` with `dir` set to `getDefaultSessionDirPath(cwd)` also read the earlier `--<encoded-cwd>--` folder, keeping only sessions recorded for `cwd`.
 
-Do not mix both layouts on the same directory. Files stored under `--<encoded-cwd>--` are invisible to `exactDirectory: true` stores. In both layouts, each filename combines the session creation timestamp and the 64-character hex SHA-256 hash of the session ID.
+Do not mix both layouts on the same directory. Files stored in project folders are invisible to `exactDirectory: true` stores. In both layouts, each filename combines the session creation timestamp and the 64-character hex SHA-256 hash of the session ID.
 
 Resume and fork selection match by session ID rather than file path. Local artifacts and tool-result files stay on the filesystem even when a session is stored in a database.
 

@@ -2,14 +2,14 @@ import type { AgentMessage } from "@bastani/atomic-agent-core";
 import type { Message, TextContent } from "@bastani/atomic-ai/compat";
 import type { Stats } from "fs";
 import { readdir, readFile, stat } from "fs/promises";
-import { basename, join } from "path";
+import { basename, dirname, join } from "path";
 import { getSessionsDir } from "../config.js";
 import { yieldToEventLoopIfSlow } from "../utils/event-loop.ts";
 import { pathExists as exists } from "../utils/path-exists.ts";
-import { createSessionCwdMatcherAsync, normalizePath, pathsEqual, resolvePath } from "../utils/paths.ts";
+import { createSessionCwdMatcherAsync, normalizePath, resolvePath } from "../utils/paths.ts";
 import { classifiedWorkflowMetadata } from "./session-manager-classification.ts";
 import { getLatestSessionSummary } from "./session-manager-entries.ts";
-import { getDefaultSessionDirAsync, getDefaultSessionDirPath } from "./session-manager-paths.ts";
+import { getDefaultSessionDirAsync, getLegacySessionDirFor, getLegacySessionDirPath } from "./session-manager-paths.ts";
 import {
 	isInternalHeader,
 	parseStoredSessionEntries,
@@ -275,13 +275,30 @@ export async function listSessionsFromDir(
 	signal?: AbortSignal,
 	inspect?: (info: SessionInfo) => Promise<void>,
 ): Promise<SessionInfo[]> {
+	return listSessionsFromDirs([dir], onProgress, includeInternal, signal, inspect);
+}
+
+/** The sessions of the `.jsonl` files directly in `dirs`; a folder that is missing or unreadable adds none. */
+async function listSessionsFromDirs(
+	dirs: readonly string[],
+	onProgress?: SessionListProgress,
+	includeInternal = false,
+	signal?: AbortSignal,
+	inspect?: (info: SessionInfo) => Promise<void>,
+): Promise<SessionInfo[]> {
 	signal?.throwIfAborted();
-	if (!(await exists(dir))) return [];
 	try {
-		const files = (await readdir(dir))
-			.filter((file) => file.endsWith(".jsonl"))
-			.sort((a, b) => b.localeCompare(a))
-			.map((file) => ({ path: join(dir, file) }));
+		const files: SessionFileCandidate[] = [];
+		for (const dir of dirs) {
+			if (!(await exists(dir))) continue;
+			const names = await readdir(dir).catch(() => [] as string[]);
+			files.push(
+				...names
+					.filter((file) => file.endsWith(".jsonl"))
+					.sort((a, b) => b.localeCompare(a))
+					.map((file) => ({ path: join(dir, file) })),
+			);
+		}
 		const partial: SessionInfo[] = [];
 		let loaded = 0;
 		const results = await mapSessionFilesCooperatively(
@@ -318,20 +335,29 @@ export async function listProjectSessions(
 	signal?: AbortSignal,
 ): Promise<SessionInfo[]> {
 	const dir = sessionDir ? normalizePath(sessionDir) : await getDefaultSessionDirAsync(cwd);
-	const filterCwd = sessionDir !== undefined && !pathsEqual(dir, getDefaultSessionDirPath(cwd));
+	// The default folder holds this cwd's sessions only. The folder earlier versions gave this cwd, read with it, and any
+	// other folder can hold other projects' sessions too (#7101): those list the sessions recorded for this cwd.
+	const earlier = sessionDir === undefined ? getLegacySessionDirPath(cwd) : getLegacySessionDirFor(dir, cwd);
+	const filtered = (session: SessionInfo) => earlier === undefined || dirname(session.path) === earlier;
 	const matchesCwd = createSessionCwdMatcherAsync(resolvePath(cwd));
 	const matching = new Set<string>();
-	const inspect = filterCwd
-		? async (session: SessionInfo) => {
-				if (await matchesCwd(resolvePath(session.cwd))) matching.add(session.path);
-			}
-		: undefined;
-	const include = (session: SessionInfo) => !filterCwd || matching.has(session.path);
+	const inspect = async (session: SessionInfo) => {
+		if (filtered(session) && (await matchesCwd(resolvePath(session.cwd)))) matching.add(session.path);
+	};
+	const include = (session: SessionInfo) => !filtered(session) || matching.has(session.path);
 	const progress: SessionListProgress | undefined = onProgress
 		? (loaded, total, partial) => onProgress(loaded, total, partial?.filter(include))
 		: undefined;
 	return sortSessionInfos(
-		(await listSessionsFromDir(dir, progress, includeInternal, signal, inspect)).filter(include),
+		(
+			await listSessionsFromDirs(
+				earlier === undefined ? [dir] : [dir, earlier],
+				progress,
+				includeInternal,
+				signal,
+				inspect,
+			)
+		).filter(include),
 	);
 }
 

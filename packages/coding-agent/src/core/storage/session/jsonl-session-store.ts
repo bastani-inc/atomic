@@ -18,6 +18,8 @@ import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import lockfile from "proper-lockfile";
 import { createSessionCwdMatcherAsync } from "../../../utils/canonical-path.ts";
+import { resolvePath } from "../../../utils/paths.ts";
+import { sessionFolderName } from "../../session-manager-paths.ts";
 import type { SessionEntry } from "../../session-manager-types.ts";
 import { learnCreationTime } from "../creation-time.js";
 import { syncDirectory, syncFile, syncPath } from "../file-sync.js";
@@ -1228,12 +1230,9 @@ export class JsonlSessionStore implements SessionStore {
 	}
 
 	locationFor(header: SessionRecordHeader): string {
-		const projectName = `--${resolve(header.cwd)
-			.replace(/^[/\\]/, "")
-			.replace(/[/\\:]/g, "-")}--`;
 		const project = this.exactDirectory
 			? this.directory
-			: join(this.directory, Buffer.byteLength(projectName) <= 180 ? projectName : `--${this.key(header.cwd)}--`);
+			: join(this.directory, sessionFolderName(resolvePath(header.cwd)));
 		return join(project, `${header.createdAt.replace(/[:.]/g, "-")}_${this.key(header.id)}.jsonl`);
 	}
 

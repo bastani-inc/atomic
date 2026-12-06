@@ -6,6 +6,7 @@ import { recordsStrictToolLimits } from "@bastani/atomic-ai/api/strict-tool-limi
 import type { ImageContent, Message, TextContent, Usage } from "@bastani/atomic-ai/compat";
 import { getAgentDir } from "../config.js";
 import { yieldToEventLoop } from "../utils/event-loop.ts";
+import { pathExists } from "../utils/path-exists.ts";
 import { createSessionCwdMatcherAsync, normalizePath, pathsEqual, resolvePath } from "../utils/paths.ts";
 import type { VerbatimCompactionDetails } from "./compaction/compaction-types.js";
 import { forkContextPath, includeNamedForkOutputs } from "./fork-context-path.js";
@@ -48,7 +49,7 @@ import {
 	LEAF_MOVE_ENTRY_TYPE,
 } from "./session-manager-history.ts";
 import { listProjectSessions } from "./session-manager-list.ts";
-import { getDefaultSessionDirPath } from "./session-manager-paths.ts";
+import { getDefaultSessionDirPath, getLegacySessionDirFor, getLegacySessionDirPath } from "./session-manager-paths.ts";
 import type {
 	BranchSummaryEntry,
 	ContextEditEntry,
@@ -147,7 +148,7 @@ import {
 	updateWorkflowStarts,
 	witnessedIn,
 } from "./storage/session/session-resume.js";
-import { findMostRecentResumable } from "./storage/session/session-summary.js";
+import { findMostRecentResumable, isBetterMostRecentCandidate } from "./storage/session/session-summary.js";
 import {
 	findWorktreeSnapshotRecords,
 	type StoredWorktreeSnapshotEntry,
@@ -191,6 +192,33 @@ import type {
 
 /** How many times one append reads the store's new tail and tries again before its failure stands (#4970). */
 const MAX_APPEND_RECONCILES = 3;
+
+/**
+ * The folder to continue `cwd`'s most recent session in: `directory`, or the folder earlier versions gave `cwd` when
+ * `directory` is its default folder and the earlier one holds a more recent session (#7101).
+ */
+async function continueFolder(directory: string, cwd: string, includeInternal: boolean | undefined): Promise<string> {
+	const earlier = getLegacySessionDirFor(directory, cwd);
+	if (earlier === undefined) return directory;
+	const query = { cwd: resolvePath(cwd), includeInternal };
+	const mostRecentIn = async (folder: string) => {
+		if (!(await pathExists(folder))) return undefined;
+		const store = await JsonlSessionStore.open(folder, {
+			exactDirectory: true,
+			scanExisting: false,
+			createDirectory: false,
+		});
+		try {
+			return await findMostRecentResumable(store, query);
+		} finally {
+			await store.close();
+		}
+	};
+	const older = await mostRecentIn(earlier);
+	return older !== undefined && isBetterMostRecentCandidate(older, await mostRecentIn(directory), true)
+		? earlier
+		: directory;
+}
 
 async function resolveSessionStore(cwd: string): Promise<SessionStore> {
 	// Selection loads settings and tools, which depend on the completed session module.
@@ -1343,7 +1371,11 @@ export class SessionManager {
 	}
 
 	usesDefaultSessionDir(): boolean {
-		return pathsEqual(this.sessionDir, getDefaultSessionDirPath(this.cwd));
+		// A session in the folder earlier versions gave its cwd is in a default folder too (#7101).
+		return (
+			pathsEqual(this.sessionDir, getDefaultSessionDirPath(this.cwd)) ||
+			pathsEqual(this.sessionDir, getLegacySessionDirPath(this.cwd))
+		);
 	}
 
 	getSessionId(): string {
@@ -3385,7 +3417,10 @@ export class SessionManager {
 				SessionManager.continueRecent(store, cwd, options),
 			);
 		}
-		const directory = typeof cwdOrStore === "string" ? (directoryOrCwd ?? getDefaultSessionDirPath(cwd)) : "";
+		const directory =
+			typeof cwdOrStore === "string"
+				? await continueFolder(directoryOrCwd ?? getDefaultSessionDirPath(cwd), cwd, options?.includeInternal)
+				: "";
 		const store =
 			typeof cwdOrStore === "string"
 				? await JsonlSessionStore.open(directory, { exactDirectory: true, scanExisting: false })
@@ -3573,6 +3608,14 @@ export class SessionManager {
 	}
 
 	static async findById(cwd: string, id: string, sessionDir?: string): Promise<string | undefined> {
+		const found = await SessionManager.findByIdIn(cwd, id, sessionDir);
+		// A session saved before #7101 can be in the folder earlier versions gave `cwd`.
+		const earlier = sessionDir === undefined ? undefined : getLegacySessionDirFor(sessionDir, cwd);
+		if (found !== undefined || earlier === undefined || !(await pathExists(earlier))) return found;
+		return SessionManager.findByIdIn(cwd, id, earlier);
+	}
+
+	private static async findByIdIn(cwd: string, id: string, sessionDir?: string): Promise<string | undefined> {
 		const store =
 			sessionDir === undefined
 				? await resolveSessionStore(cwd)
