@@ -89,7 +89,8 @@ async function newSession(root: string, options: CreateAgentSessionOptions = {})
 	session.pauseQueuedMessages();
 	cleanups.push(async () => {
 		await session.closeSessionTasks();
-		session.dispose();
+		// A session kept in a file saves what it still holds as it closes: before its folder is removed.
+		await session.dispose();
 	});
 	return session;
 }
@@ -682,7 +683,7 @@ async function endWhileShellRuns(parent: AgentSession, root: string, manager?: S
 	const shell = await startBackground(child, nativeShell);
 	endExecution();
 	await child.closeSessionTasks();
-	child.dispose();
+	await child.dispose();
 	return { childId: manager.getSessionId(), childFile: manager.getSessionFile(), shell };
 }
 
