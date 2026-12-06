@@ -157,7 +157,7 @@ describe("indexing a session's history", () => {
 		});
 	});
 
-	it("skips a session of one entry that fits in one part, or that has no search text", async () => {
+	it("indexes a session of one entry, whether its text fits in one part, takes more, is too large to index, or is none", async () => {
 		await create("small", [user("e1", "hello")]);
 		await create("custom", [
 			{
@@ -169,23 +169,10 @@ describe("indexing a session's history", () => {
 				timestamp: new Date(BASE).toISOString(),
 			},
 		]);
-		for (const sessionId of ["small", "custom"]) {
-			assert.deepEqual(await indexSessionHistory(store, sessionId), {
-				sessionId,
-				outcome: "skipped",
-				indexedSeq: 0,
-				lastSeq: 1,
-				addedEntries: 0,
-			});
-			assert.equal(await indexedSeq(sessionId), 0);
-		}
-	});
-
-	it("indexes a session of one entry whose text takes more than one part, or is too large to index", async () => {
 		// A part holds 4,608 characters, so the first takes two. More than 8 MiB of text is too large to index.
 		await create("parts", [user("e1", "x".repeat(4_608))]);
 		await create("oversized", [user("e1", `${"y".repeat(1_000)}\n`.repeat(8_400))]);
-		for (const sessionId of ["parts", "oversized"]) {
+		for (const sessionId of ["small", "custom", "parts", "oversized"]) {
 			assert.deepEqual(await indexSessionHistory(store, sessionId), {
 				sessionId,
 				outcome: "complete",

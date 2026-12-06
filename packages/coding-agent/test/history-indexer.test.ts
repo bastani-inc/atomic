@@ -655,7 +655,7 @@ describe("the history search indexer", () => {
 		const storage = JSON.stringify({ path: join(dir, "sessions.sqlite") });
 		const status = await run("status", "--storage", storage);
 		assert.deepEqual(status.out, [
-			"Search index: 0 of 2 sessions complete, 0 of 320 entries indexed (0%). Sessions of one entry are not counted.",
+			"Search index: 0 of 3 sessions complete, 0 of 321 entries indexed (0%).",
 			"Background indexing: not running. Run `atomic storage index` to index the rest now.",
 		]);
 		const first = await run("--storage", storage);
@@ -664,10 +664,11 @@ describe("the history search indexer", () => {
 			"Indexing the sessions modified most recently first. Ctrl+C stops it; the next run goes on from there.",
 		]);
 		assert.deepEqual(first.out, [
-			"Indexed 320 entries in 2 sessions.",
-			"Search index: 2 of 2 sessions complete, 320 of 320 entries indexed (100%).",
+			"Indexed 321 entries in 3 sessions.",
+			"Search index: 3 of 3 sessions complete, 321 of 321 entries indexed (100%).",
 		]);
 		assert.equal((await coverageOf(store, "cli-a"))!.indexedSeq, 300);
+		assert.equal((await coverageOf(store, "cli-one"))!.indexedSeq, 1, "a session of one entry is indexed too");
 		const again = await run("--json", "--storage", storage);
 		assert.deepEqual(JSON.parse(again.out.join("\n")), {
 			index: true,
@@ -675,15 +676,15 @@ describe("the history search indexer", () => {
 			indexedEntries: 0,
 			stopped: false,
 			failedSessions: [],
-			coverage: { sessions: 2, completeSessions: 2, entries: 320, indexedEntries: 320, percent: 100 },
+			coverage: { sessions: 3, completeSessions: 3, entries: 321, indexedEntries: 321, percent: 100 },
 		});
 		const statusJson = await run("status", "--json", "--storage", storage);
 		assert.deepEqual(JSON.parse(statusJson.out.join("\n")), {
 			index: true,
-			sessions: 2,
-			completeSessions: 2,
-			entries: 320,
-			indexedEntries: 320,
+			sessions: 3,
+			completeSessions: 3,
+			entries: 321,
+			indexedEntries: 321,
 			percent: 100,
 			backgroundIndexing: "idle",
 		});
@@ -1126,6 +1127,52 @@ describe("the history search indexer", () => {
 		}
 		assert.deepEqual(turns, ["later1023", "earliest", "later0"]);
 	}, 150_000);
+
+	it("indexes sessions of one entry, as it saves them and in the catch-up, so a search answers from the index", async () => {
+		const solo = (id: string, content: string): SessionEntry[] => [
+			{
+				type: "message",
+				id: `${id}-e1`,
+				parentId: null,
+				timestamp: new Date(BASE).toISOString(),
+				message: { role: "user", content, timestamp: BASE },
+			},
+		];
+		await store.create(header("solo-older", BASE), solo("solo-older", "an older question about zephyr"));
+		const indexing = startHistoryIndexing(store, { backfill: true, backOffWhenBusy: false })!;
+		try {
+			await store.create(header("solo-saved", BASE), solo("solo-saved", "a new question about zephyr"));
+			const started = performance.now();
+			for (const id of ["solo-saved", "solo-older"])
+				while ((await coverageOf(store, id))!.indexedSeq < 1) {
+					assert.ok(performance.now() - started < 30_000, `${id} was indexed`);
+					await sleep(50);
+				}
+		} finally {
+			await indexing.stop();
+		}
+		// A search for text neither session holds reads no entry of either: the index rules them out.
+		let reads = 0;
+		const counted = new Proxy(store, {
+			get(target, key) {
+				if (key === "readEntryRange")
+					return (...args: Parameters<SqlSessionStore["readEntryRange"]>) => {
+						reads++;
+						return target.readEntryRange(...args);
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const router = createHistoryRouter({ cwd: PROJECT, sessionStore: () => counted, budget: WIDE_BUDGET });
+		for (const id of ["solo-saved", "solo-older"]) {
+			const output = (await router.search?.(`history://sessions/${id}`, search("absent-literal-xyz"))) ?? "";
+			assert.doesNotMatch(output, /:1: /, `${id} has no match`);
+		}
+		assert.equal(reads, 0, "no entry was read");
+		const output = (await router.search?.("history://sessions/solo-older", search("zephyr"))) ?? "";
+		assert.match(output, /history:\/\/sessions\/solo-older:1: .*an older question about zephyr/);
+	});
 
 	it("catches up older sessions in the background in one process at a time, newest first", async () => {
 		const next = random(37);
