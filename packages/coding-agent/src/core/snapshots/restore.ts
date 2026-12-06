@@ -40,12 +40,14 @@ import { reassembleBdiffFromChunks, runBounded } from "./bdiff-chunks.js";
 import {
 	assertHeadMatchesManifest,
 	assertHistoryRecordMatchesManifest,
+	assertImagePathInImageDir,
 	assertMountPointEmptyBeforeFreshMount,
 	assertValidChainHead,
 	extractChainHistory,
 	formatHeadAdvancedMessage,
 	loadImageManifestV3,
 	mintWorktreeChainId,
+	recordedImagePath,
 	resolveChainKey,
 	resolveEffectiveSnapshotConfig,
 	saveSnapshotInternal,
@@ -69,7 +71,6 @@ import {
 	sameBackingFile,
 } from "./image-platform.js";
 import {
-	assertConfinedImagePath,
 	canonicalWorktreePath,
 	clearPendingSaveMarker,
 	clearRestoreMarker,
@@ -510,6 +511,7 @@ async function restoreSnapshotAttempt(
 		};
 	}
 
+	if (options.imagePath !== undefined) assertImagePathInImageDir(config.imageDir, options.imagePath);
 	const localFormat = platformImageFormat();
 	const controller = resolveMountController({
 		mountController: options.mountController ?? options.snapshots?.mountController,
@@ -663,7 +665,7 @@ async function restoreSnapshotAttempt(
 		const targetImagePath = options.imagePath
 			? resolve(options.imagePath)
 			: localMarker?.imagePath
-				? await assertConfinedImagePath(config.imageDir, localMarker.imagePath)
+				? await recordedImagePath(config.imageDir, localMarker, mountPoint)
 				: join(stateDir, `worktree${imageExtensionForFormat(localFormat)}`);
 		slotLock = await lockRestoreSlot(mountPoint, stateDir, targetImagePath);
 		// Reclaim stale temporary directories, staged images and markers left by dead crashed processes, on every
@@ -1844,6 +1846,10 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 	});
 	if (!targetConfig.storage) {
 		throw toSnapshotError(snapshotStorageError(targetConfig));
+	}
+	// The fork is restored into the folder after its chain is published, so its image path is checked first.
+	if (options.imagePath !== undefined && (options.cwd !== undefined || options.into !== undefined)) {
+		assertImagePathInImageDir(targetConfig.imageDir, options.imagePath);
 	}
 
 	const sourceConfig = options.fromSnapshots

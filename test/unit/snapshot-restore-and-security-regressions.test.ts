@@ -418,7 +418,7 @@ describe("snapshot restore, fork, security, and platform regressions", () => {
 		const imageDir = join(root, "images");
 		const workA = join(root, "work-a");
 		const workB = join(root, "work-b");
-		const customTarget = join(root, "late-target.img");
+		const customTarget = join(imageDir, "late-target.img");
 		mkdirSync(storeDir, { recursive: true });
 
 		const controller = createInMemoryMountController();

@@ -1282,7 +1282,7 @@ describe("atomic snapshots base and init", () => {
 		assert.ok(helper.ops.includes("attach"));
 
 		const cwdB = join(ws.root, "wt-b");
-		const imagePath = join(ws.root, "custom.img");
+		const imagePath = join(ws.imageDir, "custom.img");
 		const asJson = await cli(
 			ws,
 			[
@@ -1612,7 +1612,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		ambient.requests.length = 0;
 
 		const intoB = join(ws.root, "wt-b");
-		const imageB = join(ws.root, "b.img");
+		const imageB = join(ws.imageDir, "b.img");
 		const restored = await cli(
 			ws,
 			[
@@ -1714,7 +1714,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		);
 		assert.deepEqual(atHead, { code: 1, out: [], err: ["Rollback status: current"] });
 
-		const imageE = join(ws.root, "e.img");
+		const imageE = join(ws.imageDir, "e.img");
 		const intoE = join(ws.root, "wt-e");
 		const rolled = await cli(
 			ws,
@@ -1748,7 +1748,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		assert.deepEqual(ambient.ops, []);
 
 		const intoF = join(ws.root, "wt-f");
-		const imageF = join(ws.root, "f.img");
+		const imageF = join(ws.imageDir, "f.img");
 		const forked = await cli(
 			ws,
 			[
@@ -1865,7 +1865,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		);
 
 		const intoG = join(ws.root, "wt-g");
-		const imageG = join(ws.root, "g.img");
+		const imageG = join(ws.imageDir, "g.img");
 		const forkedByRestore = await cli(
 			ws,
 			[

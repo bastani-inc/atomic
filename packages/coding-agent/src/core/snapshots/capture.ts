@@ -80,6 +80,7 @@ import {
 	assertConfinedImagePath,
 	chainMarkerPath,
 	clearPendingSaveMarker,
+	isPathConfinedUnder,
 	readChainMarker,
 	readPendingSaveMarker,
 	readRestoreMarker,
@@ -1127,6 +1128,51 @@ export function worktreeInOtherImageFolderMessage(
 }
 
 /**
+ * Refuses `imagePath`, given for a worktree image that init or restore is about to write, when it is outside `imageDir`:
+ * a later save or restore uses the image path a worktree records only inside that folder.
+ */
+export function assertImagePathInImageDir(imageDir: string, imagePath: string): void {
+	const folder = resolve(imageDir);
+	const path = resolve(imagePath);
+	if (isPathConfinedUnder(folder, path)) return;
+	throw new SnapshotError({
+		code: "invalid-setting",
+		message:
+			`The image path "${path}" is outside snapshots.imageDir (${folder}), where Atomic keeps worktree images. ` +
+			`Choose a path in ${folder}, leave --image (imagePath) out to use the default one there, or set ` +
+			`snapshots.imageDir to ${dirname(path)}.`,
+		retryable: false,
+	});
+}
+
+/**
+ * The image `marker` records for the worktree at `mountPoint`, which must be inside `imageDir`. One outside it, as
+ * when an earlier build set the worktree up with an image path there, is refused with how to save it; a path that
+ * leaves `imageDir` through a link is refused as corrupt.
+ */
+export async function recordedImagePath(
+	imageDir: string,
+	marker: WorktreeChainMarker,
+	mountPoint: string,
+): Promise<string> {
+	const folder = resolve(imageDir);
+	const path = resolve(marker.imagePath);
+	if (!isPathConfinedUnder(folder, path)) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message:
+				`The worktree at ${mountPoint} keeps its image at "${path}", outside snapshots.imageDir (${folder}), so ` +
+				`Atomic doesn't use that image from the worktree's record. Save it by naming the image: ` +
+				`\`atomic snapshots save --worktree ${quoteShellWord(mountPoint)} --image ${quoteShellWord(path)}\` ` +
+				`(imagePath in the SDK). Then restore the chain into a new folder, which keeps its image in ${folder}: ` +
+				`\`atomic snapshots restore --chain ${quoteShellWord(marker.chain)} --into NEW_DIR\`.`,
+			retryable: false,
+		});
+	}
+	return await assertConfinedImagePath(folder, path);
+}
+
+/**
  * A missing base for a worktree that was set up with other snapshot storage than the one configured now: says the base
  * is still in that earlier storage and how to reach it. Any other error passes through unchanged.
  */
@@ -1267,6 +1313,7 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 		chainOverride: options.chain,
 		requireStorageWhenEnabled: false,
 	});
+	if (options.imagePath !== undefined) assertImagePathInImageDir(config.imageDir, options.imagePath);
 	const baseStoreOpts = toOpenSnapshotBaseStoreOptions(config, options.env);
 	if (!baseStoreOpts && !config.storage) {
 		throw toSnapshotError(snapshotStorageError(config));
@@ -1680,7 +1727,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		const imagePath = options.imagePath
 			? resolve(options.imagePath)
 			: localMarker?.imagePath
-				? await assertConfinedImagePath(config.imageDir, localMarker.imagePath)
+				? await recordedImagePath(config.imageDir, localMarker, mountPoint)
 				: undefined;
 		if (!imagePath) {
 			const elsewhere = await worktreeImageInOtherFolder(

@@ -569,7 +569,7 @@ describe("one restore into an image at a time", () => {
 			});
 			holder.on("exit", (code) => rejectLocked(new Error(`lock holder exited with ${code}`)));
 		});
-		const otherImage = join(env.root, "other", "worktree.img");
+		const otherImage = join(env.root, "images", "other", "worktree.img");
 
 		await assert.rejects(
 			restoreSnapshot({ cwd: env.workB, chain: CHAIN, imagePath: otherImage, ...env.common }),
