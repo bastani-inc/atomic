@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
 	chmodSync,
 	closeSync,
@@ -817,6 +818,82 @@ describe("making a live worktree hold an earlier version's files in place", () =
 			}
 		},
 	);
+
+	test("entries that already match the earlier version are left as they are", async () => {
+		const earlier = folder("atomic-files-earlier-");
+		const live = folder("atomic-files-live-");
+		write(join(earlier, "same.txt"), "same\n");
+		write(join(live, "same.txt"), "same\n");
+		if (posix) {
+			symlinkSync("same.txt", join(earlier, "link"));
+			symlinkSync("same.txt", join(live, "link"));
+		}
+		const before = statSync(join(live, "same.txt")).ino;
+
+		const report = await makeTreeMatch(earlier, live, { saved: savedCopy(live), keep: () => false });
+
+		assert.equal(report.written, 0);
+		assert.equal(report.removed, 0);
+		assert.equal(statSync(join(live, "same.txt")).ino, before, "the very same file");
+	});
+
+	test.skipIf(!posix)(
+		"an earlier version holding something that isn't a file, folder or link is refused",
+		async () => {
+			const earlier = folder("atomic-files-earlier-");
+			const live = folder("atomic-files-live-");
+			assert.equal(spawnSync("mkfifo", [join(earlier, "pipe")]).status, 0);
+
+			await assert.rejects(
+				makeTreeMatch(earlier, live, { saved: savedCopy(live), keep: () => false }),
+				/"pipe" is not a file, folder or link, so it can't be restored/u,
+			);
+		},
+	);
+
+	test.skipIf(!unprivileged)(
+		"a link that can't be made in a read-only folder fails the restore with that reason",
+		async () => {
+			const earlier = folder("atomic-files-earlier-");
+			const live = folder("atomic-files-live-");
+			mkdirSync(join(earlier, "locked"));
+			symlinkSync("target", join(earlier, "locked/current"));
+			mkdirSync(join(live, "locked"));
+			const saved = savedCopy(live);
+			chmodSync(join(live, "locked"), 0o555);
+
+			try {
+				await assert.rejects(
+					makeTreeMatch(earlier, live, { saved, keep: () => false }),
+					(error: { code?: string }) => error.code === "EACCES",
+				);
+			} finally {
+				chmodSync(join(live, "locked"), 0o755);
+			}
+		},
+	);
+
+	test("a folder gets the earlier version's modification time back", async () => {
+		const earlier = folder("atomic-files-earlier-");
+		const live = folder("atomic-files-live-");
+		write(join(earlier, "dir/a.txt"), "v1\n");
+		utimesSync(join(earlier, "dir"), 1_600_000_000, 1_600_000_000);
+		write(join(live, "dir/a.txt"), "v2\n", 1_800_000_000);
+
+		await makeTreeMatch(earlier, live, { saved: savedCopy(live), keep: () => false });
+
+		assert.equal(Math.round(statSync(join(live, "dir")).mtimeMs / 1000), 1_600_000_000);
+	});
+
+	test("the stamps read before a restore skip the named private folder only at the top", async () => {
+		const live = folder("atomic-files-live-");
+		write(join(live, ".atomic-restore-files-x/kept.txt"), "private\n");
+		write(join(live, "sub/.atomic-restore-files-x"), "a file of the person's\n");
+
+		const stamps = await readTreeStamps(live, { skipTop: ".atomic-restore-files-x" });
+
+		assert.deepEqual([...stamps.keys()].sort(), [".", "sub", "sub/.atomic-restore-files-x"]);
+	});
 
 	test("differences skip the named private folder only at the top of the worktree", async () => {
 		const earlier = folder("atomic-files-earlier-");
