@@ -226,6 +226,42 @@ const BASH_ALIAS_NAME = /^[^\s/$`'"\\;|&()<>=]+$/;
 /** The command word an alias value starts with, when it is a plain word. */
 const LEADING_COMMAND_WORD = /^\s*([^\s;|&<>()]+)/;
 
+/** Commands whose `-i`, `-I` or `--interactive` asks before each file. */
+const ASKING_COMMANDS = new Set(["rm", "cp", "mv", "ln"]);
+
+/** Words that run the command after them, or set its environment, before the command word itself. */
+const COMMAND_PREFIX_WORD = /^(?:[A-Za-z_][A-Za-z0-9_]*=.*|command|builtin|exec|nocorrect|noglob|-|sudo|doas|env)$/;
+
+/**
+ * Whether an alias would make a command wait for an answer, such as RHEL's `alias rm='rm -i'`. A command has no input,
+ * so `rm -i` reads end-of-file as "no": it removes nothing and often exits 0. Such aliases are not replayed.
+ */
+export function isPromptingAlias(value: string): boolean {
+	for (const part of value.split(/;|&&|\|\||\||\n/)) {
+		const words = part
+			.trim()
+			.split(/\s+/)
+			.filter((word) => word !== "")
+			.map((word) => word.replace(/^\\/, "").replace(/^['"]|['"]$/g, ""));
+		let at = 0;
+		while (at < words.length && COMMAND_PREFIX_WORD.test(words[at]!)) at++;
+		const command = words[at]?.split("/").pop();
+		if (command === undefined) continue;
+		if (command === "read") return true;
+		if (!ASKING_COMMANDS.has(command)) continue;
+		for (const argument of words.slice(at + 1)) {
+			if (argument === "--") break;
+			if (
+				argument === "--interactive" ||
+				(argument.startsWith("--interactive=") && argument !== "--interactive=never")
+			)
+				return true;
+			if (/^-[A-Za-z]*[iI]/.test(argument) && !argument.startsWith("--")) return true;
+		}
+	}
+	return false;
+}
+
 /** Whether a zsh function gets a bash function that runs it: completion functions (`_name`) are not commands. */
 export function isTrampolinedZshFunction(name: string): boolean {
 	return !name.startsWith("_") && BASH_FUNCTION_NAME.test(name) && !BASH_BUILTINS_AND_RESERVED_WORDS.has(name);
@@ -263,7 +299,8 @@ export function renderBashReplay(definitions: ShellDefinitions, options: BashRep
 		if (definitions.disabledBuiltins.length > 0)
 			lines.push(`enable -n ${definitions.disabledBuiltins.map(posixQuote).join(" ")} 2>/dev/null`);
 		for (const fn of definitions.functions) lines.push(definitionLine(fn.definition, options.isolate));
-		for (const alias of definitions.aliases) lines.push(aliasLine("alias", alias.name, alias.value, options.isolate));
+		for (const alias of definitions.aliases)
+			if (!isPromptingAlias(alias.value)) lines.push(aliasLine("alias", alias.name, alias.value, options.isolate));
 		return `${lines.join("\n")}\n`;
 	}
 	const zsh = options.zsh;
@@ -284,6 +321,7 @@ export function renderBashReplay(definitions: ShellDefinitions, options: BashRep
 	// A user who turned off zsh's ALIASES option never has an alias expanded; bash shouldn't either.
 	const aliasesOn = !definitions.options.some((option) => option.name === "aliases" && !option.on);
 	for (const alias of aliasesOn ? definitions.aliases : []) {
+		if (isPromptingAlias(alias.value)) continue;
 		const translation = translateZshAlias(alias.name, alias.value);
 		if (translation.kind === "alias") lines.push(aliasLine("alias", alias.name, translation.value, options.isolate));
 		else if (translation.kind === "zsh") {
@@ -304,7 +342,8 @@ export function renderZshReplay(definitions: ShellDefinitions, options: { isolat
 	}
 	if (definitions.functionPath.length > 0) lines.push(`fpath=(${definitions.functionPath.map(posixQuote).join(" ")})`);
 	for (const fn of definitions.functions) lines.push(definitionLine(fn.definition, options.isolate));
-	for (const alias of definitions.aliases) lines.push(aliasLine("alias", alias.name, alias.value, options.isolate));
+	for (const alias of definitions.aliases)
+		if (!isPromptingAlias(alias.value)) lines.push(aliasLine("alias", alias.name, alias.value, options.isolate));
 	for (const alias of definitions.globalAliases)
 		lines.push(aliasLine("alias -g", alias.name, alias.value, options.isolate));
 	for (const alias of definitions.suffixAliases)

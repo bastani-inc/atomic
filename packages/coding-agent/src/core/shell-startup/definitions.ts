@@ -135,7 +135,9 @@ export function powerShellCaptureScript(outFile: string): string {
 		"$__atomicFunctions = @{}; foreach ($__atomicItem in (Microsoft.PowerShell.Management\\Get-ChildItem -LiteralPath Function:)) { $__atomicFunctions[$__atomicItem.Name] = $__atomicItem.Definition }",
 		"$__atomicEnvironment = @{}; foreach ($__atomicItem in [System.Environment]::GetEnvironmentVariables().GetEnumerator()) { $__atomicEnvironment[[string]$__atomicItem.Key] = [string]$__atomicItem.Value }",
 		"foreach ($__atomicProfile in @($PROFILE.AllUsersAllHosts, $PROFILE.AllUsersCurrentHost, $PROFILE.CurrentUserAllHosts, $PROFILE.CurrentUserCurrentHost)) {",
-		"  if ($__atomicProfile -and (Microsoft.PowerShell.Management\\Test-Path -LiteralPath $__atomicProfile)) { try { . $__atomicProfile | Microsoft.PowerShell.Core\\Out-Null } catch { } }",
+		// Each profile runs as its own pipeline in this runspace, as the host runs it: a statement that fails (a missing
+		// command, Read-Host without a console) goes on to the next statement, and `throw` or `exit` ends only that profile.
+		'  if ($__atomicProfile -and (Microsoft.PowerShell.Management\\Test-Path -LiteralPath $__atomicProfile)) { $__atomicRun = [PowerShell]::Create([System.Management.Automation.RunspaceMode]::CurrentRunspace); $null = $__atomicRun.AddScript(". \'" + $__atomicProfile.Replace("\'", "\'\'") + "\'", $false); try { $null = $__atomicRun.Invoke() } catch { }; $__atomicRun.Dispose() }',
 		"}",
 		"$ErrorActionPreference = 'Continue'",
 		"Microsoft.PowerShell.Core\\Set-StrictMode -Off",

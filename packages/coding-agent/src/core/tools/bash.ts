@@ -423,7 +423,7 @@ export const BASH_SHELL_PRESENTATION: ShellToolPresentation = {
 const BASH_UPDATE_THROTTLE_MS = 100;
 /** Told to the model when its commands get what the user's shell startup files define. */
 const BASH_SHELL_STARTUP_DESCRIPTION =
-	" Commands get the aliases, functions and PATH from the user's shell startup files (unless the user turned that off), as in the user's own terminal; run `command NAME` to skip an alias or function.";
+	" Commands get the aliases, functions and PATH from the user's shell startup files (unless the user turned that off), as in the user's own terminal; run `command NAME` to skip an alias or function. Aliases that would prompt, such as rm='rm -i', are not loaded.";
 function formatBashCall(
 	args: { command?: string; timeout?: number | null; action?: string | null; id?: string | null } | undefined,
 	prompt: string,

@@ -30,12 +30,18 @@ function installedEditions(): string[] {
 				join(process.env.ProgramFiles ?? "C:\\Program Files", "PowerShell", "7", "pwsh.exe"),
 				join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
 			]
-		: (process.env.PATH ?? "").split(delimiter).map((dir) => join(dir, "pwsh"));
+		: [
+				// POSIX opts in with a portable pwsh, as the other PowerShell suites do.
+				...(process.env.ATOMIC_TEST_PWSH ? [process.env.ATOMIC_TEST_PWSH] : []),
+				...(process.env.PATH ?? "").split(delimiter).map((dir) => join(dir, "pwsh")),
+			];
 	const found = candidates.filter((path) => path !== "pwsh" && existsSync(path));
 	return windows ? found : found.slice(0, 1);
 }
 
 const editions = installedEditions();
+/** One skipped suite stands in when no PowerShell is installed, so the file still reports its tests. */
+const suites = editions.length > 0 ? editions : ["pwsh"];
 // On Windows a profile lives in the user's Documents folder, which no variable redirects: write it only on CI machines.
 const canWriteProfiles = !windows || process.env.CI === "true";
 
@@ -143,7 +149,7 @@ function load(shell: string, env = environment()) {
 const toolsOnPath = () =>
 	`$env:PATH = ${JSON.stringify(tools).replaceAll('"', "'")} + [IO.Path]::PathSeparator + $env:PATH`;
 
-describe.runIf(editions.length > 0 && canWriteProfiles).each(editions)("PowerShell profile (%s)", (shell) => {
+describe.runIf(editions.length > 0 && canWriteProfiles).each(suites)("PowerShell profile (%s)", (shell) => {
 	test("aliases, functions, filters and PATH entries from the profile work in commands", async () => {
 		tool("from-profile-path", "found on the profile PATH");
 		writeProfile(
@@ -224,7 +230,7 @@ describe.runIf(editions.length > 0 && canWriteProfiles).each(editions)("PowerShe
 	});
 });
 
-describe.runIf(editions.length > 0).each(editions)("PowerShell replay (%s)", (shell) => {
+describe.runIf(editions.length > 0).each(suites)("PowerShell replay (%s)", (shell) => {
 	test("a definition PowerShell can't read is skipped, filters keep running per input, and $Error stays empty", async () => {
 		const definitions: ShellDefinitions = {
 			family: "powershell",

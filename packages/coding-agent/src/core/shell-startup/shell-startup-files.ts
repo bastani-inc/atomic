@@ -31,12 +31,14 @@ import {
 	posixQuote,
 	powerShellCaptureScript,
 	powerShellQuote,
+	type ShellAlias,
 	type ShellDefinitions,
 	type ShellFamily,
 	zshCaptureScript,
 } from "./definitions.ts";
-import { explainMissingCommands } from "./hint.ts";
+import { aliasForDisplay, explainMissingCommands } from "./hint.ts";
 import {
+	isPromptingAlias,
 	mergePathList,
 	renderBashReplay,
 	renderPowerShellReplay,
@@ -85,6 +87,8 @@ export interface LoadedShellStartup {
 	readonly replayFile: string;
 	/** Every file written, for deletion. */
 	readonly files: readonly string[];
+	/** Aliases left out because they would make a command wait for an answer, such as `rm='rm -i'`. */
+	readonly skippedAliases: readonly ShellAlias[];
 }
 
 /** Why a load failed, in words for the notice. Never carries anything a startup file printed. */
@@ -124,15 +128,29 @@ interface RunResult {
 	readonly stdout: string;
 	readonly stderr: string;
 	readonly exitCode: number | null;
+	/** Stopped at the load's deadline, or not started because it had passed. */
 	readonly timedOut: boolean;
+	/** Stopped, or not started, because the session closed. */
+	readonly aborted: boolean;
+}
+
+/** Output kept from one run, per stream: enough for the markers a check prints, never what a startup file floods. */
+const MAX_KEPT_OUTPUT_BYTES = 64 * 1024;
+
+interface RunOptions {
+	readonly cwd: string;
+	readonly env: NodeJS.ProcessEnv;
+	/** When the whole load must be done, as `Date.now()` time: every run of one load shares it. */
+	readonly deadline: number;
+	readonly signal?: AbortSignal;
 }
 
 /** Run a shell with its output collected in memory, stopping its whole tree at the deadline or on abort. */
-async function runShell(
-	shell: string,
-	args: readonly string[],
-	options: { cwd: string; env: NodeJS.ProcessEnv; signal?: AbortSignal },
-): Promise<RunResult> {
+async function runShell(shell: string, args: readonly string[], options: RunOptions): Promise<RunResult> {
+	const notRun = { stdout: "", stderr: "", exitCode: null };
+	if (options.signal?.aborted) return { ...notRun, timedOut: false, aborted: true };
+	const remaining = options.deadline - Date.now();
+	if (remaining <= 0) return { ...notRun, timedOut: true, aborted: false };
 	let process_: ShellProcess;
 	try {
 		process_ = await spawnShellProcess(shell, args, {
@@ -144,23 +162,32 @@ async function runShell(
 		throw new ShellStartupError(`${executableName(shell)} couldn't be started`);
 	}
 	const { child } = process_;
-	const stdout: Buffer[] = [];
-	const stderr: Buffer[] = [];
-	child.stdout?.on("data", (chunk: Buffer) => stdout.push(chunk));
-	child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk));
+	const kept = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
+	const keptBytes = { stdout: 0, stderr: 0 };
+	const keep = (stream: "stdout" | "stderr") => (chunk: Buffer) => {
+		const room = MAX_KEPT_OUTPUT_BYTES - keptBytes[stream];
+		if (room <= 0) return;
+		const part = chunk.length > room ? chunk.subarray(0, room) : chunk;
+		kept[stream].push(part);
+		keptBytes[stream] += part.length;
+	};
+	child.stdout?.on("data", keep("stdout"));
+	child.stderr?.on("data", keep("stderr"));
 	const waitAbort = new AbortController();
 	let timedOut = false;
 	const timer = setTimeout(() => {
 		timedOut = true;
 		waitAbort.abort();
 		process_.stop();
-	}, SHELL_STARTUP_TIMEOUT_MS);
+	}, remaining);
 	timer.unref?.();
 	const onAbort = () => {
 		waitAbort.abort();
 		process_.stop();
 	};
 	options.signal?.addEventListener("abort", onAbort, { once: true });
+	// The session may have closed while the shell started: an abort before the listener existed never fires it.
+	if (options.signal?.aborted) onAbort();
 	try {
 		let exitCode: number | null = null;
 		try {
@@ -169,10 +196,11 @@ async function runShell(
 			// Stopped at the deadline or on abort: the result says which.
 		}
 		return {
-			stdout: Buffer.concat(stdout).toString("utf8"),
-			stderr: Buffer.concat(stderr).toString("utf8"),
+			stdout: Buffer.concat(kept.stdout).toString("utf8"),
+			stderr: Buffer.concat(kept.stderr).toString("utf8"),
 			exitCode,
 			timedOut,
+			aborted: options.signal?.aborted === true,
 		};
 	} finally {
 		clearTimeout(timer);
@@ -217,7 +245,7 @@ async function replaysCleanly(
 	runner: CommandShell,
 	runnerPath: string,
 	file: string,
-	options: { cwd: string; env: NodeJS.ProcessEnv; signal?: AbortSignal; noStartupFiles?: boolean },
+	options: RunOptions & { noStartupFiles?: boolean },
 ): Promise<boolean> {
 	let args: string[];
 	if (runner === "powershell") {
@@ -237,7 +265,7 @@ async function replaysCleanly(
 		args = options.noStartupFiles ? ["-f", "-c", script] : ["-c", script];
 	}
 	const result = await runShell(runnerPath, args, options);
-	if (result.timedOut) return false;
+	if (result.timedOut || result.aborted) return false;
 	const stdout = result.stdout.replaceAll("\r\n", "\n");
 	const begin = stdout.indexOf(`${BEGIN_MARK}\n`);
 	const end = stdout.indexOf(END_MARK, begin);
@@ -255,10 +283,17 @@ function interactiveShellFlags(family: "bash" | "zsh"): string[] {
 	return family === "bash" && process.platform !== "darwin" && process.platform !== "win32" ? ["-i"] : ["-i", "-l"];
 }
 
+/** The reason for a load that ran out of time: its one deadline covers the shell and every check. */
+function timeoutError(target: ShellStartupTarget): ShellStartupError {
+	return new ShellStartupError(
+		`${executableName(target.source)} took longer than ${SHELL_STARTUP_TIMEOUT_MS / 1000} seconds to start`,
+	);
+}
+
 async function captureDefinitions(
 	target: ShellStartupTarget,
 	dir: string,
-	options: { cwd: string; env: NodeJS.ProcessEnv; signal?: AbortSignal },
+	options: RunOptions,
 	files: string[],
 ): Promise<ShellDefinitions> {
 	const record = await createPrivateFile(dir, `shell-startup-${target.family}.record`);
@@ -282,8 +317,8 @@ async function captureDefinitions(
 	}
 	const name = executableName(target.source);
 	const result = await runShell(target.source, args, options);
-	if (result.timedOut)
-		throw new ShellStartupError(`${name} took longer than ${SHELL_STARTUP_TIMEOUT_MS / 1000} seconds to start`);
+	if (result.aborted) throw new ShellStartupError("the session closed");
+	if (result.timedOut) throw timeoutError(target);
 	let text: string;
 	try {
 		text = await readFile(record, "utf8");
@@ -310,7 +345,12 @@ export async function loadShellStartup(
 ): Promise<LoadedShellStartup> {
 	const dir = await ensureSessionTempDirAsync(options.dir);
 	const files: string[] = [];
-	const run = { cwd: options.cwd, env: options.env, signal: options.signal };
+	const run: RunOptions = {
+		cwd: options.cwd,
+		env: options.env,
+		deadline: Date.now() + SHELL_STARTUP_TIMEOUT_MS,
+		...(options.signal === undefined ? {} : { signal: options.signal }),
+	};
 	try {
 		const definitions = await captureDefinitions(target, dir, run, files);
 		for (const isolate of [false, true]) {
@@ -358,8 +398,17 @@ export async function loadShellStartup(
 				clean = await replaysCleanly(target.runner, target.runnerPath, replayFile, run);
 			}
 			files.push(...written);
-			if (clean) return { target, definitions, replayFile, files };
+			if (clean)
+				return {
+					target,
+					definitions,
+					replayFile,
+					files,
+					skippedAliases: definitions.aliases.filter((alias) => isPromptingAlias(alias.value)),
+				};
 			await Promise.all(written.map((file) => rm(file, { force: true, recursive: true })));
+			if (options.signal?.aborted) throw new ShellStartupError("the session closed");
+			if (Date.now() >= run.deadline) throw timeoutError(target);
 		}
 		throw new ShellStartupError(
 			`${executableName(target.runnerPath)} couldn't load what ${executableName(target.source)} defines`,
@@ -433,9 +482,14 @@ function applyStartupVariables(env: NodeJS.ProcessEnv, definitions: ShellDefinit
 		if (takesStartupVariable(name)) delete env[environmentKey(env, name)];
 }
 
+/** How a note names what was read: "bash startup files", "zsh startup files" or "PowerShell profile". */
+function startupFilesLabel(target: ShellStartupTarget): string {
+	return target.family === "powershell" ? "PowerShell profile" : `${target.family} startup files`;
+}
+
 type Entry =
 	| { readonly state: "loading"; readonly done: Promise<void> }
-	| { readonly state: "ready"; readonly loaded: LoadedShellStartup }
+	| { readonly state: "ready"; readonly loaded: LoadedShellStartup; noticePending: boolean }
 	| { readonly state: "failed"; readonly reason: string; noticePending: boolean };
 
 export interface ShellStartupFilesOptions {
@@ -476,7 +530,8 @@ export class ShellStartupFiles {
 		} catch {
 			return undefined;
 		}
-		if (target === undefined) return undefined;
+		// The session may have closed while the shell was looked up.
+		if (target === undefined || this.disposed) return undefined;
 		const key = [target.family, target.source, target.runner, target.runnerPath].join("\0");
 		let entry = this.entries.get(key);
 		if (entry === undefined) {
@@ -493,7 +548,7 @@ export class ShellStartupFiles {
 					});
 					if (this.disposed)
 						await Promise.all(loaded.files.map((file) => rm(file, { force: true, recursive: true })));
-					else this.entries.set(key, { state: "ready", loaded });
+					else this.entries.set(key, { state: "ready", loaded, noticePending: loaded.skippedAliases.length > 0 });
 				} catch (error) {
 					const reason = error instanceof ShellStartupError ? error.message : "the load failed";
 					this.entries.set(key, { state: "failed", reason, noticePending: true });
@@ -523,7 +578,7 @@ export class ShellStartupFiles {
 		if (entry.state === "failed") {
 			if (!entry.noticePending) return undefined;
 			entry.noticePending = false;
-			const label = target.family === "powershell" ? "PowerShell profile" : `${target.family} startup files`;
+			const label = startupFilesLabel(target);
 			return {
 				notice: `Note: commands run without the aliases, functions and PATH from your ${label} because ${entry.reason}. To fix this, see ${TROUBLESHOOTING_URL}.`,
 				applyEnvironment: () => {},
@@ -531,7 +586,13 @@ export class ShellStartupFiles {
 			};
 		}
 		const { loaded } = entry;
+		let notice: string | undefined;
+		if (entry.noticePending) {
+			entry.noticePending = false;
+			notice = `Note: Atomic skipped these aliases from your ${startupFilesLabel(loaded.target)} because they would prompt and commands can't answer: ${loaded.skippedAliases.map(aliasForDisplay).join(", ")}.`;
+		}
 		return {
+			...(notice === undefined ? {} : { notice }),
 			...(loaded.target.runner === "zsh" ? {} : { prefix: replayPrefix(loaded.target.runner, loaded.replayFile) }),
 			applyEnvironment: (env) => {
 				applyStartupVariables(env, loaded.definitions);

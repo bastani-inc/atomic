@@ -298,6 +298,98 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		assert.deepEqual(await setup!.explain("nosuch", "bash: line 1: nosuch: command not found\n", 127), []);
 		await files.dispose();
 	});
+
+	test("RHEL's prompting aliases are left out with one note, and other aliases stay", async () => {
+		bashrc(
+			[
+				// root's ~/.bashrc on RHEL, Rocky and Fedora
+				"alias rm='rm -i'",
+				"alias cp='cp -i'",
+				"alias mv='mv -i'",
+				"alias ln='ln -i'",
+				"alias ll='ls -l'",
+				"alias del='rm -I --'",
+				"",
+			].join("\n"),
+		);
+		writeFileSync(join(sandbox, "a.txt"), "a");
+		writeFileSync(join(sandbox, "b.txt"), "b");
+		const files = startupFiles();
+
+		const first = await files.prepare("bash", undefined);
+		const second = await files.prepare("bash", undefined);
+		const result = runWith(first, "cp a.txt b.txt && rm a.txt && type -t ll && type -t rm");
+
+		assert.equal(
+			first?.notice,
+			"Note: Atomic skipped these aliases from your bash startup files because they would prompt and commands can't answer: cp='cp -i', del='rm -I --', ln='ln -i', mv='mv -i', rm='rm -i'.",
+		);
+		assert.equal(second?.notice, undefined);
+		assert.equal(result.output, "alias\nfile\n");
+		assert.equal(existsSync(join(sandbox, "a.txt")), false);
+		assert.equal(readFileSync(join(sandbox, "b.txt"), "utf8"), "a");
+		await files.dispose();
+	});
+
+	test("functions from version managers find the variables their setup exported", async () => {
+		mkdirSync(join(home, "conda", "bin"), { recursive: true });
+		executable(join(home, "conda", "bin", "conda"), '#!/bin/sh\necho "conda $*"\n');
+		mkdirSync(join(sandbox, "jsproject"));
+		bashrc(
+			[
+				// The shapes `fnm env --use-on-cd`, nvm.sh, `conda init` and `mise activate` leave behind.
+				'export FNM_MULTISHELL_PATH="$HOME/fnm_multishells/1"',
+				'__fnm_use_if_file_found() { [ -n "$FNM_MULTISHELL_PATH" ] || { echo "fnm env missing" >&2; return 1; }; }',
+				'__fnmcd() { \\cd "$@" || return $?; __fnm_use_if_file_found; }',
+				"alias cd=__fnmcd",
+				'export NVM_DIR="$HOME/.nvm"',
+				`nvm() { [ -n "$NVM_DIR" ] && echo "nvm in \${NVM_DIR##*/}"; }`,
+				'export CONDA_EXE="$HOME/conda/bin/conda"',
+				'conda() { "$CONDA_EXE" "$@"; }',
+				'export __MISE_ORIG_PATH="$PATH"',
+				'mise() { [ -n "$__MISE_ORIG_PATH" ] && echo mise ready; }',
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+
+		const result = runWith(
+			await files.prepare("bash", undefined),
+			"cd jsproject && echo in-project && nvm && conda list && mise",
+		);
+
+		assert.equal(result.output, "in-project\nnvm in .nvm\nconda list\nmise ready\n");
+		await files.dispose();
+	});
+
+	test("closing the session stops a load still reading startup files, before or after its shell starts", async () => {
+		bashrc('sleep 1\ntouch "$HOME/still-ran"\n');
+		const closedEarly = startupFiles();
+		const early = closedEarly.prepare("bash", undefined);
+		await closedEarly.dispose();
+		const closedLate = startupFiles();
+		const late = closedLate.prepare("bash", undefined);
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		const closing = Date.now();
+		await closedLate.dispose();
+
+		assert.equal(await early, undefined);
+		assert.equal(await late, undefined);
+		assert.ok(Date.now() - closing < 900);
+		await new Promise((resolve) => setTimeout(resolve, 1500));
+		assert.equal(existsSync(join(home, "still-ran")), false);
+		assert.deepEqual(existsSync(sessionTemp) ? readdirSync(sessionTemp) : [], []);
+	});
+
+	test("startup files that print without end still load", async () => {
+		bashrc("head -c 20000000 /dev/zero\nhead -c 20000000 /dev/zero >&2\nalias hi='echo hi'\n");
+		const files = startupFiles();
+
+		const result = runWith(await files.prepare("bash", undefined), "hi");
+
+		assert.equal(result.output, "hi\n");
+		await files.dispose();
+	});
 });
 
 test("posixQuote keeps every byte of a value", () => {

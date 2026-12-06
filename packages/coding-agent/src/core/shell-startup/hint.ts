@@ -78,6 +78,11 @@ const MAX_EXPLAINED_NAMES = 3;
 /** An alias value shown in full: words without `=`, `$`, quotes or backquotes, and short. */
 const SHOWABLE_ALIAS_VALUE = /^[^=$'"`\\\n]{1,80}$/;
 
+/** An alias as `name='value'`, or only its name when its value could carry a credential. */
+export function aliasForDisplay(alias: { readonly name: string; readonly value: string }): string {
+	return SHOWABLE_ALIAS_VALUE.test(alias.value) ? `${alias.name}='${alias.value}'` : alias.name;
+}
+
 /** The names a failed command's output says could not be found, in order, without repeats. */
 export function missingCommandNames(output: string, powershell: boolean): string[] {
 	const names: string[] = [];
