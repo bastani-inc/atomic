@@ -602,7 +602,7 @@ async function restoreSnapshotAttempt(
 			: localMarker?.imagePath
 				? await assertConfinedImagePath(config.imageDir, localMarker.imagePath)
 				: join(stateDir, `worktree${imageExtensionForFormat(localFormat)}`);
-		slotLock = await lockRestoreSlot(targetImagePath);
+		slotLock = await lockRestoreSlot(mountPoint, stateDir, targetImagePath);
 		// Reclaim stale temporary directories, staged images and markers left by dead crashed processes, on every
 		// restore including one that finds the worktree already current (never sweep `.atomic-restore-prev-*` blindly;
 		// an orphaned backup may hold unsaved local work).

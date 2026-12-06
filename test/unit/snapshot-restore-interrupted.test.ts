@@ -32,7 +32,10 @@ import {
 	writeRestoreMarker,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import { localImageUntouched } from "../../packages/coding-agent/src/core/snapshots/restore.js";
-import { restoreSlotLockPath } from "../../packages/coding-agent/src/core/snapshots/restore-slot.js";
+import {
+	restoreSlotLockPath,
+	restoreWorktreeLockPath,
+} from "../../packages/coding-agent/src/core/snapshots/restore-slot.js";
 
 const IMAGE_BYTES = 16 * 1024 * 1024;
 const BLOCK = 4096;
@@ -492,6 +495,48 @@ describe("one restore into an image at a time", () => {
 		holder.kill("SIGKILL");
 		await exited;
 		assert.equal((await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common })).status, "restored");
+	});
+
+	test("a restore into a worktree folder another restore holds is refused as busy, even into another image", async () => {
+		const env = await behindHeadWorktree();
+		const nativeIndex = fileURLToPath(new URL("../../packages/natives/native/index.js", import.meta.url));
+		const holder = spawn(
+			process.execPath,
+			[
+				"-e",
+				`const lock = require(${JSON.stringify(nativeIndex)}).tryAdvisoryLock(${JSON.stringify(restoreWorktreeLockPath(env.stateDir))}, 0);` +
+					`if (!lock) process.exit(3); process.stdout.write("locked\\n"); setInterval(() => {}, 1000);`,
+			],
+			{ stdio: ["ignore", "pipe", "inherit"] },
+		);
+		children.push(holder);
+		await new Promise<void>((resolveLocked, rejectLocked) => {
+			holder.stdout!.on("data", (chunk: Buffer) => {
+				if (chunk.toString().includes("locked")) resolveLocked();
+			});
+			holder.on("exit", (code) => rejectLocked(new Error(`lock holder exited with ${code}`)));
+		});
+		const otherImage = join(env.root, "other", "worktree.img");
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, imagePath: otherImage, ...env.common }),
+			(error) =>
+				error instanceof SnapshotError &&
+				error.code === "busy" &&
+				error.retryable === true &&
+				error.message === `Another restore into "${env.workB}" is running. Wait for it to finish, then retry.`,
+		);
+		assert.equal(existsSync(otherImage), false);
+	});
+
+	test("lock files a killed restore left behind, empty or naming any process, never block the next restore", async () => {
+		const env = await behindHeadWorktree();
+		for (const leftover of ["", `${process.pid}:old`, "1:old", "999999999:old"]) {
+			writeFileSync(restoreWorktreeLockPath(env.stateDir), leftover);
+			writeFileSync(restoreSlotLockPath(env.imageB), leftover);
+			const restored = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+			assert.notEqual(restored.status, "conversation-only", JSON.stringify({ leftover, restored }));
+		}
 	});
 });
 
