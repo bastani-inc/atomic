@@ -405,17 +405,15 @@ class RemoteComponent implements Component {
 
 	handleInput(data: string): Promise<boolean | undefined> {
 		if (this.disposed || this.retiredShowing !== undefined) return Promise.resolve(undefined);
-		if (this.held.active) {
-			// A move key after one the engine has not answered may land where that one leads: it waits its turn, and so
-			// does any key behind it. Any other key goes to the engine now, right behind the key before it, as it would
-			// without a viewport here: Esc right after an Enter that opens a page still reaches the engine before the
-			// page has opened.
-			if ((this.pendingInputs.size > 0 && this.isHeldMove(data)) || this.queuedKeys.length > 0) {
-				const hint = isHintActivation();
-				return new Promise((resolve) => this.queuedKeys.push({ data, hint, resolve }));
-			}
-			if (this.moveHeld(data)) return Promise.resolve(true);
+		// A move key after one the engine has not answered may land where that one leads: it waits its turn, and so
+		// does any key behind it, also once a frame has given the viewport back to the component. Any other key goes to
+		// the engine now, right behind the key before it, as it would without a viewport here: Esc right after an Enter
+		// that opens a page still reaches the engine before the page has opened.
+		if (this.queuedKeys.length > 0 || (this.held.active && this.pendingInputs.size > 0 && this.isHeldMove(data))) {
+			const hint = isHintActivation();
+			return new Promise((resolve) => this.queuedKeys.push({ data, hint, resolve }));
 		}
+		if (this.held.active && this.moveHeld(data)) return Promise.resolve(true);
 		return this.forwardInput(data, isHintActivation());
 	}
 

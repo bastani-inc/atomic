@@ -52,6 +52,8 @@ interface Item {
 /** The engine's list: a title, its items (each drawn selected too), and a hint. */
 class ListComponent {
 	items: Item[] = [];
+	/** False once the component scrolls its rows itself again: hostViewport() then answers nothing. */
+	hostScrolls = true;
 	spec: HostViewportSpec = {
 		head: 1,
 		foot: 1,
@@ -80,8 +82,8 @@ class ListComponent {
 	paintedRowKey(row: number): string | undefined {
 		return this.rows()[row]?.key;
 	}
-	hostViewport(): HostViewportSpec {
-		return this.spec;
+	hostViewport(): HostViewportSpec | undefined {
+		return this.hostScrolls ? this.spec : undefined;
 	}
 	onHostViewport(state: HostViewportState): void {
 		this.told.push(state);
@@ -114,6 +116,8 @@ interface Pipe {
 	engine(): TUI;
 	/** Hold the host's commands until released, as an engine busy with other work does. */
 	holdCommands(hold: boolean): void;
+	/** Let the engine take the held commands up to and including the first that `last` picks; the rest stay held. */
+	releaseThrough(last: (command: InteractiveEngineCommand) => boolean): void;
 	dispose(): void;
 }
 
@@ -188,6 +192,11 @@ async function pipe(list = new ListComponent(), as: "custom" | "widget" = "custo
 		holdCommands: (hold) => {
 			holding = hold;
 			if (!hold) for (const command of held.splice(0)) service.handleLine(serializeInteractiveEngineFrame(command));
+		},
+		releaseThrough: (last) => {
+			const at = held.findIndex(last);
+			assert.ok(at >= 0, "the command is held");
+			for (const command of held.splice(0, at + 1)) service.handleLine(serializeInteractiveEngineFrame(command));
 		},
 		dispose: () => {
 			controller.dispose();
@@ -326,6 +335,43 @@ describe("a viewport the host owns", () => {
 			assert.equal(await down, true);
 			assert.deepEqual(keys(), [ENTER, ESC], "the frame still lets the host move the cursor itself");
 			assert.match(p.host().render(100).join("\n"), /> item 1/);
+		} finally {
+			p.dispose();
+		}
+	});
+
+	test("a key typed after a frame gives the viewport back to the component still waits behind the queued keys", async () => {
+		const list = new ListComponent();
+		list.items = items(30);
+		const p = await pipe(list);
+		try {
+			painted(p);
+			p.holdCommands(true);
+			const enter = p.host().handleInput(ENTER);
+			const esc = p.host().handleInput(ESC);
+			// Waits for Enter's frame: it may land where Enter leads.
+			const down = p.host().handleInput(DOWN);
+			// Enter opened something the component scrolls itself: its frame gives the viewport back.
+			list.hostScrolls = false;
+			// The engine takes Enter and the frame request sent with it, not Esc yet.
+			let enterSent = false;
+			p.releaseThrough((command) => {
+				if (command.type === "engine_custom_input" && command.data === ENTER) enterSent = true;
+				else if (enterSent && command.type === "engine_custom_render") return true;
+				return false;
+			});
+			assert.equal(await enter, true);
+			for (let attempt = 0; attempt < 200 && !/item 29/.test(p.host().render(100).join("\n")); attempt++)
+				await sleep(5);
+			assert.match(p.host().render(100).join("\n"), /item 29/, "the component draws all its rows again");
+			// Esc is still unanswered, and the arrow still waits; a key typed now goes after the arrow.
+			const x = p.host().handleInput("x");
+			p.holdCommands(false);
+			await Promise.all([esc, down, x]);
+			assert.deepEqual(
+				list.handled.map((key) => key.data),
+				[ENTER, ESC, DOWN, "x"],
+			);
 		} finally {
 			p.dispose();
 		}
