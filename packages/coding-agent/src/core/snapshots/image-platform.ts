@@ -2892,7 +2892,8 @@ export async function readWindowsAttachment(
  * is mounted at it, but only on a plain folder or, when `imagePath` is given, a folder with that image's own volume
  * mounted at it: a file, a link, or another disk mounted there, is left alone. Prints `DENIED` once the folder's own rules
  * (as icacls saves them, in SDDL, so by SID whatever the system's language) deny everyone both new files and new
- * folders on the folder itself (not only on what it holds), else `NOT_DENIED<tab>reason`.
+ * folders on the folder itself (not only on what it holds), else `NOT_DENIED<tab>reason`: what is at the folder
+ * instead, icacls's own exit status and words, or the account an Allow rule ahead of the deny still lets write there.
  */
 export function windowsRefuseNewEntriesScript(mountPoint: string, imagePath?: string): string {
 	// Errors don't stop it (Windows PowerShell 5.1 turns a native program's standard error into errors): what the
@@ -2905,22 +2906,26 @@ export function windowsRefuseNewEntriesScript(mountPoint: string, imagePath?: st
 		// The folder's own access rules (the DACL, `D:`, as icacls saves them for the folder itself), in their order: the
 		// refusal counts when a deny for everyone set on the folder itself (not inherited, not only for what it holds)
 		// comes before any rule that lets anyone at all add files or folders there (whoever it names may be the program
-		// writing).
+		// writing). `Rules` answers `DENIED`, `ALLOW<tab>SID` for the first such rule ahead of it, or `NONE`.
 		"function Mask([string]$rights) { if ($rights -match '^0x') { $m = [Convert]::ToInt32($rights.Substring(2), 16); if ($m -band 0x50000000) { $m = $m -bor 6 }; return $m }; $m = 0; foreach ($r in [regex]::Matches($rights, '..')) { switch ($r.Value) { 'DC' { $m = $m -bor 2 } 'LC' { $m = $m -bor 4 } 'FA' { $m = $m -bor 6 } 'FW' { $m = $m -bor 6 } 'GA' { $m = $m -bor 6 } 'GW' { $m = $m -bor 6 } } }; return $m }",
-		"function Refused { $saved = Join-Path ([System.IO.Path]::GetTempPath()) ('atomic-rules-' + [guid]::NewGuid().ToString('N') + '.txt'); & icacls.exe $mp /save $saved /L 2>&1 | Out-Null; $sddl = ''; if (Test-Path -LiteralPath $saved) { $sddl = Get-Content -LiteralPath $saved -Raw -Encoding Unicode; Remove-Item -LiteralPath $saved -Force -ErrorAction SilentlyContinue }; $dacl = [regex]::Match($sddl, 'D:[A-Z]*((?:\\([^)]*\\))*)'); if (-not $dacl.Success) { return $false }; foreach ($ace in [regex]::Matches($dacl.Groups[1].Value, '\\(([A-Z]+);([A-Z]*);([^;]*);[^;]*;[^;]*;([^;)]*)\\)')) { $type = $ace.Groups[1].Value; $flags = @([regex]::Matches($ace.Groups[2].Value, '..') | ForEach-Object { $_.Value }); $mask = Mask $ace.Groups[3].Value; $sid = $ace.Groups[4].Value; if ($type -eq 'A' -and $flags -notcontains 'IO' -and ($mask -band 6)) { return $false }; if ($type -eq 'D' -and @('WD', 'S-1-1-0') -contains $sid -and $flags -notcontains 'ID' -and $flags -notcontains 'IO' -and (($mask -band 6) -eq 6)) { return $true } }; return $false }",
+		"function Rules { $saved = Join-Path ([System.IO.Path]::GetTempPath()) ('atomic-rules-' + [guid]::NewGuid().ToString('N') + '.txt'); & icacls.exe $mp /save $saved /L 2>&1 | Out-Null; $sddl = ''; if (Test-Path -LiteralPath $saved) { $sddl = Get-Content -LiteralPath $saved -Raw -Encoding Unicode; Remove-Item -LiteralPath $saved -Force -ErrorAction SilentlyContinue }; $dacl = [regex]::Match($sddl, 'D:[A-Z]*((?:\\([^)]*\\))*)'); if (-not $dacl.Success) { return 'NONE' }; foreach ($ace in [regex]::Matches($dacl.Groups[1].Value, '\\(([A-Z]+);([A-Z]*);([^;]*);[^;]*;[^;]*;([^;)]*)\\)')) { $type = $ace.Groups[1].Value; $flags = @([regex]::Matches($ace.Groups[2].Value, '..') | ForEach-Object { $_.Value }); $mask = Mask $ace.Groups[3].Value; $sid = $ace.Groups[4].Value; if ($type -eq 'A' -and $flags -notcontains 'IO' -and ($mask -band 6)) { return 'ALLOW' + [char]9 + $sid }; if ($type -eq 'D' -and @('WD', 'S-1-1-0') -contains $sid -and $flags -notcontains 'ID' -and $flags -notcontains 'IO' -and (($mask -band 6) -eq 6)) { return 'DENIED' } }; return 'NONE' }",
+		// The account an SDDL SID (or its two-letter alias) names, by name where Windows knows it, else the SID itself.
+		"function Account([string]$sid) { try { $id = (New-Object System.Security.AccessControl.RawSecurityDescriptor ('D:(A;;0x1;;;' + $sid + ')')).DiscretionaryAcl[0].SecurityIdentifier } catch { return $sid }; try { return $id.Translate([System.Security.Principal.NTAccount]).Value } catch { return $id.Value } }",
 		"$before = Kind",
 		"if ($before -eq 'missing') { 'NOT_DENIED' + [char]9 + 'the folder isn''t there'; exit 0 }",
 		"if ($before -eq 'file') { 'NOT_DENIED' + [char]9 + 'it is a file, not a folder, so Atomic left it alone'; exit 0 }",
 		"if ($before -eq 'link') { 'NOT_DENIED' + [char]9 + 'it is a link, so Atomic left it alone'; exit 0 }",
 		"if ($before -eq 'other-volume') { 'NOT_DENIED' + [char]9 + 'a volume Atomic didn''t mount there is mounted at it, so Atomic left it alone'; exit 0 }",
 		// Set only when the folder doesn't refuse new entries yet, so the rule isn't added again at every mount or detach.
-		"if (Refused) { 'DENIED'; exit 0 }",
+		"if ((Rules) -eq 'DENIED') { 'DENIED'; exit 0 }",
 		// icacls's own words: an error line PowerShell wraps in an error record is taken by its message alone.
 		"$out = (& icacls.exe $mp /deny '*S-1-1-0:(OI)(CI)(WD,AD)' /L 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ } } | Where-Object { $_ -and $_.Trim() } | ForEach-Object { $_.Trim() }) -join ' '",
 		"$code = $LASTEXITCODE",
 		"if ((Kind) -ne $before) { 'NOT_DENIED' + [char]9 + 'it turned into a link, or something else, while Atomic set its rules'; exit 0 }",
 		// Only when this icacls run set it and the folder's own rules then show it.
-		"if ($code -eq 0 -and (Refused)) { 'DENIED' } else { 'NOT_DENIED' + [char]9 + ('icacls exited ' + $code + ': ' + $out) }",
+		"if ($code -ne 0) { 'NOT_DENIED' + [char]9 + ('icacls exited ' + $code + ': ' + $out); exit 0 }",
+		"$rules = Rules",
+		"if ($rules -eq 'DENIED') { 'DENIED' } elseif ($rules -like 'ALLOW*') { 'NOT_DENIED' + [char]9 + ('an Allow rule for ' + (Account $rules.Substring(6)) + ' comes before the deny, so that account can still write there') } else { 'NOT_DENIED' + [char]9 + ('icacls exited 0, but the folder''s own rules don''t show the deny' + $(if ($out) { ' (' + $out + ')' } else { '' })) }",
 	].join("; ");
 }
 
