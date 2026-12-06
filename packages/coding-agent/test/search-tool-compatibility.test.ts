@@ -2,6 +2,7 @@ import { mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { validateToolArguments } from "@bastani/atomic-ai";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createFindToolDefinition } from "../src/core/tools/find.js";
 import { createGrepToolDefinition } from "../src/core/tools/grep.js";
@@ -35,7 +36,6 @@ describe("find and search builtins", () => {
 		expect(Object.keys(properties).sort()).toEqual([
 			"action",
 			"budgetMs",
-			"case",
 			"gitignore",
 			"i",
 			"id",
@@ -44,6 +44,28 @@ describe("find and search builtins", () => {
 			"skip",
 			"wait",
 		]);
+	});
+
+	it("takes i as its one case flag and still reads the older case from models that send it (#7188)", async () => {
+		writeFileSync(join(testDir, "greeting.txt"), "Hello there\n");
+		const search = createSearchToolDefinition(testDir);
+		const prepare = (args: Record<string, unknown>) =>
+			validateToolArguments(search, {
+				type: "toolCall",
+				id: "case-flag",
+				name: "search",
+				arguments: search.prepareArguments!(args) as Record<string, unknown>,
+			});
+		expect(prepare({ pattern: "hello", case: false })).toEqual({ pattern: "hello", i: true });
+		expect(prepare({ pattern: "hello", case: "false" })).toEqual({ pattern: "hello", i: true });
+		expect(prepare({ pattern: "hello", i: false, case: false })).toEqual({ pattern: "hello", i: true });
+		expect(prepare({ pattern: "hello", case: true })).toEqual({ pattern: "hello" });
+		expect(prepare({ pattern: "hello", i: true, case: true })).toEqual({ pattern: "hello", i: true });
+		expect(prepare({ pattern: "hello", case: null })).toEqual({ pattern: "hello" });
+		const run = async (args: Record<string, unknown>) => textOutput(await search.execute("case-flag", prepare(args)));
+		expect(await run({ pattern: "hello", i: true })).toContain("Hello there");
+		expect(await run({ pattern: "hello", case: false })).toContain("Hello there");
+		expect(await run({ pattern: "hello", case: true })).not.toContain("Hello there");
 	});
 
 	it("custom find operations can return exact remote file paths", async () => {

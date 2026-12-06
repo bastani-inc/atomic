@@ -380,8 +380,8 @@ Entries in `paths` can be files, directories (including filesystem roots), globs
 
 `search` searches file and resource contents with a regular expression and can observe background `history://` searches using the same `wait` and `action: "wait"` model as `bash` and `read`. It supports two mutually exclusive call modes:
 
-- **Search contents:** Pass `pattern` (required), plus optional `paths` (string or string array; omitted or empty searches `.`), `i` (boolean), `case` (boolean), `gitignore` (default `true`), `skip` (non-negative integer or `null`, floored; ignored in single-file mode), and `wait` (used when `paths` includes a `history://` URL). Atomic searches hidden files by default.
-- **Wait on a background history search:** Pass `action: "wait"`, `id` (such as `"history-3"`), and optional `budgetMs` (omit for the default 10-second wait, or pass `0` to check immediately). A wait ignores the search fields (`pattern`, `paths`, `i`, `case`, `gitignore`, `skip`, and `wait`). Like a `read` wait, it observes only `history-N` tasks.
+- **Search contents:** Pass `pattern` (required), plus optional `paths` (string or string array; omitted or empty searches `.`), `i` (boolean; `true` matches regardless of case), `gitignore` (default `true`), `skip` (non-negative integer or `null`, floored; ignored in single-file mode), and `wait` (used when `paths` includes a `history://` URL). Atomic searches hidden files by default.
+- **Wait on a background history search:** Pass `action: "wait"`, `id` (such as `"history-3"`), and optional `budgetMs` (omit for the default 10-second wait, or pass `0` to check immediately). A wait ignores the search fields (`pattern`, `paths`, `i`, `gitignore`, `skip`, and `wait`). Like a `read` wait, it observes only `history-N` tasks.
 
 `search` tells the two modes apart the way [`bash`](#bash) does: `pattern` with no `history-N` task ID searches, and a task ID with no `pattern` (or with `action: "wait"`) waits. A call with `pattern` and a task ID but no `action: "wait"` is refused with both corrected calls.
 

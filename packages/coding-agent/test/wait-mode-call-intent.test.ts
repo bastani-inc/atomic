@@ -71,7 +71,6 @@ describe('a call with a stray action: "wait" and no task ID runs as the call it 
 			paths: "history://sessions/0f0e0d0c-0b0a-4908-8706-050403020100",
 			i: false,
 			gitignore: true,
-			case: true,
 			wait: { kind: "foreground", budgetMs: 10000 },
 		});
 		assert.deepEqual(prepare(search, incidentCalls[1]!), {
@@ -79,7 +78,6 @@ describe('a call with a stray action: "wait" and no task ID runs as the call it 
 			paths: "history://sessions/0f0e0d0c-0b0a-4905-8706-050403020100",
 			i: false,
 			gitignore: true,
-			case: true,
 			wait: { kind: "foreground", budgetMs: 1000 },
 		});
 	});

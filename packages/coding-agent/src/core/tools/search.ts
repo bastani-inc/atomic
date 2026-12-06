@@ -65,9 +65,6 @@ const searchBaseSchema = Type.Object(
 		),
 		i: Type.Optional(Type.Boolean({ description: "Case-insensitive search." })),
 		gitignore: Type.Optional(Type.Boolean({ description: "Respect gitignore." })),
-		case: Type.Optional(
-			Type.Boolean({ description: "Set false for case-insensitive search (oh-my-pi compatibility)." }),
-		),
 		skip: Type.Optional(
 			Type.Union([
 				Type.Number({
@@ -94,8 +91,17 @@ const searchSchema = Type.Unsafe<SearchCallInput | SearchWaitInput>({
 	required: [],
 });
 const searchOptionalCallKeys = Object.keys(searchBaseSchema.properties).filter((key) => key !== "pattern");
+/**
+ * `i` is the one case flag the schema lists. Models that still send the older `case` keep working: `case: false`
+ * (or `"false"`) asks for a case-insensitive search, as `i: true` does, and any other `case` changes nothing.
+ */
+function withCaseAsI(args: unknown): unknown {
+	if (!isPlainObject(args) || !Object.hasOwn(args, "case")) return args;
+	const { case: caseSensitive, ...rest } = args;
+	return caseSensitive === false || caseSensitive === "false" ? { ...rest, i: true } : rest;
+}
 const prepareSearchInput = (args: unknown): SearchToolInput =>
-	prepareHistoryAwareInput<SearchToolInput>(args, "search", "pattern", searchOptionalCallKeys);
+	prepareHistoryAwareInput<SearchToolInput>(withCaseAsI(args), "search", "pattern", searchOptionalCallKeys);
 export const searchToolSystemPromptContribution = Object.freeze({
 	snippet: "Search file contents with regex patterns.",
 	guidelines: Object.freeze([HISTORY_TASK_GUIDELINE] as const),
@@ -626,7 +632,7 @@ export function createSearchToolDefinition(
 		const executionCwd = ctx?.cwd || cwd;
 		if (params.pattern.trim() === "") throw new Error("Pattern must not be empty");
 		const targets = await normalizeSearchTargets(params.paths, executionCwd);
-		const ignoreCase = params.i === true || params.case === false;
+		const ignoreCase = params.i === true;
 		const contextBefore = options?.contextBefore ?? 1,
 			contextAfter = options?.contextAfter ?? 3,
 			searchContext = Math.max(contextBefore, contextAfter);
