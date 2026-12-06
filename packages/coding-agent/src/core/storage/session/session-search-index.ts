@@ -82,7 +82,7 @@ export const MAX_INDEXED_ENTRY_CHARS = 8 * 1024 * 1024;
  */
 export const LARGE_ENTRY_CHARS = 64 * 1024;
 /** The characters (UTF-16 code units) of one part of an entry longer than {@link LARGE_ENTRY_CHARS}. */
-export const LARGE_PART_CHARS = 1024 * 1024;
+export const LARGE_PART_CHARS = 256 * 1024;
 /** The most sessions one page of {@link SqlSessionSearchIndex.backlog} reads. */
 export const SEARCH_BACKLOG_PAGE = 2_048;
 
@@ -103,11 +103,29 @@ const MAX_LITERALS_PER_SET = 8;
 const MAX_TERMS_PER_SET = 24;
 const INSERT_ROWS_PER_STATEMENT = 32;
 const MAX_LITERAL_CHARS = 200;
-const BATCH_CHARS = 12_288;
+/**
+ * The characters of search text one index write transaction aims to add: a transaction takes documents while they fit
+ * in this, and always at least one, so a single part of a long entry, with its 512-character overlap, can bring it to
+ * 262,656. Searches no longer write the index, so the writers are the indexing of written sessions and the catch-up,
+ * which make fewer and larger writes.
+ */
+const BATCH_CHARS = 262_144;
 const CANDIDATE_ROWS = 256;
 const SEQ_WINDOW = 4_096;
 const MERGE_PAGES = 8;
 const MERGE_STEPS_PER_WRITE = 8;
+/** The characters of search text a write adds for each {@link MERGE_STEPS_PER_WRITE} merge steps it owes. */
+const MERGE_CHARS = 12_288;
+/**
+ * The most merge steps one transaction runs: a write that owes more runs the rest in transactions of their own after
+ * it commits, which bounds the merge work any one transaction does.
+ */
+const MERGE_STEPS_PER_TRANSACTION = 16;
+
+/** The merge steps a write of `chars` characters owes: as many for each {@link MERGE_CHARS} as before. */
+function mergeStepsFor(chars: number): number {
+	return MERGE_STEPS_PER_WRITE * Math.max(1, Math.ceil(chars / MERGE_CHARS));
+}
 const MAX_MERGE_BACKLOG_WRITES = 16;
 
 interface SearchDoc {
@@ -231,14 +249,15 @@ interface TrigramEngine {
 		signal?: AbortSignal,
 	): Promise<void>;
 	/**
-	 * `merge` of `MERGE_STEPS_PER_WRITE` steps then `insert`, as one sequence, for a transaction that runs sequences
-	 * (#6082): whether every merge step found work. Absent where the engine has no merge steps.
+	 * `merge` of `steps` steps then `insert`, as one sequence, for a transaction that runs sequences (#6082): whether
+	 * every merge step found work. Absent where the engine has no merge steps.
 	 */
 	writeSequence?(
 		runSequence: RunSequence,
 		tables: SearchTables,
 		sid: number,
 		docs: readonly SearchDoc[],
+		steps: number,
 		signal?: AbortSignal,
 	): Promise<boolean>;
 	/**
@@ -416,14 +435,14 @@ const sqliteFts: TrigramEngine = {
 	},
 	// The same statements in the same order, checking the signal at the same places, as `merge` and `insert` one
 	// statement at a time.
-	async writeSequence(runSequence, tables, sid, docs, signal) {
+	async writeSequence(runSequence, tables, sid, docs, steps, signal) {
 		const repeated = await runSequence({
-			repeat: ftsMergeStep(tables, MERGE_STEPS_PER_WRITE),
+			repeat: ftsMergeStep(tables, steps),
 			statements: ftsInserts(tables, sid, docs),
 			signal,
 		});
 		signal?.throwIfAborted();
-		return repeated === MERGE_STEPS_PER_WRITE;
+		return repeated === steps;
 	},
 	forgetStatement(tables, sessionId) {
 		return {
@@ -1256,6 +1275,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 		const { docs, oversizedSeqs } = prepareDocs(texts);
 		const totalChars = docs.reduce((sum, doc) => sum + doc.text.length, 0);
 		if (totalChars <= BATCH_CHARS) {
+			const owed = mergeStepsFor(totalChars);
 			let backlog = false;
 			const extended = await this.writeTransaction(sessionId, async (tx) => {
 				options?.signal?.throwIfAborted();
@@ -1288,11 +1308,19 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 				}
 				if (sid > MAX_SID) return false;
 				if (docs.length > 0) {
+					const steps = Math.min(owed, MERGE_STEPS_PER_TRANSACTION);
 					const runSequence = sequenceRunner(tx);
 					if (runSequence !== undefined && this.engine.writeSequence !== undefined) {
-						backlog = await this.engine.writeSequence(runSequence, this.tables, sid, docs, options?.signal);
+						backlog = await this.engine.writeSequence(
+							runSequence,
+							this.tables,
+							sid,
+							docs,
+							steps,
+							options?.signal,
+						);
 					} else {
-						backlog = await this.engine.merge(tx, this.tables, MERGE_STEPS_PER_WRITE, options?.signal);
+						backlog = await this.engine.merge(tx, this.tables, steps, options?.signal);
 						await this.engine.insert(tx, this.tables, sid, docs, options?.signal);
 					}
 				}
@@ -1310,7 +1338,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 				return updated.changes === 1;
 			});
 			this.notePendingChars(totalChars);
-			if (extended && backlog) await this.mergeBacklog(options?.signal);
+			if (extended && backlog) await this.mergeBacklog(options?.signal, owed - MERGE_STEPS_PER_TRANSACTION);
 			return extended;
 		}
 		const started = await this.writeTransaction(sessionId, async (tx) => {
@@ -1365,21 +1393,24 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 			)
 				chars += docs[end]!.text.length;
 			const batch = docs.slice(start, end);
+			const batchChars = batch.reduce((sum, doc) => sum + doc.text.length, 0);
+			const owed = mergeStepsFor(batchChars);
+			const steps = Math.min(owed, MERGE_STEPS_PER_TRANSACTION);
 			let backlog = false;
 			const written = await this.database.transaction(async (tx) => {
 				if (!(await lockAndCheck(tx))) return false;
 				const runSequence = sequenceRunner(tx);
 				if (runSequence !== undefined && this.engine.writeSequence !== undefined) {
-					backlog = await this.engine.writeSequence(runSequence, this.tables, sid, batch, options?.signal);
+					backlog = await this.engine.writeSequence(runSequence, this.tables, sid, batch, steps, options?.signal);
 				} else {
-					backlog = await this.engine.merge(tx, this.tables, MERGE_STEPS_PER_WRITE, options?.signal);
+					backlog = await this.engine.merge(tx, this.tables, steps, options?.signal);
 					await this.engine.insert(tx, this.tables, sid, batch, options?.signal);
 				}
 				return true;
 			}, txOptions);
 			if (!written) return false;
-			this.notePendingChars(batch.reduce((sum, doc) => sum + doc.text.length, 0));
-			if (backlog) await this.mergeBacklog(options?.signal);
+			this.notePendingChars(batchChars);
+			if (backlog) await this.mergeBacklog(options?.signal, owed - steps);
 			start = end;
 			await yieldTurn();
 		}
@@ -1431,13 +1462,19 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 			});
 	}
 
-	private async mergeBacklog(signal?: AbortSignal): Promise<void> {
-		for (let write = 0; write < MAX_MERGE_BACKLOG_WRITES; write++) {
+	/**
+	 * Runs the merge steps a write still owes, `owed`, then up to {@link MAX_MERGE_BACKLOG_WRITES} rounds more while every
+	 * step finds work, each in a short transaction of its own; it stops as soon as a step finds nothing to merge.
+	 */
+	private async mergeBacklog(signal?: AbortSignal, owed = 0): Promise<void> {
+		let rounds = Math.ceil(Math.max(0, owed) / MERGE_STEPS_PER_TRANSACTION) + MAX_MERGE_BACKLOG_WRITES;
+		for (let left = Math.max(0, owed); rounds > 0; rounds--) {
 			await yieldTurn();
-			const more = await this.database.transaction(
-				(tx) => this.engine.merge(tx, this.tables, MERGE_STEPS_PER_WRITE, signal),
-				{ retryTransientFailures: true },
-			);
+			const steps = left > 0 ? Math.min(left, MERGE_STEPS_PER_TRANSACTION) : MERGE_STEPS_PER_WRITE;
+			left -= steps;
+			const more = await this.database.transaction((tx) => this.engine.merge(tx, this.tables, steps, signal), {
+				retryTransientFailures: true,
+			});
 			if (!more) return;
 		}
 	}

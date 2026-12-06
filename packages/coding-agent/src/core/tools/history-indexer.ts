@@ -16,10 +16,12 @@ import {
 	machineLoadPerCpu,
 } from "./history-catch-up-pacing.ts";
 import { type RawEntryItem, searchTextsInWorker } from "./history-regex-worker.js";
-import { HISTORY_TEXT_FORMAT, LARGE_ENTRY_BYTES, PAGE_CHARS, SKIPPED_TYPES } from "./history-session.js";
+import { HISTORY_TEXT_FORMAT, LARGE_ENTRY_BYTES, SKIPPED_TYPES } from "./history-session.js";
 
-/** The most entries one index write covers: a page as a search reads it. */
-const INDEX_PAGE_SEQS = 256;
+/** The most entries one page of the indexer covers. */
+const INDEX_PAGE_SEQS = 1_024;
+/** The most characters of stored entries one page of the indexer reads, past its first entry: one index write each. */
+const INDEX_PAGE_CHARS = 256 * 1024;
 /** Consecutive writes another writer or a change to the session refused before the indexer leaves the session. */
 const MAX_REFUSED_WRITES = 3;
 /** Consecutive sessions that failed before a store's indexing stops: a store that fails them all is unusable. */
@@ -141,7 +143,7 @@ export async function indexSessionHistory(
 			const page = await store.readEntryRange(sessionId, {
 				fromSeq: indexedSeq + 1,
 				toSeq: Math.min(lastSeq, indexedSeq + INDEX_PAGE_SEQS),
-				maxChars: PAGE_CHARS,
+				maxChars: INDEX_PAGE_CHARS,
 				largeEntryBytes: LARGE_ENTRY_BYTES,
 				skipTypes: SKIPPED_TYPES,
 				raw: true,
@@ -292,6 +294,11 @@ const WRITE_TURN_ENTRIES = 4_096;
 const TURNED_SESSIONS = 4_096;
 /** How long the catch-up waits after the last write this process saw before it goes on. */
 const BACKFILL_QUIET_MS = 1_000;
+/**
+ * After this long without a write by this process, its session counts as idle: the catch-up of older sessions sleeps
+ * less (`CATCH_UP_IDLE_COST_DELAY_MS`).
+ */
+const BACKFILL_IDLE_MS = 30_000;
 /** How often a catch-up that finished, or that another process holds, looks again. */
 const BACKFILL_RECHECK_MS = 10 * 60_000;
 /** How long the catch-up waits after it starts, so the session that started it comes up first. */
@@ -528,6 +535,11 @@ export class HistoryIndexing {
 		}
 	}
 
+	/** Whether this process has written nothing for {@link BACKFILL_IDLE_MS}. */
+	private idle(): boolean {
+		return performance.now() - this.lastWriteAt >= BACKFILL_IDLE_MS;
+	}
+
 	/** Takes the lease, or false when another holder has it or the store failed. Never rejects. */
 	private async claim(): Promise<boolean> {
 		try {
@@ -604,6 +616,7 @@ export class HistoryIndexing {
 				return busy ? performance.now() - started : ms;
 			},
 			busy ? machineLoadPerCpu : () => 0,
+			() => this.idle(),
 		);
 		const paced = async (entries: number, _elapsedMs: number, chars: number) => {
 			await pacer.spend(catchUpCost(entries, chars));

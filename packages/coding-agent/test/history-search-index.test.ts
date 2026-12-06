@@ -208,3 +208,186 @@ describe("history:// search index (#5250)", () => {
 		}
 	});
 });
+
+/**
+ * `database`, with the merge statements of each of its transactions counted in `merges`, in the order the transactions
+ * ran. Its full-text merge finds work for the first `work` steps, then for none: a step that finds work changes two rows,
+ * as SQLite's `merge` command changes rows when it merges segments, and one that finds none changes nothing.
+ */
+async function scriptedMerges(
+	database: SqliteDatabase,
+	work: number,
+): Promise<{ database: SqliteDatabase; merges: number[] }> {
+	await database.exec("CREATE TABLE merge_work (n INTEGER NOT NULL); INSERT INTO merge_work (n) VALUES (0), (0)");
+	const merges: number[] = [];
+	let left = work;
+	const scripted = new Proxy(database, {
+		get(target, key) {
+			if (key === "transaction")
+				return <T>(
+					body: (tx: SqliteExecutor) => Promise<T>,
+					options?: Parameters<SqliteDatabase["transaction"]>[1],
+				) =>
+					target.transaction((tx) => {
+						const index = merges.push(0) - 1;
+						const run = (sql: string, ...params: readonly SqliteValue[]) => {
+							if (!sql.includes("'merge'")) return tx.run(sql, ...params);
+							merges[index]!++;
+							if (left <= 0) return tx.run("UPDATE merge_work SET n = n WHERE 0");
+							left--;
+							return tx.run("UPDATE merge_work SET n = n + 1");
+						};
+						return body(
+							new Proxy(tx, { get: (inner, name) => (name === "run" ? run : Reflect.get(inner, name)) }),
+						);
+					}, options);
+			const value = Reflect.get(target, key, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+	return { database: scripted, merges };
+}
+
+/** Search text of exactly `chars` characters. */
+function textOf(chars: number): string {
+	return "the quick brown fox jumps over the lazy dog ".repeat(Math.ceil(chars / 44)).slice(0, chars);
+}
+
+describe("history:// search index writes and their merge steps", () => {
+	let dir: string;
+	beforeEach(() => {
+		dir = mkdtempSync(join(tmpdir(), "atomic-history-search-merges-"));
+	});
+	afterEach(() => {
+		rmSync(dir, { recursive: true, force: true });
+	});
+
+	let stores = 0;
+	/**
+	 * Writes one entry of `parts` (each one index document) through a fresh store whose merge finds work for `work` steps,
+	 * and returns the merge steps of each transaction the write ran.
+	 */
+	async function mergesOfWrite(parts: readonly string[], work: number): Promise<number[]> {
+		const raw = await openNodeSqliteDatabase(join(dir, `merges-${++stores}.sqlite`));
+		const { database, merges } = await scriptedMerges(raw, work);
+		const store = await SqlSessionStore.open(database);
+		try {
+			await store.create(header("merges"), [message("e1", "one entry", BASE)]);
+			merges.length = 0;
+			// No options: a write without them must not need any.
+			assert.equal(
+				await store.searchIndex!.extend("merges", HISTORY_TEXT_FORMAT, 0, 1, [{ seq: 1, parts, wholeParts: true }]),
+				true,
+			);
+			return [...merges];
+		} finally {
+			await store.close();
+			await raw.close();
+		}
+	}
+
+	it("runs 16 of the 72 merge steps a 100,000-character write owes with it, the other 56 after it, 16 at a time, then 8 at a time while they find work", async () => {
+		// The merge never runs out of work here, so 16 rounds of 8 steps after the 56 owed end the merging.
+		assert.deepEqual(await mergesOfWrite([textOf(100_000)], 10_000), [16, 16, 16, 16, 8, ...Array(16).fill(8)]);
+	});
+
+	it("owes 8 merge steps for each 12,288 characters a write adds, or part of them", async () => {
+		assert.deepEqual(await mergesOfWrite([textOf(12_288)], 10_000), [8, ...Array(16).fill(8)]);
+		assert.deepEqual(await mergesOfWrite([textOf(12_289)], 10_000), [16, ...Array(16).fill(8)]);
+	});
+
+	it("merges nothing more once a step of the write found nothing to merge", async () => {
+		assert.deepEqual(await mergesOfWrite([textOf(100_000)], 0), [1]);
+		assert.deepEqual(await mergesOfWrite([textOf(100_000)], 3), [4]);
+	});
+
+	it("runs each part of a write past 262,144 characters in a transaction of its own, with at most 16 of the merge steps it owes", async () => {
+		// 262,144 characters owe 176 steps: 16 with them, 160 after them in 10 transactions, then 16 rounds of 8. 100,000
+		// characters owe 72. The write starts and publishes in transactions that merge nothing.
+		assert.deepEqual(await mergesOfWrite([textOf(262_144), textOf(100_000)], 10_000), [
+			0,
+			16,
+			...Array(10).fill(16),
+			...Array(16).fill(8),
+			16,
+			16,
+			16,
+			16,
+			8,
+			...Array(16).fill(8),
+			0,
+		]);
+	});
+
+	it("stops a write past 262,144 characters that its signal aborts while a part is being written, and leaves that part out of the index", async () => {
+		const raw = await openNodeSqliteDatabase(join(dir, `merges-${++stores}.sqlite`));
+		const controller = new AbortController();
+		let transactions = 0;
+		let abortIn = 0;
+		// The transactions run on the store's own connection, so a part is written as one sequence of statements. The
+		// signal aborts once the second transaction of the write, its first part's, has started.
+		const database = new Proxy(raw, {
+			get(target, key) {
+				if (key === "transaction")
+					return <T>(
+						body: (tx: SqliteExecutor) => Promise<T>,
+						options?: Parameters<SqliteDatabase["transaction"]>[1],
+					) =>
+						target.transaction((tx) => {
+							const running = body(tx);
+							if (++transactions === abortIn) controller.abort(new Error("stop the write"));
+							return running;
+						}, options);
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const store = await SqlSessionStore.open(database);
+		try {
+			await store.create(header("aborted"), [message("e1", "one entry", BASE)]);
+			transactions = 0;
+			abortIn = 2;
+			await assert.rejects(
+				store.searchIndex!.extend(
+					"aborted",
+					HISTORY_TEXT_FORMAT,
+					0,
+					1,
+					[{ seq: 1, parts: [textOf(262_144), textOf(100_000)], wholeParts: true }],
+					{ signal: controller.signal },
+				),
+				/stop the write/,
+			);
+			const rows = await raw.get<SqliteRow & { rows: number | bigint }>(
+				"SELECT count(*) AS rows FROM session_search_fts",
+			);
+			assert.equal(Number(rows?.rows), 0, "the aborted part wrote nothing");
+			assert.equal((await store.searchIndex!.coverage("aborted", HISTORY_TEXT_FORMAT))?.indexedSeq, 0);
+		} finally {
+			await store.close();
+			await raw.close();
+		}
+	});
+
+	it("writes a part past 262,144 characters as one sequence of statements, with no options", async () => {
+		const raw = await openNodeSqliteDatabase(join(dir, `merges-${++stores}.sqlite`));
+		const store = await SqlSessionStore.open(raw);
+		try {
+			await store.create(header("sequenced"), [message("e1", "one entry", BASE)]);
+			assert.equal(
+				await store.searchIndex!.extend("sequenced", HISTORY_TEXT_FORMAT, 0, 1, [
+					{ seq: 1, parts: [textOf(262_144), textOf(100_000)], wholeParts: true },
+				]),
+				true,
+			);
+			assert.deepEqual(await store.searchIndex!.candidates("sequenced", [["lazy dog"]], 1, 1, 10), [1]);
+		} finally {
+			await store.close();
+			await raw.close();
+		}
+	});
+
+	it("merges nothing after a part of a large write whose merge step found nothing", async () => {
+		assert.deepEqual(await mergesOfWrite([textOf(262_144), textOf(100_000)], 0), [0, 1, 1, 0]);
+	});
+});
