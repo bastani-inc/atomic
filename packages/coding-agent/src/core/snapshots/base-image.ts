@@ -18,6 +18,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, open, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { sleepFor } from "@bastani/atomic-timers";
 import {
 	dataObjectKey,
 	isSnapshotStoreError,
@@ -54,6 +55,31 @@ import {
 	type SnapshotRestoreProgress,
 	type WorktreeImageFormat,
 } from "./types.js";
+
+/**
+ * How many times, and how far apart, a base build tries to detach the image it just built while the new volume is
+ * busy. The mount is Atomic's own private folder, where no person's program works; what holds a fresh volume for a
+ * moment is the system itself (an antivirus scan of the files just written, or the volume's own bookkeeping), and it
+ * lets go. A volume still held after that is reported busy as before.
+ */
+const BASE_DETACH_ATTEMPTS = 8;
+const BASE_DETACH_RETRY_MS = 1_000;
+
+/** Detaches the image a base build mounted, trying again while the new volume is briefly busy. */
+async function detachBuiltBase(
+	controller: SnapshotMountController,
+	context: Parameters<SnapshotMountController["unmount"]>[0],
+): Promise<void> {
+	for (let attempt = 1; ; attempt++) {
+		try {
+			await controller.unmount(context);
+			return;
+		} catch (error) {
+			if (!(error instanceof SnapshotError && error.code === "busy") || attempt >= BASE_DETACH_ATTEMPTS) throw error;
+			await sleepFor(BASE_DETACH_RETRY_MS);
+		}
+	}
+}
 
 const BASE_STAMP_VERSION = 1;
 const BASE_IDLE_REVERIFY_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -1068,7 +1094,7 @@ export async function buildAndUploadSnapshotBase(
 					await options.setup(mountPoint);
 				}
 			} finally {
-				await controller.unmount({ imagePath, mountPoint, format });
+				await detachBuiltBase(controller, { imagePath, mountPoint, format });
 			}
 		}
 
