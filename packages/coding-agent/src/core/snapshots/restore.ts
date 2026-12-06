@@ -91,7 +91,13 @@ import {
 } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import { ensurePrivateStateFolder } from "./private-state.js";
-import { lockRestoreSlot, moveNoReplace, type RestoreSlotLock, sameFileContentStamp } from "./restore-slot.js";
+import {
+	lockRestoreSlot,
+	lockWorktreeIfSetUp,
+	moveNoReplace,
+	type RestoreSlotLock,
+	sameFileContentStamp,
+} from "./restore-slot.js";
 import {
 	type BlockdiffImageManifestV3,
 	type ForkSnapshotOptions,
@@ -524,6 +530,7 @@ async function restoreSnapshotAttempt(
 	let stagedImagePath: string | undefined;
 	let backupImagePath: string | undefined;
 	let discardedBackupPath: string | undefined;
+	let worktreeLock: RestoreSlotLock | undefined;
 	let slotLock: RestoreSlotLock | undefined;
 	let heartbeat: ReturnType<typeof setInterval> | undefined;
 	let mountedAt: Awaited<ReturnType<typeof readClock>> | undefined;
@@ -535,6 +542,9 @@ async function restoreSnapshotAttempt(
 
 	try {
 		const { worktreeId, stateDir } = await resolveWorktreeStateDir(config.imageDir, mountPoint);
+		// One save or restore of the worktree at a time, from before its markers and the chain head are read. A folder
+		// Atomic hasn't set up yet is locked once this restore creates its state folder.
+		worktreeLock = await lockWorktreeIfSetUp(mountPoint, stateDir, "restore");
 		let localMarker = await readChainMarker(stateDir);
 		const pendingSaveMarker = await readPendingSaveMarker(stateDir);
 		const chain = resolveChainKey({
@@ -602,6 +612,8 @@ async function restoreSnapshotAttempt(
 			);
 		} catch (loadErr) {
 			if (await shouldRetryStalePrunedRead(loadErr)) {
+				worktreeLock?.release();
+				worktreeLock = undefined;
 				return await restoreSnapshotAttempt(options, false);
 			}
 			throw loadErr;
@@ -667,7 +679,7 @@ async function restoreSnapshotAttempt(
 			: localMarker?.imagePath
 				? await recordedImagePath(config.imageDir, localMarker, mountPoint)
 				: join(stateDir, `worktree${imageExtensionForFormat(localFormat)}`);
-		slotLock = await lockRestoreSlot(mountPoint, stateDir, targetImagePath);
+		slotLock = await lockRestoreSlot(mountPoint, stateDir, targetImagePath, worktreeLock);
 		// Reclaim stale temporary directories, staged images and markers left by dead crashed processes, on every
 		// restore including one that finds the worktree already current (never sweep `.atomic-restore-prev-*` blindly;
 		// an orphaned backup may hold unsaved local work).
@@ -1040,6 +1052,8 @@ async function restoreSnapshotAttempt(
 			if (await shouldRetryStalePrunedRead(chunkErr)) {
 				slotLock.release();
 				slotLock = undefined;
+				worktreeLock?.release();
+				worktreeLock = undefined;
 				return await restoreSnapshotAttempt(options, false);
 			}
 			throw chunkErr;
@@ -1753,6 +1767,7 @@ async function restoreSnapshotAttempt(
 		if (heartbeat) clearInterval(heartbeat);
 		if (stagedImagePath) await unlink(stagedImagePath).catch(() => {});
 		slotLock?.release();
+		worktreeLock?.release();
 		if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
 		if (baseStore && baseStore !== store) await baseStore.close().catch(() => {});
 		if (store) await store.close().catch(() => {});

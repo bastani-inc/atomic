@@ -577,7 +577,8 @@ describe("one restore into an image at a time", () => {
 				error instanceof SnapshotError &&
 				error.code === "busy" &&
 				error.retryable === true &&
-				error.message === `Another restore into "${env.workB}" is running. Wait for it to finish, then retry.`,
+				error.message ===
+					`Another save or restore of the worktree at ${env.workB} is running. Wait for it to finish, then run the command again.`,
 		);
 		assert.equal(existsSync(otherImage), false);
 	});

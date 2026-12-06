@@ -1,16 +1,22 @@
 /**
- * The local slot a restore writes: one worktree (its state folder of markers) and one target image path at a time.
+ * The local slot a save or restore writes: one worktree (its state folder of markers) and one target image path at a
+ * time.
  *
- * - {@link lockRestoreSlot}: one restore per worktree and per target image, held with operating-system advisory locks
+ * - {@link lockWorktree}: one save, restore, rollback or fork of a worktree at a time, from before it reads the chain
+ *   head to its end. {@link lockRestoreSlot}: a restore's target image as well. Both are operating-system advisory locks
  *   (`flock` on Unix, `LockFileEx` on Windows) on lock files that are never removed, so the kernel releases them when
- *   their holder dies.
+ *   their holder dies; a file beside the worktree's lock names the process holding it.
  * - {@link moveNoReplace}: moves a file into place only while nothing is there (`renameat2(RENAME_NOREPLACE)`,
  *   `renamex_np(RENAME_EXCL)`, `MoveFileEx` without `MOVEFILE_REPLACE_EXISTING`), and refuses where the file system
  *   has no such operation instead of replacing what is there.
  */
 
+import { lstat, readFile, unlink, writeFile } from "node:fs/promises";
+import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createModuleRequire } from "../../utils/module-require.js";
+import { type ProcessRecord, processMayRunAsync } from "../lock-takeover.js";
+import { processStartTokenAsync } from "../process-start-token.js";
 import { type BackingFileStatStamp, retryWhileWindowsHoldsNewFile } from "./image-platform.js";
 import { ensurePrivateStateFolder } from "./private-state.js";
 import { SnapshotError } from "./types.js";
@@ -50,38 +56,127 @@ export function restoreWorktreeLockPath(stateDir: string): string {
 	return join(stateDir, ".restore.lock");
 }
 
-async function lockFile(lockPath: string, target: string, busyMessage: string): Promise<RestoreSlotLock> {
+/** What holds a worktree's lock. */
+export type WorktreeOperation = "save" | "restore";
+
+/** The file beside the lock of the worktree whose markers live in `stateDir` that names the process holding it. */
+export function worktreeLockHolderPath(stateDir: string): string {
+	return `${restoreWorktreeLockPath(stateDir)}.holder`;
+}
+
+interface WorktreeLockHolder extends ProcessRecord {
+	readonly operation: WorktreeOperation;
+}
+
+async function tryLockFile(lockPath: string, target: string): Promise<RestoreSlotLock | null> {
 	await ensurePrivateStateFolder(dirname(lockPath));
-	let lock: RestoreSlotLock | null;
 	try {
-		lock = await nativeRestoreSlot().tryAdvisoryLockAsync(lockPath, 0);
+		return await nativeRestoreSlot().tryAdvisoryLockAsync(lockPath, 0);
 	} catch (error) {
 		throw new SnapshotError({
 			code: "io",
-			message: `Can't lock "${lockPath}" to restore into "${target}": ${error instanceof Error ? error.message : String(error)}`,
+			message: `Can't lock "${lockPath}" to change "${target}": ${error instanceof Error ? error.message : String(error)}`,
 			retryable: false,
 			cause: error,
 		});
 	}
+}
+
+async function lockFile(lockPath: string, target: string, busyMessage: string): Promise<RestoreSlotLock> {
+	const lock = await tryLockFile(lockPath, target);
 	if (lock === null) throw new SnapshotError({ code: "busy", message: busyMessage, retryable: true });
 	return lock;
 }
 
+/** The process the holder file of `stateDir` names, while it may still run. */
+async function runningHolder(stateDir: string): Promise<WorktreeLockHolder | undefined> {
+	try {
+		const holder = JSON.parse(
+			await readFile(worktreeLockHolderPath(stateDir), "utf8"),
+		) as Partial<WorktreeLockHolder>;
+		if (
+			typeof holder.host !== "string" ||
+			!Number.isSafeInteger(holder.pid) ||
+			(holder.started !== undefined && typeof holder.started !== "string") ||
+			(holder.operation !== "save" && holder.operation !== "restore")
+		) {
+			return undefined;
+		}
+		return (await processMayRunAsync(holder as WorktreeLockHolder)) ? (holder as WorktreeLockHolder) : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Takes the lock of the worktree at `mountPoint`, whose markers live in `stateDir`, for one save or restore (a rollback
+ * or fork into it is a restore), or refuses with `busy`, naming the process that holds it: one operation changes a
+ * worktree at a time, from before it reads the chain head to its end.
+ */
+export async function lockWorktree(
+	mountPoint: string,
+	stateDir: string,
+	operation: WorktreeOperation,
+): Promise<RestoreSlotLock> {
+	// Read before the lock is taken, so the holder file names this process a moment after it takes the lock.
+	const started = await processStartTokenAsync(process.pid).catch(() => undefined);
+	const lock = await tryLockFile(restoreWorktreeLockPath(stateDir), mountPoint);
+	if (lock === null) {
+		const holder = await runningHolder(stateDir);
+		throw new SnapshotError({
+			code: "busy",
+			message:
+				holder === undefined
+					? `Another save or restore of the worktree at ${mountPoint} is running. Wait for it to finish, then run the command again.`
+					: `Another ${holder.operation} of the worktree at ${mountPoint} is running (atomic, pid ${holder.pid}). Wait for it to finish, then run the command again.`,
+			retryable: true,
+		});
+	}
+	const holder: WorktreeLockHolder = {
+		host: hostname(),
+		pid: process.pid,
+		...(started === undefined ? {} : { started }),
+		operation,
+	};
+	const holderPath = worktreeLockHolderPath(stateDir);
+	// Only a refusal reads it, to say who holds the worktree, and names the process only while it may still run.
+	await writeFile(holderPath, JSON.stringify(holder), { mode: 0o600 }).catch(() => {});
+	return {
+		release() {
+			// Removed as the lock is released, so it never names a process that holds the worktree no longer. Should the
+			// removal land after the next holder wrote its own, a refusal meanwhile names no process.
+			void unlink(holderPath).catch(() => {});
+			lock.release();
+		},
+	};
+}
+
+/**
+ * {@link lockWorktree} for a worktree Atomic has set up here, whose state folder exists; `undefined` for a folder that
+ * has none yet, which no save or restore has changed: taking its lock would create the folder.
+ */
+export async function lockWorktreeIfSetUp(
+	mountPoint: string,
+	stateDir: string,
+	operation: WorktreeOperation,
+): Promise<RestoreSlotLock | undefined> {
+	const folder = await lstat(stateDir).catch(() => undefined);
+	return folder?.isDirectory() === true ? await lockWorktree(mountPoint, stateDir, operation) : undefined;
+}
+
 /**
  * Takes the restore slot of the worktree at `mountPoint` (its markers in `stateDir`) and of `targetImagePath`, or
- * refuses with `busy` while another restore holds either: two restores into one worktree folder never run at once,
- * even into different image paths, and neither do two restores into one image.
+ * refuses with `busy` while another save or restore holds the worktree or another restore the image: two restores into
+ * one worktree folder never run at once, even into different image paths, and neither do two restores into one image.
+ * `heldWorktree` is the worktree's lock when the restore took it already; releasing the slot leaves that one held.
  */
 export async function lockRestoreSlot(
 	mountPoint: string,
 	stateDir: string,
 	targetImagePath: string,
+	heldWorktree?: RestoreSlotLock,
 ): Promise<RestoreSlotLock> {
-	const worktreeLock = await lockFile(
-		restoreWorktreeLockPath(stateDir),
-		mountPoint,
-		`Another restore into "${mountPoint}" is running. Wait for it to finish, then retry.`,
-	);
+	const worktreeLock = heldWorktree === undefined ? await lockWorktree(mountPoint, stateDir, "restore") : undefined;
 	try {
 		const imageLock = await lockFile(
 			restoreSlotLockPath(targetImagePath),
@@ -91,11 +186,11 @@ export async function lockRestoreSlot(
 		return {
 			release() {
 				imageLock.release();
-				worktreeLock.release();
+				worktreeLock?.release();
 			},
 		};
 	} catch (error) {
-		worktreeLock.release();
+		worktreeLock?.release();
 		throw error;
 	}
 }
