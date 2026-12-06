@@ -4,7 +4,8 @@ import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "vitest";
-import { translateZshAlias } from "../src/core/shell-startup/replay.ts";
+import type { ShellDefinitions } from "../src/core/shell-startup/definitions.ts";
+import { renderZshReplay, translateZshAlias } from "../src/core/shell-startup/replay.ts";
 import { type CommandShellSetup, ShellStartupFiles } from "../src/core/shell-startup/shell-startup-files.ts";
 
 /** The zsh on PATH, when there is one: the tests below read a user's `~/.zshrc` with it. */
@@ -98,9 +99,10 @@ async function loaded(): Promise<{ files: ShellStartupFiles; setup: CommandShell
 }
 
 describe.runIf(zsh !== undefined)("zsh startup files, bash commands", () => {
+	// Programs named so no system has them: macOS's login zsh puts /usr/bin ahead of the test's PATH directory.
 	test("the python heredoc runs through an alias in ~/.zshrc", async () => {
-		executable(join(bin, "python3"), '#!/bin/sh\necho "python3 read:"; cat\n');
-		zshrc("alias python=python3\n");
+		executable(join(bin, "test-python3"), '#!/bin/sh\necho "python3 read:"; cat\n');
+		zshrc("alias python=test-python3\n");
 		const { files, setup } = await loaded();
 
 		const result = runInBash(setup, "python - <<'PY'\nprint('hi')\nPY");
@@ -110,15 +112,17 @@ describe.runIf(zsh !== undefined)("zsh startup files, bash commands", () => {
 	});
 
 	test("commands the user aliased with zsh's nocorrect or noglob still run", async () => {
-		argumentPrinter("rake");
-		mkdirSync(join(home, "src"));
-		zshrc("alias cp='nocorrect cp'\nalias mkdir='nocorrect mkdir'\nalias rake='noglob rake'\n");
+		argumentPrinter("test-rake");
+		zshrc("alias cp='nocorrect cp'\nalias mkdir='nocorrect mkdir'\nalias test-rake='noglob test-rake'\n");
 		const { files, setup } = await loaded();
 
-		const result = runInBash(setup, "mkdir made && cp .zshrc made/copy && test -f made/copy && rake 'db:migrate[1]'");
+		const result = runInBash(
+			setup,
+			"mkdir made && cp .zshrc made/copy && test -f made/copy && test-rake 'db:migrate[1]'",
+		);
 
 		assert.equal(result.status, 0, result.output);
-		assert.equal(result.output, "rake [db:migrate[1]]\n");
+		assert.equal(result.output, "test-rake [db:migrate[1]]\n");
 		await files.dispose();
 	});
 
@@ -130,6 +134,18 @@ describe.runIf(zsh !== undefined)("zsh startup files, bash commands", () => {
 		const result = runInBash(setup, 'cd build && pwd && export SEEN=yes && echo "$SEEN"');
 
 		assert.equal(result.output, `${join(home, "build")}\nyes\n`);
+		await files.dispose();
+	});
+
+	test("an alias that sends cd to a zsh function leaves the command's own cd in place", async () => {
+		mkdirSync(join(home, "build"));
+		// What a directory jumper sets up: `alias cd=z`, where z is a function that changes the zsh's folder.
+		zshrc('__jump() { builtin cd "$@"; }\nz() { __jump "$@"; }\nalias cd=z\nalias j=__jump\n');
+		const { files, setup } = await loaded();
+
+		const result = runInBash(setup, "cd build && pwd && j / && pwd");
+
+		assert.equal(result.output, `${join(home, "build")}\n${join(home, "build")}\n`);
 		await files.dispose();
 	});
 
@@ -239,6 +255,18 @@ describe("zsh aliases translated for bash", () => {
 		assert.deepEqual(translateZshAlias("sudo", "nocorrect sudo "), { kind: "alias", value: "sudo " });
 	});
 
+	test("an alias named after one of bash's builtins is left out when it leads to a zsh function", () => {
+		const context = {
+			aliases: [{ name: "go", value: "z" }],
+			functions: [{ name: "z", definition: 'z () {\n\tbuiltin cd "$@"\n}' }],
+		};
+		assert.deepEqual(translateZshAlias("cd", "z", context), { kind: "none" });
+		assert.deepEqual(translateZshAlias("cd", "go", context), { kind: "none" });
+		assert.deepEqual(translateZshAlias("pushd", "nocorrect z", context), { kind: "none" });
+		assert.deepEqual(translateZshAlias("cd", "cd -P", context), { kind: "alias", value: "cd -P" });
+		assert.deepEqual(translateZshAlias("jump", "z", context), { kind: "alias", value: "z" });
+	});
+
 	test("a command only zsh has runs through zsh, unless the name is one of bash's own", () => {
 		assert.deepEqual(translateZshAlias("say", "print -r --"), { kind: "zsh" });
 		assert.deepEqual(translateZshAlias("which-command", "whence"), { kind: "zsh" });
@@ -253,4 +281,32 @@ describe("zsh aliases translated for bash", () => {
 		assert.deepEqual(translateZshAlias("a/b", "ls"), { kind: "none" });
 		assert.deepEqual(translateZshAlias("x", "nocorrect "), { kind: "none" });
 	});
+});
+
+test("completion functions zsh hasn't loaded yet stay out of what zsh reads before each command", () => {
+	const definitions: ShellDefinitions = {
+		family: "zsh",
+		options: [],
+		disabledBuiltins: [],
+		functions: [
+			{
+				name: "_git",
+				definition: "_git () {\n\t# undefined\n\tbuiltin autoload -XUz /usr/share/zsh/functions/Completion/Unix\n}",
+			},
+			{ name: "_helper", definition: "_helper () {\n\tprint -r -- helper\n}" },
+			{ name: "greet", definition: "greet () {\n\t# undefined\n\tbuiltin autoload -XUz\n}" },
+		],
+		aliases: [],
+		globalAliases: [],
+		suffixAliases: [],
+		functionPath: [],
+		removedAliases: [],
+		removedFunctions: [],
+	};
+
+	const replay = renderZshReplay(definitions, { isolate: false });
+
+	assert.doesNotMatch(replay, /_git/);
+	assert.match(replay, /_helper \(\) \{/);
+	assert.match(replay, /greet \(\) \{/);
 });

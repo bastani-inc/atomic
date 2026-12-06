@@ -262,9 +262,25 @@ export function isPromptingAlias(value: string): boolean {
 	return false;
 }
 
-/** Whether a zsh function gets a bash function that runs it: completion functions (`_name`) are not commands. */
-export function isTrampolinedZshFunction(name: string): boolean {
-	return !name.startsWith("_") && BASH_FUNCTION_NAME.test(name) && !BASH_BUILTINS_AND_RESERVED_WORDS.has(name);
+/**
+ * A function zsh has not loaded yet, as `functions` prints it: a stub that autoloads the body on first call. compinit
+ * leaves hundreds of these for completion functions (`_git`, `_ls`), which only run at an interactive prompt.
+ */
+const ZSH_AUTOLOAD_STUB = /^\S+ \(\) \{\n\t# undefined\n\tbuiltin autoload -X\w*(?: [^\n]*)?\n\}\n?$/;
+
+/** Whether a captured zsh function is a completion function compinit has not loaded, which no command calls. */
+function isUnloadedCompletionFunction(name: string, definition: string): boolean {
+	return name.startsWith("_") && ZSH_AUTOLOAD_STUB.test(definition);
+}
+
+/** Whether bash can have a function by this name that stands for a zsh one: not one of bash's builtins or words. */
+function isBashFunctionNameForZsh(name: string): boolean {
+	return BASH_FUNCTION_NAME.test(name) && !BASH_BUILTINS_AND_RESERVED_WORDS.has(name);
+}
+
+/** Whether a zsh function gets a bash function that runs it in zsh. */
+export function isTrampolinedZshFunction(fn: ShellFunction): boolean {
+	return isBashFunctionNameForZsh(fn.name) && !isUnloadedCompletionFunction(fn.name, fn.definition);
 }
 
 /** What a zsh alias becomes for bash: an alias of the same command, a function that expands it in zsh, or nothing. */
@@ -273,18 +289,40 @@ export type ZshAliasTranslation =
 	| { readonly kind: "zsh" }
 	| { readonly kind: "none" };
 
+/** The other zsh definitions an alias can lead to. */
+export type ZshAliasContext = Pick<ShellDefinitions, "aliases" | "functions">;
+
+/** The command an alias finally runs, following aliases that start with another alias the way the shell expands them. */
+function finalCommandWord(value: string, context: ZshAliasContext | undefined): string | undefined {
+	const seen = new Set<string>();
+	let command = LEADING_COMMAND_WORD.exec(value.replace(ZSH_PRECOMMAND_MODIFIERS, ""))?.[1];
+	while (command !== undefined && !seen.has(command)) {
+		seen.add(command);
+		const next = context?.aliases.find((alias) => alias.name === command);
+		if (next === undefined) break;
+		command = LEADING_COMMAND_WORD.exec(next.value.replace(ZSH_PRECOMMAND_MODIFIERS, ""))?.[1] ?? command;
+	}
+	return command;
+}
+
 /**
  * Translate one zsh alias for bash. Precommand modifiers bash lacks are dropped (`nocorrect cp` runs `cp`); an alias
  * whose command only zsh has (`print`, `whence`) expands in zsh; anything else stays a bash alias with the same text.
+ * An alias named after one of bash's builtins or words (`alias cd=z`) is left out when what it runs is a zsh function
+ * or a command only zsh has: run in a child zsh, `cd` would change that child's folder, not the command's.
  */
-export function translateZshAlias(name: string, value: string): ZshAliasTranslation {
+export function translateZshAlias(name: string, value: string, context?: ZshAliasContext): ZshAliasTranslation {
 	if (!BASH_ALIAS_NAME.test(name)) return { kind: "none" };
 	const stripped = value.replace(ZSH_PRECOMMAND_MODIFIERS, "");
 	if (stripped.trim() === "") return { kind: "none" };
-	const command = LEADING_COMMAND_WORD.exec(stripped)?.[1];
-	if (command !== undefined && ZSH_ONLY_COMMANDS.has(command)) {
-		return isTrampolinedZshFunction(name) ? { kind: "zsh" } : { kind: "none" };
-	}
+	const command = finalCommandWord(stripped, context);
+	const runsInZsh =
+		command !== undefined &&
+		(ZSH_ONLY_COMMANDS.has(command) || context?.functions.some((fn) => fn.name === command) === true);
+	if (BASH_BUILTINS_AND_RESERVED_WORDS.has(name) && runsInZsh) return { kind: "none" };
+	const leading = LEADING_COMMAND_WORD.exec(stripped)?.[1];
+	if (leading !== undefined && ZSH_ONLY_COMMANDS.has(leading))
+		return isBashFunctionNameForZsh(name) ? { kind: "zsh" } : { kind: "none" };
 	return { kind: "alias", value: stripped };
 }
 
@@ -313,7 +351,7 @@ export function renderBashReplay(definitions: ShellDefinitions, options: BashRep
 					options.isolate,
 				);
 	for (const fn of definitions.functions) {
-		if (!isTrampolinedZshFunction(fn.name)) continue;
+		if (!isTrampolinedZshFunction(fn)) continue;
 		// zsh -c's first argument after the script is $0: the replay file, sourced before the function runs.
 		const line = trampoline(fn.name, '. "$0"; "$@"');
 		if (line !== undefined) lines.push(line);
@@ -322,7 +360,7 @@ export function renderBashReplay(definitions: ShellDefinitions, options: BashRep
 	const aliasesOn = !definitions.options.some((option) => option.name === "aliases" && !option.on);
 	for (const alias of aliasesOn ? definitions.aliases : []) {
 		if (isPromptingAlias(alias.value)) continue;
-		const translation = translateZshAlias(alias.name, alias.value);
+		const translation = translateZshAlias(alias.name, alias.value, definitions);
 		if (translation.kind === "alias") lines.push(aliasLine("alias", alias.name, translation.value, options.isolate));
 		else if (translation.kind === "zsh") {
 			// zsh expands an alias only in text it parses, so the arguments go through `eval` as "$@", never as text.
@@ -341,7 +379,11 @@ export function renderZshReplay(definitions: ShellDefinitions, options: { isolat
 		lines.push(`${option.on ? "setopt" : "unsetopt"} ${posixQuote(option.name)} 2>/dev/null`);
 	}
 	if (definitions.functionPath.length > 0) lines.push(`fpath=(${definitions.functionPath.map(posixQuote).join(" ")})`);
-	for (const fn of definitions.functions) lines.push(definitionLine(fn.definition, options.isolate));
+	for (const fn of definitions.functions) {
+		// Sourced before every command zsh runs: leaving out the unloaded completion stubs keeps that to a few ms.
+		if (isUnloadedCompletionFunction(fn.name, fn.definition)) continue;
+		lines.push(definitionLine(fn.definition, options.isolate));
+	}
 	for (const alias of definitions.aliases)
 		if (!isPromptingAlias(alias.value)) lines.push(aliasLine("alias", alias.name, alias.value, options.isolate));
 	for (const alias of definitions.globalAliases)

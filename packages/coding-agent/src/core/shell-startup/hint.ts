@@ -134,7 +134,7 @@ function aliasRunsItself(
 	commandShell: "bash" | "zsh" | "powershell",
 ): boolean {
 	if (definitions.family !== "zsh" || commandShell !== "bash") return false;
-	const translation = translateZshAlias(alias.name, alias.value);
+	const translation = translateZshAlias(alias.name, alias.value, definitions);
 	return translation.kind === "alias" && translation.value.trim() === alias.name;
 }
 
@@ -149,7 +149,7 @@ async function describeName(
 	// What bash runs for a zsh alias: its command without zsh's `nocorrect` or `noglob`, or zsh itself.
 	const translation =
 		alias !== undefined && definitions.family === "zsh" && commandShell === "bash"
-			? translateZshAlias(name, alias.value)
+			? translateZshAlias(name, alias.value, definitions)
 			: undefined;
 	if (alias !== undefined && !aliasRunsItself(definitions, alias, commandShell)) {
 		const startOnly =
