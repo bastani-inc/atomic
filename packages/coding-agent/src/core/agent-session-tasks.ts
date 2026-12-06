@@ -21,11 +21,18 @@ import {
 import { COMMAND_FOREGROUND_BUDGET_MS } from "./tasks/command-output.js";
 import {
 	type AdmittedTaskCompletion,
+	completionTitleDescription,
 	releasedWaitingOn,
+	type TaskCompletionCommand,
 	type TaskCompletionEnvelope,
 	TaskCompletionOutbox,
 } from "./tasks/completion.js";
-import { type CommandOutputExcerpt, commandOutputExcerpt, taskCompletionMessage } from "./tasks/completion-message.js";
+import {
+	COMMAND_OUTPUT_UNAVAILABLE,
+	type CommandOutputExcerpt,
+	commandOutputExcerpt,
+	taskCompletionMessage,
+} from "./tasks/completion-message.js";
 import type { TaskCompletionSource } from "./tasks/completion-ordering.js";
 import { flushTaskCompletionMessages } from "./tasks/completion-ordering.js";
 import type * as C from "./tasks/contracts.js";
@@ -58,7 +65,10 @@ export function childCommandTaskHost(session: AgentSession): AgentTaskHost {
 interface PreparedNotice {
 	readonly envelope: TaskCompletionEnvelope;
 	readonly message: TaskCompletionMessage;
-	/** Whether the task's record was read: a notice without one starts no turn. */
+	/**
+	 * Whether the notice knows its task: its record, or the shell command read when it settled. A notice with neither
+	 * starts no turn.
+	 */
 	readonly hasTask: boolean;
 	readonly completionSource: TaskCompletionSource | undefined;
 }
@@ -111,12 +121,21 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 						.map((block) => block.text)
 						.join("\n")
 				: undefined;
-		if (task?.kind === "command" && lease?.ok && host) output = await commandOutputExcerpt(host, lease.value, task);
+		const kept = envelope.command;
+		if (kept !== undefined && kept.output.text !== COMMAND_OUTPUT_UNAVAILABLE) output = kept.output;
+		else if (task?.kind === "command" && lease?.ok && host)
+			output = await commandOutputExcerpt(host, lease.value, task);
+		else if (kept !== undefined) output = kept.output;
 		const completionSource = source?.ok ? source.value.session.completionSource : undefined;
 		return {
 			envelope,
-			message: taskCompletionMessage(envelope, task, output, completionSource?.intercomTarget),
-			hasTask: task !== undefined,
+			message: taskCompletionMessage(
+				envelope,
+				task ?? (kept === undefined ? undefined : { kind: "command", title: kept.title }),
+				output,
+				completionSource?.intercomTarget,
+			),
+			hasTask: task !== undefined || kept !== undefined,
 			completionSource,
 		};
 	};
@@ -257,15 +276,16 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 			>
 		) => {
 			// Save the task's kind with the intent: a notice replayed after a restart has no task record to read it from.
-			const kind =
-				closingTaskKinds.get(this)?.get(receipt.taskId) ??
-				this._agentTaskHost?.taskRecords(new Set([receipt.taskId]))[0]?.kind;
+			const record = this._agentTaskHost?.taskRecords(new Set([receipt.taskId]))[0];
+			const kind = closingTaskKinds.get(this)?.get(receipt.taskId) ?? record?.kind;
 			this._agentTaskHost?.retainTaskRecord(receipt.taskId);
 			// The intent keeps how long a command ran, for its notice line.
 			outbox.record(
 				ref.ownerId,
 				timing?.elapsedMs === undefined ? receipt : { ...receipt, elapsedMs: timing.elapsedMs },
 				kind,
+				false,
+				settledCommand(this._agentTaskHost, record),
 			);
 			void outbox.flush();
 		},
@@ -298,6 +318,24 @@ export function deliverHeldTaskCompletions(session: AgentSession): void {
 	if (outbox === undefined || outbox.pending.length === 0 || waitsOnDetachedResults(session)) return;
 	void outbox.flushRestored();
 	void outbox.flush();
+}
+
+/**
+ * A background shell's command and the end of its output, read as it settles, while its record is still held. Under
+ * load a notice can wait until the owner has removed the record, so the intent keeps what the notice shows. A
+ * foreground shell has no notice, and other tasks keep nothing.
+ */
+function settledCommand(
+	host: AgentTaskHost | undefined,
+	task: C.TaskRecord | undefined,
+): Promise<TaskCompletionCommand | undefined> | undefined {
+	if (host === undefined || task?.kind !== "command" || !task.wasBackground) return undefined;
+	const lease = host.resolveTask(task.ref.taskId);
+	if (!lease.ok) return undefined;
+	return commandOutputExcerpt(host, lease.value, task).then((output) => ({
+		title: completionTitleDescription(task.title),
+		output,
+	}));
 }
 
 /**

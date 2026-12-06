@@ -8,6 +8,13 @@ import type { OwnerId, Sequence, SettlementReceipt, TaskId, TaskRecord, TaskResu
 import { taskStoppedForResume } from "./task-resumer.ts";
 
 export const TASK_COMPLETION_MESSAGE_TYPE = "task-completion";
+
+/** A background shell's command and the end of its output, as its notice shows them. */
+export type TaskCompletionCommand = {
+	title: string;
+	output: { text: string; omissions: OmissionSpan[] };
+};
+
 export type TaskCompletionEnvelope = {
 	completionId: string;
 	ownerId: OwnerId;
@@ -31,6 +38,12 @@ export type TaskCompletionEnvelope = {
 	launchedBy?: string;
 	/** How long a command ran, from its launch to its settlement; its notice line shows it. */
 	elapsedMs?: number;
+	/**
+	 * A background shell's command and the end of its output, read when it settled, so its notice shows them once the
+	 * task's record is gone: removed while notices wait under load, or after a restart. Intents saved by earlier
+	 * versions, and those of other tasks, lack it.
+	 */
+	command?: TaskCompletionCommand;
 };
 
 /** The structured delivery identity of a settled task's completion notice. */
@@ -632,6 +645,8 @@ export class TaskCompletionOutbox {
 		await this.session.appendCustomEntry("task-completion-intent", taskCompletionEnvelope(ownerId, receipt, "agent"));
 	}
 	private readonly entries = new Map<string, TaskCompletionEnvelope>();
+	/** The command each live shell intent waits to read before it is saved: its notice then never needs the task. */
+	private readonly capturing = new Map<string, Promise<TaskCompletionCommand | undefined>>();
 	private readonly restored = new Set<string>();
 	/** Admitted intents whose notice waits to be saved before they are acknowledged. */
 	private readonly saving = new Set<string>();
@@ -694,14 +709,23 @@ export class TaskCompletionOutbox {
 
 	/**
 	 * Record a settled task's completion. A `restored` one settled while no session held this owner, like one from an
-	 * earlier process: it waits for `flushRestored()` and reaches the transcript without starting a turn.
+	 * earlier process: it waits for `flushRestored()` and reaches the transcript without starting a turn. `command`, the
+	 * shell's command and output read as it settled, joins the intent before it is saved; the record order stays the
+	 * order of settlement.
 	 */
-	record(ownerId: OwnerId, receipt: SettlementReceipt, taskKind?: TaskRecord["kind"], restored = false): void {
+	record(
+		ownerId: OwnerId,
+		receipt: SettlementReceipt,
+		taskKind?: TaskRecord["kind"],
+		restored = false,
+		command?: Promise<TaskCompletionCommand | undefined>,
+	): void {
 		if (this.entries.has(receipt.completionId)) return;
 		const envelope = taskCompletionEnvelope(ownerId, receipt, taskKind);
 		this.entries.set(envelope.completionId, envelope);
 		this.recorded.set(envelope.completionId, this.nextRecordOrder++);
 		if (restored) this.restored.add(envelope.completionId);
+		if (command) this.capturing.set(envelope.completionId, command);
 	}
 
 	flush(): Promise<void> {
@@ -738,12 +762,14 @@ export class TaskCompletionOutbox {
 			// join the same admission, so they reach the model in one request. Later ones wait for the next admission, so a
 			// steady stream of finishes never holds back the ones already gathered.
 			for (let pass = 0; pass < GATHER_PASSES; pass++) {
-				const fresh = [...this.entries.values()].filter(
+				let fresh = [...this.entries.values()].filter(
 					({ completionId }) =>
 						!this.saving.has(completionId) &&
 						!attempted.has(completionId) &&
 						this.restored.has(completionId) === restored,
 				);
+				if (fresh.some(({ completionId }) => this.capturing.has(completionId)))
+					fresh = await this.withCommands(fresh);
 				if (fresh.length === 0) break;
 				found = true;
 				for (const { completionId } of fresh) attempted.add(completionId);
@@ -803,6 +829,23 @@ export class TaskCompletionOutbox {
 			}
 			await this.acknowledgeAll(admittedWhole, restored);
 		}
+	}
+
+	/**
+	 * `envelopes`, each with the command its shell's intent waits to read, so the saved intent and its notice carry the
+	 * output even once the task's record is gone. A read that failed leaves the envelope as it was.
+	 */
+	private async withCommands(envelopes: readonly TaskCompletionEnvelope[]): Promise<TaskCompletionEnvelope[]> {
+		const reads = envelopes.map(({ completionId }) => this.capturing.get(completionId));
+		const commands = await Promise.all(reads.map((read) => read?.catch(() => undefined)));
+		return envelopes.map((envelope, index) => {
+			this.capturing.delete(envelope.completionId);
+			const command = commands[index];
+			if (command === undefined || !this.entries.has(envelope.completionId)) return envelope;
+			const withCommand = { ...envelope, command };
+			this.entries.set(envelope.completionId, withCommand);
+			return withCommand;
+		});
 	}
 
 	/**
@@ -929,6 +972,7 @@ export class TaskCompletionOutbox {
 				for (const { envelope, restored, acknowledged } of batch) {
 					try {
 						this.entries.delete(envelope.completionId);
+						this.capturing.delete(envelope.completionId);
 						this.recorded.delete(envelope.completionId);
 						this.restored.delete(envelope.completionId);
 						if (restored) this.restoredDelivered(envelope);

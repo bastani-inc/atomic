@@ -216,6 +216,7 @@ Background tasks belong to the session that launched them and don't cross betwee
 - **Retention.** `/tasks` lists all of a session's active tasks and normally its **256** most recently finished tasks. When a finished task leaves the list, Atomic deletes its shell output file. Its completion notice stays in the conversation, and a subagent stays resumable with `resume`. Atomic removes finished tasks from the list as follows:
   - While a session has more than 256 finished tasks, Atomic removes the oldest finished task whose completion notice it has delivered. A task whose notice is still waiting stays, so it can outlast newer tasks.
   - While a session has more than **1,024** finished tasks, Atomic removes the oldest finished task even if its notice is still waiting.
+    A notice that is still waiting doesn't need the task: when a background shell finishes, Atomic keeps its command and the last 8 KB of its output with the notice, which shows them after the task is gone and after a restart.
   - After a session closes or reloads, it keeps its finished tasks only until another session closes or reloads.
 - **Cleanup details and SDK contracts.** For Linux cgroup v2 containment (`ATOMIC_TASK_CGROUP=0`), unconfirmed teardown timeouts, and SDK error types, see [Lifetime, retention, and process cleanup](/background-tasks/reference#lifetime-retention-and-cleanup).
 
