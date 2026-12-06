@@ -11,7 +11,11 @@ import { RpcSessionBinding } from "../src/modes/rpc/rpc-session-binding.ts";
 import type { RpcCommand } from "../src/modes/rpc/rpc-types.ts";
 import { type RpcBashResponse, waitForRpcBashOutput } from "./helpers/rpc-bash-output-wait.js";
 import { delayedOutputCommand, gatedOutputCommand } from "./helpers/rpc-shell-commands.js";
-import { createHarness } from "./suite/harness.ts";
+import { createHarness as createSuiteHarness } from "./suite/harness.ts";
+
+/** These tests check exact command output, so the runner's own shell startup files, and how long its shell takes to start, stay out of it. */
+const createHarness: typeof createSuiteHarness = (options = {}) =>
+	createSuiteHarness({ ...options, settings: { loadShellStartupFiles: false, ...options.settings } });
 
 /**
  * Real-shell headroom between the prefix these cancellation tests wait for and
