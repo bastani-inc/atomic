@@ -22,6 +22,8 @@ interface SettingsManagerResourceAccessors {
 	setQuietStartup(quiet: QuietStartup): void;
 	getShellCommandPrefix(): string | undefined;
 	setShellCommandPrefix(prefix: string | undefined): void;
+	/** Whether shell commands get what the user's interactive shell's startup files define. */
+	getLoadShellStartupFiles(): boolean;
 	getSearchContextBefore(): number;
 	getSearchContextAfter(): number;
 	/** Default task heartbeat cadence in milliseconds; `0` disables. Invalid values use the default. */
@@ -132,6 +134,10 @@ const resourceAccessors: SettingsManagerResourceAccessors = {
 		state.globalSettings.shellCommandPrefix = prefix;
 		state.markModified("shellCommandPrefix");
 		state.save();
+	},
+
+	getLoadShellStartupFiles() {
+		return settingsInternals(this).settings.loadShellStartupFiles ?? SETTINGS_DEFAULTS.loadShellStartupFiles;
 	},
 
 	getSearchContextBefore() {

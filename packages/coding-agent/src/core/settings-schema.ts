@@ -691,7 +691,17 @@ export const SettingsSchema = Type.Object(
 			}),
 		),
 		shellCommandPrefix: Type.Optional(
-			Type.String({ description: "Prefix prepended to every bash command, for example to enable shell aliases." }),
+			Type.String({
+				description:
+					"Shell code run before every bash command, for example to activate a Python virtual environment.",
+			}),
+		),
+		loadShellStartupFiles: Type.Optional(
+			Type.Boolean({
+				description:
+					"Give shell commands the aliases, functions and PATH from your interactive shell's startup files (~/.bashrc, ~/.zshrc, your PowerShell profile). Set false to run commands without them.",
+				default: SETTINGS_DEFAULTS.loadShellStartupFiles,
+			}),
 		),
 		search: Type.Optional(SearchSettingsSchema),
 		npmCommand: Type.Optional(

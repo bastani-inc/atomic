@@ -40,6 +40,7 @@ import {
 	type BudgetStop,
 	cutTextToUtf8Bytes,
 	DEFAULT_HISTORY_BUDGET,
+	formatReadCursor,
 	formatSearchCursor,
 	HISTORY_TEXT_FORMAT,
 	type HistoryBudget,
@@ -47,8 +48,10 @@ import {
 	historyTaskDeadline,
 	isHistoryDeadlineError,
 	lineBytes,
+	MAX_MATCHES_PER_SESSION,
 	MULTILINE_WINDOW_NOTE,
 	mergeSeqRanges,
+	NOTE_RESERVE_BYTES,
 	oneLine,
 	outlineSession,
 	rangeText,
@@ -190,8 +193,9 @@ export const HISTORY_HELP = [
 	'Search any of them with the search tool, e.g. paths "history://sessions" or "history://"; a session match',
 	"is labelled with its URL and entry number, which reads back with :N-N, and context lines may cross neighbouring",
 	"entries. A search covers one page of records (25 by default; on a store with a search index, sessions the index",
-	"shows cannot match are passed over without counting) and shows at most 10 matches per session; a read or search",
-	"that stops early says what it covered and the ?cursor= URL that continues it.",
+	"shows cannot match are passed over without counting) and shows at most 10 matches per session, or as many as fit",
+	"when it searches one session; a read or search that stops early says what it covered and the ?cursor= URL that",
+	"continues it.",
 	"Sessions of other projects appear only with ?project=all or ?project=<dir>; use that only when the user asks.",
 ].join("\n");
 
@@ -266,6 +270,27 @@ function sessionLabel(summary: SessionSummary): string {
 function withQuery(base: string, parts: readonly (string | undefined)[], ranges?: readonly SeqRange[]): string {
 	const query = parts.filter((part) => part !== undefined).join("&");
 	return `${base}${query ? `?${query}` : ""}${ranges && ranges.length > 0 ? `:${rangeText(ranges)}` : ""}`;
+}
+
+/** The line that ends a search of one session whose byte budget ran out among one entry's matching lines. */
+function moreInEntryLine(
+	id: string,
+	target: HistoryTarget,
+	more: { readonly seq: number; readonly lines: number; readonly line: number },
+): string {
+	// Reads the entry from the first of those lines on.
+	const read = sessionUrl(id, target, formatReadCursor(more.seq, more.line, 0), [{ start: more.seq, end: more.seq }]);
+	return `${sessionUrl(id, target)}:0: [+${more.lines} more in entry ${more.seq}; read ${read} for them]`;
+}
+
+/**
+ * The bytes a search of one session keeps for {@link moreInEntryLine}: the widest one, unless that would take more than
+ * a stop line's usual share, as with a long `?project=`; the line is then shown only where it fits.
+ */
+function moreInEntryReserve(id: string, target: HistoryTarget): number {
+	const widest = Number.MAX_SAFE_INTEGER;
+	const bytes = lineBytes(moreInEntryLine(id, target, { seq: widest, lines: widest, line: widest }));
+	return bytes <= NOTE_RESERVE_BYTES ? bytes : 0;
 }
 
 /** A link that reads back in the same scope as the view it came from. */
@@ -672,6 +697,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 			) +
 			(searchLabels > 0 ? lineBytes(label) : 0) +
 			(searchLabels > 1 ? lineBytes(sessionUrl(target.session ?? "", target)) : 0) +
+			(searchLabels === 1 && sessionId !== undefined ? moreInEntryReserve(sessionId, target) : 0) +
 			(multiline ? lineBytes(`${label}:0: [${MULTILINE_WINDOW_NOTE}]`) : 0)
 		);
 	};
@@ -960,6 +986,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 		store = requireStore(id),
 		emittedBefore = false,
 		deferCut = false,
+		maxMatches?: number,
 	) {
 		const place = placeOf(id, store, target);
 		return searchSession({
@@ -974,6 +1001,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 			budget,
 			emittedBefore,
 			deferCut,
+			...(maxMatches === undefined ? {} : { maxMatches }),
 		});
 	}
 
@@ -1248,16 +1276,21 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 			const cursor = formatSearchCursor(resume);
 			const searched = searchedEntriesText(result.coveredFromSeq, resume, result.lastSeq);
 			const reason = stopText(result.stopped.reason);
-			return (room) => [
+			const stopLine = (room: number) =>
 				fittingLine(
 					(clause) =>
 						`${label}:0: [${searched}; ${reason}${clause}; continue with ${sessionUrl(id, target, cursor, remainingRanges)}]`,
 					skippedClauses(result.skipped),
-					room - linesBytes([...windowNote, ...result.lines]),
-				),
-				...windowNote,
-				...result.lines,
-			];
+					room,
+				);
+			const more = result.moreInEntry === undefined ? undefined : moreInEntryLine(id, target, result.moreInEntry);
+			return (room) => {
+				const left = room - linesBytes([...windowNote, ...result.lines]);
+				// The note on an entry's other matching lines comes only where it fits beside the line that continues.
+				if (more !== undefined && lineBytes(stopLine(left - lineBytes(more))) + lineBytes(more) <= left)
+					return [stopLine(left - lineBytes(more)), ...windowNote, ...result.lines, more];
+				return [stopLine(left), ...windowNote, ...result.lines];
+			};
 		}
 		const chosen = await chooseWindow(target, prefilter, budget);
 		if ("stopped" in chosen) {
@@ -1390,6 +1423,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 					store,
 					out.length > 0,
 					true,
+					MAX_MATCHES_PER_SESSION,
 				);
 				out.push(...result.lines);
 				windowCut ||= result.windowCut;

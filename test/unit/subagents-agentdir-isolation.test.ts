@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@bastani/atomic";
 import { afterEach, describe, test, vi } from "vitest";
 import { getDefaultSessionDirPath } from "../../packages/coding-agent/src/core/session-manager-paths.ts";
@@ -174,9 +174,14 @@ describe("agentDir isolation of the global artifact scan", () => {
 		process.env[AGENT_DIR_ENV] = globalDir.agentDir;
 		const parent = fs.mkdtempSync(join(tmpdir(), "atomic-isolation-custom-"));
 		roots.push(parent);
-		// An arbitrary parent deliberately named "sessions" must not be trusted either:
-		// only the full <agentDir>/sessions/<safe-cwd> layout counts.
-		for (const customName of ["my-sessions", join("sessions", "custom-dir")]) {
+		// An arbitrary parent deliberately named "sessions" must not be trusted either, nor a project's folder name
+		// under a parent with another name: only the full <agentDir>/sessions/<project folder> layout counts.
+		for (const customName of [
+			"my-sessions",
+			join("sessions", "custom-dir"),
+			join("elsewhere", basename(getDefaultSessionDirPath(CWD))),
+			join("elsewhere-earlier", SAFE_CWD),
+		]) {
 			const customSessionDir = join(parent, customName);
 			fs.mkdirSync(customSessionDir, { recursive: true });
 			const siblingRoot = dirname(customSessionDir);
@@ -197,6 +202,12 @@ describe("agentDir isolation of the global artifact scan", () => {
 			}
 
 			assert.equal(fs.existsSync(siblingStale), true, "siblings of a custom session dir must stay untouched");
+			// Only the run's own artifacts folder is scanned: no session folder, relative or in the custom tree.
+			assert.deepEqual(
+				pathRecorder.paths.filter((touched) => !isAbsolute(touched) || touched.startsWith(parent)),
+				[],
+				"a custom session dir gives the scan no sessions root",
+			);
 			assert.equal(
 				fs.existsSync(join(siblingRoot, ".last-cleanup")),
 				false,

@@ -34,7 +34,13 @@ const { BROKER_READY_TIMEOUT_MS } = await import("../../packages/intercom/broker
 /** Structural: the broker's start, plus the spawn and the hook's own work. */
 const BROKER_START_HOOK_TIMEOUT_MS = BROKER_READY_TIMEOUT_MS + 10_000;
 
-const { IntercomClient } = await import("../../packages/intercom/broker/client.js");
+const { BROKER_CONNECT_TIMEOUT_MS, IntercomClient } = await import("../../packages/intercom/broker/client.js");
+/**
+ * How long a registration may take to be answered, as long as Atomic's own client waits for it. The first registration
+ * a broker answers waits for its store of ended subagents' messages to open, which on a busy machine takes up to
+ * `ENDED_QUEUE_TOTAL_WAIT_MS` (5 s) before the broker answers at all.
+ */
+const REGISTRATION_TIMEOUT_MS = BROKER_CONNECT_TIMEOUT_MS;
 
 async function waitForBroker(child: ChildProcess): Promise<void> {
 	await new Promise<void>((resolveReady, rejectReady) => {
@@ -97,7 +103,7 @@ class RawBrokerClient {
 			type: "register",
 			session: { name, group, cwd: repoRoot, model: "test", pid: 1, startedAt: 1, lastActivity: 1 },
 		});
-		await this.next("registered");
+		await this.next("registered", undefined, REGISTRATION_TIMEOUT_MS);
 	}
 
 	send(message: unknown): void {
@@ -107,6 +113,7 @@ class RawBrokerClient {
 	async next<T extends BrokerMessage["type"]>(
 		type: T,
 		matches: (message: Extract<BrokerMessage, { type: T }>) => boolean = () => true,
+		timeoutMs = BROKER_FRAME_TIMEOUT_MS,
 	): Promise<Extract<BrokerMessage, { type: T }>> {
 		const buffered = this.consume(type, (message) => matches(message as Extract<BrokerMessage, { type: T }>));
 		if (buffered !== undefined) return buffered as Extract<BrokerMessage, { type: T }>;
@@ -114,7 +121,7 @@ class RawBrokerClient {
 			const timer = setTimeout(() => {
 				this.waiters.delete(waiter);
 				reject(new Error(`Timed out waiting for broker frame ${type}`));
-			}, BROKER_FRAME_TIMEOUT_MS);
+			}, timeoutMs);
 			const waiter: BrokerFrameWaiter = {
 				type,
 				matches: (message) => matches(message as Extract<BrokerMessage, { type: T }>),
@@ -320,7 +327,7 @@ test.each(["agnt", "", null, 7, true, [], {}].map((recipientPurpose) => ({ recip
 		const raw = new RawBrokerClient();
 		rawClients.add(raw);
 		try {
-			const registered = raw.next("registered").then(
+			const registered = raw.next("registered", undefined, REGISTRATION_TIMEOUT_MS).then(
 				() => true,
 				(error: Error) => {
 					if (!raw.socket.destroyed) throw error;

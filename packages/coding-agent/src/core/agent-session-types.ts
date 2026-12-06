@@ -124,6 +124,13 @@ export type AgentSessionEvent =
 	  }
 	| { type: "model_fallback_end"; success: boolean; from?: string; to?: string; finalError?: string }
 	/**
+	 * Something sent to a session has waited longer than it should to be delivered, once per item: a task's
+	 * completion notice after `NOTICE_OVERDUE_MS` (60 s). `delivery_recovered` follows when it is delivered.
+	 */
+	| ({ type: "delivery_overdue"; waitedMs: number } & DeliveryReportItem)
+	/** An item reported by `delivery_overdue` was delivered; `waitedMs` is how long it waited in all. */
+	| ({ type: "delivery_recovered"; waitedMs: number } & DeliveryReportItem)
+	/**
 	 * A task's result settled before its process cleanup was confirmed. Cleanup continues in the background; the
 	 * owner's close fails with a `TaskCleanupError` only if it is never confirmed.
 	 */
@@ -161,6 +168,18 @@ export type AgentSessionEvent =
 			report: import("./snapshots/types.js").SnapshotRestoreReport;
 			notice?: string;
 	  };
+
+/** What a `delivery_overdue` or `delivery_recovered` event is about. */
+export interface DeliveryReportItem {
+	/** A background task's completion notice. */
+	readonly kind: "notice";
+	readonly taskId: TaskId;
+	readonly completionId: string;
+	/** The subagent session the notice is for; absent when it is for this session. */
+	readonly subagentSessionId?: string;
+	/** That subagent's agent name, while it runs. */
+	readonly agentName?: string;
+}
 
 export type AgentSessionEventListener = (event: AgentSessionEvent) => void;
 

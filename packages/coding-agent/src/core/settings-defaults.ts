@@ -44,6 +44,7 @@ export const SETTINGS_DEFAULTS = {
 		contextAfter: 3,
 	},
 	collapseChangelog: false,
+	loadShellStartupFiles: true,
 	debug: false,
 	enableInstallTelemetry: true,
 	enableSkillCommands: true,

@@ -18,9 +18,20 @@ import {
 } from "./supervisor.js";
 
 export type AgentTaskRunnerFactory = (context: FakeRunnerContext, intent: C.AgentIntent) => FakeExecution;
+/** A command that runs in the background, as its owner's session saves the notice it gets should Atomic end first. */
+export interface CommandInBackground {
+	readonly title?: string;
+	/** The session that launched it into the owner it shares, whose notice it is. */
+	readonly launchedBy?: string;
+	/** Its completion, when it settled already. */
+	readonly settledCompletionId?: string;
+}
+
 export type AgentTaskHostBinding = Omit<TrustedTaskHost, "createRunner"> & {
 	/** The owner's chat for periodic task heartbeats; omitted, the owner's tasks never heartbeat. */
 	heartbeat?: TaskHeartbeatDelivery;
+	/** Saves the notice a command in the background gets should this process end before it settles (#7111). */
+	onCommandBackground?: (ref: C.NativeTaskRef, command: CommandInBackground) => Promise<void>;
 };
 
 /**
@@ -43,7 +54,6 @@ const runners = asyncScope<RunnerHandoff>();
  */
 const outsideAnySession = AsyncLocalStorage.snapshot();
 
-/** Internal trusted-host seam. Bind actual host identity, never model-supplied scope. */
 /**
  * @internal The key under which a tool result names the task settlements it hands the model, as the subagent tool's
  * `wait` and launch results do (#7177). It is a symbol: no tool's ordinary details can carry it, and it never reaches
@@ -60,6 +70,7 @@ export function returnedSettlementsOf(result: object): C.TaskId[] {
 /** How many returned settlements a host remembers until their notices arrive (#7177). */
 const MAX_RETURNED_SETTLEMENTS = 1024;
 
+/** Internal trusted-host seam. Bind actual host identity, never model-supplied scope. */
 export class AgentTaskHost {
 	private readonly supervisor = new TaskSupervisor();
 	private readonly owner;
@@ -79,8 +90,18 @@ export class AgentTaskHost {
 		this.watchHeartbeats();
 	}
 	/** Internal projection binding; never serialize these native-backed capabilities. */
-	get ownerBinding(): { supervisor: TaskSupervisor; owner: OwnerLease; waitForTask: AgentTaskHost["waitForTask"] } {
-		return { supervisor: this.supervisor, owner: this.owner, waitForTask: this.waitForTask.bind(this) };
+	get ownerBinding(): {
+		supervisor: TaskSupervisor;
+		owner: OwnerLease;
+		waitForTask: AgentTaskHost["waitForTask"];
+		onCommandBackground: (taskId: C.TaskId) => Promise<void>;
+	} {
+		return {
+			supervisor: this.supervisor,
+			owner: this.owner,
+			waitForTask: this.waitForTask.bind(this),
+			onCommandBackground: (taskId) => this.noteCommandInBackground(taskId),
+		};
 	}
 
 	constructor(binding: AgentTaskHostBinding) {
@@ -164,16 +185,35 @@ export class AgentTaskHost {
 		const task = this.resolveTask(taskId);
 		return task.ok ? this.supervisor.retainTaskRecord(task.value) : task;
 	}
-	/** Ends a {@link retainTaskRecord} hold; a task this owner no longer keeps is left alone. */
+	/**
+	 * @internal The model has the task id of command `taskId`, which goes on in the background. Resolves once the notice
+	 * it gets should this process end before it settles is saved, or right away when it needs none (#7111).
+	 */
+	async noteCommandInBackground(taskId: C.TaskId): Promise<void> {
+		const save = this.binding.onCommandBackground;
+		if (save === undefined) return;
+		const task = this.resolveTask(taskId);
+		const record = task.ok ? this.taskRecords(new Set([taskId]))[0] : undefined;
+		if (!task.ok || record?.kind !== "command") return;
+		const settledCompletionId = this.supervisor.taskCompletionId(task.value);
+		await save(record.ref, {
+			...(record.title ? { title: record.title } : {}),
+			...(record.launchedBy === undefined ? {} : { launchedBy: record.launchedBy }),
+			...(settledCompletionId === undefined ? {} : { settledCompletionId }),
+		});
+	}
+
 	/**
 	 * @internal A tool call's final result, as the model receives it, carried the settled result of `taskId`, as
 	 * `subagent wait` does. That settlement's completion notice then joins the transcript without starting a turn of its
-	 * own: the model already has the result (#7177). The mark names the settlement, so it never affects a later one.
+	 * own: the model already has the result (#7177). The mark names the settlement, so it never affects a later one. A
+	 * notice already `admitted`, as when it reached the session before the tool call ended, gets no mark: every mark kept
+	 * waits for a notice still to come, and is forgotten when it comes.
 	 */
-	noteSettlementReturned(taskId: C.TaskId): void {
+	noteSettlementReturned(taskId: C.TaskId, admitted: (completionId: string) => boolean): void {
 		const task = this.resolveTask(taskId);
 		const completionId = task.ok ? this.supervisor.taskCompletionId(task.value) : undefined;
-		if (completionId === undefined) return;
+		if (completionId === undefined || admitted(completionId)) return;
 		this.returnedSettlements.delete(completionId);
 		this.returnedSettlements.add(completionId);
 		if (this.returnedSettlements.size > MAX_RETURNED_SETTLEMENTS)
@@ -190,6 +230,7 @@ export class AgentTaskHost {
 		this.returnedSettlements.delete(completionId);
 	}
 
+	/** Ends a {@link retainTaskRecord} hold; a task this owner no longer keeps is left alone. */
 	releaseTaskRecord(taskId: C.TaskId): void {
 		const task = this.resolveTask(taskId);
 		if (task.ok) this.supervisor.releaseTaskRecord(task.value);

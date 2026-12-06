@@ -1,10 +1,20 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import { ENV_AGENT_DIR, ENV_SESSION_DIR } from "../src/config.js";
 import { SessionManager } from "../src/core/session-manager.ts";
+import { listSessionsFromDir } from "../src/core/session-manager-list.ts";
 import {
 	getDefaultSessionDirPath,
 	getLegacySessionDirPath,
@@ -12,6 +22,7 @@ import {
 } from "../src/core/session-manager-paths.ts";
 import { resolveSessionStore } from "../src/core/session-storage.ts";
 import { JsonlSessionStore } from "../src/core/storage/session/jsonl-session-store.ts";
+import { MemorySessionStore } from "../src/core/storage/session/memory-session-store.ts";
 import { sessionScratchDir } from "../src/core/storage/session/scratch-directory.ts";
 import { buildSystemPromptSections } from "../src/core/system-prompt.ts";
 import { getPathComparisonKey, resolvePath } from "../src/utils/paths.ts";
@@ -245,5 +256,99 @@ describe("one session folder per project (#7101)", () => {
 		} finally {
 			await store.close();
 		}
+	});
+	describe("reading the earlier folder only where it belongs", () => {
+		it("continues the project's own newest session when the earlier folder's newest belongs to another project", async () => {
+			await save(earlier, cwdA, "a-old", 1_000);
+			await save(earlier, cwdB, "b-newest", 9_000);
+			const own = await save(getDefaultSessionDirPath(cwdA), cwdA, "a-new", 5_000);
+			const continued = await SessionManager.continueRecent(cwdA, getDefaultSessionDirPath(cwdA));
+			assert.equal(continued.getSessionFile(), own);
+			await continued.getSessionStore().close();
+		});
+
+		it("does not count sessions in subfolders of the earlier folder", async () => {
+			await save(join(earlier, "nested"), cwdA, "a-nested", 9_000);
+			const own = await save(getDefaultSessionDirPath(cwdA), cwdA, "a-new", 5_000);
+			const continued = await SessionManager.continueRecent(cwdA, getDefaultSessionDirPath(cwdA));
+			assert.equal(continued.getSessionFile(), own);
+			await continued.getSessionStore().close();
+		});
+
+		it("prefers a session with messages over a newer empty one in the earlier folder", async () => {
+			const empty = await SessionManager.create(cwdA, earlier, { id: "a-empty" });
+			await empty.appendThinkingLevelChange("high");
+			await empty.getSessionStore().close();
+			const own = await save(getDefaultSessionDirPath(cwdA), cwdA, "a-new", 5_000);
+			const continued = await SessionManager.continueRecent(cwdA, getDefaultSessionDirPath(cwdA));
+			assert.equal(continued.getSessionFile(), own);
+			await continued.getSessionStore().close();
+		});
+
+		it("treats a folder the caller chose as not the default one", async () => {
+			const custom = await SessionManager.create(cwdA, join(root, "custom"));
+			assert.equal(custom.usesDefaultSessionDir(), false);
+			await custom.getSessionStore().close();
+			const own = await SessionManager.create(cwdA, getDefaultSessionDirPath(cwdA));
+			assert.equal(own.usesDefaultSessionDir(), true);
+			await own.getSessionStore().close();
+		});
+
+		it("gives a session continued from a store no session folder", async () => {
+			const continued = await SessionManager.continueRecent(new MemorySessionStore(), cwdA);
+			assert.equal(continued.getSessionDir(), "");
+		});
+
+		it("finds a session in the project's own folder while the earlier folder exists", async () => {
+			await save(earlier, cwdB, "b-old", 1_000);
+			const own = await save(getDefaultSessionDirPath(cwdA), cwdA, "a-new", 5_000);
+			assert.equal(await SessionManager.findById(cwdA, "a-new", getDefaultSessionDirPath(cwdA)), own);
+		});
+
+		it("finds a session only in the folder the caller chose, not in the default store or its subfolders", async () => {
+			const store = await resolveSessionStore(cwdA, { agentDir, settings: {} });
+			try {
+				const stored = await SessionManager.create(store, cwdA, { id: "in-default-store" });
+				await stored.appendMessage({ role: "user", content: "stored", timestamp: 1_000 });
+			} finally {
+				await store.close();
+			}
+			const custom = join(root, "custom");
+			await save(custom, cwdA, "a-custom", 2_000);
+			await save(join(custom, "nested"), cwdA, "a-nested", 3_000);
+			assert.equal(await SessionManager.findById(cwdA, "in-default-store", custom), undefined);
+			assert.equal(await SessionManager.findById(cwdA, "a-nested", custom), undefined);
+			assert.ok(await SessionManager.findById(cwdA, "a-custom", custom));
+		});
+
+		it("lists the project's own folder when the earlier folder's path is a file", async () => {
+			await save(getDefaultSessionDirPath(cwdA), cwdA, "a-new", 5_000);
+			mkdirSync(dirname(earlier), { recursive: true });
+			writeFileSync(earlier, "not a folder");
+			assert.deepEqual(ids(await SessionManager.list(cwdA, getDefaultSessionDirPath(cwdA))), ["a-new"]);
+		});
+
+		it("lists a folder's sessions newest first", async () => {
+			const dir = join(root, "listed");
+			const created: string[] = [];
+			// A session's file name starts with its creation time: give each session its own second.
+			vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
+			try {
+				for (let index = 0; index < 8; index++) {
+					vi.setSystemTime(Date.UTC(2026, 0, 1, 0, 0, index));
+					await save(dir, cwdA, `s${index}`, 1_000 + index);
+					created.push(`s${index}`);
+				}
+			} finally {
+				vi.useRealTimers();
+			}
+			// Every name has its own second, so the order cannot rest on a tie.
+			const names = readdirSync(dir).filter((name) => name.endsWith(".jsonl"));
+			assert.equal(new Set(names.map((name) => name.slice(0, 19))).size, 8);
+			assert.deepEqual(
+				(await listSessionsFromDir(dir)).map((session) => session.id),
+				created.reverse(),
+			);
+		});
 	});
 });

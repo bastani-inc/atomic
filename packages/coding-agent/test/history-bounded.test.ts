@@ -493,7 +493,7 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 			}
 		});
 
-		it("caps the matches shown for one session and says how many more there are (#5250)", async () => {
+		it("caps the matches a search of many sessions shows from one and says how many more there are, and shows them all when it searches that session (#5250)", async () => {
 			const { store, close } = await open(dir);
 			try {
 				await store.create(
@@ -501,10 +501,17 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 					numbered(200, (seq) => (seq % 5 === 0 ? `marker-hit number ${seq}` : `plain ${seq}`)),
 				);
 				const { search } = historyOver(store);
-				const found = await search("marker-hit", "history://sessions/big");
+				const found = await search("marker-hit", "history://sessions");
 				const matches = found.split("\n").filter((line) => /^history:\/\/sessions\/big:\d+: /.test(line));
 				assert.equal(matches.length, 10, found);
-				assert.match(found, /\+30 more in this session/);
+				assert.match(found, /\+30 more in this session; search history:\/\/sessions\/big\?cursor=55 for them/);
+				const inSession = await search("marker-hit", "history://sessions/big");
+				assert.equal(
+					inSession.split("\n").filter((line) => /^history:\/\/sessions\/big:\d+: /.test(line)).length,
+					40,
+					inSession,
+				);
+				assert.doesNotMatch(inSession, /more in this session/);
 			} finally {
 				await close();
 			}
@@ -2746,7 +2753,7 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 		}
 	});
 
-	it("search tool keeps all 10 matches and the +N more cursor note when context contains file:line: text (#5250)", async () => {
+	it("search tool keeps all 10 matches of a session and the +N more cursor note when context contains file:line: text (#5250)", async () => {
 		const store = new MemorySessionStore();
 		try {
 			const entries: SessionEntry[] = [];
@@ -2767,7 +2774,7 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 
 			const res = await tool.execute(
 				"search",
-				{ pattern: "needle", paths: "history://sessions/ctx-colons" },
+				{ pattern: "needle", paths: "history://sessions" },
 				undefined,
 				undefined,
 				ctx as never,

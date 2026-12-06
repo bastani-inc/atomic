@@ -1175,6 +1175,12 @@ jobs:
         run: npm --workspace=@bastani/atomic-tui --workspace=@bastani/atomic-agent-core --workspace=@bastani/atomic-codemode run build && npm --workspace=@bastani/atomic-tui --workspace=@bastani/atomic-agent-core run build:bundle
       - name: Check
         run: npm run check
+      - name: Changelog fragments
+        run: bun run scripts/changelog-fragments.ts check
+      # A pull request's checkout is its merge commit, so HEAD^1 is the base branch it merges into.
+      - name: Changelog reminder
+        if: ${{ github.event_name == 'pull_request' }}
+        run: bun run scripts/changelog-fragments.ts remind --base HEAD^1
       - name: Docs checks (changelog mirror, links, docs facts)
         working-directory: packages/coding-agent
         run: npm run docs:check

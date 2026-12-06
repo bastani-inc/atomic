@@ -32,6 +32,7 @@ import { normalizeQueuedMessageImages } from "./agent-session-prompt.ts";
 import { abortCurrentGeneration, pauseQueuedMessages } from "./agent-session-queue-pause.ts";
 import { sessionClosing } from "./agent-session-release.ts";
 import { ensureRetryPromise, rateLimitGuidance, retryIsCurrent } from "./agent-session-retry.ts";
+import { disposeShellStartupFiles } from "./agent-session-shell-startup.ts";
 import { recordExplicitToolDeactivations } from "./agent-session-state.ts";
 import {
 	type AgentSessionEvent,
@@ -992,6 +993,7 @@ export function closeAgentSession(
 		await attempt("directory checks", () => drainWindowsDirectorySecurityReads(sessionLifetime(session)));
 		await attempt("messages", () => prepareProtectedStreamingCustomMessagesForDisposal(session));
 		await attempt("shell persistence", async () => await session._flushPendingBashMessages());
+		await attempt("shell startup files", () => disposeShellStartupFiles(session));
 		await attempt("settings", async () => {
 			await session.settingsManager.flush();
 			assertSettingsWrites(session);

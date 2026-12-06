@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { afterAll, beforeAll, test } from "vitest";
+import { afterAll, beforeAll, test, vi } from "vitest";
 import { BROKER_CONNECT_TIMEOUT_MS } from "../../packages/intercom/broker/client.js";
+import { PRESENCE_REGISTRATION_BOUND_MS } from "../../packages/intercom/broker/registration-bounds.js";
 import { TWO_BROKER_STORAGE_PREFIX, type TwoBrokerHarness } from "../helpers/intercom-two-broker-harness.js";
 import {
 	BROKER_STALL_MS,
@@ -10,6 +11,10 @@ import {
 } from "./intercom-multinode-id-claim-stall-helpers.js";
 
 const TEST_TIMEOUT_MS = 60_000;
+/** How much earlier than its delay a timer may fire, as the event loop's clock counts whole milliseconds. */
+const TIMER_GRANULARITY_MS = 50;
+/** How long a peer may take to list a session once its parked registration write lands. */
+const PRESENCE_LANDED_WAIT_MS = 20_000;
 
 let support: IdClaimStallSupport;
 let harness: TwoBrokerHarness;
@@ -135,28 +140,49 @@ test(
 );
 
 test(
-	"wall-clock skew (+6 s broker ahead of client) still allows a 3.8 s registration write to publish presence before registered (#5607)",
+	"wall-clock skew (+6 s broker ahead of client) never shortens a registration's wait for its presence write (#5607)",
 	async () => {
 		assert.equal(harness.multiNodeRouting, true);
 		const peer = await harness.connect("b", unique("peer"));
 		const name = unique("skew-a2");
+		// The write that records the registration stays parked until the broker answers, so the broker answers only when
+		// its presence bound has passed. The connection as a whole therefore takes at least that bound; a busy runner only
+		// makes it longer. A broker that cut the wait short, by whatever the clock skew is, answers sooner.
 		harness.holdRegistration(name);
-		const releaseTimer = setTimeout(() => harness.releaseRegistration(), 3_800);
 		const realDateNow = Date.now;
 		Date.now = () => realDateNow() - 6_000;
 		try {
-			const joined = await harness.connect("a", name, { connectTimeoutMs: BROKER_CONNECT_TIMEOUT_MS });
+			const connecting = performance.now();
+			let connectedMs = 0;
+			// The registration's write is parked while the client still waits for its answer.
+			const [joined] = await Promise.all([
+				harness.connect("a", name, { connectTimeoutMs: BROKER_CONNECT_TIMEOUT_MS }).then((client) => {
+					connectedMs = performance.now() - connecting;
+					return client;
+				}),
+				harness.registrationParked(name),
+			]);
 			Date.now = realDateNow;
-			const listed = await peer.client.listSessions();
 			assert.ok(
-				listed.some((session) => session.id === joined.sessionId),
-				"peer lists session despite +6 s clock skew",
+				connectedMs >= PRESENCE_REGISTRATION_BOUND_MS - TIMER_GRANULARITY_MS,
+				`the connection was answered after ${Math.round(connectedMs)} ms, within the ${PRESENCE_REGISTRATION_BOUND_MS} ms presence wait, with +6 s clock skew`,
+			);
+			// The write goes on in the background: once it lands, peers list the session and reach it.
+			harness.releaseRegistration();
+			await vi.waitFor(
+				async () => {
+					const listed = await peer.client.listSessions();
+					assert.ok(
+						listed.some((session) => session.id === joined.sessionId),
+						"peer lists the session",
+					);
+				},
+				{ timeout: PRESENCE_LANDED_WAIT_MS, interval: 50 },
 			);
 			const sent = await peer.client.send(joined.sessionId, { text: "skew-a2" });
 			assert.equal(sent.delivered, true, sent.reason);
 		} finally {
 			Date.now = realDateNow;
-			clearTimeout(releaseTimer);
 			harness.releaseRegistration();
 		}
 	},

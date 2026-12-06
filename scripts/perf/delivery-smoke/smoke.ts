@@ -31,13 +31,16 @@ import {
 	countIntercomLoss,
 	countNotices,
 	type Evidence,
+	EXPECTED_FAILURES,
 	exitCodeOf,
 	type HeapSample,
 	judge,
 	type NoticeReport,
+	outcomeOf,
 	renderSummary,
 	type StoredEntry,
 	type ThreadSample,
+	verdictOf,
 } from "./checks.js";
 import {
 	CHILD_FINISHED,
@@ -636,11 +639,24 @@ const evidence: Evidence = {
 const results = judge(evidence);
 writeFileSync(
 	join(out, "report.json"),
-	`${JSON.stringify({ version, options, startedAt, endedAt, results, evidence }, null, 2)}\n`,
+	`${JSON.stringify(
+		{
+			version,
+			options,
+			startedAt,
+			endedAt,
+			verdict: verdictOf(results, EXPECTED_FAILURES),
+			results: results.map((result) => ({ ...result, outcome: outcomeOf(result, EXPECTED_FAILURES) })),
+			expectedFailures: EXPECTED_FAILURES,
+			evidence,
+		},
+		null,
+		2,
+	)}\n`,
 );
 writeFileSync(
 	join(out, "summary.md"),
-	renderSummary(results, {
+	renderSummary(results, EXPECTED_FAILURES, {
 		heading: "Delivery smoke",
 		lines: [
 			`Atomic ${version}, ${options.children} background subagents, ${options.minutes} minutes, seed ${options.seed}.`,
@@ -648,9 +664,18 @@ writeFileSync(
 		],
 	}),
 );
-for (const result of results) log(`${result.name}: ${result.pass ? "PASS" : "FAIL"}  ${result.detail}`);
-const code = exitCodeOf(results);
-log(`delivery smoke ${code === 0 ? "PASS" : "FAIL"}`);
+for (const result of results) {
+	const outcome = outcomeOf(result, EXPECTED_FAILURES);
+	const note =
+		outcome === "expected failure"
+			? " (expected)"
+			: outcome === "unexpected pass"
+				? " (expected to fail: remove it from EXPECTED_FAILURES in checks.ts)"
+				: "";
+	log(`${result.name}: ${result.pass ? "PASS" : "FAIL"}${note}  ${result.detail}`);
+}
+const code = exitCodeOf(results, EXPECTED_FAILURES);
+log(`delivery smoke ${verdictOf(results, EXPECTED_FAILURES)}`);
 if (!options.keep) rmSync(work, { recursive: true, force: true });
 else log(`kept the run's folder: ${work}`);
 process.exit(code);

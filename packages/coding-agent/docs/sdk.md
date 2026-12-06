@@ -686,7 +686,7 @@ Access the underlying [`@bastani/atomic-agent-core`](/libraries/agent-core) `Age
 
 ### Collect transcripts from events
 
-Subscribe with `session.subscribe((event) => ...)` for `message_start`, `message_update`, `message_end`, `tool_execution_start`, `tool_execution_update`, `tool_execution_end`, `agent_start`, `agent_end`, `agent_settled`, `turn_start`, `turn_end`, `queue_update`, `compaction_start`, `compaction_end`, `session_storage_reconnect`, and retry or fallback events. Never mutate `message_start`'s live partial object; seed mid-turn subscribers from `session.agent.state.streamingMessage`.
+Subscribe with `session.subscribe((event) => ...)` for `message_start`, `message_update`, `message_end`, `tool_execution_start`, `tool_execution_update`, `tool_execution_end`, `agent_start`, `agent_end`, `agent_settled`, `turn_start`, `turn_end`, `queue_update`, `compaction_start`, `compaction_end`, `session_storage_reconnect`, `delivery_overdue` and `delivery_recovered` (see [Delivery reports](/json#delivery-reports)), and retry or fallback events. Never mutate `message_start`'s live partial object; seed mid-turn subscribers from `session.agent.state.streamingMessage`.
 
 To reduce events into ordered JSON-serializable parts (`text`, `thinking`, and `toolCall` paired with its `result`), use `createTranscript()`:
 

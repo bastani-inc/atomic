@@ -174,4 +174,56 @@ describe("a subagent's completion notice after a tool returned its result (#7177
 		assert.equal(exitCode, 0);
 		assert.equal(stdout.join(""), "Chalk picks a color level from the terminal.\n");
 	});
+
+	test("a wait that returns a result whose notice the session already has leaves nothing to remember for it (#7177)", async () => {
+		let harness: Harness | undefined;
+		let taskId: TaskId | undefined;
+		const extension: ExtensionFactory = (atomic) => {
+			atomic.registerTool({
+				name: "wait_for_subagent",
+				label: "Wait for subagent",
+				description: "Waits for the subagent and returns its result",
+				parameters: Type.Object({}),
+				execute: async () => {
+					const observed = await harness!.session.getAgentTaskHost().waitForTask(taskId!);
+					assert.ok(observed.ok && observed.value.kind === "settled");
+					const content = [{ type: "text" as const, text: "The subagent found three color levels." }];
+					return { content, details: {}, [RETURNED_SETTLEMENTS]: [taskId] };
+				},
+			});
+		};
+		harness = await createHarness({ extensionFactories: [extension] });
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("The subagent found three color levels.")]);
+		const host = harness.session.getAgentTaskHost();
+		const started = await host.startAgentTask(
+			{ kind: "agent", agent: "codebase-analyzer", task: "explain colors" },
+			"analyze" as OperationId,
+			() => ({
+				result: Promise.resolve({ kind: "failed", code: "fixture", message: "done" } as TaskResult),
+				cleanup: Promise.resolve({ kind: "reaped" as const }),
+			}),
+		);
+		assert.ok(started.ok);
+		taskId = started.value.taskId;
+		await host.observeAgentLaunch(taskId, { kind: "background" });
+		// The subagent finishes, and its notice reaches the session, before the model asks for its result.
+		const acknowledged = () =>
+			harness!.sessionManager
+				.getEntries()
+				.find((entry) => entry.type === "custom" && entry.customType === "task-completion-ack");
+		await vi.waitFor(() => assert.ok(acknowledged()), { timeout: 10_000 });
+		await harness.session.agent.waitForIdle();
+		const ack = acknowledged();
+		const completionId = ack?.type === "custom" ? (ack.data as { completionId: string }).completionId : "";
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("wait_for_subagent", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("Chalk picks a color level from the terminal."),
+		]);
+		await harness.session.prompt("How does chalk pick colors?");
+		await harness.session.agent.waitForIdle();
+
+		assert.equal(harness.faux.state.callCount, 3, "the notice's turn, then the question's two requests");
+		assert.equal(host.settlementReturned(completionId), false);
+	});
 });

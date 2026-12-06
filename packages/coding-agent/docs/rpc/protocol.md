@@ -2139,6 +2139,8 @@ Events stream to stdout as JSON lines. Most events carry no `id`. Shell updates 
 | `snapshot_saved` | Worktree snapshot saved durably (`reason`, `report`, optional `notice`) |
 | `snapshot_save_failed` | Worktree snapshot save failed, conflicted, or was skipped; emitted once per error code (`reason`, `report`, optional `notice`) |
 | `snapshot_restored` | Worktree snapshot open report emitted once per session after a mode subscribes (`report`, optional `notice`) |
+| `delivery_overdue` | A background task's completion notice has waited 60 s without reaching its session, once per notice (`kind`, `taskId`, `completionId`, `subagentSessionId?`, `agentName?`, `waitedMs`) |
+| `delivery_recovered` | A notice reported by `delivery_overdue` reached its session (same fields; `waitedMs` is the total wait) |
 | `extension_error` | Extension threw an error or failed to load |
 | `shutdown_error` | Session disposal failed during shutdown (last line before exit) |
 | `blueprint_build_waiting` | Resume is waiting on another process's blueprint build of the same worktree (may arrive before the first response) |
@@ -2213,6 +2215,13 @@ Emitted when a PostgreSQL-backed session's ordered write queue waits on a droppe
   "attempt": 1
 }
 {"type": "model_fallback_end", "success": true, "from": "anthropic/claude-sonnet-4", "to": "openai/gpt-5"}
+```
+
+`delivery_overdue`: emitted once for a background task's completion notice that has waited 60 seconds without reaching the session it's for. `subagentSessionId` and `agentName` name the subagent the notice is for; both are absent when it's for this session. `delivery_recovered` follows when the notice arrives, with the total wait:
+
+```json
+{"type": "delivery_overdue", "kind": "notice", "taskId": "task-3-1-17", "completionId": "3d6c…", "subagentSessionId": "019a6f2e-…", "agentName": "worker-3", "waitedMs": 60012}
+{"type": "delivery_recovered", "kind": "notice", "taskId": "task-3-1-17", "completionId": "3d6c…", "subagentSessionId": "019a6f2e-…", "agentName": "worker-3", "waitedMs": 94210}
 ```
 
 `task_cleanup_quarantined`: emitted when background task cleanup fails and unconfirmed resources are quarantined:

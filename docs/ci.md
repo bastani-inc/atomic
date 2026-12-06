@@ -86,7 +86,9 @@ Link the run from the PR if the change depends on macOS validation.
 
 The `delivery-smoke (linux-x64)` job builds the Linux release archive with the same steps as `release-archive`, then runs [the delivery smoke](../scripts/perf/delivery-smoke/README.md) on the archive's binary: 20 background subagents for 10 minutes against a scripted loopback model. The job fails when a shell notice, steer, or Intercom message is lost, duplicated, or out of order, when the engine restarts, when the engine's memory grows more than 3.5 MB a minute, or when history matching takes more than 50% of the engine's own thread. Its job summary shows each check's verdict and numbers, and the `delivery-smoke-out` artifact holds the run's records for 14 days.
 
-The job runs at 03:23 UTC every night on `main` and when a maintainer dispatches it. It never runs as a pull request check. It runs on `namespace-profile-atomic-ci-linux-amd64-8x16` and takes about 15 minutes. A failed nightly run means that a guarantee broke on `main`: read the run's job summary, then reproduce the failure with the README's steps on the commit it ran.
+A check that fails on `main` because of a known bug with an open fix is listed in `EXPECTED_FAILURES` in [`checks.ts`](../scripts/perf/delivery-smoke/checks.ts). The job passes while each listed check fails, and fails when one of them passes. The change that fixes the bug removes its entry: see [Checks expected to fail](../scripts/perf/delivery-smoke/README.md#checks-expected-to-fail).
+
+The job runs at 03:23 UTC every night on `main` and when a maintainer dispatches it. It never runs as a pull request check. It runs on `namespace-profile-atomic-ci-linux-amd64-8x16` and takes about 15 minutes. A failed nightly run means that a guarantee broke on `main`, or that a listed bug was fixed without removing its entry: read the run's job summary, then reproduce the failure with the README's steps on the commit it ran.
 
 To run the smoke on a branch, for example before you merge a change that could affect these guarantees or a change to the smoke itself, dispatch it:
 
@@ -141,7 +143,7 @@ The Windows cross-builds use `$HOME/.cache/cargo-xwin/v1-17` for the CRT and Win
 
 ## Release pipeline
 
-Follow the [publish-release skill](../.agents/skills/publish-release/SKILL.md) to prepare a changelog-only PR, check the exact head, and merge it. Keep `main` and other protected release bases at `0.0.0`. After the release gates pass, cut the release from the verified base. For example, to cut a release from `main`, run:
+Pull requests add changelog entries as `packages/<package>/changelog.d/*.md` fragments; `static-checks` validates them with `bun run scripts/changelog-fragments.ts check` and warns about a pull request that changes a package's `src/` without one. Before a release, one pull request runs `bun run scripts/changelog-fragments.ts collect` to move them into `## [Unreleased]`. Follow the [publish-release skill](../.agents/skills/publish-release/SKILL.md) to prepare a changelog-only PR, check the exact head, and merge it. Keep `main` and other protected release bases at `0.0.0`. After the release gates pass, cut the release from the verified base. For example, to cut a release from `main`, run:
 
 ```sh
 bun run scripts/cut-release.ts VERSION --base main --base-sha BASE_SHA \

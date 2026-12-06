@@ -2,6 +2,7 @@ import type { AgentTool } from "@bastani/atomic-agent-core";
 import { shellCommandPrefixFor } from "./agent-session-blueprint-environment.ts";
 import { detachableTool, forgetDetachableTools } from "./agent-session-detached-tools.ts";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
+import { shellStartupFor } from "./agent-session-shell-startup.ts";
 import type { ToolDefinitionEntry } from "./agent-session-types.js";
 import { SESSION_HISTORY_TOOL_NAME } from "./compaction/context-clear.js";
 import { hostInputError } from "./extensions/host-input.js";
@@ -295,6 +296,7 @@ export function _buildRuntime(
 							return shellCommandPrefix();
 						},
 						shellPath,
+						shellStartup: (signal) => shellStartupFor(this, "bash", signal),
 						get taskOwner() {
 							return getTaskOwner();
 						},
@@ -307,6 +309,7 @@ export function _buildRuntime(
 						sessionTempDir: () => resolveSessionTempDirPath(this.sessionManager.getSessionId()),
 					},
 					powershell: {
+						shellStartup: (signal) => shellStartupFor(this, "powershell", signal),
 						get taskOwner() {
 							return getTaskOwner();
 						},

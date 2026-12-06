@@ -587,7 +587,12 @@
     },
     "shellCommandPrefix": {
       "type": "string",
-      "description": "Prefix prepended to every bash command, for example to enable shell aliases."
+      "description": "Shell code run before every bash command, for example to activate a Python virtual environment."
+    },
+    "loadShellStartupFiles": {
+      "type": "boolean",
+      "description": "Give shell commands the aliases, functions and PATH from your interactive shell's startup files (~/.bashrc, ~/.zshrc, your PowerShell profile). Set false to run commands without them.",
+      "default": true
     },
     "search": {
       "type": "object",

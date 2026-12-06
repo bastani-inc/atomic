@@ -26,6 +26,21 @@ export interface ProtectedStreamingCustomMessage {
 	phase: ProtectedPhase;
 }
 
+/**
+ * The batch every hidden reconciliation belongs to: the agent takes the reconciliations queued back to back together,
+ * so the cards that arrive while a run streams cost one turn, not one each, whether they were admitted together or one
+ * by one, and so do the cards a restart left unread (#7111).
+ */
+const RECONCILIATION_BATCH = {};
+
+/** The batch the agent takes `message` with; see {@link RECONCILIATION_BATCH}. */
+export function protectedReconciliationBatch(message: object): object | undefined {
+	return (message as Partial<CustomMessage>).role === "custom" &&
+		(message as Partial<CustomMessage>).customType === PROTECTED_RECONCILIATION_CUSTOM_TYPE
+		? RECONCILIATION_BATCH
+		: undefined;
+}
+
 function protectedMessages(session: AgentSession): ProtectedStreamingCustomMessage[] {
 	session._protectedStreamingCustomMessages ??= [];
 	return session._protectedStreamingCustomMessages;

@@ -31,6 +31,9 @@ import type { InternalSearchRequest } from "../src/core/tools/resource-selectors
 const PROJECT = resolve("/projects/history-indexer");
 const BASE = Date.parse("2026-11-01T00:00:00.000Z");
 /** A search budget no test search reaches, so each search answers in one call. */
+/** How long a session of 6,000 entries far behind may take to be indexed in turns, on a slow runner. */
+const FAR_BEHIND_WAIT_MS = 90_000;
+const FAR_BEHIND_TEST_MS = 120_000;
 const WIDE_BUDGET = { bytes: 8_000_000, rows: 50_000_000, timeMs: 120_000 };
 
 function random(seed: number): () => number {
@@ -476,7 +479,7 @@ describe("the history search indexer", () => {
 		assert.deepEqual(order, ["s2", "s0", "s3", "s1"]);
 	});
 
-	it("follows entries appended while it indexes", async () => {
+	it("indexes the entries a session held when the pass started, and leaves entries appended meanwhile to the next pass", async () => {
 		const next = random(13);
 		await store.create(header("live", BASE), randomSession(next, "live", 600, BASE));
 		let appended = 600;
@@ -490,8 +493,12 @@ describe("the history search indexer", () => {
 			},
 		});
 		assert.equal(result.outcome, "complete");
-		assert.equal(result.indexedSeq, 900);
-		assert.equal((await coverageOf(store, "live"))!.indexedSeq, 900);
+		assert.equal(result.indexedSeq, 600);
+		assert.equal((await coverageOf(store, "live"))!.indexedSeq, 600);
+		assert.equal((await coverageOf(store, "live"))!.lastSeq, 900);
+		const again = await indexSessionHistory(store, "live");
+		assert.equal(again.outcome, "complete");
+		assert.equal(again.indexedSeq, 900);
 		await assertSearchesMatchScans(["live"], ["needle", "emoji🙂ok", "tool result bash"]);
 	});
 
@@ -637,6 +644,166 @@ describe("the history search indexer", () => {
 			await indexing.stop();
 		}
 	});
+
+	it("gives every session it wrote a turn while one session grows as fast as it is indexed", async () => {
+		const next = random(43);
+		await store.create(header("busy", BASE), randomSession(next, "busy", 10, BASE));
+		await store.create(header("child", BASE), randomSession(next, "child", 10, BASE));
+		assert.equal((await indexSessionHistory(store, "busy")).outcome, "complete");
+		// Each read of the busy session's entries finds one more saved meanwhile, as a parent session that many
+		// subagents report to grows while it is indexed.
+		let busySeq = 10;
+		let growing = true;
+		const busy: SessionStore = new Proxy(store, {
+			get(target, key) {
+				if (key === "readEntryRange")
+					return async (...args: Parameters<SqlSessionStore["readEntryRange"]>) => {
+						if (args[0] === "busy" && growing) {
+							await target.append("busy", randomSession(next, `busy-${busySeq}`, 1, BASE + busySeq * 1000), {
+								expectSeq: busySeq,
+							});
+							busySeq++;
+						}
+						return target.readEntryRange(...args);
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const indexing = startHistoryIndexing(busy)!;
+		try {
+			await store.append("busy", randomSession(next, `busy-${busySeq}`, 1, BASE + busySeq * 1000), {
+				expectSeq: busySeq,
+			});
+			busySeq++;
+			await sleep(50);
+			await store.append("child", randomSession(next, "child-11", 1, BASE + 11_000), { expectSeq: 10 });
+			const started = performance.now();
+			while ((await coverageOf(store, "child"))!.indexedSeq < 11) {
+				assert.ok(performance.now() - started < 10_000, "the child session was indexed while the busy one grew");
+				await sleep(20);
+			}
+			assert.ok((await coverageOf(store, "busy"))!.indexedSeq >= 11, "the busy session is indexed too");
+		} finally {
+			growing = false;
+			await indexing.stop();
+		}
+	});
+
+	it("indexes a session for the first time while it is saved to every few milliseconds", async () => {
+		const next = random(47);
+		await store.create(header("chatty", BASE), randomSession(next, "chatty", 5, BASE));
+		let saved = 5;
+		let saving = true;
+		// Saves a few milliseconds apart, as a busy session's are, each landing while the indexer reads and renders.
+		const saves = (async () => {
+			while (saving) {
+				await store.append("chatty", randomSession(next, `chatty-${saved}`, 1, BASE + saved * 1000), {
+					expectSeq: saved,
+				});
+				saved++;
+				await sleep(3);
+			}
+		})();
+		const slowReads: SessionStore = new Proxy(store, {
+			get(target, key) {
+				if (key === "readEntryRange")
+					return async (...args: Parameters<SqlSessionStore["readEntryRange"]>) => {
+						const page = await target.readEntryRange(...args);
+						await sleep(20);
+						return page;
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const indexing = startHistoryIndexing(slowReads)!;
+		try {
+			const started = performance.now();
+			while (((await coverageOf(store, "chatty"))?.indexedSeq ?? 0) < 5) {
+				assert.ok(
+					performance.now() - started < 10_000,
+					"the session got its first index write while it was saved to",
+				);
+				await sleep(20);
+			}
+		} finally {
+			saving = false;
+			await saves;
+			await indexing.stop();
+		}
+	});
+
+	it("indexes every session up to its end as of the listing, and leaves entries saved meanwhile for later", async () => {
+		const next = random(53);
+		await store.create(header("growing", BASE), randomSession(next, "growing", 100, BASE));
+		// Modified later, so it is indexed first: the session that grows gets entries after the listing and before its
+		// turn.
+		await store.create(header("still", BASE), randomSession(next, "still", 50, BASE + 10_000_000));
+		let saved = 100;
+		const appending: SessionStore = new Proxy(store, {
+			get(target, key) {
+				if (key === "readEntryRange")
+					return async (...args: Parameters<SqlSessionStore["readEntryRange"]>) => {
+						if (args[0] === "still" && saved < 400) {
+							await target.append("growing", randomSession(next, `growing-${saved}`, 100, BASE + saved * 1000), {
+								expectSeq: saved,
+							});
+							saved += 100;
+						}
+						return target.readEntryRange(...args);
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const result = await indexStoreHistory(appending);
+		assert.equal(result.stopped, false);
+		assert.equal(result.sessions, 2);
+		assert.equal((await coverageOf(store, "growing"))!.indexedSeq, 100, "indexed to its end as of the listing");
+		assert.ok((await coverageOf(store, "growing"))!.lastSeq > 100, "entries were saved meanwhile");
+		assert.equal((await coverageOf(store, "still"))!.indexedSeq, 50);
+	});
+
+	it(
+		"indexes a session far behind in turns while other sessions save, without the catch-up",
+		async () => {
+			// Short entries, so the test measures turns rather than how fast a slow runner renders long output.
+			const short = (id: string, count: number, from: number): SessionEntry[] =>
+				Array.from({ length: count }, (_, index) => ({
+					type: "message",
+					id: `${id}-${from + index}`,
+					parentId: null,
+					timestamp: new Date(BASE + (from + index) * 1000).toISOString(),
+					message: {
+						role: "user",
+						content: `${id} entry ${from + index}`,
+						timestamp: BASE + (from + index) * 1000,
+					},
+				}));
+			await store.create(header("far", BASE), short("far", 6_000, 1));
+			await store.create(header("near", BASE), short("near", 10, 1));
+			// Only what this process saves: no catch-up of older sessions runs.
+			const indexing = startHistoryIndexing(store)!;
+			try {
+				await store.append("far", short("far", 1, 6_001), { expectSeq: 6_000 });
+				let near = 10;
+				const started = performance.now();
+				let nearCurrent = 0;
+				while ((await coverageOf(store, "far"))!.indexedSeq < 6_001) {
+					assert.ok(performance.now() - started < FAR_BEHIND_WAIT_MS, "the session far behind was indexed");
+					await store.append("near", short("near", 1, near + 1), { expectSeq: near });
+					near++;
+					await sleep(50);
+					if ((await coverageOf(store, "near"))!.indexedSeq >= near - 1) nearCurrent++;
+				}
+				assert.ok(nearCurrent > 0, "the other session was indexed while the one far behind caught up");
+			} finally {
+				await indexing.stop();
+			}
+		},
+		FAR_BEHIND_TEST_MS,
+	);
 
 	it("catches up older sessions in the background in one process at a time, newest first", async () => {
 		const next = random(37);

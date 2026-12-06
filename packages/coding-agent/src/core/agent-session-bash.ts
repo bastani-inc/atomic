@@ -1,6 +1,7 @@
 import { getShellEnvAsync } from "../utils/shell.ts";
 import { shellCommandPrefixFor } from "./agent-session-blueprint-environment.ts";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
+import { shellStartupFor } from "./agent-session-shell-startup.ts";
 import { blueprintSubject } from "./agent-session-tool-hooks.ts";
 import type { BashResult } from "./bash-executor.ts";
 import { executeBashWithOperations } from "./bash-executor.ts";
@@ -36,10 +37,15 @@ async function executeBashOperation(
 	const controllers = this._bashAbortControllers.get(requestKey) ?? new Set<AbortController>();
 	controllers.add(abortController);
 	this._bashAbortControllers.set(requestKey, controllers);
-	const cancelBeforeStart = async (): Promise<BashResult> => {
+	const cancelBeforeStart = async (notice?: string): Promise<BashResult> => {
 		controllers.delete(abortController);
 		if (controllers.size === 0) this._bashAbortControllers.delete(requestKey);
-		const cancelled: BashResult = { output: "", exitCode: undefined, cancelled: true, truncated: false };
+		const cancelled: BashResult = {
+			output: notice === undefined ? "" : `${notice}\n`,
+			exitCode: undefined,
+			cancelled: true,
+			truncated: false,
+		};
 		if (options?.recordResult !== false) await this.recordBashResult(command, cancelled, options);
 		return cancelled;
 	};
@@ -54,12 +60,23 @@ async function executeBashOperation(
 			return cancelBeforeStart();
 		}
 	}
-	// Apply command prefix if configured (e.g., "shopt -s expand_aliases" for alias support)
-	const prefix = await shellCommandPrefixFor(this, this.settingsManager.getShellCommandPrefix());
+	// A command that runs here gets what the user's interactive shell defines, then the configured prefix.
+	const shellStartup =
+		options?.operations === undefined
+			? await shellStartupFor(this, process.platform === "win32" ? "powershell" : "bash", abortController.signal)
+			: undefined;
+	const prefix = [
+		shellStartup?.prefix,
+		await shellCommandPrefixFor(this, this.settingsManager.getShellCommandPrefix()),
+	]
+		.filter((part): part is string => part !== undefined && part !== "")
+		.join("\n");
 	const env = { ...(await getShellEnvAsync()) };
-	if (abortController.signal.aborted) return cancelBeforeStart();
+	// The note about a failed load is shown once, so a command cancelled here still shows it.
+	if (abortController.signal.aborted) return cancelBeforeStart(shellStartup?.notice);
 	const shellPath = this.settingsManager.getShellPath();
 	const resolvedCommand = prefix ? `${prefix}\n${command}` : command;
+	shellStartup?.applyEnvironment(env);
 	applyBashSessionEnvironment(env, snapshotBashSessionEnvironment(this, true));
 
 	try {
@@ -84,6 +101,16 @@ async function executeBashOperation(
 			},
 		);
 
+		const notes = [
+			...(result.exitCode !== undefined && result.exitCode !== 0 && shellStartup !== undefined
+				? await shellStartup.explain(command, result.output, result.exitCode)
+				: []),
+			...(shellStartup?.notice === undefined ? [] : [shellStartup.notice]),
+		];
+		if (notes.length > 0) {
+			result.output = `${result.output}${result.output === "" || result.output.endsWith("\n") ? "" : "\n"}${notes.join("\n")}\n`;
+			onChunk?.(`${notes.join("\n")}\n`, "stderr");
+		}
 		if (options?.recordResult !== false) await this.recordBashResult(command, result, options);
 		return result;
 	} finally {

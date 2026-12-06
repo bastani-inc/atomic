@@ -1,7 +1,7 @@
 // Covers the check that release archives run on each native binding they pack: it packs a binding only when the record
 // its build wrote beside it shows this checkout's sources and the repository's own Rust flags built it.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -124,4 +124,41 @@ test("a checkout with CRLF line ends, as Git writes on Windows, gives the source
 	assert.equal(digest(), lf);
 	writeFileSync(join(directory, "Cargo.toml"), '[workspace]\nmembers = ["crates/a"]\n');
 	assert.notEqual(digest(), lf);
+});
+
+test("the release's own rewrite of the natives manifest, as napi prepublish makes, keeps the sources digest; a Rust or build script edit changes it", () => {
+	const directory = mkdtempSync(join(tmpdir(), "atomic-native-sources-"));
+	directories.push(directory);
+	const digest = () => {
+		const result = spawnSyncCollect(
+			[
+				bunExecutable(),
+				"-e",
+				`import { nativeSourcesDigest } from ${JSON.stringify(recordScript)};\nconsole.log(nativeSourcesDigest(${JSON.stringify(directory)}));`,
+			],
+			{ stdout: "pipe", stderr: "pipe" },
+		);
+		assert.equal(result.exitCode, 0, result.stderr.toString());
+		return result.stdout.toString().trim();
+	};
+	mkdirSync(join(directory, "crates", "atomic-natives", "src"), { recursive: true });
+	mkdirSync(join(directory, "packages", "natives", "scripts"), { recursive: true });
+	writeFileSync(join(directory, "crates", "atomic-natives", "src", "lib.rs"), "pub fn answer() -> u32 { 42 }\n");
+	writeFileSync(join(directory, "packages", "natives", "scripts", "build-native.ts"), 'const args = ["build"];\n');
+	writeFileSync(join(directory, "packages", "natives", "package.json"), '{"name": "@bastani/atomic-natives"}\n');
+	const built = digest();
+	// The publish job's "Prepare native packages" step adds the platform packages before the archives are packed.
+	writeFileSync(
+		join(directory, "packages", "natives", "package.json"),
+		'{"name": "@bastani/atomic-natives", "optionalDependencies": {"@bastani/atomic-natives-linux-x64-gnu": "0.11.0"}}\n',
+	);
+	assert.equal(digest(), built);
+	writeFileSync(
+		join(directory, "packages", "natives", "scripts", "build-native.ts"),
+		'const args = ["build", "--strip"];\n',
+	);
+	const rebuiltScript = digest();
+	assert.notEqual(rebuiltScript, built);
+	writeFileSync(join(directory, "crates", "atomic-natives", "src", "lib.rs"), "pub fn answer() -> u32 { 43 }\n");
+	assert.notEqual(digest(), rebuiltScript);
 });
