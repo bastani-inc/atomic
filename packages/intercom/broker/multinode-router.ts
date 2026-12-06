@@ -159,6 +159,13 @@ const ROUTE_HOLDER_DOWN_WINDOW_MS = 10 * 60_000;
 const BROKER_UNRESPONSIVE_AFTER_MS = (3 * BROKER_LEASE_RENEW_INTERVAL_MS) / 2;
 export const SHARED_STORAGE_UNAVAILABLE_REASON =
 	"Session not found on this node, and Intercom could not reach the shared storage database to look for it on other nodes. Try again once the database is available.";
+
+/**
+ * Why a send fails when the shared storage database stops answering after the broker may have saved the send for
+ * delivery (a held send or an outbox row): that row may still deliver it, so its outcome is unknown, not "not sent".
+ */
+export const SAVED_SEND_STORAGE_UNAVAILABLE_REASON =
+	"Intercom could not reach the shared storage database after it may have saved this message for delivery, so whether it arrives is uncertain: it may still arrive. Check with the recipient before sending it again, because a new send is a new message.";
 /** #6637: a send that would overtake its sender's earlier messages to the session, still undelivered at the save cap. */
 export const EARLIER_SENDS_UNDELIVERED_REASON =
 	"Your earlier messages to this session are still waiting in the shared storage database, and this one may not overtake them. Try again once the database is available.";
@@ -1150,6 +1157,8 @@ export class MultiNodeRouter {
 	private readonly presence = new Map<BrokerConnectedSession, PresenceEntry>();
 	private readonly inflight = new Map<string, Inflight>();
 	private readonly waiters = new Map<string, Waiter>();
+	/** Sends whose delivering row (a held send or an outbox row) the broker has started to write: they may be delivered. */
+	private readonly mayHaveSaved = new WeakSet<object>();
 	/** Monotonic start, store-progress, and client-deadline state for each in-flight send routed through this router. */
 	private readonly sendProgress = new WeakMap<SendClientMessage, SendProgress>();
 	/** Associates each `SendOrderTicket` with its `SendProgress` so queued sends can track their blocker's progress. */
@@ -3839,6 +3848,11 @@ export class MultiNodeRouter {
 				await this.deliverLocally(request, request.localTarget, ticket, remainingMs, openingDeadlineAt);
 				return;
 			}
+			// A row that may deliver the message may have been saved: whether it arrives is unknown, not "nothing was sent".
+			if (this.mayHaveSaved.has(request.clientMessage)) {
+				this.failOutcomeUnknown(request, SAVED_SEND_STORAGE_UNAVAILABLE_REASON);
+				return;
+			}
 			this.fail(request, SHARED_STORAGE_UNAVAILABLE_REASON, request.requirePendingReply ? "session_not_found" : undefined);
 		} finally {
 			const progress = this.sendProgress.get(request.clientMessage);
@@ -5012,6 +5026,7 @@ export class MultiNodeRouter {
 		}
 		const { owner, frame } = decision;
 		const digest = crossNodeDigest(request.signature);
+		this.mayHaveSaved.add(request.clientMessage);
 		const enqueued = await this.state.outbox
 			.enqueue({
 				targetIdentity: owner.identity,
@@ -5461,6 +5476,7 @@ export class MultiNodeRouter {
 			...(returnPath ? { returnPath: true as const } : {}),
 			...(senderIdentity === undefined ? {} : { senderIdentity }),
 		};
+		this.mayHaveSaved.add(request.clientMessage);
 		const enqueued = await this.reserveAndEnqueue(
 			{
 				messageId: message.id,
@@ -5849,6 +5865,7 @@ export class MultiNodeRouter {
 			senderSessionId: senderId,
 			request: request.clientMessage as HeldSendRequest,
 		};
+		this.mayHaveSaved.add(request.clientMessage);
 		let result = await this.state.heldSends.hold(held);
 		if (result.status === "duplicate" && (await this.state.heldSends.drop(request.message.id)).status === "dropped") {
 			result = await this.state.heldSends.hold(held);
@@ -5967,6 +5984,7 @@ export class MultiNodeRouter {
 			senderSessionId: from.info.id,
 			request: request.clientMessage as HeldSendRequest,
 		};
+		this.mayHaveSaved.add(request.clientMessage);
 		let result = await this.state.heldSends.hold(held);
 		if (result.status === "duplicate" && (await this.state.heldSends.drop(message.id)).status === "dropped") {
 			result = await this.state.heldSends.hold(held);
