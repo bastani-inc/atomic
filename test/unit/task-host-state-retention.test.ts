@@ -174,6 +174,7 @@ test(
 				launchHeartbeats: FINISHED_TASK_RETENTION,
 				executionTimeouts: 0,
 				releases: 0,
+				reloadStops: 0,
 				launchers: 0,
 				launchedAt: 0,
 			});
@@ -243,6 +244,7 @@ test("closing a host reconciles held finished records before its watchers stop, 
 			launchHeartbeats: 0,
 			executionTimeouts: 0,
 			releases: 0,
+			reloadStops: 0,
 			launchers: 0,
 			launchedAt: 0,
 		});

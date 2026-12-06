@@ -24,8 +24,9 @@ export interface TaskResumer {
 
 // An extension and its host can load separate SDK modules. Both must see the same owner binding, or a panel stop
 // misses the extension's resumable quit and falls back to permanent cancellation.
-type OwnerResumers = { current?: TaskResumer; readonly handlers: Map<TaskResumer, number> };
-const TASK_RESUMERS = Symbol.for("atomic-coding-agent/task-resumers@2");
+type Registration = { count: number; readonly live: () => boolean };
+type OwnerResumers = { current?: TaskResumer; readonly handlers: Map<TaskResumer, Registration> };
+const TASK_RESUMERS = Symbol.for("atomic-coding-agent/task-resumers@3");
 const registry = globalThis as {
 	[TASK_RESUMERS]?: {
 		owners: WeakMap<object, OwnerResumers>;
@@ -35,20 +36,36 @@ const registry = globalThis as {
 registry[TASK_RESUMERS] ??= { owners: new WeakMap(), releasedOwners: new WeakMap() };
 const { owners, releasedOwners } = registry[TASK_RESUMERS];
 
-/** Registers how the tasks of `owner` (a task supervisor) resume; returns the unregister. */
+/**
+ * The key under which an extension generation's view of a supervisor offers, in place of the supervisor, a way to
+ * register a resumer for its tasks that serves them only while that generation is current. A global symbol: an
+ * extension and its host can load separate copies of this module.
+ */
+export const TASK_RESUMER_ACCESS = Symbol.for("atomic.task-resumer.access.v1");
+export interface TaskResumerAccess {
+	register(resumer: TaskResumer): () => void;
+}
+
+/** Registers how the tasks of `owner` (a task supervisor, or a generation's view of one) resume; returns the unregister. */
 export function bindTaskResumer(owner: object, resumer: TaskResumer): () => void {
+	const access = (owner as Partial<Record<typeof TASK_RESUMER_ACCESS, TaskResumerAccess>>)[TASK_RESUMER_ACCESS];
+	return access ? access.register(resumer) : registerTaskResumer(owner, resumer, () => true);
+}
+
+/** @internal Registers `resumer` for the tasks of the supervisor `owner`; it serves them only while `live` holds. */
+export function registerTaskResumer(owner: object, resumer: TaskResumer, live: () => boolean): () => void {
 	const bindings: OwnerResumers = owners.get(owner) ?? { handlers: new Map() };
 	owners.set(owner, bindings);
 	bindings.current = resumer;
-	bindings.handlers.set(resumer, (bindings.handlers.get(resumer) ?? 0) + 1);
+	bindings.handlers.set(resumer, { count: (bindings.handlers.get(resumer)?.count ?? 0) + 1, live });
 	let registration: { owner: object; resumer: TaskResumer } | undefined = { owner, resumer };
 	return () => {
 		if (!registration) return;
 		const { owner, resumer } = registration;
 		registration = undefined;
 		const bindings = owners.get(owner)!;
-		const remaining = bindings.handlers.get(resumer)! - 1;
-		if (remaining > 0) bindings.handlers.set(resumer, remaining);
+		const held = bindings.handlers.get(resumer)!;
+		if (held.count > 1) bindings.handlers.set(resumer, { ...held, count: held.count - 1 });
 		else {
 			bindings.handlers.delete(resumer);
 			if (bindings.current === resumer) delete bindings.current;
@@ -65,13 +82,14 @@ export function bindReleasedTaskOwner(ref: NativeTaskRef, owner: object): void {
 /** Only the row's owner can say whether its released child was stopped and awaits a resume. */
 export function taskStoppedForResume(ref: NativeTaskRef): boolean {
 	const owner = releasedOwners.get(ref)?.deref();
-	const bindings = owner === undefined ? undefined : owners.get(owner);
-	if (bindings === undefined) return false;
-	for (const resumer of bindings.handlers.keys()) if (resumer.isStopped?.(ref.taskId) === true) return true;
+	for (const [resumer, held] of (owner && owners.get(owner)?.handlers) ?? [])
+		if (held.live() && resumer.isStopped?.(ref.taskId) === true) return true;
 	return false;
 }
 
-/** The resumer registered for `owner`, if any. */
+/** The resumer last registered for the supervisor `owner`, while the generation that registered it is current. */
 export function taskResumer(owner: object): TaskResumer | undefined {
-	return owners.get(owner)?.current;
+	const bindings = owners.get(owner);
+	const current = bindings?.current;
+	return current !== undefined && bindings!.handlers.get(current)!.live() ? current : undefined;
 }

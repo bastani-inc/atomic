@@ -353,8 +353,8 @@ export class OwnerTaskStore {
 		}
 	}
 	private async observe(subscription: TaskSubscription): Promise<void> {
-		// Journal overflow ends the old iterator after publishing a reset snapshot.
-		while (this.subscription === subscription && this.current?.state !== "closed") {
+		// Journal overflow ends the old iterator after publishing a reset snapshot; a disposed subscription ends for good.
+		while (this.subscription === subscription && !subscription.disposed && this.current?.state !== "closed") {
 			for await (const event of subscription.events) {
 				if (this.subscription !== subscription) return;
 				this.retainActivity(event);
