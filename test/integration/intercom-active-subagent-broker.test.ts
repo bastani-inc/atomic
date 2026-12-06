@@ -188,10 +188,17 @@ test("public same-group asks interrupt a busy child and correlate concurrent rep
 	];
 	const contexts: string[][] = [];
 	let replyNumber = 0;
+	// The model answers every question its request shows and it has not answered yet, oldest first.
 	const respond: FauxResponseFactory = async (context) => {
-		contexts.push(context.messages.map(getMessageText));
-		const reply = await child.execute({ action: "reply", message: `answer-${++replyNumber}` });
-		assert.notEqual(reply.isError, true, JSON.stringify(reply));
+		const texts = context.messages.map(getMessageText);
+		contexts.push(texts);
+		const shown = ["FIRST-QUESTION", "SECOND-QUESTION"].filter((question) =>
+			texts.some((text) => text.includes(question)),
+		).length;
+		while (replyNumber < shown) {
+			const reply = await child.execute({ action: "reply", message: `answer-${++replyNumber}` });
+			assert.notEqual(reply.isError, true, JSON.stringify(reply));
+		}
 		return fauxAssistantMessage(`handled-${replyNumber}`);
 	};
 	const dispatches = createDispatchCounter([
@@ -239,7 +246,9 @@ test("public same-group asks interrupt a busy child and correlate concurrent rep
 		assert.notEqual(secondReply.isError, true, JSON.stringify(secondReply));
 		assert.match(getMessageText(firstReply), /answer-1/);
 		assert.match(getMessageText(secondReply), /answer-2/);
-		assert.equal(dispatches.counts.valid, 3);
+		// Both asks were queued while the tool ran, so the request after it carries both (#7111).
+		assert.equal(dispatches.counts.valid, 2);
+		assert.ok(contexts[0]!.some((text) => text.includes("SECOND-QUESTION")));
 		assert.equal(
 			child.session.messages.filter((m) => m.role === "user" && getMessageText(m) === "original child task").length,
 			1,
