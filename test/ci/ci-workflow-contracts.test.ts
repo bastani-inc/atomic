@@ -521,6 +521,17 @@ test("contributors, CI and the release build use the one Rust release rust-toolc
 	assert.equal(install?.with?.toolchain, release, "the blueprint installs the release rust-toolchain.toml pins");
 });
 
+test("the repository blueprint installs dependencies through scripts/install-deps.mjs, never npm install or npm ci", async () => {
+	// In a worktree whose node_modules links into the main checkout, npm would install into the main checkout's
+	// packages; install-deps.mjs reruns worktree-setup.mjs there instead.
+	const blueprint = parse(await readText(join(root, ".atomic", "blueprint.yaml"))) as {
+		maintenance: { name: string; run?: string }[];
+	};
+	const runs = blueprint.maintenance.map((step) => step.run ?? "");
+	assert.ok(runs.includes("node scripts/install-deps.mjs"), runs.join("\n"));
+	for (const run of runs) assert.doesNotMatch(run, /\bnpm\s+(?:install|i|ci)\b/, run);
+});
+
 test("a job that installs Rust only when the native binding cache misses packs the restored binding instead of building it", async () => {
 	const workflows = join(root, ".github", "workflows");
 	for (const name of readDirectorySync(workflows).filter((file) => file.endsWith(".yml"))) {

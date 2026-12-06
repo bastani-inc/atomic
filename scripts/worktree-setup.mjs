@@ -30,11 +30,12 @@ import {
 	readdirSync,
 	readFileSync,
 	readlinkSync,
+	realpathSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** Directory entries that stay private to each checkout. */
@@ -192,6 +193,7 @@ function main(argv) {
 	if (!argv.includes("--no-build")) run(target, "npm", ["run", "build"]);
 }
 
-if (isAbsolute(process.argv[1] ?? "") && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Node runs a script by its real path, so a run through a linked directory still compares equal.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
 	main(process.argv.slice(2));
 }
