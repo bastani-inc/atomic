@@ -1701,9 +1701,12 @@ An owner keeps its 256 most recently finished tasks (`FINISHED_TASK_RETENTION`),
 
 - Queued, running, stopping, quarantined-cleanup, and failed-cleanup tasks are never evicted.
 - Beyond 256 finished tasks, the oldest finished task is evicted, emitting `task-evicted` on `watchOwnerTasks` and omitting it from later snapshots.
-- While open or closing, a finished task is evicted only after live owner subscriptions have drained it. Atomic sessions also hold each finished task until its completion notice is delivered.
+- While open or closing, a finished task is evicted only after live owner subscriptions have drained it. Reading records with `taskRecords()` doesn't hold tasks back. Atomic sessions also hold each finished task until its completion notice is delivered.
+- Holds keep an owner's finished tasks up to 1,024 at most. Past that, the oldest finished task is evicted even while held, so notices that are never delivered can't keep records and output files forever. Its notice is still delivered, built from its saved result.
 - Custom hosts can hold and release finished records with `retainTaskRecord(taskId)` and `releaseTaskRecord(taskId)` on `AgentTaskHost`. Hold from `onTaskSettled` if needed, because `retainTaskRecord` returns `{ ok: false, error: { code: "TaskEvicted", ... } }` once a task is evicted.
 - When `host.close(cause)` runs, newly settled tasks stay available until `onTaskSettled` finishes for all of them; closing then trims the closed owner to its 256 most recent finished tasks and sends subscriptions the final retained set before stopping.
+- Only the owner closed last keeps its finished tasks. When another owner in the same process closes, the earlier closed owner's finished tasks are evicted and their shell output files are deleted.
+- A subscription takes a full snapshot only when events of its own owner fell out of the supervisor's bounded event journal. Other owners' activity doesn't make it read every record again.
 - A settled wait registered before eviction still returns its outcome. Operation replay reuses a task only while it is retained; afterward the same operation starts a new task.
 
 `resolveTask`, `waitForTask`, `cancelTask`, `retainTaskRecord`, and output reads for an evicted task fail with `TaskEvicted` (carrying the `TaskEvictedError` message). The `wait` and `kill` tools throw `TaskToolError` with code `TaskEvicted` and a `TaskEvictedError` `cause`.

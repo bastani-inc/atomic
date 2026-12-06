@@ -50,6 +50,10 @@ pub(super) struct Owner {
 	pub tasks: OwnerTasks,
 	/// The closed owner's host drained every settlement of its close and asked for its records to be trimmed (#4385).
 	pub settlements_drained: bool,
+	/// A later owner's close was trimmed after this one's: this closed owner keeps no finished tasks (#7111).
+	pub superseded: bool,
+	/// The sequence of this owner's latest event the bounded journal dropped: a watcher behind it needs a snapshot.
+	pub journal_evicted_through: u64,
 }
 impl Actor {
 	pub(super) fn bind(&self, scope: OwnerScope) -> HostSession {
@@ -83,6 +87,8 @@ impl Actor {
 			state: "open".into(),
 			tasks: OwnerTasks::default(),
 			settlements_drained: false,
+			superseded: false,
+			journal_evicted_through: 0,
 		});
 		Ok(OwnerLease { cap })
 	}
@@ -244,8 +250,9 @@ impl State {
 				.all(|t| t.directory_tail || matches!(t.record.cleanup, Cleanup::Reaped {}))
 		{
 			self.owners[oi].state = "closed".into();
-			// Every command of a closed owner is done: it keeps its spooled output on disk and none in memory,
-			// so a long-lived process does not keep every session's command output until it exits (#4215).
+			// Every command of a closed owner is done: it keeps its spooled output on disk, until a later owner's
+			// close supersedes this one and the records go with their files (#7111), and none in memory, so a
+			// long-lived process does not keep every session's command output until it exits (#4215).
 			for task in self.owners[oi].tasks.iter() {
 				if let Some(command) = &task.command {
 					command.release_output_memory();

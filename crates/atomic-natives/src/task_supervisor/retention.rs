@@ -3,6 +3,9 @@ use std::ops::{Index, IndexMut};
 
 /// Finished tasks one owner keeps listed and readable; older finished tasks are evicted, oldest first (#4385).
 pub(super) const FINISHED_TASK_RETENTION: usize = 256;
+/// Finished tasks one open owner keeps while hosts hold some of them. Past it the oldest go even while held, so
+/// completion notices that are never delivered cannot keep their tasks' records and output files forever (#7111).
+pub(super) const FINISHED_TASK_HOLD_LIMIT: usize = 4 * FINISHED_TASK_RETENTION;
 
 /// One owner's task records by ordinal. Ordinals are never reused, so a lease or task id that names an
 /// ordinal below `next` without a record names a task this owner evicted, not one it never admitted.
@@ -36,12 +39,19 @@ impl OwnerTasks {
 	fn mark_finished(&mut self, ordinal: usize, sequence: u64) {
 		self.finished.push_back((ordinal, sequence));
 	}
-	/// Removes the oldest finished task a host does not hold once more than the retention are finished, if every
-	/// watcher processed it. Holds count only while `honor_holds`: a closing owner delivers no more notices.
-	fn evict_oldest(&mut self, observed_through: u64, honor_holds: bool) -> Option<Task> {
-		if self.finished.len() <= FINISHED_TASK_RETENTION {
+	/// Removes the oldest finished task a host does not hold once more than `keep` are finished, if every watcher
+	/// processed it. Holds count only while `honor_holds` and while at most [`FINISHED_TASK_HOLD_LIMIT`] tasks are
+	/// finished: a closing owner delivers no more notices, and past the limit the oldest finished task goes even held.
+	fn evict_oldest(
+		&mut self,
+		observed_through: u64,
+		honor_holds: bool,
+		keep: usize,
+	) -> Option<Task> {
+		if self.finished.len() <= keep {
 			return None;
 		}
+		let honor_holds = honor_holds && self.finished.len() <= FINISHED_TASK_HOLD_LIMIT;
 		let position = self
 			.finished
 			.iter()
@@ -76,7 +86,8 @@ impl State {
 			self.owners[oi].tasks.mark_finished(ti, sequence);
 		}
 	}
-	/// The latest sequence every live watcher of the owner has processed: what it drained before its latest drain.
+	/// The latest sequence every live watcher of the owner that holds eviction has processed: what it drained before its
+	/// latest drain.
 	/// A closed owner counts as processed once its host drained the close's settlements and asked for the trim.
 	fn observed_through(&self, oi: usize) -> u64 {
 		if self.owners[oi].state == "closed" && self.owners[oi].settlements_drained {
@@ -85,19 +96,22 @@ impl State {
 		self
 			.subscriptions
 			.values()
-			.filter(|subscription| subscription.cap.owner == oi)
+			.filter(|subscription| subscription.cap.owner == oi && subscription.hold_eviction)
 			.map(|subscription| subscription.acknowledged)
 			.min()
 			.unwrap_or(u64::MAX)
 	}
-	/// Evicts the oldest finished tasks beyond the retention whose finish every watcher has processed. Callers
-	/// drop the returned records after releasing the actor lock: a command's last reference removes its spool.
+	/// Evicts the oldest finished tasks beyond the retention whose finish every watcher has processed. A closed owner
+	/// that a later owner's close superseded keeps none, so closed owners together keep the retention at most, and
+	/// each command's output file goes with its record (#7111). Callers drop the returned records after releasing the
+	/// actor lock: a command's last reference removes its spool.
 	#[must_use]
 	pub fn retire(&mut self, oi: usize) -> Vec<Task> {
 		let observed = self.observed_through(oi);
 		let honor_holds = self.owners[oi].state == "open";
+		let keep = if self.owners[oi].superseded { 0 } else { FINISHED_TASK_RETENTION };
 		let mut evicted = Vec::new();
-		while let Some(task) = self.owners[oi].tasks.evict_oldest(observed, honor_holds) {
+		while let Some(task) = self.owners[oi].tasks.evict_oldest(observed, honor_holds, keep) {
 			let reference = task.record.reference.clone();
 			self.emit(oi, Some(reference.task_id.clone()), TaskEvent::TaskEvicted { reference });
 			evicted.push(task);
@@ -156,18 +170,24 @@ impl Actor {
 		Ok(())
 	}
 	/// Trims a closed owner's finished records to the retention once its host has drained every settlement the close
-	/// made, without waiting for its other watchers. An owner that is not closed is left alone.
+	/// made, without waiting for its other watchers. The owner trimmed before it keeps none from then on, nor their
+	/// output files: only the latest closed owner's finished tasks stay listed (#7111). An owner that is not closed is
+	/// left alone.
 	pub(super) fn trim_closed(&self, owner: &OwnerLease) -> Door<()> {
 		let mut s = self.state.lock().unwrap();
 		if s.closing {
 			return Err(fail("EnvironmentClosing"));
 		}
 		let oi = s.owner(self.id, &owner.cap, "EnvironmentClosing")?;
-		if s.owners[oi].state != "closed" {
+		if s.owners[oi].state != "closed" || s.owners[oi].superseded {
 			return Ok(());
 		}
 		s.owners[oi].settlements_drained = true;
-		let evicted = s.retire(oi);
+		let mut evicted = s.retire(oi);
+		if let Some(previous) = s.last_trimmed.replace(oi).filter(|&previous| previous != oi) {
+			s.owners[previous].superseded = true;
+			evicted.extend(s.retire(previous));
+		}
 		drop(s);
 		drop(evicted);
 		Ok(())

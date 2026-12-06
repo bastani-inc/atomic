@@ -152,9 +152,11 @@ struct State {
 	waits: BTreeMap<u64, std::sync::Weak<Mutex<Wait>>>,
 	next_wait: u64,
 	sequence: u64,
-	journal: VecDeque<(u64, usize, NativeEvent)>,
+	/// Recent events of every owner: sequence, accounted size, owner index and event.
+	journal: VecDeque<(u64, usize, usize, NativeEvent)>,
 	journal_bytes: usize,
-	evicted_through: u64,
+	/// The closed owner trimmed last: the only closed owner that keeps finished tasks (#7111).
+	last_trimmed: Option<usize>,
 	subscriptions: BTreeMap<u64, Subscription>,
 	next_subscription: u64,
 	/// Distinguishes this environment from every earlier process. Owner and task numbers
@@ -403,7 +405,8 @@ impl NapiTaskSupervisor {
 		DoorValue(self.check(&env, "UnknownTask").and_then(|()| self.actor.task_settlement(task)))
 	}
 	/// Keeps a task's record past the finished-task retention until released, while an open owner's host still
-	/// reads it, for example to build its completion notice. A closing owner's holds no longer count.
+	/// reads it, for example to build its completion notice. A closing owner's holds no longer count, and an owner
+	/// with 1024 finished tasks evicts its oldest even while held.
 	#[napi(ts_return_type = "{ok:true,value:undefined}|{ok:false,error:TaskFailure}")]
 	pub fn retain_task_record(&self, env: Env, task: &TaskLease) -> DoorValue<()> {
 		DoorValue(self.check(&env, "UnknownTask").and_then(|()| self.actor.retain_record(task)))
@@ -501,7 +504,8 @@ impl NapiTaskSupervisor {
 	}
 	/// Trims a closed owner's finished records to the 256-task retention once its host has drained every settlement
 	/// the close made, without waiting for its other watchers. Until then a closed owner keeps every settlement its
-	/// watchers have not processed. An owner that is not closed is left alone.
+	/// watchers have not processed. The closed owner trimmed before it then keeps none, nor their output files, so
+	/// closed owners keep 256 finished tasks at most between them. An owner that is not closed is left alone.
 	#[napi(ts_return_type = "{ok:true,value:undefined}|{ok:false,error:TaskFailure}")]
 	pub fn trim_closed_task_owner(&self, env: Env, owner: &OwnerLease) -> DoorValue<()> {
 		DoorValue(self.check(&env, "EnvironmentClosing").and_then(|()| self.actor.trim_closed(owner)))
@@ -590,6 +594,8 @@ impl NapiTaskSupervisor {
 	}
 	/// The callback wakes a drain. The host must also keep one bounded reconciliation poll
 	/// until disposal/owner closure: an oversized evicted event has no authentic wake payload.
+	/// A finished task is evicted only after every watcher processed it, except one opened with `readOnly`: such a
+	/// watcher, read only when its host asks, never keeps finished tasks past the retention and never calls `callback`.
 	#[napi(ts_return_type = "{ok:true,value:NativeTaskSubscription}|{ok:false,error:TaskFailure}")]
 	pub fn watch_owner_tasks(
 		&self,
@@ -597,11 +603,16 @@ impl NapiTaskSupervisor {
 		owner: &OwnerLease,
 		#[napi(ts_arg_type = "(event: NativeEvent) => void")] callback: EventCallback,
 		cursor: Option<Cursor>,
+		read_only: Option<bool>,
 	) -> DoorValue<NativeTaskSubscription> {
 		DoorValue((|| {
 			self.check(&env, "EnvironmentClosing")?;
-			let (lease, snapshot) = self.actor.watch(owner, cursor)?;
-			spawn_subscription(&self.actor, lease.clone(), callback);
+			let read_only = read_only == Some(true);
+			let (lease, snapshot) = self.actor.watch_with(owner, cursor, !read_only)?;
+			// Nothing drains a read-only watcher on a wake: waking it would repeat the same event every poll (#7111).
+			if !read_only {
+				spawn_subscription(&self.actor, lease.clone(), callback);
+			}
 			Ok(NativeTaskSubscription { lease, cursor: snapshot.cursor.clone(), snapshot })
 		})())
 	}
@@ -643,11 +654,13 @@ fn spawn_subscription(actor: &Arc<Actor>, lease: SubscriptionLease, callback: Ev
 					}
 					None
 				} else {
+					// Only this owner's events wake its watcher: other owners' activity leaves it asleep (#7111).
 					s.journal
 						.iter()
 						.rev()
-						.find(|(_, _, e)| e.owner_id == lease.cap.owner_id())
-						.map(|(_, _, e)| e.clone())
+						.find(|(_, _, owner, _)| *owner == lease.cap.owner)
+						.filter(|(sequence, ..)| sub.failed || *sequence > sub.cursor)
+						.map(|(_, _, _, e)| e.clone())
 				}
 			};
 			let Some(event) = event else {

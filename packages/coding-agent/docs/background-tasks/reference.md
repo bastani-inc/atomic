@@ -129,6 +129,8 @@ The following table lists the output, concurrency, and retention limits for back
 | Concurrent shell commands per session | `64` | Refuses new launches until a command finishes or stops (includes subagent shells; excludes stopping shells). |
 | Concurrent `history://` tasks per session | `4` | Refuses new history scans until one finishes or stops; separate from the 64-shell limit. |
 | Finished tasks retained per session | `256` (`FINISHED_TASK_RETENTION`) | Evicts the oldest finished task after its completion notice is delivered; deletes evicted shell output files while preserving conversation notices and saved subagent sessions. |
+| Finished tasks kept while notices wait | `1,024` | Evicts the oldest finished task even before its completion notice is delivered, so undelivered notices can't keep records and output files forever. |
+| Closed sessions that keep finished tasks | `1` | Only the session closed last keeps its finished tasks; an earlier closed session's records and shell output files are deleted when another session closes. |
 | Finished `history://` tasks retained | `16` | Kept in memory so late `action: "wait"` calls still return the result. |
 
 ### Process-tree containment and cleanup
