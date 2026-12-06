@@ -197,7 +197,7 @@ When a listed value appears in a changed part of the image, the save refuses wit
 
 Deleting the file that holds the value doesn't clear it: the file's bytes stay in the image's free space, where the next save finds them again. Overwrite the value in place, or trim the worktree's free space (for example `fstrim` on its mount), then save again with the same scan.
 
-A save with `--scan-secrets-file` that would also upload a new base refuses with `invalid-setting`, because the scan reads only what changed against the base. Publish the base first, with `host publish --scan-secrets-file` for a mount helper's copy (see [Scan a base for secrets](#scan-a-base-for-secrets)) or with `atomic snapshots base create`, then save with `--base BASE_ID`.
+A save with `--scan-secrets-file` that would also upload a new base refuses with `invalid-setting`, because the scan reads only what changed against the base. Publish the base first with `host publish --scan-secrets-file`, which scans the whole base (see [Scan a base for secrets](#scan-a-base-for-secrets)), then save with `--base BASE_ID`. `atomic snapshots base create` also publishes a base, but it doesn't scan it, and a later scanned save reads only what changed against that base, so use it only for a base you already know holds no secret.
 
 The scan reads the disk only. A sleep save (`--sleep`, see [Save and restore a memory image](#save-and-restore-a-memory-image)) also uploads the machine's memory, which Atomic doesn't scan and which can hold any of the listed values, since a running program may have them in memory. Atomic stores the memory image encrypted under its own key, so keep that key as safe as the values themselves.
 
