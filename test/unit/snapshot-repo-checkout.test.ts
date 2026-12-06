@@ -502,6 +502,68 @@ describe("what a base checkout says when it can't fetch", () => {
 		},
 	);
 
+	test("treats a remote helper's transport::address spelling as carrying credentials", async () => {
+		const helper = "https::https://user:s3cret-password@127.0.0.1:9/team/repo.git?sig=s3cret-sig";
+		const shown = await fetchRefusal(helper, undefined);
+		assert.match(
+			shown,
+			/^Failed to fetch base repository \(URL not shown\): git exited with \d+; what Git printed isn't shown because the repository URL carries credentials$/u,
+		);
+	});
+
+	test("refuses a URL or ref with a control character without quoting it, before running Git", async () => {
+		for (const [repoUrl, ref, message] of [
+			[
+				"https://user:s3cret-password@127.0.0.1:9/team/repo.git?sig=s3cret\u0000x",
+				undefined,
+				"The base repository URL holds a control character, such as a line break, which Git can't take.",
+			],
+			[
+				"https://user:s3cret-password@127.0.0.1:9/team/repo.git\nx",
+				undefined,
+				"The base repository URL holds a control character, such as a line break, which Git can't take.",
+			],
+			[
+				unreachable,
+				"main\u0000s3cret",
+				"The base ref holds a control character, such as a line break, which Git can't take.",
+			],
+		] as const) {
+			const dir = emptyMountedVolume();
+			try {
+				await checkoutBaseRepository({ dir, repoUrl, originUrl: undefined, ...(ref ? { ref } : {}) });
+				assert.fail("expected a refusal");
+			} catch (error) {
+				assert.ok(error instanceof SnapshotError, String(error));
+				assert.equal(error.code, "invalid-setting");
+				assert.equal(error.message, message);
+				assert.equal(error.cause, undefined);
+				assert.doesNotMatch(JSON.stringify(error), /s3cret/u);
+			}
+			assert.equal(existsSync(join(dir, ".git")), false, "Git never ran");
+		}
+	});
+
+	test("from a URL that carries credentials, says Git isn't installed without the command that holds them", async () => {
+		const root = makeTempDir("atomic-fetch-no-git-");
+		const env = { ...gitEnv(root), PATH: join(root, "no-such-bin") };
+		try {
+			await checkoutBaseRepository({
+				dir: emptyMountedVolume(),
+				repoUrl: `${unreachable}?sig=s3cret-sig`,
+				originUrl: unreachable,
+				env,
+			});
+			assert.fail("expected a refusal");
+		} catch (error) {
+			assert.ok(error instanceof SnapshotError, String(error));
+			assert.equal(error.code, "missing-tool");
+			assert.match(error.message, /\bgit\b/u);
+			assert.equal(error.cause, undefined);
+			assert.doesNotMatch(JSON.stringify(error), /s3cret/u);
+		}
+	});
+
 	test("keeps the first three lines Git printed that hold anything, so its advice is not cut off", async () => {
 		const missing = join(makeTempDir("atomic-fetch-missing-"), "missing.git");
 		const shown = await fetchRefusal(missing, missing);

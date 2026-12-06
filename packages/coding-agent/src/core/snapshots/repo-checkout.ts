@@ -150,7 +150,7 @@ function urlLocation(url: string): string | undefined {
  * What a message may show of the repository URL `origin` (already without credentials): the URL without its query or
  * fragment, which may still carry a token under a name no filter knows. `undefined` when it can't be shown.
  */
-function displayedRepoUrl(origin: string | undefined): string | undefined {
+export function displayedRepoUrl(origin: string | undefined): string | undefined {
 	if (origin === undefined || !HAS_SCHEME.test(origin)) return origin;
 	try {
 		const parsed = new URL(origin);
@@ -164,16 +164,26 @@ function displayedRepoUrl(origin: string | undefined): string | undefined {
 	}
 }
 
-/** Whether `repoUrl` carries something secret: a user name or password, a query or a fragment. */
+/**
+ * Whether `repoUrl` may carry something secret. A URL does when it has a user name, a password, a query or a fragment;
+ * `user@host:path` when it has a query or a fragment; and anything else Git may read as a remote (a remote helper's
+ * `transport::address`, a password before `@`, a URL that doesn't parse) is taken to.
+ */
 function carriesCredentials(repoUrl: string): boolean {
-	if (!HAS_SCHEME.test(repoUrl)) return /^[^/:@\s]+:[^/@\s]*@/u.test(repoUrl);
-	try {
-		const parsed = new URL(repoUrl);
-		return parsed.username !== "" || parsed.password !== "" || parsed.search !== "" || parsed.hash !== "";
-	} catch {
-		return true;
+	if (HAS_SCHEME.test(repoUrl)) {
+		try {
+			const parsed = new URL(repoUrl);
+			return parsed.username !== "" || parsed.password !== "" || parsed.search !== "" || parsed.hash !== "";
+		} catch {
+			return true;
+		}
 	}
+	if (/^[^/:@\s]+@[^/:@\s]+:(?!\/\/)/u.test(repoUrl)) return /[?#]/u.test(repoUrl);
+	return /::|:\/\/|@|[?#]/u.test(repoUrl);
 }
+
+/** Whether `value` holds a character Git can't take in an argument, such as NUL or a line break. */
+const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/u;
 
 /**
  * What a failed Git command printed, as an error may show it: its first lines, with every mention of the repository URL
@@ -211,6 +221,17 @@ export async function checkoutBaseRepository(
 			cwd: options.dir,
 			env: gitEnv,
 			signal: options.signal,
+		}).catch((error: unknown) => {
+			// A command that never started carries its arguments, which hold the URL and its credentials.
+			if (!credentialed || options.signal?.aborted) throw error;
+			if (error instanceof SnapshotError && error.code === "missing-tool") {
+				throw new SnapshotError({ code: error.code, message: error.message, retryable: error.retryable });
+			}
+			throw new SnapshotError({
+				code: "io",
+				message: "Git didn't start; the command isn't shown because the repository URL carries credentials.",
+				retryable: false,
+			});
 		});
 	const gitOrThrow = async (
 		args: readonly string[],
@@ -233,6 +254,20 @@ export async function checkoutBaseRepository(
 		return res.exitCode === 0 ? res.stdout.trim() || undefined : undefined;
 	};
 
+	if (CONTROL_CHARACTER.test(options.repoUrl) || CONTROL_CHARACTER.test(options.originUrl ?? "")) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message: "The base repository URL holds a control character, such as a line break, which Git can't take.",
+			retryable: false,
+		});
+	}
+	if (options.ref !== undefined && CONTROL_CHARACTER.test(options.ref)) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message: "The base ref holds a control character, such as a line break, which Git can't take.",
+			retryable: false,
+		});
+	}
 	if (options.ref?.startsWith("-")) {
 		throw new SnapshotError({
 			code: "invalid-setting",
