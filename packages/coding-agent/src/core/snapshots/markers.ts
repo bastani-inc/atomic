@@ -431,6 +431,9 @@ export async function sweepStaleImageTempFiles(dirs: readonly string[]): Promise
  */
 export async function sweepStaleWorktreeFolders(imageDir: string): Promise<void> {
 	const root = resolve(imageDir);
+	// Only an image folder no other account can change is swept: in a shared one, a worktree-named link another
+	// account put there would point the sweep at any folder of yours.
+	if (!(await assertPrivateStateFolder(root))) return;
 	let names: string[];
 	try {
 		names = await readdir(root);
@@ -442,6 +445,13 @@ export async function sweepStaleWorktreeFolders(imageDir: string): Promise<void>
 	for (const name of names) {
 		if (!WORKTREE_ID_PATTERN.test(name)) continue;
 		const folder = join(root, name);
+		if (
+			!(await lstat(folder).then(
+				(st) => st.isDirectory(),
+				() => false,
+			))
+		)
+			continue;
 		await sweepStalePidTempEntries(folder, [
 			...IMAGE_TEMP_PREFIXES,
 			".atomic-restore-stage-",
