@@ -118,15 +118,15 @@ describe("stripLeadingCdCommand plain-word targets (#4840)", () => {
 
 describe("runFromStartingFolder", () => {
 	it.skipIf(process.platform === "win32")(
-		"goes back to the starting folder, keeping the previous folder, then runs the command as written",
+		"goes back to the starting folder, keeping the previous folder, then runs the command as written, or exits first",
 		() => {
 			assert.equal(
 				runFromStartingFolder("/work/it's here", "cd src && ls -a"),
-				`__atomic_oldpwd=\${OLDPWD-}; __atomic_had=\${OLDPWD+1}; builtin cd -- '/work/it'\\''s here' && { if [ -n "$__atomic_had" ]; then OLDPWD=$__atomic_oldpwd; else unset OLDPWD; fi; unset __atomic_oldpwd __atomic_had; } && cd src && ls -a`,
+				`__atomic_oldpwd=\${OLDPWD-}; __atomic_had=\${OLDPWD+1}; builtin cd -- '/work/it'\\''s here' || exit; if [ -n "$__atomic_had" ]; then OLDPWD=$__atomic_oldpwd; else unset OLDPWD; fi; unset __atomic_oldpwd __atomic_had; cd src && ls -a`,
 			);
 			assert.equal(
 				runFromStartingFolder("/work/it's here", "cd src; ls", "powershell"),
-				"Set-Location -LiteralPath '/work/it''s here'; cd src; ls",
+				"try { Set-Location -LiteralPath '/work/it''s here' -ErrorAction Stop } catch { Write-Error $_; exit 1 }; cd src; ls",
 			);
 		},
 	);

@@ -45,8 +45,8 @@ function text(result: { content: { type: string; text?: string }[] }): string {
 	return result.content.map((part) => (part.type === "text" ? part.text : "")).join("");
 }
 
-/** The bash tool with the startup files loaded, recording what its spawn hook is handed. */
-function bashTool() {
+/** The bash tool, run from `cwd`, with the startup files loaded, recording what its spawn hook is handed. */
+function bashTool(cwd = sandbox) {
 	const files = new ShellStartupFiles({
 		enabled: () => true,
 		tempDir: () => join(sandbox, "session-tmp"),
@@ -55,7 +55,7 @@ function bashTool() {
 	});
 	const seen = { command: "", cwd: "" };
 	let setup: CommandShellSetup | undefined;
-	const tool = createBashToolDefinition(sandbox, {
+	const tool = createBashToolDefinition(cwd, {
 		shellStartup: async (signal) => {
 			setup = await files.prepare("bash", undefined, signal);
 			return setup;
@@ -147,6 +147,22 @@ describe.runIf(process.platform !== "win32")("a leading cd when the startup file
 		}
 	});
 
+	test("when the starting folder can't be entered again, none of the command runs", async () => {
+		bashrc('cd() { echo "user cd $1"; builtin cd "$@"; }\n');
+		const start = join(sandbox, "start");
+		mkdirSync(start);
+		const bash = bashTool(start);
+		// The folder the command was started from is gone; the one its leading cd names is still there.
+		rmSync(start, { recursive: true });
+
+		const output = await bash.run("cd ../sub; echo tail");
+
+		assert.doesNotMatch(output, /user cd|tail/);
+		assert.match(output, /Command exited with code 1$/);
+		assert.equal(bash.seen.cwd, join(sandbox, "sub"));
+		await bash.dispose();
+	});
+
 	test("the spawn hook sees the same folder with or without a cd definition", async () => {
 		bashrc('cd() { builtin cd "$@"; }\n');
 		const withCd = bashTool();
@@ -159,7 +175,7 @@ describe.runIf(process.platform !== "win32")("a leading cd when the startup file
 
 		assert.equal(withCd.seen.cwd, join(sandbox, "sub"));
 		assert.equal(withoutCd.seen.cwd, join(sandbox, "sub"));
-		assert.ok(withCd.seen.command.endsWith(" && cd sub; pwd"), withCd.seen.command);
+		assert.ok(withCd.seen.command.endsWith("; cd sub; pwd"), withCd.seen.command);
 	});
 
 	test("without a cd definition, the command and folder are what they were", async () => {

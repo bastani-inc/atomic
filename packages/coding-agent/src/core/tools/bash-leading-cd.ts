@@ -104,9 +104,11 @@ export async function stripLeadingCdCommandAsync(
  * `command` as written, run from `cwd`, for startup files that define `cd`: the shell starts in the leading `cd`'s
  * folder, which every check of the command's folder sees, goes back to `cwd` with the builtin, and then runs the
  * command, so the user's `cd` (nvm's `cdnvm`, a `cd` function) gets its own argument from the folder and with the
- * previous folder it would have in a terminal.
+ * previous folder it would have in a terminal. When `cwd` can't be entered again, the shell exits with that failure
+ * before any of the command runs.
  */
 export function runFromStartingFolder(cwd: string, command: string, dialect?: "posix" | "powershell"): string {
-	if (dialect === "powershell") return `Set-Location -LiteralPath ${powerShellQuote(cwd)}; ${command}`;
-	return `__atomic_oldpwd=\${OLDPWD-}; __atomic_had=\${OLDPWD+1}; builtin cd -- ${posixQuote(cwd)} && { if [ -n "$__atomic_had" ]; then OLDPWD=$__atomic_oldpwd; else unset OLDPWD; fi; unset __atomic_oldpwd __atomic_had; } && ${command}`;
+	if (dialect === "powershell")
+		return `try { Set-Location -LiteralPath ${powerShellQuote(cwd)} -ErrorAction Stop } catch { Write-Error $_; exit 1 }; ${command}`;
+	return `__atomic_oldpwd=\${OLDPWD-}; __atomic_had=\${OLDPWD+1}; builtin cd -- ${posixQuote(cwd)} || exit; if [ -n "$__atomic_had" ]; then OLDPWD=$__atomic_oldpwd; else unset OLDPWD; fi; unset __atomic_oldpwd __atomic_had; ${command}`;
 }
