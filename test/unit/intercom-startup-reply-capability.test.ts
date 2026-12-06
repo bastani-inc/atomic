@@ -41,6 +41,7 @@ for (const suspension of ["beforeConnect", "spawn"] as const) {
 				registerShortcut() {},
 				registerMessageRenderer() {},
 				async appendEntry() {},
+				async appendEntries() {},
 				getSessionName: () => undefined,
 				events: createEventBus(),
 			};

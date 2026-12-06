@@ -312,6 +312,7 @@ describe("web-access owned custom messages register across dormant, light, and h
 			sendMessages: () => {},
 			sendUserMessage: () => {},
 			appendEntry: async () => {},
+			appendEntries: async () => {},
 			setSessionName: async () => {},
 			getSessionName: () => undefined,
 			setLabel: async () => {},

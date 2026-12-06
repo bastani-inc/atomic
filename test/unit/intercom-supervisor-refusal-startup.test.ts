@@ -79,6 +79,7 @@ function startChild(refusal: Error, refusals = Number.POSITIVE_INFINITY) {
 		registerShortcut() {},
 		registerMessageRenderer() {},
 		async appendEntry() {},
+		async appendEntries() {},
 		getSessionName: () => sessionName,
 		setSessionName(value: string) {
 			sessionName = value;

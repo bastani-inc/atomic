@@ -149,6 +149,7 @@ function createHost() {
 		registerShortcut() {},
 		registerMessageRenderer() {},
 		async appendEntry() {},
+		async appendEntries() {},
 		async sendMessage() {},
 		async sendMessages() {},
 		getSessionName: () => "session-end-host-name",

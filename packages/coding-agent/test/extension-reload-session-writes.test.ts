@@ -34,6 +34,10 @@ for (const outcome of ["startup-rejection", "publication-rejection", "success"] 
 				await atomic.setSessionName("candidate name");
 				await atomic.setLabel(target, "candidate label");
 				await atomic.appendEntry("candidate tail", { saved: true });
+				await atomic.appendEntries([
+					{ customType: "candidate batch", data: { n: 1 } },
+					{ customType: "candidate batch", data: { n: 2 } },
+				]);
 				isolatedDuringStartup =
 					manager.getEntries().length === baseline.length &&
 					harness.eventsOfType("entry_appended").length === 0 &&
@@ -72,11 +76,11 @@ for (const outcome of ["startup-rejection", "publication-rejection", "success"] 
 						.getEntries()
 						.slice(baseline.length)
 						.map((entry) => entry.type),
-					["custom", "session_info", "label", "custom"],
+					["custom", "session_info", "label", "custom", "custom", "custom"],
 				);
 				assert.equal(reopened.getSessionName(), "candidate name");
 				assert.equal(reopened.getLabel(target), "candidate label");
-				assert.equal(harness.eventsOfType("entry_appended").length, 2);
+				assert.equal(harness.eventsOfType("entry_appended").length, 4);
 				assert.equal(harness.eventsOfType("session_info_changed").length, 1);
 			} else {
 				assert.deepEqual(reopened.getEntries(), baseline);

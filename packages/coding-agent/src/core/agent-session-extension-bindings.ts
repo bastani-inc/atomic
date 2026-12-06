@@ -679,6 +679,16 @@ export function _bindExtensionCore(
 				if (publication) publication.defer(append);
 				else await append();
 			},
+			appendEntries: async (entries) => {
+				const append = async () => {
+					for (const id of await this.sessionManager.appendCustomEntries(entries)) {
+						const entry = this.sessionManager.getEntry(id);
+						if (entry) this._emit({ type: "entry_appended", entry });
+					}
+				};
+				if (publication) publication.defer(append);
+				else await append();
+			},
 			setSessionName: async (name) => {
 				if (publication) publication.defer(() => this.setSessionName(name));
 				else await this.setSessionName(name);

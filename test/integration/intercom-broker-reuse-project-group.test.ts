@@ -187,6 +187,7 @@ async function loadExtension() {
 		registerShortcut() {},
 		registerMessageRenderer() {},
 		async appendEntry() {},
+		async appendEntries() {},
 		getSessionName: () => undefined,
 		events: createEventBus(),
 	};

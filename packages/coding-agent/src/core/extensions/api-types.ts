@@ -317,6 +317,14 @@ export interface ExtensionAPI {
 	/** Append a custom entry to the session for state persistence (not sent to LLM). */
 	appendEntry<T>(customType: string, data?: T): Promise<void>;
 
+	/**
+	 * Append several custom entries to the session, in array order, in one write: the session keeps all of them or none.
+	 * The batch partner of {@link appendEntry}, for an extension that saves many small entries at once.
+	 */
+	appendEntries<T = unknown>(
+		entries: ReadonlyArray<{ readonly customType: string; readonly data?: T }>,
+	): Promise<void>;
+
 	// =========================================================================
 	// Session Metadata
 	// =========================================================================

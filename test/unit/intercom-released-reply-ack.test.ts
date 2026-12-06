@@ -79,6 +79,7 @@ async function owner() {
 		registerShortcut() {},
 		registerMessageRenderer() {},
 		appendEntry() {},
+		appendEntries() {},
 		getSessionName: () => undefined,
 		events,
 	};
