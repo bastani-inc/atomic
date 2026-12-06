@@ -488,6 +488,60 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 		);
 		assert.deepEqual(readdirSync(join(dir, "images")), ["base.img"]);
 	});
+
+	test("formats with the older options before xfsprogs 5.19 and the pinned ones from it, asking mkfs once per process", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		// What xfsprogs before 5.19 understands: no `-i nrext64=0`.
+		const older = [
+			"-f",
+			"-q",
+			"-b",
+			"size=4096",
+			"-m",
+			"crc=1,finobt=1,reflink=1,rmapbt=0,bigtime=1,inobtcount=1",
+			"-i",
+			"sparse=1",
+			"-l",
+			"internal=1",
+		];
+		for (const [version, expectOlder] of [
+			["4.20.0", true],
+			["5.18.0", true],
+			["5.19.0", false],
+			["6.0.0", false],
+			["something else", false],
+		] as const) {
+			// A fresh copy of the module, which hasn't asked mkfs for its version yet.
+			vi.resetModules();
+			const fresh = await import("../../packages/coding-agent/src/core/snapshots/index.js");
+			const { PINNED_XFS_MKFS_ARGS } = await import(
+				"../../packages/coding-agent/src/core/snapshots/image-platform.js"
+			);
+			clearCalls();
+			respond("mkfs.xfs", { stdout: `mkfs.xfs version ${version}\n` });
+			const controller = fresh.createDefaultMountController("linux");
+
+			for (const name of ["a", "b"]) {
+				await controller.createImage!({
+					imagePath: join(dir, version, `${name}.img`),
+					sizeBytes: 4 * 1024 * 1024,
+					format: "xfs-raw",
+				});
+			}
+
+			const mkfsCalls = calls().filter((c) => c[0] === "mkfs.xfs");
+			assert.deepEqual(
+				mkfsCalls.filter((c) => c[1] === "-V"),
+				[["mkfs.xfs", "-V"]],
+				`${version}: asked once`,
+			);
+			const formats = mkfsCalls.filter((c) => c[1] !== "-V").map((c) => c.slice(1, -1));
+			assert.equal(formats.length, 2);
+			for (const format of formats)
+				assert.deepEqual(format, expectOlder ? older : [...PINNED_XFS_MKFS_ARGS], version);
+		}
+	});
 });
 
 describe.skipIf(process.platform === "win32")("Windows mount controller scripts", () => {

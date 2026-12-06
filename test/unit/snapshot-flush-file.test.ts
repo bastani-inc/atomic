@@ -72,11 +72,15 @@ describe("flushing a disk image file", () => {
 		writeFileSync(file, "content");
 		chmodSync(file, 0o000);
 
-		const error = await fdatasyncFile(file).then(
-			() => assert.fail("expected a refusal"),
-			(caught: unknown) => caught,
-		);
-		chmodSync(file, 0o600);
+		let error: unknown;
+		try {
+			error = await fdatasyncFile(file).then(
+				() => assert.fail("expected a refusal"),
+				(caught: unknown) => caught,
+			);
+		} finally {
+			chmodSync(file, 0o600);
+		}
 
 		assert.ok(isSnapshotError(error), String(error));
 		assert.ok(error.message.startsWith(`Could not flush "${file}" to disk: EACCES`), error.message);
@@ -95,11 +99,15 @@ describe("flushing a disk image file", () => {
 			writeFileSync(file, "content");
 			chmodSync(shut, 0o000);
 
-			const error = await fdatasyncFile(file).then(
-				() => assert.fail("expected a refusal"),
-				(caught: unknown) => caught,
-			);
-			chmodSync(shut, 0o700);
+			let error: unknown;
+			try {
+				error = await fdatasyncFile(file).then(
+					() => assert.fail("expected a refusal"),
+					(caught: unknown) => caught,
+				);
+			} finally {
+				chmodSync(shut, 0o700);
+			}
 
 			assert.ok(isSnapshotError(error), String(error));
 			assert.equal(error.code, "io");
