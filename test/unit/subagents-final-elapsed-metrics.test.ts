@@ -582,13 +582,14 @@ test(
 		let opening = false;
 		const partial = subagentLaunchCard(env.root, { agent: agent.name, task: "watch CI" }, host);
 		let cleanupCard: string | undefined;
+		// Session startup takes 2.1 s: its first save, the start state it records, is that slow.
 		class TimedStore extends MemorySessionStore {
-			override async readResume(...args: Parameters<MemorySessionStore["readResume"]>) {
+			override async append(...args: Parameters<MemorySessionStore["append"]>) {
 				if (opening) {
 					opening = false;
 					now += 2100;
 				}
-				return super.readResume(...args);
+				return super.append(...args);
 			}
 			override async releaseSession(id: string) {
 				now += 30_000;
