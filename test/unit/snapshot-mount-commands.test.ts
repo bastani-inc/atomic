@@ -777,6 +777,31 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 			assert.deepEqual(readdirSync(dir), [".image.vhdx.shadow.1-a.json"]);
 		});
 
+		test("a shadow copy is handed out only for the image file itself, never through a link", async () => {
+			assert.equal(await fakesAnswer(), true);
+			const dir = makeTempDir();
+			const controller = createDefaultMountController("win32");
+			answer("UNAVAILABLE\tC:\\images\\wt.vhdx is a link\n", 0);
+			await assert.rejects(
+				controller.checkpoint!({
+					imagePath: join(dir, "image.vhdx"),
+					mountPoint: join(dir, "m"),
+					format: "vhdx-ntfs",
+				} as never),
+				snapshotErrorWith("no-quick-copy", /C:\\images\\wt\.vhdx is a link/u),
+			);
+			const script = calls()
+				.filter((c) => c[0] === "powershell.exe")
+				.at(-1)![6]!;
+			const linkChecks = script.match(/-band \[System\.IO\.FileAttributes\]::ReparsePoint/gu) ?? [];
+			assert.ok(script.includes("$leaf = Get-Item -LiteralPath $full -Force"), "the image itself is looked at");
+			assert.ok(
+				script.includes("([System.IO.File]::GetAttributes($copy) -band [System.IO.FileAttributes]::ReparsePoint)"),
+				"so is the image in the shadow copy",
+			);
+			assert.equal(linkChecks.length, 3, "every folder down to the image, the image, and its copy");
+		});
+
 		test("a save records itself, by its process and that process's start, before Windows makes its shadow copy", async () => {
 			assert.equal(await fakesAnswer(), true);
 			const dir = makeTempDir();

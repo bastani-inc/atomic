@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	copyFileSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -267,6 +276,12 @@ describe("saving a mounted Windows worktree through a shadow copy", () => {
 				"KEPT",
 				"a shadow copy of the drive around it isn't the image's",
 			);
+
+			// An image path that is itself a link is never followed.
+			rmSync(imagePath);
+			writeFileSync(join(volumeFolder, "images", "elsewhere.vhdx"), "image");
+			symlinkSync(join(volumeFolder, "images", "elsewhere.vhdx"), imagePath, "file");
+			assert.equal(cleanup("\\\\?\\Volume{nested}\\"), "KEPT");
 		},
 	);
 

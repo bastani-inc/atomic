@@ -2913,8 +2913,8 @@ export function isUnnamedHolderRefusal(error: unknown): boolean {
  * drive (an access path) is the longest one `$target` starts with, so a volume mounted in a folder of another drive
  * counts as itself, never as the drive around it. They set `$hostVolume` (that volume), `$volumeRoot` (its folder,
  * ending in `\`) and `$relative` (the path of `$target` inside it). Where that volume can't be named for certain (none,
- * a link or another mounted folder between it and `$target`), or isn't a fixed NTFS or ReFS volume, they run
- * `unavailable` with the reason in `$reason`.
+ * a link or another mounted folder between it and `$target`, or `$target` itself a link), or isn't a fixed NTFS or
+ * ReFS volume, they run `unavailable` with the reason in `$reason`.
  */
 function windowsTargetVolumeLines(unavailable: string): string[] {
 	return [
@@ -2927,6 +2927,9 @@ function windowsTargetVolumeLines(unavailable: string): string[] {
 		`while ($d -and ($d + '\\').Length -gt $volumeRoot.Length) { if ([System.IO.File]::GetAttributes($d) -band [System.IO.FileAttributes]::ReparsePoint) { $reason = $d + ' is a link or another mounted folder'; ${unavailable} }; $d = [System.IO.Path]::GetDirectoryName($d) }`,
 		"$hostVolume = Get-Volume -Partition $best.Part",
 		`if ([string]$hostVolume.DriveType -ne 'Fixed' -or @('NTFS', 'ReFS') -notcontains [string]$hostVolume.FileSystemType) { $reason = 'it is on a ' + $hostVolume.FileSystemType + ' ' + $hostVolume.DriveType + ' volume'; ${unavailable} }`,
+		// Nor `$target` itself, where it is there at all (a dangling link included; the probe's stand-in name isn't).
+		"$leaf = Get-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue",
+		`if ($leaf -and ($leaf.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { $reason = $full + ' is a link'; ${unavailable} }`,
 		"$relative = $full.Substring($volumeRoot.Length)",
 	];
 }
@@ -2972,7 +2975,7 @@ export function windowsCheckpointImageScript(
 		"$shadow = Get-CimInstance -ClassName Win32_ShadowCopy | Where-Object { $_.ID -eq $created.ShadowID } | Select-Object -First 1",
 		"if (-not $shadow -or $shadow.VolumeName -ne $hostVolume.Path -or [string]$shadow.DeviceObject -notmatch '^\\\\\\\\\\?\\\\GLOBALROOT\\\\Device\\\\HarddiskVolumeShadowCopy\\d+$') { if ($shadow) { $shadow | Remove-CimInstance }; 'UNAVAILABLE' + [char]9 + ('Windows shows no shadow copy of ' + $volumeRoot + ' with that id'); exit 4 }",
 		"$copy = $shadow.DeviceObject + '\\' + $relative",
-		"if (-not [System.IO.File]::Exists($copy)) { $shadow | Remove-CimInstance; 'UNAVAILABLE' + [char]9 + ('the shadow copy of ' + $volumeRoot + ' does not show the image'); exit 4 }",
+		"if (-not [System.IO.File]::Exists($copy) -or ([System.IO.File]::GetAttributes($copy) -band [System.IO.FileAttributes]::ReparsePoint)) { $shadow | Remove-CimInstance; 'UNAVAILABLE' + [char]9 + ('the shadow copy of ' + $volumeRoot + ' does not show the image itself'); exit 4 }",
 		"'SHADOW' + [char]9 + $created.ShadowID + [char]9 + $copy",
 	].join("; ");
 }
