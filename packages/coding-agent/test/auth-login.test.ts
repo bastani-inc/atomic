@@ -235,9 +235,9 @@ describe("atomic auth login", () => {
 	test("requires an interactive terminal after checking the arguments", async () => {
 		const { modelRuntime } = await setup(bothMethods);
 		const terminal = scriptedTerminal([], false);
-		assert.equal(await run([PROVIDER_ID], modelRuntime, terminal), 1);
+		assert.equal(await run([PROVIDER_ID], modelRuntime, terminal), 2);
 		assert.deepEqual(terminal.errors, [
-			'"atomic auth login <provider> [--api-key] [--no-browser]" requires an interactive terminal',
+			'"atomic auth login <provider> [--api-key] [--no-browser]" requires an interactive terminal: login-test has no known API key variable, so run it in a terminal.',
 		]);
 	});
 
@@ -590,6 +590,18 @@ describe("atomic auth login", () => {
 		const terminal = scriptedTerminal([]);
 		assert.equal(await run([PROVIDER_ID], modelRuntime, terminal), 1);
 		assert.deepEqual(terminal.errors, ["Login Test is configured outside atomic (AWS profile)."]);
+	});
+
+	test("refuses a sign-in no terminal would allow before asking for a terminal", async () => {
+		const ambient = await setup({ apiKey: { name: "AWS profile", resolve: async () => undefined } });
+		const noTerminal = scriptedTerminal([], false);
+		assert.equal(await run([PROVIDER_ID], ambient.modelRuntime, noTerminal), 1);
+		assert.deepEqual(noTerminal.errors, ["Login Test is configured outside atomic (AWS profile)."]);
+
+		const oauthOnly = await setup({ oauth: oauthAuth });
+		const apiKeyWithoutTerminal = scriptedTerminal([], false);
+		assert.equal(await run([PROVIDER_ID, "--api-key"], oauthOnly.modelRuntime, apiKeyWithoutTerminal), 1);
+		assert.deepEqual(apiKeyWithoutTerminal.errors, ["Login Test has no API key login. Omit --api-key to sign in."]);
 	});
 
 	test("--api-key on a provider configured outside Atomic names its credential source", async () => {

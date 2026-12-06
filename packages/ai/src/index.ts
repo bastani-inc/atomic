@@ -48,7 +48,7 @@ export type {
 	OAuthSelectPrompt,
 } from "./compat/extension-oauth-types.ts";
 export * from "./decision-models.ts";
-export { containsKnownEnvCredential } from "./env-api-keys.ts";
+export { containsKnownEnvCredential, getApiKeyEnvVars } from "./env-api-keys.ts";
 export * from "./image-generation-error.ts";
 export * from "./models.ts";
 export * from "./models-store.ts";

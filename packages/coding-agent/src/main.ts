@@ -6,6 +6,7 @@ import { type Args, parseArgs, printHelp } from "./cli/args.ts";
 import { shouldRunFirstTimeSetup } from "./cli/first-time-setup-check.ts";
 import { createProjectTrustContext, ignoredProjectSettingsWarning } from "./cli/project-trust.ts";
 import {
+	APP_NAME,
 	ENV_DEBUG,
 	ENV_OFFLINE,
 	ENV_SESSION_DIR,
@@ -16,6 +17,7 @@ import {
 	setEnvValue,
 	VERSION,
 } from "./config.js";
+import { parseConfigCommand } from "./config-command-parser.ts";
 import type { AgentSession } from "./core/agent-session.js";
 import { isSessionQuitting } from "./core/agent-session-events.ts";
 import type {
@@ -255,6 +257,27 @@ export async function main(argv: string[], options?: MainOptions) {
 	loadShownDeprecationNotices(agentDir);
 	// The interactive engine sends its warnings to the host, which shows them, rather than writing them to its stderr.
 	if (engineEnv.child === "1") deferDeprecationWarnings();
+	// A package command's help or usage mistake, and `config`'s help, usage mistake, or missing terminal, end here,
+	// before any settings file is read or migrated.
+	if (args[0] !== undefined && PACKAGE_COMMAND_NAMES.has(args[0])) {
+		const parsedPackageCommand = parsePackageCommand(args);
+		if (parsedPackageCommand && handlePackageCommandParseOutcome(parsedPackageCommand)) {
+			await exitAfterCommand();
+			return;
+		}
+	}
+	if (args[0] === "config") {
+		const configCommand = parseConfigCommand(args);
+		const interactive = process.stdin.isTTY === true && process.stdout.isTTY === true;
+		if (
+			configCommand &&
+			(configCommand.help || configCommand.invalidOption || configCommand.invalidArgument || !interactive)
+		) {
+			const { handleConfigCommand } = await import("./package-manager-cli.js");
+			await handleConfigCommand(args, { extensionFactories });
+			return;
+		}
+	}
 	// Before the first settings load, so a removed routing setting is not also reported as ignored. When another process
 	// holds the file, its migration below tries again, and the load's "ignored" warning waits for that.
 	removeSavedModelRoutingSettings(cwd, { retryLater: true });
@@ -346,6 +369,26 @@ export async function main(argv: string[], options?: MainOptions) {
 		if (!(error instanceof StorageConfigError)) throw error;
 		console.error(chalk.red(`Error: ${error.message}`));
 		process.exit(1);
+	}
+	// The session picker draws a full-screen list: without a terminal it would write its screen into a pipe or file.
+	// Options that print and exit before any session opens (help, version, model list, export) don't open it.
+	if (
+		parsed.resume &&
+		!parsed.help &&
+		!parsed.version &&
+		parsed.listModels === undefined &&
+		!parsed.export &&
+		engineEnv.child !== "1" &&
+		(process.stdin.isTTY !== true || process.stdout.isTTY !== true)
+	) {
+		console.error(
+			chalk.red(
+				`Error: ${APP_NAME} --resume opens a session picker, so it needs a terminal for its input and output. Without one, continue the latest session in this folder with "${APP_NAME} --continue", or open one by its ID with "${APP_NAME} --session ID".`,
+			),
+		);
+		process.exitCode = 2;
+		await exitAfterCommand();
+		return;
 	}
 	if (parsed.debug) setEnvValue(ENV_DEBUG, "1");
 	if (engineEnv.child === "1" && engineEnv.apiKey) parsed.apiKey = engineEnv.apiKey;

@@ -38,6 +38,8 @@ import { SettingsManager } from "./core/settings-manager.ts";
 import { hasProjectTrustInputs, ProjectTrustStore } from "./core/trust-manager.ts";
 import {
 	handlePackageCommandParseOutcome,
+	PACKAGE_COMMAND_EXIT_CODES,
+	PACKAGE_COMMAND_USAGE_EXIT_CODE,
 	parsePackageCommand,
 	type UpdateTarget,
 } from "./package-manager-cli-parser.ts";
@@ -410,7 +412,7 @@ export async function handleConfigCommand(
 	const usage = `${APP_NAME} config [-l] [--approve|--no-approve]`;
 	if (options.help) {
 		console.log(
-			`${chalk.bold("Usage:")}\n  ${usage}\n\nOpen the resource configuration TUI. Without -l, starts in global settings (~/${CONFIG_DIR_NAME}/agent/settings.json).\n\n${chalk.bold("Options:")}\n  -l, --local       Start in project-local settings\n  -a, --approve     Trust this project\n  -na, --no-approve Do not trust this project\n  -h, --help        Show this help`,
+			`${chalk.bold("Usage:")}\n  ${usage}\n\nOpen the resource configuration TUI. Without -l, starts in global settings (~/${CONFIG_DIR_NAME}/agent/settings.json).\n\n${chalk.bold("Options:")}\n  -l, --local       Start in project-local settings\n  -a, --approve     Trust this project\n  -na, --no-approve Do not trust this project\n  -h, --help        Show this help\n\nExamples:\n  ${APP_NAME} config\n  ${APP_NAME} config -l\n\n${PACKAGE_COMMAND_EXIT_CODES}`,
 		);
 		return true;
 	}
@@ -420,7 +422,16 @@ export async function handleConfigCommand(
 			: `Unexpected argument ${options.invalidArgument}.`;
 		console.error(chalk.red(message));
 		console.error(chalk.dim(`Usage: ${usage}`));
-		process.exitCode = 1;
+		process.exitCode = PACKAGE_COMMAND_USAGE_EXIT_CODE;
+		return true;
+	}
+	if (process.stdin.isTTY !== true || process.stdout.isTTY !== true) {
+		console.error(
+			chalk.red(
+				`Error: ${APP_NAME} config opens an interactive picker, so it needs a terminal for its input and output. To change which resources load without one, edit the "packages", "extensions", "skills", "prompts", and "themes" settings in ~/${CONFIG_DIR_NAME}/agent/settings.json (or ${CONFIG_DIR_NAME}/settings.json in the project).`,
+			),
+		);
+		process.exitCode = PACKAGE_COMMAND_USAGE_EXIT_CODE;
 		return true;
 	}
 	const cwd = process.cwd();
@@ -541,6 +552,17 @@ export async function handlePackageCommand(
 				const configuredPackages = packageManager.listConfiguredPackages();
 				const userPackages = configuredPackages.filter((pkg) => pkg.scope === "user");
 				const projectPackages = configuredPackages.filter((pkg) => pkg.scope === "project");
+
+				if (options.json) {
+					const packages = [...userPackages, ...projectPackages].map((pkg) => ({
+						source: pkg.source,
+						scope: pkg.scope,
+						filtered: pkg.filtered,
+						installedPath: pkg.installedPath ?? null,
+					}));
+					console.log(JSON.stringify({ packages }, null, 2));
+					return true;
+				}
 
 				if (configuredPackages.length === 0) {
 					console.log(chalk.dim("No packages installed."));

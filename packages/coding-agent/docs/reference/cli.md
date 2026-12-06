@@ -124,7 +124,7 @@ The following flags choose which session to open and where sessions are stored:
 | Option | Description |
 | --- | --- |
 | `-c`, `--continue` | Continue in the current directory, preferring a session with messages, a name, or a summary over a newer empty session. Start a new session if none exists. |
-| `-r`, `--resume` | Browse and select a session (cancelling prints `No session selected` and exits `0`; renaming is available in interactive `/resume`, not in `atomic -r`) |
+| `-r`, `--resume` | Browse and select a session (cancelling prints `No session selected` and exits `0`; renaming is available in interactive `/resume`, not in `atomic -r`). Needs a terminal: without one, it exits `2` and suggests `--continue` or `--session` |
 | `--session <id\|prefix>` | Open by exact ID or unique 8-hex UUID prefix in its working directory. If it matches only another directory, Atomic offers to fork it here. Exits `75` if another live process holds the session open ([When the session is already open](/guides/resume-on-any-machine#when-the-session-is-already-open)) |
 | `--import <file>` | Import an exported JSONL session into session storage |
 | `--session-id <id>` | Use an exact project session ID; warns and creates it when missing |
@@ -277,11 +277,55 @@ Use these commands to manage [Atomic packages](/packages), such as extensions an
 ```bash
 atomic install <source>          # Install a package
 atomic remove <source>           # Remove a package (uninstall is an alias)
-atomic list                      # List installed packages
+atomic list [--json]             # List installed packages
 atomic config                    # Choose which resources to use
 ```
 
-Use `--local` (`-l`) with `install` or `remove` to change only this project's packages, or with `config` to open project settings first. Package commands ask whether to trust an untrusted project's settings when run in an interactive terminal and the project has settings that require trust. Pass `--approve` (`-a`) to trust them for the command or `--no-approve` (`-na`) to ignore them. `install --local`, `remove --local`, and `config --local` exit `1` if the project is not trusted.
+Use `--local` (`-l`) with `install` or `remove` to change only this project's packages, or with `config` to open project settings first. Package commands ask whether to trust an untrusted project's settings when run in an interactive terminal and the project has settings that require trust. Pass `--approve` (`-a`) to trust them for the command or `--no-approve` (`-na`) to ignore them. `install --local`, `remove --local`, and `config --local` exit `1` if the project is not trusted. `atomic config` opens an interactive picker, so it needs a terminal: without one, it exits `2` and names the settings to edit instead.
+
+### List packages as JSON
+
+`atomic list --json` prints the installed packages as one JSON object, user packages first, then project packages. A project's packages appear only when the project is trusted, as in the text listing. For example:
+
+```json
+{
+  "packages": [
+    {
+      "source": "npm:@scope/atomic-tools",
+      "scope": "user",
+      "filtered": false,
+      "installedPath": "/home/user/.atomic/agent/npm/node_modules/@scope/atomic-tools"
+    },
+    {
+      "source": "git:github.com/org/repo@v1",
+      "scope": "project",
+      "filtered": true,
+      "installedPath": null
+    }
+  ]
+}
+```
+
+The following table describes each field of a package:
+
+| Field | Description |
+| --- | --- |
+| `source` | The source as your settings list it, the same text `atomic remove` and `atomic update` take. |
+| `scope` | `user` for `~/.atomic/agent/settings.json`, or `project` for `.atomic/settings.json`. |
+| `filtered` | `true` when the settings entry is an object that picks which of the package's resources load; `false` otherwise. |
+| `installedPath` | The folder the package is installed in, or `null` when it isn't installed yet. |
+
+With no packages installed, `packages` is an empty array.
+
+### Package command exit codes
+
+The following table lists the exit codes of `install`, `remove`, `update`, `list`, and `config`:
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | The command succeeded. |
+| `1` | The command failed, or the project isn't trusted for a project-local change. |
+| `2` | An option or argument was invalid or missing, or `atomic config` has no terminal. Nothing was read or changed. |
 
 ### Update Atomic and packages
 
@@ -339,7 +383,11 @@ Passing `--help` or `-h` to `atomic auth` or any `auth` subcommand (before `--` 
 
 `atomic auth login` does not load extensions. For extension-registered providers (including bundled [`llama.cpp`](/llama-cpp)), sign in inside an interactive session with `/login <provider>`.
 
-`<provider>` accepts a provider ID or display name such as `openai` or `OpenAI`. An ambiguous name is rejected with the matching IDs; an exact provider ID always matches. After sign-in, Atomic refreshes that provider's model catalog (15-second timeout; if it fails or is interrupted with `Ctrl+C`, the login stays saved and refreshes on next start). `atomic auth login` exits `1` when run without an interactive terminal, when `--api-key` is passed for an OAuth-only provider, or when the provider uses ambient credentials configured outside Atomic (such as Bedrock or Vertex).
+`<provider>` accepts a provider ID or display name such as `openai` or `OpenAI`. An ambiguous name is rejected with the matching IDs; an exact provider ID always matches. After sign-in, Atomic refreshes that provider's model catalog (15-second timeout; if it fails or is interrupted with `Ctrl+C`, the login stays saved and refreshes on next start). `atomic auth login` exits `1`, with or without a terminal, when `--api-key` is passed for an OAuth-only provider, or when the provider has no sign-in to run and is configured outside Atomic, such as `openai-images`, which reads `OPENAI_API_KEY`. Otherwise, without an interactive terminal it exits `2` and says what to do instead:
+
+- For a provider with a known API key variable, it names the variable to set, such as `OPENAI_API_KEY` for `openai`, and links to the [table of each provider's variable](/providers#environment-variables-or-auth-file).
+- For a provider with no known API key variable, such as `openai-codex`, which signs in only with an account, it tells you to run the command in a terminal.
+- In a process that started before an update replaced Atomic's files, it can't look up the variable, so it links to that table instead.
 
 The following flags change how `atomic auth login` signs in:
 

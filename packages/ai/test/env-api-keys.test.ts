@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { findEnvKeys, getEnvApiKey, getEnvApiKeyAsync } from "../src/env-api-keys.ts";
+import { findEnvKeys, getApiKeyEnvVars, getEnvApiKey, getEnvApiKeyAsync } from "../src/env-api-keys.ts";
 
 const originalCopilotGitHubToken = process.env.COPILOT_GITHUB_TOKEN;
 const originalGhToken = process.env.GH_TOKEN;
@@ -54,6 +54,41 @@ afterEach(() => {
 	} else {
 		process.env.ANTHROPIC_API_KEY = originalAnthropicApiKey;
 	}
+});
+
+describe("getApiKeyEnvVars", () => {
+	it("names the variables a provider reads its API key from, in order, without reading them", () => {
+		expect(getApiKeyEnvVars("openai")).toEqual(["OPENAI_API_KEY"]);
+		expect(getApiKeyEnvVars("anthropic")).toEqual([
+			"ANTHROPIC_AUTH_TOKEN",
+			"ANTHROPIC_OAUTH_TOKEN",
+			"ANTHROPIC_API_KEY",
+		]);
+		expect(getApiKeyEnvVars("github-copilot")).toEqual(["COPILOT_GITHUB_TOKEN"]);
+		expect(getApiKeyEnvVars("no-such-provider")).toBeUndefined();
+	});
+
+	it("names only the API key variable of a provider that also accepts ambient credentials", () => {
+		expect(getApiKeyEnvVars("google-vertex")).toEqual(["GOOGLE_CLOUD_API_KEY"]);
+		expect(getApiKeyEnvVars("amazon-bedrock")).toBeUndefined();
+	});
+
+	it("treats an ID that only an object prototype has as an unknown provider", () => {
+		for (const id of ["constructor", "toString", "hasOwnProperty", "__proto__"]) {
+			expect(getApiKeyEnvVars(id)).toBeUndefined();
+			expect(findEnvKeys(id, {})).toBeUndefined();
+		}
+	});
+
+	it("returns an array the caller can change without changing the next lookup", () => {
+		const first = getApiKeyEnvVars("qwen-token-plan") as string[];
+		expect(first).toEqual(["QWEN_TOKEN_PLAN_TEAM_API_KEY", "QWEN_TOKEN_PLAN_API_KEY"]);
+		first.reverse();
+		expect(getApiKeyEnvVars("qwen-token-plan")).toEqual(["QWEN_TOKEN_PLAN_TEAM_API_KEY", "QWEN_TOKEN_PLAN_API_KEY"]);
+		expect(
+			findEnvKeys("qwen-token-plan", { QWEN_TOKEN_PLAN_TEAM_API_KEY: "team", QWEN_TOKEN_PLAN_API_KEY: "plan" }),
+		).toEqual(["QWEN_TOKEN_PLAN_TEAM_API_KEY", "QWEN_TOKEN_PLAN_API_KEY"]);
+	});
 });
 
 describe("environment API keys", () => {

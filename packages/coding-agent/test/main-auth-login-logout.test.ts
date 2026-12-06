@@ -176,9 +176,10 @@ describe("atomic auth login and logout from main", () => {
 
 		const exit = await runMain(["auth", "login", "openai", "--offline"]);
 
-		assert.equal(exit.code, 1);
+		assert.equal(exit.code, 2);
 		assert.deepEqual(stderr, [
-			'"atomic auth login <provider> [--api-key] [--no-browser]" requires an interactive terminal\n',
+			'"atomic auth login <provider> [--api-key] [--no-browser]" requires an interactive terminal. Without one, set OPENAI_API_KEY instead.\n',
+			"Each provider's API key variable is listed at https://docs.bastani.ai/providers#environment-variables-or-auth-file\n",
 		]);
 		assert.deepEqual(sigintListeners(), listeners);
 	});
