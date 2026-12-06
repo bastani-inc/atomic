@@ -745,7 +745,7 @@ export function resolveSnapshotsOnRequest(input: SnapshotConfigResolutionInput):
 	for (const [source, value] of candidates) {
 		if (layerAllowed(source) && typeof value === "boolean") return { on: value, source };
 	}
-	return { on: false, source: "default" };
+	return { on: SETTINGS_DEFAULTS.snapshots.on, source: "default" };
 }
 
 /**
