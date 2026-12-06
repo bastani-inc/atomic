@@ -346,10 +346,10 @@ function commandFromOutside(
 }
 
 /**
- * A folder as the engine writes it into a suggested command (`quoteShellWord`): a POSIX double-quoted word, a
- * PowerShell single-quoted word, or a bare word.
+ * A folder as the engine writes it into a suggested command (`quoteShellWord`): a POSIX single-quoted word, whose `'`
+ * is written `'\''`, a PowerShell single-quoted word, whose `'` is doubled, a double-quoted word, or a bare word.
  */
-const ENGINE_QUOTED_WORD = String.raw`(?:"(?:[^"\\]|\\.)*"|'(?:[^'\u2018-\u201b]|['\u2018-\u201b]{2})*'|[^\s\x60'"]+)`;
+const ENGINE_QUOTED_WORD = String.raw`(?:'[^']*'(?:\\''[^']*')+|"(?:[^"\\]|\\.)*"|'(?:[^'\u2018-\u201b]|['\u2018-\u201b]{2})*'|[^\s\x60'"]+)`;
 
 /**
  * A refusal to detach the worktree for `fork --new-chain`, in fork's words: the engine's busy text suggests saving,
