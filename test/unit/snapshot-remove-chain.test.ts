@@ -102,7 +102,7 @@ describe("removing a chain", () => {
 		const env = await twoChains();
 		await assert.rejects(
 			removeSnapshotChain({ chain: SOURCE, cwd: env.mountA, ...env.common }),
-			(error) => isSnapshotError(error) && error.code === "busy" && /add --force/u.test(error.message),
+			(error) => isSnapshotError(error) && error.code === "busy" && /again with --force/u.test(error.message),
 		);
 		assert.equal(
 			(await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation,

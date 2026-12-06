@@ -169,6 +169,9 @@ async function confirmOnTerminal(question: string): Promise<boolean> {
 	const rl = createInterface({ input: process.stdin, output: process.stdout });
 	try {
 		return /^y(es)?$/iu.test((await rl.question(`${question} [y/N] `)).trim());
+	} catch {
+		// Ctrl+D or Ctrl+C at the question is a no.
+		return false;
 	} finally {
 		rl.close();
 	}

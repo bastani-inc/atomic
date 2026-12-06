@@ -205,7 +205,7 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 		if (options.dryRun !== true && worktreeChain && options.force !== true) {
 			throw new SnapshotError({
 				code: "busy",
-				message: `Chain "${chain}" is the chain this worktree saves to; nothing was removed. To remove it anyway, add --force (SDK: force: true): this worktree's next save then starts the chain afresh at generation 1.`,
+				message: `Chain "${chain}" is the chain this worktree saves to; nothing was removed. To remove it anyway, run the command again with --force (or pass \`force: true\`); this worktree's next save then starts the chain afresh at generation 1.`,
 				retryable: false,
 			});
 		}
