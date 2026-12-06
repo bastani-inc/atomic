@@ -577,6 +577,151 @@ describe("making a live worktree hold an earlier version's files in place", () =
 		assert.equal(readFileSync(join(live, "current"), "utf8"), "a file now\n");
 	});
 
+	const unprivileged = posix && process.getuid?.() !== 0;
+
+	test.skipIf(!unprivileged)(
+		"an entry that must go back to a folder that no longer takes it is kept in the private folder, and the rest goes on",
+		async () => {
+			const earlier = folder("atomic-files-earlier-");
+			const live = folder("atomic-files-live-");
+			write(join(earlier, "app.js"), "v1\n");
+			write(join(live, "app.js"), "v2\n", 1_800_000_000);
+			write(join(live, "logs/extra.log"), "made before the save\n");
+			mkdirSync(join(earlier, "logs"));
+			chmodSync(join(live, "logs/extra.log"), 0o644);
+
+			const report = await makeTreeMatch(earlier, live, {
+				saved: savedCopy(live),
+				keep: () => false,
+				check: async (privateFolder) => {
+					// A program changes the moved file, so it must go back, and makes its folder read-only meanwhile.
+					chmodSync(asideByContent(live, privateFolder, "made before the save\n"), 0o444);
+					chmodSync(join(live, "logs"), 0o555);
+					return true;
+				},
+			});
+			chmodSync(join(live, "logs"), 0o755);
+
+			assert.ok(report.kept.includes("logs/extra.log"));
+			assert.ok(report.keptIn !== undefined);
+			assert.equal(readFileSync(join(live, report.keptIn, "kept/logs/extra.log"), "utf8"), "made before the save\n");
+			assert.equal(readFileSync(join(live, "app.js"), "utf8"), "v1\n");
+			chmodSync(join(live, report.keptIn, "kept/logs/extra.log"), 0o644);
+		},
+	);
+
+	test.skipIf(!unprivileged)(
+		"a file that can't be moved out of the way (its folder is read-only) stays and is reported, and the rest goes on",
+		async () => {
+			const earlier = folder("atomic-files-earlier-");
+			const live = folder("atomic-files-live-");
+			write(join(earlier, "app.js"), "v1\n");
+			mkdirSync(join(earlier, "locked"));
+			write(join(live, "app.js"), "v2\n", 1_800_000_000);
+			write(join(live, "locked/extra.txt"), "stays\n");
+			const saved = savedCopy(live);
+			chmodSync(join(live, "locked"), 0o555);
+
+			try {
+				const report = await makeTreeMatch(earlier, live, { saved, keep: () => false });
+				assert.ok(report.kept.includes("locked/extra.txt"), report.kept.join(", "));
+			} finally {
+				chmodSync(join(live, "locked"), 0o755);
+			}
+			assert.equal(readFileSync(join(live, "locked/extra.txt"), "utf8"), "stays\n");
+			assert.equal(readFileSync(join(live, "app.js"), "utf8"), "v1\n");
+		},
+	);
+
+	test("an entry a program removes from the private folder before the end is simply gone", async () => {
+		const earlier = folder("atomic-files-earlier-");
+		const live = folder("atomic-files-live-");
+		write(join(live, "extra.txt"), "made before the save\n");
+
+		const report = await makeTreeMatch(earlier, live, {
+			saved: savedCopy(live),
+			keep: () => false,
+			check: async (privateFolder) => {
+				rmSync(asideByContent(live, privateFolder, "made before the save\n"));
+				return true;
+			},
+		});
+
+		assert.equal(existsSync(join(live, "extra.txt")), false);
+		assert.equal(report.keptIn, undefined);
+		assert.deepEqual(
+			readdirSync(live).filter((name) => name.startsWith(".atomic-restore-files-")),
+			[],
+		);
+	});
+
+	test("a folder that is to be removed but was replaced by another folder right before it is opened is left alone", async () => {
+		const earlier = folder("atomic-files-earlier-");
+		const live = folder("atomic-files-live-");
+		write(join(live, "old/stale.txt"), "stale\n");
+
+		const report = await makeTreeMatch(earlier, live, {
+			saved: savedCopy(live),
+			keep: (relPath) => {
+				if (relPath === "old") {
+					renameSync(join(live, "old"), join(live, "old-moved"));
+					write(join(live, "old/new.txt"), "made by a program\n");
+				}
+				return false;
+			},
+		});
+
+		assert.ok(report.kept.includes("old"));
+		assert.deepEqual(readdirSync(join(live, "old")), ["new.txt"]);
+	});
+
+	test("the report counts each file written and each entry removed once", async () => {
+		const earlier = folder("atomic-files-earlier-");
+		const live = folder("atomic-files-live-");
+		write(join(earlier, "changed.txt"), "new\n");
+		write(join(earlier, "added.txt"), "added\n");
+		write(join(live, "changed.txt"), "old\n", 1_800_000_000);
+		write(join(live, "extra.txt"), "extra\n");
+
+		const report = await makeTreeMatch(earlier, live, { saved: savedCopy(live), keep: () => false });
+
+		assert.equal(report.written, 2, "changed.txt replaced and added.txt made");
+		assert.equal(report.removed, 1, "extra.txt removed; a replaced file isn't counted as removed");
+	});
+
+	test.skipIf(!posix)("the worktree folder itself gets the earlier version's permissions", async () => {
+		const earlier = folder("atomic-files-earlier-");
+		const live = folder("atomic-files-live-");
+		chmodSync(earlier, 0o750);
+		chmodSync(live, 0o755);
+
+		await makeTreeMatch(earlier, live, { saved: savedCopy(live), keep: () => false });
+
+		assert.equal(statSync(live).mode & 0o777, 0o750);
+	});
+
+	test("differences name a folder that is a file, other folder permissions, another link target and another size", async () => {
+		const earlier = folder("atomic-files-earlier-");
+		const live = folder("atomic-files-live-");
+		mkdirSync(join(earlier, "was-folder"));
+		write(join(live, "was-folder"), "a file now\n");
+		write(join(earlier, "sized.txt"), "short\n");
+		write(join(live, "sized.txt"), "much longer\n");
+		if (posix) {
+			mkdirSync(join(earlier, "perms"), { mode: 0o750 });
+			mkdirSync(join(live, "perms"), { mode: 0o755 });
+			chmodSync(join(earlier, "perms"), 0o750);
+			chmodSync(join(live, "perms"), 0o755);
+			symlinkSync("a", join(earlier, "link"));
+			symlinkSync("b", join(live, "link"));
+		}
+
+		assert.deepEqual(
+			await treeDifferences(earlier, live),
+			posix ? ["link", "perms", "sized.txt", "was-folder"] : ["sized.txt", "was-folder"],
+		);
+	});
+
 	test("a folder that gets a new file while it is emptied stays, with that file", async () => {
 		const earlier = folder("atomic-files-earlier-");
 		const live = folder("atomic-files-live-");
