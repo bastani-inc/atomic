@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { spanElapsedMs, type TaskElapsedSpan } from "@bastani/atomic";
 import type { AgentSource } from "../../agents/agent-types.js";
 import type { RunSyncOptions, SingleResult } from "../../shared/types.js";
+import { SubagentRunControlStop } from "../shared/cancellation-recovery.js";
 import { isExecutionTicket } from "../shared/parallel-utils.js";
 import { type AdmittedSubagentChild, admittedSubagentChild, recordSubagentAdmission } from "./released-child-resume.js";
 import {
@@ -196,7 +197,8 @@ export function runOwnerlessChild(input: {
 			parkRunWorktree(runId, index);
 			if (launch.dispatched) {
 				requestSubagentChildStop(launchId, status);
-				stopper.abort();
+				// Marks the stop as run control's, which the child's output names; a caller's own abort never does.
+				stopper.abort(new SubagentRunControlStop(status === "quit" ? "quit" : "pause"));
 				await settled.promise;
 				return;
 			}
