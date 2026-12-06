@@ -1419,6 +1419,13 @@ function formatNeededAndFree(space: SnapshotImageDiskSpace): readonly [string, s
 /** The warning for a save whose worktree image's disk is running out of room (`lowDiskSpace` on its report). */
 export function lowDiskSpaceNotice(space: SnapshotImageDiskSpace): string {
 	const [needed, free] = formatNeededAndFree(space);
+	if (space.loopFile !== undefined) {
+		return (
+			`The disk holding the file "${space.loopFile}", which the worktree image's folder is stored in (${space.dir}), ` +
+			`has ${free} free, less than the ${needed} the image may still take. If that disk fills up, the worktree's ` +
+			"writes are lost without an error. Free up space on that disk."
+		);
+	}
 	return (
 		`The disk holding the worktree image (${space.dir}) has ${free} free, less than ` +
 		`the ${needed} the image may still take. If that disk fills up, the worktree's ` +
@@ -1426,9 +1433,59 @@ export function lowDiskSpaceNotice(space: SnapshotImageDiskSpace): string {
 	);
 }
 
+/** Decodes the octal escapes (`\040` for a space) of a path in /proc/self/mountinfo. */
+function mountInfoPath(field: string): string {
+	return field.replace(/\\([0-7]{3})/gu, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
+}
+
+/**
+ * The file behind the loop device that holds `dir`, on Linux: the file system `dir` is on is itself a file on another
+ * disk (as an XFS `reflink=1` folder kept in a file is). That disk fills too as the worktree fills, and when it is full
+ * the worktree's writes are lost without an error the worktree sees. `undefined` when `dir` isn't on a loop device, on
+ * other platforms, or when it can't be told.
+ */
+export async function loopBackingFile(dir: string): Promise<string | undefined> {
+	if (process.platform !== "linux") return undefined;
+	try {
+		const target = await realpath(dir).catch(() => resolve(dir));
+		let holder: { readonly mountPoint: string; readonly source: string } | undefined;
+		for (const line of (await readFile("/proc/self/mountinfo", "utf8")).split("\n")) {
+			const separator = line.indexOf(" - ");
+			if (separator < 0) continue;
+			const mountPoint = mountInfoPath(line.slice(0, separator).split(" ")[4] ?? "");
+			if (!mountPoint.startsWith("/") || !(target === mountPoint || isPathConfinedUnder(mountPoint, target)))
+				continue;
+			// The deepest mount holds `dir`; of mounts at one folder, the one listed last is on top.
+			if (holder !== undefined && holder.mountPoint.length > mountPoint.length) continue;
+			holder = { mountPoint, source: line.slice(separator + 3).split(" ")[1] ?? "" };
+		}
+		const loop = holder?.source.match(/^\/dev\/(loop\d+)$/u);
+		if (!loop) return undefined;
+		const backing = (await readFile(`/sys/block/${loop[1]}/loop/backing_file`, "utf8")).trim();
+		return backing.length > 0 ? backing : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The disk that holds the loop file behind `dir` (see `loopBackingFile`), measured against `neededBytes`;
+ * `undefined` when `dir` isn't loop-backed or that disk can't be measured.
+ */
+async function measureLoopBackingSpace(dir: string, neededBytes: number): Promise<SnapshotImageDiskSpace | undefined> {
+	const loopFile = await loopBackingFile(dir);
+	if (loopFile === undefined) return undefined;
+	const holder = await nearestExistingDir(dirname(loopFile));
+	const st = await statfs(holder).catch(() => undefined);
+	if (st === undefined) return undefined;
+	return { dir: holder, freeBytes: Number(st.bavail) * Number(st.bsize), neededBytes, loopFile };
+}
+
 /**
  * Measures the disk that holds a worktree image. A worktree image is sparse: it takes disk space only as it
- * fills, so a disk with less free space than the image can still take runs out while the worktree is in use.
+ * fills, so a disk with less free space than the image can still take runs out while the worktree is in use. When the
+ * image folder's file system is itself a file on another disk, that disk fills too: the one with less free space is
+ * returned.
  */
 export async function measureImageHostSpace(
 	dir: string,
@@ -1437,11 +1494,10 @@ export async function measureImageHostSpace(
 ): Promise<SnapshotImageDiskSpace> {
 	const measured = await nearestExistingDir(dir);
 	const st = await statfs(measured);
-	return {
-		dir: measured,
-		freeBytes: Number(st.bavail) * Number(st.bsize),
-		neededBytes: Math.max(0, imageBytes - allocatedBytes) + IMAGE_HOST_SPARE_BYTES,
-	};
+	const neededBytes = Math.max(0, imageBytes - allocatedBytes) + IMAGE_HOST_SPARE_BYTES;
+	const own: SnapshotImageDiskSpace = { dir: measured, freeBytes: Number(st.bavail) * Number(st.bsize), neededBytes };
+	const behind = await measureLoopBackingSpace(measured, neededBytes);
+	return behind !== undefined && behind.freeBytes < own.freeBytes ? behind : own;
 }
 
 /**
@@ -1453,6 +1509,18 @@ export async function assertImageHostRoom(dir: string, imageBytes: number): Prom
 	const space = await measureImageHostSpace(dir, imageBytes);
 	if (space.freeBytes >= space.neededBytes) return;
 	const [needed, free] = formatNeededAndFree(space);
+	if (space.loopFile !== undefined) {
+		throw new SnapshotError({
+			code: "image-too-large",
+			message:
+				`Not enough free disk space for a ${formatBytesHuman(imageBytes)} worktree image in "${resolve(dir)}": that ` +
+				`folder is stored in the file "${space.loopFile}", and the disk holding it ("${space.dir}") needs ${needed} ` +
+				`free (the image's full size plus ${formatBytesHuman(IMAGE_HOST_SPARE_BYTES)} spare), and ${free} is free. ` +
+				"When that disk fills up, the worktree's writes are lost without an error. Free up space on that disk, or " +
+				"set snapshots.imageDir to a folder on a disk with room.",
+			retryable: false,
+		});
+	}
 	throw new SnapshotError({
 		code: "image-too-large",
 		message:
@@ -1470,20 +1538,37 @@ export async function assertImageHostRoom(dir: string, imageBytes: number): Prom
  * the save writes there: the diff of the image against its base, at most as large as the image's used blocks and
  * never larger than `maxDiffBytes`, plus `IMAGE_HOST_SPARE_BYTES`. Those images grow as the worktree fills, and a
  * save that runs out of room partway fails with `no-space` after detaching the worktree. Linux checks a save its own
- * way (see `assertNoWorktreeWriteErrorSinceMount`).
+ * way (see `assertNoWorktreeWriteErrorSinceMount`), except where the image folder is stored in a file on another
+ * disk: a full disk there loses the worktree's writes without an error, so that disk is checked the same way.
  */
 export async function assertSaveRoom(
 	imagePath: string,
 	maxDiffBytes: number,
 	platform: NodeJS.Platform = process.platform,
 ): Promise<void> {
-	if (platform !== "darwin" && platform !== "win32") return;
+	const detaches = platform === "darwin" || platform === "win32";
+	if (!detaches && platform !== "linux") return;
 	const image = await lstat(imagePath).catch(() => undefined);
 	if (image === undefined) return;
 	const usedBytes = image.blocks > 0 ? image.blocks * 512 : image.size;
-	const space = await measureImageHostSpace(dirname(imagePath), Math.min(usedBytes, maxDiffBytes));
-	if (space.freeBytes >= space.neededBytes) return;
+	const writes = Math.min(usedBytes, maxDiffBytes);
+	const space = detaches
+		? await measureImageHostSpace(dirname(imagePath), writes)
+		: await measureLoopBackingSpace(dirname(imagePath), writes + IMAGE_HOST_SPARE_BYTES);
+	if (space === undefined || space.freeBytes >= space.neededBytes) return;
 	const [needed, free] = formatNeededAndFree(space);
+	if (space.loopFile !== undefined) {
+		throw new SnapshotError({
+			code: "no-space",
+			message:
+				`Not enough free disk space to save the worktree image "${imagePath}": its folder is stored in the file ` +
+				`"${space.loopFile}", and a save needs ${needed} free on the disk holding it ("${space.dir}") (what it may ` +
+				`write, up to the image's used size and snapshots.maxDiffBytes, plus ${formatBytesHuman(IMAGE_HOST_SPARE_BYTES)} ` +
+				`spare), and ${free} is free. Nothing was saved. When that disk fills up, the worktree's writes are lost ` +
+				"without an error. Free up space on that disk.",
+			retryable: false,
+		});
+	}
 	throw new SnapshotError({
 		code: "no-space",
 		message:
@@ -3256,6 +3341,13 @@ async function diffBoundedFullCopy<T>(
 	if (freeBytes < usedBytes + IMAGE_HOST_SPARE_BYTES) {
 		throw refuse(
 			`a copy of its image needs ${formatBytesHuman(usedBytes + IMAGE_HOST_SPARE_BYTES)} free in ${describeImageFolder(quickCopy)}, and ${formatBytesHuman(freeBytes)} is free.`,
+		);
+	}
+	// The copy lands in the image folder's file system; where that is stored in a file on another disk, there too.
+	const behind = await measureLoopBackingSpace(dirname(context.imagePath), usedBytes + IMAGE_HOST_SPARE_BYTES);
+	if (behind !== undefined && behind.freeBytes < behind.neededBytes) {
+		throw refuse(
+			`a copy of its image needs ${formatBytesHuman(behind.neededBytes)} free on the disk holding "${behind.loopFile}", the file the image folder is stored in (${behind.dir}), and ${formatBytesHuman(behind.freeBytes)} is free.`,
 		);
 	}
 	try {
