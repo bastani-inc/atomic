@@ -470,6 +470,12 @@ function sessionEndSaveFailedNotice(cwd: string, error: SnapshotError): string {
 	return `${notice} To save it, leave the worktree in your shell, then run \`${commandInFolder(dirname(cwd), `atomic snapshots save --worktree ${quoteShellWord(cwd)}`)}\`.`;
 }
 
+/** The terminal UI's engine, as the save at the end of its session asks it to step out of the worktree and back. */
+export interface SessionEngineFolder {
+	leaveWorktreeFolder(folder: string): Promise<boolean>;
+	returnToWorktreeFolder(): Promise<void>;
+}
+
 /**
  * The save a session makes when its person ends it: `/quit` in the terminal UI, or the end of `atomic -p`. It runs
  * only while snapshots are active in a snapshot worktree, and it keeps the worktree mounted: where the worktree's image
@@ -488,6 +494,11 @@ export async function saveSnapshotAtSessionEnd(
 		 * whose current folder is the worktree: like this process, they don't stop the save.
 		 */
 		readonly runtimeProcessIds?: readonly number[];
+		/**
+		 * The process that runs this session for the terminal UI. Its current folder is the worktree, so it steps out of
+		 * it for the save and back after, whether the save worked or not.
+		 */
+		readonly engine?: SessionEngineFolder;
 	} = {},
 ): Promise<{ readonly report: SnapshotSaveReport; readonly notice?: string } | undefined> {
 	const internal = session as unknown as AgentSessionInternalSurface;
@@ -531,13 +542,22 @@ export async function saveSnapshotAtSessionEnd(
 					...(options.runtimeProcessIds ?? []),
 				]
 			: undefined;
-	const report = await runSessionSnapshotSave(internal, {
-		reason: "release",
-		keepMounted: true,
-		stopBackgroundWork: true,
-		...(forceWhenOnlyHeldBy ? { forceWhenOnlyHeldBy } : {}),
-		failureNotice,
-	});
+	// An engine that can't step out (an earlier version) still holds the worktree; the save then says so.
+	const engineLeft = options.engine
+		? await options.engine.leaveWorktreeFolder(internal._cwd).catch(() => false)
+		: false;
+	let report: SnapshotSaveReport;
+	try {
+		report = await runSessionSnapshotSave(internal, {
+			reason: "release",
+			keepMounted: true,
+			stopBackgroundWork: true,
+			...(forceWhenOnlyHeldBy ? { forceWhenOnlyHeldBy } : {}),
+			failureNotice,
+		});
+	} finally {
+		if (engineLeft) await options.engine?.returnToWorktreeFolder().catch(() => {});
+	}
 	if (report.saved) {
 		// The shell that started Atomic still has the folder underneath the worktree as its current folder.
 		return report.forcedWhileInUse?.length

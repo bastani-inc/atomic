@@ -181,6 +181,9 @@ export type RpcCommand =
 	| { id?: string; type: "open_task_inspector"; taskId?: string; waitedShellOf?: string }
 	| { id?: string; type: "stop_all_background" }
 	| { id?: string; type: "set_stop_all_notice"; text?: string }
+	/** Internal: the terminal UI's engine steps out of the worktree folder for the session's last save, and back. */
+	| { id?: string; type: "leave_worktree_folder"; folder: string }
+	| { id?: string; type: "return_to_worktree_folder" }
 	| { id?: string; type: "open_agent_panel" }
 	// A subagent shown on the interactive host's main screen
 	| AgentViewRpcCommand
@@ -552,6 +555,8 @@ export type RpcResponse =
 	| { id?: string; type: "response"; command: "open_agent_panel"; success: true }
 	| AgentViewRpcResponse
 	| { id?: string; type: "response"; command: "set_stop_all_notice"; success: true }
+	| { id?: string; type: "response"; command: "leave_worktree_folder"; success: true; data: { left: boolean } }
+	| { id?: string; type: "response"; command: "return_to_worktree_folder"; success: true }
 	| {
 			id?: string;
 			type: "response";

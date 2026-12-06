@@ -55,6 +55,7 @@ import { sliceTail } from "../../core/tools/truncate.ts";
 import { isInteractiveEngineChild } from "../../utils/interactive-engine-env.ts";
 import { loadOnDemand } from "../../utils/updated-install.ts";
 import { STOP_ALL_STATUS_KEY } from "../interactive/interactive-stop-all.ts";
+import { leaveWorktreeFolder, returnToWorktreeFolder } from "../interactive-engine/engine-folder.ts";
 import { showAgentPanel } from "./agent-panel-bridge.ts";
 import { handleAgentViewCommand } from "./agent-view-rpc.ts";
 import { RpcBashRequestOwners } from "./rpc-bash-request-owners.ts";
@@ -401,6 +402,13 @@ export function createRpcCommandHandler({
 			}
 			case "stop_all_background": {
 				return createRpcSuccessResponse(id, command.type, await stopAllBackgroundWork(session));
+			}
+			case "leave_worktree_folder": {
+				return createRpcSuccessResponse(id, command.type, { left: leaveWorktreeFolder(command.folder) });
+			}
+			case "return_to_worktree_folder": {
+				returnToWorktreeFolder();
+				return createRpcSuccessResponse(id, command.type);
 			}
 			case "prompt": {
 				const finishCommand = beginCommand?.();

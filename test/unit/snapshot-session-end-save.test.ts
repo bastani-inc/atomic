@@ -156,6 +156,53 @@ describe("the save a session makes when its person ends it", () => {
 		}
 	});
 
+	test("the terminal UI's engine steps out of the worktree for the save and back in after, also when the save fails", async () => {
+		for (const outcome of ["saved", "failed"] as const) {
+			const { cwd, session: s } = await session();
+			store.order = [];
+			store.outcomes = [
+				outcome === "saved"
+					? saved(6)
+					: { saved: false, omitted: [], error: new SnapshotError({ code: "busy", message: "Busy." }), ms: 1 },
+			];
+			const engine = {
+				async leaveWorktreeFolder(folder: string) {
+					store.order.push(`leave ${folder === cwd ? "the worktree" : folder}`);
+					return true;
+				},
+				async returnToWorktreeFolder() {
+					store.order.push("return");
+				},
+			};
+
+			await saveSnapshotAtSessionEnd(s, { engine });
+
+			assert.deepEqual(
+				store.order,
+				["leave the worktree", "stop background work", "save", "return"],
+				`when the save ${outcome === "saved" ? "works" : "fails"}`,
+			);
+		}
+	});
+
+	test("an engine that couldn't step out isn't asked to step back", async () => {
+		const { session: s } = await session();
+		store.outcomes = [saved(7)];
+		let returned = false;
+		await saveSnapshotAtSessionEnd(s, {
+			engine: {
+				leaveWorktreeFolder: async () => {
+					throw new Error("an engine of an earlier version doesn't know this request");
+				},
+				returnToWorktreeFolder: async () => {
+					returned = true;
+				},
+			},
+		});
+		assert.equal(store.saves.length, 1, "the save still runs");
+		assert.equal(returned, false);
+	});
+
 	test("a save that had to detach the worktree from under its shell says how to see the worktree again", async () => {
 		const { cwd, session: s } = await session({ folder: "my work" });
 		store.outcomes = [{ ...saved(5), forcedWhileInUse: ["zsh (pid 2365)"] }];

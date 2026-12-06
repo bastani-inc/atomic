@@ -9,6 +9,7 @@ import { isModuleLoadFailure, UpdatedInstallError, updatedInstallError } from ".
 import { CONSOLE_CLOSED_EXIT_CODE, CONSOLE_CLOSED_SHUTDOWN_MS } from "../../utils/windows-console-close.js";
 import {
 	gracefullyStoppedEnginePids,
+	interactiveEngineFolder,
 	onEngineConsoleClosed,
 	runsInteractiveEngine,
 	terminateInteractiveEngine,
@@ -376,8 +377,10 @@ async function saveWorktreeSnapshotAtQuit(
 	};
 	const saved = await saveSnapshotAtSessionEnd(mode.session, {
 		onSaving: () => write(process.stdout, chalk.dim("Saving the worktree snapshot…")),
-		// The terminal UI's engine runs this session; it holds the worktree only as its current folder.
+		// The terminal UI's engine runs this session; it holds the worktree only as its current folder, and steps out of
+		// it for the save.
 		runtimeProcessIds: [...gracefullyStoppedEnginePids(mode.runtimeHost)],
+		engine: interactiveEngineFolder(mode.runtimeHost),
 	}).catch((error: unknown) => {
 		const detail = error instanceof Error ? error.message : String(error);
 		write(process.stderr, `The worktree snapshot was not saved when the session ended: ${detail}`);
