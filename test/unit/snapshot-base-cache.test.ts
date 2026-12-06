@@ -255,7 +255,7 @@ describe("prepared base records", () => {
 			loadBaseRefFromStore(store, otherId),
 			snapshotErrorWith(
 				"corrupt",
-				`Prepared base in "${baseMetadataObjectKey(otherId)}" is invalid: baseId does not match its imageFormat and rawSha256.`,
+				`Prepared base in "${baseMetadataObjectKey(otherId)}" is invalid: baseId does not match its imageFormat and rawSha256. Prepare the base again with \`atomic snapshots base create --repo <url>\` and use the base ID it prints.`,
 			),
 		);
 	});
@@ -338,7 +338,10 @@ describe("local base cache", () => {
 		const { base } = await preparedBase();
 		await assert.rejects(
 			ensureLocalBaseImage(store, { ...base, rawSha256: "../escape" }, { baseCacheDir: sandbox.baseCacheDir }),
-			snapshotErrorWith("corrupt", "Prepared base in snapshot metadata is invalid: rawSha256 is not a SHA-256."),
+			snapshotErrorWith(
+				"corrupt",
+				"Prepared base in snapshot metadata is invalid: rawSha256 is not a SHA-256. Prepare the base again with `atomic snapshots base create --repo <url>` and use the base ID it prints.",
+			),
 		);
 		assert.equal(existsSync(sandbox.baseCacheDir), false);
 	});
