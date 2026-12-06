@@ -312,8 +312,17 @@ async function windowsFolderAboveRefusal(path: string, folder: string, st: Stats
 	}
 }
 
-interface NativeAclBinding {
-	hasExtendedPosixAcl?: (path: string) => Promise<boolean>;
+interface NativeAttributeBinding {
+	hasExtendedAttribute?: (path: string, name: string) => Promise<boolean>;
+}
+
+/** Whether `folder` itself has the extended attribute `name` (Linux only), through Atomic's native module. */
+async function hasExtendedAttribute(folder: string, name: string): Promise<boolean> {
+	const binding = createModuleRequire(import.meta.url)("@bastani/atomic-natives") as NativeAttributeBinding;
+	if (typeof binding.hasExtendedAttribute !== "function") {
+		throw new Error("this build of Atomic can't read extended attributes; reinstall Atomic");
+	}
+	return binding.hasExtendedAttribute(folder, name);
 }
 
 /**
@@ -325,9 +334,7 @@ async function hiddenGroupGrants(folder: string): Promise<string | undefined> {
 	if (process.platform !== "linux") return undefined;
 	let extended: boolean;
 	try {
-		const binding = createModuleRequire(import.meta.url)("@bastani/atomic-natives") as NativeAclBinding;
-		if (typeof binding.hasExtendedPosixAcl !== "function") throw new Error("not in this build");
-		extended = await binding.hasExtendedPosixAcl(folder);
+		extended = await hasExtendedAttribute(folder, "system.posix_acl_access");
 	} catch (error) {
 		return `could not be read (${error instanceof Error ? error.message : String(error)})`;
 	}
