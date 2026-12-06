@@ -63,7 +63,7 @@ When a background task finishes or stops, Atomic adds one notice line to the lau
 
 Keep these completion rules in mind:
 
-- **Delivery.** Notices go only to the session that launched the task. Multiple tasks finishing together arrive in one batch and start one turn in an idle chat. After an interrupt, notices wait for your next message.
+- **Delivery.** Notices go only to the session that launched the task. Multiple tasks finishing together arrive in one batch and start one turn in an idle chat. After an interrupt, notices wait for your next message. When `subagent wait` already returned a subagent's result, its notice joins the chat without starting another turn, and `atomic -p` prints the answer, not the notice.
 - **Two kinds of pause and stop.** Pressing `Esc` while viewing a subagent pauses only its active turn (`‖ paused` in yellow under **Working**; sending a message continues it). Calling `subagent({ action: "pause" | "quit", id })`, pressing `x` twice in `/tasks` or the agent panel, or pressing `Ctrl+X Ctrl+K` stops the subagent resumably (red `◯` stopped, showing **paused · awaiting resume** or **quit · awaiting resume**). Both stay resumable by messaging the subagent or calling `resume`.
 - **Resume IDs.** Expanding a completed, failed, paused, or quit subagent notice (`Ctrl+O`) displays `resume id <childId>`. Permanently cancelled subagents, released subagents, and shells have no resume ID.
 

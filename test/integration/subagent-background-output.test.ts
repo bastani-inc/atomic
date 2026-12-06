@@ -107,6 +107,27 @@ test("a background run honours output and a settled wait names a readable full-o
 	}
 });
 
+test("returning a settled subagent's output to the model marks its notice as not needing a turn (#7177)", async () => {
+	const cwd = makeTempDirectory("subagent-returned-settlement-");
+	const host = new AgentTaskHost({ scope: { kind: "session", sessionId: cwd }, authorizeLaunch() {} });
+	try {
+		const response = await launch({ host, cwd, output: "findings", options: {} });
+		assert.equal(response.kind, "admitted");
+		const taskId = response.observation.taskId as TaskId;
+		const waited = await host.waitForTask(taskId);
+		assert.ok(waited.ok && waited.value.kind === "settled");
+		assert.equal(host.settlementReturned(taskId), false, "a wait alone hands the model nothing");
+
+		await settledTaskOutputText(host, [{ taskId, result: waited.value.result }]);
+		assert.equal(host.settlementReturned(taskId), true);
+		host.forgetSettlementReturned(taskId);
+		assert.equal(host.settlementReturned(taskId), false);
+	} finally {
+		await host.close("session-close");
+		removeTempDirectory(cwd);
+	}
+});
+
 test("the full-output copy survives removal of the requested output file, as in a cleaned-up worktree (#3294)", async () => {
 	const cwd = makeTempDirectory("subagent-worktree-output-");
 	const host = new AgentTaskHost({ scope: { kind: "session", sessionId: cwd }, authorizeLaunch() {} });

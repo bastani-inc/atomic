@@ -49,6 +49,8 @@ export class AgentTaskHost {
 	private readonly owner;
 	private binding: AgentTaskHostBinding;
 	private readonly messageWaits = new Set<WaitLease>();
+	/** Tasks whose settled result a tool call returned to the model; see {@link noteSettlementReturned}. */
+	private readonly returnedSettlements = new Set<C.TaskId>();
 	private readonly heartbeats: TaskHeartbeatMonitor;
 	/** Whether this owner has launched anything; owners that never do pay nothing for heartbeats. */
 	private launched = false;
@@ -144,6 +146,25 @@ export class AgentTaskHost {
 		return task.ok ? this.supervisor.retainTaskRecord(task.value) : task;
 	}
 	/** Ends a {@link retainTaskRecord} hold; a task this owner no longer keeps is left alone. */
+	/**
+	 * @internal A tool call returned the settled result of `taskId` to the model, as `subagent wait` does. The task's
+	 * completion notice then joins the transcript without starting a turn of its own: the model already has the result
+	 * (#7177).
+	 */
+	noteSettlementReturned(taskId: C.TaskId): void {
+		this.returnedSettlements.add(taskId);
+	}
+
+	/** @internal Whether a tool call returned the settled result of `taskId` to the model. */
+	settlementReturned(taskId: C.TaskId): boolean {
+		return this.returnedSettlements.has(taskId);
+	}
+
+	/** @internal The notice of `taskId` was delivered: nothing more is kept for it. */
+	forgetSettlementReturned(taskId: C.TaskId): void {
+		this.returnedSettlements.delete(taskId);
+	}
+
 	releaseTaskRecord(taskId: C.TaskId): void {
 		const task = this.resolveTask(taskId);
 		if (task.ok) this.supervisor.releaseTaskRecord(task.value);
