@@ -1539,7 +1539,7 @@ describe("openai-codex streaming", () => {
 		expect(requestedToolChoice).toBe("required");
 	});
 
-	it("sets Codex strict mode explicitly and honors constrained sampling", async () => {
+	it("sets Codex strict mode explicitly, false for a tool without strict sampling, and honors constrained sampling (#7188)", async () => {
 		const token = mockToken();
 		const encoder = new TextEncoder();
 		const sse = buildSSEPayload({ status: "completed" });
@@ -1603,7 +1603,7 @@ describe("openai-codex streaming", () => {
 		).result();
 
 		expect(requestedTools).toMatchObject([
-			{ type: "function", name: "optional", strict: null },
+			{ type: "function", name: "optional", strict: false },
 			{ type: "function", name: "strict", strict: true },
 		]);
 	});

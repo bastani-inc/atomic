@@ -196,7 +196,7 @@ describe("azure-openai-responses base URL normalization", () => {
 		expect(azureMock.lastParams?.store).toBe(false);
 	});
 
-	it("honors supportsStrictMode: false", async () => {
+	it("honors supportsStrictMode: false by sending a preferred constrained tool strict: false (#7188)", async () => {
 		const baseModel = getFixtureModel("azure", "gpt-4o-mini");
 		const model: Model<"azure-openai-responses"> = {
 			...baseModel,
@@ -219,7 +219,7 @@ describe("azure-openai-responses base URL normalization", () => {
 			{ apiKey: "test-api-key", azureBaseUrl: "https://my-resource.openai.azure.com" },
 		).result();
 
-		expect(azureMock.lastParams?.tools?.[0]).not.toHaveProperty("strict");
+		expect(azureMock.lastParams?.tools?.[0]).toMatchObject({ name: "preferred", strict: false });
 	});
 
 	it("builds correct default URL from AZURE_OPENAI_RESOURCE_NAME", async () => {

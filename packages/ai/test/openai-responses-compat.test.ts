@@ -259,6 +259,77 @@ describe("openai-responses provider defaults", () => {
 		]);
 	});
 
+	it.each(["gpt-6.2-sol", "gpt-6-luna"] as const)(
+		"declares GitHub Copilot %s tools as strict: false, so the backend requires no optional property (#7188)",
+		async (id) => {
+			const model = getFixtureModel("github-copilot", id);
+			let capturedPayload:
+				| {
+						tools?: Array<{ name?: string; strict?: unknown }>;
+						input?: Array<{ type?: string; tools?: unknown[] }>;
+				  }
+				| undefined;
+
+			vi.spyOn(globalThis, "fetch").mockResolvedValue(
+				new Response("data: [DONE]\n\n", {
+					status: 200,
+					headers: { "content-type": "text/event-stream" },
+				}),
+			);
+
+			const stream = streamOpenAIResponses(
+				model,
+				normalizeContext({
+					messages: [{ role: "user", content: "Search for TODO.", timestamp: Date.now() }],
+					tools: [
+						{
+							name: "search",
+							description: "Search",
+							parameters: Type.Object({
+								pattern: Type.String(),
+								action: Type.Optional(Type.String({ enum: ["wait"] })),
+							}),
+						},
+						{
+							name: "read",
+							description: "Read",
+							parameters: Type.Object({ path: Type.String() }, { additionalProperties: false }),
+							constrainedSampling: { type: "json_schema", strict: "prefer" },
+						},
+					],
+				}),
+				{
+					apiKey: "sk-test-key",
+					onPayload: (payload) => {
+						capturedPayload = payload as typeof capturedPayload;
+					},
+				},
+			);
+
+			for await (const event of stream) {
+				if (event.type === "done" || event.type === "error") break;
+			}
+
+			const declared = [
+				...(capturedPayload?.tools ?? []),
+				...(capturedPayload?.input ?? []).flatMap((item) =>
+					item.type === "additional_tools"
+						? ((item.tools ?? []) as Array<{ name?: string; strict?: unknown }>)
+						: [],
+				),
+			];
+			// These models don't support strict mode, so even the tool that prefers strict sampling is sent strict: false.
+			assert.equal(model.compat?.supportsStrictMode, undefined);
+			assert.deepEqual(
+				declared.map((tool) => [tool.name, tool.strict]),
+				[
+					["search", false],
+					["read", false],
+				],
+			);
+		},
+	);
+
 	it.each([
 		"gpt-5.1",
 		"gpt-5.2",

@@ -114,8 +114,7 @@ describe("constrained tool sampling", () => {
 			supportsOpenAIGrammarTools: false,
 			supportsStrictMode: false,
 		})[0];
-		expect(fallback).toMatchObject({ type: "function", name: "sample_tool" });
-		expect("strict" in (fallback as object)).toBe(false);
+		expect(fallback).toMatchObject({ type: "function", name: "sample_tool", strict: false });
 
 		expect(convertResponsesTools([makeTool({ constrainedSampling: false })])).toEqual(
 			convertResponsesTools([makeTool()]),

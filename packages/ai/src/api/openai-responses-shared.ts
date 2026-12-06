@@ -409,6 +409,7 @@ export interface ConvertResponsesMessagesOptions {
 }
 
 export interface ConvertResponsesToolsOptions {
+	/** Send every JSON-schema tool strict; `false`, `null` or leaving it out sends strict only a tool whose constrained sampling resolves to strict. */
 	strict?: boolean | null;
 	supportsStrictMode?: boolean;
 	supportsOpenAIGrammarTools?: boolean;
@@ -705,7 +706,7 @@ export function convertResponsesMessages<TApi extends Api>(
 // =============================================================================
 
 export function convertResponsesTools(tools: readonly Tool[], options?: ConvertResponsesToolsOptions): OpenAITool[] {
-	const defaultStrict = options?.strict === undefined ? false : options.strict;
+	const defaultStrict = options?.strict ?? false;
 	const supportsStrictMode = options?.supportsStrictMode ?? true;
 	const supportsOpenAIGrammarTools = options?.supportsOpenAIGrammarTools ?? false;
 
@@ -727,19 +728,16 @@ export function convertResponsesTools(tools: readonly Tool[], options?: ConvertR
 
 		const constrainedStrict = resolveJsonSchemaStrictSampling(tool, supportsStrictMode);
 		const strict = constrainedStrict ?? defaultStrict;
-		const functionTool: Omit<Extract<OpenAITool, { type: "function" }>, "strict"> & {
-			strict?: Extract<OpenAITool, { type: "function" }>["strict"];
-		} = {
+		// Always say whether the tool is strict: a Responses backend treats a function tool with no `strict` (or
+		// `strict: null`) as strict and then requires every property, so a model must fill each optional one (#7188).
+		return {
 			type: "function",
 			name: tool.name,
 			description: tool.description,
-			parameters: getJsonSchemaToolParameters(tool, strict === true) as Record<string, unknown>,
+			parameters: getJsonSchemaToolParameters(tool, strict) as Record<string, unknown>,
+			strict,
 			...(options?.toolSearchResult ? { defer_loading: true } : {}),
-		};
-		if (supportsStrictMode) {
-			functionTool.strict = strict;
-		}
-		return functionTool as OpenAITool;
+		} satisfies OpenAITool;
 	});
 }
 

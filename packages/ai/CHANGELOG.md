@@ -8,6 +8,10 @@ This package is Atomic's fork of `@earendil-works/pi-ai`, published as `@bastani
 
 - `observeRequestAuth`, an option of every `Models` request method, receives the API key, headers, and environment a request is sent with, after `transformHeaders`, without changing them ([#7065](https://github.com/bastani-inc/atomic/pull/7065))
 
+### Fixed
+
+- `convertResponsesTools()` declares every function tool it doesn't send strict with `strict: false`, on OpenAI Responses, Azure OpenAI Responses and Codex requests alike. A tool sent without the field, as GitHub Copilot's GPT models got, was treated as strict by the backend, which then required each of its optional properties; Codex requests sent `strict: null`, which the option now reads as `false` ([#7188](https://github.com/bastani-inc/atomic/issues/7188))
+
 ## [0.10.29] - 2026-12-03
 
 ### Added
