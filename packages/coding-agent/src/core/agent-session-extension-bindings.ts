@@ -1063,9 +1063,13 @@ async function completeDeferredStartupInPlace(
 	);
 	// Reopen the live runner that reloadAdmitted sealed while loading newcomers.
 	oldRunner.resumeAfterRejectedReload();
-	const startNewcomers = oldRunner.attachStartupExtensions(extensionsResult.extensions, (error) => {
-		if (recordStartupFailure(this, error)) oldRunner.emitError(error);
-	});
+	const startNewcomers = oldRunner.attachStartupExtensions(
+		extensionsResult.extensions,
+		(error) => {
+			if (recordStartupFailure(this, error)) oldRunner.emitError(error);
+		},
+		this._sessionStartEvent,
+	);
 	for (const name of this.getActiveToolNames()) this._pendingToolNames.add(name);
 	this._restoredToolNames = new Set(this.getActiveToolNames());
 	this._buildRuntime({
@@ -1377,7 +1381,11 @@ export async function completeStartupResources(this: AgentSession, resourceLoade
 	return trackSessionWork(this, async () => {
 		const powerShellAvailable = await isPowerShellAvailableAsync();
 		this._resourceLoader = resourceLoader;
-		const startNewcomers = this._extensionRunner.attachStartupExtensions(resourceLoader.getExtensions().extensions);
+		const startNewcomers = this._extensionRunner.attachStartupExtensions(
+			resourceLoader.getExtensions().extensions,
+			undefined,
+			this._sessionStartEvent,
+		);
 		// The early loader may not have supplied every built-in yet. Resolve the selection against the
 		// completed resources before deciding which newly registered tools to activate.
 		if (this._usesDefaultTools) {

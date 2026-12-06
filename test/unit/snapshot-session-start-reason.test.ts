@@ -203,6 +203,39 @@ describe("the reason an extension sees when a session opens in a snapshot worktr
 		assert.deepEqual(reopened.reasons, ["resume", "resume"]);
 	});
 
+	test("a reopened session is a resume for extensions added when startup completes in place, as in the terminal UI's engine", async () => {
+		const ws = newWorkspace("atomic-start-reason-in-place-");
+		await initWorktree(ws);
+		const first = await openSession(ws, { snapshots: ws.snapshots, sessionManager: SessionManager.inMemory(ws.cwd) });
+		writeFileSync(join(ws.cwd, "server.js"), "console.log('dev server');\n");
+		assert.equal((await first.session.snapshots.save({ reason: "manual" })).saved, true);
+		await first.session.dispose();
+		openSessions.splice(openSessions.indexOf(first.session), 1);
+		const reopened = await openSession(ws, {
+			snapshots: ws.snapshots,
+			sessionManager: await sessionWithHistory(ws.cwd),
+		});
+
+		const lateReasons: StartReason[] = [];
+		const completed = new DefaultResourceLoader({
+			cwd: ws.cwd,
+			agentDir: ws.agentDir,
+			settingsManager: SettingsManager.inMemory({}),
+			builtinPackagePaths: [],
+			extensionFactories: [
+				(atomic) => {
+					atomic.on("session_start", (event) => {
+						lateReasons.push(event.reason);
+					});
+				},
+			],
+		});
+		await completed.reload();
+		await reopened.session.completeStartupResources(completed);
+
+		assert.deepEqual(lateReasons, ["resume"]);
+	});
+
 	test("a new session in the same worktree starts as a startup", async () => {
 		const ws = newWorkspace("atomic-start-reason-new-");
 		await initWorktree(ws);
