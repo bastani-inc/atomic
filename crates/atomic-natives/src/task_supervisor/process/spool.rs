@@ -3,7 +3,7 @@ use std::{
 	fs,
 	path::{Path, PathBuf},
 	sync::Once,
-	time::{SystemTime, UNIX_EPOCH},
+	time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
 
@@ -77,7 +77,7 @@ fn sweep_spools_with(
 	let Ok(entries) = fs::read_dir(directory) else {
 		return 0;
 	};
-	let mut orphaned: Vec<(PathBuf, u64, u64)> = Vec::new();
+	let mut orphaned: Vec<(PathBuf, Duration, u64)> = Vec::new();
 	for entry in entries.flatten() {
 		let name = entry.file_name();
 		let Some(pid) = name.to_str().and_then(spool_owner_pid) else {
@@ -96,17 +96,18 @@ fn sweep_spools_with(
 			.modified()
 			.ok()
 			.and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-			.map_or(0, |elapsed| elapsed.as_secs());
-		if spool_is_orphaned(live_process_start(&mut system, pid), last_written) {
+			.unwrap_or_default();
+		if spool_is_orphaned(live_process_start(&mut system, pid), last_written.as_secs()) {
 			orphaned.push((entry.path(), last_written, metadata.len()));
 		}
 	}
-	let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
+	let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+	// Newest first, to the nanosecond the file system records: files written within one second still rank by age.
 	orphaned.sort_by_key(|&(_, last_written, _)| std::cmp::Reverse(last_written));
 	let mut kept_bytes = 0u64;
 	let mut removed = 0;
 	for (path, last_written, length) in orphaned {
-		if now < last_written.saturating_add(ENDED_OWNER_KEEP_SECS)
+		if now < last_written.saturating_add(Duration::from_secs(ENDED_OWNER_KEEP_SECS))
 			&& kept_bytes.saturating_add(length) <= ENDED_OWNER_KEEP_BYTES
 		{
 			kept_bytes += length;
@@ -179,12 +180,14 @@ mod tests {
 		directory
 	}
 
-	fn spool_last_written(path: &Path, length: u64, hours_ago: u64) {
+	fn spool_written_at(path: &Path, length: u64, at: SystemTime) {
 		let file = fs::File::create(path).unwrap();
 		file.set_len(length).unwrap();
-		file
-			.set_modified(SystemTime::now() - std::time::Duration::from_secs(hours_ago * 60 * 60))
-			.unwrap();
+		file.set_modified(at).unwrap();
+	}
+
+	fn spool_last_written(path: &Path, length: u64, hours_ago: u64) {
+		spool_written_at(path, length, SystemTime::now() - Duration::from_secs(hours_ago * 60 * 60));
 	}
 
 	#[test]
@@ -222,6 +225,30 @@ mod tests {
 		fs::remove_dir_all(&directory).unwrap();
 		assert_eq!(kept, [true, false, true], "kept [newest 40 MiB, older 40 MiB, oldest 4 KiB]");
 		assert_eq!(removed, 1);
+	}
+
+	#[test]
+	fn of_two_output_files_written_within_one_second_the_later_one_is_kept_first() {
+		let pid = dead_pid();
+		let hour_ago = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - 60 * 60;
+		let earlier = UNIX_EPOCH + Duration::from_millis(hour_ago * 1000 + 100);
+		let later = UNIX_EPOCH + Duration::from_millis(hour_ago * 1000 + 900);
+		// The same two names in either age order, so the result can't come from the order the directory lists them in.
+		for (first_at, second_at) in [(earlier, later), (later, earlier)] {
+			let directory = scratch_directory("same-second");
+			let first = directory.join(format!("{SPOOL_PREFIX}{pid}-task-1.1-ff"));
+			let second = directory.join(format!("{SPOOL_PREFIX}{pid}-task-2.1-ff"));
+			spool_written_at(&first, 40 << 20, first_at);
+			spool_written_at(&second, 40 << 20, second_at);
+			sweep_orphaned_spools(&directory, std::process::id());
+			let kept = [first.exists(), second.exists()];
+			fs::remove_dir_all(&directory).unwrap();
+			assert_eq!(
+				kept,
+				[first_at == later, second_at == later],
+				"kept [first, second] of 40 MiB each"
+			);
+		}
 	}
 
 	#[test]

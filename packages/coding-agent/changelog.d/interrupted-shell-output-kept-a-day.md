@@ -1,3 +1,3 @@
 ### Fixed
 
-- A session reopened after Atomic crashed shows the end of each interrupted background shell's output again when another Atomic process started a command first. That process used to delete the crashed process's output files at once. Now they stay for a day after their last write, up to 64 MiB in all, newest first ([#7420](https://github.com/bastani-inc/atomic/pull/7420))
+- On Linux and macOS, a session reopened after Atomic crashed again shows the end of an interrupted background shell's output when another Atomic process ran its first command before the reopen. That process used to delete the crashed process's output files at once. Now it keeps the newest ones written within the past day, up to 64 MiB in all ([#7420](https://github.com/bastani-inc/atomic/pull/7420))
