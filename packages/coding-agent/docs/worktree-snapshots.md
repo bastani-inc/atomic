@@ -372,7 +372,7 @@ Choose the steps for your case:
    atomic snapshots remove --chain OLD_CHAIN --yes
    ```
 
-   Replace `OLD_CHAIN` with the chain you noted. From inside the old worktree, the command also needs `--force`. If the removal stops partway, run the same command again: it deletes what the first run left.
+   Replace `OLD_CHAIN` with the chain you noted. From inside the old worktree, the command also needs `--force`. If the removal stops partway, run the same command again with `--no-active-writers` while nothing saves to the old chain: it deletes what the first run left.
 
    Removing the chain deletes nothing on this machine: the old worktree's disk image in `snapshots.imageDir` (default `~/.atomic/agent/snapshot-images`) still holds the file until you delete the old worktree.
 

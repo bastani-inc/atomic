@@ -127,15 +127,55 @@ describe("removing a chain", () => {
 		const before = await removeSnapshotChain({ chain: SOURCE, cwd: env.outside, dryRun: true, ...env.common });
 		// An earlier removal deleted the head and stopped before its manifests.
 		rmSync(join(env.sandbox.storeDir, "heads", `${SOURCE}.json`));
-		const resumed = await removeSnapshotChain({ chain: SOURCE, cwd: env.outside, ...env.common });
+		// Manifests without a head may be a first save in progress, so cleaning them up needs no active writers.
+		await assert.rejects(
+			removeSnapshotChain({ chain: SOURCE, cwd: env.outside, ...env.common }),
+			(error) =>
+				isSnapshotError(error) && error.code === "request-rejected" && /--no-active-writers/u.test(error.message),
+		);
+		for (const key of before.manifestKeys)
+			assert.equal(existsSync(join(env.sandbox.storeDir, ...key.split("/"))), true);
+		const resumed = await removeSnapshotChain({
+			chain: SOURCE,
+			cwd: env.outside,
+			noActiveWriters: true,
+			...env.common,
+		});
 		assert.equal(resumed.removed, true);
 		assert.equal(resumed.head, undefined);
 		assert.deepEqual(resumed.manifestKeys, before.manifestKeys);
 		for (const key of before.manifestKeys)
 			assert.equal(existsSync(join(env.sandbox.storeDir, ...key.split("/"))), false);
 		await assert.rejects(
-			removeSnapshotChain({ chain: SOURCE, cwd: env.outside, ...env.common }),
+			removeSnapshotChain({ chain: SOURCE, cwd: env.outside, noActiveWriters: true, ...env.common }),
 			(error) => isSnapshotError(error) && error.code === "no-chain",
+		);
+	});
+
+	test("a head that appears after a no-head preview makes the removal refuse", async () => {
+		const env = await twoChains();
+		const headPath = join(env.sandbox.storeDir, "heads", `${SOURCE}.json`);
+		const head = readFileSync(headPath);
+		rmSync(headPath);
+		const preview = await removeSnapshotChain({ chain: SOURCE, cwd: env.outside, dryRun: true, ...env.common });
+		assert.equal(preview.head, undefined);
+		writeFileSync(headPath, head);
+		await assert.rejects(
+			removeSnapshotChain({
+				chain: SOURCE,
+				cwd: env.outside,
+				noActiveWriters: true,
+				expectHead: null,
+				...env.common,
+			}),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "chain-conflict" &&
+				/wasn't there when it was shown/u.test(error.message),
+		);
+		assert.equal(
+			(await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation,
+			2,
 		);
 	});
 

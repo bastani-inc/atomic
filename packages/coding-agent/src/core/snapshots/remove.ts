@@ -63,10 +63,11 @@ export interface RemoveSnapshotChainOptions {
 	/** Environment variables to read settings from. Default: `process.env`. */
 	readonly env?: Record<string, string | undefined>;
 	/**
-	 * The head a caller showed before asking to remove the chain (a dry run's `head`). If set, the removal refuses with
-	 * `chain-conflict` when the chain's head is no longer that generation and snapshot. Default: none.
+	 * The head a caller showed before asking to remove the chain (a dry run's `head`), or `null` when it showed that the
+	 * chain had no head. If set, the removal refuses with `chain-conflict` when the chain's head isn't that generation
+	 * and snapshot, or when a head appeared that wasn't shown. Default: not checked.
 	 */
-	readonly expectHead?: Pick<SnapshotHeadSummary, "generation" | "snapshotId">;
+	readonly expectHead?: Pick<SnapshotHeadSummary, "generation" | "snapshotId"> | null;
 	/** Cancels the call. A removal that has already deleted the head still reports `removed: true` or its error. */
 	readonly signal?: AbortSignal;
 }
@@ -186,14 +187,18 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 				message: `Chain "${chain}" ${detail}; nothing was removed. Run \`atomic snapshots remove --chain ${quoteShellWord(chain)} --dry-run\` to see it again.`,
 				retryable: false,
 			});
+		const expected = options.expectHead;
+		if (expected === null && headState) {
+			throw changed(`has a head at generation ${headState.head.generation} that wasn't there when it was shown`);
+		}
 		if (
-			options.expectHead !== undefined &&
-			(headState?.head.generation !== options.expectHead.generation ||
-				headState.head.snapshotId !== options.expectHead.snapshotId)
+			expected !== undefined &&
+			expected !== null &&
+			(headState?.head.generation !== expected.generation || headState.head.snapshotId !== expected.snapshotId)
 		) {
 			throw changed(
 				headState
-					? `is at generation ${headState.head.generation}, not the generation ${options.expectHead.generation} shown before`
+					? `is at generation ${headState.head.generation}, not the generation ${expected.generation} shown before`
 					: "lost its head since it was shown",
 			);
 		}
@@ -248,6 +253,15 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 			collectCommand: `atomic snapshots collect --storage ${quoteShellWord(store.url)}`,
 		};
 		if (options.dryRun === true) return { ...report, removed: false };
+		if (!headState && options.noActiveWriters !== true) {
+			// A first save also stores its manifest before it creates the head, so manifests without a head may be a save
+			// in progress rather than what an earlier removal left: delete them only when nothing saves.
+			throw new SnapshotError({
+				code: "request-rejected",
+				message: `Chain "${chain}" has no head but ${manifestKeys.length} manifest(s), which may belong to a save that is starting the chain right now; nothing was removed. When no machine saves to chain "${chain}", run the same command with --no-active-writers.`,
+				retryable: false,
+			});
+		}
 		if (headState) {
 			const versioned = headState.etag !== undefined || headState.generation !== undefined;
 			if (options.noActiveWriters !== true && (!versioned || !(await refusesStaleDelete(store, options.signal)))) {

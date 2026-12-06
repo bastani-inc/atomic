@@ -2107,10 +2107,7 @@ async function runSnapshotsSubcommand(
 					return 1;
 				}
 				// Remove exactly what was shown: a save that moved the head meanwhile makes the removal refuse.
-				const report = await removeSnapshotChain({
-					...request,
-					...(preview.head ? { expectHead: preview.head } : {}),
-				});
+				const report = await removeSnapshotChain({ ...request, expectHead: preview.head ?? null });
 				printChainRemoval(report);
 				return 0;
 			}
