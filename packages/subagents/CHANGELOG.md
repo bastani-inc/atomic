@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- A session that launches many subagents now keeps one copy of the commands its finished children's chats offer (their skills, prompt templates and extension commands), shared by every child that had the same ones, instead of a copy for each child. Each finished child the session still lists now takes about 22 KiB less memory, a third less than before ([#PR](https://github.com/bastani-inc/atomic/pull/PR))
+- A session that launches many subagents now keeps one copy of the commands its finished children's chats offer (their skills, prompt templates and extension commands), shared by every child that had the same ones, instead of a copy for each child. Each finished child the session still lists now takes about 22 KiB less memory, a third less than before ([#7108](https://github.com/bastani-inc/atomic/pull/7108))
 
 - The bundled `skill-creator` skill's trigger evaluation (`scripts/run_eval.py`, also used by the description optimization loop) again counts a query as triggered when the model loads the candidate skill at its `skill://<name>` address, as Atomic tells models to. Since 0.10.11 every should-trigger query scored 0, so the loop picked descriptions by scores that only measured the should-not-trigger queries. If you optimized a skill's description with `skill-creator` since then, run the optimization again ([#7057](https://github.com/bastani-inc/atomic/issues/7057))
 
