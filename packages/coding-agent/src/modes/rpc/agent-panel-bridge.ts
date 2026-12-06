@@ -260,11 +260,27 @@ export function themedAgentPanelStyle(): AgentPanelStyle {
 	return THEMED_STYLE;
 }
 
+/** The task record each task row was derived from. */
+const derivedFrom = new WeakMap<AgentPanelRow, TaskRecord>();
+
 function currentPanelItem(store: OwnerTaskStore | undefined, row: AgentPanelRow): AgentPanelRow {
 	const taskId = panelTaskId(row);
 	const task = taskId === undefined ? undefined : store?.taskRecord(taskId);
 	if (task === undefined || store === undefined) return materializePanelItem(row);
-	return taskPanelItem(task, taskClockOf(ownerTaskViewSource(store)));
+	const item = taskPanelItem(task, taskClockOf(ownerTaskViewSource(store)));
+	derivedFrom.set(item, task);
+	return item;
+}
+
+/**
+ * Whether `row` still shows its task as it is, but for the time: its task still has the record it was derived from. A
+ * task's record is replaced when it changes, never changed in place, and what a row shows from outside its record
+ * changes only with the panel's revision.
+ */
+function derivedFromCurrent(store: OwnerTaskStore | undefined, row: AgentPanelRow): boolean {
+	const from = derivedFrom.get(row);
+	const taskId = from === undefined ? undefined : panelTaskId(row);
+	return taskId !== undefined && store?.taskRecord(taskId) === from;
 }
 
 function rankPanelSession(
@@ -307,7 +323,10 @@ function rankPanelSession(
 		let rows: AgentPanelRow[] | undefined;
 		for (let index = start; index < end; index++) {
 			const current = cached.rows[index]!;
-			const base = materialize(state.model.baseOf(current));
+			// Nothing structural changed since the ranking: only the rows whose tasks reported are derived again, and the
+			// others keep their row, with its time brought up to date.
+			const kept = state.model.baseOf(current);
+			const base = derivedFromCurrent(store, kept) ? kept : materialize(kept);
 			const next = state.model.withElapsed(base);
 			if (
 				next === current ||
