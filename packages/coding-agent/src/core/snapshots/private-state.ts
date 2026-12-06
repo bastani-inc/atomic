@@ -9,7 +9,7 @@
 
 import { execFile } from "node:child_process";
 import type { Stats } from "node:fs";
-import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, statfs } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createModuleRequire } from "../../utils/module-require.js";
@@ -130,6 +130,8 @@ export async function assertPrivateStateFolder(folder: string): Promise<boolean>
 
 /** Why the POSIX folder `path` (with `st` its lstat) is not private to this account, or `undefined` when it is. */
 async function posixFolderRefusal(path: string, st: Stats): Promise<SnapshotError | undefined> {
+	const foreign = await foreignFileSystem(path).catch((error: unknown) => `can't be checked (${errorCode(error)})`);
+	if (foreign !== undefined) return notPrivate(path, `it ${foreign}`, LOCAL_DISK_FIX);
 	const uid = process.getuid?.();
 	if (uid !== undefined && st.uid !== uid) {
 		return notPrivate(
@@ -230,6 +232,8 @@ async function posixFolderAboveRefusal(path: string, folder: string, st: Stats):
 		);
 	}
 	if (st.isSymbolicLink()) return undefined;
+	const foreign = await foreignFileSystem(folder);
+	if (foreign !== undefined) return notPrivate(path, `the folder "${folder}" above it ${foreign}`, LOCAL_DISK_FIX);
 	const sticky = (st.mode & 0o1000) !== 0;
 	const groupWriteIsPrivate = (st.mode & 0o020) !== 0 && st.uid === uid && (await isUserPrivateGroup(st.gid, uid));
 	const othersCanWrite = (st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && !groupWriteIsPrivate);
@@ -339,6 +343,69 @@ async function hiddenGroupGrants(folder: string): Promise<string | undefined> {
 		return `could not be read (${error instanceof Error ? error.message : String(error)})`;
 	}
 	return extended ? "names other accounts or groups, and its group bits let them write" : undefined;
+}
+
+const ZFS = 0x2fc12fc1;
+
+/**
+ * Linux file systems (statfs `f_type`) whose access rules the permission bits and POSIX access control lists describe
+ * in full, checked by this machine's kernel: ext2/3/4, XFS, btrfs, tmpfs, ramfs, F2FS, bcachefs, overlayfs and ZFS
+ * (which on Linux keeps no NFSv4 access control lists of its own; a build that does is refused below).
+ */
+const LOCAL_LINUX_FILE_SYSTEMS = new Set([
+	0xef53,
+	0x58465342,
+	0x9123683e,
+	0x01021994,
+	0x858458f6,
+	0xf2f52010,
+	0xca451a4e,
+	0x794c7630,
+	ZFS,
+]);
+
+/** File systems a snapshot folder may be refused for, named as `mount` shows them, with their article. */
+const LINUX_FILE_SYSTEM_NAMES: ReadonlyMap<number, string> = new Map([
+	[0x6969, "an NFS"],
+	[0xff534d42, "a CIFS"],
+	[0xfe534d42, "an SMB"],
+	[0x517b, "an SMB"],
+	[0x65735546, "a FUSE"],
+	[0x01021997, "a 9p"],
+	[0x00c36400, "a Ceph"],
+	[0x5346414f, "an AFS"],
+	[0x6b414653, "an AFS"],
+	[0xf15e, "an eCryptfs"],
+	[0x4d44, "a FAT"],
+	[0x2011bab0, "an exFAT"],
+	[0x7366746e, "an NTFS"],
+	[0x0187, "an autofs"],
+]);
+
+const LOCAL_DISK_FIX = "Set snapshots.imageDir to a folder on a local disk (such as one formatted ext4, XFS or btrfs).";
+
+/**
+ * Why Linux mode bits and POSIX access control lists can't tell who may change `folder`, or `undefined` when they can:
+ * a network or userspace file system (NFS, SMB, FUSE, 9p...), whose server or daemon decides, or any file system not
+ * known to be local. Says what it is, such as "is on an NFS file system".
+ */
+async function foreignFileSystem(folder: string): Promise<string | undefined> {
+	if (process.platform !== "linux") return undefined;
+	const { type } = await statfs(folder);
+	if (!LOCAL_LINUX_FILE_SYSTEMS.has(type)) {
+		const name = LINUX_FILE_SYSTEM_NAMES.get(type);
+		return name === undefined
+			? `is on a file system Atomic doesn't know to be a local disk (type 0x${type.toString(16)})`
+			: `is on ${name} file system, where the permissions Atomic can see don't decide who can change it`;
+	}
+	if (type === ZFS) {
+		for (const name of ["system.nfs4_acl", "system.nfs4_acl_xdr"]) {
+			if (await hasExtendedAttribute(folder, name)) {
+				return "has an NFSv4 access control list, which its permissions don't describe";
+			}
+		}
+	}
+	return undefined;
 }
 
 /** A macOS access control entry granting another account a right to change a folder, as `ls -le` prints it. */
