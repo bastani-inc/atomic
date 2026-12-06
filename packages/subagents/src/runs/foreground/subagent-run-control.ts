@@ -175,10 +175,24 @@ interface OwnedRecordsRead {
 	readonly leafId: string | null;
 	readonly fullHistory: boolean;
 	readonly publicationRevision: number;
+	/** The session manager's change version, where it has one: it grows with every change, saved or kept in memory. */
+	readonly changeVersion: number | undefined;
 	readonly records: ReadonlyMap<string, OwnedChild>;
 }
 
 const ownedRecordReads = new WeakMap<object, OwnedRecordsRead>();
+
+/**
+ * The session manager's count of changes to its tree, kept under this global symbol and not part of the SDK. It grows
+ * with changes the saved sequence number misses, such as what a session deleted from its store appends in memory. A
+ * manager without it (one an in-place update left running) is read by the rest of the key alone.
+ */
+const sessionChangeVersion = Symbol.for("@bastani/atomic/session-manager/change-version@1");
+
+function changeVersionOf(manager: ExtensionContext["sessionManager"]): number | undefined {
+	const read = (manager as unknown as Record<symbol, unknown>)[sessionChangeVersion];
+	return typeof read === "function" ? (read as () => number).call(manager) : undefined;
+}
 
 /**
  * The children this session launched, read once per session state. A subagent's chat asks on every frame whether its
@@ -201,10 +215,12 @@ function ownedRecords(ctx: ExtensionContext): ReadonlyMap<string, OwnedChild> {
 		leafId: manager.getLeafId(),
 		fullHistory: manager.hasFullHistory(),
 		publicationRevision: worktreePublicationRevision(),
+		changeVersion: changeVersionOf(manager),
 	};
 	const read = ownedRecordReads.get(manager);
 	if (
 		read !== undefined &&
+		read.changeVersion === state.changeVersion &&
 		read.sessionId === state.sessionId &&
 		read.owner === state.owner &&
 		read.lastSeq === state.lastSeq &&
