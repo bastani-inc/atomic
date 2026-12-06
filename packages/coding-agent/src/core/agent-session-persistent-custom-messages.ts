@@ -1,5 +1,5 @@
-import { waitsOnDetachedResults } from "./agent-session-detached-tools.ts";
 import { d3Probe } from "./d3-probe.ts";
+import { waitsOnDetachedResults } from "./agent-session-detached-tools.ts";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
 import { noteMessageSaved } from "./agent-session-persistence-failures.ts";
 import type { DrainedAgentQueues } from "./agent-session-types.js";
