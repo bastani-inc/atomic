@@ -34,6 +34,8 @@ import {
 	realpath,
 	rename,
 	rm,
+	rmdir,
+	statfs,
 	unlink,
 	utimes,
 	writeFile,
@@ -47,6 +49,8 @@ import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import {
 	type SnapshotCheckpointContext,
 	SnapshotError,
+	type SnapshotImageDiskSpace,
+	type SnapshotMountContext,
 	type SnapshotMountController,
 	type WorktreeImageFormat,
 } from "./types.js";
@@ -951,6 +955,276 @@ async function resolveLinuxMkfsXfsArgs(signal?: AbortSignal): Promise<readonly s
 	return cachedMkfsXfsArgs;
 }
 
+/** Free disk space kept beyond a worktree image's full size on the disk that holds it. */
+export const IMAGE_HOST_SPARE_BYTES = 1024 * 1024 * 1024;
+
+/** Needed and free space for a message, precise enough that a shortfall never reads as two equal sizes. */
+function formatNeededAndFree(space: SnapshotImageDiskSpace): readonly [string, string] {
+	const needed = formatBytesHuman(space.neededBytes);
+	const free = formatBytesHuman(space.freeBytes);
+	if (needed.replace(".0 ", " ") !== free.replace(".0 ", " ")) return [needed, free];
+	const mib = 1024 * 1024;
+	return [`${Math.ceil(space.neededBytes / mib)} MiB`, `${Math.floor(space.freeBytes / mib)} MiB`];
+}
+
+/** The warning for a save whose worktree image's disk is running out of room (`lowDiskSpace` on its report). */
+export function lowDiskSpaceNotice(space: SnapshotImageDiskSpace): string {
+	const [needed, free] = formatNeededAndFree(space);
+	return (
+		`The disk holding the worktree image (${space.dir}) has ${free} free, less than ` +
+		`the ${needed} the image may still take. If that disk fills up, the worktree's ` +
+		"writes fail and Atomic stops saving it. Free up space on that disk."
+	);
+}
+
+/**
+ * Measures the disk that holds a worktree image. A worktree image is sparse: it takes disk space only as it
+ * fills, so a disk with less free space than the image can still take runs out while the worktree is in use.
+ */
+export async function measureImageHostSpace(
+	dir: string,
+	imageBytes: number,
+	allocatedBytes = 0,
+): Promise<SnapshotImageDiskSpace> {
+	const measured = await nearestExistingDir(dir);
+	const st = await statfs(measured);
+	return {
+		dir: measured,
+		freeBytes: Number(st.bavail) * Number(st.bsize),
+		neededBytes: Math.max(0, imageBytes - allocatedBytes) + IMAGE_HOST_SPARE_BYTES,
+	};
+}
+
+/**
+ * Refuses before a worktree image of `imageBytes` is created, restored or forked into `dir` when that disk can't
+ * hold the image at its full size plus `IMAGE_HOST_SPARE_BYTES`. When the disk under an image fills up, the
+ * worktree's writes fail and its file system can be damaged.
+ */
+export async function assertImageHostRoom(dir: string, imageBytes: number): Promise<void> {
+	const space = await measureImageHostSpace(dir, imageBytes);
+	if (space.freeBytes >= space.neededBytes) return;
+	const [needed, free] = formatNeededAndFree(space);
+	throw new SnapshotError({
+		code: "image-too-large",
+		message:
+			`Not enough free disk space for a ${formatBytesHuman(imageBytes)} worktree image in "${space.dir}": ` +
+			`it needs ${needed} free (the image's full size plus ` +
+			`${formatBytesHuman(IMAGE_HOST_SPARE_BYTES)} spare), and ${free} is free. ` +
+			"The image takes disk space as the worktree fills, and a full disk stops the worktree's writes. " +
+			"Free up space on that disk, or set snapshots.imageDir to a folder on a disk with room.",
+		retryable: false,
+	});
+}
+
+/** A write error the worktree's file system reported, recorded so later saves of the same mount see it too. */
+interface WorktreeWriteErrorRecord {
+	readonly version: 1;
+	/** Mount ID (from /proc/self/mountinfo) of the mount the error happened on; mounting again clears the record. */
+	readonly mountId: string;
+	readonly at: string;
+	readonly detail: string;
+}
+
+function writeErrorRecordPath(imagePath: string): string {
+	return `${imagePath}.write-error.json`;
+}
+
+/** The mount ID and source of the mount at `mountPoint`, from /proc/self/mountinfo; undefined when nothing is mounted there. */
+async function readLinuxMountIdentity(
+	mountPoint: string,
+): Promise<{ readonly id: string; readonly source: string } | undefined> {
+	const target = await realpath(mountPoint).catch(() => resolve(mountPoint));
+	const mountInfo = await readFile("/proc/self/mountinfo", "utf8").catch(() => "");
+	let found: { id: string; source: string } | undefined;
+	for (const line of mountInfo.split("\n")) {
+		const sep = line.indexOf(" - ");
+		if (sep < 0) continue;
+		const left = line.slice(0, sep).split(" ");
+		if (left[4]?.replace(/\\040/gu, " ") !== target) continue;
+		found = { id: left[0] ?? "", source: line.slice(sep + 3).split(" ")[1] ?? "" };
+	}
+	return found;
+}
+
+function worktreeWriteError(mountPoint: string, record: WorktreeWriteErrorRecord): SnapshotError {
+	return new SnapshotError({
+		code: "corrupt",
+		message:
+			`Writes to the worktree at "${mountPoint}" failed (${record.detail}, ${record.at}), usually because the disk ` +
+			"holding its image was full, so files changed since then may be incomplete. Atomic doesn't save it while " +
+			"this mount is in use. Free up disk space, close programs that use the worktree, then mount it again " +
+			`(\`sudo umount ${mountPoint}\`, then \`atomic snapshots restore\`) to save what the disk really holds, ` +
+			"or roll back to the last save with `atomic snapshots rollback`.",
+		retryable: false,
+	});
+}
+
+/**
+ * Refuses a save of a mounted Linux worktree whose file system reported a write error since it was mounted.
+ * A record from an earlier mount is removed: mounting again replays the file system's log and shows what
+ * the disk holds.
+ */
+export async function assertNoWorktreeWriteErrorSinceMount(imagePath: string, mountPoint: string): Promise<void> {
+	if (process.platform !== "linux") return;
+	const recordPath = writeErrorRecordPath(imagePath);
+	const raw = await readFile(recordPath, "utf8").catch(() => undefined);
+	if (raw === undefined) return;
+	let record: WorktreeWriteErrorRecord | undefined;
+	try {
+		const parsed = JSON.parse(raw) as Partial<WorktreeWriteErrorRecord>;
+		if (parsed.version === 1 && typeof parsed.mountId === "string" && typeof parsed.detail === "string") {
+			record = { version: 1, mountId: parsed.mountId, at: String(parsed.at ?? ""), detail: parsed.detail };
+		}
+	} catch {
+		record = undefined;
+	}
+	const mounted = await readLinuxMountIdentity(mountPoint);
+	if (record && mounted && mounted.id === record.mountId) throw worktreeWriteError(mountPoint, record);
+	await unlink(recordPath).catch(() => {});
+}
+
+/**
+ * Pushes the mounted worktree's completed writes into its image (`sync -f`). A write error the file system
+ * reports is recorded beside the image and fails this save and every later save of the same mount: the kernel
+ * reports such an error to only one caller, so recording it keeps a later save from publishing incomplete files.
+ * Returns whether the flush ran.
+ */
+async function syncLinuxWorktree(context: SnapshotMountContext): Promise<boolean> {
+	if (process.platform !== "linux") return false;
+	const res = await runCommandAsync("sync", ["-f", context.mountPoint], { signal: context.signal }).catch((error) => {
+		if (context.signal?.aborted) throw error;
+		return undefined;
+	});
+	if (!res) return false;
+	if (res.exitCode === 0) return true;
+	const detail = (res.stderr.trim() || res.stdout.trim() || `sync exited ${res.exitCode}`).split(/\r?\n/u)[0]!;
+	const mounted = await readLinuxMountIdentity(context.mountPoint);
+	const record: WorktreeWriteErrorRecord = {
+		version: 1,
+		mountId: mounted?.id ?? "",
+		at: new Date().toISOString(),
+		detail,
+	};
+	if (mounted) {
+		await writeFile(writeErrorRecordPath(context.imagePath), `${JSON.stringify(record)}\n`, { mode: 0o600 }).catch(
+			() => {},
+		);
+	}
+	throw worktreeWriteError(context.mountPoint, record);
+}
+
+/**
+ * Makes the XFS file system of a freshly mounted Linux worktree image stop at the first metadata write that
+ * fails for lack of disk space, instead of retrying it indefinitely (the kernel's default). A stopped file
+ * system refuses further writes and keeps its last consistent state in its log, which the next mount replays;
+ * retrying while the host disk is full can leave damaged directory blocks behind. Best effort: kernels without
+ * the setting keep their default.
+ */
+async function stopXfsOnFullDisk(mountPoint: string, signal?: AbortSignal): Promise<void> {
+	const mounted = await readLinuxMountIdentity(mountPoint);
+	const loop = mounted?.source.match(/^\/dev\/(loop\d+)$/u)?.[1];
+	if (!loop) return;
+	const setting = `/sys/fs/xfs/${loop}/error/metadata/ENOSPC/max_retries`;
+	await runLinuxPrivileged("sh", ["-c", 'printf 0 > "$1"', "sh", setting], `set ${setting}`, signal).catch(() => {});
+}
+
+const XFS_REPAIR_FINDING =
+	/^(?!Phase|\s*- |No modify flag|ALERT|ignored because|which may be resolved|Expect spurious)\S.*/u;
+
+/** Runs `xfs_repair -n` (report only, never write) on an XFS image file. */
+async function xfsRepairReport(imagePath: string, signal?: AbortSignal): Promise<CommandResult> {
+	return await runCommandAsync("xfs_repair", ["-n", "-f", imagePath], { signal }).catch((error) => {
+		if (signal?.aborted) throw error;
+		throw new SnapshotError({
+			code: "io",
+			message:
+				"Atomic checks the worktree's file system before saving it and couldn't run xfs_repair " +
+				`(${error instanceof Error ? error.message : String(error)}). Install xfsprogs, which also provides mkfs.xfs.`,
+			retryable: false,
+		});
+	});
+}
+
+function xfsRepairFindings(result: CommandResult): string {
+	const findings = `${result.stdout}\n${result.stderr}`
+		.split(/\r?\n/u)
+		.map((line) => line.trim())
+		.filter((line) => XFS_REPAIR_FINDING.test(line))
+		.slice(0, 3)
+		.join("; ");
+	return `xfs_repair -n found: ${findings || `exit ${result.exitCode}`}`;
+}
+
+/**
+ * Checks the XFS file system in a worktree image copy that nothing writes (a frozen clone, a detached image, or a
+ * checkpoint's read-only copy) before a save publishes it, with `xfs_repair -n`. A copy taken while the file
+ * system was frozen still holds an unreplayed log, which `xfs_repair -n` can't judge; such a copy is checked on a
+ * private reflink copy whose log was replayed by mounting it, which is what the next mount of the published copy
+ * will see.
+ */
+async function checkLinuxXfsImage(
+	target: { readonly path?: string; readonly fd?: number },
+	folder: string,
+	signal?: AbortSignal,
+): Promise<void> {
+	const source = target.path ?? (target.fd !== undefined ? `/proc/self/fd/${target.fd}` : undefined);
+	if (!source) return;
+	const direct = await xfsRepairReport(source, signal);
+	if (direct.exitCode === 0) return;
+	if (!/valuable metadata changes in a log/u.test(`${direct.stdout}${direct.stderr}`)) {
+		throw damagedFileSystemError(xfsRepairFindings(direct));
+	}
+	const replayPath = join(folder, `.atomic-fscheck-${process.pid}-${randomUUID()}.img`);
+	let replayMount: string | undefined;
+	try {
+		try {
+			await cloneImageReflinkOrCopy(source, replayPath, { requireReflink: true, mode: 0o600 });
+		} catch {
+			throw damagedFileSystemError(
+				"its log still has to be replayed, and this folder can't make the quick copy Atomic replays it on",
+			);
+		}
+		replayMount = await mkdtemp(join(tmpdir(), "atomic-fscheck-"));
+		try {
+			await runLinuxPrivileged(
+				"mount",
+				["-o", "loop,nouuid,nosuid,nodev,noexec,noatime", replayPath, replayMount],
+				"mount a copy of the worktree image to check it",
+				signal,
+			);
+		} catch (error) {
+			if (error instanceof SnapshotError && error.code === "privileges") throw error;
+			const detail = error instanceof Error ? error.message : String(error);
+			throw damagedFileSystemError(`a copy of it can't be mounted: ${detail}`);
+		}
+		await runLinuxPrivileged("umount", [replayMount], "unmount the checked copy of the worktree image");
+		const replayed = await xfsRepairReport(replayPath, signal);
+		if (replayed.exitCode !== 0) throw damagedFileSystemError(xfsRepairFindings(replayed));
+	} finally {
+		if (replayMount) {
+			if (await isLinuxMountPointMounted(replayMount)) {
+				await runLinuxPrivileged("umount", [replayMount], "unmount the checked copy of the worktree image").catch(
+					() => {},
+				);
+			}
+			await rmdir(replayMount).catch(() => {});
+		}
+		await unlink(replayPath).catch(() => {});
+	}
+}
+
+function damagedFileSystemError(detail: string): SnapshotError {
+	return new SnapshotError({
+		code: "corrupt",
+		message:
+			`The worktree's file system has errors (${detail}), so this save was not published and the last saved ` +
+			"generation stays current. A full disk under the worktree image is the usual cause. Copy out anything you " +
+			"need, then roll back to the last save with `atomic snapshots rollback`, or unmount the worktree and repair " +
+			"its image with `xfs_repair`.",
+		retryable: false,
+	});
+}
+
 function createLinuxMountController(): SnapshotMountController {
 	return {
 		async createImage({ imagePath, sizeBytes, format, signal }) {
@@ -1010,6 +1284,7 @@ function createLinuxMountController(): SnapshotMountController {
 				`mount "${imagePath}" at "${mountPoint}"`,
 				signal,
 			);
+			await stopXfsOnFullDisk(mountPoint, signal);
 			if (typeof process.getuid === "function" && typeof process.getgid === "function" && process.getuid() !== 0) {
 				const uid = process.getuid();
 				const gid = process.getgid();
@@ -1093,7 +1368,7 @@ function createLinuxMountController(): SnapshotMountController {
 			// Flush while writers still run, then freeze only for fdatasync + FICLONE to a private sibling,
 			// and thaw before the diff. The diff reads the clone through a read-only fd.
 			await assertLinuxMountPointReadyForFreeze(mountPoint, imagePath);
-			await runCommandAsync("sync", ["-f", mountPoint], { signal }).catch(() => undefined);
+			await syncLinuxWorktree({ imagePath, mountPoint, format: "xfs-raw", signal });
 			await fdatasyncFile(imagePath);
 			const clonePath = join(dirname(imagePath), `.atomic-checkpoint-${process.pid}-${randomUUID()}.img`);
 			signal?.throwIfAborted();
@@ -1138,6 +1413,11 @@ function createLinuxMountController(): SnapshotMountController {
 			if (h?.clonePath) {
 				await unlink(h.clonePath).catch(() => {});
 			}
+		},
+
+		async checkImage({ path, fd, imagePath, format, signal }) {
+			if (format !== "xfs-raw") return;
+			await checkLinuxXfsImage({ path, fd }, dirname(imagePath), signal);
 		},
 
 		isMounted: isLinuxMountPointMounted,
@@ -1763,6 +2043,7 @@ export async function withQuiescedImage<T>(
 	if (options.releaseMount) {
 		const { cleanImageStamp, forcedWhileInUse } = await detachForDiff(controller, context);
 		try {
+			await checkImageCopy(controller, context, { path: context.imagePath });
 			return {
 				value: await fn({ path: context.imagePath }),
 				liveStillMounted: false,
@@ -1786,6 +2067,7 @@ export async function withQuiescedImage<T>(
 	const { cleanImageStamp, forcedWhileInUse } = await detachForDiff(controller, context);
 	let value: T;
 	try {
+		await checkImageCopy(controller, context, { path: context.imagePath });
 		value = await fn({ path: context.imagePath });
 	} catch (error) {
 		if (!options.keepMountedAfterSave) throw error;
@@ -1812,6 +2094,21 @@ function toQuiesceError(error: unknown): SnapshotError {
 	});
 }
 
+/** Runs the controller's file-system check on the copy a save is about to diff, when it has one. */
+async function checkImageCopy(
+	controller: SnapshotMountController,
+	context: SnapshotCheckpointContext,
+	target: { readonly path?: string; readonly fd?: number },
+): Promise<void> {
+	if (typeof controller.checkImage !== "function") return;
+	await controller.checkImage({
+		...target,
+		imagePath: context.imagePath,
+		format: context.format,
+		...(context.signal ? { signal: context.signal } : {}),
+	});
+}
+
 async function diffCheckpointCopy<T>(
 	controller: SnapshotMountController,
 	context: SnapshotCheckpointContext,
@@ -1819,6 +2116,10 @@ async function diffCheckpointCopy<T>(
 ): Promise<T> {
 	const ckpt = await controller.checkpoint!(context);
 	try {
+		await checkImageCopy(controller, context, {
+			...(ckpt.fd !== undefined ? { fd: ckpt.fd } : {}),
+			...(ckpt.clonePath !== undefined ? { path: ckpt.clonePath } : {}),
+		});
 		return await fn({
 			...(ckpt.fd !== undefined ? { fd: ckpt.fd } : {}),
 			...(ckpt.clonePath !== undefined ? { path: ckpt.clonePath } : {}),
@@ -1844,9 +2145,7 @@ async function diffFrozenCopy<T>(
 ): Promise<QuiescedImageOutcome<T>> {
 	const clonePath = join(dirname(context.imagePath), `.atomic-checkpoint-${process.pid}-${randomUUID()}.img`);
 	// Flush while writers still run so the frozen window only covers the last few writes.
-	if (process.platform === "linux") {
-		await runCommandAsync("sync", ["-f", context.mountPoint], { signal: context.signal }).catch(() => undefined);
-	}
+	await syncLinuxWorktree(context);
 	await fdatasyncFile(context.imagePath);
 	context.signal?.throwIfAborted();
 	await controller.freeze!({ ...context, signal: undefined });
@@ -1874,6 +2173,7 @@ async function diffFrozenCopy<T>(
 	}
 	try {
 		if (copyError !== undefined) throw copyError;
+		await checkImageCopy(controller, context, { path: clonePath });
 		const value = await fn({ path: clonePath });
 		return { value, liveStillMounted: true, ...(cleanImageStamp ? { cleanImageStamp } : {}) };
 	} finally {
@@ -1936,10 +2236,7 @@ export async function linuxImageUnchangedSince(
 	) {
 		return false;
 	}
-	const flushed = await runCommandAsync("sync", ["-f", context.mountPoint], { signal: context.signal }).catch(
-		() => undefined,
-	);
-	if (flushed?.exitCode !== 0) return false;
+	if (!(await syncLinuxWorktree(context))) return false;
 	await fdatasyncFile(context.imagePath);
 	return sameBackingFileStamp(await readBackingFileStamp(context.imagePath), stamp);
 }

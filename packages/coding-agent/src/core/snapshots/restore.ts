@@ -51,6 +51,7 @@ import {
 	validateImageManifestV3,
 } from "./capture.js";
 import {
+	assertImageHostRoom,
 	imageExtensionForFormat,
 	markImageClean,
 	platformImageFormat,
@@ -858,6 +859,9 @@ async function restoreSnapshotAttempt(
 			heartbeat.unref?.();
 		}
 
+		// The restored image takes disk space as the worktree fills; refuse now, before any download, when its disk can't hold it.
+		await assertImageHostRoom(dirname(targetImagePath), manifestToApply.imageBytes);
+
 		// Step 1: ensure local verified base image (from baseStore if configured, else store) BEFORE touching live mounts.
 		const ensuredBase = await ensureLocalBaseImage(
 			baseStore,
@@ -1603,6 +1607,13 @@ export async function forkSnapshot(options: ForkSnapshotOptions): Promise<ForkSn
 						{ chain: options.fromChain, generation: sourceRecord.generation },
 					);
 		assertHistoryRecordMatchesManifest(options.fromChain, sourceRecord, sourceManifest);
+		if (options.cwd !== undefined || options.into !== undefined) {
+			// The fork is restored into a worktree below: refuse before publishing anything when its disk can't hold the image.
+			const restoredImageFolder = options.imagePath
+				? dirname(resolve(options.imagePath))
+				: (await resolveWorktreeStateDir(targetConfig.imageDir, cwd)).stateDir;
+			await assertImageHostRoom(restoredImageFolder, sourceManifest.imageBytes);
+		}
 
 		// 3. Copy missing objects (chunks, plus base when using single-prefix storage) into target prefix
 		//    with SHA-256 verification and publish through `publishSnapshot` (manifest last, post-manifest

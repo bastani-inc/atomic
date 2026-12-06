@@ -32,6 +32,7 @@ export function hostNoticeForEvent(
 					}
 				: undefined;
 		}
+		case "snapshot_saved":
 		case "snapshot_restored":
 		case "snapshot_save_failed":
 			return event.notice === undefined ? undefined : { level: "warning", text: `Warning: ${event.notice}` };

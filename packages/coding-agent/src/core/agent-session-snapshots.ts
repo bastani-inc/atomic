@@ -23,6 +23,7 @@ import {
 	type AgentSessionSnapshotsHandle,
 	isLegacySnapshotEntry,
 	LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
+	lowDiskSpaceNotice,
 	readChainMarker,
 	resolveEffectiveSnapshotConfig,
 	resolveWorktreeStateDir,
@@ -57,6 +58,8 @@ export interface SessionSnapshotNotices {
 	openAnnounced: boolean;
 	/** Failure codes of turn-end saves already reported since the last successful save or settings change. */
 	readonly reportedCodes: Set<SnapshotErrorCode>;
+	/** Whether this session already warned that the disk holding its worktree image is running out of room. */
+	lowDiskSpaceAnnounced?: boolean;
 }
 
 export function createSessionSnapshotNotices(open: SessionSnapshotsOpening | undefined): SessionSnapshotNotices {
@@ -306,7 +309,14 @@ export async function runSessionSnapshotSave(
 		notices.reportedCodes.clear();
 		// The chain head in snapshot storage is the authority; the session pointer is a convenience for history.
 		await recordSessionSnapshotPointer(session, report).catch(() => {});
-		session._emit({ type: "snapshot_saved", reason, report });
+		const warnLowDiskSpace = report.lowDiskSpace !== undefined && notices.lowDiskSpaceAnnounced !== true;
+		if (warnLowDiskSpace) notices.lowDiskSpaceAnnounced = true;
+		session._emit({
+			type: "snapshot_saved",
+			reason,
+			report,
+			...(warnLowDiskSpace && report.lowDiskSpace ? { notice: lowDiskSpaceNotice(report.lowDiskSpace) } : {}),
+		});
 		return report;
 	}
 	if (reason !== "turn-end") {

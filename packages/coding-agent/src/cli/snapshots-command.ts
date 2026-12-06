@@ -32,6 +32,7 @@ import {
 	initSnapshotWorktree,
 	isSnapshotError,
 	listSnapshotGenerations,
+	lowDiskSpaceNotice,
 	prepareSnapshotBase,
 	readChainMarker,
 	resolveWorktreeStateDir,
@@ -1053,6 +1054,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 					`--force detached the worktree while these programs used it; they lost their open files: ${report.forcedWhileInUse.join(", ")}.`,
 				);
 			}
+			if (report.lowDiskSpace) errOut(`Warning: ${lowDiskSpaceNotice(report.lowDiskSpace)}`);
 			return 0;
 		}
 		errOut(`Error (${report.error.code}): ${report.error.message}`);

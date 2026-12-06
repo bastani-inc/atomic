@@ -52,11 +52,14 @@ import {
 import { materializeSingleChunkFromBdiff, runBounded, splitBdiffIntoAlignedChunks } from "./bdiff-chunks.js";
 import { sha256FdStreaming, sha256FileStreaming } from "./compression.js";
 import {
+	assertImageHostRoom,
+	assertNoWorktreeWriteErrorSinceMount,
 	cloneImageReflinkOrCopy,
 	fdatasyncFile,
 	formatBytesHuman,
 	imageExtensionForFormat,
 	linuxImageUnchangedSince,
+	measureImageHostSpace,
 	platformImageFormat,
 	readBackingFileStamp,
 	readFdStatStamp,
@@ -100,6 +103,7 @@ import {
 	type SnapshotHeadOptions,
 	type SnapshotHeadReport,
 	type SnapshotHeadSummary,
+	type SnapshotImageDiskSpace,
 	type SnapshotSaveReport,
 	type SnapshotSdkOptions,
 	type SnapshotStatusOptions,
@@ -1112,6 +1116,7 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 		const imagePath = options.imagePath
 			? resolve(options.imagePath)
 			: join(stateDir, `worktree${imageExtensionForFormat(format)}`);
+		await assertImageHostRoom(dirname(imagePath), base.imageBytes);
 		const cloned = await cloneImageReflinkOrCopy(ensured.filePath, imagePath, { mode: 0o600 });
 		await mkdir(mountPoint, { recursive: true });
 		await controller.mount({ imagePath, mountPoint, format, signal: options.signal });
@@ -1339,6 +1344,20 @@ export async function saveSnapshot(options: SaveSnapshotOptions): Promise<Snapsh
 	return saveSnapshotInternal(options);
 }
 
+/**
+ * `lowDiskSpace` for a save report when the disk holding the worktree image no longer has room for the image to
+ * reach its full size plus the spare (see `measureImageHostSpace`); empty when it does or can't be measured.
+ */
+async function lowDiskSpaceOf(imagePath: string): Promise<{ readonly lowDiskSpace?: SnapshotImageDiskSpace }> {
+	try {
+		const st = await stat(imagePath);
+		const space = await measureImageHostSpace(dirname(imagePath), st.size, st.blocks * 512);
+		return space.freeBytes < space.neededBytes ? { lowDiskSpace: space } : {};
+	} catch {
+		return {};
+	}
+}
+
 export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions): Promise<SnapshotSaveReport> {
 	const started = performance.now();
 	const mountPoint = resolve(options.cwd);
@@ -1425,6 +1444,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				retryable: false,
 			});
 		}
+		await assertNoWorktreeWriteErrorSinceMount(imagePath, mountPoint);
 
 		// Open and authorize storage BEFORE creating local state or temporary directories.
 		store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, options.env));
@@ -1733,6 +1753,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					...(headManifest.attestation !== undefined ? { attestation: headManifest.attestation } : {}),
 					omitted: [],
 					notPreserved: [],
+					...(await lowDiskSpaceOf(imagePath)),
 					ms: Math.round(performance.now() - started),
 				};
 			}
@@ -1969,6 +1990,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					omitted: [],
 					notPreserved: [],
 					...(forcedWhileInUse.length > 0 ? { forcedWhileInUse } : {}),
+					...(await lowDiskSpaceOf(imagePath)),
 					ms: Math.round(performance.now() - started),
 				};
 			}
@@ -2375,6 +2397,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			omitted: [],
 			notPreserved: [],
 			...(forcedWhileInUse.length > 0 ? { forcedWhileInUse } : {}),
+			...(await lowDiskSpaceOf(imagePath)),
 			ms: Math.round(performance.now() - started),
 		};
 	} catch (error) {
