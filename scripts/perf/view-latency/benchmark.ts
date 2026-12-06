@@ -156,11 +156,11 @@ Options:
 class UsageError extends Error {}
 
 function parseOptions(argv: readonly string[]): Options | "help" {
+	if (argv.includes("-h") || argv.includes("--help")) return "help";
 	const values = new Map<string, string>();
 	const flags = new Set<string>();
 	for (let index = 0; index < argv.length; index++) {
 		const arg = argv[index] ?? "";
-		if (arg === "-h" || arg === "--help") return "help";
 		const name = arg.startsWith("--") ? arg.slice(2) : undefined;
 		if (name !== undefined && (FLAGS as readonly string[]).includes(name)) {
 			flags.add(name);
@@ -597,7 +597,7 @@ function optionsOrUsage(argv: readonly string[]): Options | undefined {
 	}
 	if (!existsSync(join(parsed.repo, "packages", "coding-agent", "dist", "cli.js"))) {
 		process.stderr.write(
-			`No built CLI in ${parsed.repo}: run \`npm ci --ignore-scripts && npm run build\` there, or pass --repo DIR.\n`,
+			`No built CLI in ${parsed.repo}: run \`npm ci --ignore-scripts && npm run build\` there, or pass --repo DIR.\n\n${USAGE}`,
 		);
 		process.exitCode = 2;
 		return undefined;
