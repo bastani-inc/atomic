@@ -11,6 +11,7 @@ import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/ty
 const hooks = vi.hoisted(() => ({
 	shortWrites: false,
 	fail: {} as { write?: Error; truncate?: Error },
+	openReads: new Set<unknown>(),
 }));
 
 /** Opens the image through a handle that writes at most 1000 bytes a call, or fails, when a test asks for it. */
@@ -20,6 +21,15 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 		...original,
 		async open(...args: Parameters<typeof original.open>) {
 			const handle = await original.open(...args);
+			if (args[1] === "r") {
+				hooks.openReads.add(handle);
+				const close = handle.close.bind(handle);
+				handle.close = async () => {
+					hooks.openReads.delete(handle);
+					return close();
+				};
+				return handle;
+			}
 			if (args[1] !== "wx") return handle;
 			return new Proxy(handle, {
 				get(target, property) {
@@ -332,6 +342,17 @@ describe("building a base image from its compact object", () => {
 			assert.deepEqual(readFileSync(imagePath), expectedImage(size, big));
 		});
 	}
+
+	test("closes the uncompressed object it reads, whether the build succeeds or is refused", async () => {
+		hooks.openReads.clear();
+		await build(tempDir(), compactBdiff(imageBytes, ranges), imageBytes);
+		assert.equal(hooks.openReads.size, 0, "after a build");
+		await assert.rejects(
+			build(tempDir(), compactBdiff(imageBytes + KIB4, ranges), imageBytes),
+			corruptWith(/describes a/u),
+		);
+		assert.equal(hooks.openReads.size, 0, "after a refusal");
+	});
 
 	test("builds the image without a prepare step, and in short writes", async () => {
 		const dir = tempDir();
