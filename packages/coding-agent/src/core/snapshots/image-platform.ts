@@ -1384,6 +1384,36 @@ export async function assertImageHostRoom(dir: string, imageBytes: number): Prom
 	});
 }
 
+/**
+ * Refuses a save on macOS or Windows before it detaches the worktree when the disk that holds its image can't take what
+ * the save writes there: the diff of the image against its base, at most as large as the image's used blocks and
+ * never larger than `maxDiffBytes`, plus `IMAGE_HOST_SPARE_BYTES`. Those images grow as the worktree fills, and a
+ * save that runs out of room partway fails with `no-space` after detaching the worktree. Linux checks a save its own
+ * way (see `assertNoWorktreeWriteErrorSinceMount`).
+ */
+export async function assertSaveRoom(
+	imagePath: string,
+	maxDiffBytes: number,
+	platform: NodeJS.Platform = process.platform,
+): Promise<void> {
+	if (platform !== "darwin" && platform !== "win32") return;
+	const image = await lstat(imagePath).catch(() => undefined);
+	if (image === undefined) return;
+	const usedBytes = image.blocks > 0 ? image.blocks * 512 : image.size;
+	const space = await measureImageHostSpace(dirname(imagePath), Math.min(usedBytes, maxDiffBytes));
+	if (space.freeBytes >= space.neededBytes) return;
+	const [needed, free] = formatNeededAndFree(space);
+	throw new SnapshotError({
+		code: "no-space",
+		message:
+			`Not enough free disk space to save the worktree image "${imagePath}": a save needs ${needed} free in ` +
+			`"${space.dir}" (what it may write, up to the image's used size and snapshots.maxDiffBytes, plus ` +
+			`${formatBytesHuman(IMAGE_HOST_SPARE_BYTES)} spare), and ${free} is free. Nothing was saved or detached. ` +
+			"Free up space on that disk, or set snapshots.imageDir to a folder on a disk with room.",
+		retryable: false,
+	});
+}
+
 /** A write error the worktree's file system reported, recorded so later saves of the same mount see it too. */
 export interface WorktreeWriteErrorRecord {
 	readonly version: 1;

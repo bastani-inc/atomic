@@ -56,6 +56,7 @@ import { sha256FdStreaming, sha256FileStreaming } from "./compression.js";
 import {
 	assertImageHostRoom,
 	assertNoWorktreeWriteErrorSinceMount,
+	assertSaveRoom,
 	assignWorktreeImageIdentity,
 	backingFileUnchanged,
 	cloneImageReflinkOrCopy,
@@ -1700,6 +1701,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			});
 		}
 		await assertNoWorktreeWriteErrorSinceMount(imagePath, mountPoint, undefined, chain);
+		await assertSaveRoom(imagePath, config.maxDiffBytes);
 
 		// Open and authorize storage BEFORE creating local state or temporary directories.
 		store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, options.env));
