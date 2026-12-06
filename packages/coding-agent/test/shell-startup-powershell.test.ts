@@ -16,10 +16,14 @@ import { afterEach, beforeEach, describe, test } from "vitest";
 import { powerShellQuote, type ShellDefinitions } from "../src/core/shell-startup/definitions.ts";
 import { mergePathList, renderPowerShellReplay } from "../src/core/shell-startup/replay.ts";
 import {
+	type CommandShellSetup,
 	loadShellStartup,
 	replayPrefix,
+	SHELL_STARTUP_TIMEOUT_MS,
+	ShellStartupFiles,
 	type ShellStartupTarget,
 } from "../src/core/shell-startup/shell-startup-files.ts";
+import { getPowerShellConfigAsync } from "../src/utils/shell.ts";
 
 const windows = process.platform === "win32";
 
@@ -142,6 +146,34 @@ function run(
 	return { output: `${result.stdout}${result.stderr}`.replaceAll("\r\n", "\n"), status: result.status };
 }
 
+/** Run `command` with what a session's `prepare` gave it, as the powershell tool does. */
+function runWithSetup(shell: string, setup: CommandShellSetup | undefined, command: string): string {
+	const env = environment();
+	setup?.applyEnvironment(env);
+	const script = setup?.prefix === undefined ? command : `${setup.prefix}\n${command}`;
+	const result = spawnSync(
+		shell,
+		[
+			"-NoLogo",
+			"-NoProfile",
+			"-NonInteractive",
+			"-EncodedCommand",
+			Buffer.from(script, "utf16le").toString("base64"),
+		],
+		{ env, cwd: sandbox, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+	);
+	return `${result.stdout}${result.stderr}`.replaceAll("\r\n", "\n");
+}
+
+function sessionFiles(): ShellStartupFiles {
+	return new ShellStartupFiles({
+		enabled: () => true,
+		tempDir: () => sessionTemp,
+		cwd: () => sandbox,
+		env: async () => environment(),
+	});
+}
+
 function load(shell: string, env = environment()) {
 	return loadShellStartup(target(shell), { dir: sessionTemp, cwd: sandbox, env });
 }
@@ -256,4 +288,39 @@ describe.runIf(editions.length > 0).each(suites)("PowerShell replay (%s)", (shel
 
 		assert.equal(result.output, "works runs\n2\n3\n11\n12\n0\n");
 	});
+});
+
+describe.runIf(windows && canWriteProfiles)("PowerShell profile through a session", () => {
+	test("the first command loads the profile and later commands reuse it", async () => {
+		const { shell } = await getPowerShellConfigAsync();
+		writeProfile(shell, "Set-Alias greet Write-Output\n");
+		const files = sessionFiles();
+
+		const first = runWithSetup(shell, await files.prepare("powershell", undefined), "greet first");
+		const second = runWithSetup(shell, await files.prepare("powershell", undefined), "greet second");
+		await files.dispose();
+
+		assert.equal(`${first}${second}`, "first\nsecond\n");
+	});
+
+	test(
+		"a profile that doesn't finish loading leaves commands as they were, with one notice",
+		async () => {
+			const { shell } = await getPowerShellConfigAsync();
+			writeProfile(shell, "function zq { 'zq' }\nStart-Sleep -Seconds 120\n");
+			const files = sessionFiles();
+			const started = Date.now();
+
+			const first = await files.prepare("powershell", undefined);
+			const second = await files.prepare("powershell", undefined);
+			await files.dispose();
+
+			assert.ok(Date.now() - started < SHELL_STARTUP_TIMEOUT_MS + 10_000);
+			assert.equal(first?.prefix, undefined);
+			assert.match(first?.notice ?? "", /PowerShell profile/);
+			assert.equal(second, undefined);
+			assert.equal(runWithSetup(shell, first, "'plain command runs'"), "plain command runs\n");
+		},
+		SHELL_STARTUP_TIMEOUT_MS + 30_000,
+	);
 });

@@ -470,10 +470,22 @@ const KEPT_VARIABLES = new Set(
 	].map((name) => name.toLowerCase()),
 );
 
+/**
+ * The names model providers read their credentials from (`OPENAI_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `HF_TOKEN`, AWS
+ * keys). A command never gets such a value from the startup files: it has only what Atomic itself started with.
+ */
+const PROVIDER_CREDENTIAL =
+	/(?:_API_KEY|_AUTH_TOKEN|_OAUTH_TOKEN)$|^(?:HF_TOKEN|COPILOT_GITHUB_TOKEN|GOOGLE_APPLICATION_CREDENTIALS|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|AWS_BEARER_TOKEN_BEDROCK)$/i;
+
 /** Whether a command takes `name` as the startup files left it. */
 export function takesStartupVariable(name: string): boolean {
 	const lower = name.toLowerCase();
-	return !KEPT_VARIABLES.has(lower) && !lower.startsWith("atomic_") && !lower.startsWith("pi_");
+	return (
+		!KEPT_VARIABLES.has(lower) &&
+		!lower.startsWith("atomic_") &&
+		!lower.startsWith("pi_") &&
+		!PROVIDER_CREDENTIAL.test(name)
+	);
 }
 
 function applyStartupVariables(env: NodeJS.ProcessEnv, definitions: ShellDefinitions): void {

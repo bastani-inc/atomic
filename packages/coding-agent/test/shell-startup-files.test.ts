@@ -172,6 +172,7 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 				'tool_cd() { builtin cd "$@" && [ -n "$TOOL_HOME" ]; }',
 				"alias cd=tool_cd",
 				"export ATOMIC_SESSION_ID=from-rc",
+				"export OPENAI_API_KEY=from-rc",
 				"unset DROPPED_BY_RC",
 				"",
 			].join("\n"),
@@ -189,11 +190,14 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 
 		const result = spawnSync(
 			"/bin/bash",
-			["-c", `${setup?.prefix}\ncd project && tool && echo "$ATOMIC_SESSION_ID \${DROPPED_BY_RC-unset}"`],
+			[
+				"-c",
+				`${setup?.prefix}\ncd project && tool && echo "$ATOMIC_SESSION_ID \${DROPPED_BY_RC-unset} \${OPENAI_API_KEY-none}"`,
+			],
 			{ env, cwd: sandbox, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
 		);
 
-		assert.equal(`${result.stdout}${result.stderr}`, "tool ran in project\nsession unset\n");
+		assert.equal(`${result.stdout}${result.stderr}`, "tool ran in project\nsession unset none\n");
 		await files.dispose();
 	});
 
