@@ -180,6 +180,37 @@ describe("a save that committed but did not record it locally", () => {
 		assert.equal(again.snapshotId, env.gen2.snapshotId);
 	});
 
+	test("keeps the listing both markers name when init --force can't put its fresh image in place", async () => {
+		const env = await crashedAfterCommit();
+		// A save that stopped after writing the chain marker and before clearing its pending marker: both name one
+		// listing, which its read had already written.
+		const readId = "33333333-3333-4333-8333-333333333333";
+		const listing = join(env.stateDir, `background-listing-${readId}.json`);
+		writeFileSync(listing, JSON.stringify({ version: 1 }));
+		for (const markerPath of [join(env.stateDir, "chain.json"), pendingSaveMarkerPath(env.stateDir)]) {
+			const marker = JSON.parse(readFileSync(markerPath, "utf8")) as Record<string, unknown>;
+			const backgroundListing = { snapshotId: marker.snapshotId, readId };
+			writeFileSync(markerPath, JSON.stringify({ ...marker, backgroundListing }));
+		}
+		installFault.refuse = true;
+		try {
+			await assert.rejects(
+				initSnapshotWorktree({
+					cwd: env.mountA,
+					baseId: env.prepared.base.baseId,
+					chain: CHAIN,
+					force: true,
+					...env.common,
+				}),
+				/EACCES/u,
+			);
+		} finally {
+			installFault.refuse = false;
+		}
+		assert.equal((await readPendingSaveMarker(env.stateDir))?.backgroundListing?.readId, readId);
+		assert.ok(existsSync(listing), "the listing the pending marker names is still there");
+	});
+
 	test("is reported when the state is read, which changes neither marker", async () => {
 		const env = await crashedAfterCommit();
 		const state = await snapshotHead({ cwd: env.mountA, chain: CHAIN, ...env.common });
