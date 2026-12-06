@@ -1118,16 +1118,17 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 		}
 		if (report.saved && report.unchanged) {
 			out(
-				`Nothing changed since generation ${report.generation} on chain ${report.chain}; nothing uploaded. Restore elsewhere with: ${APP_NAME} snapshots restore --chain ${report.chain}`,
+				`Nothing changed since generation ${report.generation} on chain ${report.chain}; nothing uploaded. Restore elsewhere with: ${APP_NAME} snapshots restore --chain ${report.chain} --into <empty-folder>`,
 			);
 			return 0;
 		}
 		if (report.saved) {
+			// The engine's own fallback reason is for --json and bug reports; people get what it means.
 			const engineNote = report.fallbackReason
-				? ` (${report.engine}; ${report.fallbackReason})`
+				? ` (${report.engine}: this file system can't report which blocks changed, so Atomic compared them all)`
 				: ` (${report.engine})`;
 			out(
-				`saved ${report.snapshotId} on chain ${report.chain} generation ${report.generation}${engineNote}, ${formatBytesHuman(report.uploadedBytes)} uploaded; restore elsewhere with: ${APP_NAME} snapshots restore --chain ${report.chain}`,
+				`saved ${report.snapshotId} on chain ${report.chain} generation ${report.generation}${engineNote}, ${formatBytesHuman(report.uploadedBytes)} uploaded; restore elsewhere with: ${APP_NAME} snapshots restore --chain ${report.chain} --into <empty-folder>`,
 			);
 			if (report.forcedWhileInUse?.length) {
 				errOut(

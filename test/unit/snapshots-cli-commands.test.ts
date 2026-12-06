@@ -878,10 +878,11 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 		assert.equal(secondText.code, 0, secondText.err.join("\n"));
 		assert.deepEqual(secondText.err, []);
 		assert.equal(secondText.out.length, 1);
-		const reason = first.fallbackReason ?? first.engineReason;
-		const engineNote = reason ? `${first.engine}; ${reason}` : first.engine;
+		const engineNote = first.fallbackReason
+			? `${first.engine}: this file system can't report which blocks changed, so Atomic compared them all`
+			: first.engine;
 		const savedLine = exactly(
-			`saved (\\S+) on chain c1 generation 2 \\(${escapeRegExp(engineNote)}\\), ${SIZE} uploaded; restore elsewhere with: ${escapeRegExp(APP_NAME)} snapshots restore --chain c1`,
+			`saved (\\S+) on chain c1 generation 2 \\(${escapeRegExp(engineNote)}\\), ${SIZE} uploaded; restore elsewhere with: ${escapeRegExp(APP_NAME)} snapshots restore --chain c1 --into <empty-folder>`,
 		);
 		assert.match(secondText.out[0]!, savedLine);
 		const secondId = savedLine.exec(secondText.out[0]!)![1]!;
@@ -1543,7 +1544,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		assert.match(
 			plainEngine.out[0]!,
 			exactly(
-				`saved \\S+ on chain c1 generation 3 \\(content\\), ${SIZE} uploaded; restore elsewhere with: ${escapeRegExp(APP_NAME)} snapshots restore --chain c1`,
+				`saved \\S+ on chain c1 generation 3 \\(content\\), ${SIZE} uploaded; restore elsewhere with: ${escapeRegExp(APP_NAME)} snapshots restore --chain c1 --into <empty-folder>`,
 			),
 		);
 

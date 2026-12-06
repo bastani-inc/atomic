@@ -478,6 +478,36 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		assert.equal(created.stdout, "created base base-1 (xfs-raw, 2.0 KiB stored, cached at /cache/base.img)");
 	});
 
+	it("a save that fell back to comparing every block says so in plain words, and how to restore elsewhere", async () => {
+		restore.saveOutcomes = [
+			{
+				saved: true,
+				partial: false,
+				snapshotId: "snap-2",
+				chain: "wt-a1",
+				generation: 2,
+				baseId: "b1",
+				engine: "content",
+				fallbackReason:
+					"Unsupported: filesystem 'ext4' is not an allowlisted CoW filesystem (XFS/btrfs); using content diffing",
+				compression: "zstd",
+				diffDataBytes: 2048,
+				uploadedBytes: 2048,
+				totalBytes: 4096,
+				unchanged: false,
+				omitted: [],
+				notPreserved: [],
+				ms: 1,
+			},
+		];
+		const result = await run(["save"]);
+		assert.equal(result.code, 0, result.stderr);
+		assert.equal(
+			result.stdout,
+			"saved snap-2 on chain wt-a1 generation 2 (content: this file system can't report which blocks changed, so Atomic compared them all), 2.0 KiB uploaded; restore elsewhere with: atomic snapshots restore --chain wt-a1 --into <empty-folder>",
+		);
+	});
+
 	it("a save with nothing changed says so instead of reporting a new snapshot", async () => {
 		restore.saveOutcomes = [
 			{
@@ -502,7 +532,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		assert.equal(result.code, 0, result.stderr);
 		assert.equal(
 			result.stdout,
-			"Nothing changed since generation 1 on chain wt-a1; nothing uploaded. Restore elsewhere with: atomic snapshots restore --chain wt-a1",
+			"Nothing changed since generation 1 on chain wt-a1; nothing uploaded. Restore elsewhere with: atomic snapshots restore --chain wt-a1 --into <empty-folder>",
 		);
 	});
 
