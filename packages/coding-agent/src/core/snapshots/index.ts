@@ -184,5 +184,6 @@ export {
 	type SnapshotStatusReport,
 	type SnapshotStorageKind,
 	toSnapshotError,
+	UNUSABLE_STORAGE_ERROR_CODES,
 	type WorktreeImageFormat,
 } from "./types.js";

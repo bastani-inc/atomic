@@ -68,6 +68,18 @@ export type SnapshotErrorCode =
 	| "no-space"
 	| "io";
 
+/** Storage problems that mean nothing can be saved until the storage settings change. */
+export const UNUSABLE_STORAGE_ERROR_CODES: ReadonlySet<string> = new Set<SnapshotErrorCode>([
+	"no-storage",
+	"bad-storage-url",
+	"credentials-missing",
+	"credentials-invalid",
+	"credentials-expired",
+	"access-denied",
+	"storage-not-found",
+	"request-rejected",
+]);
+
 export type SnapshotChainConflictDetail = "head-missing" | "head-advanced";
 
 export interface SnapshotErrorInit {

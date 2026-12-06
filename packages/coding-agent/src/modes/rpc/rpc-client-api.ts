@@ -251,7 +251,7 @@ export abstract class RpcClientApi {
 		readonly credential?: import("../../core/snapshot-storage/types.js").SnapshotCredential;
 		readonly scope?: "global" | "project";
 		readonly persist?: boolean;
-	}): Promise<import("./rpc-types.ts").RpcSnapshotsState> {
+	}): Promise<import("./rpc-types.ts").RpcSetSnapshotsResult> {
 		return this.data(
 			await this.request({
 				type: "set_snapshots",

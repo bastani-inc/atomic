@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+	chmodSync,
 	closeSync,
 	copyFileSync,
 	existsSync,
@@ -488,6 +489,42 @@ describe("snapshots turned on without usable storage save nothing", () => {
 			`Requested: on (${globalLabel(ws)}) · Storage: invalid (bad-storage-url) · Snapshots: off, nothing is being saved`,
 		);
 	});
+
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"set_snapshots checks the storage it turns on, and storage that refuses writes is reported and not active",
+		async () => {
+			const ws = newWorkspace("atomic-r2-rpc-check-");
+			const { session } = await openSession(ws, { on: false } as unknown as SnapshotSdkOptions);
+			const handler = rpcHandlerFor(ws, session);
+
+			const usable = await handler({ id: "a", type: "set_snapshots", on: true, storage: ws.storageUrl } as never);
+			assert.ok(usable?.success && usable.command === "set_snapshots", JSON.stringify(usable));
+			const ok = usable.data as SwitchReport & { check?: { ok: boolean; code?: string } };
+			assert.equal(ok.active, true);
+			assert.equal(ok.check?.ok, true, JSON.stringify(ok.check));
+
+			const readOnly = join(ws.root, "read-only");
+			mkdirSync(readOnly);
+			chmodSync(readOnly, 0o555);
+			try {
+				const refused = await handler({
+					id: "b",
+					type: "set_snapshots",
+					storage: pathToFileURL(join(readOnly, "snapshots")).href,
+				} as never);
+				assert.ok(refused?.success && refused.command === "set_snapshots", JSON.stringify(refused));
+				const data = refused.data as SwitchReport & { check?: { ok: boolean; code?: string; message: string } };
+				assert.equal(data.on, true);
+				assert.equal(data.active, false);
+				assert.equal(data.check?.ok, false);
+				assert.equal(data.check?.code, "access-denied");
+				assert.equal(data.configError?.code, "access-denied");
+				assert.equal(data.configError?.message, data.check?.message);
+			} finally {
+				chmodSync(readOnly, 0o755);
+			}
+		},
+	);
 
 	test("RPC get_state reports on and active separately, and set_snapshots on uses storage the host already gave the session", async () => {
 		const ws = newWorkspace("atomic-r2-rpc-");

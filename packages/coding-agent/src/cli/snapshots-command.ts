@@ -43,7 +43,12 @@ import {
 	snapshotHeadInternal,
 	snapshotStatusInternal,
 } from "../core/snapshots/index.js";
-import type { SnapshotBaseProgress, SnapshotErrorCode, SnapshotStatusReport } from "../core/snapshots/types.js";
+import {
+	type SnapshotBaseProgress,
+	type SnapshotErrorCode,
+	type SnapshotStatusReport,
+	UNUSABLE_STORAGE_ERROR_CODES,
+} from "../core/snapshots/types.js";
 import { projectTrust } from "../core/storage/storage-status.js";
 
 const HELP = `Usage:
@@ -158,20 +163,8 @@ function errorPayload(error: unknown): { readonly code: string; readonly message
 	};
 }
 
-/** Storage problems that mean nothing can be saved until the storage settings change. */
-const UNUSABLE_STORAGE_CODES: ReadonlySet<string> = new Set<SnapshotErrorCode>([
-	"no-storage",
-	"bad-storage-url",
-	"credentials-missing",
-	"credentials-invalid",
-	"credentials-expired",
-	"access-denied",
-	"storage-not-found",
-	"request-rejected",
-]);
-
 function isUnusableStorageCode(code: string | undefined): code is SnapshotErrorCode {
-	return code !== undefined && UNUSABLE_STORAGE_CODES.has(code);
+	return code !== undefined && UNUSABLE_STORAGE_ERROR_CODES.has(code);
 }
 
 /** Every key `atomic snapshots status --json` prints, so a missing value is an explicit `null`, never a missing key. */

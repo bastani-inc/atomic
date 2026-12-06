@@ -26,8 +26,11 @@ import { getSkillCatalog } from "../../core/skill-catalog.ts";
 import {
 	isSnapshotConfigError,
 	isSnapshotStoreError,
+	openSnapshotObjectStore,
+	probeSnapshotStorage,
 	SnapshotConfigError,
 	type SnapshotCredential,
+	toOpenSnapshotObjectStoreOptions,
 	validateHostCredential,
 } from "../../core/snapshot-storage/index.js";
 import {
@@ -39,8 +42,10 @@ import {
 	resolveEffectiveSnapshotsOnRequest,
 	resolveWorktreeStateDir,
 	rollbackSnapshot,
+	type SnapshotErrorCode,
 	type SnapshotSdkOptions,
 	toSnapshotError,
+	UNUSABLE_STORAGE_ERROR_CODES,
 } from "../../core/snapshots/index.js";
 import { firstHistoryCursor } from "../../core/storage/session/history-pages.js";
 import { SESSION_HISTORY_SCAN_ENTRIES } from "../../core/storage/session/types.js";
@@ -71,6 +76,7 @@ import type {
 	RpcPersistedModelDefaults,
 	RpcResponse,
 	RpcSessionState,
+	RpcSetSnapshotsResult,
 	RpcSlashCommand,
 	RpcSnapshotsState,
 } from "./rpc-types.ts";
@@ -128,6 +134,9 @@ const REMOVED_NO_OP_COMMANDS: ReadonlySet<string> = new Set([
 ]);
 
 /** The fields set_snapshots applies; any other field is refused rather than ignored. */
+/** How long `set_snapshots` waits for its storage check before it reports the storage as not answering. */
+const SET_SNAPSHOTS_CHECK_MS = 15_000;
+
 const SET_SNAPSHOTS_FIELDS: ReadonlySet<string> = new Set([
 	"id",
 	"type",
@@ -236,6 +245,48 @@ export function createRpcCommandHandler({
 			...(internal._snapshotsOptions !== undefined ? { sdk: internal._snapshotsOptions } : {}),
 			...(rpc !== undefined && Object.keys(rpc).length > 0 ? { rpc } : {}),
 		};
+	};
+	/**
+	 * Writes and reads back one test object in the session's snapshot storage, as `atomic snapshots status --check`
+	 * does, giving up after {@link SET_SNAPSHOTS_CHECK_MS}. A refusal that means nothing can be saved until the settings
+	 * change also marks the state inactive, with the reason in `configError`.
+	 */
+	const checkRpcSnapshotStorage = async (
+		session: AgentSession,
+		state: RpcSnapshotsState,
+	): Promise<RpcSetSnapshotsResult> => {
+		if (!state.active) return state;
+		let check: NonNullable<RpcSetSnapshotsResult["check"]>;
+		try {
+			const cfg = await resolveEffectiveSnapshotConfig({
+				...sessionSnapshotLayers(session, rpcSnapshotsOverride),
+				requireStorageWhenEnabled: false,
+			});
+			const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(cfg));
+			try {
+				const probe = await probeSnapshotStorage(store, { signal: AbortSignal.timeout(SET_SNAPSHOTS_CHECK_MS) });
+				check = {
+					ok: probe.ok,
+					...(probe.errorCode !== undefined ? { code: probe.errorCode } : {}),
+					message: probe.message,
+					latencyMs: probe.latencyMs,
+				};
+			} finally {
+				await store.close();
+			}
+		} catch (error) {
+			const failure = toSnapshotError(error);
+			check = { ok: false, code: failure.code, message: failure.message };
+		}
+		if (!check.ok && check.code !== undefined && UNUSABLE_STORAGE_ERROR_CODES.has(check.code)) {
+			return {
+				...state,
+				active: false,
+				configError: { code: check.code as SnapshotErrorCode, message: check.message },
+				check,
+			};
+		}
+		return { ...state, check };
 	};
 	const currentRpcSnapshotsState = async (session: AgentSession): Promise<RpcSnapshotsState> => {
 		const layers = sessionSnapshotLayers(session, rpcSnapshotsOverride);
@@ -926,7 +977,7 @@ export function createRpcCommandHandler({
 					session._setRuntimeSnapshotsOverride?.(
 						Object.keys(rpcSnapshotsOverride).length > 0 ? { ...rpcSnapshotsOverride } : undefined,
 					);
-					const nextState = await currentRpcSnapshotsState(session);
+					const nextState = await checkRpcSnapshotStorage(session, await currentRpcSnapshotsState(session));
 					return createRpcSuccessResponse(id, "set_snapshots", nextState);
 				} catch (error) {
 					if (isSnapshotError(error) || isSnapshotConfigError(error) || isSnapshotStoreError(error)) {

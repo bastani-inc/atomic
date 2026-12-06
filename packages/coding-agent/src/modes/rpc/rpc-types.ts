@@ -438,6 +438,21 @@ export interface RpcSnapshotsState {
 	};
 }
 
+/**
+ * What `set_snapshots` returns: the session's snapshot state, and, when snapshots are active, the result of writing and
+ * reading back one test object in the storage, as `atomic snapshots status --check` does.
+ */
+export interface RpcSetSnapshotsResult extends RpcSnapshotsState {
+	readonly check?: {
+		/** True when the test object was written and read back. */
+		readonly ok: boolean;
+		/** Why the check failed, such as `credentials-missing`, `access-denied`, `storage-not-found` or `unreachable`. */
+		readonly code?: string;
+		readonly message: string;
+		readonly latencyMs?: number;
+	};
+}
+
 export interface RpcSessionState {
 	model?: Model<Api>;
 	modelFallbackMessage?: string;
@@ -649,7 +664,7 @@ export type RpcResponse =
 	// Retry
 	| { id?: string; type: "response"; command: "set_auto_retry"; success: true }
 	| { id?: string; type: "response"; command: "abort_retry"; success: true }
-	| { id?: string; type: "response"; command: "set_snapshots"; success: true; data: RpcSnapshotsState }
+	| { id?: string; type: "response"; command: "set_snapshots"; success: true; data: RpcSetSnapshotsResult }
 	| {
 			id?: string;
 			type: "response";
