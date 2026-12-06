@@ -489,4 +489,44 @@ describe("debug records of the clearing", () => {
 			]);
 		});
 	});
+
+	test("in debug mode each failure of a session manager while the clearing starts is recorded, and starting it never throws", async () => {
+		await withDebugLog("ATOMIC_DEBUG", async (log) => {
+			const fail = (what: string) => () => {
+				throw new Error(what);
+			};
+			const shells = [
+				{ _disposed: false, sessionManager: { isPersisted: fail("persisted check failed") } },
+				{
+					_disposed: false,
+					sessionManager: {
+						isPersisted: () => true,
+						sweepLegacySnapshots: async () => ({ tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0 }),
+						getSessionId: () => "lookup",
+						getSessionStore: fail("store lookup failed"),
+					},
+				},
+				{
+					_disposed: false,
+					sessionManager: {
+						isPersisted: () => true,
+						sweepLegacySnapshots: () => Promise.reject(new Error("sweep failed")),
+						getSessionId: fail("id lookup failed"),
+						getSessionStore: fail("store lookup failed too"),
+					},
+				},
+				{ _disposed: false },
+			];
+			for (const shell of shells) assert.doesNotThrow(() => runLegacySweepAfterFirstPrompt(surface(shell)));
+			await waitFor(async () => (await recorded(log)).length === 5, "five failure records");
+
+			assert.deepEqual((await recorded(log)).map((record) => `${record.event}: ${record.data.message}`).sort(), [
+				"legacy-snapshot-background-sweep-failed: store lookup failed",
+				"legacy-snapshot-background-sweep-failed: store lookup failed too",
+				"legacy-snapshot-session-sweep-failed: Cannot read properties of undefined (reading 'isPersisted')",
+				"legacy-snapshot-session-sweep-failed: persisted check failed",
+				"legacy-snapshot-session-sweep-failed: sweep failed",
+			]);
+		});
+	});
 });

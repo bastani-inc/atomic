@@ -86,14 +86,38 @@ function scheduleStoreBackgroundSweep(store: SessionStore, delayMs = backgroundS
 	state.timer = timer;
 }
 
+/** The session id for a debug record, or undefined when even that lookup fails. */
+function sessionIdOf(session: AgentSessionInternalSurface): string | undefined {
+	try {
+		return session.sessionManager.getSessionId();
+	} catch {
+		return undefined;
+	}
+}
+
+function reportSessionSweepFailure(session: AgentSessionInternalSurface, error: unknown): void {
+	void reportDebugAsync("storage", "legacy-snapshot-session-sweep-failed", {
+		sessionId: sessionIdOf(session),
+		message: error instanceof Error ? error.message : String(error),
+	});
+}
+
 /**
  * Starts the lazy deletion of the session's legacy 0.10.31 snapshot entries once its first prompt has settled (never on
  * startup or open) as tracked background work the run does not wait for, then schedules an unref'd background pass over
  * the store that repeats until no old snapshot data is left. `cancelPendingLegacySweep` waits for it on dispose.
+ *
+ * The cleanup is housekeeping: it never throws into the run that settled and its tracked work never rejects, so a
+ * failure here can't fail a prompt or replace the prompt's own error. Failures go to the storage debug log.
  */
 export function runLegacySweepAfterFirstPrompt(session: AgentSessionInternalSurface): void {
 	if (session._disposed || triggeredSessions.has(session)) return;
-	if (!session.sessionManager.isPersisted()) return;
+	try {
+		if (!session.sessionManager.isPersisted()) return;
+	} catch (error) {
+		reportSessionSweepFailure(session, error);
+		return;
+	}
 	triggeredSessions.add(session);
 
 	const work = (async () => {
@@ -101,18 +125,20 @@ export function runLegacySweepAfterFirstPrompt(session: AgentSessionInternalSurf
 			const result = await session.sessionManager.sweepLegacySnapshots();
 			if (result && result.tombstonedEntries > 0) {
 				void reportDebugAsync("storage", "legacy-snapshot-session-sweep", {
-					sessionId: session.sessionManager.getSessionId(),
+					sessionId: sessionIdOf(session),
 					tombstonedEntries: result.tombstonedEntries,
 				});
 			}
 		} catch (error) {
-			void reportDebugAsync("storage", "legacy-snapshot-session-sweep-failed", {
-				sessionId: session.sessionManager.getSessionId(),
+			reportSessionSweepFailure(session, error);
+		}
+		if (session._disposed) return;
+		try {
+			scheduleStoreBackgroundSweep(session.sessionManager.getSessionStore());
+		} catch (error) {
+			void reportDebugAsync("storage", "legacy-snapshot-background-sweep-failed", {
 				message: error instanceof Error ? error.message : String(error),
 			});
-		}
-		if (!session._disposed) {
-			scheduleStoreBackgroundSweep(session.sessionManager.getSessionStore());
 		}
 	})().finally(() => {
 		if (inFlightSessionSweeps.get(session) === work) inFlightSessionSweeps.delete(session);
