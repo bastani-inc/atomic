@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, extname, join } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
 
@@ -187,6 +187,9 @@ describe("a save that committed but did not record it locally", () => {
 		const readId = "33333333-3333-4333-8333-333333333333";
 		const listing = join(env.stateDir, `background-listing-${readId}.json`);
 		writeFileSync(listing, JSON.stringify({ version: 1 }));
+		// Older than the age a sweep of leftover listings removes, so only a marker that names it keeps it.
+		const longAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+		utimesSync(listing, longAgo, longAgo);
 		for (const markerPath of [join(env.stateDir, "chain.json"), pendingSaveMarkerPath(env.stateDir)]) {
 			const marker = JSON.parse(readFileSync(markerPath, "utf8")) as Record<string, unknown>;
 			const backgroundListing = { snapshotId: marker.snapshotId, readId };
