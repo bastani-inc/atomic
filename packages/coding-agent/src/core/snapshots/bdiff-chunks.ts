@@ -47,7 +47,11 @@ function alignUp4096(n: number): number {
 	return Math.ceil(n / BLOCK_SIZE) * BLOCK_SIZE;
 }
 
-/** Runs `fn` over `items` with at most `concurrency` promises in flight, preserving input order. */
+/**
+ * Runs `fn` over `items` with at most `concurrency` promises in flight, preserving input order. After the first failure,
+ * or once `signal` aborts, it starts no new item and rejects with that failure only when the items in flight have
+ * settled, so a caller's cleanup (removing a temporary folder, closing a store) never races an item still running.
+ */
 export async function runBounded<T, R>(
 	items: readonly T[],
 	concurrency: number,
@@ -57,17 +61,23 @@ export async function runBounded<T, R>(
 	const results = new Array<R>(items.length);
 	const limit = Math.max(1, Math.min(concurrency, items.length || 1));
 	let nextIndex = 0;
+	let failure: { readonly error: unknown } | undefined;
 
 	const worker = async (): Promise<void> => {
-		for (;;) {
-			signal?.throwIfAborted();
+		while (failure === undefined) {
 			const idx = nextIndex++;
 			if (idx >= items.length) return;
-			results[idx] = await fn(items[idx]!, idx);
+			try {
+				signal?.throwIfAborted();
+				results[idx] = await fn(items[idx]!, idx);
+			} catch (error) {
+				failure ??= { error };
+			}
 		}
 	};
 
 	await Promise.all(Array.from({ length: limit }, () => worker()));
+	if (failure !== undefined) throw failure.error;
 	return results;
 }
 

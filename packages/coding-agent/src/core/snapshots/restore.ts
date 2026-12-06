@@ -2385,7 +2385,9 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 			ms: Math.round(performance.now() - started),
 		};
 	} finally {
-		if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+		// Windows refuses to remove a file another program still holds, such as an antivirus scan of a download that
+		// just finished: retry for about a second and a half before giving up.
+		if (tempDir) await rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
 		await targetStore.close().catch(() => {});
 		if (!sameStore) await sourceStore.close().catch(() => {});
 	}

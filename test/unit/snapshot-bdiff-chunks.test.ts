@@ -957,6 +957,22 @@ describe("bounded parallel map", () => {
 		assert.deepEqual(await runBounded([], 4, async () => 1), []);
 	});
 
+	test("after a failure, starts no new item and rejects only once the items in flight have settled", async () => {
+		const started: number[] = [];
+		const settled: number[] = [];
+		const run = runBounded([0, 1, 2, 3, 4, 5], 3, async (item) => {
+			started.push(item);
+			if (item === 0) throw new Error("item 0 failed");
+			// Items 1 and 2 are still running, as a download into a temporary folder would be.
+			await new Promise((resolve) => setTimeout(resolve, 30));
+			settled.push(item);
+			return item;
+		});
+		await assert.rejects(run, /item 0 failed/u);
+		assert.deepEqual(started, [0, 1, 2]);
+		assert.deepEqual(settled.sort(), [1, 2], "the caller's cleanup can't race an item still running");
+	});
+
 	test("stops taking new items once the signal aborts", async () => {
 		const controller = new AbortController();
 		const started: number[] = [];
