@@ -13,7 +13,6 @@ import {
 	handleForegroundInboundDelivery,
 } from "../../packages/intercom/foreground-detach-handoff.js";
 import { registerIntercomTool } from "../../packages/intercom/intercom-tool.js";
-import type { InboundMessageEntry } from "../../packages/intercom/intercom-utils.js";
 import {
 	PARENT_ASK_HANDOFF_REQUEST_EVENT,
 	type ParentAskHandoffRequest,
@@ -99,7 +98,7 @@ function fixture(kind: "intercom" | "supervisor", options: FixtureOptions = {}) 
 	}> = [];
 	const waiterCalls: Array<{ from: string; replyTo: string }> = [];
 	const appended: Array<{ customType: string; data: unknown }> = [];
-	const reported: InboundMessageEntry[] = [];
+	const reported: Array<{ from: SessionInfo; message: Message }> = [];
 	const emitter = new EventEmitter();
 	let connectCalls = 0;
 	let resolverCalls = 0;
@@ -200,7 +199,7 @@ function fixture(kind: "intercom" | "supervisor", options: FixtureOptions = {}) 
 			pi as never,
 			{
 				...common,
-				reportProgressUpdateOutcome: (entry: InboundMessageEntry) => reported.push(entry),
+				reportProgressUpdateOutcome: (from: SessionInfo, message: Message) => reported.push({ from, message }),
 				childOrchestratorMetadata: {
 					orchestratorTarget: "parent",
 					runId: "run",
@@ -792,15 +791,19 @@ describe("registered blocking intercom tools", () => {
 		assert.equal(returned.isError, false);
 		assert.equal(
 			returned.content[0]?.text,
-			"Progress update sent to supervisor parent. Its session has not confirmed saving it yet; if it does not arrive as sent, a message here says so.",
+			"Progress update sent to supervisor parent. Its session has not confirmed saving it yet; if it does not arrive as sent while this session is open, a message here says so.",
 		);
 		assert.equal(busy.reported.length, 0);
 		uncertain.release();
 		await vi.waitFor(() => assert.equal(busy.reported.length, 1));
 		const [report] = busy.reported;
-		assert.equal(report!.heading, "Your progress update to parent did not arrive as sent");
-		assert.match(report!.bodyText, /> Halfway/);
-		assert.match(report!.bodyText, /Message to "parent": outcome unknown, it may still arrive\./);
+		assert.equal(report!.from.id, "parent-id");
+		// Delivery feedback, with the whole card in the message the inbox saves.
+		assert.match(report!.message.replyError ?? "", /^Message to "parent": outcome unknown, it may still arrive\. /);
+		assert.equal(
+			report!.message.content.text,
+			`Your progress update to parent did not arrive as sent.\n\nUpdate:\n> Halfway\n\n${report!.message.replyError}`,
+		);
 		assert.deepEqual(busy.appended, [], "an update that may not have arrived is not recorded as sent");
 
 		// A late delivery is recorded as sent, and the subagent hears nothing more.

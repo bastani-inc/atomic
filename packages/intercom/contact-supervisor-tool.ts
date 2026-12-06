@@ -7,6 +7,7 @@ import {
   createContactSupervisorToolParameters,
 } from "./tool-metadata.js";
 import type { IntercomClient, SendResult } from "./broker/client.js";
+import type { Message, SessionInfo } from "./types.js";
 import { ReleasedReplyHandoff, type ReplyWait, type ReplyWaitAdmission } from "./reply-waiter.ts";
 import { prepareReleasedReplyWait, releasedReplyHandoffResult } from "./released-reply-wait.js";
 import { appendEntryUnlessReleased, contactSupervisorCallMayDetach } from "./detachable-calls.js";
@@ -21,7 +22,6 @@ import {
   formatSupervisorInterviewPayload,
   formatAttachments,
   getErrorMessage,
-  type InboundMessageEntry,
   parseStructuredSupervisorReply,
   toError,
   validateSupervisorInterviewRequest,
@@ -45,10 +45,11 @@ interface ContactSupervisorDeps {
 	 */
 	retrySupervisorAuthorization?: () => Promise<void>;
 	/**
-	 * Shows this subagent, as an arriving message, how a progress update it sent ended when the call returned before
-	 * the supervisor's session confirmed it: refused, or with an unknown outcome.
+	 * Shows this subagent, as an arriving message from its supervisor, how a progress update it sent ended when the call
+	 * returned before the supervisor's session confirmed it: refused, or with an unknown outcome. The message holds its
+	 * whole card, so a restart that shows it from the saved inbox shows the same card.
 	 */
-	reportProgressUpdateOutcome?: (entry: InboundMessageEntry) => void;
+	reportProgressUpdateOutcome?: (from: SessionInfo, message: Message) => void;
 }
 
 /**
@@ -58,19 +59,28 @@ interface ContactSupervisorDeps {
  */
 export const PROGRESS_UPDATE_ANSWER_WAIT_MS = 1_000;
 
-/** The message that tells a subagent how a progress update it sent ended, once that is known after its call returned. */
-function progressUpdateOutcomeEntry(
+/**
+ * The message that tells a subagent how a progress update it sent ended, once that is known after its call returned:
+ * delivery feedback (it names what it answers and why it failed), whose text quotes the update and says how it ended.
+ * Everything its card shows is in the message itself, which is what the inbox saves.
+ */
+export function progressUpdateOutcomeMessage(
   supervisor: { readonly id: string; readonly name: string },
-  entryId: string,
   update: string,
   outcome: string,
   now = Date.now(),
-): InboundMessageEntry {
+  id: string = randomUUID(),
+): { readonly from: SessionInfo; readonly message: Message } {
+  const quoted = update.split("\n").map((line) => `> ${line}`).join("\n");
   return {
     from: { id: supervisor.id, name: supervisor.name, cwd: "", model: "", pid: 0, startedAt: 0, lastActivity: now },
-    message: { id: `progress-update-outcome:${entryId}`, timestamp: now, content: { text: outcome } },
-    heading: `Your progress update to ${supervisor.name} did not arrive as sent`,
-    bodyText: `Update:\n${update.split("\n").map((line) => `> ${line}`).join("\n")}\n\n${outcome}`,
+    message: {
+      id: `progress-update-outcome:${id}`,
+      timestamp: now,
+      replyTo: `progress-update:${id}`,
+      replyError: outcome,
+      content: { text: `Your progress update to ${supervisor.name} did not arrive as sent.\n\nUpdate:\n${quoted}\n\n${outcome}` },
+    },
   };
 }
 
@@ -269,10 +279,10 @@ export function registerContactSupervisorTool(atomic: ExtensionAPI, deps: Contac
             if (answered === undefined) {
               // The broker has the update and waits for the supervisor's session to save it: the subagent goes on, and
               // hears only if it does not arrive as sent.
-              const report = (outcome: string) =>
-                deps.reportProgressUpdateOutcome?.(
-                  progressUpdateOutcomeEntry({ id: sendTo, name: metadata.orchestratorTarget }, randomUUID(), message, outcome),
-                );
+              const report = (outcome: string) => {
+                const feedback = progressUpdateOutcomeMessage({ id: sendTo, name: metadata.orchestratorTarget }, message, outcome);
+                deps.reportProgressUpdateOutcome?.(feedback.from, feedback.message);
+              };
               void sending.then(
                 async (result) => {
                   if (result.delivered || result.queued === true) {
@@ -287,7 +297,7 @@ export function registerContactSupervisorTool(atomic: ExtensionAPI, deps: Contac
               return {
                 content: [{
                   type: "text",
-                  text: `Progress update sent to supervisor ${metadata.orchestratorTarget}${unverifiedNote}. Its session has not confirmed saving it yet; if it does not arrive as sent, a message here says so.`,
+                  text: `Progress update sent to supervisor ${metadata.orchestratorTarget}${unverifiedNote}. Its session has not confirmed saving it yet; if it does not arrive as sent while this session is open, a message here says so.`,
                 }],
                 isError: false,
                 details: { delivered: false, pending: true },
