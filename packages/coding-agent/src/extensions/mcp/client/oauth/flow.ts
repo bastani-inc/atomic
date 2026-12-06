@@ -296,11 +296,33 @@ function credentialBinding(
 	};
 }
 
-/** The client authentication methods metadata advertises for its revocation endpoint (RFC 8414). */
+/**
+ * The client authentication methods metadata advertises for its revocation endpoint. Absent means the default of
+ * RFC 8414 §2, `client_secret_basic`; the token endpoint's methods don't carry over.
+ */
 function revocationAuthMethods(metadata: AuthorizationServerMetadata): { authMethods?: string[] } {
-	const methods =
-		metadata.revocation_endpoint_auth_methods_supported ?? metadata.token_endpoint_auth_methods_supported;
+	const methods = metadata.revocation_endpoint_auth_methods_supported;
 	return methods ? { authMethods: methods } : {};
+}
+
+/**
+ * How a client authenticates at a revocation endpoint that takes `methods` (absent: `client_secret_basic` only).
+ * A client without a secret sends its `client_id`. `undefined` when the endpoint takes none of the methods that
+ * a client secret can use, so nothing should be sent.
+ */
+function revocationAuthMethod(
+	client: OAuthClientInformationMixed,
+	methods: string[] | undefined,
+): ClientAuthMethod | undefined {
+	if (!client.client_secret) return "none";
+	const supported = methods ?? ["client_secret_basic"];
+	if (supported.includes("client_secret_basic")) return "client_secret_basic";
+	if (supported.includes("client_secret_post")) return "client_secret_post";
+	return undefined;
+}
+
+function unsupportedRevocationAuth(methods: string[] | undefined): string {
+	return `the revocation endpoint takes only ${(methods ?? []).join(", ") || "no"} client authentication, which Atomic doesn't use with a client secret, so nothing was sent`;
 }
 
 /**
@@ -512,7 +534,10 @@ export interface RevocationRequestOptions {
 	token: string;
 	tokenTypeHint: "refresh_token" | "access_token";
 	clientInformation: OAuthClientInformationMixed;
-	/** Client authentication methods the revocation endpoint takes, as its metadata advertises them. */
+	/**
+	 * Client authentication methods the revocation endpoint takes, as its metadata advertises them
+	 * (`revocation_endpoint_auth_methods_supported`); absent means `client_secret_basic`.
+	 */
 	authMethods?: string[];
 	fetch?: McpFetch;
 	signal?: AbortSignal;
@@ -526,12 +551,9 @@ export async function revokeToken(endpoint: string | URL, options: RevocationReq
 	const url = secureEndpoint(endpoint);
 	const headers = new Headers({ Accept: "application/json", "content-type": "application/x-www-form-urlencoded" });
 	const params = new URLSearchParams({ token: options.token, token_type_hint: options.tokenTypeHint });
-	applyClientAuthentication(
-		selectClientAuthMethod(options.clientInformation, options.authMethods ?? []),
-		options.clientInformation,
-		headers,
-		params,
-	);
+	const method = revocationAuthMethod(options.clientInformation, options.authMethods);
+	if (!method) throw new Error(unsupportedRevocationAuth(options.authMethods));
+	applyClientAuthentication(method, options.clientInformation, headers, params);
 	const secrets: string[] = [options.token];
 	if (options.clientInformation.client_secret) secrets.push(options.clientInformation.client_secret);
 	headers.forEach((value, name) => {
@@ -573,9 +595,10 @@ export async function revokeToken(endpoint: string | URL, options: RevocationReq
 				: code;
 		throw new OAuthError(code, redactOAuthErrorText(description, allSecrets), undefined, response.status);
 	}
+	// Only the status line: the body of a failed answer can be a whole error page.
 	throw new OAuthError(
 		"server_error",
-		`HTTP ${response.status}: ${redactOAuthErrorText(text, allSecrets)}`,
+		`HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ""}`,
 		undefined,
 		response.status,
 	);
@@ -648,6 +671,9 @@ export async function revokeStoredGrant(options: {
 		revocation = current.revocation;
 	}
 	if (!revocation) return { outcome: "not-offered", issuer };
+	// Nothing is sent when the client can't authenticate the way the endpoint takes.
+	if (!revocationAuthMethod(client, revocation.authMethods))
+		return { outcome: "failed", issuer, reason: unsupportedRevocationAuth(revocation.authMethods) };
 	const endpoint = revocation.endpoint;
 	const request = {
 		clientInformation: client,

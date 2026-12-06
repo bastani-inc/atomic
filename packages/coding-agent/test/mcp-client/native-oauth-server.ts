@@ -58,6 +58,7 @@ export async function startOAuthMcpServer(
 		authorization: string | null;
 	}[] = [];
 	let revocationAuthMethods: string[] | undefined;
+	let tokenAuthMethods = ["none"];
 	let acceptOther: ((token: string) => boolean) | undefined;
 
 	const issueTokens = () => {
@@ -132,7 +133,7 @@ export async function startOAuthMcpServer(
 					registration_endpoint: `${origin}/register`,
 					response_types_supported: ["code"],
 					code_challenge_methods_supported: ["S256"],
-					token_endpoint_auth_methods_supported: ["none"],
+					token_endpoint_auth_methods_supported: tokenAuthMethods,
 					...(revocation ? { revocation_endpoint: `${origin}/revoke` } : {}),
 					...(revocationAuthMethods ? { revocation_endpoint_auth_methods_supported: revocationAuthMethods } : {}),
 				});
@@ -265,6 +266,10 @@ export async function startOAuthMcpServer(
 		 */
 		offerRevocation: (mode: RevocationMode | undefined) => {
 			revocation = mode;
+		},
+		/** The client authentication methods the metadata advertises for its token endpoint (`none` by default). */
+		acceptTokenAuth: (methods: string[]) => {
+			tokenAuthMethods = methods;
 		},
 		/** The client authentication methods the metadata advertises for its revocation endpoint. */
 		acceptRevocationAuth: (methods: string[] | undefined) => {

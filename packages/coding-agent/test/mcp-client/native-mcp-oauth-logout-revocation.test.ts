@@ -53,6 +53,7 @@ describe("atomic mcp logout revokes the sign-in at the authorization server (#72
 			clientId?: string;
 			clientSecret?: string;
 			revocationAuth?: string[];
+			tokenAuth?: string[];
 		} = {},
 	) {
 		const server = await startOAuthMcpServer();
@@ -67,6 +68,7 @@ describe("atomic mcp logout revokes the sign-in at the authorization server (#72
 			);
 		if (options.configuredMetadata) server.offerRevocation("ok");
 		server.acceptRevocationAuth(options.revocationAuth);
+		if (options.tokenAuth) server.acceptTokenAuth(options.tokenAuth);
 		const oauth: Record<string, string> = {
 			...(options.configuredMetadata
 				? { authServerMetadataUrl: `${new URL(server.url).origin}/custom-metadata.json` }
@@ -125,7 +127,7 @@ describe("atomic mcp logout revokes the sign-in at the authorization server (#72
 		assert.equal(result.stdout, "");
 		assert.equal(
 			result.stderr,
-			`Signed out of MCP server "issues", but ${origin} didn't revoke the sign-in (HTTP 503: Service Unavailable), so it may stay valid there until it expires. To end it now, revoke Atomic's access in your account settings at ${origin}.`,
+			`Signed out of MCP server "issues", but ${origin} didn't revoke the sign-in (HTTP 503 Service Unavailable), so it may stay valid there until it expires. To end it now, revoke Atomic's access in your account settings at ${origin}.`,
 		);
 		assert.equal(server.revocations.length, 1);
 		assert.equal(server.refreshTokens.has("refresh-1"), true);
@@ -243,6 +245,41 @@ describe("atomic mcp logout revokes the sign-in at the authorization server (#72
 				{ clientId: "confidential", clientSecret: "s3cret", authorization: null },
 			],
 		);
+	});
+
+	it("authenticates with Basic at a revocation endpoint that names no methods, whatever the token endpoint takes", async () => {
+		const { server, run } = await signedIn({
+			clientId: "confidential",
+			clientSecret: "s3cret",
+			tokenAuth: ["client_secret_post"],
+		});
+		server.offerRevocation("ok");
+		const result = await run(["logout", "issues"]);
+		assert.match(result.stdout, /and revoked its sign-in/);
+		const basic = `Basic ${Buffer.from("confidential:s3cret").toString("base64")}`;
+		assert.deepEqual(
+			server.revocations.map(({ clientSecret, authorization }) => ({ clientSecret, authorization })),
+			[
+				{ clientSecret: null, authorization: basic },
+				{ clientSecret: null, authorization: basic },
+			],
+		);
+	});
+
+	it("sends nothing to a revocation endpoint that takes no method the client's secret can use", async () => {
+		const { server, origin, run, stored } = await signedIn({
+			clientId: "confidential",
+			clientSecret: "s3cret",
+			revocationAuth: ["private_key_jwt"],
+		});
+		server.offerRevocation("ok");
+		const result = await run(["logout", "issues"]);
+		assert.equal(
+			result.stderr,
+			`Signed out of MCP server "issues", but ${origin} didn't revoke the sign-in (the revocation endpoint takes only private_key_jwt client authentication, which Atomic doesn't use with a client secret, so nothing was sent), so it may stay valid there until it expires. To end it now, revoke Atomic's access in your account settings at ${origin}.`,
+		);
+		assert.deepEqual(server.revocations, []);
+		assert.equal(stored(), undefined);
 	});
 
 	it("says the access token may keep working when the server revokes only refresh tokens", async () => {
