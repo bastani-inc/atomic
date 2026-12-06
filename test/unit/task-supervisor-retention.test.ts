@@ -573,3 +573,24 @@ test("one drain of many events, evictions and admissions leaves the records a fr
 		await h.close();
 	}
 });
+
+test("a read-only watcher is never woken, while a normal one is (#7111)", async () => {
+	const actor = new native.TaskSupervisor();
+	const scope: native.OwnerScope = { kind: "session", sessionId: randomUUID() };
+	const owner = ok(actor.openTaskOwner(actor.bindHostSession(scope), scope));
+	let readOnlyWakes = 0;
+	let normalWakes = 0;
+	const reader = ok(actor.watchOwnerTasks(owner, () => readOnlyWakes++, undefined, true));
+	const normal = ok(actor.watchOwnerTasks(owner, () => normalWakes++));
+	try {
+		finishNative(actor, owner, "finished");
+		// Several of the native wake loop's 10 ms polls, with nothing draining either watcher.
+		for (let wait = 0; wait < 20 && normalWakes === 0; wait++) await sleep(OWNER_POLL_PASS_MS);
+		await sleep(OWNER_POLL_PASS_MS);
+		assert.ok(normalWakes > 0, "a normal watcher is woken to drain");
+		assert.equal(readOnlyWakes, 0, "a read-only watcher, read only when asked, is never woken");
+	} finally {
+		actor.disposeSubscription(reader.lease);
+		actor.disposeSubscription(normal.lease);
+	}
+});

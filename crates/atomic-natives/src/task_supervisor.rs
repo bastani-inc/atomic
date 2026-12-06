@@ -595,7 +595,7 @@ impl NapiTaskSupervisor {
 	/// The callback wakes a drain. The host must also keep one bounded reconciliation poll
 	/// until disposal/owner closure: an oversized evicted event has no authentic wake payload.
 	/// A finished task is evicted only after every watcher processed it, except one opened with `readOnly`: such a
-	/// watcher, read only when its host asks, never keeps finished tasks past the retention.
+	/// watcher, read only when its host asks, never keeps finished tasks past the retention and never calls `callback`.
 	#[napi(ts_return_type = "{ok:true,value:NativeTaskSubscription}|{ok:false,error:TaskFailure}")]
 	pub fn watch_owner_tasks(
 		&self,
@@ -607,8 +607,12 @@ impl NapiTaskSupervisor {
 	) -> DoorValue<NativeTaskSubscription> {
 		DoorValue((|| {
 			self.check(&env, "EnvironmentClosing")?;
-			let (lease, snapshot) = self.actor.watch_with(owner, cursor, read_only != Some(true))?;
-			spawn_subscription(&self.actor, lease.clone(), callback);
+			let read_only = read_only == Some(true);
+			let (lease, snapshot) = self.actor.watch_with(owner, cursor, !read_only)?;
+			// Nothing drains a read-only watcher on a wake: waking it would repeat the same event every poll (#7111).
+			if !read_only {
+				spawn_subscription(&self.actor, lease.clone(), callback);
+			}
 			Ok(NativeTaskSubscription { lease, cursor: snapshot.cursor.clone(), snapshot })
 		})())
 	}
