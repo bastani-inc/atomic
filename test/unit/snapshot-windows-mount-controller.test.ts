@@ -1,15 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import {
-	existsSync,
-	mkdirSync,
-	mkdtempSync,
-	readFileSync,
-	realpathSync,
-	rmSync,
-	symlinkSync,
-	writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, test } from "vitest";
@@ -131,6 +122,14 @@ function powershellRuns(w: World): number {
 	return w.standIn.callsTo("powershell.exe").length;
 }
 
+/**
+ * How many runs of one kind of script there were, by the helper class each loads: `AtomicWorktreeVolume` for a
+ * detach, `AtomicMountPoint` for preparing, attaching at or checking a folder.
+ */
+function scriptsRun(w: World, helperClass: string): number {
+	return w.standIn.callsTo("Add-Type").filter(([loaded]) => loaded === helperClass).length;
+}
+
 async function rejection(promise: Promise<unknown>): Promise<Error & { code?: string; retryable?: boolean }> {
 	try {
 		await promise;
@@ -200,18 +199,22 @@ controllerTest("mounting a worktree image with the built-in Windows controller",
 		assert.deepEqual(folderPaths(w), [VOLUME, `${w.mountPoint}\\`]);
 	});
 
-	test("an image that already carries its chain's identity is attached with one PowerShell run", async () => {
-		const w = world();
-		await assignWorktreeImageIdentity({ imagePath: w.image, format: "vhdx-ntfs", chain: "chain-b" });
-		const before = sha256(w.image);
-		const own = await readVhdxIdentity(w.image);
-		w.standIn.update((model) => knowImage(model, w.image, dataGuid(own)));
+	test("an image that already carries its chain's identity is attached without asking Windows about it first", async () => {
+		const mounts = [];
+		for (const chain of ["chain-b", undefined]) {
+			const w = world();
+			await assignWorktreeImageIdentity({ imagePath: w.image, format: "vhdx-ntfs", chain: "chain-b" });
+			const before = sha256(w.image);
+			const own = await readVhdxIdentity(w.image);
+			w.standIn.update((model) => knowImage(model, w.image, dataGuid(own)));
 
-		await w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs", chain: "chain-b" });
+			await w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs", chain });
 
-		assert.equal(sha256(w.image), before);
-		assert.equal(powershellRuns(w), 1);
-		assert.deepEqual(w.standIn.read().attached, [w.image]);
+			assert.equal(sha256(w.image), before);
+			assert.deepEqual(w.standIn.read().attached, [w.image]);
+			mounts.push(powershellRuns(w));
+		}
+		assert.equal(mounts[0], mounts[1], "as many PowerShell runs as a mount that names no chain");
 	});
 
 	test("without a chain, attaches the image with the identity it carries", async () => {
@@ -237,7 +240,7 @@ controllerTest("mounting a worktree image with the built-in Windows controller",
 		assert.deepEqual(folderPaths(w), [VOLUME, `${w.mountPoint}\\`]);
 	});
 
-	test("creates a missing mount folder, with its parents, without asking PowerShell", async () => {
+	test("creates a missing mount folder, with its parents, without the PowerShell that prepares a folder", async () => {
 		const w = world();
 		const own = await readVhdxIdentity(w.image);
 		const nested = join(w.dir, "work", "trees", "repo");
@@ -246,7 +249,7 @@ controllerTest("mounting a worktree image with the built-in Windows controller",
 		await w.controller.prepareMountPoint!(nested);
 
 		assert.ok(existsSync(nested));
-		assert.equal(powershellRuns(w), 0);
+		assert.deepEqual(scriptsRun(w, "AtomicMountPoint"), 0);
 	});
 
 	test("refuses a second copy of a chain's image while the first is attached, and attaches nothing", async () => {
@@ -344,12 +347,26 @@ controllerTest("mounting a worktree image with the built-in Windows controller",
 		);
 	});
 
-	test("refuses to mount at a link that isn't a volume mount point", async () => {
+	/**
+	 * A folder Windows shows as a reparse point that Node can neither see nor create (`target`, as for a volume mount
+	 * point whose volume is gone), so the PowerShell that prepares a folder decides. Linux can't make one: the folder sits
+	 * under a file, which stops Node, and the stand-in answers for its reparse point.
+	 */
+	function reparsePointNodeCantSee(w: World, target: string): string {
+		const blocker = join(w.dir, "blocker");
+		writeFileSync(blocker, "");
+		const folder = join(blocker, "wt");
+		w.standIn.update((model) => {
+			model.staleMountPoints[`${folder}\\`] = target;
+		});
+		return folder;
+	}
+
+	test("refuses to mount at a reparse point that isn't a volume mount point", async () => {
 		const w = world();
 		const own = await readVhdxIdentity(w.image);
-		const link = join(w.dir, "link");
-		symlinkSync(join(w.dir, "gone"), link);
 		w.standIn.update((model) => knowImage(model, w.image, dataGuid(own)));
+		const link = reparsePointNodeCantSee(w, "");
 
 		const error = await rejection(w.controller.mount({ imagePath: w.image, mountPoint: link, format: "vhdx-ntfs" }));
 
@@ -363,13 +380,9 @@ controllerTest("mounting a worktree image with the built-in Windows controller",
 		assert.deepEqual(w.standIn.callsTo("Mount-DiskImage"), []);
 	});
 
-	test("names where a link leads when it isn't a volume mount point", async () => {
+	test("names where a reparse point leads when it isn't a volume mount point", async () => {
 		const w = world();
-		const link = join(w.dir, "link");
-		symlinkSync(join(w.dir, "gone"), link);
-		w.standIn.update((model) => {
-			model.staleMountPoints[`${link}\\`] = "\\??\\C:\\elsewhere";
-		});
+		const link = reparsePointNodeCantSee(w, "\\??\\C:\\elsewhere");
 
 		const error = await rejection(w.controller.prepareMountPoint!(link));
 
@@ -381,14 +394,12 @@ controllerTest("mounting a worktree image with the built-in Windows controller",
 
 	test("reports a mount folder it couldn't make ready with what PowerShell said", async () => {
 		const w = world();
-		const link = join(w.dir, "stale");
-		symlinkSync(join(w.dir, "gone"), link);
+		const stale = reparsePointNodeCantSee(w, "\\??\\Volume{33333333-aaaa-bbbb-cccc-000000000003}\\");
 		w.standIn.update((model) => {
-			model.staleMountPoints[`${link}\\`] = "\\??\\Volume{33333333-aaaa-bbbb-cccc-000000000003}\\";
 			model.fail["AtomicMountPoint.Remove"] = "refused";
 		});
 
-		const error = await rejection(w.controller.prepareMountPoint!(link));
+		const error = await rejection(w.controller.prepareMountPoint!(stale));
 
 		assert.ok(isSnapshotError(error));
 		assert.equal(error.code, "io");
@@ -396,7 +407,7 @@ controllerTest("mounting a worktree image with the built-in Windows controller",
 		assert.match(
 			error.message,
 			new RegExp(
-				`^Failed to prepare the mount folder "${escapeRegExp(link)}": .*Could not remove the mount point of a missing volume at ${escapeRegExp(link)}\\\\$`,
+				`^Failed to prepare the mount folder "${escapeRegExp(stale)}": .*Could not remove the mount point of a missing volume at ${escapeRegExp(stale)}\\\\$`,
 				"u",
 			),
 		);
@@ -550,7 +561,7 @@ controllerTest("detaching a worktree image with the built-in Windows controller"
 		});
 
 		assert.deepEqual(outcome, { forcedWhileInUse: ["pwsh.exe (pid 31)"] });
-		assert.equal(powershellRuns(w), 2);
+		assert.equal(scriptsRun(w, "AtomicWorktreeVolume"), 2, "the first detach and the forced one");
 	});
 
 	test("refuses when any other program uses the worktree too", async () => {
@@ -570,7 +581,7 @@ controllerTest("detaching a worktree image with the built-in Windows controller"
 
 		assert.match(error.message, /using the folder: pwsh\.exe \(pid 31\), editor\.exe \(pid 40\)\. Stop them/u);
 		assert.deepEqual(w.standIn.read().attached, [w.image]);
-		assert.equal(powershellRuns(w), 1);
+		assert.equal(scriptsRun(w, "AtomicWorktreeVolume"), 1, "no forced detach");
 	});
 
 	test("refuses when Windows names nobody, even with processes the caller lets go", async () => {
@@ -616,7 +627,7 @@ controllerTest("detaching a worktree image with the built-in Windows controller"
 
 		assert.deepEqual(outcome, { forcedWhileInUse: ["editor.exe (pid 40)"] });
 		assert.deepEqual(w.standIn.read().attached, []);
-		assert.equal(powershellRuns(w), 1);
+		assert.equal(scriptsRun(w, "AtomicWorktreeVolume"), 1, "one detach");
 	});
 
 	test("says nothing was saved when another program opens the image file during the detach, and names it", async () => {

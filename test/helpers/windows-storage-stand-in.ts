@@ -42,7 +42,11 @@ export interface WindowsStorageModel {
 	/** Image paths that are attached. */
 	attached: string[];
 	disks: FakeDisk[];
-	/** Folder (with a trailing backslash) → the reparse target of a volume mount point left there, for folders that are mount points without a present volume. */
+	/**
+	 * Folder (with a trailing backslash) → the target of a reparse point there: a volume mount point whose volume is
+	 * gone (`\\??\\Volume{…}\\`), or another kind of link. Windows shows the folder as a reparse point; Linux can't make
+	 * one, so the stand-in answers for it.
+	 */
 	staleMountPoints: Record<string, string>;
 	/** Processes `Get-CimInstance Win32_Process` lists. */
 	processes: { ProcessId: number; Name: string; ExecutablePath: string }[];
@@ -230,7 +234,16 @@ function global:diskpart.exe {
   $global:LASTEXITCODE = $s.diskpartExit
   $s.diskpartOutput
 }
-function global:Add-Type { [CmdletBinding()] param([string]$TypeDefinition) }
+function global:Add-Type {
+  [CmdletBinding()] param([string]$TypeDefinition)
+  $class = [regex]::Match($TypeDefinition, 'public static class (\w+)').Groups[1].Value
+  Write-FakeCall 'Add-Type' @($class)
+}
+function global:Get-FakeAttributes([string]$path) {
+  $s = Read-FakeState
+  if ($s.staleMountPoints.ContainsKey($path + '\')) { return [System.IO.FileAttributes]::ReparsePoint -bor [System.IO.FileAttributes]::Directory }
+  return [System.IO.File]::GetAttributes($path)
+}
 function global:Start-Sleep { [CmdletBinding()] param([int]$Milliseconds, [int]$Seconds) }
 class AtomicMountPoint {
   static [string] VolumeAt([string]$folder) {
@@ -309,9 +322,16 @@ export const pwshExecutable: string | undefined = (() => {
 	return undefined;
 })();
 
-/** Rewrites the Administrator check and the SID lookup for the model to answer; the rest runs as written. */
+/** What the stand-in answers in place of Windows: the Administrator check, the SID, and a folder's attributes. */
+const SCRIPT_REWRITES: readonly (readonly [string, string])[] = [
+	[ADMIN_CHECK, "((Read-FakeState).admin)"],
+	[CURRENT_SID, `'${STAND_IN_SID}'`],
+	["[System.IO.File]::GetAttributes(", "(Get-FakeAttributes "],
+];
+
+/** Rewrites what the model answers in place of Windows (`SCRIPT_REWRITES`); the rest runs as written. */
 export function standInScript(script: string): string {
-	return script.replaceAll(ADMIN_CHECK, "((Read-FakeState).admin)").replaceAll(CURRENT_SID, `'${STAND_IN_SID}'`);
+	return SCRIPT_REWRITES.reduce((text, [from, to]) => text.replaceAll(from, to), script);
 }
 
 /** How long one PowerShell run of a script may take before the test fails, instead of waiting for its own deadline. */
@@ -413,9 +433,8 @@ export function installPowerShellShim(standIn: WindowsStorageStandIn): () => voi
 			"const args = process.argv.slice(2);",
 			`appendFileSync(${JSON.stringify(standIn.logFile)}, "powershell.exe\\n");`,
 			'const script = args[args.indexOf("-Command") + 1];',
-			`const ADMIN_CHECK = ${JSON.stringify(ADMIN_CHECK)};`,
-			`const CURRENT_SID = ${JSON.stringify(CURRENT_SID)};`,
-			`const patched = script.replaceAll(ADMIN_CHECK, "((Read-FakeState).admin)").replaceAll(CURRENT_SID, ${JSON.stringify(`'${STAND_IN_SID}'`)});`,
+			`const rewrites = ${JSON.stringify(SCRIPT_REWRITES)};`,
+			"const patched = rewrites.reduce((text, [from, to]) => text.replaceAll(from, to), script);",
 			`const res = spawnSync(${JSON.stringify(pwshExecutable)}, ["-NoProfile", "-NonInteractive", "-Command", \`. '${standIn.preludeFile}'; \${patched}\`], { stdio: "inherit", env: { ...process.env, ...${JSON.stringify(standIn.env)} }, timeout: ${POWERSHELL_RUN_TIMEOUT_MS} });`,
 			`if (res.error) { process.stderr.write("PowerShell 7 didn't finish the script within ${POWERSHELL_RUN_TIMEOUT_MS / 1000} s or couldn't start: " + res.error.message + "\\n"); process.exit(1); }`,
 			"process.exit(res.status ?? 1);",
