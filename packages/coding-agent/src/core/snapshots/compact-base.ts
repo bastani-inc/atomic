@@ -111,7 +111,7 @@ class CompactBaseWriter {
 		this.source = source;
 	}
 
-	async take(piece: Buffer): Promise<void> {
+	async write(piece: Buffer): Promise<void> {
 		this.consumed += piece.byteLength;
 		if (this.consumed > this.maxRawBytes) {
 			throw corrupt(`${this.source} holds more than the ${this.maxRawBytes} bytes its record allows.`);
@@ -218,7 +218,7 @@ class WriteFailure extends Error {
 async function streamCompact(
 	compactPath: string,
 	zstd: boolean,
-	take: (piece: Buffer) => Promise<void>,
+	write: (piece: Buffer) => Promise<void>,
 	signal: AbortSignal | undefined,
 ): Promise<void> {
 	if (zstd) {
@@ -229,7 +229,7 @@ async function streamCompact(
 				params: { [zlibConstants.ZSTD_d_windowLogMax]: ZSTD_DECOMPRESS_WINDOW_LOG_MAX },
 			}),
 			async (pieces: AsyncIterable<Buffer>) => {
-				for await (const piece of pieces) await take(piece);
+				for await (const piece of pieces) await write(piece);
 			},
 			...(signal ? [{ signal }] : []),
 		);
@@ -243,7 +243,7 @@ async function streamCompact(
 			signal?.throwIfAborted();
 			const { bytesRead } = await file.read(buffer, 0, buffer.byteLength, position);
 			if (bytesRead === 0) return;
-			await take(buffer.subarray(0, bytesRead));
+			await write(buffer.subarray(0, bytesRead));
 			position += bytesRead;
 		}
 	} finally {
@@ -294,7 +294,7 @@ export async function writeImageFromCompactBase(
 				options.encoding === "bdiff+zstd",
 				async (piece) => {
 					try {
-						await writer.take(piece);
+						await writer.write(piece);
 					} catch (error) {
 						throw error instanceof SnapshotError ? error : new WriteFailure(error);
 					}
