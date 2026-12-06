@@ -896,8 +896,11 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 		readonly denyExitCode?: number;
 		/** A file that holds the folder's rules across runs: `/deny` adds the deny to it, `/save` reads it. */
 		readonly rulesFile?: string;
-		/** The partitions Windows lists while a volume is mounted at the folder: each one's disk and access paths. */
-		readonly partitions?: readonly { readonly disk: number; readonly paths: readonly string[] }[];
+		/**
+		 * The partitions Windows lists while a volume is mounted at the folder: each one's disk and access paths (`null` for
+		 * none, as for a disk's reserved partition).
+		 */
+		readonly partitions?: readonly { readonly disk: number; readonly paths: readonly string[] | null }[];
 		/** The volume mountvol reads from the folder while one is mounted there, or `null` for none. */
 		readonly volume?: string | null;
 	}) => {
@@ -908,7 +911,7 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 			`$global:looks = @(${options.kinds.map((kind) => `'${kind}'`).join(", ")})`,
 			"$global:look = 0",
 			"function Get-Item { $kind = $global:looks[[Math]::Min($global:look, $global:looks.Count - 1)]; $global:look++; [pscustomobject]@{ Attributes = $(if ($kind -eq 'folder') { [System.IO.FileAttributes]'Directory' } elseif ($kind -eq 'file') { [System.IO.FileAttributes]'Archive' } else { [System.IO.FileAttributes]'Directory, ReparsePoint' }) } }",
-			`function Get-Partition { $kind = $global:looks[[Math]::Max(0, [Math]::Min($global:look - 1, $global:looks.Count - 1))]; if ($kind -eq 'mounted') { ${(options.partitions ?? [{ disk: 3, paths: [`${folder}\\`, "\\\\?\\Volume{v}\\"] }]).map((partition) => `[pscustomobject]@{ DiskNumber = ${partition.disk}; PartitionNumber = 2; AccessPaths = @(${partition.paths.map((path) => `'${path}'`).join(", ")}) }`).join("; ")} } }`,
+			`function Get-Partition { $kind = $global:looks[[Math]::Max(0, [Math]::Min($global:look - 1, $global:looks.Count - 1))]; if ($kind -eq 'mounted') { ${(options.partitions ?? [{ disk: 3, paths: [`${folder}\\`, "\\\\?\\Volume{v}\\"] }]).map((partition) => `[pscustomobject]@{ DiskNumber = ${partition.disk}; PartitionNumber = ${partition.paths === null ? 1 : 2}; AccessPaths = ${partition.paths === null ? "$null" : `@(${partition.paths.map((path) => `'${path}'`).join(", ")})`} }`).join("; ")} } }`,
 			`function mountvol.exe { $kind = $global:looks[[Math]::Max(0, [Math]::Min($global:look - 1, $global:looks.Count - 1))]; $volume = '${options.volume === undefined ? "\\\\?\\Volume{v}\\" : (options.volume ?? "")}'; if ($kind -eq 'mounted' -and $volume) { '    ' + $volume } else { Write-Error 'The file or directory is not a reparse point.' } }`,
 			`function Get-Disk { [pscustomobject]@{ Location = '${options.mountedDisk ?? "C:\\images\\wt.vhdx"}' } }`,
 			`function icacls.exe { Add-Content -LiteralPath '${callsLog}' -Value ($args -join ' '); $global:LASTEXITCODE = 0; $rules = $(if ('${options.rulesFile ?? ""}') { Get-Content -Raw -LiteralPath '${options.rulesFile ?? ""}' } else { '${options.rules}' }); if ($args -contains '/deny') { if (${options.denyExitCode ?? 0} -ne 0) { Write-Error 'Access is denied.'; $global:LASTEXITCODE = ${options.denyExitCode ?? 0}; return }; if ('${options.rulesFile ?? ""}') { Set-Content -NoNewline -LiteralPath '${options.rulesFile ?? ""}' -Value ($rules -replace '^D:([A-Z]*)', 'D:$1(D;OICI;0x6;;;WD)') } }; $i = [array]::IndexOf($args, '/save'); if ($i -ge 0) { Set-Content -LiteralPath $args[$i + 1] -Encoding Unicode -Value ("repo` +
@@ -1088,6 +1091,20 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 		assert.equal(own(["C:\\work\\repo\\"], "c:/IMAGES/WT.vhdx"), "DENIED", "the image's path spelled another way");
 	});
 
+	test("a partition Windows lists without access paths, as a disk's reserved one, doesn't end the search", () => {
+		// Each GPT disk, the worktree's own image too, lists its reserved partition first, with no access paths at all.
+		const { answer } = run({
+			kinds: ["mounted"],
+			rules: everyoneDenied,
+			image: "C:\\images\\wt.vhdx",
+			partitions: [
+				{ disk: 4, paths: null },
+				{ disk: 4, paths: ["C:\\work\\repo\\", "\\\\?\\Volume{v}\\"] },
+			],
+		});
+		assert.equal(answer, "DENIED");
+	});
+
 	test("a folder Windows still lists for a partition, but that shows no volume now, is a link", () => {
 		const { answer, icacls } = run({
 			kinds: ["mounted"],
@@ -1147,8 +1164,9 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 	test.skipIf(process.platform === "win32")(
 		"detaching a plain worktree and mounting it again, as a save does, finds nothing to report",
 		async () => {
-			// The worktree's own volume is mounted at W, and Windows lists that folder spelled another way (`\` and
-			// capitals). The script itself runs, with stand-ins for what it asks Windows that follow the mount.
+			// The worktree's own volume is mounted at W. Windows lists the image's reserved partition first, with no access
+			// paths, and the folder spelled another way (`\` and capitals). The script itself runs, with stand-ins for what
+			// it asks Windows that follow the mount.
 			const dir = makeTempDir();
 			const mountPoint = join(dir, "wt");
 			mkdirSync(mountPoint);
@@ -1162,7 +1180,7 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 				join(fakeBin, "standins.ps1"),
 				[
 					`function Get-Item { [pscustomobject]@{ Attributes = $(if (${mounted}) { [System.IO.FileAttributes]'Directory, ReparsePoint' } else { [System.IO.FileAttributes]'Directory' }) } }`,
-					`function Get-Partition { if (${mounted}) { [pscustomobject]@{ DiskNumber = 3; AccessPaths = @('${mountPoint.replaceAll("/", "\\").toUpperCase()}\\', '\\\\?\\Volume{v}\\') } } }`,
+					`function Get-Partition { if (${mounted}) { [pscustomobject]@{ DiskNumber = 3; PartitionNumber = 1; AccessPaths = $null }; [pscustomobject]@{ DiskNumber = 3; PartitionNumber = 2; AccessPaths = @('${mountPoint.replaceAll("/", "\\").toUpperCase()}\\', '\\\\?\\Volume{v}\\') } } }`,
 					`function mountvol.exe { if (${mounted}) { '    \\\\?\\Volume{v}\\' } else { Write-Error 'The file or directory is not a reparse point.' } }`,
 					`function Get-Disk { [pscustomobject]@{ Location = '${imagePath}' } }`,
 					`function icacls.exe { $global:LASTEXITCODE = 0; $r = Get-Content -Raw -LiteralPath '${rules}'; if ($args -contains '/deny' -and $r -notmatch '\\(D;OICI;0x6;;;WD\\)') { Set-Content -NoNewline -LiteralPath '${rules}' -Value ($r -replace '^D:([A-Z]*)', 'D:$1(D;OICI;0x6;;;WD)') }; $i = [array]::IndexOf($args, '/save'); if ($i -ge 0) { Set-Content -LiteralPath $args[$i + 1] -Encoding Unicode -Value ("wt\`r\`n" + $r) } }`,
