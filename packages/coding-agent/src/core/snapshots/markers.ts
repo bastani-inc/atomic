@@ -384,7 +384,14 @@ export async function tempOwnerName(): Promise<string> {
  * when the process that made them ran on this machine in this process ID space and is no longer running. Entries made
  * elsewhere, or named without an owner tag, are never removed: their process can't be judged from here.
  */
-export async function sweepStalePidTempEntries(dir: string, prefix: string | readonly string[]): Promise<void> {
+export async function sweepStalePidTempEntries(
+	dir: string,
+	prefix: string | readonly string[],
+	options: {
+		/** Leaves a stale entry in place when it answers true, for example while a volume is still mounted in it. */
+		readonly keep?: (path: string) => Promise<boolean>;
+	} = {},
+): Promise<void> {
 	const prefixes = typeof prefix === "string" ? [prefix] : prefix;
 	let names: string[];
 	try {
@@ -400,6 +407,7 @@ export async function sweepStalePidTempEntries(dir: string, prefix: string | rea
 		if (!match || match[2] !== tag) continue;
 		const pid = Number(match[1]);
 		if (isProcessAlive(pid)) continue;
+		if (options.keep !== undefined && (await options.keep(join(dir, name)))) continue;
 		await rm(join(dir, name), { recursive: true, force: true }).catch(() => {});
 	}
 }
