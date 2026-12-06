@@ -191,9 +191,18 @@ describe("local snapshot store under slow writers and failing file calls", () =>
 				faults.readFile = undefined;
 				await firstRead.hold();
 			};
-			const first = store.compareAndSwapHead(chainId, chainHead(2, "first"), { expectedHeadGeneration: 1 });
+			// Each write's outcome is recorded as it settles: the waiting one can be refused at its next lock attempt, as soon
+			// as the root is replaced, before the first one is released and the test looks at either.
+			const outcome = (write: Promise<unknown>) =>
+				write.then(
+					(value) => ({ refused: false as const, value }),
+					(error: unknown) => ({ refused: true as const, error }),
+				);
+			const first = outcome(store.compareAndSwapHead(chainId, chainHead(2, "first"), { expectedHeadGeneration: 1 }));
 			await firstRead.reached;
-			const second = store.compareAndSwapHead(chainId, chainHead(2, "second"), { expectedHeadGeneration: 1 });
+			const second = outcome(
+				store.compareAndSwapHead(chainId, chainHead(2, "second"), { expectedHeadGeneration: 1 }),
+			);
 			await new Promise((resolve) => setTimeout(resolve, 100));
 			await rename(rootDir, join(tempDir, "store-moved"));
 			await symlink(outside, rootDir, "junction");
@@ -201,8 +210,10 @@ describe("local snapshot store under slow writers and failing file calls", () =>
 
 			const isReplacedRoot = (error: unknown): boolean =>
 				error instanceof SnapshotStoreError && error.code === "unreachable" && !error.retryable;
-			await assert.rejects(first, isReplacedRoot);
-			await assert.rejects(second, isReplacedRoot);
+			for (const settled of [await first, await second]) {
+				assert.equal(settled.refused, true, "a write under the replaced root is refused");
+				assert.ok(settled.refused && isReplacedRoot(settled.error), String(settled.refused && settled.error));
+			}
 			assert.equal(await readFile(join(outside, "heads", `${chainId}.json`), "utf8"), planted);
 			assert.match(await readFile(join(tempDir, "store-moved", "heads", `${chainId}.json`), "utf8"), /"seed"/u);
 		},
