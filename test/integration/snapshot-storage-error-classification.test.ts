@@ -1422,7 +1422,9 @@ describe("snapshot storage error classification", () => {
 				assert.equal(cause.errorCode, code);
 			}
 			for (const code of ["", "InternalError", "authenticationfailed", "CanaryCode"]) {
-				assert.equal(refusalCause("S3", 400, code).message, "S3 answered HTTP 400", code);
+				const cause = refusalCause("S3", 400, code) as Error & { errorCode?: string };
+				assert.equal(cause.message, "S3 answered HTTP 400", code);
+				assert.equal(cause.errorCode, undefined, code);
 			}
 		});
 	});
