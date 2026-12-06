@@ -43,6 +43,8 @@ import {
 	buildSessionIndex,
 	buildSessionProjection,
 	buildSessionTree,
+	collectContextEdits,
+	extendModelProjection,
 	getBranchPath,
 	getLatestCompactionBoundaryEntry,
 	isLeafMoveEntry,
@@ -526,6 +528,34 @@ function vouchedFromForResumeAxis(
 	return seq < tailFrom ? 1 : tailFrom;
 }
 
+/** A model projection of the active leaf and the held history it was projected from. */
+interface HeldModelProjection {
+	/** How many held entries there were. */
+	readonly length: number;
+	readonly header: FileEntry | undefined;
+	readonly leafId: string;
+	readonly sessionId: string;
+	readonly recovery: SessionRecoveryState | undefined;
+	/** Whether a context edit on the branch changes a row its reader sees. */
+	readonly visible: boolean;
+	/** Entries a context edit on the branch targets. */
+	readonly editedIds: ReadonlySet<string>;
+	readonly projection: SessionProjection;
+}
+
+/**
+ * A projection whose lists and model record are its own, so a caller's changes to them never reach the one held. The
+ * messages are the session's, as a projection's messages of saved entries always were.
+ */
+function copyProjection(projection: SessionProjection): SessionProjection {
+	return {
+		...projection,
+		entries: projection.entries.map((entry) => ({ ...entry, messages: entry.messages.slice() })),
+		messages: projection.messages.slice(),
+		model: projection.model && { ...projection.model },
+	};
+}
+
 /** An in-memory session tree whose mutations await the backing store. */
 export class SessionManager {
 	private sessionId = "";
@@ -555,6 +585,11 @@ export class SessionManager {
 	private contextEdits = 0;
 	/** Whether a retained row at this leaf differs between the transcript and model projections. */
 	private projectedEdits: { leafId: string | null; visible: boolean } | undefined;
+	/**
+	 * The last model projection of the active leaf, to extend after appends, by the held entries it was projected from.
+	 * Replacing the held entries, as a reload or a released window does, lets it go with them.
+	 */
+	private readonly modelProjections = new WeakMap<readonly FileEntry[], HeldModelProjection>();
 	private leafId: string | null = null;
 	private historyIndex = this.newHistoryIndex();
 	private warnedHistoryLinksFor: string | undefined;
@@ -2745,6 +2780,24 @@ export class SessionManager {
 
 	/** Project the current leaf and its compaction boundary. Transcript rows keep the content shown before model-only edits. */
 	buildSessionProjection(purpose: "model" | "transcript" = "model", leafId = this.leafId): SessionProjection {
+		return this.projectBranch(purpose, leafId, false);
+	}
+
+	/**
+	 * @internal The model projection of the active leaf for the session's next request, extended from the previous
+	 * request's when entries were only appended since. Its lists are the caller's own, but the messages it made rather
+	 * than took from an entry (cards, summaries, edited messages) are the same objects from one request to the next,
+	 * so the work done on them carries over: a caller must not change them. A public read
+	 * (`buildSessionProjection`) makes them anew.
+	 */
+	buildRequestProjection(): SessionProjection {
+		return this.projectBranch("model", this.leafId, this.leafId !== null);
+	}
+
+	/** The projection of `leafId`; `held` reads and keeps the model projection the next request extends. */
+	private projectBranch(purpose: "model" | "transcript", leafId: string | null, held: boolean): SessionProjection {
+		const extended = held ? this.extendHeldModelProjection() : undefined;
+		if (extended) return extended;
 		let visible = false;
 		const projection = buildSessionProjection(
 			this.getEntries(),
@@ -2759,7 +2812,54 @@ export class SessionManager {
 			this.recoveryState,
 		);
 		if (leafId === this.leafId) this.projectedEdits = { leafId, visible };
+		if (held && leafId !== null) {
+			this.modelProjections.set(this.fileEntries, {
+				length: this.fileEntries.length,
+				header: this.fileEntries[0],
+				leafId,
+				sessionId: this.sessionId,
+				recovery: this.recoveryState,
+				visible,
+				editedIds: new Set(this.contextEdits > 0 ? collectContextEdits(this.activeBranch() ?? []).keys() : []),
+				projection: copyProjection(projection),
+			});
+		}
 		return projection;
+	}
+
+	/**
+	 * The model projection of the active leaf, from the one held for an earlier leaf when the history since then only
+	 * appended entries along the branch to the current leaf. Projecting the whole branch again for every request costs
+	 * time in the length of the conversation; this costs what was appended. Undefined when the history changed any
+	 * other way (a reload, a released window, a move to another entry, a changed recovery record) or an appended entry
+	 * changes what earlier entries contribute.
+	 */
+	private extendHeldModelProjection(): SessionProjection | undefined {
+		const entries = this.fileEntries;
+		const held = this.modelProjections.get(entries);
+		if (
+			held === undefined ||
+			held.length > entries.length ||
+			held.header !== entries[0] ||
+			held.sessionId !== this.sessionId ||
+			held.recovery !== this.recoveryState
+		)
+			return undefined;
+		const appended: SessionEntry[] = [];
+		let leafId = held.leafId;
+		for (let index = held.length; index < entries.length; index++) {
+			const entry = entries[index] as SessionEntry;
+			if (entry.parentId !== leafId) return undefined;
+			appended.push(entry);
+			leafId = entry.id;
+		}
+		if (leafId !== this.leafId) return undefined;
+		const projection =
+			appended.length === 0 ? held.projection : extendModelProjection(held.projection, appended, held.editedIds);
+		if (!projection) return undefined;
+		this.modelProjections.set(entries, { ...held, length: entries.length, leafId, projection });
+		this.projectedEdits = { leafId, visible: held.visible };
+		return copyProjection(projection);
 	}
 
 	/**

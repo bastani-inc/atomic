@@ -68,6 +68,7 @@ import {
 import {
 	convertToLlm,
 	convertToLlmWithForkBoundaries,
+	LlmConversion,
 	repairOrphanToolResults,
 	withImagesBlocked,
 } from "./messages.ts";
@@ -689,12 +690,14 @@ async function constructAgentSession(
 	let cacheCheckpoint = restoredCacheCheckpoint(existingMessages);
 	/** The provider message each input message of the latest conversion became, by input position. */
 	let convertedRows: readonly (Message | undefined)[] | undefined;
+	// Each request converts what the previous one did not.
+	const conversion = new LlmConversion();
 	const convertRecordingRows = (messages: AgentMessage[]): Message[] =>
 		cacheCheckpoint
-			? convertToLlmWithForkBoundaries(messages, (normalized) => {
+			? conversion.convert(messages, (normalized) => {
 					convertedRows = normalized;
 				})
-			: convertToLlm(messages);
+			: conversion.convert(messages);
 
 	let convertForRequest = convertRecordingRows;
 	if (openingPair) {
