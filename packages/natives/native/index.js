@@ -905,6 +905,7 @@ module.exports.blockdiffProbe = nativeBinding.blockdiffProbe
 module.exports.blockdiffVerifySegmentHashes = nativeBinding.blockdiffVerifySegmentHashes
 module.exports.blockdiffView = nativeBinding.blockdiffView
 module.exports.CancelCause = nativeBinding.CancelCause
+module.exports.clearAccessList = nativeBinding.clearAccessList
 module.exports.cloneFile = nativeBinding.cloneFile
 module.exports.closeNativeFd = nativeBinding.closeNativeFd
 module.exports.CommandOutputSink = nativeBinding.CommandOutputSink

@@ -48,6 +48,7 @@ const EXPECTED_NATIVE_EXPORTS = [
 	"blockdiffProbe",
 	"blockdiffVerifySegmentHashes",
 	"blockdiffView",
+	"clearAccessList",
 	"cloneFile",
 	"closeNativeFd",
 	"containProcessTree",

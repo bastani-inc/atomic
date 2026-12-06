@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
@@ -295,6 +295,20 @@ describe.skipIf(process.platform !== "linux")("snapshot state folders on Linux f
 				`other accounts can write the overlay layer folder "${join(base, "lower")}" behind it (mode 0777)`,
 			),
 			error.message,
+		);
+		assert.deepEqual(readdirSync(merged), []);
+	});
+
+	test("on a host, a layer named through a link is checked where the link leads", async () => {
+		const base = tempRoot();
+		for (const layer of ["real-lower", "upper", "work"]) mkdirSync(join(base, layer), { mode: 0o700 });
+		chmodSync(join(base, "real-lower"), 0o777);
+		symlinkSync(join(base, "real-lower"), join(base, "lower"));
+		const merged = overlayAt(base, { lower: join(base, "lower"), upper: join(base, "upper") });
+		const imageDir = join(merged, "images");
+		await refusalNaming(
+			writeChainMarker(worktreeStateDir(imageDir, WORKTREE_ID), marker(imageDir)),
+			`other accounts can write the overlay layer folder "${join(base, "real-lower")}" behind it (mode 0777)`,
 		);
 		assert.deepEqual(readdirSync(merged), []);
 	});

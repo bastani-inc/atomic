@@ -513,6 +513,17 @@ const LOCAL_DISK_FIX =
 const MACOS_FILE_SYSTEMS = new Set(["apfs", "hfs"]);
 const WINDOWS_FILE_SYSTEMS = new Set(["NTFS", "ReFS"]);
 
+/** Removes every access control entry of a folder this process just made, through Atomic's native module. */
+async function clearAccessList(folder: string): Promise<void> {
+	const binding = createModuleRequire(import.meta.url)("@bastani/atomic-natives") as {
+		clearAccessList?: (path: string) => Promise<void>;
+	};
+	if (typeof binding.clearAccessList !== "function") {
+		throw new Error("this build of Atomic can't clear a folder's access control list; reinstall Atomic");
+	}
+	await binding.clearAccessList(folder);
+}
+
 interface NativeFileSystemBinding {
 	fileSystemOf?: (path: string) => Promise<{ name: string; local: boolean; ignoresOwnership?: boolean }>;
 }
@@ -654,14 +665,35 @@ async function overlayLayerRefusal(
 	const inside = join(mount.root, relative(mount.mountPoint, real));
 	for (const layer of mount.layers) {
 		if (!isAbsolute(layer)) continue;
+		// The layer as its path leads here now, links followed. A path that leads nowhere here (a container's, or a link
+		// to nothing) is not visible: the merged folder's own permissions are what can be checked.
+		let resolvedLayer: string;
 		try {
-			if (!(await lstat(layer)).isDirectory()) continue;
-		} catch {
-			continue;
+			resolvedLayer = await realpath(layer);
+			if (!(await lstat(resolvedLayer)).isDirectory()) continue;
+		} catch (error) {
+			if (errorCode(error) === "ENOENT") continue;
+			return cannotCheck(path, layer, error);
+		}
+		// Named through links: every folder and link on the way as written must be stable too, so nobody else can point
+		// the path elsewhere.
+		if (resolvedLayer !== layer) {
+			for (let above = layer; ; above = dirname(above)) {
+				let st: Stats;
+				try {
+					st = await lstat(above);
+				} catch (error) {
+					return cannotCheck(path, above, error);
+				}
+				const which = `the folder "${above}" on the way to an overlay layer behind it`;
+				const refusal = await posixFolderAboveRefusal(path, above, st, which, checking);
+				if (refusal !== undefined) return refusal;
+				if (dirname(above) === above) break;
+			}
 		}
 		let missing = false;
 		let first = true;
-		for (let counterpart = resolve(join(layer, inside)); ; counterpart = dirname(counterpart)) {
+		for (let counterpart = resolve(join(resolvedLayer, inside)); ; counterpart = dirname(counterpart)) {
 			let st: Stats | undefined;
 			try {
 				st = await lstat(counterpart);
@@ -824,8 +856,9 @@ async function restrictWindowsFolder(path: string): Promise<void> {
 }
 
 /**
- * Creates `folder`, which must not exist yet, private to this account inside an existing folder, and checks it as a
- * state folder is checked (`assertPrivateStateFolder`: owner, ACL entries, and every folder above it). Fails with the
+ * Creates `folder`, which must not exist yet, private to this account inside an existing folder, with no access
+ * control entry of its own (none taken from the folder it is in), and checks it as a state folder is checked
+ * (`assertPrivateStateFolder`: owner, ACL entries, and every folder above it). Fails with the
  * `mkdir` error, `EEXIST` included, when it can't create the folder itself, and then changes nothing. When the folder
  * it created fails the check, it is removed only while it is still empty, and nothing inside it is ever removed.
  */
@@ -834,6 +867,14 @@ export async function createPrivateFolder(folder: string): Promise<void> {
 	await mkdir(path, { mode: PRIVATE_FOLDER_MODE });
 	try {
 		if (process.platform === "win32") await restrictWindowsFolder(path);
+		// A new folder takes access control entries from the folder it is made in (a Linux default ACL, macOS
+		// inheritable entries), and one that only lets another account search it is enough to open a file inside: drop
+		// them all, so only the folder's mode decides.
+		else if (process.platform === "linux" || process.platform === "darwin") {
+			await clearAccessList(path).catch((error: unknown) => {
+				throw cannotCheck(path, path, error instanceof Error ? error.message : error);
+			});
+		}
 		if (!(await assertPrivateStateFolder(path))) throw cannotCheck(path, path, "ENOENT");
 	} catch (error) {
 		await rmdir(path).catch(() => {});

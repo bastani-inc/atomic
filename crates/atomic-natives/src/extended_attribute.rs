@@ -18,6 +18,32 @@ pub async fn has_extended_attribute(path: String, name: String) -> napi::Result<
 		.map_err(|error| napi::Error::new(napi::Status::GenericFailure, error.to_string()))?
 }
 
+/// Removes every access control entry of the folder at `path` (a link is not followed), which the caller just made,
+/// and checks none is left, so only its mode decides who can reach what is inside it: on Linux its access and default
+/// ACLs, on macOS its extended ACL. A new folder takes entries from the folder it is made in, and one that only lets
+/// another account search it is enough to open a file inside whose mode allows it. Runs on a worker thread. Throws when
+/// an entry can't be removed, and on Windows.
+#[napi(js_name = "clearAccessList")]
+pub async fn clear_access_list(path: String) -> napi::Result<()> {
+	napi::tokio::task::spawn_blocking(move || clear_access_list_now(&path))
+		.await
+		.map_err(|error| napi::Error::new(napi::Status::GenericFailure, error.to_string()))?
+}
+
+#[cfg(unix)]
+fn clear_access_list_now(path: &str) -> napi::Result<()> {
+	blockdiff::clear_access_list(std::path::Path::new(path))
+		.map_err(|error| napi::Error::new(napi::Status::GenericFailure, format!("{path}: {error}")))
+}
+
+#[cfg(not(unix))]
+fn clear_access_list_now(_path: &str) -> napi::Result<()> {
+	Err(napi::Error::new(
+		napi::Status::GenericFailure,
+		"clearAccessList is only supported on Linux and macOS",
+	))
+}
+
 #[cfg(target_os = "linux")]
 fn extended_attribute_present(path: &str, name: &str) -> napi::Result<bool> {
 	let path = std::ffi::CString::new(path)

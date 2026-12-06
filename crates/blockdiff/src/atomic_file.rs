@@ -413,9 +413,12 @@ fn create_staging(folder: &Path, tag: &str, pid: u32) -> Result<PathBuf, Blockdi
 				));
 			},
 		}
-		// The umask can only take bits away: set exactly 0700, then check the folder is this account's own.
+		// The umask can only take bits away: set exactly 0700, drop any access control entry the folder took from the
+		// one it is in (one that only lets another account search it is enough to open a file inside), then check the
+		// folder is this account's own.
 		let checked = (|| -> io::Result<()> {
 			std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700))?;
+			crate::output_folder::clear_access_list(&candidate)?;
 			let st = std::fs::symlink_metadata(&candidate)?;
 			if !st.file_type().is_dir() || st.uid() != me || st.mode() & 0o7777 != 0o700 {
 				return Err(io::Error::other("it is not a private folder of this account"));
@@ -980,5 +983,98 @@ mod tests {
 		}
 		assert_eq!(std::fs::read_dir(&extra).unwrap().count(), 2);
 		assert_eq!(std::fs::read(victim.join("apply.tmp")).unwrap(), b"yours");
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_staging_folder_drops_the_access_control_entries_it_would_take_from_its_folder() {
+		use std::ffi::CString;
+		use std::os::unix::ffi::OsStrExt;
+
+		// A default ACL that lets another user search what is made in the folder, but not write the folder itself.
+		let folder = Folder::new("staging-acl", 0o700);
+		let mut acl = 2u32.to_le_bytes().to_vec();
+		for (tag, perm, id) in [
+			(0x01u16, 7u16, u32::MAX),
+			(0x02, 5, 65534),
+			(0x04, 0, u32::MAX),
+			(0x10, 5, u32::MAX),
+			(0x20, 0, u32::MAX),
+		] {
+			acl.extend_from_slice(&tag.to_le_bytes());
+			acl.extend_from_slice(&perm.to_le_bytes());
+			acl.extend_from_slice(&id.to_le_bytes());
+		}
+		let c_path = CString::new(folder.0.as_os_str().as_bytes()).unwrap();
+		// SAFETY: both strings are NUL-terminated and `acl` holds `acl.len()` bytes.
+		let set = unsafe {
+			libc::setxattr(
+				c_path.as_ptr(),
+				c"system.posix_acl_default".as_ptr(),
+				acl.as_ptr().cast(),
+				acl.len(),
+				0,
+			)
+		};
+		if set != 0 {
+			eprintln!(
+				"skipped: {} keeps no ACLs ({})",
+				folder.0.display(),
+				io::Error::last_os_error()
+			);
+			return;
+		}
+		let temp = TempOutput::create_named_next_to(&folder.0.join("out.img"), "apply").unwrap();
+		let staging = temp.path().parent().unwrap();
+		let has = |name: &str| {
+			let c_staging = CString::new(staging.as_os_str().as_bytes()).unwrap();
+			let c_name = CString::new(name).unwrap();
+			// SAFETY: both strings are NUL-terminated; a null buffer of size 0 asks only for the size.
+			unsafe {
+				libc::lgetxattr(c_staging.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0) >= 0
+			}
+		};
+		assert!(!has("system.posix_acl_access"), "the staging folder kept a named search entry");
+		assert!(!has("system.posix_acl_default"));
+	}
+
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_staging_folder_drops_the_access_control_entries_it_would_inherit_from_its_folder() {
+		use std::os::unix::fs::PermissionsExt;
+
+		// An inheritable entry that lets another account search what is made in the folder, but not change the folder.
+		let folder = Folder::new("staging-acl", 0o700);
+		let added = std::process::Command::new("/bin/chmod")
+			.arg("+a")
+			.arg("user:nobody allow search,list,file_inherit,directory_inherit")
+			.arg(&folder.0)
+			.status()
+			.unwrap();
+		assert!(added.success());
+		let temp = TempOutput::create_named_next_to(&folder.0.join("out.img"), "apply").unwrap();
+		assert_eq!(crate::output_folder::acl_entry_count(temp.path().parent().unwrap()).unwrap(), 0);
+		drop(temp);
+
+		// So does the folder an APFS clone of a base other accounts could write is made in.
+		let base = folder.0.join("base.img");
+		std::fs::write(&base, vec![3u8; 64 * 1024]).unwrap();
+		std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o666)).unwrap();
+		match TempOutput::clone_next_to(
+			&File::open(&base).unwrap(),
+			&folder.0.join("clone.img"),
+			"apply",
+		) {
+			Ok(clone) => {
+				assert_eq!(
+					crate::output_folder::acl_entry_count(clone.path().parent().unwrap()).unwrap(),
+					0
+				);
+			},
+			Err(BlockdiffError::Unsupported { .. }) => {
+				eprintln!("skipped the clone: this volume can't clone")
+			},
+			Err(err) => panic!("{err}"),
+		}
 	}
 }
