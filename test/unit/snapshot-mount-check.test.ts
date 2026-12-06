@@ -321,6 +321,32 @@ describe.skipIf(process.platform === "win32")("checking that this machine can mo
 		assert.ok(existsSync(attachedImage), "an image still attached, with an empty folder, isn't removed");
 	});
 
+	it("keeps a killed check's folder when it can't tell whether its image is attached, and says how to find out", async () => {
+		const dir = imageDir();
+		mkdirSync(dir, { recursive: true, mode: 0o700 });
+		const tag = (await tempOwnerName()).split("-")[1];
+		const dead = join(dir, `.atomic-mount-check-999999996-${tag}-mno`);
+		const deadImage = join(dead, `test${imageExtensionForFormat(platformImageFormat())}`);
+		mkdirSync(join(dead, "mnt"), { recursive: true });
+		writeFileSync(deadImage, "image");
+		// A controller that can't list the devices an image is attached as.
+		const { attachedDevices: _unused, ...noDeviceInfo } = recordingController().controller;
+		const result = await checkSnapshotMounting({ imageDir: dir, mountController: noDeviceInfo });
+		assert.equal(result.ok, true);
+		assert.ok(existsSync(deadImage), "its image isn't removed");
+		const find =
+			process.platform === "darwin"
+				? "Find it in `hdiutil info`"
+				: `Find it with \`losetup -j "?${escapeRegExp(deadImage)}"?\``;
+		assert.match(
+			result.message,
+			new RegExp(
+				`^Made, mounted and detached a test disk image in ".+"\\. A test image an earlier check left may still be attached \\(Atomic couldn't tell\\), so Atomic left "${escapeRegExp(dead)}" as it is\\. ${find}`,
+				"u",
+			),
+		);
+	});
+
 	it("doesn't try when a mount helper mounts the images on the host", async () => {
 		const dir = imageDir();
 		const result = await checkSnapshotMounting({ imageDir: dir, mountHelper: "/run/atomic-mount.sock" });
@@ -361,7 +387,13 @@ describe.skipIf(!canAttachLoop)("the Linux controller lists the loop devices an 
 			const controller = createDefaultMountController("linux");
 			assert.deepEqual(await controller.attachedDevices!(imagePath), [device]);
 			assert.equal(asRoot("losetup", ["-d", device]).status, 0);
-			assert.deepEqual(await controller.attachedDevices!(imagePath), []);
+			// The kernel lets go of a detached loop device's file shortly after `losetup -d` returns.
+			let devices = await controller.attachedDevices!(imagePath);
+			for (let waited = 0; devices.length > 0 && waited < 5000; waited += 100) {
+				await new Promise((done) => setTimeout(done, 100));
+				devices = await controller.attachedDevices!(imagePath);
+			}
+			assert.deepEqual(devices, []);
 		} finally {
 			asRoot("losetup", ["-d", device]);
 			rmSync(dir, { recursive: true, force: true });

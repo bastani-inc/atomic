@@ -107,7 +107,7 @@ async function settledAttachmentOf(
 }
 
 /** Where the test image still is, and the command that detaches it on this system, for a person to run. */
-function leftAttachedText(staging: Staging, attachment: Attachment): string {
+function leftAttachedText(staging: Staging, attachment: Attachment, which = "The test image"): string {
 	const sudo = process.getuid?.() === 0 ? "" : "sudo ";
 	const { folder, imagePath, mountPoint } = staging;
 	let where: string;
@@ -137,7 +137,7 @@ function leftAttachedText(staging: Staging, attachment: Attachment): string {
 					? `Find it in \`hdiutil info\` and detach it with \`hdiutil detach /dev/diskN\``
 					: `Find it with \`losetup -j ${quoteShellWord(imagePath)}\` and detach it with \`${sudo}losetup -d /dev/loopN\``;
 	}
-	return `The test image ${where}, so Atomic left "${folder}" as it is. ${fix}; the next check removes the folder.`;
+	return `${which} ${where}, so Atomic left "${folder}" as it is. ${fix}; the next check removes the folder.`;
 }
 
 interface Staging {
@@ -171,6 +171,7 @@ export async function checkSnapshotMounting(options: {
 	const controller = resolveMountController({ mountController: options.mountController });
 	const format = platformImageFormat();
 	let staging: Staging | undefined;
+	const earlierLeft: string[] = [];
 	// From the mount on, the image may be attached even when a step throws.
 	let attachTried = false;
 	let failure: SnapshotError | undefined;
@@ -186,10 +187,16 @@ export async function checkSnapshotMounting(options: {
 		}
 		await ensurePrivateStateFolder(options.imageDir);
 		const imageName = `test${imageExtensionForFormat(format)}`;
-		// A folder a killed check left may still hold a mounted or attached image: never walk it then.
+		// A folder a killed check left may still hold a mounted or attached image, or Atomic may not be able to tell:
+		// never walk it then, and say so.
 		await sweepStalePidTempEntries(options.imageDir, CHECK_PREFIX, {
-			keep: async (folder) =>
-				inUse(await attachmentOf(controller, join(folder, imageName), join(folder, "mnt"), true)),
+			keep: async (folder) => {
+				const earlier = { folder, imagePath: join(folder, imageName), mountPoint: join(folder, "mnt") };
+				const attachment = await attachmentOf(controller, earlier.imagePath, earlier.mountPoint, false);
+				if (!inUse(attachment)) return false;
+				earlierLeft.push(leftAttachedText(earlier, attachment, "A test image an earlier check left"));
+				return true;
+			},
 		});
 		const folder = await mkdtemp(join(options.imageDir, `${CHECK_PREFIX}${await tempOwnerName()}-`));
 		staging = {
@@ -226,16 +233,21 @@ export async function checkSnapshotMounting(options: {
 		await rm(staging.folder, { recursive: true, force: true }).catch(() => {});
 	const stillMounted = left !== undefined;
 
+	const earlierText = earlierLeft.map((text) => ` ${text}`).join("");
 	if (failure === undefined && !stillMounted) {
-		return { ok: true, ms: ms(), message: `Made, mounted and detached a test disk image in "${options.imageDir}".` };
+		return {
+			ok: true,
+			ms: ms(),
+			message: `Made, mounted and detached a test disk image in "${options.imageDir}".${earlierText}`,
+		};
 	}
-	const leftText = left !== undefined && staging !== undefined ? leftAttachedText(staging, left) : "";
+	const leftText = (left !== undefined && staging !== undefined ? leftAttachedText(staging, left) : "") + earlierText;
 	if (failure === undefined) {
 		return {
 			ok: false,
 			ms: ms(),
 			code: "io",
-			message: `Atomic can't detach worktree images here: the test image stayed in use after it was detached. ${leftText}`,
+			message: `Atomic can't detach worktree images here: the test image stayed in use after it was detached. ${leftText.trim()}`,
 		};
 	}
 	const fix =
@@ -250,6 +262,6 @@ export async function checkSnapshotMounting(options: {
 		ms: ms(),
 		code: failure.code,
 		// A command's error output can run over several lines; the check reports one.
-		message: `Atomic can't mount worktree images here: ${failure.message.replace(/\s*\n\s*/gu, " ")}${fix}${leftText ? ` ${leftText}` : ""}`,
+		message: `Atomic can't mount worktree images here: ${failure.message.replace(/\s*\n\s*/gu, " ")}${fix}${leftText ? ` ${leftText.trim()}` : ""}`,
 	};
 }

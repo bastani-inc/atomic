@@ -26,6 +26,14 @@ import {
 /** The AppArmor label this process seems to run under while a test sets it; otherwise the machine's own. */
 const appArmor = vi.hoisted(() => ({ label: undefined as string | undefined }));
 
+/**
+ * The loop devices /sys/block seems to list while a test sets them, each with what reading its backing file gives: a
+ * path, or the error code the read fails with.
+ */
+const sysBlock = vi.hoisted(() => ({
+	loops: undefined as Record<string, { path: string } | { code: string }> | undefined,
+}));
+
 // The commands run through fake tools, so the Linux controller's host check must see a host that can loop-mount images
 // (a loop device and CAP_SYS_ADMIN), whatever this machine or CI container has.
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -34,13 +42,25 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 		path === "/dev/loop-control"
 			? actual.lstat("/dev/null")
 			: (actual.lstat as (...args: unknown[]) => unknown)(path, ...rest)) as typeof actual.lstat;
+	const backingFile = (path: string): Promise<string> | undefined => {
+		const loop = /^\/sys\/block\/(loop\d+)\/loop\/backing_file$/u.exec(path)?.[1];
+		const entry = loop === undefined ? undefined : sysBlock.loops?.[loop];
+		if (entry === undefined) return undefined;
+		if ("path" in entry) return Promise.resolve(`${entry.path}\n`);
+		return Promise.reject(Object.assign(new Error(`${entry.code}: ${path}`), { code: entry.code }));
+	};
 	const readFile = ((path: Parameters<typeof actual.readFile>[0], ...rest: unknown[]) =>
 		path === "/proc/self/status"
 			? Promise.resolve("CapEff:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\n")
 			: path === "/proc/self/attr/apparmor/current" && appArmor.label !== undefined
 				? Promise.resolve(`${appArmor.label}\n`)
-				: (actual.readFile as (...args: unknown[]) => unknown)(path, ...rest)) as typeof actual.readFile;
-	return { ...actual, lstat, readFile };
+				: (backingFile(String(path)) ??
+					(actual.readFile as (...args: unknown[]) => unknown)(path, ...rest))) as typeof actual.readFile;
+	const readdir = ((path: Parameters<typeof actual.readdir>[0], ...rest: unknown[]) =>
+		path === "/sys/block" && sysBlock.loops !== undefined
+			? Promise.resolve(["sda", ...Object.keys(sysBlock.loops)])
+			: (actual.readdir as (...args: unknown[]) => unknown)(path, ...rest)) as typeof actual.readdir;
+	return { ...actual, lstat, readFile, readdir };
 });
 
 const tempDirs: string[] = [];
@@ -204,6 +224,32 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 			controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
 			snapshotErrorWith("io", `Failed to ${action}: exit 32`),
 		);
+	});
+
+	test("lists the loop devices an image is attached as, and can't tell when a backing file can't be read", async () => {
+		const controller = createDefaultMountController("linux");
+		const imagePath = join(makeTempDir(), "test.img");
+		writeFileSync(imagePath, "");
+		try {
+			sysBlock.loops = {
+				loop0: { path: "/other.img" },
+				loop3: { path: `${imagePath} (deleted)` },
+				loop4: { code: "ENOENT" },
+			};
+			assert.deepEqual(
+				await controller.attachedDevices!(imagePath),
+				["/dev/loop3"],
+				"an unbound loop device is skipped",
+			);
+			sysBlock.loops = { loop0: { path: "/other.img" }, loop4: { code: "ENOENT" } };
+			assert.deepEqual(await controller.attachedDevices!(imagePath), []);
+			for (const code of ["EACCES", "EIO"]) {
+				sysBlock.loops = { loop0: { path: "/other.img" }, loop5: { code } };
+				await assert.rejects(controller.attachedDevices!(imagePath), { code }, `${code} isn't "not attached"`);
+			}
+		} finally {
+			sysBlock.loops = undefined;
+		}
 	});
 
 	test("in a container, a loop mount its setup blocks is a privileges refusal that gives the exact flags", async () => {

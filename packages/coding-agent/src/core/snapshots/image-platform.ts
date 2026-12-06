@@ -1856,13 +1856,21 @@ async function stopXfsOnFullDisk(mountPoint: string, signal?: AbortSignal): Prom
 	await runLinuxPrivileged("sh", ["-c", 'printf 0 > "$1"', "sh", setting], `set ${setting}`, signal).catch(() => {});
 }
 
-/** The loop devices that have `imagePath` as their backing file, as `/dev/loopN`; throws when they can't be listed. */
+/**
+ * The loop devices that have `imagePath` as their backing file, as `/dev/loopN`. Throws when they can't all be read:
+ * a loop device without a backing file is unbound, but one whose backing file can't be read may hold the image.
+ */
 async function linuxLoopDevicesOf(imagePath: string): Promise<readonly string[]> {
 	const target = await realpath(imagePath).catch(() => resolve(imagePath));
 	const devices: string[] = [];
 	for (const name of await readdir("/sys/block")) {
 		if (!/^loop\d+$/u.test(name)) continue;
-		const backing = (await readFile(`/sys/block/${name}/loop/backing_file`, "utf8").catch(() => ""))
+		const backing = (
+			await readFile(`/sys/block/${name}/loop/backing_file`, "utf8").catch((error: NodeJS.ErrnoException) => {
+				if (error.code === "ENOENT") return "";
+				throw error;
+			})
+		)
 			.trim()
 			.replace(/ \(deleted\)$/u, "");
 		if (backing === target || backing === resolve(imagePath)) devices.push(`/dev/${name}`);
