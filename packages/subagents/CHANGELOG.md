@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the bundled `technical-documentation` skill, from wondelai/skills. Use it to write, review, or audit developer docs such as READMEs, guides, tutorials, API references, CLI help text, and release notes: it checks each page against Google's developer documentation style guide, scores it out of 10, and lists the edits that fix every failed check. The model loads it when a docs task matches, or you can run `/skill:technical-documentation`. If you already keep your own `technical-documentation` skill in a project or user skills folder, yours still wins; run `/skill:technical-documentation@builtin` for the bundled one ([#7070](https://github.com/bastani-inc/atomic/pull/7070))
+
 ### Fixed
 
 - A session that launches many subagents now keeps one copy of the commands its finished children's chats offer (their skills, prompt templates and extension commands), shared by every child that had the same ones, instead of a copy for each child. Each finished child the session still lists now takes about 20 KiB less memory, nearly a third less than before ([#7108](https://github.com/bastani-inc/atomic/pull/7108))

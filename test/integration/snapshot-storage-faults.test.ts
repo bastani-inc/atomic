@@ -22,6 +22,7 @@ import {
 	manifestObjectKey,
 	openSnapshotObjectStore,
 	probeSnapshotStorage,
+	publishSnapshot,
 	S3_MIN_MULTIPART_PART_BYTES,
 	SnapshotConfigError,
 	SnapshotStoreError,
@@ -37,6 +38,7 @@ import {
 	ensureAzuriteContainer,
 	ensureMinioBucket,
 	generateAzuriteContainerSas,
+	presignMinioRequestForTest,
 } from "../helpers/snapshot-emulator-admin.js";
 
 async function readBody(req: IncomingMessage): Promise<Buffer> {
@@ -303,6 +305,107 @@ async function startKmsChecksumS3Server(options: KmsChecksumS3Options): Promise<
 		res.end();
 	});
 	return { ...srv, objects, counts };
+}
+
+interface CopyS3Object {
+	data: Buffer;
+	etag: string;
+	sha256: string;
+	size: number;
+}
+
+/**
+ * Mock S3 for `touch`: PUT stores an object, a PUT with `x-amz-copy-source` copies one under
+ * `x-amz-copy-source-if-match`, and HEAD and GET read one. Path-style keys, no signature checks.
+ */
+async function startCopyS3Server(): Promise<{
+	readonly url: string;
+	readonly close: () => Promise<void>;
+	readonly objects: Map<string, CopyS3Object>;
+	/** Each copy request's headers and how it was answered. */
+	readonly copies: Record<string, string | undefined>[];
+	/** Changes applied to the source object just before the next copy requests are evaluated, one per copy. */
+	readonly beforeNextCopy: ((object: CopyS3Object) => CopyS3Object)[];
+	/** Changes applied to the object just before the next GET requests are answered, one per GET. */
+	readonly beforeNextGet: ((object: CopyS3Object) => CopyS3Object)[];
+	/** `embedded-error` answers the next copy requests with HTTP 200 and an `<Error>` document, one per copy. */
+	readonly copyAnswers: "embedded-error"[];
+	readonly etagFor: (bytes: Uint8Array) => string;
+}> {
+	const objects = new Map<string, CopyS3Object>();
+	const copies: Record<string, string | undefined>[] = [];
+	const beforeNextCopy: ((object: CopyS3Object) => CopyS3Object)[] = [];
+	const beforeNextGet: ((object: CopyS3Object) => CopyS3Object)[] = [];
+	const copyAnswers: "embedded-error"[] = [];
+	const etagFor = (bytes: Uint8Array) => `"${createHash("md5").update(bytes).digest("hex")}"`;
+	let copySeq = 0;
+	const srv = await startHttpServer(async (req, res) => {
+		const key = decodeURIComponent(new URL(req.url ?? "/", "http://127.0.0.1").pathname);
+		const getChange = req.method === "GET" ? beforeNextGet.shift() : undefined;
+		const stored = objects.get(key);
+		if (getChange && stored) objects.set(key, getChange(stored));
+		const existing = objects.get(key);
+		if (req.method === "PUT") {
+			const body = await readBody(req);
+			const copySource = req.headers["x-amz-copy-source"];
+			if (typeof copySource === "string") {
+				const sourceKey = decodeURIComponent(copySource);
+				const change = beforeNextCopy.shift();
+				const current = objects.get(sourceKey);
+				if (change && current) objects.set(sourceKey, change(current));
+				const source = objects.get(sourceKey);
+				const copy: Record<string, string | undefined> = {
+					"x-amz-copy-source": copySource,
+					"x-amz-copy-source-if-match": req.headers["x-amz-copy-source-if-match"] as string | undefined,
+					"x-amz-metadata-directive": req.headers["x-amz-metadata-directive"] as string | undefined,
+					"x-amz-meta-sha256": req.headers["x-amz-meta-sha256"] as string | undefined,
+				};
+				copies.push(copy);
+				if (copyAnswers.shift() === "embedded-error") {
+					copy.answer = "embedded-error";
+					res.writeHead(200, { "content-type": "application/xml" });
+					res.end(
+						'<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>InternalError</Code><Message>We encountered an internal error. Please try again.</Message></Error>',
+					);
+					return;
+				}
+				const ifMatch = req.headers["x-amz-copy-source-if-match"];
+				if (!source || (ifMatch !== undefined && source.etag !== ifMatch)) {
+					copy.answer = "precondition-failed";
+					res.writeHead(412, { "content-type": "application/xml" });
+					res.end("<Error><Code>PreconditionFailed</Code></Error>");
+					return;
+				}
+				copySeq += 1;
+				const etag = `"copy-${copySeq}"`;
+				const sha256 = req.headers["x-amz-meta-sha256"];
+				objects.set(key, { ...source, etag, sha256: typeof sha256 === "string" ? sha256 : source.sha256 });
+				copy.answer = "copied";
+				res.writeHead(200, { "content-type": "application/xml" });
+				res.end(`<CopyObjectResult><ETag>${etag}</ETag></CopyObjectResult>`);
+				return;
+			}
+			const sha256 = String(req.headers["x-amz-meta-sha256"] ?? "");
+			objects.set(key, { data: body, etag: etagFor(body), sha256, size: body.byteLength });
+			res.writeHead(200, { etag: etagFor(body), date: new Date().toUTCString() });
+			res.end();
+			return;
+		}
+		if (!existing) {
+			res.writeHead(404);
+			res.end();
+			return;
+		}
+		res.writeHead(200, {
+			"content-length": String(existing.size),
+			etag: existing.etag,
+			"x-amz-meta-sha256": existing.sha256,
+			"last-modified": new Date().toUTCString(),
+			date: new Date().toUTCString(),
+		});
+		res.end(req.method === "GET" ? existing.data : undefined);
+	});
+	return { ...srv, objects, copies, beforeNextCopy, beforeNextGet, copyAnswers, etagFor };
 }
 
 describe("Snapshot storage fault injection, resumed multipart, credential rotation, and tenant isolation", () => {
@@ -2301,6 +2404,555 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		await store.close();
 	});
 
+	it("S3 presigned: writes the chain head through the callback with its If-None-Match or If-Match condition", async () => {
+		const objects = new Map<string, { data: Buffer; etag: string }>();
+		const headPuts: Record<string, string | undefined>[] = [];
+		const srv = await startHttpServer(async (req, res) => {
+			const key = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+			const existing = objects.get(key);
+			if (req.method === "PUT") {
+				const body = await readBody(req);
+				const ifNoneMatch = req.headers["if-none-match"];
+				const ifMatch = req.headers["if-match"];
+				if (key.includes("/heads/")) headPuts.push({ "if-none-match": ifNoneMatch, "if-match": ifMatch });
+				if ((ifNoneMatch === "*" && existing) || (ifMatch !== undefined && existing?.etag !== ifMatch)) {
+					res.writeHead(412, { "content-type": "application/xml" });
+					res.end(
+						"<Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold</Message></Error>",
+					);
+					return;
+				}
+				const etag = `"${createHash("md5").update(body).digest("hex")}"`;
+				objects.set(key, { data: body, etag });
+				res.writeHead(200, { etag, date: new Date().toUTCString() });
+				res.end();
+				return;
+			}
+			if (!existing) {
+				res.writeHead(404, { "content-type": "application/xml" });
+				res.end(req.method === "GET" ? "<Error><Code>NoSuchKey</Code></Error>" : undefined);
+				return;
+			}
+			res.writeHead(200, {
+				"content-length": String(existing.data.byteLength),
+				etag: existing.etag,
+				"last-modified": new Date().toUTCString(),
+				date: new Date().toUTCString(),
+			});
+			res.end(req.method === "GET" ? existing.data : undefined);
+		});
+		serversToClose.push(srv.close);
+
+		const presigned: { method: string; key: string; headers: Record<string, string> }[] = [];
+		const store = await openSnapshotObjectStore({
+			url: "s3://presign-bucket/heads-tenant",
+			credential: {
+				type: "aws-presigned",
+				presign: async (r) => {
+					presigned.push({ method: r.method, key: r.key, headers: { ...r.headers } });
+					return `${srv.url}/${r.bucket}/${r.key}?X-Amz-Signature=ok`;
+				},
+			},
+			tuning: { maxRetries: 0 },
+		});
+		const head = (generation: number, writerId: string) => ({
+			version: 1 as const,
+			generation,
+			writerId,
+			snapshotId: `snap-${writerId}-${generation}`,
+			manifestKey: `manifests/snap-${writerId}-${generation}.json`,
+			manifestSha256: "a".repeat(64),
+			baseFingerprint: "base",
+			updatedAt: "2026-12-06T00:00:00.000Z",
+		});
+
+		const created = await store.compareAndSwapHead("chain", head(1, "w1"), { expectedHeadGeneration: 0 });
+		const advanced = await store.compareAndSwapHead("chain", head(2, "w1"), {
+			expectedHeadGeneration: 1,
+			expectedEtag: created.etag,
+		});
+		await assert.rejects(
+			() =>
+				store.compareAndSwapHead("chain", head(2, "w2"), { expectedHeadGeneration: 1, expectedEtag: created.etag }),
+			(err: unknown) => err instanceof SnapshotStoreError && err.code === "chain-conflict",
+		);
+		assert.equal((await store.getHead("chain"))?.head.writerId, "w1");
+		assert.equal((await store.getHead("chain"))?.etag, advanced.etag);
+
+		const headPresigns = presigned.filter((p) => p.method === "PUT");
+		assert.deepEqual(
+			headPresigns.map((p) => [p.key, p.headers["if-none-match"], p.headers["if-match"]]),
+			[
+				["heads-tenant/heads/chain.json", "*", undefined],
+				["heads-tenant/heads/chain.json", undefined, created.etag],
+				["heads-tenant/heads/chain.json", undefined, created.etag],
+			],
+		);
+		assert.deepEqual(headPuts, [
+			{ "if-none-match": "*", "if-match": undefined },
+			{ "if-none-match": undefined, "if-match": created.etag },
+			{ "if-none-match": undefined, "if-match": created.etag },
+		]);
+
+		// A callback that edits the request it is given can't change the method or drop the condition.
+		const editingStore = await openSnapshotObjectStore({
+			url: "s3://presign-bucket/heads-tenant",
+			credential: {
+				type: "aws-presigned",
+				presign: async (r) => {
+					const edited = r as { method: string; headers?: Record<string, string> };
+					edited.method = "DELETE";
+					delete edited.headers?.["if-match"];
+					delete edited.headers?.["if-none-match"];
+					return `${srv.url}/${r.bucket}/${r.key}?X-Amz-Signature=ok`;
+				},
+			},
+			tuning: { maxRetries: 0 },
+		});
+		await assert.rejects(
+			() =>
+				editingStore.compareAndSwapHead("chain", head(2, "w3"), {
+					expectedHeadGeneration: 1,
+					expectedEtag: created.etag,
+				}),
+			(err: unknown) => err instanceof SnapshotStoreError && err.code === "chain-conflict",
+		);
+		assert.deepEqual(headPuts.at(-1), { "if-none-match": undefined, "if-match": created.etag });
+		assert.equal((await store.getHead("chain"))?.head.writerId, "w1");
+		await editingStore.close();
+		await store.close();
+	});
+
+	it("S3 presigned: a presign callback that throws ends the request at once, without retries or its own text", async () => {
+		let serverRequests = 0;
+		const srv = await startHttpServer(async (req, res) => {
+			serverRequests += 1;
+			await readBody(req);
+			res.writeHead(500);
+			res.end();
+		});
+		serversToClose.push(srv.close);
+		const nextHead = {
+			version: 1 as const,
+			generation: 1,
+			writerId: "w1",
+			snapshotId: "snap-1",
+			manifestKey: "manifests/snap-1.json",
+			manifestSha256: "a".repeat(64),
+			baseFingerprint: "base",
+			updatedAt: "2026-12-06T00:00:00.000Z",
+		};
+		const casThrowing = async (thrown: unknown) => {
+			let presignCalls = 0;
+			const store = await openSnapshotObjectStore({
+				url: "s3://presign-bucket/tenant-b",
+				credential: {
+					type: "aws-presigned",
+					presign: async () => {
+						presignCalls += 1;
+						throw thrown;
+					},
+				},
+				tuning: { maxRetries: 3, retryBaseDelayMs: 1, retryMaxDelayMs: 2 },
+			});
+			const error = await store.compareAndSwapHead("chain", nextHead, { expectedHeadGeneration: 0 }).then(
+				() => assert.fail("compareAndSwapHead must fail when the presign callback throws"),
+				(err: unknown) => err,
+			);
+			await store.close();
+			return { error, presignCalls };
+		};
+
+		const secret = "sk-host-signer-4f9b2c1d8e7a";
+		for (const thrown of [
+			new Error(`host refused to presign outside tenant-a (signer key ${secret})`),
+			new TypeError(`fetch failed: https://signer.internal/?token=${secret}`),
+		]) {
+			const { error, presignCalls } = await casThrowing(thrown);
+			assert.ok(error instanceof SnapshotStoreError);
+			assert.equal(error.code, "access-denied");
+			assert.equal(error.retryable, false);
+			assert.equal(error.operation, "compareAndSwapHead");
+			assert.equal(error.key, "heads/chain.json");
+			assert.equal(error.cause, undefined);
+			assert.equal(error.message.includes(secret), false);
+			assert.equal(presignCalls, 1, `presign must not be retried after throwing "${thrown.message}"`);
+		}
+
+		// A typed error from the callback reaches the caller as it is, even when it is retryable or wraps another.
+		const retryable = new SnapshotStoreError({
+			code: "unreachable",
+			storageUrl: "s3://presign-bucket/tenant-b",
+			summary: "Host signer is restarting",
+			hint: "Retry later.",
+			retryable: true,
+		});
+		const wrapping = new SnapshotStoreError({
+			code: "credentials-expired",
+			storageUrl: "s3://presign-bucket/tenant-b",
+			summary: "Host signing key rotated",
+			hint: "Refresh the credential.",
+			retryable: true,
+			cause: retryable,
+		});
+		// A typed refusal that shares a code with an S3 answer isn't handled as one: no head re-read after a
+		// precondition failure, no second copy, and no "missing object" for a not-found.
+		const refusal = (code: "precondition-failed" | "not-found") =>
+			new SnapshotStoreError({
+				code,
+				storageUrl: "s3://presign-bucket/tenant-b",
+				summary: `Host signer refused (${code})`,
+				hint: "Ask the host.",
+				retryable: false,
+			});
+		const preconditionRefusal = refusal("precondition-failed");
+		for (const thrown of [retryable, wrapping, preconditionRefusal]) {
+			const { error, presignCalls } = await casThrowing(thrown);
+			assert.equal(error, thrown);
+			assert.equal(presignCalls, 1, `presign must not be retried after throwing "${thrown.summary}"`);
+		}
+		assert.equal(serverRequests, 0);
+
+		const copyServer = await startCopyS3Server();
+		serversToClose.push(copyServer.close);
+		const objectKey = dataObjectKey("e".repeat(64));
+		copyServer.objects.set(`/presign-bucket/tenant-b/${objectKey}`, {
+			data: Buffer.from("e"),
+			etag: '"e1"',
+			sha256: "e".repeat(64),
+			size: 1,
+		});
+		for (const [refusedMethod, thrown, signedBeforeRefusal] of [
+			["PUT", preconditionRefusal, ["HEAD", "PUT"]],
+			["HEAD", refusal("not-found"), ["HEAD"]],
+		] as const) {
+			const signed: string[] = [];
+			const store = await openSnapshotObjectStore({
+				url: "s3://presign-bucket/tenant-b",
+				credential: {
+					type: "aws-presigned",
+					presign: async (r) => {
+						signed.push(r.method);
+						if (r.method === refusedMethod) throw thrown;
+						return `${copyServer.url}/${r.bucket}/${r.key}?X-Amz-Signature=ok`;
+					},
+				},
+				tuning: { maxRetries: 3, retryBaseDelayMs: 1, retryMaxDelayMs: 2 },
+			});
+			await assert.rejects(
+				() => store.touch(objectKey),
+				(err: unknown) => err === thrown,
+			);
+			assert.deepEqual(signed, signedBeforeRefusal);
+			await store.close();
+		}
+		assert.deepEqual(copyServer.copies, []);
+	});
+
+	it("S3 presigned: touch re-stamps through a presigned same-key copy and refuses objects too large for one copy", async () => {
+		const srv = await startCopyS3Server();
+		serversToClose.push(srv.close);
+		const presignedPuts: Record<string, string>[] = [];
+		const store = await openSnapshotObjectStore({
+			url: "s3://presign-bucket/touch-tenant",
+			credential: {
+				type: "aws-presigned",
+				presign: async (r) => {
+					if (r.method === "PUT") presignedPuts.push({ ...r.headers });
+					return `${srv.url}/${r.bucket}/${r.key}?X-Amz-Signature=ok`;
+				},
+			},
+			tuning: { maxRetries: 0 },
+		});
+		const bytes = new TextEncoder().encode("touch me through a presigned copy");
+		const sha = sha256Bytes(bytes);
+		const key = dataObjectKey(sha);
+		const fullKey = `/presign-bucket/touch-tenant/${key}`;
+		await store.putIfAbsent(key, bytes, { sha256: sha, size: bytes.byteLength });
+		const etagBefore = srv.objects.get(fullKey)?.etag;
+
+		assert.equal(await store.touch(key, { expectedSha256: sha }), true);
+		assert.notEqual(srv.objects.get(fullKey)?.etag, etagBefore);
+		const expectedCopy = {
+			"x-amz-copy-source": fullKey,
+			"x-amz-copy-source-if-match": etagBefore,
+			"x-amz-metadata-directive": "REPLACE",
+			"x-amz-meta-sha256": sha,
+		};
+		assert.deepEqual(srv.copies, [{ ...expectedCopy, answer: "copied" }]);
+		const copyPresign = presignedPuts.at(-1)!;
+		assert.deepEqual(
+			Object.fromEntries(Object.keys(expectedCopy).map((name) => [name, copyPresign[name]])),
+			expectedCopy,
+		);
+		assert.match(copyPresign["x-amz-meta-touched_at"] ?? "", /^\d{4}-\d{2}-\d{2}T/u);
+
+		const bigSha = "b".repeat(64);
+		const bigKey = dataObjectKey(bigSha);
+		srv.objects.set(`/presign-bucket/touch-tenant/${bigKey}`, {
+			data: Buffer.alloc(0),
+			etag: '"big"',
+			sha256: bigSha,
+			size: 5 * 1024 * 1024 * 1024,
+		});
+		await assert.rejects(
+			() => store.touch(bigKey, { expectedSha256: bigSha }),
+			(err: unknown) =>
+				err instanceof SnapshotStoreError &&
+				err.code === "size-limit-exceeded" &&
+				err.retryable === false &&
+				/aws-session/.test(err.hint),
+		);
+		assert.equal(srv.copies.length, 1);
+		await store.close();
+	});
+
+	it("S3: touch copies only the version it checked and counts only a completed copy", async () => {
+		const srv = await startCopyS3Server();
+		serversToClose.push(srv.close);
+		const openStore = (credentialType: "aws-presigned" | "aws-session") =>
+			openSnapshotObjectStore({
+				url: "s3://presign-bucket/touch-tenant",
+				...(credentialType === "aws-presigned"
+					? {
+							credential: {
+								type: "aws-presigned" as const,
+								presign: async (r: { readonly bucket: string; readonly key: string }) =>
+									`${srv.url}/${r.bucket}/${r.key}?X-Amz-Signature=ok`,
+							},
+						}
+					: {
+							s3: { endpoint: srv.url, region: "us-east-1", forcePathStyle: true },
+							env: { AWS_ACCESS_KEY_ID: "test", AWS_SECRET_ACCESS_KEY: "test" },
+						}),
+				tuning: { maxRetries: 1, retryBaseDelayMs: 1, retryMaxDelayMs: 2 },
+			});
+		for (const credentialType of ["aws-presigned", "aws-session"] as const) {
+			const store = await openStore(credentialType);
+			const bytes = new TextEncoder().encode(`touch checks the version it copies (${credentialType})`);
+			const sha = sha256Bytes(bytes);
+			const key = dataObjectKey(sha);
+			const fullKey = `/presign-bucket/touch-tenant/${key}`;
+			await store.putIfAbsent(key, bytes, { sha256: sha, size: bytes.byteLength });
+
+			// Another writer touches the object between this touch's HEAD and its copy.
+			srv.copies.length = 0;
+			srv.beforeNextCopy.push((object) => ({ ...object, etag: '"touched-by-another-writer"' }));
+			assert.equal(await store.touch(key, { expectedSha256: sha }), true, credentialType);
+			assert.deepEqual(
+				srv.copies.map((c) => [c["x-amz-copy-source-if-match"], c.answer]),
+				[
+					[srv.etagFor(bytes), "precondition-failed"],
+					['"touched-by-another-writer"', "copied"],
+				],
+				credentialType,
+			);
+
+			// Other bytes replace the object between the HEAD and the copy, keeping its SHA-256 metadata: the
+			// re-check reads the new version, refuses it, and nothing is copied without the checked ETag.
+			srv.copies.length = 0;
+			srv.beforeNextCopy.push((object) => ({
+				...object,
+				etag: '"replaced"',
+				data: Buffer.alloc(object.size, 0x58),
+			}));
+			await assert.rejects(
+				() => store.touch(key, { expectedSha256: sha }),
+				(err: unknown) => err instanceof SnapshotStoreError && err.code === "corrupt",
+				credentialType,
+			);
+			assert.deepEqual(
+				srv.copies.map((c) => c.answer),
+				["precondition-failed"],
+				`${credentialType}: no copy without the checked version's ETag`,
+			);
+			srv.objects.set(fullKey, {
+				data: Buffer.from(bytes),
+				etag: srv.etagFor(bytes),
+				sha256: sha,
+				size: bytes.byteLength,
+			});
+
+			// An object this store never verified is read back; when the GET sees a newer version than the HEAD did,
+			// the copy names the version the GET hashed.
+			const otherBytes = new TextEncoder().encode(`written by another writer (${credentialType})`);
+			const otherSha = sha256Bytes(otherBytes);
+			const otherKey = dataObjectKey(otherSha);
+			srv.objects.set(`/presign-bucket/touch-tenant/${otherKey}`, {
+				data: Buffer.from(otherBytes),
+				etag: '"seen-by-head"',
+				sha256: otherSha,
+				size: otherBytes.byteLength,
+			});
+			srv.copies.length = 0;
+			srv.beforeNextGet.push((object) => ({ ...object, etag: '"seen-by-get"' }));
+			assert.equal(await store.touch(otherKey, { expectedSha256: otherSha }), true, credentialType);
+			assert.deepEqual(
+				srv.copies.map((c) => [c["x-amz-copy-source-if-match"], c.answer]),
+				[['"seen-by-get"', "copied"]],
+				credentialType,
+			);
+
+			// HTTP 200 with an embedded error is a failed copy: retried, and never reported as a touch.
+			srv.copies.length = 0;
+			srv.copyAnswers.push("embedded-error");
+			assert.equal(await store.touch(key, { expectedSha256: sha }), true, credentialType);
+			assert.deepEqual(
+				srv.copies.map((c) => c.answer),
+				["embedded-error", "copied"],
+				credentialType,
+			);
+			srv.copies.length = 0;
+			srv.copyAnswers.push("embedded-error", "embedded-error");
+			await assert.rejects(
+				() => store.touch(key, { expectedSha256: sha }),
+				(err: unknown) => err instanceof SnapshotStoreError && err.code === "unreachable",
+				credentialType,
+			);
+			assert.deepEqual(
+				srv.copies.map((c) => c.answer),
+				["embedded-error", "embedded-error"],
+				credentialType,
+			);
+			await store.close();
+		}
+	});
+
+	it("S3: a multipart touch copies every part from the checked version and aborts when the object changes", async () => {
+		const size = 5 * 1024 * 1024 * 1024;
+		const sha = "d".repeat(64);
+		const checksum = Buffer.from(sha, "hex").toString("base64");
+		let etag = '"v1"';
+		let uploads = 0;
+		let changesLeft = 0;
+		const partCopies: { uploadId: string; part: number; ifMatch: string | undefined; answer: number }[] = [];
+		const completes: { uploadId: string; ifMatch: string | undefined }[] = [];
+		const aborted: string[] = [];
+		const srv = await startHttpServer(async (req, res) => {
+			const url = new URL(req.url ?? "/", "http://127.0.0.1");
+			await readBody(req);
+			const uploadId = url.searchParams.get("uploadId") ?? "";
+			if (req.method === "HEAD") {
+				res.writeHead(200, {
+					"content-length": String(size),
+					etag,
+					"x-amz-meta-sha256": sha,
+					"x-amz-checksum-sha256": checksum,
+					"last-modified": new Date().toUTCString(),
+				});
+				res.end();
+				return;
+			}
+			if (req.method === "POST" && url.searchParams.has("uploads")) {
+				uploads += 1;
+				res.writeHead(200, { "content-type": "application/xml" });
+				res.end(
+					`<InitiateMultipartUploadResult><UploadId>upload-${uploads}</UploadId></InitiateMultipartUploadResult>`,
+				);
+				return;
+			}
+			if (req.method === "PUT" && url.searchParams.has("partNumber")) {
+				const part = Number(url.searchParams.get("partNumber"));
+				const ifMatch = req.headers["x-amz-copy-source-if-match"] as string | undefined;
+				// Another writer replaces the object right after part 2 of each upload while changes are left.
+				if (part === 3 && changesLeft > 0) {
+					changesLeft -= 1;
+					etag = `"v${Number(etag.slice(2, -1)) + 1}"`;
+				}
+				const answer = ifMatch === etag ? 200 : 412;
+				partCopies.push({ uploadId, part, ifMatch, answer });
+				if (answer === 412) {
+					res.writeHead(412, { "content-type": "application/xml" });
+					res.end("<Error><Code>PreconditionFailed</Code></Error>");
+					return;
+				}
+				res.writeHead(200, { "content-type": "application/xml" });
+				res.end(`<CopyPartResult><ETag>"part-${part}"</ETag></CopyPartResult>`);
+				return;
+			}
+			if (req.method === "POST" && uploadId) {
+				const ifMatch = req.headers["if-match"] as string | undefined;
+				completes.push({ uploadId, ifMatch });
+				res.writeHead(200, { "content-type": "application/xml" });
+				res.end(`<CompleteMultipartUploadResult><ETag>"touched"</ETag></CompleteMultipartUploadResult>`);
+				return;
+			}
+			if (req.method === "DELETE" && uploadId) {
+				aborted.push(uploadId);
+				res.writeHead(204);
+				res.end();
+				return;
+			}
+			res.writeHead(400);
+			res.end();
+		});
+		serversToClose.push(srv.close);
+		const store = await openSnapshotObjectStore({
+			url: "s3://multipart-bucket/touch",
+			s3: { endpoint: srv.url, region: "us-east-1", forcePathStyle: true },
+			env: { AWS_ACCESS_KEY_ID: "test", AWS_SECRET_ACCESS_KEY: "test" },
+			tuning: { maxRetries: 0 },
+		});
+		const key = dataObjectKey(sha);
+
+		// One change mid-copy: the first upload stops at part 3 and is aborted; the second copies all 10 parts of v2.
+		changesLeft = 1;
+		assert.equal(await store.touch(key, { expectedSha256: sha }), true);
+		assert.deepEqual(aborted, ["upload-1"]);
+		assert.deepEqual(
+			partCopies.filter((c) => c.uploadId === "upload-1").map((c) => [c.part, c.ifMatch, c.answer]),
+			[
+				[1, '"v1"', 200],
+				[2, '"v1"', 200],
+				[3, '"v1"', 412],
+			],
+		);
+		const secondUpload = partCopies.filter((c) => c.uploadId === "upload-2");
+		assert.equal(secondUpload.length, 10);
+		assert.ok(secondUpload.every((c) => c.ifMatch === '"v2"' && c.answer === 200));
+		assert.deepEqual(completes, [{ uploadId: "upload-2", ifMatch: '"v2"' }]);
+
+		// A change during both attempts: both uploads are aborted, nothing completes, and touch fails.
+		partCopies.length = 0;
+		completes.length = 0;
+		aborted.length = 0;
+		changesLeft = 2;
+		await assert.rejects(
+			() => store.touch(key, { expectedSha256: sha }),
+			(err: unknown) => err instanceof SnapshotStoreError && err.code === "precondition-failed",
+		);
+		assert.deepEqual(aborted, ["upload-3", "upload-4"]);
+		assert.deepEqual(completes, []);
+		await store.close();
+	});
+
+	it("S3 presigned: listing objects fails with a message that names aws-session as the fix", async () => {
+		let presignCalls = 0;
+		const store = await openSnapshotObjectStore({
+			url: "s3://presign-bucket/list-tenant",
+			credential: {
+				type: "aws-presigned",
+				presign: async () => {
+					presignCalls += 1;
+					return "http://127.0.0.1:9/unused";
+				},
+			},
+		});
+		await assert.rejects(
+			() => store.listPage("manifests/"),
+			(err: unknown) =>
+				err instanceof SnapshotStoreError &&
+				err.code === "credentials-missing" &&
+				err.retryable === false &&
+				err.operation === "list" &&
+				err.summary.includes("list") &&
+				/Use aws-session credentials/.test(err.hint) &&
+				!/aws-presigned credentials for/.test(err.hint),
+		);
+		assert.equal(presignCalls, 0);
+		await store.close();
+	});
+
 	it("GCS: handles HTTP 308 with missing Range header (no progress) and partial Range < chunkEnd on the same chunk", async () => {
 		const chunkSize = 256 * 1024;
 		const totalSize = chunkSize * 2;
@@ -3848,6 +4500,108 @@ if (liveGcsUrl || liveMinioUrl || liveAzuriteUrl) {
 				assert.deepEqual(got, new Uint8Array(payload));
 				assert.equal(downloadedBytes, payload.byteLength);
 				await coldReader.close();
+			});
+		}
+
+		if (liveMinioUrl) {
+			it("MinIO aws-presigned: a host presigner scoped to one prefix saves twice and advances the chain head; a refused presign fails once", async () => {
+				const endpoint = liveMinioUrl.replace(/\/+$/u, "");
+				const bucket = `atomic-presigned-${Date.now()}`;
+				await ensureMinioBucket(endpoint, bucket);
+
+				const presignedMethods = new Set<string>();
+				let refusedPresigns = 0;
+				const openTenant = (tenant: string) =>
+					openSnapshotObjectStore({
+						url: `s3://${bucket}/${tenant}`,
+						s3: { endpoint, region: "us-east-1", forcePathStyle: true },
+						credential: {
+							type: "aws-presigned",
+							presign: async (request) => {
+								if (!request.key.startsWith("tenant-a/")) {
+									refusedPresigns += 1;
+									throw new Error(`host refused to presign outside tenant-a: ${request.key}`);
+								}
+								presignedMethods.add(request.method);
+								return presignMinioRequestForTest(endpoint, request, { expiresInSeconds: 300 });
+							},
+						},
+						tuning: { maxRetries: 3, retryBaseDelayMs: 5, retryMaxDelayMs: 20 },
+					});
+				const store = await openTenant("tenant-a");
+				const blob = new TextEncoder().encode("worktree file contents saved through presigned URLs\n");
+				const blobSha = sha256Bytes(blob);
+				const blobs = [{ sha256: blobSha, size: blob.byteLength, source: blob }];
+				const manifest = (snapshotId: string) =>
+					new TextEncoder().encode(JSON.stringify({ snapshotId, blobs: [dataObjectKey(blobSha)] }));
+
+				const first = await publishSnapshot(store, {
+					snapshotId: "snap-1",
+					blobs,
+					manifestBytes: manifest("snap-1"),
+					chain: { chainId: "main", writerId: "w1", baseFingerprint: "base", expectedHeadGeneration: 0 },
+				});
+				assert.equal(first.uploadedBlobs, 1);
+				assert.equal(first.headGeneration, 1);
+
+				// The second save dedupes the blob, which touches it through a presigned same-key copy.
+				const second = await publishSnapshot(store, {
+					snapshotId: "snap-2",
+					blobs,
+					manifestBytes: manifest("snap-2"),
+					chain: {
+						chainId: "main",
+						writerId: "w1",
+						baseFingerprint: "base",
+						expectedHeadGeneration: 1,
+						expectedEtag: first.headEtag,
+					},
+				});
+				assert.equal(second.dedupedBlobs, 1);
+				assert.equal(second.headGeneration, 2);
+
+				const staleHead = {
+					version: 1 as const,
+					generation: 2,
+					writerId: "w2",
+					snapshotId: "snap-stale",
+					manifestKey: manifestObjectKey("snap-stale"),
+					manifestSha256: blobSha,
+					baseFingerprint: "base",
+					updatedAt: "2026-12-06T00:00:00.000Z",
+				};
+				await assert.rejects(
+					() =>
+						store.compareAndSwapHead("main", staleHead, {
+							expectedHeadGeneration: 1,
+							expectedEtag: first.headEtag,
+						}),
+					(err: unknown) => err instanceof SnapshotStoreError && err.code === "chain-conflict",
+				);
+				await assert.rejects(
+					() => store.compareAndSwapHead("main", { ...staleHead, generation: 1 }, { expectedHeadGeneration: 0 }),
+					(err: unknown) => err instanceof SnapshotStoreError && err.code === "chain-conflict",
+				);
+				const current = await store.getHead("main");
+				assert.equal(current?.head.snapshotId, "snap-2");
+				assert.equal(current?.etag, second.headEtag);
+				assert.deepEqual([...presignedMethods].sort(), ["GET", "HEAD", "PUT"]);
+				assert.equal(refusedPresigns, 0);
+				await store.close();
+
+				const otherTenant = await openTenant("tenant-b");
+				await assert.rejects(
+					() =>
+						otherTenant.compareAndSwapHead(
+							"main",
+							{ ...staleHead, generation: 1 },
+							{ expectedHeadGeneration: 0 },
+						),
+					(err: unknown) =>
+						err instanceof SnapshotStoreError && err.code === "access-denied" && err.retryable === false,
+				);
+				assert.equal(refusedPresigns, 1);
+				await otherTenant.close();
 			});
 		}
 

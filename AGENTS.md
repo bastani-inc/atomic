@@ -94,7 +94,7 @@ Track test failures and edge cases in `issues.md`. Use a debugging subagent for 
 
 - Update [user guides](packages/coding-agent/docs) when a change affects how people use, configure, or troubleshoot Atomic.
   Put internal design, debugging, tests, and verification notes in repository docs or the PR. Put user-visible performance changes in the package changelog.
-- Apply the [technical-documentation skill](.agents/skills/technical-documentation/SKILL.md) (`/skill:technical-documentation`) when writing, auditing, or revising user-facing documentation (hosted guides, READMEs, and examples).
+- Apply the bundled [technical-documentation skill](packages/subagents/skills/technical-documentation/SKILL.md) (`skill://technical-documentation`, or `/skill:technical-documentation`) when writing, auditing, or revising user-facing documentation (hosted guides, READMEs, and examples).
   Follow Atomic's local conventions in this file and [`packages/coding-agent/docs/.agents/context/DESIGN.md`](packages/coding-agent/docs/.agents/context/DESIGN.md) first, then the skill's structure, voice, procedure, and verification rules.
 - Link to [Orchestration](packages/coding-agent/docs/orchestration.md) for multi-step agent work.
   Link to [conversion to skills](packages/coding-agent/docs/orchestration/migrating-workflows.md) for old workflow files, not the retired TypeScript API.

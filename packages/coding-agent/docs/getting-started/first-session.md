@@ -94,6 +94,7 @@ Skills are reusable procedures that you run with `/skill:<name>`. The following 
 | `qlty` | Lint, auto-format, and check complexity, duplication, and code smells. | `/skill:qlty check this branch before I hand it off` |
 | `liteparse` | Extract text, tables, or values from PDF, DOCX, PPTX, XLSX, and images locally. | `/skill:liteparse` |
 | `show-me` | Explain topics visually with diagrams, code sketches, or focused HTML views. | `/skill:show-me` |
+| `technical-documentation` | Write, review, or audit a README, guide, API reference, CLI help text, or release notes. | `/skill:technical-documentation review README.md` |
 
 Atomic bundles these skills with every release, and you can add your own user or project skills. `agent-browser`, `agent-desktop`, `qlty`, and `liteparse` require their external CLIs on your machine. See [Use and organize skills](/skills) for discovery and authoring rules.
 

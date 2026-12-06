@@ -128,9 +128,9 @@ The following table lists the output, concurrency, and retention limits for back
 | Shell disk output cap | `5 GiB` (`5,368,709,120` B) | Cancels runaway-output shells automatically with cause `"output-limit"` (`"output limit reached"`). |
 | Concurrent shell commands per session | `64` | Refuses new launches until a command finishes or stops (includes subagent shells; excludes stopping shells). |
 | Concurrent `history://` tasks per session | `4` | Refuses new history scans until one finishes or stops; separate from the 64-shell limit. |
-| Finished tasks retained per session | `256` (`FINISHED_TASK_RETENTION`) | Evicts the oldest finished task after its completion notice is delivered; deletes evicted shell output files while preserving conversation notices and saved subagent sessions. |
-| Finished tasks kept while notices wait | `1,024` | Evicts the oldest finished task even before its completion notice is delivered, so undelivered notices can't keep records and output files forever. |
-| Closed sessions that keep finished tasks | `1` | Only the session closed last keeps its finished tasks; an earlier closed session's records and shell output files are deleted when another session closes. |
+| Finished tasks retained per session | `256` (`FINISHED_TASK_RETENTION`) | Evicts the oldest finished task after its completion notice is delivered. Deletes evicted shell output files and keeps conversation notices and saved subagent sessions. |
+| Finished tasks kept while notices wait | `1,024` | Evicts the oldest finished task even before its completion notice is delivered, so notices that are never delivered can't keep records and output files. |
+| Closed sessions that keep finished tasks | `1` | Keeps the finished tasks of the session that closed last. When another session closes, Atomic evicts the earlier closed session's finished tasks and deletes their shell output files. |
 | Finished `history://` tasks retained | `16` | Kept in memory so late `action: "wait"` calls still return the result. |
 
 ### Process-tree containment and cleanup
@@ -150,7 +150,7 @@ All four task error families are exported from `@bastani/atomic`. Branch on the 
 
 ### `TaskEvictedError`
 
-Thrown (or wrapped as `cause` on `TaskToolError` with `code: "TaskEvicted"`) when a task finished and was evicted past the 256-task retention window (`FINISHED_TASK_RETENTION`):
+Thrown (or wrapped as `cause` on `TaskToolError` with `code: "TaskEvicted"`) when a task finished and its record was evicted under the [retention limits](#output-and-retention-limits):
 
 - `code`: `"task_evicted"`
 - `retryable`: `false`
@@ -177,7 +177,7 @@ The following table lists every `TaskToolError` code:
 | --- | --- | --- |
 | `UnknownTask` | Task ID doesn't exist in this session. | `false` |
 | `ScopeMismatch` | Task ID belongs to a different session. | `false` |
-| `TaskEvicted` | Finished task left the 256-task retention window (`cause`: `TaskEvictedError`). | `false` |
+| `TaskEvicted` | Finished task's record was evicted under the [retention limits](#output-and-retention-limits) (`cause`: `TaskEvictedError`). | `false` |
 | `OwnerClosed` | Session's task owner has closed. | `false` |
 | `EnvironmentClosing` | Atomic runtime is shutting down. | `false` |
 | `ObserverCancelled` | Wait call was cancelled by its caller signal. | `false` |

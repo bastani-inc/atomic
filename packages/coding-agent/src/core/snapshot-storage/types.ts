@@ -333,7 +333,10 @@ export interface AzureHostCredential {
 	readonly expiresAt?: string;
 }
 
-/** Request metadata passed to an S3 presigned URL provider callback. */
+/**
+ * Request metadata passed to an S3 presigned URL provider callback. The store sends exactly `headers` (plus
+ * `Content-Length`) with the returned URL, so the callback must sign every header it is given.
+ */
 export interface S3PresignRequest {
 	readonly method: "PUT" | "GET" | "HEAD" | "DELETE";
 	readonly bucket: string;

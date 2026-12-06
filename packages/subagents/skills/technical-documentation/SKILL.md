@@ -4,13 +4,11 @@ description: 'Audit, write, and improve developer documentation using Google''s 
 license: MIT. LICENSE.txt has complete terms
 metadata:
     author: wondelai
-    github-path: technical-documentation
-    github-pinned: 436074a61568d7805e94607bdedec4a73784a6da
-    github-ref: 436074a61568d7805e94607bdedec4a73784a6da
-    github-repo: https://github.com/wondelai/skills
-    github-tree-sha: 805147787c403254d0b78af680494a4d4da283b3
-    internal: true
     version: "1.0.0"
+    github-repo: https://github.com/wondelai/skills
+    github-path: technical-documentation
+    github-ref: refs/tags/v1.8.0
+    github-tree-sha: 805147787c403254d0b78af680494a4d4da283b3
 ---
 
 # Technical Documentation
