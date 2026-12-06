@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import { Text } from "../src/components/text.ts";
 import {
 	lineRowChanges,
+	mapSelectionRange,
 	mapSelectionRow,
 	type SelectionRows,
 	SelectionRowVersions,
@@ -412,6 +413,38 @@ describe("selection row changes (#7379)", () => {
 			}
 		}
 		assert.ok(checked > 1000);
+	});
+
+	it("maps a range only when the same rows stay together, for every change to a short document", () => {
+		let checked = 0;
+		let mapped = 0;
+		for (let length = 0; length <= 6; length++) {
+			const before = Array.from({ length }, (_, index) => `r${index}`);
+			for (let at = 0; at <= length; at++)
+				for (let remove = 0; at + remove <= length; remove++)
+					for (let insert = 0; insert <= 2; insert++) {
+						const after = [
+							...before.slice(0, at),
+							...Array.from({ length: insert }, (_, index) => `new${index}`),
+							...before.slice(at + remove),
+						];
+						for (let from = 0; from < length; from++)
+							for (let to = from; to < length; to++) {
+								const range = mapSelectionRange(from, to, [[{ at, remove, insert }]]);
+								const selected = before.slice(from, to + 1);
+								const start = after.indexOf(selected[0] ?? "");
+								const together = start >= 0 && selected.every((row, offset) => after[start + offset] === row);
+								checked++;
+								if (range === undefined) {
+									assert.ok(!together, JSON.stringify({ before, at, remove, insert, from, to }));
+									continue;
+								}
+								mapped++;
+								assert.deepStrictEqual(after.slice(range.from, range.to + 1), selected);
+							}
+					}
+		}
+		assert.ok(checked > 2000 && mapped > 500, `${checked} ranges, ${mapped} mapped`);
 	});
 
 	it("maps nothing when items change order", () => {
