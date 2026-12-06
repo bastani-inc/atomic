@@ -154,7 +154,8 @@ describe("platform image formats", () => {
 			assert.deepEqual(supportsTurnEndSnapshots(os), { supported: false, note: detachOs });
 			assert.deepEqual(supportsTurnEndSnapshots(os, undefined, quick), { supported: false, note: detachOs });
 		}
-		assert.equal(supportsTurnEndSnapshots("win32", createDefaultMountController("win32")).supported, false);
+		// The built-in Windows controller copies a mounted image through a shadow copy; a worktree's own check decides.
+		assert.equal(supportsTurnEndSnapshots("win32", createDefaultMountController("win32")).supported, true);
 		assert.equal(supportsTurnEndSnapshots("darwin", createDefaultMountController("darwin")).supported, false);
 		assert.equal(supportsTurnEndSnapshots("darwin", createDefaultMountController("linux"), quick).supported, true);
 		assert.deepEqual(supportsTurnEndSnapshots(), supportsTurnEndSnapshots(process.platform));
@@ -986,14 +987,13 @@ describe("quiescing an image for a save", () => {
 		);
 	});
 
+	// A controller that copies the image itself (Atomic's Windows controller, through a shadow copy) needs no quick copy
+	// of the image folder: see snapshot-windows-shadow-copy.test.ts.
 	test("refuses to pause a mounted worktree whose image folder cannot make a quick copy", async () => {
 		const { context, calls } = setup();
 		const probe = await probeQuickImageCopy(dirname(context.imagePath));
 		if (probe.supported) return;
-		for (const parts of [
-			{ freeze: true, thaw: true },
-			{ checkpoint: true, release: true },
-		]) {
+		for (const parts of [{ freeze: true, thaw: true }]) {
 			calls.length = 0;
 			await assert.rejects(
 				withQuiescedImage(
