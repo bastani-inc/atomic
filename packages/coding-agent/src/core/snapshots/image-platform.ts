@@ -1098,13 +1098,19 @@ function writeErrorRecordName(imagePath: string): string {
 	return `${createHash("sha256").update(resolve(imagePath)).digest("hex")}.json`;
 }
 
-/** Makes `dir` (mode 0700) and checks that it is a real folder this user owns that nobody else can open. */
+/**
+ * Makes `dir` (mode 0700) and checks that it and the folder holding it are real folders this user owns that nobody
+ * else can open, so no other account can replace or remove a record kept there.
+ */
 async function privateRecordDir(dir: string): Promise<boolean> {
 	await mkdir(dir, { recursive: true, mode: 0o700 }).catch(() => {});
-	const st = await lstat(dir).catch(() => undefined);
-	if (!st?.isDirectory()) return false;
-	if (typeof process.getuid === "function" && st.uid !== process.getuid()) return false;
-	return (st.mode & 0o077) === 0;
+	for (const folder of [dirname(dir), dir]) {
+		const st = await lstat(folder).catch(() => undefined);
+		if (!st?.isDirectory()) return false;
+		if (typeof process.getuid === "function" && st.uid !== process.getuid()) return false;
+		if ((st.mode & 0o077) !== 0) return false;
+	}
+	return true;
 }
 
 /**

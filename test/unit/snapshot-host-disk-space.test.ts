@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+	chmodSync,
 	closeSync,
 	copyFileSync,
 	existsSync,
@@ -14,7 +15,7 @@ import {
 	writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { AuthStorage, createAgentSession, ModelRuntime, SessionManager } from "@bastani/atomic";
 import { registerFauxProvider } from "@bastani/atomic-ai/compat";
 import { afterEach, describe, test, vi } from "vitest";
@@ -24,6 +25,7 @@ import { hostNoticeForEvent } from "../../packages/coding-agent/src/core/host-no
 import {
 	assertNoWorktreeWriteErrorSinceMount,
 	createDefaultMountController,
+	persistWorktreeWriteError,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	forkSnapshot,
@@ -109,7 +111,10 @@ describe("a worktree image only goes where its disk can hold it at full size", (
 		assert.equal(refused.status, "conversation-only", "the session goes on without the worktree");
 		assert.ok(refused.status === "conversation-only" && assertNoRoomError(refused.error, GIB));
 		assert.equal(env.mock.mounted.has(mountB), false, "nothing is mounted");
-		assert.equal(existsSync(stateDir) ? readdirSync(stateDir).filter((f) => f.endsWith(".img")).length : 0, 0);
+		const images = existsSync(stateDir)
+			? readdirSync(stateDir).filter((f) => f.endsWith(".img") && !f.startsWith(".atomic-restore-lock-"))
+			: [];
+		assert.deepEqual(images, [], "no image was written");
 	});
 
 	test("the same restore goes ahead once the disk holds the image plus the spare", async () => {
@@ -262,27 +267,36 @@ describe("a write error the worktree's file system reported stops saves until th
 		return line?.split(" ")[0];
 	};
 
+	const recordFolders = (dir: string): string[] => {
+		const first = join(dir, "first", "records");
+		const second = join(dir, "second", "records");
+		for (const folder of [dirname(first), dirname(second)]) mkdirSync(folder, { recursive: true, mode: 0o700 });
+		return [first, second];
+	};
+
 	test.skipIf(process.platform !== "linux")("refuses while the error's mount is still the one in use", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "atomic-write-error-"));
 		try {
 			const imagePath = join(dir, "worktree.img");
-			writeFileSync(
-				`${imagePath}.write-error.json`,
-				JSON.stringify({
-					version: 1,
-					mountId: rootMountId(),
-					at: "2026-12-05T00:00:00Z",
-					detail: "No space left on device",
-				}),
-			);
-			await assert.rejects(assertNoWorktreeWriteErrorSinceMount(imagePath, "/"), (error) => {
+			const dirs = recordFolders(dir);
+			const record = {
+				version: 1 as const,
+				mountId: rootMountId() ?? "",
+				at: "2026-12-05T00:00:00Z",
+				detail: "No space left on device",
+			};
+			assert.equal(await persistWorktreeWriteError(imagePath, record, dirs), true);
+			await assert.rejects(assertNoWorktreeWriteErrorSinceMount(imagePath, "/", dirs), (error) => {
 				assert.ok(isSnapshotError(error));
 				assert.equal(error.code, "corrupt");
 				assert.match(error.message, /No space left on device/u);
 				assert.match(error.message, /mount it again/u);
 				return true;
 			});
-			assert.equal(existsSync(`${imagePath}.write-error.json`), true, "the record stays while the mount does");
+			await assert.rejects(
+				assertNoWorktreeWriteErrorSinceMount(imagePath, "/", dirs),
+				"the record stays while the mount does",
+			);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
@@ -292,21 +306,50 @@ describe("a write error the worktree's file system reported stops saves until th
 		const dir = mkdtempSync(join(tmpdir(), "atomic-write-error-"));
 		try {
 			const imagePath = join(dir, "worktree.img");
-			writeFileSync(
-				`${imagePath}.write-error.json`,
-				JSON.stringify({
-					version: 1,
-					mountId: "999999999",
-					at: "2026-12-05T00:00:00Z",
-					detail: "Input/output error",
-				}),
-			);
-			await assertNoWorktreeWriteErrorSinceMount(imagePath, "/");
-			assert.equal(existsSync(`${imagePath}.write-error.json`), false);
+			const dirs = recordFolders(dir);
+			const record = {
+				version: 1 as const,
+				mountId: "999999999",
+				at: "2026-12-05T00:00:00Z",
+				detail: "Input/output error",
+			};
+			assert.equal(await persistWorktreeWriteError(imagePath, record, dirs), true);
+			await assertNoWorktreeWriteErrorSinceMount(imagePath, "/", dirs);
+			assert.deepEqual(readdirSync(dirs[0]!), [], "the record is gone");
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	test.skipIf(process.platform !== "linux")(
+		"a record goes to the next private folder when the first can be read by others",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "atomic-write-error-"));
+			try {
+				const imagePath = join(dir, "worktree.img");
+				const dirs = recordFolders(dir);
+				mkdirSync(dirs[0]!, { recursive: true });
+				chmodSync(dirs[0]!, 0o755);
+				const record = {
+					version: 1 as const,
+					mountId: rootMountId() ?? "",
+					at: "2026-12-05T00:00:00Z",
+					detail: "EIO",
+				};
+				assert.equal(await persistWorktreeWriteError(imagePath, record, dirs), true);
+				assert.deepEqual(readdirSync(dirs[0]!), [], "nothing is written where others can read");
+				assert.equal(readdirSync(dirs[1]!).length, 1);
+				chmodSync(dirname(dirs[1]!), 0o755);
+				assert.equal(
+					await persistWorktreeWriteError(imagePath, record, [dirs[1]!]),
+					false,
+					"a folder inside a folder others can open is refused too",
+				);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
 });
 
 const hasXfsTools =

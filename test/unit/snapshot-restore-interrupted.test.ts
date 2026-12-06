@@ -106,6 +106,12 @@ function writeBlock(imagePath: string, offset: number, fill: number): void {
 	writeFileSync(imagePath, data);
 }
 
+/** An edit made through a mounted worktree: the image's bytes change, and so does a file in the folder. */
+function editWorktree(imagePath: string, mountPoint: string, offset: number, fill: number): void {
+	writeBlock(imagePath, offset, fill);
+	writeFileSync(join(mountPoint, "edited.txt"), `${offset}:${fill}\n`);
+}
+
 function blockOf(imagePath: string, offset: number): Buffer {
 	return readFileSync(imagePath).subarray(offset, offset + BLOCK);
 }
@@ -134,11 +140,11 @@ async function behindHeadWorktree(hooks: MountHooks = {}) {
 	const workA = join(root, "work-a");
 	const workB = join(root, "work-b");
 	const init = await initSnapshotWorktree({ cwd: workA, baseId: prepared.base.baseId, chain: CHAIN, ...common });
-	writeBlock(init.imagePath, BLOCK, 0x10);
+	editWorktree(init.imagePath, workA, BLOCK, 0x10);
 	assert.equal((await saveSnapshot({ cwd: workA, chain: CHAIN, ...common })).saved, true);
 	const woke = await restoreSnapshot({ cwd: workB, chain: CHAIN, ...common });
 	if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
-	writeBlock(init.imagePath, BLOCK, 0x20);
+	editWorktree(init.imagePath, workA, BLOCK, 0x20);
 	assert.equal((await saveSnapshot({ cwd: workA, chain: CHAIN, ...common })).saved, true);
 	const { stateDir } = await resolveWorktreeStateDir(snapshots.imageDir, workB);
 	return { root, mount, common, workB, imageB: woke.imagePath, stateDir };
@@ -185,7 +191,7 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 			phase: "swapping",
 			startedAt: new Date().toISOString(),
 		});
-		writeBlock(env.imageB, BLOCK * 3, 0x77);
+		editWorktree(env.imageB, env.workB, BLOCK * 3, 0x77);
 
 		await assert.rejects(
 			restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
@@ -502,7 +508,7 @@ describe("a save never names a base its storage can't rebuild", () => {
 			snapshots,
 		});
 		const save = () => saveSnapshot({ cwd: work, chain: "split", agentDir, env: {}, snapshots });
-		return { compactPath: join(baseStoreDir, prepared.base.compactKey), image: init.imagePath, save };
+		return { compactPath: join(baseStoreDir, prepared.base.compactKey), image: init.imagePath, work, save };
 	}
 
 	function replaceSameSize(path: string): void {
@@ -513,10 +519,10 @@ describe("a save never names a base its storage can't rebuild", () => {
 
 	test("a compact base replaced in base storage by other bytes of the same size refuses the save", async () => {
 		const env = await splitBaseWorktree();
-		writeBlock(env.image, BLOCK, 0x31);
+		editWorktree(env.image, env.work, BLOCK, 0x31);
 		assert.equal((await env.save()).saved, true);
 		replaceSameSize(env.compactPath);
-		writeBlock(env.image, BLOCK * 2, 0x32);
+		editWorktree(env.image, env.work, BLOCK * 2, 0x32);
 
 		const saved = await env.save();
 
@@ -530,10 +536,10 @@ describe("a save never names a base its storage can't rebuild", () => {
 		const cacheDir = mkdtempSync(join(tmpdir(), "snap-read-cache-"));
 		tempDirs.push(cacheDir);
 		const env = await splitBaseWorktree({ cacheDir });
-		writeBlock(env.image, BLOCK, 0x41);
+		editWorktree(env.image, env.work, BLOCK, 0x41);
 		assert.equal((await env.save()).saved, true);
 		replaceSameSize(env.compactPath);
-		writeBlock(env.image, BLOCK * 2, 0x42);
+		editWorktree(env.image, env.work, BLOCK * 2, 0x42);
 
 		const saved = await env.save();
 
