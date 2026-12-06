@@ -196,7 +196,11 @@ test("the guard resolves shadowed constants and detects imported, assigned, and 
 			const arm = globalThis.setTimeout;
 			arm(tick, settings.pollMs);
 			const {setInterval: repeat} = globalThis;
-			repeat(tick, waitMs);`,
+			repeat(tick, waitMs);
+			declare const near: 10 | 20;
+			declare const far: 10 | 3_000_000_000;
+			setTimeout(tick, near);
+			setTimeout(tick, far);`,
 		);
 		writeFileSync(join(root, "aliases.mts"), "export const arm = globalThis.setTimeout;");
 		writeFileSync(
@@ -215,6 +219,7 @@ test("the guard resolves shadowed constants and detects imported, assigned, and 
 				"api.timeoutMs",
 				"settings.pollMs",
 				"waitMs",
+				"far",
 				"delay",
 			],
 		);
