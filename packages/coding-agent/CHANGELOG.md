@@ -28,6 +28,7 @@
 - The `proxyUrl` option of `openSnapshotObjectStore`, and a proxy set through its `env` option, take effect in the released `atomic` binary. Bun's `fetch` ignored them and connected directly, or through `HTTP_PROXY` and `HTTPS_PROXY` from the process environment even when `proxyUrl` was `none` or `NO_PROXY` matched ([#7072](https://github.com/bastani-inc/atomic/pull/7072))
 - A large snapshot storage download that is canceled before it starts or between two of its parallel ranges, with no expected SHA-256 given, fails as `aborted` and leaves the destination file as it was. It used to report success and replace the file with a copy whose missing ranges were zero bytes ([#7072](https://github.com/bastani-inc/atomic/pull/7072))
 - `atomic --help` lists `codemode` among the default tools in its opening line and marks every tool that starts enabled with `(default)` under Built-in Tool Names, matching the CLI reference ([#7088](https://github.com/bastani-inc/atomic/pull/7088))
+- On Windows, closing an MCP server that runs over stdio no longer starts its fallback kill command in Atomic's own working folder when no safe folder could be confirmed in time, for example when that folder is on a slow or offline network share. The kill command now runs in a local folder chosen from the paths alone, such as `C:\Windows` or the system drive's root, and never on a network share ([#7092](https://github.com/bastani-inc/atomic/pull/7092))
 
 ## [0.10.31] - 2026-12-05
 
