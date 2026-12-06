@@ -1522,6 +1522,62 @@ describe("released child sends queued across faults (#4401)", () => {
 		);
 	});
 
+	for (const ownerListed of [true, false])
+		test(`a released child coming back has its owner's broker drop only the held rows of brokers that are gone${ownerListed ? "" : ", also while the owner's broker is missing from the live brokers"} (#4326)`, async () => {
+			const shared = await cluster();
+			const ownerNode = await startNode(shared);
+			const { senderNode, owner, sender, child } = await ownerSenderAndChild(shared, ownerNode);
+			const first = remoteSend(sender, CHILD, true);
+			senderNode.router.routeSend(first.request);
+			await flush();
+			const key = releasedReservationKey(CHILD);
+			const listed = await senderNode.state.heldSends.list(key);
+			assert.ok(listed.status === "listed" && listed.sends.length === 1);
+			const [row] = listed.sends;
+			// A row of a broker that is gone, and one of the owner's own broker, held for the same child.
+			const heldBy = async (originBrokerId: string): Promise<string> => {
+				const id = randomUUID();
+				const held = await senderNode.state.heldSends.hold({
+					...row!,
+					originBrokerId,
+					senderSessionId: `sender-of-${originBrokerId}`,
+					request: { ...row!.request, message: { ...row!.request.message, id } },
+				});
+				assert.equal(held.status, "held");
+				return id;
+			};
+			const gone = await heldBy("gone-broker");
+			const owners = await heldBy(ownerNode.router.brokerId);
+			if (!ownerListed) {
+				const lease = (await ownerNode.state.leases.listLive("broker", BROKER_LEASE_STALE_AFTER_MS)).find(
+					(live) => live.holderId === ownerNode.router.brokerId,
+				);
+				assert.ok(lease !== undefined);
+				await ownerNode.state.leases.release(lease);
+			}
+			// The sender's broker, which is live, has not looked at its holds yet when the child comes back.
+			const reservations = senderNode.state.reservations;
+			const read = reservations.read.bind(reservations);
+			const checked = Promise.withResolvers<void>();
+			vi.spyOn(reservations, "read").mockImplementation(async (reservationKey) => {
+				await checked.promise;
+				return read(reservationKey);
+			});
+
+			await wakeAndRegister(ownerNode, owner, child);
+			const remaining = await senderNode.state.heldSends.list(key);
+			assert.ok(remaining.status === "listed");
+			assert.deepEqual(
+				new Set(remaining.sends.map((send) => send.request.message.id)),
+				new Set([first.id, owners]),
+				"the live sender's row and the owner's own row stay; only the gone broker's row is dropped",
+			);
+			assert.ok(!remaining.sends.some((send) => send.request.message.id === gone));
+			checked.resolve();
+			await flush();
+			assert.deepEqual(senderNode.dispatched, [first.id]);
+		});
+
 	test("a send to a released child that is back on the sender's own broker waits behind the sender's send still held for it (#4326)", async () => {
 		const shared = await cluster();
 		const ownerNode = await startNode(shared);
