@@ -139,6 +139,8 @@ export class RequestBodyEncoding {
 	 */
 	encode(body: unknown, listKey: string): Uint8Array<ArrayBuffer> | undefined {
 		if (!isPlainObject(body)) return undefined;
+		// JSON leaves out a key that is not the body's own enumerable property, so such a list is not encoded here.
+		if (!Object.prototype.propertyIsEnumerable.call(body, listKey)) return undefined;
 		const list = body[listKey];
 		if (!isPlainArray(list)) return undefined;
 		try {
@@ -153,8 +155,12 @@ export class RequestBodyEncoding {
 					listBytes += kept.bytes.length;
 					continue;
 				}
-				// An array element's own `toJSON` is called with its index, which encoding it alone would not pass.
-				if (typeof item === "object" && item !== null && !isPlainObject(item) && !isPlainArray(item)) {
+				// An array element's own `toJSON`, a function's too, is called with its index, which encoding the element
+				// alone would not pass.
+				if (
+					(typeof item === "object" && item !== null && !isPlainObject(item) && !isPlainArray(item)) ||
+					(typeof item === "function" && typeof (item as { toJSON?: unknown }).toJSON === "function")
+				) {
 					this.#forget();
 					return undefined;
 				}

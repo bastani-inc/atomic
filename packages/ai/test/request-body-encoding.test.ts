@@ -214,6 +214,19 @@ describe("RequestBodyEncoding", () => {
 		expect(text(encoding.encode(nested, "messages"))).toBe(JSON.stringify(nested));
 	});
 
+	test("a list JSON leaves out, and an element whose toJSON needs its index, are left to JSON.stringify", () => {
+		const encoding = new RequestBodyEncoding();
+		const hidden = { model: "gpt" };
+		Object.defineProperty(hidden, "messages", { value: [{ role: "user", content: "hi" }], enumerable: false });
+		expect(encoding.encode(hidden, "messages")).toBeUndefined();
+		const inherited = Object.assign(Object.create({ messages: [{ role: "user", content: "hi" }] }), { model: "gpt" });
+		expect(encoding.encode(inherited, "messages")).toBeUndefined();
+		const callable = Object.assign(() => 1, { toJSON: (key: string) => `item ${key}` });
+		expect(encoding.encode({ model: "gpt", messages: [{ role: "user" }, callable] }, "messages")).toBeUndefined();
+		const plainFunction = { model: "gpt", messages: [() => 1, { role: "user" }] };
+		expect(text(encoding.encode(plainFunction, "messages"))).toBe(JSON.stringify(plainFunction));
+	});
+
 	test("elements that stop being plain data after they were encoded are not reused", () => {
 		const encoding = new RequestBodyEncoding();
 		const element = { role: "user", content: "hi" };
