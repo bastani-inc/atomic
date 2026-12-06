@@ -1,35 +1,60 @@
+import { access } from "node:fs/promises";
 import { reportDebugAsync } from "../debug.ts";
 import { acquireLiveSessionClaim } from "../session-claims.js";
-import { writeInProcess } from "../session-in-process-writers.ts";
-import { openStoredSession, type SessionManager } from "../session-manager-core.ts";
+import { sessionFileKey, storeSessionKey, writeInProcess } from "../session-in-process-writers.ts";
+import { openStoredSession, openStoredSessionFile, type SessionManager } from "../session-manager-core.ts";
 import { SessionDeletedError } from "../session-manager-errors.js";
 import { SessionNotFoundError } from "../storage/session/errors.js";
 import { MemorySessionStore } from "../storage/session/memory-session-store.js";
 import type { SessionStore } from "../storage/session/types.js";
 import type { NoticeRecords } from "./completion.js";
 
+/** Where a subagent's session is saved: in a store, or in a session file of its own. */
+export type ChildSessionLocation =
+	| { readonly store: SessionStore; readonly file?: undefined }
+	| { readonly file: string; readonly store?: undefined };
+
+/** A closed session's file was deleted: like a session gone from its store, it takes nothing. */
+class SessionFileMissingError extends Error {}
+
 /**
- * The notice records of the shells the subagent session `childId` of `store` launched in another session's task owner
+ * The notice records of the shells the subagent session `childId` launched in another session's task owner
  * (#7111): they are saved in the subagent's session, never in the owner's, while it runs and after its run ended, when a
- * later run takes them in.
+ * later run takes them in. Its session is in a store (`location.store`) or in a file of its own (`location.file`).
  *
  * While the subagent's session runs, `live`, its manager, saves them and tells what the session holds. Once it stopped,
  * a record goes through the manager this process last opened on the session, when one is held, and otherwise through
  * one opened for that write alone, under the session's claim, so no other process writes the session meanwhile: one
  * that runs it makes the write fail, and it is tried again later. Either way, a manager opened meanwhile reads the
- * session after the record. A session that no longer exists takes nothing: the notice has no session to go to, which is
- * logged, and its task stays listed as it is.
+ * session after the record. A session that no longer exists takes nothing, and none is created for it: the notice has
+ * no session to go to, which is logged, and its task stays listed as it is.
  */
 export function childSessionNoticeRecords(
-	store: SessionStore,
+	location: ChildSessionLocation,
 	childId: string,
 	options: { readonly agentDir: string; readonly live?: NoticeRecords },
 ): NoticeRecords {
 	const { live } = options;
+	const key = location.store ? storeSessionKey(location.store, childId) : sessionFileKey(location.file);
+	/** A session file that was deleted is not written again, which would create it. */
+	const fileExists = async (): Promise<void> => {
+		if (location.file === undefined) return;
+		try {
+			await access(location.file);
+		} catch {
+			throw new SessionFileMissingError(location.file);
+		}
+	};
+	/** Opens the closed session for one write. */
+	const openClosed = async (): Promise<SessionManager> => {
+		if (location.store) return openStoredSession(location.store, childId, undefined, { history: "tail" });
+		await fileExists();
+		return openStoredSessionFile(location.file, undefined, undefined, { history: "tail" });
+	};
 	/** Runs `write` under the session's claim, which no other process holds while it runs the session. */
 	const claimed = async (write: () => Promise<void>): Promise<void> => {
 		const release =
-			store instanceof MemorySessionStore
+			location.store instanceof MemorySessionStore
 				? undefined
 				: await acquireLiveSessionClaim(childId, { agentDir: options.agentDir });
 		try {
@@ -44,30 +69,36 @@ export function childSessionNoticeRecords(
 		hasTaskCompletionNotice: (completionId) => live?.hasTaskCompletionNotice(completionId) === true,
 		getAdmissionKeys: () => live?.getAdmissionKeys?.() ?? { has: () => false },
 		appendCustomEntries: async (entries) => {
+			const append = async (manager: NoticeRecords) => {
+				await manager.appendCustomEntries(entries);
+			};
 			try {
-				const append = async (manager: NoticeRecords) => {
-					await manager.appendCustomEntries(entries);
-				};
 				// A running session takes them through its own manager; no other process runs it meanwhile.
 				if (live !== undefined)
 					await writeInProcess(
-						store,
-						childId,
+						[key],
 						() => append(live),
 						() => append(live),
 					);
 				else
 					await writeInProcess<SessionManager, void>(
-						store,
-						childId,
-						(manager) => claimed(() => append(manager)),
-						() =>
-							claimed(async () =>
-								append(await openStoredSession(store, childId, undefined, { history: "tail" })),
-							),
+						[key],
+						(manager) =>
+							claimed(async () => {
+								await fileExists();
+								await append(manager);
+							}),
+						() => claimed(async () => append(await openClosed())),
 					);
 			} catch (error) {
-				if (!(error instanceof SessionNotFoundError || error instanceof SessionDeletedError)) throw error;
+				if (
+					!(
+						error instanceof SessionNotFoundError ||
+						error instanceof SessionDeletedError ||
+						error instanceof SessionFileMissingError
+					)
+				)
+					throw error;
 				const tasks = entries.flatMap((entry) => {
 					const taskId = (entry.data as { taskId?: unknown } | undefined)?.taskId;
 					return typeof taskId === "string" ? [taskId] : [];

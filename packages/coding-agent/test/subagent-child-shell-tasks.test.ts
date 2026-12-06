@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cpSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
@@ -676,15 +676,93 @@ async function storedEntries(parent: AgentSession, sessionId: string): Promise<r
 }
 
 /** A subagent's run ends, and its session closes, while the shell `shell` it launched still runs. */
-async function endWhileShellRuns(parent: AgentSession, root: string) {
-	const manager = await inParentStore(parent, root);
+async function endWhileShellRuns(parent: AgentSession, root: string, manager?: SessionManager) {
+	manager ??= await inParentStore(parent, root);
 	const { child, endExecution } = await childOf(parent, root, manager);
 	const shell = await startBackground(child, nativeShell);
 	endExecution();
 	await child.closeSessionTasks();
 	child.dispose();
-	return { childId: manager.getSessionId(), shell };
+	return { childId: manager.getSessionId(), childFile: manager.getSessionFile(), shell };
 }
+
+/** A subagent session kept in a session file of its own, outside its parent's store. */
+function inOwnFile(root: string): Promise<SessionManager> {
+	return SessionManager.create(root, join(root, "subagent-sessions"));
+}
+
+/** What the session file `path` holds now, read from the file. */
+function fileEntries(path: string): SessionEntry[] {
+	return readFileSync(path, "utf8")
+		.split("\n")
+		.filter((line) => line.trim() !== "")
+		.map((line) => JSON.parse(line) as SessionEntry | { type: "session" })
+		.filter((entry): entry is SessionEntry => entry.type !== "session");
+}
+
+test("a subagent kept in a file of its own has its shell notices recorded in that file, never its parent's (#7111)", async () => {
+	const root = tempRoot();
+	const parent = await newSession(root);
+	const manager = await inOwnFile(root);
+	const { child } = await childOf(parent, root, manager);
+	const shells: TaskId[] = [];
+	for (let index = 0; index < 2; index++) shells.push(await startBackground(child, nativeShell));
+	for (const shell of shells) await release(parent, shell);
+	for (const shell of shells)
+		await vi.waitFor(() => assert.equal(completionNotices(child, shell), 1), { timeout: 10000 });
+	await vi.waitFor(
+		() =>
+			assert.deepEqual(noticeRecords(fileEntries(manager.getSessionFile()!), shells), {
+				real: 2,
+				fallback: 2,
+				acknowledged: 4,
+			}),
+		{ timeout: 10000 },
+	);
+	assert.deepEqual(noticeRecords(parent, shells), { real: 0, fallback: 0, acknowledged: 0 });
+});
+
+test("a shell of a subagent kept in a file of its own that finishes after its run ended is saved in that file and reaches it once, also after its parent's process ended (#7111)", async () => {
+	const root = tempRoot();
+	const parent = await newSession(root);
+	const store = parent.sessionManager.getSessionStore();
+	const { childFile, shell } = await endWhileShellRuns(parent, root, await inOwnFile(root));
+	assert.ok(childFile);
+	await release(parent, shell);
+	await vi.waitFor(() => assert.equal(noticeRecords(fileEntries(childFile), [shell]).real, 1), { timeout: 10000 });
+	await parent.closeSessionTasks();
+	parent.dispose();
+
+	const reopened = await newSession(root, {
+		sessionManager: await SessionManager.open(store, parent.sessionManager.getSessionId(), root),
+	});
+	reopened.getAgentTaskHost();
+	const { child: resumed } = await childOf(reopened, root, await SessionManager.open(childFile));
+	await vi.waitFor(() => assert.equal(completionNotices(resumed, shell), 1), { timeout: 10000 });
+	await vi.waitFor(
+		() => assert.deepEqual(noticeRecords(fileEntries(childFile), [shell]), { real: 1, fallback: 1, acknowledged: 2 }),
+		{ timeout: 10000 },
+	);
+	assert.equal(completionNotices(resumed, shell), 1);
+	assert.deepEqual(noticeRecords(reopened, [shell]), { real: 0, fallback: 0, acknowledged: 0 });
+});
+
+test("a shell notice of a subagent whose session file was deleted is saved nowhere, and no file is made for it (#7111)", async () => {
+	const root = tempRoot();
+	const parent = await newSession(root);
+	const { childFile, shell } = await endWhileShellRuns(parent, root, await inOwnFile(root));
+	assert.ok(childFile);
+	rmSync(childFile);
+	const reported = debugEvents.length;
+	await release(parent, shell);
+
+	await vi.waitFor(() => assert.deepEqual(debugEvents.slice(reported), ["task-notice-without-session"]), {
+		timeout: 10000,
+	});
+	assert.equal(existsSync(childFile), false, "no session file is made for the notice");
+	assert.deepEqual(noticeRecords(parent, [shell]), { real: 0, fallback: 0, acknowledged: 0 });
+	assert.ok(ownerTaskIds(parent).includes(shell), "the shell's task stays listed in the parent's /tasks");
+});
 
 test("a subagent's shell that finishes after its run ended is recorded in its session, and reaches it once when it runs again (#7111)", async () => {
 	const root = tempRoot();

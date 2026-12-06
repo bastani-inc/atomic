@@ -376,14 +376,15 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 
 /**
  * Where the records of a notice for a shell the subagent `childId` launched in this session's owner are saved: in that
- * subagent's session (#7111). For now, a subagent whose session is not in this session's store, as one kept in a file
- * of its own, keeps its records in this session, as before: saving them in its file is a follow-up to this change.
+ * subagent's session (#7111), in this session's store or in the file it is kept in. One whose session is in another
+ * store and in no file of its own, which only an embedding's session manager makes, keeps them in this session.
  */
 function childNoticeRecords(session: AgentSession, host: AgentTaskHost, childId: string): NoticeRecords | undefined {
-	const { live, store } = childNoticeSession(host, childId);
+	const { live, store, file } = childNoticeSession(host, childId);
 	const ownStore = session.sessionManager.getSessionStore();
-	if (store !== ownStore) return undefined;
-	return childSessionNoticeRecords(ownStore, childId, {
+	const location = store === ownStore ? { store: ownStore } : file === undefined ? undefined : { file };
+	if (location === undefined) return undefined;
+	return childSessionNoticeRecords(location, childId, {
 		agentDir: session._storageAgentDir ?? getAgentDir(),
 		...(live === undefined ? {} : { live }),
 	});
