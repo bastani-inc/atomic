@@ -75,12 +75,21 @@ async function isolatedSubagent(child: Harness) {
 	const ui = mainScreen();
 	const hostListeners = new Set<(message: InteractiveEngineMessage) => void>();
 	const states: HostState[] = [];
-	/** What the engine did, in order: drew the view's transcript, or sent the view's status. */
+	/**
+	 * What the engine did, in order: drew the view's transcript, or sent the view's status. A status sent right after a
+	 * draw, before the microtasks that draw queued have run, reads `painted, then status …`: the engine paints a frame
+	 * for a status just before it sends it that way. A repaint the transcript asked for on its own, such as a running
+	 * tool's spinner, runs in a timer callback of its own, and the view's status comes in a later callback.
+	 */
 	const engineSteps: string[] = [];
+	/** Whether the engine drew the transcript since the microtasks queued by its last draw ran. */
+	let drewThisTurn = false;
 	let port: RemoteAgentViewPort | undefined;
 	const deliver = (message: InteractiveEngineMessage) => {
-		if (message.type === "engine_agent_view_status")
-			engineSteps.push(`status ${[...message.status.queued.steering, ...message.status.queued.followUp].join(",")}`);
+		if (message.type === "engine_agent_view_status") {
+			const rows = [...message.status.queued.steering, ...message.status.queued.followUp].join(",");
+			engineSteps.push(`${drewThisTurn ? "painted, then status" : "status"} ${rows}`);
+		}
 		for (const listener of [...hostListeners]) listener(message);
 		if (port === undefined) return;
 		// The rows the host draws above its prompt: the messages being delivered, then the queue.
@@ -152,6 +161,12 @@ async function isolatedSubagent(child: Harness) {
 		const draw = enginePort.transcript.render.bind(enginePort.transcript);
 		enginePort.transcript.render = (width) => {
 			engineSteps.push("draw transcript");
+			if (!drewThisTurn) {
+				drewThisTurn = true;
+				queueMicrotask(() => {
+					drewThisTurn = false;
+				});
+			}
 			return draw(width);
 		};
 	}
@@ -218,7 +233,7 @@ describe("a queued message the isolated engine's subagent takes", () => {
 		});
 	}
 
-	test("a queue taken back without a delivery sends its status before the transcript is drawn again, as before", async () => {
+	test("a queue taken back without a delivery sends its status without painting a frame for it first, as before", async () => {
 		const toolHold = createGate();
 		const child = await createHarness({ tools: [holdTool(toolHold)] });
 		child.setResponses(busyTurnResponses());
@@ -238,10 +253,15 @@ describe("a queued message the isolated engine's subagent takes", () => {
 			await flush();
 			view.engineSteps.length = 0;
 
-			// Alt+Up takes the queue back: nothing reaches the transcript, so nothing is drawn ahead of the status.
+			// Alt+Up takes the queue back: nothing reaches the transcript, so no frame is painted ahead of the status. The
+			// running tool's spinner may still repaint the transcript on its own before the status goes.
 			child.session.clearQueue();
-			await waitFor("the cleared status", () => view.engineSteps.includes("status "));
-			assert.equal(view.engineSteps[0], "status ", view.engineSteps.join("\n"));
+			await waitFor("the cleared status", () => view.engineSteps.some((step) => step.endsWith("status ")));
+			assert.equal(
+				view.engineSteps.find((step) => step.endsWith("status ")),
+				"status ",
+				view.engineSteps.join("\n"),
+			);
 
 			toolHold.release.resolve();
 			await turn;
