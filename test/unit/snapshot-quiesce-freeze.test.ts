@@ -17,6 +17,7 @@ import {
 	rmSync,
 	statfsSync,
 	statSync,
+	truncateSync,
 	writeFileSync,
 	writeSync,
 } from "node:fs";
@@ -884,7 +885,12 @@ describe("cleaning up after a process was killed while it read a copy's listing"
 			const ownCopy = join(root, `.atomic-listing-4194396-${tag}-w`);
 			// Another image in the folder, attached read-write: only the folder's own copy may be.
 			const writable = join(root, `.atomic-listing-4194395-${tag}-v`);
-			for (const staging of [named, otherImage, tmpfs, ownCopy, writable]) {
+			// The image the folder names, not a copy of it, attached read-only, as a read of a detached image does.
+			const readOnlyImage = join(root, `.atomic-listing-4194394-${tag}-u`);
+			// Its own copy, but holding another file system than a worktree image's.
+			const otherFileSystem = join(root, `.atomic-listing-4194393-${tag}-t`);
+			const stagings = [named, otherImage, tmpfs, ownCopy, writable, readOnlyImage, otherFileSystem];
+			for (const staging of stagings) {
 				mkdirSync(join(staging, "mnt"), { recursive: true, mode: 0o700 });
 			}
 			const attached = [
@@ -892,6 +898,7 @@ describe("cleaning up after a process was killed while it read a copy's listing"
 				[otherImage, "copy.img", "ro,"],
 				[ownCopy, "copy.img", ""],
 				[writable, "other.img", ""],
+				[readOnlyImage, "worktree.img", "ro,"],
 			] as const;
 			for (const [staging, file, access] of attached) {
 				await controller.createImage!({
@@ -905,6 +912,22 @@ describe("cleaning up after a process was killed while it read a copy's listing"
 			writeFileSync(join(named, "image"), join(named, "copy.img"));
 			writeFileSync(join(ownCopy, "image"), join(ownCopy, "copy.img"));
 			writeFileSync(join(writable, "image"), join(writable, "other.img"));
+			writeFileSync(join(readOnlyImage, "image"), join(readOnlyImage, "worktree.img"));
+			const ext4 = join(otherFileSystem, "copy.img");
+			writeFileSync(ext4, "");
+			truncateSync(ext4, 64 * 1024 * 1024);
+			assert.equal(spawnSync("mkfs.ext4", ["-q", "-F", ext4]).status, 0);
+			const attachExt4 = [
+				"-n",
+				"mount",
+				"-o",
+				"loop,nosuid,nodev,noexec,noatime",
+				ext4,
+				join(otherFileSystem, "mnt"),
+			];
+			assert.equal(spawnSync("sudo", attachExt4).status, 0);
+			writeFileSync(join(otherFileSystem, "image"), ext4);
+			const mounted = (staging: string) => spawnSync("mountpoint", ["-q", join(staging, "mnt")]).status === 0;
 			// Names another image than the one attached there.
 			writeFileSync(join(otherImage, "image"), join(root, "worktree.img"));
 			assert.equal(
@@ -920,11 +943,13 @@ describe("cleaning up after a process was killed while it read a copy's listing"
 					false,
 					"the folder's own copy, attached read-write, was detached and removed",
 				);
-				assert.ok(existsSync(join(otherImage, "copy.img")), "a copy the record doesn't name stays attached");
-				assert.ok(existsSync(join(tmpfs, "mnt")), "another kind of mount stays where it is");
-				assert.ok(existsSync(join(writable, "other.img")), "another image attached read-write stays attached");
+				assert.equal(mounted(readOnlyImage), false, "the image the record names, attached read-only, was detached");
+				assert.ok(mounted(otherImage), "a copy the record doesn't name stays attached");
+				assert.ok(mounted(tmpfs), "another kind of mount stays where it is");
+				assert.ok(mounted(writable), "another image attached read-write stays attached");
+				assert.ok(mounted(otherFileSystem), "a copy holding another file system stays attached");
 			} finally {
-				for (const staging of [named, otherImage, tmpfs, ownCopy, writable]) {
+				for (const staging of stagings) {
 					spawnSync("sudo", ["-n", "umount", join(staging, "mnt")], { stdio: "ignore" });
 				}
 			}
