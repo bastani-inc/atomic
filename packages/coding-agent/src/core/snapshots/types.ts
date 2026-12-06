@@ -18,6 +18,7 @@ import {
 	type SnapshotStorageKind,
 	type SnapshotStorageTuning,
 } from "../snapshot-storage/index.js";
+import type { RestoreFilesProgress, RestoreFilesReport } from "./restore-files.js";
 
 export type {
 	BlockdiffActiveEngine,
@@ -1048,7 +1049,47 @@ export interface AgentSessionSnapshotsHandle {
 	}): Promise<SnapshotSaveReport>;
 	status(): Promise<SnapshotStatusReport>;
 	head(options?: { readonly signal?: AbortSignal }): Promise<SnapshotHeadReport>;
+	/**
+	 * Restores an earlier saved version's files into this session's worktree, in place, while it stays mounted (Linux
+	 * only for now). Saves the current files first (refusing with that save's error when it fails), so they can be
+	 * restored again later. Refuses with `busy`, naming them, while other programs use the worktree; programs that start
+	 * using it meanwhile are named in `programs`, and paths they change in `differences`.
+	 *
+	 * @example
+	 * const saved = await session.snapshots.savedFilesAt(entryId);
+	 * if (saved && !saved.isCurrent) {
+	 *   const report = await session.snapshots.restoreFiles({ generation: saved.generation });
+	 *   console.log(`Restored version ${report.generation}; undo with version ${report.previousGeneration}`);
+	 * }
+	 */
+	restoreFiles(options: {
+		readonly generation: number;
+		readonly signal?: AbortSignal;
+		readonly onProgress?: (progress: RestoreFilesProgress) => void;
+	}): Promise<RestoreFilesReport>;
+	/**
+	 * Gets the saved version of the files at a conversation entry: the last version saved at or before the point a move
+	 * to that entry lands on (for a user message, the point before it). `undefined` when nothing was saved by then in
+	 * this worktree.
+	 */
+	savedFilesAt(entryId: string): Promise<SavedFilesAtEntry | undefined>;
 }
+
+/** The saved version of the files at a conversation entry. */
+export interface SavedFilesAtEntry {
+	readonly generation: number;
+	readonly snapshotId: string;
+	/** When that version was saved, as an ISO 8601 time. */
+	readonly savedAt: string;
+	/**
+	 * True when the worktree's files were last saved as this version, so restoring it would change nothing but edits
+	 * made since. False while a restore of files that stopped part way is unfinished, since the files are then partly
+	 * from another version.
+	 */
+	readonly isCurrent: boolean;
+}
+
+export type { RestoreFilesPhase, RestoreFilesProgress, RestoreFilesReport } from "./restore-files.js";
 
 export interface AgentSessionCloseOptions {
 	readonly snapshots?: "save" | "skip";

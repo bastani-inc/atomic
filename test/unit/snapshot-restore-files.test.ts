@@ -1,0 +1,521 @@
+import assert from "node:assert/strict";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import {
+	closeSync,
+	copyFileSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+	writeSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+	initSnapshotWorktree,
+	prepareSnapshotBase,
+	type SnapshotMountController,
+	type SnapshotSdkOptions,
+	saveSnapshot,
+} from "@bastani/atomic";
+import { afterEach, describe, test } from "vitest";
+import { attachImageReadOnly } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
+import {
+	readRestoreFilesMarker,
+	resolveWorktreeStateDir,
+	tempOwnerTag,
+} from "../../packages/coding-agent/src/core/snapshots/markers.js";
+import {
+	beginRestoreFiles,
+	interruptedRestoreFiles,
+	restoreFilesInPlace,
+} from "../../packages/coding-agent/src/core/snapshots/restore-files.js";
+
+const IMAGE_BYTES = 512 * 1024 * 1024;
+const cleanups: Array<() => void> = [];
+const tempDirs: string[] = [];
+
+afterEach(() => {
+	while (cleanups.length > 0) cleanups.pop()!();
+	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+function linuxXfsRoot(): string | undefined {
+	const xfsRoot = process.env.ATOMIC_BLOCKDIFF_XFS_DIR;
+	if (process.platform !== "linux" || !xfsRoot) return undefined;
+	const canSudo =
+		(typeof process.getuid === "function" && process.getuid() === 0) ||
+		spawnSync("sudo", ["-n", "true"], { stdio: "ignore" }).status === 0;
+	return canSudo ? xfsRoot : undefined;
+}
+
+function unmount(mountPoint: string): void {
+	const root = typeof process.getuid === "function" && process.getuid() === 0;
+	spawnSync(root ? "umount" : "sudo", root ? [mountPoint] : ["-n", "umount", mountPoint], { stdio: "ignore" });
+}
+
+interface RealWorktree {
+	readonly cwd: string;
+	readonly snapshots: SnapshotSdkOptions;
+	readonly agentDir: string;
+	save(): Promise<number>;
+}
+
+/** A real worktree on loopback XFS with `v1` saved as the first version and `v2` saved as the second. */
+async function realWorktreeWithTwoVersions(xfsRoot: string): Promise<RealWorktree> {
+	const root = mkdtempSync(join(xfsRoot, "atomic-restore-files-"));
+	tempDirs.push(root);
+	const cwd = join(root, "worktree");
+	const agentDir = join(root, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	const snapshots: SnapshotSdkOptions = {
+		on: true,
+		storage: pathToFileURL(join(root, "store")).toString(),
+		baseCacheDir: join(root, "bases"),
+		imageDir: join(root, "images"),
+		imageSizeBytes: IMAGE_BYTES,
+	};
+	const prepared = await prepareSnapshotBase({
+		imageSizeBytes: IMAGE_BYTES,
+		setup: (mp) => writeFileSync(join(mp, "README.md"), "base\n"),
+		snapshots,
+		agentDir,
+		env: {},
+	});
+	await initSnapshotWorktree({
+		cwd,
+		baseId: prepared.base.baseId,
+		chain: "restore-files",
+		snapshots,
+		agentDir,
+		env: {},
+	});
+	cleanups.push(() => unmount(cwd));
+	const save = async (): Promise<number> => {
+		const saved = await saveSnapshot({ cwd, chain: "restore-files", reason: "manual", snapshots, agentDir, env: {} });
+		if (!saved.saved) throw saved.error;
+		return saved.generation;
+	};
+	writeFileSync(join(cwd, "app.js"), "v1\n");
+	mkdirSync(join(cwd, "src"));
+	writeFileSync(join(cwd, "src/only-in-v1.ts"), "kept from v1\n");
+	assert.equal(await save(), 1);
+	writeFileSync(join(cwd, "app.js"), "v2\n");
+	rmSync(join(cwd, "src/only-in-v1.ts"));
+	writeFileSync(join(cwd, "src/added-in-v2.ts"), "v2 only\n");
+	mkdirSync(join(cwd, "generated"));
+	for (let i = 0; i < 300; i += 1) writeFileSync(join(cwd, "generated", `out-${i}.js`), `// ${i}\n`);
+	assert.equal(await save(), 2);
+	return { cwd, snapshots, agentDir, save };
+}
+
+/** A process whose current folder is `cwd`, as a person's shell inside the worktree is. */
+function shellInside(cwd: string): ChildProcess {
+	const shell = spawn("sleep", ["300"], { cwd, stdio: "ignore" });
+	cleanups.push(() => shell.kill());
+	return shell;
+}
+
+describe("restoring an earlier version's files into a worktree that stays mounted", () => {
+	test("another program using the worktree refuses the restore by name, and no file changes", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		const shell = shellInside(wt.cwd);
+		writeFileSync(join(wt.cwd, "unsaved.txt"), "edited after the last save\n");
+		await assert.rejects(
+			restoreFilesInPlace({
+				cwd: wt.cwd,
+				generation: 999,
+				snapshots: wt.snapshots,
+				agentDir: wt.agentDir,
+				env: {},
+				saveCurrent: wt.save,
+				saveResult: wt.save,
+			}),
+			(error: { code?: string }) => error.code === "generation-not-found",
+			"a version that doesn't exist is named first, before the programs in the way",
+		);
+
+		await assert.rejects(
+			restoreFilesInPlace({
+				cwd: wt.cwd,
+				generation: 1,
+				snapshots: wt.snapshots,
+				agentDir: wt.agentDir,
+				env: {},
+				saveCurrent: wt.save,
+				saveResult: wt.save,
+			}),
+			(error: { code?: string; message?: string }) =>
+				error.code === "busy" &&
+				(error.message ?? "").includes(`sleep (pid ${shell.pid})`) &&
+				(error.message ?? "").includes("atomic snapshots fork --from-chain restore-files --generation 1 --into"),
+		);
+		assert.equal(readFileSync(join(wt.cwd, "app.js"), "utf8"), "v2\n");
+		assert.equal(readFileSync(join(wt.cwd, "unsaved.txt"), "utf8"), "edited after the last save\n");
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		assert.equal(await readRestoreFilesMarker(stateDir), undefined);
+	});
+
+	test("the files become version 1's, and the files from before are a version too", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		writeFileSync(join(wt.cwd, "unsaved.txt"), "edited after the last save\n");
+
+		const report = await restoreFilesInPlace({
+			cwd: wt.cwd,
+			generation: 1,
+			snapshots: wt.snapshots,
+			agentDir: wt.agentDir,
+			env: {},
+			saveCurrent: wt.save,
+			saveResult: wt.save,
+		});
+
+		assert.equal(report.status, "restored", report.differences.join(", "));
+		assert.deepEqual(report.programs, []);
+		assert.equal(report.generation, 1);
+		assert.equal(report.previousGeneration, 3, "the edited files were saved before anything changed");
+		assert.equal(report.savedGeneration, 4);
+		assert.equal(readFileSync(join(wt.cwd, "app.js"), "utf8"), "v1\n");
+		assert.deepEqual(readdirSync(join(wt.cwd, "src")), ["only-in-v1.ts"]);
+		assert.equal(existsSync(join(wt.cwd, "unsaved.txt")), false);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		assert.equal(await readRestoreFilesMarker(stateDir), undefined);
+
+		const undo = await restoreFilesInPlace({
+			cwd: wt.cwd,
+			generation: report.previousGeneration,
+			snapshots: wt.snapshots,
+			agentDir: wt.agentDir,
+			env: {},
+			saveCurrent: wt.save,
+			saveResult: wt.save,
+		});
+		assert.equal(undo.status, "restored", undo.differences.join(", "));
+		assert.equal(readFileSync(join(wt.cwd, "unsaved.txt"), "utf8"), "edited after the last save\n");
+		assert.equal(readFileSync(join(wt.cwd, "app.js"), "utf8"), "v2\n");
+	});
+
+	test("a program that starts using the worktree during the restore is named, and the replaced files are kept", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		let started: ChildProcess | undefined;
+
+		const report = await restoreFilesInPlace({
+			cwd: wt.cwd,
+			generation: 1,
+			snapshots: wt.snapshots,
+			agentDir: wt.agentDir,
+			env: {},
+			saveCurrent: wt.save,
+			saveResult: wt.save,
+			onProgress: (progress) => {
+				if (progress.phase === "restoring-files" && started === undefined) started = shellInside(wt.cwd);
+			},
+		});
+
+		assert.equal(report.status, "restored-with-differences");
+		assert.deepEqual(report.programs, [`sleep (pid ${started?.pid})`]);
+		assert.ok(report.keptIn !== undefined);
+		assert.equal(readFileSync(join(wt.cwd, "app.js"), "utf8"), "v1\n");
+		assert.equal(readFileSync(join(wt.cwd, report.keptIn, "kept/app.js"), "utf8"), "v2\n");
+	});
+
+	test("a copy that can't be detached stays with its folder, the other is detached, and the files are restored", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		let staging: string | undefined;
+		let holder: ChildProcess | undefined;
+
+		const report = await restoreFilesInPlace({
+			cwd: wt.cwd,
+			generation: 1,
+			snapshots: wt.snapshots,
+			agentDir: wt.agentDir,
+			env: {},
+			saveCurrent: wt.save,
+			saveResult: wt.save,
+			onProgress: (progress) => {
+				if (progress.phase !== "checking" || staging !== undefined) return;
+				// A program sits in the copy being restored from, so detaching it fails.
+				staging = join(stateDir, readdirSync(stateDir).find((name) => name.startsWith(".atomic-restore-files-"))!);
+				holder = spawn("sleep", ["300"], { cwd: join(staging, "target", "files"), stdio: "ignore" });
+			},
+		});
+		cleanups.push(() => {
+			holder?.kill("SIGKILL");
+			spawnSync("sleep", ["0.5"]);
+			unmount(join(staging!, "target", "files"));
+		});
+
+		assert.equal(report.status, "restored", report.differences.join(", "));
+		assert.equal(readFileSync(join(wt.cwd, "app.js"), "utf8"), "v1\n");
+		const mounts = readFileSync("/proc/self/mountinfo", "utf8");
+		assert.ok(mounts.includes(join(staging!, "target", "files")), "the busy copy stays attached");
+		assert.ok(!mounts.includes(join(staging!, "saved", "files")), "the other copy was still detached");
+		assert.equal(existsSync(join(staging!, "target", "generation.img")), true, "its folder stays");
+	});
+
+	test("the private copies a killed restore left are removed by the next one, and a running one's are not", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		const tag = await tempOwnerTag();
+		const killed = join(stateDir, `.atomic-restore-files-2147483646-${tag}-AbCdEf`);
+		const running = join(stateDir, `.atomic-restore-files-${process.ppid}-${tag}-AbCdEf`);
+		mkdirSync(join(killed, "target", "files"), { recursive: true });
+		mkdirSync(join(running, "target", "files"), { recursive: true });
+		// The killed restore's read-only copy is still attached.
+		copyFileSync(join(stateDir, "worktree.img"), join(killed, "target", "generation.img"));
+		await attachImageReadOnly(join(killed, "target", "generation.img"), "xfs-raw", join(killed, "target", "files"));
+		cleanups.push(() => unmount(join(killed, "target", "files")));
+		assert.equal(existsSync(join(killed, "target", "files", "app.js")), true);
+		// A killed restore's folder whose copy is a link to somewhere else is left alone, and so is where it points.
+		const outside = join(dirname(wt.cwd), "outside");
+		mkdirSync(outside);
+		writeFileSync(join(outside, "keep.txt"), "outside\n");
+		const linked = join(stateDir, `.atomic-restore-files-2147483645-${tag}-AbCdEf`);
+		mkdirSync(join(linked, "target"), { recursive: true });
+		symlinkSync(outside, join(linked, "target", "files"));
+
+		const report = await restoreFilesInPlace({
+			cwd: wt.cwd,
+			generation: 1,
+			snapshots: wt.snapshots,
+			agentDir: wt.agentDir,
+			env: {},
+			saveCurrent: wt.save,
+			saveResult: wt.save,
+		});
+
+		assert.equal(report.status, "restored", report.differences.join(", "));
+		assert.equal(existsSync(killed), false);
+		assert.equal(existsSync(running), true);
+		assert.equal(existsSync(linked), true);
+		assert.equal(readFileSync(join(outside, "keep.txt"), "utf8"), "outside\n");
+	});
+
+	test("a file a running program writes after the first save is kept and reported, never overwritten", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+
+		const report = await restoreFilesInPlace({
+			cwd: wt.cwd,
+			generation: 1,
+			snapshots: wt.snapshots,
+			agentDir: wt.agentDir,
+			env: {},
+			saveCurrent: async () => {
+				const generation = await wt.save();
+				writeFileSync(join(wt.cwd, "app.js"), "written by a dev server after the save\n");
+				return generation;
+			},
+			saveResult: wt.save,
+		});
+
+		assert.equal(report.status, "restored-with-differences");
+		assert.deepEqual(report.differences, ["app.js"]);
+		assert.equal(readFileSync(join(wt.cwd, "app.js"), "utf8"), "written by a dev server after the save\n");
+		assert.deepEqual(readdirSync(join(wt.cwd, "src")), ["only-in-v1.ts"]);
+	});
+
+	test("a change after the comparison and before the final save is reported, not called a success", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+
+		const report = await restoreFilesInPlace({
+			cwd: wt.cwd,
+			generation: 1,
+			snapshots: wt.snapshots,
+			agentDir: wt.agentDir,
+			env: {},
+			saveCurrent: wt.save,
+			saveResult: async () => {
+				writeFileSync(join(wt.cwd, "server.log"), "a watcher wrote this before the save\n");
+				return await wt.save();
+			},
+		});
+
+		assert.equal(report.status, "restored-with-differences");
+		assert.ok(report.differences.includes("server.log"), report.differences.join(", "));
+	});
+
+	test("a restore stopped after files changed leaves a record that changes nothing, and restoring again finishes it", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		const stop = new AbortController();
+
+		const pending = await beginRestoreFiles({
+			cwd: wt.cwd,
+			generation: 1,
+			snapshots: wt.snapshots,
+			agentDir: wt.agentDir,
+			env: {},
+			saveCurrent: wt.save,
+			saveResult: wt.save,
+		});
+		await assert.rejects(
+			pending.finish({
+				signal: stop.signal,
+				onProgress: (progress) => {
+					if (progress.phase === "restoring-files" && (progress.entriesDone ?? 0) > 0) {
+						stop.abort(new Error("the process was killed"));
+					}
+				},
+			}),
+		);
+		const generatedLeft = existsSync(join(wt.cwd, "generated")) ? readdirSync(join(wt.cwd, "generated")).length : 0;
+		assert.ok(generatedLeft < 300, "some files had changed when it stopped");
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		const marker = await readRestoreFilesMarker(stateDir);
+		assert.deepEqual(marker && { target: marker.targetGeneration, previous: marker.previousGeneration }, {
+			target: 1,
+			previous: 2,
+		});
+
+		writeFileSync(join(wt.cwd, "notes.txt"), "written after the restore stopped\n");
+		const lookup = { cwd: wt.cwd, snapshots: wt.snapshots, agentDir: wt.agentDir, env: {} };
+		assert.equal((await interruptedRestoreFiles(lookup))?.targetGeneration, 1);
+		assert.equal(readFileSync(join(wt.cwd, "notes.txt"), "utf8"), "written after the restore stopped\n");
+
+		const again = await restoreFilesInPlace({ ...lookup, generation: 1, saveCurrent: wt.save, saveResult: wt.save });
+
+		assert.equal(again.status, "restored", again.differences.join(", "));
+		assert.equal(again.previousGeneration, 3, "the files as they were, including notes.txt, were saved first");
+		assert.equal(readFileSync(join(wt.cwd, "app.js"), "utf8"), "v1\n");
+		assert.equal(existsSync(join(wt.cwd, "generated")), false);
+		assert.equal(await interruptedRestoreFiles(lookup), undefined);
+	});
+
+	test("a failed save of the current files refuses the restore and changes nothing", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		writeFileSync(join(wt.cwd, "unsaved.txt"), "not saved\n");
+
+		await assert.rejects(
+			restoreFilesInPlace({
+				cwd: wt.cwd,
+				generation: 1,
+				snapshots: wt.snapshots,
+				agentDir: wt.agentDir,
+				env: {},
+				saveCurrent: async () => {
+					throw new Error("snapshot storage refused the save");
+				},
+				saveResult: wt.save,
+			}),
+			/snapshot storage refused the save/,
+		);
+		assert.equal(readFileSync(join(wt.cwd, "app.js"), "utf8"), "v2\n");
+		assert.equal(readFileSync(join(wt.cwd, "unsaved.txt"), "utf8"), "not saved\n");
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		assert.equal(await readRestoreFilesMarker(stateDir), undefined);
+	});
+});
+
+describe("restoring files in place where it isn't available", () => {
+	test.skipIf(process.platform === "linux")(
+		"on macOS and Windows it is refused with os-mismatch before any save, naming the way that works",
+		async () => {
+			let saves = 0;
+			await assert.rejects(
+				restoreFilesInPlace({
+					cwd: join(tmpdir(), "atomic-restore-files-anywhere", "worktree"),
+					generation: 4,
+					agentDir: join(tmpdir(), "atomic-restore-files-anywhere", "agent"),
+					env: {},
+					saveCurrent: async () => {
+						saves += 1;
+						return 5;
+					},
+					saveResult: async () => 6,
+				}),
+				(error: { code?: string; message?: string }) =>
+					error.code === "os-mismatch" &&
+					/isn't available on (macOS|Windows) yet, so nothing changed/.test(error.message ?? "") &&
+					/atomic snapshots rollback --generation 4 --worktree/.test(error.message ?? ""),
+			);
+			assert.equal(saves, 0);
+		},
+	);
+
+	test.skipIf(process.platform !== "linux")(
+		"a worktree mounted by a host's controller is refused with privileges before any save",
+		async () => {
+			const root = mkdtempSync(join(tmpdir(), "atomic-restore-files-host-"));
+			tempDirs.push(root);
+			const mounted = new Set<string>();
+			const controller: SnapshotMountController = {
+				async createImage({ imagePath, sizeBytes }) {
+					const fd = openSync(imagePath, "w");
+					try {
+						writeSync(fd, Buffer.alloc(4096, 0x11), 0, 4096, 0);
+						writeSync(fd, Buffer.from("END!"), 0, 4, sizeBytes - 4);
+					} finally {
+						closeSync(fd);
+					}
+				},
+				async mount({ mountPoint }) {
+					mkdirSync(mountPoint, { recursive: true });
+					mounted.add(mountPoint);
+				},
+				async unmount({ mountPoint }) {
+					mounted.delete(mountPoint);
+				},
+				async checkpoint({ imagePath }) {
+					const clonePath = `${imagePath}.checkpoint`;
+					copyFileSync(imagePath, clonePath);
+					return { clonePath, handle: clonePath };
+				},
+				async release({ handle }) {
+					rmSync(String(handle), { force: true });
+				},
+				async isMounted(mountPoint) {
+					return mounted.has(mountPoint);
+				},
+			};
+			const snapshots: SnapshotSdkOptions = {
+				on: true,
+				storage: pathToFileURL(join(root, "store")).toString(),
+				imageDir: join(root, "images"),
+				baseCacheDir: join(root, "bases"),
+				imageSizeBytes: 16 * 1024 * 1024,
+				mountController: controller,
+			};
+			let saves = 0;
+			await assert.rejects(
+				restoreFilesInPlace({
+					cwd: join(root, "worktree"),
+					generation: 1,
+					snapshots,
+					agentDir: join(root, "agent"),
+					env: {},
+					saveCurrent: async () => {
+						saves += 1;
+						return 2;
+					},
+					saveResult: async () => 3,
+				}),
+				(error: { code?: string }) => error.code === "privileges",
+			);
+			assert.equal(saves, 0);
+		},
+	);
+});

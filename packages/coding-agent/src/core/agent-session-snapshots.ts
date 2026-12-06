@@ -21,25 +21,33 @@ import type { AgentSessionEvent } from "./agent-session-types.js";
 import { trackChatRecordSave } from "./chat-record-saves.ts";
 import { releaseQuitShutdownHooks, withholdQuitShutdownHooks } from "./extensions/runner.ts";
 import { hostNoticeForEvent, showNoticeWithoutStoring } from "./host-notices.js";
-import type { SessionManager } from "./session-manager.ts";
+import type { SessionEntry, SessionManager } from "./session-manager.ts";
 import { manifestObjectKey } from "./snapshot-storage/index.js";
 import { trustSnapshotWorktreeForGit } from "./snapshots/git-trust.js";
 import {
 	type AgentSessionCloseOptions,
 	type AgentSessionSnapshotsHandle,
+	beginRestoreFiles,
 	changeFolderCommand,
 	commandInFolder,
+	forgetInterruptedRestoreFiles,
+	interruptedRestoreFiles,
 	isLegacySnapshotEntry,
 	isUnnamedHolderRefusal,
 	LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
 	lowDiskSpaceNotice,
 	mountedAgainText,
+	type PendingRestoreFiles,
 	quoteShellWord,
+	type RestoreFilesProgress,
+	type RestoreFilesReport,
 	readChainMarker,
+	readRestoreFilesMarker,
 	resolveEffectiveSnapshotConfig,
 	resolveMountController,
 	resolveWorktreeStateDir,
 	restoreSnapshotInternal,
+	type SavedFilesAtEntry,
 	type SessionSnapshotPointer,
 	SNAPSHOT_POINTER_CUSTOM_TYPE,
 	SnapshotError,
@@ -195,12 +203,13 @@ export async function openSessionSnapshots(options: {
 		await trustSnapshotWorktreeForGit(options.cwd).catch(() => {});
 	}
 	const opened = await openNoticeText(report, options);
+	const interrupted = await interruptedRestoreNotice(report, options);
 	const olderFormat =
 		(hasUnsweptLegacySnapshots || hasRemovedLegacyTombstones) &&
 		!(report.status === "conversation-only" && report.why === "older-format")
 			? OLDER_FORMAT_NOTICE
 			: undefined;
-	const notice = [opened, olderFormat].filter((line) => line !== undefined).join(" ");
+	const notice = [opened, interrupted, olderFormat].filter((line) => line !== undefined).join(" ");
 	if (notice === "") return { report };
 	return (await openNoticeStored(options.sessionManager, report, notice))
 		? { report, notice, noticeStored: true }
@@ -234,6 +243,91 @@ async function openNoticeStored(
 	} catch {
 		return false;
 	}
+}
+
+/**
+ * What brought the files back: a move to another point (`move`), a fork (`fork`), or restoring at the point the
+ * conversation is at (`here`, with the worktree's folder).
+ */
+export type RestoreFilesAfter = "move" | "fork" | { readonly here: string };
+
+/**
+ * How a person goes back to the files a restore replaced. After a `/fork`, those files were saved in the session it
+ * forked from, so the way back starts there. After a restore at the point the conversation is at, no other point holds
+ * them, so the way back is a rollback from outside the worktree.
+ */
+export function restoreFilesUndoText(previousGeneration: number, after: RestoreFilesAfter = "move"): string {
+	if (after === "fork") {
+		return `Your files from before are saved as version ${previousGeneration} in the session you forked from; to go back to them, switch to it with /resume, open /tree, select where you were, and choose Restore files.`;
+	}
+	if (after === "move") {
+		return `Your files from before are saved as version ${previousGeneration}; to go back to them, open /tree, select where you were, and choose Restore files.`;
+	}
+	const rollback = commandInFolder(
+		dirname(after.here),
+		`atomic snapshots rollback --generation ${previousGeneration} --worktree ${quoteShellWord(after.here)}`,
+	);
+	return `Your files from before are saved as version ${previousGeneration}; to go back to them, quit Atomic, then run \`${rollback}\`.`;
+}
+
+/** The paths a restore left different from the restored version, for a notice. */
+function differencesText(differences: readonly string[]): string {
+	const shown = differences.slice(0, 5).map((path) => `\`${path}\``);
+	const more = differences.length > shown.length ? `, and ${differences.length - shown.length} more` : "";
+	return `${shown.join(", ")}${more}`;
+}
+
+/** The line a session shows after restoring an earlier version's files. */
+export function restoreFilesResultText(report: RestoreFilesReport, after: RestoreFilesAfter = "move"): string {
+	if (report.status === "already-current") {
+		return `The files already match version ${report.generation}, so nothing changed.`;
+	}
+	const undo = restoreFilesUndoText(report.previousGeneration, after);
+	if (report.status === "restored-with-differences") {
+		const why = [
+			...(report.differences.length > 0
+				? [
+						`another program changed some of them while or after they were restored: ${differencesText(report.differences)}`,
+					]
+				: []),
+			...(report.programs.length > 0
+				? [
+						`these programs started using the worktree meanwhile, so what they write may not match it: ${report.programs.join(", ")}`,
+					]
+				: []),
+		].join("; and ");
+		const keptIn =
+			report.keptIn === undefined
+				? ""
+				: ` Atomic kept files it replaced in \`${report.keptIn}\` at the top of the worktree instead of deleting them; delete that folder once nothing needs them.`;
+		return `Restored the files saved as version ${report.generation}, but ${why || "a program may have written files while they were restored"}. Stop those programs, then restore again.${keptIn} ${undo}`;
+	}
+	return `Restored the files saved as version ${report.generation}. ${undo}`;
+}
+
+/**
+ * The line to show when a restore of files stopped part way (a crash, a killed process) in the worktree a session opens
+ * in; `undefined` when there was none. The files stay as they are: another program may have written them since, so
+ * only the person decides to finish the restore or go back. A worktree that came back from a saved version holds that
+ * version's files whole, so the stopped restore is forgotten.
+ */
+async function interruptedRestoreNotice(
+	report: SnapshotRestoreReport,
+	options: { readonly cwd: string; readonly agentDir: string; readonly snapshots: SnapshotSdkOptions | undefined },
+): Promise<string | undefined> {
+	if (report.status === "restored") {
+		await forgetInterruptedRestoreFiles(options).catch(() => {});
+		return undefined;
+	}
+	if (report.status !== "current") return undefined;
+	const marker = await interruptedRestoreFiles(options).catch(() => undefined);
+	if (marker === undefined) return undefined;
+	return `Restoring this worktree's files to version ${marker.targetGeneration} stopped part way, so some files are from it and some from before; Atomic left them as they are. ${interruptedRestoreChoicesText(marker.previousGeneration)}`;
+}
+
+/** How a person finishes a restore of files that stopped part way, or goes back to the files from before it. */
+export function interruptedRestoreChoicesText(previousGeneration: number, after: RestoreFilesAfter = "move"): string {
+	return `To finish it, open /tree, select the point you went to, and choose Restore files. ${restoreFilesUndoText(previousGeneration, after)}`;
 }
 
 const OLDER_FORMAT_NOTICE =
@@ -568,6 +662,152 @@ export function createSessionSnapshotsHandle(session: AgentSessionInternalSurfac
 				agentDir: session._storageAgentDir,
 				signal: options?.signal,
 			}),
+		restoreFiles: async (options) => await (await beginSessionRestoreFiles(session, options)).finish(),
+		savedFilesAt: (entryId) => savedFilesAtEntry(session, entryId),
+	};
+}
+
+/**
+ * Starts restoring `generation`'s files into the session's worktree: saves the current files first (refusing with
+ * that save's error when it fails) and records them where the conversation is now. `finish` changes the files.
+ */
+export async function beginSessionRestoreFiles(
+	session: AgentSessionInternalSurface,
+	options: {
+		readonly generation: number;
+		readonly signal?: AbortSignal;
+		readonly onProgress?: (progress: RestoreFilesProgress) => void;
+	},
+): Promise<PendingRestoreFiles> {
+	if (session.isStreaming) {
+		throw new SnapshotError({
+			code: "busy",
+			message: "Wait for the current turn to finish before restoring files.",
+			retryable: true,
+		});
+	}
+	return await beginRestoreFiles({
+		cwd: session._cwd,
+		generation: options.generation,
+		snapshots: session._snapshotsOptions,
+		rpc: session._rpcSnapshotsOverride,
+		agentDir: session._storageAgentDir,
+		signal: options.signal,
+		onProgress: options.onProgress,
+		saveCurrent: async () => {
+			const saved = await runSessionSnapshotSave(session, {
+				reason: "manual",
+				stopBackgroundWork: true,
+				keepMounted: true,
+				signal: options.signal,
+			});
+			if (!saved.saved) throw saved.error;
+			return saved.generation;
+		},
+		saveResult: () => saveRestoredFiles(session, options.signal),
+	});
+}
+
+/** Saves the files a restore just put in the session's worktree, returning their version, or `undefined` if it couldn't. */
+export async function saveRestoredFiles(
+	session: AgentSessionInternalSurface,
+	signal?: AbortSignal,
+): Promise<number | undefined> {
+	const saved = await runSessionSnapshotSave(session, { reason: "manual", keepMounted: true, signal });
+	return saved.saved ? saved.generation : undefined;
+}
+
+/** The entry a move to `entryId` lands on: the point before a message the person sent, otherwise the entry itself. */
+async function landingEntryId(session: AgentSessionInternalSurface, entryId: string): Promise<string | null> {
+	const entry = session.sessionManager.getEntry(entryId) ?? (await session.sessionManager.readEntry(entryId));
+	if (entry === undefined) return null;
+	const sentByPerson = (entry.type === "message" && entry.message.role === "user") || entry.type === "custom_message";
+	return sentByPerson ? entry.parentId : entry.id;
+}
+
+function pointerIn(entry: { readonly type: string; readonly customType?: string; readonly data?: unknown }) {
+	if (entry.type !== "custom" || entry.customType !== SNAPSHOT_POINTER_CUSTOM_TYPE) return undefined;
+	const pointer = entry.data as Partial<SessionSnapshotPointer> | undefined;
+	return pointer?.version === 3 &&
+		typeof pointer.chain === "string" &&
+		Number.isSafeInteger(pointer.generation) &&
+		typeof pointer.snapshotId === "string"
+		? (pointer as SessionSnapshotPointer)
+		: undefined;
+}
+
+/** Entries that move the conversation on, rather than recording something at the point it is at. */
+const CONVERSATION_ENTRY_TYPES: ReadonlySet<string> = new Set([
+	"message",
+	"custom_message",
+	"branch_summary",
+	"compaction",
+	"context_compaction",
+	"context_edit",
+]);
+
+/**
+ * The last version of `chain` saved while the conversation was at `entryId`: the saves recorded after it before the
+ * conversation went on (a save records its pointer below the point the conversation is at, possibly after other
+ * records such as a session summary), else the last one recorded above it.
+ */
+async function filesPointerAt(
+	session: AgentSessionInternalSurface,
+	entryId: string | null,
+	chain: string,
+): Promise<SessionSnapshotPointer | undefined> {
+	if (entryId === null) return undefined;
+	let latest: SessionSnapshotPointer | undefined;
+	const below = [entryId];
+	while (below.length > 0) {
+		for (const child of session.sessionManager.getChildren(below.pop()!)) {
+			// The point lasts until the conversation goes on; saves, summaries and other records stay at it.
+			if (CONVERSATION_ENTRY_TYPES.has(child.type)) continue;
+			const pointer = pointerIn(child);
+			if (pointer?.chain === chain && (latest === undefined || pointer.generation > latest.generation)) {
+				latest = pointer;
+			}
+			below.push(child.id);
+		}
+	}
+	if (latest !== undefined) return latest;
+	for (let id: string | null = entryId; id !== null; ) {
+		const entry: SessionEntry | undefined =
+			session.sessionManager.getEntry(id) ?? (await session.sessionManager.readEntry(id));
+		if (entry === undefined) return undefined;
+		const pointer = pointerIn(entry);
+		if (pointer?.chain === chain) return pointer;
+		id = entry.parentId;
+	}
+	return undefined;
+}
+
+async function savedFilesAtEntry(
+	session: AgentSessionInternalSurface,
+	entryId: string,
+): Promise<SavedFilesAtEntry | undefined> {
+	const entry = session.sessionManager.getEntry(entryId) ?? (await session.sessionManager.readEntry(entryId));
+	if (entry === undefined) throw new Error(`This session has no entry "${entryId}".`);
+	const config = await resolveEffectiveSnapshotConfig({
+		cwd: session._cwd,
+		agentDir: session._storageAgentDir,
+		sdk: session._snapshotsOptions,
+		rpc: session._rpcSnapshotsOverride,
+		requireStorageWhenEnabled: false,
+	});
+	if (!config.active) return undefined;
+	const { stateDir } = await resolveWorktreeStateDir(config.imageDir, session._cwd);
+	const [marker, stopped] = await Promise.all([readChainMarker(stateDir), readRestoreFilesMarker(stateDir)]);
+	if (marker === undefined) return undefined;
+	const pointer = await filesPointerAt(session, await landingEntryId(session, entryId), marker.chain);
+	if (pointer === undefined) return undefined;
+	return {
+		generation: pointer.generation,
+		snapshotId: pointer.snapshotId,
+		savedAt: pointer.savedAt,
+		// The worktree's files were last saved as this version. After a restore stopped part way, no saved version is
+		// known to hold them.
+		isCurrent: stopped?.chain !== marker.chain && marker.generation === pointer.generation,
 	};
 }
 

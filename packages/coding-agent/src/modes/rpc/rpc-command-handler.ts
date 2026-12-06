@@ -1097,6 +1097,22 @@ export function createRpcCommandHandler({
 					return createRpcErrorResponse(id, "rollback_snapshot", formatRpcErrorMessage(error), error);
 				}
 			}
+			case "get_saved_files": {
+				try {
+					const saved = await session.snapshots.savedFilesAt(command.entryId);
+					return createRpcSuccessResponse(id, "get_saved_files", { saved: saved ?? null });
+				} catch (error) {
+					return createRpcErrorResponse(id, "get_saved_files", formatRpcErrorMessage(error), error);
+				}
+			}
+			case "restore_files": {
+				try {
+					const report = await session.snapshots.restoreFiles({ generation: command.generation });
+					return createRpcSuccessResponse(id, "restore_files", report);
+				} catch (error) {
+					return createRpcErrorResponse(id, "restore_files", formatRpcErrorMessage(error), error);
+				}
+			}
 			case "fork_snapshot": {
 				try {
 					const sdkOptions = (session as unknown as { _snapshotsOptions?: SnapshotSdkOptions })._snapshotsOptions;
@@ -1243,11 +1259,19 @@ export function createRpcCommandHandler({
 			}
 
 			case "fork": {
-				const result = await runtimeHost.fork(command.entryId);
+				const result = await runtimeHost.fork(
+					command.entryId,
+					command.restoreFiles === true ? { restoreFiles: true } : undefined,
+				);
 				if (!result.cancelled) {
 					await rebindSession();
 				}
-				return createRpcSuccessResponse(id, "fork", { text: result.selectedText, cancelled: result.cancelled });
+				return createRpcSuccessResponse(id, "fork", {
+					text: result.selectedText,
+					cancelled: result.cancelled,
+					...(result.filesRestored !== undefined ? { filesRestored: result.filesRestored } : {}),
+					...(result.filesRestoreError !== undefined ? { filesRestoreError: result.filesRestoreError } : {}),
+				});
 			}
 
 			case "clone": {
@@ -1410,6 +1434,8 @@ export function createRpcCommandHandler({
 					aborted: result.aborted,
 					editorText: result.editorText,
 					summaryEntry: result.summaryEntry,
+					...(result.filesRestored !== undefined ? { filesRestored: result.filesRestored } : {}),
+					...(result.filesRestoreError !== undefined ? { filesRestoreError: result.filesRestoreError } : {}),
 				});
 			}
 

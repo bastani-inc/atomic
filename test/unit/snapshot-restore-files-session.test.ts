@@ -1,0 +1,280 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+	type AgentSession,
+	AuthStorage,
+	createAgentSession,
+	initSnapshotWorktree,
+	ModelRuntime,
+	prepareSnapshotBase,
+	SessionManager,
+	SNAPSHOT_POINTER_CUSTOM_TYPE,
+	type SnapshotSdkOptions,
+} from "@bastani/atomic";
+import { registerFauxProvider } from "@bastani/atomic-ai/compat";
+import { afterEach, describe, test } from "vitest";
+import { announceSessionSnapshots } from "../../packages/coding-agent/src/core/agent-session-snapshots.js";
+import {
+	readChainMarker,
+	resolveWorktreeStateDir,
+	writeRestoreFilesMarker,
+} from "../../packages/coding-agent/src/core/snapshots/markers.js";
+
+const IMAGE_BYTES = 512 * 1024 * 1024;
+const cleanups: Array<() => void | Promise<void>> = [];
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+	while (cleanups.length > 0) await cleanups.pop()!();
+	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+function linuxXfsRoot(): string | undefined {
+	const xfsRoot = process.env.ATOMIC_BLOCKDIFF_XFS_DIR;
+	if (process.platform !== "linux" || !xfsRoot) return undefined;
+	const canSudo =
+		(typeof process.getuid === "function" && process.getuid() === 0) ||
+		spawnSync("sudo", ["-n", "true"], { stdio: "ignore" }).status === 0;
+	return canSudo ? xfsRoot : undefined;
+}
+
+function unmount(mountPoint: string): void {
+	const root = typeof process.getuid === "function" && process.getuid() === 0;
+	spawnSync(root ? "umount" : "sudo", root ? [mountPoint] : ["-n", "umount", mountPoint], { stdio: "ignore" });
+}
+
+interface Workspace {
+	readonly root: string;
+	readonly cwd: string;
+	readonly agentDir: string;
+	readonly sessionDir: string;
+	readonly snapshots: SnapshotSdkOptions;
+}
+
+async function snapshotWorktree(xfsRoot: string): Promise<Workspace> {
+	const root = mkdtempSync(join(xfsRoot, "atomic-restore-files-session-"));
+	tempDirs.push(root);
+	const cwd = join(root, "worktree");
+	const agentDir = join(root, "agent");
+	const sessionDir = join(root, "sessions");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(sessionDir, { recursive: true });
+	const snapshots: SnapshotSdkOptions = {
+		on: true,
+		storage: pathToFileURL(join(root, "store")).toString(),
+		baseCacheDir: join(root, "bases"),
+		imageDir: join(root, "images"),
+		imageSizeBytes: IMAGE_BYTES,
+	};
+	const prepared = await prepareSnapshotBase({
+		imageSizeBytes: IMAGE_BYTES,
+		setup: (mp) => writeFileSync(join(mp, "README.md"), "base\n"),
+		snapshots,
+		agentDir,
+		env: {},
+	});
+	await initSnapshotWorktree({ cwd, baseId: prepared.base.baseId, snapshots, agentDir, env: {} });
+	cleanups.push(() => unmount(cwd));
+	return { root, cwd, agentDir, sessionDir, snapshots };
+}
+
+async function openSession(ws: Workspace, sessionManager: SessionManager): Promise<AgentSession> {
+	const faux = registerFauxProvider();
+	cleanups.push(() => faux.unregister());
+	const credentials = AuthStorage.inMemory();
+	await credentials.modify(faux.getModel().provider, async () => ({ type: "api_key", key: "faux-key" }));
+	const modelRuntime = await ModelRuntime.create({ credentials, modelsPath: join(ws.agentDir, "models.json") });
+	const model = faux.getModel();
+	modelRuntime.registerProvider(model.provider, { baseUrl: model.baseUrl, api: model.api, models: [{ ...model }] });
+	const { session } = await createAgentSession({
+		cwd: ws.cwd,
+		agentDir: ws.agentDir,
+		modelRuntime,
+		model,
+		noTools: "all",
+		builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
+		sessionManager,
+		snapshots: ws.snapshots,
+	});
+	cleanups.push(() => session.dispose().catch(() => {}));
+	return session;
+}
+
+async function saved(session: AgentSession): Promise<number> {
+	const report = await session.snapshots.save({ reason: "manual" });
+	if (!report.saved) throw report.error;
+	return report.generation;
+}
+
+/** A session in a real worktree with two turns, each followed by a save: version 1 then version 2. */
+async function sessionWithTwoSavedTurns(ws: Workspace) {
+	const sessionManager = await SessionManager.create(ws.cwd, ws.sessionDir);
+	const session = await openSession(ws, sessionManager);
+	await sessionManager.appendMessage({ role: "user", content: "write version one", timestamp: 1 });
+	writeFileSync(join(ws.cwd, "app.js"), "v1\n");
+	assert.equal(await saved(session), 1);
+	const secondPrompt = await sessionManager.appendMessage({
+		role: "user",
+		content: "write version two",
+		timestamp: 2,
+	});
+	writeFileSync(join(ws.cwd, "app.js"), "v2\n");
+	assert.equal(await saved(session), 2);
+	return { session, sessionManager, secondPrompt };
+}
+
+describe("going back in a conversation and restoring that point's files", () => {
+	test("the saved files at a prompt are those from before it, and restoring them moves both the conversation and the files", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const ws = await snapshotWorktree(xfsRoot);
+		const { session, sessionManager, secondPrompt } = await sessionWithTwoSavedTurns(ws);
+
+		const offer = await session.snapshots.savedFilesAt(secondPrompt);
+		assert.equal(offer?.generation, 1);
+		assert.equal(offer?.isCurrent, false);
+		// Where the conversation is: an entry after the last turn's save, with an edit made since in a shell.
+		// Where the conversation is: an answer after the second save, then the save at the end of that turn, then an
+		// edit in a shell.
+		const leaf = await sessionManager.appendCustomEntry("test.where-it-was", {});
+		writeFileSync(join(ws.cwd, "app.js"), "v2 answer\n");
+		assert.equal(await saved(session), 3);
+		// Other records the session keeps at that point, such as a session summary, come before the next save.
+		await sessionManager.appendCustomEntry("test.record-at-that-point", {});
+		writeFileSync(join(ws.cwd, "notes.txt"), "edited in a shell after the last save\n");
+		assert.equal((await session.snapshots.savedFilesAt(leaf))?.isCurrent, true);
+
+		const result = await session.navigateTree(secondPrompt, { restoreFiles: true });
+
+		assert.equal(result.cancelled, false);
+		assert.equal(result.filesRestoreError, undefined);
+		assert.equal(result.filesRestored?.status, "restored");
+		assert.equal(result.filesRestored?.generation, 1);
+		assert.equal(readFileSync(join(ws.cwd, "app.js"), "utf8"), "v1\n");
+		assert.equal(result.editorText, "write version two");
+		assert.equal(result.filesRestored?.previousGeneration, 4, "the shell edit was saved first");
+		const back = await session.snapshots.savedFilesAt(leaf);
+		assert.equal(back?.generation, 4, "where the conversation was offers the files saved right before the restore");
+		assert.equal(back?.isCurrent, false);
+
+		await session.navigateTree(leaf, { restoreFiles: true });
+		assert.equal(readFileSync(join(ws.cwd, "notes.txt"), "utf8"), "edited in a shell after the last save\n");
+		assert.equal(readFileSync(join(ws.cwd, "app.js"), "utf8"), "v2 answer\n");
+	});
+
+	test("a restore refused because another program uses the worktree moves only the conversation, and the files can follow later", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const ws = await snapshotWorktree(xfsRoot);
+		const { session, sessionManager, secondPrompt } = await sessionWithTwoSavedTurns(ws);
+		const program = spawn("sleep", ["300"], { cwd: ws.cwd, stdio: "ignore" });
+		cleanups.push(() => {
+			program.kill();
+		});
+
+		const refused = await session.navigateTree(secondPrompt, { restoreFiles: true });
+
+		assert.equal(refused.filesRestoreError?.code, "busy");
+		assert.match(refused.filesRestoreError?.message ?? "", new RegExp(`sleep \\(pid ${program.pid}\\)`));
+		assert.equal(refused.filesRestoreError?.previousGeneration, undefined, "no file changed");
+		assert.equal(readFileSync(join(ws.cwd, "app.js"), "utf8"), "v2\n");
+		const here = sessionManager.getLeafId()!;
+		const saved = await session.snapshots.savedFilesAt(here);
+		assert.equal(saved?.generation, 1);
+		assert.equal(saved?.isCurrent, false, "the files here aren't the ones saved here");
+
+		program.kill();
+		await new Promise((resolve) => program.once("exit", resolve));
+		const later = await session.navigateTree(here, { restoreFiles: true });
+
+		assert.equal(later.filesRestored?.status, "restored");
+		assert.equal(readFileSync(join(ws.cwd, "app.js"), "utf8"), "v1\n");
+	});
+
+	test("asking for the saved files at an entry the session doesn't have is an error", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const ws = await snapshotWorktree(xfsRoot);
+		const { session } = await sessionWithTwoSavedTurns(ws);
+
+		await assert.rejects(
+			session.snapshots.savedFilesAt("no-such-entry"),
+			/This session has no entry "no-such-entry"/,
+		);
+	});
+
+	test("without restoreFiles, moving the conversation leaves the files alone", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const ws = await snapshotWorktree(xfsRoot);
+		const { session, secondPrompt } = await sessionWithTwoSavedTurns(ws);
+
+		const result = await session.navigateTree(secondPrompt);
+
+		assert.equal(result.filesRestored, undefined);
+		assert.equal(readFileSync(join(ws.cwd, "app.js"), "utf8"), "v2\n");
+	});
+
+	test("a restore that stopped part way is only reported when the session opens again, and restoring at the current point finishes it", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const ws = await snapshotWorktree(xfsRoot);
+		const { session, sessionManager } = await sessionWithTwoSavedTurns(ws);
+		const sessionFile = sessionManager.getSessionFile();
+		assert.ok(sessionFile !== undefined);
+		await session.dispose();
+		const { stateDir } = await resolveWorktreeStateDir(ws.snapshots.imageDir!, ws.cwd);
+		const chain = (await readChainMarker(stateDir))!.chain;
+		// A restore toward version 2, the files of the point the conversation is at, stopped before it reached app.js.
+		await writeRestoreFilesMarker(stateDir, {
+			version: 1,
+			chain,
+			targetGeneration: 2,
+			previousGeneration: 1,
+			startedAt: new Date().toISOString(),
+		});
+		writeFileSync(join(ws.cwd, "app.js"), "v1\n");
+		writeFileSync(join(ws.cwd, "notes.txt"), "written after the restore stopped\n");
+
+		const reopened = await openSession(ws, await SessionManager.open(sessionFile, ws.sessionDir));
+		const notices: string[] = [];
+		reopened.subscribe((event) => {
+			if (event.type === "snapshot_restored" && event.notice !== undefined) notices.push(event.notice);
+		});
+		announceSessionSnapshots(reopened);
+
+		assert.equal(readFileSync(join(ws.cwd, "app.js"), "utf8"), "v1\n", "opening changed no file");
+		assert.equal(readFileSync(join(ws.cwd, "notes.txt"), "utf8"), "written after the restore stopped\n");
+		assert.equal(notices.length, 1);
+		assert.match(notices[0]!, /to version 2 stopped part way, so some files are from it and some from before/);
+		assert.match(notices[0]!, /To finish it, open \/tree, select the point you went to, and choose Restore files/);
+		assert.match(notices[0]!, /saved as version 1/);
+
+		const leaf = reopened.sessionManager.getLeafId()!;
+		const atLeaf = await reopened.snapshots.savedFilesAt(leaf);
+		assert.equal(atLeaf?.isCurrent, false, "while the restore is unfinished, no version is current");
+		const result = await reopened.navigateTree(leaf, { restoreFiles: true });
+
+		assert.equal(result.filesRestoreError, undefined);
+		assert.equal(result.filesRestored?.status, "restored");
+		assert.equal(result.filesRestored?.generation, 2);
+		assert.equal(result.filesRestored?.previousGeneration, 3, "the mixed files were saved first");
+		assert.equal(readFileSync(join(ws.cwd, "app.js"), "utf8"), "v2\n");
+		assert.equal(existsSync(join(ws.cwd, "notes.txt")), false, "saved first as the files from before, then restored");
+		const after = reopened.sessionManager.getLeafId()!;
+		const addedSince: string[] = [];
+		for (let id = after; id !== leaf; ) {
+			const entry = reopened.sessionManager.getEntry(id)!;
+			addedSince.push(entry.type === "custom" ? entry.customType : entry.type);
+			id = entry.parentId!;
+		}
+		assert.ok(
+			addedSince.length > 0 && addedSince.every((type) => type === SNAPSHOT_POINTER_CUSTOM_TYPE),
+			`the conversation stays where it is; only the saves are recorded after it: ${addedSince.join(", ")}`,
+		);
+		assert.equal((await reopened.snapshots.savedFilesAt(after))?.isCurrent, true);
+	});
+});

@@ -49,13 +49,12 @@ describe("interactive ordering", () => {
 		expect(done).toHaveBeenCalledTimes(1);
 		selector?.getMessageList().onSelect?.("entry-1");
 		expect(done).toHaveBeenCalledTimes(1);
-		await Promise.resolve();
-		expect(fork).toHaveBeenCalledTimes(1);
+		// Before forking it asks whether to restore that point's files; with no saved files there is nothing to ask.
+		await vi.waitFor(() => expect(fork).toHaveBeenCalledTimes(1));
 
 		resolveFork?.({ cancelled: false, selectedText: "forked" });
-		await Promise.resolve();
-		await Promise.resolve();
-		expect(mode.editor.setText).toHaveBeenCalledWith("forked");
+		await vi.waitFor(() => expect(mode.editor.setText).toHaveBeenCalledWith("forked"));
+		expect(fork).toHaveBeenCalledTimes(1);
 	});
 
 	it("inserts new custom components at the live assistant index without moving existing components", async () => {

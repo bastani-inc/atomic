@@ -64,6 +64,7 @@ export {
 	sha256FdStreaming,
 	sha256FileStreaming,
 } from "./compression.js";
+export { inPlaceFilesSupported } from "./files-in-place.js";
 export {
 	ancestorProcessIds,
 	type BackingFileStatStamp,
@@ -82,6 +83,7 @@ export {
 	PINNED_XFS_MKFS_ARGS,
 	platformImageFormat,
 	probeQuickImageCopy,
+	programsUsingWorktree,
 	type QuickImageCopyProbe,
 	type QuiescedImageOutcome,
 	type QuiescedImageTarget,
@@ -118,6 +120,7 @@ export {
 	RESTORE_MARKER_FILENAME,
 	readChainMarker,
 	readMountsIndex,
+	readRestoreFilesMarker,
 	readRestoreMarker,
 	registerMountBinding,
 	resolveWorktreeStateDir,
@@ -142,6 +145,13 @@ export {
 	rollbackSnapshotInternal,
 } from "./restore.js";
 export {
+	beginRestoreFiles,
+	forgetInterruptedRestoreFiles,
+	interruptedRestoreFiles,
+	type PendingRestoreFiles,
+	restoreFilesInPlace,
+} from "./restore-files.js";
+export {
 	type AgentSessionCloseOptions,
 	type AgentSessionSnapshotsHandle,
 	type BlockdiffActiveEngine,
@@ -164,8 +174,12 @@ export {
 	MAX_WIRE_OMISSIONS,
 	type PrepareSnapshotBaseOptions,
 	type PrepareSnapshotBaseResult,
+	type RestoreFilesPhase,
+	type RestoreFilesProgress,
+	type RestoreFilesReport,
 	type RestoreSnapshotOptions,
 	type RollbackSnapshotOptions,
+	type SavedFilesAtEntry,
 	type SaveSnapshotOptions,
 	type SessionSnapshotPointer,
 	SNAPSHOT_POINTER_CUSTOM_TYPE,

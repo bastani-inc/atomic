@@ -17,7 +17,7 @@ Ordinary commands execute sequentially in FIFO order, while interrupts, `extensi
 | **Models & auth** | [`set_model`](#set_model), [`cycle_model`](#cycle_model), [`set_scoped_models`](#set_scoped_models), [`get_available_models`](#get_available_models), [`login_provider`](#login_provider), [`cancel_login_provider`](#cancel_login_provider), [`save_provider_credential`](#save_provider_credential), [`logout_provider`](#logout_provider), [`refresh_models`](#refresh_models) |
 | **Thinking** | [`set_thinking_level`](#set_thinking_level), [`cycle_thinking_level`](#cycle_thinking_level), [`get_available_thinking_levels`](#get_available_thinking_levels) |
 | **Compaction & retry** | [`compact`](#compact), [`set_auto_compaction`](#set_auto_compaction), [`set_compaction_model`](#set_compaction_model), [`set_decision_model`](#set_decision_model), [`abort_compaction`](#abort_compaction), [`abort_branch_summary`](#abort_branch_summary), [`set_auto_retry`](#set_auto_retry), [`abort_retry`](#abort_retry) |
-| **Snapshots** | [`set_snapshots`](#set_snapshots), [`save_snapshot`](#save_snapshot), [`list_snapshots`](#list_snapshots), [`rollback_snapshot`](#rollback_snapshot), [`fork_snapshot`](#fork_snapshot) |
+| **Snapshots** | [`set_snapshots`](#set_snapshots), [`save_snapshot`](#save_snapshot), [`list_snapshots`](#list_snapshots), [`rollback_snapshot`](#rollback_snapshot), [`fork_snapshot`](#fork_snapshot), [`get_saved_files`](#get_saved_files), [`restore_files`](#restore_files) |
 | **Extension UI & debug** | [`set_extension_ui_capabilities`](#set_extension_ui_capabilities), [`set_debug`](#set_debug) |
 | **Shell** | [`bash`](#bash), [`user_bash`](#user_bash), [`abort_bash`](#abort_bash) |
 | **Session & history** | [`get_session_summary` / `list_sessions`](#stored-session-summaries), [`new_session`](#new_session), [`delete_session`](#delete_session), [`switch_session`](#switch_session), [`import_session`](#import_session), [`start_pending_recovery`](#start_pending_recovery), [`fork`](#fork), [`clone`](#clone), [`get_fork_messages`](#get_fork_messages), [`get_entries`](#get_entries), [`get_context_window`](#get_context_window), [`get_history_page`](#get_history_page), [`get_history_chunk`](#get_history_chunk), [`get_tree`](#get_tree), [`navigate_tree`](#navigate_tree), [`set_label`](#set_label), [`get_last_assistant_text`](#get_last_assistant_text), [`set_session_name`](#set_session_name), [`get_session_stats`](#get_session_stats), [`export_html`](#export_html), [`find_queued_messages`](#find_queued_messages), [`reload`](#reload), [`get_shortcuts`](#get_shortcuts), [`invoke_shortcut`](#invoke_shortcut) |
@@ -455,6 +455,63 @@ Supported options and response:
 - `generation` / `snapshotId` (optional): specific source generation or snapshot ID to fork.
 - `chain` (optional string): target chain ID (mints a random `chain-HEX` ID when omitted).
 - Returns `data` matching `ForkSnapshotReport`.
+
+#### get_saved_files
+
+Get the saved version of the worktree's files at a conversation entry: the last version saved at or before the point a move to that entry lands on. For a prompt the person sent, that's the point before it. Use it to decide whether to offer `restoreFiles` on [`navigate_tree`](#navigate_tree) or [`fork`](#fork).
+
+```json
+{"type": "get_saved_files", "entryId": "abc123"}
+```
+
+Response:
+
+```json
+{
+  "type": "response",
+  "command": "get_saved_files",
+  "success": true,
+  "data": {
+    "saved": {
+      "generation": 3,
+      "snapshotId": "snap-01j...",
+      "savedAt": "2026-12-06T06:31:07.741Z",
+      "isCurrent": false
+    }
+  }
+}
+```
+
+`saved` is `null` when nothing was saved by then in this worktree. The command fails when the session has no entry `entryId`. `isCurrent` is `true` when the worktree's files were last saved as that version, so restoring it would change nothing. It is `false` while a restore of files that stopped part way is unfinished.
+
+#### restore_files
+
+Restore a saved version's files into the session's worktree in place, while it stays mounted. Atomic saves the current files first and refuses with that save's error when the save fails, so nothing changes. A path that changed after that save is never overwritten; it stays as it is and is listed in `differences`. Ask the person to stop dev servers and watchers in the worktree first.
+
+```json
+{"type": "restore_files", "generation": 3}
+```
+
+Response:
+
+```json
+{
+  "type": "response",
+  "command": "restore_files",
+  "success": true,
+  "data": {
+    "status": "restored",
+    "generation": 3,
+    "previousGeneration": 7,
+    "savedGeneration": 8,
+    "differences": [],
+    "programs": [],
+    "ms": 1840
+  }
+}
+```
+
+`status` is `"restored"`, `"restored-with-differences"` (some paths in `differences` changed while or after they were restored, or the programs in `programs`, as `name (pid N)`, started using the worktree meanwhile), or `"already-current"`. `keptIn`, when present, is the folder at the top of the worktree where Atomic kept files it replaced instead of deleting them (under `kept/` and their own paths). `previousGeneration` holds the files from before; restore it to undo. The command fails with `busy` while a turn runs or while another program uses the worktree (the message names each one and the `atomic snapshots fork` command that puts that version's files in a new folder instead), with `privileges` when a mount controller or `snapshots.mountHelper` mounts the worktree, and with `os-mismatch` on macOS and Windows, where restoring files in place isn't available yet.
 
 #### get_usage
 
@@ -1658,6 +1715,8 @@ Response:
 }
 ```
 
+To also restore the worktree's files to that point, add `"restoreFiles": true`. When [`get_saved_files`](#get_saved_files) has a version for that entry that isn't current, Atomic saves the current files in this session, forks, and restores that version's files in place. `data` then also contains `filesRestored` (the [`restore_files`](#restore_files) report) or `filesRestoreError` (`{ code, message, previousGeneration? }`). The fork happens either way. `previousGeneration` is present when files had started to change: some files are then from the restored version and some from before, and [`navigate_tree`](#navigate_tree) to the point the conversation is at with `"restoreFiles": true` finishes the restore.
+
 #### clone
 
 Duplicate the active branch into a new session at the current leaf entry. Can be cancelled by `session_before_fork`. Fails with `"Cannot clone session: no current entry selected"` on an empty session (`leafId === null`).
@@ -1897,6 +1956,8 @@ Response:
 ```
 
 `data` may also contain `aborted: true` (if branch summarization was cancelled with `abort_branch_summary`) and `summaryEntry` (`BranchSummaryEntry`) when summarization ran.
+
+To also restore the worktree's files to that point, add `"restoreFiles": true` to `options`. It works as on [`fork`](#fork): the current files are saved where the conversation was, the move happens, and `data` adds `filesRestored` or `filesRestoreError`.
 
 #### set_label
 

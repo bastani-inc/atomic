@@ -1,11 +1,18 @@
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
 import { authForStream } from "./agent-session-models.ts";
+import { beginSessionRestoreFiles } from "./agent-session-snapshots.js";
 import { collectEntriesForBranchSummary, generateBranchSummary } from "./compaction/index.ts";
 import type { SessionBeforeTreeResult, TreePreparation } from "./extensions/index.js";
 import { redactSessionErrorText } from "./request-secret-redaction.ts";
 import { assertSessionOpen } from "./session-lifecycle-work.ts";
 import type { BranchSummaryEntry } from "./session-manager.ts";
 import { SessionHistoryNotLoadedError } from "./session-manager-errors.js";
+import {
+	type PendingRestoreFiles,
+	type RestoreFilesReport,
+	type SnapshotErrorCode,
+	toSnapshotError,
+} from "./snapshots/index.js";
 import { createSummarizationRetryCallbacks } from "./summarization-retry.ts";
 
 /**
@@ -45,11 +52,94 @@ export async function setSessionName(this: AgentSession, name: string): Promise<
  * @returns Result with editorText (if user message) and cancelled status
  */
 
+/** Options of `AgentSession.navigateTree`. */
+export interface NavigateTreeOptions {
+	/** If true, summarizes the branch being left. */
+	summarize?: boolean;
+	customInstructions?: string;
+	/** If true, `customInstructions` replaces the default summary prompt instead of adding to it. */
+	replaceInstructions?: boolean;
+	/** A label for the branch summary entry. */
+	label?: string;
+	/**
+	 * If true and the point the move lands on has saved files that differ from the current ones
+	 * (`session.snapshots.savedFilesAt`), also restores the worktree's files to that point, after saving the current
+	 * files where the conversation was. If false or absent, no file changes.
+	 */
+	restoreFiles?: boolean;
+}
+
+/** Why restoring files with a move failed. */
+export interface FilesRestoreError {
+	readonly code: SnapshotErrorCode;
+	readonly message: string;
+	/**
+	 * Present when files had started to change before the failure, so some are from the restored version and some from
+	 * before: the version that holds the files from before. Restoring files at the same point again finishes it.
+	 */
+	readonly previousGeneration?: number;
+}
+
+/** The result of `AgentSession.navigateTree`. */
+export interface NavigateTreeResult {
+	editorText?: string;
+	cancelled: boolean;
+	aborted?: boolean;
+	summaryEntry?: BranchSummaryEntry;
+	/** Present when `restoreFiles` restored the files. */
+	filesRestored?: RestoreFilesReport;
+	/**
+	 * Present when `restoreFiles` was asked for and the files could not be restored; the conversation still moved.
+	 * `previousGeneration` is present when some files had already changed.
+	 */
+	filesRestoreError?: FilesRestoreError;
+}
+
+/**
+ * Saves the current files and prepares the restore of `entryId`'s saved files, when `restoreFiles` asks for it and
+ * there is something to restore. A refusal (the save failed) comes back as `error`, and nothing changes.
+ */
+export async function prepareFilesRestore(
+	session: AgentSession,
+	entryId: string,
+	restoreFiles: boolean | undefined,
+): Promise<{ readonly pending?: PendingRestoreFiles; readonly error?: FilesRestoreError }> {
+	if (restoreFiles !== true) return {};
+	try {
+		const saved = await session.snapshots.savedFilesAt(entryId);
+		if (saved === undefined || saved.isCurrent) return {};
+		return { pending: await beginSessionRestoreFiles(session, { generation: saved.generation }) };
+	} catch (error) {
+		const err = toSnapshotError(error);
+		return { error: { code: err.code, message: err.message } };
+	}
+}
+
+/** Finishes a prepared restore of files, turning a failure into the error a result carries. */
+export async function finishFilesRestore(
+	pending: PendingRestoreFiles | undefined,
+	saveResult?: () => Promise<number | undefined>,
+): Promise<Pick<NavigateTreeResult, "filesRestored" | "filesRestoreError">> {
+	if (pending === undefined) return {};
+	try {
+		return { filesRestored: await pending.finish(saveResult !== undefined ? { saveResult } : {}) };
+	} catch (error) {
+		const err = toSnapshotError(error);
+		return {
+			filesRestoreError: {
+				code: err.code,
+				message: err.message,
+				...(pending.changedFiles ? { previousGeneration: pending.previousGeneration } : {}),
+			},
+		};
+	}
+}
+
 export async function navigateTree(
 	this: AgentSession,
 	targetId: string,
-	options: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string } = {},
-): Promise<{ editorText?: string; cancelled: boolean; aborted?: boolean; summaryEntry?: BranchSummaryEntry }> {
+	options: NavigateTreeOptions = {},
+): Promise<NavigateTreeResult> {
 	assertSessionOpen(this);
 	// Navigating away mid-response would strand the in-flight turn's tool calls on
 	// the abandoned branch. Callers abort first, then navigate.
@@ -62,11 +152,18 @@ export async function navigateTree(
 		);
 	}
 
+	// The current files are saved where the conversation is now, before it moves.
+	const filesRestore = await prepareFilesRestore(this, targetId, options.restoreFiles);
 	const oldLeafId = this.sessionManager.getLeafId();
 
-	// No-op if already at target
+	// Already at the target: only the files can change (a restore that stopped part way here is finished).
 	if (targetId === oldLeafId) {
-		return { cancelled: false };
+		return {
+			cancelled: false,
+			...(filesRestore.error !== undefined
+				? { filesRestoreError: filesRestore.error }
+				: await finishFilesRestore(filesRestore.pending)),
+		};
 	}
 	// Model required for summarization
 	if (options.summarize && !this.model) {
@@ -279,9 +376,11 @@ export async function navigateTree(
 			fromExtension: summaryText ? fromExtension : undefined,
 		});
 
-		// Emit to custom tools
-
-		return { editorText, cancelled: false, summaryEntry };
+		const restored =
+			filesRestore.error !== undefined
+				? { filesRestoreError: filesRestore.error }
+				: await finishFilesRestore(filesRestore.pending);
+		return { editorText, cancelled: false, summaryEntry, ...restored };
 	} finally {
 		releaseNavigation();
 	}

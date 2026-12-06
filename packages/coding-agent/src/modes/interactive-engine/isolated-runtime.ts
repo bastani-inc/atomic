@@ -30,6 +30,7 @@ import { isSessionLoadEvent } from "../../core/session-load-events.js";
 import { type SessionEntry, SessionManager } from "../../core/session-manager.ts";
 import { serializeSessionMutation } from "../../core/session-mutation-queue.ts";
 import { retryStatusUpdate, type SessionRetryStatus } from "../../core/session-retry-status.js";
+import type { RestoreFilesReport, SavedFilesAtEntry } from "../../core/snapshots/index.js";
 import type { MemorySessionStore } from "../../core/storage/session/memory-session-store.js";
 import type { SessionImportResult } from "../../core/storage/session/parent-links.js";
 import {
@@ -64,6 +65,7 @@ import type {
 	RpcEvent,
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
+	RpcFilesRestoreOutcome,
 	RpcHistoryPage,
 	RpcModelCatalog,
 	RpcPersistedModelDefaults,
@@ -1573,19 +1575,27 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 
 	override async fork(
 		entryId: string,
-		options?: { position?: "before" | "at" },
-	): Promise<{ cancelled: boolean; selectedText?: string }> {
+		options?: { position?: "before" | "at"; restoreFiles?: boolean },
+	): Promise<{ cancelled: boolean; selectedText?: string } & RpcFilesRestoreOutcome> {
 		const settledBefore = this.settledEngineSession;
 		this.hostSwitchInFlight += 1;
 		try {
 			let selectedText: string | undefined;
 			let cancelled: boolean;
+			let restored: RpcFilesRestoreOutcome = {};
 			if (options?.position === "at") {
 				cancelled = (await this.client.clone()).cancelled;
 			} else {
-				const result = await this.client.fork(entryId);
+				const result = await this.client.fork(
+					entryId,
+					options?.restoreFiles === true ? { restoreFiles: true } : {},
+				);
 				cancelled = result.cancelled;
 				selectedText = result.text;
+				restored = {
+					...(result.filesRestored !== undefined ? { filesRestored: result.filesRestored } : {}),
+					...(result.filesRestoreError !== undefined ? { filesRestoreError: result.filesRestoreError } : {}),
+				};
 			}
 			if (cancelled) return { cancelled: true };
 			this.discardHeldHostEvents();
@@ -1610,7 +1620,7 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 				this.advanceHostMirrorOrder(settled.generation, settled.seq);
 			}
 			await this.initializeFromEngine();
-			return { cancelled: false, selectedText };
+			return { cancelled: false, selectedText, ...restored };
 		} finally {
 			this.hostSwitchInFlight -= 1;
 			if (!this.disposed && this.hostSwitchInFlight === 0 && this.hasPendingMirrorSync()) {
@@ -1671,7 +1681,30 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 		this.sessionStats.track(session);
 		// Optional because focused runtime test doubles stand in for a session without extension bindings.
 		const bindExtensions = session.bindExtensions?.bind(session);
+		const hostSnapshots = session.snapshots as AgentSession["snapshots"] | undefined;
 		Object.defineProperties(session, {
+			...(hostSnapshots && {
+				snapshots: {
+					configurable: true,
+					// The engine owns the conversation and the worktree: the saved files at a point, and restoring them, are
+					// its to answer, not this host's copy of the tree.
+					value: {
+						...hostSnapshots,
+						savedFilesAt: async (entryId: string) =>
+							(
+								await this.client.requestInternal<{ saved: SavedFilesAtEntry | null }>({
+									type: "get_saved_files",
+									entryId,
+								})
+							).saved ?? undefined,
+						restoreFiles: (options: { readonly generation: number }) =>
+							this.client.requestInternal<RestoreFilesReport>({
+								type: "restore_files",
+								generation: options.generation,
+							}),
+					} satisfies AgentSession["snapshots"],
+				},
+			}),
 			...(bindExtensions && {
 				bindExtensions: {
 					configurable: true,
