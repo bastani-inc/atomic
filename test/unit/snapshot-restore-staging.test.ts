@@ -474,7 +474,7 @@ describe("an explicit restore or rollback over a worktree a host's controller mo
 		error.message ===
 			`"${mountPoint}" holds a worktree of chain "${CHAIN}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ` +
 				"its image is attached, and Atomic has no record of its files to compare with. Once the host reports the image unmounted, a content digest from it (`imageDigest`) can show the image untouched. Nothing was restored. " +
-				"To keep any changes, save them first (`atomic snapshots save`, or `atomic snapshots fork --new-chain` when the chain's head has moved on); " +
+				`To keep any changes, save them first (\`atomic snapshots save --worktree ${quoteShellWord(mountPoint)}\`, or \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(mountPoint)}\` when the chain's head has moved on); ` +
 				`then, or right away to discard them, restore generation ${generation} with \`${forced}\` (force: true).`;
 
 	test("refuses at the same head, after another worktree published a new head, and for an older generation, touching nothing", async () => {
@@ -622,7 +622,7 @@ describe("restore of a worktree that is already current", () => {
 				error.message ===
 					`"${mountB}" holds a worktree of chain "${CHAIN}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ` +
 						"its image is attached, and Atomic has no record of its files to compare with. Once the host reports the image unmounted, a content digest from it (`imageDigest`) can show the image untouched. Nothing was restored. " +
-						"To keep any changes, save them first (`atomic snapshots save`, or `atomic snapshots fork --new-chain` when the chain's head has moved on); " +
+						`To keep any changes, save them first (\`atomic snapshots save --worktree ${quoteShellWord(mountB)}\`, or \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(mountB)}\` when the chain's head has moved on); ` +
 						`then, or right away to discard them, restore generation 1 with \`atomic snapshots restore --into ${quoteShellWord(mountB)} --force\` (force: true).`,
 		);
 		assert.deepEqual(env.mock.calls.slice(callsBefore), []);

@@ -118,7 +118,7 @@ describe("an image a host owns, replaced by a restore", () => {
 					`"${env.mountB}" holds a worktree of chain "${CHAIN}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ` +
 						"its host gives no content digest for its image (the mount controller's `imageDigest`, or the mount helper's `image-digest`, gave none). " +
 						`Nothing was restored; the worktree is mounted again from its image "${env.imageB}", with any changes it holds. ` +
-						"To keep any changes, save them first (`atomic snapshots save`, or `atomic snapshots fork --new-chain` when the chain's head has moved on); " +
+						`To keep any changes, save them first (\`atomic snapshots save --worktree ${quoteShellWord(env.mountB)}\`, or \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(env.mountB)}\` when the chain's head has moved on); ` +
 						`then, or right away to discard them, restore generation 2 with \`atomic snapshots restore --into ${quoteShellWord(env.mountB)} --force\` (force: true).`,
 		);
 		assert.deepEqual(readFileSync(env.imageB), before);

@@ -357,7 +357,7 @@ export function unconfirmedWorktreeError(
 			(mountedAgainFrom === undefined
 				? ". "
 				: `; the worktree is mounted again from its image "${mountedAgainFrom}", with any changes it holds. `) +
-			"To keep any changes, save them first (`atomic snapshots save`, or `atomic snapshots fork --new-chain` when the chain's head has moved on); " +
+			`To keep any changes, save them first (\`atomic snapshots save --worktree ${quoteShellWord(mountPoint)}\`, or \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(mountPoint)}\` when the chain's head has moved on); ` +
 			`then, or right away to discard them, restore generation ${generation} with \`${forced}\` (force: true).`,
 		retryable: false,
 	});

@@ -200,7 +200,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		const unconfirmed = (forced: string) =>
 			`"/work/wt" holds a worktree of chain "c1" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ` +
 			"its image is attached, and Atomic has no record of its files to compare with. Once the host reports the image unmounted, a content digest from it (`imageDigest`) can show the image untouched. Nothing was restored. " +
-			"To keep any changes, save them first (`atomic snapshots save`, or `atomic snapshots fork --new-chain` when the chain's head has moved on); " +
+			"To keep any changes, save them first (`atomic snapshots save --worktree /work/wt`, or `atomic snapshots fork --new-chain --worktree /work/wt` when the chain's head has moved on); " +
 			`then, or right away to discard them, restore generation 1 with \`${forced}\``;
 		const cases: [string[], string][] = [
 			[["restore", "--chain", "c1"], "atomic snapshots restore --into /work/wt --force"],
