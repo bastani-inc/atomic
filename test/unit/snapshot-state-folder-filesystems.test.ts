@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
 import {
 	readChainMarker,
@@ -35,6 +35,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 
 const NFS = 0x6969;
 const FUSE = 0x65735546;
+const OVERLAYFS = 0x794c7630;
 const ZFS = 0x2fc12fc1;
 const UNKNOWN = 0x12345678;
 const WORKTREE_ID = "wt-0123456789abcdef01234567";
@@ -109,6 +110,20 @@ describe.skipIf(process.platform !== "linux")("snapshot state folders on Linux f
 		);
 		assert.match(message, /above it is on a FUSE file system/u);
 		assert.deepEqual(readdirSync(shared), []);
+	});
+
+	test("a private state folder on overlayfs, as in a container, is accepted on its owner and permissions", async () => {
+		const imageDir = join(tempRoot(), "images");
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		await writeChainMarker(stateDir, marker(imageDir));
+		for (const folder of [imageDir, stateDir, dirname(imageDir)]) fileSystemTypes.set(folder, OVERLAYFS);
+		assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+		chmodSync(stateDir, 0o777);
+		const message = await readChainMarker(stateDir).then(
+			() => "",
+			(caught: unknown) => (caught as Error).message,
+		);
+		assert.match(message, /other accounts can write it \(mode 0777\)/u);
 	});
 
 	test("a file system Atomic doesn't know to be a local disk is refused, giving its type", async () => {

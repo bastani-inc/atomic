@@ -357,7 +357,12 @@ const ZFS = 0x2fc12fc1;
 /**
  * Linux file systems (statfs `f_type`) whose access rules the permission bits and POSIX access control lists describe
  * in full, checked by this machine's kernel: ext2/3/4, XFS, btrfs, tmpfs, ramfs, F2FS, bcachefs, overlayfs and ZFS
- * (which on Linux keeps no NFSv4 access control lists of its own; a build that does is refused below).
+ * (which on Linux keeps no NFSv4 access control lists of its own; a build that does is refused below). Overlayfs, a
+ * container's root file system, is judged by owner and mode like the rest, as OpenSSH, PostgreSQL and GnuPG judge their
+ * private folders: whoever can write one of its lower layers (normally the host's root account) could add entries the
+ * overlay's permissions don't show, which the kernel's overlayfs documentation forbids while the overlay is mounted
+ * ("Changes to the underlying filesystems while part of a mounted overlay filesystem are not allowed"), and its upper
+ * layer, where Atomic's own writes land, can't be a network file system.
  */
 const LOCAL_LINUX_FILE_SYSTEMS = new Set([
 	0xef53,
