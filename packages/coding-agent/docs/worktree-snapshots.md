@@ -392,14 +392,14 @@ Moving `snapshots.imageDir` and `snapshots.baseCacheDir` onto an XFS (`reflink=1
    }
    ```
 
-5. Verify the engine probe, and restore any worktrees you saved in step 1:
+5. Restore any worktrees you saved in step 1, then check one of them:
 
    ```bash
-   atomic snapshots status
    atomic snapshots restore --chain CHAIN_ID --into "$HOME/work/REPO_NAME"
+   atomic snapshots status --worktree "$HOME/work/REPO_NAME"
    ```
 
-   Confirm that `atomic snapshots status` prints `on xfs: metadata-only` and `Turn-end snapshots: on`.
+   Confirm that `atomic snapshots status` prints `on xfs: metadata-only` and `Turn-end snapshots: on`. The turn-end line appears only for a snapshot worktree, so pass `--worktree` (or run it inside the worktree); for a worktree you set up after the move with `atomic snapshots init`, check that one the same way.
 
 ## What is saved and what is left out {#what-is-left-out}
 
