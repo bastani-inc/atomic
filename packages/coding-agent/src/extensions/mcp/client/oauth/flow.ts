@@ -603,13 +603,8 @@ export async function revokeToken(endpoint: string | URL, options: RevocationReq
 				: code;
 		throw new OAuthError(code, redactOAuthErrorText(description, allSecrets), undefined, response.status);
 	}
-	// Only the status line: the body of a failed answer can be a whole error page.
-	throw new OAuthError(
-		"server_error",
-		`HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ""}`,
-		undefined,
-		response.status,
-	);
+	// Only the status code: the body and reason phrase are the server's text, and a body can be a whole page.
+	throw new OAuthError("server_error", `HTTP ${response.status}`, undefined, response.status);
 }
 
 /** What a sign-out's revocation of the stored tokens did. `issuer` is the authorization server that issued them. */

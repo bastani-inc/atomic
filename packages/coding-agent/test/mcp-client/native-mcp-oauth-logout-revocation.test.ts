@@ -127,7 +127,7 @@ describe("atomic mcp logout revokes the sign-in at the authorization server (#72
 		assert.equal(result.stdout, "");
 		assert.equal(
 			result.stderr,
-			`Signed out of MCP server "issues", but ${origin} didn't revoke the sign-in (HTTP 503 Service Unavailable), so it may stay valid there until it expires. To end it now, revoke Atomic's access in your account settings at ${origin}.`,
+			`Signed out of MCP server "issues", but ${origin} didn't revoke the sign-in (HTTP 503), so it may stay valid there until it expires. To end it now, revoke Atomic's access in your account settings at ${origin}.`,
 		);
 		assert.equal(server.revocations.length, 1);
 		assert.equal(server.refreshTokens.has("refresh-1"), true);
