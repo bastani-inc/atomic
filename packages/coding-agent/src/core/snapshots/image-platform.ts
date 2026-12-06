@@ -1017,10 +1017,12 @@ const linuxFreezeGuards = new Map<string, FreezeGuard>();
  * Freezes `mountPoint` through a guard that unfreezes it if this process stops before {@link thawLinuxMount}, even
  * while the freeze is still running. Refuses with `busy` when the worktree is already frozen.
  */
-async function freezeLinuxMount(mountPoint: string, signal?: AbortSignal): Promise<void> {
+async function freezeLinuxMount(mountPoint: string, imagePath: string, signal?: AbortSignal): Promise<void> {
 	const prefix = await linuxNeedsPrivilegePrefix();
 	const action = `freeze "${mountPoint}"`;
 	if (prefix === null) throw linuxPrivilegesError(action);
+	// Checked again right before the pause starts: the folder may show something else since the caller's checks.
+	await assertLinuxMountPointReadyForFreeze(mountPoint, imagePath);
 	let guard: FreezeGuard;
 	try {
 		guard = await freezeUnderGuard(mountPoint, [...prefix, "fsfreeze"], signal);
@@ -1040,6 +1042,13 @@ async function freezeLinuxMount(mountPoint: string, signal?: AbortSignal): Promi
 		throw linuxCommandFailure(action, detail, error);
 	}
 	linuxFreezeGuards.set(resolve(mountPoint), guard);
+	// And once it holds: if the folder changed while the pause started, resume whatever it paused and refuse.
+	try {
+		await assertLinuxMountPointReadyForFreeze(mountPoint, imagePath);
+	} catch (error) {
+		await thawLinuxMount(mountPoint).catch(() => {});
+		throw error;
+	}
 }
 
 /**
@@ -1126,11 +1135,15 @@ async function linuxMountedImageCheck(
 	mountPoint: string,
 	imagePath: string,
 ): Promise<{ readonly isImage: boolean; readonly mounted: string | undefined }> {
-	const [mounted, image] = await Promise.all([
-		getLinuxMountedBackingImage(mountPoint),
+	// Only a loop device whose backing file resolves to the image counts; any other source fails closed.
+	const [backing, image, mounted] = await Promise.all([
+		linuxLoopBackingFile(mountPoint).then((file) =>
+			file === undefined ? undefined : realpath(file).catch(() => undefined),
+		),
 		realpath(imagePath).catch(() => undefined),
+		getLinuxMountedBackingImage(mountPoint),
 	]);
-	return { isImage: mounted !== undefined && image !== undefined && mounted === image, mounted };
+	return { isImage: backing !== undefined && image !== undefined && backing === image, mounted };
 }
 
 /**
@@ -1718,8 +1731,7 @@ function createLinuxMountController(): SnapshotMountController {
 		},
 
 		async freeze({ imagePath, mountPoint, signal }) {
-			await assertLinuxMountPointReadyForFreeze(mountPoint, imagePath);
-			await freezeLinuxMount(mountPoint, signal);
+			await freezeLinuxMount(mountPoint, imagePath, signal);
 		},
 
 		async thaw({ mountPoint }) {
@@ -1739,7 +1751,7 @@ function createLinuxMountController(): SnapshotMountController {
 			await fdatasyncFile(imagePath);
 			const clonePath = join(dirname(imagePath), `.atomic-checkpoint-${await tempOwnerName()}-${randomUUID()}.img`);
 			signal?.throwIfAborted();
-			await freezeLinuxMount(mountPoint);
+			await freezeLinuxMount(mountPoint, imagePath);
 			let copyError: unknown;
 			try {
 				await fdatasyncFile(imagePath);
@@ -2802,10 +2814,10 @@ const TRIM_TIMEOUT_MS = 30_000;
  * Best effort: without it the save only reads more.
  */
 async function trimLinuxWorktree(context: SnapshotCheckpointContext): Promise<void> {
-	// Only the worktree's own image is trimmed, never another file system that happens to be mounted at the folder.
-	if (process.platform !== "linux" || !(await linuxMountedImageCheck(context.mountPoint, context.imagePath)).isImage) {
-		return;
-	}
+	if (process.platform !== "linux" || (await linuxNeedsPrivilegePrefix()) === null) return;
+	// Only the worktree's own image is trimmed, never another file system that happens to be mounted at the folder;
+	// checked last, right before the trim starts.
+	if (!(await linuxMountedImageCheck(context.mountPoint, context.imagePath)).isImage) return;
 	await runLinuxPrivileged(
 		"fstrim",
 		[context.mountPoint],

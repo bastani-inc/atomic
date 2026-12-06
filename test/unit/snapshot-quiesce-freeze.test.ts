@@ -588,6 +588,72 @@ describe("pausing and trimming on a real XFS mount", () => {
 	);
 });
 
+describe("a folder that changes while a save gets ready to pause it", () => {
+	test.skipIf(!canMountXfs)("is not paused when it shows another image by the time the pause starts", async () => {
+		const root = makeTempDir("atomic-swapped-mount-", xfsRoot);
+		const controller = createDefaultMountController("linux");
+		const mine = join(root, "mine.img");
+		const other = join(root, "other.img");
+		const mountPoint = join(root, "wt");
+		for (const imagePath of [mine, other]) {
+			await controller.createImage!({ imagePath, sizeBytes: 512 * 1024 * 1024, format: "xfs-raw" });
+		}
+		mkdirSync(mountPoint);
+		const asRoot = (command: string, args: readonly string[], timeout?: number) =>
+			typeof process.getuid === "function" && process.getuid() === 0
+				? spawnSync(command, args, { stdio: "ignore", ...(timeout ? { timeout } : {}) })
+				: spawnSync("sudo", ["-n", command, ...args], { stdio: "ignore", ...(timeout ? { timeout } : {}) });
+		const refusal = `Refusing to pause "${mountPoint}": it shows "${other}", not this worktree's disk image "${mine}".`;
+		const context = {
+			imagePath: mine,
+			mountPoint,
+			format: "xfs-raw" as const,
+			chain: "swapped",
+			generation: 1,
+			baseId: "b",
+		};
+		// Both ways a save pauses the built-in Linux mount: the freeze around its own copy, and the controller's checkpoint.
+		const pauses: ReadonlyArray<(signal: AbortSignal) => Promise<unknown>> = [
+			(signal) =>
+				withQuiescedImage(
+					controller,
+					{ ...context, signal },
+					{ releaseMount: false, keepMountedAfterSave: true, allowDetach: true },
+					async () => "never",
+				),
+			(signal) => controller.checkpoint!({ ...context, signal }),
+		];
+		for (const pause of pauses) {
+			await controller.mount({ imagePath: mine, mountPoint, format: "xfs-raw" });
+			// The save checks its abort signal while it gets ready to pause; this one swaps the mounted image right then.
+			let swapped = false;
+			const swapWhileGettingReady = {
+				aborted: false,
+				reason: undefined,
+				addEventListener() {},
+				removeEventListener() {},
+				throwIfAborted() {
+					if (swapped) return;
+					swapped = true;
+					asRoot("umount", [mountPoint]);
+					asRoot("mount", ["-o", "loop,nouuid", other, mountPoint]);
+				},
+			} as unknown as AbortSignal;
+			try {
+				await assert.rejects(
+					pause(swapWhileGettingReady),
+					(error) => isSnapshotError(error) && error.code === "not-mounted" && error.message === refusal,
+				);
+				assert.equal(swapped, true, "the image was swapped while the save got ready");
+				const write = asRoot("touch", [join(mountPoint, "after")], 5_000);
+				assert.equal(write.status, 0, "the image now at the folder was never paused");
+			} finally {
+				asRoot("umount", [mountPoint]);
+			}
+		}
+	});
+});
+
 describe("an idle worktree on a real XFS mount", () => {
 	test.skipIf(!canMountXfs)("a save with no changes right after a wake is unchanged", async () => {
 		const root = makeTempDir("atomic-wake-idle-xfs-", xfsRoot);
