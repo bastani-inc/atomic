@@ -1,11 +1,14 @@
 import { homedir } from "node:os";
 import { resolve as resolvePath } from "node:path";
 import { getShellEnv, getShellEnvAsync } from "../../utils/shell.ts";
+import { posixQuote, powerShellQuote } from "../shell-startup/definitions.ts";
 
 export interface LeadingCdSpawnContext {
 	command: string;
 	cwd: string;
 	env: NodeJS.ProcessEnv;
+	/** What ended the `cd`: `&&`, or `;`. */
+	separator: "&&" | ";";
 }
 
 // Bash splits words on blanks only; a newline ends the `cd` command itself.
@@ -31,6 +34,7 @@ interface ParsedLeadingCd {
 	readonly nextCommand: string;
 	readonly rawPath: string;
 	readonly expandsHome: boolean;
+	readonly separator: "&&" | ";";
 }
 
 function parseLeadingCd(command: string): ParsedLeadingCd | undefined {
@@ -59,13 +63,18 @@ function parseLeadingCd(command: string): ParsedLeadingCd | undefined {
 	}
 	if (!isPlainPath(expandsHome ? `.${rawPath}` : rawPath)) return undefined;
 	while (isBlank(command[index])) index++;
-	if (command.startsWith("&&", index)) index += 2;
-	else if (command[index] === ";") index++;
-	else return undefined;
+	let separator: ParsedLeadingCd["separator"];
+	if (command.startsWith("&&", index)) {
+		separator = "&&";
+		index += 2;
+	} else if (command[index] === ";") {
+		separator = ";";
+		index++;
+	} else return undefined;
 	while (isBlank(command[index]) || command[index] === "\n") index++;
 	const nextCommand = command.slice(index);
 	if (!nextCommand || /^[;&|)]/.test(nextCommand)) return undefined;
-	return { nextCommand, rawPath, expandsHome };
+	return { nextCommand, rawPath, expandsHome, separator };
 }
 
 function finishLeadingCd(
@@ -78,7 +87,7 @@ function finishLeadingCd(
 	const directory = parsed.expandsHome
 		? resolvePath(homedir(), `.${parsed.rawPath}`)
 		: resolvePath(cwd, parsed.rawPath);
-	return { command: parsed.nextCommand, cwd: directory, env };
+	return { command: parsed.nextCommand, cwd: directory, env, separator: parsed.separator };
 }
 
 /**
@@ -97,4 +106,13 @@ export async function stripLeadingCdCommandAsync(
 ): Promise<LeadingCdSpawnContext | undefined> {
 	const parsed = parseLeadingCd(command);
 	return parsed && finishLeadingCd(parsed, cwd, await getShellEnvAsync());
+}
+
+/**
+ * The command of `context` with a `cd` to its own directory in front, for startup files that define `cd`: the command
+ * still starts in that directory, and the user's `cd` (nvm's `cdnvm`, a `cd` function) runs there as in a terminal.
+ */
+export function withLeadingCd(context: LeadingCdSpawnContext, dialect?: "posix" | "powershell"): string {
+	const directory = dialect === "powershell" ? powerShellQuote(context.cwd) : posixQuote(context.cwd);
+	return `cd ${directory}${context.separator === ";" ? ";" : " &&"} ${context.command}`;
 }
