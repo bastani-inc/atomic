@@ -56,6 +56,7 @@ import {
 	restoreSnapshotInternal,
 	reverifyCachedBaseIfDue,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { tempOwnerTag } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import { assertRpcSuccess } from "../../packages/coding-agent/src/modes/rpc/rpc-error-decoding.js";
 import { createRpcErrorResponse } from "../../packages/coding-agent/src/modes/rpc/rpc-responses.js";
 
@@ -2082,8 +2083,8 @@ while True:
 
 		// Plant a stale dead-PID temp dir (PID 99999999) + a live-PID temp dir (current process.pid).
 		const saveTmpRoot = join(stateDir, ".atomic-save-tmp");
-		const deadTmp = join(saveTmpRoot, "save-99999999-stale");
-		const liveTmp = join(saveTmpRoot, `save-${process.pid}-active`);
+		const deadTmp = join(saveTmpRoot, `save-99999999-${await tempOwnerTag()}-stale`);
+		const liveTmp = join(saveTmpRoot, `save-${process.pid}-${await tempOwnerTag()}-active`);
 		mkdirSync(deadTmp, { recursive: true });
 		mkdirSync(liveTmp, { recursive: true });
 		writeFileSync(join(deadTmp, "orphan.bdiff"), "stale");
