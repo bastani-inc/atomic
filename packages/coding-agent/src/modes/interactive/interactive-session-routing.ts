@@ -1,13 +1,13 @@
 import { dirname } from "node:path";
 import type { Focusable } from "@bastani/atomic-tui";
-import { restoreFilesResultText, restoreFilesUndoText } from "../../core/agent-session-snapshots.js";
+import { interruptedRestoreChoicesText, restoreFilesResultText } from "../../core/agent-session-snapshots.js";
 import type { FilesRestoreError } from "../../core/agent-session-tree.ts";
 import { isResumeFailure } from "../../core/resume/failure.ts";
 import { acquireLiveSessionClaim } from "../../core/session-claims.js";
 import type { SessionInfo } from "../../core/session-manager.ts";
 import { SessionAlreadyOpenError } from "../../core/session-manager-errors.js";
 import { createSessionId } from "../../core/session-manager-validation.ts";
-import type { RestoreFilesReport } from "../../core/snapshots/index.js";
+import { inPlaceFilesSupported, type RestoreFilesReport } from "../../core/snapshots/index.js";
 import { canonicalizePathAsync } from "../../utils/paths.ts";
 import { loadOnDemand } from "../../utils/updated-install.ts";
 import { withHostProjectTrustPrompt } from "../interactive-engine/extension-ui-bridge.ts";
@@ -47,6 +47,7 @@ import { showSessionNotices } from "./session-notices.ts";
  * ones. Keeping the current files is the default and what Esc chooses.
  */
 export async function askToRestoreFiles(mode: InteractiveModeBase, entryId: string): Promise<boolean> {
+	if (!inPlaceFilesSupported()) return false;
 	const saved = await mode.session.snapshots?.savedFilesAt?.(entryId).catch(() => undefined);
 	if (saved === undefined || saved.isCurrent) return false;
 	const restore = `Restore files (version ${saved.generation}, saved ${new Date(saved.savedAt).toLocaleString()})`;
@@ -72,7 +73,7 @@ export function showFilesRestoreOutcome(
 		mode.showError(
 			previousGeneration === undefined
 				? `The files weren't restored, and nothing in the worktree changed: ${message}`
-				: `Restoring the files stopped part way: ${message.replace(/\.?$/u, ".")} The next session that opens in this worktree finishes the restore. ${restoreFilesUndoText(previousGeneration, after)}`,
+				: `Restoring the files stopped part way: ${message.replace(/\.?$/u, ".")} Some files are from the restored version and some from before. ${interruptedRestoreChoicesText(previousGeneration, after)}`,
 		);
 	}
 }
@@ -258,7 +259,16 @@ InteractiveModeBase.prototype.showTreeSelector = async function (
 				// selector was open may have advanced it past the captured value.
 				if (entryId === this.sessionManager.getLeafId()) {
 					done();
-					this.showStatus("Already at this point");
+					// Only a restore of files that stopped part way leaves something to do at the current point.
+					if (!(await askToRestoreFiles(this, entryId))) {
+						this.showStatus("Already at this point");
+						return;
+					}
+					try {
+						showFilesRestoreOutcome(this, await this.session.navigateTree(entryId, { restoreFiles: true }));
+					} catch (error) {
+						this.showError(error instanceof Error ? error.message : String(error));
+					}
 					return;
 				}
 

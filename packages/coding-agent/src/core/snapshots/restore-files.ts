@@ -7,22 +7,25 @@
  * 4. The worktree's files are made to match it, and the result is compared with it again.
  * 5. The caller saves the result, then the marker is removed.
  *
- * A marker found at the next start means step 4 stopped part way; `finishInterruptedRestoreFiles` completes it.
+ * A marker found at the next start means step 4 stopped part way. Nothing finishes it unattended: the session that
+ * opens there says so, and restoring again (which saves the files as they are first) finishes it.
  */
 
 import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { snapshotStorageError } from "../snapshot-storage/index.js";
 import { resolveEffectiveSnapshotConfig } from "./capture.js";
 import {
 	changedBetween,
+	inPlaceFilesSupported,
+	type KeepCheck,
 	keepChangedSince,
 	makeTreeMatch,
 	readTreeStamps,
 	type TreeStamps,
 	treeDifferences,
 } from "./files-in-place.js";
-import { attachImageReadOnly } from "./image-platform.js";
+import { attachImageReadOnly, commandInFolder, quoteShellWord } from "./image-platform.js";
 import {
 	clearRestoreFilesMarker,
 	readChainMarker,
@@ -125,6 +128,25 @@ async function resolveWorktree(options: {
 	return { cwd, config, stateDir, chain: marker.chain };
 }
 
+const SYSTEM_NAMES: Partial<Record<NodeJS.Platform, string>> = { darwin: "macOS", win32: "Windows" };
+
+/**
+ * Restoring in place changes every file through a handle on its folder, so a folder swapped for a link can't lead a
+ * write outside the worktree; Atomic has those handle operations only on Linux so far.
+ */
+function assertInPlaceRestoreAvailable(cwd: string, generation: number): void {
+	if (inPlaceFilesSupported()) return;
+	const rollback = commandInFolder(
+		dirname(cwd),
+		`atomic snapshots rollback --generation ${generation} --worktree ${quoteShellWord(cwd)}`,
+	);
+	throw new SnapshotError({
+		code: "os-mismatch",
+		message: `Restoring files while the worktree stays open isn't available on ${SYSTEM_NAMES[process.platform] ?? process.platform} yet, so nothing changed. To make the worktree hold version ${generation}'s files, quit Atomic (it saves your current files first), then run \`${rollback}\`.`,
+		retryable: false,
+	});
+}
+
 /** Makes the mounted worktree at `cwd` hold `generation`'s files, through a private read-only copy. */
 async function syncFromGeneration(options: {
 	readonly cwd: string;
@@ -137,7 +159,7 @@ async function syncFromGeneration(options: {
 	/** Runs once the earlier version is attached, right before the first file changes. */
 	readonly beforeFirstChange?: () => Promise<void>;
 	/** Paths changed after the last save, which are left as they are (see `keepChangedSince`). */
-	readonly keep?: (relPath: string) => Promise<boolean>;
+	readonly keep?: KeepCheck;
 }): Promise<{ readonly differences: string[]; readonly stampsAtCheck: TreeStamps }> {
 	await ensurePrivateStateFolder(options.config.imageDir);
 	const stagingDir = await mkdtemp(join(options.config.imageDir, ".atomic-restore-files-"));
@@ -171,7 +193,10 @@ async function syncFromGeneration(options: {
 			// Recorded before the comparison: a change between the two is caught by comparing this with the recording
 			// after the final save.
 			stampsAtCheck = await readTreeStamps(options.cwd, { signal: options.signal });
-			const unequal = await treeDifferences(readOnlyFolder, options.cwd, { signal: options.signal });
+			const unequal = await treeDifferences(readOnlyFolder, options.cwd, {
+				signal: options.signal,
+				confirmed: synced.confirmed,
+			});
 			differences = [...new Set([...synced.kept, ...unequal])].sort();
 		} catch (error) {
 			failure = error;
@@ -194,7 +219,10 @@ async function syncFromGeneration(options: {
 export interface PendingRestoreFiles {
 	/** The version saved from the files the worktree holds now. */
 	readonly previousGeneration: number;
-	/** True once `finish` started changing files: a failure after that leaves the restore for the next start to finish. */
+	/**
+	 * True once `finish` started changing files: after a failure from then on, some files are from the restored version
+	 * and some from before, and the next session that opens in the worktree says so.
+	 */
 	readonly changedFiles: boolean;
 	finish(options?: {
 		readonly signal?: AbortSignal;
@@ -211,6 +239,7 @@ export interface PendingRestoreFiles {
  */
 export async function beginRestoreFiles(options: RestoreFilesOptions): Promise<PendingRestoreFiles> {
 	const started = performance.now();
+	assertInPlaceRestoreAvailable(resolve(options.cwd), options.generation);
 	const { cwd, config, stateDir, chain } = await resolveWorktree(options);
 	options.onProgress?.({ phase: "saving-current" });
 	const beforeSave = await readTreeStamps(cwd, { signal: options.signal });
@@ -256,7 +285,7 @@ export async function beginRestoreFiles(options: RestoreFilesOptions): Promise<P
 					await writeRestoreFilesMarker(stateDir, marker);
 					changedFiles = true;
 				},
-				keep: keepChangedSince(cwd, saved),
+				keep: keepChangedSince(saved),
 			});
 			onProgress?.({ phase: "saving-result" });
 			const savedGeneration = await (finishOptions.saveResult ?? options.saveResult)();
@@ -283,14 +312,15 @@ export async function restoreFilesInPlace(options: RestoreFilesOptions): Promise
 	return await (await beginRestoreFiles(options)).finish();
 }
 
-/** The restore a marker says stopped part way in the worktree at `cwd`, or `undefined` when none did. */
-export async function interruptedRestoreFiles(options: {
+interface WorktreeLookup {
 	readonly cwd: string;
 	readonly snapshots?: SnapshotSdkOptions;
 	readonly rpc?: SnapshotSdkOptions;
 	readonly agentDir?: string;
 	readonly env?: NodeJS.ProcessEnv;
-}): Promise<WorktreeRestoreFilesMarker | undefined> {
+}
+
+async function worktreeStateDir(options: WorktreeLookup): Promise<string> {
 	const config = await resolveEffectiveSnapshotConfig({
 		cwd: resolve(options.cwd),
 		agentDir: options.agentDir,
@@ -299,38 +329,22 @@ export async function interruptedRestoreFiles(options: {
 		rpc: options.rpc,
 		requireStorageWhenEnabled: false,
 	});
-	const { stateDir } = await resolveWorktreeStateDir(config.imageDir, resolve(options.cwd));
-	return await readRestoreFilesMarker(stateDir);
+	return (await resolveWorktreeStateDir(config.imageDir, resolve(options.cwd))).stateDir;
 }
 
 /**
- * Completes a restore that stopped part way (its marker is still there): makes the worktree hold the target
- * version's files again and removes the marker. The files from before it are already saved as the marker's previous
- * version. The next save records the result.
+ * The restore that stopped part way in the worktree at `cwd` (its files are partly from the restored version and
+ * partly from before), or `undefined` when none did. Nothing here changes a file.
  */
-export async function finishInterruptedRestoreFiles(options: {
-	readonly cwd: string;
-	readonly snapshots?: SnapshotSdkOptions;
-	readonly rpc?: SnapshotSdkOptions;
-	readonly agentDir?: string;
-	readonly env?: NodeJS.ProcessEnv;
-	readonly signal?: AbortSignal;
-}): Promise<{ readonly marker: WorktreeRestoreFilesMarker; readonly differences: readonly string[] } | undefined> {
-	const { cwd, config, stateDir, chain } = await resolveWorktree(options);
-	const marker = await readRestoreFilesMarker(stateDir);
-	if (marker === undefined) return undefined;
-	if (marker.chain !== chain) {
-		await clearRestoreFilesMarker(stateDir);
-		return undefined;
-	}
-	const { differences } = await syncFromGeneration({
-		cwd,
-		config,
-		chain,
-		generation: marker.targetGeneration,
-		env: options.env,
-		signal: options.signal,
-	});
-	await clearRestoreFilesMarker(stateDir);
-	return { marker, differences: differences.slice(0, MAX_REPORTED_DIFFERENCES) };
+export async function interruptedRestoreFiles(
+	options: WorktreeLookup,
+): Promise<WorktreeRestoreFilesMarker | undefined> {
+	const stateDir = await worktreeStateDir(options);
+	const [marker, chainMarker] = await Promise.all([readRestoreFilesMarker(stateDir), readChainMarker(stateDir)]);
+	return marker !== undefined && marker.chain === chainMarker?.chain ? marker : undefined;
+}
+
+/** Forgets a restore that stopped part way, once the worktree's files came back whole from a saved version. */
+export async function forgetInterruptedRestoreFiles(options: WorktreeLookup): Promise<void> {
+	await clearRestoreFilesMarker(await worktreeStateDir(options));
 }

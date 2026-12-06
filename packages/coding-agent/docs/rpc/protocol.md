@@ -482,7 +482,7 @@ Response:
 }
 ```
 
-`saved` is `null` when nothing was saved by then in this worktree. `isCurrent` is `true` when that version is also the last one saved where the conversation is now, so restoring it would change nothing.
+`saved` is `null` when nothing was saved by then in this worktree. `isCurrent` is `true` when that version is also the last one saved where the conversation is now, so restoring it would change nothing. It is `false` while a restore of files that stopped part way is unfinished.
 
 #### restore_files
 
@@ -510,7 +510,7 @@ Response:
 }
 ```
 
-`status` is `"restored"`, `"restored-with-differences"` (some paths in `differences` changed while or after they were restored), or `"already-current"`. `previousGeneration` holds the files from before; restore it to undo. The command fails with `busy` while a turn runs, and with `privileges` when a mount controller or `snapshots.mountHelper` mounts the worktree.
+`status` is `"restored"`, `"restored-with-differences"` (some paths in `differences` changed while or after they were restored), or `"already-current"`. `previousGeneration` holds the files from before; restore it to undo. The command fails with `busy` while a turn runs, with `privileges` when a mount controller or `snapshots.mountHelper` mounts the worktree, and with `os-mismatch` on macOS and Windows, where restoring files in place isn't available yet.
 
 #### get_usage
 
@@ -1712,7 +1712,7 @@ Response:
 }
 ```
 
-To also restore the worktree's files to that point, add `"restoreFiles": true`. When [`get_saved_files`](#get_saved_files) has a version for that entry that isn't current, Atomic saves the current files in this session, forks, and restores that version's files in place. `data` then also contains `filesRestored` (the [`restore_files`](#restore_files) report) or `filesRestoreError` (`{ code, message, previousGeneration? }`). The fork happens either way. `previousGeneration` is present when files had started to change, and the next session that opens in the worktree finishes the restore.
+To also restore the worktree's files to that point, add `"restoreFiles": true`. When [`get_saved_files`](#get_saved_files) has a version for that entry that isn't current, Atomic saves the current files in this session, forks, and restores that version's files in place. `data` then also contains `filesRestored` (the [`restore_files`](#restore_files) report) or `filesRestoreError` (`{ code, message, previousGeneration? }`). The fork happens either way. `previousGeneration` is present when files had started to change: some files are then from the restored version and some from before, and [`navigate_tree`](#navigate_tree) to the point the conversation is at with `"restoreFiles": true` finishes the restore.
 
 #### clone
 

@@ -1075,7 +1075,10 @@ export interface SavedFilesAtEntry {
 	readonly snapshotId: string;
 	/** When that version was saved, as an ISO 8601 time. */
 	readonly savedAt: string;
-	/** True when it is also the last version saved where the conversation is now, so restoring would change nothing. */
+	/**
+	 * True when it is also the last version saved where the conversation is now, so restoring would change nothing. False
+	 * while a restore of files that stopped part way is unfinished, since the files are then partly from another version.
+	 */
 	readonly isCurrent: boolean;
 }
 

@@ -60,8 +60,8 @@ export interface FilesRestoreError {
 	readonly code: SnapshotErrorCode;
 	readonly message: string;
 	/**
-	 * Present when files had started to change before the failure: the version that holds the files from before. The
-	 * next session that opens in the worktree finishes the restore.
+	 * Present when files had started to change before the failure, so some are from the restored version and some from
+	 * before: the version that holds the files from before. Restoring files at the same point again finishes it.
 	 */
 	readonly previousGeneration?: number;
 }
@@ -76,8 +76,7 @@ export interface NavigateTreeResult {
 	filesRestored?: RestoreFilesReport;
 	/**
 	 * Present when `restoreFiles` was asked for and the files could not be restored; the conversation still moved.
-	 * `previousGeneration` is present when some files had already changed: the next session that opens in the worktree
-	 * finishes the restore.
+	 * `previousGeneration` is present when some files had already changed.
 	 */
 	filesRestoreError?: FilesRestoreError;
 }
@@ -143,9 +142,14 @@ export async function navigateTree(
 	const filesRestore = await prepareFilesRestore(this, targetId, options.restoreFiles);
 	const oldLeafId = this.sessionManager.getLeafId();
 
-	// No-op if already at target
+	// Already at the target: only the files can change (a restore that stopped part way here is finished).
 	if (targetId === oldLeafId) {
-		return { cancelled: false };
+		return {
+			cancelled: false,
+			...(filesRestore.error !== undefined
+				? { filesRestoreError: filesRestore.error }
+				: await finishFilesRestore(filesRestore.pending)),
+		};
 	}
 	// Model required for summarization
 	if (options.summarize && !this.model) {

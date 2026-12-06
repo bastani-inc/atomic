@@ -28,7 +28,7 @@ import {
 	beginRestoreFiles,
 	changeFolderCommand,
 	commandInFolder,
-	finishInterruptedRestoreFiles,
+	forgetInterruptedRestoreFiles,
 	interruptedRestoreFiles,
 	isLegacySnapshotEntry,
 	isUnnamedHolderRefusal,
@@ -39,6 +39,7 @@ import {
 	type RestoreFilesProgress,
 	type RestoreFilesReport,
 	readChainMarker,
+	readRestoreFilesMarker,
 	resolveEffectiveSnapshotConfig,
 	resolveMountController,
 	resolveWorktreeStateDir,
@@ -194,10 +195,7 @@ export async function openSessionSnapshots(options: {
 		await trustSnapshotWorktreeForGit(options.cwd).catch(() => {});
 	}
 	const opened = await openNoticeText(report, options);
-	const interrupted =
-		report.status === "restored" || report.status === "current"
-			? await finishInterruptedRestoreNotice(options)
-			: undefined;
+	const interrupted = await interruptedRestoreNotice(report, options);
 	const olderFormat =
 		(hasUnsweptLegacySnapshots || hasRemovedLegacyTombstones) &&
 		!(report.status === "conversation-only" && report.why === "older-format")
@@ -237,33 +235,28 @@ export function restoreFilesResultText(report: RestoreFilesReport, after: "move"
 }
 
 /**
- * Finishes a restore of files that stopped part way (a crash, a killed process) in the worktree a session opens in,
- * and returns the line to show about it; `undefined` when there was none.
+ * The line to show when a restore of files stopped part way (a crash, a killed process) in the worktree a session opens
+ * in; `undefined` when there was none. The files stay as they are: another program may have written them since, so
+ * only the person decides to finish the restore or go back. A worktree that came back from a saved version holds that
+ * version's files whole, so the stopped restore is forgotten.
  */
-async function finishInterruptedRestoreNotice(options: {
-	readonly cwd: string;
-	readonly agentDir: string;
-	readonly snapshots: SnapshotSdkOptions | undefined;
-	readonly signal: AbortSignal | undefined;
-}): Promise<string | undefined> {
+async function interruptedRestoreNotice(
+	report: SnapshotRestoreReport,
+	options: { readonly cwd: string; readonly agentDir: string; readonly snapshots: SnapshotSdkOptions | undefined },
+): Promise<string | undefined> {
+	if (report.status === "restored") {
+		await forgetInterruptedRestoreFiles(options).catch(() => {});
+		return undefined;
+	}
+	if (report.status !== "current") return undefined;
 	const marker = await interruptedRestoreFiles(options).catch(() => undefined);
 	if (marker === undefined) return undefined;
-	try {
-		const finished = await finishInterruptedRestoreFiles(options);
-		if (finished === undefined) return undefined;
-		const still =
-			finished.differences.length > 0
-				? ` These paths still differ from it: ${differencesText(finished.differences)}.`
-				: "";
-		return `Restoring this worktree's files to version ${marker.targetGeneration} stopped part way, so Atomic finished it now.${still} ${restoreFilesUndoText(marker.previousGeneration)}`;
-	} catch (error) {
-		if (options.signal?.aborted) throw error;
-		const rollback = commandInFolder(
-			dirname(options.cwd),
-			`atomic snapshots rollback --generation ${marker.previousGeneration} --force --worktree ${quoteShellWord(options.cwd)}`,
-		);
-		return `Restoring this worktree's files to version ${marker.targetGeneration} stopped part way and couldn't be finished (${toSnapshotError(error).message}), so some files are from that version and some from before. Your files from before are saved as version ${marker.previousGeneration}: to go back to them, quit Atomic and run \`${rollback}\`.`;
-	}
+	return `Restoring this worktree's files to version ${marker.targetGeneration} stopped part way, so some files are from it and some from before; Atomic left them as they are. ${interruptedRestoreChoicesText(marker.previousGeneration)}`;
+}
+
+/** How a person finishes a restore of files that stopped part way, or goes back to the files from before it. */
+export function interruptedRestoreChoicesText(previousGeneration: number, after: "move" | "fork" = "move"): string {
+	return `To finish it, open /tree, select the point you went to, and choose Restore files. ${restoreFilesUndoText(previousGeneration, after)}`;
 }
 
 const OLDER_FORMAT_NOTICE =
@@ -694,14 +687,18 @@ async function savedFilesAtEntry(
 	});
 	if (!config.active) return undefined;
 	const { stateDir } = await resolveWorktreeStateDir(config.imageDir, session._cwd);
-	const marker = await readChainMarker(stateDir);
+	const [marker, stopped] = await Promise.all([readChainMarker(stateDir), readRestoreFilesMarker(stateDir)]);
 	if (marker?.chain !== pointer.chain) return undefined;
 	const current = await pointerAtOrAbove(session, session.sessionManager.getLeafId());
 	return {
 		generation: pointer.generation,
 		snapshotId: pointer.snapshotId,
 		savedAt: pointer.savedAt,
-		isCurrent: current?.chain === pointer.chain && current.generation === pointer.generation,
+		// After a restore stopped part way, no saved version is known to hold the files.
+		isCurrent:
+			stopped?.chain !== pointer.chain &&
+			current?.chain === pointer.chain &&
+			current.generation === pointer.generation,
 	};
 }
 
