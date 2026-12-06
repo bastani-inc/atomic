@@ -3,7 +3,7 @@ name: Delivery smoke
 # Builds the linux-x64 release archive the way test.yml's release-archive job does, runs the delivery smoke on the
 # archive's binary, and fails when a delivery or memory guarantee breaks: shell notices, steers and Intercom messages
 # arrive once and in order, the engine's memory stays flat, and history searches stay off the engine's own thread.
-# Runs nightly on main, on manual dispatch, and on pull requests that change the smoke itself. Not a required check.
+# Runs nightly on main and on manual dispatch only, never as a pull request check. Not a required check.
 # See docs/ci.md ("Delivery smoke") and scripts/perf/delivery-smoke/README.md.
 on:
   schedule:
@@ -20,24 +20,18 @@ on:
         required: true
         default: 10
         type: number
-  pull_request:
-    paths:
-      - .github/workflows/delivery-smoke.yml
-      - scripts/perf/delivery-smoke/**
-      - scripts/perf/view-latency/pty.ts
-      - scripts/perf/view-latency/screen.ts
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   smoke:
     name: delivery-smoke (linux-x64)
-    if: ${{ github.repository == 'bastani-inc/atomic' && !github.event.pull_request.draft }}
+    if: github.repository == 'bastani-inc/atomic'
     runs-on: namespace-profile-atomic-ci-linux-amd64-8x16;overrides.cache-tag=bastani-inc.atomic.ci.delivery-smoke.linux-amd64
     # The release-archive build (1 to 3 minutes warm, up to about 15 on a cold native cache), setup, and the run with
     # its import and teardown (the run's minutes plus about 1): a dispatched run of up to 30 minutes still finishes and
@@ -171,7 +165,7 @@ jobs:
           tar -xzf packages/coding-agent/binaries/atomic-linux-x64.tar.gz -C "$RUNNER_TEMP/delivery-smoke-binary"
           "$RUNNER_TEMP/delivery-smoke-binary/atomic/atomic" --version
       # Dispatch inputs reach the script only through the environment; smoke.ts refuses anything but a whole number in
-      # range. The nightly and pull request runs use the defaults.
+      # range. The nightly run uses the defaults.
       - name: Run the delivery smoke
         id: smoke
         shell: bash
