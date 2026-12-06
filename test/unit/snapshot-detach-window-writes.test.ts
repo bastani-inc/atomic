@@ -468,6 +468,22 @@ describe("files written into a worktree's folder while a save has its image deta
 		},
 	);
 
+	test.runIf(process.platform === "linux" && !asRoot)(
+		"on Linux, a save that can't list the folder under the mount says it couldn't check it",
+		async () => {
+			const w = worktree({
+				beforeMount: (mount) => {
+					if (mount === 2) chmodSync(w.mountPoint, 0o000);
+				},
+			});
+			await w.mount();
+			const outcome = await saveDetaching(w, () => {});
+			assert.equal(outcome.writtenWhileDetached?.unchecked?.folder, w.mountPoint);
+			assert.match(outcome.writtenWhileDetached?.unchecked?.reason ?? "", /^EACCES: permission denied/u);
+			assert.equal(outcome.writtenWhileDetached?.keptIn, undefined);
+		},
+	);
+
 	test("a controller that can't say whether the image is mounted touches nothing in the folder", async () => {
 		const w = worktree();
 		await w.mount();

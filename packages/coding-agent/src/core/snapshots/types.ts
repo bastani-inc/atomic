@@ -281,6 +281,11 @@ export interface SnapshotWrittenWhileDetached {
 	 * hides them until the worktree is unmounted. A copy of each one Atomic could read is in `keptIn`.
 	 */
 	readonly leftUnderMount?: { readonly folder: string; readonly entries: readonly string[] };
+	/**
+	 * Set on Linux when the save couldn't check the folder under the mount (`folder`, the worktree's folder) for what
+	 * was written just before the image was mounted again, and why: what landed there then may be hidden by the mount.
+	 */
+	readonly unchecked?: { readonly folder: string; readonly reason: string };
 }
 
 export interface SnapshotNotPreserved {
