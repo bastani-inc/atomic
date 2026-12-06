@@ -11,8 +11,10 @@ import {
 	openSync,
 	readFileSync,
 	readlinkSync,
+	readSync,
 	rmSync,
 	symlinkSync,
+	truncateSync,
 	unlinkSync,
 	writeFileSync,
 	writeSync,
@@ -937,6 +939,119 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		unlinkSync(initA.imagePath);
 	});
 
+	test("a worktree whose base has 512-byte sectors (made before images used 4 KiB sectors) saves and restores byte for byte and keeps its sectors", async () => {
+		const xfsRoot = process.env.ATOMIC_BLOCKDIFF_XFS_DIR;
+		if (process.platform !== "linux" || !xfsRoot) return;
+		const canSudo =
+			(typeof process.getuid === "function" && process.getuid() === 0) ||
+			spawnSync("sudo", ["-n", "true"], { stdio: "ignore" }).status === 0;
+		if (!canSudo || spawnSync("which", ["mkfs.xfs"], { stdio: "ignore" }).status !== 0) return;
+		if (spawnSync("which", ["fsfreeze"], { stdio: "ignore" }).status !== 0) return;
+
+		mkdirSync(xfsRoot, { recursive: true });
+		const root = makeTempDir("atomic-img-xfs-512-", xfsRoot);
+		const storeDir = join(root, "store");
+		const agentDir = join(root, "agent");
+		const mountA = join(root, "mnt-a");
+		const mountB = join(root, "mnt-b");
+		mkdirSync(storeDir, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		const unmountBestEffort = (mp: string): void => {
+			if (typeof process.getuid === "function" && process.getuid() === 0) {
+				spawnSync("umount", [mp], { stdio: "ignore" });
+			} else {
+				spawnSync("sudo", ["-n", "umount", mp], { stdio: "ignore" });
+			}
+		};
+		activeCleanups.push(() => {
+			unmountBestEffort(mountB);
+			unmountBestEffort(mountA);
+		});
+		const sectorSize = (imagePath: string): number => {
+			const sector = Buffer.alloc(512);
+			const fd = openSync(imagePath, "r");
+			try {
+				readSync(fd, sector, 0, 512, 0);
+			} finally {
+				closeSync(fd);
+			}
+			return sector.readUInt16BE(102);
+		};
+
+		const imageSizeBytes = 512 * 1024 * 1024;
+		const snapshots = {
+			on: true,
+			storage: fileUrl(storeDir),
+			baseCacheDir: join(root, "bases"),
+			imageDir: join(root, "images"),
+			imageSizeBytes,
+			compression: "zstd" as const,
+		};
+		const sectorOption = PINNED_XFS_MKFS_ARGS.indexOf("-s");
+		const legacyArgs = PINNED_XFS_MKFS_ARGS.filter((_arg, i) => i !== sectorOption && i !== sectorOption + 1);
+		const legacyImage = join(root, "legacy-512.img");
+		closeSync(openSync(legacyImage, "wx", 0o600));
+		truncateSync(legacyImage, imageSizeBytes);
+		const mkfs = spawnSync("mkfs.xfs", [...legacyArgs, legacyImage], { encoding: "utf8" });
+		assert.equal(mkfs.status, 0, mkfs.stderr);
+		assert.equal(sectorSize(legacyImage), 512);
+
+		const legacyBase = await prepareSnapshotBase({
+			sourceImagePath: legacyImage,
+			imageSizeBytes,
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		const initA = await initSnapshotWorktree({
+			cwd: mountA,
+			baseId: legacyBase.base.baseId,
+			chain: "xfs-512-chain",
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		writeFileSync(join(mountA, "notes.md"), "kept across a 512-byte-sector wake\n");
+		mkdirSync(join(mountA, "dist"), { recursive: true });
+		writeFileSync(join(mountA, "dist/bundle.bin"), Buffer.alloc(2 * 1024 * 1024, 0x5a));
+
+		const saved = await saveSnapshot({
+			cwd: mountA,
+			chain: "xfs-512-chain",
+			reason: "turn-end",
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+
+		const woke = await restoreSnapshot({ cwd: mountB, chain: "xfs-512-chain", snapshots, agentDir, env: {} });
+		assert.equal(woke.status, "restored");
+		if (woke.status !== "restored") throw new Error("unreachable");
+		assert.equal(readFileSync(join(mountB, "notes.md"), "utf8"), "kept across a 512-byte-sector wake\n");
+		assert.deepEqual(readFileSync(join(mountB, "dist/bundle.bin")), Buffer.alloc(2 * 1024 * 1024, 0x5a));
+		assert.equal(sectorSize(woke.imagePath), 512, "a restore never changes an existing image's sector size");
+
+		const newBase = await prepareSnapshotBase({
+			imageSizeBytes,
+			setup: (mp) => writeFileSync(join(mp, "notes.md"), "kept across a 512-byte-sector wake\n"),
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		const newBaseImage = cachedBaseImagePath(
+			baseCacheDirForStore(snapshots.baseCacheDir, fileUrl(storeDir)),
+			newBase.base.rawSha256,
+			newBase.base.imageFormat,
+		);
+		assert.equal(sectorSize(newBaseImage), 4096, "a base prepared now has 4 KiB sectors");
+		assert.notEqual(newBase.base.baseId, legacyBase.base.baseId);
+
+		unmountBestEffort(mountB);
+		unmountBestEffort(mountA);
+		unlinkSync(initA.imagePath);
+	});
+
 	test("deduplicates unchanged logical-bucket chunks across generations, supports listGenerations, rollback + roll-forward, same-store and cross-prefix fork, and preserves all live generations under GC", async () => {
 		const root = makeTempDir("atomic-img-chunks-rb-fork-");
 		const storeA = join(root, "store-a");
@@ -1725,6 +1840,7 @@ while True:
 			"bsize=4096",
 			"internal log",
 			"realtime =none",
+			"sectsz=4096",
 		]) {
 			assert.ok(text.includes(token), `expected xfs_info to include "${token}", got:\n${text}`);
 		}
