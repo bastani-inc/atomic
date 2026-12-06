@@ -126,7 +126,7 @@ test("a checkout with CRLF line ends, as Git writes on Windows, gives the source
 	assert.notEqual(digest(), lf);
 });
 
-test("the release's own rewrite of the natives manifest, as napi prepublish makes, keeps the sources digest; a Rust edit changes it", () => {
+test("the release's own rewrite of the natives manifest, as napi prepublish makes, keeps the sources digest; a Rust or build script edit changes it", () => {
 	const directory = mkdtempSync(join(tmpdir(), "atomic-native-sources-"));
 	directories.push(directory);
 	const digest = () => {
@@ -142,8 +142,9 @@ test("the release's own rewrite of the natives manifest, as napi prepublish make
 		return result.stdout.toString().trim();
 	};
 	mkdirSync(join(directory, "crates", "atomic-natives", "src"), { recursive: true });
-	mkdirSync(join(directory, "packages", "natives"), { recursive: true });
+	mkdirSync(join(directory, "packages", "natives", "scripts"), { recursive: true });
 	writeFileSync(join(directory, "crates", "atomic-natives", "src", "lib.rs"), "pub fn answer() -> u32 { 42 }\n");
+	writeFileSync(join(directory, "packages", "natives", "scripts", "build-native.ts"), 'const args = ["build"];\n');
 	writeFileSync(join(directory, "packages", "natives", "package.json"), '{"name": "@bastani/atomic-natives"}\n');
 	const built = digest();
 	// The publish job's "Prepare native packages" step adds the platform packages before the archives are packed.
@@ -152,6 +153,12 @@ test("the release's own rewrite of the natives manifest, as napi prepublish make
 		'{"name": "@bastani/atomic-natives", "optionalDependencies": {"@bastani/atomic-natives-linux-x64-gnu": "0.11.0"}}\n',
 	);
 	assert.equal(digest(), built);
+	writeFileSync(
+		join(directory, "packages", "natives", "scripts", "build-native.ts"),
+		'const args = ["build", "--strip"];\n',
+	);
+	const rebuiltScript = digest();
+	assert.notEqual(rebuiltScript, built);
 	writeFileSync(join(directory, "crates", "atomic-natives", "src", "lib.rs"), "pub fn answer() -> u32 { 43 }\n");
-	assert.notEqual(digest(), built);
+	assert.notEqual(digest(), rebuiltScript);
 });
