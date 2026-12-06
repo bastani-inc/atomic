@@ -285,6 +285,7 @@ describe("encryption that can't be applied saves nothing", () => {
 		["a key without a mode", { key: KEY }],
 		["an unknown mode", { mode: "aes-128", key: KEY }],
 		["a key next to server-side mode", { mode: "sse", key: KEY }],
+		["null instead of options", null],
 	] as const) {
 		test(`opening a store directly with ${name} is refused before any provider is created`, async () => {
 			const sandbox = createSnapshotSandbox("atomic-encrypt-open-");
