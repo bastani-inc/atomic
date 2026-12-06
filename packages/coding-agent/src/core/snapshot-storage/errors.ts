@@ -133,6 +133,7 @@ export function snapshotEndpointOrigin(endpoint: string): string {
  * - `invalid-setting`: invalid runtime option or tuning argument (such as non-positive `publishSnapshot` `concurrency` or negative `graceSeconds`).
  * - `size-limit-exceeded`: payload exceeds a backend or credential-mode size limit (such as S3 `aws-presigned` 5 GiB single-PUT limit).
  * - `gc-active`: another collector currently holds a non-expired garbage collection lock.
+ * - `conditional-delete-unsupported`: the store can't refuse a delete of an object re-stamped since it was read (it deleted the probe or rejected the condition), so garbage collection deleted nothing.
  * - `writer-expired`: writer lease or session expired before commit.
  * - `aborted`: operation was cancelled via `AbortSignal`.
  */
@@ -153,6 +154,7 @@ export type SnapshotStoreErrorCode =
 	| "request-rejected"
 	| "storage-not-found"
 	| "gc-active"
+	| "conditional-delete-unsupported"
 	| "writer-expired"
 	| "aborted";
 

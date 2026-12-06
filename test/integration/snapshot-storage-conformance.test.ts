@@ -79,9 +79,12 @@ if (customTestUrl) {
 				store,
 				multipartStore,
 				multipartPayloadBytes: parsed.storageType === "s3" ? 6 * 1024 * 1024 : 600 * 1024,
-				// AWS S3 supports IfMatchLastModifiedTime; generic S3-compat endpoints may not.
+				// S3 refuses a stale delete only on directory buckets behind a zonal endpoint; a run against one opts in with
+				// ATOMIC_SNAPSHOTS_TEST_FENCED_DELETE=1. Other services refuse it unless the variable says 0.
 				supportsConditionalDeleteOnTouch:
-					parsed.storageType !== "s3" || (!process.env.AWS_ENDPOINT_URL_S3 && !process.env.AWS_ENDPOINT_URL),
+					process.env.ATOMIC_SNAPSHOTS_TEST_FENCED_DELETE === undefined
+						? parsed.storageType !== "s3"
+						: process.env.ATOMIC_SNAPSHOTS_TEST_FENCED_DELETE === "1",
 			};
 		},
 	);
