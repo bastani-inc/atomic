@@ -208,9 +208,18 @@ export function toolEntryGroupHead(entry: ToolChatEntry): ToolChatEntry | undefi
 	return entry.groupRole?.kind === "hidden" ? toolEntryGroupHeads.get(entry) : undefined;
 }
 
+/** Tool entries whose place in a group is provisional: a call they could still be grouped with is running. */
+const provisionalToolEntries = new WeakSet<ToolChatEntry>();
+
+export function toolEntryProvisional(entry: ToolChatEntry): boolean {
+	return provisionalToolEntries.has(entry);
+}
+
 function toolEntryRoleSink(entry: ToolChatEntry): ToolGroupRoleSink {
-	return (role, head) => {
+	return (role, head, provisional) => {
 		entry.groupRole = role;
+		if (provisional) provisionalToolEntries.add(entry);
+		else provisionalToolEntries.delete(entry);
 		const headEntry = head as ChatMessageEntry | undefined;
 		if (role.kind === "hidden" && headEntry?.kind === "tool") toolEntryGroupHeads.set(entry, headEntry);
 		else toolEntryGroupHeads.delete(entry);

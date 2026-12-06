@@ -36,6 +36,7 @@ import type { ParkedTaskRows } from "./parked-rows.ts";
 import { disposeRenderer } from "./renderer-disposal.js";
 import type { RetryWait } from "./retry-status-line.ts";
 import { SavedRendererInstances } from "./saved-renderer-instances.js";
+import type { ToolImageHold } from "./tool-image-hold.ts";
 import { TranscriptFollowIndicator } from "./transcript-follow-indicator.ts";
 import { WorkingRunMeter, type WorkingRunSnapshot } from "./working-run-meter.ts";
 
@@ -229,6 +230,8 @@ export class ChatSessionHostState<TExtraEntry extends ChatTranscriptEntryLike = 
 	 * by its call id, because live output replaces its entry object; other entries by the entry itself.
 	 */
 	expandedOverrides = new Map<string, boolean>();
+	/** Each live tool call's image hold, by call id: a call's row is drawn again whenever its entry changes. */
+	readonly toolImageHolds = new Map<string, ToolImageHold>();
 	expansionGeneration = 0;
 	expandedEntryOverrides = new WeakMap<object, boolean>();
 	/** The tool-output setting the overrides were made against; changing it (Ctrl+O) drops them. */
@@ -303,6 +306,18 @@ export class ChatSessionHostState<TExtraEntry extends ChatTranscriptEntryLike = 
 		this.bodyViewport.retainSegmentAnchors(this.transcriptComponent, retained);
 		this.transcriptComponent.releaseRetired(retained);
 		this.replacedEntryKeys.clear();
+		if (this.toolImageHolds.size) {
+			const calls = new Set(
+				this.transcript.flatMap((entry) =>
+					"kind" in entry && entry.kind === "tool" && "toolCallId" in entry ? [entry.toolCallId] : [],
+				),
+			);
+			for (const [toolCallId, hold] of this.toolImageHolds) {
+				if (calls.has(toolCallId)) continue;
+				hold.dispose();
+				this.toolImageHolds.delete(toolCallId);
+			}
+		}
 		if (this.expandedOverrides.size) {
 			const tools = new Set(
 				this.transcript.flatMap((entry) =>

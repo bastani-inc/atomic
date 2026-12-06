@@ -69,6 +69,22 @@ export class ToolImageHold {
 		this.update(blockRenderTime());
 	}
 
+	/**
+	 * Takes a row's whole state at once, as a chat that draws rows again from their entries sees it: a fold is applied
+	 * before an expansion, so that a collapse seen in the same frame ends any deferral the fold started.
+	 */
+	observe(state: {
+		readonly images: boolean;
+		readonly provisional: boolean;
+		readonly role: ToolGroupRole;
+		readonly expanded: boolean;
+	}): void {
+		this.setImages(state.images);
+		this.setProvisional(state.provisional);
+		this.setRole(state.role);
+		this.setExpanded(state.expanded);
+	}
+
 	/** Lets the host decide whether the images are held; the row then draws the role it is given as it is. */
 	give(held: boolean): void {
 		this.given = held;
