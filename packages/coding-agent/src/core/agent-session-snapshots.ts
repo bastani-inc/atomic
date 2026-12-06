@@ -259,7 +259,10 @@ async function openNoticeText(
 		case "no-storage":
 			return report.error?.message ?? report.message;
 		case "error":
-			return `The worktree snapshot was not restored, and the conversation continues with the files as they are: ${report.message}`;
+			// A folder that was never a snapshot worktree had nothing to restore: say what the problem stops instead.
+			return (await isSnapshotWorktree(options))
+				? `The worktree snapshot was not restored, and the conversation continues with the files as they are: ${report.message}`
+				: `Atomic couldn't open this session's snapshots, and this folder isn't a snapshot worktree, so there was nothing to restore and nothing here is saved; the conversation continues with the files as they are. ${report.message}`;
 		default:
 			return report.message;
 	}

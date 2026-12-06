@@ -15,6 +15,7 @@ import {
 	SnapshotConfigError,
 	type SnapshotConfigSource,
 	storageNotConfiguredError,
+	storageUnusableError,
 } from "./errors.js";
 import {
 	type AzureSnapshotStorageOptions,
@@ -780,7 +781,11 @@ export function resolveSnapshotsOnRequest(input: SnapshotConfigResolutionInput):
 export function snapshotStorageError(
 	config: Pick<ResolvedSnapshotStorageConfig, "storageError" | "onSource" | "on">,
 ): SnapshotConfigError {
-	if (config.storageError !== undefined && config.storageError.code !== "no-storage") return config.storageError;
+	if (config.storageError !== undefined && config.storageError.code !== "no-storage") {
+		return config.on
+			? storageUnusableError(config.storageError, config.onSource === "default" ? "settings" : config.onSource)
+			: config.storageError;
+	}
 	return storageNotConfiguredError(config.onSource === "default" ? "settings" : config.onSource, config.on);
 }
 
