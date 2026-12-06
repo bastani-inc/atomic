@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { getShellEnvAsync } from "../utils/shell.ts";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
 import { type CommandShellSetup, ShellStartupFiles } from "./shell-startup/shell-startup-files.ts";
@@ -35,7 +36,58 @@ export function shellStartupFor(
 	return startupFilesOf(session).prepare(tool, session.settingsManager.getShellPath(), signal);
 }
 
+/**
+ * How long a model turn runs before the session starts loading the startup files. A model that answers within it
+ * (a cached reply, a test's fake model) starts no shell; one that takes longer, as real models do, has the load
+ * running while it answers.
+ */
+export const SHELL_STARTUP_PRELOAD_DELAY_MS = 250;
+
+/** A session's pending early load, until it starts, its turn ends or the session closes. */
+const preloadTimers = new WeakMap<AgentSession, ReturnType<typeof setTimeout>>();
+
+/** Runs a callback in the async context of this module's load: a timer armed in a turn's context would keep it alive. */
+const outsideAnySession = AsyncLocalStorage.snapshot();
+
+/**
+ * As a model turn starts: once it has run for {@link SHELL_STARTUP_PRELOAD_DELAY_MS}, start loading the startup files
+ * for the session's shell tools in the background, so its first command waits only for what is left. The turn's end
+ * and the session's close cancel it ({@link cancelShellStartupPreload}); a later turn tries again. The timer holds the
+ * session weakly and never keeps the process alive. Never throws.
+ */
+export function preloadShellStartupFiles(session: AgentSession): void {
+	if (preloadTimers.has(session)) return;
+	const held = new WeakRef(session);
+	const timer = outsideAnySession(() =>
+		setTimeout(() => {
+			const live = held.deref();
+			if (live === undefined) return;
+			preloadTimers.delete(live);
+			try {
+				if (live._disposed || !live.isStreaming) return;
+				const tools = new Set(live.agent.state.tools.map((tool) => tool.name));
+				const shellPath = live.settingsManager.getShellPath();
+				for (const tool of ["bash", "powershell"] as const)
+					if (tools.has(tool)) startupFilesOf(live).preload(tool, shellPath);
+			} catch {
+				// Loading early only saves time; the first command loads the files as it always could.
+			}
+		}, SHELL_STARTUP_PRELOAD_DELAY_MS),
+	);
+	timer.unref?.();
+	preloadTimers.set(session, timer);
+}
+
+/** Drop the session's pending early load, if its timer hasn't fired: its turn ended, or it is closing. */
+export function cancelShellStartupPreload(session: AgentSession): void {
+	const timer = preloadTimers.get(session);
+	if (timer === undefined) return;
+	clearTimeout(timer);
+	preloadTimers.delete(session);
+}
+
 /** Stop a load still running and delete the session's copies. Later commands get one note saying so. */
 export async function disposeShellStartupFiles(session: AgentSession): Promise<void> {
+	cancelShellStartupPreload(session);
 	await sessionStartupFiles.get(session)?.dispose();
 }
