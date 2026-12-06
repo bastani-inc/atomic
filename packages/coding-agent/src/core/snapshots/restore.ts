@@ -539,7 +539,7 @@ async function restoreSnapshotAttempt(
 	}
 
 	if (options.imagePath !== undefined) {
-		assertWorktreeImagePathOption(
+		await assertWorktreeImagePathOption(
 			config.imageDir,
 			options.imagePath,
 			(options.mountController ?? options.snapshots?.mountController) === undefined && !config.mountHelper,
@@ -1922,7 +1922,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 	}
 	// The fork is restored into the folder after its chain is published, so its image path is checked first.
 	if (options.imagePath !== undefined && (options.cwd !== undefined || options.into !== undefined)) {
-		assertWorktreeImagePathOption(
+		await assertWorktreeImagePathOption(
 			targetConfig.imageDir,
 			options.imagePath,
 			(options.mountController ?? options.snapshots?.mountController) === undefined && !targetConfig.mountHelper,

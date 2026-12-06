@@ -11,9 +11,9 @@
 
 import { randomBytes, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { access, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, unlink } from "node:fs/promises";
+import { access, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BlockdiffActiveEngine } from "@bastani/atomic-natives";
 import { getAgentDir, getProjectConfigPaths } from "../../config.js";
@@ -1136,12 +1136,46 @@ export function worktreeInOtherImageFolderMessage(
 }
 
 /**
- * Refuses `imagePath`, given for a worktree image that init or restore is about to write, when it is outside `imageDir`:
- * a later save or restore uses the image path a worktree records only inside that folder. When Atomic's own disk tools
+ * Where the way from `folder` down to `path` (`path` included) leaves `folder` in fact: the first part of it that is a
+ * link, or the deepest part that exists when it resolves outside `folder`'s real path. `undefined` when every part that
+ * exists is a real folder (or file) inside `folder`; parts that don't exist yet are created inside the last one that does.
+ */
+async function wayOutOf(
+	folder: string,
+	path: string,
+): Promise<{ readonly link: string } | { readonly at: string; readonly resolved: string } | undefined> {
+	let at = folder;
+	let deepest: string | undefined;
+	for (const part of relative(folder, path).split(sep)) {
+		at = join(at, part);
+		let entry: Awaited<ReturnType<typeof lstat>>;
+		try {
+			entry = await lstat(at);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" || code === "ENOTDIR") break;
+			throw error;
+		}
+		if (entry.isSymbolicLink()) return { link: at };
+		deepest = at;
+	}
+	if (deepest === undefined) return undefined;
+	const [folderReal, deepestReal] = await Promise.all([realpath(folder), realpath(deepest)]);
+	return isPathConfinedUnder(folderReal, deepestReal) ? undefined : { at: deepest, resolved: deepestReal };
+}
+
+/**
+ * Refuses `imagePath`, given for a worktree image that init or restore is about to write, unless it is inside
+ * `imageDir`, through folders that are really there: a later save or restore uses the image path a worktree records
+ * only inside that folder, and a link on the way would have the image written elsewhere. When Atomic's own disk tools
  * attach the image (`builtInController`), it must also end in this machine's image extension: Windows mounts an image
  * by its extension, and hdiutil adds its own to any other name.
  */
-export function assertWorktreeImagePathOption(imageDir: string, imagePath: string, builtInController: boolean): void {
+export async function assertWorktreeImagePathOption(
+	imageDir: string,
+	imagePath: string,
+	builtInController: boolean,
+): Promise<void> {
 	const folder = resolve(imageDir);
 	const path = resolve(imagePath);
 	if (!isPathConfinedUnder(folder, path)) {
@@ -1151,6 +1185,19 @@ export function assertWorktreeImagePathOption(imageDir: string, imagePath: strin
 				`The image path "${path}" is outside snapshots.imageDir (${folder}), where Atomic keeps worktree images. ` +
 				`Choose a path in ${folder}, leave --image (imagePath) out to use the default one there, or set ` +
 				`snapshots.imageDir to ${dirname(path)}.`,
+			retryable: false,
+		});
+	}
+	const way = await wayOutOf(folder, path);
+	if (way !== undefined) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message:
+				("link" in way
+					? `The image path "${path}" goes through "${way.link}", a link, and Atomic writes worktree images only into `
+					: `The image path "${path}" goes through "${way.at}", which is "${way.resolved}", and Atomic writes worktree images only into `) +
+				`folders inside snapshots.imageDir (${folder}). Choose a path in ${folder} that goes through no link, or leave ` +
+				"--image (imagePath) out to use the default one there.",
 			retryable: false,
 		});
 	}
@@ -1349,7 +1396,7 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 		requireStorageWhenEnabled: false,
 	});
 	if (options.imagePath !== undefined) {
-		assertWorktreeImagePathOption(
+		await assertWorktreeImagePathOption(
 			config.imageDir,
 			options.imagePath,
 			(options.mountController ?? options.snapshots?.mountController) === undefined && !config.mountHelper,
