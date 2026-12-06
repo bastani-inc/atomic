@@ -15,6 +15,9 @@ pub struct FileSystemOf {
 	/// True when the platform counts it as on this machine: `MNT_LOCAL` on macOS; a fixed, removable or RAM drive
 	/// on Windows, not a network drive or share.
 	pub local: bool,
+	/// True when it is mounted to ignore ownership (`MNT_IGNORE_OWNERSHIP` on macOS, Finder's "Ignore ownership on this
+	/// volume"), so every file reads as owned by whoever looks; always false on Windows.
+	pub ignores_ownership: bool,
 }
 
 /// The file system that holds `path` (a link is followed), read on a worker thread. Throws when it can't be read, and
@@ -49,6 +52,7 @@ fn read_file_system(path: &str) -> napi::Result<FileSystemOf> {
 	Ok(FileSystemOf {
 		name: name.to_string_lossy().into_owned(),
 		local: info.f_flags & (libc::MNT_LOCAL as u32) != 0,
+		ignores_ownership: info.f_flags & (libc::MNT_IGNORE_OWNERSHIP as u32) != 0,
 	})
 }
 
@@ -90,7 +94,11 @@ fn read_file_system(path: &str) -> napi::Result<FileSystemOf> {
 	}
 	let length =
 		if named == 0 { 0 } else { name.iter().position(|&unit| unit == 0).unwrap_or(name.len()) };
-	Ok(FileSystemOf { name: String::from_utf16_lossy(&name[..length]), local })
+	Ok(FileSystemOf {
+		name: String::from_utf16_lossy(&name[..length]),
+		local,
+		ignores_ownership: false,
+	})
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
