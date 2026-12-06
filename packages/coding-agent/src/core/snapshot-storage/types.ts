@@ -61,6 +61,12 @@ export interface SnapshotGetOptions {
 	 */
 	readonly expectedSha256?: string | null;
 	readonly signal?: AbortSignal;
+	/**
+	 * Called, for a read of the whole object, with the version of the response whose bytes `get` returns (its ETag, or
+	 * its GCS generation) when the store reports one. A caller that checks those bytes can then vouch for exactly that
+	 * version, never one an earlier `head` saw.
+	 */
+	readonly onVersion?: (version: { readonly etag?: string; readonly generation?: string }) => void;
 }
 
 export interface SnapshotGetToFileOptions {

@@ -1890,6 +1890,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 			if (expectedSha256 !== undefined) {
 				await this.verifiedMemo.record(key, expectedSha256, bytes.byteLength, etag);
 			}
+			if (options?.range === undefined) options?.onVersion?.({ etag });
 			return bytes;
 		} catch (error) {
 			if (error instanceof SnapshotStoreError && error.code === "not-found") return undefined;

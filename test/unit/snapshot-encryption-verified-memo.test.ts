@@ -1,0 +1,133 @@
+import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, it } from "vitest";
+import {
+	EncryptedSnapshotObjectStore,
+	encryptSnapshotPayload,
+} from "../../packages/coding-agent/src/core/snapshot-storage/encryption.js";
+import { SnapshotStoreError } from "../../packages/coding-agent/src/core/snapshot-storage/errors.js";
+import { sha256Bytes } from "../../packages/coding-agent/src/core/snapshot-storage/stream-utils.js";
+import {
+	dataObjectKey,
+	type SnapshotGetOptions,
+	type SnapshotObjectMeta,
+	type SnapshotObjectStore,
+} from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
+
+/** One object in a store whose ETag is the MD5 of its bytes, as on S3 for single-part objects without SSE-KMS. */
+interface Stored {
+	readonly bytes: Uint8Array;
+	readonly etag: string;
+}
+
+function md5Etag(bytes: Uint8Array): string {
+	return `"${createHash("md5").update(bytes).digest("hex")}"`;
+}
+
+/**
+ * The few calls the encryption wrapper makes on a content-addressed put. `beforeGet` runs inside each `get`, so a test
+ * can let other writers change the object around the moment its bytes are read.
+ */
+function md5EtagStore(objects: Map<string, Stored>, beforeGet: (key: string, call: number) => void) {
+	const url = "s3://fake-bucket/prefix";
+	let gets = 0;
+	const put = (key: string, bytes: Uint8Array) => {
+		const etag = md5Etag(bytes);
+		objects.set(key, { bytes, etag });
+		return { created: true, bytes: bytes.byteLength, etag };
+	};
+	const store = {
+		storageType: "s3",
+		url,
+		async head(key: string): Promise<SnapshotObjectMeta | undefined> {
+			const object = objects.get(key);
+			return object === undefined
+				? undefined
+				: { key, size: object.bytes.byteLength, etag: object.etag, lastModified: new Date() };
+		},
+		async get(key: string, options?: SnapshotGetOptions): Promise<Uint8Array | undefined> {
+			gets += 1;
+			beforeGet(key, gets);
+			const object = objects.get(key);
+			if (object === undefined) return undefined;
+			const delivered = object;
+			options?.onVersion?.({ etag: delivered.etag });
+			return delivered.bytes;
+		},
+		async putIfAbsent(key: string, source: Uint8Array) {
+			if (objects.has(key)) {
+				throw new SnapshotStoreError({
+					code: "precondition-failed",
+					storageUrl: url,
+					key,
+					operation: "putIfAbsent",
+					summary: "exists",
+					hint: "",
+					retryable: false,
+				});
+			}
+			return put(key, source);
+		},
+		async putConditional(key: string, source: Uint8Array, options: { readonly ifMatchEtag?: string }) {
+			if (objects.get(key)?.etag !== options.ifMatchEtag) {
+				throw new SnapshotStoreError({
+					code: "precondition-failed",
+					storageUrl: url,
+					key,
+					operation: "putConditional",
+					summary: "changed",
+					hint: "",
+					retryable: false,
+				});
+			}
+			return put(key, source);
+		},
+		async close() {},
+	} as unknown as SnapshotObjectStore;
+	return { store, gets: () => gets };
+}
+
+describe("encrypted content-addressed puts and the verified-object memo", () => {
+	let cacheDir: string;
+
+	beforeEach(async () => {
+		cacheDir = await mkdtemp(join(tmpdir(), "atomic-enc-memo-"));
+	});
+
+	afterEach(async () => {
+		await rm(cacheDir, { recursive: true, force: true });
+	});
+
+	it("vouches only for the version whose bytes it checked, so damaged bytes written back are checked and repaired", async () => {
+		const encryptionKey = randomBytes(32);
+		const plaintext = new TextEncoder().encode("chunk bytes a save uploads again");
+		const plaintextSha256 = sha256Bytes(plaintext);
+		const key = dataObjectKey(plaintextSha256);
+		const good = encryptSnapshotPayload(key, plaintext, plaintextSha256, encryptionKey);
+		const damaged = new Uint8Array(randomBytes(good.byteLength));
+		const objects = new Map<string, Stored>([[key, { bytes: damaged, etag: md5Etag(damaged) }]]);
+
+		// 1. The put sees the damaged object; 2. another writer replaces it with good ciphertext, which the read checks;
+		// 3. right after that read the damaged bytes are written back, with the ETag the put saw first.
+		const inner = md5EtagStore(objects, (_key, call) => {
+			if (call !== 1) return;
+			objects.set(key, { bytes: good, etag: md5Etag(good) });
+			queueMicrotask(() => objects.set(key, { bytes: damaged, etag: md5Etag(damaged) }));
+		});
+		const store = new EncryptedSnapshotObjectStore(inner.store, encryptionKey, cacheDir);
+
+		const first = await store.putIfAbsent(key, plaintext, { sha256: plaintextSha256, size: plaintext.byteLength });
+		assert.equal(first.created, false, "the read found the object holding these bytes");
+		assert.equal(objects.get(key)?.etag, md5Etag(damaged));
+
+		const readsBefore = inner.gets();
+		const second = await store.putIfAbsent(key, plaintext, { sha256: plaintextSha256, size: plaintext.byteLength });
+		assert.ok(inner.gets() > readsBefore, "the damaged object is read again, not trusted from the memo");
+		assert.equal(second.created, true, "the damaged object is repaired");
+		assert.deepEqual(await store.get(key), plaintext);
+		await store.close();
+	});
+});

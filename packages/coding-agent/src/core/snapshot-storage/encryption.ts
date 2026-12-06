@@ -423,9 +423,22 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		}
 
 		try {
-			const existingPlaintext = await this.get(key, { expectedSha256: plaintextSha256, signal });
+			// The memo vouches only for the version whose bytes this read checked, never for the one the head saw:
+			// the object can change in between and, with an ETag that is a digest of its bytes, even change back.
+			let delivered: { readonly etag?: string; readonly generation?: string } | undefined;
+			const existingPlaintext = await this.get(key, {
+				expectedSha256: plaintextSha256,
+				signal,
+				onVersion: (version) => {
+					delivered = version;
+				},
+			});
 			if (existingPlaintext !== undefined && existingPlaintext.byteLength === plaintext.byteLength) {
-				await this.verifiedMemo.record(key, plaintextSha256, plaintext.byteLength, existingToken);
+				const deliveredToken =
+					delivered !== undefined ? this.encryptedToken({ ...delivered, size: expectedCipherSize }) : undefined;
+				if (deliveredToken !== undefined) {
+					await this.verifiedMemo.record(key, plaintextSha256, plaintext.byteLength, deliveredToken);
+				}
 				return {
 					created: false,
 					bytes: plaintext.byteLength,
@@ -461,7 +474,14 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 					ifGenerationMatch: existingMeta.generation,
 					signal,
 				});
-				const checkPlain = await this.get(key, { expectedSha256: plaintextSha256, signal });
+				let delivered: { readonly etag?: string; readonly generation?: string } | undefined;
+				const checkPlain = await this.get(key, {
+					expectedSha256: plaintextSha256,
+					signal,
+					onVersion: (version) => {
+						delivered = version;
+					},
+				});
 				if (checkPlain === undefined || checkPlain.byteLength !== plaintext.byteLength) {
 					throw new SnapshotStoreError({
 						code: "corrupt",
@@ -473,12 +493,11 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 						retryable: false,
 					});
 				}
-				await this.verifiedMemo.record(
-					key,
-					plaintextSha256,
-					plaintext.byteLength,
-					this.encryptedToken({ generation: repaired.generation, etag: repaired.etag, size: envelope.byteLength }),
-				);
+				const deliveredToken =
+					delivered !== undefined ? this.encryptedToken({ ...delivered, size: envelope.byteLength }) : undefined;
+				if (deliveredToken !== undefined) {
+					await this.verifiedMemo.record(key, plaintextSha256, plaintext.byteLength, deliveredToken);
+				}
 				return { ...repaired, created: true, bytes: plaintext.byteLength };
 			} catch (repairError) {
 				if (repairError instanceof SnapshotStoreError && repairError.code === "precondition-failed") {
@@ -528,7 +547,11 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		if (!shouldEncryptKey(key)) {
 			return this.inner.get(key, options);
 		}
-		const envelope = await this.inner.get(key, { expectedSha256: null, signal: options?.signal });
+		const envelope = await this.inner.get(key, {
+			expectedSha256: null,
+			signal: options?.signal,
+			...(options?.onVersion !== undefined ? { onVersion: options.onVersion } : {}),
+		});
 		if (envelope === undefined) return undefined;
 		const expectedPlaintextSha =
 			options?.expectedSha256 === null ? undefined : (options?.expectedSha256 ?? sha256FromDataObjectKey(key));

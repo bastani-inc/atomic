@@ -1692,6 +1692,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 			if (expectedSha256 !== undefined) {
 				await this.verifiedMemo.record(key, expectedSha256, bytes.byteLength, generation);
 			}
+			if (options?.range === undefined) options?.onVersion?.({ generation });
 			return bytes;
 		} catch (error) {
 			if (error instanceof SnapshotStoreError && error.code === "not-found") return undefined;
