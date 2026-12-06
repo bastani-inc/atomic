@@ -308,6 +308,28 @@ When two machines share one chain without a coordinator (such as two laptops):
 
    If machine A's worktree isn't mounted (for example, a save there was stopped while it had the image detached), run `atomic snapshots restore --chain CHAIN_ID --into "$HOME/work/REPO_NAME"` first. It mounts the worktree again with its unsaved changes, restores nothing, and exits `1` with `head-advanced`, naming the generation machine B saved; then run either command above.
 
+### Go back to an earlier point's files {#restore-files-from-a-point}
+
+When you go back in a conversation, you can also take the worktree's files back to that point. Atomic saves your current files first, so nothing is lost: you can always return to them.
+
+Before you begin, stop the dev servers, file watchers, and other programs that write in the worktree. Atomic never overwrites a file that changed after it saved your current files: it leaves that file as it is and names it in its report instead.
+
+To restore an earlier point's files from the terminal UI:
+
+1. Run `/tree` to go back in this session, or `/fork` to start a new session from an earlier prompt. Pressing `Esc` twice on an empty prompt also opens `/tree` unless you changed `doubleEscapeAction`.
+2. Select the point to go back to. If Atomic asks **Summarize branch?**, answer it as usual.
+3. When Atomic asks **Restore the files from this point?**, select **Restore files (version N, saved …)**. To keep your current files, select **Keep current files** or press `Esc`.
+
+Atomic asks only when files were saved at or before that point and they aren't the version saved last where the conversation is now. For a prompt you sent, the files at that point are the version saved before you sent it.
+
+Confirm that the status line says `Restored the files saved as version N.` It also names the version that holds your files from before and how to go back to them: open `/tree`, select where you were, and choose **Restore files** again.
+
+If a program changed some files while Atomic was restoring, the warning lists them. Stop that program, then restore again. If Atomic can't save your current files first, it restores nothing and says why; the conversation still moves. If a restore stops after it started changing files, the error names the version that holds your files from before, and the next session that opens in the worktree finishes the restore.
+
+Atomic restores the files in place, so the worktree stays mounted and your shell can stay inside it. On Linux this needs the same root or `sudo` access as mounting a worktree. A worktree that a host mounts through `snapshots.mountHelper` or an SDK `mountController` is refused with `privileges`; restore it from the host with `atomic snapshots rollback`.
+
+If Atomic stops part way through a restore (for example, its process is killed), the next session that opens in that worktree finishes the restore and tells you which version holds your files from before.
+
 ### Start programs again after a wake {#start-programs-again-after-a-wake}
 
 A wake brings back everything on disk: your edits, untracked files, build outputs, and installed dependencies. It doesn't bring back running programs. Dev servers, file watchers, and simulators that were running before the session slept are stopped, and you start them again after the wake.

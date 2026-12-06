@@ -64,6 +64,7 @@ import type {
 	RpcEvent,
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
+	RpcFilesRestoreOutcome,
 	RpcHistoryPage,
 	RpcModelCatalog,
 	RpcPersistedModelDefaults,
@@ -1573,19 +1574,27 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 
 	override async fork(
 		entryId: string,
-		options?: { position?: "before" | "at" },
-	): Promise<{ cancelled: boolean; selectedText?: string }> {
+		options?: { position?: "before" | "at"; restoreFiles?: boolean },
+	): Promise<{ cancelled: boolean; selectedText?: string } & RpcFilesRestoreOutcome> {
 		const settledBefore = this.settledEngineSession;
 		this.hostSwitchInFlight += 1;
 		try {
 			let selectedText: string | undefined;
 			let cancelled: boolean;
+			let restored: RpcFilesRestoreOutcome = {};
 			if (options?.position === "at") {
 				cancelled = (await this.client.clone()).cancelled;
 			} else {
-				const result = await this.client.fork(entryId);
+				const result = await this.client.fork(
+					entryId,
+					options?.restoreFiles === true ? { restoreFiles: true } : {},
+				);
 				cancelled = result.cancelled;
 				selectedText = result.text;
+				restored = {
+					...(result.filesRestored !== undefined ? { filesRestored: result.filesRestored } : {}),
+					...(result.filesRestoreError !== undefined ? { filesRestoreError: result.filesRestoreError } : {}),
+				};
 			}
 			if (cancelled) return { cancelled: true };
 			this.discardHeldHostEvents();
@@ -1610,7 +1619,7 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 				this.advanceHostMirrorOrder(settled.generation, settled.seq);
 			}
 			await this.initializeFromEngine();
-			return { cancelled: false, selectedText };
+			return { cancelled: false, selectedText, ...restored };
 		} finally {
 			this.hostSwitchInFlight -= 1;
 			if (!this.disposed && this.hostSwitchInFlight === 0 && this.hasPendingMirrorSync()) {

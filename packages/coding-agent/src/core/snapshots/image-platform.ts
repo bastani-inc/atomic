@@ -2342,6 +2342,19 @@ export async function attachImageReadOnly(
 		}
 		return detach;
 	}
+	if (format === "xfs-raw" && process.platform === "linux") {
+		// A private copy can share its file system's UUID with the mounted worktree (`nouuid`), and its log is never
+		// replayed: a read-only check must not write to the image (`norecovery`).
+		await runLinuxPrivileged(
+			"mount",
+			["-o", "loop,ro,norecovery,nouuid,nosuid,nodev,noexec", imagePath, folder],
+			`attach "${imagePath}" read-only`,
+			signal,
+		);
+		return async () => {
+			await runLinuxPrivileged("umount", [folder], `detach the read-only copy at "${folder}"`);
+		};
+	}
 	throw new Error(`Atomic has no read-only attach for "${format}" images.`);
 }
 
