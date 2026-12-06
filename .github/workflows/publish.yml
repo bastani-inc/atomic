@@ -707,6 +707,9 @@ jobs:
           # a binding without it falls back to a directory mutex that a paused process can lose.
           bun scripts/smoke-native-locks.mjs $binding
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The binary loads the native search engine and its worker script differently from the source build.
+          bun run scripts/smoke-history-pattern-worker.ts $atomic
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $cwd = Join-Path $env:RUNNER_TEMP "atomic-windows-cwd"
           New-Item -ItemType Directory -Force -Path $cwd | Out-Null
           Push-Location $cwd
