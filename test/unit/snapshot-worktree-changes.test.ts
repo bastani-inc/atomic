@@ -21,6 +21,7 @@ import {
 	readClock,
 	readListingToRecord,
 	readWorktreeListing,
+	waitOutChangeTimeMargin,
 	worktreeMatchesRecordedListing,
 } from "../../packages/coding-agent/src/core/snapshots/worktree-changes.js";
 
@@ -141,6 +142,18 @@ describe("what counts as a change to a mounted worktree", () => {
 
 		writeFileSync(join(root, "src", "deep", "a.txt"), "late\n");
 		assert.equal(await readListingToRecord(root, await readClock()), undefined);
+	});
+
+	test("a file written right before a save starts never keeps that save from recording its listing", async () => {
+		const root = makeWorktree();
+		for (let write = 0; write < 30; write += 1) {
+			writeFileSync(join(root, "README.md"), `write ${write}\n`);
+			// What a save does first: note when it started, wait out the margin, then fix its content.
+			const startedAtMs = Date.now();
+			await waitOutChangeTimeMargin(startedAtMs);
+			const fixedAt = await readClock();
+			assert.notEqual(await readListingToRecord(root, fixedAt), undefined, `write ${write}`);
+		}
 	});
 
 	test("a listing is not recorded when the wall clock moved back after the content was fixed", async () => {

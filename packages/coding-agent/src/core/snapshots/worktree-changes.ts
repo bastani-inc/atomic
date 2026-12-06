@@ -189,6 +189,8 @@ export async function worktreeMatchesRecordedListing(
  * starting a save is older than the content the save fixes by more than the margin.
  */
 export async function waitOutChangeTimeMargin(startedAtMs: number): Promise<void> {
-	const remaining = startedAtMs + CHANGE_TIME_MARGIN_MS - Date.now();
+	// `Date.now()` drops the fraction of its millisecond, so a write made just before `startedAtMs` was read can carry a
+	// change time up to 1 ms later than it: wait that millisecond too, so the write is older than the margin.
+	const remaining = startedAtMs + CHANGE_TIME_MARGIN_MS + 1 - Date.now();
 	if (remaining > 0) await sleepFor(remaining);
 }
