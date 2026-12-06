@@ -951,6 +951,7 @@ module.exports.watchSessionEnd = nativeBinding.watchSessionEnd
 module.exports.windowsClockTick = nativeBinding.windowsClockTick
 module.exports.windowsDirectorySecurity = nativeBinding.windowsDirectorySecurity
 module.exports.windowsDirectorySecurityAsync = nativeBinding.windowsDirectorySecurityAsync
+module.exports.worktreeListing = nativeBinding.worktreeListing
 module.exports.YieldReason = nativeBinding.YieldReason
 
 if (process.platform === 'win32' && module.exports.readWindowsClockProbe && module.exports.windowsClockTick && module.exports.pinWindowsFile) {
