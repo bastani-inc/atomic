@@ -430,6 +430,20 @@ describe("synced upstream skill trees", () => {
 				}
 				assert.equal(names.has("prompt-engineer"), false, "prompt-engineer skill must be removed");
 				assert.equal(names.has("unslop"), false, "unslop skill must be removed");
+				// Bundled skills read each other by skill://<name> (no-comments applies skill://why), and a skill:// read
+				// resolves the name against this loaded catalog.
+				const referenced = new Set<string>();
+				for (const file of collectFiles(subagentSkills, [], subagentSkills).filter((path) =>
+					path.endsWith(".md"),
+				)) {
+					for (const match of readFileSync(join(subagentSkills, file), "utf8").matchAll(
+						/skill:\/\/([a-z0-9-]+)/gu,
+					)) {
+						referenced.add(match[1]);
+					}
+				}
+				assert.ok(referenced.has("why"), "no-comments must still read the why skill at skill://why");
+				for (const name of referenced) assert.ok(names.has(name), `skill://${name} must name a bundled skill`);
 				for (const skill of loader.getSkills().skills) {
 					assert.equal(
 						skill.disableModelInvocation,
