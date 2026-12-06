@@ -135,6 +135,7 @@ export {
 	forkSnapshotInternal,
 	type InternalForkSnapshotOptions,
 	type InternalRestoreSnapshotOptions,
+	mountedAgainText,
 	restoreSnapshot,
 	restoreSnapshotInternal,
 	rollbackSnapshot,

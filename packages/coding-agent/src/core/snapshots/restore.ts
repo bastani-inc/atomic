@@ -320,6 +320,24 @@ export async function restoreSnapshot(options: RestoreSnapshotOptions): Promise<
 	return restoreSnapshotInternal(options);
 }
 
+/**
+ * What a restore that mounted the worktree's own image at `folder` again says, in the CLI and when a session opens
+ * there.
+ */
+export function mountedAgainText(
+	folder: string,
+	report: {
+		readonly chain: string;
+		readonly generation: number;
+		readonly baseId: string;
+		readonly mountedAgain: { readonly unsavedChanges: boolean };
+	},
+): string {
+	return report.mountedAgain.unsavedChanges
+		? `Mounted ${folder} again; its unsaved changes are kept (changes since generation ${report.generation} of chain ${report.chain}, base ${report.baseId}).`
+		: `Mounted ${folder} again (generation ${report.generation} of chain ${report.chain}, base ${report.baseId}, as saved).`;
+}
+
 /** What to do about a worktree's unsaved changes that a restore of `chain` into `mountPoint` kept. */
 function keepLocalAdvice(chain: string, mountPoint: string): string {
 	return (

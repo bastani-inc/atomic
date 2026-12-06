@@ -31,6 +31,7 @@ import {
 	isUnnamedHolderRefusal,
 	LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
 	lowDiskSpaceNotice,
+	mountedAgainText,
 	quoteShellWord,
 	readChainMarker,
 	resolveEffectiveSnapshotConfig,
@@ -196,6 +197,11 @@ async function openNoticeText(
 	if (report.status === "none") {
 		if (await isSnapshotWorktree(options)) return undefined;
 		return (await otherImageFolderNotice(options)) ?? NOT_A_WORKTREE_NOTICE;
+	}
+	// A session reopened after its worktree's image was left detached (a save stopped while it had it detached): the
+	// open mounted the worktree again, and says so as the restore does.
+	if (report.status === "current" && report.mountedAgain !== undefined) {
+		return mountedAgainText(resolve(options.cwd), { ...report, mountedAgain: report.mountedAgain });
 	}
 	if (report.status !== "conversation-only") return undefined;
 	switch (report.why) {

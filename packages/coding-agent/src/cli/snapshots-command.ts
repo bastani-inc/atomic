@@ -36,6 +36,7 @@ import {
 	isSnapshotError,
 	listSnapshotGenerationsInternal,
 	lowDiskSpaceNotice,
+	mountedAgainText,
 	prepareSnapshotBaseInternal,
 	quoteShellWord,
 	readChainMarker,
@@ -1999,11 +2000,7 @@ async function runSnapshotsSubcommand(
 					return 0;
 				}
 				const folder = resolve(intoDir ?? context.cwd);
-				out(
-					report.mountedAgain.unsavedChanges
-						? `Mounted ${folder} again; its unsaved changes are kept (changes since generation ${report.generation} of chain ${report.chain}, base ${report.baseId}).`
-						: `Mounted ${folder} again (generation ${report.generation} of chain ${report.chain}, base ${report.baseId}, as saved).`,
-				);
+				out(mountedAgainText(folder, { ...report, mountedAgain: report.mountedAgain }));
 				const covered = mountCoversShell(folder);
 				if (covered !== undefined) {
 					out(
