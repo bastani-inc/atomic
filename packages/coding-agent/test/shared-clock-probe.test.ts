@@ -39,6 +39,7 @@ const io = vi.hoisted(() => ({
 	stamp: 0,
 	closeError: undefined as NodeJS.ErrnoException | undefined,
 	utimesError: undefined as NodeJS.ErrnoException | undefined,
+	afterUtimes: undefined as ((path: string) => void) | undefined,
 }));
 vi.mock("node:fs", async (original) => {
 	const fs = await original<typeof import("node:fs")>();
@@ -80,7 +81,10 @@ vi.mock("node:fs", async (original) => {
 			callback: (err: NodeJS.ErrnoException | null) => void,
 		) => {
 			if (io.utimesError) return callback(io.utimesError);
-			fs.utimes(path, atime, mtime, callback);
+			fs.utimes(path, atime, mtime, (error) => {
+				if (!error) io.afterUtimes?.(path);
+				callback(error);
+			});
 		},
 	};
 });
@@ -192,6 +196,7 @@ afterEach(() => {
 	io.onStat = undefined;
 	io.closeError = undefined;
 	io.utimesError = undefined;
+	io.afterUtimes = undefined;
 	names.length = 0;
 	vi.restoreAllMocks();
 });
@@ -1070,24 +1075,69 @@ test("a holder keeps its lock across refreshes while this host's clock is steppe
 		let step = 0;
 		vi.spyOn(Date, "now").mockImplementation(() => wall() + step);
 		const compromised = Promise.withResolvers<void>();
-		const refreshed = Promise.withResolvers<void>();
-		let checks = 0;
-		io.onStat = (path) => {
-			if (path !== lock) return;
-			// Each refresh first checks that the lock's stamp is still the one it wrote.
-			checks += 1;
-			if (checks === 2) step = 5_000;
-			if (checks === 4) refreshed.resolve();
-		};
 		release = await lockShared(slot, {
 			realpath: false,
 			stale: 30_000,
 			update: 1_000,
 			onCompromised: (error) => compromised.reject(error),
 		});
+		const refreshed = Promise.withResolvers<void>();
+		let refreshes = 0;
+		io.afterUtimes = (path) => {
+			if (path !== lock) return;
+			refreshes += 1;
+			// The clock steps between the first refresh and the second one, which first checks its stamp is its own.
+			if (refreshes === 1) step = 5_000;
+			if (refreshes === 2) refreshed.resolve();
+		};
 		await Promise.race([refreshed.promise, compromised.promise]);
 	} finally {
 		await release?.();
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("a refresh on a host whose clock runs an hour ahead stamps the lock in the filesystem's clock", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "clock-lock-refresh-stamp-"));
+	const slot = join(directory, "slot");
+	const lock = `${slot}.lock`;
+	let release: (() => Promise<void>) | undefined;
+	try {
+		const wall = Date.now.bind(Date);
+		vi.spyOn(Date, "now").mockImplementation(() => wall() + 60 * MINUTE_MS);
+		const refreshed = Promise.withResolvers<void>();
+		release = await lockShared(slot, { realpath: false, stale: 30_000, update: 1_000 });
+		io.afterUtimes = (path) => {
+			if (path === lock) refreshed.resolve();
+		};
+		await refreshed.promise;
+		// Another process judges the lock by its stamp, read in the filesystem's clock.
+		const age = wall() - statSync(lock).mtimeMs;
+		assert.ok(Math.abs(age) < 10_000, `the refreshed lock is ${age} ms old by the filesystem's clock`);
+	} finally {
+		await release?.();
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("a holder whose lock folder another process removes right after a refresh reports the lock compromised", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "clock-lock-removed-after-refresh-"));
+	const slot = join(directory, "slot");
+	const lock = `${slot}.lock`;
+	try {
+		const compromised = Promise.withResolvers<NodeJS.ErrnoException>();
+		const release = await lockShared(slot, {
+			realpath: false,
+			stale: 30_000,
+			update: 1_000,
+			onCompromised: compromised.resolve,
+		});
+		io.afterUtimes = (path) => {
+			if (path === lock) rmSync(lock, { recursive: true, force: true });
+		};
+		assert.equal((await compromised.promise).code, "ECOMPROMISED");
+		await release().catch(() => {});
+	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}
 });
