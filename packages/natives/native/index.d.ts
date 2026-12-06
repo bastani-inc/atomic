@@ -378,9 +378,10 @@ export interface BlockdiffCapabilities {
 /**
  * Clones `source` into the new file `destination` on the same volume by sharing its whole clusters and copying only
  * the bytes of a last partial cluster (ReFS and Dev Drive block cloning on Windows), on a Tokio blocking thread.
- * Resolves `false` and creates nothing when the volume can't share blocks (NTFS). Rejects with code `IO` while another
- * handle has `source` open for writing, when `destination` exists, or when the clone fails (a partial `destination` is
- * removed), and with `UNSUPPORTED` on other operating systems.
+ * Resolves `false` and leaves nothing when the volume can't share blocks (NTFS) or its file system refuses the clone.
+ * Rejects with code `IN_USE` while another handle has `source` open for writing, with `IO` when `destination` exists
+ * (it is left as it was) or the clone fails (a partial `destination` it created is removed), and with `UNSUPPORTED` on
+ * other operating systems.
  */
 export declare function blockdiffCloneFile(source: string, destination: string): Promise<boolean>
 

@@ -11,7 +11,9 @@ use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
-use windows_sys::Win32::Foundation::{ERROR_SHARING_VIOLATION, HANDLE};
+use windows_sys::Win32::Foundation::{
+	ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION, HANDLE,
+};
 use windows_sys::Win32::Storage::FileSystem::{
 	FILE_ATTRIBUTE_SPARSE_FILE, FILE_SHARE_READ, GetDiskFreeSpaceW, GetVolumeInformationByHandleW,
 	GetVolumePathNameW,
@@ -121,9 +123,10 @@ const FILE_SUPPORTS_BLOCK_REFCOUNTING: u32 = 0x0800_0000;
 /// cluster are copied.
 ///
 /// The source is opened denying writers for the whole clone: while another handle has it open for writing (an
-/// attached VHDX, for example), the open fails and nothing is created. Returns `Ok(false)` without creating
-/// anything when the source's volume can't share clusters (NTFS). `destination` must not exist; a clone that fails
-/// part way removes it. The steps follow Microsoft's block-cloning rules: the destination is sparse while clusters
+/// attached VHDX, for example), the call fails with `InUse` and creates nothing. Returns `Ok(false)`, leaving
+/// nothing behind, when the source's volume can't share clusters (NTFS) or its file system refuses this clone
+/// (`ERROR_NOT_SUPPORTED`, `ERROR_INVALID_FUNCTION`). `destination` must not exist, and an existing file there is
+/// never touched; a clone that fails part way removes the destination this call created. The steps follow Microsoft's block-cloning rules: the destination is sparse while clusters
 /// are cloned, carries the source's integrity-stream setting, has the source's length before any cluster is cloned,
 /// and each call clones less than 4 GiB that begin and end on cluster boundaries within the destination's end of
 /// file. A last cluster the file only partly fills is copied (at most one cluster, 4 or 64 KiB).
@@ -131,10 +134,12 @@ pub fn clone_file(source: &Path, destination: &Path) -> Result<bool, BlockdiffEr
 	let src =
 		OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(source).map_err(|error| {
 			if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) {
-				BlockdiffError::io(
-					format!("'{}' is open for writing, so it can't be cloned", source.display()),
-					error,
-				)
+				BlockdiffError::InUse {
+					reason: format!(
+						"another program has '{}' open for writing, so it can't be cloned",
+						source.display()
+					),
+				}
 			} else {
 				BlockdiffError::io(format!("open '{}'", source.display()), error)
 			}
@@ -177,7 +182,12 @@ pub fn clone_file(source: &Path, destination: &Path) -> Result<bool, BlockdiffEr
 			duplicate_extents(&src, &dest, offset, count)?;
 			offset += count;
 		}
-		copy_range(&src, &dest, aligned, length - aligned)?;
+		copy_range(
+			|buf, at| src.seek_read(buf, at),
+			|buf, at| dest.seek_write(buf, at),
+			aligned,
+			length - aligned,
+		)?;
 		if !source_sparse {
 			set_sparse(&dest, false)?;
 		}
@@ -185,7 +195,16 @@ pub fn clone_file(source: &Path, destination: &Path) -> Result<bool, BlockdiffEr
 	})();
 	if let Err(error) = cloned {
 		drop(dest);
-		let _ = fs::remove_file(destination);
+		// Only the destination this call created is removed: an existing file there failed `create_new` above.
+		let removed = fs::remove_file(destination);
+		// The file system won't clone these files: the caller may read them another way.
+		let cannot_clone = matches!(
+			error.raw_os_error(),
+			Some(code) if code == ERROR_NOT_SUPPORTED as i32 || code == ERROR_INVALID_FUNCTION as i32
+		);
+		if cannot_clone && removed.is_ok() {
+			return Ok(false);
+		}
 		return Err(BlockdiffError::io(
 			format!("block-clone '{}' to '{}'", source.display(), destination.display()),
 			error,
@@ -194,12 +213,18 @@ pub fn clone_file(source: &Path, destination: &Path) -> Result<bool, BlockdiffEr
 	Ok(true)
 }
 
-/// Copies `len` bytes at `offset` from `source` to the same offset in `dest` with ordinary reads and writes.
-fn copy_range(source: &File, dest: &File, offset: u64, len: u64) -> io::Result<()> {
+/// Copies `len` bytes at `offset` with `read_at` and writes them at the same offset with `write_at` (each takes a
+/// buffer and an offset and returns how many bytes it moved). A read or a write that moves nothing is an error.
+fn copy_range(
+	read_at: impl Fn(&mut [u8], u64) -> io::Result<usize>,
+	write_at: impl Fn(&[u8], u64) -> io::Result<usize>,
+	offset: u64,
+	len: u64,
+) -> io::Result<()> {
 	let mut buf = vec![0u8; usize::try_from(len).unwrap_or(usize::MAX)];
 	let mut done = 0usize;
 	while done < buf.len() {
-		let read = source.seek_read(&mut buf[done..], offset + done as u64)?;
+		let read = read_at(&mut buf[done..], offset + done as u64)?;
 		if read == 0 {
 			return Err(io::Error::new(
 				io::ErrorKind::UnexpectedEof,
@@ -210,7 +235,11 @@ fn copy_range(source: &File, dest: &File, offset: u64, len: u64) -> io::Result<(
 	}
 	let mut written = 0usize;
 	while written < buf.len() {
-		written += dest.seek_write(&buf[written..], offset + written as u64)?;
+		let wrote = write_at(&buf[written..], offset + written as u64)?;
+		if wrote == 0 {
+			return Err(io::Error::new(io::ErrorKind::WriteZero, "the clone took no more bytes"));
+		}
+		written += wrote;
 	}
 	Ok(())
 }
@@ -474,8 +503,8 @@ mod tests {
 
 		let err = clone_file(&source, &dest).unwrap_err();
 
-		assert_eq!(err.code(), "IO");
-		assert!(err.to_string().contains("is open for writing"), "{err}");
+		assert_eq!(err.code(), "IN_USE");
+		assert!(err.to_string().contains("open for writing"), "{err}");
 		assert!(!dest.exists());
 		drop(writer);
 		let _ = fs::remove_dir_all(&dir);
@@ -498,5 +527,44 @@ mod tests {
 		}
 		assert_eq!(fs::read(&dest).unwrap(), b"keep");
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn copy_range_moves_every_byte_through_short_reads_and_writes() {
+		let source: Vec<u8> = pattern(10_000);
+		let dest = std::cell::RefCell::new(vec![0u8; 10_000]);
+		copy_range(
+			|buf, at| {
+				// At most 3 bytes per read, as a read may return fewer bytes than asked.
+				let n = buf.len().min(3).min(source.len() - at as usize);
+				buf[..n].copy_from_slice(&source[at as usize..at as usize + n]);
+				Ok(n)
+			},
+			|buf, at| {
+				let n = buf.len().min(5);
+				dest.borrow_mut()[at as usize..at as usize + n].copy_from_slice(&buf[..n]);
+				Ok(n)
+			},
+			4_096,
+			5_904,
+		)
+		.unwrap();
+		assert_eq!(dest.borrow()[4_096..], source[4_096..]);
+		assert!(
+			dest.borrow()[..4_096].iter().all(|&b| b == 0),
+			"nothing before the offset is written"
+		);
+	}
+
+	#[test]
+	fn copy_range_fails_when_a_write_makes_no_progress() {
+		let err = copy_range(|buf, _| Ok(buf.len()), |_, _| Ok(0), 0, 4_096).unwrap_err();
+		assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+	}
+
+	#[test]
+	fn copy_range_fails_when_the_source_ends_early() {
+		let err = copy_range(|_, _| Ok(0), |buf, _| Ok(buf.len()), 0, 4_096).unwrap_err();
+		assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 	}
 }
