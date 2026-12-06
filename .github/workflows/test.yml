@@ -145,8 +145,10 @@ jobs:
         id: natives
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: packages/natives/native/*.node
-          key: atomic-natives-${{ matrix.binary_platform }}-${{ steps.week.outputs.week }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
+          path: |
+            packages/natives/native/*.node
+            packages/natives/native/*.node.build.json
+          key: atomic-natives-${{ matrix.binary_platform }}-${{ steps.week.outputs.week }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
       # packages/subagents now drives its children through the Rust control
       # plane in crates/atomic-natives, so the bundled subagent extension fails
       # to load at import without a binding. That takes the root unit and
@@ -338,8 +340,10 @@ jobs:
         id: natives
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: packages/natives/native/*.node
-          key: atomic-natives-${{ matrix.binary_platform }}-${{ steps.week.outputs.week }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
+          path: |
+            packages/natives/native/*.node
+            packages/natives/native/*.node.build.json
+          key: atomic-natives-${{ matrix.binary_platform }}-${{ steps.week.outputs.week }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
       - id: rust
         if: steps.natives.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -469,8 +473,10 @@ jobs:
         id: natives
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: packages/natives/native/*.node
-          key: atomic-natives-linux-x64-${{ steps.week.outputs.week }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
+          path: |
+            packages/natives/native/*.node
+            packages/natives/native/*.node.build.json
+          key: atomic-natives-linux-x64-${{ steps.week.outputs.week }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
       - id: rust
         if: steps.natives.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -637,8 +643,10 @@ jobs:
         id: natives
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: packages/natives/native/*.node
-          key: atomic-natives-${{ matrix.binary_platform }}-${{ steps.week.outputs.week }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
+          path: |
+            packages/natives/native/*.node
+            packages/natives/native/*.node.build.json
+          key: atomic-natives-${{ matrix.binary_platform }}-${{ steps.week.outputs.week }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
       - id: rust
         if: steps.natives.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -883,10 +891,14 @@ jobs:
         id: natives
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: packages/natives/native/*.node
-          key: atomic-natives-${{ matrix.binary_platform }}-${{ steps.week.outputs.week }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
+          path: |
+            packages/natives/native/*.node
+            packages/natives/native/*.node.build.json
+          key: atomic-natives-${{ matrix.binary_platform }}-${{ steps.week.outputs.week }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
       # scripts/build-binaries.sh reuses packages/natives/native/*.node when they
-      # exist, as they do after a cache hit, and otherwise builds them. On a miss
+      # exist, as they do after a cache hit, and otherwise builds them; it packs
+      # one only when the build record beside it (restored with it) shows these
+      # sources and the repository's Rust flags built it. On a miss
       # this job needs the Rust toolchain and pays the native build itself rather
       # than waiting on agent-suite: a runner-second cost, not a wall-clock one.
       - id: rust
@@ -1110,8 +1122,10 @@ jobs:
         id: natives
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: packages/natives/native/*.node
-          key: atomic-natives-linux-x64-${{ steps.week.outputs.week }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
+          path: |
+            packages/natives/native/*.node
+            packages/natives/native/*.node.build.json
+          key: atomic-natives-linux-x64-${{ steps.week.outputs.week }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
       # Always installed: the native panic output tests below run on every job.
       - name: Install Rust toolchain
         id: rust

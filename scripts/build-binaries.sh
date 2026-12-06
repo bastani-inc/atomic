@@ -536,6 +536,10 @@ for platform in "${PLATFORMS[@]}"; do
         exit 1
     fi
     find "$atomic_native_dir" -type f -name 'atomic_natives.*.node' ! -name "$atomic_native" -delete
+    # Pack the binding only when its build record shows it was built from these sources with the repository's own Rust
+    # flags, never with a builder's personal cargo configuration (such as target-cpu=native); the records stay out.
+    bun run ../../packages/natives/scripts/binding-record.ts "$atomic_native_dir/$atomic_native"
+    find "$atomic_native_dir" -type f -name 'atomic_natives.*.node.build.json' -delete
 
     cp -r docs "binaries/$platform/"
     cp -r examples "binaries/$platform/"

@@ -50,6 +50,8 @@ npm run build
 
 This command fetches model catalogs as needed. Run it before starting the CLI or running tests, and again after pulling package or Rust changes.
 
+The native bindings build with only the Rust flags in the repository's `.cargo/config.toml`. Your own cargo configuration, such as `target-cpu=native` in `~/.cargo/config.toml`, and `RUSTFLAGS` don't apply, so a binding you build runs on every machine of its platform. Each build writes a record beside the binding, such as `packages/natives/native/atomic_natives.linux-x64-gnu.node.build.json`, and `scripts/build-binaries.sh` packs a binding into a release archive only when that record shows these sources and flags built it.
+
 If a workspace package or native binding is missing, rerun `npm run build` rather than reinstalling dependencies. Use `npm run build -- --force` to rebuild every step.
 
 ## Run from source

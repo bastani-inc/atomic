@@ -13,6 +13,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, rmSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { NATIVE_SOURCES } from "../packages/natives/scripts/native-sources.mjs";
 import {
 	decideStep,
 	fingerprintOutputs,
@@ -207,15 +208,7 @@ export const BUILD_STEPS = [
 	{
 		name: "natives",
 		packageDir: "packages/natives",
-		inputs: [
-			"Cargo.toml",
-			"Cargo.lock",
-			"rust-toolchain.toml",
-			".cargo",
-			"crates",
-			"packages/natives/scripts",
-			"packages/natives/package.json",
-		],
+		inputs: NATIVE_SOURCES,
 		outputs: ["packages/natives/native"],
 		scripts: [{ script: "build" }],
 		toolchains: ["bun", "rustc"],
