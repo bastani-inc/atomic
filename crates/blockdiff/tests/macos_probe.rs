@@ -31,9 +31,14 @@ fn probe_reports_the_volume_file_system_and_a_real_block_size() {
 	assert_eq!(report.platform, "macos");
 	assert_eq!(report.fs_type, mount_fs_type(&dir));
 	assert!(report.cluster_size >= 512 && report.cluster_size.is_power_of_two(), "{report:?}");
-	assert_eq!(report.recommended_engine, CaptureEngine::Content);
-	assert!(report.reason.unwrap().starts_with("macOS uses the content engine"));
-	assert!(!report.block_map && !report.range_clone && !report.whole_file_clone);
+	if report.fs_type == "apfs" {
+		assert_eq!(report.recommended_engine, CaptureEngine::MetadataOnly, "{report:?}");
+		assert!(report.reason.is_none());
+		assert!(report.block_map && report.whole_file_clone && !report.range_clone, "{report:?}");
+	} else {
+		assert_eq!(report.recommended_engine, CaptureEngine::Content);
+		assert!(report.reason.unwrap().contains("is not APFS"));
+	}
 }
 
 #[test]

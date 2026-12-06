@@ -9,7 +9,8 @@
  *   `Mount-DiskImage`/`Dismount-DiskImage` + `Add-PartitionAccessPath` (no Hyper-V PowerShell
  *   module required), dismounted on release/sleep.
  * - macOS (`apfs-sparseimage`): single-file APFS `.sparseimage` via `hdiutil create/attach/detach`
- *   (unprivileged), detached on release/sleep.
+ *   (unprivileged), checkpointed while mounted by flushing the volume and cloning the image file (`clonefile`),
+ *   detached on release/sleep.
  *
  * Hosts that run Atomic unprivileged supply either:
  * - an in-process SDK `SnapshotMountController`, OR
@@ -182,13 +183,28 @@ function describeImageFolder(probe: QuickImageCopyProbe | undefined): string {
 	return `the folder that holds its disk image (${probe.dir}, ${probe.fsType ?? "unknown file system"})`;
 }
 
-const QUICK_COPY_FIX = "set snapshots.imageDir to a folder on XFS (formatted with reflink=1) or btrfs";
+/** What makes the image folder able to copy the image quickly: reflink on Linux, clones on macOS. */
+function quickCopyFix(os: NodeJS.Platform = process.platform): string {
+	return os === "darwin"
+		? "set snapshots.imageDir to a folder on an APFS volume, such as the startup disk"
+		: "set snapshots.imageDir to a folder on XFS (formatted with reflink=1) or btrfs";
+}
 
 /** The guide's section on putting snapshot folders on a file system that makes quick (reflink) copies. */
 export const SNAPSHOT_REFLINK_DOCS_URL = "https://docs.bastani.ai/worktree-snapshots#reflink-folders";
 
+/** The guide's section on turn-end saves on macOS. */
+export const SNAPSHOT_MACOS_DOCS_URL = "https://docs.bastani.ai/worktree-snapshots#macos-turn-end-saves";
+
 /** What an image folder that can't make quick copies costs, and the fix, in the one line `status` prints. */
-export function noQuickCopyStatusNote(probe: QuickImageCopyProbe): string {
+export function noQuickCopyStatusNote(probe: QuickImageCopyProbe, os: NodeJS.Platform = process.platform): string {
+	if (os === "darwin") {
+		return (
+			`Image folder: ${probe.dir}${probe.fsType ? ` (${probe.fsType})` : ""} can't clone files, ` +
+			"so there are no turn-end saves: snapshots are saved when the session sleeps or closes. " +
+			`Use a folder on an APFS volume, such as the startup disk, for snapshots.imageDir: see ${SNAPSHOT_MACOS_DOCS_URL}`
+		);
+	}
 	return (
 		`Image folder: ${probe.dir}${probe.fsType ? ` (${probe.fsType})` : ""} can't make quick copies, ` +
 		"so there are no turn-end saves and a restore copies the whole image: about 51.5 s instead of 2.5 s for a 1 GB worktree with its base cached. " +
@@ -196,15 +212,23 @@ export function noQuickCopyStatusNote(probe: QuickImageCopyProbe): string {
 	);
 }
 
+/** Why an image folder without quick copies stops a save that keeps the worktree mounted. */
+function quickCopyMissing(os: NodeJS.Platform, save: "a save would" | "saving now would"): string {
+	return os === "darwin"
+		? `can't clone files, so ${save} have to detach the worktree`
+		: save === "a save would"
+			? "can't make a quick copy, so a save would pause the worktree until the whole diff finished"
+			: "can't make a quick copy, so saving now would pause every write in the worktree until the whole diff finished";
+}
+
 /** The error for a save that would keep the worktree mounted where its image folder can't make a quick copy. */
 export function noQuickCopyError(probe: QuickImageCopyProbe | undefined): SnapshotError {
 	return new SnapshotError({
 		code: "no-quick-copy",
 		message:
-			`Can't save while the worktree is mounted: ${describeImageFolder(probe)} can't make a quick copy, ` +
-			"so saving now would pause every write in the worktree until the whole diff finished. " +
+			`Can't save while the worktree is mounted: ${describeImageFolder(probe)} ${quickCopyMissing(process.platform, "saving now would")}. ` +
 			"Snapshots of this worktree are saved when its session sleeps or closes. " +
-			`To save at any time, ${QUICK_COPY_FIX}.`,
+			`To save at any time, ${quickCopyFix()}.`,
 		retryable: false,
 	});
 }
@@ -214,9 +238,9 @@ export function noQuickCopyError(probe: QuickImageCopyProbe | undefined): Snapsh
  *
  * A turn-end save may pause the worktree only for a point-in-time copy of its disk image:
  * - a host `mountController` with `checkpoint`, or a mount helper, makes that copy itself;
- * - the built-in Linux controller, or a host controller with only `freeze`/`thaw`, needs the
- *   image folder to make a quick (reflink) copy, so pass the folder's `quickCopy` probe;
- * - macOS and Windows have to detach the image to save it, so turn-end snapshots are off.
+ * - the built-in Linux and macOS controllers, or a host controller with only `freeze`/`thaw`, need the
+ *   image folder to make a quick copy (reflink on Linux, a clone on macOS), so pass the folder's `quickCopy` probe;
+ * - Windows has to detach the image to save it, so turn-end snapshots are off.
  */
 export function supportsTurnEndSnapshots(
 	os: NodeJS.Platform = process.platform,
@@ -230,10 +254,10 @@ export function supportsTurnEndSnapshots(
 	if (!controller && mountHelper && os === "linux") {
 		return { supported: true };
 	}
-	const freezesInPlace = controller
+	const copiesWhileMounted = controller
 		? typeof controller.freeze === "function" && typeof controller.thaw === "function"
-		: os === "linux";
-	if (freezesInPlace) {
+		: os === "linux" || (os === "darwin" && !mountHelper);
+	if (copiesWhileMounted) {
 		if (quickCopy?.supported) return { supported: true };
 		if (!quickCopy) {
 			return {
@@ -244,16 +268,15 @@ export function supportsTurnEndSnapshots(
 		return {
 			supported: false,
 			note:
-				`Turn-end snapshots are off for this worktree: ${describeImageFolder(quickCopy)} can't make a quick copy, ` +
-				"so a save would pause the worktree until the whole diff finished. " +
+				`Turn-end snapshots are off for this worktree: ${describeImageFolder(quickCopy)} ${quickCopyMissing(os, "a save would")}. ` +
 				"Snapshots are saved when the session sleeps or closes. " +
-				`For snapshots at every turn end, ${QUICK_COPY_FIX}.`,
+				`For snapshots at every turn end, ${quickCopyFix(os)}.`,
 		};
 	}
-	if (os === "darwin" || os === "win32") {
+	if (os === "win32") {
 		return {
 			supported: false,
-			note: "Turn-end snapshots are off on macOS and Windows: saving needs the worktree image detached, so snapshots are saved when the session ends or when you run `atomic snapshots save`.",
+			note: "Turn-end snapshots are off on Windows: saving needs the worktree image detached, so snapshots are saved when the session ends or when you run `atomic snapshots save`.",
 		};
 	}
 	return {
@@ -3589,6 +3612,11 @@ export async function sessionProcessIds(): Promise<number[]> {
 	return [process.pid, ...(await ancestorProcessIds())];
 }
 
+/** The clone a macOS checkpoint made beside the worktree image; `release` deletes it. */
+interface MacOsCheckpointHandle {
+	readonly clonePath: string;
+}
+
 function createMacOsMountController(): SnapshotMountController {
 	const escapedCwdByMount = new Map<string, string>();
 	return {
@@ -3823,6 +3851,38 @@ function createMacOsMountController(): SnapshotMountController {
 			}
 			return devices;
 		},
+
+		async checkpoint(context) {
+			// Only the image this folder shows is copied, so the volume flushed below is the worktree's own.
+			const shown = await this.mountedImagePath!(context.mountPoint);
+			const expected = await realpath(context.imagePath).catch(() => resolve(context.imagePath));
+			if (shown === undefined || shown !== expected) {
+				throw new SnapshotError({
+					code: "not-mounted",
+					message: worktreeNotMountedMessage(context),
+					retryable: false,
+				});
+			}
+			context.signal?.throwIfAborted();
+			// Every write that finished in the worktree reaches the image file, and the file reaches the disk. The clone is
+			// then the image at one instant, as a power cut would leave it: APFS mounts it at its last consistent state.
+			// Nothing here writes to the image or into the worktree.
+			await loadNativeBlockdiff().syncVolume(context.mountPoint);
+			await fdatasyncFile(context.imagePath);
+			context.signal?.throwIfAborted();
+			const clonePath = join(
+				dirname(context.imagePath),
+				`.atomic-checkpoint-${await tempOwnerName()}-${randomUUID()}.sparseimage`,
+			);
+			await cloneImageReflinkOrCopy(context.imagePath, clonePath, { requireReflink: true, mode: 0o400 });
+			return { clonePath, handle: { clonePath } satisfies MacOsCheckpointHandle };
+		},
+
+		async release({ handle }) {
+			const clonePath = (handle as MacOsCheckpointHandle | undefined)?.clonePath;
+			if (clonePath !== undefined) await unlink(clonePath).catch(() => {});
+		},
+
 		async isMounted(mountPoint: string): Promise<boolean> {
 			return (await this.mountedImagePath!(mountPoint)) !== undefined;
 		},
@@ -3973,7 +4033,11 @@ export interface QuiescedImageOutcome<T> {
  *   Without a quick copy it detaches, diffs and mounts again when `allowDetach` is set (a save at the
  *   end of a session, or one a person runs from outside the worktree), and otherwise fails with
  *   `no-quick-copy` before anything is paused or detached.
- * - Otherwise (macOS, Windows): detaches, diffs, and mounts again. A VHDX image on a volume that block-clones
+ * - A save that keeps the worktree mounted, with the built-in macOS controller's `checkpoint`: when the
+ *   image folder can clone files, diffs a clone of the image and never detaches it. When the clone or its
+ *   diff fails, a save with `allowDetach` detaches, diffs and mounts again; any other save fails. Without
+ *   clones it behaves as Linux does without a quick copy.
+ * - Otherwise (Windows): detaches, diffs, and mounts again. A VHDX image on a volume that block-clones
  *   (Windows ReFS, Dev Drive) is cloned right after the detach and mounted again before the diff, which reads
  *   the clone; the clone is deleted when `fn` ends or the mount fails. A clone that fails for any other reason
  *   than the volume being unable to clone mounts the worktree again and saves nothing.
@@ -4043,10 +4107,19 @@ export async function withQuiescedImage<T>(
 		quickCopy = await probeQuickImageCopy(dirname(context.imagePath));
 		if (quickCopy.supported) {
 			if (hasFreeze) return await diffFrozenCopy(controller, context, fn);
-			const value = await diffCheckpointCopy(controller, context, fn);
-			return { value, liveStillMounted: true };
+			try {
+				const value = await diffCheckpointCopy(controller, context, fn);
+				return { value, liveStillMounted: true };
+			} catch (error) {
+				// A save that may detach the worktree (the one that ends a session) still saves it by detaching it when
+				// the copy or its diff fails; any other save fails, and publishes nothing. A folder that doesn't show the
+				// worktree's image is never detached.
+				const notMounted = error instanceof SnapshotError && error.code === "not-mounted";
+				if (!options.allowDetach || notMounted || context.signal?.aborted) throw error;
+			}
+		} else if (!options.allowDetach) {
+			throw noQuickCopyError(quickCopy);
 		}
-		if (!options.allowDetach) throw noQuickCopyError(quickCopy);
 	}
 
 	if (!options.allowDetach) await trimLinuxWorktree(context);

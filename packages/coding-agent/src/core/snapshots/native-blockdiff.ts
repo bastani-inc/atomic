@@ -1,5 +1,5 @@
 /**
- * Lazy loader for `@bastani/atomic-natives` blockdiff and host mount-helper bindings using
+ * Lazy loader for `@bastani/atomic-natives` blockdiff, host mount-helper and volume-sync bindings using
  * `createModuleRequire` so the compiled CLI respects Atomic's binary-boundary import gates.
  */
 
@@ -31,6 +31,8 @@ export interface NativeBlockdiffBinding {
 	): Promise<BlockdiffSegmentCheckResult>;
 	mountHelperRequest(options: MountHelperRequestOptions): Promise<MountHelperResponse>;
 	closeNativeFd(fd: number): void;
+	/** macOS: writes what is still in memory for the volume holding `path` to its disk, and waits until it is there. */
+	syncVolume(path: string): Promise<void>;
 }
 
 const NATIVE_PACKAGE = "@bastani/atomic-natives";
@@ -47,7 +49,8 @@ export function loadNativeBlockdiff(): NativeBlockdiffBinding {
 		typeof binding.blockdiffHashSegments !== "function" ||
 		typeof binding.blockdiffVerifySegmentHashes !== "function" ||
 		typeof binding.mountHelperRequest !== "function" ||
-		typeof binding.closeNativeFd !== "function"
+		typeof binding.closeNativeFd !== "function" ||
+		typeof binding.syncVolume !== "function"
 	) {
 		throw new Error("Atomic's native module does not export blockdiff bindings. Rebuild or reinstall Atomic.");
 	}

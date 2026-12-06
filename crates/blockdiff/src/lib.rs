@@ -14,7 +14,7 @@ pub mod view;
 use std::fs::File;
 use std::path::Path;
 
-pub use diff::{Extent, diff_ranges};
+pub use diff::{BlockMapRun, Extent, diff_ranges, extents_from_runs};
 pub use error::BlockdiffError;
 pub use format::{
 	BDiffHeader, BLOCK_SIZE, DiffRange, HEADER_FIXED_LEN, HeaderPrefix, MAGIC, MAX_RANGE_COUNT,
@@ -202,21 +202,25 @@ impl DiffTarget<'_> {
 		}
 	}
 
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
 	fn create_metadata(
 		&mut self,
 		options: &CreateOptions<'_>,
 		require_shared_with_base: bool,
 	) -> Result<CreateResult, BlockdiffError> {
+		#[cfg(target_os = "linux")]
+		use platform::linux as block_map;
+		#[cfg(target_os = "macos")]
+		use platform::macos as block_map;
 		match self {
-			Self::Path(path) => platform::linux::create_diff_metadata(
+			Self::Path(path) => block_map::create_diff_metadata(
 				options.bdiff_output,
 				path,
 				options.base_file,
 				require_shared_with_base,
 				options.verify,
 			),
-			Self::File(file, label) => platform::linux::create_diff_metadata_from_file(
+			Self::File(file, label) => block_map::create_diff_metadata_from_file(
 				options.bdiff_output,
 				file,
 				label,
@@ -241,15 +245,15 @@ fn create_diff_for_target(
 					"base_block_hashes cannot be combined with metadata-only engine",
 				));
 			}
-			#[cfg(target_os = "linux")]
+			#[cfg(any(target_os = "linux", target_os = "macos"))]
 			{
 				target.create_metadata(options, false)
 			}
-			#[cfg(not(target_os = "linux"))]
+			#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 			{
 				select_engine(TargetOs::current(), "unknown", &ProbeFacts::default(), options.engine)?;
 				Err(BlockdiffError::unsupported(
-					"metadata-only requires Linux XFS (reflink=1) or btrfs; use --engine auto",
+					"metadata-only requires Linux XFS (reflink=1) or btrfs, or macOS APFS; use --engine auto",
 				))
 			}
 		},
@@ -260,7 +264,7 @@ fn create_diff_for_target(
 			))
 		},
 		EngineRequest::Auto => {
-			#[cfg(target_os = "linux")]
+			#[cfg(any(target_os = "linux", target_os = "macos"))]
 			if options.base_block_hashes.is_none() {
 				match target.create_metadata(options, true) {
 					Ok(result) => return Ok(result),
@@ -334,8 +338,9 @@ mod tests {
 						shared_verified: (mask & 4) != 0,
 						rewrite_verified: (mask & 8) != 0,
 					};
-					let allow_metadata = os == TargetOs::Linux
-						&& (fs_type == "xfs" || fs_type == "btrfs")
+					let allow_metadata = ((os == TargetOs::Linux
+						&& (fs_type == "xfs" || fs_type == "btrfs"))
+						|| (os == TargetOs::MacOs && fs_type == "apfs"))
 						&& facts.block_map
 						&& facts.clone_ok
 						&& facts.shared_verified
@@ -366,7 +371,7 @@ mod tests {
 									assert_eq!(engine, CaptureEngine::Content);
 									assert!(reason.is_some());
 								}
-								if os == TargetOs::MacOs || os == TargetOs::Windows {
+								if os == TargetOs::Windows || (os == TargetOs::MacOs && fs_type != "apfs") {
 									assert_eq!(engine, CaptureEngine::Content);
 								}
 							},
