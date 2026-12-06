@@ -325,7 +325,7 @@ Signing out also revokes the sign-in at the authorization server when that serve
 To sign out of an MCP server:
 
 1. Run `/mcp logout <server>` inside Atomic, choose **Sign out** for the server in `/mcp`, or run `atomic mcp logout <server>` in your shell.
-2. Read the message. Atomic revokes the refresh token and then the access token, and then deletes the stored credentials. It revokes them only at the authorization server that issued them, at the revocation endpoint that server's own metadata names, or that its metadata named when you signed in, and only with the OAuth client they were issued to:
+2. Read the message. Atomic revokes the refresh token and then the access token, and then deletes the stored credentials. It revokes them only at the authorization server that issued them, at the revocation endpoint that server's own metadata names (or, when it publishes no metadata, the one its metadata named when you signed in), and only with the OAuth client they were issued to:
 
    ```text
    Signed out of MCP server "example" and revoked its sign-in at https://auth.example.com.
@@ -342,7 +342,7 @@ Atomic deletes the stored credentials in every case. When it can't revoke the si
 | `can't confirm that the OAuth client set for this server is the one the sign-in was issued to` | `oauth.clientId` names another client than the one the sign-in was issued to, so Atomic sent the tokens nowhere. | Revoke Atomic's access in your account settings at the authorization server. |
 | `An older version of Atomic saved this sign-in` | The sign-in doesn't record which authorization server issued it, so Atomic sent it nowhere. | Revoke Atomic's access in your account settings with the server's provider. |
 
-`atomic mcp logout` exits `0` once the stored credentials are deleted and prints these warnings on standard error. A metadata document that you set in `oauth.authServerMetadataUrl` after you signed in has no say in where the sign-in is revoked. Confirm that `atomic mcp list` shows the server as `needs sign-in`.
+`atomic mcp logout` exits `0` once the stored credentials are deleted and prints these warnings on standard error. A metadata document that you set in `oauth.authServerMetadataUrl` after you signed in has no say in where the sign-in is revoked, even after it was used for a refresh. Confirm that `atomic mcp list` shows the server as `needs sign-in`.
 
 ### Sign in again after the authorization server changes
 

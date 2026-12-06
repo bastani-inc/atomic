@@ -50,7 +50,14 @@ export async function startOAuthMcpServer(
 	let revocation: RevocationMode | undefined;
 	let tokenEndpointPath = "/token";
 	let metadataHidden = false;
-	const revocations: { token: string; hint: string | null; clientId: string | null }[] = [];
+	const revocations: {
+		token: string;
+		hint: string | null;
+		clientId: string | null;
+		clientSecret: string | null;
+		authorization: string | null;
+	}[] = [];
+	let revocationAuthMethods: string[] | undefined;
 	let acceptOther: ((token: string) => boolean) | undefined;
 
 	const issueTokens = () => {
@@ -127,6 +134,7 @@ export async function startOAuthMcpServer(
 					code_challenge_methods_supported: ["S256"],
 					token_endpoint_auth_methods_supported: ["none"],
 					...(revocation ? { revocation_endpoint: `${origin}/revoke` } : {}),
+					...(revocationAuthMethods ? { revocation_endpoint_auth_methods_supported: revocationAuthMethods } : {}),
 				});
 			case "/register": {
 				const metadata = JSON.parse(await readBody(request)) as Record<string, unknown>;
@@ -147,7 +155,13 @@ export async function startOAuthMcpServer(
 			case "/revoke": {
 				const params = new URLSearchParams(await readBody(request));
 				const token = params.get("token") ?? "";
-				revocations.push({ token, hint: params.get("token_type_hint"), clientId: params.get("client_id") });
+				revocations.push({
+					token,
+					hint: params.get("token_type_hint"),
+					clientId: params.get("client_id"),
+					clientSecret: params.get("client_secret"),
+					authorization: request.headers.authorization ?? null,
+				});
 				if (typeof revocation === "object") {
 					response.writeHead(307, { location: revocation.redirect }).end();
 					return;
@@ -251,6 +265,10 @@ export async function startOAuthMcpServer(
 		 */
 		offerRevocation: (mode: RevocationMode | undefined) => {
 			revocation = mode;
+		},
+		/** The client authentication methods the metadata advertises for its revocation endpoint. */
+		acceptRevocationAuth: (methods: string[] | undefined) => {
+			revocationAuthMethods = methods;
 		},
 		/** The metadata names `path` as the token endpoint from now on. */
 		moveTokenEndpoint: (path: string) => {

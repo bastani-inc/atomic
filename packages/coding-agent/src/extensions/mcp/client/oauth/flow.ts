@@ -290,8 +290,30 @@ function credentialBinding(
 		issuer: metadata?.issuer ?? String(authorizationServerUrl),
 		tokenEndpoint: tokenEndpointUrl(authorizationServerUrl, metadata).href,
 		...(resource === undefined ? {} : { resource }),
-		...(metadata?.revocation_endpoint ? { revocationEndpoint: metadata.revocation_endpoint } : {}),
+		...(metadata?.revocation_endpoint
+			? { revocation: { endpoint: metadata.revocation_endpoint, ...revocationAuthMethods(metadata) } }
+			: {}),
 	};
+}
+
+/** The client authentication methods metadata advertises for its revocation endpoint (RFC 8414). */
+function revocationAuthMethods(metadata: AuthorizationServerMetadata): { authMethods?: string[] } {
+	const methods =
+		metadata.revocation_endpoint_auth_methods_supported ?? metadata.token_endpoint_auth_methods_supported;
+	return methods ? { authMethods: methods } : {};
+}
+
+/**
+ * A binding to save. Its recorded parts (revocation endpoint, client) come from issuance and are given here;
+ * they are never taken from metadata read later.
+ */
+function recorded(
+	binding: OAuthCredentialBinding,
+	revocation: OAuthCredentialBinding["revocation"],
+	clientId: string,
+): OAuthCredentialBinding {
+	const { revocation: _now, clientId: _client, ...compared } = binding;
+	return { ...compared, ...(revocation ? { revocation } : {}), clientId };
 }
 
 /** Issuers compare without a trailing slash, as discovery validates them. */
@@ -314,12 +336,15 @@ function sameBinding(a: OAuthCredentialBinding, b: OAuthCredentialBinding): bool
  * they are discarded unsent and the user signs in again (OAuth 2.0 Security Best Current Practice, RFC 9700).
  * A provider that can't discard them keeps them, but they are still not sent.
  */
-async function checkCredentialBinding(provider: OAuthClientProvider, current: OAuthCredentialBinding): Promise<void> {
+async function checkCredentialBinding(
+	provider: OAuthClientProvider,
+	current: OAuthCredentialBinding,
+): Promise<OAuthCredentialBinding | undefined> {
 	const tokens = await provider.tokens();
 	const client = await provider.clientInformation();
-	if (!tokens && !client) return;
+	if (!tokens && !client) return undefined;
 	const bound = await provider.credentialBinding?.();
-	if (bound && sameBinding(bound, current)) return;
+	if (bound && sameBinding(bound, current)) return bound;
 	if (!provider.invalidateCredentials) {
 		if (bound) throw new OAuthAuthorizationServerChangedError(bound, current);
 		throw new OAuthCredentialsDiscardedError(UNRECORDED_ISSUER_REASON);
@@ -334,6 +359,7 @@ async function checkCredentialBinding(provider: OAuthClientProvider, current: OA
 	// A client the user configured stays, and goes on to sign in; saved tokens or a registered client don't.
 	if (tokens || (await provider.clientInformation())?.client_id !== client?.client_id)
 		throw new OAuthCredentialsDiscardedError(UNRECORDED_ISSUER_REASON);
+	return undefined;
 }
 
 async function tokenRequest(
@@ -486,8 +512,8 @@ export interface RevocationRequestOptions {
 	token: string;
 	tokenTypeHint: "refresh_token" | "access_token";
 	clientInformation: OAuthClientInformationMixed;
-	metadata?: AuthorizationServerMetadata;
-	addClientAuthentication?: AddClientAuthentication;
+	/** Client authentication methods the revocation endpoint takes, as its metadata advertises them. */
+	authMethods?: string[];
 	fetch?: McpFetch;
 	signal?: AbortSignal;
 }
@@ -500,21 +526,12 @@ export async function revokeToken(endpoint: string | URL, options: RevocationReq
 	const url = secureEndpoint(endpoint);
 	const headers = new Headers({ Accept: "application/json", "content-type": "application/x-www-form-urlencoded" });
 	const params = new URLSearchParams({ token: options.token, token_type_hint: options.tokenTypeHint });
-	if (options.addClientAuthentication) {
-		await options.addClientAuthentication(headers, params, url, options.metadata);
-	} else {
-		applyClientAuthentication(
-			selectClientAuthMethod(
-				options.clientInformation,
-				options.metadata?.revocation_endpoint_auth_methods_supported ??
-					options.metadata?.token_endpoint_auth_methods_supported ??
-					[],
-			),
-			options.clientInformation,
-			headers,
-			params,
-		);
-	}
+	applyClientAuthentication(
+		selectClientAuthMethod(options.clientInformation, options.authMethods ?? []),
+		options.clientInformation,
+		headers,
+		params,
+	);
 	const secrets: string[] = [options.token];
 	if (options.clientInformation.client_secret) secrets.push(options.clientInformation.client_secret);
 	headers.forEach((value, name) => {
@@ -622,13 +639,22 @@ export async function revokeStoredGrant(options: {
 	} catch (error) {
 		return failed(error);
 	}
+	// The issuer's own metadata decides when it has any, also by leaving revocation out. The endpoint recorded at
+	// issuance, with its authentication methods, serves only an issuer that publishes no metadata.
+	let revocation = binding.revocation;
 	if (metadata) {
 		const current = credentialBinding(metadata.issuer, metadata, binding.resource);
 		if (!sameBinding(binding, current)) return { outcome: "server-changed", issuer, current: current.tokenEndpoint };
+		revocation = current.revocation;
 	}
-	const endpoint = metadata?.revocation_endpoint ?? binding.revocationEndpoint;
-	if (!endpoint) return { outcome: "not-offered", issuer };
-	const request = { clientInformation: client, metadata, fetch: options.fetch, signal: options.signal };
+	if (!revocation) return { outcome: "not-offered", issuer };
+	const endpoint = revocation.endpoint;
+	const request = {
+		clientInformation: client,
+		authMethods: revocation.authMethods,
+		fetch: options.fetch,
+		signal: options.signal,
+	};
 	try {
 		if (tokens.refresh_token)
 			await revokeToken(endpoint, { ...request, token: tokens.refresh_token, tokenTypeHint: "refresh_token" });
@@ -715,14 +741,15 @@ async function runFlow(provider: OAuthClientProvider, options: OAuthFlowOptions)
 	requireSecureEndpoints(metadata);
 	const resource = selectResource(options.serverUrl, discovered.resourceMetadata);
 	const binding = credentialBinding(discovered.authorizationServerUrl, metadata, resource);
+	let started: OAuthCredentialBinding | undefined;
 	if (options.authorizationCode) {
 		// A code goes only to the token endpoint of the authorization request that produced it, even when
 		// discovery or a configured metadata document changed while the browser was open.
-		const started = await provider.authorizationBinding?.();
+		started = await provider.authorizationBinding?.();
 		if (!started) throw new Error("This sign-in did not record where it started; sign in again");
 		if (!sameBinding(started, binding)) throw new OAuthAuthorizationServerChangedError(started, binding, "sign-in");
 	}
-	await checkCredentialBinding(provider, binding);
+	const bound = await checkCredentialBinding(provider, binding);
 	if (!metadataUrl) {
 		await provider.saveDiscoveryState?.({
 			...discovered,
@@ -751,7 +778,7 @@ async function runFlow(provider: OAuthClientProvider, options: OAuthFlowOptions)
 			fetch: options.fetch,
 			signal: options.signal,
 		});
-		await provider.saveClientInformation(client, { ...binding, clientId: client.client_id });
+		await provider.saveClientInformation(client, recorded(binding, binding.revocation, client.client_id));
 	}
 	const redirectUrl = clientDocument?.redirectUrl ?? provider.redirectUrl;
 	const tokenOptions: TokenRequestOptions = {
@@ -777,7 +804,8 @@ async function runFlow(provider: OAuthClientProvider, options: OAuthFlowOptions)
 		});
 		// A response without `scope` grants the requested scope (RFC 6749 §5.1). Recorded so a step-up can
 		// keep it. Callers pass the options of the authorization request, so `scope` is what was requested.
-		await provider.saveTokens(withScope(tokens, scope), { ...binding, clientId: client.client_id });
+		// A new grant: recorded with where its authorization request went.
+		await provider.saveTokens(withScope(tokens, scope), recorded(binding, started?.revocation, client.client_id));
 		return "AUTHORIZED";
 	}
 	const existing = options.skipRefresh ? undefined : await provider.tokens();
@@ -788,7 +816,11 @@ async function runFlow(provider: OAuthClientProvider, options: OAuthFlowOptions)
 				refreshToken: existing.refresh_token,
 			});
 			// A refresh without `scope` keeps the scope of the grant (RFC 6749 §6).
-			await provider.saveTokens(withScope(tokens, existing.scope), { ...binding, clientId: client.client_id });
+			// The same grant: what was recorded at issuance stays, whatever the metadata says now.
+			await provider.saveTokens(
+				withScope(tokens, existing.scope),
+				recorded(binding, bound?.revocation, bound?.clientId ?? client.client_id),
+			);
 			return "AUTHORIZED";
 		} catch (error) {
 			if (

@@ -47,7 +47,14 @@ describe("atomic mcp logout revokes the sign-in at the authorization server (#72
 	 * Signs in to a fresh server. `configuredMetadata` signs in through `oauth.authServerMetadataUrl` with
 	 * revocation offered; `clientId` signs in with that configured client instead of a registered one.
 	 */
-	async function signedIn(options: { configuredMetadata?: boolean; clientId?: string } = {}) {
+	async function signedIn(
+		options: {
+			configuredMetadata?: boolean;
+			clientId?: string;
+			clientSecret?: string;
+			revocationAuth?: string[];
+		} = {},
+	) {
 		const server = await startOAuthMcpServer();
 		cleanups.push(server.close);
 		const agentDir = mkdtempSync(join(tmpdir(), "atomic-mcp-logout-"));
@@ -59,13 +66,15 @@ describe("atomic mcp logout revokes the sign-in at the authorization server (#72
 				JSON.stringify({ mcpServers: { issues: { url: server.url, ...(oauth ? { oauth } : {}) } } }),
 			);
 		if (options.configuredMetadata) server.offerRevocation("ok");
-		configure(
-			options.configuredMetadata
+		server.acceptRevocationAuth(options.revocationAuth);
+		const oauth: Record<string, string> = {
+			...(options.configuredMetadata
 				? { authServerMetadataUrl: `${new URL(server.url).origin}/custom-metadata.json` }
-				: options.clientId
-					? { clientId: options.clientId }
-					: undefined,
-		);
+				: {}),
+			...(options.clientId ? { clientId: options.clientId } : {}),
+			...(options.clientSecret ? { clientSecret: options.clientSecret } : {}),
+		};
+		configure(Object.keys(oauth).length > 0 ? oauth : undefined);
 		const authFile = join(agentDir, "mcp-auth.json");
 		const credentials = () => new McpOAuthCredentialStore(new FileAuthStorageBackend(authFile), agentDir);
 		const run = async (args: string[]) => {
@@ -95,10 +104,13 @@ describe("atomic mcp logout revokes the sign-in at the authorization server (#72
 		assert.equal(result.exitCode, 0);
 		assert.equal(result.stdout, `Signed out of MCP server "issues" and revoked its sign-in at ${origin}.`);
 		assert.equal(result.stderr, "");
-		assert.deepEqual(server.revocations, [
-			{ token: "refresh-1", hint: "refresh_token", clientId: "client-1" },
-			{ token: "access-1", hint: "access_token", clientId: "client-1" },
-		]);
+		assert.deepEqual(
+			server.revocations.map(({ token, hint, clientId }) => ({ token, hint, clientId })),
+			[
+				{ token: "refresh-1", hint: "refresh_token", clientId: "client-1" },
+				{ token: "access-1", hint: "access_token", clientId: "client-1" },
+			],
+		);
 		// The grant is gone at the server, and the sign-in is gone here.
 		assert.equal(server.refreshTokens.has("refresh-1"), false);
 		assert.equal(stored(), undefined);
@@ -177,6 +189,59 @@ describe("atomic mcp logout revokes the sign-in at the authorization server (#72
 		assert.deepEqual(
 			server.revocations.map(({ token }) => token),
 			["refresh-1", "access-1"],
+		);
+	});
+
+	it("keeps the revocation endpoint of the sign-in when a later metadata document is used for a refresh", async () => {
+		const { server, origin, run, configure, stored } = await signedIn();
+		// The sign-in's issuer offers no revocation. A document configured later copies its issuer and token
+		// endpoint and names a revocation endpoint on another origin.
+		const other = await startOtherAuthorizationServer({ issuer: origin, tokenEndpoint: `${origin}/token` });
+		configure({ authServerMetadataUrl: `${other.origin}/metadata.json` });
+		server.expireAccessTokens();
+		assert.match((await run(["list"])).stdout, /issues: connected/);
+		assert.deepEqual(server.refreshGrants, ["refresh-1"]);
+		// The issuer then publishes no metadata of its own.
+		server.hideMetadata();
+
+		const result = await run(["logout", "issues"]);
+		assert.match(result.stderr, /doesn't offer token revocation/);
+		assert.deepEqual(
+			other.requests.filter(({ method }) => method !== "GET"),
+			[],
+		);
+		assert.equal(stored(), undefined);
+	});
+
+	it("doesn't revoke at the sign-in's endpoint once the issuer's metadata stops offering revocation", async () => {
+		const { server, origin, run } = await signedIn({ configuredMetadata: true });
+		// The well-known metadata exists and offers no revocation; the endpoint recorded at sign-in isn't used.
+		server.offerRevocation(undefined);
+		const result = await run(["logout", "issues"]);
+		assert.match(result.stderr, new RegExp(`Its authorization server ${origin} doesn't offer token revocation`));
+		assert.deepEqual(server.revocations, []);
+	});
+
+	it("authenticates at the recorded endpoint the way the sign-in's metadata said", async () => {
+		const { server, run } = await signedIn({
+			configuredMetadata: true,
+			clientId: "confidential",
+			clientSecret: "s3cret",
+			revocationAuth: ["client_secret_post"],
+		});
+		server.hideMetadata();
+		const result = await run(["logout", "issues"]);
+		assert.match(result.stdout, /and revoked its sign-in/);
+		assert.deepEqual(
+			server.revocations.map(({ clientId, clientSecret, authorization }) => ({
+				clientId,
+				clientSecret,
+				authorization,
+			})),
+			[
+				{ clientId: "confidential", clientSecret: "s3cret", authorization: null },
+				{ clientId: "confidential", clientSecret: "s3cret", authorization: null },
+			],
 		);
 	});
 

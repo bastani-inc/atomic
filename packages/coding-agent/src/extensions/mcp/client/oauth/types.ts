@@ -81,11 +81,11 @@ export interface OAuthCredentialBinding {
 	tokenEndpoint: string;
 	resource?: string;
 	/**
-	 * The revocation endpoint (RFC 7009) that the metadata advertised when the credentials were issued. Recorded,
-	 * not compared: a sign-out revokes there or at the one the issuer's own metadata names, never at one that
-	 * another metadata source names later.
+	 * The revocation endpoint (RFC 7009) that the metadata advertised when the credentials were issued, with the
+	 * client authentication methods it advertised for it. Recorded at issuance and kept across refreshes, not
+	 * compared. A sign-out uses it only when the issuer publishes no metadata of its own.
 	 */
-	revocationEndpoint?: string;
+	revocation?: { endpoint: string; authMethods?: string[] };
 	/** The client the credentials were issued to. Recorded, not compared; a sign-out revokes only with this client. */
 	clientId?: string;
 }
