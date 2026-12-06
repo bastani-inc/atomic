@@ -247,7 +247,7 @@ describe("read-only copies a killed restore left attached", () => {
 		);
 		assert.equal(
 			detachCopyCommand("/state/my copy/files", "/state/my copy/generation.img", "linux"),
-			'sudo umount "/state/my copy/files"',
+			"sudo umount '/state/my copy/files'",
 		);
 	});
 
