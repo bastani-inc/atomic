@@ -143,17 +143,36 @@ describe("a worktree image only goes where its disk can hold it at full size", (
 	});
 });
 
+/**
+ * Free space that a save of `imagePath` still fits in, but in which the image can't grow to its full size: the save
+ * then goes ahead and warns. On Linux a save takes no room up front, so that is a full disk. On macOS and Windows a
+ * save first needs what it may write (up to the image's used size) plus the spare, and a file system that keeps no
+ * holes in a sparse file (as on the macOS runners) has already given the image its full size, so no such amount
+ * exists there: `undefined`.
+ */
+function shortForGrowthOnly(imagePath: string): number | undefined {
+	if (process.platform === "linux") return 0;
+	const image = statSync(imagePath);
+	const used = image.blocks > 0 ? image.blocks * 512 : image.size;
+	// Whole MiB, so a disk reporting free space in blocks reports exactly this much.
+	const saveNeeds = Math.ceil((used + GIB) / (1024 * 1024)) * 1024 * 1024;
+	const growthNeeds = Math.max(0, image.size - used) + GIB;
+	return saveNeeds < growthNeeds ? saveNeeds : undefined;
+}
+
 describe("a save warns when the disk under the worktree image is running out", () => {
-	test("reports lowDiskSpace with the folder, what is free and what the image may still take", async () => {
+	test("reports lowDiskSpace with the folder, what is free and what the image may still take", async (context) => {
 		const env = await savedWorktree();
 		writeImageBlock(env.imageA, BLOCK * 8, 0xb2);
-		disk.freeBytes = 0;
+		const free = shortForGrowthOnly(env.imageA);
+		if (free === undefined) context.skip("on this file system a save that fits leaves the image room to grow");
+		disk.freeBytes = free;
 
 		const report = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
 		assert.equal(report.saved, true, report.saved ? "" : report.error.message);
 		if (!report.saved) return;
 		assert.ok(report.lowDiskSpace, "the report carries the warning");
-		assert.equal(report.lowDiskSpace.freeBytes, 0);
+		assert.equal(report.lowDiskSpace.freeBytes, free);
 		// What the image may still take is its size less what it already holds on disk: none on a file system that
 		// keeps no holes in a sparse file (as on the macOS runners), most of it where it does.
 		const image = statSync(env.imageA);
@@ -178,8 +197,11 @@ describe("a save warns when the disk under the worktree image is running out", (
 });
 
 describe("a session warns once that the disk under its worktree image is running out", () => {
-	test("the first save that finds the disk short carries the notice, later ones don't", async () => {
+	test("the first save that finds the disk short carries the notice, later ones don't", async (context) => {
 		const env = await savedWorktree();
+		writeImageBlock(env.imageA, BLOCK * 12, 0xd0);
+		const free = shortForGrowthOnly(env.imageA);
+		if (free === undefined) context.skip("on this file system a save that fits leaves the image room to grow");
 		const faux = registerFauxProvider();
 		cleanups.push(() => faux.unregister());
 		const authStorage = AuthStorage.inMemory();
@@ -208,7 +230,7 @@ describe("a session warns once that the disk under its worktree image is running
 			}),
 		);
 		const internal = session as unknown as AgentSessionInternalSurface;
-		disk.freeBytes = 0;
+		disk.freeBytes = free;
 
 		for (const fill of [0xd1, 0xd2]) {
 			writeImageBlock(env.imageA, BLOCK * 12, fill);
@@ -216,7 +238,7 @@ describe("a session warns once that the disk under its worktree image is running
 			assert.equal(report.saved, true, report.saved ? "" : report.error.message);
 		}
 		assert.equal(notices.length, 2);
-		assert.match(notices[0] ?? "", /has 0 B free, less than the .+ the image may still take/u);
+		assert.match(notices[0] ?? "", /has .+ free, less than the .+ the image may still take/u);
 		assert.match(notices[0] ?? "", /Free up space on that disk\.$/u);
 		assert.equal(notices[1], undefined, "said once per session");
 		assert.deepEqual(
