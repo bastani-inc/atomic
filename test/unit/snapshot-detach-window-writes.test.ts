@@ -65,7 +65,7 @@ function chmodAll(dir: string): void {
  * own directory again. Like a real mount, the path shows a different directory (another inode, with its own mode)
  * while mounted.
  */
-function worktree() {
+function worktree(options: { readonly beforeMount?: (mount: number) => void } = {}) {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "atomic-detach-window-")));
 	tempDirs.push(root);
 	const mountPoint = join(root, "wt");
@@ -73,8 +73,10 @@ function worktree() {
 	const covered = join(root, "covered");
 	for (const dir of [mountPoint, image]) mkdirSync(dir);
 	let mounted = false;
+	let mounts = 0;
 	const controller: SnapshotMountController = {
 		async mount() {
+			options.beforeMount?.(++mounts);
 			renameSync(mountPoint, covered);
 			renameSync(image, mountPoint);
 			mounted = true;
@@ -378,6 +380,22 @@ describe("files written into a worktree's folder while a save has its image deta
 		assert.equal(readFileSync(join(mountPoint, "late.txt"), "utf8"), "written while detached");
 		assert.deepEqual(readdirSync(`${mountPoint}.under`), [], "nothing under the mount");
 	});
+
+	test.runIf(process.platform === "linux")(
+		"on Linux, a write that lands just before the image is mounted again is moved in too",
+		async () => {
+			const w = worktree({
+				beforeMount: (mount) => {
+					if (mount === 2) writeAsRoot(w.mountPoint, "just-in-time.txt", "written as the mount began");
+				},
+			});
+			await w.mount();
+			const outcome = await saveDetaching(w, () => {});
+			assert.equal(readFileSync(join(w.mountPoint, "just-in-time.txt"), "utf8"), "written as the mount began");
+			assert.deepEqual(w.hidden(), [], "nothing under the mount");
+			assert.deepEqual(outcome.writtenWhileDetached, { moved: 1 });
+		},
+	);
 
 	test("a controller that can't say whether the image is mounted touches nothing in the folder", async () => {
 		const w = worktree();

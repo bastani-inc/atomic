@@ -2413,15 +2413,38 @@ async function keepBareFolderUnwritable(controller: SnapshotMountController, mou
 const SET_ASIDE_PASSES = 5;
 
 /**
+ * Moves the entries `names` of `folder` (the folder under the mount, by its path or through a handle) into `aside`, on
+ * the same disk. Taking entries out of a folder needs write access to it; its mode goes back right after. Returns the
+ * names that couldn't be moved.
+ */
+async function moveEntriesAside(folder: string, names: readonly string[], aside: string): Promise<string[]> {
+	const mode = (await stat(folder)).mode & 0o777;
+	await chmod(folder, mode | 0o700).catch(() => {});
+	const stuck: string[] = [];
+	try {
+		for (const name of names) {
+			await rename(join(folder, name), join(aside, name)).catch(() => stuck.push(name));
+		}
+	} finally {
+		await chmod(folder, mode).catch(() => {});
+	}
+	return stuck;
+}
+
+/** Makes the folder next to the worktree at `mountPoint` that keeps what was written while it was detached. */
+async function newAsideFolder(mountPoint: string): Promise<string> {
+	const aside = join(dirname(mountPoint), `.${basename(mountPoint)}.written-while-detached-${Date.now()}`);
+	await mkdir(aside, { recursive: true, mode: 0o700 });
+	return aside;
+}
+
+/**
  * Moves what was written into `mountPoint`'s bare folder while its image was detached into a folder next to it (on
  * the same disk), so mounting the image again hides nothing, and looks again until the folder is empty (a write can
  * land while it moves). `undefined` when the folder was empty. Throws when an entry can't be moved, or the folder
  * keeps filling: the image must not be mounted over it.
  */
-async function setAsideBareEntries(
-	controller: SnapshotMountController,
-	mountPoint: string,
-): Promise<string | undefined> {
+async function setAsideBareEntries(mountPoint: string): Promise<string | undefined> {
 	let aside: string | undefined;
 	for (let pass = 0; pass < SET_ASIDE_PASSES; pass++) {
 		const names = await readdir(mountPoint).catch((error: NodeJS.ErrnoException) => {
@@ -2429,17 +2452,8 @@ async function setAsideBareEntries(
 			throw error;
 		});
 		if (names.length === 0) return aside;
-		aside ??= join(dirname(mountPoint), `.${basename(mountPoint)}.written-while-detached-${Date.now()}`);
-		await mkdir(aside, { recursive: true, mode: 0o700 });
-		// Taking entries out of a folder needs write access to it; its mode goes back right after.
-		const mode = (await lstat(mountPoint)).mode & 0o777;
-		await chmod(mountPoint, mode | 0o700).catch(() => {});
-		const stuck: string[] = [];
-		for (const name of names) {
-			await rename(join(mountPoint, name), join(aside, name)).catch(() => stuck.push(name));
-		}
-		if (ownControllers.has(controller)) await keepBareFolderUnwritable(controller, mountPoint);
-		else await chmod(mountPoint, mode).catch(() => {});
+		aside ??= await newAsideFolder(mountPoint);
+		const stuck = await moveEntriesAside(mountPoint, names, aside);
 		if (stuck.length > 0) {
 			throw new Error(
 				`${stuck.length === 1 ? "an entry was" : `${stuck.length} entries were`} written into the folder while the image was detached and couldn't be moved aside (${stuck.slice(0, 5).join(", ")}): move them out of "${mountPoint}" first, since mounting the image hides them${pass > 0 || names.length > stuck.length ? `; the others are in "${aside}"` : ""}`,
@@ -2449,6 +2463,32 @@ async function setAsideBareEntries(
 	throw new Error(
 		`something keeps writing into the folder while the image is detached: stop it, then move what is in "${mountPoint}" out of it, since mounting the image hides it; what was there before is in "${aside}"`,
 	);
+}
+
+/**
+ * After the image is mounted again, moves what is under the mount (`under`: the folder under it, reached through a
+ * handle opened before mounting) into the folder next to the worktree: a write that landed between the last look and
+ * the mount. An entry that can't be moved is copied there, so it reaches the worktree all the same. Returns that
+ * folder, made when first needed.
+ */
+async function setAsideLateEntries(
+	under: string,
+	mountPoint: string,
+	aside: string | undefined,
+): Promise<string | undefined> {
+	const names = await readdir(under).catch(() => []);
+	if (names.length === 0) return aside;
+	const folder = aside ?? (await newAsideFolder(mountPoint));
+	for (const name of await moveEntriesAside(under, names, folder)) {
+		await cp(join(under, name), join(folder, name), {
+			recursive: true,
+			preserveTimestamps: true,
+			verbatimSymlinks: true,
+			errorOnExist: true,
+			force: false,
+		}).catch(() => {});
+	}
+	return folder;
 }
 
 /**
@@ -2527,8 +2567,19 @@ async function mountKeepingDetachedWrites(
 ): Promise<SnapshotWrittenWhileDetached | undefined> {
 	const bare =
 		bareFolder && typeof controller.isMounted === "function" && !(await controller.isMounted(context.mountPoint));
-	const aside = bare ? await setAsideBareEntries(controller, context.mountPoint) : undefined;
-	await controller.mount({ ...context, signal: undefined });
+	let aside = bare ? await setAsideBareEntries(context.mountPoint) : undefined;
+	// Through a handle opened before mounting, Linux still lists the folder under the mount afterwards: what was
+	// written there between the last look and the mount is set aside then, instead of staying hidden.
+	const under =
+		bare && process.platform === "linux" ? await open(context.mountPoint, "r").catch(() => undefined) : undefined;
+	try {
+		await controller.mount({ ...context, signal: undefined });
+		if (under !== undefined && (await controller.isMounted?.(context.mountPoint))) {
+			aside = await setAsideLateEntries(`/proc/self/fd/${under.fd}`, context.mountPoint, aside);
+		}
+	} finally {
+		await under?.close();
+	}
 	if (aside === undefined) return undefined;
 	if (typeof controller.isMounted === "function" && !(await controller.isMounted(context.mountPoint))) {
 		return { moved: 0, keptIn: { folder: aside, entries: await readdir(aside) } };
