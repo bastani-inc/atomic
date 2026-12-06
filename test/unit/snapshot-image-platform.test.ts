@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { pbkdf2 } from "node:crypto";
 import {
 	chmodSync,
 	closeSync,
@@ -21,6 +22,7 @@ import {
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { promisify } from "node:util";
 import { afterEach, describe, test } from "vitest";
 import {
 	ancestorProcessIds,
@@ -52,6 +54,8 @@ import {
 	supportsTurnEndSnapshots,
 	withQuiescedImage,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+
+const pbkdf2Async = promisify(pbkdf2);
 
 const tempDirs: string[] = [];
 const servers: Server[] = [];
@@ -232,6 +236,24 @@ describe("running helper commands", () => {
 			runCommandAsync(notExecutable, []),
 			snapshotErrorWith("io", /^Failed to execute ".*not-executable": /u),
 		);
+	});
+
+	test("a command that can't start rejects even when the error takes longer to work out than the exit", async () => {
+		// Work that holds every thread of the pool file-system calls run on, so the check behind the error finishes
+		// after the failed command's exit and close events.
+		const busy = Array.from({ length: 16 }, () => pbkdf2Async("x", "salt", 400_000, 64, "sha512"));
+		try {
+			await assert.rejects(
+				runCommandAsync(node, ["-e", ""], { cwd: join(makeTempDir(), "gone") }),
+				snapshotErrorWith("io", /^Failed to execute ".*": /u),
+			);
+			await assert.rejects(
+				runCommandAsync("atomic-command-that-does-not-exist", ["x"]),
+				snapshotErrorWith("missing-tool", /^Atomic needs `atomic-command-that-does-not-exist`/u),
+			);
+		} finally {
+			await Promise.all(busy);
+		}
 	});
 
 	test("rejects with the caller's reason before starting or after stopping the command", async () => {

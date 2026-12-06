@@ -345,12 +345,16 @@ export async function runCommandAsync(
 		};
 		options.signal?.addEventListener("abort", onAbort, { once: true });
 
+		let failedToRun = false;
 		child.once("error", (err) => {
+			failedToRun = true;
 			options.signal?.removeEventListener("abort", onAbort);
 			void spawnFailure(command, err, options.cwd).then(rejectPromise);
 		});
 		child.once("close", (code) => {
 			options.signal?.removeEventListener("abort", onAbort);
+			// A command that couldn't start closes too; its error, worked out after this, is the result.
+			if (failedToRun) return;
 			if (options.signal?.aborted) {
 				rejectPromise(options.signal.reason ?? new Error("Aborted"));
 				return;
