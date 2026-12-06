@@ -322,8 +322,8 @@ interface CopyS3Object {
 type CopyAnswer = "embedded-error" | { readonly body: string };
 
 /**
- * Mock S3 for `touch`: PUT stores an object, a PUT with `x-amz-copy-source` copies one under
- * `x-amz-copy-source-if-match`, and HEAD and GET read one. Path-style keys, no signature checks.
+ * Mock S3 for `touch`: PUT stores an object under `If-None-Match` and `If-Match`, a PUT with `x-amz-copy-source` copies
+ * one under `x-amz-copy-source-if-match`, and HEAD and GET read one. Path-style keys, no signature checks.
  */
 async function startCopyS3Server(): Promise<{
 	readonly url: string;
@@ -367,6 +367,8 @@ async function startCopyS3Server(): Promise<{
 				const change = beforeNextCopy.shift();
 				const current = objects.get(sourceKey);
 				if (change && current) objects.set(sourceKey, change(current));
+				// After a hook ran, wait a moment: a client that dropped the request in the meantime gets no copy.
+				if (change) await new Promise((resolve) => setTimeout(resolve, 50));
 				const source = objects.get(sourceKey);
 				const copy: Record<string, string | undefined> = {
 					"x-amz-copy-source": copySource,
@@ -375,6 +377,10 @@ async function startCopyS3Server(): Promise<{
 					"x-amz-meta-sha256": req.headers["x-amz-meta-sha256"] as string | undefined,
 				};
 				copies.push(copy);
+				if (req.socket.destroyed) {
+					copy.answer = "dropped by the client";
+					return;
+				}
 				const answer = copyAnswers.shift();
 				if (answer !== undefined) {
 					copy.answer = answer === "embedded-error" ? "embedded-error" : "answered";
@@ -405,6 +411,15 @@ async function startCopyS3Server(): Promise<{
 					res.writeHead(200, { "content-type": "application/xml" });
 					res.end(`<CopyObjectResult><ETag>${etag}</ETag></CopyObjectResult>`);
 				}
+				return;
+			}
+			const ifMatch = req.headers["if-match"];
+			if (
+				(req.headers["if-none-match"] === "*" && existing) ||
+				(ifMatch !== undefined && existing?.etag !== ifMatch)
+			) {
+				res.writeHead(412, { "content-type": "application/xml" });
+				res.end("<Error><Code>PreconditionFailed</Code></Error>");
 				return;
 			}
 			const sha256 = String(req.headers["x-amz-meta-sha256"] ?? "");
@@ -3201,6 +3216,13 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 				(err: unknown) => err instanceof SnapshotStoreError && err.code === "aborted",
 				credentialType,
 			);
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			assert.equal(
+				srv.copies.at(-1)?.answer,
+				"dropped by the client",
+				`${credentialType}: the copy request was cancelled`,
+			);
+			assert.equal(srv.objects.get(`/presign-bucket/touch-tenant/${key}`)?.etag, '"seeded"');
 			await store.close();
 		}
 	});
@@ -3418,30 +3440,32 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		await store.close();
 	});
 
-	it("S3 presigned: putConditional replaces the object that has the given ETag", async () => {
+	it("S3 presigned: putConditional replaces only the object that has the given ETag", async () => {
 		const srv = await startCopyS3Server();
 		serversToClose.push(srv.close);
 		const store = await openTouchStore(srv.url, "aws-presigned");
+		assert.ok(store.putConditional, "S3 stores support conditional overwrites");
 		const good = Buffer.from("the bytes this key names");
 		const sha = sha256Bytes(good);
 		const key = dataObjectKey(sha);
-		srv.objects.set(`/presign-bucket/touch-tenant/${key}`, {
-			data: Buffer.from("corrupt bytes"),
-			etag: '"corrupt"',
+		const path = `/presign-bucket/touch-tenant/${key}`;
+		const corrupt = { data: Buffer.from("corrupt bytes"), etag: '"corrupt"', sha256: sha, size: 13 };
+		srv.objects.set(path, corrupt);
+
+		await assert.rejects(
+			() => store.putConditional!(key, good, { sha256: sha, size: good.byteLength, ifMatchEtag: '"stale"' }),
+			// The ETag no longer matches, and the object there fails verification: nothing is overwritten.
+			(err: unknown) => err instanceof SnapshotStoreError && err.code === "corrupt",
+		);
+		assert.deepEqual(srv.objects.get(path), corrupt, "a stale ETag changes nothing");
+
+		const result = await store.putConditional(key, good, {
 			sha256: sha,
-			size: 13,
+			size: good.byteLength,
+			ifMatchEtag: '"corrupt"',
 		});
-		const result = await (
-			store as unknown as {
-				putConditional(
-					key: string,
-					source: Uint8Array,
-					options: { sha256: string; size: number; ifMatchEtag: string },
-				): Promise<{ created: boolean; etag?: string }>;
-			}
-		).putConditional(key, good, { sha256: sha, size: good.byteLength, ifMatchEtag: '"corrupt"' });
 		assert.equal(result.created, true);
-		assert.deepEqual(srv.objects.get(`/presign-bucket/touch-tenant/${key}`)?.data, good);
+		assert.deepEqual(srv.objects.get(path)?.data, good);
 		await store.close();
 	});
 
