@@ -324,7 +324,10 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 				requestWebsocketHeaders: Headers,
 				requestServiceTier: ResponsesServiceTier | undefined,
 			): Promise<void> => {
-				const bodyJson = JSON.stringify(requestBody);
+				// Encoded only when the request goes over SSE or a transport failure report needs its size: a WebSocket
+				// request sends its own frame.
+				let encodedBody: string | undefined;
+				const bodyJson = () => (encodedBody ??= JSON.stringify(requestBody));
 				const websocketDisabledForSession = transport !== "sse" && isWebSocketSseFallbackActive(cacheSessionId);
 				if (websocketDisabledForSession) {
 					recordWebSocketSseFallback(cacheSessionId);
@@ -387,7 +390,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 									...(websocketStarted ? {} : { fallbackTransport: "sse" }),
 									eventsEmitted: websocketStarted,
 									phase: websocketStarted ? "after_message_stream_start" : "before_message_stream_start",
-									requestBytes: new TextEncoder().encode(bodyJson).byteLength,
+									requestBytes: new TextEncoder().encode(bodyJson()).byteLength,
 								}),
 							);
 							recordWebSocketFailure(cacheSessionId, error);
@@ -403,11 +406,11 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 				// Compress the request body once for the SSE path. The Codex backend
 				// decodes Content-Encoding: zstd; the WebSocket transport above sends the
 				// uncompressed JSON frame, matching the official Codex client.
-				const compressedBody = compressRequestBodyZstd(bodyJson);
+				const compressedBody = compressRequestBodyZstd(bodyJson());
 				if (compressedBody) {
 					requestSseHeaders.set("content-encoding", "zstd");
 				}
-				const sseBody: Uint8Array<ArrayBuffer> | string = compressedBody ?? bodyJson;
+				const sseBody: Uint8Array<ArrayBuffer> | string = compressedBody ?? bodyJson();
 
 				// Fetch with retry logic for rate limits and transient errors
 				let response: Response | undefined;
