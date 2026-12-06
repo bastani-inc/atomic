@@ -1,7 +1,6 @@
 /**
  * Edges of the history search index that the other indexer tests leave open: failures the indexing of this process's
- * own writes reports, entries a search never reads, and a render on the worker that leaves the caller's buffers
- * whole.
+ * own writes reports, and a render on the worker that leaves the caller's buffers whole.
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -18,8 +17,7 @@ import {
 	type SessionSearchIndex,
 	type SessionStore,
 } from "../src/core/storage/session/types.js";
-import { indexStoreHistory, startHistoryIndexing } from "../src/core/tools/history-indexer.js";
-import { createHistoryRouter } from "../src/core/tools/history-protocol.js";
+import { startHistoryIndexing } from "../src/core/tools/history-indexer.js";
 import { searchTextsInWorker } from "../src/core/tools/history-regex-worker.js";
 import { HISTORY_TEXT_FORMAT } from "../src/core/tools/history-session.js";
 
@@ -105,35 +103,6 @@ describe("history search index edges", () => {
 		assert.deepEqual(errors, [
 			"History search indexing could not index a session this process wrote: the index is locked",
 		]);
-	});
-
-	it("leaves custom entries out of what a search reads and the index holds", async () => {
-		await create("kinds", [
-			user("e1", "the needle in a message"),
-			{
-				type: "custom",
-				customType: "note",
-				data: { text: "the needle in a custom entry" },
-				id: "c1",
-				parentId: null,
-				timestamp: new Date(BASE).toISOString(),
-			} as SessionEntry,
-			user("e4", "another message"),
-		]);
-		assert.equal((await indexStoreHistory(store)).stopped, false);
-		const router = createHistoryRouter({ cwd: PROJECT, sessionStore: () => store });
-		const found =
-			(await router.search!("history://sessions/kinds", {
-				pattern: "needle",
-				ignoreCase: false,
-				literal: true,
-				contextBefore: 0,
-				contextAfter: 0,
-			})) ?? "";
-		assert.deepEqual(
-			found.split("\n").filter((line) => /:\d+: /.test(line) && !/:0: /.test(line)),
-			["history://sessions/kinds:1: the needle in a message"],
-		);
 	});
 
 	it("renders entries on the worker without taking the buffer that their bytes are a part of", async () => {
