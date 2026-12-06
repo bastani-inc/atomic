@@ -274,7 +274,11 @@ describe("interactive deferred startup first prompt readiness", () => {
 		let modelSelectionAccepted: boolean | undefined;
 		let observedPayload: Record<string, unknown> | undefined;
 		const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
-			observedPayload = JSON.parse(String(init?.body)) as Record<string, unknown>;
+			const body = init?.body;
+			// A session sends its requests' JSON as UTF-8 bytes.
+			observedPayload = JSON.parse(
+				body instanceof Uint8Array ? new TextDecoder().decode(body) : String(body),
+			) as Record<string, unknown>;
 			return new Response(
 				`data: ${JSON.stringify({
 					id: "session-start-response",

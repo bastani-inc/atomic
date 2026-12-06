@@ -29,10 +29,15 @@ export function openAIRequestFetch(
 	return Object.assign((input: Parameters<typeof send>[0], init?: RequestInit) => {
 		const headers = new Headers(init?.headers);
 		const body = init?.body;
-		const params: JsonObject | undefined = tracesInBody && typeof body === "string" ? JSON.parse(body) : undefined;
+		// The request's JSON, as text or, from a conversation's request body encoding, as its UTF-8 bytes.
+		const json = typeof body === "string" || body instanceof Uint8Array ? body : undefined;
+		const params: JsonObject | undefined =
+			tracesInBody && json !== undefined
+				? JSON.parse(typeof json === "string" ? json : new TextDecoder().decode(json))
+				: undefined;
 		// The tracing ID describes the attempt, not the operation being fingerprinted.
 		if (params) delete params.request_id;
-		if (idempotencySeed !== undefined && typeof body === "string") {
+		if (idempotencySeed !== undefined && json !== undefined) {
 			const url = input instanceof Request ? input.url : String(input);
 			// Retry the same operation, not a changed payload, target or credential. Stainless
 			// adds its own per-attempt fields; tracing headers don't identify the operation either.
@@ -41,7 +46,8 @@ export function openAIRequestFetch(
 			);
 			const key = createHmac("sha256", idempotencySeed)
 				.update(JSON.stringify([model.provider, model.id, url, stableHeaders]))
-				.update(params ? JSON.stringify(params) : body)
+				// Text is hashed as its UTF-8 bytes, so the same JSON as text or as bytes gets the same key.
+				.update(params ? JSON.stringify(params) : json)
 				.digest("hex");
 			headers.set(IDEMPOTENCY_KEY, key);
 		}

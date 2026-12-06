@@ -3,6 +3,7 @@ import { it } from "vitest";
 import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.ts";
 import { streamSimple as streamChat } from "../src/api/openai-completions.ts";
 import { streamSimple as streamResponses } from "../src/api/openai-responses.ts";
+import { RequestBodyEncoding, requestBodyEncoding } from "../src/utils/request-body/encoding.ts";
 import { normalizeContext } from "../src/utils/transcript.ts";
 
 const model = getFixtureModel("openai", "gpt-5.4");
@@ -172,4 +173,43 @@ it.each([
 	assert.equal(attempts, expectedAttempts);
 	assert.equal(result.stopReason, "error");
 	assert.ok(result.errorMessage?.includes(code));
+});
+
+it.each([
+	{
+		name: "an idempotent provider",
+		model: { ...model, api: "openai-completions" as const, compat: { sendIdempotencyKey: true } },
+	},
+	{ name: "Zhipu Coding CN", model: { ...zaiCodingCn, compat: { ...zaiCodingCn.compat, sendIdempotencyKey: true } } },
+])("$name keys and traces a body sent as bytes as the same body sent as text", async ({ model }) => {
+	const sent: Record<"text" | "bytes", Array<{ key: string | null; body: { request_id?: string } }>> = {
+		text: [],
+		bytes: [],
+	};
+	for (const mode of ["text", "bytes"] as const) {
+		const fetch = Object.assign(async (_input: string | URL | Request, init?: RequestInit) => {
+			const body = init?.body;
+			// A body that gets a tracing ID is parsed and written again as text.
+			if (model.provider !== "zai-coding-cn") assert.equal(typeof body === "string", mode === "text");
+			const text = body instanceof Uint8Array ? new TextDecoder().decode(body) : String(body);
+			sent[mode].push({ key: new Headers(init?.headers).get("idempotency-key"), body: JSON.parse(text) });
+			return responseFor("chat");
+		}, globalThis.fetch);
+		const stream = streamChat(model, context, {
+			apiKey: "test",
+			fetch,
+			maxRetries: 0,
+			logicalRequestId: "operation-1",
+			...(mode === "bytes" ? { [requestBodyEncoding]: new RequestBodyEncoding() } : {}),
+		});
+		assert.equal((await stream.result()).stopReason, "stop");
+	}
+	const [text] = sent.text;
+	const [bytes] = sent.bytes;
+	assert.ok(text?.key && bytes);
+	assert.equal(bytes.key, text.key);
+	assert.equal(Object.hasOwn(bytes.body, "request_id"), model.provider === "zai-coding-cn");
+	const { request_id: _bytesTrace, ...bytesRest } = bytes.body;
+	const { request_id: _textTrace, ...textRest } = text.body;
+	assert.deepEqual(bytesRest, textRest);
 });

@@ -41,6 +41,11 @@ type SessionWithExtensionEmitHook = {
 	_emitExtensionEvent: (event: AgentEvent) => Promise<void>;
 };
 
+/** A request body as text: a session sends its requests' JSON as UTF-8 bytes. */
+function requestText(body: unknown): string {
+	return body instanceof Uint8Array ? new TextDecoder().decode(body) : String(body);
+}
+
 describe("AgentSession retry", () => {
 	let session: AgentSession;
 	let tempDir: string;
@@ -201,7 +206,7 @@ describe("AgentSession retry", () => {
 			assert.equal(String(input), `${baseUrl}/chat/completions`);
 			requests.push({
 				key: new Headers(init?.headers).get("idempotency-key"),
-				model: JSON.parse(String(init?.body)).model,
+				model: JSON.parse(requestText(init?.body)).model,
 			});
 			if (conflict && requests.length === 2) {
 				return new Response(
