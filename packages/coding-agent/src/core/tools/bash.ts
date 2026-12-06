@@ -22,7 +22,7 @@ import type { CommandShellSetup } from "../shell-startup/shell-startup-files.ts"
 import { formatTimeoutSeconds } from "../tasks/cancel-reason.js";
 import type { WaitPolicy } from "../tasks/contracts.js";
 import { validateTaskHeartbeatMs } from "../tasks/heartbeat-notice.js";
-import { stripLeadingCdCommandAsync } from "./bash-leading-cd.ts";
+import { runFromStartingFolder, stripLeadingCdCommandAsync } from "./bash-leading-cd.ts";
 import {
 	executeNativePty,
 	executeSupervisedCommand,
@@ -215,11 +215,24 @@ export interface BashOperations {
 		},
 	) => Promise<SupervisedCommandResult>;
 }
+/** Marks operations that run commands on this machine, where the tool can check a leading `cd`'s folder. */
+const RUNS_COMMANDS_HERE = Symbol("atomic.runsCommandsHere");
+
+/** `operations`, marked as running commands on this machine. Wrapping local operations keeps them local only through this. */
+export function runningCommandsHere<T extends object>(operations: T): T {
+	return Object.assign(operations, { [RUNS_COMMANDS_HERE]: true });
+}
+
+/** Whether a command runs on this machine: no operations, or ones marked by {@link runningCommandsHere}. */
+function runsCommandsHere(operations: object | undefined): boolean {
+	return operations === undefined || RUNS_COMMANDS_HERE in operations;
+}
+
 export function createLocalBashOperations(options?: {
 	shellPath?: string;
 	taskOwner?: SupervisedCommandOwner;
 }): BashOperations {
-	return {
+	return runningCommandsHere({
 		exec: async (command, cwd, { onData, signal, timeout, wait: rawWait, env, pty, heartbeatMs, description }) => {
 			const wait = validateBashWait(rawWait, !!options?.taskOwner);
 			if (timeout !== undefined) validateExplicitTimeoutSeconds(timeout);
@@ -360,7 +373,7 @@ export function createLocalBashOperations(options?: {
 				if (signal) signal.removeEventListener("abort", onAbort);
 			}
 		},
-	};
+	});
 }
 async function isEnterableDirectory(path: string): Promise<boolean> {
 	try {
@@ -503,7 +516,7 @@ export function createBashToolDefinition(
 			// Locally, a `cd` that bash would refuse runs as written so the command fails, or continues, as bash decides.
 			if (
 				strippedExpandedContext &&
-				!options?.operations &&
+				runsCommandsHere(options?.operations) &&
 				!(await isEnterableDirectory(strippedExpandedContext.cwd))
 			)
 				strippedExpandedContext = undefined;
@@ -512,6 +525,13 @@ export function createBashToolDefinition(
 			const shellStartup = await options?.shellStartup?.(signal);
 			if (signal?.aborted)
 				throw new Error(shellStartup?.notice ? `Command aborted\n\n${shellStartup.notice}` : "Command aborted");
+			// The command starts in the folder every reader of its cwd sees, then goes back and runs as written, so the
+			// user's own `cd` gets its argument from the folder it would in a terminal.
+			if (strippedExpandedContext && shellStartup?.definesCd)
+				strippedExpandedContext = {
+					...strippedExpandedContext,
+					command: runFromStartingFolder(requestedCwd, expandedCommand, options?.shellDialect),
+				};
 			// Read per command: a blueprint build that ran behind the first turn writes its `$ENVRC` after the tool exists.
 			const commandPrefix = [shellStartup?.prefix, await options?.commandPrefix]
 				.filter((part): part is string => part !== undefined && part !== "")

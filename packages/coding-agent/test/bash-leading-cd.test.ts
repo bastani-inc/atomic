@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, it } from "vitest";
-import { stripLeadingCdCommand } from "../src/core/tools/bash-leading-cd.js";
+import { runFromStartingFolder, stripLeadingCdCommand } from "../src/core/tools/bash-leading-cd.js";
 
 const cwd = resolve("/work/project");
 const inheritedCdPath = process.env.CDPATH;
@@ -114,4 +114,20 @@ describe("stripLeadingCdCommand plain-word targets (#4840)", () => {
 		process.env.CDPATH = "";
 		assert.equal(stripLeadingCdCommand("cd src && ls", cwd)?.env.CDPATH, "");
 	});
+});
+
+describe("runFromStartingFolder", () => {
+	it.skipIf(process.platform === "win32")(
+		"goes back to the starting folder with the shell's own commands, keeping the previous folder, or exits first",
+		() => {
+			assert.equal(
+				runFromStartingFolder("/work/it's here", "cd src && ls -a"),
+				`__atomic_oldpwd=\${OLDPWD-}; __atomic_had=\${OLDPWD+1}; \\builtin cd -- '/work/it'\\''s here' || \\builtin exit; case $__atomic_had in 1) OLDPWD=$__atomic_oldpwd ;; *) \\builtin unset OLDPWD ;; esac; \\builtin unset __atomic_oldpwd __atomic_had; cd src && ls -a`,
+			);
+			assert.equal(
+				runFromStartingFolder("/work/it's here", "cd src; ls", "powershell"),
+				"try { Microsoft.PowerShell.Management\\Set-Location -LiteralPath '/work/it''s here' -ErrorAction Stop } catch { Microsoft.PowerShell.Utility\\Write-Error $_; exit 1 }; cd src; ls",
+			);
+		},
+	);
 });

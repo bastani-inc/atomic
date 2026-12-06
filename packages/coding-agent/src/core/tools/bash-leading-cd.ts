@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { resolve as resolvePath } from "node:path";
 import { getShellEnv, getShellEnvAsync } from "../../utils/shell.ts";
+import { posixQuote, powerShellQuote } from "../shell-startup/definitions.ts";
 
 export interface LeadingCdSpawnContext {
 	command: string;
@@ -97,4 +98,19 @@ export async function stripLeadingCdCommandAsync(
 ): Promise<LeadingCdSpawnContext | undefined> {
 	const parsed = parseLeadingCd(command);
 	return parsed && finishLeadingCd(parsed, cwd, await getShellEnvAsync());
+}
+
+/**
+ * `command` as written, run from `cwd`, for startup files that define `cd`: the shell starts in the leading `cd`'s
+ * folder, which every check of the command's folder sees, goes back to `cwd` with the builtin, and then runs the
+ * command, so the user's `cd` (nvm's `cdnvm`, a `cd` function) gets its own argument from the folder and with the
+ * previous folder it would have in a terminal. When `cwd` can't be entered again, the shell exits with that failure
+ * before any of the command runs.
+ */
+export function runFromStartingFolder(cwd: string, command: string, dialect?: "posix" | "powershell"): string {
+	// The startup files may define functions or aliases named `cd`, `exit`, `unset`, `Set-Location` or `Write-Error`:
+	// `builtin` and module-qualified names reach the shell's own, and a backslash keeps an alias named `builtin` out.
+	if (dialect === "powershell")
+		return `try { Microsoft.PowerShell.Management\\Set-Location -LiteralPath ${powerShellQuote(cwd)} -ErrorAction Stop } catch { Microsoft.PowerShell.Utility\\Write-Error $_; exit 1 }; ${command}`;
+	return `__atomic_oldpwd=\${OLDPWD-}; __atomic_had=\${OLDPWD+1}; \\builtin cd -- ${posixQuote(cwd)} || \\builtin exit; case $__atomic_had in 1) OLDPWD=$__atomic_oldpwd ;; *) \\builtin unset OLDPWD ;; esac; \\builtin unset __atomic_oldpwd __atomic_had; ${command}`;
 }
