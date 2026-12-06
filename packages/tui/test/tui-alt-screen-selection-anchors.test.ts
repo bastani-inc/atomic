@@ -1,6 +1,7 @@
 import assert from "node:assert";
 import { describe, it } from "node:test";
 import { Text } from "../src/components/text.ts";
+import { VStack } from "../src/components/v-stack.ts";
 import {
 	lineRowChanges,
 	mapSelectionRange,
@@ -358,6 +359,66 @@ describe("TuiAltScreen selection over scrolled content (#7379)", () => {
 			await terminal.waitForRender();
 			assert.strictEqual(await tui.copyActiveSelectionToClipboard(), true);
 			assert.deepStrictEqual(copied.at(-1), "88\n89\n90\n9");
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("extends a held word selection by the words of the frame it paints, as the layout moves the component (#7379)", async () => {
+		const terminal = new VirtualTerminal(30, 10);
+		const copied: string[] = [];
+		const tui = new TuiAltScreen(terminal, undefined, undefined, {
+			copyOnSelect: false,
+			copySelection: async (text) => {
+				copied.push(text);
+				return true;
+			},
+		});
+		// Rows alternate a long word with short ones, so reading a word from the wrong row shows.
+		const view = new OwnViewport(
+			Array.from({ length: 120 }, (_, index) =>
+				(index + 1) % 2 === 0 ? `${index + 1} longerword` : `${index + 1} a b c d e f g h`,
+			),
+			8,
+		);
+		const header = new Text("header", 0, 0);
+		tui.setLayoutRoot(
+			new VStack([
+				{ component: header, basis: "auto", minSize: 1 },
+				{ component: view, basis: 0, grow: 1, minSize: 1 },
+			]),
+		);
+		tui.start();
+		try {
+			view.top = 85;
+			tui.requestRender();
+			await terminal.waitForRender();
+			const rowOf = (text: string) =>
+				tui.getScreenLines().findIndex((line) => stripTerminalSequences(line).startsWith(`│ ${text} `));
+			const row = rowOf("88");
+			const x = stripTerminalSequences(tui.getScreenLines()[row] ?? "").indexOf("longerword") + 3;
+			terminal.sendInput(press(x, row));
+			terminal.sendInput(release(x, row));
+			terminal.sendInput(press(x, row));
+			await terminal.waitForRender();
+			assert.deepStrictEqual([...highlighted(tui).values()], ["longerword"], "a double click selects the word");
+			// One paint: the header above gains a row and the wheel scrolls the component up by one row.
+			terminal.sendInput(wheelUp(x, row));
+			header.setText("header\nmore");
+			await terminal.waitForRender();
+			const marked = highlighted(tui);
+			assert.ok(rowOf("86") === row, "the text moved two rows down under the pointer");
+			assert.deepStrictEqual(
+				marked.get(row),
+				"longerword",
+				`the word now under the pointer is selected whole: ${JSON.stringify([...marked.entries()])}`,
+			);
+			assert.deepStrictEqual(marked.get(row + 1), "87 a b c d e f g h");
+			assert.deepStrictEqual(marked.get(row + 2), "88 longerword", "through the word first selected");
+			terminal.sendInput(release(x, row));
+			await terminal.waitForRender();
+			assert.strictEqual(await tui.copyActiveSelectionToClipboard(), true);
+			assert.deepStrictEqual(copied.at(-1), "longerword\n87 a b c d e f g h\n88 longerword");
 		} finally {
 			tui.stop();
 		}

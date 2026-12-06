@@ -1896,10 +1896,10 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	}
 
 	/** The text columns of document row `point.row` as drawn now, or as the component draws it on request. */
-	private frameLine(point: SelectionPoint): string {
+	private frameLine(point: SelectionPoint, layout = this.currentLayout): string {
 		const frame = point.frame;
 		if (!frame || !this.mapFramePoint(point)) return "";
-		const placed = this.framePlacement(frame.component);
+		const placed = this.framePlacement(frame.component, layout);
 		const rows = placed?.rows ?? selectionRowsOf(frame.component);
 		if (!rows) return "";
 		const at = placed ? rows.rows.indexOf(point.row) : -1;
@@ -1910,8 +1910,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		return Array.isArray(read) ? (read[0] ?? "") : "";
 	}
 
-	private getSelectionSourceLine(point: SelectionPoint): string {
-		if (point.frame) return this.frameLine(point);
+	/** The row `point` is on. `layout` places a component's rows: the frame the screen now shows unless one is painting. */
+	private getSelectionSourceLine(point: SelectionPoint, layout = this.currentLayout): string {
+		if (point.frame) return this.frameLine(point, layout);
 		if (point.scrollView && this.currentLayout) {
 			const lines = getScrollContentRows(getScrollViewBox(this.currentLayout, point.scrollView));
 			if (lines) return lines.at(point.row) ?? "";
@@ -1919,8 +1920,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		return this.previousScreen[point.row] ?? "";
 	}
 
-	private getWordSelection(point: SelectionPoint): SelectionRange | undefined {
-		const line = stripTerminalSequences(this.getSelectionSourceLine(point));
+	private getWordSelection(point: SelectionPoint, layout = this.currentLayout): SelectionRange | undefined {
+		const line = stripTerminalSequences(this.getSelectionSourceLine(point, layout));
 		const segments: Array<{ start: number; end: number; selectable: boolean; joiner: boolean }> = [];
 		let start = 0;
 		for (const segment of getWordSegmenter().segment(line)) {
@@ -1956,10 +1957,10 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		};
 	}
 
-	private getLineSelection(point: SelectionPoint): SelectionRange {
+	private getLineSelection(point: SelectionPoint, layout = this.currentLayout): SelectionRange {
 		return {
 			start: { ...point, col: 0 },
-			end: { ...point, col: visibleWidth(this.getSelectionSourceLine(point)), boundary: true },
+			end: { ...point, col: visibleWidth(this.getSelectionSourceLine(point, layout)), boundary: true },
 		};
 	}
 
@@ -1968,12 +1969,15 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.captureVolatileSelection();
 	}
 
-	private setSelectionFocus(point: SelectionPoint): void {
+	private setSelectionFocus(point: SelectionPoint, layout = this.currentLayout): void {
 		if (this.selectionGranularity === "character" || !this.selectionInitialRange) {
 			this.selectionFocus = point;
 			return;
 		}
-		const range = this.selectionGranularity === "word" ? this.getWordSelection(point) : this.getLineSelection(point);
+		const range =
+			this.selectionGranularity === "word"
+				? this.getWordSelection(point, layout)
+				: this.getLineSelection(point, layout);
 		if (!range) return;
 		const initial = this.selectionInitialRange;
 		const targetBeforeInitial = this.compareSelectionPoints(range.start, initial.start) < 0;
@@ -2957,7 +2961,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const point = this.framePoint(anchor.frame.component, pointer.x, pointer.y, layout);
 		if (!point || !this.mapFramePoint(focus)) return;
 		if (focus.row === point.row && focus.col === point.col && focus.boundary === point.boundary) return;
-		this.setSelectionFocus(point);
+		this.setSelectionFocus(point, layout);
 	}
 
 	/** `line` with columns `start` to `end` highlighted, except where one of `overlays` is drawn over them. */
