@@ -285,4 +285,37 @@ describe("client-side encrypted snapshot storage names objects without revealing
 			[],
 		);
 	});
+
+	it("refuses a malformed data object address, which would otherwise be stored under a name holding its digest", async () => {
+		const root = join(tempDir, "store");
+		const store = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(14));
+		const payload = bytes("a chunk under a malformed address");
+		const sha = sha256Bytes(payload);
+		const wrongShard = sha.startsWith("00") ? "01" : "00";
+		const refused = (error: unknown) => error instanceof SnapshotStoreError && error.code === "invalid-key";
+		for (const key of [
+			`data/sha256/${wrongShard}/${sha}`,
+			`data/sha256/${sha.slice(0, 2)}/${sha.slice(0, 63)}`,
+			`data/sha256/${sha.slice(0, 2)}/${sha}0`,
+			`data/sha256/${sha.slice(0, 2)}/${sha.slice(0, 2)}${sha.slice(2).toUpperCase()}`,
+			`data/sha256/${sha.slice(0, 2)}/${sha}/extra`,
+			`data/sha256/${sha}`,
+			`data/keyed/${wrongShard}/${sha}`,
+			`data/keyed/${sha.slice(0, 2)}/${sha}/extra`,
+			"data/other/object",
+		]) {
+			await assert.rejects(
+				() => store.putIfAbsent(key, payload, { sha256: sha, size: payload.byteLength }),
+				refused,
+			);
+			await assert.rejects(() => store.get(key), refused);
+			await assert.rejects(() => store.getToFile(key, join(tempDir, "out.bin")), refused);
+			await assert.rejects(() => store.touch(key), refused);
+			await assert.rejects(() => store.head(key), refused);
+		}
+		assert.deepEqual(
+			(await filesUnder(root)).filter((name) => !name.startsWith(".")),
+			[],
+		);
+	});
 });
