@@ -159,12 +159,12 @@ describe("CachedSnapshotObjectStore and EncryptedSnapshotObjectStore", () => {
 		await encrypted.putIfAbsent(mKey, mBytes, { sha256: mHash, size: mBytes.byteLength });
 		assert.deepEqual(await encrypted.get(mKey, { expectedSha256: mHash }), mBytes);
 
-		// A wrong key finds no data object (it names objects differently) and fails with corrupt on a manifest
+		// A wrong key finds no data object (it names objects differently) and is refused as a setting on a manifest
 		const wrongKey = new EncryptedSnapshotObjectStore(origin, new Uint8Array(randomBytes(32)));
 		assert.equal(await wrongKey.get(key, { expectedSha256: hash }), undefined);
 		await assert.rejects(
 			() => wrongKey.get(mKey, { expectedSha256: mHash }),
-			(err: unknown) => err instanceof SnapshotStoreError && err.code === "corrupt",
+			(err: unknown) => err instanceof SnapshotStoreError && err.code === "invalid-setting",
 		);
 
 		// getToFile decrypts & verifies cleanly

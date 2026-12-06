@@ -546,6 +546,7 @@ To encrypt snapshot data chunks, manifests, and prepared base descriptors (`base
 1. Generate a 256-bit key and save it with owner-only permissions. On Linux and macOS, Atomic reads the key file only when it's a regular file you own with mode `0600`, not a link. It checks the mode and owner, not ACLs: on macOS, an ACL can still let others read a `0600` file, so check with `ls -le` that the file has none, and remove any with `chmod -N`:
 
    ```bash
+   mkdir -p ~/.atomic/agent
    openssl rand -base64 32 > ~/.atomic/agent/snapshot.key
    chmod 600 ~/.atomic/agent/snapshot.key
    ```
@@ -602,6 +603,12 @@ When client-side encryption is requested and Atomic can't apply it, Atomic store
 - A key is set while the mode is `"sse"`, so the key would go unused.
 
 A store whose base descriptors or snapshots were written without client-side encryption can't be read with it: Atomic refuses those plaintext objects with no fallback. Use a new storage prefix when you turn client-side encryption on. See [What stays visible with client-side encryption](#what-stays-visible-with-client-side-encryption) for what remains readable in storage and on local disk.
+
+Reading an encrypted store with the wrong encryption setting also stops with `invalid-setting`, and nothing is changed in storage:
+
+- **Another key:** the message names the key ID the object was written with and the key ID of the key you set, for example `was encrypted with the key whose key ID is 3f9c2a7b1e4d8c06, but this storage was opened with the key whose key ID is a1b2c3d4e5f60718`. A key ID identifies a key without revealing it. Set the key the storage was written with.
+- **No key:** the message says the storage is encrypted with client-side encryption, names its key ID, and says that snapshot encryption isn't on. Set `snapshots.encryption.mode` to `"aes-256-gcm"` with the key the storage was written with.
+- **Storage written by an earlier Atomic build:** the message says so. Point `snapshots.storage` at a new location, or empty this one, and save again.
 
 <Warning>
 If you lose the client-side encryption key, existing encrypted snapshots can't be decrypted. Back up the key in a secret manager before enabling `aes-256-gcm`.

@@ -616,6 +616,26 @@ function corruptManifestError(
 	});
 }
 
+/**
+ * Refuses a manifest that client-side encryption wrote, read by a store opened without it: a setting to change, not
+ * damage. Names the key ID the manifest was written with when it says one.
+ */
+function refuseEncryptedManifest(raw: Uint8Array, storageUrl: string): void {
+	const magic = new TextDecoder().decode(raw.subarray(0, 6));
+	if (magic !== "ATENC2" && magic !== "ATENC1") return;
+	const keyId =
+		magic === "ATENC2" && raw.byteLength >= 16 ? Buffer.from(raw.subarray(8, 16)).toString("hex") : undefined;
+	throw new SnapshotError({
+		code: "invalid-setting",
+		message:
+			`Snapshot storage ${storageUrl} is encrypted with client-side encryption` +
+			`${keyId === undefined ? "" : ` (key ID ${keyId})`}, but snapshot encryption isn't on here. ` +
+			'Set snapshots.encryption.mode to "aes-256-gcm" with the key it was written with, from ' +
+			"ATOMIC_SNAPSHOTS_ENCRYPTION_KEY or snapshots.encryption.keyFile.",
+		retryable: false,
+	});
+}
+
 /** Loads and strictly validates a v3 chunked disk-image manifest from storage (verifying SHA-256, hashes, keys, and bounds). */
 export async function loadImageManifestV3(
 	store: SnapshotObjectStore,
@@ -645,6 +665,11 @@ export async function loadImageManifestV3(
 	} catch (error) {
 		if (error instanceof SnapshotError) throw error;
 		if (isSnapshotStoreError(error) && error.code === "corrupt") {
+			// Read without encryption, an encrypted manifest fails its checksum: say which setting to change instead.
+			const stored = await store
+				.get(manifestObjectKey(snapshotId), { expectedSha256: null, signal })
+				.catch(() => undefined);
+			if (stored !== undefined) refuseEncryptedManifest(stored, store.url);
 			throw corruptManifestError(
 				snapshotId,
 				context,
@@ -657,6 +682,7 @@ export async function loadImageManifestV3(
 	if (!raw) {
 		throw corruptManifestError(snapshotId, context, "its manifest is missing from storage");
 	}
+	refuseEncryptedManifest(raw, store.url);
 	let parsed: Partial<BlockdiffImageManifestV3>;
 	try {
 		parsed = JSON.parse(new TextDecoder().decode(raw)) as Partial<BlockdiffImageManifestV3>;
