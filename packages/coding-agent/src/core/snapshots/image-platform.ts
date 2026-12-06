@@ -3587,8 +3587,12 @@ export async function withQuiescedImage<T>(
 }
 
 /** The command that mounts the worktree's own image at its folder again. */
-function mountAgainCommand(context: { readonly chain: string; readonly mountPoint: string }): string {
-	return `\`atomic snapshots restore --chain ${quoteShellWord(context.chain)} --into ${quoteShellWord(context.mountPoint)}\``;
+function mountAgainCommand(context: {
+	readonly chain: string;
+	readonly restoreChain?: string;
+	readonly mountPoint: string;
+}): string {
+	return `\`atomic snapshots restore --chain ${quoteShellWord(context.restoreChain ?? context.chain)} --into ${quoteShellWord(context.mountPoint)}\``;
 }
 
 /**
@@ -3599,6 +3603,7 @@ export function worktreeNotMountedMessage(context: {
 	readonly mountPoint: string;
 	readonly imagePath: string;
 	readonly chain: string;
+	readonly restoreChain?: string;
 }): string {
 	return (
 		`The worktree at "${context.mountPoint}" isn't mounted: a save that released it or a session that closed with a save ` +

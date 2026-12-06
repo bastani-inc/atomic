@@ -7,6 +7,7 @@ import {
 	initSnapshotWorktree,
 	isSnapshotError,
 	platformImageFormat,
+	quoteShellWord,
 	readChainMarker,
 	readRestoreMarker,
 	resolveWorktreeStateDir,
@@ -71,7 +72,8 @@ describe("restore re-checks the worktree right before replacing it", () => {
 		const stateDir = await stateDirOf(env.sandbox, mountB);
 		const message =
 			`Local worktree image "${woke.imagePath}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged. ` +
-			"Run `atomic snapshots fork --new-chain` to save local edits on a new chain, or `atomic snapshots restore --force` (force: true) to discard local edits and restore.";
+			`Run \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(mountB)}\` to save local edits on a new chain, ` +
+			`or \`atomic snapshots restore --chain ${CHAIN} --into ${quoteShellWord(mountB)} --force\` (force: true) to discard local edits and restore.`;
 
 		await assert.rejects(
 			restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common }),

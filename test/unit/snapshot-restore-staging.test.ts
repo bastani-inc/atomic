@@ -12,9 +12,11 @@ import {
 import { dirname, join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
+	forkSnapshot,
 	initSnapshotWorktree,
 	isSnapshotError,
 	listSnapshotGenerations,
+	quoteShellWord,
 	readChainMarker,
 	readRestoreMarker,
 	resolveWorktreeStateDir,
@@ -299,24 +301,36 @@ describe("restore protects local work", () => {
 
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		writeImageBlock(woke.imagePath, BLOCK * 8, 0xdd);
-		// Detached: nothing records its files, so its image file decides.
+		// Detached: nothing records its files, so its image file decides. The refusal mounts it again.
 		env.mock.mounted.delete(mountB);
-		const keep = `Local worktree image "${woke.imagePath}" has unsaved changes or belongs to another state; keeping local files unchanged. Run \`atomic snapshots fork --new-chain\` to save local edits on a new chain, or \`atomic snapshots restore --force\` (force: true) to discard local edits and restore.`;
+		const advice =
+			`Run \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(mountB)}\` to save local edits on a new chain, ` +
+			`or \`atomic snapshots restore --chain ${CHAIN} --into ${quoteShellWord(mountB)} --force\` (force: true) to discard local edits and restore.`;
+		let headSaved = "";
 
-		await assert.rejects(
-			restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common }),
-			(error) =>
-				isSnapshotError(error) &&
+		await assert.rejects(restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common }), (error) => {
+			if (!isSnapshotError(error)) return false;
+			headSaved = error.headUpdatedAt ?? "";
+			return (
 				error.code === "chain-conflict" &&
 				error.conflict === "head-advanced" &&
 				error.headGeneration === 2 &&
 				error.expectedGeneration === 1 &&
-				error.message === keep,
-		);
+				error.message ===
+					`Mounted the worktree at "${mountB}" again from its image "${woke.imagePath}", with its unsaved changes; nothing was restored. ` +
+						`Chain "${CHAIN}" moved on to generation 2 (saved ${headSaved} from another worktree or machine) since this worktree's generation 1. ${advice}`
+			);
+		});
 		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 8), Buffer.alloc(BLOCK, 0xdd));
 
 		const kept = await restoreSnapshotInternal({ cwd: mountB, chain: CHAIN, allowOverwrite: false, ...env.common });
-		assert.deepEqual(kept, { status: "conversation-only", why: "kept", message: keep });
+		assert.deepEqual(kept, {
+			status: "conversation-only",
+			why: "kept",
+			message:
+				`Local worktree image "${woke.imagePath}" has unsaved changes or belongs to another state; keeping local files unchanged. ` +
+				`Chain "${CHAIN}" moved on to generation 2 (saved ${headSaved} from another worktree or machine) since this worktree's generation 1. ${advice}`,
+		});
 		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 8), Buffer.alloc(BLOCK, 0xdd));
 
 		const forced = await restoreSnapshot({ cwd: mountB, chain: CHAIN, force: true, ...env.common });
@@ -325,6 +339,45 @@ describe("restore protects local work", () => {
 		assert.equal(forced.generation, 2);
 		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 8), Buffer.alloc(BLOCK, 0));
 		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 7), Buffer.alloc(BLOCK, 0xcc));
+	});
+
+	test("mounts a detached worktree again with its unsaved changes when its chain moved on, and a fork onto a new chain saves them", async () => {
+		const env = await savedChain();
+		const mountB = env.sandbox.mount("b");
+		const woke = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
+		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		// Another worktree saves generation 2 while this one has unsaved changes and its image is detached, as after a
+		// save stopped while it had the image detached.
+		writeImageBlock(env.imageA, BLOCK * 7, 0xcc);
+		assert.equal((await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common })).saved, true);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		writeImageBlock(woke.imagePath, BLOCK * 8, 0xdd);
+		env.mock.mounted.delete(mountB);
+
+		let headSaved = "";
+		await assert.rejects(restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common }), (error) => {
+			if (!isSnapshotError(error)) return false;
+			headSaved = error.headUpdatedAt ?? "";
+			return (
+				error.code === "chain-conflict" &&
+				error.conflict === "head-advanced" &&
+				error.message ===
+					`Mounted the worktree at "${mountB}" again from its image "${woke.imagePath}", with its unsaved changes; nothing was restored. ` +
+						`Chain "${CHAIN}" moved on to generation 2 (saved ${headSaved} from another worktree or machine) since this worktree's generation 1. ` +
+						`Run \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(mountB)}\` to save local edits on a new chain, ` +
+						`or \`atomic snapshots restore --chain ${CHAIN} --into ${quoteShellWord(mountB)} --force\` (force: true) to discard local edits and restore.`
+			);
+		});
+		assert.equal(env.mock.mounted.get(mountB), woke.imagePath);
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 8), Buffer.alloc(BLOCK, 0xdd));
+
+		const forked = await forkSnapshot({ cwd: mountB, newChain: true, ...env.common });
+		assert.equal(forked.generation, 1);
+		const mountC = env.sandbox.mount("c");
+		const fresh = await restoreSnapshot({ cwd: mountC, chain: forked.chain, ...env.common });
+		if (fresh.status !== "restored") throw new Error(`unexpected ${fresh.status}`);
+		assert.deepEqual(readImageSlice(fresh.imagePath, BLOCK * 8), Buffer.alloc(BLOCK, 0xdd));
+		assert.deepEqual(readImageSlice(fresh.imagePath, BLOCK * 7), Buffer.alloc(BLOCK, 0));
 	});
 
 	test("moves a clean worktree that is behind to the newest generation without force", async () => {

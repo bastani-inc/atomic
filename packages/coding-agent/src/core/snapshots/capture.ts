@@ -2299,6 +2299,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						mountPoint,
 						format,
 						chain,
+						...(localMarker !== undefined && localMarker.chain !== chain
+							? { restoreChain: localMarker.chain }
+							: {}),
 						generation: nextGenNumber,
 						baseId: baseRef.baseId,
 						...(options.force ? { force: true } : {}),
