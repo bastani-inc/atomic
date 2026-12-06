@@ -143,7 +143,7 @@ class RemoteComponent implements Component {
 		readonly resolve: (handled: boolean | undefined) => void;
 	}[] = [];
 	private wheel: { readonly accelerator: WheelScrollAccelerator; readonly lines: number | "auto" } | undefined;
-	private scrollbarHideTimer: ReturnType<typeof setTimeout> | undefined;
+	private scrollbarHideTimer: LongTimeout | undefined;
 	private scrollbarHideAt: number | undefined;
 
 	private readonly componentId: string;
@@ -425,8 +425,8 @@ class RemoteComponent implements Component {
 		const hidesAt = this.disposed ? undefined : this.held.scrollbarHidesAt();
 		if (hidesAt === undefined || hidesAt === this.scrollbarHideAt) return;
 		this.scrollbarHideAt = hidesAt;
-		clearTimeout(this.scrollbarHideTimer);
-		this.scrollbarHideTimer = setTimeout(
+		this.scrollbarHideTimer?.clear();
+		this.scrollbarHideTimer = setLongTimeout(
 			() => {
 				this.scrollbarHideTimer = undefined;
 				this.scrollbarHideAt = undefined;
@@ -806,7 +806,7 @@ class RemoteComponent implements Component {
 		this.cancelUpToInputId = 0;
 		this.inFlightClicks.clear();
 		this.hiddenTimer?.clear();
-		clearTimeout(this.scrollbarHideTimer);
+		this.scrollbarHideTimer?.clear();
 		for (const requestId of [...this.pendingInputs.keys()]) this.resolveInput(requestId, undefined);
 		if (notifyEngine)
 			this.runtime.sendEngineCommand({ type: "engine_custom_dispose", componentId: this.componentId });
