@@ -1578,12 +1578,15 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 
 		/**
 		 * Whether the worktree holds what `marker` recorded: its backing image is untouched since, or (when the image
-		 * file moved, as a pause, a detach and mount, or the file system's own writes move it) its files match.
+		 * file moved, as a pause, a detach and mount, or the file system's own writes move it, or when the marker recorded
+		 * no stamp) its files match the listing it recorded. With neither, it isn't known to be unchanged.
 		 */
 		const unchangedSince = async (marker: WorktreeChainMarker): Promise<boolean> => {
-			if (marker.imageStamp === undefined) return true;
-			const liveStamp = await readBackingFileStamp(marker.imagePath).catch(() => undefined);
-			if (liveStamp !== undefined && backingFileUnchanged(marker.imageStamp, liveStamp)) return true;
+			// A marker that recorded no image stamp proves nothing by itself: only a matching listing says unchanged.
+			if (marker.imageStamp !== undefined) {
+				const liveStamp = await readBackingFileStamp(marker.imagePath).catch(() => undefined);
+				if (liveStamp !== undefined && backingFileUnchanged(marker.imageStamp, liveStamp)) return true;
+			}
 			const controller = resolveMountController({
 				mountController: options.snapshots?.mountController,
 				mountHelper: config.mountHelper,

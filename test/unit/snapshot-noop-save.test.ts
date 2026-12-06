@@ -25,6 +25,11 @@ import {
 	snapshotHead,
 } from "@bastani/atomic";
 import { afterEach, describe, test, vi } from "vitest";
+import {
+	readChainMarker,
+	resolveWorktreeStateDir,
+	writeChainMarker,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { CHANGE_TIME_MARGIN_MS } from "../../packages/coding-agent/src/core/snapshots/worktree-changes.js";
 
 const tempDirs: string[] = [];
@@ -206,6 +211,22 @@ describe("a save with no changes since the last one", () => {
 		assert.equal((await wt.head()).saved, true);
 
 		wt.edit("notes.txt", 0xa3, 2 * 1024 * 1024);
+		assert.equal((await wt.head()).saved, false);
+	});
+
+	test("a worktree whose record holds no image stamp and no file list isn't called saved", async () => {
+		const { controller } = churningController();
+		const wt = await worktree(controller);
+		wt.edit("notes.txt", 0xa4, 2 * 1024 * 1024);
+		const saved = await wt.save();
+		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir, wt.mountPoint);
+		const marker = await readChainMarker(stateDir);
+		assert.ok(marker, "the save recorded the worktree's chain");
+		const { imageStamp: _stamp, worktreeListingDigest: _listing, ...withoutEvidence } = marker;
+		await writeChainMarker(stateDir, withoutEvidence);
+
+		wt.edit("notes.txt", 0xa5, 2 * 1024 * 1024);
 		assert.equal((await wt.head()).saved, false);
 	});
 
