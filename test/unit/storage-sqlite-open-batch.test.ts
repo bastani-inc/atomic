@@ -169,8 +169,16 @@ test("concurrent sibling opens on the same SQLite handle each commit their own s
 	assert.equal(read.status, "missing");
 });
 
-test("a polling opener sees another host's batched commit and finishes with zero write locks (#6709)", async () => {
-	const path = tempDbPath("poll-done.sqlite");
+/**
+ * Opens a broker on a second connection while another opener's batched setup holds the write lock. `beforeTry` runs
+ * before each of the second opener's `tryMaintenance` calls after the first, `afterMiss` after each one it loses.
+ */
+async function openBehindWinner(
+	name: string,
+	hooks: { beforeTry?: (call: number) => Promise<void>; afterMiss?: () => Promise<void> },
+	whileHolding: (release: () => Promise<void>) => Promise<void>,
+): Promise<{ secondLocks: number; tryMaintenanceMisses: number; schemaVersions: { winner: number; after: number } }> {
+	const path = tempDbPath(name);
 	const secondDb = await openNodeSqliteDatabase(path);
 	cleanups.push(() => secondDb.close());
 
@@ -199,14 +207,19 @@ test("a polling opener sees another host's batched commit and finishes with zero
 	const winnerOpen = openIntercomBrokerState({ openDatabase: () => openNodeSqliteDatabase(path) });
 	await lockHeld;
 
-	// Second connection opens a broker while winner holds the write lock: tryMaintenance returns false and polls.
 	let secondLocks = 0;
 	let tryMaintenanceMisses = 0;
+	let calls = 0;
 	const origTryMaintenance = secondDb.tryMaintenance!.bind(secondDb);
 	secondDb.tryMaintenance = async (callback) => {
+		calls += 1;
+		if (calls > 1) await hooks.beforeTry?.(calls);
 		const won = await origTryMaintenance(callback);
 		if (won) secondLocks += 1;
-		else tryMaintenanceMisses += 1;
+		else {
+			tryMaintenanceMisses += 1;
+			await hooks.afterMiss?.();
+		}
 		return won;
 	};
 	const origTx = secondDb.transaction.bind(secondDb);
@@ -216,8 +229,7 @@ test("a polling opener sees another host's batched commit and finishes with zero
 	}) as SqliteDatabase["transaction"];
 
 	// The opener polls for a commit until `performance.now()` passes its bound, then waits for the lock in a transaction.
-	// Its clock stands still here, so the winner's commit lands within the bound however slowly a loaded machine runs
-	// either connection; the next test covers an opener whose bound runs out.
+	// Its clock stands still here, so its bound never runs out; a later test covers an opener whose bound runs out.
 	vi.useFakeTimers({ toFake: ["performance"] });
 	cleanups.push(() => {
 		vi.useRealTimers();
@@ -225,18 +237,60 @@ test("a polling opener sees another host's batched commit and finishes with zero
 	const secondOpen = openIntercomBrokerState({ openDatabase: async () => secondDb });
 	while (tryMaintenanceMisses === 0) await new Promise((resolve) => setTimeout(resolve, 10));
 
-	// Release winner to commit all broker tables + stamps atomically; polling opener finishes with 0 write locks.
-	releaseWinnerCommit();
-	const winner = await winnerOpen;
-	await winner.bus.close();
-	await winner.state.close();
+	let winnerVersion = -1;
+	await whileHolding(async () => {
+		// Release the winner to commit all broker tables + stamps atomically.
+		releaseWinnerCommit();
+		const winner = await winnerOpen;
+		winnerVersion = Number((await secondDb.get("PRAGMA schema_version"))?.schema_version);
+		await winner.bus.close();
+		await winner.state.close();
+	});
 
 	const second = await secondOpen;
 	vi.useRealTimers();
-	assert.equal(secondLocks, 0, "polling opener took no write lock once winner committed");
-	assert.ok(tryMaintenanceMisses >= 1);
+	const after = Number((await secondDb.get("PRAGMA schema_version"))?.schema_version);
 	await second.bus.close();
 	await second.state.close();
+	return { secondLocks, tryMaintenanceMisses, schemaVersions: { winner: winnerVersion, after } };
+}
+
+test("a polling opener sees another host's batched commit and finishes with zero write locks (#6709)", async () => {
+	// The winner commits while the polling opener waits between polls: the opener's next look finds the setup done.
+	const committed = Promise.withResolvers<void>();
+	const result = await openBehindWinner(
+		"poll-done.sqlite",
+		{ afterMiss: () => committed.promise },
+		async (release) => {
+			await release();
+			committed.resolve();
+		},
+	);
+	assert.equal(result.secondLocks, 0, "polling opener took no write lock once winner committed");
+	assert.ok(result.tryMaintenanceMisses >= 1);
+});
+
+test("a polling opener whose next try comes just after another host's batched commit takes the lock once and changes no schema (#6709)", async () => {
+	// The opener looked, found the setup not done yet, and is about to try again when the winner commits: nothing tells
+	// a look from a try apart, so its try takes the now free lock. Its batch then finds every setup done.
+	const aboutToTry = Promise.withResolvers<void>();
+	const committed = Promise.withResolvers<void>();
+	const result = await openBehindWinner(
+		"poll-after-commit.sqlite",
+		{
+			beforeTry: async () => {
+				aboutToTry.resolve();
+				await committed.promise;
+			},
+		},
+		async (release) => {
+			await aboutToTry.promise;
+			await release();
+			committed.resolve();
+		},
+	);
+	assert.equal(result.secondLocks, 1);
+	assert.equal(result.schemaVersions.after, result.schemaVersions.winner, "the late batch created or altered nothing");
 });
 
 test("an opener falls back from tryMaintenance polling to a waiting transaction when an unrelated writer holds the lock (#6709)", async () => {

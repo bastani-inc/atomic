@@ -886,6 +886,8 @@ Refresh provider model catalogs and return the updated catalog plus any per-prov
 
 All options (`timeoutMs`, `force`, `allowNetwork`) are optional.
 
+When another refresh of the session's models replaces a provider's read before it finishes, as registering a provider does, Atomic reads that provider again, up to 3 times in all, so `errors` lists only reads that failed.
+
 Response:
 
 ```json
@@ -1931,7 +1933,7 @@ Response:
 
 #### set_session_name
 
-Set a display name for the current session. Empty or whitespace-only names fail with `"Session name cannot be empty"`.
+Set a display name for the current session. Empty or whitespace-only names fail with `"Session name cannot be empty"`. Setting the name the session already has succeeds and saves nothing.
 
 ```json
 {"type": "set_session_name", "name": "my-feature-work"}

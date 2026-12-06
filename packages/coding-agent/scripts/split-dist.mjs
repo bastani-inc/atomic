@@ -24,7 +24,7 @@
  * Source maps chain to the TypeScript sources through the compiled files' maps.
  */
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import { dirname, isAbsolute, join, posix, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -62,6 +62,15 @@ const dist = join(packageDir, "dist");
 const sourceDir = join(packageDir, "src");
 const compiledFromSource = (path) =>
 	!path.startsWith(`${SHARED_DIRECTORY}/`) && existsSync(join(sourceDir, path.replace(/\.js$/, ".ts")));
+/**
+ * Whether this package has module `path` (in `dist`). With the sources here, they decide: an earlier build of other
+ * sources may have left a file in `dist`. A copy of the built package without its sources, as `npm pack` splits a copy
+ * again, has only the files the build left and the split's saved copies to go by.
+ */
+const keptModule = (path) =>
+	existsSync(sourceDir)
+		? compiledFromSource(path)
+		: existsSync(join(dist, path)) || existsSync(join(COMPILED_ENTRIES, path));
 /** The entries that are bundled: the bin, `main.js` (which the CLI imports), and the SDK's other export paths. */
 const BUNDLED_ENTRIES = ["cli", "main", "index", "rpc-entry"];
 /**
@@ -316,10 +325,16 @@ const restoreCompiled = (path) => {
 	for (const suffix of ["", ".map"])
 		if (existsSync(`${saved}${suffix}`)) writeFileSync(join(dist, `${path}${suffix}`), readFileSync(`${saved}${suffix}`));
 };
+/** Where the build state is, and why it may not describe `dist`, for the errors below. */
+const stateWhere = () =>
+	`packages/coding-agent/node_modules/.cache/atomic-split-dist${savedState === undefined ? ", which is gone, as after `npm ci`" : ""}`;
+/** What fixes a `dist` the split cannot split again. */
+const REBUILD =
+	"Run `npm run build` from the repository root: it removes packages/coding-agent/dist and builds it from the sources.";
 /** The error for `dist/<path>` holding an earlier split's output when the compiled code it came from is gone. */
 const staleSplit = (path) =>
 	new Error(
-		`split-dist: dist/${path} is an earlier split's output, and the compiled code it was split from is gone, as after a fresh \`npm ci\`; run \`npm run build\` to compile and split again`,
+		`split-dist: dist/${path} holds an earlier split's output, not compiled code, and the build state (${stateWhere()}) has no compiled copy of it. Splitting it again would bundle that output instead of the package's code. ${REBUILD}`,
 	);
 /** `dist/<path>` as compiled, also where an earlier split overwrote or removed it. */
 const compiledSource = (path) => {
@@ -327,7 +342,9 @@ const compiledSource = (path) => {
 	if (!existsSync(join(dist, path))) {
 		const saved = join(COMPILED_ENTRIES, path);
 		if (!existsSync(saved))
-			throw new Error(`split-dist: dist/${path} is missing and no earlier split saved it; run \`npm run build\` to compile and split again`);
+			throw new Error(
+				`split-dist: dist/${path} is missing, and the build state (${stateWhere()}) has no compiled copy of it. ${REBUILD}`,
+			);
 		return readFileSync(saved, "utf8");
 	}
 	if (!writtenBySplit(entry)) {
@@ -462,7 +479,7 @@ for (const record of releaseRecords) {
 			continue;
 		}
 		const path = compiledFromSource(recorded) ? recorded : moduleOfPath(recorded);
-		if (!compiledFromSource(path) && !existsSync(join(dist, path))) {
+		if (!keptModule(path)) {
 			if (!retiredAtomicModules.has(path) && !retiredAtomicModules.has(recorded))
 				throw new Error(
 					`split-dist: ${record.version} imports dist/${recorded} on demand, and no module of this package compiles to ${path === recorded ? "it" : `dist/${path}`}; keep a module at that path or declare dist/${path} in in-place-update/retired.json`,
@@ -573,6 +590,12 @@ const releasedSharedStems = new Set(
 		.map(({ path }) => new RegExp(`^${SHARED_DIRECTORY}/([^/]+)-[A-Z2-7]{8}\\.js$`).exec(path)?.[1])
 		.filter((stem) => stem !== undefined),
 );
+
+// The bundler reads each module from its file in `dist`, as after a full compile: a module an earlier split removed,
+// which tsc did not emit again, goes back there from the copy that split kept. The bundler takes a module's package type
+// from its file, so a module it read only from the kept copy came out with other interop code than a full build gives
+// it, such as `__toESM(require_ignore())` for `__toESM(require_ignore(), 1)`.
+for (const path of bundledVisited) restoreCompiled(path);
 
 const bundle = await rolldown({
 	cwd: packageDir,
@@ -1289,6 +1312,18 @@ for (const path of stubs) {
 	writeGateFile(`${path}.map`, emptyMap(base));
 }
 mkdirSync(STATE_DIRECTORY, { recursive: true });
+// The shared files are this split's alone: one an earlier split wrote that this one did not (its chunks were named
+// for other code) goes, so a split over an earlier build leaves the files a split of a clean `dist` does.
+const sharedWritten = new Set([
+	...outputFiles.map((file) => toPosix(relative(dist, file.path))),
+	...compatFiles.map((file) => file.path),
+	...Object.keys(gateFiles),
+]);
+const sharedDirectory = join(dist, SHARED_DIRECTORY);
+for (const file of existsSync(sharedDirectory) ? readdirSync(sharedDirectory, { recursive: true }) : []) {
+	const path = `${SHARED_DIRECTORY}/${String(file).split(sep).join("/")}`;
+	if (!sharedWritten.has(path) && !statSync(join(dist, path)).isDirectory()) rmSync(join(dist, path), { force: true });
+}
 writeFileSync(
 	STATE_FILE,
 	JSON.stringify({

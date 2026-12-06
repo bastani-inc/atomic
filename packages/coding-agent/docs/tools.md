@@ -72,7 +72,9 @@ The following table shows where to configure active tools:
 `read` supports two mutually exclusive call modes:
 
 - **Read a target:** Pass `path` (required), plus optional `wait` (used only for `history://` URLs; ignored for local files, directories, archives, SQLite, and web URLs).
-- **Wait on a background history read:** Pass only `action: "wait"`, `id` (the task ID returned earlier, such as `"history-3"`), and optional `budgetMs` (milliseconds; omit for the default 10-second wait, or pass `0` to check immediately). Don't combine `action: "wait"` with `path` or `wait`. This wait observes only `history-N` tasks from a `history://` read or search that continued in the background. To wait for a shell command use [`bash`](#bash), and to wait for a subagent use [`subagent`](/subagents).
+- **Wait on a background history read:** Pass `action: "wait"`, `id` (the task ID returned earlier, such as `"history-3"`), and optional `budgetMs` (milliseconds; omit for the default 10-second wait, or pass `0` to check immediately). A wait ignores `path` and `wait`. This wait observes only `history-N` tasks from a `history://` read or search that continued in the background. To wait for a shell command use [`bash`](#bash), and to wait for a subagent use [`subagent`](/subagents).
+
+`read` tells the two modes apart the way [`bash`](#bash) does. A task ID that isn't a `history-N` ID never turns a read into a wait.
 
 The following call reads lines 10 through 40 of a local file:
 
@@ -95,16 +97,16 @@ The following call starts a background history read and returns a task ID immedi
 { "path": "history://sessions/019f6a2e", "wait": { "kind": "background" } }
 ```
 
-The following call waits up to 15 seconds on a running history task:
+The following call waits up to 15 seconds on a running history task. Replace `TASK_ID` with the task ID the read returned, such as `history-3`:
 
 ```json
-{ "action": "wait", "id": "history-3", "budgetMs": 15000 }
+{ "action": "wait", "id": "TASK_ID", "budgetMs": 15000 }
 ```
 
 When you read a past session, leaving out `wait` or using `wait: { kind: "foreground" }` waits up to 10 seconds by default. If the read takes longer, it keeps running and returns a task ID. Use `wait: { kind: "background" }` to get a task ID right away, or `wait: { budgetMs: 5000 }` to wait up to five seconds (string decimals such as `"5000"` also work). Passing `null` for optional fields is the same as leaving them out.
 
 <Note>
-Background `history-N` tasks are process-local: unlike shell tasks, they don't appear in `/tasks`, and they cancel without a completion notice if the session closes or `/reload` runs. See [Slow history searches](/sessions#slow-history-searches) and [Background tasks](/background-tasks).
+Background `history-N` tasks are process-local: unlike shell tasks, they don't appear in `/tasks`, and they cancel without a completion notice if the session closes or `/reload` runs. `/reload` also stops the session's background shells. See [Slow history searches](/sessions#slow-history-searches) and [Background tasks](/background-tasks).
 </Note>
 
 Reading a directory returns a depth-2 tree sorted by most-recent modification time (with sizes and ages). It prunes `.git` and `node_modules` and caps each child directory at 12 entries while preserving the oldest shown entry with an elision marker.
@@ -277,7 +279,13 @@ Extensions and SDK integrations can branch on the [edit error codes](#edit-and-w
 `bash` runs shell commands in the workspace and observes or waits on background shell tasks. It supports two mutually exclusive call modes:
 
 - **Run a command:** Pass `command` (required) with optional `cwd`, `env`, `timeout`, `wait`, `pty`, and `heartbeatMs`.
-- **Wait on a command that continued in the background:** Pass only `action: "wait"`, `id` (the shell task ID, such as `"task-1-0-3"`), and optional `budgetMs`. Leave out `timeout`, `wait`, and other command fields.
+- **Wait on a command that continued in the background:** Pass `action: "wait"`, `id` (the shell task ID, such as `"task-1-0-3"`), and optional `budgetMs`. A wait ignores `timeout`, `wait`, and the other command fields.
+
+Atomic tells the two modes apart by what a call names, not by `action` alone:
+
+- A call with `command` and no task ID runs the command. Atomic ignores a stray `action: "wait"`, an empty `id`, and a valid `budgetMs`, which some models send because their provider makes every field required. Any other `action`, an `id` that isn't a string, or an invalid `budgetMs` refuses the call, and the error shows the call to send.
+- A call with a task ID and no `command` waits, even without `action`. A call with `action: "wait"` and a task ID also waits when it carries `command` or other command fields, and Atomic ignores those fields.
+- A call with both `command` and a task ID but no `action: "wait"` is refused. The error shows the corrected call for each mode, using the call's own values, such as `bash({ command: "npm test" })` and `bash({ action: "wait", id: "task-1-0-3" })`.
 
 The following call runs a test suite and waits up to 30 seconds before yielding:
 
@@ -291,10 +299,10 @@ The following call starts a dev server in the background immediately:
 { "command": "npm run dev", "wait": { "kind": "background" } }
 ```
 
-The following call waits up to 15 seconds for more output from a background shell task:
+The following call waits up to 15 seconds for more output from a background shell task. Replace `TASK_ID` with the task ID the command returned, such as `task-1-0-3`:
 
 ```json
-{ "action": "wait", "id": "task-1-0-3", "budgetMs": 15000 }
+{ "action": "wait", "id": "TASK_ID", "budgetMs": 15000 }
 ```
 
 Keep the following execution, observation, and output rules in mind:
@@ -372,8 +380,10 @@ Entries in `paths` can be files, directories (including filesystem roots), globs
 
 `search` searches file and resource contents with a regular expression and can observe background `history://` searches using the same `wait` and `action: "wait"` model as `bash` and `read`. It supports two mutually exclusive call modes:
 
-- **Search contents:** Pass `pattern` (required), plus optional `paths` (string or string array; omitted or empty searches `.`), `i` (boolean), `case` (boolean), `gitignore` (default `true`), `skip` (non-negative integer or `null`, floored; ignored in single-file mode), and `wait` (used when `paths` includes a `history://` URL). Atomic searches hidden files by default.
-- **Wait on a background history search:** Pass only `action: "wait"`, `id` (such as `"history-3"`), and optional `budgetMs` (omit for the default 10-second wait, or pass `0` to check immediately). Don't combine `action: "wait"` with search fields (`pattern`, `paths`, `i`, `case`, `gitignore`, `skip`, or `wait`). Like a `read` wait, it observes only `history-N` tasks.
+- **Search contents:** Pass `pattern` (required), plus optional `paths` (string or string array; omitted or empty searches `.`), `i` (boolean; `true` matches regardless of case), `gitignore` (default `true`), `skip` (non-negative integer or `null`, floored; ignored in single-file mode), and `wait` (used when `paths` includes a `history://` URL). Atomic searches hidden files by default.
+- **Wait on a background history search:** Pass `action: "wait"`, `id` (such as `"history-3"`), and optional `budgetMs` (omit for the default 10-second wait, or pass `0` to check immediately). A wait ignores the search fields (`pattern`, `paths`, `i`, `gitignore`, `skip`, and `wait`). Like a `read` wait, it observes only `history-N` tasks.
+
+`search` tells the two modes apart the way [`bash`](#bash) does: `pattern` with no `history-N` task ID searches, and a task ID with no `pattern` (or with `action: "wait"`) waits. A call with `pattern` and a task ID but no `action: "wait"` is refused with both corrected calls.
 
 The following call searches past sessions for a pattern with the default 10-second wait:
 
@@ -391,10 +401,10 @@ The following call starts a background history search immediately:
 }
 ```
 
-The following call waits up to 15 seconds on a running history search:
+The following call waits up to 15 seconds on a running history search. Replace `TASK_ID` with the task ID the search returned:
 
 ```json
-{ "action": "wait", "id": "history-3", "budgetMs": 15000 }
+{ "action": "wait", "id": "TASK_ID", "budgetMs": 15000 }
 ```
 
 Keep the following `search` limits and matching rules in mind:

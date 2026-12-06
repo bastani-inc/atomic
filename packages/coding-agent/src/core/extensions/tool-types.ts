@@ -28,7 +28,10 @@ export interface ToolRenderContext<TState = unknown, TArgs = unknown> extends Ke
 	toolCallId: string;
 	/** Invalidate just this tool execution component for redraw. */
 	invalidate: () => void;
-	/** Previously returned component for this render slot, if any. */
+	/**
+	 * Previously returned component for this render slot, if any, to reuse during this call. The context forgets it
+	 * once the call returns, so a component that keeps the context does not keep the ones drawn before it.
+	 */
 	lastComponent: Component | undefined;
 	/** Shared renderer state for this tool row. Initialized by tool-execution.ts. */
 	state: TState;

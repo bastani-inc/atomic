@@ -1,6 +1,14 @@
 import { Worker } from "node:worker_threads";
 import { setLongTimeoutAt } from "@bastani/atomic-timers";
 import { EVAL_WORKER_BUILTIN, evalWorkerExecArgv } from "../../utils/worker-threads.js";
+import {
+	LARGE_ENTRY_CHARS,
+	LARGE_PART_CHARS,
+	MAX_INDEXED_ENTRY_CHARS,
+	SEARCH_PART_CHARS,
+	SEARCH_PART_OVERLAP,
+} from "../storage/session/session-search-index.js";
+import type { SessionSearchText } from "../storage/session/types.js";
 import type { NativeTextSearchOptions } from "./search-native.ts";
 
 export type WorkerOutlineKind = "user" | "compaction" | "branch summary";
@@ -32,8 +40,50 @@ const WORKER_SCRIPT = `
 ${EVAL_WORKER_BUILTIN}
 const { parentPort } = builtin("node:worker_threads");
 const LINE_WIDTH = 4000;
+const SEARCH_PART_CHARS = ${SEARCH_PART_CHARS};
+const SEARCH_PART_OVERLAP = ${SEARCH_PART_OVERLAP};
+const MAX_INDEXED_ENTRY_CHARS = ${MAX_INDEXED_ENTRY_CHARS};
+const LARGE_ENTRY_CHARS = ${LARGE_ENTRY_CHARS};
+const LARGE_PART_CHARS = ${LARGE_PART_CHARS};
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+
+// splitSearchTextParts of session-search-index.ts, in parts of \`step\` characters.
+function searchTextParts(text, step = SEARCH_PART_CHARS) {
+	if (text.length <= step + SEARCH_PART_OVERLAP) return [text];
+	const parts = [];
+	for (let start = 0; ; ) {
+		let end = Math.min(text.length, start + step + SEARCH_PART_OVERLAP);
+		if (end < text.length && isHighSurrogate(text.charCodeAt(end - 1))) end--;
+		parts.push(text.slice(start, end));
+		if (end >= text.length) return parts;
+		start += step;
+		if (isHighSurrogate(text.charCodeAt(start - 1))) start--;
+	}
+}
+
+function isHighSurrogate(code) {
+	return code >= 0xd800 && code <= 0xdbff;
+}
+
+function joinChunks(chunks) {
+	if (chunks.length === 1) return chunks[0];
+	const total = chunks.reduce((sum, c) => sum + c.byteLength, 0);
+	const bytes = new Uint8Array(total);
+	let offset = 0;
+	for (const c of chunks) {
+		bytes.set(c, offset);
+		offset += c.byteLength;
+	}
+	return bytes;
+}
+
+function parseEntry(chunks, formatVersion) {
+	const parsed = JSON.parse(decoder.decode(joinChunks(chunks)));
+	return formatVersion !== undefined && formatVersion < 3 && parsed && parsed.type === "message" && parsed.message && parsed.message.role === "hookMessage"
+		? { ...parsed, message: { ...parsed.message, role: "custom" } }
+		: parsed;
+}
 
 function wrapLine(line) {
 	const parts = [];
@@ -590,24 +640,147 @@ parentPort.on("message", (msg) => {
 			parentPort.postMessage({ id: msg.id, matches });
 			return;
 		}
-		if (msg.op === "entry") {
-			const chunks = msg.chunks;
-			let bytes;
-			if (chunks.length === 1) bytes = chunks[0];
-			else {
-				const total = chunks.reduce((sum, c) => sum + c.byteLength, 0);
-				bytes = new Uint8Array(total);
-				let offset = 0;
-				for (const c of chunks) {
-					bytes.set(c, offset);
-					offset += c.byteLength;
-				}
+		if (msg.op === "match-entries") {
+			const request = msg.request;
+			const native = request.literal ? null : loadNative(request.nativePath);
+			if (!request.literal && !native) {
+				parentPort.postMessage({ id: msg.id, unavailable: true });
+				return;
 			}
-			const parsed = JSON.parse(decoder.decode(bytes));
-			const entry =
-				msg.formatVersion !== undefined && msg.formatVersion < 3 && parsed && parsed.type === "message" && parsed.message && parsed.message.role === "hookMessage"
-					? { ...parsed, message: { ...parsed.message, role: "custom" } }
-					: parsed;
+			// evaluateLineBatch of history-session.ts, on one batch of lines.
+			const matchBatch = (lines) => {
+				if (!request.literal) {
+					const joined = lines.join("\\n");
+					const safeText = request.engine === "native-only" ? joined.replaceAll("\\0", "\\ufffd") : joined;
+					if (!safeText.includes("\\0")) {
+						try {
+							const result = native.search(safeText, request.nativeOptions);
+							if (result && !result.error) return result.matches.map((match) => match.lineNumber - 1);
+						} catch {}
+					}
+					if (request.engine === "native-only") return [];
+				}
+				const re = request.literal ? undefined : new RegExp(request.pattern, request.flags);
+				const needle = request.ignoreCase ? request.pattern.toLowerCase() : request.pattern;
+				const hits = [];
+				for (let i = 0; i < lines.length; i++) {
+					const line = lines[i];
+					const hit = re ? re.test(line) : (request.ignoreCase ? line.toLowerCase() : line).includes(needle);
+					if (hit) hits.push(i);
+				}
+				return hits;
+			};
+			// matchBatchEntries of history-session.ts: the entries' lines in order, in batches of up to batchChars.
+			const rendered = [];
+			const matched = new Map();
+			let batchLines = [];
+			let batchMeta = [];
+			let batchChars = 0;
+			// What the first count entries matched, with the lines of those the search may show: every one with lines,
+			// or the matched ones and those whose lines the search may show as their context, or as the context of a
+			// match in the entries from nextSeq on.
+			const keep = msg.keep;
+			const summary = (count, nextSeq) => {
+				const kept = new Set();
+				const keepBefore = (index, seq) => {
+					let needed = keep.before;
+					for (let j = index - 1; j >= 0 && needed > 0 && rendered[j].seq >= seq - keep.span; j--) {
+						if (rendered[j].lines.length === 0) continue;
+						kept.add(j);
+						needed -= rendered[j].lines.length;
+					}
+				};
+				for (let index = 0; index < count; index++) {
+					const { seq, lines } = rendered[index];
+					if (lines.length === 0) continue;
+					if (keep === "all") {
+						kept.add(index);
+						continue;
+					}
+					if (!matched.has(seq)) continue;
+					kept.add(index);
+					keepBefore(index, seq);
+					let needed = keep.after;
+					for (let j = index + 1; j < count && needed > 0 && rendered[j].seq <= seq + keep.span; j++) {
+						if (rendered[j].lines.length === 0) continue;
+						kept.add(j);
+						needed -= rendered[j].lines.length;
+					}
+				}
+				if (keep !== "all") keepBefore(count, nextSeq);
+				const lineCounts = new Uint32Array(count);
+				const chars = new Float64Array(count);
+				const found = [];
+				for (let index = 0; index < count; index++) {
+					const { seq, lines } = rendered[index];
+					lineCounts[index] = lines.length;
+					chars[index] = rendered[index].chars;
+					const hits = matched.get(seq);
+					if (hits || kept.has(index)) found.push({ index, matched: hits || [], ...(kept.has(index) ? { lines } : {}) });
+				}
+				return { lineCounts, chars, found };
+			};
+			// With msg.progress, the worker says where it is: before it matches a batch, the entry the batch starts in
+			// and what the entries before that matched, and once every batch is matched, "matched". A search whose
+			// time runs out then knows which entry the pattern ran past the time on, if any.
+			const flush = () => {
+				if (batchLines.length === 0) return;
+				if (msg.progress) {
+					const at = batchMeta[0].seq;
+					let count = 0;
+					while (count < rendered.length && rendered[count].seq < at) count++;
+					const prefix = summary(count, at);
+					parentPort.postMessage({ id: msg.id, progress: { at, prefix } }, [prefix.lineCounts.buffer, prefix.chars.buffer]);
+				}
+				for (const index of matchBatch(batchLines)) {
+					const at = batchMeta[index];
+					const list = matched.get(at.seq) || [];
+					list.push(at.line);
+					matched.set(at.seq, list);
+				}
+				batchLines = [];
+				batchMeta = [];
+				batchChars = 0;
+			};
+			for (const item of msg.items) {
+				const entry = parseEntry(item.chunks, item.formatVersion);
+				const lines =
+					entry && msg.skipTypes.includes(entry.type) ? [] : entryLines(entry).flatMap((line) => line.split("\\n"));
+				let chars = 0;
+				for (let line = 0; line < lines.length; line++) {
+					const text = lines[line];
+					if (batchLines.length > 0 && batchChars + text.length > msg.batchChars) flush();
+					batchLines.push(text);
+					batchMeta.push({ seq: item.seq, line });
+					batchChars += text.length + 1;
+					chars += text.length + 1;
+				}
+				rendered.push({ seq: item.seq, lines, chars });
+			}
+			flush();
+			if (msg.progress) parentPort.postMessage({ id: msg.id, progress: "matched" });
+			const entries = summary(rendered.length, keep === "all" ? 0 : keep.nextSeq);
+			parentPort.postMessage({ id: msg.id, entries }, [entries.lineCounts.buffer, entries.chars.buffer]);
+			return;
+		}
+		if (msg.op === "texts") {
+			const texts = [];
+			for (const item of msg.items) {
+				const entry = parseEntry(item.chunks, item.formatVersion);
+				if (entry && msg.skipTypes.includes(entry.type)) continue;
+				const lines = entryLines(entry);
+				if (lines.length === 0) continue;
+				const text = lines.join("\\n");
+				if (text.length + 1 > MAX_INDEXED_ENTRY_CHARS) texts.push({ seq: item.seq, oversized: true });
+				else if (text.length > LARGE_ENTRY_CHARS)
+					texts.push({ seq: item.seq, parts: searchTextParts(text, LARGE_PART_CHARS), wholeParts: true });
+				else texts.push({ seq: item.seq, parts: searchTextParts(text) });
+			}
+			parentPort.postMessage({ id: msg.id, texts });
+			return;
+		}
+		if (msg.op === "entry") {
+			const entry = parseEntry(msg.chunks, msg.formatVersion);
 			const outline = classify(entry, msg.previewChars);
 			const lines = entryLines(entry);
 			const renderedUtf8 = encoder.encode(lines.join("\\n"));
@@ -621,6 +794,7 @@ parentPort.on("message", (msg) => {
 `;
 
 interface WorkerReplies {
+	readonly "match-entries": { readonly entries?: EntriesMatched; readonly unavailable?: true };
 	readonly "native-lines": {
 		readonly lineNumbers?: readonly number[];
 		readonly unavailable?: true;
@@ -629,6 +803,7 @@ interface WorkerReplies {
 	readonly lines: { readonly matchedIndices: readonly number[] };
 	readonly multiline: { readonly matches: readonly MultilineSpan[] };
 	readonly entry: { readonly outline: WorkerOutlineInfo; readonly renderedUtf8: Uint8Array };
+	readonly texts: { readonly texts: readonly SessionSearchText[] };
 }
 
 interface PatternRequest {
@@ -639,6 +814,15 @@ interface PatternRequest {
 }
 
 interface WorkerRequests {
+	readonly "match-entries": {
+		readonly op: "match-entries";
+		readonly items: readonly RawEntryItem[];
+		readonly skipTypes: readonly string[];
+		readonly request: EntryMatchRequest;
+		readonly batchChars: number;
+		readonly keep: EntryLinesKept;
+		readonly progress: boolean;
+	};
 	readonly "native-lines": {
 		readonly op: "native-lines";
 		readonly text: string;
@@ -659,15 +843,34 @@ interface WorkerRequests {
 		readonly previewChars: number;
 		readonly formatVersion: number | undefined;
 	};
+	readonly texts: {
+		readonly op: "texts";
+		readonly items: readonly RawEntryItem[];
+		readonly skipTypes: readonly string[];
+	};
+}
+
+/** An entry's stored JSON, as bytes, for the worker to parse and render. */
+export interface RawEntryItem {
+	readonly seq: number;
+	readonly chunks: readonly Uint8Array[];
+	readonly formatVersion?: number;
 }
 
 type WorkerOp = keyof WorkerReplies;
 
-type WorkerReply = { readonly id: number; readonly error?: string } & Partial<
-	WorkerReplies["native-lines"] & WorkerReplies["lines"] & WorkerReplies["multiline"] & WorkerReplies["entry"]
+type WorkerReply = { readonly id: number; readonly error?: string; readonly progress?: EntryMatchProgress } & Partial<
+	WorkerReplies["match-entries"] &
+		WorkerReplies["native-lines"] &
+		WorkerReplies["lines"] &
+		WorkerReplies["multiline"] &
+		WorkerReplies["entry"] &
+		WorkerReplies["texts"]
 >;
 
-type TaskOutcome = { readonly reply: WorkerReply } | { readonly timedOut: true } | { readonly error: Error };
+type TimedOut = { readonly timedOut: true; readonly queued?: true; readonly progress?: EntryMatchProgress };
+
+type TaskOutcome = { readonly reply: WorkerReply } | TimedOut | { readonly error: Error };
 
 interface PendingTask {
 	readonly id: number;
@@ -678,6 +881,10 @@ interface PendingTask {
 	dispatched: boolean;
 	/** Hands a long task the shared worker as its own once it has run {@link OWN_WORKER_AFTER_MS}. */
 	handOff?: ReturnType<typeof setTimeout>;
+	/** Ends the worker of a native batch its caller stopped waiting for, if it is still busy {@link NATIVE_BATCH_GRACE_MS} later. */
+	grace?: ReturnType<typeof setTimeout>;
+	/** Where the worker last said it was in the task (`matchEntriesInWorker`). */
+	progress?: EntryMatchProgress;
 }
 
 /**
@@ -691,6 +898,21 @@ const OWN_WORKER_AFTER_MS = 200;
  * A foreground call's (3 seconds) never is.
  */
 const LONG_TASK_MS = 30_000;
+/**
+ * How long a native batch whose caller stopped waiting may still keep its worker before the worker is ended. The native
+ * engine matches a batch of at most 64 KB in linear time, so it answers long before this.
+ */
+const NATIVE_BATCH_GRACE_MS = 10_000;
+
+/**
+ * Whether a task can keep its worker busy until its deadline: a JavaScript pattern can backtrack that long, while the
+ * native engine matches a batch in linear time. Only such a task gets a worker of its own, or has its worker ended when
+ * its caller stops waiting: ending and starting workers for short native batches, whose answers a busy engine thread
+ * reads late, cost more than the batches (#7111).
+ */
+function mayRunLong(task: PendingTask): boolean {
+	return task.payload.op !== "native-lines";
+}
 
 let activeWorker: Worker | undefined;
 let activeTask: PendingTask | undefined;
@@ -704,6 +926,11 @@ function spawnWorker(): Worker {
 	worker.on("message", (message: WorkerReply) => {
 		const task = worker === activeWorker ? activeTask : ownWorkers.get(worker);
 		if (!task || !message || message.id !== task.id) return;
+		if (message.progress !== undefined) {
+			task.progress = message.progress;
+			return;
+		}
+		clearTimeout(task.grace);
 		if (worker === activeWorker) activeTask = undefined;
 		else endOwnWorker(worker);
 		if (message.error !== undefined) {
@@ -719,6 +946,7 @@ function spawnWorker(): Worker {
 			killActiveWorker();
 			task = activeTask;
 			activeTask = undefined;
+			clearTimeout(task?.grace);
 		} else {
 			task = ownWorkers.get(worker);
 			if (!task) return;
@@ -759,7 +987,7 @@ function pumpQueue(): void {
 	while (activeTask === undefined && waitingQueue.length > 0) {
 		const next = waitingQueue.shift()!;
 		if (performance.now() >= next.deadline) {
-			next.settle({ timedOut: true });
+			next.settle({ timedOut: true, queued: true });
 			continue;
 		}
 		try {
@@ -767,7 +995,7 @@ function pumpQueue(): void {
 			worker.postMessage({ ...next.payload, id: next.id }, next.transfer ? [...next.transfer] : []);
 			next.dispatched = true;
 			activeTask = next;
-			if (next.deadline - performance.now() > LONG_TASK_MS) {
+			if (mayRunLong(next) && next.deadline - performance.now() > LONG_TASK_MS) {
 				next.handOff = setTimeout(() => handOffActiveWorker(next), OWN_WORKER_AFTER_MS);
 				next.handOff.unref?.();
 			}
@@ -784,14 +1012,14 @@ function runWorkerTask<Op extends WorkerOp>(
 	timeoutMs: number,
 	signal: AbortSignal | undefined,
 	transfer?: readonly ArrayBuffer[],
-): Promise<{ readonly value: WorkerReplies[Op] } | { readonly timedOut: true }> {
+): Promise<{ readonly value: WorkerReplies[Op] } | TimedOut> {
 	if (signal?.aborted) {
 		return Promise.reject(signal.reason ?? new Error("Operation aborted"));
 	}
 	const effectiveMs = Math.max(5, timeoutMs);
 	const deadline = performance.now() + effectiveMs;
 	const id = nextRequestId++;
-	return new Promise<{ readonly value: WorkerReplies[Op] } | { readonly timedOut: true }>((resolve, reject) => {
+	return new Promise<{ readonly value: WorkerReplies[Op] } | TimedOut>((resolve, reject) => {
 		let settled = false;
 		const task: PendingTask = {
 			id,
@@ -815,20 +1043,35 @@ function runWorkerTask<Op extends WorkerOp>(
 			if (!task.dispatched) {
 				const index = waitingQueue.indexOf(task);
 				if (index >= 0) waitingQueue.splice(index, 1);
-				task.settle(outcome);
+				task.settle("timedOut" in outcome ? { timedOut: true, queued: true } : outcome);
 				return;
 			}
+			// A task a worker was running ends with where the worker last said it was.
+			const ended =
+				"timedOut" in outcome && task.progress !== undefined ? { ...outcome, progress: task.progress } : outcome;
 			if (activeTask === task) {
+				if (!mayRunLong(task)) {
+					// The worker finishes the batch soon: its answer then frees it for the next task, and is dropped.
+					task.settle(outcome);
+					task.grace = setTimeout(() => {
+						if (activeTask !== task) return;
+						activeTask = undefined;
+						killActiveWorker();
+						pumpQueue();
+					}, NATIVE_BATCH_GRACE_MS);
+					task.grace.unref?.();
+					return;
+				}
 				activeTask = undefined;
 				killActiveWorker();
-				task.settle(outcome);
+				task.settle(ended);
 				pumpQueue();
 				return;
 			}
 			for (const [worker, owner] of ownWorkers) {
 				if (owner !== task) continue;
 				endOwnWorker(worker);
-				task.settle(outcome);
+				task.settle(ended);
 				return;
 			}
 		};
@@ -943,4 +1186,108 @@ export async function renderRawEntryInWorker(
 	);
 	if ("timedOut" in result) return result;
 	return { outline: result.value.outline, renderedUtf8: result.value.renderedUtf8 };
+}
+
+/** How a history search matches lines: what `evaluateLineBatch` in history-session.ts reads. */
+export interface EntryMatchRequest {
+	readonly pattern: string;
+	readonly flags: string;
+	readonly ignoreCase: boolean;
+	readonly literal: boolean;
+	readonly engine: "literal" | "native-only" | "both";
+	/** The native search engine's file, which the worker loads for a pattern that is not literal. */
+	readonly nativePath?: string;
+	readonly nativeOptions: NativeTextSearchOptions;
+}
+
+/**
+ * Entries a worker parsed, rendered and matched, by their index in the entries it was sent: how many lines each
+ * renders, and the characters of those lines and their line breaks. `found` has the entries that matched, with the
+ * indices of their matching lines in order, and the entries {@link EntryLinesKept} names, with their lines.
+ */
+export interface EntriesMatched {
+	readonly lineCounts: Uint32Array;
+	readonly chars: Float64Array;
+	readonly found: readonly {
+		readonly index: number;
+		readonly matched: readonly number[];
+		readonly lines?: readonly string[];
+	}[];
+}
+
+/**
+ * Which entries' lines a worker sends back: `all` that have lines, or the matched ones and the ones a search may show
+ * as context: up to `before` lines before each match and `after` lines after it, in entries at most `span` entries
+ * away, and up to `before` lines before entry `nextSeq`, where the next entries start.
+ */
+export type EntryLinesKept =
+	| "all"
+	| { readonly before: number; readonly after: number; readonly span: number; readonly nextSeq: number };
+
+/**
+ * Where a worker was in {@link matchEntriesInWorker} when it last said: about to match the batch of lines that starts in
+ * entry `at`, with what the entries before `at` matched, or done matching every batch.
+ */
+export type EntryMatchProgress = { readonly at: number; readonly prefix: EntriesMatched } | "matched";
+
+/**
+ * `queued` where the call's time ran out before a worker started on it; `progress` where the worker had said where it
+ * was when the time ran out.
+ */
+export type EntryMatchOutcome =
+	| { readonly matched: EntriesMatched }
+	| { readonly unavailable: true }
+	| { readonly timedOut: true; readonly queued?: true; readonly progress?: EntryMatchProgress };
+
+/**
+ * Parses, renders and matches `items`, entries as their stored JSON, on the pattern worker, as a history search does on
+ * its own thread: their lines in order, in batches of up to `batchChars` characters, each batch matched with the native
+ * engine or JavaScript as `request` says. Entries of `skipTypes` render no line. Sends back what they matched, or
+ * `unavailable` where the worker cannot load the native engine `request` needs. With `progress`, the worker also says
+ * where it is as it goes ({@link EntryMatchProgress}), so a call whose time runs out knows which batch was matching.
+ */
+export async function matchEntriesInWorker(
+	items: readonly RawEntryItem[],
+	skipTypes: readonly string[],
+	request: EntryMatchRequest,
+	batchChars: number,
+	keep: EntryLinesKept,
+	progress: boolean,
+	timeoutMs: number,
+	signal?: AbortSignal,
+): Promise<EntryMatchOutcome> {
+	const result = await runWorkerTask<"match-entries">(
+		{ op: "match-entries", items, skipTypes, request, batchChars, keep, progress },
+		timeoutMs,
+		signal,
+	);
+	if ("timedOut" in result) return result;
+	if (result.value.entries !== undefined) return { matched: result.value.entries };
+	return { unavailable: true };
+}
+
+/**
+ * The search index text of `items`, entries as their stored JSON, parsed and rendered on the worker thread as
+ * `history://` renders them: each entry's text in overlapping parts, or a mark that it is too large to index. Entries
+ * of `skipTypes`, and entries that render no line, have none. Stops only on `signal`.
+ */
+export async function searchTextsInWorker(
+	items: readonly RawEntryItem[],
+	skipTypes: readonly string[],
+	signal?: AbortSignal,
+): Promise<readonly SessionSearchText[]> {
+	const transfer = new Set<ArrayBuffer>();
+	for (const item of items)
+		for (const chunk of item.chunks)
+			if (
+				chunk.buffer instanceof ArrayBuffer &&
+				chunk.byteOffset === 0 &&
+				chunk.byteLength === chunk.buffer.byteLength
+			)
+				transfer.add(chunk.buffer);
+	const result = await runWorkerTask<"texts">({ op: "texts", items, skipTypes }, Number.POSITIVE_INFINITY, signal, [
+		...transfer,
+	]);
+	if ("timedOut" in result) throw new Error("Rendering entries for the search index timed out");
+	return result.value.texts;
 }

@@ -8,24 +8,33 @@
 // node_modules/.cache/atomic-build (see build-stamps.mjs); TypeScript steps also keep their
 // tsBuildInfo there, outside the shipped dist directories.
 //
+// A step runs incrementally only while its stamp still describes its outputs and the state its tools
+// keep, and no input file it was built from is gone. Otherwise the Atomic package step removes its dist
+// and builds it from scratch, so no file of an earlier build, such as the compiled file of a source
+// another commit removed, stays in it.
+//
 // `npm run build -- --force`, ATOMIC_BUILD_FORCE=1 or a CI environment rebuilds every step.
 import { spawnSync } from "node:child_process";
-import { readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { NATIVE_SOURCES } from "../packages/natives/scripts/native-sources.mjs";
 import {
 	decideStep,
 	fingerprintOutputs,
 	formatAge,
 	hashInputs,
+	listInputFiles,
 	readStamp,
 	removeStamp,
 	writeStamp,
 } from "./build-stamps.mjs";
 import { refreshPackageDist } from "./refresh-package-dist.mjs";
 
-const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-export const BUILD_CACHE_DIR = join(root, "node_modules", ".cache", "atomic-build");
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+/** @param {string} root */
+const buildCacheDir = (root) => join(root, "node_modules", ".cache", "atomic-build");
+export const BUILD_CACHE_DIR = buildCacheDir(repoRoot);
 
 /**
  * How long a local build reuses the fetched models.dev and remote provider catalog snapshot before
@@ -58,6 +67,12 @@ const TIMER_INPUTS = [
 	"scripts/tsc-with-timers.mjs",
 ];
 
+/**
+ * What split-dist.mjs keeps between runs: the digests of the files it wrote and the compiled files it overwrote or
+ * removed, which it bundles again when tsc leaves them alone.
+ */
+const SPLIT_STATE = { directory: "packages/coding-agent/node_modules/.cache/atomic-split-dist", file: "state.json" };
+
 /** Bundles each forked package's compiled modules into a few shared files (see the script). */
 const BUNDLER = "scripts/bundle-package-dist.mjs";
 /** What the bundler writes the strings of the code it generates with. */
@@ -81,6 +96,11 @@ const NATIVE_ENV =
  * @property {Array<string | import("./build-stamps.mjs").PathSpec>} inputs
  * @property {Array<string | import("./build-stamps.mjs").PathSpec>} outputs
  * @property {Array<{ script: string, tsc?: boolean }>} scripts Package scripts to run in order. `tsc` appends incremental flags.
+ * @property {true} [clean] The outputs hold only what the scripts write: a run that cannot be incremental removes them,
+ *   and `state`, before the scripts run. tsc never removes the file it compiled from a source that is gone, so this is
+ *   how such a file leaves the outputs.
+ * @property {{ directory: string, file: string }} [state] Incremental state a script keeps in `directory`, outside the
+ *   build cache. The step runs incrementally only while `file` is there.
  * @property {true} [staged] After `scripts`, the package's dist is compiled into a staging directory, with the step's
  *   tsBuildInfo, and only the files whose bytes differ are moved into it (see refresh-package-dist.mjs).
  * @property {ReadonlyArray<"bun" | "rustc">} [toolchains]
@@ -207,15 +227,7 @@ export const BUILD_STEPS = [
 	{
 		name: "natives",
 		packageDir: "packages/natives",
-		inputs: [
-			"Cargo.toml",
-			"Cargo.lock",
-			"rust-toolchain.toml",
-			".cargo",
-			"crates",
-			"packages/natives/scripts",
-			"packages/natives/package.json",
-		],
+		inputs: NATIVE_SOURCES,
 		outputs: ["packages/natives/native"],
 		scripts: [{ script: "build" }],
 		toolchains: ["bun", "rustc"],
@@ -237,6 +249,8 @@ export const BUILD_STEPS = [
 			"packages/intercom",
 		],
 		outputs: ["packages/coding-agent/dist"],
+		clean: true,
+		state: SPLIT_STATE,
 		scripts: [
 			{ script: "build:tsc", tsc: true },
 			{ script: "build:split" },
@@ -271,15 +285,18 @@ function toolchainVersion(tool) {
 	const cached = toolchainVersions.get(tool);
 	if (cached !== undefined) return cached;
 	const command = tool === "rustc" ? "rustc -vV" : "bun --version";
-	const result = spawnSync(command, { cwd: root, shell: true, encoding: "utf8" });
+	const result = spawnSync(command, { cwd: repoRoot, shell: true, encoding: "utf8" });
 	const version =
 		result.status === 0 ? result.stdout.trim() : `unavailable (${result.status ?? result.error?.message})`;
 	toolchainVersions.set(tool, version);
 	return version;
 }
 
-/** Runs a package.json script the way `npm run` does, with each `node_modules/.bin` on PATH. */
-function runScript(/** @type {string} */ packageDir, /** @type {string} */ name, /** @type {string[]} */ extraArgs) {
+/**
+ * Runs a package.json script the way `npm run` does, with each `node_modules/.bin` on PATH.
+ * @param {string} root @param {string} packageDir @param {string} name @param {string[]} extraArgs
+ */
+function runScript(root, packageDir, name, extraArgs) {
 	const manifest = JSON.parse(readFileSync(join(root, packageDir, "package.json"), "utf8"));
 	const script = manifest.scripts?.[name];
 	if (typeof script !== "string") throw new Error(`${packageDir}/package.json has no "${name}" script`);
@@ -308,21 +325,54 @@ function stepKeys(step, outputHashes) {
 	return keys;
 }
 
-/** @param {{ force: boolean }} options */
-export function build({ force }) {
-	if (force) rmSync(BUILD_CACHE_DIR, { recursive: true, force: true });
+/**
+ * Removes a clean step's outputs and its scripts' state, so it builds from scratch.
+ * @param {string} root @param {BuildStep} step
+ */
+function removeOutputs(root, step) {
+	const paths = [
+		...step.outputs.map((output) => (typeof output === "string" ? output : output.path)),
+		...(step.state ? [step.state.directory] : []),
+	].filter((path) => existsSync(join(root, path)));
+	if (paths.length === 0) return;
+	console.log(`[build] ${step.name}: removing ${paths.join(" and ")} to build from scratch`);
+	for (const path of paths) {
+		try {
+			rmSync(join(root, path), { recursive: true, force: true, maxRetries: 5 });
+		} catch (error) {
+			const code = /** @type {NodeJS.ErrnoException} */ (error).code ?? String(error);
+			throw new Error(
+				`${step.name}: cannot remove ${path} (${code}), so it cannot build from scratch. A program may have a file in it open, such as Atomic started from it: stop that program, then run \`npm run build\` again.`,
+			);
+		}
+	}
+}
+
+/**
+ * Runs every step whose stamp does not match its inputs and outputs.
+ * @param {{ force: boolean, steps?: ReadonlyArray<BuildStep>, root?: string }} options `steps` runs only those steps,
+ *   in order; `root` is the repository the paths of the steps are relative to.
+ */
+export function build({ force, steps = BUILD_STEPS, root = repoRoot }) {
+	const cacheDir = buildCacheDir(root);
+	if (force) rmSync(cacheDir, { recursive: true, force: true });
 	/** @type {Map<string, string>} */
 	const outputHashes = new Map();
-	for (const step of BUILD_STEPS) {
-		const stampPath = join(BUILD_CACHE_DIR, `${step.name}.stamp.json`);
-		const tsBuildInfo = join(BUILD_CACHE_DIR, `${step.name}.tsbuildinfo`);
-		const inputHash = hashInputs(root, stepInputs(step), stepKeys(step, outputHashes));
+	for (const step of steps) {
+		const stampPath = join(cacheDir, `${step.name}.stamp.json`);
+		const tsBuildInfo = join(cacheDir, `${step.name}.tsbuildinfo`);
+		const inputs = stepInputs(step);
+		const inputHash = hashInputs(root, inputs, stepKeys(step, outputHashes));
+		const inputFiles = listInputFiles(root, inputs);
 		const stamp = readStamp(stampPath);
+		const stateFile = step.state && join(step.state.directory, step.state.file);
 		const decision = decideStep({
 			force,
 			stamp,
 			inputHash,
+			inputFiles,
 			outputs: fingerprintOutputs(root, step.outputs),
+			missingState: stateFile !== undefined && !existsSync(join(root, stateFile)) ? stateFile : undefined,
 			maxAgeMs: step.snapshot?.maxAgeMs,
 		});
 		if (decision.reason === undefined) {
@@ -332,16 +382,19 @@ export function build({ force }) {
 			const builtAt = Date.now();
 			console.log(`[build] ${step.name}: building (${decision.reason})`);
 			removeStamp(stampPath);
-			if (!decision.incremental) rmSync(tsBuildInfo, { force: true });
+			if (!decision.incremental) {
+				rmSync(tsBuildInfo, { force: true });
+				if (step.clean) removeOutputs(root, step);
+			}
 			for (const { script, tsc } of step.scripts) {
-				runScript(step.packageDir, script, tsc ? ["--incremental", "--tsBuildInfoFile", tsBuildInfo] : []);
+				runScript(root, step.packageDir, script, tsc ? ["--incremental", "--tsBuildInfoFile", tsBuildInfo] : []);
 			}
 			if (step.staged) {
 				refreshPackageDist(join(root, step.packageDir), { generateModelData: false, tsBuildInfoFile: tsBuildInfo });
 			}
 			const outputs = fingerprintOutputs(root, step.outputs);
 			if (outputs.missing.length > 0) throw new Error(`${step.name} did not produce ${outputs.missing.join(", ")}`);
-			writeStamp(stampPath, { inputHash, outputHash: outputs.hash, builtAt });
+			writeStamp(stampPath, { inputHash, inputFiles, outputHash: outputs.hash, builtAt });
 			outputHashes.set(step.name, outputs.hash);
 			if (decision.stale && step.snapshot && stamp) {
 				const previous = Number.isFinite(stamp.builtAt) ? new Date(stamp.builtAt).toISOString() : "an unknown time";

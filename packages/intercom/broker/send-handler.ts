@@ -901,6 +901,7 @@ export function handleBrokerSend(
 			messageId: message.id,
 			attemptId,
 			reason: "Intercom cannot prove whether this reserved operation reached its recipient; refusing redelivery",
+			outcomeUnknown: true,
 		});
 		return;
 	}
@@ -1071,6 +1072,7 @@ export function handleBrokerSend(
 			messageId: message.id,
 			attemptId,
 			reason: "Intercom cannot prove whether this reserved operation reached its recipient; refusing redelivery",
+			outcomeUnknown: true,
 		});
 		return;
 	}
@@ -1133,6 +1135,7 @@ export function handleBrokerSend(
 				: reservation === "uncertain"
 					? "Intercom cannot prove whether this reserved operation reached its recipient; refusing redelivery"
 					: "Intercom accepted-delivery authority changed before forwarding; refusing possible duplicate delivery",
+			...(reservation === "uncertain" ? { outcomeUnknown: true as const } : {}),
 			...(reservation === "conflict" ? { reasonCode: "message_id_conflict" as const } : {}),
 		});
 		return;
@@ -1157,6 +1160,7 @@ export function handleBrokerSend(
 			messageId: message.id,
 			attemptId: senderAttemptId,
 			reason: "Intercom could not durably confirm the forwarded operation; refusing a possibly unsafe retry",
+			outcomeUnknown: true,
 		});
 		return;
 	  }
@@ -1166,6 +1170,7 @@ export function handleBrokerSend(
 			messageId: message.id,
 			attemptId: senderAttemptId,
 			reason: "Intercom could not durably confirm the forwarded operation; refusing a possibly unsafe retry",
+			outcomeUnknown: true,
 			...(accepted === "conflict" ? { reasonCode: "message_id_conflict" as const } : {}),
 		});
 		return;
@@ -1216,7 +1221,13 @@ export function handleBrokerSend(
           frame: outbound,
           complete: finishDelivery,
           expire: (waiting) => {
-            write(waiting.socket, { type: "delivery_failed", messageId: message.id, attemptId: waiting.attemptId, reason: UNCERTAIN_RECEIPT_REASON });
+            write(waiting.socket, {
+              type: "delivery_failed",
+              messageId: message.id,
+              attemptId: waiting.attemptId,
+              reason: UNCERTAIN_RECEIPT_REASON,
+              outcomeUnknown: true,
+            });
           },
           hold: (waiting, timeoutMs) => {
             write(waiting.socket, { type: "send_held", messageId: message.id, attemptId: waiting.attemptId, timeoutMs });

@@ -44,7 +44,12 @@ export async function commandOutputExcerpt(
 /** The model-facing completion notice of a settled task, with its structured envelope in the details. */
 export function taskCompletionMessage(
 	envelope: TaskCompletionEnvelope,
-	task: TaskRecord | undefined,
+	task:
+		| (Pick<TaskRecord, "kind" | "title"> &
+				Partial<
+					Pick<TaskRecord, "agentName" | "model" | "thinking" | "requestedModel" | "metrics" | "launchOperationId">
+				>)
+		| undefined,
 	output: string | CommandOutputExcerpt | undefined,
 	/** The subagent's Intercom name, when its session names one. */
 	intercomTarget?: string,

@@ -66,7 +66,7 @@ import type {
 } from "./extensions/index.js";
 import { sessionIntercomFacade } from "./intercom-policy.ts";
 import { MessageAdmissionBoundary } from "./message-admission.js";
-import type { BashExecutionMessage, CustomMessage } from "./messages.ts";
+import { type BashExecutionMessage, type CustomMessage, ToolPairing } from "./messages.ts";
 import type { ModelRuntime } from "./model-runtime.js";
 import { redactSessionErrorText } from "./request-secret-redaction.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
@@ -236,6 +236,8 @@ class AgentSessionBase {
 	protected _turnIndex = 0;
 	/** Source entry IDs for projected messages, so boundaries and omissions resolve provenance. */
 	protected readonly _entryIdsByMessage = new WeakMap<object, string>();
+	/** Tool pairing of the context each turn sends, reusing the previous turn's. */
+	protected readonly _requestToolPairing = new ToolPairing();
 	/** @internal An in-process UI receives message_end after persistence. An isolated mirror has no local receipt. */
 	publishingReplyId(message: AssistantMessage): string | undefined {
 		return this._transcriptAppend?.message === message ? this._entryIdsByMessage.get(message) : undefined;
@@ -331,6 +333,7 @@ class AgentSessionBase {
 	protected _resourceAdmission: import("./sdk-types.ts").ResourceAdmission | undefined;
 	protected _childTaskWaits = new ChildTaskWaits();
 	protected _taskCompletionOutbox: import("./tasks/completion.js").TaskCompletionOutbox | undefined;
+	protected _settledShells: import("./tasks/settled-shells.js").SettledShells | undefined;
 	protected _historyTasks: import("./tools/history-tasks.ts").HistoryTaskRegistry | undefined;
 	protected _taskAdmission: MessageAdmissionBoundary | undefined;
 	protected _cacheWarmer?: import("./cache-warmer.ts").CacheWarmer;

@@ -1,11 +1,11 @@
-import { observationWaitSchema } from "@bastani/atomic";
+import { observationWaitSchema, type WaitPolicy } from "@bastani/atomic";
 import { Type } from "@bastani/atomic-ai";
 
 /** #4751: an `ask`'s `wait`, with bash's field names and semantics. */
-export const askWaitSchema = {
+export const askWaitSchema = Type.Unsafe<WaitPolicy>({
 	...observationWaitSchema,
 	description: `For 'ask'. ${observationWaitSchema.description} The ask stays pending after a yield and its reply arrives later as a message.`,
-};
+});
 
 export const askIdSchema = Type.String({
 	description: "For 'cancel': the id (or a unique prefix) of one of your pending asks, as 'ask' or 'pending' reported it",

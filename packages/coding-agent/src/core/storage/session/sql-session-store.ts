@@ -7,7 +7,7 @@ import {
 } from "../../snapshots/legacy-cleanup.js";
 import { createLegacySqlSweepAdapter } from "../../snapshots/legacy-sql-adapter.js";
 import { cancelStoreBackgroundLegacySweep } from "../../snapshots/legacy-sweep-stores.js";
-import { ensureTableFillfactor, transactionFinisher } from "../added-exports.js";
+import { ensureTableFillfactor, storageSchemaCurrent, transactionFinisher } from "../added-exports.js";
 import {
 	MAX_SEQUENCE_REQUEST_STATEMENTS,
 	noteStorageSchemaTables,
@@ -23,7 +23,8 @@ import type {
 } from "../database.js";
 import { dialectOf, postgresJsonb, type StorageDialect } from "../dialect.js";
 import { SessionBlobError, StorageError, StorageInvalidTextError, StorageSchemaVersionError } from "../errors.js";
-import { ensureStorageSchema } from "../migrations.js";
+import * as migrations from "../migrations.js";
+import { ensureStorageSchema, withShortSchemaLockWaits } from "../migrations.js";
 import { renderStorageIdentifiers, storageMigrationTable, validateStoragePrefix } from "../prefix.js";
 import { assertStorageSchemaVersion, assertStoredSchemaVersion } from "../schema.js";
 import { schemaCatalogOf, withStorageSchemaCatalog } from "../schema-catalog.js";
@@ -91,6 +92,7 @@ import {
 	forkViewParams,
 	withForkViews,
 } from "./fork-view.js";
+import type { OmittedForkRecord } from "./fork-window.js";
 import { announceHistoryLoad, hasHistoryLoadObserver } from "./history-load-observer.ts";
 import { registerHistorySnapshot } from "./history-snapshot.js";
 import { inJsonList } from "./json-list.js";
@@ -108,9 +110,22 @@ import {
 	validateSessionParentWrites,
 } from "./parent-links.js";
 import {
+	SESSION_PAGE_INDEXES,
+	SESSION_PAGES_DOMAIN,
+	SESSION_PAGES_REVISION,
+	type SessionMatchRow,
+	type SessionPageRow,
+	sessionMatchPageStatement,
+	sessionMatchStatement,
+	sessionPageCwdsStatement,
+	sessionPageIndexSql,
+	sessionPageStatement,
+} from "./session-pages.js";
+import {
 	branchRanges,
 	childCatalogCut,
 	completionRecordOf,
+	FORK_UNCOPIED_RECORD_TYPES,
 	foldSessionResume,
 	foreignResumeIds,
 	isSessionResumeIndex,
@@ -162,9 +177,15 @@ import type {
 	SessionForkStream,
 	SessionHistoryItem,
 	SessionListQuery,
+	SessionMatchVerdict,
 	SessionOpenMarker,
 	SessionOpenMarkerAge,
 	SessionOpenMarkerStore,
+	SessionPage,
+	SessionPageItem,
+	SessionPageMatch,
+	SessionPagePosition,
+	SessionPageQuery,
 	SessionRecordHeader,
 	SessionResume,
 	SessionScanOptions,
@@ -193,6 +214,16 @@ import {
 } from "./types.js";
 import { setUsageObservationStore, UsageObservationStore, usageObservationStore } from "./usage-observations.js";
 import { validateSessionEntries, validateSessionHeader, validateSessionText } from "./validation.js";
+
+/**
+/**
+ * `ensureStorageSchemaOnce` of `migrations.ts`, which the copy a process of an earlier release loaded may lack. Such a process
+ * keeps that copy after an in-place update, and can load this module from the update: a named import would fail to link there.
+ */
+const setupOnce: Partial<Pick<typeof migrations, "ensureStorageSchemaOnce">> = migrations;
+
+/** How long after a failed setup of the indexes `listPage` reads a page tries it again. */
+const PAGE_INDEXES_RETRY_MS = 10 * 60_000;
 
 /**
  * The newest sessions schema this build reads and writes. Version 2 stores long entries in chunks (#4954), which a build
@@ -440,6 +471,8 @@ export const SESSION_READ_FETCH = { first: 1024, min: 1, max: 8192 } as const;
  */
 const SCAN_SELECT_WINDOW = 4096;
 const SESSION_READ_INLINE_BYTES = 4096;
+/** How the stored JSON of a custom entry starts, up to its `customType`'s value. */
+const CUSTOM_ENTRY_PREFIX = '{"type":"custom","customType":"';
 
 function nextFetch(limit: number, rows: readonly FetchRow[]): { readonly more: boolean; readonly limit: number } {
 	const kept = rows.length;
@@ -550,6 +583,9 @@ const LISTING_CWD_PAGE = 2_000;
 const LISTING_SCAN_ROWS = 256;
 /** Stored project spellings a paced listing resolves at once; each is a chain of file system calls. */
 const LISTING_CWD_MATCHES = 64;
+/** Encodes the stored JSON of entries a `raw` read returns as bytes. */
+const rawEntryEncoder = new TextEncoder();
+
 const STUB_ENTRY: SessionEntry = {
 	type: "custom",
 	id: "",
@@ -862,6 +898,10 @@ export class SqlSessionStore implements SessionStore {
 	 * pruning never drops summaries that another has fetched but not yet recorded under its scope.
 	 */
 	private listing: Promise<void> = Promise.resolve();
+	/** Settles true once the sessions table has the indexes `listPage` reads: see `sessionPageIndexes`. */
+	private pageIndexes?: Promise<boolean>;
+	/** When setting those indexes up last failed. */
+	private pageIndexesFailedAt?: number;
 
 	private readonly resumeIndexes = new Map<
 		string,
@@ -1552,7 +1592,11 @@ export class SqlSessionStore implements SessionStore {
 		const writes = this.unfinishedWrites.get(sessionId) ?? new Set<Promise<void>>();
 		this.unfinishedWrites.set(sessionId, writes);
 		const settled = write.then(
-			() => {},
+			(written) => {
+				// The session's new entries can be indexed for history searches now.
+				const lastSeq = (written as { readonly lastSeq?: unknown } | undefined)?.lastSeq;
+				if (typeof lastSeq === "number") this.searchIndex?.noteWritten(sessionId, lastSeq);
+			},
 			() => {},
 		);
 		writes.add(settled);
@@ -3704,7 +3748,7 @@ $grant$`);
 			if (chunks > 0) {
 				const rawChunks = await this.readRawEntryChunks(database, undefined, sessionId, seq, chunks, query.signal);
 				const bytes = rawChunks.reduce((total, chunk) => total + chunk.byteLength, 0);
-				if (bytes > largeBytes) entries.push({ seq, entry: STUB_ENTRY, rawChunks });
+				if (bytes > largeBytes || query.raw === true) entries.push({ seq, entry: STUB_ENTRY, rawChunks });
 				else {
 					const parsed = JSON.parse(Buffer.concat(rawChunks).toString("utf8")) as SessionEntry;
 					if (!skippedSet?.has(parsed.type)) entries.push({ seq, entry: parsed });
@@ -3713,6 +3757,8 @@ $grant$`);
 				if (row.entry_type !== null && skippedSet?.has(row.entry_type)) continue;
 				const rawChunks = await this.readInlineEntryBytes(database, sessionId, seq);
 				entries.push({ seq, entry: STUB_ENTRY, rawChunks });
+			} else if (query.raw === true) {
+				entries.push({ seq, entry: STUB_ENTRY, rawChunks: [rawEntryEncoder.encode(row.entry_json)] });
 			} else {
 				const parsed = JSON.parse(row.entry_json) as SessionEntry;
 				if (!skippedSet?.has(parsed.type)) entries.push({ seq, entry: parsed });
@@ -4174,10 +4220,200 @@ $grant$`);
 		return hydrated === undefined ? latest : summaryFromRow(hydrated);
 	}
 
+	/**
+	 * One page of the non-internal sessions in scope, latest activity first, read from an index of the sessions table
+	 * without listing the rest: see `SessionStore.listPage`. With `match`, the store's search index rules out the
+	 * sessions it covers through their last entry whose indexed text holds no set of the literals; the walk, the counts
+	 * and the index reads are one statement, so no write lands between them. Resolves `undefined` when a session in
+	 * scope has a time not in the form these orders hold for; `list` then lists the scope.
+	 */
+	async listPage(query: SessionPageQuery): Promise<SessionPage | undefined> {
+		this.assertListing(query);
+		if (query.cwd?.includes("\0")) throw new StorageInvalidTextError(0);
+		const indexed = await this.sessionPageIndexes();
+		const database = await this.readerDatabase();
+		const cwds = await this.pageCwds(database, query, indexed);
+		if (cwds !== undefined && cwds.length === 0) return { total: 0, start: 0, items: [], end: 0 };
+		const filter =
+			query.match === undefined ? undefined : this.searchIndex?.sessionFilter(query.match.anyOf, query.match.format);
+		const limit = Math.max(0, Math.floor(query.limit));
+		const offset = Math.max(0, Math.floor(query.offset ?? 0));
+		const base = {
+			scope: {
+				...(cwds === undefined ? {} : { cwds }),
+				...(query.exclude === undefined ? {} : { exclude: query.exclude }),
+			},
+			...(indexed
+				? { otherTimesIndex: renderStorageIdentifiers("sessions", SESSION_PAGE_INDEXES, this.prefix).otherTimes }
+				: {}),
+		};
+		const read = async (statement: SqliteStatement): Promise<readonly SessionPageRow[] | undefined> => {
+			this.assertListing(query);
+			const rows = await database.all<SessionPageRow>(statement.sql, ...statement.params);
+			this.assertListing(query);
+			return rows[0] === undefined || Number(rows[0].other) > 0 ? undefined : rows;
+		};
+		let after = query.after;
+		if (filter !== undefined && after === undefined && offset > 0) {
+			// A page that may pass over sessions starts after a position: the session before the place asked for.
+			const before = await read(
+				sessionPageStatement(this.dialect, this.tables, { ...base, offset: offset - 1, limit: 1 }),
+			);
+			if (before === undefined) return undefined;
+			const row = before[0]!;
+			if (row.kept_id === null) return { total: Number(row.total), start: offset, items: [], end: offset };
+			after = { modifiedAt: row.kept_modified!, createdAt: row.kept_created!, id: row.kept_id };
+		}
+		const rows = await read(
+			filter === undefined
+				? sessionPageStatement(this.dialect, this.tables, {
+						...base,
+						...(after === undefined ? { offset } : { after }),
+						limit,
+						...(query.summaries === true ? { columns: LISTING_SELECT_COLUMNS } : {}),
+					})
+				: sessionMatchPageStatement(this.dialect, this.tables, {
+						...base,
+						...(after === undefined ? {} : { after }),
+						limit,
+						filter,
+						...(query.summaries === true ? { columns: LISTING_SELECT_COLUMNS } : {}),
+					}),
+		);
+		if (rows === undefined) return undefined;
+		const head = rows[0]!;
+		const start = Number(head.start);
+		const items: SessionPageItem[] = [];
+		for (const row of rows) {
+			if (row.n === null || row.kept_id === null || items.length === limit) continue;
+			items.push({
+				position: { modifiedAt: row.kept_modified!, createdAt: row.kept_created!, id: row.kept_id },
+				place: start + Number(row.n) - 1,
+				...(query.match === undefined ? {} : { indexed: filter !== undefined && Number(row.covered) === 1 }),
+				...(query.summaries === true
+					? { summary: summaryFromRow({ ...(row as unknown as ListingRow), search_texts_json: "[]" }) }
+					: {}),
+			});
+		}
+		// The first kept session the page did not return starts the next page: every session before it was returned
+		// or ruled out.
+		const following = filter === undefined ? undefined : rows.filter((row) => row.n !== null)[limit];
+		const end = following === undefined ? start + Number(head.walked) : start + Number(following.n) - 1;
+		const last: SessionPagePosition | undefined =
+			following !== undefined
+				? { modifiedAt: following.before_modified!, createdAt: following.before_created!, id: following.before_id! }
+				: head.last_id === null
+					? undefined
+					: { modifiedAt: head.last_modified!, createdAt: head.last_created!, id: head.last_id };
+		return { total: Number(head.total), start, items, end, ...(last === undefined ? {} : { last }) };
+	}
+
+	/** What the search index tells of each of `sessionIds`: see `SessionStore.matchSessions`. */
+	async matchSessions(
+		sessionIds: readonly string[],
+		match: SessionPageMatch,
+		signal?: AbortSignal,
+	): Promise<ReadonlyMap<string, SessionMatchVerdict> | undefined> {
+		this.assertOpen();
+		signal?.throwIfAborted();
+		const index = this.searchIndex;
+		if (index === undefined) return undefined;
+		if (sessionIds.length === 0) return new Map();
+		const database = await this.readerDatabase();
+		const statement = sessionMatchStatement(
+			this.dialect,
+			this.tables,
+			sessionIds,
+			index.sessionFilter(match.anyOf, match.format),
+		);
+		const rows = await database.all<SessionMatchRow>(statement.sql, ...statement.params);
+		signal?.throwIfAborted();
+		return new Map(
+			rows.map((row) => [row.id, { mayMatch: Number(row.kept) === 1, indexed: Number(row.covered) === 1 }]),
+		);
+	}
+
+	/**
+	 * Gives the sessions table the indexes `listPage` reads, as `atomic storage migrate` does for a role that may not
+	 * create them itself: true when the table has them.
+	 */
+	async prepareSessionPages(): Promise<boolean> {
+		this.assertOpen();
+		return this.sessionPageIndexes();
+	}
+
+	/**
+	 * Gives the sessions table the indexes `listPage` reads, once per database: true when it has them. A connection
+	 * that may not create them (read-only, or a PostgreSQL role that does not own the table) pages without them, by
+	 * reading the sessions table itself.
+	 */
+	private sessionPageIndexes(): Promise<boolean> {
+		// A setup that failed, such as when its lock wait ran out on a busy server, is tried again a while later.
+		if (this.pageIndexesFailedAt !== undefined && Date.now() - this.pageIndexesFailedAt >= PAGE_INDEXES_RETRY_MS) {
+			this.pageIndexes = undefined;
+			this.pageIndexesFailedAt = undefined;
+		}
+		this.pageIndexes ??= (async () => {
+			const ledger = storageMigrationTable(this.prefix);
+			const schema = { ledger, domain: SESSION_PAGES_DOMAIN, revision: SESSION_PAGES_REVISION };
+			if (await storageSchemaCurrent(this.database, schema)) return true;
+			if (this.database.readOnly === true) return false;
+			if (this.dialect.name === "postgres") {
+				const owner = await this.database.get<SqliteRow & { owned: boolean | number }>(
+					`SELECT pg_catalog.pg_has_role(current_user, c.relowner, 'USAGE') AS owned
+					FROM pg_catalog.pg_class c WHERE c.relnamespace = current_schema()::regnamespace AND c.relname = ?`,
+					this.dialect.identifier(this.tables.sessions),
+				);
+				if (owner === undefined || (owner.owned !== true && Number(owner.owned) !== 1)) return false;
+			}
+			const names = renderStorageIdentifiers("sessions", SESSION_PAGE_INDEXES, this.prefix);
+			const sql = sessionPageIndexSql(this.dialect, this.tables, names);
+			const setup = (tx: SqliteExecutor) => withShortSchemaLockWaits(tx, this.dialect, () => tx.exec(sql));
+			const once = setupOnce.ensureStorageSchemaOnce;
+			if (once !== undefined) await once(this.database, schema, setup);
+			else
+				await this.database.transaction((tx) => ensureStorageSchema(tx, this.dialect, schema, () => setup(tx)), {
+					retryTransientFailures: true,
+					concurrency: { kind: "serial", domain: ledger },
+				});
+			return true;
+		})().catch(() => {
+			this.pageIndexesFailedAt = Date.now();
+			return false;
+		});
+		return this.pageIndexes;
+	}
+
+	/** The stored spellings of the project `query.cwd` names among non-internal sessions; undefined for every project. */
+	private async pageCwds(
+		database: SqliteDatabase,
+		query: SessionPageQuery,
+		indexed: boolean,
+	): Promise<readonly string[] | undefined> {
+		if (query.cwd === undefined) return undefined;
+		// A fresh matcher each time, as `list` makes: a project's spellings resolve as the file system has them now.
+		const cwd = query.cwd;
+		const matches = this.cwdMatcher?.(cwd) ?? ((candidate: string | undefined) => candidate === cwd);
+		const statement = sessionPageCwdsStatement(this.tables, indexed);
+		const spellings = (await database.all<SqliteRow & { cwd: string }>(statement.sql, ...statement.params)).map(
+			(row) => row.cwd,
+		);
+		const matched: string[] = [];
+		for (let start = 0; start < spellings.length; start += LISTING_CWD_MATCHES) {
+			this.assertListing(query);
+			const slice = spellings.slice(start, start + LISTING_CWD_MATCHES);
+			const answers = await Promise.all(slice.map((spelling) => matches(spelling)));
+			for (const [index, cwd] of slice.entries()) if (answers[index]) matched.push(cwd);
+		}
+		return matched;
+	}
+
 	async close(): Promise<void> {
 		this.assertOpen();
 		this.closed = true;
 		cancelStoreBackgroundLegacySweep(this);
+		// What indexes this store's writes finishes its index writes in progress before the store goes; it reads no more.
+		await this.searchIndex?.noteClosing();
 		this.scopes.clear();
 		this.summaries.clear();
 		// Notes whose fingerprint is still to take go with the store: their entries are copied by a fork (#6560).
@@ -4616,8 +4852,13 @@ $grant$`);
 		through: number,
 		limit: number,
 		seqs?: readonly number[],
+		omit?: readonly string[],
 	): SqliteStatement {
 		const filter = seqs === undefined ? "" : ` AND ${inJsonList(this.dialect, "seq", true)}`;
+		// A record of a type in `omit` is answered by its seq and ID alone: its body is never read or sent.
+		const omitted = omit?.length
+			? `CASE WHEN chunks = 0 AND substr(entry_json, 1, ${CUSTOM_ENTRY_PREFIX.length}) = '${CUSTOM_ENTRY_PREFIX}' AND ${inJsonList(this.dialect, this.dialect.jsonText("entry_json", "customType"))} THEN 1 ELSE 0 END`
+			: "0";
 		// A view's seqs are dense, so the next batch of a shared history is its next `limit + 1` seqs: each source's
 		// index then reads only those rows, rather than every row after the batch's first.
 		const view = this.entriesView(
@@ -4630,29 +4871,34 @@ $grant$`);
 			sql: withForkViews(
 				[view],
 				`WITH sized AS MATERIALIZED (
-					SELECT seq, chunks, src_id, src_seq, length(entry_json) AS size,
-						CASE WHEN ${this.dialect.textByteLength("entry_json")} <= ? THEN entry_json END AS inline_json
-					FROM ${view.name} WHERE seq > ?${filter} ORDER BY seq LIMIT ?
+					SELECT seq, chunks, src_id, src_seq, entry_id, omitted,
+						CASE WHEN omitted = 1 THEN 0 ELSE length(entry_json) END AS size,
+						CASE WHEN omitted = 0 AND ${this.dialect.textByteLength("entry_json")} <= ? THEN entry_json END AS inline_json
+					FROM (
+						SELECT seq, chunks, src_id, src_seq, entry_id, entry_json, ${omitted} AS omitted
+						FROM ${view.name} WHERE seq > ?${filter} ORDER BY seq LIMIT ?
+					) AS marked
 				), batch AS MATERIALIZED (
 					SELECT count(*) AS fetched, COALESCE(sum(size), 0) AS chars FROM sized
 				), page AS (
-					SELECT seq, chunks, src_id, src_seq, inline_json, fetched, chars AS batch_chars, 0 AS page_chars
-					FROM (SELECT seq, chunks, src_id, src_seq, inline_json FROM sized ORDER BY seq LIMIT ?) AS fitting CROSS JOIN batch
+					SELECT seq, chunks, src_id, src_seq, entry_id, omitted, inline_json, fetched, chars AS batch_chars, 0 AS page_chars
+					FROM (SELECT seq, chunks, src_id, src_seq, entry_id, omitted, inline_json FROM sized ORDER BY seq LIMIT ?) AS fitting CROSS JOIN batch
 					WHERE batch.chars <= ?
 					UNION ALL
-					SELECT seq, chunks, src_id, src_seq, inline_json, fetched, batch_chars, page_chars FROM (
-						SELECT seq, chunks, src_id, src_seq, inline_json, batch.fetched, batch.chars AS batch_chars,
+					SELECT seq, chunks, src_id, src_seq, entry_id, omitted, inline_json, fetched, batch_chars, page_chars FROM (
+						SELECT seq, chunks, src_id, src_seq, entry_id, omitted, inline_json, batch.fetched, batch.chars AS batch_chars,
 							row_number() OVER (ORDER BY seq) AS page_row,
 							sum(size) OVER (ORDER BY seq) AS page_chars
 						FROM sized CROSS JOIN batch WHERE batch.chars > ?
 					) AS windowed WHERE (page_chars <= ? OR page_row = 1) AND page_row <= ?
-				) SELECT seq, COALESCE(inline_json, (
+				) SELECT seq, CASE WHEN omitted = 1 THEN NULL ELSE COALESCE(inline_json, (
 					SELECT e.entry_json FROM ${this.tables.entries} AS e WHERE e.session_id = page.src_id AND e.seq = page.src_seq
-				)) AS entry_json, chunks, fetched, batch_chars, page_chars FROM page ORDER BY seq`,
+				)) END AS entry_json, entry_id, omitted, chunks, fetched, batch_chars, page_chars FROM page ORDER BY seq`,
 			),
 			params: [
 				...forkViewParams([view]),
 				SESSION_READ_INLINE_BYTES,
+				...(omit?.length ? [JSON.stringify(omit)] : []),
 				after,
 				...(seqs === undefined ? [] : [JSON.stringify(seqs)]),
 				limit + 1,
@@ -4718,16 +4964,17 @@ $grant$`);
 		seqs?: readonly number[],
 		epoch?: string | PromiseLike<string | undefined>,
 		viewTables?: ForkViewTables,
+		omit?: { readonly types: readonly string[]; readonly omitted: OmittedForkRecord[] },
 	): Promise<SessionStoredEntry[]> {
 		const tables = viewTables ?? (await this.viewTables(tx, sessionId));
 		const through = range.through ?? FORK_VIEW_END;
 		const entries: SessionStoredEntry[] = [];
 		for (let after = Math.max(0, (range.from ?? 1) - 1), limit: number = SESSION_READ_FETCH.first; ; ) {
-			const pageStatement = this.readRowsPageStatement(tables, sessionId, after, through, limit, seqs);
-			const rows = await tx.all<SqliteRow & FetchRow & { seq: number; entry_json: string; chunks: number }>(
-				pageStatement.sql,
-				...pageStatement.params,
-			);
+			const pageStatement = this.readRowsPageStatement(tables, sessionId, after, through, limit, seqs, omit?.types);
+			const rows = await tx.all<
+				SqliteRow &
+					FetchRow & { seq: number; entry_json: string | null; entry_id: string; omitted: number; chunks: number }
+			>(pageStatement.sql, ...pageStatement.params);
 			const generation = await epoch;
 			// Each entry is noted where it is stored, for a fork to share its row (#6560), only where that can happen.
 			const note =
@@ -4737,8 +4984,12 @@ $grant$`);
 			for (const entry of rows) {
 				const chunks = Number(entry.chunks);
 				const seq = Number(entry.seq);
+				if (Number(entry.omitted) === 1) {
+					omit!.omitted.push({ seq, id: entry.entry_id });
+					continue;
+				}
 				const json =
-					chunks === 0 ? entry.entry_json : await this.readEntryChunks(tx, tables, sessionId, seq, chunks);
+					chunks === 0 ? entry.entry_json! : await this.readEntryChunks(tx, tables, sessionId, seq, chunks);
 				const parsed = JSON.parse(json) as SessionEntry;
 				note?.(parsed, seq, json);
 				entries.push({ seq, entry: parsed });
@@ -6360,7 +6611,11 @@ $grant$`);
 			return seqs.length > limit ? { seqs: seqs.slice(0, limit), nextAfterSeq: seqs[limit - 1]! } : { seqs };
 		});
 	}
-	async readForkWindow(sessionId: string, entryId: string, options?: { readonly archivedReceipts: true }) {
+	async readForkWindow(
+		sessionId: string,
+		entryId: string,
+		options?: { readonly archivedReceipts: true; readonly omitUncopiedRecords?: true },
+	) {
 		this.assertOpen();
 		validateSessionText("sessionId", sessionId);
 		const { indexedForkWindow, forkMetadata, byteMetadata, locateFork } = await import("./fork-window.js");
@@ -6604,7 +6859,18 @@ $grant$`);
 					header,
 					selected.index,
 					selected.leaf,
-					(lo, hi) => this.readRows(tx, sessionId, { from: lo, through: hi }, undefined, generation),
+					(lo, hi, omitted) =>
+						this.readRows(
+							tx,
+							sessionId,
+							{ from: lo, through: hi },
+							undefined,
+							generation,
+							undefined,
+							omitted && options?.omitUncopiedRecords
+								? { types: FORK_UNCOPIED_RECORD_TYPES, omitted }
+								: undefined,
+						),
 					(seqs) => this.readSeqs(tx, sessionId, seqs, generation),
 					metadata,
 					async function* (ranges, kinds, types = []) {
@@ -7020,6 +7286,9 @@ $grant$`);
 				params: [...view.params, JSON.stringify(candidates)],
 			};
 		}
+		// The fallback reads the session's entries with the one readiness row as its outer loop, so while the index is ready
+		// SQLite reads none of them. With the readiness test inside the scan it read every entry of the session, and each
+		// append paid for the whole session: 4 ms at 80,000 entries (#7133).
 		return {
 			sql: `${wanted}, indexed AS MATERIALIZED (
 				SELECT EXISTS (SELECT 1 FROM ${index.sources} WHERE source = 'session-entries' AND backfilled_through >= watermark) AS ready
@@ -7031,8 +7300,8 @@ $grant$`);
 				WHERE (SELECT ready FROM indexed) AND session_id = ? AND broken = 1 AND parent_id IN ${keys}
 				UNION ALL
 				SELECT entry_id, seq, parent_id FROM (
-					SELECT entry_id, seq, ${parentId} AS parent_id FROM ${this.tables.entries}
-					WHERE NOT (SELECT ready FROM indexed) AND session_id = ?
+					SELECT entry_id, seq, ${parentId} AS parent_id FROM indexed CROSS JOIN ${this.tables.entries}
+					WHERE NOT indexed.ready AND session_id = ?
 				) AS raw WHERE entry_id IN ${keys} OR parent_id IN ${keys}
 			) AS facts`,
 			params: [JSON.stringify(candidates), sessionId, sessionId, sessionId],

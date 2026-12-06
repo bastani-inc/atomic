@@ -173,7 +173,7 @@ function previewRecord(text: string, hasDetails: boolean): Component {
 }
 
 function extractRefusalReason(rawText: string, details: IntercomResultDetails | undefined): string {
-	const prefixMatch = rawText.match(/^(?:Message|Reply) to "[^"]*" was not delivered:\s*([\s\S]+)$/);
+	const prefixMatch = rawText.match(/^(?:Message|Reply) to "[^"]*"(?: was not delivered:|: outcome unknown, it may still arrive\.)\s*([\s\S]+)$/);
 	if (prefixMatch?.[1]) {
 		return terminalSafeLabel(prefixMatch[1].trim());
 	}

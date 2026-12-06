@@ -15,10 +15,15 @@ import { schemaCatalogOf } from "../schema-catalog.js";
 import { queueSqliteSchemaSetup } from "../sqlite-open-batch.js";
 import { type RunSequence, sequenceRunner } from "../statement-sequence.js";
 import type {
+	SessionSearchBacklogItem,
+	SessionSearchBacklogPage,
+	SessionSearchBacklogQuery,
 	SessionSearchCoverage,
 	SessionSearchExtendOptions,
 	SessionSearchIndex,
+	SessionSearchIndexSummary,
 	SessionSearchText,
+	SessionSearchWriteWatcher,
 } from "./types.js";
 import { yieldTurn } from "./yield-turn.js";
 
@@ -37,6 +42,7 @@ export const SESSION_SEARCH_TABLES = Object.freeze({
 	entries: "search_entries",
 	trigrams: "search_trgm",
 	entriesForget: "entries_search_forget",
+	lease: "search_lease",
 });
 
 /**
@@ -44,7 +50,7 @@ export const SESSION_SEARCH_TABLES = Object.freeze({
  * limit below and its entries table the autovacuum settings below.
  */
 export const SESSION_SEARCH_TUNING_DOMAIN = "session-search-tuning";
-const SESSION_SEARCH_TUNING_REVISION = 1;
+const SESSION_SEARCH_TUNING_REVISION = 2;
 /**
  * The PostgreSQL trigram index's `gin_pending_list_limit`, in kB: 64 MB rather than the server's default 4 MB. An insert
  * that finds the pending list over this limit merges the whole list into the index itself, inside its transaction and
@@ -69,6 +75,16 @@ const SEARCH_ENTRIES_AUTOVACUUM = `autovacuum_vacuum_insert_threshold = ${SEARCH
 export const SEARCH_PART_CHARS = 4_096;
 export const SEARCH_PART_OVERLAP = 512;
 export const MAX_INDEXED_ENTRY_CHARS = 8 * 1024 * 1024;
+/**
+ * An entry whose text is longer than this many characters (UTF-16 code units) is indexed in parts of
+ * {@link LARGE_PART_CHARS}, not of {@link SEARCH_PART_CHARS}: a long tool output repeats most of its three-character
+ * sequences, which each small part would hold again, so the index holds them once per large part instead.
+ */
+export const LARGE_ENTRY_CHARS = 64 * 1024;
+/** The characters (UTF-16 code units) of one part of an entry longer than {@link LARGE_ENTRY_CHARS}. */
+export const LARGE_PART_CHARS = 1024 * 1024;
+/** The most sessions one page of {@link SqlSessionSearchIndex.backlog} reads. */
+export const SEARCH_BACKLOG_PAGE = 2_048;
 
 type SearchTables = Readonly<Record<keyof typeof SESSION_SEARCH_TABLES, string>>;
 interface SessionTables {
@@ -157,14 +173,16 @@ function prepareDocs(texts: readonly SessionSearchText[]): {
 } {
 	const docs: SearchDoc[] = [];
 	const oversizedSeqs: number[] = [];
-	for (const { seq, text, parts, oversized } of texts) {
+	for (const { seq, text, parts, oversized, wholeParts } of texts) {
 		if (oversized === true || (text !== undefined && text.length > MAX_INDEXED_ENTRY_CHARS)) {
 			oversizedSeqs.push(seq);
 			continue;
 		}
 		const slices =
 			parts !== undefined
-				? parts.flatMap(splitSearchTextParts)
+				? wholeParts === true
+					? parts.filter((part) => part.length > 0)
+					: parts.flatMap(splitSearchTextParts)
 				: text === undefined || text.length === 0
 					? []
 					: splitSearchTextParts(text);
@@ -246,6 +264,13 @@ interface TrigramEngine {
 		cappedTo: number,
 		limit: number,
 	): SqliteStatement;
+	/**
+	 * The `sid` of each indexed row, of any session, whose text may hold `literal`, for a statement that appends its own
+	 * `LIMIT`; undefined where the index cannot find such rows without reading every row.
+	 */
+	sessionHits(tables: SearchTables, literal: string): SqliteStatement | undefined;
+	/** True when session `st.sid` has an indexed row whose text may hold `literal`; the alias `st` is the state row. */
+	sessionProbe(tables: SearchTables, literal: string): SqliteStatement;
 	candidatesFromFirstWindow(
 		database: SqliteDatabase,
 		tables: SearchTables,
@@ -404,6 +429,18 @@ const sqliteFts: TrigramEngine = {
 		return {
 			sql: `DELETE FROM ${tables.fts} WHERE rowid BETWEEN (SELECT sid << 40 FROM ${tables.state} WHERE session_id = ?) AND (SELECT (sid << 40) + 1099511627775 FROM ${tables.state} WHERE session_id = ?)`,
 			params: [sessionId, sessionId],
+		};
+	},
+	sessionHits(tables, literal) {
+		return {
+			sql: `SELECT rowid >> 40 AS sid FROM ${tables.fts} WHERE ${tables.fts} MATCH ?`,
+			params: [ftsLiteral(literal)],
+		};
+	},
+	sessionProbe(tables, literal) {
+		return {
+			sql: `EXISTS (SELECT 1 FROM ${tables.fts} WHERE ${tables.fts} MATCH ? AND rowid BETWEEN st.sid << 40 AND (st.sid << 40) + 1099511627775)`,
+			params: [ftsLiteral(literal)],
 		};
 	},
 	firstCandidatesWindow(tables, sessionId, sets, fromSeq, cappedTo, limit) {
@@ -592,6 +629,8 @@ const postgresTrigrams: TrigramEngine = {
 		const setup = async (tx: SqliteExecutor) => {
 			await tx.exec(`ALTER INDEX ${tables.trigrams} SET (gin_pending_list_limit = ${SEARCH_PENDING_LIST_LIMIT_KB})`);
 			await tx.exec(`ALTER TABLE ${tables.entries} SET (${SEARCH_ENTRIES_AUTOVACUUM})`);
+			// Revision 2: the lease of the background catch-up, which a runtime role may not create itself.
+			await tx.exec(leaseTableSql(dialect, tables));
 		};
 		// Hosts that open a new database at once tune it once: the others wait for it without its lock (#6560).
 		const once = setupOnce.ensureStorageSchemaOnce;
@@ -637,6 +676,21 @@ const postgresTrigrams: TrigramEngine = {
 		return {
 			sql: `DELETE FROM ${tables.entries} WHERE sid IN (SELECT sid FROM ${tables.state} WHERE session_id = ?)`,
 			params: [sessionId],
+		};
+	},
+	sessionHits(tables, literal) {
+		// Text without three letters or digits in a row gives the trigram index nothing to look up: such a read would
+		// scan the whole table.
+		if (likeColumn(literal) !== "body") return undefined;
+		return {
+			sql: `SELECT sid FROM ${tables.entries} WHERE body LIKE ? ESCAPE '\\'`,
+			params: [likePattern(literal)],
+		};
+	},
+	sessionProbe(tables, literal) {
+		return {
+			sql: `EXISTS (SELECT 1 FROM ${tables.entries} AS hit WHERE hit.sid = st.sid AND ${likeColumn(literal).replace("body", "hit.body")} LIKE ? ESCAPE '\\')`,
+			params: [likePattern(literal)],
 		};
 	},
 	firstCandidatesWindow(tables, sessionId, sets, fromSeq, cappedTo, limit) {
@@ -737,6 +791,12 @@ const postgresTrigrams: TrigramEngine = {
 	},
 };
 
+/** The table of the lease that lets one process at a time catch up a store's index. */
+function leaseTableSql(dialect: StorageDialect, tables: SearchTables): string {
+	const { int, text } = dialect.types;
+	return `CREATE TABLE IF NOT EXISTS ${tables.lease} (name ${text} PRIMARY KEY, holder ${text} NOT NULL, expires_at ${int} NOT NULL)${dialect.tableOptions}`;
+}
+
 function engineFor(dialect: StorageDialect): TrigramEngine {
 	return dialect.name === "postgres" ? postgresTrigrams : sqliteFts;
 }
@@ -748,6 +808,27 @@ function mergeCandidateSeqs(
 ): readonly number[] {
 	if (wholeSeqs.length === 0) return engineSeqs;
 	return [...new Set([...engineSeqs, ...wholeSeqs])].sort((a, b) => a - b).slice(0, limit);
+}
+
+/** The most indexed rows a page of sessions reads per literal before it reads each session's rows instead. */
+export const SESSION_FILTER_HITS = 4_096;
+
+/**
+ * The SQL with which one statement keeps, of the sessions it walks, those that may hold a match (see
+ * `SessionPageQuery.match`). The expressions read `st`, the session's search state row LEFT JOINed on
+ * `st.session_id`, and `w.last_seq`, the session's last entry.
+ */
+export interface SessionFilterSql {
+	/** The common table expressions the expressions read, each `name AS MATERIALIZED (...)`. */
+	readonly ctes: readonly SqliteStatement[];
+	/** True for a session the index covers through its last entry. */
+	readonly covered: SqliteStatement;
+	/** True for a session that may hold a match: one the index does not cover, or whose indexed text may. */
+	readonly keep: SqliteStatement;
+	/** True when every literal's indexed rows were read whole, so no session's rows are read on their own. */
+	readonly listed: SqliteStatement;
+	/** The state table, to join as `st`. */
+	readonly state: string;
 }
 
 export class SqlSessionSearchIndex implements SessionSearchIndex {
@@ -765,6 +846,9 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 	private mayMerge = true;
 	/** The connection the index's queries of a session read on; see `readOn`. */
 	private reads: (sessionId: string) => Promise<SqliteDatabase> | SqliteDatabase = () => this.database;
+	private readonly watchers = new Set<SessionSearchWriteWatcher>();
+	/** Set once the store's close began: no watcher is added after it. */
+	private closing = false;
 
 	private constructor(database: SqliteDatabase, sessionTables: SessionTables, tables: SearchTables) {
 		this.database = database;
@@ -826,7 +910,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 									? ""
 									: `; INSERT INTO ${ledger} (domain, version, applied_at) VALUES ('schema:${SESSION_SEARCH_TUNING_DOMAIN}', ${SESSION_SEARCH_TUNING_REVISION}, ${dialect.nowMs}) ON CONFLICT DO NOTHING`;
 							await tx.exec(
-								`CREATE TABLE IF NOT EXISTS ${tables.state} (sid ${rowKey}, session_id ${text} NOT NULL UNIQUE, format ${int} NOT NULL, indexed_seq ${int} NOT NULL, revision ${text} NOT NULL, entry_id ${text} NOT NULL)${dialect.tableOptions}${tuned}`,
+								`CREATE TABLE IF NOT EXISTS ${tables.state} (sid ${rowKey}, session_id ${text} NOT NULL UNIQUE, format ${int} NOT NULL, indexed_seq ${int} NOT NULL, revision ${text} NOT NULL, entry_id ${text} NOT NULL)${dialect.tableOptions}; ${leaseTableSql(dialect, tables)}${tuned}`,
 							);
 							await engine.create(tx, dialect, tables, sessionTables);
 							created = true;
@@ -910,6 +994,232 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 		this.reads = reader;
 	}
 
+	watchWrites(watcher: SessionSearchWriteWatcher): () => void {
+		if (this.closing) return () => {};
+		this.watchers.add(watcher);
+		return () => {
+			this.watchers.delete(watcher);
+		};
+	}
+
+	/** Tells the watchers that a write of session `sessionId`, which now ends at entry `lastSeq`, committed. */
+	noteWritten(sessionId: string, lastSeq: number): void {
+		for (const watcher of this.watchers) {
+			try {
+				watcher.written(sessionId, lastSeq);
+			} catch {
+				// A watcher's failure is its own: the write committed.
+			}
+		}
+	}
+
+	/**
+	 * Tells the watchers that the store is closing, and waits until they have finished their own index writes. A
+	 * watcher's failure stops neither the others nor the close, and no watcher is added after the close began.
+	 */
+	async noteClosing(): Promise<void> {
+		this.closing = true;
+		const watchers = [...this.watchers];
+		this.watchers.clear();
+		await Promise.allSettled(
+			watchers.map(async (watcher) => {
+				await watcher.closing?.();
+			}),
+		);
+	}
+
+	/**
+	 * Takes, or renews, the lease that lets one holder at a time catch up this store's index, for `ttlMs` by the
+	 * database's clock: true when `holder` has it now. Every process that shares the database sees the same lease. False
+	 * where the lease cannot be taken, as on a PostgreSQL database whose role may not create its table.
+	 */
+	async claimBackfill(holder: string, ttlMs: number): Promise<boolean> {
+		if (this.database.readOnly === true) return false;
+		const now = this.dialect.nowMs;
+		const claim = async () =>
+			(
+				await this.database.run(
+					`INSERT INTO ${this.tables.lease} (name, holder, expires_at) VALUES ('backfill', ?, ${now} + ?)
+					ON CONFLICT (name) DO UPDATE SET holder = excluded.holder, expires_at = excluded.expires_at
+					WHERE ${this.tables.lease}.holder = excluded.holder OR ${this.tables.lease}.expires_at < ${now}`,
+					holder,
+					ttlMs,
+				)
+			).changes === 1;
+		try {
+			return await claim();
+		} catch {
+			// A store set up before the lease existed: create its table, where this role may.
+			try {
+				await this.database.exec(leaseTableSql(this.dialect, this.tables));
+				return await claim();
+			} catch {
+				return false;
+			}
+		}
+	}
+
+	/**
+	 * Extends the backfill lease `holder` still has by `ttlMs`, by the database's clock: true when it did. It never
+	 * takes a lease another holder has, one that ran out, or one that was given up, so a renewal that arrives late
+	 * cannot bring a released lease back.
+	 */
+	async renewBackfill(holder: string, ttlMs: number): Promise<boolean> {
+		try {
+			const now = this.dialect.nowMs;
+			const renewed = await this.database.run(
+				`UPDATE ${this.tables.lease} SET expires_at = ${now} + ? WHERE name = 'backfill' AND holder = ? AND expires_at > ${now}`,
+				ttlMs,
+				holder,
+			);
+			return renewed.changes === 1;
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * Whether `holder` has the backfill lease, read inside the write transaction `tx` and, on PostgreSQL, locked until it
+	 * ends, so a write that holder makes commits only while the lease is still its own. True without a holder.
+	 */
+	private async holdsLease(tx: SqliteExecutor, holder: string | undefined): Promise<boolean> {
+		if (holder === undefined) return true;
+		try {
+			const row = await tx.get(
+				`SELECT holder FROM ${this.tables.lease} WHERE name = 'backfill' AND holder = ? AND expires_at > ${this.dialect.nowMs}${this.dialect.lockClause("update")}`,
+				holder,
+			);
+			return row !== undefined;
+		} catch {
+			return false;
+		}
+	}
+
+	/** Gives up the backfill lease, if `holder` has it. */
+	async releaseBackfill(holder: string): Promise<void> {
+		await this.database
+			.run(`DELETE FROM ${this.tables.lease} WHERE name = 'backfill' AND holder = ?`, holder)
+			.catch(() => undefined);
+	}
+
+	/**
+	 * Records, for `ttlMs` by the database's clock, that the catch-up of `holder` is paused while its session saves
+	 * entries (a row of the lease table, `backfill:paused`), or with `paused` false removes the record. Only the holder
+	 * of the live lease records a pause, and a holder removes only its own record.
+	 */
+	async markBackfillPaused(holder: string, paused: boolean, ttlMs: number): Promise<void> {
+		if (!paused) {
+			await this.database.run(
+				`DELETE FROM ${this.tables.lease} WHERE name = 'backfill:paused' AND holder = ?`,
+				holder,
+			);
+			return;
+		}
+		// Only while `holder` has the live lease. The check locks the lease row until the record is written, so a
+		// handoff of the lease waits for the write, and a write that waited for a handoff finds the new holder and
+		// writes nothing: an old holder's late write never replaces the record of the holder that has the lease now.
+		await this.database.transaction(
+			async (tx) => {
+				if (!(await this.holdsLease(tx, holder))) return;
+				await tx.run(
+					`INSERT INTO ${this.tables.lease} (name, holder, expires_at) VALUES ('backfill:paused', ?, ${this.dialect.nowMs} + ?)
+					ON CONFLICT (name) DO UPDATE SET holder = excluded.holder, expires_at = excluded.expires_at`,
+					holder,
+					ttlMs,
+				);
+			},
+			{ retryTransientFailures: true, concurrency: { kind: "serial", domain: this.tables.lease } },
+		);
+	}
+
+	/** Whether the holder of the live backfill lease recorded that its catch-up is paused. */
+	async backfillPaused(): Promise<boolean> {
+		try {
+			const now = this.dialect.nowMs;
+			const row = await this.database.get(
+				`SELECT p.holder FROM ${this.tables.lease} p JOIN ${this.tables.lease} l
+				ON l.name = 'backfill' AND l.holder = p.holder AND l.expires_at > ${now}
+				WHERE p.name = 'backfill:paused' AND p.expires_at > ${now}`,
+			);
+			return row !== undefined;
+		} catch {
+			return false;
+		}
+	}
+
+	/** Whether a holder has the backfill lease now: false, too, where no process has taken it yet. */
+	async backfillLeased(): Promise<boolean> {
+		try {
+			const row = await this.database.get(
+				`SELECT holder FROM ${this.tables.lease} WHERE name = 'backfill' AND expires_at > ${this.dialect.nowMs}`,
+			);
+			return row !== undefined;
+		} catch {
+			// No lease table: no process has taken the lease on this store.
+			return false;
+		}
+	}
+
+	async backlog(format: number, page: SessionSearchBacklogQuery = {}): Promise<SessionSearchBacklogPage> {
+		const limit = Math.max(1, Math.min(page.limit ?? SEARCH_BACKLOG_PAGE, SEARCH_BACKLOG_PAGE));
+		// A page of sessions by id, so each statement reads a bounded part of the sessions table however many it holds.
+		const rows = await this.database.all<
+			SqliteRow & {
+				session_id: string;
+				last_seq: number | bigint;
+				modified_at: string;
+				indexed_seq: number | bigint | null;
+			}
+		>(
+			`SELECT s.id AS session_id, s.last_seq, s.modified_at,
+				CASE WHEN st.format = ? AND st.revision LIKE 'g:%' THEN st.indexed_seq ELSE 0 END AS indexed_seq
+			FROM (SELECT id, last_seq, modified_at FROM ${this.sessionTables.sessions} WHERE id > ? ORDER BY id LIMIT ?) s
+			LEFT JOIN ${this.tables.state} st ON st.session_id = s.id
+			ORDER BY s.id`,
+			format,
+			page.after ?? "",
+			limit,
+		);
+		const items: SessionSearchBacklogItem[] = [];
+		for (const row of rows) {
+			const lastSeq = Number(row.last_seq);
+			const indexedSeq = Number(row.indexed_seq ?? 0);
+			if (lastSeq > 1 && indexedSeq !== lastSeq)
+				items.push({
+					sessionId: row.session_id,
+					indexedSeq: Math.min(indexedSeq, lastSeq),
+					lastSeq,
+					modifiedAt: row.modified_at,
+				});
+		}
+		return rows.length < limit ? { items } : { items, next: rows.at(-1)!.session_id };
+	}
+
+	async summary(format: number): Promise<SessionSearchIndexSummary> {
+		const row = await this.database.get<
+			SqliteRow & {
+				sessions: number | bigint | string;
+				entries: number | bigint | string;
+				complete_sessions: number | bigint | string;
+				indexed_entries: number | bigint | string;
+			}
+		>(
+			`SELECT count(*) AS sessions, coalesce(sum(s.last_seq), 0) AS entries,
+				coalesce(sum(CASE WHEN st.format = ? AND st.indexed_seq >= s.last_seq THEN 1 ELSE 0 END), 0) AS complete_sessions,
+				coalesce(sum(CASE WHEN st.format = ? THEN CASE WHEN st.indexed_seq < s.last_seq THEN st.indexed_seq ELSE s.last_seq END ELSE 0 END), 0) AS indexed_entries
+			FROM ${this.sessionTables.sessions} s LEFT JOIN ${this.tables.state} st ON st.session_id = s.id
+			WHERE s.last_seq > 1`,
+			format,
+			format,
+		);
+		return {
+			sessions: Number(row?.sessions ?? 0),
+			entries: Number(row?.entries ?? 0),
+			completeSessions: Number(row?.complete_sessions ?? 0),
+			indexedEntries: Number(row?.indexed_entries ?? 0),
+		};
+	}
+
 	async coverage(sessionId: string, format: number): Promise<SessionSearchCoverage | undefined> {
 		const row = await (await this.reads(sessionId)).get<CoverageRow>(
 			`SELECT s.last_seq, s.revision AS session_revision, st.sid, st.format, st.indexed_seq, st.revision AS generation
@@ -949,6 +1259,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 			let backlog = false;
 			const extended = await this.writeTransaction(sessionId, async (tx) => {
 				options?.signal?.throwIfAborted();
+				if (!(await this.holdsLease(tx, options?.lease))) return false;
 				const row = await tx.get<CoverageRow>(
 					`SELECT s.last_seq, s.revision AS session_revision, st.sid, st.format, st.indexed_seq, st.revision AS generation, st.entry_id AS whole_seqs
 					FROM ${this.sessionTables.sessions} s LEFT JOIN ${this.tables.state} st ON st.session_id = s.id
@@ -1004,6 +1315,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 		}
 		const started = await this.writeTransaction(sessionId, async (tx) => {
 			options?.signal?.throwIfAborted();
+			if (!(await this.holdsLease(tx, options?.lease))) return undefined;
 			const row = await tx.get<CoverageRow>(
 				`SELECT s.last_seq, s.revision AS session_revision, st.sid, st.format, st.indexed_seq, st.revision AS generation, st.entry_id AS whole_seqs
 				FROM ${this.sessionTables.sessions} s LEFT JOIN ${this.tables.state} st ON st.session_id = s.id
@@ -1032,6 +1344,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 		await yieldTurn();
 		const lockAndCheck = async (tx: SqliteExecutor): Promise<boolean> => {
 			options?.signal?.throwIfAborted();
+			if (!(await this.holdsLease(tx, options?.lease))) return false;
 			const locked = await tx.run(
 				`UPDATE ${this.tables.state} SET indexed_seq = indexed_seq WHERE sid = ? AND session_id = ? AND format = ? AND indexed_seq = ? AND revision = ?`,
 				sid,
@@ -1079,6 +1392,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 				sessionId,
 			);
 			if (!session || Number(session.last_seq) < throughSeq) return false;
+			if (!(await this.holdsLease(tx, options?.lease))) return false;
 			const published = await tx.run(
 				`UPDATE ${this.tables.state} SET indexed_seq = ?, entry_id = ? WHERE sid = ? AND session_id = ? AND format = ? AND indexed_seq = ? AND revision = ?`,
 				throughSeq,
@@ -1166,6 +1480,60 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 		}, this.searchWrite(sessionId));
 		if (prepared) this.writesPrepared = true;
 		return result;
+	}
+
+	/**
+	 * The SQL with which a page of sessions keeps those that may hold text with every literal of some set of `anyOf`, by
+	 * the index for text format `format`. Each literal's test is the one `candidates` makes of an entry, so a session
+	 * that `candidates` would give an entry of is kept. A literal's indexed rows are read once for the statement, up to
+	 * {@link SESSION_FILTER_HITS} of them; a literal with more is tested in each session's own rows.
+	 */
+	sessionFilter(anyOf: readonly (readonly string[])[], format: number): SessionFilterSql {
+		const covered: SqliteStatement = {
+			sql: "(st.sid IS NOT NULL AND st.format = ? AND st.revision LIKE 'g:%' AND st.indexed_seq = w.last_seq)",
+			params: [format],
+		};
+		const sets = normalizeSets(anyOf);
+		const literals = [...new Set(sets.flat())];
+		const hits = literals.map((literal) => this.engine.sessionHits(this.tables, literal));
+		// A set left without a literal the index can look up gives no session the index can rule out.
+		if (sets.length === 0 || sets.length !== anyOf.length || hits.some((hit) => hit === undefined))
+			return {
+				ctes: [],
+				covered,
+				keep: { sql: "w.last_seq > 0", params: [] },
+				listed: { sql: "1 = 1", params: [] },
+				state: this.tables.state,
+			};
+		const ctes = hits.map((hit, index) => ({
+			sql: `search_hits_${index} AS MATERIALIZED (${hit!.sql} LIMIT ?)`,
+			params: [...hit!.params, SESSION_FILTER_HITS],
+		}));
+		const complete = (index: number) => `(SELECT count(*) FROM search_hits_${index}) < ?`;
+		const params: SqliteValue[] = [...covered.params];
+		const tests = sets.map((all) =>
+			all
+				.map((literal) => {
+					const index = literals.indexOf(literal);
+					const probe = this.engine.sessionProbe(this.tables, literal);
+					params.push(SESSION_FILTER_HITS, ...probe.params);
+					return `(CASE WHEN ${complete(index)} THEN st.sid IN (SELECT sid FROM search_hits_${index}) ELSE ${probe.sql} END)`;
+				})
+				.join(" AND "),
+		);
+		return {
+			ctes,
+			covered,
+			keep: {
+				sql: `(w.last_seq > 0 AND (NOT ${covered.sql} OR st.entry_id <> '' OR ${tests.map((test) => `(${test})`).join(" OR ")}))`,
+				params,
+			},
+			listed: {
+				sql: `(${literals.map((_, index) => complete(index)).join(" AND ")})`,
+				params: literals.map(() => SESSION_FILTER_HITS),
+			},
+			state: this.tables.state,
+		};
 	}
 
 	async candidates(

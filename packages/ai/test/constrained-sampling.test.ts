@@ -114,12 +114,39 @@ describe("constrained tool sampling", () => {
 			supportsOpenAIGrammarTools: false,
 			supportsStrictMode: false,
 		})[0];
-		expect(fallback).toMatchObject({ type: "function", name: "sample_tool" });
-		expect("strict" in (fallback as object)).toBe(false);
+		expect(fallback).toMatchObject({ type: "function", name: "sample_tool", strict: false });
 
 		expect(convertResponsesTools([makeTool({ constrainedSampling: false })])).toEqual(
 			convertResponsesTools([makeTool()]),
 		);
+	});
+
+	it("never sends a tool strict to an endpoint without strict mode, even when every tool is asked to be (#7188)", () => {
+		const tool = makeTool({
+			parameters: Type.Object(
+				{ payload: Type.String(), label: Type.Optional(Type.String()) },
+				{ additionalProperties: false },
+			),
+		});
+		const converted = convertResponsesTools([tool], { supportsStrictMode: false, strict: true })[0];
+		assert.deepEqual(converted, {
+			type: "function",
+			name: "sample_tool",
+			description: "Sample tool",
+			parameters: {
+				type: "object",
+				properties: { payload: { type: "string" }, label: { type: "string" } },
+				required: ["payload"],
+				additionalProperties: false,
+			},
+			strict: false,
+		});
+		expect(() =>
+			convertResponsesTools([makeTool({ constrainedSampling: { type: "json_schema", strict: "require" } })], {
+				supportsStrictMode: false,
+				strict: true,
+			}),
+		).toThrow('Tool "sample_tool" requires JSON-schema constrained sampling');
 	});
 
 	it("derives strict provider schemas without changing tool definitions", () => {

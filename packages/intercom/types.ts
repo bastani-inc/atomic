@@ -101,7 +101,13 @@ export type DeliveryFailureReasonCode =
 	 * keep it is down: it may be authorized shortly. Carried as `delivery_failed.routeUnavailable`, not as the wire
 	 * `reasonCode`, which older clients validate against the codes they know.
 	 */
-	| "route_unavailable";
+	| "route_unavailable"
+	/**
+	 * The message may have reached its recipient, which did not confirm it in time, or an earlier attempt of it may have:
+	 * neither delivered nor refused, so a new send could deliver it twice. Carried as `delivery_failed.outcomeUnknown`,
+	 * not as the wire `reasonCode`, which older clients validate against the codes they know.
+	 */
+	| "outcome_unknown";
 
 /** #4642: why the broker refused a hosted-session request; see `IntercomHostedSessionError`. */
 export type HostedSessionRefusalCode = "invalid_hosted_frame" | "invalid_hosted_session" | "not_hosted_by_connection";
@@ -486,6 +492,8 @@ export type BrokerMessage =
 			attemptId?: string;
 			/** #4997, #5101: the refusal may not be final (`route_unavailable`); older clients ignore it. */
 			routeUnavailable?: true;
+			/** The message may have reached its recipient (`outcome_unknown`); older clients ignore it. */
+			outcomeUnknown?: true;
 			/** #4386: the typed refusal of a reply to a released subagent; its `code` equals `reasonCode`. */
 			error?: SerializedIntercomReleasedReplyError | SerializedIntercomHostedSessionError;
 			/**

@@ -1,28 +1,27 @@
 import { createTimeoutSignal } from "@bastani/atomic-timers";
 import { asyncScope } from "../async-scope.ts";
 import type { SessionEntry } from "../session-manager-types.ts";
-import {
-	MAX_INDEXED_ENTRY_CHARS,
-	SEARCH_PART_CHARS,
-	SEARCH_PART_OVERLAP,
-	splitSearchTextParts,
-} from "../storage/session/session-search-index.js";
 import type {
 	SessionEntriesPage,
 	SessionEntriesQuery,
 	SessionEntryAt,
 	SessionSearchIndex,
-	SessionSearchText,
 	SessionStore,
 } from "../storage/session/types.js";
 import { isMultilineSearchPattern, type LiteralQuery } from "./history-literals.js";
 import { nextHistoryTurn } from "./history-pacer.ts";
 import {
+	type EntriesMatched,
+	type EntryLinesKept,
+	type EntryMatchOutcome,
+	type EntryMatchRequest,
 	type MultilineSpan,
+	matchEntriesInWorker,
 	matchLinesInWorker,
 	matchLinesNativeInWorker,
 	matchMultilineInWorker,
 	type NativeLinesOutcome,
+	type RawEntryItem,
 	renderRawEntryInWorker,
 	type WorkerOutlineInfo,
 } from "./history-regex-worker.js";
@@ -65,8 +64,10 @@ export const MAX_MATCHES_PER_SESSION = 10;
 const SLICE_MS = 2;
 /**
  * The longest a batch of lines may take the native search engine on this thread before the search matches its later
- * batches on a pattern worker. Literal and simple patterns take a hundredth of it on 64 KB; patterns with Unicode classes,
- * such as `\d`, can take several milliseconds, which every other history call and session would wait for.
+ * batches on a pattern worker. Once built, most patterns take a twentieth of it on 64 KB. Building a pattern with
+ * Unicode classes, such as `\d`, takes about 1.5 ms, which the native engine pays once for the last 32 patterns it
+ * built; a pattern it can't run on its fast path, such as a word boundary on text that isn't all ASCII, still takes
+ * milliseconds on every batch, which every other history call and session would wait for.
  */
 const NATIVE_ON_THREAD_MS = 0.5;
 const PROGRESS_FLOOR_MS = 250;
@@ -76,8 +77,8 @@ const PAGE_SEQS = 256;
 const OUTLINE_PAGE_SEQS = 32;
 const LOOKAHEAD_PAGE_SEQS = 32;
 const WINDOW_MAX_SEQS = PAGE_SEQS;
-const PAGE_CHARS = 64 * 1024;
-const LARGE_ENTRY_BYTES = 256 * 1024;
+export const PAGE_CHARS = 64 * 1024;
+export const LARGE_ENTRY_BYTES = 256 * 1024;
 const UTF8_SCAN_SLICE_BYTES = 256 * 1024;
 const REGEX_BATCH_CHARS = 64 * 1024;
 export const MATCH_SPAN_CHARS = 16 * 1024;
@@ -88,7 +89,7 @@ const LOOKAHEAD_SYNTAX = /\(\?[=!]/;
 const MULTILINE_MODIFIER_SYNTAX = /\(\?[a-ln-zA-Z]*m[a-zA-Z]*(?:-[a-zA-Z]*)?:/;
 const CANDIDATE_PAGE = 64;
 const EXTRA_COUNT_SEQS = 500;
-const SKIPPED_TYPES: readonly string[] = ["custom"];
+export const SKIPPED_TYPES: readonly string[] = ["custom", "worktree_snapshot"];
 const PREVIEW_CHARS = 72;
 
 export const MULTILINE_WINDOW_NOTE = `multi-line matches are searched up to ${MATCH_SPAN_CHARS / 1024} KB of text or ${WINDOW_MAX_SEQS} entries past where they start, so a longer match is not shown`;
@@ -100,6 +101,27 @@ export type BudgetStop = "byte" | "row" | "scan" | "time";
 
 /** Set once a pattern worker could not load the native search engine: batches then stay on this thread. */
 let nativeWorkerUnavailable = false;
+
+/**
+ * The window over which this thread's native matching is measured, and the share of it the matching of all history
+ * searches together may take. A search's batches can each stay under {@link NATIVE_ON_THREAD_MS}, and a search can end
+ * after one batch, which is also the one that builds its pattern; hundreds of searches at once still kept the
+ * engine's thread matching for a large share of its time (#7111). Once their matching passes this share of a window,
+ * every search's batches go to a pattern worker for the rest of it, whatever their pattern.
+ */
+const ENGINE_MATCH_WINDOW_MS = 1_000;
+const ENGINE_MATCH_SHARE = 0.1;
+let engineMatchWindowStart = Number.NEGATIVE_INFINITY;
+let engineMatchMs = 0;
+
+/** Whether the native matching on this thread has used up its share of the current window. */
+function engineMatchShareSpent(now: number): boolean {
+	if (now - engineMatchWindowStart >= ENGINE_MATCH_WINDOW_MS) {
+		engineMatchWindowStart = now;
+		engineMatchMs = 0;
+	}
+	return engineMatchMs >= ENGINE_MATCH_WINDOW_MS * ENGINE_MATCH_SHARE;
+}
 
 export class HistoryDeadlineError extends Error {
 	constructor() {
@@ -307,9 +329,16 @@ export function cutTextToUtf8Bytes(text: string, maxBytes: number): string {
 }
 
 interface EntryPager {
-	page(fromSeq: number, toSeq: number, budget: HistoryCallBudget, maxChars?: number): Promise<SessionEntriesPage>;
+	/** `raw` reads entries as their stored JSON, for a pattern worker to parse (`SessionEntriesQuery.raw`). */
+	page(
+		fromSeq: number,
+		toSeq: number,
+		budget: HistoryCallBudget,
+		maxChars?: number,
+		raw?: boolean,
+	): Promise<SessionEntriesPage>;
 	/** The entries at `seqs`, in ascending order, up to a page of them, in one read. */
-	pick(seqs: readonly number[], budget: HistoryCallBudget): Promise<SessionEntriesPage>;
+	pick(seqs: readonly number[], budget: HistoryCallBudget, raw?: boolean): Promise<SessionEntriesPage>;
 }
 
 export function entryPager(store: SessionStore, sessionId: string): EntryPager {
@@ -332,9 +361,13 @@ export function entryPager(store: SessionStore, sessionId: string): EntryPager {
 		return page;
 	};
 	return {
-		page: (fromSeq, toSeq, budget, maxChars = PAGE_CHARS) => read({ fromSeq, toSeq, maxChars }, budget),
-		pick: (seqs, budget) =>
-			read({ fromSeq: seqs[0] ?? 1, toSeq: seqs.at(-1) ?? 0, seqs, maxChars: PAGE_CHARS }, budget),
+		page: (fromSeq, toSeq, budget, maxChars = PAGE_CHARS, raw = false) =>
+			read({ fromSeq, toSeq, maxChars, ...(raw ? { raw } : {}) }, budget),
+		pick: (seqs, budget, raw = false) =>
+			read(
+				{ fromSeq: seqs[0] ?? 1, toSeq: seqs.at(-1) ?? 0, seqs, maxChars: PAGE_CHARS, ...(raw ? { raw } : {}) },
+				budget,
+			),
 	};
 }
 
@@ -373,28 +406,17 @@ export function oneLine(text: string, limit: number): string {
 export interface RenderedEntry {
 	readonly seq: number;
 	readonly lineCount: number;
-	readonly oversized: boolean;
 	lineAt(index: number): string;
 	sliceLines(startLine: number, endLine: number): string[];
-	searchParts(budget: HistoryCallBudget): Promise<string[]>;
 }
 
 function smallRenderedEntry(seq: number, lines: readonly string[]): RenderedEntry {
-	const totalChars = lines.reduce((sum, line) => sum + line.length + 1, 0);
 	return {
 		seq,
 		lineCount: lines.length,
-		oversized: totalChars > MAX_INDEXED_ENTRY_CHARS,
 		lineAt: (index) => lines[index] ?? "",
 		sliceLines: (startLine, endLine) => lines.slice(startLine, endLine + 1),
-		searchParts: async () => (lines.length === 0 ? [] : splitSearchTextParts(lines.join("\n"))),
 	};
-}
-
-function utf8BoundaryBackward(bytes: Uint8Array, pos: number): number {
-	let at = Math.min(pos, bytes.byteLength);
-	while (at > 0 && at > pos - 4 && (bytes[at]! & 0xc0) === 0x80) at--;
-	return at;
 }
 
 async function largeRenderedEntry(seq: number, utf8: Uint8Array, budget: HistoryCallBudget): Promise<RenderedEntry> {
@@ -418,7 +440,6 @@ async function largeRenderedEntry(seq: number, utf8: Uint8Array, budget: History
 	return {
 		seq,
 		lineCount: lineStarts.length,
-		oversized: utf8.byteLength > MAX_INDEXED_ENTRY_CHARS,
 		lineAt,
 		sliceLines(startLine, endLine) {
 			const clampedStart = Math.max(0, startLine);
@@ -428,30 +449,43 @@ async function largeRenderedEntry(seq: number, utf8: Uint8Array, budget: History
 			for (let i = clampedStart; i <= clampedEnd; i++) out.push(lineAt(i));
 			return out;
 		},
-		async searchParts(callBudget) {
-			const stepBytes = SEARCH_PART_CHARS * 3;
-			const overlapBytes = SEARCH_PART_OVERLAP * 3;
-			const parts: string[] = [];
-			for (let start = 0; start < utf8.byteLength; ) {
-				const rawEnd = Math.min(utf8.byteLength, start + stepBytes + overlapBytes);
-				const end = rawEnd < utf8.byteLength ? utf8BoundaryBackward(utf8, rawEnd) : rawEnd;
-				parts.push(...splitSearchTextParts(utf8Decoder.decode(utf8.subarray(start, end))));
-				if (end >= utf8.byteLength) break;
-				const nextStart = utf8BoundaryBackward(utf8, start + stepBytes);
-				start = nextStart > start ? nextStart : end;
-				await callBudget.pace();
-			}
-			return parts;
-		},
 	};
+}
+
+function rawByteLength(chunks: readonly Uint8Array[]): number {
+	return chunks.reduce((total, chunk) => total + chunk.byteLength, 0);
+}
+
+/** Whether a read returned `item` as stored JSON of more than {@link LARGE_ENTRY_BYTES}: it is rendered on its own. */
+function isLargeRawEntry(item: SessionEntryAt): boolean {
+	return item.rawChunks !== undefined && rawByteLength(item.rawChunks) > LARGE_ENTRY_BYTES;
+}
+
+/** An entry a store read returned as its stored JSON, parsed as the store parses entries it returns parsed. */
+function parseRawEntry(chunks: readonly Uint8Array[], formatVersion: number | undefined): SessionEntry {
+	const parsed = JSON.parse(
+		utf8Decoder.decode(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)),
+	) as SessionEntry;
+	// Before format 3, a custom message's role was `hookMessage`.
+	if (
+		formatVersion === undefined ||
+		formatVersion >= 3 ||
+		parsed?.type !== "message" ||
+		(parsed.message as { readonly role?: string }).role !== "hookMessage"
+	)
+		return parsed;
+	return { ...parsed, message: { ...parsed.message, role: "custom" } } as SessionEntry;
 }
 
 async function materializeEntry(
 	item: SessionEntryAt,
 	budget: HistoryCallBudget,
 ): Promise<{ readonly entry: RenderedEntry } | { readonly timedOut: true }> {
-	if (item.rawChunks === undefined) {
-		const lines = renderedLines(item.entry);
+	// A raw read returns small entries as their JSON too; they are parsed here, as a read that is not raw parses them.
+	if (item.rawChunks === undefined || rawByteLength(item.rawChunks) <= LARGE_ENTRY_BYTES) {
+		const lines = renderedLines(
+			item.rawChunks === undefined ? item.entry : parseRawEntry(item.rawChunks, item.rawFormatVersion),
+		);
 		await budget.pace();
 		return { entry: smallRenderedEntry(item.seq, lines) };
 	}
@@ -1258,6 +1292,13 @@ interface EntryMatchUnit {
 	readonly endLine: number;
 }
 
+/** A candidate a pattern worker parsed, rendered and matched: its rendering, its matching lines, and their characters. */
+interface PrematchedEntry {
+	readonly entry: RenderedEntry | null;
+	readonly matched: readonly number[];
+	readonly chars: number;
+}
+
 interface WindowPart {
 	readonly seq: number;
 	readonly lines: readonly string[];
@@ -1279,7 +1320,6 @@ class SessionSearcher {
 	private readonly lookbehind: boolean;
 	private examined = false;
 	private coverage: { indexedSeq: number; lastSeq: number; generation?: string; revision?: string } | undefined;
-	private indexing = false;
 	private lastSeq = 0;
 	private startTimedOut = false;
 	private readonly lines: string[] = [];
@@ -1302,6 +1342,9 @@ class SessionSearcher {
 	private windowRowsLeft = WINDOW_MAX_SEQS + 2 * CONTEXT_SPAN_SEQS;
 	/** Whether a batch took the native engine longer than {@link NATIVE_ON_THREAD_MS} here: later ones go to a worker. */
 	private nativeOffThread = false;
+	/** The candidates of the index's current page that a pattern worker matched (`prematchCandidates`). */
+	private readonly prematched = new Map<number, PrematchedEntry>();
+	private matchRequest: EntryMatchRequest | undefined;
 
 	constructor(search: SessionSearchRequest) {
 		this.search = search;
@@ -1377,7 +1420,6 @@ class SessionSearcher {
 				this.coverage = undefined;
 			}
 		}
-		this.indexing = this.coverage !== undefined;
 		if (this.coverage !== undefined) {
 			this.lastSeq = this.coverage.lastSeq;
 			return;
@@ -1451,18 +1493,22 @@ class SessionSearcher {
 		const rowsLeft = !this.multiline && budget.spent() === undefined ? budget.rowAllowance(PAGE_SEQS) : PAGE_SEQS;
 		const to = Math.min(this.lastSeq, toSeq, from + rowsLeft - 1);
 		if (from > to) return "ok";
+		const prematched = from === to ? this.prematched.get(from) : undefined;
 		let page: SessionEntriesPage;
-		if (from === to && !this.readAhead.has(from)) await this.readAheadFrom(from);
-		const ahead = from === to ? this.readAhead.get(from) : undefined;
-		if (ahead !== undefined) {
-			this.readAhead.delete(from);
-			page = ahead;
-		} else {
-			try {
-				page = await this.pager.page(from, to, budget);
-			} catch (error) {
-				if (isHistoryDeadlineError(error)) return "timedOut";
-				throw error;
+		if (prematched !== undefined) page = { lastSeq: this.lastSeq, entries: [], throughSeq: from };
+		else {
+			if (from === to && !this.readAhead.has(from)) await this.readAheadFrom(from);
+			const ahead = from === to ? this.readAhead.get(from) : undefined;
+			if (ahead !== undefined) {
+				this.readAhead.delete(from);
+				page = ahead;
+			} else {
+				try {
+					page = await this.pager.page(from, to, budget);
+				} catch (error) {
+					if (isHistoryDeadlineError(error)) return "timedOut";
+					throw error;
+				}
 			}
 		}
 		const span = page.throughSeq - from + 1;
@@ -1482,7 +1528,124 @@ class SessionSearcher {
 			this.rememberEntry(item.seq, materialized.entry.lineCount > 0 ? materialized.entry : null);
 		}
 		for (let s = prev + 1; s <= page.throughSeq; s++) this.rememberEntry(s, null);
+		if (prematched !== undefined) {
+			this.rememberEntry(from, prematched.entry);
+			await budget.pace();
+		}
 		return "ok";
+	}
+
+	/**
+	 * Reads the candidates `seqs` of an index page as their stored JSON, and has a pattern worker parse, render and match
+	 * them, their lines in batches as a scan matches a page's, so a pattern is built once a batch, not once a candidate.
+	 * The search then takes each candidate from {@link prematched} where it would read, render and match it on this
+	 * thread, and charges its rows as it would. Large entries, a failed read, or a worker that cannot match them, are
+	 * left to it.
+	 */
+	private async prematchCandidates(seqs: readonly number[]): Promise<void> {
+		this.prematched.clear();
+		if (!this.entriesOnWorker()) return;
+		const wanted = new Set(seqs);
+		let rest = seqs;
+		while (rest.length > 0) {
+			let page: SessionEntriesPage;
+			try {
+				page = await this.pager.pick(rest, this.search.budget, true);
+			} catch {
+				return;
+			}
+			const items = page.entries.filter((item) => wanted.has(item.seq) && !isLargeRawEntry(item));
+			if (items.length > 0) {
+				const outcome = await this.matchEntriesOnWorker(items, "all", false);
+				if (outcome === undefined || "timedOut" in outcome) return;
+				const { lineCounts, chars, found } = outcome.matched;
+				const byIndex = new Map(found.map((each) => [each.index, each]));
+				items.forEach(({ seq }, index) => {
+					const lines = byIndex.get(index)?.lines;
+					this.prematched.set(seq, {
+						entry: lineCounts[index]! > 0 && lines !== undefined ? smallRenderedEntry(seq, lines) : null,
+						matched: byIndex.get(index)?.matched ?? [],
+						chars: chars[index]!,
+					});
+				});
+			}
+			// A candidate the read passed over without returning it is one the store skips: it has no lines.
+			const returned = new Set(page.entries.map((item) => item.seq));
+			const left: number[] = [];
+			for (const seq of rest) {
+				if (seq > page.throughSeq) left.push(seq);
+				else if (!returned.has(seq)) this.prematched.set(seq, { entry: null, matched: [], chars: 0 });
+			}
+			if (left.length === rest.length) return;
+			rest = left;
+		}
+	}
+
+	/** Whether this search's entries go to a pattern worker to be parsed, rendered and matched. */
+	private entriesOnWorker(): boolean {
+		return (
+			!this.multiline &&
+			(this.engine === "literal" || (!nativeWorkerUnavailable && nativeSearchBindingPath() !== undefined))
+		);
+	}
+
+	/**
+	 * `items`, read as their stored JSON, parsed, rendered and matched on a pattern worker, with the lines of the entries
+	 * `keep` names, and with the worker saying where it is as it goes when `progress`. `undefined` where an entry is not
+	 * raw or the worker cannot match them: this thread then does it. A stopped call stays stopped.
+	 */
+	private async matchEntriesOnWorker(
+		items: readonly SessionEntryAt[],
+		keep: EntryLinesKept,
+		progress: boolean,
+	): Promise<Exclude<EntryMatchOutcome, { readonly unavailable: true }> | undefined> {
+		const raw: RawEntryItem[] = [];
+		for (const item of items) {
+			if (item.rawChunks === undefined) return undefined;
+			raw.push({
+				seq: item.seq,
+				chunks: item.rawChunks,
+				...(item.rawFormatVersion === undefined ? {} : { formatVersion: item.rawFormatVersion }),
+			});
+		}
+		const { budget, request } = this.search;
+		const nativePath = this.engine === "literal" ? undefined : nativeSearchBindingPath();
+		this.matchRequest ??= {
+			pattern: this.normalized.pattern,
+			flags: this.normalized.flags,
+			ignoreCase: this.ignoreCase,
+			literal: request.literal,
+			engine: this.engine,
+			...(nativePath === undefined ? {} : { nativePath }),
+			nativeOptions: {
+				pattern: this.normalized.pattern,
+				ignoreCase: this.ignoreCase,
+				multiline: false,
+				contextBefore: 0,
+				contextAfter: 0,
+			},
+		};
+		let outcome: EntryMatchOutcome;
+		try {
+			outcome = await matchEntriesInWorker(
+				raw,
+				SKIPPED_TYPES,
+				this.matchRequest,
+				REGEX_BATCH_CHARS,
+				keep,
+				progress,
+				budget.remainingMs(),
+				budget.signal,
+			);
+		} catch (error) {
+			if (budget.signal?.aborted) throw error;
+			return undefined;
+		}
+		if ("unavailable" in outcome) {
+			nativeWorkerUnavailable = true;
+			return undefined;
+		}
+		return outcome;
 	}
 
 	private async searchIndexed(pos: number, end: number): Promise<SearchStep> {
@@ -1514,10 +1677,10 @@ class SessionSearcher {
 		await budget.pace();
 		if (seqs === undefined) {
 			this.coverage = undefined;
-			this.indexing = false;
 			return { next: pos };
 		}
 		this.planReads(seqs);
+		if (budget.spent() === undefined || !this.examined) await this.prematchCandidates(seqs);
 		for (const seq of seqs) {
 			const reason = budget.spent();
 			if (reason && this.examined) return { stop: { reason, resume: { seq, matchIndex: 0 } } };
@@ -1526,7 +1689,11 @@ class SessionSearcher {
 			this.coveredThroughSeq = seq;
 			this.countedThrough = seq;
 			if (loaded !== null) {
-				const matched = await this.matchSingleEntryLines(loaded);
+				const prematched = this.prematched.get(seq);
+				const matched =
+					prematched === undefined
+						? await this.matchSingleEntryLines(loaded)
+						: { lines: [...prematched.matched], chars: prematched.chars };
 				if (matched === "timedOut") return this.timeoutOnEntry(seq);
 				if (matched.lines.length > 0) {
 					const units: EntryMatchUnit[] = matched.lines.map((line) => ({
@@ -1580,7 +1747,9 @@ class SessionSearcher {
 		// From the context before `seq` on, which the search reads next when `seq` is a candidate.
 		const from = seq - Math.min(Math.max(0, this.search.request.contextBefore), CONTEXT_SPAN_SEQS);
 		const wanted = this.planned.filter(
-			(each) => each >= from && (each === seq || (!this.entryCache.has(each) && !this.readAhead.has(each))),
+			(each) =>
+				each >= from &&
+				(each === seq || (!this.entryCache.has(each) && !this.readAhead.has(each) && !this.prematched.has(each))),
 		);
 		if (wanted.length < 2) return;
 		let page: SessionEntriesPage;
@@ -1619,9 +1788,16 @@ class SessionSearcher {
 		const { budget } = this.search;
 		const capEnd = this.firstMore !== undefined ? Math.min(end, this.firstMore.seq + EXTRA_COUNT_SEQS) : end;
 		if (pos > capEnd) return { next: end + 1 };
+		const onWorker = this.entriesOnWorker();
 		let page: SessionEntriesPage;
 		try {
-			page = await this.pager.page(pos, Math.min(capEnd, pos + budget.rowAllowance(PAGE_SEQS) - 1), budget);
+			page = await this.pager.page(
+				pos,
+				Math.min(capEnd, pos + budget.rowAllowance(PAGE_SEQS) - 1),
+				budget,
+				PAGE_CHARS,
+				onWorker,
+			);
 		} catch (error) {
 			if (isHistoryDeadlineError(error)) {
 				return { stop: { reason: "time", resume: { seq: pos, matchIndex: 0 } } };
@@ -1629,6 +1805,10 @@ class SessionSearcher {
 			throw error;
 		}
 		this.lastSeq = page.lastSeq;
+		if (onWorker) {
+			const step = await this.scanPageOnWorker(pos, page);
+			if (step !== undefined) return step;
+		}
 		const rendered: RenderedEntry[] = [];
 		let prevSeq = pos - 1;
 		for (const item of page.entries) {
@@ -1641,11 +1821,6 @@ class SessionSearcher {
 			if (entry.lineCount > 0) rendered.push(entry);
 		}
 		for (let s = prevSeq + 1; s <= page.throughSeq; s++) this.rememberEntry(s, null);
-		if ((await this.extendIndex(pos, page.throughSeq, rendered)) === "timedOut") {
-			if (this.emittedAny || this.coveredThroughSeq >= this.coveredFromSeq) {
-				return { stop: { reason: "time", resume: { seq: pos, matchIndex: 0 } } };
-			}
-		}
 		if (this.multiline) {
 			let chargedThrough = pos - 1;
 			for (const entry of rendered) {
@@ -1700,49 +1875,97 @@ class SessionSearcher {
 		return { next: page.throughSeq + 1 };
 	}
 
-	private async extendIndex(
+	/**
+	 * Searches `page`, read raw from `pos`, with a pattern worker parsing, rendering and matching its entries: what the
+	 * rest of {@link scanPage} does on this thread, with the same rows, scan and coverage. Keeps the lines of the entries
+	 * a match's context may show, so showing it reads what it would have. `undefined` where the page has a large entry,
+	 * which is rendered alone, or the worker cannot match it: the page is then searched on this thread.
+	 */
+	private async scanPageOnWorker(pos: number, page: SessionEntriesPage): Promise<SearchStep | undefined> {
+		const { request } = this.search;
+		if (page.entries.some(isLargeRawEntry)) return undefined;
+		const { entries } = page;
+		const outcome =
+			entries.length === 0
+				? { matched: { lineCounts: new Uint32Array(0), chars: new Float64Array(0), found: [] } }
+				: await this.matchEntriesOnWorker(
+						entries,
+						{
+							before: request.contextBefore,
+							after: request.contextAfter,
+							span: CONTEXT_SPAN_SEQS,
+							nextSeq: page.throughSeq + 1,
+						},
+						true,
+					);
+		if (outcome === undefined) return undefined;
+		if (!("timedOut" in outcome)) return this.showMatched(pos, entries, page.throughSeq, outcome.matched);
+		// The time ran out. Only a batch the worker had said it was matching names an entry the pattern ran past the time
+		// on: the entries before it are shown, and the search stops at it as a search on this thread stops at a batch
+		// that runs past the time. Otherwise, as when the page waited for a worker or the worker's answer came too
+		// late, no entry of the page was too slow, and the search stops where the page starts.
+		const { progress } = outcome;
+		if (outcome.queued || progress === undefined || progress === "matched") {
+			const matchIndex = pos === this.search.fromSeq ? (this.search.fromMatchIndex ?? 0) : 0;
+			return { stop: { reason: "time", resume: { seq: pos, matchIndex } } };
+		}
+		if (progress.at > pos) {
+			const before = entries.filter((item) => item.seq < progress.at);
+			const step = await this.showMatched(pos, before, progress.at - 1, progress.prefix);
+			if ("stop" in step) return step;
+		}
+		return this.timeoutOnEntry(progress.at);
+	}
+
+	/**
+	 * Shows what a pattern worker matched in `entries`, read from `pos` through `throughSeq`, and charges their rows,
+	 * scan and coverage as {@link scanPage} does on this thread.
+	 */
+	private async showMatched(
 		pos: number,
+		entries: readonly SessionEntryAt[],
 		throughSeq: number,
-		rendered: readonly RenderedEntry[],
-	): Promise<"ok" | "timedOut"> {
-		if (!this.indexing || this.coverage === undefined || pos !== this.coverage.indexedSeq + 1) return "ok";
-		const texts: SessionSearchText[] = [];
-		for (const entry of rendered) {
-			if (entry.lineCount === 0) continue;
-			if (entry.oversized) {
-				texts.push({ seq: entry.seq, oversized: true });
-			} else {
-				texts.push({ seq: entry.seq, parts: await entry.searchParts(this.search.budget) });
+		matched: EntriesMatched,
+	): Promise<SearchStep> {
+		const { budget } = this.search;
+		const { lineCounts, chars, found } = matched;
+		const byIndex = new Map(found.map((each) => [each.index, each]));
+		const rendered = new Map<number, RenderedEntry>();
+		let scanned = 0;
+		let prev = pos - 1;
+		entries.forEach(({ seq }, index) => {
+			for (let s = prev + 1; s < seq; s++) this.rememberEntry(s, null);
+			prev = seq;
+			scanned += chars[index]!;
+			const lines = byIndex.get(index)?.lines;
+			if (lineCounts[index] === 0) this.rememberEntry(seq, null);
+			else if (lines !== undefined) {
+				const entry = smallRenderedEntry(seq, lines);
+				rendered.set(index, entry);
+				this.rememberEntry(seq, entry);
 			}
+		});
+		for (let s = prev + 1; s <= throughSeq; s++) this.rememberEntry(s, null);
+		budget.takeRows(throughSeq - pos + 1);
+		for (let index = 0; index < entries.length; index++) {
+			if (lineCounts[index] === 0) continue;
+			const { seq } = entries[index]!;
+			const lines = byIndex.get(index)?.matched ?? [];
+			if (lines.length > 0) {
+				const units: EntryMatchUnit[] = lines.map((line) => ({ startLine: line, endSeq: seq, endLine: line }));
+				const stop = await this.emitUnits(rendered.get(index)!, units);
+				if (stop !== undefined) return { stop };
+			}
+			this.coveredThroughSeq = seq;
+			this.countedThrough = seq;
 		}
-		if (this.lastSeq <= 1 && texts.every((item) => !item.oversized && (item.parts?.length ?? 0) <= 1)) return "ok";
-		let timedOut = false;
-		const extended = await this.search.budget
-			.race(
-				this.index!.extend(
-					this.search.place.sessionId,
-					HISTORY_TEXT_FORMAT,
-					this.coverage.indexedSeq,
-					throughSeq,
-					texts,
-					{
-						generation: this.coverage.generation,
-						revision: this.coverage.revision,
-						signal: this.search.budget.storeSignal,
-					},
-				),
-			)
-			.catch((error) => {
-				if (this.search.budget.signal?.aborted) throw error;
-				if (isHistoryDeadlineError(error)) timedOut = true;
-				return false;
-			});
-		if (extended) {
-			this.coverage.indexedSeq = throughSeq;
-			return "ok";
-		}
-		this.indexing = false;
-		return timedOut ? "timedOut" : "ok";
+		// Charged once the page's matches are shown, so they show with the context lines an unbounded search shows.
+		budget.takeScan(scanned);
+		this.coveredThroughSeq = throughSeq;
+		this.countedThrough = throughSeq;
+		this.markExamined();
+		await budget.pace();
+		return { next: throughSeq + 1 };
 	}
 
 	private async matchSingleEntryLines(
@@ -1812,7 +2035,8 @@ class SessionSearcher {
 					contextBefore: 0,
 					contextAfter: 0,
 				};
-				const nativePath = this.nativeOffThread ? nativeSearchBindingPath() : undefined;
+				const nativePath =
+					this.nativeOffThread || engineMatchShareSpent(performance.now()) ? nativeSearchBindingPath() : undefined;
 				const offThread =
 					nativePath === undefined || nativeWorkerUnavailable
 						? undefined
@@ -1825,8 +2049,10 @@ class SessionSearcher {
 					try {
 						const started = performance.now();
 						const native = loadNativeSearchBinding()?.search?.(safeText, options);
+						const elapsed = performance.now() - started;
+						engineMatchMs += elapsed;
 						// A pattern this slow on this thread is matched on a pattern worker from the next batch on.
-						if (performance.now() - started > NATIVE_ON_THREAD_MS) this.nativeOffThread = true;
+						if (elapsed > NATIVE_ON_THREAD_MS) this.nativeOffThread = true;
 						if (native && !native.error) {
 							return native.matches.map((match) => match.lineNumber - 1);
 						}

@@ -482,7 +482,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: atomic-natives-${{ matrix.slug }}
-          path: packages/natives/native/*.node
+          path: |
+            packages/natives/native/*.node
+            packages/natives/native/*.node.build.json
           if-no-files-found: error
           retention-days: 14
       # The SQLite library the macOS standalone binaries load instead of the system's: the release Node's node:sqlite
@@ -577,6 +579,8 @@ jobs:
           for path in app.js native-modifiers.js image-resize-worker.js builtin/subagents/package.json builtin/mcp/package.json builtin/web-access/package.json builtin/intercom/package.json node_modules/@bastani/atomic-natives/package.json node_modules/@bastani/atomic-natives/native/atomic_natives.linux-x64-gnu.node node_modules/mupdf/package.json node_modules/@bastani/atomic-ai/dist/models.generated.js node_modules/@bastani/atomic-ai/dist/providers/data/.manifest.json node_modules/@bastani/atomic-ai/dist/providers/data/amazon-bedrock.json node_modules/@bastani/atomic-ai/dist/providers/data/anthropic.json node_modules/@bastani/atomic-ai/dist/providers/data/kimi-coding.json node_modules/@bastani/atomic-ai/dist/providers/data/openrouter.json node_modules/@bastani/atomic-ai/dist/auth/oauth/kimi-coding.js node_modules/@bastani/atomic-ai/dist/auth/oauth/openrouter.js node_modules/@bastani/atomic-ai/dist/bun-oauth.js node_modules/@bastani/atomic-agent-core/package.json node_modules/@bastani/atomic-codemode/package.json node_modules/@bastani/atomic-schema/package.json node_modules/@bastani/atomic-telemetry/package.json node_modules/@bastani/atomic-tui/package.json; do
             test -f "$smoke/atomic/$path" || { echo "Missing release archive path: $path" >&2; exit 1; }
           done
+          # The binary loads the native search engine and its worker script differently from the source build.
+          bun run scripts/smoke-history-pattern-worker.ts "$smoke/atomic/atomic"
           mkdir -p "$RUNNER_TEMP/atomic-linux-cwd"
           set +e
           output=$(cd "$RUNNER_TEMP/atomic-linux-cwd" && printf '' | "$smoke/atomic/atomic" --no-session 2>&1)
@@ -658,7 +662,7 @@ jobs:
         shell: bash
         env:
           BUN_INSTALL_CACHE_DIR: ${{ runner.temp }}/bun-compile-targets
-        run: ./scripts/build-binaries.sh --skip-install --offline-model-data --platform windows-x64
+        run: ./scripts/build-binaries.sh --use-staged-natives --skip-install --offline-model-data --platform windows-x64
       - name: Smoke Windows release archive
         shell: pwsh
         run: |
@@ -701,7 +705,7 @@ jobs:
           BUN_INSTALL_CACHE_DIR: ${{ runner.temp }}/bun-compile-targets
         run: |
           mv packages/coding-agent/binaries/atomic-windows-x64.zip "$RUNNER_TEMP/atomic-windows-x64.zip"
-          ./scripts/build-binaries.sh --skip-install --skip-package-build --offline-model-data --platform windows-arm64
+          ./scripts/build-binaries.sh --use-staged-natives --skip-install --skip-package-build --offline-model-data --platform windows-arm64
           mv "$RUNNER_TEMP/atomic-windows-x64.zip" packages/coding-agent/binaries/
       - name: Upload Windows release archives
         uses: namespace-actions/upload-artifact@f6ccaacc655aec41b93af180d1d7eef21af862d2 # v1.0.3
@@ -781,7 +785,7 @@ jobs:
       - name: Build Linux musl archive
         env:
           BUN_INSTALL_CACHE_DIR: ${{ runner.temp }}/bun-compile-targets
-        run: ./scripts/build-binaries.sh --skip-deps --platform "${{ matrix.platform }}"
+        run: ./scripts/build-binaries.sh --use-staged-natives --skip-deps --platform "${{ matrix.platform }}"
       - name: Smoke real musl release archive on stock Alpine
         run: ./scripts/test-musl-release-archive.sh "packages/coding-agent/binaries/atomic-${{ matrix.platform }}.tar.gz" "${{ matrix.platform }}"
       - name: Load the musl native binding under musl libc
@@ -882,7 +886,7 @@ jobs:
         env:
           BUN_INSTALL_CACHE_DIR: ${{ runner.temp }}/bun-compile-targets
           ATOMIC_MACOS_SQLITE_DIR: build/sqlite
-        run: ./scripts/build-binaries.sh --skip-install --offline-model-data --skip-windows
+        run: ./scripts/build-binaries.sh --use-staged-natives --skip-install --offline-model-data --skip-windows
       - name: Validate package metadata and prepare payload
         env:
           VERSION: ${{ needs.integrity.outputs.version }}

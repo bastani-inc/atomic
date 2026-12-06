@@ -636,7 +636,7 @@ function buildRequestBody(
 		supportsMidConvoSystemMessages: model.compat?.supportsMidConvoSystemMessages ?? false,
 		supportsAdditionalTools,
 		supportsToolSearch,
-		toolOptions: { strict: null, supportsStrictMode, supportsOpenAIGrammarTools },
+		toolOptions: { supportsStrictMode, supportsOpenAIGrammarTools },
 	});
 
 	const initialSystemMessage = getInitialSystemMessage(context.messages);
@@ -667,7 +667,6 @@ function buildRequestBody(
 
 	if (transcriptTools.requestTools.length > 0) {
 		body.tools = convertResponsesTools(transcriptTools.requestTools, {
-			strict: null,
 			supportsStrictMode,
 			supportsOpenAIGrammarTools,
 		});

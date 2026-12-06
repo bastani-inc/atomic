@@ -24,12 +24,11 @@
 		"ATOMIC_INTERCOM_SESSION_ID": "Internal, not for users: Atomic passes the Intercom session ID to the processes it starts.",
 		"ATOMIC_INTERNAL_COMPILE_CACHE_WARMUP": "Internal, not for users: the compile cache warmup sets it for its own child process.",
 		"ATOMIC_INTERNAL_HEAP_RELAUNCHED": "Internal, not for users: marks a process Atomic restarted with a larger heap (users set ATOMIC_HEAP_MB).",
+		"ATOMIC_INTERNAL_HEAP_RELAUNCH_LIFELINE": "Internal, not for users: tells a process Atomic restarted with a larger heap which file descriptor ends when the process that restarted it does.",
 		"ATOMIC_NAMED_WORKTREE_LOCKS": "Internal, not for users: a subagent passes the worktree locks it holds to the processes it starts.",
 		"ATOMIC_RELEASE_BASE_URL": "Internal, not for users: tests point the installer and the binary self-update at a local release server.",
 		"ATOMIC_SECURITY_QUERY_PATH": "Internal, not for users: Atomic passes a path to the PowerShell process that reads its access rules.",
 		"ATOMIC_SESSION_DIR": "Internal, not for users: only turns off a startup optimization when set; users set ATOMIC_CODING_AGENT_SESSION_DIR.",
-		"ATOMIC_SUBAGENT_INTERCOM_SESSION_NAME": "Not for users: the Intercom extension still reads it at startup, but nothing in Atomic sets it, because the subagent runner no longer passes settings to subagents through environment variables.",
-		"ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET": "Not for users: the Intercom extension still reads it at startup, but nothing in Atomic sets it, because the subagent runner no longer passes settings to subagents through environment variables.",
 		"ATOMIC_UPDATE_ARCHIVE": "Internal, not for users: atomic update passes the downloaded archive to the Windows helper it starts.",
 		"ATOMIC_UPDATE_INSTALLER": "Internal, not for users: atomic update passes the installer path to the Windows helper it starts.",
 		"PI_GREP_WORKERS": "Internal, not for users: a tuning override of the native search worker count."

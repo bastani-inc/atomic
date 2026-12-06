@@ -60,6 +60,19 @@ Before you begin, install Bun 1.4.5 or later, as [Atomic development setup](DEV_
 
 CI runs the same command in the `static-checks` job, which `test (all platforms)` requires, and shows each problem as an annotation on its line.
 
+#### Name a build output or a build script variable
+
+A contributor guide, such as this file or `DEV_SETUP.md`, can name a variable that only the repository's scripts read, such as `ATOMIC_BUILD_FORCE`, and a build output that a fresh checkout doesn't have, such as `packages/coding-agent/dist`. Build outputs are listed in `packages/coding-agent/scripts/docs-facts-generated-paths.json`, each with the command that creates it; `*` stands for one folder:
+
+```json
+{
+	"packages/*/dist": "npm run build",
+	"packages/coding-agent/binaries": "./scripts/build-binaries.sh"
+}
+```
+
+To let the docs name another build output, add it to that file. The check fails when `.gitignore` doesn't ignore a listed path or when its command doesn't exist.
+
 #### Allow a deliberate exception
 
 When the code can't show a name, add the name to `packages/coding-agent/scripts/docs-facts-exceptions.json` under its category, with the reason as its value. For example, the following entry allows a variable name that the reader chooses in a storage sample:

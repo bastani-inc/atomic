@@ -566,6 +566,16 @@ Built-in providers read these environment variables in Node.js (in browsers, pas
 
 Amazon Bedrock resolves ambient AWS credentials (`AWS_PROFILE`, access key pairs, `AWS_BEARER_TOKEN_BEDROCK`, Amazon Elastic Container Service (ECS) task roles, and web identity tokens). Vertex AI resolves either an explicit API key or gcloud ADC plus project and location.
 
+To look up these names in code, call `getApiKeyEnvVars(providerId)`. It returns the variables a built-in provider reads its API key from, in the order it reads them, or `undefined` for an unknown provider ID or a provider that reads none. A provider that also accepts ambient credentials returns only its API key variables. It never reads their values:
+
+```typescript
+import { getApiKeyEnvVars } from "@bastani/atomic-ai";
+
+getApiKeyEnvVars("openai"); // ["OPENAI_API_KEY"]
+getApiKeyEnvVars("amazon-bedrock"); // undefined: Bedrock uses ambient AWS credentials
+getApiKeyEnvVars("google-vertex"); // ["GOOGLE_CLOUD_API_KEY"]: Application Default Credentials aren't listed
+```
+
 ### Override environment variables per request
 
 Pass `env` in stream options to scope provider configuration to one request. Values in `env` override process environment variables for provider auth and configuration (including Cloudflare account/gateway IDs, Azure OpenAI settings, Vertex project/location, Bedrock settings, `ATOMIC_CACHE_RETENTION` / legacy `PI_CACHE_RETENTION`, and `HTTP_PROXY` / `HTTPS_PROXY`):
@@ -1424,7 +1434,7 @@ for (const [providerId, error] of result.errors) {
 }
 ```
 
-Use `models.refresh({ providers: ["openrouter"] })` to refresh selected providers, `allowNetwork: false` to restore persisted catalogs offline, or `force: true` to bypass freshness checks. Providers always receive a concrete `signal` and must honor it. Handwritten `Provider` implementations whose catalog endpoint needs no credentials can set `refreshModelsAuth: "configured"` (skipping OAuth refresh) instead of the default `"credential"`, and publish updates through `context.publish({ persist?, update? })`.
+Use `models.refresh({ providers: ["openrouter"] })` to refresh selected providers, `allowNetwork: false` to restore persisted catalogs offline, or `force: true` to bypass freshness checks. Only the newest refresh of a provider publishes its list. A newer refresh, `setProvider()`, or `deleteProvider()` replaces an older refresh that hasn't finished. When both read the network (and the newer one is forced if the older one was), the older call reports the newer refresh's result for that provider. Otherwise, a cache-only call included, `result.errors` has a `ModelsError` with code `"superseded"` for that provider at once: refresh again to read its list. Providers always receive a concrete `signal` and must honor it. Handwritten `Provider` implementations whose catalog endpoint needs no credentials can set `refreshModelsAuth: "configured"` (skipping OAuth refresh) instead of the default `"credential"`, and publish updates through `context.publish({ persist?, update? })`.
 
 ### Configure model thinking maps and compatibility
 

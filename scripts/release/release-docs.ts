@@ -21,7 +21,7 @@ const commands = {
 	"group-tasks": "<research-report> <detected-tasks.json>",
 	"check-updates": "<grouped-tasks.json> <updates-directory>",
 	"docs-check": "",
-	"verify-pr": "<original-branch>",
+	"verify-pr": "<original-branch> <pushed-head-sha>",
 };
 
 function run(args: string[]) {
@@ -60,12 +60,12 @@ function run(args: string[]) {
 		if (nextDocsValidationPhase(ok) === "repair_then_revalidate") throw new ReleaseBlocked(markdown);
 		return { status: "passed", summary: markdown };
 	}
-	if (command === "verify-pr" && rest.length === 1) {
+	if (command === "verify-pr" && rest.length === 2) {
 		const branch = requireNonBaseBranch(currentBranchName());
 		if (branch !== rest[0]) throw new ReleaseBlocked(`Current branch drifted from ${rest[0]} to ${branch}.`);
 		const status = runGit(["status", "--porcelain=v1", "--untracked-files=all", "--", docsRoot]);
 		if (status) throw new ReleaseBlocked(`Uncommitted docs changes:\n${status}`);
-		const pr = verifyReleaseDocsPr(branch);
+		const pr = verifyReleaseDocsPr(branch, rest[1]!);
 		if (pr.error) throw new Error(pr.summary);
 		if (!pr.ok) throw new ReleaseBlocked(pr.summary);
 		return { status: "passed", ...pr };

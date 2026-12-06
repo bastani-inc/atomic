@@ -23,6 +23,7 @@ import {
 	type SessionStore,
 	type SessionSummary,
 } from "../src/core/storage/session/types.js";
+import { indexSessionHistory, indexStoreHistory } from "../src/core/tools/history-indexer.js";
 import { createHistoryRouter, type HistoryBudget } from "../src/core/tools/history-protocol.js";
 import { matchLinesInWorker, renderRawEntryInWorker } from "../src/core/tools/history-regex-worker.js";
 import {
@@ -180,6 +181,17 @@ function withSlowIndexQueries(store: SessionStore): { readonly store: SessionSto
 		},
 	});
 	return { store: slowStore, queries: () => queries };
+}
+
+/** `store` without pages of sessions: a multi-session history read lists every session, as any store's does. */
+function listingEverySession(store: SessionStore): SessionStore {
+	return new Proxy(store, {
+		get(target, key) {
+			if (key === "listPage" || key === "matchSessions") return undefined;
+			const value = Reflect.get(target, key, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
 }
 
 function abortingAfterFirstIndexInsert(database: SqliteDatabase, controller: AbortController): SqliteDatabase {
@@ -620,6 +632,7 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 				[...first.matchAll(/^history:\/\/sessions\/big:(\d+): /gm)].map((match) => Number(match[1])),
 				[700, 1500, 2900],
 			);
+			assert.equal((await indexSessionHistory(store, "big")).indexedSeq, 3000);
 			const before = entryRows();
 			const second = (await router.search?.("history://sessions/big", request("zephyr-ne+dle"))) ?? "";
 			assert.equal(second, first);
@@ -1304,7 +1317,12 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 					[message(`m-${i}`, "user", `session ${i} first message`, at)],
 				);
 			}
-			const { read } = historyOver(store, { rows: 15 });
+			// A store that pages its sessions reads only the page asked for, in one call.
+			assert.match(
+				await historyOver(store, { rows: 15 }).read("history://sessions?limit=10&offset=5"),
+				/# sessions 6-15 of 40/,
+			);
+			const { read } = historyOver(listingEverySession(store), { rows: 15 });
 			let url: string | undefined = "history://sessions?limit=10&offset=5";
 			let finalListing = "";
 			let calls = 0;
@@ -1323,7 +1341,7 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 			assert.ok(calls >= 3, `expected parked discovery across calls, took ${calls}`);
 			assert.match(finalListing, /# sessions 6-15 of 40/);
 
-			const bytePaged = historyOver(store, { bytes: 500 });
+			const bytePaged = historyOver(listingEverySession(store), { bytes: 500 });
 			const firstLines = await bytePaged.read("history://sessions?project=all&limit=10&offset=2");
 			const cont = continuation(firstLines);
 			assert.ok(cont, firstLines);
@@ -2285,7 +2303,7 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 	});
 
 	it(
-		"builds the search index of a long session without blocking the event loop for more than a few milliseconds (#5250)",
+		"builds the search index of a long session without blocking the event loop for more than a few milliseconds (#5250, #7116)",
 		async () => {
 			const database = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
 			await database.exec("PRAGMA synchronous=OFF");
@@ -2300,18 +2318,15 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 					header("long"),
 					numbered(INDEX_BUILD_ENTRIES, () => Array.from({ length: 240 }, word).join(" ")),
 				);
-				const { router, request } = historyOver(store, { timeMs: 120_000, rows: 10_000_000 });
 				const stopWatching = watchEventLoopTurns(WATCHED_TURN_LIMIT_MS);
-				let found: string;
 				let turns: WatchedTurns;
 				try {
-					found = (await router.search?.("history://sessions/long", request("no such needle"))) ?? "";
+					assert.equal((await indexSessionHistory(store, "long")).outcome, "complete");
 				} finally {
 					turns = await stopWatching();
 				}
-				assert.doesNotMatch(found, /budget ran out/);
 				const coverage = await store.searchIndex?.coverage("long", HISTORY_TEXT_FORMAT);
-				assert.equal(coverage?.indexedSeq, INDEX_BUILD_ENTRIES, "the search indexed the whole session");
+				assert.equal(coverage?.indexedSeq, INDEX_BUILD_ENTRIES, "the indexer indexed the whole session");
 				assertFewStalls(turns, TURN_LIMIT_MS, "indexing");
 			} finally {
 				await store.close();
@@ -2322,7 +2337,7 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 	);
 
 	it(
-		"builds the search index without holding the event loop while the index store's writes are slow (#5666)",
+		"builds the search index without holding the event loop while the index store's writes are slow (#5666, #7116)",
 		async () => {
 			const database = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
 			await database.exec("PRAGMA synchronous=OFF");
@@ -2338,18 +2353,15 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 				await database.exec(
 					`CREATE TRIGGER slow_index_progress AFTER UPDATE OF indexed_seq ON session_search_state WHEN NEW.indexed_seq <> OLD.indexed_seq BEGIN SELECT count(*) FROM (${countingRows(rows)}); END`,
 				);
-				const { router, request } = historyOver(store, { timeMs: 120_000, rows: 10_000_000 });
 				const stopWatching = watchEventLoopTurns(WATCHED_TURN_LIMIT_MS);
-				let found: string;
 				let turns: WatchedTurns;
 				try {
-					found = (await router.search?.("history://sessions/slow", request("no such needle"))) ?? "";
+					assert.equal((await indexSessionHistory(store, "slow")).outcome, "complete");
 				} finally {
 					turns = await stopWatching();
 				}
-				assert.doesNotMatch(found, /budget ran out/);
 				const coverage = await store.searchIndex?.coverage("slow", HISTORY_TEXT_FORMAT);
-				assert.equal(coverage?.indexedSeq, SLOW_WRITE_ENTRIES, "the search indexed the whole session");
+				assert.equal(coverage?.indexedSeq, SLOW_WRITE_ENTRIES, "the indexer indexed the whole session");
 				assertFewStalls(turns, TURN_LIMIT_MS, "indexing with slow writes");
 			} finally {
 				await store.close();
@@ -2533,9 +2545,13 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 					numbered(3, (seq) => `paced entry ${index}.${seq}`),
 				);
 			const url = `history://sessions?limit=${PACED_SESSIONS}`;
-			const warm = historyOver(store, { timeMs: 60_000 });
-			await warm.router.search?.(url, warm.request("text that no entry holds"));
-			const slow = withSlowIndexQueries(store);
+			assert.equal((await indexStoreHistory(store)).sessions, PACED_SESSIONS);
+			// A store that pages its sessions rules every one of them out at once, without a query of its own each.
+			const paged = withSlowIndexQueries(store);
+			const pagedHistory = historyOver(paged.store, { timeMs: 60_000 });
+			assert.equal(await pagedHistory.router.search?.(url, pagedHistory.request("text that no entry holds")), "");
+			assert.equal(paged.queries(), 0);
+			const slow = withSlowIndexQueries(listingEverySession(store));
 			const { router, request } = historyOver(slow.store, { timeMs: 60_000 });
 			const stopWatching = watchEventLoopTurns(WATCHED_TURN_LIMIT_MS, PACED_TURN_LIMIT_MS);
 			let found: string;

@@ -12,6 +12,9 @@
 
 ### Fixed
 
+- `subagent`'s wait errors and `id` description show the placeholder `TASK_ID` instead of an example task ID that models copied as if real ([#7188](https://github.com/bastani-inc/atomic/issues/7188))
+- The `subagent` tool schema sent to providers no longer carries TypeBox's internal `~optional` key in its `budgetMs` field ([#7188](https://github.com/bastani-inc/atomic/issues/7188))
+- `subagent` with `action: "wait"`, a `task` or `tasks`, and no task ID launches the task instead of being refused, and a wait ignores fields it doesn't use, such as `wait` or `cwd`, instead of naming them as errors. With a task ID, `action: "wait"` waits and ignores the launch fields, and a task ID with no `action` waits too; a task ID with a `task` but no `action` is refused with both corrected calls ([#7188](https://github.com/bastani-inc/atomic/issues/7188))
 - A session that launches many subagents now keeps one copy of the commands its finished children's chats offer (their skills, prompt templates and extension commands), shared by every child that had the same ones, instead of a copy for each child. Each finished child the session still lists now takes about 20 KiB less memory, nearly a third less than before ([#7108](https://github.com/bastani-inc/atomic/pull/7108))
 
 - A launch card of many parallel subagents formats again only the rows of children whose status changed, also when the engine builds the card anew for a frame, and a subagent's chat finds its child's record without searching every record and session entry each time it reads its status ([#7120](https://github.com/bastani-inc/atomic/pull/7120))

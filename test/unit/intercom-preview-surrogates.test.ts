@@ -1,24 +1,17 @@
 import assert from "node:assert/strict";
-import { initTheme, type PendingRecoveryDelivery, type Theme, type ToolDefinition } from "@bastani/atomic";
+import { initTheme, type PendingRecoveryDelivery, type Theme } from "@bastani/atomic";
 import { stripTerminalSequences } from "@bastani/atomic-tui";
-import { afterEach, beforeAll, test } from "vitest";
+import { beforeAll, test } from "vitest";
 import { boundedReleaseReasons } from "../../packages/intercom/broker/restoring-recipients.js";
-import intercom from "../../packages/intercom/index.js";
 import { previewText } from "../../packages/intercom/intercom-utils.js";
+import { renderContactSupervisorCall } from "../../packages/intercom/result-renderers.js";
 import { planIntercomRecoveryReplay } from "../../packages/intercom/session-recovery.js";
 import type { SessionInfo } from "../../packages/intercom/types.js";
 
 const EMOJI = "😀";
-const ORCHESTRATOR_TARGET_ENV = "ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET";
-const previousOrchestratorTarget = process.env[ORCHESTRATOR_TARGET_ENV];
 
 beforeAll(() => {
 	initTheme("dark", false);
-});
-
-afterEach(() => {
-	if (previousOrchestratorTarget === undefined) delete process.env[ORCHESTRATOR_TARGET_ENV];
-	else process.env[ORCHESTRATOR_TARGET_ENV] = previousOrchestratorTarget;
 });
 
 function goneCard(text: string): PendingRecoveryDelivery {
@@ -50,20 +43,8 @@ function recoveredHistory(text: string): string {
 
 /** The contact_supervisor call line a subagent shows for `message`. */
 function contactSupervisorCallLine(message: string): string {
-	process.env[ORCHESTRATOR_TARGET_ENV] = "supervisor";
-	const tools: ToolDefinition[] = [];
-	intercom({
-		on() {},
-		registerTool: (tool: ToolDefinition) => tools.push(tool),
-		registerCommand() {},
-		registerShortcut() {},
-		registerMessageRenderer() {},
-		getSessionName: () => undefined,
-		events: { on: () => () => {}, emit() {} },
-	} as never);
-	const tool = tools.find((candidate) => candidate.name === "contact_supervisor");
 	const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text } as unknown as Theme;
-	const component = tool?.renderCall?.({ reason: "progress_update", message }, theme, {} as never);
+	const component = renderContactSupervisorCall({ reason: "progress_update", message }, theme, {} as never);
 	return (component?.render(1_000) ?? []).map((line) => stripTerminalSequences(line).trim()).join("\n");
 }
 

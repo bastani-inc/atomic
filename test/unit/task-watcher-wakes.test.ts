@@ -79,3 +79,200 @@ test("an idle task subscription does not drain on a timer, and its owner's event
 		await host.close("session-close");
 	}
 });
+
+/**
+ * Makes the next drain that has events, of `lease` when given, carry events this host cannot read, as a native module
+ * with a newer event schema would.
+ */
+function unreadableNextDrain(lease?: native.SubscriptionLease): void {
+	const drain = native.TaskSupervisor.prototype.drainOwnerTasks;
+	let pending = true;
+	vi.spyOn(native.TaskSupervisor.prototype, "drainOwnerTasks").mockImplementation(function (
+		this: native.TaskSupervisor,
+		drained: native.SubscriptionLease,
+	) {
+		const result = drain.call(this, drained);
+		if (!pending || !result.ok || result.value.events.length === 0 || (lease !== undefined && drained !== lease))
+			return result;
+		pending = false;
+		const events = result.value.events.map((event) => ({ ...event, schemaVersion: 2 }));
+		return { ok: true, value: { ...result.value, events } };
+	});
+}
+
+const finishes = () => ({
+	result: Promise.resolve({ kind: "failed" as const, code: "Done", message: "done" }),
+	cleanup: Promise.resolve({ kind: "reaped" as const }),
+});
+
+test("a task subscription whose news check meets a drain it cannot apply keeps checking and catches up (#7133)", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	const host = new AgentTaskHost({ scope: { kind: "session", sessionId: randomUUID() }, authorizeLaunch() {} });
+	const opened = vi.spyOn(native.TaskSupervisor.prototype, "watchOwnerTaskChanges");
+	const watched = host.watchOwnerTasks();
+	assert.ok(watched.ok);
+	const subscription = watched.value;
+	const lease = ok(opened.mock.results.at(-1)?.value as NativeResult<native.NativeTaskSubscription>).lease;
+	try {
+		// The task's admission reaches the journal now; no wake can run before this test yields.
+		const started = host.startAgentTask(agentIntent, "work" as never, finishes);
+		unreadableNextDrain(lease);
+		// The news check finds the admission, and its drain cannot apply it.
+		vi.advanceTimersByTime(1_000);
+		assert.match(subscription.failure?.message ?? "", /Unsupported native task event schema/);
+		assert.equal(subscription.snapshot.tasks.length, 0);
+		// The next check resets the subscription to the owner's tasks.
+		vi.advanceTimersByTime(1_000);
+		assert.equal(subscription.snapshot.tasks.length, 1, "the subscription has the task its failed drain carried");
+		vi.useRealTimers();
+		assert.ok((await started).ok, "the task starts");
+	} finally {
+		vi.useRealTimers();
+		subscription.dispose();
+		await host.close("session-close");
+	}
+});
+
+test("task records that met a drain they could not apply read the owner's tasks again (#7133)", async () => {
+	const host = new AgentTaskHost({ scope: { kind: "session", sessionId: randomUUID() }, authorizeLaunch() {} });
+	try {
+		assert.deepEqual(host.taskRecords(), []);
+		const started = host.startAgentTask(agentIntent, "work" as never, finishes);
+		unreadableNextDrain();
+		assert.throws(() => host.taskRecords(), /Unsupported native task event schema/);
+		assert.equal(host.taskRecords().length, 1, "the next read has the task the failed one carried");
+		assert.ok((await started).ok, "the task starts");
+	} finally {
+		await host.close("session-close");
+	}
+});
+
+/** Hides `method` from native task supervisors, as a native module loaded before an in-place update lacks it. */
+function withoutNativeMethod(method: "markSubscriptionFailed" | "watchOwnerTaskChanges"): () => void {
+	const prototype = native.TaskSupervisor.prototype as unknown as Record<string, unknown>;
+	const kept = Object.getOwnPropertyDescriptor(prototype, method);
+	Object.defineProperty(prototype, method, { value: undefined, configurable: true, writable: true });
+	return () => {
+		if (kept) Object.defineProperty(prototype, method, kept);
+	};
+}
+
+test("a task subscription's news check drains only when its owner has news (#7133)", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	const host = new AgentTaskHost({ scope: { kind: "session", sessionId: randomUUID() }, authorizeLaunch() {} });
+	const opened = vi.spyOn(native.TaskSupervisor.prototype, "watchOwnerTaskChanges");
+	const watched = host.watchOwnerTasks();
+	assert.ok(watched.ok);
+	const subscription = watched.value;
+	const lease = ok(opened.mock.results.at(-1)?.value as NativeResult<native.NativeTaskSubscription>).lease;
+	const drains = vi.spyOn(native.TaskSupervisor.prototype, "drainOwnerTasks");
+	const drainsOfLease = () => drains.mock.calls.filter(([drained]) => drained === lease).length;
+	try {
+		// Three news checks with nothing new: no drain.
+		vi.advanceTimersByTime(3_000);
+		assert.equal(drainsOfLease(), 0, "a check without news does not drain");
+		// The task's admission reaches the journal now; no wake can run before this test yields.
+		const started = host.startAgentTask(agentIntent, "work" as never, finishes);
+		vi.advanceTimersByTime(1_000);
+		assert.equal(drainsOfLease(), 1, "the next check drains the news");
+		assert.equal(subscription.snapshot.tasks.length, 1);
+		vi.advanceTimersByTime(2_000);
+		assert.equal(drainsOfLease(), 1, "and then nothing more until there is news again");
+		vi.useRealTimers();
+		assert.ok((await started).ok, "the task starts");
+	} finally {
+		vi.useRealTimers();
+		subscription.dispose();
+		await host.close("session-close");
+	}
+});
+
+test("with a native module that cannot report news, a task subscription drains on its reconciliation poll (#7133)", async () => {
+	const restore = withoutNativeMethod("watchOwnerTaskChanges");
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	const host = new AgentTaskHost({ scope: { kind: "session", sessionId: randomUUID() }, authorizeLaunch() {} });
+	const opened = vi.spyOn(native.TaskSupervisor.prototype, "watchOwnerTasks");
+	const watched = host.watchOwnerTasks();
+	assert.ok(watched.ok);
+	const subscription = watched.value;
+	const lease = ok(opened.mock.results.at(-1)?.value as NativeResult<native.NativeTaskSubscription>).lease;
+	const drains = vi.spyOn(native.TaskSupervisor.prototype, "drainOwnerTasks");
+	const checks = vi.spyOn(native.TaskSupervisor.prototype, "ownerTasksChanged");
+	try {
+		// Its wakes miss events the bounded journal dropped, so it drains every 25 ms without asking first.
+		vi.advanceTimersByTime(100);
+		assert.equal(drains.mock.calls.filter(([drained]) => drained === lease).length, 4, "one drain per poll");
+		assert.equal(checks.mock.calls.filter(([checked]) => checked === lease).length, 0, "no news check");
+	} finally {
+		vi.useRealTimers();
+		subscription.dispose();
+		await host.close("session-close");
+		restore();
+	}
+});
+
+test("with a native module that cannot mark a watcher failed, a drain the host cannot apply still fails with its own error (#7133)", async () => {
+	const host = new AgentTaskHost({ scope: { kind: "session", sessionId: randomUUID() }, authorizeLaunch() {} });
+	const opened = vi.spyOn(native.TaskSupervisor.prototype, "watchOwnerTaskChanges");
+	const watched = host.watchOwnerTasks();
+	assert.ok(watched.ok);
+	const subscription = watched.value;
+	const lease = ok(opened.mock.results.at(-1)?.value as NativeResult<native.NativeTaskSubscription>).lease;
+	const restore = withoutNativeMethod("markSubscriptionFailed");
+	try {
+		const started = host.startAgentTask(agentIntent, "work" as never, finishes);
+		unreadableNextDrain(lease);
+		assert.throws(() => subscription.drain(), /Unsupported native task event schema/);
+		restore();
+		assert.ok((await started).ok, "the task starts");
+	} finally {
+		restore();
+		subscription.dispose();
+		await host.close("session-close");
+	}
+});
+
+test("an owner whose watcher's host stopped draining it keeps at most 1,024 finished tasks once the watcher counts as stopped (#7133)", async () => {
+	const actor = new native.TaskSupervisor();
+	const owner = openOwner(actor);
+	const finishOne = (operation: string) => {
+		const task = ok(actor.startAgentTask(owner, agentIntent, operation));
+		const runner = ok(actor.claimTaskRunner(task));
+		ok(actor.reportRunnerOutcome(runner, { kind: "failed", code: "Done", message: "done" }));
+		ok(actor.acknowledgeTaskCleanup(runner, { kind: "reaped" }));
+	};
+	const finishedKept = () => {
+		const read = ok(actor.watchOwnerTasks(owner, () => {}, undefined, { readOnly: true }));
+		actor.disposeSubscription(read.lease);
+		return read.snapshot.tasks.length;
+	};
+	// One watcher whose host drains it on every wake, and one whose host stopped: its callback returns without draining.
+	let drainedLease: native.SubscriptionLease | undefined;
+	const drained = ok(
+		actor.watchOwnerTaskChanges(owner, () => {
+			if (drainedLease) actor.drainOwnerTasks(drainedLease);
+		}),
+	);
+	drainedLease = drained.lease;
+	const stuck = ok(actor.watchOwnerTaskChanges(owner, () => {}));
+	try {
+		for (let index = 0; index < 1_524; index++) finishOne(`burst-${index}`);
+		assert.equal(
+			finishedKept(),
+			1_524,
+			"while the stopped watcher is not yet counted as stopped, nothing it has not processed goes",
+		);
+		// Its callback keeps returning without a drain on every wake, every 10 ms; after about a second it counts as
+		// stopped, and the next finish lets the oldest go down to the limit.
+		let kept = finishedKept();
+		for (let waited = 0; waited < 10_000 && kept > 1_024; waited += 100) {
+			await sleep(100);
+			finishOne(`later-${waited}`);
+			kept = finishedKept();
+		}
+		assert.equal(kept, 1_024);
+	} finally {
+		actor.disposeSubscription(drained.lease);
+		actor.disposeSubscription(stuck.lease);
+	}
+});

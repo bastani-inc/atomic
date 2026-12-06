@@ -150,7 +150,8 @@ export type AgentTurnDecision = { action: "continue" } | { action: "end" };
  * Called after a completed assistant turn and all of its tool-result messages, but before `turn_end`.
  * On a normal turn, `{ action: "continue" }` ensures one next provider request. Tool-result, steering, or
  * follow-up scheduling can satisfy that request and adds no extra request; otherwise the loop continues once
- * with the current context. Error and aborted responses remain hard exits.
+ * with the current context. Error and aborted responses remain hard exits, and so does a turn whose tool calls
+ * include the 25th identical failure in a row.
  */
 export type FinishTurn = (
 	turn: AgentTurnContext,
@@ -259,7 +260,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * On a normal turn, `{ action: "continue" }` ensures one next provider request. Tool-result, steering, or
 	 * follow-up scheduling can satisfy that request and adds no extra request; otherwise the loop continues once
 	 * with the current context. Returning undefined preserves normal scheduling. Error and aborted responses remain
-	 * hard exits.
+	 * hard exits, and so does a turn whose tool calls include the 25th identical failure in a row.
 	 */
 	finishTurn?: FinishTurn;
 

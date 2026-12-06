@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import type net from "node:net";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
+import { StorageTransientError } from "../../packages/coding-agent/src/core/storage/errors.js";
 import { useTemporaryAgentDir } from "../helpers/temporary-agent-dir.js";
 
 useTemporaryAgentDir();
@@ -39,6 +40,7 @@ type HandoffFrame = Extract<Frame, { type: "released_child_reply" }>;
 const CREW = normalizeGroup("crew");
 const PENDING_REPLY_REFUSAL = "Pending question route does not authorize this public reply";
 const SLOW_LOOKUP_MS = 40;
+const SHARED_STORAGE = { adapter: "postgres", location: "postgres://db.example:5432/atomic" };
 
 interface Cluster {
 	connectState(): Promise<State>;
@@ -860,6 +862,7 @@ describe("replies to released askers across nodes (#4386)", () => {
 			messageId: sent.id,
 			attemptId: sent.attemptId,
 			reason: UNCERTAIN_RECEIPT_REASON,
+			outcomeUnknown: true,
 		});
 		const another = reply(replier, child.info.id, questionId);
 		b.router.routeSend(another.request);
@@ -1474,7 +1477,14 @@ describe("a released asker's question is never held by a reply that cannot settl
 					...state.outbox,
 					enqueue: async (request) => {
 						const failure = failures.shift();
-						if (failure === "throw") throw new Error("database is locked");
+						if (failure === "throw") {
+							// The database refused the write before applying any of it.
+							throw new StorageTransientError(
+								SHARED_STORAGE,
+								{ code: "lock-conflict", outcome: "not-applied", attempts: 1 },
+								new Error("database is locked"),
+							);
+						}
 						if (failure === "invalid") return { status: "invalid", reason: "empty-message-id" };
 						return state.outbox.enqueue(request);
 					},
@@ -1500,12 +1510,48 @@ describe("a released asker's question is never held by a reply that cannot settl
 			assert.equal(ask.status === "found" && ask.ask.state, "open");
 		}
 		const reported = vi.mocked(console.error).mock.calls.map(([line]) => String(line));
-		assert.ok(reported.some((line) => line.includes("database is locked")));
+		assert.ok(reported.some((line) => line.includes("(lock-conflict)")));
 		assert.ok(
 			!reported.some((line) => line.includes("reopening its question failed")),
 			"the question was given back",
 		);
 		await deliveredOnce(scene, thrown.child, thrown.questionId);
+	});
+
+	test("a reply whose row was written before the database stopped answering is told its outcome is unknown, and arrives once (#4386)", async () => {
+		let connectionLost = true;
+		const scene = await releasedScene({
+			wrapB: (state) => ({
+				...state,
+				outbox: {
+					...state.outbox,
+					enqueue: async (request) => {
+						const enqueued = await state.outbox.enqueue(request);
+						if (!connectionLost) return enqueued;
+						connectionLost = false;
+						// The row is written, and the connection breaks before the database's answer comes back.
+						throw new StorageTransientError(SHARED_STORAGE, {
+							code: "connection-lost",
+							outcome: "unknown",
+							attempts: 1,
+						});
+					},
+				},
+			}),
+		});
+		const [{ child, questionId }] = scene.children as [{ child: Session; questionId: string }];
+		const sent = reply(scene.replier, child.info.id, questionId);
+		scene.b.router.routeSend(sent.request);
+		const answer = await settled(scene.replier, sent.id);
+		assert.ok(answer.type === "delivery_failed");
+		assert.equal(answer.outcomeUnknown, true, `told the reply was not sent: ${answer.reason}`);
+		// The owner's broker finds the row the next time it looks for the owner's messages, as when the owner comes back.
+		await scene.a.router.close();
+		const restarted = await startNode(scene.shared);
+		const returned = reconnected(scene.owner);
+		await register(restarted, returned);
+		await vi.waitFor(() => assert.equal(handoffsTo(returned).length, 1), waitFor);
+		assert.equal(only(handoffsTo(returned), "the one handoff").message.id, sent.id, "the reply arrives after all");
 	});
 
 	test("while one reply is being handed over, another is refused as in flight even after the owner dropped the asker (#4386)", async () => {

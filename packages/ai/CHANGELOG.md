@@ -6,7 +6,14 @@ This package is Atomic's fork of `@earendil-works/pi-ai`, published as `@bastani
 
 ### Added
 
+- `getApiKeyEnvVars(providerId)` returns the environment variables a built-in provider reads its API key from, for example `["OPENAI_API_KEY"]` for `openai`, so a tool can name the exact variable to set ([#7168](https://github.com/bastani-inc/atomic/pull/7168)).
 - `observeRequestAuth`, an option of every `Models` request method, receives the API key, headers, and environment a request is sent with, after `transformHeaders`, without changing them ([#7065](https://github.com/bastani-inc/atomic/pull/7065))
+
+### Fixed
+
+- `convertResponsesTools()` declares every function tool it doesn't send strict with `strict: false`, on OpenAI Responses, Azure OpenAI Responses and Codex requests alike. A tool sent without the field, as GitHub Copilot's GPT models got, was treated as strict by the backend, which then required each of its optional properties; Codex requests sent `strict: null`, which the option now reads as `false`. `strict: true` in the options no longer makes a tool strict when `supportsStrictMode` is `false` ([#7188](https://github.com/bastani-inc/atomic/issues/7188))
+- A `models.refresh()` call whose read of a provider's list a newer refresh, `setProvider()`, or `deleteProvider()` replaced no longer returns as if it had succeeded. A network read reports the newer network read's result; any other replaced read reports a `ModelsError` with the new code `"superseded"` at once, so the caller can refresh again
+- `makeStrictJsonSchema()` keeps an optional property's `description` on the property when it makes the property nullable. It used to leave the description inside the first branch of the `{ anyOf: [schema, { type: "null" }] }` wrapper, so the optional property itself had none. A sub-schema that two properties share keeps its description for both ([#7188](https://github.com/bastani-inc/atomic/issues/7188))
 
 ## [0.10.29] - 2026-12-03
 

@@ -53,7 +53,7 @@ import type {
 	ToolDefinition,
 	ToolInfo,
 } from "./extensions/index.js";
-import type { BashExecutionMessage, CustomMessage } from "./messages.ts";
+import type { BashExecutionMessage, CustomMessage, ToolPairing } from "./messages.ts";
 import type { ExtensionProviderTransaction, ModelRuntime } from "./model-runtime.js";
 import type { PathMetadata } from "./package-manager.ts";
 import type { PromptTemplate } from "./prompt-templates.ts";
@@ -715,6 +715,7 @@ export interface AgentSessionInternalSurface extends AgentSessionMethodSurface, 
 	_extensionRunner: ExtensionRunner;
 	_turnIndex: number;
 	readonly _entryIdsByMessage: WeakMap<object, string>;
+	readonly _requestToolPairing: ToolPairing;
 	readonly _boundaryDispatchedMessages: WeakSet<object>;
 	readonly _messagesAwaitingPersistence: WeakMap<object, Promise<void>>;
 	_transcriptAppend: { message: AgentMessage; previousLeaf: string | null; owner?: object } | undefined;
@@ -823,6 +824,7 @@ export interface AgentSessionInternalSurface extends AgentSessionMethodSurface, 
 	_resourceAdmission: import("./sdk-types.ts").ResourceAdmission | undefined;
 	_childTaskWaits: import("./tasks/child-command-owner.js").ChildTaskWaits;
 	_taskCompletionOutbox: import("./tasks/completion.js").TaskCompletionOutbox | undefined;
+	_settledShells: import("./tasks/settled-shells.js").SettledShells | undefined;
 	_taskAdmission: import("./message-admission.js").MessageAdmissionBoundary | undefined;
 	_historyTasks: import("./tools/history-tasks.ts").HistoryTaskRegistry | undefined;
 }

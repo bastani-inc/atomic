@@ -4,8 +4,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { createGitEnvironment } from "@bastani/atomic";
 import { describe, test } from "vitest";
+import { createGitEnvironment } from "../../packages/coding-agent/src/utils/git-env.js";
 import {
 	currentBranchName,
 	extractJsonArray,
@@ -195,47 +195,199 @@ describe("release-docs update artifact validation", () => {
 });
 
 describe("release-docs PR verification", () => {
-	test("verifies a matching open PR returned by gh", () => {
-		const result = verifyReleaseDocsPr("feature/docs", "main", "/repo", () => ({
-			command: "gh pr list --head feature/docs --base main",
-			ok: true,
-			output: JSON.stringify({
-				url: "https://github.com/acme/repo/pull/1",
-				headRefName: "feature/docs",
-				baseRefName: "main",
-				state: "OPEN",
-			}),
+	const head = "0123456789abcdef0123456789abcdef01234567";
+	const pullRequest = {
+		url: "https://github.com/bastani-inc/atomic/pull/1",
+		headRefName: "feature/docs",
+		headRefOid: head,
+		headRepository: { nameWithOwner: "bastani-inc/atomic" },
+		baseRefName: "main",
+		state: "OPEN",
+	};
+	const fork = {
+		...pullRequest,
+		url: "https://github.com/bastani-inc/atomic/pull/2",
+		headRepository: { nameWithOwner: "contributor/atomic" },
+	};
+	const newerHead = "0123456789abcdef0123456789abcdef01234568";
+	const verify = (prs: (typeof pullRequest)[], ghOk = true, localHead = head) =>
+		verifyReleaseDocsPr("feature/docs", head, "main", "/repo", (command) => ({
+			command,
+			ok: command === "git" || ghOk,
+			output: command === "git" ? localHead : JSON.stringify(prs),
 		}));
 
+	test("rejects a same-name docs PR from a fork", () => {
+		const result = verify([fork]);
+		assert.equal(result.ok, false);
+		assert.equal(result.url, undefined);
+	});
+
+	test("verifies the exact open Atomic PR even when a same-name fork appears first", () => {
+		const result = verify([fork, pullRequest]);
 		assert.equal(result.ok, true);
-		assert.equal(result.url, "https://github.com/acme/repo/pull/1");
+		assert.equal(result.url, pullRequest.url);
+	});
+
+	test("rejects a stale head in the right repository and branch", () => {
+		const result = verify([{ ...pullRequest, headRefOid: newerHead }]);
+		assert.equal(result.ok, false);
+		assert.equal(result.url, undefined);
+		assert.match(result.summary, /found 0/);
+	});
+
+	test("rejects a local change after the push even when the PR head changed with it", () => {
+		const result = verify([{ ...pullRequest, headRefOid: newerHead }], true, newerHead);
+		assert.equal(result.ok, false);
+		assert.equal(result.url, undefined);
+		assert.match(result.summary, /not the pushed docs commit/);
+	});
+
+	test("rejects more than one exact open PR", () => {
+		const result = verify([pullRequest, { ...pullRequest, url: "https://github.com/bastani-inc/atomic/pull/3" }]);
+		assert.equal(result.ok, false);
+		assert.equal(result.url, undefined);
+		assert.match(result.summary, /found 2/);
 	});
 
 	test("rejects a gh PR result with the wrong base branch", () => {
-		const result = verifyReleaseDocsPr("feature/docs", "main", "/repo", () => ({
-			command: "gh pr list --head feature/docs --base main",
-			ok: true,
-			output: JSON.stringify({
-				url: "https://github.com/acme/repo/pull/1",
-				headRefName: "feature/docs",
-				baseRefName: "develop",
-				state: "OPEN",
-			}),
-		}));
-
+		const result = verify([{ ...pullRequest, baseRefName: "develop" }]);
 		assert.equal(result.ok, false);
-		assert.match(result.summary, /did not return an open PR matching/);
+		assert.match(result.summary, /found 0/);
 	});
 
 	test("reports gh command failure during PR verification", () => {
-		const result = verifyReleaseDocsPr("feature/docs", "main", "/repo", () => ({
-			command: "gh pr list --head feature/docs --base main",
-			ok: false,
-			output: "not found",
-		}));
-
+		const result = verify([], false);
 		assert.equal(result.ok, false);
 		assert.match(result.summary, /Unable to verify release docs PR with gh/);
+	});
+
+	test("refuses a pushed head that isn't a full lowercase commit SHA before asking git or gh", () => {
+		for (const expected of [head.slice(0, 39), `${head}0`, `x${head}`, `${head}\n`, head.toUpperCase(), "", "HEAD"]) {
+			const calls: string[] = [];
+			const result = verifyReleaseDocsPr("feature/docs", expected, "main", "/repo", (command) => {
+				calls.push(command);
+				return { command, ok: true, output: head };
+			});
+			assert.deepEqual(
+				{ ok: result.ok, error: result.error, calls },
+				{ ok: false, error: true, calls: [] },
+				JSON.stringify(expected),
+			);
+			assert.equal(result.summary, "Expected a full lowercase SHA for the commit pushed for this PR.");
+		}
+	});
+
+	test("refuses when the local HEAD can't be read as a full commit SHA", () => {
+		for (const [ok, output] of [
+			[false, head],
+			[true, "fatal: not a git repository"],
+			[true, `${head}0`],
+			[true, `x${head}`],
+		] as const) {
+			const result = verifyReleaseDocsPr("feature/docs", head, "main", "/repo", (command) =>
+				command === "git" ? { command, ok, output } : assert.fail("gh must not run when HEAD is unreadable"),
+			);
+			assert.equal(result.ok, false);
+			assert.equal(result.error, true);
+			assert.equal(result.summary, `Unable to read the local HEAD to verify the docs PR: ${output}`);
+		}
+	});
+
+	test("asks git for HEAD and gh for the open PRs of that branch in bastani-inc/atomic", () => {
+		const calls: Array<[string, readonly string[], string | undefined]> = [];
+		const result = verifyReleaseDocsPr("feature/docs", head, "main", "/repo", (command, args, cwd) => {
+			calls.push([command, args, cwd]);
+			return { command, ok: true, output: command === "git" ? head : JSON.stringify([pullRequest]) };
+		});
+		assert.equal(result.ok, true);
+		assert.equal(result.summary, `Verified open PR ${pullRequest.url} from feature/docs to main.`);
+		assert.deepEqual(calls, [
+			["git", ["rev-parse", "HEAD"], "/repo"],
+			[
+				"gh",
+				[
+					"pr",
+					"list",
+					"--repo",
+					"bastani-inc/atomic",
+					"--head",
+					"feature/docs",
+					"--base",
+					"main",
+					"--state",
+					"open",
+					"--json",
+					"url,headRefName,headRefOid,headRepository,baseRefName,state",
+					"--limit",
+					"100",
+				],
+				"/repo",
+			],
+		]);
+	});
+
+	test("matches no PR that differs in branch, state or URL, or lacks a field", () => {
+		const { headRepository: _repository, ...noRepository } = pullRequest;
+		for (const pr of [
+			{ ...pullRequest, headRefName: "feature/other" },
+			{ ...pullRequest, state: "CLOSED" },
+			{ ...pullRequest, url: "" },
+			{ ...pullRequest, url: 7 },
+			{ ...pullRequest, url: [pullRequest.url] },
+			noRepository,
+			null,
+		]) {
+			const result = verify([pr as typeof pullRequest]);
+			assert.equal(result.ok, false, JSON.stringify(pr));
+			assert.equal(result.error, undefined);
+			assert.match(result.summary, /found 0\.$/u);
+		}
+	});
+
+	test("reports gh output that isn't a list of pull requests", () => {
+		for (const output of ['{"url":"x"}', "not json"]) {
+			const result = verifyReleaseDocsPr("feature/docs", head, "main", "/repo", (command) => ({
+				command,
+				ok: true,
+				output: command === "git" ? head : output,
+			}));
+			assert.equal(result.ok, false);
+			assert.equal(result.error, true);
+			assert.match(result.summary, /^Unable to parse gh PR verification output\./u);
+			if (output.startsWith("{")) assert.match(result.summary, /Parse error: Expected a list of pull requests\./u);
+		}
+	});
+
+	test("the verify-pr command takes exactly the branch and the pushed commit", () => {
+		const repo = mkdtempSync(join(tmpdir(), "release-docs-verify-args-"));
+		try {
+			runGit(repo, ["init", "--quiet", "-b", "feature/docs"]);
+			writeFileSync(join(repo, "README.md"), "# test\n");
+			runGit(repo, ["add", "README.md"]);
+			commitAll(repo, "initial");
+			const cli = (...args: string[]) => {
+				const result = spawnSync(
+					bunExecutable(),
+					[join(process.cwd(), "scripts/release/release-docs.ts"), "verify-pr", ...args],
+					{
+						cwd: repo,
+						env: createGitEnvironment(),
+						encoding: "utf8",
+					},
+				);
+				return { status: result.status, summary: JSON.parse(result.stdout).summary as string };
+			};
+			const usage = "Usage: verify-pr <original-branch> <pushed-head-sha>";
+			assert.deepEqual(cli("feature/docs"), { status: 1, summary: usage });
+			assert.deepEqual(cli("feature/docs", head, "extra"), { status: 1, summary: usage });
+			assert.deepEqual(cli("feature/other", head), {
+				status: 2,
+				summary: "Current branch drifted from feature/other to feature/docs.",
+			});
+		} finally {
+			rmSync(repo, { recursive: true, force: true });
+		}
 	});
 });
 

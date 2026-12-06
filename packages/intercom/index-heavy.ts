@@ -1154,12 +1154,14 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
           message,
           generation: messageGeneration,
           surface: () => {
+            // The surfaced message goes with the messages its sender queued before it, never ahead of them. They leave
+            // the queue now, as the owner claims them: their delivery waits for its place in line, and `onDelivered`
+            // and an idle flush that come first must not find them queued, or nothing would ever deliver them.
+            const surfaced = pendingIdleMessages.takeFromSenderThrough(entry);
+            if (surfaced.length === 0) return;
+            if (pendingIdleMessages.size === 0) clearInboundFlushTimer();
             void inboundOrder
               .run(async () => {
-                // The surfaced message goes with the messages its sender queued before it, never ahead of them.
-                const surfaced = pendingIdleMessages.takeFromSenderThrough(entry);
-                if (surfaced.length === 0) return;
-                if (pendingIdleMessages.size === 0) clearInboundFlushTimer();
                 for (const earlier of surfaced.slice(0, -1)) {
                   await retryStableDelivery({
                     deliver: () => sendIncomingMessage(earlier, "prelude", messageGeneration, false),
@@ -1896,6 +1898,21 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
   registerContactSupervisorTool(atomic, {
     childOrchestratorMetadata: currentChildOrchestratorMetadata,
     retrySupervisorAuthorization,
+    // Saved like any arriving message first, so a restart before the card is written still shows it once.
+    reportProgressUpdateOutcome: (from, message) => {
+      const liveContext = getLiveContext();
+      if (!liveContext) return;
+      const generation = runtimeGeneration;
+      // Built as a replay from the saved inbox builds it, so the card is the same before and after a restart.
+      const entry = buildInboundEntry(from, message);
+      void durableInbox.receive(from, message, undefined, () => {}).then(async (arrival) => {
+        if (arrival !== "fresh") return;
+        await retryStableDelivery({
+          deliver: () => sendIncomingMessage(entry, "trigger", generation, false),
+          isCurrent: () => Boolean(getLiveContext(liveContext, generation)),
+        });
+      }).catch(() => {});
+    },
     ensureConnected,
     syncPresenceIdentity,
     resolveSessionTarget: resolveSessionTargetId,

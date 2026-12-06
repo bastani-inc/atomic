@@ -71,7 +71,7 @@ For each view, the result reports these fields:
 | --- | --- |
 | `keystroke` | Key-to-paint latency in milliseconds: sample count, missed keys, `p50`, `p90`, `p95`, `p99`, and `max` |
 | `stream` | Latency from a model delta to its paint, for the view's live stream; absent for the list views |
-| `loop` | Event-loop delay of each Atomic process, such as the host and the engine, during the view's window |
+| `loop` | For each Atomic process, such as the host and the engine, during the view's window: its event-loop delay (`p50`, `p99`, `max`, `mean`), the share of the window its main thread was busy (`busy`, 0 to 1), and the CPU time it used (`cpuMs`) |
 | `paints` | Frames the terminal finished while the keys ran |
 | `emittedDeltas` | Model deltas the server sent while the keys ran |
 

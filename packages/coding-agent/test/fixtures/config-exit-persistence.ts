@@ -52,5 +52,8 @@ mock.module("../../src/modes/interactive/components/config-selector.js", () => (
 		}
 	},
 }));
+// `atomic config` refuses to run without a terminal; this child's stdio are pipes and its picker is mocked above.
+Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
 const { handleConfigCommand } = await import("../../src/package-manager-cli.js");
 await handleConfigCommand(["config", "--no-approve"]);

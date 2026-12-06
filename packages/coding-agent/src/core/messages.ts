@@ -7,7 +7,13 @@
 
 import type { AgentMessage } from "@bastani/atomic-agent-core";
 import type { ImageContent, Message, TextContent, ToolResultMessage } from "@bastani/atomic-ai/compat";
-import { uniquifyToolCallIds } from "./context-tool-pairing.js";
+import {
+	copyUniquifyState,
+	newUniquifyState,
+	type UniquifyState,
+	uniquifyNext,
+	uniquifyToolCallIds,
+} from "./context-tool-pairing.js";
 
 export const BRANCH_SUMMARY_PREFIX = `The following is a summary of a branch that this conversation came back from:
 
@@ -315,44 +321,70 @@ function getToolResultCallId(message: AgentMessage): string | undefined {
  * The durable transcript keeps its admission order.
  */
 export function deferMessagesInterleavedWithToolBatch<TMessage extends AgentMessage>(messages: TMessage[]): TMessage[] {
-	let pending: Set<string> | undefined;
-	let deferred: TMessage[] = [];
-	let changed = false;
+	const state = newDeferState<TMessage>();
 	const ordered: TMessage[] = [];
-	const flushDeferred = (): void => {
-		if (deferred.length > 0) {
-			ordered.push(...deferred);
-			deferred = [];
-		}
-		pending = undefined;
-	};
-	for (const message of messages) {
-		if (message.role === "assistant") {
-			flushDeferred();
-			ordered.push(message);
-			const calls = collectAssistantToolCalls(message);
-			pending =
-				message.stopReason === "toolUse" && calls.length > 0 ? new Set(calls.map((call) => call.id)) : undefined;
-			continue;
-		}
-		if (pending) {
-			const toolCallId = getToolResultCallId(message);
-			if (toolCallId !== undefined && pending.has(toolCallId)) {
-				ordered.push(message);
-				pending.delete(toolCallId);
-				if (pending.size === 0) flushDeferred();
-				continue;
-			}
-			if (message.role !== "system") {
-				deferred.push(message);
-				changed = true;
-				continue;
-			}
-		}
-		ordered.push(message);
+	const emit = (message: TMessage) => ordered.push(message);
+	for (const message of messages) deferNext(state, message, emit);
+	deferEnd(state, emit);
+	return state.changed ? ordered : messages;
+}
+
+/** What {@link deferMessagesInterleavedWithToolBatch} holds after some messages. */
+interface DeferState<TMessage> {
+	/** The latest tool batch's calls still without a result; undefined once it is answered or closed. */
+	pending: Set<string> | undefined;
+	/** Messages admitted while that batch ran, waiting for it to be answered. */
+	deferred: TMessage[];
+	changed: boolean;
+}
+
+function newDeferState<TMessage>(): DeferState<TMessage> {
+	return { pending: undefined, deferred: [], changed: false };
+}
+
+function copyDeferState<TMessage>(state: DeferState<TMessage>): DeferState<TMessage> {
+	return { pending: state.pending && new Set(state.pending), deferred: [...state.deferred], changed: state.changed };
+}
+
+function flushDeferred<TMessage>(state: DeferState<TMessage>, emit: (message: TMessage) => void): void {
+	for (const message of state.deferred) emit(message);
+	state.deferred = [];
+	state.pending = undefined;
+}
+
+function deferNext<TMessage extends AgentMessage>(
+	state: DeferState<TMessage>,
+	message: TMessage,
+	emit: (message: TMessage) => void,
+): void {
+	if (message.role === "assistant") {
+		flushDeferred(state, emit);
+		emit(message);
+		const calls = collectAssistantToolCalls(message);
+		state.pending =
+			message.stopReason === "toolUse" && calls.length > 0 ? new Set(calls.map((call) => call.id)) : undefined;
+		return;
 	}
-	flushDeferred();
-	return changed ? ordered : messages;
+	const { pending } = state;
+	if (pending) {
+		const toolCallId = getToolResultCallId(message);
+		if (toolCallId !== undefined && pending.has(toolCallId)) {
+			emit(message);
+			pending.delete(toolCallId);
+			if (pending.size === 0) flushDeferred(state, emit);
+			return;
+		}
+		if (message.role !== "system") {
+			state.deferred.push(message);
+			state.changed = true;
+			return;
+		}
+	}
+	emit(message);
+}
+
+function deferEnd<TMessage>(state: DeferState<TMessage>, emit: (message: TMessage) => void): void {
+	flushDeferred(state, emit);
 }
 
 /**
@@ -416,77 +448,250 @@ export function repairOrphanToolResults<TMessage extends AgentMessage>(
 	messages: TMessage[],
 	options: ToolCallPairRepairOptions = {},
 ): (TMessage | ToolResultMessage)[] {
-	// Pair by id only once every call has a unique, non-empty id (#5056).
-	const uniquified = uniquifyToolCallIds(messages);
-	let allowedToolCallIds: Set<string> | undefined;
-	let answeredToolCallIds: Set<string> | undefined;
-	let pendingToolCalls: AssistantToolCallRef[] = [];
-	let pendingTimestamp = 0;
-	let changed = uniquified !== messages;
+	const state = newRepairState();
 	const repaired: (TMessage | ToolResultMessage)[] = [];
-	const flushUnanswered = (): void => {
-		for (const call of pendingToolCalls) {
-			if (answeredToolCallIds?.has(call.id) || options.inFlightToolCallIds?.has(call.id)) continue;
-			const interrupted: ToolResultMessage = {
-				role: "toolResult",
-				toolCallId: call.id,
-				toolName: call.name,
-				content: [
-					{
-						type: "text",
-						text: "Tool execution was interrupted after it started; its result is unavailable. Inspect side effects before deciding whether to retry it.",
-					},
-				],
-				isError: true,
-				timestamp: pendingTimestamp,
-			};
-			repaired.push(interrupted);
-			changed = true;
-		}
-		allowedToolCallIds = undefined;
-		answeredToolCallIds = undefined;
-		pendingToolCalls = [];
+	const emit = (message: TMessage | ToolResultMessage) => repaired.push(message);
+	for (const message of messages) repairNext(state, message, options, emit);
+	repairEnd(state, options, emit);
+	return state.changed || state.ids.changed ? repaired : messages;
+}
+
+/** What {@link repairOrphanToolResults} holds after some messages. */
+interface RepairState {
+	/** Pair by id only once every call has a unique, non-empty id (#5056). */
+	readonly ids: UniquifyState;
+	allowedToolCallIds: Set<string> | undefined;
+	answeredToolCallIds: Set<string> | undefined;
+	pendingToolCalls: AssistantToolCallRef[];
+	pendingTimestamp: number;
+	changed: boolean;
+}
+
+function newRepairState(): RepairState {
+	return {
+		ids: newUniquifyState(),
+		allowedToolCallIds: undefined,
+		answeredToolCallIds: undefined,
+		pendingToolCalls: [],
+		pendingTimestamp: 0,
+		changed: false,
 	};
-	for (const message of uniquified) {
-		// Instruction/tool updates never close a pending tool batch.
-		if (message.role === "system") {
-			repaired.push(message);
-			continue;
-		}
-		if (message.role === "assistant") {
-			flushUnanswered();
-			const announcedToolCalls = collectAssistantToolCalls(message);
-			// Only toolUse turns represent admitted executions. Error, aborted, and
-			// length-limited turns may contain partial calls that providers discard.
-			pendingToolCalls = message.stopReason === "toolUse" ? announcedToolCalls : [];
-			allowedToolCallIds = new Set(announcedToolCalls.map((call) => call.id));
-			answeredToolCallIds = new Set<string>();
-			pendingTimestamp = message.timestamp;
-			repaired.push(message);
-			continue;
-		}
-		if (message.role === "toolResult") {
-			const toolCallId = getToolResultCallId(message);
-			if (toolCallId && allowedToolCallIds?.has(toolCallId) && answeredToolCallIds?.has(toolCallId) === false) {
-				answeredToolCallIds.add(toolCallId);
-				repaired.push(message);
-				continue;
-			}
-			changed = true;
-			continue;
-		}
-		// A context-excluded card admitted while a tool was still running sits between
-		// the call and its result in raw history but never reaches the provider, so it
-		// cannot close the pending batch.
-		if (!messageStartsLlmUserTurn(message)) {
-			repaired.push(message);
-			continue;
-		}
-		flushUnanswered();
-		repaired.push(message);
+}
+
+function copyRepairState(state: RepairState): RepairState {
+	return {
+		ids: copyUniquifyState(state.ids),
+		allowedToolCallIds: state.allowedToolCallIds && new Set(state.allowedToolCallIds),
+		answeredToolCallIds: state.answeredToolCallIds && new Set(state.answeredToolCallIds),
+		pendingToolCalls: [...state.pendingToolCalls],
+		pendingTimestamp: state.pendingTimestamp,
+		changed: state.changed,
+	};
+}
+
+function flushUnanswered(
+	state: RepairState,
+	options: ToolCallPairRepairOptions,
+	emit: (message: ToolResultMessage) => void,
+): void {
+	for (const call of state.pendingToolCalls) {
+		if (state.answeredToolCallIds?.has(call.id) || options.inFlightToolCallIds?.has(call.id)) continue;
+		const interrupted: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: call.name,
+			content: [
+				{
+					type: "text",
+					text: "Tool execution was interrupted after it started; its result is unavailable. Inspect side effects before deciding whether to retry it.",
+				},
+			],
+			isError: true,
+			timestamp: state.pendingTimestamp,
+		};
+		emit(interrupted);
+		state.changed = true;
 	}
-	if (options.repairTrailing) flushUnanswered();
-	return changed ? repaired : messages;
+	state.allowedToolCallIds = undefined;
+	state.answeredToolCallIds = undefined;
+	state.pendingToolCalls = [];
+}
+
+function repairNext<TMessage extends AgentMessage>(
+	state: RepairState,
+	original: TMessage,
+	options: ToolCallPairRepairOptions,
+	emit: (message: TMessage | ToolResultMessage) => void,
+): void {
+	const message = uniquifyNext(state.ids, original);
+	// Instruction/tool updates never close a pending tool batch.
+	if (message.role === "system") {
+		emit(message);
+		return;
+	}
+	if (message.role === "assistant") {
+		flushUnanswered(state, options, emit);
+		const announcedToolCalls = collectAssistantToolCalls(message);
+		// Only toolUse turns represent admitted executions. Error, aborted, and
+		// length-limited turns may contain partial calls that providers discard.
+		state.pendingToolCalls = message.stopReason === "toolUse" ? announcedToolCalls : [];
+		state.allowedToolCallIds = new Set(announcedToolCalls.map((call) => call.id));
+		state.answeredToolCallIds = new Set<string>();
+		state.pendingTimestamp = message.timestamp;
+		emit(message);
+		return;
+	}
+	if (message.role === "toolResult") {
+		const toolCallId = getToolResultCallId(message);
+		const answered = state.answeredToolCallIds;
+		if (toolCallId && state.allowedToolCallIds?.has(toolCallId) && answered?.has(toolCallId) === false) {
+			answered.add(toolCallId);
+			emit(message);
+			return;
+		}
+		state.changed = true;
+		return;
+	}
+	// A context-excluded card admitted while a tool was still running sits between
+	// the call and its result in raw history but never reaches the provider, so it
+	// cannot close the pending batch.
+	if (!messageStartsLlmUserTurn(message)) {
+		emit(message);
+		return;
+	}
+	flushUnanswered(state, options, emit);
+	emit(message);
+}
+
+function repairEnd(
+	state: RepairState,
+	options: ToolCallPairRepairOptions,
+	emit: (message: ToolResultMessage) => void,
+): void {
+	if (options.repairTrailing) flushUnanswered(state, options, emit);
+}
+
+/**
+ * The tool pairing every request applies, `repairOrphanToolResults(deferMessagesInterleavedWithToolBatch(
+ * uniquifyToolCallIds(messages)), options)`, done again only from where the messages changed.
+ *
+ * Pairing reads each message in order and decides it from the messages before it, except that the end of the list
+ * closes the last tool batch. So a call whose messages begin with the same message objects as the previous call's,
+ * up to that call's last assistant message, resumes from the state saved there instead of starting over: a turn that
+ * adds messages to a long conversation costs what it adds. A system message may be a new object with other text at
+ * the same place, as a request's prompt is projected anew each time: pairing passes system messages through unread,
+ * so the result takes the new one. The latest assistant message and everything after it are
+ * always read again, since a turn can still change them, and so is every message from `settled` on: the caller names
+ * where the messages that can still change in place, such as one whose save is pending, begin. Messages before both
+ * are not changed in place.
+ */
+export class ToolPairing {
+	/** The previous call's messages and what pairing them gave before the end of the list closed the last batch. */
+	private input: readonly AgentMessage[] = [];
+	private output: AgentMessage[] = [];
+	private resume:
+		| {
+				readonly index: number;
+				readonly outputLength: number;
+				readonly state: PairingState;
+				readonly inFlightToolCallIds: readonly string[];
+				/** Where the system messages before `index` are in the messages, and where pairing put them. */
+				readonly systemInputs: readonly number[];
+				readonly systemOutputs: readonly number[];
+		  }
+		| undefined;
+
+	pair(messages: AgentMessage[], options: ToolCallPairRepairOptions = {}, settled = messages.length): AgentMessage[] {
+		const inFlight = options.inFlightToolCallIds;
+		const saved = this.resume;
+		let start = 0;
+		let state: PairingState;
+		let output: AgentMessage[];
+		let systemInputs: number[] = [];
+		let systemOutputs: number[] = [];
+		if (saved && samePrefix(this.input, messages, saved.index) && sameIds(saved.inFlightToolCallIds, inFlight)) {
+			start = saved.index;
+			state = copyPairingState(saved.state);
+			output = this.output.slice(0, saved.outputLength);
+			systemInputs = saved.systemInputs.slice();
+			systemOutputs = saved.systemOutputs.slice();
+			// Each system message passes straight through, so the earlier ones are the new list's.
+			for (const [position, at] of systemOutputs.entries()) output[at] = messages[systemInputs[position]!]!;
+		} else {
+			state = newPairingState();
+			output = [];
+		}
+		let lastAssistant = -1;
+		for (let index = Math.min(settled, messages.length) - 1; index >= start; index--) {
+			if (messages[index]!.role === "assistant") {
+				lastAssistant = index;
+				break;
+			}
+		}
+		let resume = lastAssistant < 0 ? (start > 0 ? saved : undefined) : undefined;
+		const emit = (message: AgentMessage | ToolResultMessage) => {
+			if (message.role === "system") systemOutputs.push(output.length);
+			output.push(message as AgentMessage);
+		};
+		const forward = (message: AgentMessage) => repairNext<AgentMessage>(state.repair, message, options, emit);
+		for (let index = start; index < messages.length; index++) {
+			if (index === lastAssistant) {
+				resume = {
+					index,
+					outputLength: output.length,
+					state: copyPairingState(state),
+					inFlightToolCallIds: inFlight ? [...inFlight] : [],
+					systemInputs: systemInputs.slice(),
+					systemOutputs: systemOutputs.slice(),
+				};
+			}
+			const message = messages[index]!;
+			if (message.role === "system") systemInputs.push(index);
+			deferNext(state.defer, uniquifyNext(state.ids, message), forward);
+		}
+		deferEnd(state.defer, forward);
+		repairEnd(state.repair, options, emit);
+		this.input = messages.slice();
+		this.output = output;
+		this.resume = resume;
+		const changed = state.ids.changed || state.defer.changed || state.repair.changed || state.repair.ids.changed;
+		return changed ? output.slice() : messages;
+	}
+}
+
+/** Each stage's state in {@link ToolPairing}: unique ids, then deferral, then repair. */
+interface PairingState {
+	readonly ids: UniquifyState;
+	readonly defer: DeferState<AgentMessage>;
+	readonly repair: RepairState;
+}
+
+function newPairingState(): PairingState {
+	return { ids: newUniquifyState(), defer: newDeferState(), repair: newRepairState() };
+}
+
+function copyPairingState(state: PairingState): PairingState {
+	return {
+		ids: copyUniquifyState(state.ids),
+		defer: copyDeferState(state.defer),
+		repair: copyRepairState(state.repair),
+	};
+}
+
+/** Whether `next` begins with the first `length` message objects of `previous`, or with system messages in their place. */
+function samePrefix(previous: readonly AgentMessage[], next: readonly AgentMessage[], length: number): boolean {
+	if (previous.length < length || next.length < length) return false;
+	for (let index = 0; index < length; index++) {
+		const before = previous[index]!;
+		const now = next[index]!;
+		if (before !== now && (before.role !== "system" || now.role !== "system")) return false;
+	}
+	return true;
+}
+
+function sameIds(saved: readonly string[], current: ReadonlySet<string> | undefined): boolean {
+	if ((current?.size ?? 0) !== saved.length) return false;
+	return saved.every((id) => current!.has(id));
 }
 
 const LEGACY_COMPACTION_SUMMARY_ROLE = "compactionSummary";
@@ -550,54 +755,100 @@ export function convertToLlmWithForkBoundaries(
 	messages: AgentMessage[],
 	onNormalized?: (normalized: (Message | undefined)[]) => void,
 ): Message[] {
-	const normalized = messages.map((rawMessage): Message | undefined => {
-		const m = normalizeRawRedactedThinking(normalizeMessageContent(rawMessage));
-		const role: string = m.role;
-		if (role === LEGACY_COMPACTION_SUMMARY_ROLE) return undefined;
-		switch (m.role) {
-			case "bashExecution":
-				if (!messageStartsLlmUserTurn(m)) return undefined;
-				return {
-					role: "user",
-					content: [{ type: "text", text: bashExecutionToText(m) }],
-					timestamp: m.timestamp,
-				};
-			case "custom": {
-				if (!messageStartsLlmUserTurn(m)) return undefined;
-				const content =
-					typeof m.content === "string"
-						? [{ type: "text" as const, text: m.content }]
-						: (filterUserLikeContentBlocks(m.content) as Message["content"]);
-				return { role: "user", content, timestamp: m.timestamp } as Message;
-			}
-			case "branchSummary":
-				if (!messageStartsLlmUserTurn(m)) return undefined;
-				return {
-					role: "user",
-					content: [{ type: "text" as const, text: BRANCH_SUMMARY_PREFIX + m.summary + BRANCH_SUMMARY_SUFFIX }],
-					timestamp: m.timestamp,
-				};
-			case "user": {
-				if (!messageStartsLlmUserTurn(m)) return undefined;
-				if (!Array.isArray(m.content)) return m;
-				return { ...m, content: filterUserLikeContentBlocks(m.content) } as Message;
-			}
-			case "system":
-				return m;
-			case "assistant":
-			case "toolResult":
-				return m;
-			default: {
-				// Exhaustiveness guard: new AgentMessage roles must define provider conversion explicitly.
-				const _exhaustiveCheck: never = m;
-				void _exhaustiveCheck;
-				return undefined;
-			}
-		}
-	});
+	const normalized = messages.map(toLlmMessage);
 	onNormalized?.(normalized);
 	const converted = normalized.filter((m) => m !== undefined);
 	// The same ordering as the live request path: a message admitted while a tool batch
 	// was running follows the batch, so it never turns a later real result into an orphan.
 	return repairOrphanToolResults(deferMessagesInterleavedWithToolBatch(uniquifyToolCallIds(converted)));
+}
+
+/** The message a request sends for `rawMessage`, or undefined when it sends none. */
+function toLlmMessage(rawMessage: AgentMessage): Message | undefined {
+	const m = normalizeRawRedactedThinking(normalizeMessageContent(rawMessage));
+	const role: string = m.role;
+	if (role === LEGACY_COMPACTION_SUMMARY_ROLE) return undefined;
+	switch (m.role) {
+		case "bashExecution":
+			if (!messageStartsLlmUserTurn(m)) return undefined;
+			return {
+				role: "user",
+				content: [{ type: "text", text: bashExecutionToText(m) }],
+				timestamp: m.timestamp,
+			};
+		case "custom": {
+			if (!messageStartsLlmUserTurn(m)) return undefined;
+			const content =
+				typeof m.content === "string"
+					? [{ type: "text" as const, text: m.content }]
+					: (filterUserLikeContentBlocks(m.content) as Message["content"]);
+			return { role: "user", content, timestamp: m.timestamp } as Message;
+		}
+		case "branchSummary":
+			if (!messageStartsLlmUserTurn(m)) return undefined;
+			return {
+				role: "user",
+				content: [{ type: "text" as const, text: BRANCH_SUMMARY_PREFIX + m.summary + BRANCH_SUMMARY_SUFFIX }],
+				timestamp: m.timestamp,
+			};
+		case "user": {
+			if (!messageStartsLlmUserTurn(m)) return undefined;
+			if (!Array.isArray(m.content)) return m;
+			return { ...m, content: filterUserLikeContentBlocks(m.content) } as Message;
+		}
+		case "system":
+			return m;
+		case "assistant":
+		case "toolResult":
+			return m;
+		default: {
+			// Exhaustiveness guard: new AgentMessage roles must define provider conversion explicitly.
+			const _exhaustiveCheck: never = m;
+			void _exhaustiveCheck;
+			return undefined;
+		}
+	}
+}
+
+/**
+ * {@link convertToLlmWithForkBoundaries} for the requests of one conversation, converting again only what changed.
+ *
+ * A message converts the same way wherever it is, and the tool pairing that follows resumes as {@link ToolPairing}
+ * does. So each call reuses the previous call's conversion of the messages it begins with, up to that call's last
+ * assistant message, and converts the rest.
+ */
+export class LlmConversion {
+	private input: readonly AgentMessage[] = [];
+	private normalized: readonly (Message | undefined)[] = [];
+	/** How many of `input` are before its last assistant message, so not changed in place any more. */
+	private settled = 0;
+	private readonly pairing = new ToolPairing();
+
+	convert(messages: AgentMessage[], onNormalized?: (normalized: (Message | undefined)[]) => void): Message[] {
+		const normalized: (Message | undefined)[] = [];
+		const reusable = Math.min(this.settled, messages.length);
+		for (let index = 0; index < reusable; index++) {
+			const message = messages[index]!;
+			if (this.input[index] === message) normalized.push(this.normalized[index]);
+			// A system message projected anew at the same place converts on its own.
+			else if (message.role === "system" && this.input[index]!.role === "system")
+				normalized.push(toLlmMessage(message));
+			else break;
+		}
+		for (let index = normalized.length; index < messages.length; index++)
+			normalized.push(toLlmMessage(messages[index]!));
+		let settled = 0;
+		for (let index = messages.length - 1; index >= 0; index--) {
+			if (messages[index]!.role === "assistant") {
+				settled = index;
+				break;
+			}
+		}
+		this.input = messages.slice();
+		this.normalized = normalized;
+		this.settled = settled;
+		onNormalized?.(normalized.slice());
+		const converted = normalized.filter((m) => m !== undefined);
+		return this.pairing.pair(converted) as Message[];
+	}
 }

@@ -17,6 +17,7 @@ import type {
 	ToolRenderContext,
 	ToolRenderResultOptions,
 } from "../extensions/types.ts";
+import type { WaitPolicy } from "../tasks/contracts.js";
 import { withBuiltinToolBlockRenderers } from "./builtin-renderers.js";
 import { parseConflictBytes, registerConflictBlocks } from "./conflict-registry.ts";
 import {
@@ -28,7 +29,7 @@ import {
 import { FileToolAbortedError } from "./file-tool-errors.ts";
 import {
 	HISTORY_TASK_GUIDELINE,
-	type HistoryTaskRegistry,
+	HistoryTaskRegistry,
 	type HistoryWaitInput,
 	historyWaitActionProperties,
 	namesHistoryUrl,
@@ -72,18 +73,20 @@ import {
 import { parseSkillUri } from "./skill-protocol.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
-import { isPlainObject, observationWaitSchema } from "./wait-args.js";
+import { isPlainObject, observationWaitSchema, showsAsWait } from "./wait-args.js";
 
 const readBaseSchema = Type.Object(
 	{
 		path: Type.String({
 			description:
-				'File, directory, archive member, SQLite selector, internal resource (skill://, local://, artifact://, conflict://, history://), image, document, or URL to read. Append selectors such as :raw, :conflicts, :N, :A-B, :A+C, or :A-B,C-D to scope output. Required unless action is "wait".',
+				'File, directory, archive member, SQLite selector, internal resource (skill://, local://, artifact://, conflict://, history://), image, document, or URL to read. Append selectors such as :raw, :conflicts, :N, :A-B, :A+C, or :A-B,C-D to scope output. Required for every read; leave it out only to wait for a background history read (action "wait").',
 		}),
-		wait: Type.Optional({
-			...observationWaitSchema,
-			description: `For history:// calls. ${observationWaitSchema.description}`,
-		}),
+		wait: Type.Optional(
+			Type.Unsafe<WaitPolicy>({
+				...observationWaitSchema,
+				description: `For history:// calls. ${observationWaitSchema.description}`,
+			}),
+		),
 	},
 	{ additionalProperties: false },
 );
@@ -190,8 +193,8 @@ function formatReadLineRange(_args: ReadRenderArgs | undefined, _theme: Theme): 
 	return "";
 }
 function formatReadCall(args: ReadRenderArgs | undefined, theme: Theme): string {
-	if (args?.action === "wait") {
-		return `${theme.fg("toolTitle", theme.bold("read wait"))} ${theme.fg("accent", str(args.id) || "...")}`;
+	if (showsAsWait(args, "path", HistoryTaskRegistry.isTaskId)) {
+		return `${theme.fg("toolTitle", theme.bold("read wait"))} ${theme.fg("accent", str(args?.id) || "...")}`;
 	}
 	const rawPath = str(args?.path);
 	const path = rawPath !== null ? shortenPath(rawPath) : null;
@@ -1008,7 +1011,7 @@ export function createReadToolDefinition(
 			if (!isPlainObject(input))
 				throw new Error("Invalid read call: path is required; id and budgetMs require action wait");
 			if (input.action !== undefined)
-				return asReadResult(await waitForHistoryTask(options?.historyTasks?.(), input, signal));
+				return asReadResult(await waitForHistoryTask(options?.historyTasks?.(), input, signal, "read"));
 			const { path, wait } = input;
 			if (typeof path !== "string")
 				throw new Error("Invalid read call: path is required; id and budgetMs require action wait");

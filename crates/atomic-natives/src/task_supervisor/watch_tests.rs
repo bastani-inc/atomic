@@ -140,7 +140,8 @@ fn an_event_the_journal_dropped_still_says_the_watcher_has_news_7133() {
 
 #[test]
 fn drains_deliver_what_a_full_journal_scan_delivers_7133() {
-	// A seeded walk of events of three owners and drains of two watchers of one of them.
+	// A seeded walk of events of three owners, drains of two watchers of one of them, and failures of those watchers:
+	// a wake whose callback threw, or a host that could not apply a drain it ran itself.
 	let mut seed: u64 = 7133;
 	let mut next = || {
 		seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -152,6 +153,7 @@ fn drains_deliver_what_a_full_journal_scan_delivers_7133() {
 		[actor.watch(&owners[0], None).unwrap().0, actor.watch(&owners[0], None).unwrap().0];
 	let mut delivered = 0;
 	let mut resets = 0;
+	let mut failures = 0;
 	for step in 0..20_000 {
 		match next() % 100 {
 			0 | 1 => {
@@ -166,7 +168,11 @@ fn drains_deliver_what_a_full_journal_scan_delivers_7133() {
 					.collect();
 				match expected {
 					None => {
-						assert!(drained.reset, "step {step}: a watcher behind the journal resets");
+						assert!(news, "step {step}: a watcher that failed or fell behind has news");
+						assert!(
+							drained.reset,
+							"step {step}: a watcher that failed or fell behind resets"
+						);
 						resets += 1;
 					},
 					Some(expected) => {
@@ -181,6 +187,15 @@ fn drains_deliver_what_a_full_journal_scan_delivers_7133() {
 					},
 				}
 			},
+			2 => {
+				let watch = &watches[next() % 2];
+				if next() % 2 == 0 {
+					actor.subscription_failed(watch);
+				} else {
+					actor.mark_failed(watch).unwrap();
+				}
+				failures += 1;
+			},
 			_ => {
 				let index = next() % 3;
 				admit(&actor, &owners[index], &format!("op-{step}"));
@@ -188,8 +203,8 @@ fn drains_deliver_what_a_full_journal_scan_delivers_7133() {
 		}
 	}
 	assert!(
-		delivered > 1_000 && resets > 10,
-		"the walk delivered events ({delivered}) and resets ({resets})"
+		delivered > 1_000 && resets > 10 && failures > 10,
+		"the walk delivered events ({delivered}), resets ({resets}) and failures ({failures})"
 	);
 }
 
@@ -339,4 +354,167 @@ fn a_forged_stale_or_disposed_lease_is_refused_by_the_news_check_as_by_a_drain_7
 	assert_eq!(refusal(actor.changed(&watch)), refusal(actor.drain(&watch)));
 	// The other owner's own watcher still sees its news.
 	assert!(actor.changed(&theirs).unwrap());
+}
+
+#[test]
+fn a_watcher_marked_failed_after_a_drain_it_could_not_apply_resets_on_its_next_drain() {
+	let actor = Actor::new();
+	let mine = owner(&actor, "mine");
+	let (watch, _) = actor.watch(&mine, None).unwrap();
+	let (beside, _) = actor.watch(&mine, None).unwrap();
+	admit(&actor, &mine, "lost");
+	// The host drains the task's admission, then fails to apply it: the event is gone from the journal's view.
+	let unapplied = actor.drain(&watch).unwrap();
+	assert_eq!(unapplied.events.len(), 1);
+	assert!(!actor.changed(&watch).unwrap(), "nothing new after the drain");
+	actor.mark_failed(&watch).unwrap();
+	assert!(actor.changed(&watch).unwrap(), "a failed watcher has news");
+	let recovered = actor.drain(&watch).unwrap();
+	assert!(recovered.reset && recovered.failed, "the next drain resets");
+	let snapshot = recovered.snapshot.expect("a reset carries the owner's snapshot");
+	assert_eq!(
+		snapshot.tasks.len(),
+		1,
+		"the snapshot holds the task whose admission was not applied"
+	);
+	assert!(!actor.drain(&watch).unwrap().reset, "one reset, then events again");
+	// The other watcher of the same owner is not affected.
+	let other = actor.drain(&beside).unwrap();
+	assert!(!other.reset && other.events.len() == 1);
+}
+
+#[test]
+fn a_forged_stale_or_disposed_lease_cannot_mark_a_watcher_failed() {
+	let actor = Actor::new();
+	let mine = owner(&actor, "mine");
+	let other = owner(&actor, "other");
+	let (watch, _) = actor.watch(&mine, None).unwrap();
+	let (theirs, _) = actor.watch(&other, None).unwrap();
+	let forged = SubscriptionLease { cap: watch.cap.clone(), index: theirs.index };
+	assert_eq!(refusal(actor.mark_failed(&forged)).as_deref(), Some("OwnerClosed"));
+	assert_eq!(refusal(actor.mark_failed(&forged)), refusal(actor.drain(&forged)));
+	let stale = SubscriptionLease {
+		cap: Cap { generation: watch.cap.generation + 1, ..watch.cap.clone() },
+		index: watch.index,
+	};
+	assert_eq!(refusal(actor.mark_failed(&stale)).as_deref(), Some("StaleGeneration"));
+	assert_eq!(refusal(actor.mark_failed(&stale)), refusal(actor.drain(&stale)));
+	// Neither refusal touched the other owner's watcher: it has nothing new and does not reset.
+	assert!(!actor.changed(&theirs).unwrap());
+	assert!(!actor.drain(&theirs).unwrap().reset);
+	actor.dispose_subscription(&watch);
+	assert_eq!(refusal(actor.mark_failed(&watch)).as_deref(), Some("OwnerClosed"));
+	assert_eq!(refusal(actor.mark_failed(&watch)), refusal(actor.drain(&watch)));
+}
+
+/// `n` wakes of `lease` whose callback returns without draining it, as a host that stopped draining.
+fn wakes_return_without_draining(actor: &Actor, lease: &SubscriptionLease, n: u32) {
+	for _ in 0..n {
+		actor.wake_returned(lease);
+	}
+}
+
+#[test]
+fn a_watcher_that_stops_draining_keeps_at_most_the_hold_limit_of_finished_tasks() {
+	use retention::FINISHED_TASK_HOLD_LIMIT;
+	let actor = Actor::new();
+	let mine = owner(&actor, "mine");
+	// A watcher whose host stopped draining it, as a stuck consumer or a leaked subscription: its wakes return
+	// without a drain.
+	let (stuck, _) = actor.watch(&mine, None).unwrap();
+	wakes_return_without_draining(&actor, &stuck, events::STOPPED_AFTER_IDLE_WAKES);
+	for index in 0..FINISHED_TASK_HOLD_LIMIT + 500 {
+		let _ = finish(&actor, &mine, &format!("op-{index}"));
+	}
+	assert_eq!(
+		actor.snapshot(&mine).unwrap().tasks.len(),
+		FINISHED_TASK_HOLD_LIMIT,
+		"past the limit the oldest finished tasks go, though the stopped watcher processed none of them"
+	);
+	// The watcher learns what went when it drains again: a reset to the tasks kept.
+	let drained = actor.drain(&stuck).unwrap();
+	assert!(drained.reset);
+	assert_eq!(drained.snapshot.unwrap().tasks.len(), FINISHED_TASK_HOLD_LIMIT);
+}
+
+#[test]
+fn a_watcher_whose_wakes_have_not_returned_keeps_every_finish_it_has_not_processed() {
+	use retention::FINISHED_TASK_HOLD_LIMIT;
+	let actor = Actor::new();
+	let mine = owner(&actor, "mine");
+	// A watcher that is drained but behind, as on a busy event loop where its wakes have not run yet: one wake short
+	// of counting as stopped, and many finishes behind.
+	let (behind, _) = actor.watch(&mine, None).unwrap();
+	wakes_return_without_draining(&actor, &behind, events::STOPPED_AFTER_IDLE_WAKES - 1);
+	for index in 0..FINISHED_TASK_HOLD_LIMIT + 500 {
+		let _ = finish(&actor, &mine, &format!("op-{index}"));
+	}
+	assert_eq!(
+		actor.snapshot(&mine).unwrap().tasks.len(),
+		FINISHED_TASK_HOLD_LIMIT + 500,
+		"nothing goes before the watcher processed it"
+	);
+	// Its drain resets the count of wakes it left idle: idle wakes after it start again from none.
+	let _ = actor.drain(&behind).unwrap();
+	wakes_return_without_draining(&actor, &behind, events::STOPPED_AFTER_IDLE_WAKES - 1);
+	let _ = finish(&actor, &mine, "one-more");
+	assert!(actor.snapshot(&mine).unwrap().tasks.len() > FINISHED_TASK_HOLD_LIMIT + 500);
+	// Once its drains acknowledge them, the finished tasks go down to the retention.
+	let _ = actor.drain(&behind).unwrap();
+	let _ = actor.drain(&behind).unwrap();
+	assert_eq!(actor.snapshot(&mine).unwrap().tasks.len(), retention::FINISHED_TASK_RETENTION);
+}
+
+#[test]
+fn a_watcher_whose_callback_drains_it_on_every_wake_never_counts_as_stopped() {
+	use retention::FINISHED_TASK_HOLD_LIMIT;
+	let actor = Actor::new();
+	let mine = owner(&actor, "mine");
+	let (drained, _) = actor.watch(&mine, None).unwrap();
+	// Each wake's callback drains the watcher before it returns, many more times than a stopped one may idle.
+	for _ in 0..2 * events::STOPPED_AFTER_IDLE_WAKES {
+		let _ = actor.drain(&drained).unwrap();
+		actor.wake_returned(&drained);
+	}
+	// A burst of finishes past the limit between two of its drains: none goes before it processed it.
+	for index in 0..FINISHED_TASK_HOLD_LIMIT + 500 {
+		let _ = finish(&actor, &mine, &format!("op-{index}"));
+	}
+	assert_eq!(actor.snapshot(&mine).unwrap().tasks.len(), FINISHED_TASK_HOLD_LIMIT + 500);
+}
+
+#[test]
+fn a_watcher_that_keeps_draining_has_processed_every_finish_before_its_task_goes() {
+	use std::collections::HashMap;
+	let actor = Actor::new();
+	let mine = owner(&actor, "mine");
+	let (watch, _) = actor.watch(&mine, None).unwrap();
+	// The drain that delivered each task's finish. A drain acknowledges what the one before it delivered, so a task
+	// may go only once a later drain acknowledged its finish: its eviction then reaches the watcher two drains later.
+	let mut finished_in: HashMap<String, usize> = HashMap::new();
+	let mut evictions = 0;
+	for drain in 0..120 {
+		for index in 0..10 {
+			let _ = finish(&actor, &mine, &format!("op-{drain}-{index}"));
+		}
+		let drained = actor.drain(&watch).unwrap();
+		assert!(!drained.reset, "drain {drain}: a watcher that keeps draining is never reset");
+		for event in &drained.events {
+			match &event.payload {
+				TaskEvent::CleanupChanged { reference, .. } => {
+					finished_in.insert(reference.task_id.clone(), drain);
+				},
+				TaskEvent::TaskEvicted { reference } => {
+					let finished = finished_in[&reference.task_id];
+					assert!(
+						finished + 2 <= drain,
+						"drain {drain}: a task goes only after the watcher acknowledged its finish (drain {finished})"
+					);
+					evictions += 1;
+				},
+				_ => {},
+			}
+		}
+	}
+	assert!(evictions > 500, "finished tasks beyond the retention went ({evictions})");
 }

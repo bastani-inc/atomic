@@ -42,6 +42,8 @@ import {
 	buildSessionIndex,
 	buildSessionProjection,
 	buildSessionTree,
+	collectContextEdits,
+	extendModelProjection,
 	getBranchPath,
 	getLatestCompactionBoundaryEntry,
 	isLeafMoveEntry,
@@ -205,6 +207,26 @@ async function continueFolder(directory: string, cwd: string, includeInternal: b
 		: directory;
 }
 
+/**
+ * Entries a session writes while it is set up that nothing outside the session waits on: its model and thinking
+ * level, and its name. {@link SessionManager.holdStartWrites} writes them with the next other append, such as the
+ * Intercom id the session registers under, which Intercom announces once it is saved, or when setup ends, instead of
+ * one store write each.
+ */
+function isStartEntry(entry: SessionEntry): boolean {
+	return entry.type === "model_change" || entry.type === "thinking_level_change" || entry.type === "session_info";
+}
+
+/** The start entries of one session that a {@link SessionManager.holdStartWrites} hold has not written yet. */
+interface StartWrites {
+	readonly store: SessionStore;
+	readonly sessionId: string;
+	readonly entries: SessionEntry[];
+	/** The session's stored seq and history generation when the first of `entries` was held. */
+	fromSeq: number;
+	epoch?: string | undefined;
+}
+
 async function resolveSessionStore(cwd: string): Promise<SessionStore> {
 	// Selection loads settings and tools, which depend on the completed session module.
 	return (await import("./session-storage.js")).resolveSessionStore(cwd);
@@ -220,6 +242,13 @@ interface SessionOpenHold {
 	count: number;
 	marker?: { readonly sessionId: string; readonly store: SessionStore; readonly release: () => Promise<void> };
 }
+
+/**
+ * The session manager's own save of a changed display name; see `SessionManager[saveSessionNameIfChanged]`. A global
+ * symbol, which callers look up by its key instead of importing it: a process updated in place keeps the session
+ * manager module it already loaded, which has neither this export nor the method, and its callers then save every name.
+ */
+const saveSessionNameIfChanged = Symbol.for("@bastani/atomic/session-manager/save-session-name-if-changed@1");
 
 async function withPriorAnswer(store: SessionStore, resume: SelectedWindow): Promise<SelectedWindow> {
 	const selected = resume.deferredChildren
@@ -484,6 +513,34 @@ function vouchedFromForResumeAxis(
 	return seq < tailFrom ? 1 : tailFrom;
 }
 
+/** A model projection of the active leaf and the held history it was projected from. */
+interface HeldModelProjection {
+	/** How many held entries there were. */
+	readonly length: number;
+	readonly header: FileEntry | undefined;
+	readonly leafId: string;
+	readonly sessionId: string;
+	readonly recovery: SessionRecoveryState | undefined;
+	/** Whether a context edit on the branch changes a row its reader sees. */
+	readonly visible: boolean;
+	/** Entries a context edit on the branch targets. */
+	readonly editedIds: ReadonlySet<string>;
+	readonly projection: SessionProjection;
+}
+
+/**
+ * A projection whose lists and model record are its own, so a caller's changes to them never reach the one held. The
+ * messages are the session's, as a projection's messages of saved entries always were.
+ */
+function copyProjection(projection: SessionProjection): SessionProjection {
+	return {
+		...projection,
+		entries: projection.entries.map((entry) => ({ ...entry, messages: entry.messages.slice() })),
+		messages: projection.messages.slice(),
+		model: projection.model && { ...projection.model },
+	};
+}
+
 /** An in-memory session tree whose mutations await the backing store. */
 export class SessionManager {
 	private sessionId = "";
@@ -513,6 +570,11 @@ export class SessionManager {
 	private contextEdits = 0;
 	/** Whether a retained row at this leaf differs between the transcript and model projections. */
 	private projectedEdits: { leafId: string | null; visible: boolean } | undefined;
+	/**
+	 * The last model projection of the active leaf, to extend after appends, by the held entries it was projected from.
+	 * Replacing the held entries, as a reload or a released window does, lets it go with them.
+	 */
+	private readonly modelProjections = new WeakMap<readonly FileEntry[], HeldModelProjection>();
 	private leafId: string | null = null;
 	private historyIndex = this.newHistoryIndex();
 	private warnedHistoryLinksFor: string | undefined;
@@ -540,6 +602,13 @@ export class SessionManager {
 	private historyLoad: Promise<void> | undefined;
 	/** The session this manager started, as a new session or a fork, in this process; never one it opened. */
 	private startedSessionId: string | undefined;
+	/** Start entries this manager holds in memory and has not written yet; see {@link holdStartWrites}. */
+	private startWrites: StartWrites | undefined;
+	/**
+	 * A store write of held start entries failed: they are part of the session in memory and not in the store, so every
+	 * later append rejects with this failure until the manager holds another session.
+	 */
+	private startWriteFailure: unknown;
 
 	private constructor(store: SessionStore, cwd: string, sessionDir: string, options?: NewSessionOptions) {
 		this.store = store;
@@ -578,7 +647,19 @@ export class SessionManager {
 		this.appendHalt = undefined;
 	}
 
+	/**
+	 * Runs `operation` after the mutations queued before it, once the start entries a hold still holds are written (see
+	 * {@link holdStartWrites}): a mutation that is not an append may replace the session's history or store.
+	 */
 	private runMutation<T>(operation: () => Promise<T>): Promise<T> {
+		return this.runAppend(async () => {
+			await this.writeHeldStartEntries();
+			return operation();
+		});
+	}
+
+	/** Runs an append after the mutations queued before it; its entries may be held, or written with held ones. */
+	private runAppend<T>(operation: () => Promise<T>): Promise<T> {
 		const result = this.mutation.then(operation);
 		this.mutation = result.then(
 			() => {},
@@ -700,6 +781,7 @@ export class SessionManager {
 		this.lastSeq = lastSeq;
 		this.deletedFromStore = false;
 		this.appendHalt = undefined;
+		this.startWriteFailure = undefined;
 		this.historyStartSeq = partial?.fromSeq ?? 1;
 		this.answerWindowStart = 1;
 		this.branchSettingsVouchedFrom = { model: 1, thinkingLevel: 1 };
@@ -1547,11 +1629,116 @@ export class SessionManager {
 		return (await this._appendEntries([entry], target))[0] as T;
 	}
 
+	/**
+	 * @internal Until the returned release runs, start entries (see {@link isStartEntry}) are added to the session in
+	 * memory, where every read sees them, and written with the next append of other entries, in the same store write
+	 * before those, or by the release. Every other entry is written before its append resolves, as without a hold. A
+	 * session being set up then makes one store write for its start entries instead of one each, and saves the same
+	 * entries, in the same order, with the same parents.
+	 *
+	 * A write that fails while it carries held entries stops every later append of this manager with that failure: the
+	 * session it holds then runs ahead of the store, which a reopen reads. A mutation that is not an append, such as one
+	 * that moves the manager to another session or store or reads its session again, writes the held entries first. A
+	 * crash leaves the store without the entries still held, as a crash before their appends did. A Postgres store keeps
+	 * writing each append at once, through its retries of a connection that drops; there the release does nothing.
+	 */
+	holdStartWrites(): () => Promise<void> {
+		if (this.startWrites !== undefined || this.store.descriptor.adapter === "postgres") return async () => {};
+		const hold: StartWrites = { store: this.store, sessionId: this.sessionId, entries: [], fromSeq: this.lastSeq };
+		this.startWrites = hold;
+		return () =>
+			this.runAppend(async () => {
+				if (this.startWrites !== hold) return;
+				try {
+					await this.writeStartEntries(hold, []);
+				} finally {
+					this.startWrites = undefined;
+				}
+			});
+	}
+
+	/** Whether `hold` holds entries of the session this manager holds now, in the store it writes now. */
+	private holdsCurrentSession(hold: StartWrites): boolean {
+		return hold.store === this.store && hold.sessionId === this.sessionId && !this.deletedFromStore;
+	}
+
+	/**
+	 * Writes the start entries `hold` holds, then `entries`, in one store write, and adds `entries` to the session as
+	 * {@link _appendEntries} does: the held entries are part of the session in memory already. Held entries of a
+	 * session this manager moved away from are written to that session on their own; those of a session deleted from
+	 * its store are dropped, as its appends are (#4971).
+	 */
+	/** Writes the start entries a hold still holds, before a mutation that is not an append. */
+	private async writeHeldStartEntries(): Promise<void> {
+		const hold = this.startWrites;
+		if (hold !== undefined && hold.entries.length > 0) await this.writeStartEntries(hold, []);
+	}
+
+	private async writeStartEntries(
+		hold: StartWrites,
+		entries: readonly SessionEntry[],
+	): Promise<readonly SessionEntry[]> {
+		const held = hold.entries.splice(0);
+		if (held.length > 0 && !this.holdsCurrentSession(hold)) {
+			if (hold.store !== this.store || hold.sessionId !== this.sessionId)
+				await hold.store.append(hold.sessionId, held, {
+					expectSeq: hold.fromSeq,
+					...(hold.epoch === undefined ? {} : { epoch: hold.epoch }),
+				});
+			held.length = 0;
+		}
+		if (held.length === 0) return entries.length === 0 ? [] : this._appendEntries(entries);
+		const expectSeq = this.lastSeq;
+		let written: SessionWriteResult;
+		try {
+			written = await this.store.append(this.sessionId, [...held, ...entries], {
+				expectSeq,
+				...(this.archiveOnlyEpoch || this.historyEpoch === undefined ? {} : { epoch: this.historyEpoch }),
+			});
+		} catch (error) {
+			if (error instanceof SessionNotFoundError) {
+				this.deletedFromStore = true;
+				throw new SessionDeletedError(this.sessionId, { cause: error });
+			}
+			// The held entries are part of the session in memory and not in the store: nothing may follow them.
+			this.startWriteFailure ??= error;
+			throw error;
+		}
+		this.lastSeq = written.lastSeq;
+		const actual = written.entries ?? [...held, ...entries];
+		if (written.entries !== undefined) {
+			const stored = new Map(actual.slice(0, held.length).map((entry) => [entry.id, entry]));
+			this.fileEntries = this.fileEntries.map((entry) =>
+				entry.type === "session" ? entry : (stored.get(entry.id) ?? entry),
+			);
+			this._buildIndex();
+		}
+		this.applyAppended(actual.slice(held.length), expectSeq + held.length);
+		if (written.repaired?.length) this.historyRepairListener?.(written.repaired);
+		return actual.slice(held.length);
+	}
+
 	private async _appendEntries(
 		entries: readonly SessionEntry[],
 		target?: SessionResume,
 	): Promise<readonly SessionEntry[]> {
+		if (this.startWriteFailure !== undefined) throw this.startWriteFailure;
 		if (this.appendHalt !== undefined) throw this.appendHalt;
+		const hold = this.startWrites;
+		if (hold !== undefined) {
+			if (target === undefined && this.holdsCurrentSession(hold)) {
+				if (entries.every(isStartEntry)) {
+					if (hold.entries.length === 0) {
+						hold.fromSeq = this.lastSeq;
+						hold.epoch = this.archiveOnlyEpoch ? undefined : this.historyEpoch;
+					}
+					this.applyAppended(entries, this.lastSeq + hold.entries.length);
+					hold.entries.push(...entries);
+					return entries;
+				}
+				if (hold.entries.length > 0) return this.writeStartEntries(hold, entries);
+			} else await this.writeStartEntries(hold, []);
+		}
 		// #4971: the session was deleted from its store; that was reported once, and nothing more is saved.
 		if (this.deletedFromStore) {
 			if (target) this.restoreOpened({ resume: target }, this.sessionFile);
@@ -1852,7 +2039,7 @@ export class SessionManager {
 		model: { readonly provider: string; readonly modelId: string } | undefined,
 		thinkingLevel: string,
 	): Promise<void> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			const modelEntry =
 				model === undefined
 					? undefined
@@ -1874,7 +2061,7 @@ export class SessionManager {
 		message: Message | CustomMessage | BashExecutionMessage,
 		options?: { readonly queuedMessageId?: string },
 	): Promise<string> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			const entry = createMessageEntry(message, this.byId, this.leafId, options?.queuedMessageId);
 			const companion = this.messageCompanions.get(message);
 			this.messageCompanions.delete(message);
@@ -1907,7 +2094,7 @@ export class SessionManager {
 
 	/** Append a thinking level change as child of current leaf, then advance leaf. Returns entry id. */
 	appendThinkingLevelChange(thinkingLevel: string): Promise<string> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			const entry = createThinkingLevelChangeEntry(thinkingLevel, this.byId, this.leafId);
 			return (await this._appendEntry(entry)).id;
 		});
@@ -1915,7 +2102,7 @@ export class SessionManager {
 
 	/** Record auxiliary model usage without adding it to the LLM context. */
 	appendUsage(kind: string, provider: string, model: string, usage: Usage, note?: string): Promise<UsageEntry> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			const entry: UsageEntry = {
 				type: "usage",
 				id: generateId(this.byId),
@@ -1936,7 +2123,7 @@ export class SessionManager {
 	 * fallback made the change.
 	 */
 	appendModelChange(provider: string, modelId: string, fallback?: ModelFallbackRecord): Promise<string> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			const entry = createModelChangeEntry(provider, modelId, this.byId, this.leafId, fallback);
 			return (await this._appendEntry(entry)).id;
 		});
@@ -2109,7 +2296,7 @@ export class SessionManager {
 
 	/** Append a branch-local edit to an earlier model-visible entry. */
 	appendContextEdit(targetId: string, replacement: ContextEditEntry["replacement"]): Promise<string> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			if (
 				replacement !== null &&
 				(typeof replacement !== "object" ||
@@ -2189,7 +2376,7 @@ export class SessionManager {
 
 	static {
 		appendOwnedSubagentChildRecord = (manager, ownerId, data, live) =>
-			manager.runMutation(async () => {
+			manager.runAppend(async () => {
 				if (typeof data?.childId !== "string" || data.owner?.sessionId !== ownerId)
 					throw new Error("Cannot save a subagent-child record belonging to another owner.");
 				const refusal = `Cannot save subagent-child record: session ${ownerId} no longer owns its writer.`;
@@ -2208,7 +2395,7 @@ export class SessionManager {
 
 	/** Append a custom entry (for extensions) as child of current leaf, then advance leaf. Returns entry id. */
 	appendCustomEntry<T = SessionJsonValue>(customType: string, data?: T): Promise<string> {
-		return this.runMutation(() => this.appendCustomEntryAtLeaf(customType, data));
+		return this.runAppend(() => this.appendCustomEntryAtLeaf(customType, data));
 	}
 
 	/**
@@ -2218,7 +2405,7 @@ export class SessionManager {
 	appendCustomEntries(
 		entries: readonly { readonly customType: string; readonly data?: unknown }[],
 	): Promise<string[]> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			if (entries.length === 0) return [];
 			const prepared: SessionEntry[] = [];
 			const ids = new Set<string>();
@@ -2238,7 +2425,7 @@ export class SessionManager {
 	 * leaves only a blob of this session. Rejects with `blobs-unsupported` when the store holds no blobs.
 	 */
 	appendToolOutputBlob(toolCallId: string, data: Uint8Array): Promise<SessionBlob> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			const { putBlob } = this.store;
 			if (putBlob === undefined) {
 				throw new SessionBlobError("blobs-unsupported", {
@@ -2286,9 +2473,22 @@ export class SessionManager {
 		});
 	}
 
+	/**
+	 * Saves `name` as the session's display name unless the session already has it, deciding behind the session's earlier
+	 * writes. Resolves whether it saved an entry (#7133).
+	 */
+	[saveSessionNameIfChanged](name: string): Promise<boolean> {
+		return this.runAppend(async () => {
+			const trimmed = name.trim();
+			if (trimmed !== "" && trimmed === this.getSessionName()) return false;
+			await this._appendEntry(createSessionInfoEntry(name, this.byId, this.leafId));
+			return true;
+		});
+	}
+
 	/** Append a session info entry (e.g., display name). Returns entry id. */
 	appendSessionInfo(name: string): Promise<string> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			const entry = createSessionInfoEntry(name, this.byId, this.leafId);
 			return (await this._appendEntry(entry)).id;
 		});
@@ -2296,7 +2496,7 @@ export class SessionManager {
 
 	/** Append a generated resume summary anchored to the message it describes. Returns entry id. */
 	appendSessionSummary(summary: string, summarizedThroughId: string, usage?: Usage): Promise<string> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			await this.requireEntryExists(summarizedThroughId);
 			const entry = createSessionSummaryEntry(summary, summarizedThroughId, usage, this.byId, this.leafId);
 			return (await this._appendEntry(entry)).id;
@@ -2327,7 +2527,7 @@ export class SessionManager {
 		protectedReconciliation?: { delivery: "steer" | "followUp" },
 		stageAdmissionKey?: string,
 	): Promise<string> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			const entry = createCustomMessageEntry(
 				customType,
 				content,
@@ -2442,7 +2642,7 @@ export class SessionManager {
 
 	/** Set or clear a label on an entry. */
 	appendLabelChange(targetId: string, label: string | undefined): Promise<string> {
-		return this.runMutation(async () => {
+		return this.runAppend(async () => {
 			await this.requireEntryExists(targetId);
 			const entry = await this._appendEntry(createLabelEntry(targetId, label, this.byId, this.leafId));
 			if (label) {
@@ -2472,6 +2672,24 @@ export class SessionManager {
 
 	/** Project the current leaf and its compaction boundary. Transcript rows keep the content shown before model-only edits. */
 	buildSessionProjection(purpose: "model" | "transcript" = "model", leafId = this.leafId): SessionProjection {
+		return this.projectBranch(purpose, leafId, false);
+	}
+
+	/**
+	 * @internal The model projection of the active leaf for the session's next request, extended from the previous
+	 * request's when entries were only appended since. Its lists are the caller's own, but the messages it made rather
+	 * than took from an entry (cards, summaries, edited messages) are the same objects from one request to the next,
+	 * so the work done on them carries over: a caller must not change them. A public read
+	 * (`buildSessionProjection`) makes them anew.
+	 */
+	buildRequestProjection(): SessionProjection {
+		return this.projectBranch("model", this.leafId, this.leafId !== null);
+	}
+
+	/** The projection of `leafId`; `held` reads and keeps the model projection the next request extends. */
+	private projectBranch(purpose: "model" | "transcript", leafId: string | null, held: boolean): SessionProjection {
+		const extended = held ? this.extendHeldModelProjection() : undefined;
+		if (extended) return extended;
 		let visible = false;
 		const projection = buildSessionProjection(
 			this.getEntries(),
@@ -2486,7 +2704,54 @@ export class SessionManager {
 			this.recoveryState,
 		);
 		if (leafId === this.leafId) this.projectedEdits = { leafId, visible };
+		if (held && leafId !== null) {
+			this.modelProjections.set(this.fileEntries, {
+				length: this.fileEntries.length,
+				header: this.fileEntries[0],
+				leafId,
+				sessionId: this.sessionId,
+				recovery: this.recoveryState,
+				visible,
+				editedIds: new Set(this.contextEdits > 0 ? collectContextEdits(this.activeBranch() ?? []).keys() : []),
+				projection: copyProjection(projection),
+			});
+		}
 		return projection;
+	}
+
+	/**
+	 * The model projection of the active leaf, from the one held for an earlier leaf when the history since then only
+	 * appended entries along the branch to the current leaf. Projecting the whole branch again for every request costs
+	 * time in the length of the conversation; this costs what was appended. Undefined when the history changed any
+	 * other way (a reload, a released window, a move to another entry, a changed recovery record) or an appended entry
+	 * changes what earlier entries contribute.
+	 */
+	private extendHeldModelProjection(): SessionProjection | undefined {
+		const entries = this.fileEntries;
+		const held = this.modelProjections.get(entries);
+		if (
+			held === undefined ||
+			held.length > entries.length ||
+			held.header !== entries[0] ||
+			held.sessionId !== this.sessionId ||
+			held.recovery !== this.recoveryState
+		)
+			return undefined;
+		const appended: SessionEntry[] = [];
+		let leafId = held.leafId;
+		for (let index = held.length; index < entries.length; index++) {
+			const entry = entries[index] as SessionEntry;
+			if (entry.parentId !== leafId) return undefined;
+			appended.push(entry);
+			leafId = entry.id;
+		}
+		if (leafId !== this.leafId) return undefined;
+		const projection =
+			appended.length === 0 ? held.projection : extendModelProjection(held.projection, appended, held.editedIds);
+		if (!projection) return undefined;
+		this.modelProjections.set(entries, { ...held, length: entries.length, leafId, projection });
+		this.projectedEdits = { leafId, visible: held.visible };
+		return copyProjection(projection);
 	}
 
 	/**
@@ -3030,7 +3295,7 @@ export class SessionManager {
 		return async () => {
 			const bounded = store.readForkWindow;
 			const window = bounded
-				? await bounded.call(store, sessionId, leafId, { archivedReceipts: true })
+				? await bounded.call(store, sessionId, leafId, { archivedReceipts: true, omitUncopiedRecords: true })
 				: (await import("./storage/session/fork-window.js")).fullForkWindow(await store.load(sessionId), leafId);
 			if (!window || !leafId) throw new SessionEntryError(leafId, "missing");
 			if (window.header.id !== sessionId) throw new SessionIdMismatchError(sessionId, window.header.id);

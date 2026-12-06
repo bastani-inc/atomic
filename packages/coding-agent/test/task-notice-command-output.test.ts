@@ -1,0 +1,225 @@
+import assert from "node:assert/strict";
+import { fauxAssistantMessage } from "@bastani/atomic-ai/compat";
+import { afterEach, test, vi } from "vitest";
+import type { AgentSession } from "../src/core/agent-session.js";
+import type { AgentSessionInternalSurface } from "../src/core/agent-session-methods.js";
+import type { SessionManager } from "../src/core/session-manager.js";
+import type { AgentTaskHost } from "../src/core/tasks/agent-adapter.js";
+import { TASK_COMPLETION_MESSAGE_TYPE } from "../src/core/tasks/completion.js";
+import type { OperationId, TaskId } from "../src/core/tasks/contracts.js";
+import { type SettledShell, SettledShells } from "../src/core/tasks/settled-shells.js";
+import type { BashToolDetails } from "../src/core/tools/bash.js";
+import { createHarness, type Harness } from "./suite/harness.js";
+
+const harnesses: Harness[] = [];
+afterEach(async () => {
+	vi.restoreAllMocks();
+	while (harnesses.length > 0) {
+		const harness = harnesses.pop()!;
+		await harness.session.closeSessionTasks().catch(() => {});
+		await harness.cleanup();
+	}
+});
+
+const shellName = process.platform === "win32" ? "powershell" : "bash";
+const MARKER = "notice-output-marker-7f3a";
+const command =
+	process.platform === "win32"
+		? `$value = [Console]::ReadLine(); Write-Output '${MARKER}'`
+		: `read value; printf '${MARKER}'`;
+
+async function chat(options?: Parameters<typeof createHarness>[0]): Promise<Harness> {
+	const harness = await createHarness(options);
+	harnesses.push(harness);
+	return harness;
+}
+
+async function startBackground(session: AgentSession): Promise<TaskId> {
+	const shell = session.agent.state.tools.find((tool) => tool.name === shellName);
+	assert.ok(shell, `${shellName} is registered`);
+	const result = await shell.execute("launch", { command, wait: { kind: "background" }, timeout: 30 });
+	const observation = (result.details as BashToolDetails).observation;
+	assert.equal(observation?.kind, "yielded");
+	return observation.taskId;
+}
+
+async function finish(session: AgentSession, id: TaskId): Promise<void> {
+	const host = session.getAgentTaskHost();
+	const task = host.resolveTask(id);
+	assert.ok(task.ok);
+	const { supervisor } = host.ownerBinding;
+	const input = supervisor.taskStdin(task.value);
+	assert.ok(input.ok);
+	const written = await supervisor.writeTaskInput(input.value, crypto.randomUUID() as OperationId, {
+		kind: "bytes",
+		bytes: Buffer.from("go\n"),
+	});
+	assert.ok(written.ok);
+}
+
+/** What the owner shows once it evicts a finished task: no record, and a lookup that refuses with `TaskEvicted`. */
+function evict(host: AgentTaskHost, taskId: TaskId): void {
+	const { supervisor } = host.ownerBinding;
+	const records = supervisor.taskRecords.bind(supervisor);
+	vi.spyOn(supervisor, "taskRecords").mockImplementation((owner, ids) =>
+		records(owner, ids).filter((record) => record.ref.taskId !== taskId),
+	);
+	const lookup = supervisor.lookupTask.bind(supervisor);
+	vi.spyOn(supervisor, "lookupTask").mockImplementation((owner, id) =>
+		id === taskId
+			? { ok: false, error: { code: "TaskEvicted", message: `${taskId} was evicted` } }
+			: lookup(owner, id),
+	);
+}
+
+/** Holds the next save of completion intents until `release()`, as a busy engine delays building notices. */
+function holdIntentSaves(manager: SessionManager): { saving: Promise<void>; release: () => void } {
+	const saving = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const append = manager.appendCustomEntries.bind(manager);
+	vi.spyOn(manager, "appendCustomEntries").mockImplementation(async (entries) => {
+		if (entries.some((entry) => entry.customType === "task-completion-intent")) {
+			saving.resolve();
+			await release.promise;
+		}
+		return append(entries);
+	});
+	return { saving: saving.promise, release: () => release.resolve() };
+}
+
+function noticeTexts(manager: SessionManager): string[] {
+	return manager
+		.getEntries()
+		.flatMap((entry) =>
+			entry.type === "custom_message" && entry.customType === TASK_COMPLETION_MESSAGE_TYPE
+				? [JSON.stringify(entry.content)]
+				: [],
+		);
+}
+
+test("a shell notice built after its task's record was evicted still shows the command and its output, and starts a turn", async () => {
+	const harness = await chat();
+	const requests: string[] = [];
+	harness.setResponses([
+		(context) => {
+			requests.push(JSON.stringify(context.messages));
+			return fauxAssistantMessage("Noted.");
+		},
+	]);
+	const { session, sessionManager } = harness;
+	const host = session.getAgentTaskHost();
+	const id = await startBackground(session);
+
+	// Under load the notice is built long after the task settled: hold the intent's save until the record is gone.
+	const held = holdIntentSaves(sessionManager);
+	await finish(session, id);
+	await held.saving;
+	evict(host, id);
+	held.release();
+
+	await vi.waitFor(() => assert.equal(noticeTexts(sessionManager).length, 1), { timeout: 15_000 });
+	await vi.waitFor(() => assert.equal(harness.faux.state.callCount, 1), { timeout: 15_000 });
+	await session.agent.waitForIdle();
+	const [notice] = noticeTexts(sessionManager);
+	assert.ok(notice?.includes(MARKER), `the notice shows the output: ${notice}`);
+	assert.ok(notice?.includes(command.slice(0, 20)), `the notice names the command: ${notice}`);
+	assert.ok(requests[0]?.includes(MARKER), "the model request carried the output");
+});
+
+test("a foreground shell whose record is evicted before its notice would be built gets no notice", async () => {
+	const harness = await chat();
+	const { session, sessionManager } = harness;
+	const host = session.getAgentTaskHost();
+	const held = holdIntentSaves(sessionManager);
+	const shell = session.agent.state.tools.find((tool) => tool.name === shellName);
+	assert.ok(shell, `${shellName} is registered`);
+	await shell.execute("run", {
+		command: process.platform === "win32" ? `Write-Output '${MARKER}'` : `printf '${MARKER}'`,
+	});
+	const [ran] = host.taskRecords().filter((task) => task.kind === "command");
+	assert.ok(ran && !ran.wasBackground, "the shell ran in the foreground");
+	await held.saving;
+	evict(host, ran.ref.taskId);
+	held.release();
+
+	await vi.waitFor(
+		() =>
+			assert.equal(
+				sessionManager
+					.getEntries()
+					.filter((entry) => entry.type === "custom" && entry.customType === "task-completion-ack").length,
+				1,
+			),
+		{ timeout: 15_000 },
+	);
+	assert.deepEqual(noticeTexts(sessionManager), [], "its tool call already returned the result");
+});
+
+test("once shell notices are delivered or skipped, nothing is kept for them", async () => {
+	const harness = await chat();
+	harness.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("Noted.")));
+	const { session, sessionManager } = harness;
+	const internal = session as unknown as AgentSessionInternalSurface;
+	const shellTool = session.agent.state.tools.find((tool) => tool.name === shellName);
+	assert.ok(shellTool, `${shellName} is registered`);
+	for (let index = 0; index < 2; index++)
+		await shellTool.execute(`run-${index}`, {
+			command: process.platform === "win32" ? `Write-Output 'fg ${index}'` : `printf 'fg ${index}'`,
+		});
+	for (let index = 0; index < 2; index++) await finish(session, await startBackground(session));
+
+	await vi.waitFor(
+		() =>
+			assert.equal(
+				sessionManager
+					.getEntries()
+					.filter((entry) => entry.type === "custom" && entry.customType === "task-completion-ack").length,
+				4,
+			),
+		{ timeout: 15_000 },
+	);
+	await session.agent.waitForIdle();
+	assert.equal(noticeTexts(sessionManager).length, 2, "only the background shells have notices");
+	assert.equal(internal._settledShells?.size, 0);
+});
+
+function shell(title: string, text: string): SettledShell {
+	return { title, output: { text, omissions: [] } };
+}
+
+test.each([
+	["in the order they settled", [0, 1, 2]],
+	["in the reverse order", [2, 1, 0]],
+	["out of order", [1, 2, 0]],
+] as const)(
+	"past the memory budget, the shells that settled last keep nothing when their reads finish %s",
+	async (_order, resolveOrder) => {
+		const shells = new SettledShells(20);
+		const reads = [0, 1, 2].map(() => Promise.withResolvers<SettledShell>());
+		for (const [index, read] of reads.entries()) shells.keep(`settled-${index}`, read.promise);
+		for (const index of resolveOrder) {
+			reads[index]!.resolve(shell(`t${index}`, "12345678"));
+			await reads[index]!.promise;
+			await Promise.resolve();
+		}
+		await vi.waitFor(() => assert.equal(shells.size, 2));
+
+		assert.deepEqual(await shells.read("settled-0"), shell("t0", "12345678"));
+		assert.deepEqual(await shells.read("settled-1"), shell("t1", "12345678"));
+		assert.equal(shells.read("settled-2"), undefined);
+	},
+);
+
+test("a delivered shell notice lets go of its output, and a failed read keeps nothing", async () => {
+	const shells = new SettledShells();
+	shells.keep("delivered", Promise.resolve(shell("a", "output")));
+	shells.keepForeground("foreground");
+	shells.forget("delivered");
+	shells.forget("foreground");
+	assert.equal(shells.read("delivered"), undefined);
+	assert.equal(shells.ranInForeground("foreground"), false);
+
+	shells.keep("failed", Promise.reject(new Error("read failed")));
+	assert.equal(await shells.read("failed"), undefined);
+	await vi.waitFor(() => assert.equal(shells.read("failed"), undefined));
+});

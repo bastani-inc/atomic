@@ -3,6 +3,7 @@ import { delimiter, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { formatNativeSpawnFailure } from "./spawn-error.ts";
 import { fixGeneratedBinding } from "./generated-binding-fixes.js";
+import { bindingName, pinnedRustEnv, readRepoRustflags, writeBindingRecord } from "./binding-record.ts";
 
 const repoRoot = resolve(import.meta.dir, "../../..");
 const packageRoot = resolve(import.meta.dir, "..");
@@ -22,7 +23,15 @@ mkdirSync(nativeDir, { recursive: true });
 // and `bunx --no-install` from the repo root then fails to find `napi`. Prepend the
 // same .bin dirs here so both invocations work.
 const binPaths = [join(packageRoot, "node_modules", ".bin"), join(repoRoot, "node_modules", ".bin")];
-const buildEnv = { ...process.env, PATH: [...binPaths, process.env.PATH ?? ""].join(delimiter) };
+// The Rust target, and the flags this repository builds it with and nothing else: the user's own cargo configuration
+// (such as target-cpu=native in ~/.cargo/config.toml) never reaches a binding that may run on another machine.
+const target =
+	glibcTarget?.[1] ??
+	(nativeTarget || crossTarget || /^host: (\S+)$/mu.exec(spawnSync("rustc", ["-vV"], { encoding: "utf8" }).stdout ?? "")?.[1]);
+if (!target) throw new Error("Cannot tell the Rust target to build for: set NATIVE_TARGET, or put rustc on PATH");
+const rustflags = readRepoRustflags(target);
+const cargoEnv = pinnedRustEnv(process.env, rustflags);
+const buildEnv = { ...cargoEnv, PATH: [...binPaths, process.env.PATH ?? ""].join(delimiter) };
 
 const args = [
 	"--bun",
@@ -49,7 +58,7 @@ if (glibcTarget) {
 	const bareTarget = glibcTarget[1] as "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu";
 	const cargoArgs = ["zigbuild", "--manifest-path", rustManifestPath, "--target", crossTarget as string];
 	if (!debug) cargoArgs.push("--release");
-	const result = spawnSync("cargo", cargoArgs, { cwd: repoRoot, stdio: "inherit" });
+	const result = spawnSync("cargo", cargoArgs, { cwd: repoRoot, stdio: "inherit", env: cargoEnv });
 	if (result.status !== 0) {
 		throw new Error(`Failed to build portable Atomic native bindings (${formatNativeSpawnFailure("cargo zigbuild", result)})`);
 	}
@@ -70,6 +79,8 @@ if (glibcTarget) {
 		throw new Error(`Failed to build Atomic native bindings (${formatNativeSpawnFailure("napi", result)})`);
 	}
 }
+
+writeBindingRecord(join(nativeDir, bindingName(target)), target, rustflags);
 
 const loaderPath = join(nativeDir, "index.js");
 const declarationsPath = join(nativeDir, "index.d.ts");

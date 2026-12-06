@@ -1054,6 +1054,13 @@ const RECONCILE_INTERVAL_MS = 25;
  */
 const NEWS_CHECK_INTERVAL_MS = 1_000;
 const MAX_PENDING_EVENTS = 64;
+/**
+ * Makes the next drain of `lease` reset after its host could not apply a drain, as a wake whose callback threw does.
+ * A native module loaded before an in-place update may lack the mark: its subscription then misses those events.
+ */
+function markDrainUnapplied(actor: native.TaskSupervisor, lease: native.SubscriptionLease): void {
+	(actor as Partial<Pick<native.TaskSupervisor, "markSubscriptionFailed">>).markSubscriptionFailed?.call(actor, lease);
+}
 export class TaskSubscription {
 	#native: native.TaskSupervisor;
 	#lease: native.SubscriptionLease;
@@ -1134,10 +1141,15 @@ export class TaskSubscription {
 			() => {
 				this.#timer = undefined;
 				this.#resource.runInAsyncScope(() => {
-					if (!checks) return this.drain();
-					const news = this.#native.ownerTasksChanged(this.#lease);
-					// A refusal is the drain's to report.
-					if (!news.ok || news.value) this.drain();
+					try {
+						if (!checks) return this.drain();
+						const news = this.#native.ownerTasksChanged(this.#lease);
+						// A refusal is the drain's to report.
+						if (!news.ok || news.value) this.drain();
+					} catch (error) {
+						// As a wake's: the drain made its next drain reset, and the checks go on.
+						this.#failure = new Error(rejectionMessage(error));
+					}
 				});
 				this.#arm();
 			},
@@ -1152,11 +1164,18 @@ export class TaskSubscription {
 			this.dispose();
 			return;
 		}
-		const events = drained.value.events.map((value) => event(value, this.#launches));
-		if (drained.value.snapshot) this.#snapshot = snapshot(drained.value.snapshot, this.#launches);
-		this.#snapshot = applyEvents(this.#snapshot, events, this.#launches);
-		this.#cursor = cursor(drained.value.cursor);
-		this.#snapshot = { ...this.#snapshot, cursor: this.#cursor };
+		let events: C.NativeEvent[];
+		try {
+			events = drained.value.events.map((value) => event(value, this.#launches));
+			const base = drained.value.snapshot ? snapshot(drained.value.snapshot, this.#launches) : this.#snapshot;
+			const applied = applyEvents(base, events, this.#launches);
+			this.#cursor = cursor(drained.value.cursor);
+			this.#snapshot = { ...applied, cursor: this.#cursor };
+		} catch (error) {
+			// The native drain already moved past these events, so only a reset can bring them back (#7133).
+			markDrainUnapplied(this.#native, this.#lease);
+			throw error;
+		}
 		const overflow = this.#queue.length + events.length > MAX_PENDING_EVENTS;
 		const reset = drained.value.reset || overflow;
 		if (reset) {
@@ -2199,12 +2218,18 @@ export class TaskSupervisor {
 			this.#disposeRecordIndex(state);
 			return undefined;
 		}
-		if (drained.value.snapshot) index.snapshot = snapshot(drained.value.snapshot, state.launches);
-		index.snapshot = applyEvents(
-			index.snapshot,
-			drained.value.events.map((value) => event(value, state.launches)),
-			state.launches,
-		);
+		try {
+			const base = drained.value.snapshot ? snapshot(drained.value.snapshot, state.launches) : index.snapshot;
+			index.snapshot = applyEvents(
+				base,
+				drained.value.events.map((value) => event(value, state.launches)),
+				state.launches,
+			);
+		} catch (error) {
+			// The native drain already moved past these events: the next read watches again from a snapshot (#7133).
+			this.#disposeRecordIndex(state);
+			throw error;
+		}
 		return index.snapshot;
 	}
 	#disposeRecordIndex(state: OwnerState): void {

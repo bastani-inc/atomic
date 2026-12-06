@@ -11,7 +11,8 @@
  * `xargs`), inside `$(…)`, or built from shell variables; flag values; the meaning of prose around them; and, on the
  * docs site, `npm run` without `--workspace`, which is the reader's own project. Variables read only by tests,
  * including Rust code that only test builds compile (items and module files under a `cfg` that needs `test`), don't
- * count as read, and exported constants named like variables (`PI_AI_VERSION`) aren't variables.
+ * count as read, and exported constants named like variables (`PI_AI_VERSION`) aren't variables. Contributor guides
+ * may also name variables the repository's scripts read, and build outputs docs-facts-generated-paths.json lists.
  *
  * Run it with `bun run scripts/check-docs-facts.ts` from packages/coding-agent (part of `npm run docs:check`); see
  * "Check docs against the code" in CONTRIBUTING.md. A name the code can't show, such as an example variable a reader
@@ -63,6 +64,20 @@ export interface CodeFacts {
 	readonly envNames: ReadonlySet<string>;
 	/** Variables the tests read or set; a contributor guide may name them. */
 	readonly testEnvVars: ReadonlySet<string>;
+	/** Variables the repository's build and maintenance scripts read or set; a contributor guide may name them. */
+	readonly scriptEnvVars: ReadonlySet<string>;
+	/** Build outputs a doc may name though a fresh checkout lacks them: path pattern (`*` is one folder) -> the command that creates it. */
+	readonly generatedPaths: ReadonlyMap<
+		string,
+		{
+			readonly command: string;
+			readonly line: number;
+			/** The folders in the checkout the pattern names, each `*` replaced by an existing folder, such as `packages/ai/dist`. */
+			readonly instances?: readonly string[];
+		}
+	>;
+	/** The root .gitignore's patterns. */
+	readonly gitignore: readonly string[];
 	/** ATOMIC_ variables read through getEnvValue and its kin, which also read the legacy PI_ name. */
 	readonly legacyAliased: ReadonlySet<string>;
 	/** ATOMIC_ and PI_ names the source exports as constants, such as `PI_AI_VERSION`: code names, not variables. */
@@ -95,6 +110,7 @@ export interface Finding {
 
 const DOCS_DIR = "packages/coding-agent/docs";
 const EXCEPTIONS_FILE = "packages/coding-agent/scripts/docs-facts-exceptions.json";
+const GENERATED_PATHS_FILE = "packages/coding-agent/scripts/docs-facts-generated-paths.json";
 const REMOVAL_WORDS = /\b(?:unset|removed|no longer|ignored|renamed|retired|deprecated)\b/i;
 const EXCEPTION_CATEGORIES = [
 	"env",
@@ -621,7 +637,7 @@ function checkEnvVars(context: Context, doc: DocFile, line: Line): void {
 			facts.envReads.has(name) ||
 			facts.envNames.has(name) ||
 			facts.exportedConstants.has(name) ||
-			(forContributors && facts.testEnvVars.has(name));
+			(forContributors && (facts.testEnvVars.has(name) || facts.scriptEnvVars.has(name)));
 		const alias = name.startsWith("PI_") && facts.legacyAliased.has(`ATOMIC_${name.slice(3)}`);
 		if (known || alias || exempt.covers("env", name)) continue;
 		report(
@@ -785,18 +801,133 @@ function checkScriptsAndPaths(context: Context, doc: DocFile, line: Line): void 
 	if (line.fence !== undefined || doc.path.startsWith(`${DOCS_DIR}/`)) return;
 	const pkg = packageOf(doc.path);
 	const dir = path.posix.dirname(doc.path);
+	const exists = (target: string) => facts.fileExists(target) || isGeneratedPath(facts, target);
 	const missing: string[] = [];
 	for (const match of line.text.matchAll(/\]\((?!https?:|mailto:|#|\/)([^)\s#?]+)(?:[#?][^)\s]*)?\)/g)) {
 		const target = path.posix.normalize(path.posix.join(dir, match[1]!));
-		if (!facts.fileExists(target)) missing.push(target);
+		if (!exists(target)) missing.push(target);
 	}
 	for (const span of codeSpans(line.text)) {
 		if (!/^(?:packages|scripts|test|crates|docs|\.github)\/[\w./-]+$/.test(span) || /[A-Z]{3,}/.test(span)) continue;
 		const target = span.replace(/\/$/, "");
-		if (!facts.fileExists(target) && !(pkg && facts.fileExists(`${pkg}/${target}`))) missing.push(target);
+		if (!exists(target) && !(pkg && exists(`${pkg}/${target}`))) missing.push(target);
 	}
 	for (const target of missing) {
 		report(context, doc.path, line.number, "path", `\`${target}\` doesn't exist in the repository.`);
+	}
+}
+
+/** True when `target` is a build output docs-facts-generated-paths.json lists, or a path inside one. */
+function isGeneratedPath(facts: CodeFacts, target: string): boolean {
+	return [...facts.generatedPaths.keys()].some((pattern) =>
+		new RegExp(`^${pattern.split("*").map(escapeRegExp).join("[^/]+")}(?:/.*)?$`).test(target),
+	);
+}
+
+/** A .gitignore glob as a regular expression: `*` and `?` stay within a folder, `**` spans folders. */
+function gitignoreGlob(glob: string): string {
+	let out = "";
+	for (let at = 0; at < glob.length; at++) {
+		if (glob.startsWith("**/", at)) {
+			out += "(?:.*/)?";
+			at += 2;
+		} else if (glob.startsWith("/**", at) && at + 3 === glob.length) {
+			out += "(?:/.*)?";
+			at += 2;
+		} else if (glob.startsWith("**", at)) {
+			out += ".*";
+			at += 1;
+		} else if (glob[at] === "*") out += "[^/]*";
+		else if (glob[at] === "?") out += "[^/]";
+		else if (glob[at] === "[") {
+			const end = glob.indexOf("]", at + 1);
+			if (end < 0) out += "\\[";
+			else {
+				out += `[${glob
+					.slice(at + 1, end)
+					.replace(/^!/, "^")
+					.replace(/\\/g, "\\\\")}]`;
+				at = end;
+			}
+		} else out += escapeRegExp(glob[at]!);
+	}
+	return out;
+}
+
+/**
+ * True when the root .gitignore's rules ignore the folder `target`. A folder is ignored when the last rule that matches
+ * it ignores it (`!` re-includes), or when a folder above it is ignored, which a later `!` can't undo. A rule with a
+ * slash before its end matches from the root; one without matches a name at any depth. Folder-level .gitignore files
+ * aren't read.
+ */
+function gitignores(rules: readonly string[], target: string): boolean {
+	const compiled = rules
+		.map((raw) => {
+			const negated = raw.startsWith("!");
+			const rule = (negated ? raw.slice(1) : raw.replace(/^\\/, "")).replace(/\/$/, "");
+			const anchored = rule.includes("/");
+			const pattern = new RegExp(`${anchored ? "^" : "(?:^|/)"}${gitignoreGlob(rule.replace(/^\//, ""))}$`);
+			return { negated, pattern, empty: rule === "" };
+		})
+		.filter((rule) => !rule.empty);
+	const segments = target.split("/");
+	for (let depth = 1; depth <= segments.length; depth++) {
+		const folder = segments.slice(0, depth).join("/");
+		let ignored = false;
+		for (const rule of compiled) if (rule.pattern.test(folder)) ignored = !rule.negated;
+		if (ignored) return true;
+	}
+	return false;
+}
+
+/** The folders to check for a listed pattern: those in the checkout, those a `!` rule names, and a new one. */
+function generatedPathCandidates(facts: CodeFacts, pattern: string, instances: readonly string[]): string[] {
+	const matches = new RegExp(`^${pattern.split("*").map(escapeRegExp).join("[^/]+")}$`);
+	const negated = facts.gitignore
+		.filter((rule) => rule.startsWith("!"))
+		.map((rule) => rule.slice(1).replace(/^\//, "").replace(/\/$/, ""))
+		.filter((rule) => matches.test(rule));
+	return [...new Set([...instances, ...negated, pattern.replaceAll("*", "sample-package")])];
+}
+
+/** Each listed build output is a path .gitignore ignores, and the command that creates it exists. */
+function checkGeneratedPaths(context: Context): void {
+	const { facts } = context;
+	for (const [pattern, { command, line, instances = [] }] of facts.generatedPaths) {
+		const missed = generatedPathCandidates(facts, pattern, instances).find(
+			(folder) => !gitignores(facts.gitignore, folder),
+		);
+		if (missed !== undefined) {
+			report(
+				context,
+				GENERATED_PATHS_FILE,
+				line,
+				"generated path",
+				missed === pattern
+					? `\`${pattern}\` isn't in .gitignore, so it isn't a build output. Add it to .gitignore if a build creates it, or remove it here.`
+					: `\`${pattern}\` covers \`${missed}\`, which .gitignore doesn't ignore. Ignore it, narrow the pattern, or remove it here.`,
+			);
+		}
+		const script = /^npm run ([\w:.-]+)(?:\s+--workspace[= ]([@\w/.-]+))?/.exec(command);
+		if (script) {
+			const workspace = script[2];
+			const owner = workspace === undefined ? facts.rootPackage : (facts.packageDirs.get(workspace) ?? workspace);
+			const scripts = facts.npmScripts.get(owner) ?? new Set<string>();
+			if (!scripts.has(script[1]!)) {
+				report(
+					context,
+					GENERATED_PATHS_FILE,
+					line,
+					"generated path",
+					`\`npm run ${script[1]}\` names no script in ${workspace ?? "package.json"}.${didYouMean(script[1]!, scripts, (value) => `\`npm run ${value}\``)}`,
+				);
+			}
+			continue;
+		}
+		const file = command.split(/\s+/)[0]!;
+		if (!facts.fileExists(file.replace(/^\.\//, ""))) {
+			report(context, GENERATED_PATHS_FILE, line, "generated path", `\`${file}\` doesn't exist in the repository.`);
+		}
 	}
 }
 
@@ -909,6 +1040,7 @@ export function checkDocs(
 ): Finding[] {
 	const context: Context = { facts, exempt: new Exempt(exceptions), findings: [], reported: new Set() };
 	checkAnchors(context, docs);
+	checkGeneratedPaths(context);
 	checkSettingsCoverage(context, docs);
 	checkEnvCoverage(context, docs);
 	for (const doc of docs) {
@@ -1618,6 +1750,41 @@ export function collectCodeFacts(repoRoot: string): CodeFacts {
 			}
 		}
 	}
+	const scriptEnvVars = new Set<string>();
+	const scripts = [
+		...walk(repoRoot, "scripts", (file) => /\.(?:ts|mts|js|mjs|sh|ps1)$/.test(file)),
+		...walk(repoRoot, "packages", (file) => /^packages\/[^/]+\/scripts\/.+\.(?:ts|mts|js|mjs|sh|ps1)$/.test(file)),
+	];
+	for (const file of scripts) {
+		const scan: EnvScan = { reads: new Map(), names: new Set(), aliased: new Set() };
+		scanEnv(file, text(file), constants, scan);
+		for (const name of [...scan.reads.keys(), ...scan.names]) scriptEnvVars.add(name);
+	}
+	const generatedText = text(GENERATED_PATHS_FILE);
+	const generatedPaths = new Map<string, { command: string; line: number; instances: string[] }>();
+	for (const [pattern, command] of Object.entries(JSON.parse(generatedText || "{}") as Record<string, string>)) {
+		// Each `*` stands for a folder that exists, so `packages/*/dist` names every package's dist.
+		let instances = [""];
+		for (const segment of pattern.split("/")) {
+			instances = instances.flatMap((prefix) => {
+				if (segment !== "*") return [prefix ? `${prefix}/${segment}` : segment];
+				const full = path.join(repoRoot, prefix);
+				if (!existsSync(full)) return [];
+				return readdirSync(full, { withFileTypes: true })
+					.filter((entry) => entry.isDirectory())
+					.map((entry) => (prefix ? `${prefix}/${entry.name}` : entry.name));
+			});
+		}
+		generatedPaths.set(pattern, {
+			command,
+			line: lineAt(generatedText, generatedText.indexOf(`"${pattern}"`)),
+			instances: pattern.includes("*") ? instances.sort() : [],
+		});
+	}
+	const gitignore = text(".gitignore")
+		.split("\n")
+		.map((line) => line.trim())
+		.filter((line) => line !== "" && !line.startsWith("#"));
 	const testEnvVars = new Set<string>();
 	const testContents = [
 		...tests.map((file): [string, string] => [file, text(file)]),
@@ -1749,6 +1916,9 @@ export function collectCodeFacts(repoRoot: string): CodeFacts {
 		envReads: env.reads,
 		envNames: env.names,
 		testEnvVars,
+		scriptEnvVars,
+		generatedPaths,
+		gitignore,
 		legacyAliased: env.aliased,
 		exportedConstants,
 		definedAt,

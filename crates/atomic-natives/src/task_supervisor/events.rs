@@ -93,7 +93,20 @@ pub(super) struct Subscription {
 	pub acknowledged: u64,
 	/// Whether a finished task stays until this watcher has processed it.
 	pub hold_eviction: bool,
+	/// Wakes whose callback returned since this watcher last drained. A callback that drains it leaves one: the
+	/// wake it returned from.
+	pub idle_wakes: u32,
 }
+impl Subscription {
+	/// Whether this watcher's host stopped draining it: its callback returned [`STOPPED_AFTER_IDLE_WAKES`] times with no
+	/// drain in between. A host whose callback has not run yet, as on a busy event loop, is not counted.
+	pub fn stopped(&self) -> bool {
+		self.idle_wakes >= STOPPED_AFTER_IDLE_WAKES
+	}
+}
+/// Wakes a watcher's callback may return without draining it before the watcher counts as stopped: about one second
+/// of wakes, which come every 10 ms while it has news (#7133).
+pub(super) const STOPPED_AFTER_IDLE_WAKES: u32 = 100;
 impl State {
 	/// The journal's entries with a sequence after `cursor`, found by binary search: the journal is in sequence order.
 	pub fn journal_after(
@@ -205,6 +218,7 @@ impl Actor {
 				failed: false,
 				acknowledged: 0,
 				hold_eviction,
+				idle_wakes: 0,
 			},
 		);
 		let snapshot = s.snapshot(oi);
@@ -237,6 +251,7 @@ impl Actor {
 		sub.acknowledged = sub.cursor;
 		sub.cursor = sequence;
 		sub.failed = false;
+		sub.idle_wakes = 0;
 		let evicted = s.retire(oi);
 		drop(s);
 		drop(evicted);
@@ -252,6 +267,25 @@ impl Actor {
 			.filter(|sub| sub.cap == lease.cap)
 			.ok_or_else(|| fail("OwnerClosed"))?;
 		Ok(s.has_news(sub))
+	}
+	/// Marks `lease` failed, as a wake whose callback threw: its next drain resets. Refuses what a drain refuses.
+	pub(super) fn mark_failed(&self, lease: &SubscriptionLease) -> Door<()> {
+		let mut s = self.state.lock().unwrap();
+		s.owner(self.id, &lease.cap, "StaleGeneration")?;
+		let sub = s
+			.subscriptions
+			.get_mut(&lease.index)
+			.filter(|sub| sub.cap == lease.cap)
+			.ok_or_else(|| fail("OwnerClosed"))?;
+		sub.failed = true;
+		Ok(())
+	}
+	/// Records that a wake's callback returned: one more wake since the watcher last drained.
+	pub(super) fn wake_returned(&self, lease: &SubscriptionLease) {
+		let mut s = self.state.lock().unwrap();
+		if let Some(sub) = s.subscriptions.get_mut(&lease.index) {
+			sub.idle_wakes = sub.idle_wakes.saturating_add(1);
+		}
 	}
 	pub(super) fn subscription_failed(&self, lease: &SubscriptionLease) {
 		let mut s = self.state.lock().unwrap();

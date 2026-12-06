@@ -1,0 +1,269 @@
+import assert from "node:assert/strict";
+import { validateToolArguments } from "@bastani/atomic-ai";
+import { describe, test } from "vitest";
+import type { ToolDefinition } from "../src/core/extensions/types.js";
+import { createBashToolDefinition } from "../src/core/tools/bash.js";
+import { HistoryTaskRegistry } from "../src/core/tools/history-tasks.js";
+import { createPowerShellToolDefinition } from "../src/core/tools/powershell.js";
+import { createReadToolDefinition } from "../src/core/tools/read.js";
+import { createSearchToolDefinition } from "../src/core/tools/search.js";
+import { showsAsWait } from "../src/core/tools/wait-args.js";
+
+type Args = Record<string, unknown>;
+
+const cwd = process.cwd();
+const search = createSearchToolDefinition(cwd);
+const read = createReadToolDefinition(cwd);
+const bash = createBashToolDefinition(cwd);
+const powershell = createPowerShellToolDefinition(cwd);
+
+function prepare(tool: ToolDefinition, args: Args): Args {
+	assert.ok(tool.prepareArguments);
+	return validateToolArguments(tool, {
+		type: "toolCall",
+		id: "call-intent",
+		name: tool.name,
+		arguments: tool.prepareArguments(structuredClone(args)) as Args,
+	});
+}
+
+function rejection(tool: ToolDefinition, args: Args): string {
+	try {
+		prepare(tool, args);
+	} catch (error) {
+		return error instanceof Error ? error.message : String(error);
+	}
+	assert.fail(`${tool.name} accepted ${JSON.stringify(args)}`);
+}
+
+describe('a call with a stray action: "wait" and no task ID runs as the call it names (#7188)', () => {
+	// The calls two GPT models sent when their backend required every field: an ordinary history search each time.
+	const incidentCalls: Args[] = [
+		{
+			action: "wait",
+			pattern: "keepContext",
+			paths: "history://sessions/0f0e0d0c-0b0a-4908-8706-050403020100",
+			i: false,
+			gitignore: true,
+			case: true,
+			skip: null,
+			wait: { kind: "foreground", budgetMs: 10000 },
+			id: "",
+			budgetMs: 10000,
+		},
+		{
+			action: "wait",
+			pattern: "keepContext",
+			paths: "history://sessions/0f0e0d0c-0b0a-4905-8706-050403020100",
+			i: false,
+			gitignore: true,
+			case: true,
+			skip: null,
+			wait: { kind: "foreground", budgetMs: 1000 },
+			id: "",
+			budgetMs: 1000,
+		},
+	];
+
+	test("search runs the exact history searches that failed in a loop", () => {
+		assert.deepEqual(prepare(search, incidentCalls[0]!), {
+			pattern: "keepContext",
+			paths: "history://sessions/0f0e0d0c-0b0a-4908-8706-050403020100",
+			i: false,
+			gitignore: true,
+			wait: { kind: "foreground", budgetMs: 10000 },
+		});
+		assert.deepEqual(prepare(search, incidentCalls[1]!), {
+			pattern: "keepContext",
+			paths: "history://sessions/0f0e0d0c-0b0a-4905-8706-050403020100",
+			i: false,
+			gitignore: true,
+			wait: { kind: "foreground", budgetMs: 1000 },
+		});
+	});
+
+	test("search, read, bash and powershell ignore action, an absent, null, empty, blank or foreign id, and budgetMs", () => {
+		const ids: ReadonlyArray<{ id?: unknown }> = [{}, { id: null }, { id: "" }, { id: "   " }];
+		const cases: ReadonlyArray<readonly [ToolDefinition, Args, Args]> = [
+			[search, { pattern: "TODO", paths: "src" }, { pattern: "TODO", paths: "src" }],
+			[read, { path: "src/index.ts:1-5" }, { path: "src/index.ts:1-5" }],
+			[bash, { command: "npm test", timeout: 60 }, { command: "npm test", timeout: 60 }],
+			[powershell, { command: "Get-ChildItem" }, { command: "Get-ChildItem" }],
+		];
+		for (const [tool, call, expected] of cases) {
+			for (const id of ids) {
+				const args = { ...call, action: "wait", ...id, budgetMs: 10000 };
+				assert.deepEqual(prepare(tool, args), expected, `${tool.name} ${JSON.stringify(args)}`);
+			}
+		}
+		// read and search wait only for history tasks, so a shell task's ID can't turn their call into a wait.
+		assert.deepEqual(prepare(search, { action: "wait", pattern: "TODO", id: "task-1" }), { pattern: "TODO" });
+		assert.deepEqual(prepare(read, { action: "wait", path: "notes.txt", id: "task-1-0-2" }), { path: "notes.txt" });
+	});
+
+	test("a malformed stray action, id or budget refuses the call and shows the call to send", () => {
+		assert.equal(
+			rejection(bash, { action: "wait", id: 7, command: "echo fixture" }),
+			'Invalid shell command: id must be a task ID string or left out. To run it, leave out action, id and budgetMs: bash({ command: "echo fixture" }).',
+		);
+		assert.equal(
+			rejection(powershell, { action: "stop", command: "Get-ChildItem" }),
+			'Invalid shell command: action must be "wait" or left out. To run it, leave out action, id and budgetMs: powershell({ command: "Get-ChildItem" }).',
+		);
+		assert.match(rejection(search, { pattern: "TODO", budgetMs: -1 }), /^Invalid search call: budgetMs must be /);
+		assert.deepEqual(prepare(search, { action: "", pattern: "TODO" }), { pattern: "TODO" });
+	});
+
+	test("the call shows as the call, not as a wait, in the transcript", () => {
+		for (const args of incidentCalls) assert.equal(showsAsWait(args, "pattern"), false);
+		assert.equal(showsAsWait({ action: "wait", command: "npm test", id: "" }, "command"), false);
+		assert.equal(showsAsWait({ action: "wait", id: "task-1-0-2" }, "command"), true);
+		// A wait that carries a command it doesn't run shows as the wait it is.
+		assert.equal(showsAsWait({ action: "wait", id: "task-1-0-2", command: "npm test" }, "command"), true);
+		const isHistoryTask = (id: string) => /^history-\d+$/.test(id);
+		assert.equal(showsAsWait({ action: "wait", id: "task-1", pattern: "TODO" }, "pattern", isHistoryTask), false);
+		assert.equal(showsAsWait({ action: "wait" }, "path"), true);
+	});
+});
+
+describe("a task ID with no call field is a wait, whatever else the call carries (#7188)", () => {
+	test("the call's own fields are left out of the wait", () => {
+		assert.deepEqual(prepare(bash, { action: "wait", id: "task-1-99-13", timeout: 120 }), {
+			action: "wait",
+			id: "task-1-99-13",
+		});
+		assert.deepEqual(
+			prepare(bash, { action: "wait", id: "task-1-238-2", budgetMs: 1000, cwd: "/tmp", command: "" }),
+			{ action: "wait", id: "task-1-238-2", budgetMs: 1000 },
+		);
+		assert.deepEqual(
+			prepare(search, {
+				action: "wait",
+				id: "history-3",
+				pattern: "",
+				paths: "history://sessions",
+				i: true,
+				wait: { kind: "background" },
+			}),
+			{ action: "wait", id: "history-3" },
+		);
+		assert.deepEqual(prepare(read, { id: "history-3", budgetMs: "250" }), {
+			action: "wait",
+			id: "history-3",
+			budgetMs: 250,
+		});
+	});
+
+	test('action: "wait" with a task ID of the tool waits even when the call carries its own fields', () => {
+		// A model whose backend requires every field sends a wait with the fields of the search it waits for.
+		assert.deepEqual(
+			prepare(search, {
+				action: "wait",
+				pattern: "zebra-quartz-42",
+				paths: "history://sessions",
+				i: false,
+				gitignore: false,
+				case: true,
+				skip: null,
+				wait: { kind: "background", budgetMs: 0 },
+				id: "history-1",
+				budgetMs: 0,
+			}),
+			{ action: "wait", id: "history-1", budgetMs: 0 },
+		);
+		assert.deepEqual(prepare(bash, { action: "wait", id: "task-1-0-2", command: "npm test", timeout: 60 }), {
+			action: "wait",
+			id: "task-1-0-2",
+		});
+	});
+
+	test("a background wait with a zero budget is a background wait", () => {
+		assert.deepEqual(prepare(search, { pattern: "TODO", wait: { kind: "background", budgetMs: 0 } }), {
+			pattern: "TODO",
+			wait: { kind: "background" },
+		});
+		assert.match(
+			rejection(search, { pattern: "TODO", wait: { kind: "background", budgetMs: 100 } }),
+			/^Invalid wait: /,
+		);
+	});
+
+	test("a field the tool doesn't take is still refused by name", () => {
+		assert.match(rejection(read, { action: "wait", id: "history-3", limit: 5 }), /limit: unknown field/);
+	});
+
+	test("a wait on read or search for a task that isn't a history task says where to wait for it", async () => {
+		const registry = new HistoryTaskRegistry({ notify: () => {} });
+		await assert.rejects(
+			registry.wait("task-1-0-2", 0, undefined),
+			(error: Error) =>
+				error.message ===
+				'"task-1-0-2" is not a history task: read and search wait only for history:// reads and searches, whose task IDs start with history-. Wait for a shell command with bash({ action: "wait", id: "task-1-0-2" }) and for a subagent with subagent({ action: "wait", id: "task-1-0-2" }).',
+		);
+	});
+});
+
+describe('a call that names both its work and a task to wait for, without action: "wait", shows both corrected calls (#7188)', () => {
+	test("search", () => {
+		const message = rejection(search, {
+			pattern: "foo",
+			paths: "src",
+			id: "history-3",
+			budgetMs: 5000,
+		});
+		assert.equal(
+			message,
+			'Invalid search call: it names both a new call (pattern) and a task to wait for (id "history-3"), so it is unclear which you mean. To run search, leave out action, id and budgetMs: search({ pattern: "foo", paths: "src" }). To wait for "history-3", send only: search({ action: "wait", id: "history-3", budgetMs: 5000 }).',
+		);
+		assert.deepEqual(prepare(search, { pattern: "foo", paths: "src" }), { pattern: "foo", paths: "src" });
+		assert.deepEqual(prepare(search, { action: "wait", id: "history-3", budgetMs: 5000 }), {
+			action: "wait",
+			id: "history-3",
+			budgetMs: 5000,
+		});
+	});
+
+	test("bash shows a long command as <as before> instead of repeating it", () => {
+		const message = rejection(bash, { command: `echo ${"x".repeat(100)}`, id: "task-1-0-2", timeout: 30 });
+		assert.equal(
+			message,
+			'Invalid shell command: it names both a new call (command) and a task to wait for (id "task-1-0-2"), so it is unclear which you mean. To run bash, leave out action, id and budgetMs: bash({ command: <as before>, timeout: 30 }). To wait for "task-1-0-2", send only: bash({ action: "wait", id: "task-1-0-2" }).',
+		);
+	});
+});
+
+describe("a refused call's suggested call is accepted as sent, even with a malformed wait (#7188)", () => {
+	test("the suggestion leaves out a malformed wait and the error names it", () => {
+		assert.equal(
+			rejection(bash, { command: "true", action: "start", wait: "x" }),
+			'Invalid shell command: action must be "wait" or left out; wait must be { kind: "background" }, { kind: "foreground" }, or { budgetMs: 50 } or left out. To run it, leave out action, id and budgetMs: bash({ command: "true" }).',
+		);
+		assert.match(
+			rejection(powershell, { command: "true", action: "call", wait: { budgetMs: -5 } }),
+			/To run it, leave out action, id and budgetMs: powershell\(\{ command: "true" \}\)\.$/,
+		);
+		assert.match(
+			rejection(bash, { command: "true", id: "task-1-0-2", wait: "x" }),
+			/leave out action, id and budgetMs: bash\(\{ command: "true" \}\) \(its wait is left out: wait must be /,
+		);
+		assert.match(
+			rejection(search, { pattern: "TODO", id: "history-3", wait: { kind: "bogus" } }),
+			/leave out action, id and budgetMs: search\(\{ pattern: "TODO" \}\) \(its wait is left out/,
+		);
+		assert.deepEqual(prepare(bash, { command: "true" }), { command: "true" });
+		assert.deepEqual(prepare(search, { pattern: "TODO" }), { pattern: "TODO" });
+	});
+});
+
+describe("a call that names neither its work nor a task says what each needs (#7188)", () => {
+	test("a wait without an id", () => {
+		const message = rejection(search, { action: "wait", id: "", budgetMs: 1000 });
+		assert.match(message, /^Invalid search wait: id is required\. /);
+		assert.match(message, /\{ action: "wait", id: "TASK_ID" \}[^\n]*where TASK_ID is the task ID it returned/);
+		assert.match(message, /To start a new call instead, leave out action, id and budgetMs and pass pattern\.$/);
+	});
+
+	test("a call without its required field", () => {
+		assert.match(rejection(read, {}), /^Invalid read call: path is required\. /);
+	});
+});

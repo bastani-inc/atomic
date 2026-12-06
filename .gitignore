@@ -5,6 +5,7 @@ dist/
 target/
 packages/natives/*.node
 packages/natives/native/*.node
+packages/natives/native/*.node.build.json
 packages/natives/npm/
 *.log
 .DS_Store

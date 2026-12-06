@@ -3,6 +3,7 @@ import type { SessionEntry } from "@bastani/atomic";
 import { test } from "vitest";
 import { createEventBus } from "../../packages/coding-agent/src/core/event-bus.js";
 import type { ExtensionContext } from "../../packages/coding-agent/src/core/extensions/types.js";
+import { progressUpdateOutcomeMessage } from "../../packages/intercom/contact-supervisor-tool.js";
 import {
 	DurableInbox,
 	INTERCOM_INBOX_ENTRY,
@@ -578,4 +579,26 @@ test("resume defers an unshown saved message from a relaunched subagent that has
 	} finally {
 		await runtime.close();
 	}
+});
+
+test("resume shows a progress update's late outcome as the delivery-failed card that quotes the update (#7111)", async () => {
+	const supervisor = { ...peer, id: "supervisor-id", name: "supervisor" } satisfies SessionInfo;
+	const outcome = progressUpdateOutcomeMessage(
+		supervisor,
+		"Halfway\nnext: tests",
+		'Message to "supervisor" was not delivered: refused.',
+		5,
+		"u1",
+	);
+	const branch: SessionEntry[] = [inboxEntry({ ...outcome, receivedAt: 6 })];
+	const runtime = await resumedRuntime(branch);
+	try {
+		assert.deepEqual(await runtime.replay([supervisor]), []);
+		assert.deepEqual(runtime.deliveries, [{ ids: ["progress-update-outcome:u1"], triggerTurn: true }]);
+	} finally {
+		await runtime.close();
+	}
+	assert.deepEqual(cardsFor(branch, "progress-update-outcome:u1"), [
+		'**📨 From supervisor** ()\n\n**Intercom delivery failed**\n\nSent: 1970-01-01T00:00:00.005Z\n\nYour progress update to supervisor did not arrive as sent.\n\nUpdate:\n> Halfway\n> next: tests\n\nMessage to "supervisor" was not delivered: refused.',
+	]);
 });

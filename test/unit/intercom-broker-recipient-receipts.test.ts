@@ -134,7 +134,13 @@ test("broker tells the sender the outcome is uncertain when no confirmation arri
 	send(outgoing);
 	await sleep(SHORT_RECEIPT_WAIT_MS * 5);
 	assert.deepEqual(toSender(), [
-		{ type: "delivery_failed", messageId: outgoing.id, attemptId: "attempt-1", reason: UNCERTAIN_RECEIPT_REASON },
+		{
+			type: "delivery_failed",
+			messageId: outgoing.id,
+			attemptId: "attempt-1",
+			reason: UNCERTAIN_RECEIPT_REASON,
+			outcomeUnknown: true,
+		},
 	]);
 	assert.equal(lookup(outgoing), "uncertain", "a timed-out message is not forgotten");
 
@@ -203,6 +209,7 @@ test("a recipient that stops reporting progress, or another recipient's report, 
 			messageId: outgoing.id,
 			attemptId: "attempt-1",
 			reason: UNCERTAIN_RECEIPT_REASON,
+			outcomeUnknown: true,
 		});
 		assert.equal(receipts.extend(outgoing.id, deliveryTargetIdentity(recipient)), false, "the sender is gone");
 	} finally {
@@ -259,4 +266,20 @@ test("a message forgotten unconfirmed after the retention runs its lapse once, a
 	await sleep(SHORT_RECEIPT_WAIT_MS * 5);
 	assert.deepEqual(lapsed, ["with-lapse"]);
 	assert.deepEqual(receipts.framesFor("recipient"), []);
+});
+
+test("a retry of a message an earlier attempt may have handed to a recipient that does not confirm saves is refused with its outcome unknown", () => {
+	const { cache, send, toSender, toRecipient } = fixture({ acknowledgesReceipt: false });
+	const outgoing = message("maybe-there");
+	// An earlier broker handed it over and stopped before it could record that the recipient had it.
+	cache.reserve(
+		outgoing.id,
+		buildMessageSendSignature("recipient", outgoing, "sender"),
+		Date.now(),
+		deliveryTargetIdentity(connected("recipient", false, "recipient-home")),
+	);
+	send(outgoing, "attempt-2");
+	assert.deepEqual(toRecipient(), [], "it is not sent again");
+	assert.equal(toSender().at(-1)?.type, "delivery_failed");
+	assert.equal((toSender().at(-1) as { outcomeUnknown?: true }).outcomeUnknown, true);
 });

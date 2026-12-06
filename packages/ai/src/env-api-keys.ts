@@ -60,7 +60,9 @@ export const ANTHROPIC_WORKSPACE_ID_ENV = "ANTHROPIC_WORKSPACE_ID";
 let cachedVertexAdcCredentialsExists: boolean | null = null;
 
 function defaultAdcCredentialsPath(): string | undefined {
-	return _homedir && _join ? _join(_homedir(), ".config", "gcloud", "application_default_credentials.json") : undefined;
+	return _homedir && _join
+		? _join(_homedir(), ".config", "gcloud", "application_default_credentials.json")
+		: undefined;
 }
 
 function fileExistsAsync(path: string | undefined): Promise<boolean> {
@@ -169,13 +171,34 @@ const apiKeyEnvMap: Record<string, string | readonly string[]> = {
 	"xiaomi-token-plan-sgp": "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
 };
 
-function getApiKeyEnvVars(provider: string): readonly string[] | undefined {
+/**
+ * Gets the environment variables a built-in provider reads an API key from, in the order it reads them.
+ *
+ * Returns `undefined` for an unknown provider ID and for a provider that reads no API key variable, such as one that
+ * signs in only with an account or uses only ambient cloud credentials (Amazon Bedrock). A provider that also accepts
+ * ambient credentials returns only its API key variables: Google Vertex AI returns `["GOOGLE_CLOUD_API_KEY"]` and
+ * leaves out Application Default Credentials. The result names variables only; it never reads their values, and each
+ * call returns a new array.
+ *
+ * @param provider The provider ID, for example `"openai"`.
+ * @returns The variable names, for example `["OPENAI_API_KEY"]`, or `undefined`.
+ *
+ * @example
+ * ```ts
+ * import { getApiKeyEnvVars } from "@bastani/atomic-ai";
+ *
+ * getApiKeyEnvVars("openai"); // ["OPENAI_API_KEY"]
+ * ```
+ */
+export function getApiKeyEnvVars(provider: string): readonly string[] | undefined {
 	if (provider === "github-copilot") return ["COPILOT_GITHUB_TOKEN"];
 	if (provider === "anthropic") {
 		return [ANTHROPIC_AUTH_TOKEN_ENV, ANTHROPIC_OAUTH_TOKEN_ENV, ANTHROPIC_API_KEY_ENV];
 	}
-	const envVars = apiKeyEnvMap[normalizeProviderId(provider)];
-	return typeof envVars === "string" ? [envVars] : envVars;
+	const id = normalizeProviderId(provider);
+	if (!Object.hasOwn(apiKeyEnvMap, id)) return undefined;
+	const envVars = apiKeyEnvMap[id];
+	return typeof envVars === "string" ? [envVars] : [...envVars];
 }
 
 /** Boolean-only privacy check; never resolves ambient SDK credentials or performs auth work. */

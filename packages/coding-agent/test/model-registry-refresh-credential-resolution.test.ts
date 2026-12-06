@@ -22,11 +22,8 @@ describeModelRegistry((context) => {
 					},
 				});
 
-				let result = await registry.refresh();
-				// registerProvider starts a cache-only refresh in the background. Under full-suite
-				// contention it can supersede the first explicit pass before its network phase;
-				// retry the caller-owned operation once in that case.
-				if (observedKey === undefined) result = await registry.refresh();
+				await getModelRuntime(registry).whenRegistrationRefreshesSettled();
+				const result = await registry.refresh();
 				expect(result.errors.size).toBe(0);
 				expect(observedKey).toBe("environment-catalog-key");
 			} finally {
@@ -48,11 +45,8 @@ describeModelRegistry((context) => {
 				},
 			});
 
-			let result = await registry.refresh();
-			// registerProvider starts a cache-only refresh in the background. Under full-suite
-			// contention it can supersede the first explicit pass before its network phase;
-			// retry the caller-owned operation once in that case.
-			if (observedKey === undefined) result = await registry.refresh();
+			await getModelRuntime(registry).whenRegistrationRefreshesSettled();
+			const result = await registry.refresh();
 			expect(result.errors.size).toBe(0);
 			expect(observedKey).toBe("command-catalog-key");
 		});
@@ -122,6 +116,7 @@ describeModelRegistry((context) => {
 					});
 				}
 
+				await getModelRuntime(registry).whenRegistrationRefreshesSettled();
 				await registry.refresh();
 				expect(observed).toEqual(
 					new Map([

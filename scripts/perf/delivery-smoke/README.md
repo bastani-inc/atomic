@@ -1,0 +1,114 @@
+# Delivery smoke
+
+Use this smoke to check that a built Atomic binary still keeps its delivery and memory guarantees under load, before you release it. It runs the binary for 10 minutes with 20 background subagents against a scripted loopback model, then checks that shell notices, steers, and Intercom messages arrive once and in order, that the engine's memory stays flat, and that history searches stay off the engine's own thread. It exits with status 1 when any check fails.
+
+The [Delivery smoke workflow](../../../.github/workflows/delivery-smoke.yml) runs it every night on `main` (see the [CI guide](../../../docs/ci.md#delivery-smoke)). Run it yourself to test a fix for one of these guarantees, or to change the smoke. It doesn't measure a real model provider's latency, and it doesn't replace a long load test with 100 or more subagents. It runs on Linux only, because it reads the engine's threads from `/proc`.
+
+## Before you begin
+
+You need:
+
+- A Linux x64 machine with the tools that [Atomic development setup](../../../DEV_SETUP.md#before-you-begin) lists: Node.js, Bun, and Rust.
+- A checkout with its dependencies installed and Atomic built, as in [Build](../../../DEV_SETUP.md#build).
+- About 8 CPU cores that nothing else uses for 11 minutes. The `D5` check measures how much of one core the engine's own thread uses, so a busy machine can fail it.
+
+## Run the smoke
+
+1. Build the Linux release archive from your built checkout:
+
+   ```sh
+   ./scripts/build-binaries.sh --skip-deps --skip-install --offline-model-data --platform linux-x64
+   ```
+
+   The archive is `packages/coding-agent/binaries/atomic-linux-x64.tar.gz`.
+
+2. Unpack the archive into a new folder:
+
+   ```sh
+   mkdir -p /tmp/atomic-smoke-binary
+   tar -xzf packages/coding-agent/binaries/atomic-linux-x64.tar.gz -C /tmp/atomic-smoke-binary
+   ```
+
+3. Run the smoke on the unpacked binary:
+
+   ```sh
+   bun run scripts/perf/delivery-smoke/smoke.ts --bin /tmp/atomic-smoke-binary/atomic/atomic \
+     --out /tmp/atomic-smoke-out
+   ```
+
+   The run takes about 11 minutes. It prints a progress line each minute, then one line for each check.
+
+4. Confirm that the smoke passed:
+
+   - The command exits with status 0, and its last line is `delivery smoke PASS`.
+   - `/tmp/atomic-smoke-out/summary.md` shows `✅ PASS` in every row.
+
+To see every option, run the following command:
+
+```sh
+bun run scripts/perf/delivery-smoke/smoke.ts --help
+```
+
+The smoke refuses an unknown option, a number out of range, a `--bin` that doesn't run, or an `--out` folder that holds other files, with exit status 2 and the usage text. An `--out` folder from an earlier smoke is emptied before the run starts.
+
+## What each check means
+
+Each run reports seven checks. A check that doesn't have the data to decide fails, so a run that did no work never passes.
+
+| Check | Passes when | Bound |
+| --- | --- | --- |
+| `run` | Atomic keeps running until the run ends, every saved session imports, and the subagents launch and run shells. | None |
+| `engine` | One engine process serves the whole run. A second engine start means the first one stopped, and every subagent it ran restarted. | Exactly 1 start |
+| `D1` | Every background shell's completion notice reaches the subagent that started it: none missing, none duplicated, none for a shell that no subagent started, and none out of the order the shells ended in. Every acknowledgement in the main session has its matching intent. | 0 of each |
+| `D2` | Three steers typed into the main chat during a foreground tool call arrive once each, in the order typed, at the next tool boundary. | `STEER-1` within 2,000 ms of the tool's result |
+| `D3` | The main session's broadcasts reach each subagent, and the subagents' progress messages reach the main session: none missing, none duplicated, and none out of order. | 0 of each |
+| `D4` | The engine's heap after a full garbage collection, sampled once a minute from minute 3, doesn't grow. | At most 3.5 MB a minute |
+| `D5` | History searches finish, and their matching leaves the engine's own thread mostly free. | At most 50% of one core |
+
+Some outcomes are reported but don't fail a check:
+
+- `D1` doesn't count a notice as missing when its shell started within the last 2 minutes of the run, or when its subagent finished before the notice arrived.
+- `D1` leaves out a launch that the per-session command limit refused, because that shell never ran.
+- `D3` expects a broadcast only at a subagent that started at least 10 seconds before it and still sent a request 60 seconds or more after it. It expects a progress message only when the main session sent a request 60 seconds or more after it.
+- `D3` accepts a send whose sender was told that it wasn't delivered.
+
+Each bound sits about halfway between what good and broken builds measured on the CI runner, with 20 subagents for 10 minutes. Builds without a heap leak grew their heap by 1.4 to 2.1 MB a minute, and builds with a known leak by 4.8 to 5.3 MB a minute. Builds that match history off the engine's thread used 21% to 27% of a core on it, and builds that match on it used 80% to 83%. A smaller machine or another `--children` value can move these numbers.
+
+## Read a failed run
+
+The `--out` folder holds the verdict and the records behind it:
+
+| File | What it holds |
+| --- | --- |
+| `summary.md` | One row for each check, with its verdict and numbers |
+| `report.json` | The same results, the options, and all the evidence the checks read |
+| `smoke.log` | The progress lines and the check lines that the smoke printed |
+| `minutes.jsonl` | One line a minute: live subagents, requests, notice and search latencies, and tool errors with samples |
+| `probe.jsonl` | One line a minute for each Atomic process: event-loop delay, memory, and, for the engine, the heap after a full collection |
+| `threads.jsonl` | The engine's CPU ticks for each thread, every 5 seconds |
+| `event-loop-blocks.jsonl` | Atomic's own event-loop log: each process's start, and any stall of 50 ms or longer |
+| `screens.txt` | The terminal at launch, after the steers, and at the end |
+| `import.log` | The output of each saved-session import |
+| `events.jsonl` | Launches and errors of the scripted model server |
+
+To keep the Atomic home folder and the imported sessions for a closer look, run the smoke again with `--keep`. The smoke prints where it kept them.
+
+## How the smoke runs
+
+The smoke writes 60 saved sessions of 40 turns each and imports them, so the subagents have history to search. Then it starts the binary in a pseudo-terminal with a home folder of its own and a scripted model on a loopback port. Atomic gets only `PATH`, `SHELL`, `LANG`, `USER`, and `LOGNAME` from your environment, so no provider key or token reaches it.
+
+The main session launches `--children` background subagents and relaunches each one when it finishes, after 1.5 to 3 minutes. Each subagent's turn streams five text deltas over 5 seconds, then calls tools:
+
+- A background `bash` command every second turn that prints a marker when it ends.
+- A `contact_supervisor` progress message every 12th turn.
+- A background `history://` search every 6th turn: about half search for two words, and the rest for a pattern such as `word\d+ \w*word`.
+- A `read` otherwise.
+
+The main session broadcasts to every subagent once a minute. At minute 2, it starts a turn that runs `sleep 8` in the foreground, and the smoke types `STEER-1`, `STEER-2`, and `STEER-3` while it runs.
+
+When the run ends, the smoke stops every process whose home folder is the run's own, reads the session store, and judges the run. It never stops another Atomic process on the machine.
+
+## What's next
+
+- To change a check or a bound, edit `checks.ts` and run its tests with `npm run test:unit -- test/unit/delivery-smoke-checks.test.ts`.
+- To run the smoke on a branch in CI, see [Delivery smoke](../../../docs/ci.md#delivery-smoke) in the CI guide.

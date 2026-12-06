@@ -129,7 +129,7 @@ Control how batches of tool calls run through `toolExecution` in `AgentOptions` 
 
 `afterToolCall` overrides merge field by field (`content`, `details`, `structuredContent`, `isError`, `usage`, and `terminate`) with no deep merge. Returning `content` without `structuredContent` drops the original `structuredContent` so the two can't fall out of sync; pass both to keep `structuredContent`.
 
-Tools, blocked `beforeToolCall` results, and `afterToolCall` overrides can return `terminate: true` to skip the automatic follow-up LLM turn. Early termination takes effect only when every finalized tool result in that batch sets `terminate: true`.
+Tools, blocked `beforeToolCall` results, and `afterToolCall` overrides can return `terminate: true` to skip the automatic follow-up LLM turn. Early termination takes effect only when every finalized tool result in that batch sets `terminate: true`. The loop also ends the run after a long run of identical failed calls; see [Repeated failures](#repeated-failures).
 
 ### Turn lifecycle hooks
 
@@ -152,7 +152,7 @@ The following table summarizes the three turn lifecycle hooks:
 | Hook | When it runs | Return shape | Use it for |
 | --- | --- | --- | --- |
 | `prepareRequest` | Immediately before every conversational provider request (including the first), after pending messages emit; doesn't poll queues. | `AgentRequestUpdate` (`{ context?, model?, thinkingLevel? }`) or `undefined` | Installing canonical persisted context, model, or thinking level for the request. |
-| `finishTurn` | After the assistant message and all tool results finalize, before `turn_end` (runs on normal, error, and aborted responses). | `{ action: "continue" } \| { action: "end" } \| undefined` | Stopping a run immediately after `turn_end` without polling queues (`"end"`), or guaranteeing one more request on a normal response (`"continue"`). |
+| `finishTurn` | After the assistant message and all tool results finalize, before `turn_end` (runs on normal, error, and aborted responses). | `{ action: "continue" } \| { action: "end" } \| undefined` | Stopping a run immediately after `turn_end` without polling queues (`"end"`), or guaranteeing one more request on a normal response (`"continue"`), except after a run of identical failed calls (see [Repeated failures](#repeated-failures)). |
 | `prepareNextTurn` / `prepareNextTurnWithContext` | After `turn_end` only when the loop starts another turn, immediately before the next turn begins. | `AgentLoopTurnUpdate` (`{ context?, messages?, model?, thinkingLevel? }`) or `undefined` | Swapping context, model, or thinking level, or appending lifecycle-emitted `messages` between turns (for example, post-turn compaction). |
 
 The following example configures all three hooks on an `Agent`:
@@ -182,7 +182,7 @@ agent.prepareNextTurnWithContext = async (turn, signal) => {
 
 On `Agent`, `prepareNextTurnWithContext(turn, signal)` receives the completed turn's `PrepareNextTurnContext` (`{ message, toolResults, context, newMessages }`) and takes precedence over `prepareNextTurn(signal)` if both are set. On low-level `agentLoop()`, `AgentLoopConfig.prepareNextTurn(context)` always receives `PrepareNextTurnContext`.
 
-On `finishTurn`, returning `{ action: "continue" }` on a normal response guarantees one more provider request (satisfied by tool results, steering, or follow-up scheduling when present, or a context-only request otherwise). Error and aborted responses remain hard exits, and the loop ignores their `finishTurn` decisions. Don't return `{ action: "continue" }` unconditionally or the loop runs indefinitely.
+On `finishTurn`, returning `{ action: "continue" }` on a normal response guarantees one more provider request (satisfied by tool results, steering, or follow-up scheduling when present, or a context-only request otherwise). Error and aborted responses remain hard exits, and the loop ignores their `finishTurn` decisions. A turn whose tool calls include the 25th identical failure in a row also ends the run, whatever `finishTurn` returns; see [Repeated failures](#repeated-failures). Don't return `{ action: "continue" }` unconditionally or the loop runs indefinitely.
 
 <Note>
 **Migrating from `shouldStopAfterTurn`:** Replace the removed `shouldStopAfterTurn` hook with `finishTurn`, returning `undefined` on `error` or `aborted` responses and `{ action: "end" }` when you want the run to stop after `turn_end`.
@@ -473,6 +473,40 @@ agent.state.tools = [readFileTool];
 `AgentTool` also accepts optional `prepareArguments(args)` (to normalize raw model arguments before schema validation) and `replay?: "never" | "safe"` (for durable recovery policies).
 
 When a tool fails, throw an error or return `{ content, details, structuredContent?, isError: true }` instead of only describing the failure in text. Returning `isError: true` preserves `details` and `structuredContent` for UI and programmatic callers.
+
+### Repeated failures
+
+When the model repeats a tool call that already failed, with the same tool, the same arguments and the same error text, the loop adds one line to the end of the failed result's `content`. The line tells the model how many times the call has failed and that the error above it says what to change. For example, a `read_file` call with the same missing path, made a second time:
+
+```text
+ENOENT: no such file or directory, open 'notes.md'
+This exact call failed the same way 2 times. The error above says what to change; repeat it unchanged only if something it depends on has changed.
+```
+
+The wording depends on where the call failed:
+
+| Where the call failed | Line added from the second identical failure | From the fifth identical failure |
+| --- | --- | --- |
+| `prepareArguments` or schema validation | `... The error above says what to change; don't repeat the call unchanged.` | The count is followed by `and was not run`, because rejected arguments never reach `execute()` |
+| Anywhere else: an unknown tool name, a `beforeToolCall` block, `execute()`, or `afterToolCall` | `... The error above says what to change; repeat it unchanged only if something it depends on has changed.` | The same line |
+
+No call is ever skipped. The loop prepares, validates and runs every call as usual, and adds the line only to a failure that has already happened, so polling a server until it starts keeps working.
+
+After 25 identical failures in a row, the loop ends the run once the tool calls of that response finish, instead of asking the model for another response. The loop still handles the 25th call normally: it runs unless its arguments were rejected. Its result's line says that the agent stopped and what to change. "In a row" means no other tool result and no user message came between the failures. The run ends even when the response's other calls succeed or a `finishTurn` hook asks to continue. For example, a model that keeps polling a server that never starts gets this line on its 25th identical `curl` call:
+
+```text
+This exact call failed the same way 25 times in a row, so the agent stopped after the tool calls of this response. The error above says what to change. To wait for something to become ready, run one command that retries with a pause.
+```
+
+The rules that decide what counts:
+
+- **Arguments:** compared as JSON with object keys sorted, so `{ "a": 1, "b": 2 }` and `{ "b": 2, "a": 1 }` match. Each earlier result is compared with the call that issued it, even when a provider reuses a call ID. Arguments that can't be serialized as JSON, such as a `BigInt`, never match, so their failures get no line.
+- **Error text:** the result's text parts, without an earlier repeated-failure line.
+- **Window:** the transcript's latest 64 tool results, so the count continues across turns and after a session resumes.
+- **Same assistant message:** a call isn't compared with the other calls of its own assistant message. Calls in later messages count them.
+- **Not counted:** aborted calls and calls made through `runToolCall()`.
+
+`afterToolCall` sees the result before the line is added. The `tool_execution_end` event and the tool result message include it.
 
 ### Run nested tools with `runToolCall()`
 

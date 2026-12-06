@@ -91,6 +91,26 @@ const NULLABLE_SHELL_INPUTS: ReadonlyArray<readonly [Record<string, unknown>, Re
 		},
 		{ action: "wait", id: "task-1" },
 	],
+	// The call's meaning decides (#7188): a task ID with no command waits, and a command with no task ID runs.
+	[{ id: "task-1" }, { action: "wait", id: "task-1" }],
+	[
+		{ action: "wait", id: "task-1", timeout: 60 },
+		{ action: "wait", id: "task-1" },
+	],
+	[
+		{ action: "wait", id: "task-1", wait: { kind: "background" } },
+		{ action: "wait", id: "task-1" },
+	],
+	[{ command: "true", budgetMs: 0 }, { command: "true" }],
+	[{ command: "true", action: "wait", id: "", budgetMs: 10000 }, { command: "true" }],
+	[
+		{ command: "true", action: "wait", id: "task-1" },
+		{ action: "wait", id: "task-1" },
+	],
+	[
+		{ command: "true", wait: { kind: "background", budgetMs: 0 } },
+		{ command: "true", wait: { kind: "background" } },
+	],
 ];
 
 const INVALID_SHELL_INPUTS: Record<string, unknown>[] = [
@@ -98,20 +118,15 @@ const INVALID_SHELL_INPUTS: Record<string, unknown>[] = [
 	{ command: null, action: null, id: null, budgetMs: null, wait: null },
 	{ action: "wait" },
 	{ action: "wait", id: null },
+	{ action: "wait", id: "" },
 	{ action: "bogus", id: "task-1" },
-	{ id: "task-1" },
-	{ command: "true", action: "wait", id: "task-1" },
 	{ command: "true", id: "task-1" },
-	{ command: "true", budgetMs: 0 },
 	{ command: "true", wait: { kind: "background", budgetMs: 100 } },
-	{ command: "true", wait: { kind: "background", budgetMs: 0 } },
 	{ command: "true", wait: { kind: "foreground", budgetMs: -1 } },
 	{ command: "true", wait: { kind: "foreground", budgetMs: Number.NaN } },
 	{ command: "true", wait: { kind: "foreground", budgetMs: "1e2" } },
 	{ command: "true", wait: { kind: "foreground", extra: null } },
 	{ command: "true", extra: null },
-	{ action: "wait", id: "task-1", timeout: 60 },
-	{ action: "wait", id: "task-1", wait: { kind: "background" } },
 	{ action: "wait", id: "task-1", extra: null },
 	{ action: "wait", id: "task-1", budgetMs: -1 },
 	{ action: "wait", id: "task-1", budgetMs: Number.NaN },
@@ -119,7 +134,7 @@ const INVALID_SHELL_INPUTS: Record<string, unknown>[] = [
 	{ command: {} },
 ];
 
-test("bash and powershell reject mixed/invalid inputs and strip omitted null fields before execution (#3220)", () => {
+test("bash and powershell reject unclear or invalid inputs and strip omitted null fields before execution (#3220, #7188)", () => {
 	for (const factory of [createBashToolDefinition, createPowerShellToolDefinition]) {
 		for (const args of VALID_SHELL_INPUTS) assert.deepEqual(prepareAndValidate(args, factory), args);
 		for (const [raw, normalized] of NULLABLE_SHELL_INPUTS)

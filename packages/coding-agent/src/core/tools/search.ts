@@ -3,17 +3,19 @@ import { open as fsOpen, stat as fsStat } from "node:fs/promises";
 import { join, relative, resolve as resolvePath, sep } from "node:path";
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@bastani/atomic-agent-core";
 import { type Static, Type } from "@bastani/atomic-ai/utils/typebox/index";
+import { Value } from "@bastani/atomic-ai/utils/typebox/value";
 import { Text } from "@bastani/atomic-tui";
 import { isPathInside } from "../../utils/path-inside.ts";
 import { experimentalToolSamplingProperty } from "../experimental.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
+import type { WaitPolicy } from "../tasks/contracts.js";
 import { withBuiltinToolBlockRenderers } from "./builtin-renderers.js";
 import { literalPathLike, normalizePathLikeInput, splitPathLikeGlob } from "./glob-path-utils.ts";
 import { createGrepToolDefinition, type GrepToolOptions } from "./grep.ts";
 import { originalHistoryNote } from "./history-search-wire.js";
 import {
 	HISTORY_TASK_GUIDELINE,
-	type HistoryTaskRegistry,
+	HistoryTaskRegistry,
 	type HistoryWaitInput,
 	historyWaitActionProperties,
 	namesHistoryUrl,
@@ -39,7 +41,7 @@ import { buildSearchDetails, type SearchToolDetails } from "./search-details.ts"
 import { filterSearchOutputByLineRange, type SearchLineRange, splitLineRangeSelector } from "./search-line-ranges.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, formatSize, truncateHead } from "./truncate.ts";
-import { isPlainObject, observationWaitSchema } from "./wait-args.js";
+import { isPlainObject, observationWaitSchema, showsAsWait, waitableCallIntent } from "./wait-args.js";
 
 export type { SearchToolDetails } from "./search-details.ts";
 
@@ -47,7 +49,7 @@ const searchBaseSchema = Type.Object(
 	{
 		pattern: Type.String({
 			description:
-				'Regex pattern. Required unless action is "wait". Whitespace-only patterns are rejected; otherwise the pattern is preserved verbatim.',
+				'Regex pattern to search for; required for every search. Whitespace-only patterns are rejected; otherwise the pattern is preserved verbatim. Leave it out only to wait for a background search (action "wait").',
 		}),
 		paths: Type.Optional(
 			Type.Union([
@@ -64,9 +66,6 @@ const searchBaseSchema = Type.Object(
 		),
 		i: Type.Optional(Type.Boolean({ description: "Case-insensitive search." })),
 		gitignore: Type.Optional(Type.Boolean({ description: "Respect gitignore." })),
-		case: Type.Optional(
-			Type.Boolean({ description: "Set false for case-insensitive search (oh-my-pi compatibility)." }),
-		),
 		skip: Type.Optional(
 			Type.Union([
 				Type.Number({
@@ -76,10 +75,12 @@ const searchBaseSchema = Type.Object(
 				Type.Null(),
 			]),
 		),
-		wait: Type.Optional({
-			...observationWaitSchema,
-			description: `For history:// calls. ${observationWaitSchema.description}`,
-		}),
+		wait: Type.Optional(
+			Type.Unsafe<WaitPolicy>({
+				...observationWaitSchema,
+				description: `For history:// calls. ${observationWaitSchema.description}`,
+			}),
+		),
 	},
 	{ additionalProperties: false },
 );
@@ -91,8 +92,35 @@ const searchSchema = Type.Unsafe<SearchCallInput | SearchWaitInput>({
 	required: [],
 });
 const searchOptionalCallKeys = Object.keys(searchBaseSchema.properties).filter((key) => key !== "pattern");
+const BooleanFlag = Type.Boolean();
+
+/** A flag as the schema validator reads a Boolean: `0`, `"FALSE"` and `"0"` are false, `1` and `"TRUE"` are true. */
+function booleanFlag(value: unknown): unknown {
+	return Value.Convert(BooleanFlag, value);
+}
+
+/**
+ * `i` is the one case flag the schema lists. Models that still send the older `case` keep working as before: a
+ * `case` the validator reads as false asks for a case-insensitive search, as `i: true` does, and one it reads as true
+ * changes nothing. A malformed `i` is kept, so the schema still refuses it, and a `case` that isn't a Boolean is
+ * refused here. Only a search reads `case`: a wait leaves it out with the other search fields, whatever its value.
+ */
+function withCaseAsI(args: unknown): unknown {
+	if (!isPlainObject(args) || !Object.hasOwn(args, "case")) return args;
+	const { case: legacyCase, ...rest } = args;
+	if (legacyCase === undefined || legacyCase === null) return rest;
+	if (waitableCallIntent(rest, ["pattern"], HistoryTaskRegistry.isTaskId) !== "call") return rest;
+	const caseSensitive = booleanFlag(legacyCase);
+	if (typeof caseSensitive !== "boolean") {
+		throw new Error(
+			"Invalid search call: case must be true or false. search lists i instead: pass i: true for a case-insensitive search.",
+		);
+	}
+	if (caseSensitive) return rest;
+	return rest.i == null || typeof booleanFlag(rest.i) === "boolean" ? { ...rest, i: true } : rest;
+}
 const prepareSearchInput = (args: unknown): SearchToolInput =>
-	prepareHistoryAwareInput<SearchToolInput>(args, "search", "pattern", searchOptionalCallKeys);
+	prepareHistoryAwareInput<SearchToolInput>(withCaseAsI(args), "search", "pattern", searchOptionalCallKeys);
 export const searchToolSystemPromptContribution = Object.freeze({
 	snippet: "Search file contents with regex patterns.",
 	guidelines: Object.freeze([HISTORY_TASK_GUIDELINE] as const),
@@ -587,8 +615,8 @@ function formatSearchCall(
 		| undefined,
 	theme: typeof import("../../modes/interactive/theme/theme.js").theme,
 ): string {
-	if (args?.action === "wait") {
-		return `${theme.fg("toolTitle", theme.bold("search wait"))} ${theme.fg("accent", str(args.id) || "...")}`;
+	if (showsAsWait(args, "pattern", HistoryTaskRegistry.isTaskId)) {
+		return `${theme.fg("toolTitle", theme.bold("search wait"))} ${theme.fg("accent", str(args?.id) || "...")}`;
 	}
 	const pattern = str(args?.pattern);
 	const rawPaths = Array.isArray(args?.paths) ? args.paths.join(", ") : args?.paths;
@@ -623,7 +651,7 @@ export function createSearchToolDefinition(
 		const executionCwd = ctx?.cwd || cwd;
 		if (params.pattern.trim() === "") throw new Error("Pattern must not be empty");
 		const targets = await normalizeSearchTargets(params.paths, executionCwd);
-		const ignoreCase = params.i === true || params.case === false;
+		const ignoreCase = params.i === true;
 		const contextBefore = options?.contextBefore ?? 1,
 			contextAfter = options?.contextAfter ?? 3,
 			searchContext = Math.max(contextBefore, contextAfter);

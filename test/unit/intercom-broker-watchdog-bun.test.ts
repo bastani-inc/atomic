@@ -6,6 +6,7 @@ import {
 	type RecordedProcess,
 	recordProcess,
 	signalRecordedProcess,
+	stillRuns,
 	waitUntilGone,
 } from "../helpers/recorded-process.js";
 import {
@@ -17,6 +18,7 @@ import {
 	removeTempDirectory,
 	sleep,
 	spawnProcess,
+	spawnSyncCollect,
 	writeTextSync,
 } from "../helpers/runtime.js";
 
@@ -82,6 +84,45 @@ function captureOutput(streams: readonly (ReadableStream<Uint8Array> | null)[]):
 	return () => text;
 }
 
+/**
+ * The processes `broker` started, and theirs, that still run: any of them may hold the broker's output pipes open after
+ * it exits. Windows only, where a process keeps its parent's id after the parent exits; a process created before its
+ * recorded parent is another one that was given a reused id.
+ */
+function runningDescendants(broker: RecordedProcess): string {
+	if (process.platform !== "win32") return "(listed on Windows only)";
+	const query =
+		"Get-CimInstance Win32_Process | Where-Object { $_.CreationDate } | ForEach-Object { '{0} {1} {2} {3}' -f " +
+		"$_.ProcessId, $_.ParentProcessId, $_.CreationDate.ToFileTimeUtc(), $(if ($_.CommandLine) { $_.CommandLine } else { $_.Name }) }";
+	const result = spawnSyncCollect(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", query], {
+		stdout: "pipe",
+		stderr: "pipe",
+		timeout: 30_000,
+	});
+	if (result.exitCode !== 0) return `(could not list processes: ${result.stderr.toString("utf8").trim()})`;
+	const rows = result.stdout
+		.toString("utf8")
+		.split(/\r?\n/u)
+		.map((line) => /^(\d+) (\d+) (\d+) (.*)$/u.exec(line.trim()))
+		.filter((match) => match !== null)
+		.map(([, pid, parent, created, command]) => ({
+			pid: Number(pid),
+			parent: Number(parent),
+			created: BigInt(created as string),
+			command: command as string,
+		}));
+	const found: string[] = [];
+	const parents = [{ pid: broker.pid, created: BigInt(broker.started ?? "0") }];
+	for (let parent = parents.shift(); parent !== undefined; parent = parents.shift()) {
+		for (const row of rows) {
+			if (row.parent !== parent.pid || row.created < parent.created || row.pid === parent.pid) continue;
+			found.push(`${row.pid} (started by ${parent.pid}): ${row.command}`);
+			parents.push({ pid: row.pid, created: row.created });
+		}
+	}
+	return found.length === 0 ? "none" : found.join("; ");
+}
+
 /** On the monotonic clock: a Windows runner's wall clock has been seen to jump ahead mid-test. */
 async function waitUntil(condition: () => boolean, budgetMs: number): Promise<void> {
 	const deadline = performance.now() + budgetMs;
@@ -140,8 +181,11 @@ test.each([{ name: "Bun", command: bunExecutable(), args: ["--preload"], loader:
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 setInterval(() => {
   if (!existsSync(${JSON.stringify(gate)})) return;
+  // The test creates the gate before it writes the instruction, which ends with a newline: wait for all of it.
+  const instruction = readFileSync(${JSON.stringify(gate)}, "utf8");
+  if (!instruction.endsWith("\\n")) return;
   writeFileSync(${JSON.stringify(blocked)}, "blocked");
-  const duration = Number(readFileSync(${JSON.stringify(gate)}, "utf8"));
+  const duration = Number(instruction);
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number.isFinite(duration) ? duration : undefined);
   unlinkSync(${JSON.stringify(gate)});
   writeFileSync(${JSON.stringify(recovered)}, "recovered");
@@ -185,19 +229,38 @@ setInterval(() => {
 		const before = await connect("before-stall");
 		assert.equal((await before.listSessions()).length, 1);
 		await sleep(HEALTHY_PROBE_WAIT_MS);
-		writeTextSync(gate, String(SLOW_PROBE_DELAY_MS));
+		writeTextSync(gate, `${SLOW_PROBE_DELAY_MS}\n`);
 		await waitUntil(() => fileExistsSync(recovered), SLOW_PROBE_DELAY_MS + STARTUP_BUDGET_MS);
 		await sleep(HEALTHY_PROBE_WAIT_MS);
 		removePathSync(blocked, { force: true });
 		assert.equal((await before.listSessions()).length, 1);
-		writeTextSync(gate, "stall");
+		writeTextSync(gate, "stall\n");
 		await waitUntil(() => fileExistsSync(blocked), STARTUP_BUDGET_MS);
 		const blockedAt = performance.now();
 		let exitedAt: number | undefined;
 		void child.exited.then(() => {
 			exitedAt = performance.now();
 		});
-		await waitUntil(() => exitedAt !== undefined, WATCHDOG_EXIT_BUDGET_MS);
+		try {
+			await waitUntil(() => exitedAt !== undefined, WATCHDOG_EXIT_BUDGET_MS);
+		} catch (error) {
+			// Which of the two failed: the watchdog did not end the broker, or the broker ended and its pipes did not close
+			// (a process it started holds them). Its log says whether the watchdog fired; its output whether it started.
+			// `child.exited` waits for the pipes too, so a broker that ended shows as gone here while something it started
+			// still runs and holds them: that is listed.
+			const recorded = ownedBrokers.get(child.pid);
+			const running = recorded === undefined ? "unknown" : (await stillRuns(recorded)) ? "still running" : "gone";
+			const descendants = recorded === undefined ? "unknown" : runningDescendants(recorded);
+			const watchdogLog = fileExistsSync(getBrokerWatchdogLogPath())
+				? readTextSync(getBrokerWatchdogLogPath(), "utf8")
+				: "(no watchdog log: it never fired)";
+			throw new Error(
+				`${runtime.name} broker ${child.pid} not seen exiting ${WATCHDOG_EXIT_BUDGET_MS} ms after its main thread blocked; ` +
+					`process ${running}; processes it started that still run: ${descendants}; watchdog log: ${watchdogLog.trim()}; ` +
+					`output:\n${output()}`,
+				{ cause: error },
+			);
+		}
 		await waitUntil(() => !before.isConnected(), STARTUP_BUDGET_MS);
 		assert.notEqual(await child.exited, 0);
 		const diagnostic = readTextSync(getBrokerWatchdogLogPath(), "utf8");

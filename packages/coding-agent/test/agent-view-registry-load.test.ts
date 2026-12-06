@@ -68,6 +68,16 @@ async function lookupsForOneProgressReport(running: number): Promise<{ lookups: 
 	return { lookups: lookups.mock.calls.length, listings: listings.mock.calls.length };
 }
 
+test("one change to the task list makes the engine check its subagents once", async () => {
+	const { fixture } = await engineWithSubagents(3);
+	const taskId = fixture.store.tasks[1]!.ref.taskId;
+	const listings = vi.spyOn(fixture.store, "tasks", "get");
+	fixture.store.setTurnInterrupted(taskId, true);
+	const checks = listings.mock.calls.length;
+	await flush();
+	assert.equal(checks, 1, `one change listed the session's tasks ${checks} times`);
+});
+
 test("one subagent's progress costs the engine the same work with 100 subagents running as with 10", async () => {
 	const ten = await lookupsForOneProgressReport(10);
 	const hundred = await lookupsForOneProgressReport(100);

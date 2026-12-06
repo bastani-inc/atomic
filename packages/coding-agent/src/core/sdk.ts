@@ -69,6 +69,7 @@ import {
 import {
 	convertToLlm,
 	convertToLlmWithForkBoundaries,
+	LlmConversion,
 	repairOrphanToolResults,
 	withImagesBlocked,
 } from "./messages.ts";
@@ -646,12 +647,14 @@ async function constructAgentSession(
 	let cacheCheckpoint = restoredCacheCheckpoint(existingMessages);
 	/** The provider message each input message of the latest conversion became, by input position. */
 	let convertedRows: readonly (Message | undefined)[] | undefined;
+	// Each request converts what the previous one did not.
+	const conversion = new LlmConversion();
 	const convertRecordingRows = (messages: AgentMessage[]): Message[] =>
 		cacheCheckpoint
-			? convertToLlmWithForkBoundaries(messages, (normalized) => {
+			? conversion.convert(messages, (normalized) => {
 					convertedRows = normalized;
 				})
-			: convertToLlm(messages);
+			: conversion.convert(messages);
 
 	let convertForRequest = convertRecordingRows;
 	if (openingPair) {
@@ -1037,6 +1040,10 @@ async function constructAgentSession(
 	// This stream resolves auth through modelRuntime, so summaries must not pre-resolve it (upstream #11520).
 	markRuntimeStreamFunction(agent.streamFunction, modelRuntime);
 
+	// Setup's model, thinking level and name entries go to the store with its next other entry, or when setup ends.
+	const releaseStartWrites = persistInitialState ? sessionManager.holdStartWrites() : async () => {};
+	/** A failed setup still saves the start entries it wrote before it failed, as it did when each was written at once. */
+	const releaseAfterFailure = () => releaseStartWrites().catch(() => undefined);
 	// The isolated host mirrors child-owned storage without writing startup metadata.
 	if (persistInitialState) {
 		if (hasExistingSession) {
@@ -1190,6 +1197,7 @@ async function constructAgentSession(
 			(session as unknown as AgentSessionInternalSurface)._resumeBudgetCheckpoint = cacheCheckpoint;
 	} catch (error) {
 		// The constructor releases its own leases/subscriptions; restore borrowed provider state here.
+		await releaseAfterFailure();
 		const cleanup = await Promise.allSettled([providerRollback.commit(), settingsManager.flush()]);
 		const failures = cleanup.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
 		if (failures.length)
@@ -1266,6 +1274,7 @@ async function constructAgentSession(
 				ready: !deferStart,
 			});
 		}
+		await releaseStartWrites();
 		return {
 			session,
 			extensionsResult,
@@ -1275,6 +1284,7 @@ async function constructAgentSession(
 			...(snapshotRestore !== undefined ? { snapshotRestore } : {}),
 		};
 	} catch (error) {
+		await releaseAfterFailure();
 		return rollbackStartup(session.extensionRunner, error instanceof Error ? error : new Error(String(error)));
 	}
 }

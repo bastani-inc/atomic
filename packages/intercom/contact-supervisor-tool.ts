@@ -6,13 +6,15 @@ import {
   CONTACT_SUPERVISOR_TOOL_PROMPT_SNIPPET,
   createContactSupervisorToolParameters,
 } from "./tool-metadata.js";
-import type { IntercomClient } from "./broker/client.js";
+import type { IntercomClient, SendResult } from "./broker/client.js";
+import type { Message, SessionInfo } from "./types.js";
 import { ReleasedReplyHandoff, type ReplyWait, type ReplyWaitAdmission } from "./reply-waiter.ts";
 import { prepareReleasedReplyWait, releasedReplyHandoffResult } from "./released-reply-wait.js";
 import { appendEntryUnlessReleased, contactSupervisorCallMayDetach } from "./detachable-calls.js";
 import { recordAnsweredQuestion } from "./outbound-asks.js";
 import { requestParentAskHandoff } from "./parent-ask-handoff.js";
 import { renderContactSupervisorCall, renderContactSupervisorResult } from "./result-renderers.js";
+import { outcomeUnknownResult, undeliveredText } from "./send-outcome-text.js";
 import {
   type ChildOrchestratorMetadata,
   type ContactSupervisorReason,
@@ -42,6 +44,44 @@ interface ContactSupervisorDeps {
 	 * back. One attempt; a refusal now leaves the child as it was.
 	 */
 	retrySupervisorAuthorization?: () => Promise<void>;
+	/**
+	 * Shows this subagent, as an arriving message from its supervisor, how a progress update it sent ended when the call
+	 * returned before the supervisor's session confirmed it: refused, or with an unknown outcome. The message holds its
+	 * whole card, so a restart that shows it from the saved inbox shows the same card.
+	 */
+	reportProgressUpdateOutcome?: (from: SessionInfo, message: Message) => void;
+}
+
+/**
+ * How long a progress update waits for the broker's answer before it returns. A refusal comes at once; a delivery only
+ * once the supervisor's session saved the update, which can take up to about 2 minutes while that session is busy, and
+ * an update must not hold up the subagent's work that long (#7111). A later answer is reported on its own.
+ */
+export const PROGRESS_UPDATE_ANSWER_WAIT_MS = 1_000;
+
+/**
+ * The message that tells a subagent how a progress update it sent ended, once that is known after its call returned:
+ * delivery feedback (it names what it answers and why it failed), whose text quotes the update and says how it ended.
+ * Everything its card shows is in the message itself, which is what the inbox saves.
+ */
+export function progressUpdateOutcomeMessage(
+  supervisor: { readonly id: string; readonly name: string },
+  update: string,
+  outcome: string,
+  now = Date.now(),
+  id: string = randomUUID(),
+): { readonly from: SessionInfo; readonly message: Message } {
+  const quoted = update.split("\n").map((line) => `> ${line}`).join("\n");
+  return {
+    from: { id: supervisor.id, name: supervisor.name, cwd: "", model: "", pid: 0, startedAt: 0, lastActivity: now },
+    message: {
+      id: `progress-update-outcome:${id}`,
+      timestamp: now,
+      replyTo: `progress-update:${id}`,
+      replyError: outcome,
+      content: { text: `Your progress update to ${supervisor.name} did not arrive as sent.\n\nUpdate:\n${quoted}\n\n${outcome}` },
+    },
+  };
 }
 
 export function registerContactSupervisorTool(atomic: ExtensionAPI, deps: ContactSupervisorDeps): void {
@@ -212,29 +252,71 @@ export function registerContactSupervisorTool(atomic: ExtensionAPI, deps: Contac
           : "";
         if (reason === "progress_update") {
           const message = params.message as string;
-          try {
-            const payload = formatChildOrchestratorMessagePayload("update", metadata, message);
-            const result = await sendToSupervisor(sendTo, {
-              text: payload.text,
-              displayRanges: payload.displayRanges,
-            });
-            // #4639: a supervisor without a live session that the broker queues for gets it when it is back.
-            const queued = result.queued === true;
-            if (!result.delivered && !queued) {
-              const errorText = result.reason ?? "Session may not exist or has disconnected.";
-              return {
-                content: [{ type: "text", text: `Message to "${metadata.orchestratorTarget}" was not delivered: ${errorText}${unverifiedNote}` }],
-                isError: true,
-                details: { messageId: result.id, delivered: false, reason: result.reason },
-              };
-            }
-            await atomic.appendEntry("intercom_sent", {
+          const recordSent = (result: SendResult) =>
+            atomic.appendEntry("intercom_sent", {
               to: metadata.orchestratorTarget,
               message: { text: message, reason },
               messageId: result.id,
               timestamp: Date.now(),
               subagent: { runId: metadata.runId, agent: metadata.agent, index: metadata.index },
             });
+          try {
+            const payload = formatChildOrchestratorMessagePayload("update", metadata, message);
+            const sending = sendToSupervisor(sendTo, {
+              text: payload.text,
+              displayRanges: payload.displayRanges,
+            });
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const answered = await Promise.race([
+              sending.then(
+                (result) => ({ result }),
+                (error: unknown) => ({ error }),
+              ),
+              new Promise<undefined>((resolve) => {
+                timer = setTimeout(() => resolve(undefined), PROGRESS_UPDATE_ANSWER_WAIT_MS);
+              }),
+            ]).finally(() => clearTimeout(timer));
+            if (answered === undefined) {
+              // The broker has the update and waits for the supervisor's session to save it: the subagent goes on, and
+              // hears only if it does not arrive as sent.
+              const report = (outcome: string) => {
+                const feedback = progressUpdateOutcomeMessage({ id: sendTo, name: metadata.orchestratorTarget }, message, outcome);
+                deps.reportProgressUpdateOutcome?.(feedback.from, feedback.message);
+              };
+              void sending.then(
+                async (result) => {
+                  if (result.delivered || result.queued === true) {
+                    await recordSent(result).catch(() => {});
+                    return;
+                  }
+                  const reasonText = result.reason ?? "Session may not exist or has disconnected.";
+                  report(undeliveredText("Message", metadata.orchestratorTarget, reasonText, outcomeUnknownResult(result)));
+                },
+                (error: unknown) => report(`Failed to send progress update: ${getErrorMessage(error)}`),
+              );
+              return {
+                content: [{
+                  type: "text",
+                  text: `Progress update sent to supervisor ${metadata.orchestratorTarget}${unverifiedNote}. Its session has not confirmed saving it yet; if it does not arrive as sent while this session is open, a message here says so.`,
+                }],
+                isError: false,
+                details: { delivered: false, pending: true },
+              };
+            }
+            if ("error" in answered) throw answered.error;
+            const { result } = answered;
+            // #4639: a supervisor without a live session that the broker queues for gets it when it is back.
+            const queued = result.queued === true;
+            if (!result.delivered && !queued) {
+              const errorText = result.reason ?? "Session may not exist or has disconnected.";
+              const unknown = outcomeUnknownResult(result);
+              return {
+                content: [{ type: "text", text: `${undeliveredText("Message", metadata.orchestratorTarget, errorText, unknown)}${unverifiedNote}` }],
+                isError: true,
+                details: { messageId: result.id, delivered: false, reason: result.reason, ...(unknown ? { outcome: "unknown" as const } : {}) },
+              };
+            }
+            await recordSent(result);
             return {
               content: [{
                 type: "text",
@@ -279,12 +361,18 @@ export function registerContactSupervisorTool(atomic: ExtensionAPI, deps: Contac
           // #4639: a question queued for a supervisor without a live session is asked when it is back; its reply ends
           // this wait as a delivered question's does.
           if (!sendResult.delivered && sendResult.queued !== true) {
-            const errorText = `${sendResult.reason ?? "Session may not exist or has disconnected."}${unverifiedNote}`;
-            wait.cancel(new Error(`Message to "${metadata.orchestratorTarget}" was not delivered: ${errorText}`));
+            const unknown = outcomeUnknownResult(sendResult);
+            const text = `${undeliveredText(
+              "Message",
+              metadata.orchestratorTarget,
+              sendResult.reason ?? "Session may not exist or has disconnected.",
+              unknown,
+            )}${unverifiedNote}`;
+            wait.cancel(new Error(text));
             return {
-              content: [{ type: "text", text: `Message to "${metadata.orchestratorTarget}" was not delivered: ${errorText}` }],
+              content: [{ type: "text", text }],
               isError: true,
-              details: { error: true },
+              details: { error: true, ...(unknown ? { outcome: "unknown" as const } : {}) },
             };
           }
           await atomic.appendEntry("intercom_sent", {

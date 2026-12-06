@@ -63,7 +63,7 @@ When a background task finishes or stops, Atomic adds one notice line to the lau
 
 Keep these completion rules in mind:
 
-- **Delivery.** Notices go only to the session that launched the task. Multiple tasks finishing together arrive in one batch and start one turn in an idle chat. After an interrupt, notices wait for your next message. When `subagent wait` already returned a subagent's result, its notice joins the chat without starting another turn, and `atomic -p` prints the answer, not a reply to the notice.
+- **Delivery.** Notices go only to the session that launched the task. Multiple tasks finishing together arrive in one batch and start one turn in an idle chat. After an interrupt, notices wait for your next message. When `subagent wait` already returned a subagent's result, its notice joins the chat without starting another turn, and `atomic -p` prints the answer, not a reply to the notice. If the session can't save a notice, Atomic tries again after 1 second, then waits twice as long after each further failure, up to 30 seconds.
 - **Two kinds of pause and stop.** Pressing `Esc` while viewing a subagent pauses only its active turn (`‖ paused` in yellow under **Working**; sending a message continues it). Calling `subagent({ action: "pause" | "quit", id })`, pressing `x` twice in `/tasks` or the agent panel, or pressing `Ctrl+X Ctrl+K` stops the subagent resumably (red `◯` stopped, showing **paused · awaiting resume** or **quit · awaiting resume**). Both stay resumable by messaging the subagent or calling `resume`.
 - **Resume IDs.** Expanding a completed, failed, paused, or quit subagent notice (`Ctrl+O`) displays `resume id <childId>`. Permanently cancelled subagents, released subagents, and shells have no resume ID.
 
@@ -115,13 +115,15 @@ Subagents can run background `bash` and `powershell` commands. Your main session
 - Running subagent shells nest directly beneath their subagent in the agent panel (`⧗ shell <command>`).
 - Press `Enter` on a nested shell to inspect its output in `/tasks` (`←` returns to the panel), or press `x` twice to stop only that shell.
 - A subagent can wait on and `kill` only its own shells. Your main session can wait on or stop them by task ID, or stop all background subagents and shells with `Ctrl+X Ctrl+K`.
+- A shell that finishes after its subagent stopped keeps its completion notice for the subagent's next run, also across an Atomic restart. Other subagents' notices don't wait for it.
 
 ## Background history searches {#background-history-searches}
 
 A `read` or `search` over `history://` uses the same 10-second default watch window and continues in the background as `history-N` for up to 2 minutes in all, across every `history://` URL the call names, then stops with a `continue with` URL for each URL it didn't finish. Each session allows up to **4** concurrent `history://` scans (separate from the 64-shell cap). Manage background history scans as follows:
 
-- Wait for a scan with `read({ action: "wait", id: "history-3" })` or the same call to `search`.
-- Stop a scan with `kill({ id: "history-3" })` (`Ctrl+X Ctrl+K` stops subagents and shells only, not history tasks).
+- Wait for a scan with `read({ action: "wait", id: "TASK_ID" })` or the same call to `search`, where `TASK_ID` is the scan's `history-N` task ID.
+- Stop a scan with `kill({ id: "TASK_ID" })` (`Ctrl+X Ctrl+K` stops subagents and shells only, not history tasks).
+- A wait or `kill` that names a history task the session doesn't have is refused. The error lists the session's history task IDs (running ones first, then recently finished ones) and the call to make with the newest.
 - History tasks don't appear in `/tasks` or the agent panel and emit no heartbeats (see [Slow history searches](/sessions#slow-history-searches)).
 
 ## The agent panel {#the-agent-panel}
@@ -215,6 +217,7 @@ Background tasks belong to the session that launched them and don't cross betwee
 - **Retention.** `/tasks` lists all of a session's active tasks and normally its **256** most recently finished tasks. When a finished task leaves the list, Atomic deletes its shell output file. Its completion notice stays in the conversation, and a subagent stays resumable with `resume`. Atomic removes finished tasks from the list as follows:
   - While a session has more than 256 finished tasks, Atomic removes the oldest finished task whose completion notice it has delivered. A task whose notice is still waiting stays, so it can outlast newer tasks.
   - While a session has more than **1,024** finished tasks, Atomic removes the oldest finished task even if its notice is still waiting.
+    A waiting notice still shows the shell's command and the last 8 KB of its output: Atomic reads them when the shell finishes and keeps them in memory until the notice is delivered. Past a fixed memory limit, shared by a session and its subagents, the shells that finished last keep nothing, and their notices read the task, which Atomic keeps longest. A notice replayed after a restart shows only how the shell ended.
   - After a session closes or reloads, it keeps its finished tasks only until another session closes or reloads.
 - **Cleanup details and SDK contracts.** For Linux cgroup v2 containment (`ATOMIC_TASK_CGROUP=0`), unconfirmed teardown timeouts, and SDK error types, see [Lifetime, retention, and process cleanup](/background-tasks/reference#lifetime-retention-and-cleanup).
 

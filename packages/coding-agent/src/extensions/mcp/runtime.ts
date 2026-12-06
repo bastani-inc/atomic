@@ -57,7 +57,13 @@ import type { McpResourceServer } from "./resources.js";
 import type { McpToolCaller } from "./tools.ts";
 
 export { McpServerLog } from "./log.ts";
-export { McpOAuthCredentialStore, McpSignInCancelledError, signInMcpServer } from "./oauth.ts";
+export {
+	describeSignOut,
+	McpOAuthCredentialStore,
+	McpSignInCancelledError,
+	signInMcpServer,
+	signOutMcpServer,
+} from "./oauth.ts";
 
 const STDERR_TAIL_CHARS = 2_000;
 /** Delays between attempts to connect to an HTTP server that failed with a transient error. */

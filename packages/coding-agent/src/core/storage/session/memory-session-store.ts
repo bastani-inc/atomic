@@ -215,13 +215,37 @@ export const SPILL_DIRECTORY_RETRY_MS = 60_000;
  * be created is asked for again no more than once every {@link SPILL_DIRECTORY_RETRY_MS}; releases meanwhile keep
  * their history in memory.
  */
+/**
+ * `pending`, or undefined as soon as `closing` aborts. Unlike a race with a promise that settles on close, it leaves
+ * nothing waiting on the store once it settles: a race left a reaction on that promise for every release until the
+ * store closed (#7111).
+ */
+function untilClosed<T>(pending: Promise<T>, closing: AbortSignal): Promise<T | undefined> {
+	if (closing.aborted) return Promise.resolve(undefined);
+	return new Promise<T | undefined>((resolve, reject) => {
+		const closed = () => resolve(undefined);
+		closing.addEventListener("abort", closed, { once: true });
+		pending.then(
+			(value) => {
+				closing.removeEventListener("abort", closed);
+				resolve(value);
+			},
+			(error: unknown) => {
+				closing.removeEventListener("abort", closed);
+				reject(error);
+			},
+		);
+	});
+}
+
 class SpillDirectory {
 	private current: Promise<SessionHistoryDirectory | undefined> | undefined;
 	/** The directory `current` created, once it has. */
 	private created: SessionHistoryDirectory | undefined;
-	/** Settles once the last handle has closed: a release still waiting for the directory then goes without it. */
-	private closed = Promise.withResolvers<undefined>();
-	/** Aborts once the last handle has closed: nothing then waits for the directory's creation. */
+	/**
+	 * Aborts once the last handle has closed: nothing then waits for the directory's creation, and a release still
+	 * waiting for it goes without it.
+	 */
 	private closing = new AbortController();
 	/** When the directory could not be created, while it is not. */
 	private refusedAt: number | undefined;
@@ -236,10 +260,7 @@ class SpillDirectory {
 	}
 
 	attach(): void {
-		if (this.handles === 0) {
-			this.closed = Promise.withResolvers();
-			this.closing = new AbortController();
-		}
+		if (this.handles === 0) this.closing = new AbortController();
 		this.handles += 1;
 	}
 
@@ -247,7 +268,6 @@ class SpillDirectory {
 	detach(): boolean {
 		this.handles -= 1;
 		if (this.handles > 0) return false;
-		this.closed.resolve(undefined);
 		this.closing.abort();
 		return true;
 	}
@@ -274,7 +294,7 @@ class SpillDirectory {
 				});
 			this.current = creating;
 		}
-		return Promise.race([this.closed.promise, this.current]);
+		return untilClosed(this.current, this.closing.signal);
 	}
 
 	nextFile(): number {

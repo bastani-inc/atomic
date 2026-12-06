@@ -1,8 +1,9 @@
 import { Type } from "@bastani/atomic-ai";
 import { Text } from "@bastani/atomic-tui";
-import { APP_NAME, getEnvValue } from "../../../config.js";
+import { getEnvValue } from "../../../config.js";
 import { renderDormantIntercomWakeMessage } from "../../../modes/interactive/components/dormant-builtin-messages.js";
 import type { SessionEntry } from "../../session-manager.ts";
+import type { WaitPolicy } from "../../tasks/contracts.js";
 import { observationWaitSchema, prepareObservationWait } from "../../tools/wait-args.js";
 import type { LazyBuiltinController, LazyBuiltinSpec } from "../lazy-builtin.js";
 import { isStaleExtensionContextError } from "../stale-context.ts";
@@ -51,17 +52,6 @@ const INTERCEPTED_BUS_EVENTS: readonly string[] = [
 ];
 
 const MANAGED_EVENTS: readonly string[] = ["session_recovery_restore", "session_recovery_replay"];
-
-const SUBAGENT_ENV_PREFIX = `${APP_NAME.toUpperCase()}_SUBAGENT_`;
-
-function readSubagentEnv(name: string): string | undefined {
-	const value = getEnvValue(`${SUBAGENT_ENV_PREFIX}${name}`)?.trim();
-	return value || undefined;
-}
-
-function hasSubagentIntercomEnv(): boolean {
-	return readSubagentEnv("ORCHESTRATOR_TARGET") !== undefined;
-}
 
 function startupJoinFromEnv(): boolean | undefined {
 	const value = getEnvValue(INTERCOM_JOIN_AT_STARTUP_ENV)?.trim().toLowerCase();
@@ -230,10 +220,10 @@ function prepareIntercomArguments<T>(args: unknown): T {
 	return prepareObservationWait(args, action === "ask" ? "ask wait" : "intercom wait");
 }
 
-const askWaitSchema = {
+const askWaitSchema = Type.Unsafe<WaitPolicy>({
 	...observationWaitSchema,
 	description: `For 'ask'. ${observationWaitSchema.description} The ask stays pending after a yield and its reply arrives later as a message.`,
-};
+});
 
 const askIdSchema = Type.String({
 	description:
@@ -564,8 +554,7 @@ export const intercomLazyBuiltinSpec: LazyBuiltinSpec = {
 	managedEvents: MANAGED_EVENTS,
 	interceptedBusEvents: INTERCEPTED_BUS_EVENTS,
 	register(atomic, controller) {
-		const inheritedDelegatedSessionName = readSubagentEnv("INTERCOM_SESSION_NAME");
-		let typedContactSupervisorRegistered = hasSubagentIntercomEnv();
+		let typedContactSupervisorRegistered = false;
 
 		const heavyReplyWaitMayDetach = (name: string, params: { action?: string; reason?: string }): boolean => {
 			const active = controller.active;
@@ -677,9 +666,6 @@ export const intercomLazyBuiltinSpec: LazyBuiltinSpec = {
 				await controller.activate(ctx);
 				return;
 			}
-			if (inheritedDelegatedSessionName && typeof atomic.setSessionName === "function") {
-				await atomic.setSessionName(inheritedDelegatedSessionName);
-			}
 			// A resumed session with existing Intercom history activates the lightweight wrapper so custom
 			// intercom_message cards and tool renderers have their rich components immediately.
 			try {
@@ -693,8 +679,6 @@ export const intercomLazyBuiltinSpec: LazyBuiltinSpec = {
 			if (
 				!controller.active &&
 				startupJoinFromEnv() !== false &&
-				!hasSubagentIntercomEnv() &&
-				!inheritedDelegatedSessionName &&
 				joinsIntercomAtStartup(ctx, () =>
 					typeof atomic.getActiveTools === "function" ? atomic.getActiveTools() : [],
 				)
@@ -861,24 +845,6 @@ export const intercomLazyBuiltinSpec: LazyBuiltinSpec = {
 			}
 			return registered;
 		});
-
-		if (hasSubagentIntercomEnv()) {
-			atomic.registerTool({
-				name: "contact_supervisor",
-				exposure: "model-only",
-				detachable: (params) =>
-					contactSupervisorCallMayDetach(params) && heavyReplyWaitMayDetach("contact_supervisor", params),
-				detachmentRequiresReady: true,
-				label: "Contact Supervisor",
-				description: CONTACT_SUPERVISOR_DESCRIPTION,
-				promptSnippet: CONTACT_SUPERVISOR_PROMPT_SNIPPET,
-				promptGuidelines: CONTACT_SUPERVISOR_PROMPT_GUIDELINES,
-				parameters: createContactSupervisorParameters(),
-				execute: (...args) => controller.executeTool("contact_supervisor", args),
-				renderCall: (...args) => renderCallFallback(controller, "contact_supervisor", args),
-				renderResult: (...args) => renderResultFallback(controller, "contact_supervisor", args),
-			});
-		}
 
 		atomic.registerShortcut("alt+m", {
 			description: "Open session intercom overlay",

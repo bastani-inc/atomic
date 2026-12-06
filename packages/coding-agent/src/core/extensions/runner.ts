@@ -1168,6 +1168,9 @@ export class ExtensionRunner {
 	): Promise<RunnerEmitResult<TEvent>> {
 		if (!admitted && event.type !== "session_shutdown" && !extensionWorkOpen(this.runtime))
 			return undefined as RunnerEmitResult<TEvent>;
+		// An event no extension handles, such as each streamed `message_update` with no listener, has nothing to run.
+		if (event.type !== "session_shutdown" && !this.hasHandlers(event.type))
+			return undefined as RunnerEmitResult<TEvent>;
 		const observerFailures: Error[] = [];
 		const dispatch = () =>
 			runGenericHandlers(

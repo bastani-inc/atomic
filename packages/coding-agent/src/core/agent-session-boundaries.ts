@@ -23,7 +23,12 @@ import {
 } from "./compaction/index.ts";
 import { uniquifyToolCallIds } from "./context-tool-pairing.js";
 import type { AgentActivityOutcome, BoundaryContextPreview, SessionBoundaryDraft } from "./extensions/index.js";
-import { convertToLlm, deferMessagesInterleavedWithToolBatch, repairOrphanToolResults } from "./messages.ts";
+import {
+	convertToLlm,
+	deferMessagesInterleavedWithToolBatch,
+	repairOrphanToolResults,
+	type ToolPairing,
+} from "./messages.ts";
 import type { SessionEntry, SessionManager } from "./session-manager.ts";
 
 type BoundaryKind = "turn_end" | "agent_before_settle";
@@ -35,11 +40,24 @@ type BoundaryKind = "turn_end" | "agent_before_settle";
  * transform; the durable transcript is never rewritten.
  */
 export function _projectFinalizedMessages(this: AgentSession): AgentMessage[] {
-	return finalizeProjectedMessages(this, projectSessionMessages(this), this._requestContextProjectionTransform);
+	const reuse =
+		this._requestContextProjectionTransform === undefined && this._contextProjectionTransform === undefined;
+	return finalizeProjectedMessages(
+		this,
+		projectSessionMessages(this, reuse),
+		this._requestContextProjectionTransform,
+		reuse ? this._requestToolPairing : undefined,
+	);
 }
 
-function projectSessionMessages(session: AgentSession): AgentMessage[] {
-	const projection = session.sessionManager.buildSessionProjection();
+/**
+ * The session's projected messages. With `reuse`, the request's own projection, whose cards and summaries stay the same
+ * objects from one request to the next. A session that hands its context to a projection transform it was given reads
+ * them anew: such a transform may change the messages it gets, and a change must not carry into the next request.
+ */
+function projectSessionMessages(session: AgentSession, reuse: boolean): AgentMessage[] {
+	const manager = session.sessionManager;
+	const projection = (reuse ? manager.buildRequestProjection?.() : undefined) ?? manager.buildSessionProjection();
 	for (const entry of projection.entries) {
 		for (const message of entry.messages) session._entryIdsByMessage.set(message, entry.sourceEntry.id);
 	}
@@ -58,11 +76,15 @@ export function finalizeProjectedMessages(
 	session: AgentSession,
 	messages: AgentMessage[],
 	requestTransform?: (messages: AgentMessage[]) => AgentMessage[],
+	pairing?: ToolPairing,
+	settled?: number,
 ): AgentMessage[] {
 	return finalizeMessages(messages, {
 		repairTrailing: !session.isStreaming,
 		inFlightToolCallIds: session._reissuedToolCallIds,
 		transform: requestTransform ?? sessionProjectionTransform(session),
+		pairing,
+		settled,
 	});
 }
 
@@ -77,25 +99,33 @@ interface FinalizeInputs {
 	readonly repairTrailing: boolean;
 	readonly inFlightToolCallIds: ReadonlySet<string>;
 	readonly transform: ((messages: AgentMessage[]) => AgentMessage[]) | undefined;
+	/** Resumes the previous call's pairing when the messages extend that call's. */
+	readonly pairing?: ToolPairing;
+	/** How many of the messages are saved, so not changed in place any more; the rest are paired again every time. */
+	readonly settled?: number;
 }
 
 function finalizeMessages(messages: AgentMessage[], inputs: FinalizeInputs): AgentMessage[] {
 	// Unique ids first: deferral and repair pair results with calls by id (#5056). While a run is active the loop owns
 	// pairing for the in-flight tool batch.
-	const repaired = repairOrphanToolResults(deferMessagesInterleavedWithToolBatch(uniquifyToolCallIds(messages)), {
-		repairTrailing: inputs.repairTrailing,
-		inFlightToolCallIds: inputs.inFlightToolCallIds,
-	});
+	const options = { repairTrailing: inputs.repairTrailing, inFlightToolCallIds: inputs.inFlightToolCallIds };
+	const repaired = inputs.pairing
+		? inputs.pairing.pair(messages, options, inputs.settled)
+		: repairOrphanToolResults(deferMessagesInterleavedWithToolBatch(uniquifyToolCallIds(messages)), options);
 	return inputs.transform ? inputs.transform(repaired) : repaired;
 }
 
 /** Refresh the public finalized transcript from the canonical session projection. */
 export function _refreshFinalizedContext(this: AgentSession): void {
 	const unpersisted = this.agent.state.messages.filter((message) => this._messagesAwaitingPersistence.has(message));
-	const projected = projectSessionMessages(this);
+	const reuse = this._contextProjectionTransform === undefined;
+	const projected = projectSessionMessages(this, reuse);
 	this.agent.state.messages = finalizeProjectedMessages(
 		this,
 		unpersisted.length === 0 ? projected : [...projected, ...unpersisted],
+		undefined,
+		reuse ? this._requestToolPairing : undefined,
+		projected.length,
 	);
 }
 

@@ -269,7 +269,7 @@ The following table lists the parameters accepted by `contact_supervisor`:
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `reason` | string | `"need_decision"` (blocking), `"interview_request"` (blocking structured questions), or `"progress_update"` (fire-and-forget). |
+| `reason` | string | `"need_decision"` (blocking), `"interview_request"` (blocking structured questions), or `"progress_update"` (expects no reply). |
 | `message` | string | Required for `progress_update`. Optional for `need_decision` (omitting it sends an empty question, so always pass a clear question) and optional note for `interview_request`. |
 | `interview` | object | Required for `interview_request`: `{ title?, description?, questions: [...] }`. |
 
@@ -279,11 +279,11 @@ The following table summarizes how each `reason` behaves:
 | --- | --- | --- |
 | `need_decision` | Waits inside the requesting subagent (up to 10 minutes) for the supervisor's correlated reply, then continues in that same subagent. | The subagent is blocked, uncertain, needs approval, or faces a product, API, or scope decision. |
 | `interview_request` | Waits inside the requesting subagent (up to 10 minutes) for structured answers from the supervisor, then continues in that same subagent. | The subagent needs multiple machine-readable answers in one exchange. |
-| `progress_update` | Fire-and-forget update to the supervisor. Returns immediately without waiting or disrupting siblings. Under multi-node routing, queues automatically (`queued: true`) if the supervisor has no live session and delivers when the supervisor reconnects. | Meaningful progress or unexpected discoveries change the plan. |
+| `progress_update` | Sends an update to the supervisor without waiting for a reply or disrupting siblings. The call waits at most about a second for the supervisor's session to confirm it saved the update. If the session confirms or refuses in that second, the result says so; otherwise the result says the update was sent and isn't confirmed yet, and the subagent goes on. If the update then doesn't arrive as sent while the subagent's session is still open, a message in the subagent's chat says so, quoting the update: refused, or outcome unknown, in which case it may still arrive, so don't send it again. The message is saved like any arriving one, so a restart before it shows still shows it once. Under multi-node routing, queues automatically (`queued: true`) if the supervisor has no live session and delivers when the supervisor reconnects. | Meaningful progress or unexpected discoveries change the plan. |
 
 Don't use `contact_supervisor` for routine completion handoffs; return the final subagent result normally. A parent's `subagent({ action: "wait", id })` call yields so the supervisor can reply without cancelling active or queued siblings. If the broker refused a subagent's supervisor authorization when it registered, `contact_supervisor` retries that authorization once on the next call.
 
-The following examples show a blocking decision request and a non-blocking progress update:
+The following examples show a blocking decision request and a progress update, which waits for no reply:
 
 ```typescript
 // Blocked subagent asks for guidance
@@ -294,7 +294,7 @@ contact_supervisor({
     "Should I treat 403 as a re-auth trigger or a hard failure?",
 });
 
-// Fire-and-forget progress update
+// Progress update: no reply expected
 contact_supervisor({
   reason: "progress_update",
   message:
@@ -367,7 +367,7 @@ The following table lists common messaging issues and how to resolve them:
 | --- | --- | --- |
 | A running Atomic session doesn't appear in `intercom list` | Print (`-p`), JSON, RPC, SDK, or untrusted-folder sessions connect on first use rather than at startup, or the session is in a different group. | Run `intercom({ action: "status" })` in that session and confirm both sessions share a group. |
 | Pattern `send` is refused with a match list | Name globs matching more than one session require `broadcast: true`. | Pick one exact target name, or resend with `broadcast: true`. |
-| Delivery returns an uncertain outcome (`outcome: "unknown"`) | The recipient didn't confirm saving within the receipt window. | Check with the recipient before sending again so you don't duplicate the message. |
+| A send, ask, reply, or `contact_supervisor` call says `outcome unknown, it may still arrive` (`outcome: "unknown"`) | The message may have reached its recipient: the recipient didn't confirm saving it within the receipt window, or an earlier attempt of it may have arrived. | Don't send it again yet: a new send is a new message, so the recipient could get it twice. Check with the recipient first. |
 | `Already waiting for a supervisor reply` | A subagent can hold only one blocking `contact_supervisor` wait at a time. | Wait for the open supervisor reply, or use `progress_update` / ordinary peer `intercom` calls instead. |
 | Message rejected as over 1 MiB or 8 MiB | Text exceeds 1 MiB or text plus attachments exceeds 8 MiB. | Write large payloads to a file and send its path instead. |
 

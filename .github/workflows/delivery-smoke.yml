@@ -1,0 +1,194 @@
+name: Delivery smoke
+
+# Builds the linux-x64 release archive the way test.yml's release-archive job does, runs the delivery smoke on the
+# archive's binary, and fails when a delivery or memory guarantee breaks: shell notices, steers and Intercom messages
+# arrive once and in order, the engine's memory stays flat, and history searches stay off the engine's own thread.
+# Runs nightly on main and on manual dispatch only, never as a pull request check. Not a required check.
+# See docs/ci.md ("Delivery smoke") and scripts/perf/delivery-smoke/README.md.
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+    inputs:
+      children:
+        description: Background subagents to keep running (1-200)
+        required: true
+        default: 20
+        type: number
+      minutes:
+        description: Length of the run in minutes (6-30)
+        required: true
+        default: 10
+        type: number
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    name: delivery-smoke (linux-x64)
+    if: github.repository == 'bastani-inc/atomic'
+    runs-on: namespace-profile-atomic-ci-linux-amd64-8x16;overrides.cache-tag=bastani-inc.atomic.ci.delivery-smoke.linux-amd64
+    # The release-archive build (1 to 3 minutes warm, up to about 15 on a cold native cache), setup, and the run with
+    # its import and teardown (the run's minutes plus about 1): a dispatched run of up to 30 minutes still finishes and
+    # publishes its verdict.
+    timeout-minutes: 60
+    steps:
+      # Checked before the build, so a dispatch the job can't finish fails at once. smoke.ts checks both again.
+      - name: Check the dispatch inputs
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          CHILDREN: ${{ inputs.children }}
+          MINUTES: ${{ inputs.minutes }}
+        run: |
+          if ! [[ "$CHILDREN" =~ ^[0-9]+$ ]] || (( CHILDREN < 1 || CHILDREN > 200 )); then
+            echo "::error::children must be a whole number from 1 to 200, not $CHILDREN"
+            exit 1
+          fi
+          if ! [[ "$MINUTES" =~ ^[0-9]+$ ]] || (( MINUTES < 6 || MINUTES > 30 )); then
+            echo "::error::minutes must be a whole number from 6 to 30 in CI, not $MINUTES: the job stops after 60 minutes, build included"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          lfs: true
+          fetch-depth: 0
+      - id: bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - name: Week for the native bindings cache key
+        id: week
+        shell: bash
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+      - name: Restore native bindings built from these sources
+        id: natives
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: packages/natives/native/*.node
+          key: atomic-natives-linux-x64-${{ steps.week.outputs.week }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
+      - id: rust
+        if: steps.natives.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        continue-on-error: true
+        timeout-minutes: 4
+        with:
+          toolchain: stable
+      - name: Retry Rust toolchain install
+        if: steps.rust.outcome == 'failure'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        timeout-minutes: 4
+        with:
+          toolchain: stable
+      - name: Configure Namespace dependency and Rust build cache
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
+        with:
+          spacectl-version: 0.12.3
+          cache: ${{ steps.natives.outputs.cache-hit == 'true' && 'npm' || 'npm,rust' }}
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+      - name: Build @bastani/atomic-schema and @bastani/atomic-telemetry
+        run: npm --workspace=@bastani/atomic-schema --workspace=@bastani/atomic-telemetry run build && npm --workspace=@bastani/atomic-schema --workspace=@bastani/atomic-telemetry run build:bundle
+      # The model catalogs from main's latest snapshot, as test.yml's model-data job restores them for pull requests;
+      # without a valid snapshot, from the upstream catalogs.
+      - name: Restore model data from main
+        id: model-data
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: packages/ai/src/providers/data
+          key: atomic-model-data-v1-${{ hashFiles('packages/ai/src/models.generated.ts', 'packages/ai/scripts/model-data.ts', 'packages/ai/scripts/generate-models.ts') }}-none
+          restore-keys: |
+            atomic-model-data-v1-${{ hashFiles('packages/ai/src/models.generated.ts', 'packages/ai/scripts/model-data.ts', 'packages/ai/scripts/generate-models.ts') }}-
+          enableCrossOsArchive: true
+      - name: Select the model data for this run
+        shell: bash
+        env:
+          MATCHED_KEY: ${{ steps.model-data.outputs.cache-matched-key }}
+        run: |
+          set -euo pipefail
+          if [ -n "$MATCHED_KEY" ] && node packages/ai/scripts/check-model-data.ts; then
+            echo "Using the restored model data snapshot $MATCHED_KEY"
+          else
+            echo "Hydrating from the upstream catalogs"
+            node packages/ai/scripts/generate-models.ts --strict --data-only
+            node packages/ai/scripts/check-model-data.ts
+          fi
+      - name: Build @bastani/atomic-ai
+        run: npm run build:offline --workspace=@bastani/atomic-ai && npm run build:bundle --workspace=@bastani/atomic-ai
+      - name: Build @bastani/atomic-tui, @bastani/atomic-agent-core and @bastani/atomic-codemode
+        run: npm --workspace=@bastani/atomic-tui --workspace=@bastani/atomic-agent-core --workspace=@bastani/atomic-codemode run build && npm --workspace=@bastani/atomic-tui --workspace=@bastani/atomic-agent-core run build:bundle
+      - name: Build @bastani/atomic package
+        working-directory: packages/coding-agent
+        run: npm run build:tsc && npm run build:assets
+      - name: Restore Bun compile target tarball
+        id: bun-target
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/bun-compile-target-tarballs
+          key: bun-compile-target-${{ steps.bun.outputs.bun-version }}-linux-x64
+      - name: Stage Bun compile target runtime
+        shell: bash
+        env:
+          BUN_INSTALL_CACHE_DIR: ${{ runner.temp }}/bun-compile-targets
+          TARBALL_DIR: ${{ runner.temp }}/bun-compile-target-tarballs
+        run: bun run scripts/prefetch-bun-compile-targets.ts "$TARBALL_DIR" linux-x64
+      - name: Restore Bun package cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/bun-compile-targets/*
+            !${{ runner.temp }}/bun-compile-targets/bun-*-v*
+          key: bun-packages-${{ steps.bun.outputs.bun-version }}-linux-x64-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            bun-packages-${{ steps.bun.outputs.bun-version }}-linux-x64-
+      - name: Build native release binary
+        shell: bash
+        env:
+          BUN_INSTALL_CACHE_DIR: ${{ runner.temp }}/bun-compile-targets
+        run: ./scripts/build-binaries.sh --skip-install --skip-package-build --offline-model-data --platform linux-x64
+      - name: Unpack the release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/delivery-smoke-binary"
+          mkdir -p "$RUNNER_TEMP/delivery-smoke-binary"
+          tar -xzf packages/coding-agent/binaries/atomic-linux-x64.tar.gz -C "$RUNNER_TEMP/delivery-smoke-binary"
+          "$RUNNER_TEMP/delivery-smoke-binary/atomic/atomic" --version
+      # Dispatch inputs reach the script only through the environment; smoke.ts refuses anything but a whole number in
+      # range. The nightly run uses the defaults.
+      - name: Run the delivery smoke
+        id: smoke
+        shell: bash
+        env:
+          CHILDREN: ${{ inputs.children || 20 }}
+          MINUTES: ${{ inputs.minutes || 10 }}
+        run: |
+          bun run scripts/perf/delivery-smoke/smoke.ts --bin "$RUNNER_TEMP/delivery-smoke-binary/atomic/atomic" \
+            --out "$RUNNER_TEMP/delivery-smoke-out" --children "$CHILDREN" --minutes "$MINUTES"
+      - name: Write the job summary
+        if: ${{ always() && steps.smoke.outcome != 'skipped' }}
+        shell: bash
+        run: |
+          if [ -f "$RUNNER_TEMP/delivery-smoke-out/summary.md" ]; then
+            cat "$RUNNER_TEMP/delivery-smoke-out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The delivery smoke stopped before it judged the run. See the step log and the delivery-smoke-out artifact." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload the smoke's records
+        if: ${{ always() && steps.smoke.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: delivery-smoke-out
+          path: ${{ runner.temp }}/delivery-smoke-out
+          if-no-files-found: warn
+          retention-days: 14

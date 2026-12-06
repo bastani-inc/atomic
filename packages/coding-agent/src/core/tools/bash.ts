@@ -49,7 +49,14 @@ import { ShellTimeoutError } from "./shell-errors.ts";
 import { addShellOutputPreview, formatTruncationNotice, rebuildShellWaitResult } from "./shell-task-render.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult } from "./truncate.ts";
-import { isPlainObject, observationWaitSchema, prepareWaitableToolInput, waitBudgetSchema } from "./wait-args.js";
+import {
+	isPlainObject,
+	observationWaitSchema,
+	prepareWaitableToolInput,
+	showsAsWait,
+	TASK_ID_PLACEHOLDER,
+	waitBudgetSchema,
+} from "./wait-args.js";
 
 const STRUCTURED_OUTPUT_MAX_BYTES = 1024 * 1024;
 const bashOutputSchema = Type.Object({
@@ -70,7 +77,10 @@ const envSchema = Type.Unsafe<Record<string, string>>({
 });
 const bashBaseSchema = Type.Object(
 	{
-		command: Type.String({ description: 'Shell command to execute. Required unless action is "wait".' }),
+		command: Type.String({
+			description:
+				'Shell command to execute; required to run one. Leave it out only to wait for a command that continued in the background (action "wait").',
+		}),
 		env: Type.Optional(envSchema),
 		timeout: Type.Optional(
 			Type.Number({
@@ -102,15 +112,16 @@ const bashSchema = Type.Unsafe<ShellCommandInput | ShellWaitInput>({
 			type: "string",
 			enum: ["wait"],
 			description:
-				'Set to "wait" to observe a command that continued in the background instead of running one. A wait takes only action, id and budgetMs: leave out command, timeout, wait, cwd, env, pty and heartbeatMs.',
+				'Leave out (or null) to run a command. Set to "wait" only to observe a command that continued in the background and returned a task ID; a wait reads only id and budgetMs.',
 		},
 		id: {
 			type: "string",
-			description: 'Required with action "wait": the task ID a background command returned, such as task-1-0-2.',
+			description:
+				'Only with action "wait": the task ID a background command returned (it starts with task-). Leave out (or null) otherwise.',
 		},
 		budgetMs: {
 			...waitBudgetSchema,
-			description: `With action "wait" only, in place of wait and timeout. ${waitBudgetSchema.description}`,
+			description: `Only with action "wait", in place of wait and timeout; leave out (or null) otherwise. ${waitBudgetSchema.description}`,
 		},
 	},
 	required: [],
@@ -121,12 +132,13 @@ export type ShellToolName = "bash" | "powershell";
 
 export function createShellInputPreparer(toolName: ShellToolName): (args: unknown) => BashToolInput {
 	const spec = {
+		toolName,
 		requiredKey: "command",
 		optionalCallKeys: shellOptionalCallKeys,
 		waitLabel: "shell wait",
 		callLabel: "shell command",
 		waitPolicyLabel: `${toolName} wait`,
-		exampleTaskId: "task-1-0-2",
+		exampleTaskId: TASK_ID_PLACEHOLDER,
 		waitTarget: "a command that continued in the background",
 		otherWaits: "Wait for a subagent with subagent, and for a background history:// read or search with that tool.",
 	};
@@ -403,7 +415,8 @@ function formatBashCall(
 	args: { command?: string; timeout?: number | null; action?: string | null; id?: string | null } | undefined,
 	prompt: string,
 ): string {
-	if (args?.action === "wait") return theme.fg("toolTitle", theme.bold(`${prompt} wait ${str(args.id) || "..."}`));
+	if (showsAsWait(args, "command"))
+		return theme.fg("toolTitle", theme.bold(`${prompt} wait ${str(args?.id) || "..."}`));
 	const command = str(args?.command);
 	const timeout = typeof args?.timeout === "number" ? args.timeout : undefined;
 	const timeoutSuffix = timeout !== undefined ? theme.fg("muted", ` (timeout ${timeout}s)`) : "";
@@ -768,7 +781,7 @@ export function createBashToolDefinition(
 			const timerText = toolTimerText(context, options.isPartial, finalLabel);
 			const component = (context.lastComponent as Container | undefined) ?? new Container();
 			const waited =
-				context.args.action === "wait" &&
+				showsAsWait(context.args, "command") &&
 				rebuildShellWaitResult(component, result, options, {
 					showImages: context.showImages,
 					isError: context.isError,

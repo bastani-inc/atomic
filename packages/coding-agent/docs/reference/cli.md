@@ -124,7 +124,7 @@ The following flags choose which session to open and where sessions are stored:
 | Option | Description |
 | --- | --- |
 | `-c`, `--continue` | Continue in the current directory, preferring a session with messages, a name, or a summary over a newer empty session. Start a new session if none exists. |
-| `-r`, `--resume` | Browse and select a session (cancelling prints `No session selected` and exits `0`; renaming is available in interactive `/resume`, not in `atomic -r`) |
+| `-r`, `--resume` | Browse and select a session (cancelling prints `No session selected` and exits `0`; renaming is available in interactive `/resume`, not in `atomic -r`). Needs a terminal: without one, it exits `2` and suggests `--continue` or `--session` |
 | `--session <id\|prefix>` | Open by exact ID or unique 8-hex UUID prefix in its working directory. If it matches only another directory, Atomic offers to fork it here. Exits `75` if another live process holds the session open ([When the session is already open](/guides/resume-on-any-machine#when-the-session-is-already-open)) |
 | `--import <file>` | Import an exported JSONL session into session storage |
 | `--session-id <id>` | Use an exact project session ID; warns and creates it when missing |
@@ -277,11 +277,55 @@ Use these commands to manage [Atomic packages](/packages), such as extensions an
 ```bash
 atomic install <source>          # Install a package
 atomic remove <source>           # Remove a package (uninstall is an alias)
-atomic list                      # List installed packages
+atomic list [--json]             # List installed packages
 atomic config                    # Choose which resources to use
 ```
 
-Use `--local` (`-l`) with `install` or `remove` to change only this project's packages, or with `config` to open project settings first. Package commands ask whether to trust an untrusted project's settings when run in an interactive terminal and the project has settings that require trust. Pass `--approve` (`-a`) to trust them for the command or `--no-approve` (`-na`) to ignore them. `install --local`, `remove --local`, and `config --local` exit `1` if the project is not trusted.
+Use `--local` (`-l`) with `install` or `remove` to change only this project's packages, or with `config` to open project settings first. Package commands ask whether to trust an untrusted project's settings when run in an interactive terminal and the project has settings that require trust. Pass `--approve` (`-a`) to trust them for the command or `--no-approve` (`-na`) to ignore them. `install --local`, `remove --local`, and `config --local` exit `1` if the project is not trusted. `atomic config` opens an interactive picker, so it needs a terminal: without one, it exits `2` and names the settings to edit instead.
+
+### List packages as JSON
+
+`atomic list --json` prints the installed packages as one JSON object, user packages first, then project packages. A project's packages appear only when the project is trusted, as in the text listing. For example:
+
+```json
+{
+  "packages": [
+    {
+      "source": "npm:@scope/atomic-tools",
+      "scope": "user",
+      "filtered": false,
+      "installedPath": "/home/user/.atomic/agent/npm/node_modules/@scope/atomic-tools"
+    },
+    {
+      "source": "git:github.com/org/repo@v1",
+      "scope": "project",
+      "filtered": true,
+      "installedPath": null
+    }
+  ]
+}
+```
+
+The following table describes each field of a package:
+
+| Field | Description |
+| --- | --- |
+| `source` | The source as your settings list it, the same text `atomic remove` and `atomic update` take. |
+| `scope` | `user` for `~/.atomic/agent/settings.json`, or `project` for `.atomic/settings.json`. |
+| `filtered` | `true` when the settings entry is an object that picks which of the package's resources load; `false` otherwise. |
+| `installedPath` | The folder the package is installed in, or `null` when it isn't installed yet. |
+
+With no packages installed, `packages` is an empty array.
+
+### Package command exit codes
+
+The following table lists the exit codes of `install`, `remove`, `update`, `list`, and `config`:
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | The command succeeded. |
+| `1` | The command failed, or the project isn't trusted for a project-local change. |
+| `2` | An option or argument was invalid or missing, or `atomic config` has no terminal. Nothing was read or changed. |
 
 ### Update Atomic and packages
 
@@ -339,7 +383,11 @@ Passing `--help` or `-h` to `atomic auth` or any `auth` subcommand (before `--` 
 
 `atomic auth login` does not load extensions. For extension-registered providers (including bundled [`llama.cpp`](/llama-cpp)), sign in inside an interactive session with `/login <provider>`.
 
-`<provider>` accepts a provider ID or display name such as `openai` or `OpenAI`. An ambiguous name is rejected with the matching IDs; an exact provider ID always matches. After sign-in, Atomic refreshes that provider's model catalog (15-second timeout; if it fails or is interrupted with `Ctrl+C`, the login stays saved and refreshes on next start). `atomic auth login` exits `1` when run without an interactive terminal, when `--api-key` is passed for an OAuth-only provider, or when the provider uses ambient credentials configured outside Atomic (such as Bedrock or Vertex).
+`<provider>` accepts a provider ID or display name such as `openai` or `OpenAI`. An ambiguous name is rejected with the matching IDs; an exact provider ID always matches. After sign-in, Atomic refreshes that provider's model catalog (15-second timeout; if it fails or is interrupted with `Ctrl+C`, the login stays saved and refreshes on next start). `atomic auth login` exits `1`, with or without a terminal, when `--api-key` is passed for an OAuth-only provider, or when the provider has no sign-in to run and is configured outside Atomic, such as `openai-images`, which reads `OPENAI_API_KEY`. Otherwise, without an interactive terminal it exits `2` and says what to do instead:
+
+- For a provider with a known API key variable, it names the variable to set, such as `OPENAI_API_KEY` for `openai`, and links to the [table of each provider's variable](/providers#environment-variables-or-auth-file).
+- For a provider with no known API key variable, such as `openai-codex`, which signs in only with an account, it tells you to run the command in a terminal.
+- In a process that started before an update replaced Atomic's files, it can't look up the variable, so it links to that table instead.
 
 The following flags change how `atomic auth login` signs in:
 
@@ -446,7 +494,7 @@ The following table describes each subcommand:
 | `remove <server>` | Remove a server entry from `mcp.json`. For a server that a package declares, exits `1` and names the package to remove, or the `mcp.json` entry that would take its place |
 | `list` | Connect to enabled servers, including those that installed packages declare, and print state, tools, and errors (exits `1` on config or connection failure) |
 | `login <server>` | Sign in to an OAuth HTTP server through the browser (or paste the final redirect URL in an interactive terminal when the browser cannot reach the local callback port). Refuses servers backed by `auth.provider` (use `atomic auth login <provider>` instead) and rejects `-l`/`--local` if the server is defined globally |
-| `logout <server>` | Delete stored OAuth credentials for the server |
+| `logout <server>` | Revoke the server's OAuth sign-in at its authorization server when that server advertises token revocation (RFC 7009), then delete the stored credentials. Exits `0` once they're deleted; when the sign-in couldn't be revoked, prints why and how to end it on standard error (see [Sign out of an MCP server](/mcp-servers#sign-out-of-an-mcp-server)) |
 
 The following table lists the options and the subcommands that take them:
 
@@ -482,6 +530,7 @@ atomic storage migrate [--db <url> [--password-file <path> | --token-file <path>
 atomic storage search-session <sqlite-file> <session-id> <pattern> [cursor]
 atomic storage export <dir> [--sessions] [--limit <n>] [--since <time>] [--storage <json> | --storage-file <path>]
 atomic storage import <dir> [--sessions] [--storage <json> | --storage-file <path>]
+atomic storage index [status] [--json] [--storage <json> | --storage-file <path>]  # History search index coverage
 atomic team status [--json]                                          # Profile in effect plus the storage report
 atomic intercom status                                               # This machine's Intercom broker and multi-node state
 atomic intercom restart                                              # Replace the broker so it reads the current selection
@@ -489,6 +538,8 @@ atomic intercom upgrade                                              # Replace a
 ```
 
 ### Storage commands
+
+Every `atomic storage` command exits `2` on a usage mistake, such as an unknown command or option, or a missing or malformed argument, after it prints what is wrong. A storage setting in the arguments that is not valid, such as a URL with a password in it, exits `1`, as other failures do.
 
 The storage subcommands do the following:
 
@@ -502,6 +553,9 @@ The storage subcommands do the following:
 - **`atomic storage export <dir>` and `atomic storage import <dir>`:** Export writes sessions to `<dir>/sessions/<sessionId>.jsonl` (compatible with `atomic --import`), skipping identical files and deleting nothing; `--limit <n>` requires a positive integer (`>= 1`) and exports the `n` most recently modified sessions, while `--since <time>` requires a parseable date or timestamp (such as `2026-11-01` or `2026-11-01T09:30:00Z`). Import validates every file in `<dir>/sessions` before writing, then adds new sessions and newer entries for existing sessions; partial failures list what was and was not written so you can rerun safely.
   - `--sessions` is an optional no-op compatibility flag (both commands always transfer sessions).
   - **Both** `export` and `import` refuse in-memory storage, and **both** refuse a selected shared PostgreSQL database unless you explicitly target it with `--storage <json>` or `--storage-file <path>`.
+- **`atomic storage index [status] [--json] [--storage <json> | --storage-file <path>]`:** Shows how much of your history the [history search index](/sessions#history-search-index) covers, or indexes the rest, in the selected store or the one that `--storage` or `--storage-file` names (local SQLite or shared PostgreSQL). Counts include only sessions with more than one entry, because a search reads a one-entry session directly. JSONL and in-memory storage keep no index, so both forms say so and exit `0`.
+  - `atomic storage index status` prints the coverage, for example `Search index: 348 of 71,201 sessions complete, 2,060,590 of 19,036,033 entries indexed (10.8%).`, and whether an interactive Atomic session holds the store's lease to index the rest right now. With `--json` it prints `{"index": true, "sessions", "completeSessions", "entries", "indexedEntries", "percent", "backgroundIndexing"}`, where `backgroundIndexing` is `running`, `paused` (the session that catches up waits for its own saves to stop, as it does while it runs many subagents), or `idle` (`unknown` for a custom store whose index keeps no lease).
+  - `atomic storage index` indexes every session the index does not cover yet, the most recently modified first, then prints what it indexed and the coverage. Progress goes to stderr after a write, at most once every 10 seconds. Sessions stay readable and writable while it runs. Ctrl+C stops it after the write in progress and exits `130`; what it indexed stays, and the next run goes on from there. Interactive sessions index what they save as they save it; sessions run with `atomic -p`, RPC or the SDK are indexed by an interactive session's catch-up, or by this command. It exits `1` when a session could not be indexed (it names the session on stderr and goes on with the others). With `--json` it prints `{"index": true, "indexedSessions", "indexedEntries", "stopped", "failedSessions", "coverage"}`.
 
 <Note>
 **libSQL:** Atomic 0.10.11 and later don't support libSQL (`libsql://`, `https://`, `http://`, `wss://`, `ws://`, or `file:` URLs in `storage join`). Passing a libSQL URL to `storage join`, or running `atomic team join` or `atomic team leave`, exits `1`. See [Moving off libSQL](/storage#moving-off-libsql).

@@ -148,6 +148,7 @@ async function openEveryStore(scope: PostgresScope, prefix: string): Promise<voi
 	await seedLegacyWorkflowTables(database, { prefix });
 	const sessions = await SqlSessionStore.open(database, { prefix });
 	await sessions.prepareChatRecords();
+	await sessions.prepareSessionPages();
 	await new UsageObservationStore(database, prefix).initialize();
 	await sessions.close();
 	await ensureForkStagingTable(database, postgresDialect, `${prefix}session_fork_staging`);

@@ -1,6 +1,6 @@
 import { forwardReleaseObservation } from "./broker/released-child-receipts.js";
 import { reportOwnedIntercomDiagnostic } from "./diagnostics.js";
-import { APP_NAME, type ExtensionAPI, type ExtensionContext, getEnvValue, type SessionStartEvent, type ToolDefinition } from "@bastani/atomic";
+import type { ExtensionAPI, ExtensionContext, SessionStartEvent, ToolDefinition } from "@bastani/atomic";
 import { prepareIntercomArguments } from "./intercom-arguments.js";
 import { getExtensionContextOwner } from "./context-owner.js";
 import { renderContactSupervisorCall, renderIntercomCall, renderIntercomToolResult } from "./result-renderers.js";
@@ -188,17 +188,6 @@ interface SupervisorAuthorizationRequest {
 
 const SUBAGENT_RESULT_INTERCOM_EVENT = "subagent:result-intercom";
 
-const SUBAGENT_ENV_PREFIX = `${APP_NAME.toUpperCase()}_SUBAGENT_`;
-
-function readSubagentEnv(name: string): string | undefined {
-	const value = getEnvValue(`${SUBAGENT_ENV_PREFIX}${name}`)?.trim();
-	return value || undefined;
-}
-
-function hasSubagentIntercomEnv(): boolean {
-	return readSubagentEnv("ORCHESTRATOR_TARGET") !== undefined;
-}
-
 function createSyntheticSessionStartEvent(): SessionStartEvent {
 	return { type: "session_start", reason: "startup" };
 }
@@ -298,7 +287,6 @@ class BrokerOutage {
 }
 
 export default function intercom(atomic: ExtensionAPI, options: LightweightIntercomOptions = {}) {
-  const inheritedDelegatedSessionName = readSubagentEnv("INTERCOM_SESSION_NAME");
   let heavyAttempt: HeavyAttempt | null = null;
   let loadedHeavy: IntercomHeavyHandle | null = null;
   const heavyReplyWaitMayDetach = (name: string, params: { action?: string; reason?: string }): boolean => {
@@ -511,7 +499,7 @@ export default function intercom(atomic: ExtensionAPI, options: LightweightInter
 		}
 		if (current()) startup?.enterStep("creating-session");
 	}
-  let typedContactSupervisorRegistered = hasSubagentIntercomEnv();
+  let typedContactSupervisorRegistered = false;
   const activateTypedContactSupervisor = (): void => {
     const activeTools = atomic.getActiveTools();
     if (!activeTools.includes("contact_supervisor")) atomic.setActiveTools([...activeTools, "contact_supervisor"]);
@@ -610,8 +598,6 @@ export default function intercom(atomic: ExtensionAPI, options: LightweightInter
     if (typedIdentity) {
       if (typedIdentity.sessionName && typeof atomic.setSessionName === "function") await atomic.setSessionName(typedIdentity.sessionName);
       registerTypedContactSupervisor();
-    } else if (inheritedDelegatedSessionName && typeof atomic.setSessionName === "function") {
-      await atomic.setSessionName(inheritedDelegatedSessionName);
     }
     if (activeLease.retired) activeLease = createLifecycleLease<ShutdownSnapshot>(nextLeaseId++, activeLease.cleanupBarrier);
     const lease = activeLease;
@@ -632,8 +618,6 @@ export default function intercom(atomic: ExtensionAPI, options: LightweightInter
     if (loadedHeavy) await ensureSessionStartReplayed(loadedHeavy.heavy, lease);
     if (
       startupJoinFromEnv() !== false &&
-      !hasSubagentIntercomEnv() &&
-      !inheritedDelegatedSessionName &&
       joinsIntercomAtStartup(ctx, () => (typeof atomic.getActiveTools === "function" ? atomic.getActiveTools() : []))
     ) {
       scheduleStartupJoin(ctx, lease, generation);
@@ -1025,22 +1009,6 @@ export default function intercom(atomic: ExtensionAPI, options: LightweightInter
 		}
 		return registered;
 	});
-	if (hasSubagentIntercomEnv()) {
-		atomic.registerTool({
-			name: "contact_supervisor",
-			exposure: "model-only",
-			detachable: (params) => contactSupervisorCallMayDetach(params) && heavyReplyWaitMayDetach("contact_supervisor", params),
-			detachmentRequiresReady: true,
-			label: "Contact Supervisor",
-			description: CONTACT_SUPERVISOR_TOOL_DESCRIPTION,
-			promptSnippet: CONTACT_SUPERVISOR_TOOL_PROMPT_SNIPPET,
-			promptGuidelines: CONTACT_SUPERVISOR_TOOL_PROMPT_GUIDELINES,
-			parameters: createContactSupervisorToolParameters(),
-			execute: (...args) => executeHeavyTool(loadHeavy, "contact_supervisor", args),
-			renderResult: (...args) => renderHeavyToolResult(loadedHeavy?.heavy ?? null, "contact_supervisor", args),
-			renderCall: renderContactSupervisorCall,
-		});
-	}
 
 	atomic.registerCommand("intercom", {
 		description: "Open session intercom overlay",

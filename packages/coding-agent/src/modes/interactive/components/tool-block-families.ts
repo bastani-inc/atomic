@@ -22,6 +22,7 @@ import {
 } from "../../../core/tools/todos-model.ts";
 import type { TodoFrontMatter, TodoRecord, TodoToolDetails } from "../../../core/tools/todos-types.ts";
 import type { TruncationResult } from "../../../core/tools/truncate.ts";
+import { isHistoryTaskId, showsAsWait } from "../../../core/tools/wait-args.js";
 import { getCwdRelativePath, resolvePath, shortenHomePath } from "../../../utils/paths.ts";
 import { singleLineDisplayText, terminalDisplayText } from "../../../utils/terminal-text.ts";
 import { type CodeHighlighter, getLanguageFromPath, highlightCode, type Theme, theme } from "../theme/theme.js";
@@ -476,9 +477,14 @@ function shortReadErrorReason(text: string, details: Record<string, unknown> | u
  * A `read` or `search` that waits on a background history task, or whose call went on as one: a Wait block for the
  * former, and a block that names the running task for the latter. Any other call returns `undefined`.
  */
-function presentHistoryTask(input: BuiltinToolBlockInput, title: string): BuiltinToolBlockPresentation | undefined {
+function presentHistoryTask(
+	input: BuiltinToolBlockInput,
+	title: string,
+	requiredKey: "path" | "pattern",
+): BuiltinToolBlockPresentation | undefined {
 	const argsRecord = asRecord(input.args);
-	const waiting = argsRecord?.action === "wait";
+	// A call shows as a wait only when the tool reads it as one, not whenever it carries `action: "wait"` (#7188).
+	const waiting = showsAsWait(argsRecord, requiredKey, isHistoryTaskId);
 	const task = asRecord(asRecord(input.result?.details)?.historyTask);
 	if (!waiting && task === undefined) return undefined;
 	const blockTitle = waiting ? "Wait" : title;
@@ -508,7 +514,7 @@ function presentHistoryTask(input: BuiltinToolBlockInput, title: string): Builti
 }
 
 function presentRead(input: BuiltinToolBlockInput): BuiltinToolBlockPresentation {
-	const historyTask = presentHistoryTask(input, "Read");
+	const historyTask = presentHistoryTask(input, "Read", "path");
 	if (historyTask) return historyTask;
 	const activeTheme = input.theme ?? theme;
 	const argsRecord = asRecord(input.args);
@@ -663,7 +669,7 @@ function parseSearchRows(rawText: string): { rows: string[]; matchCount: number;
 }
 
 function presentSearch(input: BuiltinToolBlockInput): BuiltinToolBlockPresentation {
-	const historyTask = presentHistoryTask(input, "Search");
+	const historyTask = presentHistoryTask(input, "Search", "pattern");
 	if (historyTask) return historyTask;
 	const argsRecord = asRecord(input.args);
 	const display = formatSearchArgs(argsRecord, input.cwd);
@@ -1194,7 +1200,7 @@ function classifySettledBashResult(input: BuiltinToolBlockInput, rawText: string
 
 function presentBash(input: BuiltinToolBlockInput): BuiltinToolBlockPresentation {
 	const argsRecord = asRecord(input.args);
-	if (argsRecord?.action === "wait") {
+	if (showsAsWait(argsRecord, "command")) {
 		return presentWait(input);
 	}
 

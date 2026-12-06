@@ -273,9 +273,25 @@ When `query.seqs` is provided, return only entries at those sequence numbers so 
 | `openMarkers` (`SessionOpenMarkerStore`) | Cross-host open-session tracking (`put`, `remove`, `list`) for delete protection and upgrade gating; falls back to local agent-dir files when omitted. |
 | `chatRecords` | Reader-only chat metadata (such as subagent child records) stored outside the conversation tree. |
 | `searchIndex` (`SessionSearchIndex`) | Indexed full-text search backing `history://` queries. |
+| `listPage(query)` (`SessionPageQuery` → `SessionPage \| undefined`) | One page of non-internal sessions, latest activity first, after a position or at an offset, with the total in scope; with `match`, only the sessions that may hold a match. Resolve `undefined` when you can't order a scope that way: `history://sessions` then lists the scope with `list`. Without `listPage`, it lists every session of the scope on each call. |
+| `matchSessions(sessionIds, match, signal?)` (→ `Map<string, SessionMatchVerdict> \| undefined`) | What your search index tells of each named session you hold: `{ mayMatch, indexed }`. `mayMatch: false` lets a search pass the session over; a session you leave out of the map, such as one you don't hold, is searched; `undefined` means you can't tell, and every session is searched. A search for a pattern with literals the index can use (not a multi-line pattern) asks it whenever it doesn't page a scope of more than 2,048 sessions with `listPage`. |
 | `createFork(header, entries, source, location?)` | Optimized or receipt-preserving fork creation (return `undefined` to fall back to standard copying). |
 | `updateHeader(header, options)` | Update session header metadata in place (rotates `epoch`) without rewriting entries. |
 | `releaseSession(sessionId)` | Advisory hint that no live handle holds the session, allowing in-memory stores to spill history to disk until reopened. |
+
+#### Search index catch-up hooks
+
+A `searchIndex` can also implement these optional methods. Together they let interactive sessions index what they save, catch up the sessions that the index doesn't cover yet in the background, and let `atomic storage index` report and finish the work. Each one enables one part; the table says what happens without it.
+
+| Method | Purpose | When omitted |
+| --- | --- | --- |
+| `backlog(format, page?)` | One page of the sessions whose index doesn't reach their last entry, in id order. | Nothing is caught up in the background, and `atomic storage index` and `atomic storage index status` say that the store keeps no search index. |
+| `summary(format)` | How many sessions and entries the index covers. | `atomic storage index` and `atomic storage index status` say that the store keeps no search index. |
+| `watchWrites(watcher)` | Tells the watcher of each committed write and of the store closing. | Entries aren't indexed as they're saved. |
+| `claimBackfill(holder, ttlMs)`, `renewBackfill(holder, ttlMs)`, `releaseBackfill(holder)` | A lease that lets one process at a time, across every process sharing the store, catch up the index. Each index write checks the lease in its own transaction. | No background catch-up runs. |
+| `backfillLeased()` | Whether a process holds the lease now. | Status reports `backgroundIndexing: "unknown"`. |
+| `markBackfillPaused(holder, paused, ttlMs)` | Records, only while `holder` holds the live lease, that its catch-up waits for its session to stop saving, or with `paused` false removes its own record. | The catch-up still waits, but status reports it as `running`. |
+| `backfillPaused()` | Whether the holder of the live lease recorded a pause. | Status reports `running` for a held lease, never `paused`. |
 
 #### Optional fast-path read hooks
 
