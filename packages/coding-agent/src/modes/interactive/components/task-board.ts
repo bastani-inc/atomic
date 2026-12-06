@@ -5,6 +5,7 @@ import type { TaskRecord } from "../../../core/tasks/contracts.js";
 import { shownSpanMs, taskClockOf, taskClockRunning } from "../../../core/tasks/live-elapsed.js";
 import { isTaskTurnInterrupted } from "../../../core/tasks/owner-store.js";
 import { formatTokenCount } from "../../../utils/token-count.ts";
+import { colorEnvironment } from "../theme/color-utils.ts";
 import { getGlobalTheme } from "../theme/global-theme.ts";
 import { theme } from "../theme/theme.js";
 import { AGENT_PANEL_MODEL_MIN_WIDTH, formatPanelElapsed, panelModelText } from "./agent-panel.ts";
@@ -301,6 +302,7 @@ export class BoardRowCache {
 	private readonly drawn = new Map<string, { readonly key: string; readonly line: string }>();
 	private readonly used = new Set<string>();
 	private theme: unknown;
+	private environment: unknown;
 	/** The look of the row drawn last: a list draws each row twice in a row, as it looks and under the cursor. */
 	private last?: { readonly row: TaskBoardRow; readonly look: BoardRowLook };
 
@@ -311,11 +313,13 @@ export class BoardRowCache {
 		width: number,
 		model?: { readonly column: number; readonly cell: BoardRowModel },
 	): string {
-		// Colours are the theme's: a theme switch draws every row again.
+		// Colours are the theme's palette for the colour environment: a switch of either draws every row again.
 		const current = getGlobalTheme();
-		if (current !== this.theme) {
+		const environment = colorEnvironment();
+		if (current !== this.theme || environment !== this.environment) {
 			this.drawn.clear();
 			this.theme = current;
+			this.environment = environment;
 		}
 		const look = this.last?.row === row ? this.last.look : boardRowLook(row);
 		this.last = { row, look };

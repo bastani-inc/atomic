@@ -6,22 +6,27 @@ import {
 	renderBoardListRow,
 	type TaskBoardRow,
 } from "../../packages/coding-agent/src/modes/interactive/components/task-board.ts";
-import { initTheme } from "../../packages/coding-agent/src/modes/interactive/theme/theme.ts";
+import { initTheme, refreshColorEnvironment } from "../../packages/coding-agent/src/modes/interactive/theme/theme.ts";
 import { taskRecord } from "../helpers/task-record.ts";
 
 // A list that draws many rows each frame (the `/tasks` list its host scrolls) draws a row again only when it would draw
 // differently: whatever changes, the cached row is the row the list would draw now.
 
 let noColor: string | undefined;
+let forceColor: string | undefined;
 
 beforeEach(() => {
 	noColor = process.env.NO_COLOR;
+	forceColor = process.env.FORCE_COLOR;
 	initTheme("dark");
 });
 
 afterEach(() => {
 	if (noColor === undefined) delete process.env.NO_COLOR;
 	else process.env.NO_COLOR = noColor;
+	if (forceColor === undefined) delete process.env.FORCE_COLOR;
+	else process.env.FORCE_COLOR = forceColor;
+	refreshColorEnvironment();
 	initTheme("dark");
 });
 
@@ -144,6 +149,12 @@ test("a cached board row is always the row the list would draw now, whichever on
 			else delete process.env.NO_COLOR;
 		},
 		() => initTheme(pick(random, ["dark", "light"])),
+		// The same theme repaints its palette for another colour environment.
+		() => {
+			if (process.env.FORCE_COLOR === undefined) process.env.FORCE_COLOR = "1";
+			else delete process.env.FORCE_COLOR;
+			refreshColorEnvironment();
+		},
 	];
 	for (let step = 0; step < 3_000; step++) {
 		pick(random, changes)();
