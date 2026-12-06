@@ -10,6 +10,7 @@ The repository has the following workflows:
 - [Cancel closed pull request runs](../.github/workflows/cancel-closed-pr-runs.yml) runs when a pull request closes, including after a merge. The `cancel` job stops queued and running `test.yml` runs for that PR without checking out its code.
 - [CodeQL](../.github/workflows/codeql.yml) runs once a week and on manual dispatch, not on pull requests. The `analyze` job runs the `security-and-quality` query suite across GitHub Actions, JavaScript and TypeScript, Python, and Rust. Keep both GitHub's CodeQL default setup and GitHub Code Quality default setup disabled so neither runs dynamic scans on pull requests or conflicts with this workflow's uploads.
 - [macOS tests](../.github/workflows/macos-tests.yml) runs selected root, coding-agent or native test files on a branch a maintainer dispatches. It is not a required check.
+- [Delivery smoke](../.github/workflows/delivery-smoke.yml) runs every night on `main` and on manual dispatch, never on pull requests. It builds the Linux release archive and checks its binary's delivery and memory guarantees under load. It is not a required check. See [Delivery smoke](#delivery-smoke).
 - [Warm toolchain cache](../.github/workflows/warm-toolchain-cache.yml) warms Linux and Windows release caches on pushes to `main` or a manual dispatch on `main`.
 - [Warm macOS release cache](../.github/workflows/warm-macos-release-cache.yml) warms the macOS release cache on pushes to `main` or a manual dispatch on `main`.
 - [Publish](../.github/workflows/publish.yml) runs on release tag pushes. Use manual dispatch only for [recovery](#direct-release-trigger-and-recovery).
@@ -80,6 +81,20 @@ gh workflow run macos-tests.yml --ref BRANCH \
 ```
 
 Link the run from the PR if the change depends on macOS validation.
+
+### Delivery smoke
+
+The `delivery-smoke (linux-x64)` job builds the Linux release archive with the same steps as `release-archive`, then runs [the delivery smoke](../scripts/perf/delivery-smoke/README.md) on the archive's binary: 20 background subagents for 10 minutes against a scripted loopback model. The job fails when a shell notice, steer, or Intercom message is lost, duplicated, or out of order, when the engine restarts, when the engine's memory grows more than 3.5 MB a minute, or when history matching takes more than 50% of the engine's own thread. Its job summary shows each check's verdict and numbers, and the `delivery-smoke-out` artifact holds the run's records for 14 days.
+
+The job runs at 03:23 UTC every night on `main` and when a maintainer dispatches it. It never runs as a pull request check. It runs on `namespace-profile-atomic-ci-linux-amd64-8x16` and takes about 15 minutes. A failed nightly run means that a guarantee broke on `main`: read the run's job summary, then reproduce the failure with the README's steps on the commit it ran.
+
+To run the smoke on a branch, for example before you merge a change that could affect these guarantees or a change to the smoke itself, dispatch it:
+
+```sh
+gh workflow run delivery-smoke.yml --ref BRANCH_NAME -f children=20 -f minutes=10
+```
+
+Replace `BRANCH_NAME` with your branch. `children` takes 1 to 200 and `minutes` takes 6 to 30, so that the build and the run finish within the job's 60-minute limit. To download a run's records, run `gh run download RUN_ID -n delivery-smoke-out`, replacing `RUN_ID` with the run's ID.
 
 ## Runners
 
