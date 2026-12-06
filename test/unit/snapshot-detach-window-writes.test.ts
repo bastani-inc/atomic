@@ -440,6 +440,34 @@ describe("files written into a worktree's folder while a save has its image deta
 		},
 	);
 
+	test.runIf(process.platform === "win32")(
+		"on Windows, a folder that isn't empty when the worktree is mounted again gets a plain error, not Windows' own output",
+		async () => {
+			const w = worktree({
+				beforeMount: (mount) => {
+					if (mount !== 2) return;
+					writeFileSync(join(w.mountPoint, "late.txt"), "written as the mount began");
+					throw new Error(
+						"Add-PartitionAccessPath : The requested access path is already in use.\r\nActivity ID: {82795455-3d3b-4a75-8592-a50fb6642b42}\r\nAt line:1 char:1\r\n    + CategoryInfo          : NotSpecified",
+					);
+				},
+			});
+			await w.mount();
+			await assert.rejects(
+				saveDetaching(w, () => {}),
+				(error: Error) => {
+					assert.equal(
+						error.message,
+						`Nothing was saved. Something wrote into "${w.mountPoint}" while the save had the worktree detached, so Windows won't mount the worktree there. ` +
+							`These are in "${w.mountPoint}": late.txt. Stop the program writing into "${w.mountPoint}", move everything in it aside, ` +
+							`then run \`atomic snapshots restore --chain c --into ${w.mountPoint}\`. The worktree image still holds every change.`,
+					);
+					return true;
+				},
+			);
+		},
+	);
+
 	test("a controller that can't say whether the image is mounted touches nothing in the folder", async () => {
 		const w = worktree();
 		await w.mount();
