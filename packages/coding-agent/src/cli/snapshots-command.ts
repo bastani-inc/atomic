@@ -233,6 +233,11 @@ const STATUS_JSON_KEYS = [
 	"notMounted",
 ] as const satisfies readonly (keyof SnapshotStatusReport)[];
 
+/** The line `status --check` and `on` print to stderr as the mount check starts, which takes seconds on Windows. */
+function mountCheckStartLine(imageDir: string): string {
+	return `Checking that this machine can mount a worktree image in "${imageDir}"${process.platform === "win32" ? " (about 10 seconds on Windows)" : ""}...`;
+}
+
 /** The `Mount check:` line of `status --check` and `on`. */
 function mountCheckLine(mountCheck: SnapshotMountCheck): string {
 	if (mountCheck.ok === null) return `Mount check: ${mountCheck.message}`;
@@ -659,6 +664,9 @@ async function runSnapshotsSubcommand(
 			}
 		}
 
+		if (check && liveStatus.imageDir !== undefined && !liveStatus.mountHelper && !asJson) {
+			errOut(mountCheckStartLine(liveStatus.imageDir));
+		}
 		const mountCheck =
 			check && liveStatus.imageDir !== undefined
 				? await checkSnapshotMounting({
@@ -884,6 +892,7 @@ async function runSnapshotsSubcommand(
 				);
 			}
 		}
+		if (!effective.mountHelper) errOut(mountCheckStartLine(effective.imageDir));
 		const mountCheck = await checkSnapshotMounting({
 			imageDir: effective.imageDir,
 			...(effective.mountHelper ? { mountHelper: effective.mountHelper } : {}),
