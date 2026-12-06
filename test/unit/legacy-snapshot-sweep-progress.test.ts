@@ -19,7 +19,10 @@ import type { SessionEntry } from "../../packages/coding-agent/src/core/session-
 import {
 	LEGACY_SWEEP_QUIET_WINDOW_MS,
 	type LegacyBackgroundSweepOptions,
+	type LegacyEntryRow,
 	type LegacySqlSweepResult,
+	type LegacySweepSqlAdapter,
+	type LegacySweepSqlTx,
 	sweepLegacySessionInSql,
 	sweepLegacySnapshotsBackgroundInSql,
 } from "../../packages/coding-agent/src/core/snapshots/legacy-cleanup.js";
@@ -677,20 +680,20 @@ describe("background removal of snapshot data from older versions", () => {
 });
 
 describe("removing a session's snapshot data from older versions when it is used", () => {
-	test("every old entry of a session longer than many pages is removed in one sweep", async () => {
+	test("every old entry of a session spanning several pages is removed in one sweep", async () => {
 		const db = await openLegacyStore();
 		try {
-			// One transaction for the whole session, as a store writes it: one commit to wait for, not one per entry.
+			// One transaction for the whole session, as a store writes it.
 			await db.transaction(async (tx) => {
-				await insertLegacySession(tx, "long", new Date().toISOString(), { lastSeq: 96 });
-				for (let seq = 1; seq <= 96; seq += 1) {
+				await insertLegacySession(tx, "long", new Date().toISOString(), { lastSeq: 12 });
+				for (let seq = 1; seq <= 12; seq += 1) {
 					if (seq % 3 === 0) await insertLegacySnapshotEntry(tx, "long", seq, [blobHash(seq)]);
 					else await insertMessageEntry(tx, "long", seq);
 				}
 			});
-			// A row a page: 96 pages, half again as many as the 64 an earlier sweep stopped at.
-			const result = await sweepLegacySessionInSql(createLegacySqlSweepAdapter(db), "long", { scanLimit: 1 });
-			assert.equal(result.tombstonedEntries, 32);
+			// Two rows a page: six pages, and old entries on both sides of every page boundary.
+			const result = await sweepLegacySessionInSql(createLegacySqlSweepAdapter(db), "long", { scanLimit: 2 });
+			assert.equal(result.tombstonedEntries, 4);
 			assert.equal(await countLegacyEntries(db), 0);
 			assert.equal(await countRows(db, "snapshot_session_records"), 0);
 			assert.equal(await countRows(db, "snapshot_session_refs"), 0);
@@ -698,11 +701,45 @@ describe("removing a session's snapshot data from older versions when it is used
 			const kept = await db.all<{ seq: number; entry_json: string }>(
 				"SELECT seq, entry_json FROM session_entries WHERE session_id = 'long' AND seq % 3 <> 0 ORDER BY seq",
 			);
-			assert.equal(kept.length, 64);
+			assert.equal(kept.length, 8);
 			assert.ok(kept.every((row) => JSON.parse(row.entry_json).type === "message"));
 		} finally {
 			await db.close();
 		}
+	});
+
+	test("one sweep of a session reads page after page to its end, with no cap on how many", async () => {
+		// The store answers from memory, so 300 one-row pages cost no disk work: well past the 64 an earlier sweep stopped at.
+		const seqs = Array.from({ length: 300 }, (_, index) => index + 1);
+		const old = new Set(seqs.filter((seq) => seq % 3 === 0));
+		const tx: LegacySweepSqlTx = {
+			async selectLegacyEntriesAfter(sessionId, afterSeq, scanLimit) {
+				const window = seqs.filter((seq) => seq > afterSeq).slice(0, scanLimit);
+				const entries: LegacyEntryRow[] = window
+					.filter((seq) => old.has(seq))
+					.map((seq) => ({
+						sessionId,
+						seq,
+						id: `e${seq}`,
+						parentId: null,
+						timestamp: "2026-11-01T00:00:00.000Z",
+					}));
+				return { entries, nextAfterSeq: window.length < scanLimit ? null : window[window.length - 1]! };
+			},
+			async tombstoneEntries(sessionId, rows) {
+				for (const row of rows) old.delete(row.seq);
+				return { replaced: rows.length, touchedIds: rows.length > 0 ? [sessionId] : [] };
+			},
+		};
+		const store = { dialect: "sqlite", transaction: (fn) => fn(tx) } as Pick<
+			LegacySweepSqlAdapter,
+			"dialect" | "transaction"
+		> as LegacySweepSqlAdapter;
+
+		const result = await sweepLegacySessionInSql(store, "long", { scanLimit: 1 });
+
+		assert.equal(result.tombstonedEntries, 100);
+		assert.equal(old.size, 0);
 	});
 });
 
