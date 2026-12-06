@@ -114,6 +114,29 @@ describe("atomic snapshots host: the flags a host passes", () => {
 		}
 	});
 
+	it("each base step refuses the options of the other steps with exit 2, before anything runs", async () => {
+		const handle = ["--handle", '"h-1"'];
+		// [the step and its arguments, the option it refuses]
+		const cases: [string[], string][] = [
+			[["publish", ...handle, "--image", "/srv/images/b.img"], "--image"],
+			[["release", ...handle, "--image", "/srv/images/b.img"], "--image"],
+			[["fetch", "base-1", "--image", "/srv/images/b.img"], "--image"],
+			[["publish", ...handle, "--mount-helper-image-dir", "/srv/images"], "--mount-helper-image-dir"],
+			[["release", ...handle, "--mount-helper-image-dir", "/srv/images"], "--mount-helper-image-dir"],
+			[["checkpoint", "--image", "/srv/images/b.img", ...handle], "--handle"],
+			[["fetch", "base-1", ...handle], "--handle"],
+			[["release", ...handle, "--repo-url", "https://example.com/r.git"], "--repo-url"],
+		];
+		for (const [args, option] of cases) {
+			const result = await run(args);
+			assert.equal(result.code, 2, args.join(" "));
+			assert.ok(
+				result.stderr.startsWith(`Error: Unknown option for "atomic snapshots host ${args[0]}": ${option}.`),
+				`${args.join(" ")}\n${result.stderr}`,
+			);
+		}
+	});
+
 	it("restore reads --expect from a file and passes the head and generation checks", async () => {
 		const record = { payload: "eyJnIjozfQ", signature: "c2ln" };
 		await writeFile(join(tempDir, "record.json"), JSON.stringify(record));

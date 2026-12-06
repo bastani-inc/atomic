@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
+	appendFileSync,
 	chmodSync,
 	closeSync,
 	existsSync,
 	openSync,
 	readdirSync,
+	statSync,
 	symlinkSync,
 	writeFileSync,
 	writeSync,
@@ -122,6 +124,21 @@ describe("the secrets file a host passes to save", () => {
 			why: /symbolic link/u,
 		},
 		{ name: "a missing file", make: (dir) => join(dir, "absent.json"), why: /doesn't exist/u },
+		{
+			name: "a path through a file, which can't be opened",
+			posix: true,
+			make: (dir) => join(writeSecretsFile(dir, [SECRET]), "values.json"),
+			why: /: it can't be opened \(ENOTDIR\)\. Nothing was saved\.$/u,
+		},
+		{
+			name: "a file larger than 1 MiB",
+			make: (dir) => {
+				const path = writeSecretsFile(dir, [SECRET]);
+				appendFileSync(path, " ".repeat(1024 * 1024));
+				return path;
+			},
+			why: /: it is larger than 1048576 bytes\. Nothing was saved\.$/u,
+		},
 		{ name: "an empty list", make: (dir) => writeSecretsFile(dir, []), why: /list is empty/u },
 		{ name: "an empty value", make: (dir) => writeSecretsFile(dir, [SECRET, ""]), why: /value #2/u },
 		{
@@ -157,6 +174,34 @@ describe("the secrets file a host passes to save", () => {
 			assert.match(outcome.message, /not a regular file/u);
 		},
 	);
+
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"refuses a file it may not read as permission denied, not as a link",
+		async () => {
+			const sandbox = createSnapshotSandbox();
+			const path = writeSecretsFile(sandbox.root, [SECRET], 0o000);
+			const error = await readSecretScanValues(path).then(
+				() => undefined,
+				(e: unknown) => toSnapshotError(e),
+			);
+			assert.equal(
+				error?.message,
+				`The secrets file "${path}" can't be used: permission denied. Nothing was saved.`,
+			);
+		},
+	);
+
+	test("reads a file of exactly 1 MiB, the most it reads", async () => {
+		const sandbox = createSnapshotSandbox();
+		const path = writeSecretsFile(sandbox.root, [SECRET]);
+		appendFileSync(path, " ".repeat(1024 * 1024 - statSync(path).size));
+		assert.equal(statSync(path).size, 1024 * 1024);
+		const values = await readSecretScanValues(path);
+		assert.deepEqual(
+			values.map((v) => v.toString("utf8")),
+			[SECRET],
+		);
+	});
 
 	for (const refusal of refusals) {
 		test.skipIf(refusal.posix === true && onWindows)(
