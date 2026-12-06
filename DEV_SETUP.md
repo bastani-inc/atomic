@@ -80,7 +80,7 @@ To rebuild every step, run `npm run build -- --force`. A forced build also build
 Find what you see in the following list, and apply its fix:
 
 - `cannot remove packages/coding-agent/dist`: a program has a file in that folder open, such as an Atomic you started with `node packages/coding-agent/dist/cli.js`. Stop that program, then run `npm run build` again.
-- `Failed to build Atomic native bindings`: the lines above it name the cause. For `` linker `cc` not found `` or another compiler error, install a C compiler and linker. If `cargo` isn't found, install rustup (see [Before you begin](#before-you-begin)). Then run `npm run build` again.
+- `Failed to build Atomic native bindings`: the lines above it name the cause. For `` linker `cc` not found `` or another compiler error, install a C compiler and linker. If `cargo` isn't found, install rustup (see [Before you begin](#before-you-begin)). If cargo says the toolchain `rust-toolchain.toml` names isn't installed, your rustup doesn't install toolchains automatically: run `rustup toolchain install` in the checkout. Then run `npm run build` again.
 - A workspace package or native binding is missing when you run the CLI or tests: run `npm run build` again rather than reinstalling dependencies.
 - Any other failure that a second `npm run build` doesn't fix: run `npm run build -- --force`.
 
