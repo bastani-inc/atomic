@@ -358,7 +358,8 @@ describe("restore of a worktree that is already current", () => {
 		const mountB = env.sandbox.mount("b");
 		const woke = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
 		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
-		assert.equal((await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common })).status, "current");
+		const opened = await restoreSnapshotInternal({ cwd: mountB, chain: CHAIN, allowOverwrite: false, ...env.common });
+		assert.equal(opened.status, "current");
 
 		rmSync(woke.imagePath);
 		const again = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
@@ -372,8 +373,14 @@ describe("restore of a worktree that is already current", () => {
 		const woke = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
 		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
 
+		// Opening a session finds it mounted and current. (An explicit restore refuses: nothing records its files.)
 		const callsBefore = env.mock.calls.length;
-		const stillMounted = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
+		const stillMounted = await restoreSnapshotInternal({
+			cwd: mountB,
+			chain: CHAIN,
+			allowOverwrite: false,
+			...env.common,
+		});
 		assert.deepEqual(stillMounted, {
 			status: "current",
 			snapshotId: env.gen1.snapshotId,
@@ -405,14 +412,52 @@ describe("restore of a worktree that is already current", () => {
 		}
 	});
 
-	test("mounts again when the controller cannot tell whether the image is mounted", async () => {
+	test("a session opening mounts again when the controller cannot tell whether the image is mounted", async () => {
 		const env = await savedChain({ withoutIsMounted: true });
 		const mountB = env.sandbox.mount("b");
 		const woke = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
 		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
 		const callsBefore = env.mock.calls.length;
-		assert.equal((await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common })).status, "current");
+		const opened = await restoreSnapshotInternal({ cwd: mountB, chain: CHAIN, allowOverwrite: false, ...env.common });
+		assert.equal(opened.status, "current");
 		assert.deepEqual(env.mock.calls.slice(callsBefore), [`mount:${mountB}`]);
+		// An explicit restore can tell neither whether it is mounted nor whether its files changed: it refuses.
+		await assert.rejects(
+			restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common }),
+			(error) => isSnapshotError(error) && error.code === "chain-conflict",
+		);
+	});
+
+	test("an explicit restore over a worktree with no record of its files refuses and touches nothing, and --force restores it", async () => {
+		const env = await savedChain();
+		const mountB = env.sandbox.mount("b");
+		const woke = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
+		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		// The host's controller mounted it, and Atomic has no listing of its files: an edit no save holds can't be told.
+		writeImageBlock(woke.imagePath, BLOCK * 6, 0xcc);
+		const callsBefore = env.mock.calls.length;
+		await assert.rejects(
+			restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common }),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "chain-conflict" &&
+				error.message ===
+					`"${mountB}" holds a worktree of chain "${CHAIN}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ` +
+						"Atomic has no record of its files to compare with. Nothing was restored. " +
+						"To keep any changes, save the worktree first; to discard them and restore generation 1, run `atomic snapshots restore --force` (force: true).",
+		);
+		assert.deepEqual(env.mock.calls.slice(callsBefore), []);
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 6), Buffer.alloc(BLOCK, 0xcc));
+
+		// Opening a session keeps the worktree as it is.
+		const opened = await restoreSnapshotInternal({ cwd: mountB, chain: CHAIN, allowOverwrite: false, ...env.common });
+		assert.equal(opened.status, "current");
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 6), Buffer.alloc(BLOCK, 0xcc));
+
+		const forced = await restoreSnapshot({ cwd: mountB, chain: CHAIN, force: true, ...env.common });
+		assert.equal(forced.status, "restored");
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 6), Buffer.alloc(BLOCK, 0x00));
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xaa));
 	});
 
 	test("reports progress through each phase and finishes on mount", async () => {

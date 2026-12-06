@@ -283,6 +283,25 @@ export interface InternalRestoreSnapshotOptions extends RestoreSnapshotOptions {
  * dirty/unowned local images unless `force: true`, and rolls back to the previous image if
  * mounting or rollback CAS fails.
  */
+/**
+ * The refusal of an explicit restore over the worktree at `mountPoint` when Atomic can't compare its files with what
+ * it recorded (`why`): nothing tells unsaved edits from none, so nothing is restored unless the caller forces it.
+ */
+export function unconfirmedWorktreeError(
+	mountPoint: string,
+	chain: string,
+	generation: number,
+	why: string,
+): SnapshotError {
+	return new SnapshotError({
+		code: "chain-conflict",
+		message:
+			`"${mountPoint}" holds a worktree of chain "${chain}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ${why} Nothing was restored. ` +
+			`To keep any changes, save the worktree first; to discard them and restore generation ${generation}, run \`atomic snapshots restore --force\` (force: true).`,
+		retryable: false,
+	});
+}
+
 export async function restoreSnapshot(options: RestoreSnapshotOptions): Promise<SnapshotRestoreReport> {
 	return restoreSnapshotInternal(options);
 }
@@ -855,6 +874,26 @@ async function restoreSnapshotAttempt(
 			} else if (typeof controller.isMounted === "function") {
 				confirmedMounted = await controller.isMounted(mountPoint, targetImagePath);
 			}
+			// A host's controller whose worktree has no record of its files leaves nothing to tell unsaved edits from none,
+			// so an explicit restore without force touches nothing. One that mounts the worktree's own image again keeps
+			// its changes and says so below.
+			const recordedListing = localMarker?.worktreeListingDigest;
+			const controllerTells =
+				typeof controller.mountedImagePath === "function" || typeof controller.isMounted === "function";
+			if (
+				recordedListing === undefined &&
+				(options.mountController ?? options.snapshots?.mountController) !== undefined &&
+				(confirmedMounted || !controllerTells) &&
+				options.allowOverwrite !== false &&
+				options.force !== true
+			) {
+				throw unconfirmedWorktreeError(
+					mountPoint,
+					chain,
+					headState.head.generation,
+					"Atomic has no record of its files to compare with.",
+				);
+			}
 			if (!confirmedMounted) {
 				// Files written into the folder while the worktree was released would vanish under the mount.
 				if (options.force !== true) await assertMountPointEmptyBeforeFreshMount(mountPoint, { released: true });
@@ -869,15 +908,13 @@ async function restoreSnapshotAttempt(
 					signal: options.signal,
 				});
 				// Only a controller that can tell says the image wasn't mounted; one that can't is asked to mount it anyway.
-				mountedAgain =
-					typeof controller.mountedImagePath === "function" || typeof controller.isMounted === "function";
+				mountedAgain = controllerTells;
 			}
 			// An explicit restore answers `current` when the files are those the head recorded, and when it mounted the
 			// worktree's own image again (as after a save stopped while the image was detached): the changes since are the
 			// worktree's own, kept. Over unsaved edits of a mounted worktree it refuses, or with force restores the head over
 			// them below. Opening a session (allowOverwrite: false) keeps the worktree as it is, and so does a restore without
 			// force when no listing was recorded to compare with.
-			const recordedListing = localMarker?.worktreeListingDigest;
 			const filesAsRecorded =
 				recordedListing !== undefined &&
 				(await worktreeMatchesRecordedListing(mountPoint, recordedListing, filesCheck));
