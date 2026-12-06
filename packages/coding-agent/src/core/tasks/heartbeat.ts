@@ -320,9 +320,11 @@ export class TaskHeartbeatMonitor {
 		if (this.disposed || this.busy) return;
 		this.busy = true;
 		try {
-			const at = this.clock.now();
+			let at = this.clock.now();
 			if (this.nextSampleAt !== undefined && this.nextSampleAt <= at) {
 				await this.sampleShellOutput(at);
+				// Reading output can take a while: what is due, and the next boundary, are decided when it ends (#7133).
+				at = this.clock.now();
 				this.nextSampleAt = this.hasSampledShells() ? at + TASK_HEARTBEAT_OUTPUT_SAMPLE_MS : undefined;
 			}
 			await this.beat(at);
