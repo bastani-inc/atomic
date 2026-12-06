@@ -175,6 +175,65 @@ test("a reader of a subscription's events gets every event of one drain, however
 	}
 });
 
+test("a reader that stops reading keeps at most two drains' events: it is reset when a drain's events stay unread past the next (#7111)", async () => {
+	const scope: C.OwnerScope = { kind: "session", sessionId: randomUUID() };
+	const supervisor = new TaskSupervisor();
+	const running = Promise.withResolvers<FakeRunnerContext>();
+	const finish = Promise.withResolvers<void>();
+	const host = supervisor.bindHostSession({
+		scope,
+		authorizeLaunch() {},
+		createRunner(context) {
+			running.resolve(context);
+			return {
+				result: finish.promise.then(() => ({ kind: "failed" as const, code: "Done", message: "done" })),
+				cleanup: finish.promise.then(() => ({ kind: "reaped" as const })),
+			};
+		},
+	});
+	const owner = value(supervisor.openTaskOwner(host, scope));
+	value(
+		await supervisor.startAgentTask(
+			owner,
+			{ kind: "agent", agent: "worker", task: "work" },
+			randomUUID() as C.OperationId,
+		),
+	);
+	const context = await running.promise;
+	const watched = value(supervisor.watchOwnerTasks(owner));
+	let report = 0;
+	/** A drain that takes three new activity reports. */
+	const drainThree = () => {
+		for (let index = 0; index < 3; index++)
+			value(
+				context.reportActivity({
+					reportId: `r-${report++}`,
+					change: { kind: "action", tool: "bash", text: "step" },
+				}),
+			);
+		watched.drain();
+	};
+	try {
+		watched.drain();
+		const reader = watched.events[Symbol.asyncIterator]();
+		drainThree();
+		drainThree();
+		// The first drain's events are still there after the second: the reader takes one of them.
+		const first = await reader.next();
+		assert.equal(first.done, false);
+		assert.equal(
+			first.done === false && first.value.payload.kind === "task-activity" && first.value.payload.activity.reportId,
+			"r-0",
+		);
+		// A third drain finds two of the first drain's events still unread: the reader is reset rather than keep them.
+		drainThree();
+		assert.deepEqual(await reader.next(), { done: true, value: undefined });
+	} finally {
+		watched.dispose();
+		finish.resolve();
+	}
+});
+
 test("a subscription drains a steady stream of events in batches, not once per wake", async () => {
 	const scope: C.OwnerScope = { kind: "session", sessionId: randomUUID() };
 	const supervisor = new TaskSupervisor();

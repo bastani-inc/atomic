@@ -1095,13 +1095,6 @@ const WAKE_DRAIN_SPACING_MS = 50;
 /** How often an owner's own reconciliation looks at every record, besides the records each drain's events name. */
 const FULL_RECONCILE_INTERVAL_MS = 1_000;
 /**
- * The most events a subscription keeps for a reader that has not read them by the next drain; past it, the reader's
- * iterator ends at a reset. One drain's events always reach a reader that keeps reading, however many there are: a
- * drain spaced by {@link WAKE_DRAIN_SPACING_MS} can take hundreds at once, as when an owner evicts many finished tasks
- * together (#7111). They are as many as the journal held, so the queue stays bounded.
- */
-const MAX_PENDING_EVENTS = 256;
-/**
  * Makes the next drain of `lease` reset after its host could not apply a drain, as a wake whose callback threw does.
  * A native module loaded before an in-place update may lack the mark: its subscription then misses those events.
  */
@@ -1119,6 +1112,14 @@ export class TaskSubscription {
 	#wakeScheduled = false;
 	#lastDrainAt = Number.NEGATIVE_INFINITY;
 	#queue: C.NativeEvent[] = [];
+	/**
+	 * The events the last drain that had any left queued for the reader. A reader that has not taken the events of the
+	 * drain before it either is reset at the next drain with events, so the queue never holds more than two drains'
+	 * events, and each is no more than the native journal held. A whole drain still reaches a reader that keeps
+	 * reading, however many events it carries: a drain spaced by {@link WAKE_DRAIN_SPACING_MS} can take hundreds at
+	 * once, as when an owner evicts many finished tasks together (#7111).
+	 */
+	#queuedByLastDrain = 0;
 	#epoch = 0;
 	#next?: (value: IteratorResult<C.NativeEvent>) => void;
 	#disposed = false;
@@ -1250,10 +1251,12 @@ export class TaskSubscription {
 			markDrainUnapplied(this.#native, this.#lease);
 			throw error;
 		}
-		const overflow = this.#queue.length > MAX_PENDING_EVENTS;
+		// The reader takes the oldest events first: more queued than the last drain left means some are older still.
+		const overflow = events.length > 0 && this.#queue.length > this.#queuedByLastDrain;
 		const reset = drained.value.reset || overflow;
 		if (reset) {
 			this.#queue = [];
+			this.#queuedByLastDrain = 0;
 			this.#epoch++;
 			// End the old iterator only after publishing the authoritative snapshot/cursor.
 			// A new iterator on the same iterable observes subsequent authentic deltas.
@@ -1274,7 +1277,8 @@ export class TaskSubscription {
 			}
 		}
 		if (this.#disposed) return;
-		if (!reset)
+		if (!reset && events.length > 0) {
+			const queued = this.#queue.length;
 			for (const value of events) {
 				if (this.#next) {
 					const next = this.#next;
@@ -1282,6 +1286,8 @@ export class TaskSubscription {
 					next({ done: false, value });
 				} else this.#queue.push(value);
 			}
+			this.#queuedByLastDrain = this.#queue.length - queued;
+		}
 		// A closed owner may still keep settlements beyond the retention until its host trims it: stop once the
 		// trimmed set has arrived (#4385).
 		if (this.#snapshot.state === "closed" && finishedRecords(this.#snapshot) <= FINISHED_TASK_RETENTION)

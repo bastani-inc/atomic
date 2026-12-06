@@ -92,17 +92,26 @@ async function overflowProjection() {
 		// Only the contracted fields; neither drain nor onReconcile can wake this consumer.
 		const subscription: Pick<typeof h.watch, "lease" | "snapshot" | "cursor" | "events" | "dispose"> = h.watch;
 		const iterator = subscription.events[Symbol.asyncIterator]();
-		// A reader waiting for the next event gets every event of a drain; one that stops reading keeps at most 256 of
-		// them past the next drain. The native journal keeps 1 MiB of events.
+		// A reader waiting for the next event gets every event of a drain; one that stops reading is reset once a drain's
+		// events stay unread past the next drain with events. The native journal keeps 1 MiB of events.
 		const pending = scenario === "local-overflow" ? undefined : iterator.next();
-		const count = scenario === "local-overflow" ? 300 : scenario === "native-reset" ? 6000 : 0;
+		const count = scenario === "native-reset" ? 6000 : 0;
 		const result: C.TaskResult = { kind: "failed", code: "", message: scenario === "oversized-final" ? "x".repeat(2 * 1024 * 1024) : "" };
+		/** Waits until the subscription has drained through `receipt`: its cursor reached the report's. */
+		const drainedThrough = async (receipt: { readonly cursor: { readonly sequence: string } }) => {
+			for (let waited = 0; BigInt(subscription.cursor.sequence) < BigInt(receipt.cursor.sequence); waited += 10) {
+				assert.ok(waited < 5_000, `${scenario}: the subscription drains through cursor ${receipt.cursor.sequence}`);
+				await sleep(10);
+			}
+		};
 		try {
 			for (let i = 0; i < count; i++) value(h.actor.reportTaskActivity(h.runner, { reportId: String(i), change: { kind: "metrics", toolCount: i } }));
-			// The reader that stopped reading leaves these events queued past a drain before the final one comes.
-			if (scenario === "local-overflow") await sleep(200);
-			value(h.actor.reportTaskOutcome(h.runner, { reportId: "final", result }));
-			if (scenario === "local-overflow") await sleep(200);
+			// The reader that stopped reading leaves one drain's events unread past a second drain, then the final one comes.
+			if (scenario === "local-overflow")
+				for (const reportId of ["first", "second"])
+					await drainedThrough(value(h.actor.reportTaskActivity(h.runner, { reportId, change: { kind: "metrics", toolCount: 1 } })));
+			const final = value(h.actor.reportTaskOutcome(h.runner, { reportId: "final", result }));
+			if (scenario === "local-overflow") await drainedThrough(final);
 			const observed = await Promise.race([pending ?? iterator.next(), sleep(500).then(() => "asleep" as const)]);
 			assert.notEqual(observed, "asleep", `${scenario}: pending next must observe the final reconciliation without later activity`);
 			assert.deepEqual(observed, { done: true, value: undefined });
