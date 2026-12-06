@@ -126,7 +126,11 @@ function unmountLater(imagePath: string, mountPoint: string): void {
 	});
 }
 
-/** Creates a base from a repository, a worktree from it, edits a file, saves, and restores into a second folder. */
+/**
+ * Creates a base from a repository, a worktree from it, edits a file, saves it as a session that ends does (detaching
+ * the worktree), and restores it into a second folder, as on another machine. Returns the restored folder. Windows
+ * refuses to attach two worktrees of one chain at once, so the first is detached before the second is restored.
+ */
 async function baseSaveRestoreRoundTrip(root: string, files: readonly string[]): Promise<string> {
 	const repo = makeRepo(root, files);
 	const snapshots = snapshotSettings(root);
@@ -148,7 +152,7 @@ async function baseSaveRestoreRoundTrip(root: string, files: readonly string[]):
 	const saved = await saveSnapshot({
 		cwd: worktree,
 		chain: init.chain,
-		reason: "manual",
+		reason: "release",
 		snapshots,
 		agentDir,
 		env: {},
@@ -157,7 +161,7 @@ async function baseSaveRestoreRoundTrip(root: string, files: readonly string[]):
 
 	const restoredDir = join(root, "restored");
 	const restored = await restoreSnapshot({ cwd: restoredDir, chain: init.chain, snapshots, agentDir, env: {} });
-	assert.equal(restored.status, "restored");
+	assert.equal(restored.status, "restored", JSON.stringify(restored));
 	if (restored.status === "restored") unmountLater(restored.imagePath, restoredDir);
 	assert.equal(readFileSync(join(restoredDir, "package.json"), "utf8"), '{ "edited": true }\n');
 	assert.equal(git(restoredDir, repo.env, ["status", "--porcelain"]), "M package.json");
@@ -165,7 +169,7 @@ async function baseSaveRestoreRoundTrip(root: string, files: readonly string[]):
 		realpathSync.native(git(restoredDir, repo.env, ["rev-parse", "--show-toplevel"])),
 		realpathSync.native(restoredDir),
 	);
-	return worktree;
+	return restoredDir;
 }
 
 function isElevatedWindows(): boolean {
@@ -206,9 +210,9 @@ describe("worktree images on macOS", () => {
 		async () => {
 			const root = makeTempDir("atomic-macos-base-");
 
-			const worktree = await baseSaveRestoreRoundTrip(root, ["README.md", "readme.md", "package.json"]);
+			const restored = await baseSaveRestoreRoundTrip(root, ["README.md", "readme.md", "package.json"]);
 
-			const names = readdirSync(worktree).filter((name) => !name.startsWith("."));
+			const names = readdirSync(restored).filter((name) => !name.startsWith("."));
 			assert.deepEqual(names.sort(), ["README.md", "package.json", "readme.md"]);
 		},
 		300_000,
@@ -815,9 +819,9 @@ describe("worktree images on Windows", () => {
 		async () => {
 			const root = makeTempDir("atomic-windows-base-");
 
-			const worktree = await baseSaveRestoreRoundTrip(root, ["README.md", "package.json"]);
+			const restored = await baseSaveRestoreRoundTrip(root, ["README.md", "package.json"]);
 
-			const names = readdirSync(worktree).filter((name) => !name.startsWith(".") && !name.startsWith("$"));
+			const names = readdirSync(restored).filter((name) => !name.startsWith(".") && !name.startsWith("$"));
 			assert.deepEqual(names.filter((name) => name !== "System Volume Information").sort(), [
 				"README.md",
 				"package.json",
