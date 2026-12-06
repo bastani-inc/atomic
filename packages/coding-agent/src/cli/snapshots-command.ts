@@ -54,6 +54,8 @@ import {
 	snapshotHeadInternal,
 	snapshotStatusInternal,
 	toSnapshotError,
+	unprotectedFolderNotice,
+	unprotectedWorktreeFolder,
 	writtenWhileDetachedNotice,
 } from "../core/snapshots/index.js";
 import { checkSnapshotMounting, type SnapshotMountCheck } from "../core/snapshots/mount-check.js";
@@ -374,6 +376,22 @@ function parseGenerationValue(args: readonly string[], index: number, flag: stri
 /** An error's human line: `Error (code): message`, or `Error: message` for an error without a stable code. */
 function errorLine(code: string, message: string): string {
 	return code === "error" ? `Error: ${message}` : `Error (${code}): ${message}`;
+}
+
+/**
+ * What a person reads for an error whose message is `message`. A storage or settings error writes its code into its own
+ * message (`summary (code). hint`), and the line names that code in front, so it reads as the error's summary and hint.
+ * Any other message is shown as it is.
+ */
+function humanMessage(error: unknown, message: string): string {
+	let current: unknown = error;
+	for (let depth = 0; current instanceof Error && depth < 8; depth++) {
+		if ((isSnapshotStoreError(current) || isSnapshotConfigError(current)) && current.message === message) {
+			return current.hint === "" ? `${current.summary}.` : `${current.summary}. ${current.hint}`;
+		}
+		current = current.cause;
+	}
+	return message;
 }
 
 function errorPayload(error: unknown): Record<string, unknown> & { readonly code: string; readonly message: string } {
@@ -817,12 +835,18 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 		const message = commandLineText(payload.message, args);
 		if (args.includes("--json-events")) out(JSON.stringify({ type: "result", error: { ...payload, message } }));
 		else if (args.includes("--json")) out(JSON.stringify({ error: { ...payload, message } }, null, 2));
-		else errOut(errorLine(payload.code, message));
+		else errOut(errorLine(payload.code, commandLineText(humanMessage(failure, payload.message), args)));
 		return stoppedBy !== undefined ? STOP_EXIT_CODE[stoppedBy] : 1;
 	} finally {
 		signals.off("SIGTERM", onStopSignal);
 		signals.off("SIGINT", onStopSignal);
 	}
+}
+
+/** Says once, on standard error, when Windows wouldn't make the worktree folder `folder` refuse new files. */
+function warnUnprotectedFolder(folder: string, errOut: (line: string) => void): void {
+	const reason = unprotectedWorktreeFolder(folder);
+	if (reason !== undefined) errOut(`Warning: ${unprotectedFolderNotice(folder, reason)}`);
 }
 
 async function runSnapshotsSubcommand(
@@ -846,7 +870,7 @@ async function runSnapshotsSubcommand(
 	const reportFailure = (error: unknown, asJson: boolean): number => {
 		const payload = errorPayload(error);
 		if (asJson) out(cliJson({ error: payload }));
-		else errOut(errorLine(payload.code, cliText(payload.message)));
+		else errOut(errorLine(payload.code, cliText(humanMessage(error, payload.message))));
 		return 1;
 	};
 	/** A run stopped by SIGTERM or SIGINT never reports success, even when its last step finished. */
@@ -898,13 +922,13 @@ async function runSnapshotsSubcommand(
 			dirname(resolve(folder)),
 			`${APP_NAME} snapshots restore ${words.map((word) => quoteShellWord(word)).join(" ")}`,
 		);
-		const message =
+		const message = (unmountedText: string): string =>
 			`Forked chain ${forked.forkedFrom.chain} generation ${forked.forkedFrom.generation} to the new chain ${forked.chain} ` +
-			`(${forked.snapshotId}), but its files couldn't be put in ${worktree}: ${cliText(unmounted.message)} ` +
+			`(${forked.snapshotId}), but its files couldn't be put in ${worktree}: ${cliText(unmountedText)} ` +
 			`Fix that, then run \`${mount}\`.`;
 		const code = unmounted.error?.code ?? unmounted.why;
-		if (asJson) out(cliJson({ ...forked, error: { code, message } }));
-		else errOut(`Error (${code}): ${message}`);
+		if (asJson) out(cliJson({ ...forked, error: { code, message: message(unmounted.message) } }));
+		else errOut(errorLine(code, message(humanMessage(unmounted.error, unmounted.message))));
 		return 1;
 	};
 
@@ -1815,6 +1839,7 @@ async function runSnapshotsSubcommand(
 			if (stopped !== undefined) return stopped;
 			if (asJson) out(cliJson(res));
 			else out(`initialized worktree on chain ${res.chain} from base ${res.base.baseId} at ${res.mountPoint}`);
+			warnUnprotectedFolder(res.mountPoint, errOut);
 			return 0;
 		} catch (error) {
 			return reportFailure(error, asJson);
@@ -2007,9 +2032,14 @@ async function runSnapshotsSubcommand(
 			}
 			if (report.lowDiskSpace) errOut(`Warning: ${lowDiskSpaceNotice(report.lowDiskSpace)}`);
 			if (report.writtenWhileDetached) errOut(`Warning: ${writtenWhileDetachedNotice(report.writtenWhileDetached)}`);
+			if (report.unprotectedFolder) {
+				errOut(
+					`Warning: ${unprotectedFolderNotice(report.unprotectedFolder.folder, report.unprotectedFolder.reason)}`,
+				);
+			}
 			return 0;
 		}
-		errOut(`Error (${report.error.code}): ${cliText(report.error.message)}`);
+		errOut(errorLine(report.error.code, cliText(humanMessage(report.error, report.error.message))));
 		return 1;
 	}
 
@@ -2300,7 +2330,7 @@ async function runSnapshotsSubcommand(
 			}
 			errOut(
 				report.status === "conversation-only"
-					? `Error (${report.error?.code ?? report.why}): ${cliText(report.message)}`
+					? errorLine(report.error?.code ?? report.why, cliText(humanMessage(report.error, report.message)))
 					: `Rollback status: ${report.status}`,
 			);
 			return 1;
@@ -2672,6 +2702,7 @@ async function runSnapshotsSubcommand(
 				asJson,
 			);
 		}
+		warnUnprotectedFolder(resolve(intoDir ?? context.cwd), errOut);
 		if (asJson) {
 			out(cliJson(report));
 			return report.status === "conversation-only" ? 1 : 0;
@@ -2715,7 +2746,7 @@ async function runSnapshotsSubcommand(
 				out(`no snapshots found${report.chain ? ` for chain ${report.chain}` : ""}`);
 				return 0;
 			case "conversation-only":
-				errOut(`Error (${report.error?.code ?? report.why}): ${cliText(report.message)}`);
+				errOut(errorLine(report.error?.code ?? report.why, cliText(humanMessage(report.error, report.message))));
 				return 1;
 		}
 	}

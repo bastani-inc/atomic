@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Api, Model, Provider } from "@bastani/atomic-ai";
 import { type AssistantMessage, createAssistantMessageEventStream } from "@bastani/atomic-ai/compat";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
-import { writeFileEnsuringDir } from "../../../test/helpers/runtime.js";
+import { removeTempDirectory, writeFileEnsuringDir } from "../../../test/helpers/runtime.js";
 import type { AgentSession } from "../src/core/agent-session.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
@@ -81,16 +81,21 @@ interface Observed {
 describe("provider error text never shows the request's credentials (#7062)", () => {
 	let tempDir: string;
 	let session: AgentSession | undefined;
+	/** The test's model runtime: its catalog refreshes read the agent directory until they settle. */
+	let runtime: ReturnType<typeof getModelRuntime> | undefined;
 
 	beforeEach(() => {
 		tempDir = mkdtempSync(join(tmpdir(), "atomic-provider-error-redaction-"));
 	});
 
-	afterEach(() => {
-		session?.dispose();
+	afterEach(async () => {
+		// The session writes to its agent directory, this temporary one, until dispose() resolves.
+		await session?.dispose();
 		session = undefined;
+		await runtime?.whenRegistrationRefreshesSettled();
+		runtime = undefined;
 		vi.restoreAllMocks();
-		rmSync(tempDir, { recursive: true, force: true });
+		removeTempDirectory(tempDir);
 	});
 
 	async function startSession(options: {
@@ -134,6 +139,7 @@ describe("provider error text never shows the request's credentials (#7062)", ()
 		}
 		const registry = await createModelRegistry(authStorage, modelsPath);
 		const modelRuntime = getModelRuntime(registry);
+		runtime = modelRuntime;
 		if (options.nativeFailure !== undefined)
 			modelRuntime.registerNativeProvider(failingProvider(options.nativeFailure));
 		const model = options.nativeFailure === undefined ? registry.find("example", "test-model") : NATIVE_MODEL;

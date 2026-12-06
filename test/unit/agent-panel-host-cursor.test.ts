@@ -8,7 +8,7 @@ import {
 	setKeybindings,
 	type TUI,
 } from "@bastani/atomic-tui";
-import { afterEach, beforeEach, describe, test } from "vitest";
+import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import { KeybindingsManager } from "../../packages/coding-agent/src/core/keybindings.ts";
 import {
 	type AgentPanelItem,
@@ -52,6 +52,7 @@ beforeEach(() => {
 afterEach(() => {
 	setKeybindings(previousKeys);
 	resetCapabilitiesCache();
+	vi.useRealTimers();
 });
 
 const UP = "\x1b[A";
@@ -236,6 +237,15 @@ const names = (lines: readonly string[]) =>
 /** The panel lists the newest run first: the name of the row at `index` of `count` runs. */
 const at = (index: number, count = 30) => `a${count - 1 - index}`;
 const rowsFrom = (from: number, to: number) => Array.from({ length: to - from }, (_, index) => ` ${at(from + index)}`);
+
+/**
+ * Stops the clock for a test that compares the host's panel with the in-process one. They read the rows at different
+ * moments, so with the clock running a running row's time can pass a second in one before the other.
+ */
+function stillClock(): void {
+	vi.useFakeTimers({ toFake: ["Date"] });
+	vi.setSystemTime(1_000_000_000_000);
+}
 
 /** The same panel drawn in the host's own process, as without an engine: it moves its own cursor. */
 async function localPanel(
@@ -438,6 +448,7 @@ describe("the focused agent panel the host moves the cursor in", () => {
 	});
 
 	test("a list that fits looks exactly as the panel drawn in the host's own process, at every cursor position", async () => {
+		stillClock();
 		const rows = [
 			run("run:build"),
 			run("run:lint", "input"),
@@ -459,7 +470,7 @@ describe("the focused agent panel the host moves the cursor in", () => {
 		}
 	});
 
-	test("at 200 rows, a change sends the rows that changed, and a cursor move sends only the hint", async () => {
+	test("at 200 rows, a change sends the rows that changed", async () => {
 		const many = runs(200);
 		const p = await panelPipe(many);
 		try {
@@ -482,17 +493,11 @@ describe("the focused agent panel the host moves the cursor in", () => {
 			);
 			await p.paint();
 			const twoRows = sizes(mark);
-			mark = p.frameBytes.length;
-			await p.key(DOWN);
-			await p.paint();
-			const move = sizes(mark);
-			if (process.env.PANEL_FRAME_BYTES) console.log(JSON.stringify({ whole, tick, oneRow, twoRows, move }));
+			if (process.env.PANEL_FRAME_BYTES) console.log(JSON.stringify({ whole, tick, oneRow, twoRows }));
 			// Every row's time changed: about the whole list once, not more.
 			assert.ok(tick <= whole * 1.1, `a tick sent ${tick} bytes; the whole list is ${whole}`);
 			// One row's time: that row and its selected copy.
 			assert.ok(oneRow < 2_000, `one row's change sent ${oneRow} bytes`);
-			// The engine hears of the move and repaints only what names the selected row: the hint.
-			assert.ok(move < 1_000, `a cursor move sent ${move} bytes`);
 		} finally {
 			p.dispose();
 		}
@@ -535,6 +540,7 @@ describe("the focused agent panel the host moves the cursor in", () => {
 	});
 
 	test("a row whose state, time, tokens or task change is drawn anew, as the in-process panel draws it", async () => {
+		stillClock();
 		let rows: AgentPanelItem[] = [run("run:build"), run("run:lint"), run("run:tests"), run("run:docs")];
 		const p = await panelPipe(rows);
 		const local = await localPanel(rows);
@@ -665,6 +671,26 @@ describe("the focused agent panel the host moves the cursor in", () => {
 			await Promise.race([p.closed, sleep(200)]);
 			assert.equal(closed, false, "the click acted on a row that had left");
 			assert.deepEqual(p.opened, []);
+		} finally {
+			p.dispose();
+		}
+	});
+
+	test("a cursor move that keeps the hint costs the engine no repaint", async () => {
+		// Queued rows show no running time, so nothing else repaints the panel meanwhile.
+		const p = await panelPipe(Array.from({ length: 30 }, (_, index) => run(`run:q${index}`, "queued")));
+		try {
+			await p.paint();
+			await p.paint();
+			const before = p.frameBytes.length;
+			await p.key(DOWN);
+			await p.paint();
+			// The engine heard of the move; the hint names the same keys for the next queued row.
+			assert.deepEqual(p.frameBytes.slice(before), []);
+			assert.ok(
+				p.commands.some((command) => command.type === "engine_custom_scroll"),
+				"the host told the engine of the move",
+			);
 		} finally {
 			p.dispose();
 		}

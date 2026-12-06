@@ -191,6 +191,30 @@ test("stopping a background screen drops its queued check (#4333)", async () => 
 	assert.equal(renders, 0, "a stopped screen checks nothing");
 });
 
+test("a background screen the host is about to draw checks nothing, also when held after its check was queued (#7120)", async () => {
+	const turns = new ManualTurns();
+	const lane = new BackgroundRenderLane(turns.yieldTurn);
+	let held = true;
+	const tui = new BackgroundRenderTui(new CountingTerminal(), lane, "check:widget", undefined, () => held);
+	let renders = 0;
+	tui.addChild({ render: () => [`render ${++renders}`], invalidate() {} });
+	tui.renderNow();
+	assert.equal(lane.size, 0, "a held screen queues no check");
+
+	held = false;
+	tui.renderNow();
+	assert.equal(lane.size, 1);
+	held = true;
+	await turns.run();
+	assert.equal(renders, 0, "a check that comes up while the screen is held renders nothing");
+
+	held = false;
+	tui.renderNow();
+	await turns.run();
+	assert.equal(renders, 1, "once the host has drawn it, the screen checks again");
+	tui.stop();
+});
+
 interface EngineHarness {
 	readonly service: EngineCustomUiService;
 	readonly messages: InteractiveEngineMessage[];

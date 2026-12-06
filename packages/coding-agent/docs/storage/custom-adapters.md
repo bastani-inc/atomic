@@ -4,7 +4,9 @@ sidebarTitle: "Custom adapters"
 description: "Build, package, configure, and test custom SQL or SessionStore storage adapters for Atomic."
 ---
 
-A **storage adapter** is a JavaScript or TypeScript module that connects Atomic to a database backend it does not support out of the box. Atomic's own [PostgreSQL](/storage/postgres) support is implemented as an adapter; only local SQLite, JSONL, and in-memory stores are built in.
+This guide is for developers who connect Atomic to a database it doesn't support out of the box. By the end of this page, you can select an installed adapter, write an adapter around your own SQLite-compatible driver or `SessionStore`, and run the adapter conformance suite against it.
+
+A **storage adapter** is a JavaScript or TypeScript module that connects Atomic to a database backend it doesn't support out of the box. Atomic's own [PostgreSQL](/storage/postgres) support is implemented as an adapter; only local SQLite, JSONL, and in-memory stores are built in.
 
 Choose the adapter hook that fits your database:
 
@@ -13,7 +15,7 @@ Choose the adapter hook that fits your database:
 | SQLite-compatible (or PostgreSQL-dialect) SQL database | `openDatabase(options, context)` returning `SqliteDatabase` | Full support for sessions, prefixes, and multi-node Intercom (worktree snapshot data lives in external [snapshot storage](/worktree-snapshots/cloud-storage)) |
 | Non-SQL or custom document/KV database | `openSessionStore(options, context, { prefix? })` returning `SessionStore` | Sessions only (Intercom multi-node routing requires a SQL `openDatabase` adapter) |
 
-## Selecting an adapter
+## Select an adapter {#selecting-an-adapter}
 
 An adapter module's default export satisfies `StorageAdapterModule`:
 
@@ -37,7 +39,7 @@ Adapter modules execute code with Atomic's full OS privileges. Project-level sto
 Match installation method to how you open the adapter:
 
 - **Direct SDK handles (`{ kind: "database", database }`):** install the adapter in your app with `npm install`, call its opener (such as `openPostgresDatabase()`), and pass the handle to `sessionStore: { kind: "database", database, prefix? }` or `SqlSessionStore.open(database, { prefix? })`. See [SDK session storage](/sdk/storage).
-- **Adapter-resolved selections (`{ kind: "adapter", module }`, `settings.json`, or `ATOMIC_STORAGE`):** install in user scope with `atomic install npm:<package>` (without `-l`), or register a local package directory via `--extension <dir>` or `DefaultResourceLoader({ additionalExtensionPaths })`.
+- **Adapter-resolved selections (`{ kind: "adapter", module }`, `settings.json`, or `ATOMIC_STORAGE`):** install in user scope with `atomic install npm:PACKAGE` (without `-l`), where `PACKAGE` is the adapter's npm package, or register a local package directory with `--extension DIR` or `DefaultResourceLoader({ additionalExtensionPaths })`.
 
 <Note>
 **Packaging imports:** Adapters can import `@bastani/atomic/storage` and `@bastani/atomic` directly in both npm installs and standalone binaries—both in the adapter entry file and in any ES module or TypeScript file it imports relatively (`.ts`, `.mjs`, or `.js` under `"type": "module"`). CommonJS files outside the entry file resolve from `node_modules`. Declare `@bastani/atomic` in `peerDependencies`, never `dependencies`.
@@ -75,9 +77,9 @@ Install with `atomic install npm:@example/atomic-mydb` and reference it by packa
 }
 ```
 
-A bare package name selects the first listed adapter. For multi-adapter packages, select `<package>/<file-stem>` (filename without extension, such as `@example/atomic-mydb/mydb-adapter`).
+A bare package name selects the first listed adapter. For multi-adapter packages, select `PACKAGE/FILE_STEM`, where `FILE_STEM` is the adapter's filename without its extension, such as `@example/atomic-mydb/mydb-adapter`.
 
-Host applications can expose an adapter without installing it globally by passing the package directory via `--extension <dir>` or `DefaultResourceLoader({ additionalExtensionPaths: [packageRoot] })` before opening storage, then referencing `"@example/app"` or `"@example/app/<name>"`.
+Host applications can expose an adapter without installing it globally by passing the package directory with `--extension DIR` or `DefaultResourceLoader({ additionalExtensionPaths: [packageRoot] })` before opening storage, then referencing `"@example/app"` or `"@example/app/FILE_STEM"`.
 
 Resolution order for bare adapter package names:
 
@@ -128,14 +130,14 @@ When Atomic calls `beginTransaction(options)`, `options` (`SqliteDriverTransacti
 - **`concurrency` (`TransactionConcurrency`, always set):**
   - `{ kind: "serial", domain?: string }` (default): runs as the sole writer for the whole database (when `domain` is absent) or for a named scope `domain` (a store passes a prefixed table name so independent domains or prefixes run in parallel on `concurrentTransactions` drivers).
   - `{ kind: "fenced", audit, excludesSerial?: boolean }`: runs under `READ COMMITTED` and locks only the rows the body touches; with `excludesSerial: true`, also excludes whole-database `serial` transactions. SQLite drivers treat both kinds as `BEGIN IMMEDIATE`.
-- **`readOnly`:** Opens a consistent read snapshot without taking a write lock. On `concurrentTransactions` drivers, a read-only transaction resolves once its reads finish and commits in the background (`close()` awaits it).
+- **`readOnly`:** Opens a consistent read snapshot without taking a write lock. On `concurrentTransactions` drivers, a read-only transaction resolves after its reads finish and commits in the background (`close()` awaits it).
 - **`lockWaitMs`:** Per-transaction lock wait override.
 - **`relaxedDurability`:** When `true` (never set on read-only transactions), the write is repeatable and losing it in a server crash is harmless (such as a lease heartbeat), so the driver may acknowledge commit before flushing to disk (for example `synchronous_commit = off` on PostgreSQL).
 - **Pipelining hints (`leading`, `leadingOnly`, `onCommit`, `lockIfLeadingFinds`):** On `pipelinedTransactions` drivers, Atomic may supply initial statements in `leading` to send alongside `BEGIN` (or commit immediately behind them when `leadingOnly: true`, calling `onCommit?.()` right before writing `COMMIT` so any later connection drop keeps `outcome: "unknown"`). `lockIfLeadingFinds` lets a `serial` domain transaction acquire locks in its first leading read only if a row matches. If any pipelined statement fails, `commit()` must fail so nothing commits.
 
 ### Facade guarantees, retries, and queue bounds
 
-`createSqliteDatabase` automatically copies `Uint8Array` bindings on call, rejects NUL (`U+0000`) strings with `StorageInvalidTextError`, converts safe-range integers to `number`, expires transaction handles once settled, wraps unclassified driver errors in `StorageUnavailableError` (redacted), and rejects failed rollbacks with `StorageRollbackError`.
+`createSqliteDatabase` automatically copies `Uint8Array` bindings on call, rejects NUL (`U+0000`) strings with `StorageInvalidTextError`, converts safe-range integers to `number`, expires transaction handles after they settle, wraps unclassified driver errors in `StorageUnavailableError` (redacted), and rejects failed rollbacks with `StorageRollbackError`.
 
 - **Transient retries:** Recognized transient failures reject with `StorageTransientError`. Statements and batches that failed before writing make up to `STORAGE_TRANSIENT_RETRY_ATTEMPTS` (**5**) total attempts—1 initial attempt plus up to 4 retries—starting at 250 ms with exponential backoff and up to 20% jitter. Writes with `outcome: "unknown"` never retry automatically.
 - **Transaction retries:** Transactions re-run their callback only when called with `{ retryTransientFailures: true }` (use only for side-effect-free callbacks; non-boolean values throw `StorageConfigError`). The first retry on a database emits a one-time process warning.

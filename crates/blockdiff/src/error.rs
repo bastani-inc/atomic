@@ -21,6 +21,8 @@ pub enum BlockdiffError {
 	UnsafeFileState { offset: u64, flag: &'static str, message: &'static str },
 	/// Invalid arguments supplied by the caller.
 	InvalidInput { reason: String },
+	/// Another handle has a file open in a way that stops the operation, such as writing a file to be cloned.
+	InUse { reason: String },
 	/// An operating system or filesystem I/O failure.
 	Io { context: String, source: io::Error },
 }
@@ -35,6 +37,7 @@ impl BlockdiffError {
 			Self::BaseHashMismatch { .. } => "BASE_HASH_MISMATCH",
 			Self::UnsafeFileState { .. } => "UNSAFE_FILE_STATE",
 			Self::InvalidInput { .. } => "INVALID_INPUT",
+			Self::InUse { .. } => "IN_USE",
 			Self::Io { .. } => "IO",
 		}
 	}
@@ -82,6 +85,7 @@ impl fmt::Display for BlockdiffError {
 				write!(f, "Unsafe file state: extent at offset {offset:#x} has {flag} flag. {message}.")
 			},
 			Self::InvalidInput { reason } => write!(f, "Invalid input: {reason}"),
+			Self::InUse { reason } => write!(f, "In use: {reason}"),
 			Self::Io { context, source } => write!(f, "{context}: {source}"),
 		}
 	}

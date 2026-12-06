@@ -351,23 +351,77 @@ function pathOrderLine(posixPath: string): string {
 /** Words in shell text that could name a function. */
 const FUNCTION_NAME_WORD = /[A-Za-z0-9_.:+@%,-]+/g;
 
-/** The functions `texts` name, and the functions those name in turn, found by name in their text. */
-function reachableFunctions(
-	byName: ReadonlyMap<string, ShellFunction>,
-	texts: readonly string[],
-	seen: Set<string> = new Set(),
-): Set<string> {
-	const pending = [...texts];
+/** The words of each function's text that could name a function, read once per set of definitions. */
+function functionWords(definitions: ShellDefinitions): Map<ShellFunction, ReadonlySet<string>> {
+	return new Map(definitions.functions.map((fn) => [fn, new Set(fn.definition.match(FUNCTION_NAME_WORD) ?? [])]));
+}
+
+/** Which bash functions a command gets, and which of those it defines only on first call. */
+interface BashFunctionPlan {
+	readonly replayed: readonly ShellFunction[];
+	readonly deferred: readonly ShellFunction[];
+}
+
+/** Each set of definitions' plan, worked out once: a load renders both files from it, and a failed command's hint reads it. */
+const bashFunctionPlans = new WeakMap<ShellDefinitions, BashFunctionPlan>();
+
+function bashFunctionPlan(definitions: ShellDefinitions): BashFunctionPlan {
+	const known = bashFunctionPlans.get(definitions);
+	if (known !== undefined) return known;
+	const words = functionWords(definitions);
+	const byName = new Map(definitions.functions.map((fn) => [fn.name, fn]));
+	const aliasWords = definitions.aliases.flatMap((alias) => alias.value.match(FUNCTION_NAME_WORD) ?? []);
+
+	// Every function but Tab completion's own, and those a kept function or an alias names, found by name in their text.
+	const completion = new Set(definitions.completionFunctions);
+	const kept = new Set(definitions.functions.filter((fn) => !completion.has(fn.name)).map((fn) => fn.name));
+	const pending: Iterable<string>[] = [
+		...definitions.functions.filter((fn) => !completion.has(fn.name)).map((fn) => words.get(fn)!),
+		aliasWords,
+	];
 	while (pending.length > 0) {
-		const text = pending.pop()!;
-		for (const word of text.match(FUNCTION_NAME_WORD) ?? []) {
+		for (const word of pending.pop()!) {
 			const fn = byName.get(word);
-			if (fn === undefined || seen.has(word)) continue;
-			seen.add(word);
-			pending.push(fn.definition);
+			if (fn === undefined || kept.has(word)) continue;
+			kept.add(word);
+			pending.push(words.get(fn)!);
 		}
 	}
-	return seen;
+	const replayed = definitions.functions.filter((fn) => kept.has(fn.name));
+
+	const named = new Set<string>(aliasWords);
+	for (const fn of replayed) if (!fn.name.startsWith("_")) for (const word of words.get(fn)!) named.add(word);
+	// A call-stack reader stays defined. So does every function that calls, by name, one that reads past its own
+	// caller: deferred, that function's first call would put its stub's frame among the callers the reader reads. A
+	// reader of only `$FUNCNAME` or `${FUNCNAME[1]}` sees the same names either way. A computed call isn't seen.
+	const callers = new Map<string, ShellFunction[]>();
+	for (const fn of replayed)
+		for (const word of words.get(fn)!) {
+			if (word === fn.name) continue;
+			const list = callers.get(word);
+			if (list === undefined) callers.set(word, [fn]);
+			else list.push(fn);
+		}
+	const stackBound = new Set<string>();
+	const bound = replayed
+		.filter((fn) => READS_CALL_STACK.test(fn.definition.replace(OWN_FRAMES, "")))
+		.map((fn) => fn.name);
+	while (bound.length > 0) {
+		const name = bound.pop()!;
+		if (stackBound.has(name)) continue;
+		stackBound.add(name);
+		for (const caller of callers.get(name) ?? []) if (!stackBound.has(caller.name)) bound.push(caller.name);
+	}
+	const deferred = replayed.filter(
+		(fn) =>
+			fn.name.startsWith("_") &&
+			!named.has(fn.name) &&
+			!stackBound.has(fn.name) &&
+			!READS_CALL_STACK.test(fn.definition),
+	);
+	const plan = { replayed, deferred };
+	bashFunctionPlans.set(definitions, plan);
+	return plan;
 }
 
 /**
@@ -377,15 +431,7 @@ function reachableFunctions(
  * (nvm's `__nvm` calls `nvm`), and a helper can be called by a computed name, so neither says a function is unused.
  */
 export function replayedBashFunctions(definitions: ShellDefinitions): ShellFunction[] {
-	const byName = new Map(definitions.functions.map((fn) => [fn.name, fn]));
-	const completion = new Set(definitions.completionFunctions);
-	const roots = definitions.functions.filter((fn) => !completion.has(fn.name));
-	const kept = reachableFunctions(
-		byName,
-		[...roots.map((fn) => fn.definition), ...definitions.aliases.map((alias) => alias.value)],
-		new Set(roots.map((fn) => fn.name)),
-	);
-	return definitions.functions.filter((fn) => kept.has(fn.name));
+	return [...bashFunctionPlan(definitions).replayed];
 }
 
 /**
@@ -396,36 +442,7 @@ export function replayedBashFunctions(definitions: ShellDefinitions): ShellFunct
  * (`"_git_$command"`). Deferring them keeps each command's start short; any call still runs the function's own body.
  */
 export function deferredBashFunctions(definitions: ShellDefinitions): ShellFunction[] {
-	const replayed = replayedBashFunctions(definitions);
-	const named = new Set<string>();
-	for (const text of [
-		...replayed.filter((fn) => !fn.name.startsWith("_")).map((fn) => fn.definition),
-		...definitions.aliases.map((alias) => alias.value),
-	])
-		for (const word of text.match(FUNCTION_NAME_WORD) ?? []) named.add(word);
-	// A call-stack reader stays defined. So does every function that calls, by name, one that reads past its own
-	// caller: deferred, that function's first call would put its stub's frame among the callers the reader reads. A
-	// reader of only `$FUNCNAME` or `${FUNCNAME[1]}` sees the same names either way. A computed call isn't seen.
-	const words = new Map(replayed.map((fn) => [fn.name, new Set(fn.definition.match(FUNCTION_NAME_WORD) ?? [])]));
-	const deep = replayed.filter((fn) => READS_CALL_STACK.test(fn.definition.replace(OWN_FRAMES, "")));
-	const stackBound = new Set(deep.map((fn) => fn.name));
-	for (let grew = true; grew; ) {
-		grew = false;
-		for (const fn of replayed) {
-			if (stackBound.has(fn.name)) continue;
-			if ([...(words.get(fn.name) ?? [])].some((word) => word !== fn.name && stackBound.has(word))) {
-				stackBound.add(fn.name);
-				grew = true;
-			}
-		}
-	}
-	return replayed.filter(
-		(fn) =>
-			fn.name.startsWith("_") &&
-			!named.has(fn.name) &&
-			!stackBound.has(fn.name) &&
-			!READS_CALL_STACK.test(fn.definition),
-	);
+	return [...bashFunctionPlan(definitions).deferred];
 }
 
 /**

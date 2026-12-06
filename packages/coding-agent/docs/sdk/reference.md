@@ -76,7 +76,7 @@ Atomic reads primary `.atomic` locations first and legacy `.pi` locations for co
 - Custom models (`models.json`)
 - Credentials (`auth.json`)
 - Opt-in JSONL sessions (`sessions/`, when JSONL storage is selected; default sessions live in SQLite at `~/.atomic/workflows/journal.sqlite`)
-- The TypeScript extension transpile cache (`cache/transpile/`, one directory per Atomic version; a version's directory is removed once no Atomic process has used it for a week)
+- The TypeScript extension transpile cache (`cache/transpile/`, one directory per Atomic version; a version's directory is removed after no Atomic process has used it for a week)
 
 `agentDir` is per session, not per process. Each session caches its transpiled extensions under its own `agentDir`. Without the option, a session reads `ATOMIC_CODING_AGENT_DIR` when created. Sessions in one process can use different agent directories. Extension loads never create `agentDir`; if it does not exist, loads skip the cache.
 
@@ -217,7 +217,7 @@ Remote catalogs persist locally so later runtimes can restore them without a net
 
 A running session exposes the runtime it uses as `session.modelRuntime`, so you can add a provider to a live session without creating a new runtime. For example, `session.modelRuntime.registerProvider("acme", { ... })` makes the provider's models available to that session's model selection and compaction.
 
-`registerProvider()`, `registerNativeProvider()`, and `unregisterProvider()` return at once and refresh the catalog from cache in the background while checking provider credentials. `await modelRuntime.whenRegistrationRefreshesSettled()` resolves once no registration refresh is running, including refreshes started while you wait.
+`registerProvider()`, `registerNativeProvider()`, and `unregisterProvider()` return at once and refresh the catalog from cache in the background while checking provider credentials. `await modelRuntime.whenRegistrationRefreshesSettled()` resolves when no registration refresh is running, including refreshes started while you wait.
 
 ### API keys and OAuth
 
@@ -455,7 +455,7 @@ const { session } = await createAgentSession({
 
 Use `defineTool()` for standalone definitions and arrays like `customTools: [myTool]`. Inline `atomic.registerTool({ ... })` infers parameter types automatically.
 
-Custom tools passed via `customTools` combine with extension-registered tools. When you pass a plain-name `tools` allowlist, include each custom or extension tool you want active (for example `tools: ["read", "bash", "my_tool"]`). Modifier-only lists keep default activation and can enable inactive tools with `+name`. `excludedTools` removes any matching tool from the active set.
+Custom tools passed in `customTools` combine with extension-registered tools. When you pass a plain-name `tools` allowlist, include each custom or extension tool you want active (for example `tools: ["read", "bash", "my_tool"]`). Modifier-only lists keep default activation and can enable inactive tools with `+name`. `excludedTools` removes any matching tool from the active set.
 
 `ToolDefinition.constrainedSampling` survives `defineTool()`, `customTools`, tool wrappers, inspection, and interactive terminal execution:
 
@@ -497,7 +497,7 @@ For PowerShell use `PowerShellToolDetails`, and for edit use `EditToolDetails`. 
 
 #### Detachable tool calls
 
-A tool whose work does not need the session once started (such as a CI run, deployment, or external job) can set `detachable: true`. Re-running it with the same call ID and arguments after a restart must be safe, because a host may re-dispatch it if the previous process died.
+A tool whose work doesn't need the session after it starts (such as a CI run, deployment, or external job) can set `detachable: true`. Re-running it with the same call ID and arguments after a restart must be safe, because a host may re-dispatch it if the previous process died.
 
 ```typescript
 const waitForCi = defineTool({
@@ -512,14 +512,14 @@ const waitForCi = defineTool({
 
 `detachable` can also be a predicate on the call's arguments. Only calls returning `true` may detach. Built-in shell tools and Intercom use predicates so only a shell `wait` without a budget, an Intercom `ask`, and a `contact_supervisor` decision request can detach. Intercom reply waits stay live when multi-node routing is active.
 
-A detachable call follows its message's `concurrency` ordering before starting. If a tool must save a durable handoff first, set `detachmentRequiresReady: true`: check `toolCallNeedsDetachmentHandoff(signal)` while running, then call `markToolCallReadyForDetachment(signal)` once saved. The call detaches only after both that signal and the host's delay (or returns inline if it finishes sooner).
+A detachable call follows its message's `concurrency` ordering before starting. If a tool must save a durable handoff first, set `detachmentRequiresReady: true`: check `toolCallNeedsDetachmentHandoff(signal)` while running, then call `markToolCallReadyForDetachment(signal)` after it's saved. The call detaches only after both that signal and the host's delay (or returns inline if it finishes sooner).
 
 Without a detachment policy, detachable calls run inline. A host using persistent storage enables detachment with `session.setToolDetachment({ afterMs })`, where `afterMs` is any finite number from `0` to `MAX_TOOL_DETACHMENT_AFTER_MS` (`2,147,483,647`):
 
 - **Inline vs. detached:** Calls finishing within `afterMs` complete inline. Calls still running detach: the turn's other results save, the detached call remains pending, and `prompt()` resolves so the host can release or dispose of the session.
 - **Interrupts:** Once a turn is interrupted, inline calls no longer detach (even if marked ready in the same tick). They keep their result if they stop within `ATOMIC_TOOL_ABORT_GRACE_MS` (default 10 s); otherwise they record `Operation aborted` and later outcomes are discarded. Queued calls fail immediately with `Operation aborted`. Calls that detached before the interrupt are unaffected and remain available from `takeDetachedToolCalls()`.
-- **`session.takeDetachedToolCalls()`:** Returns each detached call once as a `DetachedToolCall` (`toolCallId`, `toolName`, non-rejecting `result` promise, `abort(reason)`). Calls whose turn the transcript has moved past are cancelled, dropped, and logged as `stale-detached-call`. Thrown errors become `isError` results; errors with a string `code` populate `details.error` via `toJSON()` (or a fallback object with `serialization: "fallback"` if `toJSON()` throws). Unrecordable payloads record a call error instead, while session-store failures still reject resume.
-- **`session.resumeDetachedTurn(results, onRecorded?)`:** On a reopened session, records each result after its call (invoking optional `onRecorded(toolCallIds)` once recorded) and continues the turn without a new user message once every detachable call of that turn has a result. You can supply results across multiple calls; until the last arrives, `hasPendingDetachedTurn()` stays `true`. Duplicate, already-answered, or stale results are ignored (stale ones log `stale-detached-call`), while results for nonexistent calls throw `unknown-tool-call`. Calling with no new results continues a turn whose calls already have results.
+- **`session.takeDetachedToolCalls()`:** Returns each detached call once as a `DetachedToolCall` (`toolCallId`, `toolName`, non-rejecting `result` promise, `abort(reason)`). Calls whose turn the transcript has moved past are cancelled, dropped, and logged as `stale-detached-call`. Thrown errors become `isError` results; errors with a string `code` populate `details.error` through `toJSON()` (or a fallback object with `serialization: "fallback"` if `toJSON()` throws). Unrecordable payloads record a call error instead, while session-store failures still reject resume.
+- **`session.resumeDetachedTurn(results, onRecorded?)`:** On a reopened session, records each result after its call (invoking optional `onRecorded(toolCallIds)` after they're recorded) and continues the turn without a new user message after every detachable call of that turn has a result. You can supply results across multiple calls; until the last arrives, `hasPendingDetachedTurn()` stays `true`. Duplicate, already-answered, or stale results are ignored (stale ones log `stale-detached-call`), while results for nonexistent calls throw `unknown-tool-call`. Calling with no new results continues a turn whose calls already have results.
 - **`session.isWaitingOnDetachedResults()`:** Reports whether the transcript still awaits a detached result. While waiting under a detachment policy, nothing starts a turn on the idle session (including subagent notices, steering, follow-ups, and post-compaction continuations); held custom messages are persisted and replayed after `resumeDetachedTurn()` continues the turn. Do not call `prompt()` while waiting on results.
 - **`session.hasPendingDetachedTurn()` and `session.redispatchDetachedToolCalls()`:** `hasPendingDetachedTurn()` reports whether a reopened transcript ends on a detached turn; continue it with `redispatchDetachedToolCalls()` and `resumeDetachedTurn()` instead of prompting again. `redispatchDetachedToolCalls()` restarts unanswered detachable calls with their original IDs and arguments and emits `tool_execution_start` before returning.
 
@@ -656,7 +656,7 @@ const extension: ExtensionFactory = (atomic) => {
 
 Extensions can register tools, subscribe to events, add commands, and more. See [Extensions](/extensions) for the full API.
 
-**Event Bus:** Extensions can communicate via `atomic.events`. Pass a shared `eventBus` to `DefaultResourceLoader` if you need to emit or listen from outside:
+**Event Bus:** Extensions can communicate through `atomic.events`. Pass a shared `eventBus` to `DefaultResourceLoader` if you need to emit or listen from outside:
 
 ```typescript
 import { createEventBus, DefaultResourceLoader } from "@bastani/atomic";
@@ -884,7 +884,7 @@ Construct or open concrete `SessionStore` implementations directly when you mana
 
 - **`SqlSessionStore.open(database, { prefix?, cwdMatcher? })`:** Opens a SQL-backed session store on a caller-owned `SqliteDatabase` or storage adapter handle. Close the store, then close the database handle.
 - **`JsonlSessionStore.open(directory, { exactDirectory?, scanExisting?, lockFs?, createDirectory? })`:** Opens a JSONL session directory store (creates `directory` unless `createDirectory: false`). `exactDirectory` defaults to `false`, which keeps each project's sessions in a `--<encoded-cwd>--<cwd-hash>` subdirectory of `directory` (see [File location](/session-format#file-location)). By contrast, `sessionStore: { kind: "jsonl", dir }` opens `JsonlSessionStore.open(dir, { exactDirectory: true })` and writes `.jsonl` files directly in `dir`. Pass `{ exactDirectory: true }` when opening the same flat layout directly.
-- **`new MemorySessionStore(cwdMatcher?, historyFiles?)`:** Creates a caller-owned in-memory store that preserves history in RAM across `session.release()` and `runtime.rehydrate()`. To enable disk spilling of released history under `<agentDir>/released-history/`, open the memory store via `resolveSessionStore(cwd, { agentDir, sessionStore: { kind: "memory" } })`.
+- **`new MemorySessionStore(cwdMatcher?, historyFiles?)`:** Creates a caller-owned in-memory store that preserves history in RAM across `session.release()` and `runtime.rehydrate()`. To enable disk spilling of released history under `<agentDir>/released-history/`, open the memory store with `resolveSessionStore(cwd, { agentDir, sessionStore: { kind: "memory" } })`.
 
 Coordinate single-writer session ownership across processes with session claims (stored at `<agentDir>/session-claims/<sessionId>.json`, refreshed on a 15-second heartbeat, with a 60-second staleness window for remote hosts and automatic dead-claim takeover):
 
@@ -897,7 +897,7 @@ Coordinate single-writer session ownership across processes with session claims 
 When managing multiple sessions that share a working directory (or inside `createAgentSessionRuntime()`), split directory-scoped service initialization from session creation:
 
 - **`createAgentSessionServices(options)`:** Accepts `{ cwd, agentDir?, settingsManager?, modelRuntime?, extensionFlagValues?, resourceLoaderOptions?, resourceLoaderReloadOptions? }` and returns shared `AgentSessionServices` (`cwd`, `agentDir`, `modelRuntime`, `settingsManager`, `resourceLoader`, `diagnostics`).
-- **`createAgentSessionFromServices(options)`:** Creates an `AgentSession` backed by those shared services without re-discovering extensions, skills, or models. Accepts `{ services, sessionManager, sessionStartEvent?, model?, thinkingLevel?, fallbackModels?, isFallbackModelAllowed?, scopedModels?, tools?, builtins?, excludedTools?, noTools?, customTools?, extensionBindings?, releaseWhenIdle?, intercom? }`. It does **not** accept `workspace`, `snapshots`, `storage`, `sessionStore`, `resourceAdmission`, `systemPromptTransform`, or `initialContextTransform` (bind storage via `sessionManager` and scope `resourceAdmission` via `withResourceAdmission()`).
+- **`createAgentSessionFromServices(options)`:** Creates an `AgentSession` backed by those shared services without re-discovering extensions, skills, or models. Accepts `{ services, sessionManager, sessionStartEvent?, model?, thinkingLevel?, fallbackModels?, isFallbackModelAllowed?, scopedModels?, tools?, builtins?, excludedTools?, noTools?, customTools?, extensionBindings?, releaseWhenIdle?, intercom? }`. It does **not** accept `workspace`, `snapshots`, `storage`, `sessionStore`, `resourceAdmission`, `systemPromptTransform`, or `initialContextTransform` (bind storage with `sessionManager` and scope `resourceAdmission` with `withResourceAdmission()`).
 
 `SessionManager.create()`, `open()`, `continueRecent()`, `forkFrom()`, and all mutations are asynchronous. `SessionManager.inMemory()` with no entries is synchronous; when supplying entries, await `SessionManager.inMemory(cwd, options, entries)` and keep the input array stable until it resolves. A resolved write is committed (there is no `flush()` method), and a failed write rejects with the store's typed error without publishing the entry. Reads remain synchronous.
 
@@ -1058,7 +1058,7 @@ Key `DefaultResourceLoader` discovery options:
 - `additionalPromptTemplatePaths`, `noPromptTemplates`, `additionalThemePaths`, `noThemes`, `noContextFiles`: add or disable prompt templates, themes, and `AGENTS.md` context files.
 - `reportUnreadableContextFiles`: by default a reload warns once about each context or system prompt file it finds but cannot read. Set `false` when you show `loader.getContextDiagnostics()` yourself, or embed `InteractiveMode`, which lists them after each reload. A loader built from another's inheritance snapshot follows it, and `createAgentSession` takes the same option for the loader it creates when you pass none.
 
-Package MCP servers discovered by `DefaultResourceLoader` connect through the bundled MCP client extension and register their tools as `mcp__<server>__<tool>` (defaulting to `codemode` exposure). Extensions can also register MCP servers dynamically with `atomic.registerMcpServer(name, config)` and inspect the merged package and extension list via `atomic.getMcpServerContributions()` (or subscribe with `atomic.onMcpServerContributionsChanged(listener)`). Custom `ResourceLoader` implementations can provide `getMcpServerContributions()` returning `McpServerContribution[]`; return only contributions allowed by your loader's trust policy. Normal MCP configuration overrides still apply. See [MCP servers](/mcp-servers) for connection and tool invocation.
+Package MCP servers discovered by `DefaultResourceLoader` connect through the bundled MCP client extension and register their tools as `mcp__<server>__<tool>` (defaulting to `codemode` exposure). Extensions can also register MCP servers dynamically with `atomic.registerMcpServer(name, config)` and inspect the merged package and extension list with `atomic.getMcpServerContributions()` (or subscribe with `atomic.onMcpServerContributionsChanged(listener)`). Custom `ResourceLoader` implementations can provide `getMcpServerContributions()` returning `McpServerContribution[]`; return only contributions allowed by your loader's trust policy. Normal MCP configuration overrides still apply. See [MCP servers](/mcp-servers) for connection and tool invocation.
 
 ### Copy extension handlers in `extensionsOverride` {#copying-extension-handlers-in-extensionsoverride}
 
@@ -1120,7 +1120,7 @@ interface LoadExtensionsResult {
 - `streamingBehavior`: `"steer"` or `"followUp"` when sending while a turn is active; omitting it while streaming rejects with `AgentSessionBusyError`.
 - `startTurnOnly`: when `true`, starts a turn only if the session is idle and queued messages are not paused. When a turn is already running or queued input is paused, nothing is sent or queued, `preflightResult` is called with `(true, "handled")`, and `prompt()` resolves with `undefined`.
 - `source`: `InputSource` metadata for `input` hooks.
-- `preflightResult`: callback `(success, disposition?)` invoked once preflight accepts (`"handled"`, `"queued"`, or `"started"`) or rejects the prompt.
+- `preflightResult`: callback `(success, disposition?)` invoked after preflight accepts (`"handled"`, `"queued"`, or `"started"`) or rejects the prompt.
 
 ### Session disposal and lifecycle
 
@@ -1439,7 +1439,7 @@ These helpers let extensions and SDK code follow [debug mode](/development#debug
 | `DebugLogUnwritableError` | `debug-log-unwritable` | The debug log or a trace file cannot be created or appended to. It is not thrown: it is recorded once per process, shown as one warning, and returned by `getDebugLogFailure()`. | `path`, `hint`, `retryable: false`, `cause` | Make the directory writable, or turn debug mode off. |
 | `DebugConfigError` | `invalid-setting` | `setDebugSetting()` or the RPC `set_debug` command received something other than `true` or `false`. It is thrown before anything changes. | `source` (`"sdk"` or `"rpc"`), `field` (`"enabled"`), `received` (the value's type, never the value), `hint`, `retryable: false` | Pass `true` or `false`. |
 
-Both extend `DebugError`, whose `code` is a `DebugErrorCode` and whose `fields()` returns the fields above. Branch on the class or `code`, not the message. `isDebugError`, `isDebugLogUnwritableError` and `isDebugConfigError` recognize them, including an error that crossed a process boundary as a plain object with the same `name` and `code`.
+Both extend `DebugError`, whose `code` is a `DebugErrorCode` and whose `fields()` returns the fields that the preceding table lists. Branch on the class or `code`, not the message. `isDebugError`, `isDebugLogUnwritableError` and `isDebugConfigError` recognize them, including an error that crossed a process boundary as a plain object with the same `name` and `code`.
 
 To pass one between processes, `serializeDebugError(error)` turns it into a `SerializedDebugError` (`name`, `code`, `message`, `hint`, `retryable`, `fields`, and a cause chain of at most eight errors), and `rehydrateDebugError(serialized)` rebuilds the same class with the same fields. An unknown `name` comes back as a `DebugError` that keeps its `name`, `code`, `fields` and `retryable`. The RPC client does this for you: when Atomic refuses `set_debug`, `setDebug()` rejects with the `DebugConfigError`.
 
@@ -1715,17 +1715,17 @@ Supervisor operations return a discriminated `Result<T, E>` union (`{ ok: true; 
 - `{ kind: "settled"; taskId; result }`: the task finished before the wait budget elapsed.
 - `{ kind: "yielded"; taskId; waitId; reason }`: the observation returned while the task kept running (`reason` is `"explicit"`, `"default-background"`, `"elapsed"`, `"intercom-coordination"`, or `"input-needed"`).
 
-`host.startAgentTask(intent, operation, runnerFactory)` returns `Promise<Result<{ taskId, lease }, StartFailure>>` after setup. The factory receives the original `AbortSignal`, reference, and `reportActivity` context, and returns separate `result` and `cleanup` promises (report cleanup only once confirmed). Replaying the same operation reuses execution without calling another factory.
+`host.startAgentTask(intent, operation, runnerFactory)` returns `Promise<Result<{ taskId, lease }, StartFailure>>` after setup. The factory receives the original `AbortSignal`, reference, and `reportActivity` context, and returns separate `result` and `cleanup` promises (report cleanup only after it's confirmed). Replaying the same operation reuses execution without calling another factory.
 
 Use `observeAgentLaunch(taskId, policy?)`, `waitForTask`, `resolveTask`, `cancelTask`, `watchOwnerTasks`, and `close(cause)` on `AgentTaskHost`:
 
-- `observeAgentLaunch()` returns once registered, yielding with reason `"explicit"` for `{ kind: "background" }` and `"default-background"` without a policy (subagents run in the background).
+- `observeAgentLaunch()` returns after it's registered, yielding with reason `"explicit"` for `{ kind: "background" }` and `"default-background"` without a policy (subagents run in the background).
 - `waitForTask(taskId, budgetMs?, onRegistered?, signal?)` waits up to `budgetMs` (or the owner's agent budget if omitted); aborting `signal` ends the wait immediately with `{ ok: false, error: { code: "ObserverCancelled", message } }`.
 - Yielding or cancelling an observation does not stop execution. Cancellation and cleanup failures stay observable, and `host.close(cause)` stays pending until runners acknowledge cleanup.
 
 ### Finished task retention and eviction
 
-An owner keeps its 256 most recently finished tasks (`FINISHED_TASK_RETENTION`), counting a task as finished once both its result settles and its cleanup is reaped:
+An owner keeps its 256 most recently finished tasks (`FINISHED_TASK_RETENTION`), counting a task as finished when both its result settles and its cleanup is reaped:
 
 - Queued, running, stopping, quarantined-cleanup, and failed-cleanup tasks are never evicted.
 - Beyond 256 finished tasks, the oldest finished task is evicted, emitting `task-evicted` on `watchOwnerTasks` and omitting it from later snapshots.
@@ -1763,7 +1763,7 @@ Without a supported owner, explicit background execution is refused. Native Wind
 - `isCurrent(route)` and `routeNamesPrompt(route, prompt)`: verify both identities before answering.
 - `hold(prompt, signal, cancelValue)`: enqueues a prompt and awaits its validated answer, adding `createdAt`. Aborting `signal` removes the request even while queued; the adapter owns timeout cancellation.
 
-`HeldPromptKind`, `HeldPromptAnswer`, `HeldPromptResult`, and `HeldPrompts` are exported types. Discard unsent form state once a prompt is no longer current.
+`HeldPromptKind`, `HeldPromptAnswer`, `HeldPromptResult`, and `HeldPrompts` are exported types. Discard unsent form state when a prompt is no longer current.
 
 - `watchHeldPromptAttention(sessionId, report)`: maps the current prompt to task `input-needed` activity and returns a stop function.
 - `isHeldPromptInput(input)` and `isPresentationHostInput(input)`: distinguish Atomic's held-prompt adapter and presentation fallback adapter from explicit SDK `humanInput` adapters.
@@ -1774,11 +1774,11 @@ Only Atomic's interactive hosts with a task inspector hold child prompts automat
 
 Task inspectors display references to the bound child conversation: prompts, responses, provider errors, thinking blocks, tool calls and results, shell commands and output, compaction boundaries, branch summaries, and displayed extension messages. Model-only custom messages and non-rendered entries are excluded. Unbound or empty histories report `Transcript unavailable`, and saved history grants no authority to restart or control a task.
 
-#### Steering and pausing agent tasks
+#### Steer and pause agent tasks {#steering-and-pausing-agent-tasks}
 
 `TaskViewSource` exposes optional methods for sending messages to, clearing queues on, and pausing or resuming running agent tasks:
 
-- **`TaskViewSource.sendTaskMessage(id, text, lane?)`:** Delivers typed text directly to an agent task's session on `lane` (`"steer"` default or `"followUp"`, `TaskMessageLane`). While busy, text waits in the task's queue and is delivered raw at that lane's boundary; idle tasks start a turn, and finished subagents resume. Resolves once the session accepts the text.
+- **`TaskViewSource.sendTaskMessage(id, text, lane?)`:** Delivers typed text directly to an agent task's session on `lane` (`"steer"` default or `"followUp"`, `TaskMessageLane`). While busy, text waits in the task's queue and is delivered raw at that lane's boundary; idle tasks start a turn, and finished subagents resume. Resolves after the session accepts the text.
 - **`TaskViewSource.clearTaskQueue(id)`:** Removes queued typed messages (`QueuedTaskMessages`: `{ steering, followUp }`) for the editor without removing messages from other agents.
 - **`TaskViewSource.pauseTask(id)` and `resumeTask(id)`:** `pauseTask(id)` interrupts the task's active turn (like `Esc` in a subagent chat), returns removed typed messages (plus an optional `warning` if pause state could not be persisted), and holds remaining queued work until `resumeTask(id)` releases the queue before the next prompt.
 

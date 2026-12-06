@@ -615,6 +615,11 @@ export type SnapshotSaveReport =
 			 * when it couldn't be taken out, is named as hidden under the mount); saves don't include it.
 			 */
 			readonly writtenWhileDetached?: SnapshotWrittenWhileDetached;
+			/**
+			 * Present on Windows, once, when Windows wouldn't make the worktree's folder refuse new files while the image
+			 * is detached, with why. Saves still keep beside the worktree what is written there meanwhile.
+			 */
+			readonly unprotectedFolder?: { readonly folder: string; readonly reason: string };
 			readonly ms: number;
 	  }
 	| {

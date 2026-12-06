@@ -20,6 +20,7 @@ export interface NativeBlockdiffBinding {
 	blockdiffProbe(directory: string): Promise<BlockdiffCapabilities>;
 	blockdiffCreate(options: BlockdiffCreateOptions): Promise<BlockdiffCreateResult>;
 	blockdiffApply(options: BlockdiffApplyOptions): Promise<BlockdiffApplyResult>;
+	blockdiffCloneFile(source: string, destination: string): Promise<boolean>;
 	blockdiffHashSegments(filePath: string, segmentBytes: number): Promise<BlockdiffSegmentHashesResult>;
 	blockdiffVerifySegmentHashes(
 		filePath: string,
@@ -42,6 +43,7 @@ export function loadNativeBlockdiff(): NativeBlockdiffBinding {
 		typeof binding.blockdiffProbe !== "function" ||
 		typeof binding.blockdiffCreate !== "function" ||
 		typeof binding.blockdiffApply !== "function" ||
+		typeof binding.blockdiffCloneFile !== "function" ||
 		typeof binding.blockdiffHashSegments !== "function" ||
 		typeof binding.blockdiffVerifySegmentHashes !== "function" ||
 		typeof binding.mountHelperRequest !== "function" ||

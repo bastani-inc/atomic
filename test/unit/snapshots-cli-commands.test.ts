@@ -468,6 +468,18 @@ describe("atomic snapshots on, off and storage", () => {
 		assert.deepEqual(readSettings(join(ws.agentDir, "settings.json")).snapshots, { storage: ws.storageUrl });
 	});
 
+	test("a refusal names its code once, in front of the message", async () => {
+		const ws = newWorkspace("atomic-cli-code-once-");
+		const refused = await cli(ws, ["storage", "postgres://db.example/snapshots"]);
+		assert.equal(refused.code, 1);
+		assert.equal(refused.err.length, 1);
+		const line = refused.err[0]!;
+		assert.ok(line.startsWith("Error (bad-storage-url): "), line);
+		assert.equal(line.split("bad-storage-url").length - 1, 1, line);
+		// The message keeps its own sentences: the summary still ends where the hint starts.
+		assert.doesNotMatch(line, / \. /, line);
+	});
+
 	test("on turns snapshots on with the storage it is given or the storage already saved", async () => {
 		const ws = newWorkspace("atomic-cli-on-");
 		const withStorage = await cli(ws, ["on", "--storage", ws.storageUrl]);

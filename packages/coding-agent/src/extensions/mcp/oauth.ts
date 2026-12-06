@@ -115,8 +115,9 @@ function mergeScopes(...scopes: (string | undefined)[]): string | undefined {
 	return merged.length > 0 ? merged.join(" ") : undefined;
 }
 
-// A token-free tombstone keeps revocation durable, including for other processes' late sign-ins.
-type StoredState = McpOAuthState & { credentialGeneration?: string };
+// A token-free tombstone keeps revocation durable, including for other processes' late sign-ins. Every write
+// gets a new `revision`, so a refresh can tell that the state it loaded changed before it saves.
+type StoredState = McpOAuthState & { credentialGeneration?: string; revision?: string };
 type StoredStates = Record<string, StoredState>;
 const refreshQueues = new WeakMap<AuthStorageBackend, Map<string, Promise<unknown>>>();
 const writeQueues = new WeakMap<AuthStorageBackend, Promise<unknown>>();
@@ -149,7 +150,49 @@ export interface McpOAuthServerStore extends McpOAuthStateStore {
 	/** Run `fn` while no other process refreshes the server's tokens. */
 	withRefreshLock<T>(fn: () => Promise<T>): Promise<T>;
 	/** Capture ownership for one flow; logout invalidates its subsequent reads and writes. */
-	fenced(): McpOAuthStateStore;
+	fenced(): McpOAuthFencedStore;
+	/**
+	 * Like `fenced`, and every later read and write must find the state this flow loaded first or saved last;
+	 * otherwise they throw `McpCredentialsChangedError` and write nothing. A refresh uses it, so it never merges
+	 * its tokens into a state another holder wrote meanwhile, even when that holder took over a stale refresh lock.
+	 */
+	exclusive(): McpOAuthStateStore;
+}
+
+/** A flow's fenced view of a server's state. */
+export interface McpOAuthFencedStore extends McpOAuthStateStore {
+	/** An exclusive view (see `McpOAuthServerStore.exclusive`) fenced by this flow's ownership. */
+	exclusive(): McpOAuthStateStore;
+}
+
+/**
+ * The stored state as text with sorted keys, so two reads compare equal exactly when the content is the same,
+ * whichever version wrote it.
+ */
+function fingerprint(value: unknown): string {
+	return JSON.stringify(value ?? null, (_key, item: unknown) =>
+		item && typeof item === "object" && !Array.isArray(item)
+			? Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+			: item,
+	);
+}
+
+/** The credentials of a stored state, as text that compares equal exactly when they are the same. */
+function credentialsOf(state: McpOAuthState | undefined): string {
+	return fingerprint({
+		clientInformation: state?.clientInformation,
+		tokens: state?.tokens,
+		tokensExpireAt: state?.tokensExpireAt,
+		issuedBy: state?.issuedBy,
+	});
+}
+
+/** The stored sign-in changed while a flow worked on it, so the flow wrote nothing. */
+export class McpCredentialsChangedError extends Error {
+	constructor() {
+		super("The stored MCP sign-in changed while it was being refreshed");
+		this.name = "McpCredentialsChangedError";
+	}
 }
 
 /** Per-server OAuth state (client registration, tokens, pending PKCE verifier) in `mcp-auth.json`. */
@@ -167,37 +210,58 @@ export class McpOAuthCredentialStore {
 
 	forServer(name: string, serverUrl: string): McpOAuthServerStore {
 		const { key, legacyKey } = storeKeys(name, serverUrl);
-		const scoped = (fenced: boolean): McpOAuthStateStore => {
-			const generation = fenced
-				? this.inWriteTurn(() => this.readAsync()).then(
-						(initial) => (initial[key] ?? initial[legacyKey])?.credentialGeneration,
-					)
-				: undefined;
+		/** `owned`: the ownership of the flow an exclusive view belongs to; captured now when absent. */
+		const scoped = (
+			mode: "plain" | "fenced" | "exclusive",
+			owned?: Promise<string | undefined>,
+		): McpOAuthFencedStore => {
+			const fenced = mode !== "plain";
+			const generation =
+				owned ??
+				(fenced
+					? this.inWriteTurn(() => this.readAsync()).then(
+							(initial) => (initial[key] ?? initial[legacyKey])?.credentialGeneration,
+						)
+					: undefined);
 			generation?.catch(() => {});
 			const check = (state: StoredState | undefined, owned: string | undefined) => {
 				if (fenced && state?.credentialGeneration !== owned) throw new McpSignInCancelledError();
+			};
+			// Exclusive: the stored state this flow loaded first or wrote last. Compared whole, not by revision
+			// alone, since an earlier version writes without changing the revision.
+			let seen: string | undefined;
+			const unchanged = (state: StoredState | undefined) => {
+				if (mode !== "exclusive") return;
+				if (seen === undefined) seen = fingerprint(state);
+				else if (fingerprint(state) !== seen) throw new McpCredentialsChangedError();
 			};
 			return {
 				load: async () => {
 					const owned = await generation;
 					const state = (await this.claimLegacyAsync(key, legacyKey))[key];
 					check(state, owned);
+					unchanged(state);
 					if (!state) return undefined;
-					const { credentialGeneration: _generation, ...value } = state;
+					const { credentialGeneration: _generation, revision: _revision, ...value } = state;
 					return Object.keys(value).length > 1 ? value : undefined;
 				},
+				exclusive: () => scoped("exclusive", generation),
 				save: async (state) => {
 					const owned = await generation;
 					await this.writeAsync((states) => {
 						check(states[key], owned);
-						states[key] = { ...state, credentialGeneration: states[key]?.credentialGeneration };
+						unchanged(states[key]);
+						const revision = randomUUID();
+						states[key] = { ...state, credentialGeneration: states[key]?.credentialGeneration, revision };
+						if (mode === "exclusive") seen = fingerprint(states[key]);
 					});
 				},
 			};
 		};
 		return {
-			...scoped(false),
-			fenced: () => scoped(true),
+			...scoped("plain"),
+			fenced: () => scoped("fenced"),
+			exclusive: () => scoped("exclusive"),
 			withRefreshLock: (fn) => this.withRefreshLock(key, fn),
 		};
 	}
@@ -296,29 +360,32 @@ export class McpOAuthCredentialStore {
 	}
 
 	/**
-	 * Serialized logout: under the refresh lock, so a refresh saves its rotated tokens first, hands the latest
-	 * stored state to `beforeRemoving` (to revoke the grant at the server) and then removes it, whatever
-	 * `beforeRemoving` did; if it throws, the state is still removed and the error is passed on.
+	 * Serialized logout: under the refresh lock, so a refresh saves its rotated tokens first, removes the stored
+	 * state in one write, then, after the lock is released, hands what it removed to `afterRemoving` (to revoke
+	 * the grant at the server). An interrupted or hanging revocation leaves nothing stored and blocks no refresh.
 	 */
-	signOutAsync<T>(
+	async signOutAsync<T>(
 		name: string,
 		serverUrl: string,
-		beforeRemoving: (state: McpOAuthState | undefined) => Promise<T>,
+		afterRemoving: (state: McpOAuthState | undefined) => Promise<T>,
 	): Promise<{ removed: boolean; result: T }> {
 		const { key, legacyKey } = storeKeys(name, serverUrl);
-		return this.withRefreshLock(key, async () => {
-			const states = await this.inWriteTurn(() => this.readAsync());
-			const stored = states[key] ?? states[legacyKey];
-			const { credentialGeneration: _generation, signInReason: _reason, ...state } = stored ?? { serverUrl };
+		const { stored, removed } = await this.withRefreshLock(key, async () => {
 			const revocation = revoke(name, serverUrl);
-			let result: T;
-			try {
-				result = await beforeRemoving(stored ? state : undefined);
-			} finally {
-				await this.writeAsync(revocation.update);
-			}
-			return { removed: revocation.removed(), result };
+			let stored: StoredState | undefined;
+			await this.writeAsync((states) => {
+				stored = states[key] ?? states[legacyKey];
+				revocation.update(states);
+			});
+			return { stored, removed: revocation.removed() };
 		});
+		const {
+			credentialGeneration: _generation,
+			revision: _revision,
+			signInReason: _reason,
+			...state
+		} = stored ?? { serverUrl };
+		return { removed, result: await afterRemoving(stored ? state : undefined) };
 	}
 
 	/** Serialized logout without revoking the grant at the server; see `signOutAsync`. */
@@ -386,7 +453,11 @@ function revoke(name: string, serverUrl: string): { update: (states: StoredState
 	const hasCredentials = (state: StoredState | undefined) =>
 		state !== undefined &&
 		Object.keys(state).some(
-			(field) => field !== "serverUrl" && field !== "credentialGeneration" && field !== "signInReason",
+			(field) =>
+				field !== "serverUrl" &&
+				field !== "credentialGeneration" &&
+				field !== "revision" &&
+				field !== "signInReason",
 		);
 	let removed = false;
 	return {
@@ -395,7 +466,7 @@ function revoke(name: string, serverUrl: string): { update: (states: StoredState
 			const legacy = own === undefined ? states[legacyKey] : undefined;
 			removed = hasCredentials(own) || hasCredentials(legacy);
 			if (legacy) delete states[legacyKey];
-			states[key] = { serverUrl: legacyKey, credentialGeneration: randomUUID() };
+			states[key] = { serverUrl: legacyKey, credentialGeneration: randomUUID(), revision: randomUUID() };
 		},
 		removed: () => removed,
 	};
@@ -461,41 +532,53 @@ export function createMcpAuthProvider(options: {
 	/** Replace `staleToken`, the access token that expired or was rejected. */
 	const refresh = (staleToken: string | undefined, fetch: McpFetch = globalThis.fetch, challenge?: OAuthChallenge) => {
 		refreshing ??= store
-			.withRefreshLock(async () => {
-				const flowStore = store.fenced();
-				const state = await flowStore.load();
-				if (state?.tokens?.access_token !== staleToken) return;
-				if (!state?.tokens?.refresh_token) {
-					throw state?.signInReason
-						? new OAuthCredentialsDiscardedError(state.signInReason)
-						: new McpOAuthAuthorizationRequiredError();
-				}
-				const settings = await options.settings();
-				const redirectUrl =
-					callbackSettings(settings).fixedRedirectUrl ??
-					registeredRedirectUrls(state.clientInformation)[0] ??
-					FALLBACK_REDIRECT_URL;
-				const provider = createProvider(serverUrl, flowStore, settings, redirectUrl, () => {});
-				// Refreshes the tokens, or reports that a new sign-in is needed. Not cancellable: a refresh the
-				// server answered may have rotated the refresh token, so its answer must be saved.
-				const result = await authorizeMcp(provider, {
-					serverUrl,
-					resourceMetadataUrl: challenge?.resourceMetadataUrl,
-					authorizationServerMetadataUrl: settings.authServerMetadataUrl,
-					scope: challenge?.scope,
-					fetch: timedFetch(fetch),
-				}).catch(async (error: unknown) => {
-					// The credentials are gone; the reason stays for every connection until the user signs in again.
-					if (error instanceof OAuthCredentialsDiscardedError)
-						await flowStore.save({ serverUrl, signInReason: error.reason });
-					throw error;
-				});
-				if (result === "REDIRECT") throw new McpOAuthAuthorizationRequiredError();
-			})
+			.withRefreshLock(() =>
+				refreshUnlessChanged(staleToken, fetch, challenge).catch((error: unknown) => {
+					// Another holder (one that took over a stale lock) changed the stored sign-in meanwhile. This
+					// refresh wrote nothing; the retried request uses what that holder stored.
+					if (!(error instanceof McpCredentialsChangedError)) throw error;
+				}),
+			)
 			.finally(() => {
 				refreshing = undefined;
 			});
 		return refreshing;
+	};
+
+	const refreshUnlessChanged = async (
+		staleToken: string | undefined,
+		fetch: McpFetch,
+		challenge: OAuthChallenge | undefined,
+	): Promise<void> => {
+		const flowStore = store.exclusive();
+		const state = await flowStore.load();
+		if (state?.tokens?.access_token !== staleToken) return;
+		if (!state?.tokens?.refresh_token) {
+			throw state?.signInReason
+				? new OAuthCredentialsDiscardedError(state.signInReason)
+				: new McpOAuthAuthorizationRequiredError();
+		}
+		const settings = await options.settings();
+		const redirectUrl =
+			callbackSettings(settings).fixedRedirectUrl ??
+			registeredRedirectUrls(state.clientInformation)[0] ??
+			FALLBACK_REDIRECT_URL;
+		const provider = createProvider(serverUrl, flowStore, settings, redirectUrl, () => {});
+		// Refreshes the tokens, or reports that a new sign-in is needed. Not cancellable: a refresh the
+		// server answered may have rotated the refresh token, so its answer must be saved.
+		const result = await authorizeMcp(provider, {
+			serverUrl,
+			resourceMetadataUrl: challenge?.resourceMetadataUrl,
+			authorizationServerMetadataUrl: settings.authServerMetadataUrl,
+			scope: challenge?.scope,
+			fetch: timedFetch(fetch),
+		}).catch(async (error: unknown) => {
+			// The credentials are gone; the reason stays for every connection until the user signs in again.
+			if (error instanceof OAuthCredentialsDiscardedError)
+				await flowStore.save({ serverUrl, signInReason: error.reason });
+			throw error;
+		});
+		if (result === "REDIRECT") throw new McpOAuthAuthorizationRequiredError();
 	};
 
 	return {
@@ -670,14 +753,15 @@ export async function signInMcpServer(options: {
 		}
 		pending.save(next);
 	}
-	const complete = async () => {
+	/** `target`: an exclusive view when the sign-in only refreshed, so it never replaces a newer sign-in. */
+	const complete = async (target: McpOAuthStateStore = store) => {
 		const {
 			oauthState: _state,
 			codeVerifier: _verifier,
 			authorizationBinding: _started,
 			...credentials
 		} = pending.load() ?? { serverUrl };
-		await store.save(credentials);
+		await target.save(credentials);
 	};
 	/** Drop the copy's credentials, which are gone from the store meanwhile. */
 	const forgetCredentials = () => {
@@ -690,9 +774,14 @@ export async function signInMcpServer(options: {
 		} = pending.load() ?? { serverUrl };
 		pending.save(rest);
 	};
-	/** Remove the stored credentials this sign-in copied, unless another holder replaced them. Under the refresh lock. */
-	const discardStored = async () => {
-		if ((await store.load())?.tokens?.access_token === stored?.tokens?.access_token) await store.save({ serverUrl });
+	/** Remove the stored credentials this sign-in copied, unless another holder changed them. Under the refresh lock. */
+	const discardStored = async (view: McpOAuthStateStore) => {
+		try {
+			// Compared whole, as before refreshing: credentials another holder saved meanwhile stay.
+			if (credentialsOf(await view.load()) === credentialsOf(stored)) await view.save({ serverUrl });
+		} catch (error) {
+			if (!(error instanceof McpCredentialsChangedError)) throw error;
+		}
 	};
 	try {
 		let authorizationUrl: URL | undefined;
@@ -715,8 +804,8 @@ export async function signInMcpServer(options: {
 		// A refresh keeps the granted scope; a server asking for more needs the browser flow. A sign-in discovers
 		// the authorization server again, so it signs in where the MCP server points now.
 		const first = { ...flow, rediscover: true, skipRefresh: stepUp };
-		/** `locked`: the refresh lock is held. */
-		const authorize = async (locked: boolean) => {
+		/** `locked`: the exclusive view taken under the refresh lock, when the lock is held. */
+		const authorize = async (locked: McpOAuthStateStore | undefined) => {
 			let result: OAuthFlowResult;
 			try {
 				result = await authorizeMcp(provider, first);
@@ -724,25 +813,40 @@ export async function signInMcpServer(options: {
 				if (!(error instanceof OAuthCredentialsDiscardedError)) throw error;
 				// The stored credentials come from another authorization server, or don't say which. They were not
 				// sent; they are removed from the store too, and the sign-in goes on with the server named now.
-				await (locked ? discardStored() : options.store.withRefreshLock(discardStored));
+				await (locked
+					? discardStored(locked)
+					: options.store.withRefreshLock(() => discardStored(store.exclusive())));
 				result = await authorizeMcp(provider, { ...first, skipRefresh: true });
 			}
 			if (result !== "AUTHORIZED") return false;
-			await complete();
+			try {
+				await complete(locked);
+			} catch (error) {
+				if (!(error instanceof McpCredentialsChangedError)) throw error;
+				// Another holder changed the stored sign-in meanwhile, and this refresh wrote nothing. Credentials it
+				// saved stand. If it removed them instead (for example because the server names another authorization
+				// server), the refreshed copy isn't kept either, and the sign-in goes on in the browser.
+				if ((await store.load())?.tokens) return true;
+				forgetCredentials();
+				return (await authorizeMcp(provider, { ...first, skipRefresh: true })) === "AUTHORIZED";
+			}
 			return true;
 		};
 		// Refresh tokens may rotate, so a refresh runs under the lock that connection refreshes take. Tokens
 		// another holder saved meanwhile are kept instead of refreshed again with a used refresh token; tokens
 		// removed meanwhile leave nothing to refresh, so the sign-in goes on in the browser.
 		const authorized = stepUp
-			? await authorize(false)
+			? await authorize(undefined)
 			: await options.store.withRefreshLock(async () => {
-					const current = (await store.load())?.tokens?.access_token;
-					if (current !== stored?.tokens?.access_token) {
-						if (current !== undefined) return true;
+					const locked = store.exclusive();
+					const current = await locked.load();
+					// Compared whole: another holder may have changed the refresh token or the client and kept the
+					// access token. Then this sign-in's copy is stale and is never refreshed or saved.
+					if (credentialsOf(current) !== credentialsOf(stored)) {
+						if (current?.tokens) return true;
 						forgetCredentials();
 					}
-					return authorize(true);
+					return authorize(locked);
 				});
 		if (authorized) return;
 		if (!authorizationUrl) throw new Error("OAuth flow did not produce an authorization URL");
@@ -780,10 +884,12 @@ export interface McpSignOutResult {
 }
 
 /**
- * Sign out of an MCP server: revoke the stored grant at the authorization server that issued it (RFC 7009),
- * when it offers revocation and its metadata still matches the stored binding, then delete the stored
- * credentials. The credentials are deleted whatever the revocation did. `settings` is read only when there
- * is something to revoke; when it fails, the revocation is reported as failed.
+ * Sign out of an MCP server: delete the stored credentials, then revoke the grant at the authorization server
+ * that issued it (RFC 7009), when it offers revocation and its metadata still matches the stored binding. The
+ * credentials are gone before any revocation request, so an interrupted or hanging revocation leaves nothing
+ * stored. `settings` is read only when there is something to revoke; when it fails, the revocation is reported
+ * as failed. Aborting `signal` stops the revocation (each request is also time-limited); it is then reported
+ * as failed.
  */
 export async function signOutMcpServer(options: {
 	name: string;
@@ -791,6 +897,7 @@ export async function signOutMcpServer(options: {
 	credentials: McpOAuthCredentialStore;
 	settings: () => McpOAuthSettings | Promise<McpOAuthSettings>;
 	fetch?: McpFetch;
+	signal?: AbortSignal;
 }): Promise<McpSignOutResult> {
 	const { removed, result } = await options.credentials.signOutAsync(
 		options.name,
@@ -817,6 +924,7 @@ export async function signOutMcpServer(options: {
 				storedClient: state?.clientInformation,
 				configuredClient,
 				fetch: timedFetch(options.fetch),
+				signal: options.signal,
 			});
 		},
 	);

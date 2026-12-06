@@ -75,3 +75,50 @@ test("a session manager without sequence, leaf or history accessors still answer
 	append(record("task-1", "terminal"));
 	assert.equal(subagentChildOfTask(ctx, "task-1")?.readOnlyReason !== undefined, true);
 });
+
+/** Subagents whose checks ask about a task no current record names, as hundreds of finished ones do on every change. */
+const UNNAMED_TASKS = 100;
+
+test("questions about tasks no current record names read the owner session once per session state", async () => {
+	const manager = SessionManager.inMemory("/project");
+	for (let index = 0; index < OWNER_ENTRIES; index++) {
+		await manager.appendMessage({ role: "user", content: `turn ${index}`, timestamp: index });
+	}
+	const record = (childId: string, taskId: string, state: SubagentChildRecord["state"]): SubagentChildRecord => ({
+		version: 1,
+		childId,
+		runId: childId.split(":")[0]!,
+		index: 0,
+		agent: "worker",
+		state,
+		cwd: "/project",
+		owner: { kind: "session", sessionId: manager.getSessionId() },
+		taskId,
+		...(state === "terminal" ? { terminalStatus: "killed" } : {}),
+	});
+	// A resumed child runs as a new task: its records keep only the latest task id, and the earlier task's chat still
+	// asks about it.
+	await manager.appendCustomEntry(SUBAGENT_CHILD_RECORD_TYPE, record("run-1:0", "task-first", "running"));
+	await manager.appendCustomEntry(SUBAGENT_CHILD_RECORD_TYPE, record("run-1:0", "task-resumed", "terminal"));
+	const ctx = { sessionManager: manager } as unknown as Parameters<typeof subagentChildOfTask>[0];
+	const reads = vi.spyOn(manager, "getEntries");
+
+	for (let frame = 0; frame < 3; frame++) {
+		assert.equal(subagentChildOfTask(ctx, "task-first")?.childId, "run-1:0");
+		assert.equal(subagentChildOfTask(ctx, "task-first")?.readOnlyReason !== undefined, true);
+		for (let task = 0; task < UNNAMED_TASKS; task++)
+			assert.equal(subagentChildOfTask(ctx, `task-${task}`), undefined);
+	}
+	assert.ok(
+		reads.mock.calls.length <= 2,
+		`the session's records and its earlier tasks are each read once, not once per task: ${reads.mock.calls.length} reads`,
+	);
+
+	await manager.appendCustomEntry(SUBAGENT_CHILD_RECORD_TYPE, record("run-2:0", "task-7", "running"));
+	const before = reads.mock.calls.length;
+	assert.deepEqual(subagentChildOfTask(ctx, "task-7"), { childId: "run-2:0" });
+	assert.equal(subagentChildOfTask(ctx, "task-first")?.childId, "run-1:0");
+	for (let task = 0; task < UNNAMED_TASKS; task++)
+		if (task !== 7) assert.equal(subagentChildOfTask(ctx, `task-${task}`), undefined);
+	assert.ok(reads.mock.calls.length - before <= 2, "an appended record is read once more, not once per task");
+});

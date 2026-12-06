@@ -93,7 +93,32 @@ test("the build fails when no file of this split, or more than one, can stand fo
 	];
 	assert.throws(
 		() => compatSharedFiles([released], lacking, "_shared"),
-		/0\.10\.4-alpha\.1 imports dist\/_shared\/compile-cache-warmup-host-OQZHHQ2Z\.js on demand, and no shared file of this build holds its module with its exports \(warmCompileCache, startCompileCacheHelper\)/,
+		/0\.10\.4-alpha\.1 imports dist\/_shared\/compile-cache-warmup-host-OQZHHQ2Z\.js on demand, and no shared file of this build holds its module with its exports: startCompileCacheHelper is missing from this build's compile-cache-warmup-host file\./,
+	);
+	assert.throws(
+		() =>
+			compatSharedFiles(
+				[released],
+				[{ file: "chunk-HPXIRGJN.js", stem: "chunk", exports: released.names }],
+				"_shared",
+			),
+		/its exports: this build writes no compile-cache-warmup-host file\./,
+	);
+	const halves = [
+		{
+			file: "compile-cache-warmup-host-AAAAAAAA.js",
+			stem: "compile-cache-warmup-host",
+			exports: ["warmCompileCache"],
+		},
+		{
+			file: "compile-cache-warmup-host-BBBBBBBB.js",
+			stem: "compile-cache-warmup-host",
+			exports: ["startCompileCacheHelper"],
+		},
+	];
+	assert.throws(
+		() => compatSharedFiles([released], halves, "_shared"),
+		/its exports: no one of this build's compile-cache-warmup-host files exports all of them\./,
 	);
 	const twice = [
 		{ file: "compile-cache-warmup-host-AAAAAAAA.js", stem: "compile-cache-warmup-host", exports: released.names },

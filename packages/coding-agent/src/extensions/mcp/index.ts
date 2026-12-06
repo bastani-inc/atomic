@@ -1288,6 +1288,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 				serverUrl: url,
 				credentials: getCredentials(runtime),
 				settings: () => connection.oauthSettings(),
+				signal: session.signal,
 			});
 			await connection.signOut();
 			const { message, warning } = runtime.describeSignOut(name, result);

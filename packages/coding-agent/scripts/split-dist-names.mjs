@@ -42,7 +42,8 @@ export function sharedFileName(stem, meta, output) {
  * is still there when this split does not write it: one that re-exports the names that release's file exported from the
  * shared (or compiled thread-entry) file this split writes for the same module (the same stem), which exports every one
  * of them. A process of that release imports such a file by its name, and must find this build's code of that module,
- * not a second copy. Fails, naming the file, when no file of this split, or more than one, can stand for it.
+ * not a second copy. Fails, naming the file and the names this split's files of that stem lack, when no file of this
+ * split, or more than one, can stand for it.
  *
  * @param {readonly { version: string, path: string, names: readonly string[] }[]} released
  * @param {readonly { file: string, stem: string, exports: readonly string[] }[]} outputs
@@ -59,10 +60,24 @@ export function compatSharedFiles(released, outputs, directory) {
 		const candidates = outputs.filter(
 			(output) => output.stem === stem && names.every((name) => output.exports.includes(name)),
 		);
-		if (candidates.length !== 1)
+		if (candidates.length > 1)
 			throw new Error(
-				`split-dist: ${version} imports dist/${path} on demand, and ${candidates.length === 0 ? "no" : "more than one"} shared file of this build holds its module with its exports (${names.join(", ")})`,
+				`split-dist: ${version} imports dist/${path} on demand, and more than one shared file of this build holds its module with its exports (${names.join(", ")})`,
 			);
+		if (candidates.length === 0) {
+			const sameStem = outputs.filter((output) => output.stem === stem);
+			const missing = names.filter((name) => !sameStem.some((output) => output.exports.includes(name)));
+			const holders = `this build's ${stem} file${sameStem.length === 1 ? "" : "s"}`;
+			const found =
+				sameStem.length === 0
+					? `this build writes no ${stem} file.`
+					: missing.length > 0
+						? `${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} missing from ${holders}. The split keeps such a name exported while one module of this package, and only one, declares and exports it.`
+						: `no one of ${holders} exports all of them.`;
+			throw new Error(
+				`split-dist: ${version} imports dist/${path} on demand, and no shared file of this build holds its module with its exports: ${found} A process of ${version} still running from an install updated in place would fail that import.`,
+			);
+		}
 		const file = path.slice(directory.length + 1);
 		const specifier = candidates[0].file.startsWith(".") ? candidates[0].file : `./${candidates[0].file}`;
 		files.set(path, {

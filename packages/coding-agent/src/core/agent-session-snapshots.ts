@@ -64,6 +64,7 @@ import {
 	snapshotStatusInternal,
 	toSnapshotError,
 	turnEndSnapshotSupport,
+	unprotectedFolderNotice,
 	type WorktreeIdentitySettings,
 	worktreeIdForMountPoint,
 	worktreeImageInOtherFolder,
@@ -1189,6 +1190,9 @@ export async function saveSnapshotAtSessionEnd(
 			// The shell that started Atomic still has the folder underneath the worktree as its current folder.
 			...(report.forcedWhileInUse?.length ? [shellLeftBehindNotice(internal._cwd, "now")] : []),
 			...(report.writtenWhileDetached ? [writtenWhileDetachedNotice(report.writtenWhileDetached)] : []),
+			...(report.unprotectedFolder
+				? [unprotectedFolderNotice(report.unprotectedFolder.folder, report.unprotectedFolder.reason)]
+				: []),
 		];
 		return notices.length > 0 ? { report, notice: notices.join(" ") } : { report };
 	}

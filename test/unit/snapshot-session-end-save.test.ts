@@ -555,6 +555,21 @@ describe("the save a session makes when its person ends it", () => {
 		);
 	});
 
+	test("a save on a worktree whose folder Windows wouldn't make refuse new files says so", async () => {
+		const { session: s } = await session();
+		store.outcomes = [
+			{ ...saved(5), unprotectedFolder: { folder: "C:\\work\\repo", reason: "icacls exited 5: Access is denied." } },
+		];
+
+		const outcome = await saveSnapshotAtSessionEnd(s);
+
+		assert.equal(
+			outcome?.notice,
+			'Windows wouldn\'t make "C:\\work\\repo" refuse new files while the worktree is detached (icacls exited 5: Access is denied.), ' +
+				"so a program can still write there while a save has it detached; the save then keeps what it finds beside the worktree and says so.",
+		);
+	});
+
 	test("a worktree programs still use is reported once, with the command that saves it from outside", async () => {
 		const { cwd, session: s, snapshotEvents } = await session();
 		store.outcomes = [

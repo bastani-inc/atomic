@@ -494,7 +494,7 @@ The following table describes each subcommand:
 | `remove <server>` | Remove a server entry from `mcp.json`. For a server that a package declares, exits `1` and names the package to remove, or the `mcp.json` entry that would take its place |
 | `list` | Connect to enabled servers, including those that installed packages declare, and print state, tools, and errors (exits `1` on config or connection failure) |
 | `login <server>` | Sign in to an OAuth HTTP server through the browser (or paste the final redirect URL in an interactive terminal when the browser cannot reach the local callback port). Refuses servers backed by `auth.provider` (use `atomic auth login <provider>` instead) and rejects `-l`/`--local` if the server is defined globally |
-| `logout <server>` | Revoke the server's OAuth sign-in at its authorization server when that server advertises token revocation (RFC 7009), then delete the stored credentials. Exits `0` once they're deleted; when the sign-in couldn't be revoked, prints why and how to end it on standard error (see [Sign out of an MCP server](/mcp-servers#sign-out-of-an-mcp-server)) |
+| `logout <server>` | Revoke the server's OAuth sign-in at its authorization server when that server advertises token revocation (RFC 7009), then delete the stored credentials. Exits `0` after they're deleted; when the sign-in couldn't be revoked, prints why and how to end it on standard error (see [Sign out of an MCP server](/mcp-servers#sign-out-of-an-mcp-server)) |
 
 The following table lists the options and the subcommands that take them:
 

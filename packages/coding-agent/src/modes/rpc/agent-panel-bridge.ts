@@ -34,9 +34,10 @@ import {
 	latestSubagentAttempts,
 	supersededSettledAttempts,
 } from "../../core/tasks/completion.js";
-import type { TaskId, TaskRecord } from "../../core/tasks/contracts.js";
+import type { NativeTaskRef, TaskId, TaskRecord } from "../../core/tasks/contracts.js";
 import { taskClockOf, taskClockRunning } from "../../core/tasks/live-elapsed.js";
 import { getOwnerTaskStore, type OwnerTaskStore } from "../../core/tasks/owner-store.js";
+import { taskStoppedForResume } from "../../core/tasks/task-resumer.ts";
 import { launchedTaskViewSource, ownerTaskViewSource } from "../../core/tasks/task-view-source.js";
 import { withAgentPanelReturn } from "../interactive/agent-panel-return.js";
 import { type AgentViewBridge, agentViewBridge } from "../interactive/agent-view/agent-view-bridge.ts";
@@ -111,7 +112,24 @@ type PanelRankCache = PanelRanking & {
 	readonly requested: TaskId | undefined;
 	/** Preview sequence number active when this was ranked, or undefined for committed state. */
 	readonly previewSeq: number | undefined;
+	/**
+	 * The released subagents, and whether each was stopped when this was ranked: their resumer stops one with no new
+	 * record or revision.
+	 */
+	readonly released: readonly (readonly [NativeTaskRef, boolean])[];
 };
+
+/** The released subagents among `tasks`, and whether their resumer stopped each. */
+function releasedStops(tasks: readonly TaskRecord[]): (readonly [NativeTaskRef, boolean])[] {
+	const released: (readonly [NativeTaskRef, boolean])[] = [];
+	for (const task of tasks) {
+		if (task.execution.kind !== "settled") continue;
+		const result = task.execution.result;
+		if (result.kind === "cancelled" && result.released !== undefined)
+			released.push([task.ref, taskStoppedForResume(task.ref)]);
+	}
+	return released;
+}
 
 interface PanelRanking {
 	readonly rows: AgentPanelRow[];
@@ -260,11 +278,27 @@ export function themedAgentPanelStyle(): AgentPanelStyle {
 	return THEMED_STYLE;
 }
 
+/** The task record each task row was derived from. */
+const derivedFrom = new WeakMap<AgentPanelRow, TaskRecord>();
+
 function currentPanelItem(store: OwnerTaskStore | undefined, row: AgentPanelRow): AgentPanelRow {
 	const taskId = panelTaskId(row);
 	const task = taskId === undefined ? undefined : store?.taskRecord(taskId);
 	if (task === undefined || store === undefined) return materializePanelItem(row);
-	return taskPanelItem(task, taskClockOf(ownerTaskViewSource(store)));
+	const item = taskPanelItem(task, taskClockOf(ownerTaskViewSource(store)));
+	derivedFrom.set(item, task);
+	return item;
+}
+
+/**
+ * Whether `row` still shows its task as it is, but for the time: its task still has the record it was derived from. A
+ * task's record is replaced when it changes, never changed in place, and what a row shows from outside its record
+ * changes only with the panel's revision or a released subagent's stop, which end the ranking this row came from.
+ */
+function derivedFromCurrent(store: OwnerTaskStore | undefined, row: AgentPanelRow): boolean {
+	const from = derivedFrom.get(row);
+	const taskId = from === undefined ? undefined : panelTaskId(row);
+	return taskId !== undefined && store?.taskRecord(taskId) === from;
 }
 
 function rankPanelSession(
@@ -300,14 +334,18 @@ function rankPanelSession(
 		cached.bridge === bridge &&
 		cached.requested === requested &&
 		cached.previewSeq === previewSeq &&
-		sameIds(cached.dismissed, dismissed)
+		sameIds(cached.dismissed, dismissed) &&
+		cached.released.every(([ref, stopped]) => taskStoppedForResume(ref) === stopped)
 	) {
 		const end = Math.min(cached.rows.length, start + limit);
 		if (end <= start) return rankingOf(cached);
 		let rows: AgentPanelRow[] | undefined;
 		for (let index = start; index < end; index++) {
 			const current = cached.rows[index]!;
-			const base = materialize(state.model.baseOf(current));
+			// Nothing structural changed since the ranking: only the rows whose tasks reported are derived again, and the
+			// others keep their row, with its time brought up to date.
+			const kept = state.model.baseOf(current);
+			const base = derivedFromCurrent(store, kept) ? kept : materialize(kept);
 			const next = state.model.withElapsed(base);
 			if (
 				next === current ||
@@ -324,6 +362,7 @@ function rankPanelSession(
 	const extItems = agentPanelExtensionItems(session, state.onSourceError);
 	const source = store === undefined ? undefined : ownerTaskViewSource(store);
 	const tasks = source?.backgroundTasks ?? [];
+	const released = releasedStops(tasks);
 	// A resumed or woken subagent is listed as its latest attempt only.
 	const superseded = tasks.length === 0 ? new Set<TaskId>() : supersededSettledAttempts(tasks);
 	// The subagent the screen shows stays listed while it is shown, finished or not; its own shells are listed under it.
@@ -487,6 +526,7 @@ function rankPanelSession(
 		bridge,
 		requested,
 		previewSeq,
+		released,
 		rows,
 		counts: panelCounts,
 		main,
@@ -1187,6 +1227,14 @@ export async function showAgentPanel(
 				};
 				/** The whole list the last frame drew, while the host moves the cursor in it. */
 				let shownDocument: typeof listDocument;
+				/** The rows the panel last noted as painted for the host's whole list. */
+				let notedRows: readonly AgentPanelRow[] | undefined;
+				/** What the hint shows depends on: the selected row's keys, and a pending stop or a finished notice. */
+				const hintState = () => {
+					const row = focus.selected();
+					const keysOf = row === undefined ? "main" : isFinishedPanelRow(row) ? "finished" : "active";
+					return `${keysOf}|${focus.pendingStop()?.id ?? ""}|${focus.finishedWhileArmed?.id ?? ""}|${focus.finishedAction()}`;
+				};
 				/** Whether `currentRows` were ranked for the host's whole list (every row's time up to date). */
 				let hostedRows = false;
 				const modelColumn = new ModelColumn(() => {
@@ -1346,6 +1394,7 @@ export async function showAgentPanel(
 					},
 					onHostViewport(state: HostViewportState) {
 						if (shownDocument === undefined) return;
+						const hint = hintState();
 						try {
 							// Against the rows the host was last sent: a key the engine handles next refreshes them first, and
 							// what the host's cursor names and is no longer listed then does nothing.
@@ -1354,8 +1403,8 @@ export async function showAgentPanel(
 						} catch (error) {
 							report(error);
 						}
-						// The hint names what the selected row's keys do.
-						tui.requestRender();
+						// The hint names what the selected row's keys do: the panel draws again only when that changed.
+						if (hintState() !== hint) tui.requestRender();
 					},
 					handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 						if (focus.helpOpen || !isSingleLeftClick(event)) return undefined;
@@ -1404,7 +1453,10 @@ export async function showAgentPanel(
 							shownDocument = undefined;
 							if (whole && Number.isFinite(w) && currentRows.length > 0) {
 								shownDocument = documentFor(w);
-								focus.notePainted(currentRows);
+								if (notedRows !== currentRows) {
+									focus.notePainted(currentRows);
+									notedRows = currentRows;
+								}
 								return [
 									...shownDocument.lines,
 									truncateToWidth(renderAgentPanelHint(focus, w, style, keys), w),

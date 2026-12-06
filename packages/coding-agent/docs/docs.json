@@ -236,7 +236,9 @@
                       "storage/postgres/tuning"
                     ]
                   },
-                  "storage/custom-adapters"
+                  "storage/custom-adapters",
+                  "storage/export-import",
+                  "storage/errors"
                 ]
               }
             ]

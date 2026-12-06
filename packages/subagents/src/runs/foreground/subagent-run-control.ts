@@ -327,28 +327,37 @@ async function holdFullRecordOf(ctx: ExtensionContext, child: ArchivedChild): Pr
 }
 
 /**
- * The child an earlier record of this session gave task `taskId`: a resumed child runs as a new task, and its record
- * keeps only the latest task id, while the earlier task's chat still continues it.
+ * The child an earlier record of this session gave each task: a resumed child runs as a new task, and its record keeps
+ * only the latest task id, while the earlier task's chat still continues it. Every task's child is found in one pass,
+ * the first of the archived catalog, the archived records and the session's entries to name it: finished subagents ask
+ * about their tasks on every change to the task list, and a pass over the session's entries per task grew with both.
  */
-function childIdOfEarlierTask(ctx: ExtensionContext, taskId: string): string | undefined {
+function childrenOfEarlierTasks(
+	ctx: ExtensionContext,
+	records: ReadonlyMap<string, OwnedChild>,
+): ReadonlyMap<string, string> {
 	const owner = subagentChildOwner(ctx).sessionId;
+	const children = new Map<string, string>();
+	const name = (taskId: string | undefined, childId: string) => {
+		if (taskId !== undefined && !children.has(taskId)) children.set(taskId, childId);
+	};
 	for (const child of ctx.sessionManager.getArchivedChildCatalog?.() ?? [])
-		if (child.ownerSessionId === owner && child.taskIds.includes(taskId)) return child.childId;
-	for (const child of ownedRecords(ctx).values())
-		if (isArchivedChild(child) && child.taskIds.includes(taskId)) return child.childId;
+		if (child.ownerSessionId === owner) for (const taskId of child.taskIds) name(taskId, child.childId);
+	for (const child of records.values())
+		if (isArchivedChild(child)) for (const taskId of child.taskIds) name(taskId, child.childId);
 	for (const entry of ctx.sessionManager.getEntries()) {
 		if (!isSubagentChildRecord(entry)) continue;
 		const data = entry.data as SubagentChildRecord;
-		if (data.owner?.sessionId === owner && data.taskId === taskId) return data.childId;
+		if (data.owner?.sessionId === owner) name(data.taskId, data.childId);
 	}
-	return undefined;
+	return children;
 }
 
-/** The records of one `ownedRecords` read by task and by child, and the earlier tasks of children looked up so far. */
+/** The records of one `ownedRecords` read by task and by child, and, once a question needs them, earlier tasks' children. */
 interface OwnedRecordIndex {
 	readonly byTask: ReadonlyMap<string, OwnedChild>;
 	readonly byChild: ReadonlyMap<string, OwnedChild>;
-	readonly earlierChild: Map<string, string | undefined>;
+	earlierChildren?: ReadonlyMap<string, string>;
 }
 
 const ownedRecordIndexes = new WeakMap<ReadonlyMap<string, OwnedChild>, OwnedRecordIndex>();
@@ -367,7 +376,7 @@ function ownedRecordIndex(records: ReadonlyMap<string, OwnedChild>): OwnedRecord
 		if (record.taskId !== undefined && !byTask.has(record.taskId)) byTask.set(record.taskId, record);
 		if (!byChild.has(record.childId)) byChild.set(record.childId, record);
 	}
-	const index = { byTask, byChild, earlierChild: new Map<string, string | undefined>() };
+	const index: OwnedRecordIndex = { byTask, byChild };
 	ownedRecordIndexes.set(records, index);
 	return index;
 }
@@ -385,11 +394,8 @@ export function subagentChildOfTask(
 	const current = index.byTask.get(taskId);
 	let earlier: string | undefined;
 	if (current === undefined) {
-		if (index.earlierChild.has(taskId)) earlier = index.earlierChild.get(taskId);
-		else {
-			earlier = childIdOfEarlierTask(ctx, taskId);
-			index.earlierChild.set(taskId, earlier);
-		}
+		index.earlierChildren ??= childrenOfEarlierTasks(ctx, owned);
+		earlier = index.earlierChildren.get(taskId);
 	}
 	const record = current ?? (earlier === undefined ? undefined : index.byChild.get(earlier));
 	if (record === undefined) return undefined;

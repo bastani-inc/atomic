@@ -243,7 +243,7 @@ const layout = await getTeamProfile({ cwd: process.cwd() });
 // layout: { profile: "team", sessions: "...", intercom: "..." }
 ```
 
-To pass the team database to an embedded `createAgentSession({ storage })` call, keep the password in memory with `inMemorySecret(password)`. Because in-memory secrets serialize as `[redacted]`, spawned `atomic` subprocesses can't reopen the store from them—pass an `{ "env": "ATOMIC_DB_PASSWORD" }` reference inside `ATOMIC_STORAGE` instead (see [SDK session storage](/sdk/storage) and [Team setup errors](/storage#team-setup-errors)).
+To pass the team database to an embedded `createAgentSession({ storage })` call, keep the password in memory with `inMemorySecret(password)`. Because in-memory secrets serialize as `[redacted]`, spawned `atomic` subprocesses can't reopen the store from them—pass an `{ "env": "ATOMIC_DB_PASSWORD" }` reference inside `ATOMIC_STORAGE` instead (see [SDK session storage](/sdk/storage) and [Errors from `atomic storage join`](/storage/errors#team-setup-errors)).
 
 ## Security
 
