@@ -116,7 +116,8 @@ Commands:
            \`${APP_NAME} snapshots collect\` deletes the stored objects no other chain uses. Pass --dry-run to see the
            head, the generations and about how many bytes collect would free. It can't be undone: on a terminal it
            asks first; elsewhere it needs --yes. It refuses the chain this worktree saves to unless you pass --force;
-           that worktree's next save then starts the chain afresh. --no-active-writers: you assert that nothing
+           that worktree's next save then starts the chain afresh. When it can't tell whether this worktree saves to
+           the chain in this storage, it refuses too and says what to run. --no-active-writers: you assert that nothing
            saves to this storage, for storage that can't refuse deleting a head a save just changed.
   collect  Run mark-and-sweep garbage collection on snapshot storage, deleting unreferenced data
            objects older than --grace seconds (default ${DEFAULT_SNAPSHOT_GRACE_SECONDS}, at least ${MIN_SAFE_SNAPSHOT_GRACE_SECONDS}). Pass --dry-run to preview.
@@ -197,9 +198,13 @@ function describeChainRemoval(report: RemoveSnapshotChainReport): string[] {
 			: `Chain ${report.chain} in ${report.storage} has no head; an earlier removal left ${report.manifestKeys.length} of its manifest(s).`,
 		`Removing it deletes ${report.head ? "its head and " : ""}its ${report.manifestKeys.length} manifest(s). \`${APP_NAME} snapshots collect\` then deletes about ${formatBytesHuman(report.reclaimableBytes)} of stored objects that no other chain or prepared base uses.`,
 	];
-	if (report.worktreeChain) {
+	if (report.worktreeChain === "yes") {
 		lines.push(
 			`This worktree saves to this chain: removing it needs --force, and the worktree's next save then starts the chain afresh at generation 1.`,
+		);
+	} else if (report.worktreeChain === "unknown") {
+		lines.push(
+			`This worktree's marker names this chain, but Atomic can't tell whether it saves to it in this storage: removing it needs --force and leaves the marker as it is. If the worktree's next save then stops with head-missing, run \`${APP_NAME} snapshots save --new-chain\` in it.`,
 		);
 	}
 	return lines;
@@ -2096,7 +2101,7 @@ async function runSnapshotsSubcommand(
 				return;
 			}
 			out(
-				`Removed chain ${report.chain} from ${report.storage}: ${report.head ? `its head (generation ${report.head.generation}) and ` : ""}${report.manifestKeys.length} manifest(s).${report.worktreeChain && report.head ? " This worktree's next save starts the chain afresh at generation 1." : ""}`,
+				`Removed chain ${report.chain} from ${report.storage}: ${report.head ? `its head (generation ${report.head.generation}) and ` : ""}${report.manifestKeys.length} manifest(s).${report.worktreeChain === "yes" && report.head ? " This worktree's next save starts the chain afresh at generation 1." : ""}${report.worktreeChain === "unknown" ? ` This worktree's marker was left as it is: if its next save stops with head-missing, run \`${APP_NAME} snapshots save --new-chain\` in it.` : ""}`,
 			);
 			out(
 				`To delete its stored objects, run: ${APP_NAME} snapshots collect --storage ${quoteShellWord(report.storage)}${credFileOverride !== undefined ? ` --credential-file ${quoteShellWord(credFileOverride)}` : ""}`,
@@ -2133,7 +2138,7 @@ async function runSnapshotsSubcommand(
 			} else if (report.dryRun) {
 				for (const line of describeChainRemoval(report)) out(line);
 				out(
-					`Nothing was removed. To remove it, run: ${withTarget(`${APP_NAME} snapshots remove --chain ${quoteShellWord(chain)}`)}${report.worktreeChain ? " --force" : ""} --yes`,
+					`Nothing was removed. To remove it, run: ${withTarget(`${APP_NAME} snapshots remove --chain ${quoteShellWord(chain)}`)}${report.worktreeChain === "no" ? "" : " --force"} --yes`,
 				);
 			} else {
 				printChainRemoval(report);

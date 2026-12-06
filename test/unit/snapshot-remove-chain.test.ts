@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
@@ -58,6 +58,17 @@ async function twoChains() {
 	return { sandbox, common, mountA, imageA: initA.imagePath, outside: sandbox.root };
 }
 
+/** Rewrites worktree `a`'s marker as one written before markers recorded their storage. */
+async function withoutStorageUrl(env: Awaited<ReturnType<typeof twoChains>>) {
+	const { stateDir } = await resolveWorktreeStateDir(env.sandbox.imageDir, env.mountA);
+	const path = chainMarkerPath(stateDir);
+	const { storageUrl, ...legacy } = JSON.parse(readFileSync(path, "utf8")) as { storageUrl?: string };
+	assert.equal(typeof storageUrl, "string");
+	const text = `${JSON.stringify(legacy, null, "\t")}\n`;
+	writeFileSync(path, text);
+	return { path, text };
+}
+
 describe("removing a chain", () => {
 	test("a dry run reports the head, the generations and the bytes collect would reclaim, and removes nothing", async () => {
 		const env = await twoChains();
@@ -114,7 +125,7 @@ describe("removing a chain", () => {
 		);
 
 		const report = await removeSnapshotChain({ chain: SOURCE, cwd: env.mountA, force: true, ...env.common });
-		assert.equal(report.worktreeChain, true);
+		assert.equal(report.worktreeChain, "yes");
 		writeImageBlock(env.imageA, BLOCK * 6, 0xa3);
 		const next = await saveSnapshot({ cwd: env.mountA, chain: SOURCE, ...env.common });
 		if (!next.saved) throw next.error;
@@ -177,12 +188,127 @@ describe("removing a chain", () => {
 			agentDir: env.sandbox.agentDir,
 			env: {},
 		});
-		assert.equal(removed.worktreeChain, false);
+		assert.equal(removed.worktreeChain, "no");
 		assert.equal(removed.removed, true);
 		writeImageBlock(env.imageA, BLOCK * 9, 0xa9);
 		const next = await saveSnapshot({ cwd: env.mountA, chain: SOURCE, ...env.common });
 		if (!next.saved) throw next.error;
 		assert.equal(next.generation, 3);
+	});
+
+	test("the same storage folder through a link is this worktree's storage: removing needs --force, then the next save starts afresh", async () => {
+		const env = await twoChains();
+		const link = join(env.sandbox.root, "store-link");
+		symlinkSync(env.sandbox.storeDir, link, "junction");
+		const viaLink = {
+			...env.common,
+			snapshots: { ...env.common.snapshots, storage: pathToFileURL(link).toString() },
+		};
+		await assert.rejects(
+			removeSnapshotChain({ chain: SOURCE, cwd: env.mountA, ...viaLink }),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "busy" &&
+				/is the chain this worktree saves to/u.test(error.message),
+		);
+		assert.equal(
+			(await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation,
+			2,
+		);
+		const removed = await removeSnapshotChain({ chain: SOURCE, cwd: env.mountA, force: true, ...viaLink });
+		assert.equal(removed.worktreeChain, "yes");
+		writeImageBlock(env.imageA, BLOCK * 6, 0xa3);
+		const next = await saveSnapshot({ cwd: env.mountA, chain: SOURCE, ...env.common });
+		if (!next.saved) throw next.error;
+		assert.equal(next.generation, 1);
+	});
+
+	test("a marker that doesn't record its storage is this storage's when this chain lists its generation; forced, the next save starts afresh", async () => {
+		const env = await twoChains();
+		await withoutStorageUrl(env);
+		await assert.rejects(
+			removeSnapshotChain({ chain: SOURCE, cwd: env.mountA, ...env.common }),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "busy" &&
+				/is the chain this worktree saves to/u.test(error.message),
+		);
+		const removed = await removeSnapshotChain({ chain: SOURCE, cwd: env.mountA, force: true, ...env.common });
+		assert.equal(removed.worktreeChain, "yes");
+		writeImageBlock(env.imageA, BLOCK * 6, 0xa3);
+		const next = await saveSnapshot({ cwd: env.mountA, chain: SOURCE, ...env.common });
+		if (!next.saved) throw next.error;
+		assert.equal(next.generation, 1);
+	});
+
+	test("a marker that doesn't record its storage, for a generation this chain doesn't list, needs --force and is left as it is", async () => {
+		const env = await twoChains();
+		const other = {
+			...env.common.snapshots,
+			storage: pathToFileURL(join(env.sandbox.root, "other-store")).toString(),
+		};
+		await forkSnapshot({
+			fromChain: SOURCE,
+			chain: SOURCE,
+			fromSnapshots: env.common.snapshots,
+			snapshots: other,
+			agentDir: env.sandbox.agentDir,
+			env: {},
+		});
+		const legacy = await withoutStorageUrl(env);
+		const inOther = { cwd: env.mountA, snapshots: other, agentDir: env.sandbox.agentDir, env: {} };
+		await assert.rejects(
+			removeSnapshotChain({ chain: SOURCE, ...inOther }),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "busy" &&
+				/can't tell whether in this storage.*atomic snapshots save --new-chain/u.test(error.message),
+		);
+		const shown: string[] = [];
+		const dryRun = await runSnapshotsCommand(
+			["remove", "--chain", SOURCE, "--dry-run", "--worktree", env.mountA, "--storage", other.storage],
+			{
+				cwd: env.outside,
+				agentDir: env.sandbox.agentDir,
+				env: { ATOMIC_SNAPSHOTS_IMAGE_DIR: env.sandbox.imageDir },
+				stdout: (line) => shown.push(line),
+				stderr: (line) => shown.push(line),
+			},
+		);
+		assert.equal(dryRun, 0);
+		assert.match(shown.join("\n"), /can't tell whether it saves to it in this storage: removing it needs --force/u);
+		assert.match(
+			shown.join("\n"),
+			/To remove it, run: atomic snapshots remove --chain source-chain --worktree .* --force --yes$/u,
+		);
+		const removed = await removeSnapshotChain({ chain: SOURCE, force: true, ...inOther });
+		assert.equal(removed.worktreeChain, "unknown");
+		assert.equal(removed.removed, true);
+		assert.equal(readFileSync(legacy.path, "utf8"), legacy.text);
+		// The worktree saved to the first storage, where its chain carries on.
+		writeImageBlock(env.imageA, BLOCK * 9, 0xa9);
+		const next = await saveSnapshot({ cwd: env.mountA, chain: SOURCE, ...env.common });
+		if (!next.saved) throw next.error;
+		assert.equal(next.generation, 3);
+	});
+
+	test("after a forced removal that left the marker as it is, the next save stops with head-missing and a new-chain save starts afresh", async () => {
+		const env = await twoChains();
+		const legacy = await withoutStorageUrl(env);
+		// A generation this chain doesn't list, so Atomic can't tell where the worktree saved it.
+		writeFileSync(
+			legacy.path,
+			JSON.stringify({ ...JSON.parse(legacy.text), snapshotId: `snap-${"0".repeat(32)}` }, null, "\t"),
+		);
+		const removed = await removeSnapshotChain({ chain: SOURCE, cwd: env.mountA, force: true, ...env.common });
+		assert.equal(removed.worktreeChain, "unknown");
+		writeImageBlock(env.imageA, BLOCK * 6, 0xa3);
+		const stopped = await saveSnapshot({ cwd: env.mountA, chain: SOURCE, ...env.common });
+		assert.equal(stopped.saved, false);
+		assert.equal(!stopped.saved && stopped.error.code === "chain-conflict" && stopped.error.conflict, "head-missing");
+		const fresh = await saveSnapshot({ cwd: env.mountA, chain: SOURCE, newChain: true, ...env.common });
+		if (!fresh.saved) throw fresh.error;
+		assert.equal(fresh.generation, 1);
 	});
 
 	test("a forced removal whose manifests fail to delete still lets the worktree's next save start the chain afresh", async () => {

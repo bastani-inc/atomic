@@ -11,11 +11,13 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
 	chainHeadObjectKey,
 	collectSnapshotStoreGarbage,
 	openSnapshotObjectStore,
+	parseSnapshotStorageUrl,
 	type SnapshotObjectStore,
 	snapshotStorageError,
 	toOpenSnapshotObjectStoreOptions,
@@ -29,7 +31,7 @@ import {
 	resolveEffectiveSnapshotConfig,
 } from "./capture.js";
 import { quoteShellWord } from "./image-platform.js";
-import { readChainMarker, resolveWorktreeStateDir, writeChainMarker } from "./markers.js";
+import { readChainMarker, resolveWorktreeStateDir, type WorktreeChainMarker, writeChainMarker } from "./markers.js";
 import {
 	SnapshotError,
 	type SnapshotGenerationRecord,
@@ -46,8 +48,9 @@ export interface RemoveSnapshotChainOptions {
 	/** If true, reports what a removal would do and removes nothing. If false, removes the chain. Default: false. */
 	readonly dryRun?: boolean;
 	/**
-	 * If true, also removes the chain the worktree at `cwd` saves to; that worktree's next save then starts the chain
-	 * afresh at generation 1. If false, that chain is refused with `busy`. Default: false.
+	 * If true, also removes a chain that `worktreeChain` reports as `"yes"` or `"unknown"`. For `"yes"`, the worktree's
+	 * next save then starts the chain afresh at generation 1; for `"unknown"`, its marker is left as it is. If false,
+	 * that chain is refused with `busy`. Default: false.
 	 */
 	readonly force?: boolean;
 	/**
@@ -88,10 +91,64 @@ export interface RemoveSnapshotChainReport {
 	 * and its grace period has passed. Objects that another chain, its history or a prepared base names aren't counted.
 	 */
 	readonly reclaimableBytes: number;
-	/** True when the chain is the one the worktree at `cwd` saves to. */
-	readonly worktreeChain: boolean;
+	/**
+	 * Whether the worktree at `cwd` saves to this chain in this storage. `"yes"`: its marker names this chain in this
+	 * storage (the same URL, or the same `file://` folder through a link), or, for a marker that doesn't record its
+	 * storage, a generation this chain lists; removing it needs `force`, and its next save then starts the chain afresh
+	 * at generation 1. `"unknown"`: its marker names this chain, but Atomic can't tell whether in this storage; removing
+	 * it needs `force` and leaves the marker as it is. `"no"`: it saves to another chain or to other storage.
+	 */
+	readonly worktreeChain: WorktreeChainOwnership;
 	/** The command that deletes the chain's objects after the removal, with the storage URL quoted for the shell. */
 	readonly collectCommand: string;
+}
+
+/** Whether a worktree saves to a chain in some storage: see `RemoveSnapshotChainReport.worktreeChain`. */
+export type WorktreeChainOwnership = "yes" | "unknown" | "no";
+
+/**
+ * Whether two snapshot storage URLs name the same storage: the same URL, or `file://` folders that are one folder by
+ * device and file ID once links are followed, which is how the local store binds its root. A folder that doesn't
+ * exist isn't the other one; `undefined` when a URL can't be read or a folder can't be checked for another reason.
+ */
+async function sameStorage(a: string, b: string): Promise<boolean | undefined> {
+	if (a === b) return true;
+	let first: ReturnType<typeof parseSnapshotStorageUrl>;
+	let second: ReturnType<typeof parseSnapshotStorageUrl>;
+	try {
+		[first, second] = [parseSnapshotStorageUrl(a), parseSnapshotStorageUrl(b)];
+	} catch {
+		return undefined;
+	}
+	if (first.canonicalUrl === second.canonicalUrl) return true;
+	if (first.storageType !== "local" || second.storageType !== "local") return false;
+	try {
+		const [x, y] = await Promise.all([stat(first.rootDir, { bigint: true }), stat(second.rootDir, { bigint: true })]);
+		return x.dev === y.dev && x.ino === y.ino;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException)?.code;
+		return code === "ENOENT" || code === "ENOTDIR" ? false : undefined;
+	}
+}
+
+/** Whether the worktree with `marker` saves to `chain` in `storage`, whose chain lists `generations`. */
+async function worktreeOwnership(
+	marker: WorktreeChainMarker | undefined,
+	chain: string,
+	storage: string,
+	generations: readonly SnapshotGenerationRecord[],
+): Promise<WorktreeChainOwnership> {
+	if (marker?.chain !== chain) return "no";
+	const same = marker.storageUrl === undefined ? undefined : await sameStorage(marker.storageUrl, storage);
+	if (same !== undefined) return same ? "yes" : "no";
+	// The marker's own generation, listed by this chain in this storage, shows where the worktree saved it.
+	const listed = generations.some(
+		(g) =>
+			g.generation === marker.generation &&
+			g.snapshotId === marker.snapshotId &&
+			g.manifestSha256 === marker.manifestSha256,
+	);
+	return listed ? "yes" : "unknown";
 }
 
 /**
@@ -170,14 +227,10 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 		throw toSnapshotError(snapshotStorageError(config));
 	}
 	const headKey = chainHeadObjectKey(chain);
+	const storage = config.storage;
 	const { stateDir } = await resolveWorktreeStateDir(config.imageDir, cwd);
 	// A marker that can't be read fails the removal: guessing "no marker" could skip the --force guard.
 	const localMarker = await readChainMarker(stateDir);
-	// The worktree saves to this chain only when its marker names the chain in this storage (a marker written before
-	// storage URLs were recorded counts as this storage, which only makes the removal ask for --force).
-	const worktreeChain =
-		localMarker?.chain === chain &&
-		(localMarker.storageUrl === undefined || localMarker.storageUrl === config.storage);
 	const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, options.env));
 	try {
 		const headState = await store.getHead(chain, { signal: options.signal });
@@ -207,13 +260,6 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 					: "lost its head since it was shown",
 			);
 		}
-		if (options.dryRun !== true && worktreeChain && options.force !== true) {
-			throw new SnapshotError({
-				code: "busy",
-				message: `Chain "${chain}" is the chain this worktree saves to; nothing was removed. To remove it anyway, run the command again with --force (or pass \`force: true\`); this worktree's next save then starts the chain afresh at generation 1.`,
-				retryable: false,
-			});
-		}
 		let head: SnapshotHeadSummary | undefined;
 		let generations: readonly SnapshotGenerationRecord[] = [];
 		if (headState) {
@@ -227,6 +273,17 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 			assertHeadMatchesManifest(chain, headState.head, headManifest);
 			head = buildHeadSummary(headState, headManifest);
 			generations = extractChainHistory(headManifest, headState.head.generation, headState.head.manifestSha256);
+		}
+		const worktreeChain = await worktreeOwnership(localMarker, chain, storage, generations);
+		if (options.dryRun !== true && worktreeChain !== "no" && options.force !== true) {
+			throw new SnapshotError({
+				code: "busy",
+				message:
+					worktreeChain === "yes"
+						? `Chain "${chain}" is the chain this worktree saves to; nothing was removed. To remove it anyway, run the command again with --force (or pass \`force: true\`); this worktree's next save then starts the chain afresh at generation 1.`
+						: `Chain "${chain}" may be the chain this worktree saves to: its marker names this chain, but Atomic can't tell whether in this storage; nothing was removed. To remove it anyway, run the command again with --force (or pass \`force: true\`). The marker is left as it is, so if this worktree saves to this chain, its next save stops with head-missing; run \`atomic snapshots save --new-chain\` in it then to start the chain afresh.`,
+				retryable: false,
+			});
 		}
 		const manifestKeys = await chainManifestKeys(store, chain, cutoffMs, options.signal);
 		if (!headState && manifestKeys.length === 0) {
@@ -300,12 +357,11 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 		// afresh instead of refusing, also when deleting the manifests below fails and the removal is run again. Only a
 		// marker that still names this chain in this storage is reset.
 		// A read error stops here, before the manifests go, so running the command again still finds them and resets it.
-		const liveMarker = worktreeChain ? await readChainMarker(stateDir) : undefined;
+		const liveMarker = worktreeChain === "yes" ? await readChainMarker(stateDir) : undefined;
 		if (
 			liveMarker !== undefined &&
-			liveMarker.chain === chain &&
-			liveMarker.storageUrl === config.storage &&
-			liveMarker.generation > 0
+			liveMarker.generation > 0 &&
+			(await worktreeOwnership(liveMarker, chain, storage, generations)) === "yes"
 		) {
 			await writeChainMarker(stateDir, { ...liveMarker, generation: 0, updatedAt: new Date().toISOString() });
 		}

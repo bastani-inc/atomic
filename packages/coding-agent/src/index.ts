@@ -143,6 +143,7 @@ export {
 	saveSnapshot,
 	snapshotHead,
 	snapshotStatus,
+	type WorktreeChainOwnership,
 	type WorktreeImageFormat,
 } from "./core/snapshots/index.js";
 export * from "./core/storage/index.js";
