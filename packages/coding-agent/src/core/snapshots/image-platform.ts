@@ -2345,35 +2345,47 @@ export async function attachImageReadOnly(
 	throw new Error(`Atomic has no read-only attach for "${format}" images.`);
 }
 
+/** Shadow copies this process made for saves that are still diffing them. */
+const liveShadowIds = new Set<string>();
+
 /** Where a Windows save records the shadow copy it is making of the drive holding `imagePath`. */
 function shadowMarkerPath(imagePath: string): string {
 	return join(dirname(imagePath), `.${basename(imagePath)}.shadow.json`);
 }
 
-/** Deletes the shadow copy an earlier save of `imagePath` recorded but couldn't delete, if any. */
+/**
+ * Deletes the shadow copy an earlier save of `imagePath` recorded but couldn't delete, if any. A save killed in the
+ * moment between Windows making a shadow copy and the id being written leaves one Atomic can't prove is its own; it
+ * stays (`vssadmin list shadows` shows it) rather than Atomic guessing.
+ */
 async function deleteLeftoverShadow(imagePath: string): Promise<void> {
 	const marker = shadowMarkerPath(imagePath);
-	let recorded: { readonly startedAt?: unknown; readonly shadowId?: unknown };
+	let recorded: { readonly shadowId?: unknown; readonly pid?: unknown; readonly startedAt?: unknown };
 	try {
 		recorded = JSON.parse(await readFile(marker, "utf8")) as typeof recorded;
 	} catch {
 		return;
 	}
-	if (typeof recorded.startedAt === "string" && !Number.isNaN(Date.parse(recorded.startedAt))) {
-		const script = windowsLeftoverShadowCleanupScript(
-			imagePath,
-			recorded.startedAt,
-			typeof recorded.shadowId === "string" ? recorded.shadowId : undefined,
-		);
+	// A save still running in this process owns its shadow copy; the script leaves one whose maker still runs.
+	if (typeof recorded.shadowId === "string" && liveShadowIds.has(recorded.shadowId)) return;
+	if (typeof recorded.shadowId === "string" && /^\{[0-9A-Fa-f-]{36}\}$/u.test(recorded.shadowId)) {
+		const owner =
+			typeof recorded.pid === "number" &&
+			Number.isSafeInteger(recorded.pid) &&
+			recorded.pid !== process.pid &&
+			typeof recorded.startedAt === "string" &&
+			!Number.isNaN(Date.parse(recorded.startedAt))
+				? { pid: recorded.pid, startedAt: recorded.startedAt }
+				: undefined;
 		const res = await runCommandAsync("powershell.exe", [
 			"-NoProfile",
 			"-NonInteractive",
 			"-ExecutionPolicy",
 			"Bypass",
 			"-Command",
-			`${script}; exit 0`,
+			`${windowsLeftoverShadowCleanupScript(imagePath, recorded.shadowId, owner)}; exit 0`,
 		]).catch(() => undefined);
-		if (res?.exitCode !== 0) return;
+		if (res?.exitCode !== 0 || res.stdout.includes("OWNER_RUNNING")) return;
 	}
 	await unlink(marker).catch(() => {});
 }
@@ -2825,11 +2837,16 @@ export function isUnnamedHolderRefusal(error: unknown): boolean {
 /**
  * PowerShell that makes a point-in-time copy of an attached worktree image without detaching it, the way Windows
  * backup tools read a volume in use: it flushes the worktree volume, then takes a shadow copy (VSS) of the local
- * NTFS or ReFS volume that holds the image file. Prints `SHADOW<tab><id><tab><image path in the shadow copy>`.
+ * NTFS or ReFS volume that holds the image file. Prints `SHADOW<tab><id><tab><image path in the shadow copy>`, after
+ * writing the id to `record.markerPath` (when given) the moment Windows returns it.
  * Where shadow copies aren't available (not elevated, the VSS service disabled, the image not on a local NTFS or
  * ReFS drive), prints `UNAVAILABLE<tab><reason>` and exits with code 4.
  */
-export function windowsCheckpointImageScript(imagePath: string, mountPoint: string): string {
+export function windowsCheckpointImageScript(
+	imagePath: string,
+	mountPoint: string,
+	record?: { readonly markerPath: string; readonly startedAt: string; readonly pid: number },
+): string {
 	return [
 		"$ErrorActionPreference = 'Stop'",
 		`$img = ${psEscapeSingle(imagePath)}`,
@@ -2843,9 +2860,17 @@ export function windowsCheckpointImageScript(imagePath: string, mountPoint: stri
 		"$hostVolume = Get-Volume -DriveLetter $root.Substring(0, 1)",
 		"if ([string]$hostVolume.DriveType -ne 'Fixed' -or @('NTFS', 'ReFS') -notcontains [string]$hostVolume.FileSystemType) { 'UNAVAILABLE' + [char]9 + ('the image is on a ' + $hostVolume.FileSystemType + ' ' + $hostVolume.DriveType + ' drive'); exit 4 }",
 		"$part = Get-Partition | Where-Object { $_.AccessPaths -and ($_.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') }) } | Select-Object -First 1",
-		"if ($part) { Get-Volume -Partition $part | Write-VolumeCache }",
+		"if (-not $part) { 'UNAVAILABLE' + [char]9 + 'the worktree volume is not attached at its folder'; exit 4 }",
+		"$location = (Get-Disk -Number $part.DiskNumber).Location",
+		"if (-not $location -or [System.IO.Path]::GetFullPath($location) -ine [System.IO.Path]::GetFullPath($img)) { 'UNAVAILABLE' + [char]9 + 'the worktree folder shows another disk than its image'; exit 4 }",
+		"Get-Volume -Partition $part | Write-VolumeCache",
 		"$created = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = $root; Context = 'ClientAccessible' }",
 		"if ($created.ReturnValue -ne 0) { 'UNAVAILABLE' + [char]9 + ('Windows could not make a shadow copy of ' + $root + ' (code ' + $created.ReturnValue + ')'); exit 4 }",
+		...(record
+			? [
+					`[System.IO.File]::WriteAllText(${psEscapeSingle(record.markerPath)}, ('{"startedAt":"' + ${psEscapeSingle(record.startedAt)} + '","pid":${record.pid},"shadowId":"' + $created.ShadowID + '"}'))`,
+				]
+			: []),
 		"$shadow = Get-CimInstance -ClassName Win32_ShadowCopy | Where-Object { $_.ID -eq $created.ShadowID }",
 		"'SHADOW' + [char]9 + $created.ShadowID + [char]9 + $shadow.DeviceObject + '\\' + $img.Substring($root.Length)",
 	].join("; ");
@@ -2909,20 +2934,28 @@ export async function probeWindowsShadowCopy(
 }
 
 /**
- * PowerShell that deletes a shadow copy a save made but couldn't delete (the process was killed or the machine lost
- * power): a shadow copy of the drive holding `imagePath` made the way a save makes them (client-accessible, without
- * VSS writers, so never a System Restore point or a backup tool's copy) within two minutes after `startedAt`, and
- * with `shadowId` when the save recorded it.
+ * PowerShell that deletes the shadow copy a save recorded but couldn't delete (the process was killed or the machine
+ * lost power): only the one with `shadowId`, only while it is still a shadow copy of the drive holding `imagePath`
+ * made the way a save makes them (client-accessible, without VSS writers), and not while the process that made it
+ * (`owner`, started no later than the save) still runs.
  */
-export function windowsLeftoverShadowCleanupScript(imagePath: string, startedAt: string, shadowId?: string): string {
+export function windowsLeftoverShadowCleanupScript(
+	imagePath: string,
+	shadowId: string,
+	owner?: { readonly pid: number; readonly startedAt: string },
+): string {
 	return [
 		"$ErrorActionPreference = 'Stop'",
 		`$img = ${psEscapeSingle(imagePath)}`,
-		`$id = ${psEscapeSingle(shadowId ?? "")}`,
-		`$from = [DateTimeOffset]::Parse(${psEscapeSingle(startedAt)}).LocalDateTime.AddSeconds(-5)`,
-		"$to = $from.AddSeconds(125)",
+		`$id = ${psEscapeSingle(shadowId)}`,
+		...(owner
+			? [
+					`$owner = Get-Process -Id ${owner.pid} -ErrorAction SilentlyContinue`,
+					`if ($owner -and $owner.StartTime -and $owner.StartTime.ToUniversalTime() -le [DateTimeOffset]::Parse(${psEscapeSingle(owner.startedAt)}).UtcDateTime) { 'OWNER_RUNNING'; exit 0 }`,
+				]
+			: []),
 		"$volume = (Get-Volume -DriveLetter ([System.IO.Path]::GetPathRoot($img)).Substring(0, 1)).Path",
-		"Get-CimInstance -ClassName Win32_ShadowCopy | Where-Object { $_.VolumeName -eq $volume -and $_.ClientAccessible -and $_.NoWriters -and $_.InstallDate -ge $from -and $_.InstallDate -le $to -and (-not $id -or $_.ID -eq $id) } | Remove-CimInstance",
+		"Get-CimInstance -ClassName Win32_ShadowCopy | Where-Object { $_.ID -eq $id -and $_.VolumeName -eq $volume -and $_.ClientAccessible -and $_.NoWriters } | Remove-CimInstance",
 	].join("; ");
 }
 
@@ -3183,8 +3216,11 @@ function createWindowsMountController(): SnapshotMountController {
 			await deleteLeftoverShadow(imagePath);
 			const marker = shadowMarkerPath(imagePath);
 			const startedAt = new Date().toISOString();
-			await writeFile(marker, JSON.stringify({ startedAt }));
-			const res = await runPsRaw(windowsCheckpointImageScript(imagePath, mountPoint), signal);
+			await writeFile(marker, JSON.stringify({ startedAt, pid: process.pid }));
+			const res = await runPsRaw(
+				windowsCheckpointImageScript(imagePath, mountPoint, { markerPath: marker, startedAt, pid: process.pid }),
+				signal,
+			);
 			const lines = res.stdout.split(/\r?\n/u);
 			if (res.exitCode === 4) {
 				await unlink(marker).catch(() => {});
@@ -3207,14 +3243,19 @@ function createWindowsMountController(): SnapshotMountController {
 				});
 			}
 			const shadowId = shadow[1].trim();
-			await writeFile(marker, JSON.stringify({ startedAt, shadowId }));
+			liveShadowIds.add(shadowId);
+			await writeFile(marker, JSON.stringify({ startedAt, pid: process.pid, shadowId }));
 			return { clonePath: shadow[2].trim(), handle: { shadowId, marker } };
 		},
 
 		async release({ handle, signal }) {
 			const { shadowId, marker } = (handle ?? {}) as { readonly shadowId?: unknown; readonly marker?: unknown };
 			if (typeof shadowId !== "string") return;
-			await runPs(windowsReleaseCheckpointScript(shadowId), `delete shadow copy ${shadowId}`, signal);
+			try {
+				await runPs(windowsReleaseCheckpointScript(shadowId), `delete shadow copy ${shadowId}`, signal);
+			} finally {
+				liveShadowIds.delete(shadowId);
+			}
 			if (typeof marker === "string") await unlink(marker).catch(() => {});
 		},
 

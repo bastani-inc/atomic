@@ -154,7 +154,8 @@ describe("platform image formats", () => {
 			assert.deepEqual(supportsTurnEndSnapshots(os), { supported: false, note: detachOs });
 			assert.deepEqual(supportsTurnEndSnapshots(os, undefined, quick), { supported: false, note: detachOs });
 		}
-		assert.equal(supportsTurnEndSnapshots("win32", createDefaultMountController("win32")).supported, false);
+		// The built-in Windows controller copies a mounted image through a shadow copy; a worktree's own check decides.
+		assert.equal(supportsTurnEndSnapshots("win32", createDefaultMountController("win32")).supported, true);
 		assert.equal(supportsTurnEndSnapshots("darwin", createDefaultMountController("darwin")).supported, false);
 		assert.equal(supportsTurnEndSnapshots("darwin", createDefaultMountController("linux"), quick).supported, true);
 		assert.deepEqual(supportsTurnEndSnapshots(), supportsTurnEndSnapshots(process.platform));
