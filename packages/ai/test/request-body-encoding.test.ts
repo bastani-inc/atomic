@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { RequestBodyEncoding } from "../src/utils/request-body-encoding.ts";
+import { RequestBodyEncoding } from "../src/utils/request-body/encoding.ts";
 
 /** A small seeded generator, so a failing sequence can be replayed. */
 function random(seed: number) {

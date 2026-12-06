@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { RequestBodyEncoding } from "@bastani/atomic-ai/utils/request-body-encoding";
+import { RequestBodyEncoding } from "@bastani/atomic-ai/utils/request-body/encoding";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { writeFileEnsuringDir } from "../../../test/helpers/runtime.js";
 import type { AgentSession } from "../src/core/agent-session.ts";

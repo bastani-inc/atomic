@@ -15,7 +15,7 @@ import {
 } from "@bastani/atomic-ai/compat";
 import { getAtomicEnvValue } from "@bastani/atomic-ai/utils/provider-env";
 import { withProviderTimeout } from "@bastani/atomic-ai/utils/provider-waits/timeout";
-import { RequestBodyEncoding, requestBodyEncoding } from "@bastani/atomic-ai/utils/request-body-encoding";
+import { RequestBodyEncoding, requestBodyEncoding } from "@bastani/atomic-ai/utils/request-body/encoding";
 import { getAgentDir } from "../config.js";
 import { nativeModuleProblem, nativeModuleUnavailable } from "../utils/native-module.ts";
 import { resolvePath } from "../utils/paths.ts";

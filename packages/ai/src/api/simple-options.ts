@@ -11,7 +11,7 @@ import type {
 	TranscriptContext,
 } from "../types.ts";
 import { estimateContextTokens, estimateToolsTokens } from "../utils/estimate.ts";
-import { requestBodyEncoding } from "../utils/request-body-encoding.ts";
+import { requestBodyEncoding } from "../utils/request-body/encoding.ts";
 import { getCurrentTools } from "../utils/transcript.ts";
 
 const CONTEXT_SAFETY_TOKENS = 4096;

@@ -32,7 +32,7 @@ import type {
 import type { AssistantMessageDiagnostic } from "./utils/diagnostics.ts";
 import type { AssistantMessageEventStream } from "./utils/event-stream.ts";
 import type { ClientIdentity } from "./utils/identity.ts";
-import type { RequestBodyEncodingOption } from "./utils/request-body-encoding.ts";
+import type { RequestBodyEncodingOption } from "./utils/request-body/encoding.ts";
 
 export type {
 	AnthropicAllowedFallbackModel,

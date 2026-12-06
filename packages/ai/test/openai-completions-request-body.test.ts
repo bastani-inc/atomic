@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { stream as streamOpenAICompletions } from "../src/api/openai-completions.ts";
 import type { AssistantMessage, FetchFunction, Message, Model, ToolResultMessage } from "../src/types.ts";
-import { RequestBodyEncoding, requestBodyEncoding } from "../src/utils/request-body-encoding.ts";
+import { RequestBodyEncoding, requestBodyEncoding } from "../src/utils/request-body/encoding.ts";
 import { normalizeContext } from "../src/utils/transcript.ts";
 
 const model: Model<"openai-completions"> = {

@@ -60,7 +60,7 @@ import { getAtomicEnvValue } from "../utils/provider-env.ts";
 import { ProviderRetryTransport, retryProviderRequest } from "../utils/provider-retry.ts";
 import { sdkTimerBackstop } from "../utils/sdk-timeout.js";
 import { admitOpenAIRequests, getFetchAdmission, wrapFetchPreservingAdmission } from "../utils/request-admission.js";
-import { requestBodyEncoding } from "../utils/request-body-encoding.ts";
+import { requestBodyEncoding } from "../utils/request-body/encoding.ts";
 import { skipOpenAIProviderRetry } from "../utils/responses-errors/codes.ts";
 import { getProviderRetryAfterMs } from "../utils/retry-hints.ts";
 import { RetryDeadlineError } from "../utils/retry-sleep.ts";
