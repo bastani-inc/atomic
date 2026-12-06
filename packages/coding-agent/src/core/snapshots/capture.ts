@@ -11,7 +11,7 @@
 
 import { randomBytes, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { access, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
+import { access, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, unlink } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -999,9 +999,17 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 		const imagePath = options.imagePath
 			? resolve(options.imagePath)
 			: join(stateDir, `worktree${imageExtensionForFormat(format)}`);
-		const cloned = await cloneImageReflinkOrCopy(ensured.filePath, imagePath, { mode: 0o600 });
 		const chain = resolveChainKey({ config, mintIfMissing: true });
-		await assignWorktreeImageIdentity({ imagePath, format, chain });
+		// The chain's disk identity goes into a staged copy, so the worktree's image path only ever holds a whole image.
+		const stagedImagePath = join(dirname(imagePath), `.atomic-clone-${process.pid}-${randomUUID()}.tmp`);
+		const cloned = await cloneImageReflinkOrCopy(ensured.filePath, stagedImagePath, { mode: 0o600 });
+		try {
+			await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format, chain });
+			await rename(stagedImagePath, imagePath);
+		} catch (error) {
+			await unlink(stagedImagePath).catch(() => {});
+			throw error;
+		}
 		await prepareMountFolder(controller, mountPoint);
 		await controller.mount({ imagePath, mountPoint, format, signal: options.signal });
 		const imageStamp = await readBackingFileStamp(imagePath).catch(() => undefined);

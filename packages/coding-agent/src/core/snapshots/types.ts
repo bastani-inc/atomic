@@ -229,6 +229,12 @@ export interface SnapshotMountContext {
 	readonly imagePath: string;
 	readonly mountPoint: string;
 	readonly format: WorktreeImageFormat;
+	/**
+	 * The snapshot chain the image belongs to, when the caller knows it. Before attaching a detached image, the built-in
+	 * Windows controller gives it this chain's disk identity if it carries another one (a worktree forked into a new
+	 * chain).
+	 */
+	readonly chain?: string;
 	/** Optional opaque host expectation payload (e.g. signed expected digest) passed straight through to attach/mount. */
 	readonly expect?: unknown;
 	/**
