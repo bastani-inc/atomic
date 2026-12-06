@@ -52,7 +52,7 @@ export type PowerShellOperations = BashOperations;
 export type PowerShellToolDetails = BashToolDetails;
 export type PowerShellToolInput = BashToolInput;
 export interface PowerShellToolOptions
-	extends Pick<BashToolOptions, "exposeSessionEnvironment" | "spawnHook" | "taskOwner"> {
+	extends Pick<BashToolOptions, "exposeSessionEnvironment" | "spawnHook" | "taskOwner" | "shellStartup"> {
 	operations?: BashOperations;
 }
 export function createLocalPowerShellOperations(binding?: {
@@ -73,7 +73,7 @@ export function createLocalPowerShellOperations(binding?: {
 					...options,
 					wait,
 					shellConfig: { shell, args: [...args.slice(0, -1), "-EncodedCommand"] },
-					commandDescription: command,
+					commandDescription: options.description ?? command,
 					taskOwner: binding?.taskOwner,
 				};
 				if (!binding?.taskOwner) return executeNativePty(encoded, cwd, execution);
@@ -151,6 +151,7 @@ export function createPowerShellToolDefinition(cwd: string, options: PowerShellT
 				return options.taskOwner;
 			},
 			shellDialect: "powershell",
+			shellStartup: options.shellStartup,
 			operations: options.operations ?? createLocalPowerShellOperations({ taskOwner: options.taskOwner }),
 		},
 		POWERSHELL_PRESENTATION,

@@ -1,0 +1,486 @@
+/**
+ * Gives shell commands what the user's interactive shell defines: aliases, functions, shell options and PATH.
+ *
+ * Atomic runs each command in a new non-interactive shell (`bash -c`, `powershell -NoProfile -Command`), which reads
+ * none of the user's startup files. Once per session, on the first command, the user's own shell reads them
+ * (`bash -i -l`, `zsh -i -l`, or PowerShell's profiles) and records what they define. Each later command sources a
+ * replay of that record, which takes a few milliseconds, and gets the recorded PATH merged into its environment.
+ *
+ * A load that fails (a startup file that hangs past the time limit, exits, or defines something the command's shell
+ * cannot read back) never fails a command: commands run as they would without it, and the first one after the failure
+ * carries one notice. The record and its replay are owner-only files in the session's private temp directory, deleted
+ * when the session closes; nothing a startup file prints or defines is logged or added to the session.
+ */
+import { randomBytes } from "node:crypto";
+import { open, readFile, rm } from "node:fs/promises";
+import { basename, isAbsolute, join, win32 } from "node:path";
+import { createChildProcessEnvironment, waitForChildProcess } from "../../utils/child-process.ts";
+import {
+	getPowerShellConfigAsync,
+	getShellConfigAsync,
+	type ShellProcess,
+	spawnShellProcess,
+} from "../../utils/shell.ts";
+import { bashPath } from "../resume/blueprint/envrc.ts";
+import { pathExists } from "../tools/path-utils.ts";
+import { ensureSessionTempDirAsync, SESSION_TEMP_FILE_MODE } from "../tools/session-temp-dir.ts";
+import {
+	bashCaptureScript,
+	parsePosixCapture,
+	parsePowerShellCapture,
+	posixQuote,
+	powerShellCaptureScript,
+	powerShellQuote,
+	type ShellDefinitions,
+	type ShellFamily,
+	zshCaptureScript,
+} from "./definitions.ts";
+import { explainMissingCommands } from "./hint.ts";
+import { mergePathList, renderBashReplay, renderPowerShellReplay, renderZshReplay } from "./replay.ts";
+
+/** How long the user's shell gets to read its startup files, and a replay to be checked. */
+export const SHELL_STARTUP_TIMEOUT_MS = 10_000;
+
+/** The page that explains what is loaded and how to fix a startup file that fails. */
+const TROUBLESHOOTING_URL = "https://docs.bastani.ai/shell-aliases#troubleshooting";
+
+/** The shell that runs a command. */
+export type CommandShell = "bash" | "zsh" | "powershell";
+
+/** Which shell reads the startup files, and which runs the commands. */
+export interface ShellStartupTarget {
+	/** The shell whose startup files are read. */
+	readonly family: ShellFamily;
+	/** That shell's executable. */
+	readonly source: string;
+	/** The shell that runs commands. */
+	readonly runner: CommandShell;
+	/** Its executable. */
+	readonly runnerPath: string;
+}
+
+/** What one command gets. */
+export interface CommandShellSetup {
+	/** Runs before the command, on a line of its own. */
+	readonly prefix?: string;
+	/** Merge the recorded search paths into the command's environment. */
+	applyEnvironment(env: NodeJS.ProcessEnv): void;
+	/** Shown once per session, with the first command after a failed load. */
+	readonly notice?: string;
+	/** Lines for a failed command's result about missing names the interactive shell defines. */
+	explain(command: string, output: string, exitCode: number): Promise<string[]>;
+}
+
+/** Loaded replay files for one target. */
+export interface LoadedShellStartup {
+	readonly target: ShellStartupTarget;
+	readonly definitions: ShellDefinitions;
+	/** The file the command's shell sources. */
+	readonly replayFile: string;
+	/** Every file written, for deletion. */
+	readonly files: readonly string[];
+}
+
+/** Why a load failed, in words for the notice. Never carries anything a startup file printed. */
+export class ShellStartupError extends Error {}
+
+function executableName(path: string): string {
+	return (process.platform === "win32" ? win32.basename(path) : basename(path)).toLowerCase().replace(/\.exe$/, "");
+}
+
+/**
+ * The startup files that apply to commands the `bash` or `powershell` tool runs. bash commands read the startup files
+ * of the user's login shell (`$SHELL`) when it is bash or zsh, and the running bash's own otherwise. A shell started
+ * through the legacy WSL launcher, or one that is neither bash nor zsh, gets none.
+ */
+export async function resolveShellStartupTarget(
+	tool: "bash" | "powershell",
+	shellPath?: string,
+): Promise<ShellStartupTarget | undefined> {
+	if (tool === "powershell") {
+		const { shell } = await getPowerShellConfigAsync();
+		return { family: "powershell", source: shell, runner: "powershell", runnerPath: shell };
+	}
+	const config = await getShellConfigAsync(shellPath);
+	if (config.commandTransport === "stdin") return undefined;
+	const runner = executableName(config.shell);
+	if (runner !== "bash" && runner !== "zsh") return undefined;
+	const login = process.env.SHELL;
+	if (process.platform !== "win32" && runner === "bash" && login !== undefined && isAbsolute(login)) {
+		const loginName = executableName(login);
+		if ((loginName === "zsh" || loginName === "bash") && (await pathExists(login)))
+			return { family: loginName, source: login, runner, runnerPath: config.shell };
+	}
+	return { family: runner, source: config.shell, runner, runnerPath: config.shell };
+}
+
+interface RunResult {
+	readonly stdout: string;
+	readonly stderr: string;
+	readonly exitCode: number | null;
+	readonly timedOut: boolean;
+}
+
+/** Run a shell with its output collected in memory, stopping its whole tree at the deadline or on abort. */
+async function runShell(
+	shell: string,
+	args: readonly string[],
+	options: { cwd: string; env: NodeJS.ProcessEnv; signal?: AbortSignal },
+): Promise<RunResult> {
+	let process_: ShellProcess;
+	try {
+		process_ = await spawnShellProcess(shell, args, {
+			cwd: options.cwd,
+			env: createChildProcessEnvironment(undefined, options.env),
+			stdin: "ignore",
+		});
+	} catch {
+		throw new ShellStartupError(`${executableName(shell)} could not be started`);
+	}
+	const { child } = process_;
+	const stdout: Buffer[] = [];
+	const stderr: Buffer[] = [];
+	child.stdout?.on("data", (chunk: Buffer) => stdout.push(chunk));
+	child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk));
+	const waitAbort = new AbortController();
+	let timedOut = false;
+	const timer = setTimeout(() => {
+		timedOut = true;
+		waitAbort.abort();
+		process_.stop();
+	}, SHELL_STARTUP_TIMEOUT_MS);
+	timer.unref?.();
+	const onAbort = () => {
+		waitAbort.abort();
+		process_.stop();
+	};
+	options.signal?.addEventListener("abort", onAbort, { once: true });
+	try {
+		let exitCode: number | null = null;
+		try {
+			exitCode = await waitForChildProcess(child, { signal: waitAbort.signal });
+		} catch {
+			// Stopped at the deadline or on abort: the result says which.
+		}
+		return {
+			stdout: Buffer.concat(stdout).toString("utf8"),
+			stderr: Buffer.concat(stderr).toString("utf8"),
+			exitCode,
+			timedOut,
+		};
+	} finally {
+		clearTimeout(timer);
+		options.signal?.removeEventListener("abort", onAbort);
+		// What the startup files started for an interactive session is not needed once they have been read.
+		process_.stop();
+		process_.finish();
+	}
+}
+
+/** A new owner-only file in `dir`, created empty so a shell's `>` keeps its mode. */
+async function createPrivateFile(dir: string, name: string): Promise<string> {
+	const path = join(dir, `${name}-${randomBytes(8).toString("hex")}`);
+	const handle = await open(path, "wx", SESSION_TEMP_FILE_MODE);
+	await handle.close();
+	return path;
+}
+
+async function writePrivateFile(dir: string, name: string, content: string): Promise<string> {
+	const path = join(dir, `${name}-${randomBytes(8).toString("hex")}`);
+	const handle = await open(path, "wx", SESSION_TEMP_FILE_MODE);
+	try {
+		await handle.writeFile(content, "utf8");
+	} finally {
+		await handle.close();
+	}
+	return path;
+}
+
+/** The line a command runs first to load the replay at `file`. */
+export function replayPrefix(runner: CommandShell, file: string): string {
+	if (runner === "powershell")
+		return `try { . ([ScriptBlock]::Create([System.IO.File]::ReadAllText(${powerShellQuote(file)}))) } catch { }`;
+	return `. ${posixQuote(runner === "bash" ? bashPath(file) : file)} 2>/dev/null`;
+}
+
+const BEGIN_MARK = "__atomic_replay_begin__";
+const END_MARK = "__atomic_replay_end__";
+
+/** Whether sourcing `file` in the shell that will source it prints nothing and leaves the shell running. */
+async function replaysCleanly(
+	runner: CommandShell,
+	runnerPath: string,
+	file: string,
+	options: { cwd: string; env: NodeJS.ProcessEnv; signal?: AbortSignal; noStartupFiles?: boolean },
+): Promise<boolean> {
+	let args: string[];
+	if (runner === "powershell") {
+		const script = `Write-Output '${BEGIN_MARK}'; . { ${replayPrefix("powershell", file).replace(" catch { }", " catch { Write-Output $_ }")} } *>&1; Write-Output '${END_MARK}'`;
+		args = [
+			"-NoLogo",
+			"-NoProfile",
+			"-NonInteractive",
+			"-EncodedCommand",
+			Buffer.from(script, "utf16le").toString("base64"),
+		];
+	} else {
+		const source = `. ${posixQuote(runner === "bash" ? bashPath(file) : file)}`;
+		const script = `\\builtin printf '%s\\n' ${BEGIN_MARK}\n${source} 2>&1\n\\builtin printf '%s\\n' ${END_MARK}`;
+		args = options.noStartupFiles ? ["-f", "-c", script] : ["-c", script];
+	}
+	const result = await runShell(runnerPath, args, options);
+	if (result.timedOut) return false;
+	const stdout = result.stdout.replaceAll("\r\n", "\n");
+	const begin = stdout.indexOf(`${BEGIN_MARK}\n`);
+	const end = stdout.indexOf(END_MARK, begin);
+	if (begin < 0 || end < 0) return false;
+	if (stdout.slice(begin + BEGIN_MARK.length + 1, end).trim() !== "") return false;
+	return runner !== "powershell" || result.stderr.trim() === "";
+}
+
+/**
+ * Start the shell as the user's terminal does. zsh as a login shell reads every startup file. A Linux terminal starts
+ * bash as an interactive non-login shell (`~/.bashrc`); macOS terminals and Git Bash start a login shell, whose files
+ * usually read `~/.bashrc` in turn.
+ */
+function interactiveShellFlags(family: "bash" | "zsh"): string[] {
+	return family === "bash" && process.platform !== "darwin" && process.platform !== "win32" ? ["-i"] : ["-i", "-l"];
+}
+
+async function captureDefinitions(
+	target: ShellStartupTarget,
+	dir: string,
+	options: { cwd: string; env: NodeJS.ProcessEnv; signal?: AbortSignal },
+	files: string[],
+): Promise<ShellDefinitions> {
+	const record = await createPrivateFile(dir, `shell-startup-${target.family}.record`);
+	files.push(record);
+	let args: string[];
+	if (target.family === "powershell") {
+		const script = powerShellCaptureScript(record);
+		args = [
+			"-NoLogo",
+			"-NoProfile",
+			"-NonInteractive",
+			"-EncodedCommand",
+			Buffer.from(script, "utf16le").toString("base64"),
+		];
+	} else {
+		const script =
+			target.family === "bash"
+				? bashCaptureScript(bashPath(record), { windows: process.platform === "win32" })
+				: zshCaptureScript(record);
+		args = [...interactiveShellFlags(target.family), "-c", script];
+	}
+	const name = executableName(target.source);
+	const result = await runShell(target.source, args, options);
+	if (result.timedOut)
+		throw new ShellStartupError(
+			`${name} didn't finish reading your startup files within ${SHELL_STARTUP_TIMEOUT_MS / 1000} seconds`,
+		);
+	let text: string;
+	try {
+		text = await readFile(record, "utf8");
+	} finally {
+		await rm(record, { force: true });
+	}
+	if (text === "") throw new ShellStartupError(`${name} exited before it recorded what your startup files define`);
+	try {
+		return target.family === "powershell" ? parsePowerShellCapture(text) : parsePosixCapture(target.family, text);
+	} catch {
+		throw new ShellStartupError(`${name} recorded what your startup files define in a form Atomic can't read`);
+	}
+}
+
+/**
+ * Read the startup files of `target` once and write the replay a command sources. Throws {@link ShellStartupError}
+ * when the shell does not finish in time, records nothing, or a replay does not source cleanly in the command's shell.
+ */
+export async function loadShellStartup(
+	target: ShellStartupTarget,
+	options: { dir: string; cwd: string; env: NodeJS.ProcessEnv; signal?: AbortSignal },
+): Promise<LoadedShellStartup> {
+	const dir = await ensureSessionTempDirAsync(options.dir);
+	const files: string[] = [];
+	const run = { cwd: options.cwd, env: options.env, signal: options.signal };
+	try {
+		const definitions = await captureDefinitions(target, dir, run, files);
+		for (const isolate of [false, true]) {
+			const written: string[] = [];
+			let replayFile: string;
+			let clean: boolean;
+			if (target.family === "powershell") {
+				replayFile = await writePrivateFile(
+					dir,
+					"shell-startup.ps1",
+					renderPowerShellReplay(definitions, { isolate }),
+				);
+				written.push(replayFile);
+				clean = await replaysCleanly("powershell", target.runnerPath, replayFile, run);
+			} else if (target.family === "zsh") {
+				const zshFile = await writePrivateFile(dir, "shell-startup.zsh", renderZshReplay(definitions, { isolate }));
+				written.push(zshFile);
+				clean = await replaysCleanly("zsh", target.source, zshFile, { ...run, noStartupFiles: true });
+				if (target.runner === "zsh") replayFile = zshFile;
+				else {
+					replayFile = await writePrivateFile(
+						dir,
+						"shell-startup.sh",
+						renderBashReplay(definitions, {
+							isolate,
+							zsh: { shell: target.source, replayFile: zshFile },
+						}),
+					);
+					written.push(replayFile);
+					clean = clean && (await replaysCleanly("bash", target.runnerPath, replayFile, run));
+				}
+			} else {
+				replayFile = await writePrivateFile(dir, "shell-startup.sh", renderBashReplay(definitions, { isolate }));
+				written.push(replayFile);
+				clean = await replaysCleanly(target.runner, target.runnerPath, replayFile, run);
+			}
+			files.push(...written);
+			if (clean) return { target, definitions, replayFile, files };
+			await Promise.all(written.map((file) => rm(file, { force: true })));
+		}
+		throw new ShellStartupError(`${executableName(target.runnerPath)} couldn't load what your startup files define`);
+	} catch (error) {
+		await Promise.all(files.map((file) => rm(file, { force: true })));
+		if (error instanceof ShellStartupError) throw error;
+		throw new ShellStartupError("Atomic couldn't write its private copy of what your startup files define");
+	}
+}
+
+function setEnvironmentList(env: NodeJS.ProcessEnv, name: string, captured: string | undefined): void {
+	if (captured === undefined) return;
+	const windows = process.platform === "win32";
+	const key =
+		(windows ? Object.keys(env).find((candidate) => candidate.toLowerCase() === name.toLowerCase()) : name) ?? name;
+	const merged = mergePathList(captured, env[key], windows ? ";" : ":", windows);
+	if (merged !== undefined) env[key] = merged;
+}
+
+type Entry =
+	| { readonly state: "loading"; readonly done: Promise<void> }
+	| { readonly state: "ready"; readonly loaded: LoadedShellStartup }
+	| { readonly state: "failed"; readonly reason: string; noticePending: boolean };
+
+export interface ShellStartupFilesOptions {
+	/** The `loadShellStartupFiles` setting, read when each command starts. */
+	readonly enabled: () => boolean;
+	/** The session's private temp directory. */
+	readonly tempDir: () => string;
+	/** The working directory the user's shell starts in. */
+	readonly cwd: () => string;
+	/** The environment a command would get, for the user's shell to start from. */
+	readonly env: () => Promise<NodeJS.ProcessEnv>;
+}
+
+/** One session's loads, one per shell, each started by the first command that needs it. */
+export class ShellStartupFiles {
+	private readonly entries = new Map<string, Entry>();
+	private readonly loading = new Set<AbortController>();
+	private disposed = false;
+	private readonly options: ShellStartupFilesOptions;
+
+	constructor(options: ShellStartupFilesOptions) {
+		this.options = options;
+	}
+
+	/**
+	 * What a command run by the `bash` or `powershell` tool (or `!` and `!!`) gets: undefined when the setting is off,
+	 * the shell has no startup files Atomic reads, or `signal` aborts while the load runs.
+	 */
+	async prepare(
+		tool: "bash" | "powershell",
+		shellPath: string | undefined,
+		signal?: AbortSignal,
+	): Promise<CommandShellSetup | undefined> {
+		if (this.disposed || !this.options.enabled()) return undefined;
+		let target: ShellStartupTarget | undefined;
+		try {
+			target = await resolveShellStartupTarget(tool, shellPath);
+		} catch {
+			return undefined;
+		}
+		if (target === undefined) return undefined;
+		const key = [target.family, target.source, target.runner, target.runnerPath].join("\0");
+		let entry = this.entries.get(key);
+		if (entry === undefined) {
+			const controller = new AbortController();
+			this.loading.add(controller);
+			const resolved = target;
+			const done = (async () => {
+				try {
+					const loaded = await loadShellStartup(resolved, {
+						dir: this.options.tempDir(),
+						cwd: this.options.cwd(),
+						env: await this.options.env(),
+						signal: controller.signal,
+					});
+					if (this.disposed) await Promise.all(loaded.files.map((file) => rm(file, { force: true })));
+					else this.entries.set(key, { state: "ready", loaded });
+				} catch (error) {
+					const reason = error instanceof ShellStartupError ? error.message : "the load failed";
+					this.entries.set(key, { state: "failed", reason, noticePending: true });
+				} finally {
+					this.loading.delete(controller);
+				}
+			})();
+			entry = { state: "loading", done };
+			this.entries.set(key, entry);
+		}
+		if (entry.state === "loading") {
+			const { done } = entry;
+			if (signal !== undefined) {
+				if (signal.aborted) return undefined;
+				let onAbort: (() => void) | undefined;
+				const aborted = new Promise<void>((resolve) => {
+					onAbort = () => resolve();
+					signal.addEventListener("abort", onAbort, { once: true });
+				});
+				await Promise.race([done, aborted]);
+				if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
+				if (signal.aborted) return undefined;
+			} else await done;
+			entry = this.entries.get(key);
+		}
+		if (this.disposed || entry === undefined || entry.state === "loading") return undefined;
+		if (entry.state === "failed") {
+			if (!entry.noticePending) return undefined;
+			entry.noticePending = false;
+			const label = target.family === "powershell" ? "PowerShell profile" : `${target.family} startup files`;
+			return {
+				notice: `Note: Atomic couldn't load the aliases, functions and PATH from your ${label} (${entry.reason}), so commands run without them. See ${TROUBLESHOOTING_URL}, or set "loadShellStartupFiles": false in settings.json to stop loading them.`,
+				applyEnvironment: () => {},
+				explain: async () => [],
+			};
+		}
+		const { loaded } = entry;
+		return {
+			prefix: replayPrefix(loaded.target.runner, loaded.replayFile),
+			applyEnvironment: (env) => {
+				setEnvironmentList(env, "PATH", loaded.definitions.path);
+				if (loaded.target.family === "powershell")
+					setEnvironmentList(env, "PSModulePath", loaded.definitions.modulePath);
+			},
+			explain: (command, output, exitCode) =>
+				explainMissingCommands(loaded.definitions, command, output, exitCode, loaded.target.runner),
+		};
+	}
+
+	/** Stop a load still running and delete every file a load wrote. Later commands get nothing. */
+	async dispose(): Promise<void> {
+		this.disposed = true;
+		for (const controller of this.loading) controller.abort();
+		const pending: Promise<void>[] = [];
+		for (const entry of this.entries.values()) {
+			if (entry.state === "loading") pending.push(entry.done);
+		}
+		await Promise.all(pending);
+		const files: string[] = [];
+		for (const entry of this.entries.values()) if (entry.state === "ready") files.push(...entry.loaded.files);
+		this.entries.clear();
+		await Promise.all(files.map((file) => rm(file, { force: true })));
+	}
+}

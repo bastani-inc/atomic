@@ -1,0 +1,305 @@
+/**
+ * What a user's interactive shell defines once its startup files have run: the scripts that print it, and the parser
+ * that reads what they print.
+ *
+ * A capture runs the user's shell once per session (`bash -i -l`, `zsh -i -l`, or PowerShell with its profiles
+ * dot-sourced in order). The script below runs after the startup files and writes NUL-separated records to a private
+ * file, never to stdout: whatever a startup file prints stays out of the record.
+ */
+
+/** The shell whose startup files are read. */
+export type ShellFamily = "bash" | "zsh" | "powershell";
+
+export interface ShellAlias {
+	readonly name: string;
+	readonly value: string;
+}
+
+export interface ShellFunction {
+	readonly name: string;
+	/** As the shell prints it: `declare -f`, zsh `functions`, or a PowerShell script block's text. */
+	readonly definition: string;
+	/** A PowerShell filter rather than a function. */
+	readonly filter?: boolean;
+}
+
+export interface ShellOption {
+	readonly name: string;
+	readonly on: boolean;
+}
+
+export interface ShellDefinitions {
+	readonly family: ShellFamily;
+	/** PATH as the shell left it, in the form a child process's environment takes (Windows form under Git Bash). */
+	readonly path?: string;
+	/** PowerShell's PSModulePath as the profiles left it. */
+	readonly modulePath?: string;
+	/** bash `shopt` options, or zsh options that differ from zsh's defaults. */
+	readonly options: readonly ShellOption[];
+	/** bash builtins turned off with `enable -n`. */
+	readonly disabledBuiltins: readonly string[];
+	readonly functions: readonly ShellFunction[];
+	readonly aliases: readonly ShellAlias[];
+	/** zsh `alias -g`. */
+	readonly globalAliases: readonly ShellAlias[];
+	/** zsh `alias -s`. */
+	readonly suffixAliases: readonly ShellAlias[];
+	/** zsh `fpath`, for functions marked for autoloading. */
+	readonly functionPath: readonly string[];
+	/** PowerShell aliases the profiles removed. */
+	readonly removedAliases: readonly string[];
+	/** PowerShell functions the profiles removed. */
+	readonly removedFunctions: readonly string[];
+}
+
+/** `value` as one single-quoted bash or zsh word. */
+export function posixQuote(value: string): string {
+	return `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
+/** `value` as one single-quoted PowerShell string; PowerShell also ends a string at a typographic single quote. */
+export function powerShellQuote(value: string): string {
+	return `'${value.replace(/['\u2018-\u201b]/g, "$&$&")}'`;
+}
+
+/**
+ * Runs in `bash -i -l -c` after the startup files. Every command word is escaped or `builtin` so that an alias or a
+ * function the startup files define cannot stand in for it, and the whole record is written before anything else.
+ */
+export function bashCaptureScript(outFile: string, options: { windows: boolean }): string {
+	const path = options.windows
+		? `\\builtin printf 'path\\0\\0%s\\0' "$(\\builtin command cygpath -wp "$PATH")"`
+		: `\\builtin printf 'path\\0\\0%s\\0' "$PATH"`;
+	return [
+		"\\builtin set +eu",
+		"\\builtin unset HISTFILE",
+		"{",
+		path,
+		`\\builtin printf 'aliases\\0\\0'; \\builtin alias -p; \\builtin printf '\\0'`,
+		`\\builtin shopt -p | while \\builtin read -r _ __atomic_flag __atomic_name; do \\builtin printf 'option\\0%s\\0%s\\0' "$__atomic_name" "$__atomic_flag"; done`,
+		`\\builtin enable -n | while \\builtin read -r _ _ __atomic_name; do \\builtin printf 'disabled\\0%s\\0\\0' "$__atomic_name"; done`,
+		`\\builtin declare -F | while \\builtin read -r _ _ __atomic_name; do \\builtin printf 'function\\0%s\\0' "$__atomic_name"; \\builtin declare -f -- "$__atomic_name"; \\builtin printf '\\0'; done`,
+		`} >| ${posixQuote(outFile)}`,
+	].join("\n");
+}
+
+/**
+ * Runs in `zsh -i -l -c` after the startup files. Reads the user's options first, then resets to zsh's defaults so the
+ * user's own options (`KSH_ARRAYS`, `SH_WORD_SPLIT`, ...) cannot change how the rest of the script runs, and records
+ * the options that differ.
+ */
+export function zshCaptureScript(outFile: string): string {
+	return [
+		"\\builtin unset HISTFILE",
+		`__atomic_user_options=("\${(@kv)options}")`,
+		"\\builtin emulate -R zsh",
+		`__atomic_default_options=("\${(@kv)options}")`,
+		"{",
+		`\\builtin print -rn -- path$'\\0'$'\\0'"$PATH"$'\\0'`,
+		`for __atomic_name __atomic_value in "\${(@kv)aliases}"; do \\builtin print -rn -- alias$'\\0'"$__atomic_name"$'\\0'"$__atomic_value"$'\\0'; done`,
+		`for __atomic_name __atomic_value in "\${(@kv)galiases}"; do \\builtin print -rn -- galias$'\\0'"$__atomic_name"$'\\0'"$__atomic_value"$'\\0'; done`,
+		`for __atomic_name __atomic_value in "\${(@kv)saliases}"; do \\builtin print -rn -- salias$'\\0'"$__atomic_name"$'\\0'"$__atomic_value"$'\\0'; done`,
+		`for __atomic_name __atomic_value in "\${(@)__atomic_user_options}"; do \\builtin print -rn -- option$'\\0'"$__atomic_name"$'\\0'"$__atomic_value"$'\\0'; done`,
+		`for __atomic_name __atomic_value in "\${(@)__atomic_default_options}"; do \\builtin print -rn -- default$'\\0'"$__atomic_name"$'\\0'"$__atomic_value"$'\\0'; done`,
+		`for __atomic_name in "\${(@)fpath}"; do \\builtin print -rn -- fpath$'\\0'$'\\0'"$__atomic_name"$'\\0'; done`,
+		`for __atomic_name in "\${(@k)functions}"; do \\builtin print -rn -- function$'\\0'"$__atomic_name"$'\\0'; \\builtin functions -- "$__atomic_name"; \\builtin print -rn -- $'\\0'; done`,
+		`} >| ${posixQuote(outFile)}`,
+	].join("\n");
+}
+
+/**
+ * Runs in `powershell -NoProfile -NonInteractive -Command`. It records what exists, dot-sources the four profiles in
+ * the order PowerShell loads them (subject to the user's own execution policy, as in their terminal), then records
+ * what the profiles added, changed or removed. Commands are module-qualified so a profile cannot replace them.
+ */
+export function powerShellCaptureScript(outFile: string): string {
+	return [
+		"$__atomicAliases = @{}; foreach ($__atomicItem in (Microsoft.PowerShell.Utility\\Get-Alias)) { $__atomicAliases[$__atomicItem.Name] = $__atomicItem.Definition }",
+		"$__atomicFunctions = @{}; foreach ($__atomicItem in (Microsoft.PowerShell.Management\\Get-ChildItem -LiteralPath Function:)) { $__atomicFunctions[$__atomicItem.Name] = $__atomicItem.Definition }",
+		"foreach ($__atomicProfile in @($PROFILE.AllUsersAllHosts, $PROFILE.AllUsersCurrentHost, $PROFILE.CurrentUserAllHosts, $PROFILE.CurrentUserCurrentHost)) {",
+		"  if ($__atomicProfile -and (Microsoft.PowerShell.Management\\Test-Path -LiteralPath $__atomicProfile)) { try { . $__atomicProfile | Microsoft.PowerShell.Core\\Out-Null } catch { } }",
+		"}",
+		"$ErrorActionPreference = 'Continue'",
+		"Microsoft.PowerShell.Core\\Set-StrictMode -Off",
+		"$__atomicRecord = [ordered]@{ path = $env:PATH; modulePath = $env:PSModulePath; aliases = @(); removedAliases = @(); functions = @(); removedFunctions = @() }",
+		"$__atomicNow = @{}",
+		"foreach ($__atomicItem in (Microsoft.PowerShell.Utility\\Get-Alias)) { $__atomicNow[$__atomicItem.Name] = 1; if ($__atomicItem.Module) { continue }; if (-not $__atomicAliases.ContainsKey($__atomicItem.Name) -or $__atomicAliases[$__atomicItem.Name] -ne $__atomicItem.Definition) { $__atomicRecord.aliases += ,@($__atomicItem.Name, $__atomicItem.Definition) } }",
+		"foreach ($__atomicName in $__atomicAliases.Keys) { if (-not $__atomicNow.ContainsKey($__atomicName)) { $__atomicRecord.removedAliases += ,$__atomicName } }",
+		"$__atomicNow = @{}",
+		"foreach ($__atomicItem in (Microsoft.PowerShell.Management\\Get-ChildItem -LiteralPath Function:)) { $__atomicNow[$__atomicItem.Name] = 1; if ($__atomicItem.Module) { continue }; if (-not $__atomicFunctions.ContainsKey($__atomicItem.Name) -or $__atomicFunctions[$__atomicItem.Name] -ne $__atomicItem.Definition) { $__atomicRecord.functions += ,@($__atomicItem.Name, $__atomicItem.Definition, [string][bool]$__atomicItem.ScriptBlock.IsFilter) } }",
+		"foreach ($__atomicName in $__atomicFunctions.Keys) { if (-not $__atomicNow.ContainsKey($__atomicName)) { $__atomicRecord.removedFunctions += ,$__atomicName } }",
+		`[System.IO.File]::WriteAllText(${powerShellQuote(outFile)}, (Microsoft.PowerShell.Utility\\ConvertTo-Json -InputObject $__atomicRecord -Depth 5 -Compress))`,
+	].join("\n");
+}
+
+function emptyDefinitions(family: ShellFamily): {
+	family: ShellFamily;
+	path?: string;
+	modulePath?: string;
+	options: ShellOption[];
+	disabledBuiltins: string[];
+	functions: ShellFunction[];
+	aliases: ShellAlias[];
+	globalAliases: ShellAlias[];
+	suffixAliases: ShellAlias[];
+	functionPath: string[];
+	removedAliases: string[];
+	removedFunctions: string[];
+} {
+	return {
+		family,
+		options: [],
+		disabledBuiltins: [],
+		functions: [],
+		aliases: [],
+		globalAliases: [],
+		suffixAliases: [],
+		functionPath: [],
+		removedAliases: [],
+		removedFunctions: [],
+	};
+}
+
+/** Thrown when a capture's record is not what its script writes. */
+export class ShellCaptureFormatError extends Error {}
+
+/**
+ * Read `alias -p` output: `alias [-- ]NAME='VALUE'` per alias, where VALUE is single-quoted and a `'` inside it is
+ * written `'\''`. A value may span lines.
+ */
+export function parseBashAliasListing(text: string): ShellAlias[] {
+	const aliases: ShellAlias[] = [];
+	let at = 0;
+	while (at < text.length) {
+		if (text[at] === "\n") {
+			at++;
+			continue;
+		}
+		if (!text.startsWith("alias ", at)) throw new ShellCaptureFormatError("alias listing");
+		at += "alias ".length;
+		if (text.startsWith("-- ", at)) at += 3;
+		const equals = text.indexOf("=", at);
+		if (equals < 0) throw new ShellCaptureFormatError("alias listing");
+		const name = text.slice(at, equals);
+		at = equals + 1;
+		let value = "";
+		while (at < text.length && text[at] !== "\n") {
+			if (text[at] === "'") {
+				const close = text.indexOf("'", at + 1);
+				if (close < 0) throw new ShellCaptureFormatError("alias listing");
+				value += text.slice(at + 1, close);
+				at = close + 1;
+			} else if (text[at] === "\\" && at + 1 < text.length) {
+				value += text[at + 1];
+				at += 2;
+			} else {
+				value += text[at];
+				at++;
+			}
+		}
+		aliases.push({ name, value });
+	}
+	return aliases;
+}
+
+const BASH_ON = "-s";
+
+/** Parse what {@link bashCaptureScript} or {@link zshCaptureScript} wrote. */
+export function parsePosixCapture(family: "bash" | "zsh", record: string): ShellDefinitions {
+	const fields = record.split("\0");
+	// Every record is three NUL-terminated fields, so the text ends with a NUL and splits to one empty tail.
+	if (fields.length % 3 !== 1 || fields[fields.length - 1] !== "") throw new ShellCaptureFormatError("record");
+	const definitions = emptyDefinitions(family);
+	const userOptions = new Map<string, boolean>();
+	const defaultOptions = new Map<string, boolean>();
+	for (let index = 0; index + 2 < fields.length; index += 3) {
+		const kind = fields[index]!;
+		const name = fields[index + 1]!;
+		const value = fields[index + 2]!;
+		switch (kind) {
+			case "path":
+				definitions.path = value;
+				break;
+			case "aliases":
+				definitions.aliases.push(...parseBashAliasListing(value));
+				break;
+			case "alias":
+				definitions.aliases.push({ name, value });
+				break;
+			case "galias":
+				definitions.globalAliases.push({ name, value });
+				break;
+			case "salias":
+				definitions.suffixAliases.push({ name, value });
+				break;
+			case "option":
+				if (family === "bash") definitions.options.push({ name, on: value === BASH_ON });
+				else userOptions.set(name, value === "on");
+				break;
+			case "default":
+				defaultOptions.set(name, value === "on");
+				break;
+			case "disabled":
+				definitions.disabledBuiltins.push(name);
+				break;
+			case "fpath":
+				definitions.functionPath.push(value);
+				break;
+			case "function":
+				definitions.functions.push({ name, definition: value });
+				break;
+			default:
+				throw new ShellCaptureFormatError(`record kind ${kind}`);
+		}
+	}
+	for (const [name, on] of userOptions) {
+		if (defaultOptions.get(name) !== on) definitions.options.push({ name, on });
+	}
+	return definitions;
+}
+
+function stringList(value: unknown): string[] {
+	if (value === undefined || value === null) return [];
+	if (typeof value === "string") return [value];
+	if (!Array.isArray(value)) throw new ShellCaptureFormatError("PowerShell record list");
+	return value.map((item) => {
+		if (typeof item !== "string") throw new ShellCaptureFormatError("PowerShell record item");
+		return item;
+	});
+}
+
+/** Rows of a PowerShell record list; ConvertTo-Json writes a list of one row as the row itself. */
+function rows(value: unknown): string[][] {
+	if (value === undefined || value === null) return [];
+	if (!Array.isArray(value)) throw new ShellCaptureFormatError("PowerShell record rows");
+	if (value.every((item) => typeof item === "string")) return value.length === 0 ? [] : [stringList(value)];
+	return value.map((row) => stringList(row));
+}
+
+/** Parse what {@link powerShellCaptureScript} wrote (UTF-8, with or without a byte order mark). */
+export function parsePowerShellCapture(record: string): ShellDefinitions {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(record.replace(/^\uFEFF/, ""));
+	} catch {
+		throw new ShellCaptureFormatError("PowerShell record");
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+		throw new ShellCaptureFormatError("PowerShell record");
+	const fields = parsed as Record<string, unknown>;
+	const definitions = emptyDefinitions("powershell");
+	if (typeof fields.path === "string") definitions.path = fields.path;
+	if (typeof fields.modulePath === "string") definitions.modulePath = fields.modulePath;
+	for (const row of rows(fields.aliases)) {
+		const [name, value] = row;
+		if (name !== undefined && value !== undefined) definitions.aliases.push({ name, value });
+	}
+	for (const row of rows(fields.functions)) {
+		const [name, definition, filter] = row;
+		if (name !== undefined && definition !== undefined)
+			definitions.functions.push({ name, definition, filter: filter === "True" });
+	}
+	definitions.removedAliases.push(...stringList(fields.removedAliases));
+	definitions.removedFunctions.push(...stringList(fields.removedFunctions));
+	return definitions;
+}
