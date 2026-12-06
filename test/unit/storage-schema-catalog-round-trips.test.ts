@@ -121,8 +121,8 @@ test("a session store reopened on a SQLite file whose schema is current reads it
 	// 42 requests before, 33 of them a probe of one table or column each, which a server answers one request each.
 	assert.deepEqual(probes(sent), []);
 	assert.ok(sent.length <= 10, `${sent.length} requests`);
-	// The schema with the versions, then the snapshot index; three before.
-	assert.equal(waits, 2);
+	// The schema with the versions; three before, and two while the old snapshot store still read its index on open.
+	assert.equal(waits, 1);
 });
 
 const header = (id: string) => ({ id, version: 4 as const, cwd: "/work", createdAt: "2026-11-25T00:00:00.000Z" });

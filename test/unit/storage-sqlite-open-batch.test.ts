@@ -66,7 +66,7 @@ test("SQLite open-scope batching pins waits and write locks on Node for store an
 	const storeNew = await measureOpen(openStore);
 	assert.deepEqual({ waits: storeNew.waits, locks: storeNew.locks }, { waits: 7, locks: 1 }, "Store, new database");
 	const storeWarm = await measureOpen(openStore);
-	assert.deepEqual({ waits: storeWarm.waits, locks: storeWarm.locks }, { waits: 5, locks: 0 }, "Store, warm");
+	assert.deepEqual({ waits: storeWarm.waits, locks: storeWarm.locks }, { waits: 4, locks: 0 }, "Store, warm");
 
 	const brokerPath = tempDbPath("broker.sqlite");
 	const openBroker = async () => {
@@ -289,11 +289,11 @@ test("an opener falls back from tryMaintenance polling to a waiting transaction 
 	await store.close();
 	assert.equal(fallbackTxCalls, 1, "fell back to one waiting serial transaction after poll deadline");
 	const tables = await opener.all<SqliteRow & { name: string }>(
-		"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('session_meta', 'snapshot_blobs', 'session_search_state') ORDER BY name",
+		"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('session_meta', 'session_sessions', 'session_search_state') ORDER BY name",
 	);
 	assert.deepEqual(
 		tables.map((row) => row.name),
-		["session_meta", "session_search_state", "snapshot_blobs"],
+		["session_meta", "session_search_state", "session_sessions"],
 	);
 });
 
@@ -409,7 +409,7 @@ test("a database initialized by a newer unsupported sessions schema refuses open
 	);
 });
 
-test("a failure creating the optional FTS5 search table still commits sessions and snapshot tables cleanly (#6709)", async () => {
+test("a failure creating the optional FTS5 search table still commits the session tables cleanly (#6709)", async () => {
 	const path = tempDbPath("fts5-failure.sqlite");
 	const db = await openNodeSqliteDatabase(path);
 	cleanups.push(() => db.close());
@@ -421,10 +421,10 @@ test("a failure creating the optional FTS5 search table still commits sessions a
 	await store.close();
 
 	const tables = await db.all<SqliteRow & { name: string }>(
-		"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('session_meta', 'session_sessions', 'snapshot_blobs', 'session_search_fts') ORDER BY name",
+		"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('session_meta', 'session_sessions', 'session_entries', 'session_search_fts') ORDER BY name",
 	);
 	assert.deepEqual(
 		tables.map((row) => row.name),
-		["session_meta", "session_sessions", "snapshot_blobs"],
+		["session_entries", "session_meta", "session_sessions"],
 	);
 });

@@ -130,7 +130,7 @@ test("SQLite open-scope batching pins waits and write locks on Bun for store and
 			await db.close();
 		};
 		assert.deepEqual(await measure(openStore), { waits: 7, locks: 1 }, "Store, new database");
-		assert.deepEqual(await measure(openStore), { waits: 5, locks: 0 }, "Store, warm");
+		assert.deepEqual(await measure(openStore), { waits: 4, locks: 0 }, "Store, warm");
 
 		const brokerPath = join(directory, "broker.sqlite");
 		const openBroker = async () => {
