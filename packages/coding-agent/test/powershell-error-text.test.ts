@@ -83,10 +83,13 @@ describe.runIf(shells.length > 0).each(shells.length > 0 ? shells : ["pwsh"])("P
 		const result = await tool.execute("plain-errors", {
 			command: `Write-Output $fromProfile\nGet-Item '${missing}'`,
 		});
-		const text = result.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+		const text = result.content
+			.map((part) => (part.type === "text" ? part.text : ""))
+			.join("")
+			.replaceAll("\r\n", "\n");
 
 		expect(text).toMatch(/^loaded\n/);
-		expect(text.replaceAll("\r\n", "\n")).toMatch(secondLine);
+		expect(text).toMatch(secondLine);
 		expect(text).not.toContain("\x1b[");
 	}, 60_000);
 
@@ -134,6 +137,11 @@ describe.runIf(shells.length > 0).each(shells.length > 0 ? shells : ["pwsh"])("P
 				"@'\nhere\n'@",
 				"'x' `\n| Write-Output",
 				"Write-Output done # comment",
+				// Unfinished: nothing runs, as when PowerShell parses the command by itself.
+				"Write-Output ran; Write-Output a,",
+				"Write-Output ran; $x =",
+				"Write-Output ran; Get-ChildItem |",
+				"Write-Output ran; Write-Output done `",
 			];
 			const direct = (command: string) => {
 				const result = spawnSync(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command], {

@@ -426,20 +426,8 @@ test.skipIf(posixOnly)("only powershell.exe scripts undo a native command's stde
 	];
 
 	expect(scripts.map((script) => NATIVE_STDERR_EXIT.test(script))).toEqual([true, true, false]);
-	expect(scripts[0]).toContain("'git push 2>&1\n$__atomicOk = $?'");
+	expect(scripts[0]).toContain("$__atomicText = 'git push 2>&1'; ");
 });
-
-test.skipIf(posixOnly)(
-	"records the last statement's success only after a command that doesn't end in a backtick (#4610)",
-	async () => {
-		expect(await spawnedScript("powershell.exe", "Write-Output done `")).toContain(
-			"ParseInput('Write-Output done `', ",
-		);
-		expect(await spawnedScript("powershell.exe", "Write-Output `a")).toContain(
-			"ParseInput('Write-Output `a\n$__atomicOk = $?', ",
-		);
-	},
-);
 
 test.skipIf(posixOnly)("a command's own text starts where Atomic's added lines end", async () => {
 	shellOverride.path = installFakeShell("pwsh.exe");
@@ -453,7 +441,7 @@ test.skipIf(posixOnly)("a command's own text starts where Atomic's added lines e
 	const script = (JSON.parse(output) as string[]).at(-1) ?? "";
 
 	expect(script).toContain("\n$set = 1\n$__atomicOk = $true; ");
-	expect(script).toContain("ParseInput('Write-Output ''it''''s''\n$__atomicOk = $?', ");
+	expect(script).toContain("$__atomicText = 'Write-Output ''it''''s'''; ");
 });
 
 test("encoded PowerShell commands carry the native stderr exit for powershell.exe only (#4610)", async () => {
@@ -471,7 +459,7 @@ test("encoded PowerShell commands carry the native stderr exit for powershell.ex
 		expect(call.args?.at(-1)).toBe("-EncodedCommand");
 		const script = Buffer.from(call.command, "base64").toString("utf16le");
 		expect(NATIVE_STDERR_EXIT.test(script)).toBe(carriesIt);
-		expect(script).toContain("'git push 2>&1\n$__atomicOk = $?'");
+		expect(script).toContain("$__atomicText = 'git push 2>&1'; ");
 		expect(call.description).toBe("git push 2>&1");
 	}
 });

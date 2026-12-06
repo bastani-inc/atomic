@@ -60,8 +60,6 @@ function powerShellScript(
 	const windowsPowerShell = win32.basename(shell).toLowerCase() === "powershell.exe";
 	const setup = commandStart === undefined ? "" : command.slice(0, commandStart);
 	const own = commandStart === undefined ? command : command.slice(commandStart);
-	// A final backtick would join the line that records the last statement's success to the command's last line.
-	const text = own.endsWith("`") ? own : `${own}\n$__atomicOk = $?`;
 	// Windows PowerShell shows a thrown parse error at the throw; its message already says where in the command.
 	const parseFailure = windowsPowerShell
 		? "$Host.UI.WriteErrorLine([System.Management.Automation.ParseException]::new($__atomicErrors).Message); exit 1"
@@ -69,10 +67,11 @@ function powerShellScript(
 	return [
 		`${SCRIPT_PREFIX}${termRestore === undefined ? "" : `; ${termRestore}`}\n`,
 		setup,
-		"$__atomicOk = $true; $__atomicErrors = $null; ",
-		`$__atomicAst = [System.Management.Automation.Language.Parser]::ParseInput(${powerShellQuote(text)}, [ref]$null, [ref]$__atomicErrors); `,
+		`$__atomicOk = $true; $__atomicErrors = $null; $__atomicText = ${powerShellQuote(own)}; `,
+		// The command by itself first: a line that records the last statement's success would complete an unfinished one.
+		"$null = [System.Management.Automation.Language.Parser]::ParseInput($__atomicText, [ref]$null, [ref]$__atomicErrors); ",
 		`if ($__atomicErrors.Count) { ${parseFailure} }; `,
-		"Invoke-Command -NoNewScope -ScriptBlock $__atomicAst.GetScriptBlock(); ",
+		'Invoke-Command -NoNewScope -ScriptBlock ([ScriptBlock]::Create($__atomicText + "`n`$__atomicOk = `$?")); ',
 		windowsPowerShell ? WINDOWS_POWERSHELL_EXIT : POWERSHELL_EXIT,
 	].join("");
 }
