@@ -44,6 +44,7 @@ const PAGE_DOWN = "\x1b[6~";
 const HOME = "\x1b[H";
 const END = "\x1b[F";
 const ENTER = "\r";
+const LEFT = "\x1b[D";
 
 let previousKeys: ReturnType<typeof getKeybindings>;
 
@@ -136,7 +137,8 @@ async function isolated(store: FakeOwnerTaskStore) {
 	const run = showTaskInspector({ custom: (factory, options) => service.custom(factory, options) }, store as never);
 	for (let attempt = 0; attempt < 200 && mounts.length === 0; attempt++) await sleep(5);
 	assert.equal(mounts.length, 1, "/tasks opened on the host");
-	const host = () => mounts[0]!.component;
+	/** The mount the host shows now: the list, or a page it opened in its place. */
+	const host = () => mounts.at(-1)!.component;
 	/** What the host paints once the frames it asked for, and the engine's answers to its reports, have come. */
 	const painted = async () => {
 		for (let pass = 0; pass < 3; pass++) {
@@ -182,6 +184,7 @@ async function inProcess(store: FakeOwnerTaskStore) {
 	let finish: (() => void) | undefined;
 	const run = showTaskInspector(
 		{
+			// Each view the inspector shows (the list, a page it opens) is a new mount: the latest one is on screen.
 			custom: (factory) =>
 				new Promise((resolve) => {
 					finish = () => resolve(undefined as never);
@@ -194,7 +197,13 @@ async function inProcess(store: FakeOwnerTaskStore) {
 	assert.ok(component, "/tasks opened in process");
 	return {
 		painted: () => plain(component!.render(100)),
-		key: (data: string) => component!.handleInput?.(data),
+		/** A key, and the paint the screen makes after it: the list scrolls from where its last paint was. */
+		key: async (data: string) => {
+			component!.handleInput?.(data);
+			// A key that opens or leaves a page mounts the next view on a later turn.
+			await flush();
+			component!.render(100);
+		},
 		dispose: async () => {
 			component!.handleInput?.("\x03");
 			finish?.();
@@ -249,7 +258,7 @@ describe("/tasks list a host scrolls", () => {
 				for (let press = 0; press < 80; press++) {
 					const key = keys[Math.floor(random() * keys.length)]!;
 					await tasks.key(key);
-					local.key(key);
+					await local.key(key);
 					assert.deepEqual(
 						seen(await tasks.painted()),
 						seen(local.painted()),
@@ -262,6 +271,37 @@ describe("/tasks list a host scrolls", () => {
 			}
 		});
 	}
+
+	test("back from a shell it opened, the list shows the rows and the cursor it showed before", async () => {
+		const records = shells(40);
+		const tasks = await isolated(new FakeOwnerTaskStore(records));
+		const local = await inProcess(new FakeOwnerTaskStore(records));
+		try {
+			// Scrolled down, then back up a few rows: the cursor is near the top of the rows shown.
+			for (const key of [DOWN, DOWN, PAGE_DOWN, DOWN, UP, UP, UP, UP, UP]) {
+				await tasks.key(key);
+				await local.key(key);
+			}
+			const before = seen(await tasks.painted());
+			assert.deepEqual(before, seen(local.painted()));
+			await tasks.key(ENTER);
+			await local.key(ENTER);
+			for (let attempt = 0; attempt < 100 && tasks.mounts.length < 2; attempt++) await sleep(5);
+			assert.equal(tasks.mounts.length, 2, "Enter opened the shell's output");
+			await tasks.key(LEFT);
+			await local.key(LEFT);
+			for (let attempt = 0; attempt < 100 && tasks.mounts.length < 3; attempt++) await sleep(5);
+			assert.equal(tasks.mounts.length, 3, "← went back to the list");
+			assert.deepEqual(seen(await tasks.painted()), before);
+			assert.deepEqual(seen(local.painted()), before);
+			await tasks.key(DOWN);
+			await local.key(DOWN);
+			assert.deepEqual(seen(await tasks.painted()), seen(local.painted()), "and moves on from there");
+		} finally {
+			await tasks.dispose();
+			await local.dispose();
+		}
+	});
 
 	test("a long list's window follows the cursor, so held keys never wait for the engine", async () => {
 		const tasks = await isolated(new FakeOwnerTaskStore(shells(600)));
@@ -287,7 +327,7 @@ describe("/tasks list a host scrolls", () => {
 		const local = await inProcess(new FakeOwnerTaskStore(shells(30)));
 		try {
 			await tasks.key(PAGE_DOWN);
-			local.key(PAGE_DOWN);
+			await local.key(PAGE_DOWN);
 			const shown = cursorRow(await tasks.painted());
 			assert.equal(shown, cursorRow(local.painted()));
 			assert.equal(tasks.inputs(), 0, "PgDn inside the list stays on the host");
