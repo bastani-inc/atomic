@@ -135,6 +135,8 @@ The following table lists the session and agent events emitted on stdout:
 | `summarization_retry_finished` | Branch-summary retry loop ends | None |
 | `bash_execution_update` | Direct user bash stdout or stderr delta arrives | `id?`, `channel` (`"stdout" \| "stderr"`), `delta` |
 | `task_cleanup_quarantined` | Background task cleanup failed and was quarantined | `taskId`, `resources` |
+| `delivery_overdue` | A background task's completion notice has waited 60 s without reaching its session (once per notice) | `kind` (`"notice"`), `taskId`, `completionId`, `subagentSessionId?`, `agentName?`, `waitedMs` |
+| `delivery_recovered` | A notice reported by `delivery_overdue` reached its session | Same fields as `delivery_overdue`; `waitedMs` is the total wait |
 | `worktree_snapshot_unavailable` | A worktree snapshot couldn't be captured | `reason` |
 
 Final assistant messages and tool results include optional `durationMs` timing. On `tool_execution_end`, `durationMs` measures how long `execute()` ran with a monotonic clock; Atomic omits it when the tool didn't run.
@@ -149,6 +151,17 @@ When PostgreSQL stores your sessions and a connection drops or refuses writes, A
 ```
 
 In `--mode json`, Atomic also writes a human-readable `Warning:` or `Info:` line to stderr while keeping stdout strictly JSON Lines (JSONL).
+
+### Delivery reports {#delivery-reports}
+
+Atomic reports a background task's completion notice that is late. When a notice has waited 60 seconds without reaching the session it's for, Atomic emits `delivery_overdue` once for it. A notice kept for a subagent that isn't running waits for that subagent to run again, and Atomic reports it only if it is still waiting 60 seconds after the subagent runs. When the notice arrives, Atomic emits `delivery_recovered` with the total wait. A notice for one of your subagents carries `subagentSessionId`, and `agentName` while that subagent runs. A notice for the session itself carries neither:
+
+```json
+{"type":"delivery_overdue","kind":"notice","taskId":"task-3-1-17","completionId":"3d6c…","subagentSessionId":"019a6f2e-…","agentName":"worker-3","waitedMs":60012}
+{"type":"delivery_recovered","kind":"notice","taskId":"task-3-1-17","completionId":"3d6c…","subagentSessionId":"019a6f2e-…","agentName":"worker-3","waitedMs":94210}
+```
+
+Use the pair to measure how long notices wait, or to show your own warning. Atomic still delivers the notice, once and in order, after either event.
 
 ### Blueprint build events
 
@@ -285,12 +298,22 @@ type AgentSessionEvent =
       to?: string;
       finalError?: string;
     }
+  | ({ type: "delivery_overdue"; waitedMs: number } & DeliveryReportItem)
+  | ({ type: "delivery_recovered"; waitedMs: number } & DeliveryReportItem)
   | {
       type: "task_cleanup_quarantined";
       taskId: TaskId;
       resources: readonly ResourceFailure[];
     }
   | { type: "worktree_snapshot_unavailable"; reason: SerializedWorkspaceError };
+
+interface DeliveryReportItem {
+  kind: "notice"; // a background task's completion notice
+  taskId: TaskId;
+  completionId: string;
+  subagentSessionId?: string; // absent when the notice is for this session
+  agentName?: string; // that subagent's agent name, while it runs
+}
 ```
 </Accordion>
 

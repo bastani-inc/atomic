@@ -7,6 +7,7 @@ import {
 import { pendingCustomMessageSaved } from "./agent-session-message-queue.ts";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
 import { hasUnreadProtectedCustomMessage } from "./agent-session-persistent-custom-messages.ts";
+import type { DeliveryReportItem } from "./agent-session-types.js";
 import { getExtensionRuntimeEventBus } from "./extensions/loader-core.js";
 import { MessageAdmissionBoundary } from "./message-admission.js";
 import { sessionGenerationClosing } from "./session-lifecycle-work.ts";
@@ -14,8 +15,10 @@ import { AgentTaskHost } from "./tasks/agent-adapter.js";
 import {
 	type ChildTaskCompletionRoute,
 	childHeartbeatTarget,
+	childTakesNotices,
 	deliverToLaunchingSession,
 	forgetChildDelivery,
+	runningSubagentName,
 	type TaskCompletionMessage,
 } from "./tasks/child-command-owner.js";
 import { COMMAND_FOREGROUND_BUDGET_MS } from "./tasks/command-output.js";
@@ -222,6 +225,17 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 		}
 		return admitted;
 	};
+	/** Which notice a delivery report is about, and the subagent it is for when it is not for this session. */
+	const overdueNotice = (envelope: TaskCompletionEnvelope): DeliveryReportItem => {
+		const agentName = envelope.launchedBy === undefined ? undefined : runningSubagentName(host, envelope.launchedBy);
+		return {
+			kind: "notice",
+			taskId: envelope.taskId,
+			completionId: envelope.completionId,
+			...(envelope.launchedBy === undefined ? {} : { subagentSessionId: envelope.launchedBy }),
+			...(agentName === undefined ? {} : { agentName }),
+		};
+	};
 	const outbox = new TaskCompletionOutbox(
 		this.sessionManager,
 		() => !this._disposed && admission.isOpen(),
@@ -241,7 +255,17 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 			host.forgetSettlementReturned(envelope.completionId);
 			releaseDeliveredTaskRecord(host, envelope);
 		},
-		{ admitBatch },
+		{
+			admitBatch,
+			// A notice kept for a subagent that is not running waits for it to run again: it is not late.
+			overdue: (envelope, waitedMs) => {
+				if (envelope.launchedBy !== undefined && !childTakesNotices(host, envelope.launchedBy)) return false;
+				this._emit({ type: "delivery_overdue", ...overdueNotice(envelope), waitedMs });
+				return true;
+			},
+			recovered: (envelope, waitedMs) =>
+				this._emit({ type: "delivery_recovered", ...overdueNotice(envelope), waitedMs }),
+		},
 	);
 	this._taskCompletionOutbox = outbox;
 	const heartbeat: TaskHeartbeatDelivery = {
@@ -504,7 +528,8 @@ export async function closeSessionTasks(this: AgentSession): Promise<void> {
 	// The intents of the tasks the close cancelled are saved before the session's store closes, so the session's next
 	// open shows their notices (#5079).
 	await this._taskCompletionOutbox?.flush();
-	// Whatever that last flush could not save waits in the store for the next open; no retry outlives the close.
+	// Whatever that last flush could not save or deliver waits in the store for the next open; no retry or check
+	// outlives the close.
 	this._taskCompletionOutbox?.close();
 	if (closed && !closed.ok) throw host!.closeError("session-close", closed.error);
 }

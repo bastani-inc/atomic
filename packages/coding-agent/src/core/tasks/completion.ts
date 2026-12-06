@@ -1,4 +1,4 @@
-import { type LongTimeout, setLongTimeout } from "@bastani/atomic-timers";
+import { type LongTimeout, setLongTimeout, setLongTimeoutAt } from "@bastani/atomic-timers";
 import { graphemeAt } from "../../utils/terminal-text.ts";
 import { splitFallbackModel } from "../fallback-models.ts";
 import { formatModelLabel, formatModelReferenceLabel } from "../model-label.ts";
@@ -599,9 +599,23 @@ export type AdmitTaskCompletions = (
 	restored: boolean,
 ) => Promise<readonly AdmittedTaskCompletion[]>;
 
+/**
+ * How long a completion notice may wait to be delivered before it is reported overdue: twice the time within which
+ * notices are meant to arrive.
+ */
+export const NOTICE_OVERDUE_MS = 60_000;
+
 export interface TaskCompletionOutboxOptions {
 	/** Admits each flush's ready intents together; without it each is admitted alone. */
 	readonly admitBatch?: AdmitTaskCompletions;
+	/**
+	 * Told once for each notice that has waited {@link NOTICE_OVERDUE_MS} to be delivered, with how long it waited.
+	 * Returning `false` says the notice is not late but kept, as for a subagent that is not running: it is asked about
+	 * again after another {@link NOTICE_OVERDUE_MS}.
+	 */
+	readonly overdue?: (envelope: TaskCompletionEnvelope, waitedMs: number) => boolean | undefined;
+	/** Told once a notice reported to `overdue` is delivered, with how long it waited in all. */
+	readonly recovered?: (envelope: TaskCompletionEnvelope, waitedMs: number) => void;
 }
 
 /**
@@ -662,7 +676,7 @@ export class TaskCompletionOutbox {
 	private readonly retrying = new Set<boolean>();
 	private retryTimer: LongTimeout | undefined;
 	private failuresInARow = 0;
-	/** Closed with its session's tasks: no retry runs, or is scheduled, any more. */
+	/** Closed with its session's tasks: no retry or overdue check runs, or is scheduled, any more. */
 	private closed = false;
 	private readonly session: SessionManager;
 	private readonly isOpen: () => boolean;
@@ -671,6 +685,15 @@ export class TaskCompletionOutbox {
 	private readonly canAdmit: () => boolean;
 	private readonly restoredDelivered: (envelope: TaskCompletionEnvelope) => void;
 	private readonly admitBatch: AdmitTaskCompletions | undefined;
+	private readonly overdue: TaskCompletionOutboxOptions["overdue"];
+	private readonly recovered: TaskCompletionOutboxOptions["recovered"];
+	/** When each pending notice was recorded or taken, by `performance.now()`. */
+	private readonly waitingSince = new Map<string, number>();
+	/** When each pending notice not yet reported becomes overdue, by `performance.now()`. */
+	private readonly overdueAt = new Map<string, number>();
+	/** The pending notices reported overdue. */
+	private readonly reportedOverdue = new Set<string>();
+	private overdueCheck: LongTimeout | undefined;
 
 	constructor(
 		session: SessionManager,
@@ -688,6 +711,8 @@ export class TaskCompletionOutbox {
 		this.canAdmit = canAdmit;
 		this.restoredDelivered = restoredDelivered;
 		this.admitBatch = options.admitBatch;
+		this.overdue = options.overdue;
+		this.recovered = options.recovered;
 		this.adoptSavedIntents();
 	}
 	/** Take in, as restored, the intents saved in the session since this outbox opened it (#5079). */
@@ -701,6 +726,7 @@ export class TaskCompletionOutbox {
 			}
 			this.entries.set(envelope.completionId, envelope);
 			this.recorded.set(envelope.completionId, this.nextRecordOrder++);
+			this.noteWaiting(envelope.completionId);
 			this.restored.add(envelope.completionId);
 		}
 	}
@@ -718,6 +744,7 @@ export class TaskCompletionOutbox {
 		const envelope = taskCompletionEnvelope(ownerId, receipt, taskKind);
 		this.entries.set(envelope.completionId, envelope);
 		this.recorded.set(envelope.completionId, this.nextRecordOrder++);
+		this.noteWaiting(envelope.completionId);
 		if (restored) this.restored.add(envelope.completionId);
 	}
 
@@ -751,14 +778,16 @@ export class TaskCompletionOutbox {
 	}
 
 	/**
-	 * The session's tasks closed, or its task owner is replaced: no retry runs from now on, so nothing keeps this outbox,
-	 * and the session it holds, alive. A write that fails later schedules none either.
+	 * The session's tasks closed, or its task owner is replaced: no retry or overdue check runs from now on, so nothing
+	 * keeps this outbox, and the session it holds, alive. A write that fails later schedules none either.
 	 */
 	close(): void {
 		this.closed = true;
 		this.retryTimer?.clear();
 		this.retryTimer = undefined;
 		this.retrying.clear();
+		this.overdueCheck?.clear();
+		this.overdueCheck = undefined;
 	}
 
 	/**
@@ -913,6 +942,66 @@ export class TaskCompletionOutbox {
 		if (first === undefined || order < first) held.set(envelope.launchedBy, order);
 	}
 
+	private noteWaiting(completionId: string): void {
+		const now = performance.now();
+		this.waitingSince.set(completionId, now);
+		this.overdueAt.set(completionId, now + NOTICE_OVERDUE_MS);
+		this.scheduleOverdueCheck();
+	}
+
+	/** A delivered notice no longer waits; one reported overdue is reported delivered, once. */
+	private noteDelivered(envelope: TaskCompletionEnvelope): void {
+		const since = this.waitingSince.get(envelope.completionId);
+		this.waitingSince.delete(envelope.completionId);
+		this.overdueAt.delete(envelope.completionId);
+		if (!this.reportedOverdue.delete(envelope.completionId) || since === undefined) return;
+		try {
+			this.recovered?.(envelope, performance.now() - since);
+		} catch {
+			// A report that fails never holds up delivery.
+		}
+	}
+
+	/** Wake when the next notice not yet reported becomes overdue. */
+	private scheduleOverdueCheck(): void {
+		if (this.closed || this.overdue === undefined || this.overdueCheck !== undefined) return;
+		let earliest = Number.POSITIVE_INFINITY;
+		for (const [completionId, at] of this.overdueAt)
+			if (!this.reportedOverdue.has(completionId) && at < earliest) earliest = at;
+		if (earliest === Number.POSITIVE_INFINITY) return;
+		this.overdueCheck = setLongTimeoutAt(
+			() => {
+				this.overdueCheck = undefined;
+				this.reportOverdue();
+			},
+			earliest,
+			{ ref: false },
+		);
+	}
+
+	/**
+	 * Report each notice that has waited {@link NOTICE_OVERDUE_MS}, once, while this session is open. A notice `overdue`
+	 * says is kept for a subagent that is not running is not late: it is asked about again after another
+	 * {@link NOTICE_OVERDUE_MS}.
+	 */
+	private reportOverdue(): void {
+		if (!this.isOpen()) return;
+		const now = performance.now();
+		for (const [completionId, at] of this.overdueAt) {
+			const envelope = this.entries.get(completionId);
+			if (envelope === undefined || this.reportedOverdue.has(completionId) || at > now) continue;
+			let reported: boolean | undefined;
+			try {
+				reported = this.overdue?.(envelope, now - (this.waitingSince.get(completionId) ?? now));
+			} catch {
+				// A report that fails never holds up delivery.
+			}
+			if (reported === false) this.overdueAt.set(completionId, now + NOTICE_OVERDUE_MS);
+			else this.reportedOverdue.add(completionId);
+		}
+		this.scheduleOverdueCheck();
+	}
+
 	private recordOrder(envelope: TaskCompletionEnvelope): number {
 		return this.recorded.get(envelope.completionId) ?? 0;
 	}
@@ -1015,6 +1104,7 @@ export class TaskCompletionOutbox {
 						this.entries.delete(envelope.completionId);
 						this.recorded.delete(envelope.completionId);
 						this.restored.delete(envelope.completionId);
+						this.noteDelivered(envelope);
 						if (restored) this.restoredDelivered(envelope);
 						else this.delivered(envelope);
 						acknowledged.resolve();
