@@ -526,8 +526,10 @@ export async function reassembleBdiffFromChunks(
 				const storedTmp = join(stagingDir, `.chunk-in-${process.pid}-${idx}-${randomUUID()}.tmp`);
 				const rawTmp = join(stagingDir, `.chunk-raw-${process.pid}-${idx}-${randomUUID()}.tmp`);
 				try {
+					// A scratch copy removed below: flushing it to disk would only slow every chunk down.
 					const found = await store.getToFile(chunk.dataKey, storedTmp, {
 						expectedSha256: chunk.dataSha256,
+						sync: false,
 						signal: options.signal,
 					});
 					if (!found) {
