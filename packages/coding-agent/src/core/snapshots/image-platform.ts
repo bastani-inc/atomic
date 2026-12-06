@@ -647,6 +647,8 @@ interface HelperWireResponse {
 	readonly position?: unknown;
 	readonly clonePath?: string;
 	readonly mounted?: boolean;
+	/** `attach-disk`: whether the helper verified a memory snapshot for the disk it attached. */
+	readonly memory?: unknown;
 }
 
 function mapHelperError(op: string, code: string | undefined, message: string | undefined): SnapshotError {
@@ -788,6 +790,7 @@ export function defaultMountHelperImagePath(folders: MountHelperFolders, mountPo
 /** How long one mount helper operation may take before Atomic gives up waiting for its answer. */
 const MOUNT_HELPER_TIMEOUT_MS: Readonly<Record<string, number>> = {
 	attach: 15 * 60_000,
+	"attach-disk": 15 * 60_000,
 	checkpoint: 15 * 60_000,
 	open: 60_000,
 	detach: 60_000,
@@ -953,6 +956,62 @@ export async function detachMountHelperImage(
 	}
 }
 
+/** How a mount helper controller attaches images. */
+export interface MountHelperControllerOptions {
+	/**
+	 * Attach each image as a virtual machine's disk (`attach-disk`), with no slot and nothing mounted on the host, and
+	 * hand the helper's answer here.
+	 */
+	readonly attachDisk?: (answer: MountHelperAttachedDisk) => void;
+}
+
+/** What a mount helper answered to `attach-disk`. */
+export interface MountHelperAttachedDisk {
+	/** Whether the helper also verified a memory snapshot it can start the disk's virtual machine from. */
+	readonly memory: boolean;
+}
+
+/**
+ * Asks the helper to attach `imagePath` as a virtual machine's disk, checked against the host's record of one
+ * generation: `{op:"attach-disk", imageId, generation, record}`. Nothing is mounted on the host and no slot is named;
+ * the answer carries no descriptor, and one sent anyway is closed.
+ */
+export async function attachMountHelperDisk(
+	socketPath: string,
+	folders: MountHelperFolders,
+	target: {
+		readonly imagePath: string;
+		readonly expect?: unknown;
+		readonly generation?: number;
+		readonly signal?: AbortSignal;
+	},
+): Promise<MountHelperAttachedDisk> {
+	if (target.expect === undefined || target.generation === undefined) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message:
+				"A mount helper attaches a virtual machine's disk only against the host's record of one generation. Pass " +
+				"--expect with the record and --expect-generation with the generation it names.",
+			retryable: false,
+		});
+	}
+	const imageId = mountHelperImageId(target.imagePath, folders);
+	const { data, fd } = await mountHelperCall(
+		socketPath,
+		{ op: "attach-disk", imageId, generation: target.generation, record: target.expect },
+		target.signal,
+	);
+	closeMountHelperDescriptor(fd);
+	if (typeof data.memory !== "boolean") {
+		throw new SnapshotError({
+			code: "io",
+			message: `Mount helper "${socketPath}" answered attach-disk without saying whether it verified a memory snapshot ("memory": true or false).`,
+			retryable: false,
+		});
+	}
+	return { memory: data.memory };
+}
+
 /**
  * Out-of-process privileged mount helper client (`snapshots.mountHelper` /
  * `ATOMIC_SNAPSHOTS_MOUNT_HELPER`).
@@ -965,9 +1024,16 @@ export async function detachMountHelperImage(
 export function createSocketMountController(
 	socketPath: string,
 	folders: MountHelperFolders = {},
+	options: MountHelperControllerOptions = {},
 ): SnapshotMountController {
 	return {
 		async mount({ imagePath, mountPoint, expect, generation, chain, signal }) {
+			if (options.attachDisk !== undefined) {
+				options.attachDisk(
+					await attachMountHelperDisk(socketPath, folders, { imagePath, expect, generation, signal }),
+				);
+				return;
+			}
 			const imageId = mountHelperImageId(imagePath, folders);
 			const slot = mountHelperSlot(mountPoint, folders);
 			if (expect === undefined) {
@@ -4353,10 +4419,18 @@ export function resolveMountController(options: {
 	readonly mountHelper?: string;
 	readonly mountHelperImageDir?: string;
 	readonly mountHelperSlotDir?: string;
+	/** With a mount helper: attach images as virtual machines' disks (see `MountHelperControllerOptions`). */
+	readonly attachDisk?: (answer: MountHelperAttachedDisk) => void;
 	readonly os?: NodeJS.Platform;
 }): SnapshotMountController {
 	if (options.mountController) return options.mountController;
-	if (options.mountHelper) return createSocketMountController(options.mountHelper, mountHelperFoldersOf(options));
+	if (options.mountHelper) {
+		return createSocketMountController(
+			options.mountHelper,
+			mountHelperFoldersOf(options),
+			options.attachDisk !== undefined ? { attachDisk: options.attachDisk } : {},
+		);
+	}
 	return createDefaultMountController(options.os);
 }
 

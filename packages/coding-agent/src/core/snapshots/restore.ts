@@ -70,8 +70,10 @@ import {
 	backingFileUnchanged,
 	defaultMountHelperImagePath,
 	imageExtensionForFormat,
+	type MountHelperAttachedDisk,
 	markImageClean,
 	mountHelperFoldersOf,
+	mountHelperImageId,
 	platformImageFormat,
 	prepareMountFolder,
 	quoteShellWord,
@@ -290,6 +292,13 @@ export interface InternalRestoreSnapshotOptions extends RestoreSnapshotOptions {
 	 * refusal names the rollback to force rather than a restore.
 	 */
 	readonly rollback?: boolean;
+	/**
+	 * A host restore of a virtual machine's disk (`host restore --attach-disk`): the image `imagePath` names in the
+	 * mount helper's images folder is built as for a slot, then the helper is asked to attach it as the disk
+	 * (`attach-disk`), with no slot and nothing mounted on the host. Needs a mount helper, `imagePath` and `expect`;
+	 * `into` must be left out. Atomic keeps its record of the disk as the helper slot named by the image ID.
+	 */
+	readonly attachDisk?: boolean;
 }
 
 /**
@@ -580,12 +589,71 @@ async function readoptCleanOriginal(
 }
 
 export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOptions): Promise<SnapshotRestoreReport> {
-	return await restoreSnapshotAttempt(options, true);
+	if (options.attachDisk !== true) return await restoreSnapshotAttempt(options, true);
+	let into: string;
+	try {
+		into = await attachedDiskRecordFolder(options);
+	} catch (error) {
+		const err = toSnapshotError(error);
+		return { status: "conversation-only", why: "error", message: err.message, error: err };
+	}
+	let attached: MountHelperAttachedDisk | undefined;
+	const report = await restoreSnapshotAttempt({ ...options, into }, true, (answer) => {
+		attached = answer;
+	});
+	return (report.status === "restored" || report.status === "current") && attached !== undefined
+		? { ...report, attachedDisk: attached }
+		: report;
+}
+
+/**
+ * Where Atomic keeps its record of a virtual machine's disk: the mount helper slot named by the image's ID,
+ * `<slotDir>/<imageId>.root`. The folder is never made, read or resolved; `host save --worktree` names the same one.
+ */
+async function attachedDiskRecordFolder(options: InternalRestoreSnapshotOptions): Promise<string> {
+	const refuse = (message: string): never => {
+		throw new SnapshotError({ code: "invalid-setting", message, retryable: false });
+	};
+	if (options.into !== undefined) {
+		refuse(
+			"A virtual machine's disk is attached with no worktree folder: leave out --into (into) with --attach-disk.",
+		);
+	}
+	if (options.imagePath === undefined) {
+		refuse(
+			"Name the disk with --image <mountHelperImageDir>/<imageId>.img (imagePath): the mount helper attaches only images in its images folder.",
+		);
+	}
+	const config = await resolveEffectiveSnapshotConfig({
+		cwd: options.cwd,
+		agentDir: options.agentDir,
+		env: options.env,
+		cli: options.cli,
+		sdk: options.snapshots,
+		rpc: options.rpc,
+		chainOverride: options.chain,
+		requireStorageWhenEnabled: false,
+	});
+	if (
+		config.mountHelper === undefined ||
+		(options.mountController ?? options.snapshots?.mountController) !== undefined
+	) {
+		refuse("--attach-disk asks a mount helper to attach the disk: set --mount-helper (snapshots.mountHelper).");
+	}
+	if (config.mountHelperSlotDir === undefined) {
+		refuse(
+			"Atomic keeps its record of an attached disk under the mount helper's slots folder, named by the image ID: set " +
+				"--mount-helper-slot-dir (snapshots.mountHelperSlotDir).",
+		);
+	}
+	const imageId = mountHelperImageId(options.imagePath!, mountHelperFoldersOf(config));
+	return join(config.mountHelperSlotDir!, `${imageId}.root`);
 }
 
 async function restoreSnapshotAttempt(
 	options: InternalRestoreSnapshotOptions,
 	allowStaleHeadRetry: boolean,
+	onAttachedDisk?: (answer: MountHelperAttachedDisk) => void,
 ): Promise<SnapshotRestoreReport> {
 	const started = performance.now();
 	const mountPoint = resolve(options.into ?? options.cwd);
@@ -638,6 +706,7 @@ async function restoreSnapshotAttempt(
 		mountHelper: config.mountHelper,
 		mountHelperImageDir: config.mountHelperImageDir,
 		mountHelperSlotDir: config.mountHelperSlotDir,
+		...(options.attachDisk === true ? { attachDisk: (answer) => onAttachedDisk?.(answer) } : {}),
 	});
 	// The host's mount helper owns its slot folder: Atomic never makes, lists or resolves it.
 	const usesMountHelper = explicitController === undefined && config.mountHelper !== undefined;
@@ -758,7 +827,7 @@ async function restoreSnapshotAttempt(
 			if (await shouldRetryStalePrunedRead(loadErr)) {
 				await worktreeLock?.release();
 				worktreeLock = undefined;
-				return await restoreSnapshotAttempt(options, false);
+				return await restoreSnapshotAttempt(options, false, onAttachedDisk);
 			}
 			throw loadErr;
 		}
@@ -1344,7 +1413,7 @@ async function restoreSnapshotAttempt(
 				slotLock = undefined;
 				await worktreeLock?.release();
 				worktreeLock = undefined;
-				return await restoreSnapshotAttempt(options, false);
+				return await restoreSnapshotAttempt(options, false, onAttachedDisk);
 			}
 			throw chunkErr;
 		}

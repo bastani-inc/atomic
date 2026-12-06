@@ -1,0 +1,194 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, test } from "vitest";
+import {
+	initSnapshotWorktree,
+	restoreSnapshotInternal,
+	saveSnapshot,
+	saveSnapshotInternal,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
+import {
+	BLOCK,
+	createMockMount,
+	createSnapshotSandbox,
+	IMAGE_BYTES,
+	prepareTestBase,
+	removeSnapshotSandboxes,
+	snapshotSettings,
+	writeImageBlock,
+} from "../helpers/snapshot-image-fixtures.js";
+import { startStandInMountHelper } from "../helpers/stand-in-mount-helper.js";
+
+const cleanups: (() => Promise<void> | void)[] = [];
+
+afterEach(async () => {
+	while (cleanups.length > 0) await cleanups.pop()!();
+	removeSnapshotSandboxes();
+});
+
+const CHAIN = "vm-disk";
+const RECORD = { v: 1, keyId: "0123456789abcdef", payload: "eyJnIjoxfQ", signature: "c2ln" };
+
+/** A chain saved at generation 1 on another machine, and a host whose mount helper attaches virtual machines' disks. */
+async function vmHost(options: { readonly diskMemory?: boolean; readonly slots?: boolean } = {}) {
+	const sandbox = createSnapshotSandbox("atomic-attach-disk-");
+	const mock = createMockMount();
+	const elsewhere = { snapshots: snapshotSettings(sandbox, mock.controller), agentDir: sandbox.agentDir, env: {} };
+	const prepared = await prepareTestBase(sandbox, mock.controller);
+	const init = await initSnapshotWorktree({
+		cwd: sandbox.mount("a"),
+		baseId: prepared.base.baseId,
+		chain: CHAIN,
+		...elsewhere,
+	});
+	writeImageBlock(init.imagePath, BLOCK * 5, 0x5a);
+	const saved = await saveSnapshot({ cwd: sandbox.mount("a"), chain: CHAIN, ...elsewhere });
+	if (!saved.saved) throw saved.error;
+
+	const images = join(sandbox.root, "helper-images");
+	const slots = join(sandbox.root, "slots");
+	mkdirSync(images);
+	mkdirSync(slots);
+	const helper = await startStandInMountHelper({
+		root: sandbox.root,
+		images,
+		slots,
+		makeSlots: false,
+		attest: true,
+		...(options.diskMemory === true ? { diskMemory: true } : {}),
+		onCleanup: (cleanup) => cleanups.push(cleanup),
+	});
+	const host = {
+		snapshots: {
+			on: true,
+			storage: sandbox.storeUrl,
+			baseCacheDir: sandbox.baseCacheDir,
+			imageDir: join(sandbox.root, "host-state"),
+			imageSizeBytes: IMAGE_BYTES,
+			compression: "zstd" as const,
+			mountHelper: helper.path,
+			mountHelperImageDir: images,
+			...(options.slots === false ? {} : { mountHelperSlotDir: slots }),
+		},
+		agentDir: sandbox.agentDir,
+		env: {},
+	};
+	return { sandbox, helper, host, images, slots, savedImage: init.imagePath };
+}
+
+describe.skipIf(process.platform === "win32")("a host restore of a virtual machine's disk", () => {
+	test("builds the disk in the helper's images folder and asks the helper to attach it, with no slot", async () => {
+		const vm = await vmHost();
+		const report = await restoreSnapshotInternal({
+			cwd: vm.sandbox.root,
+			chain: CHAIN,
+			imagePath: join(vm.images, "disk-1.img"),
+			attachDisk: true,
+			expect: RECORD,
+			expectGeneration: 1,
+			...vm.host,
+		});
+		assert.equal(report.status, "restored", report.status === "conversation-only" ? report.message : "");
+		if (report.status !== "restored") throw new Error("unreachable");
+		assert.deepEqual(report.attachedDisk, { memory: false });
+		const attaches = vm.helper.requests.filter((request) => request.op === "attach-disk");
+		assert.deepEqual(attaches, [{ op: "attach-disk", imageId: "disk-1", generation: 1, record: RECORD }]);
+		assert.ok(!vm.helper.ops.includes("attach"), vm.helper.ops.join(", "));
+		assert.deepEqual(readFileSync(join(vm.images, "disk-1.img")), readFileSync(vm.savedImage));
+		// Nothing is made where a slot would be: the helper attaches a disk, not a folder.
+		assert.equal(existsSync(join(vm.slots, "disk-1.root")), false);
+	});
+
+	test("reports a memory snapshot the helper verified", async () => {
+		const vm = await vmHost({ diskMemory: true });
+		const report = await restoreSnapshotInternal({
+			cwd: vm.sandbox.root,
+			chain: CHAIN,
+			imagePath: join(vm.images, "disk-1.img"),
+			attachDisk: true,
+			expect: RECORD,
+			expectGeneration: 1,
+			...vm.host,
+		});
+		assert.equal(report.status, "restored");
+		if (report.status !== "restored") throw new Error("unreachable");
+		assert.deepEqual(report.attachedDisk, { memory: true });
+	});
+
+	test("a save of the attached disk names the same record, as the slot named by the image's ID", async () => {
+		const vm = await vmHost();
+		const restored = await restoreSnapshotInternal({
+			cwd: vm.sandbox.root,
+			chain: CHAIN,
+			imagePath: join(vm.images, "disk-1.img"),
+			attachDisk: true,
+			expect: RECORD,
+			expectGeneration: 1,
+			...vm.host,
+		});
+		assert.equal(restored.status, "restored");
+		writeImageBlock(join(vm.images, "disk-1.img"), BLOCK * 9, 0xc3);
+		const saved = await saveSnapshotInternal({
+			cwd: join(vm.slots, "disk-1.root"),
+			chain: CHAIN,
+			imagePath: join(vm.images, "disk-1.img"),
+			turn: "turn-1",
+			headMustBe: 1,
+			...vm.host,
+		});
+		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+		if (!saved.saved) throw new Error("unreachable");
+		assert.equal(saved.generation, 2);
+		const checkpoint = vm.helper.requests.find((request) => request.op === "checkpoint");
+		assert.equal(checkpoint?.imageId, "disk-1");
+	});
+
+	for (const refusal of [
+		{
+			name: "without the host's record",
+			options: { expect: undefined },
+			why: /attaches a virtual machine's disk only against the host's record/u,
+		},
+		{ name: "with a worktree folder", options: { withInto: true }, why: /leave out --into/u },
+		{ name: "without the disk's image", options: { imagePath: undefined }, why: /Name the disk with --image/u },
+	] as const) {
+		test(`refuses ${refusal.name}, asking the helper for nothing`, async () => {
+			const vm = await vmHost();
+			const report = await restoreSnapshotInternal({
+				cwd: vm.sandbox.root,
+				chain: CHAIN,
+				imagePath: join(vm.images, "disk-1.img"),
+				attachDisk: true,
+				expect: RECORD,
+				expectGeneration: 1,
+				...vm.host,
+				...("expect" in refusal.options ? { expect: undefined } : {}),
+				...("imagePath" in refusal.options ? { imagePath: undefined } : {}),
+				...("withInto" in refusal.options ? { into: join(vm.slots, "disk-1.root") } : {}),
+			});
+			assert.equal(report.status, "conversation-only");
+			if (report.status !== "conversation-only") throw new Error("unreachable");
+			assert.equal(report.error?.code, "invalid-setting");
+			assert.match(report.message, refusal.why);
+			assert.ok(!vm.helper.ops.includes("attach-disk"), vm.helper.ops.join(", "));
+		});
+	}
+
+	test("refuses without the helper's slots folder, where Atomic keeps its record of the disk", async () => {
+		const vm = await vmHost({ slots: false });
+		const report = await restoreSnapshotInternal({
+			cwd: vm.sandbox.root,
+			chain: CHAIN,
+			imagePath: join(vm.images, "disk-1.img"),
+			attachDisk: true,
+			expect: RECORD,
+			expectGeneration: 1,
+			...vm.host,
+		});
+		assert.equal(report.status, "conversation-only");
+		if (report.status !== "conversation-only") throw new Error("unreachable");
+		assert.match(report.message, /set --mount-helper-slot-dir/u);
+		assert.deepEqual(vm.helper.ops, []);
+	});
+});

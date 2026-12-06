@@ -34,6 +34,8 @@ export interface StandInMountHelperOptions {
 	 * `false`: in place). Linux and macOS only.
 	 */
 	readonly copyAttach?: boolean;
+	/** What `attach-disk` answers as `memory`: whether it verified a memory snapshot for the disk (default `false`). */
+	readonly diskMemory?: boolean;
 	/** Registers how to stop the helper when the test ends. */
 	readonly onCleanup: (cleanup: () => Promise<void> | void) => void;
 }
@@ -52,7 +54,7 @@ export async function startStandInMountHelper(options: StandInMountHelperOptions
 const PYTHON_HELPER = String.raw`
 import array, json, os, shutil, socket, sys
 
-sock_path, log_path, images, slots, make_slots, attest, root, copy_attach = sys.argv[1:9]
+sock_path, log_path, images, slots, make_slots, attest, root, copy_attach, disk_memory = sys.argv[1:10]
 if os.path.exists(sock_path):
     os.unlink(sock_path)
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -93,6 +95,15 @@ while True:
             if copy_attach == "1":
                 shutil.copyfile(os.path.join(images, req["imageId"] + ".img"), os.path.join(root, req["imageId"] + ".attached"))
             answer(conn, {"ok": True, "op": "attach"})
+        elif op == "attach-disk":
+            # As a real helper does: exactly the image, the generation and the record, and no slot.
+            if sorted(req.keys()) != ["generation", "imageId", "op", "record"]:
+                answer(conn, {"ok": False, "code": "malformed", "message": "attach-disk takes exactly imageId, generation and record"})
+            elif not os.path.exists(os.path.join(images, req["imageId"] + ".img")):
+                answer(conn, {"ok": False, "code": "not-found", "message": "no such image"})
+            else:
+                attached.add(req["imageId"])
+                answer(conn, {"ok": True, "op": "attach-disk", "memory": disk_memory == "1"})
         elif op == "checkpoint":
             image = os.path.join(images, req["imageId"] + ".img")
             if copy_attach == "1" and req["imageId"] in attached:
@@ -158,6 +169,7 @@ async function startSocketHelper(options: StandInMountHelperOptions, name: strin
 			options.attest === true ? "1" : "0",
 			options.root,
 			options.copyAttach === true ? "1" : "0",
+			options.diskMemory === true ? "1" : "0",
 		],
 		{ stdio: ["ignore", "pipe", "pipe"] },
 	);
@@ -218,6 +230,9 @@ async function startPipeHelper(options: StandInMountHelperOptions, name: string)
 				if (options.makeSlots !== false)
 					mkdirSync(join(options.slots, `${request.slot}.root`), { recursive: true });
 				attached.add(request.imageId!);
+			} else if (request.op === "attach-disk") {
+				attached.add(request.imageId!);
+				response = { ok: true, op: "attach-disk", memory: options.diskMemory === true };
 			} else if (request.op === "detach") {
 				// As a real helper does, a detach of an image it hasn't attached answers not-attached.
 				if (!attached.delete(request.imageId!)) {

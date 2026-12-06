@@ -186,7 +186,7 @@ const HOST_HELP = `Usage:
   ${APP_NAME} snapshots host detach --image <path> [--mount-helper <socket>] [--mount-helper-image-dir <dir>] [--json]
   ${APP_NAME} snapshots host init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--force] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n>] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots host save [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--turn <id>] [--helper-base-id <id>] [--head-must-be <n>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--scan-secrets-file <path>] [--json] [--json-events]
-  ${APP_NAME} snapshots host restore [--snapshots | --no-snapshots] [--chain <chain-id>] [--generation <n> | --snapshot <id>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n> [--skip-unacknowledged]] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots host restore [--snapshots | --no-snapshots] [--chain <chain-id>] [--generation <n> | --snapshot <id>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n> [--skip-unacknowledged]] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--into <dir> | --attach-disk] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots host rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n>] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
 
 Commands for a program that runs worktrees for others (a pool host), usually with a mount helper:
@@ -237,6 +237,11 @@ Host options (only these commands take them; the same commands without \`host\` 
                         base64 or base64url of any of those three; it never prints a value.
   --json-events         (save) Print JSON lines: one {"type":"event","event":"checkpoint-captured",...} as soon as the
                         copy being saved exists, then one {"type":"result",...} with the report.
+  --attach-disk         (restore, with a mount helper) Build the disk --image names in the helper's images folder,
+                        then have the helper attach it to a virtual machine (attach-disk) instead of mounting a slot:
+                        no --into, and --expect is required. Atomic keeps its record of the disk as the slot named
+                        by the image ID, so save it with --worktree <slot dir>/<imageId>.root. The report's
+                        "attachedDisk" says whether the helper also verified a memory snapshot ("memory").
 
 The other options are those of \`${APP_NAME} snapshots --help\`.
 
@@ -318,6 +323,11 @@ export const FORK_MOUNT_PATH_OPTIONS = {
 	"--base-credential-file": "worktree",
 } as const satisfies Readonly<Record<string, "process" | "worktree">>;
 
+/** The line a host restore with `--attach-disk` prints about the disk it had the mount helper attach. */
+function attachedDiskText(imagePath: string | undefined, attached: { readonly memory: boolean }): string {
+	return `The mount helper attached ${imagePath ?? "the disk"} as a virtual machine's disk; ${attached.memory ? "it also verified a memory snapshot to start it from" : "it has no memory snapshot to start it from"}.`;
+}
+
 /** The commands that take the host options under `snapshots host`, and refuse them without it. */
 const HOST_OPTION_COMMANDS: ReadonlySet<string> = new Set(["init", "save", "restore", "rollback"]);
 
@@ -350,6 +360,7 @@ const HOST_ONLY_FLAGS: ReadonlySet<string> = new Set([
 	"--helper-base-id",
 	"--mount-helper-image-dir",
 	"--mount-helper-slot-dir",
+	"--attach-disk",
 ]);
 
 function stoppedError(signal: StopSignal): SnapshotError {
@@ -2647,6 +2658,7 @@ async function runSnapshotsSubcommand(
 		let credFileOverride: string | undefined;
 		let baseStorageOverride: string | undefined;
 		let baseCredFileOverride: string | undefined;
+		let attachDisk = false;
 		for (let i = 1; i < args.length; i++) {
 			const arg = args[i]!;
 			if ((arg === "--from-chain" || arg === "--new-chain") && context.hostVerb !== undefined) {
@@ -2656,6 +2668,7 @@ async function runSnapshotsSubcommand(
 				);
 			}
 			if (arg === "--json") asJson = true;
+			else if (arg === "--attach-disk") attachDisk = true;
 			else if (arg === "--snapshots") onOverride = true;
 			else if (arg === "--no-snapshots") onOverride = false;
 			else if (arg === "--verify-base") verifyBase = true;
@@ -2782,6 +2795,23 @@ async function runSnapshotsSubcommand(
 				asJson,
 			);
 		}
+		if (attachDisk) {
+			if (intoDir !== undefined) {
+				throw new SnapshotsUsageError(
+					"--attach-disk attaches a virtual machine's disk, with no worktree folder: leave out --into",
+				);
+			}
+			if (imagePath === undefined) {
+				throw new SnapshotsUsageError(
+					"--attach-disk needs --image <mount helper images folder>/<imageId>.img: the disk to build and attach",
+				);
+			}
+			if (expectValue === undefined) {
+				throw new SnapshotsUsageError(
+					"--attach-disk needs --expect: the mount helper attaches a disk only against the host's record of its generation",
+				);
+			}
+		}
 		const report = await restoreSnapshotInternal({
 			cwd: context.cwd,
 			generation: generationNum,
@@ -2791,6 +2821,7 @@ async function runSnapshotsSubcommand(
 			into: intoDir,
 			imagePath,
 			expect: expectValue,
+			...(attachDisk ? { attachDisk: true } : {}),
 			verifyBase,
 			force,
 			agentDir: context.agentDir,
@@ -2841,7 +2872,7 @@ async function runSnapshotsSubcommand(
 				asJson,
 			);
 		}
-		warnUnprotectedFolder(resolve(intoDir ?? context.cwd), errOut);
+		if (!attachDisk) warnUnprotectedFolder(resolve(intoDir ?? context.cwd), errOut);
 		if (asJson) {
 			out(cliJson(report));
 			return report.status === "conversation-only" ? 1 : 0;
@@ -2858,6 +2889,10 @@ async function runSnapshotsSubcommand(
 				out(
 					`Restored ${report.snapshotId} (chain ${report.chain}, generation ${report.generation}${skippedNote}, base ${report.baseId}) in ${formatDuration(report.ms)}: ${copied} and applied ${formatBytesHuman(report.bytes)} of changes.`,
 				);
+				if (report.attachedDisk !== undefined) {
+					out(attachedDiskText(imagePath, report.attachedDisk));
+					return 0;
+				}
 				const covered = mountCoversShell(intoDir ?? context.cwd);
 				if (covered !== undefined) {
 					out(
@@ -2869,6 +2904,7 @@ async function runSnapshotsSubcommand(
 			case "current": {
 				if (report.mountedAgain === undefined) {
 					out(`current ${report.snapshotId} (generation ${report.generation}, base ${report.baseId})`);
+					if (report.attachedDisk !== undefined) out(attachedDiskText(imagePath, report.attachedDisk));
 					return 0;
 				}
 				const folder = resolve(intoDir ?? context.cwd);
