@@ -72,6 +72,8 @@ function run(id: string, state: AgentPanelItem["state"] = "running"): AgentPanel
 const runs = (count: number) => Array.from({ length: count }, (_, index) => run(`run:a${index}`));
 
 interface PanelPipe {
+	/** How many times the panel read its rows from their source. */
+	readonly reads: { count: number };
 	/** The size of each frame the engine sent, as sent. */
 	readonly frameBytes: number[];
 	readonly commands: InteractiveEngineCommand[];
@@ -82,6 +84,8 @@ interface PanelPipe {
 	/** What the host paints now, without escape codes, once it has the frames it asked for. */
 	paint(): Promise<string[]>;
 	key(data: string): Promise<boolean | undefined>;
+	/** A single left click on painted row `y` of the host's last paint. */
+	click(y: number): void;
 	/** Hold the host's commands until released, as an engine busy with other work does. */
 	hold(on: boolean): void;
 	settle(): Promise<void>;
@@ -95,8 +99,12 @@ async function panelPipe(initial: AgentPanelItem[]): Promise<PanelPipe> {
 	const opened: string[] = [];
 	const stopped: string[] = [];
 	const hub = new AgentPanelSourceHub();
+	const reads = { count: 0 };
 	hub.register({
-		items: () => items,
+		items: () => {
+			reads.count++;
+			return items;
+		},
 		subscribe: (listener) => {
 			sourceListeners.add(listener);
 			return () => sourceListeners.delete(listener);
@@ -165,13 +173,15 @@ async function panelPipe(initial: AgentPanelItem[]): Promise<PanelPipe> {
 	);
 	for (let attempt = 0; attempt < 200 && host === undefined; attempt++) await sleep(5);
 	assert.ok(host, "the focused panel opened on the host");
+	// Long enough for the open panel's next paced refresh (it refreshes at most once every 50 ms).
 	const settle = async () => {
-		for (let round = 0; round < 6; round++) {
+		for (let round = 0; round < 16; round++) {
 			host!.render(100);
 			await sleep(5);
 		}
 	};
 	return {
+		reads,
 		frameBytes,
 		commands,
 		opened,
@@ -185,6 +195,21 @@ async function panelPipe(initial: AgentPanelItem[]): Promise<PanelPipe> {
 			return host!.render(100).map((line) => stripVTControlCharacters(line).trimEnd());
 		},
 		key: (data) => (host as unknown as { handleInput(data: string): Promise<boolean | undefined> }).handleInput(data),
+		click: (y) =>
+			void host!.handleMouse?.({
+				type: "click",
+				button: "left",
+				x: 4,
+				y,
+				screenX: 4,
+				screenY: y,
+				width: 100,
+				height: 12,
+				shift: false,
+				alt: false,
+				ctrl: false,
+				clickCount: 1,
+			}),
 		hold(on) {
 			holding = on;
 			if (!on) for (const command of held.splice(0)) service.handleLine(serializeInteractiveEngineFrame(command));
@@ -590,6 +615,58 @@ describe("the focused agent panel the host moves the cursor in", () => {
 			assert.deepEqual(draw(), light);
 		} finally {
 			setTheme("dark");
+		}
+	});
+
+	test("a burst of row changes while the host moves the cursor reads the rows at most once per 50 ms, and ends on the last change", async () => {
+		let rows = runs(50);
+		const p = await panelPipe(rows);
+		try {
+			await p.paint();
+			const before = p.reads.count;
+			const started = performance.now();
+			for (let change = 0; change < 40; change++) {
+				rows = rows.map((row) => (row.id === `run:${at(3, 50)}` ? { ...row, tokens: 1_000 + change * 100 } : row));
+				p.set(rows);
+				await sleep(2);
+			}
+			const burst = performance.now() - started;
+			const painted = await p.paint();
+			const reads = p.reads.count - before;
+			// One read leads, one more each 50 ms, one trails; the 8-row panel read them on every change.
+			assert.ok(reads <= Math.ceil(burst / 50) + 2, `${reads} reads in ${Math.round(burst)} ms`);
+			assert.ok(
+				painted.some((line) => line.includes(`${at(3, 50)} `) && line.includes("↓ 4.9k tokens")),
+				painted.join("\n"),
+			);
+		} finally {
+			p.dispose();
+		}
+	});
+
+	test("a click on a row that left while the panel waits for its next refresh opens nothing", async () => {
+		const rows = runs(6);
+		const p = await panelPipe(rows);
+		try {
+			const painted = await p.paint();
+			const target = at(2, 6);
+			const y = painted.findIndex((line) => line.includes(` ${target} `));
+			assert.ok(y > 0);
+			// A change right after a refresh waits for the next one; the row leaves in that wait.
+			p.set(rows.map((row) => ({ ...row })));
+			await sleep(5);
+			p.set(rows.filter((row) => row.id !== `run:${target}`));
+			let closed = false;
+			void p.closed.then(() => {
+				closed = true;
+			});
+			p.click(y);
+			// Opening a row closes the panel first, and then opens the row.
+			await Promise.race([p.closed, sleep(200)]);
+			assert.equal(closed, false, "the click acted on a row that had left");
+			assert.deepEqual(p.opened, []);
+		} finally {
+			p.dispose();
 		}
 	});
 });
