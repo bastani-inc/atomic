@@ -962,7 +962,9 @@ describe("atomic snapshots status", () => {
 			status.out.includes(
 				process.platform === "win32"
 					? "Turn-end snapshots: off on Windows: saving needs the worktree image detached, so snapshots are saved when the session ends or when you run `atomic snapshots save`."
-					: "Turn-end snapshots: on (after each turn that writes files, and after a reply that runs no tool unless an earlier turn of that reply saved)",
+					: process.platform === "darwin"
+						? "Turn-end snapshots: off on macOS with a mount helper (snapshots.mountHelper): snapshots are saved when the session ends or when you run `atomic snapshots save`."
+						: "Turn-end snapshots: on (after each turn that writes files, and after a reply that runs no tool unless an earlier turn of that reply saved)",
 			),
 			status.out.join("\n"),
 		);

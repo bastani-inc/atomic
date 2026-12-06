@@ -314,6 +314,12 @@ export function supportsTurnEndSnapshots(
 			note: "Turn-end snapshots are off on Windows: saving needs the worktree image detached, so snapshots are saved when the session ends or when you run `atomic snapshots save`.",
 		};
 	}
+	if (os === "darwin" && !controller && mountHelper) {
+		return {
+			supported: false,
+			note: "Turn-end snapshots are off on macOS with a mount helper (snapshots.mountHelper): snapshots are saved when the session ends or when you run `atomic snapshots save`.",
+		};
+	}
 	return {
 		supported: false,
 		note: "Turn-end snapshots are off: the host's mount controller can't copy or pause the worktree image while it is mounted, so snapshots are saved when the session ends or when you run `atomic snapshots save`.",
