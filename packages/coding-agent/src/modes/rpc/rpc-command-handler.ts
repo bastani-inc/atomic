@@ -118,6 +118,11 @@ interface RpcCommandHandlerOptions {
 	 */
 	detachCompaction?: boolean;
 	beginCommand?: () => () => void;
+	/**
+	 * The session's git watching in its folder. The terminal UI's engine pauses it while it is out of the worktree for the
+	 * save at the end of the session: on Windows a watch on a folder keeps its volume in use, so the save couldn't detach it.
+	 */
+	gitWatching?: { pause(): void; resume(): void };
 }
 
 function persistedModelDefaults(session: AgentSession, persist?: boolean): RpcPersistedModelDefaults | undefined {
@@ -225,6 +230,7 @@ export function createRpcCommandHandler({
 	shouldRetryResources,
 	detachCompaction,
 	beginCommand,
+	gitWatching,
 }: RpcCommandHandlerOptions): ManagedRpcCommandHandler {
 	let fallbackShortcutKeybindings: KeybindingsManager | undefined;
 	/** The session whose queue hold an `abort` established; the next `prompt` releases it, as a TUI submission does. */
@@ -417,11 +423,19 @@ export function createRpcCommandHandler({
 					);
 				}
 				const worktree = await sessionSnapshotWorktree(session);
+				// Its git watching is in the worktree whatever its own folder is: it stops until the engine is back.
+				if (worktree !== undefined) gitWatching?.pause();
 				const left = leaveWorktreeFolder(worktree);
 				// From now until it is back in the mounted worktree, a quit (the host gone, a signal) runs the shutdown hooks
-				// of extensions the person added only if it then sees the worktree mounted: they'd run from the folder that
-				// holds it.
-				if (left && worktree !== undefined) withholdAddedQuitHooks(session, worktree);
+				// of extensions the person added only if the engine then gets back into the worktree it sees mounted: they'd
+				// run from the folder that holds it.
+				if (left && worktree !== undefined) {
+					withholdAddedQuitHooks(
+						session,
+						worktree,
+						async () => (await returnToWorktreeFolder({ checkMount: true })) === "back",
+					);
+				}
 				return createRpcSuccessResponse(id, command.type, { left });
 			}
 			case "return_to_worktree_folder": {
@@ -432,9 +446,13 @@ export function createRpcCommandHandler({
 						"Returning to the worktree folder requires an interactive host",
 					);
 				}
-				const where = await returnToWorktreeFolder();
-				// Only back in the mounted worktree do all shutdown hooks run again.
-				if (where === "back") releaseQuitShutdownHooks(session.extensionRunner);
+				// A save that didn't detach the worktree left it as it was: the engine only has to get back in.
+				const where = await returnToWorktreeFolder({ checkMount: command.detached !== false });
+				// Only back in the mounted worktree do all shutdown hooks run again, and does git watching start again.
+				if (where === "back") {
+					releaseQuitShutdownHooks(session.extensionRunner);
+					gitWatching?.resume();
+				}
 				return createRpcSuccessResponse(id, command.type, { returned: where === "back" });
 			}
 			case "prompt": {

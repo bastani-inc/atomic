@@ -141,6 +141,12 @@ export class RpcSessionBinding {
 		};
 	}
 
+	/** Stops and restarts the session's git watching in its folder (see {@link FooterDataProvider.pauseGitWatching}). */
+	readonly gitWatching = {
+		pause: () => this.footerDataProvider?.pauseGitWatching(),
+		resume: () => this.footerDataProvider?.resumeGitWatching(),
+	};
+
 	get currentSession(): AgentSession {
 		return this.session;
 	}

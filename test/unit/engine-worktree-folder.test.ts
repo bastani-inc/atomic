@@ -53,7 +53,8 @@ const helpers: Server[] = [];
 
 afterEach(async () => {
 	while (cleanups.length > 0) await cleanups.pop()!();
-	await returnToWorktreeFolder();
+	// A test that leaves the engine outside a worktree that is still there clears the way back here.
+	await returnToWorktreeFolder({ checkMount: false });
 	process.chdir(startedIn);
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 	state.engine = false;
@@ -89,7 +90,34 @@ describe("the terminal UI's engine stepping out of the worktree for the last sav
 		assert.equal(leaveWorktreeFolder(standIn(folder)), true);
 		assert.equal(process.cwd(), parent);
 
-		assert.equal(await returnToWorktreeFolder(), "back");
+		assert.equal(await returnToWorktreeFolder({ checkMount: true }), "back");
+		assert.equal(process.cwd(), inside);
+	});
+
+	test("checks that the worktree is mounted from inside it, so it is in the worktree it saw", async () => {
+		const { folder, inside } = worktree();
+		process.chdir(inside);
+		const checkedFrom: string[] = [];
+		const worktreeSeen: SessionWorktreeFolder = {
+			folder,
+			chain: "c",
+			showsWorktreeImage: async () => {
+				checkedFrom.push(process.cwd());
+				return true;
+			},
+		};
+		assert.equal(leaveWorktreeFolder(worktreeSeen), true);
+
+		assert.equal(await returnToWorktreeFolder({ checkMount: true }), "back");
+		assert.deepEqual(checkedFrom, [inside]);
+	});
+
+	test("after a save that didn't detach the worktree, goes back without asking whether it is mounted", async () => {
+		const { folder, inside } = worktree();
+		process.chdir(inside);
+		assert.equal(leaveWorktreeFolder(standIn(folder, () => assert.fail("the mount isn't asked about"))), true);
+
+		assert.equal(await returnToWorktreeFolder({ checkMount: false }), "back");
 		assert.equal(process.cwd(), inside);
 	});
 
@@ -110,7 +138,7 @@ describe("the terminal UI's engine stepping out of the worktree for the last sav
 		for (const outside of [parent, sibling]) {
 			process.chdir(outside);
 			assert.equal(leaveWorktreeFolder(standIn(folder)), false, outside);
-			assert.equal(await returnToWorktreeFolder(), "never-left");
+			assert.equal(await returnToWorktreeFolder({ checkMount: true }), "never-left");
 			assert.equal(process.cwd(), outside);
 		}
 	});
@@ -130,8 +158,13 @@ describe("the terminal UI's engine stepping out of the worktree for the last sav
 		// The save detached the worktree and couldn't mount it again: the bare folder is there, the worktree isn't.
 		mounted = false;
 
-		assert.equal(await returnToWorktreeFolder(), "outside");
+		assert.equal(await returnToWorktreeFolder({ checkMount: true }), "outside");
 		assert.equal(process.cwd(), parent, "nothing the engine does from here on lands in the bare folder");
+
+		// Once the worktree is mounted again, a later try gets the engine back in.
+		mounted = true;
+		assert.equal(await returnToWorktreeFolder({ checkMount: true }), "back");
+		assert.equal(process.cwd(), inside);
 	});
 
 	test("comes back to the worktree's own folder when the folder it was in inside it is gone", async () => {
@@ -140,7 +173,7 @@ describe("the terminal UI's engine stepping out of the worktree for the last sav
 		assert.equal(leaveWorktreeFolder(standIn(folder)), true);
 		rmSync(inside, { recursive: true, force: true });
 
-		assert.equal(await returnToWorktreeFolder(), "back");
+		assert.equal(await returnToWorktreeFolder({ checkMount: true }), "back");
 		assert.equal(process.cwd(), folder);
 	});
 
@@ -150,8 +183,9 @@ describe("the terminal UI's engine stepping out of the worktree for the last sav
 		assert.equal(leaveWorktreeFolder(standIn(folder)), true);
 		rmSync(folder, { recursive: true, force: true });
 
-		assert.equal(await returnToWorktreeFolder(), "outside");
+		assert.equal(await returnToWorktreeFolder({ checkMount: true }), "outside");
 		assert.equal(process.cwd(), parent);
+		mkdirSync(folder);
 	});
 });
 
@@ -187,6 +221,8 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 		const settingsManager = SettingsManager.inMemory();
 		/** The shutdown hooks that ran: `own` for Atomic's own extension, `added` for one the person added. */
 		const hooks: string[] = [];
+		/** The engine's current folder each time the added extension's hook ran. */
+		const addedRanIn: string[] = [];
 		const recorders: InlineExtension[] = [
 			{
 				name: "atomic-own",
@@ -200,6 +236,7 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 			(atomic) => {
 				atomic.on("session_shutdown", () => {
 					hooks.push("added");
+					addedRanIn.push(process.cwd());
 				});
 			},
 		];
@@ -245,13 +282,16 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 		const runtimeHost = Object.create(AgentSessionRuntime.prototype, {
 			services: { value: { agentDir } },
 		}) as AgentSessionRuntime;
+		/** What happened to the session's git watching in its folder. */
+		const watching: string[] = [];
 		const handle = createRpcCommandHandler({
 			runtimeHost,
 			getSession: () => session,
 			rebindSession: async () => {},
 			output: () => {},
+			gitWatching: { pause: () => watching.push("pause"), resume: () => watching.push("resume") },
 		});
-		return { handle, hooks, lines, quit, imagePath: join(imageDir, "worktree.img") };
+		return { handle, hooks, addedRanIn, lines, watching, quit, imagePath: join(imageDir, "worktree.img") };
 	}
 
 	/** A mount helper at a socket that answers `status` with `state.helperStatus`, or as one that doesn't know it. */
@@ -316,15 +356,17 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 	test("after a save that mounted the worktree again, the engine comes back and its shutdown hooks run", async () => {
 		state.engine = true;
 		const { parent, folder, inside } = worktree();
-		const { handle, hooks, quit, imagePath } = await handlerFor(folder);
+		const { handle, hooks, watching, quit, imagePath } = await handlerFor(folder);
 		state.marker = { imagePath, chain: "c" };
 		state.mountedImage = imagePath;
 		process.chdir(inside);
 
 		assert.deepEqual(dataOf(await handle({ id: "l", type: "leave_worktree_folder" })), { left: true });
 		assert.equal(process.cwd(), parent);
+		assert.deepEqual(watching, ["pause"], "nothing of the engine's watches the worktree during the save");
 		assert.deepEqual(dataOf(await handle({ id: "r", type: "return_to_worktree_folder" })), { returned: true });
 		assert.equal(process.cwd(), inside);
+		assert.deepEqual(watching, ["pause", "resume"]);
 
 		await quit();
 		assert.deepEqual([...hooks].sort(), ["added", "own"]);
@@ -333,7 +375,7 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 	test("after a save that couldn't mount the worktree again, the engine stays out and runs only Atomic's own shutdown hooks", async () => {
 		state.engine = true;
 		const { parent, folder, inside } = worktree();
-		const { handle, hooks, quit, imagePath } = await handlerFor(folder);
+		const { handle, hooks, watching, quit, imagePath } = await handlerFor(folder);
 		state.marker = { imagePath, chain: "c" };
 		state.mountedImage = imagePath;
 		process.chdir(inside);
@@ -343,6 +385,7 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 		state.mountedImage = undefined;
 		assert.deepEqual(dataOf(await handle({ id: "r", type: "return_to_worktree_folder" })), { returned: false });
 		assert.equal(process.cwd(), parent);
+		assert.deepEqual(watching, ["pause"], "git watching doesn't start again in a folder that isn't the worktree");
 
 		await quit();
 		assert.deepEqual(
@@ -366,7 +409,7 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 		await quit();
 		assert.deepEqual(hooks, ["own"]);
 		assert.deepEqual(lines(), [
-			`warning: Warning: Skipped the shutdown hooks of extensions you added (<inline:2>) when the session ended: Atomic can't see the worktree at "${folder}" mounted, so they would have run outside it.`,
+			`warning: Warning: Skipped the shutdown hooks of extensions you added (<inline:2>): Atomic can't confirm that the worktree at "${folder}" is mounted.`,
 		]);
 	});
 
@@ -405,27 +448,31 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 		assert.match(lines()[0]!, /Skipped the shutdown hooks of extensions you added \(<inline:2>\)/);
 	});
 
-	test('an engine whose "come back" request never arrives checks the worktree itself when it quits', async () => {
+	test('an engine whose "come back" request never arrives gets back into the worktree itself before the hooks run', async () => {
 		state.engine = true;
-		for (const remounted of [true, false]) {
-			const { folder, inside } = worktree();
-			const { handle, hooks, lines, quit, imagePath } = await handlerFor(folder);
+		for (const after of ["mounted again", "not mounted", "mounted, but its folder is gone"] as const) {
+			const { parent, folder, inside } = worktree();
+			const { handle, hooks, addedRanIn, lines, quit, imagePath } = await handlerFor(folder);
 			state.marker = { imagePath, chain: "c" };
 			state.mountedImage = imagePath;
 			process.chdir(inside);
 			assert.deepEqual(dataOf(await handle({ id: "l", type: "leave_worktree_folder" })), { left: true });
 
-			// The save is over; whether the worktree was mounted again is all the engine can see at quit.
-			state.mountedImage = remounted ? imagePath : undefined;
+			// The save is over and the host is gone: the engine has only what it sees when it quits.
+			state.mountedImage = after === "not mounted" ? undefined : imagePath;
+			if (after === "mounted, but its folder is gone") rmSync(folder, { recursive: true, force: true });
 			await quit();
 
-			if (remounted) {
-				assert.deepEqual([...hooks].sort(), ["added", "own"], "seen mounted: every hook runs");
+			if (after === "mounted again") {
+				assert.deepEqual([...hooks].sort(), ["added", "own"], after);
+				assert.deepEqual(addedRanIn, [inside], "the added extension's hook runs back in the worktree");
 				assert.deepEqual(lines(), []);
 			} else {
-				assert.deepEqual(hooks, ["own"], "not seen mounted: only Atomic's own");
-				assert.equal(lines().length, 1);
+				assert.deepEqual(hooks, ["own"], after);
+				assert.equal(process.cwd(), parent, after);
+				assert.equal(lines().length, 1, after);
 			}
+			if (after === "mounted, but its folder is gone") mkdirSync(folder);
 			process.chdir(startedIn);
 		}
 	});

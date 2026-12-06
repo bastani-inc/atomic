@@ -521,6 +521,8 @@ export async function resolveEffectiveSnapshotsOnRequest(
 export interface InternalSaveSnapshotOptions extends SaveSnapshotOptions {
 	/** Processes that may keep the worktree busy without stopping its detach (see `SnapshotMountContext`). */
 	readonly forceWhenOnlyHeldBy?: readonly number[];
+	/** Called as soon as the save has detached the worktree (before it mounts it again, or fails to). */
+	readonly onDetached?: () => void;
 	readonly defaultChain?: string;
 	readonly cli?: SnapshotSdkOptions;
 	readonly rpc?: SnapshotSdkOptions;
@@ -2028,6 +2030,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						keepMountedAfterSave,
 						strictCheckpoint: hasExplicitCheckpointHost,
 						allowDetach: options.reason === "release",
+						...(options.onDetached ? { onDetached: options.onDetached } : {}),
 					},
 					async (target) => {
 						if (target.fd !== undefined) {

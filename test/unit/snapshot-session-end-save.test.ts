@@ -16,6 +16,8 @@ const store = vi.hoisted(() => ({
 	worktree: true,
 	/** The image the stand-in mount controller reports at the worktree's folder after the save. */
 	mounted: true,
+	/** Whether the stand-in save detaches the worktree. */
+	detaches: false,
 	imagePath: "",
 	/** The shutdown hooks that ran: `own` for Atomic's own extension, `added` for one the person added. */
 	hooks: [] as string[],
@@ -32,9 +34,11 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 			store.worktree ? { chain: "c", snapshotId: "previous", imagePath: store.imagePath } : undefined,
 		restoreSnapshotInternal: async (...args: Parameters<typeof actual.restoreSnapshotInternal>) =>
 			store.openOutcome ?? actual.restoreSnapshotInternal(...args),
-		saveSnapshotInternal: async (options: Record<string, unknown>) => {
+		saveSnapshotInternal: async (options: Record<string, unknown> & { readonly onDetached?: () => void }) => {
 			store.order.push("save");
 			store.saves.push(options);
+			// A save that has to detach the worktree (no quick copy, or macOS and Windows) says so as it does.
+			if (store.detaches) options.onDetached?.();
 			return store.outcomes.shift();
 		},
 	};
@@ -64,6 +68,7 @@ afterEach(async () => {
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 	store.worktree = true;
 	store.mounted = true;
+	store.detaches = false;
 	store.hooks = [];
 	store.saves = [];
 	store.outcomes = [];
@@ -222,8 +227,8 @@ describe("the save a session makes when its person ends it", () => {
 					store.order.push("leave the worktree");
 					return true;
 				},
-				async returnToWorktreeFolder() {
-					store.order.push("return");
+				async returnToWorktreeFolder(detached: boolean) {
+					store.order.push(detached ? "return after a detach" : "return");
 					return true;
 				},
 			};
@@ -246,14 +251,18 @@ describe("the save a session makes when its person ends it", () => {
 			{ saved: false, omitted: [], error: new SnapshotError({ code: "not-mounted", message: failure }), ms: 1 },
 			saved(9),
 		];
+		store.detaches = true;
 		const engineOutside = {
 			leaveWorktreeFolder: async () => true,
-			returnToWorktreeFolder: async () => false,
+			returnToWorktreeFolder: async (detached: boolean) => {
+				assert.equal(detached, true, "the engine is told the save detached the worktree");
+				return false;
+			},
 		};
 		const skipped =
-			`Atomic can't see the worktree at "${cwd}" mounted after the save, so the shutdown hooks of extensions you added were skipped: ` +
-			"nothing they write lands in the folder underneath it or next to it. " +
-			`Mount it again with \`${commandInFolder(dirname(cwd), `atomic snapshots restore --chain c --into ${quoteShellWord(cwd)}`)}\`.`;
+			`Atomic can't confirm that the worktree at "${cwd}" is mounted after the save, so it skipped the shutdown hooks of extensions you added. ` +
+			"Files those hooks write would land in the folder under the worktree, or next to it. " +
+			`To mount the worktree again, run \`${commandInFolder(dirname(cwd), `atomic snapshots restore --chain c --into ${quoteShellWord(cwd)}`)}\`.`;
 
 		const failed = await saveSnapshotAtSessionEnd(s, { engine: engineOutside });
 		assert.equal(failed?.shutdownHooksSkipped, skipped);
@@ -272,10 +281,11 @@ describe("the save a session makes when its person ends it", () => {
 			{ saved: false, omitted: [], error: new SnapshotError({ code: "not-mounted", message: failure }), ms: 1 },
 		];
 		// The save detached the worktree and couldn't mount it again.
+		store.detaches = true;
 		store.mounted = false;
 
 		const ended = await saveSnapshotAtSessionEnd(s);
-		assert.ok(ended?.shutdownHooksSkipped?.includes("the shutdown hooks of extensions you added were skipped"));
+		assert.ok(ended?.shutdownHooksSkipped?.includes("it skipped the shutdown hooks of extensions you added"));
 		assert.ok(ended?.shutdownHooksSkipped?.includes("atomic snapshots restore --chain c --into"));
 
 		s.sessionManager.appendMessage({ role: "user", content: "seed", timestamp: 1 });
@@ -289,9 +299,24 @@ describe("the save a session makes when its person ends it", () => {
 		assert.match(lines[0]!, /^Warning: Skipped the shutdown hooks of extensions you added \(<inline:2>\)/);
 	});
 
+	test("at the end of `atomic -p`, a save that didn't detach the worktree leaves it as it was: every hook runs, nothing more is said", async () => {
+		const { session: s } = await session({ extensions: shutdownRecorders });
+		store.outcomes = [saved(11)];
+		// Not even asked: a save that kept the worktree mounted (a quick copy, a mount helper) left it as it was.
+		store.mounted = false;
+
+		const ended = await saveSnapshotAtSessionEnd(s);
+		assert.equal(ended?.shutdownHooksSkipped, undefined);
+		assert.equal(ended?.notice, undefined);
+
+		await s.dispose();
+		assert.deepEqual([...store.hooks].sort(), ["added", "own"]);
+	});
+
 	test("at the end of `atomic -p`, a worktree mounted after the save runs every shutdown hook and says nothing more", async () => {
 		const { session: s } = await session({ extensions: shutdownRecorders });
 		store.outcomes = [saved(10)];
+		store.detaches = true;
 
 		const ended = await saveSnapshotAtSessionEnd(s);
 		assert.equal(ended?.shutdownHooksSkipped, undefined);

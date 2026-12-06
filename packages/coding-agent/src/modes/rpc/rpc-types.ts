@@ -183,7 +183,8 @@ export type RpcCommand =
 	| { id?: string; type: "set_stop_all_notice"; text?: string }
 	/** Internal: the terminal UI's engine steps out of its session's worktree for the session's last save, and back. */
 	| { id?: string; type: "leave_worktree_folder" }
-	| { id?: string; type: "return_to_worktree_folder" }
+	/** `detached`: whether the save detached the worktree, so the engine checks it is mounted again before going back. */
+	| { id?: string; type: "return_to_worktree_folder"; detached?: boolean }
 	| { id?: string; type: "open_agent_panel" }
 	// A subagent shown on the interactive host's main screen
 	| AgentViewRpcCommand

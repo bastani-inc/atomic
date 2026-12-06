@@ -2987,6 +2987,8 @@ export async function withQuiescedImage<T>(
 		readonly strictCheckpoint?: boolean;
 		/** Whether a save that keeps the worktree mounted may detach it when no quick copy is possible. */
 		readonly allowDetach?: boolean;
+		/** Called as soon as the save has detached the worktree (before it mounts it again, or fails to). */
+		readonly onDetached?: () => void;
 	},
 	fn: (target: QuiescedImageTarget) => Promise<T>,
 ): Promise<QuiescedImageOutcome<T>> {
@@ -3000,7 +3002,11 @@ export async function withQuiescedImage<T>(
 
 	if (options.releaseMount || !options.keepMountedAfterSave) {
 		await trimLinuxWorktree(context);
-		const { cleanImageStamp, forcedWhileInUse, detached } = await detachForDiff(controller, context);
+		const { cleanImageStamp, forcedWhileInUse, detached } = await detachForDiff(
+			controller,
+			context,
+			options.onDetached,
+		);
 		try {
 			await checkImageCopy(controller, context, { path: context.imagePath });
 			return {
@@ -3040,7 +3046,7 @@ export async function withQuiescedImage<T>(
 	if (!options.allowDetach) await trimLinuxWorktree(context);
 	let detached: Awaited<ReturnType<typeof detachForDiff>>;
 	try {
-		detached = await detachForDiff(controller, context);
+		detached = await detachForDiff(controller, context, options.onDetached);
 	} catch (error) {
 		if (!hasFreeze || !(error instanceof SnapshotError) || error.code !== "busy") throw error;
 		return await diffBoundedFullCopy(controller, context, fn, error, quickCopy);
@@ -3412,6 +3418,7 @@ function stampMarkedClean(stamp: BackingFileStatStamp): boolean {
 async function detachForDiff(
 	controller: SnapshotMountController,
 	context: SnapshotCheckpointContext,
+	onDetached?: () => void,
 ): Promise<{
 	readonly cleanImageStamp: BackingFileStatStamp;
 	readonly forcedWhileInUse?: readonly string[];
@@ -3422,6 +3429,7 @@ async function detachForDiff(
 	const wasMounted =
 		typeof controller.isMounted === "function" ? await controller.isMounted(context.mountPoint) : true;
 	const detached = await controller.unmount(context);
+	onDetached?.();
 	if (typeof controller.isMounted === "function" && (await controller.isMounted(context.mountPoint))) {
 		throw new SnapshotError({
 			code: "busy",

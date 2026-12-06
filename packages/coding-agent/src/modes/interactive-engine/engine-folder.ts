@@ -32,22 +32,36 @@ export function leaveWorktreeFolder(worktree: SessionWorktreeFolder | undefined)
 }
 
 /**
- * Moves this process back to the folder {@link leaveWorktreeFolder} left (or the worktree's own folder, when that one
- * is gone), once the worktree's folder shows its own image again: `back`. `outside` when it stays in the folder that
- * holds the worktree, and `never-left` when it hadn't left.
+ * Moves this process back into the folder {@link leaveWorktreeFolder} left (or the worktree's own folder, when that one
+ * is gone) and confirms it is in the worktree: `back`. When the save may have detached the worktree (`checkMount`), the
+ * folder must also show the worktree's own image once this process is in it. Otherwise this process stays in the
+ * folder that holds the worktree (`outside`) and can try again; `never-left` when it hadn't left.
  */
-export async function returnToWorktreeFolder(): Promise<"back" | "outside" | "never-left"> {
+export async function returnToWorktreeFolder(options: {
+	readonly checkMount: boolean;
+}): Promise<"back" | "outside" | "never-left"> {
 	const left = away;
-	away = undefined;
 	if (left === undefined) return "never-left";
-	if (!(await left.worktree.showsWorktreeImage().catch(() => false))) return "outside";
 	for (const folder of [left.from, left.worktree.folder]) {
 		try {
 			process.chdir(folder);
-			return "back";
 		} catch {
 			// The folder it was in is gone: the worktree's own folder.
+			continue;
 		}
+		const inWorktree =
+			isSameOrInside(left.worktree.folder, process.cwd()) &&
+			(!options.checkMount || (await left.worktree.showsWorktreeImage().catch(() => false)));
+		if (inWorktree) {
+			away = undefined;
+			return "back";
+		}
+		break;
+	}
+	try {
+		process.chdir(dirname(resolve(left.worktree.folder)));
+	} catch {
+		// The folder that holds the worktree is gone too; this process keeps its folder.
 	}
 	return "outside";
 }

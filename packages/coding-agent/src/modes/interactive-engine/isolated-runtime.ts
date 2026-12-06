@@ -602,8 +602,9 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 		return (await this.client.requestInternal<{ left: boolean }>({ type: "leave_worktree_folder" })).left;
 	}
 	/** Asks the engine to move back into the folder {@link leaveWorktreeFolder} left; whether it moved back. */
-	async returnToWorktreeFolder(): Promise<boolean> {
-		return (await this.client.requestInternal<{ returned: boolean }>({ type: "return_to_worktree_folder" })).returned;
+	async returnToWorktreeFolder(detached: boolean): Promise<boolean> {
+		return (await this.client.requestInternal<{ returned: boolean }>({ type: "return_to_worktree_folder", detached }))
+			.returned;
 	}
 	/** The engine owns the session's tasks, so it stops them. */
 	async stopAllBackgroundWork(): Promise<StopAllBackgroundOutcome> {
