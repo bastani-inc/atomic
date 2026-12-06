@@ -33,6 +33,8 @@ const BASE = Date.parse("2026-11-01T00:00:00.000Z");
 const STORAGE = resolve(import.meta.dir, "..", "packages/coding-agent/src/core/storage");
 const SAMPLE_MS = 20;
 const TIMEOUT_MS = 120_000;
+/** Importing the session writes about 30 MB into a new store; well under a minute anywhere. */
+const IMPORT_TIMEOUT_MS = 60_000;
 
 interface ThreadTime {
 	readonly name: string;
@@ -162,20 +164,50 @@ function collectOutput(child: ChildProcess): () => string {
 	return () => output;
 }
 
-/** `close` comes after the process exits and its output streams end; a binary that could not start emits `error`. */
-function exitCode(child: ChildProcess): Promise<number | null> {
-	return new Promise<number | null>((done, fail) => {
-		child.once("error", fail);
-		child.once("close", (code) => done(code));
-	});
+/**
+ * Atomic gets only what it needs, as in the delivery smoke: no agent directory, storage choice or credential of this
+ * shell reaches it, so it reads and writes only the home it is given.
+ */
+function atomicEnv(home: string, tmp: string): Record<string, string> {
+	return {
+		PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+		SHELL: process.env.SHELL ?? "/bin/bash",
+		LANG: process.env.LANG ?? "C.UTF-8",
+		...(process.env.USER ? { USER: process.env.USER } : {}),
+		...(process.env.LOGNAME ? { LOGNAME: process.env.LOGNAME } : {}),
+		HOME: home,
+		TMPDIR: tmp,
+		ATOMIC_OFFLINE: "1",
+		ATOMIC_SKIP_VERSION_CHECK: "1",
+		ATOMIC_TELEMETRY: "0",
+	};
 }
 
-async function searchWithCommand(binary: string, dir: string, home: string): Promise<SearchTimes> {
+/**
+ * How `child` ended: its exit code, or `timedOut` once it ran `ms` and was killed. `close` comes after the process exits
+ * and its output streams end; a binary that could not start emits `error`.
+ */
+function finished(
+	child: ChildProcess,
+	ms: number,
+): Promise<{ readonly code: number | null; readonly timedOut: boolean }> {
+	let timedOut = false;
+	const timeout = setTimeout(() => {
+		timedOut = true;
+		child.kill("SIGKILL");
+	}, ms);
+	return new Promise<{ readonly code: number | null; readonly timedOut: boolean }>((done, fail) => {
+		child.once("error", fail);
+		child.once("close", (code) => done({ code, timedOut }));
+	}).finally(() => clearTimeout(timeout));
+}
+
+async function searchWithCommand(binary: string, dir: string, env: Record<string, string>): Promise<SearchTimes> {
 	const file = join(dir, "sessions.sqlite");
 	await createStore(file, dir);
 	const child = spawn(binary, ["storage", "search-session", file, SESSION_ID, PATTERN], {
 		cwd: dir,
-		env: { ...process.env, HOME: home, USERPROFILE: home, ATOMIC_OFFLINE: "1", ATOMIC_TELEMETRY: "0" },
+		env,
 		stdio: ["ignore", "pipe", "pipe"],
 	});
 	const output = collectOutput(child);
@@ -184,19 +216,19 @@ async function searchWithCommand(binary: string, dir: string, home: string): Pro
 		if (child.pid === undefined) return;
 		for (const [tid, time] of threadTimes(child.pid)) last.set(tid, time);
 	}, SAMPLE_MS);
-	const timeout = setTimeout(() => child.kill("SIGKILL"), TIMEOUT_MS);
-	const code = await exitCode(child).finally(() => {
-		clearInterval(sampler);
-		clearTimeout(timeout);
-	});
+	const { code } = await finished(child, TIMEOUT_MS).finally(() => clearInterval(sampler));
 	if (code !== 0 || !output().includes(MATCH)) {
 		throw new Error(`The search exited ${code} without the expected match ${JSON.stringify(MATCH)}:\n${output()}`);
 	}
 	return searchTimes(child.pid!, new Map(), last);
 }
 
-async function searchInEngine(binary: string, dir: string, home: string): Promise<SearchTimes> {
-	const env = { ...process.env, HOME: home, USERPROFILE: home, ATOMIC_OFFLINE: "1", ATOMIC_TELEMETRY: "0" };
+async function searchInEngine(
+	binary: string,
+	dir: string,
+	home: string,
+	env: Record<string, string>,
+): Promise<SearchTimes> {
 	const exported = join(dir, "session.jsonl");
 	writeFileSync(
 		exported,
@@ -204,8 +236,11 @@ async function searchInEngine(binary: string, dir: string, home: string): Promis
 	);
 	const importer = spawn(binary, ["--import", exported], { cwd: dir, env, stdio: ["ignore", "pipe", "pipe"] });
 	const imported = collectOutput(importer);
-	const importCode = await exitCode(importer);
-	if (importCode !== 0) throw new Error(`Importing the session exited ${importCode}:\n${imported()}`);
+	const importEnd = await finished(importer, IMPORT_TIMEOUT_MS);
+	if (importEnd.timedOut || importEnd.code !== 0) {
+		const ended = importEnd.timedOut ? `did not end within ${IMPORT_TIMEOUT_MS} ms` : `exited ${importEnd.code}`;
+		throw new Error(`Importing the session ${ended}:\n${imported()}`);
+	}
 
 	const resultFile = join(dir, "engine-search.jsonl");
 	const extensions = join(home, ".atomic", "agent", "extensions");
@@ -232,16 +267,16 @@ async function searchInEngine(binary: string, dir: string, home: string): Promis
 		// The engine ends once its input does, after its session's handlers have run.
 		if (seen.some((record) => record.phase === "done")) child.stdin?.end();
 	}, SAMPLE_MS);
-	const timeout = setTimeout(() => child.kill("SIGKILL"), TIMEOUT_MS);
-	const code = await exitCode(child).finally(() => {
-		clearInterval(sampler);
-		clearTimeout(timeout);
-	});
+	const { code, timedOut } = await finished(child, TIMEOUT_MS).finally(() => clearInterval(sampler));
 	const done = records().find((record) => record.phase === "done");
 	if (!done?.text?.includes(MATCH)) {
 		throw new Error(
 			`The engine's search, exited ${code}, did not find ${JSON.stringify(MATCH)}: ${JSON.stringify(done)}\n${output()}`,
 		);
+	}
+	if (timedOut || code !== 0) {
+		const ended = timedOut ? `did not end within ${TIMEOUT_MS} ms` : `exited ${code}`;
+		throw new Error(`The engine found the match, but ${ended} once its input ended:\n${output()}`);
 	}
 	return searchTimes(engine!, from ?? new Map(), last);
 }
@@ -266,12 +301,18 @@ async function main(): Promise<void> {
 	}
 	const dir = mkdtempSync(join(tmpdir(), "atomic-pattern-worker-smoke-"));
 	try {
+		const tmp = join(dir, "tmp");
 		const commandHome = join(dir, "home");
-		mkdirSync(commandHome);
-		check("atomic storage search-session", await searchWithCommand(resolve(binary), dir, commandHome));
 		const engineHome = join(dir, "engine-home");
-		mkdirSync(engineHome);
-		check("A search in the engine", await searchInEngine(resolve(binary), dir, engineHome));
+		for (const each of [tmp, commandHome, engineHome]) mkdirSync(each);
+		check(
+			"atomic storage search-session",
+			await searchWithCommand(resolve(binary), dir, atomicEnv(commandHome, tmp)),
+		);
+		check(
+			"A search in the engine",
+			await searchInEngine(resolve(binary), dir, engineHome, atomicEnv(engineHome, tmp)),
+		);
 		console.log("The binary matched the slow pattern on a pattern worker.");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
