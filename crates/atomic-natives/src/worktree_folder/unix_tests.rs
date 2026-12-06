@@ -180,3 +180,44 @@ fn listing_a_folder_after_a_lookup_that_found_nothing_lists_it() {
 	assert!(root.stat(Some("missing")).unwrap().is_none());
 	assert_eq!(root.names().unwrap(), vec!["one".to_owned()]);
 }
+
+#[test]
+fn reading_a_link_that_isnt_one_says_why() {
+	let scratch = Scratch::new("read-link");
+	fs::write(scratch.path("file"), "not a link").unwrap();
+	symlink("target/of/link", scratch.path("link")).unwrap();
+	let root = scratch.folder();
+
+	assert_eq!(root.read_link("link").unwrap(), "target/of/link");
+	assert_eq!(code(root.read_link("file")), "EINVAL");
+	assert_eq!(code(root.read_link("missing")), "ENOENT");
+}
+
+#[test]
+fn a_folder_never_moves_into_itself() {
+	let scratch = Scratch::new("into-itself");
+	fs::create_dir_all(scratch.path("outer/inner")).unwrap();
+	let root = scratch.folder();
+	let inner = root.open_child("outer").unwrap().open_child("inner").unwrap();
+
+	assert_eq!(code(root.move_into("outer", &inner, "moved")), "EINVAL");
+	assert!(scratch.path("outer/inner").is_dir());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_move_to_another_file_system_says_so() {
+	use std::os::unix::fs::MetadataExt;
+	let scratch = Scratch::new("cross-device");
+	let other = PathBuf::from(format!("/dev/shm/atomic-worktree-folder-{}", std::process::id()));
+	if fs::create_dir_all(&other).is_err() {
+		return;
+	}
+	let same_device = fs::metadata(&scratch.0).unwrap().dev() == fs::metadata(&other).unwrap().dev();
+	fs::write(scratch.path("file"), "x").unwrap();
+	let result = code(scratch.folder().move_into("file", &open(&other), "file"));
+	let _ = fs::remove_dir_all(&other);
+	if !same_device {
+		assert_eq!(result, "EXDEV");
+	}
+}
