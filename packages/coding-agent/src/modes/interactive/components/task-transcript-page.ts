@@ -60,6 +60,12 @@ import {
 } from "../../../core/tasks/task-view-source.js";
 import { noteSavedSeq } from "../../../core/tasks/transcript-origin.js";
 import { copyToClipboard } from "../../../utils/clipboard.js";
+import {
+	type HostViewportRequest,
+	type HostViewportSpec,
+	type HostViewportState,
+	pinnedRowKey,
+} from "../../interactive-engine/host-viewport.ts";
 import type { TranscriptFrameLayout } from "../../interactive-engine/transcript-frame-layout.ts";
 import { pauseAgent, resumeAgent, sendAgentMessage, takeAgentQueue } from "../agent-view/agent-steering.ts";
 import type { AgentViewReceipts, AgentViewState, AgentViewStatus } from "../agent-view/contracts.ts";
@@ -397,6 +403,13 @@ function deliverAdjacent(
  * where it has one, loads earlier retained history as the reader nears the top, and sends what the reader types to
  * the task through its Intercom target.
  */
+/** The key of row `row`, or of the nearest row above it that has one, else below it; undefined when none does. */
+function keyAtOrNear(keys: readonly string[], row: number): string | undefined {
+	for (let at = Math.min(row, keys.length - 1); at >= 0; at--) if (keys[at]) return keys[at];
+	for (let at = row + 1; at < keys.length; at++) if (keys[at]) return keys[at];
+	return undefined;
+}
+
 export class TaskAgentTranscriptPage implements TaskTranscriptPage {
 	private readonly elapsedClocks: TaskElapsedClocks;
 	/** How many rows the transcript took at the top of the last frame. */
@@ -521,6 +534,16 @@ export class TaskAgentTranscriptPage implements TaskTranscriptPage {
 	private readonly tasksHintRoute: { readonly route: string; dispose(): void } | undefined;
 	private waitedShell: TaskId | undefined;
 	private takesTyping = false;
+	/** The screen that shows the transcript owns where its reader is in it (#7111): frames carry every row. */
+	private readonly hostScroll: boolean;
+	/** The last frame drawn for such a screen: its row keys and what the screen may do with its rows. */
+	private hostView: { readonly keys: readonly string[]; readonly spec: HostViewportSpec } | undefined;
+	/** Stack rows of the last such frame, by key, once a report asked. */
+	private hostKeyRows: Map<string, number> | undefined;
+	/** The position last asked of the screen, until another is. */
+	private hostRequest: HostViewportRequest | undefined;
+	/** The screen's count of its reader's moves, as last reported. */
+	private hostSeq = 0;
 
 	/**
 	 * `reportLate` shows the reason a message failed after the reader left this transcript; `showKeys` opens the chat's
@@ -540,6 +563,11 @@ export class TaskAgentTranscriptPage implements TaskTranscriptPage {
 			 * opens the newest shell a released subagent waits on.
 			 */
 			readonly keptTasks?: "ownTasks" | "openWaited";
+			/**
+			 * The screen showing the transcript scrolls it: `renderView` draws every row, and `hostViewport` says which keys
+			 * the screen answers itself.
+			 */
+			readonly hostScroll?: boolean;
 		} = {},
 	) {
 		this.source = source;
@@ -550,6 +578,7 @@ export class TaskAgentTranscriptPage implements TaskTranscriptPage {
 		this.reportLate = reportLate;
 		this.showKeys = options.showKeys;
 		this.keptTasks = options.keptTasks ?? "ownTasks";
+		this.hostScroll = options.hostScroll === true;
 		this.tasksHintRoute =
 			this.keptTasks === "ownTasks" ? registerHintRoute((command) => this.runTasksHint(command)) : undefined;
 		this.chat = env.createChat({
@@ -639,6 +668,9 @@ export class TaskAgentTranscriptPage implements TaskTranscriptPage {
 			commands: { handleSlashCommand: (text) => this.runCommand(text) },
 		});
 		pagedNotices.set(this.chat, this.#notices);
+		// The screen keeps the reader's rows by their keys: a live reply's rows must keep theirs as it grows, so it is drawn
+		// whole rather than as its latest rows.
+		if (this.hostScroll) this.chat.setStreamingTailWindowEnabled(false);
 		this.chat.seedPromptHistory(keptPromptHistories.get(source)?.get(taskId) ?? []);
 		this.restoreDraft();
 		this.restoreUndelivered();
@@ -991,6 +1023,7 @@ export class TaskAgentTranscriptPage implements TaskTranscriptPage {
 	}
 
 	paintedRowKey(row: number): string | undefined {
+		if (this.hostView !== undefined) return this.hostView.keys[row] || undefined;
 		return row < 0 || row >= this.bodyRows ? undefined : this.chat.bodyRowKey(row);
 	}
 
@@ -1008,6 +1041,8 @@ export class TaskAgentTranscriptPage implements TaskTranscriptPage {
 		let remaining = Math.max(0, rows);
 		this.bodyRows = 0;
 		this.viewLayout = undefined;
+		this.hostView = undefined;
+		this.hostKeyRows = undefined;
 		if (remaining === 0) return [];
 		let cut = false;
 		const reserve = (lines: readonly string[], fromEnd = false): string[] => {
@@ -1027,8 +1062,12 @@ export class TaskAgentTranscriptPage implements TaskTranscriptPage {
 					true,
 				)
 			: [];
+		// The subagent's own task list and the prompt's search or completion take the keys: the engine keeps the viewport.
+		const hostOwned = this.hostScroll && !this.chat.hasTaskInspector && !this.chat.hasTransientModal;
+		this.chat.setBodyHostOwned(hostOwned);
 		const body = this.chat.renderBody(width, remaining);
 		this.bodyRows = body.length;
+		if (hostOwned) return this.hostFrame(body, [...notes, ...formLines], form !== undefined);
 		const gap = Array.from({ length: Math.max(0, remaining - body.length) }, () => "");
 		const painted = this.chat.bodyWindow();
 		// Notes or a form cut to fit leave rows the frame does not have: such a frame says nothing of its layout.
@@ -1042,6 +1081,95 @@ export class TaskAgentTranscriptPage implements TaskTranscriptPage {
 				footRows: painted.footRows,
 			};
 		return [...body, ...gap, ...notes, ...formLines];
+	}
+
+	/**
+	 * The frame for a screen that scrolls the transcript itself: every body row, each prompt's pinned look, the jump to
+	 * the latest row, then the notes and form. Its keys and spec are kept for `paintedRowKey` and `hostViewport`.
+	 */
+	private hostFrame(body: readonly string[], foot: readonly string[], formOpen: boolean): string[] {
+		const keys = this.chat.bodyRowKeys(body.length);
+		const decorations = this.chat.bodyHostDecorations();
+		const pins = decorations.pins.filter((pin) => keys[pin.row]);
+		const request = this.chat.takeBodyHostRequest();
+		if (request !== undefined) {
+			const top = request.row === undefined ? undefined : keyAtOrNear(keys, request.row);
+			if (request.end || top !== undefined)
+				this.hostRequest = { version: request.version, ...(request.end ? { end: true } : { top }) };
+		}
+		const page = (key: "pageUp" | "pageDown") =>
+			formOpen ? (this.capturesPageScroll() ? [] : [key]) : [`tui.altScreen.${key}`, key];
+		const scrollKeys: HostViewportSpec["keys"] = {
+			// With a question form open its keys are the form's; the transcript keeps only those its viewport takes.
+			...(formOpen ? {} : { lineUp: ["tui.altScreen.lineUp"], lineDown: ["tui.altScreen.lineDown"] }),
+			halfPageUp: ["tui.altScreen.halfPageUp"],
+			halfPageDown: ["tui.altScreen.halfPageDown"],
+			pageUp: page("pageUp"),
+			pageDown: page("pageDown"),
+			top: ["tui.altScreen.top"],
+			bottom: ["tui.altScreen.bottom", TRANSCRIPT_JUMP_TO_END_URL],
+		};
+		this.hostView = {
+			keys: [
+				...keys,
+				...pins.map((pin) => pinnedRowKey(keys[pin.row]!, pin.offset)),
+				...decorations.away.map(() => ""),
+				...foot.map(() => ""),
+			],
+			spec: {
+				head: 0,
+				foot: foot.length,
+				...(decorations.away.length > 0 ? { away: decorations.away.length } : {}),
+				fill: true,
+				follow: true,
+				...(this.cursor !== undefined ? { before: true } : {}),
+				...(this.newerCursor !== undefined || this.savedPages.length > 0 || this.loadingEarlier !== undefined
+					? { after: true }
+					: {}),
+				keys: scrollKeys,
+				wheel: this.env.getChatRenderSettings?.()?.fullscreenWheelScrollLines ?? "auto",
+				...(decorations.scrollbar === undefined ? {} : { scrollbar: decorations.scrollbar }),
+				...(this.hostRequest === undefined ? {} : { request: this.hostRequest }),
+			},
+		};
+		return [...body, ...pins.map((pin) => pin.line), ...decorations.away, ...foot];
+	}
+
+	/** What the screen that scrolls the transcript may do with the last frame, or undefined while the engine scrolls it. */
+	hostViewport(): HostViewportSpec | undefined {
+		return this.hostView?.spec;
+	}
+
+	/**
+	 * Where the screen's reader is. A move up is the reader's intent to read earlier rows, a move down later ones, as the
+	 * keys that scroll here say; rows near either end are read as when the reader scrolls here.
+	 */
+	onHostViewport(state: HostViewportState): void {
+		if (this.disposed) return;
+		const view = this.hostView;
+		let row: number | undefined;
+		if (view !== undefined && state.topKey !== undefined) {
+			this.hostKeyRows ??= new Map(view.keys.slice(0, this.bodyRows).map((key, index) => [key, index]));
+			row = this.hostKeyRows.get(state.topKey);
+		}
+		const top = row ?? state.scrollTop;
+		const away = state.scrollTop + state.viewportHeight < state.contentHeight;
+		const moved = state.seq !== this.hostSeq;
+		this.hostSeq = state.seq;
+		const wasFollowing = this.chat.bodyScrollFromBottom() === 0;
+		if (moved) {
+			const was = Math.max(0, this.chat.bodyMaxScroll() - this.chat.bodyScrollFromBottom());
+			this.failedCursor = undefined;
+			this.goToFirst = false;
+			if (top < was) {
+				this.olderIntent = true;
+				this.travel = "older";
+			} else if (top > was || !away) this.travel = "newer";
+		}
+		this.chat.bodyHostScrolled(top, away, moved);
+		this.catchUp();
+		// Leaving or reaching the end changes the jump row's count of new messages.
+		if (wasFollowing !== (this.chat.bodyScrollFromBottom() === 0)) this.requestRender();
 	}
 
 	/** How the last `renderView` laid out its frame, when the frame shows the scrolled transcript over notes and form. */

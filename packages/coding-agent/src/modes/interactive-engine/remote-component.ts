@@ -23,7 +23,7 @@ import {
 	isUnansweredCancelMatch,
 	type WidgetPreviewGate,
 } from "../interactive/agent-view/view-preview-protocol.js";
-import { parseWheelReport } from "../interactive/components/chat-transcript.js";
+import { ALT_WHEEL_SCROLL_MULTIPLIER, parseWheelReport } from "../interactive/components/chat-transcript.js";
 import { awaitFirstContent, PROMPT_SLOT_HOLD_MS } from "../interactive/components/prompt-slot.ts";
 import { isSingleLeftClick } from "../interactive/components/single-click.ts";
 import { WheelScrollAccelerator } from "../interactive/components/wheel-scroll-accelerator.ts";
@@ -143,6 +143,8 @@ class RemoteComponent implements Component {
 		readonly resolve: (handled: boolean | undefined) => void;
 	}[] = [];
 	private wheel: { readonly accelerator: WheelScrollAccelerator; readonly lines: number | "auto" } | undefined;
+	private scrollbarHideTimer: ReturnType<typeof setTimeout> | undefined;
+	private scrollbarHideAt: number | undefined;
 
 	private readonly componentId: string;
 	private readonly runtime: RemoteComponentRuntime;
@@ -307,7 +309,8 @@ class RemoteComponent implements Component {
 
 	/** The rows of the document the host's viewport shows; the engine is told where it is once it moved. */
 	private paintHeld(width: number, rows: number): string[] {
-		const painted = this.held.paint(rows);
+		const painted = this.held.paint(rows, width);
+		this.scheduleScrollbarHide();
 		this.paintedHeldRows = painted.rows;
 		const keys = this.rowKeys;
 		this.paintedRowKeys = keys && painted.rows.map((row) => (row < 0 ? "" : (keys[row] ?? "")));
@@ -417,6 +420,23 @@ class RemoteComponent implements Component {
 		return this.forwardInput(data, isHintActivation());
 	}
 
+	/** Paint again when an `auto` scrollbar shown now hides. */
+	private scheduleScrollbarHide(): void {
+		const hidesAt = this.disposed ? undefined : this.held.scrollbarHidesAt();
+		if (hidesAt === undefined || hidesAt === this.scrollbarHideAt) return;
+		this.scrollbarHideAt = hidesAt;
+		clearTimeout(this.scrollbarHideTimer);
+		this.scrollbarHideTimer = setTimeout(
+			() => {
+				this.scrollbarHideTimer = undefined;
+				this.scrollbarHideAt = undefined;
+				if (!this.disposed) this.requestRender();
+			},
+			Math.max(0, hidesAt - performance.now()),
+		);
+		this.scrollbarHideTimer.unref?.();
+	}
+
 	/** Make the viewport move `data` names here, and paint it; false when it is not one the host makes now. */
 	private moveHeld(data: string): boolean {
 		const move = this.heldMove(data);
@@ -439,8 +459,11 @@ class RemoteComponent implements Component {
 		const keybindings = getKeybindings();
 		for (const [move, ids] of Object.entries(keys) as [HostViewportMove, readonly string[]][]) {
 			if (
-				ids.some((id) =>
-					id.includes(".") ? keybindings.matches(data, id as never) : matchesKey(data, id as never),
+				ids.some(
+					(id) =>
+						// An id may name the exact input, such as the jump to the latest row a click sends.
+						id === data ||
+						(id.includes(".") ? keybindings.matches(data, id as never) : matchesKey(data, id as never)),
 				)
 			)
 				return move;
@@ -456,7 +479,9 @@ class RemoteComponent implements Component {
 		const wheel = lines === undefined ? undefined : parseWheelReport(data);
 		if (lines === undefined || wheel === undefined) return undefined;
 		if (this.wheel?.lines !== lines) this.wheel = { accelerator: new WheelScrollAccelerator(lines), lines };
-		return { rows: wheel.direction * this.wheel.accelerator.next(wheel.direction, performance.now()) };
+		const step = this.wheel.accelerator.next(wheel.direction, performance.now());
+		// Alt+wheel moves several steps at once, as the transcript's own viewport does.
+		return { rows: wheel.direction * (wheel.alt ? step * ALT_WHEEL_SCROLL_MULTIPLIER : step) };
 	}
 
 	/** Where the host's viewport is, which a forwarded key or click carries; the engine then knows it was told. */
@@ -781,6 +806,7 @@ class RemoteComponent implements Component {
 		this.cancelUpToInputId = 0;
 		this.inFlightClicks.clear();
 		this.hiddenTimer?.clear();
+		clearTimeout(this.scrollbarHideTimer);
 		for (const requestId of [...this.pendingInputs.keys()]) this.resolveInput(requestId, undefined);
 		if (notifyEngine)
 			this.runtime.sendEngineCommand({ type: "engine_custom_dispose", componentId: this.componentId });

@@ -216,10 +216,12 @@ describe("the isolated engine's subagent in the host's transcript area", () => {
 			assert.ok(!has(first, /main line/), first.join("\n"));
 			assert.deepEqual(first.slice(-2), ["❯ prompt", "footer"]);
 
-			// PgUp travels to the engine's transcript; main's place does not move.
+			// PgUp scrolls the engine's transcript on the host, which tells the engine where its reader is; main's place
+			// does not move.
 			ui.terminal.input(PAGE_UP);
 			await vi.waitFor(() => assert.ok(!has(ui.screen(), /sub line 30$/), ui.screen().join("\n")), FRAME_WAIT);
-			assert.ok(engine.sent.some((command) => command.type === "engine_custom_input" && command.data === PAGE_UP));
+			assert.ok(!engine.sent.some((command) => command.type === "engine_custom_input" && command.data === PAGE_UP));
+			assert.ok(engine.sent.some((command) => command.type === "engine_custom_scroll" && command.viewport));
 			assert.equal(ui.scroll.scrollTop, mainTop);
 
 			// The subagent streams in the engine; the host's frame follows once the reader is back at the end.
