@@ -1,10 +1,16 @@
 //! The listing digest of a mounted worktree, walked in parallel. It hashes the same lines in the same order as the
 //! JavaScript walker in `worktree-changes.ts`, so either one may record a digest the other compares.
 
+#[cfg(unix)]
 use std::collections::HashSet;
+#[cfg(unix)]
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::Mutex;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use napi_derive::napi;
@@ -183,6 +189,7 @@ fn describe(path: &Path, error: &std::io::Error) -> String {
 }
 
 /// SHA-256 of `lines`, each followed by a newline, as lowercase hex.
+#[cfg(unix)]
 fn digest_of(lines: &[String]) -> String {
 	use sha2::{Digest, Sha256};
 	let mut hash = Sha256::new();
@@ -196,6 +203,7 @@ fn digest_of(lines: &[String]) -> String {
 /// Orders two strings by their UTF-16 code units, as JavaScript's default sort does. UTF-8 byte order agrees with it
 /// except where a character above U+FFFF meets one in U+E000..=U+FFFF, so only the first differing characters are
 /// compared that way.
+#[cfg(any(unix, test))]
 fn compare_utf16(a: &str, b: &str) -> std::cmp::Ordering {
 	let (a_bytes, b_bytes) = (a.as_bytes(), b.as_bytes());
 	let Some(first_difference) = a_bytes.iter().zip(b_bytes).position(|(x, y)| x != y) else {
