@@ -1,4 +1,3 @@
-import { raceWithAbortSignal } from "../../../utils/abort.js";
 import type { ModelRuntime } from "../../model-runtime.js";
 import type { UsageDetails } from "../../subscription-usage-endpoints.js";
 import { normalizeOpenAiLimitReached } from "../../subscription-usage-openai-direct.js";
@@ -15,7 +14,11 @@ export interface StoredUsage {
 }
 
 const WRITE_LOCK_WAIT_MS = 100;
-const CLOSE_DRAIN_MS = 500;
+/**
+ * How long closing a store waits, in all, for the usage observations it is still saving. A store that is down fails a
+ * write within its lock wait, so close waits that long, not this; only a store this slow to save is cut off (#6849).
+ */
+const CLOSE_DRAIN_MS = 5_000;
 const MAX_PENDING_ACCOUNTS = 64;
 // A process already running an older release can hold a migrations module without this shortcut.
 const catalogCheck: Partial<Pick<typeof migrations, "storageSchemaCurrent">> = migrations;
@@ -105,8 +108,29 @@ export class UsageObservationStore {
 			});
 	}
 
+	/**
+	 * Waits until the observations being saved, and any queued meanwhile, are saved or have failed, for up to
+	 * {@link CLOSE_DRAIN_MS} in all. Closing the store refuses what is still unsaved then, so that gets one warning.
+	 */
 	async drain(): Promise<void> {
-		if (this.writing) await raceWithAbortSignal(this.writing, AbortSignal.timeout(CLOSE_DRAIN_MS)).catch(() => {});
+		if (!this.writing) return;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const cap = new Promise<"cap">((resolve) => {
+			timer = setTimeout(resolve, CLOSE_DRAIN_MS, "cap");
+		});
+		try {
+			while (this.writing) {
+				if ((await Promise.race([this.writing, cap])) !== "cap") continue;
+				const { adapter, location } = this.database.descriptor;
+				process.emitWarning(
+					`Subscription usage figures may not be saved: ${adapter} at ${location} had not saved them ${CLOSE_DRAIN_MS / 1000} seconds after the session closed. The next model response for the account records them again.`,
+					{ code: "ATOMIC_USAGE_NOT_SAVED" },
+				);
+				return;
+			}
+		} finally {
+			clearTimeout(timer);
+		}
 	}
 
 	enqueue(slot: string, observation: () => Promise<readonly [string, StoredUsage] | undefined>): void {
