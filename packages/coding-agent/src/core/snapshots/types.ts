@@ -264,6 +264,18 @@ export interface SnapshotOmission {
 	readonly message?: string;
 }
 
+/** What a save found written into the worktree's folder while it had the image detached (macOS, Windows, and Linux without a quick copy). */
+export interface SnapshotWrittenWhileDetached {
+	/** Entries moved into the worktree once it was mounted again. */
+	readonly moved: number;
+	/**
+	 * The folder next to the worktree that keeps what couldn't be moved in (a file where the worktree has a folder, or
+	 * the other way round, a file older than the worktree's, or one Atomic couldn't read), and those entries' paths in
+	 * it.
+	 */
+	readonly keptIn?: { readonly folder: string; readonly entries: readonly string[] };
+}
+
 export interface SnapshotNotPreserved {
 	readonly kind: string;
 	readonly path?: string;
@@ -548,6 +560,12 @@ export type SnapshotSaveReport =
 			 * when that disk fills, the worktree's writes fail and Atomic stops saving it.
 			 */
 			readonly lowDiskSpace?: SnapshotImageDiskSpace;
+			/**
+			 * Present when something was written into the worktree's folder while this save had the image detached.
+			 * Mounting the image again would have hidden it, so it was moved into the worktree (it is in the next
+			 * save, not this one); what couldn't be moved in is kept next to the worktree.
+			 */
+			readonly writtenWhileDetached?: SnapshotWrittenWhileDetached;
 			readonly ms: number;
 	  }
 	| {

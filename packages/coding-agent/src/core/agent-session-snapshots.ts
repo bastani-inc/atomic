@@ -55,6 +55,7 @@ import {
 	worktreeIdForMountPoint,
 	worktreeImageInOtherFolder,
 	worktreeInOtherImageFolderMessage,
+	writtenWhileDetachedNotice,
 } from "./snapshots/index.js";
 import { assertConfinedImagePath, canonicalWorktreePath } from "./snapshots/markers.js";
 import { saveChatRecord } from "./storage/session/chat-records.js";
@@ -802,13 +803,16 @@ export async function saveSnapshotAtSessionEnd(
 		};
 	}
 	if (report.saved) {
-		// The shell that started Atomic still has the folder underneath the worktree as its current folder.
-		return report.forcedWhileInUse?.length
-			? {
-					report,
-					notice: `Your shell is still in the folder the worktree was detached from to save it; run \`${changeFolderCommand(internal._cwd)}\` to see the worktree again.`,
-				}
-			: { report };
+		const notices = [
+			// The shell that started Atomic still has the folder underneath the worktree as its current folder.
+			...(report.forcedWhileInUse?.length
+				? [
+						`Your shell is still in the folder the worktree was detached from to save it; run \`${changeFolderCommand(internal._cwd)}\` to see the worktree again.`,
+					]
+				: []),
+			...(report.writtenWhileDetached ? [writtenWhileDetachedNotice(report.writtenWhileDetached)] : []),
+		];
+		return notices.length > 0 ? { report, notice: notices.join(" ") } : { report };
 	}
 	const notice = failureNotice(report.error);
 	return notice !== undefined ? { report, notice } : { report };

@@ -90,6 +90,7 @@ export {
 	sessionProcessIds,
 	supportsTurnEndSnapshots,
 	withQuiescedImage,
+	writtenWhileDetachedNotice,
 } from "./image-platform.js";
 export {
 	isLegacySnapshotEntry,
@@ -192,6 +193,7 @@ export {
 	type SnapshotStatusOptions,
 	type SnapshotStatusReport,
 	type SnapshotStorageKind,
+	type SnapshotWrittenWhileDetached,
 	toSnapshotError,
 	UNUSABLE_STORAGE_ERROR_CODES,
 	type WorktreeImageFormat,

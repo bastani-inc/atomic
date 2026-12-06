@@ -46,6 +46,7 @@ import {
 	saveSnapshotInternal,
 	snapshotHeadInternal,
 	snapshotStatusInternal,
+	writtenWhileDetachedNotice,
 } from "../core/snapshots/index.js";
 import {
 	type SnapshotBaseProgress,
@@ -1299,6 +1300,10 @@ async function runSnapshotsSubcommand(
 				);
 			}
 			if (report.lowDiskSpace) errOut(`Warning: ${lowDiskSpaceNotice(report.lowDiskSpace)}`);
+			if (report.writtenWhileDetached) {
+				const notice = writtenWhileDetachedNotice(report.writtenWhileDetached);
+				errOut(report.writtenWhileDetached.keptIn ? `Warning: ${notice}` : notice);
+			}
 			return 0;
 		}
 		errOut(`Error (${report.error.code}): ${cliText(report.error.message)}`);

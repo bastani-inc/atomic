@@ -2284,6 +2284,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					omitted: [],
 					notPreserved: [],
 					...(forcedWhileInUse.length > 0 ? { forcedWhileInUse } : {}),
+					...("writtenWhileDetached" in quiescedOutcome && quiescedOutcome.writtenWhileDetached
+						? { writtenWhileDetached: quiescedOutcome.writtenWhileDetached }
+						: {}),
 					...(await lowDiskSpaceOf(imagePath)),
 					ms: Math.round(performance.now() - started),
 				};
@@ -2697,6 +2700,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			omitted: [],
 			notPreserved: [],
 			...(forcedWhileInUse.length > 0 ? { forcedWhileInUse } : {}),
+			...("writtenWhileDetached" in quiescedOutcome && quiescedOutcome.writtenWhileDetached
+				? { writtenWhileDetached: quiescedOutcome.writtenWhileDetached }
+				: {}),
 			...(await lowDiskSpaceOf(imagePath)),
 			ms: Math.round(performance.now() - started),
 		};

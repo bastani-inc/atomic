@@ -463,6 +463,29 @@ describe("the save a session makes when its person ends it", () => {
 		);
 	});
 
+	test("a save that found files written into the worktree while it was detached says where the ones it couldn't move in are", async () => {
+		const { session: s } = await session();
+		store.outcomes = [
+			{
+				...saved(5),
+				writtenWhileDetached: {
+					moved: 2,
+					keptIn: { folder: "/work/.repo.written-while-detached-1", entries: ["build", "notes.md"] },
+				},
+			},
+		];
+
+		const outcome = await saveSnapshotAtSessionEnd(s);
+
+		assert.equal(outcome?.report.saved, true);
+		assert.equal(
+			outcome?.notice,
+			"Files were written into the worktree's folder while the save had it detached. 2 entries were moved into the worktree once it was mounted again. " +
+				"These couldn't be moved in (the worktree has a folder or a newer file there, or Atomic couldn't read them) and are kept in " +
+				'"/work/.repo.written-while-detached-1": build, notes.md. Move them where they belong.',
+		);
+	});
+
 	test("a worktree programs still use is reported once, with the command that saves it from outside", async () => {
 		const { cwd, session: s, snapshotEvents } = await session();
 		store.outcomes = [
