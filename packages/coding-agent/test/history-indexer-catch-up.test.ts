@@ -384,21 +384,25 @@ describe("the catch-up of older sessions", () => {
 		const pass = async (configure: (fake: FakeStore) => void) => {
 			const fake = new FakeStore();
 			for (let index = 0; index < 100; index++) fake.add(`s${String(index).padStart(3, "0")}`, 200);
+			fake.add("saving", 0);
 			configure(fake);
 			const errors: string[] = [];
 			start(fake, { backfill: true, onError: (error) => errors.push(error.message) });
-			await advance(30_000, 100);
+			// A save at 4.9 s holds the first write until 5.9 s, so the writes, 200 ms apart, fall at 19.9 s and
+			// 20.1 s on either side of the renewal at 20 s, 15 s after the lease was taken at 5 s.
+			await advance(4_900);
+			fake.save("saving", 1);
+			await advance(25_100, 100);
 			await indexing!.stop();
 			indexing = undefined;
-			return { lastWrite: fake.writes.at(-1)!.at, writes: fake.writes.length, errors };
+			const writes = fake.writes.filter((write) => write.lease !== undefined);
+			return { lastWrite: writes.at(-1)!.at, writes: writes.length, errors };
 		};
-		// The writes are 200 ms apart from 5 s on. The renewal at 20 s comes before the sleep that ends then, so the
-		// writes stop after the 75th, at 19.8 s.
 		assert.deepEqual(
 			await pass((fake) => {
 				fake.renew = async () => false;
 			}),
-			{ lastWrite: 19_800, writes: 75, errors: [] },
+			{ lastWrite: 19_900, writes: 71, errors: [] },
 		);
 		assert.deepEqual(
 			await pass((fake) => {
@@ -407,8 +411,8 @@ describe("the catch-up of older sessions", () => {
 				};
 			}),
 			{
-				lastWrite: 19_800,
-				writes: 75,
+				lastWrite: 19_900,
+				writes: 71,
 				errors: ["History search indexing could not renew the catch-up lease: the lease table is locked"],
 			},
 		);
@@ -416,7 +420,7 @@ describe("the catch-up of older sessions", () => {
 			await pass((fake) => {
 				fake.missing.add("renewBackfill");
 			}),
-			{ lastWrite: 19_800, writes: 75, errors: [] },
+			{ lastWrite: 19_900, writes: 71, errors: [] },
 		);
 	});
 
