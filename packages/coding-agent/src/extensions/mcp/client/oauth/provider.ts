@@ -19,8 +19,10 @@ export interface McpOAuthState {
 	discovery?: OAuthDiscoveryState;
 	/** Where `clientInformation` and `tokens` were issued; they are sent to no other token endpoint. */
 	issuedBy?: OAuthCredentialBinding;
-	/** Why the credentials were removed: the MCP server named another authorization server. Kept until a sign-in. */
-	authorizationServerChange?: { previous: OAuthCredentialBinding; current: OAuthCredentialBinding };
+	/** Where the authorization request of `codeVerifier` was sent; its code is exchanged only there. */
+	authorizationBinding?: OAuthCredentialBinding;
+	/** Why the credentials were removed without being sent, kept until the next sign-in. */
+	signInReason?: string;
 }
 
 export interface McpOAuthStateStore {
@@ -128,8 +130,17 @@ export class McpOAuthProvider implements OAuthClientProvider {
 		await this.onRedirect(url);
 	}
 
-	async saveCodeVerifier(verifier: string): Promise<void> {
-		await this.update((value) => ({ ...value, codeVerifier: verifier }));
+	async saveCodeVerifier(verifier: string, binding?: OAuthCredentialBinding): Promise<void> {
+		await this.update((value) => {
+			const next: McpOAuthState = { ...value, codeVerifier: verifier };
+			if (binding) next.authorizationBinding = binding;
+			else delete next.authorizationBinding;
+			return next;
+		});
+	}
+
+	async authorizationBinding(): Promise<OAuthCredentialBinding | undefined> {
+		return (await this.load()).authorizationBinding;
 	}
 
 	async codeVerifier(): Promise<string> {
@@ -146,7 +157,10 @@ export class McpOAuthProvider implements OAuthClientProvider {
 				delete next.tokens;
 				delete next.tokensExpireAt;
 			}
-			if (kind === "all" || kind === "verifier") delete next.codeVerifier;
+			if (kind === "all" || kind === "verifier") {
+				delete next.codeVerifier;
+				delete next.authorizationBinding;
+			}
 			if (kind === "all" || kind === "discovery") delete next.discovery;
 			if (kind === "all") delete next.oauthState;
 			if (!next.clientInformation && !next.tokens) delete next.issuedBy;

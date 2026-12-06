@@ -18,12 +18,14 @@ import {
 import {
 	McpOAuthAuthorizationRequiredError,
 	OAuthAuthorizationServerChangedError,
+	OAuthCredentialsDiscardedError,
 	OAuthError,
 	OAuthInsecureEndpointError,
 	OAuthIssuerMismatchError,
 	OAuthRedirectRefusedError,
 	OAuthRegistrationError,
 	OAuthTemporarilyUnavailableError,
+	UNRECORDED_ISSUER_REASON,
 } from "./errors.js";
 import {
 	extractHeaderSecrets,
@@ -75,14 +77,17 @@ export interface OAuthClientProvider {
 	tokens(): OAuthTokens | undefined | Promise<OAuthTokens | undefined>;
 	/** Saves the tokens with where they were issued, in one write. */
 	saveTokens(tokens: OAuthTokens, binding?: OAuthCredentialBinding): void | Promise<void>;
-	/**
-	 * Where the stored client and tokens come from. Without one, they are taken to come from the saved
-	 * discovery, or from a configured metadata document; otherwise they are discarded before any request.
-	 */
+	/** Where the stored client and tokens come from. Without one, they are discarded before any request. */
 	credentialBinding?(): OAuthCredentialBinding | undefined | Promise<OAuthCredentialBinding | undefined>;
 	redirectToAuthorization(url: URL): void | Promise<void>;
-	saveCodeVerifier(verifier: string): void | Promise<void>;
+	/** Saves the PKCE verifier with where its authorization request was sent, in one write. */
+	saveCodeVerifier(verifier: string, binding?: OAuthCredentialBinding): void | Promise<void>;
 	codeVerifier(): string | Promise<string>;
+	/**
+	 * Where the pending authorization request was sent. Its code is exchanged only there; without one,
+	 * no code is exchanged.
+	 */
+	authorizationBinding?(): OAuthCredentialBinding | undefined | Promise<OAuthCredentialBinding | undefined>;
 	addClientAuthentication?: AddClientAuthentication;
 	invalidateCredentials?(kind: "all" | "client" | "tokens" | "verifier" | "discovery"): void | Promise<void>;
 	saveDiscoveryState?(state: OAuthDiscoveryState): void | Promise<void>;
@@ -288,23 +293,6 @@ function credentialBinding(
 	};
 }
 
-/** The binding of a saved discovery, for credentials saved before bindings were recorded. */
-function discoveryBinding(
-	serverUrl: string | URL,
-	discovery: OAuthDiscoveryState | undefined,
-): OAuthCredentialBinding | undefined {
-	if (!discovery) return undefined;
-	try {
-		return credentialBinding(
-			discovery.authorizationServerUrl,
-			discovery.authorizationServerMetadata,
-			selectResource(serverUrl, discovery.resourceMetadata),
-		);
-	} catch {
-		return undefined;
-	}
-}
-
 /** Issuers compare without a trailing slash, as discovery validates them. */
 function sameBinding(a: OAuthCredentialBinding, b: OAuthCredentialBinding): boolean {
 	const issuer = (value: string) => {
@@ -321,24 +309,25 @@ function sameBinding(a: OAuthCredentialBinding, b: OAuthCredentialBinding): bool
 
 /**
  * Stored credentials go only to the token endpoint that issued them. When the authorization server, its
- * token endpoint, or the protected resource differs, they are discarded unsent and the user signs in again
- * (OAuth 2.0 Security Best Current Practice, RFC 9700). Credentials of unknown origin are discarded unless the
- * metadata document is configured.
+ * token endpoint, or the protected resource differs, or the credentials don't record where they come from,
+ * they are discarded unsent and the user signs in again (OAuth 2.0 Security Best Current Practice, RFC 9700).
+ * A provider that can't discard them keeps them, but they are still not sent.
  */
-async function checkCredentialBinding(
-	provider: OAuthClientProvider,
-	current: OAuthCredentialBinding,
-	saved: OAuthDiscoveryState | undefined,
-	options: OAuthFlowOptions,
-): Promise<void> {
-	if (!(await provider.tokens()) && !(await provider.clientInformation())) return;
-	const bound =
-		(await provider.credentialBinding?.()) ??
-		discoveryBinding(options.serverUrl, saved) ??
-		(options.authorizationServerMetadataUrl ? current : undefined);
+async function checkCredentialBinding(provider: OAuthClientProvider, current: OAuthCredentialBinding): Promise<void> {
+	const tokens = await provider.tokens();
+	const client = await provider.clientInformation();
+	if (!tokens && !client) return;
+	const bound = await provider.credentialBinding?.();
 	if (bound && sameBinding(bound, current)) return;
-	await provider.invalidateCredentials?.("all");
+	if (!provider.invalidateCredentials) {
+		if (bound) throw new OAuthAuthorizationServerChangedError(bound, current);
+		throw new OAuthCredentialsDiscardedError(UNRECORDED_ISSUER_REASON);
+	}
+	await provider.invalidateCredentials("all");
 	if (bound) throw new OAuthAuthorizationServerChangedError(bound, current);
+	// A client the user configured stays, and goes on to sign in; saved tokens or a registered client don't.
+	if (tokens || (await provider.clientInformation())?.client_id !== client?.client_id)
+		throw new OAuthCredentialsDiscardedError(UNRECORDED_ISSUER_REASON);
 }
 
 async function tokenRequest(
@@ -555,7 +544,14 @@ async function runFlow(provider: OAuthClientProvider, options: OAuthFlowOptions)
 	requireSecureEndpoints(metadata);
 	const resource = selectResource(options.serverUrl, discovered.resourceMetadata);
 	const binding = credentialBinding(discovered.authorizationServerUrl, metadata, resource);
-	await checkCredentialBinding(provider, binding, saved, options);
+	if (options.authorizationCode) {
+		// A code goes only to the token endpoint of the authorization request that produced it, even when
+		// discovery or a configured metadata document changed while the browser was open.
+		const started = await provider.authorizationBinding?.();
+		if (!started) throw new Error("This sign-in did not record where it started; sign in again");
+		if (!sameBinding(started, binding)) throw new OAuthAuthorizationServerChangedError(started, binding, "sign-in");
+	}
+	await checkCredentialBinding(provider, binding);
 	if (!metadataUrl) {
 		await provider.saveDiscoveryState?.({
 			...discovered,
@@ -644,7 +640,7 @@ async function runFlow(provider: OAuthClientProvider, options: OAuthFlowOptions)
 		state,
 		resource,
 	});
-	await provider.saveCodeVerifier(authorization.codeVerifier);
+	await provider.saveCodeVerifier(authorization.codeVerifier, binding);
 	await provider.redirectToAuthorization(authorization.authorizationUrl);
 	return "REDIRECT";
 }

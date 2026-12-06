@@ -30,12 +30,12 @@ import {
 	type McpOAuthState,
 	type McpOAuthStateStore,
 	MemoryOAuthStateStore,
-	OAuthAuthorizationServerChangedError,
 	type OAuthCallback,
 	type OAuthCallbackPage,
 	OAuthCallbackServer,
 	type OAuthChallenge,
 	type OAuthClientInformationMixed,
+	OAuthCredentialsDiscardedError,
 	type OAuthFlowResult,
 	parseWwwAuthenticate,
 	stepUpScope,
@@ -358,7 +358,7 @@ function revoke(name: string, serverUrl: string): { update: (states: StoredState
 	const hasCredentials = (state: StoredState | undefined) =>
 		state !== undefined &&
 		Object.keys(state).some(
-			(field) => field !== "serverUrl" && field !== "credentialGeneration" && field !== "authorizationServerChange",
+			(field) => field !== "serverUrl" && field !== "credentialGeneration" && field !== "signInReason",
 		);
 	let removed = false;
 	return {
@@ -438,9 +438,8 @@ export function createMcpAuthProvider(options: {
 				const state = await flowStore.load();
 				if (state?.tokens?.access_token !== staleToken) return;
 				if (!state?.tokens?.refresh_token) {
-					const change = state?.authorizationServerChange;
-					throw change
-						? new OAuthAuthorizationServerChangedError(change.previous, change.current)
+					throw state?.signInReason
+						? new OAuthCredentialsDiscardedError(state.signInReason)
 						: new McpOAuthAuthorizationRequiredError();
 				}
 				const settings = await options.settings();
@@ -459,11 +458,8 @@ export function createMcpAuthProvider(options: {
 					fetch: timedFetch(fetch),
 				}).catch(async (error: unknown) => {
 					// The credentials are gone; the reason stays for every connection until the user signs in again.
-					if (error instanceof OAuthAuthorizationServerChangedError)
-						await flowStore.save({
-							serverUrl,
-							authorizationServerChange: { previous: error.previous, current: error.current },
-						});
+					if (error instanceof OAuthCredentialsDiscardedError)
+						await flowStore.save({ serverUrl, signInReason: error.reason });
 					throw error;
 				});
 				if (result === "REDIRECT") throw new McpOAuthAuthorizationRequiredError();
@@ -635,7 +631,8 @@ export async function signInMcpServer(options: {
 		// Every sign-in gets a fresh `state` parameter and PKCE verifier, and answers a change of authorization server.
 		delete next.oauthState;
 		delete next.codeVerifier;
-		delete next.authorizationServerChange;
+		delete next.authorizationBinding;
+		delete next.signInReason;
 		// A registered client cannot use another redirect URI, and its tokens belong to it.
 		if (!settings.clientId && !registeredRedirectUrls(stored.clientInformation).includes(redirectUrl)) {
 			delete next.clientInformation;
@@ -646,7 +643,12 @@ export async function signInMcpServer(options: {
 		pending.save(next);
 	}
 	const complete = async () => {
-		const { oauthState: _state, codeVerifier: _verifier, ...credentials } = pending.load() ?? { serverUrl };
+		const {
+			oauthState: _state,
+			codeVerifier: _verifier,
+			authorizationBinding: _started,
+			...credentials
+		} = pending.load() ?? { serverUrl };
 		await store.save(credentials);
 	};
 	/** Drop the copy's credentials, which are gone from the store meanwhile. */
@@ -691,9 +693,9 @@ export async function signInMcpServer(options: {
 			try {
 				result = await authorizeMcp(provider, first);
 			} catch (error) {
-				if (!(error instanceof OAuthAuthorizationServerChangedError)) throw error;
-				// The stored credentials come from another authorization server. They were not sent; they are
-				// removed from the store too, and the sign-in goes on with the server named now.
+				if (!(error instanceof OAuthCredentialsDiscardedError)) throw error;
+				// The stored credentials come from another authorization server, or don't say which. They were not
+				// sent; they are removed from the store too, and the sign-in goes on with the server named now.
 				await (locked ? discardStored() : options.store.withRefreshLock(discardStored));
 				result = await authorizeMcp(provider, { ...first, skipRefresh: true });
 			}

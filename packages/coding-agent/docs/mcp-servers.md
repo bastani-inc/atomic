@@ -283,7 +283,7 @@ Follow these steps to sign in to an OAuth-protected MCP server:
 
 Atomic registers dynamic OAuth clients as `atomic`, stores tokens in `~/.atomic/agent/mcp-auth.json`, refreshes tokens proactively 30 seconds before expiry (with cross-process refresh locking), and reconnects the server after sign-in. To remove stored credentials, run `/mcp logout <server>` or `atomic mcp logout <server>`.
 
-Each saved sign-in records where it comes from: the issuer of the authorization server, its token endpoint, and the protected resource it was granted for. Atomic sends the saved client registration and refresh token only to that token endpoint. Each sign-in discovers the authorization server again, so you always sign in where the MCP server points.
+Each saved sign-in records where it comes from: the issuer of the authorization server, its token endpoint, and the protected resource it was granted for. Atomic sends the saved client registration and refresh token only to that token endpoint.
 
 Credentials are keyed by the normalized server name (`-` replaced with `_`) and normalized URL. Two entries for the same URL under different normalized names sign in independently; entries with the same normalized name and URL across global and project `mcp.json` files share one sign-in.
 
@@ -320,21 +320,29 @@ Configure pre-registered OAuth fields as follows:
 
 ### Sign in again after the authorization server changes
 
-When an MCP server names a different authorization server, token endpoint, or protected resource than the one that issued your saved sign-in, Atomic removes the saved client registration and tokens without sending them anywhere. The server then needs sign-in, and the message names the old and the new server:
+Atomic asks you to sign in to an MCP server again when it can't send your saved sign-in safely, and the message says why. Atomic removes the saved client registration and tokens without sending them anywhere in these cases:
 
-```text
-MCP server "example" requires sign-in: The MCP server's OAuth authorization server changed from https://auth.example.com to https://login.example.net, so the saved sign-in was removed without being sent to it. Run /mcp to sign in.
-```
+- The MCP server names a different authorization server, token endpoint, or protected resource than the one that issued your saved sign-in. The message names the old and the new server:
+
+  ```text
+  Sign in to MCP server "example" again: its OAuth authorization server changed from https://auth.example.com to https://login.example.net, and Atomic removed the saved sign-in without sending it there. Run `/mcp login example`
+  ```
+
+- An older version of Atomic saved the sign-in, so it doesn't record which authorization server issued it. Atomic asks once per server, when the saved access token needs a refresh:
+
+  ```text
+  Sign in to MCP server "example" again: Atomic now remembers which authorization server issued each sign-in, and this one was saved by an older version. Run `/mcp login example`
+  ```
 
 `/mcp`, `atomic mcp list`, and `atomic mcp login` show the same reason until you sign in again.
 
 To sign in to the new authorization server:
 
-1. Check that you trust the new server, for example that the MCP server's provider documents it. If you don't trust it, don't sign in, and contact the MCP server's owner.
+1. If the message names a new authorization server, check that you trust it, for example that the MCP server's provider documents it. If you don't trust it, don't sign in, and contact the MCP server's owner.
 2. Run `/mcp login <server>` inside Atomic, or `atomic mcp login <server>` in your shell. Atomic opens the new server's sign-in page in your browser.
 3. Approve access in your browser.
 
-Confirm that `atomic mcp list` reports the server as connected. Atomic asks you once per change: later refreshes go to the new server without another sign-in.
+Confirm that `atomic mcp list` reports the server as connected. The new sign-in records its authorization server, so later refreshes need no other sign-in until the server names another one.
 
 A client ID and secret that you set in `oauth` go to the authorization server that the MCP server names when you sign in. To always use one authorization server, set `oauth.authServerMetadataUrl` as the next section shows.
 
@@ -365,8 +373,9 @@ Atomic enforces the following OAuth protections:
 - When pasting a redirect URL manually, keep its scheme, host, port, and path unchanged—Atomic rejects URLs that don't match the active sign-in's redirect URI even when the authorization code and state are valid.
 - Atomic rejects authorization responses whose `iss` parameter names another issuer before exchanging the code, and requires `iss` whenever the server advertises issuer-parameter support.
 - Atomic rejects authorization server metadata whose `issuer` differs from the issuer that Atomic discovered it from.
-- Atomic sends a saved client registration, access token, or refresh token only to the token endpoint that issued it. If the authorization server, its token endpoint, or the protected resource changes, Atomic removes them unsent and asks you to sign in again; see [Sign in again after the authorization server changes](#sign-in-again-after-the-authorization-server-changes). If a saved sign-in doesn't record where it comes from and Atomic can't tell from the server's saved discovery, Atomic removes it and asks you to sign in again.
-- Token requests never follow redirects. If a token endpoint answers with a redirect, the refresh or sign-in fails and your saved tokens stay.
+- Atomic sends a saved client registration or refresh token only to the token endpoint that issued it, and the authorization code of a sign-in only to the token endpoint the sign-in started with. If the authorization server, its token endpoint, or the protected resource changes, or a saved sign-in doesn't record where it comes from, Atomic removes it unsent and asks you to sign in again; see [Sign in again after the authorization server changes](#sign-in-again-after-the-authorization-server-changes).
+- Each sign-in discovers the authorization server again, so you sign in where the MCP server points now.
+- Token and registration requests never follow redirects. If a token endpoint answers with a redirect, the refresh or sign-in fails, your saved tokens stay, and the error names only the origin the redirect pointed to. Authorization metadata follows redirects only within the origin Atomic requested it from.
 - Authorization server issuers, metadata documents, and authorization, token, and registration endpoints must use HTTPS, except HTTP on `localhost`, `127.0.0.1`, or `[::1]`.
 - An empty refresh token never overwrites a stored refresh token, and a missing or null `expires_in` doesn't expire the access token immediately.
 
@@ -455,7 +464,7 @@ Use the following checks when an MCP server fails to connect or tools don't appe
 - **OAuth redirect failures:** Verify `callbackPort` and `callbackUrl` match the registered redirect URI with no query string or fragment. Over SSH, paste the complete redirected URL into the waiting sign-in prompt.
 - **Temporary authorization server outage:** Stored tokens stay intact and Atomic retries automatically; run `/mcp reconnect <server>` after the authorization server recovers. Atomic prompts you to sign in again only when the server rejects or revokes credentials.
 - **Issuer mismatch:** Verify the authorization server's metadata and callback configuration before retrying instead of bypassing issuer validation.
-- **Authorization server changed:** The MCP server names another authorization server than the one that issued your sign-in. See [Sign in again after the authorization server changes](#sign-in-again-after-the-authorization-server-changes).
+- **`Sign in to MCP server "NAME" again`:** The MCP server names another authorization server than the one that issued your sign-in, or an older version of Atomic saved the sign-in. See [Sign in again after the authorization server changes](#sign-in-again-after-the-authorization-server-changes).
 - **`Refusing to use OAuth endpoint`:** The authorization server uses HTTP on a host other than this machine. Ask the server's owner for an HTTPS endpoint, or set `oauth.authServerMetadataUrl` to an HTTPS metadata document.
 - **Slow tool calls:** Increase `timeout` (in seconds). Server progress notifications reset this inactivity timer.
 

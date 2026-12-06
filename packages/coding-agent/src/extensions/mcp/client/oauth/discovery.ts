@@ -6,7 +6,7 @@
 
 import type { McpFetch } from "../auth-provider.js";
 import { LATEST_PROTOCOL_VERSION } from "../protocol/types.js";
-import { OAuthInsecureEndpointError, OAuthIssuerMismatchError } from "./errors.js";
+import { OAuthInsecureEndpointError, OAuthIssuerMismatchError, OAuthRedirectRefusedError } from "./errors.js";
 import { redactUrlForDisplay, scrubFetchError } from "./redact.js";
 import {
 	type AuthorizationServerMetadata,
@@ -80,19 +80,37 @@ export function parseWwwAuthenticate(header: string | null): OAuthChallenge {
 	};
 }
 
+const MAX_METADATA_REDIRECTS = 5;
+
+/**
+ * Metadata decides where credentials go, so redirects are followed only within the origin asked, which
+ * keeps every hop on its scheme, host, and port.
+ */
 async function fetchMetadata(
 	url: URL,
 	fetch: McpFetch,
 	protocolVersion: string,
 	signal: AbortSignal | undefined,
 ): Promise<Response> {
-	try {
-		return await fetch(url, {
-			headers: { Accept: "application/json", "MCP-Protocol-Version": protocolVersion },
-			signal,
-		});
-	} catch (error) {
-		throw scrubFetchError(error, [url.password || undefined]);
+	let current = url;
+	for (let redirects = 0; ; redirects++) {
+		let response: Response;
+		try {
+			response = await fetch(current, {
+				headers: { Accept: "application/json", "MCP-Protocol-Version": protocolVersion },
+				redirect: "manual",
+				signal,
+			});
+		} catch (error) {
+			throw scrubFetchError(error, [current.password || undefined]);
+		}
+		const location = response.headers.get("location");
+		if (response.status < 300 || response.status >= 400 || !location) return response;
+		discard(response);
+		const next = URL.canParse(location, current.href) ? new URL(location, current) : undefined;
+		if (!next || next.origin !== url.origin || redirects >= MAX_METADATA_REDIRECTS)
+			throw new OAuthRedirectRefusedError(current.href, next?.href, "metadata");
+		current = next;
 	}
 }
 

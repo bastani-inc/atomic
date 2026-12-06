@@ -7,9 +7,10 @@ import { FileAuthStorageBackend } from "../../src/core/auth-storage.ts";
 import { runMcpCommand } from "../../src/extensions/mcp/cli.ts";
 import { McpClient, StreamableHttpTransport } from "../../src/extensions/mcp/client/index.js";
 import {
-	McpOAuthAuthorizationRequiredError,
 	OAuthAuthorizationServerChangedError,
+	OAuthCredentialsDiscardedError,
 	OAuthRedirectRefusedError,
+	UNRECORDED_ISSUER_REASON,
 } from "../../src/extensions/mcp/client/oauth/index.js";
 import {
 	createMcpAuthProvider,
@@ -174,7 +175,12 @@ describe("MCP OAuth credentials stay with the authorization server that issued t
 		assert.equal(stored?.issuedBy, undefined);
 
 		// Every later connection reports the change instead of trying again.
-		await assert.rejects(connect(first.url, store), OAuthAuthorizationServerChangedError);
+		const later = await connect(first.url, store).then(
+			() => assert.fail("the connection should still need a new sign-in"),
+			(error: unknown) => error,
+		);
+		assert.ok(later instanceof OAuthCredentialsDiscardedError);
+		assert.equal(later.reason, error.reason);
 		assert.equal(second.requests.length, 2);
 	});
 
@@ -213,52 +219,27 @@ describe("MCP OAuth credentials stay with the authorization server that issued t
 			(error: unknown) => error,
 		);
 		assert.ok(error instanceof OAuthRedirectRefusedError);
-		assert.equal(error.location, `${second.origin}/token`);
+		assert.equal(error.redirectOrigin, second.origin);
 		assert.deepEqual(second.requests, []);
 		assert.deepEqual(leaked(), []);
 		assert.equal(credentials.tokens("issues", first.url)?.refresh_token, "refresh-1");
 	});
 
-	it("takes credentials saved by an earlier version to come from the authorization server it discovered", async () => {
-		const { first, second, credentials, store, editStored, leaked } = await signedIn();
+	it("sends a sign-in saved by an earlier version to no authorization server, even its own (#7135)", async () => {
+		const { first, credentials, store, editStored, leaked } = await signedIn();
+		// What 0.10.31 saved: no record of the issuer, and a discovery that may be newer than the tokens.
 		editStored((state) => delete state.issuedBy);
-		first.expireAccessTokens();
-
-		// The same server: the refresh goes on, and records where the new tokens come from.
-		await (await connect(first.url, store)).close();
-		assert.deepEqual(first.refreshGrants, ["refresh-1"]);
-		const origin = new URL(first.url).origin;
-		assert.deepEqual((await store.load())?.issuedBy, {
-			issuer: origin,
-			tokenEndpoint: `${origin}/token`,
-			resource: first.url,
-		});
-
-		// Another server: nothing is sent.
-		editStored((state) => delete state.issuedBy);
-		first.expireAccessTokens();
-		first.challengeWith(second.resourceMetadataUrl);
-		await assert.rejects(connect(first.url, store), OAuthAuthorizationServerChangedError);
-		assert.deepEqual(leaked(), []);
-		assert.deepEqual(first.refreshGrants, ["refresh-1"]);
-		assert.equal(credentials.tokens("issues", first.url), undefined);
-	});
-
-	it("discards credentials that do not say where they come from", async () => {
-		const { first, credentials, store, editStored } = await signedIn();
-		editStored((state) => {
-			delete state.issuedBy;
-			delete state.discovery;
-		});
 		first.expireAccessTokens();
 
 		const error = await connect(first.url, store).then(
 			() => assert.fail("the connection should need a new sign-in"),
 			(error: unknown) => error,
 		);
-		assert.ok(error instanceof McpOAuthAuthorizationRequiredError);
+		assert.ok(error instanceof OAuthCredentialsDiscardedError);
 		assert.ok(!(error instanceof OAuthAuthorizationServerChangedError));
+		assert.equal(error.reason, UNRECORDED_ISSUER_REASON);
 		assert.deepEqual(first.refreshGrants, []);
+		assert.deepEqual(leaked(), []);
 		assert.equal(credentials.tokens("issues", first.url), undefined);
 	});
 
@@ -312,6 +293,69 @@ describe("MCP OAuth credentials stay with the authorization server that issued t
 		assert.equal(opened.length, 1, "the sign-in opened the browser instead of reporting success");
 		assert.deepEqual(first.refreshGrants, []);
 		assert.equal(credentials.tokens("issues", first.url)?.refresh_token, "refresh-2");
+	});
+
+	it("asks once to sign in again to a server signed in with 0.10.31, then refreshes as before (#7135)", async () => {
+		const server = await startOAuthMcpServer();
+		cleanups.push(server.close);
+		const agentDir = mkdtempSync(join(tmpdir(), "atomic-mcp-upgrade-"));
+		cleanups.push(() => rmSync(agentDir, { recursive: true, force: true }));
+		writeFileSync(join(agentDir, "mcp.json"), JSON.stringify({ mcpServers: { issues: { url: server.url } } }));
+		const authFile = join(agentDir, "mcp-auth.json");
+		const run = async (args: string[]) => {
+			const output: string[] = [];
+			const exitCode = await runMcpCommand(args, {
+				cwd: agentDir,
+				agentDir,
+				credentials: new McpOAuthCredentialStore(new FileAuthStorageBackend(authFile), agentDir),
+				openUrl: (url) => void fetch(url),
+				log: (line) => output.push(line),
+				error: (line) => output.push(line),
+			});
+			return { exitCode, output: output.join("\n") };
+		};
+		assert.equal((await run(["login", "issues"])).exitCode, 0);
+		// Rewrite the saved sign-in as 0.10.31 wrote it: the same fields, without `issuedBy`.
+		const states = JSON.parse(readFileSync(authFile, "utf8")) as Record<string, Record<string, unknown>>;
+		for (const state of Object.values(states)) delete state.issuedBy;
+		writeFileSync(authFile, JSON.stringify(states));
+		assert.deepEqual(Object.keys(Object.values(states)[0]).sort(), [
+			"clientInformation",
+			"discovery",
+			"serverUrl",
+			"tokens",
+			"tokensExpireAt",
+		]);
+
+		// The saved access token keeps working until it needs a refresh.
+		assert.match((await run(["list"])).output, /issues: connected, 1 tool/);
+		server.expireAccessTokens();
+		const message = `Sign in to MCP server "issues" again: ${UNRECORDED_ISSUER_REASON}.`;
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const list = await run(["list"]);
+			assert.equal(list.exitCode, 1);
+			assert.match(list.output, /issues: needs sign-in/);
+			assert.ok(list.output.includes(message), list.output);
+		}
+		// The old refresh token went nowhere, and asking again didn't retry it.
+		assert.deepEqual(server.refreshGrants, []);
+
+		const login = await run(["login", "issues"]);
+		assert.ok(login.output.includes(message), login.output);
+		assert.match(login.output, /Signed in to MCP server "issues" \(1 tools\)\.$/);
+		const origin = new URL(server.url).origin;
+		const saved = JSON.parse(readFileSync(authFile, "utf8")) as Record<string, { issuedBy?: unknown }>;
+		assert.deepEqual(Object.values(saved)[0].issuedBy, {
+			issuer: origin,
+			tokenEndpoint: `${origin}/token`,
+			resource: server.url,
+		});
+
+		// From now on a refresh needs no sign-in.
+		server.expireAccessTokens();
+		const list = await run(["list"]);
+		assert.match(list.output, /issues: connected, 1 tool/);
+		assert.deepEqual(server.refreshGrants, ["refresh-2"]);
 	});
 
 	it("names the old and new authorization servers in atomic mcp list and login", async () => {
