@@ -33,7 +33,7 @@ Commands get the following definitions from your startup files:
 Commands don't get the following:
 
 - **Atomic's own variables and per-shell variables:** variables that start with `ATOMIC_` or `PI_` keep Atomic's values. Variables that describe one interactive shell, such as `PWD`, `SHLVL`, `PS1`, `PROMPT_COMMAND`, `HISTFILE`, `COLUMNS`, and `TERM`, keep the command's values.
-- **Model provider credentials:** variables such as `OPENAI_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `HF_TOKEN`, or `AWS_SECRET_ACCESS_KEY` that your startup files export. A command has only the ones Atomic itself started with.
+- **Model provider credentials:** variables with the names model providers' credentials use, such as `OPENAI_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `HF_TOKEN`, `AWS_SECRET_ACCESS_KEY`, or `AWS_WEB_IDENTITY_TOKEN_FILE`, that your startup files export. A command has only the ones Atomic itself started with. Atomic matches these by name, so a key that a custom provider reads from a variable with another name is carried like any other variable.
 - **Shell variables that aren't exported:** a variable that a startup file sets without `export`, or that a PowerShell profile sets with `$script:` or `$global:`, stays in your terminal. A function that reads one sees it empty.
 - **Prompt and editing setup:** prompts, completions, key bindings, and history settings.
 

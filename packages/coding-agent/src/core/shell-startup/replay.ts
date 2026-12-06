@@ -284,7 +284,7 @@ function isBashFunctionNameForZsh(name: string): boolean {
 }
 
 /** Whether a zsh function gets a bash function that runs it in zsh. */
-export function isTrampolinedZshFunction(fn: ShellFunction): boolean {
+function isTrampolinedZshFunction(fn: ShellFunction): boolean {
 	return isBashFunctionNameForZsh(fn.name) && !isUnloadedCompletionFunction(fn.name, fn.definition);
 }
 
@@ -336,7 +336,7 @@ export function translateZshAlias(name: string, value: string, context?: ZshAlia
  * `~/.bashrc` put first would lose to Git's copy. This line moves each recorded entry the command's PATH has back to
  * the front, in the recorded order; an entry the command's PATH lacks stays out.
  */
-export function pathOrderLine(posixPath: string): string {
+function pathOrderLine(posixPath: string): string {
 	const entries = posixPath
 		.split(":")
 		.filter((entry) => entry !== "")

@@ -103,7 +103,7 @@ function executableName(path: string): string {
  * of the user's login shell (`$SHELL`) when it is bash or zsh, and the running bash's own otherwise. A shell started
  * through the legacy WSL launcher, or one that is neither bash nor zsh, gets none.
  */
-export async function resolveShellStartupTarget(
+async function resolveShellStartupTarget(
 	tool: "bash" | "powershell",
 	shellPath?: string,
 ): Promise<ShellStartupTarget | undefined> {
@@ -471,14 +471,15 @@ const KEPT_VARIABLES = new Set(
 );
 
 /**
- * The names model providers read their credentials from (`OPENAI_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `HF_TOKEN`, AWS
- * keys). A command never gets such a value from the startup files: it has only what Atomic itself started with.
+ * Credential names that model providers' built-in lookup reads (`OPENAI_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `HF_TOKEN`,
+ * AWS keys and identity token files), matched by name. A command never takes a variable with such a name from the
+ * startup files. A custom provider that reads its key from another variable name is not recognized here.
  */
 const PROVIDER_CREDENTIAL =
-	/(?:_API_KEY|_AUTH_TOKEN|_OAUTH_TOKEN)$|^(?:HF_TOKEN|COPILOT_GITHUB_TOKEN|GOOGLE_APPLICATION_CREDENTIALS|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|AWS_BEARER_TOKEN_BEDROCK)$/i;
+	/(?:_API_KEY|_AUTH_TOKEN|_OAUTH_TOKEN|_IDENTITY_TOKEN_FILE|_AUTHORIZATION_TOKEN)$|^(?:HF_TOKEN|COPILOT_GITHUB_TOKEN|GOOGLE_APPLICATION_CREDENTIALS|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|AWS_BEARER_TOKEN_BEDROCK)$/i;
 
 /** Whether a command takes `name` as the startup files left it. */
-export function takesStartupVariable(name: string): boolean {
+function takesStartupVariable(name: string): boolean {
 	const lower = name.toLowerCase();
 	return (
 		!KEPT_VARIABLES.has(lower) &&

@@ -199,7 +199,7 @@ export class ShellCaptureFormatError extends Error {}
  * Read `alias -p` output: `alias [-- ]NAME='VALUE'` per alias, where VALUE is single-quoted and a `'` inside it is
  * written `'\''`. A value may span lines.
  */
-export function parseBashAliasListing(text: string): ShellAlias[] {
+function parseBashAliasListing(text: string): ShellAlias[] {
 	const aliases: ShellAlias[] = [];
 	let at = 0;
 	while (at < text.length) {

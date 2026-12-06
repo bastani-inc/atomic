@@ -59,7 +59,7 @@ const LAUNCHERS = new Set([
 const LAUNCHER_ARGUMENT = /^(?:-.*|\d+(?:\.\d+)?[smhd]?|[A-Za-z_][A-Za-z0-9_]*=.*)$/;
 
 /** The words a command line hands to one of {@link LAUNCHERS} as the program to run. */
-export function launchedCommandNames(command: string): string[] {
+function launchedCommandNames(command: string): string[] {
 	const words = command.split(/[\s;|&()]+/).map((word) => word.replace(/^['"]|['"]$/g, ""));
 	const names: string[] = [];
 	for (let index = 0; index < words.length; index++) {
@@ -84,7 +84,7 @@ export function aliasForDisplay(alias: { readonly name: string; readonly value: 
 }
 
 /** The names a failed command's output says could not be found, in order, without repeats. */
-export function missingCommandNames(output: string, powershell: boolean): string[] {
+function missingCommandNames(output: string, powershell: boolean): string[] {
 	const names: string[] = [];
 	const patterns = powershell ? [POWERSHELL_NOT_FOUND] : NOT_FOUND_PATTERNS;
 	for (const rawLine of output.split("\n")) {
