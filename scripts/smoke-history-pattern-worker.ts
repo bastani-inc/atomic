@@ -34,6 +34,8 @@ const MATCH = `history://sessions/${SESSION_ID}:${ENTRIES}: code 1234567q`;
 const BASE = Date.parse("2026-11-01T00:00:00.000Z");
 const STORAGE = resolve(import.meta.dirname, "..", "packages/coding-agent/src/core/storage");
 const SAMPLE_MS = 20;
+/** The most history calls the engine check makes, following each call's continue URL, before it gives up. */
+const MAX_SEARCH_CALLS = 20;
 const TIMEOUT_MS = 120_000;
 /** Importing the session writes about 30 MB into a new store; well under a minute anywhere. */
 const IMPORT_TIMEOUT_MS = 60_000;
@@ -141,16 +143,28 @@ export default function (atomic) {
 		try {
 			const mainBefore = process.threadCpuUsage();
 			const processBefore = process.cpuUsage();
-			const text = await ctx.internalResourceRouter.search(${JSON.stringify(`history://sessions/${SESSION_ID}`)}, {
-				pattern: ${JSON.stringify(PATTERN)},
-				ignoreCase: false,
-				literal: false,
-				contextBefore: 0,
-				contextAfter: 0,
-			});
+			const started = performance.now();
+			// A call stops at its time budget with a continue URL, as a slower machine's does: follow it, as a model would.
+			let url = ${JSON.stringify(`history://sessions/${SESSION_ID}`)};
+			let text = "";
+			let calls = 0;
+			while (url !== undefined && calls < ${MAX_SEARCH_CALLS}) {
+				calls++;
+				const page = String(
+					await ctx.internalResourceRouter.search(url, {
+						pattern: ${JSON.stringify(PATTERN)},
+						ignoreCase: false,
+						literal: false,
+						contextBefore: 0,
+						contextAfter: 0,
+					}),
+				);
+				text += page + "\\n";
+				url = /continue with (history:\\/\\/\\S+?)[\\]\\s]/.exec(page)?.[1];
+			}
 			const mainMs = ms(process.threadCpuUsage(mainBefore));
 			const processMs = ms(process.cpuUsage(processBefore));
-			write({ text: String(text), mainMs, otherMs: processMs - mainMs });
+			write({ text, mainMs, otherMs: processMs - mainMs, calls, wallMs: performance.now() - started });
 		} catch (error) {
 			write({ error: String(error?.stack ?? error) });
 		}
@@ -268,7 +282,9 @@ async function searchInEngine(
 	writeFileSync(join(extensions, "pattern-worker-smoke.js"), searchExtension(resultFile));
 	const child = spawn(binary, ["--mode", "rpc"], { cwd: dir, env, stdio: ["pipe", "pipe", "pipe"] });
 	const output = collectOutput(child);
-	const result = (): { text?: string; error?: string; mainMs?: number; otherMs?: number } | undefined =>
+	const result = ():
+		| { text?: string; error?: string; mainMs?: number; otherMs?: number; calls?: number; wallMs?: number }
+		| undefined =>
 		existsSync(resultFile) ? JSON.parse(readFileSync(resultFile, "utf8").split("\n")[0]!) : undefined;
 	// The engine ends once its input does, after its session's handlers have run.
 	const waiter = setInterval(() => {
@@ -285,6 +301,7 @@ async function searchInEngine(
 		const ended = timedOut ? `did not end within ${TIMEOUT_MS} ms` : `exited ${code}`;
 		throw new Error(`The engine found the match, but ${ended} once its input ended:\n${output()}`);
 	}
+	console.log(`A search in the engine: ${done.calls} history calls in ${Math.round(done.wallMs!)} ms.`);
 	return { mainMs: done.mainMs!, otherMs: done.otherMs! };
 }
 
