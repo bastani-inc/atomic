@@ -324,7 +324,8 @@ const NO_RECORD_WHILE_ATTACHED =
 /**
  * The refusal of an explicit restore over the worktree at `mountPoint` when Atomic can't compare its files with what
  * it recorded (`why`): nothing tells unsaved edits from none, so nothing is restored unless the caller forces it. It
- * names the command that forces what was `asked` on that folder: the head, a generation or snapshot, or a rollback to one.
+ * names the command that forces what was `asked` on that folder: the head, a generation or snapshot, or a rollback to
+ * one, and says when the refusal mounted the worktree again from its image at `mountedAgainFrom`.
  */
 export function unconfirmedWorktreeError(
 	mountPoint: string,
@@ -332,6 +333,7 @@ export function unconfirmedWorktreeError(
 	generation: number,
 	why: string,
 	asked: { readonly rollback?: boolean; readonly generation?: number; readonly snapshotId?: string },
+	mountedAgainFrom?: string,
 ): SnapshotError {
 	const target =
 		asked.snapshotId !== undefined
@@ -351,7 +353,10 @@ export function unconfirmedWorktreeError(
 	return new SnapshotError({
 		code: "chain-conflict",
 		message:
-			`"${mountPoint}" holds a worktree of chain "${chain}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ${why} Nothing was restored. ` +
+			`"${mountPoint}" holds a worktree of chain "${chain}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ${why} Nothing was restored` +
+			(mountedAgainFrom === undefined
+				? ". "
+				: `; the worktree is mounted again from its image "${mountedAgainFrom}", with any changes it holds. `) +
 			"To keep any changes, save them first (`atomic snapshots save`, or `atomic snapshots fork --new-chain` when the chain's head has moved on); " +
 			`then, or right away to discard them, restore generation ${generation} with \`${forced}\` (force: true).`,
 		retryable: false,
@@ -1139,13 +1144,10 @@ async function restoreSnapshotAttempt(
 					}
 				}
 			}
-			if (hasUnsavedLocalEdits && hostCantTell !== undefined && options.allowOverwrite !== false) {
-				throw unconfirmedWorktreeError(mountPoint, chain, targetGenNumber, hostCantTell, options);
-			}
 			if (hasUnsavedLocalEdits) {
 				// The worktree's own image, detached (as by a save stopped while it was detached) while the chain moved on:
-				// an explicit restore mounts it again with its unsaved changes before refusing, as when the head hasn't
-				// moved, so the folder is the worktree again and a fork onto a new chain can save them.
+				// an explicit restore mounts it again with its unsaved changes, or what it may hold, before refusing, as when
+				// the head hasn't moved, so the folder is the worktree again and a save or a fork onto a new chain can keep them.
 				let mountedAgain = false;
 				if (
 					options.allowOverwrite !== false &&
@@ -1165,6 +1167,16 @@ async function restoreSnapshotAttempt(
 						signal: options.signal,
 					});
 					mountedAgain = true;
+				}
+				if (hostCantTell !== undefined && options.allowOverwrite !== false) {
+					throw unconfirmedWorktreeError(
+						mountPoint,
+						chain,
+						targetGenNumber,
+						hostCantTell,
+						options,
+						mountedAgain ? targetImagePath : undefined,
+					);
 				}
 				const headMoved =
 					localMarker?.chain === chain && localMarker.generation !== headState.head.generation

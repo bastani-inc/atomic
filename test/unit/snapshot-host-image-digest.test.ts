@@ -6,6 +6,7 @@ import { readBackingFileStamp } from "../../packages/coding-agent/src/core/snaps
 import {
 	initSnapshotWorktree,
 	isSnapshotError,
+	quoteShellWord,
 	readChainMarker,
 	resolveWorktreeStateDir,
 	restoreSnapshot,
@@ -110,9 +111,18 @@ describe("an image a host owns, replaced by a restore", () => {
 
 		await assert.rejects(
 			restoreSnapshot({ cwd: env.mountB, chain: CHAIN, ...env.common }),
-			(error) => isSnapshotError(error) && error.code === "chain-conflict",
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "chain-conflict" &&
+				error.message ===
+					`"${env.mountB}" holds a worktree of chain "${CHAIN}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ` +
+						"its host gives no content digest for its image (the mount controller's `imageDigest`, or the mount helper's `image-digest`, gave none). " +
+						`Nothing was restored; the worktree is mounted again from its image "${env.imageB}", with any changes it holds. ` +
+						"To keep any changes, save them first (`atomic snapshots save`, or `atomic snapshots fork --new-chain` when the chain's head has moved on); " +
+						`then, or right away to discard them, restore generation 2 with \`atomic snapshots restore --into ${quoteShellWord(env.mountB)} --force\` (force: true).`,
 		);
 		assert.deepEqual(readFileSync(env.imageB), before);
+		assert.equal(env.mock.mounted.get(env.mountB), env.imageB, "the refusal mounted the worktree again");
 
 		const forced = await restoreSnapshot({ cwd: env.mountB, chain: CHAIN, force: true, ...env.common });
 		assert.equal(forced.status, "restored");
