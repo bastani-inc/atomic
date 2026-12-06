@@ -1500,6 +1500,53 @@ describe("agentLoop with AgentMessage", () => {
 		expect(steeringPolls).toBe(3);
 	});
 
+	it("takes steering queued while a request is prepared into that request, prepared again (H-198)", async () => {
+		const queued: AgentMessage[] = [];
+		const lateSteering = createUserMessage("late steering");
+		const requests: AgentMessage[][] = [];
+		const takenBefore: number[] = [];
+		let requestPreparations = 0;
+		const config: AgentLoopConfig = {
+			model: createModel(),
+			convertToLlm: identityConverter,
+			getSteeringMessages: async () => queued.splice(0),
+			getSteeringMessagesBeforeRequest: async (taken) => {
+				takenBefore.push(taken);
+				return queued.splice(0);
+			},
+			prepareRequest: () => {
+				requestPreparations++;
+				// The steer is accepted after this request's context was built, before it is sent.
+				if (requestPreparations === 1) queued.push(lateSteering);
+			},
+		};
+
+		const stream = agentLoop(
+			[createUserMessage("run")],
+			{ messages: [], tools: [] },
+			config,
+			undefined,
+			(_model, context) => {
+				requests.push([...context.messages]);
+				const response = createAssistantMessageEventStream();
+				queueMicrotask(() => {
+					response.push({
+						type: "done",
+						reason: "stop",
+						message: createAssistantMessage([{ type: "text", text: "done" }]),
+					});
+				});
+				return response;
+			},
+		);
+		await stream.result();
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0]!.filter((message) => message === lateSteering)).toHaveLength(1);
+		expect(requestPreparations).toBe(2);
+		expect(takenBefore).toEqual([0, 1]);
+	});
+
 	it("should use prepareNextTurn snapshot before continuing", async () => {
 		const toolSchema = obj({ value: str() });
 		const tool: AgentTool<typeof toolSchema, { value: string }> = {
