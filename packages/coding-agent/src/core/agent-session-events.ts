@@ -68,7 +68,7 @@ import { emitSessionShutdownEvent } from "./extensions/runner.ts";
 import { STALE_EXTENSION_CONTEXT_MESSAGE } from "./extensions/stale-context.ts";
 import { TRANSPILE_CACHE_WRITE_WAIT_MS, transpileCacheWritesSettled } from "./extensions/transpile-cache-writes.js";
 import type { SessionShutdownEvent } from "./extensions/types.ts";
-import { hostNoticeForEvent } from "./host-notices.js";
+import { hostNoticeForEvent, isNoticeShownWithoutStoring } from "./host-notices.js";
 import type { StageAdmittedCustomMessage } from "./messages.ts";
 import { normalizeMessageContent } from "./messages.ts";
 import { normalizeModelFailureSignal } from "./model-fallback-failures.ts";
@@ -146,7 +146,7 @@ export function _emit(this: AgentSession, event: AgentSessionEvent): void {
 	if (status !== undefined) this._retryStatus = status ?? undefined;
 	observeToolExecutionTiming(this, event);
 	const notice = hostNoticeForEvent(event, this._compactionReason);
-	if (notice && !this._disposed && !sessionGenerationClosing.has(this)) {
+	if (notice && !this._disposed && !sessionGenerationClosing.has(this) && !isNoticeShownWithoutStoring(event)) {
 		// Capture the branch position before listeners run. The event, not this best-effort record,
 		// owns the live line; persistence, subsequent prompts and model decisions never await it. Closing does.
 		const manager = this.sessionManager;
