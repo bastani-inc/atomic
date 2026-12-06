@@ -330,6 +330,39 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		assert.deepEqual(await lockFolderEntries(root), []);
 	});
 
+	it("says plainly that nothing was deleted when the store rejects the delete check, and keeps the store's answer out of the error", async () => {
+		const root = join(tempDir, "store");
+		const store = new LocalSnapshotObjectStore(root);
+		const { orphanKey } = await seedLiveAndOrphan(root, store);
+		const deleteMany = store.deleteMany.bind(store);
+		// A store that refuses the condition itself, answering with its own text.
+		store.deleteMany = async (targets, options) => {
+			const conditioned = targets.filter((target) => typeof target !== "string" && target.ifUnmodifiedSince);
+			if (conditioned.length === 0) return deleteMany(targets, options);
+			return {
+				deleted: [],
+				skippedPrecondition: [],
+				failed: conditioned.map((target) => ({
+					key: typeof target === "string" ? target : target.key,
+					code: "request-rejected",
+					message: "NotImplemented: x-amz-if-match-last-modified-time from 203.0.113.7",
+				})),
+			};
+		};
+
+		const refusal = await collectSnapshotStoreGarbage(store, { graceSeconds: 3600 }).then(
+			() => assert.fail("collection should refuse"),
+			(err: unknown) => err,
+		);
+
+		assert.ok(refusal instanceof SnapshotStoreError);
+		assert.equal(refusal.code, "conditional-delete-unsupported");
+		assert.match(refusal.summary, /^Nothing was deleted: /u);
+		assert.doesNotMatch(`${refusal.message} ${refusal.hint}`, /NotImplemented|203\.0\.113\.7/u);
+		assert.match(String((refusal.cause as Error | undefined)?.message), /rejected a delete conditioned/u);
+		assert.ok(await store.head(orphanKey), "the refusal deletes nothing");
+	});
+
 	it("collects while saves may run on a store that refuses a delete after a re-stamp, and a dry run writes nothing", async () => {
 		const root = join(tempDir, "store");
 		const store = new LocalSnapshotObjectStore(root);
