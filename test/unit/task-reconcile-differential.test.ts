@@ -13,6 +13,7 @@ import { afterEach, test, vi } from "vitest";
 import type * as C from "../../packages/coding-agent/src/core/tasks/contracts.js";
 import {
 	type FakeRunnerContext,
+	type OwnerLease,
 	type TaskLease,
 	TaskSupervisor,
 	taskHostStateSizesForTesting,
@@ -30,6 +31,19 @@ function value<T, E>(result: C.Result<T, E>): T {
 	assert.equal(result.ok, true, result.ok ? undefined : JSON.stringify(result.error));
 	if (!result.ok) throw new Error("refused");
 	return result.value;
+}
+
+/**
+ * Closes the owner, which disposes its watchers and takes it off the open owners whose settings set the command slots,
+ * so nothing of one run reaches the next or a later test. Answers why it could not, or undefined.
+ */
+async function closeOwner(supervisor: TaskSupervisor, owner: OwnerLease): Promise<unknown> {
+	try {
+		const closed = await supervisor.closeTaskOwner(owner, "session-close");
+		return closed.ok ? undefined : closed.error;
+	} catch (error) {
+		return error;
+	}
 }
 
 function seeded(seed: number): () => number {
@@ -90,6 +104,7 @@ async function walk(clock: Clock): Promise<string[]> {
 	const owner = value(supervisor.openTaskOwner(host, scope));
 	const running = new Set<number>();
 	const views: string[] = [];
+	let closeFailure: unknown;
 	try {
 		for (let step = 0; step < STEPS; step++) {
 			const roll = random();
@@ -145,8 +160,11 @@ async function walk(clock: Clock): Promise<string[]> {
 	} finally {
 		for (const finish of finishers) finish();
 		await turns(4);
+		// Before the clock is restored: the next run starts with no owner of this one left open.
+		closeFailure = await closeOwner(supervisor, owner);
 		vi.restoreAllMocks();
 	}
+	assert.equal(closeFailure, undefined, "the owner closed");
 	return views;
 }
 
@@ -191,26 +209,34 @@ test.runIf(process.platform !== "win32")(
 			},
 		});
 		const owner = value(supervisor.openTaskOwner(host, scope));
-		const launched = await Promise.all(
-			Array.from({ length: COMMANDS }, (_, index) =>
-				supervisor.startCommandTask(
-					owner,
-					{ kind: "command", command: index % 3 === 0 ? "sleep 0.02" : "true", terminal: { kind: "pipe" } },
-					randomUUID() as C.OperationId,
+		let closeFailure: unknown;
+		try {
+			const launched = await Promise.all(
+				Array.from({ length: COMMANDS }, (_, index) =>
+					supervisor.startCommandTask(
+						owner,
+						{ kind: "command", command: index % 3 === 0 ? "sleep 0.02" : "true", terminal: { kind: "pipe" } },
+						randomUUID() as C.OperationId,
+					),
 				),
-			),
-		);
-		for (const [index, started] of launched.entries())
-			if (index % 5 === 0) void supervisor.cancelTask(value(started), "user").catch(() => undefined);
-		const deadline = Date.now() + 30_000;
-		while ((settled.length < COMMANDS || permits.held > 0) && Date.now() < deadline) {
-			supervisor.reportSettledTasks(owner);
-			await new Promise((resolve) => setTimeout(resolve, 10));
+			);
+			for (const [index, started] of launched.entries())
+				if (index % 5 === 0) void supervisor.cancelTask(value(started), "user").catch(() => undefined);
+			const deadline = Date.now() + 30_000;
+			while ((settled.length < COMMANDS || permits.held > 0) && Date.now() < deadline) {
+				supervisor.reportSettledTasks(owner);
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			}
+			assert.equal(settled.length, COMMANDS, "every command got a slot, ran and settled");
+			assert.equal(new Set(settled).size, COMMANDS, "each settlement was reported once");
+			assert.equal(permits.held, 0, "every process permit was given back");
+			assert.equal(taskHostStateSizesForTesting(owner).permits, 0);
+		} finally {
+			// Stops any command still running, and takes the owner's two-slot limit off the process's command slots.
+			closeFailure = await closeOwner(supervisor, owner);
+			vi.restoreAllMocks();
 		}
-		assert.equal(settled.length, COMMANDS, "every command got a slot, ran and settled");
-		assert.equal(new Set(settled).size, COMMANDS, "each settlement was reported once");
-		assert.equal(permits.held, 0, "every process permit was given back");
-		assert.equal(taskHostStateSizesForTesting(owner).permits, 0);
+		assert.equal(closeFailure, undefined, "the owner closed");
 	},
 	60_000,
 );
