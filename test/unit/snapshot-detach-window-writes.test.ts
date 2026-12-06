@@ -397,6 +397,29 @@ describe("files written into a worktree's folder while a save has its image deta
 		},
 	);
 
+	test.runIf(process.platform === "linux")(
+		"the same name written again on a later look is kept under its own folder, never over the first one",
+		async () => {
+			const w = worktree({
+				beforeMount: (mount) => {
+					if (mount !== 2) return;
+					writeAsRoot(w.mountPoint, "notes.md", "second, with an older time");
+					utimesSync(join(w.mountPoint, "notes.md"), new Date(0), new Date(0));
+				},
+			});
+			await w.mount();
+			const outcome = await saveDetaching(w, () => writeAsRoot(w.mountPoint, "notes.md", "first"));
+
+			assert.equal(readFileSync(join(w.mountPoint, "notes.md"), "utf8"), "first");
+			const keptIn = outcome.writtenWhileDetached?.keptIn;
+			assert.ok(keptIn, "the second copy is reported");
+			assert.deepEqual(keptIn.entries, ["2/notes.md"]);
+			assert.equal(readFileSync(join(keptIn.folder, "2", "notes.md"), "utf8"), "second, with an older time");
+			assert.equal(statSync(keptIn.folder).mode & 0o777, 0o700, "only this user can use the side folder");
+			assert.deepEqual(w.hidden(), []);
+		},
+	);
+
 	test("a controller that can't say whether the image is mounted touches nothing in the folder", async () => {
 		const w = worktree();
 		await w.mount();
