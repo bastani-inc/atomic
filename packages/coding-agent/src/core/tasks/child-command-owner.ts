@@ -1,3 +1,4 @@
+import { storeSessionKey } from "../session-in-process-writers.ts";
 import type { SessionManager } from "../session-manager.ts";
 import type { SessionStore } from "../storage/session/types.js";
 import type { SupervisedCommandOwner } from "../tools/bash-pty-native.js";
@@ -38,6 +39,8 @@ export interface ChildNoticeLocation {
 	readonly live?: ChildNoticeSession;
 	readonly store?: SessionStore;
 	readonly file?: string;
+	/** The session by its store and id (`storeSessionKey`), which an open through its store names it by. */
+	readonly storeKey?: string;
 }
 
 /** Live delivery into the child that launched a shell task, while that child still runs. */
@@ -88,7 +91,10 @@ class ChildCommandTaskRoutes {
 	 * Where each child's session was when it was last bound, its store and the file it is kept in if it has one of its
 	 * own, so its records are found there once it closed.
 	 */
-	private readonly locations = new Map<string, { readonly store: WeakRef<SessionStore>; readonly file?: string }>();
+	private readonly locations = new Map<
+		string,
+		{ readonly store: WeakRef<SessionStore>; readonly file?: string; readonly storeKey: string }
+	>();
 	/** The child sessions whose saved notice records were taken in, once per session opened. */
 	private readonly adopted = new WeakSet<ChildNoticeSession>();
 	/** Takes in the notice records a child's session saved, as it is bound. */
@@ -99,9 +105,11 @@ class ChildCommandTaskRoutes {
 		const records = route.records;
 		if (records !== undefined) {
 			const file = records.getSessionFile();
+			const store = records.getSessionStore();
 			this.locations.set(childId, {
-				store: new WeakRef(records.getSessionStore()),
+				store: new WeakRef(store),
 				...(file === undefined ? {} : { file }),
+				storeKey: storeSessionKey(store, childId),
 			});
 			if (!this.adopted.has(records)) {
 				this.adopted.add(records);
@@ -120,6 +128,7 @@ class ChildCommandTaskRoutes {
 			...(live === undefined ? {} : { live }),
 			...(store === undefined ? {} : { store }),
 			...(location?.file === undefined ? {} : { file: location.file }),
+			...(location === undefined ? {} : { storeKey: location.storeKey }),
 		};
 	}
 

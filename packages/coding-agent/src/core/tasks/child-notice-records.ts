@@ -9,13 +9,21 @@ import { MemorySessionStore } from "../storage/session/memory-session-store.js";
 import type { SessionStore } from "../storage/session/types.js";
 import type { NoticeRecords } from "./completion.js";
 
-/** Where a subagent's session is saved: in a store, or in a session file of its own. */
+/**
+ * Where a subagent's session is saved: in a store, or in a session file of its own. A session in a file of its own is
+ * also opened through its file's store, which `storeKey` names (`storeSessionKey`): a write waits for an open by either.
+ */
 export type ChildSessionLocation =
 	| { readonly store: SessionStore; readonly file?: undefined }
-	| { readonly file: string; readonly store?: undefined };
+	| { readonly file: string; readonly storeKey?: string; readonly store?: undefined };
 
 /** A closed session's file was deleted: like a session gone from its store, it takes nothing. */
 class SessionFileMissingError extends Error {}
+
+/** Whether `error` says a file is not there; any other failure to read it is not evidence that it was deleted. */
+function isMissing(error: unknown): boolean {
+	return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
+}
 
 /**
  * The notice records of the shells the subagent session `childId` launched in another session's task owner
@@ -35,21 +43,24 @@ export function childSessionNoticeRecords(
 	options: { readonly agentDir: string; readonly live?: NoticeRecords },
 ): NoticeRecords {
 	const { live } = options;
-	const key = location.store ? storeSessionKey(location.store, childId) : sessionFileKey(location.file);
+	// Every name the session is opened by, so a write waits for an open by any of them.
+	const keys = location.store
+		? [storeSessionKey(location.store, childId)]
+		: [sessionFileKey(location.file), ...(location.storeKey === undefined ? [] : [location.storeKey])];
 	/** A session file that was deleted is not written again, which would create it. */
 	const fileExists = async (): Promise<void> => {
 		if (location.file === undefined) return;
 		try {
 			await access(location.file);
-		} catch {
-			throw new SessionFileMissingError(location.file);
+		} catch (error) {
+			if (isMissing(error)) throw new SessionFileMissingError(location.file);
+			throw error;
 		}
 	};
-	/** Opens the closed session for one write. */
+	/** Opens the closed session for one write, never making a file that is gone. */
 	const openClosed = async (): Promise<SessionManager> => {
 		if (location.store) return openStoredSession(location.store, childId, undefined, { history: "tail" });
-		await fileExists();
-		return openStoredSessionFile(location.file, undefined, undefined, { history: "tail" });
+		return openStoredSessionFile(location.file, undefined, undefined, { history: "tail" }, false);
 	};
 	/** Runs `write` under the session's claim, which no other process holds while it runs the session. */
 	const claimed = async (write: () => Promise<void>): Promise<void> => {
@@ -76,13 +87,13 @@ export function childSessionNoticeRecords(
 				// A running session takes them through its own manager; no other process runs it meanwhile.
 				if (live !== undefined)
 					await writeInProcess(
-						[key],
+						keys,
 						() => append(live),
 						() => append(live),
 					);
 				else
 					await writeInProcess<SessionManager, void>(
-						[key],
+						keys,
 						(manager) =>
 							claimed(async () => {
 								await fileExists();

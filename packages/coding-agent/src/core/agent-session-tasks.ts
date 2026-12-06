@@ -380,9 +380,14 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
  * store and in no file of its own, which only an embedding's session manager makes, keeps them in this session.
  */
 function childNoticeRecords(session: AgentSession, host: AgentTaskHost, childId: string): NoticeRecords | undefined {
-	const { live, store, file } = childNoticeSession(host, childId);
+	const { live, store, file, storeKey } = childNoticeSession(host, childId);
 	const ownStore = session.sessionManager.getSessionStore();
-	const location = store === ownStore ? { store: ownStore } : file === undefined ? undefined : { file };
+	const location =
+		store === ownStore
+			? { store: ownStore }
+			: file === undefined
+				? undefined
+				: { file, ...(storeKey === undefined ? {} : { storeKey }) };
 	if (location === undefined) return undefined;
 	return childSessionNoticeRecords(location, childId, {
 		agentDir: session._storageAgentDir ?? getAgentDir(),

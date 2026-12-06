@@ -108,7 +108,10 @@ export async function writeInProcess<M extends object, T>(
 		}
 		const newest = keys
 			.flatMap((key) => held(key))
-			.reduce<Opened | undefined>((last, held) => (last === undefined || held.order > last.order ? held : last), undefined);
+			.reduce<Opened | undefined>(
+				(last, held) => (last === undefined || held.order > last.order ? held : last),
+				undefined,
+			);
 		const manager = newest?.manager.deref() as M | undefined;
 		const run = manager === undefined ? alone() : through(manager);
 		for (const key of keys) writing.set(key, run);

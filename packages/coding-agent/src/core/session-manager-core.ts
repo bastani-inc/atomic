@@ -295,7 +295,12 @@ async function readStoredSession(
 	};
 }
 
-async function openSessionFileWindow(path: string, cwd: string | undefined, options?: SessionOpenOptions) {
+async function openSessionFileWindow(
+	path: string,
+	cwd: string | undefined,
+	options?: SessionOpenOptions,
+	create = true,
+) {
 	const store = await JsonlSessionStore.open(dirname(path), { exactDirectory: true, scanExisting: false });
 	let id: string;
 	try {
@@ -303,6 +308,7 @@ async function openSessionFileWindow(path: string, cwd: string | undefined, opti
 	} catch (error) {
 		if (!(error instanceof StorageUnavailableError) || (error.cause as NodeJS.ErrnoException).code !== "ENOENT")
 			throw error;
+		if (!create) throw new SessionNotFoundError(path);
 		const { type: _type, ...header } = createSessionHeader(createSessionId(), resolvePath(cwd ?? process.cwd()));
 		await store.create(header, [], path);
 		id = header.id;
@@ -463,13 +469,15 @@ export let openStoredSession: (
 /**
  * {@link SessionManager.open} on a session file, without waiting for a write to the session that runs outside the
  * session's managers (see `writeInProcess`): only that write opens it this way. Like `open`, it creates the file when
- * there is none. Not re-exported by session-manager or the SDK.
+ * there is none, unless `create` is false: then a missing file rejects with `SessionNotFoundError`. Not re-exported by
+ * session-manager or the SDK.
  */
 export let openStoredSessionFile: (
 	path: string,
 	sessionDir?: string,
 	cwdOverride?: string,
 	options?: SessionOpenOptions,
+	create?: boolean,
 ) => Promise<SessionManager>;
 
 /** Private host/builtin bridge, not re-exported by session-manager or the SDK. */
@@ -3656,9 +3664,9 @@ export class SessionManager {
 	}
 
 	static {
-		openStoredSessionFile = async (path, sessionDir, cwdOverride, options) => {
+		openStoredSessionFile = async (path, sessionDir, cwdOverride, options, create = true) => {
 			const directory = sessionDir ?? dirname(path);
-			const { store, opened } = await openSessionFileWindow(path, cwdOverride, options);
+			const { store, opened } = await openSessionFileWindow(path, cwdOverride, options, create);
 			const manager = new SessionManager(store, cwdOverride ?? openedHeader(opened).cwd, directory);
 			manager.restoreOpened(opened, path);
 			return manager;
