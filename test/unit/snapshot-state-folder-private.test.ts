@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { chmodSync, chownSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -64,6 +64,42 @@ function refusalOf(error: unknown, folder: string): SnapshotError {
 
 const posix = process.platform !== "win32";
 
+/** Account and group entries from the local files, to find a private and a shared group for this user. */
+function localGroups(): { readonly privateGid?: number; readonly sharedGid?: number } {
+	if (!posix || typeof process.getuid !== "function" || typeof process.getgroups !== "function") return {};
+	try {
+		const rows = (file: string) =>
+			readFileSync(file, "utf8")
+				.split("\n")
+				.map((line) => line.split(":"))
+				.filter((fields) => fields.length >= 4);
+		const accounts = rows("/etc/passwd");
+		const groups = rows("/etc/group");
+		const uid = process.getuid();
+		const own = accounts.find((fields) => Number(fields[2]) === uid);
+		const name = own?.[0];
+		const members = (gid: number) =>
+			(groups.find((fields) => Number(fields[2]) === gid)?.[3] ?? "").split(",").filter((m) => m.trim() !== "");
+		const primaryOfOthers = (gid: number) =>
+			accounts.some((fields) => Number(fields[2]) !== uid && Number(fields[3]) === gid);
+		const primary = own ? Number(own[3]) : undefined;
+		const privateGid =
+			primary !== undefined &&
+			groups.some((fields) => Number(fields[2]) === primary) &&
+			members(primary).length === 0 &&
+			!primaryOfOthers(primary)
+				? primary
+				: undefined;
+		const sharedGid = process
+			.getgroups()
+			.find((gid) => gid !== primary && (members(gid).some((m) => m !== name) || primaryOfOthers(gid)));
+		return { privateGid, sharedGid };
+	} catch {
+		return {};
+	}
+}
+const groupsHere = localGroups();
+
 describe("snapshot state folders are private to this account", () => {
 	test("folders Atomic creates for markers are private, and markers in them are read back", async () => {
 		const imageDir = join(tempRoot(), "images");
@@ -87,7 +123,7 @@ describe("snapshot state folders are private to this account", () => {
 			);
 			const refusal = refusalOf(error, folder);
 			assert.match(refusal.message, /other accounts can write it \(mode 0777\)/u);
-			assert.ok(refusal.message.includes(`chmod go-w "${folder}"`), refusal.message);
+			assert.ok(refusal.message.includes(`chmod go-w '${folder}'`), refusal.message);
 			assert.equal(lstatSync(folder).mode & 0o777, 0o777, "the folder's permissions were changed");
 			await assert.rejects(writeChainMarker(stateDir, marker(imageDir)), (caught: unknown) => {
 				refusalOf(caught, folder);
@@ -96,6 +132,52 @@ describe("snapshot state folders are private to this account", () => {
 			chmodSync(folder, 0o700);
 		}
 	});
+
+	test.skipIf(!posix)("the suggested command fixes a folder whose name the shell would otherwise expand", async () => {
+		const imageDir = join(tempRoot(), 'it\'s $HOME `id` "x"; y');
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		await writeChainMarker(stateDir, marker(imageDir));
+		chmodSync(imageDir, 0o777);
+		const error = await readChainMarker(stateDir).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		const command = /Fix it with: (.*)$/u.exec(refusalOf(error, imageDir).message)?.[1];
+		assert.ok(command, "the refusal names a command");
+		execFileSync("/bin/sh", ["-c", command]);
+		assert.equal(lstatSync(imageDir).mode & 0o022, 0);
+		assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+	});
+
+	test.skipIf(groupsHere.privateGid === undefined)(
+		"a folder only the user's own private group can write is accepted, as Debian and Ubuntu create them",
+		async () => {
+			const imageDir = join(tempRoot(), "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			await writeChainMarker(stateDir, marker(imageDir));
+			for (const folder of [imageDir, stateDir]) {
+				chownSync(folder, process.getuid!(), groupsHere.privateGid!);
+				chmodSync(folder, 0o775);
+			}
+			assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+		},
+	);
+
+	test.skipIf(groupsHere.sharedGid === undefined)(
+		"a folder a group shared with other accounts can write is refused",
+		async () => {
+			const imageDir = join(tempRoot(), "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			await writeChainMarker(stateDir, marker(imageDir));
+			chownSync(stateDir, process.getuid!(), groupsHere.sharedGid!);
+			chmodSync(stateDir, 0o775);
+			const error = await readChainMarker(stateDir).then(
+				() => undefined,
+				(caught: unknown) => caught,
+			);
+			assert.match(refusalOf(error, stateDir).message, /other accounts can write it \(mode 0775\)/u);
+		},
+	);
 
 	test.skipIf(!posix || process.getuid?.() === 0)(
 		"a state folder another account owns is refused with chown",
@@ -164,6 +246,9 @@ describe("snapshot state folders are private to this account", () => {
 			() => undefined,
 			(caught: unknown) => caught,
 		);
-		assert.match(refusalOf(error, loose).message, /icacls/u);
+		const command = /Fix it in PowerShell with: (.*)$/u.exec(refusalOf(error, loose).message)?.[1];
+		assert.ok(command, "the refusal names a PowerShell command");
+		execFileSync("powershell.exe", ["-NoProfile", "-Command", command], { windowsHide: true });
+		assert.equal((await readChainMarker(looseState))?.chain ?? "none", "none");
 	});
 });
