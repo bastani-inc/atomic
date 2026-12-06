@@ -1,6 +1,10 @@
-# Snapshot settings: mutation-testing changes that can't change behaviour
+# Snapshots: mutation-testing changes that can't change behaviour
 
-One line per surviving change that no test can kill, with why. File: `packages/coding-agent/src/core/snapshot-storage/config.ts`.
+Mutation testing changes one piece of code at a time and checks that some test fails. This file lists, one line each, the
+changes to the snapshot settings, command line and RPC code that no test can catch because they can't change what Atomic
+does, with the reason. Paths are under `packages/coding-agent/src/`.
+
+# Snapshot settings (`core/snapshot-storage/config.ts`)
 
 ## How a setting's source is reported
 
@@ -30,3 +34,8 @@ One line per surviving change that no test can kill, with why. File: `packages/c
 ## Storage URL errors
 
 - config.ts resolveSnapshotStorageConfig (snapshots.storage): changing `!(error instanceof SnapshotConfigError)` to `false` can't change behaviour because `parseSnapshotStorageUrl` throws only `SnapshotConfigError` for a string (every `throw` in url.ts builds one, and its own `catch` blocks rethrow nothing else), so the rethrow branch is never taken.
+
+# RPC snapshot commands (`modes/rpc/rpc-command-handler.ts`)
+
+- rpc-command-handler.ts set_snapshots (persist): changing `nextRpcOverride.credential !== undefined ? { credential: nextRpcOverride.credential } : {}` to always keep `{ credential: nextRpcOverride.credential }` can't change behaviour because the session's RPC layer is read field by field, and a `credential` that is `undefined` is skipped (`sdkOptionsToRawInput` copies only fields that are set, and the settings resolver moves on to the next layer for an unset field), so `{ credential: undefined }` resolves the same as no RPC layer.
+- rpc-command-handler.ts set_snapshots: changing `Object.keys(rpcSnapshotsOverride).length > 0` to `>= 0` can't change behaviour for the same reason: an empty RPC layer sets nothing, so passing `{}` instead of `undefined` resolves the same settings.
