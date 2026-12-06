@@ -411,7 +411,8 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 	});
 
 	test("a deferred helper whose definitions are gone fails once, without calling itself again", async () => {
-		bashrc(["_a() { echo a; }", 'run() { "_$1"; }', ""].join("\n"));
+		// Without the system's own handler (Ubuntu's /etc/bash.bashrc defines one), so bash's message is the same everywhere.
+		bashrc(["unset -f command_not_found_handle", "_a() { echo a; }", 'run() { "_$1"; }', ""].join("\n"));
 		const files = startupFiles();
 		const setup = await files.prepare("bash", undefined);
 		for (const name of readdirSync(sessionTemp))
@@ -419,7 +420,11 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 
 		const result = runWith(setup, 'run a; echo "status $?"; run a; echo "status $?"');
 
-		assert.equal(result.output, "status 1\nstatus 127\n__atomic_load_functions: command not found\n");
+		// The stub that calls the gone loader is in the replay file, which bash's message names.
+		const replay = setup?.prefix?.match(/^\. '([^']+)'/)?.[1];
+		assert.ok(replay !== undefined, setup?.prefix);
+		assert.match(result.output, /^status 1\nstatus 127\n.+: line \d+: __atomic_load_functions: command not found\n$/);
+		assert.ok(result.output.includes(`\n${replay}: line `), result.output);
 		await files.dispose();
 	});
 
