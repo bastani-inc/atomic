@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "vitest";
 import {
+	HeldViewport,
 	type HostViewportMove,
 	moveHostViewport,
 	paintHostViewport,
@@ -327,6 +328,22 @@ describe("host viewport", () => {
 		assert.deepEqual(at(1), ["title", `${image}picture`, "", "", "", "hint"]);
 		// From row 0, its last row is cut: the image row shows blank.
 		assert.deepEqual(at(0), ["title", "row 0", "", "", "", "hint"]);
+	});
+
+	test("a frame's own height places the position it asks for, whatever frame came before it", () => {
+		const held = new HeldViewport();
+		const lines = ["title", ...Array.from({ length: 30 }, (_, row) => `row ${row}`), "hint"];
+		const keys = ["", ...Array.from({ length: 30 }, (_, row) => `item-${row}`), ""];
+		// A frame the component drew without a viewport, as while a help overlay covers a list.
+		held.frame(lines, keys, undefined, 40);
+		held.frame(
+			lines,
+			keys,
+			{ head: 1, foot: 1, height: 10, keys: {}, request: { version: 1, seen: 0, top: "item-5" } },
+			40,
+		);
+		assert.equal(held.state(40).scrollTop, 5, "the request is placed in the frame's 10 rows, not the 40 given");
+		assert.deepEqual(held.paint(40).lines.slice(0, 3), ["title", "row 5", "row 6"]);
 	});
 });
 

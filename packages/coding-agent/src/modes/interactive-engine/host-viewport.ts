@@ -585,7 +585,8 @@ export class HeldViewport {
 			this.position = { top: 0, end: false };
 			return;
 		}
-		const height = this.height(rows);
+		// The frame's own height: the one held may be another frame's, or none.
+		const height = Math.max(0, Math.min(rows, spec.height ?? rows));
 		const next = viewDocument(lines, rowKeys, spec);
 		const previous = this.spec === undefined ? NO_DOCUMENT : this.document;
 		this.position = rebaseHostViewport(
