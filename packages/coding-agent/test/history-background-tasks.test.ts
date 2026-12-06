@@ -381,9 +381,10 @@ describe("background history tasks", () => {
 				await t.search({ pattern: "NEEDLE", paths: "history://sessions/slow", wait: { kind: "background" } }),
 			);
 			// The task's steps between reads wait for event-loop turns, not timers.
+			// The fake clock leaves `Date` alone, so it bounds these waits in real time.
 			const turnsUntil = async (done: () => boolean) => {
-				for (let turns = 0; turns < 1_000 && !done(); turns++)
-					await new Promise((resolve) => setImmediate(resolve));
+				const until = Date.now() + SETTLE_WAIT_MS;
+				while (!done() && Date.now() < until) await new Promise((resolve) => setImmediate(resolve));
 			};
 			await turnsUntil(() => headerAsked);
 			await vi.advanceTimersByTimeAsync(headerMs);

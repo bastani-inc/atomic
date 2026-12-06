@@ -19,6 +19,8 @@ const BASE = Date.parse("2026-11-01T00:00:00.000Z");
 /** The longest event-loop turn history work may hold, as the other history event-loop tests allow. */
 const TURN_LIMIT_MS = 10;
 const LARGE_SESSION_TIMEOUT_MS = 120_000;
+/** How long the searches may take to reach their first pages, one store read at a time, on a slow machine. */
+const HELD_READS_WAIT_MS = 60_000;
 /** History calls running at once in one process: 8 sessions' worth at 4 each. */
 const CONCURRENT_SEARCHES = 32;
 
@@ -228,17 +230,25 @@ describe("history:// searches stay bounded however many run at once (#7111)", ()
 			const calls = Array.from({ length: CONCURRENT_SEARCHES }, () =>
 				router.search!("history://sessions/answered", request("\\d{7}q")),
 			);
-			for (let turns = 0; turns < 10_000 && held < CONCURRENT_SEARCHES; turns++)
-				await new Promise((resolve) => setImmediate(resolve));
-			assert.equal(held, CONCURRENT_SEARCHES, "every search waits for its first page");
-			const stopWatching = watchEventLoopTurns(TURN_LIMIT_MS);
-			let turns: WatchedTurns;
+			let turns: WatchedTurns | undefined;
 			try {
-				answer();
-				await Promise.all(calls);
+				// The store reads each search's header and first page on a thread of its own, one read at a time.
+				const until = performance.now() + HELD_READS_WAIT_MS;
+				while (held < CONCURRENT_SEARCHES && performance.now() < until)
+					await new Promise((resolve) => setTimeout(resolve, 5));
+				assert.equal(held, CONCURRENT_SEARCHES, "every search waits for its first page");
+				const stopWatching = watchEventLoopTurns(TURN_LIMIT_MS);
+				try {
+					answer();
+					await Promise.all(calls);
+				} finally {
+					turns = await stopWatching();
+				}
 			} finally {
-				turns = await stopWatching();
+				answer();
+				await Promise.allSettled(calls);
 			}
+			assert.ok(turns);
 			assertFewStalls(turns, TURN_LIMIT_MS, `${CONCURRENT_SEARCHES} searches answered on one turn`);
 		},
 		LARGE_SESSION_TIMEOUT_MS,
