@@ -10,6 +10,7 @@ import {
 	sessionTargetFailureReason,
 } from "../session-target.js";
 import {
+	afterDurable as afterRecordsDurable,
 	DELIVERY_NOT_CONFIRMED_REASON,
 	DELIVERY_NOT_RECORDED_REASON,
 	DeliveredMessageCache,
@@ -878,11 +879,7 @@ export function handleBrokerSend(
 	const confirmsSaves = target.acknowledgesReceipt === true && receipts !== undefined;
 	// Nothing decided on the delivery authority's record goes out before the record is durable: a broker that stops
 	// first forwarded nothing, so the sender's retry is delivered once (the writes of one turn share one sync).
-	const afterDurable = (then: () => void, failed: () => void): void => {
-		const durable = typeof deliveredMessages.durable === "function" ? deliveredMessages.durable() : undefined;
-		if (durable === undefined) then();
-		else durable.then(then, failed);
-	};
+	const afterDurable = (then: () => void, failed: () => void): void => afterRecordsDurable(deliveredMessages, then, failed);
 	// An earlier attempt may have reached the recipient: when its record is not durable, the outcome is uncertain.
 	const notConfirmed = (): void => {
 		write(socket, { type: "delivery_failed", messageId: message.id, attemptId, reason: DELIVERY_NOT_CONFIRMED_REASON });
