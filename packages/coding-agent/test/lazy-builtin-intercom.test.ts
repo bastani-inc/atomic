@@ -19,13 +19,63 @@ import { ModelRegistry } from "../src/core/model-registry.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 
 const tempDirs: string[] = [];
-const originalOrchestratorTarget = process.env.ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET;
 
 afterEach(() => {
-	if (originalOrchestratorTarget === undefined) delete process.env.ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET;
-	else process.env.ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET = originalOrchestratorTarget;
 	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
+
+/** Binds an extension to a runner, as a session does, and records the names it gives the session. */
+function startRunner(
+	ext: Awaited<ReturnType<typeof loadExtensionFromFactory>>,
+	runtime: ReturnType<typeof createExtensionRuntime>,
+	dir: string,
+	options: { subagentPolicy?: unknown; sessionNames?: string[] } = {},
+): ExtensionRunner {
+	const runner = new ExtensionRunner(
+		[ext],
+		runtime,
+		dir,
+		SessionManager.inMemory(dir),
+		new ModelRegistry(AuthStorage.inMemory()),
+		undefined,
+		options.subagentPolicy as never,
+	);
+	runner.bindCore(
+		{
+			sendMessage: () => {},
+			sendMessages: () => {},
+			sendUserMessage: () => {},
+			appendEntry: async () => {},
+			setSessionName: async (name: string) => {
+				options.sessionNames?.push(name);
+			},
+			getSessionName: () => undefined,
+			setLabel: async () => {},
+			getActiveTools: () => ["intercom"],
+			getAllTools: () => [],
+			setActiveTools: () => {},
+			refreshTools: () => {},
+			getCommands: () => [],
+			setModel: async () => false,
+			getThinkingLevel: () => "off",
+			setThinkingLevel: async () => {},
+		},
+		{
+			getModel: () => undefined,
+			getScopedModels: () => [],
+			isIdle: () => true,
+			isProjectTrusted: () => true,
+			getSignal: () => undefined,
+			abort: () => {},
+			hasPendingMessages: () => false,
+			shutdown: () => {},
+			getContextUsage: () => undefined,
+			compact: () => {},
+			getSystemPrompt: () => "",
+		},
+	);
+	return runner;
+}
 
 function serializeToolSurface(tool: ToolDefinition | undefined): string {
 	assert.ok(tool, "expected tool definition");
@@ -128,34 +178,55 @@ describe("lazy builtin intercom", () => {
 		assert.deepEqual([...lazyExt.messageRenderers.keys()], [...eagerExt.messageRenderers.keys()]);
 	});
 
-	test("registers byte-identical contact_supervisor tool across lazy, light, and heavy when subagent orchestrator env is present", async () => {
-		process.env.ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET = "supervisor-session";
-		const dir = mkdtempSync(join(tmpdir(), "atomic-lazy-intercom-sub-"));
-		tempDirs.push(dir);
-		const [intercomEntry] = getMandatoryBuiltinExtensionPaths();
-		assert.ok(intercomEntry);
-
-		const lazyLoaded = await loadExtensions([intercomEntry], dir);
-		const eagerExt = await loadExtensionFromFactory(
-			intercomEagerFactory,
-			dir,
-			createEventBus(),
-			createExtensionRuntime(),
-			intercomEntry,
-		);
-		const heavyExt = await loadExtensionFromFactory(
-			intercomHeavyFactory,
-			dir,
-			createEventBus(),
-			createExtensionRuntime(),
-			intercomEntry,
-		);
-		const lazyExt = lazyLoaded.extensions[0]!;
-
-		assert.deepEqual([...lazyExt.tools.keys()], [...eagerExt.tools.keys()]);
-		const heavySupervisorSurface = serializeToolSurface(heavyExt.tools.get("contact_supervisor")?.definition);
-		assert.equal(serializeToolSurface(lazyExt.tools.get("contact_supervisor")?.definition), heavySupervisorSurface);
-		assert.equal(serializeToolSurface(eagerExt.tools.get("contact_supervisor")?.definition), heavySupervisorSurface);
+	test("the retired subagent bridge variables neither register contact_supervisor nor name the session", async () => {
+		const names = [
+			"ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET",
+			"PI_SUBAGENT_ORCHESTRATOR_TARGET",
+			"ATOMIC_SUBAGENT_INTERCOM_SESSION_NAME",
+			"PI_SUBAGENT_INTERCOM_SESSION_NAME",
+			"ATOMIC_INTERCOM_JOIN_AT_STARTUP",
+		] as const;
+		const saved = names.map((name) => process.env[name]);
+		for (const name of names) process.env[name] = name.endsWith("SESSION_NAME") ? "worker-from-env" : "supervisor";
+		// Startup joins have their own test; this session must not schedule one.
+		process.env.ATOMIC_INTERCOM_JOIN_AT_STARTUP = "0";
+		try {
+			const dir = mkdtempSync(join(tmpdir(), "atomic-lazy-intercom-retired-env-"));
+			tempDirs.push(dir);
+			const [intercomEntry] = getMandatoryBuiltinExtensionPaths();
+			assert.ok(intercomEntry);
+			const lazyRuntime = createExtensionRuntime();
+			const lazyExt = await loadExtensionFromFactory(
+				createLazyBuiltinFactory(intercomLazyBuiltinSpec, async () => () => {}),
+				dir,
+				createEventBus(),
+				lazyRuntime,
+				"builtin:intercom",
+			);
+			const lightRuntime = createExtensionRuntime();
+			const lightExt = await loadExtensionFromFactory(
+				intercomEagerFactory,
+				dir,
+				createEventBus(),
+				lightRuntime,
+				intercomEntry,
+			);
+			for (const [ext, runtime] of [
+				[lazyExt, lazyRuntime],
+				[lightExt, lightRuntime],
+			] as const) {
+				const sessionNames: string[] = [];
+				await startRunner(ext, runtime, dir, { sessionNames }).emit({ type: "session_start", reason: "startup" });
+				assert.equal(ext.tools.has("contact_supervisor"), false);
+				assert.deepEqual(sessionNames, []);
+			}
+		} finally {
+			names.forEach((name, index) => {
+				const value = saved[index];
+				if (value === undefined) delete process.env[name];
+				else process.env[name] = value;
+			});
+		}
 	});
 
 	test("lazy, light, and heavy intercom name a misplaced wait or an unknown action the same way (#6971)", async () => {
@@ -226,7 +297,6 @@ describe("lazy builtin intercom", () => {
 	});
 
 	test("typed subagent contact_supervisor registration matches heavy schema byte-for-byte", async () => {
-		delete process.env.ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET;
 		const dir = mkdtempSync(join(tmpdir(), "atomic-lazy-intercom-typed-"));
 		tempDirs.push(dir);
 		const [intercomEntry] = getMandatoryBuiltinExtensionPaths();
@@ -263,51 +333,10 @@ describe("lazy builtin intercom", () => {
 				enterStep: () => {},
 			},
 		};
-		const bindRunner = (ext: typeof lazyExt, runtime: ReturnType<typeof createExtensionRuntime>) => {
-			const runner = new ExtensionRunner(
-				[ext],
-				runtime,
-				dir,
-				SessionManager.inMemory(dir),
-				new ModelRegistry(AuthStorage.inMemory()),
-				undefined,
-				subagentPolicy as never,
-			);
-			runner.bindCore(
-				{
-					sendMessage: () => {},
-					sendMessages: () => {},
-					sendUserMessage: () => {},
-					appendEntry: async () => {},
-					setSessionName: async () => {},
-					getSessionName: () => undefined,
-					setLabel: async () => {},
-					getActiveTools: () => ["intercom"],
-					getAllTools: () => [],
-					setActiveTools: () => {},
-					refreshTools: () => {},
-					getCommands: () => [],
-					setModel: async () => false,
-					getThinkingLevel: () => "off",
-					setThinkingLevel: async () => {},
-				},
-				{
-					getModel: () => undefined,
-					getScopedModels: () => [],
-					isIdle: () => true,
-					isProjectTrusted: () => true,
-					getSignal: () => undefined,
-					abort: () => {},
-					hasPendingMessages: () => false,
-					shutdown: () => {},
-					getContextUsage: () => undefined,
-					compact: () => {},
-					getSystemPrompt: () => "",
-				},
-			);
-			return runner;
-		};
-		await bindRunner(lazyExt, lazyRuntime).emit({ type: "session_start", reason: "startup" });
+		await startRunner(lazyExt, lazyRuntime, dir, { subagentPolicy }).emit({
+			type: "session_start",
+			reason: "startup",
+		});
 		assert.equal(serializeToolSurface(lazyExt.tools.get("contact_supervisor")?.definition), heavySupervisorSurface);
 
 		const lightRuntime = createExtensionRuntime();
@@ -318,7 +347,10 @@ describe("lazy builtin intercom", () => {
 			lightRuntime,
 			intercomEntry,
 		);
-		await bindRunner(lightExt, lightRuntime).emit({ type: "session_start", reason: "startup" });
+		await startRunner(lightExt, lightRuntime, dir, { subagentPolicy }).emit({
+			type: "session_start",
+			reason: "startup",
+		});
 		assert.equal(serializeToolSurface(lightExt.tools.get("contact_supervisor")?.definition), heavySupervisorSurface);
 	});
 
@@ -399,13 +431,7 @@ describe("lazy builtin intercom", () => {
 	});
 
 	test("untrusted folder startup join survives agent_end and joins after a single 3s delay without a second 3s wait", async () => {
-		const savedEnv = {
-			orch: process.env.ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET,
-			name: process.env.ATOMIC_SUBAGENT_INTERCOM_SESSION_NAME,
-			join: process.env.ATOMIC_INTERCOM_JOIN_AT_STARTUP,
-		};
-		delete process.env.ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET;
-		delete process.env.ATOMIC_SUBAGENT_INTERCOM_SESSION_NAME;
+		const savedJoin = process.env.ATOMIC_INTERCOM_JOIN_AT_STARTUP;
 		delete process.env.ATOMIC_INTERCOM_JOIN_AT_STARTUP;
 		vi.useFakeTimers();
 		try {
@@ -480,12 +506,8 @@ describe("lazy builtin intercom", () => {
 			assert.equal(implJoinCalls, 1);
 		} finally {
 			vi.useRealTimers();
-			if (savedEnv.orch === undefined) delete process.env.ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET;
-			else process.env.ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET = savedEnv.orch;
-			if (savedEnv.name === undefined) delete process.env.ATOMIC_SUBAGENT_INTERCOM_SESSION_NAME;
-			else process.env.ATOMIC_SUBAGENT_INTERCOM_SESSION_NAME = savedEnv.name;
-			if (savedEnv.join === undefined) delete process.env.ATOMIC_INTERCOM_JOIN_AT_STARTUP;
-			else process.env.ATOMIC_INTERCOM_JOIN_AT_STARTUP = savedEnv.join;
+			if (savedJoin === undefined) delete process.env.ATOMIC_INTERCOM_JOIN_AT_STARTUP;
+			else process.env.ATOMIC_INTERCOM_JOIN_AT_STARTUP = savedJoin;
 		}
 	});
 });

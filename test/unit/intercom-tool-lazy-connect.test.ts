@@ -9,14 +9,7 @@ type Handler = (event: Record<string, unknown>, ctx: Record<string, unknown>) =>
 const EmptyParams = Type.Object({});
 type EmptyParams = Static<typeof EmptyParams>;
 
-function fixture(
-	options: {
-		child?: boolean;
-		childSessionName?: string;
-		authorizationReject?: boolean;
-		heavyMayDetach?: () => boolean;
-	} = {},
-) {
+function fixture(options: { authorizationReject?: boolean; heavyMayDetach?: () => boolean } = {}) {
 	const handlers = new Map<string, Handler[]>();
 	const eventHandlers = new Map<string, Array<(payload: unknown) => void>>();
 	const tools = new Map<string, ToolDefinition>();
@@ -37,6 +30,8 @@ function fixture(
 		setSessionName(name: string) {
 			sessionNames.push(name);
 		},
+		getActiveTools: () => ["intercom"],
+		setActiveTools() {},
 		events: {
 			on(name: string, handler: (payload: unknown) => void) {
 				const current = eventHandlers.get(name) ?? [];
@@ -45,12 +40,6 @@ function fixture(
 			},
 		},
 	};
-	const priorOrchestratorTarget = process.env.ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET;
-	const priorSessionName = process.env.ATOMIC_SUBAGENT_INTERCOM_SESSION_NAME;
-	if (options.child) process.env.ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET = "parent";
-	else delete process.env.ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET;
-	if (options.childSessionName) process.env.ATOMIC_SUBAGENT_INTERCOM_SESSION_NAME = options.childSessionName;
-	else delete process.env.ATOMIC_SUBAGENT_INTERCOM_SESSION_NAME;
 	intercom(pi as never, {
 		async importHeavy() {
 			imports += 1;
@@ -87,10 +76,6 @@ function fixture(
 			};
 		},
 	});
-	if (priorOrchestratorTarget === undefined) delete process.env.ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET;
-	else process.env.ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET = priorOrchestratorTarget;
-	if (priorSessionName === undefined) delete process.env.ATOMIC_SUBAGENT_INTERCOM_SESSION_NAME;
-	else process.env.ATOMIC_SUBAGENT_INTERCOM_SESSION_NAME = priorSessionName;
 	const ctx = { hasUI: true };
 	async function emit(name: string, event: Record<string, unknown>, context = ctx): Promise<void> {
 		for (const handler of handlers.get(name) ?? []) await handler(event, context);
@@ -116,17 +101,30 @@ function fixture(
 	};
 }
 
+/** A subagent's typed Intercom identity, with a start already given up so it doesn't connect at startup. */
+const childContext = {
+	hasUI: false,
+	subagentPolicy: {
+		depth: 1,
+		intercom: { sessionName: "worker-1", orchestratorTarget: "supervisor-1", group: "g1" },
+		startup: { signal: AbortSignal.abort(), firstTurnPending: () => false, enterStep: () => {} },
+	},
+};
+
 describe("lightweight intercom tool-driven connection", () => {
 	test("lightweight tools defer reply-wait detachment to the connected broker's policy (#4326)", async () => {
 		let local = false;
-		const current = fixture({ child: true, heavyMayDetach: () => local });
+		const current = fixture({ heavyMayDetach: () => local });
 		const mayDetach = (name: string, params: Record<string, string>): boolean => {
 			const predicate = current.tools.get(name)?.detachable;
 			return typeof predicate === "function" ? predicate(params as never) : predicate === true;
 		};
-		await current.emit("session_start", { type: "session_start", reason: "startup" });
+		await current.emit("session_start", { type: "session_start", reason: "startup" }, childContext);
 		assert.equal(mayDetach("intercom", { action: "ask" }), true, "a call may start before its connection exists");
 		assert.equal(mayDetach("intercom", { action: "send" }), false);
+		assert.equal(mayDetach("contact_supervisor", { reason: "need_decision", message: "?" }), true);
+		assert.equal(mayDetach("contact_supervisor", { reason: "interview_request" }), true);
+		assert.equal(mayDetach("contact_supervisor", { reason: "progress_update", message: "done" }), false);
 		await current.executeTool("intercom");
 		assert.equal(mayDetach("intercom", { action: "ask" }), false, "multi-node routing keeps the call live");
 		assert.equal(mayDetach("contact_supervisor", { reason: "need_decision" }), false);
@@ -158,14 +156,28 @@ describe("lightweight intercom tool-driven connection", () => {
 		assert.deepEqual(current.sequence, ["heavy-loaded", "session-start-replayed", "intercom-connected"]);
 	});
 
-	test("bridged child remains disconnected until it uses its coordination tool", async () => {
-		const child = fixture({ child: true, childSessionName: "subagent-worker-live-1" });
-		await child.emit("session_start", { type: "session_start", reason: "startup" }, { hasUI: false });
-		assert.deepEqual(child.sessionNames, ["subagent-worker-live-1"]);
-		assert.equal(child.imports, 0);
-		await child.executeTool("contact_supervisor");
-		assert.equal(child.imports, 1);
-		assert.deepEqual(child.sequence, ["heavy-loaded", "session-start-replayed", "contact_supervisor-connected"]);
+	test("the retired subagent bridge variables neither name the session nor register contact_supervisor", async () => {
+		const names = [
+			"ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET",
+			"PI_SUBAGENT_ORCHESTRATOR_TARGET",
+			"ATOMIC_SUBAGENT_INTERCOM_SESSION_NAME",
+			"PI_SUBAGENT_INTERCOM_SESSION_NAME",
+		] as const;
+		const previous = names.map((name) => process.env[name]);
+		for (const name of names) process.env[name] = name.endsWith("SESSION_NAME") ? "worker-from-env" : "parent";
+		try {
+			const current = fixture();
+			await current.emit("session_start", { type: "session_start", reason: "startup" }, { hasUI: false });
+			assert.deepEqual(current.sessionNames, []);
+			assert.equal(current.tools.has("contact_supervisor"), false);
+			assert.equal(current.imports, 0);
+		} finally {
+			names.forEach((name, index) => {
+				const value = previous[index];
+				if (value === undefined) delete process.env[name];
+				else process.env[name] = value;
+			});
+		}
 	});
 
 	test("supervisor authorization synchronously owns the request and lazy-loads its provider", async () => {

@@ -7,7 +7,6 @@ import { spawnSyncCollect } from "../helpers/runtime.js";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const guardPath = "test/ci/subagents-clean-break-contracts.test.ts";
-const DOCS_FACTS_EXCEPTIONS = "packages/coding-agent/scripts/docs-facts-exceptions.json";
 
 function atomicSubagent(...parts: string[]): string {
 	return ["ATOMIC", "SUBAGENT", ...parts].join("_");
@@ -203,9 +202,8 @@ test("the clean-break env bridge and CLI-child protocol stay absent", () => {
 		assert.equal(existsSync(join(root, relative)), true, `${relative} listed by git but missing from disk`);
 		const source = guardedSource(relative);
 		// A changelog entry that announces a removed environment key by name is exactly what release
-		// notes are for, so only shipped source, scripts, and docs are scanned for the deleted keys. The docs
-		// facts exceptions name keys the source still reads in order to say why no doc names them.
-		if (!isChangelogPath(relative) && relative !== DOCS_FACTS_EXCEPTIONS) {
+		// notes are for, so only shipped source, scripts, and docs are scanned for the deleted keys.
+		if (!isChangelogPath(relative)) {
 			for (const envName of deletedEnvNames()) {
 				assert.equal(
 					source.includes(envName),

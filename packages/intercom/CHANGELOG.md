@@ -4,6 +4,10 @@ All notable changes to Atomic's Intercom extension, `@bastani/intercom`, are doc
 
 ## [Unreleased]
 
+### Changed
+
+- Intercom no longer reads `ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET` or `ATOMIC_SUBAGENT_INTERCOM_SESSION_NAME` (or their `PI_` names). Nothing in Atomic has set them since subagents receive their Intercom identity directly, so subagents are unaffected; a session someone starts with them set no longer gets the `contact_supervisor` tool or that session name.
+
 ### Fixed
 
 - With brokers on several machines sharing storage, a send to a released subagent that came back no longer reaches it before an earlier send from the same sender that was still being held for it. A sender that sends again without waiting for the first answer could have its next send find the subagent back and be delivered at once, and the earlier send handed on after it ([#7152](https://github.com/bastani-inc/atomic/pull/7152))
