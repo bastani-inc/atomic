@@ -2865,6 +2865,24 @@ export async function snapshotStatusInternal(
 		// No marker yet.
 	}
 
+	let imageInOtherFolder: SnapshotStatusReport["imageInOtherFolder"];
+	if (localMarker === undefined) {
+		const elsewhere = await worktreeImageInOtherFolder(
+			cwd,
+			config.imageDir,
+			resolveMountController({
+				mountController: options.snapshots?.mountController,
+				mountHelper: config.mountHelper,
+			}),
+		).catch(() => undefined);
+		if (elsewhere !== undefined) {
+			imageInOtherFolder = {
+				...elsewhere,
+				message: worktreeInOtherImageFolderMessage(cwd, config.imageDir, elsewhere),
+			};
+		}
+	}
+
 	// Collect any removed pre-0.11 `resume.setupCommand` keys alongside removed `snapshots.*` keys (G1).
 	const removedSettings: SnapshotRemovedSettingNotice[] = [...config.removedSettings];
 	const allowedSources = parseAllowedSettingsSources(env);
@@ -2972,6 +2990,7 @@ export async function snapshotStatusInternal(
 				: {}),
 		...(last ? { last } : {}),
 		...(configError ? { configError } : {}),
+		...(imageInOtherFolder ? { imageInOtherFolder } : {}),
 	};
 }
 

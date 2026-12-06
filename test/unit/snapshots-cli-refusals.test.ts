@@ -16,6 +16,7 @@ const restore = vi.hoisted(() => ({
 	baseProgress: [] as unknown[],
 	forks: [] as Record<string, unknown>[],
 	forkOutcomes: [] as unknown[],
+	statusReport: undefined as Record<string, unknown> | undefined,
 }));
 
 vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (importOriginal) => {
@@ -37,6 +38,8 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 			restore.saves.push(options);
 			return restore.saveOutcomes.length > 0 ? restore.saveOutcomes.shift() : answer();
 		},
+		snapshotStatusInternal: async (...statusArgs: Parameters<typeof actual.snapshotStatusInternal>) =>
+			restore.statusReport ?? actual.snapshotStatusInternal(...statusArgs),
 		forkSnapshot: answer,
 		forkSnapshotInternal: async (options: Record<string, unknown>) => {
 			restore.forks.push(options);
@@ -121,6 +124,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		restore.baseProgress = [];
 		restore.forks = [];
 		restore.forkOutcomes = [];
+		restore.statusReport = undefined;
 		vi.restoreAllMocks();
 		await rm(tempDir, { recursive: true, force: true });
 	});
@@ -654,6 +658,32 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			);
 		},
 	);
+
+	it("status in a worktree left in an earlier image folder prints what to do, and --json reports it", async () => {
+		const imageInOtherFolder = {
+			imagePath: "/old-images/wt-aaaaaaaaaaaaaaaaaaaaaaaa/worktree.img",
+			imageDir: "/old-images",
+			chain: "c-moved",
+			message:
+				"/work/repo is a snapshot worktree whose image is in /old-images, but snapshots.imageDir is now /xfs/images, so Atomic doesn't save it.",
+		};
+		restore.statusReport = {
+			on: true,
+			active: true,
+			source: "global",
+			engine: "auto",
+			imageFormat: "xfs-raw",
+			imageDir: join(tempDir, "xfs-images"),
+			turnEndSupported: true,
+			imageInOtherFolder,
+		};
+		const text = await run(["status"]);
+		assert.equal(text.code, 0, text.stderr);
+		assert.ok(text.stdout.split("\n").includes(`This folder: ${imageInOtherFolder.message}`), text.stdout);
+		assert.doesNotMatch(text.stdout, /not a snapshot worktree, so nothing here is saved/u);
+		const json = await run(["status", "--json"]);
+		assert.deepEqual(JSON.parse(json.stdout).imageInOtherFolder, imageInOtherFolder);
+	});
 
 	it("a save with nothing changed says so instead of reporting a new snapshot", async () => {
 		restore.saveOutcomes = [

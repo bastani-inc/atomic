@@ -688,6 +688,19 @@ export interface SnapshotStatusReport {
 		readonly code: SnapshotErrorCode;
 		readonly message: string;
 	};
+	/**
+	 * Set when the folder holds a worktree image from another image folder than `imageDir`, as after
+	 * `snapshots.imageDir` changed: Atomic doesn't save that worktree until it is set up under `imageDir` again.
+	 */
+	readonly imageInOtherFolder?: {
+		readonly imagePath: string;
+		/** The image folder that holds it. */
+		readonly imageDir: string;
+		/** The chain its marker there names, when the marker can be read. */
+		readonly chain?: string;
+		/** What to do about it, as the CLI prints it. */
+		readonly message: string;
+	};
 }
 
 export interface SnapshotSdkOptions {

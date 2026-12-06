@@ -285,6 +285,32 @@ describe("worktree snapshots never stop a session from opening, and say each pro
 		assert.deepEqual(filesUnder(agentDir), agentDirBefore);
 	});
 
+	test("a folder holding a worktree image from an earlier image folder: the notice says so and how to keep or move it", async () => {
+		const storageDir = makeTempDir("atomic-snap-open-store-");
+		const earlierImages = makeTempDir("atomic-snap-earlier-images-");
+		const imagePath = join(earlierImages, `wt-${"a".repeat(24)}`, "worktree.img");
+		const { session, snapshotRestore, cwd, agentDir } = await openSession({
+			on: true,
+			storage: pathToFileURL(storageDir).href,
+			mountController: {
+				mount: async () => {},
+				unmount: async () => {},
+				mountedImagePath: async () => imagePath,
+			},
+		});
+		assert.equal(snapshotRestore?.status, "none", JSON.stringify(snapshotRestore));
+		const events = snapshotEvents(session);
+		announceSessionSnapshots(session);
+		const notice = events[0]?.type === "snapshot_restored" ? (events[0].notice ?? "") : "";
+		assert.ok(
+			notice.startsWith(
+				`Snapshots are on, but nothing here is saved: ${cwd} is a snapshot worktree whose image is in ${earlierImages}, but snapshots.imageDir is now ${join(agentDir, "snapshot-images")}, so Atomic doesn't save it.`,
+			),
+			notice,
+		);
+		assert.match(notice, /`atomic snapshots restore --chain CHAIN_ID --into /u);
+	});
+
 	test("snapshots off: the session opens without a notice and nothing is written", async () => {
 		const { session, snapshotRestore, agentDir } = await openSession({ on: false });
 		assert.ok(snapshotRestore?.status === "conversation-only");

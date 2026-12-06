@@ -39,7 +39,6 @@ import {
 	prepareSnapshotBase,
 	quoteShellWord,
 	readChainMarker,
-	resolveMountController,
 	resolveWorktreeStateDir,
 	restoreSnapshotInternal,
 	rollbackSnapshot,
@@ -47,8 +46,6 @@ import {
 	saveSnapshotInternal,
 	snapshotHeadInternal,
 	snapshotStatusInternal,
-	worktreeImageInOtherFolder,
-	worktreeInOtherImageFolderMessage,
 } from "../core/snapshots/index.js";
 import {
 	type SnapshotBaseProgress,
@@ -212,6 +209,7 @@ const STATUS_JSON_KEYS = [
 	"removedSettings",
 	"credential",
 	"last",
+	"imageInOtherFolder",
 ] as const satisfies readonly (keyof SnapshotStatusReport)[];
 
 function statusJson(
@@ -690,16 +688,8 @@ async function runSnapshotsSubcommand(
 			} else if (isWorktree) {
 				out("Chain: none yet (made on the first save, or pass --chain <chain-id> / ATOMIC_SNAPSHOTS_CHAIN)");
 			}
-			const elsewhere =
-				isWorktree || liveStatus.imageDir === undefined
-					? undefined
-					: await worktreeImageInOtherFolder(
-							context.cwd,
-							liveStatus.imageDir,
-							resolveMountController({ ...(shown.mountHelper ? { mountHelper: shown.mountHelper } : {}) }),
-						);
-			if (elsewhere !== undefined && liveStatus.imageDir !== undefined) {
-				out(`This folder: ${worktreeInOtherImageFolderMessage(context.cwd, liveStatus.imageDir, elsewhere)}`);
+			if (!isWorktree && shown.imageInOtherFolder !== undefined) {
+				out(`This folder: ${shown.imageInOtherFolder.message}`);
 			} else if (!isWorktree) {
 				out(
 					`This folder: not a snapshot worktree, so nothing here is saved. To make one, prepare a base with \`${APP_NAME} snapshots base create --repo <url>\`, then run \`${APP_NAME} snapshots init --base <baseId> --worktree <empty-folder>\` and \`cd\` into that folder.`,

@@ -14,6 +14,7 @@ import {
 	saveSnapshot,
 	saveSnapshotInternal,
 	snapshotHead,
+	snapshotStatus,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import {
 	BLOCK,
@@ -348,6 +349,21 @@ describe("saving after snapshots.imageDir changed", () => {
 			moved.error.message.endsWith(`run \`atomic snapshots restore --chain c-moved --into ${mount}\`.`),
 			moved.error.message,
 		);
+
+		const status = await snapshotStatus({
+			cwd: mount,
+			snapshots: { ...common.snapshots, imageDir: newImageDir },
+			agentDir: sandbox.agentDir,
+			env: {},
+		});
+		assert.deepEqual(status.imageInOtherFolder, {
+			imagePath: init.imagePath,
+			imageDir: dirname(dirname(init.imagePath)),
+			chain: "c-moved",
+			message: moved.error.message,
+		});
+		const unchanged = await snapshotStatus({ cwd: mount, ...common });
+		assert.equal(unchanged.imageInOtherFolder, undefined, "the worktree's own image folder is not another one");
 	});
 });
 
