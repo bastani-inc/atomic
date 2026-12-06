@@ -17,7 +17,15 @@
 import { createSessionCwdMatcherAsync } from "../../utils/canonical-path.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import type { SessionEntry } from "../session-manager-types.ts";
-import type { SessionRecordHeader, SessionStore, SessionSummary } from "../storage/session/types.js";
+import { isCanonicalTime } from "../storage/session/session-pages.js";
+import type {
+	SessionMatchVerdict,
+	SessionPageMatch,
+	SessionPagePosition,
+	SessionRecordHeader,
+	SessionStore,
+	SessionSummary,
+} from "../storage/session/types.js";
 import { indexLiterals, isMultilineSearchPattern, type LiteralQuery } from "./history-literals.js";
 import {
 	compareCreated,
@@ -33,6 +41,7 @@ import {
 	cutTextToUtf8Bytes,
 	DEFAULT_HISTORY_BUDGET,
 	formatSearchCursor,
+	HISTORY_TEXT_FORMAT,
 	type HistoryBudget,
 	HistoryCallBudget,
 	historyTaskDeadline,
@@ -180,9 +189,9 @@ export const HISTORY_HELP = [
 	"  history://sessions/<id>:N-M         entries N to M of one session",
 	'Search any of them with the search tool, e.g. paths "history://sessions" or "history://"; a session match',
 	"is labelled with its URL and entry number, which reads back with :N-N, and context lines may cross neighbouring",
-	"entries. A search covers one page of records",
-	"(25 by default) and shows at most 10 matches per session; a read or search that stops early says what it covered",
-	"and the ?cursor= URL that continues it.",
+	"entries. A search covers one page of records (25 by default; on a store with a search index, sessions the index",
+	"shows cannot match are passed over without counting) and shows at most 10 matches per session; a read or search",
+	"that stops early says what it covered and the ?cursor= URL that continues it.",
 	"Sessions of other projects appear only with ?project=all or ?project=<dir>; use that only when the user asks.",
 ].join("\n");
 
@@ -539,6 +548,95 @@ function normalizeInlineSearchRequest(
 	return { url: split.path, request: { ...request, ranges: split.lineRanges } };
 }
 
+/**
+ * `items` in the order a search position gives (`s.` a list of ids, `v` frozen clocks, `c` creation), or newest activity
+ * first without one: only the listed ids with an `s.` position.
+ */
+function orderedKeys<T extends { readonly key: SessionKey }>(
+	items: readonly T[],
+	order: string | undefined,
+): { readonly items: T[]; readonly compare: typeof compareSessionKeys } {
+	const ranks = order?.startsWith("s.") ? new Map(unpackIds(order.slice(2)).map((id, i) => [id, i])) : undefined;
+	const clocks = order?.startsWith("v") ? frozenClocks(order) : undefined;
+	const compare = ranks
+		? (a: SessionKey, b: SessionKey) => ranks.get(a.id)! - ranks.get(b.id)!
+		: clocks
+			? (a: SessionKey, b: SessionKey) => compareFrozen(clocks, a, b)
+			: order === "c"
+				? compareCreated
+				: compareSessionKeys;
+	const kept = ranks ? items.filter(({ key }) => ranks.has(key.id)) : [...items];
+	kept.sort((a, b) => compare(a.key, b.key));
+	return { items: kept, compare };
+}
+
+/** The ISO 8601 text of `ms` in the one form a store's page order holds for, if it has one. */
+function pageTime(ms: number): string | undefined {
+	if (!Number.isSafeInteger(ms)) return undefined;
+	const date = new Date(ms);
+	if (Number.isNaN(date.getTime())) return undefined;
+	const text = date.toISOString();
+	return isCanonicalTime(text) ? text : undefined;
+}
+
+function pagePosition(key: SessionKey): SessionPagePosition | undefined {
+	const modifiedAt = pageTime(key.activeMs);
+	const createdAt = pageTime(key.createdMs);
+	return modifiedAt === undefined || createdAt === undefined ? undefined : { modifiedAt, createdAt, id: key.id };
+}
+
+function positionKey(position: SessionPagePosition): SessionKey {
+	return { activeMs: timeMs(position.modifiedAt), createdMs: timeMs(position.createdAt), id: position.id };
+}
+
+/** A session a multi-session search searches, at its place in the order of the sessions in scope. */
+interface WindowSession {
+	readonly id: string;
+	/** Where a continuation after this session starts: the session's key, or for a resumed session the one before it. */
+	readonly key: SessionKey | undefined;
+	readonly place: number;
+	/** With the search index choosing the sessions: false when it does not cover the session through its last entry. */
+	readonly indexed?: boolean;
+}
+
+/** The sessions one multi-session search call searches, and the part of the order its choice passed over. */
+interface SessionWindow {
+	/** The sessions in scope, the current session left out. */
+	readonly total: number;
+	/** The place of the window's first session: the resumed session's slot when it resumes in one. */
+	readonly offset: number;
+	readonly sessions: readonly WindowSession[];
+	/** Whether the first session is the one a continuation resumes in. */
+	readonly pinned: boolean;
+	/** The place after the last session the choice passed over; the window ends there when every session is searched. */
+	readonly end: number;
+	/** Where a continuation from `end` starts after. */
+	readonly endKey: SessionKey | undefined;
+	/** Whether the search index chose the sessions, so the places between them were ruled out. */
+	readonly filtered: boolean;
+	/** Every key of the scope in order, when the choice read them all: the source of a first page's search position. */
+	readonly keys?: readonly SessionKey[];
+}
+
+/** A window choice that stopped while listing sessions, with the session a continuation resumes in. */
+interface WindowStop {
+	readonly stopped: { readonly reason: BudgetStop; readonly scanned: number; readonly cursor: string };
+	readonly pin: string | undefined;
+}
+
+/** Scopes of at most this many sessions are chosen from every key, so a first page can offer a search position. */
+export const KEYS_MODE_SESSIONS = 2_048;
+/** The most sessions one call's choice passes over. */
+const WINDOW_WALK = 65_536;
+/**
+ * How long one call's choice of sessions may take: after its first question to the store, it asks again only when the
+ * last question's time still fits in what is left. Past it, the call searches what it found and continues after the
+ * last session it passed over, so a rare pattern over a large store takes a few quick calls instead of one slow one.
+ */
+const WINDOW_WALK_MS = 40;
+/** Sessions one question to the store about which may hold a match names. */
+const MATCH_CHUNK = 256;
+
 export function createHistoryRouter(sources: HistorySources): InternalResourceRouter {
 	const limits: HistoryBudget = { ...DEFAULT_HISTORY_BUDGET, ...sources.budget };
 	const newBudget = (signal: AbortSignal | undefined, noteBytes?: number) => {
@@ -687,17 +785,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 		}
 		await budget.pace();
 		// Decode only after discovery finishes. An abandoned or waiting listing needs no copy of an earlier order.
-		const ranks = order?.startsWith("s.") ? new Map(unpackIds(order.slice(2)).map((id, i) => [id, i])) : undefined;
-		const clocks = order?.startsWith("v") ? frozenClocks(order) : undefined;
-		const compare = ranks
-			? (a: SessionKey, b: SessionKey) => ranks.get(a.id)! - ranks.get(b.id)!
-			: clocks
-				? (a: SessionKey, b: SessionKey) => compareFrozen(clocks, a, b)
-				: order === "c"
-					? compareCreated
-					: compareSessionKeys;
-		const items = ranks ? parked.items.filter(({ key }) => ranks.has(key.id)) : parked.items;
-		items.sort((a, b) => compare(a.key, b.key));
+		const { items, compare } = orderedKeys(parked.items, order);
 		return { sessions: items.map((item) => item.summary), keys: items.map((item) => item.key), compare };
 	}
 
@@ -724,6 +812,28 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 	): Promise<{ readonly text: string; readonly preselected?: true }> {
 		const scope =
 			target.project === "all" ? "all projects" : target.project === undefined ? "this project" : target.project;
+		const store = requireStore();
+		const page =
+			store.listPage === undefined
+				? undefined
+				: await budget.race(
+						store.listPage({
+							...projectScope(target),
+							offset: target.offset,
+							limit: target.limit,
+							summaries: true,
+							signal: budget.storeSignal,
+						}),
+					);
+		if (page !== undefined) {
+			budget.takeRows(Math.max(1, page.items.length));
+			return {
+				text: listingText(
+					page.total,
+					page.items.flatMap((item) => item.summary ?? []),
+				),
+			};
+		}
 		const discovered = await discoverSessions(target, budget);
 		if (discovered.stopped !== undefined) {
 			const suffix = positionCursor(target) === undefined ? lineSuffix(selection) : exactLineSuffix(selection);
@@ -734,11 +844,12 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 			};
 		}
 		const sessions = discovered.sessions;
-		const shown = sessions.slice(target.offset, target.offset + target.limit);
-		const next = target.offset + shown.length;
-		return {
-			text: [
-				`# sessions ${windowText(sessions.length, target.offset, shown.length)} in ${scope}, newest first${next < sessions.length ? `; next page: ${pageUrl(target, next)}` : ""}`,
+		return { text: listingText(sessions.length, sessions.slice(target.offset, target.offset + target.limit)) };
+
+		function listingText(total: number, shown: readonly SessionSummary[]): string {
+			const next = target.offset + shown.length;
+			return [
+				`# sessions ${windowText(total, target.offset, shown.length)} in ${scope}, newest first${next < total ? `; next page: ${pageUrl(target, next)}` : ""}`,
 				...shown.map((summary) =>
 					[
 						sessionUrl(summary.id, target),
@@ -750,8 +861,8 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 						sessionLabel(summary),
 					].join(" | "),
 				),
-			].join("\n"),
-		};
+			].join("\n");
+		}
 	}
 
 	async function readSession(
@@ -815,11 +926,12 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 		ranges?: readonly SeqRange[],
 		nextPin?: string,
 		after?: SessionKey,
+		detail = "",
 	): string[] {
 		const end = target.offset + shown;
 		if (target.offset === 0 && end >= total && unreadable === 0) return [];
 		return [
-			`${pageUrl(target, target.offset)}:0: [searched sessions ${windowText(total, target.offset, shown)}${unreadable > 0 ? `, ${unreadable} unreadable` : ""}${end < total ? `; continue with ${pageUrl(target, end, undefined, ranges, nextPin, after)}` : ""}]`,
+			`${pageUrl(target, target.offset)}:0: [searched sessions ${windowText(total, target.offset, shown)}${detail}${unreadable > 0 ? `, ${unreadable} unreadable` : ""}${end < total ? `; continue with ${pageUrl(target, end, undefined, ranges, nextPin, after)}` : ""}]`,
 		];
 	}
 
@@ -831,8 +943,9 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 		reason: BudgetStop,
 		continuation: string | undefined,
 		where: string,
+		detail = "",
 	): string {
-		return `${pageUrl(target, target.offset)}:0: [searched sessions ${windowText(total, target.offset, searched)}${unreadable > 0 ? `, ${unreadable} unreadable` : ""}; ${stopText(reason)}${where}${continuation === undefined ? "" : `; continue with ${continuation}`}]`;
+		return `${pageUrl(target, target.offset)}:0: [searched sessions ${windowText(total, target.offset, searched)}${detail}${unreadable > 0 ? `, ${unreadable} unreadable` : ""}; ${stopText(reason)}${where}${continuation === undefined ? "" : `; continue with ${continuation}`}]`;
 	}
 
 	async function searchOneSession(
@@ -862,6 +975,211 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 			emittedBefore,
 			deferCut,
 		});
+	}
+
+	/** Whether session `id` is listed in `scope`: it exists, is not internal, and is not the current session. */
+	async function listedSession(id: string, scope: { cwd?: string }, budget: HistoryCallBudget): Promise<boolean> {
+		if (id === sources.currentSessionId) return false;
+		const header = await budget.race(requireStore().readHeader(id));
+		if (header === undefined || header.internal === true) return false;
+		return scope.cwd === undefined || (await budget.race(createSessionCwdMatcherAsync(scope.cwd)(header.cwd)));
+	}
+
+	/**
+	 * The sessions a multi-session search call searches. A store that pages its sessions gives them without listing the
+	 * rest: for a scope of more than {@link KEYS_MODE_SESSIONS} sessions one page at a time from the URL's position,
+	 * otherwise from every key of the scope, read from the store's index alone. Either way a search with literals asks the
+	 * store which sessions may hold a match and passes over the others. Any other store lists the scope.
+	 */
+	async function chooseWindow(
+		target: HistoryTarget,
+		prefilter: LiteralQuery | undefined,
+		budget: HistoryCallBudget,
+	): Promise<SessionWindow | WindowStop> {
+		const store = requireStore();
+		const resuming = target.cursor !== undefined && target.cursor.first > 0;
+		const scope = projectScope(target);
+		const exclude = sources.currentSessionId;
+		const match: SessionPageMatch | undefined =
+			prefilter === undefined ? undefined : { anyOf: prefilter, format: HISTORY_TEXT_FORMAT };
+		const after = target.after === undefined ? undefined : pagePosition(target.after);
+		// Only a resumed search that names its session and position, or none, can be paged from that position.
+		const pageable =
+			store.listPage !== undefined &&
+			(target.after === undefined ? !resuming : after !== undefined) &&
+			(!resuming || target.session !== undefined);
+		if (pageable && target.order === undefined) {
+			const pinned = resuming && (await listedSession(target.session!, scope, budget));
+			const room = target.limit - (pinned ? 1 : 0);
+			const firstAsked = performance.now();
+			const first = await budget.race(
+				store.listPage!({
+					...scope,
+					...(exclude === undefined ? {} : { exclude }),
+					...(after === undefined ? { offset: target.offset } : { after }),
+					limit: room,
+					...(match === undefined ? {} : { match }),
+					signal: budget.storeSignal,
+				}),
+			);
+			if (first !== undefined && first.total > KEYS_MODE_SESSIONS) {
+				let walkMs = performance.now() - firstAsked;
+				let lastAskMs = walkMs;
+				const offset = pinned ? Math.max(0, first.start - 1) : first.start;
+				const sessions: WindowSession[] = pinned ? [{ id: target.session!, key: target.after, place: offset }] : [];
+				let page = first;
+				let walked = 0;
+				for (;;) {
+					walked += page.end - page.start;
+					budget.takeRows(Math.max(1, page.end - page.start));
+					for (const item of page.items) {
+						if (item.position.id === target.session && pinned) continue;
+						if (sessions.length - (pinned ? 1 : 0) >= room) break;
+						sessions.push({
+							id: item.position.id,
+							key: positionKey(item.position),
+							place: item.place,
+							...(match === undefined ? {} : { indexed: item.indexed === true }),
+						});
+					}
+					if (
+						sessions.length - (pinned ? 1 : 0) >= room ||
+						page.end >= page.total ||
+						page.last === undefined ||
+						walked >= WINDOW_WALK ||
+						walkMs + lastAskMs > WINDOW_WALK_MS ||
+						budget.spent() !== undefined
+					)
+						break;
+					await budget.pace();
+					const asked = performance.now();
+					const next = await budget.race(
+						store.listPage!({
+							...scope,
+							...(exclude === undefined ? {} : { exclude }),
+							after: page.last,
+							limit: room - (sessions.length - (pinned ? 1 : 0)),
+							...(match === undefined ? {} : { match }),
+							signal: budget.storeSignal,
+						}),
+					);
+					lastAskMs = performance.now() - asked;
+					walkMs += lastAskMs;
+					if (next === undefined) break;
+					page = next;
+				}
+				return {
+					total: page.total,
+					offset,
+					sessions,
+					pinned,
+					end: page.end,
+					endKey: page.last === undefined ? target.after : positionKey(page.last),
+					filtered: match !== undefined,
+				};
+			}
+		}
+		let ordered: { readonly keys: SessionKey[]; readonly compare: typeof compareSessionKeys } | undefined;
+		if (pageable) {
+			const all = await budget.race(
+				store.listPage!({
+					...scope,
+					...(exclude === undefined ? {} : { exclude }),
+					limit: Number.MAX_SAFE_INTEGER,
+					signal: budget.storeSignal,
+				}),
+			);
+			if (all !== undefined) {
+				budget.takeRows(Math.max(1, all.items.length));
+				await budget.pace();
+				const { items, compare } = orderedKeys(
+					all.items.map((item) => ({ key: positionKey(item.position) })),
+					target.order,
+				);
+				ordered = { keys: items.map((item) => item.key), compare };
+			}
+		}
+		if (ordered === undefined) {
+			const pin = positionCursor(target) === undefined ? undefined : target.session;
+			const discovered = await discoverSessions(target, budget, pin, target.order);
+			if (discovered.stopped !== undefined) return { stopped: discovered.stopped, pin };
+			ordered = {
+				keys: discovered.keys.filter((key) => key.id !== sources.currentSessionId),
+				compare: discovered.compare,
+			};
+		}
+		return walkKeys(target, ordered.keys, ordered.compare, match, budget);
+	}
+
+	/** The window of a multi-session search from every key of its scope, in order: see `chooseWindow`. */
+	async function walkKeys(
+		target: HistoryTarget,
+		keys: readonly SessionKey[],
+		compare: typeof compareSessionKeys,
+		match: SessionPageMatch | undefined,
+		budget: HistoryCallBudget,
+	): Promise<SessionWindow> {
+		const store = requireStore();
+		const resuming = target.cursor !== undefined && target.cursor.first > 0;
+		const pinnedAt =
+			resuming && target.session !== undefined ? keys.findIndex((key) => key.id === target.session) : -1;
+		const pinned = pinnedAt !== -1;
+		const after = target.after;
+		const restStart =
+			after !== undefined
+				? keys.findIndex((key) => compare(key, after) > 0)
+				: pinned
+					? Math.max(target.offset, pinnedAt) + 1
+					: target.offset;
+		const restFrom = restStart === -1 ? keys.length : Math.min(restStart, keys.length);
+		const offset = pinned ? Math.max(0, restFrom - 1) : restFrom;
+		const sessions: WindowSession[] = pinned
+			? [{ id: target.session!, key: after ?? keys[restFrom - 1], place: offset }]
+			: [];
+		const room = target.limit - (pinned ? 1 : 0);
+		const filter = match !== undefined && store.matchSessions !== undefined;
+		let end = restFrom;
+		let verdicts: ReadonlyMap<string, SessionMatchVerdict> | undefined;
+		let keptThrough = restFrom;
+		let walkMs = 0;
+		let lastAskMs = 0;
+		while (end < keys.length && sessions.length - (pinned ? 1 : 0) < room) {
+			if (end - restFrom >= WINDOW_WALK || (end > restFrom && budget.spent() !== undefined)) break;
+			if (filter && end >= keptThrough) {
+				if (end > restFrom && walkMs + lastAskMs > WINDOW_WALK_MS) break;
+				keptThrough = Math.min(keys.length, end + MATCH_CHUNK);
+				const ids = keys.slice(end, keptThrough).map((key) => key.id);
+				if (end > restFrom) await budget.pace();
+				const asked = performance.now();
+				verdicts = await budget.race(store.matchSessions!(ids, match, budget.storeSignal));
+				lastAskMs = performance.now() - asked;
+				walkMs += lastAskMs;
+				budget.takeRows(1);
+			}
+			const key = keys[end]!;
+			end++;
+			if (pinned && key.id === target.session) continue;
+			// Only a session the index rules out is passed over: one the store doesn't answer for may hold a match.
+			if (verdicts?.get(key.id)?.mayMatch === false) continue;
+			sessions.push({
+				id: key.id,
+				key,
+				place: end - 1,
+				...(filter ? { indexed: verdicts?.get(key.id)?.indexed === true } : {}),
+			});
+		}
+		// Sessions the store already ruled out after the last one kept are covered too: the next call starts after them.
+		while (end < keptThrough && verdicts?.get(keys[end]!.id)?.mayMatch === false) end++;
+		return {
+			total: keys.length,
+			offset,
+			sessions,
+			pinned,
+			end,
+			endKey: end > restFrom ? keys[end - 1] : pinned ? sessions[0]!.key : after,
+			filtered: filter,
+			keys,
+		};
 	}
 
 	async function searchSessions(
@@ -941,14 +1259,14 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 				...result.lines,
 			];
 		}
-		const pin = positionCursor(target) === undefined ? undefined : target.session;
-		const discovered = await discoverSessions(target, budget, pin, target.order);
-		if (discovered.stopped !== undefined) {
-			const contUrl = pageUrl(target, target.offset, discovered.stopped.cursor, request.ranges, pin, target.after);
+		const chosen = await chooseWindow(target, prefilter, budget);
+		if ("stopped" in chosen) {
+			const { stopped } = chosen;
+			const contUrl = pageUrl(target, target.offset, stopped.cursor, request.ranges, chosen.pin, target.after);
 			const lines = [
 				charged(
 					budget,
-					`${pageUrl(target, target.offset)}:0: [searched sessions 0 of ${discovered.stopped.scanned}+; ${stopText(discovered.stopped.reason)} after scanning ${discovered.stopped.scanned} sessions; continue with ${contUrl}]`,
+					`${pageUrl(target, target.offset)}:0: [searched sessions 0 of ${stopped.scanned}+; ${stopText(stopped.reason)} after scanning ${stopped.scanned} sessions; continue with ${contUrl}]`,
 				),
 			];
 			return () => {
@@ -957,35 +1275,25 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 			};
 		}
 		const store = requireStore();
-		const candidateKeys: SessionKey[] = [];
-		const candidates = discovered.sessions.filter((summary, index) => {
-			if (summary.id === sources.currentSessionId) return false;
-			candidateKeys.push(discovered.keys[index]!);
-			return true;
-		});
+		const { total, sessions: window, pinned } = chosen;
 		const resuming = target.cursor !== undefined && target.cursor.first > 0;
-		const pinnedAt =
-			resuming && target.session !== undefined
-				? candidates.findIndex((summary) => summary.id === target.session)
-				: -1;
-		const pinnedGone = resuming && target.session !== undefined && pinnedAt === -1;
-		const pinned = pinnedAt === -1 ? undefined : candidates[pinnedAt];
-		const after = target.after;
-		const restStart =
-			after !== undefined
-				? candidateKeys.findIndex((key) => discovered.compare(key, after) > 0)
-				: pinned !== undefined
-					? Math.max(target.offset, pinnedAt) + 1
-					: target.offset;
-		const restFrom = restStart === -1 ? candidates.length : restStart;
-		const scope: HistoryTarget = { ...target, offset: pinned === undefined ? restFrom : Math.max(0, restFrom - 1) };
-		const rest = candidates
-			.slice(restFrom)
-			.filter((summary) => summary.id !== pinned?.id)
-			.slice(0, target.limit - (pinned === undefined ? 0 : 1));
-		const window = pinned === undefined ? rest : [pinned, ...rest];
-		const positionOf = (index: number): SessionKey | undefined =>
-			index === 0 && pinned !== undefined ? (after ?? candidateKeys[restFrom - 1]) : sessionKey(window[index]!);
+		const pinnedGone = resuming && target.session !== undefined && !pinned;
+		const scope: HistoryTarget = { ...target, offset: chosen.offset };
+		const positionOf = (index: number): SessionKey | undefined => window[index]!.key;
+		/** The place a session after the pinned one, or the window's first session, starts the walk at. */
+		const walkFrom = chosen.offset + (pinned ? 1 : 0);
+		/** How the coverage of the first `searched` window sessions, through place `through`, came about. */
+		const detail = (searched: number, through: number): string => {
+			if (!chosen.filtered) return "";
+			const walked = window.slice(0, searched).filter((_, index) => !(pinned && index === 0));
+			const ruledOut = Math.max(0, through - walkFrom - walked.length);
+			const unindexed = walked.filter((session) => session.indexed === false).length;
+			const parts = [
+				...(ruledOut > 0 ? [`${ruledOut} ruled out by the search index`] : []),
+				...(unindexed > 0 ? [`${unindexed} not fully indexed`] : []),
+			];
+			return parts.length === 0 ? "" : ` (${parts.join(", ")})`;
+		};
 		const out: string[] = [];
 		const notes: string[] = pinnedGone
 			? [
@@ -998,7 +1306,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 		let unreadable = 0;
 		const searched: {
 			readonly index: number;
-			readonly summary: SessionSummary;
+			readonly session: WindowSession;
 			readonly start: number;
 			readonly unreadable: number;
 			readonly result?: SessionSearchResult;
@@ -1016,35 +1324,38 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 		) =>
 			stoppedCoverage(
 				scope,
-				candidates.length,
-				index + 1,
+				total,
+				window[index]!.place + 1 - scope.offset,
 				unreadableBefore,
 				reason,
-				pageUrl(scope, scope.offset + index, formatSearchCursor(next), request.ranges, id, positionOf(index)),
+				pageUrl(scope, window[index]!.place, formatSearchCursor(next), request.ranges, id, positionOf(index)),
 				` at entry ${next.seq}${totalText(lastSeq)} in ${sessionUrl(id, target)}${clause}`,
+				detail(index + 1, window[index]!.place + 1),
 			);
-		const nextSessionFooter = (index: number, reason: BudgetStop, unreadableAfter: number): string =>
-			stoppedCoverage(
+		const nextSessionFooter = (index: number, reason: BudgetStop, unreadableAfter: number): string => {
+			const next = window[index]!.place + 1;
+			return stoppedCoverage(
 				scope,
-				candidates.length,
-				index + 1,
+				total,
+				next - scope.offset,
 				unreadableAfter,
 				reason,
-				scope.offset + index + 1 < candidates.length
-					? pageUrl(scope, scope.offset + index + 1, undefined, request.ranges, undefined, positionOf(index))
-					: undefined,
+				next < total ? pageUrl(scope, next, undefined, request.ranges, undefined, positionOf(index)) : undefined,
 				"",
+				detail(index + 1, next),
 			);
+		};
 		const afterFooter = (index: number, reason: BudgetStop, unreadableAfter: number): string[] =>
 			index + 1 >= window.length
 				? coverage(
 						scope,
-						candidates.length,
-						window.length,
+						total,
+						chosen.end - scope.offset,
 						unreadableAfter,
 						request.ranges,
 						undefined,
-						window.length === 0 ? after : positionOf(window.length - 1),
+						chosen.endKey,
+						detail(window.length, chosen.end),
 					)
 				: [nextSessionFooter(index, reason, unreadableAfter)];
 		const pastEnd = (next: SearchResume, lastSeq: number) =>
@@ -1053,7 +1364,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 			(next.seq > lastSeq ||
 				(request.ranges !== undefined && !mergeSeqRanges(request.ranges).some((range) => range.end >= next.seq)));
 		let ending: (room: number) => string[] = () => afterFooter(window.length - 1, "byte", unreadable);
-		for (const [index, summary] of window.entries()) {
+		for (const [index, session] of window.entries()) {
 			const spent = budget.spent();
 			if (spent && index > 0) {
 				const unreadableBefore = unreadable;
@@ -1068,7 +1379,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 			const unreadableBefore = unreadable;
 			try {
 				const result = await searchOneSession(
-					summary.id,
+					session.id,
 					target,
 					request,
 					prefilter,
@@ -1088,14 +1399,14 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 					(result.skipped === undefined &&
 						result.checkpoints.at(-1)?.lines === result.lines.length &&
 						pastEnd(stopped.resume, result.lastSeq));
-				searched.push({ index, summary, start, unreadable: unreadableBefore, result, complete });
+				searched.push({ index, session, start, unreadable: unreadableBefore, result, complete });
 				if (stopped && !complete) {
 					ending = (room) => [
 						fittingLine(
 							(clause) =>
 								stopFooter(
 									index,
-									summary.id,
+									session.id,
 									stopped.resume,
 									result.lastSeq,
 									stopped.reason,
@@ -1118,19 +1429,20 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 					ending = () => [
 						stoppedCoverage(
 							scope,
-							candidates.length,
-							index + 1,
+							total,
+							session.place + 1 - scope.offset,
 							unreadableBefore,
 							"time",
-							pageUrl(scope, scope.offset + index, cursor, request.ranges, summary.id, positionOf(index)),
-							` in ${sessionUrl(summary.id, target)}`,
+							pageUrl(scope, session.place, cursor, request.ranges, session.id, positionOf(index)),
+							` in ${sessionUrl(session.id, target)}`,
+							detail(index + 1, session.place + 1),
 						),
 					];
 					break;
 				}
 				if (budget.signal?.aborted) throw error;
 				unreadable++;
-				searched.push({ index, summary, start, unreadable: unreadableBefore, complete: true });
+				searched.push({ index, session, start, unreadable: unreadableBefore, complete: true });
 			}
 			ending = () => afterFooter(window.length - 1, "byte", unreadable);
 		}
@@ -1141,7 +1453,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 		const checkpointFooter = (session: (typeof searched)[number], next: SearchResume, cut = false): string[] => {
 			const lastSeq = session.result?.lastSeq ?? 0;
 			if (!pastEnd(next, lastSeq))
-				return [stopFooter(session.index, session.summary.id, next, lastSeq, "byte", session.unreadable)];
+				return [stopFooter(session.index, session.session.id, next, lastSeq, "byte", session.unreadable)];
 			return cut
 				? [nextSessionFooter(session.index, "byte", session.unreadable)]
 				: afterFooter(session.index, "byte", session.unreadable);
@@ -1174,16 +1486,18 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 			if (first === undefined || checkpoint === undefined) return natural;
 			const footer = checkpointFooter(first, checkpoint.next, true);
 			const row = out[first.start + checkpoint.match]!;
-			const textStart = row.indexOf(": ", sessionUrl(first.summary.id, target).length) + 2;
+			const textStart = row.indexOf(": ", sessionUrl(first.session.id, target).length) + 2;
 			const roomForRow = room - linesBytes([...footer, ...fixedLines()]);
 			if (textStart < 2 || Buffer.byteLength(row.slice(0, textStart + 1), "utf8") > roomForRow) return natural;
 			return page(footer, [cutTextToUtf8Bytes(row, roomForRow)]);
 		};
-		// An older URL keeps its original meaning through the rest of its chain.
-		if (!positions || (!target.order && (target.after || target.session))) return fitPage;
+		// An older URL keeps its original meaning through the rest of its chain. A window chosen without every key of
+		// the scope offers no position: its scope is too large for one to fit a URL.
+		const keys = chosen.keys;
+		if (!positions || keys === undefined || (!target.order && (target.after || target.session))) return fitPage;
 		return (room) => {
 			const lines = fitPage(room);
-			positions.offer(lines[0], (available) => target.order ?? sessionPosition(candidateKeys, available));
+			positions.offer(lines[0], (available) => target.order ?? sessionPosition(keys, available));
 			return lines;
 		};
 	}

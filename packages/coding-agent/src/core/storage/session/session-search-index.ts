@@ -254,6 +254,13 @@ interface TrigramEngine {
 		cappedTo: number,
 		limit: number,
 	): SqliteStatement;
+	/**
+	 * The `sid` of each indexed row, of any session, whose text may hold `literal`, for a statement that appends its own
+	 * `LIMIT`; undefined where the index cannot find such rows without reading every row.
+	 */
+	sessionHits(tables: SearchTables, literal: string): SqliteStatement | undefined;
+	/** True when session `st.sid` has an indexed row whose text may hold `literal`; the alias `st` is the state row. */
+	sessionProbe(tables: SearchTables, literal: string): SqliteStatement;
 	candidatesFromFirstWindow(
 		database: SqliteDatabase,
 		tables: SearchTables,
@@ -412,6 +419,18 @@ const sqliteFts: TrigramEngine = {
 		return {
 			sql: `DELETE FROM ${tables.fts} WHERE rowid BETWEEN (SELECT sid << 40 FROM ${tables.state} WHERE session_id = ?) AND (SELECT (sid << 40) + 1099511627775 FROM ${tables.state} WHERE session_id = ?)`,
 			params: [sessionId, sessionId],
+		};
+	},
+	sessionHits(tables, literal) {
+		return {
+			sql: `SELECT rowid >> 40 AS sid FROM ${tables.fts} WHERE ${tables.fts} MATCH ?`,
+			params: [ftsLiteral(literal)],
+		};
+	},
+	sessionProbe(tables, literal) {
+		return {
+			sql: `EXISTS (SELECT 1 FROM ${tables.fts} WHERE ${tables.fts} MATCH ? AND rowid BETWEEN st.sid << 40 AND (st.sid << 40) + 1099511627775)`,
+			params: [ftsLiteral(literal)],
 		};
 	},
 	firstCandidatesWindow(tables, sessionId, sets, fromSeq, cappedTo, limit) {
@@ -649,6 +668,21 @@ const postgresTrigrams: TrigramEngine = {
 			params: [sessionId],
 		};
 	},
+	sessionHits(tables, literal) {
+		// Text without three letters or digits in a row gives the trigram index nothing to look up: such a read would
+		// scan the whole table.
+		if (likeColumn(literal) !== "body") return undefined;
+		return {
+			sql: `SELECT sid FROM ${tables.entries} WHERE body LIKE ? ESCAPE '\\'`,
+			params: [likePattern(literal)],
+		};
+	},
+	sessionProbe(tables, literal) {
+		return {
+			sql: `EXISTS (SELECT 1 FROM ${tables.entries} AS hit WHERE hit.sid = st.sid AND ${likeColumn(literal).replace("body", "hit.body")} LIKE ? ESCAPE '\\')`,
+			params: [likePattern(literal)],
+		};
+	},
 	firstCandidatesWindow(tables, sessionId, sets, fromSeq, cappedTo, limit) {
 		const firstWinCap = Math.min(cappedTo, fromSeq + SEQ_WINDOW - 1);
 		if (sets.every((all) => all.length === 1)) {
@@ -764,6 +798,27 @@ function mergeCandidateSeqs(
 ): readonly number[] {
 	if (wholeSeqs.length === 0) return engineSeqs;
 	return [...new Set([...engineSeqs, ...wholeSeqs])].sort((a, b) => a - b).slice(0, limit);
+}
+
+/** The most indexed rows a page of sessions reads per literal before it reads each session's rows instead. */
+export const SESSION_FILTER_HITS = 4_096;
+
+/**
+ * The SQL with which one statement keeps, of the sessions it walks, those that may hold a match (see
+ * `SessionPageQuery.match`). The expressions read `st`, the session's search state row LEFT JOINed on
+ * `st.session_id`, and `w.last_seq`, the session's last entry.
+ */
+export interface SessionFilterSql {
+	/** The common table expressions the expressions read, each `name AS MATERIALIZED (...)`. */
+	readonly ctes: readonly SqliteStatement[];
+	/** True for a session the index covers through its last entry. */
+	readonly covered: SqliteStatement;
+	/** True for a session that may hold a match: one the index does not cover, or whose indexed text may. */
+	readonly keep: SqliteStatement;
+	/** True when every literal's indexed rows were read whole, so no session's rows are read on their own. */
+	readonly listed: SqliteStatement;
+	/** The state table, to join as `st`. */
+	readonly state: string;
 }
 
 export class SqlSessionSearchIndex implements SessionSearchIndex {
@@ -1415,6 +1470,60 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 		}, this.searchWrite(sessionId));
 		if (prepared) this.writesPrepared = true;
 		return result;
+	}
+
+	/**
+	 * The SQL with which a page of sessions keeps those that may hold text with every literal of some set of `anyOf`, by
+	 * the index for text format `format`. Each literal's test is the one `candidates` makes of an entry, so a session
+	 * that `candidates` would give an entry of is kept. A literal's indexed rows are read once for the statement, up to
+	 * {@link SESSION_FILTER_HITS} of them; a literal with more is tested in each session's own rows.
+	 */
+	sessionFilter(anyOf: readonly (readonly string[])[], format: number): SessionFilterSql {
+		const covered: SqliteStatement = {
+			sql: "(st.sid IS NOT NULL AND st.format = ? AND st.revision LIKE 'g:%' AND st.indexed_seq = w.last_seq)",
+			params: [format],
+		};
+		const sets = normalizeSets(anyOf);
+		const literals = [...new Set(sets.flat())];
+		const hits = literals.map((literal) => this.engine.sessionHits(this.tables, literal));
+		// A set left without a literal the index can look up gives no session the index can rule out.
+		if (sets.length === 0 || sets.length !== anyOf.length || hits.some((hit) => hit === undefined))
+			return {
+				ctes: [],
+				covered,
+				keep: { sql: "w.last_seq > 0", params: [] },
+				listed: { sql: "1 = 1", params: [] },
+				state: this.tables.state,
+			};
+		const ctes = hits.map((hit, index) => ({
+			sql: `search_hits_${index} AS MATERIALIZED (${hit!.sql} LIMIT ?)`,
+			params: [...hit!.params, SESSION_FILTER_HITS],
+		}));
+		const complete = (index: number) => `(SELECT count(*) FROM search_hits_${index}) < ?`;
+		const params: SqliteValue[] = [...covered.params];
+		const tests = sets.map((all) =>
+			all
+				.map((literal) => {
+					const index = literals.indexOf(literal);
+					const probe = this.engine.sessionProbe(this.tables, literal);
+					params.push(SESSION_FILTER_HITS, ...probe.params);
+					return `(CASE WHEN ${complete(index)} THEN st.sid IN (SELECT sid FROM search_hits_${index}) ELSE ${probe.sql} END)`;
+				})
+				.join(" AND "),
+		);
+		return {
+			ctes,
+			covered,
+			keep: {
+				sql: `(w.last_seq > 0 AND (NOT ${covered.sql} OR st.entry_id <> '' OR ${tests.map((test) => `(${test})`).join(" OR ")}))`,
+				params,
+			},
+			listed: {
+				sql: `(${literals.map((_, index) => complete(index)).join(" AND ")})`,
+				params: literals.map(() => SESSION_FILTER_HITS),
+			},
+			state: this.tables.state,
+		};
 	}
 
 	async candidates(

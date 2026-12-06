@@ -2,6 +2,12 @@ import type {
 	SessionEntriesPage,
 	SessionEntriesQuery,
 	SessionEntryAt,
+	SessionMatchVerdict,
+	SessionPage,
+	SessionPageItem,
+	SessionPageMatch,
+	SessionPagePosition,
+	SessionPageQuery,
 	SessionSearchBacklogItem,
 	SessionSearchBacklogPage,
 	SessionSearchCoverage,
@@ -45,3 +51,22 @@ export const historyBackfillLease = async (index: SessionSearchIndex): Promise<b
 
 export const historyIndexSummary = (index: SessionSearchIndex): Promise<SessionSearchIndexSummary> | undefined =>
 	index.summary?.(3);
+
+export const nextSessionPage = (
+	store: SessionStore,
+	page: SessionPage,
+): Promise<SessionPage | undefined> | undefined => {
+	const after: SessionPagePosition | undefined = page.last;
+	const query: SessionPageQuery = { cwd: "/project", limit: 25, ...(after === undefined ? {} : { after }) };
+	return store.listPage?.(query);
+};
+
+export const sessionsThatMayMatch = (
+	store: SessionStore,
+	items: readonly SessionPageItem[],
+	match: SessionPageMatch,
+): Promise<ReadonlyMap<string, SessionMatchVerdict> | undefined> | undefined =>
+	store.matchSessions?.(
+		items.map((item) => item.position.id),
+		match,
+	);

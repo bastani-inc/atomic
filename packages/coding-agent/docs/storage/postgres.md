@@ -107,6 +107,7 @@ Run `atomic storage migrate` once as the owner role after upgrading Atomic and b
 - **Non-blocking index rebuilds:** rebuilds the `snapshot_session_links` index concurrently without blocking writes (with a 6-hour statement timeout for large tables).
 - **Table tuning:** applies `fillfactor`, autovacuum thresholds, search index parameters, unlogged wake-up notices, and `lz4` compression where supported (see [Server tuning](/storage/postgres/tuning)). Each table tuning statement uses a 2-second `lock_timeout` and gracefully skips busy tables rather than failing the migration—re-run later if any table was reported busy.
 - **Search trigram index:** installs `pg_trgm` once allowed on managed providers (see [Managed PostgreSQL services](#managed-postgresql-services)).
+- **History page indexes:** adds the sessions table indexes that `history://sessions` reads one page at a time (see [How searches across sessions use the index](/sessions#searches-across-sessions)).
 
 Running `atomic storage migrate` on an already up-to-date database is a no-op.
 

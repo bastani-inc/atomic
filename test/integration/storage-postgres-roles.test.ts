@@ -360,7 +360,19 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL owner and runtime 
 			await grantRuntime(await roles.open("owner"), roles);
 			const statements: string[] = [];
 			const open = async () => recording(await roles.open("runtime"), statements);
-			await (await SqlSessionStore.open(await open(), { prefix: PREFIX })).close();
+			const runtimeSessions = await SqlSessionStore.open(await open(), { prefix: PREFIX });
+			// The owner's migrate added the indexes `history://sessions` pages from: the runtime role reads with them.
+			assert.deepEqual(await runtimeSessions.listPage({ limit: 1 }), { total: 0, start: 0, items: [], end: 0 });
+			await runtimeSessions.close();
+			const indexes = await (await roles.open("owner")).all<{ name: string }>(
+				"SELECT indexname AS name FROM pg_catalog.pg_indexes WHERE schemaname = current_schema() AND indexname LIKE ? ORDER BY indexname",
+				`${PREFIX}session_sessions_%`,
+			);
+			for (const name of ["other_times", "recent", "recent_all"])
+				assert.ok(
+					indexes.some((row) => row.name === `${PREFIX}session_sessions_${name}`),
+					`${name} in ${indexes.map((row) => row.name).join(", ")}`,
+				);
 			const broker = await openIntercomBrokerState({ prefix: PREFIX, openDatabase: open });
 			// #6560: the ended-child queue, which a broker opens only when a subagent ends, finds its tables too.
 			const queue = await broker.state.openEndedChildQueue!({ home: "runtime-home", holder: "runtime-broker" });
