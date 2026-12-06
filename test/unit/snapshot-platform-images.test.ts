@@ -51,6 +51,7 @@ import {
 	resolveWorktreeStateDir,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import { detachedImageShowsListing } from "../../packages/coding-agent/src/core/snapshots/restore.js";
+import { windowsPowerShellEnvironment } from "../../packages/coding-agent/src/utils/windows-powershell.ts";
 
 /** Set to make the source build's listing comparison answer without a real mounted volume behind it. */
 const listingMatches = vi.hoisted(() => ({ value: undefined as boolean | undefined }));
@@ -878,7 +879,7 @@ describe("worktree images on Windows", () => {
 			const powershell = (command: string) =>
 				spawnSync("powershell.exe", ["-NoProfile", "-Command", command], {
 					encoding: "utf8",
-					env: { ...process.env, ATOMIC_TEST_IMAGE: imagePath },
+					env: windowsPowerShellEnvironment({ ...process.env, ATOMIC_TEST_IMAGE: imagePath }),
 				});
 			const attached = () =>
 				powershell("[string](Get-DiskImage -ImagePath $env:ATOMIC_TEST_IMAGE).Attached").stdout.trim();
@@ -950,7 +951,10 @@ describe("worktree images on Windows", () => {
 					"-Command",
 					"$a = Get-Acl -LiteralPath $env:ATOMIC_TEST_IMAGE; $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User; [string]$a.AreAccessRulesProtected; @($a.Access | Where-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]) -eq $me -and ($_.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::Modify) -eq [System.Security.AccessControl.FileSystemRights]::Modify }).Count",
 				],
-				{ encoding: "utf8", env: { ...process.env, ATOMIC_TEST_IMAGE: init.imagePath } },
+				{
+					encoding: "utf8",
+					env: windowsPowerShellEnvironment({ ...process.env, ATOMIC_TEST_IMAGE: init.imagePath }),
+				},
 			);
 			assert.deepEqual(acl.stdout.trim().split(/\r?\n/u), ["True", "1"], acl.stderr);
 			mkdirSync(join(worktree, "bin"));
@@ -1025,6 +1029,7 @@ describe("a Windows worktree folder shows its own chain's volume", () => {
 	const ps = (script: string): { readonly status: number | null; readonly out: string; readonly err: string } => {
 		const res = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
 			encoding: "utf8",
+			env: windowsPowerShellEnvironment(),
 		});
 		return { status: res.status, out: res.stdout.trim(), err: res.stderr.trim() };
 	};
