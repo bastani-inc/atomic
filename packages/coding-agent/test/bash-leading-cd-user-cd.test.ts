@@ -123,6 +123,8 @@ describe.runIf(process.platform !== "win32")("a leading cd when the startup file
 				`  echo "from $PWD, previously \${OLDPWD-unset}, to $1"`,
 				'  builtin cd "$@"',
 				"}",
+				// Atomic's own steps must not call the user's unset either.
+				'unset() { echo "user unset $*"; builtin unset "$@"; }',
 				"",
 			].join("\n"),
 		);
@@ -148,7 +150,10 @@ describe.runIf(process.platform !== "win32")("a leading cd when the startup file
 	});
 
 	test("when the starting folder can't be entered again, none of the command runs", async () => {
-		bashrc('cd() { echo "user cd $1"; builtin cd "$@"; }\n');
+		// Startup files can also define functions named after the builtins Atomic uses, such as an `exit` that returns.
+		bashrc(
+			'cd() { echo "user cd $1"; builtin cd "$@"; }\nexit() { echo "user exit"; }\nunset() { echo "user unset"; }\n',
+		);
 		const start = join(sandbox, "start");
 		mkdirSync(start);
 		const bash = bashTool(start);
@@ -157,7 +162,7 @@ describe.runIf(process.platform !== "win32")("a leading cd when the startup file
 
 		const output = await bash.run("cd ../sub; echo tail");
 
-		assert.doesNotMatch(output, /user cd|tail/);
+		assert.doesNotMatch(output, /user cd|user exit|user unset|tail/);
 		assert.match(output, /Command exited with code 1$/);
 		assert.equal(bash.seen.cwd, join(sandbox, "sub"));
 		await bash.dispose();

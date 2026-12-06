@@ -108,7 +108,9 @@ export async function stripLeadingCdCommandAsync(
  * before any of the command runs.
  */
 export function runFromStartingFolder(cwd: string, command: string, dialect?: "posix" | "powershell"): string {
+	// The startup files may define functions or aliases named `cd`, `exit`, `unset`, `Set-Location` or `Write-Error`:
+	// `builtin` and module-qualified names reach the shell's own, and a backslash keeps an alias named `builtin` out.
 	if (dialect === "powershell")
-		return `try { Set-Location -LiteralPath ${powerShellQuote(cwd)} -ErrorAction Stop } catch { Write-Error $_; exit 1 }; ${command}`;
-	return `__atomic_oldpwd=\${OLDPWD-}; __atomic_had=\${OLDPWD+1}; builtin cd -- ${posixQuote(cwd)} || exit; if [ -n "$__atomic_had" ]; then OLDPWD=$__atomic_oldpwd; else unset OLDPWD; fi; unset __atomic_oldpwd __atomic_had; ${command}`;
+		return `try { Microsoft.PowerShell.Management\\Set-Location -LiteralPath ${powerShellQuote(cwd)} -ErrorAction Stop } catch { Microsoft.PowerShell.Utility\\Write-Error $_; exit 1 }; ${command}`;
+	return `__atomic_oldpwd=\${OLDPWD-}; __atomic_had=\${OLDPWD+1}; \\builtin cd -- ${posixQuote(cwd)} || \\builtin exit; case $__atomic_had in 1) OLDPWD=$__atomic_oldpwd ;; *) \\builtin unset OLDPWD ;; esac; \\builtin unset __atomic_oldpwd __atomic_had; ${command}`;
 }
