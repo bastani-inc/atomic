@@ -59,6 +59,7 @@ export const DEFAULT_HISTORY_BUDGET: HistoryBudget = {
  */
 export const historyTaskDeadline = asyncScope<number>();
 export const HISTORY_TEXT_FORMAT = 3;
+/** The matches a search of many sessions shows from each one; a search of one session shows as many as fit. */
 export const MAX_MATCHES_PER_SESSION = 10;
 
 const SLICE_MS = 2;
@@ -72,7 +73,7 @@ const SLICE_MS = 2;
 const NATIVE_ON_THREAD_MS = 0.5;
 const PROGRESS_FLOOR_MS = 250;
 const STORE_WAIT_MIN_MS = 15;
-const NOTE_RESERVE_BYTES = 600;
+export const NOTE_RESERVE_BYTES = 600;
 const PAGE_SEQS = 256;
 const OUTLINE_PAGE_SEQS = 32;
 const LOOKAHEAD_PAGE_SEQS = 32;
@@ -1270,6 +1271,8 @@ export interface SessionSearchResult {
 	readonly windowCut: boolean;
 	readonly skipped?: number;
 	readonly stopped?: { readonly reason: BudgetStop; readonly resume: SearchResume };
+	/** Where the byte budget ran out among the matching lines of entry `seq`, after one of them: how many it didn't show. */
+	readonly moreInEntry?: { readonly seq: number; readonly lines: number };
 }
 
 export interface SessionSearchRequest {
@@ -1284,6 +1287,8 @@ export interface SessionSearchRequest {
 	readonly budget: HistoryCallBudget;
 	readonly emittedBefore?: boolean;
 	readonly deferCut?: boolean;
+	/** The matches the search shows before it only counts the rest; absent, it shows as many as its byte budget fits. */
+	readonly maxMatches?: number;
 }
 
 interface EntryMatchUnit {
@@ -1337,6 +1342,7 @@ class SessionSearcher {
 	private lastEmitted = { seq: 0, line: -1 };
 	private emittedAny: boolean;
 	private skipped: number | undefined;
+	private moreInEntry: SessionSearchResult["moreInEntry"];
 	private readonly checkpoints: SearchCheckpoint[] = [];
 	private windowCut = false;
 	private windowRowsLeft = WINDOW_MAX_SEQS + 2 * CONTEXT_SPAN_SEQS;
@@ -2337,15 +2343,22 @@ class SessionSearcher {
 					? { seq, matchIndex: 0, lineOffset: sliceContext.nextSliceStart }
 					: { seq: seq + 1, matchIndex: 0 };
 		const matchStartLinesInEntry = new Set(units.slice(skipUnits).map((u) => u.startLine));
+		/** A byte stop at `resume`; among this entry's matching lines, after one of them, it notes how many it didn't show. */
+		const byteStop = (resume: SearchResume) => {
+			if (!this.multiline && resume.seq === seq && resume.matchIndex > 0)
+				this.moreInEntry = { seq, lines: units.length - resume.matchIndex };
+			return { reason: "byte" as const, resume };
+		};
 
 		for (let unitIdx = skipUnits; unitIdx < units.length; unitIdx++) {
 			const unit = units[unitIdx]!;
-			if (this.shown >= MAX_MATCHES_PER_SESSION) {
+			const { maxMatches } = this.search;
+			if (maxMatches !== undefined && this.shown >= maxMatches) {
 				this.firstMore ??= resumeAtUnit(unitIdx);
 				this.more++;
 				continue;
 			}
-			const noteReserve = this.shown === MAX_MATCHES_PER_SESSION - 1 ? this.moreNoteReserveBytes() : 0;
+			const noteReserve = this.shown === (maxMatches ?? 0) - 1 ? this.moreNoteReserveBytes() : 0;
 			const beforeRows = await this.collectContextBefore(entry, unit.startLine, matchStartLinesInEntry);
 			if (beforeRows === "timedOut") return { reason: "time", resume: resumeAtUnit(unitIdx) };
 			const matchRow = formatSearchTextLine(label, seq, entry.lineAt(unit.startLine), true);
@@ -2398,10 +2411,10 @@ class SessionSearcher {
 				this.checkpoints.push({ lines: this.lines.length, match, next: nextResume });
 				this.shown++;
 				this.emittedAny = true;
-				return { reason: "byte", resume: nextResume };
+				return byteStop(nextResume);
 			}
 
-			return { reason: "byte", resume: resumeAtUnit(unitIdx) };
+			return byteStop(resumeAtUnit(unitIdx));
 		}
 		return undefined;
 	}
@@ -2554,6 +2567,7 @@ class SessionSearcher {
 			windowCut: this.windowCut,
 			...(this.skipped === undefined ? {} : { skipped: this.skipped }),
 			...(stopped ? { stopped } : {}),
+			...(stopped?.reason === "byte" && this.moreInEntry !== undefined ? { moreInEntry: this.moreInEntry } : {}),
 		};
 	}
 
