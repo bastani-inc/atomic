@@ -92,18 +92,22 @@ export const ATOMIC_CREDENTIAL_VARIABLES: readonly string[] = [
 	"ANTHROPIC_SERVICE_ACCOUNT_ID",
 ];
 
-/** Variables a storage selection's `secrets` read with `{ "env": NAME }`, noted as Atomic reads them. */
-const storageSecretVariables = new Set<string>();
+/**
+ * Variables Atomic is configured to read its own credentials from, noted when the configuration is loaded: a storage
+ * selection's `secrets` with `{ "env": NAME }`, and an MCP server's `oauth.clientSecret`. Ambient credentials that the
+ * user's own tools read as well (`OPENAI_API_KEY`, `AWS_WEB_IDENTITY_TOKEN_FILE`) are left to the policy.
+ */
+const configuredCredentialVariables = new Set<string>();
 
 /** Note that Atomic read a credential of its own from the variable `name`, so commands never get it. */
 export function noteAtomicCredentialVariable(name: string): void {
-	storageSecretVariables.add(name.toUpperCase());
+	configuredCredentialVariables.add(name.toUpperCase());
 }
 
 /** Whether `name` is one of Atomic's own credentials. Names compare ignoring case, as Windows compares them. */
 export function isAtomicCredentialVariable(name: string): boolean {
 	const upper = name.toUpperCase();
-	return ATOMIC_CREDENTIAL_VARIABLES.includes(upper) || storageSecretVariables.has(upper);
+	return ATOMIC_CREDENTIAL_VARIABLES.includes(upper) || configuredCredentialVariables.has(upper);
 }
 
 /** A `*` and `?` pattern as a test of a whole name, ignoring case. */

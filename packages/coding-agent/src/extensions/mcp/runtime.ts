@@ -11,11 +11,14 @@ import { pathToFileURL } from "node:url";
 import { VERSION } from "../../config.js";
 import { resolveMcpServerUrl } from "../../core/mcp-servers.ts";
 import {
+	getConfigValueEnvVarNames,
+	isLegacyEnvVarNameConfigValue,
 	resolveConfigValueOrThrowAsync,
 	resolveConfigValueUncachedAsync,
 	resolveHeadersOrThrowAsync,
 	resolveTemplateConfigValue,
 } from "../../core/resolve-config-value.ts";
+import { noteAtomicCredentialVariable } from "../../core/shell-environment-policy.ts";
 import { sliceTail } from "../../core/tools/truncate.ts";
 import {
 	type AuthProvider,
@@ -338,6 +341,14 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 			"url" in config
 				? { ...options.entry, config: { ...config, url: resolveMcpServerUrl(config.url) } }
 				: options.entry;
+		// A client secret read from the environment is Atomic's own credential: shell commands never get that variable.
+		const clientSecret = "url" in config ? config.oauth?.clientSecret : undefined;
+		if (clientSecret !== undefined)
+			for (const name of [
+				...getConfigValueEnvVarNames(clientSecret),
+				...(isLegacyEnvVarNameConfigValue(clientSecret) ? [clientSecret] : []),
+			])
+				noteAtomicCredentialVariable(name);
 		this.cwd = options.cwd;
 		this.createTransport = options.createTransport;
 		this.onTools = options.onTools;

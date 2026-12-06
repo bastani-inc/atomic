@@ -107,7 +107,10 @@ Whatever the policy says, a command never gets the credentials Atomic keeps in i
 
 - **Atomic's own processes:** the values Atomic uses to start its interactive engine and its Intercom broker.
 - **Storage:** `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, and every variable that a [storage selection's](/storage) `secrets` read with `{ "env": "NAME" }`.
+- **MCP sign-in:** every variable an MCP server's `oauth.clientSecret` reads.
 - **Anthropic workload identity:** `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_IDENTITY_TOKEN_FILE`, and `ANTHROPIC_SERVICE_ACCOUNT_ID`.
+
+Credentials that your own tools also use, such as `OPENAI_API_KEY`, `AWS_WEB_IDENTITY_TOKEN_FILE`, or `GOOGLE_APPLICATION_CREDENTIALS`, are left to the policy, because commands such as `aws` and `gcloud` read them too.
 
 ### Keep API keys and tokens out of commands
 

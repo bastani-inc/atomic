@@ -4,11 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.js";
+import { InMemoryAuthStorageBackend } from "../src/core/auth-storage.ts";
 import {
 	applyShellEnvironmentPolicy,
 	noteAtomicCredentialVariable,
 	withoutAtomicCredentials,
 } from "../src/core/shell-environment-policy.ts";
+import { adapterOpenContext } from "../src/core/storage/provider.ts";
+import { McpOAuthCredentialStore } from "../src/extensions/mcp/oauth.ts";
+import { createDefaultTransport, McpServerConnection } from "../src/extensions/mcp/runtime.ts";
 import { createHarness, type Harness } from "./suite/harness.js";
 
 describe("shell environment policy, as Codex builds it", () => {
@@ -100,6 +104,41 @@ describe("shell environment policy, as Codex builds it", () => {
 		);
 		noteAtomicCredentialVariable("SHELL_ENV_TEST_DB_PASSWORD");
 		assert.deepEqual(withoutAtomicCredentials({ PATH: "/usr/bin", SHELL_ENV_TEST_DB_PASSWORD: "p" }, "linux"), {
+			PATH: "/usr/bin",
+		});
+	});
+});
+
+describe("credentials Atomic is configured to read from the environment", () => {
+	test("an MCP server's OAuth client secret variable never reaches commands, named however the user likes", () => {
+		const connection = new McpServerConnection({
+			entry: {
+				name: "oauth-server",
+				source: "test",
+				config: {
+					url: "http://127.0.0.1:9/mcp",
+					oauth: { clientId: "atomic", clientSecret: `$\{SHELL_POLICY_MCP_CLIENT_CRED}` },
+				},
+			},
+			cwd: process.cwd(),
+			createTransport: createDefaultTransport,
+			credentials: new McpOAuthCredentialStore(new InMemoryAuthStorageBackend()),
+			onTools: () => {},
+		});
+
+		assert.deepEqual(withoutAtomicCredentials({ PATH: "/usr/bin", SHELL_POLICY_MCP_CLIENT_CRED: "c" }, "linux"), {
+			PATH: "/usr/bin",
+		});
+		void connection.close();
+	});
+
+	test("a storage secret variable stays out of commands before the adapter first reads it", () => {
+		adapterOpenContext(
+			{ kind: "adapter", module: "example-adapter", secrets: { password: { env: "SHELL_POLICY_LIVE_DB_CRED" } } },
+			{ agentDir: tmpdir(), domain: "sessions" },
+		);
+
+		assert.deepEqual(withoutAtomicCredentials({ PATH: "/usr/bin", SHELL_POLICY_LIVE_DB_CRED: "p" }, "linux"), {
 			PATH: "/usr/bin",
 		});
 	});
