@@ -133,10 +133,12 @@ describe("CachedSnapshotObjectStore and EncryptedSnapshotObjectStore", () => {
 		assert.equal(first.created, true);
 		assert.equal(first.bytes, plaintext.byteLength);
 
-		// Raw bytes stored in origin must NOT contain plaintext and must start with ATENC1\0\0
-		const rawOnDisk = await origin.get(key, { expectedSha256: null });
+		// Raw bytes stored in origin, under the object's keyed name, must NOT contain plaintext and must start with ATENC2\0\0
+		assert.equal(await origin.head(key), undefined, "nothing is stored under the content address");
+		const storedKey = encrypted.storedObjectKey(key);
+		const rawOnDisk = await origin.get(storedKey, { expectedSha256: null });
 		assert.ok(rawOnDisk);
-		assert.equal(new TextDecoder().decode(rawOnDisk.subarray(0, 6)), "ATENC1");
+		assert.equal(new TextDecoder().decode(rawOnDisk.subarray(0, 6)), "ATENC2");
 		assert.equal(Buffer.from(rawOnDisk).includes(Buffer.from("super sensitive")), false);
 
 		// Second putIfAbsent (different random IV!) verifies existing plaintext SHA-256 and returns created: false
@@ -157,11 +159,12 @@ describe("CachedSnapshotObjectStore and EncryptedSnapshotObjectStore", () => {
 		await encrypted.putIfAbsent(mKey, mBytes, { sha256: mHash, size: mBytes.byteLength });
 		assert.deepEqual(await encrypted.get(mKey, { expectedSha256: mHash }), mBytes);
 
-		// Wrong key fails with corrupt
+		// A wrong key finds no data object (it names objects differently) and is refused as a setting on a manifest
 		const wrongKey = new EncryptedSnapshotObjectStore(origin, new Uint8Array(randomBytes(32)));
+		assert.equal(await wrongKey.get(key, { expectedSha256: hash }), undefined);
 		await assert.rejects(
-			() => wrongKey.get(key, { expectedSha256: hash }),
-			(err: unknown) => err instanceof SnapshotStoreError && err.code === "corrupt",
+			() => wrongKey.get(mKey, { expectedSha256: mHash }),
+			(err: unknown) => err instanceof SnapshotStoreError && err.code === "invalid-setting",
 		);
 
 		// getToFile decrypts & verifies cleanly
@@ -179,7 +182,7 @@ describe("CachedSnapshotObjectStore and EncryptedSnapshotObjectStore", () => {
 		});
 		const encNoDelete = new EncryptedSnapshotObjectStore(noDeleteOrigin, keyBytes);
 		const corruptBytes = new Uint8Array(64).fill(0x99);
-		await writeFile(join(tempDir, "origin", ...key.split("/")), corruptBytes);
+		await writeFile(join(tempDir, "origin", ...storedKey.split("/")), corruptBytes);
 
 		const repaired = await encNoDelete.putIfAbsent(key, plaintext, { sha256: hash, size: plaintext.byteLength });
 		assert.equal(repaired.created, true, "corrupt encrypted CAS key must be repaired via conditional overwrite");

@@ -125,7 +125,7 @@ describe("snapshot security, encryption, bounds, and GC mark hardening", () => {
 		const magic = readFileSync(join(storeDir, "manifests", manifestFiles[0]!))
 			.subarray(0, 6)
 			.toString("latin1");
-		assert.equal(magic, "ATENC1", "stored manifest must be encrypted when SDK snapshots.encryption is configured");
+		assert.equal(magic, "ATENC2", "stored manifest must be encrypted when SDK snapshots.encryption is configured");
 
 		const restored = await restoreSnapshot({
 			cwd: join(root, "work-b"),

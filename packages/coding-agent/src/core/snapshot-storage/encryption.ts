@@ -6,10 +6,24 @@
  * supplying a 32-byte key exclusively via `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY` or
  * `snapshots.encryption.keyFile` (never inline in settings.json).
  *
- * Envelope format (fixed 36-byte header + ciphertext):
- *   magic (8 bytes: "ATENC1\0\0") || iv (12 bytes) || authTag (16 bytes) || ciphertext
+ * The configured key is never used directly. HKDF-SHA256 (no salt) derives one key per purpose:
+ * - the AES-256-GCM key for object contents (`info` "atomic snapshot object contents v2");
+ * - the HMAC-SHA256 key for the names data objects are stored under (`info` "atomic snapshot object names v1");
+ * - an 8-byte key ID written into every envelope (`info` "atomic snapshot key id v1"), so an object written with
+ *   another key is refused naming both key IDs.
  *
- * AAD binds the object key and plaintext SHA-256 so ciphertext cannot be swapped across keys.
+ * Data objects keep their content address (`data/sha256/<2>/<sha256>`) everywhere Atomic names them, including in
+ * manifests, but are stored as `data/keyed/<2>/<hmac>`, where `hmac` is the lowercase hex HMAC-SHA256 of the object's
+ * 32-byte SHA-256 under the names key and `<2>` its first two characters. Without the key, a storage reader can't tell
+ * which content an object holds or confirm a guess. Manifests, base records and chain heads keep their names.
+ *
+ * Envelope format (fixed 44-byte header + ciphertext):
+ *   magic (8 bytes: "ATENC2\0\0") || key ID (8 bytes) || iv (12 bytes) || authTag (16 bytes) || ciphertext
+ *
+ * AAD is "atomic-snapshot-object/v2", the key ID in hex, the object's key (its content address for a data object)
+ * and its plaintext SHA-256 for a data object ("" otherwise), each followed by a zero byte except the last, so
+ * ciphertext can't be moved to another name or read under another key. Objects in the earlier "ATENC1" format are
+ * refused with a message to create a new storage location.
  * Because AES-256-GCM uses a fresh random 96-bit nonce per upload, `putIfAbsent` handles
  * idempotent dedup by decrypting the existing object on conflict and verifying its plaintext
  * SHA-256 matches the caller's expected hash before returning `{ created: false }`.
@@ -28,6 +42,8 @@ import {
 	assertSha256Hex,
 	type CompareAndSwapHeadOptions,
 	type CompareAndSwapHeadResult,
+	isDataObjectKey,
+	KEYED_DATA_OBJECT_PREFIX,
 	type SnapshotByteSource,
 	type SnapshotChainHead,
 	type SnapshotChainHeadState,
@@ -50,10 +66,76 @@ import {
 import { SnapshotVerifiedMemo, strongVersionToken } from "./verified-memo.js";
 
 export const SNAPSHOT_ENCRYPTION_KEY_ENV = "ATOMIC_SNAPSHOTS_ENCRYPTION_KEY";
-const ENVELOPE_MAGIC = new Uint8Array([0x41, 0x54, 0x45, 0x4e, 0x43, 0x31, 0x00, 0x00]); // "ATENC1\0\0"
+const ENVELOPE_MAGIC = new Uint8Array([0x41, 0x54, 0x45, 0x4e, 0x43, 0x32, 0x00, 0x00]); // "ATENC2\0\0"
+/** The format earlier builds wrote, with the object's plaintext digest in its stored name. */
+const EARLIER_ENVELOPE_MAGIC = new Uint8Array([0x41, 0x54, 0x45, 0x4e, 0x43, 0x31, 0x00, 0x00]); // "ATENC1\0\0"
+const KEY_ID_BYTES = 8;
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
-const HEADER_BYTES = ENVELOPE_MAGIC.byteLength + IV_BYTES + TAG_BYTES;
+const HEADER_BYTES = ENVELOPE_MAGIC.byteLength + KEY_ID_BYTES + IV_BYTES + TAG_BYTES;
+
+/** The keys one configured 32-byte snapshot key yields, one per purpose. */
+export interface SnapshotEncryptionKeys {
+	/** AES-256-GCM key for object contents. */
+	readonly contentKey: Uint8Array;
+	/** HMAC-SHA256 key for the names data objects are stored under. */
+	readonly nameKey: Uint8Array;
+	/** Identifies the configured key in every envelope without revealing it. */
+	readonly keyId: Uint8Array;
+}
+
+/**
+ * HKDF-SHA256 (RFC 5869) with an empty salt, built on HMAC so that deriving keys never blocks the event loop the way
+ * `crypto.hkdfSync` would.
+ */
+export function hkdfSha256(ikm: Uint8Array, info: string, length: number): Uint8Array {
+	const prk = createHmac("sha256", new Uint8Array(32)).update(ikm).digest();
+	const out = new Uint8Array(length);
+	let previous = new Uint8Array(0);
+	for (let block = 1, at = 0; at < length; block++) {
+		previous = new Uint8Array(
+			createHmac("sha256", prk)
+				.update(previous)
+				.update(info)
+				.update(new Uint8Array([block]))
+				.digest(),
+		);
+		out.set(previous.subarray(0, Math.min(previous.byteLength, length - at)), at);
+		at += previous.byteLength;
+	}
+	return out;
+}
+
+function derive(key: Uint8Array, info: string, length: number): Uint8Array {
+	return hkdfSha256(key, info, length);
+}
+
+/** Derives the content key, the names key and the key ID from a configured 32-byte snapshot key (HKDF-SHA256). */
+export function deriveSnapshotEncryptionKeys(key: Uint8Array): SnapshotEncryptionKeys {
+	if (key.byteLength !== 32) {
+		throw new Error("Snapshot encryption requires a 32-byte key");
+	}
+	return {
+		contentKey: derive(key, "atomic snapshot object contents v2", 32),
+		nameKey: derive(key, "atomic snapshot object names v1", 32),
+		keyId: derive(key, "atomic snapshot key id v1", KEY_ID_BYTES),
+	};
+}
+
+/** The name a data object with SHA-256 `sha256` is stored under in storage encrypted with `nameKey`. */
+export function keyedDataObjectKey(nameKey: Uint8Array, sha256: string): string {
+	const digest = Buffer.from(assertSha256Hex(sha256), "hex");
+	const name = createHmac("sha256", nameKey).update(digest).digest("hex");
+	return `${KEYED_DATA_OBJECT_PREFIX}${name.slice(0, 2)}/${name}`;
+}
+
+function startsWithBytes(bytes: Uint8Array, prefix: Uint8Array): boolean {
+	if (bytes.byteLength < prefix.byteLength) return false;
+	for (let i = 0; i < prefix.byteLength; i++) {
+		if (bytes[i] !== prefix[i]) return false;
+	}
+	return true;
+}
 
 function parseKeyBytes(raw: Uint8Array | string, source: SnapshotConfigSource, field: string): Uint8Array {
 	if (raw instanceof Uint8Array) {
@@ -171,6 +253,35 @@ export async function loadSnapshotEncryptionKey(
 	});
 }
 
+/** How to open encrypted storage with the key it was written with, whichever way keys are set. */
+const SUPPLY_THE_KEY =
+	'in ATOMIC_SNAPSHOTS_ENCRYPTION_KEY, or set snapshots.encryption.mode to "aes-256-gcm" with ' +
+	"snapshots.encryption.keyFile (from the SDK, pass it as snapshots.encryption.key)";
+
+/**
+ * What to say when bytes that client-side encryption wrote are read from a store opened without it: a setting to
+ * change, not damage. Names the key ID they were written with, when they say one. None when the bytes aren't
+ * encrypted.
+ */
+export function readWithoutKeyRefusal(
+	raw: Uint8Array,
+	storageUrl: string,
+): { readonly summary: string; readonly hint: string } | undefined {
+	const current = startsWithBytes(raw, ENVELOPE_MAGIC);
+	if (!current && !startsWithBytes(raw, EARLIER_ENVELOPE_MAGIC)) return undefined;
+	const idStart = ENVELOPE_MAGIC.byteLength;
+	const keyId =
+		current && raw.byteLength >= idStart + KEY_ID_BYTES
+			? Buffer.from(raw.subarray(idStart, idStart + KEY_ID_BYTES)).toString("hex")
+			: undefined;
+	return {
+		summary:
+			`Snapshot storage ${storageUrl} is encrypted with client-side encryption` +
+			`${keyId === undefined ? "" : ` (key ID ${keyId})`}, but snapshot encryption isn't on here`,
+		hint: `Set the key it was written with ${SUPPLY_THE_KEY}.`,
+	};
+}
+
 function shouldEncryptKey(key: string): boolean {
 	return (
 		key.startsWith("data/sha256/") ||
@@ -179,27 +290,38 @@ function shouldEncryptKey(key: string): boolean {
 	);
 }
 
-function buildAad(key: string, plaintextSha256: string): Uint8Array {
-	return new TextEncoder().encode(`${key}\0${plaintextSha256}`);
+function buildAad(keyId: Uint8Array, key: string, plaintextSha256: string): Uint8Array {
+	return new TextEncoder().encode(
+		`atomic-snapshot-object/v2\0${Buffer.from(keyId).toString("hex")}\0${key}\0${plaintextSha256}`,
+	);
 }
 
+/**
+ * Encrypts `plaintext` for the object `key` (a data object's content address, not its stored name). Pass the
+ * plaintext SHA-256 for a data object and "" for any other object.
+ */
 export function encryptSnapshotPayload(
 	key: string,
 	plaintext: Uint8Array,
 	plaintextSha256: string,
-	encryptionKey: Uint8Array,
+	keys: SnapshotEncryptionKeys,
 ): Uint8Array {
 	const iv = randomBytes(IV_BYTES);
-	const cipher = createCipheriv("aes-256-gcm", encryptionKey, iv);
-	cipher.setAAD(buildAad(key, plaintextSha256));
+	const cipher = createCipheriv("aes-256-gcm", keys.contentKey, iv);
+	cipher.setAAD(buildAad(keys.keyId, key, plaintextSha256));
 	const encrypted = cipher.update(plaintext);
 	const final = cipher.final();
 	const tag = cipher.getAuthTag();
 
 	const out = new Uint8Array(HEADER_BYTES + encrypted.byteLength + final.byteLength);
-	out.set(ENVELOPE_MAGIC, 0);
-	out.set(iv, ENVELOPE_MAGIC.byteLength);
-	out.set(tag, ENVELOPE_MAGIC.byteLength + IV_BYTES);
+	let at = 0;
+	out.set(ENVELOPE_MAGIC, at);
+	at += ENVELOPE_MAGIC.byteLength;
+	out.set(keys.keyId, at);
+	at += KEY_ID_BYTES;
+	out.set(iv, at);
+	at += IV_BYTES;
+	out.set(tag, at);
 	out.set(encrypted, HEADER_BYTES);
 	out.set(final, HEADER_BYTES + encrypted.byteLength);
 	return out;
@@ -209,41 +331,60 @@ export function decryptSnapshotPayload(
 	key: string,
 	envelope: Uint8Array,
 	expectedPlaintextSha256: string | undefined,
-	encryptionKey: Uint8Array,
+	keys: SnapshotEncryptionKeys,
 	storageUrl: string,
 ): Uint8Array {
-	if (envelope.byteLength < HEADER_BYTES) {
+	const refuse = (summary: string, hint: string, code: "corrupt" | "invalid-setting" = "corrupt"): never => {
 		throw new SnapshotStoreError({
-			code: "corrupt",
+			code,
 			storageUrl,
 			key,
 			operation: "decrypt",
-			summary: `Encrypted snapshot object "${key}" is truncated (${envelope.byteLength} bytes)`,
-			hint: "Verify that client-side encryption settings match how this snapshot storage was written.",
+			summary,
+			hint,
 			retryable: false,
 		});
+	};
+	// Encryption settings that don't match how the storage was written are a setting to change, not damage.
+	const mismatch = (summary: string, hint: string): never => refuse(summary, hint, "invalid-setting");
+	if (startsWithBytes(envelope, EARLIER_ENVELOPE_MAGIC)) {
+		mismatch(
+			`Snapshot object "${key}" was encrypted by an earlier version of Atomic, which stored encrypted objects under names this version doesn't read`,
+			"Start over on a new, empty snapshots.storage location (`atomic snapshots on --storage NEW_URL` keeps your encryption settings): prepare the base there with `atomic snapshots base create`, start a worktree from it with `atomic snapshots init`, make its files match your old worktree's (everything but .git, deletions included), and save it with `atomic snapshots save`. Stop using the old worktree: its chain and base are in the old storage. Steps: " +
+				`${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}#encryption-that-cant-be-applied-stops-the-save-or-restore`,
+		);
 	}
-	for (let i = 0; i < ENVELOPE_MAGIC.byteLength; i++) {
-		if (envelope[i] !== ENVELOPE_MAGIC[i]) {
-			throw new SnapshotStoreError({
-				code: "corrupt",
-				storageUrl,
-				key,
-				operation: "decrypt",
-				summary: `Snapshot object "${key}" is not in ATENC1 encrypted format`,
-				hint: 'If this storage contains unencrypted snapshots, set snapshots.encryption.mode to "sse".',
-				retryable: false,
-			});
-		}
+	if (envelope.byteLength < HEADER_BYTES) {
+		refuse(
+			`Encrypted snapshot object "${key}" is truncated (${envelope.byteLength} bytes)`,
+			"Verify that client-side encryption settings match how this snapshot storage was written.",
+		);
 	}
-	const iv = envelope.subarray(ENVELOPE_MAGIC.byteLength, ENVELOPE_MAGIC.byteLength + IV_BYTES);
-	const tag = envelope.subarray(ENVELOPE_MAGIC.byteLength + IV_BYTES, HEADER_BYTES);
+	if (!startsWithBytes(envelope, ENVELOPE_MAGIC)) {
+		refuse(
+			`Snapshot object "${key}" is not in ATENC2 encrypted format`,
+			'If this storage contains unencrypted snapshots, set snapshots.encryption.mode to "sse".',
+		);
+	}
+	const ourKeyId = Buffer.from(keys.keyId).toString("hex");
+	const writtenKeyId = Buffer.from(
+		envelope.subarray(ENVELOPE_MAGIC.byteLength, ENVELOPE_MAGIC.byteLength + KEY_ID_BYTES),
+	).toString("hex");
+	if (writtenKeyId !== ourKeyId) {
+		mismatch(
+			`Snapshot object "${key}" was encrypted with the key whose key ID is ${writtenKeyId}, but this storage was opened with the key whose key ID is ${ourKeyId}`,
+			`Set the key it was written with ${SUPPLY_THE_KEY}. A key ID names a key without revealing it.`,
+		);
+	}
+	const ivStart = ENVELOPE_MAGIC.byteLength + KEY_ID_BYTES;
+	const iv = envelope.subarray(ivStart, ivStart + IV_BYTES);
+	const tag = envelope.subarray(ivStart + IV_BYTES, HEADER_BYTES);
 	const ciphertext = envelope.subarray(HEADER_BYTES);
 	const aadSha = sha256FromDataObjectKey(key) ?? "";
 
 	try {
-		const decipher = createDecipheriv("aes-256-gcm", encryptionKey, iv);
-		decipher.setAAD(buildAad(key, aadSha));
+		const decipher = createDecipheriv("aes-256-gcm", keys.contentKey, iv);
+		decipher.setAAD(buildAad(keys.keyId, key, aadSha));
 		decipher.setAuthTag(tag);
 		const first = decipher.update(ciphertext);
 		const rest = decipher.final();
@@ -287,14 +428,21 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 	readonly usesHostCredential?: boolean;
 	/** Present only when the wrapped store has one, so probes fall back to put/get/delete otherwise. */
 	readonly writeProbe?: (payload: Uint8Array, signal?: AbortSignal) => Promise<void>;
+	/** Data objects are stored under keyed names that reveal nothing about their content. */
+	readonly dataObjectPrefix = KEYED_DATA_OBJECT_PREFIX;
+	/** The key ID of the configured key, as 16 hex characters: what error messages name instead of the key. */
+	readonly keyFingerprint: string;
 	private readonly inner: SnapshotObjectStore;
 	private readonly encryptionKey: Uint8Array;
+	private readonly keys: SnapshotEncryptionKeys;
 	private readonly verifiedMemo: SnapshotVerifiedMemo;
 
 	constructor(inner: SnapshotObjectStore, encryptionKey: Uint8Array, cacheDir?: string) {
 		if (encryptionKey.byteLength !== 32) {
 			throw new Error("EncryptedSnapshotObjectStore requires a 32-byte AES-256 key");
 		}
+		this.keys = deriveSnapshotEncryptionKeys(encryptionKey);
+		this.keyFingerprint = Buffer.from(this.keys.keyId).toString("hex");
 		this.inner = inner;
 		this.storageType = inner.storageType;
 		this.url = inner.url;
@@ -312,6 +460,78 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		this.verifiedMemo = new SnapshotVerifiedMemo(snapshotCacheNamespace(this), cacheDir);
 	}
 
+	/**
+	 * Refuses reading or writing an object by its stored name, `data/keyed/...`: only listing, deleting and reading
+	 * its metadata may name it so, as collection does. Through that name an object would be read or written without
+	 * encryption. Also refuses any spelling of Atomic's namespaces, and of a record's `.json` suffix, other than
+	 * lowercase ASCII.
+	 */
+	private refuseStoredName(key: string, operation: string): void {
+		// A store whose file system ignores case (macOS, Windows) or folds Unicode would resolve `DATA/Keyed/...`,
+		// `Manifests/...` or `data/SHA256/...` to a protected object while the routing below didn't see it as one:
+		// Atomic's own namespaces are lowercase ASCII, so any other spelling of them is refused outright.
+		const [namespace = "", kind] = key.split("/");
+		if (
+			!/^[a-z0-9._-]*$/u.test(namespace) ||
+			(namespace === "data" && kind !== undefined && !/^[a-z0-9._-]*$/u.test(kind))
+		) {
+			throw new SnapshotStoreError({
+				code: "invalid-key",
+				storageUrl: this.url,
+				key,
+				operation,
+				summary: `"${key}" spells a snapshot storage namespace in other than lowercase ASCII`,
+				hint: "Name objects as Atomic does: data/sha256/..., manifests/..., bases/..., heads/... and locks/..., in lowercase.",
+				retryable: false,
+			});
+		}
+		// A base record is encrypted by its `.json` suffix, so the suffix is spelled exactly too: such a store would
+		// resolve `bases/<id>.JSON` to the record while the routing sent it unencrypted. Manifests are held to the same.
+		if ((namespace === "bases" || namespace === "manifests") && /\.json$/iu.test(key) && !key.endsWith(".json")) {
+			throw new SnapshotStoreError({
+				code: "invalid-key",
+				storageUrl: this.url,
+				key,
+				operation,
+				summary: `"${key}" spells the .json suffix of a snapshot record in other than lowercase ASCII`,
+				hint: "Name base records bases/<id>.json and manifests manifests/<id>.json, with the suffix in lowercase.",
+				retryable: false,
+			});
+		}
+		// Under data/ only a well-formed content address or keyed name is a name: a malformed one would be routed
+		// as an ordinary object and stored under a name holding its plaintext digest.
+		if (namespace === "data" && !isDataObjectKey(key)) {
+			throw new SnapshotStoreError({
+				code: "invalid-key",
+				storageUrl: this.url,
+				key,
+				operation,
+				summary: `"${key}" is not a well-formed data object address`,
+				hint: "Name a data object data/sha256/XX/SHA256, with SHA256 its 64 lowercase hex digits and XX their first two.",
+				retryable: false,
+			});
+		}
+		if (!key.startsWith(KEYED_DATA_OBJECT_PREFIX)) return;
+		throw new SnapshotStoreError({
+			code: "invalid-key",
+			storageUrl: this.url,
+			key,
+			operation,
+			summary: `"${key}" is the stored name of an encrypted data object, which is read and written only by its content address`,
+			hint: "Pass the object's content address (data/sha256/XX/SHA256); the encrypted store maps it to its stored name.",
+			retryable: false,
+		});
+	}
+
+	/**
+	 * The name `key` is stored under: a data object's content address becomes its keyed name; every other key, and a
+	 * keyed name itself (as collection lists them), stays as it is.
+	 */
+	storedObjectKey(key: string): string {
+		const sha256 = sha256FromDataObjectKey(key);
+		return sha256 === undefined ? key : keyedDataObjectKey(this.keys.nameKey, sha256);
+	}
+
 	private encryptedToken(meta: {
 		readonly generation?: string;
 		readonly etag?: string;
@@ -327,6 +547,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		source: SnapshotByteSource,
 		options: SnapshotPutIfAbsentOptions,
 	): Promise<SnapshotPutIfAbsentResult> {
+		this.refuseStoredName(key, "putIfAbsent");
 		if (!shouldEncryptKey(key)) {
 			return this.inner.putIfAbsent(key, source, options);
 		}
@@ -347,7 +568,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		const isCasKey = sha256FromDataObjectKey(key) === plaintextSha256;
 		// HEAD first on content-addressed keys so valid existing encrypted blobs are verified without re-uploading.
 		if (isCasKey) {
-			const existingMeta = await this.inner.head(key, { signal: options.signal });
+			const existingMeta = await this.inner.head(this.storedObjectKey(key), { signal: options.signal });
 			if (existingMeta !== undefined) {
 				return this.verifyOrRepairEncryptedConflict(key, plaintext, plaintextSha256, existingMeta, options.signal);
 			}
@@ -355,11 +576,11 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 
 		// For manifests where the key does not embed the hash, bind AAD to key + "" so decryption works with or without expectedSha256.
 		const aadSha = sha256FromDataObjectKey(key) ?? "";
-		const envelope = encryptSnapshotPayload(key, plaintext, aadSha, this.encryptionKey);
+		const envelope = encryptSnapshotPayload(key, plaintext, aadSha, this.keys);
 		const ciphertextSha256 = sha256Bytes(envelope);
 
 		try {
-			const res = await this.inner.putIfAbsent(key, envelope, {
+			const res = await this.inner.putIfAbsent(this.storedObjectKey(key), envelope, {
 				sha256: ciphertextSha256,
 				size: envelope.byteLength,
 				contentType: "application/octet-stream",
@@ -379,7 +600,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 				error instanceof SnapshotStoreError &&
 				(error.code === "corrupt" || error.code === "precondition-failed")
 			) {
-				const meta = await this.inner.head(key, { signal: options.signal });
+				const meta = await this.inner.head(this.storedObjectKey(key), { signal: options.signal });
 				if (meta !== undefined) {
 					return this.verifyOrRepairEncryptedConflict(
 						key,
@@ -450,7 +671,12 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 				};
 			}
 		} catch (error) {
-			if (!(error instanceof SnapshotStoreError && error.code === "corrupt")) {
+			// Under this store's keyed name, an object another key ID wrote can only be a damaged one: repair it too.
+			const damaged =
+				error instanceof SnapshotStoreError &&
+				(error.code === "corrupt" ||
+					(error.code === "invalid-setting" && sha256FromDataObjectKey(key) !== undefined));
+			if (!damaged) {
 				throw error;
 			}
 		}
@@ -463,10 +689,10 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 			(existingMeta.etag !== undefined || existingMeta.generation !== undefined)
 		) {
 			const aadSha = sha256FromDataObjectKey(key) ?? "";
-			const envelope = precomputedEnvelope ?? encryptSnapshotPayload(key, plaintext, aadSha, this.encryptionKey);
+			const envelope = precomputedEnvelope ?? encryptSnapshotPayload(key, plaintext, aadSha, this.keys);
 			const cipherSha = precomputedCipherSha ?? sha256Bytes(envelope);
 			try {
-				const repaired = await this.inner.putConditional(key, envelope, {
+				const repaired = await this.inner.putConditional(this.storedObjectKey(key), envelope, {
 					sha256: cipherSha,
 					size: envelope.byteLength,
 					contentType: "application/octet-stream",
@@ -503,7 +729,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 				if (repairError instanceof SnapshotStoreError && repairError.code === "precondition-failed") {
 					const rePlain = await this.get(key, { expectedSha256: plaintextSha256, signal });
 					if (rePlain !== undefined && rePlain.byteLength === plaintext.byteLength) {
-						const meta = await this.inner.head(key, { signal });
+						const meta = await this.inner.head(this.storedObjectKey(key), { signal });
 						return {
 							created: false,
 							bytes: plaintext.byteLength,
@@ -539,18 +765,21 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		});
 	}
 
-	head(key: string, options?: { readonly signal?: AbortSignal }): Promise<SnapshotObjectMeta | undefined> {
-		return this.inner.head(key, options);
+	async head(key: string, options?: { readonly signal?: AbortSignal }): Promise<SnapshotObjectMeta | undefined> {
+		// Collection reads a well-formed keyed name's metadata; every other name is checked as for a read.
+		if (!(key.startsWith(KEYED_DATA_OBJECT_PREFIX) && isDataObjectKey(key))) this.refuseStoredName(key, "head");
+		return this.inner.head(this.storedObjectKey(key), options);
 	}
 
 	async get(key: string, options?: SnapshotGetOptions): Promise<Uint8Array | undefined> {
+		this.refuseStoredName(key, "get");
 		if (!shouldEncryptKey(key)) {
 			return this.inner.get(key, options);
 		}
 		// The version is announced only for a whole plaintext that decrypted and checked; a failed read or a range
 		// announces none, so a caller never vouches for bytes it didn't get whole.
 		let delivered: { readonly etag?: string; readonly generation?: string } | undefined;
-		const envelope = await this.inner.get(key, {
+		const envelope = await this.inner.get(this.storedObjectKey(key), {
 			expectedSha256: null,
 			signal: options?.signal,
 			...(options?.onVersion !== undefined
@@ -564,7 +793,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		if (envelope === undefined) return undefined;
 		const expectedPlaintextSha =
 			options?.expectedSha256 === null ? undefined : (options?.expectedSha256 ?? sha256FromDataObjectKey(key));
-		const plaintext = decryptSnapshotPayload(key, envelope, expectedPlaintextSha, this.encryptionKey, this.url);
+		const plaintext = decryptSnapshotPayload(key, envelope, expectedPlaintextSha, this.keys, this.url);
 		if (options?.range !== undefined) {
 			const { start, endInclusive } = options.range;
 			if (start >= plaintext.byteLength) return new Uint8Array(0);
@@ -575,6 +804,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async getToFile(key: string, destPath: string, options?: SnapshotGetToFileOptions): Promise<boolean> {
+		this.refuseStoredName(key, "getToFile");
 		if (!shouldEncryptKey(key)) {
 			return this.inner.getToFile(key, destPath, options);
 		}
@@ -615,12 +845,20 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		keys: readonly SnapshotDeleteTarget[],
 		options?: { readonly signal?: AbortSignal },
 	): Promise<SnapshotDeleteManyResult> {
-		return this.inner.deleteMany(keys, options);
+		return this.inner.deleteMany(
+			keys.map((target) =>
+				typeof target === "string"
+					? this.storedObjectKey(target)
+					: { ...target, key: this.storedObjectKey(target.key) },
+			),
+			options,
+		);
 	}
 
 	async touch(key: string, options?: SnapshotTouchOptions): Promise<boolean> {
+		this.refuseStoredName(key, "touch");
 		// Inner store holds ciphertext, so omit plaintext expectedSha256 when delegating touch.
-		return this.inner.touch(key, { signal: options?.signal });
+		return this.inner.touch(this.storedObjectKey(key), { signal: options?.signal });
 	}
 
 	getHead(chainId: string, options?: { readonly signal?: AbortSignal }): Promise<SnapshotChainHeadState | undefined> {

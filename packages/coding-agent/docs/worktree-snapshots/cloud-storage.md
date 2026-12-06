@@ -469,12 +469,12 @@ Follow these access boundaries:
 
 ### What stays visible with client-side encryption
 
-When `snapshots.encryption.mode` is `"aes-256-gcm"`, Atomic encrypts snapshot data chunks, manifests, and prepared base descriptors (`bases/BASE_ID.json`) before uploading—and rejects plaintext base descriptors with no fallback.
+When `snapshots.encryption.mode` is `"aes-256-gcm"`, Atomic encrypts snapshot data chunks, manifests, and prepared base descriptors (`bases/BASE_ID.json`) before uploading—and rejects plaintext base descriptors with no fallback. It also stores each data chunk under a name computed from the key (`data/keyed/...`), so an object's name doesn't reveal which content it holds.
 
 Chain heads (`heads/CHAIN_ID.json`) stay plaintext so cloud conditional compare-and-swap fencing works directly without a separate coordinator. As other encrypted object-store snapshot tools (such as restic and kopia) document, anyone who can read the storage location can still see:
 
 - **Head metadata:** Each chain head's `generation`, opaque `writerId` (contains no hostname or username), snapshot and manifest IDs, SHA-256 hashes, base fingerprint, and timestamps.
-- **Object keys:** Prefix paths and object names under `bases/`, `data/sha256/...`, `manifests/`, `heads/`, and `locks/`.
+- **Object keys:** Prefix paths and object names under `bases/`, `data/keyed/...`, `manifests/`, `heads/`, and `locks/`. Data chunk names come from the key, so they don't show the chunks' SHA-256 hashes.
 - **Object sizes and timestamps:** Byte lengths and last-modified times of stored objects.
 - **Chain and generation structure:** Which chains exist, how many generations each chain has, and when saves occur.
 
@@ -546,6 +546,7 @@ To encrypt snapshot data chunks, manifests, and prepared base descriptors (`base
 1. Generate a 256-bit key and save it with owner-only permissions:
 
    ```bash
+   mkdir -p ~/.atomic/agent
    openssl rand -base64 32 > ~/.atomic/agent/snapshot.key
    chmod 600 ~/.atomic/agent/snapshot.key
    ```
@@ -591,7 +592,7 @@ Replace the following:
 
 RPC clients can't send an encryption key: `set_snapshots` refuses an `encryption` field instead of ignoring it. Configure encryption with `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, `snapshots.encryption` in `settings.json`, or the SDK before the session starts.
 
-#### Encryption that can't be applied stops the save
+#### Encryption that can't be applied stops the save or restore
 
 When client-side encryption is requested and Atomic can't apply it, Atomic stores nothing and reports `invalid-setting` naming the setting. It never falls back to unencrypted storage. Each of these stops the save before anything is mounted or written:
 
@@ -601,6 +602,51 @@ When client-side encryption is requested and Atomic can't apply it, Atomic store
 - A key is set while the mode is `"sse"`, so the key would go unused.
 
 A store whose base descriptors or snapshots were written without client-side encryption can't be read with it: Atomic refuses those plaintext objects with no fallback. Use a new storage prefix when you turn client-side encryption on. See [What stays visible with client-side encryption](#what-stays-visible-with-client-side-encryption) for what remains readable in storage and on local disk.
+
+Reading an encrypted store with the wrong encryption setting also stops with `invalid-setting`, and nothing is changed in storage. This holds wherever Atomic reads the store: a restore, rollback, fork, `list`, `head`, `save`, `init` from a base, collection, and the SDK and RPC calls that do the same. The message never calls the storage damaged or suggests a new chain:
+
+- **Another key:** the message names the key ID the object was written with and the key ID of the key you set, for example `was encrypted with the key whose key ID is 3f9c2a7b1e4d8c06, but this storage was opened with the key whose key ID is a1b2c3d4e5f60718`. A key ID identifies a key without revealing it. Set the key the storage was written with.
+- **No key:** the message says the storage is encrypted with client-side encryption, names its key ID, and says that snapshot encryption isn't on. Set the key the storage was written with in `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY` (which turns client-side encryption on by itself), or set `snapshots.encryption.mode` to `"aes-256-gcm"` with `snapshots.encryption.keyFile`. From the SDK, pass it as `snapshots.encryption.key`.
+
+With the key the storage was written with, an object that fails to decrypt or doesn't match its recorded checksum is damage: that's `corrupt`, as for unencrypted storage.
+- **Storage written by an earlier Atomic build:** the message says so, and nothing in it is changed. Start over on a new storage location, and stop using the old worktree: its chain and base are in the old storage, so a save there fails with `chain-conflict`.
+
+  1. Point `snapshots.storage` at a new, empty location. This keeps your encryption settings:
+
+     ```bash
+     atomic snapshots on --storage NEW_STORAGE_URL
+     ```
+
+  2. Prepare the base there again:
+
+     ```bash
+     atomic snapshots base create --repo REPOSITORY_URL
+     ```
+
+  3. Start a worktree from that base in a new folder:
+
+     ```bash
+     atomic snapshots init --base BASE_ID --worktree NEW_FOLDER
+     ```
+
+  4. Make the new folder's files match the old worktree's, except `.git`: copy every file over and delete the ones you deleted in the old worktree. Only the old worktree's files come over, not its Git history, so push any commits you want to keep first. Nothing in the old worktree changes. On Linux or macOS:
+
+     ```bash
+     rsync -a --delete --exclude /.git --exclude /.fseventsd --exclude /.Spotlight-V100 \
+       --exclude /.Trashes --exclude /.TemporaryItems OLD_FOLDER/ NEW_FOLDER/
+     ```
+
+     The other excluded folders are the ones macOS keeps on each volume.
+
+  5. Save the new worktree. Until you do, the new storage holds the base but none of your files:
+
+     ```bash
+     atomic snapshots save --worktree NEW_FOLDER
+     ```
+
+  Replace `NEW_STORAGE_URL` with the new location (for example `s3://BUCKET_NAME/atomic-snapshots-new`), `REPOSITORY_URL` with your repository's URL, `BASE_ID` with the base ID that `base create` printed, `OLD_FOLDER` with the old worktree, and `NEW_FOLDER` with an empty folder for the new worktree.
+
+  Confirm that the save printed `restore elsewhere with: atomic snapshots restore --chain CHAIN_ID --into <empty-folder>`. Run that command with an empty folder in place of `<empty-folder>`: it puts your files there.
 
 <Warning>
 If you lose the client-side encryption key, existing encrypted snapshots can't be decrypted. Back up the key in a secret manager before enabling `aes-256-gcm`.

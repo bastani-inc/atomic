@@ -21,6 +21,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { readWithoutKeyRefusal } from "./encryption.js";
 import { SnapshotStoreError } from "./errors.js";
 import { sleepAbortable } from "./retry.js";
 import { sha256Bytes } from "./stream-utils.js";
@@ -28,6 +29,7 @@ import {
 	assertSha256Hex,
 	dataObjectKey,
 	gcLockObjectKey,
+	isDataObjectKey,
 	manifestObjectKey,
 	type SnapshotByteSource,
 	type SnapshotChainHead,
@@ -202,10 +204,29 @@ export async function forgetManifest(
 }
 
 /**
+ * Refuses an object that client-side encryption wrote, read from a store opened without it: the collector stops on
+ * the setting to change, deleting nothing, instead of reporting the object as damaged.
+ */
+function refuseReadWithoutKey(raw: Uint8Array, storageUrl: string, key: string, operation: string): void {
+	const refusal = readWithoutKeyRefusal(raw, storageUrl);
+	if (refusal === undefined) return;
+	throw new SnapshotStoreError({
+		code: "invalid-setting",
+		storageUrl,
+		key,
+		operation,
+		summary: refusal.summary,
+		hint: refusal.hint,
+		retryable: false,
+	});
+}
+
+/**
  * Extracts every referenced `data/sha256/<2-hex>/<64-hex>` key from a snapshot manifest JSON.
  * Walks known manifest reference fields defensively so every schema version's live blobs are marked.
  */
 export function extractManifestDataKeys(manifestBytes: Uint8Array, storageUrl = "", key = ""): Set<string> {
+	refuseReadWithoutKey(manifestBytes, storageUrl, key, "parseManifest");
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(new TextDecoder().decode(manifestBytes));
@@ -291,6 +312,7 @@ export function extractManifestDataKeys(manifestBytes: Uint8Array, storageUrl = 
  * stops before deleting anything a base may still need.
  */
 function extractBaseCompactKey(recordBytes: Uint8Array, storageUrl = "", key = ""): string {
+	refuseReadWithoutKey(recordBytes, storageUrl, key, "parseBaseRecord");
 	const corrupt = (summary: string, cause?: unknown): SnapshotStoreError =>
 		new SnapshotStoreError({
 			code: "corrupt",
@@ -941,10 +963,12 @@ export async function collectSnapshotStoreGarbage(
 			}
 		}
 
+		// Live objects by the names they are stored under, as the candidate scan lists them.
 		const liveKeys = new Set<string>();
+		const storedName = (key: string): string => store.storedObjectKey?.(key) ?? key;
 		for (const pinned of options.extraPinnedKeys ?? []) {
-			if (SHA256_HEX.test(pinned)) liveKeys.add(dataObjectKey(pinned));
-			else liveKeys.add(pinned);
+			if (SHA256_HEX.test(pinned)) liveKeys.add(storedName(dataObjectKey(pinned)));
+			else liveKeys.add(storedName(pinned));
 		}
 		const processedManifests = new Set<string>();
 		const manifestPayloadCache = new Map<
@@ -1158,7 +1182,7 @@ export async function collectSnapshotStoreGarbage(
 						`Prepared base record "${baseMeta.key}" vanished during garbage collection`,
 					);
 				}
-				liveKeys.add(extractBaseCompactKey(rawBase, store.url, baseMeta.key));
+				liveKeys.add(storedName(extractBaseCompactKey(rawBase, store.url, baseMeta.key)));
 			}
 
 			// 1. Walk EVERY live chain head across the entire prefix (including fork chains!)
@@ -1199,7 +1223,7 @@ export async function collectSnapshotStoreGarbage(
 					throw corruptMark(manifestKey, `Reachable manifest "${manifestKey}" vanished during garbage collection`);
 				}
 				const refs = extractManifestDataKeys(entry.raw, store.url, manifestKey);
-				for (const ref of refs) liveKeys.add(ref);
+				for (const ref of refs) liveKeys.add(storedName(ref));
 				processedManifests.add(manifestKey);
 			}
 
@@ -1230,7 +1254,7 @@ export async function collectSnapshotStoreGarbage(
 				}
 				prunableManifestCandidates.delete(meta.key);
 				const refs = extractManifestDataKeys(entry.raw, store.url, meta.key);
-				for (const ref of refs) liveKeys.add(ref);
+				for (const ref of refs) liveKeys.add(storedName(ref));
 				processedManifests.add(meta.key);
 			}
 			return { storeNow };
@@ -1241,16 +1265,17 @@ export async function collectSnapshotStoreGarbage(
 		// Step 2: Mark pass 1 (roots = every live chain head + history[] + in-grace/non-v3 manifests).
 		const pass1 = await markManifestsAndHeads(prunableManifestCandidates, true);
 
-		// Step 3: Candidate scan of data/sha256/ using store clock `t_list`.
+		// Step 3: Candidate scan of the data objects (`data/sha256/`, or `data/keyed/` under client-side encryption)
+		// using store clock `t_list`.
 		const { objects: dataObjects, storeNow: tList } = await listAllWithStoreClock(
 			store,
-			"data/sha256/",
+			store.dataObjectPrefix ?? "data/sha256/",
 			options.signal,
 		);
 		const graceCutoffMs = tList === undefined ? Number.NEGATIVE_INFINITY : tList.getTime() - graceSeconds * 1000;
 		const candidates = new Map<string, SnapshotObjectMeta>();
 		for (const obj of dataObjects) {
-			if (liveKeys.has(obj.key) || sha256FromDataObjectKey(obj.key) === undefined) continue;
+			if (liveKeys.has(obj.key) || !isDataObjectKey(obj.key)) continue;
 			// graceSeconds === 0 explicitly disables grace protection (avoids sub-second HTTP Date header truncation).
 			if (graceSeconds === 0 || obj.lastModified.getTime() <= graceCutoffMs) {
 				candidates.set(obj.key, obj);
