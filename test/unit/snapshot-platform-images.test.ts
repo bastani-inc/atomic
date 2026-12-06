@@ -31,12 +31,14 @@ import {
 import { afterEach, describe, test, vi } from "vitest";
 import {
 	assignWorktreeImageIdentity,
+	attachImageReadOnly,
 	readBackingFileStamp,
 	windowsAttachReadOnlyScript,
 	windowsCreateImageScript,
 	windowsDetachReadOnlyScript,
 	windowsMountImageScript,
 	windowsPrepareMountPointScript,
+	windowsUndoPartialReadOnlyAttachScript,
 	windowsUnmountImageScript,
 	windowsVerifyMountScript,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
@@ -757,6 +759,7 @@ describe("worktree images on Windows", () => {
 		assert.equal(parseErrors(windowsMountImageScript(imagePath, "C:\\Users\\O'Brien\\wt")), "");
 		assert.equal(parseErrors(windowsAttachReadOnlyScript(imagePath, "C:\\Users\\O'Brien\\check")), "");
 		assert.equal(parseErrors(windowsDetachReadOnlyScript(imagePath, "C:\\Users\\O'Brien\\check")), "");
+		assert.equal(parseErrors(windowsUndoPartialReadOnlyAttachScript(imagePath, "C:\\Users\\O'Brien\\check")), "");
 		assert.match(createScript, /maximum=20480 type=expandable/u);
 	});
 
@@ -811,6 +814,33 @@ describe("worktree images on Windows", () => {
 				mountPoint: join(root, "wt"),
 				format: "vhdx-ntfs",
 			});
+		},
+	);
+
+	test.skipIf(!isElevatedWindows())(
+		"a read-only check refused because the image is attached already leaves that worktree attached",
+		{ timeout: 120_000 },
+		async () => {
+			const root = makeTempDir("atomic-windows-ro-refused-");
+			const imagePath = join(root, "worktree.vhdx");
+			const worktree = join(root, "worktree");
+			const controller = createDefaultMountController("win32");
+			await controller.createImage!({ imagePath, sizeBytes: 1024 ** 3, format: "vhdx-ntfs" });
+			await controller.mount({ imagePath, mountPoint: worktree, format: "vhdx-ntfs" });
+			unmountLater(imagePath, worktree);
+			writeFileSync(join(worktree, "work.txt"), "unsaved work");
+			const probe = join(root, "probe");
+			mkdirSync(probe);
+
+			await assert.rejects(attachImageReadOnly(imagePath, "vhdx-ntfs", probe), /attached already/u);
+
+			assert.equal(readFileSync(join(worktree, "work.txt"), "utf8"), "unsaved work");
+			const attached = spawnSync(
+				"powershell.exe",
+				["-NoProfile", "-Command", "[string](Get-DiskImage -ImagePath $env:ATOMIC_TEST_IMAGE).Attached"],
+				{ encoding: "utf8", env: { ...process.env, ATOMIC_TEST_IMAGE: imagePath } },
+			);
+			assert.equal(attached.stdout.trim(), "True", attached.stderr);
 		},
 	);
 

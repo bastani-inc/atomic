@@ -2096,6 +2096,29 @@ export function windowsDetachReadOnlyScript(imagePath: string, folder: string): 
 }
 
 /**
+ * PowerShell that undoes a read-only attach that failed or was stopped part way, and only that: it detaches the image
+ * only while it is attached read-only (as this check attaches it; a worktree is attached read-write) and shows no
+ * folder other than `folder`. An image attached any other way, such as the worktree the check refused to touch, stays
+ * attached.
+ */
+export function windowsUndoPartialReadOnlyAttachScript(imagePath: string, folder: string): string {
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		`$img = ${psEscapeSingle(imagePath)}`,
+		`$mp = ${psEscapeSingle(windowsFolder(folder))}`,
+		"$image = Get-DiskImage -ImagePath $img -ErrorAction SilentlyContinue",
+		"if (-not $image -or -not $image.Attached) { exit 0 }",
+		"$disk = $image | Get-Disk -ErrorAction SilentlyContinue",
+		"if (-not $disk -or -not $disk.IsReadOnly) { exit 0 }",
+		"$parts = @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue)",
+		"$others = @($parts | ForEach-Object { @($_.AccessPaths) } | Where-Object { $_ -and $_ -notlike '\\\\?\\Volume{*' -and $_.TrimEnd('\\') -ine $mp.TrimEnd('\\') })",
+		"if ($others.Count -gt 0) { exit 0 }",
+		"foreach ($part in $parts) { if (@($part.AccessPaths) -icontains $mp) { Remove-PartitionAccessPath -InputObject $part -AccessPath $mp -ErrorAction SilentlyContinue } }",
+		"Dismount-DiskImage -ImagePath $img | Out-Null",
+	].join("; ");
+}
+
+/**
  * Attaches the detached worktree image at `imagePath` read-only at `folder` (an empty folder only this process uses),
  * with the operating system's own tools: `hdiutil attach -readonly` on macOS, `Mount-DiskImage -Access ReadOnly` on
  * Windows. Returns the function that detaches it again, which throws unless the detach is confirmed. Nothing is written
@@ -2147,8 +2170,10 @@ export async function attachImageReadOnly(
 				["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", `${script}; exit 0`],
 				{ signal: abort },
 			);
-		// As on macOS, a failed or stopped attach is undone before the failure is reported.
-		const undoPartialAttach = () => powershell(windowsDetachReadOnlyScript(imagePath, folder)).catch(() => undefined);
+		// As on macOS, a failed or stopped attach is undone before the failure is reported, but only an attach this check
+		// owns: the image attached read-only and shown at no other folder.
+		const undoPartialAttach = () =>
+			powershell(windowsUndoPartialReadOnlyAttachScript(imagePath, folder)).catch(() => undefined);
 		let res: CommandResult;
 		try {
 			res = await powershell(windowsAttachReadOnlyScript(imagePath, folder), signal);
