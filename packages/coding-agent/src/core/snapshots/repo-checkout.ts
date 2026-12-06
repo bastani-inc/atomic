@@ -114,6 +114,14 @@ function pathCollisionError(groups: readonly string[][], rules: PathCollisionRul
 	});
 }
 
+/**
+ * Settings every Git command of a base checkout runs with. The checkout fills an image that is detached as soon as it
+ * returns, so Git must leave no process working in it: by default `git fetch` starts a detached `git maintenance run
+ * --auto`, and a user's `core.fsmonitor` starts a file system monitor daemon. Either keeps the volume busy, and on
+ * Windows the detach then fails.
+ */
+const BASE_CHECKOUT_GIT_SETTINGS = ["-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "core.fsmonitor=false"];
+
 function firstLines(text: string, count = 3): string {
 	return text.trim().split(/\r?\n/u).slice(0, count).join(" ");
 }
@@ -132,7 +140,11 @@ export async function checkoutBaseRepository(
 	const shownUrl = options.originUrl ?? "the base repository URL";
 	const redact = (text: string): string => text.split(options.repoUrl).join(shownUrl);
 	const git = (args: readonly string[], gitEnv = env): Promise<CommandResult> =>
-		runCommandAsync("git", args, { cwd: options.dir, env: gitEnv, signal: options.signal });
+		runCommandAsync("git", [...BASE_CHECKOUT_GIT_SETTINGS, ...args], {
+			cwd: options.dir,
+			env: gitEnv,
+			signal: options.signal,
+		});
 	const gitOrThrow = async (args: readonly string[], what: string, gitEnv = env): Promise<CommandResult> => {
 		const res = await git(args, gitEnv);
 		if (res.exitCode !== 0) {

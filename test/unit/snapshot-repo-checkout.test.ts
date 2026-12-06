@@ -180,6 +180,32 @@ describe("prepared base repository checkout", () => {
 		});
 	}
 
+	test("starts no Git process that outlives the checkout, even when the user's Git config turns a file system monitor on", async () => {
+		// The image is detached right after the checkout; a background Git process working in it keeps it busy, and
+		// on Windows the detach then fails. `git fetch` starts a detached `git maintenance run --auto` by default.
+		const source = makeSourceRepo();
+		const dir = emptyMountedVolume();
+		const trace = join(source.root, "git-trace.log");
+		writeFileSync(join(source.root, "gitconfig"), "[core]\n\tfsmonitor = true\n", { flag: "a" });
+
+		await checkoutBaseRepository({
+			dir,
+			repoUrl: source.url,
+			originUrl: source.url,
+			env: { ...source.env, GIT_TRACE: trace },
+		});
+
+		const started = readFileSync(trace, "utf8")
+			.split("\n")
+			.filter((line) => /trace: (?:run_command|start_command):/u.test(line));
+		assert.ok(started.length > 0, "the trace records the commands Git started");
+		assert.deepEqual(
+			started.filter((line) => /\bmaintenance run\b|\bgc --auto\b|fsmonitor--daemon/u.test(line)),
+			[],
+		);
+		assert.equal(readFileSync(join(dir, "README.md"), "utf8"), "two\n");
+	});
+
 	test("checks out a commit that is not a branch or tag name, detached, with the clone's remote refs", async () => {
 		const source = makeSourceRepo();
 		const dir = emptyMountedVolume();
