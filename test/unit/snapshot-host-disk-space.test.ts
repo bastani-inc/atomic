@@ -1,20 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import {
-	chmodSync,
-	closeSync,
-	copyFileSync,
-	existsSync,
-	constants as fsConstants,
-	mkdirSync,
-	mkdtempSync,
-	openSync,
-	readdirSync,
-	rmSync,
-	statSync,
-	writeFileSync,
-	writeSync,
-} from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { AuthStorage, createAgentSession, ModelRuntime, SessionManager } from "@bastani/atomic";
@@ -25,7 +11,6 @@ import { runSessionSnapshotSave } from "../../packages/coding-agent/src/core/age
 import { hostNoticeForEvent } from "../../packages/coding-agent/src/core/host-notices.js";
 import {
 	assertNoWorktreeWriteErrorSinceMount,
-	createDefaultMountController,
 	persistWorktreeWriteError,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
@@ -401,132 +386,4 @@ describe("a write error the worktree's file system reported stops saves until th
 			}
 		},
 	);
-});
-
-const hasXfsTools =
-	process.platform === "linux" &&
-	spawnSync("which", ["mkfs.xfs"], { stdio: "ignore" }).status === 0 &&
-	spawnSync("which", ["xfs_repair"], { stdio: "ignore" }).status === 0 &&
-	spawnSync("which", ["xfs_db"], { stdio: "ignore" }).status === 0;
-
-const MKFS_ARGS = [
-	"-f",
-	"-q",
-	"-b",
-	"size=4096",
-	"-m",
-	"crc=1,finobt=1,reflink=1",
-	"-i",
-	"sparse=1",
-	"-l",
-	"internal=1",
-];
-
-function makeXfsImage(dir: string): string {
-	const imagePath = join(dir, "worktree.img");
-	const fd = openSync(imagePath, "w");
-	closeSync(fd);
-	spawnSync("truncate", ["-s", "512M", imagePath]);
-	const mkfs = spawnSync("mkfs.xfs", [...MKFS_ARGS, imagePath], { encoding: "utf8" });
-	assert.equal(mkfs.status, 0, mkfs.stderr);
-	return imagePath;
-}
-
-describe("the Linux controller checks an XFS image with xfs_repair before it is published", () => {
-	test.skipIf(!hasXfsTools)("passes a cleanly detached image without mounting anything", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "atomic-xfs-check-"));
-		try {
-			const imagePath = makeXfsImage(dir);
-			const controller = createDefaultMountController("linux");
-			await controller.checkImage?.({ path: imagePath, imagePath, format: "xfs-raw" });
-			assert.deepEqual(
-				readdirSync(dir).filter((f) => f.startsWith(".atomic-fscheck-")),
-				[],
-			);
-		} finally {
-			rmSync(dir, { recursive: true, force: true });
-		}
-	});
-
-	test.skipIf(!hasXfsTools)("refuses an image whose root inode is damaged, naming what xfs_repair found", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "atomic-xfs-check-"));
-		try {
-			const imagePath = makeXfsImage(dir);
-			const rootIno = spawnSync("xfs_db", ["-r", "-c", "sb 0", "-c", "print rootino", imagePath], {
-				encoding: "utf8",
-			}).stdout.match(/rootino = (\d+)/u)?.[1];
-			assert.ok(rootIno, "root inode number");
-			const damage = spawnSync("xfs_db", ["-x", "-c", `inode ${rootIno}`, "-c", "write core.mode 0", imagePath], {
-				encoding: "utf8",
-			});
-			assert.equal(damage.status, 0, damage.stderr);
-			const controller = createDefaultMountController("linux");
-			await assert.rejects(controller.checkImage!({ path: imagePath, imagePath, format: "xfs-raw" }), (error) => {
-				assert.ok(isSnapshotError(error));
-				assert.equal(error.code, "corrupt");
-				assert.match(error.message, /xfs_repair -n found: /u);
-				assert.match(error.message, /roll back to the last save/u);
-				return true;
-			});
-		} finally {
-			rmSync(dir, { recursive: true, force: true });
-		}
-	});
-
-	test.skipIf(!hasXfsTools)("leaves other image formats to their own controllers", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "atomic-xfs-check-"));
-		try {
-			const imagePath = join(dir, "worktree.sparseimage");
-			const fd = openSync(imagePath, "w");
-			writeSync(fd, Buffer.from("not an xfs image"));
-			closeSync(fd);
-			const controller = createDefaultMountController("linux");
-			await controller.checkImage?.({ path: imagePath, imagePath, format: "apfs-sparseimage" });
-		} finally {
-			rmSync(dir, { recursive: true, force: true });
-		}
-	});
-});
-
-const xfsRoot = process.env.ATOMIC_BLOCKDIFF_XFS_DIR;
-const canMountXfs =
-	hasXfsTools &&
-	xfsRoot !== undefined &&
-	((typeof process.getuid === "function" && process.getuid() === 0) ||
-		spawnSync("sudo", ["-n", "true"], { stdio: "ignore" }).status === 0) &&
-	spawnSync("which", ["fsfreeze"], { stdio: "ignore" }).status === 0;
-
-describe("a frozen copy of a healthy mounted XFS worktree", () => {
-	test.skipIf(!canMountXfs)("passes after its log is replayed on a private copy, which is then removed", async () => {
-		const dir = mkdtempSync(join(xfsRoot!, "atomic-xfs-frozen-"));
-		const mountPoint = join(dir, "mnt");
-		mkdirSync(mountPoint);
-		const sudo = (args: string[]) => spawnSync("sudo", ["-n", ...args], { encoding: "utf8" });
-		try {
-			const imagePath = makeXfsImage(dir);
-			assert.equal(sudo(["mount", "-o", "loop,nouuid", imagePath, mountPoint]).status, 0);
-			sudo(["chown", `${process.getuid?.()}:${process.getgid?.()}`, mountPoint]);
-			for (let i = 0; i < 50; i += 1) writeFileSync(join(mountPoint, `f${i}.txt`), `file ${i}\n`);
-			spawnSync("sync", ["-f", mountPoint]);
-			const clonePath = join(dir, "frozen.img");
-			assert.equal(sudo(["fsfreeze", "--freeze", mountPoint]).status, 0);
-			try {
-				copyFileSync(imagePath, clonePath, fsConstants.COPYFILE_FICLONE_FORCE);
-			} finally {
-				sudo(["fsfreeze", "--unfreeze", mountPoint]);
-			}
-			const direct = spawnSync("xfs_repair", ["-n", "-f", clonePath], { encoding: "utf8" });
-			assert.notEqual(direct.status, 0, "a frozen copy still holds an unreplayed log");
-
-			const controller = createDefaultMountController("linux");
-			await controller.checkImage?.({ path: clonePath, imagePath, format: "xfs-raw" });
-			assert.deepEqual(
-				readdirSync(dir).filter((f) => f.startsWith(".atomic-fscheck-")),
-				[],
-			);
-		} finally {
-			sudo(["umount", mountPoint]);
-			rmSync(dir, { recursive: true, force: true });
-		}
-	});
 });

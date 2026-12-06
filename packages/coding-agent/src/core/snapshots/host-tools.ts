@@ -7,15 +7,14 @@ import { SnapshotError } from "./types.js";
 /** The package each Linux program Atomic runs for snapshots comes in, and what Atomic runs it for. */
 const LINUX_TOOL_PACKAGES: Readonly<Record<string, { readonly pkg: string; readonly use: string }>> = {
 	"mkfs.xfs": { pkg: "xfsprogs", use: "to make worktree disk images" },
-	xfs_repair: { pkg: "xfsprogs", use: "to check a worktree image before it is saved" },
 	git: { pkg: "git", use: "to check out the repository into a base image" },
 	mount: { pkg: "util-linux", use: "to mount worktree images" },
 	umount: { pkg: "util-linux", use: "to detach worktree images" },
 	fsfreeze: { pkg: "util-linux", use: "to pause a worktree while it is saved" },
 };
 
-/** The programs a Linux machine needs to make worktree images and check them before each save. */
-export const LINUX_IMAGE_TOOLS: readonly string[] = ["mkfs.xfs", "xfs_repair"];
+/** The programs a Linux machine needs to make worktree images. */
+export const LINUX_IMAGE_TOOLS: readonly string[] = ["mkfs.xfs"];
 
 /**
  * The one-line command that installs `packages` on the Linux distribution `osRelease` describes, with `sudo` unless

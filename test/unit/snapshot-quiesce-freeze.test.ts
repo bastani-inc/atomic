@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+	chmodSync,
 	closeSync,
 	copyFileSync,
 	existsSync,
@@ -794,6 +795,91 @@ describe("a folder that changes while a save gets ready to pause it", () => {
 			}
 		}
 	});
+});
+
+describe("a save of a real XFS worktree mounts no copy of it", () => {
+	test.skipIf(!canMountXfs)(
+		"a turn-end save and a release save run no xfs_repair and mount nothing but the worktree itself",
+		async () => {
+			const root = makeTempDir("atomic-no-copy-mount-", xfsRoot);
+			const agentDir = join(root, "agent");
+			mkdirSync(agentDir, { recursive: true });
+			const mountA = join(root, "mnt-a");
+			const snapshots = {
+				on: true,
+				storage: pathToFileURL(join(root, "store")).toString(),
+				baseCacheDir: join(root, "bases"),
+				imageDir: join(root, "images"),
+				imageSizeBytes: 512 * 1024 * 1024,
+			};
+			// Every privileged command and every xfs_repair run is logged before it runs for real.
+			const bin = join(root, "bin");
+			mkdirSync(bin);
+			const log = join(root, "commands.log");
+			const wrap = (tool: string) => {
+				const real = spawnSync("sh", ["-c", `command -v ${tool}`], { encoding: "utf8" }).stdout.trim();
+				writeFileSync(join(bin, tool), `#!/bin/sh\necho "${tool} $*" >> '${log}'\nexec ${real || "false"} "$@"\n`);
+				chmodSync(join(bin, tool), 0o755);
+			};
+			for (const tool of ["sudo", "mount", "xfs_repair"]) wrap(tool);
+			const savedPath = process.env.PATH;
+			process.env.PATH = `${bin}:${savedPath ?? ""}`;
+			try {
+				const prepared = await prepareSnapshotBase({
+					imageSizeBytes: snapshots.imageSizeBytes,
+					setup: (mp) => writeFileSync(join(mp, "README.md"), "base\n"),
+					snapshots,
+					agentDir,
+					env: {},
+				});
+				await initSnapshotWorktree({
+					cwd: mountA,
+					baseId: prepared.base.baseId,
+					chain: "nocheck",
+					snapshots,
+					agentDir,
+					env: {},
+				});
+				writeFileSync(log, "");
+				writeFileSync(join(mountA, "work.txt"), "first\n");
+				const turn = await saveSnapshot({
+					cwd: mountA,
+					chain: "nocheck",
+					reason: "turn-end",
+					snapshots,
+					agentDir,
+					env: {},
+				});
+				assert.equal(turn.saved, true, turn.saved ? "" : turn.error.message);
+				writeFileSync(join(mountA, "work.txt"), "second\n");
+				const released = await saveSnapshot({
+					cwd: mountA,
+					chain: "nocheck",
+					reason: "release",
+					snapshots,
+					agentDir,
+					env: {},
+				});
+				assert.equal(released.saved, true, released.saved ? "" : released.error.message);
+			} finally {
+				process.env.PATH = savedPath;
+				spawnSync("sudo", ["-n", "umount", mountA], { stdio: "ignore" });
+			}
+			const commands = readFileSync(log, "utf8").split("\n").filter(Boolean);
+			assert.deepEqual(
+				commands.filter((line) => line.startsWith("xfs_repair")),
+				[],
+			);
+			const mounts = commands
+				.map((line) => line.split(" "))
+				.filter((words) => words.includes("mount"))
+				.map((words) => words.at(-1));
+			assert.ok(
+				mounts.every((target) => target === mountA),
+				`a save mounted something other than the worktree: ${JSON.stringify(commands)}`,
+			);
+		},
+	);
 });
 
 describe("an idle worktree on a real XFS mount", () => {

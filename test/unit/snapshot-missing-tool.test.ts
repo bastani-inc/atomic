@@ -111,29 +111,14 @@ describe.skipIf(process.platform === "win32")("a program that snapshots need and
 		);
 	});
 
-	it("names xfs_repair when the check before a save can't run it, instead of wrapping it in an io error", async () => {
-		const imagePath = join(emptyFolder(), "worktree.img");
-		writeFileSync(imagePath, Buffer.alloc(4096));
-		const savedPath = process.env.PATH;
-		process.env.PATH = emptyFolder();
-		try {
-			await assert.rejects(
-				createDefaultMountController("linux").checkImage!({ path: imagePath, imagePath, format: "xfs-raw" }),
-				(error: unknown) =>
-					refusal(
-						error,
-						"Atomic needs `xfs_repair` (from the xfsprogs package) to check a worktree image before it is saved, and it isn't installed or on PATH. ",
-					),
-			);
-		} finally {
-			process.env.PATH = savedPath;
-		}
+	it("doesn't ask for xfs_repair: the built-in Linux controller runs no check of a save's copy", () => {
+		assert.equal(createDefaultMountController("linux").checkImage, undefined);
 	});
 
 	it("names every missing program in one refusal", async () => {
 		refusal(
-			await missingToolsError(["mkfs.xfs", "xfs_repair", "git"]),
-			"Atomic needs `mkfs.xfs` (from the xfsprogs package) to make worktree disk images, `xfs_repair` (from the xfsprogs package) to check a worktree image before it is saved, and `git` (from the git package) to check out the repository into a base image, and they aren't installed or on PATH. ",
+			await missingToolsError(["mkfs.xfs", "git"]),
+			"Atomic needs `mkfs.xfs` (from the xfsprogs package) to make worktree disk images and `git` (from the git package) to check out the repository into a base image, and they aren't installed or on PATH. ",
 		);
 	});
 
@@ -192,7 +177,7 @@ describe.skipIf(process.platform !== "linux")("base create on a Linux machine th
 				(error: unknown) =>
 					refusal(
 						error,
-						"Atomic needs `mkfs.xfs` (from the xfsprogs package) to make worktree disk images, `xfs_repair` (from the xfsprogs package) to check a worktree image before it is saved, and `git` (from the git package) to check out the repository into a base image, and they aren't installed or on PATH. ",
+						"Atomic needs `mkfs.xfs` (from the xfsprogs package) to make worktree disk images and `git` (from the git package) to check out the repository into a base image, and they aren't installed or on PATH. ",
 					),
 			);
 			assert.deepEqual(steps, [], "no step started");

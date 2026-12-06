@@ -34,7 +34,6 @@ import {
 	realpath,
 	rename,
 	rm,
-	rmdir,
 	stat,
 	statfs,
 	unlink,
@@ -1802,117 +1801,6 @@ async function stopXfsOnFullDisk(mountPoint: string, signal?: AbortSignal): Prom
 	await runLinuxPrivileged("sh", ["-c", 'printf 0 > "$1"', "sh", setting], `set ${setting}`, signal).catch(() => {});
 }
 
-const XFS_REPAIR_FINDING =
-	/^(?!Phase|\s*- |No modify flag|ALERT|ignored because|which may be resolved|Expect spurious)\S.*/u;
-
-/**
- * Runs `xfs_repair -n` (report only, never write) on an XFS image file, or on an open descriptor, which the command
- * inherits as its fd 3 (it can't open this process's `/proc/self/fd/N`).
- */
-async function xfsRepairReport(
-	target: { readonly path: string } | { readonly fd: number },
-	signal?: AbortSignal,
-): Promise<CommandResult> {
-	const viaFd = "fd" in target;
-	const path = viaFd ? "/dev/fd/3" : target.path;
-	return await runCommandAsync("xfs_repair", ["-n", "-f", path], {
-		signal,
-		...(viaFd ? { inheritFds: [target.fd] } : {}),
-	}).catch((error) => {
-		if (signal?.aborted || (error instanceof SnapshotError && error.code === "missing-tool")) throw error;
-		throw new SnapshotError({
-			code: "io",
-			message:
-				"Atomic checks the worktree's file system before saving it and couldn't run xfs_repair " +
-				`(${error instanceof Error ? error.message : String(error)}). Install xfsprogs, which also provides mkfs.xfs.`,
-			retryable: false,
-		});
-	});
-}
-
-function xfsRepairFindings(result: CommandResult): string {
-	const findings = `${result.stdout}\n${result.stderr}`
-		.split(/\r?\n/u)
-		.map((line) => line.trim())
-		.filter((line) => XFS_REPAIR_FINDING.test(line))
-		.slice(0, 3)
-		.join("; ");
-	return `xfs_repair -n found: ${findings || `exit ${result.exitCode}`}`;
-}
-
-/**
- * Checks the XFS file system in a worktree image copy that nothing writes (a frozen clone, a detached image, or a
- * checkpoint's read-only copy) before a save publishes it, with `xfs_repair -n`. A copy taken while the file
- * system was frozen still holds an unreplayed log, which `xfs_repair -n` can't judge; such a copy is checked on a
- * private reflink copy whose log was replayed by mounting it, which is what the next mount of the published copy
- * will see.
- */
-async function checkLinuxXfsImage(
-	target: { readonly path?: string; readonly fd?: number },
-	folder: string,
-	signal?: AbortSignal,
-): Promise<void> {
-	// The same copy the diff reads: the descriptor when there is one, else the path.
-	const checked =
-		target.fd !== undefined ? { fd: target.fd } : target.path !== undefined ? { path: target.path } : undefined;
-	if (!checked) return;
-	const source = "fd" in checked ? `/proc/self/fd/${checked.fd}` : checked.path;
-	const direct = await xfsRepairReport(checked, signal);
-	if (direct.exitCode === 0) return;
-	if (!/valuable metadata changes in a log/u.test(`${direct.stdout}${direct.stderr}`)) {
-		throw damagedFileSystemError(xfsRepairFindings(direct));
-	}
-	const replayPath = join(folder, `.atomic-fscheck-${await tempOwnerName()}-${randomUUID()}.img`);
-	let replayMount: string | undefined;
-	try {
-		try {
-			await cloneImageReflinkOrCopy(source, replayPath, { requireReflink: true, mode: 0o600 });
-		} catch {
-			throw damagedFileSystemError(
-				"its log still has to be replayed, and this folder can't make the quick copy Atomic replays it on",
-			);
-		}
-		replayMount = await mkdtemp(join(tmpdir(), "atomic-fscheck-"));
-		try {
-			await runLinuxPrivileged(
-				"mount",
-				["-o", "loop,nouuid,nosuid,nodev,noexec,noatime", replayPath, replayMount],
-				"mount a copy of the worktree image to check it",
-				signal,
-			);
-		} catch (error) {
-			if (error instanceof SnapshotError && error.code === "privileges") throw error;
-			const detail = error instanceof Error ? error.message : String(error);
-			throw damagedFileSystemError(`a copy of it can't be mounted: ${detail}`);
-		}
-		await runLinuxPrivileged("umount", [replayMount], "unmount the checked copy of the worktree image");
-		const replayed = await xfsRepairReport({ path: replayPath }, signal);
-		if (replayed.exitCode !== 0) throw damagedFileSystemError(xfsRepairFindings(replayed));
-	} finally {
-		if (replayMount) {
-			if (await isLinuxMountPointMounted(replayMount)) {
-				await runLinuxPrivileged("umount", [replayMount], "unmount the checked copy of the worktree image").catch(
-					() => {},
-				);
-			}
-			await rmdir(replayMount).catch(() => {});
-		}
-		await unlink(replayPath).catch(() => {});
-	}
-}
-
-function damagedFileSystemError(detail: string): SnapshotError {
-	return new SnapshotError({
-		code: "corrupt",
-		message:
-			`The worktree's file system has errors (${detail}), so this save was not published and the last saved ` +
-			"generation stays current. A full disk under the worktree image is the usual cause. Copy out anything you " +
-			"need, then roll back to the last save with `atomic snapshots rollback`, or unmount the worktree and repair " +
-			"its image with `xfs_repair`.",
-		retryable: false,
-	});
-}
-
 function createLinuxMountController(): SnapshotMountController {
 	return {
 		async createImage({ imagePath, sizeBytes, format, signal }) {
@@ -2105,11 +1993,6 @@ function createLinuxMountController(): SnapshotMountController {
 			if (h?.clonePath) {
 				await unlink(h.clonePath).catch(() => {});
 			}
-		},
-
-		async checkImage({ path, fd, imagePath, format, signal }) {
-			if (format !== "xfs-raw") return;
-			await checkLinuxXfsImage({ path, fd }, dirname(imagePath), signal);
 		},
 
 		isMounted: isLinuxMountPointMounted,
