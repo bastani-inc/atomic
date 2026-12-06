@@ -272,8 +272,8 @@ export function mintWorktreeChainId(): string {
 /**
  * Resolves the effective chain key in priority order:
  *   1. Configured layer (`rpc > sdk > cli > env > project > global`)
- *   2. Optional session-scoped `defaultChain` (lowest-priority default for `AgentSession`)
- *   3. Existing worktree marker chain (`chain.json`) unless `forceNewRandom` is set
+ *   2. Existing worktree marker chain (`chain.json`) unless `forceNewRandom` is set (keeps one history per worktree across sessions)
+ *   3. Optional session-scoped `defaultChain` (lowest-priority default for `AgentSession` on a worktree with no chain yet)
  *   4. On `save` only (`mintIfMissing: true`), mints a fresh random `wt-<hex>` id for this worktree
  */
 export function resolveChainKey(options: {
@@ -285,12 +285,12 @@ export function resolveChainKey(options: {
 }): string {
 	const configured = options.config.chain?.trim();
 	if (configured) return configured;
-	const sessionDefault = options.defaultChain?.trim();
-	if (sessionDefault) return sessionDefault;
 	if (!options.forceNewRandom) {
 		const fromMarker = options.markerChain?.trim();
 		if (fromMarker) return fromMarker;
 	}
+	const sessionDefault = options.defaultChain?.trim();
+	if (sessionDefault) return sessionDefault;
 	if (options.mintIfMissing) return mintWorktreeChainId();
 	throw new SnapshotError({
 		code: "no-chain",
@@ -2577,7 +2577,7 @@ export async function snapshotStatusInternal(
 			: undefined;
 	const configError = storageErr ? { code: storageErr.code, message: storageErr.message } : undefined;
 
-	const effectiveChain = config.chain ?? options.defaultChain ?? markerChain;
+	const effectiveChain = config.chain ?? markerChain ?? options.defaultChain;
 	const effectiveChainSource = config.chain !== undefined ? config.chainSource : "default";
 
 	// Check if this worktree's local marker is behind the remote store head (claim-free wake UX).

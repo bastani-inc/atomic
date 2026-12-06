@@ -1370,7 +1370,7 @@ async function restoreSnapshotAttempt(
 				engine: manifestToApply.engine,
 				lastRawBdiffSha256: manifestToApply.diff.rawBdiffSha256,
 				...(restoredStamp ? { imageStamp: restoredStamp } : {}),
-				updatedAt: restoreTimeIso,
+				updatedAt: isOlderThanHead ? restoreTimeIso : manifestToApply.createdAt,
 			});
 			await registerMountBinding(config.imageDir, mountPoint, worktreeId);
 			// The previous image is deleted only once the chain marker durably records the restored one.

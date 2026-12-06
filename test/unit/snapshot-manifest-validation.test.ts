@@ -198,11 +198,12 @@ describe("chain key choice", () => {
 	const noChain =
 		"This checkout has no snapshot chain yet. Pass --chain <id> (or set ATOMIC_SNAPSHOTS_CHAIN); `atomic snapshots status` or the `atomic snapshots save` output in the worktree you saved from prints it.";
 
-	test("prefers the configured chain, then the session default, then the worktree marker", () => {
+	test("prefers the configured chain, then the worktree marker, then the session default", () => {
 		const all = { defaultChain: " session ", markerChain: " marker ", mintIfMissing: true };
 		assert.equal(resolveChainKey({ config: { chain: " configured " }, ...all }), "configured");
-		assert.equal(resolveChainKey({ config: { chain: "   " }, ...all }), "session");
-		assert.equal(resolveChainKey({ config: {}, ...all }), "session");
+		assert.equal(resolveChainKey({ config: { chain: "   " }, ...all }), "marker");
+		assert.equal(resolveChainKey({ config: {}, ...all }), "marker");
+		assert.equal(resolveChainKey({ config: {}, ...all, markerChain: "  " }), "session");
 		assert.equal(resolveChainKey({ config: {}, ...all, defaultChain: "  " }), "marker");
 		assert.equal(resolveChainKey({ config: {}, markerChain: "marker", mintIfMissing: false }), "marker");
 	});
