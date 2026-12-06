@@ -11,7 +11,8 @@ Add a stdio or HTTP server, verify it connects, and start Atomic:
 ```bash
 atomic mcp add filesystem -- npx -y @modelcontextprotocol/server-filesystem .
 atomic mcp add docs --url https://example.com/mcp
-atomic mcp add github --url https://api.githubcopilot.com/mcp/ --bearer-token-env-var GITHUB_TOKEN
+atomic mcp add github --url https://api.githubcopilot.com/mcp/ \
+  --bearer-token-env-var GITHUB_TOKEN
 atomic mcp list
 atomic
 ```
@@ -67,7 +68,7 @@ atomic mcp logout <server> [-l]
 
 Common `atomic mcp add` options include `-l`/`--local`, `--env <KEY=VALUE>`, `--cwd <dir>`, `--header <KEY=VALUE>`, `--bearer-token-env-var <NAME>`, `--oauth-client-id <id>`, `--oauth-client-secret <secret>`, `--oauth-callback-port <port>`, `--oauth-client-name <name>`, `--oauth-scope <scopes>`, `--exposure <mode>`, repeatable `--tool-exposure <TOOL=MODE>`, and `--description <text>`.
 
-`atomic mcp list` connects to enabled servers, including those that installed packages declare, and exits with status `1` if any entry is invalid or any enabled server fails to connect. CLI sign-in opens the browser and waits up to 300 seconds by default. Run `atomic mcp --help` for every option.
+`list`, `login`, and `logout` also see the servers that installed packages declare; `add` and `remove` change only `mcp.json`, so `remove` refuses a package's server and names the package to remove instead. `atomic mcp list` connects to enabled servers and exits with status `1` if any entry is invalid or any enabled server fails to connect. CLI sign-in opens the browser and waits up to 300 seconds by default. Run `atomic mcp --help` for every option.
 
 ## Configuration
 
@@ -137,7 +138,7 @@ MCP calls pass through Atomic's tool-call hooks, including nested calls from cod
 
 ## Authentication
 
-To sign in to an OAuth-protected HTTP server, run `/mcp login <server>`, select **Sign in** in `/mcp`, or run `atomic mcp login <server>`. HTTP servers without an `Authorization` header or provider-token configuration use OAuth when challenged. Atomic registers as `atomic` and stores credentials in `~/.atomic/agent/mcp-auth.json`.
+To sign in to an OAuth-protected HTTP server, run `/mcp login <server>`, select **Sign in** in `/mcp`, or run `atomic mcp login <server>`. HTTP servers without an `Authorization` header or provider-token configuration use OAuth when challenged. Atomic registers as `atomic` and stores credentials in `~/.atomic/agent/mcp-auth.json`. Each saved sign-in records the authorization server that issued it, and Atomic sends it to no other: when the MCP server names a different authorization server, Atomic removes the saved sign-in without sending it and asks you to sign in again (see [Sign in again after the authorization server changes](https://docs.bastani.ai/mcp-servers#sign-in-again-after-the-authorization-server-changes)).
 
 OAuth options include `clientId`, `clientSecret`, `scope`, `clientName`, `callbackPort`, `callbackUrl`, and `authServerMetadataUrl`. For examples and troubleshooting, see [OAuth](OAUTH.md).
 
