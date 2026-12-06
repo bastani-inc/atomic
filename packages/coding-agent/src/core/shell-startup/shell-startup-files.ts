@@ -39,9 +39,11 @@ import {
 } from "./definitions.ts";
 import { aliasForDisplay, explainMissingCommands } from "./hint.ts";
 import {
+	deferredBashFunctions,
 	isPromptingAlias,
 	mergePathList,
 	renderBashReplay,
+	renderDeferredBashFunctions,
 	renderPowerShellReplay,
 	renderZshEnvironmentFile,
 	renderZshReplay,
@@ -397,9 +399,27 @@ export async function loadShellStartup(
 					clean = clean && (await replaysCleanly("bash", target.runnerPath, replayFile, run));
 				}
 			} else {
-				replayFile = await writePrivateFile(dir, "shell-startup.sh", renderBashReplay(definitions, { isolate }));
+				const deferred =
+					target.family === "bash" && deferredBashFunctions(definitions).length > 0
+						? await writePrivateFile(
+								dir,
+								"shell-startup-functions.sh",
+								renderDeferredBashFunctions(definitions, { isolate }),
+							)
+						: undefined;
+				if (deferred !== undefined) written.push(deferred);
+				replayFile = await writePrivateFile(
+					dir,
+					"shell-startup.sh",
+					renderBashReplay(definitions, {
+						isolate,
+						...(deferred === undefined ? {} : { deferredFunctionsFile: deferred }),
+					}),
+				);
 				written.push(replayFile);
-				clean = await replaysCleanly(target.runner, target.runnerPath, replayFile, run);
+				clean =
+					(await replaysCleanly(target.runner, target.runnerPath, replayFile, run)) &&
+					(deferred === undefined || (await replaysCleanly(target.runner, target.runnerPath, deferred, run)));
 			}
 			files.push(...written);
 			if (clean)
