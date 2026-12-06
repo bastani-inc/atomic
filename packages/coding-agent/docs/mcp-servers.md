@@ -244,7 +244,7 @@ Both `codemode` and `deferred` tools can be reached through either discovery mec
 
 `--tools` keeps MCP tools unless an entry starts with `mcp__`. For example, `atomic --tools read,codemode` still lets codemode scripts call non-hidden `codemode` and `deferred` MCP tools, while unmatched `direct` tools stay registered but inactive. Include `tool_search` to load unmatched non-direct tools, or filter explicitly with patterns such as `atomic --tools read,codemode,'mcp__docs__*'`. `--exclude-tools` accepts the same `*` patterns and applies to MCP resource tools as well.
 
-To disable built-in MCP support for one run, pass `--no-mcp`: no built-in servers connect, no MCP tools load, and `/mcp` doesn't register (a custom replacement extension is unaffected).
+To disable built-in MCP support for one run, pass `--no-mcp`: no built-in servers connect, no MCP tools load, and `/mcp` doesn't register (a custom replacement extension is unaffected). `--no-extensions` keeps built-in MCP support: servers from your `mcp.json` files still connect, while packages that the flag leaves out contribute no servers. `--no-builtin-extensions` leaves built-in MCP support out too, unless `-e builtin:mcp` names it.
 
 For output handling, codemode scripts receive the complete untruncated MCP result (`content`, `structuredContent`, and `isError`, with `_meta` stripped). For direct model calls, Atomic middle-truncates text over 20 KiB (20,480 bytes), keeping the start and end and saving the full text to a temporary file whose path appears in the result. Every MCP call passes through Atomic's tool pipeline, including permission hooks.
 

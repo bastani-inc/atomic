@@ -156,7 +156,15 @@ async function getBuiltinExtensionPaths(
 		if (!metadataByPath.has(resource.path)) metadataByPath.set(resource.path, resource.metadata);
 	}
 	const enabled = resources.filter((resource) => resource.enabled).map((resource) => resource.path);
-	if (!noBuiltinExtensions) return enabled;
+	return noBuiltinExtensions ? await insideRequestedPackages(enabled, (path) => path, requestedPackages) : enabled;
+}
+
+/** The items whose path lies in one of the bundled packages `-e builtin:<package>` asks for. */
+async function insideRequestedPackages<T>(
+	items: readonly T[],
+	pathOf: (item: T) => string,
+	requestedPackages: ReadonlySet<string>,
+): Promise<T[]> {
 	if (requestedPackages.size === 0) return [];
 	const requestedRoots = await Promise.all(
 		getAllBuiltinPackageLocations()
@@ -164,12 +172,40 @@ async function getBuiltinExtensionPaths(
 			.map((location) => canonicalizePathAsync(location.packageDir)),
 	);
 	const kept = await Promise.all(
-		enabled.map(async (path) => {
-			const canonicalPath = await canonicalizePathAsync(path);
+		items.map(async (item) => {
+			const canonicalPath = await canonicalizePathAsync(pathOf(item));
 			return requestedRoots.some((root) => isInside(root, canonicalPath));
 		}),
 	);
-	return enabled.filter((_path, index) => kept[index]);
+	return items.filter((_item, index) => kept[index]);
+}
+
+/**
+ * The packages whose MCP servers a reload passes to the built-in MCP client: `-e` sources, the configured and
+ * discovered packages unless `--no-extensions`, and the bundled packages it loads. A server can start a local
+ * program, so a package that a flag leaves out contributes none.
+ */
+async function mcpServerSources(
+	flags: { readonly noExtensions: boolean; readonly noBuiltinExtensions: boolean },
+	cliExtensionPaths: ResolvedPaths,
+	resolvedPaths: ResolvedPaths,
+	builtinPackagePaths: ResolvedPaths,
+	requestedPackages: ReadonlySet<string>,
+): Promise<ResolvedPaths[]> {
+	return [
+		cliExtensionPaths,
+		...(flags.noExtensions ? [] : [resolvedPaths]),
+		flags.noBuiltinExtensions
+			? {
+					...builtinPackagePaths,
+					mcpServers: await insideRequestedPackages(
+						builtinPackagePaths.mcpServers,
+						(server) => server.path,
+						requestedPackages,
+					),
+				}
+			: builtinPackagePaths,
+	];
 }
 
 function isInside(root: string, path: string): boolean {
@@ -263,11 +299,15 @@ export async function loadProjectTrustExtensions(
 		state.noBuiltinExtensions || only === "voters",
 		only === "voters" ? new Set() : requestedBuiltinPackages(cliExtensionPaths.extensions),
 	);
-	state.mcpServerContributions = collectMcpServerContributions([
-		cliExtensionPaths,
-		resolvedPaths,
-		builtinPackagePaths,
-	]);
+	state.mcpServerContributions = collectMcpServerContributions(
+		await mcpServerSources(
+			state,
+			cliExtensionPaths,
+			resolvedPaths,
+			builtinPackagePaths,
+			requestedBuiltinPackages(cliExtensionPaths.extensions),
+		),
+	);
 	const packageMcpServerSource = createPackageMcpServerSource(loader);
 	const inheritanceSnapshotProvider = createInheritanceSnapshotProvider(loader);
 	// The builtin Herdr reporter supersedes the installed file integration in a
@@ -500,11 +540,15 @@ export async function prepareDefaultResourceLoaderReload(
 			cliExtensionPaths.legacyWorkflowFiles,
 		);
 		state.packageAgents = await collectPackageAgentFiles(cliExtensionPaths.agents, resolvedPaths.agents);
-		state.mcpServerContributions = collectMcpServerContributions([
-			cliExtensionPaths,
-			resolvedPaths,
-			builtinPackagePaths,
-		]);
+		state.mcpServerContributions = collectMcpServerContributions(
+			await mcpServerSources(
+				state,
+				cliExtensionPaths,
+				resolvedPaths,
+				builtinPackagePaths,
+				requestedBuiltinPackages(cliExtensionPaths.extensions),
+			),
+		);
 		const packageMcpServerSource = createPackageMcpServerSource(loader);
 
 		// The builtin Herdr reporter supersedes the installed file integration in a

@@ -4,7 +4,7 @@
   ```bash
   atomic --no-extensions --no-builtin-extensions -p "Summarize README.md"
   ```
-  In the SDK, `DefaultResourceLoader`'s `noExtensions: true` keeps the built-in extensions the same way. Add `noBuiltinExtensions: true` for a loader without them.
+  In the SDK, `DefaultResourceLoader`'s `noExtensions: true` keeps the built-in extensions the same way. Add `noBuiltinExtensions: true` for a loader without them. Because the MCP client is a built-in extension, the servers in your `mcp.json` files connect under `--no-extensions`; add `--no-mcp` to keep them off. The MCP servers that the excluded packages declare don't start.
 
 ### Added
 

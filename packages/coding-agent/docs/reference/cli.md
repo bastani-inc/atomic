@@ -208,7 +208,7 @@ The following flags load or skip extensions, skills, prompt templates, themes, a
 | `--no-themes` | Disable theme discovery |
 | `--no-context-files`, `-nc` | Disable context-file discovery and loading |
 
-`--no-extensions` and `--no-builtin-extensions` are independent. `--no-extensions` keeps Atomic's own capabilities and drops the code that you or a project installed, for example to rule out a custom extension when you troubleshoot. `--no-builtin-extensions` keeps your extensions and drops the optional built-ins. Together they leave only the core tools and Intercom. Neither flag changes skills, prompt templates, themes, or context files, and neither changes which tools are active; for that, see [Tool options](#tool-options).
+`--no-extensions` and `--no-builtin-extensions` are independent. `--no-extensions` keeps Atomic's own capabilities and drops the code that you or a project installed, for example to rule out a custom extension when you troubleshoot. The MCP servers those packages declare don't start either, but the built-in MCP client still connects the servers in your `mcp.json` files; add `--no-mcp` to stop them. `--no-builtin-extensions` keeps your extensions and drops the optional built-ins. Together they leave only the core tools and Intercom. Neither flag changes skills, prompt templates, themes, or context files, and neither changes which tools are active; for that, see [Tool options](#tool-options).
 
 Combine `--no-*` with explicit flags to load only what you specify, ignoring settings. To load your extension alongside Atomic's built-in extensions, run:
 

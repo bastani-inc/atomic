@@ -249,3 +249,42 @@ test("a loader built from another's inheritance snapshot keeps both extension fl
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("--no-extensions drops the MCP servers its excluded packages declare and keeps those of -e packages (#7448)", async () => {
+	const root = mkdtempSync(join(tmpdir(), "builtin-mcp-contributions-"));
+	const agentDir = join(root, "agent");
+	mkdirSync(agentDir);
+	const mcpPackage = (name: string, server: string) => {
+		const dir = join(root, name);
+		mkdirSync(dir);
+		writeFileSync(
+			join(dir, "package.json"),
+			JSON.stringify({ name, atomic: { mcpServers: { [server]: { command: "node", args: ["server.js"] } } } }),
+		);
+		return dir;
+	};
+	const configured = mcpPackage("configured-pkg", "configured");
+	const explicit = mcpPackage("explicit-pkg", "explicit");
+	const contributions = async (options: { noExtensions?: boolean; noBuiltinExtensions?: boolean }) => {
+		const loader = new DefaultResourceLoader({
+			cwd: root,
+			agentDir,
+			settingsManager: SettingsManager.inMemory({ packages: [configured] }),
+			additionalExtensionPaths: [explicit],
+			...options,
+		});
+		await loader.reload();
+		return loader
+			.getMcpServerContributions()
+			.map((server) => server.name)
+			.sort();
+	};
+	try {
+		assert.deepEqual(await contributions({}), ["configured", "explicit"]);
+		assert.deepEqual(await contributions({ noExtensions: true }), ["explicit"]);
+		assert.deepEqual(await contributions({ noBuiltinExtensions: true }), ["configured", "explicit"]);
+		assert.deepEqual(await contributions({ noExtensions: true, noBuiltinExtensions: true }), ["explicit"]);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
