@@ -120,3 +120,16 @@ test("the session's subagents are the agent tasks of its task list, in its order
 		owner.store.dispose();
 	}
 });
+
+test("sessionTask finds a task of the session, and none of a subagent's session or one the owner no longer keeps", () => {
+	const owner = ownerWithSnapshots();
+	const own = task("own", "agent", undefined, false);
+	const childShell = task("child-shell", "command", "child-1", false);
+	owner.publish([own, childShell]);
+	assert.equal(owner.store.sessionTask(own.ref.taskId), owner.store.taskRecord(own.ref.taskId));
+	assert.ok(owner.store.taskRecord(childShell.ref.taskId), "the owner keeps the subagent's shell");
+	assert.equal(owner.store.sessionTask(childShell.ref.taskId), undefined, "but it is not the session's task");
+	owner.publish([childShell]);
+	assert.equal(owner.store.sessionTask(own.ref.taskId), undefined, "a task the owner stopped keeping");
+	owner.store.dispose();
+});
