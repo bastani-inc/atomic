@@ -77,6 +77,15 @@ For each view, the result reports these fields:
 
 `--profile-dir` also writes a CPU profile of each process for each view's window. Profiling slows the processes, so take latencies from a run without it.
 
+`--memory-file FILE` records each process's memory at the end of every window, including the `-leave` windows, as one JSON line per process and window. Each line has the process's `pid`, `role` and `window`, then `heapUsed`, `rss`, `arrayBuffers` and `external` in bytes, read before a forced full garbage collection, and the same four after it as `heapUsedAfterGc`, `rssAfterGc`, `arrayBuffersAfterGc` and `externalAfterGc`. The benchmark empties the file when it starts, and refuses a `--memory-file` that is the `--out` file under another name. To compare what two builds keep, read the after-collection fields of the engine's last window, `<label>-subagent-leave` with the default `--scroll` views. The forced collections slow the processes, so take latencies from a run without it:
+
+```sh
+bun run scripts/perf/view-latency/benchmark.ts --scroll --subagents 200 --shells 0 --label after \
+  --out /tmp/viewlat-after.json --memory-file /tmp/viewlat-after-memory.jsonl
+jq -c 'select(.role == "engine" and .window == "after-subagent-leave") | {pid, heapUsedAfterGc, rssAfterGc}' \
+  /tmp/viewlat-after-memory.jsonl
+```
+
 ## Results
 
 The following table shows key-to-paint latency in milliseconds, as p50 / p95 of 40 keys for each view, from the command in [Run the benchmark](#run-the-benchmark) with `--subagents` set to each count. The runs used a Linux x86-64 virtual machine (Intel Xeon 6973P-C), with the benchmark and both Atomic processes pinned to the same 6 CPUs, Node.js 24.22.0, and Bun 1.4.5. `before` is `origin/main` at commit `870d42cbd7`, and `after` adds the changes of [pull request #7120](https://github.com/bastani-inc/atomic/pull/7120). Every key of every run painted; none was missed.
