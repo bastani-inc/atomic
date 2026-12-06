@@ -1932,12 +1932,18 @@ async function runSnapshotsSubcommand(
 		// A chain or folder named on the command line with nothing to restore is a failed request, not an idle one.
 		if (report.status === "none" && (chainOverride !== undefined || intoDir !== undefined)) {
 			const chain = report.chain ?? chainOverride ?? "";
+			// The storage options the restore was given, so the command reads the same storage.
+			const list = [
+				`${APP_NAME} snapshots list --chain ${quoteShellWord(chain)}`,
+				...(storageOverride !== undefined ? [`--storage ${quoteShellWord(storageOverride)}`] : []),
+				...(credFileOverride !== undefined ? [`--credential-file ${quoteShellWord(credFileOverride)}`] : []),
+			].join(" ");
 			return reportFailure(
 				new SnapshotError({
 					code: "no-chain",
 					message:
 						`Chain ${chain} has no snapshots in ${report.storage ?? "the configured snapshot storage"}, so nothing was ` +
-						`restored. Check the chain ID (\`${APP_NAME} snapshots list --chain ${quoteShellWord(chain)}\`) and snapshots.storage.`,
+						`restored. Check the chain ID (\`${list}\`) and snapshots.storage.`,
 					retryable: false,
 				}),
 				asJson,
