@@ -84,14 +84,17 @@ const project = (
 
 const uiGate = "test/integration/interactive-event-loop-guard.test.ts";
 /**
- * Integration files that pack and install builds: each keeps the runner's CPUs and disk busy for minutes. Beside them,
- * the timing tests of the files running in parallel ran 30-50% slower, and 94% of one day's Windows Intercom
- * integration failures came while one of these ran (against 53% of those files' runs overlapping one). They run after
- * the rest of their shard, beside nothing but each other.
+ * Integration files that pack, build or install packages: each keeps the runner's CPUs and disk busy for minutes.
+ * Beside them, the timing tests of the files running in parallel ran 30-50% slower, and 94% of one day's Windows
+ * Intercom integration failures came while one of these ran (against 53% of those files' runs overlapping one). An
+ * Intercom file running beside in-place-update-e2e failed about 5 times in 1,000, and beside it and
+ * package-split-build-installed together about 14 times in 1,000, against under 1 in 1,000 beside neither. They run
+ * after the rest of their shard, beside nothing but each other.
  */
 const packingIntegration = [
 	"test/integration/in-place-update-e2e.test.ts",
 	"test/integration/installed-package-node-extensions.test.ts",
+	"test/integration/package-split-build-installed.test.ts",
 	"test/integration/package-split-build-release-compat.test.ts",
 ];
 
