@@ -65,7 +65,7 @@ describe.skipIf(process.platform === "win32")("sweeping stale temporary files in
 		assert.ok(!existsSync(ownStale), "a stale entry in a worktree folder was kept");
 	});
 
-	test("a copy folder a killed process left is removed only while it holds nothing but its copy", async () => {
+	test("a copy folder a killed process left is removed only while it is private and holds nothing but its one copy", async () => {
 		const base = realpathSync(mkdtempSync(join(tmpdir(), "atomic-sweep-copy-")));
 		tempDirs.push(base);
 		const images = join(base, "images");
@@ -79,6 +79,9 @@ describe.skipIf(process.platform === "win32")("sweeping stale temporary files in
 		};
 		const onlyCopy = folder(`${stale}${randomUUID()}`, { "copy.img": "copy" });
 		const withMore = folder(`${stale}${randomUUID()}`, { "copy.img": "copy", "notes.txt": "yours" });
+		const twoCopies = folder(`${stale}${randomUUID()}`, { "copy.img": "copy", "copy.vhdx": "yours" });
+		const othersCanWrite = folder(`${stale}${randomUUID()}`, { "copy.img": "copy" });
+		chmodSync(join(images, othersCanWrite), 0o777);
 		const otherName = folder(`${stale}not-a-copy-folder`, { "copy.img": "copy" });
 		const withFolder = `${stale}${randomUUID()}`;
 		mkdirSync(join(images, withFolder, "copy.img"), { recursive: true });
@@ -91,7 +94,9 @@ describe.skipIf(process.platform === "win32")("sweeping stale temporary files in
 
 		await sweepStaleImageTempFiles([images]);
 
-		assert.deepEqual(readdirSync(images).sort(), [otherName, withFolder, withMore].sort());
+		assert.deepEqual(readdirSync(images).sort(), [otherName, othersCanWrite, twoCopies, withFolder, withMore].sort());
+		assert.deepEqual(readdirSync(join(images, twoCopies)).sort(), ["copy.img", "copy.vhdx"]);
+		assert.deepEqual(readdirSync(join(images, othersCanWrite)), ["copy.img"]);
 		assert.deepEqual(readdirSync(join(images, withMore)).sort(), ["copy.img", "notes.txt"]);
 		assert.deepEqual(readdirSync(join(images, otherName)), ["copy.img"]);
 		assert.ok(existsSync(join(images, withFolder, "copy.img", "inside.txt")));

@@ -5,6 +5,7 @@
 
 use std::fmt;
 use std::io;
+use std::path::PathBuf;
 
 /// Typed errors returned by blockdiff operations.
 #[derive(Debug)]
@@ -19,6 +20,9 @@ pub enum BlockdiffError {
 	BaseHashMismatch { expected: String, actual: String },
 	/// A source file has unsafe or unsupported extent flags (for example `DELALLOC` or `DATA_INLINE`).
 	UnsafeFileState { offset: u64, flag: &'static str, message: &'static str },
+	/// The folder an output is written in can be changed by other accounts and isn't sticky (`mode` has `o+w` and no
+	/// sticky bit), so another account could rename or replace the output's temporary file there.
+	UnsafeOutputFolder { folder: PathBuf, output: PathBuf, mode: u32 },
 	/// Invalid arguments supplied by the caller.
 	InvalidInput { reason: String },
 	/// An operating system or filesystem I/O failure.
@@ -34,6 +38,7 @@ impl BlockdiffError {
 			Self::BaseSizeMismatch { .. } => "BASE_SIZE_MISMATCH",
 			Self::BaseHashMismatch { .. } => "BASE_HASH_MISMATCH",
 			Self::UnsafeFileState { .. } => "UNSAFE_FILE_STATE",
+			Self::UnsafeOutputFolder { .. } => "UNSAFE_OUTPUT_FOLDER",
 			Self::InvalidInput { .. } => "INVALID_INPUT",
 			Self::Io { .. } => "IO",
 		}
@@ -81,9 +86,28 @@ impl fmt::Display for BlockdiffError {
 			Self::UnsafeFileState { offset, flag, message } => {
 				write!(f, "Unsafe file state: extent at offset {offset:#x} has {flag} flag. {message}.")
 			},
+			Self::UnsafeOutputFolder { folder, output, mode } => write!(
+				f,
+				"'{}' can be changed by other accounts (mode {mode:04o}) and isn't sticky, so Atomic won't write '{}' \
+				 there; choose another folder or run: chmod o-w {}",
+				folder.display(),
+				output.display(),
+				shell_word(&folder.to_string_lossy())
+			),
 			Self::InvalidInput { reason } => write!(f, "Invalid input: {reason}"),
 			Self::Io { context, source } => write!(f, "{context}: {source}"),
 		}
+	}
+}
+
+/// `value` as one POSIX shell word: bare when that is safe, otherwise single-quoted.
+fn shell_word(value: &str) -> String {
+	if !value.is_empty()
+		&& value.chars().all(|c| c.is_ascii_alphanumeric() || "_./:@=+-".contains(c))
+	{
+		value.to_string()
+	} else {
+		format!("'{}'", value.replace('\'', "'\\''"))
 	}
 }
 

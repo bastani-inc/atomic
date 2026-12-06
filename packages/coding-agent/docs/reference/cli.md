@@ -661,8 +661,8 @@ Every engine produces and applies the exact same `.bdiff` file format, so a `.bd
 
 | Engine | When selected by `--engine auto` | How it works |
 | --- | --- | --- |
-| `metadata-only` | Linux XFS (`reflink=1`), Linux btrfs (verified by a copy-on-write divergence probe) | Reads filesystem extent maps (`FIEMAP`) and reflinks changed blocks without copying file data. |
-| `content` | Linux ext4, tmpfs, overlayfs, XFS (`reflink=0`), macOS (APFS and HFS+), Windows (NTFS, ReFS, and Dev Drive), other filesystems | Compares 4 KiB blocks by content and writes only differing blocks. |
+| `metadata-only` | Linux XFS (`reflink=1`) and btrfs (verified by a copy-on-write divergence probe); macOS APFS (verified once per volume by a probe that a clone shares its source's blocks and a rewritten block moves) | Compares where the two files store each block (`FIEMAP` on Linux, `F_LOG2PHYS_EXT` on macOS). On Linux it reflinks the changed blocks without copying file data; on macOS it reads only the blocks stored in different places. With `--engine auto`, a target that shares no blocks with its base is diffed with `content` instead, and `--verbose` says why. |
+| `content` | Linux ext4, tmpfs, overlayfs, XFS (`reflink=0`), macOS HFS+ (and APFS where the probe fails), Windows (NTFS, ReFS, and Dev Drive), other filesystems | Compares 4 KiB blocks by content and writes only differing blocks. |
 
 Pass `--engine metadata-only` if you want `create` to fail fast rather than fall back to reading file bytes on a filesystem without reflink support.
 
@@ -706,8 +706,9 @@ atomic blockdiff view vm1.img   # Linux only (FIEMAP extents)
 
 `atomic blockdiff` protects its output files and reports failures as follows:
 
-- `create` and `apply` write to a temporary file (`O_TMPFILE` + `linkat` on Linux where supported, so a `SIGKILL` leaves no file behind; elsewhere a mode-`0600` `O_EXCL` temporary file with automatic dead-process orphan cleanup), sync it to disk, and atomically replace the destination.
-- On the `metadata-only` engine, `create` reflinks extents without reading data blocks; pass `--verify` to `create` or `apply` to read back and SHA-256 hash the output before publishing so unreadable storage blocks fail immediately without leaving a file at the destination path.
+- `create` and `apply` write to a temporary file (`O_TMPFILE` + `linkat` on Linux where supported, so a `SIGKILL` leaves no file behind; elsewhere a mode-`0600` `O_EXCL` temporary file with automatic dead-process orphan cleanup; on macOS APFS, `apply` with `--base` starts that file as a clone of the base), sync it to disk, and atomically replace the destination.
+- On Linux and macOS, `create` and `apply` refuse an output folder that other accounts can write unless it is sticky (as `/tmp` is), because another account could rename or replace the temporary file there. The refusal is `Error (UNSAFE_OUTPUT_FOLDER): 'DIR' can be changed by other accounts (mode 0777) and isn't sticky, so Atomic won't write 'OUTPUT' there; choose another folder or run: chmod o-w DIR`, and nothing is written.
+- On the `metadata-only` engine, `create` reflinks extents without reading data blocks on Linux, and reads only the blocks stored in different places on macOS; pass `--verify` to `create` or `apply` to read back and SHA-256 hash the output before publishing so unreadable storage blocks fail immediately without leaving a file at the destination path.
 - `apply` validates the `.bdiff` header, range alignment, bounds, file length, and the actual base file size before writing anything. Omitting `--base` when `header.base_size > 0` is refused with `Error (BASE_SIZE_MISMATCH): ...`.
 - Upstream `blockdiff create <out> <target>` (without `--base`) records `base_size = target_size` instead of `0`, which is indistinguishable in the header from a diff against a same-size base. Atomic writes `base_size = 0` for no-base compact files; to apply an upstream compact file without a base, pass `--no-base` explicitly. `--no-base` is a user assertion valid **only** for self-contained compact files made without `--base` (never pass `--no-base` on a delta diff created against a real base file, or Atomic fills the unchanged blocks with zeros).
 - Because the `.bdiff` format does not embed a base checksum, without `--expected-base-sha256` `apply` checks only the base file's size (so a different base file of the exact same size would apply without error). Always pass `--expected-base-sha256` whenever the base file is not content-addressed or could have changed.

@@ -433,20 +433,21 @@ const COPY_FOLDER_NAME =
 const COPY_FOLDER_FILE = /^copy(?:\.[A-Za-z0-9]+)?$/u;
 
 /**
- * Removes the copy folder at `path` that a killed process left, only as a copy folder is made: a real folder (not a
- * link) named as `createPrivateCopyFolder` names one, owned by this account, holding nothing but its copy, a regular
- * file. A folder that holds anything else is left as it is. Nothing is followed through a link.
+ * Removes the copy folder at `path` that a killed process left, only as a copy folder is made: a folder named as
+ * `createPrivateCopyFolder` names one, that passes the check it passed when it was made (`assertPrivateStateFolder`:
+ * a real folder, not a link, that this account owns and only it can change, on every platform), holding nothing but
+ * its one copy, a regular file. A folder that holds anything else, or more than one file, is left as it is. Nothing is
+ * followed through a link.
  */
 async function removeStaleCopyFolder(path: string, name: string): Promise<void> {
 	if (!COPY_FOLDER_NAME.test(name)) return;
-	const folder = await lstat(path);
-	const uid = process.getuid?.();
-	if (!folder.isDirectory() || (uid !== undefined && folder.uid !== uid)) return;
+	if (!(await assertPrivateStateFolder(path).catch(() => false))) return;
 	const entries = await readdir(path);
+	if (entries.length > 1) return;
 	for (const entry of entries) {
 		if (!COPY_FOLDER_FILE.test(entry) || !(await lstat(join(path, entry))).isFile()) return;
+		await unlink(join(path, entry));
 	}
-	for (const entry of entries) await unlink(join(path, entry));
 	await rmdir(path);
 }
 
