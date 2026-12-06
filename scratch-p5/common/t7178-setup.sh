@@ -12,6 +12,7 @@ cat > "$HOME/.atomic/agent/settings.json" <<J
 { "defaultProvider": "fake", "defaultModel": "m1", "branchSummary": { "skipPrompt": true },
   "snapshots": { "on": true, "storage": "file://$R/store", "imageDir": "$I/images", "baseCacheDir": "$I/bases" } }
 J
+mkdir -p "$HOME/.atomic/agent/extensions" && cp "$HERE/restart-dev-server.ts" "$HOME/.atomic/agent/extensions/"
 pkill -f "fakeai.mjs 18996" 2>/dev/null; (setsid nohup node "$HERE/fakeai.mjs" 18996 "$R/fakeai.log" > /dev/null 2>&1 < /dev/null &)
 sleep 1
 B=$(atomic snapshots base create --repo https://github.com/sindresorhus/slugify.git --ref main --json 2>/dev/null | python3 -c 'import json,sys; s=sys.stdin.read(); d=json.loads(s[s.find("{"):]); print((d.get("base") or d)["baseId"])')

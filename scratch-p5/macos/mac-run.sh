@@ -66,9 +66,14 @@ end)
   node $S/end.mjs $R/cfg.json ;;
 t7178)
   python3 -m pip install --quiet --user pexpect 2>/dev/null || python3 -m pip install --quiet --break-system-packages pexpect
+  command -v tmux >/dev/null || brew install tmux >/dev/null 2>&1
   bash "$S/t7178-setup.sh" $B/t7178 $HOME/p5t7178-img
-  python3 "$S/tui7178.py" local x $B/t7178/home $B/t7178/home/work/app "$OUT/t7178-macos-$(uname -m).json" neg ;;
+  python3 "$S/tui7178b.py" local x $B/t7178/home $B/t7178/home/work/app "$OUT/t7178-macos-$(uname -m).json" neg > "$OUT/t7178-macos-$(uname -m).log" 2>&1; tail -5 "$OUT/t7178-macos-$(uname -m).log" ;;
 snapfid) bash "$(dirname "$0")/macos-probe.sh" 2>&1 | tee "$OUT/macos-probe-$(uname -m).txt" ;;
+t7187)
+  arch=$(uname -m); [ "$arch" = arm64 ] && nat=darwin-arm64 || nat=darwin-x64
+  for v in before:$PWD/pkgs after:$PWD/pkgs2; do n=${v%%:*}; d=${v#*:}; mkdir -p $HOME/b-$n; ( cd $d && npm install --prefix $HOME/b-$n --no-fund --no-audit $(ls *.tgz | grep -v -E 'natives-(linux|win32|darwin)') ./bastani-atomic-natives-$nat-0.0.0.tgz 2>&1 | tail -n 1 ); done
+  node "$S/t7187.mjs" $HOME/p5t7187 "$OUT/t7187-macos-$(uname -m).json" before=$HOME/b-before/node_modules/@bastani/atomic/dist/cli.js after=$HOME/b-after/node_modules/@bastani/atomic/dist/cli.js ;;
 openover) bash "$S/openover.sh" $B/openover "$OUT/openover-macos-$(uname -m).txt" ;;
 newuser) P5_OUTDIR=$OUT bash "$(dirname "$0")/../linux/newuser.sh" "$HEAD" ;;
 *) echo "unknown step $STEP"; exit 2 ;;
