@@ -20,6 +20,21 @@ import {
 	runCommandAsync,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 
+// The commands run through fake tools, so the Linux controller's host check must see a host that can loop-mount images
+// (a loop device and CAP_SYS_ADMIN), whatever this machine or CI container has.
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:fs/promises")>();
+	const lstat = ((path: Parameters<typeof actual.lstat>[0], ...rest: unknown[]) =>
+		path === "/dev/loop-control"
+			? actual.lstat("/dev/null")
+			: (actual.lstat as (...args: unknown[]) => unknown)(path, ...rest)) as typeof actual.lstat;
+	const readFile = ((path: Parameters<typeof actual.readFile>[0], ...rest: unknown[]) =>
+		path === "/proc/self/status"
+			? Promise.resolve("CapEff:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\n")
+			: (actual.readFile as (...args: unknown[]) => unknown)(path, ...rest)) as typeof actual.readFile;
+	return { ...actual, lstat, readFile };
+});
+
 const tempDirs: string[] = [];
 let fakeBin = "";
 let savedPath: string | undefined;

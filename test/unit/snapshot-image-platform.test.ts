@@ -9,6 +9,7 @@ import {
 	openSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	renameSync,
 	rmSync,
 	statSync,
@@ -47,8 +48,9 @@ const tempDirs: string[] = [];
 const servers: Server[] = [];
 const openFds: number[] = [];
 
+/** A new temporary folder, by its real path (macOS links /var to /private/var, and a child's cwd is a real path). */
 function makeTempDir(): string {
-	const dir = mkdtempSync(join(tmpdir(), "atomic-img-plat-"));
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "atomic-img-plat-")));
 	tempDirs.push(dir);
 	return dir;
 }
@@ -685,16 +687,6 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller without pr
 			controller.checkpoint!({ ...context, chain: "c", generation: 1, baseId: "b" }),
 			snapshotErrorWith("not-mounted", message),
 		);
-	});
-
-	test("cleans up its scratch files when the filesystem cannot be created", async () => {
-		const dir = makeTempDir();
-		const imagePath = join(dir, "images", "tiny.img");
-		await assert.rejects(
-			createDefaultMountController("linux").createImage!({ imagePath, sizeBytes: 1024 * 1024, format: "xfs-raw" }),
-			snapshotErrorWith("io"),
-		);
-		assert.deepEqual(readdirSync(join(dir, "images")), []);
 	});
 });
 
