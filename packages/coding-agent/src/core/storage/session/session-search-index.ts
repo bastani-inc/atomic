@@ -1273,7 +1273,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 		for (const row of rows) {
 			const lastSeq = Number(row.last_seq);
 			const indexedSeq = Number(row.indexed_seq ?? 0);
-			if (lastSeq > 1 && indexedSeq !== lastSeq)
+			if (lastSeq > 0 && indexedSeq !== lastSeq)
 				items.push({
 					sessionId: row.session_id,
 					indexedSeq: Math.min(indexedSeq, lastSeq),
@@ -1297,7 +1297,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 				coalesce(sum(CASE WHEN st.format = ? AND st.indexed_seq >= s.last_seq THEN 1 ELSE 0 END), 0) AS complete_sessions,
 				coalesce(sum(CASE WHEN st.format = ? THEN CASE WHEN st.indexed_seq < s.last_seq THEN st.indexed_seq ELSE s.last_seq END ELSE 0 END), 0) AS indexed_entries
 			FROM ${this.sessionTables.sessions} s LEFT JOIN ${this.tables.state} st ON st.session_id = s.id
-			WHERE s.last_seq > 1`,
+			WHERE s.last_seq > 0`,
 			format,
 			format,
 		);
@@ -1754,9 +1754,9 @@ export async function readSearchIndexCoverage(
 			? `SELECT count(*) AS sessions, coalesce(sum(s.last_seq), 0) AS entries,
 				coalesce(sum(CASE WHEN st.format = ? AND st.indexed_seq >= s.last_seq THEN 1 ELSE 0 END), 0) AS complete_sessions,
 				coalesce(sum(CASE WHEN st.format = ? THEN CASE WHEN st.indexed_seq < s.last_seq THEN st.indexed_seq ELSE s.last_seq END ELSE 0 END), 0) AS indexed_entries
-				FROM ${sessions} s LEFT JOIN ${tables.state} st ON st.session_id = s.id WHERE s.last_seq > 1`
+				FROM ${sessions} s LEFT JOIN ${tables.state} st ON st.session_id = s.id WHERE s.last_seq > 0`
 			: `SELECT count(*) AS sessions, coalesce(sum(last_seq), 0) AS entries, 0 AS complete_sessions, 0 AS indexed_entries
-				FROM ${sessions} WHERE last_seq > 1`,
+				FROM ${sessions} WHERE last_seq > 0`,
 		...(indexed ? [format, format] : []),
 	);
 	const lease = (await exists(tables.lease))
