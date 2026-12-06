@@ -11,9 +11,10 @@ import {
 	type CommandSlotSettings,
 	MAX_QUEUED_COMMANDS_PER_SESSION,
 } from "../src/core/tasks/command-slots.js";
-import type { OperationId, TaskId } from "../src/core/tasks/contracts.js";
-import { dispatchCommandSlots, type TaskLease } from "../src/core/tasks/supervisor.js";
-import { createBashToolDefinition, queuedReceipt } from "../src/core/tools/bash.js";
+import type { CommandIntent, OperationId, TaskId } from "../src/core/tasks/contracts.js";
+import { dispatchCommandSlots, type TaskLease, taskHostStateSizesForTesting } from "../src/core/tasks/supervisor.js";
+import { type BashToolDetails, createBashToolDefinition, queuedReceipt } from "../src/core/tools/bash.js";
+import { createHarness } from "./suite/harness.js";
 
 const posix = process.platform !== "win32";
 
@@ -260,6 +261,13 @@ test.runIf(posix)("the bash tool says a launch is queued, and wait and kill work
 		const waited = await tool.execute("wait", { action: "wait", id: taskId, budgetMs: 0 });
 		const waitText = waited.content.map((part) => ("text" in part ? part.text : "")).join("");
 		assert.match(waitText, new RegExp(`Task ${taskId} is queued: `));
+		// Where it stands, for the row that shows the wait.
+		assert.deepEqual(waited.details?.queued, {
+			ahead: 0,
+			running: 1,
+			sessionRunning: 1,
+			limits: { total: 1, perSession: 1, totalSource: "setting", perSessionSource: "default" },
+		});
 
 		await run.stop(first);
 		const done = await tool.execute("wait-done", { action: "wait", id: taskId, budgetMs: 15_000 });
@@ -268,6 +276,29 @@ test.runIf(posix)("the bash tool says a launch is queued, and wait and kill work
 		assert.match(doneText, new RegExp(`Task ${taskId} completed`));
 	} finally {
 		await run.close();
+	}
+});
+
+test.runIf(posix)("a session's tasks.maxShellCommands setting queues its shells past the limit (#7111)", async () => {
+	const harness = await createHarness({
+		initialActiveToolNames: ["bash"],
+		settings: { tasks: { maxShellCommands: 1 } },
+	});
+	try {
+		const bash = harness.session.agent.state.tools.find((tool) => tool.name === "bash");
+		assert.ok(bash);
+		const launch = (id: string) =>
+			bash.execute(id, { command: "read value", wait: { kind: "background" }, timeout: 30 }) as Promise<{
+				details?: BashToolDetails;
+			}>;
+		const first = await launch("first");
+		assert.equal(first.details?.queued, undefined, "the first shell runs");
+		const second = await launch("second");
+		assert.equal(second.details?.queued?.limits.total, 1, "the second waits: the session's setting is the limit");
+		assert.equal(second.details?.queued?.limits.totalSource, "setting");
+	} finally {
+		await harness.session.dispose().catch(() => {});
+		await harness.cleanup();
 	}
 });
 
@@ -306,7 +337,10 @@ test.runIf(posix)(
 			await run.stop(first);
 			assert.ok(await until(() => run.ran("queued") && permits.bound.length === 2));
 			assert.ok(await until(() => permits.held === 1), "the first command's permit is released at its cleanup");
-			assert.notDeepEqual(permits.bound[1], permits.bound[0], "the queued command binds its own process group");
+			const [own, queuedGroup] = permits.bound;
+			assert.equal(queuedGroup?.kind, "unix-process-group");
+			assert.ok(Number.isSafeInteger(queuedGroup.id) && queuedGroup.id > 0, `a process group id: ${queuedGroup.id}`);
+			assert.notEqual(queuedGroup.id, own?.id, "the queued command binds its own process group");
 			await run.stop(queued);
 			assert.ok(await until(() => permits.held === 0));
 		} finally {
@@ -353,9 +387,23 @@ test.runIf(posix)(
 	},
 );
 
-test.runIf(posix)(
-	"a queued command that can't start gives back its permit and its slot, and settles cancelled without running (#7111)",
-	async () => {
+test.runIf(posix).each([
+	[
+		"throws",
+		() => {
+			throw new Error("native release failed");
+		},
+		true,
+	],
+	["refuses", () => ({ ok: false, error: { code: "UnknownTask", message: "native release refused" } }), true],
+	[
+		"refuses, and it holds no permit",
+		() => ({ ok: false, error: { code: "UnknownTask", message: "native release refused" } }),
+		false,
+	],
+] as const)(
+	"a queued command whose native release %s never runs: it settles cancelled, and its slot and any permit go back (#7111)",
+	async (_how, refusal, withPermits) => {
 		const natives = createRequire(import.meta.url)("@bastani/atomic-natives") as {
 			TaskSupervisor: { prototype: { releaseCommandTask: (...args: unknown[]) => unknown } };
 		};
@@ -369,13 +417,11 @@ test.runIf(posix)(
 				};
 			},
 		};
-		const run = harness({ maxShellCommands: 1 }, admission);
+		const run = harness({ maxShellCommands: 1 }, withPermits ? admission : undefined);
 		try {
 			const first = await run.launch("first");
 			const queued = await run.launch("queued");
-			natives.TaskSupervisor.prototype.releaseCommandTask = () => {
-				throw new Error("native release failed");
-			};
+			natives.TaskSupervisor.prototype.releaseCommandTask = refusal;
 			await run.stop(first);
 			assert.ok(
 				await until(() => run.supervisor.commandSlotPlace(queued) === undefined && held === 0),
@@ -394,6 +440,140 @@ test.runIf(posix)(
 		}
 	},
 );
+
+test.runIf(posix)(
+	"a queued command whose process can't be bound to its permit is stopped, and its slot goes to the next launch (#7111)",
+	async () => {
+		let binds = 0;
+		const admission: ResourceAdmission = {
+			async acquire() {
+				return Object.assign(async () => {}, {
+					bindProcess: async () => {
+						// The first launch binds at its start; the second is the queued one.
+						if (++binds === 2) throw new Error("no process group for it");
+					},
+				});
+			},
+		};
+		const run = harness({ maxShellCommands: 1 }, admission);
+		try {
+			const first = await run.launch("first");
+			const unbound = await run.launch("unbound");
+			const next = await run.launch("next");
+			await run.stop(first);
+			const outcome = await run.supervisor.initialObservation(unbound, { kind: "foreground", budgetMs: 15_000 });
+			assert.ok(outcome.ok && outcome.value.kind === "settled", "the unbound command was stopped");
+			assert.equal(outcome.value.result.kind, "cancelled");
+			assert.ok(await until(() => run.ran("next")), "its slot went to the next launch");
+			await run.stop(next);
+		} finally {
+			await run.close();
+		}
+	},
+);
+
+test.runIf(posix)("a queued command whose permit binds no process runs on like any other (#7111)", async () => {
+	const admission: ResourceAdmission = {
+		async acquire() {
+			return async () => {};
+		},
+	};
+	const run = harness({ maxShellCommands: 1 }, admission);
+	try {
+		const first = await run.launch("first");
+		const queued = await run.launch("queued");
+		await run.stop(first);
+		assert.ok(await until(() => run.ran("queued")));
+		const outcome = await run.supervisor.initialObservation(queued, { kind: "foreground", budgetMs: 300 });
+		assert.ok(outcome.ok && outcome.value.kind === "yielded", "it is still running: nothing stopped it");
+		await run.stop(queued);
+	} finally {
+		await run.close();
+	}
+});
+
+test.runIf(posix)("a launch that fails to start holds no slot afterwards (#7111)", async () => {
+	let refuse = true;
+	const admission: ResourceAdmission = {
+		async acquire() {
+			if (refuse) {
+				refuse = false;
+				throw new Error("no process permits left");
+			}
+			return async () => {};
+		},
+	};
+	const run = harness({ maxShellCommands: 1 }, admission);
+	const { owner } = run.host.ownerBinding;
+	const command = (cwd?: string): CommandIntent => ({
+		kind: "command",
+		command: "true",
+		terminal: { kind: "pipe" },
+		...(cwd ? { cwd } : {}),
+	});
+	try {
+		await assert.rejects(
+			run.supervisor.startCommandTask(owner, command(), crypto.randomUUID() as OperationId),
+			/no process permits left/,
+		);
+		const badCwd = await run.supervisor.startCommandTask(
+			owner,
+			command(join(run.dir, "missing")),
+			crypto.randomUUID() as OperationId,
+		);
+		assert.equal(badCwd.ok, false, "a launch in a directory that does not exist fails");
+		const next = await run.launch("next");
+		assert.equal(run.supervisor.commandSlotPlace(next), undefined, "the next launch got the slot at once");
+		assert.ok(await until(() => run.ran("next")));
+		await run.stop(next);
+	} finally {
+		await run.close();
+	}
+});
+
+test.runIf(posix)("a queued launch given its slot before its task is admitted starts once it is (#7111)", async () => {
+	const slots = { maxShellCommands: 1, maxShellCommandsPerSession: 5 };
+	const run = harness(slots);
+	try {
+		await run.launch("first");
+		// The claim is made before the native admission is awaited, so this launch waits in the queue meanwhile.
+		const pending = run.supervisor.startCommandTask(
+			run.host.ownerBinding.owner,
+			{ kind: "command", command: `touch '${join(run.dir, "early")}'; read value`, terminal: { kind: "pipe" } },
+			crypto.randomUUID() as OperationId,
+		);
+		slots.maxShellCommands = 2;
+		dispatchCommandSlots();
+		const started = await pending;
+		assert.ok(started.ok);
+		assert.ok(await until(() => run.ran("early")), "it starts once its task is admitted");
+		await run.stop(started.value);
+	} finally {
+		await run.close();
+	}
+});
+
+test.runIf(posix)("an owner keeps no slot claim for a command that ended (#7111)", async () => {
+	const run = harness({ maxShellCommands: 1 });
+	const { owner } = run.host.ownerBinding;
+	try {
+		const first = await run.launch("first");
+		const queued = await run.launch("queued");
+		assert.equal(taskHostStateSizesForTesting(owner).slotClaims, 2);
+		await run.stop(first);
+		assert.ok(await until(() => run.ran("queued")));
+		await run.stop(queued);
+		assert.ok(
+			await until(() => {
+				run.host.taskRecords();
+				return taskHostStateSizesForTesting(owner).slotClaims === 0;
+			}),
+			JSON.stringify(taskHostStateSizesForTesting(owner)),
+		);
+	} finally {
+		await run.close();
+	}
+});
 
 test.runIf(posix)("a queued command's notice times its run, not its wait in the queue (#7111)", async () => {
 	const run = harness({ maxShellCommands: 1 });

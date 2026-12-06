@@ -903,6 +903,7 @@ test(
 			unconfirmedCleanups: 0,
 			permits: 0,
 			commandStarts: 0,
+			slotClaims: 0,
 			requestedModels: processWide.requestedModels,
 			launchHeartbeats: processWide.launchHeartbeats,
 			executionTimeouts: processWide.executionTimeouts,

@@ -1432,6 +1432,7 @@ export function taskHostStateSizesForTesting(owner: OwnerLease) {
 		unconfirmedCleanups: state.unconfirmedCleanups.size,
 		permits: state.permits.size,
 		commandStarts: state.commandStarts.size,
+		slotClaims: state.slotClaims.size,
 		requestedModels: state.launches.requestedModels.size,
 		launchHeartbeats: state.launches.launchHeartbeats.size,
 		executionTimeouts: state.launches.executionTimeouts.size,

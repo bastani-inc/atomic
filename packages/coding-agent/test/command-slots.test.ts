@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, test } from "vitest";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import {
@@ -9,7 +11,15 @@ import {
 	parseProcessLimits,
 	resolveCommandSlotLimits,
 } from "../src/core/tasks/command-slots.js";
-import { type CommandQueuedPlace, queuedReason, waitStatus } from "../src/core/tools/shell-task-status.js";
+import {
+	type CommandQueuedPlace,
+	queuedReason,
+	waitResultTail,
+	waitStatus,
+} from "../src/core/tools/shell-task-status.js";
+import { TASK_MARKS } from "../src/modes/interactive/components/task-marks.js";
+
+const commandSlotsModule = fileURLToPath(new URL("../src/core/tasks/command-slots.ts", import.meta.url));
 
 const limits = (total: number, perSession = total): (() => CommandSlotLimits) => {
 	return () => ({ total, perSession, totalSource: "setting", perSessionSource: "setting" });
@@ -53,6 +63,24 @@ describe("command slot limits", () => {
 		);
 	});
 
+	test.runIf(process.platform === "linux")(
+		"on Linux, the machine's limit stays within this process's own open-file limit",
+		() => {
+			// A process whose soft open-file limit is 160 runs at most 160 / 8 = 20 commands, however many CPUs it has.
+			const script = `
+				const { resolveCommandSlotLimits } = await import(${JSON.stringify(pathToFileURL(commandSlotsModule).href)});
+				for (let tries = 0; tries < 200 && resolveCommandSlotLimits([]).total !== 20; tries++)
+					await new Promise((resolve) => setTimeout(resolve, 10));
+				console.log(resolveCommandSlotLimits([]).total);`;
+			const printed = execFileSync(
+				"bash",
+				["-c", 'ulimit -n 160 && exec "$0" --input-type=module -e "$1"', process.execPath, script],
+				{ encoding: "utf8" },
+			);
+			assert.equal(printed.trim(), "20");
+		},
+	);
+
 	test("with no setting, the machine's limit applies and a session gets half of it", () => {
 		assert.deepEqual(
 			resolveCommandSlotLimits([{}], () => 320),
@@ -91,6 +119,16 @@ describe("command slot limits", () => {
 });
 
 describe("command slot queue", () => {
+	test("a launch already waiting can't be queued again, and a session that holds no slot can't release one", () => {
+		const slots = new CommandSlotQueue<string>(limits(1));
+		slots.enqueue("a", "a1");
+		slots.enqueue("a", "a2");
+		assert.throws(() => slots.enqueue("a", "a2"), /^Error: A launch is queued once$/);
+		assert.equal(slots.waiting, 1, "the queue is as it was");
+		assert.throws(() => slots.release("b"), /^Error: No command slot is held by session b$/);
+		assert.equal(slots.running, 1, "the slots are as they were");
+	});
+
 	test("a launch starts at once while slots are free, and waits in line once they are taken", () => {
 		const slots = new CommandSlotQueue<string>(limits(2));
 		assert.deepEqual(slots.enqueue("a", "a1"), ["a1"]);
@@ -324,8 +362,33 @@ describe("queued command reasons", () => {
 
 	test("a wait on a queued command reads as queued for a command slot, not as still running", () => {
 		const yielded = { kind: "yielded", taskId: "task-1", waitId: "wait-1", reason: "elapsed" } as never;
-		assert.equal(waitStatus(yielded, false, place(4, 2, 0, set)).label, "queued for a command slot");
+		assert.deepEqual(waitStatus(yielded, false, place(4, 2, 0, set)), {
+			mark: TASK_MARKS.shell,
+			tone: "warning",
+			label: "queued for a command slot",
+		});
 		assert.equal(waitStatus(yielded, false).label, "still running");
+	});
+
+	test("what the model reads after a wait's output: truncation, the task's state, and where the full output is", () => {
+		const settled = {
+			kind: "settled",
+			taskId: "task-1",
+			result: { kind: "completed", exitCode: 0 },
+		} as never;
+		assert.equal(
+			waitResultTail({ observation: settled, truncated: true, fullOutputPath: "/tmp/task-1.log" }),
+			"\n[Output truncated.]\n\nTask task-1 completed with exit code 0.\nFull output: /tmp/task-1.log",
+		);
+		assert.equal(
+			waitResultTail({ observation: settled, truncated: false }),
+			"\n\nTask task-1 completed with exit code 0.",
+		);
+		// A command that settled reads as settled, even when a place in the queue was read before it ended.
+		assert.equal(
+			waitResultTail({ observation: settled, truncated: false, queued: place(4, 2, 0, set) }),
+			"\n\nTask task-1 completed with exit code 0.",
+		);
 	});
 
 	test("a command waiting for its session's share names how many the session runs and the setting that changes it", () => {
