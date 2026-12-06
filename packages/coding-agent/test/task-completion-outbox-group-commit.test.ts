@@ -188,4 +188,92 @@ describe("completion notices on a slow store (#7111)", () => {
 			`the first notice was admitted after ${recordedAtFirstAdmission} of ${streamed} tasks finished`,
 		);
 	});
+
+	test("a subagent's notice waits while an earlier one of its notices could not be saved, so it gets them in order (#7111)", async () => {
+		const { manager } = await slowSession();
+		const admitted: string[] = [];
+		const outbox = new TaskCompletionOutbox(
+			manager,
+			() => true,
+			async (envelope) => {
+				admitted.push(envelope.completionId);
+				return undefined;
+			},
+		);
+		const appendCustomEntries = manager.appendCustomEntries.bind(manager);
+		let refusals = 1;
+		manager.appendCustomEntries = async (entries) => {
+			if (refusals > 0 && entries.some(({ customType }) => customType === "task-completion-intent")) {
+				refusals--;
+				// The subagent's next shell finishes while the store refuses its first notice's intent.
+				outbox.record(OWNER, { ...receipt(1), launchedBy: "subagent-1" }, "command");
+				throw new Error("the store refused the write");
+			}
+			return appendCustomEntries(entries);
+		};
+		outbox.record(OWNER, { ...receipt(0), launchedBy: "subagent-1" }, "command");
+		await outbox.flush();
+		assert.deepEqual(admitted, [], "the later notice waits for the earlier one");
+
+		await outbox.flush();
+		assert.deepEqual(admitted, ["completion-0", "completion-1"]);
+		assert.deepEqual(pendingTaskCompletionIntents(manager), []);
+	});
+
+	test("a subagent's later notice waits while checking an earlier one fails, and both go in order once it passes (#7111)", async () => {
+		const { manager } = await slowSession();
+		const admitted: string[] = [];
+		const outbox = new TaskCompletionOutbox(
+			manager,
+			() => true,
+			async (envelope) => {
+				admitted.push(envelope.completionId);
+				return undefined;
+			},
+		);
+		const hasTaskCompletionNotice = manager.hasTaskCompletionNotice.bind(manager);
+		let failures = 1;
+		manager.hasTaskCompletionNotice = (completionId) => {
+			if (completionId === "completion-0" && failures-- > 0) throw new Error("the session could not be read");
+			return hasTaskCompletionNotice(completionId);
+		};
+		outbox.record(OWNER, { ...receipt(0), launchedBy: "subagent-1" }, "command");
+		outbox.record(OWNER, { ...receipt(1), launchedBy: "subagent-1" }, "command");
+		await outbox.flush();
+		assert.deepEqual(admitted, [], "the later notice waits for the earlier one");
+
+		await outbox.flush();
+		assert.deepEqual(admitted, ["completion-0", "completion-1"]);
+	});
+
+	test("a subagent's earlier notice goes on while a later one's record cannot be saved (#7111)", async () => {
+		const { manager, writes } = await slowSession();
+		const admitted: string[] = [];
+		const outbox = new TaskCompletionOutbox(
+			manager,
+			() => true,
+			async (envelope) => {
+				admitted.push(envelope.completionId);
+				return undefined;
+			},
+		);
+		outbox.record(OWNER, { ...receipt(0), launchedBy: "subagent-1" }, "command");
+		// The earlier notice's record is already saved; the later one's cannot be, every time it is tried.
+		await manager.appendCustomEntry("task-completion-intent", outbox.pending[0]);
+		outbox.record(OWNER, { ...receipt(1), launchedBy: "subagent-1" }, "command");
+		const appendCustomEntries = manager.appendCustomEntries.bind(manager);
+		manager.appendCustomEntries = async (entries) => {
+			if (entries.some(({ customType }) => customType === "task-completion-intent"))
+				throw new Error("the store refused the write");
+			return appendCustomEntries(entries);
+		};
+		writes.count = 0;
+		await outbox.flush();
+		await outbox.flush();
+		assert.deepEqual(admitted, ["completion-0"]);
+		assert.deepEqual(
+			outbox.pending.map(({ completionId }) => completionId),
+			["completion-1"],
+		);
+	});
 });

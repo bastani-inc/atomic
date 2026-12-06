@@ -575,6 +575,11 @@ export function formatTaskCompletion(
 	return lines.join("\n");
 }
 
+/** One read of whether this session's own notices may be admitted, kept until the next await. */
+interface AdmissionGate {
+	open?: boolean;
+}
+
 /** How many times a delivery round takes newly recorded notices before it admits what it has: those recorded at its
  * start, then those recorded while their intents were saved. */
 const GATHER_PASSES = 2;
@@ -630,6 +635,9 @@ export class TaskCompletionOutbox {
 	private readonly restored = new Set<string>();
 	/** Admitted intents whose notice waits to be saved before they are acknowledged. */
 	private readonly saving = new Set<string>();
+	/** The order each pending notice was recorded or taken in, which each session's notices keep. */
+	private readonly recorded = new Map<string, number>();
+	private nextRecordOrder = 0;
 	/** Acknowledgements waiting for the next write, and whether a write is in progress. */
 	private readonly acknowledging: {
 		readonly envelope: TaskCompletionEnvelope;
@@ -675,6 +683,7 @@ export class TaskCompletionOutbox {
 				continue;
 			}
 			this.entries.set(envelope.completionId, envelope);
+			this.recorded.set(envelope.completionId, this.nextRecordOrder++);
 			this.restored.add(envelope.completionId);
 		}
 	}
@@ -691,6 +700,7 @@ export class TaskCompletionOutbox {
 		if (this.entries.has(receipt.completionId)) return;
 		const envelope = taskCompletionEnvelope(ownerId, receipt, taskKind);
 		this.entries.set(envelope.completionId, envelope);
+		this.recorded.set(envelope.completionId, this.nextRecordOrder++);
 		if (restored) this.restored.add(envelope.completionId);
 	}
 
@@ -717,6 +727,10 @@ export class TaskCompletionOutbox {
 	 */
 	private async deliver(restored: boolean): Promise<void> {
 		const attempted = new Set<string>();
+		// For each session (a subagent's launchedBy, or undefined for this session), the record order of its first notice
+		// that waits for a later flush in this one: its later notices wait too, so each session gets its notices in the
+		// order they were recorded. Its earlier ones go on.
+		const held = new Map<string | undefined, number>();
 		for (;;) {
 			let ready: TaskCompletionEnvelope[] = [];
 			let found = false;
@@ -736,31 +750,37 @@ export class TaskCompletionOutbox {
 				// The missing intents are saved in one write, so a slow store costs one write, not one per intent (#7111).
 				// A write that fails saves none of them: they wait for a later flush.
 				const missing = fresh.filter(({ completionId }) => !this.session.hasTaskCompletionIntent(completionId));
-				let saved = fresh;
+				let unsaved = new Set<TaskCompletionEnvelope>();
 				if (missing.length > 0) {
 					try {
 						await this.session.appendCustomEntries(
 							missing.map((envelope) => ({ customType: "task-completion-intent", data: envelope })),
 						);
 					} catch {
-						const unsaved = new Set(missing);
-						saved = fresh.filter((envelope) => !unsaved.has(envelope));
+						unsaved = new Set(missing);
 					}
-					ready = this.admissible(ready);
+					ready = this.admissibleInOrder(ready, held);
 				}
 				// Saved, they wait for a later flush, or the next open of a closed session (#5079).
 				const alreadyShown: TaskCompletionEnvelope[] = [];
-				for (const envelope of this.admissible(saved)) {
+				const gate: AdmissionGate = {};
+				for (const envelope of fresh) {
+					if (this.heldBack(envelope, held)) continue;
+					if (unsaved.has(envelope) || !this.mayAdmitNow(envelope, gate)) {
+						this.holdBack(envelope, held);
+						continue;
+					}
 					try {
 						if (this.noticeSaved(envelope.completionId)) alreadyShown.push(envelope);
 						else ready.push(envelope);
 					} catch {
 						// Execution stays terminal. Explicit retry uses this same envelope and identity.
+						this.holdBack(envelope, held);
 					}
 				}
 				if (alreadyShown.length > 0) {
 					await this.acknowledgeAll(alreadyShown, restored);
-					ready = this.admissible(ready);
+					ready = this.admissibleInOrder(ready, held);
 				}
 			}
 			if (!found) return;
@@ -786,22 +806,51 @@ export class TaskCompletionOutbox {
 	}
 
 	/**
-	 * Those of `envelopes` that may be admitted now. Each await may change that, so it is read again after each one, once
-	 * for all of them rather than once per notice: reading it walks the transcript (#7111). A notice for a subagent's
-	 * shell goes to that subagent's session, never into this transcript, so a call this transcript awaits does not hold it.
+	 * Whether `envelope` may be admitted now. Each await may change that, so it is read again after each one, once for
+	 * all of them rather than once per notice (`gate` keeps the read): reading it walks the transcript (#7111). A notice
+	 * for a subagent's shell goes to that subagent's session, never into this transcript, so a call this transcript
+	 * awaits does not hold it.
 	 */
-	private admissible(envelopes: readonly TaskCompletionEnvelope[]): TaskCompletionEnvelope[] {
-		let open: boolean | undefined;
-		return envelopes.filter((envelope) => {
-			try {
-				if (envelope.launchedBy !== undefined) return this.isOpen();
-				open ??= this.isOpen() && this.canAdmit();
-				return open;
-			} catch {
-				// Execution stays terminal. Explicit retry uses this same envelope and identity.
-				return false;
-			}
-		});
+	private mayAdmitNow(envelope: TaskCompletionEnvelope, gate: AdmissionGate): boolean {
+		try {
+			if (envelope.launchedBy !== undefined) return this.isOpen();
+			gate.open ??= this.isOpen() && this.canAdmit();
+			return gate.open;
+		} catch {
+			// Execution stays terminal. Explicit retry uses this same envelope and identity.
+			return false;
+		}
+	}
+
+	/** Whether an earlier notice of `envelope`'s session waits for a later flush, so `envelope` waits too. */
+	private heldBack(envelope: TaskCompletionEnvelope, held: ReadonlyMap<string | undefined, number>): boolean {
+		const first = held.get(envelope.launchedBy);
+		return first !== undefined && this.recordOrder(envelope) > first;
+	}
+
+	/** `envelope` waits for a later flush: so do the later notices of its session. */
+	private holdBack(envelope: TaskCompletionEnvelope, held: Map<string | undefined, number>): void {
+		const order = this.recordOrder(envelope);
+		const first = held.get(envelope.launchedBy);
+		if (first === undefined || order < first) held.set(envelope.launchedBy, order);
+	}
+
+	private recordOrder(envelope: TaskCompletionEnvelope): number {
+		return this.recorded.get(envelope.completionId) ?? 0;
+	}
+
+	/**
+	 * Those of `ready` that may still be admitted after an await. A session is held back at its first notice that may
+	 * not, and its later ones wait with it, while its earlier ones go on.
+	 */
+	private admissibleInOrder(
+		ready: readonly TaskCompletionEnvelope[],
+		held: Map<string | undefined, number>,
+	): TaskCompletionEnvelope[] {
+		const gate: AdmissionGate = {};
+		for (const envelope of ready)
+			if (!this.heldBack(envelope, held) && !this.mayAdmitNow(envelope, gate)) this.holdBack(envelope, held);
+		return ready.filter((envelope) => !this.heldBack(envelope, held) && this.mayAdmitNow(envelope, gate));
 	}
 
 	/**
@@ -880,6 +929,7 @@ export class TaskCompletionOutbox {
 				for (const { envelope, restored, acknowledged } of batch) {
 					try {
 						this.entries.delete(envelope.completionId);
+						this.recorded.delete(envelope.completionId);
 						this.restored.delete(envelope.completionId);
 						if (restored) this.restoredDelivered(envelope);
 						else this.delivered(envelope);
