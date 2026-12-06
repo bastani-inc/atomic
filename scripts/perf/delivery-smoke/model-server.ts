@@ -63,10 +63,11 @@ interface ChildState {
 	readonly pending: Map<number, number>;
 	searchSentAt?: number;
 	progressCall?: { id: string; messageId: string };
-	/** Duplicate and out-of-order broadcasts already counted for this subagent. */
-	broadcastFaults: { duplicates: number; outOfOrder: number };
-	/** Every broadcast in this subagent's transcript, by sequence number. */
-	broadcastsSeen: ReadonlySet<number>;
+	/** The most duplicates of a broadcast one request held, already counted. */
+	broadcastDuplicates: number;
+	/** Every broadcast any of this subagent's requests showed, and the highest sequence number among them. */
+	readonly broadcastsSeen: Set<number>;
+	broadcastHighest: number;
 	searchPattern?: string;
 	continueUrl?: string;
 	pages: number;
@@ -161,7 +162,9 @@ export class SmokeModelServer {
 	};
 	private readonly broadcastsSent: { seq: number; sentAt: number }[] = [];
 	private readonly progressSent = new Map<string, { sentAt: number; reportedNotDelivered: boolean }>();
-	private progressSeenByParent: ReadonlySet<string> = new Set();
+	private readonly progressSeenByParent = new Set<string>();
+	/** The highest progress turn seen from each sender, in any request. */
+	private readonly progressHighest = new Map<string, number>();
 	private parentLastRequestAt = 0;
 	private parentPrevLen = 0;
 	/** Session id (the request's `prompt_cache_key`) -> subagent key, for requests whose context no longer names it. */
@@ -278,7 +281,8 @@ export class SmokeModelServer {
 	private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
 		const chunks: Buffer[] = [];
 		for await (const chunk of request) chunks.push(chunk as Buffer);
-		const body = Buffer.concat(chunks).toString("utf8");
+		const raw = Buffer.concat(chunks);
+		const body = raw.toString("utf8");
 		response.writeHead(200, {
 			"content-type": "text/event-stream",
 			"cache-control": "no-cache",
@@ -287,14 +291,14 @@ export class SmokeModelServer {
 		this.open.add(response);
 		response.on("close", () => this.open.delete(response));
 		const model = /"model":"([^"]+)"/.exec(body.slice(0, 1024))?.[1] ?? "smoke-model";
-		promptTokens.set(response, Math.ceil(body.length / BYTES_PER_TOKEN));
+		promptTokens.set(response, Math.ceil(raw.length / BYTES_PER_TOKEN));
 		try {
 			// A summary Atomic asks for when it compacts with a model: any short text without the smoke's markers.
 			if (body.includes(SUMMARY_REQUEST)) {
 				this.totals.summaries++;
 				this.answer(response, model, "The session keeps background subagents working through a queue.");
 			} else if (body.includes(CHILD_ROLE)) await this.child(body, response, model);
-			else this.parent(body, response, model);
+			else this.parent(body, response, model, raw.length);
 		} catch (error) {
 			this.event({ kind: "server-error", error: String(error) });
 			if (!response.writableEnded) finish(response, model, "stop");
@@ -351,8 +355,9 @@ export class SmokeModelServer {
 				prevLen: 0,
 				lastRequestAt: now,
 				pending: new Map(),
-				broadcastFaults: { duplicates: 0, outOfOrder: 0 },
+				broadcastDuplicates: 0,
 				broadcastsSeen: new Set(),
+				broadcastHighest: 0,
 				pages: 0,
 				historyTasks: new Map(),
 			};
@@ -467,52 +472,48 @@ export class SmokeModelServer {
 	 * duplicate; a lower turn after a higher one from the same sender is out of order. Each counts once.
 	 */
 	private scanParentOrder(messages: string): void {
-		const last = new Map<string, number>();
-		const seen = new Set<string>();
+		const inRequest = new Set<string>();
 		for (const match of messages.matchAll(new RegExp(`${PROGRESS} (s\\d+g\\d+) (\\d+) (\\d{13})`, "g"))) {
-			const id = `${match[1]}:${match[2]}`;
+			const sender = match[1] ?? "";
+			const id = `${sender}:${match[2]}`;
 			const turn = Number(match[2]);
-			if (seen.has(id)) {
+			if (inRequest.has(id)) {
 				if (!this.countedParentFaults.has(`dup:${id}`)) {
 					this.countedParentFaults.add(`dup:${id}`);
 					this.faults.parentDuplicates++;
 				}
 				continue;
 			}
-			seen.add(id);
-			const before = last.get(match[1] ?? "");
-			if (before !== undefined && turn < before && !this.countedParentFaults.has(`order:${id}`)) {
-				this.countedParentFaults.add(`order:${id}`);
-				this.faults.parentOutOfOrder++;
-			}
-			last.set(match[1] ?? "", Math.max(before ?? 0, turn));
+			inRequest.add(id);
+			// Order is judged when a message first appears, against everything from its sender seen before, in this
+			// request or an earlier one: a compaction can clear the earlier ones from the context.
+			if (this.progressSeenByParent.has(id)) continue;
+			this.progressSeenByParent.add(id);
+			const before = this.progressHighest.get(sender);
+			if (before !== undefined && turn < before) this.faults.parentOutOfOrder++;
+			this.progressHighest.set(sender, Math.max(before ?? 0, turn));
 		}
-		this.progressSeenByParent = new Set([...this.progressSeenByParent, ...seen]);
 	}
 
 	/** The main session's broadcasts in a subagent's transcript: once each, in order. */
 	private scanBroadcastOrder(child: ChildState, messages: string): void {
-		const seen = new Set<number>();
-		let highest = 0;
+		const inRequest = new Set<number>();
 		let duplicates = 0;
-		let outOfOrder = 0;
 		for (const match of messages.matchAll(new RegExp(`${BROADCAST} (\\d+) (\\d{13})`, "g"))) {
 			const n = Number(match[1]);
-			if (seen.has(n)) {
+			if (inRequest.has(n)) {
 				duplicates++;
 				continue;
 			}
-			seen.add(n);
-			if (n < highest) outOfOrder++;
-			highest = Math.max(highest, n);
+			inRequest.add(n);
+			// As for progress messages: order is judged when a broadcast first appears, across compactions.
+			if (child.broadcastsSeen.has(n)) continue;
+			child.broadcastsSeen.add(n);
+			if (n < child.broadcastHighest) this.faults.childBroadcastOutOfOrder++;
+			child.broadcastHighest = Math.max(child.broadcastHighest, n);
 		}
-		this.faults.childBroadcastDuplicates += Math.max(0, duplicates - child.broadcastFaults.duplicates);
-		this.faults.childBroadcastOutOfOrder += Math.max(0, outOfOrder - child.broadcastFaults.outOfOrder);
-		child.broadcastFaults = {
-			duplicates: Math.max(duplicates, child.broadcastFaults.duplicates),
-			outOfOrder: Math.max(outOfOrder, child.broadcastFaults.outOfOrder),
-		};
-		child.broadcastsSeen = new Set([...child.broadcastsSeen, ...seen]);
+		this.faults.childBroadcastDuplicates += Math.max(0, duplicates - child.broadcastDuplicates);
+		child.broadcastDuplicates = Math.max(duplicates, child.broadcastDuplicates);
 	}
 
 	private scanSteers(messages: string, tail: string, now: number): void {
@@ -537,7 +538,7 @@ export class SmokeModelServer {
 		if (url !== undefined) child.continueUrl = url;
 	}
 
-	private parent(body: string, response: ServerResponse, model: string): void {
+	private parent(body: string, response: ServerResponse, model: string, bytes: number): void {
 		const now = Date.now();
 		this.parentLastRequestAt = now;
 		this.parentRequests++;
@@ -546,7 +547,7 @@ export class SmokeModelServer {
 		const end = messagesEnd(body);
 		const tail = body.slice(end < this.parentPrevLen ? 0 : Math.max(0, this.parentPrevLen - 2048), end);
 		this.parentPrevLen = end;
-		this.parentRequestBytes = { last: body.length, max: Math.max(this.parentRequestBytes.max, body.length) };
+		this.parentRequestBytes = { last: bytes, max: Math.max(this.parentRequestBytes.max, bytes) };
 		this.countErrors(tail, "parent");
 		this.scanParentOrder(body.slice(0, end));
 		this.scanSteers(body.slice(0, end), tail, now);
