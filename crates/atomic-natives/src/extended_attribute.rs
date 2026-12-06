@@ -18,26 +18,49 @@ pub async fn has_extended_attribute(path: String, name: String) -> napi::Result<
 		.map_err(|error| napi::Error::new(napi::Status::GenericFailure, error.to_string()))?
 }
 
-/// Removes every access control entry of the folder at `path` (a link is not followed), which the caller just made,
-/// and checks none is left, so only its mode decides who can reach what is inside it: on Linux its access and default
-/// ACLs, on macOS its extended ACL. A new folder takes entries from the folder it is made in, and one that only lets
-/// another account search it is enough to open a file inside whose mode allows it. Runs on a worker thread. Throws when
-/// an entry can't be removed, and on Windows.
+/// Removes every access control entry of the folder at `path`, which the caller just made, through one descriptor of it
+/// (a link is not followed), and checks through that descriptor that none is left, so only its mode decides who can
+/// reach what is inside it: on Linux its access and default ACLs, on macOS its extended ACL. With `expectedDevice` and
+/// `expectedInode` (decimal strings, as `lstat` with `bigint` gives them), a folder other than that one at the name is
+/// refused and left as it is. A new folder takes entries from the folder it is made in, and one that only lets another
+/// account search it is enough to open a file inside whose mode allows it. Runs on a worker thread. Throws when an
+/// entry can't be removed or the folder isn't the one expected, and on Windows.
 #[napi(js_name = "clearAccessList")]
-pub async fn clear_access_list(path: String) -> napi::Result<()> {
-	napi::tokio::task::spawn_blocking(move || clear_access_list_now(&path))
+pub async fn clear_access_list(
+	path: String,
+	expected_device: Option<String>,
+	expected_inode: Option<String>,
+) -> napi::Result<()> {
+	let expect = match (expected_device, expected_inode) {
+		(Some(device), Some(inode)) => Some((
+			device.parse::<u64>().map_err(|_| {
+				napi::Error::new(napi::Status::InvalidArg, "expectedDevice is not a number")
+			})?,
+			inode.parse::<u64>().map_err(|_| {
+				napi::Error::new(napi::Status::InvalidArg, "expectedInode is not a number")
+			})?,
+		)),
+		(None, None) => None,
+		_ => {
+			return Err(napi::Error::new(
+				napi::Status::InvalidArg,
+				"pass both expectedDevice and expectedInode, or neither",
+			));
+		},
+	};
+	napi::tokio::task::spawn_blocking(move || clear_access_list_now(&path, expect))
 		.await
 		.map_err(|error| napi::Error::new(napi::Status::GenericFailure, error.to_string()))?
 }
 
 #[cfg(unix)]
-fn clear_access_list_now(path: &str) -> napi::Result<()> {
-	blockdiff::clear_access_list(std::path::Path::new(path))
+fn clear_access_list_now(path: &str, expect: Option<(u64, u64)>) -> napi::Result<()> {
+	blockdiff::clear_access_list(std::path::Path::new(path), expect)
 		.map_err(|error| napi::Error::new(napi::Status::GenericFailure, format!("{path}: {error}")))
 }
 
 #[cfg(not(unix))]
-fn clear_access_list_now(_path: &str) -> napi::Result<()> {
+fn clear_access_list_now(_path: &str, _expect: Option<(u64, u64)>) -> napi::Result<()> {
 	Err(napi::Error::new(
 		napi::Status::GenericFailure,
 		"clearAccessList is only supported on Linux and macOS",

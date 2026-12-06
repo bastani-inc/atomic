@@ -313,6 +313,40 @@ describe.skipIf(process.platform !== "linux")("snapshot state folders on Linux f
 		assert.deepEqual(readdirSync(merged), []);
 	});
 
+	test("a layer named through a chain of links is refused", async () => {
+		const base = tempRoot();
+		for (const layer of ["real-lower", "upper", "work"]) mkdirSync(join(base, layer), { mode: 0o700 });
+		// lower -> second -> real-lower: whoever controls the second link could point the layer elsewhere.
+		symlinkSync(join(base, "second"), join(base, "lower"));
+		symlinkSync(join(base, "real-lower"), join(base, "second"));
+		const merged = overlayAt(base, { lower: join(base, "lower"), upper: join(base, "upper") });
+		const imageDir = join(merged, "images");
+		await refusalNaming(
+			writeChainMarker(worktreeStateDir(imageDir, WORKTREE_ID), marker(imageDir)),
+			"a link on the way to an overlay layer leads through another link",
+		);
+	});
+
+	test("the no-added-entries rule for a state folder's layer folder carries into a nested overlay", async () => {
+		const base = tempRoot();
+		for (const layer of ["upper", "work", "x"]) mkdirSync(join(base, layer), { mode: 0o700 });
+		// The merged image folder's lower layer, base/n/l, sits on another overlay at base/n made from base/x, where
+		// anyone can add entries to the folder behind the image folder (sticky 1777).
+		mkdirSync(join(base, "n", "l", "images"), { recursive: true, mode: 0o700 });
+		mkdirSync(join(base, "x", "l", "images"), { recursive: true, mode: 0o700 });
+		chmodSync(join(base, "x", "l", "images"), 0o1777);
+		const merged = overlayAt(base, { lower: join(base, "n", "l"), upper: join(base, "upper") });
+		mountInfo.text = `${mountInfo.text}62 22 0:53 / ${join(base, "n")} rw - overlay overlay rw,lowerdir=${join(base, "x")},upperdir=${join(base, "u2")},workdir=${join(base, "w2")}\n`;
+		mountInfo.overlayUnder = join(base, "n");
+		const imageDir = join(merged, "images");
+		mkdirSync(imageDir, { mode: 0o700 });
+		fileSystemTypes.set(imageDir, OVERLAYFS);
+		await refusalNaming(
+			writeChainMarker(worktreeStateDir(imageDir, WORKTREE_ID), marker(imageDir)),
+			`other accounts can add entries to the overlay layer folder "${join(base, "x", "l", "images")}" behind it (mode 1777)`,
+		);
+	});
+
 	test("on a host, an overlay whose layer folders are private is accepted", async () => {
 		const base = tempRoot();
 		for (const layer of ["lower", "upper", "work"]) mkdirSync(join(base, layer), { mode: 0o700 });

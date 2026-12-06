@@ -397,7 +397,7 @@ fn unique_sibling_path(parent: &Path, tag: &str, pid: u32, kind: &str) -> PathBu
 /// never used.
 #[cfg(unix)]
 fn create_staging(folder: &Path, tag: &str, pid: u32) -> Result<PathBuf, BlockdiffError> {
-	use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+	use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
 	// SAFETY: `geteuid` has no preconditions.
 	let me = unsafe { libc::geteuid() };
@@ -413,13 +413,23 @@ fn create_staging(folder: &Path, tag: &str, pid: u32) -> Result<PathBuf, Blockdi
 				));
 			},
 		}
-		// The umask can only take bits away: set exactly 0700, drop any access control entry the folder took from the
-		// one it is in (one that only lets another account search it is enough to open a file inside), then check the
-		// folder is this account's own.
+		// Through one descriptor of the folder just made: set exactly 0700 (the umask can only take bits away), drop any
+		// access control entry it took from the folder it is in (one that only lets another account search it is enough
+		// to open a file inside), then check it is this account's own folder with that mode.
 		let checked = (|| -> io::Result<()> {
-			std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700))?;
-			crate::output_folder::clear_access_list(&candidate)?;
-			let st = std::fs::symlink_metadata(&candidate)?;
+			use std::os::fd::AsRawFd;
+			use std::os::unix::fs::OpenOptionsExt;
+
+			let dir = OpenOptions::new()
+				.read(true)
+				.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+				.open(&candidate)?;
+			// SAFETY: `dir` is open; the mode is a permission mask.
+			if unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) } != 0 {
+				return Err(io::Error::last_os_error());
+			}
+			crate::output_folder::clear_access_list_of(&dir)?;
+			let st = dir.metadata()?;
 			if !st.file_type().is_dir() || st.uid() != me || st.mode() & 0o7777 != 0o700 {
 				return Err(io::Error::other("it is not a private folder of this account"));
 			}
@@ -849,7 +859,11 @@ mod tests {
 						let message = err.to_string();
 						assert!(message.contains("isn't sticky"), "{message}");
 						assert!(
-							message.contains(&format!("chmod o-w {}", folder.display())),
+							// The message names the folder's real path (`/private/var/…` for `/var/…` on macOS).
+							message.contains(&format!(
+								"chmod o-w {}",
+								std::fs::canonicalize(&folder).unwrap().display()
+							)),
 							"{message}"
 						);
 					},

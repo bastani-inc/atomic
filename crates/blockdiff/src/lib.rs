@@ -25,7 +25,7 @@ pub use format::{
 };
 /// Removes every access control entry of a folder this process just made (see `output_folder::clear_access_list`).
 #[cfg(unix)]
-pub use output_folder::clear_access_list;
+pub use output_folder::{clear_access_list, clear_access_list_of};
 pub use platform::content::{compute_block_hashes, sha256_file};
 pub use platform::{
 	CapabilityReport, CaptureEngine, EngineRequest, FileExtent, ProbeFacts, TargetOs, clone_file,

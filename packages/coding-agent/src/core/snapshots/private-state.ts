@@ -332,6 +332,7 @@ async function posixFolderAboveRefusal(
 	st: Stats,
 	which = `the folder "${folder}" above it`,
 	overlays: ReadonlySet<string> = new Set(),
+	strict = false,
 ): Promise<SnapshotError | undefined> {
 	const uid = process.getuid?.();
 	if (uid === undefined) return undefined;
@@ -373,7 +374,7 @@ async function posixFolderAboveRefusal(
 			);
 		}
 	}
-	return overlayLayerRefusal(path, folder, overlays);
+	return overlayLayerRefusal(path, folder, overlays, strict);
 }
 
 /**
@@ -513,15 +514,18 @@ const LOCAL_DISK_FIX =
 const MACOS_FILE_SYSTEMS = new Set(["apfs", "hfs"]);
 const WINDOWS_FILE_SYSTEMS = new Set(["NTFS", "ReFS"]);
 
-/** Removes every access control entry of a folder this process just made, through Atomic's native module. */
-async function clearAccessList(folder: string): Promise<void> {
+/**
+ * Removes every access control entry of the folder this process just made, `dev` and `ino` as it was made, through
+ * Atomic's native module, which refuses another folder at the name.
+ */
+async function clearAccessList(folder: string, dev: bigint, ino: bigint): Promise<void> {
 	const binding = createModuleRequire(import.meta.url)("@bastani/atomic-natives") as {
-		clearAccessList?: (path: string) => Promise<void>;
+		clearAccessList?: (path: string, expectedDevice?: string, expectedInode?: string) => Promise<void>;
 	};
 	if (typeof binding.clearAccessList !== "function") {
 		throw new Error("this build of Atomic can't clear a folder's access control list; reinstall Atomic");
 	}
-	await binding.clearAccessList(folder);
+	await binding.clearAccessList(folder, dev.toString(), ino.toString());
 }
 
 interface NativeFileSystemBinding {
@@ -649,6 +653,7 @@ async function overlayLayerRefusal(
 	path: string,
 	folder: string,
 	overlays: ReadonlySet<string>,
+	strict = false,
 ): Promise<SnapshotError | undefined> {
 	if (process.platform !== "linux" || (await statfs(folder)).type !== OVERLAYFS) return undefined;
 	const real = await realpath(folder);
@@ -676,7 +681,9 @@ async function overlayLayerRefusal(
 			return cannotCheck(path, layer, error);
 		}
 		// Named through links: every folder and link on the way as written must be stable too, so nobody else can point
-		// the path elsewhere.
+		// the path elsewhere, and each link must lead straight to where it resolves, with no further link (or "." or
+		// "..") in its target: those folders are then on the real path, which the walk below checks. A chain of links
+		// isn't followed; the layer is refused instead.
 		if (resolvedLayer !== layer) {
 			for (let above = layer; ; above = dirname(above)) {
 				let st: Stats;
@@ -688,6 +695,12 @@ async function overlayLayerRefusal(
 				const which = `the folder "${above}" on the way to an overlay layer behind it`;
 				const refusal = await posixFolderAboveRefusal(path, above, st, which, checking);
 				if (refusal !== undefined) return refusal;
+				if (st.isSymbolicLink()) {
+					const why = await linkLeadsThroughAnother(above).catch(
+						(error: unknown) => `it can't be read (${errorCode(error)})`,
+					);
+					if (why !== undefined) return cannotCheck(path, above, why);
+				}
 				if (dirname(above) === above) break;
 			}
 		}
@@ -703,18 +716,40 @@ async function overlayLayerRefusal(
 			}
 			if (st !== undefined) {
 				const which = `the overlay layer folder "${counterpart}" behind it`;
-				if (first && (missing || folder === path)) {
+				// The first counterpart that exists: the state folder's own, or the nearest folder above one missing from
+				// this layer. No other account may add entries to it, sticky or not, and the same holds behind it when it is
+				// itself on an overlay.
+				const strictHere = first && (missing || strict || folder === path);
+				if (strictHere) {
 					const refusal = await addsNamesRefusal(path, counterpart, st, which);
 					if (refusal !== undefined) return refusal;
 				}
 				first = false;
-				const refusal = await posixFolderAboveRefusal(path, counterpart, st, which, checking);
+				const refusal = await posixFolderAboveRefusal(path, counterpart, st, which, checking, strictHere);
 				if (refusal !== undefined) return refusal;
 			}
 			if (dirname(counterpart) === counterpart) break;
 		}
 	}
 	return undefined;
+}
+
+/**
+ * Why the link at `link` can't be followed safely, or `undefined` when its target, read as written, is a plain path
+ * (no "." or "..") that resolves exactly where the link does: no further link on the way, so every folder it passes is
+ * on the real path the overlay layer check walks. The same rule as blockdiff's (`link_leads_through_another`).
+ */
+async function linkLeadsThroughAnother(link: string): Promise<string | undefined> {
+	const target = await readlink(link);
+	if (target.split("/").some((part) => part === "." || part === "..")) {
+		return `a link on the way to an overlay layer has "." or ".." in its target (${target})`;
+	}
+	// A relative target is read from the folder the link is really in.
+	const written = isAbsolute(target) ? resolve(target) : resolve(await realpath(dirname(link)), target);
+	const resolved = await realpath(link);
+	return resolved === written
+		? undefined
+		: `a link on the way to an overlay layer leads through another link (${written} resolves to ${resolved})`;
 }
 
 /**
@@ -864,14 +899,18 @@ async function restrictWindowsFolder(path: string): Promise<void> {
  */
 export async function createPrivateFolder(folder: string): Promise<void> {
 	const path = resolve(folder);
+	// The folders it goes in are checked before anything is made: in them, no other account can rename or replace the
+	// new folder, so every later step reaches the folder this call made.
+	await assertFoldersAboveKeepPath(path, false);
 	await mkdir(path, { mode: PRIVATE_FOLDER_MODE });
 	try {
 		if (process.platform === "win32") await restrictWindowsFolder(path);
-		// A new folder takes access control entries from the folder it is made in (a Linux default ACL, macOS
-		// inheritable entries), and one that only lets another account search it is enough to open a file inside: drop
-		// them all, so only the folder's mode decides.
 		else if (process.platform === "linux" || process.platform === "darwin") {
-			await clearAccessList(path).catch((error: unknown) => {
+			// A new folder takes access control entries from the folder it is made in (a Linux default ACL, macOS
+			// inheritable entries), and one that only lets another account search it is enough to open a file inside:
+			// drop them all, through one descriptor of the folder this call made, so only its mode decides.
+			const made = await lstat(path, { bigint: true });
+			await clearAccessList(path, made.dev, made.ino).catch((error: unknown) => {
 				throw cannotCheck(path, path, error instanceof Error ? error.message : error);
 			});
 		}

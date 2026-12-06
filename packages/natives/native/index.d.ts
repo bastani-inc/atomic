@@ -544,13 +544,15 @@ export type Cleanup =
   | { kind: 'failed'; resources: Array<ResourceFailure> }
 
 /**
- * Removes every access control entry of the folder at `path` (a link is not followed), which the caller just made,
- * and checks none is left, so only its mode decides who can reach what is inside it: on Linux its access and default
- * ACLs, on macOS its extended ACL. A new folder takes entries from the folder it is made in, and one that only lets
- * another account search it is enough to open a file inside whose mode allows it. Runs on a worker thread. Throws when
- * an entry can't be removed, and on Windows.
+ * Removes every access control entry of the folder at `path`, which the caller just made, through one descriptor of it
+ * (a link is not followed), and checks through that descriptor that none is left, so only its mode decides who can
+ * reach what is inside it: on Linux its access and default ACLs, on macOS its extended ACL. With `expectedDevice` and
+ * `expectedInode` (decimal strings, as `lstat` with `bigint` gives them), a folder other than that one at the name is
+ * refused and left as it is. A new folder takes entries from the folder it is made in, and one that only lets another
+ * account search it is enough to open a file inside whose mode allows it. Runs on a worker thread. Throws when an
+ * entry can't be removed or the folder isn't the one expected, and on Windows.
  */
-export declare function clearAccessList(path: string): Promise<void>
+export declare function clearAccessList(path: string, expectedDevice?: string | undefined | null, expectedInode?: string | undefined | null): Promise<void>
 
 /**
  * Creates `destination` as an APFS clone of the regular file at `source`, on a worker thread. A link at `source` is

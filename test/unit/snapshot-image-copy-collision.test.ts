@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+	chmodSync,
 	existsSync,
 	lstatSync,
 	mkdirSync,
@@ -117,6 +118,22 @@ describe("publishing a copy of a worktree image", () => {
 
 		assert.equal(readFileSync(join(existing, "kept.txt"), "utf8"), "kept");
 	});
+
+	test.skipIf(process.platform === "win32")(
+		"a copy folder in a folder other accounts can change is refused before anything is made or changed",
+		async () => {
+			const { dir } = folderWithImage();
+			const shared = join(dir, "shared");
+			mkdirSync(shared, { mode: 0o700 });
+			chmodSync(shared, 0o777);
+			const folder = join(shared, "copy-folder");
+			await assert.rejects(
+				createPrivateFolder(folder),
+				(error: unknown) => error instanceof SnapshotError && error.code === "state-folder-not-private",
+			);
+			assert.equal(existsSync(folder), false, "the folder was made in a folder another account can change");
+		},
+	);
 
 	test.skipIf(!(process.platform === "darwin" || (process.platform === "linux" && hasCommand("setfacl"))))(
 		"a new copy folder keeps no access control entry from the folder it is made in, so only its mode decides",

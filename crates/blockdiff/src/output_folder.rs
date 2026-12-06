@@ -411,14 +411,22 @@ mod overlay {
 				Err(err) => return Some((layer.clone(), FolderProblem::CantCheck(err.to_string()))),
 			};
 			// Named through links: every folder and link on the way as written must be stable too, so nobody else can
-			// point the path elsewhere.
+			// point the path elsewhere, and each link must lead straight to where it resolves, with no further link (or
+			// "." or "..") in its target: those folders are then on the real path, which the walk below checks. A chain
+			// of links isn't followed; the layer is refused instead.
 			if resolved != *layer {
 				for above in layer.ancestors() {
 					match std::fs::symlink_metadata(above) {
 						Ok(st) => {
-							if let Some(found) = above_problem(above, &st, me, mounts, &nested, on_overlay)
+							if let Some(found) =
+								above_problem(above, &st, me, mounts, &nested, on_overlay, false)
 							{
 								return Some(found);
+							}
+							if st.file_type().is_symlink()
+								&& let Some(why) = link_leads_through_another(above)
+							{
+								return Some((above.to_path_buf(), FolderProblem::CantCheck(why)));
 							}
 						},
 						Err(err) => {
@@ -435,7 +443,11 @@ mod overlay {
 					Err(err) if first && err.kind() == std::io::ErrorKind::NotFound => missing = true,
 					Err(err) => return Some((counterpart, FolderProblem::CantCheck(err.to_string()))),
 					Ok(st) => {
-						if first && (missing || itself) && !st.file_type().is_symlink() {
+						// The first counterpart that exists: the folder's own (for the output's folder), or the nearest
+						// folder above one missing from this layer. No other account may add entries to it, sticky or
+						// not, and the same holds behind it when it is itself on an overlay.
+						let strict = first && (missing || itself);
+						if strict && !st.file_type().is_symlink() {
 							let read_only = super::file_system_type(&counterpart)
 								.is_ok_and(|kind| READ_ONLY.contains(&kind));
 							let mode = st.mode() & 0o7777;
@@ -445,7 +457,7 @@ mod overlay {
 						}
 						first = false;
 						if let Some(found) =
-							above_problem(&counterpart, &st, me, mounts, &nested, on_overlay)
+							above_problem(&counterpart, &st, me, mounts, &nested, on_overlay, strict)
 						{
 							return Some(found);
 						}
@@ -461,7 +473,8 @@ mod overlay {
 
 	/// Why `folder` (its `lstat` `st`), on the way to or behind an overlay layer, fails the rule for a folder above:
 	/// a file system this machine enforces, the owner and mode rule (only the owner for a link, whose mode means
-	/// nothing), and the layers of an overlay it is itself on.
+	/// nothing), and the layers of an overlay it is itself on, checked as strictly as `folder` was (`strict`: no other
+	/// account may add entries to their first counterpart either).
 	fn above_problem(
 		folder: &Path,
 		st: &std::fs::Metadata,
@@ -469,6 +482,7 @@ mod overlay {
 		mounts: &[Mount],
 		checking: &[PathBuf],
 		on_overlay: &dyn Fn(&Path) -> bool,
+		strict: bool,
 	) -> Option<(PathBuf, FolderProblem)> {
 		use std::os::unix::fs::MetadataExt;
 
@@ -494,9 +508,46 @@ mod overlay {
 			return Some((folder.to_path_buf(), problem));
 		}
 		if !link && on_overlay(folder) {
-			return layer_problem(folder, false, mounts, checking, on_overlay);
+			return layer_problem(folder, strict, mounts, checking, on_overlay);
 		}
 		None
+	}
+
+	/// Why the link at `link` can't be followed safely, or `None` when its target, read as written, is a plain path (no
+	/// "." or "..") that resolves exactly where the link does: no further link on the way, so every folder it passes is
+	/// on the real path the layer check walks.
+	fn link_leads_through_another(link: &Path) -> Option<String> {
+		use std::path::Component;
+
+		let target = match std::fs::read_link(link) {
+			Ok(target) => target,
+			Err(err) => return Some(format!("its link can't be read ({err})")),
+		};
+		if target.components().any(|part| matches!(part, Component::CurDir | Component::ParentDir)) {
+			return Some(format!(
+				"a link on the way to an overlay layer has \".\" or \"..\" in its target ({})",
+				target.display()
+			));
+		}
+		let written = if target.is_absolute() {
+			target
+		} else {
+			// A relative target is read from the folder the link is really in.
+			match link.parent().map(std::fs::canonicalize) {
+				Some(Ok(parent)) => parent.join(target),
+				Some(Err(err)) => return Some(format!("its folder can't be resolved ({err})")),
+				None => return Some("it has no folder".to_string()),
+			}
+		};
+		match std::fs::canonicalize(link) {
+			Ok(resolved) if resolved == written => None,
+			Ok(resolved) => Some(format!(
+				"a link on the way to an overlay layer leads through another link ({} resolves to {})",
+				written.display(),
+				resolved.display()
+			)),
+			Err(err) => Some(format!("its link can't be resolved ({err})")),
+		}
 	}
 }
 
@@ -821,7 +872,8 @@ mod macos_acl {
 		pub fn acl_get_qualifier(entry: AclEntryT) -> *mut c_void;
 		pub fn acl_free(object: *mut c_void) -> c_int;
 		pub fn acl_init(count: c_int) -> AclT;
-		pub fn acl_set_link_np(path: *const c_char, kind: c_int, acl: AclT) -> c_int;
+		pub fn acl_set_fd_np(fd: c_int, acl: AclT, kind: c_int) -> c_int;
+		pub fn acl_get_fd_np(fd: c_int, kind: c_int) -> AclT;
 		pub fn mbr_uuid_to_id(uuid: *const u8, id: *mut libc::id_t, id_type: *mut c_int) -> c_int;
 	}
 }
@@ -900,54 +952,70 @@ fn read_acl(folder: &Path, itself: bool) -> Result<Acl, std::io::Error> {
 	result.map(|()| Acl { group_can_write: None, grants })
 }
 
-/// Removes every access control entry of the folder at `path`, which this process just made, and checks none is left,
-/// so only its mode decides who can reach what is inside it. A new folder takes entries from the folder it is made in
-/// (a Linux default ACL, macOS inheritable entries), and one that only lets another account search it is enough to
-/// open a file inside whose mode allows it, whatever the folder's own mode.
-#[cfg(target_os = "linux")]
-pub fn clear_access_list(path: &Path) -> std::io::Result<()> {
-	use std::ffi::CString;
-	use std::os::unix::ffi::OsStrExt;
+/// Opens the folder at `path` without following a link, checks it is the folder `expect` names (device and inode)
+/// when given, and removes its access control entries through that descriptor (see [`clear_access_list_of`]). A folder
+/// put at the name in its place is refused, not changed.
+#[cfg(unix)]
+pub fn clear_access_list(path: &Path, expect: Option<(u64, u64)>) -> std::io::Result<()> {
+	use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-	let c_path = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+	let folder = std::fs::OpenOptions::new()
+		.read(true)
+		.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+		.open(path)?;
+	let st = folder.metadata()?;
+	if !st.is_dir() || expect.is_some_and(|(dev, ino)| (st.dev(), st.ino()) != (dev, ino)) {
+		return Err(std::io::Error::other("it is not the folder that was just made"));
+	}
+	clear_access_list_of(&folder)
+}
+
+/// Removes every access control entry of the folder open as `folder`, one this process just made, and checks through
+/// the same descriptor that none is left, so only its mode decides who can reach what is inside it. A new folder takes
+/// entries from the folder it is made in (a Linux default ACL, macOS inheritable entries), and one that only lets
+/// another account search it is enough to open a file inside whose mode allows it, whatever the folder's own mode.
+#[cfg(target_os = "linux")]
+pub fn clear_access_list_of(folder: &std::fs::File) -> std::io::Result<()> {
+	use std::os::fd::AsRawFd;
+
+	let fd = folder.as_raw_fd();
 	for name in [c"system.posix_acl_access", c"system.posix_acl_default"] {
-		// SAFETY: both strings are NUL-terminated.
-		if unsafe { libc::lremovexattr(c_path.as_ptr(), name.as_ptr()) } != 0 {
+		// SAFETY: `fd` is open and `name` is NUL-terminated.
+		if unsafe { libc::fremovexattr(fd, name.as_ptr()) } != 0 {
 			let err = std::io::Error::last_os_error();
 			if !matches!(err.raw_os_error(), Some(libc::ENODATA | libc::ENOTSUP)) {
 				return Err(err);
 			}
 		}
-	}
-	for name in ["system.posix_acl_access", "system.posix_acl_default"] {
-		if read_xattr(path, name)?.is_some() {
+		// SAFETY: as above; a null buffer of size 0 asks only for the size.
+		if unsafe { libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0) } >= 0 {
 			return Err(std::io::Error::other(format!(
-				"its access control list ({name}) is still there"
+				"its access control list ({}) is still there",
+				name.to_string_lossy()
 			)));
 		}
 	}
 	Ok(())
 }
 
-/// Removes every access control entry of the folder at `path`, which this process just made, and checks none is left,
-/// so only its mode decides who can reach what is inside it. A new folder takes entries from the folder it is made in
-/// (a Linux default ACL, macOS inheritable entries), and one that only lets another account search it is enough to
-/// open a file inside whose mode allows it, whatever the folder's own mode.
+/// Removes every access control entry of the folder open as `folder`, one this process just made, and checks through
+/// the same descriptor that none is left, so only its mode decides who can reach what is inside it. A new folder takes
+/// entries from the folder it is made in (a Linux default ACL, macOS inheritable entries), and one that only lets
+/// another account search it is enough to open a file inside whose mode allows it, whatever the folder's own mode.
 #[cfg(target_os = "macos")]
-pub fn clear_access_list(path: &Path) -> std::io::Result<()> {
-	use std::ffi::CString;
-	use std::os::unix::ffi::OsStrExt;
+pub fn clear_access_list_of(folder: &std::fs::File) -> std::io::Result<()> {
+	use std::os::fd::AsRawFd;
 
 	use macos_acl::*;
 
-	let c_path = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+	let fd = folder.as_raw_fd();
 	// SAFETY: `acl_init` has no preconditions; the empty list is freed below.
 	let empty = unsafe { acl_init(0) };
 	if empty.is_null() {
 		return Err(std::io::Error::last_os_error());
 	}
-	// SAFETY: `c_path` is NUL-terminated and `empty` is a live ACL.
-	let set = unsafe { acl_set_link_np(c_path.as_ptr(), ACL_TYPE_EXTENDED, empty) };
+	// SAFETY: `fd` is open and `empty` is a live ACL.
+	let set = unsafe { acl_set_fd_np(fd, empty, ACL_TYPE_EXTENDED) };
 	let set_error = (set != 0).then(std::io::Error::last_os_error);
 	// SAFETY: `empty` came from `acl_init`.
 	unsafe { acl_free(empty) };
@@ -956,7 +1024,9 @@ pub fn clear_access_list(path: &Path) -> std::io::Result<()> {
 	{
 		return Err(err);
 	}
-	let left = acl_entry_count(path)?;
+	// SAFETY: `fd` is open.
+	let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
+	let left = acl_entries(acl)?;
 	if left != 0 {
 		return Err(std::io::Error::other(format!("{left} access control entries are still there")));
 	}
@@ -964,7 +1034,7 @@ pub fn clear_access_list(path: &Path) -> std::io::Result<()> {
 }
 
 /// How many entries the extended ACL of `path` (not following a link) holds.
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn acl_entry_count(path: &Path) -> std::io::Result<usize> {
 	use std::ffi::CString;
 	use std::os::unix::ffi::OsStrExt;
@@ -973,7 +1043,14 @@ pub(crate) fn acl_entry_count(path: &Path) -> std::io::Result<usize> {
 
 	let c_path = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
 	// SAFETY: `c_path` is NUL-terminated.
-	let acl = unsafe { acl_get_link_np(c_path.as_ptr(), ACL_TYPE_EXTENDED) };
+	acl_entries(unsafe { acl_get_link_np(c_path.as_ptr(), ACL_TYPE_EXTENDED) })
+}
+
+/// How many entries `acl` (as an `acl_get_*` call returned it, null when it failed) holds; frees it.
+#[cfg(target_os = "macos")]
+fn acl_entries(acl: macos_acl::AclT) -> std::io::Result<usize> {
+	use macos_acl::*;
+
 	if acl.is_null() {
 		let err = std::io::Error::last_os_error();
 		return match err.raw_os_error() {
@@ -992,13 +1069,13 @@ pub(crate) fn acl_entry_count(path: &Path) -> std::io::Result<usize> {
 		entry_id = ACL_NEXT_ENTRY;
 		count += 1;
 	}
-	// SAFETY: `acl` came from `acl_get_link_np`.
+	// SAFETY: `acl` came from an `acl_get_*` call.
 	unsafe { acl_free(acl) };
 	Ok(count)
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-pub fn clear_access_list(_path: &Path) -> std::io::Result<()> {
+pub fn clear_access_list_of(_folder: &std::fs::File) -> std::io::Result<()> {
 	Ok(())
 }
 
@@ -1650,5 +1727,113 @@ mod tests {
 			overlay::layer_problem(&merged, false, &mounts(&base.join("dangling")), &[], &|_| false),
 			None
 		);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn the_no_added_entries_rule_carries_into_a_nested_overlay() {
+		let scratch = Scratch::new("overlay-strict");
+		let base = std::fs::canonicalize(&scratch.0).unwrap();
+		// base/merged is an overlay whose lower layer base/n/l sits on another overlay at base/n made from base/x. The
+		// output's folder, base/merged/images, shows base/x/l/images, which anyone can add entries to (sticky 1777).
+		scratch.folder("n/l/images", 0o755);
+		let shared = scratch.folder("x/l/images", 0o1777);
+		let mounts = overlay::mounts(&format!(
+			"61 22 0:52 / {m} rw - overlay overlay rw,lowerdir={n}/l,upperdir={u},workdir=/w\n\
+			 62 22 0:53 / {n} rw - overlay overlay rw,lowerdir={x},upperdir={u2},workdir=/w2\n",
+			m = base.join("merged").display(),
+			n = base.join("n").display(),
+			x = base.join("x").display(),
+			u = base.join("u").display(),
+			u2 = base.join("u2").display(),
+		));
+		let nested = base.join("n");
+		let on_overlay = |path: &Path| path.starts_with(&nested);
+		let images = base.join("merged").join("images");
+		assert_eq!(
+			overlay::layer_problem(&images, true, &mounts, &[], &on_overlay),
+			Some((shared, FolderProblem::OthersCanAddEntries { mode: 0o1777 }))
+		);
+		// For a folder above the output's folder, sticky is enough, nested or not.
+		assert_eq!(overlay::layer_problem(&images, false, &mounts, &[], &on_overlay), None);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_layer_named_through_a_chain_of_links_is_refused() {
+		let scratch = Scratch::new("overlay-chain");
+		let base = std::fs::canonicalize(&scratch.0).unwrap();
+		let real = scratch.folder("real-lower", 0o755);
+		// base/first -> base/second -> base/real-lower: whoever controls the second link could point the path elsewhere.
+		std::os::unix::fs::symlink(base.join("second"), base.join("first")).unwrap();
+		std::os::unix::fs::symlink(&real, base.join("second")).unwrap();
+		let mounts = overlay::mounts(&format!(
+			"61 22 0:52 / {} rw - overlay overlay rw,lowerdir={},upperdir={},workdir=/w\n",
+			base.join("merged").display(),
+			base.join("first").display(),
+			base.join("upper").display()
+		));
+		let found = overlay::layer_problem(&base.join("merged"), false, &mounts, &[], &|_| false);
+		match found {
+			Some((at, FolderProblem::CantCheck(why))) => {
+				assert_eq!(at, base.join("first"));
+				assert!(why.contains("leads through another link"), "{why}");
+			},
+			other => panic!("{other:?}"),
+		}
+		// A relative target with ".." isn't followed either.
+		scratch.folder("sub", 0o755);
+		std::fs::remove_file(base.join("first")).unwrap();
+		std::os::unix::fs::symlink("sub/../real-lower", base.join("first")).unwrap();
+		match overlay::layer_problem(&base.join("merged"), false, &mounts, &[], &|_| false) {
+			Some((_, FolderProblem::CantCheck(why))) => assert!(why.contains("\"..\""), "{why}"),
+			other => panic!("{other:?}"),
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn an_access_list_is_cleared_only_on_the_folder_that_was_made() {
+		use std::ffi::CString;
+		use std::os::unix::ffi::OsStrExt;
+		use std::os::unix::fs::MetadataExt;
+
+		use posix_acl::*;
+		let scratch = Scratch::new("clear-acl");
+		let folder = scratch.folder("made", 0o700);
+		let mut acl = VERSION.to_le_bytes().to_vec();
+		for (tag, perm, id) in [
+			(0x01u16, 7u16, u32::MAX),
+			(USER, 5, 65534),
+			(GROUP_OBJ, 0, u32::MAX),
+			(MASK, 5, u32::MAX),
+			(0x20, 0, u32::MAX),
+		] {
+			acl.extend_from_slice(&tag.to_le_bytes());
+			acl.extend_from_slice(&perm.to_le_bytes());
+			acl.extend_from_slice(&id.to_le_bytes());
+		}
+		let c_path = CString::new(folder.as_os_str().as_bytes()).unwrap();
+		// SAFETY: both strings are NUL-terminated and `acl` holds `acl.len()` bytes.
+		if unsafe {
+			libc::setxattr(
+				c_path.as_ptr(),
+				c"system.posix_acl_access".as_ptr(),
+				acl.as_ptr().cast(),
+				acl.len(),
+				0,
+			)
+		} != 0
+		{
+			eprintln!("skipped: {} keeps no ACLs", folder.display());
+			return;
+		}
+		// Another folder's identity: refused, and nothing is changed.
+		assert!(clear_access_list(&folder, Some((0, 0))).is_err());
+		assert!(read_xattr(&folder, "system.posix_acl_access").unwrap().is_some());
+		// This folder's: cleared, and checked through the same descriptor.
+		let st = std::fs::symlink_metadata(&folder).unwrap();
+		clear_access_list(&folder, Some((st.dev(), st.ino()))).unwrap();
+		assert!(read_xattr(&folder, "system.posix_acl_access").unwrap().is_none());
 	}
 }
