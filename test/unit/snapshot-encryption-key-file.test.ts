@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
@@ -73,7 +73,8 @@ describe.skipIf(process.platform === "win32")("the snapshots.encryption.keyFile 
 		symlinkSync(target, link);
 		const error = await refusal(link);
 		assert.equal(error.summary, `Snapshot encryption key file "${link}" is a symbolic link`);
-		assert.equal(error.hint, `Set snapshots.encryption.keyFile to the file itself: ${target}`);
+		// The hint names the file the link resolves to: on macOS that is under /private/var, since /var is a link.
+		assert.equal(error.hint, `Set snapshots.encryption.keyFile to the file itself: ${realpathSync(target)}`);
 	});
 
 	test("refuses a folder", async () => {
