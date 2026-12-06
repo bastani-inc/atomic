@@ -7432,6 +7432,9 @@ $grant$`);
 				params: [...view.params, JSON.stringify(candidates)],
 			};
 		}
+		// The fallback reads the session's entries with the one readiness row as its outer loop, so while the index is ready
+		// SQLite reads none of them. With the readiness test inside the scan it read every entry of the session, and each
+		// append paid for the whole session: 4 ms at 80,000 entries (#7133).
 		return {
 			sql: `${wanted}, indexed AS MATERIALIZED (
 				SELECT EXISTS (SELECT 1 FROM ${index.sources} WHERE source = 'session-entries' AND backfilled_through >= watermark) AS ready
@@ -7443,8 +7446,8 @@ $grant$`);
 				WHERE (SELECT ready FROM indexed) AND session_id = ? AND broken = 1 AND parent_id IN ${keys}
 				UNION ALL
 				SELECT entry_id, seq, parent_id FROM (
-					SELECT entry_id, seq, ${parentId} AS parent_id FROM ${this.tables.entries}
-					WHERE NOT (SELECT ready FROM indexed) AND session_id = ?
+					SELECT entry_id, seq, ${parentId} AS parent_id FROM indexed CROSS JOIN ${this.tables.entries}
+					WHERE NOT indexed.ready AND session_id = ?
 				) AS raw WHERE entry_id IN ${keys} OR parent_id IN ${keys}
 			) AS facts`,
 			params: [JSON.stringify(candidates), sessionId, sessionId, sessionId],
