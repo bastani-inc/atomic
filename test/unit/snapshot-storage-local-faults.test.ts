@@ -191,18 +191,26 @@ describe("local snapshot store under slow writers and failing file calls", () =>
 				faults.readFile = undefined;
 				await firstRead.hold();
 			};
-			const first = store.compareAndSwapHead(chainId, chainHead(2, "first"), { expectedHeadGeneration: 1 });
+			const isReplacedRoot = (error: unknown): boolean =>
+				error instanceof SnapshotStoreError && error.code === "unreachable" && !error.retryable;
+			// Both writes are watched from the start: the waiting one can be refused at its next lock attempt, as soon as
+			// the root is replaced, before the first one is released.
+			const first = assert.rejects(
+				store.compareAndSwapHead(chainId, chainHead(2, "first"), { expectedHeadGeneration: 1 }),
+				isReplacedRoot,
+			);
 			await firstRead.reached;
-			const second = store.compareAndSwapHead(chainId, chainHead(2, "second"), { expectedHeadGeneration: 1 });
+			const second = assert.rejects(
+				store.compareAndSwapHead(chainId, chainHead(2, "second"), { expectedHeadGeneration: 1 }),
+				isReplacedRoot,
+			);
 			await new Promise((resolve) => setTimeout(resolve, 100));
 			await rename(rootDir, join(tempDir, "store-moved"));
 			await symlink(outside, rootDir, "junction");
 			firstRead.release();
 
-			const isReplacedRoot = (error: unknown): boolean =>
-				error instanceof SnapshotStoreError && error.code === "unreachable" && !error.retryable;
-			await assert.rejects(first, isReplacedRoot);
-			await assert.rejects(second, isReplacedRoot);
+			await first;
+			await second;
 			assert.equal(await readFile(join(outside, "heads", `${chainId}.json`), "utf8"), planted);
 			assert.match(await readFile(join(tempDir, "store-moved", "heads", `${chainId}.json`), "utf8"), /"seed"/u);
 		},
