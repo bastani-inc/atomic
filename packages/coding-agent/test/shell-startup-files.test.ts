@@ -394,6 +394,22 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		await files.dispose();
 	});
 
+	test("a helper that calls a call-stack reader by name is defined up front too, so the reader sees its real callers", async () => {
+		bashrc(
+			[`_leaf() { echo "$\{FUNCNAME[2]}"; }`, "_outer() { _leaf; }", "_top() { _outer; }", "alias t=_top", ""].join(
+				"\n",
+			),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, "t");
+
+		assert.equal(result.output, "_top\n");
+		assert.equal(result.output, interactiveOutput("t"));
+		await files.dispose();
+	});
+
 	test("a deferred helper whose definitions are gone fails once, without calling itself again", async () => {
 		bashrc(["_a() { echo a; }", 'run() { "_$1"; }', ""].join("\n"));
 		const files = startupFiles();

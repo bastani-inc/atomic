@@ -390,7 +390,8 @@ export function replayedBashFunctions(definitions: ShellDefinitions): ShellFunct
 
 /**
  * The replayed bash functions a command defines only when one of them is first called: those whose names start with
- * `_` that no alias and no function without a leading `_` names, and that don't read the call stack. Tab completion and prompt frameworks define hundreds
+ * `_` that no alias and no function without a leading `_` names, and that neither read the call stack nor call a
+ * function that does. Tab completion and prompt frameworks define hundreds
  * of these (git's `_git_*`, oh-my-bash's `_omb_*`), which commands rarely call, often by a computed name
  * (`"_git_$command"`). Deferring them keeps each command's start short; any call still runs the function's own body.
  */
@@ -402,8 +403,28 @@ export function deferredBashFunctions(definitions: ShellDefinitions): ShellFunct
 		...definitions.aliases.map((alias) => alias.value),
 	])
 		for (const word of text.match(FUNCTION_NAME_WORD) ?? []) named.add(word);
+	// A call-stack reader stays defined. So does every function that calls, by name, one that reads past its own
+	// caller: deferred, that function's first call would put its stub's frame among the callers the reader reads. A
+	// reader of only `$FUNCNAME` or `${FUNCNAME[1]}` sees the same names either way. A computed call isn't seen.
+	const words = new Map(replayed.map((fn) => [fn.name, new Set(fn.definition.match(FUNCTION_NAME_WORD) ?? [])]));
+	const deep = replayed.filter((fn) => READS_CALL_STACK.test(fn.definition.replace(OWN_FRAMES, "")));
+	const stackBound = new Set(deep.map((fn) => fn.name));
+	for (let grew = true; grew; ) {
+		grew = false;
+		for (const fn of replayed) {
+			if (stackBound.has(fn.name)) continue;
+			if ([...(words.get(fn.name) ?? [])].some((word) => word !== fn.name && stackBound.has(word))) {
+				stackBound.add(fn.name);
+				grew = true;
+			}
+		}
+	}
 	return replayed.filter(
-		(fn) => fn.name.startsWith("_") && !named.has(fn.name) && !READS_CALL_STACK.test(fn.definition),
+		(fn) =>
+			fn.name.startsWith("_") &&
+			!named.has(fn.name) &&
+			!stackBound.has(fn.name) &&
+			!READS_CALL_STACK.test(fn.definition),
 	);
 }
 
@@ -412,6 +433,9 @@ export function deferredBashFunctions(definitions: ShellDefinitions): ShellFunct
  * name the stub instead of its caller. oh-my-bash's delayed aliases redefine their caller by that name.
  */
 const READS_CALL_STACK = /\b(?:FUNCNAME|BASH_SOURCE|BASH_LINENO|caller)\b/;
+
+/** Reads of a function's own name and its caller's, which a deferred caller's stub doesn't change. */
+const OWN_FRAMES = /\$\{FUNCNAME(?:\[[01]\])?\}|\$FUNCNAME\b(?!\[)/g;
 
 /**
  * The name of the loader each deferred function's stub calls, which removes itself and then defines every deferred
