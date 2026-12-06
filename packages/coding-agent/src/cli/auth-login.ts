@@ -1,4 +1,5 @@
 import type { AuthInteraction, AuthPrompt, AuthType, Provider } from "@bastani/atomic-ai";
+import * as atomicAi from "@bastani/atomic-ai";
 import { replaceControlCharacters } from "@bastani/atomic-tui";
 import { APP_NAME, getAuthPath } from "../config.js";
 import { refreshRetryingSuperseded } from "../core/model-refresh-retry.ts";
@@ -7,6 +8,13 @@ import { isOAuthLoginCancelled } from "../core/oauth-login.ts";
 import { resolveProviderReference } from "../core/provider-matching.js";
 import { displayUrl, webUrl } from "../utils/web-url.js";
 import type { LoginTerminal } from "./auth-terminal.js";
+
+/*
+ * A `@bastani/atomic-ai` function that 0.10.32-alpha.1's and earlier copies of that package lack. A process that loaded
+ * an earlier copy before an update replaced the installation keeps it, and a named import would fail to link there.
+ * Without it, the message points at the docs table instead of naming the variable.
+ */
+const envVarNames: Partial<Pick<typeof atomicAi, "getApiKeyEnvVars">> = atomicAi;
 
 /** Dependencies of `runAuthLogin`, injected so tests can script the terminal. */
 export interface AuthLoginOptions {
@@ -57,9 +65,25 @@ export async function runAuthLogin(args: string[], options: AuthLoginOptions): P
 	}
 	const { provider } = resolution;
 	if (!terminal.interactive) {
-		terminal.error(
-			`"${AUTH_LOGIN_USAGE}" requires an interactive terminal. Without one, set the provider's API key environment variable instead; https://docs.bastani.ai/providers#environment-variables-or-auth-file lists each provider's variable.`,
-		);
+		// Name the exact variable that takes this provider's API key, preferring an *_API_KEY name over a token one.
+		const lookup = envVarNames.getApiKeyEnvVars;
+		const variables = lookup?.(provider.id);
+		const variable = variables?.find((name) => name.endsWith("_API_KEY")) ?? variables?.[0];
+		const providersTable = "https://docs.bastani.ai/providers#environment-variables-or-auth-file";
+		if (variable !== undefined) {
+			terminal.error(
+				`"${AUTH_LOGIN_USAGE}" requires an interactive terminal. Without one, set ${variable} instead.`,
+			);
+			terminal.error(`Each provider's API key variable is listed at ${providersTable}`);
+		} else if (lookup === undefined) {
+			terminal.error(
+				`"${AUTH_LOGIN_USAGE}" requires an interactive terminal. Without one, set the provider's API key variable instead; ${providersTable} lists each one.`,
+			);
+		} else {
+			terminal.error(
+				`"${AUTH_LOGIN_USAGE}" requires an interactive terminal: ${provider.id} reads no API key variable, so run it in a terminal.`,
+			);
+		}
 		return 2;
 	}
 

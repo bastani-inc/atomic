@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { findEnvKeys, getEnvApiKey, getEnvApiKeyAsync } from "../src/env-api-keys.ts";
+import { findEnvKeys, getApiKeyEnvVars, getEnvApiKey, getEnvApiKeyAsync } from "../src/env-api-keys.ts";
 
 const originalCopilotGitHubToken = process.env.COPILOT_GITHUB_TOKEN;
 const originalGhToken = process.env.GH_TOKEN;
@@ -54,6 +54,15 @@ afterEach(() => {
 	} else {
 		process.env.ANTHROPIC_API_KEY = originalAnthropicApiKey;
 	}
+});
+
+describe("getApiKeyEnvVars", () => {
+	it("names the variables a provider reads its API key from, in order, without reading them", () => {
+		expect(getApiKeyEnvVars("openai")).toEqual(["OPENAI_API_KEY"]);
+		expect(getApiKeyEnvVars("anthropic")).toEqual(["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]);
+		expect(getApiKeyEnvVars("github-copilot")).toEqual(["COPILOT_GITHUB_TOKEN"]);
+		expect(getApiKeyEnvVars("no-such-provider")).toBeUndefined();
+	});
 });
 
 describe("environment API keys", () => {

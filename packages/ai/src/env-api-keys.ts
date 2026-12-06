@@ -169,7 +169,24 @@ const apiKeyEnvMap: Record<string, string | readonly string[]> = {
 	"xiaomi-token-plan-sgp": "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
 };
 
-function getApiKeyEnvVars(provider: string): readonly string[] | undefined {
+/**
+ * Gets the environment variables a built-in provider reads an API key from, in the order it reads them.
+ *
+ * Returns `undefined` for a provider that reads no API key variable, such as one that signs in only with an account
+ * or uses ambient cloud credentials (Amazon Bedrock, Google Vertex AI). The result names variables only; it never
+ * reads their values.
+ *
+ * @param provider The provider ID, for example `"openai"`.
+ * @returns The variable names, for example `["OPENAI_API_KEY"]`, or `undefined`.
+ *
+ * @example
+ * ```ts
+ * import { getApiKeyEnvVars } from "@bastani/atomic-ai";
+ *
+ * getApiKeyEnvVars("openai"); // ["OPENAI_API_KEY"]
+ * ```
+ */
+export function getApiKeyEnvVars(provider: string): readonly string[] | undefined {
 	if (provider === "github-copilot") return ["COPILOT_GITHUB_TOKEN"];
 	if (provider === "anthropic") {
 		return [ANTHROPIC_AUTH_TOKEN_ENV, ANTHROPIC_OAUTH_TOKEN_ENV, ANTHROPIC_API_KEY_ENV];
