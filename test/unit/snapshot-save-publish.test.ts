@@ -822,6 +822,79 @@ describe("saving after snapshot storage changed", () => {
 		});
 		assert.equal(readingOldBases.saved, true, readingOldBases.saved ? "" : readingOldBases.error.message);
 	});
+
+	test("a worktree with saved generations names the storage its chain is in, not a new chain it can't make", async () => {
+		const sandbox = createSnapshotSandbox("atomic-save-moved-chain-");
+		const mock = createMockMount();
+		const common = { snapshots: snapshotSettings(sandbox, mock.controller), agentDir: sandbox.agentDir, env: {} };
+		const prepared = await prepareTestBase(sandbox, mock.controller);
+		const mount = sandbox.mount("a");
+		const init = await initSnapshotWorktree({ cwd: mount, baseId: prepared.base.baseId, ...common });
+		writeImageBlock(init.imagePath, BLOCK * 4, 0xab);
+		const first = await saveSnapshot({ cwd: mount, chain: CHAIN, ...common });
+		assert.equal(first.saved, true, first.saved ? "" : first.error.message);
+		writeImageBlock(init.imagePath, BLOCK * 5, 0xcd);
+
+		const newStoreDir = join(sandbox.root, "new-store");
+		mkdirSync(newStoreDir, { recursive: true });
+		const newStorage = pathToFileURL(newStoreDir).toString();
+		const moved = await saveSnapshot({
+			cwd: mount,
+			chain: CHAIN,
+			snapshots: { ...common.snapshots, storage: newStorage },
+			agentDir: sandbox.agentDir,
+			env: {},
+		});
+		assert.equal(moved.saved, false);
+		if (moved.saved) throw new Error("unreachable");
+		assert.equal(moved.error.code, "chain-conflict");
+		assert.equal(
+			moved.error.message,
+			`Chain "${CHAIN}" isn't in snapshot storage ${newStorage}: this worktree was set up with ${sandbox.storeUrl}, and its chain and base are still there. ` +
+				`To keep saving to that chain, set snapshots.storage back to ${sandbox.storeUrl}. ` +
+				`To start a new chain in ${newStorage} from this worktree, set snapshots.baseStorage (or --base-storage) to ${sandbox.storeUrl} so saves read the base from there, ` +
+				"then run `atomic snapshots save --new-chain` (or pass `newChain: true`).",
+		);
+
+		// Both ways out work as the message says.
+		const newChain = await saveSnapshot({
+			cwd: mount,
+			chain: "moved-chain",
+			newChain: true,
+			snapshots: { ...common.snapshots, storage: newStorage, baseStorage: sandbox.storeUrl },
+			agentDir: sandbox.agentDir,
+			env: {},
+		});
+		assert.equal(newChain.saved, true, newChain.saved ? "" : newChain.error.message);
+	});
+
+	test("setting storage back to where the chain is keeps saving to it", async () => {
+		const sandbox = createSnapshotSandbox("atomic-save-moved-back-");
+		const mock = createMockMount();
+		const common = { snapshots: snapshotSettings(sandbox, mock.controller), agentDir: sandbox.agentDir, env: {} };
+		const prepared = await prepareTestBase(sandbox, mock.controller);
+		const mount = sandbox.mount("a");
+		const init = await initSnapshotWorktree({ cwd: mount, baseId: prepared.base.baseId, ...common });
+		writeImageBlock(init.imagePath, BLOCK * 4, 0xab);
+		const first = await saveSnapshot({ cwd: mount, chain: CHAIN, ...common });
+		assert.equal(first.saved, true, first.saved ? "" : first.error.message);
+		writeImageBlock(init.imagePath, BLOCK * 5, 0xcd);
+		const newStoreDir = join(sandbox.root, "new-store");
+		mkdirSync(newStoreDir, { recursive: true });
+		const refused = await saveSnapshot({
+			cwd: mount,
+			chain: CHAIN,
+			snapshots: { ...common.snapshots, storage: pathToFileURL(newStoreDir).toString() },
+			agentDir: sandbox.agentDir,
+			env: {},
+		});
+		assert.equal(refused.saved, false);
+
+		const back = await saveSnapshot({ cwd: mount, chain: CHAIN, ...common });
+		assert.equal(back.saved, true, back.saved ? "" : back.error.message);
+		if (!back.saved) throw new Error("unreachable");
+		assert.equal(back.generation, 2);
+	});
 });
 
 describe("saving without the pieces a snapshot needs", () => {
