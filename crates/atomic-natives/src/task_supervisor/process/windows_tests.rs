@@ -31,6 +31,7 @@ fn command_at(path: &std::path::Path, terminal: CommandTerminal) -> Arc<CommandT
 		setup_changed: Condvar::new(),
 		worker: Mutex::new(None),
 		finished: AtomicBool::new(false),
+		deferred: AtomicBool::new(false),
 	})
 }
 #[test]
