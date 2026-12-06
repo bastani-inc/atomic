@@ -206,9 +206,57 @@ export function judge(evidence: Evidence, bounds: Bounds = DEFAULT_BOUNDS): Chec
 	];
 }
 
-/** 0 when every check passed, 1 otherwise. */
-export function exitCodeOf(results: readonly CheckResult[]): 0 | 1 {
-	return results.length > 0 && results.every((result) => result.pass) ? 0 : 1;
+/** Checks expected to fail, each with the known bug that breaks it and the change that fixes it. */
+export type ExpectedFailures = Readonly<Partial<Record<CheckName, string>>>;
+
+/**
+ * The checks that fail on `main` because of a known bug whose fix hasn't merged yet, each as
+ * `D3: "<the bug> (fixed by #<pull request>)"`. A run passes when each of them fails and every other check passes. One
+ * of them passing fails the run, so the change that fixes the bug also removes its entry here, and a later regression
+ * of that guarantee turns the job red again. Empty while every check passes on `main`.
+ */
+export const EXPECTED_FAILURES: ExpectedFailures = {};
+
+/** How one check's result counts toward the run. */
+export type Outcome = "pass" | "fail" | "expected failure" | "unexpected pass";
+
+export function outcomeOf(result: CheckResult, expected: ExpectedFailures): Outcome {
+	if (expected[result.name] === undefined) return result.pass ? "pass" : "fail";
+	return result.pass ? "unexpected pass" : "expected failure";
+}
+
+/** Checks expected to fail that the run didn't report: they count as not failing as expected. */
+function unreported(results: readonly CheckResult[], expected: ExpectedFailures): CheckName[] {
+	return (Object.keys(expected) as CheckName[]).filter((name) => !results.some((result) => result.name === name));
+}
+
+/**
+ * 0 when every check passed, or failed as expected; 1 otherwise, including when an expected failure passed or wasn't
+ * reported.
+ */
+export function exitCodeOf(results: readonly CheckResult[], expected: ExpectedFailures): 0 | 1 {
+	if (results.length === 0 || unreported(results, expected).length > 0) return 1;
+	return results.every((result) => ["pass", "expected failure"].includes(outcomeOf(result, expected))) ? 0 : 1;
+}
+
+/** The run's verdict in one line, such as `PASS, with D3 failing as expected` or `FAIL: D1; D4 passed`. */
+export function verdictOf(results: readonly CheckResult[], expected: ExpectedFailures): string {
+	const named = (outcome: Outcome): string[] =>
+		results.filter((result) => outcomeOf(result, expected) === outcome).map((result) => result.name);
+	const failed = named("fail");
+	const unexpected = named("unexpected pass");
+	const accepted = named("expected failure");
+	if (exitCodeOf(results, expected) === 0)
+		return accepted.length === 0 ? "PASS" : `PASS, with ${accepted.join(", ")} failing as expected`;
+	const parts = [];
+	if (failed.length > 0) parts.push(failed.join(", "));
+	if (unexpected.length > 0)
+		parts.push(`${unexpected.join(", ")} passed but ${unexpected.length === 1 ? "is" : "are"} expected to fail`);
+	const missing = unreported(results, expected);
+	if (missing.length > 0)
+		parts.push(`${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} expected to fail but didn't run`);
+	if (results.length === 0) parts.push("no checks ran");
+	return `FAIL: ${parts.join("; ")}`;
 }
 
 function checkRun(run: RunEvidence | undefined): CheckResult {
@@ -569,22 +617,28 @@ export function countNotices(
 /** The job summary: one row per check, then how the run was set up. */
 export function renderSummary(
 	results: readonly CheckResult[],
+	expected: ExpectedFailures,
 	context: { readonly heading: string; readonly lines: readonly string[] },
 ): string {
-	const verdict =
-		exitCodeOf(results) === 0
-			? "PASS"
-			: `FAIL: ${results
-					.filter((r) => !r.pass)
-					.map((r) => r.name)
-					.join(", ")}`;
 	const cell = (text: string): string => text.replaceAll("|", "\\|").replaceAll("\n", " ");
+	const verdict = (result: CheckResult): string => {
+		switch (outcomeOf(result, expected)) {
+			case "pass":
+				return "✅ PASS";
+			case "fail":
+				return "❌ FAIL";
+			case "expected failure":
+				return `🟡 FAIL, expected: ${expected[result.name]}`;
+			case "unexpected pass":
+				return `❌ PASS, but expected to fail: remove ${result.name} from EXPECTED_FAILURES in checks.ts`;
+		}
+	};
 	return [
-		`## ${context.heading}: ${verdict}`,
+		`## ${context.heading}: ${verdictOf(results, expected)}`,
 		"",
 		"| Check | What it checks | Verdict | Numbers |",
 		"| --- | --- | --- | --- |",
-		...results.map((r) => `| ${r.name} | ${cell(r.title)} | ${r.pass ? "✅ PASS" : "❌ FAIL"} | ${cell(r.detail)} |`),
+		...results.map((r) => `| ${r.name} | ${cell(r.title)} | ${cell(verdict(r))} | ${cell(r.detail)} |`),
 		"",
 		...context.lines,
 		"",

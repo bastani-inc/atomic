@@ -40,8 +40,8 @@ You need:
 
 4. Confirm that the smoke passed:
 
-   - The command exits with status 0, and its last line is `delivery smoke PASS`.
-   - `/tmp/atomic-smoke-out/summary.md` shows `✅ PASS` in every row.
+   - The command exits with status 0, and its last line starts with `delivery smoke PASS`.
+   - `/tmp/atomic-smoke-out/summary.md` shows `✅ PASS` in every row, except a check that fails as expected (see [Checks expected to fail](#checks-expected-to-fail)), which shows `🟡 FAIL, expected`.
 
 To see every option, run the following command:
 
@@ -73,6 +73,22 @@ Some outcomes are reported but don't fail a check:
 - `D3` accepts a send whose sender was told that it wasn't delivered.
 
 Each bound sits about halfway between what good and broken builds measured on the CI runner, with 20 subagents for 10 minutes. Builds without a heap leak grew their heap by 1.4 to 2.1 MB a minute, and builds with a known leak by 4.8 to 5.3 MB a minute. Builds that match history off the engine's thread used 21% to 27% of a core on it, and builds that match on it used 80% to 83%. A smaller machine or another `--children` value can move these numbers.
+
+## Checks expected to fail
+
+A check that fails on `main` because of a known bug, while the change that fixes it is still open, is listed in `EXPECTED_FAILURES` in `checks.ts` with the bug and its fix. A run passes when each listed check fails and every other check passes. The job summary shows a listed check that fails as `🟡 FAIL, expected`, and the last line reads, for example, `delivery smoke PASS, with D3 failing as expected`.
+
+A listed check that passes fails the run, and the summary says to remove it from `EXPECTED_FAILURES`. This happens when you run the smoke on the fix, or on `main` after the fix merges. In the change that fixes the bug, remove its entry, so a later regression of that guarantee turns the job red again.
+
+To list a check while a known bug's fix is open, add an entry with the bug and the pull request that fixes it:
+
+```ts
+export const EXPECTED_FAILURES: ExpectedFailures = {
+	D3: "progress updates that arrive in a burst never reach the main session's model (fixed by #PULL_REQUEST)",
+};
+```
+
+Replace `PULL_REQUEST` with the fix's pull request number. Keep the list empty while every check passes on `main`.
 
 ## Read a failed run
 
@@ -111,4 +127,5 @@ When the run ends, the smoke stops every process whose home folder is the run's 
 ## What's next
 
 - To change a check or a bound, edit `checks.ts` and run its tests with `npm run test:unit -- test/unit/delivery-smoke-checks.test.ts`.
+- When your change fixes a bug listed in `EXPECTED_FAILURES`, remove its entry in the same change. Then run the smoke on your branch, and confirm that the fixed check passes and the run exits with status 0.
 - To run the smoke on a branch in CI, see [Delivery smoke](../../../docs/ci.md#delivery-smoke) in the CI guide.
