@@ -13,6 +13,7 @@ import vm from "node:vm";
 import { afterEach, test, vi } from "vitest";
 import { storeSessionKey } from "../src/core/session-in-process-writers.ts";
 import { SessionManager } from "../src/core/session-manager.js";
+import { openStoredSessionFile } from "../src/core/session-manager-core.ts";
 import type { SessionEntry } from "../src/core/session-manager-types.js";
 import { childSessionNoticeRecords } from "../src/core/tasks/child-notice-records.ts";
 
@@ -215,7 +216,7 @@ test("a session file that cannot be read for another reason than being gone leav
 test("a closed session file opened for one write is never made again once it is gone", async () => {
 	const root = tempRoot();
 	const missing = join(root, "subagent-sessions", "gone.jsonl");
-	await assert.rejects(SessionManager.openStoredFile(missing, undefined, undefined, undefined, false), {
+	await assert.rejects(openStoredSessionFile(missing, undefined, undefined, undefined, false), {
 		name: "SessionNotFoundError",
 	});
 	assert.equal(existsSync(missing), false);
