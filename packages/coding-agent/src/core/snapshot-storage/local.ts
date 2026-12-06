@@ -64,11 +64,9 @@ import {
 	type SnapshotPutIfAbsentResult,
 	type SnapshotTouchOptions,
 	sha256FromDataObjectKey,
-	snapshotCacheNamespace,
 	validateRelativeKey,
 	validateRelativePrefix,
 } from "./types.js";
-import { SnapshotVerifiedMemo } from "./verified-memo.js";
 
 type PrivateDirName = ".tmp" | ".trash" | ".locks";
 
@@ -84,20 +82,6 @@ const STREAM_CHUNK_BYTES = 1024 * 1024;
 
 function formatLocalEtag(info: { readonly ino: number; readonly size: number; readonly mtimeMs: number }): string {
 	return `"local-${info.ino}-${info.size}-${Math.trunc(info.mtimeMs * 1000)}"`;
-}
-
-/**
- * Names one version of a stored file's bytes: its device, file ID, size, and modification and change times in
- * nanoseconds. Writing the file changes its change time even when its modification time is set back afterwards, and
- * replacing it changes its file ID, so a file whose bytes changed in any way gets another name.
- */
-function localVersionToken(st: import("node:fs").BigIntStats): string {
-	return `local-${st.dev}-${st.ino}-${st.size}-${st.mtimeNs}-${st.ctimeNs}`;
-}
-
-/** The same file with the same length: what a touch, which changes only times, leaves as it was. */
-function sameFile(st: import("node:fs").BigIntStats): string {
-	return `${st.dev}-${st.ino}-${st.size}`;
 }
 
 function isErrno(error: unknown, ...codes: readonly string[]): boolean {
@@ -237,17 +221,11 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	private closed = false;
 	private activeOperations = 0;
 	private readonly idleWaiters: (() => void)[] = [];
-	private readonly verifiedMemo: SnapshotVerifiedMemo;
 
-	/**
-	 * `memoDir`, when given, keeps the record of objects whose SHA-256 a `touch` checked, so a later `touch` of the same
-	 * unchanged object (from this or another process) needn't read it again.
-	 */
-	constructor(rootDir: string, canonicalUrl?: string, options?: { readonly memoDir?: string }) {
+	constructor(rootDir: string, canonicalUrl?: string) {
 		this.rootDir = resolve(rootDir);
 		const normalized = this.rootDir.replaceAll("\\", "/");
 		this.url = canonicalUrl ?? (normalized.startsWith("/") ? `file://${normalized}` : `file:///${normalized}`);
-		this.verifiedMemo = new SnapshotVerifiedMemo(snapshotCacheNamespace(this), options?.memoDir);
 	}
 
 	/**
@@ -940,83 +918,38 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			if (isErrno(error, "ENOENT", "ENOTDIR")) return false;
 			throw this.wrapFsError("touch", key, error);
 		}
-		const checked =
-			options?.expectedSha256 === undefined
-				? undefined
-				: await this.checkBeforeTouch(target, key, options.expectedSha256, options.signal);
-		if (checked !== undefined) {
-			const current = await stat(target, { bigint: true }).catch(() => undefined);
-			if (current === undefined) return false;
-			if (localVersionToken(current) !== checked.token) throw this.changedWhileChecked(key);
+		if (options?.expectedSha256 !== undefined) {
+			const actual = await hashFileStreaming(target, options.signal);
+			if (actual.sha256 !== options.expectedSha256) {
+				throw new SnapshotStoreError({
+					code: "corrupt",
+					storageUrl: this.url,
+					key,
+					operation: "touch",
+					summary: `Checksum mismatch touching "${key}": expected SHA-256 ${options.expectedSha256}, got ${actual.sha256}`,
+					hint: "The existing object does not match the expected hash and was not re-stamped.",
+					retryable: false,
+				});
+			}
 		}
 		// Advance mtime strictly past the previous value so the local ETag token always rotates,
 		// even on filesystems with coarse (10ms or 1s) mtime resolution.
 		const prevEtag = formatLocalEtag(st);
 		const candidateOffsets = [Math.max(Date.now(), Math.ceil(st.mtimeMs) + 20), Math.ceil(st.mtimeMs) + 1000];
-		let stamped: import("node:fs").BigIntStats | undefined;
 		try {
 			for (const nextMs of candidateOffsets) {
 				const nextDate = new Date(nextMs);
 				await utimes(target, nextDate, nextDate);
-				stamped = await stat(target, { bigint: true });
 				const updated = await stat(target);
 				if (formatLocalEtag(updated) !== prevEtag && updated.mtimeMs > st.mtimeMs) {
-					break;
+					return true;
 				}
 			}
+			return true;
 		} catch (error) {
 			if (isErrno(error, "ENOENT", "ENOTDIR")) return false;
 			throw this.wrapFsError("touch", key, error);
 		}
-		// This touch changed only the file's times, so the bytes checked above are still its bytes under the version
-		// read right after the change.
-		if (checked !== undefined && stamped !== undefined && sameFile(stamped) === checked.file) {
-			await this.verifiedMemo.record(key, checked.sha256, Number(stamped.size), localVersionToken(stamped));
-		}
-		return true;
-	}
-
-	/**
-	 * Checks that the stored file's bytes are `expectedSha256` before a touch re-stamps it. The bytes are read only when
-	 * no earlier check recorded this exact version of the file; a mismatch refuses the touch.
-	 */
-	private async checkBeforeTouch(
-		target: string,
-		key: string,
-		expectedSha256: string,
-		signal: AbortSignal | undefined,
-	): Promise<{ readonly token: string; readonly file: string; readonly sha256: string }> {
-		const before = await stat(target, { bigint: true });
-		if (await this.verifiedMemo.has(key, expectedSha256, Number(before.size), localVersionToken(before))) {
-			return { token: localVersionToken(before), file: sameFile(before), sha256: expectedSha256 };
-		}
-		const actual = await hashFileStreaming(target, signal);
-		const after = await stat(target, { bigint: true });
-		if (actual.sha256 !== expectedSha256) {
-			throw new SnapshotStoreError({
-				code: "corrupt",
-				storageUrl: this.url,
-				key,
-				operation: "touch",
-				summary: `Checksum mismatch touching "${key}": expected SHA-256 ${expectedSha256}, got ${actual.sha256}`,
-				hint: "The existing object does not match the expected hash and was not re-stamped.",
-				retryable: false,
-			});
-		}
-		if (localVersionToken(after) !== localVersionToken(before)) throw this.changedWhileChecked(key);
-		return { token: localVersionToken(after), file: sameFile(after), sha256: expectedSha256 };
-	}
-
-	private changedWhileChecked(key: string): SnapshotStoreError {
-		return new SnapshotStoreError({
-			code: "corrupt",
-			storageUrl: this.url,
-			key,
-			operation: "touch",
-			summary: `"${key}" changed while touch was checking its SHA-256`,
-			hint: "The object was not re-stamped. Retry once whatever is writing it has finished.",
-			retryable: true,
-		});
 	}
 
 	async getHead(
