@@ -541,10 +541,13 @@ export async function subagentStatusChildren(ctx: ExtensionContext, id?: string)
 		const tree = saved && hasManagedWorktree(saved) && saved.taskId === record.taskId ? saved : undefined;
 		let state: string;
 		if (tree && finishingWorktreeStatus(tree)) state = "finishing";
-		// A child that has not started its first turn is starting, never merely running.
+		// A child that has not started its first turn is starting, never merely running. A child run without a task host
+		// reports no start steps: it is starting while it waits for its slot, then running.
 		else if ("ownerSessionId" in record)
 			state =
-				isQueuedSubagentChild(record.taskId) || subagentStartStatus(record.taskId) !== undefined
+				isQueuedSubagentChild(record.taskId) ||
+				isQueuedOwnerlessChild(record.taskId) ||
+				subagentStartStatus(record.taskId) !== undefined
 					? "starting"
 					: "running";
 		else if (record.state === "running")

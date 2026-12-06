@@ -2,12 +2,21 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@bastani/atomic";
 import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { afterEach, test, vi } from "vitest";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
 import { createCodemodeExtension } from "../../packages/coding-agent/src/extensions/codemode/index.js";
 import { createHarness, getMessageText, type Harness } from "../../packages/coding-agent/test/suite/harness.js";
 import registerSubagentExtension from "../../packages/subagents/src/extension/index.js";
+import {
+	isLiveOwnerlessChild,
+	runOwnerlessChild,
+	stopOwnerlessChild,
+	takeStoppedQueuedOwnerlessChild,
+} from "../../packages/subagents/src/runs/foreground/ownerless-children.js";
+import { createSubagentChildRecordSink } from "../../packages/subagents/src/runs/foreground/subagent-child-records.js";
+import { subagentScriptChildren } from "../../packages/subagents/src/runs/foreground/subagent-run-control.js";
 
 // The child's start is held at "opening its session" until `opened` resolves, and its model turn until `finish`
 // resolves. Admission, owner records, status and session storage run normally.
@@ -162,4 +171,49 @@ test("status by child id after the session reopens says a finished child complet
 		[script.state, script.taskId, script.intercomGroup, script.resumeCall],
 		["completed", child.taskId, "stand-team", { action: "resume", id: child.childId }],
 	);
+});
+
+test("a subagent run without a task host is starting while it waits for its run's slot", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "ownerless-status-"));
+	roots.push(dir);
+	const owner = SessionManager.inMemory(dir);
+	const runId = "0a0a0a0a";
+	// Its run's only slot is taken: nothing it launches is dispatched here.
+	const waiting: Array<() => Promise<void>> = [];
+	const schedule = Object.assign((dispatch: () => Promise<void>) => void waiting.push(dispatch), { limit: 1 });
+	const atomic = {
+		events: { on: () => () => {}, emit() {} },
+		appendEntry: async (customType: string, data: unknown) => void (await owner.appendCustomEntry(customType, data)),
+		getSessionName: () => "owner",
+	} as unknown as ExtensionAPI;
+	const ctx = {
+		sessionManager: owner,
+		cwd: dir,
+		hasUI: false,
+		ui: {},
+		modelRegistry: { getAll: () => [], getAvailable: () => [], find: () => undefined },
+	} as unknown as ExtensionContext;
+	const recordChild = createSubagentChildRecordSink(atomic, ctx);
+	const launched = runOwnerlessChild({
+		agent: "worker",
+		agentSource: "project",
+		task: "the task",
+		cwd: dir,
+		options: { runId, index: 0, cwd: dir, sessionDir: dir },
+		recordChild,
+		schedule,
+		runSync: async () => {
+			throw new Error("no child runs here");
+		},
+	});
+	try {
+		await recordChild.flushed?.();
+		const [child] = await subagentScriptChildren(ctx, `${runId}:0`);
+		assert.equal(child?.state, "starting", JSON.stringify(child));
+	} finally {
+		if (isLiveOwnerlessChild(launched.launchId)) await stopOwnerlessChild(launched.launchId, "paused");
+		for (const dispatch of waiting) await dispatch().catch(() => undefined);
+		takeStoppedQueuedOwnerlessChild(launched.launchId);
+		await recordChild.flushed?.();
+	}
 });

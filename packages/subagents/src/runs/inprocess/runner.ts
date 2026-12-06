@@ -3342,6 +3342,8 @@ export class SubagentControlRuntime {
 					// The user continued it: no longer paused, also for a restart.
 					reportTurnPaused(false);
 					markTaskDispatched();
+					// A turn that starts after its task's prompt settled without one, such as a later message's, runs now.
+					startBudget.turnStarted();
 					this.native.publishChildStatus(admitted.identity.path, nativeStatus("running"));
 				} else if (event.type === "tool_execution_start") {
 					progressState.toolCount += 1;
