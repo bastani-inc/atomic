@@ -367,7 +367,7 @@ The following table lists common messaging issues and how to resolve them:
 | --- | --- | --- |
 | A running Atomic session doesn't appear in `intercom list` | Print (`-p`), JSON, RPC, SDK, or untrusted-folder sessions connect on first use rather than at startup, or the session is in a different group. | Run `intercom({ action: "status" })` in that session and confirm both sessions share a group. |
 | Pattern `send` is refused with a match list | Name globs matching more than one session require `broadcast: true`. | Pick one exact target name, or resend with `broadcast: true`. |
-| Delivery returns an uncertain outcome (`outcome: "unknown"`) | The recipient didn't confirm saving within the receipt window. | Check with the recipient before sending again so you don't duplicate the message. |
+| A send, ask, reply, or `contact_supervisor` call says `outcome unknown, it may still arrive` (`outcome: "unknown"`) | The message may have reached its recipient: the recipient didn't confirm saving it within the receipt window, or an earlier attempt of it may have arrived. | Don't send it again yet: a new send is a new message, so the recipient could get it twice. Check with the recipient first. |
 | `Already waiting for a supervisor reply` | A subagent can hold only one blocking `contact_supervisor` wait at a time. | Wait for the open supervisor reply, or use `progress_update` / ordinary peer `intercom` calls instead. |
 | Message rejected as over 1 MiB or 8 MiB | Text exceeds 1 MiB or text plus attachments exceeds 8 MiB. | Write large payloads to a file and send its path instead. |
 

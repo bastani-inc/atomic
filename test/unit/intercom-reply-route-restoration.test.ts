@@ -203,6 +203,24 @@ test("a client resolves a reply refused while its route is unavailable as route_
 	});
 });
 
+test("a client resolves a send whose message may have reached its recipient as outcome_unknown", async () => {
+	const { client, frames, receive } = connectedClient();
+	const sent = client.send("asker", { text: "port 8080", messageId: "maybe-1" });
+	receive({
+		type: "delivery_failed",
+		messageId: "maybe-1",
+		attemptId: frames[0]?.attemptId,
+		reason: "The recipient did not confirm that it saved the message in time.",
+		outcomeUnknown: true,
+	});
+	assert.deepEqual(await sent, {
+		id: "maybe-1",
+		delivered: false,
+		reason: "The recipient did not confirm that it saved the message in time.",
+		reasonCode: "outcome_unknown",
+	});
+});
+
 test("a client resolves an ordinary refusal without a reason code (#5101)", async () => {
 	const { client, frames, receive } = connectedClient();
 	const sent = client.send("asker", { text: "port 8080", messageId: "reply-1", replyTo: "question" });

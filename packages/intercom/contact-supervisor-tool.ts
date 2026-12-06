@@ -13,6 +13,7 @@ import { appendEntryUnlessReleased, contactSupervisorCallMayDetach } from "./det
 import { recordAnsweredQuestion } from "./outbound-asks.js";
 import { requestParentAskHandoff } from "./parent-ask-handoff.js";
 import { renderContactSupervisorCall, renderContactSupervisorResult } from "./result-renderers.js";
+import { outcomeUnknownResult, undeliveredText } from "./send-outcome-text.js";
 import {
   type ChildOrchestratorMetadata,
   type ContactSupervisorReason,
@@ -222,10 +223,11 @@ export function registerContactSupervisorTool(atomic: ExtensionAPI, deps: Contac
             const queued = result.queued === true;
             if (!result.delivered && !queued) {
               const errorText = result.reason ?? "Session may not exist or has disconnected.";
+              const unknown = outcomeUnknownResult(result);
               return {
-                content: [{ type: "text", text: `Message to "${metadata.orchestratorTarget}" was not delivered: ${errorText}${unverifiedNote}` }],
+                content: [{ type: "text", text: `${undeliveredText("Message", metadata.orchestratorTarget, errorText, unknown)}${unverifiedNote}` }],
                 isError: true,
-                details: { messageId: result.id, delivered: false, reason: result.reason },
+                details: { messageId: result.id, delivered: false, reason: result.reason, ...(unknown ? { outcome: "unknown" as const } : {}) },
               };
             }
             await atomic.appendEntry("intercom_sent", {
@@ -279,12 +281,18 @@ export function registerContactSupervisorTool(atomic: ExtensionAPI, deps: Contac
           // #4639: a question queued for a supervisor without a live session is asked when it is back; its reply ends
           // this wait as a delivered question's does.
           if (!sendResult.delivered && sendResult.queued !== true) {
-            const errorText = `${sendResult.reason ?? "Session may not exist or has disconnected."}${unverifiedNote}`;
-            wait.cancel(new Error(`Message to "${metadata.orchestratorTarget}" was not delivered: ${errorText}`));
+            const unknown = outcomeUnknownResult(sendResult);
+            const text = `${undeliveredText(
+              "Message",
+              metadata.orchestratorTarget,
+              sendResult.reason ?? "Session may not exist or has disconnected.",
+              unknown,
+            )}${unverifiedNote}`;
+            wait.cancel(new Error(text));
             return {
-              content: [{ type: "text", text: `Message to "${metadata.orchestratorTarget}" was not delivered: ${errorText}` }],
+              content: [{ type: "text", text }],
               isError: true,
-              details: { error: true },
+              details: { error: true, ...(unknown ? { outcome: "unknown" as const } : {}) },
             };
           }
           await atomic.appendEntry("intercom_sent", {
