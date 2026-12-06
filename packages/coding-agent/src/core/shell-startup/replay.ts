@@ -349,29 +349,45 @@ function pathOrderLine(posixPath: string): string {
 /** Words in shell text that could name a function. */
 const FUNCTION_NAME_WORD = /[A-Za-z0-9_.:+@%,-]+/g;
 
-/**
- * The bash functions a command gets: all of them except completion functions (Tab completion's `complete -F` targets
- * and names starting with `_`) that no other function or alias uses. bash-completion, nvm and oh-my-bash define hundreds
- * of these, and only an interactive prompt calls them; leaving them out keeps each command's start to a few ms.
- */
-export function replayedBashFunctions(definitions: ShellDefinitions): ShellFunction[] {
-	const completion = new Set(definitions.completionFunctions);
-	const isCandidate = (fn: ShellFunction) => fn.name.startsWith("_") || completion.has(fn.name);
-	const byName = new Map(definitions.functions.map((fn) => [fn.name, fn]));
-	const kept = new Set(definitions.functions.filter((fn) => !isCandidate(fn)).map((fn) => fn.name));
-	const pending = [
-		...definitions.functions.filter((fn) => kept.has(fn.name)).map((fn) => fn.definition),
-		...definitions.aliases.map((alias) => alias.value),
-	];
+/** The functions `texts` name, and the functions those name in turn, found by name in their text. */
+function reachableFunctions(
+	byName: ReadonlyMap<string, ShellFunction>,
+	texts: readonly string[],
+	seen: Set<string> = new Set(),
+): Set<string> {
+	const pending = [...texts];
 	while (pending.length > 0) {
 		const text = pending.pop()!;
 		for (const word of text.match(FUNCTION_NAME_WORD) ?? []) {
 			const fn = byName.get(word);
-			if (fn === undefined || kept.has(word)) continue;
-			kept.add(word);
+			if (fn === undefined || seen.has(word)) continue;
+			seen.add(word);
 			pending.push(fn.definition);
 		}
 	}
+	return seen;
+}
+
+/**
+ * The bash functions a command gets: all of them except Tab completion's, that is the `complete -F` targets and the
+ * functions only they reach, when no other function or alias names them. bash-completion, nvm and oh-my-bash define
+ * hundreds of these, and only an interactive prompt calls them; leaving them out keeps each command's start to a few
+ * ms. A function no completion reaches stays, whatever its name, so a helper called by a computed name still works.
+ */
+export function replayedBashFunctions(definitions: ShellDefinitions): ShellFunction[] {
+	const byName = new Map(definitions.functions.map((fn) => [fn.name, fn]));
+	const roots = definitions.completionFunctions.filter((name) => byName.has(name));
+	const completion = reachableFunctions(
+		byName,
+		roots.map((name) => byName.get(name)!.definition),
+		new Set(roots),
+	);
+	const ordinary = definitions.functions.filter((fn) => !completion.has(fn.name));
+	const kept = reachableFunctions(
+		byName,
+		[...ordinary.map((fn) => fn.definition), ...definitions.aliases.map((alias) => alias.value)],
+		new Set(ordinary.map((fn) => fn.name)),
+	);
 	return definitions.functions.filter((fn) => kept.has(fn.name));
 }
 

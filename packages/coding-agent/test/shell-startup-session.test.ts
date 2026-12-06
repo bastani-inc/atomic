@@ -77,24 +77,24 @@ describe.runIf(process.platform !== "win32")("a session's commands and the user'
 
 	test("with loadShellStartupFiles off, commands run without the startup files", async () => {
 		fakePython3();
-		bashrc("alias python=test-python3\n");
+		bashrc("alias testpy=test-python3\n");
 		harness = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: false } });
 
-		const result = await harness.session.executeBash("type python >/dev/null 2>&1 && echo defined || echo missing");
+		const result = await harness.session.executeBash("type testpy >/dev/null 2>&1 && echo defined || echo missing");
 
 		assert.equal(result.output, "missing\n");
 	});
 
 	test("a name the alias can't reach gets one line saying what it stands for", async () => {
 		fakePython3();
-		bashrc("alias python=test-python3\n");
+		bashrc("alias testpy=test-python3\n");
 		harness = await createHarness({ cwd: sandbox });
 
-		const result = await bashTool(harness.session).execute("launched", { command: "env python -V" });
+		const result = await bashTool(harness.session).execute("launched", { command: "env testpy -V" });
 
 		assert.match(
 			text(result),
-			/Command exited with code 127\n`python` is an alias for `test-python3` in your interactive shell; aliases expand only at the start of a command/,
+			/Command exited with code 127\n`testpy` is an alias for `test-python3` in your interactive shell; aliases expand only at the start of a command/,
 		);
 	});
 

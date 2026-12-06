@@ -88,6 +88,17 @@ function runWith(setup: CommandShellSetup | undefined, command: string): { outpu
 	return { output: `${result.stdout}${result.stderr}`, status: result.status };
 }
 
+/** What `bash -i` prints for `probe`, after whatever the system's own startup files print (such as Ubuntu's sudo hint). */
+function interactiveOutput(probe: string): string {
+	const result = spawnSync("/bin/bash", ["-i", "-c", `builtin printf '%s\\n' __probe_start__; ${probe}`], {
+		env: environment(),
+		cwd: sandbox,
+		encoding: "utf8",
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	return result.stdout.slice(result.stdout.indexOf("__probe_start__\n") + "__probe_start__\n".length);
+}
+
 const bash: ShellStartupTarget = { family: "bash", source: "/bin/bash", runner: "bash", runnerPath: "/bin/bash" };
 
 describe.runIf(process.platform !== "win32")("bash startup files", () => {
@@ -145,18 +156,13 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 			].join("\n"),
 		);
 		const names = ["both", "tool", "chain", "greet", "echo", "printf"];
-		const interactive = spawnSync("/bin/bash", ["-i", "-c", names.map((name) => `type ${name}`).join("; ")], {
-			env: environment(),
-			cwd: sandbox,
-			encoding: "utf8",
-			stdio: ["ignore", "pipe", "pipe"],
-		});
-		assert.match(interactive.stdout, /chain is aliased to `greet '/);
+		const interactive = interactiveOutput(names.map((name) => `type ${name}`).join("; "));
+		assert.match(interactive, /chain is aliased to `greet '/);
 		const files = startupFiles();
 
 		const replayed = runWith(await files.prepare("bash", undefined), names.map((name) => `type ${name}`).join("; "));
 
-		assert.equal(replayed.output, interactive.stdout);
+		assert.equal(replayed.output, interactive);
 		await files.dispose();
 	});
 
@@ -241,22 +247,17 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 	test("a function defined while extglob was on exists after the startup files turn extglob off, as in the terminal", async () => {
 		bashrc("shopt -s extglob\nx() { case $1 in @(a|b)) echo ab;; esac; }\nshopt -u extglob\n");
 		const probe = "x a; type -t x; shopt -q extglob && echo on || echo off";
-		const interactive = spawnSync("/bin/bash", ["-i", "-c", probe], {
-			env: environment(),
-			cwd: sandbox,
-			encoding: "utf8",
-			stdio: ["ignore", "pipe", "pipe"],
-		});
+		const interactive = interactiveOutput(probe);
 		const files = startupFiles();
 
 		const result = runWith(await files.prepare("bash", undefined), probe);
 
 		assert.equal(result.output, "function\noff\n");
-		assert.equal(result.output, interactive.stdout);
+		assert.equal(result.output, interactive);
 		await files.dispose();
 	});
 
-	test("completion functions no other function or alias uses are left out of commands", async () => {
+	test("Tab completion's functions that no other function or alias uses are left out of commands", async () => {
 		bashrc(
 			[
 				"_comp_helper() { echo helper; }",
@@ -264,16 +265,19 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 				"complete -F _mycomp mytool",
 				"_used_helper() { echo used; }",
 				"wrapper() { _used_helper; }",
+				// An ordinary helper called by a computed name: no completion reaches it, so it stays.
+				"_x_helper() { echo computed; }",
+				`pick() { "_$\{1}_helper"; }`,
 				"",
 			].join("\n"),
 		);
 		const files = startupFiles();
 		const setup = await files.prepare("bash", undefined);
 
-		const result = runWith(setup, "wrapper; type -t _mycomp _comp_helper || echo left-out");
+		const result = runWith(setup, "wrapper; pick x; type -t _mycomp _comp_helper || echo left-out");
 		const lines = await setup!.explain("timeout 2 _mycomp", "bash: _mycomp: command not found\n", 127);
 
-		assert.equal(result.output, "used\nleft-out\n");
+		assert.equal(result.output, "used\ncomputed\nleft-out\n");
 		assert.match(lines[0] ?? "", /^`_mycomp` is a completion function in your interactive shell;/);
 		await files.dispose();
 	});
@@ -353,25 +357,26 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 	});
 
 	test("a name used where aliases don't apply gets a line saying what it stands for", async () => {
-		executable(join(bin, "python3"), "#!/bin/sh\necho python3\n");
-		bashrc('alias python=python3\nmkcd() { mkdir -p "$1" && cd "$1"; }\nalias deploy=\'TOKEN=abc ./deploy\'\n');
+		executable(join(bin, "test-python3"), "#!/bin/sh\necho test-python3\n");
+		// A name no system has, so the timeout fails here as it would on a machine without python.
+		bashrc('alias testpy=test-python3\nmkcd() { mkdir -p "$1" && cd "$1"; }\nalias deploy=\'TOKEN=abc ./deploy\'\n');
 		const files = startupFiles();
 		const setup = await files.prepare("bash", undefined);
 
-		const result = runWith(setup, "timeout 5 python -V");
-		const lines = await setup!.explain("timeout 5 python -V", result.output, result.status ?? 0);
+		const result = runWith(setup, "timeout 5 testpy -V");
+		const lines = await setup!.explain("timeout 5 testpy -V", result.output, result.status ?? 0);
 		const functionLines = await setup!.explain(
 			"echo x | xargs mkcd",
 			"xargs: mkcd: No such file or directory\n",
 			127,
 		);
 		const hidden = await setup!.explain("sudo deploy", "sudo: deploy: command not found\n", 127);
-		const viaSudo = await setup!.explain("sudo -n python --version", "sudo: python: command not found\n", 1);
+		const viaSudo = await setup!.explain("sudo -n testpy --version", "sudo: testpy: command not found\n", 1);
 
 		assert.equal(result.status, 127);
 		assert.match(
 			lines[0] ?? "",
-			/^`python` is an alias for `python3` in your interactive shell; .* run `python3` there instead\.$/,
+			/^`testpy` is an alias for `test-python3` in your interactive shell; .* run `test-python3` there instead\.$/,
 		);
 		assert.deepEqual(viaSudo, lines);
 		assert.match(functionLines[0] ?? "", /^`mkcd` is a function in your interactive shell;/);
