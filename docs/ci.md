@@ -141,13 +141,14 @@ The Windows cross-builds use `$HOME/.cache/cargo-xwin/v1-17` for the CRT and Win
 
 ## Release pipeline
 
-Follow the [publish-release skill](../.agents/skills/publish-release/SKILL.md) to prepare a changelog-only PR, check the exact head and merge it. Keep `main` and other protected release bases at `0.0.0`. Cut the release from the verified base after its CI passes. For example:
+Follow the [publish-release skill](../.agents/skills/publish-release/SKILL.md) to prepare a changelog-only PR, check the exact head, and merge it. Keep `main` and other protected release bases at `0.0.0`. After the release gates pass, cut the release from the verified base. For example, to cut a release from `main`, run:
 
 ```sh
-bun run scripts/cut-release.ts 0.9.10 --base main --push --yes
+bun run scripts/cut-release.ts VERSION --base main --base-sha BASE_SHA \
+  --push --yes
 ```
 
-The script stamps a detached `Release <version>` commit and pushes only its tag. Check the resulting `Publish <version>` run. Do not dispatch a second run during normal publication.
+Replace `VERSION` with the release version and `BASE_SHA` with the full `baseSha` from `merge-exact-head`. If the base moved, the script stops before creating a worktree or tag. Otherwise, the script stamps a detached `Release <version>` commit and pushes only its tag. Check the resulting `Publish <version>` run. Do not dispatch a second run during normal publication.
 
 1. `integrity` checks that the source resolves to the tag commit, the subject is `Release <tag>` and `packages/coding-agent/package.json` matches the tag. Build jobs use that verified commit.
 2. `native-artifacts` builds the native bindings. Its macOS legs also build the SQLite library the macOS archives ship (`scripts/build-macos-sqlite.sh`). `build` packs the npm tarballs and builds release archives and notes. It then checks that people who update in place from an earlier release keep a working installation. It compares the packed packages with the releases recorded in `packages/coding-agent/in-place-update/`, the newest release on npm before this one and the newest stable release on npm. The newest release is often a prerelease, while most people update from the newest stable one. The check downloads the releases from npm and fails if npm cannot be reached. `linux-binary-smoke`, `windows-binary-smoke`, `alpine-binary-smoke` and `macos-binary-smoke` test release binaries. The Windows smoke job also produces the Windows archives. The macOS smoke job runs both macOS archives from `build` on a Mac (Intel under Rosetta) and checks that `atomic storage status` reports the SQLite version pinned in `scripts/bundled-sqlite.json`.

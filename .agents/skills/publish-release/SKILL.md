@@ -46,11 +46,14 @@ At any failed check, command error, abort, timeout or ambiguous result, **stop**
 
 6. **Merge and synchronize.** Only after step 5 passes, run `bun run scripts/release/publish-release.ts merge-exact-head --version "$version" --pr "$pr_number" --head "$head_sha" --base "$base"`. This rechecks the clean worktree, release PR identity, changelog-only preparation and exact CI immediately before `gh pr merge --match-head-commit`. If already merged, it verifies the captured identity. It switches to the selected base, fetches and pulls `--ff-only`, and verifies the merged commit is reachable and clean local HEAD equals the remote base. Require its `passed` result and record `baseSha`. Stop on divergence; never reset.
 
-7. **Cut only the detached release.** Verify that the remote base still matches the synchronized SHA and there is no conflicting tag. Run exactly:
+7. **Cut only the detached release.** Check that there is no conflicting tag. Set `base_sha` to the synchronized `baseSha` from step 6. Pass that SHA to the release command:
 
    ```sh
-   bun run scripts/cut-release.ts "$version" --base "$base" --push --yes
+   bun run scripts/cut-release.ts "$version" --base "$base" \
+     --base-sha "$base_sha" --push --yes
    ```
+
+   If the remote base moved, the command stops before creating a worktree or tag.
 
    Never run `bump-version.ts` directly or move the base to the stamped commit. Read the exact remote `refs/tags/<version>` back. Require it to resolve to the release commit, subject `Release <version>`, with the synchronized SHA as sole parent, `Release-base-ref: refs/heads/<base>` and `Release-base-sha: <synchronized SHA>` trailers and matching package version. Record the full release SHA. If resuming after a tag push, only proceed with that exact proof; do not cut again. A conflicting tag blocks, even if the build would pass.
 

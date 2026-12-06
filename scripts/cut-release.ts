@@ -27,7 +27,7 @@
  * commit identity before building and publishing the release.
  *
  * Usage:
- *   bun run scripts/cut-release.ts <version> [--base <ref>] [--push] [--yes] [--allow-new]
+ *   bun run scripts/cut-release.ts <version> [--base <ref>] [--base-sha <sha>] [--push] [--yes] [--allow-new]
  *
  * Examples:
  *   bun run scripts/cut-release.ts 0.8.31
@@ -58,6 +58,7 @@ const ROOT = resolve(import.meta.dir, "..");
 interface Options {
 	version: string;
 	base: string | undefined;
+	baseSha: string | undefined;
 	push: boolean;
 	yes: boolean;
 	allowNew: boolean;
@@ -67,6 +68,7 @@ function parseArgs(): Options {
 	const argv = process.argv.slice(2);
 	let version: string | undefined;
 	let base: string | undefined;
+	let baseSha: string | undefined;
 	let push = false;
 	let yes = false;
 	let allowNew = false;
@@ -77,6 +79,10 @@ function parseArgs(): Options {
 			const candidate = argv[++i];
 			if (!candidate || candidate.startsWith("-")) fail("--base requires a canonical remote branch name.");
 			base = candidate;
+		} else if (arg === "--base-sha") {
+			const candidate = argv[++i];
+			if (!candidate || !/^[0-9a-f]{40}$/u.test(candidate)) fail("--base-sha requires a full lowercase commit SHA.");
+			baseSha = candidate;
 		} else if (arg === "--push") {
 			push = true;
 		} else if (arg === "--allow-new") {
@@ -93,10 +99,12 @@ function parseArgs(): Options {
 	}
 
 	if (!version) {
-		fail("Usage: bun run scripts/cut-release.ts <version> [--base <ref>] [--push] [--yes] [--allow-new]");
+		fail(
+			"Usage: bun run scripts/cut-release.ts <version> [--base <ref>] [--base-sha <sha>] [--push] [--yes] [--allow-new]",
+		);
 	}
 
-	return { version: version as string, base, push, yes, allowNew };
+	return { version: version as string, base, baseSha, push, yes, allowNew };
 }
 
 function fail(message: string): never {
@@ -250,7 +258,7 @@ async function preflightNpmRegistration(
 }
 
 async function main(): Promise<void> {
-	const { version, base, push, yes, allowNew } = parseArgs();
+	const { version, base, baseSha: expectedBaseSha, push, yes, allowNew } = parseArgs();
 	validateVersion(version);
 	await scrubGitEnvironment();
 
@@ -288,6 +296,11 @@ async function main(): Promise<void> {
 	const baseSha = remoteFields[0];
 	if (!baseSha || !/^[0-9a-f]{40}$/u.test(baseSha) || remoteFields[1] !== baseRef || remoteFields.length !== 2) {
 		fail(`Base ref "${baseRef}" did not resolve to exactly one immutable remote commit.`);
+	}
+	if (expectedBaseSha !== undefined && baseSha !== expectedBaseSha) {
+		fail(
+			`Remote ${baseRef} at ${baseSha} does not match the expected release base ${expectedBaseSha}. Rerun the release gates before cutting.`,
+		);
 	}
 
 	const publisher = await readPublisherAtBase(baseRef, baseSha);
