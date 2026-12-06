@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { dirname, join, posix } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterAll, test } from "vitest";
 import { parseNpmPackOutput } from "../helpers/npm-pack.js";
 import {
@@ -381,6 +382,120 @@ test(
 		split(full);
 
 		assert.deepEqual(files(incremental), files(full));
+	},
+	LAYOUT_TIMEOUT_MS,
+);
+
+test(
+	"a shared file an earlier release imports on demand still exports a name after this package's last use of it goes",
+	() => {
+		const { nodeModules } = installedLayout();
+		const build = join(dirname(nodeModules), "unused-name");
+		compiledPackage(build);
+		// A module of the CLI's startup file, which 0.10.4 imported on demand, gains an export nothing imports: a name
+		// whose last use went, as when the read tool's own renderer, the last user of formatPathRelativeToCwdOrAbsolute,
+		// goes.
+		const module = join(build, "dist", "utils", "paths.js");
+		const compiled = fs.readFileSync(module, "utf8");
+		assert.match(compiled, /^export function formatPathRelativeToCwdOrAbsolute\b/m);
+		fs.writeFileSync(
+			module,
+			compiled.replace(/^\/\/# sourceMappingURL=.*$/m, 'export const unusedNameProbe = "kept";\n$&'),
+		);
+		// A module the CLI loads imports the name and exports it again: it forwards the name, and declares nothing.
+		fs.writeFileSync(
+			join(build, "dist", "utils", "paths-forwarder.js"),
+			'import { unusedNameProbe } from "./paths.js";\nexport { unusedNameProbe };\n',
+		);
+		const cli = join(build, "dist", "cli.js");
+		fs.writeFileSync(
+			cli,
+			fs.readFileSync(cli, "utf8").replace(/^(#!.*\n)?/, '$1import "./utils/paths-forwarder.js";\n'),
+		);
+		// Every release that imported the file (0.10.4-alpha.2 and 0.10.4) recorded the same names: its name says them.
+		const recorded = "dist/_shared/p0-cli-GUFK7TPN.js";
+		for (const version of ["0.10.4-alpha.2", "0.10.4"]) {
+			const recordFile = join(build, "in-place-update", `${version}.json`);
+			const record = JSON.parse(fs.readFileSync(recordFile, "utf8")) as {
+				packages: { "@bastani/atomic": { files: Record<string, string[]> } };
+			};
+			const names = record.packages["@bastani/atomic"].files[recorded];
+			assert.ok(names?.includes("formatPathRelativeToCwdOrAbsolute"), `${version} imported ${recorded} on demand`);
+			names.push("unusedNameProbe");
+			fs.writeFileSync(recordFile, JSON.stringify(record));
+		}
+
+		const split = spawnSync(process.execPath, [join(build, "scripts", "split-dist.mjs")], { encoding: "utf8" });
+		assert.equal(split.status, 0, split.stderr);
+		// A process of those releases imports the file and finds the name, and the split writes no file of its own for it.
+		const imported = spawnSync(
+			process.execPath,
+			[
+				"--input-type=module",
+				"--eval",
+				`const file = await import(${JSON.stringify(pathToFileURL(join(build, recorded)).href)});
+				process.stdout.write(String(file.unusedNameProbe));`,
+			],
+			{ encoding: "utf8" },
+		);
+		assert.equal(imported.status, 0, imported.stderr);
+		assert.equal(imported.stdout, "kept");
+		assert.ok(!fs.existsSync(join(build, "dist", "_shared", "keep.js")));
+	},
+	LAYOUT_TIMEOUT_MS,
+);
+
+test(
+	"keeping the names of earlier releases' shared files exported changes no file while each name still has a user",
+	() => {
+		const { nodeModules } = installedLayout();
+		/** Splits `build`, giving each file of its dist by its digest, but for those earlier releases import on demand. */
+		const split = (build: string, recorded: Set<string>) => {
+			const result = spawnSync(process.execPath, [join(build, "scripts", "split-dist.mjs")], { encoding: "utf8" });
+			assert.equal(result.status, 0, result.stderr);
+			const root = join(build, "dist");
+			return Object.fromEntries(
+				fs
+					.readdirSync(root, { recursive: true })
+					.map((file) => String(file).split("\\").join("/"))
+					.filter(
+						(file) =>
+							fs.statSync(join(root, file)).isFile() && !recorded.has(`dist/${file.replace(/\.map$/, "")}`),
+					)
+					.sort()
+					.map((file) => [
+						file,
+						createHash("sha256")
+							.update(fs.readFileSync(join(root, file)))
+							.digest("hex"),
+					]),
+			);
+		};
+		const kept = join(dirname(nodeModules), "names-kept");
+		compiledPackage(kept);
+		// The same package, with records that name, of the exports of the shared files their releases import on demand,
+		// only VERSION and APP_NAME: the split asks a process which release it runs through a file exporting both.
+		const unnamed = join(dirname(nodeModules), "names-unrecorded");
+		compiledPackage(unnamed);
+		const recorded = new Set<string>();
+		const records = join(unnamed, "in-place-update");
+		for (const name of fs.readdirSync(records).filter((file) => /^\d.*\.json$/.test(file))) {
+			const record = JSON.parse(fs.readFileSync(join(records, name), "utf8")) as {
+				packages: { "@bastani/atomic"?: { lazy?: Record<string, unknown>; files?: Record<string, string[]> } };
+			};
+			const { lazy = {}, files = {} } = record.packages["@bastani/atomic"] ?? {};
+			for (const key of Object.keys(lazy)) {
+				const path = key.replace(/^@bastani\/atomic:/, "");
+				const names = files[path];
+				if (!path.startsWith("dist/_shared/") || names === undefined) continue;
+				recorded.add(path);
+				files[path] = names.filter((name) => name === "VERSION" || name === "APP_NAME");
+			}
+			fs.writeFileSync(join(records, name), JSON.stringify(record));
+		}
+		assert.ok(recorded.has("dist/_shared/p0-cli-GUFK7TPN.js"));
+
+		assert.deepEqual(split(kept, recorded), split(unnamed, recorded));
 	},
 	LAYOUT_TIMEOUT_MS,
 );
