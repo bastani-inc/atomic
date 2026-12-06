@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.10.32-alpha.1] - 2026-12-06
+
 ### Added
 
 - `TaskSupervisor.watchOwnerTasks(owner, callback, cursor?, options?)` takes `{ readOnly: true }` for a watcher that a host drains only when it reads it, such as an index of an owner's records. Such a watcher never keeps finished tasks past the retention and never calls `callback`. Without options, a watcher works as before ([#7111](https://github.com/bastani-inc/atomic/issues/7111)).

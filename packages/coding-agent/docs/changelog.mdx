@@ -10,6 +10,48 @@ description: "What's new in Atomic"
   The publish-release skill regenerates this page as part of preparing the release PR.
 */}
 
+<Update label="December 6, 2026" description="0.10.32-alpha.1">
+
+Atomic stays responsive when one session runs many subagents and background tasks, lets extensions call tools of their own MCP servers, keeps credentials out of failed-request errors, adds `atomic blockdiff` for block-level file diffs, and bundles a `technical-documentation` skill.
+
+**Breaking change:** If your TypeScript code implements `ExtensionAPI` itself, such as a test double, add the new `callMcpTool()` method. `atomic.getMcpServerContributions()` returns copies, so editing them no longer changes the session's MCP servers ([#7066](https://github.com/bastani-inc/atomic/pull/7066))
+
+**Many subagents**
+
+- **Long sessions stop piling up finished tasks.** A session keeps at most 1,024 finished background tasks, Atomic deletes the shell output files of earlier closed sessions, and task watchers apply a burst of task events in one pass, so the engine stays responsive after thousands of background commands ([#7114](https://github.com/bastani-inc/atomic/pull/7114), [#7111](https://github.com/bastani-inc/atomic/issues/7111))
+- **Finished tasks report back quickly in long sessions.** Delivering a finished task's notice no longer rereads the whole session history for every notice still waiting, so a session that runs tens of thousands of tasks keeps responding; notices still arrive once each, in order ([#7118](https://github.com/bastani-inc/atomic/pull/7118), [#7111](https://github.com/bastani-inc/atomic/issues/7111))
+- **Idle commands use less CPU.** On Linux 5.3 or later and on macOS, an idle shell command's thread sleeps until the command prints, exits, takes input, or is stopped, and otherwise wakes once a second instead of about 200 times a second. On a 4-vCPU Linux VM, 100 idle commands went from 19% of one core to 0.25% ([#7125](https://github.com/bastani-inc/atomic/pull/7125), [#7111](https://github.com/bastani-inc/atomic/issues/7111))
+- **Subagents get their shell results while their parent waits.** A subagent receives the result of a background shell it started even while its parent waits on a detached call, such as a wait on its subagents; before, those results waited until the parent's call returned ([#7131](https://github.com/bastani-inc/atomic/pull/7131), [#7111](https://github.com/bastani-inc/atomic/issues/7111))
+- **Responsive views with 100 subagents.** With 100 background subagents running, the agent panel and `/tasks` answer keys about as fast as the main chat, and a subagent's chat about as fast as with 10 subagents, because Atomic now updates only the subagents that changed ([#7120](https://github.com/bastani-inc/atomic/pull/7120))
+- **Finished subagents take less memory.** A session that launches many subagents keeps one copy of the commands its finished children offer (skills, prompt templates, and extension commands), shared by every child that offers the same ones, so each finished child it still lists takes about a third less memory ([#7108](https://github.com/bastani-inc/atomic/pull/7108))
+
+**Extensions, MCP, and SDK**
+
+- **Extensions call their own MCP servers.** `atomic.callMcpTool(server, tool, args, { signal })` calls a tool of an MCP server that the extension registers or its package declares, through the session's own connection and sign-in. `extensionAccess` in the global `mcp.json` lets an extension package installed in your user settings, named by its `packages` entry, call named servers of that file; none by default ([#7066](https://github.com/bastani-inc/atomic/pull/7066))
+- **`atomic mcp` sees package servers.** `atomic mcp list`, `login`, and `logout` include the MCP servers that installed packages declare, as a session does, and a malformed server in a package or extension is left out with a configuration error instead of failing the whole list. `atomic mcp add` takes `--oauth-scope` and repeatable `--tool-exposure TOOL=MODE` ([#7094](https://github.com/bastani-inc/atomic/pull/7094))
+- **More SDK exports.** `@bastani/atomic` exports `isSearchToolResult`, `createTodoToolDefinition`, and `TodoToolDetails` with the other built-in tool helpers ([#7040](https://github.com/bastani-inc/atomic/pull/7040))
+- **Consistent error guidance.** `agent.state.errorMessage` shows the same rate-limit or Codex sign-in guidance as the session's events, even while an extension's hook for an earlier event is still running ([#7067](https://github.com/bastani-inc/atomic/pull/7067))
+- **Read-only task watchers.** In `@bastani/atomic-natives`, `TaskSupervisor.watchOwnerTasks()` takes `{ readOnly: true }` for a watcher that a host drains only when it reads it, such as an index of an owner's records; such a watcher never keeps finished tasks past their retention ([#7123](https://github.com/bastani-inc/atomic/pull/7123))
+
+**Security**
+
+- **Credentials stay out of new error text.** When a provider request, a compaction, codemode's `models.classify()` or `models.generateImages()`, or a streamable HTTP MCP server fails, Atomic masks or removes the request's API key, credential headers, and other credential-shaped text before the error reaches your session, its saved history, or its events. Raw `provider_stream_event` chunks still carry the provider's own text, a key under 8 characters is masked only where it stands alone (and one under 4 not at all), and sessions saved by earlier versions keep the error text they stored. SDK users can do the same: `redactErrorText` on `Agent` rewrites a reply's error text, and `observeRequestAuth` on `Models` requests shows the credentials a request is sent with ([#7062](https://github.com/bastani-inc/atomic/pull/7062), [#7065](https://github.com/bastani-inc/atomic/pull/7065), [#7066](https://github.com/bastani-inc/atomic/pull/7066))
+- **minimatch 11.0.10.** Fixes a shared pattern cache that one call's options could poison ([GHSA-3924-r96c-gp9w](https://github.com/advisories/GHSA-3924-r96c-gp9w)); Atomic passes only fixed options, so it wasn't exposed ([#7058](https://github.com/bastani-inc/atomic/pull/7058))
+
+**Tools and CLI**
+
+- **`atomic blockdiff`.** Create, apply, inspect, and probe `.bdiff` files that store only the 4 KiB blocks where a file differs from a base file, for example to save and restore virtual machine disk images without copying unchanged blocks. It uses copy-on-write metadata on Linux XFS and btrfs and compares content elsewhere, and `@bastani/atomic-natives` exposes the same operations as `blockdiffCreate`, `blockdiffApply`, `blockdiffView`, `blockdiffProbe`, and `blockdiffBlockHashes` ([#7030](https://github.com/bastani-inc/atomic/pull/7030))
+- **Clearer CLI help.** `atomic --help` lists `codemode` among the default tools in its opening line and marks every tool that starts enabled with `(default)` ([#7088](https://github.com/bastani-inc/atomic/pull/7088))
+- **Windows MCP shutdown skips network shares.** When Atomic can't confirm a safe folder in time while closing an MCP server that runs over stdio, its fallback kill command runs in a local folder chosen from the paths alone, such as `C:\Windows`, instead of Atomic's own working folder, which can sit on a slow or offline network share ([#7092](https://github.com/bastani-inc/atomic/pull/7092))
+
+**Skills**
+
+- **Bundled `technical-documentation` skill.** Write, review, or audit READMEs, guides, tutorials, API references, CLI help text, and release notes: the skill checks each page against Google's developer documentation style guide, scores it out of 10, and lists the edits that fix every failed check. The model loads it when a docs task matches, or run `/skill:technical-documentation`; your own skill of that name still wins, and `/skill:technical-documentation@builtin` runs the bundled one ([#7070](https://github.com/bastani-inc/atomic/pull/7070))
+- **`skill-creator` scores triggers correctly again.** Its trigger evaluation counts a read of the skill's `skill://` address or of `SKILL.md` in another letter case on macOS, and the installed copy of a skill no longer competes with the candidate. If you optimized a skill's description with `skill-creator` since 0.10.11, run the optimization again ([#7059](https://github.com/bastani-inc/atomic/pull/7059), [#7080](https://github.com/bastani-inc/atomic/pull/7080), [#7102](https://github.com/bastani-inc/atomic/pull/7102))
+- **Bundled skills match Atomic.** The `subagent`, `research-codebase`, `create-spec`, `how`, and `teach` skills describe tools, settings, and commands as Atomic has them, and the `intercom` skill's cmux example starts a side-by-side peer session with a command cmux accepts ([#7084](https://github.com/bastani-inc/atomic/pull/7084))
+
+</Update>
+
 <Update label="December 5, 2026" description="0.10.31">
 
 Atomic keeps Intercom responsive when brokers share PostgreSQL.
