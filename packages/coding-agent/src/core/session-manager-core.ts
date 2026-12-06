@@ -220,6 +220,26 @@ async function continueFolder(directory: string, cwd: string, includeInternal: b
 		: directory;
 }
 
+/**
+ * Entries a session writes while it is set up that nothing outside the session waits on: its model and thinking
+ * level, and its name. {@link SessionManager.holdStartWrites} writes them with the next other append, such as the
+ * Intercom id the session registers under, which Intercom announces once it is saved, or when setup ends, instead of
+ * one store write each.
+ */
+function isStartEntry(entry: SessionEntry): boolean {
+	return entry.type === "model_change" || entry.type === "thinking_level_change" || entry.type === "session_info";
+}
+
+/** The start entries of one session that a {@link SessionManager.holdStartWrites} hold has not written yet. */
+interface StartWrites {
+	readonly store: SessionStore;
+	readonly sessionId: string;
+	readonly entries: SessionEntry[];
+	/** The session's stored seq and history generation when the first of `entries` was held. */
+	fromSeq: number;
+	epoch?: string | undefined;
+}
+
 async function resolveSessionStore(cwd: string): Promise<SessionStore> {
 	// Selection loads settings and tools, which depend on the completed session module.
 	return (await import("./session-storage.js")).resolveSessionStore(cwd);
@@ -562,6 +582,13 @@ export class SessionManager {
 	private historyLoad: Promise<void> | undefined;
 	/** The session this manager started, as a new session or a fork, in this process; never one it opened. */
 	private startedSessionId: string | undefined;
+	/** Start entries this manager holds in memory and has not written yet; see {@link holdStartWrites}. */
+	private startWrites: StartWrites | undefined;
+	/**
+	 * A store write of held start entries failed: they are part of the session in memory and not in the store, so every
+	 * later append rejects with this failure until the manager holds another session.
+	 */
+	private startWriteFailure: unknown;
 
 	private constructor(store: SessionStore, cwd: string, sessionDir: string, options?: NewSessionOptions) {
 		this.store = store;
@@ -722,6 +749,7 @@ export class SessionManager {
 		this.lastSeq = lastSeq;
 		this.deletedFromStore = false;
 		this.appendHalt = undefined;
+		this.startWriteFailure = undefined;
 		this.historyStartSeq = partial?.fromSeq ?? 1;
 		this.answerWindowStart = 1;
 		this.branchSettingsVouchedFrom = { model: 1, thinkingLevel: 1 };
@@ -1569,11 +1597,109 @@ export class SessionManager {
 		return (await this._appendEntries([entry], target))[0] as T;
 	}
 
+	/**
+	 * @internal Until the returned release runs, start entries (see {@link isStartEntry}) are added to the session in
+	 * memory, where every read sees them, and written with the next append of other entries, in the same store write
+	 * before those, or by the release. Every other entry is written before its append resolves, as without a hold. A
+	 * session being set up then makes one store write for its start entries instead of one each, and saves the same
+	 * entries, in the same order, with the same parents.
+	 *
+	 * A write that fails while it carries held entries stops every later append of this manager with that failure: the
+	 * session it holds then runs ahead of the store, which a reopen reads. A crash leaves the store without the entries
+	 * still held, as a crash before their appends did. A Postgres store keeps writing each append at once, through its
+	 * retries of a connection that drops; there the release does nothing.
+	 */
+	holdStartWrites(): () => Promise<void> {
+		if (this.startWrites !== undefined || this.store.descriptor.adapter === "postgres") return async () => {};
+		const hold: StartWrites = { store: this.store, sessionId: this.sessionId, entries: [], fromSeq: this.lastSeq };
+		this.startWrites = hold;
+		return () =>
+			this.runMutation(async () => {
+				if (this.startWrites !== hold) return;
+				try {
+					await this.writeStartEntries(hold, []);
+				} finally {
+					this.startWrites = undefined;
+				}
+			});
+	}
+
+	/** Whether `hold` holds entries of the session this manager holds now, in the store it writes now. */
+	private holdsCurrentSession(hold: StartWrites): boolean {
+		return hold.store === this.store && hold.sessionId === this.sessionId && !this.deletedFromStore;
+	}
+
+	/**
+	 * Writes the start entries `hold` holds, then `entries`, in one store write, and adds `entries` to the session as
+	 * {@link _appendEntries} does: the held entries are part of the session in memory already. Held entries of a
+	 * session this manager moved away from are written to that session on their own; those of a session deleted from
+	 * its store are dropped, as its appends are (#4971).
+	 */
+	private async writeStartEntries(
+		hold: StartWrites,
+		entries: readonly SessionEntry[],
+	): Promise<readonly SessionEntry[]> {
+		const held = hold.entries.splice(0);
+		if (held.length > 0 && !this.holdsCurrentSession(hold)) {
+			if (hold.store !== this.store || hold.sessionId !== this.sessionId)
+				await hold.store.append(hold.sessionId, held, {
+					expectSeq: hold.fromSeq,
+					...(hold.epoch === undefined ? {} : { epoch: hold.epoch }),
+				});
+			held.length = 0;
+		}
+		if (held.length === 0) return entries.length === 0 ? [] : this._appendEntries(entries);
+		const expectSeq = this.lastSeq;
+		let written: SessionWriteResult;
+		try {
+			written = await this.store.append(this.sessionId, [...held, ...entries], {
+				expectSeq,
+				...(this.archiveOnlyEpoch || this.historyEpoch === undefined ? {} : { epoch: this.historyEpoch }),
+			});
+		} catch (error) {
+			if (error instanceof SessionNotFoundError) {
+				this.deletedFromStore = true;
+				throw new SessionDeletedError(this.sessionId, { cause: error });
+			}
+			// The held entries are part of the session in memory and not in the store: nothing may follow them.
+			this.startWriteFailure ??= error;
+			throw error;
+		}
+		this.lastSeq = written.lastSeq;
+		const actual = written.entries ?? [...held, ...entries];
+		if (written.entries !== undefined) {
+			const stored = new Map(actual.slice(0, held.length).map((entry) => [entry.id, entry]));
+			this.fileEntries = this.fileEntries.map((entry) =>
+				entry.type === "session" ? entry : (stored.get(entry.id) ?? entry),
+			);
+			this._buildIndex();
+		}
+		this.applyAppended(actual.slice(held.length), expectSeq + held.length);
+		if (written.repaired?.length) this.historyRepairListener?.(written.repaired);
+		return actual.slice(held.length);
+	}
+
 	private async _appendEntries(
 		entries: readonly SessionEntry[],
 		target?: SessionResume,
 	): Promise<readonly SessionEntry[]> {
+		if (this.startWriteFailure !== undefined) throw this.startWriteFailure;
 		if (this.appendHalt !== undefined) throw this.appendHalt;
+		const hold = this.startWrites;
+		if (hold !== undefined) {
+			if (target === undefined && this.holdsCurrentSession(hold)) {
+				if (entries.every(isStartEntry)) {
+					if (hold.entries.length === 0) {
+						hold.fromSeq = this.lastSeq;
+						hold.epoch = this.archiveOnlyEpoch ? undefined : this.historyEpoch;
+					}
+					this.applyAppended(entries, this.lastSeq + hold.entries.length);
+					hold.entries.push(...entries);
+					return entries;
+				}
+				if (hold.entries.length > 0) return this.writeStartEntries(hold, entries);
+			} else await this.writeStartEntries(hold, []);
+		}
 		// #4971: the session was deleted from its store; that was reported once, and nothing more is saved.
 		if (this.deletedFromStore) {
 			if (target) this.restoreOpened({ resume: target }, this.sessionFile);
