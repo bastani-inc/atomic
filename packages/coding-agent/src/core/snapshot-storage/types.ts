@@ -387,6 +387,16 @@ export interface SnapshotCredentialSummary {
 	readonly source: "file" | "sdk" | "rpc";
 }
 
+/** Where a store's client-side key came from, as a refusal names it: its layer, and its flag, SDK option or setting. */
+export interface SnapshotKeySettingNames {
+	/** The layer the key came from. */
+	readonly source: SnapshotConfigSource;
+	/** The key file's setting, such as `--base-encryption-key-file` or `snapshots.encryption.keyFile`. */
+	readonly keyFile: string;
+	/** The key bytes' setting, such as `encryption.key`. */
+	readonly key: string;
+}
+
 export interface OpenSnapshotObjectStoreOptions {
 	readonly url: string;
 	/** Optional local read-through cache directory. When set, range reads and gets use verified disk cache. */
@@ -403,6 +413,8 @@ export interface OpenSnapshotObjectStoreOptions {
 	readonly s3?: S3SnapshotStorageOptions;
 	readonly gcs?: GcsSnapshotStorageOptions;
 	readonly encryption?: SnapshotEncryptionOptions;
+	/** The settings `encryption`'s key came from, as messages name them; Atomic's settings by default. */
+	readonly encryptionKeyNames?: SnapshotKeySettingNames;
 	readonly tuning?: Partial<SnapshotStorageTuning>;
 	/** Optional HTTP/HTTPS proxy override (otherwise honors HTTP_PROXY, HTTPS_PROXY, NO_PROXY). */
 	readonly proxyUrl?: string;

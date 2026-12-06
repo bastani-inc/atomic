@@ -25,6 +25,7 @@ import {
 	type SnapshotCredentialProvider,
 	type SnapshotCredentialSummary,
 	type SnapshotEncryptionOptions,
+	type SnapshotKeySettingNames,
 	type SnapshotStorageKind,
 	type SnapshotStorageTuning,
 	validateSnapshotStorageTuning,
@@ -202,6 +203,11 @@ export interface RawSnapshotSettingsInput {
 	readonly s3?: S3SnapshotStorageOptions;
 	readonly gcs?: GcsSnapshotStorageOptions;
 	readonly encryption?: SnapshotEncryptionOptions;
+	/**
+	 * Client-side encryption of the base store (`baseStorage`) with a key of its own. SDK and command-line only;
+	 * without it the base store uses `encryption`.
+	 */
+	readonly baseEncryption?: SnapshotEncryptionOptions;
 	readonly tuning?: Partial<SnapshotStorageTuning>;
 	readonly [extra: string]: unknown;
 }
@@ -275,6 +281,12 @@ export interface ResolvedSnapshotStorageConfig {
 	readonly s3?: S3SnapshotStorageOptions;
 	readonly gcs?: GcsSnapshotStorageOptions;
 	readonly encryption?: SnapshotEncryptionOptions;
+	/** The base store's own encryption; none when it uses `encryption`. */
+	readonly baseEncryption?: SnapshotEncryptionOptions;
+	/** The settings `encryption`'s key came from, as messages name them; Atomic's settings when unset. */
+	readonly encryptionKeyNames?: SnapshotKeySettingNames;
+	/** The settings `baseEncryption`'s key came from, as messages name them. */
+	readonly baseEncryptionKeyNames?: SnapshotKeySettingNames;
 }
 
 /** A local path from snapshot settings, as Atomic finds it: `~` is the home folder, and a relative path is under `cwd`. */
@@ -731,7 +743,92 @@ export function resolveSnapshotStorageConfig(
 		s3: pick("s3").value as S3SnapshotStorageOptions | undefined,
 		gcs: pick("gcs").value as GcsSnapshotStorageOptions | undefined,
 		encryption: resolveEncryption(pick("encryption"), env),
+		...keyNames(encryptionSource(pick("encryption").source), "encryption"),
+		...resolveBaseEncryption(layers, baseStoragePicked.value, env),
 	};
+}
+
+/**
+ * The base store's own encryption, from the SDK, RPC or a command-line flag (never a settings file or the environment):
+ * a key file or key bytes for client-side encryption. It needs a base store to apply to, and refuses a key in
+ * `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY` beside it, which would leave unclear which key the caller meant.
+ */
+function resolveBaseEncryption(
+	layers: readonly {
+		readonly source: Exclude<SnapshotSettingLayer, "default">;
+		readonly data: RawSnapshotSettingsInput | undefined;
+	}[],
+	baseStorage: string | undefined,
+	env: NodeJS.ProcessEnv,
+): { readonly baseEncryption?: SnapshotEncryptionOptions } {
+	const layer = layers.find(
+		(found) => (found.source === "sdk" || found.source === "cli") && found.data?.baseEncryption !== undefined,
+	);
+	if (layer === undefined) return {};
+	const source: SnapshotConfigSource = layer.source;
+	const field = layer.source === "cli" ? "--base-encryption-key-file" : "baseEncryption";
+	const refuse = (summary: string, hint: string): never => {
+		throw new SnapshotConfigError({ code: "invalid-setting", source, field, summary, hint });
+	};
+	if (baseStorage === undefined) {
+		refuse(
+			`${field} is set, but there is no base store for it: prepared bases are in snapshots.storage, under its key`,
+			"Pass the base store with --base-storage (snapshots.baseStorage), or leave the base key out.",
+		);
+	}
+	if (env[SNAPSHOT_ENCRYPTION_KEY_ENV]?.trim()) {
+		refuse(
+			`Both ${field} and ${SNAPSHOT_ENCRYPTION_KEY_ENV} are set, so it isn't clear which keys to use`,
+			`Pass keys one way only: in files (--encryption-key-file, --base-encryption-key-file) or in ${SNAPSHOT_ENCRYPTION_KEY_ENV}, not both.`,
+		);
+	}
+	const encryption = layer.data!.baseEncryption as Partial<SnapshotEncryptionOptions> | null;
+	const hasKeyFile = typeof encryption?.keyFile === "string" && encryption.keyFile.trim() !== "";
+	if (
+		encryption === null ||
+		encryption.mode !== "aes-256-gcm" ||
+		(!hasKeyFile && !(encryption.key instanceof Uint8Array))
+	) {
+		return refuse(
+			`${field} must be client-side encryption ("aes-256-gcm") with a key file or the key's bytes`,
+			'Pass { mode: "aes-256-gcm", keyFile } or { mode: "aes-256-gcm", key }, or leave the base key out.',
+		);
+	}
+	if (encryption.key instanceof Uint8Array) assertSnapshotEncryptionKey(encryption.key, source, field);
+	return {
+		baseEncryption: {
+			mode: "aes-256-gcm",
+			...(encryption.key !== undefined ? { key: encryption.key } : {}),
+			...(hasKeyFile ? { keyFile: encryption.keyFile } : {}),
+		},
+		...keyNames(layer.source, "baseEncryption"),
+	};
+}
+
+/**
+ * The settings a store's client-side key came from, as messages name them: a flag, or an SDK option. Settings files
+ * and the environment use Atomic's own names, so none are given for them.
+ */
+/** The layer a store's key came from: with no `encryption` set, the environment's key is the only one. */
+function encryptionSource(layer: SnapshotSettingLayer): SnapshotConfigSource {
+	return layer === "default" ? "env" : layer;
+}
+
+function keyNames(
+	source: SnapshotConfigSource,
+	option: "encryption" | "baseEncryption",
+): {
+	readonly encryptionKeyNames?: SnapshotKeySettingNames;
+	readonly baseEncryptionKeyNames?: SnapshotKeySettingNames;
+} {
+	const flag = option === "encryption" ? "--encryption-key-file" : "--base-encryption-key-file";
+	const names: SnapshotKeySettingNames =
+		source === "cli"
+			? { source, keyFile: flag, key: flag }
+			: source === "sdk" || source === "rpc"
+				? { source, keyFile: `${option}.keyFile`, key: `${option}.key` }
+				: { source, keyFile: "snapshots.encryption.keyFile", key: "snapshots.encryption.key" };
+	return option === "encryption" ? { encryptionKeyNames: names } : { baseEncryptionKeyNames: names };
 }
 
 /**
@@ -858,6 +955,20 @@ function resolveEncryption(
 			"Set snapshots.encryption.keyFile to the path of a mode-0600 file holding a 32-byte key.",
 		);
 	}
+	// A key file from the SDK, RPC or a flag ranks above the environment, but the key in the environment is the one
+	// that would be read: either could be meant, so neither is used.
+	if (
+		(picked.source === "rpc" || picked.source === "sdk" || picked.source === "cli") &&
+		encryption.keyFile !== undefined &&
+		envKey !== undefined
+	) {
+		const field = picked.source === "cli" ? "--encryption-key-file" : "encryption.keyFile";
+		return refuse(
+			field,
+			`Both ${field} and ${SNAPSHOT_ENCRYPTION_KEY_ENV} are set, so it isn't clear which key to use`,
+			`Pass keys one way only: in a key file (${field}) or in ${SNAPSHOT_ENCRYPTION_KEY_ENV}, not both.`,
+		);
+	}
 	if (encryption.key !== undefined) {
 		if (!(encryption.key instanceof Uint8Array)) {
 			return refuse(
@@ -897,6 +1008,7 @@ export function toOpenSnapshotObjectStoreOptions(
 		...(config.s3 !== undefined ? { s3: config.s3 } : {}),
 		...(config.gcs !== undefined ? { gcs: config.gcs } : {}),
 		...(config.encryption !== undefined ? { encryption: config.encryption } : {}),
+		...(config.encryptionKeyNames !== undefined ? { encryptionKeyNames: config.encryptionKeyNames } : {}),
 		tuning: config.tuning,
 		...(env !== undefined ? { env } : {}),
 	};
@@ -918,7 +1030,19 @@ export function toOpenSnapshotBaseStoreOptions(
 		...(config.azure !== undefined ? { azure: config.azure } : {}),
 		...(config.s3 !== undefined ? { s3: config.s3 } : {}),
 		...(config.gcs !== undefined ? { gcs: config.gcs } : {}),
-		...(config.encryption !== undefined ? { encryption: config.encryption } : {}),
+		...(config.baseEncryption !== undefined
+			? {
+					encryption: config.baseEncryption,
+					...(config.baseEncryptionKeyNames !== undefined
+						? { encryptionKeyNames: config.baseEncryptionKeyNames }
+						: {}),
+				}
+			: config.encryption !== undefined
+				? {
+						encryption: config.encryption,
+						...(config.encryptionKeyNames !== undefined ? { encryptionKeyNames: config.encryptionKeyNames } : {}),
+					}
+				: {}),
 		tuning: config.tuning,
 		...(env !== undefined ? { env } : {}),
 	};
