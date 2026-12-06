@@ -1,7 +1,7 @@
 /**
  * A send to a recipient whose engine stops answering past the receipt window (#7111). Its sender is told the outcome
- * is unknown, not that the message was not delivered; the message is then saved once, and a later send from the same
- * sender after it.
+ * is unknown, not that the message was not delivered; the message is then received and acknowledged once, and a later
+ * send from the same sender after it.
  */
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
@@ -63,7 +63,10 @@ afterAll(async () => {
 	removeTestDirectory(agentDir, { retries: 5, retryDelayMs: 100 });
 });
 
-/** The recipient process, with every JSON line it printed so far, and a wait for the next one that matches. */
+/**
+ * The recipient process, with every JSON line it printed so far, and a wait for the next one that matches. The wait
+ * fails as soon as the process has ended, by exit or signal, with all it printed read.
+ */
 function recipientProcess() {
 	const child = spawn(process.execPath, [getJitiCliPath(extensionDir), RECIPIENT, "recipient"], {
 		env: { ...process.env, ATOMIC_CODING_AGENT_DIR: agentDir },
@@ -73,16 +76,29 @@ function recipientProcess() {
 	const lines: Record<string, string>[] = [];
 	const waiters: Array<() => void> = [];
 	let buffered = "";
+	let ended: string | undefined;
+	const wake = () => {
+		for (const waiter of waiters.splice(0)) waiter();
+	};
 	child.stdout!.on("data", (chunk: Buffer) => {
 		buffered += chunk.toString();
 		const complete = buffered.split("\n");
 		buffered = complete.pop()!;
 		for (const line of complete) if (line.startsWith("{")) lines.push(JSON.parse(line) as Record<string, string>);
-		for (const waiter of waiters.splice(0)) waiter();
+		wake();
+	});
+	// "close" comes after the process exited or was killed and its output was read.
+	child.once("close", (code, signal) => {
+		ended = `the recipient process ended (exit code ${code}, signal ${signal})`;
+		wake();
+	});
+	child.once("error", (error) => {
+		ended = `the recipient process failed: ${error.message}`;
+		wake();
 	});
 	const until = async (done: () => boolean): Promise<void> => {
 		while (!done()) {
-			if (child.exitCode !== null) throw new Error("the recipient process ended");
+			if (ended !== undefined) throw new Error(ended);
 			await new Promise<void>((resolveLine) => waiters.push(resolveLine));
 		}
 	};
@@ -90,7 +106,7 @@ function recipientProcess() {
 }
 
 test.skipIf(process.platform === "win32")(
-	"a send to a recipient whose engine stops past the receipt window has an unknown outcome, then is saved once and in order (#7111)",
+	"a send to a recipient whose engine stops past the receipt window has an unknown outcome, then is received and acknowledged once and in order (#7111)",
 	async () => {
 		await startBroker();
 		const sender = new IntercomClient();
@@ -100,7 +116,7 @@ test.skipIf(process.platform === "win32")(
 		await recipient.until(() => recipient.lines.some((line) => line.ready));
 		const recipientId = recipient.lines.find((line) => line.ready)!.ready!;
 		try {
-			// The recipient's engine stops answering: it reads nothing, saves nothing and reports no progress.
+			// The recipient's engine stops answering: it reads nothing, acknowledges nothing and reports no progress.
 			recipient.child.kill("SIGSTOP");
 			const first = await sender.send(recipientId, { text: "first" });
 			assert.equal(first.delivered, false);

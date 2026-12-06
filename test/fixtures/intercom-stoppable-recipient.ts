@@ -1,7 +1,8 @@
 /**
  * An Intercom recipient in its own process, which a test can stop and continue as an engine whose main thread is
  * blocked (#7111). Usage: `<jiti> intercom-stoppable-recipient.ts <name>`. Prints `{ "ready": <session id> }` once
- * registered, then `{ "arrived": <message id>, "text": <text> }` for each message it receives, which it saves at once.
+ * registered, then `{ "arrived": <message id>, "text": <text> }` for each message it receives, which it then
+ * acknowledges as received at once. It saves nothing.
  */
 import { IntercomClient } from "../../packages/intercom/broker/client.js";
 import type { Message, SessionInfo } from "../../packages/intercom/types.js";
