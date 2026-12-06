@@ -80,12 +80,18 @@ const fstatAsync = promisify(fstatCallback);
  * feature flags never drift across `xfsprogs` versions (e.g. 6.6 vs 6.12+ defaults) and match
  * host superblock allowlists:
  * `crc=1, finobt=1, reflink=1, rmapbt=0, bigtime=1, inobtcount=1, sparse=1, nrext64=0, bsize=4096,
- * internal log, no realtime, no quotas`.
+ * sectsize=4096, internal log, no realtime, no quotas`.
+ *
+ * 4 KiB sectors let a mount helper attach the image to a loop device with 4 KiB logical blocks and direct I/O, so
+ * writes don't pile up in the backing file's page cache. A file's default is 512-byte sectors, which images made
+ * before keep: they still restore, since a restore never formats an image.
  */
 export const PINNED_XFS_MKFS_ARGS = [
 	"-f",
 	"-q",
 	"-b",
+	"size=4096",
+	"-s",
 	"size=4096",
 	"-m",
 	"crc=1,finobt=1,reflink=1,rmapbt=0,bigtime=1,inobtcount=1",
@@ -1793,6 +1799,8 @@ async function resolveLinuxMkfsXfsArgs(signal?: AbortSignal): Promise<readonly s
 					"-f",
 					"-q",
 					"-b",
+					"size=4096",
+					"-s",
 					"size=4096",
 					"-m",
 					"crc=1,finobt=1,reflink=1,rmapbt=0,bigtime=1,inobtcount=1",
