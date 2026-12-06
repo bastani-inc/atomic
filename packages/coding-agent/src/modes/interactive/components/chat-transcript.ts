@@ -660,6 +660,8 @@ export interface HostScrollDecorations {
 	readonly pins: readonly { readonly row: number; readonly offset: number; readonly line: string }[];
 	/** The jump to the latest row, drawn while the reader is above the end. */
 	readonly away: readonly string[];
+	/** Rows that start a message (an OSC 133 mark), where the previous and next prompt keys stop. */
+	readonly marks: readonly number[];
 	readonly scrollbar?: { readonly mode: "always" | "auto"; readonly thumb: string; readonly track: string };
 }
 
@@ -721,7 +723,7 @@ export class ScrollableComponentViewport implements Component {
 	private hostOwned = false;
 	private hostRequest: { readonly row: number } | { readonly end: true } | undefined;
 	private hostRequestVersion = 0;
-	private hostDecorations: HostScrollDecorations = { pins: [], away: [] };
+	private hostDecorations: HostScrollDecorations = { pins: [], away: [], marks: [] };
 	/** The rows the last render for the host drew, as rendered and as sent, so the next one redoes only what changed. */
 	private hostRows: { readonly raw: readonly string[]; readonly sent: readonly string[] } = { raw: [], sent: [] };
 	/** What the last render for the host read of its prompt rows: each row's text, and each text's pinned look. */
@@ -1198,9 +1200,15 @@ export class ScrollableComponentViewport implements Component {
 		this.clampScroll();
 		this.lastPaint = { start: 0, pinRows: 0, contentRows: lineCount, rows: lineCount, lineCount };
 		const rows = this.renderVisibleRows(componentRows, 0, lineCount);
+		const marks: number[] = [];
+		for (let row = 0; row < rows.length; row++) {
+			const line = rows[row]!;
+			if (line.startsWith("\x1b]133;A") && OSC133_PROMPT_START.test(line)) marks.push(row);
+		}
 		this.hostDecorations = {
 			pins: this.pinsOf(rows, contentWidth),
 			away: this.visibleRows > 1 ? (this.options.followIndicator?.render(width).slice(0, 1) ?? []) : [],
+			marks,
 			...(scrollbar === "hidden" ? {} : { scrollbar: { mode: scrollbar, ...this.scrollbarCells() } }),
 		};
 		this.options.observeFollowing?.(this.scrollFromBottom === 0);

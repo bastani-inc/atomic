@@ -20,6 +20,7 @@ import { EngineCustomUiService } from "../../packages/coding-agent/src/modes/int
 import {
 	HeldViewport,
 	type HostViewportFrame,
+	markRowKey,
 	pinnedRowKey,
 } from "../../packages/coding-agent/src/modes/interactive-engine/host-viewport.ts";
 import {
@@ -107,10 +108,16 @@ function drawnByHost(
 	const body = view.render(WIDTH);
 	const decorations = view.decorationsForHost();
 	const keys = body.map((_, row) => `k${row}`);
-	const lines = [...body, ...decorations.pins.map((pin) => pin.line), ...decorations.away];
+	const lines = [
+		...body,
+		...decorations.pins.map((pin) => pin.line),
+		...decorations.marks.map(() => ""),
+		...decorations.away,
+	];
 	const rowKeys = [
 		...keys,
 		...decorations.pins.map((pin) => pinnedRowKey(keys[pin.row]!, pin.offset)),
+		...decorations.marks.map((row) => markRowKey(keys[row]!)),
 		...decorations.away.map(() => ""),
 	];
 	const spec: HostViewportFrame = {
@@ -125,12 +132,49 @@ function drawnByHost(
 	};
 	const held = new HeldViewport(() => 5_000);
 	held.frame(lines, rowKeys, spec, height);
-	return held.paint(height, WIDTH).lines;
+	return { lines: held.paint(height, WIDTH).lines, held };
 }
 
 const trimmed = (lines: readonly string[]) => lines.map((line) => line.trimEnd());
 
 describe("a subagent chat the host scrolls", () => {
+	test("the previous and next prompt keys stop where the chat's own viewport stops, for any rows and position", () => {
+		let moved = 0;
+		for (let seed = 1; seed <= 300; seed++) {
+			const next = random(seed);
+			const rows = stack(next).map((row) =>
+				// Replies start a message too: a mark the prompt keys stop at that pins nothing.
+				row.startsWith("row") && next() < 0.1 ? `\x1b]133;A\x07${row}` : row,
+			);
+			const height = 3 + Math.floor(next() * 10);
+			const fromBottom = Math.floor(next() * (rows.length + 2));
+			for (const [key, move] of [
+				["\x1b[1;5A", "previousMark"],
+				["\x1b[1;5B", "nextMark"],
+			] as const) {
+				const before = drawnByEngine(rows, height, fromBottom, "hidden");
+				const view = viewport(rows, "hidden", () => 5_000);
+				view.setVisibleRows(height);
+				view.render(WIDTH);
+				view.scrollToBottom();
+				view.scrollBy(-fromBottom);
+				view.render(WIDTH);
+				view.handleInput(key);
+				const engine = view.render(WIDTH);
+				const following = before.top >= Math.max(0, rows.length - height);
+				const { held } = drawnByHost(rows, height, before.top, following, "hidden");
+				assert.equal(held.move(move, height), true, "the host makes the move");
+				assert.deepEqual(
+					trimmed(held.paint(height, WIDTH).lines),
+					trimmed(engine),
+					`seed ${seed}, ${rows.length} rows, height ${height}, top ${before.top}, ${move}`,
+				);
+				if (view.firstVisibleRow() !== before.top) moved++;
+			}
+		}
+		assert.ok(moved >= 150, `${moved} moves went somewhere`);
+	});
+
 	test("the host draws what the chat's own viewport draws at the same row, for any rows, height and position", () => {
 		let cases = 0;
 		let pinned = 0;
@@ -144,7 +188,7 @@ describe("a subagent chat the host scrolls", () => {
 			for (const scrollbar of ["hidden", "always"] as const) {
 				const engine = drawnByEngine(rows, height, fromBottom, scrollbar);
 				const following = engine.top >= Math.max(0, rows.length - height);
-				const host = drawnByHost(rows, height, engine.top, following, scrollbar);
+				const host = drawnByHost(rows, height, engine.top, following, scrollbar).lines;
 				assert.deepEqual(
 					trimmed(host),
 					trimmed(engine.lines),
@@ -445,7 +489,7 @@ describe("a subagent chat the host scrolls, between the engine and the host", ()
 		}
 	});
 
-	test("a prompt jump goes to the engine, which asks the host to show that prompt at the top", async () => {
+	test("the previous prompt key is answered on the host, at the prompt the engine's viewport would show", async () => {
 		const source = transcriptOnlySource({
 			readTaskTranscript: () => ({ ok: true, value: { messages: messages(0, 40) } }),
 			followTaskTranscript: () => undefined,
@@ -453,12 +497,11 @@ describe("a subagent chat the host scrolls, between the engine and the host", ()
 		const p = await chatPipe(source);
 		try {
 			await p.key(PREVIOUS_PROMPT);
-			assert.equal(sentKeys(p).length, 1, "the jump is the engine's");
 			assert.deepEqual(p.paint(), await drawnByEngineAfter(source, [PREVIOUS_PROMPT]));
-			// The host keeps the position it was asked for: page keys go on from it, on the host.
+			await p.key(PREVIOUS_PROMPT);
 			await p.key(PAGE_UP);
-			assert.equal(sentKeys(p).length, 1);
-			assert.deepEqual(p.paint(), await drawnByEngineAfter(source, [PREVIOUS_PROMPT, PAGE_UP]));
+			assert.equal(sentKeys(p).length, 0, "no key went to the engine");
+			assert.deepEqual(p.paint(), await drawnByEngineAfter(source, [PREVIOUS_PROMPT, PREVIOUS_PROMPT, PAGE_UP]));
 		} finally {
 			p.dispose();
 		}

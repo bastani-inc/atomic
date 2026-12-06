@@ -64,6 +64,7 @@ import {
 	type HostViewportRequest,
 	type HostViewportSpec,
 	type HostViewportState,
+	markRowKey,
 	pinnedRowKey,
 } from "../../interactive-engine/host-viewport.ts";
 import type { TranscriptFrameLayout } from "../../interactive-engine/transcript-frame-layout.ts";
@@ -1091,6 +1092,7 @@ export class TaskAgentTranscriptPage implements TaskTranscriptPage {
 		const keys = this.chat.bodyRowKeys(body.length);
 		const decorations = this.chat.bodyHostDecorations();
 		const pins = decorations.pins.filter((pin) => keys[pin.row]);
+		const marks = decorations.marks.filter((row) => keys[row]);
 		const request = this.chat.takeBodyHostRequest();
 		if (request !== undefined) {
 			const top = request.row === undefined ? undefined : keyAtOrNear(keys, request.row);
@@ -1108,11 +1110,14 @@ export class TaskAgentTranscriptPage implements TaskTranscriptPage {
 			pageDown: page("pageDown"),
 			top: ["tui.altScreen.top"],
 			bottom: ["tui.altScreen.bottom", TRANSCRIPT_JUMP_TO_END_URL],
+			previousMark: ["tui.altScreen.previousPrompt"],
+			nextMark: ["tui.altScreen.nextPrompt"],
 		};
 		this.hostView = {
 			keys: [
 				...keys,
 				...pins.map((pin) => pinnedRowKey(keys[pin.row]!, pin.offset)),
+				...marks.map((row) => markRowKey(keys[row]!)),
 				...decorations.away.map(() => ""),
 				...foot.map(() => ""),
 			],
@@ -1132,7 +1137,7 @@ export class TaskAgentTranscriptPage implements TaskTranscriptPage {
 				...(this.hostRequest === undefined ? {} : { request: this.hostRequest }),
 			},
 		};
-		return [...body, ...pins.map((pin) => pin.line), ...decorations.away, ...foot];
+		return [...body, ...pins.map((pin) => pin.line), ...marks.map(() => ""), ...decorations.away, ...foot];
 	}
 
 	/** What the screen that scrolls the transcript may do with the last frame, or undefined while the engine scrolls it. */

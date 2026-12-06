@@ -39,6 +39,14 @@ function parsePinnedRowKey(key: string): { readonly item: string; readonly offse
 	return match === null || !Number.isSafeInteger(offset) ? undefined : { item: match[2]!, offset };
 }
 
+/** Starts the key of a row that marks where an item starts a section the reader can jump between (a message). */
+export const MARK_ROW_PREFIX = "\u0004";
+
+/** The key of a row that marks item `itemKey` as a place the previous and next mark moves stop at. Its text is unused. */
+export function markRowKey(itemKey: string): string {
+	return `${MARK_ROW_PREFIX}${itemKey}`;
+}
+
 /** How the component's rows split into the rows the host scrolls and the rows it keeps in place. */
 export interface HostViewportShape {
 	/** Rows at the top of the frame drawn above the scrolled rows. */
@@ -80,6 +88,8 @@ export interface ViewDocument {
 	readonly away: readonly number[];
 	/** Pinned rows, by their item's first body row. */
 	readonly pins: readonly ViewPin[];
+	/** First body rows of the marked items, in order. */
+	readonly marks: readonly number[];
 	/** Frame rows of the body, in order, without the rows that draw an item selected. */
 	readonly body: readonly number[];
 	readonly items: readonly ViewItem[];
@@ -108,6 +118,7 @@ export function viewDocument(
 	const items: ViewItem[] = [];
 	const selected = new Map<string, number[]>();
 	const pinned: { readonly item: string; readonly offset: number; readonly row: number }[] = [];
+	const marked: string[] = [];
 	let run: { key: string; first: number; count: number } | undefined;
 	const close = () => {
 		if (run && run.key !== "") items.push({ ...run });
@@ -118,6 +129,10 @@ export function viewDocument(
 		const pin = key.startsWith(PINNED_ROW_PREFIX) ? parsePinnedRowKey(key) : undefined;
 		if (pin !== undefined) {
 			pinned.push({ ...pin, row });
+			continue;
+		}
+		if (key.startsWith(MARK_ROW_PREFIX) && key.length > MARK_ROW_PREFIX.length) {
+			marked.push(key.slice(MARK_ROW_PREFIX.length));
 			continue;
 		}
 		if (key.startsWith(SELECTED_ROW_PREFIX)) {
@@ -146,6 +161,14 @@ export function viewDocument(
 		if (index !== undefined) pins.push({ first: withSelected[index]!.first, offset: pin.offset, row: pin.row });
 	}
 	pins.sort((left, right) => left.first - right.first);
+	const marks = [
+		...new Set(
+			marked.flatMap((item) => {
+				const index = itemAt.get(item);
+				return index === undefined ? [] : [withSelected[index]!.first];
+			}),
+		),
+	].sort((left, right) => left - right);
 	return {
 		lines,
 		rowKeys,
@@ -153,6 +176,7 @@ export function viewDocument(
 		foot: Array.from({ length: foot }, (_, row) => lines.length - foot + row),
 		away: Array.from({ length: away }, (_, row) => bodyEnd + row),
 		pins,
+		marks,
 		body,
 		items: withSelected,
 		itemAt,
@@ -226,6 +250,8 @@ export type HostViewportMove =
 	| "pageDown"
 	| "top"
 	| "bottom"
+	| "previousMark"
+	| "nextMark"
 	| "cursorUp"
 	| "cursorDown"
 	| "cursorPageUp"
@@ -283,6 +309,15 @@ export function moveHostViewport(
 			return ends.before ? undefined : scrollBy(-top);
 		case "bottom":
 			return ends.after ? undefined : scrollBy(last - top);
+		case "previousMark":
+		case "nextMark": {
+			// The nearest mark above or below the top row; with none there, the move goes nowhere.
+			const target =
+				move === "previousMark"
+					? document.marks.findLast((row) => row < top)
+					: document.marks.find((row) => row > top);
+			return target === undefined ? { ...position, top } : scrollBy(target - top);
+		}
 		default:
 			return moveCursor(document, { ...position, top }, shown, move, ends);
 	}
@@ -299,7 +334,16 @@ function moveCursor(
 	shown: number,
 	move: Exclude<
 		HostViewportMove,
-		"lineUp" | "lineDown" | "halfPageUp" | "halfPageDown" | "pageUp" | "pageDown" | "top" | "bottom"
+		| "lineUp"
+		| "lineDown"
+		| "halfPageUp"
+		| "halfPageDown"
+		| "pageUp"
+		| "pageDown"
+		| "top"
+		| "bottom"
+		| "previousMark"
+		| "nextMark"
 	>,
 	ends: HostViewportEnds,
 ): ViewportPosition | undefined {
@@ -528,6 +572,8 @@ const MOVES: readonly HostViewportMove[] = [
 	"pageDown",
 	"top",
 	"bottom",
+	"previousMark",
+	"nextMark",
 	"cursorUp",
 	"cursorDown",
 	"cursorPageUp",
