@@ -105,8 +105,8 @@ function parseSecretScanValues(path: string, bytes: Buffer): readonly Buffer[] {
 	if (values.length > MAX_SECRET_VALUES) {
 		throw invalidSecretsFile(path, `it lists more than ${MAX_SECRET_VALUES} values`);
 	}
-	const unique = new Map<string, Buffer>();
-	values.forEach((value, index) => {
+	// Every entry is kept, duplicates too, so a refusal's value number is the entry's position in the file.
+	return values.map((value, index) => {
 		if (typeof value !== "string" || value.length === 0) {
 			throw invalidSecretsFile(path, `value #${index + 1} is not a non-empty string`);
 		}
@@ -120,9 +120,8 @@ function parseSecretScanValues(path: string, bytes: Buffer): readonly Buffer[] {
 		if (bytesOfValue.length > MAX_SECRET_VALUE_BYTES) {
 			throw invalidSecretsFile(path, `value #${index + 1} is longer than ${MAX_SECRET_VALUE_BYTES} bytes`);
 		}
-		if (!unique.has(value)) unique.set(value, bytesOfValue);
+		return bytesOfValue;
 	});
-	return [...unique.values()];
 }
 
 /** Where the bytes to scan come from: the checkpoint descriptor (read with pread, never reopened) or an image file. */
