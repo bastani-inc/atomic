@@ -372,6 +372,99 @@ describe("repeated tool failure note", () => {
 		]);
 	});
 
+	it("compares each earlier failure with the call that issued it when a provider reuses a call ID", () => {
+		const first: AgentToolCall = { type: "toolCall", id: "reused", name: "t", arguments: { v: 1 } };
+		const second: AgentToolCall = { type: "toolCall", id: "reused", name: "t", arguments: { v: 2 } };
+		const messages: AgentMessage[] = [
+			assistant([first]),
+			toolResult(first, "boom", true),
+			assistant([second]),
+			toolResult(second, "boom", true),
+		];
+
+		expect(countRepeatedFailures(messages, { ...first, id: "now" }, "boom")).toBe(2);
+		expect(countRepeatedFailures(messages, { ...second, id: "now" }, "boom")).toBe(2);
+	});
+
+	it("matches nothing, and throws nothing, for arguments that can't be serialized", () => {
+		const circular: Record<string, unknown> = { v: 1 };
+		circular.self = circular;
+		const throwing = Object.defineProperty({}, "v", {
+			enumerable: true,
+			get() {
+				throw new Error("getter failed");
+			},
+		});
+		for (const args of [{ v: 1n }, circular, throwing]) {
+			const call = { type: "toolCall", id: "c", name: "t", arguments: args } as unknown as AgentToolCall;
+			const messages: AgentMessage[] = [assistant([call]), toolResult(call, "boom", true)];
+			expect(countRepeatedFailures(messages, { ...call, id: "now" }, "boom")).toBe(1);
+			const plain: AgentToolCall = { type: "toolCall", id: "now", name: "t", arguments: { v: 1 } };
+			expect(countRepeatedFailures(messages, plain, "boom")).toBe(1);
+		}
+	});
+
+	it("keeps running the other calls of a response when a failed call's arguments can't be serialized", async () => {
+		let echoed = 0;
+		const tools: AgentTool<any>[] = [
+			{
+				name: "custom",
+				label: "Custom",
+				description: "Custom",
+				parameters: valueSchema,
+				async execute() {
+					throw new Error("custom failed");
+				},
+			},
+			{
+				name: "echo",
+				label: "Echo",
+				description: "Echo",
+				parameters: valueSchema,
+				async execute() {
+					echoed++;
+					return { content: [{ type: "text", text: "echoed" }], details: {} };
+				},
+			},
+		];
+		const bigintCall = (id: string) =>
+			({ type: "toolCall", id, name: "custom", arguments: { value: 1n } }) as unknown as AgentToolCall;
+		const responses = [
+			assistant([bigintCall("b1")]),
+			assistant([bigintCall("b2"), { type: "toolCall", id: "e1", name: "echo", arguments: { value: "hi" } }]),
+			assistant([]),
+		];
+		let response = 0;
+		const streamFn = () => {
+			const stream = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const message = responses[response++];
+				stream.push({ type: "done", reason: message.stopReason === "toolUse" ? "toolUse" : "stop", message });
+			});
+			return stream;
+		};
+		const stream = agentLoop(
+			[{ role: "user", content: "go", timestamp: 0 }],
+			{ messages: [], tools },
+			{ model, convertToLlm },
+			undefined,
+			streamFn,
+		);
+		for await (const _event of stream) {
+			// drain
+		}
+		const results = (await stream.result()).filter(
+			(message): message is ToolResultMessage => message.role === "toolResult",
+		);
+
+		expect(results.map((result) => [result.toolCallId, result.isError, texts(result).length])).toEqual([
+			["b1", true, 1],
+			["b2", true, 1],
+			["e1", false, 1],
+		]);
+		expect(echoed).toBe(1);
+	});
+
 	it("caps the count at the window plus the failing call", () => {
 		const messages: AgentMessage[] = [];
 		for (let index = 0; index < 200; index++) {

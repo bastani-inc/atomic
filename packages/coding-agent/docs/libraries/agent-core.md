@@ -492,7 +492,7 @@ The wording depends on where the call failed:
 
 The line never stops a call from running. The loop prepares, validates and runs every call as usual, and adds the line only to a failure that has already happened, so polling a server until it starts keeps working. The rules that decide what counts:
 
-- **Arguments:** compared as JSON with object keys sorted, so `{ "a": 1, "b": 2 }` and `{ "b": 2, "a": 1 }` match.
+- **Arguments:** compared as JSON with object keys sorted, so `{ "a": 1, "b": 2 }` and `{ "b": 2, "a": 1 }` match. Each earlier result is compared with the call that issued it, even when a provider reuses a call ID. Arguments that can't be serialized as JSON, such as a `BigInt`, never match, so their failures get no line.
 - **Error text:** the result's text parts, without an earlier repeated-failure line.
 - **Window:** the transcript's latest 64 tool results, so the count continues across turns and after a session resumes.
 - **Not counted:** calls in the same assistant message, aborted calls, and calls made through `runToolCall()`.
