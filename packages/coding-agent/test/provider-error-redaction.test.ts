@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Api, Model, Provider } from "@bastani/atomic-ai";
 import { type AssistantMessage, createAssistantMessageEventStream } from "@bastani/atomic-ai/compat";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
-import { writeFileEnsuringDir } from "../../../test/helpers/runtime.js";
+import { removeTempDirectory, writeFileEnsuringDir } from "../../../test/helpers/runtime.js";
 import type { AgentSession } from "../src/core/agent-session.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
@@ -86,11 +86,12 @@ describe("provider error text never shows the request's credentials (#7062)", ()
 		tempDir = mkdtempSync(join(tmpdir(), "atomic-provider-error-redaction-"));
 	});
 
-	afterEach(() => {
-		session?.dispose();
+	afterEach(async () => {
+		// The session writes to its agent directory, this temporary one, until dispose() resolves.
+		await session?.dispose();
 		session = undefined;
 		vi.restoreAllMocks();
-		rmSync(tempDir, { recursive: true, force: true });
+		removeTempDirectory(tempDir);
 	});
 
 	async function startSession(options: {

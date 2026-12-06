@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
@@ -12,6 +12,7 @@ import {
 	type SimpleStreamOptions,
 } from "@bastani/atomic-ai/compat";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { removeTempDirectory } from "../../../test/helpers/runtime.js";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { CODEX_FAST_ROUTE_HEADER } from "../src/core/fast-model-routing-transport.ts";
 import { FAST_MODEL_SERVICE_TIER } from "../src/core/fast-model-variants.ts";
@@ -188,9 +189,7 @@ describe("createAgentSession fast model routing", () => {
 		for (const entry of registeredProviders.reverse()) {
 			entry.registry.unregisterProvider(entry.provider);
 		}
-		if (existsSync(tempDir)) {
-			rmSync(tempDir, { recursive: true, force: true });
-		}
+		if (existsSync(tempDir)) removeTempDirectory(tempDir);
 	});
 
 	it.each(["fast", "ultrafast"] as const)(
@@ -257,7 +256,7 @@ describe("createAgentSession fast model routing", () => {
 					.messages.findLast((entry) => entry.role === "assistant");
 				assert.equal(result?.role === "assistant" && result.provider, "openai-1");
 			} finally {
-				session.dispose();
+				await session.dispose();
 			}
 		},
 	);
@@ -343,7 +342,7 @@ describe("createAgentSession fast model routing", () => {
 			const payload = await session.agent.onPayload?.(options.payload ?? { model: model.id }, model);
 			return { model: capturedModel, options: capturedOptions, payload };
 		} finally {
-			session.dispose();
+			await session.dispose();
 			builtInStreamSpy?.mockRestore();
 			if (!options.useBuiltInDispatch) {
 				modelRuntime.unregisterProvider(options.provider);
@@ -408,7 +407,7 @@ describe("createAgentSession fast model routing", () => {
 			if (!message) throw new Error("Expected the Copilot turn to persist an assistant message");
 			return { body, headers, message };
 		} finally {
-			session.dispose();
+			await session.dispose();
 		}
 	}
 
@@ -489,7 +488,7 @@ describe("createAgentSession fast model routing", () => {
 			builtins: NO_BUILTINS,
 		});
 		await first.session.prompt("first turn");
-		first.session.dispose();
+		await first.session.dispose();
 
 		const persisted = sessionManager.buildSessionContext();
 		assert.deepEqual(persisted.model, { provider: "github-copilot", modelId: fastModelId });
@@ -514,7 +513,7 @@ describe("createAgentSession fast model routing", () => {
 				[fastModelId, fastModelId],
 			);
 		} finally {
-			resumed.session.dispose();
+			await resumed.session.dispose();
 		}
 	});
 
@@ -633,7 +632,7 @@ describe("createAgentSession fast model routing", () => {
 			// A normal model carries no route, so no tier is injected into an extension's options.
 			expect((capturedOptions as SimpleStreamOptions & { serviceTier?: string })?.serviceTier).toBeUndefined();
 		} finally {
-			session.dispose();
+			await session.dispose();
 			modelRuntime.unregisterProvider("openai");
 			registeredProviders = registeredProviders.filter(
 				(entry) => entry.registry !== modelRuntime || entry.provider !== "openai",
@@ -704,7 +703,7 @@ describe("createAgentSession fast model routing", () => {
 				service_tier: FAST_MODEL_SERVICE_TIER,
 			});
 		} finally {
-			session.dispose();
+			await session.dispose();
 		}
 	});
 
@@ -778,7 +777,7 @@ describe("createAgentSession fast model routing", () => {
 				expect(capturedPayload).toMatchObject({ model: "grok-4.7", service_tier: FAST_MODEL_SERVICE_TIER });
 				expect(result.usage.cost.input).toBeCloseTo(base.cost.input * 0.1 * multiplier);
 			} finally {
-				session.dispose();
+				await session.dispose();
 			}
 		},
 	);
@@ -871,7 +870,7 @@ describe("createAgentSession fast model routing", () => {
 			expect(capturedHeaders?.get(CODEX_FAST_ROUTE_HEADER)).toBeNull();
 			expect(capturedPayload).toMatchObject({ model: baseModelId, service_tier: FAST_MODEL_SERVICE_TIER });
 		} finally {
-			session.dispose();
+			await session.dispose();
 		}
 	});
 });
