@@ -5,9 +5,10 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterAll, afterEach, beforeAll, test } from "vitest";
 import type { SendOptions, SendResult } from "../../packages/intercom/broker/client.js";
-import { getBrokerSocketPath } from "../../packages/intercom/broker/paths.js";
+import { getBrokerDeliveredMessagesPath, getBrokerSocketPath } from "../../packages/intercom/broker/paths.js";
 import { getJitiCliPath } from "../../packages/intercom/broker/spawn.js";
 import { BROKER_READY_TIMEOUT_MS } from "../../packages/intercom/broker/startup-timeout.js";
 import { registerIntercomTool } from "../../packages/intercom/intercom-tool.js";
@@ -758,6 +759,19 @@ test(
 		await waitUntil(() => questions.length === 1, "the old broker forwards the accepted ask");
 		const questionId = questions[0]?.message.id;
 		assert.ok(questionId);
+		// The broker saves the record that the ask arrived with its next commit, a moment after the recipient may read it
+		// (#7192): the old broker stops once the ask is accepted for good, as the test's premise has it.
+		await waitUntil(() => {
+			const records = new DatabaseSync(getBrokerDeliveredMessagesPath(agentDir), { readOnly: true });
+			try {
+				return (
+					records.prepare("SELECT state FROM delivered_messages WHERE message_id = ?").get(questionId)?.state ===
+					"accepted"
+				);
+			} finally {
+				records.close();
+			}
+		}, "the old broker saves the record that the ask was accepted");
 		const senderDisconnected = once(sender, "disconnected");
 		const recipientDisconnected = once(recipient, "disconnected");
 		try {

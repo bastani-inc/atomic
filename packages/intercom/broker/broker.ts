@@ -59,7 +59,12 @@ import type {
 	HostedSessionAssignment,
 	HostedSessionRefusal,
 } from "../types.js";
-import { DELIVERED_MESSAGE_MAX_ENTRIES, DeliveredMessageCache } from "./delivered-message-cache.js";
+import {
+  afterDurable,
+  DELIVERED_MESSAGE_MAX_ENTRIES,
+  DELIVERY_NOT_CONFIRMED_REASON,
+  DeliveredMessageCache,
+} from "./delivered-message-cache.js";
 import { isMessage, isSessionRegistration } from "./client-message-validation.js";
 import {
 	deliveryTargetIdentity,
@@ -2018,7 +2023,19 @@ class IntercomBroker {
       (sender, group) => this.canInspectSelectedGroup(sender, group),
       this.routeReleasedAskerReply,
       this.returnPathAuthority,
+      (ended) => this.endConnectionAfterUnsavedSend(ended),
     );
+  }
+
+  /**
+   * A send's delivery record could not be saved, so it was not sent. End its sender's connection, retiring the sessions on
+   * it first (a peer need not close in response), so that what it sent after that send is not handled ahead of it: its
+   * client sends those again, in order, on a new connection.
+   */
+  private endConnectionAfterUnsavedSend(socket: net.Socket): void {
+    for (const [id, session] of [...this.sessions]) if (session.socket === socket) this.disconnectSession(id);
+    socket.end();
+    this.scheduleShutdownCheck();
   }
 
   private readonly routeReleasedAskerReply: ReleasedAskerReplyRouter = ({
@@ -2134,7 +2151,18 @@ class IntercomBroker {
     }
     if (outcome === "accepted") {
       this.deliveredMessages.settleQuestion(pending.questionId);
-      writeMessageIfOpen(pending.socket, { type: "delivered", messageId, ...attempt });
+      // The replier hears `delivered` only once the answered question is durable, as any other delivery.
+      afterDurable(
+        this.deliveredMessages,
+        () => writeMessageIfOpen(pending.socket, { type: "delivered", messageId, ...attempt }),
+        () =>
+          writeMessageIfOpen(pending.socket, {
+            type: "delivery_failed",
+            messageId,
+            ...attempt,
+            reason: DELIVERY_NOT_CONFIRMED_REASON,
+          }),
+      );
       return;
     }
     const ownerStillHolds = this.restoringRecipients.releasedOwner(pending.childName) === pending.ownerSessionId;
@@ -2961,9 +2989,16 @@ class IntercomBroker {
       this.routeReleasedAskerReply,
       this.returnPathAuthority,
     );
-    // Durable wake queue: written to the subagent; a restart before it confirms does not wake it for this message.
-    if (!this.departedChildren.isQueued(send.messageId)) this.endedQueue.handedOver([send.messageId]);
-    crashPoint(ENDED_QUEUE_HANDED_OVER);
+    // Durable wake queue: written to the subagent, once its delivery record is durable; a restart before it confirms does
+    // not wake it for this message. A record that could not be saved sent nothing, and its failure reached the sender.
+    afterDurable(
+      this.deliveredMessages,
+      () => {
+        if (!this.departedChildren.isQueued(send.messageId)) this.endedQueue.handedOver([send.messageId]);
+        crashPoint(ENDED_QUEUE_HANDED_OVER);
+      },
+      () => undefined,
+    );
   }
 
   /** #4639: refuse held sends with the typed error naming why their subagent is gone; its message is the reason. */

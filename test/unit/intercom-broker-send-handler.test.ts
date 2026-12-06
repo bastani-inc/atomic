@@ -1508,3 +1508,450 @@ test("a send to a released child that is back waits behind the send its sender s
 		"the sender's sends are handed on once, in the order they were sent",
 	);
 });
+
+test("a send reaches a live recipient only once its delivery record is durable, and its sender hears delivered only once the record of its arrival is", async () => {
+	const { mkdtempSync, rmSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const dir = mkdtempSync(join(tmpdir(), "intercom-send-durable-"));
+	const cache = new DeliveredMessageCache(undefined, undefined, join(dir, "delivered.sqlite"));
+	try {
+		const senderSocket = {} as net.Socket;
+		const recipientSocket = {} as net.Socket;
+		const sender = session("sender", "sender", senderSocket);
+		const recipient = session("recipient", "recipient", recipientSocket);
+		const sessions = new Map([
+			[sender.info.id, sender],
+			[recipient.info.id, recipient],
+		]);
+		const writes: Array<{ socket: net.Socket; message: BrokerMessage }> = [];
+		const send = (id: string) =>
+			handleBrokerSend(
+				senderSocket,
+				{ type: "send", to: "recipient", message: message(id) },
+				sender.info.id,
+				sessions,
+				cache,
+				(socket, outgoing) => {
+					writes.push({ socket, message: outgoing });
+					return true;
+				},
+				new SupervisorChannelCache(),
+				new PendingQuestionIndex(),
+			);
+		const received = () =>
+			writes.flatMap(({ socket, message: frame }) =>
+				socket === recipientSocket && frame.type === "message" ? [frame.message.id] : [],
+			);
+		const answers = () =>
+			writes.flatMap(({ socket, message: frame }) =>
+				socket === senderSocket && "messageId" in frame ? [`${frame.type}:${frame.messageId}`] : [],
+			);
+		send("first");
+		send("second");
+		assert.deepEqual(received(), [], "nothing is forwarded before the reservations commit");
+		await cache.durable();
+		assert.deepEqual(received(), ["first", "second"], "both go out after their shared commit, in order");
+		assert.deepEqual(answers(), [], "the sender waits for the record of their arrival");
+		await cache.durable();
+		assert.deepEqual(answers(), ["delivered:first", "delivered:second"]);
+	} finally {
+		cache.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a send whose delivery record could not be saved is not forwarded, and its sender may send it again", async () => {
+	class UnsavedRecords extends DeliveredMessageCache {
+		override durable(): Promise<void> {
+			return Promise.reject(new Error("disk I/O error"));
+		}
+	}
+	const senderSocket = {} as net.Socket;
+	const recipientSocket = {} as net.Socket;
+	const sender = session("sender", "sender", senderSocket);
+	const recipient = session("recipient", "recipient", recipientSocket);
+	const sessions = new Map([
+		[sender.info.id, sender],
+		[recipient.info.id, recipient],
+	]);
+	const writes: Array<{ socket: net.Socket; message: BrokerMessage }> = [];
+	handleBrokerSend(
+		senderSocket,
+		{ type: "send", to: "recipient", message: message("unsaved") },
+		sender.info.id,
+		sessions,
+		new UnsavedRecords(),
+		(socket, outgoing) => {
+			writes.push({ socket, message: outgoing });
+			return true;
+		},
+		new SupervisorChannelCache(),
+		new PendingQuestionIndex(),
+	);
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.deepEqual(
+		writes.filter(({ socket }) => socket === recipientSocket),
+		[],
+		"nothing reaches the recipient",
+	);
+	const answer = writes.find(({ socket }) => socket === senderSocket)?.message;
+	assert.equal(answer?.type, "delivery_failed");
+	assert.match(answer?.type === "delivery_failed" ? answer.reason : "", /was not sent; send it again/);
+});
+
+test("a retry of a send that reached its recipient hears delivered only once the record of its arrival is durable", async () => {
+	const { mkdtempSync, rmSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const dir = mkdtempSync(join(tmpdir(), "intercom-retry-durable-"));
+	const cache = new DeliveredMessageCache(undefined, undefined, join(dir, "delivered.sqlite"));
+	try {
+		const senderSocket = {} as net.Socket;
+		const recipientSocket = {} as net.Socket;
+		const sender = session("sender", "sender", senderSocket);
+		const recipient = session("recipient", "recipient", recipientSocket);
+		const sessions = new Map([
+			[sender.info.id, sender],
+			[recipient.info.id, recipient],
+		]);
+		const writes: Array<{ socket: net.Socket; message: BrokerMessage }> = [];
+		const send = () =>
+			handleBrokerSend(
+				senderSocket,
+				{ type: "send", to: "recipient", message: message("retried") },
+				sender.info.id,
+				sessions,
+				cache,
+				(socket, outgoing) => {
+					writes.push({ socket, message: outgoing });
+					return true;
+				},
+				new SupervisorChannelCache(),
+				new PendingQuestionIndex(),
+			);
+		const delivered = () =>
+			writes.filter(({ socket, message: frame }) => socket === senderSocket && frame.type === "delivered").length;
+		send();
+		await cache.durable();
+		assert.equal(
+			writes.filter(({ socket }) => socket === recipientSocket).length,
+			1,
+			"the first attempt reached the recipient",
+		);
+		// The record that it arrived waits for its commit; a retry now finds it, but may not answer from it yet.
+		send();
+		assert.equal(delivered(), 0, "no attempt hears delivered before the record of its arrival is durable");
+		await cache.durable();
+		assert.equal(delivered(), 2);
+		assert.equal(writes.filter(({ socket }) => socket === recipientSocket).length, 1, "the retry is not sent again");
+	} finally {
+		cache.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a retry whose earlier attempt's record could not be saved is told the outcome is uncertain, not to send it again", async () => {
+	class UnsavedRecords extends DeliveredMessageCache {
+		failing = false;
+		override durable(): Promise<void> | undefined {
+			return this.failing ? Promise.reject(new Error("disk I/O error")) : undefined;
+		}
+	}
+	const cache = new UnsavedRecords();
+	const senderSocket = {} as net.Socket;
+	const recipientSocket = {} as net.Socket;
+	const sender = session("sender", "sender", senderSocket);
+	const recipient = session("recipient", "recipient", recipientSocket);
+	const sessions = new Map([
+		[sender.info.id, sender],
+		[recipient.info.id, recipient],
+	]);
+	const writes: Array<{ socket: net.Socket; message: BrokerMessage }> = [];
+	const send = () =>
+		handleBrokerSend(
+			senderSocket,
+			{ type: "send", to: "recipient", message: message("earlier") },
+			sender.info.id,
+			sessions,
+			cache,
+			(socket, outgoing) => {
+				writes.push({ socket, message: outgoing });
+				return true;
+			},
+			new SupervisorChannelCache(),
+			new PendingQuestionIndex(),
+		);
+	send();
+	cache.failing = true;
+	send();
+	await new Promise((resolve) => setImmediate(resolve));
+	const answers = writes.filter(({ socket }) => socket === senderSocket).map(({ message: frame }) => frame);
+	assert.equal(answers[0]?.type, "delivered", "the first attempt was delivered");
+	assert.equal(answers[1]?.type, "delivery_failed");
+	assert.match(
+		answers[1]?.type === "delivery_failed" ? answers[1].reason : "",
+		/may or may not have arrived; check with the recipient/,
+	);
+	assert.equal(
+		answers[1]?.type === "delivery_failed" ? answers[1].outcomeUnknown : undefined,
+		true,
+		"the sender's tool reports the outcome as unknown, not as not delivered",
+	);
+	assert.equal(writes.filter(({ socket }) => socket === recipientSocket).length, 1);
+});
+
+test("a send whose recipient leaves the sender's group while its delivery record commits is refused, not forwarded, and can be sent again", async () => {
+	const { mkdtempSync, rmSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const { setSessionGroups } = await import("../../packages/intercom/broker/group-membership.js");
+	const dir = mkdtempSync(join(tmpdir(), "intercom-send-reach-"));
+	const cache = new DeliveredMessageCache(undefined, undefined, join(dir, "delivered.sqlite"));
+	try {
+		const senderSocket = {} as net.Socket;
+		const recipientSocket = {} as net.Socket;
+		const sender = session("sender", "sender", senderSocket);
+		const recipient = session("recipient", "recipient", recipientSocket);
+		const sessions = new Map([
+			[sender.info.id, sender],
+			[recipient.info.id, recipient],
+		]);
+		const writes: Array<{ socket: net.Socket; message: BrokerMessage }> = [];
+		const send = () =>
+			handleBrokerSend(
+				senderSocket,
+				{ type: "send", to: "recipient", message: message("moved") },
+				sender.info.id,
+				sessions,
+				cache,
+				(socket, outgoing) => {
+					writes.push({ socket, message: outgoing });
+					return true;
+				},
+				new SupervisorChannelCache(),
+				new PendingQuestionIndex(),
+			);
+		const received = () =>
+			writes.flatMap(({ socket, message: frame }) =>
+				socket === recipientSocket && frame.type === "message" ? [frame.message.id] : [],
+			);
+		const answers = () =>
+			writes.flatMap(({ socket, message: frame }) =>
+				socket === senderSocket && "messageId" in frame ? [frame] : [],
+			);
+
+		send();
+		// The recipient leaves the group the send was checked against while its record is being saved.
+		setSessionGroups(recipient.info, new Set(["elsewhere"]));
+		await cache.durable();
+		assert.deepEqual(received(), [], "nothing reaches a recipient the sender no longer reaches");
+		const refused = answers()[0];
+		assert.equal(refused?.type, "delivery_failed");
+		assert.match(refused?.type === "delivery_failed" ? refused.reason : "", /different intercom group/);
+
+		// Nothing went out, so the same message can be sent again once the recipient is back in reach.
+		setSessionGroups(recipient.info, new Set(["default"]));
+		send();
+		await cache.durable();
+		assert.deepEqual(received(), ["moved"]);
+		await cache.durable();
+		assert.deepEqual(
+			answers().map((frame) => frame.type),
+			["delivery_failed", "delivered"],
+		);
+	} finally {
+		cache.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+for (const change of ["registration", "reach"] as const)
+	test(`a retry that may have reached its recipient already is told the outcome is unknown when the recipient's ${change === "registration" ? "registration is replaced" : "groups leave the sender's reach"} while its record commits`, async () => {
+		const { mkdtempSync, rmSync } = await import("node:fs");
+		const { tmpdir } = await import("node:os");
+		const { join } = await import("node:path");
+		const { setSessionGroups } = await import("../../packages/intercom/broker/group-membership.js");
+		const dir = mkdtempSync(join(tmpdir(), "intercom-send-uncertain-"));
+		const cache = new DeliveredMessageCache(undefined, undefined, join(dir, "delivered.sqlite"));
+		try {
+			const senderSocket = {} as net.Socket;
+			const recipientSocket = {} as net.Socket;
+			const sender = session("sender", "sender", senderSocket, "stable-sender");
+			const recipient: BrokerConnectedSession = {
+				...session("recipient", "recipient", recipientSocket, "stable-recipient"),
+				acknowledgesReceipt: true,
+			};
+			const sessions = new Map<string, BrokerConnectedSession>([
+				[sender.info.id, sender],
+				[recipient.info.id, recipient],
+			]);
+			const retried = message("retried", "maybe delivered already");
+			const signature = buildMessageSendSignature("recipient", retried, "stable-sender");
+			// The earlier attempt's record: it may have been forwarded, and its recipient never confirmed it.
+			assert.equal(cache.reserve(retried.id, signature, Date.now(), deliveryTargetIdentity(recipient)), "recorded");
+			await cache.durable();
+			const writes: Array<{ socket: net.Socket; message: BrokerMessage }> = [];
+			handleBrokerSend(
+				senderSocket,
+				{ type: "send", to: "recipient", message: retried },
+				sender.info.id,
+				sessions,
+				cache,
+				(socket, outgoing) => {
+					writes.push({ socket, message: outgoing });
+					return true;
+				},
+				new SupervisorChannelCache(),
+				new PendingQuestionIndex(),
+				undefined,
+				undefined,
+				new RecipientReceipts<BrokerConnectedSession>(10_000, 20),
+			);
+			if (change === "registration") sessions.set(recipient.info.id, { ...recipient, socket: {} as net.Socket });
+			else setSessionGroups(recipient.info, new Set(["elsewhere"]));
+			await cache.durable();
+			assert.deepEqual(
+				writes.filter(({ message: frame }) => frame.type === "message"),
+				[],
+				"the retry is not written to the recipient",
+			);
+			const answer = writes.find(({ socket }) => socket === senderSocket)?.message;
+			assert.equal(answer?.type, "delivery_failed", JSON.stringify(answer));
+			assert.equal(
+				answer?.type === "delivery_failed" ? answer.outcomeUnknown : undefined,
+				true,
+				"the earlier attempt may have arrived, so the sender is not told to send it again",
+			);
+		} finally {
+			cache.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+for (const retried of [false, true])
+	for (const failure of ["write", "commit"] as const)
+		test(`a reply ${retried ? "retried after an attempt that may have reached its asker keeps the ask answered and its outcome unknown" : "whose first attempt did not go out leaves the ask unanswered and can be sent again"} when its ${failure === "write" ? "write to the asker fails" : "record cannot be saved"}`, async () => {
+			class Records extends DeliveredMessageCache {
+				failing = false;
+				override durable(): Promise<void> | undefined {
+					return this.failing ? Promise.reject(new Error("disk I/O error")) : undefined;
+				}
+			}
+			const cache = new Records();
+			const askerSocket = {} as net.Socket;
+			const replierSocket = {} as net.Socket;
+			const asker: BrokerConnectedSession = {
+				...session("asker-retried", "asker", askerSocket, "stable-asker"),
+				acknowledgesReceipt: true,
+			};
+			const replier = session("replier-retried", "replier", replierSocket, "stable-replier");
+			const sessions = new Map<string, BrokerConnectedSession>([
+				[asker.info.id, asker],
+				[replier.info.id, replier],
+			]);
+			const pending = new PendingQuestionIndex();
+			pending.record(asker.info.id, replier.info.id, "question-retried");
+			const reply = { ...message("reply-retried", "the answer"), replyTo: "question-retried" };
+			const receipts = new RecipientReceipts<BrokerConnectedSession>(10_000, 20);
+			const writes: Array<{ socket: net.Socket; message: BrokerMessage }> = [];
+			let askerTakesWrites = true;
+			const send = () =>
+				handleBrokerSend(
+					replierSocket,
+					{ type: "send", to: asker.info.id, requirePendingReply: true, message: reply },
+					replier.info.id,
+					sessions,
+					cache,
+					(socket, outgoing) => {
+						writes.push({ socket, message: outgoing });
+						return socket !== askerSocket || askerTakesWrites;
+					},
+					new SupervisorChannelCache(),
+					pending,
+					undefined,
+					undefined,
+					receipts,
+				);
+			if (retried) {
+				// The first attempt is written to the asker, which never confirms that it saved it.
+				send();
+				await new Promise((resolve) => setImmediate(resolve));
+				assert.equal(writes.filter(({ socket }) => socket === askerSocket).length, 1);
+				writes.length = 0;
+			}
+			askerTakesWrites = failure !== "write";
+			cache.failing = failure === "commit";
+			send();
+			await new Promise((resolve) => setImmediate(resolve));
+			const answer = writes.find(({ socket }) => socket === replierSocket)?.message;
+			assert.equal(answer?.type, "delivery_failed", JSON.stringify(answer));
+			assert.equal(
+				answer?.type === "delivery_failed" ? answer.outcomeUnknown === true : undefined,
+				retried,
+				retried
+					? `the earlier attempt may have reached the asker, so the replier is not told to send it again: ${JSON.stringify(answer)}`
+					: `nothing went out, so the replier can send it again: ${JSON.stringify(answer)}`,
+			);
+			// The replier ends: an ask whose reply may be on its way waits for that reply, and an unanswered one fails now.
+			assert.deepEqual(
+				pending.takeForTarget(replier.info.id, { ended: replier.info }),
+				retried
+					? []
+					: [{ senderSessionId: asker.info.id, targetSessionId: replier.info.id, messageId: "question-retried" }],
+				retried
+					? "the ask stays answered: the earlier attempt may have delivered its reply"
+					: "the ask is still unanswered: its reply never went out",
+			);
+		});
+
+test("a retry whose recipient left the sender's reach before it arrived is refused, and told the outcome is unknown when an earlier attempt may have arrived", async () => {
+	const { setSessionGroups } = await import("../../packages/intercom/broker/group-membership.js");
+	const cache = new DeliveredMessageCache();
+	const senderSocket = {} as net.Socket;
+	const recipientSocket = {} as net.Socket;
+	const sender = session("sender-moved", "sender", senderSocket, "stable-sender");
+	const recipient: BrokerConnectedSession = {
+		...session("recipient-moved", "recipient", recipientSocket, "stable-recipient"),
+		acknowledgesReceipt: true,
+	};
+	const sessions = new Map<string, BrokerConnectedSession>([
+		[sender.info.id, sender],
+		[recipient.info.id, recipient],
+	]);
+	const writes: Array<{ socket: net.Socket; message: BrokerMessage }> = [];
+	const send = () =>
+		handleBrokerSend(
+			senderSocket,
+			{ type: "send", to: recipient.info.id, message: message("moved-retry", "maybe delivered already") },
+			sender.info.id,
+			sessions,
+			cache,
+			(socket, outgoing) => {
+				writes.push({ socket, message: outgoing });
+				return true;
+			},
+			new SupervisorChannelCache(),
+			new PendingQuestionIndex(),
+			undefined,
+			undefined,
+			new RecipientReceipts<BrokerConnectedSession>(10_000, 20),
+		);
+	// The first attempt is written to the recipient, which never confirms that it saved it.
+	send();
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(writes.filter(({ socket }) => socket === recipientSocket).length, 1);
+	writes.length = 0;
+	// The recipient leaves the sender's reach before the retry arrives.
+	setSessionGroups(recipient.info, new Set(["elsewhere"]));
+	send();
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.deepEqual(
+		writes.filter(({ socket }) => socket === recipientSocket),
+		[],
+		"the retry is not written to a recipient outside the sender's reach",
+	);
+	const answer = writes.find(({ socket }) => socket === senderSocket)?.message;
+	assert.equal(answer?.type, "delivery_failed", JSON.stringify(answer));
+	assert.equal(answer?.type === "delivery_failed" ? answer.outcomeUnknown : undefined, true, JSON.stringify(answer));
+});
