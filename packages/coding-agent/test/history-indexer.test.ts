@@ -9,11 +9,13 @@ import type { SessionEntry } from "../src/core/session-manager-types.js";
 import type { SqliteDatabase } from "../src/core/storage/database.js";
 import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.js";
 import { completeSessionForkStream } from "../src/core/storage/session/branch-fork-source.js";
+import { StoreClosedError } from "../src/core/storage/session/errors.js";
 import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.js";
 import {
 	SESSION_FORMAT_VERSION,
 	type SessionRecordHeader,
 	type SessionSearchIndex,
+	type SessionSearchWriteWatcher,
 	type SessionStore,
 } from "../src/core/storage/session/types.js";
 import {
@@ -880,6 +882,38 @@ describe("the history search indexer", () => {
 			process.off("unhandledRejection", onUnhandled);
 		}
 	}, 60_000);
+
+	it("stops once, even when ending its watch reports that the store already closed", async () => {
+		const index = store.searchIndex!;
+		let unwatched = 0;
+		const watching = new Proxy(store, {
+			get(target, key) {
+				if (key === "searchIndex")
+					return new Proxy(index, {
+						get(inner, name) {
+							if (name === "watchWrites")
+								return (watcher: SessionSearchWriteWatcher) => {
+									const stopWatching = inner.watchWrites(watcher);
+									return () => {
+										unwatched++;
+										stopWatching();
+										throw new StoreClosedError(target.descriptor);
+									};
+								};
+							const value = Reflect.get(inner, name, inner);
+							return typeof value === "function" ? value.bind(inner) : value;
+						},
+					});
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const indexing = startHistoryIndexing(watching, { backfill: true })!;
+		const first = indexing.stop();
+		assert.equal(indexing.stop(), first, "a second stop returns the first one's promise");
+		await first;
+		assert.equal(unwatched, 1, "the watch ended once");
+	});
 
 	it("indexes again from the start after the text format changes", async () => {
 		const next = random(41);

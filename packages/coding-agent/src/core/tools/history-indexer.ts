@@ -330,19 +330,25 @@ export class HistoryIndexing {
 		if (options.backfill === true) this.backfilling = this.backfill();
 	}
 
-	/** Stops indexing after the writes in progress, and gives up the catch-up lease. Never rejects. */
+	/**
+	 * Stops indexing after the writes in progress, and gives up the catch-up lease. Never rejects. Every call, including
+	 * one made while the first is still stopping, returns the first call's promise, so it stops once.
+	 */
 	stop(): Promise<void> {
-		this.stopping ??= (async () => {
-			try {
-				this.unwatch();
-			} catch (error) {
-				this.report("stop following the store's writes", error);
-			}
-			this.controller.abort(new Error("History indexing stopped"));
-			if (this.writeTimer !== undefined) clearTimeout(this.writeTimer);
-			this.wakeBackfill?.();
-			await Promise.allSettled([this.writeIndexing, this.backfilling]);
-		})();
+		if (this.stopping !== undefined) return this.stopping;
+		let stopped!: () => void;
+		this.stopping = new Promise<void>((resolve) => {
+			stopped = resolve;
+		});
+		try {
+			this.unwatch();
+		} catch (error) {
+			this.report("stop following the store's writes", error);
+		}
+		this.controller.abort(new Error("History indexing stopped"));
+		if (this.writeTimer !== undefined) clearTimeout(this.writeTimer);
+		this.wakeBackfill?.();
+		void Promise.allSettled([this.writeIndexing, this.backfilling]).then(() => stopped());
 		return this.stopping;
 	}
 
