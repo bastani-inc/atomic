@@ -724,13 +724,8 @@ async function restoreSnapshotAttempt(
 				confirmedMounted = await controller.isMounted(mountPoint, targetImagePath);
 			}
 			if (!confirmedMounted) {
-				// Mounting writes to the image. When the image still matches its last clean stamp, mark it
-				// clean again after the mount, so a save with no changes since stays `unchanged`.
-				const liveStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
-				const cleanMarker =
-					localMarker?.imageStamp && liveStamp && backingFileUnchanged(localMarker.imageStamp, liveStamp)
-						? localMarker
-						: undefined;
+				// Mounting writes bookkeeping into the image, so its stamp no longer matches the marker's; the marker
+				// keeps its clean stamp and file listing, and the listing tells that bookkeeping from a write.
 				await prepareMountFolder(controller, mountPoint);
 				await controller.mount({
 					imagePath: targetImagePath,
@@ -739,10 +734,6 @@ async function restoreSnapshotAttempt(
 					...(expectPayload !== undefined ? { expect: expectPayload } : {}),
 					signal: options.signal,
 				});
-				if (cleanMarker) {
-					const remarked = await markImageClean(targetImagePath).catch(() => undefined);
-					if (remarked) await writeChainMarker(stateDir, { ...cleanMarker, imageStamp: remarked });
-				}
 			}
 			return {
 				status: "current",
@@ -1102,6 +1093,8 @@ async function restoreSnapshotAttempt(
 				});
 			};
 
+			// The image the checks below found at the path: only that file is ever moved aside or deleted.
+			let checkedStamp: BackingFileStatStamp | undefined;
 			if (liveTargetExists && options.force !== true) {
 				if (!targetImageExists) {
 					return await abortKeepLocal(
@@ -1109,6 +1102,7 @@ async function restoreSnapshotAttempt(
 					);
 				}
 				const flushedStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
+				checkedStamp = flushedStamp;
 				if (!localImageUntouched(localMarker?.imageStamp, flushedStamp, filesUnchangedAtUnmount)) {
 					return await abortKeepLocal(
 						`Local worktree image "${targetImagePath}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged. ` +
@@ -1120,6 +1114,14 @@ async function restoreSnapshotAttempt(
 			// Promote restore marker to `swapping` immediately before touching `targetImagePath`, recording the
 			// image about to move aside so a retry can tell it, unchanged, from anything written since.
 			const originalStamp = liveTargetExists ? await readBackingFileStamp(targetImagePath) : undefined;
+			if (
+				checkedStamp !== undefined &&
+				(originalStamp === undefined || !sameBackingFile(checkedStamp, originalStamp))
+			) {
+				return await abortKeepLocal(
+					`A different file appeared at "${targetImagePath}" while the restore checked it; keeping it unchanged. Pass --force (force: true) to replace it.`,
+				);
+			}
 			const swappingMarker: WorktreeRestoreMarker = {
 				version: 2,
 				chain,
@@ -1145,6 +1147,23 @@ async function restoreSnapshotAttempt(
 			if (liveTargetExists) {
 				backupImagePath = plannedBackupPath;
 				await rename(targetImagePath, backupImagePath);
+				if (checkedStamp !== undefined) {
+					const movedStamp = await readBackingFileStamp(backupImagePath).catch(() => undefined);
+					if (movedStamp === undefined || !sameBackingFile(checkedStamp, movedStamp)) {
+						// The path changed between the check and the move: put that file back and touch nothing else.
+						if (await moveNoReplace(backupImagePath, targetImagePath).catch(() => false)) {
+							backupImagePath = undefined;
+							return await abortKeepLocal(
+								`A different file appeared at "${targetImagePath}" while the restore moved it aside; keeping it unchanged. Pass --force (force: true) to replace it.`,
+							);
+						}
+						throw new SnapshotError({
+							code: "chain-conflict",
+							message: `A different file appeared at "${targetImagePath}" while the restore moved it aside, and it couldn't be put back; it is kept at "${backupImagePath}". Move it back to "${targetImagePath}", then retry.`,
+							retryable: false,
+						});
+					}
+				}
 				const installed = await installFileNoClobber(stagedPath, targetImagePath);
 				if (installed.status === "installed") {
 					stagedImagePath = undefined;
@@ -1234,12 +1253,24 @@ async function restoreSnapshotAttempt(
 				} catch (statErr) {
 					if ((statErr as NodeJS.ErrnoException)?.code !== "ENOENT") return false;
 				}
-				if (liveStamp !== undefined && !localImageUntouched(installedStamp, liveStamp, filesUntouched))
-					return false;
-				try {
-					await unlink(targetImagePath);
-				} catch (unlinkErr) {
-					if ((unlinkErr as NodeJS.ErrnoException)?.code !== "ENOENT") return false;
+				if (liveStamp !== undefined) {
+					if (!localImageUntouched(installedStamp, liveStamp, filesUntouched)) return false;
+					// Move it aside under a private name and delete it only once that name holds the checked file.
+					const discardPath = join(
+						dirname(targetImagePath),
+						`.atomic-restore-discard-${process.pid}-${randomUUID()}${imageExtensionForFormat(localFormat)}`,
+					);
+					try {
+						await rename(targetImagePath, discardPath);
+					} catch {
+						return false;
+					}
+					const discarded = await readBackingFileStamp(discardPath).catch(() => undefined);
+					if (discarded === undefined || !sameBackingFile(installedStamp, discarded)) {
+						await moveNoReplace(discardPath, targetImagePath).catch(() => false);
+						return false;
+					}
+					await unlink(discardPath).catch(() => {});
 				}
 				const prevPath = backupImagePath;
 				if (!prevPath) return true;

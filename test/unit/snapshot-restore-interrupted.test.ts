@@ -441,6 +441,29 @@ describe("a restore records as saved only what the restored generation holds", (
 		);
 		assert.deepEqual(blockOf(woke.imagePath, BLOCK * 9), Buffer.alloc(BLOCK, 0x99), "the write is still there");
 	});
+	test("a write that lands as an already-current worktree is mounted again is never recorded as saved", async () => {
+		let writeOnMount = false;
+		const env = await behindHeadWorktree({
+			afterMount: (imagePath, mountPoint) => {
+				if (writeOnMount) editWorktree(imagePath, mountPoint, BLOCK * 10, 0xaa);
+			},
+		});
+		const workC = join(env.root, "work-c");
+		const woke = await restoreSnapshot({ cwd: workC, chain: CHAIN, ...env.common });
+		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		await env.mount.controller.unmount({ imagePath: woke.imagePath, mountPoint: workC, format: "xfs-raw" });
+
+		writeOnMount = true;
+		const current = await restoreSnapshot({ cwd: workC, chain: CHAIN, ...env.common });
+		writeOnMount = false;
+		assert.equal(current.status, "current");
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: workC, chain: CHAIN, generation: 1, ...env.common }),
+			(error) => error instanceof SnapshotError && error.code === "chain-conflict",
+		);
+		assert.deepEqual(blockOf(woke.imagePath, BLOCK * 10), Buffer.alloc(BLOCK, 0xaa), "the write is still there");
+	});
 });
 
 describe("one restore into an image at a time", () => {
