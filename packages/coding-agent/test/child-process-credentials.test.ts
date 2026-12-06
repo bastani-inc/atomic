@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
 import { noteAtomicCredentialVariable } from "../src/core/atomic-credential-variables.ts";
+import { runGit } from "../src/core/resume/git.ts";
 import { StdioTransport } from "../src/extensions/mcp/client/transports/stdio.ts";
 import { createRpcClientProcessEnvironment } from "../src/modes/rpc/rpc-client-process.ts";
 import { createChildProcessEnvironment, spawnProcess, waitForChildProcess } from "../src/utils/child-process.ts";
@@ -54,6 +55,31 @@ describe("Atomic's own credentials and the processes Atomic starts", () => {
 		await waitForChildProcess(child);
 
 		assert.deepEqual(JSON.parse(output), [null, null, "ordinary"]);
+	});
+
+	test("Git that worktree snapshots run doesn't see them, even in an environment its caller passes", async () => {
+		plantCredentials();
+		vi.stubEnv("ATOMIC_SNAPSHOTS_ENCRYPTION_KEY", "snapshot-key");
+		const cwd = mkdtempSync(join(tmpdir(), "child-env-git-"));
+		const names = [
+			"ATOMIC_SNAPSHOTS_ENCRYPTION_KEY",
+			"ATOMIC_TEAM_TOKEN",
+			"CHILD_ENV_TEST_ORDINARY",
+			"CHILD_ENV_TEST_GIVEN",
+		];
+		const show = `alias.show-env=!printf '%s|' ${names.map((name) => `"\${${name}-unset}"`).join(" ")}`;
+		try {
+			const seen = async (env?: NodeJS.ProcessEnv) =>
+				(await runGit(["-c", show, "show-env"], { cwd, ...(env ? { env } : {}) })).stdout.toString("utf8");
+
+			assert.equal(await seen(), "unset|unset|ordinary|unset|");
+			assert.equal(
+				await seen({ ATOMIC_SNAPSHOTS_ENCRYPTION_KEY: "from-caller", CHILD_ENV_TEST_GIVEN: "given" }),
+				"unset|unset|ordinary|given|",
+			);
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
 	});
 
 	test("an MCP server doesn't inherit them, and still gets a value its configuration sets", async () => {
