@@ -149,11 +149,11 @@ Replace `RELEASE_REF` with the release candidate's branch or tag. The gate runs 
 
 ### Nightly release dry run
 
-The `Publish dry run` job starts a [dry run](#dry-run) of `publish.yml` on the commit it runs on, the head of `main` every night, waits for it, and fails when the dry run does. The dry run builds every native binding and release archive as a release does, then smokes each binary on its own platform: the macOS archives run on a Mac, Apple silicon natively and Intel under Rosetta (`scripts/smoke-macos-archive.sh`). A regression in a release archive then shows up within a day of the change that caused it, instead of when a release is cut. The dry run stages and publishes nothing.
+The `Publish dry run` job starts a [dry run](#dry-run) of `main`'s `publish.yml` on the commit at the head of `main`, waits for it, and fails when the dry run does. The dry run builds every native binding and release archive as a release does, then smokes each binary on its own platform: the macOS archives run on a Mac, Apple silicon natively and Intel under Rosetta (`scripts/smoke-macos-archive.sh`). A regression in a release archive then shows up within a day of the change that caused it, instead of when a release is cut. The dry run stages and publishes nothing.
 
-The job runs at 02:41 UTC every night and when a maintainer dispatches it. It never runs as a pull request check. It runs on GitHub-hosted `ubuntu-24.04`, because it only calls the GitHub API and waits, and it stops after 60 minutes. The dry run takes about 12 minutes; the rest of the limit leaves room for it to wait behind another dry run. The job summary links the dry run and lists each failed job.
+The job runs at 02:41 UTC every night and when a maintainer dispatches it on `main`. Dispatched on any other branch, it fails at once and prints the command that dry-runs that branch. It never runs as a pull request check. It runs on GitHub-hosted `ubuntu-24.04`, because it only calls the GitHub API and waits. The dry run takes 12 to 14 minutes. The job waits for it for up to 50 minutes, which leaves room for it to wait behind another dry run, and fails when it hasn't finished by then. The job summary links the dry run as soon as it starts, then says whether it passed and lists each failed job.
 
-A failed nightly run means that a release built from that commit would fail. Open the dry run from the job summary, then read its failed job's log. To check a fix before you merge it, start a dry run of your branch:
+A failed nightly run means that a release built from that commit would fail, or that the dry run didn't finish within 50 minutes. Open the dry run from the job summary, then read its failed job's log. To check a fix before you merge it, start a dry run of your branch with the branch's own `publish.yml`:
 
 ```sh
 gh workflow run publish.yml --ref BRANCH_NAME -f tag=0.0.0 -f source_ref=BRANCH_NAME -f dry_run=true

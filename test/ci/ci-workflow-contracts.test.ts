@@ -734,7 +734,7 @@ test("the nightly release dry run starts the Publish workflow only as a dry run 
 		permissions: Record<string, string>;
 		jobs: Record<
 			string,
-			{ permissions?: Record<string, string>; steps: { env?: Record<string, string>; run?: string }[] }
+			{ permissions?: Record<string, string>; steps: { if?: string; env?: Record<string, string>; run?: string }[] }
 		>;
 	};
 	assert.deepEqual(
@@ -753,7 +753,16 @@ test("the nightly release dry run starts the Publish workflow only as a dry run 
 	const [start] = starts;
 	assert.match(start?.run ?? "", /actions\/workflows\/publish\.yml\/dispatches/u);
 	assert.equal((start?.run ?? "").match(/actions\/workflows\/[^/]+\/dispatches/gu)?.length, 1, "and only publish.yml");
+	assert.match(start?.run ?? "", /-f "ref=main"/u, "main's Publish workflow, whose dry-run guard is reviewed");
 	assert.match(start?.run ?? "", /-f "inputs\[dry_run\]=true"/u);
 	assert.match(start?.run ?? "", /-f "inputs\[source_ref\]=\$SHA"/u);
 	assert.equal(start?.env?.SHA, ["$", "{{ github.sha }}"].join(""));
+	const steps = job?.steps ?? [];
+	const guard = steps.findIndex(
+		(step) => step.if === "github.ref != 'refs/heads/main'" && /^\s*exit 1\s*$/mu.test(step.run ?? ""),
+	);
+	assert.ok(
+		guard >= 0 && guard < steps.indexOf(start as (typeof steps)[number]),
+		"a run off main fails before it starts one",
+	);
 });

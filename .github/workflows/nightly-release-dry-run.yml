@@ -27,17 +27,26 @@ jobs:
       # Starts the Publish workflow and reads its run.
       actions: write
       contents: read
-    # The dry run took 12 minutes (run 47663124297: native legs about 4 minutes, the payload 2, then the smokes); the
-    # rest leaves room for the dry run to wait its turn behind another one and for its runners to start.
+    # The dry run took 12 to 14 minutes (run 47663124297: native legs about 4 minutes, the payload 2, then the smokes).
+    # The wait stops after 50 minutes, which leaves room for the dry run to wait behind another one, and the job's
+    # last minutes write the summary.
     timeout-minutes: 60
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      # The dry run runs main's Publish workflow, not a branch's, on main's head. To dry-run a branch, start Publish on
+      # the branch directly (docs/ci.md, "Dry run").
+      - name: Require main
+        if: github.ref != 'refs/heads/main'
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          echo "::error::This workflow dry-runs main only, not $REF. To dry-run a branch, run: gh workflow run publish.yml --ref BRANCH_NAME -f tag=0.0.0 -f source_ref=BRANCH_NAME -f dry_run=true"
+          exit 1
       - name: Start the Publish workflow as a dry run of this commit
         id: start
         env:
-          REF: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
@@ -45,11 +54,13 @@ jobs:
           version=$(gh api "repos/$GH_REPO/contents/packages/coding-agent/package.json?ref=$SHA" \
             -H "Accept: application/vnd.github.raw+json" --jq .version)
           run=$(gh api -X POST "repos/$GH_REPO/actions/workflows/publish.yml/dispatches" \
-            -f "ref=$REF" -f "inputs[tag]=$version" -f "inputs[source_ref]=$SHA" -f "inputs[dry_run]=true" \
+            -f "ref=main" -f "inputs[tag]=$version" -f "inputs[source_ref]=$SHA" -f "inputs[dry_run]=true" \
             -F return_run_details=true --jq .workflow_run_id)
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "Publish dry run of $SHA (version $version): https://github.com/$GH_REPO/actions/runs/$run"
+          echo "Publish dry run of \`$SHA\`: https://github.com/$GH_REPO/actions/runs/$run" >> "$GITHUB_STEP_SUMMARY"
       - name: Wait for the dry run
+        timeout-minutes: 50
         env:
           RUN: ${{ steps.start.outputs.run }}
         run: gh run watch "$RUN" --exit-status --interval 60 > /dev/null
@@ -60,12 +71,18 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          conclusion=$(gh run view "$RUN" --json status,conclusion --jq 'if .status == "completed" then .conclusion else .status end')
+          state=$(gh run view "$RUN" --json status,conclusion --jq 'if .status == "completed" then .conclusion else "unfinished" end')
+          case "$state" in
+            success) outcome="passed" ;;
+            unfinished) outcome="did not finish in 50 minutes; it goes on running" ;;
+            *) outcome="ended $state" ;;
+          esac
           {
-            echo "Publish dry run of \`$SHA\`: **$conclusion**, https://github.com/$GH_REPO/actions/runs/$RUN"
             echo
+            echo "It $outcome."
             gh run view "$RUN" --json jobs --jq '.jobs[] | select(.conclusion == "failure") | "- \(.name) failed: \(.url)"'
           } >> "$GITHUB_STEP_SUMMARY"
-          if [[ "$conclusion" != success ]]; then
-            echo "::error::The Publish dry run of $SHA ended $conclusion: https://github.com/$GH_REPO/actions/runs/$RUN"
+          if [[ "$state" != success ]]; then
+            echo "::error::The Publish dry run of $SHA $outcome: https://github.com/$GH_REPO/actions/runs/$RUN"
+            exit 1
           fi
