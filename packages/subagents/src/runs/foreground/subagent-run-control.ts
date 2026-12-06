@@ -344,6 +344,34 @@ function childIdOfEarlierTask(ctx: ExtensionContext, taskId: string): string | u
 	return undefined;
 }
 
+/** The records of one `ownedRecords` read by task and by child, and the earlier tasks of children looked up so far. */
+interface OwnedRecordIndex {
+	readonly byTask: ReadonlyMap<string, OwnedChild>;
+	readonly byChild: ReadonlyMap<string, OwnedChild>;
+	readonly earlierChild: Map<string, string | undefined>;
+}
+
+const ownedRecordIndexes = new WeakMap<ReadonlyMap<string, OwnedChild>, OwnedRecordIndex>();
+
+/**
+ * Indexes one read of the records: the chat of each of a hundred children asks for its own on every status update, and
+ * a search of all records, or of every entry for an earlier task, per question grew with the number of children. A new
+ * read, after any change to the session, gets a new index.
+ */
+function ownedRecordIndex(records: ReadonlyMap<string, OwnedChild>): OwnedRecordIndex {
+	const known = ownedRecordIndexes.get(records);
+	if (known !== undefined) return known;
+	const byTask = new Map<string, OwnedChild>();
+	const byChild = new Map<string, OwnedChild>();
+	for (const record of records.values()) {
+		if (record.taskId !== undefined && !byTask.has(record.taskId)) byTask.set(record.taskId, record);
+		if (!byChild.has(record.childId)) byChild.set(record.childId, record);
+	}
+	const index = { byTask, byChild, earlierChild: new Map<string, string | undefined>() };
+	ownedRecordIndexes.set(records, index);
+	return index;
+}
+
 /**
  * The child this session launched as task `taskId`, or resumed from it, and why it cannot be resumed, if it cannot:
  * its chat uses this to send a message that resumes it, or to turn read-only.
@@ -352,10 +380,18 @@ export function subagentChildOfTask(
 	ctx: ExtensionContext,
 	taskId: string,
 ): { readonly childId: string; readonly readOnlyReason?: string } | undefined {
-	const records = [...ownedRecords(ctx).values()];
-	const current = records.find((candidate) => candidate.taskId === taskId);
-	const earlier = current === undefined ? childIdOfEarlierTask(ctx, taskId) : undefined;
-	const record = current ?? records.find((candidate) => candidate.childId === earlier);
+	const owned = ownedRecords(ctx);
+	const index = ownedRecordIndex(owned);
+	const current = index.byTask.get(taskId);
+	let earlier: string | undefined;
+	if (current === undefined) {
+		if (index.earlierChild.has(taskId)) earlier = index.earlierChild.get(taskId);
+		else {
+			earlier = childIdOfEarlierTask(ctx, taskId);
+			index.earlierChild.set(taskId, earlier);
+		}
+	}
+	const record = current ?? (earlier === undefined ? undefined : index.byChild.get(earlier));
 	if (record === undefined) return undefined;
 	const terminal = record.state === "terminal" ? NON_RESUMABLE_STATUSES.get(record.terminalStatus ?? "") : undefined;
 	return terminal === undefined

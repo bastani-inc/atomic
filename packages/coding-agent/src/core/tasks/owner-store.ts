@@ -17,7 +17,7 @@ import {
 	taskClockRunning,
 	taskClocksFor,
 } from "./live-elapsed.js";
-import { scopedBackgroundTasks, sessionTasks } from "./session-scope.js";
+import { belongsToSession, scopedBackgroundTasks, sessionTasks } from "./session-scope.js";
 import {
 	type OwnerLease,
 	type TaskLease,
@@ -106,6 +106,11 @@ export class OwnerTaskStore {
 	}
 	taskRecord(id: TaskId): TaskRecord | undefined {
 		return this.records.get(id);
+	}
+	/** The task `id` when `tasks` lists it, found without listing the others. */
+	sessionTask(id: TaskId): TaskRecord | undefined {
+		const record = this.taskRecord(id);
+		return record !== undefined && belongsToSession(record, undefined) ? record : undefined;
 	}
 	isRunnerFinishing(id: TaskId): boolean {
 		return this.supervisor.isRunnerFinishing(this.owner, id);

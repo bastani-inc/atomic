@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { stripVTControlCharacters } from "node:util";
 import { getKeybindings, setKeybindings, stripHintMarkers, type TUI, visibleWidth } from "@bastani/atomic-tui";
-import { test } from "vitest";
+import { test, vi } from "vitest";
 import type { ToolDefinition } from "../../packages/coding-agent/src/core/extensions/types.js";
 import { KeybindingsManager } from "../../packages/coding-agent/src/core/keybindings.js";
 import type { ModelParallelResponse, TaskId, WaitId } from "../../packages/coding-agent/src/core/tasks/contracts.js";
+import { ToolBlock } from "../../packages/coding-agent/src/modes/interactive/components/tool-block.js";
 import { ToolExecutionComponent } from "../../packages/coding-agent/src/modes/interactive/components/tool-execution.js";
 import { initTheme, theme } from "../../packages/coding-agent/src/modes/interactive/theme/theme.js";
 import { SubagentParams } from "../../packages/subagents/src/extension/schemas.js";
@@ -280,6 +281,98 @@ test("a collapsed status card previews a long task in a few indented rows and ex
 	} finally {
 		setKeybindings(previous);
 		card.dispose();
+	}
+});
+
+/**
+ * Formats one parallel launch card of `count` children, changes one child's token count, and draws the card again:
+ * the same card, or one built anew from the same result, as the engine builds it for every frame the host asks for.
+ * Answers how many tool blocks the second drawing formatted.
+ */
+function formatsAfterOneChildChanges(count: number, rebuilt: boolean): number {
+	const render = vi.spyOn(ToolBlock.prototype, "render");
+	const records = Array.from({ length: count }, (_, index) => ({
+		...taskRecord(`sample-${index}`),
+		title: `Read module ${index}`,
+		metrics: { tokenCount: 123 },
+	}));
+	const recordById = new Map(records.map((row) => [row.ref.taskId, row]));
+	const response: ModelParallelResponse = {
+		kind: "parallel",
+		slots: records.map((row, ordinal) => ({
+			ordinal,
+			outcome: {
+				kind: "admitted",
+				observation: {
+					kind: "yielded",
+					taskId: row.ref.taskId,
+					waitId: `wait-${ordinal}` as WaitId,
+					reason: "explicit",
+				},
+			},
+		})),
+	};
+	const state = {};
+	const cards: ReturnType<typeof renderSubagentToolResult>[] = [];
+	const build = () => {
+		const card = renderSubagentToolResult(
+			{ content: [], details: { mode: "parallel", results: [], taskResponse: response } },
+			{ expanded: false, isPartial: false },
+			theme,
+			{
+				state,
+				toolCallId: `parallel-${count}`,
+				invalidate() {},
+				getTaskRecord: (id) => recordById.get(id),
+			},
+		);
+		cards.push(card);
+		return card;
+	};
+	try {
+		const lines = (card: ReturnType<typeof build>) => stripVTControlCharacters(card.render(120).join("\n"));
+		const card = build();
+		assert.equal(lines(card).match(/123 tokens/g)?.length, count);
+		const target = records[Math.floor(count / 2)]!;
+		recordById.set(target.ref.taskId, { ...target, metrics: { tokenCount: 456 } });
+		render.mockClear();
+		const next = lines(rebuilt ? build() : card);
+		assert.equal(next.match(/123 tokens/g)?.length, count - 1);
+		assert.match(next, new RegExp(`${target.title}[^\\n]*\\n[^\\n]*456 tokens`));
+		return render.mock.calls.length;
+	} finally {
+		for (const card of cards) if ("dispose" in card && typeof card.dispose === "function") card.dispose();
+		render.mockRestore();
+	}
+}
+
+test("a single child's live update does not reformat every parallel launch card (#6528)", () => {
+	initTheme("dark");
+	vi.useFakeTimers({ toFake: ["Date"] });
+	try {
+		const ten = formatsAfterOneChildChanges(10, false);
+		const hundred = formatsAfterOneChildChanges(100, false);
+		assert.ok(
+			hundred <= 2 * Math.max(1, ten),
+			`one update formatted ${ten} blocks with 10 children and ${hundred} with 100`,
+		);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+test("a launch card built anew for a frame keeps the rows of the children that did not change", () => {
+	initTheme("dark");
+	vi.useFakeTimers({ toFake: ["Date"] });
+	try {
+		const ten = formatsAfterOneChildChanges(10, true);
+		const hundred = formatsAfterOneChildChanges(100, true);
+		assert.ok(
+			hundred <= 2 * Math.max(1, ten),
+			`one update formatted ${ten} blocks with 10 children and ${hundred} with 100`,
+		);
+	} finally {
+		vi.useRealTimers();
 	}
 });
 
