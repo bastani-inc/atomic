@@ -269,6 +269,17 @@ When a `history://` read or search runs longer than 10 seconds (for example agai
 
 For tool `wait` options and `kill({ id })`, see [Background history searches](/background-tasks#background-history-searches) and [Background tasks reference](/background-tasks/reference).
 
+### The history search index {#history-search-index}
+
+On SQLite and PostgreSQL, a search of a session that the history search index covers reads only the entries that can match, so it stays fast however long the session is. A search reads every entry the index does not cover yet.
+
+- **New entries:** An interactive Atomic session indexes the entries it saves about a tenth of a second after saving them.
+- **Older sessions:** One interactive Atomic session per store catches up the sessions the index does not cover yet, most recently modified first. It works in short steps, rests four times as long as each step took, and waits while its own session is saving entries. It goes on from where it stopped after a restart.
+- **Check coverage:** `atomic storage index status` shows how much of the history the index covers and whether a session is catching it up.
+- **Finish now:** `atomic storage index` indexes everything left at full speed. Sessions stay usable while it runs, and Ctrl+C stops it; the next run goes on from where it stopped.
+
+See [CLI reference](/reference/cli#storage-commands) for the options and output.
+
 ## Session storage {#session-storage}
 
 Atomic saves sessions automatically in `~/.atomic/workflows/journal.sqlite` by default. See [Session storage](/storage) to switch session storage options, share PostgreSQL across machines, or migrate sessions between stores, and see [Worktree snapshots](/worktree-snapshots) for repository snapshots.

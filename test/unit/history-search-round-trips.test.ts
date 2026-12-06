@@ -13,6 +13,7 @@ import {
 	type SessionSearchIndex,
 	type SessionStore,
 } from "../../packages/coding-agent/src/core/storage/session/types.js";
+import { indexSessionHistory, indexStoreHistory } from "../../packages/coding-agent/src/core/tools/history-indexer.js";
 import { createHistoryRouter } from "../../packages/coding-agent/src/core/tools/history-protocol.js";
 import { HISTORY_TEXT_FORMAT } from "../../packages/coding-agent/src/core/tools/history-session.js";
 import type { InternalSearchRequest } from "../../packages/coding-agent/src/core/tools/resource-selectors.js";
@@ -340,7 +341,8 @@ test("a warm history:// search pins its reduced SQLite wait counts for single an
 
 	const router = createHistoryRouter({ cwd: PROJECT, sessionStore: () => store });
 	const req = searchRequest("needle-text");
-	// Warm up every session's search index.
+	// Index every session.
+	assert.equal((await indexStoreHistory(store)).sessions, 3);
 	const warmAll = await router.search?.("history://sessions", req);
 	assert.match(warmAll ?? "", /history:\/\/sessions\/s:121: the needle-text here/);
 	assert.match(warmAll ?? "", /history:\/\/sessions\/t:11: another needle-text/);
@@ -465,10 +467,8 @@ test("randomized histories produce identical candidates and paged search results
 		createHistoryRouter({ cwd: PROJECT, sessionStore: () => s, budget: { bytes, rows, timeMs: 60_000 } });
 	const seqStore = sequentialIndexStore(store, database);
 
-	// Warm index on all sessions.
-	for (const id of ["empty", "short", "updated", "parent", "forked"]) {
-		await routerFor(store, 1_000_000, 10_000_000).search?.(`history://sessions/${id}`, searchRequest("alpha"));
-	}
+	// Index every session.
+	await indexStoreHistory(store);
 
 	// Update "updated" mid-history: append unindexed tail, check partial index, then add oversized entry via extend.
 	const staleCov = await index.coverage("updated", HISTORY_TEXT_FORMAT);
@@ -509,10 +509,10 @@ test("randomized histories produce identical candidates and paged search results
 		}
 	}
 
-	// Replace "updated" (forgets old index + rotates generation) and re-index via search, verifying stale generation returns undefined.
+	// Replace "updated" (forgets old index + rotates generation) and index it again, verifying stale generation returns undefined.
 	await store.replace("updated", header("updated", 20_000), makeEntries(50, "med-rep"), { expectSeq: 110 });
 	assert.equal(await index.candidates("updated", [["alpha"]], 1, 50, 64, staleCov.generation), undefined);
-	await routerFor(store, 1_000_000, 10_000_000).search?.("history://sessions/updated", searchRequest("alpha"));
+	await indexSessionHistory(store, "updated");
 
 	// End-to-end paged history:// search equivalence (with continuations) against sequential two-step candidates.
 	let continuations = 0;

@@ -3,6 +3,7 @@ import { mkdir } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { Value } from "@bastani/atomic-ai/utils/typebox/value";
 import { getAgentDir, getProjectConfigPaths } from "../config.js";
+import { interactiveEngineStartupEnv } from "../utils/interactive-engine-env.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 import { SettingsManager } from "./settings-manager.ts";
@@ -372,6 +373,12 @@ export async function resolveSessionStore(cwd: string, options: SessionStorageOp
 		if (selection.kind === "memory" && options.noSession && options.sessionStore === undefined) {
 			isolatedCliMemoryStores.add(store);
 		}
+		// An interactive session indexes what it writes for history searches, and catches up older sessions (#7116).
+		if (interactiveEngineStartupEnv().child === "1")
+			void import("./tools/history-indexer.js").then(
+				({ keepHistoryIndexed }) => keepHistoryIndexed(store, agentDir),
+				() => undefined,
+			);
 		return store;
 	} catch (error) {
 		if (error instanceof StorageConfigError) {

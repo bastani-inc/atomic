@@ -15,9 +15,13 @@ import { schemaCatalogOf } from "../schema-catalog.js";
 import { queueSqliteSchemaSetup } from "../sqlite-open-batch.js";
 import { type RunSequence, sequenceRunner } from "../statement-sequence.js";
 import type {
+	SessionSearchBacklogItem,
+	SessionSearchBacklogPage,
+	SessionSearchBacklogQuery,
 	SessionSearchCoverage,
 	SessionSearchExtendOptions,
 	SessionSearchIndex,
+	SessionSearchIndexSummary,
 	SessionSearchText,
 } from "./types.js";
 import { yieldTurn } from "./yield-turn.js";
@@ -69,6 +73,8 @@ const SEARCH_ENTRIES_AUTOVACUUM = `autovacuum_vacuum_insert_threshold = ${SEARCH
 export const SEARCH_PART_CHARS = 4_096;
 export const SEARCH_PART_OVERLAP = 512;
 export const MAX_INDEXED_ENTRY_CHARS = 8 * 1024 * 1024;
+/** The most sessions one page of {@link SqlSessionSearchIndex.backlog} reads. */
+export const SEARCH_BACKLOG_PAGE = 2_048;
 
 type SearchTables = Readonly<Record<keyof typeof SESSION_SEARCH_TABLES, string>>;
 interface SessionTables {
@@ -765,6 +771,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 	private mayMerge = true;
 	/** The connection the index's queries of a session read on; see `readOn`. */
 	private reads: (sessionId: string) => Promise<SqliteDatabase> | SqliteDatabase = () => this.database;
+	private readonly writtenListeners = new Set<(sessionId: string, lastSeq: number) => void>();
 
 	private constructor(database: SqliteDatabase, sessionTables: SessionTables, tables: SearchTables) {
 		this.database = database;
@@ -908,6 +915,84 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 	 */
 	readOn(reader: (sessionId: string) => Promise<SqliteDatabase> | SqliteDatabase): void {
 		this.reads = reader;
+	}
+
+	onWritten(listener: (sessionId: string, lastSeq: number) => void): () => void {
+		this.writtenListeners.add(listener);
+		return () => {
+			this.writtenListeners.delete(listener);
+		};
+	}
+
+	/** Tells the listeners that a write of session `sessionId`, which now ends at entry `lastSeq`, committed. */
+	noteWritten(sessionId: string, lastSeq: number): void {
+		for (const listener of this.writtenListeners) {
+			try {
+				listener(sessionId, lastSeq);
+			} catch {
+				// A listener's failure is its own: the write committed.
+			}
+		}
+	}
+
+	async backlog(format: number, page: SessionSearchBacklogQuery = {}): Promise<SessionSearchBacklogPage> {
+		const limit = Math.max(1, Math.min(page.limit ?? SEARCH_BACKLOG_PAGE, SEARCH_BACKLOG_PAGE));
+		// A page of sessions by id, so each statement reads a bounded part of the sessions table however many it holds.
+		const rows = await this.database.all<
+			SqliteRow & {
+				session_id: string;
+				last_seq: number | bigint;
+				modified_at: string;
+				indexed_seq: number | bigint | null;
+			}
+		>(
+			`SELECT s.id AS session_id, s.last_seq, s.modified_at,
+				CASE WHEN st.format = ? AND st.revision LIKE 'g:%' THEN st.indexed_seq ELSE 0 END AS indexed_seq
+			FROM (SELECT id, last_seq, modified_at FROM ${this.sessionTables.sessions} WHERE id > ? ORDER BY id LIMIT ?) s
+			LEFT JOIN ${this.tables.state} st ON st.session_id = s.id
+			ORDER BY s.id`,
+			format,
+			page.after ?? "",
+			limit,
+		);
+		const items: SessionSearchBacklogItem[] = [];
+		for (const row of rows) {
+			const lastSeq = Number(row.last_seq);
+			const indexedSeq = Number(row.indexed_seq ?? 0);
+			if (lastSeq > 1 && indexedSeq !== lastSeq)
+				items.push({
+					sessionId: row.session_id,
+					indexedSeq: Math.min(indexedSeq, lastSeq),
+					lastSeq,
+					modifiedAt: row.modified_at,
+				});
+		}
+		return rows.length < limit ? { items } : { items, next: rows.at(-1)!.session_id };
+	}
+
+	async summary(format: number): Promise<SessionSearchIndexSummary> {
+		const row = await this.database.get<
+			SqliteRow & {
+				sessions: number | bigint | string;
+				entries: number | bigint | string;
+				complete_sessions: number | bigint | string;
+				indexed_entries: number | bigint | string;
+			}
+		>(
+			`SELECT count(*) AS sessions, coalesce(sum(s.last_seq), 0) AS entries,
+				coalesce(sum(CASE WHEN st.format = ? AND st.indexed_seq >= s.last_seq THEN 1 ELSE 0 END), 0) AS complete_sessions,
+				coalesce(sum(CASE WHEN st.format = ? THEN CASE WHEN st.indexed_seq < s.last_seq THEN st.indexed_seq ELSE s.last_seq END ELSE 0 END), 0) AS indexed_entries
+			FROM ${this.sessionTables.sessions} s LEFT JOIN ${this.tables.state} st ON st.session_id = s.id
+			WHERE s.last_seq > 1`,
+			format,
+			format,
+		);
+		return {
+			sessions: Number(row?.sessions ?? 0),
+			entries: Number(row?.entries ?? 0),
+			completeSessions: Number(row?.complete_sessions ?? 0),
+			indexedEntries: Number(row?.indexed_entries ?? 0),
+		};
 	}
 
 	async coverage(sessionId: string, format: number): Promise<SessionSearchCoverage | undefined> {

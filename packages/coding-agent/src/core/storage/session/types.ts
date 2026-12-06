@@ -520,6 +520,12 @@ export interface SessionEntriesQuery {
 	 * take it past `maxChars`, unless that entry comes first.
 	 */
 	readonly seqs?: readonly number[];
+	/**
+	 * Return every entry as `rawChunks`, its stored JSON as bytes, with a placeholder `entry`, so a reader that renders
+	 * entries on another thread does not parse them on its own. Entries of `skipTypes` may still be returned. A store
+	 * may ignore it and return parsed entries.
+	 */
+	readonly raw?: boolean;
 	readonly signal?: AbortSignal;
 }
 
@@ -559,6 +565,40 @@ export interface SessionSearchExtendOptions {
 	readonly signal?: AbortSignal;
 }
 
+/** A session whose search index does not reach its last entry yet. */
+export interface SessionSearchBacklogItem {
+	readonly sessionId: string;
+	/** The last entry the index covers, 0 when it covers none or was built for another text format. */
+	readonly indexedSeq: number;
+	readonly lastSeq: number;
+	/** When the session last changed, as an ISO 8601 timestamp. */
+	readonly modifiedAt: string;
+}
+
+/** Which page of the backlog to read: the sessions after `after`, by id. */
+export interface SessionSearchBacklogQuery {
+	/** The `next` of the previous page; the first page when absent. */
+	readonly after?: string;
+	/** The most sessions the page reads, whether or not they are in the backlog. */
+	readonly limit?: number;
+}
+
+export interface SessionSearchBacklogPage {
+	/** The sessions of the page the index does not cover through their last entry, by id. */
+	readonly items: readonly SessionSearchBacklogItem[];
+	/** Where the next page starts; absent on the last page. */
+	readonly next?: string;
+}
+
+/** How much of a store's history the search index covers, counting sessions of more than one entry only. */
+export interface SessionSearchIndexSummary {
+	readonly sessions: number;
+	readonly entries: number;
+	/** Sessions the index covers through their last entry. */
+	readonly completeSessions: number;
+	readonly indexedEntries: number;
+}
+
 export interface SessionSearchIndex {
 	coverage(sessionId: string, format: number): Promise<SessionSearchCoverage | undefined>;
 	extend(
@@ -578,6 +618,19 @@ export interface SessionSearchIndex {
 		generation?: string,
 		signal?: AbortSignal,
 	): Promise<readonly number[] | undefined>;
+	/**
+	 * One page of the sessions of more than one entry whose index for text format `format` does not reach their last
+	 * entry, in id order. Each page reads a bounded part of the store. Absent where the index cannot list them.
+	 */
+	backlog?(format: number, page?: SessionSearchBacklogQuery): Promise<SessionSearchBacklogPage>;
+	/**
+	 * Calls `listener` after each write of a session's entries commits, with the session and its last entry, so new
+	 * entries can be indexed as they are saved. Returns a function that stops the calls. Absent where the index is not
+	 * told of writes.
+	 */
+	onWritten?(listener: (sessionId: string, lastSeq: number) => void): () => void;
+	/** How much of the store the index for text format `format` covers. Absent where the index cannot count it. */
+	summary?(format: number): Promise<SessionSearchIndexSummary>;
 }
 
 /** The most candidates one task-reference duplicate query takes. */

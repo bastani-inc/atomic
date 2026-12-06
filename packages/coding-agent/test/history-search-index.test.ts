@@ -8,6 +8,7 @@ import type { SqliteDatabase, SqliteExecutor, SqliteRow, SqliteValue } from "../
 import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.js";
 import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.js";
 import { SESSION_FORMAT_VERSION, type SessionRecordHeader } from "../src/core/storage/session/types.js";
+import { indexSessionHistory } from "../src/core/tools/history-indexer.js";
 import { createHistoryRouter } from "../src/core/tools/history-protocol.js";
 import { HISTORY_TEXT_FORMAT } from "../src/core/tools/history-session.js";
 import type { InternalSearchRequest } from "../src/core/tools/resource-selectors.js";
@@ -163,6 +164,7 @@ describe("history:// search index (#5250)", () => {
 			const pattern = "(?i:aꟋb)";
 			const first = (await router.search?.("history://sessions/inline-case", request(pattern))) ?? "";
 			assert.match(first, /^history:\/\/sessions\/inline-case:1: aɤb$/m);
+			await indexSessionHistory(store, "inline-case");
 			assert.equal((await store.searchIndex?.coverage("inline-case", HISTORY_TEXT_FORMAT))?.indexedSeq, 2);
 			assert.equal(await router.search?.("history://sessions/inline-case", request(pattern)), first);
 		} finally {
@@ -171,7 +173,7 @@ describe("history:// search index (#5250)", () => {
 		}
 	});
 
-	it("indexes a session with a NUL character in an entry, so later searches read only candidates (#5250)", async () => {
+	it("indexes a session with a NUL character in an entry, so later searches read only candidates (#5250, #7116)", async () => {
 		const raw = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
 		const { database, entryRows } = countingDatabase(raw);
 		const store = await SqlSessionStore.open(database);
@@ -188,10 +190,11 @@ describe("history:// search index (#5250)", () => {
 			const router = createHistoryRouter({ cwd: PROJECT, sessionStore: () => store });
 			const first = (await router.search?.("history://sessions/nul", request("nul-needle"))) ?? "";
 			assert.match(first, new RegExp(`^history://sessions/nul:${NEEDLE_SEQ}: the nul-needle entry$`, "m"));
+			await indexSessionHistory(store, "nul");
 			assert.equal(
 				(await store.searchIndex?.coverage("nul", HISTORY_TEXT_FORMAT))?.indexedSeq,
 				NUL_SESSION_ENTRIES,
-				"the first search indexed the whole session",
+				"the indexer indexed the whole session",
 			);
 			const before = entryRows();
 			const second = (await router.search?.("history://sessions/nul", request("nul-needle"))) ?? "";

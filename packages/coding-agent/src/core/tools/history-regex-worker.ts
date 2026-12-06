@@ -1,6 +1,12 @@
 import { Worker } from "node:worker_threads";
 import { setLongTimeoutAt } from "@bastani/atomic-timers";
 import { EVAL_WORKER_BUILTIN, evalWorkerExecArgv } from "../../utils/worker-threads.js";
+import {
+	MAX_INDEXED_ENTRY_CHARS,
+	SEARCH_PART_CHARS,
+	SEARCH_PART_OVERLAP,
+} from "../storage/session/session-search-index.js";
+import type { SessionSearchText } from "../storage/session/types.js";
 import type { NativeTextSearchOptions } from "./search-native.ts";
 
 export type WorkerOutlineKind = "user" | "compaction" | "branch summary";
@@ -32,8 +38,48 @@ const WORKER_SCRIPT = `
 ${EVAL_WORKER_BUILTIN}
 const { parentPort } = builtin("node:worker_threads");
 const LINE_WIDTH = 4000;
+const SEARCH_PART_CHARS = ${SEARCH_PART_CHARS};
+const SEARCH_PART_OVERLAP = ${SEARCH_PART_OVERLAP};
+const MAX_INDEXED_ENTRY_CHARS = ${MAX_INDEXED_ENTRY_CHARS};
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+
+// splitSearchTextParts of session-search-index.ts.
+function searchTextParts(text) {
+	if (text.length <= SEARCH_PART_CHARS + SEARCH_PART_OVERLAP) return [text];
+	const parts = [];
+	for (let start = 0; ; ) {
+		let end = Math.min(text.length, start + SEARCH_PART_CHARS + SEARCH_PART_OVERLAP);
+		if (end < text.length && isHighSurrogate(text.charCodeAt(end - 1))) end--;
+		parts.push(text.slice(start, end));
+		if (end >= text.length) return parts;
+		start += SEARCH_PART_CHARS;
+		if (isHighSurrogate(text.charCodeAt(start - 1))) start--;
+	}
+}
+
+function isHighSurrogate(code) {
+	return code >= 0xd800 && code <= 0xdbff;
+}
+
+function joinChunks(chunks) {
+	if (chunks.length === 1) return chunks[0];
+	const total = chunks.reduce((sum, c) => sum + c.byteLength, 0);
+	const bytes = new Uint8Array(total);
+	let offset = 0;
+	for (const c of chunks) {
+		bytes.set(c, offset);
+		offset += c.byteLength;
+	}
+	return bytes;
+}
+
+function parseEntry(chunks, formatVersion) {
+	const parsed = JSON.parse(decoder.decode(joinChunks(chunks)));
+	return formatVersion !== undefined && formatVersion < 3 && parsed && parsed.type === "message" && parsed.message && parsed.message.role === "hookMessage"
+		? { ...parsed, message: { ...parsed.message, role: "custom" } }
+		: parsed;
+}
 
 function wrapLine(line) {
 	const parts = [];
@@ -590,24 +636,22 @@ parentPort.on("message", (msg) => {
 			parentPort.postMessage({ id: msg.id, matches });
 			return;
 		}
-		if (msg.op === "entry") {
-			const chunks = msg.chunks;
-			let bytes;
-			if (chunks.length === 1) bytes = chunks[0];
-			else {
-				const total = chunks.reduce((sum, c) => sum + c.byteLength, 0);
-				bytes = new Uint8Array(total);
-				let offset = 0;
-				for (const c of chunks) {
-					bytes.set(c, offset);
-					offset += c.byteLength;
-				}
+		if (msg.op === "texts") {
+			const texts = [];
+			for (const item of msg.items) {
+				const entry = parseEntry(item.chunks, item.formatVersion);
+				if (entry && msg.skipTypes.includes(entry.type)) continue;
+				const lines = entryLines(entry);
+				if (lines.length === 0) continue;
+				const text = lines.join("\\n");
+				if (text.length + 1 > MAX_INDEXED_ENTRY_CHARS) texts.push({ seq: item.seq, oversized: true });
+				else texts.push({ seq: item.seq, parts: searchTextParts(text) });
 			}
-			const parsed = JSON.parse(decoder.decode(bytes));
-			const entry =
-				msg.formatVersion !== undefined && msg.formatVersion < 3 && parsed && parsed.type === "message" && parsed.message && parsed.message.role === "hookMessage"
-					? { ...parsed, message: { ...parsed.message, role: "custom" } }
-					: parsed;
+			parentPort.postMessage({ id: msg.id, texts });
+			return;
+		}
+		if (msg.op === "entry") {
+			const entry = parseEntry(msg.chunks, msg.formatVersion);
 			const outline = classify(entry, msg.previewChars);
 			const lines = entryLines(entry);
 			const renderedUtf8 = encoder.encode(lines.join("\\n"));
@@ -629,6 +673,7 @@ interface WorkerReplies {
 	readonly lines: { readonly matchedIndices: readonly number[] };
 	readonly multiline: { readonly matches: readonly MultilineSpan[] };
 	readonly entry: { readonly outline: WorkerOutlineInfo; readonly renderedUtf8: Uint8Array };
+	readonly texts: { readonly texts: readonly SessionSearchText[] };
 }
 
 interface PatternRequest {
@@ -659,12 +704,28 @@ interface WorkerRequests {
 		readonly previewChars: number;
 		readonly formatVersion: number | undefined;
 	};
+	readonly texts: {
+		readonly op: "texts";
+		readonly items: readonly RawEntryItem[];
+		readonly skipTypes: readonly string[];
+	};
+}
+
+/** An entry's stored JSON, as bytes, for the worker to parse and render. */
+export interface RawEntryItem {
+	readonly seq: number;
+	readonly chunks: readonly Uint8Array[];
+	readonly formatVersion?: number;
 }
 
 type WorkerOp = keyof WorkerReplies;
 
 type WorkerReply = { readonly id: number; readonly error?: string } & Partial<
-	WorkerReplies["native-lines"] & WorkerReplies["lines"] & WorkerReplies["multiline"] & WorkerReplies["entry"]
+	WorkerReplies["native-lines"] &
+		WorkerReplies["lines"] &
+		WorkerReplies["multiline"] &
+		WorkerReplies["entry"] &
+		WorkerReplies["texts"]
 >;
 
 type TaskOutcome = { readonly reply: WorkerReply } | { readonly timedOut: true } | { readonly error: Error };
@@ -974,4 +1035,30 @@ export async function renderRawEntryInWorker(
 	);
 	if ("timedOut" in result) return result;
 	return { outline: result.value.outline, renderedUtf8: result.value.renderedUtf8 };
+}
+
+/**
+ * The search index text of `items`, entries as their stored JSON, parsed and rendered on the worker thread as
+ * `history://` renders them: each entry's text in overlapping parts, or a mark that it is too large to index. Entries
+ * of `skipTypes`, and entries that render no line, have none. Stops only on `signal`.
+ */
+export async function searchTextsInWorker(
+	items: readonly RawEntryItem[],
+	skipTypes: readonly string[],
+	signal?: AbortSignal,
+): Promise<readonly SessionSearchText[]> {
+	const transfer = new Set<ArrayBuffer>();
+	for (const item of items)
+		for (const chunk of item.chunks)
+			if (
+				chunk.buffer instanceof ArrayBuffer &&
+				chunk.byteOffset === 0 &&
+				chunk.byteLength === chunk.buffer.byteLength
+			)
+				transfer.add(chunk.buffer);
+	const result = await runWorkerTask<"texts">({ op: "texts", items, skipTypes }, Number.POSITIVE_INFINITY, signal, [
+		...transfer,
+	]);
+	if ("timedOut" in result) throw new Error("Rendering entries for the search index timed out");
+	return result.value.texts;
 }
