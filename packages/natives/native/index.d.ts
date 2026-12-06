@@ -585,6 +585,26 @@ export type Execution =
   | { kind: 'cancelling'; cause: CancelCause }
   | { kind: 'settled'; result: TaskResult }
 
+/**
+ * The file system that holds `path` (a link is followed), read on a worker thread. Throws when it can't be read, and
+ * off macOS and Windows.
+ */
+export declare function fileSystemOf(path: string): Promise<FileSystemOf>
+
+/** The file system that holds a folder. */
+export interface FileSystemOf {
+  /**
+   * Its name as the platform reports it, such as "apfs", "smbfs" or "nfs" on macOS and "NTFS" or "ReFS" on
+   * Windows; empty when Windows can't read a network drive's.
+   */
+  name: string
+  /**
+   * True when the platform counts it as on this machine: `MNT_LOCAL` on macOS; a fixed, removable or RAM drive
+   * on Windows, not a network drive or share.
+   */
+  local: boolean
+}
+
 /** Resolved filesystem entry kind for glob filters and match metadata. */
 export declare enum FileType {
   /** Regular file. */

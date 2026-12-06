@@ -51,6 +51,7 @@ const EXPECTED_NATIVE_EXPORTS = [
 	"closeNativeFd",
 	"containProcessTree",
 	"containProcessTreeAllowingBreakaway",
+	"fileSystemOf",
 	"fsyncDescriptor",
 	"glob",
 	"grep",
