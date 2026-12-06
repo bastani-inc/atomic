@@ -1,3 +1,4 @@
+import { mkdir } from "node:fs/promises";
 import type { ThinkingLevel } from "@bastani/atomic-agent-core";
 import { drainPendingOAuthRotations, normalizeProviderId } from "@bastani/atomic-ai";
 import { setCapabilityOverrides } from "@bastani/atomic-tui";
@@ -278,6 +279,12 @@ export async function main(argv: string[], options?: MainOptions) {
 			return;
 		}
 	}
+	// Atomic's folder, and the folder above it, are made private whatever the umask, before anything writes to them: a
+	// shell with umask 002, Ubuntu's default, would make them writable by the group, and `atomic storage cleanup` refuses
+	// a store in a folder another account could change. A folder that is there keeps its mode. One that can't be made
+	// is left to the code that writes to it, as before. `atomic storage` commands make nothing they don't need
+	// (`status` never creates a missing agent directory), and a store they open makes its own folders private.
+	if (args[0] !== "storage") await mkdir(agentDir, { recursive: true, mode: 0o700 }).catch(() => undefined);
 	// Before the first settings load, so a removed routing setting is not also reported as ignored. When another process
 	// holds the file, its migration below tries again, and the load's "ignored" warning waits for that.
 	removeSavedModelRoutingSettings(cwd, { retryLater: true });

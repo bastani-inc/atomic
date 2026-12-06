@@ -171,6 +171,8 @@ Atomic checks at most 50,000 entries for at most 1 second, both for that search 
 
 `atomic storage status` never creates a missing agent directory. A read-only agent directory works as long as the storage home is writable.
 
+Atomic creates the agent directory, `~/.atomic` above it, and the folders of a SQLite store with mode `700`, whatever your umask, so no other account and no other member of your group can change them. With umask 002, Ubuntu's default, they used to be writable by your group. A folder that already exists keeps its mode; to make one private, run `chmod g-w FOLDER`, or `chmod go-w FOLDER` if other accounts can write it too.
+
 ## Locks in the agent directory
 
 Processes sharing an agent directory coordinate writes to `settings.json`, `auth.json`, project trust decisions, and session claims through adjacent lock files. If a process exits while holding a lock, the next process takes it over.
