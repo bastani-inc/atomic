@@ -326,11 +326,13 @@ Inside a Linux container started without extra privileges, Atomic checks for `/d
 
 Atomic uses the folders in `snapshots.imageDir` only while no other account can change them, because their markers choose which disk image a save reads and a restore replaces. Like OpenSSH (`StrictModes`), PostgreSQL and GnuPG, it checks owner and permissions:
 
-- The image folder, each worktree's folder inside it, and every folder above them belong to you or root. On Windows they belong to you, `SYSTEM`, Administrators or TrustedInstaller.
+- The image folder, each worktree's folder inside it, and every folder above them belong to you or root. On Windows they belong to you, `SYSTEM`, Administrators or TrustedInstaller. Accounts with the backup, restore or take-ownership privileges, such as Backup Operators, can change any folder whatever its permissions.
 - No other account can write, rename or replace any of them.
 - They're on a local disk. On a network share or a userspace file system (NFS, SMB, FUSE and the like), a server decides who can change a folder, whatever its permissions say, so Atomic refuses one there.
 
 When a check fails, Atomic refuses with `state-folder-not-private`. The message names the folder and gives the command that fixes it.
+
+Keep `snapshots.imageDir` out of folders a sync client mirrors (OneDrive, Dropbox, iCloud Drive, Google Drive). The client changes them as you whenever the synced copy changes elsewhere, so anyone who can write that copy can change your state folders.
 
 Overlayfs, the root file system of most containers, is accepted on the same owner and permission checks. Those checks see the permissions the overlay shows, not the folders it's built from (its layers). Whoever can write a layer folder can add, remove or rename entries in a state folder, or replace a folder above it, whatever the overlay's permissions say. The kernel's [overlayfs documentation](https://docs.kernel.org/filesystems/overlayfs.html) calls changes to the layers of a mounted overlay unsupported, with undefined results, but the kernel doesn't stop them. Who can write the layers depends on what set up the overlay:
 

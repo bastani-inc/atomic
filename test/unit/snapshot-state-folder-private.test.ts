@@ -590,6 +590,27 @@ describe("snapshot state folders are private to this account", () => {
 		});
 	});
 
+	test.skipIf(posix)("on Windows a worktree state folder later granted to another account is refused", async () => {
+		const imageDir = join(tempRoot(), "images");
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		await writeChainMarker(stateDir, marker(imageDir));
+		assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+		execFileSync("icacls", [stateDir, "/grant", "*S-1-5-32-545:(OI)(CI)M"], { windowsHide: true });
+		refusalOf(await refusalFrom(readChainMarker(stateDir)), stateDir);
+	});
+
+	test.skipIf(posix)(
+		"on Windows an image folder granted to another account after it was checked is refused",
+		async () => {
+			const imageDir = join(tempRoot(), "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			await writeChainMarker(stateDir, marker(imageDir));
+			assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+			execFileSync("icacls", [imageDir, "/grant", "*S-1-5-32-545:(OI)(CI)M"], { windowsHide: true });
+			refusalOf(await refusalFrom(readChainMarker(stateDir)), imageDir);
+		},
+	);
+
 	test.skipIf(posix)(
 		"on Windows, a state folder below a folder other accounts can rename is refused before anything is created, and the suggested command fixes it",
 		async () => {

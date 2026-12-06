@@ -15,8 +15,9 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createModuleRequire } from "../../utils/module-require.js";
 import {
 	evaluateWindowsDirectoryAbove,
+	evaluateWindowsDirectorySecurity,
 	readWindowsDirectorySecurityAsync,
-	verifyWindowsDirectorySecurityAsync,
+	windowsAccessEntries,
 } from "../tools/windows-directory-security.ts";
 import { SnapshotError } from "./types.js";
 
@@ -121,7 +122,7 @@ export async function assertPrivateStateFolder(folder: string): Promise<boolean>
 	if (process.platform === "win32") {
 		const foreign = await foreignFileSystem(path).catch((error: unknown) => `can't be checked (${errorCode(error)})`);
 		if (foreign !== undefined) throw notPrivate(path, `it ${foreign}`, LOCAL_DISK_FIX);
-		const refusal = await verifyWindowsDirectorySecurityAsync(path);
+		const refusal = await windowsStateFolderRefusal(path, st);
 		if (refusal !== undefined) throw notPrivate(path, refusal, await windowsFix(path));
 	} else {
 		const refusal = await posixFolderRefusal(path, st);
@@ -310,6 +311,25 @@ async function posixFolderAboveRefusal(
 		}
 	}
 	return overlayLayerRefusal(path, folder, overlays);
+}
+
+/**
+ * Why the Windows state folder `path` (its lstat `st`) isn't private, read again whenever its identity or change time
+ * moves, as on Linux and macOS: a grant added later counts, and so does one on a folder inside a folder already
+ * checked. The resolved access rules must match the SDDL entry by entry, as for the folders above.
+ */
+async function windowsStateFolderRefusal(path: string, st: Stats): Promise<string | undefined> {
+	const key = `itself:${path}`;
+	const identity = `${st.dev}:${st.ino}:${st.birthtimeMs}:${st.ctimeMs}`;
+	if (foundSafe.get(key) === identity) return undefined;
+	const security = await readWindowsDirectorySecurityAsync(path);
+	if (security === undefined) return "its ownership could not be verified";
+	const refusal =
+		windowsAccessEntries(security) === undefined
+			? "its access control list could not be verified"
+			: evaluateWindowsDirectorySecurity(security);
+	if (refusal === undefined) foundSafe.set(key, identity);
+	return refusal;
 }
 
 async function windowsFolderAboveRefusal(path: string, folder: string, st: Stats): Promise<SnapshotError | undefined> {
