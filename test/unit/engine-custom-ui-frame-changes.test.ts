@@ -146,7 +146,7 @@ interface Pipe {
 	dispose(): void;
 }
 
-async function pipe(frameDiffs = true): Promise<Pipe> {
+async function pipe(frameDiffs = true, kind: "custom" | "widget" = "custom"): Promise<Pipe> {
 	setCapabilities({ images: null, trueColor: true, hyperlinks: true });
 	const listeners: Array<(message: InteractiveEngineMessage) => void> = [];
 	const engineFrames: InteractiveEngineMessage[] = [];
@@ -196,7 +196,11 @@ async function pipe(frameDiffs = true): Promise<Pipe> {
 			return new Promise<T>(() => {});
 		},
 		requestRender: () => {},
-		setWidget: () => {},
+		setWidget: (_key, content) => {
+			if (typeof content !== "function") return;
+			const tui = { terminal: { rows: 40, columns: 100, colorDepth: 24 }, requestRender() {} } as unknown as TUI;
+			hostComponent = content(tui, {} as never) as Component;
+		},
 		onWidgetRelease: () => () => {},
 	};
 	const controller = new RemoteComponentController(runtime, ui, {
@@ -204,14 +208,16 @@ async function pipe(frameDiffs = true): Promise<Pipe> {
 		onRendererReplaced: () => () => {},
 	});
 	let engineTui: TUI | undefined;
-	void service.custom((tui: TUI) => {
+	const document = (tui: TUI) => {
 		engineTui = tui;
 		return {
 			render: () => rows.map((current) => current.text),
 			paintedRowKey: (index: number) => rows[index]?.key,
 			invalidate() {},
 		} as Component;
-	});
+	};
+	if (kind === "widget") service.setWidget("frame-changes.test", document);
+	else void service.custom(document);
 	for (let attempt = 0; attempt < 200 && hostComponent === undefined; attempt++) await sleep(5);
 	assert.ok(hostComponent && engineTui, "the component opened on both sides");
 	return {
@@ -360,6 +366,97 @@ describe("a component's frames between the engine and the host", () => {
 				hostLines(p),
 				rows.map((r) => r.text),
 			);
+		} finally {
+			p.dispose();
+		}
+	});
+
+	test("the frame a host asks for while it holds the engine's last frame comes as a change", async () => {
+		const p = await pipe();
+		try {
+			const rows = Array.from({ length: 2_000 }, () => row());
+			p.setRows(rows);
+			hostLines(p);
+			const held = p.engineFrames.at(-1);
+			assert.ok(held?.type === "engine_custom_frame");
+			// The document grows, and the host asks for a frame before the engine paints one itself.
+			const added = [...rows, row()];
+			p.setRows(added);
+			p.deliver({ type: "engine_custom_invalidate", componentId: held.componentId });
+			assert.deepEqual(
+				hostLines(p),
+				added.map((r) => r.text),
+			);
+			const request = p.commands.filter((c) => c.type === "engine_custom_render").at(-1);
+			assert.ok(request?.type === "engine_custom_render");
+			assert.deepEqual(request.held, { stream: held.stream, frame: held.frame });
+			const answer = p.engineFrames.at(-1);
+			assert.ok(answer?.type === "engine_custom_frame");
+			assert.equal(answer.base, held.frame);
+			assert.deepEqual(answer.lines, [added.at(-1)!.text]);
+		} finally {
+			p.dispose();
+		}
+	});
+
+	test("the frame a host asks for while it holds an earlier frame than the engine's last comes whole", async () => {
+		const p = await pipe();
+		try {
+			let rows = Array.from({ length: 5 }, () => row());
+			p.setRows(rows);
+			hostLines(p);
+			// The host sets the engine's next frame aside, then asks for one.
+			rows = [...rows, row()];
+			p.setRows(rows);
+			p.dropFrames(() => true);
+			p.engine().tui.renderNow();
+			p.dropFrames(() => false);
+			const setAside = p.engineFrames.at(-1);
+			assert.ok(setAside?.type === "engine_custom_frame" && setAside.base !== undefined);
+			rows = [...rows, row()];
+			p.setRows(rows);
+			p.deliver({ type: "engine_custom_invalidate", componentId: setAside.componentId });
+			assert.deepEqual(
+				hostLines(p),
+				rows.map((r) => r.text),
+			);
+			const answer = p.engineFrames.at(-1);
+			assert.ok(answer?.type === "engine_custom_frame");
+			assert.equal(answer.base, undefined);
+			assert.equal(answer.lines.length, rows.length);
+		} finally {
+			p.dispose();
+		}
+	});
+
+	test("a widget's repaint, which the host asks for, comes as a change", async () => {
+		const p = await pipe(true, "widget");
+		try {
+			const rows = Array.from({ length: 300 }, () => row());
+			p.setRows(rows);
+			p.host().render(100);
+			await sleep(20);
+			assert.deepEqual(
+				p.host().render(100),
+				rows.map((r) => r.text),
+			);
+			const added = [...rows, row()];
+			p.setRows(added);
+			p.engine().tui.requestRender();
+			let drawn: string[] = [];
+			for (let attempt = 0; attempt < 100; attempt++) {
+				await sleep(5);
+				drawn = p.host().render(100);
+				if (drawn.length === added.length) break;
+			}
+			assert.deepEqual(
+				drawn,
+				added.map((r) => r.text),
+			);
+			const answer = p.engineFrames.at(-1);
+			assert.ok(answer?.type === "engine_custom_frame");
+			assert.ok(answer.base !== undefined, "the widget's frame came as a change");
+			assert.deepEqual(answer.lines, [added.at(-1)!.text]);
 		} finally {
 			p.dispose();
 		}

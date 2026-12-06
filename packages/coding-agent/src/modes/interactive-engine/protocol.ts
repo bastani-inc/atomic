@@ -342,6 +342,11 @@ export type InteractiveEngineCommand =
 			colorDepth?: number;
 			/** The host applies frames sent as changes to the frame it holds (`base`, `splice`). */
 			frameDiffs?: true;
+			/**
+			 * The frame the host holds, so the frame answering this request can be sent as a change to it when it is the
+			 * last frame the engine sent. Absent when the host holds none; the answer is then whole.
+			 */
+			held?: { stream: string; frame: number };
 	  }
 	/** A key for the component; `hint` when a click on a key hint sent it, which acts whatever the prompt holds. */
 	| { type: "engine_custom_input"; componentId: string; requestId: number; data: string; hint?: true }
@@ -1044,6 +1049,9 @@ export function parseInteractiveEngineCommand(line: string): InteractiveEngineCo
 				: {}),
 			...(hostMode === undefined ? {} : { hostMode }),
 			...(value.frameDiffs === true ? { frameDiffs: true as const } : {}),
+			...(isJsonObject(value.held) && typeof value.held.stream === "string" && isCellCount(value.held.frame)
+				? { held: { stream: value.held.stream, frame: value.held.frame } }
+				: {}),
 		};
 	}
 	if (value.type === "engine_custom_input" && typeof value.requestId === "number" && typeof value.data === "string")
