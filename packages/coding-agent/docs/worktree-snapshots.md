@@ -407,14 +407,20 @@ Moving `snapshots.imageDir` and `snapshots.baseCacheDir` onto an XFS (`reflink=1
        ```
      </Tab>
      <Tab title="Option B: Sparse loop file">
-       Create and mount a 50 GiB sparse XFS loop file on an existing ext4 disk:
+       Create and mount a 50 GiB sparse XFS loop file on an existing ext4 disk. Keep the file in a folder only root can change: the kernel reads the file system from it, so anyone who can write the file can hand the kernel a damaged file system.
 
        ```bash
-       truncate -s 50G "$HOME/atomic-snapshots-xfs.img"
-       mkfs.xfs -m reflink=1 "$HOME/atomic-snapshots-xfs.img"
+       sudo install -d -m 0700 -o root -g root /var/lib/atomic
+       sudo truncate -s 50G /var/lib/atomic/images.xfs
+       sudo chmod 0600 /var/lib/atomic/images.xfs
+       sudo mkfs.xfs -m reflink=1 /var/lib/atomic/images.xfs
        sudo mkdir -p /mnt/atomic-snapshots
-       sudo mount -o loop "$HOME/atomic-snapshots-xfs.img" /mnt/atomic-snapshots
+       sudo mount -o loop,nosuid,nodev,noatime /var/lib/atomic/images.xfs /mnt/atomic-snapshots
        ```
+
+       Confirm that `sudo stat -c '%U %a' /var/lib/atomic/images.xfs` prints `root 600` and `findmnt -n -o SOURCE,FSTYPE /mnt/atomic-snapshots` prints a `/dev/loop` device and `xfs`.
+
+       The disk that holds `/var/lib/atomic` fills as your worktrees fill, and when it is full the worktrees' writes are lost without an error. Atomic checks that disk's free space too (see "Free disk space for the image" in [What snapshots cost](#what-snapshots-cost)), so keep room on it for the images' full size.
      </Tab>
    </Tabs>
 
