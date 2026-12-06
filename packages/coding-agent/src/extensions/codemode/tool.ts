@@ -261,58 +261,36 @@ function describeScriptCall(tool: AgentTool): string {
 	return reuseRendered(
 		scriptCalls,
 		tool,
-		"[]",
+		[],
 		() =>
 			`${tool.description.trim()}\n\nCodemode: \`tools.${toCodemodeIdentifier(tool.name)}(args)\` resolves to ${describeOutput(tool.name, toCodemodeDeclaration(tool).outputSchema)}.`,
 	);
 }
 /** A nested tool's section in the codemode description: its identifier and its rendered declaration. */
 function toolSection(tool: AgentTool, guidelines: readonly string[] | undefined): string {
-	return reuseRendered(sections, tool, JSON.stringify(guidelines ?? []), () => {
+	return reuseRendered(sections, tool, guidelines ?? [], () => {
 		const id = toCodemodeIdentifier(tool.name);
 		return `### \`${id}\`${id === tool.name ? "" : ` (\`${tool.name}\`)`}\n${renderToolSample(toCodemodeDeclaration(tool, guidelines)).trim()}`;
 	});
 }
-/** Text rendered from a tool, kept with the tool fields and guidelines it was rendered from. */
-interface Rendered {
-	name: string;
-	description: string;
-	parameters: unknown;
-	outputSchema: unknown;
-	guidelines: string;
-	text: string;
-}
-const sections = new WeakMap<AgentTool, Rendered>();
-const scriptCalls = new WeakMap<AgentTool, Rendered>();
+const sections = new WeakMap<AgentTool, { source: string; text: string }>();
+const scriptCalls = new WeakMap<AgentTool, { source: string; text: string }>();
 /**
- * The loadout is prepared before every request, but a tool's rendered text only changes with the tool. Reuse the
- * text while the tool's name, description, schema objects and guidelines are the ones it was rendered from.
+ * The loadout is prepared before every request, but a tool's rendered text only changes with what it is rendered
+ * from. Reuse the text while the tool's name, description, schemas and guidelines serialize the same: serializing them
+ * costs less than rendering them, and a schema changed in place still renders again.
  */
 function reuseRendered(
-	cache: WeakMap<AgentTool, Rendered>,
+	cache: WeakMap<AgentTool, { source: string; text: string }>,
 	tool: AgentTool,
-	guidelines: string,
+	guidelines: readonly string[],
 	render: () => string,
 ): string {
+	const source = JSON.stringify([tool.name, tool.description, tool.parameters, tool.outputSchema ?? null, guidelines]);
 	const kept = cache.get(tool);
-	if (
-		kept &&
-		kept.name === tool.name &&
-		kept.description === tool.description &&
-		kept.parameters === tool.parameters &&
-		kept.outputSchema === tool.outputSchema &&
-		kept.guidelines === guidelines
-	)
-		return kept.text;
+	if (kept?.source === source) return kept.text;
 	const text = render();
-	cache.set(tool, {
-		name: tool.name,
-		description: tool.description,
-		parameters: tool.parameters,
-		outputSchema: tool.outputSchema,
-		guidelines,
-		text,
-	});
+	cache.set(tool, { source, text });
 	return text;
 }
 function prepareLoadout(loadout: ToolLoadout, options: CodemodeToolOptions) {

@@ -11,7 +11,7 @@ This package is Atomic's fork of `@earendil-works/pi-ai`, published as `@bastani
 
 ### Changed
 
-- `declarationsEqual()` serializes each tool parameter schema object once and reuses that text for later comparisons, instead of copying and serializing both schemas on every call. Its answers are unchanged. Treat a declared schema as immutable: give a tool a new schema object to change its parameters ([#7273](https://github.com/bastani-inc/atomic/pull/7273)).
+- `declarationsEqual()` compares two tools without copying their parameter schemas: it serializes each schema once per call, where it used to copy and serialize both. Its answers are unchanged ([#7273](https://github.com/bastani-inc/atomic/pull/7273)).
 
 ### Fixed
 

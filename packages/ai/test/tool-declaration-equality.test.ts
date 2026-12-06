@@ -38,22 +38,18 @@ describe("tool declaration equality", () => {
 		).toBe(true);
 	});
 
-	test("comparing one schema object many times serializes it once", () => {
-		let serializations = 0;
-		const schema = {
-			type: "object",
-			properties: { path: { type: "string" } },
-			toJSON() {
-				serializations++;
-				return { type: "object", properties: { path: { type: "string" } } };
-			},
-		};
+	test("a schema changed in place compares by its current content", () => {
+		const schema = { type: "object", properties: { path: { type: "string" } } };
 		const recorded = tool({ type: "object", properties: { path: { type: "string" } } });
-		for (let turn = 0; turn < 50; turn++) expect(declarationsEqual(recorded, tool(schema))).toBe(true);
-		expect(serializations).toBe(1);
+		expect(declarationsEqual(recorded, tool(schema))).toBe(true);
+		schema.properties.path.type = "number";
+		expect(declarationsEqual(recorded, tool(schema))).toBe(false);
+		const changes = getToolStateChanges([recorded], [tool(schema)]);
+		expect(changes.toolsRemoved).toEqual([{ name: "read" }]);
+		expect(changes.toolsAdded[0]?.parameters).toEqual({ type: "object", properties: { path: { type: "number" } } });
 	});
 
-	test("an earlier comparison never decides a later one for a different schema object", () => {
+	test("one comparison never decides another", () => {
 		const recorded = tool({ type: "object", properties: { path: { type: "string" } } });
 		expect(declarationsEqual(recorded, tool({ type: "object", properties: { path: { type: "string" } } }))).toBe(true);
 		expect(declarationsEqual(recorded, tool({ type: "object", properties: { path: { type: "number" } } }))).toBe(false);

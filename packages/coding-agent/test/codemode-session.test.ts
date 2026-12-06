@@ -1659,6 +1659,9 @@ test("codemode descriptions follow changes to a tool's text, schema and guidelin
 	wait.parameters = Type.Object({ taskId: Type.String() });
 	assert.match(createCodemodeDescription([wait]), /taskId/);
 
+	(wait.parameters.properties as Record<string, unknown>).budgetMs = Type.Number();
+	assert.match(createCodemodeDescription([wait]), /budgetMs/, "a schema changed in place renders again");
+
 	const guided = createCodemodeDescription([wait], { guidelines: new Map([["wait", ["Use a short budget."]]]) });
 	assert.match(guided, /- Use a short budget\./);
 	const split = createCodemodeDescription([wait], { guidelines: new Map([["wait", ["Use a short", "budget."]]]) });
