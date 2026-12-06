@@ -45,6 +45,8 @@ const NONE_CONSUMED: ReadonlySet<string> = new Set();
 export class InboundIdleQueue {
   private entries: InboundMessageEntry[] = [];
   private generation = 0;
+  /** When each entry was queued, by `Date.now()`. */
+  private readonly queuedAt = new WeakMap<InboundMessageEntry, number>();
 
   constructor(private readonly consumedIds: () => ReadonlySet<string> = () => NONE_CONSUMED) {}
 
@@ -60,7 +62,22 @@ export class InboundIdleQueue {
   enqueue(entry: InboundMessageEntry): boolean {
     if (this.consumedIds().has(entry.message.id) || this.entries.some((queued) => queued.message.id === entry.message.id)) return false;
     this.entries.push(entry);
+    this.queuedAt.set(entry, Date.now());
     return true;
+  }
+
+  /**
+   * Takes the messages queued at or before `cutoff`, in arrival order: the ones a session that stays busy has kept
+   * waiting long enough. They are the oldest, so each sender's later messages stay behind them.
+   */
+  takeQueuedBy(cutoff: number): InboundMessageEntry[] {
+    this.dropConsumed();
+    const taken = this.entries.filter((entry) => (this.queuedAt.get(entry) ?? 0) <= cutoff);
+    if (taken.length > 0) {
+      const takenSet = new Set(taken);
+      this.entries = this.entries.filter((entry) => !takenSet.has(entry));
+    }
+    return taken;
   }
 
   has(entry: InboundMessageEntry): boolean {

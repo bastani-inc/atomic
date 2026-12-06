@@ -10,6 +10,11 @@ export const SUBAGENT_TERMINAL_ORDERING_BARRIER_EVENT = "subagent:terminal-order
 export const SUBAGENT_SUPERVISOR_AUTHORIZATION_EVENT = "subagent:supervisor-authorization";
 export const INBOUND_FLUSH_DELAY_MS = 200;
 export const INBOUND_IDLE_RETRY_MS = 500;
+/**
+ * How long a busy interactive main session holds an arriving message for its next idle moment before it delivers it
+ * anyway, as a follow-up read after the current answer: under steady work it may never be idle.
+ */
+export const BUSY_SESSION_WAIT_BOUND_MS = 30_000;
 export const DEFAULT_UNNAMED_SESSION_ALIAS_PREFIX = "subagent-chat";
 
 export interface ChildOrchestratorMetadata {
