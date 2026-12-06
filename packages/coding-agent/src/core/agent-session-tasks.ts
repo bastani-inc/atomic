@@ -394,8 +394,8 @@ function authorizeTaskLaunch(session: AgentSession, admission: MessageAdmissionB
 
 /**
  * Where the records of a notice for a shell the subagent `childId` launched in this session's owner are saved: in that
- * subagent's session (#7111). A subagent whose session is not in this session's store, as one kept in a file of its own,
- * keeps its records in this session, as before.
+ * subagent's session (#7111). For now, a subagent whose session is not in this session's store, as one kept in a file
+ * of its own, keeps its records in this session, as before: saving them in its file is a follow-up to this change.
  */
 function childNoticeRecords(session: AgentSession, host: AgentTaskHost, childId: string): NoticeRecords | undefined {
 	const { live, store } = childNoticeSession(host, childId);
