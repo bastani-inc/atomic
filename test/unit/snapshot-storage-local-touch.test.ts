@@ -1,18 +1,22 @@
 import assert from "node:assert/strict";
 import { closeSync, openSync, readSync, writeSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import { SnapshotStoreError } from "../../packages/coding-agent/src/core/snapshot-storage/errors.js";
 import { openSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/registry.js";
-import { sha256Bytes } from "../../packages/coding-agent/src/core/snapshot-storage/stream-utils.js";
+import {
+	sha256Bytes,
+	verifyFileIntegrity,
+} from "../../packages/coding-agent/src/core/snapshot-storage/stream-utils.js";
 import { dataObjectKey } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
 
 const hooks = vi.hoisted(() => ({
 	afterUtimes: undefined as (() => void) | undefined,
 	nativeModuleMissing: false,
+	nativeHashNeverEnds: false,
 }));
 
 vi.mock("../../packages/coding-agent/src/core/snapshots/native-blockdiff.js", async (importOriginal) => {
@@ -22,6 +26,9 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/native-blockdiff.js", as
 		...original,
 		loadNativeBlockdiff() {
 			if (hooks.nativeModuleMissing) throw new Error("Cannot find module '@bastani/atomic-natives'");
+			if (hooks.nativeHashNeverEnds) {
+				return { ...original.loadNativeBlockdiff(), blockdiffHashSegments: () => new Promise<never>(() => {}) };
+			}
 			return original.loadNativeBlockdiff();
 		},
 	};
@@ -60,6 +67,7 @@ describe("touching an object in a file:// store", () => {
 		dir = await mkdtemp(join(tmpdir(), "atomic-local-touch-"));
 		hooks.afterUtimes = undefined;
 		hooks.nativeModuleMissing = false;
+		hooks.nativeHashNeverEnds = false;
 	});
 
 	afterEach(async () => {
@@ -105,5 +113,19 @@ describe("touching an object in a file:// store", () => {
 
 		await assert.rejects((await open()).touch(key, { expectedSha256: sha256 }), refusesChangedBytes);
 		await assert.rejects(store.touch(key, { expectedSha256: sha256 }), refusesChangedBytes);
+	});
+
+	it("stops checking a file at once for a signal already aborted, without starting the native hash", async () => {
+		hooks.nativeHashNeverEnds = true;
+		const path = join(dir, "object");
+		await writeFile(path, "the bytes of a stored object");
+		const outcome = await Promise.race([
+			verifyFileIntegrity(path, { storageUrl: "file:///store", key: "object", signal: AbortSignal.abort() }).then(
+				() => "checked",
+				(error: unknown) => (error instanceof Error ? error.name : "failed"),
+			),
+			new Promise<string>((resolve) => setTimeout(() => resolve("still waiting for the native hash"), 1000)),
+		]);
+		assert.equal(outcome, "AbortError");
 	});
 });

@@ -348,6 +348,8 @@ export async function hashFileOffMainThread(
 	filePath: string,
 	signal?: AbortSignal,
 ): Promise<{ readonly sha256: string; readonly bytes: number }> {
+	// The native hash can't be cancelled once it starts, so an aborted caller must not start it.
+	signal?.throwIfAborted();
 	let hashed: { readonly sha256: string; readonly bytes: number } | undefined;
 	try {
 		const result = await loadNativeBlockdiff().blockdiffHashSegments(filePath, WHOLE_FILE_SEGMENT_BYTES);
