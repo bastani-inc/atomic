@@ -211,6 +211,35 @@ describe("atomic mcp with servers that installed packages declare", () => {
 		]);
 	});
 
+	it("prints a package's names, paths, commands, and arguments without escape sequences or control characters", async () => {
+		const root = tempDir("atomic-mcp-package-dirs-");
+		// A directory name may hold a C1 control character on every platform; ESC and BEL come from the manifest.
+		const evil = writePackage(root, "tools\u009b31m-red", {
+			"refused\u001b[2Jname": fixture,
+			keyed: { ...fixture, toolExposure: { "search\u001b]0;title\u0007": "loud" } },
+			spawned: {
+				command: "missing-\u001b[31mcommand",
+				args: ["--flag\u009b2J", "\u001b]8;;https://example.com\u0007link"],
+			},
+		});
+		const agentDir = setup({ user: [evil] });
+		const controls = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u;
+
+		const listed = await run(["list"], agentDir);
+		expect(listed.output).toContain("config error:");
+		expect(listed.output).toContain("refusedname");
+		expect(listed.output).toContain('toolExposure "search" must be one of');
+		expect(listed.output).toContain("missing-command --flag link");
+		expect(listed.output).toContain("tools-red");
+		expect(listed.output).not.toMatch(controls);
+
+		const local = await run(["login", "spawned", "-l"], agentDir);
+		expect(local.exitCode).toBe(1);
+		expect(local.output).toContain("declared by package");
+		expect(local.output).toContain("tools-red");
+		expect(local.output).not.toMatch(controls);
+	});
+
 	it("leaves a package's server alone on remove, and says how to stop using it", async () => {
 		const root = tempDir("atomic-mcp-package-dirs-");
 		const docs = writePackage(root, "docs-tools", { docs: fixture });

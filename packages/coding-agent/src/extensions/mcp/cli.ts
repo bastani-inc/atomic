@@ -455,7 +455,7 @@ async function runServerCommand(
 			const fromPackage = entry.scope === "extension" ? packageOf.get(name) : undefined;
 			if (parsed.values.has("local") && entry.scope !== "project") {
 				error(
-					`MCP server "${name}" is ${fromPackage ? `declared by package ${fromPackage.source}` : `defined in ${entry.source}`}, not in the project; omit --local.`,
+					`MCP server "${name}" is ${fromPackage ? `declared by package ${terminalDisplayText(fromPackage.source)}` : `defined in ${entry.source}`}, not in the project; omit --local.`,
 				);
 				return 1;
 			}
@@ -790,7 +790,7 @@ async function list(
 					? "needs sign-in"
 					: report.state;
 		log(`${report.name}: ${state} (${report.exposure}, ${report.scope})`);
-		log(`  ${report.transport}`);
+		log(`  ${terminalDisplayText(report.transport)}`);
 		if (report.package) log(`  from package ${terminalDisplayText(report.package)}`);
 		if (report.override) log(`  project override: ${report.override}`);
 		if (report.extensionAccess)
@@ -812,7 +812,7 @@ async function list(
 		if (report.resources) log("  offers resources");
 		if (report.error) log(`  ${terminalDisplayText(report.error).split("\n").join("\n  ")}`);
 	}
-	for (const configError of loaded.errors) log(`config error: ${configError}`);
+	for (const configError of loaded.errors) log(`config error: ${terminalDisplayText(configError)}`);
 	for (const note of overridden) log(`note: ${terminalDisplayText(note)}`);
 	if (untrustedNote) log(untrustedNote);
 	return failed ? 1 : 0;
