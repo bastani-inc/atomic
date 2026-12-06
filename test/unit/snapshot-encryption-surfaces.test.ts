@@ -334,7 +334,9 @@ describe("encryption that can't be applied saves nothing", () => {
 			(error: unknown) =>
 				(error as { code?: string }).code === "corrupt" &&
 				/can't be read with this snapshot encryption key/.test((error as Error).message) &&
-				/atomic snapshots base create/.test((error as Error).message),
+				/atomic snapshots base create/.test((error as Error).message) &&
+				/new storage prefix/.test((error as Error).message) &&
+				/damaged/.test((error as Error).message),
 		);
 		assert.deepEqual(readFileSync(join(sandbox.storeDir, record)), before, "the plaintext record is left as it was");
 	});

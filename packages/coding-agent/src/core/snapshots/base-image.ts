@@ -448,7 +448,7 @@ async function readBaseRefFromStore(
 		if (isSnapshotStoreError(error) && error.code === "corrupt" && error.operation === "decrypt") {
 			throw new SnapshotError({
 				code: "corrupt",
-				message: `Prepared base "${baseId}" can't be read with this snapshot encryption key: it was prepared without client-side encryption or with another key. Prepare the base again with this key (\`atomic snapshots base create\`), or use a base store prepared with it.`,
+				message: `Prepared base "${baseId}" can't be read with this snapshot encryption key: its record was written without client-side encryption, with another key, or is damaged. Prepare the base again with this key under a new storage prefix (\`atomic snapshots base create\` with a new snapshots.storage or snapshots.baseStorage path), or use a base store prepared with this key.`,
 				retryable: false,
 				cause: error,
 			});
