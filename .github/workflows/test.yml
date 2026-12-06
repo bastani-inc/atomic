@@ -245,6 +245,53 @@ jobs:
           "$python" -m pip install --disable-pip-version-check --no-input --retries 5 --timeout 30 \
             --no-deps --only-binary=:all: --require-hashes --requirement "$requirements" ${system_packages[@]+"${system_packages[@]}"}
           "$python" -I -c "import sys, yaml; print('PyYAML', yaml.__version__, 'from', yaml.__file__); sys.exit(yaml.__version__ != '6.0.4')"
+      # The tests of the Windows worktree image scripts run them with PowerShell 7 against a stand-in for Windows'
+      # storage commands, and the Windows mount controller's tests run it through that stand-in off Windows. Linux and
+      # macOS get this pinned PowerShell 7, checked against its SHA-256 on every run; Windows has its own.
+      - name: Restore the pinned PowerShell archive
+        if: runner.os != 'Windows'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pwsh-archive
+          key: atomic-pwsh-7.6.10-${{ matrix.binary_platform }}
+      - name: Install the pinned PowerShell for the Windows script tests
+        if: runner.os != 'Windows'
+        shell: bash
+        timeout-minutes: 5
+        env:
+          PWSH_VERSION: "7.6.10"
+          BINARY_PLATFORM: ${{ matrix.binary_platform }}
+        run: |
+          set -euo pipefail
+          case "$BINARY_PLATFORM" in
+            linux-x64)
+              asset="powershell-${PWSH_VERSION}-linux-x64.tar.gz"
+              sha256=e261cabc91c78a9afe8d1e5f24731ab0d38204735ab2ec94b0af55102652e10d
+              ;;
+            darwin-arm64)
+              asset="powershell-${PWSH_VERSION}-osx-arm64.tar.gz"
+              sha256=fb6f1978c7d3266d4ced9391de6519d971ef92bd036e5b8be62f1ccdfbda9477
+              ;;
+            *)
+              echo "::error::No pinned PowerShell for ${BINARY_PLATFORM}"
+              exit 1
+              ;;
+          esac
+          cd "$RUNNER_TEMP"
+          mkdir -p pwsh-archive pwsh
+          if [[ ! -f "pwsh-archive/$asset" ]]; then
+            curl --fail --location --silent --show-error --retry 5 --retry-all-errors --connect-timeout 20 --max-time 300 \
+              --output "pwsh-archive/$asset" "https://github.com/PowerShell/PowerShell/releases/download/v${PWSH_VERSION}/${asset}"
+          fi
+          echo "${sha256}  pwsh-archive/${asset}" | shasum -a 256 --check --strict
+          tar -xzf "pwsh-archive/${asset}" -C pwsh
+          chmod +x pwsh/pwsh
+          version="$(pwsh/pwsh -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()')"
+          if [[ "$version" != "$PWSH_VERSION" ]]; then
+            echo "Expected PowerShell ${PWSH_VERSION}, got: ${version}" >&2
+            exit 1
+          fi
+          echo "$PWD/pwsh" >> "$GITHUB_PATH"
       - name: Rust blockdiff tests (macOS / Windows)
         if: matrix.binary_platform != 'linux-x64'
         run: cargo test --locked -p blockdiff --lib -- --nocapture

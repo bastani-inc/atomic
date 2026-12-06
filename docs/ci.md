@@ -19,7 +19,7 @@ The repository has the following workflows:
 
 `test.yml` runs the following work jobs:
 
-- `unit-tests` and `integration-tests` run the root suites on Linux, Windows and macOS (Apple silicon). The Linux unit job on the newest Node.js also runs the release's in-place update check on the build (see [Release pipeline](#release-pipeline)). In each integration shard, the files that pack and install builds (the `integration-packing` project in `vitest.config.ts`) run after the shard's other files: run beside them, the timing tests of other files ran 30-50% slower on Windows, and most of that platform's Intercom timing failures came while one of them ran.
+- `unit-tests` and `integration-tests` run the root suites on Linux, Windows and macOS (Apple silicon). The Linux unit job on the newest Node.js also runs the release's in-place update check on the build (see [Release pipeline](#release-pipeline)). The Linux and macOS unit jobs install a pinned PowerShell 7, checked against its SHA-256, so the tests that run the Windows worktree image scripts and mount controller against a stand-in for Windows' storage commands run there too; Windows uses its own PowerShell 7. In each integration shard, the files that pack and install builds (the `integration-packing` project in `vitest.config.ts`) run after the shard's other files: run beside them, the timing tests of other files ran 30-50% slower on Windows, and most of that platform's Intercom timing failures came while one of them ran.
 - `agent-suite` runs the coding-agent suite on Linux and Windows.
 - `packages-suite` runs the AI and other compiled workspace packages' suites on Linux and Windows.
 - `storage-conformance` runs the database-backed suites on Linux.
