@@ -375,6 +375,36 @@ describe.skipIf(process.platform === "win32")("detaching a worktree image with t
 		});
 	}
 
+	test("doesn't wait for Git when lsof names no program", async () => {
+		const dir = makeTempDir();
+		const { mountPoint } = context(dir);
+		fakes.respond("hdiutil", { code: 16, stderr: BUSY });
+		// What an lsof that fails prints isn't trusted to name the programs.
+		fakes.respond("lsof", { code: 1, stdout: lsofListing([[300, "git"]]) });
+
+		const error = await rejection(createDefaultMountController("darwin").unmount(context(dir)));
+
+		assert.deepEqual(waits.delays, [1000, 2000, 4000]);
+		assert.equal(
+			error.message,
+			`Cannot detach macOS worktree image at "${mountPoint}" because it is busy (tried 4 times over 7 seconds). ${advice(mountPoint)} (${BUSY})`,
+		);
+	});
+
+	test("with force, forces the detach only once, even when only the processes the caller lets go hold it", async () => {
+		const dir = makeTempDir();
+		fakes.queue("hdiutil", [{ code: 16, stderr: BUSY }, { code: 16, stderr: BUSY }, { code: 0 }]);
+		fakes.respond("lsof", { stdout: lsofListing([[101, "zsh"]]) });
+
+		const error = await rejection(
+			createDefaultMountController("darwin").unmount({ ...context(dir), force: true, forceWhenOnlyHeldBy: [101] }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "busy");
+		assert.equal(fakes.callsTo("hdiutil").filter((args) => args.includes("-force")).length, 1);
+	});
+
 	test("doesn't wait for Git when another program holds the worktree too", async () => {
 		const dir = makeTempDir();
 		const { mountPoint } = context(dir);
@@ -415,6 +445,25 @@ describe.skipIf(process.platform === "win32")("detaching a worktree image with t
 
 		assert.deepEqual(outcome, { forcedWhileInUse: shells.map(([pid, name]) => `${name} (pid ${pid})`) });
 		assert.deepEqual(fakes.callsTo("hdiutil").at(-1), ["detach", "-force", mountPoint]);
+	});
+
+	test("a forced detach that finds the worktree detached already counts as done", async () => {
+		const dir = makeTempDir();
+		fakes.queue("hdiutil", [
+			{ code: 16, stderr: BUSY },
+			{ code: 16, stderr: BUSY },
+			{ code: 16, stderr: BUSY },
+			{ code: 16, stderr: BUSY },
+			{ code: 1, stderr: "hdiutil: detach failed - disk is not mounted" },
+		]);
+		fakes.respond("lsof", { stdout: lsofListing([[101, "zsh"]]) });
+
+		const outcome = await createDefaultMountController("darwin").unmount({
+			...context(dir),
+			forceWhenOnlyHeldBy: [101],
+		});
+
+		assert.deepEqual(outcome, { forcedWhileInUse: ["zsh (pid 101)"] });
 	});
 
 	test("names at most six of the other programs when not only the ones the caller lets go hold it", async () => {
