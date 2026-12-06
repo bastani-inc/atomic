@@ -347,6 +347,49 @@ describe("local snapshot store keeps every key inside its folder", () => {
 			assert.equal(await realRoot(), 1);
 			await used.close();
 			assert.equal(await realRoot(), 0);
+
+			// An operation in progress keeps the folder held: close() waits for it to settle before releasing it.
+			const busy = new LocalSnapshotObjectStore(rootDir);
+			const payload = new TextEncoder().encode("payload streamed in two parts");
+			const sha256 = sha256Bytes(payload);
+			let resume: () => void = () => {};
+			const paused = new Promise<void>((resolve) => {
+				resume = resolve;
+			});
+			let streaming: () => void = () => {};
+			const started = new Promise<void>((resolve) => {
+				streaming = resolve;
+			});
+			const upload = busy
+				.putIfAbsent(
+					dataObjectKey(sha256),
+					{
+						stream: (async function* () {
+							yield payload.subarray(0, 7);
+							streaming();
+							await paused;
+							yield payload.subarray(7);
+						})(),
+						size: payload.byteLength,
+					},
+					{ sha256, size: payload.byteLength },
+				)
+				.then(
+					() => "stored",
+					(error: unknown) => (isClosed(error) ? "refused after close" : error),
+				);
+			await started;
+			let closed = false;
+			const closing = busy.close().then(() => {
+				closed = true;
+			});
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			assert.equal(closed, false, "close() waits for the upload in progress");
+			assert.equal(await realRoot(), 1, "the folder stays held while the upload runs");
+			resume();
+			assert.equal(await upload, "refused after close");
+			await closing;
+			assert.equal(await realRoot(), 0);
 		},
 	);
 

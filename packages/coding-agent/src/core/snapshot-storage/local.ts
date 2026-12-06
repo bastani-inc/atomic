@@ -218,6 +218,8 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	private boundRoot?: BoundDirectory;
 	private rootBinding?: Promise<BoundDirectory>;
 	private closed = false;
+	private activeOperations = 0;
+	private readonly idleWaiters: (() => void)[] = [];
 
 	constructor(rootDir: string, canonicalUrl?: string) {
 		this.rootDir = resolve(rootDir);
@@ -349,6 +351,14 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async putIfAbsent(
+		key: string,
+		source: SnapshotByteSource,
+		options: SnapshotPutIfAbsentOptions,
+	): Promise<SnapshotPutIfAbsentResult> {
+		return this.tracked(() => this.putIfAbsentOperation(key, source, options));
+	}
+
+	private async putIfAbsentOperation(
 		key: string,
 		source: SnapshotByteSource,
 		options: SnapshotPutIfAbsentOptions,
@@ -510,6 +520,13 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async head(key: string, options?: { readonly signal?: AbortSignal }): Promise<SnapshotObjectMeta | undefined> {
+		return this.tracked(() => this.headOperation(key, options));
+	}
+
+	private async headOperation(
+		key: string,
+		options?: { readonly signal?: AbortSignal },
+	): Promise<SnapshotObjectMeta | undefined> {
 		return this.mapFsErrors("head", key, () => this.headInner(key, options));
 	}
 
@@ -537,6 +554,10 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async get(key: string, options?: SnapshotGetOptions): Promise<Uint8Array | undefined> {
+		return this.tracked(() => this.getOperation(key, options));
+	}
+
+	private async getOperation(key: string, options?: SnapshotGetOptions): Promise<Uint8Array | undefined> {
 		return this.mapFsErrors("get", key, () => this.getInner(key, options));
 	}
 
@@ -574,6 +595,14 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async getToFile(key: string, destPath: string, options?: SnapshotGetToFileOptions): Promise<boolean> {
+		return this.tracked(() => this.getToFileOperation(key, destPath, options));
+	}
+
+	private async getToFileOperation(
+		key: string,
+		destPath: string,
+		options?: SnapshotGetToFileOptions,
+	): Promise<boolean> {
 		return this.mapFsErrors("getToFile", key, () => this.getToFileInner(key, destPath, options));
 	}
 
@@ -610,6 +639,10 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async listPage(prefix: string, options?: SnapshotListOptions): Promise<SnapshotListPage> {
+		return this.tracked(() => this.listPageOperation(prefix, options));
+	}
+
+	private async listPageOperation(prefix: string, options?: SnapshotListOptions): Promise<SnapshotListPage> {
 		return this.mapFsErrors("list", prefix, () => this.listPageInner(prefix, options));
 	}
 
@@ -685,6 +718,13 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async deleteMany(
+		keys: readonly SnapshotDeleteTarget[],
+		options?: { readonly signal?: AbortSignal },
+	): Promise<SnapshotDeleteManyResult> {
+		return this.tracked(() => this.deleteManyOperation(keys, options));
+	}
+
+	private async deleteManyOperation(
 		keys: readonly SnapshotDeleteTarget[],
 		options?: { readonly signal?: AbortSignal },
 	): Promise<SnapshotDeleteManyResult> {
@@ -852,6 +892,10 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async touch(key: string, options?: SnapshotTouchOptions): Promise<boolean> {
+		return this.tracked(() => this.touchOperation(key, options));
+	}
+
+	private async touchOperation(key: string, options?: SnapshotTouchOptions): Promise<boolean> {
 		return this.mapFsErrors("touch", key, () => this.touchInner(key, options));
 	}
 
@@ -904,6 +948,13 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		chainId: string,
 		options?: { readonly signal?: AbortSignal },
 	): Promise<SnapshotChainHeadState | undefined> {
+		return this.tracked(() => this.getHeadOperation(chainId, options));
+	}
+
+	private async getHeadOperation(
+		chainId: string,
+		options?: { readonly signal?: AbortSignal },
+	): Promise<SnapshotChainHeadState | undefined> {
 		return this.mapFsErrors("getHead", chainId, () => this.getHeadInner(chainId, options));
 	}
 
@@ -941,6 +992,14 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async compareAndSwapHead(
+		chainId: string,
+		nextHead: SnapshotChainHead,
+		options: CompareAndSwapHeadOptions,
+	): Promise<CompareAndSwapHeadResult> {
+		return this.tracked(() => this.compareAndSwapHeadOperation(chainId, nextHead, options));
+	}
+
+	private async compareAndSwapHeadOperation(
 		chainId: string,
 		nextHead: SnapshotChainHead,
 		options: CompareAndSwapHeadOptions,
@@ -1032,6 +1091,14 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		source: SnapshotByteSource,
 		options: SnapshotPutIfAbsentOptions & { readonly ifMatchEtag?: string; readonly ifGenerationMatch?: string },
 	): Promise<SnapshotPutIfAbsentResult> {
+		return this.tracked(() => this.putConditionalOperation(key, source, options));
+	}
+
+	private async putConditionalOperation(
+		key: string,
+		source: SnapshotByteSource,
+		options: SnapshotPutIfAbsentOptions & { readonly ifMatchEtag?: string; readonly ifGenerationMatch?: string },
+	): Promise<SnapshotPutIfAbsentResult> {
 		return this.mapFsErrors("putConditional", key, () => this.putConditionalInner(key, source, options));
 	}
 
@@ -1106,6 +1173,10 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 
 	/** Overwrites and reads back one fixed probe object under the root without listing or deleting. */
 	async writeProbe(payload: Uint8Array, signal?: AbortSignal): Promise<void> {
+		return this.tracked(() => this.writeProbeOperation(payload, signal));
+	}
+
+	private async writeProbeOperation(payload: Uint8Array, signal?: AbortSignal): Promise<void> {
 		signal?.throwIfAborted();
 		try {
 			const target = await this.resolveConfinedPath(PROBE_KEY);
@@ -1122,11 +1193,26 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		}
 	}
 
-	/** Releases the bound root folder, waiting for a first use still binding it; later operations are refused. */
+	/**
+	 * Refuses new operations, waits for the ones in progress to settle (they keep the root folder held), then releases
+	 * the folder.
+	 */
 	async close(): Promise<void> {
 		this.closed = true;
+		if (this.activeOperations > 0) await new Promise<void>((resolve) => this.idleWaiters.push(resolve));
 		const bound = await this.rootBinding?.catch(() => undefined);
 		bound?.release();
+	}
+
+	/** Runs one public operation, counted so that `close()` releases the root folder only once none is in progress. */
+	private async tracked<T>(operation: () => Promise<T>): Promise<T> {
+		this.activeOperations += 1;
+		try {
+			return await operation();
+		} finally {
+			this.activeOperations -= 1;
+			if (this.activeOperations === 0) for (const resolve of this.idleWaiters.splice(0)) resolve();
+		}
 	}
 
 	/**
