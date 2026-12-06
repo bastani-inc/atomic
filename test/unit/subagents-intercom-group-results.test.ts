@@ -3,7 +3,7 @@ import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { test, vi } from "vitest";
 import { createCodemodeExtension } from "../../packages/coding-agent/src/extensions/codemode/index.js";
 import { createHarness, getMessageText, type Harness } from "../../packages/coding-agent/test/suite/harness.js";
-import registerSubagentExtension from "../../packages/subagents/src/extension/index.js";
+import registerSubagentExtension, { readSubagentChildRecords } from "../../packages/subagents/src/extension/index.js";
 
 // Only the child's model turn is held. Admission, owner records and the status projections run normally.
 let release = Promise.withResolvers<void>();
@@ -120,6 +120,68 @@ test("a direct launch names its child id and group, and status by that child id 
 
 		const unknown = await callDirect(h, { action: "status", id: "0badc0de:0" }, true);
 		assert.equal(unknown, "No in-process child found for '0badc0de:0'.");
+	} finally {
+		release.resolve();
+		await h.cleanup();
+	}
+});
+
+test("status by a task id names the child that runs as it now, never an older child saved under the same task number", async () => {
+	release = Promise.withResolvers<void>();
+	const h = await createHarness({
+		extensionFactories: [registerSubagentExtension],
+		initialActiveToolNames: ["subagent"],
+	});
+	// A child of an earlier Atomic process, saved in this session before anything else: task numbers start again in each
+	// process, so its latest task can carry the number a child of this process runs as.
+	const earlier = (runId: string, taskId: string) =>
+		h.sessionManager.appendCustomEntry("subagent-child", {
+			version: 1,
+			owner: { kind: "session", sessionId: h.sessionManager.getSessionId() },
+			childId: `${runId}:0`,
+			runId,
+			index: 0,
+			agent: "worker",
+			cwd: h.tempDir,
+			state: "terminal",
+			terminalStatus: "ok",
+			taskId,
+			intercomTarget: `earlier-${runId}`,
+			intercomGroup: "earlier-team",
+		});
+	try {
+		await earlier("0e0e0e01", "task-0-0-0");
+		const launch = JSON.parse(
+			await callDirect(h, {
+				agent: "worker",
+				task: "current",
+				group: "current-team",
+				context: "fresh",
+				progress: false,
+			}),
+		);
+		const taskId: string = launch.observation.taskId;
+		await vi.waitFor(() =>
+			assert.ok(readSubagentChildRecords(h.sessionManager.getEntries()).get(launch.childId), "the live child saved"),
+		);
+		await earlier("0e0e0e01", taskId);
+
+		const current = await callDirect(h, { action: "status", id: taskId });
+		assert.ok(
+			current.includes(
+				`- childId ${launch.childId} (worker, running) · taskId ${taskId} · intercomTarget ${launch.intercomTarget} · intercomGroup current-team`,
+			),
+			current,
+		);
+		assert.doesNotMatch(current, /0e0e0e01|earlier-team/);
+		const [host] = JSON.parse(current.split("\n").at(-1)!);
+		assert.deepEqual([host.intercomTarget, host.intercomGroup], [launch.intercomTarget, "current-team"]);
+
+		// A task number only saved records name, for two children, names neither of them.
+		await earlier("0e0e0e02", "task-9-9-9");
+		await earlier("0e0e0e03", "task-9-9-9");
+		const ambiguous = await callDirect(h, { action: "status", id: "task-9-9-9" });
+		assert.equal(ambiguous, "2 children ran as task task-9-9-9; target one by its child id: 0e0e0e02:0, 0e0e0e03:0.");
 	} finally {
 		release.resolve();
 		await h.cleanup();

@@ -25,13 +25,14 @@ import {
 import { inspectInProcessChildStatus } from "../inprocess/control-status.js";
 import { filterModelsByScope, resolveSessionModelScope } from "../shared/model-scope.js";
 import { takeLegacyForegroundWait, withLegacyForegroundWaitNote } from "./legacy-foreground-wait.js";
+import { admittedSubagentChild } from "./released-child-resume.js";
 import {
 	CLEANUP_IN_BACKGROUND,
 	finishingWorktreeStatus,
 	registerNamedRunWorktrees,
 	worktreeWaitDeadline,
 } from "./run-worktrees.js";
-import { subagentChildCardRecord, subagentChildIntercomOfTask } from "./subagent-child-card-state.js";
+import { subagentChildCardRecord } from "./subagent-child-card-state.js";
 import { subagentChildOwner } from "./subagent-child-records.js";
 import { createExecutionBurstDispatcher } from "./subagent-executor-burst.js";
 import { prepareExecutionContext, refuseSubagentChildDelegation } from "./subagent-executor-context.js";
@@ -242,55 +243,64 @@ async function handleManagementRequest(input: {
 	if (action === "status" && isScriptSubagentCall(ctx))
 		return scriptResult({ action, children: await subagentScriptChildren(ctx, params.id) });
 	const targetTaskId = paramsWithResolvedCwd.id ?? paramsWithResolvedCwd.runId;
+	const host = action === "status" && targetTaskId ? ctx.getAgentTaskHost?.() : undefined;
+	const lease = host && targetTaskId ? host.resolveTask(targetTaskId as import("@bastani/atomic").TaskId) : undefined;
+	// A task this process runs or ran names its child by its admission, never by a saved record that once had the same
+	// task number in an earlier process; a task no child of this session was admitted as names none.
+	const admitted = lease?.ok ? admittedSubagentChild(lease.value, subagentChildOwner(ctx).sessionId) : undefined;
+	const childOfId = lease?.ok ? admitted?.childId : targetTaskId;
 	// A paused or quit child awaits resume; its records outlive its task and a restart.
-	const awaitingResume = action === "status" ? subagentChildrenAwaitingResume(ctx, targetTaskId) : [];
-	// The ids of the child `id` names as they stand now, from the same records a script's `status` reads.
-	const identity = action === "status" && targetTaskId ? await childIdentityText(ctx, targetTaskId) : undefined;
-	if (action === "status" && ctx.getAgentTaskHost && targetTaskId) {
-		const host = ctx.getAgentTaskHost();
+	const awaitingResume =
+		action === "status" && (childOfId !== undefined || targetTaskId === undefined)
+			? subagentChildrenAwaitingResume(ctx, childOfId)
+			: [];
+	// The ids of that child as they stand now, from the same records a script's `status` reads.
+	const identity = action === "status" && childOfId ? await childIdentity(ctx, childOfId) : undefined;
+	if (host && lease?.ok) {
 		const taskId = targetTaskId as import("@bastani/atomic").TaskId;
-		if (host.resolveTask(taskId).ok) {
-			const watched = host.watchOwnerTasks();
-			if (watched.ok) {
-				const records = watched.value.snapshot.tasks.filter((task) => task.ref.taskId === taskId);
-				watched.value.dispose();
-				const settledOutput = await settledTaskOutputText(host, settledOutputsFromRecords(records), signal);
-				const ownerSessionId = subagentChildOwner(ctx).sessionId;
-				const shown = records.map((record) =>
-					subagentTaskStatusRecord(record, subagentChildIntercomOfTask(ownerSessionId, record.ref.taskId)),
-				);
-				const child = subagentChildCardRecord(undefined, taskId);
-				const cleanup =
-					child && child.taskId === taskId && finishingWorktreeStatus(child)
-						? `${taskId} is finishing. ${CLEANUP_IN_BACKGROUND}\n`
-						: "";
-				const starting = shown.flatMap((record) =>
-					record.start === undefined
-						? []
-						: [
-								`${record.ref.taskId}${record.intercomTarget ? ` (${record.intercomTarget})` : ""} is ${record.start.summary}.`,
-							],
-				);
-				return {
-					content: [
-						{
-							type: "text",
-							text: `${cleanup}${awaitingResume.length > 0 ? `${awaitingResume.join("\n")}\n` : ""}${starting.length > 0 ? `${starting.join("\n")}\n` : ""}${identity ? `${identity}\n` : ""}${records.some((task) => task.execution.kind === "settled" && subagentTaskResultLabel(task.execution.result) === "killed (non-resumable)") ? "Killed. This child cannot be resumed. Underlying host records:\n" : ""}${JSON.stringify(shown)}${settledOutput}`,
-						},
-					],
-					details: { mode: "management", results: [], taskRecords: records },
-				};
-			}
+		const watched = host.watchOwnerTasks();
+		if (watched.ok) {
+			const records = watched.value.snapshot.tasks.filter((task) => task.ref.taskId === taskId);
+			watched.value.dispose();
+			const settledOutput = await settledTaskOutputText(host, settledOutputsFromRecords(records), signal);
+			const named = identity?.child;
+			const shown = records.map((record) =>
+				subagentTaskStatusRecord(
+					record,
+					named && { intercomTarget: named.intercomTarget, intercomGroup: named.intercomGroup },
+				),
+			);
+			const child = subagentChildCardRecord(undefined, taskId);
+			const cleanup =
+				child && child.taskId === taskId && finishingWorktreeStatus(child)
+					? `${taskId} is finishing. ${CLEANUP_IN_BACKGROUND}\n`
+					: "";
+			const starting = shown.flatMap((record) =>
+				record.start === undefined
+					? []
+					: [
+							`${record.ref.taskId}${record.intercomTarget ? ` (${record.intercomTarget})` : ""} is ${record.start.summary}.`,
+						],
+			);
 			return {
-				content: [{ type: "text", text: watched.error.message }],
-				isError: true,
-				details: { mode: "management", results: [], taskError: watched.error.message },
+				content: [
+					{
+						type: "text",
+						text: `${cleanup}${awaitingResume.length > 0 ? `${awaitingResume.join("\n")}\n` : ""}${starting.length > 0 ? `${starting.join("\n")}\n` : ""}${identity?.text ? `${identity.text}\n` : ""}${records.some((task) => task.execution.kind === "settled" && subagentTaskResultLabel(task.execution.result) === "killed (non-resumable)") ? "Killed. This child cannot be resumed. Underlying host records:\n" : ""}${JSON.stringify(shown)}${settledOutput}`,
+					},
+				],
+				details: { mode: "management", results: [], taskRecords: records },
 			};
 		}
+		return {
+			content: [{ type: "text", text: watched.error.message }],
+			isError: true,
+			details: { mode: "management", results: [], taskError: watched.error.message },
+		};
 	}
 	if (targetTaskId && awaitingResume.length > 0)
 		return {
-			content: [{ type: "text", text: [awaitingResume.join("\n"), identity].filter(Boolean).join("\n\n") }],
+			content: [{ type: "text", text: [awaitingResume.join("\n"), identity?.text].filter(Boolean).join("\n\n") }],
 			details: { mode: "management", results: [] },
 		};
 	if (action === "status") {
@@ -301,12 +311,12 @@ async function handleManagementRequest(input: {
 		const live =
 			inspectInProcessChildStatus(targetRunId, (runId) => launched.has(runId)) ??
 			(foreground ? foregroundStatusResult(foreground) : undefined);
-		if (awaitingResume.length > 0 || identity) {
+		if (awaitingResume.length > 0 || identity?.text) {
 			const liveText = live?.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
 			const text = [
 				liveText,
 				awaitingResume.length > 0 && `Awaiting resume:\n${awaitingResume.join("\n")}`,
-				identity,
+				identity?.text,
 			]
 				.filter(Boolean)
 				.join("\n\n");
@@ -327,19 +337,25 @@ async function handleManagementRequest(input: {
 	return handleManagementAction(action, paramsWithResolvedCwd, { ...ctx, cwd: requestCwd }, isScriptSubagentCall(ctx));
 }
 
+type StatusChild = Extract<Awaited<ReturnType<typeof subagentStatusChildren>>, readonly unknown[]>[number];
+
 /**
- * One line per child of this session that `id` names, with the ids a caller keeps: the durable child id, the task it
- * runs or last ran as, and its Intercom target and group. Undefined when `id` names none of this session's children;
- * when the children's records cannot be read, says so instead of leaving the section out.
+ * The children of this session that `id` names, as one line each with the ids a caller keeps: the durable child id,
+ * the task it runs or last ran as, and its Intercom target and group; and `child` when `id` names exactly one. Nothing
+ * when `id` names none of this session's children; when it names several, or their records cannot be read, says so.
  */
-async function childIdentityText(ctx: ExtensionContext, id: string): Promise<string | undefined> {
+async function childIdentity(
+	ctx: ExtensionContext,
+	id: string,
+): Promise<{ readonly text?: string; readonly child?: StatusChild }> {
 	let children: Awaited<ReturnType<typeof subagentStatusChildren>>;
 	try {
 		children = await subagentStatusChildren(ctx, id);
 	} catch (error) {
-		return `Children: unavailable (${error instanceof Error ? error.message : String(error)})`;
+		return { text: `Children: unavailable (${error instanceof Error ? error.message : String(error)})` };
 	}
-	if (typeof children === "string" || children.length === 0) return undefined;
+	if ("reason" in children) return children.ambiguous ? { text: children.reason } : {};
+	if (children.length === 0) return {};
 	const lines = children.map((child) =>
 		[
 			`- childId ${child.childId} (${child.agent}, ${child.state})`,
@@ -350,7 +366,7 @@ async function childIdentityText(ctx: ExtensionContext, id: string): Promise<str
 			.filter(Boolean)
 			.join(" · "),
 	);
-	return `Children:\n${lines.join("\n")}`;
+	return { text: `Children:\n${lines.join("\n")}`, ...(children.length === 1 ? { child: children[0] } : {}) };
 }
 
 function inferExecutionMode(params: SubagentParamsLike): "single" | "parallel" {

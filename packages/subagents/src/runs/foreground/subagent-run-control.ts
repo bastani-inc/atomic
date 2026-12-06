@@ -508,13 +508,14 @@ export function subagentChildOfTask(
 /** A script can rediscover its session's children even after their original host tasks are gone. */
 export async function subagentScriptChildren(ctx: ExtensionContext, id?: string) {
 	const found = await subagentStatusChildren(ctx, id);
-	if (typeof found === "string") throw new Error(found);
+	if ("reason" in found) throw new Error(found.reason);
 	return found;
 }
 
 /**
- * Where each child of this session stands, as `status` reports it: every child, or the one `id` names. When `id` names
- * no child of this session, or a run of several children, the reason it names none.
+ * Where each child of this session stands, as `status` reports it: every child, or the one `id` names. A task id a
+ * child runs as now names that child; one that only saved records name, and more than one child of them, names none.
+ * When `id` names none, the reason, and whether it names several children rather than none.
  */
 export async function subagentStatusChildren(ctx: ExtensionContext, id?: string) {
 	const owner = subagentChildOwner(ctx).sessionId;
@@ -522,9 +523,17 @@ export async function subagentStatusChildren(ctx: ExtensionContext, id?: string)
 	const records = ownedRecords(ctx);
 	const live = liveResumeAdmissions(ctx, owner);
 	const all = new Map<string, OwnedChild | AdmittedSubagentChild>([...records, ...live]);
-	const found = id === undefined ? undefined : resolveRecord(all, id);
+	const ranAs = id === undefined ? [] : savedChildrenOfTask(records, live, id.trim());
+	if (ranAs.length > 1)
+		return {
+			reason: `${ranAs.length} children ran as task ${id?.trim()}; target one by its child id: ${ranAs.join(", ")}.`,
+			ambiguous: true,
+		};
+	const found = id === undefined ? undefined : resolveRecord(all, id, live);
 	if (id !== undefined && typeof found !== "object")
-		return typeof found === "string" ? found : `No child found in this session for '${id}'.`;
+		return typeof found === "string"
+			? { reason: found, ambiguous: true }
+			: { reason: `No child found in this session for '${id}'.`, ambiguous: false };
 	const children = typeof found === "object" ? [found] : [...all.values()];
 	return children.map((record) => {
 		const saved = records.get(record.childId);
@@ -562,6 +571,20 @@ export async function subagentStatusChildren(ctx: ExtensionContext, id?: string)
 			...(resumable ? { resumeCall: { action: "resume", id: record.childId } } : {}),
 		};
 	});
+}
+
+/**
+ * The children whose saved records name `taskId` as their latest task, when no child runs as it now and it is not a
+ * child id: task numbers start again in each process, so more than one child of a session can have run as one.
+ */
+function savedChildrenOfTask(
+	records: ReadonlyMap<string, OwnedChild>,
+	live: ReadonlyMap<string, AdmittedSubagentChild>,
+	taskId: string,
+): string[] {
+	if (records.has(taskId) || live.has(taskId)) return [];
+	for (const child of live.values()) if (child.taskId === taskId) return [];
+	return [...records.values()].filter((record) => record.taskId === taskId).map((record) => record.childId);
 }
 
 /** Run ids of the children this session launched: the only runs its `status` shows and its run control reaches. */
@@ -1381,7 +1404,11 @@ export function subagentChildrenAwaitingResume(ctx: ExtensionContext, id?: strin
 				? failure.message
 				: `Subagent ${failure.childId}: ${failure.message}`;
 	if (id?.trim()) {
-		const resolved = resolveRecord(records, id);
+		// A task number more than one saved child ran as names none of them (see savedChildrenOfTask).
+		const ambiguous =
+			savedChildrenOfTask(records, liveResumeAdmissions(ctx, subagentChildOwner(ctx).sessionId), id.trim()).length >
+			1;
+		const resolved = ambiguous ? undefined : resolveRecord(records, id);
 		return [...(typeof resolved === "object" ? statusLines(resolved) : []), ...(failureLine ? [failureLine] : [])];
 	}
 	return [...[...records.values()].flatMap(statusLines), ...(failureLine ? [failureLine] : [])];
