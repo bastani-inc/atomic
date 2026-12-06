@@ -459,7 +459,7 @@ describe("the focused agent panel the host moves the cursor in", () => {
 		}
 	});
 
-	test("at 200 rows, a change sends the rows that changed, and a cursor move that keeps the hint sends nothing", async () => {
+	test("at 200 rows, a change sends the rows that changed", async () => {
 		const many = runs(200);
 		const p = await panelPipe(many);
 		try {
@@ -482,17 +482,11 @@ describe("the focused agent panel the host moves the cursor in", () => {
 			);
 			await p.paint();
 			const twoRows = sizes(mark);
-			mark = p.frameBytes.length;
-			await p.key(DOWN);
-			await p.paint();
-			const move = sizes(mark);
-			if (process.env.PANEL_FRAME_BYTES) console.log(JSON.stringify({ whole, tick, oneRow, twoRows, move }));
+			if (process.env.PANEL_FRAME_BYTES) console.log(JSON.stringify({ whole, tick, oneRow, twoRows }));
 			// Every row's time changed: about the whole list once, not more.
 			assert.ok(tick <= whole * 1.1, `a tick sent ${tick} bytes; the whole list is ${whole}`);
 			// One row's time: that row and its selected copy.
 			assert.ok(oneRow < 2_000, `one row's change sent ${oneRow} bytes`);
-			// The engine hears of the move; the hint names the same keys for the next running row, so nothing is repainted.
-			assert.equal(move, 0, `a cursor move sent ${move} bytes`);
 		} finally {
 			p.dispose();
 		}
@@ -665,6 +659,26 @@ describe("the focused agent panel the host moves the cursor in", () => {
 			await Promise.race([p.closed, sleep(200)]);
 			assert.equal(closed, false, "the click acted on a row that had left");
 			assert.deepEqual(p.opened, []);
+		} finally {
+			p.dispose();
+		}
+	});
+
+	test("a cursor move that keeps the hint costs the engine no repaint", async () => {
+		// Queued rows show no running time, so nothing else repaints the panel meanwhile.
+		const p = await panelPipe(Array.from({ length: 30 }, (_, index) => run(`run:q${index}`, "queued")));
+		try {
+			await p.paint();
+			await p.paint();
+			const before = p.frameBytes.length;
+			await p.key(DOWN);
+			await p.paint();
+			// The engine heard of the move; the hint names the same keys for the next queued row.
+			assert.deepEqual(p.frameBytes.slice(before), []);
+			assert.ok(
+				p.commands.some((command) => command.type === "engine_custom_scroll"),
+				"the host told the engine of the move",
+			);
 		} finally {
 			p.dispose();
 		}
