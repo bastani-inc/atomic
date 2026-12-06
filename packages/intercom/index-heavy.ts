@@ -770,7 +770,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
       return;
     }
     if (!isIdle) {
-      // A main session that stays busy may never be idle: what has waited the bound goes in as one follow-up.
+      // A main session that stays busy may never be idle: what has waited the bound goes in at its next step.
       const waited = pendingIdleMessages.takeQueuedBy(performance.now() - BUSY_SESSION_WAIT_BOUND_MS);
       if (waited.length > 0) await deliverToBusySession(waited, ctx, generation);
       if (pendingIdleMessages.size > 0) scheduleInboundFlush(INBOUND_IDLE_RETRY_MS);
@@ -787,8 +787,9 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     }).catch(() => {});
   }
   /**
-   * Delivers messages a busy main session kept waiting past {@link BUSY_SESSION_WAIT_BOUND_MS} as one follow-up: saved as
-   * cards while the session works, and read after its current answer, as completion notices are.
+   * Delivers messages a busy main session kept waiting past {@link BUSY_SESSION_WAIT_BOUND_MS} together: saved as cards
+   * while the session works, and read at its next step, as task completion notices are. Not as a follow-up: a session
+   * that keeps taking steering, such as one answering notices from many subagents, would never read a follow-up.
    */
   async function deliverToBusySession(entries: InboundMessageEntry[], ctx: ExtensionContext, generation: number): Promise<void> {
     const batch = planIdleBatch(entries);
@@ -796,7 +797,6 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     const messages = entries.map(buildIncomingCustomMessage);
     const options = {
       triggerTurn: batch.triggerTurn,
-      deliverAs: "followUp",
       persistWhenStreaming: true,
       stageAdmissionKeys: entries.map((entry) => `intercom:${entry.message.id}`),
     } as const;

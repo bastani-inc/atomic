@@ -118,7 +118,8 @@ test("a main session kept busy gets each queued message within the bound plus on
 				later!.at - (start + 10_000) <= BUSY_SESSION_WAIT_BOUND_MS + 1_000,
 		);
 		for (const batch of session.batches) {
-			assert.equal(batch.options?.deliverAs, "followUp", "read after the current answer, as notices are");
+			// A follow-up is read only once the session would stop, which a session that keeps taking steering never does.
+			assert.equal(batch.options?.deliverAs, undefined, "read at the session's next step, as notices are");
 			assert.equal(batch.options?.persistWhenStreaming, true, "saved as a card while the session works");
 		}
 
