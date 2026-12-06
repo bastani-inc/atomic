@@ -2569,12 +2569,14 @@ async function takeOut(folder: string, names: readonly string[], pass: string): 
 interface TakenOut {
 	readonly aside?: AsideFolders;
 	readonly left: readonly string[];
+	/** Set when new entries kept showing up until the last look: the image must not be mounted over that folder. */
+	readonly stillWritten?: true;
 }
 
 /**
  * Takes what was written into `mountPoint`'s bare folder while its image was detached out into the folder next to it
- * (see `takeOut`), looking again until no new entry shows up (a write can land while it looks). Throws when new
- * entries keep showing up: the image must not be mounted over a folder something keeps writing into.
+ * (see `takeOut`), looking again until no new entry shows up (a write can land while it looks). When new entries keep
+ * showing up, it stops looking and says so (`stillWritten`): the image must not be mounted over that folder.
  */
 async function setAsideBareEntries(mountPoint: string): Promise<TakenOut> {
 	let aside: AsideFolders | undefined;
@@ -2593,9 +2595,7 @@ async function setAsideBareEntries(mountPoint: string): Promise<TakenOut> {
 		aside = next.aside;
 		for (const name of await takeOut(mountPoint, names, next.pass)) left.add(name);
 	}
-	throw new Error(
-		`something keeps writing into the folder while the image is detached: stop it, then move what is in "${mountPoint}" out of it, since mounting the image hides it; what was there before is in "${aside?.top}"`,
-	);
+	return { ...(aside ? { aside } : {}), left: [...left], stillWritten: true };
 }
 
 /**
@@ -2626,6 +2626,12 @@ async function mountKeepingDetachedWrites(
 	const bare =
 		bareFolder && typeof controller.isMounted === "function" && !(await controller.isMounted(context.mountPoint));
 	let taken: TakenOut = bare ? await setAsideBareEntries(context.mountPoint) : { left: [] };
+	if (taken.stillWritten) {
+		const inFolder = (await readdir(context.mountPoint).catch(() => [])).sort();
+		throw folderInUseError(context, await reportTakenOut(taken, context.mountPoint), inFolder, undefined, {
+			stillWritten: true,
+		});
+	}
 	// Through a handle opened before mounting, Linux still lists the folder under the mount afterwards: what was
 	// written there between the last look and the mount is taken out then, instead of staying hidden.
 	const under =
@@ -2638,6 +2644,11 @@ async function mountKeepingDetachedWrites(
 	} catch (error) {
 		// The mount failed: what was taken out is still reported, with the failure.
 		const written = await reportTakenOut(taken, context.mountPoint);
+		// Windows mounts a volume only at an empty folder: say plainly what is in the way.
+		if (bare && process.platform === "win32") {
+			const inFolder = (await readdir(context.mountPoint).catch(() => [])).sort();
+			if (inFolder.length > 0) throw folderInUseError(context, written, inFolder, error);
+		}
 		if (written === undefined) throw error;
 		const detail = error instanceof Error ? error.message : String(error);
 		throw new Error(`${detail}. ${writtenWhileDetachedNotice(written)}`, { cause: error });
@@ -2645,6 +2656,40 @@ async function mountKeepingDetachedWrites(
 		await under?.close();
 	}
 	return reportTakenOut(taken, context.mountPoint);
+}
+
+/** Refusals to mount a worktree on Windows because something wrote into its folder while a save had it detached. */
+const folderInUseRefusals = new WeakSet<SnapshotError>();
+
+/**
+ * Why the worktree image wasn't mounted again at a folder that isn't empty (`inFolder` is what is there): Windows
+ * refused it, or something kept writing there (`stillWritten`). In plain words: what is in the way, where the save
+ * kept what it took out earlier, and how to mount it again.
+ */
+function folderInUseError(
+	context: SnapshotCheckpointContext,
+	written: SnapshotWrittenWhileDetached | undefined,
+	inFolder: readonly string[],
+	cause: unknown,
+	options: { readonly stillWritten?: boolean } = {},
+): SnapshotError {
+	const folder = context.mountPoint;
+	const named = inFolder.slice(0, 5).join(", ") + (inFolder.length > 5 ? `, and ${inFolder.length - 5} more` : "");
+	const error = new SnapshotError({
+		code: "not-mounted",
+		message:
+			(options.stillWritten
+				? `Something kept writing into "${folder}" while the save had the worktree detached, so Atomic didn't mount the worktree over it. `
+				: `Something wrote into "${folder}" while the save had the worktree detached, so Windows won't mount the worktree there. `) +
+			(written?.keptIn
+				? `Atomic kept what it found in "${written.keptIn.folder}"; these are still in "${folder}": ${named}. `
+				: `These are in "${folder}": ${named}. `) +
+			`Stop the program writing into "${folder}", move everything in it aside, then run ${mountAgainCommand(context)}. The worktree image still holds every change.`,
+		retryable: false,
+		cause,
+	});
+	folderInUseRefusals.add(error);
+	return error;
 }
 
 /** `writtenWhileDetached` for what a save took out of the folder under the worktree at `mountPoint`, if anything. */
@@ -3676,6 +3721,14 @@ async function mountAgainAfterDiff(
 		}
 		return written;
 	} catch (error) {
+		if (error instanceof SnapshotError && folderInUseRefusals.has(error)) {
+			throw new SnapshotError({
+				code: "not-mounted",
+				message: `Nothing was saved. ${error.message}`,
+				retryable: false,
+				cause: error,
+			});
+		}
 		const detail = error instanceof Error ? error.message : String(error);
 		throw new SnapshotError({
 			code: "not-mounted",
@@ -3937,6 +3990,9 @@ export async function remountAfterFailedRelease(
 			: await mountKeepingDetachedWrites(controller, context, options.bareFolder === true);
 		return written ? withMoreMessage(error, writtenWhileDetachedNotice(written)) : error;
 	} catch (mountError) {
+		if (mountError instanceof SnapshotError && folderInUseRefusals.has(mountError)) {
+			return withMoreMessage(error, mountError.message, mountError);
+		}
 		const detail = mountError instanceof Error ? mountError.message : String(mountError);
 		return withMoreMessage(
 			error,
