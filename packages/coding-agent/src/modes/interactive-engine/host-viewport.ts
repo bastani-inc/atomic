@@ -1,0 +1,724 @@
+import { frameChange } from "./frame-change.ts";
+
+/**
+ * Viewports the host owns for engine components (#7111). A component that answers `hostViewport()` sends every row it
+ * has (frames go as changes, so a long document costs what changed), and the host shows the rows that fit, answers the
+ * scroll and cursor keys the component names with no round trip to the engine, and tells the engine where it is
+ * afterwards. Only the engine draws: the host picks which of its rows show.
+ *
+ * A document is `head` rows drawn above the scrolled rows (a title), the scrolled rows (the body), and `foot` rows
+ * below them (notes, hints, a form). Body rows name what they draw with their row key: a run of rows with one key is an
+ * item. A component with a cursor also draws each item the cursor can stand on as it looks selected, right after the
+ * item, in rows keyed {@link SELECTED_ROW_PREFIX} + the item's key: those rows show only while the cursor is on it.
+ */
+
+/** Starts the key of a row that draws an item as it looks under the cursor. */
+export const SELECTED_ROW_PREFIX = "\u0001";
+
+/** How the component's rows split into the rows the host scrolls and the rows it keeps in place. */
+export interface HostViewportShape {
+	/** Rows at the top of the frame drawn above the scrolled rows. */
+	readonly head: number;
+	/** Rows at the bottom of the frame drawn below the scrolled rows. */
+	readonly foot: number;
+}
+
+/** An item of the body: a run of rows with one key. */
+export interface ViewItem {
+	readonly key: string;
+	/** Its first row, counted in the body's shown rows. */
+	readonly first: number;
+	readonly count: number;
+	/** The frame rows that draw it under the cursor, when the cursor can stand on it. */
+	readonly selected?: readonly number[];
+}
+
+/** A frame's rows as the host shows them: what is fixed, what scrolls, and the items the scrolled rows draw. */
+export interface ViewDocument {
+	readonly lines: readonly string[];
+	readonly rowKeys: readonly string[] | undefined;
+	/** Frame rows of the head and the foot. */
+	readonly head: readonly number[];
+	readonly foot: readonly number[];
+	/** Frame rows of the body, in order, without the rows that draw an item selected. */
+	readonly body: readonly number[];
+	readonly items: readonly ViewItem[];
+	/** Each item's place in `items`, by key. */
+	readonly itemAt: ReadonlyMap<string, number>;
+}
+
+/** Where the reader is: the first body row shown, and whether they follow the end. */
+export interface ViewportPosition {
+	readonly top: number;
+	readonly end: boolean;
+	/** The key of the item the cursor stands on. */
+	readonly cursor?: string;
+}
+
+export function viewDocument(
+	lines: readonly string[],
+	rowKeys: readonly string[] | undefined,
+	shape: HostViewportShape,
+): ViewDocument {
+	const head = Math.max(0, Math.min(shape.head, lines.length));
+	const foot = Math.max(0, Math.min(shape.foot, lines.length - head));
+	const body: number[] = [];
+	const items: ViewItem[] = [];
+	const selected = new Map<string, number[]>();
+	let run: { key: string; first: number; count: number } | undefined;
+	const close = () => {
+		if (run && run.key !== "") items.push({ ...run });
+		run = undefined;
+	};
+	for (let row = head; row < lines.length - foot; row++) {
+		const key = rowKeys?.[row] ?? "";
+		if (key.startsWith(SELECTED_ROW_PREFIX)) {
+			const item = key.slice(SELECTED_ROW_PREFIX.length);
+			const rows = selected.get(item) ?? [];
+			rows.push(row);
+			selected.set(item, rows);
+			continue;
+		}
+		if (run?.key !== key) {
+			close();
+			run = { key, first: body.length, count: 0 };
+		}
+		run.count++;
+		body.push(row);
+	}
+	close();
+	const withSelected = items.map((item) => {
+		const rows = selected.get(item.key);
+		return rows ? { ...item, selected: rows } : item;
+	});
+	return {
+		lines,
+		rowKeys,
+		head: Array.from({ length: head }, (_, row) => row),
+		foot: Array.from({ length: foot }, (_, row) => lines.length - foot + row),
+		body,
+		items: withSelected,
+		itemAt: new Map(withSelected.map((item, index) => [item.key, index])),
+	};
+}
+
+/** What the host paints: the rows it shows, and the frame row each one is. */
+export interface PaintedViewport {
+	readonly lines: string[];
+	readonly rows: number[];
+}
+
+/** The body rows the viewport shows in `height` rows once the head and foot have theirs. */
+export function bodyHeight(document: ViewDocument, height: number): number {
+	return Math.max(0, height - document.head.length - document.foot.length);
+}
+
+export function paintHostViewport(document: ViewDocument, position: ViewportPosition, height: number): PaintedViewport {
+	const rows: number[] = [...document.head];
+	const shown = bodyHeight(document, height);
+	const top = Math.max(0, Math.min(position.top, document.body.length - shown));
+	const cursor = cursorItem(document, position.cursor);
+	for (let row = top; row < Math.min(document.body.length, top + shown); row++) {
+		const selected = cursor?.selected;
+		const within = cursor === undefined ? -1 : row - cursor.first;
+		rows.push(
+			selected !== undefined && within >= 0 && within < cursor!.count
+				? (selected[within] ?? document.body[row]!)
+				: document.body[row]!,
+		);
+	}
+	rows.push(...document.foot);
+	return withoutCutImages({ lines: rows.map((row) => document.lines[row] ?? ""), rows }, document);
+}
+
+/** The item the cursor stands on, when the document has it. */
+function cursorItem(document: ViewDocument, key: string | undefined): ViewItem | undefined {
+	const index = key === undefined ? undefined : document.itemAt.get(key);
+	return index === undefined ? undefined : document.items[index];
+}
+
+/** Moves the host makes itself, when the component names a key for them. */
+export type HostViewportMove =
+	| "lineUp"
+	| "lineDown"
+	| "halfPageUp"
+	| "halfPageDown"
+	| "pageUp"
+	| "pageDown"
+	| "top"
+	| "bottom"
+	| "cursorUp"
+	| "cursorDown"
+	| "cursorPageUp"
+	| "cursorPageDown"
+	| "cursorFirst"
+	| "cursorLast";
+
+/** How a document's viewport behaves at its ends. */
+export interface HostViewportEnds {
+	/** A reader who reaches the end follows it as rows are added there. */
+	readonly follow?: boolean;
+	/** The component has rows before (above) or after (below) the ones it sent: a move to them goes to the engine. */
+	readonly before?: boolean;
+	readonly after?: boolean;
+}
+
+/** A page: the rows shown less two, at least four (as the transcript's viewport pages). */
+function pageRows(shown: number): number {
+	return Math.max(4, shown - 2);
+}
+
+function halfPageRows(shown: number): number {
+	return Math.max(1, Math.floor(shown / 2));
+}
+
+/**
+ * Where `move` takes the reader, or undefined when it needs rows the host does not hold: the engine makes that move.
+ * A move that stops at an end with nothing beyond it stays there.
+ */
+export function moveHostViewport(
+	document: ViewDocument,
+	position: ViewportPosition,
+	height: number,
+	move: HostViewportMove,
+	ends: HostViewportEnds = {},
+): ViewportPosition | undefined {
+	const shown = bodyHeight(document, height);
+	const last = Math.max(0, document.body.length - shown);
+	const top = Math.max(0, Math.min(position.top, last));
+	const scrollBy = (rows: number) => scrollHostViewport(document, position, height, rows, ends);
+	switch (move) {
+		case "lineUp":
+			return scrollBy(-1);
+		case "lineDown":
+			return scrollBy(1);
+		case "halfPageUp":
+			return scrollBy(-halfPageRows(shown));
+		case "halfPageDown":
+			return scrollBy(halfPageRows(shown));
+		case "pageUp":
+			return scrollBy(-pageRows(shown));
+		case "pageDown":
+			return scrollBy(pageRows(shown));
+		case "top":
+			return ends.before ? undefined : scrollBy(-top);
+		case "bottom":
+			return ends.after ? undefined : scrollBy(last - top);
+		default:
+			return moveCursor(document, { ...position, top }, shown, move, ends);
+	}
+}
+
+/** The items the cursor can stand on: those the component drew selected too. */
+function selectableItems(document: ViewDocument): ViewItem[] {
+	return document.items.filter((item) => item.selected !== undefined);
+}
+
+function moveCursor(
+	document: ViewDocument,
+	position: ViewportPosition,
+	shown: number,
+	move: Exclude<
+		HostViewportMove,
+		"lineUp" | "lineDown" | "halfPageUp" | "halfPageDown" | "pageUp" | "pageDown" | "top" | "bottom"
+	>,
+	ends: HostViewportEnds,
+): ViewportPosition | undefined {
+	const items = selectableItems(document);
+	if (items.length === 0) return undefined;
+	const at = position.cursor === undefined ? -1 : items.findIndex((item) => item.key === position.cursor);
+	let next: ViewItem | undefined;
+	// The first or last item, or a page past the rows held, is among the rows the component did not send: its move.
+	if (move === "cursorFirst") next = ends.before ? undefined : items[0];
+	else if (move === "cursorLast") next = ends.after ? undefined : items.at(-1);
+	else if (at < 0) next = undefined;
+	else if (move === "cursorDown") next = items[at + 1];
+	else if (move === "cursorUp") next = items[at - 1];
+	else if (move === "cursorPageDown") {
+		const target = items[at]!.first + shown;
+		const later = items.slice(at + 1);
+		next =
+			ends.after && target >= document.body.length
+				? undefined
+				: (later.filter((item) => item.first <= target).at(-1) ?? later[0]);
+	} else {
+		const target = items[at]!.first - shown;
+		const earlier = items.slice(0, at);
+		next = ends.before && target < 0 ? undefined : (earlier.find((item) => item.first >= target) ?? earlier.at(-1));
+	}
+	// Off either end: the component decides what that does (close the list, read more).
+	if (next === undefined) return undefined;
+	return showItem(document, { ...position, cursor: next.key }, next, shown, ends);
+}
+
+/** `position` scrolled the least that shows `item`, or its first rows when it is taller than the rows shown. */
+function showItem(
+	document: ViewDocument,
+	position: ViewportPosition,
+	item: ViewItem,
+	shown: number,
+	ends: HostViewportEnds,
+): ViewportPosition {
+	const last = Math.max(0, document.body.length - shown);
+	let top = position.top;
+	if (item.first < top || item.count > shown) top = item.first;
+	else if (item.first + item.count > top + shown) top = item.first + item.count - shown;
+	top = Math.max(0, Math.min(top, last));
+	return { ...position, top, end: ends.follow === true && top >= last };
+}
+
+/** Which rows of a frame replaced which rows of the frame before it: `remove` rows from `at` gave way to `insert`. */
+export interface RowsChange {
+	readonly at: number;
+	readonly remove: number;
+	readonly insert: number;
+}
+
+/** Where frame row `row` of the frame before `change` is in the frame after it: a replaced row's place is `at`. */
+function rowAfter(row: number, change: RowsChange): number {
+	if (row < change.at) return row;
+	if (row >= change.at + change.remove) return row - change.remove + change.insert;
+	return change.at;
+}
+
+/** The change between two frames, as far as the rows they begin and end with say; all rows when nothing is kept. */
+function changeBetween(previous: ViewDocument, next: ViewDocument): RowsChange {
+	const change = frameChange(
+		{ lines: previous.lines, rowKeys: previous.rowKeys },
+		{ lines: next.lines, rowKeys: next.rowKeys },
+	);
+	return change
+		? { at: change.splice.at, remove: change.splice.remove, insert: change.lines.length }
+		: { at: 0, remove: previous.lines.length, insert: next.lines.length };
+}
+
+/** The first body row at or after frame row `row`, or the body's length when none is. */
+function bodyRowAtOrAfter(document: ViewDocument, row: number): number {
+	let low = 0;
+	let high = document.body.length;
+	while (low < high) {
+		const middle = (low + high) >>> 1;
+		if (document.body[middle]! < row) low = middle + 1;
+		else high = middle;
+	}
+	return low;
+}
+
+/** The item body row `row` draws part of, if any. */
+function itemAtBodyRow(document: ViewDocument, row: number): ViewItem | undefined {
+	let low = 0;
+	let high = document.items.length;
+	while (low < high) {
+		const middle = (low + high) >>> 1;
+		const item = document.items[middle]!;
+		if (item.first + item.count <= row) low = middle + 1;
+		else high = middle;
+	}
+	const item = document.items[low];
+	return item !== undefined && item.first <= row ? item : undefined;
+}
+
+/**
+ * Where the reader is in `next`, the frame after `previous`: a reader following the end stays at it; anyone else keeps
+ * the row at their top (its item's key and their row within it), or gets the row the change put in its place. The
+ * cursor keeps its item, or takes the first item it can stand on at or after the place its item had, or the last.
+ * `change` says which rows replaced which; without it, the rows both frames begin and end with say.
+ */
+export function rebaseHostViewport(
+	previous: ViewDocument,
+	next: ViewDocument,
+	position: ViewportPosition,
+	height: number,
+	ends: HostViewportEnds = {},
+	change?: RowsChange,
+): ViewportPosition {
+	const shown = bodyHeight(next, height);
+	const last = Math.max(0, next.body.length - shown);
+	let rows: RowsChange | undefined = change;
+	const changed = () => {
+		rows ??= changeBetween(previous, next);
+		return rows;
+	};
+	let top: number;
+	if (position.end && ends.follow === true) top = last;
+	else {
+		const at = Math.max(0, Math.min(position.top, previous.body.length - 1));
+		const item = previous.body.length === 0 ? undefined : itemAtBodyRow(previous, at);
+		const kept = item === undefined ? undefined : next.itemAt.get(item.key);
+		if (item !== undefined && kept !== undefined) {
+			const same = next.items[kept]!;
+			top = same.first + Math.min(at - item.first, same.count - 1);
+		} else if (previous.body.length === 0) top = 0;
+		else top = bodyRowAtOrAfter(next, rowAfter(previous.body[at]!, changed()));
+	}
+	top = Math.max(0, Math.min(top, last));
+	const result: ViewportPosition = { top, end: ends.follow === true && top >= last };
+	const cursor = rebaseCursor(previous, next, position.cursor, changed);
+	return cursor === undefined ? result : { ...result, cursor };
+}
+
+function rebaseCursor(
+	previous: ViewDocument,
+	next: ViewDocument,
+	cursor: string | undefined,
+	changed: () => RowsChange,
+): string | undefined {
+	const selectable = selectableItems(next);
+	if (selectable.length === 0) return undefined;
+	const kept = cursor === undefined ? undefined : next.itemAt.get(cursor);
+	if (kept !== undefined && next.items[kept]!.selected !== undefined) return cursor;
+	const was = cursor === undefined ? undefined : previous.itemAt.get(cursor);
+	if (was === undefined) return selectable[0]!.key;
+	const row = bodyRowAtOrAfter(next, rowAfter(previous.body[previous.items[was]!.first]!, changed()));
+	return (selectable.find((item) => item.first >= row) ?? selectable.at(-1)!).key;
+}
+
+/** A position the component asks the host for: a row at the top, an item under the cursor, or the end. */
+export interface HostViewportRequest {
+	/** Increase for each new request; the host takes each version once. */
+	readonly version: number;
+	/** The key of the item to put at the top. */
+	readonly top?: string;
+	/** The key of the item to put the cursor on, scrolled into view. */
+	readonly cursor?: string;
+	/** Go to the end (and follow it, where the document follows its end). */
+	readonly end?: true;
+}
+
+/** What a component that lets the host own its viewport answers from `hostViewport()`. */
+export interface HostViewportSpec extends HostViewportShape, HostViewportEnds {
+	/** The rows the component shows at most; the rows the host gives it by default. */
+	readonly height?: number;
+	/** Blank rows fill the scrolled rows to the height, so the foot keeps the bottom rows (a chat's form). */
+	readonly fill?: true;
+	/** The keys of each move the host makes itself: keybinding ids (`tui.select.up`) or key names (`pageUp`). */
+	readonly keys: Readonly<Partial<Record<HostViewportMove, readonly string[]>>>;
+	/** Rows a wheel step scrolls, or `"auto"` to follow the wheel's speed; the host leaves the wheel alone without it. */
+	readonly wheel?: number | "auto";
+	readonly request?: HostViewportRequest;
+}
+
+/** The spec as a frame carries it: its request names the host's move it was made after (see {@link HostViewportState}). */
+export interface HostViewportFrame extends Omit<HostViewportSpec, "request"> {
+	readonly request?: HostViewportRequest & { readonly seen: number };
+}
+
+/**
+ * Where the host's viewport is, as it tells the engine after it moves and with each key or click it forwards. `seq`
+ * counts the host's own moves: a request made before the engine saw the latest one is dropped.
+ */
+export interface HostViewportState {
+	readonly seq: number;
+	readonly scrollTop: number;
+	readonly viewportHeight: number;
+	readonly contentHeight: number;
+	/** The key of the item at the top, and of the item under the cursor. */
+	readonly topKey?: string;
+	readonly cursorKey?: string;
+}
+
+/** An engine component whose viewport the host owns while it answers a spec. */
+export interface HostViewportComponent {
+	hostViewport(): HostViewportSpec | undefined;
+	/** Where the host's viewport is: after the host moved, and before a key or click it forwards is handled. */
+	onHostViewport?(state: HostViewportState): void;
+}
+
+export function hostViewportOf(component: object): HostViewportSpec | undefined {
+	return (component as Partial<HostViewportComponent>).hostViewport?.();
+}
+
+const MOVES: readonly HostViewportMove[] = [
+	"lineUp",
+	"lineDown",
+	"halfPageUp",
+	"halfPageDown",
+	"pageUp",
+	"pageDown",
+	"top",
+	"bottom",
+	"cursorUp",
+	"cursorDown",
+	"cursorPageUp",
+	"cursorPageDown",
+	"cursorFirst",
+	"cursorLast",
+];
+
+function count(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+/** The spec a frame carries, when it is whole; anything else is no spec, and the component owns its viewport. */
+export function parseHostViewportFrame(value: unknown): HostViewportFrame | undefined {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+	const record = value as Record<string, unknown>;
+	const head = count(record.head);
+	const foot = count(record.foot);
+	if (head === undefined || foot === undefined) return undefined;
+	if (typeof record.keys !== "object" || record.keys === null || Array.isArray(record.keys)) return undefined;
+	const keys: Partial<Record<HostViewportMove, string[]>> = {};
+	for (const move of MOVES) {
+		const ids = (record.keys as Record<string, unknown>)[move];
+		if (Array.isArray(ids) && ids.every((id) => typeof id === "string")) keys[move] = ids as string[];
+	}
+	const height = count(record.height);
+	const wheel = record.wheel === "auto" ? "auto" : count(record.wheel);
+	const request = record.request as Record<string, unknown> | undefined;
+	const version = count(request?.version);
+	const seen = count(request?.seen);
+	return {
+		head,
+		foot,
+		keys,
+		...(height === undefined ? {} : { height }),
+		...(record.fill === true ? { fill: true as const } : {}),
+		...(record.follow === true ? { follow: true } : {}),
+		...(record.before === true ? { before: true } : {}),
+		...(record.after === true ? { after: true } : {}),
+		...(wheel === undefined ? {} : { wheel }),
+		...(version === undefined || seen === undefined
+			? {}
+			: {
+					request: {
+						version,
+						seen,
+						...(typeof request?.top === "string" ? { top: request.top } : {}),
+						...(typeof request?.cursor === "string" ? { cursor: request.cursor } : {}),
+						...(request?.end === true ? { end: true as const } : {}),
+					},
+				}),
+	};
+}
+
+export function parseHostViewportState(value: unknown): HostViewportState | undefined {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+	const record = value as Record<string, unknown>;
+	const seq = count(record.seq);
+	const scrollTop = count(record.scrollTop);
+	const viewportHeight = count(record.viewportHeight);
+	const contentHeight = count(record.contentHeight);
+	if (seq === undefined || scrollTop === undefined || viewportHeight === undefined || contentHeight === undefined)
+		return undefined;
+	return {
+		seq,
+		scrollTop,
+		viewportHeight,
+		contentHeight,
+		...(typeof record.topKey === "string" ? { topKey: record.topKey } : {}),
+		...(typeof record.cursorKey === "string" ? { cursorKey: record.cursorKey } : {}),
+	};
+}
+
+const NO_DOCUMENT = viewDocument([], [], { head: 0, foot: 0 });
+
+/** The position `request` asks for in `document`. */
+function requestedPosition(
+	document: ViewDocument,
+	position: ViewportPosition,
+	request: HostViewportRequest,
+	height: number,
+	ends: HostViewportEnds,
+): ViewportPosition {
+	const shown = bodyHeight(document, height);
+	const last = Math.max(0, document.body.length - shown);
+	let next = position;
+	if (request.end === true) next = { ...next, top: last, end: ends.follow === true };
+	const topIndex = request.top === undefined ? undefined : document.itemAt.get(request.top);
+	if (topIndex !== undefined) {
+		const top = Math.min(document.items[topIndex]!.first, last);
+		next = { ...next, top, end: ends.follow === true && top >= last };
+	}
+	const cursorIndex = request.cursor === undefined ? undefined : document.itemAt.get(request.cursor);
+	const cursor = cursorIndex === undefined ? undefined : document.items[cursorIndex]!;
+	if (cursor?.selected !== undefined) next = showItem(document, { ...next, cursor: cursor.key }, cursor, shown, ends);
+	return next;
+}
+
+/**
+ * The host's side of a viewport it owns: the document of the frame it holds, where the reader is in it, its moves,
+ * and what it last told the engine.
+ */
+export class HeldViewport {
+	private spec: HostViewportFrame | undefined;
+	private document: ViewDocument = NO_DOCUMENT;
+	private position: ViewportPosition = { top: 0, end: false };
+	/** The host's own moves so far; a request made before the engine saw the latest one is dropped. */
+	private seq = 0;
+	/** The newest request version taken, applied or dropped. */
+	private requestVersion = -1;
+	/** The state last told to the engine. */
+	private told: string | undefined;
+
+	/** Whether the frame held lets the host own the viewport. */
+	get active(): boolean {
+		return this.spec !== undefined;
+	}
+
+	get keys(): HostViewportFrame["keys"] | undefined {
+		return this.spec?.keys;
+	}
+
+	get wheel(): HostViewportFrame["wheel"] {
+		return this.spec?.wheel;
+	}
+
+	/** The rows the viewport shows, out of the `rows` the host gives the component. */
+	height(rows: number): number {
+		return Math.max(0, Math.min(rows, this.spec?.height ?? rows));
+	}
+
+	/**
+	 * Take the frame the component now holds. `change` names the rows it replaced when the engine sent it as a change.
+	 * A frame without a spec ends the host's viewport: the component owns it again.
+	 */
+	frame(
+		lines: readonly string[],
+		rowKeys: readonly string[] | undefined,
+		spec: HostViewportFrame | undefined,
+		rows: number,
+		change?: RowsChange,
+	): void {
+		if (spec === undefined) {
+			this.spec = undefined;
+			this.document = NO_DOCUMENT;
+			this.position = { top: 0, end: false };
+			return;
+		}
+		// The frame's own height: the one held may be another frame's, or none.
+		const height = Math.max(0, Math.min(rows, spec.height ?? rows));
+		const next = viewDocument(lines, rowKeys, spec);
+		const previous = this.spec === undefined ? NO_DOCUMENT : this.document;
+		this.position = rebaseHostViewport(
+			previous,
+			next,
+			this.position,
+			height,
+			spec,
+			previous === NO_DOCUMENT ? undefined : change,
+		);
+		const request = spec.request;
+		if (request !== undefined && request.version > this.requestVersion) {
+			this.requestVersion = request.version;
+			// Made before the engine saw the reader's latest move, it would undo that move.
+			if (request.seen === this.seq) this.position = requestedPosition(next, this.position, request, height, spec);
+		}
+		this.spec = spec;
+		this.document = next;
+	}
+
+	/** The rows to paint in `rows`: the head, the reader's scrolled rows (filled to the height when asked), the foot. */
+	/** Frame rows of what it paints; -1 for a blank row that fills the height. */
+	paint(rows: number): PaintedViewport {
+		const height = this.height(rows);
+		const painted = paintHostViewport(this.document, this.position, height);
+		if (this.spec?.fill !== true) return painted;
+		const missing = height - painted.lines.length;
+		if (missing <= 0) return painted;
+		const at = painted.lines.length - this.document.foot.length;
+		return {
+			lines: [
+				...painted.lines.slice(0, at),
+				...Array.from({ length: missing }, () => ""),
+				...painted.lines.slice(at),
+			],
+			rows: [...painted.rows.slice(0, at), ...Array.from({ length: missing }, () => -1), ...painted.rows.slice(at)],
+		};
+	}
+
+	/**
+	 * Make `move` here: true when the host made it (whether or not anything moved), false when it needs rows the host
+	 * does not hold, and the engine must make it.
+	 */
+	move(move: HostViewportMove | { readonly rows: number }, rows: number): boolean {
+		if (this.spec === undefined) return false;
+		const height = this.height(rows);
+		const next =
+			typeof move === "string"
+				? moveHostViewport(this.document, this.position, height, move, this.spec)
+				: scrollHostViewport(this.document, this.position, height, move.rows, this.spec);
+		if (next === undefined) return false;
+		if (next.top !== this.position.top || next.end !== this.position.end || next.cursor !== this.position.cursor) {
+			this.position = next;
+			this.seq++;
+		}
+		return true;
+	}
+
+	/** Where the viewport is now, as the engine is told. */
+	state(rows: number): HostViewportState {
+		const height = this.height(rows);
+		const shown = bodyHeight(this.document, height);
+		const top = Math.max(0, Math.min(this.position.top, this.document.body.length - shown));
+		const topKey = itemAtBodyRow(this.document, top)?.key;
+		return {
+			seq: this.seq,
+			scrollTop: top,
+			viewportHeight: shown,
+			contentHeight: this.document.body.length,
+			...(topKey === undefined ? {} : { topKey }),
+			...(this.position.cursor === undefined ? {} : { cursorKey: this.position.cursor }),
+		};
+	}
+
+	/** The state to tell the engine, when it differs from what it was told last. */
+	takeReport(rows: number): HostViewportState | undefined {
+		if (this.spec === undefined) return undefined;
+		const state = this.state(rows);
+		const key = JSON.stringify(state);
+		if (key === this.told) return undefined;
+		this.told = key;
+		return state;
+	}
+
+	/** The engine was told `state` with a key or click it is handed. */
+	noteTold(state: HostViewportState): void {
+		this.told = JSON.stringify(state);
+	}
+}
+
+/** `position` scrolled by `rows` (up when negative), within the rows held; undefined when it needs more rows. */
+export function scrollHostViewport(
+	document: ViewDocument,
+	position: ViewportPosition,
+	height: number,
+	rows: number,
+	ends: HostViewportEnds = {},
+): ViewportPosition | undefined {
+	const shown = bodyHeight(document, height);
+	const last = Math.max(0, document.body.length - shown);
+	const top = Math.max(0, Math.min(position.top, last));
+	const target = top + rows;
+	// Rows past the ones held are the engine's to show.
+	if (target < 0 && ends.before) return undefined;
+	if (target > last && ends.after) return undefined;
+	const next = Math.max(0, Math.min(target, last));
+	return { ...position, top: next, end: ends.follow === true && next >= last };
+}
+
+/** A Kitty image placed on a row, with the rows it covers below it (`r=`). */
+const KITTY_PLACEMENT = /\x1b_G([^;\x1b]*);/;
+
+function kittyImageRows(line: string): number | undefined {
+	const controls = KITTY_PLACEMENT.exec(line)?.[1];
+	const rows = controls === undefined ? undefined : /(?:^|,)r=(\d+)(?:,|$)/.exec(controls)?.[1];
+	return rows === undefined ? undefined : Number.parseInt(rows, 10);
+}
+
+/**
+ * A Kitty image drawn on a scrolled row covers the rows below it. One whose rows reach past the last scrolled row shown
+ * would draw over the foot, so its row is shown blank, as the image is not shown at all, until it fits.
+ */
+function withoutCutImages(painted: PaintedViewport, document: ViewDocument): PaintedViewport {
+	const bodyEnd = painted.rows.length - document.foot.length;
+	let lines: string[] | undefined;
+	for (let row = document.head.length; row < bodyEnd; row++) {
+		const line = painted.lines[row]!;
+		if (!line.includes("\x1b_G")) continue;
+		const covers = kittyImageRows(line);
+		if (covers === undefined || row + covers <= bodyEnd) continue;
+		lines ??= [...painted.lines];
+		lines[row] = "";
+	}
+	return lines === undefined ? painted : { lines, rows: painted.rows };
+}

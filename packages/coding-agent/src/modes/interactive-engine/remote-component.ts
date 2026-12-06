@@ -1,7 +1,9 @@
 import { type LongTimeout, setLongTimeout } from "@bastani/atomic-timers";
 import {
 	type Component,
+	getKeybindings,
 	isHintActivation,
+	matchesKey,
 	type OverlayHandle,
 	type OverlayOptions,
 	stripHintMarkers,
@@ -21,10 +23,13 @@ import {
 	isUnansweredCancelMatch,
 	type WidgetPreviewGate,
 } from "../interactive/agent-view/view-preview-protocol.js";
+import { parseWheelReport } from "../interactive/components/chat-transcript.js";
 import { awaitFirstContent, PROMPT_SLOT_HOLD_MS } from "../interactive/components/prompt-slot.ts";
 import { isSingleLeftClick } from "../interactive/components/single-click.ts";
+import { WheelScrollAccelerator } from "../interactive/components/wheel-scroll-accelerator.ts";
 import { AGENT_PANEL_WIDGET_KEY } from "../rpc/agent-panel-bridge.ts";
 import { applyFrameChange } from "./frame-change.ts";
+import { HeldViewport, type HostViewportFrame, type HostViewportMove } from "./host-viewport.ts";
 import type { IsolatedInteractiveRuntime } from "./isolated-runtime.js";
 import type {
 	EngineBlockedStatus,
@@ -126,6 +131,18 @@ class RemoteComponent implements Component {
 	private readonly inFlightClicks = new Map<number, { afterInputId: number; cancelled: boolean }>();
 	private readonly acksClicks: boolean;
 	private readonly frameClamp = new RemoteFrameWidthClamp();
+	/** The viewport the host owns while the engine's frames say so: their rows are the component's whole document. */
+	private readonly held = new HeldViewport();
+	/** The frame row each row of the last paint showed, while the host owns the viewport (-1: a blank fill row). */
+	private paintedHeldRows: readonly number[] | undefined;
+	/** Keys typed while a forwarded key waits for its frame: answered in order once it is here (or its wait ends). */
+	private readonly queuedKeys: {
+		readonly data: string;
+		/** Sent by a click on a key hint: read when the key came, as the click's activation has ended by its turn. */
+		readonly hint: boolean;
+		readonly resolve: (handled: boolean | undefined) => void;
+	}[] = [];
+	private wheel: { readonly accelerator: WheelScrollAccelerator; readonly lines: number | "auto" } | undefined;
 
 	private readonly componentId: string;
 	private readonly runtime: RemoteComponentRuntime;
@@ -278,11 +295,35 @@ class RemoteComponent implements Component {
 			return [];
 		}
 		this.paintedFrame = this.frame;
-		this.paintedRowKeys = this.rowKeys;
 		this.paintedFrameLayout = this.layout;
+		if (this.held.active) return this.paintHeld(width, rows);
+		this.paintedHeldRows = undefined;
+		this.paintedRowKeys = this.rowKeys;
 		const lines = this.frameClamp.clamp(this.lines, width);
 		this.paintedLines = lines;
 		this.paintedWidth = width;
+		return lines;
+	}
+
+	/** The rows of the document the host's viewport shows; the engine is told where it is once it moved. */
+	private paintHeld(width: number, rows: number): string[] {
+		const painted = this.held.paint(rows);
+		this.paintedHeldRows = painted.rows;
+		const keys = this.rowKeys;
+		this.paintedRowKeys = keys && painted.rows.map((row) => (row < 0 ? "" : (keys[row] ?? "")));
+		const lines = this.frameClamp.clamp(painted.lines, width);
+		this.paintedLines = lines;
+		this.paintedWidth = width;
+		const report = this.disposed ? undefined : this.held.takeReport(rows);
+		if (report !== undefined) {
+			const { scrollTop, viewportHeight, contentHeight } = report;
+			this.runtime.sendEngineCommand({
+				type: "engine_custom_scroll",
+				componentId: this.componentId,
+				state: { scrollTop, viewportHeight, contentHeight },
+				viewport: report,
+			});
+		}
 		return lines;
 	}
 
@@ -304,6 +345,10 @@ class RemoteComponent implements Component {
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 		if (this.disposed || this.retiredShowing !== undefined || !isSingleLeftClick(event)) return undefined;
 		if (this.paintedFrame === undefined) return undefined;
+		// The host shows a window of the document: the engine takes the click at the document's row.
+		const heldRow = this.paintedHeldRows?.[Math.floor(event.y)];
+		if (heldRow === -1) return undefined;
+		const viewport = heldRow === undefined ? undefined : this.viewportState();
 		const rowKey = this.paintedRowKeys?.[Math.floor(event.y)];
 		const clickId = ++this.clickId;
 		const clickAckId = this.acksClicks ? ++this.clickAckId : undefined;
@@ -320,9 +365,10 @@ class RemoteComponent implements Component {
 				cancelsClicks: true,
 				...(clickAckId === undefined ? {} : { ackId: clickAckId }),
 				x: Math.max(0, Math.floor(event.x)),
-				y: Math.max(0, Math.floor(event.y)),
+				y: heldRow ?? Math.max(0, Math.floor(event.y)),
 				width: Math.max(0, Math.floor(event.width)),
-				height: Math.max(0, Math.floor(event.height)),
+				height: heldRow === undefined ? Math.max(0, Math.floor(event.height)) : this.lines.length,
+				...(viewport === undefined ? {} : { viewport }),
 			});
 		} catch (error) {
 			if (clickAckId !== undefined) this.inFlightClicks.delete(clickAckId);
@@ -359,6 +405,80 @@ class RemoteComponent implements Component {
 
 	handleInput(data: string): Promise<boolean | undefined> {
 		if (this.disposed || this.retiredShowing !== undefined) return Promise.resolve(undefined);
+		// A move key after one the engine has not answered may land where that one leads: it waits its turn, and so
+		// does any key behind it, also once a frame has given the viewport back to the component. Any other key goes to
+		// the engine now, right behind the key before it, as it would without a viewport here: Esc right after an Enter
+		// that opens a page still reaches the engine before the page has opened.
+		if (this.queuedKeys.length > 0 || (this.held.active && this.pendingInputs.size > 0 && this.isHeldMove(data))) {
+			const hint = isHintActivation();
+			return new Promise((resolve) => this.queuedKeys.push({ data, hint, resolve }));
+		}
+		if (this.held.active && this.moveHeld(data)) return Promise.resolve(true);
+		return this.forwardInput(data, isHintActivation());
+	}
+
+	/** Make the viewport move `data` names here, and paint it; false when it is not one the host makes now. */
+	private moveHeld(data: string): boolean {
+		const move = this.heldMove(data);
+		if (move === undefined || !this.held.move(move, this.getRows())) return false;
+		this.paintNow();
+		return true;
+	}
+
+	/** Whether `data` is a move the frame held lets the host make: one of its keys, or a wheel step. */
+	private isHeldMove(data: string): boolean {
+		return (
+			this.heldKeyMove(data) !== undefined || (this.held.wheel !== undefined && parseWheelReport(data) !== undefined)
+		);
+	}
+
+	/** The viewport move the frame held names for key `data`. */
+	private heldKeyMove(data: string): HostViewportMove | undefined {
+		const keys = this.held.keys;
+		if (keys === undefined) return undefined;
+		const keybindings = getKeybindings();
+		for (const [move, ids] of Object.entries(keys) as [HostViewportMove, readonly string[]][]) {
+			if (
+				ids.some((id) =>
+					id.includes(".") ? keybindings.matches(data, id as never) : matchesKey(data, id as never),
+				)
+			)
+				return move;
+		}
+		return undefined;
+	}
+
+	/** The viewport move `data` is, by the keys the engine's frame names, or a wheel step it lets the host take. */
+	private heldMove(data: string): HostViewportMove | { readonly rows: number } | undefined {
+		const keyMove = this.heldKeyMove(data);
+		if (keyMove !== undefined) return keyMove;
+		const lines = this.held.wheel;
+		const wheel = lines === undefined ? undefined : parseWheelReport(data);
+		if (lines === undefined || wheel === undefined) return undefined;
+		if (this.wheel?.lines !== lines) this.wheel = { accelerator: new WheelScrollAccelerator(lines), lines };
+		return { rows: wheel.direction * this.wheel.accelerator.next(wheel.direction, performance.now()) };
+	}
+
+	/** Where the host's viewport is, which a forwarded key or click carries; the engine then knows it was told. */
+	private viewportState() {
+		if (!this.held.active) return undefined;
+		const state = this.held.state(this.getRows());
+		this.held.noteTold(state);
+		return state;
+	}
+
+	/** Keys that waited for a forwarded key's frame, in order: here while the host can, else forwarded (and waiting). */
+	private releaseQueuedKeys(): void {
+		while (this.pendingInputs.size === 0 && this.queuedKeys.length > 0) {
+			const { data, hint, resolve } = this.queuedKeys.shift()!;
+			if (this.disposed || this.retiredShowing !== undefined) resolve(undefined);
+			else if (this.held.active && this.moveHeld(data)) resolve(true);
+			else void this.forwardInput(data, hint).then(resolve);
+		}
+	}
+
+	/** Send `data` to the engine; `hint` when a click on a key hint sent it. */
+	private forwardInput(data: string, hint: boolean): Promise<boolean | undefined> {
 		const requestId = ++this.inputRequestId;
 		const frameRequestId = this.width > 0 ? this.requestId + 1 : undefined;
 		const result = new Promise<boolean | undefined>((resolve) => {
@@ -366,13 +486,15 @@ class RemoteComponent implements Component {
 			timer.unref?.();
 			this.pendingInputs.set(requestId, { resolve, timer, frameRequestId, data });
 		});
+		const viewport = this.viewportState();
 		try {
 			this.runtime.sendEngineCommand({
 				type: "engine_custom_input",
 				componentId: this.componentId,
 				requestId,
 				data,
-				...(isHintActivation() ? { hint: true as const } : {}),
+				...(hint ? { hint: true as const } : {}),
+				...(viewport === undefined ? {} : { viewport }),
 			});
 		} catch {
 			this.resolveInput(requestId, false);
@@ -453,6 +575,7 @@ class RemoteComponent implements Component {
 		this.answeredInputs.delete(requestId);
 		clearTimeout(pending.timer);
 		pending.resolve(handled);
+		this.releaseQueuedKeys();
 	}
 
 	/** Record that a host-level cancel key (`Esc`) was consumed while this component had inputs/clicks in flight. */
@@ -560,6 +683,7 @@ class RemoteComponent implements Component {
 		previewSeq?: number,
 		stream?: string,
 		change?: { readonly base: number; readonly splice: FrameSplice },
+		viewport?: HostViewportFrame,
 	): void {
 		if (this.disposed || requestId < this.appliedRequestId) return;
 		let lines = frameLines;
@@ -594,6 +718,15 @@ class RemoteComponent implements Component {
 		}
 		this.appliedRequestId = requestId;
 		registerKittyImageLines(lines);
+		this.held.frame(
+			lines,
+			rowKeys,
+			viewport,
+			this.getRows(),
+			change === undefined
+				? undefined
+				: { at: change.splice.at, remove: change.splice.remove, insert: frameLines.length },
+		);
 		if (decision === "accept-staged") {
 			this.lines = lines;
 			this.frame = frame;
@@ -1142,6 +1275,7 @@ export class RemoteComponentController {
 					message.base !== undefined && message.splice !== undefined
 						? { base: message.base, splice: message.splice }
 						: undefined,
+					message.viewport,
 				);
 				if (record?.widgetKey !== undefined) this.checkWidgetFrames();
 				// The view the retired panel gave way to draws now: the panel leaves with the same paint.
