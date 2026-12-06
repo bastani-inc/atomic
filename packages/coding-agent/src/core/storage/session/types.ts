@@ -652,6 +652,13 @@ export interface SessionSearchIndex {
 	releaseBackfill?(holder: string): Promise<void>;
 	/** Whether a holder has the lease now. */
 	backfillLeased?(): Promise<boolean>;
+	/**
+	 * Records, for `ttlMs`, that the catch-up of `holder` is paused while its session saves entries, or with `paused`
+	 * false that it goes on, so `atomic storage index status` can tell a paused catch-up from a stuck or finished one.
+	 */
+	markBackfillPaused?(holder: string, paused: boolean, ttlMs: number): Promise<void>;
+	/** Whether the holder of the lease has recorded that its catch-up is paused. */
+	backfillPaused?(): Promise<boolean>;
 	/** How much of the store the index for text format `format` covers. Absent where the index cannot count it. */
 	summary?(format: number): Promise<SessionSearchIndexSummary>;
 }

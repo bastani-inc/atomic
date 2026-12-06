@@ -309,7 +309,7 @@ To see how much of your history the index covers, run the following command:
 atomic storage index status
 ```
 
-It prints the coverage, for example `Search index: 348 of 71,201 sessions complete, 2,060,590 of 19,036,033 entries indexed (10.8%).`, and whether an interactive session is catching up the rest right now.
+It prints the coverage, for example `Search index: 348 of 71,201 sessions complete, 2,060,590 of 19,036,033 entries indexed (10.8%).`, and whether an interactive session is catching up the rest right now. `Background indexing: paused` means the session that catches up waits until it has a second without saves, as it does while it runs many subagents; it goes on by itself once that session pauses.
 
 To index everything that's left at full speed:
 

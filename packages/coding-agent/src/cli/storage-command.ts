@@ -1102,6 +1102,10 @@ async function indexHistory(
 			}
 			log(`${coverageLine(summary)} Sessions of one entry are not counted.`);
 			if (backfill === "running") log("Background indexing: an Atomic session is indexing the rest now.");
+			else if (backfill === "paused")
+				log(
+					"Background indexing: paused while the Atomic session that does it is busy saving entries; it goes on when that session has a second without saves.",
+				);
 			else if (summary.completeSessions < summary.sessions)
 				log(`Background indexing: not running. Run \`${APP_NAME} storage index\` to index the rest now.`);
 			return 0;

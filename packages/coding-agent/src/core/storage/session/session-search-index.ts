@@ -1037,6 +1037,41 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 			.catch(() => undefined);
 	}
 
+	/**
+	 * Records, for `ttlMs` by the database's clock, that the catch-up of `holder` is paused while its session saves
+	 * entries (a row of the lease table, `backfill:paused`), or with `paused` false removes the record.
+	 */
+	async markBackfillPaused(holder: string, paused: boolean, ttlMs: number): Promise<void> {
+		if (!paused) {
+			await this.database.run(
+				`DELETE FROM ${this.tables.lease} WHERE name = 'backfill:paused' AND holder = ?`,
+				holder,
+			);
+			return;
+		}
+		await this.database.run(
+			`INSERT INTO ${this.tables.lease} (name, holder, expires_at) VALUES ('backfill:paused', ?, ${this.dialect.nowMs} + ?)
+			ON CONFLICT (name) DO UPDATE SET holder = excluded.holder, expires_at = excluded.expires_at`,
+			holder,
+			ttlMs,
+		);
+	}
+
+	/** Whether the holder of the live backfill lease recorded that its catch-up is paused. */
+	async backfillPaused(): Promise<boolean> {
+		try {
+			const now = this.dialect.nowMs;
+			const row = await this.database.get(
+				`SELECT p.holder FROM ${this.tables.lease} p JOIN ${this.tables.lease} l
+				ON l.name = 'backfill' AND l.holder = p.holder AND l.expires_at > ${now}
+				WHERE p.name = 'backfill:paused' AND p.expires_at > ${now}`,
+			);
+			return row !== undefined;
+		} catch {
+			return false;
+		}
+	}
+
 	/** Whether a holder has the backfill lease now: false, too, where no process has taken it yet. */
 	async backfillLeased(): Promise<boolean> {
 		try {

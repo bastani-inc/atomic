@@ -593,6 +593,34 @@ describe("the history search indexer", () => {
 		}
 	});
 
+	it("shows the catch-up as paused while its session keeps saving, and not once the saves stop", async () => {
+		const next = random(103);
+		await store.create(header("older", BASE), randomSession(next, "older", 2_000, BASE));
+		await store.create(header("active", BASE), randomSession(next, "active", 2, BASE));
+		const indexing = startHistoryIndexing(store, { backfill: true, backOffWhenBusy: false })!;
+		try {
+			let written = 2;
+			const started = performance.now();
+			// A turn every 300 ms: the catch-up, which takes the lease after 5 s, waits for a second without saves.
+			while ((await historyBackfillState(store)) !== "paused") {
+				assert.ok(performance.now() - started < 30_000, "the status showed the catch-up paused");
+				await store.append("active", randomSession(next, `active-${written}`, 1, BASE + written * 1000), {
+					expectSeq: written,
+				});
+				written++;
+				await sleep(300);
+			}
+			assert.equal((await coverageOf(store, "older"))!.indexedSeq, 0, "nothing of the older session while saving");
+			const quiet = performance.now();
+			while ((await historyBackfillState(store)) === "paused") {
+				assert.ok(performance.now() - quiet < 10_000, "the catch-up went on once the saves stopped");
+				await sleep(100);
+			}
+		} finally {
+			await indexing.stop();
+		}
+	});
+
 	it("stops indexing and gives up the catch-up lease when its store closes", async () => {
 		const next = random(43);
 		await store.create(header("closing", BASE), randomSession(next, "closing", 3_000, BASE));

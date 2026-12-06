@@ -267,6 +267,8 @@ const BACKFILL_REST_FACTOR = 4;
 const BACKFILL_RECHECK_MS = 10 * 60_000;
 /** How long the catch-up waits after it starts, so the session that started it comes up first. */
 const BACKFILL_START_DELAY_MS = 5_000;
+/** A catch-up that has waited this long for its session to stop saving counts as paused in `atomic storage index status`. */
+const BACKFILL_PAUSED_AFTER_MS = 5_000;
 /** How long the catch-up's lease lasts without renewal; it is renewed every quarter of that while it holds it. */
 const BACKFILL_LEASE_MS = 60_000;
 
@@ -441,13 +443,39 @@ export class HistoryIndexing {
 		this.wakeBackfill = undefined;
 	}
 
-	/** Waits until this process has not written for {@link BACKFILL_QUIET_MS}, or rejects when `signal` aborts. */
+	/**
+	 * Waits until this process has not written for {@link BACKFILL_QUIET_MS}, or rejects when `signal` aborts. A wait
+	 * longer than {@link BACKFILL_PAUSED_AFTER_MS} is recorded in the store as a paused catch-up while it lasts.
+	 */
 	private async quiet(signal: AbortSignal): Promise<void> {
-		for (;;) {
-			signal.throwIfAborted();
-			const since = performance.now() - this.lastWriteAt;
-			if (since >= BACKFILL_QUIET_MS) return;
-			await sleepFor(BACKFILL_QUIET_MS - since, { ref: false, signal });
+		const started = performance.now();
+		let marked: number | undefined;
+		try {
+			for (;;) {
+				signal.throwIfAborted();
+				const since = performance.now() - this.lastWriteAt;
+				if (since >= BACKFILL_QUIET_MS) return;
+				const waited = performance.now() - started;
+				if (
+					waited >= BACKFILL_PAUSED_AFTER_MS &&
+					(marked === undefined || waited - marked >= BACKFILL_LEASE_MS / 4)
+				) {
+					marked = waited;
+					await this.markPaused(true);
+				}
+				await sleepFor(BACKFILL_QUIET_MS - since, { ref: false, signal });
+			}
+		} finally {
+			if (marked !== undefined) await this.markPaused(false);
+		}
+	}
+
+	/** Records in the store whether the catch-up is paused. Never rejects. */
+	private async markPaused(paused: boolean): Promise<void> {
+		try {
+			await this.index.markBackfillPaused?.(this.holder, paused, BACKFILL_LEASE_MS);
+		} catch (error) {
+			this.report("record that the catch-up is paused", error);
 		}
 	}
 
@@ -594,10 +622,12 @@ export function keepHistoryIndexed(store: SessionStore): HistoryIndexing | undef
 }
 
 /**
- * Whether a process is catching up `store`'s index now: `running` while one holds the lease, `idle` when none does,
- * `unknown` where the store's index keeps no lease.
+ * Whether a process is catching up `store`'s index now: `running` while one holds the lease, `paused` while that one
+ * waits for its session to stop saving entries, `idle` when none holds it, `unknown` where the index keeps no lease.
  */
-export async function historyBackfillState(store: SessionStore): Promise<"running" | "idle" | "unknown"> {
+export async function historyBackfillState(store: SessionStore): Promise<"running" | "paused" | "idle" | "unknown"> {
 	const leased = await store.searchIndex?.backfillLeased?.();
-	return leased === undefined ? "unknown" : leased ? "running" : "idle";
+	if (leased === undefined) return "unknown";
+	if (!leased) return "idle";
+	return (await store.searchIndex?.backfillPaused?.()) === true ? "paused" : "running";
 }
