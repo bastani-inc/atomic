@@ -39,6 +39,7 @@ import {
 	releaseMountHelperCheckpoint,
 } from "./image-platform.js";
 import { shellWord } from "./private-state.js";
+import { readSecretScanValues } from "./secret-scan.js";
 import {
 	type BlockdiffImageBaseRef,
 	type ExpectedSnapshotBase,
@@ -133,6 +134,11 @@ export async function checkpointSnapshotBase(
  * the helper (release it with `releaseSnapshotBaseCheckpoint`). Returns the content-derived base ID and its integrity
  * evidence once the compact object and `bases/<baseId>.json` are stored.
  *
+ * With `scanSecretsFile` (JSON `{"values": ["..."]}`, mode 0600, owned by the caller), the file is read before anything
+ * else, and every byte of the image is read through the descriptor before anything is stored: a listed value refuses
+ * with `secret-in-diff`, and nothing is published or recorded. A file that can't be used refuses with
+ * `invalid-setting` before the store or the helper is asked anything.
+ *
  * @example
  * ```ts
  * const { base, reused } = await publishSnapshotBaseFromHandle({
@@ -152,8 +158,14 @@ export async function publishSnapshotBaseFromHandle(
 		readonly blueprintHash?: string;
 		/** Folder for scratch files while the compact object is built (default: the base cache folder). */
 		readonly tempDir?: string;
+		/** A file listing values that must never be published: JSON `{"values": ["..."]}`, mode 0600, owned by you. */
+		readonly scanSecretsFile?: string;
 	},
 ): Promise<PublishedSnapshotBase> {
+	const secretValues =
+		options.scanSecretsFile !== undefined
+			? await readSecretScanValues(options.scanSecretsFile, "publish")
+			: undefined;
 	const config = await hostConfig(options);
 	const socketPath = requireMountHelper(config);
 	const store = await openBaseStore(config, options.env);
@@ -190,6 +202,7 @@ export async function publishSnapshotBaseFromHandle(
 				...(options.repoUrl !== undefined ? { repoUrl: options.repoUrl } : {}),
 				...(options.head !== undefined ? { head: options.head } : {}),
 				...(options.blueprintHash !== undefined ? { blueprintHash: options.blueprintHash } : {}),
+				...(secretValues !== undefined ? { secretValues } : {}),
 				...(options.signal !== undefined ? { signal: options.signal } : {}),
 			});
 		} finally {
