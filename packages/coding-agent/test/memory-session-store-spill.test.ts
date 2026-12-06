@@ -461,6 +461,24 @@ describe("a released session's history leaves process memory (#4502)", () => {
 		assert.deepEqual(reopened.spillDegradation(), []);
 	});
 
+	test("a release whose directory request fails unexpectedly rejects with that failure, and the history stays in memory (#7111)", async () => {
+		// The history files report a directory they cannot create as a value; one that rejects instead breaks that
+		// contract, and a release waiting on it must still end rather than wait for good.
+		const failure = new Error("directory request failed");
+		const store = new MemorySessionStore(undefined, {
+			createDirectory: () => Promise.reject(failure),
+			report() {},
+		});
+		opened.push(store);
+		const history = entries("e", 5);
+		await created(store, "s", history);
+		await assert.rejects(store.releaseSession("s"), failure);
+		assert.deepEqual(store.historyBytes(), { inMemory: headerBytes("s") + entryBytes(history), onDisk: 0 });
+		assert.deepEqual((await store.load("s"))?.entries, history);
+		// Closing the store leaves no rejection unhandled: the test run would fail on one.
+		await store.close();
+	});
+
 	test("a directory left by a store never closed is removed at exit, by one listener for the whole process", async () => {
 		const listening = () =>
 			process.listeners("exit").filter((listener) => listener.toString().includes("usedProcessDirectories"));

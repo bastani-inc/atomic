@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { getBlueprintActionsDir, getGlobalBlueprintPath, getProjectBlueprintPath } from "../../../config.js";
 import { getHomeDir } from "../../../utils/paths.ts";
 import { getShellEnvAsync } from "../../../utils/shell.ts";
+import { removeAtomicCredentials } from "../../atomic-credential-variables.ts";
 import type { ActionFetcher } from "./actions.ts";
 import { sessionEnvrcPath } from "./envrc.ts";
 import {
@@ -548,7 +549,7 @@ async function executeBuild(
 		full,
 		ledger,
 		envrcPath,
-		environment: config.environment ?? (await getShellEnvAsync()),
+		environment: config.environment ?? removeAtomicCredentials(await getShellEnvAsync()),
 		signal,
 		layers,
 		failures: [],

@@ -54,7 +54,7 @@ The following table lists the interactive MCP slash commands:
 | --- | --- |
 | `/mcp` | Open the manager, or show status outside the terminal user interface (TUI). |
 | `/mcp login [server]` | Sign in with OAuth. |
-| `/mcp logout [server]` | Remove stored OAuth credentials. |
+| `/mcp logout [server]` | Revoke the OAuth sign-in at the authorization server when it offers token revocation (RFC 7009), then delete the stored credentials. |
 | `/mcp reconnect [server]` | Reconnect one server and refresh tools. |
 
 Tab completion suggests actions and eligible server names. Omitting the server name selects an eligible server when unambiguous or opens a picker. Interactive sign-in requires a TUI; if your browser runs on another machine, paste its complete redirected URL into the waiting sign-in prompt.
@@ -142,7 +142,7 @@ MCP calls pass through Atomic's tool-call hooks, including nested calls from cod
 
 ## Authentication
 
-To sign in to an OAuth-protected HTTP server, run `/mcp login <server>`, select **Sign in** in `/mcp`, or run `atomic mcp login <server>`. HTTP servers without an `Authorization` header or provider-token configuration use OAuth when challenged. Atomic registers as `atomic` and stores credentials in `~/.atomic/agent/mcp-auth.json`. Each saved sign-in records the authorization server that issued it, and Atomic sends it to no other: when the MCP server names a different authorization server, Atomic removes the saved sign-in without sending it and asks you to sign in again (see [Sign in again after the authorization server changes](https://docs.bastani.ai/mcp-servers#sign-in-again-after-the-authorization-server-changes)).
+To sign in to an OAuth-protected HTTP server, run `/mcp login <server>`, select **Sign in** in `/mcp`, or run `atomic mcp login <server>`. HTTP servers without an `Authorization` header or provider-token configuration use OAuth when challenged. Atomic registers as `atomic` and stores credentials in `~/.atomic/agent/mcp-auth.json`. Each saved sign-in records the authorization server that issued it, and Atomic sends it to no other: when the MCP server names a different authorization server, Atomic removes the saved sign-in without sending it and asks you to sign in again (see [Sign in again after the authorization server changes](https://docs.bastani.ai/mcp-servers#sign-in-again-after-the-authorization-server-changes)). Signing out revokes the refresh and access tokens at that authorization server when it advertises token revocation (RFC 7009) before deleting the stored credentials. If revocation can't complete, session sign-out shows a message and `atomic mcp logout` prints a warning on stderr (see [Sign out of an MCP server](https://docs.bastani.ai/mcp-servers#sign-out-of-an-mcp-server)).
 
 OAuth options include `clientId`, `clientSecret`, `scope`, `clientName`, `callbackPort`, `callbackUrl`, and `authServerMetadataUrl`. For examples and troubleshooting, see [OAuth](OAUTH.md).
 

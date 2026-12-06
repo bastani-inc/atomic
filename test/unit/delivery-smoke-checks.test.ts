@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import { test } from "vitest";
 import {
 	type CheckName,
+	compactionRequired,
 	countIntercomLoss,
 	countNotices,
+	DEFAULT_BOUNDS,
 	type Evidence,
 	type ExpectedFailures,
 	engineThreadShares,
 	exitCodeOf,
+	heapFromMinuteFor,
 	judge,
 	type NoticeReport,
 	outcomeOf,
@@ -32,7 +35,12 @@ const passing: Required<Omit<Evidence, "clockTicksPerSecond">> = {
 		shells: 896,
 		searches: 349,
 		broadcasts: 5,
+		parentCompactions: 2,
+		compactionRequired: true,
+		childCompactions: 0,
+		parentRequestBytes: { last: 420_000, max: 790_000 },
 	},
+	children: 20,
 	engineStarts: [{ at: "2026-12-06T07:55:00.851Z", pid: 7 }],
 	notices: {
 		children: 95,
@@ -176,6 +184,11 @@ test("a run that did no work fails instead of passing every check on nothing", (
 	assert.deepEqual([idle.run, idle.D1, idle.D3, idle.D5], [false, false, false, false]);
 	assert.equal(verdicts(evidence({ notices: { error: "no such table: session_entries" } })).D1, false);
 	assert.equal(verdicts(evidence({ run: { ...passing.run, importsFailed: 2 } })).run, false);
+	const neverCompacted = evidence({ run: { ...passing.run, parentCompactions: 0, childCompactions: 3 } });
+	assert.equal(verdicts(neverCompacted).run, false, "a main session that never released its history is not realistic");
+	assert.match(judge(neverCompacted)[0]?.detail ?? "", /the main session never compacted/);
+	const shortRun = evidence({ run: { ...passing.run, parentCompactions: 0, compactionRequired: false } });
+	assert.equal(verdicts(shortRun).run, true, "a run with too large a window to fill needn't compact");
 	assert.equal(
 		verdicts(evidence({ run: { ...passing.run, driverError: "timed out waiting for the main chat" } })).run,
 		false,
@@ -224,7 +237,43 @@ test("the heap growth is the least-squares slope from minute 3 on, and needs 3 s
 	const heapDetail = (input: Evidence): string => judge(input).find((result) => result.name === "D4")?.detail ?? "";
 	assert.match(heapDetail(short), /in only 2 different minutes/);
 	assert.match(heapDetail(oneMinute), /in only 1 different minutes/);
-	assert.match(heapDetail(evidence()), /growth \+1\.2 MB\/min \(bound 3\.5\)/);
+	assert.match(
+		heapDetail(evidence()),
+		/growth \+1\.2 MB\/min from minute 3 \(bound 3\.5: 3\.5 per 100 subagents, and at least that for fewer\)/,
+	);
+});
+
+test("the heap bound is 3.5 MB/min per 100 subagents and never less, judged from minute 30 in runs of an hour", () => {
+	const leaking = [3, 4, 5, 6].map((minute, index) => ({ minute, heapUsedBytes: [163, 176, 178, 184][index]! * MB }));
+	const heapPasses = (input: Evidence, bounds = DEFAULT_BOUNDS): boolean | undefined =>
+		judge(input, bounds).find((result) => result.name === "D4")?.pass;
+	assert.equal(
+		heapPasses(evidence({ heap: leaking, children: 20 })),
+		false,
+		"+6.5 MB/min is over 3.5 for 20 subagents",
+	);
+	assert.equal(heapPasses(evidence({ heap: leaking, children: 100 })), false, "and over 3.5 for 100");
+	assert.equal(heapPasses(evidence({ heap: leaking, children: 200 })), true, "and under 7 for 200");
+	assert.deepEqual(
+		[heapFromMinuteFor(10), heapFromMinuteFor(59), heapFromMinuteFor(60), heapFromMinuteFor(90)],
+		[3, 3, 30, 30],
+	);
+	const warmUp = Array.from({ length: 29 }, (_, index) => ({
+		minute: index + 1,
+		heapUsedBytes: (100 + 10 * index) * MB,
+	}));
+	const flat = [30, 31, 32, 33].map((minute) => ({ minute, heapUsedBytes: 400 * MB }));
+	const hourLong = { ...DEFAULT_BOUNDS, heapFromMinute: heapFromMinuteFor(90) };
+	assert.equal(
+		heapPasses(evidence({ heap: [...warmUp, ...flat] }), hourLong),
+		true,
+		"warm-up before minute 30 is left out",
+	);
+	assert.equal(heapPasses(evidence({ heap: [...warmUp, ...flat] })), false, "and counts in a short run's rule");
+	assert.deepEqual(
+		[compactionRequired(65_536), compactionRequired(200_000), compactionRequired(1_000_000)],
+		[true, true, false],
+	);
 });
 
 test("steers pass only once each, in typed order, within 2 seconds of the tool's result", () => {

@@ -515,10 +515,31 @@ While the session is compacting, the message waits in the queue and sends after 
 
 Persists durable extension state without adding it to model context. `customType` must be a string (otherwise rejects with `TypeError`). Await the returned promise before reading the entry; appending emits `entry_appended`.
 
-During `session_start` on `/reload`, `appendEntry()`, `setSessionName()`, and `setLabel()` stage writes until reload succeeds (a failed reload discards them), so don't read staged writes back inside that `session_start` handler:
+During `session_start` on `/reload`, `appendEntry()`, `appendEntries()`, `setSessionName()`, and `setLabel()` stage writes until reload succeeds (a failed reload discards them), so don't read staged writes back inside that `session_start` handler:
 
 ```typescript
 await atomic.appendEntry("my-state", { count: 42 });
+```
+
+### atomic.appendEntries(entries)
+
+Saves several custom entries in one write. The entries are saved in array order, each after the one before it on the branch, and `customType` and `data` mean what they mean for `appendEntry()`. The session keeps all of them or none:
+
+- If the write fails, the promise rejects and no entry is saved.
+- If an entry's `customType` isn't a string, the call rejects with `TypeError` and saves none.
+- An empty array saves nothing.
+
+The returned promise resolves once the entries are saved, and appending emits one `entry_appended` per entry, in order. During `session_start` on `/reload`, the batch is staged instead, as with `appendEntry()`: the promise resolves once the batch is staged, and the entries are saved only if the reload succeeds.
+
+Use `appendEntries()` instead of calling `appendEntry()` in a loop when an extension saves many small entries at once: a busy session pays one write for the batch instead of one per entry. Intercom uses it to save the messages that arrive during a slow write together.
+
+The following call saves two entries in one write:
+
+```typescript
+await atomic.appendEntries([
+  { customType: "my-state", data: { count: 42 } },
+  { customType: "my-state", data: { count: 43 } },
+]);
 ```
 
 ### atomic.registerEntryRenderer(customType, renderer)

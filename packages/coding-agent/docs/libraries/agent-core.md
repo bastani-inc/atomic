@@ -262,7 +262,8 @@ const agent = new Agent({
   followUpMode: "one-at-a-time",
   // Optional predicate that moves matching queued messages first
   prioritizeQueuedMessage: (message) => message.role === "system",
-  // Optional batch of a queued message: a one-at-a-time queue delivers a batch together
+  // Optional batch of a queued message: a one-at-a-time queue delivers a batch
+  // together
   queuedMessageBatch: (message) => batches.get(message),
 
   // Session ID for provider prompt caching
@@ -415,7 +416,7 @@ agent.clearFollowUpQueue();
 agent.clearAllQueues();
 ```
 
-In one-at-a-time mode, a queue delivers one message per turn. To have several messages you queue together delivered in one turn, give them the same batch with `queuedMessageBatch`. It returns an object for a message, or `undefined` for none, and messages belong to the same batch when it returns the same object for them. A one-at-a-time queue then delivers the message at its head together with the queued messages right after it from the same batch. It applies to both the steering and the follow-up queue. "all" mode already delivers everything queued, and messages without a batch are delivered one at a time. Messages that `prioritizeQueuedMessage` moves first are never delivered together with messages that it doesn't move. The following example queues two notes for one turn:
+In one-at-a-time mode, a queue delivers one message per turn. To have several messages you queue together delivered in one turn, give them the same batch with `queuedMessageBatch`. It returns an object for a message, or `undefined` for none, and messages belong to the same batch when it returns the same object for them. A one-at-a-time queue then delivers the message at its head together with the queued messages right after it from the same batch. It applies to both the steering and the follow-up queue. `"all"` mode already delivers everything queued, and messages without a batch are delivered one at a time. Messages that `prioritizeQueuedMessage` moves first are never delivered together with messages that it doesn't move. The following example queues two notes for one turn:
 
 ```typescript
 const batches = new WeakMap<object, object>();
@@ -423,7 +424,11 @@ agent.queuedMessageBatch = (message) => batches.get(message);
 
 const batch = {};
 for (const text of ["Build finished.", "Tests finished."]) {
-  const message = { role: "user" as const, content: text, timestamp: Date.now() };
+  const message = {
+    role: "user" as const,
+    content: text,
+    timestamp: Date.now(),
+  };
   batches.set(message, batch);
   agent.steer(message);
 }
@@ -492,11 +497,12 @@ When a tool fails, throw an error or return `{ content, details, structuredConte
 
 ### Repeated failures
 
-When the model repeats a tool call that already failed, with the same tool, the same arguments and the same error text, the loop adds one line to the end of the failed result's `content`. The line tells the model how many times the call has failed and that the error above it says what to change. For example, a `read_file` call with the same missing path, made a second time:
+When the model repeats a tool call that already failed, with the same tool, the same arguments, and the same error text, the loop adds one line to the end of the failed result's `content`. The line tells the model how many times the call has failed and that the preceding error says what to change. For example, a `read_file` call with the same missing path, made a second time, produces the following output (wrapped here for readability):
 
 ```text
 ENOENT: no such file or directory, open 'notes.md'
-This exact call failed the same way 2 times. The error above says what to change; repeat it unchanged only if something it depends on has changed.
+This exact call failed the same way 2 times. The error above says what to
+change; repeat it unchanged only if something it depends on has changed.
 ```
 
 The wording depends on where the call failed:
@@ -506,15 +512,18 @@ The wording depends on where the call failed:
 | `prepareArguments` or schema validation | `... The error above says what to change; don't repeat the call unchanged.` | The count is followed by `and was not run`, because rejected arguments never reach `execute()` |
 | Anywhere else: an unknown tool name, a `beforeToolCall` block, `execute()`, or `afterToolCall` | `... The error above says what to change; repeat it unchanged only if something it depends on has changed.` | The same line |
 
-No call is ever skipped. The loop prepares, validates and runs every call as usual, and adds the line only to a failure that has already happened, so polling a server until it starts keeps working.
+No call is ever skipped. The loop prepares, validates, and runs every call as usual, and adds the line only to a failure that has already happened, so polling a server until it starts keeps working.
 
-After 25 identical failures in a row, the loop ends the run once the tool calls of that response finish, instead of asking the model for another response. The loop still handles the 25th call normally: it runs unless its arguments were rejected. Its result's line says that the agent stopped and what to change. "In a row" means no other tool result and no user message came between the failures. The run ends even when the response's other calls succeed or a `finishTurn` hook asks to continue. For example, a model that keeps polling a server that never starts gets this line on its 25th identical `curl` call:
+After 25 identical failures in a row, the loop ends the run after the tool calls of that response finish, instead of asking the model for another response. The loop still handles the 25th call normally: it runs unless its arguments were rejected. Its result's line says that the agent stopped and what to change. "In a row" means no other tool result and no user message came between the failures. The run ends even when the response's other calls succeed or a `finishTurn` hook asks to continue. For example, a model that keeps polling a server that never starts gets this line on its 25th identical `curl` call (wrapped here for readability):
 
 ```text
-This exact call failed the same way 25 times in a row, so the agent stopped after the tool calls of this response. The error above says what to change. To wait for something to become ready, run one command that retries with a pause.
+This exact call failed the same way 25 times in a row, so the agent stopped
+after the tool calls of this response. The error above says what to change.
+To wait for something to become ready, run one command that retries with a
+pause.
 ```
 
-The rules that decide what counts:
+The loop applies these rules when counting failures:
 
 - **Arguments:** compared as JSON with object keys sorted, so `{ "a": 1, "b": 2 }` and `{ "b": 2, "a": 1 }` match. Each earlier result is compared with the call that issued it, even when a provider reuses a call ID. Arguments that can't be serialized as JSON, such as a `BigInt`, never match, so their failures get no line.
 - **Error text:** the result's text parts, without an earlier repeated-failure line.

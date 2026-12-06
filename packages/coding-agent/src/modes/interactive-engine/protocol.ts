@@ -15,6 +15,12 @@ import type { SessionTrustDecisions } from "../../core/project-trust-state.ts";
 import type { NoticeLevel } from "../../utils/deprecation.js";
 import type { AgentViewState, AgentViewStatus } from "../interactive/agent-view/contracts.ts";
 import type { ToolGroupFamily, ToolGroupRole } from "../interactive/components/tool-block.ts";
+import {
+	type HostViewportFrame,
+	type HostViewportState,
+	parseHostViewportFrame,
+	parseHostViewportState,
+} from "./host-viewport.ts";
 import { parseTranscriptFrameLayout, type TranscriptFrameLayout } from "./transcript-frame-layout.ts";
 
 /**
@@ -215,6 +221,11 @@ export type InteractiveEngineMessage =
 			 */
 			base?: number;
 			splice?: FrameSplice;
+			/**
+			 * The frame is the component's whole document and the host owns its viewport: it shows the rows that fit and
+			 * answers the moves this names itself (#7111).
+			 */
+			viewport?: HostViewportFrame;
 	  }
 	| { type: "engine_custom_input_result"; componentId: string; requestId: number; handled: boolean }
 	| { type: "engine_custom_click_result"; componentId: string; ackId: number }
@@ -342,9 +353,22 @@ export type InteractiveEngineCommand =
 			colorDepth?: number;
 			/** The host applies frames sent as changes to the frame it holds (`base`, `splice`). */
 			frameDiffs?: true;
+			/**
+			 * The frame the host holds, so the frame answering this request can be sent as a change to it when it is the
+			 * last frame the engine sent. Absent when the host holds none; the answer is then whole.
+			 */
+			held?: { stream: string; frame: number };
 	  }
 	/** A key for the component; `hint` when a click on a key hint sent it, which acts whatever the prompt holds. */
-	| { type: "engine_custom_input"; componentId: string; requestId: number; data: string; hint?: true }
+	| {
+			type: "engine_custom_input";
+			componentId: string;
+			requestId: number;
+			data: string;
+			hint?: true;
+			/** Where the host's viewport was when the key was typed, for a component whose viewport the host owns. */
+			viewport?: HostViewportState;
+	  }
 	/**
 	 * A single left click the host drew on the component, at the row and column within it and its drawn size, on the
 	 * frame numbered `frame`. A click on a frame the engine has since replaced is dropped.
@@ -365,6 +389,8 @@ export type InteractiveEngineCommand =
 			y: number;
 			width: number;
 			height: number;
+			/** Where the host's viewport was, for a component whose viewport the host owns; `y` is then a frame row. */
+			viewport?: HostViewportState;
 	  }
 	/**
 	 * The click numbered `clickId` stayed a single click: the multi-click interval passed with no second press there.
@@ -385,7 +411,13 @@ export type InteractiveEngineCommand =
 	 * `/tasks`: the engine runs `command` where the route leads, or nothing. An engine from an earlier version ignores it.
 	 */
 	| { type: "engine_hint_route"; componentId: string; command: string }
-	| { type: "engine_custom_scroll"; componentId: string; state: WidgetScrollState }
+	| {
+			type: "engine_custom_scroll";
+			componentId: string;
+			state: WidgetScrollState;
+			/** Where the host's viewport is, for a component whose viewport the host owns. */
+			viewport?: HostViewportState;
+	  }
 	| { type: "engine_custom_dispose"; componentId: string }
 	| {
 			type: "engine_tool_render";
@@ -861,6 +893,7 @@ export function parseInteractiveEngineMessage(line: string): InteractiveEngineMe
 							: {}),
 						...(typeof value.stream === "string" ? { stream: value.stream } : {}),
 						...frameSpliceFields(value),
+						...viewportFrameField(value.viewport),
 					}
 				: undefined;
 		case "engine_custom_input_result":
@@ -972,6 +1005,16 @@ export function parseEngineExplicitQuitCommand(line: string): EngineExplicitQuit
 	return parseJsonObject(line)?.type === "engine_explicit_quit" ? { type: "engine_explicit_quit" } : undefined;
 }
 
+function viewportFrameField(value: unknown): { viewport?: HostViewportFrame } {
+	const viewport = parseHostViewportFrame(value);
+	return viewport === undefined ? {} : { viewport };
+}
+
+function viewportStateField(value: unknown): { viewport?: HostViewportState } {
+	const viewport = parseHostViewportState(value);
+	return viewport === undefined ? {} : { viewport };
+}
+
 /** A frame's change fields, when they are whole: a base frame number and a splice inside it. */
 function frameSpliceFields(value: JsonObject): { base?: number; splice?: FrameSplice } {
 	const splice = value.splice;
@@ -1022,6 +1065,7 @@ export function parseInteractiveEngineCommand(line: string): InteractiveEngineCo
 				viewportHeight: value.state.viewportHeight,
 				contentHeight: value.state.contentHeight,
 			},
+			...viewportStateField(value.viewport),
 		};
 	}
 	if (
@@ -1044,6 +1088,9 @@ export function parseInteractiveEngineCommand(line: string): InteractiveEngineCo
 				: {}),
 			...(hostMode === undefined ? {} : { hostMode }),
 			...(value.frameDiffs === true ? { frameDiffs: true as const } : {}),
+			...(isJsonObject(value.held) && typeof value.held.stream === "string" && isCellCount(value.held.frame)
+				? { held: { stream: value.held.stream, frame: value.held.frame } }
+				: {}),
 		};
 	}
 	if (value.type === "engine_custom_input" && typeof value.requestId === "number" && typeof value.data === "string")
@@ -1053,6 +1100,7 @@ export function parseInteractiveEngineCommand(line: string): InteractiveEngineCo
 			requestId: value.requestId,
 			data: value.data,
 			...(value.hint === true ? { hint: true as const } : {}),
+			...viewportStateField(value.viewport),
 		};
 	if (
 		value.type === "engine_custom_click" &&
@@ -1076,6 +1124,7 @@ export function parseInteractiveEngineCommand(line: string): InteractiveEngineCo
 			y: value.y,
 			width: value.width,
 			height: value.height,
+			...viewportStateField(value.viewport),
 		};
 	if (value.type === "engine_custom_click_settle" && isCellCount(value.clickId))
 		return {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { afterEach, test } from "vitest";
+import type { Settings } from "../src/core/settings-manager.js";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.js";
 import { stripAnsi } from "../src/utils/ansi.js";
 import { createGate, createRig, holdTool, type Rig, releaseOpenGates, waitFor } from "./helpers/busy-submission-rig.js";
@@ -29,10 +30,13 @@ function listed(rig: Rig): string {
  * does the answer that opens the turn after that one.
  */
 async function mainChatOnEngine(
-	options: { holdAnswer?: Promise<void>; holdNextTurn?: Promise<void> } = {},
+	options: { holdAnswer?: Promise<void>; holdNextTurn?: Promise<void>; settings?: Partial<Settings> } = {},
 ): Promise<{ rig: Rig; finishTurn: () => void; rows: () => string[] }> {
 	const toolHold = createGate();
-	const rig = await createRig("isolated", "quiet", { tools: [holdTool(toolHold)] });
+	const rig = await createRig("isolated", "quiet", {
+		tools: [holdTool(toolHold)],
+		...(options.settings ? { settings: options.settings } : {}),
+	});
 	cleanups.push(() => rig.stop());
 	Object.assign(rig.host, { isInitialized: true, footer: { invalidate() {} }, programStatus: { handleEvent() {} } });
 	const handleEvent: (this: Rig["host"], event: object) => Promise<void> = Reflect.get(
@@ -105,7 +109,11 @@ test("a crashed engine's queued messages come back to the main chat's editor, st
 test("a message the crashed engine already delivered is not given back, though the host still listed it", async () => {
 	const answer = Promise.withResolvers<void>();
 	cleanups.push(() => answer.resolve());
-	const { rig, finishTurn, rows } = await mainChatOnEngine({ holdAnswer: answer.promise });
+	// One steer per request, so the second is still queued while the model answers the first.
+	const { rig, finishTurn, rows } = await mainChatOnEngine({
+		holdAnswer: answer.promise,
+		settings: { steeringMode: "one-at-a-time" },
+	});
 	await rig.host.defaultEditor.onSubmit?.("steer alpha");
 	await rig.host.defaultEditor.onSubmit?.("steer beta");
 	await waitFor("the engine to list both to the host", () => listed(rig) === "steer alpha|steer beta/");

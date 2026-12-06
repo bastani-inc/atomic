@@ -146,6 +146,16 @@ test("restored and killed completions report only known context", () => {
 	assert.doesNotMatch(stopped, /completed|Result excerpt/);
 });
 
+test("a shell stopped on request names no one, since kill stops it for the agent as well as for the user", () => {
+	const stopped = formatTaskCompletion(
+		{ ...envelope, taskKind: "command", result: { kind: "cancelled", cause: "user" } },
+		{ kind: "command", title: "sleep 300" },
+	);
+	assert.match(stopped, /^Background shell stopped: sleep 300/);
+	assert.match(stopped, /^Stop reason: stop requested$/m);
+	assert.doesNotMatch(stopped, /by the user|Stop reason: user/);
+});
+
 const RESUMABLE_CHILD_ID = "quitrun:0";
 const RESUMABLE_STOP_TITLES = {
 	quit: /^Subagent worker quit · paused, awaiting resume: /,
@@ -474,7 +484,8 @@ test.each([
 		result: { kind: "failed", code: "exit", message: "exit 1", exitCode: 1 },
 		line: /^ ✗ Background command "npm test" failed \(exit code 1\)/,
 	},
-	{ result: { kind: "cancelled", cause: "user" }, line: /^ ◯ Task "npm test" was stopped by the user$/ },
+	// kill stops a shell for the agent as well as for the user: the line names neither.
+	{ result: { kind: "cancelled", cause: "user" }, line: /^ ◯ Background command "npm test" was stopped$/ },
 	{
 		result: { kind: "cancelled", cause: "execution-timeout", executionTimeoutMs: 300_000 },
 		line: /^ ◯ Background command "npm test" timed out after 300 seconds$/,
@@ -515,7 +526,7 @@ test("notices joined in one message show one line each", () => {
 	assert.deepEqual(rows, [
 		' ● Background command "build" completed (exit code 0)',
 		"",
-		' ◯ Task "sleep 300" was stopped by the user',
+		' ◯ Background command "sleep 300" was stopped',
 	]);
 });
 

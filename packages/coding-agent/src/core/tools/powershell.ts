@@ -2,6 +2,7 @@ import { win32 } from "node:path";
 import { APP_NAME, getEnvValue } from "../../config.js";
 import { createChildProcessEnvironment, waitForChildProcess } from "../../utils/child-process.ts";
 import { getPowerShellConfigAsync, getShellEnvAsync, spawnShellProcess } from "../../utils/shell.ts";
+import { withoutAtomicCredentials } from "../shell-environment-policy.ts";
 import {
 	type BashOperations,
 	type BashSpawnContext,
@@ -52,7 +53,10 @@ export type PowerShellOperations = BashOperations;
 export type PowerShellToolDetails = BashToolDetails;
 export type PowerShellToolInput = BashToolInput;
 export interface PowerShellToolOptions
-	extends Pick<BashToolOptions, "exposeSessionEnvironment" | "spawnHook" | "taskOwner" | "shellStartup"> {
+	extends Pick<
+		BashToolOptions,
+		"exposeSessionEnvironment" | "spawnHook" | "taskOwner" | "shellStartup" | "environmentPolicy"
+	> {
 	operations?: BashOperations;
 }
 export function createLocalPowerShellOperations(binding?: {
@@ -96,7 +100,7 @@ export function createLocalPowerShellOperations(binding?: {
 			if (options.signal?.aborted) throw new Error("aborted");
 			const shellProcess = await spawnShellProcess(shell, [...args, script], {
 				cwd,
-				env: createChildProcessEnvironment(undefined, shellEnv),
+				env: withoutAtomicCredentials(createChildProcessEnvironment(undefined, shellEnv)),
 				stdin: "pipe",
 			});
 			const { child } = shellProcess;
@@ -152,6 +156,7 @@ export function createPowerShellToolDefinition(cwd: string, options: PowerShellT
 			},
 			shellDialect: "powershell",
 			shellStartup: options.shellStartup,
+			environmentPolicy: options.environmentPolicy,
 			operations: options.operations ?? createLocalPowerShellOperations({ taskOwner: options.taskOwner }),
 		},
 		POWERSHELL_PRESENTATION,

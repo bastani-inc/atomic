@@ -1,0 +1,3 @@
+### Fixed
+
+- With many subagents running, keeping each session's view of its background tasks current costs the engine about a third less. A task watcher drains the task journal at most once every 50 ms however many events arrive, finds each changed task through an index kept from its previous drain instead of searching the session's tasks, and the session's own bookkeeping looks only at the tasks a drain changed, with a full pass once a second. In a second of steady activity reports, an owner's two watchers drained 178 times before and fewer than 80 times now; with 40 in-process subagents running shells, time spent draining fell from 1.6 s to 1.1 s ([#7217](https://github.com/bastani-inc/atomic/pull/7217))

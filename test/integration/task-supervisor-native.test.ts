@@ -457,14 +457,15 @@ test("bounded iterable overflow and throwing consumers preserve final closure", 
 	watch.onReconcile = () => {
 		throw new Error("consumer failed");
 	};
-	for (let index = 0; index < 150; index++) {
+	// More events than a subscription queues for its reader (256).
+	for (let index = 0; index < 300; index++) {
 		value(
 			h.contexts[0].reportActivity({ reportId: `burst-${index}`, change: { kind: "metrics", toolCount: index } }),
 		);
 		watch.drain();
 	}
 	assert.equal(watch.failure?.message, "consumer failed");
-	assert.deepEqual(watch.snapshot.tasks[0].metrics, { toolCount: 149 });
+	assert.deepEqual(watch.snapshot.tasks[0].metrics, { toolCount: 299 });
 	value(await h.supervisor.closeTaskOwner(h.owner, "session-close"));
 	assert.equal(watch.snapshot.state, "closed");
 	assert.equal(watch.snapshot.tasks[0].execution.kind, "settled");
@@ -474,7 +475,7 @@ test("bounded iterable overflow and throwing consumers preserve final closure", 
 		assert.equal(event.schemaVersion, 1);
 		count++;
 	}
-	assert.ok(count <= 64);
+	assert.ok(count <= 256);
 	watch.dispose();
 	watch.dispose();
 });

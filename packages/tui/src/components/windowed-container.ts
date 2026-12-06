@@ -109,6 +109,11 @@ interface Entry {
 	lines: readonly string[];
 	width: number;
 	current: boolean;
+	/**
+	 * Whether `lines` are what `render()` drew, rather than rows `renderOffscreen()` measured the entry with while it was
+	 * out of view: text a reader copies or selects comes only from drawn rows.
+	 */
+	drawn: boolean;
 	height: number;
 	index: number;
 	renderedIn: number;
@@ -329,7 +334,8 @@ export class WindowedContainer extends Container {
 					if (position?.source !== run.source) continue;
 					if (from && compareLeaves(position, from) < 0) continue;
 					if (to && compareLeaves(position, to) > 0) continue;
-					if (!entry.current || entry.width !== this.width) moved = this.renderEntry(entry, this.width) || moved;
+					if (!entry.current || !entry.drawn || entry.width !== this.width)
+						moved = this.renderEntry(entry, this.width) || moved;
 					for (let line = 0; line < entry.lines.length; line++) visit(entry.lines[line]!, { ...position, line });
 					// A provisional leaf that draws nothing now (its card is drawn at the other end of the pair) is still
 					// provisional: a copy draws its entry as the whole transcript does.
@@ -343,7 +349,7 @@ export class WindowedContainer extends Container {
 					const entry = this.laidOut[i]!,
 						start = this.offsets[i]!;
 					if (start > last) break;
-					if (!entry.current) continue;
+					if (!entry.current || !entry.drawn) continue;
 					const history = archivePositions.get(entry.component);
 					if (!history && entry.component.selectionTextMayChangeOnReplay !== true) continue;
 					entry.selectionRenderer ??= Symbol();
@@ -578,6 +584,7 @@ export class WindowedContainer extends Container {
 				lines: [],
 				width: 0,
 				current: false,
+				drawn: false,
 				height: estimate,
 				index: 0,
 				renderedIn: 0,
@@ -759,8 +766,10 @@ export class WindowedContainer extends Container {
 		return changed;
 	}
 
-	private renderEntry(entry: Entry, width: number): boolean {
-		const lines = entry.component.render(width);
+	private renderEntry(entry: Entry, width: number, offscreen = false): boolean {
+		const measured = offscreen ? entry.component.renderOffscreen?.(width) : undefined;
+		const lines = measured ?? entry.component.render(width);
+		entry.drawn = measured === undefined;
 		if (entry.width === 0) {
 			this.measuredRows += lines.length;
 			this.measuredChildren++;
@@ -804,7 +813,8 @@ export class WindowedContainer extends Container {
 			const entry = this.laidOut[index];
 			if (!entry || (entry.current && !sweep.full)) continue;
 			rendered++;
-			if (this.renderEntry(entry, this.width)) moved = true;
+			// The sweep measures children out of view: one that can lay itself out without new content does.
+			if (this.renderEntry(entry, this.width, true)) moved = true;
 		}
 		if (moved) this.requestRender?.();
 		if (sweep.up >= 0 || sweep.down < this.laidOut.length) {

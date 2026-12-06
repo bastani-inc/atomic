@@ -117,8 +117,7 @@ export function createCodemodeDescription(
 			group = { namespace, entries: [] };
 			groups.set(key, group);
 		}
-		const id = toCodemodeIdentifier(tool.name);
-		const section = `### \`${id}\`${id === tool.name ? "" : ` (\`${tool.name}\`)`}\n${renderToolSample(toCodemodeDeclaration(tool, options.guidelines?.get(tool.name))).trim()}`;
+		const section = toolSection(tool, options.guidelines?.get(tool.name));
 		group.entries.push({
 			name: tool.name,
 			section,
@@ -259,7 +258,40 @@ function isSchemaObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function describeScriptCall(tool: AgentTool): string {
-	return `${tool.description.trim()}\n\nCodemode: \`tools.${toCodemodeIdentifier(tool.name)}(args)\` resolves to ${describeOutput(tool.name, toCodemodeDeclaration(tool).outputSchema)}.`;
+	return reuseRendered(
+		scriptCalls,
+		tool,
+		[],
+		() =>
+			`${tool.description.trim()}\n\nCodemode: \`tools.${toCodemodeIdentifier(tool.name)}(args)\` resolves to ${describeOutput(tool.name, toCodemodeDeclaration(tool).outputSchema)}.`,
+	);
+}
+/** A nested tool's section in the codemode description: its identifier and its rendered declaration. */
+function toolSection(tool: AgentTool, guidelines: readonly string[] | undefined): string {
+	return reuseRendered(sections, tool, guidelines ?? [], () => {
+		const id = toCodemodeIdentifier(tool.name);
+		return `### \`${id}\`${id === tool.name ? "" : ` (\`${tool.name}\`)`}\n${renderToolSample(toCodemodeDeclaration(tool, guidelines)).trim()}`;
+	});
+}
+const sections = new WeakMap<AgentTool, { source: string; text: string }>();
+const scriptCalls = new WeakMap<AgentTool, { source: string; text: string }>();
+/**
+ * The loadout is prepared before every request, but a tool's rendered text only changes with what it is rendered
+ * from. Reuse the text while the tool's name, description, schemas and guidelines serialize the same: serializing them
+ * costs less than rendering them, and a schema changed in place still renders again.
+ */
+function reuseRendered(
+	cache: WeakMap<AgentTool, { source: string; text: string }>,
+	tool: AgentTool,
+	guidelines: readonly string[],
+	render: () => string,
+): string {
+	const source = JSON.stringify([tool.name, tool.description, tool.parameters, tool.outputSchema ?? null, guidelines]);
+	const kept = cache.get(tool);
+	if (kept?.source === source) return kept.text;
+	const text = render();
+	cache.set(tool, { source, text });
+	return text;
 }
 function prepareLoadout(loadout: ToolLoadout, options: CodemodeToolOptions) {
 	const only = options.getMode?.() === "only";

@@ -16,6 +16,7 @@ import { InboundIdleQueue } from "../../packages/intercom/inbound-idle-queue.js"
 import intercomHeavy from "../../packages/intercom/index-heavy.js";
 import type { IntercomExtensionTestOverrides } from "../../packages/intercom/intercom-test-seams.js";
 import type { InboundMessageEntry } from "../../packages/intercom/intercom-utils.js";
+import { RECIPIENT_RECEIPT_TIMEOUT_MS } from "../../packages/intercom/retry-policy.js";
 import type { Message, SessionInfo } from "../../packages/intercom/types.js";
 
 const peer: SessionInfo = {
@@ -68,11 +69,11 @@ test("a busy recipient saves an arriving message, then confirms it, then queues 
 		durable: () => true,
 		entries: () => entries,
 		appendHandled: async () => {},
-		append: async (record) => {
-			steps.push(`append:${record.message.id}`);
+		append: async ([record]) => {
+			steps.push(`append:${record?.message.id}`);
 			await saved.promise;
-			entries.push(inboxEntry(record));
-			steps.push(`saved:${record.message.id}`);
+			if (record) entries.push(inboxEntry(record));
+			steps.push(`saved:${record?.message.id}`);
 		},
 		now: () => 42,
 	});
@@ -103,8 +104,8 @@ test("a redelivered message already in the inbox is confirmed again without a se
 		durable: () => true,
 		entries: () => entries,
 		appendHandled: async () => {},
-		append: async (record) => {
-			appended.push(record.message.id);
+		append: async (records) => {
+			appended.push(...records.map((record) => record.message.id));
 		},
 	});
 	assert.equal(
@@ -142,6 +143,133 @@ test("a message the recipient could not save is not confirmed, and an unsaved se
 	assert.equal(await memoryOnly.receive(peer, message("ephemeral"), undefined, () => acks.push("ephemeral")), "fresh");
 	assert.equal(appends, 0);
 	assert.deepEqual(acks, ["ephemeral"]);
+});
+
+test("messages that arrive together while each save is slow are all confirmed within the receipt wait, saved once each in arrival order", async () => {
+	const SAVE_MS = 300;
+	const entries: SessionEntry[] = [];
+	const inbox = new DurableInbox({
+		durable: () => true,
+		entries: () => entries,
+		appendHandled: async () => {},
+		append: async (records) => {
+			await new Promise((resolveSave) => setTimeout(resolveSave, SAVE_MS));
+			entries.push(...records.map(inboxEntry));
+		},
+	});
+	const started = performance.now();
+	const confirmedAfter = new Map<string, number>();
+	const ids = Array.from({ length: 40 }, (_, index) => `m${index}`);
+	const arrivals = [...ids, "m7"].map((id) =>
+		inbox.receive(peer, message(id), undefined, () => confirmedAfter.set(id, performance.now() - started)),
+	);
+	assert.deepEqual(await Promise.all(arrivals), [...ids.map(() => "fresh"), "redelivered"]);
+	assert.deepEqual(
+		entries.map((entry) => (entry as { data: IntercomInboxRecord }).data.message.id),
+		ids,
+		"each is saved once, in the order it arrived",
+	);
+	const slowest = Math.max(...confirmedAfter.values());
+	assert.equal(confirmedAfter.size, ids.length);
+	assert.ok(
+		slowest < RECIPIENT_RECEIPT_TIMEOUT_MS,
+		`the last of 40 was confirmed ${Math.round(slowest)} ms after they arrived, past the ${RECIPIENT_RECEIPT_TIMEOUT_MS} ms its sender waits`,
+	);
+}, 30_000);
+
+test("a message whose save failed is saved again before the messages that arrived after it, and shown first", async () => {
+	const entries: SessionEntry[] = [];
+	let failures = 1;
+	const inbox = new DurableInbox({
+		durable: () => true,
+		entries: () => entries,
+		appendHandled: async () => {},
+		append: async (records) => {
+			if (failures > 0) {
+				failures--;
+				throw new Error("database is locked");
+			}
+			entries.push(...records.map(inboxEntry));
+		},
+	});
+	const settled: string[] = [];
+	const connection = {};
+	const first = inbox.receive(peer, message("m1"), undefined, () => {}, connection);
+	// m2 arrives while m1's save is failing.
+	await Promise.resolve();
+	const second = inbox.receive(peer, message("m2"), undefined, () => {}, connection);
+	const noted = (id: string) => (arrival: string) => {
+		settled.push(`${id} ${arrival}`);
+		return arrival;
+	};
+	const outcomes = await Promise.all([first.then(noted("m1")), second.then(noted("m2"))]);
+	assert.deepEqual(outcomes, ["fresh", "fresh"]);
+	assert.deepEqual(settled, ["m1 fresh", "m2 fresh"], "m1 is shown before m2");
+	assert.deepEqual(
+		entries.map((entry) => (entry as { data: IntercomInboxRecord }).data.message.id),
+		["m1", "m2"],
+		"m1 is saved before m2",
+	);
+});
+
+test("an arriving message is settled unsaved, not left waiting, when reading the session to save it keeps failing", async () => {
+	const acks: string[] = [];
+	let stale = true;
+	const inbox = new DurableInbox({
+		durable: () => true,
+		entries: () => {
+			if (stale) throw new Error("This extension ctx is stale after session replacement or reload.");
+			return [];
+		},
+		appendHandled: async () => {},
+		append: async () => {},
+		retryDelaysMs: [10, 10],
+	});
+	const settled = await Promise.race([
+		inbox.receive(peer, message("stale"), undefined, () => acks.push("stale")),
+		new Promise<"still waiting">((resolveWait) => setTimeout(() => resolveWait("still waiting"), 1_000)),
+	]);
+	assert.equal(settled, "unsaved");
+	assert.equal(acks.length, 0, "a message that was not saved is not confirmed");
+	stale = false;
+	assert.equal(await inbox.receive(peer, message("later"), undefined, () => acks.push("later")), "fresh");
+	assert.equal(acks.join(), "later", "the inbox goes on saving what arrives after");
+});
+
+test("a connection whose save keeps failing ends, and nothing else that came on it is saved ahead of what failed", async () => {
+	const entries: SessionEntry[] = [];
+	let failing = true;
+	let appends = 0;
+	const ended: object[] = [];
+	const inbox = new DurableInbox({
+		durable: () => true,
+		entries: () => entries,
+		appendHandled: async () => {},
+		append: async (records) => {
+			appends++;
+			if (failing) throw new Error("disk full");
+			entries.push(...records.map(inboxEntry));
+		},
+		endConnection: (connection) => ended.push(connection),
+		retryDelaysMs: [10, 10],
+	});
+	const lost = {};
+	const next = {};
+	const first = inbox.receive(peer, message("m1"), undefined, () => {}, lost);
+	await Promise.resolve();
+	const second = inbox.receive(peer, message("m2"), undefined, () => {}, lost);
+	assert.deepEqual(await Promise.all([first, second]), ["unsaved", "unsaved"]);
+	assert.deepEqual(ended, [lost], "the connection they came on ends once");
+	failing = false;
+	const attempts = appends;
+	assert.equal(await inbox.receive(peer, message("m3"), undefined, () => {}, lost), "unsaved");
+	assert.equal(appends, attempts, "a later arrival on the ended connection is not saved");
+	assert.equal(await inbox.receive(peer, message("m1"), undefined, () => {}, next), "fresh");
+	assert.deepEqual(
+		entries.map((entry) => (entry as { data: IntercomInboxRecord }).data.message.id),
+		["m1"],
+		"the next connection's arrivals are saved",
+	);
 });
 
 test("a message is shown once by id whichever of the idle flush, foreground detach or terminal barrier takes it (#3761)", () => {
@@ -255,6 +383,9 @@ async function runtimeWithSavedArrival(arrival: Message, context: { hasUI: boole
 		registerCommand() {},
 		registerShortcut() {},
 		registerMessageRenderer() {},
+		async appendEntries(entries: readonly { customType: string; data?: object }[]) {
+			for (const { customType, data } of entries) await this.appendEntry(customType, data);
+		},
 		async appendEntry(customType: string, data?: object) {
 			branch.push({
 				type: "custom",
@@ -359,6 +490,19 @@ async function resumedRuntime(branch: SessionEntry[], crashAfterWrites = Number.
 		registerCommand() {},
 		registerShortcut() {},
 		registerMessageRenderer() {},
+		appendEntries(entries: readonly { customType: string; data?: object }[]) {
+			if (!write()) return dead;
+			for (const { customType, data } of entries)
+				branch.push({
+					type: "custom",
+					id: `entry-${branch.length}`,
+					parentId: null,
+					timestamp: new Date(0).toISOString(),
+					customType,
+					data,
+				});
+			return Promise.resolve();
+		},
 		appendEntry(customType: string, data?: object) {
 			if (!write()) return dead;
 			branch.push({

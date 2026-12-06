@@ -583,6 +583,113 @@ describe("snapshot storage error classification", () => {
 			await choicesStore.close();
 		});
 
+		it("retries an HTTP 408 as a request timeout", async () => {
+			const srv = await startHttpServer(async (req, res) => {
+				await drain(req);
+				res.writeHead(408);
+				res.end();
+			});
+			closers.push(srv.close);
+			const store = await openS3(srv.url);
+			const timedOut = described(await rejection(() => store.get("manifests/a.json")));
+			assert.equal(timedOut.code, "unreachable");
+			assert.equal(timedOut.retryable, true);
+			assert.equal(timedOut.summary, `S3 timed out waiting for the request body while reading ${s3Target}`);
+			assert.equal(srv.requests.length, 3, "the first attempt and two retries");
+			await store.close();
+		});
+
+		it("names s3.endpoint as an unreachable endpoint's source, and skips it when blank", async () => {
+			const srv = await startHttpServer(() => undefined);
+			const closedUrl = srv.url;
+			await srv.close();
+			const unreachable = async (endpoint: string, env: Record<string, string> = {}) => {
+				const store = await openSnapshotObjectStore({
+					url: "s3://classified-bucket/prefix",
+					env: { AWS_ACCESS_KEY_ID: "testkey", AWS_SECRET_ACCESS_KEY: "testsecret", ...env },
+					s3: { endpoint, forcePathStyle: true },
+					tuning: fastRetries,
+				});
+				try {
+					return described(await rejection(() => store.get("manifests/a.json"))).summary;
+				} finally {
+					await store.close();
+				}
+			};
+			const fromSetting = await unreachable(` ${closedUrl} `);
+			assert.ok(fromSetting.startsWith(`Couldn't reach ${closedUrl} (from s3.endpoint) while`), fromSetting);
+			const blankSetting = await unreachable("   ", { AWS_ENDPOINT_URL_S3: closedUrl });
+			assert.ok(
+				blankSetting.startsWith(`Couldn't reach ${closedUrl} (from AWS_ENDPOINT_URL_S3) while`),
+				blankSetting,
+			);
+		});
+
+		it("reads a chain head that exists", async () => {
+			const headJson = JSON.stringify({ chainId: "chain-a", generation: 4 });
+			const srv = await startHttpServer(async (req, res) => {
+				await drain(req);
+				const headers = {
+					"content-type": "application/json",
+					"content-length": String(headJson.length),
+					etag: '"head-v4"',
+					"last-modified": new Date().toUTCString(),
+				};
+				res.writeHead(200, headers);
+				res.end(req.method === "HEAD" ? undefined : headJson);
+			});
+			closers.push(srv.close);
+			const store = await openS3(srv.url);
+			const state = await store.getHead("chain-a");
+			assert.equal(state?.head.generation, 4);
+			await store.close();
+		});
+
+		it("uploads again without a checksum header when the server refuses that header", async () => {
+			const objects = new Map<string, Buffer>();
+			const withChecksum: boolean[] = [];
+			const srv = await startHttpServer(async (req, res) => {
+				const chunks: Buffer[] = [];
+				for await (const chunk of req) chunks.push(chunk as Buffer);
+				const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+				if (req.method === "PUT") {
+					withChecksum.push(req.headers["x-amz-checksum-sha256"] !== undefined);
+					if (req.headers["x-amz-checksum-sha256"] !== undefined) {
+						res.writeHead(400, { "content-type": "application/xml" });
+						res.end(
+							"<Error><Code>InvalidRequest</Code><Message>The x-amz-checksum-sha256 header is not supported.</Message></Error>",
+						);
+						return;
+					}
+					const body = Buffer.concat(chunks);
+					objects.set(path, body);
+					res.writeHead(200, { etag: `"${createHash("md5").update(body).digest("hex")}"` });
+					res.end();
+					return;
+				}
+				const body = objects.get(path);
+				if (body === undefined) {
+					res.writeHead(404, req.method === "HEAD" ? {} : { "content-type": "application/xml" });
+					res.end(req.method === "HEAD" ? undefined : "<Error><Code>NoSuchKey</Code></Error>");
+					return;
+				}
+				res.writeHead(200, {
+					"content-length": String(body.byteLength),
+					etag: `"${createHash("md5").update(body).digest("hex")}"`,
+					"last-modified": new Date().toUTCString(),
+				});
+				res.end(req.method === "HEAD" ? undefined : body);
+			});
+			closers.push(srv.close);
+			const store = await openS3(srv.url);
+			const payload = Buffer.from("a small snapshot object");
+			const sha = sha256Bytes(payload);
+			const put = await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+			assert.equal(put.created, true);
+			assert.deepEqual(withChecksum, [true, false]);
+			await store.close();
+		});
+
 		it("names the setting an unreachable endpoint came from, ignoring blank ones, or the region without one", async () => {
 			const srv = await startHttpServer(() => undefined);
 			const closedUrl = srv.url;
@@ -1267,6 +1374,43 @@ describe("snapshot storage error classification", () => {
 			await store.close();
 		});
 
+		it("says which refusal a 403 is from its code, and never reads that code on another status as a firewall", async () => {
+			const permissions = await startHttpServer(
+				answer(403, "AuthorizationPermissionMismatch", "This request is not authorized to perform this operation."),
+			);
+			closers.push(permissions.close);
+			const permissionsStore = await openAzure(permissions.url);
+			const refused = described(await rejection(() => permissionsStore.get("manifests/a.json")));
+			assert.equal(refused.code, "access-denied");
+			assert.equal(refused.summary, `The snapshot credential was refused during get on ${target}`);
+			assert.equal(
+				refused.hint,
+				"The credential is not expired, so check that its prefix scope and permissions match snapshots.storage.",
+			);
+			await permissionsStore.close();
+
+			const notAFirewall = await startHttpServer(answer(400, "AuthorizationFailure", "unused"));
+			closers.push(notAFirewall.close);
+			const notAFirewallStore = await openAzure(notAFirewall.url);
+			await assert.rejects(() => notAFirewallStore.get("manifests/a.json"), isStoreError("request-rejected", false));
+			await notAFirewallStore.close();
+		});
+
+		it("never reports a signature refusal as a bad host SAS when no host credential is in use", async () => {
+			const srv = await startHttpServer(answer(403, "AuthenticationFailed", "Signature did not match."));
+			closers.push(srv.close);
+			const store = await openSnapshotObjectStore({
+				url: "az://devstoreaccount1/snapshots/prefix",
+				azure: { endpoint: srv.url },
+				env: {
+					AZURE_STORAGE_CONNECTION_STRING: `DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=${Buffer.from("not a real key").toString("base64")};BlobEndpoint=${srv.url}`,
+				},
+				tuning: fastRetries,
+			});
+			await assert.rejects(() => store.get("manifests/a.json"), isStoreError("access-denied", false));
+			await store.close();
+		});
+
 		it("treats a 401 as an expired SAS, and another code's signature text as a refusal, never as a bad SAS", async () => {
 			const unauthorized = await startHttpServer(answer(401, "AuthenticationFailed", "Signature did not match."));
 			closers.push(unauthorized.close);
@@ -1419,6 +1563,31 @@ describe("snapshot storage error classification", () => {
 			}
 		});
 
+		it("reads a missing bucket with or without the final period and around stray spaces", async () => {
+			for (const message of ["The specified bucket does not exist", "  Bucket not found  "]) {
+				const srv = await startHttpServer(answer(404, message));
+				closers.push(srv.close);
+				const store = await openGcs(srv.url);
+				await assert.rejects(() => store.getHead("chain-a"), isStoreError("storage-not-found", false), message);
+				await store.close();
+			}
+		});
+
+		it("reads only a 404 whose whole message names the bucket as a missing bucket", async () => {
+			for (const message of ["The object's bucket not found", "Bucket not found: or so the cache says"]) {
+				const srv = await startHttpServer(answer(404, message));
+				closers.push(srv.close);
+				const store = await openGcs(srv.url);
+				assert.equal(await store.getHead("chain-a"), undefined, message);
+				await store.close();
+			}
+			const malformed = await startHttpServer(answer(400, "Bucket not found"));
+			closers.push(malformed.close);
+			const malformedStore = await openGcs(malformed.url);
+			await assert.rejects(() => malformedStore.get("manifests/a.json"), isStoreError("request-rejected", false));
+			await malformedStore.close();
+		});
+
 		it("names a missing bucket, the way to create it, and the answer that said so", async () => {
 			const srv = await startHttpServer(answer(404, "The specified bucket does not exist."));
 			closers.push(srv.close);
@@ -1545,6 +1714,86 @@ describe("snapshot storage error classification", () => {
 			assert.equal(describeSnapshotStorageOperation("someFutureOperation"), "accessing storage");
 			assert.equal(snapshotEndpointOrigin("not a url"), "the configured endpoint");
 			assert.equal(snapshotEndpointOrigin("https://user:pw@example.test:8443/a?b=c"), "https://example.test:8443");
+		});
+
+		it("names every storage operation in plain words in its messages", () => {
+			const words: Readonly<Record<string, string>> = {
+				writeProbe: "writing the test object",
+				readProbe: "reading the test object",
+				get: "reading",
+				getRange: "reading",
+				getToFile: "reading",
+				head: "checking",
+				putIfAbsent: "uploading",
+				putConditional: "uploading",
+				createMultipartUpload: "uploading",
+				uploadPart: "uploading",
+				completeMultipartUpload: "uploading",
+				listParts: "uploading",
+				stageBlock: "uploading",
+				commitBlockList: "uploading",
+				createResumableUpload: "uploading",
+				list: "listing",
+				listPage: "listing",
+				delete: "deleting",
+				deleteMany: "deleting",
+				touch: "re-stamping",
+				getHead: "reading the chain head",
+				compareAndSwapHead: "updating the chain head",
+				collectGarbage: "collecting garbage",
+				publishSnapshot: "saving a snapshot",
+			};
+			for (const [operation, phrase] of Object.entries(words)) {
+				assert.equal(describeSnapshotStorageOperation(operation), phrase, operation);
+			}
+		});
+
+		it("shows each service code that names why a request was refused, and no other", () => {
+			const named = [
+				"AuthenticationFailed",
+				"AuthorizationFailure",
+				"AuthorizationPermissionMismatch",
+				"ContainerNotFound",
+				"NoSuchBucket",
+				"RequestTimeout",
+				"BadRequest",
+				"EntityTooLarge",
+				"EntityTooSmall",
+				"FeatureVersionMismatch",
+				"InvalidArgument",
+				"InvalidBlobTier",
+				"InvalidBucketName",
+				"InvalidHeaderValue",
+				"InvalidInput",
+				"InvalidObjectState",
+				"InvalidPart",
+				"InvalidPartOrder",
+				"InvalidQueryParameterValue",
+				"InvalidRange",
+				"InvalidRequest",
+				"InvalidResourceName",
+				"InvalidUri",
+				"KeyTooLongError",
+				"MalformedXML",
+				"MethodNotAllowed",
+				"MissingContentLength",
+				"MissingRequiredHeader",
+				"NotImplemented",
+				"OutOfRangeInput",
+				"UnsupportedHeader",
+				"UnsupportedHttpVerb",
+				"UnsupportedQueryParameter",
+			];
+			for (const code of named) {
+				const cause = refusalCause("Azure Blob Storage", 400, code) as Error & { errorCode?: string };
+				assert.equal(cause.message, `Azure Blob Storage answered HTTP 400 ${code}`, code);
+				assert.equal(cause.errorCode, code);
+			}
+			for (const code of ["", "InternalError", "authenticationfailed", "CanaryCode"]) {
+				const cause = refusalCause("S3", 400, code) as Error & { errorCode?: string };
+				assert.equal(cause.message, "S3 answered HTTP 400", code);
+				assert.equal(cause.errorCode, undefined, code);
+			}
 		});
 	});
 });

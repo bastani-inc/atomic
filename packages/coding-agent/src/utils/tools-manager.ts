@@ -2207,7 +2207,7 @@ async function runProvisionStep(
 				launch.file,
 				[...args],
 				{
-					env: options.env,
+					env: createChildProcessEnvironment(undefined, options.env ?? process.env),
 					maxBuffer: 16 * 1024 * 1024,
 					signal: AbortSignal.any([options.signal, timeout]),
 					...missingHelperOptions(launch),

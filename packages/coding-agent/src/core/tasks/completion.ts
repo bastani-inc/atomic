@@ -83,7 +83,7 @@ export type TaskNoticeLine = {
 	label: string;
 	/** The task's description or command, quoted on the line. */
 	subject?: string;
-	/** `completed (exit code 0)`, `finished`, `failed (exit code 1)`, `was stopped by the user`. */
+	/** `completed (exit code 0)`, `finished`, `failed (exit code 1)`, `was stopped`. */
 	outcome: string;
 	elapsedMs?: number;
 };
@@ -162,6 +162,9 @@ export function taskNoticeLine(
 			outcome: result.cause === "quit" ? "quit · awaiting resume" : "paused · awaiting resume",
 			...facts,
 		};
+	// A shell is stopped with kill, which the agent calls as well as the user, or from /tasks: its line names neither.
+	if (result.cause === "user" && kind === "command")
+		return { status: "stopped", label, outcome: "was stopped", ...facts };
 	if (result.cause === "user")
 		return { status: "stopped", label: "Task", outcome: "was stopped by the user", ...facts };
 	if (result.cause === "execution-timeout")
@@ -568,7 +571,10 @@ export function formatTaskCompletion(
 		lines.push("Exit status: unknown (ended without an exit code)");
 	if (result.kind === "cancelled")
 		lines.push(
-			`Stop reason: ${waitingOn ? "released" : result.cause}${stopReason === undefined ? "" : ` (${stopReason})`}`,
+			// A shell's stop on request names no one: kill stops it for the agent as well as for the user.
+			kind === "command" && result.cause === "user"
+				? "Stop reason: stop requested"
+				: `Stop reason: ${waitingOn ? "released" : result.cause}${stopReason === undefined ? "" : ` (${stopReason})`}`,
 		);
 	if (output?.trim()) {
 		const excerpt = completionExcerpt(output, "head", kind === "command" ? omissions : undefined);

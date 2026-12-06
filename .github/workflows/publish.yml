@@ -42,7 +42,6 @@ env:
   SOURCE_REF: ${{ github.event.inputs.source_ref || github.event.inputs.tag || github.ref_name }}
   PACKAGE_DIR: packages/coding-agent
   GLIBC_FLOOR: "2.17"
-  RUSTUP_TOOLCHAIN: "1.97.0"
 
 jobs:
   integrity:
@@ -206,6 +205,16 @@ jobs:
         with:
           node-version-file: package.json
           package-manager-cache: false
+      # The Rust release rust-toolchain.toml pins, the one the tests run: RUSTUP_TOOLCHAIN makes every step below use
+      # it, with only the targets this job installs.
+      - name: Rust release from rust-toolchain.toml
+        id: rust-release
+        shell: bash
+        run: |
+          release="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          test -n "$release"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "RUSTUP_TOOLCHAIN=$release" >> "$GITHUB_ENV"
       # rustup needs the bare target; only the glibc Linux legs separately receive
       # the glibc-suffixed target consumed by cargo-zigbuild.
       - id: rust
@@ -213,7 +222,7 @@ jobs:
         continue-on-error: true
         timeout-minutes: 4
         with:
-          toolchain: 1.97.0
+          toolchain: ${{ steps.rust-release.outputs.release }}
           targets: ${{ matrix.target }}
       # A rustup fetch that overruns the 4-minute cap is a network flake, not a
       # broken toolchain: 0.9.16-alpha.5 lost both of its publish runs to one.
@@ -224,7 +233,7 @@ jobs:
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         timeout-minutes: 4
         with:
-          toolchain: 1.97.0
+          toolchain: ${{ steps.rust-release.outputs.release }}
           targets: ${{ matrix.target }}
       - name: Prefer pinned rustup toolchain on macOS
         if: matrix.platform == 'darwin'
@@ -527,18 +536,28 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: package.json
+      # The Rust release rust-toolchain.toml pins, the one the tests run: RUSTUP_TOOLCHAIN makes every step below use
+      # it, with only the targets this job installs.
+      - name: Rust release from rust-toolchain.toml
+        id: rust-release
+        shell: bash
+        run: |
+          release="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          test -n "$release"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "RUSTUP_TOOLCHAIN=$release" >> "$GITHUB_ENV"
       - id: rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         continue-on-error: true
         timeout-minutes: 4
         with:
-          toolchain: 1.97.0
+          toolchain: ${{ steps.rust-release.outputs.release }}
       - name: Retry Rust toolchain install
         if: steps.rust.outcome == 'failure'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         timeout-minutes: 4
         with:
-          toolchain: 1.97.0
+          toolchain: ${{ steps.rust-release.outputs.release }}
       # Same staging as test.yml's release-archive job: Bun's own fetch of a compile
       # target runtime has run at ~45 KB/s on these runners. Every tarball, restored or
       # downloaded, is checked against the registry's sha512 before its runtime is used.

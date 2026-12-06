@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createChildProcessEnvironment } from "../../utils/child-process.ts";
 import type { HerdrEnvironment } from "./environment.js";
 
 export interface HerdrDiagnostic {
@@ -19,7 +20,7 @@ export function executeHerdr(
 				environment.bin,
 				argv,
 				{
-					env: { ...process.env, HERDR_SOCKET_PATH: environment.socketPath },
+					env: createChildProcessEnvironment({ HERDR_SOCKET_PATH: environment.socketPath }),
 					timeout: timeoutMs,
 					killSignal: "SIGKILL",
 					maxBuffer: 64 * 1024,

@@ -35,7 +35,8 @@ type Mode =
 	| "unknown-size"
 	| "short-end"
 	| "late-start"
-	| "unreadable-range";
+	| "unreadable-range"
+	| "tampered";
 
 const OBJECT = Buffer.from(Array.from({ length: 4096 }, (_, i) => (i * 7 + 3) & 0xff));
 const SHA = sha256Bytes(OBJECT);
@@ -49,6 +50,13 @@ async function startRangeServer(backend: Backend) {
 			return;
 		}
 		const match = /^bytes=(\d+)-(\d+)$/u.exec(String(req.headers["x-ms-range"] ?? req.headers.range ?? ""));
+		if (!match && mode === "tampered") {
+			const tampered = Buffer.from(OBJECT);
+			tampered[100] = tampered[100]! ^ 0xff;
+			res.writeHead(200, { "content-length": String(tampered.byteLength) });
+			res.end(tampered);
+			return;
+		}
 		if (!match || mode === "ignore") {
 			res.writeHead(200, {
 				"content-length": String(OBJECT.byteLength),
@@ -271,6 +279,13 @@ describe("snapshot storage ranged get", () => {
 				assert.equal(records.length, 1, "the version the answer named is remembered as checked");
 			});
 
+			it("refuses a whole object whose bytes don't match its content-addressed name", async () => {
+				const { server, store } = await setup();
+				server.setMode("tampered");
+				const tampered = await rejection(store.get(dataObjectKey(SHA)));
+				assert.equal(tampered.code, "corrupt");
+			});
+
 			it("accepts a 200 only for a range from byte 0 that covers the whole object, however it is sent", async () => {
 				const { server, store } = await setup();
 				const key = dataObjectKey(SHA);
@@ -359,6 +374,30 @@ describe("snapshot storage ranged get", () => {
 			});
 		const corruptWith = (pattern: RegExp) => (error: unknown) =>
 			error instanceof SnapshotStoreError && error.code === "corrupt" && pattern.test(error.message);
+
+		it("reads a Content-Range only when the whole header is one byte range", () => {
+			for (const header of ["xbytes 16-47/4096", "bytes 16-47/4096 trailing", "bytes 16-47/4096/8192"]) {
+				assert.throws(
+					() => checkRangedResponse(answer(206, { "content-range": header }), range, "s3://b/p", "k"),
+					corruptWith(/a partial response with an unreadable Content-Range/u),
+					header,
+				);
+			}
+			assert.equal(
+				checkRangedResponse(answer(206, { "content-range": "bytes 016-047/04096" }), range, "s3://b/p", "k"),
+				32,
+				"leading zeros are still digits",
+			);
+			assert.equal(
+				checkRangedResponse(
+					answer(206, { "content-range": "bytes 1-9/10" }),
+					{ start: 1, endInclusive: 9 },
+					"s3://b/p",
+					"k",
+				),
+				9,
+			);
+		});
 
 		it("refuses any status other than 200 and 206, even with a Content-Range for the requested bytes", () => {
 			assert.throws(

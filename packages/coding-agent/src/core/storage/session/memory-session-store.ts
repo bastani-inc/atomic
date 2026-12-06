@@ -313,7 +313,12 @@ class SpillDirectory {
 		this.created = undefined;
 		this.refusedAt = undefined;
 		if (current === undefined) return;
-		if (created === undefined) void current.then((late) => late && this.removeDirectory(late));
+		// A creation that rejected left no directory, and a release waiting on it has its failure already.
+		if (created === undefined)
+			void current.then(
+				(late) => late && this.removeDirectory(late),
+				() => undefined,
+			);
 		else await this.removeDirectory(created);
 	}
 

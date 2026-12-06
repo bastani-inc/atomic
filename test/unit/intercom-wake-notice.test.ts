@@ -115,6 +115,7 @@ async function loadAllThreeWakeRenderers(): Promise<{
 		sendMessages: () => {},
 		sendUserMessage: () => {},
 		appendEntry: async () => {},
+		appendEntries: async () => {},
 		setSessionName: async () => {},
 		getSessionName: () => undefined,
 		setLabel: async () => {},

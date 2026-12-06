@@ -82,7 +82,12 @@ import type {
 	ChatSessionSubmitMode,
 } from "./chat-session-host-types.ts";
 import { firstRawUserExactText, isChatMessageEntry, syncFirstUserEntry } from "./chat-session-host-utils.ts";
-import type { ChatTranscriptEntryLike, PaintedViewportWindow } from "./chat-transcript.js";
+import type {
+	ChatTranscriptEntryLike,
+	HostScrollDecorations,
+	HostScrollRequest,
+	PaintedViewportWindow,
+} from "./chat-transcript.js";
 import { type ParkedTaskRows, parkedRun } from "./parked-rows.ts";
 import { type RetryWaitEvent, retryWaitFromEvent } from "./retry-status-line.ts";
 import { isSingleLeftClick } from "./single-click.ts";
@@ -172,6 +177,8 @@ export class ChatSessionHost<TExtraEntry extends ChatTranscriptEntryLike = never
 	private taskDecorations?: TaskChatDecoration;
 	/** Saved pages shown now: a reader-only line drawn after one of their rows leaves with that page. */
 	private readonly shownSavedPages = new Set<Set<ChatSessionHostEntry<TExtraEntry>>>();
+	/** Each entry's row keys, as `bodyRowKeys` built them last. */
+	private readonly rowKeyCache = new WeakMap<object, { readonly prefix: string; readonly keys: string[] }>();
 	private taskPageCapture(page: TaskChatPage | undefined) {
 		if (!page) return undefined;
 		this.taskDecorations ??= new TaskChatDecoration((row, lines) => {
@@ -962,8 +969,75 @@ export class ChatSessionHost<TExtraEntry extends ChatTranscriptEntryLike = never
 			: `${state.expansionGeneration}:${transcriptEntryName(state, drawn.entry)}#${drawn.row}`;
 	}
 
+	/**
+	 * `bodyRowKey` of body rows 0 to `count` - 1, as one array: a block's keys are built once and kept while its entry
+	 * keeps its name and the chat its expansions, for a screen that is sent every row.
+	 */
+	bodyRowKeys(count: number): string[] {
+		const keys = new Array<string>(count).fill("");
+		const layout = this.bodyLayout;
+		if (layout.taskView || this.taskInspector !== undefined) {
+			for (let row = 0; row < count; row++) keys[row] = this.bodyRowKey(row) ?? "";
+			return keys;
+		}
+		const state = this.state;
+		const end = Math.min(count, layout.transcriptRows);
+		for (let row = 0; row < end; ) {
+			const hit = state.bodyViewport.componentAtRow(row);
+			const drawn =
+				hit === undefined || hit.component !== state.transcriptComponent
+					? undefined
+					: state.transcriptComponent.paintedEntryAt(hit.width, hit.row);
+			if (drawn === undefined) {
+				row++;
+				continue;
+			}
+			const blockKeys = this.entryRowKeys(drawn.entry, drawn.rows);
+			const run = Math.min(drawn.rows - drawn.row, end - row);
+			for (let index = 0; index < run; index++) keys[row + index] = blockKeys[drawn.row + index]!;
+			row += run;
+		}
+		return keys;
+	}
+
+	/** The keys `bodyRowKey` gives the first `rows` rows of `entry`'s block. */
+	private entryRowKeys(entry: ChatSessionHostEntry<TExtraEntry>, rows: number): readonly string[] {
+		const state = this.state;
+		const prefix = `${state.expansionGeneration}:${transcriptEntryName(state, entry)}#`;
+		let kept = this.rowKeyCache.get(entry);
+		if (kept?.prefix !== prefix) {
+			kept = { prefix, keys: [] };
+			this.rowKeyCache.set(entry, kept);
+		}
+		for (let row = kept.keys.length; row < rows; row++) kept.keys.push(`${prefix}${row}`);
+		return kept.keys;
+	}
+
 	bodyMaxScroll(): number {
 		return this.state.bodyViewport.getMaxScroll();
+	}
+
+	/**
+	 * Let the screen that shows this chat own where the reader is in its body (`ScrollableComponentViewport.setHostOwned`):
+	 * `renderBody` then draws every row, and a scroll here asks the screen for a position.
+	 */
+	setBodyHostOwned(owned: boolean): void {
+		this.state.bodyViewport.setHostOwned(owned);
+	}
+
+	/** Where the screen's reader is in the body: the first row shown, whether above the end, and whether they moved. */
+	bodyHostScrolled(top: number, away: boolean, moved: boolean): void {
+		this.state.bodyViewport.hostScrolled(top, away, moved);
+	}
+
+	/** What the body's viewport draws over its rows, for the screen to draw from its own position. */
+	bodyHostDecorations(): HostScrollDecorations {
+		return this.state.bodyViewport.decorationsForHost();
+	}
+
+	/** The position the body asked the screen for since the last call. */
+	takeBodyHostRequest(): HostScrollRequest | undefined {
+		return this.state.bodyViewport.takeHostRequest();
 	}
 
 	inputText(): string {

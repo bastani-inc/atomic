@@ -54,6 +54,7 @@ import {
 } from "../../core/mcp-servers.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
+import { noteConfiguredCredential } from "../../core/shell-environment-policy.ts";
 import { sliceHead } from "../../core/tools/truncate.ts";
 import { openBrowser } from "../../utils/open-browser.ts";
 import { CODEMODE_TOOL_NAME } from "../codemode/tool.js";
@@ -1778,6 +1779,12 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			const registered = registeredServers();
 			overridden = registered.overridden;
 			servers = [...loaded.servers.map((entry) => ({ entry })), ...registered.servers];
+			// A client secret read from the environment is Atomic's own credential. Note it now, before any server
+			// starts, so a shell command run while the servers connect never gets that variable.
+			for (const { entry } of servers) {
+				const clientSecret = "url" in entry.config ? entry.config.oauth?.clientSecret : undefined;
+				if (clientSecret !== undefined) noteConfiguredCredential(clientSecret);
+			}
 			restoreRecordedTools(ctx);
 			emitChange();
 			// Codemode or tool_search is activated from the config: the first prompt does not wait for

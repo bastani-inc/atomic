@@ -117,6 +117,97 @@ describe("WindowedContainer in a scroll view", () => {
 		}
 	});
 
+	it("measures children out of view with renderOffscreen once they have drawn, and draws children in view with render", async () => {
+		class OffscreenEntry extends Entry {
+			offscreen = 0;
+			private drawn: string[] | undefined;
+			override render(width: number): string[] {
+				this.drawn = super.render(width);
+				return this.drawn;
+			}
+			renderOffscreen(_width: number): string[] | undefined {
+				this.offscreen++;
+				return this.drawn;
+			}
+		}
+		const children = Array.from(
+			{ length: 200 },
+			(_, index) => new OffscreenEntry(`entry ${index}`, 1 + (index % 3), false),
+		);
+		const session = open(new WindowedContainer(), children);
+		try {
+			await screen(session);
+			await settle();
+			assert.ok(
+				children.every((child) => child.renders > 0),
+				"a child with no rows yet is rendered to measure it",
+			);
+			for (const child of children) {
+				child.renders = 0;
+				child.offscreen = 0;
+			}
+			const deadline = Date.now() + SWEEP_WAIT_MS;
+			while (children[0]!.offscreen === 0 && Date.now() < deadline) {
+				await new Promise((resolve) => setTimeout(resolve, 20));
+				await screen(session);
+			}
+			const inView = children.filter((child) => child.renders > 0);
+			assert.ok(inView.length > 0 && inView.length < 20, `${inView.length} children drawn in view`);
+			assert.ok(children[0]!.offscreen > 0, "the background sweep measured the first child, out of view");
+			assert.equal(children[0]!.renders, 0, "a child out of view is not rendered again");
+			session.tui.scrollToTop();
+			await screen(session);
+			assert.ok(children[0]!.renders > 0, "a child that comes into view is rendered");
+		} finally {
+			session.tui.stop();
+		}
+	});
+
+	it("copies the rows a child draws, never the rows it was measured with out of view", async () => {
+		const source = Symbol("transcript");
+		class MeasuredEntry implements Component {
+			drawn = false;
+			renders = 0;
+			readonly name: string;
+			constructor(name: string) {
+				this.name = name;
+			}
+			render(): string[] {
+				this.drawn = true;
+				this.renders++;
+				return [`${this.name} drawn`];
+			}
+			renderOffscreen(): string[] | undefined {
+				return this.drawn ? [`${this.name} measured`] : undefined;
+			}
+			invalidate(): void {}
+		}
+		const children = Array.from({ length: 60 }, (_, index) => new MeasuredEntry(`entry ${index}`));
+		const content = new WindowedContainer();
+		children.forEach((child, index) => {
+			WindowedContainer.markHistoryComponent(child, source, index, 0, 0);
+			content.addChild(child);
+		});
+		const request = { width: COLUMNS, height: ROWS, top: 0, followEnd: true, requestRender() {} };
+		content.layoutWindow(request);
+		await settle();
+		const deadline = Date.now() + SWEEP_WAIT_MS;
+		let measured = false;
+		while (!measured && Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			const layout = content.layoutWindow(request);
+			const rows: string[] = [];
+			for (let row = 0; row < 10; row++) rows.push(layout.at(row) ?? "");
+			measured = rows.includes("entry 0 measured");
+		}
+		assert.ok(measured, "the background sweep measured the first child out of view");
+		const layout = content.layoutWindow(request);
+		const copied: string[] = [];
+		layout.visitHistoryRun?.(0, undefined, undefined, (line) => copied.push(line));
+		assert.equal(copied[0], "entry 0 drawn");
+		assert.ok(!copied.some((line) => line.endsWith("measured")), "no measured row is copied");
+	});
+
 	it("keeps the content at the top in place while children above it change height", async () => {
 		const children = entries(200);
 		const session = open(new WindowedContainer(), children);

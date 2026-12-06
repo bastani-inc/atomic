@@ -277,7 +277,7 @@ Atomic writes these keys automatically in global `settings.json`. Leave them unc
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `steeringMode` | string | `"one-at-a-time"` | Steering message delivery: `"one-at-a-time"` or `"all"` |
+| `steeringMode` | string | `"all"` | How many queued steering messages the agent's next request takes: `"all"` takes every one queued by then, in the order sent; `"one-at-a-time"` takes the oldest and leaves the rest for the requests after it |
 | `followUpMode` | string | `"one-at-a-time"` | Follow-up message delivery: `"one-at-a-time"` or `"all"` |
 | `transport` | string | `"auto"` | Multi-transport provider preference: `"auto"`, `"websocket-cached"`, `"websocket"`, or `"sse"` (legacy boolean `websockets` migrates here) |
 | `websocketConnectTimeoutMs` | number or string | `15000` | WebSocket handshake timeout (ms, duration string, or `"disabled"`/`0`) |
@@ -430,6 +430,7 @@ Built-in tool names include `read`, `bash`, `powershell`, `kill`, `edit`, `write
 | --- | --- | --- | --- |
 | `shellPath` | string | unset | Custom Bash path or bare executable name. A bare name such as `bash` is looked up in absolute `PATH` directories; a path supports leading `~` expansion (`~/...` or `~\...` on Windows) and fails if missing. Does not change PowerShell used on native Windows `!` and `!!` |
 | `loadShellStartupFiles` | boolean | `true` | Give model `bash` and `powershell` tool calls and `!`/`!!` commands the aliases, functions, and `PATH` from your shell's startup files (`~/.bashrc`, `~/.zshrc`, or your PowerShell profile), read once per session on the first command. Set `false` to run commands without them. See [Use your shell aliases, functions, and PATH](/shell-aliases) |
+| `shellEnvironmentPolicy` | object | unset | Which environment variables shell commands get, as Codex's `shell_environment_policy`: `inherit` (`"all"` by default, `"core"`, or `"none"`), `ignoreDefaultExcludes` (`true` by default; `false` drops names with `KEY`, `SECRET`, or `TOKEN`), `exclude` and `includeOnly` (name patterns with `*` and `?`, ignoring case), and `set` (variables to add). Atomic's own credentials never reach a command. See [Choose which variables shell commands get](/security#shell-environment) |
 | `shellCommandPrefix` | string | unset | Shell code run before every model `bash` tool call and `!`/`!!` command, after your startup files load (for example `"source .venv/bin/activate"`). Leave unset on native Windows unless one side is disabled—`bash` runs Bash while `!`/`!!` runs PowerShell. See [Run shell code before every command](/shell-aliases#run-shell-code-before-every-command) |
 | `search.contextBefore` | number | `1` | Context lines before each `search` match |
 | `search.contextAfter` | number | `3` | Context lines after each `search` match |

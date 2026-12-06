@@ -562,6 +562,7 @@ test("main chat and subagent view resolve the same intercom_message card compone
 			if (type === "intercom_message") heavyRenderer = renderer;
 		},
 		appendEntry: async () => {},
+		appendEntries: async () => {},
 		getSessionName: () => undefined,
 		sendMessage: () => {},
 		events: { on: () => () => {}, emit() {} },

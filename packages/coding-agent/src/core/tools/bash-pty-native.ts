@@ -2,6 +2,7 @@ import { setTimeout as poll } from "node:timers/promises";
 import { createChildProcessEnvironment } from "../../utils/child-process.ts";
 import { createModuleRequire } from "../../utils/module-require.js";
 import { getShellConfigAsync, getShellEnvAsync, type ShellConfig } from "../../utils/shell.ts";
+import { withoutAtomicCredentials } from "../shell-environment-policy.ts";
 import type { EndedProcesses, OperationId, TaskId, WaitOutcome, WaitPolicy } from "../tasks/contracts.js";
 import type { CommandLaunchOrigin, OwnerLease, TaskLease, TaskSupervisor, WaitLease } from "../tasks/supervisor.js";
 import { withEndedProcessesNote } from "./ended-processes-note.ts";
@@ -37,6 +38,8 @@ interface NativePtySession {
 			shellArgs?: string[];
 			commandTransport?: "argv" | "stdin";
 			closeStdinAfterCommand?: boolean;
+			/** False starts the shell with `env` alone, nothing inherited from Atomic beside it. */
+			inheritEnv?: boolean;
 		},
 		onChunk?: (error: Error | null, chunk: string) => void,
 	): Promise<NativePtyRunResult>;
@@ -243,22 +246,18 @@ export async function executeSupervisedCommand(
 		throw new Error("ContainmentUnavailable: run Atomic inside WSL to supervise Linux guest commands");
 	const quote = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
 	const invocation = [shell.shell, ...shell.args].map(quote).join(" ");
-	const environment = createChildProcessEnvironment(
-		pty ? { TERM: "xterm-256color" } : undefined,
-		options.env ?? (await getShellEnvAsync()),
+	// Atomic's own credentials stay out.
+	const environment = withoutAtomicCredentials(
+		createChildProcessEnvironment(
+			pty ? { TERM: "xterm-256color" } : undefined,
+			options.env ?? (await getShellEnvAsync()),
+		),
 	);
 	// Windows names are case-insensitive. Resolve ordered JS overrides before
 	// crossing into the unordered native map, including explicit removals.
 	const launchEnvironment = new Map<string, [string, string | undefined]>();
 	for (const [key, value] of Object.entries(environment))
 		launchEnvironment.set(process.platform === "win32" ? key.toUpperCase() : key, [key, value]);
-	// The native command door merges env overrides. Clear omitted inherited shell
-	// variables before invoking the configured shell, without embedding env values
-	// (which may be secrets) into the retained command text.
-	const omitted = Object.keys(process.env).filter(
-		(key) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && environment[key] === undefined,
-	);
-	const clearInherited = omitted.length ? `unset ${omitted.map(quote).join(" ")}; ` : "";
 	const launch =
 		shell.commandTransport === "stdin"
 			? `printf %s ${quote(command)} | ${invocation}`
@@ -267,15 +266,16 @@ export async function executeSupervisedCommand(
 		context.owner,
 		{
 			kind: "command",
-			command: process.platform === "win32" ? command : clearInherited + launch,
+			command: process.platform === "win32" ? command : launch,
 			description: options.commandDescription ?? command,
 			cwd,
 			env: Object.fromEntries(
 				[...launchEnvironment.values()].filter((entry): entry is [string, string] => entry[1] !== undefined),
 			),
-			...(process.platform === "win32"
-				? { shell: { program: shell.shell, args: shell.args }, inheritEnv: false }
-				: {}),
+			// The whole environment, with nothing inherited beside it: a variable left out stays out of every process,
+			// the POSIX launch shell included, so even one that acts before a shell runs (`LD_PRELOAD`) can't come back.
+			inheritEnv: false,
+			...(process.platform === "win32" ? { shell: { program: shell.shell, args: shell.args } } : {}),
 			terminal: pty ? { kind: "pty", columns: options.cols ?? 120, rows: options.rows ?? 40 } : { kind: "pipe" },
 			...(options.timeout === undefined ? {} : { executionTimeoutMs: options.timeout * 1000 }),
 			...(options.heartbeatMs === undefined ? {} : { heartbeatMs: options.heartbeatMs }),
@@ -400,11 +400,15 @@ export async function executeNativePty(
 			{
 				command,
 				cwd,
+				// The whole environment, with nothing inherited beside it: a variable left out stays out.
 				env: Object.fromEntries(
 					Object.entries(
-						createChildProcessEnvironment({ TERM: "xterm-256color" }, { ...shellEnv, ...(options.env ?? {}) }),
+						withoutAtomicCredentials(
+							createChildProcessEnvironment({ TERM: "xterm-256color" }, options.env ?? shellEnv),
+						),
 					).filter((entry): entry is [string, string] => entry[1] !== undefined),
 				),
+				inheritEnv: false,
 				timeoutMs: nativeTimeoutMs,
 				cols: options.cols ?? 120,
 				rows: options.rows ?? 40,

@@ -92,7 +92,8 @@ async function overflowProjection() {
 		const subscription: Pick<typeof h.watch, "lease" | "snapshot" | "cursor" | "events" | "dispose"> = h.watch;
 		const iterator = subscription.events[Symbol.asyncIterator]();
 		const pending = iterator.next();
-		const count = scenario === "local-overflow" ? 100 : scenario === "native-reset" ? 1500 : 0;
+		// More events than a subscription queues for its reader (256), or than the native journal keeps.
+		const count = scenario === "local-overflow" ? 300 : scenario === "native-reset" ? 1500 : 0;
 		const result: C.TaskResult = { kind: "failed", code: "", message: scenario === "oversized-final" ? "x".repeat(2 * 1024 * 1024) : "" };
 		try {
 			for (let i = 0; i < count; i++) value(h.actor.reportTaskActivity(h.runner, { reportId: String(i), change: { kind: "metrics", toolCount: i } }));
@@ -129,7 +130,7 @@ async function overflowProjection() {
 				assert.equal(event.schemaVersion, 1);
 				assert.ok(BigInt(event.cursor.sequence) > previous);
 				previous = BigInt(event.cursor.sequence);
-				assert.ok(++retained <= 64);
+				assert.ok(++retained <= 256);
 			}
 			assert.equal(subscription.snapshot.state, "closed");
 		} finally {

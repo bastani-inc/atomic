@@ -24,7 +24,7 @@ The repository has the following workflows:
 - `packages-suite` runs the AI and other compiled workspace packages' suites on Linux and Windows.
 - `storage-conformance` runs the database-backed suites on Linux.
 - `release-archive` builds and smoke tests the Linux and Windows archives without publishing them.
-- `static-checks` runs `npm run check`, documentation checks, script and CI contract tests, installer smoke tests, Rust formatting and lints (`cargo fmt --all --check` and `cargo clippy --locked --workspace --all-targets -- -D warnings`), and the native module's panic output tests (`cargo test --locked -p atomic-natives --lib panic_output`). The Windows `unit-tests` job runs those tests too when `crates/atomic-natives` or `Cargo.lock` changed since the base commit, because Windows ends a destructor's panic during unwinding in the C++ runtime instead of in Rust. The other native Rust tests run only through the [macOS test dispatch](#macos-test-dispatch). `rust-toolchain.toml` follows `stable`, and CI checks with the newest stable release. If CI's rustfmt or clippy rejects code that your local hooks accepted, run `rustup update stable`.
+- `static-checks` runs `npm run check`, documentation checks, script and CI contract tests, installer smoke tests, Rust formatting and lints (`cargo fmt --all --check` and `cargo clippy --locked --workspace --all-targets -- -D warnings`), and the native module's panic output tests (`cargo test --locked -p atomic-natives --lib panic_output`). The Windows `unit-tests` job runs those tests too when `crates/atomic-natives` or `Cargo.lock` changed since the base commit, because Windows ends a destructor's panic during unwinding in the C++ runtime instead of in Rust. The other native Rust tests run only through the [macOS test dispatch](#macos-test-dispatch). `rust-toolchain.toml` pins one Rust release, which CI and the release build use whenever they run Rust, and rustup installs locally the first time `cargo` runs in the checkout, so rustfmt and clippy give the same results locally and in CI. To move to a newer release, change `channel` in `rust-toolchain.toml` and the toolchain the Rust install step of `.atomic/blueprint.yaml` names; a CI contract test fails while the two differ.
 - `blockdiff-xfs` runs on GitHub-hosted `ubuntu-24.04` (where VM loop devices are available), waits for `model-data` so it can build `@bastani/atomic`, mounts a loopback XFS filesystem (`mkfs.xfs -m reflink=1`), and runs the `blockdiff` crate tests, the Rust tests of the `atomic-natives` blockdiff bindings, the Node and CLI blockdiff tests, and `test/unit/worktree-snapshots-blockdiff.test.ts` (including loop-mounted XFS save and wake tests) against it.
 
 The `test (all platforms)` check requires every work job to pass. Keep `always()` so the gate reports failures. If you rename a required check, add its replacement and update the ruleset before removing the old name.
@@ -84,7 +84,7 @@ Link the run from the PR if the change depends on macOS validation.
 
 ### Delivery smoke
 
-The `delivery-smoke (linux-x64)` job builds the Linux release archive with the same steps as `release-archive`, then runs [the delivery smoke](../scripts/perf/delivery-smoke/README.md) on the archive's binary: 20 background subagents for 10 minutes against a scripted loopback model. The job fails when a shell notice, steer, or Intercom message is lost, duplicated, or out of order, when the engine restarts, when the engine's memory grows more than 3.5 MB a minute, or when history matching takes more than 50% of the engine's own thread. Its job summary shows each check's verdict and numbers, and the `delivery-smoke-out` artifact holds the run's records for 14 days.
+The `delivery-smoke (linux-x64)` job builds the Linux release archive with the same steps as `release-archive`, then runs [the delivery smoke](../scripts/perf/delivery-smoke/README.md) on the archive's binary: 20 background subagents for 10 minutes against a scripted loopback model with a 65,536-token context window, which the main session fills and compacts. The job fails when a shell notice, steer, or Intercom message is lost, duplicated, or out of order, when the engine restarts, when the main session never compacts, when the engine's memory grows more than 3.5 MB a minute, or when history matching takes more than 50% of the engine's own thread. Its job summary shows each check's verdict and numbers, and the `delivery-smoke-out` artifact holds the run's records for 14 days.
 
 A check that fails on `main` because of a known bug with an open fix is listed in `EXPECTED_FAILURES` in [`checks.ts`](../scripts/perf/delivery-smoke/checks.ts). The job passes while each listed check fails, and fails when one of them passes. The change that fixes the bug removes its entry: see [Checks expected to fail](../scripts/perf/delivery-smoke/README.md#checks-expected-to-fail).
 
@@ -93,10 +93,19 @@ The job runs at 03:23 UTC every night on `main` and when a maintainer dispatches
 To run the smoke on a branch, for example before you merge a change that could affect these guarantees or a change to the smoke itself, dispatch it:
 
 ```sh
-gh workflow run delivery-smoke.yml --ref BRANCH_NAME -f children=20 -f minutes=10
+gh workflow run delivery-smoke.yml --ref BRANCH_NAME -f children=20 -f minutes=10 -f context_window=65536
 ```
 
-Replace `BRANCH_NAME` with your branch. `children` takes 1 to 200 and `minutes` takes 6 to 30, so that the build and the run finish within the job's 60-minute limit. To download a run's records, run `gh run download RUN_ID -n delivery-smoke-out`, replacing `RUN_ID` with the run's ID.
+Replace `BRANCH_NAME` with your branch. `children` takes 1 to 200, `minutes` takes 6 to 120, so that the build and the run finish within the job's 150-minute limit, and `context_window` takes 32,768 to 10,000,000 tokens. To download a run's records, run `gh run download RUN_ID -n delivery-smoke-out`, replacing `RUN_ID` with the run's ID.
+
+Before a release, dispatch the [release gate](../scripts/perf/delivery-smoke/README.md#run-the-release-gate) on the release candidate's ref: 100 subagents for 90 minutes with a 200,000-token window, whose `D4` row gates the release, and the same run with a 1,000,000-token window, which is reported only:
+
+```sh
+gh workflow run delivery-smoke.yml --ref RELEASE_REF -f children=100 -f minutes=90 -f context_window=200000
+gh workflow run delivery-smoke.yml --ref RELEASE_REF -f children=100 -f minutes=90 -f context_window=1000000
+```
+
+Replace `RELEASE_REF` with the release candidate's branch or tag. Each run takes about 100 minutes, and the second starts when the first ends, because the workflow runs one job at a time for each ref.
 
 ## Runners
 

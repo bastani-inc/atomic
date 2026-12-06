@@ -77,6 +77,27 @@ describe("SQL session entry ranges with entries stored in chunks (#5250)", () =>
 		assert.deepEqual(summarized(actual), summarized(expected));
 		assert.ok(actual[0]?.json === expected[0]!.json, "the raw chunks hold the entry's JSON");
 	});
+
+	it("returns a chunked entry of exactly largeEntryBytes parsed, and one of a byte more as its JSON", async () => {
+		const bytes = JSON.stringify(big).length;
+		const at = async (largeEntryBytes: number) =>
+			(await store.readEntryRange("s", { fromSeq: 2, toSeq: 2, largeEntryBytes })).entries.map(described)[0]!.raw;
+		assert.equal(await at(bytes), false);
+		assert.equal(await at(bytes - 1), true);
+	});
+
+	it("returns a chunked entry that fits largeEntryBytes as its JSON when the query asks for every entry so", async () => {
+		const page = await store.readEntryRange("s", {
+			fromSeq: 2,
+			toSeq: 2,
+			largeEntryBytes: 8 * 1024 * 1024,
+			raw: true,
+		});
+		const expected = [{ seq: 2, raw: true, json: JSON.stringify(big) }];
+		const actual = page.entries.map(described);
+		assert.deepEqual(summarized(actual), summarized(expected));
+		assert.ok(actual[0]?.json === expected[0]!.json, "the raw chunks hold the entry's JSON");
+	});
 });
 
 describe("SQL session entry ranges that skip entry kinds (#5250)", () => {

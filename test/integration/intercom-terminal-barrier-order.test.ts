@@ -34,6 +34,7 @@ function parent(writeDelayMs: (id: string) => number) {
 		registerCommand() {},
 		registerShortcut() {},
 		async appendEntry() {},
+		async appendEntries() {},
 		getSessionName: () => undefined,
 		registerMessageRenderer() {},
 		async sendMessage(message: { content: string; details: InboundMessageEntry }) {

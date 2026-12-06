@@ -53,7 +53,7 @@ When a background task finishes or stops, Atomic adds one notice line to the lau
 
 ```text
  ● Background command "npm run build" completed (exit code 0) · 3m 2s
- ◯ Task "Sleep 300 seconds in background" was stopped by the user
+ ◯ Background command "Sleep 300 seconds in background" was stopped
  ● debugger finished · 1h 31m
    ⎿  Authentication starts in …
       (ctrl+o for the full result)
@@ -165,7 +165,7 @@ To navigate the agent panel, press `↓` on an empty prompt. The selected row sh
 Selecting a subagent swaps the shared chat screen to its live transcript and routes your prompt to that subagent while your main session continues uninterrupted:
 
 - **Switch back.** Press `←` on an empty prompt (or select `main` in the panel) to return to main chat. Each agent keeps its own unsent draft and prompt history (`↑`, `↓`, `Ctrl+R`).
-- **Steer, follow up, or pause.** Press `Enter` to send or steer, `Alt+Enter` (`Ctrl+Q` on Windows and Windows Subsystem for Linux (WSL)) to queue a follow-up, `Alt+Up` (`Alt+Q` on Windows and WSL) to pull queued messages back into the prompt, and `Esc` (or `Ctrl+C` on an empty prompt) to pause the subagent's active turn without affecting main chat. Sending a message to a finished, paused, or stopped subagent resumes it.
+- **Steer, follow up, or pause.** Press `Enter` to send or steer (by default, every steer you send while the subagent works reaches its next request, in the order sent; see [`steeringMode`](/settings#message-delivery)), `Alt+Enter` (`Ctrl+Q` on Windows and Windows Subsystem for Linux (WSL)) to queue a follow-up, `Alt+Up` (`Alt+Q` on Windows and WSL) to pull queued messages back into the prompt, and `Esc` (or `Ctrl+C` on an empty prompt) to pause the subagent's active turn without affecting main chat. Sending a message to a finished, paused, or stopped subagent resumes it.
 - **Questions and waited shells.** Questions (`ask_user_question` or approval dialogs) appear at the bottom of the subagent's transcript. While viewing a released subagent waiting on a shell, press `Alt+W` (or click `· alt+w opens it`) to inspect that shell in `/tasks`.
 - **Slash commands.** Built-in session commands run on `main` (asking confirmation before rewriting `main` and refusing `/model` or `/thinking`), `/copy` copies the viewed subagent's last answer, and `/skill:<name>`, prompt templates, and user or project extension commands run in the viewed subagent (see [Commands while viewing a subagent](/background-tasks/reference#commands-while-viewing-a-subagent) and [Slash commands](/slash-commands)).
 
@@ -219,7 +219,7 @@ Background tasks belong to the session that launched them and don't cross betwee
 - **Retention.** `/tasks` lists all of a session's active tasks and normally its **256** most recently finished tasks. When a finished task leaves the list, Atomic deletes its shell output file. Its completion notice stays in the conversation, and a subagent stays resumable with `resume`. Atomic removes finished tasks from the list as follows:
   - While a session has more than 256 finished tasks, Atomic removes the oldest finished task whose completion notice it has delivered. A task whose notice is still waiting stays, so it can outlast newer tasks.
   - While a session has more than **1,024** finished tasks, Atomic removes the oldest finished task even if its notice is still waiting.
-    A waiting notice still shows the shell's command and the last 8 KB of its output: Atomic reads them when the shell finishes and keeps them in memory until the notice is delivered. Past a fixed memory limit, shared by a session and its subagents, the shells that finished last keep nothing, and their notices read the task, which Atomic keeps longest. A notice replayed after a restart shows only how the shell ended.
+    A waiting notice still shows the shell's command and the last 8 KB of its output: Atomic reads them when the shell finishes and keeps them in memory until the notice is built. Each session, with its subagents, and the whole Atomic process have a fixed memory limit for this. Past either limit, the shells that finished last keep only their command, and their notices read the task, which Atomic keeps longest. If that task is gone too, the notice says `Output not kept` and suggests running the command again. A notice replayed after a restart shows only how the shell ended.
   - After a session closes or reloads, it keeps its finished tasks only until another session closes or reloads.
 - **Cleanup details and SDK contracts.** For Linux cgroup v2 containment (`ATOMIC_TASK_CGROUP=0`), unconfirmed teardown timeouts, and SDK error types, see [Lifetime, retention, and process cleanup](/background-tasks/reference#lifetime-retention-and-cleanup).
 

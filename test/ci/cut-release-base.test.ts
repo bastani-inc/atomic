@@ -110,6 +110,22 @@ test("cut-release refuses a --base-sha that isn't a full lowercase commit SHA be
 	});
 });
 
+test("cut-release prints its usage when no version is given", () => {
+	scratchRelease(({ git, assertNothingCut }) => {
+		const worktrees = git("worktree", "list", "--porcelain");
+		const result = spawnSyncCollect([bunExecutable(), "run", "scripts/cut-release.ts", "--base", "main"], {
+			cwd: join(git("rev-parse", "--show-toplevel")),
+			env: createGitEnvironment(),
+		});
+		assert.equal(result.exitCode, 1);
+		assert.equal(
+			result.stderr.toString().trim(),
+			"Error: Usage: bun run scripts/cut-release.ts <version> [--base <ref>] [--base-sha <sha>] [--push] [--yes] [--allow-new]",
+		);
+		assertNothingCut(worktrees);
+	});
+});
+
 test("cut-release goes past the base check when the base still matches, or when no --base-sha is given", () => {
 	scratchRelease(({ git, cut, checkedBase, assertNothingCut }) => {
 		const worktrees = git("worktree", "list", "--porcelain");

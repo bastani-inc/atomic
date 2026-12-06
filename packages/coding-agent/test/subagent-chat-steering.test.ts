@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { type Context, fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { afterEach, describe, test } from "vitest";
 import { BUILTIN_SLASH_COMMANDS } from "../src/core/slash-commands.js";
 import { subagentChatCommand } from "../src/modes/interactive/subagent-chat-commands.js";
 import { releaseOpenGates, waitFor } from "./helpers/busy-submission-rig.js";
 import { CTRL_F, type SubagentSteeringChat, subagentChat, userTexts } from "./helpers/steering-chats.js";
+import { getMessageText } from "./suite/harness.js";
 
 /** What a subagent's chat has that the main chat does not: built-ins that belong to the main chat are refused there. */
 describe("a subagent's chat", () => {
@@ -41,6 +43,26 @@ describe("a subagent's chat", () => {
 		assert.equal(chat.editorText(), "x two");
 		await chat.press("\x1b[A");
 		assert.equal(chat.editorText(), "x one");
+	});
+
+	test("steers typed while the subagent's tool runs all reach its next model request, in the order typed", async () => {
+		const chat = await openChat();
+		const requests: string[][] = [];
+		const answer = (reply: ReturnType<typeof fauxAssistantMessage>) => (context: Context) => {
+			requests.push(context.messages.filter((message) => message.role === "user").map(getMessageText));
+			return reply;
+		};
+		chat.engine.setResponses([
+			answer(fauxAssistantMessage([fauxToolCall("hold", {})], { stopReason: "toolUse" })),
+			answer(fauxAssistantMessage("answer 2")),
+			answer(fauxAssistantMessage("answer 3")),
+		]);
+		await chat.startBusyTurn();
+		for (const text of ["steer 1", "steer 2", "steer 3"]) await chat.enter(text);
+		await waitFor("the subagent to queue all three", () => chat.engine.session.getSteeringMessages().length === 3);
+		chat.finishTurn();
+		await waitFor("the turn to end", () => !chat.engine.session.isStreaming && requests.length >= 2);
+		assert.deepEqual(requests, [["first"], ["first", "steer 1", "steer 2", "steer 3"]]);
 	});
 
 	test("/model is refused with a notice and never reaches the subagent", async () => {

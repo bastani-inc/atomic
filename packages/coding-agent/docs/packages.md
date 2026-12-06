@@ -51,10 +51,11 @@ Inspect installed packages or remove a package with the following commands:
 
 ```bash
 atomic list
+atomic list --json
 atomic remove npm:@acme/review-kit
 ```
 
-`atomic uninstall` is an alias for `atomic remove`. Confirm that an install or removal succeeded by running `atomic list` and checking `User packages` or `Project packages`.
+`atomic uninstall` is an alias for `atomic remove`. Confirm that an install or removal succeeded by running `atomic list` and checking `User packages` or `Project packages`. For scripts, `atomic list --json` prints `{ "packages": [...] }` with each entry's `source`, `scope` (`"user"` or `"project"`), `filtered`, and `installedPath` (`null` when not yet installed), omitting untrusted project packages (see [List packages as JSON](/reference/cli#list-packages-as-json)).
 
 Update installed packages, the Atomic CLI, or cached model catalogs with `atomic update`:
 
@@ -79,7 +80,7 @@ Plain `atomic update` (or `atomic update --self` / `atomic update atomic`) updat
 Package installs and removals follow these scope and trust rules:
 
 - **Global compared with project scope:** `install` and `remove` edit `~/.atomic/agent/settings.json` (`%USERPROFILE%\.atomic\agent\settings.json` on Windows) by default (see [Settings](/settings)). Pass `-l` (`--local`) to edit `.atomic/settings.json` (Atomic also reads legacy `.pi/settings.json`). Missing project packages install automatically on startup after the project is trusted.
-- **Project trust gate:** In an untrusted project, `atomic install -l` and `atomic remove -l` exit with code 1 (`Project is not trusted. Use --approve to modify local package config.`) unless you trust the project first (see [Security](/security)) or pass `-a` (`--approve`). Both `-a` (`--approve`) and `-na` (`--no-approve`) work on `install`, `remove`, `update`, `list`, and `config`.
+- **Project trust gate and exit codes:** In an untrusted project, `atomic install -l` and `atomic remove -l` exit with code `1` (`Project is not trusted. Use --approve to modify local package config.`) unless you trust the project first (see [Security](/security)) or pass `-a` (`--approve`). Both `-a` (`--approve`) and `-na` (`--no-approve`) work on `install`, `remove`, `update`, `list`, and `config`. Invalid or missing options or arguments exit with code `2` before Atomic reads or modifies any settings file. Running `atomic config` without a terminal also exits with code `2` (see [Package command exit codes](/reference/cli#package-command-exit-codes)).
 
 ### Update packages and work offline
 
@@ -173,8 +174,8 @@ Local paths load in place without copying. Running `atomic install /opt/atomic/r
 
 Run `atomic config` to turn extensions, skills, prompt templates, and themes on or off interactively:
 
-- Running `atomic config` opens global settings (`~/.atomic/agent/settings.json`). Press **Tab** to switch between global and project scope in trusted projects (**Tab** is disabled in untrusted projects).
-- Running `atomic config -l` (`--local`) opens project overrides (`.atomic/settings.json`) with inherited global entries dimmed. In an untrusted project, `atomic config -l` exits with code 1 (`Project is not trusted. Use --approve to modify local resource config.`) unless you pass `--approve`.
+- Running `atomic config` opens global settings (`~/.atomic/agent/settings.json`). Press **Tab** to switch between global and project scope in trusted projects (**Tab** is disabled in untrusted projects). `atomic config` requires a terminal on stdin and stdout; without one, it exits with code `2` and names the settings keys (`packages`, `extensions`, `skills`, `prompts`, and `themes`) to edit directly instead.
+- Running `atomic config -l` (`--local`) opens project overrides (`.atomic/settings.json`) with inherited global entries dimmed. In an untrusted project, `atomic config -l` exits with code `1` (`Project is not trusted. Use --approve to modify local resource config.`) unless you pass `--approve`.
 - Package **subagents, MCP servers, and storage adapters** don't appear in `atomic config`. Filter `agents` and `mcpServers` per package in `settings.json` (see [Package filtering](/packages/reference#package-filtering)), and select storage adapters with `storage.adapter`.
 - Turn built-in extensions (`llama.cpp`, `codemode`, and `tool-search`) on or off with `builtin:<name>` entries (see [Built-in extension resources](/extensions#built-in-extension-resources)).
 - If an interactive session crashes with an uncaught error whose stack crosses a loaded extension, Atomic names the extension in the exit output and suggests `atomic config` or `atomic -ne` to isolate the cause.
@@ -186,6 +187,7 @@ The following table lists common package management errors and how to fix them:
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
 | `Project is not trusted. Use --approve to modify local package config.` | Running `install -l`, `remove -l`, or `config -l` in an untrusted project. | Run `/trust` inside Atomic for that directory, or pass `--approve` (`-a`) on the command. |
+| `config opens an interactive picker, so it needs a terminal` | `atomic config` was run with piped or non-TTY stdin or stdout. | Run `atomic config` in an interactive terminal, or edit `packages`, `extensions`, `skills`, `prompts`, and `themes` directly in `settings.json`. |
 | `Ambiguous npmCommand package managers` | Wrapper array in `npmCommand` contains more than one of `npm`, `pnpm`, or `bun`. | Place `--` immediately before the actual package manager command in `npmCommand`. |
 | `atomic update` didn't update installed packages | Plain `atomic update` updates only the Atomic CLI, or the package is pinned to an exact version (`@1.2.3`). | Run `atomic update --extensions` (or `--all`), and use a semver range or reinstall a newer version for exact pins. |
 | Package fails to install on startup while offline | Network access is unavailable when resolving an uncached package. | Pass `--offline` (or set `ATOMIC_OFFLINE=1`) to skip startup network installs, or remove the entry with `atomic remove`. |

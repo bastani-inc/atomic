@@ -255,7 +255,7 @@ You can queue messages while the agent is still working:
 - **`Escape`** or **`Ctrl+C`:** Cancels active work and pauses queued messages in place. Sending the next regular message resumes held messages once in order. While idle, `Ctrl+C` clears the editor and a second quick press quits without releasing held messages.
 - **`Alt+Up`** (macOS and Linux) or **`Alt+Q`** (Windows and WSL): Pulls queued messages back into the editor instead of resuming them.
 
-Configure `steeringMode` and `followUpMode` (`"one-at-a-time"` default, or `"all"`) and `transport` (`"sse"`, `"websocket"`, `"websocket-cached"`, `"auto"`) in [Settings](docs/settings.md).
+Configure `steeringMode` (default `"all"`, or `"one-at-a-time"`), `followUpMode` (default `"one-at-a-time"`, or `"all"`), and `transport` (`"sse"`, `"websocket"`, `"websocket-cached"`, `"auto"`) in [Settings](docs/settings.md).
 
 ---
 

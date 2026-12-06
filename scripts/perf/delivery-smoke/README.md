@@ -1,6 +1,6 @@
 # Delivery smoke
 
-Use this smoke to check that a built Atomic binary still keeps its delivery and memory guarantees under load, before you release it. It runs the binary for 10 minutes with 20 background subagents against a scripted loopback model, then checks that shell notices, steers, and Intercom messages arrive once and in order, that the engine's memory stays flat, and that history searches stay off the engine's own thread. It exits with status 1 when any check fails.
+Use this smoke to check that a built Atomic binary still keeps its delivery and memory guarantees under load, before you release it. It runs the binary for 10 minutes with 20 background subagents against a scripted loopback model whose 65,536-token context window the main session fills, so Atomic compacts it as it would with a real model. Then it checks that shell notices, steers, and Intercom messages arrive once and in order, that the engine's memory stays flat, and that history searches stay off the engine's own thread. It exits with status 1 when any check fails.
 
 The [Delivery smoke workflow](../../../.github/workflows/delivery-smoke.yml) runs it every night on `main` (see the [CI guide](../../../docs/ci.md#delivery-smoke)). Run it yourself to test a fix for one of these guarantees, or to change the smoke. It doesn't measure a real model provider's latency, and it doesn't replace a long load test with 100 or more subagents. It runs on Linux only, because it reads the engine's threads from `/proc`.
 
@@ -51,18 +51,40 @@ bun run scripts/perf/delivery-smoke/smoke.ts --help
 
 The smoke refuses an unknown option, a number out of range, a `--bin` that doesn't run, or an `--out` folder that holds other files, with exit status 2 and the usage text. An `--out` folder from an earlier smoke is emptied before the run starts.
 
+## Run the release gate
+
+Before a release, the gate measures the engine's memory at release scale: 100 background subagents for 90 minutes with a 200,000-token window, with `D4` judged from minute 30. A second run with a 1,000,000-token window, where the main session never compacts, is reported but doesn't gate the release. You need the machine that [Before you begin](#before-you-begin) describes, free for about 3 hours for both runs.
+
+1. Run the gate on the release candidate's binary, built and unpacked as in [Run the smoke](#run-the-smoke):
+
+   ```sh
+   bun run scripts/perf/delivery-smoke/smoke.ts --bin /tmp/atomic-smoke-binary/atomic/atomic \
+     --out /tmp/atomic-gate-out --children 100 --minutes 90 --context-window 200000
+   ```
+
+2. Run the report run on the same binary:
+
+   ```sh
+   bun run scripts/perf/delivery-smoke/smoke.ts --bin /tmp/atomic-smoke-binary/atomic/atomic \
+     --out /tmp/atomic-gate-report-out --children 100 --minutes 90 --context-window 1000000
+   ```
+
+   Each run takes about 92 minutes. To run them in CI instead, see [Delivery smoke](../../../docs/ci.md#delivery-smoke) in the CI guide.
+
+3. Confirm that the gate passed: the first run exits with status 0, and its `D4` row in `/tmp/atomic-gate-out/summary.md` shows growth from minute 30 of at most 3.5 MB a minute.
+
 ## What each check means
 
 Each run reports seven checks. A check that doesn't have the data to decide fails, so a run that did no work never passes.
 
 | Check | Passes when | Bound |
 | --- | --- | --- |
-| `run` | Atomic keeps running until the run ends, every saved session imports, and the subagents launch and run shells. | None |
+| `run` | Atomic keeps running until the run ends, every saved session imports, and the subagents launch and run shells. With a context window of 200,000 tokens or fewer, the main session also compacts at least once, so the run measures it releasing history. | At least 1 compaction |
 | `engine` | One engine process serves the whole run. A second engine start means the first one stopped, and every subagent it ran restarted. | Exactly 1 start |
 | `D1` | Every background shell's completion notice reaches the subagent that started it: none missing, none duplicated, none for a shell that no subagent started, and none out of the order the shells ended in. Every acknowledgement in the main session has its matching intent. | 0 of each |
-| `D2` | Three steers typed into the main chat during a foreground tool call arrive once each, in the order typed, at the next tool boundary. | `STEER-1` within 2,000 ms of the tool's result |
-| `D3` | The main session's broadcasts reach each subagent, and the subagents' progress messages reach the main session: none missing, none duplicated, and none out of order. | 0 of each |
-| `D4` | The engine's heap after a full garbage collection, sampled once a minute from minute 3, doesn't grow. | At most 3.5 MB a minute |
+| `D2` | Three steers typed into the main chat during a foreground tool call arrive once each, in the order typed, at the next tool boundary. A steer counts as arrived once any request to the model shows it, because a compaction can clear it from the context afterwards. | `STEER-1` within 2,000 ms of the tool's result |
+| `D3` | The main session's broadcasts reach each subagent, and the subagents' progress messages reach the main session: none missing, none duplicated, and none out of order. A message counts as arrived once any of its recipient's requests to the model shows it, because a compaction can clear it from the context afterwards. | 0 of each |
+| `D4` | The engine's heap after a full garbage collection, sampled once a minute, doesn't grow. A run shorter than an hour is judged from minute 3; a run of an hour or more from minute 30, after the engine's code has warmed up. | 3.5 MB a minute per 100 subagents, and at least 3.5: 3.5 at 20 or 100 subagents, 7 at 200 |
 | `D5` | History searches finish, and their matching leaves the engine's own thread mostly free. | At most 50% of one core |
 
 Some outcomes are reported but don't fail a check:
@@ -72,7 +94,7 @@ Some outcomes are reported but don't fail a check:
 - `D3` expects a broadcast only at a subagent that started at least 10 seconds before it and still sent a request 60 seconds or more after it. It expects a progress message only when the main session sent a request 60 seconds or more after it.
 - `D3` accepts a send whose sender was told that it wasn't delivered.
 
-Each bound sits about halfway between what good and broken builds measured on the CI runner, with 20 subagents for 10 minutes. Builds without a heap leak grew their heap by 1.4 to 2.1 MB a minute, and builds with a known leak by 4.8 to 5.3 MB a minute. Builds that match history off the engine's thread used 21% to 27% of a core on it, and builds that match on it used 80% to 83%. A smaller machine or another `--children` value can move these numbers.
+Each bound sits about halfway between what good and broken builds measured on the CI runner, with 20 subagents for 10 minutes. Builds without a heap leak grew their heap by 1.4 to 2.1 MB a minute, and builds with a known leak by 4.8 to 5.3 MB a minute. With compaction at its default and a 65,536-token window, a build without the leak grew 1.5 MB a minute while its main session compacted twice. Builds that match history off the engine's thread used 21% to 27% of a core on it, and builds that match on it used 80% to 83%. A smaller machine or another `--children` value can move these numbers.
 
 ## Checks expected to fail
 
@@ -112,6 +134,8 @@ To keep the Atomic home folder and the imported sessions for a closer look, run 
 ## How the smoke runs
 
 The smoke writes 60 saved sessions of 40 turns each and imports them, so the subagents have history to search. Then it starts the binary in a pseudo-terminal with a home folder of its own and a scripted model on a loopback port. Atomic gets only `PATH`, `SHELL`, `LANG`, `USER`, and `LOGNAME` from your environment, so no provider key or token reaches it.
+
+The model's context window is `--context-window` tokens, and it reports about one prompt token for every 4 bytes of each request, as a real model's usage grows with the conversation. Atomic's compaction runs at its default, so a session whose context nears the window compacts, and the smoke recognises a subagent whose context a compaction cleared by the session that each request names.
 
 The main session launches `--children` background subagents and relaunches each one when it finishes, after 1.5 to 3 minutes. Each subagent's turn streams five text deltas over 5 seconds, then calls tools:
 

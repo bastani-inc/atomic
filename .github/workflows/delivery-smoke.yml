@@ -16,9 +16,14 @@ on:
         default: 20
         type: number
       minutes:
-        description: Length of the run in minutes (6-30)
+        description: Length of the run in minutes (6-120)
         required: true
         default: 10
+        type: number
+      context_window:
+        description: The scripted model's context window in tokens (32768-10000000). The release gate uses 200000
+        required: true
+        default: 65536
         type: number
 
 permissions:
@@ -34,9 +39,9 @@ jobs:
     if: github.repository == 'bastani-inc/atomic'
     runs-on: namespace-profile-atomic-ci-linux-amd64-8x16;overrides.cache-tag=bastani-inc.atomic.ci.delivery-smoke.linux-amd64
     # The release-archive build (1 to 3 minutes warm, up to about 15 on a cold native cache), setup, and the run with
-    # its import and teardown (the run's minutes plus about 1): a dispatched run of up to 30 minutes still finishes and
+    # its import and teardown (the run's minutes plus about 1): a dispatched run of up to 120 minutes still finishes and
     # publishes its verdict.
-    timeout-minutes: 60
+    timeout-minutes: 150
     steps:
       # Checked before the build, so a dispatch the job can't finish fails at once. smoke.ts checks both again.
       - name: Check the dispatch inputs
@@ -45,13 +50,18 @@ jobs:
         env:
           CHILDREN: ${{ inputs.children }}
           MINUTES: ${{ inputs.minutes }}
+          CONTEXT_WINDOW: ${{ inputs.context_window }}
         run: |
           if ! [[ "$CHILDREN" =~ ^[0-9]+$ ]] || (( CHILDREN < 1 || CHILDREN > 200 )); then
             echo "::error::children must be a whole number from 1 to 200, not $CHILDREN"
             exit 1
           fi
-          if ! [[ "$MINUTES" =~ ^[0-9]+$ ]] || (( MINUTES < 6 || MINUTES > 30 )); then
-            echo "::error::minutes must be a whole number from 6 to 30 in CI, not $MINUTES: the job stops after 60 minutes, build included"
+          if ! [[ "$MINUTES" =~ ^[0-9]+$ ]] || (( MINUTES < 6 || MINUTES > 120 )); then
+            echo "::error::minutes must be a whole number from 6 to 120 in CI, not $MINUTES: the job stops after 150 minutes, build included"
+            exit 1
+          fi
+          if ! [[ "$CONTEXT_WINDOW" =~ ^[0-9]+$ ]] || (( CONTEXT_WINDOW < 32768 || CONTEXT_WINDOW > 10000000 )); then
+            echo "::error::context_window must be a whole number from 32768 to 10000000, not $CONTEXT_WINDOW"
             exit 1
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,29 +77,37 @@ jobs:
         with:
           node-version-file: package.json
           package-manager-cache: false
-      - name: Week for the native bindings cache key
-        id: week
+      # Every Rust step below runs the release rust-toolchain.toml pins, for the host only: RUSTUP_TOOLCHAIN skips
+      # the cross-compile targets and editor components the file lists for contributors.
+      - name: Rust release from rust-toolchain.toml
+        id: rust-release
         shell: bash
-        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+        run: |
+          release="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          test -n "$release"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "RUSTUP_TOOLCHAIN=$release" >> "$GITHUB_ENV"
       - name: Restore native bindings built from these sources
         id: natives
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: packages/natives/native/*.node
-          key: atomic-natives-linux-x64-${{ steps.week.outputs.week }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
+          path: |
+            packages/natives/native/*.node
+            packages/natives/native/*.node.build.json
+          key: atomic-natives-linux-x64-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
       - id: rust
         if: steps.natives.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         continue-on-error: true
         timeout-minutes: 4
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust-release.outputs.release }}
       - name: Retry Rust toolchain install
         if: steps.rust.outcome == 'failure'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         timeout-minutes: 4
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust-release.outputs.release }}
       - name: Configure Namespace dependency and Rust build cache
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
@@ -151,11 +169,14 @@ jobs:
           key: bun-packages-${{ steps.bun.outputs.bun-version }}-linux-x64-${{ hashFiles('package-lock.json') }}
           restore-keys: |
             bun-packages-${{ steps.bun.outputs.bun-version }}-linux-x64-
+      # With --use-staged-natives, build-binaries.sh packs the binding the cache restored, once its build record checks
+      # out, and builds it only on a miss, when the steps above installed Rust. Without the flag it would build the
+      # binding on a hit too, with no Rust installed.
       - name: Build native release binary
         shell: bash
         env:
           BUN_INSTALL_CACHE_DIR: ${{ runner.temp }}/bun-compile-targets
-        run: ./scripts/build-binaries.sh --skip-install --skip-package-build --offline-model-data --platform linux-x64
+        run: ./scripts/build-binaries.sh --use-staged-natives --skip-install --skip-package-build --offline-model-data --platform linux-x64
       - name: Unpack the release archive
         shell: bash
         run: |
@@ -172,9 +193,11 @@ jobs:
         env:
           CHILDREN: ${{ inputs.children || 20 }}
           MINUTES: ${{ inputs.minutes || 10 }}
+          CONTEXT_WINDOW: ${{ inputs.context_window || 65536 }}
         run: |
           bun run scripts/perf/delivery-smoke/smoke.ts --bin "$RUNNER_TEMP/delivery-smoke-binary/atomic/atomic" \
-            --out "$RUNNER_TEMP/delivery-smoke-out" --children "$CHILDREN" --minutes "$MINUTES"
+            --out "$RUNNER_TEMP/delivery-smoke-out" --children "$CHILDREN" --minutes "$MINUTES" \
+            --context-window "$CONTEXT_WINDOW"
       - name: Write the job summary
         if: ${{ always() && steps.smoke.outcome != 'skipped' }}
         shell: bash

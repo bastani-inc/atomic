@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { type LongTimeout, setLongTimeout } from "@bastani/atomic-timers";
 import { ENV_SESSION_DIR, isBunBinary } from "../../config.js";
 import { resolvePath } from "../../utils/paths.ts";
-import type { BrokerMultiNodeStatus, IntercomBrokerControl } from "../intercom-broker-control.js";
+import type { BrokerMultiNodeStatus, BrokerProtocolRange, IntercomBrokerControl } from "../intercom-broker-control.js";
 import { selectSessionStorageWithSettings } from "../session-storage.js";
 import { SettingsManager } from "../settings-manager.ts";
 import type { Settings } from "../settings-schema.ts";
@@ -80,6 +80,8 @@ export interface BrokerStatusSection {
 	readonly source?: "env" | "settings";
 	readonly multiNode?: BrokerMultiNodeStatus;
 	readonly multiNodeLine?: string;
+	/** The wire protocol versions the running broker accepts, when it reports them. */
+	readonly protocol?: BrokerProtocolRange;
 	/** Why the broker could not be asked. */
 	readonly error?: string;
 }
@@ -602,7 +604,26 @@ export async function collectStorageStatus(options: StorageStatusOptions): Promi
 	};
 }
 
-async function brokerSection(control: IntercomBrokerControl, agentDir: string): Promise<BrokerStatusSection> {
+/**
+ * The documented fields of a broker's multi-node state, copied one by one: the broker's report is checked for its
+ * required fields only, so any other field it carries must not reach `--json` output.
+ */
+function multiNodeFields(multiNode: BrokerMultiNodeStatus): BrokerMultiNodeStatus {
+	const text = (value: unknown): value is string => typeof value === "string";
+	return {
+		status: multiNode.status,
+		...(text(multiNode.reason) ? { reason: multiNode.reason } : {}),
+		...(text(multiNode.adapter) ? { adapter: multiNode.adapter } : {}),
+		...(text(multiNode.prefix) ? { prefix: multiNode.prefix } : {}),
+		...(Array.isArray(multiNode.peers) ? { peers: multiNode.peers.filter(text) } : {}),
+	};
+}
+
+/**
+ * Asks the agent directory's Intercom broker about itself, for `atomic storage status` and `atomic intercom status`.
+ * Never throws: a broker that can't be asked is `{ state: "unknown", error }`.
+ */
+export async function brokerSection(control: IntercomBrokerControl, agentDir: string): Promise<BrokerStatusSection> {
 	try {
 		const query = await control.queryIntercomBroker(agentDir);
 		if (query.state === "stopped") return { state: "stopped" };
@@ -610,14 +631,16 @@ async function brokerSection(control: IntercomBrokerControl, agentDir: string): 
 			return query.pid === undefined ? { state: "legacy" } : { state: "legacy", pid: query.pid };
 		const { report } = query;
 		const expected = control.expectedBrokerStorage(agentDir, processStorageEnvironment());
+		const multiNode = multiNodeFields(report.multiNode);
 		return {
 			state: "running",
 			pid: report.pid,
 			sessions: report.sessions,
 			matchesCurrent: report.storage?.digest === expected?.digest,
 			...(report.storage === undefined ? {} : { source: report.storage.source }),
-			multiNode: report.multiNode,
-			multiNodeLine: control.describeMultiNodeStatus(report.multiNode),
+			multiNode,
+			multiNodeLine: control.describeMultiNodeStatus(multiNode),
+			...(report.protocol === undefined ? {} : { protocol: { min: report.protocol.min, max: report.protocol.max } }),
 		};
 	} catch (error) {
 		return { state: "unknown", error: errorText(error as Error) };

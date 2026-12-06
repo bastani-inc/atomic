@@ -1,0 +1,3 @@
+### Fixed
+
+- The command and output tail that Atomic keeps for waiting background shell notices now has a limit for the whole process as well as one for each session, so many sessions in one process can't together hold gigabytes of it. Past either limit, a notice whose output was dropped and whose task is also gone says `Output not kept` and suggests running the command again, instead of showing nothing. Atomic also lets go of the kept output as soon as the notice is built and saved or handed to a subagent, so notices waiting for a subagent that ended no longer use the limit ([#7305](https://github.com/bastani-inc/atomic/pull/7305))

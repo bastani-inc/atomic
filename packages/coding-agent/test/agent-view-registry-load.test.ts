@@ -4,6 +4,7 @@ import { taskFixture, taskValue } from "../../../test/helpers/task-projection.js
 import type { AgentSession } from "../src/core/agent-session.js";
 import type { ExtensionUIContext } from "../src/core/extensions/index.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
+import type { OperationId } from "../src/core/tasks/contracts.js";
 import { bindOwnerTaskStore } from "../src/core/tasks/owner-store.js";
 import { TaskAgentTranscriptPage } from "../src/modes/interactive/components/task-transcript-page.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
@@ -56,7 +57,7 @@ async function engineWithSubagents(running: number) {
 async function lookupsForOneProgressReport(running: number): Promise<{ lookups: number; listings: number }> {
 	const { fixture } = await engineWithSubagents(running);
 	const lookups = vi.spyOn(fixture.store, "resolveTask");
-	const listings = vi.spyOn(fixture.store, "tasks", "get");
+	const listings = vi.spyOn(fixture.store, "agentTasks", "get");
 	taskValue(
 		fixture.runners[Math.floor(running / 2)]!.context.reportActivity({
 			reportId: `progress-${running}`,
@@ -71,11 +72,35 @@ async function lookupsForOneProgressReport(running: number): Promise<{ lookups: 
 test("one change to the task list makes the engine check its subagents once", async () => {
 	const { fixture } = await engineWithSubagents(3);
 	const taskId = fixture.store.tasks[1]!.ref.taskId;
-	const listings = vi.spyOn(fixture.store, "tasks", "get");
+	const listings = vi.spyOn(fixture.store, "agentTasks", "get");
 	fixture.store.setTurnInterrupted(taskId, true);
 	const checks = listings.mock.calls.length;
 	await flush();
 	assert.equal(checks, 1, `one change listed the session's tasks ${checks} times`);
+});
+
+test("a change to the task list makes the engine check its subagents without going through the shells", async () => {
+	const { fixture } = await engineWithSubagents(3);
+	for (let index = 0; index < 20; index++) {
+		taskValue(
+			await fixture.supervisor.startCommandTask(
+				fixture.owner,
+				{ kind: "command", command: `echo ${index}`, terminal: { kind: "pipe" } },
+				`shell-${index}` as OperationId,
+			),
+		);
+	}
+	fixture.store.drain();
+	await flush();
+	assert.equal(fixture.store.tasks.length, 23);
+	const shellListings = vi.spyOn(fixture.store, "tasks", "get");
+	const ownerListings = vi.spyOn(fixture.store, "ownerTasks", "get");
+	const subagentListings = vi.spyOn(fixture.store, "agentTasks", "get");
+	fixture.store.setTurnInterrupted(fixture.store.agentTasks[1]!.ref.taskId, true);
+	await flush();
+	assert.equal(subagentListings.mock.calls.length, 2, "the subagents were checked once (and once by this test)");
+	assert.equal(shellListings.mock.calls.length, 0, "the session's whole task list was not listed");
+	assert.equal(ownerListings.mock.calls.length, 0, "the owner's whole task list was not listed");
 });
 
 test("one subagent's progress costs the engine the same work with 100 subagents running as with 10", async () => {

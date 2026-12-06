@@ -9,6 +9,7 @@ export {
 	CombinedAutocompleteProvider,
 	type SlashCommand,
 } from "./autocomplete.ts";
+// Components
 // Clickable key hints
 export {
 	bindBundledHintCommands,
@@ -59,7 +60,6 @@ export {
 	type TextAttributes,
 	type TextStyle,
 } from "./colors.ts";
-// Components
 export { Box } from "./components/box.ts";
 export { CancellableLoader } from "./components/cancellable-loader.ts";
 export {

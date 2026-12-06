@@ -26,6 +26,12 @@ import { theme } from "../interactive/theme/theme.js";
 import { BackgroundRenderLane, BackgroundRenderTui } from "./background-render-lane.ts";
 import { frameChange } from "./frame-change.ts";
 import {
+	type HostViewportComponent,
+	type HostViewportFrame,
+	type HostViewportState,
+	hostViewportOf,
+} from "./host-viewport.ts";
+import {
 	type EngineBlockedStatus,
 	type EngineHostRenderSettings,
 	type EngineTerminalControl,
@@ -81,6 +87,8 @@ interface ActiveComponent {
 		readonly lines: readonly string[];
 		readonly scrollRequest: WidgetScrollRequest | undefined;
 		readonly rowKeys: readonly string[] | undefined;
+		/** The viewport the host was given with it, as sent. */
+		readonly viewport?: string;
 	};
 	/** The next frame answers a host request and is sent even when it is unchanged. */
 	frameRequested?: boolean;
@@ -90,6 +98,10 @@ interface ActiveComponent {
 	frameDiffs?: boolean;
 	/** The last frame sent to such a host, which the next frame can be sent as a change to. */
 	sentFrame?: { readonly lines: readonly string[]; readonly rowKeys: readonly string[] | undefined };
+	/** The host's moves of a viewport it owns, as far as it told: a request names this so the host drops older ones. */
+	viewportSeq?: number;
+	/** The host's move the component's request was made after: the seq when the engine first saw that request. */
+	requestSeen?: { readonly version: number; readonly seen: number };
 	/** A hidden component changed and the host was told to ask for a frame once it shows it again. */
 	staleWhileHidden?: boolean;
 	handlingInput?: boolean;
@@ -216,7 +228,9 @@ function sameFrame(
 	lines: readonly string[],
 	scrollRequest: WidgetScrollRequest | undefined,
 	rowKeys: readonly string[] | undefined,
+	viewport: string | undefined,
 ): boolean {
+	if (frame.viewport !== viewport) return false;
 	if (frame.lines.length !== lines.length) return false;
 	for (let index = 0; index < lines.length; index++) if (frame.lines[index] !== lines[index]) return false;
 	// The same text drawn for other items is another frame: a click on it must not act on the new item.
@@ -229,7 +243,10 @@ function sameFrame(
 function rowKeysOf(component: Component, count: number): string[] | undefined {
 	const key = component.paintedRowKey;
 	if (key === undefined) return undefined;
-	return Array.from({ length: count }, (_, row) => key.call(component, row) ?? "");
+	// A plain loop: a view the host scrolls sends thousands of rows a frame.
+	const keys = new Array<string>(count);
+	for (let row = 0; row < count; row++) keys[row] = key.call(component, row) ?? "";
+	return keys;
 }
 
 function jsonResult(value: object | boolean | null | number | string | undefined): JsonValue | undefined {
@@ -328,6 +345,11 @@ export class EngineCustomUiService {
 				});
 			});
 	}
+	/** The stream of the frames this engine sends for `componentId`. */
+	private streamOf(componentId: string): string {
+		return `${this.streamId}:${componentId}`;
+	}
+
 	constructor(write: (line: string) => void, keybindings: KeybindingsManager) {
 		this.write = write;
 		this.keybindings = keybindings;
@@ -506,6 +528,7 @@ export class EngineCustomUiService {
 		}
 		switch (command.type) {
 			case "engine_custom_scroll":
+				this.syncViewport(record, command.viewport);
 				(record.component as ScrollableWidgetComponent).onScroll?.(command.state);
 				break;
 			case "engine_custom_render": {
@@ -519,8 +542,11 @@ export class EngineCustomUiService {
 				}
 				if (command.colorDepth !== undefined) record.terminal.colorDepth = command.colorDepth;
 				record.frameDiffs = command.frameDiffs === true;
-				// A frame the host asks for is whole: the host may not hold the frame a change would be made to.
-				record.sentFrame = undefined;
+				// The frame answering a request is a change only to the last frame sent, and only when the host says it
+				// holds that one: it may have set frames aside, or not have one yet. Otherwise it is whole.
+				const held = command.held;
+				if (held?.stream !== this.streamOf(command.componentId) || held.frame !== record.frame)
+					record.sentFrame = undefined;
 				record.terminal.columns = Math.max(1, command.width);
 				record.terminal.rows = Math.max(1, command.rows);
 				const { componentId, requestId } = command;
@@ -540,6 +566,8 @@ export class EngineCustomUiService {
 			case "engine_custom_input": {
 				// Keys run as soon as they arrive: a yield here would queue the reader's keystroke behind agent work.
 				let handled = false;
+				// The key acts on what the host showed when it was typed: its viewport and cursor first.
+				this.syncViewport(record, command.viewport);
 				record.handlingInput = true;
 				try {
 					handled = runSynchronousCallback({ kind: "renderer", name: command.componentId }, () => {
@@ -568,6 +596,7 @@ export class EngineCustomUiService {
 				break;
 			}
 			case "engine_custom_click": {
+				this.syncViewport(record, command.viewport);
 				try {
 					// A component that names its rows takes the click while the clicked row still shows the item the host
 					// showed there, through frames that only animate. Otherwise a newer frame than the one clicked may have
@@ -747,10 +776,16 @@ export class EngineCustomUiService {
 			return;
 		}
 		const rowKeys = rowKeysOf(record.component, lines.length);
-		if (!requested && record.lastFrame !== undefined && sameFrame(record.lastFrame, lines, scrollRequest, rowKeys))
+		const viewport = this.viewportFrame(record);
+		const viewportKey = viewport === undefined ? undefined : JSON.stringify(viewport);
+		if (
+			!requested &&
+			record.lastFrame !== undefined &&
+			sameFrame(record.lastFrame, lines, scrollRequest, rowKeys, viewportKey)
+		)
 			return;
-		record.lastFrame = { lines: [...lines], scrollRequest, rowKeys };
-		this.sendFrame(componentId, requestId, record, lines);
+		record.lastFrame = { lines: [...lines], scrollRequest, rowKeys, viewport: viewportKey };
+		this.sendFrame(componentId, requestId, record, lines, rowKeys);
 	}
 
 	private rendersWithoutFailure(componentId: string, record: ActiveComponent): boolean {
@@ -778,10 +813,18 @@ export class EngineCustomUiService {
 		}
 	}
 
-	private sendFrame(componentId: string, requestId: number, record: ActiveComponent, lines: string[]): void {
+	private sendFrame(
+		componentId: string,
+		requestId: number,
+		record: ActiveComponent,
+		lines: string[],
+		rowKeys = rowKeysOf(record.component, lines.length),
+	): void {
 		const scrollRequest = (record.component as ScrollableWidgetComponent).getScrollRequest?.();
-		const rowKeys = rowKeysOf(record.component, lines.length);
-		const layout = record.transcript === true ? transcriptLayoutOf(record.component) : undefined;
+		const viewport = this.viewportFrame(record);
+		// A document the host scrolls is shown at the host's height; it is never placed by a layout.
+		const layout =
+			record.transcript === true && viewport === undefined ? transcriptLayoutOf(record.component) : undefined;
 		const previewSeq =
 			record.widgetKey !== undefined
 				? (record.component as { previewSeq?(): number | undefined }).previewSeq?.()
@@ -799,13 +842,42 @@ export class EngineCustomUiService {
 			requestId,
 			lines: change ? change.lines : lines,
 			frame: record.frame,
-			...(record.frameDiffs === true ? { stream: `${this.streamId}:${componentId}` } : {}),
+			...(record.frameDiffs === true ? { stream: this.streamOf(componentId) } : {}),
 			...(change && base !== undefined ? { base, splice: change.splice } : {}),
 			...(change?.rowKeys ? { rowKeys: change.rowKeys } : !change && rowKeys ? { rowKeys } : {}),
 			...(layout ? { layout } : {}),
 			...(previewSeq !== undefined && previewSeq > 0 ? { previewSeq } : {}),
 			...(scrollRequest ? { scrollRequest } : {}),
+			...(viewport ? { viewport } : {}),
 		});
+	}
+
+	/** The viewport the host owns for `record`'s component, its request stamped with the host's moves the engine saw. */
+	private viewportFrame(record: ActiveComponent): HostViewportFrame | undefined {
+		const spec = hostViewportOf(record.component);
+		if (spec === undefined) return undefined;
+		const { request, ...rest } = spec;
+		if (request === undefined) return rest;
+		// A request keeps the seq the engine had when it first saw it, so one made before a move it learned of later is
+		// still older than that move, and the host drops it.
+		if (record.requestSeen?.version !== request.version)
+			record.requestSeen = { version: request.version, seen: record.viewportSeq ?? 0 };
+		return { ...rest, request: { ...request, seen: record.requestSeen.seen } };
+	}
+
+	/** Where the host's viewport is, before what the host sent with it is handled. */
+	private syncViewport(record: ActiveComponent, state: HostViewportState | undefined): void {
+		if (state === undefined) return;
+		// A request the component made before this news of the host's move was made without knowing of it.
+		const pending = hostViewportOf(record.component)?.request;
+		if (pending !== undefined && record.requestSeen?.version !== pending.version)
+			record.requestSeen = { version: pending.version, seen: record.viewportSeq ?? 0 };
+		record.viewportSeq = state.seq;
+		try {
+			(record.component as Partial<HostViewportComponent>).onHostViewport?.(state);
+		} catch {
+			// A component that fails to take the host's position keeps its own.
+		}
 	}
 
 	private sendComponentRenderFailure(componentId: string, error: unknown): void {

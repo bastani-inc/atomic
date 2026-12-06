@@ -1,0 +1,3 @@
+### Fixed
+
+- Temporary subagent worktrees no longer query the `origin` remote for its default branch at every launch. Atomic still reads the default branch from `origin/HEAD` first. When `origin/HEAD` isn't set, Atomic queries the remote and reuses its answer until it exits or `origin` points to another URL; a failed query, or a remote that has no branches yet, is tried again at the next launch. A repository without an `origin` remote no longer starts a query at all; `git remote show origin` used to read `origin` as a local path there and start `git-upload-pack` at every launch. To skip the query entirely, set `origin/HEAD` with `git remote set-head origin --auto` ([#7336](https://github.com/bastani-inc/atomic/pull/7336))
