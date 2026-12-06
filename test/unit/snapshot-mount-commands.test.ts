@@ -100,6 +100,7 @@ const TOOLS = [
 	"fsfreeze",
 	"mkfs.xfs",
 	"powershell.exe",
+	"icacls.exe",
 	"hdiutil",
 	"lsof",
 	"fuser",
@@ -532,6 +533,47 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 		const unmountScript = lastScript();
 		assert.ok(unmountScript.includes(`$mp = '${mountPoint.replace(/'/gu, "''")}\\'`), unmountScript);
 		assert.ok(unmountScript.includes("Dismount-DiskImage -ImagePath $img"), unmountScript);
+	});
+
+	test("a worktree's own folder refuses new files and folders for everyone from before its image is mounted there", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("win32");
+		const imagePath = join(dir, "image.vhdx");
+		const mountPoint = join(dir, "wt");
+		const deny = ["icacls.exe", mountPoint, "/deny", "*S-1-1-0:(OI)(CI)(WD,AD)"];
+		const tools = () => calls().map((call) => (call[0] === "powershell.exe" ? ["powershell.exe"] : call));
+
+		await controller.mount({ imagePath, mountPoint, format: "vhdx-ntfs" });
+		assert.deepEqual(tools(), [deny, ["powershell.exe"]], "refused before the image is mounted, and kept");
+
+		// A folder an earlier version mounted at gets it when the worktree is detached.
+		clearCalls();
+		await controller.unmount({ imagePath, mountPoint, format: "vhdx-ntfs" });
+		assert.deepEqual(tools(), [["powershell.exe"], deny]);
+
+		clearCalls();
+		await controller.prepareMountPoint!(mountPoint);
+		assert.deepEqual(tools(), [deny]);
+		assert.equal(
+			calls().some((call) => call[0] === "icacls.exe" && call.includes("/remove:d")),
+			false,
+			"never lifted",
+		);
+	});
+
+	test("a detach Windows refused leaves the folder as it was", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("win32");
+		respond("powershell.exe", { code: 1, stderr: "boom" });
+		await assert.rejects(
+			controller.unmount({ imagePath: join(dir, "image.vhdx"), mountPoint: join(dir, "wt"), format: "vhdx-ntfs" }),
+		);
+		assert.deepEqual(
+			calls().filter((call) => call[0] === "icacls.exe"),
+			[],
+		);
 	});
 
 	test("asks PowerShell whether a folder is mounted, and says it can't tell when PowerShell fails", async () => {
