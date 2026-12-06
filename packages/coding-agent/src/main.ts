@@ -16,6 +16,7 @@ import {
 	setEnvValue,
 	VERSION,
 } from "./config.js";
+import { parseConfigCommand } from "./config-command-parser.ts";
 import type { AgentSession } from "./core/agent-session.js";
 import { isSessionQuitting } from "./core/agent-session-events.ts";
 import type {
@@ -255,6 +256,27 @@ export async function main(argv: string[], options?: MainOptions) {
 	loadShownDeprecationNotices(agentDir);
 	// The interactive engine sends its warnings to the host, which shows them, rather than writing them to its stderr.
 	if (engineEnv.child === "1") deferDeprecationWarnings();
+	// A package command's help or usage mistake, and `config`'s help, usage mistake, or missing terminal, end here,
+	// before any settings file is read or migrated.
+	if (args[0] !== undefined && PACKAGE_COMMAND_NAMES.has(args[0])) {
+		const parsedPackageCommand = parsePackageCommand(args);
+		if (parsedPackageCommand && handlePackageCommandParseOutcome(parsedPackageCommand)) {
+			await exitAfterCommand();
+			return;
+		}
+	}
+	if (args[0] === "config") {
+		const configCommand = parseConfigCommand(args);
+		const interactive = process.stdin.isTTY === true && process.stdout.isTTY === true;
+		if (
+			configCommand &&
+			(configCommand.help || configCommand.invalidOption || configCommand.invalidArgument || !interactive)
+		) {
+			const { handleConfigCommand } = await import("./package-manager-cli.js");
+			await handleConfigCommand(args, { extensionFactories });
+			return;
+		}
+	}
 	// Before the first settings load, so a removed routing setting is not also reported as ignored. When another process
 	// holds the file, its migration below tries again, and the load's "ignored" warning waits for that.
 	removeSavedModelRoutingSettings(cwd, { retryLater: true });

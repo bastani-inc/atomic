@@ -247,6 +247,48 @@ describe("package commands", () => {
 			errorSpy.mockRestore();
 		}
 	});
+	it.each([
+		["list", ["list", "--borked"]],
+		["install", ["install"]],
+		["config", ["config", "--wat"]],
+	])("ends a usage mistake in %s before migrating or writing a settings file", async (_name, args) => {
+		const legacy = `${JSON.stringify({ modelRouting: { enabled: true }, packages: [] }, null, 2)}\n`;
+		writeFileSync(join(agentDir, "settings.json"), legacy);
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		try {
+			await expect(main(args)).resolves.toBeUndefined();
+
+			expect(process.exitCode).toBe(2);
+			expect(readFileSync(join(agentDir, "settings.json"), "utf-8")).toBe(legacy);
+		} finally {
+			errorSpy.mockRestore();
+		}
+	});
+	it("refuses atomic config without a terminal, before reading settings", async () => {
+		const legacy = `${JSON.stringify({ modelRouting: { enabled: true } }, null, 2)}\n`;
+		writeFileSync(join(agentDir, "settings.json"), legacy);
+		const stdin = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+		Object.defineProperty(process.stdin, "isTTY", { value: undefined, configurable: true });
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const writeSpy = vi.spyOn(process.stdout, "write");
+
+		try {
+			await expect(main(["config"])).resolves.toBeUndefined();
+
+			expect(process.exitCode).toBe(1);
+			expect(errorSpy.mock.calls.map(([line]) => String(line)).join("\n")).toContain(
+				"atomic config opens an interactive picker, so it needs a terminal",
+			);
+			expect(writeSpy).not.toHaveBeenCalled();
+			expect(readFileSync(join(agentDir, "settings.json"), "utf-8")).toBe(legacy);
+		} finally {
+			if (stdin) Object.defineProperty(process.stdin, "isTTY", stdin);
+			else delete (process.stdin as { isTTY?: boolean }).isTTY;
+			errorSpy.mockRestore();
+			writeSpy.mockRestore();
+		}
+	});
 	it.each(["install", "remove", "update", "list", "config"])("lists the exit codes in %s --help", async (command) => {
 		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
 

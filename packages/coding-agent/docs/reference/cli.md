@@ -281,7 +281,7 @@ atomic list [--json]             # List installed packages
 atomic config                    # Choose which resources to use
 ```
 
-Use `--local` (`-l`) with `install` or `remove` to change only this project's packages, or with `config` to open project settings first. Package commands ask whether to trust an untrusted project's settings when run in an interactive terminal and the project has settings that require trust. Pass `--approve` (`-a`) to trust them for the command or `--no-approve` (`-na`) to ignore them. `install --local`, `remove --local`, and `config --local` exit `1` if the project is not trusted.
+Use `--local` (`-l`) with `install` or `remove` to change only this project's packages, or with `config` to open project settings first. Package commands ask whether to trust an untrusted project's settings when run in an interactive terminal and the project has settings that require trust. Pass `--approve` (`-a`) to trust them for the command or `--no-approve` (`-na`) to ignore them. `install --local`, `remove --local`, and `config --local` exit `1` if the project is not trusted. `atomic config` opens an interactive picker, so it needs a terminal: without one, it exits `1` and names the settings to edit instead.
 
 ### List packages as JSON
 
@@ -324,7 +324,7 @@ The following table lists the exit codes of `install`, `remove`, `update`, `list
 | Exit | Meaning |
 | --- | --- |
 | `0` | The command succeeded. |
-| `1` | The command failed, or the project isn't trusted for a project-local change. |
+| `1` | The command failed, the project isn't trusted for a project-local change, or `atomic config` has no terminal. |
 | `2` | An option or argument was invalid or missing. Nothing was read or changed. |
 
 ### Update Atomic and packages

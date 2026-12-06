@@ -425,6 +425,15 @@ export async function handleConfigCommand(
 		process.exitCode = PACKAGE_COMMAND_USAGE_EXIT_CODE;
 		return true;
 	}
+	if (process.stdin.isTTY !== true || process.stdout.isTTY !== true) {
+		console.error(
+			chalk.red(
+				`Error: ${APP_NAME} config opens an interactive picker, so it needs a terminal for its input and output. To change which resources load without one, edit the "packages", "extensions", "skills", "prompts", and "themes" settings in ~/${CONFIG_DIR_NAME}/agent/settings.json (or ${CONFIG_DIR_NAME}/settings.json in the project).`,
+			),
+		);
+		process.exitCode = 1;
+		return true;
+	}
 	const cwd = process.cwd();
 	const agentDir = getAgentDir();
 	const { settingsManager, projectTrustWarnings } = await createCommandSettingsManager({
