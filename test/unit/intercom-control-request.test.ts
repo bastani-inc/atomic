@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { chmodSync, mkdirSync } from "node:fs";
 import net from "node:net";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
+import { queryIntercomBroker } from "../../packages/intercom/broker/control.js";
 import {
 	BROKER_CONTROL_TIMEOUT_MS,
 	type ControlReply,
@@ -314,6 +315,18 @@ describe("controlRequest against a real private socket", () => {
 				{ connected: false, denied: "EACCES" },
 			);
 			assert.deepEqual(broker.received, []);
+		},
+	);
+
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"asking the status of a broker whose socket this account may not open fails, instead of reading it as stopped",
+		async () => {
+			const broker = await listen(() => {});
+			chmodSync(broker.path, 0o000);
+			await assert.rejects(
+				queryIntercomBroker(agentDir),
+				/^Error: Can't open the Intercom broker socket .+ \(EACCES\): another account owns it/,
+			);
 		},
 	);
 

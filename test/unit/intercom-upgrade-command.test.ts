@@ -189,6 +189,7 @@ describe("atomic intercom status --json", () => {
 			storage: { digest: "d1", source: "env", url: "postgres://user:secret@db.example/atomic" },
 			multiNode: {
 				status: "on",
+				reason: "2 peers live",
 				adapter: "@bastani/atomic-storage-postgres",
 				prefix: "team_",
 				peers: ["node-b", { url: "postgres://user:secret@db.example/atomic" }],
@@ -209,7 +210,13 @@ describe("atomic intercom status --json", () => {
 			sessions: 1,
 			matchesCurrent: false,
 			source: "env",
-			multiNode: { status: "on", adapter: "@bastani/atomic-storage-postgres", prefix: "team_", peers: ["node-b"] },
+			multiNode: {
+				status: "on",
+				reason: "2 peers live",
+				adapter: "@bastani/atomic-storage-postgres",
+				prefix: "team_",
+				peers: ["node-b"],
+			},
 			multiNodeLine: "on, 1 peer(s)",
 			protocol: { min: 1, max: 2 },
 		});

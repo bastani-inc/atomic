@@ -220,6 +220,20 @@ describe("atomic storage and atomic intercom arguments", () => {
 			[extraStatus.code, extraStatus.err],
 			[2, 'Unexpected argument "now" for "atomic intercom status". Usage: atomic intercom status [--json]'],
 		);
+		const jsonThenExtra = await run((log, error) =>
+			runIntercomCommand(["status", "--json", "extra"], { agentDir, log, error }),
+		);
+		assert.deepEqual(
+			[jsonThenExtra.code, jsonThenExtra.err],
+			[2, 'Unexpected argument "extra" for "atomic intercom status". Usage: atomic intercom status [--json]'],
+		);
+		const unknownWithJson = await run((log, error) =>
+			runIntercomCommand(["bogus", "--json"], { agentDir, log, error }),
+		);
+		assert.deepEqual(
+			[unknownWithJson.code, unknownWithJson.err],
+			[2, 'Unknown intercom command "bogus". Use status, restart, or upgrade; see "atomic intercom --help".'],
+		);
 		const badOption = await run((log, error) => runIntercomCommand(["status", "--bogus"], { agentDir, log, error }));
 		assert.deepEqual(
 			[badOption.code, badOption.err],
