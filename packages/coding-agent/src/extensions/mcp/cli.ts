@@ -412,7 +412,7 @@ export async function runMcpCommand(args: string[], options: McpCommandOptions):
 }
 
 async function runServerCommand(
-	command: string,
+	command: "list" | "login" | "logout",
 	rest: string[],
 	context: {
 		loaded: LoadedMcpConfig;
@@ -516,9 +516,6 @@ async function runServerCommand(
 				await connection.close();
 			}
 		}
-		default:
-			error(`Unknown mcp command "${redactOAuthErrorText(command)}".\n${HELP_HINT}`);
-			return USAGE_EXIT_CODE;
 	}
 }
 

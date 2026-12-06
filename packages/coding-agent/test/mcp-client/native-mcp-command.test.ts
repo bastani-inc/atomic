@@ -91,6 +91,8 @@ describe("pi mcp", () => {
 			expect(result.exitCode, name).toBe(2);
 			expect(result.output, name).toBe("--timeout must be a positive number of seconds.");
 		}
+		const zero = await run(["login", "fixture", "--timeout", "0"], servers);
+		expect(zero).toMatchObject({ exitCode: 2, output: "--timeout must be a positive number of seconds." });
 		const globalWithLocal = await run(["remove", "fixture", "--local"], servers);
 		expect(globalWithLocal.exitCode).toBe(2);
 		expect(globalWithLocal.output).toContain("omit --local");
@@ -253,8 +255,18 @@ describe("pi mcp", () => {
 		}
 	});
 
-	it("reports options as typed", async () => {
+	it("reports options as typed, and exits 2 for an unknown option", async () => {
 		expect((await run(["list", "-l"], servers)).output).toContain("Unknown option -l.");
+		for (const args of [
+			["login", "fixture", "--bogus"],
+			["logout", "fixture", "--bogus"],
+			["remove", "fixture", "--bogus"],
+		]) {
+			const result = await run(args, servers);
+			expect(result.exitCode, args.join(" ")).toBe(2);
+			expect(result.output, args.join(" ")).toContain("Unknown option --bogus.");
+			expect(readConfig(join(result.agentDir, "mcp.json")), args.join(" ")).toEqual({ mcpServers: servers });
+		}
 	});
 
 	it("restricts login and logout to project servers with --local", async () => {
