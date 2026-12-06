@@ -4,6 +4,7 @@ import { describe, test, vi } from "vitest";
 import { SessionManager } from "../src/core/session-manager.js";
 import { MemorySessionStore } from "../src/core/storage/session/memory-session-store.js";
 import {
+	NOTICE_OVERDUE_MS,
 	pendingTaskCompletionIntents,
 	TASK_COMPLETION_MESSAGE_TYPE,
 	TaskCompletionOutbox,
@@ -525,5 +526,52 @@ describe("each session's completion notices keep their order (#7111)", () => {
 		assert.deepEqual(admitted, []);
 
 		await vi.waitFor(() => assert.deepEqual(admitted, ["completion-0"]), { timeout: 5_000 });
+	});
+
+	test("a notice that waits past its deadline is reported overdue once, and reported delivered once when it arrives (#7111)", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+		try {
+			const manager = await SessionManager.create(new MemorySessionStore(), process.cwd());
+			const gate = { open: false };
+			const reports: string[] = [];
+			const outbox = new TaskCompletionOutbox(
+				manager,
+				() => true,
+				async () => undefined,
+				() => {},
+				() => gate.open,
+				() => {},
+				{
+					overdue: (envelope, waitedMs) =>
+						reports.push(`overdue ${envelope.completionId} ${Math.round(waitedMs / 1000)} s`),
+					recovered: (envelope, waitedMs) =>
+						reports.push(`delivered ${envelope.completionId} ${Math.round(waitedMs / 1000)} s`),
+				},
+			);
+			outbox.record(OWNER, receipt(0), "command");
+			await outbox.flush();
+			vi.advanceTimersByTime(NOTICE_OVERDUE_MS - 1_000);
+			outbox.record(OWNER, receipt(1), "command");
+			await outbox.flush();
+			assert.deepEqual(reports, [], "nothing is overdue before its deadline");
+
+			vi.advanceTimersByTime(1_000);
+			assert.deepEqual(reports, ["overdue completion-0 60 s"]);
+			vi.advanceTimersByTime(NOTICE_OVERDUE_MS);
+			assert.deepEqual(
+				reports,
+				["overdue completion-0 60 s", "overdue completion-1 60 s"],
+				"each notice is reported once",
+			);
+
+			vi.advanceTimersByTime(4_000);
+			gate.open = true;
+			await outbox.flush();
+			assert.deepEqual(reports.slice(2).sort(), ["delivered completion-0 124 s", "delivered completion-1 65 s"]);
+			vi.advanceTimersByTime(NOTICE_OVERDUE_MS * 2);
+			assert.equal(reports.length, 4, "a delivered notice is not reported again");
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

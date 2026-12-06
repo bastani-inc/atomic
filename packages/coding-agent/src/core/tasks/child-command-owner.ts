@@ -271,6 +271,12 @@ export function keptChildNoticeCount(host: AgentTaskHost, childId: string): numb
 	return routesByHost.get(host)?.keptCount(childId) ?? 0;
 }
 
+/** The agent name of the running subagent whose session is `childId`, when `host`'s owner runs it. */
+export function runningSubagentName(host: AgentTaskHost, childId: string): string | undefined {
+	const taskId = runningSubagentTask(host, childId);
+	return taskId === undefined ? undefined : host.taskRecords(new Set([taskId]))[0]?.agentName;
+}
+
 /**
  * The running task in `host`'s owner whose session is `childId`: the subagent whose shells it launches. A finished
  * subagent has none, since its owner accepts a task's children only while it runs.

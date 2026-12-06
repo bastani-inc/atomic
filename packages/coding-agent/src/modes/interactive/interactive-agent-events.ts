@@ -2,6 +2,7 @@ import { APP_NAME, detectInstallChangeAsync, isBunBinary, VERSION } from "../../
 import { sessionCloseReason } from "../../core/agent-session-events.ts";
 import { createCacheMissModelSource, detectCacheMiss, formatCacheMissNotice } from "../../core/cache-stats.ts";
 import { chatReceipt } from "../../core/chat-receipts.js";
+import { reportDebugAsync } from "../../core/debug.ts";
 import { createCustomMessage } from "../../core/messages.ts";
 import { normalizeModelFailureSignal } from "../../core/model-fallback-failures.ts";
 import { formatModelLabel } from "../../core/model-label.ts";
@@ -24,6 +25,7 @@ import { mountIdleStatus } from "./components/idle-status.ts";
 import { retryCancelHint, retryWaitFromEvent, retryWaitMessage } from "./components/retry-status-line.ts";
 import { toolResultGroupState } from "./components/tool-group-tracker.ts";
 import { compactionMeta, runInProgress, type WorkingRunSnapshot } from "./components/working-run-meter.ts";
+import { DELIVERY_OVERDUE_STATUS_KEY, DeliveryOverdueStatus } from "./delivery-overdue-status.ts";
 import { appendNewChildrenBeforeAttachedChild } from "./interactive-child-ordering.ts";
 import { endHeldWorkingRow, holdWorkingRowBetweenTurns } from "./interactive-extension-runtime.ts";
 import { type EventStartup, eventStartupScope } from "./interactive-initial-session-binding.ts";
@@ -77,6 +79,21 @@ const pendingRateLimitCards = new WeakMap<
 	InteractiveModeBase,
 	{ card: AssistantMessageComponent; message: Extract<Message, { role: "assistant" }> }
 >();
+
+const deliveryOverdueStatuses = new WeakMap<InteractiveModeBase, DeliveryOverdueStatus>();
+
+/** The footer line for this chat's overdue notices. */
+function deliveryOverdueStatus(mode: InteractiveModeBase): DeliveryOverdueStatus {
+	let status = deliveryOverdueStatuses.get(mode);
+	if (status === undefined) {
+		status = new DeliveryOverdueStatus(
+			(text) => mode.setExtensionStatus(DELIVERY_OVERDUE_STATUS_KEY, text),
+			(message) => reportDebugAsync("engine", "delivery-recovered", { message }),
+		);
+		deliveryOverdueStatuses.set(mode, status);
+	}
+	return status;
+}
 
 function clearPendingRateLimitCard(mode: InteractiveModeBase): void {
 	const pending = pendingRateLimitCards.get(mode);
@@ -877,6 +894,14 @@ async function handleAgentEvent(this: InteractiveModeBase, event: StartupEvent, 
 			break;
 		}
 
+		case "delivery_overdue": {
+			deliveryOverdueStatus(this).overdue(event);
+			break;
+		}
+		case "delivery_recovered": {
+			deliveryOverdueStatus(this).recovered(event);
+			break;
+		}
 		case "session_storage_reconnect": {
 			const message = formatAppendRecoveryNotice(event);
 			if (event.state === "waiting") this.showWarning(message);
