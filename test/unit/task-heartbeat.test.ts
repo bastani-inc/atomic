@@ -937,6 +937,7 @@ test("a report from one running subagent re-reads only that subagent's activity,
 		stringify.mockRestore();
 	}
 });
+
 test.runIf(process.platform !== "win32")(
 	"a heartbeat after a slow output check is decided when the check ends, so the next one keeps its cadence",
 	async () => {

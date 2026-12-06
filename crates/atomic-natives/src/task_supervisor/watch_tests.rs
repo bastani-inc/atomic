@@ -308,3 +308,35 @@ fn a_remembered_next_eviction_is_what_reading_the_finished_tasks_finds_7133() {
 	assert!(found > 500, "the walk had finished tasks to evict ({found} steps)");
 	assert_eq!(most, FINISHED_TASK_HOLD_LIMIT, "held tasks piled up to the hold limit");
 }
+
+/// The code a refused call fails with, if it fails.
+fn refusal<T>(result: Door<T>) -> Option<String> {
+	result.err().map(|failure| failure.code)
+}
+
+#[test]
+fn a_forged_stale_or_disposed_lease_is_refused_by_the_news_check_as_by_a_drain_7133() {
+	let actor = Actor::new();
+	let mine = owner(&actor, "mine");
+	let other = owner(&actor, "other");
+	let (watch, _) = actor.watch(&mine, None).unwrap();
+	let (theirs, _) = actor.watch(&other, None).unwrap();
+	admit(&actor, &other, "theirs");
+	// One owner's capability with another owner's watcher learns nothing about that watcher.
+	let forged = SubscriptionLease { cap: watch.cap.clone(), index: theirs.index };
+	assert_eq!(refusal(actor.changed(&forged)).as_deref(), Some("OwnerClosed"));
+	assert_eq!(refusal(actor.changed(&forged)), refusal(actor.drain(&forged)));
+	// A capability of another generation of the owner.
+	let stale = SubscriptionLease {
+		cap: Cap { generation: watch.cap.generation + 1, ..watch.cap.clone() },
+		index: watch.index,
+	};
+	assert_eq!(refusal(actor.changed(&stale)).as_deref(), Some("StaleGeneration"));
+	assert_eq!(refusal(actor.changed(&stale)), refusal(actor.drain(&stale)));
+	// A watcher its host disposed.
+	actor.dispose_subscription(&watch);
+	assert_eq!(refusal(actor.changed(&watch)).as_deref(), Some("OwnerClosed"));
+	assert_eq!(refusal(actor.changed(&watch)), refusal(actor.drain(&watch)));
+	// The other owner's own watcher still sees its news.
+	assert!(actor.changed(&theirs).unwrap());
+}
