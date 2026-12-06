@@ -368,6 +368,12 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 			"Note: commands run without the aliases, functions and PATH from your shell's startup files because this session has closed. To fix this, see https://docs.bastani.ai/shell-aliases#troubleshooting.",
 		]);
 		assert.deepEqual(again, [undefined, undefined, undefined]);
+		// Once per shell, as for a load that fails: the PowerShell tool's first command gets its own note.
+		assert.match(
+			(await closed.prepare("powershell", undefined))?.notice ?? "",
+			/your PowerShell profile because this session has closed\./,
+		);
+		assert.equal(await closed.prepare("powershell", undefined), undefined);
 		await withSh.dispose();
 		await missingShell.dispose();
 	});

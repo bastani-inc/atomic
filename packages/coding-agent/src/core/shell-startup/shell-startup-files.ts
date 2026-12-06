@@ -545,8 +545,8 @@ export class ShellStartupFiles {
 	private readonly entries = new Map<string, Entry>();
 	private readonly loading = new Set<AbortController>();
 	private disposed = false;
-	/** Whether a command already said why it ran without the startup files though loading was on. */
-	private skipNoted = false;
+	/** The tools whose commands already said why they ran without the startup files though loading was on. */
+	private readonly skipNoted = new Set<"bash" | "powershell">();
 	private readonly options: ShellStartupFilesOptions;
 
 	constructor(options: ShellStartupFilesOptions) {
@@ -556,7 +556,7 @@ export class ShellStartupFiles {
 	/**
 	 * What a command run by the `bash` or `powershell` tool (or `!` and `!!`) gets: undefined when the setting is off or
 	 * `signal` aborts while the load runs. A command that runs without the startup files while loading is on gets a note
-	 * saying why, once per session.
+	 * saying why, once per session for each shell.
 	 */
 	async prepare(
 		tool: "bash" | "powershell",
@@ -654,10 +654,13 @@ export class ShellStartupFiles {
 		return this.disposed || this.options.closed?.() === true;
 	}
 
-	/** The one note for a command that runs without the startup files though loading is on; later ones get none. */
+	/**
+	 * The one note, per shell, for a command that runs without the startup files though loading is on; later ones get
+	 * none.
+	 */
 	private skipped(tool: "bash" | "powershell", reason: string): CommandShellSetup | undefined {
-		if (this.skipNoted) return undefined;
-		this.skipNoted = true;
+		if (this.skipNoted.has(tool)) return undefined;
+		this.skipNoted.add(tool);
 		const label = tool === "powershell" ? "PowerShell profile" : "shell's startup files";
 		return {
 			notice: `Note: commands run without the aliases, functions and PATH from your ${label} because ${reason}. To fix this, see ${TROUBLESHOOTING_URL}.`,
