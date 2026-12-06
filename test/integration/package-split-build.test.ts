@@ -402,6 +402,16 @@ test(
 			module,
 			compiled.replace(/^\/\/# sourceMappingURL=.*$/m, 'export const unusedNameProbe = "kept";\n$&'),
 		);
+		// A module the CLI loads imports the name and exports it again: it forwards the name, and declares nothing.
+		fs.writeFileSync(
+			join(build, "dist", "utils", "paths-forwarder.js"),
+			'import { unusedNameProbe } from "./paths.js";\nexport { unusedNameProbe };\n',
+		);
+		const cli = join(build, "dist", "cli.js");
+		fs.writeFileSync(
+			cli,
+			fs.readFileSync(cli, "utf8").replace(/^(#!.*\n)?/, '$1import "./utils/paths-forwarder.js";\n'),
+		);
 		// Every release that imported the file (0.10.4-alpha.2 and 0.10.4) recorded the same names: its name says them.
 		const recorded = "dist/_shared/p0-cli-GUFK7TPN.js";
 		for (const version of ["0.10.4-alpha.2", "0.10.4"]) {

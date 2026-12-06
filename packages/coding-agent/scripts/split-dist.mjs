@@ -577,13 +577,22 @@ const releasedSharedStems = new Set(
 // it, such as `__toESM(require_ignore())` for `__toESM(require_ignore(), 1)`.
 for (const path of bundledVisited) restoreCompiled(path);
 
-/** The names compiled module `source` declares and exports itself: not those of an `export ... from` or `export *`. */
+/**
+ * The names compiled module `source` declares and exports itself: not a binding it imports and exports again, nor those
+ * of an `export ... from` or `export *`.
+ */
 const declaredExports = (source) => {
+	const { body } = parse(source, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true });
+	const imported = new Set(
+		body.flatMap((node) => (node.type === "ImportDeclaration" ? node.specifiers.map(({ local }) => local.name) : [])),
+	);
 	const names = [];
-	for (const node of parse(source, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true }).body) {
+	for (const node of body) {
 		if (node.type !== "ExportNamedDeclaration" || node.source) continue;
-		for (const { exported } of node.specifiers)
+		for (const { local, exported } of node.specifiers) {
+			if (imported.has(local.name)) continue;
 			names.push(exported.type === "Identifier" ? exported.name : String(exported.value));
+		}
 		if (node.declaration?.type === "VariableDeclaration") {
 			for (const { id } of node.declaration.declarations) if (id.type === "Identifier") names.push(id.name);
 		} else if (node.declaration?.id) names.push(node.declaration.id.name);
