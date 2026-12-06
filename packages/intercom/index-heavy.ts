@@ -88,7 +88,7 @@ import { registerSubagentRelay } from "./subagent-relay.js";
 import { ForegroundDetachHandoff, handleForegroundInboundDelivery } from "./foreground-detach-handoff.js";
 import { routeIncomingReply } from "./reply-routing.js";
 import { routePeerDisconnect, type PeerDisconnectNotice } from "./peer-disconnect-routing.js";
-import { INBOUND_FLUSH_DELAY_MS, INBOUND_IDLE_RETRY_MS, type InboundMessageEntry, buildPresenceIdentity, formatAttachments, readChildOrchestratorMetadata, toError } from "./intercom-utils.js";
+import { BUSY_SESSION_WAIT_BOUND_MS, INBOUND_FLUSH_DELAY_MS, INBOUND_IDLE_RETRY_MS, type InboundMessageEntry, buildPresenceIdentity, formatAttachments, readChildOrchestratorMetadata, toError } from "./intercom-utils.js";
 import { boundReceivedMessage, receivedMessageExceedsBound } from "./received-message-bound.js";
 import { readSubagentMessageSource } from "./source-ownership.js";
 import {
@@ -762,7 +762,10 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
       return;
     }
     if (!isIdle) {
-      scheduleInboundFlush(INBOUND_IDLE_RETRY_MS);
+      // A main session that stays busy may never be idle: what has waited the bound goes in as one follow-up.
+      const waited = pendingIdleMessages.takeQueuedBy(Date.now() - BUSY_SESSION_WAIT_BOUND_MS);
+      if (waited.length > 0) await deliverToBusySession(waited, ctx, generation);
+      if (pendingIdleMessages.size > 0) scheduleInboundFlush(INBOUND_IDLE_RETRY_MS);
       return;
     }
 
@@ -772,6 +775,27 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     const messages = entries.map(buildIncomingCustomMessage);
     await retryStableDelivery({
       deliver: () => typeof atomic.sendMessages === "function" ? Promise.resolve(atomic.sendMessages(messages, { triggerTurn: batch.triggerTurn })) : Promise.all(messages.map((message, index) => atomic.sendMessage(message, batch.sendOptions[index]))).then(() => {}),
+      isCurrent: () => Boolean(getLiveContext(ctx, generation)),
+    }).catch(() => {});
+  }
+  /**
+   * Delivers messages a busy main session kept waiting past {@link BUSY_SESSION_WAIT_BOUND_MS} as one follow-up: saved as
+   * cards while the session works, and read after its current answer, as completion notices are.
+   */
+  async function deliverToBusySession(entries: InboundMessageEntry[], ctx: ExtensionContext, generation: number): Promise<void> {
+    const batch = planIdleBatch(entries);
+    if (batch.replyContext) replyTracker.queueTurnContext({ from: batch.replyContext.from, message: batch.replyContext.message, receivedAt: Date.now() });
+    const messages = entries.map(buildIncomingCustomMessage);
+    const options = {
+      triggerTurn: batch.triggerTurn,
+      deliverAs: "followUp",
+      persistWhenStreaming: true,
+      stageAdmissionKeys: entries.map((entry) => `intercom:${entry.message.id}`),
+    } as const;
+    await retryStableDelivery({
+      deliver: () => typeof atomic.sendMessages === "function"
+        ? Promise.resolve(atomic.sendMessages(messages, options))
+        : Promise.all(entries.map((entry) => sendIncomingMessage(entry, "followUp", generation, false))).then(() => {}),
       isCurrent: () => Boolean(getLiveContext(ctx, generation)),
     }).catch(() => {});
   }
