@@ -132,11 +132,15 @@ export type AgentSessionEvent =
 			taskId: TaskId;
 			resources: readonly ResourceFailure[];
 	  }
-	/** A worktree snapshot was saved. */
+	/**
+	 * A worktree snapshot was saved. `notice` is the line to show the user, when there is one: once per session, a
+	 * warning that the disk holding the worktree image is running out of room.
+	 */
 	| {
 			type: "snapshot_saved";
 			reason: import("./snapshots/types.js").SnapshotSaveReason;
 			report: Extract<import("./snapshots/types.js").SnapshotSaveReport, { saved: true }>;
+			notice?: string;
 	  }
 	/**
 	 * A worktree snapshot was not saved; the turn itself is unaffected. A turn-end failure is reported once per error

@@ -22,6 +22,7 @@ import { dataObjectKey, type SnapshotObjectStore, sha256Bytes } from "../snapsho
 import { readBdiffHeader } from "./bdiff-chunks.js";
 import { compressFileZstd, decompressFileZstd, sha256FileStreaming } from "./compression.js";
 import {
+	assertImageHostRoom,
 	type BackingFileStatStamp,
 	cloneImageReflinkOrCopy,
 	createDefaultMountController,
@@ -786,6 +787,7 @@ export async function buildAndUploadSnapshotBase(
 				});
 			}
 			const mountPoint = join(workDir, "mnt");
+			await assertImageHostRoom(workDir, options.imageSizeBytes);
 			await controller.createImage({
 				imagePath,
 				sizeBytes: options.imageSizeBytes,

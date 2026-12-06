@@ -270,6 +270,17 @@ export interface SnapshotMountController {
 	isMounted?(mountPoint: string, expectedImagePath?: string): Promise<boolean>;
 	/** Returns the actual backing image path (or device) currently mounted at `mountPoint`, or `undefined` if not mounted. */
 	mountedImagePath?(mountPoint: string): Promise<string | undefined>;
+	/**
+	 * Checks the file system in an image copy that nothing writes (`path`, or the read-only `fd` from `checkpoint`)
+	 * before a save publishes it, and throws to refuse the save. `imagePath` is the live image the copy was taken from.
+	 */
+	checkImage?(options: {
+		readonly path?: string;
+		readonly fd?: number;
+		readonly imagePath: string;
+		readonly format: WorktreeImageFormat;
+		readonly signal?: AbortSignal;
+	}): Promise<void>;
 }
 
 /** Content-addressed prepared repository base metadata stored at `bases/<baseId>.json`. */
@@ -403,6 +414,15 @@ export interface BlockdiffImageManifestV3 {
 	readonly blobs: readonly string[];
 }
 
+/** Free space on the disk that holds a worktree image, and the space the image may still take there. */
+export interface SnapshotImageDiskSpace {
+	/** The folder measured: the nearest existing folder at or above the image's folder. */
+	readonly dir: string;
+	readonly freeBytes: number;
+	/** What the image can still take as it fills (its full size less what it already holds), plus 1 GiB spare. */
+	readonly neededBytes: number;
+}
+
 export type SnapshotSaveReport =
 	| {
 			readonly saved: true;
@@ -423,6 +443,11 @@ export type SnapshotSaveReport =
 			readonly attestation?: unknown;
 			readonly omitted: readonly SnapshotOmission[];
 			readonly notPreserved: readonly SnapshotNotPreserved[];
+			/**
+			 * Present when the disk holding the worktree image has less free space than the image may still take:
+			 * when that disk fills, the worktree's writes fail and Atomic stops saving it.
+			 */
+			readonly lowDiskSpace?: SnapshotImageDiskSpace;
 			readonly ms: number;
 	  }
 	| {

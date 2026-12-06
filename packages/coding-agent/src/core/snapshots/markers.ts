@@ -350,6 +350,7 @@ export async function sweepStaleImageTempFiles(dirs: readonly string[]): Promise
 			".atomic-copy-probe-",
 			".atomic-logclean-",
 			".atomic-marker-",
+			".atomic-fscheck-",
 		]) {
 			await sweepStalePidTempEntries(dir, prefix);
 		}
