@@ -105,9 +105,23 @@ Shell backgrounding follows three key rules:
 
 To start a dev server, file watcher, or tunnel without waiting, pass `wait: { kind: "background" }`. It runs with no time limit until you stop it with `kill` or `/tasks`, it exits on its own, or the session ends. Pass `heartbeatMs: 0` if you don't want periodic heartbeat check-ins. When the session closes or Atomic exits, background servers stop with their child processes and don't restart automatically on resume.
 
-### Concurrent shell limit
+### Shell command slots
 
-A session runs at most **64** shell commands concurrently, including shells started by its subagents. Commands that are stopping don't count toward the cap. At the limit, Atomic refuses new commands until an existing command finishes or stops.
+Atomic runs a limited number of shell commands at once, counting every session's and every subagent's shells together. A command you launch while all slots are taken waits in a queue and starts by itself when a running command ends. Atomic never stops a running command to make room, and commands that are stopping don't hold a slot.
+
+A queued command works like any other shell task:
+
+- It has its task ID at once, and the tool result says why it waits, for example `Command is queued (task task-1-0-7): 320 shell commands are running, the most Atomic runs at once (sized for this machine; tasks.maxShellCommands changes it).`
+- `bash({ action: "wait", id })` waits for it to start and finish, and `kill({ id })` removes it from the queue without running it.
+- Its `timeout` counts from when it starts, not from when you launched it.
+- `/tasks` lists it as **Queued**.
+
+Slots are shared fairly:
+
+- **Limit.** By default Atomic runs four commands per CPU, at least 32, within the system's open-file and process limits. To set the limit yourself, set [`tasks.maxShellCommands`](/settings#tasks).
+- **Share per session.** One session, or one subagent, runs at most half of the limit at once by default, so dev servers and watchers that never end can't hold every slot. To change the share, set [`tasks.maxShellCommandsPerSession`](/settings#tasks).
+- **Order.** Freed slots go to waiting sessions in turn, and each session's commands start in the order it launched them.
+- **Queue size.** A session queues at most 1,024 commands. A launch past that fails with a message that says how to free room.
 
 ### Shells started by subagents
 

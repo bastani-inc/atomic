@@ -10,7 +10,7 @@ import { OutputAccumulator, type OutputAccumulatorOptions } from "./output-accum
 import { completeUtf8PrefixLength } from "./persisted-output-file.ts";
 import { createPowerShellClixmlDecoder } from "./powershell-clixml.ts";
 import { startShellDeadline } from "./shell-deadline.ts";
-import { EMPTY_OUTPUT_TEXT, TaskToolError, waitResultTail } from "./shell-task-status.ts";
+import { type CommandQueuedPlace, EMPTY_OUTPUT_TEXT, TaskToolError, waitResultTail } from "./shell-task-status.ts";
 import { normalizeWaitPolicy } from "./wait-args.js";
 
 const NATIVE_PACKAGE = "@bastani/atomic-natives";
@@ -120,6 +120,8 @@ export interface SupervisedCommandResult {
 	exitCode: number | null;
 	observation?: WaitOutcome;
 	endedProcesses?: EndedProcesses;
+	/** The command yielded while it still waits for a free shell-command slot. */
+	queued?: CommandQueuedPlace;
 }
 
 // Bind progress to the task capability, not a tool instance or replaceable session binding.
@@ -187,6 +189,7 @@ export async function waitForSupervisedCommand(
 		if (observed.value.kind === "yielded" && BigInt(nextOffset) > BigInt(yieldedOutputOffsets.get(task) ?? "0"))
 			yieldedOutputOffsets.set(task, nextOffset);
 		const terminal = observed.value.kind === "settled" ? observed.value.result : undefined;
+		const queued = observed.value.kind === "yielded" ? context.supervisor.commandSlotPlace(task) : undefined;
 		// A command its timeout stopped did not finish: the wait that sees it reports an error (#4639).
 		const timedOut = terminal?.kind === "cancelled" && terminal.cause === "execution-timeout";
 		return {
@@ -203,11 +206,13 @@ export async function waitForSupervisedCommand(
 						observation: observed.value,
 						truncated: snapshot.truncation.truncated,
 						fullOutputPath: snapshot.truncation.truncated ? snapshot.fullOutputPath : undefined,
+						...(queued ? { queued } : {}),
 					})}`,
 				},
 			],
 			details: {
 				observation: observed.value,
+				...(queued ? { queued } : {}),
 				...(terminal && "exitCode" in terminal ? { exitCode: terminal.exitCode } : {}),
 				...(snapshot.truncation.truncated
 					? { truncation: snapshot.truncation, fullOutputPath: snapshot.fullOutputPath }
@@ -288,7 +293,7 @@ export async function executeSupervisedCommand(
 	);
 	if (!started.ok)
 		throw new Error(
-			// The refusal at the live-command limit is written for the reader as it is.
+			// The refusal of a session's full command queue is written for the reader as it is.
 			started.error.code === "CapacityExhausted"
 				? started.error.message
 				: `${started.error.code}: ${started.error.message}`,
@@ -332,7 +337,8 @@ export async function executeSupervisedCommand(
 			await drain();
 			// A notice for a restart that could not be saved never keeps the task id from the model: the command goes on.
 			await context.onCommandBackground?.(context.supervisor.taskReference(task).taskId).catch(() => {});
-			return { exitCode: null, observation: result.value };
+			const queued = context.supervisor.commandSlotPlace(task);
+			return { exitCode: null, observation: result.value, ...(queued ? { queued } : {}) };
 		}
 		while (await drain()) {
 			/* Terminal output is finite; no live producer extends this drain. */

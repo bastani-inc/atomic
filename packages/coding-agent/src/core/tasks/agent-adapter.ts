@@ -124,6 +124,7 @@ export class AgentTaskHost {
 			onTaskCleanupQuarantined: (ref, resources) => this.binding.onTaskCleanupQuarantined?.(ref, resources),
 			defaultHeartbeatMs: () =>
 				this.binding.heartbeat ? defaultTaskHeartbeatMs(this.binding.heartbeat) : undefined,
+			commandSlots: () => this.binding.commandSlots?.(),
 			createRunner: (context, intent) => {
 				const handoff = runners.getStore();
 				const runner = handoff?.factory;

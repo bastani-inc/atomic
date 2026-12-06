@@ -15,6 +15,7 @@ import type { ToolRenderResultOptions } from "../extensions/types.ts";
 import type { CancelReceipt, WaitOutcome } from "../tasks/contracts.js";
 import { getTextOutput, invalidArgText, linkPath, str } from "./render-utils.ts";
 import {
+	type CommandQueuedPlace,
 	cancelReceiptStatus,
 	cleanupFailureSummary,
 	EMPTY_OUTPUT_TEXT,
@@ -80,6 +81,7 @@ export interface ShellWaitResultView {
 		observation?: WaitOutcome;
 		truncation?: TruncationResult;
 		fullOutputPath?: string;
+		queued?: CommandQueuedPlace;
 	};
 }
 
@@ -113,11 +115,17 @@ export function rebuildShellWaitResult(
 	if (!observation) return false;
 	const truncation = result.details?.truncation;
 	const fullOutputPath = result.details?.fullOutputPath;
-	const tail = waitResultTail({ observation, truncated: truncation?.truncated === true, fullOutputPath });
+	const queued = result.details?.queued;
+	const tail = waitResultTail({
+		observation,
+		truncated: truncation?.truncated === true,
+		fullOutputPath,
+		...(queued ? { queued } : {}),
+	});
 	const output = (text.endsWith(tail) ? text.slice(0, -tail.length) : text).trim();
 	const hasOutput = output !== "" && output !== EMPTY_OUTPUT_TEXT;
 	component.clear();
-	component.addChild(new Text(statusLine(waitStatus(observation, hasOutput)), 0, 0));
+	component.addChild(new Text(statusLine(waitStatus(observation, hasOutput, queued)), 0, 0));
 	if (hasOutput) addShellOutputPreview(component, output, options.expanded);
 	else component.addChild(new Text(theme.fg("dim", EMPTY_OUTPUT_TEXT), 0, 0));
 	const notes = [
