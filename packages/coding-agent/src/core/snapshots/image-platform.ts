@@ -3819,7 +3819,8 @@ export interface QuiescedImageOutcome<T> {
  *   `no-quick-copy` before anything is paused or detached.
  * - Otherwise (macOS, Windows): detaches, diffs, and mounts again. A VHDX image on a volume that block-clones
  *   (Windows ReFS, Dev Drive) is cloned right after the detach and mounted again before the diff, which reads
- *   the clone; the clone is deleted when `fn` ends or the mount fails.
+ *   the clone; the clone is deleted when `fn` ends or the mount fails. A clone that fails for any other reason
+ *   than the volume being unable to clone mounts the worktree again and saves nothing.
  *
  * A save that keeps the worktree mounted and detaches it returns only once the worktree is mounted
  * again; if that fails, it throws a `not-mounted` error that says the folder is not the worktree and
@@ -3903,7 +3904,12 @@ export async function withQuiescedImage<T>(
 	const { cleanImageStamp, forcedWhileInUse, bareFolder } = detached;
 	// Where the image's volume block-clones (Windows ReFS, Dev Drive), the worktree is away only while the save detaches it,
 	// clones its image and mounts it again; the clone is diffed after. Elsewhere it stays detached for the whole diff.
-	const clonePath = await cloneDetachedImage(context);
+	let clonePath: string | undefined;
+	try {
+		clonePath = await cloneDetachedImage(context);
+	} catch (error) {
+		throw await remountAfterFailedRelease(controller, context, cloneRefusal(context, error), { bareFolder });
+	}
 	if (clonePath !== undefined) {
 		let writtenWhileDetached: SnapshotWrittenWhileDetached | undefined;
 		try {
@@ -3953,11 +3959,11 @@ export async function withQuiescedImage<T>(
  * Block-clones a VHDX image a save has detached into a new file beside it, where the image's volume shares blocks
  * between files (Windows ReFS and Dev Drive), so the save can mount the worktree again before it diffs the clone, as
  * Hyper-V block-clones VHDX files on ReFS. The clone takes milliseconds: it shares the image's whole clusters, and a
- * VHDX file (a whole number of MiB long) has no partial last cluster to copy. The native call refuses while anything
- * has the image open for writing: a clone of an attached VHDX doesn't attach once restored.
- * `undefined`, with nothing left behind, where the volume can't (NTFS) or the clone fails: the save then diffs the
- * detached image itself. A save killed before it deletes its clone leaves it under an `.atomic-checkpoint-` name, which
- * the next save or restore removes.
+ * VHDX file (a whole number of MiB long) has no partial last cluster to copy. `undefined`, with nothing created, where
+ * the volume or its file system can't clone (NTFS): the save then reads the detached image itself, as before. Throws
+ * the native error otherwise, such as `IN_USE` while another program has the image open for writing; the save then
+ * refuses (see {@link cloneRefusal}), since the image may change while it is read. A save killed before it deletes its
+ * clone leaves it under an `.atomic-checkpoint-` name, which the next save or restore removes.
  */
 async function cloneDetachedImage(context: SnapshotCheckpointContext): Promise<string | undefined> {
 	if (context.format !== "vhdx-ntfs") return undefined;
@@ -3966,12 +3972,34 @@ async function cloneDetachedImage(context: SnapshotCheckpointContext): Promise<s
 		`.atomic-checkpoint-${await tempOwnerName()}-${randomUUID()}.vhdx`,
 	);
 	try {
-		if (await loadNativeBlockdiff().blockdiffCloneFile(context.imagePath, clonePath)) return clonePath;
-	} catch {
-		// The native call removes a partial clone; this is for a clone it couldn't remove.
-		await unlink(clonePath).catch(() => {});
+		return (await loadNativeBlockdiff().blockdiffCloneFile(context.imagePath, clonePath)) ? clonePath : undefined;
+	} catch (error) {
+		// Another operating system has no block clone; the native call removes a clone it created and couldn't finish.
+		if ((error as { code?: unknown } | undefined)?.code === "UNSUPPORTED") return undefined;
+		throw error;
 	}
-	return undefined;
+}
+
+/** The refusal for a save whose block clone of the detached worktree image failed: nothing is saved. */
+function cloneRefusal(context: SnapshotCheckpointContext, error: unknown): SnapshotError {
+	const detail = error instanceof Error ? error.message : String(error);
+	if ((error as { code?: unknown } | undefined)?.code === "IN_USE") {
+		return new SnapshotError({
+			code: "busy",
+			message:
+				`Nothing was saved: another program had the worktree image "${context.imagePath}" open for writing while ` +
+				"the save had the worktree detached, so the image could change while it was read. Close the program that " +
+				"opens the image, such as a backup or sync tool, then save again.",
+			retryable: true,
+			cause: error,
+		});
+	}
+	return new SnapshotError({
+		code: "io",
+		message: `Nothing was saved: block-cloning the detached worktree image "${context.imagePath}" failed (${detail}).`,
+		retryable: false,
+		cause: error,
+	});
 }
 
 /** The command that mounts the worktree's own image at its folder again. */

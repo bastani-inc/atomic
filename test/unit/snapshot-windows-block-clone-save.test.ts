@@ -24,28 +24,37 @@ import {
 
 /**
  * The volume that holds the image, at the native boundary: where it can block-clone (ReFS, Dev Drive) a clone is a new
- * file with the source's bytes; NTFS can't; a clone can also fail part way and leave a partial file.
+ * file with the source's bytes; NTFS can't; another program can have the image open for writing; a clone can fail; and
+ * a file can already be at the clone's name, which the call must not create over.
  */
 const volume = vi.hoisted(() => ({
-	can: "clone" as "clone" | "not" | "fail-part-way",
+	can: "clone" as "clone" | "not" | "in-use" | "fail" | "name-taken",
 	clones: [] as { readonly source: string; readonly destination: string }[],
 }));
 
 vi.mock("../../packages/coding-agent/src/core/snapshots/native-blockdiff.js", async (importOriginal) => {
 	const real =
 		await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/native-blockdiff.js")>();
+	const nativeError = (code: string, message: string) => Object.assign(new Error(message), { code });
 	return {
 		...real,
 		loadNativeBlockdiff: () => ({
 			blockdiffCloneFile: async (source: string, destination: string) => {
 				volume.clones.push({ source, destination });
-				if (volume.can === "not") return false;
-				if (volume.can === "fail-part-way") {
-					writeFileSync(destination, "part", { flag: "wx" });
-					throw Object.assign(new Error("block-clone failed"), { code: "IO" });
+				switch (volume.can) {
+					case "not":
+						return false;
+					case "in-use":
+						throw nativeError("IN_USE", "In use: another program has the image open for writing");
+					case "fail":
+						throw nativeError("IO", "block-clone failed: The request could not be performed (os error 1117)");
+					case "name-taken":
+						writeFileSync(destination, "a file that was already there");
+						throw nativeError("IO", "create failed: The file exists. (os error 80)");
+					case "clone":
+						copyFileSync(source, destination, fsConstants.COPYFILE_EXCL);
+						return true;
 				}
-				copyFileSync(source, destination, fsConstants.COPYFILE_EXCL);
-				return true;
 			},
 		}),
 	};
@@ -157,15 +166,32 @@ describe("a Windows save that detaches the worktree", () => {
 		assert.deepEqual(w.leftovers(), []);
 	});
 
-	test("when the clone fails part way, diffs the detached image instead and leaves no partial clone", async () => {
-		volume.can = "fail-part-way";
+	for (const [can, code] of [
+		["in-use", "busy"],
+		["fail", "io"],
+	] as const) {
+		test(`when the clone fails (${can}), saves nothing, mounts the worktree again, and never reads the image`, async () => {
+			volume.can = can;
+			const w = windowsWorktree();
+
+			await assert.rejects(withQuiescedImage(w.controller, w.context, keepMounted, w.diff), (error: unknown) => {
+				assert.ok(error instanceof SnapshotError);
+				assert.equal(error.code, code);
+				assert.match(error.message, /^Nothing was saved: /u);
+				return true;
+			});
+			assert.deepEqual(w.steps, ["detach", "mount"]);
+			assert.equal(w.isMounted(), true);
+		});
+	}
+
+	test("leaves a file that was already at the clone's name alone when the clone fails", async () => {
+		volume.can = "name-taken";
 		const w = windowsWorktree();
 
-		const outcome = await withQuiescedImage(w.controller, w.context, keepMounted, w.diff);
+		await assert.rejects(withQuiescedImage(w.controller, w.context, keepMounted, w.diff));
 
-		assert.deepEqual(w.steps, ["detach", "diff the image", "mount"]);
-		assert.equal(outcome.value, DETACHED_BYTES);
-		assert.deepEqual(w.leftovers(), []);
+		assert.equal(readFileSync(volume.clones[0]!.destination, "utf8"), "a file that was already there");
 	});
 
 	test("never clones an image that isn't a VHDX", async () => {
