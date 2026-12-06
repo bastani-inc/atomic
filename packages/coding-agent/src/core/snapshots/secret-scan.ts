@@ -110,6 +110,13 @@ function parseSecretScanValues(path: string, bytes: Buffer): readonly Buffer[] {
 		if (typeof value !== "string" || value.length === 0) {
 			throw invalidSecretsFile(path, `value #${index + 1} is not a non-empty string`);
 		}
+		// Half of a surrogate pair has no UTF-8 form, and its UTF-16 forms would be derived from a replacement character.
+		if (!value.isWellFormed()) {
+			throw invalidSecretsFile(
+				path,
+				`value #${index + 1} is not valid Unicode text: it has half of a surrogate pair`,
+			);
+		}
 		const bytesOfValue = Buffer.from(value, "utf8");
 		if (bytesOfValue.length < MIN_SECRET_VALUE_BYTES) {
 			throw invalidSecretsFile(
