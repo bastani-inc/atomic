@@ -3775,12 +3775,13 @@ function createWindowsMountController(): SnapshotMountController {
 				throw windowsCommandFailure(`dismount VHDX "${imagePath}"`, res);
 			}
 			if (movedOff) cwdToRestoreByMount.set(resolve(mountPoint).toUpperCase(), previousCwd);
-			await deleteLeftoverShadows(imagePath);
 			if (unprotectedBefore !== undefined) {
 				// This detach ran with the folder taking new files: that is reported even when it refuses them from now on.
 				noteUnprotectedFolder(mountPoint, unprotectedBefore);
 				await refuseNewEntries(mountPoint);
 			}
+			// After that retry, whether or not it took, so a slow or stopped sweep never delays it.
+			await deleteLeftoverShadows(imagePath);
 			return holders.length > 0 ? { forcedWhileInUse: holders } : undefined;
 		},
 

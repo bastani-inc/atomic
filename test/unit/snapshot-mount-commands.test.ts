@@ -967,6 +967,31 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 			]);
 		});
 
+		test("a detach the folder didn't refuse new files through sets the refusal again before it deletes leftover shadow copies", async () => {
+			assert.equal(await fakesAnswer(), true);
+			const dir = makeTempDir();
+			const controller = createDefaultMountController("win32");
+			const { ended } = await processes();
+			record(dir, ".image.vhdx.shadow.1-a.json", { pid: ended, started: "1:ended", shadowId: firstId });
+			// The refusal before the detach doesn't take, so the folder is left taking new files until it is set again.
+			respond("powershell.exe", { stdout: "NOT_DENIED\ticacls exited 5: Access is denied.\n" });
+			await controller.unmount({
+				imagePath: join(dir, "image.vhdx"),
+				mountPoint: join(dir, "m"),
+				format: "vhdx-ntfs",
+			});
+			const steps = calls()
+				.filter((c) => c[0] === "powershell.exe")
+				.map((c) =>
+					c[6]!.includes("'*S-1-1-0:(OI)(CI)(WD,AD)'")
+						? "refuse"
+						: c[6]!.includes("$_.ID -eq $id")
+							? "cleanup"
+							: "other",
+				);
+			assert.deepEqual(steps, ["refuse", "other", "refuse", "cleanup"]);
+		});
+
 		test("a record stays when its shadow copy isn't one a save makes of the image's volume", async () => {
 			assert.equal(await fakesAnswer(), true);
 			const dir = makeTempDir();
