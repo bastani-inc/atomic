@@ -61,6 +61,7 @@ const passing: Required<Omit<Evidence, "clockTicksPerSecond">> = {
 		broadcastsMissing: 0,
 		progressExpected: 90,
 		progressMissing: 0,
+		missingSamples: [],
 	},
 	heap: [
 		{ minute: 3, heapUsedBytes: 151 * MB },
@@ -220,7 +221,7 @@ test("the heap growth is the least-squares slope from minute 3 on, and needs 3 s
 	const heapDetail = (input: Evidence): string => judge(input).find((result) => result.name === "D4")?.detail ?? "";
 	assert.match(heapDetail(short), /in only 2 different minutes/);
 	assert.match(heapDetail(oneMinute), /in only 1 different minutes/);
-	assert.match(heapDetail(evidence()), /growth \+1\.2 MB\/min \(bound 3\)/);
+	assert.match(heapDetail(evidence()), /growth \+1\.2 MB\/min \(bound 3\.5\)/);
 });
 
 test("steers pass only once each, in typed order, within 2 seconds of the tool's result", () => {
@@ -257,11 +258,11 @@ test("a broadcast or progress message that never arrives while its recipient kee
 		],
 		children: [
 			// Started well before both broadcasts and kept working: both are due, the second never arrived.
-			{ firstRequestAt: t - 30_000, lastRequestAt: t + 200_000, broadcastsSeen: new Set([1]) },
+			{ key: "s0g0", firstRequestAt: t - 30_000, lastRequestAt: t + 200_000, broadcastsSeen: new Set([1]) },
 			// Started 5 s before the first broadcast: not yet a recipient of it; the second is due and arrived.
-			{ firstRequestAt: t - 5_000, lastRequestAt: t + 200_000, broadcastsSeen: new Set([2]) },
+			{ key: "s1g0", firstRequestAt: t - 5_000, lastRequestAt: t + 200_000, broadcastsSeen: new Set([2]) },
 			// Stopped 30 s after the second broadcast: only the first is due.
-			{ firstRequestAt: t - 30_000, lastRequestAt: t + 90_000, broadcastsSeen: new Set([1]) },
+			{ key: "s2g0", firstRequestAt: t - 30_000, lastRequestAt: t + 90_000, broadcastsSeen: new Set([1]) },
 		],
 		progress: [
 			{ id: "s0g0:12", sentAt: t, reportedNotDelivered: false },
@@ -272,7 +273,13 @@ test("a broadcast or progress message that never arrives while its recipient kee
 		parentLastRequestAt: t + 180_000,
 		progressSeenByParent: new Set(["s0g0:12"]),
 	});
-	assert.deepEqual(loss, { broadcastsExpected: 4, broadcastsMissing: 1, progressExpected: 2, progressMissing: 1 });
+	assert.deepEqual(loss, {
+		broadcastsExpected: 4,
+		broadcastsMissing: 1,
+		progressExpected: 2,
+		progressMissing: 1,
+		missingSamples: ["broadcast 2 at s0g0", "progress s1g0:12"],
+	});
 	assert.equal(verdicts(evidence({ intercom: { ...passing.intercom, ...loss } })).D3, false);
 });
 

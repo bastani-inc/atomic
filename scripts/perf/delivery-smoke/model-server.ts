@@ -228,6 +228,7 @@ export class SmokeModelServer {
 		return {
 			broadcasts: [...this.broadcastsSent],
 			children: [...this.children.values()].map((child) => ({
+				key: child.key,
 				firstRequestAt: child.bornAt,
 				lastRequestAt: child.lastRequestAt,
 				broadcastsSeen: child.broadcastsSeen,

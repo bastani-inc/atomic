@@ -28,11 +28,11 @@ export interface Bounds {
 }
 
 /**
- * Calibrated on the CI runner (8 vCPU, 20 subagents, 10 minutes): builds that keep the guarantees grew 1.4 to 1.7 MB a
- * minute and used 23% to 24% of a core on the engine's thread; builds with a known heap leak grew 4.8 to 5.3 MB a
- * minute, and a build that matched history on the engine's thread used 80% of a core. Each bound sits between the two.
+ * Calibrated on the CI runner (8 vCPU, 20 subagents, 10 minutes): builds without the heap leak grew 1.4 to 2.1 MB a
+ * minute and builds with it 4.8 to 5.3; builds that match history off the engine's thread used 21% to 27% of a core
+ * on it, and builds that match on it 80% to 83%. Each bound sits about halfway between the two.
  */
-export const DEFAULT_BOUNDS: Bounds = { steerMs: 2000, heapMbPerMinute: 3, engineThreadShare: 0.5 };
+export const DEFAULT_BOUNDS: Bounds = { steerMs: 2000, heapMbPerMinute: 3.5, engineThreadShare: 0.5 };
 
 /** D4 ignores the first minutes, while the engine loads sessions and fills its caches. */
 export const HEAP_FIRST_MINUTE = 3;
@@ -101,6 +101,7 @@ export const RECIPIENT_MARGIN_MS = 10_000;
 export interface IntercomTraffic {
 	readonly broadcasts: readonly { readonly seq: number; readonly sentAt: number }[];
 	readonly children: readonly {
+		readonly key: string;
 		readonly firstRequestAt: number;
 		readonly lastRequestAt: number;
 		readonly broadcastsSeen: ReadonlySet<number>;
@@ -119,6 +120,8 @@ export interface IntercomLoss {
 	readonly broadcastsMissing: number;
 	readonly progressExpected: number;
 	readonly progressMissing: number;
+	/** The first 10 missing messages, such as `broadcast 3 at s2g0` or `progress s1g0:24`. */
+	readonly missingSamples: readonly string[];
 }
 
 /**
@@ -128,6 +131,10 @@ export interface IntercomLoss {
  * {@link DELIVERY_WINDOW_MS} or more after it, unless its sender was told it wasn't delivered.
  */
 export function countIntercomLoss(traffic: IntercomTraffic): IntercomLoss {
+	const missingSamples: string[] = [];
+	const note = (text: string): void => {
+		if (missingSamples.length < 10) missingSamples.push(text);
+	};
 	let broadcastsExpected = 0;
 	let broadcastsMissing = 0;
 	for (const broadcast of traffic.broadcasts) {
@@ -135,7 +142,9 @@ export function countIntercomLoss(traffic: IntercomTraffic): IntercomLoss {
 			if (child.firstRequestAt > broadcast.sentAt - RECIPIENT_MARGIN_MS) continue;
 			if (child.lastRequestAt < broadcast.sentAt + DELIVERY_WINDOW_MS) continue;
 			broadcastsExpected++;
-			if (!child.broadcastsSeen.has(broadcast.seq)) broadcastsMissing++;
+			if (child.broadcastsSeen.has(broadcast.seq)) continue;
+			broadcastsMissing++;
+			note(`broadcast ${broadcast.seq} at ${child.key}`);
 		}
 	}
 	let progressExpected = 0;
@@ -143,9 +152,11 @@ export function countIntercomLoss(traffic: IntercomTraffic): IntercomLoss {
 	for (const message of traffic.progress) {
 		if (message.reportedNotDelivered || traffic.parentLastRequestAt < message.sentAt + DELIVERY_WINDOW_MS) continue;
 		progressExpected++;
-		if (!traffic.progressSeenByParent.has(message.id)) progressMissing++;
+		if (traffic.progressSeenByParent.has(message.id)) continue;
+		progressMissing++;
+		note(`progress ${message.id}`);
 	}
-	return { broadcastsExpected, broadcastsMissing, progressExpected, progressMissing };
+	return { broadcastsExpected, broadcastsMissing, progressExpected, progressMissing, missingSamples };
 }
 
 export interface HeapSample {
@@ -306,7 +317,8 @@ function checkIntercom(intercom: IntercomEvidence | undefined): CheckResult {
 			`missing ${intercom.broadcastsMissing}, duplicated ${intercom.childBroadcastDuplicates}, ` +
 			`out of order ${intercom.childBroadcastOutOfOrder}; progress messages due at the main session ` +
 			`${intercom.progressExpected}, missing ${intercom.progressMissing}, duplicated ${intercom.parentDuplicates}, ` +
-			`out of order ${intercom.parentOutOfOrder}; allowed: sends reported not delivered ${intercom.progressNotDelivered}`,
+			`out of order ${intercom.parentOutOfOrder}; allowed: sends reported not delivered ${intercom.progressNotDelivered}` +
+			(intercom.missingSamples.length > 0 ? `; missing: ${intercom.missingSamples.join(", ")}` : ""),
 	};
 }
 
